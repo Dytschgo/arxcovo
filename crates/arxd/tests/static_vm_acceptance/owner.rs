@@ -1385,7 +1385,15 @@ async fn with_client(
     observed.and(joined)
 }
 
-async fn run(tunnel: bool) -> Result<()> {
+struct PinnedStaticInputs {
+    plan: StaticPlan,
+    input_pins: Vec<File>,
+    evidence_pins: Vec<File>,
+    backup_pins: Vec<File>,
+    restore_pins: Vec<File>,
+}
+
+fn load_and_pin_static_plan_inputs(tunnel: bool) -> Result<PinnedStaticInputs> {
     if tunnel {
         check(
             env::var("ARX_STATIC_VM_PUBLIC_TUNNEL").as_deref() == Ok("owner-opt-in"),
@@ -1397,7 +1405,7 @@ async fn run(tunnel: bool) -> Result<()> {
             .ok_or(Failure::Check("acceptance_plan_required"))?,
     );
     d_path(&plan_path)?;
-    let _plan_parent = pin_root(plan_path.parent().ok_or(Failure::Check("plan_parent"))?)?;
+    let mut input_pins = pin_root(plan_path.parent().ok_or(Failure::Check("plan_parent"))?)?;
     let plan_file = open(&plan_path, false, FILE_SHARE_READ)?;
     safe(
         arxd::config::checked_owner_private_path(&plan_path),
@@ -1410,7 +1418,6 @@ async fn run(tunnel: bool) -> Result<()> {
     )?;
     let plan = StaticPlan::parse_bytes(&plan_bytes)?;
 
-    let mut input_pins = Vec::new();
     for path in [
         &plan.daemon,
         &plan.daemon_config,
@@ -1442,8 +1449,6 @@ async fn run(tunnel: bool) -> Result<()> {
     let evidence_pins = pin_root(&plan.evidence_dir)?;
     let backup_pins = pin_root(&plan.backup_root)?;
     let restore_pins = pin_root(&plan.restore_dir)?;
-
-    let _daemon = pin_digest(&plan.daemon, &plan.daemon_sha256, 512 * 1024 * 1024)?;
     let policy_file = open(&plan.public_egress.policy_path, false, FILE_SHARE_READ)?;
     let mut policy_bytes = Vec::new();
     safe(
@@ -1451,28 +1456,57 @@ async fn run(tunnel: bool) -> Result<()> {
         "policy_read",
     )?;
     verify_egress_policy_covers_plan(&policy_bytes, &plan.public_egress)?;
+    Ok(PinnedStaticInputs {
+        plan,
+        input_pins,
+        evidence_pins,
+        backup_pins,
+        restore_pins,
+    })
+}
 
-    let daemon_config = open(&plan.daemon_config, false, FILE_SHARE_READ)?;
-    let _client_config = open(&plan.client_config, false, FILE_SHARE_READ)?;
-    let foreground: Foreground = config(&daemon_config)?;
-    let client = safe(ClientConfig::load(&plan.client_config), "bridge_config")?;
-    check(
-        client.address() == foreground.local.address,
-        "bridge_endpoint_binding",
-    )?;
-    validate_foreground_profile(&foreground, &plan, tunnel)?;
-    let secrets = foreground
-        .test_vms
-        .compose_secret_root
-        .as_ref()
-        .ok_or(Failure::Check("secret_root_required"))?;
-    d_path(secrets)?;
-    let secret_pins = pin_root(secrets)?;
+async fn run_pinned_static_daemon_session(
+    plan: &StaticPlan,
+    foreground: &Foreground,
+    state: &LocalPath,
+    pinned: &arxd::config::PinnedStaticVmConfig,
+    client: LoadedClient,
+    evidence: &mut Evidence,
+) -> Result<()> {
+    require_unused(&foreground.local.address)?;
     safe(
-        arxd::config::checked_owner_private_path(secrets),
-        "private_secret_root",
-    )?;
-    let secret_root = local_path(secrets)?;
+        with_enrolled_vm_store(&foreground.state_dir, &plan.store, |root| {
+            Ledger::preflight(root, Some(&plan.static_vm.vm_id))
+        }),
+        "foreground_store_binding",
+    )??;
+    let launch_config = prepare_pinned_config(&plan.daemon_config, pinned.bytes())?;
+    let _launch_config = open(&launch_config, false, FILE_SHARE_READ)?;
+    let console = Console::allocate()?;
+    let _startup_store = pin_store(state, &plan.store, mounted_volume)?;
+    safe(pinned.verify(), "foreground_root_binding")?;
+    let mut daemon = spawn_daemon(plan, &launch_config)?;
+    let observed = async {
+        ready(&mut daemon, &foreground.local.address).await?;
+        safe(pinned.verify(), "foreground_root_binding")?;
+        let _live_store = pin_store(state, &plan.store, mounted_volume)?;
+        with_client(plan, foreground, state, &daemon, client, evidence).await
+    }
+    .await;
+    let drained = console.drain(&mut daemon).await;
+    evidence.drain = drained.is_ok();
+    evidence.drain_failure = drained.clone().err();
+    observed
+        .and(drained)
+        .and_then(|()| safe(pinned.verify(), "foreground_root_binding"))
+}
+
+fn verify_static_witness_and_receipt(
+    plan: &StaticPlan,
+    foreground: &Foreground,
+    secrets: &Path,
+    input_pins: &mut Vec<File>,
+) -> Result<()> {
     if let Some(dir) = &plan.witness_dir {
         d_path(dir)?;
         input_pins.extend(pin_root(dir)?);
@@ -1508,7 +1542,40 @@ async fn run(tunnel: bool) -> Result<()> {
         receipt.take(65537).read_to_end(&mut bytes),
         "network_receipt_read",
     )?;
-    verify_network_receipt(&plan, &bytes)?;
+    verify_network_receipt(plan, &bytes)
+}
+
+async fn run(tunnel: bool) -> Result<()> {
+    let PinnedStaticInputs {
+        plan,
+        mut input_pins,
+        evidence_pins,
+        backup_pins,
+        restore_pins,
+    } = load_and_pin_static_plan_inputs(tunnel)?;
+    let _daemon = pin_digest(&plan.daemon, &plan.daemon_sha256, 512 * 1024 * 1024)?;
+    let daemon_config = open(&plan.daemon_config, false, FILE_SHARE_READ)?;
+    let _client_config = open(&plan.client_config, false, FILE_SHARE_READ)?;
+    let foreground: Foreground = config(&daemon_config)?;
+    let client = safe(ClientConfig::load(&plan.client_config), "bridge_config")?;
+    check(
+        client.address() == foreground.local.address,
+        "bridge_endpoint_binding",
+    )?;
+    validate_foreground_profile(&foreground, &plan, tunnel)?;
+    let secrets = foreground
+        .test_vms
+        .compose_secret_root
+        .as_ref()
+        .ok_or(Failure::Check("secret_root_required"))?;
+    d_path(secrets)?;
+    let secret_pins = pin_root(secrets)?;
+    safe(
+        arxd::config::checked_owner_private_path(secrets),
+        "private_secret_root",
+    )?;
+    let secret_root = local_path(secrets)?;
+    verify_static_witness_and_receipt(&plan, &foreground, secrets, &mut input_pins)?;
 
     d_path(&foreground.state_dir)?;
     let state = custody_root(&foreground.state_dir, foreground.test_vms.runtime.as_ref())?;
@@ -1546,41 +1613,19 @@ async fn run(tunnel: bool) -> Result<()> {
         failure: None,
         drain_failure: None,
     };
-
     evidence.record(
         "reviewed_network_qualification",
         &json!({"sha256":plan.network_receipt_sha256}),
     );
-    let result = async {
-        require_unused(&foreground.local.address)?;
-        safe(
-            with_enrolled_vm_store(&foreground.state_dir, &plan.store, |root| {
-                Ledger::preflight(root, Some(&plan.static_vm.vm_id))
-            }),
-            "foreground_store_binding",
-        )??;
-        let launch_config = prepare_pinned_config(&plan.daemon_config, pinned.bytes())?;
-        let _launch_config = open(&launch_config, false, FILE_SHARE_READ)?;
-        let console = Console::allocate()?;
-        let _startup_store = pin_store(&state, &plan.store, mounted_volume)?;
-        safe(pinned.verify(), "foreground_root_binding")?;
-        let mut daemon = spawn_daemon(&plan, &launch_config)?;
-        let observed = async {
-            ready(&mut daemon, &foreground.local.address).await?;
-            safe(pinned.verify(), "foreground_root_binding")?;
-            let _live_store = pin_store(&state, &plan.store, mounted_volume)?;
-            with_client(&plan, &foreground, &state, &daemon, client, &mut evidence).await
-        }
-        .await;
-        let drained = console.drain(&mut daemon).await;
-        evidence.drain = drained.is_ok();
-        evidence.drain_failure = drained.clone().err();
-        observed
-            .and(drained)
-            .and_then(|()| safe(pinned.verify(), "foreground_root_binding"))
-    }
+    let result = run_pinned_static_daemon_session(
+        &plan,
+        &foreground,
+        &state,
+        &pinned,
+        client,
+        &mut evidence,
+    )
     .await;
-
     evidence.finished_at_ms = now_ms()?;
     evidence.failure = result.clone().err();
     let evidence_json =
@@ -1593,7 +1638,6 @@ async fn run(tunnel: bool) -> Result<()> {
         ],
     )?;
     evidence.write(&plan.evidence_dir)?;
-
     result
 }
 

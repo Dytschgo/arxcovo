@@ -108,8 +108,8 @@ fn reserves(
     if free.total != scope.recipe.limits.inner_total_bytes
         || PEAK_BYTES > scope.recipe.limits.disk_budget_bytes
         || allocated > PEAK_BYTES
-        || free.caller.min(free.total_free) < PEAK_BYTES - allocated
-        || outer.caller.min(outer.total_free) < OUTER_FLOOR
+        || free.caller.min(free.total_available) < PEAK_BYTES - allocated
+        || outer.caller.min(outer.total_available) < OUTER_FLOOR
         || !capacity::still_bound(&capacity::MountManager, &held.volumes[1])
         || !scope.aggregate_reservation_within_cap(&m4.limits, 0)
     {
@@ -1353,8 +1353,10 @@ impl Host for PhaseHost<'_> {
             process_exited: true,
             empty_job: true,
             workers_joined: true,
-            writers_excluded: true,
-            clean_guest_shutdown: true,
+            shutdown: super::ShutdownRelease {
+                writers_excluded: true,
+                clean_guest_shutdown: true,
+            },
         })
     }
 

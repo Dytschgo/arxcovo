@@ -427,11 +427,10 @@ impl FixtureQualification {
         Ok(workspace)
     }
 
-    pub(crate) fn release_run<'a>(
-        &self,
-        workspace: &'a ProductionWorkspace,
+    pub(crate) fn release_run(
+        workspace: &ProductionWorkspace,
         pair: StartPair,
-    ) -> ReleasedGeneration<'a> {
+    ) -> ReleasedGeneration<'_> {
         let pins = [
             workspace
                 .pin_slot(pair.slots.disk, pair.evidence[0].identity, false)

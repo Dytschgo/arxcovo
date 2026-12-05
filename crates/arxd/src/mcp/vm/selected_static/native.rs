@@ -1,13 +1,14 @@
 //! Admission and owned worker lifetime for the selected static recipe.
-use super::{
+use super::super::{
     Admission, Arc, BuildAdmission, BuildRequest, Completion, Controller, CopyFailure, DiskClaim,
-    Duration, FailureReason, Fault, Gate, Hash, HostObservation, Id, Mutation, NOT_FOUND,
-    NOT_READY, NativeRefusal, Operation, Origin, Outcome, PendingOperation, Refusal, Request,
-    RequestId, STATE_UNAVAILABLE, SelectedStatic, Shutdown, Source, Supervisor, Value, VmInventory,
-    WEB_RECIPE_ID, Work, compose, native_reason, receipt, static_subject,
+    Duration, FailureReason, Fault, Gate, HostObservation, Id, Mutation, NOT_FOUND, NOT_READY,
+    NativeRefusal, Operation, Origin, Outcome, PendingOperation, Refusal, Request, RequestId,
+    STATE_UNAVAILABLE, Shutdown, Supervisor, Value, VmInventory, WEB_RECIPE_ID, Work, compose,
+    native_reason, receipt, static_subject,
 };
 #[cfg(test)]
-use super::{ForegroundClock, StaticState, Status, VmController, VmPolicy};
+use super::super::{ForegroundClock, StaticState, Status, VmController, VmPolicy};
+use super::{Hash, SelectedStatic, Source};
 use crate::store::vm::Binding;
 use crate::vm::{
     public_egress::BoundEgress,

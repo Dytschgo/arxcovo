@@ -300,8 +300,7 @@ enum Installer<'a> {
 impl<'a> Installer<'a> {
     fn admit(self) -> Result<&'a mut dyn TemplateRuntime, Failure> {
         match self {
-            Self::Candidate(candidate) => candidate
-                .template_installer()
+            Self::Candidate(_candidate) => CandidateRuntime::template_installer()
                 .map(|closed| match closed {})
                 .map_err(Failure::Native),
             #[cfg(test)]

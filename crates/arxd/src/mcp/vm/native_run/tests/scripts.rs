@@ -403,7 +403,7 @@ async fn script_run(h: &Harness, client: &Client, number: u64) -> ScriptRun {
         .start_native_run(
             &supervisor,
             &Installation::fixture(),
-            start_request(vm, number),
+            &start_request(vm, number),
             HOST,
             RESOURCES,
             move |supervisor, runtime, owner, start| {

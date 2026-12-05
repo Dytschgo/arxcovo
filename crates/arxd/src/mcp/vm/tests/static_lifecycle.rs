@@ -1,7 +1,102 @@
+fn assert_retired_static_selection_refusals(
+    supervisor: &Arc<Supervisor>,
+    vm: Id,
+    compose_id: &str,
+) {
+    let dispatch = |tool, args: Value| {
+        supervisor
+            .connection("alice".into())
+            .inventory()
+            .dispatch(request(tool, &args), || false)
+    };
+    let refused = |tool, args| {
+        assert_eq!(
+            dispatch(tool, args).unwrap_err().0,
+            "network_fence_unverified",
+            "{tool}",
+        );
+    };
+    let build = |n| json!({"recipe_id":compose_id,"request_id":key(n)});
+    let args = |n| json!({"vm_id":hex::encode(vm),"request_id":key(n)});
+
+    supervisor
+        .static_selection()
+        .unwrap()
+        .retire_fixture_network();
+    let catalog = dispatch("vm_catalog", json!({})).unwrap();
+    assert_eq!(
+        catalog["capability"]["static_compose"]["reason"],
+        "network_fence_unverified"
+    );
+    assert!(
+        catalog["capability"]
+            .get("selected_static_qualification")
+            .is_none()
+    );
+    assert!(
+        catalog["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["recipe_id"] != compose_id)
+    );
+    assert!(catalog["entries"].as_array().unwrap().iter().any(|entry| {
+        entry["recipe_id"] == hex::encode(WEB_RECIPE_ID) && entry["state"] == "unqualified"
+    }));
+    refused("vm_template_build", build(7));
+    refused("publish_site", args(8));
+    let compose_args =
+        |n| json!({"vm_id":hex::encode(vm),"project_id":"fixture","request_id":key(n)});
+    refused("compose_start", compose_args(9));
+    refused("compose_backup", compose_args(10));
+    let foreign = supervisor
+        .connection("bob".into())
+        .inventory()
+        .dispatch(request("compose_start", &compose_args(11)), || false);
+    assert_eq!(foreign.unwrap_err().0, "not_found");
+    supervisor
+        .controller
+        .store_for_test()
+        .read_only(|db| {
+            for table in ["vm_operations", "vm_publication", "vm_publication_hosts"] {
+                assert_eq!(
+                    crate::store::vm::count(db, &format!("SELECT count(*) FROM {table}"), [])?,
+                    0,
+                    "{table}",
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn seed_static_fence_fixture(supervisor: &Arc<Supervisor>, vm: Id, template: Id) {
+    use rusqlite::params;
+    supervisor
+        .controller
+        .store_for_test()
+        .transact(|db| {
+            db.execute(
+                "INSERT INTO vm_templates VALUES(?1,1,?2,zeroblob(32),zeroblob(32),4096)",
+                params![template, WEB_DIGEST],
+            )?;
+            db.execute(
+                "INSERT INTO vm_static_instances(id,name,principal,host,template,
+                        source_generation,recipe_digest,disk_digest,vars_digest,state,persistent,staging)
+                     VALUES(?1,'web-site','alice',?2,?3,zeroblob(16),?4,zeroblob(32),zeroblob(32),1,4096,0)",
+                params![vm, supervisor.host_id, template, WEB_DIGEST],
+            )?;
+            db.execute("INSERT INTO vm_compose_projects(vm,project) VALUES(?1,'fixture')", [vm])?;
+            Ok(())
+        })
+        .unwrap();
+    let mut gate = supervisor.lock().unwrap();
+    gate.allow_agent_public_sites = true;
+    gate.publish_profile = Some(Arc::new(Profile::synthetic(supervisor.host_id, "web-site")));
+}
+
 #[test]
 fn static_compose_network_fence_unverified_closes_foreground_admission() {
-    use rusqlite::params;
-
     let temp = crate::service::application::tests::private_temp();
     let mut supervisor = Supervisor::new(
         temp.path(),
@@ -22,25 +117,7 @@ fn static_compose_network_fence_unverified_closes_foreground_admission() {
 
     let vm = [2_u8; 16];
     let template = [3_u8; 16];
-    supervisor.controller.store_for_test().transact(|db| {
-        db.execute(
-            "INSERT INTO vm_templates VALUES(?1,1,?2,zeroblob(32),zeroblob(32),4096)",
-            params![template, WEB_DIGEST],
-        )?;
-        db.execute(
-            "INSERT INTO vm_static_instances(id,name,principal,host,template,
-                    source_generation,recipe_digest,disk_digest,vars_digest,state,persistent,staging)
-                 VALUES(?1,'web-site','alice',?2,?3,zeroblob(16),?4,zeroblob(32),zeroblob(32),1,4096,0)",
-            params![vm, supervisor.host_id, template, WEB_DIGEST],
-        )?;
-        db.execute("INSERT INTO vm_compose_projects(vm,project) VALUES(?1,'fixture')", [vm])?;
-        Ok(())
-    }).unwrap();
-    {
-        let mut gate = supervisor.lock().unwrap();
-        gate.allow_agent_public_sites = true;
-        gate.publish_profile = Some(Arc::new(Profile::synthetic(supervisor.host_id, "web-site")));
-    }
+    seed_static_fence_fixture(&supervisor, vm, template);
 
     let dispatch = |supervisor: &Arc<Supervisor>, tool, args: Value| {
         supervisor
@@ -70,11 +147,14 @@ fn static_compose_network_fence_unverified_closes_foreground_admission() {
     let entries = catalog["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2);
     assert!(entries.iter().all(|entry| entry["recipe_id"] != compose_id));
-    let build = |n| json!({"recipe_id":compose_id,"request_id":key(n)});
     assert_eq!(
-        dispatch(&supervisor, "vm_template_build", build(1))
-            .unwrap_err()
-            .0,
+        dispatch(
+            &supervisor,
+            "vm_template_build",
+            json!({"recipe_id":compose_id,"request_id":key(1)})
+        )
+        .unwrap_err()
+        .0,
         "not_found",
     );
 
@@ -82,12 +162,9 @@ fn static_compose_network_fence_unverified_closes_foreground_admission() {
     refused(
         &supervisor,
         "static_vm_create",
-        json!({
-            "template_id":hex::encode(template),"name":"another-site","request_id":key(2),
-        }),
+        json!({"template_id":hex::encode(template),"name":"another-site","request_id":key(2)}),
     );
     refused(&supervisor, "vm_start", args(3));
-    // Stop, script, and publish require a running row to reach their gate.
     supervisor
         .controller
         .store_for_test()
@@ -102,8 +179,6 @@ fn static_compose_network_fence_unverified_closes_foreground_admission() {
     refused(&supervisor, "vm_run_script", script);
     refused(&supervisor, "publish_site", args(6));
 
-    // A measured fixture opens the selection. Once that observation
-    // retires, neither the catalog nor fresh admissions can use it.
     Arc::get_mut(&mut supervisor)
         .unwrap()
         .install_static_selection(Ok(selected_static::FixtureStaticQualification::select()))
@@ -119,58 +194,10 @@ fn static_compose_network_fence_unverified_closes_foreground_admission() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|entry| { entry["recipe_id"] == compose_id && entry["state"] == "buildable" })
+            .any(|entry| entry["recipe_id"] == compose_id && entry["state"] == "buildable")
     );
 
-    supervisor
-        .static_selection()
-        .unwrap()
-        .retire_fixture_network();
-    let catalog = dispatch(&supervisor, "vm_catalog", json!({})).unwrap();
-    assert_eq!(
-        catalog["capability"]["static_compose"]["reason"],
-        "network_fence_unverified"
-    );
-    assert!(
-        catalog["capability"]
-            .get("selected_static_qualification")
-            .is_none()
-    );
-    assert!(
-        catalog["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|entry| { entry["recipe_id"] != compose_id })
-    );
-    assert!(catalog["entries"].as_array().unwrap().iter().any(|entry| {
-        entry["recipe_id"] == hex::encode(WEB_RECIPE_ID) && entry["state"] == "unqualified"
-    }));
-    refused(&supervisor, "vm_template_build", build(7));
-    refused(&supervisor, "publish_site", args(8));
-    let compose_args =
-        |n| json!({"vm_id":hex::encode(vm),"project_id":"fixture","request_id":key(n)});
-    refused(&supervisor, "compose_start", compose_args(9));
-    refused(&supervisor, "compose_backup", compose_args(10));
-    let foreign = supervisor
-        .connection("bob".into())
-        .inventory()
-        .dispatch(request("compose_start", &compose_args(11)), || false);
-    assert_eq!(foreign.unwrap_err().0, "not_found");
-    supervisor
-        .controller
-        .store_for_test()
-        .read_only(|db| {
-            for table in ["vm_operations", "vm_publication", "vm_publication_hosts"] {
-                assert_eq!(
-                    crate::store::vm::count(db, &format!("SELECT count(*) FROM {table}"), [])?,
-                    0,
-                    "{table}",
-                );
-            }
-            Ok(())
-        })
-        .unwrap();
+    assert_retired_static_selection_refusals(&supervisor, vm, &compose_id);
 }
 
 #[test]
@@ -240,33 +267,170 @@ fn static_vm_extend_without_selected_test_is_not_found() {
         .unwrap();
 }
 
-#[tokio::test]
-async fn static_web_vm_local_sdk_keeps_independent_storage_through_expiry_and_restart() {
-    let mut h = Harness::start_with_web(false, false, true).await;
-    let a = h.client(0).await;
-    let b = h.client(1).await;
-    let web = call(
-        &a,
-        "vm_template_build",
-        json!({
-            "recipe_id":hex::encode(WEB_RECIPE_ID),"request_id":key(101)
-        }),
-    )
-    .await;
-    h.hold_build.notify_one();
-    let template = terminal(&a, &web).await["template_id"].clone();
-    assert!(template.is_string());
-    let clone = call(
-        &a,
-        "vm_create",
-        json!({
-            "template_id":template,"request_id":key(102),"ttl_s":60
-        }),
-    )
-    .await;
-    assert_eq!(clone["expires_at_ms"], UTC + 60_000);
-    let test = terminal(&a, &clone).await["vm_id"].clone();
+fn static_media_files(media: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    state_bytes(media)
+        .into_iter()
+        .filter(|(path, _)| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("static_")
+        })
+        .collect()
+}
 
+fn static_site_charges(temp: &Path) -> (u64, u64) {
+    let db = rusqlite::Connection::open_with_flags(
+        temp.join("activity.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT persistent,staging FROM vm_static_instances WHERE name='first-site'",
+        [],
+        |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
+    )
+    .unwrap()
+}
+
+async fn assert_static_reopen_preserves_state(
+    mut h: Harness,
+    a: Client,
+    b: Client,
+    vm: &Value,
+    stopped: Value,
+    files: &std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+) {
+    let get = json!({"vm_id":vm});
+    let start = call(&a, "vm_start", json!({"vm_id":vm,"request_id":key(111)})).await;
+    assert_eq!(
+        terminal_static_start(&a, &start).await["state"],
+        "succeeded"
+    );
+    let stop = call(&a, "vm_stop", json!({"vm_id":vm,"request_id":key(112)})).await;
+    assert_eq!(terminal(&a, &stop).await["state"], "succeeded");
+    assert_eq!(&static_media_files(&h.media), files);
+    drop((a, b));
+    h.interrupt.take().unwrap().send(()).unwrap();
+    h.server.take().unwrap().await.unwrap().unwrap();
+    let host = h.supervisor().host_id;
+    h.supervisor = None;
+    let reopened = Supervisor::new(
+        h.temp.path(),
+        VmPolicy::default(),
+        ForegroundClock {
+            utc: Some(h.now.clone()),
+        },
+        None,
+        NativeRefusal::QualificationMissing,
+        None,
+    )
+    .unwrap();
+    assert_eq!(reopened.host_id, host);
+    let connection = reopened.connection("alpha".into());
+    let inventory = connection.inventory();
+    let mut expected = stopped;
+    expected.as_object_mut().unwrap().remove("ok");
+    assert_eq!(
+        inventory
+            .dispatch(request("static_vm_get", &get), || false)
+            .unwrap(),
+        expected
+    );
+    assert_eq!(&static_media_files(&h.media), files);
+}
+
+async fn assert_static_storage_survives_expiry_tamper_and_reopen(
+    h: Harness,
+    clients: (Client, Client),
+    ids: (&Value, &Value, &Value),
+    stopped: Value,
+    persistent: u64,
+    files: &std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+) {
+    let (a, b) = clients;
+    let (template, test, vm) = ids;
+    let get = json!({"vm_id":vm});
+    h.now.store(UTC + 60_000, Ordering::Relaxed);
+    h.tick();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if call(&a, "vm_get", json!({"vm_id":test})).await["state"] == "expired" {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let tombstone = call(&a, "vm_get", json!({"vm_id":test})).await;
+    assert_eq!(tombstone["cleanup"], "confirmed");
+    let cleanup_id = tombstone["cleanup_activity_id"].as_i64().unwrap();
+    let db = rusqlite::Connection::open(h.temp.path().join("activity.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE activity SET cleanup_confirmed=0 WHERE id=?1",
+        [cleanup_id],
+    )
+    .unwrap();
+    drop(db);
+    let tombstone = call(&a, "vm_get", json!({"vm_id":test})).await;
+    assert_eq!(tombstone["cleanup"], "cleanup_unconfirmed");
+    assert_eq!(tombstone["cleanup_activity_id"], cleanup_id);
+    assert_eq!(
+        call(&a, "list_activity", json!({"activity_id":cleanup_id})).await["activities"],
+        json!([])
+    );
+    assert_eq!(call(&a, "static_vm_get", get).await, stopped);
+    assert_eq!(&static_media_files(&h.media), files);
+    assert_eq!(static_site_charges(h.temp.path()), (persistent, 0));
+
+    h.supervisor()
+        .gate
+        .lock()
+        .unwrap()
+        .fixture
+        .as_mut()
+        .unwrap()
+        .host = HOST;
+    let golden = {
+        let gate = h.supervisor().gate.lock().unwrap();
+        let fixture = gate.fixture.as_ref().unwrap();
+        let live = fixture.live.lock().unwrap();
+        let (slots, _) = live.templates[&parse_id(template.as_str().unwrap()).unwrap()];
+        fixture.artifacts.0.path(slots.disk.role, slots.disk.key)
+    };
+    fs::write(golden, b"changed fixture source").unwrap();
+    let failed = call(
+        &a,
+        "static_vm_create",
+        json!({"name":"failed-copy","template_id":template,"request_id":key(109)}),
+    )
+    .await;
+    let failed = terminal(&a, &failed).await;
+    assert_eq!(failed["reason"], "clone_failed");
+    assert_eq!(failed["cleanup"], "confirmed");
+    assert_eq!(&static_media_files(&h.media), files);
+    let db = rusqlite::Connection::open(h.temp.path().join("activity.sqlite3")).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM vm_static_instances WHERE name='failed-copy'",
+            [],
+            |r| r.get::<_, u64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    drop(db);
+    assert_eq!(static_site_charges(h.temp.path()), (persistent, 0));
+    assert_static_reopen_preserves_state(h, a, b, vm, stopped, files).await;
+}
+
+async fn assert_static_vm_create_and_guards(
+    h: &Harness,
+    a: &Client,
+    b: &Client,
+    template: &Value,
+) -> (Value, Value, u64) {
     {
         let mut gate = h.supervisor().gate.lock().unwrap();
         gate.fixture.as_mut().unwrap().host.capacity = Some(Capacity {
@@ -276,17 +440,15 @@ async fn static_web_vm_local_sdk_keeps_independent_storage_through_expiry_and_re
     }
     assert_eq!(
         call(
-            &a,
+            a,
             "static_vm_create",
-            json!({
-                "name":"no-capacity","template_id":template,"request_id":key(110)
-            })
+            json!({"name":"no-capacity","template_id":template,"request_id":key(110)})
         )
         .await["reason"],
         "disk"
     );
     assert_eq!(
-        call(&a, "static_vm_list", json!({})).await["entries"],
+        call(a, "static_vm_list", json!({})).await["entries"],
         json!([])
     );
     let hold = Arc::new(Notify::new());
@@ -297,75 +459,75 @@ async fn static_web_vm_local_sdk_keeps_independent_storage_through_expiry_and_re
         fixture.static_hold = Some(hold.clone());
     }
     let args = json!({"name":"First-Site","template_id":template,"request_id":key(103)});
-    let create = call(&a, "static_vm_create", args.clone()).await;
-    let pending = call(&a, "static_vm_list", json!({})).await;
+    let create = call(a, "static_vm_create", args).await;
+    let pending = call(a, "static_vm_list", json!({})).await;
     assert_eq!(pending["entries"][0]["state"], "creating");
-    let charges = || {
-        let db = rusqlite::Connection::open_with_flags(
-            h.temp.path().join("activity.sqlite3"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        db.query_row(
-            "SELECT persistent,staging FROM vm_static_instances WHERE name='first-site'",
-            [],
-            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
-        )
-        .unwrap()
-    };
-    let (persistent, staging) = charges();
+    let (persistent, staging) = static_site_charges(h.temp.path());
     assert_eq!(
         (persistent, staging),
         (65_536 + b"vars".len() as u64 + (1 << 20) + 4096, 65_536)
     );
     assert_eq!(
         call(
-            &b,
+            b,
             "static_vm_create",
-            json!({"name":"first-site","template_id":template,
-        "request_id":key(104)})
+            json!({"name":"first-site","template_id":template,"request_id":key(104)})
         )
         .await["reason"],
         "name_unavailable"
     );
     hold.notify_one();
-    let settled = terminal(&a, &create).await;
+    let settled = terminal(a, &create).await;
     assert_eq!(settled["state"], "succeeded", "{settled}");
-    assert_eq!(charges(), (persistent, 0));
+    assert_eq!(static_site_charges(h.temp.path()), (persistent, 0));
     let vm = settled["vm_id"].clone();
     let get = json!({"vm_id":vm});
-    let stopped = call(&a, "static_vm_get", get.clone()).await;
+    let stopped = call(a, "static_vm_get", get.clone()).await;
     assert_eq!(stopped["name"], "first-site");
     assert_eq!(stopped["state"], "stopped");
     assert!(stopped.get("expires_at_ms").is_none());
     assert_eq!(
         call(
-            &a,
+            a,
             "static_vm_create",
-            json!({"name":"first-site","template_id":template,
-        "request_id":key(103)})
+            json!({"name":"first-site","template_id":template,"request_id":key(103)})
         )
         .await,
         create
     );
     assert_eq!(
         call(
-            &a,
+            a,
             "static_vm_create",
-            json!({"name":"second-site","template_id":template,
-        "request_id":key(103)})
+            json!({"name":"second-site","template_id":template,"request_id":key(103)})
         )
         .await["reason"],
         "key_collision"
     );
+    assert_eq!(call(b, "static_vm_get", get).await["reason"], "not_found");
     assert_eq!(
-        call(&b, "static_vm_get", get.clone()).await["reason"],
-        "not_found"
-    );
-    assert_eq!(
-        call(&b, "static_vm_list", json!({})).await["entries"],
+        call(b, "static_vm_list", json!({})).await["entries"],
         json!([])
     );
+    (vm, stopped, persistent)
+}
+
+#[tokio::test]
+async fn static_web_vm_local_sdk_keeps_independent_storage_through_expiry_and_restart() {
+    let h = Harness::start_with_web(false, false, true).await;
+    let a = h.client(0).await;
+    let b = h.client(1).await;
+    let template = web_template(&h, &a, 101).await;
+    let clone = call(
+        &a,
+        "vm_create",
+        json!({"template_id":template,"request_id":key(102),"ttl_s":60}),
+    )
+    .await;
+    assert_eq!(clone["expires_at_ms"], UTC + 60_000);
+    let test = terminal(&a, &clone).await["vm_id"].clone();
+    let (vm, stopped, persistent) = assert_static_vm_create_and_guards(&h, &a, &b, &template).await;
+    let get = json!({"vm_id":vm});
     assert_eq!(
         call(
             &a,
@@ -381,18 +543,7 @@ async fn static_web_vm_local_sdk_keeps_independent_storage_through_expiry_and_re
             "static_delete_forbidden"
         );
     }
-    let static_files = || {
-        state_bytes(&h.media)
-            .into_iter()
-            .filter(|(path, _)| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("static_")
-            })
-            .collect::<std::collections::BTreeMap<_, _>>()
-    };
-    let files = static_files();
+    let files = static_media_files(&h.media);
     assert_eq!(files.len(), 2);
     let start = call(&a, "vm_start", json!({"vm_id":vm,"request_id":key(106)})).await;
     assert_eq!(
@@ -427,121 +578,15 @@ async fn static_web_vm_local_sdk_keeps_independent_storage_through_expiry_and_re
     let stop = call(&a, "vm_stop", json!({"vm_id":vm,"request_id":key(108)})).await;
     assert_eq!(terminal(&a, &stop).await["state"], "succeeded");
 
-    h.now.store(UTC + 60_000, Ordering::Relaxed);
-    h.tick();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if call(&a, "vm_get", json!({"vm_id":test})).await["state"] == "expired" {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let tombstone = call(&a, "vm_get", json!({"vm_id":test})).await;
-    assert_eq!(tombstone["cleanup"], "confirmed");
-    let cleanup_id = tombstone["cleanup_activity_id"].as_i64().unwrap();
-    let db = rusqlite::Connection::open(h.temp.path().join("activity.sqlite3")).unwrap();
-    db.execute(
-        "UPDATE activity SET cleanup_confirmed=0 WHERE id=?1",
-        [cleanup_id],
-    )
-    .unwrap();
-    drop(db);
-    let tombstone = call(&a, "vm_get", json!({"vm_id":test})).await;
-    assert_eq!(tombstone["cleanup"], "cleanup_unconfirmed");
-    assert_eq!(tombstone["cleanup_activity_id"], cleanup_id);
-    assert_eq!(
-        call(&a, "list_activity", json!({"activity_id":cleanup_id})).await["activities"],
-        json!([])
-    );
-    assert_eq!(call(&a, "static_vm_get", get.clone()).await, stopped);
-    assert_eq!(static_files(), files);
-    assert_eq!(charges(), (persistent, 0));
-
-    h.supervisor()
-        .gate
-        .lock()
-        .unwrap()
-        .fixture
-        .as_mut()
-        .unwrap()
-        .host = HOST;
-    // Change the original fixture through its known private object. A
-    // fresh copy now fails before any destination effect, so the
-    // untouched candidate releases its name, slot and charges. The
-    // committed pair is independent.
-    let golden = {
-        let gate = h.supervisor().gate.lock().unwrap();
-        let fixture = gate.fixture.as_ref().unwrap();
-        let live = fixture.live.lock().unwrap();
-        let (slots, _) = live.templates[&parse_id(template.as_str().unwrap()).unwrap()];
-        fixture.artifacts.0.path(slots.disk.role, slots.disk.key)
-    };
-    fs::write(golden, b"changed fixture source").unwrap();
-    let failed = call(
-        &a,
-        "static_vm_create",
-        json!({
-            "name":"failed-copy","template_id":template,"request_id":key(109)
-        }),
+    assert_static_storage_survives_expiry_tamper_and_reopen(
+        h,
+        (a, b),
+        (&template, &test, &vm),
+        stopped,
+        persistent,
+        &files,
     )
     .await;
-    let failed = terminal(&a, &failed).await;
-    assert_eq!(failed["reason"], "clone_failed");
-    assert_eq!(failed["cleanup"], "confirmed");
-    assert_eq!(static_files(), files);
-    let db = rusqlite::Connection::open(h.temp.path().join("activity.sqlite3")).unwrap();
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM vm_static_instances WHERE name='failed-copy'",
-            [],
-            |row| row.get::<_, u64>(0)
-        )
-        .unwrap(),
-        0
-    );
-    drop(db);
-    assert_eq!(charges(), (persistent, 0));
-
-    let start = call(&a, "vm_start", json!({"vm_id":vm,"request_id":key(111)})).await;
-    assert_eq!(
-        terminal_static_start(&a, &start).await["state"],
-        "succeeded"
-    );
-    let stop = call(&a, "vm_stop", json!({"vm_id":vm,"request_id":key(112)})).await;
-    assert_eq!(terminal(&a, &stop).await["state"], "succeeded");
-    assert_eq!(static_files(), files);
-    drop((a, b));
-    h.interrupt.take().unwrap().send(()).unwrap();
-    h.server.take().unwrap().await.unwrap().unwrap();
-    let host = h.supervisor().host_id;
-    h.supervisor = None;
-    let reopened = Supervisor::new(
-        h.temp.path(),
-        VmPolicy::default(),
-        ForegroundClock {
-            utc: Some(h.now.clone()),
-        },
-        None,
-        NativeRefusal::QualificationMissing,
-        None,
-    )
-    .unwrap();
-    assert_eq!(reopened.host_id, host);
-    let connection = reopened.connection("alpha".into());
-    let inventory = connection.inventory();
-    let mut expected = stopped;
-    expected.as_object_mut().unwrap().remove("ok");
-    // The SDK adds the success flag after dispatch.
-    assert_eq!(
-        inventory
-            .dispatch(request("static_vm_get", &get), || false)
-            .unwrap(),
-        expected
-    );
-    assert_eq!(static_files(), files);
 }
 
 async fn web_template(h: &Harness, client: &Client, number: u64) -> Value {

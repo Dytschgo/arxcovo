@@ -220,6 +220,111 @@ fn released_v4_ddl() -> String {
     )
 }
 
+fn assert_upgraded_v5_actor_fences_and_visibility(
+    activity: &Activity,
+    db: &Connection,
+    empty: bool,
+    before: &[Vec<rusqlite::types::Value>],
+) {
+    if !empty {
+        for assignment in [
+            "rights='standard'",
+            "elevation=1",
+            "integrity_rid=12288",
+            "observation_point='child'",
+            "tree_boundary='process_group'",
+            "observed_kind='windows_sid'",
+            "observed_gid=1",
+            "identity_mode='invalid'",
+        ] {
+            assert!(
+                db.execute(&format!("UPDATE activity SET {assignment} WHERE id=24"), [])
+                    .is_err(),
+                "{assignment}"
+            );
+        }
+    }
+    for (principal, tool, class) in [
+        ("someone", "run_command", "action"),
+        ("owner", "discover_tools", "action"),
+        ("owner", "run_command", "read"),
+    ] {
+        assert!(
+            db.execute(
+                "INSERT INTO activity(principal,actor_kind,class,tool,outcome) VALUES(?1,'owner',?3,?2,'started')",
+                [principal, tool, class],
+            )
+            .is_err(),
+            "{principal} {tool} {class}"
+        );
+    }
+    assert_eq!(rows(db), before);
+
+    let owner = activity
+        .start_owner_command(&Metadata {
+            identity_mode: Some(IdentityMode::CurrentUser),
+            program: Some(Program::Cargo),
+            argc: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(owner > 900);
+    activity
+        .finish_typed(
+            owner,
+            Outcome::Succeeded,
+            &Metadata {
+                identity_mode: Some(IdentityMode::CurrentUser),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let dashboard = activity
+        .dashboard_list(
+            &ListActivity {
+                limit: 50,
+                before_id: None,
+                include_reads: false,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(dashboard[0].id, owner);
+    assert_eq!(dashboard[0].actor, "owner");
+    assert_eq!(dashboard[0].name, "owner");
+    assert_eq!(dashboard.len(), if empty { 1 } else { 6 });
+
+    let agent = activity
+        .start_execution("owner", "run_command", IdentityMode::CurrentUser)
+        .unwrap();
+    activity
+        .finish_typed(
+            agent,
+            Outcome::Succeeded,
+            &Metadata {
+                identity_mode: Some(IdentityMode::CurrentUser),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let read = activity.start("owner", "list_activity").unwrap();
+    assert!(read > agent && agent > owner);
+    let page = activity
+        .list(
+            "owner",
+            read,
+            &ListActivity {
+                limit: 50,
+                before_id: None,
+                include_reads: true,
+            },
+        )
+        .unwrap();
+    assert!(page.activities.iter().all(|row| row.id != owner));
+    assert!(page.activities.iter().any(|row| row.id == agent));
+}
+
 #[test]
 fn released_v4_upgrades_to_v5_preserving_rows_sequence_and_actor_fences() {
     for empty in [false, true] {
@@ -240,7 +345,6 @@ fn released_v4_upgrades_to_v5_preserving_rows_sequence_and_actor_fences() {
             (24,'current-agent','agent','action','run_command','succeeded',707,808,'current_user',NULL,'cargo',1,NULL,NULL,NULL,NULL,8192,0,'pre_exec',1,'exited',0,'windows_job',1),
             (25,'arxd','daemon','lifecycle','service_stop','succeeded',909,1010,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL);
             UPDATE sqlite_sequence SET seq=900 WHERE name='activity';").unwrap();
-        // The released v4 actor CHECK refuses owner rows.
         assert!(
             db.execute_batch("INSERT INTO activity(principal,actor_kind,class,tool,outcome) VALUES('owner','owner','action','run_command','started')")
                 .is_err()
@@ -293,106 +397,6 @@ fn released_v4_upgrades_to_v5_preserving_rows_sequence_and_actor_fences() {
             .unwrap(),
             0
         );
-        // The current-user identity guard survives the rebuild.
-        if !empty {
-            for assignment in [
-                "rights='standard'",
-                "elevation=1",
-                "integrity_rid=12288",
-                "observation_point='child'",
-                "tree_boundary='process_group'",
-                "observed_kind='windows_sid'",
-                "observed_gid=1",
-                "identity_mode='invalid'",
-            ] {
-                assert!(
-                    db.execute(&format!("UPDATE activity SET {assignment} WHERE id=24"), [])
-                        .is_err(),
-                    "{assignment}"
-                );
-            }
-        }
-        // Only the fixed owner shape is admitted.
-        for (principal, tool, class) in [
-            ("someone", "run_command", "action"),
-            ("owner", "discover_tools", "action"),
-            ("owner", "run_command", "read"),
-        ] {
-            assert!(
-                db.execute(
-                    "INSERT INTO activity(principal,actor_kind,class,tool,outcome) VALUES(?1,'owner',?3,?2,'started')",
-                    [principal, tool, class],
-                )
-                .is_err(),
-                "{principal} {tool} {class}"
-            );
-        }
-        assert_eq!(rows(&db), before);
-
-        // The deleted-row high-water mark is kept for new owner rows.
-        let owner = activity
-            .start_owner_command(&Metadata {
-                identity_mode: Some(IdentityMode::CurrentUser),
-                program: Some(Program::Cargo),
-                argc: Some(1),
-                ..Default::default()
-            })
-            .unwrap();
-        assert!(owner > 900);
-        activity
-            .finish_typed(
-                owner,
-                Outcome::Succeeded,
-                &Metadata {
-                    identity_mode: Some(IdentityMode::CurrentUser),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let dashboard = activity
-            .dashboard_list(
-                &ListActivity {
-                    limit: 50,
-                    before_id: None,
-                    include_reads: false,
-                },
-                None,
-                None,
-            )
-            .unwrap();
-        assert_eq!(dashboard[0].id, owner);
-        assert_eq!(dashboard[0].actor, "owner");
-        assert_eq!(dashboard[0].name, "owner");
-        assert_eq!(dashboard.len(), if empty { 1 } else { 6 });
-        // An MCP agent that happens to be named owner sees its own agent rows
-        // but never the dashboard owner's rows.
-        let agent = activity
-            .start_execution("owner", "run_command", IdentityMode::CurrentUser)
-            .unwrap();
-        activity
-            .finish_typed(
-                agent,
-                Outcome::Succeeded,
-                &Metadata {
-                    identity_mode: Some(IdentityMode::CurrentUser),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let read = activity.start("owner", "list_activity").unwrap();
-        assert!(read > agent && agent > owner);
-        let page = activity
-            .list(
-                "owner",
-                read,
-                &ListActivity {
-                    limit: 50,
-                    before_id: None,
-                    include_reads: true,
-                },
-            )
-            .unwrap();
-        assert!(page.activities.iter().all(|row| row.id != owner));
-        assert!(page.activities.iter().any(|row| row.id == agent));
+        assert_upgraded_v5_actor_fences_and_visibility(&activity, &db, empty, &before);
     }
 }

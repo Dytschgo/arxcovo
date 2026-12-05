@@ -420,7 +420,7 @@ impl Boot {
         let boot_id = crate::store::vm::new_id().map_err(|_| FixtureBootFault::unstaged())?;
         boot.publish_origin = Some(Origin {
             generation: slots.disk.generation,
-            origin_generation: identity.generation,
+            source_generation: identity.generation,
             boot: boot_id,
             port: port_number,
             ca_path: artifacts.0.path("origin_ca", slots.disk.generation),

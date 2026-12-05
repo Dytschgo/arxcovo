@@ -1307,54 +1307,206 @@ mod vm {
             );
         }
 
-        #[tokio::test]
-        #[ignore = "subprocess-only connector fixture; changes only the child's TokenOwner"]
-        async fn connector_fixture() {
-            use std::sync::atomic::{AtomicU16, Ordering::SeqCst};
-            // Readiness bound, grace and Job kill, plus spawn slack.
-            const HANG_LEG: Duration = Duration::from_secs(3);
-            type Probed = Arc<std::sync::Mutex<Option<std::io::Result<()>>>>;
-            assert_eq!(std::env::var(FIXTURE_ENV).as_deref(), Ok("1"));
-            let probe = tempfile::Builder::new()
-                .prefix("publish-probe-")
-                .tempdir()
-                .unwrap();
-            ownership_probe(probe.path());
-            // New objects, including the connector's generated YAML, get TokenUser as owner.
-            arxd::service::windows::set_current_token_owner().expect("normalize TokenOwner");
-            assert!(token_owner_is_user());
+        fn assert_connector_witness_and_config(
+            witness_path: &Path,
+            origin_port: u16,
+            ca_path: &Path,
+        ) -> u32 {
+            // The child created the witness inside the fixture root.
+            secure(witness_path);
+            assert_secured("connector witness", witness_path);
+            let witness = fs::read_to_string(witness_path).unwrap();
+            assert!(!witness.contains(FAKE_SECRET));
+            let fields: Vec<_> = witness.trim_end().split('|').collect();
+            assert_eq!(fields.len(), 12);
+            assert_eq!(fields[1], "--config");
+            assert_eq!(&fields[3..6], &["tunnel", "--no-autoupdate", "--metrics"]);
+            assert!(fields[6].starts_with("127.0.0.1:"));
+            assert_eq!(
+                &fields[7..],
+                &["--grace-period", "100ms", "run", "true", "true"]
+            );
+            let pid = fields[0].parse().unwrap();
+            // The connector creates its config with TokenUser as owner and a
+            // protected DACL. Every later launch reports the same for its own
+            // config in the witness, checked after the last leg.
+            assert_secured("generated ingress config", Path::new(fields[2]));
+            let config = fs::read_to_string(fields[2]).unwrap();
+            assert!(!config.contains(FAKE_SECRET));
+            assert_eq!(
+                config,
+                format!(
+                    "tunnel: '{TUNNEL}'\nwarp-routing:\n  enabled: false\ningress:\n  - hostname: '{NAME}'\n    service: 'https://127.0.0.1:{origin_port}'\n    originRequest:\n      originServerName: '{ORIGIN_NAME}'\n      httpHostHeader: '{NAME}'\n      caPool: '{}'\n      noTLSVerify: false\n  - service: http_status:404\n",
+                    ca_path.display(),
+                )
+            );
+            pid
+        }
 
-            let temp = tempfile::Builder::new()
-                .prefix("publish-")
-                .tempdir()
-                .unwrap();
-            let root = temp.path();
-            secure(root);
-            assert_secured("fixture root", root);
-            let (binary, binary_receipt) = fixture_binary(root);
-            let app_status = Arc::new(AtomicU16::new(503));
-            let (origin_port, ca_path, ca_receipt, origin_task) =
-                origin(root, app_status.clone()).await;
-            let route = route();
-            let fake = FakeDns::start().await;
-            let hostname = Hostname::parse(NAME).unwrap();
-            let tunnel = TunnelId::parse(TUNNEL).unwrap();
+        async fn assert_connector_hang_and_revocation(
+            root: &Path,
+            plan: &Plan<'_>,
+            witness_path: &Path,
+            fake: &FakeDns,
+        ) {
+            const HANG_LEG: Duration = Duration::from_secs(3);
+            // A child that lives but never becomes ready is refused within the
+            // readiness bound, without a crash retry, and its Job is emptied.
+            fs::remove_file(root.join("crash.flag")).unwrap();
+            fs::write(root.join("hang.flag"), "").unwrap();
+            secure(&root.join("hang.flag"));
+            assert_secured("hang flag", &root.join("hang.flag"));
+            let hang_started = std::time::Instant::now();
+            let err = timeout(HANG_LEG, Connector::start(plan))
+                .await
+                .expect("startup hang exceeded its deadline")
+                .err()
+                .expect("hanging fake reached readiness");
+            assert_eq!(err, ConnectorError::Readiness);
+            assert_gone(witness_path, 4);
+            // Revocation during a hanging start aborts it before the readiness bound.
+            let retired = arxd::service::Shutdown::default();
+            let revoked = arxd::service::Shutdown::default();
+            let revoke = {
+                let revoked = revoked.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    revoked.cancel();
+                })
+            };
+            let revoke_started = std::time::Instant::now();
+            let mut held = None;
+            let err = timeout(
+                HANG_LEG,
+                Connector::start_cancellable(plan, &retired, &revoked, &mut held),
+            )
+            .await
+            .expect("revoked start exceeded its deadline")
+            .err()
+            .expect("revoked fake reached readiness");
+            revoke.await.unwrap();
+            // `Origin`, not `Readiness`: revocation ended the start first.
+            assert_eq!(err, ConnectorError::Origin);
+            assert!(held.is_none(), "revoked start left an unsettled child");
+            assert_gone(witness_path, 5);
+            // Each launch, including the crash/retry, hang and revoked-start
+            // legs, saw a protected config created for it.
+            let witness = fs::read_to_string(witness_path).unwrap();
+            assert!(
+                witness.lines().all(|line| line.ends_with("|true|true")),
+                "a generated config lacked a protected DACL"
+            );
+            assert_eq!(fake.state.lock().unwrap().post_count, 1);
+            eprintln!(
+                "Publication hang timing: refused {:?}, revoked {:?}",
+                hang_started.elapsed(),
+                revoke_started.elapsed()
+            );
+        }
+
+        async fn assert_connector_failed_write_cleanup(
+            root: &Path,
+            plan: &Plan<'_>,
+            witness_path: &Path,
+        ) {
+            use std::sync::atomic::Ordering::SeqCst;
+            type Probed = Arc<std::sync::Mutex<Option<std::io::Result<()>>>>;
+            let ingress_files = || {
+                fs::read_dir(root)
+                    .unwrap()
+                    .filter_map(|entry| {
+                        let path = entry.unwrap().path();
+                        path.file_name()?
+                            .to_string_lossy()
+                            .starts_with("ingress-")
+                            .then_some(path)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert!(ingress_files().is_empty());
+            let failed_write = |probe: Box<dyn FnOnce(&Path) + Send>| async {
+                *super::publish::connector::FAILED_WRITE_PROBE
+                    .lock()
+                    .unwrap() = Some(probe);
+                super::publish::connector::FAIL_CONFIG_WRITE.store(true, SeqCst);
+                timeout(LEG, Connector::start(plan))
+                    .await
+                    .expect("failed config write exceeded its deadline")
+                    .err()
+                    .expect("a failed config write reached the connector")
+            };
+            // A same-login reader denying delete sharing cannot open the file.
+            let probed: Probed = Arc::default();
+            let reader = probed.clone();
+            let error = failed_write(Box::new(move |path: &Path| {
+                use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+                *reader.lock().unwrap() = Some(
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(FILE_SHARE_READ)
+                        .open(path)
+                        .map(drop),
+                );
+            }))
+            .await;
+            assert_eq!(error, ConnectorError::Custody);
+            assert!(
+                probed.lock().unwrap().take().expect("probe ran").is_err(),
+                "a reader opened the failed config"
+            );
+            assert!(
+                ingress_files().is_empty(),
+                "a failed config write left its file"
+            );
+            // A same-login metadata change marks the open file read-only.
+            let mark_readonly_failed_write = || async {
+                let probed: Probed = Arc::default();
+                let marker = probed.clone();
+                let error = failed_write(Box::new(move |path: &Path| {
+                    let mut permissions = fs::metadata(path).unwrap().permissions();
+                    permissions.set_readonly(true);
+                    *marker.lock().unwrap() = Some(fs::set_permissions(path, permissions));
+                }))
+                .await;
+                let probe_result = probed.lock().unwrap().take().expect("probe ran");
+                assert!(
+                    probe_result.is_ok(),
+                    "the read-only probe did not apply: {probe_result:?}"
+                );
+                error
+            };
+            assert_eq!(mark_readonly_failed_write().await, ConnectorError::Custody);
+            assert!(
+                ingress_files().is_empty(),
+                "a read-only failed config was left"
+            );
+            // A removal that cannot be confirmed is a typed cleanup failure.
+            super::publish::windows::EXTENDED_UNSUPPORTED.store(true, SeqCst);
+            assert_eq!(
+                mark_readonly_failed_write().await,
+                ConnectorError::ResidueUnremoved
+            );
+            assert!(
+                !super::publish::windows::EXTENDED_UNSUPPORTED.load(SeqCst),
+                "the disposition was never attempted"
+            );
+            let residue = ingress_files();
+            assert_eq!(residue.len(), 1, "the unremoved residue is not visible");
+            assert_secured("unremoved ingress residue", &residue[0]);
+            let mut permissions = fs::metadata(&residue[0]).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            fs::set_permissions(&residue[0], permissions).unwrap();
+            fs::remove_file(&residue[0]).unwrap();
+            assert_gone(witness_path, 5);
+        }
+
+        fn load_and_check_fixture_credential(root: &Path, tunnel: &TunnelId) -> TunnelCredential {
             let credential_path = root.join("credential.json");
             fs::write(&credential_path, encrypt_fixture(credential_json())).unwrap();
-            // Every object the fixture created: the fake's source, image and debug files, the
-            // origin CA and the credential.
             secure_children(root);
-            for (label, path) in [
-                ("fixture root", root),
-                ("fake executable", binary.as_path()),
-                ("origin CA", ca_path.as_path()),
-                ("credential", credential_path.as_path()),
-            ] {
-                assert_secured(label, path);
-            }
-            let credential = TunnelCredential::load(&credential_path, ZONE, &tunnel).unwrap();
+            let credential = TunnelCredential::load(&credential_path, ZONE, tunnel).unwrap();
             assert!(!format!("{credential:?}").contains(FAKE_SECRET));
-            // A machine-scope blob decrypts for any local account and is refused.
             let machine_path = root.join("machine.json");
             {
                 use windows_sys::Win32::Security::Cryptography::{
@@ -1372,72 +1524,65 @@ mod vm {
             secure(&machine_path);
             assert_secured("machine-scope credential", &machine_path);
             assert_eq!(
-                TunnelCredential::load(&machine_path, ZONE, &tunnel).map(drop),
+                TunnelCredential::load(&machine_path, ZONE, tunnel).map(drop),
                 Err(ConnectorError::Credential)
             );
-            let wrong_name = Hostname::parse("wrong.example.invalid").unwrap();
-            let origin_name = Hostname::parse(ORIGIN_NAME).unwrap();
-            let bad_receipt = ArtifactPin {
-                sha256: [0; 32],
-                ..binary_receipt
-            };
-            let hostnames = [hostname];
-            let mut plan = Plan {
-                probes: &[],
-                executable: &binary,
-                binary_receipt: bad_receipt,
-                private_root: root,
-                hostnames: &hostnames,
-                tunnel: &tunnel,
-                credential: &credential,
-                origin_port,
-                origin_name: &origin_name,
-                ca_path: &ca_path,
-                ca_receipt,
-            };
-            let witness_path = root.join("fake-witness.txt");
+            credential
+        }
 
-            assert!(matches!(
-                timeout(LEG, Connector::start(&plan)).await.unwrap(),
-                Err(ConnectorError::BinaryReceipt)
-            ));
-            plan.binary_receipt = binary_receipt;
-            plan.origin_name = &wrong_name;
-            assert!(matches!(
-                timeout(LEG, Connector::start(&plan)).await.unwrap(),
-                Err(ConnectorError::Origin)
-            ));
-            plan.origin_name = &origin_name;
-            assert!(!witness_path.exists());
+        async fn assert_connector_crash_retry(
+            root: &Path,
+            plan: &Plan<'_>,
+            witness_path: &Path,
+            fake: &FakeDns,
+            publish_elapsed: Duration,
+            unpublish_elapsed: Duration,
+        ) {
+            fs::write(root.join("crash.flag"), "").unwrap();
+            secure(&root.join("crash.flag"));
+            assert_secured("crash flag", &root.join("crash.flag"));
+            let restart_started = std::time::Instant::now();
+            let error = timeout(LEG, Connector::start(plan))
+                .await
+                .expect("crash and restart exceeded their deadline")
+                .err()
+                .expect("crashing fake reached readiness");
+            assert_eq!(error, ConnectorError::Crashed);
+            assert!(!format!("{error:?}").contains(FAKE_SECRET));
+            assert_eq!(fs::read_to_string(witness_path).unwrap().lines().count(), 3);
+            assert_eq!(fake.state.lock().unwrap().post_count, 1);
+            let restart_elapsed = restart_started.elapsed();
+            eprintln!(
+                "Publication leg timing: publish {publish_elapsed:?}, unpublish {unpublish_elapsed:?}, crash/restart {restart_elapsed:?}"
+            );
+            assert!(publish_elapsed <= LEG && unpublish_elapsed <= LEG && restart_elapsed <= LEG);
+        }
 
-            // A generic 200 response from another table cannot prove this binding.
-            let wrong_probe = [(hostnames[0].clone(), "/.arxcovo/route/wrong".into())];
-            plan.probes = &wrong_probe;
-            assert!(matches!(
-                Connector::start(&plan).await,
-                Err(ConnectorError::Origin)
-            ));
-            let probe = [(hostnames[0].clone(), "/.arxcovo/route/fixture".into())];
-            plan.probes = &probe;
-
+        async fn assert_connector_publish_and_stop(
+            plan: &Plan<'_>,
+            route: &Route,
+            fake: &FakeDns,
+            app_status: &std::sync::atomic::AtomicU16,
+            witness_and_origin: (&Path, u16, &Path),
+        ) -> (std::time::Duration, std::time::Duration) {
+            use std::sync::atomic::Ordering::SeqCst;
+            let (witness_path, origin_port, ca_path) = witness_and_origin;
             let publish = || async {
-                fake.client.preflight(&route).await.unwrap();
-                let connector = Connector::start(&plan).await?;
+                fake.client.preflight(route).await.unwrap();
+                let connector = Connector::start(plan).await?;
                 assert!(connector.ready().await);
                 let id = fake
                     .client
-                    .create(&route, &Submission::unconditional())
+                    .create(route, &Submission::unconditional())
                     .await
                     .unwrap();
-                fake.client.verify(&route, &id).await.unwrap();
+                fake.client.verify(route, &id).await.unwrap();
                 let record = &fake.state.lock().unwrap().records[0];
                 assert_eq!(record["comment"], format!("arxcovo:{NONCE}"));
                 assert_eq!(record["content"], format!("{TUNNEL}.cfargotunnel.com"));
                 assert_eq!(record["proxied"], true);
                 Ok((connector, id))
             };
-            // Both routing probes pass. A 503 from the app root must refuse
-            // the same publish attempt before spawning or creating DNS.
             let refused = timeout(LEG, publish())
                 .await
                 .expect("app-root refusal exceeded its deadline");
@@ -1464,43 +1609,14 @@ mod vm {
             app_status.store(302, SeqCst);
             connector.origin_ready(true).await.unwrap();
 
-            // The child created the witness inside the fixture root.
-            secure(&witness_path);
-            assert_secured("connector witness", &witness_path);
-            let witness = fs::read_to_string(&witness_path).unwrap();
-            assert!(!witness.contains(FAKE_SECRET));
-            let fields: Vec<_> = witness.trim_end().split('|').collect();
-            assert_eq!(fields.len(), 12);
-            assert_eq!(fields[1], "--config");
-            assert_eq!(&fields[3..6], &["tunnel", "--no-autoupdate", "--metrics"]);
-            assert!(fields[6].starts_with("127.0.0.1:"));
-            assert_eq!(
-                &fields[7..],
-                &["--grace-period", "100ms", "run", "true", "true"]
-            );
-            let pid = fields[0].parse().unwrap();
-            // The connector creates its config with TokenUser as owner and a
-            // protected DACL. Every later launch reports the same for its own
-            // config in the witness, checked after the last leg.
-            let generated = Path::new(fields[2]);
-            assert_secured("generated ingress config", generated);
-            let config = fs::read_to_string(fields[2]).unwrap();
-            assert!(!config.contains(FAKE_SECRET));
-            assert_eq!(
-                config,
-                format!(
-                    "tunnel: '{TUNNEL}'\nwarp-routing:\n  enabled: false\ningress:\n  - hostname: '{NAME}'\n    service: 'https://127.0.0.1:{origin_port}'\n    originRequest:\n      originServerName: '{ORIGIN_NAME}'\n      httpHostHeader: '{NAME}'\n      caPool: '{}'\n      noTLSVerify: false\n  - service: http_status:404\n",
-                    ca_path.display(),
-                )
-            );
-
+            let pid = assert_connector_witness_and_config(witness_path, origin_port, ca_path);
             let process = super::super::win32::open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid)
                 .expect("child process");
             let unpublish_started = std::time::Instant::now();
             timeout(LEG, async {
                 connector.stop().await.unwrap();
                 assert!(!connector.ready().await);
-                assert_eq!(fake.client.remove(&route, &id).await, Ok(Removal::Absent));
+                assert_eq!(fake.client.remove(route, &id).await, Ok(Removal::Absent));
             })
             .await
             .expect("unpublish exceeded its deadline");
@@ -1512,187 +1628,105 @@ mod vm {
                 code, 1,
                 "uncooperative child must exit through Job termination"
             );
+            (publish_elapsed, unpublish_elapsed)
+        }
 
-            fs::write(root.join("crash.flag"), "").unwrap();
-            secure(&root.join("crash.flag"));
-            assert_secured("crash flag", &root.join("crash.flag"));
-            let restart_started = std::time::Instant::now();
-            let Err(error) = timeout(LEG, Connector::start(&plan))
-                .await
-                .expect("crash and restart exceeded their deadline")
-            else {
-                panic!("crashing fake reached readiness");
+        #[tokio::test]
+        #[ignore = "subprocess-only connector fixture; changes only the child's TokenOwner"]
+        async fn connector_fixture() {
+            use std::sync::atomic::AtomicU16;
+            assert_eq!(std::env::var(FIXTURE_ENV).as_deref(), Ok("1"));
+            let probe = tempfile::Builder::new()
+                .prefix("publish-probe-")
+                .tempdir()
+                .unwrap();
+            ownership_probe(probe.path());
+            arxd::service::windows::set_current_token_owner().expect("normalize TokenOwner");
+            assert!(token_owner_is_user());
+            let temp = tempfile::Builder::new()
+                .prefix("publish-")
+                .tempdir()
+                .unwrap();
+            let root = temp.path();
+            secure(root);
+            assert_secured("fixture root", root);
+            let (binary, binary_receipt) = fixture_binary(root);
+            let app_status = Arc::new(AtomicU16::new(503));
+            let (origin_port, ca_path, ca_receipt, origin_task) =
+                origin(root, app_status.clone()).await;
+            let route = route();
+            let fake = FakeDns::start().await;
+            let hostname = Hostname::parse(NAME).unwrap();
+            let tunnel = TunnelId::parse(TUNNEL).unwrap();
+            let credential = load_and_check_fixture_credential(root, &tunnel);
+            let cred_path = root.join("credential.json");
+            for (label, path) in [
+                ("fixture root", root),
+                ("fake executable", binary.as_path()),
+                ("origin CA", ca_path.as_path()),
+                ("credential", cred_path.as_path()),
+            ] {
+                assert_secured(label, path);
+            }
+            let wrong_name = Hostname::parse("wrong.example.invalid").unwrap();
+            let origin_name = Hostname::parse(ORIGIN_NAME).unwrap();
+            let hostnames = [hostname];
+            let mut plan = Plan {
+                probes: &[],
+                executable: &binary,
+                binary_receipt: ArtifactPin {
+                    sha256: [0; 32],
+                    ..binary_receipt
+                },
+                private_root: root,
+                hostnames: &hostnames,
+                tunnel: &tunnel,
+                credential: &credential,
+                origin_port,
+                origin_name: &origin_name,
+                ca_path: &ca_path,
+                ca_receipt,
             };
-            assert_eq!(error, ConnectorError::Crashed);
-            assert!(!format!("{error:?}").contains(FAKE_SECRET));
-            assert_eq!(
-                fs::read_to_string(&witness_path).unwrap().lines().count(),
-                3
-            );
-            assert_eq!(fake.state.lock().unwrap().post_count, 1);
-            let restart_elapsed = restart_started.elapsed();
-            eprintln!(
-                "Publication leg timing: publish {publish_elapsed:?}, unpublish {unpublish_elapsed:?}, crash/restart {restart_elapsed:?}"
-            );
-            assert!(publish_elapsed <= LEG && unpublish_elapsed <= LEG && restart_elapsed <= LEG);
-
-            // A child that lives but never becomes ready is refused within the
-            // readiness bound, without a crash retry, and its Job is emptied.
-            fs::remove_file(root.join("crash.flag")).unwrap();
-            fs::write(root.join("hang.flag"), "").unwrap();
-            secure(&root.join("hang.flag"));
-            assert_secured("hang flag", &root.join("hang.flag"));
-            let hang_started = std::time::Instant::now();
-            let Err(error) = timeout(HANG_LEG, Connector::start(&plan))
-                .await
-                .expect("startup hang exceeded its deadline")
-            else {
-                panic!("hanging fake reached readiness");
-            };
-            assert_eq!(error, ConnectorError::Readiness);
-            assert_gone(&witness_path, 4);
-            // Revocation during a hanging start aborts it before the readiness bound.
-            let retired = arxd::service::Shutdown::default();
-            let revoked = arxd::service::Shutdown::default();
-            let revoke = {
-                let revoked = revoked.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    revoked.cancel();
-                })
-            };
-            let revoke_started = std::time::Instant::now();
-            let mut held = None;
-            let Err(error) = timeout(
-                HANG_LEG,
-                Connector::start_cancellable(&plan, &retired, &revoked, &mut held),
+            let witness_path = root.join("fake-witness.txt");
+            assert!(matches!(
+                timeout(LEG, Connector::start(&plan)).await.unwrap(),
+                Err(ConnectorError::BinaryReceipt)
+            ));
+            plan.binary_receipt = binary_receipt;
+            plan.origin_name = &wrong_name;
+            assert!(matches!(
+                timeout(LEG, Connector::start(&plan)).await.unwrap(),
+                Err(ConnectorError::Origin)
+            ));
+            plan.origin_name = &origin_name;
+            assert!(!witness_path.exists());
+            let wrong_probe = [(hostnames[0].clone(), "/.arxcovo/route/wrong".into())];
+            plan.probes = &wrong_probe;
+            assert!(matches!(
+                Connector::start(&plan).await,
+                Err(ConnectorError::Origin)
+            ));
+            let probe = [(hostnames[0].clone(), "/.arxcovo/route/fixture".into())];
+            plan.probes = &probe;
+            let (publish_elapsed, unpublish_elapsed) = assert_connector_publish_and_stop(
+                &plan,
+                &route,
+                &fake,
+                &app_status,
+                (&witness_path, origin_port.get(), &ca_path),
             )
-            .await
-            .expect("revoked start exceeded its deadline") else {
-                panic!("revoked fake reached readiness");
-            };
-            revoke.await.unwrap();
-            // `Origin`, not `Readiness`: revocation ended the start first.
-            assert_eq!(error, ConnectorError::Origin);
-            assert!(held.is_none(), "revoked start left an unsettled child");
-            assert_gone(&witness_path, 5);
-            // Each launch, including the crash/retry, hang and revoked-start
-            // legs, saw a protected config created for it.
-            let witness = fs::read_to_string(&witness_path).unwrap();
-            assert!(
-                witness.lines().all(|line| line.ends_with("|true|true")),
-                "a generated config lacked a protected DACL"
-            );
-            assert_eq!(fake.state.lock().unwrap().post_count, 1);
-            eprintln!(
-                "Publication hang timing: refused {:?}, revoked {:?}",
-                hang_started.elapsed(),
-                revoke_started.elapsed()
-            );
-            // A failed config write is removed through the writer's own handle. Each
-            // schedule's probe runs while that exclusive writer is still open.
-            let ingress_files = || {
-                fs::read_dir(root)
-                    .unwrap()
-                    .filter_map(|entry| {
-                        let path = entry.unwrap().path();
-                        path.file_name()
-                            .unwrap()
-                            .to_string_lossy()
-                            .starts_with("ingress-")
-                            .then_some(path)
-                    })
-                    .collect::<Vec<_>>()
-            };
-            assert!(ingress_files().is_empty());
-            let failed_write = |probe: Box<dyn FnOnce(&Path) + Send>| async {
-                *super::publish::connector::FAILED_WRITE_PROBE
-                    .lock()
-                    .unwrap() = Some(probe);
-                super::publish::connector::FAIL_CONFIG_WRITE
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                match timeout(LEG, Connector::start(&plan))
-                    .await
-                    .expect("failed config write exceeded its deadline")
-                {
-                    Err(error) => error,
-                    Ok(_) => panic!("a failed config write reached the connector"),
-                }
-            };
-            // A same-login reader denying delete sharing cannot open the file.
-            let probed: Probed = Arc::default();
-            let reader = probed.clone();
-            let error = failed_write(Box::new(move |path: &Path| {
-                use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-                *reader.lock().unwrap() = Some(
-                    fs::OpenOptions::new()
-                        .read(true)
-                        .share_mode(FILE_SHARE_READ)
-                        .open(path)
-                        .map(drop),
-                );
-            }))
             .await;
-            assert_eq!(error, ConnectorError::Custody);
-            let opened = probed.lock().unwrap().take().expect("probe ran");
-            assert!(opened.is_err(), "a reader opened the failed config");
-            assert!(
-                ingress_files().is_empty(),
-                "a failed config write left its file"
-            );
-            // A same-login metadata change marks the open file read-only.
-            let probed: Probed = Arc::default();
-            let marker = probed.clone();
-            let error = failed_write(Box::new(move |path: &Path| {
-                let mut permissions = fs::metadata(path).unwrap().permissions();
-                permissions.set_readonly(true);
-                *marker.lock().unwrap() = Some(fs::set_permissions(path, permissions));
-            }))
+            assert_connector_crash_retry(
+                root,
+                &plan,
+                &witness_path,
+                &fake,
+                publish_elapsed,
+                unpublish_elapsed,
+            )
             .await;
-            let probe_result = probed.lock().unwrap().take().expect("probe ran");
-            assert!(
-                probe_result.is_ok(),
-                "the read-only probe did not apply: {probe_result:?}"
-            );
-            assert_eq!(error, ConnectorError::Custody);
-            assert!(
-                ingress_files().is_empty(),
-                "a read-only failed config was left"
-            );
-            // A removal that cannot be confirmed is a typed cleanup failure. The
-            // extended class is reported unsupported, so the real classic
-            // same-handle disposition runs and refuses the read-only file. The
-            // residue keeps private custody and no connector is launched.
-            super::publish::windows::EXTENDED_UNSUPPORTED
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            let probed: Probed = Arc::default();
-            let marker = probed.clone();
-            let error = failed_write(Box::new(move |path: &Path| {
-                let mut permissions = fs::metadata(path).unwrap().permissions();
-                permissions.set_readonly(true);
-                *marker.lock().unwrap() = Some(fs::set_permissions(path, permissions));
-            }))
-            .await;
-            let probe_result = probed.lock().unwrap().take().expect("probe ran");
-            assert!(
-                probe_result.is_ok(),
-                "the read-only probe did not apply: {probe_result:?}"
-            );
-            assert!(
-                !super::publish::windows::EXTENDED_UNSUPPORTED
-                    .load(std::sync::atomic::Ordering::SeqCst),
-                "the disposition was never attempted"
-            );
-            assert_eq!(error, ConnectorError::ResidueUnremoved);
-            let residue = ingress_files();
-            assert_eq!(residue.len(), 1, "the unremoved residue is not visible");
-            assert_secured("unremoved ingress residue", &residue[0]);
-            let mut permissions = fs::metadata(&residue[0]).unwrap().permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            permissions.set_readonly(false);
-            fs::set_permissions(&residue[0], permissions).unwrap();
-            fs::remove_file(&residue[0]).unwrap();
-            assert_gone(&witness_path, 5);
+            assert_connector_hang_and_revocation(root, &plan, &witness_path, &fake).await;
+            assert_connector_failed_write_cleanup(root, &plan, &witness_path).await;
             origin_task.abort();
         }
 
@@ -1719,6 +1753,159 @@ mod vm {
             assert_ne!(code, 259, "fake connector child is still active");
         }
 
+        fn respond_tls_origin_request(raw: &str, payload: &[u8], etag: &str) -> Option<String> {
+            let mut lines = raw.lines();
+            let path = lines
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let headers: Vec<(&str, &str)> = lines
+                .filter_map(|line| line.split_once(':').map(|(k, v)| (k, v.trim())))
+                .collect();
+            let hdr = |name: &str| {
+                headers
+                    .iter()
+                    .rev()
+                    .find_map(|(k, v)| k.eq_ignore_ascii_case(name).then_some(*v))
+            };
+            let host = hdr("host").unwrap_or("");
+            let resp = match (host, path) {
+                (ORIGIN_NAME, "/arx-health") => {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into()
+                }
+                ("api.example.invalid", "/whoami") => {
+                    let body = format!(
+                        "service=api;client={}",
+                        hdr("cf-connecting-ip").unwrap_or("127.0.0.1")
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+                ("app.example.invalid", "/blob") => {
+                    let allow_range = hdr("if-range").is_none_or(|ir| ir == etag);
+                    if let Some(spec) = hdr("range").filter(|_| allow_range) {
+                        let (s, e) = spec
+                            .strip_prefix("bytes=")
+                            .unwrap_or("")
+                            .split_once('-')
+                            .unwrap_or(("999", "999"));
+                        let (start, end) = (
+                            s.parse().unwrap_or(usize::MAX),
+                            e.parse().unwrap_or(usize::MAX),
+                        );
+                        if start < payload.len() && start <= end {
+                            let end = end.min(payload.len() - 1);
+                            let slice = &payload[start..=end];
+                            let body = std::str::from_utf8(slice).unwrap();
+                            format!(
+                                "HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                payload.len(),
+                                slice.len()
+                            )
+                        } else {
+                            format!(
+                                "HTTP/1.1 416 Range Not Satisfiable\r\nETag: {etag}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                payload.len()
+                            )
+                        }
+                    } else {
+                        let body = std::str::from_utf8(payload).unwrap();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nETag: {etag}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            payload.len()
+                        )
+                    }
+                }
+                _ => return None,
+            };
+            Some(resp)
+        }
+
+        async fn assert_tls_origin_dispatch_and_ranges(
+            port: u16,
+            connector: &tokio_rustls::TlsConnector,
+            payload: &[u8],
+            etag: &str,
+        ) {
+            let get = |host: &str, path: &str, extra: &str| {
+                let connector = connector.clone();
+                let raw_req = format!(
+                    "GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: close\r\n\r\n"
+                );
+                async move {
+                    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                        .await
+                        .unwrap();
+                    let server_name =
+                        rustls::pki_types::ServerName::try_from(ORIGIN_NAME.to_owned()).unwrap();
+                    let mut tls = connector.connect(server_name, tcp).await.unwrap();
+                    tls.write_all(raw_req.as_bytes()).await.unwrap();
+                    let mut out = Vec::new();
+                    let _ = tls.read_to_end(&mut out).await;
+                    String::from_utf8(out).unwrap()
+                }
+            };
+            let health = get(ORIGIN_NAME, "/arx-health", "").await;
+            assert!(
+                health.starts_with("HTTP/1.1 200 OK\r\n") && health.ends_with("\r\n\r\nok"),
+                "{health}"
+            );
+            let api = get(
+                "api.example.invalid",
+                "/whoami",
+                "X-Forwarded-For: 1.2.3.4\r\nCF-Connecting-IP: 203.0.113.42\r\n",
+            )
+            .await;
+            assert!(
+                api.starts_with("HTTP/1.1 200 OK\r\n")
+                    && api.ends_with("\r\n\r\nservice=api;client=203.0.113.42")
+                    && !api.contains("1.2.3.4"),
+                "{api}"
+            );
+            let unknown = get("evil.example.invalid", "/", "").await;
+            assert!(unknown.is_empty(), "unknown Host must be closed: {unknown}");
+            let partial = get(
+                "app.example.invalid",
+                "/blob",
+                &format!("Range: bytes=4-11\r\nIf-Range: {etag}\r\n"),
+            )
+            .await;
+            assert!(
+                partial.starts_with("HTTP/1.1 206 Partial Content\r\n")
+                    && partial.contains("Accept-Ranges: bytes\r\n")
+                    && partial.contains("Content-Range: bytes 4-11/26\r\n")
+                    && partial.contains("Content-Length: 8\r\n"),
+                "{partial}"
+            );
+            let body = partial.split_once("\r\n\r\n").unwrap().1;
+            assert_eq!(body.as_bytes(), b"efghijkl");
+            assert_eq!(
+                Sha256::digest(body.as_bytes()),
+                Sha256::digest(&payload[4..=11])
+            );
+            let mismatch = get(
+                "app.example.invalid",
+                "/blob",
+                "Range: bytes=4-11\r\nIf-Range: \"stale\"\r\n",
+            )
+            .await;
+            assert!(mismatch.starts_with("HTTP/1.1 200 OK\r\n"), "{mismatch}");
+            assert_eq!(
+                mismatch.split_once("\r\n\r\n").unwrap().1.as_bytes(),
+                payload
+            );
+            let oob = get("app.example.invalid", "/blob", "Range: bytes=100-120\r\n").await;
+            assert!(
+                oob.starts_with("HTTP/1.1 416 Range Not Satisfiable\r\n")
+                    && oob.contains("Content-Range: bytes */26\r\n")
+                    && oob.contains("Content-Length: 0\r\n")
+                    && oob.split_once("\r\n\r\n").unwrap().1.is_empty(),
+                "{oob}"
+            );
+        }
+
         /// Verifies controlled Host dispatch, forwarding header trust, and
         /// deterministic HTTP 206/416 range responses over one verified TLS
         /// loopback listener with custodied CA and pinned `originServerName`.
@@ -1739,9 +1926,8 @@ mod vm {
                 .unwrap()
                 .signed_by(&key, &ca)
                 .unwrap();
-            let ca_pem = encode_ca_pem(ca.der());
             let ca_path = temp.path().join("origin-ca.pem");
-            fs::write(&ca_path, ca_pem.as_bytes()).unwrap();
+            fs::write(&ca_path, encode_ca_pem(ca.der()).as_bytes()).unwrap();
             let tls_server = ServerConfig::builder_with_provider(Arc::new(
                 rustls::crypto::ring::default_provider(),
             ))
@@ -1774,85 +1960,13 @@ mod vm {
                         if n == 0 {
                             return;
                         }
-                        let raw = String::from_utf8_lossy(&buf[..n]);
-                        let mut lines = raw.lines();
-                        let path = lines
-                            .next()
-                            .and_then(|l| l.split_whitespace().nth(1))
-                            .unwrap_or("/");
-                        let mut host = "";
-                        let mut range: Option<&str> = None;
-                        let mut if_range: Option<&str> = None;
-                        let mut cf_ip: Option<&str> = None;
-                        let mut xff: Option<&str> = None;
-                        for line in lines {
-                            if let Some((k, v)) = line.split_once(':') {
-                                let v = v.trim();
-                                if k.eq_ignore_ascii_case("host") {
-                                    host = v;
-                                } else if k.eq_ignore_ascii_case("range") {
-                                    range = Some(v);
-                                } else if k.eq_ignore_ascii_case("if-range") {
-                                    if_range = Some(v);
-                                } else if k.eq_ignore_ascii_case("cf-connecting-ip") {
-                                    cf_ip = Some(v);
-                                } else if k.eq_ignore_ascii_case("x-forwarded-for") {
-                                    xff = Some(v);
-                                }
-                            }
+                        if let Some(resp) = respond_tls_origin_request(
+                            &String::from_utf8_lossy(&buf[..n]),
+                            PAYLOAD,
+                            ETAG,
+                        ) {
+                            let _ = stream.write_all(resp.as_bytes()).await;
                         }
-                        let resp = match (host, path) {
-                            (ORIGIN_NAME, "/arx-health") => {
-                                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
-                                    .into()
-                            }
-                            ("api.example.invalid", "/whoami") => {
-                                // Only canonical CF-Connecting-IP is forwarded; spoofed XFF is replaced.
-                                let ip = cf_ip.unwrap_or("127.0.0.1");
-                                let _ = xff;
-                                let body = format!("service=api;client={ip}");
-                                format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                    body.len()
-                                )
-                            }
-                            ("app.example.invalid", "/blob") => {
-                                let allow_range = if_range.is_none_or(|ir| ir == ETAG);
-                                if let Some(spec) = range.filter(|_| allow_range) {
-                                    let bytes_spec = spec.strip_prefix("bytes=").unwrap_or("");
-                                    let (s, e) = bytes_spec.split_once('-').unwrap_or(("999", "999"));
-                                    let start = s.parse::<usize>().unwrap_or(usize::MAX);
-                                    let end = e.parse::<usize>().unwrap_or(usize::MAX);
-                                    if start < PAYLOAD.len() && start <= end {
-                                        let end = end.min(PAYLOAD.len() - 1);
-                                        let slice = &PAYLOAD[start..=end];
-                                        let body = std::str::from_utf8(slice).unwrap();
-                                        format!(
-                                            "HTTP/1.1 206 Partial Content\r\nETag: {ETAG}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                            PAYLOAD.len(),
-                                            slice.len()
-                                        )
-                                    } else {
-                                        format!(
-                                            "HTTP/1.1 416 Range Not Satisfiable\r\nETag: {ETAG}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                                            PAYLOAD.len()
-                                        )
-                                    }
-                                } else {
-                                    let body = std::str::from_utf8(PAYLOAD).unwrap();
-                                    format!(
-                                        "HTTP/1.1 200 OK\r\nETag: {ETAG}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                        PAYLOAD.len()
-                                    )
-                                }
-                            }
-                            _ => {
-                                // Unknown Host -> nginx 444 behavior (close without HTTP response).
-                                let _ = stream.shutdown().await;
-                                return;
-                            }
-                        };
-                        let _ = stream.write_all(resp.as_bytes()).await;
                         let _ = stream.shutdown().await;
                     });
                 }
@@ -1870,99 +1984,7 @@ mod vm {
                 .with_no_client_auth(),
             );
             let connector = tokio_rustls::TlsConnector::from(client_cfg);
-
-            let request = |raw_req: String| {
-                let connector = connector.clone();
-                async move {
-                    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
-                        .await
-                        .unwrap();
-                    let server_name =
-                        rustls::pki_types::ServerName::try_from(ORIGIN_NAME.to_owned()).unwrap();
-                    let mut tls = connector.connect(server_name, tcp).await.unwrap();
-                    tls.write_all(raw_req.as_bytes()).await.unwrap();
-                    let mut out = Vec::new();
-                    let _ = tls.read_to_end(&mut out).await;
-                    String::from_utf8(out).unwrap()
-                }
-            };
-
-            // 1. Reserved readiness Host returns 200 OK.
-            let health = request(format!(
-                "GET /arx-health HTTP/1.1\r\nHost: {ORIGIN_NAME}\r\nConnection: close\r\n\r\n"
-            ))
-            .await;
-            assert!(health.starts_with("HTTP/1.1 200 OK\r\n"), "{health}");
-            assert!(health.ends_with("\r\n\r\nok"), "{health}");
-
-            // 2. Host 1 dispatches to api and ignores spoofed X-Forwarded-For.
-            let api = request(
-                "GET /whoami HTTP/1.1\r\nHost: api.example.invalid\r\nX-Forwarded-For: 1.2.3.4\r\nCF-Connecting-IP: 203.0.113.42\r\nConnection: close\r\n\r\n"
-                    .into(),
-            )
-            .await;
-            assert!(api.starts_with("HTTP/1.1 200 OK\r\n"), "{api}");
-            assert!(
-                api.ends_with("\r\n\r\nservice=api;client=203.0.113.42"),
-                "{api}"
-            );
-            assert!(!api.contains("1.2.3.4"), "{api}");
-
-            // 3. Unknown Host is rejected with connection close (444).
-            let unknown = request(
-                "GET / HTTP/1.1\r\nHost: evil.example.invalid\r\nConnection: close\r\n\r\n".into(),
-            )
-            .await;
-            assert!(unknown.is_empty(), "unknown Host must be closed: {unknown}");
-
-            // 4. Deterministic 206 Partial Content with matching If-Range and SHA-256 check.
-            let partial = request(format!(
-                "GET /blob HTTP/1.1\r\nHost: app.example.invalid\r\nRange: bytes=4-11\r\nIf-Range: {ETAG}\r\nConnection: close\r\n\r\n"
-            ))
-            .await;
-            assert!(
-                partial.starts_with("HTTP/1.1 206 Partial Content\r\n"),
-                "{partial}"
-            );
-            assert!(partial.contains("Accept-Ranges: bytes\r\n"), "{partial}");
-            assert!(
-                partial.contains("Content-Range: bytes 4-11/26\r\n"),
-                "{partial}"
-            );
-            assert!(partial.contains("Content-Length: 8\r\n"), "{partial}");
-            let body = partial.split_once("\r\n\r\n").unwrap().1;
-            assert_eq!(body.as_bytes(), b"efghijkl");
-            assert_eq!(
-                Sha256::digest(body.as_bytes()),
-                Sha256::digest(&PAYLOAD[4..=11])
-            );
-
-            // 5. If-Range mismatch returns 200 OK with full payload.
-            let mismatch = request(
-                "GET /blob HTTP/1.1\r\nHost: app.example.invalid\r\nRange: bytes=4-11\r\nIf-Range: \"stale\"\r\nConnection: close\r\n\r\n"
-                    .into(),
-            )
-            .await;
-            assert!(mismatch.starts_with("HTTP/1.1 200 OK\r\n"), "{mismatch}");
-            assert_eq!(
-                mismatch.split_once("\r\n\r\n").unwrap().1.as_bytes(),
-                PAYLOAD
-            );
-
-            // 6. Unsatisfiable range returns 416 with Content-Range: bytes */26 and empty body.
-            let oob = request(
-                "GET /blob HTTP/1.1\r\nHost: app.example.invalid\r\nRange: bytes=100-120\r\nConnection: close\r\n\r\n"
-                    .into(),
-            )
-            .await;
-            assert!(
-                oob.starts_with("HTTP/1.1 416 Range Not Satisfiable\r\n"),
-                "{oob}"
-            );
-            assert!(oob.contains("Content-Range: bytes */26\r\n"), "{oob}");
-            assert!(oob.contains("Content-Length: 0\r\n"), "{oob}");
-            assert!(oob.split_once("\r\n\r\n").unwrap().1.is_empty());
-
+            assert_tls_origin_dispatch_and_ranges(port, &connector, PAYLOAD, ETAG).await;
             server.abort();
         }
     }

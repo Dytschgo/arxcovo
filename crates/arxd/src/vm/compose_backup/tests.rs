@@ -384,6 +384,47 @@ fn attributed_cleanup_preserves_concurrent_replacement() {
     }
 }
 
+fn assert_managed_backup_crash_and_hardlink_cleanup(
+    managed: &mut ManagedBackupDir,
+    bytes: &[u8],
+    sha: [u8; 32],
+) {
+    let op_crash = [0x41; 16];
+    let b_crash = [0x42; 16];
+    let mut w_crash = managed.begin_staging(op_crash).unwrap();
+    w_crash.write_chunk(bytes).unwrap();
+    let crashed = w_crash
+        .finish_and_publish(b_crash, bytes.len() as u64, sha)
+        .unwrap();
+    let crashed_witness = crashed.witness;
+    drop(crashed.hold);
+    assert!(managed.settled_path(b_crash).unwrap().exists());
+    assert!(managed.staging_path(op_crash).unwrap().exists());
+    assert!(
+        managed
+            .cleanup_partial_staging(op_crash, b_crash, Some(crashed_witness))
+            .unwrap()
+    );
+    assert!(!managed.settled_path(b_crash).unwrap().exists());
+    assert!(!managed.staging_path(op_crash).unwrap().exists());
+    managed.publish_link = |_, _, _| Err(std::io::ErrorKind::Unsupported.into());
+    let mut writer = managed.begin_staging(op_crash).unwrap();
+    let witness = writer.witness();
+    writer.write_chunk(bytes).unwrap();
+    assert_eq!(
+        writer
+            .finish_and_publish(b_crash, bytes.len() as u64, sha)
+            .err(),
+        Some(PublishError::HardLinkUnavailable)
+    );
+    assert!(!managed.settled_path(b_crash).unwrap().exists());
+    assert!(
+        managed
+            .cleanup_partial_staging(op_crash, b_crash, Some(witness))
+            .unwrap()
+    );
+}
+
 #[test]
 fn managed_backup_dir_enforces_size_exclusive_leaf_held_handle_and_restore_disjointness() {
     let state_root = tempfile::tempdir().unwrap();
@@ -434,8 +475,6 @@ fn managed_backup_dir_enforces_size_exclusive_leaf_held_handle_and_restore_disjo
         fs::read(&foreign_settled).unwrap(),
         b"foreign-settled-bytes"
     );
-    // Reconciler removes the attributed staging leaf, refuses to delete the
-    // foreign settled leaf (identity mismatch), and returns false (stays charged).
     assert!(
         !managed
             .cleanup_partial_staging(op_occ, b_occ, Some(occ_witness))
@@ -461,8 +500,6 @@ fn managed_backup_dir_enforces_size_exclusive_leaf_held_handle_and_restore_disjo
     assert!(settled_path.exists());
     #[cfg(windows)]
     {
-        // While the handle is held, external write and delete are denied
-        // while read-only inspection succeeds.
         assert!(OpenOptions::new().write(true).open(&settled_path).is_err());
         assert!(fs::remove_file(&settled_path).is_err());
         assert!(open_readonly_no_reparse(&settled_path).is_ok());
@@ -485,40 +522,7 @@ fn managed_backup_dir_enforces_size_exclusive_leaf_held_handle_and_restore_disjo
 
     // 5. Unpublished settled leaf whose identity matches recorded witness IS
     // removed by attributed cleanup (simulating commit failure after link).
-    let op_crash = [0x41; 16];
-    let b_crash = [0x42; 16];
-    let mut w_crash = managed.begin_staging(op_crash).unwrap();
-    w_crash.write_chunk(&bytes).unwrap();
-    let crashed = w_crash
-        .finish_and_publish(b_crash, bytes.len() as u64, sha)
-        .unwrap();
-    let crashed_witness = crashed.witness;
-    drop(crashed.hold); // Drop without finish_committed (commit failed).
-    assert!(managed.settled_path(b_crash).unwrap().exists());
-    assert!(managed.staging_path(op_crash).unwrap().exists());
-    assert!(
-        managed
-            .cleanup_partial_staging(op_crash, b_crash, Some(crashed_witness))
-            .unwrap()
-    );
-    assert!(!managed.settled_path(b_crash).unwrap().exists());
-    assert!(!managed.staging_path(op_crash).unwrap().exists());
-    managed.publish_link = |_, _, _| Err(std::io::ErrorKind::Unsupported.into());
-    let mut writer = managed.begin_staging(op_crash).unwrap();
-    let witness = writer.witness();
-    writer.write_chunk(&bytes).unwrap();
-    assert_eq!(
-        writer
-            .finish_and_publish(b_crash, bytes.len() as u64, sha)
-            .err(),
-        Some(PublishError::HardLinkUnavailable)
-    );
-    assert!(!managed.settled_path(b_crash).unwrap().exists());
-    assert!(
-        managed
-            .cleanup_partial_staging(op_crash, b_crash, Some(witness))
-            .unwrap()
-    );
+    assert_managed_backup_crash_and_hardlink_cleanup(&mut managed, &bytes, sha);
 }
 
 fn assert_managed_backup_offline_restore(

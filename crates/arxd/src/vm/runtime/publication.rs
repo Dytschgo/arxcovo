@@ -66,7 +66,7 @@ impl RouteBinding {
             service: self.service.clone(),
             project_slot: self.project_slot,
             service_index: self.service_index,
-            route_slot: self.route_slot,
+            slot: self.route_slot,
         }
     }
 }
@@ -336,7 +336,7 @@ impl Profile {
 #[derive(Clone)]
 pub(crate) struct Origin {
     pub(crate) generation: Id,
-    pub(crate) origin_generation: Id,
+    pub(crate) source_generation: Id,
     pub(crate) boot: Id,
     pub(crate) port: NonZeroU16,
     pub(crate) ca_path: PathBuf,
@@ -428,7 +428,7 @@ impl Retirement {
 
 impl Origin {
     fn name(&self) -> Result<Hostname, Failure> {
-        let plan = StaticOriginIdentity::for_generation(self.origin_generation).provisioning();
+        let plan = StaticOriginIdentity::for_generation(self.source_generation).provisioning();
         Hostname::parse(plan.server_name()).map_err(|_| Failure::OriginUnavailable)
     }
 

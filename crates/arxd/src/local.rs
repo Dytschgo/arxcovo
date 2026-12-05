@@ -147,7 +147,7 @@ impl ClientConfig {
 }
 
 // Credential-query failure is a rejected peer, never an authenticated fallback.
-fn verified_peer<S>(stream: S, identity_matches: Result<bool>) -> Option<S> {
+fn verified_peer<S>(stream: S, identity_matches: &Result<bool>) -> Option<S> {
     match identity_matches {
         Ok(true) => Some(stream),
         _ => None,
@@ -1036,7 +1036,7 @@ mod tests {
         let (rejected, _other) = tokio::io::duplex(128);
         let rejected = verified_peer(
             rejected,
-            Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into()),
+            &Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into()),
         );
         let task = tokio::spawn(run_listener(
             Scripted([Ok(rejected), Ok(Some(server))].into()),

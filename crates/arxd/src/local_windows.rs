@@ -145,7 +145,7 @@ impl super::Acceptor for Listener {
                 Ok(next) => {
                     return Ok(super::verified_peer(
                         std::mem::replace(&mut self.next, next),
-                        Ok(true),
+                        &Ok(true),
                     ));
                 }
                 Err(error) if attempt == 2 => return Err(error),
@@ -213,7 +213,7 @@ pub async fn connect(config: &ClientConfig) -> Result<NamedPipeClient> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum ForegroundBridgeError {
     EndpointMismatch,
     ConnectTimeout,

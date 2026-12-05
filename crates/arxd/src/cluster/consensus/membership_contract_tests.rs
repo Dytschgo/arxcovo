@@ -339,8 +339,136 @@ fn guards(a: &Observation) -> Vec<Precondition<Arx>> {
     ]
 }
 
-async fn body(fixture: &Fixture, scenario: Scenario, end: Instant) -> Result<(), Failure> {
-    let raft = fixture.nodes[0].raft.as_ref().unwrap();
+fn stale_guard_expectation(
+    index: usize,
+    uniform: &Observation,
+    fresh: &Observation,
+) -> Result<(Precondition<Arx>, PreconditionFailed<Arx>, Violation), Failure> {
+    match index {
+        0 => Ok((
+            Precondition::LastMembershipLogId {
+                last_membership_log_id: uniform.effective.0,
+            },
+            PreconditionFailed::LastMembershipLogIdMismatch {
+                expected: uniform.effective.0,
+                actual: fresh.effective.0,
+            },
+            Violation::MembershipRefusalExpected,
+        )),
+        1 => Ok((
+            Precondition::LastLogId {
+                last_log_id: uniform.tail,
+            },
+            PreconditionFailed::LastLogIdMismatch {
+                expected: uniform.tail,
+                actual: fresh.tail,
+            },
+            Violation::TailRefusalExpected,
+        )),
+        _ => {
+            let old = LeaderId {
+                term: fresh
+                    .vote
+                    .leader_id
+                    .term
+                    .checked_sub(1)
+                    .ok_or("no older term")?,
+                node_id: fresh.vote.leader_id.node_id,
+            };
+            Ok((
+                Precondition::CommittedLeaderId {
+                    committed_leader_id: old,
+                },
+                PreconditionFailed::CommittedLeaderIdMismatch {
+                    expected: old,
+                    actual: Some(fresh.vote.leader_id),
+                },
+                Violation::LeaderRefusalExpected,
+            ))
+        }
+    }
+}
+
+async fn verify_stale_guard_refusals(
+    fixture: &Fixture,
+    raft: &openraft::Raft<Arx, SmAdapter>,
+    observations: (&Observation, &Observation),
+    joint_index: u64,
+    target: &Membership<u64, BasicNode>,
+    scenario: Scenario,
+    end: Instant,
+) -> Result<bool, Failure> {
+    let (uniform, joint_obs) = observations;
+    for index in 0..3 {
+        let fresh = fixture.observe(0, joint_index, end).await?;
+        oracle(check(Expectation::Parked(joint_obs), &fresh, None))?;
+        let mut request = guards(&fresh);
+        let (stale, mismatch, violation) = stale_guard_expectation(index, uniform, &fresh)?;
+        request[index] = stale;
+        let omit = matches!(
+            (scenario, index),
+            (Scenario::OmitMembershipGuard, 0)
+                | (Scenario::OmitTailGuard, 1)
+                | (Scenario::OmitLeaderGuard, 2)
+        );
+        if omit {
+            request.remove(index);
+        }
+        let reply = cap(
+            end,
+            raft.append_membership(target.clone(), EntryPayload::Blank, request),
+        )
+        .await?;
+        if omit {
+            let pos = good(reply.as_ref().map(|r| r.log_id))?;
+            let final_obs = fixture.converge(pos, target, joint_index, end).await?;
+            oracle(check(
+                Expectation::Final {
+                    j: joint_obs,
+                    target,
+                },
+                &final_obs,
+                Some(&reply),
+            ))?;
+            let expected = match index {
+                0 => Violation::MembershipRefusalExpected,
+                1 => Violation::TailRefusalExpected,
+                _ => Violation::LeaderRefusalExpected,
+            };
+            return if check(
+                Expectation::Refusal {
+                    j: joint_obs,
+                    mismatch,
+                    violation,
+                },
+                &final_obs,
+                Some(&reply),
+            ) == Err(expected)
+            {
+                Ok(true)
+            } else {
+                Err("omission oracle did not reject exactly".into())
+            };
+        }
+        let after_obs = fixture.observe(0, joint_index, end).await?;
+        oracle(check(
+            Expectation::Refusal {
+                j: joint_obs,
+                mismatch,
+                violation,
+            },
+            &after_obs,
+            Some(&reply),
+        ))?;
+    }
+    Ok(false)
+}
+
+async fn initialize_uniform_four_node_cluster(
+    fixture: &Fixture,
+    raft: &openraft::Raft<Arx, SmAdapter>,
+    end: Instant,
+) -> Result<Observation, Failure> {
     good(
         cap(
             end,
@@ -398,19 +526,15 @@ async fn body(fixture: &Fixture, scenario: Scenario, end: Instant) -> Result<(),
     {
         return Err("uniform setup contents".into());
     }
-    fixture.router.isolated.lock().unwrap().extend([2, 3]);
-    let mut parked = Box::pin(raft.change_membership_if(
-        ChangeMembers::AddVoterIds(BTreeSet::from([2, 3])),
-        true,
-        [guards(&uniform)[0].clone(), guards(&uniform)[2].clone()],
-    ));
-    let first = poll_fn(|cx| {
-        Poll::Ready(std::pin::pin!(tokio::task::unconstrained(parked.as_mut())).poll(cx))
-    })
-    .await;
-    if !first.is_pending() {
-        return Err("single poll unexpectedly Ready".into());
-    }
+    Ok(uniform)
+}
+
+async fn verify_isolated_joint_refusal(
+    fixture: &Fixture,
+    raft: &openraft::Raft<Arx, SmAdapter>,
+    uniform: &Observation,
+    end: Instant,
+) -> Result<(Observation, Membership<u64, BasicNode>), Failure> {
     let joint_obs = cap(end, async {
         loop {
             let obs = fixture.observe(0, 0, end).await?;
@@ -456,12 +580,32 @@ async fn body(fixture: &Fixture, scenario: Scenario, end: Instant) -> Result<(),
     let isolated_obs = fixture.observe(0, 0, end).await?;
     oracle(check(
         Expectation::Isolated {
-            u: &uniform,
+            u: uniform,
             j: &joint_obs,
         },
         &isolated_obs,
         Some(&refused),
     ))?;
+    Ok((joint_obs, target))
+}
+
+async fn body(fixture: &Fixture, scenario: Scenario, end: Instant) -> Result<(), Failure> {
+    let raft = fixture.nodes[0].raft.as_ref().unwrap();
+    let uniform = initialize_uniform_four_node_cluster(fixture, raft, end).await?;
+    fixture.router.isolated.lock().unwrap().extend([2, 3]);
+    let mut parked = Box::pin(raft.change_membership_if(
+        ChangeMembers::AddVoterIds(BTreeSet::from([2, 3])),
+        true,
+        [guards(&uniform)[0].clone(), guards(&uniform)[2].clone()],
+    ));
+    let first = poll_fn(|cx| {
+        Poll::Ready(std::pin::pin!(tokio::task::unconstrained(parked.as_mut())).poll(cx))
+    })
+    .await;
+    if !first.is_pending() {
+        return Err("single poll unexpectedly Ready".into());
+    }
+    let (joint_obs, target) = verify_isolated_joint_refusal(fixture, raft, &uniform, end).await?;
     fixture.router.isolated.lock().unwrap().clear();
     let joint = joint_obs.effective.0.ok_or("missing J id")?;
     let joint_obs = fixture
@@ -494,110 +638,40 @@ async fn body(fixture: &Fixture, scenario: Scenario, end: Instant) -> Result<(),
         &fixture.observe(0, joint.index, end).await?,
         None,
     ))?;
-    for index in 0..3 {
-        let fresh = fixture.observe(0, joint.index, end).await?;
-        oracle(check(Expectation::Parked(&joint_obs), &fresh, None))?;
-        let mut request = guards(&fresh);
-        let (stale, mismatch, violation) = match index {
-            0 => (
-                Precondition::LastMembershipLogId {
-                    last_membership_log_id: uniform.effective.0,
-                },
-                PreconditionFailed::LastMembershipLogIdMismatch {
-                    expected: uniform.effective.0,
-                    actual: fresh.effective.0,
-                },
-                Violation::MembershipRefusalExpected,
-            ),
-            1 => (
-                Precondition::LastLogId {
-                    last_log_id: uniform.tail,
-                },
-                PreconditionFailed::LastLogIdMismatch {
-                    expected: uniform.tail,
-                    actual: fresh.tail,
-                },
-                Violation::TailRefusalExpected,
-            ),
-            _ => {
-                let old = LeaderId {
-                    term: fresh
-                        .vote
-                        .leader_id
-                        .term
-                        .checked_sub(1)
-                        .ok_or("no older term")?,
-                    node_id: fresh.vote.leader_id.node_id,
-                };
-                (
-                    Precondition::CommittedLeaderId {
-                        committed_leader_id: old,
-                    },
-                    PreconditionFailed::CommittedLeaderIdMismatch {
-                        expected: old,
-                        actual: Some(fresh.vote.leader_id),
-                    },
-                    Violation::LeaderRefusalExpected,
-                )
-            }
-        };
-        request[index] = stale;
-        let omit = matches!(
-            (scenario, index),
-            (Scenario::OmitMembershipGuard, 0)
-                | (Scenario::OmitTailGuard, 1)
-                | (Scenario::OmitLeaderGuard, 2)
-        );
-        if omit {
-            request.remove(index);
-        }
-        let reply = cap(
-            end,
-            raft.append_membership(target.clone(), EntryPayload::Blank, request),
-        )
-        .await?;
-        if omit {
-            let pos = good(reply.as_ref().map(|r| r.log_id))?;
-            let final_obs = fixture.converge(pos, &target, joint.index, end).await?;
-            oracle(check(
-                Expectation::Final {
-                    j: &joint_obs,
-                    target: &target,
-                },
-                &final_obs,
-                Some(&reply),
-            ))?;
-            let expected = match index {
-                0 => Violation::MembershipRefusalExpected,
-                1 => Violation::TailRefusalExpected,
-                _ => Violation::LeaderRefusalExpected,
-            };
-            return if check(
-                Expectation::Refusal {
-                    j: &joint_obs,
-                    mismatch,
-                    violation,
-                },
-                &final_obs,
-                Some(&reply),
-            ) == Err(expected)
-            {
-                Ok(())
-            } else {
-                Err("omission oracle did not reject exactly".into())
-            };
-        }
-        let after_obs = fixture.observe(0, joint.index, end).await?;
-        oracle(check(
-            Expectation::Refusal {
-                j: &joint_obs,
-                mismatch,
-                violation,
-            },
-            &after_obs,
-            Some(&reply),
-        ))?;
+    if verify_stale_guard_refusals(
+        fixture,
+        raft,
+        (&uniform, &joint_obs),
+        joint.index,
+        &target,
+        scenario,
+        end,
+    )
+    .await?
+    {
+        return Ok(());
     }
+    submit_and_verify_final_membership(
+        fixture,
+        raft,
+        &joint_obs,
+        joint.index,
+        &target,
+        scenario,
+        end,
+    )
+    .await
+}
+
+async fn submit_and_verify_final_membership(
+    fixture: &Fixture,
+    raft: &openraft::Raft<Arx, SmAdapter>,
+    joint_obs: &Observation,
+    joint_index: u64,
+    target: &Membership<u64, BasicNode>,
+    scenario: Scenario,
+    end: Instant,
+) -> Result<(), Failure> {
     let mut configs = target.get_joint_config().clone();
     let mut nodes = target
         .nodes()
@@ -613,19 +687,18 @@ async fn body(fixture: &Fixture, scenario: Scenario, end: Instant) -> Result<(),
         _ => (),
     }
     let submitted = good(Membership::new(configs, nodes))?;
-    let fresh = fixture.observe(0, joint.index, end).await?;
-    oracle(check(Expectation::Parked(&joint_obs), &fresh, None))?;
+    let fresh = fixture.observe(0, joint_index, end).await?;
+    oracle(check(Expectation::Parked(joint_obs), &fresh, None))?;
     let reply = cap(
         end,
         raft.append_membership(submitted.clone(), EntryPayload::Blank, guards(&fresh)),
     )
     .await?;
     let pos = good(reply.as_ref().map(|r| r.log_id))?;
-    let final_obs = fixture.converge(pos, &submitted, joint.index, end).await?;
-    // Validate unaffected fields separately, preserving saved target for rejection.
+    let final_obs = fixture.converge(pos, &submitted, joint_index, end).await?;
     oracle(check(
         Expectation::Final {
-            j: &joint_obs,
+            j: joint_obs,
             target: &submitted,
         },
         &final_obs,
@@ -633,8 +706,8 @@ async fn body(fixture: &Fixture, scenario: Scenario, end: Instant) -> Result<(),
     ))?;
     let result = check(
         Expectation::Final {
-            j: &joint_obs,
-            target: &target,
+            j: joint_obs,
+            target,
         },
         &final_obs,
         Some(&reply),
@@ -647,9 +720,8 @@ async fn body(fixture: &Fixture, scenario: Scenario, end: Instant) -> Result<(),
     if result != expected {
         return Err(format!("final oracle: {result:?}, expected {expected:?}"));
     }
-    // Lost-reply readback: discard successful response, observe without another write.
     drop(reply);
-    let readback = fixture.observe(0, joint.index, end).await?;
+    let readback = fixture.observe(0, joint_index, end).await?;
     if readback.tail != final_obs.tail
         || readback.effective != final_obs.effective
         || readback.applied != final_obs.applied

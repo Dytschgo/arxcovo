@@ -367,87 +367,129 @@ fn posix_custody_cannot_name_a_plan_input() {
 }
 
 /// The positive path uses a fixture build pinned through the private seam.
-/// Every mismatch keeps the same digest, bytes, identity or pin where it
-/// can, so only the binding under test refuses it.
 #[cfg(windows)]
-#[test]
-fn admission_binds_the_held_objects_to_the_exact_plan_inputs() {
-    use crate::vm::qemu_args::{BootPurpose, BootRecipe, SerialName, StaticNetwork};
+fn assert_plan_input_mismatches(
+    admit_plan: &impl Fn(
+        &Artifact,
+        &Artifact,
+        EgressEvidence<'_>,
+    ) -> Result<QualifiedEgressBinary, EgressRefusal>,
+    held: (&Artifact, &Artifact),
+    identities: (FileIdentity, ArtifactPin, FileIdentity, ArtifactPin),
+    twins: (&CustodiedPolicy, &HeldExecutable, &HeldExecutable),
+    evidence: EgressEvidence<'_>,
+) {
     use EgressRefusal::*;
-    let dir = fixtures::private_dir();
-    let twin = fixtures::private_dir();
-    let body = fixtures::policy_text();
-    let policy_pin = fixtures::write_private(dir.path(), "policy.txt", body.as_bytes());
-    fixtures::write_private(twin.path(), "policy.txt", body.as_bytes());
-    let custodied = CustodiedPolicy::open(dir.path(), "policy.txt", policy_pin).unwrap();
-    let same_digest = CustodiedPolicy::open(twin.path(), "policy.txt", policy_pin).unwrap();
-    let exe_pin = fixtures::write_executable(dir.path(), "qemu.exe", b"patched qemu");
-    fixtures::write_executable(twin.path(), "qemu.exe", b"patched qemu");
-    let other_pin = fixtures::write_executable(dir.path(), "other.exe", b"other qemu");
-    let executable = HeldExecutable::open(&dir.path().join("qemu.exe"), exe_pin).unwrap();
-    let copy = HeldExecutable::open(&twin.path().join("qemu.exe"), exe_pin).unwrap();
-    let other = HeldExecutable::open(&dir.path().join("other.exe"), other_pin).unwrap();
+    let (image, policy) = held;
+    let (policy_id, policy_pin, exe_id, exe_pin) = identities;
+    let (same_digest, copy, other) = twins;
+    let held_policy_path = policy
+        .path_for(ArtifactRole::PublicEgressPolicy)
+        .unwrap()
+        .as_str()
+        .to_owned();
+    let held_image_path = image
+        .path_for(ArtifactRole::PublicEgressQemu)
+        .unwrap()
+        .as_str()
+        .to_owned();
+    let advertise = |role, path: &str, identity, pin| {
+        Artifact::new(role, LocalPath::parse(path).unwrap())
+            .unwrap()
+            .with_identity(identity)
+            .with_pin(pin)
+    };
+    let fake = FileIdentity {
+        volume: 1,
+        file: [7; 16],
+    };
+    let twin_policy = same_digest.artifact().unwrap();
+    let copy_image = copy.artifact().unwrap();
+    let (policy_role, image_role) = (
+        ArtifactRole::PublicEgressPolicy,
+        ArtifactRole::PublicEgressQemu,
+    );
+    let twin_policy_path = twin_policy.path_for(policy_role).unwrap().as_str();
+    let copy_image_path = copy_image.path_for(image_role).unwrap().as_str();
+    let case_policy = advertise(
+        policy_role,
+        &held_policy_path.replace("policy.txt", "POLICY.TXT"),
+        policy_id,
+        policy_pin,
+    );
+    let moved_policy = advertise(policy_role, twin_policy_path, policy_id, policy_pin);
+    let forged_policy = advertise(policy_role, &held_policy_path, fake, policy_pin);
+    let case_image = advertise(
+        image_role,
+        &held_image_path.replace("qemu.exe", "QEMU.EXE"),
+        exe_id,
+        exe_pin,
+    );
+    let moved_image = advertise(image_role, copy_image_path, exe_id, exe_pin);
+    let forged_image = advertise(image_role, &held_image_path, fake, exe_pin);
+    let cases = [
+        (
+            image,
+            &case_policy,
+            PolicyMismatch,
+            "policy path in another case",
+        ),
+        (
+            image,
+            &moved_policy,
+            PolicyMismatch,
+            "policy path of the twin",
+        ),
+        (
+            image,
+            &forged_policy,
+            PolicyMismatch,
+            "forged policy identity",
+        ),
+        (
+            &case_image,
+            policy,
+            BinaryMismatch,
+            "image path in another case",
+        ),
+        (
+            &moved_image,
+            policy,
+            BinaryMismatch,
+            "image path of the copy",
+        ),
+        (
+            &forged_image,
+            policy,
+            BinaryMismatch,
+            "forged image identity",
+        ),
+    ];
+    for (img, pol, refusal, label) in cases {
+        assert_eq!(admit_plan(img, pol, evidence), Err(refusal), "{label}");
+    }
+    let other_image = other.artifact().unwrap();
+    let faithful = EgressEvidence {
+        executable: Some(other),
+        ..evidence
+    };
+    assert_eq!(
+        admit_plan(&other_image, policy, faithful),
+        Err(BinaryMismatch)
+    );
+}
 
-    let lease = OriginPortLease::acquire().unwrap();
-    let artifact = |role, path: &str| Artifact::new(role, LocalPath::parse(path).unwrap()).unwrap();
-    let policy = custodied.artifact().unwrap();
-    let image = executable.artifact().unwrap();
-    let data = artifact(ArtifactRole::Data, "D:/egress/share");
-    let firmware = artifact(ArtifactRole::FirmwareCode, "D:/firmware/code.fd");
-    let vars = artifact(ArtifactRole::StaticVars, "D:/vm/vars.fd");
-    let disk = artifact(ArtifactRole::StaticDisk, "D:/vm/disk.qcow2");
-    let header = fixtures::qcow2_header();
-    let serial = SerialName::generate().unwrap();
-    let recipe = |image, policy| BootRecipe {
-        image,
-        data: &data,
-        firmware: &firmware,
-        vars: &vars,
-        disk: &disk,
-        disk_header: &header,
-        backing: None,
-        backing_header: None,
-        serial: &serial,
-        boot: BootPurpose::InstalledStaticWeb(&lease, StaticNetwork::PublicEgress(policy)),
-        ram_mib: 4096,
-        vcpus: 2,
-    };
-    let sealed = recipe(&image, &policy);
-    let plan = sealed.plan().unwrap();
-    let route = fixtures::route();
-    let configured = EgressBinaryPin {
-        qemu: exe_pin,
-        receipt: pin(3),
-    };
-    let reviewed = review(configured);
-    let enrolled = fixtures::profile(Some((policy_pin, configured)));
-    let evidence = EgressEvidence {
-        policy: Some(&custodied),
-        profile: Some(&enrolled),
-        route: Some(&route),
-        executable: Some(&executable),
-        bound: Some(EgressMode::PublicOnly),
-        registry: None,
-    };
-    assert_eq!(
-        admit_against(&plan, evidence, &reviewed).map(QualifiedEgressBinary::pin),
-        Ok(configured)
-    );
-    let fixture = sealed
-        .open_minimal_fixture(
-            EgressMode::Open,
-            Some(qualification::SealProfile::OpenMinimal),
-        )
-        .unwrap();
-    assert_eq!(
-        admit_against(&fixture, evidence, &reviewed),
-        Err(EgressRefusal::PlanMismatch)
-    );
-    assert_eq!(
-        admit(&plan, evidence),
-        Err(EgressRefusal::BinaryUnqualified)
-    );
-    // Real validated profiles that enroll something else.
+#[cfg(windows)]
+fn assert_egress_evidence_refusals(
+    plan: &crate::vm::qemu_args::CommandPlan<'_>,
+    evidence: EgressEvidence<'_>,
+    reviewed: &[ReviewedEgressBuild],
+    pins: (ArtifactPin, ArtifactPin, EgressBinaryPin),
+    twins: (&CustodiedPolicy, &HeldExecutable, &HeldExecutable),
+) {
+    use EgressRefusal::*;
+    let (policy_pin, other_pin, configured) = pins;
+    let (same_digest, copy, other) = twins;
     let unenrolled = fixtures::profile(None);
     let other_policy = fixtures::profile(Some((pin(4), configured)));
     let unrelated = fixtures::profile(Some((
@@ -492,7 +534,7 @@ fn admission_binds_the_held_objects_to_the_exact_plan_inputs() {
         ),
         (
             EgressEvidence {
-                policy: Some(&same_digest),
+                policy: Some(same_digest),
                 ..evidence
             },
             PolicyMismatch,
@@ -500,7 +542,7 @@ fn admission_binds_the_held_objects_to_the_exact_plan_inputs() {
         ),
         (
             EgressEvidence {
-                executable: Some(&copy),
+                executable: Some(copy),
                 ..evidence
             },
             BinaryMismatch,
@@ -508,7 +550,7 @@ fn admission_binds_the_held_objects_to_the_exact_plan_inputs() {
         ),
         (
             EgressEvidence {
-                executable: Some(&other),
+                executable: Some(other),
                 ..evidence
             },
             BinaryMismatch,
@@ -523,128 +565,137 @@ fn admission_binds_the_held_objects_to_the_exact_plan_inputs() {
             "no held executable",
         ),
     ] {
-        assert_eq!(
-            admit_against(&plan, case, &reviewed),
-            Err(refusal),
-            "{label}"
-        );
+        assert_eq!(admit_against(plan, case, reviewed), Err(refusal), "{label}");
     }
-    // Plans whose spelling differs from the held path while they advertise
-    // the held identity and pin, or whose identity is forged.
-    let held_policy_path = policy
-        .path_for(ArtifactRole::PublicEgressPolicy)
-        .unwrap()
-        .as_str()
-        .to_owned();
-    let held_image_path = image
-        .path_for(ArtifactRole::PublicEgressQemu)
-        .unwrap()
-        .as_str()
-        .to_owned();
-    let advertise = |role, path: &str, identity, pin| {
-        Artifact::new(role, LocalPath::parse(path).unwrap())
-            .unwrap()
-            .with_identity(identity)
-            .with_pin(pin)
-    };
-    let fake = FileIdentity {
-        volume: 1,
-        file: [7; 16],
-    };
-    let twin_policy_path = same_digest.artifact().unwrap();
-    let twin_policy_path = twin_policy_path
-        .path_for(ArtifactRole::PublicEgressPolicy)
-        .unwrap()
-        .as_str();
-    let copy_image_path = copy.artifact().unwrap();
-    let copy_image_path = copy_image_path
-        .path_for(ArtifactRole::PublicEgressQemu)
-        .unwrap()
-        .as_str();
-    let policy_role = ArtifactRole::PublicEgressPolicy;
-    let image_role = ArtifactRole::PublicEgressQemu;
-    let case_policy = advertise(
-        policy_role,
-        &held_policy_path.replace("policy.txt", "POLICY.TXT"),
-        custodied.identity(),
-        policy_pin,
-    );
-    let moved_policy = advertise(
-        policy_role,
-        twin_policy_path,
-        custodied.identity(),
-        policy_pin,
-    );
-    let forged_policy = advertise(policy_role, &held_policy_path, fake, policy_pin);
-    let case_image = advertise(
-        image_role,
-        &held_image_path.replace("qemu.exe", "QEMU.EXE"),
-        executable.identity(),
-        exe_pin,
-    );
-    let moved_image = advertise(image_role, copy_image_path, executable.identity(), exe_pin);
-    let forged_image = advertise(image_role, &held_image_path, fake, exe_pin);
-    for (image, policy, refusal, label) in [
-        (
-            &image,
-            &case_policy,
-            PolicyMismatch,
-            "policy path in another case",
-        ),
-        (
-            &image,
-            &moved_policy,
-            PolicyMismatch,
-            "policy path of the twin",
-        ),
-        (
-            &image,
-            &forged_policy,
-            PolicyMismatch,
-            "forged policy identity",
-        ),
-        (
-            &case_image,
-            &policy,
-            BinaryMismatch,
-            "image path in another case",
-        ),
-        (
-            &moved_image,
-            &policy,
-            BinaryMismatch,
-            "image path of the copy",
-        ),
-        (
-            &forged_image,
-            &policy,
-            BinaryMismatch,
-            "forged image identity",
-        ),
-    ] {
-        let sealed = recipe(image, policy);
-        let plan = sealed.plan().unwrap();
-        assert_eq!(
-            admit_against(&plan, evidence, &reviewed),
-            Err(refusal),
-            "{label}"
-        );
+}
+
+/// Every mismatch keeps the same digest, bytes, identity or pin where it
+/// can, so only the binding under test refuses it.
+#[cfg(windows)]
+fn build_egress_static_artifacts() -> (Artifact, Artifact, Artifact, Artifact) {
+    let artifact = |role, path: &str| Artifact::new(role, LocalPath::parse(path).unwrap()).unwrap();
+    (
+        artifact(ArtifactRole::Data, "D:/egress/share"),
+        artifact(ArtifactRole::FirmwareCode, "D:/firmware/code.fd"),
+        artifact(ArtifactRole::StaticVars, "D:/vm/vars.fd"),
+        artifact(ArtifactRole::StaticDisk, "D:/vm/disk.qcow2"),
+    )
+}
+
+#[cfg(windows)]
+fn build_egress_static_recipe<'a>(
+    artifacts: &'a [Artifact; 4],
+    header: &'a [u8],
+    serial: &'a crate::vm::qemu_args::SerialName,
+    lease: &'a OriginPortLease,
+    image: &'a Artifact,
+    policy: &'a Artifact,
+) -> crate::vm::qemu_args::BootRecipe<'a> {
+    use crate::vm::qemu_args::{BootPurpose, BootRecipe, StaticNetwork};
+    BootRecipe {
+        image,
+        data: &artifacts[0],
+        firmware: &artifacts[1],
+        vars: &artifacts[2],
+        disk: &artifacts[3],
+        disk_header: header,
+        backing: None,
+        backing_header: None,
+        serial,
+        boot: BootPurpose::InstalledStaticWeb(lease, StaticNetwork::PublicEgress(policy)),
+        ram_mib: 4096,
+        vcpus: 2,
     }
-    // A plan that faithfully names and holds other executable bytes is
-    // still refused: the held bytes must be the qualified build.
-    let other_image = other.artifact().unwrap();
-    let sealed = recipe(&other_image, &policy);
-    let other_plan = sealed.plan().unwrap();
-    let faithful = EgressEvidence {
-        executable: Some(&other),
-        ..evidence
+}
+
+#[cfg(windows)]
+#[test]
+fn admission_binds_the_held_objects_to_the_exact_plan_inputs() {
+    use crate::vm::qemu_args::SerialName;
+    use EgressRefusal::*;
+    let dir = fixtures::private_dir();
+    let twin = fixtures::private_dir();
+    let body = fixtures::policy_text();
+    let policy_pin = fixtures::write_private(dir.path(), "policy.txt", body.as_bytes());
+    fixtures::write_private(twin.path(), "policy.txt", body.as_bytes());
+    let custodied = CustodiedPolicy::open(dir.path(), "policy.txt", policy_pin).unwrap();
+    let same_digest = CustodiedPolicy::open(twin.path(), "policy.txt", policy_pin).unwrap();
+    let exe_pin = fixtures::write_executable(dir.path(), "qemu.exe", b"patched qemu");
+    fixtures::write_executable(twin.path(), "qemu.exe", b"patched qemu");
+    let other_pin = fixtures::write_executable(dir.path(), "other.exe", b"other qemu");
+    let executable = HeldExecutable::open(&dir.path().join("qemu.exe"), exe_pin).unwrap();
+    let copy = HeldExecutable::open(&twin.path().join("qemu.exe"), exe_pin).unwrap();
+    let other = HeldExecutable::open(&dir.path().join("other.exe"), other_pin).unwrap();
+
+    let lease = OriginPortLease::acquire().unwrap();
+    let policy = custodied.artifact().unwrap();
+    let image = executable.artifact().unwrap();
+    let (data, firmware, vars, disk) = build_egress_static_artifacts();
+    let static_artifacts = [data, firmware, vars, disk];
+    let header = fixtures::qcow2_header();
+    let serial = SerialName::generate().unwrap();
+    let sealed =
+        build_egress_static_recipe(&static_artifacts, &header, &serial, &lease, &image, &policy);
+    let plan = sealed.plan().unwrap();
+    let route = fixtures::route();
+    let configured = EgressBinaryPin {
+        qemu: exe_pin,
+        receipt: pin(3),
+    };
+    let reviewed = review(configured);
+    let enrolled = fixtures::profile(Some((policy_pin, configured)));
+    let evidence = EgressEvidence {
+        policy: Some(&custodied),
+        profile: Some(&enrolled),
+        route: Some(&route),
+        executable: Some(&executable),
+        bound: Some(EgressMode::PublicOnly),
+        registry: None,
     };
     assert_eq!(
-        admit_against(&other_plan, faithful, &reviewed),
-        Err(BinaryMismatch)
+        admit_against(&plan, evidence, &reviewed).map(QualifiedEgressBinary::pin),
+        Ok(configured)
     );
-    // Anchor drift after custody opened: admission re-verifies the held
-    // directory handle, not just the leaf.
+    let fixture = sealed
+        .open_minimal_fixture(
+            EgressMode::Open,
+            Some(qualification::SealProfile::OpenMinimal),
+        )
+        .unwrap();
+    assert_eq!(
+        admit_against(&fixture, evidence, &reviewed),
+        Err(EgressRefusal::PlanMismatch)
+    );
+    assert_eq!(
+        admit(&plan, evidence),
+        Err(EgressRefusal::BinaryUnqualified)
+    );
+
+    assert_egress_evidence_refusals(
+        &plan,
+        evidence,
+        &reviewed,
+        (policy_pin, other_pin, configured),
+        (&same_digest, &copy, &other),
+    );
+    let admit_plan = |img: &Artifact, pol: &Artifact, ev: EgressEvidence<'_>| {
+        let altered =
+            build_egress_static_recipe(&static_artifacts, &header, &serial, &lease, img, pol);
+        let plan = altered.plan().unwrap();
+        admit_against(&plan, ev, &reviewed)
+    };
+    assert_plan_input_mismatches(
+        &admit_plan,
+        (&image, &policy),
+        (
+            custodied.identity(),
+            policy_pin,
+            executable.identity(),
+            exe_pin,
+        ),
+        (&same_digest, &copy, &other),
+        evidence,
+    );
     fixtures::set_dacl(dir.path(), "(A;;FA;;;{u})(A;;FA;;;SY)");
     assert_eq!(
         admit_against(&plan, evidence, &reviewed),

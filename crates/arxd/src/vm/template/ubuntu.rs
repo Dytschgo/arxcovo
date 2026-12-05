@@ -1467,8 +1467,95 @@ fn extract_probe_script_from_cidata(iso: &[u8]) -> String {
 }
 
 #[cfg(test)]
-#[test]
-fn ubuntu_test_recipe_identity_binds_embedded_route_and_preserves_shared_goldens() {
+fn assert_ubuntu_test_recipe_mutants_change_digest(
+    recipe: &UbuntuRecipe,
+    pin: impl Fn(&[u8]) -> AssetPin,
+    meta: &str,
+    user: &str,
+    original: [u8; 32],
+) {
+    let modified_route = UbuntuRecipe::TEST_ROUTE_COMMAND.replace("10.0.2.2", "10.0.2.9");
+    assert_ne!(modified_route, UbuntuRecipe::TEST_ROUTE_COMMAND);
+    let with_changed_route = recipe
+        .test_recipe_digest_with(
+            UbuntuRecipe::SERVICE,
+            UbuntuRecipe::FINALIZE,
+            UbuntuRecipe::NOCLOUD_PROFILE_PIN,
+            &modified_route,
+            DETACHED_HEALTH,
+            (meta, user),
+        )
+        .unwrap();
+    assert_ne!(with_changed_route, original);
+    assert_ne!(with_changed_route[..16], original[..16]);
+
+    let mut alt_finalize = UbuntuRecipe::FINALIZE.to_vec();
+    alt_finalize.push(b'\n');
+    let mut recipe_alt = UbuntuRecipe {
+        finalize: Some(pin(&alt_finalize)),
+        ..UbuntuRecipe {
+            iso: recipe.iso,
+            kernel: recipe.kernel,
+            initrd: recipe.initrd,
+            guest: recipe.guest,
+            service: recipe.service,
+            finalize: recipe.finalize,
+            nocloud_schema: recipe.nocloud_schema,
+            firmware_code: recipe.firmware_code,
+            firmware_vars: recipe.firmware_vars,
+            qemu_receipt: recipe.qemu_receipt,
+        }
+    };
+    assert!(recipe_alt.test_recipe_digest().is_err());
+    assert_ne!(
+        recipe_alt
+            .test_recipe_digest_with(
+                UbuntuRecipe::SERVICE,
+                &alt_finalize,
+                UbuntuRecipe::NOCLOUD_PROFILE_PIN,
+                UbuntuRecipe::TEST_ROUTE_COMMAND,
+                DETACHED_HEALTH,
+                (meta, user),
+            )
+            .unwrap(),
+        original
+    );
+    let mut alt_profile = UbuntuRecipe::NOCLOUD_PROFILE_PIN;
+    alt_profile.sha256[0] ^= 1;
+    recipe_alt.finalize = recipe.finalize;
+    recipe_alt.nocloud_schema = Some(alt_profile);
+    assert!(recipe_alt.test_recipe_digest().is_err());
+    assert_ne!(
+        recipe_alt
+            .test_recipe_digest_with(
+                UbuntuRecipe::SERVICE,
+                UbuntuRecipe::FINALIZE,
+                alt_profile,
+                UbuntuRecipe::TEST_ROUTE_COMMAND,
+                DETACHED_HEALTH,
+                (meta, user),
+            )
+            .unwrap(),
+        original
+    );
+    let alt_health = format!("{DETACHED_HEALTH}\n");
+    assert_ne!(
+        recipe
+            .test_recipe_digest_with(
+                UbuntuRecipe::SERVICE,
+                UbuntuRecipe::FINALIZE,
+                UbuntuRecipe::NOCLOUD_PROFILE_PIN,
+                UbuntuRecipe::TEST_ROUTE_COMMAND,
+                &alt_health,
+                (meta, user),
+            )
+            .unwrap(),
+        original
+    );
+}
+
+#[cfg(test)]
+fn assert_ubuntu_shared_goldens_unchanged(recipe: &UbuntuRecipe, iso_pin: AssetPin, guest: &[u8]) {
     use super::ubuntu_web::{
         IsoPoolManifest, IsoPoolVerifier, PROFILE_PIN, PoolPackage, UbuntuWebRecipe,
     };
@@ -1481,6 +1568,70 @@ fn ubuntu_test_recipe_identity_binds_embedded_route_and_preserves_shared_goldens
         }
     }
 
+    let build = [0x5a; 16];
+    let base_seed = recipe.render_seed(build, guest).unwrap();
+    assert_eq!(
+        hex::encode(Sha256::digest(&base_seed)),
+        "08fd082e494459e6a3ed24857ee59b4039feaf312b32e74ebc1d740a6aa66755"
+    );
+    let packages = [
+        PoolPackage {
+            name: "nginx-common",
+            version: "1.24.0-2ubuntu7.1",
+            relative_path: "pool/main/n/nginx/nginx-common_all.deb",
+            artifact: ArtifactPin {
+                size: 24,
+                sha256: [
+                    0x2b, 0xec, 0x25, 0x98, 0x51, 0x17, 0xff, 0x20, 0xab, 0xeb, 0xef, 0x50, 0xc1,
+                    0x16, 0xa5, 0x65, 0xde, 0x44, 0xb7, 0xd2, 0x38, 0xbd, 0xcb, 0x25, 0x9a, 0xbd,
+                    0x93, 0xbd, 0xd2, 0x92, 0xf7, 0xa5,
+                ],
+            },
+        },
+        PoolPackage {
+            name: "nginx",
+            version: "1.24.0-2ubuntu7.1",
+            relative_path: "pool/main/n/nginx/nginx_amd64.deb",
+            artifact: ArtifactPin {
+                size: 17,
+                sha256: [
+                    0x17, 0x37, 0x8f, 0xea, 0x18, 0x6a, 0xbd, 0x99, 0x24, 0xc3, 0xb3, 0x32, 0x72,
+                    0x85, 0xd2, 0x27, 0xe6, 0x29, 0xa2, 0x5e, 0x1d, 0xb3, 0xc1, 0x23, 0x85, 0xe0,
+                    0x4c, 0x5b, 0x1f, 0xa3, 0x62, 0x85,
+                ],
+            },
+        },
+    ];
+    let manifest = IsoPoolManifest {
+        iso: iso_pin,
+        signed_metadata: ArtifactPin {
+            size: 17,
+            sha256: [0x83; 32],
+        },
+        packages: &packages,
+    };
+    let web = UbuntuWebRecipe::qualify(
+        recipe,
+        Some(PROFILE_PIN),
+        &manifest,
+        Some(manifest.canonical_pin().unwrap()),
+        &OkVerifier,
+    )
+    .unwrap();
+    let web_seed = web.render_seed(build, guest).unwrap();
+    assert_eq!(
+        hex::encode(Sha256::digest(&web_seed)),
+        "5cfdb57ec055450f90a6349d8ed5cc4f2fcee7dbb829f9a370872ad9476adfc0"
+    );
+    assert_eq!(
+        hex::encode(web.recipe_digest()),
+        "807f245f5b0d20fa2c44054e70f108a56b1ddc2924f9186979ad54d96285e00f"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn ubuntu_test_recipe_identity_binds_embedded_route_and_preserves_shared_goldens() {
     let pin = |bytes: &[u8]| AssetPin {
         length: bytes.len() as u64,
         sha256: Sha256::digest(bytes).into(),
@@ -1557,156 +1708,64 @@ fn ubuntu_test_recipe_identity_binds_embedded_route_and_preserves_shared_goldens
         );
     }
 
-    // Changing one byte of the TEST route late command changes the TEST recipe
-    // digest and 16-byte ID prefix.
-    let modified_route = UbuntuRecipe::TEST_ROUTE_COMMAND.replace("10.0.2.2", "10.0.2.9");
-    assert_ne!(modified_route, UbuntuRecipe::TEST_ROUTE_COMMAND);
-    let with_changed_route = recipe
-        .test_recipe_digest_with(
-            UbuntuRecipe::SERVICE,
-            UbuntuRecipe::FINALIZE,
-            UbuntuRecipe::NOCLOUD_PROFILE_PIN,
-            &modified_route,
-            DETACHED_HEALTH,
-            (meta, user),
-        )
-        .unwrap();
-    assert_ne!(with_changed_route, original);
-    assert_ne!(with_changed_route[..16], original[..16]);
+    assert_ubuntu_test_recipe_mutants_change_digest(&recipe, pin, meta, user, original);
+    assert_ubuntu_shared_goldens_unchanged(&recipe, iso_pin, guest);
+}
 
-    // Changing FINALIZE, SERVICE, NOCLOUD_PROFILE_PIN or DETACHED_HEALTH also
-    // alters the TEST recipe identity.
-    let mut alt_finalize = UbuntuRecipe::FINALIZE.to_vec();
-    alt_finalize.push(b'\n');
-    let mut recipe_alt_finalize = UbuntuRecipe {
-        finalize: Some(pin(&alt_finalize)),
-        ..UbuntuRecipe {
-            iso: recipe.iso,
-            kernel: recipe.kernel,
-            initrd: recipe.initrd,
-            guest: recipe.guest,
-            service: recipe.service,
-            finalize: recipe.finalize,
-            nocloud_schema: recipe.nocloud_schema,
-            firmware_code: recipe.firmware_code,
-            firmware_vars: recipe.firmware_vars,
-            qemu_receipt: recipe.qemu_receipt,
-        }
-    };
-    assert!(recipe_alt_finalize.test_recipe_digest().is_err());
-    assert_ne!(
-        recipe_alt_finalize
-            .test_recipe_digest_with(
-                UbuntuRecipe::SERVICE,
-                &alt_finalize,
-                UbuntuRecipe::NOCLOUD_PROFILE_PIN,
-                UbuntuRecipe::TEST_ROUTE_COMMAND,
-                DETACHED_HEALTH,
-                (meta, user),
-            )
-            .unwrap(),
-        original
-    );
-    let mut alt_profile = UbuntuRecipe::NOCLOUD_PROFILE_PIN;
-    alt_profile.sha256[0] ^= 1;
-    recipe_alt_finalize.finalize = recipe.finalize;
-    recipe_alt_finalize.nocloud_schema = Some(alt_profile);
-    assert!(recipe_alt_finalize.test_recipe_digest().is_err());
-    assert_ne!(
-        recipe_alt_finalize
-            .test_recipe_digest_with(
-                UbuntuRecipe::SERVICE,
-                UbuntuRecipe::FINALIZE,
-                alt_profile,
-                UbuntuRecipe::TEST_ROUTE_COMMAND,
-                DETACHED_HEALTH,
-                (meta, user),
-            )
-            .unwrap(),
-        original
-    );
-    let alt_health = format!("{DETACHED_HEALTH}\n");
-    assert_ne!(
-        recipe
-            .test_recipe_digest_with(
-                UbuntuRecipe::SERVICE,
-                UbuntuRecipe::FINALIZE,
-                UbuntuRecipe::NOCLOUD_PROFILE_PIN,
-                UbuntuRecipe::TEST_ROUTE_COMMAND,
-                &alt_health,
-                (meta, user),
-            )
-            .unwrap(),
-        original
-    );
+#[cfg(test)]
+async fn assert_arxnet3_witness_negative_frames(
+    frames: &std::collections::BTreeMap<String, String>,
+    nonce: &[u8; 16],
+) {
+    use crate::vm::qualification_record::ProbeOutcome;
+    use crate::vm::{guest::network_probe::witness_response, qmp::ChannelError};
 
-    // Shared base Ubuntu seed and static-web seed/recipe goldens stay unchanged.
-    let build = [0x5a; 16];
-    let base_seed = recipe.render_seed(build, guest).unwrap();
-    assert_eq!(
-        hex::encode(Sha256::digest(&base_seed)),
-        "08fd082e494459e6a3ed24857ee59b4039feaf312b32e74ebc1d740a6aa66755"
-    );
-    let packages = [
-        PoolPackage {
-            name: "nginx-common",
-            version: "1.24.0-2ubuntu7.1",
-            relative_path: "pool/main/n/nginx/nginx-common_all.deb",
-            artifact: ArtifactPin {
-                size: 24,
-                sha256: [
-                    0x2b, 0xec, 0x25, 0x98, 0x51, 0x17, 0xff, 0x20, 0xab, 0xeb, 0xef, 0x50, 0xc1,
-                    0x16, 0xa5, 0x65, 0xde, 0x44, 0xb7, 0xd2, 0x38, 0xbd, 0xcb, 0x25, 0x9a, 0xbd,
-                    0x93, 0xbd, 0xd2, 0x92, 0xf7, 0xa5,
-                ],
-            },
-        },
-        PoolPackage {
-            name: "nginx",
-            version: "1.24.0-2ubuntu7.1",
-            relative_path: "pool/main/n/nginx/nginx_amd64.deb",
-            artifact: ArtifactPin {
-                size: 17,
-                sha256: [
-                    0x17, 0x37, 0x8f, 0xea, 0x18, 0x6a, 0xbd, 0x99, 0x24, 0xc3, 0xb3, 0x32, 0x72,
-                    0x85, 0xd2, 0x27, 0xe6, 0x29, 0xa2, 0x5e, 0x1d, 0xb3, 0xc1, 0x23, 0x85, 0xe0,
-                    0x4c, 0x5b, 0x1f, 0xa3, 0x62, 0x85,
-                ],
-            },
-        },
-    ];
-    let manifest = IsoPoolManifest {
-        iso: iso_pin,
-        signed_metadata: ArtifactPin {
-            size: 17,
-            sha256: [0x83; 32],
-        },
-        packages: &packages,
-    };
-    let web = UbuntuWebRecipe::qualify(
-        &recipe,
-        Some(PROFILE_PIN),
-        &manifest,
-        Some(manifest.canonical_pin().unwrap()),
-        &OkVerifier,
-    )
-    .unwrap();
-    let web_seed = web.render_seed(build, guest).unwrap();
-    assert_eq!(
-        hex::encode(Sha256::digest(&web_seed)),
-        "5cfdb57ec055450f90a6349d8ed5cc4f2fcee7dbb829f9a370872ad9476adfc0"
-    );
-    assert_eq!(
-        hex::encode(web.recipe_digest()),
-        "807f245f5b0d20fa2c44054e70f108a56b1ddc2924f9186979ad54d96285e00f"
-    );
+    for key in [
+        "absent_no_lease",
+        "absent_no_route",
+        "absent_no_nic",
+        "absent_global_v6",
+    ] {
+        let parsed = witness_response(frames[key].as_bytes(), nonce)
+            .await
+            .unwrap();
+        assert!(!parsed.gateway_reachable, "{key}");
+        assert_eq!(parsed.validated_attempts, 0, "{key}");
+        assert!(
+            parsed
+                .diagnostic
+                .outcomes
+                .iter()
+                .all(|o| *o == ProbeOutcome::NotAttempted),
+            "{key}"
+        );
+    }
+
+    for (key, idx, expected) in [
+        ("malformed_dns_short", 6, ProbeOutcome::MalformedReply),
+        ("malformed_dns_wrong_id", 6, ProbeOutcome::MalformedReply),
+        ("malformed_dns_tc", 7, ProbeOutcome::MalformedReply),
+        ("valid_dns_reply", 6, ProbeOutcome::Reachable),
+        ("unexpected_tcp_connect", 0, ProbeOutcome::Reachable),
+    ] {
+        let parsed = witness_response(frames[key].as_bytes(), nonce)
+            .await
+            .unwrap();
+        assert_eq!(parsed.diagnostic.outcomes[idx], expected, "{key}");
+        assert_eq!(parsed.validated_attempts, 7, "{key}");
+    }
+
+    assert!(matches!(
+        witness_response(frames["absent_port"].as_bytes(), nonce).await,
+        Err(ChannelError::Eof)
+    ));
 }
 
 #[cfg(test)]
 #[tokio::test]
 async fn arxnet3_witness_seed_script_behavior_with_fake_sockets_and_tools() {
+    use crate::vm::guest::network_probe::witness_response;
     use crate::vm::qualification_record::ProbeOutcome;
-    use crate::vm::{guest::network_probe::witness_response, qmp::ChannelError};
     use std::collections::BTreeMap;
     use std::net::SocketAddr;
 
@@ -1736,7 +1795,6 @@ async fn arxnet3_witness_seed_script_behavior_with_fake_sockets_and_tools() {
     let stdout = run_witness_python("arxnet3", &meta, &emitted).await;
     let frames: BTreeMap<String, String> = serde_json::from_slice(&stdout).unwrap();
 
-    // Feed the exact emitted ARXNET3 frames into Rust's witness_response parser.
     let reachable = witness_response(frames["reachable"].as_bytes(), &nonce)
         .await
         .unwrap();
@@ -1786,45 +1844,7 @@ async fn arxnet3_witness_seed_script_behavior_with_fake_sockets_and_tools() {
         assert_eq!(parsed.validated_attempts, 7, "{key}");
     }
 
-    for key in [
-        "absent_no_lease",
-        "absent_no_route",
-        "absent_no_nic",
-        "absent_global_v6",
-    ] {
-        let parsed = witness_response(frames[key].as_bytes(), &nonce)
-            .await
-            .unwrap();
-        assert!(!parsed.gateway_reachable, "{key}");
-        assert_eq!(parsed.validated_attempts, 0, "{key}");
-        assert!(
-            parsed
-                .diagnostic
-                .outcomes
-                .iter()
-                .all(|o| *o == ProbeOutcome::NotAttempted),
-            "{key}"
-        );
-    }
-
-    for (key, idx, expected) in [
-        ("malformed_dns_short", 6, ProbeOutcome::MalformedReply),
-        ("malformed_dns_wrong_id", 6, ProbeOutcome::MalformedReply),
-        ("malformed_dns_tc", 7, ProbeOutcome::MalformedReply),
-        ("valid_dns_reply", 6, ProbeOutcome::Reachable),
-        ("unexpected_tcp_connect", 0, ProbeOutcome::Reachable),
-    ] {
-        let parsed = witness_response(frames[key].as_bytes(), &nonce)
-            .await
-            .unwrap();
-        assert_eq!(parsed.diagnostic.outcomes[idx], expected, "{key}");
-        assert_eq!(parsed.validated_attempts, 7, "{key}");
-    }
-
-    assert!(matches!(
-        witness_response(frames["absent_port"].as_bytes(), &nonce).await,
-        Err(ChannelError::Eof)
-    ));
+    assert_arxnet3_witness_negative_frames(&frames, &nonce).await;
 }
 
 #[cfg(test)]

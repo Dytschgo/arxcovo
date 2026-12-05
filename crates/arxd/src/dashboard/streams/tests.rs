@@ -106,7 +106,7 @@ async fn close_code(peer: &mut Peer) -> u16 {
 
 async fn post(f: &Fixture, path: &str, cookie: &str, csrf: &str) -> Response {
     f.send(
-        f.request(Method::POST, path, Some(ORIGIN))
+        Fixture::request(Method::POST, path, Some(ORIGIN))
             .header("cookie", cookie)
             .header("x-arx-csrf", csrf),
         Body::empty(),
@@ -127,7 +127,7 @@ async fn ticket(f: &Fixture, path: &str, cookie: &str, csrf: &str) -> (String, S
 async fn logout(f: &Fixture, cookie: &str, csrf: &str) {
     assert_eq!(
         f.send(
-            f.request(Method::DELETE, "/api/v1/session", Some(ORIGIN))
+            Fixture::request(Method::DELETE, "/api/v1/session", Some(ORIGIN))
                 .header("cookie", cookie)
                 .header("x-arx-csrf", csrf),
             Body::empty()
@@ -345,8 +345,7 @@ async fn wire_terminal_exercises_cancel_shared_busy_fence_and_content_free_audit
 async fn assert_terminal_content_free_audit(f: &Fixture, cookie: &str) {
     let activity = f
         .send(
-            f.request(Method::GET, "/api/v1/activity", None)
-                .header("cookie", cookie),
+            Fixture::request(Method::GET, "/api/v1/activity", None).header("cookie", cookie),
             Body::empty(),
         )
         .await;
@@ -505,8 +504,7 @@ async fn expired_tickets_and_old_idle_callbacks_cannot_change_authority() {
     f.clock.advance(almost_idle);
     let renewal = f
         .send(
-            f.request(Method::GET, "/api/v1/session", None)
-                .header("cookie", &cookie),
+            Fixture::request(Method::GET, "/api/v1/session", None).header("cookie", &cookie),
             Body::empty(),
         )
         .await;
@@ -1289,7 +1287,7 @@ async fn running_command_ends_on_session_expiry_or_shutdown_despite_traffic() {
                 f.clock.advance(Duration::from_hours(11));
                 let renewal = f
                     .send(
-                        f.request(Method::GET, "/api/v1/session", None)
+                        Fixture::request(Method::GET, "/api/v1/session", None)
                             .header("cookie", &cookie),
                         Body::empty(),
                     )

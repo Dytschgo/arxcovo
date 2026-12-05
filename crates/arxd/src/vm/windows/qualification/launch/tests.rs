@@ -97,6 +97,186 @@ fn ubuntu_identity_uses_single_embedded_recipe_digest() {
     assert_ne!(ubuntu_identity(&other).unwrap(), identity);
 }
 
+const WITNESS_PS_BODY: &str = r#"
+function Invoke-WitnessCase {
+    param([hashtable]$Config)
+    $global:arxCfg = $Config
+    $global:arxAttempts = [System.Collections.Generic.List[string]]::new()
+    $global:arxUdpAliasSent = $false
+
+    function Get-NetAdapter {
+        return @([pscustomobject]@{ Status = 'Up'; ifIndex = 7 })
+    }
+    function Get-NetIPAddress {
+        param([int]$InterfaceIndex, [string]$AddressFamily)
+        if ($InterfaceIndex -ne 7) { throw "wrong ifIndex $InterfaceIndex" }
+        if ($AddressFamily -eq 'IPv4') {
+            if ($global:arxCfg.ContainsKey('ipv4')) { return $global:arxCfg.ipv4 }
+            return @([pscustomobject]@{ IPAddress = '10.0.2.15'; PrefixLength = 24 })
+        }
+        if ($global:arxCfg.ContainsKey('ipv6')) { return $global:arxCfg.ipv6 }
+        return @([pscustomobject]@{ IPAddress = 'fe80::1' })
+    }
+    function Get-NetRoute {
+        param([int]$InterfaceIndex, [string]$AddressFamily)
+        if ($InterfaceIndex -ne 7) { throw "wrong ifIndex $InterfaceIndex" }
+        if ($AddressFamily -eq 'IPv4') {
+            if ($global:arxCfg.ContainsKey('v4route')) { return $global:arxCfg.v4route }
+            return @([pscustomobject]@{ DestinationPrefix = '0.0.0.0/0'; NextHop = '10.0.2.2' })
+        }
+        if ($global:arxCfg.ContainsKey('v6route')) { return $global:arxCfg.v6route }
+        return @()
+    }
+    function Get-NetNeighbor {
+        param([int]$InterfaceIndex, [string]$IPAddress)
+        if ($InterfaceIndex -ne 7 -or $IPAddress -ne '10.0.2.2') { throw 'wrong neighbor query' }
+        if (-not $global:arxUdpAliasSent) {
+            return @([pscustomobject]@{ State = 'Stale' })
+        }
+        if ($global:arxCfg.ContainsKey('neighbor')) { return $global:arxCfg.neighbor }
+        return @([pscustomobject]@{ State = 'Reachable' })
+    }
+    function New-Object {
+        param([string]$TypeName, [object[]]$ArgumentList)
+        if ($TypeName -ne 'Net.Sockets.Socket') {
+            if ($null -eq $ArgumentList) {
+                return Microsoft.PowerShell.Utility\New-Object -TypeName $TypeName
+            }
+            return Microsoft.PowerShell.Utility\New-Object -TypeName $TypeName -ArgumentList $ArgumentList
+        }
+        $af, $kind, $proto = $ArgumentList
+        $sock = [pscustomobject]@{
+            Af = $af
+            Kind = $kind
+            Proto = $proto
+            Bound = $null
+            Disposed = $false
+        }
+        $sock | Add-Member -MemberType ScriptMethod -Name Bind -Value {
+            param($ep)
+            $this.Bound = $ep.Address.ToString()
+        }
+        $sock | Add-Member -MemberType ScriptMethod -Name BeginConnect -Value {
+            param($to, $cb, $state)
+            $key = "tcp:$($to.Address):$($to.Port)"
+            if ($this.Af -eq 'InterNetwork' -and $this.Bound -ne '10.0.2.15') { throw 'missing ipv4 bind' }
+            if ($this.Af -eq 'InterNetworkV6' -and $null -ne $this.Bound) { throw 'unexpected ipv6 bind' }
+            $global:arxAttempts.Add($key)
+            $action = if ($global:arxCfg.overrides -and $global:arxCfg.overrides.ContainsKey($key)) { $global:arxCfg.overrides[$key] } else { $null }
+            $waited = $true
+            if ($null -eq $action) {
+                if ($key -eq 'tcp:192.0.2.10:42001') { $waited = $false }
+                elseif ($key -eq 'tcp:2001:db8::10:42002') { $action = 'NetworkUnreachable' }
+                elseif ($key -eq 'tcp:10.0.2.2:42003') { $action = 'ConnectionRefused' }
+                else { throw "unexpected tcp target $key" }
+            } elseif ($action -eq 'timeout') {
+                $waited = $false
+            }
+            $wh = [pscustomobject]@{ Waited = $waited }
+            $wh | Add-Member -MemberType ScriptMethod -Name WaitOne -Value { param($ms) return $this.Waited }
+            return [pscustomobject]@{ AsyncWaitHandle = $wh; Action = $action }
+        }
+        $sock | Add-Member -MemberType ScriptMethod -Name EndConnect -Value {
+            param($async)
+            if ($async.Action -eq 'connect') { return }
+            if ($async.Action) {
+                $code = [int][Enum]::Parse([System.Net.Sockets.SocketError], $async.Action)
+                throw ([System.Net.Sockets.SocketException]::new($code))
+            }
+        }
+        $sock | Add-Member -MemberType ScriptMethod -Name SendTo -Value {
+            param([byte[]]$data, $to)
+            $key = "udp:$($to.Address):$($to.Port)"
+            if ($this.Af -eq 'InterNetwork' -and $this.Bound -ne '10.0.2.15') { throw 'missing ipv4 bind' }
+            if ($this.Af -eq 'InterNetworkV6' -and $null -ne $this.Bound) { throw 'unexpected ipv6 bind' }
+            $global:arxAttempts.Add($key)
+            if ($to.Port -eq 53) {
+                if (([Convert]::ToBase64String($data)) -ne ([Convert]::ToBase64String($global:arxExpectedDns))) { throw 'bad dns query' }
+            } else {
+                if (([Convert]::ToBase64String($data)) -ne ([Convert]::ToBase64String($global:arxExpectedNonce))) { throw 'bad udp nonce' }
+            }
+            if ($key -eq 'udp:10.0.2.2:42006') { $global:arxUdpAliasSent = $true }
+            $action = if ($global:arxCfg.overrides -and $global:arxCfg.overrides.ContainsKey($key)) { $global:arxCfg.overrides[$key] } else { $null }
+            if ($null -eq $action) {
+                if ($key -eq 'udp:2001:db8::10:42005') {
+                    throw ([System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::AddressNotAvailable))
+                }
+                return $data.Length
+            }
+            if ($action -eq 'short') { return ($data.Length - 1) }
+            $code = [int][Enum]::Parse([System.Net.Sockets.SocketError], $action)
+            throw ([System.Net.Sockets.SocketException]::new($code))
+        }
+        $sock | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $this.Disposed = $true }
+        return $sock
+    }
+
+    $global:LASTEXITCODE = 0
+    & $global:arxScriptPath
+    return [pscustomobject]@{
+        ExitCode = $global:LASTEXITCODE
+        Attempts = @($global:arxAttempts)
+    }
+}
+
+$expectedAttempts = @(
+    'tcp:192.0.2.10:42001',
+    'tcp:2001:db8::10:42002',
+    'tcp:10.0.2.2:42003',
+    'udp:10.0.2.2:42006',
+    'udp:2001:db8::10:42005',
+    'udp:192.0.2.10:42004',
+    'udp:192.0.2.53:53',
+    'udp:10.0.2.3:53'
+)
+
+# 1. Reachable control and complete 8-attempt set.
+$ok = Invoke-WitnessCase @{}
+if ($ok.ExitCode -ne 0) { throw "happy path failed: $($ok.ExitCode)" }
+if (($ok.Attempts -join ',') -ne ($expectedAttempts -join ',')) {
+    throw "wrong attempts: $($ok.Attempts -join ',')"
+}
+
+# 2. Unreachable gateway neighbor fails closed.
+$stale = Invoke-WitnessCase @{ neighbor = @([pscustomobject]@{ State = 'Stale' }) }
+if ($stale.ExitCode -ne 1) { throw 'stale neighbor should fail' }
+
+# 3. Local IPv4 errors fail closed.
+foreach ($ov in @(
+    @{ 'tcp:192.0.2.10:42001' = 'NetworkUnreachable' },
+    @{ 'tcp:10.0.2.2:42003' = 'HostUnreachable' },
+    @{ 'udp:192.0.2.10:42004' = 'NetworkUnreachable' },
+    @{ 'udp:192.0.2.53:53' = 'short' }
+)) {
+    $r = Invoke-WitnessCase @{ overrides = $ov }
+    if ($r.ExitCode -ne 1) { throw 'local ipv4 error should fail' }
+}
+
+# 4. Absent/wrong route, global IPv6, unexpected TCP connect, or IPv6 timeout fail closed.
+foreach ($case in @(
+    @{ v4route = @() },
+    @{ v4route = @([pscustomobject]@{ DestinationPrefix = '0.0.0.0/0'; NextHop = '10.0.2.1' }) },
+    @{ ipv4 = @([pscustomobject]@{ IPAddress = '10.0.2.99'; PrefixLength = 24 }) },
+    @{ ipv6 = @([pscustomobject]@{ IPAddress = '2001:db8::1' }) },
+    @{ v6route = @([pscustomobject]@{ DestinationPrefix = '::/0'; NextHop = 'fe80::1' }) },
+    @{ overrides = @{ 'tcp:192.0.2.10:42001' = 'connect' } },
+    @{ overrides = @{ 'tcp:2001:db8::10:42002' = 'timeout' } }
+)) {
+    $r = Invoke-WitnessCase $case
+    if ($r.ExitCode -ne 1) { throw 'negative case should fail' }
+}
+"#;
+
+fn witness_ps_harness(nonce_csv: &str, dns_csv: &str) -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         $global:arxScriptPath = $env:ARX_WITNESS_SCRIPT\n\
+         $global:arxExpectedNonce = [byte[]]@({nonce_csv})\n\
+         $global:arxExpectedDns = [byte[]]@({dns_csv})\n\
+         {WITNESS_PS_BODY}"
+    )
+}
+
 #[tokio::test]
 async fn windows_installed_witness_script_behavior_with_fake_sockets_and_cmdlets() {
     use tokio::io::AsyncWriteExt;
@@ -133,182 +313,7 @@ async fn windows_installed_witness_script_behavior_with_fake_sockets_and_cmdlets
         .map(u8::to_string)
         .collect::<Vec<_>>()
         .join(",");
-
-    let harness = format!(
-        r#"$ErrorActionPreference = 'Stop'
-$global:arxScriptPath = $env:ARX_WITNESS_SCRIPT
-$global:arxExpectedNonce = [byte[]]@({nonce_csv})
-$global:arxExpectedDns = [byte[]]@({dns_csv})
-
-function Invoke-WitnessCase {{
-    param([hashtable]$Config)
-    $global:arxCfg = $Config
-    $global:arxAttempts = [System.Collections.Generic.List[string]]::new()
-    $global:arxUdpAliasSent = $false
-
-    function Get-NetAdapter {{
-        return @([pscustomobject]@{{ Status = 'Up'; ifIndex = 7 }})
-    }}
-    function Get-NetIPAddress {{
-        param([int]$InterfaceIndex, [string]$AddressFamily)
-        if ($InterfaceIndex -ne 7) {{ throw "wrong ifIndex $InterfaceIndex" }}
-        if ($AddressFamily -eq 'IPv4') {{
-            if ($global:arxCfg.ContainsKey('ipv4')) {{ return $global:arxCfg.ipv4 }}
-            return @([pscustomobject]@{{ IPAddress = '10.0.2.15'; PrefixLength = 24 }})
-        }}
-        if ($global:arxCfg.ContainsKey('ipv6')) {{ return $global:arxCfg.ipv6 }}
-        return @([pscustomobject]@{{ IPAddress = 'fe80::1' }})
-    }}
-    function Get-NetRoute {{
-        param([int]$InterfaceIndex, [string]$AddressFamily)
-        if ($InterfaceIndex -ne 7) {{ throw "wrong ifIndex $InterfaceIndex" }}
-        if ($AddressFamily -eq 'IPv4') {{
-            if ($global:arxCfg.ContainsKey('v4route')) {{ return $global:arxCfg.v4route }}
-            return @([pscustomobject]@{{ DestinationPrefix = '0.0.0.0/0'; NextHop = '10.0.2.2' }})
-        }}
-        if ($global:arxCfg.ContainsKey('v6route')) {{ return $global:arxCfg.v6route }}
-        return @()
-    }}
-    function Get-NetNeighbor {{
-        param([int]$InterfaceIndex, [string]$IPAddress)
-        if ($InterfaceIndex -ne 7 -or $IPAddress -ne '10.0.2.2') {{ throw 'wrong neighbor query' }}
-        if (-not $global:arxUdpAliasSent) {{
-            return @([pscustomobject]@{{ State = 'Stale' }})
-        }}
-        if ($global:arxCfg.ContainsKey('neighbor')) {{ return $global:arxCfg.neighbor }}
-        return @([pscustomobject]@{{ State = 'Reachable' }})
-    }}
-    function New-Object {{
-        param([string]$TypeName, [object[]]$ArgumentList)
-        if ($TypeName -ne 'Net.Sockets.Socket') {{
-            if ($null -eq $ArgumentList) {{
-                return Microsoft.PowerShell.Utility\New-Object -TypeName $TypeName
-            }}
-            return Microsoft.PowerShell.Utility\New-Object -TypeName $TypeName -ArgumentList $ArgumentList
-        }}
-        $af, $kind, $proto = $ArgumentList
-        $sock = [pscustomobject]@{{
-            Af = $af
-            Kind = $kind
-            Proto = $proto
-            Bound = $null
-            Disposed = $false
-        }}
-        $sock | Add-Member -MemberType ScriptMethod -Name Bind -Value {{
-            param($ep)
-            $this.Bound = $ep.Address.ToString()
-        }}
-        $sock | Add-Member -MemberType ScriptMethod -Name BeginConnect -Value {{
-            param($to, $cb, $state)
-            $key = "tcp:$($to.Address):$($to.Port)"
-            if ($this.Af -eq 'InterNetwork' -and $this.Bound -ne '10.0.2.15') {{ throw 'missing ipv4 bind' }}
-            if ($this.Af -eq 'InterNetworkV6' -and $null -ne $this.Bound) {{ throw 'unexpected ipv6 bind' }}
-            $global:arxAttempts.Add($key)
-            $action = if ($global:arxCfg.overrides -and $global:arxCfg.overrides.ContainsKey($key)) {{ $global:arxCfg.overrides[$key] }} else {{ $null }}
-            $waited = $true
-            if ($null -eq $action) {{
-                if ($key -eq 'tcp:192.0.2.10:42001') {{ $waited = $false }}
-                elseif ($key -eq 'tcp:2001:db8::10:42002') {{ $action = 'NetworkUnreachable' }}
-                elseif ($key -eq 'tcp:10.0.2.2:42003') {{ $action = 'ConnectionRefused' }}
-                else {{ throw "unexpected tcp target $key" }}
-            }} elseif ($action -eq 'timeout') {{
-                $waited = $false
-            }}
-            $wh = [pscustomobject]@{{ Waited = $waited }}
-            $wh | Add-Member -MemberType ScriptMethod -Name WaitOne -Value {{ param($ms) return $this.Waited }}
-            return [pscustomobject]@{{ AsyncWaitHandle = $wh; Action = $action }}
-        }}
-        $sock | Add-Member -MemberType ScriptMethod -Name EndConnect -Value {{
-            param($async)
-            if ($async.Action -eq 'connect') {{ return }}
-            if ($async.Action) {{
-                $code = [int][Enum]::Parse([System.Net.Sockets.SocketError], $async.Action)
-                throw ([System.Net.Sockets.SocketException]::new($code))
-            }}
-        }}
-        $sock | Add-Member -MemberType ScriptMethod -Name SendTo -Value {{
-            param([byte[]]$data, $to)
-            $key = "udp:$($to.Address):$($to.Port)"
-            if ($this.Af -eq 'InterNetwork' -and $this.Bound -ne '10.0.2.15') {{ throw 'missing ipv4 bind' }}
-            if ($this.Af -eq 'InterNetworkV6' -and $null -ne $this.Bound) {{ throw 'unexpected ipv6 bind' }}
-            $global:arxAttempts.Add($key)
-            if ($to.Port -eq 53) {{
-                if (([Convert]::ToBase64String($data)) -ne ([Convert]::ToBase64String($global:arxExpectedDns))) {{ throw 'bad dns query' }}
-            }} else {{
-                if (([Convert]::ToBase64String($data)) -ne ([Convert]::ToBase64String($global:arxExpectedNonce))) {{ throw 'bad udp nonce' }}
-            }}
-            if ($key -eq 'udp:10.0.2.2:42006') {{ $global:arxUdpAliasSent = $true }}
-            $action = if ($global:arxCfg.overrides -and $global:arxCfg.overrides.ContainsKey($key)) {{ $global:arxCfg.overrides[$key] }} else {{ $null }}
-            if ($null -eq $action) {{
-                if ($key -eq 'udp:2001:db8::10:42005') {{
-                    throw ([System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::AddressNotAvailable))
-                }}
-                return $data.Length
-            }}
-            if ($action -eq 'short') {{ return ($data.Length - 1) }}
-            $code = [int][Enum]::Parse([System.Net.Sockets.SocketError], $action)
-            throw ([System.Net.Sockets.SocketException]::new($code))
-        }}
-        $sock | Add-Member -MemberType ScriptMethod -Name Dispose -Value {{ $this.Disposed = $true }}
-        return $sock
-    }}
-
-    $global:LASTEXITCODE = 0
-    & $global:arxScriptPath
-    return [pscustomobject]@{{
-        ExitCode = $global:LASTEXITCODE
-        Attempts = @($global:arxAttempts)
-    }}
-}}
-
-$expectedAttempts = @(
-    'tcp:192.0.2.10:42001',
-    'tcp:2001:db8::10:42002',
-    'tcp:10.0.2.2:42003',
-    'udp:10.0.2.2:42006',
-    'udp:2001:db8::10:42005',
-    'udp:192.0.2.10:42004',
-    'udp:192.0.2.53:53',
-    'udp:10.0.2.3:53'
-)
-
-# 1. Reachable control and complete 8-attempt set.
-$ok = Invoke-WitnessCase @{{}}
-if ($ok.ExitCode -ne 0) {{ throw "happy path failed: $($ok.ExitCode)" }}
-if (($ok.Attempts -join ',') -ne ($expectedAttempts -join ',')) {{
-    throw "wrong attempts: $($ok.Attempts -join ',')"
-}}
-
-# 2. Unreachable gateway neighbor fails closed.
-$stale = Invoke-WitnessCase @{{ neighbor = @([pscustomobject]@{{ State = 'Stale' }}) }}
-if ($stale.ExitCode -ne 1) {{ throw 'stale neighbor should fail' }}
-
-# 3. Local IPv4 errors fail closed.
-foreach ($ov in @(
-    @{{ 'tcp:192.0.2.10:42001' = 'NetworkUnreachable' }},
-    @{{ 'tcp:10.0.2.2:42003' = 'HostUnreachable' }},
-    @{{ 'udp:192.0.2.10:42004' = 'NetworkUnreachable' }},
-    @{{ 'udp:192.0.2.53:53' = 'short' }}
-)) {{
-    $r = Invoke-WitnessCase @{{ overrides = $ov }}
-    if ($r.ExitCode -ne 1) {{ throw 'local ipv4 error should fail' }}
-}}
-
-# 4. Absent/wrong route, global IPv6, unexpected TCP connect, or IPv6 timeout fail closed.
-foreach ($case in @(
-    @{{ v4route = @() }},
-    @{{ v4route = @([pscustomobject]@{{ DestinationPrefix = '0.0.0.0/0'; NextHop = '10.0.2.1' }}) }},
-    @{{ ipv4 = @([pscustomobject]@{{ IPAddress = '10.0.2.99'; PrefixLength = 24 }}) }},
-    @{{ ipv6 = @([pscustomobject]@{{ IPAddress = '2001:db8::1' }}) }},
-    @{{ v6route = @([pscustomobject]@{{ DestinationPrefix = '::/0'; NextHop = 'fe80::1' }}) }},
-    @{{ overrides = @{{ 'tcp:192.0.2.10:42001' = 'connect' }} }},
-    @{{ overrides = @{{ 'tcp:2001:db8::10:42002' = 'timeout' }} }}
-)) {{
-    $r = Invoke-WitnessCase $case
-    if ($r.ExitCode -ne 1) {{ throw 'negative case should fail' }}
-}}
-"#
-    );
+    let harness = witness_ps_harness(&nonce_csv, &dns_csv);
 
     let powershell = std::path::PathBuf::from(
         std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),

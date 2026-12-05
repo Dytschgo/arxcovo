@@ -88,7 +88,8 @@ pub enum RunStatus {
 #[serde(deny_unknown_fields)]
 struct Status {
     running: bool,
-    status: RunStatus,
+    #[serde(rename = "status")]
+    state: RunStatus,
     #[serde(rename = "singlestep")]
     _single_step: Option<bool>,
 }
@@ -155,7 +156,8 @@ struct ErrorBody {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Event {
-    event: String,
+    #[serde(rename = "event")]
+    name: String,
     data: Option<serde_json::Map<String, Value>>,
     timestamp: Option<Timestamp>,
 }
@@ -171,8 +173,8 @@ struct Timestamp {
 impl Event {
     /// The envelope check shared by every event, port events included.
     fn envelope(&self) -> Result<(), ChannelError> {
-        if self.event.is_empty()
-            || self.event.len() > 64
+        if self.name.is_empty()
+            || self.name.len() > 64
             || self
                 .timestamp
                 .as_ref()
@@ -185,7 +187,7 @@ impl Event {
 
     fn guest_shutdown(&self) -> Result<bool, ChannelError> {
         self.envelope()?;
-        if self.event != "SHUTDOWN" {
+        if self.name != "SHUTDOWN" {
             return Ok(false);
         }
         let data = self.data.as_ref().ok_or(ChannelError::Invalid)?;
@@ -385,7 +387,7 @@ impl InstallerEvents {
 
     fn observe(&mut self, event: Event) -> Result<bool, ChannelError> {
         event.envelope()?;
-        match event.event.as_str() {
+        match event.name.as_str() {
             "SHUTDOWN" if self.active && event.guest_shutdown()? => Ok(true),
             "RESET" if self.active && self.stop_by.is_none() => {
                 let data = event.data.ok_or(ChannelError::Invalid)?;
@@ -627,10 +629,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
             let result = stream.command(Command::Status, &mut events).await?;
             let status: Status =
                 serde_json::from_value(result).map_err(|_| ChannelError::Invalid)?;
-            if status.running != (status.status == RunStatus::Running) {
+            if status.running != (status.state == RunStatus::Running) {
                 return Err(ChannelError::Invalid);
             }
-            Ok(status.status)
+            Ok(status.state)
         })
         .await?;
         self.installer = events.installer.is_some().then_some(events);
@@ -729,7 +731,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
             let result = stream.command(Command::Status, &mut events).await?;
             let status: Status =
                 serde_json::from_value(result).map_err(|_| ChannelError::Invalid)?;
-            if status.running || status.status != RunStatus::Prelaunch || events.guest_shutdown {
+            if status.running || status.state != RunStatus::Prelaunch || events.guest_shutdown {
                 return Err(ChannelError::Unexpected);
             }
             if events.installer.is_some() && Instant::now() >= deadline {
@@ -1024,7 +1026,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
                 return Err(ChannelError::Unexpected);
             };
             event.envelope()?;
-            if event.event == "VSERPORT_CHANGE" {
+            if event.name == "VSERPORT_CHANGE" {
                 let data = event.data.ok_or(ChannelError::Invalid)?;
                 let change: PortChange = serde_json::from_value(Value::Object(data))
                     .map_err(|_| ChannelError::Invalid)?;
@@ -1034,7 +1036,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
                 if change.id == port {
                     return Ok(change.open);
                 }
-            } else if event.event == "SHUTDOWN" {
+            } else if event.name == "SHUTDOWN" {
                 event.guest_shutdown()?;
                 return Err(ChannelError::Unexpected);
             } else {

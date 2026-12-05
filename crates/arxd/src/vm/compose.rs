@@ -356,7 +356,7 @@ impl PreparedStaticSessions {
     ) -> Result<()> {
         let origin = &self.origin;
         let identity =
-            super::static_web::StaticOriginIdentity::for_generation(origin.origin_generation);
+            super::static_web::StaticOriginIdentity::for_generation(origin.source_generation);
         ensure!(
             routes.applies_to(vm) && self.lifecycle.matches_origin(origin),
             "route session boot mismatch"
@@ -647,273 +647,258 @@ impl Host {
             .then_some((entries, next_cursor))
     }
 
-    pub(crate) async fn drive<C: Clock>(
+    async fn rebind_unsent_cleanup<C: Clock>(
+        controller: &super::VmController<C>,
+        request: (&str, Id, &Target),
+        session: &Session,
+        channel: &mut ComposeChannel,
+        intent: Intent,
+        cancel: &Shutdown,
+    ) -> Result<Option<Intent>> {
+        let (principal, key, target) = request;
+        let db = controller.compose_store();
+        let prior = db.transact(|tx| {
+            let row: Option<Id> = tx.query_row(
+                "SELECT o.request FROM vm_compose_projects p LEFT JOIN vm_compose_operations o ON o.id=p.recovery_id
+                 WHERE p.vm=?1 AND p.project=?2",
+                rusqlite::params![target.vm, target.project],
+                |r| r.get(0),
+            )?;
+            row.map(|key| store::replay(tx, principal, key)).transpose().map(Option::flatten)
+        })?;
+        if let Some(prior) = prior
+            && prior.generation == session.generation
+            && prior.boot != session.wire_boot
+        {
+            recover_deploy(db, principal, &prior, session, channel, cancel).await?;
+        }
+        db.transact(|tx| {
+            ensure!(
+                store::live_boot(tx, target.vm, intent.generation, intent.boot)?,
+                "Compose cleanup boot changed"
+            );
+            let Some((release, revision)) = store::cleanup_binding(tx, target, intent.generation)?
+            else {
+                store::close(
+                    tx,
+                    &intent,
+                    "compose_recovery_required",
+                    controller.compose_now()?,
+                )?;
+                return Ok(None);
+            };
+            if (release, revision) != (intent.release, intent.revision) {
+                ensure!(
+                    tx.execute(
+                        "UPDATE vm_compose_operations SET release=?1,revision=?2
+                         WHERE id=?3 AND sent=0 AND closed IS NULL",
+                        rusqlite::params![release, revision, intent.id]
+                    )? == 1,
+                    "Compose cleanup changed"
+                );
+            }
+            store::replay(tx, principal, key)
+        })
+    }
+
+    async fn deliver_compose_secrets<C: Clock>(
         &self,
         controller: &super::VmController<C>,
         principal: &str,
-        key: Id,
         target: &Target,
-        session: Arc<Session>,
-        cancel: &Shutdown,
-    ) -> Result<()> {
-        let mut channel = session.channel.lock().await;
-        // Another worker may have completed this operation while we waited.
+        intent: &Intent,
+        expected_revision: Option<u64>,
+        channel_and_cancel: (&mut ComposeChannel, &Shutdown),
+    ) -> Result<bool> {
+        let (channel, cancel) = channel_and_cancel;
+        if intent.secrets.is_empty() {
+            return Ok(true);
+        }
         let db = controller.compose_store();
-        let Some(mut intent) = db.transact(|db| store::replay(db, principal, key))? else {
-            return Ok(());
-        };
-        if ((intent.closed.as_deref() == Some("retired_boot") && intent.boot != session.wire_boot)
-            || intent
-                .receipt
+        let source = self
+            .secrets
+            .lock()
+            .ok()
+            .and_then(|source| source.clone())
+            .ok_or_else(|| anyhow::anyhow!("Compose secret custody unavailable"))?;
+        for (index, slot) in intent.secrets.iter().enumerate() {
+            let bit = 1_u8 << index;
+            let delivery = super::compose_secrets::Delivery::new(intent, slot, expected_revision);
+            let result = delivery
+                .deliver(
+                    source.as_ref(),
+                    channel,
+                    cancel,
+                    intent.secret_sent & bit != 0,
+                    || {
+                        db.transact(|db| {
+                            ensure!(
+                                store::boot(db, principal, target)? == Some(intent.generation),
+                                "Compose boot changed"
+                            );
+                            store::mark_secret_sent(db, intent, bit)
+                        })
+                    },
+                )
+                .await;
+            if result
                 .as_ref()
-                .is_some_and(|r| r.state == OperationState::Failed))
-            && intent.target == *target
-            && intent.generation == session.generation
-            && intent.kind == Kind::Deploy
-            && intent.sent
-        {
-            return recover_deploy(db, principal, &intent, &session, &mut channel, cancel).await;
-        }
-        if intent.receipt.is_some()
-            || intent.closed.is_some()
-            || intent.target != *target
-            || intent.generation != session.generation
-            || intent.boot != session.wire_boot
-            || !db.transact(|db| store::live_boot(db, target.vm, intent.generation, intent.boot))?
-            || db.transact(|db| store::boot(db, principal, target))? != Some(intent.generation)
-        {
-            return Ok(());
-        }
-        if !intent.sent && matches!(intent.kind, Kind::Stop | Kind::Down) {
-            let prior = db.transact(|tx| {
-                let row: Option<Id> = tx.query_row(
-                    "SELECT o.request FROM vm_compose_projects p LEFT JOIN vm_compose_operations o ON o.id=p.recovery_id
-                     WHERE p.vm=?1 AND p.project=?2", rusqlite::params![target.vm,target.project], |r|r.get(0))?;
-                row.map(|key|store::replay(tx,principal,key)).transpose().map(Option::flatten)
-            })?;
-            if let Some(prior) = prior
-                && prior.generation == session.generation
-                && prior.boot != session.wire_boot
+                .err()
+                .is_some_and(anyhow::Error::is::<super::compose_secrets::FailedDelivery>)
             {
-                recover_deploy(db, principal, &prior, &session, &mut channel, cancel).await?;
-            }
-            // Repair may have selected the newer release. Bind the unsent cleanup
-            // atomically before querying or submitting its own operation ID.
-            let rebound = db.transact(|tx| {
-                ensure!(
-                    store::live_boot(tx, target.vm, intent.generation, intent.boot)?,
-                    "Compose cleanup boot changed"
-                );
-                let Some((release, revision)) =
-                    store::cleanup_binding(tx, target, intent.generation)?
-                else {
-                    store::close(
-                        tx,
-                        &intent,
-                        "compose_recovery_required",
-                        controller.compose_now()?,
-                    )?;
-                    return Ok(None);
-                };
-                if (release, revision) != (intent.release, intent.revision) {
-                    ensure!(
-                        tx.execute(
-                            "UPDATE vm_compose_operations SET release=?1,revision=?2
-                       WHERE id=?3 AND sent=0 AND closed IS NULL",
-                            rusqlite::params![release, revision, intent.id]
-                        )? == 1,
-                        "Compose cleanup changed"
-                    );
-                }
-                store::replay(tx, principal, key)
-            })?;
-            let Some(current) = rebound else {
-                return Ok(());
-            };
-            intent = current;
-        }
-        let mut manifest = Project::parse(&intent.bytes)
-            .map_err(|_| anyhow::anyhow!("invalid enrolled Compose manifest"))?;
-        ensure!(
-            manifest.id() == target.project && sha256_hex(&intent.bytes) == intent.digest,
-            "Compose release binding changed"
-        );
-        let op = hex::encode(intent.id);
-        let query = channel
-            .exchange(cancel, |id| Req::ComposeOperation {
-                id,
-                operation_id: op.clone(),
-            })
-            .await?;
-        let mut view = match query {
-            Resp::ComposeOperationState { operation, .. } if intent.sent => operation,
-            Resp::ComposeRejected {
-                code: RejectCode::UnknownOperation,
-                ..
-            } if !intent.sent => {
-                let current = observe(&mut channel, target, cancel).await?;
-                let expected = db
-                    .transact(|db| store::status(db, principal, target))?
-                    .ok_or_else(|| anyhow::anyhow!("Compose project unavailable"))?;
-                let refusal = if expected.recovery_id.is_some() {
-                    "compose_recovery_required"
-                } else {
-                    "refused"
-                };
-                if intent.secret_sent == 0
-                    && current.as_ref().is_some_and(|v| {
-                        v.running_operation.is_some()
-                            || (v.recovery_required
-                                && matches!(intent.kind, Kind::Deploy | Kind::Start))
-                    })
-                {
-                    return db.transact(|db| {
-                        store::close(db, &intent, refusal, controller.compose_now()?)
-                    });
-                }
-                let guest_revision = current.as_ref().and_then(|view| view.committed_revision);
-                if guest_revision != expected.revision
-                    || (intent.kind != Kind::Deploy
-                        && expected.revision.is_some()
-                        && expected.revision != Some(intent.revision))
-                {
-                    // Never discard a possibly submitted private effect.
-                    ensure!(
-                        intent.secret_sent == 0,
-                        "Compose revision changed during secret recovery"
-                    );
-                    return db.transact(|db| {
-                        store::close(db, &intent, refusal, controller.compose_now()?)
-                    });
-                }
-                if intent.kind == Kind::Deploy {
-                    stage(&mut channel, &intent, cancel).await?;
-                }
-                if !intent.secrets.is_empty() {
-                    let source = self
-                        .secrets
-                        .lock()
-                        .ok()
-                        .and_then(|source| source.clone())
-                        .ok_or_else(|| anyhow::anyhow!("Compose secret custody unavailable"))?;
-                    for (index, slot) in intent.secrets.iter().enumerate() {
-                        let bit = 1_u8 << index;
-                        let delivery =
-                            super::compose_secrets::Delivery::new(&intent, slot, expected.revision);
-                        let result = delivery
-                            .deliver(
-                                source.as_ref(),
-                                &mut channel,
-                                cancel,
-                                intent.secret_sent & bit != 0,
-                                || {
-                                    db.transact(|db| {
-                                        ensure!(
-                                            store::boot(db, principal, target)?
-                                                == Some(intent.generation),
-                                            "Compose boot changed"
-                                        );
-                                        store::mark_secret_sent(db, &intent, bit)
-                                    })
-                                },
-                            )
-                            .await;
-                        if result.as_ref().err().is_some_and(
-                            anyhow::Error::is::<super::compose_secrets::FailedDelivery>,
-                        ) {
-                            return db.transact(|db| {
-                                store::close(
-                                    db,
-                                    &intent,
-                                    "secret_failed",
-                                    controller.compose_now()?,
-                                )
-                            });
-                        }
-                        result?;
-                    }
-                }
                 db.transact(|db| {
-                    ensure!(
-                        store::boot(db, principal, target)? == Some(intent.generation),
-                        "Compose boot changed"
-                    );
-                    store::mark_sent(db, &intent)
+                    store::close(db, intent, "secret_failed", controller.compose_now()?)
                 })?;
-                match channel.exchange(cancel, |id| intent.request(id)).await? {
-                    Resp::ComposeOperationState { operation, .. } => operation,
-                    Resp::ComposeRejected {
-                        code: RejectCode::UnknownProject | RejectCode::NotCommitted,
-                        ..
-                    } if matches!(intent.kind, Kind::Stop | Kind::Down)
-                        && expected.revision.is_none()
-                        && current
-                            .as_ref()
-                            .is_none_or(|p| !p.recovery_required && p.services.is_empty()) =>
-                    {
-                        // The guest has neither a commit nor a rendered target to clean.
-                        return db.transact(|tx| {
-                            ensure!(store::live_boot(tx,target.vm,intent.generation,intent.boot)?,"Compose cleanup boot changed");
-                            tx.execute("UPDATE vm_compose_projects SET recovery_id=NULL,rendered_revision=NULL,rendered_release=NULL
-                                WHERE vm=?1 AND project=?2 AND committed IS NULL AND recovery_id IS ?3",
-                                rusqlite::params![target.vm,target.project,expected.recovery_id])?;
-                            store::close(tx,&intent,"refused",controller.compose_now()?)
-                        });
-                    }
-                    Resp::ComposeRejected {
-                        code: RejectCode::ReconcileRequired,
-                        ..
-                    } if expected.recovery_id.is_some() => {
-                        return db.transact(|db| {
-                            store::close(
-                                db,
-                                &intent,
-                                "compose_recovery_required",
-                                controller.compose_now()?,
-                            )
-                        });
-                    }
-                    Resp::ComposeRejected {
-                        code:
-                            RejectCode::JournalFull
-                            | RejectCode::Busy
-                            | RejectCode::UnknownRelease
-                            | RejectCode::UnknownProject
-                            | RejectCode::RevisionNotNewer
-                            | RejectCode::NotCommitted
-                            | RejectCode::ProjectMismatch
-                            | RejectCode::ReconcileRequired
-                            | RejectCode::ProjectLimit
-                            | RejectCode::VolumeLimit
-                            | RejectCode::VolumeCollision
-                            | RejectCode::SecretMissing,
-                        ..
-                    } => {
-                        return db.transact(|db| {
-                            store::close(db, &intent, "refused", controller.compose_now()?)
-                        });
-                    }
-                    // An unproven rejection is ambiguous after crossing the submission boundary.
-                    _ => return Ok(()),
-                }
+                return Ok(false);
             }
-            _ => return Ok(()),
-        };
-        if matches!(intent.kind, Kind::Stop | Kind::Down) && view.revision != intent.revision {
-            intent = db.transact(|tx| {
-                store::bind_previous_render(tx, &intent, view.revision)?;
-                let rebound = store::replay(tx, principal, key)?
-                    .ok_or_else(|| anyhow::anyhow!("Compose cleanup missing"))?;
-                ensure!(rebound.accepts(&view), "Compose cleanup receipt mismatch");
-                Ok(rebound)
-            })?;
-            manifest = Project::parse(&intent.bytes)
-                .map_err(|_| anyhow::anyhow!("invalid rendered manifest"))?;
-            ensure!(
-                manifest.id() == target.project && sha256_hex(&intent.bytes) == intent.digest,
-                "Compose rendered release changed"
-            );
+            result?;
         }
+        Ok(true)
+    }
+
+    fn settle_compose_reject<C: Clock>(
+        controller: &super::VmController<C>,
+        target: &Target,
+        intent: &Intent,
+        expected: &ProjectStatus,
+        current: Option<&ProjectView>,
+        code: RejectCode,
+    ) -> Result<()> {
+        let db = controller.compose_store();
+        match code {
+            RejectCode::UnknownProject | RejectCode::NotCommitted
+                if matches!(intent.kind, Kind::Stop | Kind::Down)
+                    && expected.revision.is_none()
+                    && current
+                        .is_none_or(|p| !p.recovery_required && p.services.is_empty()) =>
+            {
+                db.transact(|tx| {
+                    ensure!(
+                        store::live_boot(tx, target.vm, intent.generation, intent.boot)?,
+                        "Compose cleanup boot changed"
+                    );
+                    tx.execute(
+                        "UPDATE vm_compose_projects SET recovery_id=NULL,rendered_revision=NULL,rendered_release=NULL
+                         WHERE vm=?1 AND project=?2 AND committed IS NULL AND recovery_id IS ?3",
+                        rusqlite::params![target.vm, target.project, expected.recovery_id],
+                    )?;
+                    store::close(tx, intent, "refused", controller.compose_now()?)
+                })
+            }
+            RejectCode::ReconcileRequired if expected.recovery_id.is_some() => db.transact(|db| {
+                store::close(
+                    db,
+                    intent,
+                    "compose_recovery_required",
+                    controller.compose_now()?,
+                )
+            }),
+            RejectCode::JournalFull
+            | RejectCode::Busy
+            | RejectCode::UnknownRelease
+            | RejectCode::UnknownProject
+            | RejectCode::RevisionNotNewer
+            | RejectCode::NotCommitted
+            | RejectCode::ProjectMismatch
+            | RejectCode::ReconcileRequired
+            | RejectCode::ProjectLimit
+            | RejectCode::VolumeLimit
+            | RejectCode::VolumeCollision
+            | RejectCode::SecretMissing => {
+                db.transact(|db| store::close(db, intent, "refused", controller.compose_now()?))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn submit_unsent_compose<C: Clock>(
+        &self,
+        controller: &super::VmController<C>,
+        principal: &str,
+        target: &Target,
+        intent: &Intent,
+        channel: &mut ComposeChannel,
+        cancel: &Shutdown,
+    ) -> Result<Option<OperationView>> {
+        let db = controller.compose_store();
+        let current = observe(channel, target, cancel).await?;
+        let expected = db
+            .transact(|db| store::status(db, principal, target))?
+            .ok_or_else(|| anyhow::anyhow!("Compose project unavailable"))?;
+        let refusal = if expected.recovery_id.is_some() {
+            "compose_recovery_required"
+        } else {
+            "refused"
+        };
+        if intent.secret_sent == 0
+            && current.as_ref().is_some_and(|v| {
+                v.running_operation.is_some()
+                    || (v.recovery_required && matches!(intent.kind, Kind::Deploy | Kind::Start))
+            })
+        {
+            db.transact(|db| store::close(db, intent, refusal, controller.compose_now()?))?;
+            return Ok(None);
+        }
+        let guest_revision = current.as_ref().and_then(|view| view.committed_revision);
+        if guest_revision != expected.revision
+            || (intent.kind != Kind::Deploy
+                && expected.revision.is_some()
+                && expected.revision != Some(intent.revision))
+        {
+            ensure!(
+                intent.secret_sent == 0,
+                "Compose revision changed during secret recovery"
+            );
+            db.transact(|db| store::close(db, intent, refusal, controller.compose_now()?))?;
+            return Ok(None);
+        }
+        if intent.kind == Kind::Deploy {
+            stage(channel, intent, cancel).await?;
+        }
+        if !self
+            .deliver_compose_secrets(
+                controller,
+                principal,
+                target,
+                intent,
+                expected.revision,
+                (channel, cancel),
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        db.transact(|db| {
+            ensure!(
+                store::boot(db, principal, target)? == Some(intent.generation),
+                "Compose boot changed"
+            );
+            store::mark_sent(db, intent)
+        })?;
+        match channel.exchange(cancel, |id| intent.request(id)).await? {
+            Resp::ComposeOperationState { operation, .. } => Ok(Some(operation)),
+            Resp::ComposeRejected { code, .. } => {
+                Self::settle_compose_reject(
+                    controller,
+                    target,
+                    intent,
+                    &expected,
+                    current.as_ref(),
+                    code,
+                )?;
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    async fn await_settled_compose(
+        intent: &Intent,
+        op: &str,
+        mut view: OperationView,
+        channel: &mut ComposeChannel,
+        cancel: &Shutdown,
+    ) -> Result<Option<OperationView>> {
         let until = Instant::now() + Duration::from_mins(2);
         let mut reconciled = false;
         loop {
@@ -928,12 +913,12 @@ impl Host {
                     match channel
                         .exchange(cancel, |id| Req::ComposeReconcile {
                             id,
-                            operation_id: op.clone(),
+                            operation_id: op.to_owned(),
                         })
                         .await?
                     {
                         Resp::ComposeOperationState { operation, .. } => view = operation,
-                        _ => return Ok(()),
+                        _ => return Ok(None),
                     }
                 }
                 OperationState::Running if Instant::now() < until => {
@@ -941,33 +926,42 @@ impl Host {
                     match channel
                         .exchange(cancel, |id| Req::ComposeOperation {
                             id,
-                            operation_id: op.clone(),
+                            operation_id: op.to_owned(),
                         })
                         .await?
                     {
                         Resp::ComposeOperationState { operation, .. } => view = operation,
-                        _ => return Ok(()),
+                        _ => return Ok(None),
                     }
                 }
-                _ => return Ok(()),
+                _ => return Ok(None),
             }
         }
         ensure!(
             view.stage == OperationStage::Settled,
             "Compose receipt is not settled"
         );
-        let observed = if view.state == OperationState::Succeeded {
-            let Some(mut result) = observe(&mut channel, target, cancel).await? else {
-                return Ok(());
+        Ok(Some(view))
+    }
+
+    async fn observe_settled_compose(
+        intent: &Intent,
+        manifest: &Project,
+        view: &OperationView,
+        target: &Target,
+        channel: &mut ComposeChannel,
+        cancel: &Shutdown,
+    ) -> Result<Option<Option<arx_guest::compose::ProjectView>>> {
+        if view.state == OperationState::Succeeded {
+            let Some(mut result) = observe(channel, target, cancel).await? else {
+                return Ok(None);
             };
             ensure!(
                 view.failure.is_none()
                     && !view.restored_previous
-                    && success_witness(&intent, &manifest, &result),
+                    && success_witness(intent, manifest, &result),
                 "Compose project attribution mismatch"
             );
-            // Stop proves quiescence of retired services too. Project only
-            // the currently enrolled service names, at most MAX_SERVICES.
             result.services.retain(|observed| {
                 manifest
                     .manifest()
@@ -975,13 +969,140 @@ impl Host {
                     .iter()
                     .any(|s| s.name == observed.name)
             });
-            Some(result)
+            Ok(Some(Some(result)))
         } else {
             ensure!(
                 view.failure.is_some(),
                 "Compose terminal failure missing evidence"
             );
-            None
+            Ok(Some(None))
+        }
+    }
+
+    fn parse_bound_manifest(intent: &Intent, target: &Target, label: &str) -> Result<Project> {
+        let manifest = Project::parse(&intent.bytes)
+            .map_err(|_| anyhow::anyhow!("invalid {label} manifest"))?;
+        ensure!(
+            manifest.id() == target.project && sha256_hex(&intent.bytes) == intent.digest,
+            "Compose {label} binding changed"
+        );
+        Ok(manifest)
+    }
+
+    fn needs_deploy_recovery(intent: &Intent, target: &Target, session: &Session) -> bool {
+        ((intent.closed.as_deref() == Some("retired_boot") && intent.boot != session.wire_boot)
+            || intent
+                .receipt
+                .as_ref()
+                .is_some_and(|r| r.state == OperationState::Failed))
+            && intent.target == *target
+            && intent.generation == session.generation
+            && intent.kind == Kind::Deploy
+            && intent.sent
+    }
+
+    fn intent_active_for_session(
+        db: &crate::store::vm::VmStore,
+        principal: &str,
+        target: &Target,
+        intent: &Intent,
+        session: &Session,
+    ) -> Result<bool> {
+        Ok(intent.receipt.is_none()
+            && intent.closed.is_none()
+            && intent.target == *target
+            && intent.generation == session.generation
+            && intent.boot == session.wire_boot
+            && db.transact(|db| store::live_boot(db, target.vm, intent.generation, intent.boot))?
+            && db.transact(|db| store::boot(db, principal, target))? == Some(intent.generation))
+    }
+
+    pub(crate) async fn drive<C: Clock>(
+        &self,
+        controller: &super::VmController<C>,
+        principal: &str,
+        key: Id,
+        target: &Target,
+        session: Arc<Session>,
+        cancel: &Shutdown,
+    ) -> Result<()> {
+        let mut channel = session.channel.lock().await;
+        let db = controller.compose_store();
+        let Some(mut intent) = db.transact(|db| store::replay(db, principal, key))? else {
+            return Ok(());
+        };
+        if Self::needs_deploy_recovery(&intent, target, &session) {
+            return recover_deploy(db, principal, &intent, &session, &mut channel, cancel).await;
+        }
+        if !Self::intent_active_for_session(db, principal, target, &intent, &session)? {
+            return Ok(());
+        }
+        if !intent.sent && matches!(intent.kind, Kind::Stop | Kind::Down) {
+            let Some(current) = Self::rebind_unsent_cleanup(
+                controller,
+                (principal, key, target),
+                &session,
+                &mut channel,
+                intent,
+                cancel,
+            )
+            .await?
+            else {
+                return Ok(());
+            };
+            intent = current;
+        }
+        let mut manifest = Self::parse_bound_manifest(&intent, target, "enrolled Compose")?;
+        let op = hex::encode(intent.id);
+        let query = channel
+            .exchange(cancel, |id| Req::ComposeOperation {
+                id,
+                operation_id: op.clone(),
+            })
+            .await?;
+        let view = match query {
+            Resp::ComposeOperationState { operation, .. } if intent.sent => operation,
+            Resp::ComposeRejected {
+                code: RejectCode::UnknownOperation,
+                ..
+            } if !intent.sent => {
+                let Some(operation) = self
+                    .submit_unsent_compose(
+                        controller,
+                        principal,
+                        target,
+                        &intent,
+                        &mut channel,
+                        cancel,
+                    )
+                    .await?
+                else {
+                    return Ok(());
+                };
+                operation
+            }
+            _ => return Ok(()),
+        };
+        if matches!(intent.kind, Kind::Stop | Kind::Down) && view.revision != intent.revision {
+            intent = db.transact(|tx| {
+                store::bind_previous_render(tx, &intent, view.revision)?;
+                let rebound = store::replay(tx, principal, key)?
+                    .ok_or_else(|| anyhow::anyhow!("Compose cleanup missing"))?;
+                ensure!(rebound.accepts(&view), "Compose cleanup receipt mismatch");
+                Ok(rebound)
+            })?;
+            manifest = Self::parse_bound_manifest(&intent, target, "rendered")?;
+        }
+        let Some(view) =
+            Self::await_settled_compose(&intent, &op, view, &mut channel, cancel).await?
+        else {
+            return Ok(());
+        };
+        let Some(observed) =
+            Self::observe_settled_compose(&intent, &manifest, &view, target, &mut channel, cancel)
+                .await?
+        else {
+            return Ok(());
         };
         db.transact(|db| {
             ensure!(

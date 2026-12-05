@@ -57,7 +57,7 @@ pub(crate) struct RouteSlot {
     pub(crate) service: String,
     pub(crate) project_slot: u8,
     pub(crate) service_index: u8,
-    pub(crate) route_slot: u8,
+    pub(crate) slot: u8,
 }
 
 impl RouteSlot {
@@ -68,7 +68,7 @@ impl RouteSlot {
             service: self.service.clone(),
             project_slot: self.project_slot,
             service_index: self.service_index,
-            route_slot: self.route_slot,
+            route_slot: self.slot,
         }
     }
 
@@ -77,7 +77,7 @@ impl RouteSlot {
             || !valid_service_name(&self.service)
             || usize::from(self.project_slot) >= arx_guest::compose::MAX_PROJECTS
             || usize::from(self.service_index) >= arx_guest::compose::MAX_SERVICES
-            || usize::from(self.route_slot) >= MAX_HOSTNAMES
+            || usize::from(self.slot) >= MAX_HOSTNAMES
         {
             return Err(InvalidInput);
         }

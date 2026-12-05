@@ -15,49 +15,117 @@ fn state_bytes(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
     files
 }
 
-#[tokio::test]
-async fn cloudflare_publication_follows_foreground_policy_origin_and_dns() {
-    use crate::vm::runtime::publication::Fake;
+async fn assert_cloudflare_publish_revoke_and_stop(
+    h: &Harness,
+    a: &Client,
+    vm: &Value,
+    fake: &crate::vm::runtime::publication::Fake,
+) {
     use std::sync::atomic::Ordering::SeqCst;
+    let args = |n| json!({"vm_id":vm,"request_id":key(n)});
+    let status = json!({"vm_id":vm});
 
-    let mut h = Harness::start_with_web(false, false, true).await;
-    let a = h.client(0).await;
-    let b = h.client(1).await;
-    let build = call(
-        &a,
-        "vm_template_build",
-        json!({
-            "recipe_id":hex::encode(WEB_RECIPE_ID), "request_id":key(601)
-        }),
-    )
-    .await;
-    h.hold_build.notify_one();
-    let template = terminal(&a, &build).await["template_id"].clone();
-    let site = call(
-        &a,
-        "static_vm_create",
-        json!({
-            "name":"tunnel-site","template_id":template,"request_id":key(602)
-        }),
-    )
-    .await;
-    let vm = terminal(&a, &site).await["vm_id"].clone();
-    let clone = call(
-        &a,
-        "vm_create",
-        json!({
-            "template_id":template,"request_id":key(603)
-        }),
-    )
-    .await;
-    let test = terminal(&a, &clone).await["vm_id"].clone();
+    let published = call(a, "publish_site", args(612)).await;
+    assert_eq!(terminal(a, &published).await["state"], "succeeded");
+    assert_eq!(
+        call(a, "publish_status", status.clone()).await["phase"],
+        "published"
+    );
+    assert_eq!(call(a, "publish_site", args(612)).await, published);
+    assert_eq!(
+        call(a, "unpublish_site", args(612)).await["reason"],
+        "key_collision"
+    );
+    assert_eq!(fake.posts.load(SeqCst), 1);
+    until(|| !fake.local.load(SeqCst)).await;
+    let ingress = fake.ingress.lock().unwrap().clone().unwrap();
+    assert!(ingress.contains("hostname: 'publish.example.invalid'"));
+    assert!(ingress.contains("noTLSVerify: false"));
+    assert!(ingress.ends_with("  - service: http_status:404\n"));
+
+    fake.credential.store(false, SeqCst);
+    let revoke = call(a, "unpublish_site", args(613)).await;
+    let result = terminal(a, &revoke).await;
+    assert_eq!(result["state"], "failed");
+    assert!(!fake.local.load(SeqCst));
+    assert!(fake.record.load(SeqCst));
+    assert_eq!(
+        call(a, "publish_status", status.clone()).await["phase"],
+        "cleanup_pending"
+    );
+
+    fake.credential.store(true, SeqCst);
+    let revoke = call(a, "unpublish_site", args(614)).await;
+    assert_eq!(terminal(a, &revoke).await["state"], "succeeded");
+    assert_eq!(fake.deletes.load(SeqCst), 1);
+    assert_eq!(
+        call(a, "publish_status", status.clone()).await["phase"],
+        "unpublished"
+    );
+    let repeated = call(a, "unpublish_site", args(615)).await;
+    assert_eq!(terminal(a, &repeated).await["state"], "succeeded");
+    assert_eq!(fake.deletes.load(SeqCst), 1);
+
+    // Stop must terminate the local connector even if the Cloudflare
+    // POST cannot return. An observed owned record is reconciled once.
+    let (entered, in_post) = tokio::sync::oneshot::channel();
+    let (_release, hold) = tokio::sync::oneshot::channel();
+    *fake.post_gate.lock().unwrap() = Some((entered, hold));
+    let pending = call(a, "publish_site", args(616)).await;
+    tokio::time::timeout(Duration::from_secs(2), in_post)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        call(a, "publish_status", status.clone()).await["phase"],
+        "publishing"
+    );
+    let stop = call(a, "vm_stop", args(617)).await;
+    assert_eq!(terminal(a, &stop).await["state"], "succeeded");
+    assert_eq!(terminal(a, &pending).await["state"], "failed");
+    assert!(!fake.local.load(SeqCst));
+    assert_eq!(fake.deletes.load(SeqCst), 2);
+    assert_eq!(
+        call(a, "publish_status", status.clone()).await["phase"],
+        "unpublished"
+    );
+
+    let start = call(a, "vm_start", args(618)).await;
+    assert_eq!(terminal_static_start(a, &start).await["state"], "succeeded");
+    let published = call(a, "publish_site", args(619)).await;
+    assert_eq!(terminal(a, &published).await["state"], "succeeded");
+    fake.health.store(1, SeqCst);
+    h.tick();
+    let exited = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let row = call(a, "publish_status", status.clone()).await;
+            if row["phase"] == "unpublished" {
+                break row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(exited["reason"], "connector_exited");
+    assert_eq!(fake.deletes.load(SeqCst), 3);
+    assert!(!fake.local.load(SeqCst));
+}
+
+async fn assert_cloudflare_publish_preflight_refusals(
+    h: &Harness,
+    a: &Client,
+    b: &Client,
+    vm: &Value,
+    test: &Value,
+    fake: &Arc<crate::vm::runtime::publication::Fake>,
+) {
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
     let status = json!({"vm_id":vm});
     assert_eq!(
-        call(&a, "publish_site", args(604)).await["reason"],
+        call(a, "publish_site", args(604)).await["reason"],
         "public_sites_disabled"
     );
-    let fake = Arc::new(Fake::default());
     {
         let supervisor = h.supervisor();
         *supervisor.publisher.fake.lock().unwrap() = Some(fake.clone());
@@ -69,16 +137,16 @@ async fn cloudflare_publication_follows_foreground_policy_origin_and_dns() {
         )));
     }
     assert_eq!(
-        call(&a, "publish_site", args(605)).await["reason"],
+        call(a, "publish_site", args(605)).await["reason"],
         "publish_target_mismatch"
     );
     assert_eq!(
-        call(&b, "publish_status", status.clone()).await["reason"],
+        call(b, "publish_status", status).await["reason"],
         "not_found"
     );
     assert_eq!(
         call(
-            &a,
+            a,
             "publish_site",
             json!({"vm_id":test,"request_id":key(606)})
         )
@@ -87,11 +155,9 @@ async fn cloudflare_publication_follows_foreground_policy_origin_and_dns() {
     );
     assert_eq!(
         call(
-            &a,
+            a,
             "publish_site",
-            json!({
-                "vm_id":vm,"request_id":key(607),"hostname":"injection.invalid"
-            })
+            json!({"vm_id":vm,"request_id":key(607),"hostname":"injection.invalid"})
         )
         .await["reason"],
         "invalid"
@@ -104,9 +170,45 @@ async fn cloudflare_publication_follows_foreground_policy_origin_and_dns() {
         )));
     }
     assert_eq!(
-        call(&a, "publish_site", args(608)).await["reason"],
+        call(a, "publish_site", args(608)).await["reason"],
         "not_ready"
     );
+}
+
+#[tokio::test]
+async fn cloudflare_publication_follows_foreground_policy_origin_and_dns() {
+    use crate::vm::runtime::publication::Fake;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let mut h = Harness::start_with_web(false, false, true).await;
+    let a = h.client(0).await;
+    let b = h.client(1).await;
+    let build = call(
+        &a,
+        "vm_template_build",
+        json!({"recipe_id":hex::encode(WEB_RECIPE_ID), "request_id":key(601)}),
+    )
+    .await;
+    h.hold_build.notify_one();
+    let template = terminal(&a, &build).await["template_id"].clone();
+    let site = call(
+        &a,
+        "static_vm_create",
+        json!({"name":"tunnel-site","template_id":template,"request_id":key(602)}),
+    )
+    .await;
+    let vm = terminal(&a, &site).await["vm_id"].clone();
+    let clone = call(
+        &a,
+        "vm_create",
+        json!({"template_id":template,"request_id":key(603)}),
+    )
+    .await;
+    let test = terminal(&a, &clone).await["vm_id"].clone();
+    let args = |n| json!({"vm_id":vm,"request_id":key(n)});
+    let status = json!({"vm_id":vm});
+    let fake = Arc::new(Fake::default());
+    assert_cloudflare_publish_preflight_refusals(&h, &a, &b, &vm, &test, &fake).await;
     let start = call(&a, "vm_start", args(609)).await;
     assert_eq!(
         terminal_static_start(&a, &start).await["state"],
@@ -125,96 +227,8 @@ async fn cloudflare_publication_follows_foreground_policy_origin_and_dns() {
     assert!(!fake.local.load(SeqCst));
     fake.foreign.store(false, SeqCst);
 
-    let published = call(&a, "publish_site", args(612)).await;
-    assert_eq!(terminal(&a, &published).await["state"], "succeeded");
-    assert_eq!(
-        call(&a, "publish_status", status.clone()).await["phase"],
-        "published"
-    );
-    assert_eq!(call(&a, "publish_site", args(612)).await, published);
-    assert_eq!(
-        call(&a, "unpublish_site", args(612)).await["reason"],
-        "key_collision"
-    );
-    // The ledger decides only the response: an owner unpublish, even with
-    // a colliding key, closes ingress at once.
-    assert_eq!(fake.posts.load(SeqCst), 1);
-    until(|| !fake.local.load(SeqCst)).await;
-    let ingress = fake.ingress.lock().unwrap().clone().unwrap();
-    assert!(ingress.contains("hostname: 'publish.example.invalid'"));
-    assert!(ingress.contains("noTLSVerify: false"));
-    assert!(ingress.ends_with("  - service: http_status:404\n"));
+    assert_cloudflare_publish_revoke_and_stop(&h, &a, &vm, &fake).await;
 
-    fake.credential.store(false, SeqCst);
-    let revoke = call(&a, "unpublish_site", args(613)).await;
-    let result = terminal(&a, &revoke).await;
-    assert_eq!(result["state"], "failed");
-    assert!(!fake.local.load(SeqCst));
-    assert!(fake.record.load(SeqCst));
-    assert_eq!(
-        call(&a, "publish_status", status.clone()).await["phase"],
-        "cleanup_pending"
-    );
-
-    fake.credential.store(true, SeqCst);
-    let revoke = call(&a, "unpublish_site", args(614)).await;
-    assert_eq!(terminal(&a, &revoke).await["state"], "succeeded");
-    assert_eq!(fake.deletes.load(SeqCst), 1);
-    assert_eq!(
-        call(&a, "publish_status", status.clone()).await["phase"],
-        "unpublished"
-    );
-    let repeated = call(&a, "unpublish_site", args(615)).await;
-    assert_eq!(terminal(&a, &repeated).await["state"], "succeeded");
-    assert_eq!(fake.deletes.load(SeqCst), 1);
-
-    // Stop must terminate the local connector even if the Cloudflare
-    // POST cannot return. An observed owned record is reconciled once.
-    let (entered, in_post) = tokio::sync::oneshot::channel();
-    let (_release, hold) = tokio::sync::oneshot::channel();
-    *fake.post_gate.lock().unwrap() = Some((entered, hold));
-    let pending = call(&a, "publish_site", args(616)).await;
-    tokio::time::timeout(Duration::from_secs(2), in_post)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        call(&a, "publish_status", status.clone()).await["phase"],
-        "publishing"
-    );
-    let stop = call(&a, "vm_stop", args(617)).await;
-    assert_eq!(terminal(&a, &stop).await["state"], "succeeded");
-    assert_eq!(terminal(&a, &pending).await["state"], "failed");
-    assert!(!fake.local.load(SeqCst));
-    assert_eq!(fake.deletes.load(SeqCst), 2);
-    assert_eq!(
-        call(&a, "publish_status", status.clone()).await["phase"],
-        "unpublished"
-    );
-
-    let start = call(&a, "vm_start", args(618)).await;
-    assert_eq!(
-        terminal_static_start(&a, &start).await["state"],
-        "succeeded"
-    );
-    let published = call(&a, "publish_site", args(619)).await;
-    assert_eq!(terminal(&a, &published).await["state"], "succeeded");
-    fake.health.store(1, SeqCst);
-    h.tick();
-    let exited = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let row = call(&a, "publish_status", status.clone()).await;
-            if row["phase"] == "unpublished" {
-                break row;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(exited["reason"], "connector_exited");
-    assert_eq!(fake.deletes.load(SeqCst), 3);
-    assert!(!fake.local.load(SeqCst));
     let audit = call(&a, "list_activity", json!({"limit":50}))
         .await
         .to_string();
@@ -430,18 +444,105 @@ async fn owner_unpublish_stops_local_ingress_before_dns_slot_and_store_pressure(
     h.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn publication_ledger_survives_restart_drift_and_a_late_post() {
+async fn assert_late_post_survives_restart_and_drift(
+    mut h: Harness,
+    a: Client,
+    vm: &Value,
+    fake: &Arc<crate::vm::runtime::publication::Fake>,
+    host: Id,
+    original: Profile,
+) {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
-    let a = h.client(0).await;
-    let (vm, fake) = enrolled(&h, &a, 800).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
-    let host = h.supervisor().host_id;
-    let original = Profile::synthetic(host, "tunnel-site");
     let intent = |h: &Harness| h.supervisor().controller.publication_intent().unwrap();
 
-    // Shutdown after durable admission and before any external effect.
+    enroll(&h, fake, true, original);
+    let (late, committed) = tokio::sync::oneshot::channel();
+    *fake.late_commit.lock().unwrap() = Some(committed);
+    let pending = call(&a, "publish_site", args(816)).await;
+    until(|| fake.posts.load(SeqCst) == 2).await;
+    let before = intent(&h).unwrap();
+    assert!(before.hosts[0].post_possible && before.hosts[0].record.is_none());
+    let starts = fake.starts.load(SeqCst);
+    drop(a);
+    // The possible POST stays ambiguous: no clean drain.
+    assert!(
+        h.shutdown().await.is_err(),
+        "a drain with an ambiguous POST reported clean"
+    );
+    assert!(!fake.record.load(SeqCst));
+    assert!(!fake.local.load(SeqCst));
+    // Policy on and a drifted owner binding: the possible POST keeps the
+    // whole original route pinned and blocks any fresh publication.
+    h = h.reopen(|_| {}).await;
+    enroll(
+        &h,
+        fake,
+        true,
+        Profile::drifted(
+            host,
+            "tunnel-site",
+            "drift.example.invalid",
+            &"d".repeat(32),
+        ),
+    );
+    let a = h.client(0).await;
+    assert_ne!(terminal(&a, &pending).await["state"], "succeeded");
+    let pinned = |intent: &crate::store::vm::publish::Intent| {
+        (
+            intent.nonce.clone(),
+            intent.generation,
+            intent.boot,
+            intent.revision,
+            intent.zone.clone(),
+            intent.hosts[0].hostname.as_str().to_owned(),
+            intent.tunnel.clone(),
+            intent.credential_ref.clone(),
+            intent.hosts[0].record.clone(),
+            intent.hosts[0].post_possible,
+        )
+    };
+    assert_eq!(pinned(&intent(&h).unwrap()), pinned(&before));
+    let start = call(&a, "vm_start", args(817)).await;
+    assert_eq!(
+        terminal_static_start(&a, &start).await["state"],
+        "succeeded"
+    );
+    assert_eq!(
+        call(&a, "publish_site", args(818)).await["reason"],
+        "publish_cleanup_pending"
+    );
+    // An observed absence cannot discharge the possible POST.
+    fake.routes.lock().unwrap().clear();
+    h.tick();
+    until(|| !fake.routes.lock().unwrap().is_empty()).await;
+    assert_eq!(pinned(&intent(&h).unwrap()), pinned(&before));
+    assert_eq!(phase(&a, vm).await["phase"], "cleanup_pending");
+    late.send(()).unwrap();
+    until(|| fake.record.load(SeqCst)).await;
+    settle(&h, &a, vm).await;
+    let routes = fake.routes.lock().unwrap().clone();
+    let original = format!("{} publish.example.invalid ", "b".repeat(32));
+    assert!(
+        routes.iter().all(|route| route.starts_with(&original)),
+        "{routes:?}"
+    );
+    assert_eq!((fake.posts.load(SeqCst), fake.deletes.load(SeqCst)), (2, 2));
+    assert_eq!(fake.starts.load(SeqCst), starts);
+    assert!(!fake.local.load(SeqCst));
+    drop(a);
+    h.shutdown().await.unwrap();
+}
+
+async fn assert_shutdown_before_external_effect(
+    mut h: Harness,
+    a: Client,
+    vm: &Value,
+    fake: &Arc<crate::vm::runtime::publication::Fake>,
+    host: Id,
+) -> (Harness, Client) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let args = |n| json!({"vm_id":vm,"request_id":key(n)});
     let (entered, in_preflight) = tokio::sync::oneshot::channel();
     let (_release, hold) = tokio::sync::oneshot::channel();
     *fake.preflight_gate.lock().unwrap() = Some((entered, hold));
@@ -451,17 +552,39 @@ async fn publication_ledger_survives_restart_drift_and_a_late_post() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(phase(&a, &vm).await["phase"], "publishing");
+    assert_eq!(phase(&a, vm).await["phase"], "publishing");
     drop(a);
     h.shutdown().await.unwrap();
-    let mut h = h.reopen(|_| {}).await;
-    enroll(&h, &fake, true, Profile::synthetic(host, "tunnel-site"));
+    h = h.reopen(|_| {}).await;
+    enroll(&h, fake, true, Profile::synthetic(host, "tunnel-site"));
     let a = h.client(0).await;
-    assert!(intent(&h).is_none());
-    assert_eq!(phase(&a, &vm).await["phase"], "unpublished");
+    assert!(
+        h.supervisor()
+            .controller
+            .publication_intent()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(phase(&a, vm).await["phase"], "unpublished");
     assert_ne!(terminal(&a, &pending).await["state"], "succeeded");
     assert_eq!(fake.posts.load(SeqCst), 0);
     assert!(!fake.local.load(SeqCst));
+    (h, a)
+}
+
+#[tokio::test]
+async fn publication_ledger_survives_restart_drift_and_a_late_post() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let h = Harness::start_with_web(false, false, true).await;
+    let a = h.client(0).await;
+    let (vm, fake) = enrolled(&h, &a, 800).await;
+    let args = |n| json!({"vm_id":vm,"request_id":key(n)});
+    let host = h.supervisor().host_id;
+    let original = Profile::synthetic(host, "tunnel-site");
+    let intent = |h: &Harness| h.supervisor().controller.publication_intent().unwrap();
+
+    // Shutdown after durable admission and before any external effect.
+    let (mut h, a) = assert_shutdown_before_external_effect(h, a, &vm, &fake, host).await;
 
     // Restart after DNS acknowledgement while cleanup credentials are gone.
     let start = call(&a, "vm_start", args(811)).await;
@@ -475,7 +598,6 @@ async fn publication_ledger_survives_restart_drift_and_a_late_post() {
     assert!(before.hosts[0].record.is_some());
     fake.credential.store(false, SeqCst);
     drop(a);
-    // Local ingress is down, but the record stays: no clean drain.
     assert!(
         h.shutdown().await.is_err(),
         "a drain with DNS cleanup pending reported clean"
@@ -485,7 +607,7 @@ async fn publication_ledger_survives_restart_drift_and_a_late_post() {
 
     // A drifted owner binding with policy off: nothing republishes and
     // the original route stays pinned.
-    let mut h = h.reopen(|_| {}).await;
+    h = h.reopen(|_| {}).await;
     enroll(
         &h,
         &fake,
@@ -548,85 +670,7 @@ async fn publication_ledger_survives_restart_drift_and_a_late_post() {
     assert_eq!((fake.posts.load(SeqCst), fake.deletes.load(SeqCst)), (1, 1));
     assert!(!fake.local.load(SeqCst));
 
-    // A POST that commits only after the first absence observation.
-    enroll(&h, &fake, true, original);
-    let (late, committed) = tokio::sync::oneshot::channel();
-    *fake.late_commit.lock().unwrap() = Some(committed);
-    let pending = call(&a, "publish_site", args(816)).await;
-    until(|| fake.posts.load(SeqCst) == 2).await;
-    let before = intent(&h).unwrap();
-    assert!(before.hosts[0].post_possible && before.hosts[0].record.is_none());
-    let starts = fake.starts.load(SeqCst);
-    drop(a);
-    // The possible POST stays ambiguous: no clean drain.
-    assert!(
-        h.shutdown().await.is_err(),
-        "a drain with an ambiguous POST reported clean"
-    );
-    assert!(!fake.record.load(SeqCst));
-    assert!(!fake.local.load(SeqCst));
-    // Policy on and a drifted owner binding: the possible POST keeps the
-    // whole original route pinned and blocks any fresh publication.
-    let mut h = h.reopen(|_| {}).await;
-    enroll(
-        &h,
-        &fake,
-        true,
-        Profile::drifted(
-            host,
-            "tunnel-site",
-            "drift.example.invalid",
-            &"d".repeat(32),
-        ),
-    );
-    let a = h.client(0).await;
-    assert_ne!(terminal(&a, &pending).await["state"], "succeeded");
-    let pinned = |intent: &crate::store::vm::publish::Intent| {
-        (
-            intent.nonce.clone(),
-            intent.generation,
-            intent.boot,
-            intent.revision,
-            intent.zone.clone(),
-            intent.hosts[0].hostname.as_str().to_owned(),
-            intent.tunnel.clone(),
-            intent.credential_ref.clone(),
-            intent.hosts[0].record.clone(),
-            intent.hosts[0].post_possible,
-        )
-    };
-    assert_eq!(pinned(&intent(&h).unwrap()), pinned(&before));
-    let start = call(&a, "vm_start", args(817)).await;
-    assert_eq!(
-        terminal_static_start(&a, &start).await["state"],
-        "succeeded"
-    );
-    assert_eq!(
-        call(&a, "publish_site", args(818)).await["reason"],
-        "publish_cleanup_pending"
-    );
-    // An observed absence cannot discharge the possible POST.
-    fake.routes.lock().unwrap().clear();
-    h.tick();
-    until(|| !fake.routes.lock().unwrap().is_empty()).await;
-    assert_eq!(pinned(&intent(&h).unwrap()), pinned(&before));
-    assert_eq!(phase(&a, &vm).await["phase"], "cleanup_pending");
-    late.send(()).unwrap();
-    until(|| fake.record.load(SeqCst)).await;
-    settle(&h, &a, &vm).await;
-    let routes = fake.routes.lock().unwrap().clone();
-    let original = format!("{} publish.example.invalid ", "b".repeat(32));
-    assert!(
-        routes.iter().all(|route| route.starts_with(&original)),
-        "{routes:?}"
-    );
-    // Only the attributed record was deleted, with no second POST and no
-    // connector start after the restart.
-    assert_eq!((fake.posts.load(SeqCst), fake.deletes.load(SeqCst)), (2, 2));
-    assert_eq!(fake.starts.load(SeqCst), starts);
-    assert!(!fake.local.load(SeqCst));
-    drop(a);
-    h.shutdown().await.unwrap();
+    assert_late_post_survives_restart_and_drift(h, a, &vm, &fake, host, original).await;
 }
 
 /// Joins every settled deferred revocation stop; true once none remain.

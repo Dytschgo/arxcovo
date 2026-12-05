@@ -110,7 +110,7 @@ impl super::Acceptor for Listener {
             .peer_cred()
             .map(|cred| cred.uid() == self.uid)
             .map_err(Into::into);
-        Ok(super::verified_peer(stream, identity_matches))
+        Ok(super::verified_peer(stream, &identity_matches))
     }
 }
 

@@ -79,27 +79,197 @@ fn static_origin_witness_requires_bound_tls_port_ca_and_public_egress() {
     }
 }
 
-#[tokio::test]
-async fn verified_tls_origin_checks_two_hosts_unknown_host_and_206_416_ranges() {
+fn respond_origin_witness_request(raw: &str, media: &[u8], etag: &str) -> String {
+    let mut lines = raw.lines();
+    let path = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("/");
+    let (mut host, mut range, mut if_range) = ("", None, None);
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("host") {
+                host = v;
+            } else if k.eq_ignore_ascii_case("range") {
+                range = Some(v);
+            } else if k.eq_ignore_ascii_case("if-range") {
+                if_range = Some(v);
+            }
+        }
+    }
+    match (host, path) {
+        ("calm.example.invalid", "/health") => {
+            let body = "service=calm-life-ok";
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        }
+        ("second.example.invalid", "/health") => {
+            let body = "service=synthetic-second-ok";
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        }
+        ("calm.example.invalid", "/media/intro.mp4") => {
+            let allow_range = if_range.is_none_or(|ir| ir == etag);
+            if let Some(spec) = range.filter(|_| allow_range) {
+                let bytes_spec = spec.strip_prefix("bytes=").unwrap_or("");
+                let (s, e) = bytes_spec.split_once('-').unwrap_or(("999", "999"));
+                let start = s.parse::<usize>().unwrap_or(usize::MAX);
+                let end = e.parse::<usize>().unwrap_or(usize::MAX);
+                if start < media.len() && start <= end {
+                    let end = end.min(media.len() - 1);
+                    let slice = std::str::from_utf8(&media[start..=end]).unwrap();
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{slice}",
+                        media.len(),
+                        slice.len()
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nAccept-Ranges: bytes\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        media.len()
+                    )
+                }
+            } else {
+                let body = std::str::from_utf8(media).unwrap();
+                format!(
+                    "HTTP/1.1 200 OK\r\nETag: {etag}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    media.len()
+                )
+            }
+        }
+        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+    }
+}
+
+async fn assert_verified_tls_origin_ranges(
+    port: u16,
+    origin_name: &str,
+    ca_der: &[u8],
+    media: &[u8],
+    etag: &str,
+) {
+    let full = https_origin_request(
+        port,
+        origin_name,
+        ca_der,
+        "GET",
+        "/media/intro.mp4",
+        "calm.example.invalid",
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    let partial = https_origin_request(
+        port,
+        origin_name,
+        ca_der,
+        "GET",
+        "/media/intro.mp4",
+        "calm.example.invalid",
+        &[("Range", "bytes=4-15")],
+        None,
+    )
+    .await
+    .unwrap();
+    let unsatisfiable = https_origin_request(
+        port,
+        origin_name,
+        ca_der,
+        "GET",
+        "/media/intro.mp4",
+        "calm.example.invalid",
+        &[(
+            "Range",
+            &format!("bytes={}-{}", media.len(), media.len() + 10),
+        )],
+        None,
+    )
+    .await
+    .unwrap();
+    let if_range_hit = https_origin_request(
+        port,
+        origin_name,
+        ca_der,
+        "GET",
+        "/media/intro.mp4",
+        "calm.example.invalid",
+        &[("Range", "bytes=4-15"), ("If-Range", etag)],
+        None,
+    )
+    .await
+    .unwrap();
+    let if_range_miss = https_origin_request(
+        port,
+        origin_name,
+        ca_der,
+        "GET",
+        "/media/intro.mp4",
+        "calm.example.invalid",
+        &[("Range", "bytes=4-15"), ("If-Range", "\"stale-etag\"")],
+        None,
+    )
+    .await
+    .unwrap();
+
+    verify_byte_range_206(&partial, &full, 4, 15).unwrap();
+    verify_byte_range_416(&unsatisfiable, full.body.len()).unwrap();
+    verify_if_range(&if_range_hit, &if_range_miss, &full.body, 4, 15).unwrap();
+
+    let mut bad_body = HttpResponse {
+        status: partial.status,
+        headers: partial.headers.clone(),
+        body: partial.body.clone(),
+    };
+    bad_body.body[0] ^= 0xff;
+    assert_eq!(
+        verify_byte_range_206(&bad_body, &full, 4, 15),
+        Err(Failure::ByteRangeMismatch("body_slice_206"))
+    );
+    assert_eq!(
+        verify_byte_range_416(&full, full.body.len()),
+        Err(Failure::ByteRangeMismatch("status_416"))
+    );
+    assert_eq!(
+        https_origin_request(
+            port,
+            "wrong-origin.invalid",
+            ca_der,
+            "GET",
+            "/health",
+            "calm.example.invalid",
+            &[],
+            None,
+        )
+        .await
+        .unwrap_err(),
+        Failure::OriginResponseMismatch("origin_tls_handshake")
+    );
+}
+
+async fn start_origin_witness_tls_server(
+    origin_name: &str,
+    media: &'static [u8],
+    etag: &'static str,
+) -> (u16, Vec<u8>, tokio::task::JoinHandle<()>) {
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
     use rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
 
-    const MEDIA: &[u8] = b"0123456789abcdef-CALM-LIFE-MP4-BYTES-fedcba9876543210";
-    const ETAG: &str = "\"calm-life-v1\"";
-
-    let generation = "ab".repeat(16);
-    let origin_name = format!("arx-{generation}.invalid");
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
     let leaf_key = KeyPair::generate().unwrap();
-    let leaf_cert = CertificateParams::new(vec![origin_name.clone()])
+    let leaf_cert = CertificateParams::new(vec![origin_name.to_owned()])
         .unwrap()
         .signed_by(&leaf_key, &ca)
         .unwrap();
-
     let server_config =
         ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()
@@ -113,7 +283,6 @@ async fn verified_tls_origin_checks_two_hosts_unknown_host_and_206_416_ranges() 
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
-
     let server = tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let acceptor = acceptor.clone();
@@ -130,81 +299,28 @@ async fn verified_tls_origin_checks_two_hosts_unknown_host_and_206_416_ranges() 
                 if n == 0 {
                     return;
                 }
-                let raw = String::from_utf8_lossy(&buf[..n]);
-                let mut lines = raw.lines();
-                let path = lines
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let mut host = "";
-                let mut range: Option<&str> = None;
-                let mut if_range: Option<&str> = None;
-                for line in lines {
-                    if let Some((k, v)) = line.split_once(':') {
-                        let v = v.trim();
-                        if k.eq_ignore_ascii_case("host") {
-                            host = v;
-                        } else if k.eq_ignore_ascii_case("range") {
-                            range = Some(v);
-                        } else if k.eq_ignore_ascii_case("if-range") {
-                            if_range = Some(v);
-                        }
-                    }
-                }
-                let resp = match (host, path) {
-                    ("calm.example.invalid", "/health") => {
-                        let body = "service=calm-life-ok";
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                    }
-                    ("second.example.invalid", "/health") => {
-                        let body = "service=synthetic-second-ok";
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                    }
-                    ("calm.example.invalid", "/media/intro.mp4") => {
-                        let allow_range = if_range.is_none_or(|ir| ir == ETAG);
-                        if let Some(spec) = range.filter(|_| allow_range) {
-                            let bytes_spec = spec.strip_prefix("bytes=").unwrap_or("");
-                            let (s, e) = bytes_spec.split_once('-').unwrap_or(("999", "999"));
-                            let start = s.parse::<usize>().unwrap_or(usize::MAX);
-                            let end = e.parse::<usize>().unwrap_or(usize::MAX);
-                            if start < MEDIA.len() && start <= end {
-                                let end = end.min(MEDIA.len() - 1);
-                                let slice = std::str::from_utf8(&MEDIA[start..=end]).unwrap();
-                                format!(
-                                    "HTTP/1.1 206 Partial Content\r\nETag: {ETAG}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{slice}",
-                                    MEDIA.len(),
-                                    slice.len()
-                                )
-                            } else {
-                                format!(
-                                    "HTTP/1.1 416 Range Not Satisfiable\r\nAccept-Ranges: bytes\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                                    MEDIA.len()
-                                )
-                            }
-                        } else {
-                            let body = std::str::from_utf8(MEDIA).unwrap();
-                            format!(
-                                "HTTP/1.1 200 OK\r\nETag: {ETAG}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                MEDIA.len()
-                            )
-                        }
-                    }
-                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        .into(),
-                };
+                let resp = respond_origin_witness_request(
+                    &String::from_utf8_lossy(&buf[..n]),
+                    media,
+                    etag,
+                );
                 let _ = stream.write_all(resp.as_bytes()).await;
                 let _ = stream.shutdown().await;
             });
         }
     });
+    (port, ca.der().to_vec(), server)
+}
 
-    let ca_der = ca.der().as_ref();
+#[tokio::test]
+async fn verified_tls_origin_checks_two_hosts_unknown_host_and_206_416_ranges() {
+    const MEDIA: &[u8] = b"0123456789abcdef-CALM-LIFE-MP4-BYTES-fedcba9876543210";
+    const ETAG: &str = "\"calm-life-v1\"";
+
+    let generation = "ab".repeat(16);
+    let origin_name = format!("arx-{generation}.invalid");
+    let (port, ca_der, server) = start_origin_witness_tls_server(&origin_name, MEDIA, ETAG).await;
+    let ca_der = ca_der.as_slice();
     let primary = https_origin_request(
         port,
         &origin_name,
@@ -264,107 +380,6 @@ async fn verified_tls_origin_checks_two_hosts_unknown_host_and_206_416_ranges() 
         ),
         Err(Failure::OriginResponseMismatch("unknown_host_accepted"))
     );
-
-    let full = https_origin_request(
-        port,
-        &origin_name,
-        ca_der,
-        "GET",
-        "/media/intro.mp4",
-        "calm.example.invalid",
-        &[],
-        None,
-    )
-    .await
-    .unwrap();
-    let partial = https_origin_request(
-        port,
-        &origin_name,
-        ca_der,
-        "GET",
-        "/media/intro.mp4",
-        "calm.example.invalid",
-        &[("Range", "bytes=4-15")],
-        None,
-    )
-    .await
-    .unwrap();
-    let unsatisfiable = https_origin_request(
-        port,
-        &origin_name,
-        ca_der,
-        "GET",
-        "/media/intro.mp4",
-        "calm.example.invalid",
-        &[(
-            "Range",
-            &format!("bytes={}-{}", MEDIA.len(), MEDIA.len() + 10),
-        )],
-        None,
-    )
-    .await
-    .unwrap();
-    let if_range_hit = https_origin_request(
-        port,
-        &origin_name,
-        ca_der,
-        "GET",
-        "/media/intro.mp4",
-        "calm.example.invalid",
-        &[("Range", "bytes=4-15"), ("If-Range", ETAG)],
-        None,
-    )
-    .await
-    .unwrap();
-    let if_range_miss = https_origin_request(
-        port,
-        &origin_name,
-        ca_der,
-        "GET",
-        "/media/intro.mp4",
-        "calm.example.invalid",
-        &[("Range", "bytes=4-15"), ("If-Range", "\"stale-etag\"")],
-        None,
-    )
-    .await
-    .unwrap();
-
-    verify_byte_range_206(&partial, &full, 4, 15).unwrap();
-    verify_byte_range_416(&unsatisfiable, full.body.len()).unwrap();
-    verify_if_range(&if_range_hit, &if_range_miss, &full.body, 4, 15).unwrap();
-
-    // Mutated partial body or missing Accept-Ranges fails closed.
-    let mut bad_body = HttpResponse {
-        status: partial.status,
-        headers: partial.headers.clone(),
-        body: partial.body.clone(),
-    };
-    bad_body.body[0] ^= 0xff;
-    assert_eq!(
-        verify_byte_range_206(&bad_body, &full, 4, 15),
-        Err(Failure::ByteRangeMismatch("body_slice_206"))
-    );
-    assert_eq!(
-        verify_byte_range_416(&full, full.body.len()),
-        Err(Failure::ByteRangeMismatch("status_416"))
-    );
-
-    // Wrong SNI fails TLS handshake closed.
-    assert_eq!(
-        https_origin_request(
-            port,
-            "wrong-origin.invalid",
-            ca_der,
-            "GET",
-            "/health",
-            "calm.example.invalid",
-            &[],
-            None,
-        )
-        .await
-        .unwrap_err(),
-        Failure::OriginResponseMismatch("origin_tls_handshake")
-    );
-
+    assert_verified_tls_origin_ranges(port, &origin_name, ca_der, MEDIA, ETAG).await;
     server.abort();
 }

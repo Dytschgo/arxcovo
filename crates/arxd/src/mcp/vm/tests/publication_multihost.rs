@@ -2,6 +2,94 @@
 // Docker E3 multi-hostname publication tests
 // -------------------------------------------------------------------------
 
+fn spawn_fake_multi_route_peer(
+    mut peer: tokio::io::DuplexStream,
+    boot: u64,
+    witness: Arc<crate::vm::runtime::publication::Fake>,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    tokio::spawn(async move {
+        use arx_guest::compose::{ComposeRequest, ComposeResponse};
+        fake_compose_hello(&mut peer, boot).await;
+        loop {
+            use tokio::io::AsyncReadExt;
+            let Ok(len) = peer.read_u32().await else {
+                break;
+            };
+            assert!(len as usize <= arx_guest::MAX_FRAME);
+            let mut payload = vec![0; len as usize];
+            peer.read_exact(&mut payload).await.unwrap();
+            let ComposeRequest::ComposeInstallRoutes {
+                id,
+                generation,
+                readiness_host,
+                zone,
+                routes,
+                private,
+            } = serde_json::from_slice(&payload).unwrap()
+            else {
+                panic!("expected install")
+            };
+            assert_eq!(boot, generation);
+            assert!(!private);
+            assert!(!witness.local.load(SeqCst));
+            let names: Vec<_> = routes.iter().map(|route| route.hostname.clone()).collect();
+            assert!(witness.preflight_order.lock().unwrap().ends_with(&names));
+            witness
+                .starts_at_route_install
+                .lock()
+                .unwrap()
+                .push(witness.starts.load(SeqCst));
+            assert!(
+                arx_guest::compose::routing::RoutingTable::new(
+                    readiness_host,
+                    Some(zone),
+                    arx_guest::compose::routing::SLIRP_FORWARD_PEER,
+                    routes
+                )
+                .is_ok()
+            );
+            fake_compose_reply(
+                &mut peer,
+                ComposeResponse::ComposeRoutesInstalled { id, generation },
+            )
+            .await;
+        }
+    });
+}
+
+async fn attach_fake_multi_compose_session(
+    h: &Harness,
+    vm_id: &Value,
+    boot: u64,
+    fake: &Arc<crate::vm::runtime::publication::Fake>,
+) {
+    let id = parse_id(vm_id.as_str().unwrap()).unwrap();
+    let supervisor = h.supervisor();
+    let origin = supervisor
+        .gate
+        .lock()
+        .unwrap()
+        .fixture
+        .as_ref()
+        .unwrap()
+        .publish_origin(id)
+        .unwrap();
+    let (host, peer) = tokio::io::duplex(64 * 1024);
+    spawn_fake_multi_route_peer(peer, boot, fake.clone());
+    let channel = crate::vm::guest::ComposeChannel::negotiate(host, boot, &supervisor.cancel)
+        .await
+        .unwrap();
+    supervisor
+        .compose
+        .attach(
+            supervisor.controller.compose_store(),
+            id,
+            compose::Session::for_origin(&origin, channel),
+        )
+        .unwrap();
+}
+
 async fn enrolled_multi(
     h: &Harness,
     client: &Client,
@@ -83,79 +171,7 @@ async fn enrolled_multi(
         terminal_static_start(client, &start).await["state"],
         "succeeded"
     );
-    let id = parse_id(vm_id.as_str().unwrap()).unwrap();
-    let supervisor = h.supervisor();
-    let origin = supervisor
-        .gate
-        .lock()
-        .unwrap()
-        .fixture
-        .as_ref()
-        .unwrap()
-        .publish_origin(id)
-        .unwrap();
-    let (host, mut peer) = tokio::io::duplex(64 * 1024);
-    let boot = key_base;
-    let witness = fake.clone();
-    tokio::spawn(async move {
-        use arx_guest::compose::{ComposeRequest, ComposeResponse};
-        fake_compose_hello(&mut peer, boot).await;
-        loop {
-            use tokio::io::AsyncReadExt;
-            let Ok(len) = peer.read_u32().await else {
-                break;
-            };
-            assert!(len as usize <= arx_guest::MAX_FRAME);
-            let mut payload = vec![0; len as usize];
-            peer.read_exact(&mut payload).await.unwrap();
-            let ComposeRequest::ComposeInstallRoutes {
-                id,
-                generation,
-                readiness_host,
-                zone,
-                routes,
-                private,
-            } = serde_json::from_slice(&payload).unwrap()
-            else {
-                panic!("expected install")
-            };
-            assert_eq!(boot, generation);
-            assert!(!private);
-            assert!(!witness.local.load(SeqCst));
-            let names: Vec<_> = routes.iter().map(|route| route.hostname.clone()).collect();
-            assert!(witness.preflight_order.lock().unwrap().ends_with(&names));
-            witness
-                .starts_at_route_install
-                .lock()
-                .unwrap()
-                .push(witness.starts.load(SeqCst));
-            assert!(
-                arx_guest::compose::routing::RoutingTable::new(
-                    readiness_host,
-                    Some(zone),
-                    arx_guest::compose::routing::SLIRP_FORWARD_PEER,
-                    routes
-                )
-                .is_ok()
-            );
-            fake_compose_reply(
-                &mut peer,
-                ComposeResponse::ComposeRoutesInstalled { id, generation },
-            )
-            .await;
-        }
-    });
-    let channel = crate::vm::guest::ComposeChannel::negotiate(host, boot, &supervisor.cancel)
-        .await
-        .unwrap();
-    supervisor
-        .compose
-        .attach(
-            supervisor.controller.compose_store(),
-            id,
-            compose::Session::for_origin(&origin, channel),
-        )
-        .unwrap();
+    attach_fake_multi_compose_session(h, &vm_id, key_base, &fake).await;
     enroll(h, &fake, policy, profile);
     (vm_id, fake)
 }
@@ -268,6 +284,149 @@ async fn publication_route_watch_fences_activation_cleanup_and_restart() {
     h.shutdown().await.unwrap();
 }
 
+fn assert_multihost_ingress_and_route_preservation(
+    h: &Harness,
+    fake: &crate::vm::runtime::publication::Fake,
+    status: &Value,
+) {
+    let ingress = fake.ingress.lock().unwrap().clone().expect("ingress yaml");
+    for needle in [
+        "hostname: 'api.example.invalid'",
+        "httpHostHeader: 'api.example.invalid'",
+        "hostname: 'app.example.invalid'",
+        "httpHostHeader: 'app.example.invalid'",
+        "noTLSVerify: false",
+        "warp-routing:\n  enabled: false",
+        "- service: http_status:404",
+    ] {
+        assert!(ingress.contains(needle), "{ingress}");
+    }
+
+    let status_text = status.to_string();
+    assert_eq!(status["phase"], "published", "{status}");
+    assert_eq!(status["host_count"], 2, "{status}");
+    assert_eq!(status["hosts"][0]["position"], 0);
+    assert_eq!(status["hosts"][0]["state"], "verified");
+    assert_eq!(status["hosts"][0]["route_slot"], 0);
+    assert_eq!(status["hosts"][0]["project_id"], "proj-a");
+    assert_eq!(status["hosts"][0]["service"], "api");
+    assert_eq!(status["hosts"][1]["position"], 1);
+    assert_eq!(status["hosts"][1]["state"], "verified");
+    assert_eq!(status["hosts"][1]["route_slot"], 1);
+    assert!(
+        !status_text.contains("api.example.invalid"),
+        "leaked hostname: {status}"
+    );
+    assert!(
+        !status_text.contains("app.example.invalid"),
+        "leaked hostname: {status}"
+    );
+
+    let active = h
+        .supervisor()
+        .controller
+        .publication_intent()
+        .unwrap()
+        .unwrap();
+    let release = [0x33u8; 16];
+    h.supervisor().controller.compose_store().transact(|tx| {
+        tx.execute("INSERT INTO vm_compose_projects(vm,project) VALUES(?1,'proj-a')",[active.vm])?;
+        let request = compose::Mutation {
+            target:compose::Target {vm:active.vm,project:"proj-a".into()}, kind:compose::Kind::Deploy,
+            key:RequestId::parse(&key(4140)).unwrap(),release:Some(release),
+        };
+        for (names,allowed) in [(["api","web"],true),(["web","api"],false)] {
+            let manifest = serde_json::to_vec(&json!({"services":names.map(|name|json!({"name":name,"http_port":8080}))}))?;
+            tx.execute("INSERT INTO vm_compose_releases(vm,project,id,digest,manifest) VALUES(?1,'proj-a',?2,?3,?4)
+                            ON CONFLICT(vm,project,id) DO UPDATE SET manifest=excluded.manifest,digest=excluded.digest",
+                        rusqlite::params![active.vm,release,arx_guest::compose::sha256_hex(&manifest),manifest])?;
+            assert_eq!(compose::deployment_preserves_routes(tx,&request)?,allowed);
+        }
+        Ok(())
+    }).unwrap();
+    assert_eq!(active.hosts.len(), 2);
+    assert_ne!(active.hosts[0].marker, active.hosts[1].marker);
+}
+
+async fn assert_multihost_eight_host_cycle(
+    h: &Harness,
+    a: &Client,
+    vm: &Value,
+    fake: &Arc<crate::vm::runtime::publication::Fake>,
+    host: Id,
+    zone: &str,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let args = |n| json!({"vm_id":vm,"request_id":key(n)});
+    let eight = [
+        "h0.example.invalid",
+        "h1.example.invalid",
+        "h2.example.invalid",
+        "h3.example.invalid",
+        "h4.example.invalid",
+        "h5.example.invalid",
+        "h6.example.invalid",
+        "h7.example.invalid",
+    ];
+    enroll(
+        h,
+        fake,
+        true,
+        Profile::synthetic_multi(host, "docker-multi", &eight, Some("example.invalid"), zone),
+    );
+    let pub8 = call(a, "publish_site", args(4113)).await;
+    assert_eq!(terminal(a, &pub8).await["state"], "succeeded");
+    assert_eq!(
+        fake.starts.load(SeqCst),
+        2,
+        "one connector start for all 8 hosts"
+    );
+    assert_eq!(fake.posts.load(SeqCst), 10);
+    assert_eq!(phase(a, vm).await["host_count"], 8);
+    let rev8 = call(a, "unpublish_site", args(4114)).await;
+    assert_eq!(terminal(a, &rev8).await["state"], "succeeded");
+    assert_eq!(fake.deletes.load(SeqCst), 10);
+    assert!(fake.host_records.lock().unwrap().is_empty());
+}
+
+async fn assert_multihost_policy_off_refusals(
+    h: &Harness,
+    a: &Client,
+    vm: &Value,
+    fake: &Arc<crate::vm::runtime::publication::Fake>,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let args = |n| json!({"vm_id":vm,"request_id":key(n)});
+    let mut script = args(4109);
+    script["script"] = json!("exit 0");
+    let refused = call(a, "vm_run_script", script).await;
+    assert_eq!(refused["reason"], "disabled", "{refused}");
+
+    // Policy off refuses with zero connector starts and zero DNS effects.
+    let refused = call(a, "publish_site", args(4110)).await;
+    assert_eq!(refused["reason"], "public_sites_disabled", "{refused}");
+    assert_eq!(fake.starts.load(SeqCst), 0);
+    assert_eq!(fake.posts.load(SeqCst), 0);
+    assert_eq!(fake.credential_reads.load(SeqCst), 0);
+    assert!(fake.preflight_order.lock().unwrap().is_empty());
+    assert!(
+        h.supervisor()
+            .controller
+            .publication_intent()
+            .unwrap()
+            .is_none()
+    );
+    for (tool, reason) in [
+        ("static_vm_delete", "static_delete_forbidden"),
+        ("compose_project_delete", "static_backup_delete_forbidden"),
+        ("compose_volume_delete", "static_backup_delete_forbidden"),
+        ("compose_backup_delete", "static_backup_delete_forbidden"),
+    ] {
+        let reply = call(a, tool, json!({"vm_id":vm})).await;
+        assert_eq!(reply["reason"], reason, "{tool}: {reply}");
+    }
+}
+
 #[tokio::test]
 async fn multihost_policy_off_and_happy_path_single_connector_with_per_host_status() {
     use std::sync::atomic::Ordering::SeqCst;
@@ -305,46 +464,13 @@ async fn multihost_policy_off_and_happy_path_single_connector_with_per_host_stat
     ]);
     let (vm, fake) = enrolled_multi(&h, &a, 4100, false, profile.clone()).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
-
-    let mut script = args(4109);
-    script["script"] = json!("exit 0");
-    let refused = call(&a, "vm_run_script", script).await;
-    assert_eq!(refused["reason"], "disabled", "{refused}");
-
-    // Policy off refuses with zero connector starts and zero DNS effects.
-    let refused = call(&a, "publish_site", args(4110)).await;
-    assert_eq!(refused["reason"], "public_sites_disabled", "{refused}");
-    assert_eq!(fake.starts.load(SeqCst), 0);
-    assert_eq!(fake.posts.load(SeqCst), 0);
-    assert_eq!(fake.credential_reads.load(SeqCst), 0);
-    assert!(fake.preflight_order.lock().unwrap().is_empty());
-
-    assert!(
-        h.supervisor()
-            .controller
-            .publication_intent()
-            .unwrap()
-            .is_none()
-    );
-    for (tool, reason) in [
-        ("static_vm_delete", "static_delete_forbidden"),
-        ("compose_project_delete", "static_backup_delete_forbidden"),
-        ("compose_volume_delete", "static_backup_delete_forbidden"),
-        ("compose_backup_delete", "static_backup_delete_forbidden"),
-    ] {
-        let reply = call(&a, tool, json!({"vm_id":vm})).await;
-        assert_eq!(reply["reason"], reason, "{tool}: {reply}");
-    }
+    assert_multihost_policy_off_refusals(&h, &a, &vm, &fake).await;
 
     // Turn policy on and publish 2 hostnames on one connector Job.
     h.supervisor().gate.lock().unwrap().allow_agent_public_sites = true;
     let published = call(&a, "publish_site", args(4111)).await;
     assert_eq!(terminal(&a, &published).await["state"], "succeeded");
-    assert_eq!(
-        *fake.starts_at_route_install.lock().unwrap(),
-        [0],
-        "boot-bound peer must receive the route set"
-    );
+    assert_eq!(*fake.starts_at_route_install.lock().unwrap(), [0]);
     assert_eq!(fake.starts.load(SeqCst), 1, "must use one connector Job");
     assert_eq!(fake.posts.load(SeqCst), 2);
     assert!(fake.local.load(SeqCst));
@@ -361,32 +487,6 @@ async fn multihost_policy_off_and_happy_path_single_connector_with_per_host_stat
         vec!["api.example.invalid", "app.example.invalid"]
     );
 
-    // Generated ingress YAML contains both exact host rows, httpHostHeader,
-    // TLS verification, WARP off, and final http_status:404.
-    let ingress = fake.ingress.lock().unwrap().clone().expect("ingress yaml");
-    assert!(
-        ingress.contains("hostname: 'api.example.invalid'"),
-        "{ingress}"
-    );
-    assert!(
-        ingress.contains("httpHostHeader: 'api.example.invalid'"),
-        "{ingress}"
-    );
-    assert!(
-        ingress.contains("hostname: 'app.example.invalid'"),
-        "{ingress}"
-    );
-    assert!(
-        ingress.contains("httpHostHeader: 'app.example.invalid'"),
-        "{ingress}"
-    );
-    assert!(ingress.contains("noTLSVerify: false"), "{ingress}");
-    assert!(
-        ingress.contains("warp-routing:\n  enabled: false"),
-        "{ingress}"
-    );
-    assert!(ingress.contains("- service: http_status:404"), "{ingress}");
-
     fake.upstream_unavailable.store(true, SeqCst);
     let supervisor = h.supervisor();
     drop(supervisor.publisher.slot().await);
@@ -402,55 +502,8 @@ async fn multihost_policy_off_and_happy_path_single_connector_with_per_host_stat
     assert_eq!(fake.host_records.lock().unwrap().len(), 2);
     fake.upstream_unavailable.store(false, SeqCst);
 
-    // Publish status projects per-host non-secret state without leaking hostnames or record IDs.
     let status = phase(&a, &vm).await;
-    let status_text = status.to_string();
-    assert_eq!(status["phase"], "published", "{status}");
-    assert_eq!(status["host_count"], 2, "{status}");
-    assert_eq!(status["hosts"][0]["position"], 0);
-    assert_eq!(status["hosts"][0]["state"], "verified");
-    assert_eq!(status["hosts"][0]["route_slot"], 0);
-    assert_eq!(status["hosts"][0]["project_id"], "proj-a");
-    assert_eq!(status["hosts"][0]["service"], "api");
-    assert_eq!(status["hosts"][1]["position"], 1);
-    assert_eq!(status["hosts"][1]["state"], "verified");
-    assert_eq!(status["hosts"][1]["route_slot"], 1);
-    assert!(
-        !status_text.contains("api.example.invalid"),
-        "leaked hostname: {status}"
-    );
-    assert!(
-        !status_text.contains("app.example.invalid"),
-        "leaked hostname: {status}"
-    );
-
-    // Each child row has a distinct ownership marker.
-    let active = h
-        .supervisor()
-        .controller
-        .publication_intent()
-        .unwrap()
-        .unwrap();
-    // A subsequent release may keep using both bound slots. Reordering the
-    // manifest would send the api hostname to the web service's loopback port.
-    let release = [0x33u8; 16];
-    h.supervisor().controller.compose_store().transact(|tx| {
-        tx.execute("INSERT INTO vm_compose_projects(vm,project) VALUES(?1,'proj-a')",[active.vm])?;
-        let request = compose::Mutation {
-            target:compose::Target {vm:active.vm,project:"proj-a".into()}, kind:compose::Kind::Deploy,
-            key:RequestId::parse(&key(4140)).unwrap(),release:Some(release),
-        };
-        for (names,allowed) in [(["api","web"],true),(["web","api"],false)] {
-            let manifest = serde_json::to_vec(&json!({"services":names.map(|name|json!({"name":name,"http_port":8080}))}))?;
-            tx.execute("INSERT INTO vm_compose_releases(vm,project,id,digest,manifest) VALUES(?1,'proj-a',?2,?3,?4)
-                            ON CONFLICT(vm,project,id) DO UPDATE SET manifest=excluded.manifest,digest=excluded.digest",
-                        rusqlite::params![active.vm,release,arx_guest::compose::sha256_hex(&manifest),manifest])?;
-            assert_eq!(compose::deployment_preserves_routes(tx,&request)?,allowed);
-        }
-        Ok(())
-    }).unwrap();
-    assert_eq!(active.hosts.len(), 2);
-    assert_ne!(active.hosts[0].marker, active.hosts[1].marker);
+    assert_multihost_ingress_and_route_preservation(&h, &fake, &status);
 
     // Unpublish stops ingress first (asserted inside Fake::remove) and removes both records.
     let revoke = call(&a, "unpublish_site", args(4112)).await;
@@ -461,36 +514,7 @@ async fn multihost_policy_off_and_happy_path_single_connector_with_per_host_stat
     assert!(fake.host_records.lock().unwrap().is_empty());
 
     // Publish max bound (8 hostnames) on the same single connector Job.
-    let eight = [
-        "h0.example.invalid",
-        "h1.example.invalid",
-        "h2.example.invalid",
-        "h3.example.invalid",
-        "h4.example.invalid",
-        "h5.example.invalid",
-        "h6.example.invalid",
-        "h7.example.invalid",
-    ];
-    enroll(
-        &h,
-        &fake,
-        true,
-        Profile::synthetic_multi(host, "docker-multi", &eight, Some("example.invalid"), &zone),
-    );
-    let pub8 = call(&a, "publish_site", args(4113)).await;
-    assert_eq!(terminal(&a, &pub8).await["state"], "succeeded");
-    assert_eq!(
-        fake.starts.load(SeqCst),
-        2,
-        "one connector start for all 8 hosts"
-    );
-    assert_eq!(fake.posts.load(SeqCst), 10);
-    assert_eq!(phase(&a, &vm).await["host_count"], 8);
-    let rev8 = call(&a, "unpublish_site", args(4114)).await;
-    assert_eq!(terminal(&a, &rev8).await["state"], "succeeded");
-    assert_eq!(fake.deletes.load(SeqCst), 10);
-    assert!(fake.host_records.lock().unwrap().is_empty());
-
+    assert_multihost_eight_host_cycle(&h, &a, &vm, &fake, host, &zone).await;
     assert!(
         h.supervisor()
             .controller

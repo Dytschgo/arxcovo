@@ -361,6 +361,269 @@ async fn compose_backup_refuses_guest_named_unknown_and_pending_owners() {
     h.shutdown().await.unwrap();
 }
 
+fn assert_backup_portable_and_offline_restore(
+    managed: &compose_backup::ManagedBackupDir,
+    backup_root: &Path,
+    b1_id: Id,
+    digest1: &str,
+    max_bytes: u64,
+) {
+    let settled1_path = managed.settled_path(b1_id).unwrap();
+    let settled1_bytes = fs::read(&settled1_path).unwrap();
+    assert_eq!(&settled1_bytes[18..20], &[1, 1]);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        assert!(
+            !settled1_path
+                .with_file_name(format!(
+                    "{}{suffix}",
+                    settled1_path.file_name().unwrap().to_str().unwrap()
+                ))
+                .exists()
+        );
+    }
+
+    let restore_dir = tempfile::tempdir().unwrap();
+    let mut sha1 = [0u8; 32];
+    hex::decode_to_slice(digest1, &mut sha1).unwrap();
+    let nested_in_backup = backup_root.join("nested-restore");
+    fs::create_dir_all(&nested_in_backup).unwrap();
+    assert!(
+        managed
+            .verify_offline_restore(b1_id, &nested_in_backup, "bad.sqlite3", sha1, max_bytes)
+            .is_err()
+    );
+    let restored = managed
+        .verify_offline_restore(
+            b1_id,
+            restore_dir.path(),
+            "restored1.sqlite3",
+            sha1,
+            max_bytes,
+        )
+        .unwrap();
+    let restored_bytes = fs::read(&restored.path).unwrap();
+    assert_eq!(&restored_bytes[18..20], &[1, 1]);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        assert!(
+            !restore_dir
+                .path()
+                .join(format!("restored1.sqlite3{suffix}"))
+                .exists()
+        );
+    }
+    assert!(
+        managed
+            .verify_offline_restore(
+                b1_id,
+                restore_dir.path(),
+                "restored1.sqlite3",
+                sha1,
+                max_bytes
+            )
+            .is_err()
+    );
+    assert_eq!(fs::read(&settled1_path).unwrap(), settled1_bytes);
+    let conn = rusqlite::Connection::open(&restored.path).unwrap();
+    let rows: Vec<(String, i64)> = conn
+        .prepare("SELECT label, val FROM events ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(rows, vec![("boot".into(), 1), ("wal_tx_one".into(), 77)]);
+}
+
+async fn assert_backup_pressure_survival(
+    h: &Harness,
+    a: &Client,
+    vm: &Value,
+    ids: (Id, Id),
+    target: &compose::Target,
+    managed: &compose_backup::ManagedBackupDir,
+) {
+    let (b1_id, b2_id) = ids;
+    let store = h.supervisor().controller.compose_store();
+    let template = store
+        .transact(|tx| {
+            Ok(
+                tx.query_row("SELECT id FROM vm_templates LIMIT 1", [], |r| {
+                    r.get::<_, Id>(0)
+                })?,
+            )
+        })
+        .unwrap();
+    let stop = call(a, "vm_stop", json!({"vm_id": vm,"request_id":key(5141)})).await;
+    assert_eq!(terminal(a, &stop).await["state"], "succeeded");
+    let create = call(
+        a,
+        "vm_create",
+        json!({"template_id":hex::encode(template), "request_id":key(5140),"ttl_s":60}),
+    )
+    .await;
+    let victim = terminal(a, &create).await;
+    assert_eq!(victim["state"], "succeeded", "{victim}");
+    h.fixture(|f| {
+        f.host.capacity = Some(Capacity {
+            free_bytes: 0,
+            managed_bytes: 0,
+        });
+    });
+    let pressure = call(
+        a,
+        "static_vm_create",
+        json!({"name":"pressure", "template_id":hex::encode(template), "request_id":key(5117)}),
+    )
+    .await;
+    assert_eq!(pressure["reason"], "disk", "{pressure}");
+    let test_id = parse_id(victim["vm_id"].as_str().unwrap()).unwrap();
+    let proof = || {
+        store
+            .transact(|tx| crate::store::vm::tombstone_proof(tx, "alpha", test_id))
+            .unwrap()
+    };
+    assert!(proof().is_none());
+    h.now
+        .store(create["expires_at_ms"].as_i64().unwrap(), Ordering::Relaxed);
+    h.sweep().await;
+    assert!(proof().is_some());
+    let tombstone = call(a, "vm_get", json!({"vm_id":victim["vm_id"]})).await;
+    assert_eq!(tombstone["cleanup"], "confirmed", "{tombstone}");
+    assert_eq!(tombstone["state"], "expired");
+    assert!(managed.settled_path(b1_id).unwrap().exists());
+    assert!(managed.settled_path(b2_id).unwrap().exists());
+    let records = store
+        .transact(|tx| crate::store::vm::compose::list_project_backups(tx, target))
+        .unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(
+        records
+            .iter()
+            .all(|r| r.state == compose_backup::BackupRecordState::Settled)
+    );
+}
+
+async fn assert_backup_snapshot_tool_refusals(h: &Harness, a: &Client, vm: &Value, b1: &Value) {
+    for tool in ["backup-retire", "backup_retire", "compose_backup_retire"] {
+        let r = call(a, tool, json!({"vm_id": vm, "backup_id": b1["backup_id"]})).await;
+        assert_eq!(r["reason"], "unknown_tool", "{tool}: {r}");
+    }
+    assert_eq!(
+        call(
+            a,
+            "vm_snapshot_delete",
+            json!({"vm_id": vm, "snapshot_id": b1["backup_id"], "request_id": key(5113)})
+        )
+        .await["reason"],
+        "static_backup_delete_forbidden"
+    );
+    let b = h.client(1).await;
+    assert_eq!(
+        call(
+            &b,
+            "vm_snapshot_delete",
+            json!({"vm_id": vm, "snapshot_id": b1["backup_id"], "request_id": key(5114)})
+        )
+        .await["reason"],
+        "not_found"
+    );
+    assert_eq!(
+        call(
+            a,
+            "vm_snapshot_delete",
+            json!({"vm_id": vm, "snapshot_id": hex::encode([0x5a; 16]), "request_id": key(5115)})
+        )
+        .await["reason"],
+        "not_found"
+    );
+    assert_eq!(
+        call(
+            a,
+            "vm_snapshot_restore",
+            json!({"vm_id": vm, "snapshot_id": b1["backup_id"], "request_id": key(5116)})
+        )
+        .await["reason"],
+        "not_found"
+    );
+    drop(b);
+}
+
+async fn assert_backup_delete_authority_and_pressure_survival(
+    h: &Harness,
+    a: &Client,
+    vm: &Value,
+    backups: (&Value, Id, Id),
+    target: &compose::Target,
+    managed: &compose_backup::ManagedBackupDir,
+    peer: &mut tokio::io::DuplexStream,
+) {
+    let (b1, b1_id, b2_id) = backups;
+    let store = h.supervisor().controller.compose_store();
+    let backup_state = || {
+        let records = store
+            .transact(|tx| crate::store::vm::compose::list_project_backups(tx, target))
+            .unwrap();
+        let files = [b1_id, b2_id].map(|id| fs::read(managed.settled_path(id).unwrap()).unwrap());
+        (records, files)
+    };
+    let effect_counts = || {
+        read_state(h)
+            .query_row(
+                "SELECT (SELECT count(*) FROM vm_operations),
+                        (SELECT count(*) FROM vm_compose_operations),
+                        (SELECT count(*) FROM vm_compose_backup_ops)",
+                [],
+                |row| Ok([row.get::<_, u64>(0)?, row.get(1)?, row.get(2)?]),
+            )
+            .unwrap()
+    };
+    let vm_args = json!({"vm_id": vm});
+    let vm_before = call(a, "static_vm_get", vm_args.clone()).await;
+    assert_eq!(vm_before["ok"], true);
+    let backups_before = backup_state();
+    assert_eq!(backups_before.0.len(), 2);
+    let effects_before = effect_counts();
+    for (names, reason, _) in PROTECTED_DELETE_NAMES {
+        for name in names {
+            let args = json!({
+                "vm_id": vm,
+                "project_id": "calm-life",
+                "volume": "data",
+                "backup_id": b1["backup_id"],
+                "request_id": key(5150),
+            });
+            let reply = call(a, name, args).await;
+            assert_eq!(reply, json!({"ok":false,"reason":reason}), "{name}");
+            assert_no_queued_frame(peer).await;
+        }
+    }
+    assert_eq!(call(a, "static_vm_get", vm_args).await, vm_before);
+    assert_eq!(backup_state(), backups_before);
+    assert_eq!(effect_counts(), effects_before);
+    assert_backup_snapshot_tool_refusals(h, a, vm, b1).await;
+
+    assert!(
+        store
+            .transact(|tx| {
+                tx.execute("DELETE FROM vm_compose_backups WHERE id=?1", [b1_id])?;
+                Ok(())
+            })
+            .is_err()
+    );
+    assert!(
+        store
+            .transact(|tx| {
+                tx.execute(
+                    "UPDATE vm_compose_backups SET state='cleaned', retained_charge=0 WHERE id=?1",
+                    [b1_id],
+                )?;
+                Ok(())
+            })
+            .is_err()
+    );
+    assert_backup_pressure_survival(h, a, vm, (b1_id, b2_id), target, managed).await;
+}
+
 #[tokio::test]
 async fn compose_backup_wal_end_to_end_restore_retention_cap_and_delete_authority() {
     use arx_guest::compose_backup::BACKUP_CHUNK_BYTES;
@@ -382,7 +645,6 @@ async fn compose_backup_wal_end_to_end_restore_retention_cap_and_delete_authorit
         &[("boot", 1), ("wal_tx_one", 77), ("wal_tx_two", 88)],
         0,
     );
-    // Backup #1 genuinely spans multiple 16 KiB serial chunks.
     assert!(bytes1.len() > BACKUP_CHUNK_BYTES);
 
     let boot = 5101;
@@ -414,88 +676,24 @@ async fn compose_backup_wal_end_to_end_restore_retention_cap_and_delete_authorit
     let b1_id = parse_id(b1["backup_id"].as_str().unwrap()).unwrap();
     assert!(!b1.to_string().contains("settled"));
     assert!(!b1.to_string().contains(".sqlite3"));
-    // Exact replay returns the same settled response.
     assert_eq!(call(&a, "compose_backup", req1.clone()).await, b1);
-    // Same request_id on a different project collides.
     assert_eq!(
         call(
             &a,
             "compose_backup",
-            json!({"vm_id": vm, "project_id": "other-app", "request_id": key(5110)}),
+            json!({"vm_id": vm, "project_id": "other-app", "request_id": key(5110)})
         )
         .await["reason"],
         "key_collision"
     );
 
-    // Settled backup leaf is portable (header bytes 18/19 = 1/1, no sidecars).
-    let settled1_path = managed.settled_path(b1_id).unwrap();
-    let settled1_bytes = fs::read(&settled1_path).unwrap();
-    assert_eq!(&settled1_bytes[18..20], &[1, 1]);
-    for suffix in ["-wal", "-shm", "-journal"] {
-        assert!(
-            !settled1_path
-                .with_file_name(format!(
-                    "{}{suffix}",
-                    settled1_path.file_name().unwrap().to_str().unwrap()
-                ))
-                .exists()
-        );
-    }
-
-    // Offline restore into a disposable owner-controlled target verifies WAL rows!
-    let restore_dir = tempfile::tempdir().unwrap();
-    let mut sha1 = [0u8; 32];
-    hex::decode_to_slice(&digest1, &mut sha1).unwrap();
-    // Restore target inside backup root is refused.
-    let nested_in_backup = backup_dir.path().join("nested-restore");
-    fs::create_dir_all(&nested_in_backup).unwrap();
-    assert!(
-        managed
-            .verify_offline_restore(b1_id, &nested_in_backup, "bad.sqlite3", sha1, max_bytes)
-            .is_err()
+    assert_backup_portable_and_offline_restore(
+        &managed,
+        backup_dir.path(),
+        b1_id,
+        &digest1,
+        max_bytes,
     );
-    let restored = managed
-        .verify_offline_restore(
-            b1_id,
-            restore_dir.path(),
-            "restored1.sqlite3",
-            sha1,
-            max_bytes,
-        )
-        .unwrap();
-    let restored_bytes = fs::read(&restored.path).unwrap();
-    assert_eq!(&restored_bytes[18..20], &[1, 1]);
-    for suffix in ["-wal", "-shm", "-journal"] {
-        assert!(
-            !restore_dir
-                .path()
-                .join(format!("restored1.sqlite3{suffix}"))
-                .exists()
-        );
-    }
-    // Existing target leaf is refused, and settled backup bytes stay untouched.
-    assert!(
-        managed
-            .verify_offline_restore(
-                b1_id,
-                restore_dir.path(),
-                "restored1.sqlite3",
-                sha1,
-                max_bytes,
-            )
-            .is_err()
-    );
-    assert_eq!(fs::read(&settled1_path).unwrap(), settled1_bytes);
-    let conn = rusqlite::Connection::open(&restored.path).unwrap();
-    let rows: Vec<(String, i64)> = conn
-        .prepare("SELECT label, val FROM events ORDER BY id")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    assert_eq!(rows, vec![("boot".into(), 1), ("wal_tx_one".into(), 77)]);
-    drop(conn);
 
     // Backup #2 succeeds (2nd retained copy).
     let req2 = json!({"vm_id": vm, "project_id": "calm-life", "request_id": key(5111)});
@@ -505,7 +703,6 @@ async fn compose_backup_wal_end_to_end_restore_retention_cap_and_delete_authorit
     assert_eq!(b2["sha256"], digest2);
     let b2_id = parse_id(b2["backup_id"].as_str().unwrap()).unwrap();
 
-    // Retained charge equals exact sum of both settled backups.
     let disk_after = store
         .transact(|tx| crate::store::vm::disk_bytes(tx))
         .unwrap()
@@ -516,181 +713,24 @@ async fn compose_backup_wal_end_to_end_restore_retention_cap_and_delete_authorit
     );
     until(|| releases_seen.load(Ordering::SeqCst) == 2).await;
 
-    // Backup #3 is REFUSED at the 2-copy per-project retention cap!
     let req3 = json!({"vm_id": vm, "project_id": "calm-life", "request_id": key(5112)});
     let refused3 = call(&a, "compose_backup", req3).await;
     assert_eq!(refused3["reason"], "backup_limit", "{refused3}");
 
-    // Take over the live guest peer so unexpected handler traffic stays observable.
     let mut peer = tokio::time::timeout(Duration::from_secs(2), guest_task)
         .await
         .expect("backup fixture did not return its guest peer")
         .unwrap();
-    let backup_state = || {
-        let records = store
-            .transact(|tx| crate::store::vm::compose::list_project_backups(tx, &target))
-            .unwrap();
-        let files = [b1_id, b2_id].map(|id| fs::read(managed.settled_path(id).unwrap()).unwrap());
-        (records, files)
-    };
-    let effect_counts = || {
-        read_state(&h)
-            .query_row(
-                "SELECT (SELECT count(*) FROM vm_operations),
-                            (SELECT count(*) FROM vm_compose_operations),
-                            (SELECT count(*) FROM vm_compose_backup_ops)",
-                [],
-                |row| Ok([row.get::<_, u64>(0)?, row.get(1)?, row.get(2)?]),
-            )
-            .unwrap()
-    };
-    let vm_args = json!({"vm_id": vm});
-    let vm_before = call(&a, "static_vm_get", vm_args.clone()).await;
-    assert_eq!(vm_before["ok"], true);
-    let backups_before = backup_state();
-    assert_eq!(backups_before.0.len(), 2);
-    let effects_before = effect_counts();
-    for (names, reason, _) in PROTECTED_DELETE_NAMES {
-        for name in names {
-            let args = json!({
-                "vm_id": vm,
-                "project_id": "calm-life",
-                "volume": "data",
-                "backup_id": b1["backup_id"],
-                "request_id": key(5150),
-            });
-            let reply = call(&a, name, args).await;
-            assert_eq!(reply, json!({"ok":false,"reason":reason}), "{name}");
-            assert_no_queued_frame(&mut peer).await;
-        }
-    }
-    assert_eq!(call(&a, "static_vm_get", vm_args).await, vm_before);
-    assert_eq!(backup_state(), backups_before);
-    assert_eq!(effect_counts(), effects_before);
-    for tool in ["backup-retire", "backup_retire", "compose_backup_retire"] {
-        let r = call(&a, tool, json!({"vm_id": vm, "backup_id": b1["backup_id"]})).await;
-        assert_eq!(r["reason"], "unknown_tool", "{tool}: {r}");
-    }
-    let snap_del = call(
+    assert_backup_delete_authority_and_pressure_survival(
+        &h,
         &a,
-        "vm_snapshot_delete",
-        json!({"vm_id": vm, "snapshot_id": b1["backup_id"], "request_id": key(5113)}),
+        &vm,
+        (&b1, b1_id, b2_id),
+        &target,
+        &managed,
+        &mut peer,
     )
     .await;
-    assert_eq!(snap_del["reason"], "static_backup_delete_forbidden");
-    // Another principal learns nothing about the backup ID, and an unknown
-    // ID on the caller's own VM stays not_found.
-    let b = h.client(1).await;
-    assert_eq!(
-        call(
-            &b,
-            "vm_snapshot_delete",
-            json!({"vm_id": vm, "snapshot_id": b1["backup_id"], "request_id": key(5114)}),
-        )
-        .await["reason"],
-        "not_found"
-    );
-    assert_eq!(
-        call(
-            &a,
-            "vm_snapshot_delete",
-            json!({"vm_id": vm, "snapshot_id": hex::encode([0x5a; 16]), "request_id": key(5115)}),
-        )
-        .await["reason"],
-        "not_found"
-    );
-    assert_eq!(
-        call(
-            &a,
-            "vm_snapshot_restore",
-            json!({"vm_id": vm, "snapshot_id": b1["backup_id"], "request_id": key(5116)}),
-        )
-        .await["reason"],
-        "not_found"
-    );
-    drop(b);
-
-    // SQLite BEFORE DELETE / BEFORE UPDATE triggers refuse mutating settled backups.
-    assert!(
-        store
-            .transact(|tx| {
-                tx.execute("DELETE FROM vm_compose_backups WHERE id=?1", [b1_id])?;
-                Ok(())
-            })
-            .is_err()
-    );
-    assert!(
-        store
-            .transact(|tx| {
-                tx.execute(
-                    "UPDATE vm_compose_backups SET state='cleaned', retained_charge=0 WHERE id=?1",
-                    [b1_id],
-                )?;
-                Ok(())
-            })
-            .is_err()
-    );
-
-    // Drive pressure admission against the same host and await a full reaper sweep.
-    let template = store
-        .transact(|tx| {
-            Ok(
-                tx.query_row("SELECT id FROM vm_templates LIMIT 1", [], |r| {
-                    r.get::<_, Id>(0)
-                })?,
-            )
-        })
-        .unwrap();
-    let stop = call(&a, "vm_stop", json!({"vm_id": vm,"request_id":key(5141)})).await;
-    assert_eq!(terminal(&a, &stop).await["state"], "succeeded");
-    let create = call(
-        &a,
-        "vm_create",
-        json!({"template_id":hex::encode(template), "request_id":key(5140),"ttl_s":60}),
-    )
-    .await;
-    let victim = terminal(&a, &create).await;
-    assert_eq!(victim["state"], "succeeded", "{victim}");
-    h.fixture(|f| {
-        f.host.capacity = Some(Capacity {
-            free_bytes: 0,
-            managed_bytes: 0,
-        });
-    });
-    let pressure = call(
-        &a,
-        "static_vm_create",
-        json!({
-            "name":"pressure", "template_id":hex::encode(template), "request_id":key(5117)
-        }),
-    )
-    .await;
-    assert_eq!(pressure["reason"], "disk", "{pressure}");
-    let test_id = parse_id(victim["vm_id"].as_str().unwrap()).unwrap();
-    let proof = || {
-        store
-            .transact(|tx| crate::store::vm::tombstone_proof(tx, "alpha", test_id))
-            .unwrap()
-    };
-    assert!(proof().is_none());
-    h.now
-        .store(create["expires_at_ms"].as_i64().unwrap(), Ordering::Relaxed);
-    h.sweep().await;
-    assert!(proof().is_some());
-    let tombstone = call(&a, "vm_get", json!({"vm_id":victim["vm_id"]})).await;
-    assert_eq!(tombstone["cleanup"], "confirmed", "{tombstone}");
-    assert_eq!(tombstone["state"], "expired");
-    assert!(managed.settled_path(b1_id).unwrap().exists());
-    assert!(managed.settled_path(b2_id).unwrap().exists());
-    let records = store
-        .transact(|tx| crate::store::vm::compose::list_project_backups(tx, &target))
-        .unwrap();
-    assert_eq!(records.len(), 2);
-    assert!(
-        records
-            .iter()
-            .all(|r| r.state == compose_backup::BackupRecordState::Settled)
-    );
 
     drop(a);
     drop(peer);

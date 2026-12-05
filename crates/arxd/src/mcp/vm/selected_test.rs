@@ -1,18 +1,16 @@
 //! Install the reviewed TEST adapters under one foreground selection.
 
 #[cfg(test)]
-use super::{
-    Action, ClockReading, Connection, Ordering, Path, Shutdown, SnapshotRequest, VmPolicy, json,
-    parse_id, qualification_record,
-};
+use super::{Action, ClockReading, Connection, Ordering, Path, Shutdown, VmPolicy, json, parse_id};
 use super::{
     Arc, BuildAdmission, BuildRequest, CloneAdmission, ClonePublication, Controller, DiskClaim,
     Duration, FailureReason, Fault, ForegroundClock, Gate, HostObservation, INVALID, Id, Instant,
-    Mutation, NOT_FOUND, NativeRefusal, Operation, Outcome, Refusal, Request, SHUTDOWN,
-    STATE_UNAVAILABLE, SealedGolden, Status, Subject, Supervisor, Value, VmInventory,
-    VmRuntimeProfile, Work, native_reason, native_run, owned_worker, receipt,
+    Mutation, NOT_FOUND, NativeRefusal, Operation, Outcome, Refusal, Request, RequestId, SHUTDOWN,
+    STATE_UNAVAILABLE, SealedGolden, SnapshotRequest, Status, Subject, Supervisor, Value,
+    VmInventory, VmRuntimeProfile, Work, native_reason, native_run, owned_worker, receipt,
 };
 use crate::store::vm::native::recovery;
+use crate::vm::qualification_record;
 use crate::vm::{
     qualification::{ForegroundQualification, NativeRecovery, TEST_RESOURCES},
     reaper::{CleanupKind, CleanupWork},
@@ -195,10 +193,6 @@ impl SelectedTest {
         let subject = request.vm();
         let refuse = |reason: Fault| caller.refuse::<Value>(action, subject, reason);
         let native = |reason: NativeRefusal| refuse(Fault::new(native_reason(reason)));
-        let live_host = || {
-            self.live_host()
-                .or_else(|reason| caller.refuse(action, subject, Fault::new(native_reason(reason))))
-        };
         let supervisor = &caller.supervisor;
         let ctl = &supervisor.controller;
         let principal = caller.principal.as_str();
@@ -212,53 +206,9 @@ impl SelectedTest {
         {
             return native(NativeRefusal::QualificationMissing);
         }
-        let sizes = [(recipes.ubuntu, 24 * GIB), (recipes.windows, 40 * GIB)];
-        let vm_request = |operation, disk| Request {
-            principal,
-            vm: id,
-            request_id: key,
-            operation,
-            disk,
-        };
-        let cancelled = || supervisor.cancel.is_cancelled();
         match work {
-            Work::Start => {
-                let host = live_host()?;
-                gate.start_native_run(
-                    supervisor,
-                    &Installation::selected(self),
-                    vm_request(Operation::Start, DiskClaim::default()),
-                    host,
-                    TEST_RESOURCES,
-                    move |supervisor, runtime, owner, start| {
-                        let selected = installed(supervisor)?;
-                        #[cfg(test)]
-                        if let Source::Fixture(source) = selected.source() {
-                            return runtime.block_on(journey::run(
-                                source, supervisor, owner, start, selected,
-                            ));
-                        }
-                        runtime.block_on(owner.run(
-                            supervisor,
-                            start,
-                            selected,
-                            selected.native_source(),
-                        ))
-                    },
-                )
-                // The start's own admission files nothing; a closed
-                // supervisor is not a refusal of this request.
-                .or_else(|reason| {
-                    if reason.0 == SHUTDOWN.0 {
-                        Err(reason)
-                    } else {
-                        refuse(reason)
-                    }
-                })
-            }
+            Work::Start => self.dispatch_start(caller, gate, action, key, id),
             Work::Extend(ttl) => {
-                // A lease extension changes no host resource or artifact, so
-                // only the selection epoch must be current, not idleness.
                 if let Err(reason) = self.refresh() {
                     return native(reason);
                 }
@@ -268,268 +218,341 @@ impl SelectedTest {
                     .ok_or(STATE_UNAVAILABLE)?;
                 Ok(receipt(replay.operation.id, Some(end)))
             }
-            Work::Build => {
-                let Some((recipe, size)) =
-                    sizes.into_iter().find(|(recipe, _)| recipe.recipe_id == id)
-                else {
-                    return refuse(Refusal::RecipeUnqualified.into());
-                };
-                let name = hex::encode(id);
-                let retained = DiskClaim {
-                    images: size + GIB,
-                    ..DiskClaim::default()
-                };
-                let transient = DiskClaim {
-                    images: size + GIB,
-                    staging: if id == recipes.windows.recipe_id {
-                        8 * GIB
-                    } else {
-                        GIB
-                    },
-                    metadata: 4096,
-                };
-                let spec = BuildRequest {
-                    principal,
-                    key,
-                    recipe: &name,
-                    digest: recipe.recipe_sha256,
-                    retained,
-                    transient,
-                };
-                // Live idleness first, then only a bounded identity check
-                // of a reusable sealed pair under the gate. Every clone and
-                // start re-hashes the held golden before any write.
-                let host = live_host()?;
-                let held = ctl
-                    .selected_golden(recipe)?
-                    .filter(|golden| self.confirm_golden(ctl, golden, &cancelled).is_ok());
-                let (slots, worker, reference) =
-                    match ctl.admit_build(spec, host, TEST_RESOURCES, |template, pair| {
-                        held.filter(|golden| {
-                            golden.template() == template && golden.slots() == pair
-                        })
-                        .map(|golden| golden.evidence())
-                    })?? {
-                        BuildAdmission::Existing(reference) => {
-                            return Ok(receipt(reference.id, None));
-                        }
-                        BuildAdmission::Fresh(slots, worker, reference) => {
-                            (*slots, worker, reference)
-                        }
-                    };
-                let registration = match supervisor.test_staging.register(slots.id, ()) {
-                    Ok(registration) => registration,
-                    Err(reason) => {
-                        let _ = ctl.fail_build_with(&worker, slots, true, None);
-                        return Err(reason);
-                    }
-                };
-                let principal = principal.to_owned();
-                gate.spawn_test_worker(supervisor, registration, move |supervisor, runtime| {
-                    let selected = installed(supervisor)?;
-                    let ctl = &supervisor.controller;
-                    let request = BuildRequest {
-                        principal: &principal,
-                        key,
-                        recipe: &name,
-                        digest: recipe.recipe_sha256,
-                        retained,
-                        transient,
-                    };
-                    #[cfg(test)]
-                    if let Source::Fixture(source) = selected.source() {
-                        let result = runtime.block_on(source.build_test_golden(
-                            ctl,
-                            selected,
-                            &worker,
-                            slots,
-                            request,
-                            &supervisor.test_generations,
-                            &supervisor.cancel,
-                        ));
-                        return settled(ctl, &principal, reference.id, result.map(|_| ()));
-                    }
-                    let release = supervisor.track_release();
-                    let result = runtime.block_on(selected.native_source().build_test_golden(
-                        ctl,
-                        selected,
-                        &worker,
-                        slots,
-                        request,
-                        &supervisor.test_generations,
-                        (&supervisor.cancel, &release),
-                    ));
-                    settled(ctl, &principal, reference.id, result.map(|_| ()))
-                });
-                Ok(receipt(reference.id, None))
-            }
-            Work::Create(ttl) => {
-                let mut golden = None;
-                for (recipe, size) in sizes {
-                    if let Some(found) = ctl
-                        .selected_golden(recipe)?
-                        .filter(|found| found.template() == id)
-                    {
-                        golden = Some((found, size));
-                        break;
-                    }
-                }
-                let Some((golden, size)) = golden else {
-                    return refuse(NOT_FOUND);
-                };
-                // The ledger pair and its bound workspace are checked by
-                // the lookup above. The clone worker holds and hashes the
-                // golden, bounded and cancellable, before any clone write.
-                let host = live_host()?;
-                let disk = DiskClaim {
-                    images: size + GIB,
-                    metadata: 4096,
-                    staging: 0,
-                };
-                let operation = Operation::Clone {
-                    template: id,
-                    lease_seconds: Some(ttl),
-                };
-                let (vm, slots, worker, reference) = match ctl.admit_linked_clone(
-                    vm_request(operation, disk),
-                    host,
-                    TEST_RESOURCES,
-                    golden.slots(),
-                    golden.evidence(),
-                )? {
-                    Err(reason) => return refuse(reason.into()),
-                    Ok(CloneAdmission::Existing(reference)) => {
-                        let lease = ctl
-                            .operation_status(principal, reference.id)??
-                            .expires_at_ms;
-                        return Ok(receipt(reference.id, lease));
-                    }
-                    Ok(CloneAdmission::Fresh(vm, slots, worker, reference)) => {
-                        (vm, slots, worker, reference)
-                    }
-                };
-                let handoff = (|| {
-                    let lease = ctl
-                        .get_status(principal, vm)??
-                        .expires_at_ms
-                        .ok_or(STATE_UNAVAILABLE)?;
-                    Ok::<_, Fault>((supervisor.test_staging.register(vm, ())?, lease))
-                })();
-                let (registration, lease) = match handoff {
-                    Ok(handoff) => handoff,
-                    Err(reason) => {
-                        // Untouched: nothing was staged for this clone.
-                        let _ = ctl.finish_native_clone(
-                            &worker,
-                            slots,
-                            Err(FailureReason::Cancelled),
-                            &ClonePublication {
-                                golden: None,
-                                effect_cutoff: ctl.native_clock().monotonic,
-                                cancelled: &|| true,
-                            },
-                        );
-                        return Err(reason);
-                    }
-                };
-                let cutoff = lease_cutoff(ctl, lease);
-                let principal = principal.to_owned();
-                gate.spawn_test_worker(supervisor, registration, move |supervisor, runtime| {
-                    let selected = installed(supervisor)?;
-                    let ctl = &supervisor.controller;
-                    #[cfg(test)]
-                    if let Source::Fixture(source) = selected.source() {
-                        let result = runtime.block_on(source.clone_test(
-                            ctl,
-                            selected,
-                            worker,
-                            slots,
-                            cutoff,
-                            &supervisor.cancel,
-                        ));
-                        return settled(ctl, &principal, reference.id, result);
-                    }
-                    let result = runtime.block_on(selected.native_source().clone_test(
-                        ctl,
-                        selected,
-                        worker,
-                        slots,
-                        size,
-                        cutoff,
-                        &supervisor.cancel,
-                    ));
-                    settled(ctl, &principal, reference.id, result)
-                });
-                Ok(receipt(reference.id, Some(lease)))
-            }
+            Work::Build => self.dispatch_build(caller, gate, action, key, id, recipes),
+            Work::Create(ttl) => self.dispatch_create(caller, gate, action, key, id, ttl),
             Work::Snapshot(request) => {
-                // Everything fallible precedes the durable admission. The
-                // inspector needs the live foreground runtime's drivers.
-                let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-                    return refuse(STATE_UNAVAILABLE);
-                };
-                let registration = match supervisor.test_staging.register(id, ()) {
-                    Ok(registration) => registration,
-                    Err(reason) => return refuse(reason),
-                };
-                let lease = match ctl.get_status(principal, id)? {
-                    Ok(status) => status.expires_at_ms.ok_or(STATE_UNAVAILABLE)?,
-                    Err(reason) => return refuse(reason.into()),
-                };
-                let cutoff = lease_cutoff(ctl, lease);
-                let host = live_host()?;
-                let (work, worker, reference) = match ctl.admit_snapshot(
-                    principal,
-                    key,
-                    id,
-                    action,
-                    &request,
-                    None,
-                    host,
-                    TEST_RESOURCES,
-                )? {
-                    Ok(admitted) => admitted,
-                    Err(reason) => return refuse(reason.into()),
-                };
-                if work.candidate.is_some() {
-                    let principal = principal.to_owned();
-                    gate.spawn_test_snapshot(
-                        supervisor,
-                        registration,
-                        runtime,
-                        move |supervisor, runtime| {
-                            let selected = installed(supervisor)?;
-                            let ctl = &supervisor.controller;
-                            #[cfg(test)]
-                            if let Source::Fixture(source) = selected.source() {
-                                let result = source.snapshot_test(
-                                    ctl,
-                                    selected,
-                                    &worker,
-                                    &work,
-                                    cutoff,
-                                    &supervisor.cancel,
-                                    runtime,
-                                );
-                                return settled(ctl, &principal, reference.id, result);
-                            }
-                            let result = selected.native_source().snapshot_test(
-                                ctl,
-                                selected,
-                                &worker,
-                                &work,
-                                cutoff,
-                                &supervisor.cancel,
-                                runtime,
-                            );
-                            settled(ctl, &principal, reference.id, result)
-                        },
-                    );
-                }
-                Ok(receipt(reference.id, None))
+                self.dispatch_snapshot(caller, gate, action, key, id, &request)
             }
             _ => Err(INVALID),
         }
+    }
+
+    fn dispatch_start(
+        self: &Arc<Self>,
+        caller: &VmInventory,
+        gate: &mut Gate,
+        action: i64,
+        key: RequestId,
+        id: Id,
+    ) -> Outcome<Value> {
+        let subject = Some(id);
+        let supervisor = &caller.supervisor;
+        let host = self
+            .live_host()
+            .or_else(|reason| caller.refuse(action, subject, Fault::new(native_reason(reason))))?;
+        let vm_request = Request {
+            principal: caller.principal.as_str(),
+            vm: id,
+            request_id: key,
+            operation: Operation::Start,
+            disk: DiskClaim::default(),
+        };
+        gate.start_native_run(
+            supervisor,
+            &Installation::selected(self),
+            &vm_request,
+            host,
+            TEST_RESOURCES,
+            move |supervisor, runtime, owner, start| {
+                let selected = installed(supervisor)?;
+                #[cfg(test)]
+                if let Source::Fixture(source) = selected.source() {
+                    return runtime
+                        .block_on(journey::run(source, supervisor, owner, start, selected));
+                }
+                runtime.block_on(owner.run(supervisor, start, selected, selected.native_source()))
+            },
+        )
+        .or_else(|reason| {
+            if reason.0 == SHUTDOWN.0 {
+                Err(reason)
+            } else {
+                caller.refuse(action, subject, reason)
+            }
+        })
+    }
+
+    fn dispatch_build(
+        self: &Arc<Self>,
+        caller: &VmInventory,
+        gate: &mut Gate,
+        action: i64,
+        key: RequestId,
+        id: Id,
+        recipes: qualification_record::TestRecipes,
+    ) -> Outcome<Value> {
+        let subject = None;
+        let supervisor = &caller.supervisor;
+        let ctl = &supervisor.controller;
+        let principal = caller.principal.as_str();
+        let sizes = [(recipes.ubuntu, 24 * GIB), (recipes.windows, 40 * GIB)];
+        let Some((recipe, size)) = sizes.into_iter().find(|(recipe, _)| recipe.recipe_id == id)
+        else {
+            return caller.refuse(action, subject, Refusal::RecipeUnqualified.into());
+        };
+        let name = hex::encode(id);
+        let retained = DiskClaim {
+            images: size + GIB,
+            ..DiskClaim::default()
+        };
+        let transient = DiskClaim {
+            images: size + GIB,
+            staging: if id == recipes.windows.recipe_id {
+                8 * GIB
+            } else {
+                GIB
+            },
+            metadata: 4096,
+        };
+        let spec = BuildRequest {
+            principal,
+            key,
+            recipe: &name,
+            digest: recipe.recipe_sha256,
+            retained,
+            transient,
+        };
+        let host = self
+            .live_host()
+            .or_else(|reason| caller.refuse(action, subject, Fault::new(native_reason(reason))))?;
+        let cancelled = || supervisor.cancel.is_cancelled();
+        let held = ctl
+            .selected_golden(recipe)?
+            .filter(|golden| self.confirm_golden(ctl, golden, &cancelled).is_ok());
+        let (slots, worker, reference) =
+            match ctl.admit_build(spec, host, TEST_RESOURCES, |template, pair| {
+                held.filter(|golden| golden.template() == template && golden.slots() == pair)
+                    .map(|golden| golden.evidence())
+            })?? {
+                BuildAdmission::Existing(reference) => return Ok(receipt(reference.id, None)),
+                BuildAdmission::Fresh(slots, worker, reference) => (*slots, worker, reference),
+            };
+        let registration = match supervisor.test_staging.register(slots.id, ()) {
+            Ok(registration) => registration,
+            Err(reason) => {
+                let _ = ctl.fail_build_with(&worker, slots, true, None);
+                return Err(reason);
+            }
+        };
+        let principal = principal.to_owned();
+        gate.spawn_test_worker(supervisor, registration, move |supervisor, runtime| {
+            let selected = installed(supervisor)?;
+            let ctl = &supervisor.controller;
+            let request = BuildRequest {
+                principal: &principal,
+                key,
+                recipe: &name,
+                digest: recipe.recipe_sha256,
+                retained,
+                transient,
+            };
+            #[cfg(test)]
+            if let Source::Fixture(source) = selected.source() {
+                let result = runtime.block_on(source.build_test_golden(
+                    ctl,
+                    selected,
+                    &worker,
+                    slots,
+                    request,
+                    &supervisor.test_generations,
+                    &supervisor.cancel,
+                ));
+                return settled(ctl, &principal, reference.id, result.map(|_| ()));
+            }
+            let release = supervisor.track_release();
+            let result = runtime.block_on(selected.native_source().build_test_golden(
+                ctl,
+                selected,
+                &worker,
+                slots,
+                request,
+                &supervisor.test_generations,
+                (&supervisor.cancel, &release),
+            ));
+            settled(ctl, &principal, reference.id, result.map(|_| ()))
+        });
+        Ok(receipt(reference.id, None))
+    }
+
+    fn dispatch_create(
+        self: &Arc<Self>,
+        caller: &VmInventory,
+        gate: &mut Gate,
+        action: i64,
+        key: RequestId,
+        id: Id,
+        ttl: u64,
+    ) -> Outcome<Value> {
+        let subject = None;
+        let recipes = self.recipes();
+        let supervisor = &caller.supervisor;
+        let ctl = &supervisor.controller;
+        let principal = caller.principal.as_str();
+        let Some((golden, size)) = [(recipes.ubuntu, 24 * GIB), (recipes.windows, 40 * GIB)]
+            .into_iter()
+            .find_map(|(recipe, size)| {
+                ctl.selected_golden(recipe)
+                    .map(|found| {
+                        found
+                            .filter(|found| found.template() == id)
+                            .map(|found| (found, size))
+                    })
+                    .transpose()
+            })
+            .transpose()?
+        else {
+            return caller.refuse(action, subject, NOT_FOUND);
+        };
+        let host = self
+            .live_host()
+            .or_else(|reason| caller.refuse(action, subject, Fault::new(native_reason(reason))))?;
+        let vm_request = Request {
+            principal,
+            vm: id,
+            request_id: key,
+            operation: Operation::Clone {
+                template: id,
+                lease_seconds: Some(ttl),
+            },
+            disk: DiskClaim {
+                images: size + GIB,
+                metadata: 4096,
+                staging: 0,
+            },
+        };
+        let (vm, slots, worker, reference) = match ctl.admit_linked_clone(
+            vm_request,
+            host,
+            TEST_RESOURCES,
+            golden.slots(),
+            golden.evidence(),
+        )? {
+            Err(reason) => return caller.refuse(action, subject, reason.into()),
+            Ok(CloneAdmission::Existing(reference)) => {
+                let lease = ctl
+                    .operation_status(principal, reference.id)??
+                    .expires_at_ms;
+                return Ok(receipt(reference.id, lease));
+            }
+            Ok(CloneAdmission::Fresh(vm, slots, worker, reference)) => {
+                (vm, slots, worker, reference)
+            }
+        };
+        let handoff = (|| {
+            let lease = ctl
+                .get_status(principal, vm)??
+                .expires_at_ms
+                .ok_or(STATE_UNAVAILABLE)?;
+            Ok::<_, Fault>((supervisor.test_staging.register(vm, ())?, lease))
+        })();
+        let (registration, lease) = match handoff {
+            Ok(handoff) => handoff,
+            Err(reason) => {
+                let _ = ctl.finish_native_clone(
+                    &worker,
+                    slots,
+                    Err(FailureReason::Cancelled),
+                    &ClonePublication {
+                        golden: None,
+                        effect_cutoff: ctl.native_clock().monotonic,
+                        cancelled: &|| true,
+                    },
+                );
+                return Err(reason);
+            }
+        };
+        let cutoff = lease_cutoff(ctl, lease);
+        let principal = principal.to_owned();
+        gate.spawn_test_worker(supervisor, registration, move |supervisor, runtime| {
+            run_selected_clone_worker(
+                supervisor,
+                runtime,
+                &principal,
+                worker,
+                slots,
+                (size, cutoff, reference.id),
+            )
+        });
+        Ok(receipt(reference.id, Some(lease)))
+    }
+
+    fn dispatch_snapshot(
+        self: &Arc<Self>,
+        caller: &VmInventory,
+        gate: &mut Gate,
+        action: i64,
+        key: RequestId,
+        id: Id,
+        request: &SnapshotRequest,
+    ) -> Outcome<Value> {
+        let subject = Some(id);
+        let supervisor = &caller.supervisor;
+        let ctl = &supervisor.controller;
+        let principal = caller.principal.as_str();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return caller.refuse(action, subject, STATE_UNAVAILABLE);
+        };
+        let registration = match supervisor.test_staging.register(id, ()) {
+            Ok(registration) => registration,
+            Err(reason) => return caller.refuse(action, subject, reason),
+        };
+        let lease = match ctl.get_status(principal, id)? {
+            Ok(status) => status.expires_at_ms.ok_or(STATE_UNAVAILABLE)?,
+            Err(reason) => return caller.refuse(action, subject, reason.into()),
+        };
+        let cutoff = lease_cutoff(ctl, lease);
+        let host = self
+            .live_host()
+            .or_else(|reason| caller.refuse(action, subject, Fault::new(native_reason(reason))))?;
+        let (work, worker, reference) = match ctl.admit_snapshot(
+            principal,
+            key,
+            id,
+            action,
+            request,
+            None,
+            host,
+            TEST_RESOURCES,
+        )? {
+            Ok(admitted) => admitted,
+            Err(reason) => return caller.refuse(action, subject, reason.into()),
+        };
+        if work.candidate.is_some() {
+            let principal = principal.to_owned();
+            gate.spawn_test_snapshot(
+                supervisor,
+                registration,
+                runtime,
+                move |supervisor, runtime| {
+                    let selected = installed(supervisor)?;
+                    let ctl = &supervisor.controller;
+                    #[cfg(test)]
+                    if let Source::Fixture(source) = selected.source() {
+                        let result = source.snapshot_test(
+                            ctl,
+                            selected,
+                            &worker,
+                            &work,
+                            cutoff,
+                            &supervisor.cancel,
+                            runtime,
+                        );
+                        return settled(ctl, &principal, reference.id, result);
+                    }
+                    let result = selected.native_source().snapshot_test(
+                        ctl,
+                        selected,
+                        &worker,
+                        &work,
+                        cutoff,
+                        &supervisor.cancel,
+                        runtime,
+                    );
+                    settled(ctl, &principal, reference.id, result)
+                },
+            );
+        }
+        Ok(receipt(reference.id, None))
     }
 }
 
@@ -587,6 +610,41 @@ fn worker_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
+}
+
+fn run_selected_clone_worker(
+    supervisor: &Supervisor,
+    runtime: &tokio::runtime::Runtime,
+    principal: &str,
+    worker: super::PendingOperation,
+    slots: crate::vm::PairSlots,
+    params: (u64, Instant, Id),
+) -> anyhow::Result<()> {
+    let (size, cutoff, operation_id) = params;
+    let selected = installed(supervisor)?;
+    let ctl = &supervisor.controller;
+    #[cfg(test)]
+    if let Source::Fixture(source) = selected.source() {
+        let result = runtime.block_on(source.clone_test(
+            ctl,
+            selected,
+            worker,
+            slots,
+            cutoff,
+            &supervisor.cancel,
+        ));
+        return settled(ctl, principal, operation_id, result);
+    }
+    let result = runtime.block_on(selected.native_source().clone_test(
+        ctl,
+        selected,
+        worker,
+        slots,
+        size,
+        cutoff,
+        &supervisor.cancel,
+    ));
+    settled(ctl, principal, operation_id, result)
 }
 
 fn settled(

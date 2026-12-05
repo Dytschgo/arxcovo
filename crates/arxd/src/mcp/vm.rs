@@ -19,17 +19,33 @@ mod vault_test;
 use crate::config::TestVms;
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 use crate::vm::static_web::StaticState;
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+use crate::vm::{
+    Admission, BuildAdmission, BuildRequest, CloneAdmission, Completion, CopyFailure, DiskClaim,
+    FailureReason, HostObservation, Operation, PendingOperation, Request, Resources, ScriptResult,
+};
+#[cfg(test)]
+use crate::vm::{
+    ArtifactEvidence, ArtifactSlot, BuildSlots, Capacity, OperationRef, PairSlots, ReaperTick,
+    VmPolicy, snapshot,
+};
+#[cfg(all(windows, target_arch = "x86_64"))]
+use crate::vm::{ClonePublication, SealedGolden, guest};
 use crate::{
     config::VmRuntimeProfile,
     service::Shutdown,
     vm::{
+        Action, BUILD_ACTION, COMPOSE_BACKUP_ACTION, Clock, ClockReading, DEFAULT_LEASE_SECONDS,
+        Guest, HOST_REFUSAL_ACTION, Id, OperationStatus, PUBLISH_ACTION, READ_REFUSAL_ACTION,
+        Refusal, RequestId, SNAPSHOT_DELETE_ACTION, STATIC_CREATE_ACTION, Status, Subject,
+        UNPUBLISH_ACTION, VaultSweepPriority, VaultTestCleanup, VmController, compose,
+        compose_backup,
         runtime::{
-            NativeRefusal,
+            self, NativeRefusal,
             publication::{Origin, Profile, Publication},
         },
         snapshot::{Request as SnapshotRequest, SnapshotName},
         static_web::StaticName,
-        *,
     },
 };
 pub(crate) use forwarded::{call_forwarded, forwarded_tool, forwarded_tools, refusal_map};
@@ -484,7 +500,7 @@ impl Supervisor {
                 .static_runs
                 .with_entry(vm, |run| run.and_then(|run| run.origin().cloned()));
         }
-        Ok(self.candidate().publication_origin(vm))
+        Ok(crate::vm::runtime::CandidateRuntime::publication_origin(vm))
     }
 
     fn static_selection(&self) -> Option<&selected_static::SelectedStatic> {

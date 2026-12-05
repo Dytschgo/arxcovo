@@ -326,7 +326,7 @@ impl Job {
         ));
         Ok(())
     }
-    fn process_stop_requested(&self, state: &State) -> bool {
+    fn process_stop_requested(state: &State) -> bool {
         #[cfg(target_os = "linux")]
         return state.process_owned && state.close_requested;
         #[cfg(not(target_os = "linux"))]
@@ -564,7 +564,7 @@ where
         };
         let prepared_to_start = {
             let state = job.state();
-            state.status == Status::Prepared && !job.process_stop_requested(&state)
+            state.status == Status::Prepared && !Job::process_stop_requested(&state)
         };
         if prepared_to_start {
             let config = if let Ok(c) = params.config() {

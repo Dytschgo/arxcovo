@@ -8,7 +8,7 @@ use crate::store::vm::{
     },
 };
 use crate::vm::{
-    ArtifactEvidence, BuildRequest, DiskClaim, Guest, RequestId, Status, Subject,
+    ArtifactEvidence, BuildRequest, DiskClaim, Guest, PairSlots, RequestId, Status, Subject,
     paths::ArtifactPin,
     reaper::{CleanupArtifact, ReconcileOutcome},
 };
@@ -334,6 +334,91 @@ fn assert_static_role_disposal_fenced(
     Ok(())
 }
 
+fn assert_recovery_work_carries_no_deletion_authority(
+    db: &Connection,
+    template: Id,
+    vm: Id,
+    done: ReconcileOutcome,
+) -> Result<(Scope, PairSlots, i64)> {
+    db.execute(
+        "INSERT INTO vm_templates(id,guest,recipe_digest,disk_digest,vars_digest,bytes)
+         VALUES(?1,1,?2,?2,?2,1)",
+        params![template, [3u8; 32]],
+    )?;
+    db.execute(
+        "INSERT INTO vm_instances(id,template,principal,expires_ms) VALUES(?1,?2,'alice',?3)",
+        params![vm, template, NOW + 60_000],
+    )?;
+    let clone_act = Binding {
+        principal: "alice",
+        key: RequestId::parse("00000000000000640000000000000032").unwrap(),
+        subject: Subject::Template(template, [3; 32]),
+        action: 1,
+    }
+    .record(db, NOW, Some(vm), Some(NOW + 60_000))?
+    .receipt
+    .activity_id;
+    db.execute(
+        "INSERT INTO vm_disk_claims(activity_id,vm,persistent,staging) VALUES(?1,?2,4096,0)",
+        params![clone_act, vm],
+    )?;
+    let pair = store::plan_clone(db, vm)?;
+    let clone_scope = scope(pair.disk.generation, 30, 31);
+    bind(db, clone_scope, Origin::Clone)?;
+    let mut ev = Vec::new();
+    for (slot, file) in [(pair.disk, 32), (pair.vars, 33)] {
+        intend_slot(db, clone_scope, slot)?;
+        identify_slot(db, clone_scope, slot, id(file))?;
+        let proof = evidence(file, clone_scope, b"vm");
+        verify_slot(db, clone_scope, slot, proof)?;
+        ev.push(proof);
+    }
+    assert_eq!(
+        store::settle_clone(db, clone_act, pair, Some([ev[0], ev[1]]), true, NOW, None)?,
+        Status::Succeeded
+    );
+    store::begin_recovery(db, vm, NOW)?;
+    let rec_act: i64 = db.query_row(
+        "SELECT cleanup_id FROM vm_instances WHERE id=?1",
+        [vm],
+        |r| r.get(0),
+    )?;
+    let rec_kind = CleanupKind::Recovery {
+        vm,
+        activity_id: rec_act,
+    };
+    assert!(!authorized(
+        db,
+        DisposalScope::Cleanup(rec_kind),
+        clone_scope.generation,
+        Some(pair.disk)
+    )?);
+    assert!(!authorized(
+        db,
+        DisposalScope::Cleanup(rec_kind),
+        clone_scope.generation,
+        None
+    )?);
+    assert!(
+        intend_slot_disposal(
+            db,
+            DisposalScope::Cleanup(rec_kind),
+            clone_scope,
+            pair.disk,
+            id(32)
+        )
+        .is_err()
+    );
+    let rec_work = store::cleanup_work(db, rec_kind)?.expect("recovery work");
+    assert!(work_disposed(db, &rec_work)?);
+    assert!(store::settle_cleanup(db, &rec_work, NOW, done)?);
+    assert_eq!(
+        count(db, "SELECT count(*) FROM vm_disk_claims WHERE vm=?1", [vm])?,
+        1
+    );
+    Ok((clone_scope, pair, rec_act))
+}
+
 #[test]
 fn settle_cleanup_revalidates_durable_native_disposal_and_fences_static_and_recovery() -> Result<()>
 {
@@ -346,87 +431,10 @@ fn settle_cleanup_revalidates_durable_native_disposal_and_fences_static_and_reco
         };
         assert_failed_build_disposal_settlement(db, done)?;
 
-        // 2. Recovery work carries no deletion authority.
         let template = [0x31; 16];
         let vm = [0x32; 16];
-        db.execute(
-            "INSERT INTO vm_templates(id,guest,recipe_digest,disk_digest,vars_digest,bytes)
-             VALUES(?1,1,?2,?2,?2,1)",
-            params![template, [3u8; 32]],
-        )?;
-        db.execute(
-            "INSERT INTO vm_instances(id,template,principal,expires_ms) VALUES(?1,?2,'alice',?3)",
-            params![vm, template, NOW + 60_000],
-        )?;
-        let clone_act = Binding {
-            principal: "alice",
-            key: RequestId::parse("00000000000000640000000000000032").unwrap(),
-            subject: Subject::Template(template, [3; 32]),
-            action: 1,
-        }
-        .record(db, NOW, Some(vm), Some(NOW + 60_000))?
-        .receipt
-        .activity_id;
-        db.execute(
-            "INSERT INTO vm_disk_claims(activity_id,vm,persistent,staging) VALUES(?1,?2,4096,0)",
-            params![clone_act, vm],
-        )?;
-        let pair = store::plan_clone(db, vm)?;
-        let clone_scope = scope(pair.disk.generation, 30, 31);
-        bind(db, clone_scope, Origin::Clone)?;
-        let mut ev = Vec::new();
-        for (slot, file) in [(pair.disk, 32), (pair.vars, 33)] {
-            intend_slot(db, clone_scope, slot)?;
-            identify_slot(db, clone_scope, slot, id(file))?;
-            let proof = evidence(file, clone_scope, b"vm");
-            verify_slot(db, clone_scope, slot, proof)?;
-            ev.push(proof);
-        }
-        assert_eq!(
-            store::settle_clone(db, clone_act, pair, Some([ev[0], ev[1]]), true, NOW, None)?,
-            Status::Succeeded
-        );
-        // Move VM to recovery (state=3).
-        store::begin_recovery(db, vm, NOW)?;
-        let rec_act: i64 = db.query_row(
-            "SELECT cleanup_id FROM vm_instances WHERE id=?1",
-            [vm],
-            |r| r.get(0),
-        )?;
-        let rec_kind = CleanupKind::Recovery {
-            vm,
-            activity_id: rec_act,
-        };
-        assert!(!authorized(
-            db,
-            DisposalScope::Cleanup(rec_kind),
-            clone_scope.generation,
-            Some(pair.disk)
-        )?);
-        assert!(!authorized(
-            db,
-            DisposalScope::Cleanup(rec_kind),
-            clone_scope.generation,
-            None
-        )?);
-        assert!(
-            intend_slot_disposal(
-                db,
-                DisposalScope::Cleanup(rec_kind),
-                clone_scope,
-                pair.disk,
-                id(32)
-            )
-            .is_err()
-        );
-        let rec_work = store::cleanup_work(db, rec_kind)?.expect("recovery work");
-        assert!(work_disposed(db, &rec_work)?);
-        assert!(store::settle_cleanup(db, &rec_work, NOW, done)?);
-        // Active pair and persistent claim are retained after recovery.
-        assert_eq!(
-            count(db, "SELECT count(*) FROM vm_disk_claims WHERE vm=?1", [vm])?,
-            1
-        );
+        let (clone_scope, pair, rec_act) =
+            assert_recovery_work_carries_no_deletion_authority(db, template, vm, done)?;
 
         // 3. Static VM roles and static_id generations are strictly refused.
         assert_static_role_disposal_fenced(db, template, clone_scope.generation)?;

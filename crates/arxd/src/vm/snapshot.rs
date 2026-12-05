@@ -185,6 +185,7 @@ pub struct Intent {
 
 /// Daemon-selected bounds and transactionally observed counts. Counts
 /// include unresolved and protected points. Headroom is checked separately.
+#[derive(Clone, Copy)]
 pub struct Limits {
     pub vm_points: u32,
     pub host_points: u32,

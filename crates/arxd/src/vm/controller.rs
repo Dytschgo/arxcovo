@@ -1,4 +1,18 @@
-use super::{model::*, policy::*, reaper::Sweeps, selection_epoch::Invalidation, template};
+#[cfg(test)]
+use super::model::{OperationRef, RETRY_WINDOW_MS};
+use super::{
+    model::{
+        Action, Admission, ArtifactEvidence, ArtifactSlot, BUILD_ACTION, BuildAdmission,
+        BuildRequest, BuildSlots, Clock, ClockReading, CloneAdmission, Completion,
+        DEFAULT_LEASE_SECONDS, DiskClaim, FailureReason, Guest, Id, MAX_UTC_MS, Operation,
+        OperationStatus, PairSlots, Refusal, Request, RequestId, ScriptResult, SealedTemplate,
+        Status, Subject, VmStatus,
+    },
+    policy::{Capacity, HostObservation, Resources, VmPolicy, lease},
+    reaper::Sweeps,
+    selection_epoch::Invalidation,
+    template,
+};
 use crate::store::{
     validate_principal,
     vm::{self as store, VmStore},
@@ -484,7 +498,7 @@ impl<C: Clock> VmController<C> {
                         worker.activity_id,
                         vm,
                         origin.generation,
-                        origin.origin_generation
+                        origin.source_generation
                     ],
                 )? == 1,
                 "static start witness mismatch"

@@ -404,6 +404,180 @@ fn live_network_socket_observations_publish_as_incomplete_only() {
     assert_eq!(names(&other_path), ["claim.json", "incomplete.json"]);
 }
 
+fn complete_test_baseline_observation(stage: records::Stage) -> Option<records::Observation> {
+    use records::*;
+    Some(match stage {
+        Stage::Inputs => Observation::InputPins {
+            held_roots: HELD_ROOTS,
+            enrollment_private: true,
+            evidence_private: true,
+            trial_root_private: true,
+            evidence_claimed: true,
+        },
+        Stage::HostBaseline => Observation::Host {
+            windows_build: 26_100,
+            windows_revision: 1,
+        },
+        Stage::Distribution => Observation::Distribution {
+            receipt: crate::vm::public_egress::STOCK_RECEIPT_1113_SHA256,
+            receipt_bytes: STOCK_RECEIPT_BYTES,
+            manifest: stock_manifest(),
+            manifest_bytes: STOCK_MANIFEST_BYTES,
+            payload_files: STOCK_PAYLOAD_FILES,
+            payload_bytes: 1,
+        },
+        Stage::CustodyJobCapacityBaseline => Observation::Capacity {
+            inner_caller_free_bytes: GIB,
+            inner_total_free_bytes: GIB,
+            inner_total_bytes: GIB,
+            inner_extent_bytes: GIB,
+            vhd_virtual_bytes: GIB,
+            outer_caller_free_bytes: OUTER_FLOOR,
+            outer_total_free_bytes: OUTER_FLOOR,
+            backing_allocated_bytes: GIB,
+            backing_length_bytes: GIB,
+            disk_ceiling_bytes: DISK_CEILING,
+            outer_floor_bytes: OUTER_FLOOR,
+            disk_budget_bytes: GIB,
+            empty_job_memory_limit_bytes: JOB_MEMORY_BYTES,
+            empty_job_cpu_rate: JOB_CPU_RATE,
+        },
+        Stage::ActivityReservesBaseline => Observation::Activity {
+            console_idle: true,
+            active_cpus: 8,
+            available_ram_bytes: 32 * GIB,
+            owner_ram_reserve_bytes: RAM_RESERVE,
+            owner_cpu_reserve: 4,
+        },
+        Stage::WhpxCapability => Observation::Whpx { present: true },
+        Stage::DisposableStore => Observation::PausedStore { validated: true },
+        Stage::SuspendedChild | Stage::QemuPrelaunchPause | Stage::HeldBundleInventory => {
+            Observation::PausedTrial { verified: true }
+        }
+        _ => return None,
+    })
+}
+
+fn complete_test_recipe_observation(
+    stage: records::Stage,
+    recipes: &records::TestRecipes,
+) -> Option<records::Observation> {
+    use records::*;
+    Some(match stage {
+        Stage::UbuntuRecipe => Observation::UbuntuRecipeVerified {
+            recipe: recipes.ubuntu,
+            offline_installer: true,
+            pinned_seed: true,
+            detached_health: true,
+            pair_unchanged: true,
+            installed_isolation: true,
+        },
+        Stage::WindowsRecipe => Observation::WindowsRecipeVerified {
+            recipe: recipes.windows,
+            offline_setup_and_boot_next: true,
+            signed_drivers: true,
+            installed_readiness: true,
+            disk_only_finalize: true,
+            registry_generalized: true,
+            state_ini_generalized: true,
+            media_free_health: true,
+            distinct_clone_identities: true,
+            pair_unchanged: true,
+            installed_isolation: true,
+        },
+        Stage::UbuntuInstalledEndpoint | Stage::WindowsInstalledEndpoint => {
+            let ubuntu = stage == Stage::UbuntuInstalledEndpoint;
+            Observation::TestInstalledEndpoint {
+                recipe: if ubuntu {
+                    recipes.ubuntu
+                } else {
+                    recipes.windows
+                },
+                boot_identity: [if ubuntu { 1 } else { 2 }; 16],
+                live_job_and_same_peer: true,
+                nonce_bound_script: true,
+                script_contained: true,
+                clean_stop: true,
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn complete_test_stage_observation(
+    stage: records::Stage,
+    recipes: &records::TestRecipes,
+    start: u64,
+) -> records::Observation {
+    use records::*;
+    if let Some(obs) = complete_test_baseline_observation(stage)
+        .or_else(|| complete_test_recipe_observation(stage, recipes))
+    {
+        return obs;
+    }
+    match stage {
+        Stage::FirstGuestExecution => Observation::FirmwareSec {
+            sec_marker_verified: true,
+            prelaunch_quiet: true,
+            job_memory_limit_bytes: JOB_MEMORY_BYTES,
+            job_cpu_rate: JOB_CPU_RATE,
+            clean_release: true,
+        },
+        Stage::SupervisorLossRelease => Observation::SupervisorLoss {
+            job_memory_limit_bytes: JOB_MEMORY_BYTES,
+            job_cpu_rate: JOB_CPU_RATE,
+            active_process_limit: 1,
+            child_exited: true,
+            job_empty_notified: true,
+            dirty_release: true,
+        },
+        Stage::CapacityTrials => Observation::CapacityExercised {
+            trial_allocated_bytes: 1 << 20,
+            recipe_allocated_bytes: 1 << 20,
+            denial_checks: 5,
+            overlap_excluded: true,
+            aggregate_cap_checked: true,
+            trial_released: true,
+            recipe_released: true,
+        },
+        Stage::ReserveActivityTrials => Observation::ReserveActivity {
+            controlled_faults: Box::new(std::array::from_fn(|i| FaultRecord {
+                fault: ControlledFault::ALL[i],
+                sampled_ms: start + i as u64 * 2,
+                settled_ms: start + i as u64 * 2 + 1,
+                console_idle: true,
+                effective_cpus: 8,
+                available_ram_bytes: 32 * GIB,
+                inner_free_bytes: GIB,
+                outer_free_bytes: OUTER_FLOOR,
+            })),
+            console_transitions_ms: [10, 11, 12, 13, 14].map(|n| start + n),
+        },
+        Stage::QmpChannel => Observation::QmpFirmware {
+            greeting_verified: true,
+            whpx_enabled: true,
+            quit_clean_eof: true,
+            clean_release: true,
+        },
+        Stage::RestrictedTestNetwork => Observation::RestrictedNetworkWitness {
+            ipv4_and_ipv6_setup: true,
+            reachable_gateway_control: true,
+            validated_attempts: 8,
+            witness_receipts: 0,
+            witnesses_settled: true,
+            clean_guest_shutdown: true,
+            seed_charge_released: true,
+        },
+        Stage::Cleanup => Observation::Cleanup {
+            dispatched_effects: 12,
+            released: true,
+            charge_retained: false,
+            late: false,
+        },
+        _ => unreachable!("TEST stage"),
+    }
+}
+
 fn complete_test_fixture(
     dir: &EvidenceDir,
 ) -> (records::Dependencies, records::TestRecipes, SealBundle) {
@@ -471,150 +645,6 @@ fn complete_test_fixture(
         .enumerate()
         .map(|(i, stage)| {
             let start = i as u64 * 100;
-            let result = StageResult::Passed(match stage {
-                Stage::Inputs => Observation::InputPins {
-                    held_roots: HELD_ROOTS,
-                    enrollment_private: true,
-                    evidence_private: true,
-                    trial_root_private: true,
-                    evidence_claimed: true,
-                },
-                Stage::HostBaseline => Observation::Host {
-                    windows_build: 26_100,
-                    windows_revision: 1,
-                },
-                Stage::Distribution => Observation::Distribution {
-                    receipt: crate::vm::public_egress::STOCK_RECEIPT_1113_SHA256,
-                    receipt_bytes: STOCK_RECEIPT_BYTES,
-                    manifest: stock_manifest(),
-                    manifest_bytes: STOCK_MANIFEST_BYTES,
-                    payload_files: STOCK_PAYLOAD_FILES,
-                    payload_bytes: 1,
-                },
-                Stage::CustodyJobCapacityBaseline => Observation::Capacity {
-                    inner_caller_free_bytes: GIB,
-                    inner_total_free_bytes: GIB,
-                    inner_total_bytes: GIB,
-                    inner_extent_bytes: GIB,
-                    vhd_virtual_bytes: GIB,
-                    outer_caller_free_bytes: OUTER_FLOOR,
-                    outer_total_free_bytes: OUTER_FLOOR,
-                    backing_allocated_bytes: GIB,
-                    backing_length_bytes: GIB,
-                    disk_ceiling_bytes: DISK_CEILING,
-                    outer_floor_bytes: OUTER_FLOOR,
-                    disk_budget_bytes: GIB,
-                    empty_job_memory_limit_bytes: JOB_MEMORY_BYTES,
-                    empty_job_cpu_rate: JOB_CPU_RATE,
-                },
-                Stage::ActivityReservesBaseline => Observation::Activity {
-                    console_idle: true,
-                    active_cpus: 8,
-                    available_ram_bytes: 32 * GIB,
-                    owner_ram_reserve_bytes: RAM_RESERVE,
-                    owner_cpu_reserve: 4,
-                },
-                Stage::WhpxCapability => Observation::Whpx { present: true },
-                Stage::DisposableStore => Observation::PausedStore { validated: true },
-                Stage::SuspendedChild | Stage::QemuPrelaunchPause | Stage::HeldBundleInventory => {
-                    Observation::PausedTrial { verified: true }
-                }
-                Stage::FirstGuestExecution => Observation::FirmwareSec {
-                    sec_marker_verified: true,
-                    prelaunch_quiet: true,
-                    job_memory_limit_bytes: JOB_MEMORY_BYTES,
-                    job_cpu_rate: JOB_CPU_RATE,
-                    clean_release: true,
-                },
-                Stage::SupervisorLossRelease => Observation::SupervisorLoss {
-                    job_memory_limit_bytes: JOB_MEMORY_BYTES,
-                    job_cpu_rate: JOB_CPU_RATE,
-                    active_process_limit: 1,
-                    child_exited: true,
-                    job_empty_notified: true,
-                    dirty_release: true,
-                },
-                Stage::CapacityTrials => Observation::CapacityExercised {
-                    trial_allocated_bytes: 1 << 20,
-                    recipe_allocated_bytes: 1 << 20,
-                    denial_checks: 5,
-                    overlap_excluded: true,
-                    aggregate_cap_checked: true,
-                    trial_released: true,
-                    recipe_released: true,
-                },
-                Stage::ReserveActivityTrials => Observation::ReserveActivity {
-                    controlled_faults: Box::new(std::array::from_fn(|i| FaultRecord {
-                        fault: ControlledFault::ALL[i],
-                        sampled_ms: start + i as u64 * 2,
-                        settled_ms: start + i as u64 * 2 + 1,
-                        console_idle: true,
-                        effective_cpus: 8,
-                        available_ram_bytes: 32 * GIB,
-                        inner_free_bytes: GIB,
-                        outer_free_bytes: OUTER_FLOOR,
-                    })),
-                    console_transitions_ms: [10, 11, 12, 13, 14].map(|n| start + n),
-                },
-                Stage::QmpChannel => Observation::QmpFirmware {
-                    greeting_verified: true,
-                    whpx_enabled: true,
-                    quit_clean_eof: true,
-                    clean_release: true,
-                },
-                Stage::RestrictedTestNetwork => Observation::RestrictedNetworkWitness {
-                    ipv4_and_ipv6_setup: true,
-                    reachable_gateway_control: true,
-                    validated_attempts: 8,
-                    witness_receipts: 0,
-                    witnesses_settled: true,
-                    clean_guest_shutdown: true,
-                    seed_charge_released: true,
-                },
-                Stage::UbuntuRecipe => Observation::UbuntuRecipeVerified {
-                    recipe: recipes.ubuntu,
-                    offline_installer: true,
-                    pinned_seed: true,
-                    detached_health: true,
-                    pair_unchanged: true,
-                    installed_isolation: true,
-                },
-                Stage::WindowsRecipe => Observation::WindowsRecipeVerified {
-                    recipe: recipes.windows,
-                    offline_setup_and_boot_next: true,
-                    signed_drivers: true,
-                    installed_readiness: true,
-                    disk_only_finalize: true,
-                    registry_generalized: true,
-                    state_ini_generalized: true,
-                    media_free_health: true,
-                    distinct_clone_identities: true,
-                    pair_unchanged: true,
-                    installed_isolation: true,
-                },
-                Stage::UbuntuInstalledEndpoint | Stage::WindowsInstalledEndpoint => {
-                    let ubuntu = stage == Stage::UbuntuInstalledEndpoint;
-                    Observation::TestInstalledEndpoint {
-                        recipe: if ubuntu {
-                            recipes.ubuntu
-                        } else {
-                            recipes.windows
-                        },
-                        boot_identity: [if ubuntu { 1 } else { 2 }; 16],
-                        live_job_and_same_peer: true,
-                        nonce_bound_script: true,
-                        script_contained: true,
-                        clean_stop: true,
-                    }
-                }
-                Stage::Cleanup => Observation::Cleanup {
-                    dispatched_effects: 12,
-                    released: true,
-                    charge_retained: false,
-                    late: false,
-                },
-                _ => unreachable!("TEST stage"),
-            });
             let row = Record {
                 contract: binding.aggregate_backing_cap_bytes.contract(),
                 collector: COLLECTOR,
@@ -624,7 +654,9 @@ fn complete_test_fixture(
                 started_ms: start,
                 finished_ms: start + 16,
                 prior,
-                result,
+                result: StageResult::Passed(complete_test_stage_observation(
+                    stage, &recipes, start,
+                )),
             };
             prior = digest(&canonical(&row).unwrap());
             row

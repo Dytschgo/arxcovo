@@ -1,6 +1,441 @@
+fn overwrite_fixture_cert_marker(h: &Harness, vm: &Value, marker: &[u8]) {
+    use std::io::{Seek, SeekFrom, Write};
+    let paths = fixture_pair_paths(h, vm, true);
+    let mut file = fs::OpenOptions::new().write(true).open(&paths[0]).unwrap();
+    file.seek(SeekFrom::Start(FIXTURE_CERT_MARKER_OFFSET))
+        .unwrap();
+    file.write_all(marker).unwrap();
+    file.sync_all().unwrap();
+}
+
+async fn assert_static_expired_cert_trust_refusal(
+    h: &Harness,
+    a: &Client,
+    stat2: &Value,
+    stat2_id: Id,
+    orig2: Id,
+    nonce: &mut u64,
+) {
+    let mut next_key = || {
+        let current = *nonce;
+        *nonce += 1;
+        key(current)
+    };
+    assert_eq!(
+        terminal_static_start(
+            a,
+            &call(
+                a,
+                "vm_start",
+                json!({"vm_id":stat2,"request_id":next_key()})
+            )
+            .await
+        )
+        .await["state"],
+        "succeeded"
+    );
+    let boot_origin = h.fixture(|f| f.publish_origin(stat2_id)).unwrap();
+    assert_eq!(boot_origin.source_generation, orig2);
+    assert_ne!(boot_origin.generation, orig2);
+    overwrite_fixture_cert_marker(h, stat2, b"E");
+    assert_eq!(
+        terminal(
+            a,
+            &call(a, "vm_stop", json!({"vm_id":stat2,"request_id":next_key()})).await
+        )
+        .await["state"],
+        "succeeded"
+    );
+    assert_eq!(
+        terminal(
+            a,
+            &call(
+                a,
+                "vm_snapshot_create",
+                json!({"vm_id":stat2,"request_id":next_key()})
+            )
+            .await
+        )
+        .await["state"],
+        "succeeded"
+    );
+    let expired_boot = terminal(
+        a,
+        &call(
+            a,
+            "vm_start",
+            json!({"vm_id":stat2,"request_id":next_key()}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(expired_boot["state"], "interrupted");
+    assert_eq!(expired_boot["reason"], "boot_failed");
+    h.sweep().await;
+}
+
+async fn assert_dirty_restore_point_protected(
+    h: &Harness,
+    a: &Client,
+    stat2: &Value,
+    stat2_id: Id,
+    orig2: Id,
+    c1: &Value,
+    nonce: &mut u64,
+) {
+    let list2 = call(a, "vm_snapshot_list", json!({"vm_id":stat2})).await;
+    let entries2 = list2["entries"].as_array().unwrap();
+    assert_eq!(entries2.len(), 2);
+    let dirty_entry = entries2
+        .iter()
+        .find(|e| e["restore_eligible"] == false)
+        .expect("protected dirty_release point");
+    assert_eq!(dirty_entry["protected"], true);
+    let dirty_id = dirty_entry["snapshot_id"].clone();
+    assert_eq!(
+        call(
+            a,
+            "vm_snapshot_restore",
+            json!({"vm_id":stat2,"snapshot_id":dirty_id,"request_id":key(*nonce)})
+        )
+        .await["reason"],
+        "not_found"
+    );
+    *nonce += 1;
+    for target in [c1, &dirty_id] {
+        assert_eq!(
+            call(
+                a,
+                "vm_snapshot_delete",
+                json!({"vm_id":stat2,"snapshot_id":target,"request_id":key(*nonce)})
+            )
+            .await["reason"],
+            "static_backup_delete_forbidden"
+        );
+        *nonce += 1;
+    }
+    h.supervisor()
+        .controller
+        .store_for_test()
+        .transact(|db| {
+            assert!(
+                db.execute(
+                    "DELETE FROM vm_restore_points WHERE static_vm=?1",
+                    [stat2_id]
+                )
+                .is_err()
+            );
+            let (active_gen, origin_gen): (Id, Id) = db.query_row(
+                "SELECT g.id,s.origin_generation FROM vm_static_instances s
+                     JOIN vm_generations g ON g.static_id=s.id AND g.active=1 WHERE s.id=?1",
+                [stat2_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(origin_gen, orig2);
+            assert_ne!(active_gen, orig2);
+            Ok(())
+        })
+        .unwrap();
+}
+
+async fn assert_static_dirty_displacement_and_expired_cert(
+    h: &Harness,
+    a: &Client,
+    stat2: &Value,
+    nonce: &mut u64,
+) {
+    let mut next_key = || {
+        let current = *nonce;
+        *nonce += 1;
+        key(current)
+    };
+    let stat2_id = parse_id(stat2.as_str().unwrap()).unwrap();
+    let orig2: Id = h
+        .supervisor()
+        .controller
+        .store_for_test()
+        .transact(|db| {
+            Ok(db.query_row(
+                "SELECT origin_generation FROM vm_static_instances WHERE id=?1",
+                [stat2_id],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    let c1 = terminal(
+        a,
+        &call(
+            a,
+            "vm_snapshot_create",
+            json!({"vm_id":stat2,"request_id":next_key()}),
+        )
+        .await,
+    )
+    .await["snapshot_id"]
+        .clone();
+    assert_eq!(
+        terminal_static_start(
+            a,
+            &call(
+                a,
+                "vm_start",
+                json!({"vm_id":stat2,"request_id":next_key()})
+            )
+            .await
+        )
+        .await["state"],
+        "succeeded"
+    );
+    h.fixture(|f| {
+        f.live.lock().unwrap().dirty_stop.insert(stat2_id);
+    });
+    let dirty_stop = terminal(
+        a,
+        &call(a, "vm_stop", json!({"vm_id":stat2,"request_id":next_key()})).await,
+    )
+    .await;
+    assert_eq!(dirty_stop["state"], "failed");
+    assert_eq!(dirty_stop["reason"], "dirty_stop");
+    h.sweep().await;
+    assert_eq!(
+        call(
+            a,
+            "vm_snapshot_create",
+            json!({"vm_id":stat2,"request_id":next_key()})
+        )
+        .await["reason"],
+        "snapshot_offline_required"
+    );
+    assert_eq!(
+        terminal(
+            a,
+            &call(
+                a,
+                "vm_snapshot_restore",
+                json!({"vm_id":stat2,"snapshot_id":c1,"request_id":next_key()})
+            )
+            .await
+        )
+        .await["state"],
+        "succeeded"
+    );
+    assert_dirty_restore_point_protected(h, a, stat2, stat2_id, orig2, &c1, nonce).await;
+    assert_static_expired_cert_trust_refusal(h, a, stat2, stat2_id, orig2, nonce).await;
+}
+
+async fn assert_static_per_vm_snapshot_cap(a: &Client, stat1: &Value, nonce: &mut u64) {
+    let mut s1_points = Vec::new();
+    for _ in 0..3 {
+        let r = terminal(
+            a,
+            &call(
+                a,
+                "vm_snapshot_create",
+                json!({"vm_id":stat1,"request_id":key(*nonce)}),
+            )
+            .await,
+        )
+        .await;
+        *nonce += 1;
+        assert_eq!(r["state"], "succeeded");
+        s1_points.push(r["snapshot_id"].clone());
+    }
+    assert_eq!(
+        call(
+            a,
+            "vm_snapshot_create",
+            json!({"vm_id":stat1,"request_id":key(*nonce)})
+        )
+        .await["reason"],
+        "snapshot_limit"
+    );
+    *nonce += 1;
+    assert_eq!(
+        terminal(
+            a,
+            &call(
+                a,
+                "vm_snapshot_restore",
+                json!({"vm_id":stat1,"snapshot_id":s1_points[0],"request_id":key(*nonce)})
+            )
+            .await
+        )
+        .await["state"],
+        "succeeded"
+    );
+    *nonce += 1;
+    assert_eq!(
+        call(a, "vm_snapshot_list", json!({"vm_id":stat1})).await["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(
+        call(
+            a,
+            "vm_snapshot_restore",
+            json!({"vm_id":stat1,"snapshot_id":s1_points[1],"request_id":key(*nonce)})
+        )
+        .await["reason"],
+        "snapshot_limit"
+    );
+    *nonce += 1;
+}
+
+async fn seed_untrusted_static_point(
+    h: &Harness,
+    a: &Client,
+    stat3: &Value,
+    nonce: &mut u64,
+) -> Value {
+    assert_eq!(
+        terminal(
+            a,
+            &call(
+                a,
+                "vm_snapshot_create",
+                json!({"vm_id":stat3,"request_id":key(*nonce)})
+            )
+            .await
+        )
+        .await["state"],
+        "succeeded"
+    );
+    *nonce += 1;
+    assert_eq!(
+        terminal_static_start(
+            a,
+            &call(
+                a,
+                "vm_start",
+                json!({"vm_id":stat3,"request_id":key(*nonce)})
+            )
+            .await
+        )
+        .await["state"],
+        "succeeded"
+    );
+    *nonce += 1;
+    overwrite_fixture_cert_marker(h, stat3, b"U");
+    assert_eq!(
+        terminal(
+            a,
+            &call(
+                a,
+                "vm_stop",
+                json!({"vm_id":stat3,"request_id":key(*nonce)})
+            )
+            .await
+        )
+        .await["state"],
+        "succeeded"
+    );
+    *nonce += 1;
+    let p_untrusted = terminal(
+        a,
+        &call(
+            a,
+            "vm_snapshot_create",
+            json!({"vm_id":stat3,"request_id":key(*nonce)}),
+        )
+        .await,
+    )
+    .await["snapshot_id"]
+        .clone();
+    *nonce += 1;
+    p_untrusted
+}
+
+async fn assert_shared_host_snapshot_cap_and_untrusted_reopen(
+    mut h: Harness,
+    a: Client,
+    ubu_tpl: &Value,
+    stat3: &Value,
+    nonce: &mut u64,
+) {
+    // 4. Prepare stat3 with untrusted CA marker 'U' (2 points: clean + untrusted).
+    let p_untrusted = seed_untrusted_static_point(&h, &a, stat3, nonce).await;
+
+    // 5. Shared 16-point host cap across static (4+3+2=9) and TEST (4+3=7) VMs.
+    let make_test = async |n: u64| {
+        terminal(
+            &a,
+            &call(
+                &a,
+                "vm_create",
+                json!({"template_id":ubu_tpl,"request_id":key(n),"ttl_s":600}),
+            )
+            .await,
+        )
+        .await["vm_id"]
+            .clone()
+    };
+    let t1 = make_test(*nonce).await;
+    *nonce += 1;
+    let t2 = make_test(*nonce).await;
+    *nonce += 1;
+    for (vm, count) in [(&t1, 4usize), (&t2, 3usize)] {
+        for _ in 0..count {
+            assert_eq!(
+                terminal(
+                    &a,
+                    &call(
+                        &a,
+                        "vm_snapshot_create",
+                        json!({"vm_id":vm,"request_id":key(*nonce)})
+                    )
+                    .await
+                )
+                .await["state"],
+                "succeeded"
+            );
+            *nonce += 1;
+        }
+    }
+    for (tool, args) in [
+        (
+            "vm_snapshot_create",
+            json!({"vm_id":t2,"request_id":key(*nonce)}),
+        ),
+        (
+            "vm_snapshot_create",
+            json!({"vm_id":stat3,"request_id":key(*nonce + 1)}),
+        ),
+        (
+            "vm_snapshot_restore",
+            json!({"vm_id":stat3,"snapshot_id":p_untrusted,"request_id":key(*nonce + 2)}),
+        ),
+    ] {
+        assert_eq!(call(&a, tool, args).await["reason"], "snapshot_limit");
+    }
+    *nonce += 3;
+
+    // 6. Reopen retaining the exact same host-side FixtureOrigin trust root.
+    drop(a);
+    h.shutdown().await.unwrap();
+    let mut h = h.reopen(|f| f.snapshot_test_media = true).await;
+    let a = h.client(0).await;
+    let untrusted_boot = terminal(
+        &a,
+        &call(
+            &a,
+            "vm_start",
+            json!({"vm_id":stat3,"request_id":key(*nonce)}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(untrusted_boot["state"], "interrupted");
+    assert_eq!(untrusted_boot["reason"], "boot_failed");
+    h.sweep().await;
+    drop(a);
+    h.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn static_snapshot_protection_caps_dirty_displacement_and_negative_trust() {
-    let mut h = Harness::start_configured(false, false, true, |fixture| {
+    let h = Harness::start_configured(false, false, true, |fixture| {
         fixture.snapshot_test_media = true;
     })
     .await;
@@ -26,456 +461,134 @@ async fn static_snapshot_protection_caps_dirty_displacement_and_negative_trust()
         .clone();
 
     let mut nonce = 2402u64;
-    let make_static = |name: &str, n: u64| {
-        let client = &a;
-        let tpl = web_tpl.clone();
-        let name = name.to_owned();
-        async move {
-            terminal(
-                client,
-                &call(
-                    client,
-                    "static_vm_create",
-                    json!({"name":name,"template_id":tpl,"request_id":key(n)}),
-                )
-                .await,
-            )
-            .await["vm_id"]
-                .clone()
-        }
-    };
-    let stat1 = make_static("cap-site-1", nonce).await;
-    nonce += 1;
-    let stat2 = make_static("cap-site-2", nonce).await;
-    nonce += 1;
-    let stat3 = make_static("cap-site-3", nonce).await;
-    nonce += 1;
-
-    // 1. Static per-VM cap: 3 manual points + 1 reserved 4th slot for restore displacement.
-    let mut s1_points = Vec::new();
-    for _ in 0..3 {
-        let r = terminal(
-            &a,
-            &call(
-                &a,
-                "vm_snapshot_create",
-                json!({"vm_id":stat1,"request_id":key(nonce)}),
-            )
-            .await,
-        )
-        .await;
+    let mut make_static = async |name: &str| {
+        let n = nonce;
         nonce += 1;
-        assert_eq!(r["state"], "succeeded");
-        s1_points.push(r["snapshot_id"].clone());
-    }
-    assert_eq!(
-        call(
-            &a,
-            "vm_snapshot_create",
-            json!({"vm_id":stat1,"request_id":key(nonce)})
-        )
-        .await["reason"],
-        "snapshot_limit"
-    );
-    nonce += 1;
-    assert_eq!(
         terminal(
             &a,
             &call(
                 &a,
-                "vm_snapshot_restore",
-                json!({"vm_id":stat1,"snapshot_id":s1_points[0],"request_id":key(nonce)}),
+                "static_vm_create",
+                json!({"name":name,"template_id":web_tpl,"request_id":key(n)}),
             )
             .await,
         )
-        .await["state"],
+        .await["vm_id"]
+            .clone()
+    };
+    let stat1 = make_static("cap-site-1").await;
+    let stat2 = make_static("cap-site-2").await;
+    let stat3 = make_static("cap-site-3").await;
+
+    assert_static_per_vm_snapshot_cap(&a, &stat1, &mut nonce).await;
+    assert_static_dirty_displacement_and_expired_cert(&h, &a, &stat2, &mut nonce).await;
+    assert_shared_host_snapshot_cap_and_untrusted_reopen(h, a, &ubu_tpl, &stat3, &mut nonce).await;
+}
+
+async fn assert_pending_dns_removal_fences_snapshots_across_restart(
+    mut h: Harness,
+    a: Client,
+    vm: &Value,
+    vm_id: Id,
+    p1: &Value,
+    fake: &Arc<crate::vm::runtime::publication::Fake>,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let args = |n| json!({"vm_id":vm,"request_id":key(n)});
+
+    assert_eq!(
+        terminal_static_start(&a, &call(&a, "vm_start", args(2516)).await).await["state"],
         "succeeded"
     );
-    nonce += 1;
     assert_eq!(
-        call(&a, "vm_snapshot_list", json!({"vm_id":stat1})).await["entries"]
-            .as_array()
-            .unwrap()
-            .len(),
-        4
+        terminal(&a, &call(&a, "publish_site", args(2517)).await).await["state"],
+        "succeeded"
+    );
+    fake.credential.store(false, SeqCst);
+    let unpub_fail = call(&a, "unpublish_site", args(2518)).await;
+    assert_eq!(terminal(&a, &unpub_fail).await["state"], "failed");
+    assert_eq!(phase(&a, vm).await["phase"], "cleanup_pending");
+    assert_eq!(
+        terminal(&a, &call(&a, "vm_stop", args(2519)).await).await["state"],
+        "succeeded"
+    );
+    drop(a);
+    assert_eq!(
+        h.shutdown().await.unwrap_err().to_string(),
+        "server-drain-unconfirmed"
+    );
+    h = h.reopen(|_| {}).await;
+    enroll(
+        &h,
+        fake,
+        true,
+        Profile::synthetic(h.supervisor().host_id, "tunnel-site"),
+    );
+    let a = h.client(0).await;
+    assert_eq!(
+        call(&a, "vm_snapshot_create", args(2520)).await["reason"],
+        "snapshot_publish_not_quiesced"
     );
     assert_eq!(
         call(
             &a,
             "vm_snapshot_restore",
-            json!({"vm_id":stat1,"snapshot_id":s1_points[1],"request_id":key(nonce)})
+            json!({"vm_id":vm,"snapshot_id":p1,"request_id":key(2521)})
         )
         .await["reason"],
-        "snapshot_limit"
+        "snapshot_publish_not_quiesced"
     );
-    nonce += 1;
-
-    // 2. Dirty stop refuses capture; after static recovery, restore displaces
-    //    the dirty active pair into protected, restore-ineligible dirty_release.
-    let stat2_id = parse_id(stat2.as_str().unwrap()).unwrap();
-    let orig2: Id = h
+    fake.credential.store(true, SeqCst);
+    settle(&h, &a, vm).await;
+    let old_gen: Id = h
         .supervisor()
         .controller
         .store_for_test()
         .transact(|db| {
             Ok(db.query_row(
-                "SELECT origin_generation FROM vm_static_instances WHERE id=?1",
-                [stat2_id],
+                "SELECT id FROM vm_generations WHERE static_id=?1 AND active=1",
+                [vm_id],
                 |row| row.get(0),
             )?)
         })
         .unwrap();
-    let c1 = terminal(
-        &a,
-        &call(
-            &a,
-            "vm_snapshot_create",
-            json!({"vm_id":stat2,"request_id":key(nonce)}),
-        )
-        .await,
-    )
-    .await["snapshot_id"]
-        .clone();
-    nonce += 1;
-    assert_eq!(
-        terminal_static_start(
-            &a,
-            &call(
-                &a,
-                "vm_start",
-                json!({"vm_id":stat2,"request_id":key(nonce)})
-            )
-            .await,
-        )
-        .await["state"],
-        "succeeded"
-    );
-    nonce += 1;
-    h.fixture(|f| {
-        f.live.lock().unwrap().dirty_stop.insert(stat2_id);
-    });
-    let dirty_stop = terminal(
-        &a,
-        &call(
-            &a,
-            "vm_stop",
-            json!({"vm_id":stat2,"request_id":key(nonce)}),
-        )
-        .await,
-    )
-    .await;
-    nonce += 1;
-    assert_eq!(dirty_stop["state"], "failed");
-    assert_eq!(dirty_stop["reason"], "dirty_stop");
-    // Recover static VM from Recovering -> Stopped while preserving dirty disposition.
-    h.sweep().await;
-    assert_eq!(
-        call(
-            &a,
-            "vm_snapshot_create",
-            json!({"vm_id":stat2,"request_id":key(nonce)})
-        )
-        .await["reason"],
-        "snapshot_offline_required"
-    );
-    nonce += 1;
     assert_eq!(
         terminal(
             &a,
             &call(
                 &a,
                 "vm_snapshot_restore",
-                json!({"vm_id":stat2,"snapshot_id":c1,"request_id":key(nonce)}),
+                json!({"vm_id":vm,"snapshot_id":p1,"request_id":key(2522)})
             )
-            .await,
+            .await
         )
         .await["state"],
         "succeeded"
     );
-    nonce += 1;
-    let list2 = call(&a, "vm_snapshot_list", json!({"vm_id":stat2})).await;
-    let entries2 = list2["entries"].as_array().unwrap();
-    assert_eq!(entries2.len(), 2);
-    let dirty_entry = entries2
-        .iter()
-        .find(|e| e["restore_eligible"] == false)
-        .expect("protected dirty_release point");
-    assert_eq!(dirty_entry["protected"], true);
-    let dirty_id = dirty_entry["snapshot_id"].clone();
     assert_eq!(
-        call(
-            &a,
-            "vm_snapshot_restore",
-            json!({"vm_id":stat2,"snapshot_id":dirty_id,"request_id":key(nonce)})
-        )
-        .await["reason"],
-        "not_found"
+        terminal_static_start(&a, &call(&a, "vm_start", args(2523)).await).await["state"],
+        "succeeded"
     );
-    nonce += 1;
-    for target in [&c1, &dirty_id] {
-        assert_eq!(
-            call(
-                &a,
-                "vm_snapshot_delete",
-                json!({"vm_id":stat2,"snapshot_id":target,"request_id":key(nonce)})
-            )
-            .await["reason"],
-            "static_backup_delete_forbidden"
-        );
-        nonce += 1;
-    }
-    h.supervisor()
-        .controller
-        .store_for_test()
-        .transact(|db| {
-            assert!(
-                db.execute(
-                    "DELETE FROM vm_restore_points WHERE static_vm=?1",
-                    [stat2_id]
-                )
-                .is_err()
-            );
-            let (active_gen, origin_gen): (Id, Id) = db.query_row(
-                "SELECT g.id,s.origin_generation FROM vm_static_instances s
-                     JOIN vm_generations g ON g.static_id=s.id AND g.active=1 WHERE s.id=?1",
-                [stat2_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            assert_eq!(origin_gen, orig2);
-            assert_ne!(active_gen, orig2);
-            Ok(())
-        })
-        .unwrap();
 
-    // 3. Same-process negative TLS trust (expired cert marker 'E') under unchanged host trust.
-    assert_eq!(
-        terminal_static_start(
-            &a,
-            &call(
-                &a,
-                "vm_start",
-                json!({"vm_id":stat2,"request_id":key(nonce)})
+    // 4. Publish intent carrying the displaced old generation is rejected.
+    let mut stale_origin = h.fixture(|f| f.publish_origin(vm_id)).unwrap();
+    assert_ne!(stale_origin.generation, old_gen);
+    stale_origin.generation = old_gen;
+    let profile = Profile::synthetic(h.supervisor().host_id, "tunnel-site");
+    let stale_intent = profile.intent(vm_id, &stale_origin).unwrap();
+    let stale_name = crate::vm::static_web::StaticName::parse("tunnel-site").unwrap();
+    assert!(matches!(
+        h.supervisor()
+            .controller
+            .admit_publication(
+                "alpha",
+                RequestId::parse(&key(2524)).unwrap(),
+                vm_id,
+                Some((&stale_intent, &stale_name))
             )
-            .await,
-        )
-        .await["state"],
-        "succeeded"
-    );
-    nonce += 1;
-    let boot_origin = h.fixture(|f| f.publish_origin(stat2_id)).unwrap();
-    assert_eq!(boot_origin.origin_generation, orig2);
-    assert_ne!(boot_origin.generation, orig2);
-    {
-        use std::io::{Seek, SeekFrom, Write};
-        let paths = fixture_pair_paths(&h, &stat2, true);
-        let mut file = fs::OpenOptions::new().write(true).open(&paths[0]).unwrap();
-        file.seek(SeekFrom::Start(FIXTURE_CERT_MARKER_OFFSET))
-            .unwrap();
-        file.write_all(b"E").unwrap();
-        file.sync_all().unwrap();
-    }
-    assert_eq!(
-        terminal(
-            &a,
-            &call(
-                &a,
-                "vm_stop",
-                json!({"vm_id":stat2,"request_id":key(nonce)})
-            )
-            .await,
-        )
-        .await["state"],
-        "succeeded"
-    );
-    nonce += 1;
-    assert_eq!(
-        terminal(
-            &a,
-            &call(
-                &a,
-                "vm_snapshot_create",
-                json!({"vm_id":stat2,"request_id":key(nonce)}),
-            )
-            .await,
-        )
-        .await["state"],
-        "succeeded"
-    );
-    nonce += 1;
-    let expired_boot = terminal(
-        &a,
-        &call(
-            &a,
-            "vm_start",
-            json!({"vm_id":stat2,"request_id":key(nonce)}),
-        )
-        .await,
-    )
-    .await;
-    nonce += 1;
-    assert_eq!(expired_boot["state"], "interrupted");
-    assert_eq!(expired_boot["reason"], "boot_failed");
-    h.sweep().await;
-
-    // 4. Prepare stat3 with untrusted CA marker 'U' (2 points: clean + untrusted).
-    assert_eq!(
-        terminal(
-            &a,
-            &call(
-                &a,
-                "vm_snapshot_create",
-                json!({"vm_id":stat3,"request_id":key(nonce)}),
-            )
-            .await,
-        )
-        .await["state"],
-        "succeeded"
-    );
-    nonce += 1;
-    assert_eq!(
-        terminal_static_start(
-            &a,
-            &call(
-                &a,
-                "vm_start",
-                json!({"vm_id":stat3,"request_id":key(nonce)})
-            )
-            .await,
-        )
-        .await["state"],
-        "succeeded"
-    );
-    nonce += 1;
-    {
-        use std::io::{Seek, SeekFrom, Write};
-        let paths = fixture_pair_paths(&h, &stat3, true);
-        let mut file = fs::OpenOptions::new().write(true).open(&paths[0]).unwrap();
-        file.seek(SeekFrom::Start(FIXTURE_CERT_MARKER_OFFSET))
-            .unwrap();
-        file.write_all(b"U").unwrap();
-        file.sync_all().unwrap();
-    }
-    assert_eq!(
-        terminal(
-            &a,
-            &call(
-                &a,
-                "vm_stop",
-                json!({"vm_id":stat3,"request_id":key(nonce)})
-            )
-            .await,
-        )
-        .await["state"],
-        "succeeded"
-    );
-    nonce += 1;
-    let p_untrusted = terminal(
-        &a,
-        &call(
-            &a,
-            "vm_snapshot_create",
-            json!({"vm_id":stat3,"request_id":key(nonce)}),
-        )
-        .await,
-    )
-    .await["snapshot_id"]
-        .clone();
-    nonce += 1;
-
-    // 5. Shared 16-point host cap across static (4+3+2=9) and TEST (4+3=7) VMs.
-    let t1 = terminal(
-        &a,
-        &call(
-            &a,
-            "vm_create",
-            json!({"template_id":ubu_tpl,"request_id":key(nonce),"ttl_s":600}),
-        )
-        .await,
-    )
-    .await["vm_id"]
-        .clone();
-    nonce += 1;
-    let t2 = terminal(
-        &a,
-        &call(
-            &a,
-            "vm_create",
-            json!({"template_id":ubu_tpl,"request_id":key(nonce),"ttl_s":600}),
-        )
-        .await,
-    )
-    .await["vm_id"]
-        .clone();
-    nonce += 1;
-    for (vm, count) in [(&t1, 4usize), (&t2, 3usize)] {
-        for _ in 0..count {
-            assert_eq!(
-                terminal(
-                    &a,
-                    &call(
-                        &a,
-                        "vm_snapshot_create",
-                        json!({"vm_id":vm,"request_id":key(nonce)}),
-                    )
-                    .await,
-                )
-                .await["state"],
-                "succeeded"
-            );
-            nonce += 1;
-        }
-    }
-    // Host now holds exactly 16 points (4+3+2+4+3).
-    assert_eq!(
-        call(
-            &a,
-            "vm_snapshot_create",
-            json!({"vm_id":t2,"request_id":key(nonce)})
-        )
-        .await["reason"],
-        "snapshot_limit"
-    );
-    nonce += 1;
-    assert_eq!(
-        call(
-            &a,
-            "vm_snapshot_create",
-            json!({"vm_id":stat3,"request_id":key(nonce)})
-        )
-        .await["reason"],
-        "snapshot_limit"
-    );
-    nonce += 1;
-    assert_eq!(
-        call(
-            &a,
-            "vm_snapshot_restore",
-            json!({"vm_id":stat3,"snapshot_id":p_untrusted,"request_id":key(nonce)})
-        )
-        .await["reason"],
-        "snapshot_limit"
-    );
-    nonce += 1;
-
-    // 6. Reopen retaining the exact same host-side FixtureOrigin trust root
-    //    and assert untrusted guest cert ('U') is refused across restart.
-    drop(a);
-    h.shutdown().await.unwrap();
-    let mut h = h.reopen(|f| f.snapshot_test_media = true).await;
-    let a = h.client(0).await;
-    let untrusted_boot = terminal(
-        &a,
-        &call(
-            &a,
-            "vm_start",
-            json!({"vm_id":stat3,"request_id":key(nonce)}),
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(untrusted_boot["state"], "interrupted");
-    assert_eq!(untrusted_boot["reason"], "boot_failed");
-    h.sweep().await;
+            .unwrap(),
+        Err(Refusal::NotReady)
+    ));
     drop(a);
     h.shutdown().await.unwrap();
 }
@@ -483,7 +596,7 @@ async fn static_snapshot_protection_caps_dirty_displacement_and_negative_trust()
 #[tokio::test]
 async fn b2_snapshot_barrier_races_busy_unpublish_pending_removal_and_old_origin() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let h = Harness::start_with_web(false, false, true).await;
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 2500).await;
     let vm_id = parse_id(vm.as_str().unwrap()).unwrap();
@@ -523,7 +636,6 @@ async fn b2_snapshot_barrier_races_busy_unpublish_pending_removal_and_old_origin
     );
     release.send(()).unwrap();
     assert_eq!(terminal(&a, &pub1).await["state"], "succeeded");
-    // Colliding-key owner unpublish still triggers early local ingress revocation.
     assert_eq!(
         call(&a, "unpublish_site", args(2508)).await["reason"],
         "key_collision"
@@ -537,9 +649,7 @@ async fn b2_snapshot_barrier_races_busy_unpublish_pending_removal_and_old_origin
         "succeeded"
     );
 
-    // 2. Restore-first: held snapshot copy holds effects slot; publish and fresh
-    //    same-VM unpublish (with no durable intent) both refuse Busy with no action 16,
-    //    and restore commits cleanly once released.
+    // 2. Restore-first: held snapshot copy holds effects slot.
     let snap_entered = Arc::new(Notify::new());
     let snap_release = Arc::new(Notify::new());
     h.fixture(|f| f.snapshot_hold = Some((snap_entered.clone(), snap_release.clone())));
@@ -572,102 +682,7 @@ async fn b2_snapshot_barrier_races_busy_unpublish_pending_removal_and_old_origin
     snap_release.notify_one();
     assert_eq!(terminal(&a, &restoring).await["state"], "succeeded");
 
-    // 3. Pending DNS removal across restart still fences snapshots until settled.
-    assert_eq!(
-        terminal_static_start(&a, &call(&a, "vm_start", args(2516)).await).await["state"],
-        "succeeded"
-    );
-    assert_eq!(
-        terminal(&a, &call(&a, "publish_site", args(2517)).await).await["state"],
-        "succeeded"
-    );
-    fake.credential.store(false, SeqCst);
-    let unpub_fail = call(&a, "unpublish_site", args(2518)).await;
-    assert_eq!(terminal(&a, &unpub_fail).await["state"], "failed");
-    assert_eq!(phase(&a, &vm).await["phase"], "cleanup_pending");
-    assert_eq!(
-        terminal(&a, &call(&a, "vm_stop", args(2519)).await).await["state"],
-        "succeeded"
-    );
-    drop(a);
-    assert_eq!(
-        h.shutdown().await.unwrap_err().to_string(),
-        "server-drain-unconfirmed"
-    );
-    let mut h = h.reopen(|_| {}).await;
-    enroll(
-        &h,
-        &fake,
-        true,
-        Profile::synthetic(h.supervisor().host_id, "tunnel-site"),
-    );
-    let a = h.client(0).await;
-    assert_eq!(
-        call(&a, "vm_snapshot_create", args(2520)).await["reason"],
-        "snapshot_publish_not_quiesced"
-    );
-    assert_eq!(
-        call(
-            &a,
-            "vm_snapshot_restore",
-            json!({"vm_id":vm,"snapshot_id":p1,"request_id":key(2521)})
-        )
-        .await["reason"],
-        "snapshot_publish_not_quiesced"
-    );
-    fake.credential.store(true, SeqCst);
-    settle(&h, &a, &vm).await;
-    let old_gen: Id = h
-        .supervisor()
-        .controller
-        .store_for_test()
-        .transact(|db| {
-            Ok(db.query_row(
-                "SELECT id FROM vm_generations WHERE static_id=?1 AND active=1",
-                [vm_id],
-                |row| row.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(
-        terminal(
-            &a,
-            &call(
-                &a,
-                "vm_snapshot_restore",
-                json!({"vm_id":vm,"snapshot_id":p1,"request_id":key(2522)}),
-            )
-            .await,
-        )
-        .await["state"],
-        "succeeded"
-    );
-    assert_eq!(
-        terminal_static_start(&a, &call(&a, "vm_start", args(2523)).await).await["state"],
-        "succeeded"
-    );
-
-    // 4. Publish intent carrying the displaced old generation is rejected.
-    let mut stale_origin = h.fixture(|f| f.publish_origin(vm_id)).unwrap();
-    assert_ne!(stale_origin.generation, old_gen);
-    stale_origin.generation = old_gen;
-    let profile = Profile::synthetic(h.supervisor().host_id, "tunnel-site");
-    let stale_intent = profile.intent(vm_id, &stale_origin).unwrap();
-    let stale_name = crate::vm::static_web::StaticName::parse("tunnel-site").unwrap();
-    assert!(matches!(
-        h.supervisor()
-            .controller
-            .admit_publication(
-                "alpha",
-                RequestId::parse(&key(2524)).unwrap(),
-                vm_id,
-                Some((&stale_intent, &stale_name)),
-            )
-            .unwrap(),
-        Err(Refusal::NotReady)
-    ));
-    drop(a);
-    h.shutdown().await.unwrap();
+    assert_pending_dns_removal_fences_snapshots_across_restart(h, a, &vm, vm_id, &p1, &fake).await;
 }
 
 #[tokio::test]

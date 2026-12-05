@@ -134,6 +134,185 @@ async fn guest_peer(stream: DuplexStream) {
     }
 }
 
+struct ComposedWorkerInput {
+    worker_gate: std::sync::mpsc::Receiver<()>,
+    scope: native::Scope,
+    slots: PairSlots,
+    pins: [ArtifactEvidence; 2],
+    launch: FixtureLaunch,
+    worker_finished: Arc<AtomicBool>,
+}
+
+fn run_composed_fixture_worker(
+    supervisor: &Supervisor,
+    runtime: &tokio::runtime::Runtime,
+    owner: &crate::mcp::vm::native_run::Run,
+    start: &crate::mcp::vm::native_run::Start,
+    input: ComposedWorkerInput,
+) -> anyhow::Result<()> {
+    let ComposedWorkerInput {
+        worker_gate,
+        scope,
+        slots,
+        pins,
+        mut launch,
+        worker_finished,
+    } = input;
+    // The worker owns its slot but waits until the replay is checked,
+    // so the test's store reads cannot race the live monitor.
+    if worker_gate.recv().is_err() {
+        return Ok(());
+    }
+    let target = owner.target();
+    supervisor.controller.native_store().transact(|db| {
+        native::recovery::record_job(db, scope, target.epoch, fixture_origin(scope))
+    })?;
+    launch.proof = Some(Observed {
+        target,
+        scope,
+        slots,
+        pins,
+        clean: false,
+    });
+    let revoked = AtomicBool::new(false);
+    let authorize = FixtureAuthorizer {
+        controller: &supervisor.controller,
+        revoked: &revoked,
+    };
+    runtime.block_on(owner.live(
+        supervisor,
+        &start.worker,
+        &mut launch,
+        &authorize,
+        || false,
+        async |proof: Observed| {
+            owner
+                .settle_with(
+                    supervisor,
+                    || Ok(()),
+                    |(), receipt| {
+                        supervisor
+                            .controller
+                            .native_store()
+                            .try_native_transaction(|db| {
+                                native::release::commit(db, &proof, receipt, || {
+                                    supervisor.controller.native_clock()
+                                })
+                                .map(|_| ())
+                            })
+                    },
+                )
+                .await
+        },
+    ))?;
+    worker_finished.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+async fn assert_composed_running_witness(client: &Client, vm: Id, generation: Id, epoch: Id) {
+    let args = json!({"vm_id":hex::encode(vm)});
+    let status = call(client, "vm_get", args).await;
+    assert_eq!(status["state"], "running", "{status}");
+    assert_eq!(status["ready"], true, "{status}");
+    let witness = &status["native_boot_witness"];
+    assert_eq!(witness["source"], "guest_ready_handshake");
+    assert_eq!(witness["vm_id"], hex::encode(vm));
+    assert_eq!(witness["generation"], hex::encode(generation));
+    assert_eq!(witness["operation_id"], hex::encode(epoch));
+    let witness_id = parse_id(witness["witness_id"].as_str().unwrap()).unwrap();
+    assert_ne!(witness_id, epoch);
+    assert_ne!(witness_id, [0; 16]);
+    let start = call(
+        client,
+        "vm_operation",
+        json!({"operation_id":hex::encode(epoch)}),
+    )
+    .await;
+    assert_eq!(start["state"], "succeeded", "{start}");
+}
+
+async fn assert_composed_loss_withdrawal_and_fence(
+    h: &Harness,
+    supervisor: &Arc<Supervisor>,
+    client: &Client,
+    ids: (Id, Id, Id),
+    flags: (&AtomicBool, &AtomicBool, &TeardownBarrier),
+    guest: tokio::task::JoinHandle<()>,
+) {
+    let (vm, generation, epoch) = ids;
+    let (alive, finished, teardown) = flags;
+    let args = json!({"vm_id":hex::encode(vm)});
+    alive.store(false, Ordering::SeqCst);
+    guest.abort();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(20), teardown.wait_entered())
+            .await
+            .is_ok(),
+        "teardown never started after the child was lost"
+    );
+    let lost = call(client, "vm_get", args.clone()).await;
+    assert_eq!(lost["ready"], false, "{lost}");
+    assert!(lost.get("native_boot_witness").is_none());
+    assert!(!finished.load(Ordering::SeqCst));
+    assert_eq!(unresolved_epoch(h, vm), Some((generation, epoch)));
+    supervisor.fence();
+    teardown.release();
+
+    eventually("the worker to finish", || finished.load(Ordering::SeqCst)).await;
+    eventually("the run slot to be released", || {
+        supervisor
+            .native_runs
+            .with_entry(vm, |owner| owner.is_none())
+            .unwrap_or(false)
+    })
+    .await;
+    assert_eq!(unresolved_epoch(h, vm), None);
+    assert!(
+        supervisor.forced_release(),
+        "the TEST release overlapped drain"
+    );
+    assert_eq!(
+        supervisor
+            .controller
+            .active_release_epoch(vm, false)
+            .unwrap(),
+        Some((generation, epoch))
+    );
+    assert_eq!(
+        vm_state(h, vm),
+        3,
+        "an unreceipted release hands the VM to recovery"
+    );
+    assert_eq!(
+        call(client, "vm_get", args).await,
+        json!({"ok":false,"reason":"shutdown"})
+    );
+}
+
+fn assert_composed_replay_matches(
+    h: &Harness,
+    supervisor: &Arc<Supervisor>,
+    vm: Id,
+    started: &Value,
+) {
+    let operations = operation_count(h);
+    let replay = supervisor
+        .gate
+        .lock()
+        .unwrap()
+        .start_native_run(
+            supervisor,
+            &Installation::fixture(),
+            &start_request(vm, 508),
+            HOST,
+            RESOURCES,
+            |_, _, _, _| panic!("a replay reached a worker"),
+        )
+        .unwrap();
+    assert_eq!(&replay, started);
+    assert_eq!(operation_count(h), operations);
+}
+
 #[tokio::test]
 async fn composed_start_replays_publishes_after_ping_and_withdraws_on_loss() {
     let mut h = windows_harness().await;
@@ -176,85 +355,31 @@ async fn composed_start_replays_publishes_after_ping_and_withdraws_on_loss() {
         .start_native_run(
             &supervisor,
             &Installation::fixture(),
-            start_request(vm, 508),
+            &start_request(vm, 508),
             HOST,
             RESOURCES,
             move |supervisor, runtime, owner, start| {
-                // The worker owns its slot but waits until the replay is checked,
-                // so the test's store reads cannot race the live monitor.
-                if worker_gate.recv().is_err() {
-                    return Ok(());
-                }
-                let target = owner.target();
-                // The fixture child crosses the checked creation edge once.
-                supervisor.controller.native_store().transact(|db| {
-                    native::recovery::record_job(db, scope, target.epoch, fixture_origin(scope))
-                })?;
-                let mut launch = launch;
-                launch.proof = Some(Observed {
-                    target,
-                    scope,
-                    slots,
-                    pins,
-                    clean: false,
-                });
-                let revoked = AtomicBool::new(false);
-                let authorize = FixtureAuthorizer {
-                    controller: &supervisor.controller,
-                    revoked: &revoked,
-                };
-                runtime.block_on(owner.live(
+                run_composed_fixture_worker(
                     supervisor,
-                    &start.worker,
-                    &mut launch,
-                    &authorize,
-                    || false,
-                    async |proof: Observed| {
-                        owner
-                            .settle_with(
-                                supervisor,
-                                || Ok(()),
-                                |(), receipt| {
-                                    supervisor.controller.native_store().try_native_transaction(
-                                        |db| {
-                                            native::release::commit(db, &proof, receipt, || {
-                                                supervisor.controller.native_clock()
-                                            })
-                                            .map(|_| ())
-                                        },
-                                    )
-                                },
-                            )
-                            .await
+                    runtime,
+                    owner,
+                    &start,
+                    ComposedWorkerInput {
+                        worker_gate,
+                        scope,
+                        slots,
+                        pins,
+                        launch,
+                        worker_finished,
                     },
-                ))?;
-                worker_finished.store(true, Ordering::SeqCst);
-                Ok(())
+                )
             },
         )
         .unwrap();
     let epoch = parse_id(started["operation_id"].as_str().unwrap()).unwrap();
-    let operations = operation_count(&h);
-    // One replay of the exact request while its worker owns the slot.
-    let replay = supervisor
-        .gate
-        .lock()
-        .unwrap()
-        .start_native_run(
-            &supervisor,
-            &Installation::fixture(),
-            start_request(vm, 508),
-            HOST,
-            RESOURCES,
-            |_, _, _, _| panic!("a replay reached a worker"),
-        )
-        .unwrap();
-    assert_eq!(replay, started);
-    assert_eq!(operation_count(&h), operations);
+    assert_composed_replay_matches(&h, &supervisor, vm, &started);
     cleanup.release_worker();
 
-    // Ready after the validated handshake and one ping. The wait reads only
-    // atomics while boot, commit and the ping sample the store.
     eventually("a successful ping", || {
         if ping_count.load(Ordering::SeqCst) >= 1 {
             return true;
@@ -269,72 +394,18 @@ async fn composed_start_replays_publishes_after_ping_and_withdraws_on_loss() {
     .await;
     assert!(booted.load(Ordering::SeqCst));
     assert!(!teardown.has_entered());
-    // The guest now stays silent, so authenticated reads cannot race a ping.
-    let args = json!({"vm_id":hex::encode(vm)});
-    let status = call(&client, "vm_get", args.clone()).await;
-    assert_eq!(status["state"], "running", "{status}");
-    assert_eq!(status["ready"], true, "{status}");
-    let witness = &status["native_boot_witness"];
-    assert_eq!(witness["source"], "guest_ready_handshake");
-    assert_eq!(witness["vm_id"], hex::encode(vm));
-    assert_eq!(witness["generation"], hex::encode(scope.generation));
-    assert_eq!(witness["operation_id"], hex::encode(epoch));
-    let witness_id = parse_id(witness["witness_id"].as_str().unwrap()).unwrap();
-    assert_ne!(witness_id, epoch);
-    assert_ne!(witness_id, [0; 16]);
-    let start = call(
-        &client,
-        "vm_operation",
-        json!({"operation_id":hex::encode(epoch)}),
-    )
-    .await;
-    assert_eq!(start["state"], "succeeded", "{start}");
+    assert_composed_running_witness(&client, vm, scope.generation, epoch).await;
 
     // The child is lost while teardown is blocked: the read stays unready.
-    alive.store(false, Ordering::SeqCst);
-    guest.abort();
-    let entered = tokio::time::timeout(Duration::from_secs(20), teardown.wait_entered()).await;
-    assert!(
-        entered.is_ok(),
-        "teardown never started after the child was lost"
-    );
-    let lost = call(&client, "vm_get", args.clone()).await;
-    assert_eq!(lost["ready"], false, "{lost}");
-    assert!(lost.get("native_boot_witness").is_none());
-    assert!(!finished.load(Ordering::SeqCst));
-    assert_eq!(unresolved_epoch(&h, vm), Some((scope.generation, epoch)));
-    supervisor.fence();
-    teardown.release();
-
-    // The real release commits on the owner's proof, and the slot is freed.
-    eventually("the worker to finish", || finished.load(Ordering::SeqCst)).await;
-    eventually("the run slot to be released", || {
-        supervisor
-            .native_runs
-            .with_entry(vm, |owner| owner.is_none())
-            .unwrap_or(false)
-    })
+    assert_composed_loss_withdrawal_and_fence(
+        &h,
+        &supervisor,
+        &client,
+        (vm, scope.generation, epoch),
+        (&alive, &finished, &teardown),
+        guest,
+    )
     .await;
-    assert_eq!(unresolved_epoch(&h, vm), None);
-    assert!(
-        supervisor.forced_release(),
-        "the TEST release overlapped drain"
-    );
-    assert_eq!(
-        supervisor
-            .controller
-            .active_release_epoch(vm, false)
-            .unwrap(),
-        Some((scope.generation, epoch))
-    );
-    assert_eq!(
-        vm_state(&h, vm),
-        3,
-        "an unreceipted release hands the VM to recovery"
-    );
-    // The drain fence closes MCP admission before the release settles.
-    let released = call(&client, "vm_get", args).await;
-    assert_eq!(released, json!({"ok":false,"reason":"shutdown"}));
     drop(cleanup);
     assert_admission_closed(&h);
     drop((supervisor, client));
@@ -355,7 +426,7 @@ async fn composed_start_restarted_before_creation_reaches_the_real_recovery_comm
         .start_native_run(
             &supervisor,
             &Installation::fixture(),
-            start_request(vm, 509),
+            &start_request(vm, 509),
             HOST,
             RESOURCES,
             move |_, _, _, _| {

@@ -1,8 +1,14 @@
 //! Static Compose selection is separate from TEST recipe and launch authority.
 
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+use super::compose;
 #[cfg(all(windows, target_arch = "x86_64"))]
 use super::selected_test::SelectedTest;
-use super::*;
+#[cfg(all(windows, target_arch = "x86_64"))]
+use super::{Arc, TestVms, compose_backup, native_reason};
+#[cfg(test)]
+use super::{AtomicBool, Ordering};
+use super::{NativeRefusal, Supervisor, Value, json};
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 use crate::vm::public_egress::{
     BoundEgress, EgressMode, EgressRefusal, EgressSelection, RecipeNetwork,

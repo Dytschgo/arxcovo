@@ -1712,14 +1712,49 @@ mod compose_session {
         assert_eq!(body, "wal-only-row");
     }
 
+    fn wait_for_backup_settled(svc: &ComposeService, op: &str) {
+        use arx_guest::compose::{OperationKind, OperationStage, OperationState};
+
+        loop {
+            match svc.handle(ComposeRequest::ComposeOperation {
+                id: 8,
+                operation_id: op.to_owned(),
+            }) {
+                ComposeResponse::ComposeOperationState { operation, .. }
+                    if operation.state == OperationState::Succeeded =>
+                {
+                    assert_eq!(operation.kind, OperationKind::Backup);
+                    assert_eq!(operation.stage, OperationStage::Settled);
+                    break;
+                }
+                ComposeResponse::ComposeOperationState { operation, .. }
+                    if operation.state == OperationState::Failed =>
+                {
+                    panic!("backup failed: {:?}", operation.failure);
+                }
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
+    fn backup_begin_request(id: u32, operation_id: &str, volume: &str) -> ComposeRequest {
+        ComposeRequest::ComposeBackupBegin {
+            id,
+            operation_id: operation_id.to_owned(),
+            generation: 77,
+            project_id: "calm-life".into(),
+            volume: volume.to_owned(),
+            database: "calm-life.sqlite3".into(),
+            max_bytes: arx_guest::compose_backup::MAX_BACKUP_BYTES,
+            deadline_s: 30,
+        }
+    }
+
     #[test]
     fn compose_service_executes_sqlite_wal_backup_chunks_release_and_guards() {
         use std::collections::HashMap;
         use std::fs;
         use std::sync::{Arc, Mutex};
-
-        use arx_guest::compose::{OperationKind, OperationStage, OperationState};
-        use arx_guest::compose_backup::MAX_BACKUP_BYTES;
 
         let base =
             std::env::temp_dir().join(format!("arx-guest-svc-backup-{}", std::process::id()));
@@ -1758,16 +1793,11 @@ mod compose_session {
 
         // Unknown volume slot is rejected.
         assert_eq!(
-            svc.handle(ComposeRequest::ComposeBackupBegin {
-                id: 6,
-                operation_id: "03030303030303030303030303030303".into(),
-                generation: 77,
-                project_id: "calm-life".into(),
-                volume: "other".into(),
-                database: "calm-life.sqlite3".into(),
-                max_bytes: MAX_BACKUP_BYTES,
-                deadline_s: 30,
-            }),
+            svc.handle(backup_begin_request(
+                6,
+                "03030303030303030303030303030303",
+                "other",
+            )),
             ComposeResponse::ComposeRejected {
                 id: 6,
                 code: RejectCode::UnknownVolume,
@@ -1778,51 +1808,18 @@ mod compose_session {
         // Start a valid online WAL backup.
         let op1 = "04040404040404040404040404040404".to_owned();
         assert!(matches!(
-            svc.handle(ComposeRequest::ComposeBackupBegin {
-                id: 7,
-                operation_id: op1.clone(),
-                generation: 77,
-                project_id: "calm-life".into(),
-                volume: "data".into(),
-                database: "calm-life.sqlite3".into(),
-                max_bytes: MAX_BACKUP_BYTES,
-                deadline_s: 30,
-            }),
+            svc.handle(backup_begin_request(7, &op1, "data")),
             ComposeResponse::ComposeOperationState { .. }
         ));
-        loop {
-            match svc.handle(ComposeRequest::ComposeOperation {
-                id: 8,
-                operation_id: op1.clone(),
-            }) {
-                ComposeResponse::ComposeOperationState { operation, .. }
-                    if operation.state == OperationState::Succeeded =>
-                {
-                    assert_eq!(operation.kind, OperationKind::Backup);
-                    assert_eq!(operation.stage, OperationStage::Settled);
-                    break;
-                }
-                ComposeResponse::ComposeOperationState { operation, .. }
-                    if operation.state == OperationState::Failed =>
-                {
-                    panic!("backup failed: {:?}", operation.failure);
-                }
-                _ => std::thread::sleep(Duration::from_millis(5)),
-            }
-        }
+        wait_for_backup_settled(&svc, &op1);
 
         // Second backup while first staging is still held is refused with BackupStagingOccupied.
         assert_eq!(
-            svc.handle(ComposeRequest::ComposeBackupBegin {
-                id: 9,
-                operation_id: "05050505050505050505050505050505".into(),
-                generation: 77,
-                project_id: "calm-life".into(),
-                volume: "data".into(),
-                database: "calm-life.sqlite3".into(),
-                max_bytes: MAX_BACKUP_BYTES,
-                deadline_s: 30,
-            }),
+            svc.handle(backup_begin_request(
+                9,
+                "05050505050505050505050505050505",
+                "data",
+            )),
             ComposeResponse::ComposeBackupOccupied {
                 id: 9,
                 operation_id: op1.clone(),

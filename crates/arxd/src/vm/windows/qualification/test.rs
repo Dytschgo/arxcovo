@@ -915,33 +915,135 @@ mod tests {
         assert_eq!(scope.validate_foreground(&store_a), Err(CUSTODY_DRIFT));
     }
 
+    struct SwitchNames {
+        guid: std::cell::Cell<Option<&'static str>>,
+        root: std::cell::Cell<Option<FileIdentity>>,
+    }
+
+    impl capacity::VolumeNames for SwitchNames {
+        fn drive_guid(&self, drive: &str) -> Option<String> {
+            match self.guid.get() {
+                Some("") => None,
+                Some(other) => Some(other.to_owned()),
+                None => capacity::MountManager.drive_guid(drive),
+            }
+        }
+        fn final_guid_path(&self, file: &File) -> Option<String> {
+            capacity::MountManager.final_guid_path(file)
+        }
+        fn root_identity(&self, guid: &str) -> Result<FileIdentity, FileIdentityError> {
+            match self.root.get() {
+                Some(id) => Ok(id),
+                None => capacity::MountManager.root_identity(guid),
+            }
+        }
+    }
+
+    fn assert_foreground_volume_refresh_cases(scope: &Scope, store_a: &crate::store::vm::VmStore) {
+        const CUSTODY: NativeRefusal = NativeRefusal::PathCustodyUnverified;
+        const OTHER_VOLUME: &str = r"\\?\Volume{11111111-2222-3333-4444-555555555555}\";
+        let same_root = scope.recipe.volume.identity;
+        let mut other_root = same_root;
+        other_root.volume ^= 0x55;
+        let names = SwitchNames {
+            guid: std::cell::Cell::new(None),
+            root: std::cell::Cell::new(None),
+        };
+        assert_eq!(scope.validate_foreground_with(&names, store_a), Ok(()));
+
+        // Alternate GUID alias resolving to the same safe root passes consecutive refreshes.
+        let (alias_epoch, sample) = open_test_epoch();
+        names.guid.set(Some(OTHER_VOLUME));
+        names.root.set(Some(same_root));
+        for _ in 0..2 {
+            assert_eq!(
+                alias_epoch.refresh(
+                    || {
+                        scope.validate_foreground_with(&names, store_a)?;
+                        Ok(sample)
+                    },
+                    || sample.captured,
+                ),
+                Ok(sample.captured)
+            );
+            assert!(!alias_epoch.effects_revoked());
+        }
+        names.guid.set(None);
+        names.root.set(None);
+        assert!(
+            alias_epoch
+                .refresh(
+                    || {
+                        scope.validate_foreground_with(&names, store_a)?;
+                        Ok(sample)
+                    },
+                    || sample.captured,
+                )
+                .is_ok()
+        );
+
+        // Mount-manager failure is Indeterminate and keeps the epoch usable once resolved.
+        let (io_epoch, sample) = open_test_epoch();
+        names.guid.set(Some(""));
+        names.root.set(None);
+        assert_eq!(
+            io_epoch.refresh(
+                || {
+                    scope.validate_foreground_with(&names, store_a)?;
+                    Ok(sample)
+                },
+                || sample.captured,
+            ),
+            Err(Invalidation::Indeterminate(CUSTODY))
+        );
+        assert!(!io_epoch.effects_revoked());
+        names.guid.set(None);
+        assert!(
+            io_epoch
+                .refresh(
+                    || {
+                        scope.validate_foreground_with(&names, store_a)?;
+                        Ok(sample)
+                    },
+                    || sample.captured,
+                )
+                .is_ok()
+        );
+
+        // Observed-then-reverted volume rebind to a different volume latches Confirmed.
+        let (drift_epoch, sample) = open_test_epoch();
+        names.guid.set(Some(OTHER_VOLUME));
+        names.root.set(Some(other_root));
+        assert_eq!(
+            drift_epoch.refresh(
+                || {
+                    scope.validate_foreground_with(&names, store_a)?;
+                    Ok(sample)
+                },
+                || sample.captured,
+            ),
+            Err(Invalidation::Confirmed(CUSTODY))
+        );
+        assert!(drift_epoch.effects_revoked());
+        names.guid.set(None);
+        names.root.set(None);
+        assert_eq!(scope.validate_foreground_with(&names, store_a), Ok(()));
+        assert_eq!(
+            drift_epoch.refresh(
+                || {
+                    scope.validate_foreground_with(&names, store_a)?;
+                    Ok(sample)
+                },
+                || sample.captured,
+            ),
+            Err(Invalidation::Confirmed(NativeRefusal::QualificationMissing))
+        );
+        assert!(drift_epoch.effects_revoked());
+    }
+
     #[test]
     fn read_guarded_host_and_validate_foreground_classify_binding_and_volume_drift() {
-        const CUSTODY: NativeRefusal = NativeRefusal::PathCustodyUnverified;
         const DIST: NativeRefusal = NativeRefusal::DistributionUnverified;
-        const OTHER_VOLUME: &str = r"\\?\Volume{11111111-2222-3333-4444-555555555555}\";
-        struct SwitchNames {
-            guid: std::cell::Cell<Option<&'static str>>,
-            root: std::cell::Cell<Option<FileIdentity>>,
-        }
-        impl capacity::VolumeNames for SwitchNames {
-            fn drive_guid(&self, drive: &str) -> Option<String> {
-                match self.guid.get() {
-                    Some("") => None,
-                    Some(other) => Some(other.to_owned()),
-                    None => capacity::MountManager.drive_guid(drive),
-                }
-            }
-            fn final_guid_path(&self, file: &File) -> Option<String> {
-                capacity::MountManager.final_guid_path(file)
-            }
-            fn root_identity(&self, guid: &str) -> Result<FileIdentity, FileIdentityError> {
-                match self.root.get() {
-                    Some(id) => Ok(id),
-                    None => capacity::MountManager.root_identity(guid),
-                }
-            }
-        }
 
         let temp = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
         let path_a = private_dir(temp.path(), "store-a");
@@ -958,8 +1060,6 @@ mod tests {
         let db_a = PathPin::open(&path_a.join("activity.sqlite3").unwrap(), false, true).unwrap();
         let lock_a = PathPin::open(&path_a.join("activity.lock").unwrap(), false, true).unwrap();
 
-        // read_guarded_host: binding mismatch on database -> Confirmed;
-        // unmounted-drive I/O failure -> Indeterminate.
         let mut mismatched_db =
             PathPin::open(&path_a.join("activity.sqlite3").unwrap(), false, true).unwrap();
         mismatched_db.ancestors[0] = open_directory(path_a.as_str()).unwrap();
@@ -991,107 +1091,7 @@ mod tests {
             host: expected_host,
             key: [0x55; 32],
         };
-        let same_root = scope.recipe.volume.identity;
-        let mut other_root = same_root;
-        other_root.volume ^= 0x55;
-        let names = SwitchNames {
-            guid: std::cell::Cell::new(None),
-            root: std::cell::Cell::new(None),
-        };
-        assert_eq!(scope.validate_foreground_with(&names, &store_a), Ok(()));
-
-        // Scope::validate_foreground_with: a different GUID alias resolving to
-        // the same safe root identity passes consecutive refreshes on the same
-        // epoch while the alternate alias persists.
-        let (alias_epoch, sample) = open_test_epoch();
-        names.guid.set(Some(OTHER_VOLUME));
-        names.root.set(Some(same_root));
-        for _ in 0..2 {
-            assert_eq!(
-                alias_epoch.refresh(
-                    || {
-                        scope.validate_foreground_with(&names, &store_a)?;
-                        Ok(sample)
-                    },
-                    || sample.captured,
-                ),
-                Ok(sample.captured)
-            );
-            assert!(!alias_epoch.effects_revoked());
-        }
-        names.guid.set(None);
-        names.root.set(None);
-        assert!(
-            alias_epoch
-                .refresh(
-                    || {
-                        scope.validate_foreground_with(&names, &store_a)?;
-                        Ok(sample)
-                    },
-                    || sample.captured,
-                )
-                .is_ok()
-        );
-
-        // Scope::validate_foreground_with: mount-manager failure is Indeterminate
-        // and keeps the epoch usable once resolved.
-        let (io_epoch, sample) = open_test_epoch();
-        names.guid.set(Some(""));
-        names.root.set(None);
-        assert_eq!(
-            io_epoch.refresh(
-                || {
-                    scope.validate_foreground_with(&names, &store_a)?;
-                    Ok(sample)
-                },
-                || sample.captured,
-            ),
-            Err(Invalidation::Indeterminate(CUSTODY))
-        );
-        assert!(!io_epoch.effects_revoked());
-        names.guid.set(None);
-        assert!(
-            io_epoch
-                .refresh(
-                    || {
-                        scope.validate_foreground_with(&names, &store_a)?;
-                        Ok(sample)
-                    },
-                    || sample.captured,
-                )
-                .is_ok()
-        );
-
-        // Observed-then-reverted volume rebind to a genuinely different volume
-        // in validate_foreground latches Confirmed and leaves the epoch unusable.
-        let (drift_epoch, sample) = open_test_epoch();
-        names.guid.set(Some(OTHER_VOLUME));
-        names.root.set(Some(other_root));
-        assert_eq!(
-            drift_epoch.refresh(
-                || {
-                    scope.validate_foreground_with(&names, &store_a)?;
-                    Ok(sample)
-                },
-                || sample.captured,
-            ),
-            Err(Invalidation::Confirmed(CUSTODY))
-        );
-        assert!(drift_epoch.effects_revoked());
-        names.guid.set(None);
-        names.root.set(None);
-        assert_eq!(scope.validate_foreground_with(&names, &store_a), Ok(()));
-        assert_eq!(
-            drift_epoch.refresh(
-                || {
-                    scope.validate_foreground_with(&names, &store_a)?;
-                    Ok(sample)
-                },
-                || sample.captured,
-            ),
-            Err(Invalidation::Confirmed(NativeRefusal::QualificationMissing))
-        );
-        assert!(drift_epoch.effects_revoked());
+        assert_foreground_volume_refresh_cases(&scope, &store_a);
         assert_admission_closed();
     }
 }

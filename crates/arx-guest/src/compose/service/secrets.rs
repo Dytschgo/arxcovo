@@ -198,7 +198,7 @@ impl ComposeService {
         let committed_rev = record
             .and_then(|r| r.committed.as_ref())
             .filter(|c| c.digest == req.digest)
-            .map(|c| c.revision);
+            .map(|c| c.number);
         let is_live_committed = record.is_some_and(|r| {
             r.desired == Desired::Started
                 && r.committed.as_ref().is_some_and(|c| c.digest == req.digest)
@@ -404,7 +404,7 @@ impl ComposeService {
             .expect("live committed project");
         let committed = record.committed.as_ref().expect("live committed revision");
         let project_slot = record.slot;
-        let revision = committed.revision;
+        let revision = committed.number;
         let base_bindings = committed.secret_bindings.clone();
         let affected_services = target_project.services_using(&req.slot);
         let op_record = OperationRecord {

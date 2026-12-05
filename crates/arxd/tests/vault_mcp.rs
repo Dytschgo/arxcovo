@@ -122,6 +122,174 @@ async fn vault_mcp_auth_scope_validation_replay_and_declarations() {
     );
 }
 
+async fn assert_vault_invalid_args_and_audit(
+    first: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    second: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    sentinel: &str,
+    version_id: &serde_json::Value,
+    owned_sha256: &serde_json::Value,
+    now: u128,
+) {
+    let key = |n: u64| format!("{now:016x}{n:016x}");
+    for (tool, bad) in [
+        ("vault_list", json!({"cursor":null})),
+        ("vault_list", json!({"limit":21})),
+        ("vault_list", json!({"limit":1.5})),
+        (
+            "vault_get",
+            json!({"version_id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}),
+        ),
+        (
+            "vault_get",
+            json!({"version_id":version_id, "include_content":1}),
+        ),
+        (
+            "vault_add_version",
+            json!({"os":"ubuntu","name":"../escape","script":"exit 0","request_id":key(5)}),
+        ),
+        (
+            "vault_add_version",
+            json!({"os":"ubuntu","name":"build","script":"\u{0}","request_id":key(5)}),
+        ),
+        (
+            "vault_add_version",
+            json!({"os":"ubuntu","name":"build","script":"à".repeat(2049),"request_id":key(5)}),
+        ),
+        (
+            "vault_add_version",
+            json!({"os":"macos","name":"build","script":"exit 0","request_id":key(5)}),
+        ),
+        ("template_tools", json!({"extra":true})),
+    ] {
+        assert_eq!(
+            call(first, tool, bad).await,
+            json!({"ok":false,"reason":"invalid"})
+        );
+    }
+    let audit = call(first, "list_activity", json!({"source":"vault"})).await;
+    assert!(!audit.to_string().contains(sentinel));
+    let entries = audit["activities"].as_array().unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry["outcome"] == "succeeded")
+            .count(),
+        2
+    );
+    assert!(entries.iter().any(|entry| &entry["sha256"] == owned_sha256));
+    let foreign = call(second, "list_activity", json!({"source":"vault"})).await;
+    assert_eq!(foreign["activities"].as_array().unwrap().len(), 1);
+    assert_eq!(foreign["activities"][0]["reason"], "not_found");
+    assert!(foreign["activities"][0].get("version_id").is_none());
+
+    let escaped = call(
+        first,
+        "vault_add_version",
+        json!({
+            "os": "ubuntu",
+            "name": "escaped",
+            "script": "\u{1}".repeat(arx_guest::MAX_SCRIPT),
+            "request_id": key(6),
+        }),
+    )
+    .await;
+    assert_eq!(escaped["ok"], true);
+}
+
+async fn assert_vault_crud_and_cursors(
+    first: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    second: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    sentinel: &str,
+    now: u128,
+) -> (serde_json::Value, serde_json::Value) {
+    let key = |n: u64| format!("{now:016x}{n:016x}");
+    let args = json!({"os":"ubuntu","name":"build","script":sentinel,"request_id":key(1)});
+    let version = call(first, "vault_add_version", args.clone()).await;
+    assert_eq!(version["ok"], true);
+    assert!(!version.to_string().contains(sentinel));
+    assert_eq!(call(first, "vault_add_version", args).await, version);
+    let owned = call(
+        first,
+        "vault_get",
+        json!({"version_id":version["version_id"], "include_content":true}),
+    )
+    .await;
+    assert_eq!(owned["content"], sentinel);
+    assert_eq!(owned["author"], "first");
+    assert_eq!(
+        call(
+            second,
+            "vault_get",
+            json!({"version_id":version["version_id"], "include_content":true})
+        )
+        .await["reason"],
+        "not_found"
+    );
+    assert_eq!(
+        call(
+            second,
+            "vault_activate",
+            json!({"version_id":version["version_id"], "request_id":key(1)})
+        )
+        .await["reason"],
+        "not_found"
+    );
+    assert_eq!(
+        call(
+            first,
+            "vault_test_version",
+            json!({"version_id":version["version_id"], "request_id":key(2)})
+        )
+        .await["reason"],
+        "tester_unavailable"
+    );
+    assert_eq!(
+        call(
+            first,
+            "vault_activate",
+            json!({"version_id":version["version_id"], "request_id":key(3)})
+        )
+        .await["reason"],
+        "pass_required"
+    );
+    let windows = call(
+        first,
+        "vault_add_version",
+        json!({"os":"windows","name":"build","script":"exit 0","request_id":key(4)}),
+    )
+    .await;
+    assert_eq!(windows["ok"], true);
+    let scripts = call(first, "vault_list", json!({"limit":1})).await;
+    let cursor = &scripts["next_cursor"];
+    assert!(cursor.is_string());
+    let after = call(first, "vault_list", json!({"limit":1,"cursor":cursor})).await;
+    assert_eq!(after["entries"][0]["os"], "ubuntu");
+    assert_eq!(after["entries"][0]["script_id"], owned["script_id"]);
+    assert_eq!(
+        call(second, "vault_list", json!({"cursor":cursor})).await["reason"],
+        "invalid_cursor"
+    );
+    assert_eq!(
+        call(
+            first,
+            "vault_history",
+            json!({"script_id":owned["script_id"], "cursor":cursor})
+        )
+        .await["reason"],
+        "invalid_cursor"
+    );
+    let history = call(
+        first,
+        "vault_history",
+        json!({"script_id":owned["script_id"]}),
+    )
+    .await;
+    assert_eq!(history["entries"][0]["version_id"], version["version_id"]);
+    assert_eq!(history["entries"][0]["state"], "draft");
+    assert!(history["entries"][0].get("content").is_none());
+    (version, owned)
+}
+
 async fn journey(sentinel: &str) {
     let dir = private::private_dir();
     #[cfg(windows)]
@@ -185,170 +353,16 @@ async fn journey(sentinel: &str) {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis();
-    let key = |n: u64| format!("{now:016x}{n:016x}");
-    let args = json!({"os":"ubuntu","name":"build","script":sentinel,"request_id":key(1)});
-    let version = call(&first, "vault_add_version", args.clone()).await;
-    assert_eq!(version["ok"], true);
-    assert!(!version.to_string().contains(sentinel));
-    assert_eq!(
-        call(&first, "vault_add_version", args.clone()).await,
-        version
-    );
-    let owned = call(
+    let (version, owned) = assert_vault_crud_and_cursors(&first, &second, sentinel, now).await;
+    assert_vault_invalid_args_and_audit(
         &first,
-        "vault_get",
-        json!({"version_id":version["version_id"],
-        "include_content":true}),
+        &second,
+        sentinel,
+        &version["version_id"],
+        &owned["sha256"],
+        now,
     )
     .await;
-    assert_eq!(owned["content"], sentinel);
-    assert_eq!(owned["author"], "first");
-    assert_eq!(
-        call(
-            &second,
-            "vault_get",
-            json!({"version_id":version["version_id"],
-        "include_content":true})
-        )
-        .await["reason"],
-        "not_found"
-    );
-    assert_eq!(
-        call(
-            &second,
-            "vault_activate",
-            json!({"version_id":version["version_id"],
-        "request_id":key(1)})
-        )
-        .await["reason"],
-        "not_found"
-    );
-    assert_eq!(
-        call(
-            &first,
-            "vault_test_version",
-            json!({"version_id":version["version_id"],
-        "request_id":key(2)})
-        )
-        .await["reason"],
-        "tester_unavailable"
-    );
-    assert_eq!(
-        call(
-            &first,
-            "vault_activate",
-            json!({"version_id":version["version_id"],
-        "request_id":key(3)})
-        )
-        .await["reason"],
-        "pass_required"
-    );
-
-    let windows = call(
-        &first,
-        "vault_add_version",
-        json!({"os":"windows","name":"build",
-        "script":"exit 0","request_id":key(4)}),
-    )
-    .await;
-    assert_eq!(windows["ok"], true);
-    let scripts = call(&first, "vault_list", json!({"limit":1})).await;
-    let cursor = &scripts["next_cursor"];
-    assert!(cursor.is_string());
-    let after = call(&first, "vault_list", json!({"limit":1,"cursor":cursor})).await;
-    assert_eq!(after["entries"][0]["os"], "ubuntu");
-    assert_eq!(after["entries"][0]["script_id"], owned["script_id"]);
-    assert_eq!(
-        call(&second, "vault_list", json!({"cursor":cursor})).await["reason"],
-        "invalid_cursor"
-    );
-    assert_eq!(
-        call(
-            &first,
-            "vault_history",
-            json!({"script_id":owned["script_id"],
-        "cursor":cursor})
-        )
-        .await["reason"],
-        "invalid_cursor"
-    );
-    let history = call(
-        &first,
-        "vault_history",
-        json!({"script_id":owned["script_id"]}),
-    )
-    .await;
-    assert_eq!(history["entries"][0]["version_id"], version["version_id"]);
-    assert_eq!(history["entries"][0]["state"], "draft");
-    assert!(history["entries"][0].get("content").is_none());
-
-    for (tool, bad) in [
-        ("vault_list", json!({"cursor":null})),
-        ("vault_list", json!({"limit":21})),
-        ("vault_list", json!({"limit":1.5})),
-        (
-            "vault_get",
-            json!({"version_id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}),
-        ),
-        (
-            "vault_get",
-            json!({"version_id":version["version_id"], "include_content":1}),
-        ),
-        (
-            "vault_add_version",
-            json!({"os":"ubuntu","name":"../escape","script":"exit 0","request_id":key(5)}),
-        ),
-        (
-            "vault_add_version",
-            json!({"os":"ubuntu","name":"build","script":"\u{0}","request_id":key(5)}),
-        ),
-        (
-            "vault_add_version",
-            json!({"os":"ubuntu","name":"build","script":"à".repeat(2049),"request_id":key(5)}),
-        ),
-        (
-            "vault_add_version",
-            json!({"os":"macos","name":"build","script":"exit 0","request_id":key(5)}),
-        ),
-        ("template_tools", json!({"extra":true})),
-    ] {
-        assert_eq!(
-            call(&first, tool, bad).await,
-            json!({"ok":false,"reason":"invalid"})
-        );
-    }
-    let audit = call(&first, "list_activity", json!({"source":"vault"})).await;
-    assert!(!audit.to_string().contains(sentinel));
-    let entries = audit["activities"].as_array().unwrap();
-    assert_eq!(
-        entries
-            .iter()
-            .filter(|entry| entry["outcome"] == "succeeded")
-            .count(),
-        2
-    );
-    assert!(
-        entries
-            .iter()
-            .any(|entry| entry["sha256"] == owned["sha256"])
-    );
-    let foreign = call(&second, "list_activity", json!({"source":"vault"})).await;
-    assert_eq!(foreign["activities"].as_array().unwrap().len(), 1);
-    assert_eq!(foreign["activities"][0]["reason"], "not_found");
-    assert!(foreign["activities"][0].get("version_id").is_none());
-
-    let escaped = call(
-        &first,
-        "vault_add_version",
-        json!({
-            "os": "ubuntu",
-            "name": "escaped",
-            "script": "\u{1}".repeat(arx_guest::MAX_SCRIPT),
-            "request_id": key(6),
-        }),
-    )
-    .await;
-    assert_eq!(escaped["ok"], true);
 
     first.cancel().await.unwrap();
     second.cancel().await.unwrap();

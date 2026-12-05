@@ -87,7 +87,7 @@ impl ComposeService {
         let Some(committed) = &record.committed else {
             return Err(Box::new(reject(id, RejectCode::NotCommitted)));
         };
-        let revision = committed.revision;
+        let revision = committed.number;
         let full_volume_name = volume_name(request.project_id, request.volume);
         let Some(vol_record) = inner.state.volumes.get(&full_volume_name) else {
             return Err(Box::new(reject(id, RejectCode::UnknownVolume)));
@@ -102,7 +102,7 @@ impl ComposeService {
     pub(super) fn backup_begin(
         &self,
         id: u32,
-        operation_id: String,
+        operation_id: &str,
         generation: u64,
         project_id: String,
         volume: String,
@@ -113,7 +113,7 @@ impl ComposeService {
         let mut inner = lock(&self.shared.inner);
         let request = BackupTargetRequest {
             id,
-            operation_id: &operation_id,
+            operation_id,
             generation,
             project_id: &project_id,
             volume: &volume,
@@ -125,7 +125,7 @@ impl ComposeService {
                 Err(response) => return *response,
             };
         let op_record = OperationRecord {
-            operation_id: operation_id.clone(),
+            operation_id: operation_id.to_owned(),
             kind: OperationKind::Backup,
             project_id: project_id.clone(),
             revision,
@@ -175,7 +175,7 @@ impl ComposeService {
             deadline: Duration::from_secs(u64::from(deadline_s)),
         };
         match persisted {
-            Ok(()) => self.spawn_worker(&mut inner, id, &operation_id, plan, queued),
+            Ok(()) => self.spawn_worker(&mut inner, id, operation_id, plan, queued),
             Err(code) => reject(id, code),
         }
     }

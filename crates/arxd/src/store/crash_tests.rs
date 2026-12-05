@@ -65,6 +65,52 @@ fn set_fixture_owner(path: &std::path::Path) {
     }
 }
 
+fn spawn_and_kill_hot_journal_child(dir: &std::path::Path) -> std::path::PathBuf {
+    let mut child = KillOnDrop(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::crash_tests::hot_journal_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("ARXCOVO_CRASH_FIXTURE", dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !dir.join("ready").exists() {
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "child exited before hot journal"
+        );
+        assert!(Instant::now() < deadline, "child readiness deadline");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.0.kill().unwrap();
+    assert!(!child.0.wait().unwrap().success());
+    let journal = dir.join("activity.sqlite3-journal");
+    let mut header = [0u8; 28];
+    std::fs::File::open(&journal)
+        .unwrap()
+        .read_exact(&mut header)
+        .unwrap();
+    assert_eq!(
+        &header[..8],
+        &[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7],
+        "genuine hot rollback journal magic"
+    );
+    assert!(
+        u32::from_be_bytes(header[8..12].try_into().unwrap()) > 0,
+        "journal has page records"
+    );
+    assert!(std::fs::metadata(&journal).unwrap().len() > 512);
+    journal
+}
+
 #[test]
 fn pinned_service_recovers_actual_hot_journal() {
     let dir = crate::service::application::tests::private_temp();
@@ -85,48 +131,7 @@ fn pinned_service_recovers_actual_hot_journal() {
     let foreign = store.start("other-agent", "run_command").unwrap();
     let lifecycle = store.start_lifecycle(Lifecycle::Start).unwrap();
     drop(store);
-    let mut child = KillOnDrop(
-        Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "store::crash_tests::hot_journal_child",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("ARXCOVO_CRASH_FIXTURE", dir.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !dir.path().join("ready").exists() {
-        assert!(
-            child.0.try_wait().unwrap().is_none(),
-            "child exited before hot journal"
-        );
-        assert!(Instant::now() < deadline, "child readiness deadline");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    child.0.kill().unwrap();
-    assert!(!child.0.wait().unwrap().success());
-    let journal = dir.path().join("activity.sqlite3-journal");
-    let mut header = [0u8; 28];
-    std::fs::File::open(&journal)
-        .unwrap()
-        .read_exact(&mut header)
-        .unwrap();
-    assert_eq!(
-        &header[..8],
-        &[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7],
-        "genuine hot rollback journal magic"
-    );
-    assert!(
-        u32::from_be_bytes(header[8..12].try_into().unwrap()) > 0,
-        "journal has page records"
-    );
-    assert!(std::fs::metadata(&journal).unwrap().len() > 512);
+    let journal = spawn_and_kill_hot_journal_child(dir.path());
     // Same no-delete-sharing pins are live across SQLite recovery, including
     // the DB and lock. Assert the native fence, rather than assuming it exists.
     let pins = crate::service::native::state_fixture_pins(dir.path()).unwrap();

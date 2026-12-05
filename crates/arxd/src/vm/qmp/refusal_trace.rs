@@ -388,7 +388,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
             serde_json::from_value(reply).map_err(|_| ChannelError::Invalid)
         })
         .await?;
-        let paused = match (status.running, status.status) {
+        let paused = match (status.running, status.state) {
             (false, RunStatus::Paused) => true,
             (true, RunStatus::Running) => false,
             _ => return Err(ChannelError::Unexpected),
@@ -501,7 +501,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
                         .await?,
                 )
                 .map_err(|_| ChannelError::Invalid)?;
-                let paused = !status.running && status.status == RunStatus::Paused;
+                let paused = !status.running && status.state == RunStatus::Paused;
                 before(cutoff.deadline())?;
                 match (
                     paused,

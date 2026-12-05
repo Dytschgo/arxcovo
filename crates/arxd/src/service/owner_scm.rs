@@ -67,6 +67,7 @@ pub enum Observation {
 }
 #[must_use]
 pub struct Deregistered(());
+#[derive(Clone, Copy)]
 pub(super) struct Win32(pub u32);
 pub(super) enum Fault {
     Win32(u32),

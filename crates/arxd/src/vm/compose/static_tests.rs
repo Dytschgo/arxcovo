@@ -53,7 +53,7 @@ async fn hello(peer: &mut DuplexStream, exact_caps: bool) {
 fn origin(generation: Id) -> Origin {
     Origin {
         generation,
-        origin_generation: [9; 16],
+        source_generation: [9; 16],
         boot: [8; 16],
         port: 8443.try_into().unwrap(),
         ca_path: "fixture-ca".into(),
@@ -213,7 +213,7 @@ async fn static_compose_start_commits_boot_and_sessions_together() -> Result<()>
     };
     let origin_generation: Id = db.transact(|tx| static_vm::origin_generation(tx, target.vm))?;
     let origin = Origin {
-        origin_generation,
+        source_generation: origin_generation,
         ..origin(generation)
     };
     let host = Host::default();
@@ -223,7 +223,7 @@ async fn static_compose_start_commits_boot_and_sessions_together() -> Result<()>
         (
             2,
             Origin {
-                origin_generation: [7; 16],
+                source_generation: [7; 16],
                 ..origin.clone()
             },
         ),
@@ -322,7 +322,7 @@ async fn static_compose_private_routes_use_the_exact_origin_and_wire_boot() -> R
             .is_err()
     );
     let readiness =
-        super::super::static_web::StaticOriginIdentity::for_generation(origin.origin_generation);
+        super::super::static_web::StaticOriginIdentity::for_generation(origin.source_generation);
     let peer_route = async {
         let Req::ComposeInstallRoutes {
             id,

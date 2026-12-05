@@ -79,7 +79,7 @@ pub(in crate::vm) enum InstallImage {
 pub(in crate::vm) struct Edition<'a> {
     pub index: u32,
     pub name: &'a str,
-    pub edition_id: &'a str,
+    pub id: &'a str,
     pub build: &'a str,
     pub language: &'a str,
     pub architecture: &'a str,
@@ -145,7 +145,7 @@ impl InstalledImage {
         Some(Self {
             version: format!("{major}.{minor}.{build}"),
             revision,
-            edition: edition.edition_id.to_owned(),
+            edition: edition.id.to_owned(),
         })
     }
 }
@@ -208,11 +208,8 @@ fn valid_edition(edition: Edition<'_>) -> bool {
     edition.index != 0
         && edition.architecture == "amd64"
         && edition.language == "en-US"
-        && edition
-            .edition_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric())
-        && [edition.name, edition.edition_id, edition.build]
+        && edition.id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && [edition.name, edition.id, edition.build]
             .into_iter()
             .all(|value| !value.is_empty() && value.len() <= 128 && value.chars().all(xml_char))
 }
@@ -242,7 +239,7 @@ fn recipe_digest(pins: &WindowsPins<'_>, xml: &str) -> [u8; 32] {
         GENERALIZED_OOBE.as_bytes(),
         xml.as_bytes(),
         pins.edition.name.as_bytes(),
-        pins.edition.edition_id.as_bytes(),
+        pins.edition.id.as_bytes(),
         pins.edition.build.as_bytes(),
         pins.edition.language.as_bytes(),
         pins.edition.architecture.as_bytes(),
@@ -1146,7 +1143,7 @@ pub(super) mod tests {
     const EDITION: Edition<'static> = Edition {
         index: 6,
         name: "Fixture Windows 11",
-        edition_id: "Fixture",
+        id: "Fixture",
         build: "10.0.26100",
         language: "en-US",
         architecture: "amd64",
@@ -1347,7 +1344,7 @@ pub(super) mod tests {
                 ..EDITION
             },
             Edition {
-                edition_id: "Fixture';exit 0",
+                id: "Fixture';exit 0",
                 ..EDITION
             },
         ] {

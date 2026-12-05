@@ -4,20 +4,30 @@ use std::sync::{Arc, Mutex};
 // Lifecycle contract double only. It never exposes an endpoint or an identity
 // and cannot stand in for service/inventory/dedicated-account acceptance.
 #[derive(Default)]
+struct StartBehavior {
+    stop_before_ready: bool,
+    delay_start: bool,
+    stuck_start: bool,
+}
+
+#[derive(Default)]
+struct ServeBehavior {
+    wait_signal: bool,
+    delay_drain: bool,
+    unexpected_serve_end: bool,
+}
+
+#[derive(Default)]
 struct FakeApp {
     events: Arc<Mutex<Vec<&'static str>>>,
     request: Shutdown,
     cancellation: Option<Shutdown>,
     fail: Option<(&'static str, ExitCode)>,
-    stop_before_ready: bool,
     stuck: bool,
-    delay_start: bool,
-    wait_signal: bool,
-    delay_drain: bool,
+    start: StartBehavior,
+    serve: ServeBehavior,
     drain_duration: Option<Duration>,
     audit_duration: Option<Duration>,
-    stuck_start: bool,
-    unexpected_serve_end: bool,
 }
 impl FakeApp {
     fn event(&self, name: &'static str) -> Result<(), ExitCode> {
@@ -49,13 +59,13 @@ impl Application for FakeApp {
     }
     async fn preflight(&mut self) {
         self.event("preflight").unwrap();
-        if self.stop_before_ready {
+        if self.start.stop_before_ready {
             self.request.cancel();
         }
-        if self.delay_start {
+        if self.start.delay_start {
             tokio::time::sleep(Duration::from_millis(2500)).await;
         }
-        if self.stuck_start {
+        if self.start.stuck_start {
             std::future::pending::<()>().await;
         }
     }
@@ -64,10 +74,10 @@ impl Application for FakeApp {
     }
     async fn serve(&mut self) -> Result<(), ExitCode> {
         self.event("serve")?;
-        if self.unexpected_serve_end {
+        if self.serve.unexpected_serve_end {
             return Ok(());
         }
-        if !self.wait_signal {
+        if !self.serve.wait_signal {
             self.request.cancel();
         }
         std::future::pending().await
@@ -83,7 +93,7 @@ impl Application for FakeApp {
             assert!(cancellation.is_cancelled());
         }
         self.event("drain")?;
-        if self.delay_drain {
+        if self.serve.delay_drain {
             tokio::time::sleep(Duration::from_millis(2500)).await;
         }
         if let Some(duration) = self.drain_duration {
@@ -154,7 +164,10 @@ async fn startup_and_stop_order_includes_cancellation_and_durable_audit() {
 #[tokio::test]
 async fn stop_during_preflight_never_announces_ready_or_discovers() {
     let mut app = FakeApp {
-        stop_before_ready: true,
+        start: StartBehavior {
+            stop_before_ready: true,
+            ..StartBehavior::default()
+        },
         ..Default::default()
     };
     let (code, reports) = execute(&mut app).await;
@@ -256,7 +269,10 @@ async fn stop_audit_timeout_is_bounded_and_never_reports_clean() {
 #[tokio::test(start_paused = true)]
 async fn startup_heartbeats_do_not_extend_the_startup_deadline() {
     let mut app = FakeApp {
-        stuck_start: true,
+        start: StartBehavior {
+            stuck_start: true,
+            ..StartBehavior::default()
+        },
         ..Default::default()
     };
     let before = tokio::time::Instant::now();
@@ -272,7 +288,10 @@ async fn startup_heartbeats_do_not_extend_the_startup_deadline() {
 #[tokio::test]
 async fn an_unrequested_server_exit_is_not_a_clean_service_stop() {
     let mut app = FakeApp {
-        unexpected_serve_end: true,
+        serve: ServeBehavior {
+            unexpected_serve_end: true,
+            ..ServeBehavior::default()
+        },
         ..Default::default()
     };
     let (code, reports) = execute(&mut app).await;
@@ -290,7 +309,10 @@ async fn startup_heartbeats_and_late_cancellation_subscribers() {
     token.cancel();
     token.cancelled().await;
     let mut app = FakeApp {
-        delay_start: true,
+        start: StartBehavior {
+            delay_start: true,
+            ..StartBehavior::default()
+        },
         ..Default::default()
     };
     let (_, reports) = execute(&mut app).await;
@@ -324,7 +346,10 @@ async fn unix_signal_fixture() {
         }
     }
     let mut app = FakeApp {
-        wait_signal: true,
+        serve: ServeBehavior {
+            wait_signal: true,
+            ..ServeBehavior::default()
+        },
         ..Default::default()
     };
     let request = app.request.clone();
@@ -402,7 +427,10 @@ async fn native_term_and_int_drain_while_hup_and_pipe_are_ignored() {
 #[tokio::test(start_paused = true)]
 async fn cancellation_interrupts_pending_startup_without_readiness() {
     let mut app = FakeApp {
-        delay_start: true,
+        start: StartBehavior {
+            delay_start: true,
+            ..StartBehavior::default()
+        },
         ..Default::default()
     };
     let request = app.request.clone();
@@ -433,7 +461,10 @@ async fn checkpoint_failure_does_not_discard_cleanup() {
         }
     }
     let mut app = FakeApp {
-        delay_drain: true,
+        serve: ServeBehavior {
+            delay_drain: true,
+            ..ServeBehavior::default()
+        },
         ..Default::default()
     };
     let request = app.request.clone();

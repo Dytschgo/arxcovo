@@ -138,10 +138,13 @@ pub(crate) fn backup_capacity(
     let backup = capacity::held_free(backup)?;
     let managed_bytes = state
         .total
-        .checked_sub(state.total_free)
+        .checked_sub(state.total_available)
         .filter(|_| state.total > 0 && state.total <= DISK_CEILING)
         .ok_or(NativeRefusal::DiskCeilingUnverified)?;
-    if backup.total == 0 || backup.total_free > backup.total || backup.caller > backup.total_free {
+    if backup.total == 0
+        || backup.total_available > backup.total
+        || backup.caller > backup.total_available
+    {
         return Err(NativeRefusal::DiskCeilingUnverified);
     }
     Ok(crate::vm::Capacity {
@@ -739,7 +742,9 @@ fn measured<T>(value: Option<T>) -> Measured<T> {
 /// which keeps every native trial unsealable.
 #[must_use]
 fn dependencies(p: &Preflight) -> Dependencies {
-    use crate::vm::qualification_record::*;
+    use crate::vm::qualification_record::{
+        DistributionDependency, HostDependency, PolicyDependency, StoreDependency, release_for,
+    };
     let s = &p.store;
     Dependencies {
         release: release_for(p.aggregate_backing_cap_bytes),
@@ -1852,7 +1857,6 @@ fn listing_bounded_with(
             return Err(ListingError::Io(error));
         }
         class = FileFullDirectoryInfo;
-        let bytes = buffer.as_ptr().cast::<u8>();
         let mut offset = 0;
         loop {
             if offset + header > capacity {
@@ -1861,7 +1865,12 @@ fn listing_bounded_with(
                 )));
             }
             // The record starts inside the buffer at an 8-byte boundary.
-            let entry = unsafe { &*bytes.add(offset).cast::<FILE_FULL_DIR_INFO>() };
+            let entry = unsafe {
+                &*buffer
+                    .as_ptr()
+                    .add(offset / size_of::<u64>())
+                    .cast::<FILE_FULL_DIR_INFO>()
+            };
             let length = entry.FileNameLength as usize;
             if offset + name_offset + length > capacity || !length.is_multiple_of(2) {
                 return Err(ListingError::Io(io::Error::other(
@@ -1871,7 +1880,10 @@ fn listing_bounded_with(
             // The name lies inside the buffer, as checked above.
             let units = unsafe {
                 std::slice::from_raw_parts(
-                    bytes.add(offset + name_offset).cast::<u16>(),
+                    buffer
+                        .as_ptr()
+                        .cast::<u16>()
+                        .add(usize::midpoint(offset, name_offset)),
                     length / 2,
                 )
             };

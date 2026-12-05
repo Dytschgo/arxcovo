@@ -1106,6 +1106,155 @@ async fn observe<T>(action: impl Future<Output = Result<T, NativeRefusal>>) -> R
     Ok(action.await?)
 }
 
+async fn finish_paused_purpose<H: Host>(
+    host: &H,
+    slot: &H::Slot,
+    plan: &PausedPlan<'_>,
+    mut peer: Qmp<LiveIo<'_, H::Reader>, LiveWriter<'_, H::Writer>>,
+    dispatch: &DispatchGate,
+    mut channel: Option<H::Channel>,
+    gate: &LivePoll<'_>,
+) -> Result<(), Failure> {
+    let (cancel, cutoff) = (gate.cancel, gate.cutoff());
+    match &plan.purpose {
+        LaunchPurpose::Paused => Ok(()),
+        LaunchPurpose::ControlledFault(fault) => {
+            host.arm_fault(slot, *fault)?;
+            gate.force_resample();
+            gate.watch(std::future::pending::<Result<(), Failure>>())
+                .await
+        }
+        LaunchPurpose::Firmware(_) => {
+            let pipe = channel
+                .as_mut()
+                .ok_or(NativeRefusal::GuestEndpointUnverified)?;
+            gate.watch(verify_prelaunch_quiet(
+                LiveIo {
+                    gate,
+                    inner: &mut *pipe,
+                },
+                PRELAUNCH_QUIET_WINDOW,
+            ))
+            .await?;
+            host.mark_prelaunch_quiet(slot);
+            release_and_confirm_running(&mut peer, dispatch, gate, cancel).await?;
+            gate.watch(firmware_sec(LiveIo { gate, inner: pipe }))
+                .await?;
+            host.mark_sec_marker(slot);
+            gate.qmp_step.set(PausedQmpStep::Quit);
+            gate.watch(async { Ok(peer.quit(cancel, cutoff).await?) })
+                .await?;
+            gate.watch(confirm_dispatch(dispatch, PausedQmpStep::Quit))
+                .await?;
+            host.mark_stop_protocol_done(slot, StopProtocol::QmpQuit);
+            Ok(())
+        }
+        LaunchPurpose::Network(network) => {
+            let pipe = channel
+                .as_mut()
+                .ok_or(NativeRefusal::GuestEndpointUnverified)?;
+            gate.watch(verify_prelaunch_quiet(
+                LiveIo {
+                    gate,
+                    inner: &mut *pipe,
+                },
+                PRELAUNCH_QUIET_WINDOW,
+            ))
+            .await?;
+            host.mark_prelaunch_quiet(slot);
+            release_and_confirm_running(&mut peer, dispatch, gate, cancel).await?;
+            let report = gate
+                .watch(async {
+                    crate::vm::guest::network_probe::witness_response(
+                        LiveIo { gate, inner: pipe },
+                        &network.nonce,
+                    )
+                    .await
+                    .map_err(Failure::from)
+                })
+                .await?;
+            host.record_network_report(slot, report);
+            gate.watch(async {
+                if host.network_post_controls(network).await {
+                    Ok(())
+                } else {
+                    Err(NativeRefusal::NetworkFenceUnverified.into())
+                }
+            })
+            .await?;
+            host.mark_post_controls(slot);
+            gate.sample()?;
+            gate.qmp_step.set(PausedQmpStep::Powerdown);
+            gate.watch(async { Ok(peer.powerdown(cancel).await?) })
+                .await?;
+            gate.watch(confirm_dispatch(dispatch, PausedQmpStep::Powerdown))
+                .await?;
+            host.mark_stop_protocol_done(slot, StopProtocol::QmpPowerdown);
+            Ok(())
+        }
+        LaunchPurpose::SupervisorLoss => {
+            release_and_confirm_running(&mut peer, dispatch, gate, cancel).await?;
+            gate.require_fresh()?;
+            host.lose_supervisor(slot)?;
+            Ok(())
+        }
+    }
+}
+
+async fn verify_paused_qmp_prelaunch<H: Host>(
+    host: &H,
+    slot: &H::Slot,
+    peer: &mut Qmp<LiveIo<'_, H::Reader>, LiveWriter<'_, H::Writer>>,
+    dispatch: &DispatchGate,
+    gate: &LivePoll<'_>,
+) -> Result<(), Failure> {
+    let (cancel, cutoff) = (gate.cancel, gate.cutoff());
+    gate.sample()?;
+    gate.qmp_step.set(PausedQmpStep::QueryStatus);
+    let status = gate
+        .watch(async { Ok(bounded(cancel, cutoff, peer.status(cancel)).await?) })
+        .await
+        .map_err(|error| error.at_qmp(PausedQmpStep::QueryStatus))?;
+    gate.watch(confirm_dispatch(dispatch, PausedQmpStep::QueryStatus))
+        .await
+        .map_err(|error| error.at_confirmation(PausedQmpStep::QueryStatus))?;
+    if status != RunStatus::Prelaunch {
+        return Err(Failure::Paused(PausedCheck::QmpStatus {
+            measured: status,
+            required: RunStatus::Prelaunch,
+        }));
+    }
+    gate.sample()?;
+    let confirming_accelerator = Cell::new(false);
+    gate.qmp_step.set(PausedQmpStep::QueryAccelerators);
+    gate.watch(host.verify_whpx(slot, async {
+        let refusal = Cell::new(None);
+        bounded(
+            cancel,
+            cutoff,
+            peer.verify_whpx_diagnosed(cancel, |failure| refusal.set(Some(failure))),
+        )
+        .await
+        .map_err(|error| {
+            Failure::Paused(refusal.get().unwrap_or(PausedCheck::WhpxChannel { error }))
+        })?;
+        confirming_accelerator.set(true);
+        confirm_dispatch(dispatch, PausedQmpStep::QueryAccelerators).await
+    }))
+    .await
+    .map_err(|error| {
+        let step = PausedQmpStep::QueryAccelerators;
+        if confirming_accelerator.get() {
+            error.at_confirmation(step)
+        } else {
+            error.at_qmp(step)
+        }
+    })?;
+    host.mark_phase_complete(slot, PausedPhase::Prelaunch);
+    gate.sample()?;
+    Ok(())
+}
+
 async fn launch_paused<H: Host>(
     host: &H,
     slot: &H::Slot,
@@ -1144,9 +1293,7 @@ async fn launch_paused<H: Host>(
         dispatch,
     } = pipes;
     let (cancel, cutoff) = (gate.cancel, gate.cutoff());
-    // Connect channel-bearing modes after workers start and before awaiting
-    // the QMP greeting, preserving same-handle owner/DACL/live-child PID proof.
-    let mut channel = match plan.purpose.channel() {
+    let channel = match plan.purpose.channel() {
         Some(console) => Some(
             gate.watch(observe(host.open_channel(slot, console, cancel, cutoff)))
                 .await?,
@@ -1186,142 +1333,11 @@ async fn launch_paused<H: Host>(
     gate.watch(confirm_dispatch(&dispatch, PausedQmpStep::Capabilities))
         .await
         .map_err(|error| error.at_confirmation(PausedQmpStep::Capabilities))?;
-
-    gate.sample()?;
-    gate.qmp_step.set(PausedQmpStep::QueryStatus);
-    let status = gate
-        .watch(async { Ok(bounded(cancel, cutoff, peer.status(cancel)).await?) })
-        .await
-        .map_err(|error| error.at_qmp(PausedQmpStep::QueryStatus))?;
-    gate.watch(confirm_dispatch(&dispatch, PausedQmpStep::QueryStatus))
-        .await
-        .map_err(|error| error.at_confirmation(PausedQmpStep::QueryStatus))?;
-    if status != RunStatus::Prelaunch {
-        return Err(Failure::Paused(PausedCheck::QmpStatus {
-            measured: status,
-            required: RunStatus::Prelaunch,
-        }));
-    }
-    // A new observation must still admit the paused child after prelaunch.
-    gate.sample()?;
-
-    let confirming_accelerator = Cell::new(false);
-    gate.qmp_step.set(PausedQmpStep::QueryAccelerators);
-    gate.watch(host.verify_whpx(slot, async {
-        let refusal = Cell::new(None);
-        bounded(
-            cancel,
-            cutoff,
-            peer.verify_whpx_diagnosed(cancel, |failure| refusal.set(Some(failure))),
-        )
-        .await
-        .map_err(|error| {
-            Failure::Paused(refusal.get().unwrap_or(PausedCheck::WhpxChannel { error }))
-        })?;
-        confirming_accelerator.set(true);
-        confirm_dispatch(&dispatch, PausedQmpStep::QueryAccelerators).await
-    }))
-    .await
-    .map_err(|error| {
-        let step = PausedQmpStep::QueryAccelerators;
-        if confirming_accelerator.get() {
-            error.at_confirmation(step)
-        } else {
-            error.at_qmp(step)
-        }
-    })?;
-    host.mark_phase_complete(slot, PausedPhase::Prelaunch);
-    gate.sample()?;
-
+    verify_paused_qmp_prelaunch(host, slot, &mut peer, &dispatch, gate).await?;
     gate.watch(observe(host.verify_opens(slot, opens))).await?;
     host.mark_phase_complete(slot, PausedPhase::BundleInventory);
     gate.sample()?;
-
-    match &plan.purpose {
-        LaunchPurpose::Paused => Ok(()),
-        LaunchPurpose::ControlledFault(fault) => {
-            // Arm the controlled fault and let the active LivePoll monitor
-            // observe the refusal and drive real refusal-to-stop teardown.
-            host.arm_fault(slot, *fault)?;
-            gate.force_resample();
-            gate.watch(std::future::pending::<Result<(), Failure>>())
-                .await
-        }
-        LaunchPurpose::Firmware(_) => {
-            let pipe = channel
-                .as_mut()
-                .ok_or(NativeRefusal::GuestEndpointUnverified)?;
-            gate.watch(verify_prelaunch_quiet(
-                LiveIo {
-                    gate,
-                    inner: &mut *pipe,
-                },
-                PRELAUNCH_QUIET_WINDOW,
-            ))
-            .await?;
-            host.mark_prelaunch_quiet(slot);
-            release_and_confirm_running(&mut peer, &dispatch, gate, cancel).await?;
-            gate.watch(firmware_sec(LiveIo { gate, inner: pipe }))
-                .await?;
-            host.mark_sec_marker(slot);
-            gate.qmp_step.set(PausedQmpStep::Quit);
-            gate.watch(async { Ok(peer.quit(cancel, cutoff).await?) })
-                .await?;
-            gate.watch(confirm_dispatch(&dispatch, PausedQmpStep::Quit))
-                .await?;
-            host.mark_stop_protocol_done(slot, StopProtocol::QmpQuit);
-            Ok(())
-        }
-        LaunchPurpose::Network(network) => {
-            let pipe = channel
-                .as_mut()
-                .ok_or(NativeRefusal::GuestEndpointUnverified)?;
-            gate.watch(verify_prelaunch_quiet(
-                LiveIo {
-                    gate,
-                    inner: &mut *pipe,
-                },
-                PRELAUNCH_QUIET_WINDOW,
-            ))
-            .await?;
-            host.mark_prelaunch_quiet(slot);
-            release_and_confirm_running(&mut peer, &dispatch, gate, cancel).await?;
-            let report = gate
-                .watch(async {
-                    crate::vm::guest::network_probe::witness_response(
-                        LiveIo { gate, inner: pipe },
-                        &network.nonce,
-                    )
-                    .await
-                    .map_err(Failure::from)
-                })
-                .await?;
-            host.record_network_report(slot, report);
-            gate.watch(async {
-                if host.network_post_controls(network).await {
-                    Ok(())
-                } else {
-                    Err(NativeRefusal::NetworkFenceUnverified.into())
-                }
-            })
-            .await?;
-            host.mark_post_controls(slot);
-            gate.sample()?;
-            gate.qmp_step.set(PausedQmpStep::Powerdown);
-            gate.watch(async { Ok(peer.powerdown(cancel).await?) })
-                .await?;
-            gate.watch(confirm_dispatch(&dispatch, PausedQmpStep::Powerdown))
-                .await?;
-            host.mark_stop_protocol_done(slot, StopProtocol::QmpPowerdown);
-            Ok(())
-        }
-        LaunchPurpose::SupervisorLoss => {
-            release_and_confirm_running(&mut peer, &dispatch, gate, cancel).await?;
-            gate.require_fresh()?;
-            host.lose_supervisor(slot)?;
-            Ok(())
-        }
-    }
+    finish_paused_purpose(host, slot, plan, peer, &dispatch, channel, gate).await
 }
 
 async fn release_and_confirm_running<R, W>(

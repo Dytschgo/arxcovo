@@ -406,7 +406,7 @@ fn contract_c_rotation_evidence() {
     // 3. Cut file publication and rotation YAML publication -> 0 recreates.
     {
         let (h, digest) = setup_multi_service_rotation();
-        h.disk.lock().unwrap().fail_write_secret = true;
+        h.disk.lock().unwrap().faults.write_secret = true;
         h.put_secret(4, &digest, 2, b"epoch-2");
         h.settle();
         assert_eq!(h.operation(4).state, OperationState::Failed);
@@ -414,7 +414,7 @@ fn contract_c_rotation_evidence() {
     }
     {
         let (h, digest) = setup_multi_service_rotation();
-        h.disk.lock().unwrap().fail_write_rotation = true;
+        h.disk.lock().unwrap().faults.write_rotation = true;
         h.put_secret(5, &digest, 2, b"epoch-2");
         h.settle();
         assert_eq!(h.operation(5).state, OperationState::Failed);
@@ -575,13 +575,13 @@ fn contract_b_failed_rotation_cannot_reassign_its_epoch_instance() {
     let digest = h.deployed();
     let instance = secret_instance(SLOT, &digest, 2, GENERATION);
     let key = (PROJECT.to_owned(), instance);
-    h.disk.lock().unwrap().fail_write_rotation = true;
+    h.disk.lock().unwrap().faults.write_rotation = true;
     h.put_secret(91, &digest, 2, b"fixture A");
     h.settle();
     assert_eq!(h.operation(91).failure, Some(FailureCode::StoreFailed));
     assert_eq!(h.count("--force-recreate"), 0);
     let first = h.disk.lock().unwrap().secrets[&key].1;
-    h.disk.lock().unwrap().fail_write_rotation = false;
+    h.disk.lock().unwrap().faults.write_rotation = false;
     let calls_before = h.count("--force-recreate");
     let h = Harness::on_shared(Arc::clone(&h.disk), Arc::clone(&h.docker));
     h.hello();

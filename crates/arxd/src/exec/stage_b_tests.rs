@@ -330,6 +330,83 @@ fn tokens(source: &str) -> Vec<String> {
 fn scan(source: &str) -> Result<Vec<(String, String)>, &'static str> {
     scan_with_hook(source, false)
 }
+fn scan_macro_invocation(
+    t: &[String],
+    i: usize,
+    token: &str,
+) -> Result<Option<(String, String)>, &'static str> {
+    if t.get(i + 1).is_none_or(|v| v != "!") {
+        return Ok(None);
+    }
+    if [
+        "assert_eq",
+        "assert_ne",
+        "debug_assert_eq",
+        "debug_assert_ne",
+        "dbg",
+        "print",
+        "println",
+        "eprint",
+        "eprintln",
+    ]
+    .contains(&token)
+    {
+        return Err("formatted diagnostic");
+    }
+    if ![
+        "panic",
+        "unreachable",
+        "assert",
+        "debug_assert",
+        "todo",
+        "unimplemented",
+    ]
+    .contains(&token)
+    {
+        return Ok(None);
+    }
+    if t.get(i + 2).is_none_or(|v| v != "(") {
+        return Err("panic delimiter");
+    }
+    let mut stack = vec![")"];
+    let mut end = i + 3;
+    let mut commas = Vec::new();
+    while end < t.len() && !stack.is_empty() {
+        let v = t[end].as_str();
+        match v {
+            "(" => stack.push(")"),
+            "[" => stack.push("]"),
+            "{" => stack.push("}"),
+            ")" | "]" | "}" if stack.pop() != Some(v) => return Err("unbalanced macro"),
+            "," if stack.len() == 1 => commas.push(end),
+            _ => (),
+        }
+        if !stack.is_empty() {
+            end += 1;
+        }
+    }
+    if !stack.is_empty() {
+        return Err("unclosed macro");
+    }
+    let args = &t[i + 3..end];
+    let assertion = token == "assert" || token == "debug_assert";
+    let msg = if assertion {
+        if commas.len() != 1 || commas[0] == i + 3 || commas[0] + 2 != end {
+            return Err("assert message required");
+        }
+        &t[commas[0] + 1]
+    } else {
+        if args.len() != 1 {
+            return Err("one literal required");
+        }
+        &args[0]
+    };
+    if !msg.starts_with('"') || !msg.ends_with('"') || msg.contains(['{', '}', '\\']) {
+        return Err("fixed literal required");
+    }
+    Ok(Some((token.to_owned(), msg.clone())))
+}
+
 fn scan_with_hook(source: &str, shim: bool) -> Result<Vec<(String, String)>, &'static str> {
     let mut t = tokens(source);
     let boundary = tokens("#[cfg(test)] mod tests {");
@@ -418,76 +495,8 @@ fn scan_with_hook(source: &str, shim: bool) -> Result<Vec<(String, String)>, &'s
                 return Err("implicit failure conversion");
             }
         }
-        if t.get(i + 1).is_none_or(|v| v != "!") {
-            continue;
-        }
-        if [
-            "assert_eq",
-            "assert_ne",
-            "debug_assert_eq",
-            "debug_assert_ne",
-            "dbg",
-            "print",
-            "println",
-            "eprint",
-            "eprintln",
-        ]
-        .contains(&token.as_str())
-        {
-            return Err("formatted diagnostic");
-        }
-        if [
-            "panic",
-            "unreachable",
-            "assert",
-            "debug_assert",
-            "todo",
-            "unimplemented",
-        ]
-        .contains(&token.as_str())
-        {
-            if t.get(i + 2).is_none_or(|v| v != "(") {
-                return Err("panic delimiter");
-            }
-            let mut stack = vec![")"];
-            let mut end = i + 3;
-            let mut commas = Vec::new();
-            while end < t.len() && !stack.is_empty() {
-                let v = t[end].as_str();
-                match v {
-                    "(" => stack.push(")"),
-                    "[" => stack.push("]"),
-                    "{" => stack.push("}"),
-                    ")" | "]" | "}" if stack.pop() != Some(v) => {
-                        return Err("unbalanced macro");
-                    }
-                    "," if stack.len() == 1 => commas.push(end),
-                    _ => (),
-                }
-                if !stack.is_empty() {
-                    end += 1;
-                }
-            }
-            if !stack.is_empty() {
-                return Err("unclosed macro");
-            }
-            let args = &t[i + 3..end];
-            let assertion = token == "assert" || token == "debug_assert";
-            let msg = if assertion {
-                if commas.len() != 1 || commas[0] == i + 3 || commas[0] + 2 != end {
-                    return Err("assert message required");
-                }
-                &t[commas[0] + 1]
-            } else {
-                if args.len() != 1 {
-                    return Err("one literal required");
-                }
-                &args[0]
-            };
-            if !msg.starts_with('"') || !msg.ends_with('"') || msg.contains(['{', '}', '\\']) {
-                return Err("fixed literal required");
-            }
-            inventory.push((token.clone(), msg.clone()));
+        if let Some(entry) = scan_macro_invocation(&t, i, token)? {
+            inventory.push(entry);
         }
     }
     Ok(inventory)
@@ -864,24 +873,7 @@ fn w8_e7_broker_allowances_are_path_exact_and_single_use() {
     }
 }
 
-#[test]
-fn w8_e7_crate_wide_inactive_source_inventory() {
-    use std::path::Path;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let reviewed_test_files = [
-        "exec/tests.rs",
-        "exec/stage_b_tests.rs",
-        "exec/residue_tests.rs",
-        "exec/disposable.rs",
-        "exec/disposable/a4.rs",
-        "exec/disposable/a12.rs",
-        "exec/disposable/sudo_nnp.rs",
-        "exec/hierarchy/fake.rs",
-        "service/unix_bridge/tests.rs",
-        "service/unix_bridge/tests/a6.rs",
-        "service/unix_bridge/tests/e6.rs",
-        "service/unix_bridge/tests/e7.rs",
-    ];
+fn assert_e7_reviewed_test_module_declarations(root: &std::path::Path) {
     for (parent, declaration) in [
         ("exec/mod.rs", "#[cfg(test)] mod tests;"),
         ("exec/mod.rs", "#[cfg(test)] mod stage_b_tests;"),
@@ -919,6 +911,27 @@ fn w8_e7_crate_wide_inactive_source_inventory() {
             "reviewed test-only module declaration"
         );
     }
+}
+
+#[test]
+fn w8_e7_crate_wide_inactive_source_inventory() {
+    use std::path::Path;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let reviewed_test_files = [
+        "exec/tests.rs",
+        "exec/stage_b_tests.rs",
+        "exec/residue_tests.rs",
+        "exec/disposable.rs",
+        "exec/disposable/a4.rs",
+        "exec/disposable/a12.rs",
+        "exec/disposable/sudo_nnp.rs",
+        "exec/hierarchy/fake.rs",
+        "service/unix_bridge/tests.rs",
+        "service/unix_bridge/tests/a6.rs",
+        "service/unix_bridge/tests/e6.rs",
+        "service/unix_bridge/tests/e7.rs",
+    ];
+    assert_e7_reviewed_test_module_declarations(&root);
     let mut directories = vec![root.clone()];
     let mut count = 0;
     while let Some(directory) = directories.pop() {

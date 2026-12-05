@@ -172,6 +172,236 @@ async fn until(mut done: impl FnMut() -> bool) {
     panic!("condition not reached");
 }
 
+async fn assert_dev_exec_schema_hosts_and_positive_run(
+    a: &Peer,
+    private: &impl Fn(&str) -> bool,
+) -> i64 {
+    let tools = a.list_tools(None).await.unwrap().tools;
+    let schema = &tools
+        .iter()
+        .find(|t| t.name == "run_command")
+        .unwrap()
+        .input_schema;
+    let mut keys = schema["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    keys.sort();
+    assert_eq!(keys, ["args", "cwd", "output_bytes", "timeout_s", "tool"]);
+    assert_eq!(schema["additionalProperties"], false);
+
+    let hosts = call(a, "list_hosts", json!({})).await.unwrap();
+    let e = &hosts["hosts"][0]["execution"];
+    assert_eq!(e["available"], true);
+    assert_eq!(e["mode"], "development_current_user");
+    assert_eq!(e["isolation"], "none_shares_owner_user");
+    assert_eq!(e["claim"], "development_only_not_dedicated_account");
+    assert!(e["rights"].is_null() && e["dedicated"] == false && e["elevated"] == false);
+    assert!(
+        !private(&hosts.to_string()),
+        "list_hosts leaked a private value"
+    );
+
+    let r = call(a, "run_command", run("echo")).await.unwrap();
+    assert_eq!(r["execution_mode"], "development_current_user");
+    assert_eq!(r["claim"], "development_only_not_dedicated_account");
+    assert_eq!(
+        (r["stop_reason"].as_str(), r["exit_code"].as_i64()),
+        (Some("exited"), Some(0))
+    );
+    assert!(
+        r["cleanup_confirmed"] == true
+            && r["matches_current_user"] == true
+            && r["dedicated"] == false
+    );
+    let stdout = r["stdout"].as_str().unwrap();
+    assert!(stdout.contains("ARX-ECHO-MARKER <workspace>") && stdout.contains("<sid>"));
+    assert!(r["stderr"].as_str().unwrap().contains("ARX-ERR-MARKER"));
+    assert!(
+        !private(&r.to_string()),
+        "run_command leaked a private value"
+    );
+    let list = rows(a).await;
+    let row = latest(&list, "run_command");
+    assert_eq!(row["outcome"], "succeeded");
+    assert_eq!(row["execution_mode"], "development_current_user");
+    assert_eq!(row["identity_mode"], "development_current_user");
+    assert_eq!(row["claim"], "development_only_not_dedicated_account");
+    assert_eq!(
+        (row["program"].as_str(), row["argc"].as_u64()),
+        (Some("cargo"), Some(4))
+    );
+    assert_eq!(
+        (row["integrity_rid"].as_u64(), row["elevation"].as_bool()),
+        (Some(8192), Some(false))
+    );
+    assert_eq!(
+        (
+            row["observation_point"].as_str(),
+            row["tree_boundary"].as_str()
+        ),
+        (Some("pre_exec"), Some("windows_job"))
+    );
+    assert!(row["cleanup_confirmed"] == true && row["identity_matches_pin"] == true);
+    for key in ["observed_kind", "observed_id", "observed_gid", "rights"] {
+        assert!(row[key].is_null(), "{key}");
+    }
+    row["id"].as_i64().unwrap()
+}
+
+async fn assert_dev_exec_busy_cancel_and_isolation(
+    a: &Peer,
+    b: &Peer,
+    execution: &Arc<Execution>,
+    conn: &rusqlite::Connection,
+    success_id: i64,
+) {
+    let mut options = PeerRequestOptions::no_options();
+    options.timeout = Some(Duration::from_secs(3));
+    let mut slow = run("tree");
+    slow["timeout_s"] = json!(60);
+    let handle = a
+        .send_cancellable_request(
+            ClientRequest::CallToolRequest(CallToolRequest::new(params("run_command", &slow))),
+            options,
+        )
+        .await
+        .unwrap();
+    let pending = tokio::spawn(handle.await_response());
+    let probe = execution.clone();
+    until(move || probe.is_busy()).await;
+    assert!(
+        call(b, "run_command", run("echo"))
+            .await
+            .unwrap_err()
+            .contains("busy")
+    );
+    assert!(
+        pending.await.unwrap().is_err(),
+        "client-side timeout sends cancellation"
+    );
+    let cancelled = || {
+        conn.query_row(
+            "SELECT outcome,stop_reason,cleanup_confirmed FROM activity WHERE principal='alpha' AND tool='run_command' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<bool>>(2)?)),
+        )
+        .unwrap()
+    };
+    until(|| cancelled().0 != "started").await;
+    assert_eq!(
+        cancelled(),
+        ("failed".into(), Some("cancelled".into()), Some(true))
+    );
+    let probe = execution.clone();
+    until(move || !probe.is_busy()).await;
+    assert_eq!(
+        execution.capability()["available"],
+        true,
+        "cancel must not quarantine"
+    );
+    let beta_rows = rows(b).await;
+    let busy = latest(&beta_rows, "run_command");
+    assert_eq!(
+        (busy["outcome"].as_str(), busy["reason"].as_str()),
+        (Some("refused"), Some("busy"))
+    );
+    assert!(
+        beta_rows
+            .iter()
+            .all(|r| r["id"].as_i64() != Some(success_id))
+    );
+    assert!(
+        beta_rows
+            .iter()
+            .filter(|r| r["tool"] == "run_command")
+            .count()
+            == 1
+    );
+}
+
+async fn assert_dev_exec_storage_and_identity_quarantine(
+    a: &Peer,
+    execution: &Arc<Execution>,
+    conn: &rusqlite::Connection,
+    workspace: &std::path::Path,
+) {
+    let touched = workspace.join("touched");
+    conn.execute_batch("CREATE TRIGGER fail_start BEFORE INSERT ON activity BEGIN SELECT RAISE(FAIL,'injected'); END;").unwrap();
+    assert!(
+        call(a, "run_command", run("touch"))
+            .await
+            .unwrap_err()
+            .contains("activity unavailable")
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!touched.exists(), "start failure must run nothing");
+    conn.execute_batch("DROP TRIGGER fail_start; CREATE TRIGGER fail_finish BEFORE UPDATE ON activity BEGIN SELECT RAISE(FAIL,'injected'); END;").unwrap();
+    let error = call(a, "run_command", run("touch")).await.unwrap_err();
+    assert!(error.contains("storage_failed") && !error.contains("ARX-TOUCH-MARKER"));
+    assert!(touched.exists(), "positive control: the child ran");
+    let latest_outcome: String = conn
+        .query_row(
+            "SELECT outcome FROM activity WHERE principal='alpha' AND tool='run_command' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        latest_outcome, "started",
+        "failed completion leaves the row unfinished"
+    );
+    conn.execute_batch("DROP TRIGGER fail_finish;").unwrap();
+    std::fs::remove_file(&touched).unwrap();
+
+    execution.tamper_identity(true);
+    assert!(
+        call(a, "run_command", run("touch"))
+            .await
+            .unwrap_err()
+            .contains("identity_mismatch")
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!touched.exists(), "suspended child must never run");
+    execution.tamper_identity(false);
+    let row_reason = |list: &[Value]| {
+        latest(list, "run_command")["reason"]
+            .as_str()
+            .map(String::from)
+    };
+    assert_eq!(
+        row_reason(&rows(a).await).as_deref(),
+        Some("identity_mismatch")
+    );
+    let hosts = call(a, "list_hosts", json!({})).await.unwrap();
+    assert_eq!(hosts["hosts"][0]["execution_available"], false);
+    assert_eq!(hosts["hosts"][0]["execution"]["reason"], "quarantined");
+    assert!(
+        call(a, "run_command", run("echo"))
+            .await
+            .unwrap_err()
+            .contains("quarantined")
+    );
+    assert!(
+        call(a, "discover_tools", json!({}))
+            .await
+            .unwrap_err()
+            .contains("quarantined")
+    );
+    assert_eq!(row_reason(&rows(a).await).as_deref(), Some("quarantined"));
+    let everything = conn
+        .query_row(
+            "SELECT group_concat(coalesce(observed_id,'')||coalesce(rights,''),'') FROM activity",
+            [],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .unwrap()
+        .unwrap_or_default();
+    assert!(everything.is_empty(), "no identity or rights persisted");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn development_execution_over_real_bridge_pipe_and_sdk() {
     let state = private_dir();
@@ -210,83 +440,8 @@ async fn development_execution_over_real_bridge_pipe_and_sdk() {
         text.contains(&sid) || lower.contains(&workspace_text) || text.contains("S-1-5-21")
     };
 
-    // Schema: no mode, identity, executable or environment field can be named.
-    let tools = a.list_tools(None).await.unwrap().tools;
-    let schema = &tools
-        .iter()
-        .find(|t| t.name == "run_command")
-        .unwrap()
-        .input_schema;
-    let mut keys = schema["properties"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .cloned()
-        .collect::<Vec<_>>();
-    keys.sort();
-    assert_eq!(keys, ["args", "cwd", "output_bytes", "timeout_s", "tool"]);
-    assert_eq!(schema["additionalProperties"], false);
+    let success_id = assert_dev_exec_schema_hosts_and_positive_run(&a, &private).await;
 
-    let hosts = call(&a, "list_hosts", json!({})).await.unwrap();
-    let e = &hosts["hosts"][0]["execution"];
-    assert_eq!(e["available"], true);
-    assert_eq!(e["mode"], "development_current_user");
-    assert_eq!(e["isolation"], "none_shares_owner_user");
-    assert_eq!(e["claim"], "development_only_not_dedicated_account");
-    assert!(e["rights"].is_null() && e["dedicated"] == false && e["elevated"] == false);
-    assert!(
-        !private(&hosts.to_string()),
-        "list_hosts leaked a private value"
-    );
-
-    // Positive fixture run.
-    let r = call(&a, "run_command", run("echo")).await.unwrap();
-    assert_eq!(r["execution_mode"], "development_current_user");
-    assert_eq!(r["claim"], "development_only_not_dedicated_account");
-    assert_eq!(
-        (r["stop_reason"].as_str(), r["exit_code"].as_i64()),
-        (Some("exited"), Some(0))
-    );
-    assert!(
-        r["cleanup_confirmed"] == true
-            && r["matches_current_user"] == true
-            && r["dedicated"] == false
-    );
-    let stdout = r["stdout"].as_str().unwrap();
-    assert!(stdout.contains("ARX-ECHO-MARKER <workspace>") && stdout.contains("<sid>"));
-    assert!(r["stderr"].as_str().unwrap().contains("ARX-ERR-MARKER"));
-    assert!(
-        !private(&r.to_string()),
-        "run_command leaked a private value"
-    );
-    let list = rows(&a).await;
-    let row = latest(&list, "run_command");
-    assert_eq!(row["outcome"], "succeeded");
-    assert_eq!(row["execution_mode"], "development_current_user");
-    assert_eq!(row["identity_mode"], "development_current_user");
-    assert_eq!(row["claim"], "development_only_not_dedicated_account");
-    assert_eq!(
-        (row["program"].as_str(), row["argc"].as_u64()),
-        (Some("cargo"), Some(4))
-    );
-    assert_eq!(
-        (row["integrity_rid"].as_u64(), row["elevation"].as_bool()),
-        (Some(8192), Some(false))
-    );
-    assert_eq!(
-        (
-            row["observation_point"].as_str(),
-            row["tree_boundary"].as_str()
-        ),
-        (Some("pre_exec"), Some("windows_job"))
-    );
-    assert!(row["cleanup_confirmed"] == true && row["identity_matches_pin"] == true);
-    for key in ["observed_kind", "observed_id", "observed_gid", "rights"] {
-        assert!(row[key].is_null(), "{key}");
-    }
-    let success_id = row["id"].as_i64().unwrap();
-
-    // Argument negatives: rejected after `started` commits, nothing resolved or run.
     for bad in [
         json!({"tool":"cargo","mode":"development_current_user"}),
         json!({"tool":"cargo","executable":"C:\\Windows\\System32\\cmd.exe"}),
@@ -313,143 +468,9 @@ async fn development_execution_over_real_bridge_pipe_and_sdk() {
             .contains("invalid execution arguments")
     );
 
-    // Busy, then SDK cancellation of the running request: the worker still
-    // completes the row exactly once, kills the Job tree and does not quarantine.
-    let mut options = PeerRequestOptions::no_options();
-    options.timeout = Some(Duration::from_secs(3));
-    let mut slow = run("tree");
-    slow["timeout_s"] = json!(60);
-    let handle = a
-        .send_cancellable_request(
-            ClientRequest::CallToolRequest(CallToolRequest::new(params("run_command", &slow))),
-            options,
-        )
-        .await
-        .unwrap();
-    let pending = tokio::spawn(handle.await_response());
-    let probe = execution.clone();
-    until(move || probe.is_busy()).await;
-    assert!(
-        call(&b, "run_command", run("echo"))
-            .await
-            .unwrap_err()
-            .contains("busy")
-    );
-    assert!(
-        pending.await.unwrap().is_err(),
-        "client-side timeout sends cancellation"
-    );
     let conn = db(state.path());
-    let cancelled = || {
-        conn.query_row(
-            "SELECT outcome,stop_reason,cleanup_confirmed FROM activity WHERE principal='alpha' AND tool='run_command' ORDER BY id DESC LIMIT 1",
-            [],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<bool>>(2)?)),
-        )
-        .unwrap()
-    };
-    until(|| cancelled().0 != "started").await;
-    assert_eq!(
-        cancelled(),
-        ("failed".into(), Some("cancelled".into()), Some(true))
-    );
-    let probe = execution.clone();
-    until(move || !probe.is_busy()).await;
-    assert_eq!(
-        execution.capability()["available"],
-        true,
-        "cancel must not quarantine"
-    );
-
-    // Principal isolation: beta sees its own busy refusal, none of alpha's runs.
-    let beta_rows = rows(&b).await;
-    let busy = latest(&beta_rows, "run_command");
-    assert_eq!(
-        (busy["outcome"].as_str(), busy["reason"].as_str()),
-        (Some("refused"), Some("busy"))
-    );
-    assert!(
-        beta_rows
-            .iter()
-            .all(|r| r["id"].as_i64() != Some(success_id))
-    );
-    assert!(
-        beta_rows
-            .iter()
-            .filter(|r| r["tool"] == "run_command")
-            .count()
-            == 1
-    );
-
-    // Start failure: nothing is resolved or run.
-    let touched = workspace.join("touched");
-    conn.execute_batch("CREATE TRIGGER fail_start BEFORE INSERT ON activity BEGIN SELECT RAISE(FAIL,'injected'); END;").unwrap();
-    assert!(
-        call(&a, "run_command", run("touch"))
-            .await
-            .unwrap_err()
-            .contains("activity unavailable")
-    );
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(!touched.exists(), "start failure must run nothing");
-    // Completion failure: the command ran, but its result is withheld.
-    conn.execute_batch("DROP TRIGGER fail_start; CREATE TRIGGER fail_finish BEFORE UPDATE ON activity BEGIN SELECT RAISE(FAIL,'injected'); END;").unwrap();
-    let error = call(&a, "run_command", run("touch")).await.unwrap_err();
-    assert!(error.contains("storage_failed") && !error.contains("ARX-TOUCH-MARKER"));
-    assert!(touched.exists(), "positive control: the child ran");
-    assert_eq!(
-        cancelled().0,
-        "started",
-        "failed completion leaves the row unfinished"
-    );
-    conn.execute_batch("DROP TRIGGER fail_finish;").unwrap();
-    std::fs::remove_file(&touched).unwrap();
-
-    // Child TokenUser mismatch: refused before resume, then quarantined until restart.
-    execution.tamper_identity(true);
-    assert!(
-        call(&a, "run_command", run("touch"))
-            .await
-            .unwrap_err()
-            .contains("identity_mismatch")
-    );
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(!touched.exists(), "suspended child must never run");
-    execution.tamper_identity(false);
-    let row_reason = |list: &[Value]| {
-        latest(list, "run_command")["reason"]
-            .as_str()
-            .map(String::from)
-    };
-    assert_eq!(
-        row_reason(&rows(&a).await).as_deref(),
-        Some("identity_mismatch")
-    );
-    let hosts = call(&a, "list_hosts", json!({})).await.unwrap();
-    assert_eq!(hosts["hosts"][0]["execution_available"], false);
-    assert_eq!(hosts["hosts"][0]["execution"]["reason"], "quarantined");
-    assert!(
-        call(&a, "run_command", run("echo"))
-            .await
-            .unwrap_err()
-            .contains("quarantined")
-    );
-    assert!(
-        call(&a, "discover_tools", json!({}))
-            .await
-            .unwrap_err()
-            .contains("quarantined")
-    );
-    assert_eq!(row_reason(&rows(&a).await).as_deref(), Some("quarantined"));
-    let everything = conn
-        .query_row(
-            "SELECT group_concat(coalesce(observed_id,'')||coalesce(rights,''),'') FROM activity",
-            [],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .unwrap()
-        .unwrap_or_default();
-    assert!(everything.is_empty(), "no identity or rights persisted");
+    assert_dev_exec_busy_cancel_and_isolation(&a, &b, &execution, &conn, success_id).await;
+    assert_dev_exec_storage_and_identity_quarantine(&a, &execution, &conn, &workspace).await;
 
     a.cancel().await.unwrap();
     b.cancel().await.unwrap();
@@ -512,6 +533,41 @@ async fn dispatch_dropped_before_first_poll_still_completes_audit() {
     assert_eq!(facts, (None, None));
 }
 
+async fn assert_dedicated_fake_schema_and_negatives(
+    a: &Peer,
+    calls: &std::sync::atomic::AtomicUsize,
+) {
+    use std::sync::atomic::Ordering;
+    let tools = a.list_tools(None).await.unwrap().tools;
+    let schema = &tools
+        .iter()
+        .find(|t| t.name == "run_command")
+        .unwrap()
+        .input_schema;
+    assert!(schema["properties"].get("executable").is_some());
+    assert_eq!(schema["additionalProperties"], false);
+    for key in ["mode", "principal", "identity", "executor", "config"] {
+        let mut v = json!({"tool":"cargo"});
+        v[key] = json!("forbidden");
+        assert!(
+            call(a, "run_command", v)
+                .await
+                .unwrap_err()
+                .contains("invalid execution arguments")
+        );
+    }
+    for v in [
+        json!({"tool":"cargo","executable":r"C:\synthetic\tool.exe"}),
+        json!({"executable":"relative"}),
+        json!({"tool":"cargo","cwd":"../escape"}),
+        json!({"tool":"cargo","tool_typo":"cargo"}),
+        json!({"tool":null}),
+    ] {
+        assert!(call(a, "run_command", v).await.is_err());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
 /// Dedicated fake is visibly synthetic; this proves IPC/audit integration only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dedicated_fake_bridge_schema_audit_and_storage_boundaries() {
@@ -547,34 +603,7 @@ async fn dedicated_fake_bridge_schema_audit_and_storage_boundaries() {
     let server = tokio::spawn(listener.run_service(cfg, activity.clone(), stop.clone()));
     let a = connect(&address, &alpha).await;
     let b = connect(&address, &beta).await;
-    let tools = a.list_tools(None).await.unwrap().tools;
-    let schema = &tools
-        .iter()
-        .find(|t| t.name == "run_command")
-        .unwrap()
-        .input_schema;
-    assert!(schema["properties"].get("executable").is_some());
-    assert_eq!(schema["additionalProperties"], false);
-    for key in ["mode", "principal", "identity", "executor", "config"] {
-        let mut v = json!({"tool":"cargo"});
-        v[key] = json!("forbidden");
-        assert!(
-            call(&a, "run_command", v)
-                .await
-                .unwrap_err()
-                .contains("invalid execution arguments")
-        );
-    }
-    for v in [
-        json!({"tool":"cargo","executable":r"C:\synthetic\tool.exe"}),
-        json!({"executable":"relative"}),
-        json!({"tool":"cargo","cwd":"../escape"}),
-        json!({"tool":"cargo","tool_typo":"cargo"}),
-        json!({"tool":null}),
-    ] {
-        assert!(call(&a, "run_command", v).await.is_err());
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_dedicated_fake_schema_and_negatives(&a, &calls).await;
     let conn = db(state.path());
     conn.execute_batch("PRAGMA journal_mode=TRUNCATE;").unwrap();
     conn.execute_batch("CREATE TRIGGER fail_start BEFORE INSERT ON activity BEGIN SELECT RAISE(FAIL,'synthetic'); END;").unwrap();

@@ -553,7 +553,7 @@ impl<'a> CapacityProbePermit<'a> {
             if Slot::claim_named(recipe_root, host.baseline.run(), RECIPE_SLOT).is_ok() {
                 return Err(reason.into());
             }
-            let before_free = super::super::capacity::held_free(recipe_root)?.total_free;
+            let before_free = super::super::capacity::held_free(recipe_root)?.total_available;
             let (file, allocated) = Self::write_and_verify_allocation(
                 recipe_root,
                 RECIPE_FILE,
@@ -565,7 +565,7 @@ impl<'a> CapacityProbePermit<'a> {
             .await?;
             recipe_file = Some(file);
             recipe_allocated_bytes = allocated;
-            let after_free = super::super::capacity::held_free(recipe_root)?.total_free;
+            let after_free = super::super::capacity::held_free(recipe_root)?.total_available;
             if allocated < ALLOCATION
                 || after_free
                     .checked_add(ALLOCATION)

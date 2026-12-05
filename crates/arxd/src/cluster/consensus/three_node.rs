@@ -693,13 +693,174 @@ pub(super) fn founders() -> Command {
     }
 }
 
+fn t4_founder_pair(n: u8) -> (crate::cluster::enrollment::NodeId, KeyDigest) {
+    (
+        crate::cluster::enrollment::NodeId::new(u64::from(n)).unwrap(),
+        KeyDigest::of_spki(&[250, n]).unwrap(),
+    )
+}
+
+async fn assert_t4_invalid_and_idempotent_founding(c: &Cluster) {
+    use crate::cluster::enrollment::{FoundMembers, NodeId};
+    let found = |pairs| Command::Found {
+        cluster: [1; 16],
+        members: FoundMembers::new(pairs).unwrap(),
+        proposed_at_ms: 0,
+    };
+    let invalid = vec![
+        vec![],
+        (1..=17).map(t4_founder_pair).collect(),
+        (1..=64).map(t4_founder_pair).collect(),
+        vec![t4_founder_pair(2), t4_founder_pair(1)],
+        vec![
+            t4_founder_pair(1),
+            (NodeId::new(2).unwrap(), t4_founder_pair(1).1),
+        ],
+        vec![t4_founder_pair(4)],
+    ];
+    for pairs in &invalid {
+        let leader = c.leader().await;
+        let sm = c.node(leader).sm.as_ref().unwrap().clone();
+        let before = blocking(move || Ok(sm.0.lock().unwrap().state().clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            c.write(found(pairs.clone())).await.1,
+            Some(Outcome::Rejected(Reject::BadFounders))
+        );
+        let sm = c.node(c.leader().await).sm.as_ref().unwrap().clone();
+        assert_eq!(
+            blocking(move || Ok(sm.0.lock().unwrap().state().clone()))
+                .await
+                .unwrap(),
+            before
+        );
+    }
+    assert_eq!(
+        c.write(founders()).await.1,
+        Some(Outcome::Founded { replay: false })
+    );
+    for pairs in [
+        vec![],
+        (1..=17).map(t4_founder_pair).collect(),
+        (1..=64).map(t4_founder_pair).collect(),
+    ] {
+        assert_eq!(
+            c.write(found(pairs)).await.1,
+            Some(Outcome::Rejected(Reject::BadFounders))
+        );
+    }
+    assert_eq!(
+        c.write(found(vec![t4_founder_pair(1)])).await.1,
+        Some(Outcome::Founded { replay: true })
+    );
+    assert_eq!(
+        c.write(found(vec![(
+            t4_founder_pair(1).0,
+            KeyDigest::of_spki(b"conflict").unwrap()
+        )]))
+        .await
+        .1,
+        Some(Outcome::Rejected(Reject::AlreadyFounded))
+    );
+}
+
+async fn assert_t4_post_prune_nodes(
+    c: &Cluster,
+    member_node: crate::cluster::enrollment::NodeId,
+    member_key: KeyDigest,
+) {
+    use crate::cluster::enrollment::PeerRefusal;
+    for i in 0..3 {
+        assert_eq!(
+            c.node(i)
+                .local_authorize([1; 16], member_node, member_key)
+                .await,
+            Err(PeerRefusal::NotMember)
+        );
+        for j in 1..=3 {
+            let (id, key) = t4_founder_pair(j);
+            assert_eq!(c.node(i).local_authorize([1; 16], id, key).await, Ok(()));
+        }
+        let sm = c.node(i).sm.as_ref().unwrap().clone();
+        blocking(move || {
+            let s = sm.0.lock().unwrap();
+            let membership = decode(&s.membership().unwrap().1)?;
+            assert!(registry_covers(&membership, s.state()));
+            let mut state_bytes = Vec::new();
+            crate::cluster::enrollment::codec::encode(s.state(), &mut state_bytes);
+            assert_eq!(&state_bytes[32..34], &[0, 0]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+}
+
+async fn verify_t4_follower_snapshot_catchup(
+    c: &mut Cluster,
+    follower: usize,
+    stopped: openraft::LogId<LeaderId>,
+    member: (crate::cluster::enrollment::NodeId, KeyDigest),
+) -> (openraft::LogId<LeaderId>, usize) {
+    use crate::cluster::enrollment::PeerRefusal;
+    let (member_node, member_key) = member;
+    let leader = c.leader().await;
+    let purged = c
+        .node(leader)
+        .raft
+        .as_ref()
+        .unwrap()
+        .wait(Some(Duration::from_secs(5)))
+        .metrics(
+            |m| m.purged.is_some_and(|p| p.index > stopped.index),
+            "T4 purged beyond follower",
+        )
+        .await
+        .unwrap()
+        .purged
+        .unwrap();
+    assert_eq!(
+        c.router
+            .snapshots_to
+            .lock()
+            .unwrap()
+            .get(&(follower as u64 + 1)),
+        None
+    );
+    c.start(follower).await;
+    c.converge().await;
+    let snapshots = *c
+        .router
+        .snapshots_to
+        .lock()
+        .unwrap()
+        .get(&(follower as u64 + 1))
+        .unwrap();
+    assert!(snapshots >= 1);
+    assert_eq!(
+        c.node(follower)
+            .local_authorize([1; 16], member_node, member_key)
+            .await,
+        Err(PeerRefusal::NotMember)
+    );
+    for j in 1..=3 {
+        let (id, key) = t4_founder_pair(j);
+        assert_eq!(
+            c.node(follower).local_authorize([1; 16], id, key).await,
+            Ok(())
+        );
+    }
+    (purged, snapshots)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     target_os = "windows",
     ignore = "Windows three-node quarantine: docs/reviews/m3-cluster-third-attempt-owner-disposition.md"
 )]
 async fn t4_registry_revocation_snapshot_and_prune() {
-    use crate::cluster::enrollment::{FoundMembers, NodeId, PeerRefusal, TOMBSTONE_MS};
+    use crate::cluster::enrollment::{NodeId, TOMBSTONE_MS};
     timeout(Duration::from_secs(45), async {
         let started = Instant::now();
         let mut c = Cluster::unfounded(Params {
@@ -710,70 +871,8 @@ async fn t4_registry_revocation_snapshot_and_prune() {
             ..Params::default()
         })
         .await;
-        let pair = |n: u8| {
-            (
-                NodeId::new(u64::from(n)).unwrap(),
-                KeyDigest::of_spki(&[250, n]).unwrap(),
-            )
-        };
-        let found = |pairs| Command::Found {
-            cluster: [1; 16],
-            members: FoundMembers::new(pairs).unwrap(),
-            proposed_at_ms: 0,
-        };
-        let invalid = vec![
-            vec![],
-            (1..=17).map(pair).collect(),
-            (1..=64).map(pair).collect(),
-            vec![pair(2), pair(1)],
-            vec![pair(1), (NodeId::new(2).unwrap(), pair(1).1)],
-            vec![pair(4)],
-        ];
-        for pairs in &invalid {
-            let leader = c.leader().await;
-            let sm = c.node(leader).sm.as_ref().unwrap().clone();
-            let before = blocking(move || Ok(sm.0.lock().unwrap().state().clone()))
-                .await
-                .unwrap();
-            assert_eq!(
-                c.write(found(pairs.clone())).await.1,
-                Some(Outcome::Rejected(Reject::BadFounders))
-            );
-            let sm = c.node(c.leader().await).sm.as_ref().unwrap().clone();
-            assert_eq!(
-                blocking(move || Ok(sm.0.lock().unwrap().state().clone()))
-                    .await
-                    .unwrap(),
-                before
-            );
-        }
-        assert_eq!(
-            c.write(founders()).await.1,
-            Some(Outcome::Founded { replay: false })
-        );
-        for pairs in [
-            vec![],
-            (1..=17).map(pair).collect(),
-            (1..=64).map(pair).collect(),
-        ] {
-            assert_eq!(
-                c.write(found(pairs)).await.1,
-                Some(Outcome::Rejected(Reject::BadFounders))
-            );
-        }
-        assert_eq!(
-            c.write(found(vec![pair(1)])).await.1,
-            Some(Outcome::Founded { replay: true })
-        );
-        assert_eq!(
-            c.write(found(vec![(
-                pair(1).0,
-                KeyDigest::of_spki(b"conflict").unwrap()
-            )]))
-            .await
-            .1,
-            Some(Outcome::Rejected(Reject::AlreadyFounded))
-        );
+        assert_t4_invalid_and_idempotent_founding(&c).await;
+
         let code = code(1);
         c.write(mint(&code, 1, 1000)).await;
         let redeem = redeem(&code, 2, 1, 1001);
@@ -821,53 +920,13 @@ async fn t4_registry_revocation_snapshot_and_prune() {
                 Some(Outcome::Rejected(Reject::UnknownCode))
             );
         }
-        let leader = c.leader().await;
-        let purged = c
-            .node(leader)
-            .raft
-            .as_ref()
-            .unwrap()
-            .wait(Some(Duration::from_secs(5)))
-            .metrics(
-                |m| m.purged.is_some_and(|p| p.index > stopped.index),
-                "T4 purged beyond follower",
-            )
-            .await
-            .unwrap()
-            .purged
-            .unwrap();
-        assert_eq!(
-            c.router
-                .snapshots_to
-                .lock()
-                .unwrap()
-                .get(&(follower as u64 + 1)),
-            None
-        );
-        c.start(follower).await;
-        c.converge().await;
-        let snapshots = *c
-            .router
-            .snapshots_to
-            .lock()
-            .unwrap()
-            .get(&(follower as u64 + 1))
-            .unwrap();
-        assert!(snapshots >= 1);
-        assert_eq!(
-            c.node(follower)
-                .local_authorize([1; 16], member_node, member_key)
-                .await,
-            Err(PeerRefusal::NotMember)
-        );
-        for j in 1..=3 {
-            assert_eq!(
-                c.node(follower)
-                    .local_authorize([1; 16], pair(j).0, pair(j).1)
-                    .await,
-                Ok(())
-            );
-        }
+        let (purged, snapshots) = verify_t4_follower_snapshot_catchup(
+            &mut c,
+            follower,
+            stopped,
+            (member_node, member_key),
+        )
+        .await;
         let prune = 1000 + CODE_TTL_MS + TOMBSTONE_MS;
         let mut expired = unknown(220);
         if let Command::Redeem { proposed_at_ms, .. } = &mut expired {
@@ -878,35 +937,7 @@ async fn t4_registry_revocation_snapshot_and_prune() {
             Some(Outcome::Rejected(Reject::UnknownCode))
         );
         c.converge().await;
-        for i in 0..3 {
-            assert_eq!(
-                c.node(i)
-                    .local_authorize([1; 16], member_node, member_key)
-                    .await,
-                Err(PeerRefusal::NotMember)
-            );
-            for j in 1..=3 {
-                assert_eq!(
-                    c.node(i)
-                        .local_authorize([1; 16], pair(j).0, pair(j).1)
-                        .await,
-                    Ok(())
-                );
-            }
-            let sm = c.node(i).sm.as_ref().unwrap().clone();
-            blocking(move || {
-                let s = sm.0.lock().unwrap();
-                let membership = decode(&s.membership().unwrap().1)?;
-                assert!(registry_covers(&membership, s.state()));
-                let mut state_bytes = Vec::new();
-                crate::cluster::enrollment::codec::encode(s.state(), &mut state_bytes);
-                assert_eq!(&state_bytes[32..34], &[0, 0]); // All records pruned.
-                Ok(())
-            })
-            .await
-            .unwrap();
-        }
-        // Every store reopens; convergence compares complete snapshot bytes.
+        assert_t4_post_prune_nodes(&c, member_node, member_key).await;
         for i in 0..3 {
             c.stop(i).await;
         }

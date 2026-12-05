@@ -317,9 +317,9 @@ impl Windows<'_> {
         }
         Ok(Limits {
             inner_caller_free_bytes: inner.caller,
-            inner_total_free_bytes: inner.total_free,
+            inner_total_free_bytes: inner.total_available,
             outer_caller_free_bytes: outer.caller,
-            outer_total_free_bytes: outer.total_free,
+            outer_total_free_bytes: outer.total_available,
             ..*self.limits
         })
     }

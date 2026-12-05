@@ -1629,6 +1629,103 @@ fn block_arg(driver: &str, node: &str, path: &str, read_only: bool) -> Value {
     })
 }
 
+fn expected_boot_purpose_args(
+    phase: Option<InstallerPhase>,
+    linked: bool,
+    pipe: &str,
+) -> Vec<String> {
+    use InstallerPhase::*;
+    const PREFIX_ARGS: &str = concat!(
+        "-no-user-config -nodefaults -display none -serial none -monitor none -accel whpx -S ",
+        "-chardev stdio,id=arxqmp,signal=off -mon chardev=arxqmp,mode=control ",
+        "-netdev user,id=arxnet0,restrict=on,ipv6=off -device virtio-net-pci,netdev=arxnet0 ",
+        "-device virtio-serial-pci,id=arxserial -device",
+    );
+    const MID_ARGS: &str = concat!(
+        r"-L E:\bundle\pc-bios -machine pc-q35-11.1,pflash0=code,pflash1=vars ",
+        "-smp 2 -m 2048 -chardev",
+    );
+    let mut expected: Vec<String> = PREFIX_ARGS
+        .split_ascii_whitespace()
+        .map(str::to_owned)
+        .collect();
+    expected.push(
+        if phase == Some(WindowsSetup) {
+            "virtio-blk-pci,drive=guestdisk"
+        } else {
+            "virtio-blk-pci,drive=guestdisk,bootindex=2"
+        }
+        .into(),
+    );
+    expected.extend(MID_ARGS.split_ascii_whitespace().map(str::to_owned));
+    expected.extend([
+        if phase.is_none() {
+            pipe
+        } else {
+            "null,id=arxguest"
+        }
+        .into(),
+        "-device".into(),
+        "virtserialport,bus=arxserial.0,chardev=arxguest,id=arxguestport,name=org.arxcovo.agent.0"
+            .into(),
+    ]);
+    for spec in [
+        block_arg("raw", "code", r"E:\bundle\code.fd", true),
+        block_arg("raw", "vars", r"D:\vms\vars.fd", false),
+    ] {
+        expected.extend(["-blockdev".into(), spec.to_string()]);
+    }
+    if linked {
+        let mut spec = block_arg("qcow2", "golden", r"D:\vms\golden.qcow2", true);
+        spec["backing"] = Value::Null;
+        expected.extend(["-blockdev".into(), spec.to_string()]);
+    }
+    let mut spec = block_arg("qcow2", "guestdisk", r"D:\vms\current.qcow2", false);
+    spec["backing"] = if linked { json!("golden") } else { Value::Null };
+    expected.extend(["-blockdev".into(), spec.to_string()]);
+    let optical = |expected: &mut Vec<String>, node, path, bus: &str| {
+        expected.extend([
+            "-blockdev".into(),
+            block_arg("raw", node, path, true).to_string(),
+            "-device".into(),
+            format!("ide-cd,drive={node},bus={bus}"),
+        ]);
+    };
+    match phase {
+        Some(UbuntuInstall) => {
+            optical(&mut expected, "osiso", r"E:\iso\ubuntu.iso", "ide.0");
+            optical(&mut expected, "cidata", r"D:\vms\cidata.iso", "ide.1");
+            expected.extend(
+                [
+                    "-kernel",
+                    r"E:\iso\vmlinuz",
+                    "-initrd",
+                    r"E:\iso\initrd",
+                    "-append",
+                    "autoinstall ds=nocloud ---",
+                ]
+                .map(str::to_owned),
+            );
+        }
+        Some(WindowsSetup) => {
+            optical(&mut expected, "osiso", r"E:\iso\windows.iso", "ide.0");
+            expected.extend([
+                "-device".into(),
+                "ich9-ahci,id=arxmedia,bus=pcie.0,addr=0x1e".into(),
+            ]);
+            optical(&mut expected, "answer", r"D:\vms\answer.iso", "arxmedia.0");
+            optical(
+                &mut expected,
+                "drivers",
+                r"E:\iso\drivers.iso",
+                "arxmedia.1",
+            );
+        }
+        None | Some(WindowsFinalize) => {}
+    }
+    expected
+}
+
 #[test]
 fn exact_argv_for_each_boot_purpose() {
     use ArtifactRole::*;
@@ -1702,100 +1799,7 @@ fn exact_argv_for_each_boot_purpose() {
             recipe.backing_header = Some(&header);
         }
         let pipe = format!("pipe,id=arxguest,path={}", serial.basename());
-        let mut expected = [
-            "-no-user-config", "-nodefaults", "-display", "none", "-serial", "none",
-            "-monitor", "none", "-accel", "whpx", "-S", "-chardev",
-            "stdio,id=arxqmp,signal=off", "-mon", "chardev=arxqmp,mode=control",
-            "-netdev", "user,id=arxnet0,restrict=on,ipv6=off",
-            "-device", "virtio-net-pci,netdev=arxnet0",
-            "-device", "virtio-serial-pci,id=arxserial",
-            "-device", if phase == Some(WindowsSetup) {
-                "virtio-blk-pci,drive=guestdisk"
-            } else {
-                "virtio-blk-pci,drive=guestdisk,bootindex=2"
-            },
-            "-L", r"E:\bundle\pc-bios", "-machine", "pc-q35-11.1,pflash0=code,pflash1=vars",
-            "-smp", "2", "-m", "2048", "-chardev",
-            if phase.is_none() { &pipe } else { "null,id=arxguest" },
-            "-device", "virtserialport,bus=arxserial.0,chardev=arxguest,id=arxguestport,name=org.arxcovo.agent.0",
-        ].map(str::to_owned).to_vec();
-        for spec in [
-            block_arg("raw", "code", r"E:\bundle\code.fd", true),
-            block_arg("raw", "vars", r"D:\vms\vars.fd", false),
-        ] {
-            expected.extend(["-blockdev".into(), spec.to_string()]);
-        }
-        if linked {
-            let mut spec = block_arg("qcow2", "golden", r"D:\vms\golden.qcow2", true);
-            spec["backing"] = Value::Null;
-            expected.extend(["-blockdev".into(), spec.to_string()]);
-        }
-        let mut spec = block_arg("qcow2", "guestdisk", r"D:\vms\current.qcow2", false);
-        spec["backing"] = if linked { json!("golden") } else { Value::Null };
-        expected.extend(["-blockdev".into(), spec.to_string()]);
-        let mut optical = |node, path, device: &str| {
-            expected.extend([
-                "-blockdev".into(),
-                block_arg("raw", node, path, true).to_string(),
-                "-device".into(),
-                device.into(),
-            ]);
-        };
-        match phase {
-            Some(UbuntuInstall) => {
-                optical(
-                    "osiso",
-                    r"E:\iso\ubuntu.iso",
-                    "ide-cd,drive=osiso,bus=ide.0",
-                );
-                optical(
-                    "cidata",
-                    r"D:\vms\cidata.iso",
-                    "ide-cd,drive=cidata,bus=ide.1",
-                );
-                expected.extend(
-                    [
-                        "-kernel",
-                        r"E:\iso\vmlinuz",
-                        "-initrd",
-                        r"E:\iso\initrd",
-                        "-append",
-                        "autoinstall ds=nocloud ---",
-                    ]
-                    .map(str::to_owned),
-                );
-            }
-            Some(WindowsSetup) => {
-                optical(
-                    "osiso",
-                    r"E:\iso\windows.iso",
-                    "ide-cd,drive=osiso,bus=ide.0",
-                );
-                expected.extend(
-                    ["-device", "ich9-ahci,id=arxmedia,bus=pcie.0,addr=0x1e"].map(str::to_owned),
-                );
-                for (node, path, device) in [
-                    (
-                        "answer",
-                        r"D:\vms\answer.iso",
-                        "ide-cd,drive=answer,bus=arxmedia.0",
-                    ),
-                    (
-                        "drivers",
-                        r"E:\iso\drivers.iso",
-                        "ide-cd,drive=drivers,bus=arxmedia.1",
-                    ),
-                ] {
-                    expected.extend([
-                        "-blockdev".into(),
-                        block_arg("raw", node, path, true).to_string(),
-                        "-device".into(),
-                        device.into(),
-                    ]);
-                }
-            }
-            None | Some(WindowsFinalize) => {}
-        }
+        let expected = expected_boot_purpose_args(phase, linked, &pipe);
         let plan = recipe.plan().unwrap();
         assert_eq!(
             plan.kind(),

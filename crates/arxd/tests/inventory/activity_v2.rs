@@ -301,40 +301,134 @@ fn call(value: &Value) -> CallToolRequestParams {
 fn content(response: &rmcp::model::CallToolResult) -> Value {
     serde_json::from_str(&response.content[0].as_text().unwrap().text).unwrap()
 }
+fn seed_activity_visibility_rows(dir: &std::path::Path, store: &Activity) {
+    for _ in 0..51 {
+        let id = store.start("test-agent", "discover_tools").unwrap();
+        let m = Metadata {
+            identity_mode: Some(arxd::store::IdentityMode::DedicatedAccount),
+            argc: Some(128),
+            observed_kind: Some(arxd::store::ObservedKind::WindowsSid),
+            observed_id: Some(format!(
+                "S-1-281474976710655-{}",
+                ["4294967295"; 15].join("-")
+            )),
+            rights: Some(arxd::store::Rights::Standard),
+            reason: Some(arxd::store::Reason::CleanupUnconfirmed),
+            program: Some(arxd::store::Program::QemuSystemX8664),
+            observed_gid: Some(u32::MAX),
+            integrity_rid: Some(u32::MAX),
+            elevation: Some(true),
+            identity_matches_pin: Some(false),
+            observation_point: Some(arxd::store::ObservationPoint::PostSwitch),
+            exit_code: Some(i32::MIN),
+            tree_boundary: Some(arxd::store::TreeBoundary::MacUidSweep),
+            cleanup_confirmed: Some(false),
+            stop_reason: Some(StopReason::OutputLimit),
+        };
+        store.finish_typed(id, Outcome::Failed, &m).unwrap();
+    }
+    store.start("other-agent", "run_command").unwrap();
+    store.start_lifecycle(Lifecycle::Start).unwrap();
+    db(dir).execute_batch("UPDATE activity SET id=id+9223372036854775600,started_at_ms=253402300799999,finished_at_ms=253402300799999").unwrap();
+}
+
+async fn assert_activity_rejected_args_and_storage_triggers(
+    dir: &std::path::Path,
+    peer: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    local: bool,
+) {
+    for bad in [
+        json!({"limit":0}),
+        json!({"limit":51}),
+        json!({"before_id":0}),
+        json!({"before_id":-1}),
+        json!({"limit":1.5}),
+        json!({"include_reads":"true"}),
+        json!({"before_id":null}),
+        json!({"principal":"SECRET-MARKER"}),
+    ] {
+        let before = db(dir)
+            .query_row("SELECT max(id) FROM activity", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+        assert!(peer.call_tool(call(&bad)).await.is_err());
+        let rejected: (i64, String, String) = db(dir)
+            .query_row(
+                "SELECT id,tool,outcome FROM activity ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(rejected.0 > before);
+        assert_eq!(rejected.1, "list_activity");
+        assert_eq!(rejected.2, "rejected");
+    }
+    assert!(
+        peer.call_tool(CallToolRequestParams::new("SECRET-MARKER"))
+            .await
+            .is_err()
+    );
+    let db = db(dir);
+    assert_eq!(
+        db.query_row(
+            "SELECT tool FROM activity ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "unknown_tool"
+    );
+    let read = content(
+        &peer
+            .call_tool(call(&json!({"include_reads":true,"limit":1})))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(read["activities"][0]["tool"], "unknown_tool");
+    db.execute_batch("CREATE TRIGGER fail_start BEFORE INSERT ON activity BEGIN SELECT RAISE(FAIL,'injected'); END;").unwrap();
+    assert!(
+        peer.call_tool(call(&json!({})))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("activity unavailable")
+    );
+    db.execute_batch("DROP TRIGGER fail_start; CREATE TRIGGER fail_finish BEFORE UPDATE ON activity BEGIN SELECT RAISE(FAIL,'injected'); END;").unwrap();
+    if local {
+        // A live SDK session must outlive the helper's former 15-second
+        // subprocess lifetime, including its two-second diagnostic read.
+        tokio::time::sleep(std::time::Duration::from_secs(18)).await;
+    }
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        peer.call_tool(call(&json!({}))),
+    )
+    .await
+    .expect("finish failure must produce a bounded SDK response")
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("activity unavailable")
+            && !error.contains("activities")
+            && !error.contains("SECRET-MARKER")
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT outcome FROM activity ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "started"
+    );
+}
+
 #[tokio::test]
 async fn sdk_http_and_real_stdio_activity_visibility_storage_failures_and_bounds() {
     for local in [false, true] {
         let dir = private_dir();
         let (mut cfg, token) = config(dir.path());
         let store = Arc::new(Activity::open(dir.path()).unwrap());
-        for _ in 0..51 {
-            let id = store.start("test-agent", "discover_tools").unwrap();
-            let m = Metadata {
-                identity_mode: Some(arxd::store::IdentityMode::DedicatedAccount),
-                argc: Some(128),
-                observed_kind: Some(arxd::store::ObservedKind::WindowsSid),
-                observed_id: Some(format!(
-                    "S-1-281474976710655-{}",
-                    ["4294967295"; 15].join("-")
-                )),
-                rights: Some(arxd::store::Rights::Standard),
-                reason: Some(arxd::store::Reason::CleanupUnconfirmed),
-                program: Some(arxd::store::Program::QemuSystemX8664),
-                observed_gid: Some(u32::MAX),
-                integrity_rid: Some(u32::MAX),
-                elevation: Some(true),
-                identity_matches_pin: Some(false),
-                observation_point: Some(arxd::store::ObservationPoint::PostSwitch),
-                exit_code: Some(i32::MIN),
-                tree_boundary: Some(arxd::store::TreeBoundary::MacUidSweep),
-                cleanup_confirmed: Some(false),
-                stop_reason: Some(StopReason::OutputLimit),
-            };
-            store.finish_typed(id, Outcome::Failed, &m).unwrap();
-        }
-        store.start("other-agent", "run_command").unwrap();
-        store.start_lifecycle(Lifecycle::Start).unwrap();
-        db(dir.path()).execute_batch("UPDATE activity SET id=id+9223372036854775600,started_at_ms=253402300799999,finished_at_ms=253402300799999").unwrap();
+        seed_activity_visibility_rows(dir.path(), &store);
 
         let (peer, task) = if local {
             let endpoint = fixture_endpoint(dir.path());
@@ -387,89 +481,7 @@ async fn sdk_http_and_real_stdio_activity_visibility_storage_failures_and_bounds
                 .len(),
             20
         );
-        for bad in [
-            json!({"limit":0}),
-            json!({"limit":51}),
-            json!({"before_id":0}),
-            json!({"before_id":-1}),
-            json!({"limit":1.5}),
-            json!({"include_reads":"true"}),
-            json!({"before_id":null}),
-            json!({"principal":"SECRET-MARKER"}),
-        ] {
-            let before = db(dir.path())
-                .query_row("SELECT max(id) FROM activity", [], |r| r.get::<_, i64>(0))
-                .unwrap();
-            assert!(peer.call_tool(call(&bad)).await.is_err());
-            let rejected: (i64, String, String) = db(dir.path())
-                .query_row(
-                    "SELECT id,tool,outcome FROM activity ORDER BY id DESC LIMIT 1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .unwrap();
-            assert!(rejected.0 > before);
-            assert_eq!(rejected.1, "list_activity");
-            assert_eq!(rejected.2, "rejected");
-        }
-        assert!(
-            peer.call_tool(CallToolRequestParams::new("SECRET-MARKER"))
-                .await
-                .is_err()
-        );
-        let db = db(dir.path());
-        assert_eq!(
-            db.query_row(
-                "SELECT tool FROM activity ORDER BY id DESC LIMIT 1",
-                [],
-                |r| r.get::<_, String>(0)
-            )
-            .unwrap(),
-            "unknown_tool"
-        );
-        let read = content(
-            &peer
-                .call_tool(call(&json!({"include_reads":true,"limit":1})))
-                .await
-                .unwrap(),
-        );
-        assert_eq!(read["activities"][0]["tool"], "unknown_tool");
-        db.execute_batch("CREATE TRIGGER fail_start BEFORE INSERT ON activity BEGIN SELECT RAISE(FAIL,'injected'); END;").unwrap();
-        assert!(
-            peer.call_tool(call(&json!({})))
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("activity unavailable")
-        );
-        db.execute_batch("DROP TRIGGER fail_start; CREATE TRIGGER fail_finish BEFORE UPDATE ON activity BEGIN SELECT RAISE(FAIL,'injected'); END;").unwrap();
-        if local {
-            // A live SDK session must outlive the helper's former 15-second
-            // subprocess lifetime, including its two-second diagnostic read.
-            tokio::time::sleep(std::time::Duration::from_secs(18)).await;
-        }
-        let error = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            peer.call_tool(call(&json!({}))),
-        )
-        .await
-        .expect("finish failure must produce a bounded SDK response")
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("activity unavailable")
-                && !error.contains("activities")
-                && !error.contains("SECRET-MARKER")
-        );
-        assert_eq!(
-            db.query_row(
-                "SELECT outcome FROM activity ORDER BY id DESC LIMIT 1",
-                [],
-                |r| r.get::<_, String>(0)
-            )
-            .unwrap(),
-            "started"
-        );
+        assert_activity_rejected_args_and_storage_triggers(dir.path(), &peer, local).await;
         peer.cancel().await.unwrap();
         task.abort();
         let _ = task.await;
