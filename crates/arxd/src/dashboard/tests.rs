@@ -1274,6 +1274,44 @@ async fn assert_host_routes_degraded(f: &Fixture, cookie: &str, model: Option<&s
 mod cpu_display {
     use super::*;
 
+    #[test]
+    fn model_keeps_the_longest_prefix_within_128_utf16_units() {
+        let exact = format!("{}\u{1f4bb}", "x".repeat(126));
+        let model = format!("{exact}y");
+        assert_eq!(
+            read::cpu_object_for_test(&model, 8, None)["model"],
+            json!(exact)
+        );
+
+        let prefix = "x".repeat(127);
+        let model = format!("{prefix}\u{1f4bb}y");
+        assert_eq!(
+            read::cpu_object_for_test(&model, 8, None)["model"],
+            json!(prefix)
+        );
+    }
+
+    #[test]
+    fn cores_are_clamped_at_both_display_bounds() {
+        for (cores, displayed) in [(0, 1), (1, 1), (8, 8), (4096, 4096), (4097, 4096)] {
+            assert_eq!(
+                read::cpu_object_for_test("CPU", cores, None)["cores"],
+                json!(displayed),
+                "for {cores} input cores"
+            );
+        }
+    }
+
+    #[test]
+    fn usage_is_a_number_or_json_null() {
+        for (used, expected) in [(Some(37.4), json!(37.4)), (None, serde_json::Value::Null)] {
+            assert_eq!(
+                read::cpu_object_for_test("CPU", 8, used),
+                json!({"model": "CPU", "cores": 8, "usedPercent": expected})
+            );
+        }
+    }
+
     #[tokio::test]
     async fn host_reads_never_wait_for_an_in_flight_refresh() {
         let (release, gate) = std::sync::mpsc::channel();
