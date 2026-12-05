@@ -138,19 +138,7 @@ impl<C: Clock> VmController<C> {
             let claim = if matches!(request, Request::Delete(_)) {
                 DiskClaim::default()
             } else {
-                use super::super::static_web::FullCopyReservation;
-                let Some(claim) = (FullCopyReservation {
-                    qcow2_bytes: source.1[0].pin.size,
-                    qcow2_growth_bytes: if matches!(request, Request::Restore(_)) {
-                        1 << 20
-                    } else {
-                        0
-                    },
-                    vars_bytes: source.1[1].pin.size,
-                    metadata_bytes: 4096,
-                    staging_bytes: 65536,
-                })
-                .checked_claim() else {
+                let Some(claim) = snapshot_copy_claim(request, &source) else {
                     return Ok(Err(Refusal::Disk));
                 };
                 let capacity = match self.policy.host(host, resources) {
@@ -164,7 +152,7 @@ impl<C: Clock> VmController<C> {
             };
             let worker = self.worker(clock, 15 * 60)?;
             let (work, reference) = snapshot::reserve(
-                db, vm, is_static, binding, request, active, source, claim, now,
+                db, vm, is_static, &binding, request, &active, source, claim, now,
             )?;
             // Only a TEST copy carries native effect authority. Static
             // snapshots and deletions keep their own routes (I22).
@@ -311,4 +299,26 @@ impl<C: Clock> VmController<C> {
         self.store
             .transact(|db| store::snapshot::fail_copy(db, work, leaves, utc(self.clock.now())?))
     }
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn snapshot_copy_claim(
+    request: &super::super::snapshot::Request,
+    source: &store::snapshot::Pair,
+) -> Option<DiskClaim> {
+    use super::super::{snapshot::Request, static_web::FullCopyReservation};
+
+    let (_, [disk, vars]) = source;
+    FullCopyReservation {
+        qcow2_bytes: disk.pin.size,
+        qcow2_growth_bytes: if matches!(request, Request::Restore(_)) {
+            1 << 20
+        } else {
+            0
+        },
+        vars_bytes: vars.pin.size,
+        metadata_bytes: 4096,
+        staging_bytes: 65536,
+    }
+    .checked_claim()
 }
