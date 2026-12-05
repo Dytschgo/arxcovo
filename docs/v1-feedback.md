@@ -21,7 +21,7 @@ Copy and fill in these six fields. **Never paste secrets or private identifiers*
 ### v1 feedback report
 
 - **Pinned build SHA:** `<40-char SHA of the build actually tested; initial pin df94760138d25082c0d8dbaa9b57936fe0c2b94c>`
-- **Checklist step:** `<e.g. M2.3, M6.1, SV.1, or Install step 3.3>`
+- **Checklist step:** `<e.g. M2.3, M6.1 (Foreground or Installed), SV.1, or Install step 4.2>`
 - **What happened vs. what was expected:**
   - Expected: `<expected sanitized outcome or fixed status field>`
   - Observed: `<observed sanitized outcome or fixed status field; keep private values local>`
@@ -66,4 +66,8 @@ In practice:
 1. The coordinator files or assigns a normal **one-concern PR** on `main` with a meaningful regression test reproducing the reported failure (`AGENTS.md`).
 2. The PR passes all required CI checks and receives an authoritative `agent-review` from an **independent reviewer** separate from the builder. Only the coordinator merges.
 3. Once `main` CI on the merged commit is green, the coordinator proposes a **re-pin** (green `main` SHA, CI run, and short changelog since the previous pin) between your test sessions.
-4. After you accept a re-pin proposal, check out the new SHA in `D:\ArxcovoOwnerTest\src`, rebuild, and verify the foreground or installed test artifacts against that pin. For an installed service re-pin, follow the documented stop-and-replacement procedure in `docs/service-install.md` (§ "Windows service dashboard and owner-session profile (ADR 0086)" & § "Start, stop and reboot") — stop the service, move the old dashboard tree out before staging the replacement, and if service files changed run `service uninstall` with the old binary before replacing the executable and re-running `service install` — preserving retained config and activity state. Record the new installed binary SHA-256 and dashboard manifest locally before resuming testing.
+4. After you accept a re-pin proposal, follow **[Step 4.4 (Retained-state restart, same-pin re-install, re-pin & partial-install recovery)](owner-test-kit.md#step-44--retained-state-restart-same-pin-re-install-re-pin--partial-install-recovery)** and `docs/service-install.md` (§ "Windows service dashboard and owner-session profile (ADR 0086)" & § "Start, stop and reboot"):
+   - Verify ownership and the old binary hash before mutating anything; stop immediately on foreign or ambiguous state.
+   - Check out the new SHA cleanly in `D:\ArxcovoOwnerTest\src`, rebuild with the D: scratch prelude, and generate the new `BinarySha256` and `UiManifestSha256` receipt.
+   - For an installed service re-pin, stop with the old binary (and uninstall with the old binary if service registration changed), move the old `dashboard` tree out before staging the verified replacement, replace `arxd.exe` by copy, re-install/start while preserving retained `C:\ProgramData\Arxcovo\` state, and complete post-start image/session/listener attribution before resuming testing.
+   - Record the new installed binary hash and dashboard manifest digest locally before resuming testing.
