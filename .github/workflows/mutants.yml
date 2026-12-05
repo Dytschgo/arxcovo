@@ -41,6 +41,7 @@ on:
           - dashboard-cpu-history
           - dashboard-cpu-display
           - dashboard-disk-display
+          - dashboard-asset-mime
           - compose-layout
           - compose-base64-encoder
 permissions:

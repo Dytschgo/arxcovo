@@ -299,6 +299,11 @@ red time.
   fixtures. The function sums total and free space with saturation, caps
   both sums at the dashboard's safe integer limit, and reports a null cap.
 
+  `dashboard-asset-mime` measures only `mime` in
+  `crates/arxd/src/dashboard/assets.rs` on one Windows shard. Its judge is
+  `dashboard::assets::tests::`. It checks the content type returned for
+  synthetic filenames without loading or serving assets.
+
   The `compose-base64-encoder` scope measures standard padded Base64 output
   from the `encode_base64` function in `crates/arx-guest/src/compose/codec.rs`
   across two Linux shards. Its judge is `cargo test -p arx-guest --lib

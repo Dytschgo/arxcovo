@@ -26,6 +26,7 @@ BACKUP_PINS = {
 VAULT_FILES = "crates/arxd/src/vault/files.rs"
 CPU_HISTORY = "crates/arxd/src/dashboard/cpu_history.rs"
 DASHBOARD_READ = "crates/arxd/src/dashboard/read.rs"
+DASHBOARD_ASSETS = "crates/arxd/src/dashboard/assets.rs"
 COMPOSE_LAYOUT = "crates/arx-guest/src/compose/layout.rs"
 COMPOSE_CODEC = "crates/arx-guest/src/compose/codec.rs"
 VAULT_FILES_PIN = {
@@ -440,6 +441,16 @@ SCOPES = {
         "covers": "Dashboard disk JSON: saturating total and free byte sums, safe integer cap, and null capacity",
         "shards": 1,
         "platform": LINUX,
+    },
+    "dashboard-asset-mime": {
+        "package": "arxd",
+        "files": [DASHBOARD_ASSETS],
+        "tests": [],
+        "lib_tests": "dashboard::assets::tests::",
+        "include_re": mutation_labels(DASHBOARD_ASSETS, "mime"),
+        "covers": "Dashboard asset filename extension to content type mapping",
+        "shards": 1,
+        "platform": WINDOWS,
     },
     "compose-layout": {
         "package": "arx-guest",
