@@ -69,8 +69,8 @@ struct Fixture {
     reaped: Option<ReapEvidence>,
     start_delay: Duration,
     reap_delay: Duration,
-    wrong_owner: bool,
-    wrong_image: bool,
+    reported_uids: Option<[u32; 3]>,
+    reported_executable: Option<ArtifactPin>,
     lost_after_greeting: bool,
     probes: usize,
     starts: usize,
@@ -95,7 +95,7 @@ impl HeldChild for Fixture {
                 owner.uid += 1;
                 now
             }
-            OwnerProof::Stale => now - Duration::from_secs(1),
+            OwnerProof::Stale => now.checked_sub(Duration::from_secs(1)).unwrap(),
             OwnerProof::Future => now + Duration::from_secs(1),
             OwnerProof::Stall => pending().await,
         };
@@ -129,11 +129,6 @@ impl HeldChild for Fixture {
         self.held = Some((image, firmware));
         let commands = self.commands.clone();
         let behavior = self.start;
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let qmp_peer = {
-            qmp_peer.set_nonblocking(true).unwrap();
-            tokio::net::UnixStream::from_std(qmp_peer).unwrap()
-        };
         self.peer.0 = Some(tokio::spawn(async move {
             serve(qmp_peer, &commands, behavior).await
         }));
@@ -149,15 +144,10 @@ impl HeldChild for Fixture {
         if self.lost_after_greeting && self.observations > 1 {
             return None;
         }
-        let uids = if self.wrong_owner {
-            [OWNER.uid, OWNER.uid, 0]
-        } else {
-            [OWNER.uid; 3]
-        };
         Some(ChildObservation {
-            uids,
+            uids: self.reported_uids.unwrap_or([OWNER.uid; 3]),
             gids: [OWNER.gid; 3],
-            executable: pin(if self.wrong_image { FIRMWARE } else { IMAGE }),
+            executable: self.reported_executable.unwrap_or_else(|| pin(IMAGE)),
         })
     }
 
@@ -354,12 +344,37 @@ fn rejects_unpinned_or_out_of_bound_held_bytes() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
-async fn native_transport_is_an_unnamed_socket_pair() {
+async fn native_transport_exchanges_prelaunch_qmp_on_the_live_clock() {
     let (parent, child) = private_pair().unwrap();
     assert!(parent.local_addr().unwrap().is_unnamed());
     assert!(parent.peer_addr().unwrap().is_unnamed());
     assert!(child.local_addr().unwrap().is_unnamed());
     assert!(child.peer_addr().unwrap().is_unnamed());
+
+    child.set_nonblocking(true).unwrap();
+    let child = tokio::net::UnixStream::from_std(child).unwrap();
+    let commands = Mutex::new(Vec::new());
+    let cutoff = Instant::now() + SETUP;
+    let cancel = Shutdown::default();
+    let (reader, writer) = split(parent);
+    let ((), pause_intact) = timeout_at(cutoff, async {
+        tokio::join!(
+            async {
+                let mut qmp = Qmp::handshake_prelaunch(reader, writer, &cancel, cutoff)
+                    .await
+                    .unwrap();
+                qmp.observe_kvm_prelaunch(&cancel, cutoff).await.unwrap();
+            },
+            serve(child, &commands, Start::Kvm),
+        )
+    })
+    .await
+    .expect("Unix socket exchange and EOF before the live cutoff");
+    assert!(pause_intact);
+    assert_eq!(
+        *commands.lock().unwrap(),
+        [CAPABILITIES, ACCELERATORS, STATUS]
+    );
 }
 
 #[tokio::test]
@@ -445,11 +460,11 @@ async fn root_or_closed_cutoff_or_cancelled_request_cannot_probe_or_launch() {
 async fn child_identity_is_required_before_handshake_and_after_qmp_evidence() {
     for fixture in [
         Fixture {
-            wrong_owner: true,
+            reported_uids: Some([OWNER.uid, OWNER.uid, 0]),
             ..Fixture::default()
         },
         Fixture {
-            wrong_image: true,
+            reported_executable: Some(pin(FIRMWARE)),
             ..Fixture::default()
         },
         Fixture {

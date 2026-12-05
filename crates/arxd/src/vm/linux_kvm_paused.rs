@@ -136,26 +136,21 @@ pub(super) struct ChildObservation {
     pub executable: ArtifactPin,
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(not(test))]
 type ChildTransport = std::os::unix::net::UnixStream;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(not(test))]
 type ParentTransport = tokio::net::UnixStream;
-#[cfg(all(test, not(all(target_os = "linux", target_arch = "x86_64"))))]
+#[cfg(test)]
 type ChildTransport = tokio::io::DuplexStream;
-#[cfg(all(test, not(all(target_os = "linux", target_arch = "x86_64"))))]
+#[cfg(test)]
 type ParentTransport = tokio::io::DuplexStream;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn private_pair() -> io::Result<(ParentTransport, ChildTransport)> {
+fn private_pair() -> io::Result<(tokio::net::UnixStream, std::os::unix::net::UnixStream)> {
     // No listener or filesystem name. Only the parent end is nonblocking.
-    let (parent, child) = ChildTransport::pair()?;
+    let (parent, child) = std::os::unix::net::UnixStream::pair()?;
     parent.set_nonblocking(true)?;
-    Ok((ParentTransport::from_std(parent)?, child))
-}
-
-#[cfg(all(test, not(all(target_os = "linux", target_arch = "x86_64"))))]
-fn private_pair() -> io::Result<(ParentTransport, ChildTransport)> {
-    Ok(tokio::io::duplex(4096))
+    Ok((tokio::net::UnixStream::from_std(parent)?, child))
 }
 
 /// Independent cleanup evidence for the retained child. The pause result
@@ -284,7 +279,12 @@ pub(super) async fn qualify<C: HeldChild>(
     cancel: &Shutdown,
     cutoff: Instant,
 ) -> Result<(), Refusal> {
-    qualify_with_transport(custody, assets, owner, cancel, cutoff, private_pair).await
+    #[cfg(not(test))]
+    let pair = private_pair;
+    // Tokio's auto-advancing test clock can outrun kernel socket readiness.
+    #[cfg(test)]
+    let pair = || Ok(tokio::io::duplex(4096));
+    qualify_with_transport(custody, assets, owner, cancel, cutoff, pair).await
 }
 
 async fn qualify_with_transport<C: HeldChild>(
