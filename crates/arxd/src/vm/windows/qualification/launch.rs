@@ -363,8 +363,8 @@ fn recipe_live(baseline: &Baseline, peak: u64, allocated: u64) -> Result<Instant
     if free.total != scope.recipe.limits.inner_total_bytes
         || peak > scope.recipe.limits.disk_budget_bytes
         || allocated > peak
-        || free.caller.min(free.total_free) < peak.saturating_sub(allocated)
-        || outer.caller.min(outer.total_free) < OUTER_FLOOR
+        || free.caller.min(free.total_available) < peak.saturating_sub(allocated)
+        || outer.caller.min(outer.total_available) < OUTER_FLOOR
         || !still_bound(&MountManager, &scope.recipe.volume)
         || !still_bound(&MountManager, &held.volumes[1])
         || !scope.aggregate_reservation_within_cap(trial, 0)
@@ -666,6 +666,60 @@ struct BootFiles {
 }
 
 impl RecipeCommands<'_> {
+    async fn drive_active_boot(
+        &self,
+        mut active: QualifierLaunch<'_>,
+        io: BootIo,
+        serial: &SerialName,
+        check: impl for<'a> FnOnce(
+            &'a mut SerialGuest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), NativeRefusal>> + 'a>,
+        >,
+    ) -> Result<Option<offline_read::ReleasedPair>, NativeRefusal> {
+        let reason = NativeRefusal::InstallerPhaseUnavailable;
+        let running = Box::pin(self.watch(async {
+            Ok(active
+                .core
+                .boot(
+                    Some((&self.baseline.held.token, serial)),
+                    io,
+                    self.cancel,
+                    || self.live(),
+                    || true,
+                )
+                .await)
+        }))
+        .await;
+        match running {
+            Ok(Ok(BootOutcome::InstallerReleased(pair, _))) => Ok(pair),
+            Ok(Ok(BootOutcome::Installed(channel))) => {
+                let (qmp, mut guest) = *channel;
+                let tested = self.watch(check(&mut guest)).await;
+                drop(guest);
+                let released = active
+                    .core
+                    .stop(tested.as_ref().ok().map(|()| qmp), self.cancel, || true)
+                    .await;
+                if released != StopDisposition::CleanRelease {
+                    return Err(reason);
+                }
+                tested?;
+                Ok(None)
+            }
+            Ok(Err(BootFailure::Native(error))) | Err(error) => {
+                active.core.stop(None, self.cancel, || true).await;
+                Err(error)
+            }
+            Ok(Err(BootFailure::Installer(error, _))) => {
+                if error.recovery == StopDisposition::ChargedQuarantine {
+                    return Err(NativeRefusal::PathCustodyUnverified);
+                }
+                Err(reason)
+            }
+        }
+    }
+
     async fn install_or_boot(
         &self,
         files: BootFiles,
@@ -774,47 +828,8 @@ impl RecipeCommands<'_> {
             .chain(backing)
             .chain(media.into_iter().map(|(_, pin)| pin))
             .collect();
-        let (mut active, io) = self.command(plan, pins, generation, stage, finalization_slots)?;
-        let running = Box::pin(self.watch(async {
-            Ok(active
-                .core
-                .boot(
-                    Some((&self.baseline.held.token, &serial)),
-                    io,
-                    self.cancel,
-                    || self.live(),
-                    || true,
-                )
-                .await)
-        }))
-        .await;
-        match running {
-            Ok(Ok(BootOutcome::InstallerReleased(pair, _))) => Ok(pair),
-            Ok(Ok(BootOutcome::Installed(channel))) => {
-                let (qmp, mut guest) = *channel;
-                let tested = self.watch(check(&mut guest)).await;
-                drop(guest);
-                let released = active
-                    .core
-                    .stop(tested.as_ref().ok().map(|()| qmp), self.cancel, || true)
-                    .await;
-                if released != StopDisposition::CleanRelease {
-                    return Err(reason);
-                }
-                tested?;
-                Ok(None)
-            }
-            Ok(Err(BootFailure::Native(error))) | Err(error) => {
-                active.core.stop(None, self.cancel, || true).await;
-                Err(error)
-            }
-            Ok(Err(BootFailure::Installer(error, _))) => {
-                if error.recovery == StopDisposition::ChargedQuarantine {
-                    return Err(NativeRefusal::PathCustodyUnverified);
-                }
-                Err(reason)
-            }
-        }
+        let (active, io) = self.command(plan, pins, generation, stage, finalization_slots)?;
+        self.drive_active_boot(active, io, &serial, check).await
     }
 
     async fn watch<T>(
@@ -885,129 +900,33 @@ fn cleaned_workspace(
     sink::discard(&workspace.charge).map_err(|_| reason)
 }
 
-pub(super) async fn run_ubuntu(
-    baseline: &Baseline,
-    cancel: &Shutdown,
-) -> Result<RecipeProbe, NativeRefusal> {
-    use crate::vm::qualification_record::Observation;
-    use crate::vm::runtime::{InstallerBudget, InstallerPhase, InstallerRecipe};
+async fn verify_ubuntu_installed_overlay(
+    commands: &RecipeCommands<'_>,
+    workspace: &QualifiedWorkspace,
+    input: &super::test::NetworkInputs,
+    disk_path: &LocalPath,
+    golden: &mut PathPin,
+    golden_vars: &mut PathPin,
+    pinned: (ArtifactPin, ArtifactPin),
+) -> Result<(FileIdentity, FileIdentity, [u8; 16]), NativeRefusal> {
     use crate::vm::template::{UBUNTU_DETACHED_HEALTH, installed_witness_script};
     use arx_guest::protocol::ScriptStatus;
-    use sha2::{Digest, Sha256};
-
     const DISK: u64 = 24 * GIB;
-    const PEAK: u64 = 51 * GIB;
-    const LIMIT: Duration = Duration::from_mins(65);
     let reason = NativeRefusal::InstallerPhaseUnavailable;
-    let held = &baseline.held;
-    if !held.full_test {
-        return Err(NativeRefusal::QualificationMissing);
-    }
-    let input = held.network.as_ref().ok_or(reason)?;
-    let guest = held.ubuntu_guest.as_ref().map_err(|reason| *reason)?;
-    let bundle = held.bundle.as_ref().ok_or(reason)?;
-    let budget = InstallerBudget::start(InstallerRecipe::Ubuntu);
-    let deadline = budget.clip(LIMIT);
-    let workspace = QualifiedWorkspace::claim(baseline, "ubuntu", PEAK)?;
-    let cwd = held.trial.path.join("paused-cwd").map_err(|_| reason)?;
-    let commands = RecipeCommands {
-        baseline,
-        workspace: &workspace,
-        bundle,
-        cwd,
-        peak: PEAK,
-        cancel,
-        deadline,
-    };
-    commands.live()?;
-
-    let [iso, kernel, initrd] = &input.media;
-    let firmware = stock_asset(
-        bundle,
-        "share/edk2-x86_64-code.fd",
-        16 << 20,
-        deadline.into_std(),
-    )?;
-    let vars_seed = stock_asset(
-        bundle,
-        "share/edk2-i386-vars.fd",
-        16 << 20,
-        deadline.into_std(),
-    )?;
-    let receipt = stock_asset(bundle, "RECEIPT.txt", 16 << 10, deadline.into_std())?;
-    let (identity, seed_bytes) = prepare_ubuntu(
-        [iso, kernel, initrd],
-        [&firmware, &vars_seed, &receipt],
-        guest,
-        baseline.run(),
-    )?;
-    commands.live()?;
-
-    let staged = workspace.stage_bytes("ubuntu-cidata.iso", &seed_bytes)?;
-    let seed_id = staged.identity;
-    let seed_path = staged.path.clone();
-    drop(staged);
-    let mut seed = open_material(&seed_path, Some(seed_id), false)?;
-    let seeded = hash_at_rest(&mut seed, 40 << 20, deadline.into_std())?;
-    let seed_sha: [u8; 32] = Sha256::digest(&seed_bytes).into();
-    if seeded.sha256 != seed_sha {
-        return Err(reason);
-    }
-    let vars = workspace.stage_bytes("ubuntu-vars.fd", &held_bytes(&vars_seed, 16 << 20)?)?;
-    let vars_id = vars.identity;
-    let vars_path = vars.path.clone();
-    let (disk, disk_id) = commands.make_disk("ubuntu.qcow2", DISK, None, 1).await?;
-    let disk_path = disk.path.clone();
-    let stage = budget
-        .stage(InstallerPhase::UbuntuInstall, LIMIT)
-        .ok_or(reason)?;
-    Box::pin(commands.install_or_boot(
-        BootFiles {
-            disk,
-            vars,
-            backing: None,
-            media: vec![
-                (
-                    ArtifactRole::UbuntuInstallIso,
-                    bound_pin(&iso.path, iso, 8 * GIB)?,
-                ),
-                (ArtifactRole::UbuntuCidata, seed),
-                (
-                    ArtifactRole::UbuntuKernel,
-                    bound_pin(&kernel.path, kernel, 64 << 20)?,
-                ),
-                (
-                    ArtifactRole::UbuntuInitrd,
-                    bound_pin(&initrd.path, initrd, 512 << 20)?,
-                ),
-            ],
-        },
-        Some(stage),
-        None,
-        2,
-        |_| Box::pin(async { Err(NativeRefusal::InstallerPhaseMismatch) }),
-    ))
-    .await?;
-
-    let mut golden = open_material(&disk_path, Some(disk_id), false)?;
-    let mut golden_vars = open_material(&vars_path, Some(vars_id), false)?;
-    let pinned_disk = hash_at_rest(&mut golden, DISK + GIB, deadline.into_std())?;
-    let pinned_vars = hash_at_rest(&mut golden_vars, 16 << 20, deadline.into_std())?;
-    commands.inspect_golden(&golden, DISK, 5).await?;
+    let (pinned_disk, pinned_vars) = pinned;
+    commands.inspect_golden(golden, DISK, 5).await?;
     let (overlay, overlay_id) = commands
         .make_disk(
             "ubuntu-verify.qcow2",
             DISK,
-            Some(bound_pin(&disk_path, &golden, DISK + GIB)?),
+            Some(bound_pin(disk_path, golden, DISK + GIB)?),
             3,
         )
         .await?;
-    let verify_vars = workspace.stage_bytes(
-        "ubuntu-verify-vars.fd",
-        &held_bytes(&golden_vars, 16 << 20)?,
-    )?;
+    let verify_vars =
+        workspace.stage_bytes("ubuntu-verify-vars.fd", &held_bytes(golden_vars, 16 << 20)?)?;
     let verify_vars_id = verify_vars.identity;
-    let backing = bound_pin(&disk_path, &golden, DISK + GIB)?;
+    let backing = bound_pin(disk_path, golden, DISK + GIB)?;
     let mut nonce = [0; 16];
     let mut boot_identity = [0; 16];
     getrandom::fill(&mut nonce).map_err(|_| reason)?;
@@ -1018,7 +937,7 @@ pub(super) async fn run_ubuntu(
     let script = installed_witness_script(nonce, &targets).map_err(|_| reason);
     let isolated = match script {
         Ok(script) => {
-            let signal = cancel.clone();
+            let signal = commands.cancel.clone();
             Box::pin(commands.install_or_boot(
                 BootFiles {
                     disk: overlay,
@@ -1060,12 +979,158 @@ pub(super) async fn run_ubuntu(
     isolated?;
     if observed != 0
         || !host_dns_servers().is_ok_and(|resolvers| input.witnesses.valid(&resolvers))
-        || hash_at_rest(&mut golden, DISK + GIB, deadline.into_std())? != pinned_disk
-        || hash_at_rest(&mut golden_vars, 16 << 20, deadline.into_std())? != pinned_vars
+        || hash_at_rest(golden, DISK + GIB, commands.deadline.into_std())? != pinned_disk
+        || hash_at_rest(golden_vars, 16 << 20, commands.deadline.into_std())? != pinned_vars
     {
         return Err(NativeRefusal::NetworkFenceUnverified);
     }
+    Ok((overlay_id, verify_vars_id, boot_identity))
+}
 
+async fn install_ubuntu_golden_pair(
+    commands: &RecipeCommands<'_>,
+    workspace: &QualifiedWorkspace,
+    input: &super::test::NetworkInputs,
+    vars_seed: &PathPin,
+    budget: &crate::vm::runtime::InstallerBudget,
+    seed_bytes: &[u8],
+) -> Result<
+    (
+        (LocalPath, FileIdentity),
+        (LocalPath, FileIdentity),
+        FileIdentity,
+    ),
+    NativeRefusal,
+> {
+    use crate::vm::runtime::InstallerPhase;
+    use sha2::{Digest, Sha256};
+
+    const DISK: u64 = 24 * GIB;
+    const LIMIT: Duration = Duration::from_mins(65);
+    let reason = NativeRefusal::InstallerPhaseUnavailable;
+    let [iso, kernel, initrd] = &input.media;
+    let staged = workspace.stage_bytes("ubuntu-cidata.iso", seed_bytes)?;
+    let (seed_id, seed_path) = (staged.identity, staged.path.clone());
+    drop(staged);
+    let mut seed = open_material(&seed_path, Some(seed_id), false)?;
+    let seeded = hash_at_rest(&mut seed, 40 << 20, commands.deadline.into_std())?;
+    if seeded.sha256 != <[u8; 32]>::from(Sha256::digest(seed_bytes)) {
+        return Err(reason);
+    }
+    let vars = workspace.stage_bytes("ubuntu-vars.fd", &held_bytes(vars_seed, 16 << 20)?)?;
+    let (vars_id, vars_path) = (vars.identity, vars.path.clone());
+    let (disk, disk_id) = commands.make_disk("ubuntu.qcow2", DISK, None, 1).await?;
+    let disk_path = disk.path.clone();
+    let stage = budget
+        .stage(InstallerPhase::UbuntuInstall, LIMIT)
+        .ok_or(reason)?;
+    Box::pin(commands.install_or_boot(
+        BootFiles {
+            disk,
+            vars,
+            backing: None,
+            media: vec![
+                (
+                    ArtifactRole::UbuntuInstallIso,
+                    bound_pin(&iso.path, iso, 8 * GIB)?,
+                ),
+                (ArtifactRole::UbuntuCidata, seed),
+                (
+                    ArtifactRole::UbuntuKernel,
+                    bound_pin(&kernel.path, kernel, 64 << 20)?,
+                ),
+                (
+                    ArtifactRole::UbuntuInitrd,
+                    bound_pin(&initrd.path, initrd, 512 << 20)?,
+                ),
+            ],
+        },
+        Some(stage),
+        None,
+        2,
+        |_| Box::pin(async { Err(NativeRefusal::InstallerPhaseMismatch) }),
+    ))
+    .await?;
+    Ok(((disk_path, disk_id), (vars_path, vars_id), seed_id))
+}
+
+pub(super) fn load_stock_firmware_assets(
+    bundle: &inventory::Bundle,
+    deadline: std::time::Instant,
+) -> Result<(PathPin, PathPin, PathPin), NativeRefusal> {
+    let firmware = stock_asset(bundle, "share/edk2-x86_64-code.fd", 16 << 20, deadline)?;
+    let vars_seed = stock_asset(bundle, "share/edk2-i386-vars.fd", 16 << 20, deadline)?;
+    let receipt = stock_asset(bundle, "RECEIPT.txt", 16 << 10, deadline)?;
+    Ok((firmware, vars_seed, receipt))
+}
+
+pub(super) async fn run_ubuntu(
+    baseline: &Baseline,
+    cancel: &Shutdown,
+) -> Result<RecipeProbe, NativeRefusal> {
+    use crate::vm::qualification_record::Observation;
+    use crate::vm::runtime::{InstallerBudget, InstallerRecipe};
+
+    const DISK: u64 = 24 * GIB;
+    const PEAK: u64 = 51 * GIB;
+    const LIMIT: Duration = Duration::from_mins(65);
+    let reason = NativeRefusal::InstallerPhaseUnavailable;
+    let held = &baseline.held;
+    if !held.full_test {
+        return Err(NativeRefusal::QualificationMissing);
+    }
+    let input = held.network.as_ref().ok_or(reason)?;
+    let guest = held.ubuntu_guest.as_ref().map_err(|reason| *reason)?;
+    let bundle = held.bundle.as_ref().ok_or(reason)?;
+    let budget = InstallerBudget::start(InstallerRecipe::Ubuntu);
+    let deadline = budget.clip(LIMIT);
+    let workspace = QualifiedWorkspace::claim(baseline, "ubuntu", PEAK)?;
+    let cwd = held.trial.path.join("paused-cwd").map_err(|_| reason)?;
+    let commands = RecipeCommands {
+        baseline,
+        workspace: &workspace,
+        bundle,
+        cwd,
+        peak: PEAK,
+        cancel,
+        deadline,
+    };
+    commands.live()?;
+
+    let [iso, kernel, initrd] = &input.media;
+    let (firmware, vars_seed, receipt) = load_stock_firmware_assets(bundle, deadline.into_std())?;
+    let (identity, seed_bytes) = prepare_ubuntu(
+        [iso, kernel, initrd],
+        [&firmware, &vars_seed, &receipt],
+        guest,
+        baseline.run(),
+    )?;
+    commands.live()?;
+
+    let ((disk_path, disk_id), (vars_path, vars_id), seed_id) = install_ubuntu_golden_pair(
+        &commands,
+        &workspace,
+        input,
+        &vars_seed,
+        &budget,
+        &seed_bytes,
+    )
+    .await?;
+
+    let mut golden = open_material(&disk_path, Some(disk_id), false)?;
+    let mut golden_vars = open_material(&vars_path, Some(vars_id), false)?;
+    let pinned_disk = hash_at_rest(&mut golden, DISK + GIB, deadline.into_std())?;
+    let pinned_vars = hash_at_rest(&mut golden_vars, 16 << 20, deadline.into_std())?;
+    let (overlay_id, verify_vars_id, boot_identity) = verify_ubuntu_installed_overlay(
+        &commands,
+        &workspace,
+        input,
+        &disk_path,
+        &mut golden,
+        &mut golden_vars,
+        (pinned_disk, pinned_vars),
+    )
+    .await?;
     drop((golden, golden_vars));
     cleaned_workspace(
         workspace,
@@ -1193,7 +1258,7 @@ impl WindowsInputs {
         let edition = Edition {
             index: c.index,
             name: &c.name,
-            edition_id: &c.edition_id,
+            id: &c.edition_id,
             build: &c.build,
             language: &c.language,
             architecture: &c.architecture,

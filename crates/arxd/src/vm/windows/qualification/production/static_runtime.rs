@@ -1172,7 +1172,7 @@ impl StaticMachine<'_> {
                 }
                 let origin = Origin {
                     generation: disk_generation,
-                    origin_generation,
+                    source_generation: origin_generation,
                     boot,
                     port: port.try_into().map_err(|_| ENDPOINT)?,
                     ca_path,

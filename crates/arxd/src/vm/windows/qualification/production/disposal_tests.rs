@@ -677,10 +677,7 @@ fn t70_more_than_128_disposals_converge_without_volatile_cache() {
 /// unexpected extra sibling (before lease and before dir), arbitrary absence,
 /// wrong parent, failed settlement, unchanged golden, foreign/hardlink, Static
 /// VM/role and backup object.
-#[test]
-fn t68_negative_controls_retain_claims_and_never_delete_protected_objects() {
-    // 1. Busy writer (even sharing READ | WRITE | DELETE) refuses disposal;
-    //    releasing the writer lets the next sweep succeed.
+fn t68_assert_busy_replaced_extra_and_absent() {
     {
         let fx = SweepFixture::new();
         let (_, slots, _) = fx.active_clone(1);
@@ -700,16 +697,12 @@ fn t68_negative_controls_retain_claims_and_never_delete_protected_objects() {
         assert!(!exists(&fx.gen_dir(slots.disk.generation)));
         assert_eq!(fx.count("SELECT count(*) FROM vm_disk_claims"), 0);
     }
-
-    // 2. Replaced leaf BEFORE intent AND AFTER intent+unlink -> quarantined,
-    //    replacement bytes untouched, claim retained.
     for after_intent in [false, true] {
         let mut fx = SweepFixture::new();
         let (_, slots, _) = fx.active_clone(2);
         fx.clock.advance(2_000, 10);
         let disk_path = fx.slot_file(slots.disk);
         if after_intent {
-            // Interrupt right after disk unlink, before slot_disposed commits.
             assert!(fx.sweep(Some(Fault::Before("slot_disposed", 1))));
             assert!(!exists(&disk_path));
             fx.reopen();
@@ -722,9 +715,6 @@ fn t68_negative_controls_retain_claims_and_never_delete_protected_objects() {
         assert_eq!(std::fs::read(&disk_path).unwrap(), b"replacement-payload");
         assert_eq!(fx.count("SELECT count(*) FROM vm_disk_claims"), 1);
     }
-
-    // 3. Unexpected extra sibling BEFORE lease disposal AND AFTER lease unlink
-    //    before directory disposal -> refused, sibling untouched, claim retained.
     for after_lease in [false, true] {
         let mut fx = SweepFixture::new();
         let (_, slots, _) = fx.active_clone(3);
@@ -743,7 +733,6 @@ fn t68_negative_controls_retain_claims_and_never_delete_protected_objects() {
         assert_eq!(std::fs::read(&extra).unwrap(), b"keep-me");
         assert_eq!(fx.count("SELECT count(*) FROM vm_disk_claims"), 1);
         if !after_lease {
-            // Lease itself was not deleted and generation never entered lease disposal.
             assert!(exists(&fx.lease_file(slots.disk.generation)));
             assert_eq!(
                 fx.count("SELECT count(*) FROM vm_native_generations WHERE disposal IS NULL"),
@@ -751,20 +740,107 @@ fn t68_negative_controls_retain_claims_and_never_delete_protected_objects() {
             );
         }
     }
+    let fx = SweepFixture::new();
+    let (_, slots, _) = fx.active_clone(4);
+    fx.clock.advance(2_000, 10);
+    std::fs::remove_file(fx.slot_file(slots.disk)).unwrap();
+    assert!(fx.sweep(None));
+    assert_eq!(fx.count("SELECT count(*) FROM vm_disk_claims"), 1);
+    assert!(exists(&fx.lease_file(slots.disk.generation)));
+}
 
-    // 4. Arbitrary absence WITHOUT durable intent (leaf deleted externally while
-    //    disposal IS NULL) -> refused, claim retained.
-    {
-        let fx = SweepFixture::new();
-        let (_, slots, _) = fx.active_clone(4);
-        fx.clock.advance(2_000, 10);
-        std::fs::remove_file(fx.slot_file(slots.disk)).unwrap();
-        assert!(fx.sweep(None));
-        assert_eq!(fx.count("SELECT count(*) FROM vm_disk_claims"), 1);
-        assert!(exists(&fx.lease_file(slots.disk.generation)));
+fn abandoned_static_cleanup_work(vm: Id, generation: Id, key: Id) -> CleanupWork {
+    CleanupWork {
+        kind: CleanupKind::Snapshot { vm, generation },
+        pending_worker: None,
+        snapshot_phase: Some("abandoned".into()),
+        artifacts: vec![CleanupArtifact {
+            generation,
+            role: "static_disk".into(),
+            key,
+            state: "pending_disposal".into(),
+            directory: None,
+            identity: None,
+            retain: false,
+        }],
+        accounted: true,
+        release_only: false,
     }
+}
 
-    // 5. Wrong parent / production root -> refused, original files untouched.
+fn t68_assert_golden_static_and_backup_protected() {
+    let fx = SweepFixture::new();
+    let (activity, build_slots, pair_ev) = fx.stage_build(7);
+    let ledger = LedgerDisposal { store: fx.store() };
+    let guards = GenerationGuards::default();
+    let disposal = fx.disposal(&ledger, &guards);
+    disposal
+        .dispose_build_transient(
+            activity,
+            build_slots,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .unwrap();
+    fx.store()
+        .transact(|db| {
+            store::publish_build(
+                db,
+                activity,
+                build_slots,
+                build_request(7),
+                Guest::UbuntuX86_64,
+                pair_ev,
+                NOW,
+            )
+        })
+        .unwrap();
+    let golden_disk = fx.slot_file(build_slots.pair.disk);
+    let golden_vars = fx.slot_file(build_slots.pair.vars);
+    let golden_lease = fx.lease_file(build_slots.pair.disk.generation);
+    let foreign = Path::new(fx.production.path.as_str()).join("foreign-object.bin");
+    std::fs::write(&foreign, b"foreign").unwrap();
+    let crafted_golden = CleanupWork {
+        kind: CleanupKind::Build(build_slots.id),
+        pending_worker: None,
+        snapshot_phase: None,
+        artifacts: vec![CleanupArtifact {
+            generation: build_slots.pair.disk.generation,
+            role: "disk".into(),
+            key: build_slots.pair.disk.key,
+            state: "active".into(),
+            directory: Some(pair_ev[0].directory),
+            identity: Some(pair_ev[0].identity),
+            retain: false,
+        }],
+        accounted: true,
+        release_only: false,
+    };
+    assert_eq!(
+        disposal.dispose_cleanup(&crafted_golden, Instant::now() + Duration::from_secs(10)),
+        Err(PATH)
+    );
+    let static_work = abandoned_static_cleanup_work([0x51; 16], [0x52; 16], [0x53; 16]);
+    assert_eq!(
+        disposal.dispose_cleanup(&static_work, Instant::now() + Duration::from_secs(10)),
+        Err(PATH)
+    );
+    let (_bdir, bstore, btarget, bgen) = store::backup_owner_fixture().unwrap();
+    let backup_ledger = LedgerDisposal { store: &bstore };
+    let backup_disposal = fx.disposal(&backup_ledger, &guards);
+    let backup_work = abandoned_static_cleanup_work(btarget.vm, bgen, [0x54; 16]);
+    assert_eq!(
+        backup_disposal.dispose_cleanup(&backup_work, Instant::now() + Duration::from_secs(10)),
+        Err(PATH)
+    );
+    assert_eq!(std::fs::read(&golden_disk).unwrap(), b"golden-disk");
+    assert_eq!(std::fs::read(&golden_vars).unwrap(), b"golden-vars");
+    assert!(exists(&golden_lease));
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+}
+
+#[test]
+fn t68_negative_controls_retain_claims_and_never_delete_protected_objects() {
+    t68_assert_busy_replaced_extra_and_absent();
     {
         let fx = SweepFixture::new();
         let (_, slots, _) = fx.active_clone(5);
@@ -784,9 +860,6 @@ fn t68_negative_controls_retain_claims_and_never_delete_protected_objects() {
         assert!(exists(&fx.slot_file(slots.disk)));
         assert_eq!(fx.count("SELECT count(*) FROM vm_disk_claims"), 1);
     }
-
-    // 6. Failed settlement (SQL error during settle_cleanup) -> claim stays
-    //    armed; removing the trigger and retrying after backoff settles cleanly.
     {
         let fx = SweepFixture::new();
         let (_, slots, _) = fx.active_clone(6);
@@ -815,122 +888,7 @@ fn t68_negative_controls_retain_claims_and_never_delete_protected_objects() {
         assert_eq!(fx.count("SELECT count(*) FROM vm_instances"), 0);
         assert!(!exists(&fx.gen_dir(slots.disk.generation)));
     }
-
-    // 7. Unchanged sealed golden, foreign object, Static VM/roles, and backup
-    //    object stay untouched and outside deletion authority.
-    {
-        let fx = SweepFixture::new();
-        let (activity, build_slots, pair_ev) = fx.stage_build(7);
-        let ledger = LedgerDisposal { store: fx.store() };
-        let guards = GenerationGuards::default();
-        let disposal = fx.disposal(&ledger, &guards);
-        disposal
-            .dispose_build_transient(
-                activity,
-                build_slots,
-                Instant::now() + Duration::from_secs(30),
-            )
-            .unwrap();
-        fx.store()
-            .transact(|db| {
-                store::publish_build(
-                    db,
-                    activity,
-                    build_slots,
-                    build_request(7),
-                    Guest::UbuntuX86_64,
-                    pair_ev,
-                    NOW,
-                )
-            })
-            .unwrap();
-        let golden_disk = fx.slot_file(build_slots.pair.disk);
-        let golden_vars = fx.slot_file(build_slots.pair.vars);
-        let golden_lease = fx.lease_file(build_slots.pair.disk.generation);
-        let foreign = Path::new(fx.production.path.as_str()).join("foreign-object.bin");
-        std::fs::write(&foreign, b"foreign").unwrap();
-
-        // Direct attempt to dispose sealed golden via crafted CleanupWork fails.
-        let crafted_golden = CleanupWork {
-            kind: CleanupKind::Build(build_slots.id),
-            pending_worker: None,
-            snapshot_phase: None,
-            artifacts: vec![CleanupArtifact {
-                generation: build_slots.pair.disk.generation,
-                role: "disk".into(),
-                key: build_slots.pair.disk.key,
-                state: "active".into(),
-                directory: Some(pair_ev[0].directory),
-                identity: Some(pair_ev[0].identity),
-                retain: false,
-            }],
-            accounted: true,
-            release_only: false,
-        };
-        assert_eq!(
-            disposal.dispose_cleanup(&crafted_golden, Instant::now() + Duration::from_secs(10)),
-            Err(PATH)
-        );
-
-        // Crafted Static VM / static_disk work is strictly refused.
-        let static_work = CleanupWork {
-            kind: CleanupKind::Snapshot {
-                vm: [0x51; 16],
-                generation: [0x52; 16],
-            },
-            pending_worker: None,
-            snapshot_phase: Some("abandoned".into()),
-            artifacts: vec![CleanupArtifact {
-                generation: [0x52; 16],
-                role: "static_disk".into(),
-                key: [0x53; 16],
-                state: "pending_disposal".into(),
-                directory: None,
-                identity: None,
-                retain: false,
-            }],
-            accounted: true,
-            release_only: false,
-        };
-        assert_eq!(
-            disposal.dispose_cleanup(&static_work, Instant::now() + Duration::from_secs(10)),
-            Err(PATH)
-        );
-
-        // Backup owner fixture stays outside TEST deletion authority.
-        let (_bdir, bstore, btarget, bgen) = store::backup_owner_fixture().unwrap();
-        let backup_ledger = LedgerDisposal { store: &bstore };
-        let backup_disposal = fx.disposal(&backup_ledger, &guards);
-        let backup_work = CleanupWork {
-            kind: CleanupKind::Snapshot {
-                vm: btarget.vm,
-                generation: bgen,
-            },
-            pending_worker: None,
-            snapshot_phase: Some("abandoned".into()),
-            artifacts: vec![CleanupArtifact {
-                generation: bgen,
-                role: "static_disk".into(),
-                key: [0x54; 16],
-                state: "pending_disposal".into(),
-                directory: None,
-                identity: None,
-                retain: false,
-            }],
-            accounted: true,
-            release_only: false,
-        };
-        assert_eq!(
-            backup_disposal.dispose_cleanup(&backup_work, Instant::now() + Duration::from_secs(10)),
-            Err(PATH)
-        );
-
-        // Golden and foreign objects remain byte-for-byte intact.
-        assert_eq!(std::fs::read(&golden_disk).unwrap(), b"golden-disk");
-        assert_eq!(std::fs::read(&golden_vars).unwrap(), b"golden-vars");
-        assert!(exists(&golden_lease));
-        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
-    }
+    t68_assert_golden_static_and_backup_protected();
 }
 
 /// Recovery-only work verifies retained TEST pairs without deleting anything,
@@ -1327,6 +1285,65 @@ fn orphan_restart_releases_without_selection_and_retains_the_exact_pair() {
     );
 }
 
+fn inject_orphan_restart_fault(
+    fx: &SweepFixture,
+    pair: PairSlots,
+    fault: &str,
+) -> (Option<std::fs::File>, Option<(PathBuf, PathBuf)>) {
+    match fault {
+        "disk writer" | "vars writer" => {
+            let slot = if fault == "disk writer" {
+                pair.disk
+            } else {
+                pair.vars
+            };
+            let file = OpenOptions::new()
+                .write(true)
+                .open(fx.slot_file(slot))
+                .unwrap();
+            (Some(file), None)
+        }
+        "live lease" => {
+            let lease = std::fs::File::open(fx.lease_file(pair.disk.generation)).unwrap();
+            lease.try_lock().unwrap();
+            (Some(lease), None)
+        }
+        "slot" | "lease" => {
+            let original = if fault == "slot" {
+                fx.slot_file(pair.vars)
+            } else {
+                fx.lease_file(pair.disk.generation)
+            };
+            let shifted = original.with_extension("fixture-original");
+            std::fs::rename(&original, &shifted).unwrap();
+            let bytes: &[u8] = if fault == "slot" {
+                b"foreign vars"
+            } else {
+                b""
+            };
+            std::fs::write(&original, bytes).unwrap();
+            (None, Some((original, shifted)))
+        }
+        "epoch" | "store" => {
+            fx.store()
+                .transact(|db| {
+                    if fault == "epoch" {
+                        db.execute("UPDATE vm_snapshot_release SET epoch=?1", [[0x48u8; 16]])?;
+                    } else {
+                        db.execute(
+                            "UPDATE vm_native_writer SET database_file=?1",
+                            [[0x48u8; 16]],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            (None, None)
+        }
+        _ => (None, None),
+    }
+}
+
 #[test]
 fn orphan_restart_refuses_live_writer_wrong_slot_lease_boot_epoch_store_and_protocol() {
     for fault in [
@@ -1350,60 +1367,7 @@ fn orphan_restart_refuses_live_writer_wrong_slot_lease_boot_epoch_store_and_prot
         };
         arm_restart(&fx, vm, pair, boot);
         fx.reopen();
-        let mut pinned = None;
-        let mut moved = None;
-        match fault {
-            "disk writer" | "vars writer" => {
-                let slot = if fault == "disk writer" {
-                    pair.disk
-                } else {
-                    pair.vars
-                };
-                pinned = Some(
-                    OpenOptions::new()
-                        .write(true)
-                        .open(fx.slot_file(slot))
-                        .unwrap(),
-                );
-            }
-            "live lease" => {
-                let lease = std::fs::File::open(fx.lease_file(pair.disk.generation)).unwrap();
-                lease.try_lock().unwrap();
-                pinned = Some(lease);
-            }
-            "slot" | "lease" => {
-                let original = if fault == "slot" {
-                    fx.slot_file(pair.vars)
-                } else {
-                    fx.lease_file(pair.disk.generation)
-                };
-                let shifted = original.with_extension("fixture-original");
-                std::fs::rename(&original, &shifted).unwrap();
-                let bytes: &[u8] = if fault == "slot" {
-                    b"foreign vars"
-                } else {
-                    b""
-                };
-                std::fs::write(&original, bytes).unwrap();
-                moved = Some((original, shifted));
-            }
-            "epoch" | "store" => {
-                fx.store()
-                    .transact(|db| {
-                        if fault == "epoch" {
-                            db.execute("UPDATE vm_snapshot_release SET epoch=?1", [[0x48u8; 16]])?;
-                        } else {
-                            db.execute(
-                                "UPDATE vm_native_writer SET database_file=?1",
-                                [[0x48u8; 16]],
-                            )?;
-                        }
-                        Ok(())
-                    })
-                    .unwrap();
-            }
-            _ => {}
-        }
+        let (pinned, moved) = inject_orphan_restart_fault(&fx, pair, fault);
         let guards = GenerationGuards::default();
         let custody =
             NativeRecovery::open_with_owner(fx.store(), fx.state_root(), fx.owner_sid(), &guards)

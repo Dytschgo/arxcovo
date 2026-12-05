@@ -220,7 +220,8 @@ struct SecretBinding {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Revision {
-    revision: u64,
+    #[serde(rename = "revision")]
+    number: u64,
     digest: String,
     manifest: ProjectManifest,
     #[serde(default)]
@@ -806,7 +807,7 @@ impl ComposeService {
                 deadline_s,
             } => self.backup_begin(
                 id,
-                operation_id,
+                &operation_id,
                 generation,
                 project_id,
                 volume,
@@ -1145,7 +1146,7 @@ impl ComposeService {
             Err(code) => return reject(id, code),
         };
         let target = Revision {
-            revision,
+            number: revision,
             digest: digest.to_owned(),
             manifest: project.manifest().clone(),
             secret_bindings: bindings.clone(),
@@ -1211,7 +1212,7 @@ impl ComposeService {
         };
         let project =
             Project::validate(committed.manifest.clone()).expect("state manifests are validated");
-        let (slot, revision, digest) = (record.slot, committed.revision, committed.digest.clone());
+        let (slot, revision, digest) = (record.slot, committed.number, committed.digest.clone());
         let bindings = match self.collect_ready_secrets(&inner.state, &project, &digest) {
             Ok(bindings) => bindings,
             Err(code) => return reject(id, code),
@@ -1252,14 +1253,14 @@ impl ComposeService {
             return reject(id, RejectCode::UnknownProject);
         };
         let (revision, digest) = match &record.committed {
-            Some(committed) => (committed.revision, Some(committed.digest.clone())),
+            Some(committed) => (committed.number, Some(committed.digest.clone())),
             None => match record.last_rendered {
                 Some(rev) => (
                     rev,
                     record
                         .pending
                         .as_ref()
-                        .filter(|p| p.revision == rev)
+                        .filter(|p| p.number == rev)
                         .map(|p| p.digest.clone()),
                 ),
                 None => return reject(id, RejectCode::NotCommitted),
@@ -1701,7 +1702,7 @@ fn resolve_deploy_slot(
         let newest = [&record.committed, &record.pending]
             .into_iter()
             .flatten()
-            .map(|rev| rev.revision)
+            .map(|rev| rev.number)
             .chain(record.last_rendered)
             .max();
         if newest.is_some_and(|newest| revision <= newest) {
@@ -1711,7 +1712,7 @@ fn resolve_deploy_slot(
             (
                 Project::validate(committed.manifest.clone())
                     .expect("state manifests are validated at load"),
-                committed.revision,
+                committed.number,
                 record.desired,
                 committed.secret_bindings.clone(),
             )

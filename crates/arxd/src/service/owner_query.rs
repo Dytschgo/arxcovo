@@ -239,6 +239,7 @@ pub enum LaunchdTermination {
     Incomplete,
 }
 /// Borrowed capture boundary. Deliberately no Debug/Display of private streams.
+#[derive(Clone, Copy)]
 pub struct LaunchdObservation<'a> {
     pub termination: LaunchdTermination,
     pub stdout: &'a [u8],

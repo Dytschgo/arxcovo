@@ -32,7 +32,7 @@ impl<C: Clock> VmController<C> {
                         position: host.position,
                         state: host.state,
                         ambiguous: host.ambiguous,
-                        route_slot: host.route.as_ref().map(|r| r.route_slot),
+                        route_slot: host.route.as_ref().map(|r| r.slot),
                         project_id: host.route.as_ref().map(|r| r.project_id.clone()),
                         service: host.route.as_ref().map(|r| r.service.clone()),
                         reason: host.reason,

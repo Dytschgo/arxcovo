@@ -235,7 +235,10 @@ fn restart_mid_copy_mid_restore_and_mid_disposal_converges_without_volatile_stat
         let candidate = admitted.work.candidate.unwrap();
         let case = match crash {
             "copy" => Case {
-                inspect_fails: true,
+                inspection: InspectionFlags {
+                    fails: true,
+                    ..InspectionFlags::default()
+                },
                 lose_failure: true,
                 ..Case::default()
             },

@@ -738,7 +738,7 @@ impl Gate {
         &mut self,
         supervisor: &Arc<Supervisor>,
         installation: &Installation,
-        request: Request<'_>,
+        request: &Request<'_>,
         host: HostObservation,
         resources: Resources,
         work: impl FnOnce(&Supervisor, &Runtime, &Run, Start) -> anyhow::Result<()> + Send + 'static,
@@ -746,7 +746,7 @@ impl Gate {
         self.start_native_run_with(
             supervisor,
             installation,
-            &request,
+            request,
             host,
             resources,
             || {
@@ -907,133 +907,192 @@ impl Run {
         let expected = binding(scope);
         let workspace = qualification.hold_start_workspace(expected);
         if let Ok(workspace) = workspace {
-            // An already spent preparation window refuses at the first check.
-            let prepare_by = start
-                .worker
-                .deadline()
-                .checked_sub(SETUP_AND_READY)
-                .unwrap_or_else(Instant::now);
-            let cancelled = || self.cancel.is_cancelled() || supervisor.cancel.is_cancelled();
-            let fail = |reason| {
-                StartRefusal::before_create(Some(&workspace), expected, Some(pair), reason)
-            };
-            let result = async {
-                workspace
-                    .check_start_pair(pair, prepare_by, &cancelled)
-                    .map_err(fail)?;
-                let (slots, evidence) = start.active.golden.ok_or_else(|| fail(PATH))?;
-                let golden = binding(
-                    retry_contended_async(
-                        &stopped,
-                        &revoked,
-                        || anyhow::anyhow!("TEST qualification missing"),
-                        || controller.native_workspace_scope(slots.disk.generation),
-                    )
-                    .await
-                    .map_err(|_| fail(PATH))?,
-                );
-                let backing = qualification
-                    .hold_start_workspace(golden)
-                    .and_then(|golden| {
-                        golden.start_backing((slots.disk, evidence[0]), prepare_by, &cancelled)
-                    })
-                    .map_err(fail)?;
-                let recipes = qualification.evidence().recipes;
-                let recipe = [recipes.ubuntu, recipes.windows]
-                    .into_iter()
-                    .find(|recipe| recipe.recipe_sha256 == start.active.recipe)
-                    .ok_or_else(|| fail(REFUSED))?;
-                let boot = qualification
-                    .prepare_boot(BootReservation {
-                        workspace: &workspace,
-                        recipe,
-                        phase: None,
-                        pair: pair.slots,
-                        identities: pair.evidence.map(|file| file.identity),
-                        backing: Some(&backing),
-                        staged: None,
-                        vars_content: None,
-                    })
-                    .map_err(fail)?;
-                let planner = boot.planner();
-                let plan = planner.plan().map_err(fail)?;
-                let intent = issuer
-                    .intent(
-                        &start.worker,
-                        NativeTarget {
-                            generation: self.target.generation,
-                            writer_epoch: Some(self.target.epoch),
-                        },
-                        &self.cancel,
-                    )
-                    .map_err(fail)?;
-                let permit = intent
-                    .launch(
-                        expected,
-                        &LaunchTarget {
-                            plan: &plan,
-                            writer_epoch: self.target.epoch,
-                            cwd: boot.cwd(),
-                            pair: Some(pair.slots),
-                            installer: None,
-                            recipe: Some(recipe),
-                            helper: None,
-                            memory: NativeLaunch::START_MEMORY,
-                            cpu_rate: NativeLaunch::START_CPU_RATE,
-                        },
-                    )
-                    .map_err(fail)?;
-                let settled = match NativeLaunch::hold(
-                    qualification,
-                    LaunchRequest {
-                        plan,
-                        boot_inputs: Some(&boot),
-                        cwd: boot.cwd(),
-                        workspace: &workspace,
-                        writer_epoch: self.target.epoch,
-                        pair: Some(pair),
-                        installer: None,
-                        helper_target: None,
-                        memory: NativeLaunch::START_MEMORY,
-                        cpu_rate: NativeLaunch::START_CPU_RATE,
-                        prepare_by,
-                        cancelled: &cancelled,
-                    },
-                    permit,
-                    || self.observe_run(supervisor, false, &|| issuer.epoch().effects_revoked()),
-                ) {
-                    Ok(mut launch) => {
-                        Box::pin(self.live(
-                            supervisor,
-                            &start.worker,
-                            &mut launch,
-                            issuer,
-                            || issuer.epoch().effects_revoked(),
-                            async |proof| self.settle_proof(supervisor, &proof).await,
-                        ))
-                        .await
-                    }
-                    Err(refusal) => {
-                        self.settle_refusal(supervisor, refusal, |_| Err(PATH))
-                            .await
-                    }
-                };
-                Ok::<_, StartRefusal<'_>>(settled)
-            }
-            .await;
-            match result {
-                Ok(settled) => settled,
-                Err(refusal) => {
-                    self.settle_refusal(supervisor, refusal, |_| Err(PATH))
-                        .await
-                }
-            }
+            self.run_with_workspace(
+                supervisor,
+                &start,
+                issuer,
+                qualification,
+                &workspace,
+                &(expected, pair),
+            )
+            .await
         } else {
             let refusal = StartRefusal::before_create(None, expected, Some(pair), PATH);
             self.settle_refusal(supervisor, refusal, |expected| {
                 qualification.hold_start_workspace(expected)
             })
             .await
+        }
+    }
+
+    async fn resolve_start_backing<S: SelectedSource>(
+        &self,
+        supervisor: &Supervisor,
+        start: &Start,
+        issuer: &TestIssuer<'_, S, ForegroundClock>,
+        qualification: &ForegroundQualification,
+        prepare_by: Instant,
+    ) -> Result<
+        (
+            crate::vm::paths::Artifact,
+            crate::vm::qualification_record::RecipeIdentity,
+        ),
+        NativeRefusal,
+    > {
+        let stopped = || self.cancel.is_cancelled() || supervisor.cancel.is_cancelled();
+        let revoked = || issuer.epoch().effects_revoked();
+        let (slots, evidence) = start.active.golden.ok_or(PATH)?;
+        let golden = binding(
+            retry_contended_async(
+                &stopped,
+                &revoked,
+                || anyhow::anyhow!("TEST qualification missing"),
+                || {
+                    supervisor
+                        .controller
+                        .native_workspace_scope(slots.disk.generation)
+                },
+            )
+            .await
+            .map_err(|_| PATH)?,
+        );
+        let backing = qualification
+            .hold_start_workspace(golden)
+            .and_then(|golden| {
+                golden.start_backing((slots.disk, evidence[0]), prepare_by, &stopped)
+            })?;
+        let recipes = qualification.evidence().recipes;
+        let recipe = [recipes.ubuntu, recipes.windows]
+            .into_iter()
+            .find(|recipe| recipe.recipe_sha256 == start.active.recipe)
+            .ok_or(REFUSED)?;
+        Ok((backing, recipe))
+    }
+
+    async fn settle_held_launch<S: SelectedSource>(
+        &self,
+        supervisor: &Supervisor,
+        worker: &PendingOperation,
+        issuer: &TestIssuer<'_, S, ForegroundClock>,
+        held: Result<NativeLaunch<'_>, StartRefusal<'_>>,
+    ) -> anyhow::Result<()> {
+        match held {
+            Ok(mut launch) => {
+                Box::pin(self.live(
+                    supervisor,
+                    worker,
+                    &mut launch,
+                    issuer,
+                    || issuer.epoch().effects_revoked(),
+                    async |proof| self.settle_proof(supervisor, &proof).await,
+                ))
+                .await
+            }
+            Err(refusal) => {
+                self.settle_refusal(supervisor, refusal, |_| Err(PATH))
+                    .await
+            }
+        }
+    }
+
+    async fn run_with_workspace<S: SelectedSource>(
+        &self,
+        supervisor: &Supervisor,
+        start: &Start,
+        issuer: &TestIssuer<'_, S, ForegroundClock>,
+        qualification: &ForegroundQualification,
+        workspace: &ProductionWorkspace,
+        target: &(WorkspaceBinding, StartPair),
+    ) -> anyhow::Result<()> {
+        let (expected, pair) = *target;
+        // An already spent preparation window refuses at the first check.
+        let prepare_by = start
+            .worker
+            .deadline()
+            .checked_sub(SETUP_AND_READY)
+            .unwrap_or_else(Instant::now);
+        let cancelled = || self.cancel.is_cancelled() || supervisor.cancel.is_cancelled();
+        let fail =
+            |reason| StartRefusal::before_create(Some(workspace), expected, Some(pair), reason);
+        let result = async {
+            workspace
+                .check_start_pair(pair, prepare_by, &cancelled)
+                .map_err(fail)?;
+            let (backing, recipe) = self
+                .resolve_start_backing(supervisor, start, issuer, qualification, prepare_by)
+                .await
+                .map_err(fail)?;
+            let boot = qualification
+                .prepare_boot(BootReservation {
+                    workspace,
+                    recipe,
+                    phase: None,
+                    pair: pair.slots,
+                    identities: pair.evidence.map(|file| file.identity),
+                    backing: Some(&backing),
+                    staged: None,
+                    vars_content: None,
+                })
+                .map_err(fail)?;
+            let planner = boot.planner();
+            let plan = planner.plan().map_err(fail)?;
+            let intent = issuer
+                .intent(
+                    &start.worker,
+                    NativeTarget {
+                        generation: self.target.generation,
+                        writer_epoch: Some(self.target.epoch),
+                    },
+                    &self.cancel,
+                )
+                .map_err(fail)?;
+            let permit = intent
+                .launch(
+                    expected,
+                    &LaunchTarget {
+                        plan: &plan,
+                        writer_epoch: self.target.epoch,
+                        cwd: boot.cwd(),
+                        pair: Some(pair.slots),
+                        installer: None,
+                        recipe: Some(recipe),
+                        helper: None,
+                        memory: NativeLaunch::START_MEMORY,
+                        cpu_rate: NativeLaunch::START_CPU_RATE,
+                    },
+                )
+                .map_err(fail)?;
+            let held = NativeLaunch::hold(
+                qualification,
+                LaunchRequest {
+                    plan,
+                    boot_inputs: Some(&boot),
+                    cwd: boot.cwd(),
+                    workspace,
+                    writer_epoch: self.target.epoch,
+                    pair: Some(pair),
+                    installer: None,
+                    helper_target: None,
+                    memory: NativeLaunch::START_MEMORY,
+                    cpu_rate: NativeLaunch::START_CPU_RATE,
+                    prepare_by,
+                    cancelled: &cancelled,
+                },
+                permit,
+                || self.observe_run(supervisor, false, &|| issuer.epoch().effects_revoked()),
+            );
+            let settled = self
+                .settle_held_launch(supervisor, &start.worker, issuer, held)
+                .await;
+            Ok::<_, StartRefusal<'_>>(settled)
+        }
+        .await;
+        match result {
+            Ok(settled) => settled,
+            Err(refusal) => {
+                self.settle_refusal(supervisor, refusal, |_| Err(PATH))
+                    .await
+            }
         }
     }
 

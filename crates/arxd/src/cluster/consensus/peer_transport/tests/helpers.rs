@@ -435,7 +435,7 @@ async fn listening(owner: &mut TransportOwner) -> std::net::SocketAddr {
 }
 fn reclaimed(owner: &TransportOwner) -> bool {
     let state = owner.shared.state.lock().unwrap();
-    state.finished
+    state.close.finished
         && state.tasks.is_empty()
         && state.join_errors.is_empty()
         && state.accept.is_none()

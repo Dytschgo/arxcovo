@@ -1508,6 +1508,98 @@ fn concurrent_build_replay_keeps_one_writer_and_one_stable_receipt() {
     assert_eq!(settled.receipt.status, Status::Failed);
 }
 
+fn assert_clone_replay_and_reopen(
+    f: &Fixture,
+    rt: &mut Recording<'_>,
+    golden: &Golden,
+    build: &crate::vm::OperationRef,
+) -> Id {
+    let status = |principal, id| f.controller.operation_status(principal, id).unwrap();
+    let CloneResult::Created(clone, operation) = f
+        .lifecycle()
+        .linked_clone(rt, golden, clone_request(golden))
+        .unwrap()
+    else {
+        panic!("expected clone")
+    };
+    let LinkedSlot::Clone(vm, _) = clone.slot else {
+        panic!("expected clone slot")
+    };
+    assert_eq!(
+        scalar(
+            f.root.path(),
+            "SELECT count(*) FROM vm_artifacts WHERE state='active'"
+        ),
+        2
+    );
+    assert_eq!(status("fixture", operation.id).unwrap().vm, Some(vm));
+    let mut request = clone_request(golden);
+    request.operation = Operation::Clone {
+        template: golden.id,
+        lease_seconds: Some(DEFAULT_LEASE_SECONDS),
+    };
+    assert!(matches!(
+        f.lifecycle().linked_clone(rt, golden, request),
+        Ok(CloneResult::Existing(prior)) if prior == operation
+    ));
+    let mut request = clone_request(golden);
+    request.operation = Operation::Clone {
+        template: golden.id,
+        lease_seconds: Some(60),
+    };
+    assert!(matches!(
+        f.lifecycle().linked_clone(rt, golden, request),
+        Err(Failure::Refused(Refusal::KeyCollision))
+    ));
+    assert_eq!(
+        f.controller.get_status("other", vm).unwrap(),
+        Err(Refusal::NotFound)
+    );
+    let listed = f
+        .controller
+        .list_status("fixture", None, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        listed,
+        [f.controller.get_status("fixture", vm).unwrap().unwrap()]
+    );
+    assert_eq!(listed[0].state, "stopped");
+    assert!(!listed[0].ready);
+    assert!(
+        f.controller
+            .list_status("fixture", Some(vm), 1)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        f.controller
+            .list_status("other", None, 1)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    db(f.root.path())
+        .execute(
+            "DELETE FROM activity WHERE id=?1",
+            [build.receipt.activity_id],
+        )
+        .unwrap();
+    assert_eq!(
+        status("fixture", build.id).unwrap().template,
+        Some(golden.id)
+    );
+    db(f.root.path())
+        .execute(
+            "UPDATE vm_retry_clock SET high_water_ms=?1",
+            [NOW + RETRY_WINDOW_MS + 1],
+        )
+        .unwrap();
+    assert_eq!(status("fixture", build.id), Err(Refusal::NotFound));
+    vm
+}
+
 #[test]
 fn committed_build_and_clone_replay_and_project_only_to_the_caller() {
     let f = Fixture::new();
@@ -1564,90 +1656,9 @@ fn committed_build_and_clone_replay_and_project_only_to_the_caller() {
     assert_eq!(status("other", reuse.id).unwrap().template, Some(golden.id));
     assert_eq!(status("other", build.id), Err(Refusal::NotFound));
     assert_eq!(status("fixture", [0; 16]), Err(Refusal::NotFound));
-
-    let CloneResult::Created(clone, operation) = f
-        .lifecycle()
-        .linked_clone(&mut rt, &golden, clone_request(&golden))
-        .unwrap()
-    else {
-        panic!("expected clone")
-    };
-    let LinkedSlot::Clone(vm, _) = clone.slot else {
-        panic!("expected clone slot")
-    };
-    assert_eq!(
-        scalar(
-            f.root.path(),
-            "SELECT count(*) FROM vm_artifacts WHERE state='active'"
-        ),
-        2
-    );
-    assert_eq!(status("fixture", operation.id).unwrap().vm, Some(vm));
-    let mut request = clone_request(&golden);
-    request.operation = Operation::Clone {
-        template: golden.id,
-        lease_seconds: Some(DEFAULT_LEASE_SECONDS),
-    };
-    assert!(
-        matches!(f.lifecycle().linked_clone(&mut rt, &golden, request), Ok(CloneResult::Existing(prior)) if prior == operation)
-    );
-    let mut request = clone_request(&golden);
-    request.operation = Operation::Clone {
-        template: golden.id,
-        lease_seconds: Some(60),
-    };
-    assert!(matches!(
-        f.lifecycle().linked_clone(&mut rt, &golden, request),
-        Err(Failure::Refused(Refusal::KeyCollision))
-    ));
-    assert_eq!(
-        f.controller.get_status("other", vm).unwrap(),
-        Err(Refusal::NotFound)
-    );
-    let listed = f
-        .controller
-        .list_status("fixture", None, 1)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        listed,
-        [f.controller.get_status("fixture", vm).unwrap().unwrap()]
-    );
-    assert_eq!(listed[0].state, "stopped");
-    assert!(!listed[0].ready);
-    assert!(
-        f.controller
-            .list_status("fixture", Some(vm), 1)
-            .unwrap()
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        f.controller
-            .list_status("other", None, 1)
-            .unwrap()
-            .unwrap()
-            .is_empty()
-    );
-    db(f.root.path())
-        .execute(
-            "DELETE FROM activity WHERE id=?1",
-            [build.receipt.activity_id],
-        )
-        .unwrap();
-    assert_eq!(
-        status("fixture", build.id).unwrap().template,
-        Some(golden.id)
-    );
-    db(f.root.path())
-        .execute(
-            "UPDATE vm_retry_clock SET high_water_ms=?1",
-            [NOW + RETRY_WINDOW_MS + 1],
-        )
-        .unwrap();
-    assert_eq!(status("fixture", build.id), Err(Refusal::NotFound));
-    drop(rt);
     drop(replay_runtime);
+    let vm = assert_clone_replay_and_reopen(&f, &mut rt, &golden, &build);
+    drop(rt);
     let Fixture { controller, root } = f;
     drop(controller);
     let reopened =

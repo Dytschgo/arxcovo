@@ -239,7 +239,7 @@ impl ComposeService {
             .into_iter()
             .flatten()
             .find(|candidate| {
-                candidate.revision == operation.revision
+                candidate.number == operation.revision
                     && operation
                         .digest
                         .as_deref()
@@ -300,7 +300,7 @@ impl ComposeService {
         let revision = record
             .committed
             .as_ref()
-            .map(|committed| committed.revision)
+            .map(|committed| committed.number)
             .or(record.last_rendered);
         let idle = inner.running.is_none();
         drop(inner);
@@ -338,8 +338,8 @@ impl ComposeService {
             project: ProjectView {
                 project_id: project_id.to_owned(),
                 desired: record.desired,
-                committed_revision: record.committed.as_ref().map(|c| c.revision),
-                previous_revision: record.previous.as_ref().map(|p| p.revision),
+                committed_revision: record.committed.as_ref().map(|c| c.number),
+                previous_revision: record.previous.as_ref().map(|p| p.number),
                 recovery_required: record.recovery_required,
                 running_operation: running,
                 observation,

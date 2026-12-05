@@ -342,6 +342,9 @@ fn interface_device_path(
         return Err("serial interface detail failed");
     }
     let path_offset = offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+    const {
+        assert!(offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath).is_multiple_of(2));
+    }
     let path_len = (used as usize)
         .checked_sub(path_offset)
         .filter(|len| *len >= 4 && *len % 2 == 0 && used as usize <= size_of_val(&detail))
@@ -349,10 +352,7 @@ fn interface_device_path(
         / 2;
     // SAFETY: offset is u16-aligned and the length was checked against the allocation.
     let path = unsafe {
-        std::slice::from_raw_parts(
-            detail.as_ptr().cast::<u8>().add(path_offset).cast::<u16>(),
-            path_len,
-        )
+        std::slice::from_raw_parts(detail.as_ptr().cast::<u16>().add(path_offset / 2), path_len)
     };
     if path.last() != Some(&0) || path[..path.len() - 1].contains(&0) {
         return Err("serial interface detail malformed");

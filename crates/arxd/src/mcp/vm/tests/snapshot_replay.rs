@@ -454,58 +454,11 @@ async fn test_snapshot_replay_survives_delete_and_original_lease_expiry() {
     h.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
-    let mut h = Harness::start_configured(false, false, false, |fixture| {
-        fixture.snapshot_test_media = true;
-    })
-    .await;
-    let a = h.client(0).await;
-    let b = h.client(1).await;
-    let build = call(
-        &a,
-        "vm_template_build",
-        json!({"recipe_id":hex::encode(RECIPE.0),"request_id":key(2100)}),
-    )
-    .await;
-    h.hold_build.notify_one();
-    let template = terminal(&a, &build).await["template_id"].clone();
-    let vm1 = terminal(
-        &a,
-        &call(
-            &a,
-            "vm_create",
-            json!({"template_id":template,"request_id":key(2101),"ttl_s":600}),
-        )
-        .await,
-    )
-    .await["vm_id"]
-        .clone();
-    let vm2 = terminal(
-        &a,
-        &call(
-            &a,
-            "vm_create",
-            json!({"template_id":template,"request_id":key(2102),"ttl_s":600}),
-        )
-        .await,
-    )
-    .await["vm_id"]
-        .clone();
-
-    let create1 = json!({"vm_id":vm1,"request_id":key(2103),"name":"Alpha-1"});
-    let create_receipt = call(&a, "vm_snapshot_create", create1.clone()).await;
-    let snap1 = terminal(&a, &create_receipt).await["snapshot_id"].clone();
-    let created2 = call(
-        &a,
-        "vm_snapshot_create",
-        json!({"vm_id":vm1,"request_id":key(2104)}),
-    )
-    .await;
-    let snap2 = terminal(&a, &created2).await["snapshot_id"].clone();
-
-    // Strict input validation across all four snapshot tools.
-    for (tool, args, expected) in [
+fn invalid_snapshot_sdk_cases(
+    vm1: &Value,
+    snap1: &Value,
+) -> Vec<(&'static str, Value, &'static str)> {
+    vec![
         (
             "vm_snapshot_create",
             json!({"vm_id":vm1,"request_id":key(2110),"extra":1}),
@@ -601,38 +554,51 @@ async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
             json!({"vm_id":vm1,"snapshot_id":"bad","request_id":key(2121)}),
             "invalid",
         ),
-    ] {
-        let reply = call(&a, tool, args).await;
+    ]
+}
+
+async fn assert_snapshot_input_validation_and_cursors(
+    a: &Client,
+    b: &Client,
+    vm1: &Value,
+    vm2: &Value,
+    snap1: &Value,
+) {
+    for (tool, args, expected) in invalid_snapshot_sdk_cases(vm1, snap1) {
+        let reply = call(a, tool, args).await;
         assert_eq!(reply["reason"], expected, "tool={tool} reply={reply}");
     }
 
-    // Cursor isolation across VM, principal and tool.
-    let page1 = call(&a, "vm_snapshot_list", json!({"vm_id":vm1,"limit":1})).await;
+    let page1 = call(a, "vm_snapshot_list", json!({"vm_id":vm1,"limit":1})).await;
     assert_eq!(page1["entries"].as_array().unwrap().len(), 1);
     let cursor = page1["next_cursor"].as_str().unwrap().to_owned();
     assert_eq!(
-        call(&a, "vm_snapshot_list", json!({"vm_id":vm2,"cursor":cursor})).await["reason"],
+        call(a, "vm_snapshot_list", json!({"vm_id":vm2,"cursor":cursor})).await["reason"],
         "invalid_cursor"
     );
     assert_eq!(
-        call(&b, "vm_snapshot_list", json!({"vm_id":vm1,"cursor":cursor})).await["reason"],
+        call(b, "vm_snapshot_list", json!({"vm_id":vm1,"cursor":cursor})).await["reason"],
         "invalid_cursor"
     );
     assert_eq!(
-        call(&a, "vm_list", json!({"cursor":cursor})).await["reason"],
+        call(a, "vm_list", json!({"cursor":cursor})).await["reason"],
         "invalid_cursor"
     );
-    let page2 = call(&a, "vm_snapshot_list", json!({"vm_id":vm1,"cursor":cursor})).await;
+    let page2 = call(a, "vm_snapshot_list", json!({"vm_id":vm1,"cursor":cursor})).await;
     assert_eq!(page2["entries"].as_array().unwrap().len(), 1);
     assert!(page2["next_cursor"].is_null());
+}
 
-    // Populated legacy action 5/6 keys collide with typed create/restore
-    // without promoting legacy vm_snapshots or altering legacy charges.
-    let vm1_id = parse_id(vm1.as_str().unwrap()).unwrap();
+async fn assert_legacy_snapshot_key_collisions(
+    store: &crate::store::vm::VmStore,
+    a: &Client,
+    vm1: &Value,
+    vm1_id: Id,
+    snap1: &Value,
+) {
     let legacy_snap: Id = [0x91; 16];
     let legacy_create_key = key(2150);
     let legacy_restore_key = key(2151);
-    let store = h.supervisor().controller.store_for_test();
     let charge_with_legacy = store
         .transact(|db| {
             db.execute(
@@ -648,17 +614,10 @@ async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
             }
             .record(db, UTC, Some(vm1_id), None)?;
             db.execute(
-                "INSERT INTO vm_disk_claims(activity_id,vm,snapshot,persistent,staging)
-                     VALUES(?1,?2,?3,4096,0)",
+                "INSERT INTO vm_disk_claims(activity_id,vm,snapshot,persistent,staging) VALUES(?1,?2,?3,4096,0)",
                 rusqlite::params![op5.receipt.activity_id, vm1_id, legacy_snap],
             )?;
-            crate::store::vm::finish(
-                db,
-                op5.receipt.activity_id,
-                Status::Succeeded,
-                UTC,
-                Some(true),
-            )?;
+            crate::store::vm::finish(db, op5.receipt.activity_id, Status::Succeeded, UTC, Some(true))?;
             let k6 = RequestId::parse(&legacy_restore_key).unwrap();
             let op6 = crate::store::vm::Binding {
                 principal: "alpha",
@@ -667,18 +626,12 @@ async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
                 action: Action::Restore as i64,
             }
             .record(db, UTC, Some(vm1_id), None)?;
-            crate::store::vm::finish(
-                db,
-                op6.receipt.activity_id,
-                Status::Succeeded,
-                UTC,
-                Some(true),
-            )?;
+            crate::store::vm::finish(db, op6.receipt.activity_id, Status::Succeeded, UTC, Some(true))?;
             crate::store::vm::disk_bytes(db)
         })
         .unwrap();
     assert_eq!(
-        call(&a, "vm_snapshot_list", json!({"vm_id":vm1})).await["entries"]
+        call(a, "vm_snapshot_list", json!({"vm_id":vm1})).await["entries"]
             .as_array()
             .unwrap()
             .len(),
@@ -686,7 +639,7 @@ async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
     );
     assert_eq!(
         call(
-            &a,
+            a,
             "vm_snapshot_create",
             json!({"vm_id":vm1,"request_id":legacy_create_key})
         )
@@ -695,7 +648,7 @@ async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
     );
     assert_eq!(
         call(
-            &a,
+            a,
             "vm_snapshot_restore",
             json!({"vm_id":vm1,"snapshot_id":snap1,"request_id":legacy_restore_key})
         )
@@ -708,11 +661,19 @@ async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
             .unwrap(),
         charge_with_legacy
     );
+}
 
-    // Independent changed VM, action and target collisions on typed keys.
+async fn assert_typed_snapshot_key_collisions(
+    h: &Harness,
+    a: &Client,
+    vm1: &Value,
+    vm2: &Value,
+    snap1: &Value,
+    snap2: &Value,
+) {
     assert_eq!(
         call(
-            &a,
+            a,
             "vm_snapshot_create",
             json!({"vm_id":vm2,"request_id":key(2103),"name":"alpha-1"})
         )
@@ -721,7 +682,7 @@ async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
     );
     assert_eq!(
         call(
-            &a,
+            a,
             "vm_snapshot_create",
             json!({"vm_id":vm1,"request_id":key(2103),"name":"other"})
         )
@@ -730,7 +691,7 @@ async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
     );
     assert_eq!(
         call(
-            &a,
+            a,
             "vm_snapshot_restore",
             json!({"vm_id":vm1,"snapshot_id":snap1,"request_id":key(2103)})
         )
@@ -738,16 +699,16 @@ async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
         "key_collision"
     );
     let restored = call(
-        &a,
+        a,
         "vm_snapshot_restore",
         json!({"vm_id":vm1,"snapshot_id":snap1,"request_id":key(2105)}),
     )
     .await;
-    assert_eq!(terminal(&a, &restored).await["state"], "succeeded");
+    assert_eq!(terminal(a, &restored).await["state"], "succeeded");
     h.sweep().await;
     assert_eq!(
         call(
-            &a,
+            a,
             "vm_snapshot_restore",
             json!({"vm_id":vm1,"snapshot_id":snap2,"request_id":key(2105)})
         )
@@ -756,7 +717,7 @@ async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
     );
     assert_eq!(
         call(
-            &a,
+            a,
             "vm_snapshot_restore",
             json!({"vm_id":vm2,"snapshot_id":snap1,"request_id":key(2105)})
         )
@@ -765,23 +726,77 @@ async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
     );
     assert_eq!(
         call(
-            &a,
+            a,
             "vm_snapshot_delete",
             json!({"vm_id":vm1,"snapshot_id":snap1,"request_id":key(2105)})
         )
         .await["reason"],
         "key_collision"
     );
+}
+
+#[tokio::test]
+async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
+    let mut h = Harness::start_configured(false, false, false, |fixture| {
+        fixture.snapshot_test_media = true;
+    })
+    .await;
+    let a = h.client(0).await;
+    let b = h.client(1).await;
+    let build = call(
+        &a,
+        "vm_template_build",
+        json!({"recipe_id":hex::encode(RECIPE.0),"request_id":key(2100)}),
+    )
+    .await;
+    h.hold_build.notify_one();
+    let template = terminal(&a, &build).await["template_id"].clone();
+    let vm1 = terminal(
+        &a,
+        &call(
+            &a,
+            "vm_create",
+            json!({"template_id":template,"request_id":key(2101),"ttl_s":600}),
+        )
+        .await,
+    )
+    .await["vm_id"]
+        .clone();
+    let vm2 = terminal(
+        &a,
+        &call(
+            &a,
+            "vm_create",
+            json!({"template_id":template,"request_id":key(2102),"ttl_s":600}),
+        )
+        .await,
+    )
+    .await["vm_id"]
+        .clone();
+
+    let create1 = json!({"vm_id":vm1,"request_id":key(2103),"name":"Alpha-1"});
+    let create_receipt = call(&a, "vm_snapshot_create", create1.clone()).await;
+    let snap1 = terminal(&a, &create_receipt).await["snapshot_id"].clone();
+    let created2 = call(
+        &a,
+        "vm_snapshot_create",
+        json!({"vm_id":vm1,"request_id":key(2104)}),
+    )
+    .await;
+    let snap2 = terminal(&a, &created2).await["snapshot_id"].clone();
+
+    assert_snapshot_input_validation_and_cursors(&a, &b, &vm1, &vm2, &snap1).await;
+
+    let vm1_id = parse_id(vm1.as_str().unwrap()).unwrap();
+    let store = h.supervisor().controller.store_for_test();
+    assert_legacy_snapshot_key_collisions(store, &a, &vm1, vm1_id, &snap1).await;
+    assert_typed_snapshot_key_collisions(&h, &a, &vm1, &vm2, &snap1, &snap2).await;
 
     // Prune >128 audit rows, reopen, and verify accepted replay survives.
     let create_receipt_op = parse_id(create_receipt["operation_id"].as_str().unwrap()).unwrap();
     let create_receipt_activity: i64 = store
         .transact(|db| {
-            let activity_id: i64 = db.query_row(
-                "SELECT activity_id FROM vm_operations WHERE operation_id=?1",
-                [create_receipt_op],
-                |row| row.get(0),
-            )?;
+            let activity_id: i64 = db.query_row("SELECT activity_id FROM vm_operations WHERE operation_id=?1", [create_receipt_op], |row| row.get(0))?;
             for i in 0..135 {
                 db.execute(
                     "INSERT INTO activity(principal,actor,vm,action,started_ms,status,reason,finished_ms,terminal_order)
@@ -790,11 +805,7 @@ async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
                 )?;
             }
             crate::store::vm::prune(db)?;
-            let remaining: i64 = db.query_row(
-                "SELECT count(*) FROM activity WHERE id=?1",
-                [activity_id],
-                |row| row.get(0),
-            )?;
+            let remaining: i64 = db.query_row("SELECT count(*) FROM activity WHERE id=?1", [activity_id], |row| row.get(0))?;
             assert_eq!(remaining, 0);
             Ok(activity_id)
         })

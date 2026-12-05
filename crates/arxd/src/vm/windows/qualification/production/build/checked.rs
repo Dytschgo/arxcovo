@@ -279,7 +279,7 @@ impl<S: SelectedSource, C: Clock> Effects for Checked<'_, S, C> {
                 if target.content.size > bound {
                     return Err(Q::DiskCeilingUnverified);
                 }
-                self.intent.stage(target)?.consume(target)
+                self.intent.stage(&target)?.consume(&target)
             })
     }
 

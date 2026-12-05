@@ -22,18 +22,26 @@ fn request(present: bool, recorded_grant: bool) -> Configure {
     }
 }
 #[derive(Clone, Default)]
+struct GrantFlags {
+    external_unowned: bool,
+    restored_grant: bool,
+}
+#[derive(Clone, Default)]
+struct RevokeFlags {
+    unsafe_revoke: bool,
+    bad_characterization: bool,
+}
+#[derive(Clone, Default)]
 struct World {
     bytes: Option<Vec<u8>>,
     present: bool,
     calls: Vec<&'static str>,
     // Independent ghost history: acknowledges effects, not engine transitions.
     last_written: u8,
-    external_unowned: bool,
-    unsafe_revoke: bool,
+    grants: GrantFlags,
+    revoke: RevokeFlags,
     record_history: u8,
     lsa_history: u8,
-    restored_grant: bool,
-    bad_characterization: bool,
     limit: Option<usize>,
     mode: u8,
     fail: Option<&'static str>,
@@ -140,7 +148,7 @@ impl OwnerStore for Adapter {
         w.record_history |= 1 << code(next.state);
         if w.fail != Some(name) {
             w.last_written = code(next.state);
-            w.restored_grant = false;
+            w.grants.restored_grant = false;
         }
         w.end(name)?;
         Ok(h)
@@ -175,7 +183,7 @@ impl BatchRight for Adapter {
         w.call("grant")?;
         if w.mode != 1 {
             w.present = true;
-            w.external_unowned = false;
+            w.grants.external_unowned = false;
             w.lsa_history |= 2;
         }
         if w.mode != 0 {
@@ -189,14 +197,14 @@ impl BatchRight for Adapter {
         let mut w = self.0.borrow_mut();
         w.call("revoke")?;
         if w.mode != 1 {
-            if w.present && w.external_unowned {
-                w.unsafe_revoke = true;
-                if !w.restored_grant {
-                    w.bad_characterization = true;
+            if w.present && w.grants.external_unowned {
+                w.revoke.unsafe_revoke = true;
+                if !w.grants.restored_grant {
+                    w.revoke.bad_characterization = true;
                 }
             }
             w.present = false;
-            w.external_unowned = false;
+            w.grants.external_unowned = false;
             w.lsa_history |= 1;
         }
         if w.mode != 0 {
@@ -482,10 +490,10 @@ fn key(w: &World) -> (Option<Vec<u8>>, bool, u8, bool, u8, u8, bool, bool) {
         w.bytes.clone(),
         w.present,
         w.last_written,
-        w.external_unowned,
+        w.grants.external_unowned,
         w.record_history,
         w.lsa_history,
-        w.restored_grant,
+        w.grants.restored_grant,
         w.config.is_some(),
     )
 }
@@ -537,7 +545,7 @@ fn explore(fault: u8, mutation: u8) -> (usize, usize) {
                 let mut v = w.clone();
                 v.present = present;
                 v.lsa_history |= 1 << u8::from(present);
-                v.external_unowned = present && v.last_written != 3;
+                v.grants.external_unowned = present && v.last_written != 3;
                 successors.push(v);
             }
             if fault >= 1 {
@@ -558,14 +566,14 @@ fn explore(fault: u8, mutation: u8) -> (usize, usize) {
                         } else {
                             Some(record(state(c)).encode().unwrap())
                         };
-                        v.restored_grant = c == 3 && v.last_written != 3;
+                        v.grants.restored_grant = c == 3 && v.last_written != 3;
                         successors.push(v);
                     }
                 }
             }
             for mut v in successors {
                 edges += 1;
-                if v.unsafe_revoke {
+                if v.revoke.unsafe_revoke {
                     unsafe_count += 1;
                     assert!(
                         fault == 2 || mutation != 0,
@@ -573,11 +581,11 @@ fn explore(fault: u8, mutation: u8) -> (usize, usize) {
                     );
                     if mutation == 0 {
                         assert!(
-                            !v.bad_characterization,
+                            !v.revoke.bad_characterization,
                             "unsafe revoke without restored Granted"
                         );
                     }
-                    v.unsafe_revoke = false;
+                    v.revoke.unsafe_revoke = false;
                 }
                 v.calls.clear();
                 v.limit = None;
@@ -616,12 +624,12 @@ fn p6_p6b_p6c_depth6_and_seeded_mutations() {
     {
         let mut w = s.0.borrow_mut();
         w.present = true;
-        w.external_unowned = true;
+        w.grants.external_unowned = true;
         w.bytes = stale;
-        w.restored_grant = true;
+        w.grants.restored_grant = true;
     }
     assert_eq!(uninstall_right(&mut s, &mut r), Ok(RightReport::Removed));
-    assert!(s.0.borrow().unsafe_revoke);
+    assert!(s.0.borrow().revoke.unsafe_revoke);
 }
 
 struct ResolverFixture;

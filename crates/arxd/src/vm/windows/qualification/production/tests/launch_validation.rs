@@ -207,6 +207,254 @@ fn launch_permit_fence_requires_issuer_minted_authority_and_non_echoed_target() 
     );
 }
 
+fn assert_refused_bounds_and_root(
+    production: FileIdentity,
+    ws: &ProductionWorkspace,
+    valid_boot: &CommandPlan<'_>,
+    slots: PairSlots,
+) {
+    // Wrong production root identity is refused.
+    let mut wrong_prod = production;
+    wrong_prod.file[0] ^= 1;
+    assert_eq!(
+        validate_launch_request(
+            wrong_prod,
+            ws,
+            valid_boot,
+            Some(slots),
+            2 * usize::try_from(GIB).expect("GiB fits in usize"),
+            JOB_CPU_RATE
+        )
+        .err(),
+        Some(NativeRefusal::QualificationMissing)
+    );
+
+    // Memory bounds (0 and > 6 GiB) are refused.
+    for bad_memory in [0, 6 * usize::try_from(GIB).expect("GiB fits in usize") + 1] {
+        assert_eq!(
+            validate_launch_request(
+                production,
+                ws,
+                valid_boot,
+                Some(slots),
+                bad_memory,
+                JOB_CPU_RATE
+            )
+            .err(),
+            Some(NativeRefusal::QualificationMissing),
+            "memory={bad_memory}"
+        );
+    }
+
+    // CPU rate bounds (0 and > JOB_CPU_RATE) are refused.
+    for bad_cpu in [0, JOB_CPU_RATE + 1] {
+        assert_eq!(
+            validate_launch_request(
+                production,
+                ws,
+                valid_boot,
+                Some(slots),
+                2 * usize::try_from(GIB).expect("GiB fits in usize"),
+                bad_cpu
+            )
+            .err(),
+            Some(NativeRefusal::QualificationMissing),
+            "cpu_rate={bad_cpu}"
+        );
+    }
+}
+
+fn assert_refused_static_and_egress_plans(
+    production: FileIdentity,
+    ws: &ProductionWorkspace,
+    slots: PairSlots,
+    shared: (&Artifact, &Artifact, &Artifact),
+    serial: &SerialName,
+    header: &[u8],
+) {
+    let (qemu, data, firmware) = shared;
+    let ws_root = &ws.root.path;
+    // StaticWebBoot is refused.
+    let port_lease = OriginPortLease::acquire().unwrap();
+    let static_disk =
+        synthetic_artifact(ArtifactRole::StaticDisk, slot_path(ws_root, slots.disk), 41);
+    let static_vars =
+        synthetic_artifact(ArtifactRole::StaticVars, slot_path(ws_root, slots.vars), 42);
+    let static_recipe = BootRecipe {
+        image: qemu,
+        data,
+        firmware,
+        vars: &static_vars,
+        disk: &static_disk,
+        disk_header: header,
+        backing: None,
+        backing_header: None,
+        serial,
+        boot: BootPurpose::InstalledStaticWeb(&port_lease, StaticNetwork::RestrictedOrigin),
+        ram_mib: 1024,
+        vcpus: 2,
+    };
+    let static_plan = static_recipe.plan().unwrap();
+    assert_eq!(static_plan.kind(), PlanKind::StaticWebBoot);
+    for pair_arg in [None, Some(slots)] {
+        assert_eq!(
+            validate_launch_request(
+                production,
+                ws,
+                &static_plan,
+                pair_arg,
+                2 * usize::try_from(GIB).expect("GiB fits in usize"),
+                JOB_CPU_RATE
+            )
+            .err(),
+            Some(NativeRefusal::QualificationMissing)
+        );
+    }
+
+    // PublicEgressBoot is refused.
+    let egress_qemu = synthetic_artifact(
+        ArtifactRole::PublicEgressQemu,
+        ws_root.join("qemu-egress.exe").unwrap(),
+        43,
+    );
+    let egress_policy = synthetic_artifact(
+        ArtifactRole::PublicEgressPolicy,
+        ws_root.join("egress-policy.json").unwrap(),
+        44,
+    );
+    let public_egress_header = unbacked_qcow2_header(32 << 30);
+    let public_egress_recipe = BootRecipe {
+        image: &egress_qemu,
+        data,
+        firmware,
+        vars: &static_vars,
+        disk: &static_disk,
+        disk_header: &public_egress_header,
+        backing: None,
+        backing_header: None,
+        serial,
+        boot: BootPurpose::InstalledStaticWeb(
+            &port_lease,
+            StaticNetwork::PublicEgress(&egress_policy),
+        ),
+        ram_mib: 4096,
+        vcpus: 2,
+    };
+    let public_egress_plan = public_egress_recipe.plan().unwrap();
+    assert_eq!(public_egress_plan.kind(), PlanKind::PublicEgressBoot);
+    for pair_arg in [None, Some(slots)] {
+        assert_eq!(
+            validate_launch_request(
+                production,
+                ws,
+                &public_egress_plan,
+                pair_arg,
+                2 * usize::try_from(GIB).expect("GiB fits in usize"),
+                JOB_CPU_RATE
+            )
+            .err(),
+            Some(NativeRefusal::QualificationMissing)
+        );
+    }
+}
+
+fn assert_refused_qualifier_and_pair_mismatches(
+    production: FileIdentity,
+    ws: &ProductionWorkspace,
+    slots: PairSlots,
+    qimg: &Artifact,
+    plans: (&CommandPlan<'_>, &CommandPlan<'_>, &CommandPlan<'_>),
+) {
+    let (valid_boot, finalize_plan, inspect_plan) = plans;
+    // QualifierCreate is refused.
+    let staging = synthetic_artifact(
+        ArtifactRole::Staging,
+        ws.root.path.join("staging.qcow2").unwrap(),
+        45,
+    );
+    let qualifier_plan = qualifier_create(qimg, &staging, None, 1 << 30, 2 * (1 << 30)).unwrap();
+    assert_eq!(qualifier_plan.kind(), PlanKind::QualifierCreate);
+    for pair_arg in [None, Some(slots)] {
+        assert_eq!(
+            validate_launch_request(
+                production,
+                ws,
+                &qualifier_plan,
+                pair_arg,
+                2 * usize::try_from(GIB).expect("GiB fits in usize"),
+                JOB_CPU_RATE
+            )
+            .err(),
+            Some(NativeRefusal::QualificationMissing)
+        );
+    }
+
+    // Boot and InstallerBoot without pair are refused; Inspect with pair is refused.
+    for (plan, pair_arg) in [
+        (valid_boot, None),
+        (finalize_plan, None),
+        (inspect_plan, Some(slots)),
+    ] {
+        assert_eq!(
+            validate_launch_request(
+                production,
+                ws,
+                plan,
+                pair_arg,
+                2 * usize::try_from(GIB).expect("GiB fits in usize"),
+                JOB_CPU_RATE
+            )
+            .err(),
+            Some(NativeRefusal::QualificationMissing)
+        );
+    }
+}
+
+fn assert_valid_boot_and_inspect_controls(
+    production: FileIdentity,
+    ws: &ProductionWorkspace,
+    slots: PairSlots,
+    valid_boot: &CommandPlan<'_>,
+    inspect_plan: &CommandPlan<'_>,
+    finalize_plan: &CommandPlan<'_>,
+) {
+    let validated = validate_launch_request(
+        production,
+        ws,
+        valid_boot,
+        Some(slots),
+        6 * usize::try_from(GIB).expect("GiB fits in usize"),
+        JOB_CPU_RATE,
+    )
+    .unwrap();
+    assert_eq!(validated.kind, PlanKind::Boot);
+    assert_eq!(
+        validated.bound_pair,
+        Some((slots, [identity(21), identity(22)]))
+    );
+    assert_eq!(validated.finalization_slots, None);
+
+    let validated_inspect =
+        validate_launch_request(production, ws, inspect_plan, None, 1, 1).unwrap();
+    assert_eq!(validated_inspect.kind, PlanKind::Inspect);
+    assert_eq!(validated_inspect.bound_pair, None);
+
+    let validated_finalize = validate_launch_request(
+        production,
+        ws,
+        finalize_plan,
+        Some(slots),
+        2 * usize::try_from(GIB).expect("GiB fits in usize"),
+        JOB_CPU_RATE,
+    )
+    .unwrap();
+    assert_eq!(
+        validated_finalize.kind,
+        PlanKind::InstallerBoot(InstallerPhase::WindowsFinalize)
+    );
+    assert_eq!(validated_finalize.finalization_slots, Some(slots));
+}
+
 #[test]
 fn native_launch_pre_spawn_validation_refuses_invalid_bounds_roots_and_plan_kinds() {
     let temp = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
@@ -237,280 +485,55 @@ fn native_launch_pre_spawn_validation_refuses_invalid_bounds_roots_and_plan_kind
         ws_root.join("golden.qcow2").unwrap(),
         23,
     );
-
-    let boot_recipe = BootRecipe {
-        image: &qemu,
-        data: &data,
-        firmware: &firmware,
-        vars: &boot_vars,
-        disk: &boot_disk,
-        disk_header: &header,
-        backing: None,
-        backing_header: None,
-        serial: &serial,
-        boot: BootPurpose::Installed,
-        ram_mib: 1024,
-        vcpus: 2,
-    };
-
-    // Positive control: valid boot & valid inspect pass pre-spawn validation.
-    let valid_boot = boot_recipe.plan().unwrap();
-    let validated = validate_launch_request(
-        production.identity,
-        &ws,
-        &valid_boot,
-        Some(slots),
-        6 * usize::try_from(GIB).expect("GiB fits in usize"),
-        JOB_CPU_RATE,
-    )
-    .unwrap();
-    assert_eq!(validated.kind, PlanKind::Boot);
-    assert_eq!(
-        validated.bound_pair,
-        Some((slots, [identity(21), identity(22)]))
-    );
-    assert_eq!(validated.finalization_slots, None);
-
-    let inspect_plan = golden_info(&qimg, &golden, &header).unwrap();
-    let validated_inspect =
-        validate_launch_request(production.identity, &ws, &inspect_plan, None, 1, 1).unwrap();
-    assert_eq!(validated_inspect.kind, PlanKind::Inspect);
-    assert_eq!(validated_inspect.bound_pair, None);
-
-    // WindowsFinalize carries finalization_slots.
     let install_disk = synthetic_artifact(
         ArtifactRole::TestInstallDisk,
         slot_path(&ws_root, slots.disk),
         31,
     );
-    let finalize_recipe = BootRecipe {
+
+    let make_recipe = |disk, boot, ram_mib| BootRecipe {
         image: &qemu,
         data: &data,
         firmware: &firmware,
         vars: &boot_vars,
-        disk: &install_disk,
+        disk,
         disk_header: &header,
         backing: None,
         backing_header: None,
         serial: &serial,
-        boot: BootPurpose::WindowsFinalize,
-        ram_mib: 2048,
+        boot,
+        ram_mib,
         vcpus: 2,
     };
+    let valid_boot_recipe = make_recipe(&boot_disk, BootPurpose::Installed, 1024);
+    let valid_boot = valid_boot_recipe.plan().unwrap();
+    let inspect_plan = golden_info(&qimg, &golden, &header).unwrap();
+    let finalize_recipe = make_recipe(&install_disk, BootPurpose::WindowsFinalize, 2048);
     let finalize_plan = finalize_recipe.plan().unwrap();
-    let validated_finalize = validate_launch_request(
+
+    assert_valid_boot_and_inspect_controls(
         production.identity,
         &ws,
+        slots,
+        &valid_boot,
+        &inspect_plan,
         &finalize_plan,
-        Some(slots),
-        2 * usize::try_from(GIB).expect("GiB fits in usize"),
-        JOB_CPU_RATE,
-    )
-    .unwrap();
-    assert_eq!(
-        validated_finalize.kind,
-        PlanKind::InstallerBoot(InstallerPhase::WindowsFinalize)
     );
-    assert_eq!(validated_finalize.finalization_slots, Some(slots));
-
-    // Wrong production root identity is refused.
-    let mut wrong_prod = production.identity;
-    wrong_prod.file[0] ^= 1;
-    assert_eq!(
-        validate_launch_request(
-            wrong_prod,
-            &ws,
-            &valid_boot,
-            Some(slots),
-            2 * usize::try_from(GIB).expect("GiB fits in usize"),
-            JOB_CPU_RATE
-        )
-        .err(),
-        Some(NativeRefusal::QualificationMissing)
+    assert_refused_bounds_and_root(production.identity, &ws, &valid_boot, slots);
+    assert_refused_static_and_egress_plans(
+        production.identity,
+        &ws,
+        slots,
+        (&qemu, &data, &firmware),
+        &serial,
+        &header,
     );
-
-    // Memory bounds (0 and > 6 GiB) are refused.
-    for bad_memory in [0, 6 * usize::try_from(GIB).expect("GiB fits in usize") + 1] {
-        assert_eq!(
-            validate_launch_request(
-                production.identity,
-                &ws,
-                &valid_boot,
-                Some(slots),
-                bad_memory,
-                JOB_CPU_RATE
-            )
-            .err(),
-            Some(NativeRefusal::QualificationMissing),
-            "memory={bad_memory}"
-        );
-    }
-
-    // CPU rate bounds (0 and > JOB_CPU_RATE) are refused.
-    for bad_cpu in [0, JOB_CPU_RATE + 1] {
-        assert_eq!(
-            validate_launch_request(
-                production.identity,
-                &ws,
-                &valid_boot,
-                Some(slots),
-                2 * usize::try_from(GIB).expect("GiB fits in usize"),
-                bad_cpu
-            )
-            .err(),
-            Some(NativeRefusal::QualificationMissing),
-            "cpu_rate={bad_cpu}"
-        );
-    }
-
-    // StaticWebBoot is refused.
-    let port_lease = OriginPortLease::acquire().unwrap();
-    let static_disk = synthetic_artifact(
-        ArtifactRole::StaticDisk,
-        slot_path(&ws_root, slots.disk),
-        41,
-    );
-    let static_vars = synthetic_artifact(
-        ArtifactRole::StaticVars,
-        slot_path(&ws_root, slots.vars),
-        42,
-    );
-    let static_recipe = BootRecipe {
-        image: &qemu,
-        data: &data,
-        firmware: &firmware,
-        vars: &static_vars,
-        disk: &static_disk,
-        disk_header: &header,
-        backing: None,
-        backing_header: None,
-        serial: &serial,
-        boot: BootPurpose::InstalledStaticWeb(&port_lease, StaticNetwork::RestrictedOrigin),
-        ram_mib: 1024,
-        vcpus: 2,
-    };
-    let static_plan = static_recipe.plan().unwrap();
-    assert_eq!(static_plan.kind(), PlanKind::StaticWebBoot);
-    for pair_arg in [None, Some(slots)] {
-        assert_eq!(
-            validate_launch_request(
-                production.identity,
-                &ws,
-                &static_plan,
-                pair_arg,
-                2 * usize::try_from(GIB).expect("GiB fits in usize"),
-                JOB_CPU_RATE
-            )
-            .err(),
-            Some(NativeRefusal::QualificationMissing)
-        );
-    }
-
-    // PublicEgressBoot is refused.
-    let egress_qemu = synthetic_artifact(
-        ArtifactRole::PublicEgressQemu,
-        ws_root.join("qemu-egress.exe").unwrap(),
-        43,
-    );
-    let egress_policy = synthetic_artifact(
-        ArtifactRole::PublicEgressPolicy,
-        ws_root.join("egress-policy.json").unwrap(),
-        44,
-    );
-    let public_egress_header = unbacked_qcow2_header(32 << 30);
-    let public_egress_recipe = BootRecipe {
-        image: &egress_qemu,
-        data: &data,
-        firmware: &firmware,
-        vars: &static_vars,
-        disk: &static_disk,
-        disk_header: &public_egress_header,
-        backing: None,
-        backing_header: None,
-        serial: &serial,
-        boot: BootPurpose::InstalledStaticWeb(
-            &port_lease,
-            StaticNetwork::PublicEgress(&egress_policy),
-        ),
-        ram_mib: 4096,
-        vcpus: 2,
-    };
-    let public_egress_plan = public_egress_recipe.plan().unwrap();
-    assert_eq!(public_egress_plan.kind(), PlanKind::PublicEgressBoot);
-    for pair_arg in [None, Some(slots)] {
-        assert_eq!(
-            validate_launch_request(
-                production.identity,
-                &ws,
-                &public_egress_plan,
-                pair_arg,
-                2 * usize::try_from(GIB).expect("GiB fits in usize"),
-                JOB_CPU_RATE
-            )
-            .err(),
-            Some(NativeRefusal::QualificationMissing)
-        );
-    }
-
-    // QualifierCreate is refused.
-    let staging = synthetic_artifact(
-        ArtifactRole::Staging,
-        ws_root.join("staging.qcow2").unwrap(),
-        45,
-    );
-    let qualifier_plan = qualifier_create(&qimg, &staging, None, 1 << 30, 2 * (1 << 30)).unwrap();
-    assert_eq!(qualifier_plan.kind(), PlanKind::QualifierCreate);
-    for pair_arg in [None, Some(slots)] {
-        assert_eq!(
-            validate_launch_request(
-                production.identity,
-                &ws,
-                &qualifier_plan,
-                pair_arg,
-                2 * usize::try_from(GIB).expect("GiB fits in usize"),
-                JOB_CPU_RATE
-            )
-            .err(),
-            Some(NativeRefusal::QualificationMissing)
-        );
-    }
-
-    // Boot and InstallerBoot without pair are refused; Inspect with pair is refused.
-    assert_eq!(
-        validate_launch_request(
-            production.identity,
-            &ws,
-            &valid_boot,
-            None,
-            2 * usize::try_from(GIB).expect("GiB fits in usize"),
-            JOB_CPU_RATE
-        )
-        .err(),
-        Some(NativeRefusal::QualificationMissing)
-    );
-    assert_eq!(
-        validate_launch_request(
-            production.identity,
-            &ws,
-            &finalize_plan,
-            None,
-            2 * usize::try_from(GIB).expect("GiB fits in usize"),
-            JOB_CPU_RATE
-        )
-        .err(),
-        Some(NativeRefusal::QualificationMissing)
-    );
-    assert_eq!(
-        validate_launch_request(
-            production.identity,
-            &ws,
-            &inspect_plan,
-            Some(slots),
-            2 * usize::try_from(GIB).expect("GiB fits in usize"),
-            JOB_CPU_RATE
-        )
-        .err(),
-        Some(NativeRefusal::QualificationMissing)
+    assert_refused_qualifier_and_pair_mismatches(
+        production.identity,
+        &ws,
+        slots,
+        &qimg,
+        (&valid_boot, &finalize_plan, &inspect_plan),
     );
 }
 

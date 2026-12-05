@@ -263,7 +263,7 @@ fn require_owner(file: &File) -> io::Result<()> {
 
 pub(super) struct Process {
     job: OwnedHandle,
-    process: OwnedHandle,
+    handle: OwnedHandle,
     pid: u32,
 }
 
@@ -341,14 +341,14 @@ impl Process {
         }
         Ok(Self {
             job,
-            process,
+            handle: process,
             pid: info.dwProcessId,
         })
     }
 
     pub(super) fn running(&self) -> bool {
         matches!(
-            crate::win32::signaled(self.process.as_handle(), 0),
+            crate::win32::signaled(self.handle.as_handle(), 0),
             Ok(false)
         )
     }
@@ -365,10 +365,7 @@ impl Process {
             )
         })?;
         Ok(info.ActiveProcesses == 0
-            && matches!(
-                crate::win32::signaled(self.process.as_handle(), 0),
-                Ok(true)
-            ))
+            && matches!(crate::win32::signaled(self.handle.as_handle(), 0), Ok(true)))
     }
 
     pub(super) fn interrupt(&self) {

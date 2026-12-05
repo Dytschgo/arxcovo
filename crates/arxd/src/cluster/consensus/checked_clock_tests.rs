@@ -1,10 +1,10 @@
 use super::*;
 
-fn pair(wall_ms: u64, elapsed_ms: u64, bracket_ms: u64) -> Observation {
+fn pair(wall: u64, elapsed: u64, bracket: u64) -> Observation {
     Observation {
-        wall_ms,
-        elapsed_ms,
-        bracket_ms,
+        wall,
+        elapsed,
+        bracket,
     }
 }
 fn sample(clock: &HostClock, value: Observation) -> Result<u64, ClockError> {
@@ -106,11 +106,11 @@ fn bracket_rounds_actual_duration_up_and_enforces_ceiling() {
 fn healthy_progress_keeps_initial_baseline_over_many_samples() {
     let clock = HostClock::new(1_000_000);
     let base = pair(1_000_000, 10, 3);
-    assert_eq!(sample(&clock, base), Ok(base.wall_ms));
+    assert_eq!(sample(&clock, base), Ok(base.wall));
     for step in 1..=100_000 {
         assert_eq!(
-            sample(&clock, pair(base.wall_ms + step, base.elapsed_ms + step, 1)),
-            Ok(base.wall_ms + step)
+            sample(&clock, pair(base.wall + step, base.elapsed + step, 1)),
+            Ok(base.wall + step)
         );
     }
     let state = clock.state.lock().unwrap();
@@ -139,17 +139,17 @@ fn exact_envelope_is_allowed_and_one_more_millisecond_latches() {
             let clock = HostClock::new(0);
             let base = pair(1_000_000, 100, base_bracket);
             let envelope = 2 * SKEW_MS + base_bracket + current_bracket + 2;
-            assert_eq!(sample(&clock, base), Ok(base.wall_ms));
+            assert_eq!(sample(&clock, base), Ok(base.wall));
             let (wall_delta, elapsed_delta) = if ahead { (envelope, 0) } else { (0, envelope) };
             let exact = pair(
-                base.wall_ms + wall_delta,
-                base.elapsed_ms + elapsed_delta,
+                base.wall + wall_delta,
+                base.elapsed + elapsed_delta,
                 current_bracket,
             );
-            assert_eq!(sample(&clock, exact), Ok(exact.wall_ms));
+            assert_eq!(sample(&clock, exact), Ok(exact.wall));
             let extra = pair(
-                exact.wall_ms + u64::from(ahead),
-                exact.elapsed_ms + u64::from(!ahead),
+                exact.wall + u64::from(ahead),
+                exact.elapsed + u64::from(!ahead),
                 current_bracket,
             );
             assert_eq!(sample(&clock, extra), Err(ClockError::Anomaly));
@@ -212,7 +212,7 @@ fn every_first_raw_failure_latches_without_resampling_or_publication() {
             let clock = HostClock::new(0);
             let baseline = pair(1_000_000, 0, 0);
             if initialized {
-                assert_eq!(sample(&clock, baseline), Ok(baseline.wall_ms));
+                assert_eq!(sample(&clock, baseline), Ok(baseline.wall));
             }
             assert_eq!(clock.observe_with(|| Err(error)), Err(error));
             assert_eq!(
@@ -314,8 +314,8 @@ mod test_source {
         assert_eq!(state.failure, None);
         let last = state.last.unwrap();
         let base = baseline.unwrap();
-        assert!(last.elapsed_ms >= base.elapsed_ms + CODE_TTL_MS);
-        assert!(last.bracket_ms <= SKEW_MS);
+        assert!(last.elapsed >= base.elapsed + CODE_TTL_MS);
+        assert!(last.bracket <= SKEW_MS);
         assert_eq!(untouched.state.lock().unwrap().failure, None);
     }
 

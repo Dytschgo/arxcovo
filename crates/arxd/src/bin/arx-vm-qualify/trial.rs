@@ -7,7 +7,12 @@
 //! and a fresh live sample. Cleanup always runs. Only a trial whose every
 //! stage passed can be sealed.
 
-use crate::frame::*;
+use crate::frame::{
+    Binding, BootAnchor, COLLECTOR, Class, Dependencies, Diagnostic, EffectPlan, FileKind, Hash,
+    Incomplete, Instant2, LIVE_FRESHNESS_MS, MAX_TRIAL_MS, MAX_VALIDITY, Observation, Origin,
+    Record, RunError, SealBundle, Stage, StageKind, StageResult, canonical, clocks_agree, digest,
+    produce_bundle, release_for, stages,
+};
 
 /// What an evidence source supplies.
 pub(crate) trait Source {

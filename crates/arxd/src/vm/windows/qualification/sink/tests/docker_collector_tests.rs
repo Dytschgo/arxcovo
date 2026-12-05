@@ -518,13 +518,15 @@ impl<'a> trial::Host for Host<'a> {
             process_exited: true,
             empty_job: true,
             workers_joined: true,
-            writers_excluded: true,
-            // A paused fixture without the shutdown-only resume cannot
-            // complete its powerdown, so the checked release is dirty.
-            clean_guest_shutdown: self.trace.borrow().continued.contains(&ticket.phase)
-                && (self.fault != Fault::Dirty || ticket.phase != trial::Phase::Install)
-                && (self.fault != Fault::PausedFixturePrerequisite
-                    || ticket.phase != trial::Phase::PublicFixture),
+            shutdown: trial::ShutdownRelease {
+                writers_excluded: true,
+                // A paused fixture without the shutdown-only resume cannot
+                // complete its powerdown, so the checked release is dirty.
+                clean_guest_shutdown: self.trace.borrow().continued.contains(&ticket.phase)
+                    && (self.fault != Fault::Dirty || ticket.phase != trial::Phase::Install)
+                    && (self.fault != Fault::PausedFixturePrerequisite
+                        || ticket.phase != trial::Phase::PublicFixture),
+            },
         })
     }
 

@@ -1,8 +1,10 @@
 use super::{
     ArtifactRole, Baseline, BootFiles, Duration, GIB, NativeRefusal, QualifiedWorkspace,
     RecipeCommands, RecipeProbe, Shutdown, WitnessTargets, bound_pin, cleaned_workspace,
-    hash_at_rest, held_bytes, host_dns_servers, network, open_material, sink, stock_asset,
+    hash_at_rest, held_bytes, host_dns_servers, load_stock_firmware_assets, network, open_material,
+    sink,
 };
+use crate::vm::windows::{ArtifactPin, FileIdentity, LocalPath, PathPin};
 use std::cell::Cell;
 
 const WINDOWS_IDENTITY: &str = r#"
@@ -134,182 +136,53 @@ exit 0
     script
 }
 
-pub(in super::super) async fn run_windows(
-    baseline: &Baseline,
-    cancel: &Shutdown,
-) -> Result<RecipeProbe, NativeRefusal> {
-    use crate::vm::qualification_record::{Observation, RecipeIdentity};
-    use crate::vm::runtime::{InstallerBudget, InstallerPhase, InstallerRecipe};
-    use crate::vm::{ArtifactEvidence, ArtifactSlot, PairSlots};
+async fn run_windows_overlay_guest_checks(
+    guest: &mut super::SerialGuest,
+    signal: &Shutdown,
+    checked: String,
+    script: String,
+) -> Result<[u32; 3], NativeRefusal> {
     use arx_guest::protocol::ScriptStatus;
+    if guest.run_script(signal, checked, 30).await != Ok((ScriptStatus::Exited, Some(0)))
+        || guest
+            .run_script(signal, WINDOWS_SIGNED.to_owned(), 30)
+            .await
+            != Ok((ScriptStatus::Exited, Some(0)))
+        || guest.run_script(signal, script, 30).await != Ok((ScriptStatus::Exited, Some(0)))
+        || guest
+            .run_script(signal, "Start-Sleep -Seconds 60".to_owned(), 2)
+            .await
+            != Ok((ScriptStatus::TimedOut, None))
+    {
+        return Err(NativeRefusal::GuestEndpointUnverified);
+    }
+    let mut fingerprints = [0; 3];
+    for (kind, fingerprint) in fingerprints.iter_mut().enumerate() {
+        let script = format!("$identityKind={kind}\n{WINDOWS_IDENTITY}");
+        match guest.run_script(signal, script, 30).await {
+            Ok((ScriptStatus::Exited, Some(value @ 1..=0x4000_0000))) => {
+                *fingerprint = value;
+            }
+            _ => return Err(NativeRefusal::GuestEndpointUnverified),
+        }
+    }
+    Ok(fingerprints)
+}
+
+async fn verify_windows_installed_overlays(
+    commands: &RecipeCommands<'_>,
+    workspace: &QualifiedWorkspace,
+    network: &super::super::test::NetworkInputs,
+    checked: &str,
+    disk_path: &LocalPath,
+    golden_pair: (&mut PathPin, &mut PathPin),
+    pinned: (ArtifactPin, ArtifactPin),
+) -> Result<[u8; 16], NativeRefusal> {
     use std::rc::Rc;
-
     const DISK: u64 = 40 * GIB;
-    // One candidate and one verification overlay at a time.
-    const PEAK: u64 = 83 * GIB;
-    const LIMIT: Duration = Duration::from_hours(3);
     let reason = NativeRefusal::InstallerPhaseUnavailable;
-    let held = &baseline.held;
-    if !held.full_test {
-        return Err(NativeRefusal::QualificationMissing);
-    }
-    let network = held.network.as_ref().ok_or(reason)?;
-    let setup = held.windows_setup_vars.as_ref().map_err(|reason| *reason)?;
-    let input = held.windows_recipe.as_ref().map_err(|reason| *reason)?;
-    let bundle = held.bundle.as_ref().ok_or(reason)?;
-    let budget = InstallerBudget::start(InstallerRecipe::Windows);
-    let deadline = budget.clip(LIMIT);
-    let workspace = QualifiedWorkspace::claim(baseline, "windows", PEAK)?;
-    let cwd = held.trial.path.join("paused-cwd").map_err(|_| reason)?;
-    let commands = RecipeCommands {
-        baseline,
-        workspace: &workspace,
-        bundle,
-        cwd,
-        peak: PEAK,
-        cancel,
-        deadline,
-    };
-    commands.live()?;
-    let firmware = stock_asset(
-        bundle,
-        "share/edk2-x86_64-code.fd",
-        16 << 20,
-        deadline.into_std(),
-    )?;
-    let vars_seed = stock_asset(
-        bundle,
-        "share/edk2-i386-vars.fd",
-        16 << 20,
-        deadline.into_std(),
-    )?;
-    let receipt = stock_asset(bundle, "RECEIPT.txt", 16 << 10, deadline.into_std())?;
-    let (prepared, seed_bytes) = input.prepare(&firmware, &vars_seed, &receipt)?;
-    let identity = RecipeIdentity {
-        recipe_id: crate::vm::template::windows_recipe_id(),
-        recipe_sha256: prepared.digest,
-    };
-    let (disk, disk_id) = commands.make_disk("windows.qcow2", DISK, None, 1).await?;
-    let disk_path = disk.path.clone();
-    let (_, vars) = setup.stage_setup_vars(&workspace)?;
-    let vars_id = vars.identity;
-    let vars_path = vars.path.clone();
-    let staged = workspace.stage_bytes("windows-answer.iso", &seed_bytes)?;
-    let seed_id = staged.identity;
-    let seed_path = staged.path.clone();
-    drop(staged);
-    let mut seed = open_material(&seed_path, Some(seed_id), false)?;
-    let seed_pin = hash_at_rest(&mut seed, 40 << 20, deadline.into_std())?;
-    if seed_pin.sha256 != crate::vm::qualification_record::digest(&seed_bytes) {
-        return Err(reason);
-    }
-    let launch = |phase| budget.stage(phase, LIMIT).ok_or(reason);
-    Box::pin(commands.install_or_boot(
-        BootFiles {
-            disk,
-            vars,
-            backing: None,
-            media: vec![
-                (
-                    ArtifactRole::WindowsInstallIso,
-                    bound_pin(&input.iso.pin.path, &input.iso.pin, 32 * GIB)?,
-                ),
-                (ArtifactRole::WindowsAnswerSeed, seed),
-                (
-                    ArtifactRole::WindowsDriverMedium,
-                    bound_pin(
-                        &input.driver_medium.pin.path,
-                        &input.driver_medium.pin,
-                        2 * GIB,
-                    )?,
-                ),
-            ],
-        },
-        Some(launch(InstallerPhase::WindowsSetup)?),
-        None,
-        2,
-        |_| Box::pin(async { Err(NativeRefusal::InstallerPhaseMismatch) }),
-    ))
-    .await?;
-    // The source remains held and immutable. The per-run copy is expected
-    // to change when Setup consumes its one-shot BootNext entry.
-    setup.read()?;
-    let candidate = || -> Result<BootFiles, NativeRefusal> {
-        Ok(BootFiles {
-            disk: open_material(&disk_path, Some(disk_id), true)?,
-            vars: open_material(&vars_path, Some(vars_id), true)?,
-            backing: None,
-            media: vec![],
-        })
-    };
-    let signal = cancel.clone();
-    let readiness = prepared.image.probe(true);
-    Box::pin(
-        commands.install_or_boot(candidate()?, None, None, 3, |guest| {
-            Box::pin(async move {
-                if guest.run_script(&signal, readiness, 30).await
-                    != Ok((ScriptStatus::Exited, Some(0)))
-                    || guest
-                        .run_script(&signal, WINDOWS_SIGNED.to_owned(), 30)
-                        .await
-                        != Ok((ScriptStatus::Exited, Some(0)))
-                {
-                    return Err(NativeRefusal::GuestEndpointUnverified);
-                }
-                Ok(())
-            })
-        }),
-    )
-    .await?;
-    let slots = PairSlots {
-        disk: ArtifactSlot {
-            generation: baseline.run(),
-            role: "disk",
-            key: [1; 16],
-        },
-        vars: ArtifactSlot {
-            generation: baseline.run(),
-            role: "vars",
-            key: [2; 16],
-        },
-    };
-    let released = Box::pin(commands.install_or_boot(
-        candidate()?,
-        Some(launch(InstallerPhase::WindowsFinalize)?),
-        Some(slots),
-        4,
-        |_| Box::pin(async { Err(NativeRefusal::InstallerPhaseMismatch) }),
-    ))
-    .await?
-    .ok_or(reason)?;
-    let mut golden = open_material(&disk_path, Some(disk_id), false)?;
-    let mut golden_vars = open_material(&vars_path, Some(vars_id), false)?;
-    let pinned_disk = hash_at_rest(&mut golden, DISK + GIB, deadline.into_std())?;
-    let pinned_vars = hash_at_rest(&mut golden_vars, 16 << 20, deadline.into_std())?;
-    let proof = released
-        .observe(
-            slots,
-            [
-                ArtifactEvidence {
-                    identity: disk_id,
-                    directory: baseline.run(),
-                    pin: pinned_disk,
-                },
-                ArtifactEvidence {
-                    identity: vars_id,
-                    directory: baseline.run(),
-                    pin: pinned_vars,
-                },
-            ],
-            deadline.into_std(),
-        )
-        .map_err(|_| NativeRefusal::InstallerPhaseUnavailable)?;
-    if proof != (true, true) {
-        return Err(reason);
-    }
-    drop(released);
-    commands.inspect_golden(&golden, DISK, 9).await?;
-
+    let (golden, golden_vars) = golden_pair;
+    let (pinned_disk, pinned_vars) = pinned;
     let mut identities = [[0; 3]; 2];
     let mut boot_identity = [0; 16];
     getrandom::fill(&mut boot_identity).map_err(|_| reason)?;
@@ -318,16 +191,16 @@ pub(in super::super) async fn run_windows(
             .make_disk(
                 "windows-verify.qcow2",
                 DISK,
-                Some(bound_pin(&disk_path, &golden, DISK + GIB)?),
+                Some(bound_pin(disk_path, golden, DISK + GIB)?),
                 5 + index as u64 * 2,
             )
             .await?;
         let vars = workspace.stage_bytes(
             "windows-verify-vars.fd",
-            &held_bytes(&golden_vars, 16 << 20)?,
+            &held_bytes(golden_vars, 16 << 20)?,
         )?;
         let verify_vars_id = vars.identity;
-        let backing = bound_pin(&disk_path, &golden, DISK + GIB)?;
+        let backing = bound_pin(disk_path, golden, DISK + GIB)?;
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(|_| reason)?;
         if !host_dns_servers().is_ok_and(|resolvers| network.witnesses.valid(&resolvers)) {
@@ -337,8 +210,8 @@ pub(in super::super) async fn run_windows(
             .await
             .map_err(|_| reason)?;
         let script = windows_witness_script(nonce, &targets);
-        let checked = prepared.image.probe(false);
-        let signal = cancel.clone();
+        let checked = checked.to_owned();
+        let signal = commands.cancel.clone();
         let fingerprint = Rc::new(Cell::new(None));
         let received = fingerprint.clone();
         let verified = Box::pin(commands.install_or_boot(
@@ -353,31 +226,8 @@ pub(in super::super) async fn run_windows(
             6 + index as u64 * 2,
             |guest| {
                 Box::pin(async move {
-                    if guest.run_script(&signal, checked, 30).await
-                        != Ok((ScriptStatus::Exited, Some(0)))
-                        || guest
-                            .run_script(&signal, WINDOWS_SIGNED.to_owned(), 30)
-                            .await
-                            != Ok((ScriptStatus::Exited, Some(0)))
-                        || guest.run_script(&signal, script, 30).await
-                            != Ok((ScriptStatus::Exited, Some(0)))
-                        || guest
-                            .run_script(&signal, "Start-Sleep -Seconds 60".to_owned(), 2)
-                            .await
-                            != Ok((ScriptStatus::TimedOut, None))
-                    {
-                        return Err(NativeRefusal::GuestEndpointUnverified);
-                    }
-                    let mut fingerprints = [0; 3];
-                    for (kind, fingerprint) in fingerprints.iter_mut().enumerate() {
-                        let script = format!("$identityKind={kind}\n{WINDOWS_IDENTITY}");
-                        match guest.run_script(&signal, script, 30).await {
-                            Ok((ScriptStatus::Exited, Some(value @ 1..=0x4000_0000))) => {
-                                *fingerprint = value;
-                            }
-                            _ => return Err(NativeRefusal::GuestEndpointUnverified),
-                        }
-                    }
+                    let fingerprints =
+                        run_windows_overlay_guest_checks(guest, &signal, checked, script).await?;
                     received.set(Some(fingerprints));
                     Ok(())
                 })
@@ -405,11 +255,236 @@ pub(in super::super) async fn run_windows(
         .iter()
         .zip(identities[1])
         .any(|(a, b)| *a == b)
-        || hash_at_rest(&mut golden, DISK + GIB, deadline.into_std())? != pinned_disk
-        || hash_at_rest(&mut golden_vars, 16 << 20, deadline.into_std())? != pinned_vars
+        || hash_at_rest(golden, DISK + GIB, commands.deadline.into_std())? != pinned_disk
+        || hash_at_rest(golden_vars, 16 << 20, commands.deadline.into_std())? != pinned_vars
     {
         return Err(reason);
     }
+    Ok(boot_identity)
+}
+
+async fn run_windows_setup_and_finalize(
+    commands: &RecipeCommands<'_>,
+    budget: &crate::vm::runtime::InstallerBudget,
+    readiness: String,
+    disk: (&LocalPath, FileIdentity),
+    vars: (&LocalPath, FileIdentity),
+    run_id: [u8; 16],
+) -> Result<(PathPin, PathPin, ArtifactPin, ArtifactPin, (bool, bool)), NativeRefusal> {
+    use crate::vm::runtime::InstallerPhase;
+    use crate::vm::{ArtifactEvidence, ArtifactSlot, PairSlots};
+    use arx_guest::protocol::ScriptStatus;
+    const DISK: u64 = 40 * GIB;
+    const LIMIT: Duration = Duration::from_hours(3);
+    let reason = NativeRefusal::InstallerPhaseUnavailable;
+    let (disk_path, disk_id) = disk;
+    let (vars_path, vars_id) = vars;
+    let candidate = || -> Result<BootFiles, NativeRefusal> {
+        Ok(BootFiles {
+            disk: open_material(disk_path, Some(disk_id), true)?,
+            vars: open_material(vars_path, Some(vars_id), true)?,
+            backing: None,
+            media: vec![],
+        })
+    };
+    let signal = commands.cancel.clone();
+    Box::pin(
+        commands.install_or_boot(candidate()?, None, None, 3, |guest| {
+            Box::pin(async move {
+                if guest.run_script(&signal, readiness, 30).await
+                    != Ok((ScriptStatus::Exited, Some(0)))
+                    || guest
+                        .run_script(&signal, WINDOWS_SIGNED.to_owned(), 30)
+                        .await
+                        != Ok((ScriptStatus::Exited, Some(0)))
+                {
+                    return Err(NativeRefusal::GuestEndpointUnverified);
+                }
+                Ok(())
+            })
+        }),
+    )
+    .await?;
+    let slots = PairSlots {
+        disk: ArtifactSlot {
+            generation: run_id,
+            role: "disk",
+            key: [1; 16],
+        },
+        vars: ArtifactSlot {
+            generation: run_id,
+            role: "vars",
+            key: [2; 16],
+        },
+    };
+    let finalize = budget
+        .stage(InstallerPhase::WindowsFinalize, LIMIT)
+        .ok_or(reason)?;
+    let released =
+        Box::pin(
+            commands.install_or_boot(candidate()?, Some(finalize), Some(slots), 4, |_| {
+                Box::pin(async { Err(NativeRefusal::InstallerPhaseMismatch) })
+            }),
+        )
+        .await?
+        .ok_or(reason)?;
+    let mut golden = open_material(disk_path, Some(disk_id), false)?;
+    let mut golden_vars = open_material(vars_path, Some(vars_id), false)?;
+    let pinned_disk = hash_at_rest(&mut golden, DISK + GIB, commands.deadline.into_std())?;
+    let pinned_vars = hash_at_rest(&mut golden_vars, 16 << 20, commands.deadline.into_std())?;
+    let proof = released
+        .observe(
+            slots,
+            [
+                ArtifactEvidence {
+                    identity: disk_id,
+                    directory: run_id,
+                    pin: pinned_disk,
+                },
+                ArtifactEvidence {
+                    identity: vars_id,
+                    directory: run_id,
+                    pin: pinned_vars,
+                },
+            ],
+            commands.deadline.into_std(),
+        )
+        .map_err(|_| NativeRefusal::InstallerPhaseUnavailable)?;
+    if proof != (true, true) {
+        return Err(reason);
+    }
+    drop(released);
+    commands.inspect_golden(&golden, DISK, 9).await?;
+    Ok((golden, golden_vars, pinned_disk, pinned_vars, proof))
+}
+
+async fn run_windows_initial_setup(
+    commands: &RecipeCommands<'_>,
+    workspace: &QualifiedWorkspace,
+    setup: &super::HeldAsset,
+    input: &super::WindowsInputs,
+    budget: &crate::vm::runtime::InstallerBudget,
+    seed_bytes: &[u8],
+) -> Result<
+    (
+        (LocalPath, FileIdentity),
+        (LocalPath, FileIdentity),
+        FileIdentity,
+    ),
+    NativeRefusal,
+> {
+    use crate::vm::runtime::InstallerPhase;
+    const DISK: u64 = 40 * GIB;
+    const LIMIT: Duration = Duration::from_hours(3);
+    let reason = NativeRefusal::InstallerPhaseUnavailable;
+    let (disk, disk_id) = commands.make_disk("windows.qcow2", DISK, None, 1).await?;
+    let disk_path = disk.path.clone();
+    let (_, vars) = setup.stage_setup_vars(workspace)?;
+    let (vars_id, vars_path) = (vars.identity, vars.path.clone());
+    let staged = workspace.stage_bytes("windows-answer.iso", seed_bytes)?;
+    let (seed_id, seed_path) = (staged.identity, staged.path.clone());
+    drop(staged);
+    let mut seed = open_material(&seed_path, Some(seed_id), false)?;
+    let seed_pin = hash_at_rest(&mut seed, 40 << 20, commands.deadline.into_std())?;
+    if seed_pin.sha256 != crate::vm::qualification_record::digest(seed_bytes) {
+        return Err(reason);
+    }
+    let setup_stage = budget
+        .stage(InstallerPhase::WindowsSetup, LIMIT)
+        .ok_or(reason)?;
+    Box::pin(commands.install_or_boot(
+        BootFiles {
+            disk,
+            vars,
+            backing: None,
+            media: vec![
+                (
+                    ArtifactRole::WindowsInstallIso,
+                    bound_pin(&input.iso.pin.path, &input.iso.pin, 32 * GIB)?,
+                ),
+                (ArtifactRole::WindowsAnswerSeed, seed),
+                (
+                    ArtifactRole::WindowsDriverMedium,
+                    bound_pin(
+                        &input.driver_medium.pin.path,
+                        &input.driver_medium.pin,
+                        2 * GIB,
+                    )?,
+                ),
+            ],
+        },
+        Some(setup_stage),
+        None,
+        2,
+        |_| Box::pin(async { Err(NativeRefusal::InstallerPhaseMismatch) }),
+    ))
+    .await?;
+    setup.read()?;
+    Ok(((disk_path, disk_id), (vars_path, vars_id), seed_id))
+}
+
+pub(in super::super) async fn run_windows(
+    baseline: &Baseline,
+    cancel: &Shutdown,
+) -> Result<RecipeProbe, NativeRefusal> {
+    use crate::vm::qualification_record::{Observation, RecipeIdentity};
+    use crate::vm::runtime::{InstallerBudget, InstallerRecipe};
+
+    const PEAK: u64 = 83 * GIB;
+    const LIMIT: Duration = Duration::from_hours(3);
+    let reason = NativeRefusal::InstallerPhaseUnavailable;
+    let held = &baseline.held;
+    if !held.full_test {
+        return Err(NativeRefusal::QualificationMissing);
+    }
+    let network = held.network.as_ref().ok_or(reason)?;
+    let setup = held.windows_setup_vars.as_ref().map_err(|reason| *reason)?;
+    let input = held.windows_recipe.as_ref().map_err(|reason| *reason)?;
+    let bundle = held.bundle.as_ref().ok_or(reason)?;
+    let budget = InstallerBudget::start(InstallerRecipe::Windows);
+    let deadline = budget.clip(LIMIT);
+    let workspace = QualifiedWorkspace::claim(baseline, "windows", PEAK)?;
+    let cwd = held.trial.path.join("paused-cwd").map_err(|_| reason)?;
+    let commands = RecipeCommands {
+        baseline,
+        workspace: &workspace,
+        bundle,
+        cwd,
+        peak: PEAK,
+        cancel,
+        deadline,
+    };
+    commands.live()?;
+    let (firmware, vars_seed, receipt) = load_stock_firmware_assets(bundle, deadline.into_std())?;
+    let (prepared, seed_bytes) = input.prepare(&firmware, &vars_seed, &receipt)?;
+    let identity = RecipeIdentity {
+        recipe_id: crate::vm::template::windows_recipe_id(),
+        recipe_sha256: prepared.digest,
+    };
+    let ((disk_path, disk_id), (vars_path, vars_id), seed_id) =
+        run_windows_initial_setup(&commands, &workspace, setup, input, &budget, &seed_bytes)
+            .await?;
+
+    let (mut golden, mut golden_vars, pinned_disk, pinned_vars, proof) =
+        run_windows_setup_and_finalize(
+            &commands,
+            &budget,
+            prepared.image.probe(true),
+            (&disk_path, disk_id),
+            (&vars_path, vars_id),
+            baseline.run(),
+        )
+        .await?;
+    let boot_identity = verify_windows_installed_overlays(
+        &commands,
+        &workspace,
+        network,
+        &prepared.image.probe(false),
+        &disk_path,
+        (&mut golden, &mut golden_vars),
+        (pinned_disk, pinned_vars),
+    )
+    .await?;
     drop((golden, golden_vars));
     cleaned_workspace(
         workspace,

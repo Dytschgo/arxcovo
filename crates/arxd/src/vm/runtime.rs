@@ -64,18 +64,18 @@ impl LaunchAuthority {
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) struct StageAuthority {
     _issued: super::test_issuer::Minted,
-    target: super::qualification::StageTarget,
+    target: Box<super::qualification::StageTarget>,
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 impl StageAuthority {
     pub(super) fn new(
         issued: super::test_issuer::Minted,
-        target: super::qualification::StageTarget,
+        target: &super::qualification::StageTarget,
     ) -> Self {
         Self {
             _issued: issued,
-            target,
+            target: Box::new(*target),
         }
     }
 
@@ -178,7 +178,7 @@ impl<'a> CandidateRuntime<'a> {
         dead_code,
         reason = "The private lifecycle has no production entry point yet"
     )]
-    pub(super) fn template_installer(&self) -> Result<std::convert::Infallible, NativeRefusal> {
+    pub(super) fn template_installer() -> Result<std::convert::Infallible, NativeRefusal> {
         Err(NativeRefusal::InstallerPhaseUnavailable)
     }
 
@@ -657,7 +657,7 @@ impl ReaperRuntime for CandidateRuntime<'_> {
 }
 
 impl CandidateRuntime<'_> {
-    pub(crate) fn publication_origin(&self, _vm: super::Id) -> Option<publication::Origin> {
+    pub(crate) fn publication_origin(_vm: super::Id) -> Option<publication::Origin> {
         // Native static boot is still closed by A2. A provisional port on its
         // own never qualifies as a current-boot publication witness.
         None

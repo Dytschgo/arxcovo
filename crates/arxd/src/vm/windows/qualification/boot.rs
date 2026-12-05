@@ -33,9 +33,14 @@ pub(super) fn marker() -> Result<[u8; 32], NativeRefusal> {
     if status != 0 || !(HEADER_BYTES..=capacity).contains(&length) {
         return Err(reason);
     }
-    let read = |offset| {
-        // Every fixed field read is aligned and below the checked header size.
-        unsafe { bytes.add(offset).cast::<u32>().read() }
+    let read = |offset: usize| {
+        let word = buffer[offset / 8].to_ne_bytes();
+        let half = if offset.is_multiple_of(8) {
+            [word[0], word[1], word[2], word[3]]
+        } else {
+            [word[4], word[5], word[6], word[7]]
+        };
+        u32::from_ne_bytes(half)
     };
     let boot = read(BOOT_OFFSET);
     if read(0) < HEADER_BYTES || read(0) > length || read(4) != current_process_id() || boot == 0 {

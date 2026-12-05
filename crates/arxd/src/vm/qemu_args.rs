@@ -707,19 +707,165 @@ impl BootRecipe<'_> {
         Ok(plan)
     }
 
-    fn plan_with_medium<'a>(
+    fn build_base_args(
+        &self,
+        network: &str,
+        nic: &str,
+        phase: Option<InstallerPhase>,
+        vars_role: ArtifactRole,
+        disk_role: ArtifactRole,
+    ) -> Result<Vec<String>, InvalidPath> {
+        use ArtifactRole::{Data, FirmwareCode, Golden};
+        let mut args: Vec<String> = [
+            "-no-user-config",
+            "-nodefaults",
+            "-display",
+            "none",
+            "-serial",
+            "none",
+            "-monitor",
+            "none",
+            "-accel",
+            "whpx",
+            "-S",
+            "-chardev",
+            "stdio,id=arxqmp,signal=off",
+            "-mon",
+            "chardev=arxqmp,mode=control",
+            "-netdev",
+            network,
+            "-device",
+            nic,
+            "-device",
+            "virtio-serial-pci,id=arxserial",
+            "-device",
+            if phase == Some(InstallerPhase::WindowsSetup) {
+                "virtio-blk-pci,drive=guestdisk"
+            } else {
+                "virtio-blk-pci,drive=guestdisk,bootindex=2"
+            },
+            "-L",
+            self.data.path_for(Data)?.as_str(),
+            "-machine",
+            "pc-q35-11.1,pflash0=code,pflash1=vars",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        args.extend([
+            "-smp".into(),
+            self.vcpus.to_string(),
+            "-m".into(),
+            self.ram_mib.to_string(),
+            "-chardev".into(),
+            if phase.is_some() {
+                "null,id=arxguest".into()
+            } else {
+                format!("pipe,id=arxguest,path={}", self.serial.basename())
+            },
+            "-device".into(),
+            format!("virtserialport,bus=arxserial.0,chardev=arxguest,id={GUEST_PORT_ID},name={GUEST_PORT}"),
+        ]);
+        block(
+            &mut args,
+            "raw",
+            "code",
+            self.firmware.path_for(FirmwareCode)?,
+            true,
+            None,
+        );
+        block(
+            &mut args,
+            "raw",
+            "vars",
+            self.vars.path_for(vars_role)?,
+            false,
+            None,
+        );
+        if let Some(backing) = self.backing {
+            block(
+                &mut args,
+                "qcow2",
+                "golden",
+                backing.path_for(Golden)?,
+                true,
+                Some(Value::Null),
+            );
+        }
+        block(
+            &mut args,
+            "qcow2",
+            "guestdisk",
+            self.disk.path_for(disk_role)?,
+            false,
+            Some(self.backing.map_or(Value::Null, |_| json!("golden"))),
+        );
+        Ok(args)
+    }
+
+    fn collect_plan_inputs(
+        &self,
+        image_role: ArtifactRole,
+        vars_role: ArtifactRole,
+        disk_role: ArtifactRole,
+        medium: Option<&Artifact>,
+        binding: &Binding<'_>,
+    ) -> Vec<(ArtifactRole, Artifact)> {
+        use ArtifactRole::{
+            ComposeDependencyMedium, Data, FirmwareCode, Golden, PublicEgressPolicy, UbuntuCidata,
+            UbuntuInitrd, UbuntuInstallIso, UbuntuKernel, WindowsAnswerSeed, WindowsDriverMedium,
+            WindowsInstallIso,
+        };
+        let mut inputs = vec![
+            (image_role, self.image.clone()),
+            (Data, self.data.clone()),
+            (FirmwareCode, self.firmware.clone()),
+            (vars_role, self.vars.clone()),
+            (disk_role, self.disk.clone()),
+        ];
+        if let Some(backing) = self.backing {
+            inputs.push((Golden, backing.clone()));
+        }
+        if let Some(medium) = medium {
+            inputs.push((ComposeDependencyMedium, medium.clone()));
+        }
+        if let Binding::PublicEgress { policy, .. } = binding {
+            inputs.push((PublicEgressPolicy, (*policy).clone()));
+        }
+        match self.boot {
+            BootPurpose::UbuntuInstall {
+                iso,
+                cidata,
+                kernel,
+                initrd,
+            } => inputs.extend([
+                (UbuntuInstallIso, iso.clone()),
+                (UbuntuCidata, cidata.clone()),
+                (UbuntuKernel, kernel.clone()),
+                (UbuntuInitrd, initrd.clone()),
+            ]),
+            BootPurpose::WindowsSetup {
+                iso,
+                answer,
+                drivers,
+            } => inputs.extend([
+                (WindowsInstallIso, iso.clone()),
+                (WindowsAnswerSeed, answer.clone()),
+                (WindowsDriverMedium, drivers.clone()),
+            ]),
+            _ => {}
+        }
+        inputs
+    }
+
+    fn resolve_plan_roles<'a>(
         &'a self,
         medium: Option<&'a Artifact>,
-    ) -> Result<CommandPlan<'a>, InvalidPath> {
+    ) -> Result<PlanRoles<'a>, InvalidPath> {
         use ArtifactRole::{
-            ComposeDependencyMedium, Data, FirmwareCode, Golden, GuestDisk, PublicEgressPolicy,
-            PublicEgressQemu, Qemu, StaticDisk, StaticVars, TestInstallDisk, UbuntuCidata,
-            UbuntuInitrd, UbuntuInstallIso, UbuntuKernel, Vars, WindowsAnswerSeed,
-            WindowsDriverMedium, WindowsInstallIso, WindowsSetupVars,
+            GuestDisk, PublicEgressQemu, Qemu, StaticDisk, StaticVars, TestInstallDisk, Vars,
+            WindowsSetupVars,
         };
-        if !(1..=4).contains(&self.vcpus) || !(256..=8192).contains(&self.ram_mib) {
-            return Err(InvalidPath);
-        }
         let phase = self.boot.phase();
         let detached_compose = matches!(self.boot, BootPurpose::DetachedStaticCompose);
         let compose = medium.is_some() || detached_compose;
@@ -768,8 +914,6 @@ impl BootRecipe<'_> {
             Some((lease, StaticNetwork::PublicEgress(policy))) => (
                 format!(
                     "{PUBLIC_EGRESS_NETWORK},{PUBLIC_EGRESS_OPTION}={},hostfwd=tcp:127.0.0.1:{}-10.0.2.15:443",
-                    // QEMU keyval doubles a literal comma. `LocalPath` admits
-                    // none today; escaping keeps the contract if that changes.
                     custodied_policy(policy)?.as_str().replace(',', ",,"),
                     lease.port()
                 ),
@@ -777,6 +921,37 @@ impl BootRecipe<'_> {
                 "virtio-net-pci,netdev=arxnet0",
             ),
         };
+        Ok(PlanRoles {
+            static_origin,
+            disk_role,
+            vars_role,
+            network,
+            image_role,
+            nic,
+        })
+    }
+
+    fn plan_with_medium<'a>(
+        &'a self,
+        medium: Option<&'a Artifact>,
+    ) -> Result<CommandPlan<'a>, InvalidPath> {
+        use ArtifactRole::{
+            ComposeDependencyMedium, Data, FirmwareCode, Golden, PublicEgressQemu, Qemu,
+            WindowsSetupVars,
+        };
+        if !(1..=4).contains(&self.vcpus) || !(256..=8192).contains(&self.ram_mib) {
+            return Err(InvalidPath);
+        }
+        let phase = self.boot.phase();
+        let detached_compose = matches!(self.boot, BootPurpose::DetachedStaticCompose);
+        let PlanRoles {
+            static_origin,
+            disk_role,
+            vars_role,
+            network,
+            image_role,
+            nic,
+        } = self.resolve_plan_roles(medium)?;
         if image_role == PublicEgressQemu {
             held_executable(self.image)?;
         }
@@ -790,92 +965,7 @@ impl BootRecipe<'_> {
         };
         inspect_header(self.disk_header, approved).map_err(|InvalidImage| InvalidPath)?;
         let image = self.image.path_for(image_role)?;
-        let mut args: Vec<String> = [
-            "-no-user-config",
-            "-nodefaults",
-            "-display",
-            "none",
-            "-serial",
-            "none",
-            "-monitor",
-            "none",
-            "-accel",
-            "whpx",
-            "-S",
-            "-chardev",
-            "stdio,id=arxqmp,signal=off",
-            "-mon",
-            "chardev=arxqmp,mode=control",
-            "-netdev",
-            &network,
-            "-device",
-            nic,
-            "-device",
-            "virtio-serial-pci,id=arxserial",
-            "-device",
-            if phase == Some(InstallerPhase::WindowsSetup) {
-                "virtio-blk-pci,drive=guestdisk"
-            } else {
-                "virtio-blk-pci,drive=guestdisk,bootindex=2"
-            },
-            "-L",
-            self.data.path_for(Data)?.as_str(),
-            "-machine",
-            "pc-q35-11.1,pflash0=code,pflash1=vars",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-        args.extend([
-            "-smp".into(),
-            self.vcpus.to_string(),
-            "-m".into(),
-            self.ram_mib.to_string(),
-            "-chardev".into(),
-            if phase.is_some() {
-                "null,id=arxguest".into()
-            } else {
-                format!("pipe,id=arxguest,path={}", self.serial.basename())
-            },
-            "-device".into(),
-            format!(
-                "virtserialport,bus=arxserial.0,chardev=arxguest,id={GUEST_PORT_ID},name={GUEST_PORT}"
-            ),
-        ]);
-        block(
-            &mut args,
-            "raw",
-            "code",
-            self.firmware.path_for(FirmwareCode)?,
-            true,
-            None,
-        );
-        block(
-            &mut args,
-            "raw",
-            "vars",
-            self.vars.path_for(vars_role)?,
-            false,
-            None,
-        );
-        if let Some(backing) = self.backing {
-            block(
-                &mut args,
-                "qcow2",
-                "golden",
-                backing.path_for(Golden)?,
-                true,
-                Some(Value::Null),
-            );
-        }
-        block(
-            &mut args,
-            "qcow2",
-            "guestdisk",
-            self.disk.path_for(disk_role)?,
-            false,
-            Some(self.backing.map_or(Value::Null, |_| json!("golden"))),
-        );
+        let mut args = self.build_base_args(&network, nic, phase, vars_role, disk_role)?;
         let binding = match phase {
             None => match static_origin {
                 None if detached_compose => Binding::StaticComposeDetached,
@@ -913,49 +1003,7 @@ impl BootRecipe<'_> {
                 }
             }
         };
-        let mut inputs = vec![
-            (image_role, self.image.clone()),
-            (Data, self.data.clone()),
-            (FirmwareCode, self.firmware.clone()),
-            (vars_role, self.vars.clone()),
-            (disk_role, self.disk.clone()),
-        ];
-        if let Some(backing) = self.backing {
-            inputs.push((Golden, backing.clone()));
-        }
-        if let Some(medium) = medium {
-            inputs.push((ComposeDependencyMedium, medium.clone()));
-        }
-        if let Binding::PublicEgress { policy, .. } = &binding {
-            inputs.push((PublicEgressPolicy, (*policy).clone()));
-        }
-        match self.boot {
-            BootPurpose::UbuntuInstall {
-                iso,
-                cidata,
-                kernel,
-                initrd,
-            } => {
-                inputs.extend([
-                    (UbuntuInstallIso, iso.clone()),
-                    (UbuntuCidata, cidata.clone()),
-                    (UbuntuKernel, kernel.clone()),
-                    (UbuntuInitrd, initrd.clone()),
-                ]);
-            }
-            BootPurpose::WindowsSetup {
-                iso,
-                answer,
-                drivers,
-            } => {
-                inputs.extend([
-                    (WindowsInstallIso, iso.clone()),
-                    (WindowsAnswerSeed, answer.clone()),
-                    (WindowsDriverMedium, drivers.clone()),
-                ]);
-            }
-            _ => {}
-        }
+        let inputs = self.collect_plan_inputs(image_role, vars_role, disk_role, medium, &binding);
         Ok(CommandPlan {
             image,
             args,
@@ -1020,6 +1068,15 @@ impl BootRecipe<'_> {
         }
         Ok(())
     }
+}
+
+struct PlanRoles<'a> {
+    static_origin: Option<(&'a OriginPortLease, StaticNetwork<'a>)>,
+    disk_role: ArtifactRole,
+    vars_role: ArtifactRole,
+    network: String,
+    image_role: ArtifactRole,
+    nic: &'static str,
 }
 
 /// The patched executable must name a held object: identity and a bounded pin.
@@ -1102,65 +1159,173 @@ mod tests {
         Artifact::new(role, LocalPath::parse(path).unwrap()).unwrap()
     }
 
-    #[test]
-    fn static_compose_media_is_read_only_and_confined_to_install() {
-        use crate::vm::public_egress::{
-            EgressMode, MODES_EGRESS_BUILD, qualification::SealProfile,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn assert_windows_public_egress_fixture_boots(recipe: &BootRecipe<'_>) {
+        use crate::vm::public_egress::{EgressMode, qualification::SealProfile};
+        let resolver = "8.8.8.8".parse().unwrap();
+        assert!(recipe.provision_static([0; 16], Some(resolver)).is_err());
+        assert!(recipe.provision_static([1; 16], None).is_err());
+        let production = recipe.provision_static([1; 16], Some(resolver)).unwrap();
+        assert!(
+            production
+                .args()
+                .iter()
+                .all(|arg| arg != REFUSAL_TRACE_OPTION)
+        );
+        let endpoint = recipe
+            .docker_trial_boot(arx_guest::docker_trial::BootMode::Endpoint)
+            .unwrap();
+        assert!(
+            endpoint
+                .args()
+                .iter()
+                .all(|arg| arg != REFUSAL_TRACE_OPTION)
+        );
+        let expected = format!(
+            "name={},string={}:8.8.8.8",
+            arx_guest::static_origin::FW_CFG,
+            "01".repeat(16)
+        );
+        assert!(
+            production
+                .args()
+                .windows(2)
+                .any(|pair| pair == ["-fw_cfg", &expected])
+        );
+        assert!(
+            production
+                .args()
+                .iter()
+                .any(|arg| arg == "virtio-net-pci,netdev=arxnet0,mac=52:54:00:12:34:56")
+        );
+        assert!(!recipe.plan().unwrap().args().contains(&expected));
+        assert!(
+            recipe
+                .open_minimal_fixture_boot(EgressMode::Open, SealProfile::OpenMinimal, [0; 32])
+                .is_err()
+        );
+        let fixture = recipe
+            .open_minimal_fixture_boot(EgressMode::Open, SealProfile::OpenMinimal, [0xab; 32])
+            .unwrap();
+        let mode = format!(
+            "name=opt/arxcovo/open-minimal-fixture,string={}:{}",
+            arx_guest::fixture_probe::BOOT_MODE,
+            "ab".repeat(32)
+        );
+        let modes = |args: &[String]| {
+            args.iter()
+                .filter(|arg| arg.contains("open-minimal-fixture"))
+                .cloned()
+                .collect::<Vec<_>>()
         };
+        assert_eq!(modes(fixture.args()), [mode]);
+        assert!(fixture.has_refusal_trace());
+        assert!(
+            recipe
+                .open_minimal_fixture_boot(
+                    EgressMode::PublicOnly,
+                    SealProfile::OpenMinimal,
+                    [0xab; 32]
+                )
+                .is_err()
+        );
+        assert!(modes(production.args()).is_empty());
+        assert!(modes(recipe.plan().unwrap().args()).is_empty());
+    }
+
+    fn assert_public_egress_static_compose_plans<'a>(
+        mut recipe: BootRecipe<'a>,
+        image: &'a Artifact,
+        policy: &'a Artifact,
+        patched: &'a Artifact,
+        lease: &'a OriginPortLease,
+        undersized: &'a [u8],
+    ) {
+        use crate::vm::public_egress::{EgressMode, qualification::SealProfile};
+        let profile = Some(SealProfile::OpenMinimal);
+        recipe.boot = BootPurpose::InstalledStaticWeb(lease, StaticNetwork::PublicEgress(policy));
+        recipe.image = patched;
+        assert!(recipe.plan().is_err());
+        recipe.vcpus = 2;
+        recipe.ram_mib = 8192;
+        assert!(recipe.plan().is_err());
+        recipe.ram_mib = 4096;
+        let qualified_header = recipe.disk_header;
+        recipe.disk_header = undersized;
+        assert!(recipe.plan().is_err());
+        recipe.disk_header = qualified_header;
+        let standard = recipe.plan().unwrap();
+        assert_eq!(standard.kind(), PlanKind::PublicEgressBoot);
+        assert!(
+            standard
+                .args()
+                .iter()
+                .all(|arg| arg != REFUSAL_TRACE_OPTION)
+        );
+        let fixture = recipe
+            .open_minimal_fixture(EgressMode::Open, profile)
+            .unwrap();
+        assert!(fixture.has_refusal_trace());
+        assert_eq!(
+            fixture.args().split_last(),
+            Some((&REFUSAL_TRACE_OPTION.to_owned(), standard.args()))
+        );
+        assert_eq!(fixture.image(), standard.image());
+        assert_eq!(
+            fixture.public_egress_image().unwrap().pin(),
+            standard.public_egress_image().unwrap().pin()
+        );
+        assert!(recipe.open_minimal_fixture(EgressMode::Open, None).is_err());
+        assert!(
+            recipe
+                .open_minimal_fixture(EgressMode::PublicOnly, profile)
+                .is_err()
+        );
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        assert_windows_public_egress_fixture_boots(&recipe);
+        recipe.boot = BootPurpose::InstalledStaticWeb(lease, StaticNetwork::RestrictedOrigin);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        assert!(
+            recipe
+                .open_minimal_fixture_boot(EgressMode::Open, SealProfile::OpenMinimal, [0xab; 32])
+                .is_err()
+        );
+        recipe.image = image;
+        recipe.ram_mib = 1024;
+        recipe.disk_header = undersized;
+        let restricted = recipe.plan().unwrap();
+        assert_eq!(restricted.kind(), PlanKind::StaticWebBoot);
+        assert!(
+            restricted
+                .args()
+                .iter()
+                .all(|arg| arg != REFUSAL_TRACE_OPTION)
+        );
+        assert!(
+            recipe
+                .open_minimal_fixture(EgressMode::Open, profile)
+                .is_err()
+        );
+    }
+
+    fn assert_static_compose_installer_and_detached(
+        recipe: &mut BootRecipe<'_>,
+        medium: &Artifact,
+        iso: &Artifact,
+        pinned: &impl Fn(ArtifactRole, &str, u8) -> Artifact,
+    ) {
+        use crate::vm::public_egress::{EgressMode, qualification::SealProfile};
         use ArtifactRole::*;
-        let pinned = |role, name, value| {
-            artifact(role, &format!("D:/trial/{name}"))
-                .with_identity(FileIdentity {
-                    volume: 1,
-                    file: [value; 16],
-                })
-                .with_pin(ArtifactPin {
-                    size: 32,
-                    sha256: [value; 32],
-                })
-        };
-        let image = pinned(Qemu, "qemu.exe", 1);
-        let data = pinned(Data, "share", 2);
-        let firmware = pinned(FirmwareCode, "code.fd", 3);
-        let vars = pinned(StaticVars, "vars.fd", 4);
-        let disk = pinned(StaticDisk, "disk.qcow2", 5);
-        let iso = pinned(UbuntuInstallIso, "os.iso", 6);
-        let cidata = pinned(UbuntuCidata, "seed.iso", 7);
-        let kernel = pinned(UbuntuKernel, "kernel", 8);
-        let initrd = pinned(UbuntuInitrd, "initrd", 9);
-        let medium = pinned(ComposeDependencyMedium, "closure.iso", 10);
-        let mut header = header(None);
-        header[24..32].copy_from_slice(&(32u64 << 30).to_be_bytes());
-        let serial = SerialName::generate().unwrap();
-        let mut recipe = BootRecipe {
-            image: &image,
-            data: &data,
-            firmware: &firmware,
-            vars: &vars,
-            disk: &disk,
-            disk_header: &header,
-            backing: None,
-            backing_header: None,
-            serial: &serial,
-            boot: BootPurpose::UbuntuInstall {
-                iso: &iso,
-                cidata: &cidata,
-                kernel: &kernel,
-                initrd: &initrd,
-            },
-            ram_mib: 4096,
-            vcpus: 2,
-        };
         assert!(
             recipe.plan().is_err(),
             "static disk must fail the TEST install plan"
         );
-        assert!(recipe.static_compose_installer(&iso).is_err());
+        assert!(recipe.static_compose_installer(iso).is_err());
         let unheld = artifact(ComposeDependencyMedium, "D:/trial/other.iso");
         assert!(recipe.static_compose_installer(&unheld).is_err());
         let colliding = pinned(ComposeDependencyMedium, "closure.iso", 6);
         assert!(recipe.static_compose_installer(&colliding).is_err());
-        let plan = recipe.static_compose_installer(&medium).unwrap();
+        let plan = recipe.static_compose_installer(medium).unwrap();
         assert_eq!(plan.kind(), PlanKind::StaticComposeInstaller);
         assert!(plan.args().iter().all(|arg| arg != REFUSAL_TRACE_OPTION));
         assert!(plan.args().iter().any(|arg| arg == NETWORK));
@@ -1207,152 +1372,72 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Qemu, Data, FirmwareCode, StaticVars, StaticDisk]
         );
-        assert!(recipe.static_compose_installer(&medium).is_err());
+        assert!(recipe.static_compose_installer(medium).is_err());
         recipe.vcpus = 1;
         assert!(recipe.plan().is_err());
+    }
+
+    #[test]
+    fn static_compose_media_is_read_only_and_confined_to_install() {
+        use crate::vm::public_egress::MODES_EGRESS_BUILD;
+        use ArtifactRole::*;
+        let pinned = |role: ArtifactRole, name: &str, value: u8| {
+            artifact(role, &format!("D:/trial/{name}"))
+                .with_identity(FileIdentity {
+                    volume: 1,
+                    file: [value; 16],
+                })
+                .with_pin(ArtifactPin {
+                    size: 32,
+                    sha256: [value; 32],
+                })
+        };
+        let image = pinned(Qemu, "qemu.exe", 1);
+        let data = pinned(Data, "share", 2);
+        let firmware = pinned(FirmwareCode, "code.fd", 3);
+        let vars = pinned(StaticVars, "vars.fd", 4);
+        let disk = pinned(StaticDisk, "disk.qcow2", 5);
+        let iso = pinned(UbuntuInstallIso, "os.iso", 6);
+        let cidata = pinned(UbuntuCidata, "seed.iso", 7);
+        let kernel = pinned(UbuntuKernel, "kernel", 8);
+        let initrd = pinned(UbuntuInitrd, "initrd", 9);
+        let medium = pinned(ComposeDependencyMedium, "closure.iso", 10);
+        let mut header = header(None);
+        header[24..32].copy_from_slice(&(32u64 << 30).to_be_bytes());
+        let serial = SerialName::generate().unwrap();
+        let mut recipe = BootRecipe {
+            image: &image,
+            data: &data,
+            firmware: &firmware,
+            vars: &vars,
+            disk: &disk,
+            disk_header: &header,
+            backing: None,
+            backing_header: None,
+            serial: &serial,
+            boot: BootPurpose::UbuntuInstall {
+                iso: &iso,
+                cidata: &cidata,
+                kernel: &kernel,
+                initrd: &initrd,
+            },
+            ram_mib: 4096,
+            vcpus: 2,
+        };
+        assert_static_compose_installer_and_detached(&mut recipe, &medium, &iso, &pinned);
 
         let lease = OriginPortLease::acquire().unwrap();
         let policy = pinned(PublicEgressPolicy, "policy.txt", 11);
         let patched =
             pinned(PublicEgressQemu, "qemu-patched.exe", 12).with_pin(MODES_EGRESS_BUILD.qemu);
-        recipe.boot = BootPurpose::InstalledStaticWeb(&lease, StaticNetwork::PublicEgress(&policy));
-        recipe.image = &patched;
-        assert!(recipe.plan().is_err());
-        recipe.vcpus = 2;
-        recipe.ram_mib = 8192;
-        assert!(recipe.plan().is_err());
-        recipe.ram_mib = 4096;
         let undersized = self::header(None);
-        let qualified_header = recipe.disk_header;
-        recipe.disk_header = &undersized;
-        assert!(recipe.plan().is_err());
-        recipe.disk_header = qualified_header;
-        let standard = recipe.plan().unwrap();
-        assert_eq!(standard.kind(), PlanKind::PublicEgressBoot);
-        assert!(
-            standard
-                .args()
-                .iter()
-                .all(|arg| arg != REFUSAL_TRACE_OPTION)
-        );
-        let fixture = recipe
-            .open_minimal_fixture(EgressMode::Open, profile)
-            .unwrap();
-        assert!(fixture.has_refusal_trace());
-        assert_eq!(
-            fixture.args().split_last(),
-            Some((&REFUSAL_TRACE_OPTION.to_owned(), standard.args()))
-        );
-        assert_eq!(fixture.image(), standard.image());
-        assert_eq!(
-            fixture.public_egress_image().unwrap().pin(),
-            standard.public_egress_image().unwrap().pin()
-        );
-        assert!(recipe.open_minimal_fixture(EgressMode::Open, None).is_err());
-        assert!(
-            recipe
-                .open_minimal_fixture(EgressMode::PublicOnly, profile)
-                .is_err()
-        );
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        {
-            let resolver = "8.8.8.8".parse().unwrap();
-            assert!(recipe.provision_static([0; 16], Some(resolver)).is_err());
-            assert!(recipe.provision_static([1; 16], None).is_err());
-            let production = recipe.provision_static([1; 16], Some(resolver)).unwrap();
-            assert!(
-                production
-                    .args()
-                    .iter()
-                    .all(|arg| arg != REFUSAL_TRACE_OPTION)
-            );
-            let endpoint = recipe
-                .docker_trial_boot(arx_guest::docker_trial::BootMode::Endpoint)
-                .unwrap();
-            assert!(
-                endpoint
-                    .args()
-                    .iter()
-                    .all(|arg| arg != REFUSAL_TRACE_OPTION)
-            );
-            let expected = format!(
-                "name={},string={}:8.8.8.8",
-                arx_guest::static_origin::FW_CFG,
-                "01".repeat(16)
-            );
-            assert!(
-                production
-                    .args()
-                    .windows(2)
-                    .any(|pair| pair == ["-fw_cfg", &expected])
-            );
-            assert!(
-                production
-                    .args()
-                    .iter()
-                    .any(|arg| arg == "virtio-net-pci,netdev=arxnet0,mac=52:54:00:12:34:56")
-            );
-            assert!(!recipe.plan().unwrap().args().contains(&expected));
-
-            // Only the public-egress fixture boot carries the fixture mode,
-            // pinned to the exact network profile digest.
-            assert!(
-                recipe
-                    .open_minimal_fixture_boot(EgressMode::Open, SealProfile::OpenMinimal, [0; 32])
-                    .is_err()
-            );
-            let fixture = recipe
-                .open_minimal_fixture_boot(EgressMode::Open, SealProfile::OpenMinimal, [0xab; 32])
-                .unwrap();
-            let mode = format!(
-                "name=opt/arxcovo/open-minimal-fixture,string={}:{}",
-                arx_guest::fixture_probe::BOOT_MODE,
-                "ab".repeat(32)
-            );
-            let modes = |args: &[String]| {
-                args.iter()
-                    .filter(|arg| arg.contains("open-minimal-fixture"))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(modes(fixture.args()), [mode]);
-            assert!(fixture.has_refusal_trace());
-            assert!(
-                recipe
-                    .open_minimal_fixture_boot(
-                        EgressMode::PublicOnly,
-                        SealProfile::OpenMinimal,
-                        [0xab; 32]
-                    )
-                    .is_err()
-            );
-
-            assert!(modes(production.args()).is_empty());
-            assert!(modes(recipe.plan().unwrap().args()).is_empty());
-        }
-
-        recipe.boot = BootPurpose::InstalledStaticWeb(&lease, StaticNetwork::RestrictedOrigin);
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        assert!(
-            recipe
-                .open_minimal_fixture_boot(EgressMode::Open, SealProfile::OpenMinimal, [0xab; 32])
-                .is_err()
-        );
-        recipe.image = &image;
-        recipe.ram_mib = 1024;
-        recipe.disk_header = &undersized;
-        let restricted = recipe.plan().unwrap();
-        assert_eq!(restricted.kind(), PlanKind::StaticWebBoot);
-        assert!(
-            restricted
-                .args()
-                .iter()
-                .all(|arg| arg != REFUSAL_TRACE_OPTION)
-        );
-        assert!(
-            recipe
-                .open_minimal_fixture(EgressMode::Open, profile)
-                .is_err()
+        assert_public_egress_static_compose_plans(
+            recipe,
+            &image,
+            &policy,
+            &patched,
+            &lease,
+            &undersized,
         );
     }
 

@@ -636,13 +636,17 @@ pub(super) struct PeerId {
     pub(super) boot: Id,
 }
 
+pub(super) struct ShutdownRelease {
+    pub(super) writers_excluded: bool,
+    pub(super) clean_guest_shutdown: bool,
+}
+
 pub(super) struct Release {
     pub(super) peer: PeerId,
     pub(super) process_exited: bool,
     pub(super) empty_job: bool,
     pub(super) workers_joined: bool,
-    pub(super) writers_excluded: bool,
-    pub(super) clean_guest_shutdown: bool,
+    pub(super) shutdown: ShutdownRelease,
 }
 
 impl Release {
@@ -651,8 +655,8 @@ impl Release {
             && self.process_exited
             && self.empty_job
             && self.workers_joined
-            && self.writers_excluded
-            && self.clean_guest_shutdown
+            && self.shutdown.writers_excluded
+            && self.shutdown.clean_guest_shutdown
     }
 }
 
@@ -1005,7 +1009,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
         };
         let acknowledgement = self.capture.arm(&request, &mut || {
             witness::route(
-                self.host.route(boot, Some(peer), cutoff)?,
+                &self.host.route(boot, Some(peer), cutoff)?,
                 boot,
                 Some(peer),
                 &self.dependencies,
@@ -1016,7 +1020,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
             .require_armed(&request, &acknowledgement)?;
         self.check_boot_deadline(cutoff)?;
         let fresh_route = witness::route(
-            self.host.route(boot, Some(peer), cutoff)?,
+            &self.host.route(boot, Some(peer), cutoff)?,
             boot,
             Some(peer),
             &self.dependencies,
@@ -1055,7 +1059,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
         }
         if public {
             Ok(Some(witness::route(
-                self.host.route(boot, Some(peer), cutoff)?,
+                &self.host.route(boot, Some(peer), cutoff)?,
                 boot,
                 Some(peer),
                 &self.dependencies,
@@ -1097,7 +1101,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
             };
             if public {
                 witness::route(
-                    self.host.route(&boot, None, cutoff)?,
+                    &self.host.route(&boot, None, cutoff)?,
                     &boot,
                     None,
                     &self.dependencies,
@@ -1134,7 +1138,7 @@ impl<H: Host, G: Guest<H>, C: Capture> Run<'_, H, G, C> {
             // must still match the enrolled route after its HTTPS exchange.
             if phase == Phase::Endpoint {
                 witness::route(
-                    self.host.route(&boot, Some(peer), cutoff)?,
+                    &self.host.route(&boot, Some(peer), cutoff)?,
                     &boot,
                     Some(peer),
                     &self.dependencies,

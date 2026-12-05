@@ -13,7 +13,7 @@ pub(super) const BROKEN_SCRIPT: &str = "exit 7\n";
 pub(super) const SCRIPT_NAME: &str = "m5-accept";
 pub(super) const WINDOWS_RECIPE: &str = "3c2fe2069942ce6c6cebe5c3e700e758";
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Fail {
     Discovery,
     MissingTool(&'static str),
@@ -71,10 +71,10 @@ pub(super) struct Observed {
 /// Identifiers taken from this run's add and test-submit receipts. The verifier
 /// matches observations to these values and does not re-derive them.
 pub(super) struct Submitted {
-    pub script_id: String,
-    pub good_version_id: String,
-    pub broken_version_id: String,
-    pub broken_operation_id: String,
+    pub script: String,
+    pub good_version: String,
+    pub broken_version: String,
+    pub broken_operation: String,
 }
 
 pub(super) fn script_sha256(script: &str) -> String {
@@ -512,13 +512,13 @@ fn one(rows: &[Value], pred: impl Fn(&Value) -> bool, name: &'static str) -> Res
 }
 
 fn bind_ids(observed: &Observed, submitted: &Submitted) -> Result<()> {
-    verify_hex(&submitted.script_id, 32, "submitted_binding")?;
-    verify_hex(&submitted.good_version_id, 32, "submitted_binding")?;
-    verify_hex(&submitted.broken_version_id, 32, "submitted_binding")?;
-    verify_hex(&submitted.broken_operation_id, 32, "submitted_binding")?;
-    let script = submitted.script_id.as_str();
-    let good = submitted.good_version_id.as_str();
-    let broken = submitted.broken_version_id.as_str();
+    verify_hex(&submitted.script, 32, "submitted_binding")?;
+    verify_hex(&submitted.good_version, 32, "submitted_binding")?;
+    verify_hex(&submitted.broken_version, 32, "submitted_binding")?;
+    verify_hex(&submitted.broken_operation, 32, "submitted_binding")?;
+    let script = submitted.script.as_str();
+    let good = submitted.good_version.as_str();
+    let broken = submitted.broken_version.as_str();
     check(good != broken, "distinct_versions")?;
     for row in [&observed.passed, &observed.activated, &observed.broken] {
         // Script identity is checked before the name so a different script
@@ -591,9 +591,9 @@ pub(super) fn accept_vault(
     good_sha: &str,
     broken_sha: &str,
 ) -> Result<Value> {
-    let good = submitted.good_version_id.as_str();
-    let broken = submitted.broken_version_id.as_str();
-    let script = submitted.script_id.as_str();
+    let good = submitted.good_version.as_str();
+    let broken = submitted.broken_version.as_str();
+    let script = submitted.script.as_str();
     bind_ids(observed, submitted)?;
     check(observed.passed["sha256"] == good_sha, "good_sha256")?;
     check(observed.passed["state"] == "testing", "good_test")?;
@@ -617,7 +617,7 @@ pub(super) fn accept_vault(
             && observed.active_before.get("next_cursor").is_none(),
         "vault_page",
     )?;
-    test_operation(activity, broken, submitted.broken_operation_id.as_str())?;
+    test_operation(activity, broken, submitted.broken_operation.as_str())?;
     for (tool, version) in [
         ("vault_add_version", good),
         ("vault_test_version", good),
@@ -653,7 +653,7 @@ pub(super) fn accept_vault(
         "script_id": script,
         "good_version_id": good,
         "broken_version_id": broken,
-        "broken_operation_id": submitted.broken_operation_id,
+        "broken_operation_id": submitted.broken_operation,
         "good_sha256": good_sha,
         "broken_sha256": broken_sha,
         "passed": project(&observed.passed),

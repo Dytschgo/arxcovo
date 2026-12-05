@@ -143,7 +143,8 @@ struct Listing {
 
 #[derive(Deserialize)]
 struct Page {
-    page: usize,
+    #[serde(rename = "page")]
+    number: usize,
     total_pages: usize,
     total_count: usize,
 }
@@ -525,7 +526,7 @@ impl DnsApi for CloudflareDns {
         let response = self.request(Method::Get, &path, &[], None).await?;
         let listing: Listing = response.json()?;
         if !listing.success
-            || listing.result_info.page != 1
+            || listing.result_info.number != 1
             || listing.result_info.total_pages > 1
             || listing.result_info.total_count != listing.result.len()
             || listing.result.len() > RECORD_LIMIT

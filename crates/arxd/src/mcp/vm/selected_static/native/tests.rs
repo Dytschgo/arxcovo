@@ -30,7 +30,7 @@ fn fixture() -> anyhow::Result<(tempfile::TempDir, Controller, Id, Origin)> {
     let controller = VmController::open(dir.path(), VmPolicy::default(), clock)?;
     let origin = Origin {
         generation,
-        origin_generation,
+        source_generation: origin_generation,
         boot: [73; 16],
         port: 49152.try_into().unwrap(),
         ca_path: dir.path().join("origin-ca.der"),

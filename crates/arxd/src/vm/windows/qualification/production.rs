@@ -116,8 +116,8 @@ impl ForegroundQualification {
             .as_ref()
             .ok_or(NativeRefusal::QualificationMissing)?;
         let inner = capacity::held_free(&scope.production.root.leaf)?;
-        let inner_free = inner.caller.min(inner.total_free);
-        if outer.caller.min(outer.total_free) < OUTER_FLOOR
+        let inner_free = inner.caller.min(inner.total_available);
+        if outer.caller.min(outer.total_available) < OUTER_FLOOR
             || inner.total != scope.production.limits.inner_total_bytes
             || inner_free == 0
         {
@@ -125,12 +125,12 @@ impl ForegroundQualification {
         }
         let used = inner
             .total
-            .checked_sub(inner.total_free)
+            .checked_sub(inner.total_available)
             .ok_or(NativeRefusal::DiskCeilingUnverified)?;
         let capacity = crate::vm::runtime::capacity(
             used,
             inner_free,
-            outer.caller.min(outer.total_free),
+            outer.caller.min(outer.total_available),
             inner.total,
             DISK_CEILING,
             OUTER_FLOOR,

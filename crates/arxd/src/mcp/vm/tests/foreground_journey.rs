@@ -90,11 +90,42 @@ async fn real_local_sdk_sqlite_journey() {
         .unwrap();
 }
 
-async fn journey() {
+const JOURNEY_TOOL_SCHEMAS: &[(&str, &[&str], &[&str])] = &[
+    (
+        "compose_deploy",
+        &["vm_id", "project_id", "release_id", "request_id"],
+        &[],
+    ),
+    ("compose_start", &["vm_id", "project_id", "request_id"], &[]),
+    ("compose_stop", &["vm_id", "project_id", "request_id"], &[]),
+    ("compose_down", &["vm_id", "project_id", "request_id"], &[]),
+    ("compose_status", &["vm_id", "project_id"], &[]),
+    (
+        "compose_logs",
+        &["vm_id", "project_id"],
+        &["limit", "cursor"],
+    ),
+    (
+        "compose_backup",
+        &["vm_id", "project_id", "request_id"],
+        &[],
+    ),
+    ("vm_snapshot_create", &["vm_id", "request_id"], &["name"]),
+    ("vm_snapshot_list", &["vm_id"], &["limit", "cursor"]),
+    (
+        "vm_snapshot_restore",
+        &["vm_id", "snapshot_id", "request_id"],
+        &[],
+    ),
+    (
+        "vm_snapshot_delete",
+        &["vm_id", "snapshot_id", "request_id"],
+        &[],
+    ),
+];
+
+async fn assert_journey_tool_schemas_and_auth(h: &Harness, a: &Client) {
     const EXPECTED_TOOL_COUNT: usize = 18 + 4 + 7;
-    let mut h = Harness::start(false, false).await;
-    let a = h.client(0).await;
-    let b = h.client(1).await;
     let tools = a.list_tools(None).await.unwrap();
     let names = tools
         .tools
@@ -103,55 +134,7 @@ async fn journey() {
         .collect::<Vec<_>>();
     assert_eq!(names.len(), EXPECTED_TOOL_COUNT);
     assert_eq!(names, ToolName::ALL.map(ToolName::name));
-    for (tool_name, required, optional) in [
-        (
-            "compose_deploy",
-            &["vm_id", "project_id", "release_id", "request_id"][..],
-            &[][..],
-        ),
-        (
-            "compose_start",
-            &["vm_id", "project_id", "request_id"][..],
-            &[][..],
-        ),
-        (
-            "compose_stop",
-            &["vm_id", "project_id", "request_id"][..],
-            &[][..],
-        ),
-        (
-            "compose_down",
-            &["vm_id", "project_id", "request_id"][..],
-            &[][..],
-        ),
-        ("compose_status", &["vm_id", "project_id"][..], &[][..]),
-        (
-            "compose_logs",
-            &["vm_id", "project_id"][..],
-            &["limit", "cursor"][..],
-        ),
-        (
-            "compose_backup",
-            &["vm_id", "project_id", "request_id"][..],
-            &[][..],
-        ),
-        (
-            "vm_snapshot_create",
-            &["vm_id", "request_id"][..],
-            &["name"][..],
-        ),
-        ("vm_snapshot_list", &["vm_id"][..], &["limit", "cursor"][..]),
-        (
-            "vm_snapshot_restore",
-            &["vm_id", "snapshot_id", "request_id"][..],
-            &[][..],
-        ),
-        (
-            "vm_snapshot_delete",
-            &["vm_id", "snapshot_id", "request_id"][..],
-            &[][..],
-        ),
-    ] {
+    for &(tool_name, required, optional) in JOURNEY_TOOL_SCHEMAS {
         let tool = tools
             .tools
             .iter()
@@ -190,20 +173,20 @@ async fn journey() {
         tools
             .tools
             .iter()
-            .all(|tool| { tool.input_schema.get("additionalProperties") == Some(&json!(false)) })
+            .all(|tool| tool.input_schema.get("additionalProperties") == Some(&json!(false)))
     );
     for name in ["run_command", "discover_tools"] {
         assert_eq!(
-            call(&a, name, json!({})).await,
+            call(a, name, json!({})).await,
             json!({"ok":false,"reason":"host_execution_disabled"})
         );
     }
     assert_eq!(
-        call(&a, "no_such_tool", json!({})).await,
+        call(a, "no_such_tool", json!({})).await,
         json!({"ok":false,"reason":"unknown_tool"})
     );
     assert_eq!(
-        call(&a, "list_hosts", json!({})).await["hosts"][0]["execution"],
+        call(a, "list_hosts", json!({})).await["hosts"][0]["execution"],
         json!({"available":false,"reason":"host_execution_disabled"})
     );
     let rejected = h.connect(&"c".repeat(64)).await;
@@ -217,16 +200,13 @@ async fn journey() {
         rejected.err().unwrap().to_string(),
         "peer-connect-or-identity"
     );
+}
 
-    let recipe = hex::encode(RECIPE.0);
-    let build_args = json!({"recipe_id":recipe,"request_id":key(1)});
+async fn assert_journey_cancellation_and_refusals(h: &Harness, build_args: &Value) {
     let call_build = |id: u64| {
         json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
             "params":{"name":"vm_template_build","arguments":build_args}})
     };
-
-    // MCP cancellation through the SDK before admission opens no work
-    // and leaves the session usable.
     let mut raw = h.raw().await;
     let (entered, release, done) = h.hold();
     wire(&mut raw, call_build(7)).await;
@@ -241,7 +221,7 @@ async fn journey() {
     assert!(reply(&mut raw, 8).await["result"].is_object());
     release.notify_one();
     done.await.unwrap();
-    // EOF while a call waits for admission closes that connection's path.
+
     let (entered, release, done) = h.hold();
     let closed = h.supervisor().closed_connections.load(Ordering::Relaxed);
     wire(&mut raw, call_build(9)).await;
@@ -258,8 +238,6 @@ async fn journey() {
     done.await.unwrap();
     let refusals = h.audit();
     assert_eq!(refusals.len(), 3, "cancelled calls opened work");
-    // Two host-execution refusals and one unknown tool name, each a
-    // bounded uncorrelated row that stores no caller-supplied label.
     assert!(refusals.iter().all(|row| row.action == HOST_REFUSAL_ACTION
         && row.vm.is_none()
         && row.operation.is_none()));
@@ -272,193 +250,9 @@ async fn journey() {
     reasons.sort();
     expected.sort();
     assert_eq!(reasons, expected);
-    // Direct detached handlers obey the same closed flags.
-    let closed = h.supervisor().connection("alpha".into());
-    let detached = closed.inventory();
-    drop(closed);
-    assert_eq!(
-        detached
-            .dispatch(request("vm_template_build", &build_args.clone()), || false)
-            .unwrap_err()
-            .0,
-        "shutdown"
-    );
-    let active = h.supervisor().connection("alpha".into());
+}
 
-    let first = call(&a, "vm_catalog", json!({})).await;
-    assert_eq!(
-        first,
-        json!({"ok":true,"arch":"x86_64","capability":{"available":true},
-            "entries":[{"recipe_id":recipe,"guest":"ubuntu","state":"buildable"}]})
-    );
-    let build = call(&a, "vm_template_build", build_args.clone()).await;
-    let pending = call(&a, "vm_catalog", json!({"limit":1})).await;
-    let cursor = pending["next_cursor"].as_str().unwrap().to_owned();
-    let second = call(&a, "vm_catalog", json!({"cursor":cursor})).await;
-    assert_eq!(
-        second["entries"],
-        json!([{"operation_id":build["operation_id"],"recipe_id":recipe,"state":"building"}])
-    );
-    assert!(second.get("next_cursor").is_none());
-    assert_eq!(
-        call(&b, "vm_catalog", json!({})).await["entries"],
-        first["entries"]
-    );
-    let mut altered = cursor.clone();
-    altered.replace_range(0..1, "Z");
-    for (peer, tool, item) in [
-        (&b, "vm_catalog", cursor.as_str()),
-        (&a, "vm_list", cursor.as_str()),
-        (&a, "vm_catalog", altered.as_str()),
-    ] {
-        assert_eq!(
-            call(peer, tool, json!({"cursor":item})).await,
-            json!({"ok":false,"reason":"invalid_cursor"})
-        );
-    }
-    let operation = json!({"operation_id":build["operation_id"]});
-    assert_eq!(
-        call(&b, "vm_operation", operation.clone()).await,
-        json!({"ok":false,"reason":"not_found"})
-    );
-    assert_eq!(
-        call(&a, "vm_operation", operation).await,
-        json!({"ok":true,"operation_id":build["operation_id"],"action":"template_build",
-            "state":"pending","stage":"staging","recipe_id":recipe})
-    );
-    h.hold_build.notify_one();
-    let build_result = terminal(&a, &build).await;
-    let template = build_result["template_id"].clone();
-    assert_eq!(
-        build_result,
-        json!({"ok":true,"operation_id":build["operation_id"],"action":"template_build",
-            "state":"succeeded","cleanup":"confirmed","recipe_id":recipe,"template_id":template})
-    );
-    let reused = call(&b, "vm_template_build", build_args.clone()).await;
-    assert_ne!(reused["operation_id"], build["operation_id"]);
-    assert_eq!(terminal(&b, &reused).await["template_id"], template);
-
-    // Scope and subject state precede native or fixture eligibility.
-    assert_eq!(
-        call(
-            &a,
-            "vm_create",
-            json!({"template_id":"0".repeat(32),"request_id":key(20)})
-        )
-        .await,
-        json!({"ok":false,"reason":"not_found"})
-    );
-    let create = json!({"template_id":template,"request_id":key(2),"ttl_s":60});
-    let clone = call(&a, "vm_create", create.clone()).await;
-    let clone_result = terminal(&a, &clone).await;
-    let vm = clone_result["vm_id"].clone();
-    assert_eq!(
-        clone_result,
-        json!({"ok":true,"operation_id":clone["operation_id"],"action":"create",
-            "state":"succeeded","cleanup":"confirmed","vm_id":vm,"template_id":template,"expires_at_ms":UTC+60_000})
-    );
-    assert_eq!(call(&a, "vm_create", create).await, clone);
-    assert_eq!(
-        call(
-            &a,
-            "vm_create",
-            json!({"template_id":template,"request_id":key(2),"ttl_s":61})
-        )
-        .await,
-        json!({"ok":false,"reason":"key_collision"})
-    );
-    let other = call(
-        &a,
-        "vm_create",
-        json!({"template_id":template,"request_id":key(21)}),
-    )
-    .await;
-    let other_vm = terminal(&a, &other).await["vm_id"].clone();
-    let get = json!({"vm_id":vm});
-    assert_eq!(
-        call(&a, "vm_get", get.clone()).await,
-        json!({"ok":true,"vm_id":vm,"template_id":template,"guest":"ubuntu",
-            "state":"stopped","ready":false,"expires_at_ms":UTC+60_000,"snapshots":[]})
-    );
-    // Two caller-owned VMs page with a principal- and tool-bound cursor.
-    let page = call(&a, "vm_list", json!({"limit":1})).await;
-    let list_cursor = page["next_cursor"].as_str().unwrap().to_owned();
-    let rest = call(&a, "vm_list", json!({"cursor":list_cursor})).await;
-    let mut seen = [
-        page["entries"][0]["vm_id"].clone(),
-        rest["entries"][0]["vm_id"].clone(),
-    ];
-    seen.sort_by_key(std::string::ToString::to_string);
-    let mut expected = [vm.clone(), other_vm.clone()];
-    expected.sort_by_key(std::string::ToString::to_string);
-    assert_eq!(seen, expected);
-    assert!(rest.get("next_cursor").is_none());
-    assert_eq!(
-        call(&b, "vm_list", json!({"cursor":list_cursor})).await["reason"],
-        "invalid_cursor"
-    );
-    assert_eq!(call(&b, "vm_get", get.clone()).await["reason"], "not_found");
-    assert_eq!(call(&b, "vm_list", json!({})).await["entries"], json!([]));
-    for (tool, args) in [
-        ("vm_stop", json!({"vm_id":vm,"request_id":key(3)})),
-        ("vm_start", json!({"vm_id":vm,"request_id":key(3)})),
-        (
-            "vm_extend",
-            json!({"vm_id":vm,"request_id":key(3),"ttl_s":60}),
-        ),
-    ] {
-        assert_eq!(
-            call(&b, tool, args).await,
-            json!({"ok":false,"reason":"not_found"})
-        );
-    }
-    assert_eq!(
-        call(
-            &a,
-            "vm_run_script",
-            json!({"vm_id":vm,"request_id":key(3),"script":"exit 0"})
-        )
-        .await,
-        json!({"ok":false,"reason":"not_ready"})
-    );
-    let start = call(&a, "vm_start", json!({"vm_id":vm,"request_id":key(4)})).await;
-    assert_eq!(
-        terminal(&a, &start).await,
-        json!({"ok":true,"operation_id":start["operation_id"],"action":"start",
-            "state":"succeeded","cleanup":"confirmed","vm_id":vm})
-    );
-    assert_eq!(call(&a, "vm_get", get.clone()).await["ready"], true);
-
-    // A committed script survives the caller's lost reply and disconnect.
-    let mut raw = h.raw().await;
-    let script_args = json!({"vm_id":vm,"request_id":key(5),"script":"exit 7"});
-    wire(
-        &mut raw,
-        json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-        "params":{"name":"vm_run_script","arguments":script_args}}),
-    )
-    .await;
-    let pending = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let row = call(&a, "list_activity", json!({"limit":1})).await["activities"][0].clone();
-            if row["action"] == "run_script" && row["state"] == "pending" {
-                break row;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    drop(raw);
-    // The channel stays healthy while its one exchange slot is held.
-    assert_eq!(call(&a, "vm_get", get.clone()).await["ready"], true);
-    let script = call(
-        &a,
-        "vm_run_script",
-        json!({"vm_id":vm,"request_id":key(5),"script":"exit 0","timeout_s":1}),
-    )
-    .await;
-    assert_eq!(script["operation_id"], pending["operation_id"]);
+async fn assert_journey_invalid_script_and_wire_args(h: &Harness, a: &Client, vm: &Value) {
     let audit = h.audit().len();
     for args in [
         json!({"vm_id":vm,"request_id":key(6),"script":null}),
@@ -472,19 +266,17 @@ async fn journey() {
         json!({"vm_id":vm,"request_id":key(6),"script":"exit 0","interpreter":"sh"}),
     ] {
         assert_eq!(
-            call(&a, "vm_run_script", args).await,
+            call(a, "vm_run_script", args).await,
             json!({"ok":false,"reason":"invalid"})
         );
     }
-    // Trusted invalid calls are audited once each, correlated only to
-    // the caller-owned VM; the foreign-shaped ID stays uncorrelated.
     let rows = h.audit();
     assert_eq!(rows.len(), audit + 9, "one refusal per trusted call");
     assert_eq!(rows[..9].iter().filter(|row| row.vm.is_none()).count(), 1);
     assert!(
         rows[..9]
             .iter()
-            .all(|row| { row.state == 4 && row.reason == Some(Refusal::Invalid as i64) })
+            .all(|row| row.state == 4 && row.reason == Some(Refusal::Invalid as i64))
     );
     let mut raw = h.raw().await;
     for (id, name, arguments) in [
@@ -494,8 +286,7 @@ async fn journey() {
     ] {
         wire(
             &mut raw,
-            json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
-            "params":{"name":name,"arguments":arguments}}),
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}}),
         )
         .await;
         let result = reply(&mut raw, id).await["result"].clone();
@@ -517,68 +308,31 @@ async fn journey() {
             (action, 4, Some(Refusal::Invalid as i64), None)
         );
     }
+}
 
-    h.hold_script.notify_one();
-    let done = terminal(&a, &script).await;
-    assert_eq!(
-        done,
-        json!({"ok":true,"operation_id":script["operation_id"],"action":"run_script",
-            "state":"failed","cleanup":"confirmed","vm_id":vm,"script_status":"exited",
-            "exit_code":7})
-    );
-    let stop_vm = call(&a, "vm_stop", json!({"vm_id":vm,"request_id":key(7)})).await;
-    assert_eq!(
-        terminal(&a, &stop_vm).await,
-        json!({"ok":true,"operation_id":stop_vm["operation_id"],"action":"stop",
-            "state":"succeeded","cleanup":"confirmed","vm_id":vm})
-    );
-    assert_eq!(
-        call(&a, "vm_stop", json!({"vm_id":vm,"request_id":key(8)})).await,
-        json!({"ok":false,"reason":"busy"})
-    );
-    let extend = call(
-        &a,
-        "vm_extend",
-        json!({"vm_id":vm,"request_id":key(9),"ttl_s":120}),
-    )
-    .await;
-    assert_eq!(extend["expires_at_ms"], UTC + 120_000);
-    assert_eq!(
-        call(
-            &a,
-            "vm_extend",
-            json!({"vm_id":vm,"request_id":key(9),"ttl_s":180})
-        )
-        .await,
-        extend
-    );
-    assert_eq!(
-        call(
-            &a,
-            "vm_operation",
-            json!({"operation_id":extend["operation_id"]})
-        )
-        .await,
-        json!({"ok":true,"operation_id":extend["operation_id"],"action":"extend",
-            "state":"succeeded","vm_id":vm,"expires_at_ms":UTC+120_000})
-    );
-
-    // Expiry through the supervised reaper runner on an injected tick.
+async fn assert_journey_expiry_tombstone(
+    h: &Harness,
+    a: &Client,
+    b: &Client,
+    vm: &Value,
+    other_vm: &Value,
+) {
+    let get = json!({"vm_id":vm});
     h.now.store(UTC + 120_000, Ordering::Relaxed);
-    assert_eq!(call(&a, "vm_get", get.clone()).await["state"], "teardown");
+    assert_eq!(call(a, "vm_get", get.clone()).await["state"], "teardown");
     h.tick();
     let tombstone = json!({"ok":true,"vm_id":vm,"state":"expired","ready":false,
         "expired_at_ms":UTC+120_000,"cleanup":"confirmed","snapshots":[]});
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            let mut current = call(&a, "vm_get", get.clone()).await;
+            let mut current = call(a, "vm_get", get.clone()).await;
             if current["state"] == "expired" {
                 assert!(
                     current
                         .as_object_mut()
                         .unwrap()
                         .remove("cleanup_activity_id")
-                        .and_then(|value| value.as_i64())
+                        .and_then(|v| v.as_i64())
                         .is_some_and(|id| id > 0)
                 );
                 assert_eq!(current, tombstone);
@@ -589,23 +343,102 @@ async fn journey() {
     })
     .await
     .unwrap();
-    assert_eq!(call(&b, "vm_get", get.clone()).await["reason"], "not_found");
+    assert_eq!(call(b, "vm_get", get).await["reason"], "not_found");
     assert_eq!(
-        call(&a, "vm_start", json!({"vm_id":vm,"request_id":key(10)})).await,
+        call(a, "vm_start", json!({"vm_id":vm,"request_id":key(10)})).await,
         json!({"ok":false,"reason":"expired"})
     );
-    let listed = call(&a, "vm_list", json!({})).await["entries"].clone();
+    let listed = call(a, "vm_list", json!({})).await["entries"].clone();
     assert_eq!(listed.as_array().unwrap().len(), 1);
-    assert_eq!(listed[0]["vm_id"], other_vm);
-    // The golden pair and the live clone remain; the expired pair is gone.
+    assert_eq!(listed[0]["vm_id"], *other_vm);
     assert_eq!(fs::read_dir(&h.media).unwrap().count(), 4);
+}
 
-    let activity = call(
-        &a,
-        "list_activity",
-        json!({"limit":50,"include_reads":true}),
+async fn assert_journey_script_invalid_inputs_and_expiry(
+    h: &Harness,
+    a: &Client,
+    b: &Client,
+    vm: &Value,
+    other_vm: &Value,
+) {
+    let get = json!({"vm_id":vm});
+    let mut raw = h.raw().await;
+    let script_args = json!({"vm_id":vm,"request_id":key(5),"script":"exit 7"});
+    wire(
+        &mut raw,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"vm_run_script","arguments":script_args}}),
     )
     .await;
+    let pending = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let row = call(a, "list_activity", json!({"limit":1})).await["activities"][0].clone();
+            if row["action"] == "run_script" && row["state"] == "pending" {
+                break row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(raw);
+    assert_eq!(call(a, "vm_get", get).await["ready"], true);
+    let script = call(
+        a,
+        "vm_run_script",
+        json!({"vm_id":vm,"request_id":key(5),"script":"exit 0","timeout_s":1}),
+    )
+    .await;
+    assert_eq!(script["operation_id"], pending["operation_id"]);
+    assert_journey_invalid_script_and_wire_args(h, a, vm).await;
+
+    h.hold_script.notify_one();
+    assert_eq!(
+        terminal(a, &script).await,
+        json!({"ok":true,"operation_id":script["operation_id"],"action":"run_script",
+            "state":"failed","cleanup":"confirmed","vm_id":vm,"script_status":"exited","exit_code":7})
+    );
+    let stop_vm = call(a, "vm_stop", json!({"vm_id":vm,"request_id":key(7)})).await;
+    assert_eq!(
+        terminal(a, &stop_vm).await,
+        json!({"ok":true,"operation_id":stop_vm["operation_id"],"action":"stop",
+            "state":"succeeded","cleanup":"confirmed","vm_id":vm})
+    );
+    assert_eq!(
+        call(a, "vm_stop", json!({"vm_id":vm,"request_id":key(8)})).await,
+        json!({"ok":false,"reason":"busy"})
+    );
+    let extend = call(
+        a,
+        "vm_extend",
+        json!({"vm_id":vm,"request_id":key(9),"ttl_s":120}),
+    )
+    .await;
+    assert_eq!(extend["expires_at_ms"], UTC + 120_000);
+    assert_eq!(
+        call(
+            a,
+            "vm_extend",
+            json!({"vm_id":vm,"request_id":key(9),"ttl_s":180})
+        )
+        .await,
+        extend
+    );
+    assert_eq!(
+        call(
+            a,
+            "vm_operation",
+            json!({"operation_id":extend["operation_id"]})
+        )
+        .await,
+        json!({"ok":true,"operation_id":extend["operation_id"],"action":"extend",
+            "state":"succeeded","vm_id":vm,"expires_at_ms":UTC+120_000})
+    );
+    assert_journey_expiry_tombstone(h, a, b, vm, other_vm).await;
+}
+
+async fn assert_journey_privacy_and_frame_limits(h: &Harness, a: &Client, b: &Client) {
+    let activity = call(a, "list_activity", json!({"limit":50,"include_reads":true})).await;
     assert!(
         activity["activities"]
             .as_array()
@@ -615,7 +448,7 @@ async fn journey() {
     );
     let own = activity["activities"][0]["activity_id"].clone();
     assert_eq!(
-        call(&b, "list_activity", json!({"activity_id":own})).await["activities"],
+        call(b, "list_activity", json!({"activity_id":own})).await["activities"],
         json!([])
     );
     let files = state_bytes(h.temp.path());
@@ -636,7 +469,7 @@ async fn journey() {
             assert!(
                 !bytes
                     .windows(sentinel.len())
-                    .any(|window| window == sentinel.as_bytes()),
+                    .any(|w| w == sentinel.as_bytes()),
                 "sentinel in {}",
                 path.display()
             );
@@ -644,11 +477,8 @@ async fn journey() {
     }
 
     let audit = h.audit().len();
-    frame_cases(&h).await;
+    frame_cases(h).await;
     assert_eq!(h.audit().len(), audit, "untrusted frames were audited");
-    // A trusted call with non-object arguments at the exact frame limit
-    // keeps its classification through the pump's rewrite, including the
-    // one-byte value that grows the most. One byte more is untrusted.
     let exact = |arguments: &str, extra: usize| {
         let fixed = format!(
             r#"{{"jsonrpc":"2.0","id":"","method":"tools/call","params":{{"name":"vm_template_build","arguments":{arguments}}}}}"#
@@ -676,7 +506,6 @@ async fn journey() {
         );
         let rows = h.audit();
         assert_eq!(rows.len(), audit + count);
-        // The extra receipt is exactly the uncorrelated build refusal.
         assert_eq!(
             (rows[0].action, rows[0].state, rows[0].reason, rows[0].vm),
             (BUILD_ACTION, 4, Some(Refusal::Invalid as i64), None)
@@ -691,22 +520,208 @@ async fn journey() {
         "an oversized rewrite-leg frame had a reply"
     );
     assert_eq!(h.audit().len(), audit + 2, "an oversized frame was audited");
-    drop(raw);
+}
 
-    // Ctrl+C equivalent: drain, join and recover, then refuse detached work.
+async fn assert_journey_vm_creation_and_start(
+    a: &Client,
+    b: &Client,
+    template: &Value,
+) -> (Value, Value, String) {
+    assert_eq!(
+        call(
+            a,
+            "vm_create",
+            json!({"template_id":"0".repeat(32),"request_id":key(20)})
+        )
+        .await,
+        json!({"ok":false,"reason":"not_found"})
+    );
+    let create = json!({"template_id":template,"request_id":key(2),"ttl_s":60});
+    let clone = call(a, "vm_create", create.clone()).await;
+    let clone_result = terminal(a, &clone).await;
+    let vm = clone_result["vm_id"].clone();
+    assert_eq!(
+        clone_result,
+        json!({"ok":true,"operation_id":clone["operation_id"],"action":"create",
+            "state":"succeeded","cleanup":"confirmed","vm_id":vm,"template_id":template,"expires_at_ms":UTC+60_000})
+    );
+    assert_eq!(call(a, "vm_create", create).await, clone);
+    assert_eq!(
+        call(
+            a,
+            "vm_create",
+            json!({"template_id":template,"request_id":key(2),"ttl_s":61})
+        )
+        .await,
+        json!({"ok":false,"reason":"key_collision"})
+    );
+    let other = call(
+        a,
+        "vm_create",
+        json!({"template_id":template,"request_id":key(21)}),
+    )
+    .await;
+    let other_vm = terminal(a, &other).await["vm_id"].clone();
+    let get = json!({"vm_id":vm});
+    assert_eq!(
+        call(a, "vm_get", get.clone()).await,
+        json!({"ok":true,"vm_id":vm,"template_id":template,"guest":"ubuntu",
+            "state":"stopped","ready":false,"expires_at_ms":UTC+60_000,"snapshots":[]})
+    );
+    let page = call(a, "vm_list", json!({"limit":1})).await;
+    let list_cursor = page["next_cursor"].as_str().unwrap().to_owned();
+    let rest = call(a, "vm_list", json!({"cursor":list_cursor})).await;
+    let mut seen = [
+        page["entries"][0]["vm_id"].clone(),
+        rest["entries"][0]["vm_id"].clone(),
+    ];
+    seen.sort_by_key(std::string::ToString::to_string);
+    let mut expected = [vm.clone(), other_vm.clone()];
+    expected.sort_by_key(std::string::ToString::to_string);
+    assert_eq!(seen, expected);
+    assert!(rest.get("next_cursor").is_none());
+    assert_eq!(
+        call(b, "vm_list", json!({"cursor":list_cursor})).await["reason"],
+        "invalid_cursor"
+    );
+    assert_eq!(call(b, "vm_get", get.clone()).await["reason"], "not_found");
+    assert_eq!(call(b, "vm_list", json!({})).await["entries"], json!([]));
+    for (tool, args) in [
+        ("vm_stop", json!({"vm_id":vm,"request_id":key(3)})),
+        ("vm_start", json!({"vm_id":vm,"request_id":key(3)})),
+        (
+            "vm_extend",
+            json!({"vm_id":vm,"request_id":key(3),"ttl_s":60}),
+        ),
+    ] {
+        assert_eq!(
+            call(b, tool, args).await,
+            json!({"ok":false,"reason":"not_found"})
+        );
+    }
+    assert_eq!(
+        call(
+            a,
+            "vm_run_script",
+            json!({"vm_id":vm,"request_id":key(3),"script":"exit 0"})
+        )
+        .await,
+        json!({"ok":false,"reason":"not_ready"})
+    );
+    let start = call(a, "vm_start", json!({"vm_id":vm,"request_id":key(4)})).await;
+    assert_eq!(
+        terminal(a, &start).await,
+        json!({"ok":true,"operation_id":start["operation_id"],"action":"start",
+            "state":"succeeded","cleanup":"confirmed","vm_id":vm})
+    );
+    assert_eq!(call(a, "vm_get", get).await["ready"], true);
+    (vm, other_vm, list_cursor)
+}
+
+async fn assert_journey_template_build_and_catalog(
+    h: &Harness,
+    a: &Client,
+    b: &Client,
+    recipe: &str,
+    build_args: &Value,
+) -> (Value, Value) {
+    let first = call(a, "vm_catalog", json!({})).await;
+    assert_eq!(
+        first,
+        json!({"ok":true,"arch":"x86_64","capability":{"available":true},
+            "entries":[{"recipe_id":recipe,"guest":"ubuntu","state":"buildable"}]})
+    );
+    let build = call(a, "vm_template_build", build_args.clone()).await;
+    let pending = call(a, "vm_catalog", json!({"limit":1})).await;
+    let cursor = pending["next_cursor"].as_str().unwrap().to_owned();
+    let second = call(a, "vm_catalog", json!({"cursor":cursor})).await;
+    assert_eq!(
+        second["entries"],
+        json!([{"operation_id":build["operation_id"],"recipe_id":recipe,"state":"building"}])
+    );
+    assert!(second.get("next_cursor").is_none());
+    assert_eq!(
+        call(b, "vm_catalog", json!({})).await["entries"],
+        first["entries"]
+    );
+    let mut altered = cursor.clone();
+    altered.replace_range(0..1, "Z");
+    for (peer, tool, item) in [
+        (b, "vm_catalog", cursor.as_str()),
+        (a, "vm_list", cursor.as_str()),
+        (a, "vm_catalog", altered.as_str()),
+    ] {
+        assert_eq!(
+            call(peer, tool, json!({"cursor":item})).await,
+            json!({"ok":false,"reason":"invalid_cursor"})
+        );
+    }
+    let operation = json!({"operation_id":build["operation_id"]});
+    assert_eq!(
+        call(b, "vm_operation", operation.clone()).await,
+        json!({"ok":false,"reason":"not_found"})
+    );
+    assert_eq!(
+        call(a, "vm_operation", operation).await,
+        json!({"ok":true,"operation_id":build["operation_id"],"action":"template_build",
+            "state":"pending","stage":"staging","recipe_id":recipe})
+    );
+    h.hold_build.notify_one();
+    let build_result = terminal(a, &build).await;
+    let template = build_result["template_id"].clone();
+    assert_eq!(
+        build_result,
+        json!({"ok":true,"operation_id":build["operation_id"],"action":"template_build",
+            "state":"succeeded","cleanup":"confirmed","recipe_id":recipe,"template_id":template})
+    );
+    let reused = call(b, "vm_template_build", build_args.clone()).await;
+    assert_ne!(reused["operation_id"], build["operation_id"]);
+    assert_eq!(terminal(b, &reused).await["template_id"], template);
+    (build, template)
+}
+
+async fn journey() {
+    let mut h = Harness::start(false, false).await;
+    let a = h.client(0).await;
+    let b = h.client(1).await;
+    assert_journey_tool_schemas_and_auth(&h, &a).await;
+
+    let recipe = hex::encode(RECIPE.0);
+    let build_args = json!({"recipe_id":recipe,"request_id":key(1)});
+    assert_journey_cancellation_and_refusals(&h, &build_args).await;
+
+    let closed = h.supervisor().connection("alpha".into());
+    let detached = closed.inventory();
+    drop(closed);
+    assert_eq!(
+        detached
+            .dispatch(request("vm_template_build", &build_args), || false)
+            .unwrap_err()
+            .0,
+        "shutdown"
+    );
+    let active = h.supervisor().connection("alpha".into());
+
+    let (build, template) =
+        assert_journey_template_build_and_catalog(&h, &a, &b, &recipe, &build_args).await;
+
+    let (vm, other_vm, list_cursor) = assert_journey_vm_creation_and_start(&a, &b, &template).await;
+
+    assert_journey_script_invalid_inputs_and_expiry(&h, &a, &b, &vm, &other_vm).await;
+    assert_journey_privacy_and_frame_limits(&h, &a, &b).await;
+
     h.interrupt.take().unwrap().send(()).unwrap();
     h.server.take().unwrap().await.unwrap().unwrap();
     assert_eq!(
         active
             .inventory()
-            .dispatch(request("vm_template_build", &build_args.clone()), || false)
+            .dispatch(request("vm_template_build", &build_args), || false)
             .unwrap_err()
             .0,
         "shutdown"
     );
     drop((a, b, active, detached));
 
-    // A restart keeps durable receipts but invalidates old cursors.
     h.supervisor = None;
     let reopened = Supervisor::new(
         h.temp.path(),

@@ -41,7 +41,7 @@ const FIXED_SUBTYPE: u32 = 2;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct Free {
     pub caller: u64,
-    pub total_free: u64,
+    pub total_available: u64,
     pub total: u64,
 }
 
@@ -73,11 +73,11 @@ pub(super) fn check_capacity(s: &CapacitySample) -> Result<Limits, NativeRefusal
         || extent == 0
         || end > s.vhd_virtual
         || s.inner.total == 0
-        || s.inner.caller > s.inner.total_free
-        || s.inner.total_free > s.inner.total
+        || s.inner.caller > s.inner.total_available
+        || s.inner.total_available > s.inner.total
         || s.inner.total > extent
-        || s.outer.caller > s.outer.total_free
-        || s.outer.total_free > s.outer.total
+        || s.outer.caller > s.outer.total_available
+        || s.outer.total_available > s.outer.total
         // Caller-available is the lower bound (caller <= total free is
         // checked above), so this floor also covers total free space.
         || s.outer.caller < OUTER_FLOOR
@@ -88,12 +88,12 @@ pub(super) fn check_capacity(s: &CapacitySample) -> Result<Limits, NativeRefusal
     }
     Ok(Limits {
         inner_caller_free_bytes: s.inner.caller,
-        inner_total_free_bytes: s.inner.total_free,
+        inner_total_free_bytes: s.inner.total_available,
         inner_total_bytes: s.inner.total,
         inner_extent_bytes: extent,
         vhd_virtual_bytes: s.vhd_virtual,
         outer_caller_free_bytes: s.outer.caller,
-        outer_total_free_bytes: s.outer.total_free,
+        outer_total_free_bytes: s.outer.total_available,
         backing_allocated_bytes: s.backing_allocated,
         backing_length_bytes: s.backing_length,
         disk_ceiling_bytes: DISK_CEILING,
@@ -136,7 +136,7 @@ pub(super) fn held_free(dir: &File) -> Result<Free, NativeRefusal> {
     }
     Ok(Free {
         caller: bytes(info.CallerAvailableAllocationUnits)?,
-        total_free: bytes(info.ActualAvailableAllocationUnits)?,
+        total_available: bytes(info.ActualAvailableAllocationUnits)?,
         total: bytes(info.TotalAllocationUnits)?,
     })
 }
@@ -577,9 +577,9 @@ mod tests {
     type Mutation = (&'static str, fn(&mut CapacitySample));
 
     fn good() -> CapacitySample {
-        let free = |caller, total_free, total| Free {
+        let free = |caller, total_available, total| Free {
             caller,
-            total_free,
+            total_available,
             total,
         };
         CapacitySample {
@@ -625,21 +625,21 @@ mod tests {
             }),
             ("zero inner total", |s| s.inner.total = 0),
             ("inner caller over free", |s| {
-                s.inner.caller = s.inner.total_free + 1;
+                s.inner.caller = s.inner.total_available + 1;
             }),
             ("inner free over total", |s| {
-                s.inner.total_free = s.inner.total + 1;
+                s.inner.total_available = s.inner.total + 1;
             }),
             ("inner total over extent", |s| s.inner.total = 99 * GIB + 1),
             ("outer caller over free", |s| {
-                s.outer.caller = s.outer.total_free + 1;
+                s.outer.caller = s.outer.total_available + 1;
             }),
             ("outer free over total", |s| {
-                s.outer.total_free = s.outer.total + 1;
+                s.outer.total_available = s.outer.total + 1;
             }),
             ("caller floor", |s| s.outer.caller = OUTER_FLOOR - 1),
             ("total free below the floor, hence caller too", |s| {
-                s.outer.total_free = OUTER_FLOOR - 1;
+                s.outer.total_available = OUTER_FLOOR - 1;
                 s.outer.caller = OUTER_FLOOR - 1;
             }),
             ("backing shorter than virtual", |s| {
@@ -666,7 +666,7 @@ mod tests {
         let file = open_directory(dir.path().to_str().unwrap()).unwrap();
         let free = held_free(&file).unwrap();
         assert!(free.total > 0);
-        assert!(free.caller <= free.total_free && free.total_free <= free.total);
+        assert!(free.caller <= free.total_available && free.total_available <= free.total);
     }
 
     /// A fresh directory named by its long, normalized path: walks compare

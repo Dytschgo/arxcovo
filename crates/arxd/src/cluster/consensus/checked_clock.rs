@@ -35,9 +35,9 @@ impl std::error::Error for ClockError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Observation {
-    wall_ms: u64,
-    elapsed_ms: u64,
-    bracket_ms: u64,
+    wall: u64,
+    elapsed: u64,
+    bracket: u64,
 }
 
 fn millis(duration: Duration) -> Result<u64, ClockError> {
@@ -51,26 +51,26 @@ fn observation(
 ) -> Result<Observation, ClockError> {
     let bracket = after.checked_sub(before).ok_or(ClockError::Anomaly)?;
     // Round the actual bracket duration up, not a difference of rounded reads.
-    let bracket_ms = millis(bracket)?
+    let bracket = millis(bracket)?
         .checked_add(u64::from(!bracket.subsec_nanos().is_multiple_of(1_000_000)))
         .ok_or(ClockError::InvalidTime)?;
     let value = Observation {
-        wall_ms: millis(
+        wall: millis(
             wall.duration_since(UNIX_EPOCH)
                 .map_err(|_| ClockError::InvalidTime)?,
         )?,
-        elapsed_ms: millis(after)?,
-        bracket_ms,
+        elapsed: millis(after)?,
+        bracket,
     };
     validate(value)?;
     Ok(value)
 }
 
 fn validate(value: Observation) -> Result<(), ClockError> {
-    if value.wall_ms > MAX_TIME_MS {
+    if value.wall > MAX_TIME_MS {
         return Err(ClockError::InvalidTime);
     }
-    if value.bracket_ms > SKEW_MS {
+    if value.bracket > SKEW_MS {
         return Err(ClockError::Anomaly);
     }
     Ok(())
@@ -144,7 +144,7 @@ impl HostClock {
                 state.baseline = Some(current);
             }
             state.last = Some(current);
-            Ok(current.wall_ms)
+            Ok(current.wall)
         });
         if let Err(error) = result {
             state.failure = Some(error);
@@ -161,25 +161,25 @@ impl HostClock {
     fn validate_sample(&self, state: &State, current: Observation) -> Result<(), ClockError> {
         validate(current)?;
         if let Some(last) = state.last {
-            if current.wall_ms < last.wall_ms {
+            if current.wall < last.wall {
                 return Err(ClockError::Rollback);
             }
-            if current.elapsed_ms < last.elapsed_ms {
+            if current.elapsed < last.elapsed {
                 return Err(ClockError::Anomaly);
             }
         }
         if let Some(base) = state.baseline {
-            let wall_delta = i128::from(current.wall_ms) - i128::from(base.wall_ms);
-            let elapsed_delta = i128::from(current.elapsed_ms) - i128::from(base.elapsed_ms);
+            let wall_delta = i128::from(current.wall) - i128::from(base.wall);
+            let elapsed_delta = i128::from(current.elapsed) - i128::from(base.elapsed);
             let envelope = 2 * i128::from(SKEW_MS)
-                + i128::from(base.bracket_ms)
-                + i128::from(current.bracket_ms)
+                + i128::from(base.bracket)
+                + i128::from(current.bracket)
                 + 2;
             if (wall_delta - elapsed_delta).abs() > envelope {
                 return Err(ClockError::Anomaly);
             }
         } else if current
-            .wall_ms
+            .wall
             .checked_add(SKEW_MS)
             .ok_or(ClockError::InvalidTime)?
             < self.recovered_floor
@@ -218,7 +218,7 @@ impl HostClock {
         if self.checkpoint.generation.load(SeqCst) != generation {
             return Err(ClockError::Unavailable);
         }
-        Ok(current.wall_ms)
+        Ok(current.wall)
     }
 
     fn raw_pair(&self) -> Result<(SystemTime, Duration, Duration), ClockError> {

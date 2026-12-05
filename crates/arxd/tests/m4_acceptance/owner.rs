@@ -736,7 +736,11 @@ async fn catalog(client: &Client, plan: &Plan) -> Result<(Vec<Value>, String)> {
     Err(Failure::Check("catalog_page_budget"))
 }
 
-async fn journey(accept: &mut Acceptance<'_>, plan: &Plan, entries: &[Value]) -> Result<()> {
+fn record_initial_m4_ledger(
+    accept: &mut Acceptance<'_>,
+    plan: &Plan,
+    entries: &[Value],
+) -> Result<()> {
     let (initial, charged_bytes, ledger_bytes) = accept.ledger.read(|ledger| {
         ledger.quiet()?;
         let initial = ledger.goldens()?;
@@ -777,47 +781,15 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &Plan, entries: &[Value]) ->
         &json!({"golden_templates":initial.iter().map(hex::encode).collect::<Vec<_>>(),
         "charged_bytes":charged_bytes,"ledger_bytes":ledger_bytes}),
     );
-    let ubuntu = accept
-        .template(entries, &plan.ubuntu, Guest::Ubuntu)
-        .await?;
-    let windows = accept
-        .template(entries, &plan.windows, Guest::Windows)
-        .await?;
-    accept
-        .ledger
-        .read(|_| Ledger::distinct(&ubuntu.pair, &windows.pair))?;
-    let mut u = accept
-        .clone(&ubuntu, Guest::Ubuntu, UBUNTU_TTL, true)
-        .await?;
-    let w = accept
-        .clone(&windows, Guest::Windows, WINDOWS_TTL, false)
-        .await?;
-    check(u.deadline < w.deadline, "lease_order")?;
-    let windows_charge = accept.ledger.read(|ledger| {
-        Ledger::distinct(&u.pair, &w.pair)?;
-        ledger.charge(w.id)
-    })?;
+    Ok(())
+}
 
-    let u_marker = hex::encode(fresh()?);
-    let changed = hex::encode(fresh()?);
-    check(changed != u_marker, "unique_break_marker")?;
-    let path = format!("/var/tmp/arxcovo-m4-{u_marker}");
-    let u_first = accept.start(&u, Guest::Ubuntu).await?;
-    accept.script(&u, format!(
-        "set -euC\numask 077\nprintf '%s' '{u_marker}' > '{path}'\ncat /proc/sys/kernel/random/boot_id > '{path}.boot'\ntest \"$(cat '{path}')\" = '{u_marker}'"
-    ), 0).await?;
-    accept.stop(&u, u_first).await?;
-    let baseline = accept
-        .ledger
-        .read(|ledger| ledger.inspect(&u.pair, Some(&ubuntu.pair), false))?;
-
-    let w_marker = hex::encode(fresh()?);
-    let w_boot = accept.start(&w, Guest::Windows).await?;
-    accept.script(&w, format!(
-        "$ErrorActionPreference='Stop'\n$p=[IO.Path]::Combine($env:TEMP,'arxcovo-m4-{w_marker}')\nif ([IO.File]::Exists($p)) {{ exit 2 }}\n[IO.File]::WriteAllText($p,'{w_marker}')\nif ([IO.File]::ReadAllText($p) -cne '{w_marker}') {{ exit 3 }}\nexit 0"
-    ),0).await?;
-    accept.stop(&w, w_boot).await?;
-
+async fn capture_and_verify_m4_snapshot(
+    accept: &mut Acceptance<'_>,
+    ubuntu: &Golden,
+    u: &Vm,
+    baseline: &PairProof,
+) -> Result<(Id, Pair, i64, PairProof)> {
     let vm = hex::encode(u.id);
     let (captured, _, _) = accept
         .operation(Action::Snapshot, json!({"vm_id":vm}), VM_WORK)
@@ -849,16 +821,31 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &Plan, entries: &[Value]) ->
     )?;
     accept.evidence.record("snapshot_pair", &json!({"snapshot_id":hex::encode(point),
         "generation":hex::encode(Ledger::generation(&snapshot)),"charge":charge,"pair":saved.evidence()}));
+    Ok((point, snapshot, charge, saved))
+}
 
-    let broken_boot = accept.start(&u, Guest::Ubuntu).await?;
+async fn verify_m4_snapshot_break_and_restore(
+    accept: &mut Acceptance<'_>,
+    ubuntu: &Golden,
+    u: &mut Vm,
+    u_first: Id,
+    markers: (&str, &str, &str),
+    baseline: &PairProof,
+) -> Result<(Id, Pair, Pair)> {
+    let (u_marker, changed, path) = markers;
+    let vm = hex::encode(u.id);
+    let (point, snapshot, charge, saved) =
+        capture_and_verify_m4_snapshot(accept, ubuntu, u, baseline).await?;
+
+    let broken_boot = accept.start(u, Guest::Ubuntu).await?;
     check(broken_boot != u_first, "break_fresh_boot")?;
-    accept.script(&u,format!(
+    accept.script(u, format!(
         "set -eu\nold=$(cat '{path}.boot')\nnew=$(cat /proc/sys/kernel/random/boot_id)\ntest -n \"$old\" && test -n \"$new\" && test \"$old\" != \"$new\" || exit 2\ntest \"$(cat '{path}')\" = '{u_marker}' || exit 3\nprintf '%s' '{changed}' > '{path}'\ntest \"$(cat '{path}')\" = '{changed}'"
-    ),0).await?;
-    accept.script(&u,format!(
+    ), 0).await?;
+    accept.script(u, format!(
         "set -eu\nactual=$(cat '{path}')\ntest \"$actual\" = '{changed}' || exit 3\nif test \"$actual\" != '{u_marker}'; then exit 7; fi"
-    ),7).await?;
-    accept.stop(&u, broken_boot).await?;
+    ), 7).await?;
+    accept.stop(u, broken_boot).await?;
     let (restored, _, _) = accept
         .operation(
             Action::Restore,
@@ -872,7 +859,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &Plan, entries: &[Value]) ->
             && restored["cleanup"] == "cleanup_unconfirmed",
         "restore_commit",
     )?;
-    accept.stopped(&u).await?;
+    accept.stopped(u).await?;
     let (pair, current) = accept.ledger.read(|ledger| {
         let pair = ledger.vm_pair(u.id)?;
         Ledger::distinct(&u.pair, &pair)?;
@@ -916,54 +903,31 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &Plan, entries: &[Value]) ->
         "snapshot_id":hex::encode(point),"pair":current.evidence()}),
     );
 
-    let recovered_boot = accept.start(&u, Guest::Ubuntu).await?;
+    let recovered_boot = accept.start(u, Guest::Ubuntu).await?;
     check(
         recovered_boot != broken_boot && recovered_boot != u_first,
         "restore_fresh_boot",
     )?;
-    accept.script(&u,format!(
+    accept.script(u, format!(
         "set -eu\nold=$(cat '{path}.boot')\nnew=$(cat /proc/sys/kernel/random/boot_id)\ntest -n \"$old\" && test -n \"$new\" && test \"$old\" != \"$new\" || exit 2\ntest \"$(cat '{path}')\" = '{u_marker}'"
-    ),0).await?;
-    accept.stop(&u, recovered_boot).await?;
+    ), 0).await?;
+    accept.stop(u, recovered_boot).await?;
+    Ok((point, snapshot, old))
+}
 
-    accept.stopped(&w).await?;
-    let u_expiry = accept.expiry(&u, Some(&snapshot), Some(&w)).await?;
-    let snapshot_cleanup = accept.ledger.read(|ledger| {
-        ledger.reconciled(
-            u.id,
-            Ledger::generation(&snapshot),
-            "expiry_point",
-            None,
-            Some(u_expiry),
-        )
-    })?;
-    accept.evidence.record(
-        "snapshot_expired",
-        &json!({"snapshot_id":hex::encode(point),
-        "reconciliation_activity_id":snapshot_cleanup,"expiry_activity_id":u_expiry}),
-    );
-    accept.stopped(&w).await?;
-    accept.ledger.read(|ledger| {
-        check(
-            windows_charge == ledger.charge(w.id)? && windows_charge.active > 0,
-            "windows_separately_charged",
-        )?;
-        ledger.inspect(&w.pair, Some(&windows.pair), false)
-    })?;
-    accept
-        .evidence
-        .record("windows_still_charged", &windows_charge.evidence());
-    accept.expiry(&w, None, None).await?;
-
-    // Retry the entire pinned final scan across a short bounded quiet window
-    // only if an ordinary daemon transaction briefly opens a DELETE-mode
-    // rollback journal during the scan.
+async fn verify_m4_final_golden_scan(
+    accept: &mut Acceptance<'_>,
+    plan: &Plan,
+    ubuntu: &Golden,
+    windows: &Golden,
+    retired_pairs: [&Pair; 4],
+) -> Result<()> {
     let mut final_scan = None;
     for attempt in 0..5 {
         match accept.ledger.read(|ledger| {
             for (golden, recipe, guest) in [
-                (&ubuntu, &plan.ubuntu, Guest::Ubuntu),
-                (&windows, &plan.windows, Guest::Windows),
+                (ubuntu, &plan.ubuntu, Guest::Ubuntu),
+                (windows, &plan.windows, Guest::Windows),
             ] {
                 let (after, charge) = ledger.golden(
                     golden.template,
@@ -979,7 +943,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &Plan, entries: &[Value]) ->
                 )?;
             }
             check(ledger.goldens()?.len() == 2, "isolated_golden_inventory")?;
-            for retired_pair in [&u.pair, &w.pair, &old, &snapshot] {
+            for retired_pair in retired_pairs {
                 check(ledger.gone(retired_pair)?, "retired_generation_absent")?;
             }
             ledger.quiet()?;
@@ -1010,6 +974,99 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &Plan, entries: &[Value]) ->
         "golden_allocated_bytes":ubuntu.proof.allocated.iter().chain(windows.proof.allocated.iter()).sum::<u64>(),
         "golden_leases":final_inventory.leases,
         "non_golden_charged_bytes":0,"unattributed_media":0,"ledger_bytes":ledger_bytes}));
+    Ok(())
+}
+
+async fn journey(accept: &mut Acceptance<'_>, plan: &Plan, entries: &[Value]) -> Result<()> {
+    record_initial_m4_ledger(accept, plan, entries)?;
+    let ubuntu = accept
+        .template(entries, &plan.ubuntu, Guest::Ubuntu)
+        .await?;
+    let windows = accept
+        .template(entries, &plan.windows, Guest::Windows)
+        .await?;
+    accept
+        .ledger
+        .read(|_| Ledger::distinct(&ubuntu.pair, &windows.pair))?;
+    let mut u = accept
+        .clone(&ubuntu, Guest::Ubuntu, UBUNTU_TTL, true)
+        .await?;
+    let w = accept
+        .clone(&windows, Guest::Windows, WINDOWS_TTL, false)
+        .await?;
+    check(u.deadline < w.deadline, "lease_order")?;
+    let windows_charge = accept.ledger.read(|ledger| {
+        Ledger::distinct(&u.pair, &w.pair)?;
+        ledger.charge(w.id)
+    })?;
+
+    let u_marker = hex::encode(fresh()?);
+    let changed = hex::encode(fresh()?);
+    check(changed != u_marker, "unique_break_marker")?;
+    let path = format!("/var/tmp/arxcovo-m4-{u_marker}");
+    let u_first = accept.start(&u, Guest::Ubuntu).await?;
+    accept.script(&u, format!(
+        "set -euC\numask 077\nprintf '%s' '{u_marker}' > '{path}'\ncat /proc/sys/kernel/random/boot_id > '{path}.boot'\ntest \"$(cat '{path}')\" = '{u_marker}'"
+    ), 0).await?;
+    accept.stop(&u, u_first).await?;
+    let baseline = accept
+        .ledger
+        .read(|ledger| ledger.inspect(&u.pair, Some(&ubuntu.pair), false))?;
+
+    let w_marker = hex::encode(fresh()?);
+    let w_boot = accept.start(&w, Guest::Windows).await?;
+    accept.script(&w, format!(
+        "$ErrorActionPreference='Stop'\n$p=[IO.Path]::Combine($env:TEMP,'arxcovo-m4-{w_marker}')\nif ([IO.File]::Exists($p)) {{ exit 2 }}\n[IO.File]::WriteAllText($p,'{w_marker}')\nif ([IO.File]::ReadAllText($p) -cne '{w_marker}') {{ exit 3 }}\nexit 0"
+    ), 0).await?;
+    accept.stop(&w, w_boot).await?;
+
+    let (point, snapshot, old) = verify_m4_snapshot_break_and_restore(
+        accept,
+        &ubuntu,
+        &mut u,
+        u_first,
+        (&u_marker, &changed, &path),
+        &baseline,
+    )
+    .await?;
+
+    accept.stopped(&w).await?;
+    let u_expiry = accept.expiry(&u, Some(&snapshot), Some(&w)).await?;
+    let snapshot_cleanup = accept.ledger.read(|ledger| {
+        ledger.reconciled(
+            u.id,
+            Ledger::generation(&snapshot),
+            "expiry_point",
+            None,
+            Some(u_expiry),
+        )
+    })?;
+    accept.evidence.record(
+        "snapshot_expired",
+        &json!({"snapshot_id":hex::encode(point),
+        "reconciliation_activity_id":snapshot_cleanup,"expiry_activity_id":u_expiry}),
+    );
+    accept.stopped(&w).await?;
+    accept.ledger.read(|ledger| {
+        check(
+            windows_charge == ledger.charge(w.id)? && windows_charge.active > 0,
+            "windows_separately_charged",
+        )?;
+        ledger.inspect(&w.pair, Some(&windows.pair), false)
+    })?;
+    accept
+        .evidence
+        .record("windows_still_charged", &windows_charge.evidence());
+    accept.expiry(&w, None, None).await?;
+
+    verify_m4_final_golden_scan(
+        accept,
+        plan,
+        &ubuntu,
+        &windows,
+        [&u.pair, &w.pair, &old, &snapshot],
+    )
+    .await?;
     accept.correlate().await
 }
 

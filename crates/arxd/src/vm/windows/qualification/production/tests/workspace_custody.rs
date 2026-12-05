@@ -231,38 +231,150 @@ fn both_reserved_slots_must_match_the_workspace_generation() {
     );
 }
 
+struct BootPlanFixture {
+    qemu: Artifact,
+    data: Artifact,
+    firmware: Artifact,
+    header: Vec<u8>,
+    serial: SerialName,
+}
+
+impl BootPlanFixture {
+    fn recipe<'a>(
+        &'a self,
+        vars: &'a Artifact,
+        disk: &'a Artifact,
+        boot: BootPurpose<'a>,
+        ram_mib: u32,
+    ) -> BootRecipe<'a> {
+        BootRecipe {
+            image: &self.qemu,
+            data: &self.data,
+            firmware: &self.firmware,
+            vars,
+            disk,
+            disk_header: &self.header,
+            backing: None,
+            backing_header: None,
+            serial: &self.serial,
+            boot,
+            ram_mib,
+            vcpus: 2,
+        }
+    }
+}
+
+fn assert_installer_pair_ids(fixture: &BootPlanFixture, root: &LocalPath, slots: PairSlots) {
+    let install_disk = synthetic_artifact(
+        ArtifactRole::TestInstallDisk,
+        slot_path(root, slots.disk),
+        31,
+    );
+    let setup_vars = synthetic_artifact(
+        ArtifactRole::WindowsSetupVars,
+        slot_path(root, slots.vars),
+        32,
+    );
+    let win_iso = synthetic_artifact(
+        ArtifactRole::WindowsInstallIso,
+        root.join("win.iso").unwrap(),
+        33,
+    );
+    let win_answer = synthetic_artifact(
+        ArtifactRole::WindowsAnswerSeed,
+        root.join("answer.iso").unwrap(),
+        34,
+    );
+    let win_drivers = synthetic_artifact(
+        ArtifactRole::WindowsDriverMedium,
+        root.join("drivers.iso").unwrap(),
+        35,
+    );
+    let setup_recipe = fixture.recipe(
+        &setup_vars,
+        &install_disk,
+        BootPurpose::WindowsSetup {
+            iso: &win_iso,
+            answer: &win_answer,
+            drivers: &win_drivers,
+        },
+        2048,
+    );
+    let setup_plan = setup_recipe.plan().unwrap();
+    assert_eq!(
+        pair_ids(&setup_plan, root, slots),
+        Ok([identity(31), identity(32)])
+    );
+
+    let install_vars = synthetic_artifact(ArtifactRole::Vars, slot_path(root, slots.vars), 42);
+    let ub_iso = synthetic_artifact(
+        ArtifactRole::UbuntuInstallIso,
+        root.join("ubuntu.iso").unwrap(),
+        43,
+    );
+    let ub_cidata = synthetic_artifact(
+        ArtifactRole::UbuntuCidata,
+        root.join("cidata.iso").unwrap(),
+        44,
+    );
+    let ub_kernel = synthetic_artifact(
+        ArtifactRole::UbuntuKernel,
+        root.join("vmlinuz").unwrap(),
+        45,
+    );
+    let ub_initrd =
+        synthetic_artifact(ArtifactRole::UbuntuInitrd, root.join("initrd").unwrap(), 46);
+    let ubuntu_recipe = fixture.recipe(
+        &install_vars,
+        &install_disk,
+        BootPurpose::UbuntuInstall {
+            iso: &ub_iso,
+            cidata: &ub_cidata,
+            kernel: &ub_kernel,
+            initrd: &ub_initrd,
+        },
+        2048,
+    );
+    let ubuntu_plan = ubuntu_recipe.plan().unwrap();
+    assert_eq!(
+        pair_ids(&ubuntu_plan, root, slots),
+        Ok([identity(31), identity(42)])
+    );
+
+    let finalize_recipe = fixture.recipe(
+        &install_vars,
+        &install_disk,
+        BootPurpose::WindowsFinalize,
+        2048,
+    );
+    let finalize_plan = finalize_recipe.plan().unwrap();
+    assert_eq!(
+        pair_ids(&finalize_plan, root, slots),
+        Ok([identity(31), identity(42)])
+    );
+}
+
 #[test]
 fn pair_ids_maps_boot_and_installer_roles_and_rejects_mismatches() {
     let temp = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
     let root = local(temp.path().to_str().unwrap()).unwrap();
-    let header = unbacked_qcow2_header(1 << 30);
-    let serial = SerialName::generate().unwrap();
     let slots = pair([1; 16]);
-    let qemu = synthetic_artifact(ArtifactRole::Qemu, root.join("qemu.exe").unwrap(), 10);
-    let data = synthetic_artifact(ArtifactRole::Data, root.join("share").unwrap(), 11);
-    let firmware = synthetic_artifact(
-        ArtifactRole::FirmwareCode,
-        root.join("OVMF_CODE.fd").unwrap(),
-        12,
-    );
+    let fixture = BootPlanFixture {
+        qemu: synthetic_artifact(ArtifactRole::Qemu, root.join("qemu.exe").unwrap(), 10),
+        data: synthetic_artifact(ArtifactRole::Data, root.join("share").unwrap(), 11),
+        firmware: synthetic_artifact(
+            ArtifactRole::FirmwareCode,
+            root.join("OVMF_CODE.fd").unwrap(),
+            12,
+        ),
+        header: unbacked_qcow2_header(1 << 30),
+        serial: SerialName::generate().unwrap(),
+    };
 
     // 1. Installed Boot -> GuestDisk + Vars.
     let boot_disk = synthetic_artifact(ArtifactRole::GuestDisk, slot_path(&root, slots.disk), 21);
     let boot_vars = synthetic_artifact(ArtifactRole::Vars, slot_path(&root, slots.vars), 22);
-    let boot_recipe = BootRecipe {
-        image: &qemu,
-        data: &data,
-        firmware: &firmware,
-        vars: &boot_vars,
-        disk: &boot_disk,
-        disk_header: &header,
-        backing: None,
-        backing_header: None,
-        serial: &serial,
-        boot: BootPurpose::Installed,
-        ram_mib: 1024,
-        vcpus: 2,
-    };
+    let boot_recipe = fixture.recipe(&boot_vars, &boot_disk, BootPurpose::Installed, 1024);
     let boot_plan = boot_recipe.plan().unwrap();
     assert_eq!(
         pair_ids(&boot_plan, &root, slots),
@@ -282,7 +394,6 @@ fn pair_ids_maps_boot_and_installer_roles_and_rejects_mismatches() {
         pair_ids(&boot_plan, &root, wrong_vars),
         Err(NativeRefusal::PathCustodyUnverified)
     );
-    // Wrong workspace root is refused.
     let other_root = root.join("other").unwrap();
     assert_eq!(
         pair_ids(&boot_plan, &other_root, slots),
@@ -292,139 +403,15 @@ fn pair_ids_maps_boot_and_installer_roles_and_rejects_mismatches() {
     // Missing artifact identity is refused.
     let unpinned_disk =
         Artifact::new(ArtifactRole::GuestDisk, slot_path(&root, slots.disk)).unwrap();
-    let unpinned_recipe = BootRecipe {
-        image: &qemu,
-        data: &data,
-        firmware: &firmware,
-        vars: &boot_vars,
-        disk: &unpinned_disk,
-        disk_header: &header,
-        backing: None,
-        backing_header: None,
-        serial: &serial,
-        boot: BootPurpose::Installed,
-        ram_mib: 1024,
-        vcpus: 2,
-    };
+    let unpinned_recipe = fixture.recipe(&boot_vars, &unpinned_disk, BootPurpose::Installed, 1024);
     let unpinned_plan = unpinned_recipe.plan().unwrap();
     assert_eq!(
         pair_ids(&unpinned_plan, &root, slots),
         Err(NativeRefusal::PathCustodyUnverified)
     );
 
-    // 2. WindowsSetup -> TestInstallDisk + WindowsSetupVars.
-    let install_disk = synthetic_artifact(
-        ArtifactRole::TestInstallDisk,
-        slot_path(&root, slots.disk),
-        31,
-    );
-    let setup_vars = synthetic_artifact(
-        ArtifactRole::WindowsSetupVars,
-        slot_path(&root, slots.vars),
-        32,
-    );
-    let win_iso = synthetic_artifact(
-        ArtifactRole::WindowsInstallIso,
-        root.join("win.iso").unwrap(),
-        33,
-    );
-    let win_answer = synthetic_artifact(
-        ArtifactRole::WindowsAnswerSeed,
-        root.join("answer.iso").unwrap(),
-        34,
-    );
-    let win_drivers = synthetic_artifact(
-        ArtifactRole::WindowsDriverMedium,
-        root.join("drivers.iso").unwrap(),
-        35,
-    );
-    let setup_recipe = BootRecipe {
-        image: &qemu,
-        data: &data,
-        firmware: &firmware,
-        vars: &setup_vars,
-        disk: &install_disk,
-        disk_header: &header,
-        backing: None,
-        backing_header: None,
-        serial: &serial,
-        boot: BootPurpose::WindowsSetup {
-            iso: &win_iso,
-            answer: &win_answer,
-            drivers: &win_drivers,
-        },
-        ram_mib: 2048,
-        vcpus: 2,
-    };
-    let setup_plan = setup_recipe.plan().unwrap();
-    assert_eq!(
-        pair_ids(&setup_plan, &root, slots),
-        Ok([identity(31), identity(32)])
-    );
-
-    // 3. UbuntuInstall and WindowsFinalize -> TestInstallDisk + Vars.
-    let install_vars = synthetic_artifact(ArtifactRole::Vars, slot_path(&root, slots.vars), 42);
-    let ub_iso = synthetic_artifact(
-        ArtifactRole::UbuntuInstallIso,
-        root.join("ubuntu.iso").unwrap(),
-        43,
-    );
-    let ub_cidata = synthetic_artifact(
-        ArtifactRole::UbuntuCidata,
-        root.join("cidata.iso").unwrap(),
-        44,
-    );
-    let ub_kernel = synthetic_artifact(
-        ArtifactRole::UbuntuKernel,
-        root.join("vmlinuz").unwrap(),
-        45,
-    );
-    let ub_initrd =
-        synthetic_artifact(ArtifactRole::UbuntuInitrd, root.join("initrd").unwrap(), 46);
-    let ubuntu_recipe = BootRecipe {
-        image: &qemu,
-        data: &data,
-        firmware: &firmware,
-        vars: &install_vars,
-        disk: &install_disk,
-        disk_header: &header,
-        backing: None,
-        backing_header: None,
-        serial: &serial,
-        boot: BootPurpose::UbuntuInstall {
-            iso: &ub_iso,
-            cidata: &ub_cidata,
-            kernel: &ub_kernel,
-            initrd: &ub_initrd,
-        },
-        ram_mib: 2048,
-        vcpus: 2,
-    };
-    let ubuntu_plan = ubuntu_recipe.plan().unwrap();
-    assert_eq!(
-        pair_ids(&ubuntu_plan, &root, slots),
-        Ok([identity(31), identity(42)])
-    );
-
-    let finalize_recipe = BootRecipe {
-        image: &qemu,
-        data: &data,
-        firmware: &firmware,
-        vars: &install_vars,
-        disk: &install_disk,
-        disk_header: &header,
-        backing: None,
-        backing_header: None,
-        serial: &serial,
-        boot: BootPurpose::WindowsFinalize,
-        ram_mib: 2048,
-        vcpus: 2,
-    };
-    let finalize_plan = finalize_recipe.plan().unwrap();
-    assert_eq!(
-        pair_ids(&finalize_plan, &root, slots),
-        Ok([identity(31), identity(42)])
-    );
+    // 2-3. WindowsSetup, UbuntuInstall and WindowsFinalize role mappings.
+    assert_installer_pair_ids(&fixture, &root, slots);
 
     // Non-boot plans (e.g. Inspect) are refused by pair_ids.
     let qimg = synthetic_artifact(
@@ -433,7 +420,7 @@ fn pair_ids_maps_boot_and_installer_roles_and_rejects_mismatches() {
         50,
     );
     let golden = synthetic_artifact(ArtifactRole::Golden, root.join("golden.qcow2").unwrap(), 51);
-    let inspect_plan = golden_info(&qimg, &golden, &header).unwrap();
+    let inspect_plan = golden_info(&qimg, &golden, &fixture.header).unwrap();
     assert_eq!(
         pair_ids(&inspect_plan, &root, slots),
         Err(NativeRefusal::PathCustodyUnverified)
@@ -445,7 +432,6 @@ fn hold_plan_inputs_pins_files_and_enforces_read_only_content_digests() {
     let temp = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
     let root = local(temp.path().to_str().unwrap()).unwrap();
     let header = unbacked_qcow2_header(1 << 30);
-    let serial = SerialName::generate().unwrap();
 
     let qemu_path = root.join("qemu.exe").unwrap();
     let data_path = root.join("share").unwrap();
@@ -459,30 +445,20 @@ fn hold_plan_inputs_pins_files_and_enforces_read_only_content_digests() {
     std::fs::write(vars_path.as_str(), b"vars").unwrap();
     std::fs::write(disk_path.as_str(), &header).unwrap();
 
-    let qemu = Artifact::new(ArtifactRole::Qemu, qemu_path).unwrap();
-    let data = Artifact::new(ArtifactRole::Data, data_path).unwrap();
     let fw_pin = pin_for(fw_bytes);
-    let firmware = Artifact::new(ArtifactRole::FirmwareCode, fw_path.clone())
-        .unwrap()
-        .with_pin(fw_pin);
+    let fixture = BootPlanFixture {
+        qemu: Artifact::new(ArtifactRole::Qemu, qemu_path).unwrap(),
+        data: Artifact::new(ArtifactRole::Data, data_path).unwrap(),
+        firmware: Artifact::new(ArtifactRole::FirmwareCode, fw_path.clone())
+            .unwrap()
+            .with_pin(fw_pin),
+        header,
+        serial: SerialName::generate().unwrap(),
+    };
     let vars = Artifact::new(ArtifactRole::Vars, vars_path).unwrap();
     let disk = Artifact::new(ArtifactRole::GuestDisk, disk_path).unwrap();
-
-    let plan_recipe = BootRecipe {
-        image: &qemu,
-        data: &data,
-        firmware: &firmware,
-        vars: &vars,
-        disk: &disk,
-        disk_header: &header,
-        backing: None,
-        backing_header: None,
-        serial: &serial,
-        boot: BootPurpose::Installed,
-        ram_mib: 1024,
-        vcpus: 2,
-    };
-    let plan = plan_recipe.plan().unwrap();
+    let recipe = fixture.recipe(&vars, &disk, BootPurpose::Installed, 1024);
+    let plan = recipe.plan().unwrap();
 
     let pins = hold_plan_inputs(&plan, Instant::now() + Duration::from_secs(5), &|| false).unwrap();
     assert_eq!(pins.len(), 5);
@@ -492,90 +468,38 @@ fn hold_plan_inputs_pins_files_and_enforces_read_only_content_digests() {
     assert!(pins[3].mutable); // Vars writable
     assert!(pins[4].mutable); // GuestDisk writable
 
+    let assert_refused = |bad_recipe: &BootRecipe<'_>| {
+        let bad_plan = bad_recipe.plan().unwrap();
+        assert_eq!(
+            hold_plan_inputs(&bad_plan, Instant::now() + Duration::from_secs(5), &|| {
+                false
+            })
+            .err(),
+            Some(NativeRefusal::PathCustodyUnverified)
+        );
+    };
+
     // Missing content pin on read-only FirmwareCode is refused.
     let unpinned_fw = Artifact::new(ArtifactRole::FirmwareCode, fw_path.clone()).unwrap();
-    let unpinned_recipe = BootRecipe {
-        image: &qemu,
-        data: &data,
-        firmware: &unpinned_fw,
-        vars: &vars,
-        disk: &disk,
-        disk_header: &header,
-        backing: None,
-        backing_header: None,
-        serial: &serial,
-        boot: BootPurpose::Installed,
-        ram_mib: 1024,
-        vcpus: 2,
-    };
-    let unpinned_plan = unpinned_recipe.plan().unwrap();
-    assert_eq!(
-        hold_plan_inputs(
-            &unpinned_plan,
-            Instant::now() + Duration::from_secs(5),
-            &|| false
-        )
-        .err(),
-        Some(NativeRefusal::PathCustodyUnverified)
-    );
+    let mut unpinned = fixture.recipe(&vars, &disk, BootPurpose::Installed, 1024);
+    unpinned.firmware = &unpinned_fw;
+    assert_refused(&unpinned);
 
     // Mismatched content digest on read-only FirmwareCode is refused.
     let bad_fw = Artifact::new(ArtifactRole::FirmwareCode, fw_path)
         .unwrap()
         .with_pin(pin_for(b"wrong-ovmf-code!!!!"));
-    let bad_fw_recipe = BootRecipe {
-        image: &qemu,
-        data: &data,
-        firmware: &bad_fw,
-        vars: &vars,
-        disk: &disk,
-        disk_header: &header,
-        backing: None,
-        backing_header: None,
-        serial: &serial,
-        boot: BootPurpose::Installed,
-        ram_mib: 1024,
-        vcpus: 2,
-    };
-    let bad_fw_plan = bad_fw_recipe.plan().unwrap();
-    assert_eq!(
-        hold_plan_inputs(
-            &bad_fw_plan,
-            Instant::now() + Duration::from_secs(5),
-            &|| false
-        )
-        .err(),
-        Some(NativeRefusal::PathCustodyUnverified)
-    );
+    let mut bad_fw_recipe = fixture.recipe(&vars, &disk, BootPurpose::Installed, 1024);
+    bad_fw_recipe.firmware = &bad_fw;
+    assert_refused(&bad_fw_recipe);
 
     // Data role pointing to a regular file instead of a directory is refused.
     let file_as_data_path = root.join("not-a-dir").unwrap();
     std::fs::write(file_as_data_path.as_str(), b"x").unwrap();
     let file_as_data = Artifact::new(ArtifactRole::Data, file_as_data_path).unwrap();
-    let bad_data_recipe = BootRecipe {
-        image: &qemu,
-        data: &file_as_data,
-        firmware: &firmware,
-        vars: &vars,
-        disk: &disk,
-        disk_header: &header,
-        backing: None,
-        backing_header: None,
-        serial: &serial,
-        boot: BootPurpose::Installed,
-        ram_mib: 1024,
-        vcpus: 2,
-    };
-    let bad_data_plan = bad_data_recipe.plan().unwrap();
-    assert_eq!(
-        hold_plan_inputs(
-            &bad_data_plan,
-            Instant::now() + Duration::from_secs(5),
-            &|| false
-        )
-        .err(),
-        Some(NativeRefusal::PathCustodyUnverified)
-    );
+    let mut bad_data_recipe = fixture.recipe(&vars, &disk, BootPurpose::Installed, 1024);
+    bad_data_recipe.data = &file_as_data;
+    assert_refused(&bad_data_recipe);
 }
 
 #[tokio::test]

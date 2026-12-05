@@ -134,7 +134,7 @@ impl Assets {
             if kind.is_dir() {
                 self.walk(&entry.path(), &handle, &key, depth + 1, budget)?;
             } else {
-                self.insert(key, path, pin, &entry.path(), handle, budget)?;
+                self.insert(key, path, pin, &entry.path(), &handle, budget)?;
             }
         }
         same_path(path, pin, true)
@@ -146,7 +146,7 @@ impl Assets {
         directory: &Path,
         parent: &File,
         path: &Path,
-        handle: File,
+        handle: &File,
         budget: &mut Budget,
     ) -> Result<()> {
         ensure!(self.0.len() < FILE_COUNT, "dashboard asset count exceeded");
@@ -156,13 +156,13 @@ impl Assets {
         let max = FILE_LIMIT.min(TOTAL_LIMIT - budget.bytes);
         ensure!(size <= max, "dashboard asset size exceeded");
         let mut content = Vec::new();
-        (&handle).take(size + 1).read_to_end(&mut content)?;
+        handle.take(size + 1).read_to_end(&mut content)?;
         ensure!(
             content.len() as u64 == size
                 && handle.metadata()?.modified()? == metadata.modified()?,
             "dashboard asset changed"
         );
-        same_path(path, &handle, false)?;
+        same_path(path, handle, false)?;
         same_path(directory, parent, true)?;
         budget.bytes += size;
         self.0.insert(

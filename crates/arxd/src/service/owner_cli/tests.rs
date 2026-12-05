@@ -888,6 +888,89 @@ impl crate::service::owner_windows::ConfigureSession for WindowsConfigureSession
 }
 
 #[cfg(windows)]
+fn assert_windows_configure_case(
+    l: &Layout,
+    ctx: &OwnerContext,
+    args: &mut ConfigureArgs,
+    new: &ServiceConfig,
+    prev: &[u8],
+    (stale, missing, changed, recorded): (bool, bool, bool, bool),
+) {
+    let res = WindowsConfigureRes {
+        stale,
+        missing,
+        calls: RefCell::new(vec![]),
+    };
+    let previous = if changed {
+        args.build = "changed-builder".into();
+        ServiceConfig::from_request(
+            &args.request(),
+            l,
+            &WindowsConfigureRes {
+                stale: false,
+                missing: false,
+                calls: RefCell::new(vec![]),
+            },
+        )
+        .unwrap()
+        .serialized(false)
+        .unwrap()
+    } else {
+        prev.to_vec()
+    };
+    let mut session = WindowsConfigureSession {
+        prev: previous,
+        calls: vec![],
+        recorded,
+    };
+    let result = windows_configure(&mut session, l, ctx, new, &res);
+    if stale || missing || changed {
+        let CliError::Service(e) = result.err().unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            e,
+            if stale {
+                Error::Workspace
+            } else {
+                Error::Identity
+            }
+        );
+        assert_eq!(
+            error(CliError::Service(e)),
+            (
+                if stale {
+                    "service-workspace"
+                } else {
+                    "service-identity"
+                },
+                3
+            )
+        );
+        assert_eq!(
+            session.calls,
+            if changed {
+                vec!["read", "observe"]
+            } else {
+                vec!["read"]
+            }
+        );
+    } else {
+        assert!(result.is_ok());
+        assert_eq!(session.calls, ["read", "observe", "configure"]);
+    }
+    if missing {
+        assert_eq!(
+            *res.calls.borrow(),
+            ["account:S-1-5-21-1-2-3-1001", "account:old-builder"]
+        );
+        assert!(!res.calls.borrow().iter().any(|p| p == "workspace:C:/old"));
+    } else {
+        assert!(res.calls.borrow().iter().any(|p| p == "workspace:C:/old"));
+    }
+}
+
+#[cfg(windows)]
 #[test]
 fn windows_configure_fully_parses_previous_before_batch() {
     let l = Layout::for_test(Platform::Windows);
@@ -909,85 +992,14 @@ fn windows_configure_fully_parses_previous_before_batch() {
         .unwrap()
         .serialized(false)
         .unwrap();
-    for (stale, missing, changed, recorded) in [
+    for case in [
         (true, false, false, false),
         (false, true, false, false),
         (false, false, true, false),
         (false, false, false, false),
         (false, false, false, true),
     ] {
-        let res = WindowsConfigureRes {
-            stale,
-            missing,
-            calls: RefCell::new(vec![]),
-        };
-        let previous = if changed {
-            args.build = "changed-builder".into();
-            ServiceConfig::from_request(
-                &args.request(),
-                &l,
-                &WindowsConfigureRes {
-                    stale: false,
-                    missing: false,
-                    calls: RefCell::new(vec![]),
-                },
-            )
-            .unwrap()
-            .serialized(false)
-            .unwrap()
-        } else {
-            prev.clone()
-        };
-        let mut session = WindowsConfigureSession {
-            prev: previous,
-            calls: vec![],
-            recorded,
-        };
-        let result = windows_configure(&mut session, &l, &ctx, &new, &res);
-        if stale || missing || changed {
-            let CliError::Service(e) = result.err().unwrap() else {
-                panic!()
-            };
-            assert_eq!(
-                e,
-                if stale {
-                    Error::Workspace
-                } else {
-                    Error::Identity
-                }
-            );
-            assert_eq!(
-                error(CliError::Service(e)),
-                (
-                    if stale {
-                        "service-workspace"
-                    } else {
-                        "service-identity"
-                    },
-                    3
-                )
-            );
-            assert_eq!(
-                session.calls,
-                if changed {
-                    vec!["read", "observe"]
-                } else {
-                    vec!["read"]
-                }
-            );
-        } else {
-            assert!(result.is_ok());
-            assert_eq!(session.calls, ["read", "observe", "configure"]);
-        }
-        if missing {
-            assert_eq!(
-                *res.calls.borrow(),
-                ["account:S-1-5-21-1-2-3-1001", "account:old-builder"]
-            );
-            assert!(!res.calls.borrow().iter().any(|p| p == "workspace:C:/old"));
-        } else {
-            assert!(res.calls.borrow().iter().any(|p| p == "workspace:C:/old"));
-        }
+        assert_windows_configure_case(&l, &ctx, &mut args, &new, &prev, case);
     }
     let mut session = WindowsConfigureSession {
         prev: b"invalid".to_vec(),

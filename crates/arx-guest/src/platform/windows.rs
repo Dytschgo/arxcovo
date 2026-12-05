@@ -317,13 +317,17 @@ fn privilege_entries(buffer: &[usize]) -> io::Result<&[LUID_AND_ATTRIBUTES]> {
     // SAFETY: TokenPrivileges starts with a count and a flexible array. Check its extent.
     let count = unsafe { *buffer.as_ptr().cast::<u32>() } as usize;
     let offset = offset_of!(TOKEN_PRIVILEGES, Privileges);
+    const {
+        assert!(offset_of!(TOKEN_PRIVILEGES, Privileges).is_multiple_of(size_of::<u32>()));
+        assert!(align_of::<LUID_AND_ATTRIBUTES>() <= align_of::<u32>());
+    }
     must(offset + count * size_of::<LUID_AND_ATTRIBUTES>() <= size_of_val(buffer))?;
     Ok(unsafe {
         std::slice::from_raw_parts(
             buffer
                 .as_ptr()
-                .cast::<u8>()
-                .add(offset)
+                .cast::<u32>()
+                .add(offset / size_of::<u32>())
                 .cast::<LUID_AND_ATTRIBUTES>(),
             count,
         )

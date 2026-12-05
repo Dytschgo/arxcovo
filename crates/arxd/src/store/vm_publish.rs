@@ -341,7 +341,7 @@ pub(crate) fn current(db: &Connection) -> Result<Option<Intent>> {
                         service,
                         project_slot,
                         service_index,
-                        route_slot,
+                        slot: route_slot,
                     };
                     slot.validate().map_err(|_| rusqlite::Error::InvalidQuery)?;
                     Some(slot)
@@ -409,7 +409,7 @@ pub(crate) fn reserve(db: &Connection, intent: &Intent) -> Result<()> {
                 Some(route.service.as_str()),
                 Some(route.project_slot),
                 Some(route.service_index),
-                Some(route.route_slot),
+                Some(route.slot),
             ),
             None => (None, None, None, None, None),
         };
@@ -436,6 +436,7 @@ pub(crate) fn reserve(db: &Connection, intent: &Intent) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Update<'a> {
     HostPostPossible {
         position: u8,

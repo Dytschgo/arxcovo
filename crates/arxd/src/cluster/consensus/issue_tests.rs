@@ -193,6 +193,74 @@ async fn i3_single_consumption_race() {
     .await
     .unwrap();
 }
+async fn wait_for_other_leader(c: &Cluster, old_leader: usize) -> usize {
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let leader = (0..3).find(|i| {
+                *i != old_leader
+                    && c.node(*i)
+                        .raft
+                        .as_ref()
+                        .unwrap()
+                        .metrics()
+                        .borrow_watched()
+                        .state
+                        == openraft::ServerState::Leader
+            });
+            if let Some(i) = leader {
+                return i;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn assert_i4_new_leader_replays_and_enrolls(
+    c: &Cluster,
+    new_leader: usize,
+    ca: &ClusterCa,
+    clock: &Clock,
+    code: &crate::cluster::enrollment::JoinCode,
+    der: &[u8],
+) {
+    let digest = ProvenCsr::parse(der).unwrap().digest();
+    let replay = c
+        .node(new_leader)
+        .propose_response(Command::redeem(
+            code.cluster(),
+            [2; 16],
+            code.code_id(),
+            &code.proof(),
+            digest,
+            code.anchor(),
+            NOW,
+        ))
+        .await
+        .unwrap();
+    let Some(Outcome::Enrolled(grant)) = replay.data.0 else {
+        panic!("new leader must commit the identical enrollment replay");
+    };
+    assert!(grant.replay());
+    assert_eq!(grant.node().get(), 4);
+    assert_eq!(grant.key(), digest);
+    let leaf = c
+        .node(new_leader)
+        .enroll(ca, clock, input(code, 2), der)
+        .await
+        .unwrap();
+    assert_eq!(leaf.node, grant.node());
+    let (rest, cert) = X509Certificate::from_der(&leaf.der).unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(KeyDigest::of_spki(cert.public_key().raw).unwrap(), digest);
+    let (_, request) = X509CertificationRequest::from_der(der).unwrap();
+    assert_eq!(
+        cert.public_key().raw,
+        request.certification_request_info.subject_pki.raw
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     target_os = "windows",
@@ -226,27 +294,7 @@ async fn i4_leadership_loss() {
             .borrow_watched()
             .current_term;
         c.router.isolated.lock().unwrap().insert(l as u64 + 1);
-        let new = timeout(Duration::from_secs(4), async {
-            loop {
-                let leader = (0..3).find(|i| {
-                    *i != l
-                        && c.node(*i)
-                            .raft
-                            .as_ref()
-                            .unwrap()
-                            .metrics()
-                            .borrow_watched()
-                            .state
-                            == openraft::ServerState::Leader
-                });
-                if let Some(i) = leader {
-                    return i;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        let new = wait_for_other_leader(&c, l).await;
         release.send(()).unwrap();
         assert!(matches!(
             task.await.unwrap(),
@@ -261,40 +309,7 @@ async fn i4_leadership_loss() {
         })
         .await
         .unwrap();
-        let digest = ProvenCsr::parse(&der).unwrap().digest();
-        let replay = c
-            .node(new)
-            .propose_response(Command::redeem(
-                code.cluster(),
-                [2; 16],
-                code.code_id(),
-                &code.proof(),
-                digest,
-                code.anchor(),
-                NOW,
-            ))
-            .await
-            .unwrap();
-        let Some(Outcome::Enrolled(grant)) = replay.data.0 else {
-            panic!("new leader must commit the identical enrollment replay");
-        };
-        assert!(grant.replay());
-        assert_eq!(grant.node().get(), 4);
-        assert_eq!(grant.key(), digest);
-        let leaf = c
-            .node(new)
-            .enroll(&ca, &*clock, input(&code, 2), &der)
-            .await
-            .unwrap();
-        assert_eq!(leaf.node, grant.node());
-        let (rest, cert) = X509Certificate::from_der(&leaf.der).unwrap();
-        assert!(rest.is_empty());
-        assert_eq!(KeyDigest::of_spki(cert.public_key().raw).unwrap(), digest);
-        let (_, request) = X509CertificationRequest::from_der(&der).unwrap();
-        assert_eq!(
-            cert.public_key().raw,
-            request.certification_request_info.subject_pki.raw
-        );
+        assert_i4_new_leader_replays_and_enrolls(&c, new, &ca, &clock, &code, &der).await;
         c.router.isolated.lock().unwrap().clear();
         c.node(l)
             .raft
@@ -353,6 +368,178 @@ async fn i5_remove_between_guards() {
     .await
     .unwrap();
 }
+async fn run_i6_paused_clock_case(c: &Cluster, l: usize, case: u8) {
+    let code = code(40 + case);
+    let base = NOW + u64::from(case) * 2_000_000;
+    c.write(mint(&code, 40 + case, base)).await;
+    let ca = Arc::new(ClusterCa::ephemeral([1; 16], base));
+    let clock = Arc::new(Clock(AtomicU64::new(base)));
+    let der = csr();
+    if case == 3 {
+        c.write(Command::Remove {
+            cluster: [1; 16],
+            node: NodeId::new(99).unwrap(),
+            proposed_at_ms: base + 40_000,
+        })
+        .await;
+        clock.set(base + 40_000);
+    }
+    let point = if case == 1 || case == 2 || case == 5 {
+        PausePoint::AfterSign
+    } else {
+        PausePoint::AfterCommit
+    };
+    let (wait, release) = arm(c.node(l), point);
+    let n = c.node(l).clone();
+    let ca2 = ca.clone();
+    let clock2 = clock.clone();
+    let req = input(&code, 50 + case);
+    let task = tokio::spawn(async move { n.enroll(&ca2, &*clock2, req, &der).await });
+    entered(wait).await;
+    let expected = match case {
+        2 => {
+            clock.set(base - 1);
+            IssueError::ClockRollback
+        }
+        3 => {
+            clock.set(base);
+            IssueError::Signer(IssueRefusal::SignerClockBehind)
+        }
+        _ => IssueError::Signer(IssueRefusal::GrantExpired),
+    };
+    if case == 4 || case == 5 {
+        let (apply_entered, apply_wait) = oneshot::channel();
+        let (apply_release, apply_resume) = std::sync::mpsc::channel();
+        *adapter::APPLY_PAUSE.lock().unwrap() = Some(adapter::ApplyPause {
+            store: Arc::as_ptr(&c.node(l).sm.as_ref().unwrap().0) as usize,
+            entered: apply_entered,
+            release: apply_resume,
+        });
+        let n = c.node(l).clone();
+        let write = tokio::spawn(async move {
+            n.propose(Command::Remove {
+                cluster: [1; 16],
+                node: NodeId::new(99).unwrap(),
+                proposed_at_ms: base,
+            })
+            .await
+        });
+        entered(apply_wait).await;
+        release.send(()).unwrap();
+        timeout(Duration::from_secs(1), async {
+            while c.node(l).read_permits.available_permits() != READ_PERMITS - 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        clock.set(base + crate::cluster::enrollment::CODE_TTL_MS);
+        apply_release.send(()).unwrap();
+        write.await.unwrap().unwrap();
+    } else {
+        if case < 2 {
+            clock.set(base + crate::cluster::enrollment::CODE_TTL_MS);
+        }
+        release.send(()).unwrap();
+    }
+    assert!(matches!(task.await.unwrap(),Err(e) if e==expected));
+    assert_eq!(
+        ca.signs.load(Ordering::SeqCst),
+        usize::from(case == 1 || case == 2 || case == 5)
+    );
+}
+
+async fn run_i6_failing_clock_case(
+    c: &Cluster,
+    l: usize,
+    case: usize,
+    fail_at: u64,
+    error: ClockError,
+) {
+    let case_u8 = u8::try_from(case).unwrap();
+    let base = NOW + 12_000_000 + u64::from(case_u8) * 2_000_000;
+    let code = code(180 + case_u8);
+    c.write(mint(&code, 180 + case_u8, base)).await;
+    let ca = ClusterCa::ephemeral([1; 16], base);
+    let clock = FailingClock {
+        calls: AtomicU64::new(0),
+        fail_at,
+        error,
+        now: base,
+    };
+    let der = csr();
+    let n = c.node(l);
+    let before = n
+        .raft
+        .as_ref()
+        .unwrap()
+        .metrics()
+        .borrow_watched()
+        .last_log_index;
+    let result = n.enroll(&ca, &clock, input(&code, 2), &der).await;
+    let expected = if error == ClockError::Rollback {
+        IssueError::ClockRollback
+    } else {
+        IssueError::Unavailable
+    };
+    assert_eq!(
+        result.err(),
+        Some(expected),
+        "no credential may be released"
+    );
+    assert_eq!(
+        expected.joiner_reply(),
+        if error == ClockError::Rollback {
+            JoinerReply::Rejected
+        } else {
+            JoinerReply::RetryLater
+        }
+    );
+    assert_eq!(clock.calls.load(Ordering::SeqCst), fail_at);
+    assert_eq!(ca.signs.load(Ordering::SeqCst), usize::from(fail_at == 3));
+    assert_eq!(n.issue_permits.available_permits(), MAX_ISSUING);
+    if fail_at == 1 {
+        assert_eq!(
+            before,
+            n.raft
+                .as_ref()
+                .unwrap()
+                .metrics()
+                .borrow_watched()
+                .last_log_index,
+            "clock refusal must precede proposal"
+        );
+    }
+    let response = n
+        .propose_response(Command::redeem(
+            code.cluster(),
+            [2; 16],
+            code.code_id(),
+            &code.proof(),
+            ProvenCsr::parse(&der).unwrap().digest(),
+            code.anchor(),
+            base,
+        ))
+        .await
+        .unwrap();
+    let Some(Outcome::Enrolled(grant)) = response.data.0 else {
+        panic!("clock refusal must leave a redeemable code or consumed replay");
+    };
+    assert_eq!(grant.replay(), fail_at > 1);
+    let removed = n
+        .propose_response(Command::Remove {
+            cluster: code.cluster(),
+            node: grant.node(),
+            proposed_at_ms: base,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        removed.data.0,
+        Some(Outcome::Removed { replay: false })
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     target_os = "windows",
@@ -364,84 +551,7 @@ async fn i6_actual_post_wait_clock() {
         let mut c = Cluster::new(Params::default()).await;
         let l = c.leader().await;
         for case in 0..6u8 {
-            let code = code(40 + case);
-            let base = NOW + u64::from(case) * 2_000_000;
-            c.write(mint(&code, 40 + case, base)).await;
-            let ca = Arc::new(ClusterCa::ephemeral([1; 16], base));
-            let clock = Arc::new(Clock(AtomicU64::new(base)));
-            let der = csr();
-            if case == 3 {
-                c.write(Command::Remove {
-                    cluster: [1; 16],
-                    node: NodeId::new(99).unwrap(),
-                    proposed_at_ms: base + 40_000,
-                })
-                .await;
-                clock.set(base + 40_000);
-            }
-            let point = if case == 1 || case == 2 || case == 5 {
-                PausePoint::AfterSign
-            } else {
-                PausePoint::AfterCommit
-            };
-            let (wait, release) = arm(c.node(l), point);
-            let n = c.node(l).clone();
-            let ca2 = ca.clone();
-            let clock2 = clock.clone();
-            let req = input(&code, 50 + case);
-            let task = tokio::spawn(async move { n.enroll(&ca2, &*clock2, req, &der).await });
-            entered(wait).await;
-            let expected = match case {
-                2 => {
-                    clock.set(base - 1);
-                    IssueError::ClockRollback
-                }
-                3 => {
-                    clock.set(base);
-                    IssueError::Signer(IssueRefusal::SignerClockBehind)
-                }
-                _ => IssueError::Signer(IssueRefusal::GrantExpired),
-            };
-            if case == 4 || case == 5 {
-                let (apply_entered, apply_wait) = oneshot::channel();
-                let (apply_release, apply_resume) = std::sync::mpsc::channel();
-                *adapter::APPLY_PAUSE.lock().unwrap() = Some(adapter::ApplyPause {
-                    store: Arc::as_ptr(&c.node(l).sm.as_ref().unwrap().0) as usize,
-                    entered: apply_entered,
-                    release: apply_resume,
-                });
-                let n = c.node(l).clone();
-                let write = tokio::spawn(async move {
-                    n.propose(Command::Remove {
-                        cluster: [1; 16],
-                        node: NodeId::new(99).unwrap(),
-                        proposed_at_ms: base,
-                    })
-                    .await
-                });
-                entered(apply_wait).await;
-                release.send(()).unwrap();
-                timeout(Duration::from_secs(1), async {
-                    while c.node(l).read_permits.available_permits() != READ_PERMITS - 1 {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .unwrap();
-                clock.set(base + crate::cluster::enrollment::CODE_TTL_MS);
-                apply_release.send(()).unwrap();
-                write.await.unwrap().unwrap();
-            } else {
-                if case < 2 {
-                    clock.set(base + crate::cluster::enrollment::CODE_TTL_MS);
-                }
-                release.send(()).unwrap();
-            }
-            assert!(matches!(task.await.unwrap(),Err(e) if e==expected));
-            assert_eq!(
-                ca.signs.load(Ordering::SeqCst),
-                usize::from(case == 1 || case == 2 || case == 5)
-            );
+            run_i6_paused_clock_case(&c, l, case).await;
         }
         // Checked failures at proposal, pre-sign, and pre-release boundaries.
         // Keep this matrix in the existing engine fixture/quarantine and budget.
@@ -459,96 +569,58 @@ async fn i6_actual_post_wait_clock() {
             })
             .enumerate()
         {
-            let case_u8 = u8::try_from(case).unwrap();
-            let base = NOW + 12_000_000 + u64::from(case_u8) * 2_000_000;
-            let code = code(180 + case_u8);
-            c.write(mint(&code, 180 + case_u8, base)).await;
-            let ca = ClusterCa::ephemeral([1; 16], base);
-            let clock = FailingClock {
-                calls: AtomicU64::new(0),
-                fail_at,
-                error,
-                now: base,
-            };
-            let der = csr();
-            let n = c.node(l);
-            let before = n
-                .raft
-                .as_ref()
-                .unwrap()
-                .metrics()
-                .borrow_watched()
-                .last_log_index;
-            let result = n.enroll(&ca, &clock, input(&code, 2), &der).await;
-            let expected = if error == ClockError::Rollback {
-                IssueError::ClockRollback
-            } else {
-                IssueError::Unavailable
-            };
-            assert_eq!(
-                result.err(),
-                Some(expected),
-                "no credential may be released"
-            );
-            assert_eq!(
-                expected.joiner_reply(),
-                if error == ClockError::Rollback {
-                    JoinerReply::Rejected
-                } else {
-                    JoinerReply::RetryLater
-                }
-            );
-            assert_eq!(clock.calls.load(Ordering::SeqCst), fail_at);
-            assert_eq!(ca.signs.load(Ordering::SeqCst), usize::from(fail_at == 3));
-            assert_eq!(n.issue_permits.available_permits(), MAX_ISSUING);
-            if fail_at == 1 {
-                assert_eq!(
-                    before,
-                    n.raft
-                        .as_ref()
-                        .unwrap()
-                        .metrics()
-                        .borrow_watched()
-                        .last_log_index,
-                    "clock refusal must precede proposal"
-                );
-            }
-            let response = n
-                .propose_response(Command::redeem(
-                    code.cluster(),
-                    [2; 16],
-                    code.code_id(),
-                    &code.proof(),
-                    ProvenCsr::parse(&der).unwrap().digest(),
-                    code.anchor(),
-                    base,
-                ))
-                .await
-                .unwrap();
-            let Some(Outcome::Enrolled(grant)) = response.data.0 else {
-                panic!("clock refusal must leave a redeemable code or consumed replay");
-            };
-            assert_eq!(grant.replay(), fail_at > 1);
-            // Release only this case's synthetic member so later cases test
-            // clock refusal rather than the unchanged registry capacity.
-            let removed = n
-                .propose_response(Command::Remove {
-                    cluster: code.cluster(),
-                    node: grant.node(),
-                    proposed_at_ms: base,
-                })
-                .await
-                .unwrap();
-            assert!(matches!(
-                removed.data.0,
-                Some(Outcome::Removed { replay: false })
-            ));
+            run_i6_failing_clock_case(&c, l, case, fail_at, error).await;
         }
         c.finish().await;
     })
     .await
     .unwrap();
 }
+fn clone_write_response(
+    response: &openraft::raft::ClientWriteResponse<Arx>,
+) -> openraft::raft::ClientWriteResponse<Arx> {
+    openraft::raft::ClientWriteResponse::<Arx> {
+        log_id: response.log_id,
+        data: response.data.clone(),
+        membership: response.membership.clone(),
+    }
+}
+
+fn assert_i7_forged_committed_shapes(
+    node: &ConsensusNode,
+    leader: usize,
+    response: &openraft::raft::ClientWriteResponse<Arx>,
+) {
+    let mut forged = clone_write_response(response);
+    forged.log_id.leader_id.node_id = (leader as u64 + 1) % 3 + 1;
+    assert!(matches!(node.committed(forged), Err(IssueError::WrongNode)));
+    let mut forged = clone_write_response(response);
+    forged.data = Applied(None);
+    assert!(matches!(
+        node.committed(forged),
+        Err(IssueError::Rejected(_))
+    ));
+    for (term, index) in [
+        (response.log_id.leader_id.term, response.log_id.index - 1),
+        (
+            response.log_id.leader_id.term - 1,
+            response.log_id.index + 1,
+        ),
+        (response.log_id.leader_id.term + 1, response.log_id.index),
+    ] {
+        let mut forged = clone_write_response(response);
+        forged.log_id.leader_id.term = term;
+        forged.log_id.index = index;
+        assert!(matches!(
+            node.committed(forged),
+            Err(IssueError::Rejected(Reject::UnknownCode))
+        ));
+    }
+    let mut later = clone_write_response(response);
+    later.log_id.index += 1;
+    assert!(node.committed(later).is_ok());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     target_os = "windows",
@@ -575,53 +647,7 @@ async fn i7_adapter_rejects_forged_shapes_and_mismatches() {
             ))
             .await
             .unwrap();
-        let mut forged = openraft::raft::ClientWriteResponse::<Arx> {
-            log_id: response.log_id,
-            data: response.data.clone(),
-            membership: response.membership.clone(),
-        };
-        forged.log_id.leader_id.node_id = (l as u64 + 1) % 3 + 1;
-        assert!(matches!(
-            c.node(l).committed(forged),
-            Err(IssueError::WrongNode)
-        ));
-        let mut forged = openraft::raft::ClientWriteResponse::<Arx> {
-            log_id: response.log_id,
-            data: response.data.clone(),
-            membership: response.membership.clone(),
-        };
-        forged.data = Applied(None);
-        assert!(matches!(
-            c.node(l).committed(forged),
-            Err(IssueError::Rejected(_))
-        ));
-        for (term, index) in [
-            (response.log_id.leader_id.term, response.log_id.index - 1),
-            (
-                response.log_id.leader_id.term - 1,
-                response.log_id.index + 1,
-            ),
-            (response.log_id.leader_id.term + 1, response.log_id.index),
-        ] {
-            let mut forged = openraft::raft::ClientWriteResponse::<Arx> {
-                log_id: response.log_id,
-                data: response.data.clone(),
-                membership: response.membership.clone(),
-            };
-            forged.log_id.leader_id.term = term;
-            forged.log_id.index = index;
-            assert!(matches!(
-                c.node(l).committed(forged),
-                Err(IssueError::Rejected(Reject::UnknownCode))
-            ));
-        }
-        let mut later = openraft::raft::ClientWriteResponse::<Arx> {
-            log_id: response.log_id,
-            data: response.data.clone(),
-            membership: response.membership.clone(),
-        };
-        later.log_id.index += 1;
-        assert!(c.node(l).committed(later).is_ok());
+        assert_i7_forged_committed_shapes(c.node(l), l, &response);
         let mut ticket = c.node(l).committed(response).unwrap();
         c.node(l)
             .issue_guard(&ticket, code.code_id(), proven.digest())

@@ -215,6 +215,12 @@ impl Resources {
         .map_err(|_| Refusal::Tls)
     }
 }
+#[derive(Default)]
+struct CloseState {
+    aborting: bool,
+    unclean: bool,
+    finished: bool,
+}
 struct State {
     pending: Option<Credentials>,
     attach_attempted: bool,
@@ -231,9 +237,7 @@ struct State {
     join_errors: Vec<JoinError>,
     accept: Option<JoinHandle<()>>,
     close_deadline: Option<Instant>,
-    aborting: bool,
-    unclean: bool,
-    finished: bool,
+    close: CloseState,
     releasing: bool,
 }
 struct Shared {
@@ -409,7 +413,7 @@ impl Shared {
     fn reap(state: &mut State) {
         while let Some(result) = state.tasks.try_join_next() {
             if let Err(error) = result {
-                state.unclean = true;
+                state.close.unclean = true;
                 state.join_errors.push(error);
             }
         }
@@ -475,9 +479,7 @@ impl TransportOwner {
                     join_errors: Vec::new(),
                     accept: None,
                     close_deadline: None,
-                    aborting: false,
-                    unclean: false,
-                    finished: false,
+                    close: CloseState::default(),
                     releasing: false,
                 }),
                 connections: Arc::new(Semaphore::new(CONNECTIONS)),
@@ -614,12 +616,43 @@ impl TransportOwner {
             }
         }));
     }
+    fn mark_aborting(state: &mut State) {
+        state.close.unclean = true;
+        state.close.aborting = true;
+        if let Some(accept) = &state.accept {
+            accept.abort();
+        }
+        state.tasks.abort_all();
+    }
+
+    fn poll_drain_tasks(state: &mut State, cx: &mut std::task::Context<'_>) -> Poll<()> {
+        if let Some(accept) = &mut state.accept {
+            let result = ready!(Pin::new(accept).poll(cx));
+            if let Err(error) = result {
+                state.close.unclean = true;
+                state.join_errors.push(error);
+            }
+            state.accept.take();
+        }
+        while let Poll::Ready(Some(result)) = state.tasks.poll_join_next(cx) {
+            if let Err(error) = result {
+                state.close.unclean = true;
+                state.join_errors.push(error);
+            }
+        }
+        if state.tasks.is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+
     /// All handles remain in State across every await and cancelled close future.
     pub(super) async fn close(&mut self) -> Result<(), Refusal> {
         let deadline = {
             let mut state = self.shared.state.lock().map_err(|_| Refusal::Unclean)?;
-            if state.finished {
-                return if state.unclean {
+            if state.close.finished {
+                return if state.close.unclean {
                     Err(Refusal::Unclean)
                 } else {
                     Ok(())
@@ -627,18 +660,13 @@ impl TransportOwner {
             }
             state.closed = true;
             if state.releasing {
-                state.unclean = true;
+                state.close.unclean = true;
             }
             let deadline = *state
                 .close_deadline
                 .get_or_insert_with(|| Instant::now() + CLOSE_BUDGET);
-            if Instant::now() >= deadline || state.aborting {
-                state.unclean = true;
-                state.aborting = true;
-                if let Some(accept) = &state.accept {
-                    accept.abort();
-                }
-                state.tasks.abort_all();
+            if Instant::now() >= deadline || state.close.aborting {
+                Self::mark_aborting(&mut state);
             }
             deadline
         };
@@ -649,36 +677,14 @@ impl TransportOwner {
                 let Ok(mut state) = self.shared.state.lock() else {
                     return Poll::Ready(Err(Refusal::Unclean));
                 };
-                if let Some(accept) = &mut state.accept {
-                    let result = ready!(Pin::new(accept).poll(cx));
-                    if let Err(error) = result {
-                        state.unclean = true;
-                        state.join_errors.push(error);
-                    }
-                    state.accept.take();
-                }
-                while let Poll::Ready(Some(result)) = state.tasks.poll_join_next(cx) {
-                    if let Err(error) = result {
-                        state.unclean = true;
-                        state.join_errors.push(error);
-                    }
-                }
-                if state.tasks.is_empty() {
-                    Poll::Ready(Ok(()))
-                } else {
-                    Poll::Pending
-                }
+                ready!(Self::poll_drain_tasks(&mut state, cx));
+                Poll::Ready(Ok(()))
             }),
         )
         .await;
         if !matches!(drained, Ok(Ok(()))) || Instant::now() >= deadline {
             let mut state = self.shared.state.lock().map_err(|_| Refusal::Unclean)?;
-            state.unclean = true;
-            state.aborting = true;
-            if let Some(accept) = &state.accept {
-                accept.abort();
-            }
-            state.tasks.abort_all();
+            Self::mark_aborting(&mut state);
         }
         #[cfg(test)]
         {
@@ -687,6 +693,7 @@ impl TransportOwner {
                 .state
                 .lock()
                 .map_err(|_| Refusal::Unclean)?
+                .close
                 .aborting;
             if aborting {
                 stage(&self.shared, Stage::CloseAborted).await;
@@ -697,23 +704,7 @@ impl TransportOwner {
             let Ok(mut state) = self.shared.state.lock() else {
                 return Poll::Ready(Err(Refusal::Unclean));
             };
-            if let Some(accept) = &mut state.accept {
-                let result = ready!(Pin::new(accept).poll(cx));
-                if let Err(error) = result {
-                    state.unclean = true;
-                    state.join_errors.push(error);
-                }
-                state.accept.take();
-            }
-            while let Poll::Ready(Some(result)) = state.tasks.poll_join_next(cx) {
-                if let Err(error) = result {
-                    state.unclean = true;
-                    state.join_errors.push(error);
-                }
-            }
-            if !state.tasks.is_empty() {
-                return Poll::Pending;
-            }
+            ready!(Self::poll_drain_tasks(&mut state, cx));
             // Move handles out, but never run dispatch/store destructors under the gate.
             state.releasing = true;
             let join_errors = std::mem::take(&mut state.join_errors);
@@ -722,7 +713,7 @@ impl TransportOwner {
                 state.keeper.take(),
                 state.pending.take(),
                 join_errors,
-                state.unclean,
+                state.close.unclean,
             )))
         })
         .await?;
@@ -735,9 +726,9 @@ impl TransportOwner {
         drop(pending);
         let mut state = self.shared.state.lock().map_err(|_| Refusal::Unclean)?;
         state.releasing = false;
-        state.finished = true;
-        state.unclean |= unclean || Instant::now() >= deadline;
-        if state.unclean {
+        state.close.finished = true;
+        state.close.unclean |= unclean || Instant::now() >= deadline;
+        if state.close.unclean {
             Err(Refusal::Unclean)
         } else {
             Ok(())
@@ -749,8 +740,8 @@ impl Drop for TransportOwner {
         self.shared.stop.send_replace(true);
         if let Ok(mut state) = self.shared.state.lock() {
             state.closed = true;
-            if !state.finished {
-                state.unclean = true;
+            if !state.close.finished {
+                state.close.unclean = true;
                 if let Some(accept) = &state.accept {
                     accept.abort();
                 }
@@ -1211,9 +1202,7 @@ impl TransportOwner {
                 join_errors: Vec::new(),
                 accept: None,
                 close_deadline: None,
-                aborting: false,
-                unclean: false,
-                finished: false,
+                close: CloseState::default(),
                 releasing: false,
             }),
             connections: Arc::new(Semaphore::new(CONNECTIONS)),
@@ -1240,7 +1229,7 @@ impl TransportOwner {
         let Ok(s) = self.shared.state.lock() else {
             return Health::EngineUnavailable;
         };
-        if s.finished {
+        if s.close.finished {
             Health::Closed
         } else if s.closed {
             Health::Closing
@@ -1454,7 +1443,7 @@ impl TransportOwner {
 
     pub(super) fn joined(&self) -> bool {
         self.shared.state.lock().is_ok_and(|s| {
-            s.finished
+            s.close.finished
                 && s.accept.is_none()
                 && s.tasks.is_empty()
                 && s.resources.is_none()

@@ -564,7 +564,7 @@ async fn cancelled_close_retains_original_deadline_aborted_tasks_and_keeper_unti
     let original = shared.state.lock().unwrap().close_deadline;
     let kept_after_cancel = {
         let state = shared.state.lock().unwrap();
-        state.closed && state.keeper.is_some() && !state.finished && !state.tasks.is_empty()
+        state.closed && state.keeper.is_some() && !state.close.finished && !state.tasks.is_empty()
     };
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(6)).await;
@@ -576,8 +576,8 @@ async fn cancelled_close_retains_original_deadline_aborted_tasks_and_keeper_unti
     let kept_before_join = {
         let state = shared.state.lock().unwrap();
         state.keeper.is_some()
-            && !state.finished
-            && state.aborting
+            && !state.close.finished
+            && state.close.aborting
             && state.close_deadline == original
     };
     release(&owner, Stage::ServerAuthenticated, &work_hold);
@@ -727,7 +727,7 @@ async fn cancelled_close_retains_aborted_outbound_task_until_join() {
     let original_deadline = shared.state.lock().unwrap().close_deadline;
     let first_cancel_retained = {
         let state = shared.state.lock().unwrap();
-        state.closed && !state.tasks.is_empty() && state.keeper.is_some() && !state.finished
+        state.closed && !state.tasks.is_empty() && state.keeper.is_some() && !state.close.finished
     };
 
     // The RPC's soft TTL outlives the original five-second close grace.
@@ -741,19 +741,19 @@ async fn cancelled_close_retains_aborted_outbound_task_until_join() {
         .is_ok_and(|event| event == Event::Stage(Stage::CloseAborted));
     let at_abort = {
         let state = shared.state.lock().unwrap();
-        state.aborting
+        state.close.aborting
             && !state.tasks.is_empty()
             && state.keeper.is_some()
-            && !state.finished
+            && !state.close.finished
             && state.close_deadline == original_deadline
     };
     drop(closing);
     let second_cancel_retained = {
         let state = shared.state.lock().unwrap();
-        state.aborting
+        state.close.aborting
             && !state.tasks.is_empty()
             && state.keeper.is_some()
-            && !state.finished
+            && !state.close.finished
             && state.close_deadline == original_deadline
     };
     release(&owner, Stage::ClientAuthenticated, &work_hold);

@@ -257,12 +257,19 @@ fn listing_bounded(
             return Err(Failure::Check("media_inventory"));
         }
         class = FileFullDirectoryInfo;
-        let bytes = buffer.as_ptr().cast::<u8>();
         let mut offset = 0usize;
         loop {
-            check(offset + header <= capacity, "media_inventory")?;
+            check(
+                offset + header <= capacity && offset.is_multiple_of(size_of::<u64>()),
+                "media_inventory",
+            )?;
             // The record starts inside the buffer at an 8-byte boundary.
-            let entry = unsafe { &*bytes.add(offset).cast::<FILE_FULL_DIR_INFO>() };
+            let entry = unsafe {
+                &*buffer
+                    .as_ptr()
+                    .add(offset / size_of::<u64>())
+                    .cast::<FILE_FULL_DIR_INFO>()
+            };
             let length = entry.FileNameLength as usize;
             check(
                 offset + name_offset + length <= capacity && length.is_multiple_of(2),
@@ -271,7 +278,10 @@ fn listing_bounded(
             // The UTF-16 name slice lies within the validated buffer bounds.
             let units = unsafe {
                 std::slice::from_raw_parts(
-                    bytes.add(offset + name_offset).cast::<u16>(),
+                    buffer
+                        .as_ptr()
+                        .cast::<u16>()
+                        .add(usize::midpoint(offset, name_offset)),
                     length / 2,
                 )
             };
@@ -1163,6 +1173,54 @@ impl Ledger {
             "snapshot_reconciliation",
         )
     }
+    fn verify_native_slots(&self, generation: Id, pair: &Pair) -> Result<()> {
+        let slot_count = safe(
+            self.db.query_row(
+                "SELECT count(*) FROM vm_native_slots WHERE generation=?1",
+                [generation],
+                |r| r.get::<_, usize>(0),
+            ),
+            "native_slot_custody",
+        )?;
+        check(slot_count == 2, "native_slot_custody")?;
+        for leaf in pair {
+            let slot = safe(
+                self.db
+                    .query_row(
+                        "SELECT state, file, bytes, content_digest, disposal
+                         FROM vm_native_slots
+                         WHERE generation=?1 AND role=?2 AND object_key=?3",
+                        params![generation, leaf.role, leaf.key],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<Id>>(1)?,
+                                r.get::<_, Option<u64>>(2)?,
+                                r.get::<_, Option<Hash>>(3)?,
+                                r.get::<_, Option<String>>(4)?,
+                            ))
+                        },
+                    )
+                    .optional(),
+                "native_slot_custody",
+            )?;
+            let Some((slot_state, file, bytes, digest, slot_disposal)) = slot else {
+                return Err(Failure::Check("native_slot_custody"));
+            };
+            check(
+                slot_state == "verified"
+                    && slot_disposal.is_none()
+                    && file == Some(leaf.file)
+                    && bytes.is_some()
+                    && bytes == leaf.bytes
+                    && digest.is_some()
+                    && digest == leaf.digest,
+                "native_slot_custody",
+            )?;
+        }
+        Ok(())
+    }
+
     fn generation_custody(
         &self,
         pair: &Pair,
@@ -1247,50 +1305,7 @@ impl Ledger {
                         && lease != pair[1].file,
                     "native_custody_scope",
                 )?;
-                let slot_count = safe(
-                    self.db.query_row(
-                        "SELECT count(*) FROM vm_native_slots WHERE generation=?1",
-                        [generation],
-                        |r| r.get::<_, usize>(0),
-                    ),
-                    "native_slot_custody",
-                )?;
-                check(slot_count == 2, "native_slot_custody")?;
-                for leaf in pair {
-                    let slot = safe(
-                        self.db
-                            .query_row(
-                                "SELECT state, file, bytes, content_digest, disposal
-                                 FROM vm_native_slots
-                                 WHERE generation=?1 AND role=?2 AND object_key=?3",
-                                params![generation, leaf.role, leaf.key],
-                                |r| {
-                                    Ok((
-                                        r.get::<_, String>(0)?,
-                                        r.get::<_, Option<Id>>(1)?,
-                                        r.get::<_, Option<u64>>(2)?,
-                                        r.get::<_, Option<Hash>>(3)?,
-                                        r.get::<_, Option<String>>(4)?,
-                                    ))
-                                },
-                            )
-                            .optional(),
-                        "native_slot_custody",
-                    )?;
-                    let Some((slot_state, file, bytes, digest, slot_disposal)) = slot else {
-                        return Err(Failure::Check("native_slot_custody"));
-                    };
-                    check(
-                        slot_state == "verified"
-                            && slot_disposal.is_none()
-                            && file == Some(leaf.file)
-                            && bytes.is_some()
-                            && bytes == leaf.bytes
-                            && digest.is_some()
-                            && digest == leaf.digest,
-                        "native_slot_custody",
-                    )?;
-                }
+                self.verify_native_slots(generation, pair)?;
                 Ok(Some(NativeBinding {
                     volume,
                     production,
@@ -1299,6 +1314,170 @@ impl Ledger {
                 }))
             }
         }
+    }
+
+    fn verify_inventory_counts(&self, expected_gens: usize, custody: GoldenCustody) -> Result<()> {
+        for (sql, label, expected) in [
+            (
+                "SELECT count(*) FROM vm_artifacts",
+                "artifact_inventory",
+                expected_gens * 2,
+            ),
+            (
+                "SELECT count(*) FROM vm_generations",
+                "generation_inventory",
+                expected_gens,
+            ),
+            (
+                "SELECT count(*) FROM vm_templates",
+                "template_inventory",
+                expected_gens,
+            ),
+        ] {
+            let count = safe(self.db.query_row(sql, [], |r| r.get::<_, usize>(0)), label)?;
+            check(count == expected, label)?;
+        }
+        let native_gen_count = safe(
+            self.db
+                .query_row("SELECT count(*) FROM vm_native_generations", [], |r| {
+                    r.get::<_, usize>(0)
+                }),
+            "native_generation_inventory",
+        )?;
+        let native_slot_count = safe(
+            self.db
+                .query_row("SELECT count(*) FROM vm_native_slots", [], |r| {
+                    r.get::<_, usize>(0)
+                }),
+            "native_slot_inventory",
+        )?;
+        match custody {
+            GoldenCustody::Native => {
+                check(
+                    native_gen_count == expected_gens,
+                    "native_generation_inventory",
+                )?;
+                check(
+                    native_slot_count == expected_gens * 2,
+                    "native_slot_inventory",
+                )?;
+            }
+            GoldenCustody::Historic => {
+                check(
+                    native_gen_count == 0 && native_slot_count == 0,
+                    "historic_custody_mismatch",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_generation_dir(
+        root_handle: &File,
+        root_id: &Identity,
+        owner: PSID,
+        name: &str,
+        expected: &ExpectedGeneration<'_>,
+    ) -> Result<(usize, usize)> {
+        let dir = safe(
+            nt_open_relative(
+                root_handle,
+                name,
+                FILE_GENERIC_READ | READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_DIRECTORY_FILE,
+            ),
+            "local_open",
+        )?;
+        let dir_id = identity(dir.as_raw_handle(), true)?;
+        check(
+            dir_id.volume == root_id.volume
+                && dir_id.file == expected.pair[0].directory
+                && has_exact_leaf(&dir, name),
+            "generation_directory_identity",
+        )?;
+        if expected.lease.is_some() {
+            check(held_private(&dir, owner), "generation_directory_acl")?;
+        }
+
+        let max_children = if expected.lease.is_some() { 3 } else { 2 };
+        let children = listing_bounded(&dir, max_children, "unattributed_media")?;
+        let mut seen_disk = false;
+        let mut seen_vars = false;
+        let mut seen_lease = false;
+        let mut seen_artifacts = 0usize;
+        let mut seen_leases = 0usize;
+
+        for (child_name, child_attrs) in children {
+            if child_name == GENERATION_LEASE {
+                let Some(binding) = expected.lease else {
+                    return Err(Failure::Check("unattributed_media"));
+                };
+                check(!seen_lease, "unattributed_media")?;
+                check(
+                    child_attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                    "native_lease_reparse",
+                )?;
+                check(
+                    child_attrs & FILE_ATTRIBUTE_DIRECTORY == 0,
+                    "native_lease_kind",
+                )?;
+                verify_native_lease(root_handle, root_id, &dir, &dir_id, &binding, owner)?;
+                seen_lease = true;
+                seen_leases += 1;
+                continue;
+            }
+            if child_name.eq_ignore_ascii_case(GENERATION_LEASE) {
+                if expected.lease.is_some() {
+                    check(
+                        child_attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                        "native_lease_reparse",
+                    )?;
+                    return Err(Failure::Check("native_lease_case"));
+                }
+                return Err(Failure::Check("unattributed_media"));
+            }
+            check(
+                child_attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0,
+                "unattributed_media",
+            )?;
+            let leaf = if child_name == expected.disk_name {
+                check(!seen_disk, "unattributed_media")?;
+                seen_disk = true;
+                &expected.pair[0]
+            } else if child_name == expected.vars_name {
+                check(!seen_vars, "unattributed_media")?;
+                seen_vars = true;
+                &expected.pair[1]
+            } else {
+                return Err(Failure::Check("unattributed_media"));
+            };
+            let leaf_file = safe(
+                nt_open_relative(
+                    &dir,
+                    &child_name,
+                    FILE_GENERIC_READ | READ_CONTROL,
+                    FILE_SHARE_READ,
+                    FILE_NON_DIRECTORY_FILE,
+                ),
+                "local_open",
+            )?;
+            let leaf_id = identity(leaf_file.as_raw_handle(), false)?;
+            check(
+                leaf_id.volume == leaf.volume
+                    && leaf_id.file == leaf.file
+                    && has_exact_leaf(&leaf_file, &child_name),
+                "artifact_identity",
+            )?;
+            seen_artifacts += 1;
+        }
+        check(seen_disk && seen_vars, "physical_inventory")?;
+        if expected.lease.is_some() {
+            check(seen_lease, "native_lease_missing")?;
+        } else {
+            check(!seen_lease, "unattributed_media")?;
+        }
+        Ok((seen_artifacts, seen_leases))
     }
 
     /// Confirm the exact native golden inventory: exact generation directory
@@ -1310,17 +1489,38 @@ impl Ledger {
         self.inventory_with(pairs, GoldenCustody::Native)
     }
 
+    fn verify_allowlisted_root_file(
+        root_handle: &File,
+        root_id: &Identity,
+        name: &str,
+        attrs: u32,
+    ) -> Result<()> {
+        check(
+            attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0,
+            "unsafe_file_identity",
+        )?;
+        let meta = safe(
+            nt_open_relative(
+                root_handle,
+                name,
+                FILE_GENERIC_READ | READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_NON_DIRECTORY_FILE,
+            ),
+            "local_open",
+        )?;
+        let meta_id = identity(meta.as_raw_handle(), false)?;
+        check(
+            meta_id.volume == root_id.volume && has_exact_leaf(&meta, name),
+            "unsafe_file_identity",
+        )
+    }
+
     pub(super) fn inventory_with(
         &self,
         pairs: &[&Pair],
         custody: GoldenCustody,
     ) -> Result<InventorySummary> {
-        struct ExpectedGeneration<'a> {
-            pair: &'a Pair,
-            disk_name: String,
-            vars_name: String,
-            lease: Option<NativeBinding>,
-        }
         let root_handle = self.root_handle()?;
         let root_id = identity(root_handle.as_raw_handle(), true)?;
         let _ = identity(self.database.as_raw_handle(), false)?;
@@ -1368,65 +1568,7 @@ impl Ledger {
             check(inserted.is_none(), "duplicate_generation")?;
         }
 
-        let artifact_count = safe(
-            self.db
-                .query_row("SELECT count(*) FROM vm_artifacts", [], |r| {
-                    r.get::<_, usize>(0)
-                }),
-            "artifact_inventory",
-        )?;
-        check(artifact_count == pairs.len() * 2, "artifact_inventory")?;
-
-        let generation_count = safe(
-            self.db
-                .query_row("SELECT count(*) FROM vm_generations", [], |r| {
-                    r.get::<_, usize>(0)
-                }),
-            "generation_inventory",
-        )?;
-        check(generation_count == pairs.len(), "generation_inventory")?;
-
-        let template_count = safe(
-            self.db
-                .query_row("SELECT count(*) FROM vm_templates", [], |r| {
-                    r.get::<_, usize>(0)
-                }),
-            "template_inventory",
-        )?;
-        check(template_count == pairs.len(), "template_inventory")?;
-
-        let native_gen_count = safe(
-            self.db
-                .query_row("SELECT count(*) FROM vm_native_generations", [], |r| {
-                    r.get::<_, usize>(0)
-                }),
-            "native_generation_inventory",
-        )?;
-        let native_slot_count = safe(
-            self.db
-                .query_row("SELECT count(*) FROM vm_native_slots", [], |r| {
-                    r.get::<_, usize>(0)
-                }),
-            "native_slot_inventory",
-        )?;
-        match custody {
-            GoldenCustody::Native => {
-                check(
-                    native_gen_count == pairs.len(),
-                    "native_generation_inventory",
-                )?;
-                check(
-                    native_slot_count == pairs.len() * 2,
-                    "native_slot_inventory",
-                )?;
-            }
-            GoldenCustody::Historic => {
-                check(
-                    native_gen_count == 0 && native_slot_count == 0,
-                    "historic_custody_mismatch",
-                )?;
-            }
-        }
+        self.verify_inventory_counts(pairs.len(), custody)?;
 
         let mut seen_gens: BTreeSet<String> = BTreeSet::new();
         let mut seen_artifacts = 0usize;
@@ -1443,25 +1585,7 @@ impl Ledger {
                     | "vault.lock"
                     | "vault.sqlite3-journal"
             ) {
-                check(
-                    attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0,
-                    "unsafe_file_identity",
-                )?;
-                let meta = safe(
-                    nt_open_relative(
-                        root_handle,
-                        &name,
-                        FILE_GENERIC_READ | READ_CONTROL,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE,
-                        FILE_NON_DIRECTORY_FILE,
-                    ),
-                    "local_open",
-                )?;
-                let meta_id = identity(meta.as_raw_handle(), false)?;
-                check(
-                    meta_id.volume == root_id.volume && has_exact_leaf(&meta, &name),
-                    "unsafe_file_identity",
-                )?;
+                Self::verify_allowlisted_root_file(root_handle, &root_id, &name, attrs)?;
                 continue;
             }
             // Any non-allowlisted root entry must belong to the exact expected
@@ -1476,103 +1600,10 @@ impl Ledger {
                 "unsafe_file_identity",
             )?;
             check(seen_gens.insert(name.clone()), "duplicate_generation")?;
-
-            let dir = safe(
-                nt_open_relative(
-                    root_handle,
-                    &name,
-                    FILE_GENERIC_READ | READ_CONTROL,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    FILE_DIRECTORY_FILE,
-                ),
-                "local_open",
-            )?;
-            let dir_id = identity(dir.as_raw_handle(), true)?;
-            check(
-                dir_id.volume == root_id.volume
-                    && dir_id.file == expected.pair[0].directory
-                    && has_exact_leaf(&dir, &name),
-                "generation_directory_identity",
-            )?;
-            if expected.lease.is_some() {
-                check(held_private(&dir, owner), "generation_directory_acl")?;
-            }
-
-            let max_children = if expected.lease.is_some() { 3 } else { 2 };
-            let children = listing_bounded(&dir, max_children, "unattributed_media")?;
-            let mut seen_disk = false;
-            let mut seen_vars = false;
-            let mut seen_lease = false;
-
-            for (child_name, child_attrs) in children {
-                if child_name == GENERATION_LEASE {
-                    let Some(binding) = expected.lease else {
-                        return Err(Failure::Check("unattributed_media"));
-                    };
-                    check(!seen_lease, "unattributed_media")?;
-                    check(
-                        child_attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-                        "native_lease_reparse",
-                    )?;
-                    check(
-                        child_attrs & FILE_ATTRIBUTE_DIRECTORY == 0,
-                        "native_lease_kind",
-                    )?;
-                    verify_native_lease(root_handle, &root_id, &dir, &dir_id, &binding, owner)?;
-                    seen_lease = true;
-                    seen_leases += 1;
-                    continue;
-                }
-                if child_name.eq_ignore_ascii_case(GENERATION_LEASE) {
-                    if expected.lease.is_some() {
-                        check(
-                            child_attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-                            "native_lease_reparse",
-                        )?;
-                        return Err(Failure::Check("native_lease_case"));
-                    }
-                    return Err(Failure::Check("unattributed_media"));
-                }
-                check(
-                    child_attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0,
-                    "unattributed_media",
-                )?;
-                let leaf = if child_name == expected.disk_name {
-                    check(!seen_disk, "unattributed_media")?;
-                    seen_disk = true;
-                    &expected.pair[0]
-                } else if child_name == expected.vars_name {
-                    check(!seen_vars, "unattributed_media")?;
-                    seen_vars = true;
-                    &expected.pair[1]
-                } else {
-                    return Err(Failure::Check("unattributed_media"));
-                };
-                let leaf_file = safe(
-                    nt_open_relative(
-                        &dir,
-                        &child_name,
-                        FILE_GENERIC_READ | READ_CONTROL,
-                        FILE_SHARE_READ,
-                        FILE_NON_DIRECTORY_FILE,
-                    ),
-                    "local_open",
-                )?;
-                let leaf_id = identity(leaf_file.as_raw_handle(), false)?;
-                check(
-                    leaf_id.volume == leaf.volume
-                        && leaf_id.file == leaf.file
-                        && has_exact_leaf(&leaf_file, &child_name),
-                    "artifact_identity",
-                )?;
-                seen_artifacts += 1;
-            }
-            check(seen_disk && seen_vars, "physical_inventory")?;
-            if expected.lease.is_some() {
-                check(seen_lease, "native_lease_missing")?;
-            } else {
-                check(!seen_lease, "unattributed_media")?;
-            }
+            let (dir_artifacts, dir_leases) =
+                Self::verify_generation_dir(root_handle, &root_id, owner, &name, expected)?;
+            seen_artifacts += dir_artifacts;
+            seen_leases += dir_leases;
         }
 
         let expected_leases = match custody {
@@ -1588,6 +1619,13 @@ impl Ledger {
             leases: seen_leases,
         })
     }
+}
+
+struct ExpectedGeneration<'a> {
+    pair: &'a Pair,
+    disk_name: String,
+    vars_name: String,
+    lease: Option<NativeBinding>,
 }
 
 #[cfg(test)]

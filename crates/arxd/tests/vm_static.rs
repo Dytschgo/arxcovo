@@ -261,87 +261,21 @@ fn resolve_offline_install<'a>(
     Ok(installed)
 }
 
-#[test]
-fn web_seed_golden_preserves_offline_base_and_installs_exact_web_profile() {
-    let base = base_recipe();
-    let manifest = manifest(&[COMMON, NGINX]);
-    let recipe = qualify(&base, &manifest);
-    let seed = recipe.render_seed(BUILD, GUEST).unwrap();
-    assert_eq!(
-        seed,
-        qualify(&base, &manifest).render_seed(BUILD, GUEST).unwrap()
-    );
-    assert_eq!(
-        hex::encode(Sha256::digest(&seed)),
-        "5cfdb57ec055450f90a6349d8ed5cc4f2fcee7dbb829f9a370872ad9476adfc0",
-    );
-    assert_eq!(
-        hex::encode(recipe.recipe_digest()),
-        "807f245f5b0d20fa2c44054e70f108a56b1ddc2924f9186979ad54d96285e00f",
-    );
-    assert!(
-        !seed
-            .windows(b"arxcovo-test".len())
-            .any(|window| window == b"arxcovo-test")
-    );
-    assert!(
-        !seed
-            .windows(b"60-arxcovo-test.yaml".len())
-            .any(|window| window == b"60-arxcovo-test.yaml")
-    );
-    let test_seed = base.render_test_seed(BUILD, GUEST).unwrap();
-    assert!(
-        test_seed
-            .windows(b"arxcovo-test".len())
-            .any(|window| window == b"arxcovo-test")
-    );
-    assert_ne!(seed, test_seed);
-    let original = base.render_seed(BUILD, GUEST).unwrap();
-    let original = joliet_files(&original);
-    let mut files = joliet_files(&seed);
-    let user = std::str::from_utf8(files.remove("user-data.;1").unwrap()).unwrap();
-    assert_eq!(files.len(), 6);
-    for (name, bytes) in files {
-        assert_eq!(bytes, original[&name], "{name}");
-    }
-    let base_user = std::str::from_utf8(original["user-data.;1"]).unwrap();
-    let commands = user
-        .strip_prefix(base_user)
-        .unwrap()
-        .strip_prefix("    - |\n")
-        .unwrap();
-    let commands = commands
-        .lines()
-        .map(|line| line.strip_prefix("      ").unwrap_or(line))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let fields = yaml_fields(base_user.split_once("  late-commands:").unwrap().0);
-    assert_eq!(
-        fields["autoinstall.network.ethernets.disabled.activation-mode"],
-        "'off'"
-    );
-    assert_eq!(
-        fields["autoinstall.apt.mirror-selection.primary.uri"],
-        "file:///cdrom"
-    );
-    assert_eq!(fields["autoinstall.apt.geoip"], "false");
-    assert_eq!(fields["autoinstall.refresh-installer.update"], "false");
-    assert_eq!(fields["autoinstall.shutdown"], "poweroff");
-
+fn assert_web_seed_offline_packages(commands: &str) {
     let nginx_path = "/cdrom/pool/main/n/nginx/nginx_amd64.deb";
     let common_path = "/cdrom/pool/main/n/nginx/nginx-common_all.deb";
     let iso = BTreeMap::from([(nginx_path, NGINX_DEB), (common_path, COMMON_DEB)]);
     assert_eq!(
-        resolve_offline_install(&commands, &iso),
+        resolve_offline_install(commands, &iso),
         Ok(vec!["nginx-common", "nginx"])
     );
     assert_eq!(
-        resolve_offline_install(&commands, &BTreeMap::from([(nginx_path, NGINX_DEB)])),
+        resolve_offline_install(commands, &BTreeMap::from([(nginx_path, NGINX_DEB)])),
         Err("missing ISO archive")
     );
     let corrupt_iso = BTreeMap::from([(nginx_path, &[0; 17][..]), (common_path, COMMON_DEB)]);
     assert_eq!(
-        resolve_offline_install(&commands, &corrupt_iso),
+        resolve_offline_install(commands, &corrupt_iso),
         Err("archive pin")
     );
     let common_arg = "'/var/lib/arxcovo/web-install/nginx-common.deb'";
@@ -363,8 +297,11 @@ fn web_seed_golden_preserves_offline_base_and_installs_exact_web_profile() {
     let install = commands.find("dpkg --install").unwrap();
     assert!(commands.find("sha256sum --check --strict").unwrap() < mask && mask < install);
     assert!(commands.contains("sites-enabled/default"));
+}
 
-    let config = heredoc(&commands, "ARX_NGINX");
+fn assert_web_seed_offline_install_and_configs(health: &str, commands: &str) {
+    assert_web_seed_offline_packages(commands);
+    let config = heredoc(commands, "ARX_NGINX");
     let directives = nginx_directives(config);
     let expected = [
         ("", "user www-data"),
@@ -391,10 +328,9 @@ fn web_seed_golden_preserves_offline_base_and_installs_exact_web_profile() {
             .map(|(context, line)| (context.as_str(), *line))
             .eq(expected)
     );
-    let network = heredoc(&commands, "ARX_NETWORK");
-    let fields = yaml_fields(network);
+    let network = heredoc(commands, "ARX_NETWORK");
     assert_eq!(
-        fields,
+        yaml_fields(network),
         BTreeMap::from([
             ("network.version".into(), "2"),
             ("network.renderer".into(), "networkd"),
@@ -412,12 +348,11 @@ fn web_seed_golden_preserves_offline_base_and_installs_exact_web_profile() {
             ("network.ethernets.origin.link-local".into(), "[]"),
         ])
     );
-    let sysctl = heredoc(&commands, "ARX_IPV6");
+    let sysctl = heredoc(commands, "ARX_IPV6");
     assert_eq!(
         sysctl,
         "net.ipv6.conf.all.disable_ipv6=1\nnet.ipv6.conf.default.disable_ipv6=1"
     );
-    let health = recipe.detached_health();
     for (path, contents) in [
         ("nginx.conf", config),
         ("static-network.yaml", network),
@@ -439,6 +374,75 @@ fn web_seed_golden_preserves_offline_base_and_installs_exact_web_profile() {
     ] {
         assert!(health.lines().any(|entry| entry == line), "{line}");
     }
+}
+
+#[test]
+fn web_seed_golden_preserves_offline_base_and_installs_exact_web_profile() {
+    let base = base_recipe();
+    let manifest = manifest(&[COMMON, NGINX]);
+    let recipe = qualify(&base, &manifest);
+    let seed = recipe.render_seed(BUILD, GUEST).unwrap();
+    assert_eq!(
+        seed,
+        qualify(&base, &manifest).render_seed(BUILD, GUEST).unwrap()
+    );
+    assert_eq!(
+        hex::encode(Sha256::digest(&seed)),
+        "5cfdb57ec055450f90a6349d8ed5cc4f2fcee7dbb829f9a370872ad9476adfc0",
+    );
+    assert_eq!(
+        hex::encode(recipe.recipe_digest()),
+        "807f245f5b0d20fa2c44054e70f108a56b1ddc2924f9186979ad54d96285e00f",
+    );
+    assert!(
+        !seed
+            .windows(b"arxcovo-test".len())
+            .any(|w| w == b"arxcovo-test")
+    );
+    assert!(
+        !seed
+            .windows(b"60-arxcovo-test.yaml".len())
+            .any(|w| w == b"60-arxcovo-test.yaml")
+    );
+    let test_seed = base.render_test_seed(BUILD, GUEST).unwrap();
+    assert!(
+        test_seed
+            .windows(b"arxcovo-test".len())
+            .any(|w| w == b"arxcovo-test")
+    );
+    assert_ne!(seed, test_seed);
+    let original = base.render_seed(BUILD, GUEST).unwrap();
+    let original = joliet_files(&original);
+    let mut files = joliet_files(&seed);
+    let user = std::str::from_utf8(files.remove("user-data.;1").unwrap()).unwrap();
+    assert_eq!(files.len(), 6);
+    for (name, bytes) in files {
+        assert_eq!(bytes, original[&name], "{name}");
+    }
+    let base_user = std::str::from_utf8(original["user-data.;1"]).unwrap();
+    let commands = user
+        .strip_prefix(base_user)
+        .unwrap()
+        .strip_prefix("    - |\n")
+        .unwrap()
+        .lines()
+        .map(|line| line.strip_prefix("      ").unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let fields = yaml_fields(base_user.split_once("  late-commands:").unwrap().0);
+    assert_eq!(
+        fields["autoinstall.network.ethernets.disabled.activation-mode"],
+        "'off'"
+    );
+    assert_eq!(
+        fields["autoinstall.apt.mirror-selection.primary.uri"],
+        "file:///cdrom"
+    );
+    assert_eq!(fields["autoinstall.apt.geoip"], "false");
+    assert_eq!(fields["autoinstall.refresh-installer.update"], "false");
+    assert_eq!(fields["autoinstall.shutdown"], "poweroff");
+
+    assert_web_seed_offline_install_and_configs(&recipe.detached_health(), &commands);
 }
 
 #[test]

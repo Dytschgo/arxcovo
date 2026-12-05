@@ -246,10 +246,10 @@ fn ids() -> (String, String, String, String) {
 fn bound() -> Submitted {
     let (script, good, broken, operation) = ids();
     Submitted {
-        script_id: script,
-        good_version_id: good,
-        broken_version_id: broken,
-        broken_operation_id: operation,
+        script,
+        good_version: good,
+        broken_version: broken,
+        broken_operation: operation,
     }
 }
 
@@ -434,7 +434,7 @@ fn unrelated_version_must_not_pass() {
     let other = hex_pair("77", 16);
     sample.broken["version_id"] = json!(&other);
     for row in sample.activity["activities"].as_array_mut().unwrap() {
-        if row["version_id"] == submitted.broken_version_id.as_str() {
+        if row["version_id"] == submitted.broken_version.as_str() {
             row["version_id"] = json!(&other);
         }
     }
@@ -445,7 +445,7 @@ fn unrelated_version_must_not_pass() {
 
     let (sample, good_sha, broken_sha) = observed();
     let mut swapped = bound();
-    swapped.broken_operation_id = hex_pair("88", 16);
+    swapped.broken_operation = hex_pair("88", 16);
     assert_eq!(
         accept_vault(&sample, &swapped, &good_sha, &broken_sha),
         Err(Fail::Check("submitted_binding"))
@@ -461,7 +461,7 @@ fn reused_tester_operation_id_must_not_pass() {
     for previous_row in [0, 1, 2, 3, 4] {
         let (mut sample, good_sha, broken_sha) = observed();
         sample.activity["activities"][previous_row]["operation_id"] =
-            json!(submitted.broken_operation_id);
+            json!(submitted.broken_operation);
         assert_eq!(
             accept_vault(&sample, &submitted, &good_sha, &broken_sha),
             Err(Fail::Check("submitted_binding"))

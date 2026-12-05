@@ -31,7 +31,7 @@ pub(in crate::vm::windows::qualification) struct RouteSample {
 }
 
 pub(super) fn route(
-    sample: RouteSample,
+    sample: &RouteSample,
     boot: &CheckedBoot<'_>,
     peer: Option<PeerId>,
     dependencies: &DockerDependencies,

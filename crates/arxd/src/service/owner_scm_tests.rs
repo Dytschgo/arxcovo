@@ -14,6 +14,12 @@ impl Clock for FakeClock {
         );
     }
 }
+#[derive(Default)]
+struct ScmFaultFlags {
+    sticky: bool,
+    race: bool,
+    ignore_start_write: bool,
+}
 struct FakeScm {
     exists: bool,
     marked: bool,
@@ -24,9 +30,7 @@ struct FakeScm {
     fail: Option<(usize, u32)>,
     malformed: Option<usize>,
     states: VecDeque<u32>,
-    sticky: bool,
-    race: bool,
-    ignore_start_write: bool,
+    faults: ScmFaultFlags,
 }
 impl FakeScm {
     fn new() -> Self {
@@ -51,9 +55,7 @@ impl FakeScm {
             fail: None,
             malformed: None,
             states: VecDeque::new(),
-            sticky: false,
-            race: false,
-            ignore_start_write: false,
+            faults: ScmFaultFlags::default(),
         }
     }
     fn call(&mut self, s: impl Into<String>) -> Result<(), Win32> {
@@ -90,7 +92,7 @@ impl ScmCalls for FakeScm {
         Ok(self.exists)
     }
     fn create(&mut self, image: &[u16]) -> Result<(), Win32> {
-        if self.race {
+        if self.faults.race {
             self.call("create:demand")?;
             self.exists = true;
             return Err(Win32(EXISTS));
@@ -121,7 +123,7 @@ impl ScmCalls for FakeScm {
         if self.marked {
             return Err(Win32(MARKED));
         }
-        if !self.ignore_start_write {
+        if !self.faults.ignore_start_write {
             self.base.start_type = match b {
                 Boot::Auto => START_AUTO,
                 Boot::Demand => START_DEMAND,
@@ -136,14 +138,14 @@ impl ScmCalls for FakeScm {
     }
     fn start(&mut self) -> Result<(), Win32> {
         self.call("start")?;
-        if !self.sticky {
+        if !self.faults.sticky {
             self.snapshot.state = RUNNING;
         }
         Ok(())
     }
     fn control_stop(&mut self) -> Result<(), Win32> {
         self.call("control")?;
-        if !self.sticky {
+        if !self.faults.sticky {
             self.snapshot.state = STOPPED;
         }
         Ok(())
@@ -185,13 +187,13 @@ fn seq(prefix: &[&str], middle: Vec<String>, suffix: &[&str]) -> Vec<String> {
 fn register_requires_demand_readback_after_successful_write() {
     let mut e = engine(true, STOPPED);
     e.calls.base.start_type = START_AUTO;
-    e.calls.ignore_start_write = true;
+    e.calls.faults.ignore_start_write = true;
     assert_eq!(e.register(), Err(Error::Manager));
     assert_eq!(e.calls.base.start_type, START_AUTO);
     assert!(e.calls.calls.iter().any(|call| call == "boot:Demand"));
 
     // The same stopped registration converges once the manager applies writes.
-    e.calls.ignore_start_write = false;
+    e.calls.faults.ignore_start_write = false;
     assert_eq!(e.register(), Ok(()));
     assert_eq!(e.calls.base.start_type, START_DEMAND);
 }
@@ -435,7 +437,7 @@ fn status_all_states_and_exit_pairs() {
 #[test]
 fn deadlines_and_one_successful_control() {
     let mut e = engine(true, RUNNING);
-    e.calls.sticky = true;
+    e.calls.faults.sticky = true;
     assert_eq!(e.stop(), Err(Error::Manager));
     assert_eq!(e.clock.now(), STOP_DEADLINE);
     assert_eq!(e.calls.calls.iter().filter(|s| *s == "control").count(), 1);
@@ -447,7 +449,7 @@ fn deadlines_and_one_successful_control() {
             .any(|s| s.starts_with("boot:") || s == "delete")
     );
     let mut e = engine(true, START_PENDING);
-    e.calls.sticky = true;
+    e.calls.faults.sticky = true;
     assert_eq!(e.start(), Err(Error::Manager));
     assert_eq!(e.clock.now(), START_DEADLINE);
     for code in [1061, 1062] {
@@ -564,7 +566,7 @@ fn boot_and_crash_prefix_model() {
     }
     let mut e = engine(true, RUNNING);
     e.calls.base.start_type = START_AUTO;
-    e.calls.sticky = true;
+    e.calls.faults.sticky = true;
     assert_eq!(e.stop(), Err(Error::Manager));
     e.calls.reboot_model();
     assert_eq!(e.calls.snapshot.state, RUNNING);
@@ -653,7 +655,7 @@ fn failure_after_stop_keeps_auto_until_rerun() {
 #[test]
 fn create_races_and_start_already_running() {
     let mut e = engine(false, STOPPED);
-    e.calls.race = true;
+    e.calls.faults.race = true;
     assert_eq!(e.register(), Ok(()));
     assert_eq!(
         &e.calls.calls[..6],
@@ -767,7 +769,7 @@ fn u1_uninstall_flow_blocks_every_deregister_error() {
     }
     for state in [RUNNING, START_PENDING, PAUSED, 999] {
         let mut scm = engine(true, state);
-        scm.calls.sticky = true;
+        scm.calls.faults.sticky = true;
         assert!(uninstall_flow(&mut scm, |_| panic!("store reached")).is_err());
     }
     let mut foreign = engine(true, STOPPED);

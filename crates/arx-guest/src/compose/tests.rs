@@ -768,6 +768,13 @@ impl CommandRunner for FakeRunner {
 type StoredSecret = (Vec<u8>, SecretFileWitness);
 
 #[derive(Default)]
+struct DiskFaultFlags {
+    save_state: bool,
+    write_secret: bool,
+    write_rotation: bool,
+}
+
+#[derive(Default)]
 struct Disk {
     state: Option<Vec<u8>>,
     // Only snapshots that completed the directory sync survive a simulated crash.
@@ -778,11 +785,9 @@ struct Disk {
     secrets: BTreeMap<(String, String), StoredSecret>,
     next_ino: u64,
     prepared: BTreeMap<String, (u32, u32)>,
-    fail_save_state: bool,
+    faults: DiskFaultFlags,
     save_faults: VecDeque<Option<StoreFault>>,
-    fail_write_secret: bool,
     write_secret_faults: VecDeque<StoreFault>,
-    fail_write_rotation: bool,
     fail_prepare_volume: bool,
     secret_writes: usize,
 }
@@ -824,7 +829,7 @@ impl ComposeStore for MemoryStore {
             }
             return Err(StoreError);
         }
-        if disk.fail_save_state {
+        if disk.faults.save_state {
             return Err(StoreError);
         }
         disk.state = Some(bytes.to_vec());
@@ -854,7 +859,7 @@ impl ComposeStore for MemoryStore {
         yaml: &str,
     ) -> Result<(), StoreError> {
         let mut disk = self.0.lock().unwrap();
-        if disk.fail_write_rotation {
+        if disk.faults.write_rotation {
             return Err(StoreError);
         }
         disk.rotations.insert(
@@ -889,7 +894,7 @@ impl ComposeStore for MemoryStore {
             }
             return Err(StoreError);
         }
-        if disk.fail_write_secret {
+        if disk.faults.write_secret {
             return Err(StoreError);
         }
         disk.secret_writes += 1;

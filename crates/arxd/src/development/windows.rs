@@ -183,23 +183,26 @@ fn ok(n: i32) -> std::result::Result<(), Reason> {
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
+struct TokenPrivileges {
+    elevated: bool,
+    admin: bool,
+}
 struct Facts {
     user: Vec<u8>,
     service: bool,
     service_logon: bool,
     session: u32,
-    elevated: bool,
     integrity: u32,
-    admin: bool,
+    privileges: TokenPrivileges,
 }
 fn policy(f: &Facts) -> std::result::Result<(), &'static str> {
     if f.service || f.service_logon || f.session == 0 {
         Err("service_identity")
-    } else if f.elevated {
+    } else if f.privileges.elevated {
         Err("elevated_identity")
     } else if f.integrity != 8192 {
         Err("integrity_not_medium")
-    } else if f.admin {
+    } else if f.privileges.admin {
         Err("admin_group_enabled")
     } else {
         Ok(())
@@ -290,9 +293,8 @@ fn facts(process: HANDLE) -> std::result::Result<Facts, Reason> {
             service,
             service_logon,
             session,
-            elevated,
             integrity,
-            admin,
+            privileges: TokenPrivileges { elevated, admin },
         })
     }
 }
@@ -1003,9 +1005,11 @@ pub(crate) mod tests {
             service: false,
             service_logon: false,
             session: 1,
-            elevated: false,
             integrity: 8192,
-            admin: false,
+            privileges: TokenPrivileges {
+                elevated: false,
+                admin: false,
+            },
         };
         assert!(policy(&f).is_ok());
         f.service = true;
@@ -1017,15 +1021,15 @@ pub(crate) mod tests {
         f.session = 0;
         assert_eq!(policy(&f), Err("service_identity"));
         f.session = 1;
-        f.elevated = true;
+        f.privileges.elevated = true;
         assert_eq!(policy(&f), Err("elevated_identity"));
-        f.elevated = false;
+        f.privileges.elevated = false;
         for rid in [0, 4096, 8193, 12288, 16384] {
             f.integrity = rid;
             assert_eq!(policy(&f), Err("integrity_not_medium"));
         }
         f.integrity = 8192;
-        f.admin = true;
+        f.privileges.admin = true;
         assert_eq!(policy(&f), Err("admin_group_enabled"));
     }
     #[test]
@@ -1102,102 +1106,105 @@ pub(crate) mod tests {
                 let _ = child.wait();
             }
             "sleep" => std::thread::sleep(Duration::from_secs(30)),
-            "handles" => unsafe {
-                use windows_sys::Win32::System::Console::*;
-                let mut sentinel = std::env::var("ARX_UNIT_HANDLE")
-                    .unwrap()
-                    .parse::<usize>()
-                    .unwrap() as HANDLE;
-                // Deterministic seam for the intermittent case: Windows' own ETW
-                // registrations sit in valid slots yet refuse duplication, and the
-                // parent's sentinel value sometimes lands on one of them.
-                if std::env::var_os("ARX_UNIT_UNDUPLICABLE").is_some() {
-                    sentinel = (4..=0x4000usize)
-                        .step_by(4)
-                        .map(|v| v as HANDLE)
-                        .find(|&h| {
-                            let (mut flags, mut copy) = (0, null_mut());
-                            GetHandleInformation(h, &raw mut flags) != 0
-                                && if DuplicateHandle(
-                                    GetCurrentProcess(),
-                                    h,
-                                    GetCurrentProcess(),
-                                    &raw mut copy,
-                                    0,
-                                    0,
-                                    DUPLICATE_SAME_ACCESS,
-                                ) != 0
-                                {
-                                    drop(Handle(copy));
-                                    false
-                                } else {
-                                    GetLastError() == ERROR_NOT_SUPPORTED
-                                }
-                        })
-                        .expect("no valid unduplicable slot in child");
-                }
-                // Model loader/runtime reuse of the parent's numeric slot, using
-                // real child-local kernel objects rather than mocking Win32.
-                let mut held = Vec::new();
-                if std::env::var_os("ARX_UNIT_REUSE").is_some() {
-                    let mut flags = 0;
-                    for _ in 0..4096 {
-                        if GetHandleInformation(sentinel, &raw mut flags) != 0 {
-                            break;
-                        }
-                        let event = Handle(CreateEventW(null(), 1, 0, null()));
-                        assert!(!event.0.is_null());
-                        held.push(event);
-                    }
-                    assert_ne!(
-                        GetHandleInformation(sentinel, &raw mut flags),
-                        0,
-                        "reuse fixture did not occupy slot"
-                    );
-                }
-                // Snapshot BEFORE opening the reference: OpenEventW itself may
-                // otherwise occupy an absent sentinel slot and fake a leak.
-                let mut candidate = null_mut();
-                let present = DuplicateHandle(
-                    GetCurrentProcess(),
-                    sentinel,
-                    GetCurrentProcess(),
-                    &raw mut candidate,
-                    0,
-                    0,
-                    DUPLICATE_SAME_ACCESS,
-                ) != 0;
-                // A valid slot whose object refuses duplication (ERROR_NOT_SUPPORTED,
-                // e.g. an EtwRegistration) is still occupied: compare it in place.
-                // The sentinel is a duplicable event, so a leak takes the copy path.
-                let in_place = !present
-                    && GetLastError() == ERROR_NOT_SUPPORTED
-                    && GetHandleInformation(sentinel, &mut 0) != 0;
-                let candidate = present.then(|| Handle(candidate));
-                let name = std::env::var("ARX_UNIT_EVENT").unwrap();
-                let reference = Handle(OpenEventW(
-                    SYNCHRONIZE,
-                    0,
-                    wide(std::ffi::OsStr::new(&name)).as_ptr(),
-                ));
-                assert!(!reference.0.is_null(), "sentinel reference unavailable");
-                if in_place {
-                    assert_ne!(reference.0, sentinel, "occupied slot vacated during check");
-                }
-                let slot = candidate.as_ref().map(|c| c.0);
-                if let Some(slot) = slot.or(in_place.then_some(sentinel)) {
-                    assert_eq!(
-                        CompareObjectHandles(slot, reference.0),
-                        0,
-                        "unintended inherited sentinel object"
-                    );
-                    println!("ARX-HANDLE-REUSED-DISTINCT");
-                }
-                assert_eq!(GetFileType(GetStdHandle(STD_INPUT_HANDLE)), FILE_TYPE_CHAR);
-                assert_eq!(GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)), FILE_TYPE_PIPE);
-                assert_eq!(GetFileType(GetStdHandle(STD_ERROR_HANDLE)), FILE_TYPE_PIPE);
-            },
+            "handles" => fixture_child_handles(),
             _ => panic!("invalid fixture"),
+        }
+    }
+    fn fixture_child_handles() {
+        unsafe {
+            use windows_sys::Win32::System::Console::*;
+            let mut sentinel = std::env::var("ARX_UNIT_HANDLE")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap() as HANDLE;
+            // Deterministic seam for the intermittent case: Windows' own ETW
+            // registrations sit in valid slots yet refuse duplication, and the
+            // parent's sentinel value sometimes lands on one of them.
+            if std::env::var_os("ARX_UNIT_UNDUPLICABLE").is_some() {
+                sentinel = (4..=0x4000usize)
+                    .step_by(4)
+                    .map(|v| v as HANDLE)
+                    .find(|&h| {
+                        let (mut flags, mut copy) = (0, null_mut());
+                        GetHandleInformation(h, &raw mut flags) != 0
+                            && if DuplicateHandle(
+                                GetCurrentProcess(),
+                                h,
+                                GetCurrentProcess(),
+                                &raw mut copy,
+                                0,
+                                0,
+                                DUPLICATE_SAME_ACCESS,
+                            ) != 0
+                            {
+                                drop(Handle(copy));
+                                false
+                            } else {
+                                GetLastError() == ERROR_NOT_SUPPORTED
+                            }
+                    })
+                    .expect("no valid unduplicable slot in child");
+            }
+            // Model loader/runtime reuse of the parent's numeric slot, using
+            // real child-local kernel objects rather than mocking Win32.
+            let mut held = Vec::new();
+            if std::env::var_os("ARX_UNIT_REUSE").is_some() {
+                let mut flags = 0;
+                for _ in 0..4096 {
+                    if GetHandleInformation(sentinel, &raw mut flags) != 0 {
+                        break;
+                    }
+                    let event = Handle(CreateEventW(null(), 1, 0, null()));
+                    assert!(!event.0.is_null());
+                    held.push(event);
+                }
+                assert_ne!(
+                    GetHandleInformation(sentinel, &raw mut flags),
+                    0,
+                    "reuse fixture did not occupy slot"
+                );
+            }
+            // Snapshot BEFORE opening the reference: OpenEventW itself may
+            // otherwise occupy an absent sentinel slot and fake a leak.
+            let mut candidate = null_mut();
+            let present = DuplicateHandle(
+                GetCurrentProcess(),
+                sentinel,
+                GetCurrentProcess(),
+                &raw mut candidate,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            ) != 0;
+            // A valid slot whose object refuses duplication (ERROR_NOT_SUPPORTED,
+            // e.g. an EtwRegistration) is still occupied: compare it in place.
+            // The sentinel is a duplicable event, so a leak takes the copy path.
+            let in_place = !present
+                && GetLastError() == ERROR_NOT_SUPPORTED
+                && GetHandleInformation(sentinel, &mut 0) != 0;
+            let candidate = present.then(|| Handle(candidate));
+            let name = std::env::var("ARX_UNIT_EVENT").unwrap();
+            let reference = Handle(OpenEventW(
+                SYNCHRONIZE,
+                0,
+                wide(std::ffi::OsStr::new(&name)).as_ptr(),
+            ));
+            assert!(!reference.0.is_null(), "sentinel reference unavailable");
+            if in_place {
+                assert_ne!(reference.0, sentinel, "occupied slot vacated during check");
+            }
+            let slot = candidate.as_ref().map(|c| c.0);
+            if let Some(slot) = slot.or(in_place.then_some(sentinel)) {
+                assert_eq!(
+                    CompareObjectHandles(slot, reference.0),
+                    0,
+                    "unintended inherited sentinel object"
+                );
+                println!("ARX-HANDLE-REUSED-DISTINCT");
+            }
+            assert_eq!(GetFileType(GetStdHandle(STD_INPUT_HANDLE)), FILE_TYPE_CHAR);
+            assert_eq!(GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)), FILE_TYPE_PIPE);
+            assert_eq!(GetFileType(GetStdHandle(STD_ERROR_HANDLE)), FILE_TYPE_PIPE);
         }
     }
     pub(crate) const CHILD: &str = "development::windows::tests::fixture_child";

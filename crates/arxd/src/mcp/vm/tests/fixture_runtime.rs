@@ -519,6 +519,632 @@ impl Fixture {
         Ok(receipt(operation.id, None))
     }
 
+    fn finish_non_windows_fixture_build(
+        controller: &Controller,
+        live: &Arc<Mutex<Live>>,
+        artifacts: &Artifacts,
+        worker: &PendingOperation,
+        slots: BuildSlots,
+        spec: BuildRequest<'_>,
+        use_qcow2: bool,
+    ) -> anyhow::Result<()> {
+        let [disk, vars, seed, overlay, verify_vars] = [
+            slots.pair.disk,
+            slots.pair.vars,
+            slots.seed,
+            slots.verification.disk,
+            slots.verification.vars,
+        ];
+        let mut proof = Vec::new();
+        for slot in [disk, vars, seed, overlay, verify_vars] {
+            let file = if use_qcow2 && slot == disk {
+                artifacts.stage(slot, &fixture_qcow2())?
+            } else {
+                artifacts.write(slot)?
+            };
+            controller.build_evidence(worker, slots.id, &[(slot, None), (slot, Some(file))])?;
+            proof.push(file);
+        }
+        for (slot, file) in [seed, overlay, verify_vars].into_iter().zip(&proof[2..]) {
+            artifacts.remove(slot, *file)?;
+        }
+        let pair = [proof[0], proof[1]];
+        let mut registry = live.lock().unwrap();
+        ensure!(
+            controller.finish_build(worker, slots, spec, pair)? == Status::Succeeded,
+            "fixture build interrupted"
+        );
+        registry.templates.insert(slots.id, (slots.pair, pair));
+        Ok(())
+    }
+
+    fn admit_build_work(
+        &mut self,
+        inventory: &VmInventory,
+        registry: &Live,
+        key: RequestId,
+        id: Id,
+        digest: Option<[u8; 32]>,
+    ) -> Outcome<Value> {
+        let controller = inventory.supervisor.controller.clone();
+        let cancel = inventory.supervisor.cancel.clone();
+        let principal = &inventory.principal;
+        let live = self.live.clone();
+        let artifacts = self.artifacts.clone();
+        let recipe = hex::encode(id);
+        let web = id == WEB_RECIPE_ID
+            || inventory.supervisor.recipes[3].is_some_and(|(recipe, _)| recipe == id);
+        let windows = id == Controller::windows_recipe_id();
+        let snapshot_image = self.snapshot_test_media;
+        let (retained, transient) = if web {
+            (WEB_RETAINED, WEB_TRANSIENT)
+        } else if windows && snapshot_image {
+            (WEB_RETAINED, WINDOWS_TRANSIENT)
+        } else if windows {
+            (RETAINED, WINDOWS_TRANSIENT)
+        } else if snapshot_image {
+            (WEB_RETAINED, WEB_TRANSIENT)
+        } else {
+            (RETAINED, TRANSIENT)
+        };
+        let spec = BuildRequest {
+            principal,
+            key,
+            recipe: &recipe,
+            digest: digest.ok_or(NOT_FOUND)?,
+            retained,
+            transient,
+        };
+        let (slots, worker, reference) =
+            match controller.admit_build(spec, HOST, RESOURCES, |template, slots| {
+                let (saved, [disk, vars]) = *registry.templates.get(&template)?;
+                if saved != slots {
+                    return None;
+                }
+                artifacts.verify(slots.disk, disk).ok()?;
+                artifacts.verify(slots.vars, vars).ok()?;
+                Some([disk, vars])
+            })?? {
+                BuildAdmission::Fresh(slots, worker, reference) => (*slots, worker, reference),
+                BuildAdmission::Existing(reference) => return Ok(receipt(reference.id, None)),
+            };
+        let principal = principal.clone();
+        let digest = spec.digest;
+        let hold = self.build_hold.take();
+        let fail_cancelled = self.fail_cancelled;
+        self.jobs.spawn(async move {
+            if !released(hold, &cancel).await {
+                controller.fail_build(&worker, slots, true)?;
+                ensure!(!fail_cancelled, "fixture worker failed");
+                return Ok(());
+            }
+            let spec = BuildRequest {
+                principal: &principal,
+                key,
+                recipe: &recipe,
+                digest,
+                retained,
+                transient,
+            };
+            if windows {
+                let mut registry = live.lock().unwrap();
+                let sealed = controller.finish_windows_fixture_build(
+                    spec,
+                    (slots, worker, reference),
+                    &|slot, bytes| {
+                        if snapshot_image && slot == slots.pair.disk {
+                            artifacts.stage(slot, &fixture_qcow2())
+                        } else {
+                            artifacts.stage(slot, bytes)
+                        }
+                    },
+                    &|slot, proof| artifacts.verify(slot, proof),
+                    &|slot, proof| artifacts.remove(slot, proof),
+                )?;
+                registry.templates.insert(slots.id, sealed);
+                return Ok(());
+            }
+            Self::finish_non_windows_fixture_build(
+                &controller,
+                &live,
+                &artifacts,
+                &worker,
+                slots,
+                spec,
+                web || snapshot_image,
+            )
+        });
+        Ok(receipt(reference.id, None))
+    }
+
+    fn admit_static_create_work(
+        &mut self,
+        inventory: &VmInventory,
+        registry: &Live,
+        action: i64,
+        key: RequestId,
+        id: Id,
+        name: &crate::vm::static_web::StaticName,
+    ) -> Outcome<Value> {
+        use crate::vm::static_web::FullCopyReservation;
+        let controller = inventory.supervisor.controller.clone();
+        let cancel = inventory.supervisor.cancel.clone();
+        let principal = &inventory.principal;
+        let live = self.live.clone();
+        let artifacts = self.artifacts.clone();
+        let (golden, proof) = registry
+            .templates
+            .get(&id)
+            .copied()
+            .ok_or(STATE_UNAVAILABLE)?;
+        let disk = FullCopyReservation {
+            qcow2_bytes: proof[0].pin.size,
+            qcow2_growth_bytes: 1 << 20,
+            vars_bytes: proof[1].pin.size,
+            staging_bytes: 65_536,
+            metadata_bytes: 4096,
+        }
+        .checked_claim()
+        .ok_or(Fault::new("disk"))?;
+        let binding = crate::store::vm::Binding {
+            principal,
+            key,
+            subject: static_subject(id, name),
+            action,
+        };
+        let (vm, slots, worker, reference) = match controller.admit_static(
+            &binding,
+            name,
+            id,
+            (golden, proof),
+            (
+                WEB_DIGEST,
+                inventory
+                    .supervisor
+                    .static_selection()
+                    .and_then(|selected| selected.fixture_evidence()),
+            ),
+            disk,
+            self.host,
+            RESOURCES,
+        )? {
+            Ok(admitted) => admitted,
+            Err(reason) => return inventory.refuse(action, None, reason.into()),
+        };
+        let hold = self.static_hold.take();
+        let fault = self.static_fault.take();
+        let origins = self.origins.clone();
+        let probe_delay_ms = self.probe_delay_ms.clone();
+        self.jobs.spawn(async move {
+            let copied = if released(hold, &cancel).await {
+                copy_and_provision(
+                    &artifacts,
+                    (golden, proof),
+                    slots,
+                    fault,
+                    &cancel,
+                    probe_delay_ms,
+                )
+                .await
+            } else {
+                Err(CopyFailure::untouched(FailureReason::Cancelled))
+            };
+            let outcome = copied
+                .as_ref()
+                .map(|(pair, _)| *pair)
+                .map_err(|failure| *failure);
+            let mut registry = live.lock().unwrap();
+            let status = controller.finish_static(&worker, slots, outcome)?;
+            if status == Status::Succeeded
+                && let Ok((pair, origin)) = copied
+            {
+                let origin = Arc::new(origin);
+                origins
+                    .lock()
+                    .unwrap()
+                    .insert(slots.disk.generation, origin.clone());
+                registry
+                    .static_instances
+                    .insert(vm, ((slots, pair), origin));
+            }
+            Ok(())
+        });
+        Ok(receipt(reference.id, None))
+    }
+
+    fn admit_create_work(
+        &mut self,
+        inventory: &VmInventory,
+        registry: &Live,
+        key: RequestId,
+        id: Id,
+        ttl: u64,
+    ) -> Outcome<Value> {
+        let controller = inventory.supervisor.controller.clone();
+        let principal = &inventory.principal;
+        let live = self.live.clone();
+        let artifacts = self.artifacts.clone();
+        let (golden, proof) = registry
+            .templates
+            .get(&id)
+            .copied()
+            .ok_or(STATE_UNAVAILABLE)?;
+        artifacts.verify(golden.disk, proof[0])?;
+        artifacts.verify(golden.vars, proof[1])?;
+        let snapshot_image = self.snapshot_test_media;
+        let request = Request {
+            principal,
+            request_id: key,
+            vm: [0; 16],
+            disk: if snapshot_image {
+                WEB_RETAINED
+            } else {
+                RETAINED
+            },
+            operation: Operation::Clone {
+                template: id,
+                lease_seconds: Some(ttl),
+            },
+        };
+        let (vm, slots, worker, reference) = match controller
+            .admit_linked_clone(request, HOST, RESOURCES, golden, proof)??
+        {
+            CloneAdmission::Fresh(vm, slots, worker, reference) => (vm, slots, worker, reference),
+            CloneAdmission::Existing(reference) => {
+                return Ok(receipt(
+                    reference.id,
+                    controller
+                        .operation_status(principal, reference.id)??
+                        .expires_at_ms,
+                ));
+            }
+        };
+        let expires = controller
+            .operation_status(principal, reference.id)??
+            .expires_at_ms;
+        self.jobs.spawn(async move {
+            let disk = if snapshot_image {
+                artifacts.stage(slots.disk, &fixture_snapshot_overlay(golden.disk))?
+            } else {
+                artifacts.write(slots.disk)?
+            };
+            let pair = [disk, artifacts.write(slots.vars)?];
+            let mut registry = live.lock().unwrap();
+            ensure!(
+                controller.finish_linked_clone(&worker, slots, Some(pair))? == Status::Succeeded,
+                "fixture clone interrupted"
+            );
+            registry.instances.insert(vm, (slots, pair));
+            Ok(())
+        });
+        Ok(receipt(reference.id, expires))
+    }
+
+    fn rehydrate_start_custody(
+        &self,
+        inventory: &VmInventory,
+        registry: &mut Live,
+        action: i64,
+        vm: Id,
+    ) -> Outcome<()> {
+        let controller = &inventory.supervisor.controller;
+        let principal = &inventory.principal;
+        if !controller
+            .foreground_static_rows(principal, Some(vm), None, 1)?
+            .is_empty()
+        {
+            match controller.static_custody(principal, vm)? {
+                Some((slots, evidence, origin_generation)) => {
+                    let origin = registry
+                        .static_instances
+                        .get(&vm)
+                        .filter(|(_, existing)| existing.generation == origin_generation)
+                        .map(|(_, existing)| existing.clone())
+                        .or_else(|| {
+                            self.origins
+                                .lock()
+                                .unwrap()
+                                .get(&origin_generation)
+                                .cloned()
+                        })
+                        .map_or_else(
+                            || {
+                                let origin = Arc::new(FixtureOrigin::with_probe_delay(
+                                    origin_generation,
+                                    self.probe_delay_ms.clone(),
+                                )?);
+                                self.origins
+                                    .lock()
+                                    .unwrap()
+                                    .insert(origin_generation, origin.clone());
+                                Ok::<_, anyhow::Error>(origin)
+                            },
+                            Ok,
+                        )
+                        .map_err(|_| STATE_UNAVAILABLE)?;
+                    registry
+                        .static_instances
+                        .insert(vm, ((slots, evidence), origin));
+                }
+                None => return inventory.refuse(action, Some(vm), Refusal::NotReady.into()),
+            }
+        } else if controller.has_test_generation(principal, vm)? {
+            match controller.test_custody(principal, vm)? {
+                Some(pair) => {
+                    registry.instances.insert(vm, pair);
+                }
+                None => return inventory.refuse(action, Some(vm), Refusal::NotReady.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn spawn_fixture_start(
+        &mut self,
+        inventory: &VmInventory,
+        registry: &Live,
+        worker: PendingOperation,
+        working: Working,
+        vm: Id,
+        writer_epoch: Id,
+    ) {
+        let controller = inventory.supervisor.controller.clone();
+        let cancel = inventory.supervisor.cancel.clone();
+        let live = self.live.clone();
+        let artifacts = self.artifacts.clone();
+        let static_pair = registry.static_instances.get(&vm).cloned();
+        let test_pair = registry.instances.get(&vm).copied();
+        self.jobs.spawn(async move {
+            let _working = working;
+            let boot = if let Some((pair, identity)) = static_pair {
+                Boot::start_static(&artifacts, pair, &identity, &cancel).await
+            } else {
+                let verified = test_pair
+                    .map(|(slots, [disk, vars])| {
+                        artifacts.verify(slots.disk, disk)?;
+                        artifacts.verify(slots.vars, vars)
+                    })
+                    .transpose();
+                match verified {
+                    Ok(_) => Boot::start(&cancel)
+                        .await
+                        .map_err(|_| FixtureBootFault::at(FixtureBootStage::QmpGuestReadiness)),
+                    Err(_) => Err(FixtureBootFault::at(FixtureBootStage::ArtifactHold)),
+                }
+            };
+            match boot {
+                Ok(mut boot) => {
+                    boot.writer_epoch = writer_epoch;
+                    let settled = {
+                        let mut registry = live.lock().unwrap();
+                        if controller.finish(&worker, Completion::Succeeded)? == Status::Succeeded {
+                            registry.boot_failures.remove(&vm);
+                            registry.boots.insert(vm, Slot::Idle(Box::new(boot)));
+                            None
+                        } else {
+                            Some(boot)
+                        }
+                    };
+                    if let Some(boot) = settled {
+                        boot.release().await?;
+                    }
+                }
+                Err(fault) => {
+                    {
+                        let mut registry = live.lock().unwrap();
+                        match fault.stage {
+                            Some(stage) => {
+                                registry.boot_failures.insert(vm, stage);
+                            }
+                            None => {
+                                registry.boot_failures.remove(&vm);
+                            }
+                        }
+                    }
+                    controller.finish_with_cause(
+                        &worker,
+                        Completion::CleanupUnconfirmed,
+                        Some(FailureReason::BootFailed),
+                    )?;
+                }
+            }
+            Ok(())
+        });
+    }
+
+    fn spawn_fixture_script(
+        &mut self,
+        inventory: &VmInventory,
+        registry: &mut Live,
+        mut worker: PendingOperation,
+        working: Working,
+        vm: Id,
+        script_call: (String, u32),
+    ) {
+        let (script, seconds) = script_call;
+        let Some(Slot::Idle(boot)) = registry.boots.insert(vm, Slot::Exchanging) else {
+            unreachable!("idle channel checked under the fixture gate");
+        };
+        let mut boot = *boot;
+        let hold = self.script_hold.take();
+        let supervisor = inventory.supervisor.clone();
+        let controller = supervisor.controller.clone();
+        let cancel = supervisor.cancel.clone();
+        let live = self.live.clone();
+        worker.extend_deadline_for_test(Duration::from_secs(6));
+        self.jobs.spawn(async move {
+            let _working = working;
+            let result = if released(hold, &cancel).await {
+                boot.channel.run_script(&cancel, script, seconds).await.ok()
+            } else {
+                None
+            };
+            let result = result.and_then(|(status, code)| guest_result(status, code));
+            let retired = if let Some(result) = result {
+                let mut registry = live.lock().unwrap();
+                if matches!(
+                    controller.finish_script(&worker, result)?,
+                    Status::Succeeded | Status::Failed
+                ) {
+                    registry.boots.insert(vm, Slot::Idle(Box::new(boot)));
+                    None
+                } else {
+                    registry.boots.remove(&vm);
+                    Some(boot)
+                }
+            } else {
+                live.lock().unwrap().boots.remove(&vm);
+                controller.finish_with_cause(
+                    &worker,
+                    Completion::CleanupUnconfirmed,
+                    Some(FailureReason::ExecutionUnknown),
+                )?;
+                Some(boot)
+            };
+            if let Some(boot) = retired {
+                if let Some(origin) = &boot.publish_origin {
+                    origin.retired.retire();
+                }
+                supervisor.publisher.stop_local(Some(vm)).await;
+                boot.release().await?;
+            }
+            Ok(())
+        });
+    }
+
+    fn settle_released_stop_pair(
+        controller: &Controller,
+        live: &Mutex<Live>,
+        artifacts: &Artifacts,
+        worker: &PendingOperation,
+        target: (Id, Id, Option<Pair>),
+        disposition: (runtime::StopDisposition, FailureReason, bool),
+    ) -> Result<()> {
+        let (vm, writer_epoch, pair) = target;
+        let (stop_disposition, err_reason, require_succeeded) = disposition;
+        match pair.map(|pair| artifacts.released_pair(pair)).transpose() {
+            Ok(Some((held, pair))) => {
+                let mut live = live.lock().unwrap();
+                let status = controller.finish_fixture_stop(
+                    worker,
+                    vm,
+                    writer_epoch,
+                    Some(pair),
+                    stop_disposition,
+                )?;
+                if !require_succeeded || status == Status::Succeeded {
+                    if let Some((current, _)) = live.static_instances.get_mut(&vm) {
+                        *current = pair;
+                    } else {
+                        live.instances.insert(vm, pair);
+                    }
+                }
+                drop(held);
+            }
+            Ok(None) => {
+                controller.finish_fixture_stop(worker, vm, writer_epoch, None, stop_disposition)?;
+            }
+            Err(_) => {
+                controller.finish_with_cause(
+                    worker,
+                    Completion::CleanupUnconfirmed,
+                    Some(err_reason),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn spawn_fixture_stop(
+        &mut self,
+        inventory: &VmInventory,
+        registry: &mut Live,
+        worker: PendingOperation,
+        working: Working,
+        vm: Id,
+    ) {
+        let boot = match registry.boots.remove(&vm) {
+            Some(Slot::Idle(boot)) => Some(*boot),
+            Some(Slot::Exchanging) | None => None,
+        };
+        let writer_epoch = boot.as_ref().map_or([0; 16], |boot| boot.writer_epoch);
+        let dirty = registry.dirty_stop.remove(&vm);
+        if let Some(origin) = boot.as_ref().and_then(|boot| boot.publish_origin.as_ref()) {
+            origin.retired.retire();
+        }
+        let pair = registry
+            .static_instances
+            .get(&vm)
+            .map(|(pair, _)| *pair)
+            .or_else(|| registry.instances.get(&vm).copied());
+        let supervisor = inventory.supervisor.clone();
+        let controller = inventory.supervisor.controller.clone();
+        let live = self.live.clone();
+        let artifacts = self.artifacts.clone();
+        let selected_static = self.static_compose;
+        self.jobs.spawn(async move {
+            let _working = working;
+            let local = supervisor.publisher.stop_local(Some(vm)).await;
+            if selected_static {
+                supervisor.publisher.retire_boot(&controller, vm).await?;
+            }
+            if dirty && let Some(boot) = boot {
+                boot.release().await?;
+                if local {
+                    return Self::settle_released_stop_pair(
+                        &controller,
+                        &live,
+                        &artifacts,
+                        &worker,
+                        (vm, writer_epoch, pair),
+                        (
+                            runtime::StopDisposition::DirtyRelease,
+                            FailureReason::DirtyStop,
+                            false,
+                        ),
+                    );
+                }
+                controller.finish_with_cause(
+                    &worker,
+                    Completion::CleanupUnconfirmed,
+                    Some(FailureReason::DirtyStop),
+                )?;
+                anyhow::bail!("publication stop unconfirmed");
+            }
+            let (completion, cause) = match boot {
+                Some(boot) => match boot.stop().await {
+                    Ok(()) => (Completion::Succeeded, None),
+                    Err(_) => (
+                        Completion::CleanupUnconfirmed,
+                        Some(FailureReason::DirtyStop),
+                    ),
+                },
+                None => (Completion::CleanupUnconfirmed, None),
+            };
+            if local && completion == Completion::Succeeded {
+                Self::settle_released_stop_pair(
+                    &controller,
+                    &live,
+                    &artifacts,
+                    &worker,
+                    (vm, writer_epoch, pair),
+                    (
+                        runtime::StopDisposition::CleanRelease,
+                        FailureReason::CleanupUnconfirmed,
+                        true,
+                    ),
+                )?;
+            } else {
+                controller.finish_with_cause(&worker, completion, cause)?;
+            }
+            if local {
+                Ok(())
+            } else {
+                anyhow::bail!("publication stop unconfirmed")
+            }
+        });
+    }
+
     pub(super) fn admit(
         &mut self,
         inventory: &VmInventory,
@@ -534,8 +1160,6 @@ impl Fixture {
             return inventory.refuse(action, mutation.vm(), Refusal::PendingFull.into());
         }
         if let Work::Script(..) = mutation.work {
-            // The controller already proved a running owned generation
-            // with no pending operation; this checks the live channel.
             match self.live.lock().unwrap().boots.get(&mutation.id) {
                 Some(Slot::Idle(_)) => {}
                 Some(Slot::Exchanging) => {
@@ -545,271 +1169,19 @@ impl Fixture {
             }
         }
         let controller = inventory.supervisor.controller.clone();
-        let cancel = inventory.supervisor.cancel.clone();
         let principal = &inventory.principal;
         let Mutation { key, id, work } = mutation;
         let live = self.live.clone();
-        let artifacts = self.artifacts.clone();
-        let mut registry = self.live.lock().unwrap();
+        let mut registry = live.lock().unwrap();
         if registry.release_pending.contains(&id) {
             return inventory.refuse(action, Some(id), Refusal::CleanupUnconfirmed.into());
         }
         let (operation, vm) = match work {
-            Work::Build => {
-                let recipe = hex::encode(id);
-                let web = id == WEB_RECIPE_ID
-                    || inventory.supervisor.recipes[3].is_some_and(|(recipe, _)| recipe == id);
-                let windows = id == Controller::windows_recipe_id();
-                let snapshot_image = self.snapshot_test_media;
-                let (retained, transient) = if web {
-                    (WEB_RETAINED, WEB_TRANSIENT)
-                } else if windows && snapshot_image {
-                    (WEB_RETAINED, WINDOWS_TRANSIENT)
-                } else if windows {
-                    (RETAINED, WINDOWS_TRANSIENT)
-                } else if snapshot_image {
-                    (WEB_RETAINED, WEB_TRANSIENT)
-                } else {
-                    (RETAINED, TRANSIENT)
-                };
-                let spec = BuildRequest {
-                    principal,
-                    key,
-                    recipe: &recipe,
-                    digest: digest.ok_or(NOT_FOUND)?,
-                    retained,
-                    transient,
-                };
-                let (slots, worker, reference) =
-                    match controller.admit_build(spec, HOST, RESOURCES, |template, slots| {
-                        let (saved, [disk, vars]) = *registry.templates.get(&template)?;
-                        if saved != slots {
-                            return None;
-                        }
-                        artifacts.verify(slots.disk, disk).ok()?;
-                        artifacts.verify(slots.vars, vars).ok()?;
-                        Some([disk, vars])
-                    })?? {
-                        BuildAdmission::Fresh(slots, worker, reference) => {
-                            (*slots, worker, reference)
-                        }
-                        BuildAdmission::Existing(reference) => {
-                            return Ok(receipt(reference.id, None));
-                        }
-                    };
-                let principal = principal.clone();
-                let digest = spec.digest;
-                let hold = self.build_hold.take();
-                let fail_cancelled = self.fail_cancelled;
-                self.jobs.spawn(async move {
-                    if !released(hold, &cancel).await {
-                        controller.fail_build(&worker, slots, true)?;
-                        ensure!(!fail_cancelled, "fixture worker failed");
-                        return Ok(());
-                    }
-                    let spec = BuildRequest {
-                        principal: &principal,
-                        key,
-                        recipe: &recipe,
-                        digest,
-                        retained,
-                        transient,
-                    };
-                    if windows {
-                        let mut registry = live.lock().unwrap();
-                        let sealed = controller.finish_windows_fixture_build(
-                            spec,
-                            (slots, worker, reference),
-                            &|slot, bytes| {
-                                if snapshot_image && slot == slots.pair.disk {
-                                    artifacts.stage(slot, &fixture_qcow2())
-                                } else {
-                                    artifacts.stage(slot, bytes)
-                                }
-                            },
-                            &|slot, proof| artifacts.verify(slot, proof),
-                            &|slot, proof| artifacts.remove(slot, proof),
-                        )?;
-                        registry.templates.insert(slots.id, sealed);
-                        return Ok(());
-                    }
-                    let [disk, vars, seed, overlay, verify_vars] = [
-                        slots.pair.disk,
-                        slots.pair.vars,
-                        slots.seed,
-                        slots.verification.disk,
-                        slots.verification.vars,
-                    ];
-                    let mut proof = Vec::new();
-                    for slot in [disk, vars, seed, overlay, verify_vars] {
-                        let file = if (web || snapshot_image) && slot == disk {
-                            artifacts.stage(slot, &fixture_qcow2())?
-                        } else {
-                            artifacts.write(slot)?
-                        };
-                        controller.build_evidence(
-                            &worker,
-                            slots.id,
-                            &[(slot, None), (slot, Some(file))],
-                        )?;
-                        proof.push(file);
-                    }
-                    for (slot, file) in [seed, overlay, verify_vars].into_iter().zip(&proof[2..]) {
-                        artifacts.remove(slot, *file)?;
-                    }
-                    let pair = [proof[0], proof[1]];
-                    let mut registry = live.lock().unwrap();
-                    ensure!(
-                        controller.finish_build(&worker, slots, spec, pair)? == Status::Succeeded,
-                        "fixture build interrupted"
-                    );
-                    registry.templates.insert(slots.id, (slots.pair, pair));
-                    Ok(())
-                });
-                return Ok(receipt(reference.id, None));
-            }
+            Work::Build => return self.admit_build_work(inventory, &registry, key, id, digest),
             Work::StaticCreate(ref name) => {
-                use crate::vm::static_web::FullCopyReservation;
-                let (golden, proof) = registry
-                    .templates
-                    .get(&id)
-                    .copied()
-                    .ok_or(STATE_UNAVAILABLE)?;
-                let disk = FullCopyReservation {
-                    qcow2_bytes: proof[0].pin.size,
-                    qcow2_growth_bytes: 1 << 20,
-                    vars_bytes: proof[1].pin.size,
-                    staging_bytes: 65_536,
-                    metadata_bytes: 4096,
-                }
-                .checked_claim()
-                .ok_or(Fault::new("disk"))?;
-                let binding = crate::store::vm::Binding {
-                    principal,
-                    key,
-                    subject: static_subject(id, name),
-                    action,
-                };
-                let (vm, slots, worker, reference) = match controller.admit_static(
-                    &binding,
-                    name,
-                    id,
-                    (golden, proof),
-                    (
-                        WEB_DIGEST,
-                        inventory
-                            .supervisor
-                            .static_selection()
-                            .and_then(|selected| selected.fixture_evidence()),
-                    ),
-                    disk,
-                    self.host,
-                    RESOURCES,
-                )? {
-                    Ok(admitted) => admitted,
-                    Err(reason) => return inventory.refuse(action, None, reason.into()),
-                };
-                let hold = self.static_hold.take();
-                let fault = self.static_fault.take();
-                let origins = self.origins.clone();
-                let probe_delay_ms = self.probe_delay_ms.clone();
-                self.jobs.spawn(async move {
-                    let copied = if released(hold, &cancel).await {
-                        copy_and_provision(
-                            &artifacts,
-                            (golden, proof),
-                            slots,
-                            fault,
-                            &cancel,
-                            probe_delay_ms,
-                        )
-                        .await
-                    } else {
-                        // Cancelled before any effect on the candidate.
-                        Err(CopyFailure::untouched(FailureReason::Cancelled))
-                    };
-                    let outcome = copied
-                        .as_ref()
-                        .map(|(pair, _)| *pair)
-                        .map_err(|failure| *failure);
-                    let mut registry = live.lock().unwrap();
-                    let status = controller.finish_static(&worker, slots, outcome)?;
-                    if status == Status::Succeeded
-                        && let Ok((pair, origin)) = copied
-                    {
-                        let origin = Arc::new(origin);
-                        origins
-                            .lock()
-                            .unwrap()
-                            .insert(slots.disk.generation, origin.clone());
-                        registry
-                            .static_instances
-                            .insert(vm, ((slots, pair), origin));
-                    }
-                    Ok(())
-                });
-                return Ok(receipt(reference.id, None));
+                return self.admit_static_create_work(inventory, &registry, action, key, id, name);
             }
-            Work::Create(ttl) => {
-                // The controller precheck proved the sealed template.
-                let (golden, proof) = registry
-                    .templates
-                    .get(&id)
-                    .copied()
-                    .ok_or(STATE_UNAVAILABLE)?;
-                artifacts.verify(golden.disk, proof[0])?;
-                artifacts.verify(golden.vars, proof[1])?;
-                let snapshot_image = self.snapshot_test_media;
-                let request = Request {
-                    principal,
-                    request_id: key,
-                    vm: [0; 16],
-                    disk: if snapshot_image {
-                        WEB_RETAINED
-                    } else {
-                        RETAINED
-                    },
-                    operation: Operation::Clone {
-                        template: id,
-                        lease_seconds: Some(ttl),
-                    },
-                };
-                let (vm, slots, worker, reference) = match controller
-                    .admit_linked_clone(request, HOST, RESOURCES, golden, proof)??
-                {
-                    CloneAdmission::Fresh(vm, slots, worker, reference) => {
-                        (vm, slots, worker, reference)
-                    }
-                    CloneAdmission::Existing(reference) => {
-                        return Ok(receipt(
-                            reference.id,
-                            controller
-                                .operation_status(principal, reference.id)??
-                                .expires_at_ms,
-                        ));
-                    }
-                };
-                let expires = controller
-                    .operation_status(principal, reference.id)??
-                    .expires_at_ms;
-                self.jobs.spawn(async move {
-                    let disk = if snapshot_image {
-                        artifacts.stage(slots.disk, &fixture_snapshot_overlay(golden.disk))?
-                    } else {
-                        artifacts.write(slots.disk)?
-                    };
-                    let pair = [disk, artifacts.write(slots.vars)?];
-                    let mut registry = live.lock().unwrap();
-                    ensure!(
-                        controller.finish_linked_clone(&worker, slots, Some(pair))?
-                            == Status::Succeeded,
-                        "fixture clone interrupted"
-                    );
-                    registry.instances.insert(vm, (slots, pair));
-                    Ok(())
-                });
-                return Ok(receipt(reference.id, expires));
-            }
+            Work::Create(ttl) => return self.admit_create_work(inventory, &registry, key, id, ttl),
             Work::Extend(ttl) => {
                 let end = controller.extend_lease(principal, id, key, ttl)??;
                 let replay = controller
@@ -838,65 +1210,9 @@ impl Fixture {
             disk: DiskClaim::default(),
         };
         if matches!(work, Work::Start) {
-            if !controller
-                .foreground_static_rows(principal, Some(vm), None, 1)?
-                .is_empty()
-            {
-                // Always rehydrate the committed pair from durable custody
-                // records, preserving host-side FixtureOrigin trust when
-                // already loaded in this process.
-                match controller.static_custody(principal, vm)? {
-                    Some((slots, evidence, origin_generation)) => {
-                        let origin = registry
-                            .static_instances
-                            .get(&vm)
-                            .filter(|(_, existing)| existing.generation == origin_generation)
-                            .map(|(_, existing)| existing.clone())
-                            .or_else(|| {
-                                self.origins
-                                    .lock()
-                                    .unwrap()
-                                    .get(&origin_generation)
-                                    .cloned()
-                            })
-                            .map_or_else(
-                                || {
-                                    let origin = Arc::new(FixtureOrigin::with_probe_delay(
-                                        origin_generation,
-                                        self.probe_delay_ms.clone(),
-                                    )?);
-                                    self.origins
-                                        .lock()
-                                        .unwrap()
-                                        .insert(origin_generation, origin.clone());
-                                    Ok::<_, anyhow::Error>(origin)
-                                },
-                                Ok,
-                            )
-                            .map_err(|_| STATE_UNAVAILABLE)?;
-                        registry
-                            .static_instances
-                            .insert(vm, ((slots, evidence), origin));
-                    }
-                    None => {
-                        return inventory.refuse(action, Some(vm), Refusal::NotReady.into());
-                    }
-                }
-            } else if controller.has_test_generation(principal, vm)? {
-                // Always rehydrate the committed TEST pair from durable
-                // custody records so reopen or crash-after-commit never
-                // bypasses paired file verification before boot.
-                match controller.test_custody(principal, vm)? {
-                    Some(pair) => {
-                        registry.instances.insert(vm, pair);
-                    }
-                    None => {
-                        return inventory.refuse(action, Some(vm), Refusal::NotReady.into());
-                    }
-                }
-            }
+            self.rehydrate_start_custody(inventory, &mut registry, action, vm)?;
         }
-        let mut worker = match controller.admit(&request, self.host, RESOURCES)? {
+        let worker = match controller.admit(&request, self.host, RESOURCES)? {
             Admission::Admitted(worker) => worker,
             Admission::Existing(prior) => {
                 return Ok(receipt(
@@ -908,260 +1224,25 @@ impl Fixture {
         };
         let activity = worker.activity_id();
         let operation_id = controller.foreground_operation_ref(principal, activity)?;
-        // Registered synchronously with the committed admission; the
-        // guard leaves the reaper's offline proof closed until joined.
         registry.working.insert(vm);
         let working = Working(live.clone(), self.live_changed.clone(), vm);
         match work {
             Work::Start => {
-                let controller = controller.clone();
-                let static_pair = registry.static_instances.get(&vm).cloned();
-                let test_pair = registry.instances.get(&vm).copied();
-                let writer_epoch = operation_id;
-                self.jobs.spawn(async move {
-                    let _working = working;
-                    let boot = if let Some((pair, identity)) = static_pair {
-                        Boot::start_static(&artifacts, pair, &identity, &cancel).await
-                    } else {
-                        let verified = test_pair
-                            .map(|(slots, [disk, vars])| {
-                                artifacts.verify(slots.disk, disk)?;
-                                artifacts.verify(slots.vars, vars)
-                            })
-                            .transpose();
-                        match verified {
-                            Ok(_) => Boot::start(&cancel).await.map_err(|_| {
-                                FixtureBootFault::at(FixtureBootStage::QmpGuestReadiness)
-                            }),
-                            Err(_) => Err(FixtureBootFault::at(FixtureBootStage::ArtifactHold)),
-                        }
-                    };
-                    match boot {
-                        Ok(mut boot) => {
-                            boot.writer_epoch = writer_epoch;
-                            // Publish ready only if this worker's settlement
-                            // won; a worker that lost to expiry or shutdown
-                            // is reaped without a ready boot.
-                            let settled = {
-                                let mut registry = live.lock().unwrap();
-                                let status = controller.finish(&worker, Completion::Succeeded)?;
-                                if status == Status::Succeeded {
-                                    registry.boot_failures.remove(&vm);
-                                    registry.boots.insert(vm, Slot::Idle(Box::new(boot)));
-                                    None
-                                } else {
-                                    Some(boot)
-                                }
-                            };
-                            if let Some(boot) = settled {
-                                boot.release().await?;
-                            }
-                        }
-                        Err(fault) => {
-                            {
-                                let mut registry = live.lock().unwrap();
-                                match fault.stage {
-                                    Some(stage) => {
-                                        registry.boot_failures.insert(vm, stage);
-                                    }
-                                    None => {
-                                        registry.boot_failures.remove(&vm);
-                                    }
-                                }
-                            }
-                            controller.finish_with_cause(
-                                &worker,
-                                Completion::CleanupUnconfirmed,
-                                Some(FailureReason::BootFailed),
-                            )?;
-                        }
-                    }
-                    Ok(())
-                });
+                self.spawn_fixture_start(inventory, &registry, worker, working, vm, operation_id);
             }
-            Work::Stop => {
-                let boot = match registry.boots.remove(&vm) {
-                    Some(Slot::Idle(boot)) => Some(*boot),
-                    Some(Slot::Exchanging) | None => None,
-                };
-                let writer_epoch = boot.as_ref().map(|boot| boot.writer_epoch);
-                let dirty = registry.dirty_stop.remove(&vm);
-                if let Some(origin) = boot.as_ref().and_then(|boot| boot.publish_origin.as_ref()) {
-                    origin.retired.retire();
-                }
-                let pair = registry
-                    .static_instances
-                    .get(&vm)
-                    .map(|(pair, _)| *pair)
-                    .or_else(|| registry.instances.get(&vm).copied());
-                let supervisor = inventory.supervisor.clone();
-                let controller = controller.clone();
-                let selected_static = self.static_compose;
-                self.jobs.spawn(async move {
-                    let _working = working;
-                    let local = supervisor.publisher.stop_local(Some(vm)).await;
-                    if selected_static {
-                        supervisor.publisher.retire_boot(&controller, vm).await?;
-                    }
-                    if dirty && let Some(boot) = boot {
-                        boot.release().await?;
-                        if local {
-                            match pair.map(|pair| artifacts.released_pair(pair)).transpose() {
-                                Ok(Some((held, pair))) => {
-                                    let mut live = live.lock().unwrap();
-                                    controller.finish_fixture_stop(
-                                        &worker,
-                                        vm,
-                                        writer_epoch.unwrap_or([0; 16]),
-                                        Some(pair),
-                                        runtime::StopDisposition::DirtyRelease,
-                                    )?;
-                                    if let Some((current, _)) = live.static_instances.get_mut(&vm) {
-                                        *current = pair;
-                                    } else {
-                                        live.instances.insert(vm, pair);
-                                    }
-                                    drop(held);
-                                }
-                                Ok(None) => {
-                                    controller.finish_fixture_stop(
-                                        &worker,
-                                        vm,
-                                        writer_epoch.unwrap_or([0; 16]),
-                                        None,
-                                        runtime::StopDisposition::DirtyRelease,
-                                    )?;
-                                }
-                                Err(_) => {
-                                    controller.finish_with_cause(
-                                        &worker,
-                                        Completion::CleanupUnconfirmed,
-                                        Some(FailureReason::DirtyStop),
-                                    )?;
-                                }
-                            }
-                            return Ok(());
-                        }
-                        controller.finish_with_cause(
-                            &worker,
-                            Completion::CleanupUnconfirmed,
-                            Some(FailureReason::DirtyStop),
-                        )?;
-                        anyhow::bail!("publication stop unconfirmed");
-                    }
-                    // A failed powerdown is a known dirty stop; a missing
-                    // boot leaves the cause unknown.
-                    let (completion, cause) = match boot {
-                        Some(boot) => match boot.stop().await {
-                            Ok(()) => (Completion::Succeeded, None),
-                            Err(_) => (
-                                Completion::CleanupUnconfirmed,
-                                Some(FailureReason::DirtyStop),
-                            ),
-                        },
-                        None => (Completion::CleanupUnconfirmed, None),
-                    };
-                    if local && completion == Completion::Succeeded {
-                        match pair.map(|pair| artifacts.released_pair(pair)).transpose() {
-                            Ok(Some((held, pair))) => {
-                                let mut live = live.lock().unwrap();
-                                if controller.finish_fixture_stop(
-                                    &worker,
-                                    vm,
-                                    writer_epoch.unwrap_or([0; 16]),
-                                    Some(pair),
-                                    runtime::StopDisposition::CleanRelease,
-                                )? == Status::Succeeded
-                                {
-                                    if let Some((current, _)) = live.static_instances.get_mut(&vm) {
-                                        *current = pair;
-                                    } else {
-                                        live.instances.insert(vm, pair);
-                                    }
-                                }
-                                drop(held);
-                            }
-                            Ok(None) => {
-                                controller.finish_fixture_stop(
-                                    &worker,
-                                    vm,
-                                    writer_epoch.unwrap_or([0; 16]),
-                                    None,
-                                    runtime::StopDisposition::CleanRelease,
-                                )?;
-                            }
-                            Err(_) => {
-                                controller.finish_with_cause(
-                                    &worker,
-                                    Completion::CleanupUnconfirmed,
-                                    Some(FailureReason::CleanupUnconfirmed),
-                                )?;
-                            }
-                        }
-                    } else {
-                        controller.finish_with_cause(&worker, completion, cause)?;
-                    }
-                    if local {
-                        Ok(())
-                    } else {
-                        anyhow::bail!("publication stop unconfirmed")
-                    }
-                });
-            }
+            Work::Stop => self.spawn_fixture_stop(inventory, &mut registry, worker, working, vm),
             Work::Script(script, seconds) => {
-                let Some(Slot::Idle(boot)) = registry.boots.insert(vm, Slot::Exchanging) else {
-                    unreachable!("idle channel checked under the fixture gate");
-                };
-                let mut boot = *boot;
-                let hold = self.script_hold.take();
-                let supervisor = inventory.supervisor.clone();
-                worker.extend_deadline_for_test(Duration::from_secs(6));
-                let controller = controller.clone();
-                self.jobs.spawn(async move {
-                    let _working = working;
-                    let result = if released(hold, &cancel).await {
-                        boot.channel.run_script(&cancel, script, seconds).await.ok()
-                    } else {
-                        None
-                    };
-                    let result = result.and_then(|(status, code)| guest_result(status, code));
-                    // A trustworthy result that won settlement returns the
-                    // exchange slot; anything else retires the boot.
-                    let retired = if let Some(result) = result {
-                        let mut registry = live.lock().unwrap();
-                        let status = controller.finish_script(&worker, result)?;
-                        if matches!(status, Status::Succeeded | Status::Failed) {
-                            registry.boots.insert(vm, Slot::Idle(Box::new(boot)));
-                            None
-                        } else {
-                            registry.boots.remove(&vm);
-                            Some(boot)
-                        }
-                    } else {
-                        // The guest result was lost: execution unknown.
-                        live.lock().unwrap().boots.remove(&vm);
-                        controller.finish_with_cause(
-                            &worker,
-                            Completion::CleanupUnconfirmed,
-                            Some(FailureReason::ExecutionUnknown),
-                        )?;
-                        Some(boot)
-                    };
-                    if let Some(boot) = retired {
-                        if let Some(origin) = &boot.publish_origin {
-                            origin.retired.retire();
-                        }
-                        supervisor.publisher.stop_local(Some(vm)).await;
-                        boot.release().await?;
-                    }
-                    Ok(())
-                });
+                self.spawn_fixture_script(
+                    inventory,
+                    &mut registry,
+                    worker,
+                    working,
+                    vm,
+                    (script, seconds),
+                );
             }
             _ => unreachable!("handled before VM admission"),
         }
-        Ok(receipt(
-            controller.foreground_operation_ref(principal, activity)?,
-            None,
-        ))
+        Ok(receipt(operation_id, None))
     }
 }

@@ -304,17 +304,7 @@ impl ServerHandler for Inventory {
             Some(e) => e.checkpoint(crate::development::Checkpoint::Entry).await,
             None => None,
         };
-        let principal = self
-            .principal
-            .as_ref()
-            .or_else(|| {
-                context
-                    .extensions
-                    .get::<axum::http::request::Parts>()
-                    .and_then(|p| p.extensions.get::<Principal>())
-            })
-            .ok_or_else(|| ErrorData::internal_error("authentication context unavailable", None))?;
-        // Never persist attacker-provided tool names or arguments.
+        let principal = self.resolve_principal(&context)?;
         let label = match request.name.as_ref() {
             "run_command" => "run_command",
             "discover_tools" => "discover_tools",
@@ -322,19 +312,7 @@ impl ServerHandler for Inventory {
             "list_activity" => "list_activity",
             _ => "unknown_tool",
         };
-        // A foreground executor admits each handler before any activity access
-        // and holds the admission through its terminal commit. The SDK detaches
-        // handlers, so this, not connection shutdown, is what drain observes; a
-        // handler first polled after drain closed admission writes nothing.
-        let mut admission = match &self.execution {
-            Some(execution) => Some(execution.admit().ok_or_else(|| {
-                ErrorData::internal_error(
-                    "execution unavailable",
-                    Some(json!({"execution_reason":"shutdown"})),
-                )
-            })?),
-            None => None,
-        };
+        let mut admission = self.admit_execution()?;
         if self.principal.is_some()
             && let Some(vault) = crate::vault::for_activity(&self.activity)
             && crate::vault::mcp::handles(request.name.as_ref(), request.arguments.as_ref())
@@ -354,61 +332,104 @@ impl ServerHandler for Inventory {
         {
             return owner_vm(owner, self.principal.as_ref(), request, context).await;
         }
-        let observation = if label == "discover_tools"
+        let observation = self.discovery_observation_for(label)?;
+        if let Some(owner) = &self.activity.owner_execution
+            && matches!(label, "run_command" | "discover_tools")
+        {
+            return self
+                .call_owner_execution(
+                    owner,
+                    principal,
+                    label,
+                    request.arguments.unwrap_or_default(),
+                    &context,
+                    observation,
+                )
+                .await;
+        }
+        let id = self.start_activity_row(principal, label, &mut admission)?;
+        #[cfg(test)]
+        let _started = match &self.execution {
+            Some(e) => e.checkpoint(crate::development::Checkpoint::Started).await,
+            None => None,
+        };
+        let args = request.arguments.unwrap_or_default();
+        if let Some(executor) = &self.activity.dedicated
+            && matches!(label, "run_command" | "discover_tools")
+        {
+            return self
+                .call_dedicated_execution(executor, id, label, args, &context, observation)
+                .await;
+        }
+        if matches!(label, "run_command" | "discover_tools") {
+            return self
+                .call_local_execution(id, label, args, &mut admission, &context, observation)
+                .await;
+        }
+        if label == "list_activity" {
+            return self.call_list_activity(principal, id, args, &mut admission);
+        }
+        if label != "list_hosts" || !args.is_empty() {
+            self.activity
+                .finish(id, "rejected")
+                .map_err(|_| unavailable())?;
+            completed(&mut admission);
+            return Err(ErrorData::invalid_params("unknown tool or arguments", None));
+        }
+        self.call_list_hosts(id, &mut admission)
+    }
+}
+
+impl Inventory {
+    fn resolve_principal<'a>(
+        &'a self,
+        context: &'a RequestContext<RoleServer>,
+    ) -> Result<&'a Principal, ErrorData> {
+        self.principal
+            .as_ref()
+            .or_else(|| {
+                context
+                    .extensions
+                    .get::<axum::http::request::Parts>()
+                    .and_then(|p| p.extensions.get::<Principal>())
+            })
+            .ok_or_else(|| ErrorData::internal_error("authentication context unavailable", None))
+    }
+
+    fn admit_execution(&self) -> Result<Option<crate::development::Admission>, ErrorData> {
+        match &self.execution {
+            Some(execution) => Ok(Some(execution.admit().ok_or_else(|| {
+                ErrorData::internal_error(
+                    "execution unavailable",
+                    Some(json!({"execution_reason":"shutdown"})),
+                )
+            })?)),
+            None => Ok(None),
+        }
+    }
+
+    fn discovery_observation_for(&self, label: &str) -> Result<Option<(u64, u64)>, ErrorData> {
+        if label == "discover_tools"
             && (self.activity.dedicated.is_some()
                 || self.activity.owner_execution.is_some()
                 || self.execution.is_some())
         {
-            Some(
+            Ok(Some(
                 self.activity
                     .discovery_observation()
                     .map_err(|_| unavailable())?,
-            )
+            ))
         } else {
-            None
-        };
-        if let Some(owner) = &self.activity.owner_execution
-            && matches!(label, "run_command" | "discover_tools")
-        {
-            use crate::service::owner_worker::Operation;
-            let args = request.arguments.unwrap_or_default();
-            let operation = if self.principal.is_none() {
-                None
-            } else if label == "discover_tools" {
-                args.is_empty().then_some(Operation::Discover)
-            } else if args.values().any(serde_json::Value::is_null) {
-                None
-            } else {
-                serde_json::from_value::<crate::development::Request>(args.into())
-                    .ok()
-                    .filter(crate::development::Request::validate)
-                    .map(Operation::Run)
-            };
-            if context.ct.is_cancelled() {
-                return Err(ErrorData::internal_error("cancelled", None));
-            }
-            let work = owner.call(
-                self.activity.clone(),
-                &principal.0,
-                label,
-                operation,
-                context.ct.clone(),
-            );
-            let called = tokio::select! {
-                biased;
-                () = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
-                result = work => result,
-            }
-            .map_err(|reason| ErrorData::internal_error(reason.as_str(), None))?;
-            let (id, outcome) = (called.id, called.outcome);
-            let value = called
-                .result
-                .map_err(|failure| owner_execution_error(id, outcome, &failure))?;
-            if let Some(observation) = observation {
-                self.activity.cache_discovery(observation, &value);
-            }
-            return Ok(CallToolResult::success(vec![ContentBlock::text(value.to_string())]).into());
+            Ok(None)
         }
+    }
+
+    fn start_activity_row(
+        &self,
+        principal: &Principal,
+        label: &str,
+        admission: &mut Option<crate::development::Admission>,
+    ) -> Result<i64, ErrorData> {
         let dedicated_row =
             self.activity.dedicated.is_some() && matches!(label, "run_command" | "discover_tools");
         let id = if dedicated_row {
@@ -420,174 +441,243 @@ impl ServerHandler for Inventory {
             self.activity.start(&principal.0, label)
         }
         .map_err(|_| unavailable())?;
-        if !dedicated_row && let Some(admission) = &mut admission {
+        if !dedicated_row && let Some(admission) = admission {
             admission.started();
         }
-        #[cfg(test)]
-        let _started = match &self.execution {
-            Some(e) => e.checkpoint(crate::development::Checkpoint::Started).await,
-            None => None,
+        Ok(id)
+    }
+
+    async fn call_owner_execution(
+        &self,
+        owner: &crate::service::owner_worker::OwnerExecution,
+        principal: &Principal,
+        label: &str,
+        args: serde_json::Map<String, serde_json::Value>,
+        context: &RequestContext<RoleServer>,
+        observation: Option<(u64, u64)>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        use crate::service::owner_worker::Operation;
+        let operation = if self.principal.is_none() {
+            None
+        } else if label == "discover_tools" {
+            args.is_empty().then_some(Operation::Discover)
+        } else if args.values().any(serde_json::Value::is_null) {
+            None
+        } else {
+            serde_json::from_value::<crate::development::Request>(args.into())
+                .ok()
+                .filter(crate::development::Request::validate)
+                .map(Operation::Run)
         };
-        let args = request.arguments.unwrap_or_default();
-        if let Some(executor) = &self.activity.dedicated
-            && (label == "run_command" || label == "discover_tools")
+        if context.ct.is_cancelled() {
+            return Err(ErrorData::internal_error("cancelled", None));
+        }
+        let work = owner.call(
+            self.activity.clone(),
+            &principal.0,
+            label,
+            operation,
+            context.ct.clone(),
+        );
+        let called = tokio::select! {
+            biased;
+            () = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
+            result = work => result,
+        }
+        .map_err(|reason| ErrorData::internal_error(reason.as_str(), None))?;
+        let (id, outcome) = (called.id, called.outcome);
+        let value = called
+            .result
+            .map_err(|failure| owner_execution_error(id, outcome, &failure))?;
+        if let Some(observation) = observation {
+            self.activity.cache_discovery(observation, &value);
+        }
+        Ok(CallToolResult::success(vec![ContentBlock::text(value.to_string())]).into())
+    }
+
+    async fn call_dedicated_execution(
+        &self,
+        executor: &Arc<crate::service::executor::Execution>,
+        id: i64,
+        label: &str,
+        args: serde_json::Map<String, serde_json::Value>,
+        context: &RequestContext<RoleServer>,
+        observation: Option<(u64, u64)>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let parsed = if label == "run_command" && !args.values().any(serde_json::Value::is_null) {
+            serde_json::from_value::<crate::service::executor::Request>(args.clone().into())
+                .ok()
+                .filter(super::service::executor::Request::validate)
+        } else {
+            None
+        };
+        if self.principal.is_none()
+            || (label == "run_command" && parsed.is_none())
+            || (label == "discover_tools" && !args.is_empty())
         {
-            // Service authority requires an immutable local connection principal.
-            let parsed = if label == "run_command" && !args.values().any(serde_json::Value::is_null)
-            {
-                serde_json::from_value::<crate::service::executor::Request>(args.clone().into())
-                    .ok()
-                    .filter(super::service::executor::Request::validate)
-            } else {
-                None
-            };
-            if self.principal.is_none()
-                || (label == "run_command" && parsed.is_none())
-                || (label == "discover_tools" && !args.is_empty())
-            {
-                self.activity
-                    .finish_typed(
-                        id,
-                        crate::store::Outcome::Rejected,
-                        &crate::store::Metadata {
-                            reason: Some(crate::store::Reason::InvalidArguments),
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|_| unavailable())?;
-                return Err(ErrorData::invalid_params(
-                    "invalid execution arguments",
-                    None,
-                ));
-            }
-            let work = executor.dispatch(parsed, self.activity.clone(), id);
-            let result = tokio::select! {
-                    result = work => result,
-                    () = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
-                }.map_err(|e| ErrorData::internal_error(e.reason.as_str(), e.execution_reason.map(|r| json!({"activity_id":id,"outcome":"refused","reason":e.reason.as_str(),"execution_reason":r.as_str()}))))?;
-            if let Some(observation) = observation {
-                self.activity.cache_discovery(observation, &result);
-            }
-            return Ok(
-                CallToolResult::success(vec![ContentBlock::text(result.to_string())]).into(),
-            );
-        }
-        if label == "run_command" || label == "discover_tools" {
-            use crate::{
-                development as dev,
-                store::{Outcome, Reason},
-            };
-            let parsed = if label == "run_command" && !args.values().any(serde_json::Value::is_null)
-            {
-                serde_json::from_value::<dev::Request>(args.clone().into())
-                    .ok()
-                    .filter(super::development::Request::validate)
-            } else {
-                None
-            };
-            if (self.principal.is_none() && self.execution.is_some())
-                || (label == "run_command" && parsed.is_none())
-                || (label == "discover_tools" && !args.is_empty())
-            {
-                let m = if let Some(execution) = &self.execution {
-                    execution.metadata(None, None, Some(Reason::InvalidArguments))
-                } else {
-                    crate::store::Metadata {
-                        reason: Some(Reason::InvalidArguments),
-                        ..Default::default()
-                    }
-                };
-                self.activity
-                    .finish_typed(id, Outcome::Rejected, &m)
-                    .map_err(|_| unavailable())?;
-                completed(&mut admission);
-                return Err(ErrorData::invalid_params(
-                    "invalid execution arguments",
-                    None,
-                ));
-            }
-            let (Some(executor), Some(admission)) = (&self.execution, admission.take()) else {
-                self.activity
-                    .finish_typed(
-                        id,
-                        Outcome::Refused,
-                        &crate::store::Metadata {
-                            reason: Some(self.activity.service_reason().map_or(
-                                Reason::Unavailable,
-                                super::service::preflight::ExecutionUnavailable::stored_reason,
-                            )),
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|_| unavailable())?;
-                let reason = self
-                    .activity
-                    .service_reason()
-                    .unwrap_or(crate::service::preflight::ExecutionUnavailable::NotConfigured);
-                return Err(ErrorData::internal_error(
-                    "execution unavailable",
-                    Some(json!({"execution_reason":reason.as_str()})),
-                ));
-            };
-            // Spawned here, before any await: the worker completes the audit row
-            // even if cancellation wins the race below or the future is dropped.
-            let work = executor.dispatch_admitted(admission, parsed, self.activity.clone(), id);
-            let result = tokio::select! {
-                result = work => result,
-                () = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
-            }
-            .map_err(|r| ErrorData::internal_error(r.as_str(),
-                (executor.identity_mode() == crate::store::IdentityMode::DedicatedAccount).then(||
-                    json!({"execution_mode":"dedicated_account","execution_reason":"dedicated_account_setup_required"}))))?;
-            if let Some(observation) = observation {
-                self.activity.cache_discovery(observation, &result);
-            }
-            return Ok(
-                CallToolResult::success(vec![ContentBlock::text(result.to_string())]).into(),
-            );
-        }
-        if label == "list_activity" {
-            let mut args = args;
-            let activity_id = args.remove("activity_id");
-            let activity_id = activity_id.map(serde_json::from_value::<i64>).transpose();
-            let parsed = if args.values().any(serde_json::Value::is_null) {
-                None
-            } else {
-                serde_json::from_value::<ListActivity>(args.into()).ok()
-            }
-            .filter(|a| {
-                a.validate().is_ok()
-                    && matches!(&activity_id, Ok(None | Some(1..)))
-                    && !(matches!(&activity_id, Ok(Some(_))) && a.before_id.is_some())
-            });
-            let Some(args) = parsed else {
-                self.activity
-                    .finish(id, "rejected")
-                    .map_err(|_| unavailable())?;
-                completed(&mut admission);
-                return Err(ErrorData::invalid_params(
-                    "invalid activity arguments",
-                    None,
-                ));
-            };
-            let page = self
-                .activity
-                .list_filtered(&principal.0, id, &args, activity_id.unwrap())
-                .map_err(|_| unavailable())?;
             self.activity
-                .finish(id, "succeeded")
+                .finish_typed(
+                    id,
+                    crate::store::Outcome::Rejected,
+                    &crate::store::Metadata {
+                        reason: Some(crate::store::Reason::InvalidArguments),
+                        ..Default::default()
+                    },
+                )
                 .map_err(|_| unavailable())?;
-            completed(&mut admission);
-            let value = serde_json::to_string(&page).map_err(|_| unavailable())?;
-            return Ok(CallToolResult::success(vec![ContentBlock::text(value)]).into());
+            return Err(ErrorData::invalid_params(
+                "invalid execution arguments",
+                None,
+            ));
         }
-        if label != "list_hosts" || !args.is_empty() {
+        let work = executor.dispatch(parsed, self.activity.clone(), id);
+        let result = tokio::select! {
+            result = work => result,
+            () = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
+        }
+        .map_err(|e| {
+            ErrorData::internal_error(
+                e.reason.as_str(),
+                e.execution_reason.map(|r| {
+                    json!({"activity_id":id,"outcome":"refused","reason":e.reason.as_str(),"execution_reason":r.as_str()})
+                }),
+            )
+        })?;
+        if let Some(observation) = observation {
+            self.activity.cache_discovery(observation, &result);
+        }
+        Ok(CallToolResult::success(vec![ContentBlock::text(result.to_string())]).into())
+    }
+
+    async fn call_local_execution(
+        &self,
+        id: i64,
+        label: &str,
+        args: serde_json::Map<String, serde_json::Value>,
+        admission: &mut Option<crate::development::Admission>,
+        context: &RequestContext<RoleServer>,
+        observation: Option<(u64, u64)>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        use crate::{
+            development as dev,
+            store::{Outcome, Reason},
+        };
+        let parsed = if label == "run_command" && !args.values().any(serde_json::Value::is_null) {
+            serde_json::from_value::<dev::Request>(args.clone().into())
+                .ok()
+                .filter(super::development::Request::validate)
+        } else {
+            None
+        };
+        if (self.principal.is_none() && self.execution.is_some())
+            || (label == "run_command" && parsed.is_none())
+            || (label == "discover_tools" && !args.is_empty())
+        {
+            let m = if let Some(execution) = &self.execution {
+                execution.metadata(None, None, Some(Reason::InvalidArguments))
+            } else {
+                crate::store::Metadata {
+                    reason: Some(Reason::InvalidArguments),
+                    ..Default::default()
+                }
+            };
+            self.activity
+                .finish_typed(id, Outcome::Rejected, &m)
+                .map_err(|_| unavailable())?;
+            completed(admission);
+            return Err(ErrorData::invalid_params(
+                "invalid execution arguments",
+                None,
+            ));
+        }
+        let (Some(executor), Some(admission)) = (&self.execution, admission.take()) else {
+            self.activity
+                .finish_typed(
+                    id,
+                    Outcome::Refused,
+                    &crate::store::Metadata {
+                        reason: Some(self.activity.service_reason().map_or(
+                            Reason::Unavailable,
+                            super::service::preflight::ExecutionUnavailable::stored_reason,
+                        )),
+                        ..Default::default()
+                    },
+                )
+                .map_err(|_| unavailable())?;
+            let reason = self
+                .activity
+                .service_reason()
+                .unwrap_or(crate::service::preflight::ExecutionUnavailable::NotConfigured);
+            return Err(ErrorData::internal_error(
+                "execution unavailable",
+                Some(json!({"execution_reason":reason.as_str()})),
+            ));
+        };
+        let work = executor.dispatch_admitted(admission, parsed, self.activity.clone(), id);
+        let result = tokio::select! {
+            result = work => result,
+            () = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
+        }
+        .map_err(|r| {
+            ErrorData::internal_error(
+                r.as_str(),
+                (executor.identity_mode() == crate::store::IdentityMode::DedicatedAccount).then(|| {
+                    json!({"execution_mode":"dedicated_account","execution_reason":"dedicated_account_setup_required"})
+                }),
+            )
+        })?;
+        if let Some(observation) = observation {
+            self.activity.cache_discovery(observation, &result);
+        }
+        Ok(CallToolResult::success(vec![ContentBlock::text(result.to_string())]).into())
+    }
+
+    fn call_list_activity(
+        &self,
+        principal: &Principal,
+        id: i64,
+        mut args: serde_json::Map<String, serde_json::Value>,
+        admission: &mut Option<crate::development::Admission>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let activity_id = args.remove("activity_id");
+        let activity_id = activity_id.map(serde_json::from_value::<i64>).transpose();
+        let parsed = if args.values().any(serde_json::Value::is_null) {
+            None
+        } else {
+            serde_json::from_value::<ListActivity>(args.into()).ok()
+        }
+        .filter(|a| {
+            a.validate().is_ok()
+                && matches!(&activity_id, Ok(None | Some(1..)))
+                && !(matches!(&activity_id, Ok(Some(_))) && a.before_id.is_some())
+        });
+        let Some(args) = parsed else {
             self.activity
                 .finish(id, "rejected")
                 .map_err(|_| unavailable())?;
-            completed(&mut admission);
-            return Err(ErrorData::invalid_params("unknown tool or arguments", None));
-        }
+            completed(admission);
+            return Err(ErrorData::invalid_params(
+                "invalid activity arguments",
+                None,
+            ));
+        };
+        let page = self
+            .activity
+            .list_filtered(&principal.0, id, &args, activity_id.unwrap())
+            .map_err(|_| unavailable())?;
+        self.activity
+            .finish(id, "succeeded")
+            .map_err(|_| unavailable())?;
+        completed(admission);
+        let value = serde_json::to_string(&page).map_err(|_| unavailable())?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(value)]).into())
+    }
+
+    fn call_list_hosts(
+        &self,
+        id: i64,
+        admission: &mut Option<crate::development::Admission>,
+    ) -> Result<CallToolResponse, ErrorData> {
         let host_id = self.activity.host_id().map_err(|_| unavailable())?;
         let mut system = sysinfo::System::new();
         system.refresh_cpu_all();
@@ -628,8 +718,6 @@ impl ServerHandler for Inventory {
             "not_configured"
         });
         if let Some(cache) = self.activity.tool_cache() {
-            // A released prior observation is available even while execution is
-            // unavailable. Preserve the no-cache rendering and execution facts.
             value["hosts"][0]["tool_discovery"] = json!("cached");
             value["hosts"][0]["tools"] = cache.tools;
             value["hosts"][0]["tools_observed_at"] = json!(cache.observed_at_ms);
@@ -638,7 +726,7 @@ impl ServerHandler for Inventory {
         self.activity
             .finish(id, "succeeded")
             .map_err(|_| unavailable())?;
-        completed(&mut admission);
+        completed(admission);
         Ok(CallToolResult::success(vec![ContentBlock::text(value.to_string())]).into())
     }
 }

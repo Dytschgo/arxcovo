@@ -509,6 +509,10 @@ fn fixture_launch(job: &Job) -> Option<(Child, OwnedHandle, OwnedHandle)> {
 }
 
 fn held_descendant(job: &Job, parent: &Child) -> OwnedHandle {
+    const PID_LIST_OFFSET: usize = offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+    const {
+        assert!(PID_LIST_OFFSET.is_multiple_of(size_of::<usize>()));
+    }
     let mut list = [0usize; 4];
     // SAFETY: aligned storage fits the header and both known PIDs. A signaled
     // parent can remain in the accounting list while the kernel finalizes it.
@@ -528,10 +532,7 @@ fn held_descendant(job: &Job, parent: &Child) -> OwnedHandle {
     let parent_id = unsafe { GetProcessId(parent.process.as_raw_handle()) } as usize;
     let pids = unsafe {
         std::slice::from_raw_parts(
-            list.as_ptr()
-                .cast::<u8>()
-                .add(offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList))
-                .cast::<usize>(),
+            list.as_ptr().add(PID_LIST_OFFSET / size_of::<usize>()),
             count,
         )
     };

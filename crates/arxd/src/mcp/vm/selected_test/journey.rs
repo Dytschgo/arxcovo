@@ -49,7 +49,7 @@ pub(super) async fn run(
             issuer,
             || issuer.epoch().effects_revoked(),
             async |()| {
-                let proof = source.release_run(&workspace, pair);
+                let proof = FixtureQualification::release_run(&workspace, pair);
                 owner.settle_proof(supervisor, &proof).await
             },
         )
@@ -168,8 +168,8 @@ impl Session {
         }
     }
 
-    fn call(&self, name: &str, args: Value) -> Outcome<Value> {
-        self.inventory.dispatch(request(name, &args), || false)
+    fn call(&self, name: &str, args: &Value) -> Outcome<Value> {
+        self.inventory.dispatch(request(name, args), || false)
     }
 
     fn mutate(&mut self, name: &str, args: Value) -> Outcome<Value> {
@@ -185,7 +185,7 @@ impl Session {
     /// The same request again, under the previous request ID.
     fn replay(&self, name: &str, mut args: Value) -> Outcome<Value> {
         args["request_id"] = json!(self.last);
-        self.call(name, args)
+        self.call(name, &args)
     }
 
     async fn succeeded(&self, receipt: Value) -> Value {
@@ -194,7 +194,7 @@ impl Session {
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let row = self
-                    .call("vm_operation", json!({"operation_id":id}))
+                    .call("vm_operation", &json!({"operation_id":id}))
                     .unwrap();
                 if row["state"] != "pending" {
                     assert_eq!(row["state"], "succeeded", "{row}");
@@ -347,12 +347,307 @@ fn fixture_recipes() -> crate::vm::qualification_record::TestRecipes {
     (&source).recipes()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn closed_and_opted_in_foreground_use_the_same_native_two_golden_ledger() {
-    let dir = fixture_root();
-    let root = dir.path();
-    let now = Arc::new(AtomicI64::new(UTC));
-    let recipes = fixture_recipes();
+async fn assert_journey_vault_script_test(supervisor: &Arc<Supervisor>, session: &mut Session) {
+    let wall = crate::vault::utc_ms().unwrap();
+    let version = session
+        .call(
+            "vault_add_version",
+            &json!({
+                "os":"ubuntu","name":"journey","script":"exit 0",
+                "request_id":format!("{wall:016x}{:016x}", 1u64)
+            }),
+        )
+        .unwrap()["version_id"]
+        .clone();
+    session
+        .call(
+            "vault_test_version",
+            &json!({
+                "version_id":version,"request_id":format!("{wall:016x}{:016x}", 2u64)
+            }),
+        )
+        .unwrap();
+    let record = tokio::time::timeout(Duration::from_secs(18), async {
+        loop {
+            let row = session
+                .call("vault_get", &json!({"version_id":version}))
+                .unwrap();
+            if !row["test"].is_null() {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("vault cleanup did not settle");
+    assert_eq!(
+        record["test"],
+        json!({"status":"exited","exit_code":0,"cleanup_confirmed":true})
+    );
+    assert_eq!(
+        session.count("SELECT count(*) FROM vm_instances WHERE principal='arxd'"),
+        0
+    );
+    assert_eq!(
+        session.count("SELECT count(*) FROM vm_instances WHERE principal='alice'"),
+        2
+    );
+    supervisor.sweep().unwrap();
+    assert!(
+        !supervisor
+            .controller
+            .foreground_custody_uncertain()
+            .unwrap()
+    );
+}
+
+async fn assert_journey_vault_and_lease_extensions(
+    supervisor: &Arc<Supervisor>,
+    session: &mut Session,
+    ubuntu_vm: &Value,
+    windows_vm: &Value,
+    now: &AtomicI64,
+    goldens: &std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+    root: &std::path::Path,
+) {
+    let ubuntu_id = id_of(ubuntu_vm);
+    let windows_id = id_of(windows_vm);
+    assert_journey_vault_script_test(supervisor, session).await;
+
+    // Extension of a stopped TEST VM, with an exact replay.
+    let extended = session
+        .mutate("vm_extend", json!({"vm_id":windows_vm,"ttl_s":3000}))
+        .unwrap();
+    assert_eq!(
+        session
+            .replay("vm_extend", json!({"vm_id":windows_vm,"ttl_s":3000}))
+            .unwrap(),
+        extended
+    );
+    assert_eq!(
+        session
+            .call("vm_get", &json!({"vm_id":windows_vm}))
+            .unwrap()["expires_at_ms"],
+        extended["expires_at_ms"]
+    );
+
+    // Extension of a running TEST VM.
+    let start = session
+        .mutate("vm_start", json!({"vm_id":windows_vm}))
+        .unwrap();
+    session.succeeded(start).await;
+    let running = session
+        .mutate("vm_extend", json!({"vm_id":windows_vm,"ttl_s":3600}))
+        .unwrap();
+    let status = session
+        .call("vm_get", &json!({"vm_id":windows_vm}))
+        .unwrap();
+    assert_eq!(status["expires_at_ms"], running["expires_at_ms"]);
+    assert!(running["expires_at_ms"].as_i64() > extended["expires_at_ms"].as_i64());
+    assert_eq!(status["ready"], true);
+    let stop = session
+        .mutate("vm_stop", json!({"vm_id":windows_vm}))
+        .unwrap();
+    session.succeeded(stop).await;
+    assert_eq!(session.vm_state(windows_id), 1);
+
+    // Ordinary expiry ends a live run and disposes everything except the goldens.
+    let start = session
+        .mutate("vm_start", json!({"vm_id":ubuntu_vm}))
+        .unwrap();
+    session.succeeded(start).await;
+    assert_eq!(
+        session.call("vm_get", &json!({"vm_id":ubuntu_vm})).unwrap()["ready"],
+        true
+    );
+    assert_eq!(owner(supervisor, ubuntu_id), Some(true));
+    now.fetch_add(1_801_000, Ordering::SeqCst);
+    {
+        let supervisor = supervisor.clone();
+        tokio::task::spawn_blocking(move || supervisor.sweep())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(
+        owner(supervisor, ubuntu_id),
+        None,
+        "expiry left the live run owner in place"
+    );
+    session
+        .sweep_until(supervisor, |session| {
+            session.count("SELECT count(*) FROM vm_instances") == 1
+        })
+        .await;
+    assert!(
+        session
+            .mutate("vm_extend", json!({"vm_id":ubuntu_vm,"ttl_s":600}))
+            .is_err()
+    );
+    supervisor.sweep().unwrap();
+    assert!(
+        !supervisor
+            .controller
+            .foreground_custody_uncertain()
+            .unwrap()
+    );
+
+    now.fetch_add(3_601_000, Ordering::SeqCst);
+    session
+        .sweep_until(supervisor, |session| {
+            session.count("SELECT count(*) FROM vm_instances") == 0
+        })
+        .await;
+    assert_eq!(session.count("SELECT count(*) FROM vm_restore_points"), 0);
+    assert_eq!(session.count("SELECT count(*) FROM vm_disk_claims"), 0);
+    assert_eq!(session.count("SELECT count(*) FROM vm_generations"), 2);
+    assert_eq!(
+        session.count("SELECT count(*) FROM vm_operations WHERE status=0"),
+        0
+    );
+    assert_eq!(&inventory(root), goldens);
+}
+
+async fn assert_journey_snapshot_and_windows_run(
+    supervisor: &Arc<Supervisor>,
+    session: &mut Session,
+    ubuntu_vm: &Value,
+    windows_vm: &Value,
+) {
+    let capture = session
+        .mutate(
+            "vm_snapshot_create",
+            json!({"vm_id":ubuntu_vm,"name":"baseline"}),
+        )
+        .unwrap();
+    let point = session.succeeded(capture).await["snapshot_id"].clone();
+    let restore = session
+        .mutate(
+            "vm_snapshot_restore",
+            json!({"vm_id":ubuntu_vm,"snapshot_id":point}),
+        )
+        .unwrap();
+    session.succeeded(restore).await;
+    supervisor.sweep().unwrap();
+    let delete = session
+        .mutate(
+            "vm_snapshot_delete",
+            json!({"vm_id":ubuntu_vm,"snapshot_id":point}),
+        )
+        .unwrap()["operation_id"]
+        .clone();
+    session
+        .sweep_until(supervisor, |session| {
+            session.count("SELECT count(*) FROM vm_restore_points") == 0
+                && session
+                    .call("vm_operation", &json!({"operation_id":delete}))
+                    .unwrap()["state"]
+                    != "pending"
+        })
+        .await;
+    assert_eq!(
+        session
+            .call("vm_operation", &json!({"operation_id":delete}))
+            .unwrap()["state"],
+        "succeeded"
+    );
+
+    let ubuntu_id = id_of(ubuntu_vm);
+    let refusals =
+        |session: &Session| session.count("SELECT count(*) FROM activity WHERE status=4");
+    let before = refusals(session);
+    let held = supervisor.test_staging.register(ubuntu_id, ()).unwrap();
+    assert_eq!(
+        session
+            .mutate("vm_snapshot_create", json!({"vm_id":ubuntu_vm}))
+            .unwrap_err()
+            .0,
+        "busy"
+    );
+    drop(held);
+    assert_eq!(refusals(session), before + 1);
+
+    let start = session
+        .mutate("vm_start", json!({"vm_id":windows_vm}))
+        .unwrap();
+    session.succeeded(start.clone()).await;
+    let status = session
+        .call("vm_get", &json!({"vm_id":windows_vm}))
+        .unwrap();
+    assert_eq!(status["ready"], true);
+    assert_eq!(
+        status["native_boot_witness"]["operation_id"],
+        start["operation_id"]
+    );
+    assert_eq!(status["native_boot_witness"]["vm_id"], *windows_vm);
+    let script = session
+        .mutate(
+            "vm_run_script",
+            json!({"vm_id":windows_vm,"script":"exit 0"}),
+        )
+        .unwrap();
+    let script = session.succeeded(script).await;
+    assert_eq!(script["script_status"], "exited");
+    assert_eq!(script["exit_code"], 0);
+
+    set_busy(supervisor, true);
+    assert!(
+        session
+            .mutate("vm_snapshot_create", json!({"vm_id":ubuntu_vm}))
+            .is_err()
+    );
+    let stop = session
+        .mutate("vm_stop", json!({"vm_id":windows_vm}))
+        .unwrap();
+    session.succeeded(stop).await;
+    let stopped = session
+        .call("vm_get", &json!({"vm_id":windows_vm}))
+        .unwrap();
+    assert_eq!(stopped["ready"], false);
+    assert!(stopped["native_boot_witness"].is_null(), "{stopped}");
+    set_busy(supervisor, false);
+}
+
+fn assert_opted_in_catalog_and_busy_refusal(
+    supervisor: &Arc<Supervisor>,
+    session: &mut Session,
+    recipes: &qualification_record::TestRecipes,
+    ubuntu_recipe: &Value,
+    windows_recipe: &Value,
+    root: &std::path::Path,
+) {
+    let catalog = session.call("vm_catalog", &json!({})).unwrap();
+    assert_eq!(catalog["capability"]["available"], true);
+    assert_eq!(
+        catalog["capability"]["selected_test_qualification"],
+        json!({
+            "sha256": hex::encode(config().selection().seal_sha256),
+            "recipes": [
+                {"guest":"ubuntu","recipe_id":ubuntu_recipe,"recipe_sha256":hex::encode(recipes.ubuntu.recipe_sha256)},
+                {"guest":"windows","recipe_id":windows_recipe,"recipe_sha256":hex::encode(recipes.windows.recipe_sha256)},
+            ]
+        })
+    );
+    assert!(supervisor.vault_test_available(&supervisor.lock().unwrap()));
+    assert_eq!(
+        session
+            .mutate("vm_template_build", json!({"recipe_id":ubuntu_recipe}))
+            .unwrap_err()
+            .0,
+        "owner_activity_unverified"
+    );
+    assert_eq!(session.count("SELECT count(*) FROM vm_operations"), 0);
+    assert_eq!(session.count("SELECT count(*) FROM vm_disk_claims"), 0);
+    assert_eq!(session.count("SELECT count(*) FROM vm_generations"), 0);
+    assert!(inventory(root).is_empty());
+    set_busy(supervisor, false);
+}
+
+fn open_closed_journey_supervisor(
+    root: &std::path::Path,
+    now: &Arc<AtomicI64>,
+    recipes: &qualification_record::TestRecipes,
+) -> Arc<Supervisor> {
     let path = |leaf| root.join(leaf).to_str().unwrap().replace('\\', "/");
     let state = root.to_str().unwrap().replace('\\', "/");
     let mut profile = profile(&path("missing.json"), &path("dossier"));
@@ -380,16 +675,25 @@ async fn closed_and_opted_in_foreground_use_the_same_native_two_golden_ledger() 
     {
         let supervisor = Arc::get_mut(&mut supervisor).unwrap();
         supervisor.custody = Some(Arc::new(crate::config::VmCustody::test_only(root).unwrap()));
-        // The production installation: the configured dossier is absent.
         supervisor.install_test();
     }
+    supervisor
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closed_and_opted_in_foreground_use_the_same_native_two_golden_ledger() {
+    let dir = fixture_root();
+    let root = dir.path();
+    let now = Arc::new(AtomicI64::new(UTC));
+    let recipes = fixture_recipes();
+    let mut supervisor = open_closed_journey_supervisor(root, &now, &recipes);
 
     let ubuntu_recipe = json!(hex::encode(recipes.ubuntu.recipe_id));
     let windows_recipe = json!(hex::encode(recipes.windows.recipe_id));
     {
         let mut session = Session::new(&supervisor, now.clone());
         assert_eq!(
-            session.call("vm_catalog", json!({})).unwrap()["capability"]["available"],
+            session.call("vm_catalog", &json!({})).unwrap()["capability"]["available"],
             false
         );
         assert!(
@@ -417,30 +721,14 @@ async fn closed_and_opted_in_foreground_use_the_same_native_two_golden_ledger() 
     let _close = CloseOnDrop(supervisor.clone());
     let mut session = Session::new(&supervisor, now.clone());
 
-    // The catalog shows exactly the seal and both recipe pins before idle,
-    // while every new effect still requires live idleness.
-    let catalog = session.call("vm_catalog", json!({})).unwrap();
-    assert_eq!(catalog["capability"]["available"], true);
-    assert_eq!(
-        catalog["capability"]["selected_test_qualification"],
-        json!({
-            "sha256": hex::encode(config().selection().seal_sha256),
-            "recipes": [
-                {"guest":"ubuntu","recipe_id":ubuntu_recipe,"recipe_sha256":hex::encode(recipes.ubuntu.recipe_sha256)},
-                {"guest":"windows","recipe_id":windows_recipe,"recipe_sha256":hex::encode(recipes.windows.recipe_sha256)},
-            ]
-        })
+    assert_opted_in_catalog_and_busy_refusal(
+        &supervisor,
+        &mut session,
+        &recipes,
+        &ubuntu_recipe,
+        &windows_recipe,
+        root,
     );
-    assert!(supervisor.vault_test_available(&supervisor.lock().unwrap()));
-    let denied = session
-        .mutate("vm_template_build", json!({"recipe_id":ubuntu_recipe}))
-        .unwrap_err();
-    assert_eq!(denied.0, "owner_activity_unverified");
-    assert_eq!(session.count("SELECT count(*) FROM vm_operations"), 0);
-    assert_eq!(session.count("SELECT count(*) FROM vm_disk_claims"), 0);
-    assert_eq!(session.count("SELECT count(*) FROM vm_generations"), 0);
-    assert!(inventory(root).is_empty());
-    set_busy(&supervisor, false);
 
     let ubuntu = session
         .mutate("vm_template_build", json!({"recipe_id":ubuntu_recipe}))
@@ -452,8 +740,6 @@ async fn closed_and_opted_in_foreground_use_the_same_native_two_golden_ledger() 
     let windows_template = session.succeeded(windows).await["template_id"].clone();
     let goldens = inventory(root);
     assert_eq!(goldens.len(), 6);
-    // A new build request reuses the exact sealed pair after the bounded
-    // custody check, with no new generation, artifact or claim.
     let reuse = session
         .mutate("vm_template_build", json!({"recipe_id":windows_recipe}))
         .unwrap();
@@ -476,246 +762,19 @@ async fn closed_and_opted_in_foreground_use_the_same_native_two_golden_ledger() 
         .unwrap();
     let windows_vm = session.succeeded(windows).await["vm_id"].clone();
 
-    let capture = session
-        .mutate(
-            "vm_snapshot_create",
-            json!({"vm_id":ubuntu_vm,"name":"baseline"}),
-        )
-        .unwrap();
-    let point = session.succeeded(capture).await["snapshot_id"].clone();
-    let restore = session
-        .mutate(
-            "vm_snapshot_restore",
-            json!({"vm_id":ubuntu_vm,"snapshot_id":point}),
-        )
-        .unwrap();
-    session.succeeded(restore).await;
-    // Retire the displaced Ubuntu generation before admitting another snapshot
-    // or vault job.
-    supervisor.sweep().unwrap();
-    // Deletion has no copy worker; the reaper disposes the point.
-    let delete = session
-        .mutate(
-            "vm_snapshot_delete",
-            json!({"vm_id":ubuntu_vm,"snapshot_id":point}),
-        )
-        .unwrap()["operation_id"]
-        .clone();
-    session
-        .sweep_until(&supervisor, |session| {
-            session.count("SELECT count(*) FROM vm_restore_points") == 0
-                && session
-                    .call("vm_operation", json!({"operation_id":delete}))
-                    .unwrap()["state"]
-                    != "pending"
-        })
+    assert_journey_snapshot_and_windows_run(&supervisor, &mut session, &ubuntu_vm, &windows_vm)
         .await;
-    assert_eq!(
-        session
-            .call("vm_operation", json!({"operation_id":delete}))
-            .unwrap()["state"],
-        "succeeded"
-    );
 
-    // A refusal inside the selected dispatch is audited like any other.
-    let ubuntu_id = id_of(&ubuntu_vm);
-    let refusals =
-        |session: &Session| session.count("SELECT count(*) FROM activity WHERE status=4");
-    let before = refusals(&session);
-    let held = supervisor.test_staging.register(ubuntu_id, ()).unwrap();
-    assert_eq!(
-        session
-            .mutate("vm_snapshot_create", json!({"vm_id":ubuntu_vm}))
-            .unwrap_err()
-            .0,
-        "busy"
-    );
-    drop(held);
-    assert_eq!(refusals(&session), before + 1);
-
-    let start = session
-        .mutate("vm_start", json!({"vm_id":windows_vm}))
-        .unwrap();
-    session.succeeded(start.clone()).await;
-    let status = session.call("vm_get", json!({"vm_id":windows_vm})).unwrap();
-    assert_eq!(status["ready"], true);
-    assert_eq!(
-        status["native_boot_witness"]["operation_id"],
-        start["operation_id"]
-    );
-    assert_eq!(status["native_boot_witness"]["vm_id"], windows_vm);
-    let script = session
-        .mutate(
-            "vm_run_script",
-            json!({"vm_id":windows_vm,"script":"exit 0"}),
-        )
-        .unwrap();
-    let script = session.succeeded(script).await;
-    assert_eq!(script["script_status"], "exited");
-    assert_eq!(script["exit_code"], 0);
-
-    set_busy(&supervisor, true);
-    assert!(
-        session
-            .mutate("vm_snapshot_create", json!({"vm_id":ubuntu_vm}))
-            .is_err()
-    );
-    let stop = session
-        .mutate("vm_stop", json!({"vm_id":windows_vm}))
-        .unwrap();
-    session.succeeded(stop).await;
-    let stopped = session.call("vm_get", json!({"vm_id":windows_vm})).unwrap();
-    assert_eq!(stopped["ready"], false);
-    assert!(stopped["native_boot_witness"].is_null(), "{stopped}");
-    set_busy(&supervisor, false);
-
-    let wall = crate::vault::utc_ms().unwrap();
-    let version = session
-        .call(
-            "vault_add_version",
-            json!({
-                "os":"ubuntu","name":"journey","script":"exit 0",
-                "request_id":format!("{wall:016x}{:016x}", 1u64)
-            }),
-        )
-        .unwrap()["version_id"]
-        .clone();
-    session
-        .call(
-            "vault_test_version",
-            json!({
-                "version_id":version,"request_id":format!("{wall:016x}{:016x}", 2u64)
-            }),
-        )
-        .unwrap();
-    let record = tokio::time::timeout(Duration::from_secs(18), async {
-        loop {
-            let row = session
-                .call("vault_get", json!({"version_id":version}))
-                .unwrap();
-            if !row["test"].is_null() {
-                break row;
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-    })
-    .await
-    .expect("vault cleanup did not settle");
-    assert_eq!(
-        record["test"],
-        json!({"status":"exited","exit_code":0,"cleanup_confirmed":true})
-    );
-    assert_eq!(
-        session.count("SELECT count(*) FROM vm_instances WHERE principal='arxd'"),
-        0
-    );
-    assert_eq!(
-        session.count("SELECT count(*) FROM vm_instances WHERE principal='alice'"),
-        2
-    );
-    // The targeted turn that settled the live vault run's release leaves
-    // disposal to a later turn, and only a complete ordinary turn clears the
-    // daemon-wide custody flag (the landed reaper contract).
-    supervisor.sweep().unwrap();
-    assert!(
-        !supervisor
-            .controller
-            .foreground_custody_uncertain()
-            .unwrap()
-    );
-
-    // Extension of a stopped TEST VM, with an exact replay.
-    let extended = session
-        .mutate("vm_extend", json!({"vm_id":windows_vm,"ttl_s":3000}))
-        .unwrap();
-    assert_eq!(
-        session
-            .replay("vm_extend", json!({"vm_id":windows_vm,"ttl_s":3000}))
-            .unwrap(),
-        extended
-    );
-    assert_eq!(
-        session.call("vm_get", json!({"vm_id":windows_vm})).unwrap()["expires_at_ms"],
-        extended["expires_at_ms"]
-    );
-
-    // Extension of a running TEST VM. Every selected effect needs a fresh
-    // epoch whose UTC and monotonic clocks agree, so it precedes any jump.
-    let windows_id = id_of(&windows_vm);
-    let start = session
-        .mutate("vm_start", json!({"vm_id":windows_vm}))
-        .unwrap();
-    session.succeeded(start).await;
-    let running = session
-        .mutate("vm_extend", json!({"vm_id":windows_vm,"ttl_s":3600}))
-        .unwrap();
-    let status = session.call("vm_get", json!({"vm_id":windows_vm})).unwrap();
-    assert_eq!(status["expires_at_ms"], running["expires_at_ms"]);
-    assert!(running["expires_at_ms"].as_i64() > extended["expires_at_ms"].as_i64());
-    assert_eq!(status["ready"], true);
-    let stop = session
-        .mutate("vm_stop", json!({"vm_id":windows_vm}))
-        .unwrap();
-    session.succeeded(stop).await;
-    assert_eq!(session.vm_state(windows_id), 1);
-
-    // Ordinary expiry ends a live run: the first turn withdraws it and
-    // waits out its release instead of only waking a retry.
-    let start = session
-        .mutate("vm_start", json!({"vm_id":ubuntu_vm}))
-        .unwrap();
-    session.succeeded(start).await;
-    assert_eq!(
-        session.call("vm_get", json!({"vm_id":ubuntu_vm})).unwrap()["ready"],
-        true
-    );
-    assert_eq!(owner(&supervisor, ubuntu_id), Some(true));
-    now.fetch_add(1_801_000, Ordering::SeqCst);
-    {
-        let supervisor = supervisor.clone();
-        tokio::task::spawn_blocking(move || supervisor.sweep())
-            .await
-            .unwrap()
-            .unwrap();
-    }
-    assert_eq!(
-        owner(&supervisor, ubuntu_id),
-        None,
-        "expiry left the live run owner in place"
-    );
-    session
-        .sweep_until(&supervisor, |session| {
-            session.count("SELECT count(*) FROM vm_instances") == 1
-        })
-        .await;
-    assert!(
-        session
-            .mutate("vm_extend", json!({"vm_id":ubuntu_vm,"ttl_s":600}))
-            .is_err()
-    );
-    supervisor.sweep().unwrap();
-    assert!(
-        !supervisor
-            .controller
-            .foreground_custody_uncertain()
-            .unwrap()
-    );
-
-    // Ordinary expiry of the stopped VM disposes everything but the goldens.
-    now.fetch_add(3_601_000, Ordering::SeqCst);
-    session
-        .sweep_until(&supervisor, |session| {
-            session.count("SELECT count(*) FROM vm_instances") == 0
-        })
-        .await;
-    assert_eq!(session.count("SELECT count(*) FROM vm_restore_points"), 0);
-    assert_eq!(session.count("SELECT count(*) FROM vm_disk_claims"), 0);
-    assert_eq!(session.count("SELECT count(*) FROM vm_generations"), 2);
-    assert_eq!(
-        session.count("SELECT count(*) FROM vm_operations WHERE status=0"),
-        0
-    );
-    assert_eq!(inventory(root), goldens);
+    assert_journey_vault_and_lease_extensions(
+        &supervisor,
+        &mut session,
+        &ubuntu_vm,
+        &windows_vm,
+        &now,
+        &goldens,
+        root,
+    )
+    .await;
 
     supervisor.close();
     supervisor
@@ -769,7 +828,7 @@ async fn template_build_settlement_waits_until_the_generation_lease_is_released(
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let row = session
-                .call("vm_operation", json!({"operation_id": operation}))
+                .call("vm_operation", &json!({"operation_id": operation}))
                 .unwrap();
             if row["state"] != "pending" {
                 assert_eq!(row["state"], "succeeded", "{row}");
@@ -900,7 +959,9 @@ async fn closed_admission_withdraws_witness_and_settles_exact_owner_stop() {
         .mutate("vm_start", json!({"vm_id":windows_vm}))
         .unwrap();
     session.succeeded(start.clone()).await;
-    let status = session.call("vm_get", json!({"vm_id":windows_vm})).unwrap();
+    let status = session
+        .call("vm_get", &json!({"vm_id":windows_vm}))
+        .unwrap();
     assert_eq!(status["ready"], true);
     assert_eq!(
         status["native_boot_witness"]["operation_id"],

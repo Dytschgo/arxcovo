@@ -826,7 +826,7 @@ fn assert_checkpointed_rename_recovery(
     // Allow the recovery save. A stale, valid read-back still cannot release the gate.
     {
         let mut disk = h.disk.lock().unwrap();
-        disk.fail_save_state = false;
+        disk.faults.save_state = false;
         let visible = disk.state.clone();
         disk.load_overrides.extend([visible, stable]);
     }
@@ -900,7 +900,7 @@ fn contract_g_reconcile_must_checkpoint_visible_rename_before_success() {
     {
         let mut disk = h.disk.lock().unwrap();
         // Model a rename visible to readers with the directory sync still failing.
-        disk.fail_save_state = true;
+        disk.faults.save_state = true;
     }
     let probe = || rejected(&h.put_secret(92, &"0".repeat(64), 1, b"probe"));
     let before = probe();

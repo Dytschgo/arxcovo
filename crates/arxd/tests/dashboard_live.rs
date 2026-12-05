@@ -992,25 +992,10 @@ fn lose_identity() {
 /// `CleanupFailed` naming precisely what remains. The rows follow
 /// `prepare_run_with` in order. Each runs in a fresh private base whose full
 /// recursive snapshot is compared before and after.
-#[test]
-fn every_refused_root_leaves_the_disk_unchanged() {
-    use Expect::*;
-    const BLOCKED: Expect = Leftovers {
-        injected: &["live-root/blocker"],
-        unconfirmed_close: false,
-    };
-    const KEPT: Expect = Leftovers {
-        injected: &[],
-        unconfirmed_close: false,
-    };
+fn refused_root_read_only_rows() -> Vec<Row> {
+    use Expect::Untouched;
     let s = std::path::MAIN_SEPARATOR;
-    let root = move |b: &Path| Some(at(b, &format!("{s}live-root")));
-    let existing_root = move |b: &Path| {
-        private_dir(&b.join("live-root"));
-        Some(at(b, &format!("{s}live-root")))
-    };
-    let mut rows = vec![
-        // (a) Read-only refusals. Value checks: no filesystem access at all.
+    vec![
         row("unset", |_| None, LIVE, Untouched),
         row("empty", |_| Some("".into()), LIVE, Untouched),
         row(
@@ -1055,7 +1040,6 @@ fn every_refused_root_leaves_the_disk_unchanged() {
             LIVE,
             Untouched,
         ),
-        // Parent chain and parent owner.
         row(
             "missing parent",
             move |b| Some(at(b, &format!("{s}absent{s}live-root"))),
@@ -1071,7 +1055,6 @@ fn every_refused_root_leaves_the_disk_unchanged() {
             LIVE,
             Untouched,
         ),
-        // Existing root.
         row(
             "link as the root",
             move |b| {
@@ -1108,142 +1091,19 @@ fn every_refused_root_leaves_the_disk_unchanged() {
             LIVE,
             Untouched,
         ),
-        // (b) Write phase, fully rolled back.
-        row(
-            "new root fails verification",
-            root,
-            Hooks {
-                verify: fail_root,
-                ..LIVE
-            },
-            Restored,
-        ),
-        row(
-            "run directory fails verification under a new root",
-            root,
-            Hooks {
-                verify: fail_run,
-                ..LIVE
-            },
-            Restored,
-        ),
-        row(
-            "run directory fails verification under an existing root",
-            existing_root,
-            Hooks {
-                verify: fail_run,
-                ..LIVE
-            },
-            Restored,
-        ),
-        row(
-            "run directory close reports failure after removing it",
-            root,
-            Hooks {
-                verify: fail_run,
-                close_run: close_then_fail,
-                ..LIVE
-            },
-            Restored,
-        ),
-        // (b) Write phase, cleanup failures reported with their leftovers.
-        row(
-            "root removal fails after the new root fails verification",
-            root,
-            Hooks {
-                verify: fail_root,
-                before_remove_root: block_removal,
-                ..LIVE
-            },
-            BLOCKED,
-        ),
-        row(
-            "root removal fails after the run directory fails verification",
-            root,
-            Hooks {
-                verify: fail_run,
-                before_remove_root: block_removal,
-                ..LIVE
-            },
-            BLOCKED,
-        ),
-        row(
-            "run directory close fails under a new root",
-            root,
-            Hooks {
-                verify: fail_run,
-                close_run: close_and_keep,
-                ..LIVE
-            },
-            KEPT,
-        ),
-        row(
-            "run directory close fails under an existing root",
-            existing_root,
-            Hooks {
-                verify: fail_run,
-                close_run: close_and_keep,
-                ..LIVE
-            },
-            KEPT,
-        ),
-        row(
-            "root removal and its inspection both fail",
-            root,
-            Hooks {
-                verify: fail_root,
-                before_remove_root: block_removal,
-                inspect: deny_inspect,
-                ..LIVE
-            },
-            BLOCKED,
-        ),
-        row(
-            "run directory close fails and its inspection fails",
-            existing_root,
-            Hooks {
-                verify: fail_run,
-                close_run: close_and_keep,
-                inspect: deny_inspect,
-                ..LIVE
-            },
-            KEPT,
-        ),
-        row(
-            "run directory removed but its removal cannot be confirmed",
-            existing_root,
-            Hooks {
-                verify: fail_run,
-                close_run: close_and_record,
-                inspect: deny_inspect,
-                ..LIVE
-            },
-            Leftovers {
-                injected: &[],
-                unconfirmed_close: true,
-            },
-        ),
-    ];
-    // A parent owned by another account needs privileges to create, so the
-    // unsafe-parent row uses Linux mode bits; Windows owner trust is covered
-    // by the same `trusted_parent` call on the real parent of every row.
-    #[cfg(unix)]
-    rows.push(row(
-        "parent writable by others without the sticky bit",
-        move |b| {
-            use std::os::unix::fs::PermissionsExt;
-            let open = b.join("open");
-            std::fs::create_dir(&open).unwrap();
-            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
-            Some(at(b, &format!("{s}open{s}live-root")))
-        },
-        LIVE,
-        Untouched,
-    ));
-    // Windows-only spellings, and identity lookups (which Linux does not
-    // need) failing on the write path instead of panicking.
-    #[cfg(windows)]
-    rows.extend([
+    ]
+}
+
+#[cfg(windows)]
+fn refused_root_windows_rows() -> Vec<Row> {
+    use Expect::*;
+    let s = std::path::MAIN_SEPARATOR;
+    let root = move |b: &Path| Some(at(b, &format!("{s}live-root")));
+    let existing_root = move |b: &Path| {
+        private_dir(&b.join("live-root"));
+        Some(at(b, &format!("{s}live-root")))
+    };
+    vec![
         row(
             "forward slash",
             |b| Some(at(b, "/live-root")),
@@ -1313,7 +1173,180 @@ fn every_refused_root_leaves_the_disk_unchanged() {
             },
             Restored,
         ),
-    ]);
+    ]
+}
+
+fn refused_root_close_failure_rows() -> Vec<Row> {
+    use Expect::*;
+    const BLOCKED: Expect = Leftovers {
+        injected: &["live-root/blocker"],
+        unconfirmed_close: false,
+    };
+    const KEPT: Expect = Leftovers {
+        injected: &[],
+        unconfirmed_close: false,
+    };
+    let s = std::path::MAIN_SEPARATOR;
+    let root = move |b: &Path| Some(at(b, &format!("{s}live-root")));
+    let existing_root = move |b: &Path| {
+        private_dir(&b.join("live-root"));
+        Some(at(b, &format!("{s}live-root")))
+    };
+    vec![
+        row(
+            "run directory close fails under a new root",
+            root,
+            Hooks {
+                verify: fail_run,
+                close_run: close_and_keep,
+                ..LIVE
+            },
+            KEPT,
+        ),
+        row(
+            "run directory close fails under an existing root",
+            existing_root,
+            Hooks {
+                verify: fail_run,
+                close_run: close_and_keep,
+                ..LIVE
+            },
+            KEPT,
+        ),
+        row(
+            "root removal and its inspection both fail",
+            root,
+            Hooks {
+                verify: fail_root,
+                before_remove_root: block_removal,
+                inspect: deny_inspect,
+                ..LIVE
+            },
+            BLOCKED,
+        ),
+        row(
+            "run directory close fails and its inspection fails",
+            existing_root,
+            Hooks {
+                verify: fail_run,
+                close_run: close_and_keep,
+                inspect: deny_inspect,
+                ..LIVE
+            },
+            KEPT,
+        ),
+        row(
+            "run directory removed but its removal cannot be confirmed",
+            existing_root,
+            Hooks {
+                verify: fail_run,
+                close_run: close_and_record,
+                inspect: deny_inspect,
+                ..LIVE
+            },
+            Leftovers {
+                injected: &[],
+                unconfirmed_close: true,
+            },
+        ),
+    ]
+}
+
+fn refused_root_write_and_platform_rows() -> Vec<Row> {
+    use Expect::*;
+    const BLOCKED: Expect = Leftovers {
+        injected: &["live-root/blocker"],
+        unconfirmed_close: false,
+    };
+    let s = std::path::MAIN_SEPARATOR;
+    let root = move |b: &Path| Some(at(b, &format!("{s}live-root")));
+    let existing_root = move |b: &Path| {
+        private_dir(&b.join("live-root"));
+        Some(at(b, &format!("{s}live-root")))
+    };
+    let mut rows = vec![
+        row(
+            "new root fails verification",
+            root,
+            Hooks {
+                verify: fail_root,
+                ..LIVE
+            },
+            Restored,
+        ),
+        row(
+            "run directory fails verification under a new root",
+            root,
+            Hooks {
+                verify: fail_run,
+                ..LIVE
+            },
+            Restored,
+        ),
+        row(
+            "run directory fails verification under an existing root",
+            existing_root,
+            Hooks {
+                verify: fail_run,
+                ..LIVE
+            },
+            Restored,
+        ),
+        row(
+            "run directory close reports failure after removing it",
+            root,
+            Hooks {
+                verify: fail_run,
+                close_run: close_then_fail,
+                ..LIVE
+            },
+            Restored,
+        ),
+        row(
+            "root removal fails after the new root fails verification",
+            root,
+            Hooks {
+                verify: fail_root,
+                before_remove_root: block_removal,
+                ..LIVE
+            },
+            BLOCKED,
+        ),
+        row(
+            "root removal fails after the run directory fails verification",
+            root,
+            Hooks {
+                verify: fail_run,
+                before_remove_root: block_removal,
+                ..LIVE
+            },
+            BLOCKED,
+        ),
+    ];
+    rows.extend(refused_root_close_failure_rows());
+    #[cfg(unix)]
+    rows.push(row(
+        "parent writable by others without the sticky bit",
+        move |b| {
+            use std::os::unix::fs::PermissionsExt;
+            let open = b.join("open");
+            std::fs::create_dir(&open).unwrap();
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+            Some(at(b, &format!("{s}open{s}live-root")))
+        },
+        LIVE,
+        Untouched,
+    ));
+    #[cfg(windows)]
+    rows.extend(refused_root_windows_rows());
+    rows
+}
+
+#[test]
+fn every_refused_root_leaves_the_disk_unchanged() {
+    use Expect::*;
+    let mut rows = refused_root_read_only_rows();
+    rows.extend(refused_root_write_and_platform_rows());
     for (name, setup, hooks, expect) in rows {
         let parent = private_parent();
         let base = base(&parent);

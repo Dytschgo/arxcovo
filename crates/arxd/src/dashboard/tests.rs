@@ -184,7 +184,6 @@ impl Fixture {
     }
 
     pub(super) fn request(
-        &self,
         method: Method,
         path: &str,
         origin: Option<&str>,
@@ -216,7 +215,7 @@ impl Fixture {
         password: &str,
         old: Option<&str>,
     ) -> Response {
-        let mut req = self.request(Method::POST, "/api/v1/session", Some(ORIGIN));
+        let mut req = Self::request(Method::POST, "/api/v1/session", Some(ORIGIN));
         req.extensions_mut()
             .unwrap()
             .insert(SocketAddr::new(peer, 1234));
@@ -251,8 +250,7 @@ impl Fixture {
 
     async fn get(&self, path: &str, cookie: &str) -> Response {
         self.send(
-            self.request(Method::GET, path, None)
-                .header("cookie", cookie),
+            Self::request(Method::GET, path, None).header("cookie", cookie),
             Body::empty(),
         )
         .await
@@ -347,7 +345,7 @@ async fn login_rotates_cookie_and_csrf_and_logout_revokes() {
     assert_eq!(recovered["csrfToken"], csrf);
     let logout = f
         .send(
-            f.request(Method::DELETE, "/api/v1/session", Some(ORIGIN))
+            Fixture::request(Method::DELETE, "/api/v1/session", Some(ORIGIN))
                 .header("cookie", &new)
                 .header("x-arx-csrf", &csrf),
             Body::empty(),
@@ -373,7 +371,7 @@ async fn login_rotates_cookie_and_csrf_and_logout_revokes() {
     .await;
     error(
         f.send(
-            f.request(Method::DELETE, "/api/v1/session", Some(ORIGIN))
+            Fixture::request(Method::DELETE, "/api/v1/session", Some(ORIGIN))
                 .header("cookie", &new)
                 .header("x-arx-csrf", &csrf),
             Body::empty(),
@@ -407,7 +405,7 @@ async fn origin_and_csrf_are_enforced() {
     for origin in [None, Some("http://wrong.invalid"), Some("null")] {
         let login = f
             .send(
-                f.request(Method::POST, "/api/v1/session", origin)
+                Fixture::request(Method::POST, "/api/v1/session", origin)
                     .header("content-type", "application/json"),
                 Body::from(json!({"username": "owner", "password": PASSWORD}).to_string()),
             )
@@ -432,7 +430,7 @@ async fn origin_and_csrf_are_enforced() {
     ] {
         let result = f
             .send(
-                f.request(method, path, Some(origin))
+                Fixture::request(method, path, Some(origin))
                     .header("cookie", &session)
                     .header("x-arx-csrf", token),
                 Body::empty(),
@@ -442,7 +440,7 @@ async fn origin_and_csrf_are_enforced() {
     }
     let stream = f
         .send(
-            f.request(Method::POST, "/api/v1/vms/example/console", Some(ORIGIN))
+            Fixture::request(Method::POST, "/api/v1/vms/example/console", Some(ORIGIN))
                 .header("cookie", &session)
                 .header("x-arx-csrf", &csrf),
             Body::empty(),
@@ -466,7 +464,7 @@ async fn rejects_untrusted_authority_and_large_login_body() {
     error(foreign, StatusCode::FORBIDDEN, "forbidden").await;
     let large = f
         .send(
-            f.request(Method::POST, "/api/v1/session", Some(ORIGIN))
+            Fixture::request(Method::POST, "/api/v1/session", Some(ORIGIN))
                 .header("content-type", "application/json"),
             Body::from(vec![b'x'; BODY_LIMIT + 1]),
         )
@@ -832,7 +830,7 @@ async fn mcp_and_owner_auth_do_not_cross() {
     let (cookie, _) = f.login(None).await;
     let credentialed = f
         .send(
-            f.request(Method::GET, "/api/v1/hosts", None)
+            Fixture::request(Method::GET, "/api/v1/hosts", None)
                 .header("authorization", format!("Bearer {bearer}")),
             Body::empty(),
         )
@@ -1436,12 +1434,12 @@ async fn cpu_history_requires_a_session_and_trusted_origin() {
         "/api/v1/hosts/cpu-history?range=24h".to_owned(),
     ] {
         let response = f
-            .send(f.request(Method::GET, &path, None), Body::empty())
+            .send(Fixture::request(Method::GET, &path, None), Body::empty())
             .await;
         error(response, StatusCode::UNAUTHORIZED, "unauthorized").await;
         let response = f
             .send(
-                f.request(Method::GET, &path, Some("https://wrong.example"))
+                Fixture::request(Method::GET, &path, Some("https://wrong.example"))
                     .header("cookie", &cookie),
                 Body::empty(),
             )

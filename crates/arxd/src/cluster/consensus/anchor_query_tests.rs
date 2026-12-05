@@ -561,9 +561,102 @@ use super::super::{
     mem_net::{Factory, MemRouter},
 };
 use crate::cluster::pki::ca::ClusterCa;
+async fn verify_owned_anchor_query_enroll(n: &ConsensusNode, ca: &ClusterCa, code: &JoinCode) {
+    let join_key = KeyPair::generate().unwrap();
+    let csr = CertificateParams::default()
+        .serialize_request(&join_key)
+        .unwrap();
+    let leaf = n
+        .enroll(
+            ca,
+            &Clock,
+            RedeemInput {
+                cluster: code.cluster(),
+                request: [2; 16],
+                code: code.code_id(),
+                proof: code.proof(),
+                anchor: code.anchor(),
+            },
+            csr.der(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(leaf.node.get(), 2);
+    let replay = n
+        .enroll(
+            ca,
+            &Clock,
+            RedeemInput {
+                cluster: code.cluster(),
+                request: [2; 16],
+                code: code.code_id(),
+                proof: code.proof(),
+                anchor: code.anchor(),
+            },
+            csr.der(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(leaf.identity_commit, replay.identity_commit);
+}
+
+async fn finish_anchor_query_cleanup(
+    router: Arc<MemRouter>,
+    mut node: Option<ConsensusNode>,
+    captured: Option<issue::found::observation::Snapshot>,
+    refusal: Option<issue::found::FoundError>,
+    cleanup_deadline: Instant,
+    result: Result<(), tokio::time::error::Elapsed>,
+) {
+    use issue::found::observation::{self, Cleanup};
+    let mut cleanup = Cleanup::unknown();
+    if refusal.is_some() {
+        cleanup.router = match router.nodes.lock() {
+            Ok(mut nodes) => {
+                nodes.clear();
+                observation::Status::Ok
+            }
+            Err(_) => observation::Status::Failed,
+        };
+    } else {
+        router.nodes.lock().unwrap().clear();
+    }
+    drop(router);
+    let n = node
+        .as_mut()
+        .expect("startup unresolved; cleanup unknown: blocking startup cannot be aborted");
+    if let Some(error) = refusal {
+        let shutdown = timeout_at(cleanup_deadline, n.shutdown()).await;
+        cleanup.shutdown = observation::shutdown_status(&shutdown);
+        cleanup.store = observation::status(n.sm_weak.upgrade().is_none());
+        cleanup.log = observation::status(n.log_weak.upgrade().is_none());
+        observation::emit(captured.as_ref().unwrap(), cleanup);
+        panic!("original founder refusal: {error}");
+    }
+    timeout_at(cleanup_deadline, n.shutdown())
+        .await
+        .expect("cleanup deadline exceeded")
+        .expect("clean shutdown required");
+    assert!(n.sm_weak.upgrade().is_none());
+    assert!(n.log_weak.upgrade().is_none());
+    handles(n);
+    if let Some(snapshot) = captured.as_ref() {
+        observation::emit(
+            snapshot,
+            Cleanup {
+                router: observation::Status::Ok,
+                shutdown: observation::Status::Ok,
+                store: observation::Status::Ok,
+                log: observation::Status::Ok,
+            },
+        );
+    }
+    result.expect("work exceeded cooperative deadline");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn owned_anchor_query_single_voter() {
-    use issue::found::observation::{self, Call, Cleanup};
+    use issue::found::observation::{self, Call};
     let entry = Instant::now();
     let work_deadline = entry + Duration::from_secs(35);
     let cleanup_deadline = entry + Duration::from_secs(40);
@@ -647,42 +740,7 @@ async fn owned_anchor_query_single_voter() {
         let (query_result, proof) = tls_query(n, &code, &root, founder.der, &key).await;
         assert_eq!(query_result.unwrap(), list);
         assert_eq!(&proof, code.proof().bytes());
-        let join_key = KeyPair::generate().unwrap();
-        let csr = CertificateParams::default()
-            .serialize_request(&join_key)
-            .unwrap();
-        let leaf = n
-            .enroll(
-                &ca,
-                &Clock,
-                RedeemInput {
-                    cluster: code.cluster(),
-                    request: [2; 16],
-                    code: code.code_id(),
-                    proof: code.proof(),
-                    anchor: code.anchor(),
-                },
-                csr.der(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(leaf.node.get(), 2);
-        let replay = n
-            .enroll(
-                &ca,
-                &Clock,
-                RedeemInput {
-                    cluster: code.cluster(),
-                    request: [2; 16],
-                    code: code.code_id(),
-                    proof: code.proof(),
-                    anchor: code.anchor(),
-                },
-                csr.der(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(leaf.identity_commit, replay.identity_commit);
+        verify_owned_anchor_query_enroll(n, &ca, &code).await;
     }))
     .await;
     if let Some(work) = blocking.take() {
@@ -691,47 +749,5 @@ async fn owned_anchor_query_single_voter() {
             .expect("blocking cleanup unresolved")
             .unwrap();
     }
-    let mut cleanup = Cleanup::unknown();
-    if refusal.is_some() {
-        cleanup.router = match router.nodes.lock() {
-            Ok(mut nodes) => {
-                nodes.clear();
-                observation::Status::Ok
-            }
-            Err(_) => observation::Status::Failed,
-        };
-    } else {
-        router.nodes.lock().unwrap().clear();
-    }
-    drop(router);
-    let n = node
-        .as_mut()
-        .expect("startup unresolved; cleanup unknown: blocking startup cannot be aborted");
-    if let Some(error) = refusal {
-        let shutdown = timeout_at(cleanup_deadline, n.shutdown()).await;
-        cleanup.shutdown = observation::shutdown_status(&shutdown);
-        cleanup.store = observation::status(n.sm_weak.upgrade().is_none());
-        cleanup.log = observation::status(n.log_weak.upgrade().is_none());
-        observation::emit(captured.as_ref().unwrap(), cleanup);
-        panic!("original founder refusal: {error}");
-    }
-    timeout_at(cleanup_deadline, n.shutdown())
-        .await
-        .expect("cleanup deadline exceeded")
-        .expect("clean shutdown required");
-    assert!(n.sm_weak.upgrade().is_none());
-    assert!(n.log_weak.upgrade().is_none());
-    handles(n);
-    if let Some(snapshot) = captured.as_ref() {
-        observation::emit(
-            snapshot,
-            Cleanup {
-                router: observation::Status::Ok,
-                shutdown: observation::Status::Ok,
-                store: observation::Status::Ok,
-                log: observation::Status::Ok,
-            },
-        );
-    }
-    result.expect("work exceeded cooperative deadline");
+    finish_anchor_query_cleanup(router, node, captured, refusal, cleanup_deadline, result).await;
 }

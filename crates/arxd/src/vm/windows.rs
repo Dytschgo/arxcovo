@@ -259,6 +259,22 @@ fn verify_child_policy(child: &Child, token: &VmToken) -> Result<(), NativeRefus
     Ok(())
 }
 
+fn dns_node_within_bounds(
+    addr: usize,
+    base: usize,
+    valid_len: usize,
+    node_size: usize,
+    node_align: usize,
+) -> bool {
+    base.checked_add(valid_len).is_some_and(|end| {
+        addr >= base
+            && addr
+                .checked_add(node_size)
+                .is_some_and(|node_end| node_end <= end)
+            && addr.is_multiple_of(node_align)
+    })
+}
+
 /// Read the host's configured IPv4 DNS resolvers via `iphlpapi.dll`
 /// `GetNetworkParams`, matching libslirp's Windows resolver source for `10.0.2.3`.
 fn host_dns_servers() -> io::Result<Vec<std::net::IpAddr>> {
@@ -302,21 +318,26 @@ fn host_dns_servers() -> io::Result<Vec<std::net::IpAddr>> {
         let query: GetNetworkParamsFn = unsafe { std::mem::transmute(entry) };
         let mut size =
             u32::try_from(size_of::<FixedInfoHeader>()).expect("FixedInfoHeader size fits in u32");
-        let mut buf = vec![0u8; size as usize];
-        let mut status = unsafe { query(buf.as_mut_ptr(), &raw mut size) };
+        let mut valid_len = size as usize;
+        let mut buf = vec![0u64; valid_len.div_ceil(size_of::<u64>())];
+        let mut status = unsafe { query(buf.as_mut_ptr().cast(), &raw mut size) };
         if status == ERROR_BUFFER_OVERFLOW {
             let needed = size as usize;
             if needed < size_of::<FixedInfoHeader>() || needed > MAX_BUF {
                 return Err(io::Error::other("GetNetworkParams buffer out of bounds"));
             }
-            buf.resize(needed, 0);
-            status = unsafe { query(buf.as_mut_ptr(), &raw mut size) };
+            valid_len = needed;
+            buf.resize(needed.div_ceil(size_of::<u64>()), 0);
+            status = unsafe { query(buf.as_mut_ptr().cast(), &raw mut size) };
         }
-        if status != ERROR_SUCCESS || buf.len() < size_of::<FixedInfoHeader>() {
+        let backing_len = size_of_val(buf.as_slice());
+        if status != ERROR_SUCCESS
+            || valid_len < size_of::<FixedInfoHeader>()
+            || valid_len > backing_len
+        {
             return Err(io::Error::from_raw_os_error(status.cast_signed()));
         }
         let base = buf.as_ptr() as usize;
-        let end = base + buf.len();
         let mut out = Vec::new();
         let header = unsafe { &*buf.as_ptr().cast::<FixedInfoHeader>() };
         let mut current: *const IpAddrString = &raw const header.dns_server_list;
@@ -325,10 +346,13 @@ fn host_dns_servers() -> io::Result<Vec<std::net::IpAddr>> {
                 break;
             }
             let addr = current as usize;
-            if addr < base
-                || addr + size_of::<IpAddrString>() > end
-                || !addr.is_multiple_of(align_of::<IpAddrString>())
-            {
+            if !dns_node_within_bounds(
+                addr,
+                base,
+                valid_len,
+                size_of::<IpAddrString>(),
+                align_of::<IpAddrString>(),
+            ) {
                 return Err(io::Error::other("DNS resolver node out of bounds"));
             }
             let node = unsafe { &*current };
@@ -1804,6 +1828,45 @@ fn allocated_under(root: &LocalPath, expected: u64, limit: usize) -> Result<u64,
         }
     }
     Ok(total)
+}
+
+#[cfg(test)]
+#[test]
+fn dns_node_bounds_reject_alignment_padding_overrun() {
+    let base = 0x1000_usize;
+    let node_size = 48_usize;
+    let node_align = 8_usize;
+    let valid_len = 367_usize;
+    let aligned_backing = valid_len.div_ceil(size_of::<u64>()) * size_of::<u64>();
+    assert_eq!(aligned_backing, 368);
+    assert!(!dns_node_within_bounds(
+        base + 320,
+        base,
+        valid_len,
+        node_size,
+        node_align
+    ));
+    assert!(dns_node_within_bounds(
+        base + 320,
+        base,
+        aligned_backing,
+        node_size,
+        node_align
+    ));
+    assert!(!dns_node_within_bounds(
+        base + 316,
+        base,
+        valid_len,
+        node_size,
+        node_align
+    ));
+    assert!(!dns_node_within_bounds(
+        usize::MAX - 16,
+        base,
+        valid_len,
+        node_size,
+        node_align
+    ));
 }
 
 #[cfg(test)]

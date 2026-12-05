@@ -429,6 +429,12 @@ impl SnapshotLedger for Recording<'_> {
     }
 }
 
+#[derive(Default)]
+struct InspectionFlags {
+    fails: bool,
+    checked: bool,
+}
+
 struct Case<'c> {
     /// Replaces the admitted work the adapter receives.
     work: Option<Work>,
@@ -439,8 +445,7 @@ struct Case<'c> {
     /// Mints and consumes the copy authority for this content instead.
     copy_content: Option<ArtifactPin>,
     custody: Option<&'c dyn CustodyCheckpoints>,
-    inspect_fails: bool,
-    checked_inspection: bool,
+    inspection: InspectionFlags,
     inspection_driver: Option<&'c tokio::runtime::Handle>,
     cancelled: &'c dyn Fn() -> bool,
     lose_commit: bool,
@@ -455,8 +460,7 @@ impl Default for Case<'_> {
             before_commit: &|| {},
             copy_content: None,
             custody: None,
-            inspect_fails: false,
-            checked_inspection: false,
+            inspection: InspectionFlags::default(),
             inspection_driver: None,
             cancelled: &|| false,
             lose_commit: false,
@@ -607,13 +611,13 @@ fn run(
                 // the active foreground runtime that owns the helper I/O.
                 driver.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
             }
-            if case.checked_inspection {
+            if case.inspection.checked {
                 verify_checked_inspection(&intent, target, info, budget);
             }
         };
     let mut inspector = FixtureInspector {
         calls: 0,
-        fail: case.inspect_fails,
+        fail: case.inspection.fails,
         check: &check_inspection,
     };
     let result = copy_offline_snapshot(
@@ -757,7 +761,10 @@ fn checked_inspection_admits_source_and_candidate_but_refuses_writers() {
     let vm = active_vm(&fx, &golden, 14, "alice", LEASE_MS);
     let admitted = admit(&fx, vm, 1, &Request::Create(None));
     let check = || Case {
-        checked_inspection: true,
+        inspection: InspectionFlags {
+            checked: true,
+            ..InspectionFlags::default()
+        },
         ..Case::default()
     };
     let (result, seen) = run(&fx, &source, &admitted, check());

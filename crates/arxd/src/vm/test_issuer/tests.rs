@@ -988,7 +988,7 @@ fn start_boot_derives_its_pair_and_admits_only_a_boot() {
     }
     assert!(intent.launch(ws, &target(&inspect, &cwd, epoch)).is_err());
     assert!(intent.script(SCRIPT, 30).is_err());
-    assert!(intent.stage(stage_target(pair().disk)).is_err());
+    assert!(intent.stage(&stage_target(pair().disk)).is_err());
     // An installed boot carries no installer stage.
     let installer_stage =
         crate::vm::runtime::InstallerBudget::start(crate::vm::runtime::InstallerRecipe::Windows)
@@ -1153,14 +1153,14 @@ fn stage_permit_binds_slot_content_phase_and_deadline() {
     expired.deadline = Instant::now();
     refused.push(("deadline", expired));
     for (name, target) in refused {
-        assert!(intent.stage(target).is_err(), "{name}");
+        assert!(intent.stage(&target).is_err(), "{name}");
     }
     assert!(intent.script(SCRIPT, 30).is_err());
-    let permit = intent.stage(exact).unwrap();
-    assert!(intent.stage(exact).is_err());
+    let permit = intent.stage(&exact).unwrap();
+    assert!(intent.stage(&exact).is_err());
     let mut content = exact;
     content.content.sha256 = digest(b"swap");
-    assert!(permit.consume(content).is_err());
+    assert!(permit.consume(&content).is_err());
 
     // Exact consumption passes; a transient refusal at the write refuses.
     for fault in [None, Some(Transient(REFUSED))] {
@@ -1169,9 +1169,9 @@ fn stage_permit_binds_slot_content_phase_and_deadline() {
         let (slots, worker, target) = setup(&fixture);
         let intent = issuer.intent(&worker, target, &fixture.cancel).unwrap();
         let exact = stage_target(slots.seed);
-        let permit = intent.stage(exact).unwrap();
+        let permit = intent.stage(&exact).unwrap();
         fixture.fault(fault);
-        let consumed = permit.consume(exact);
+        let consumed = permit.consume(&exact);
         assert_eq!(consumed.is_ok(), fault.is_none());
         if let Ok(authority) = consumed {
             assert_eq!(authority.target(), &exact);
@@ -1214,10 +1214,10 @@ fn stage_permit_binds_slot_content_phase_and_deadline() {
             windows(slots.seed, InstallerPhase::WindowsFinalize),
         ),
     ] {
-        assert!(intent.stage(target).is_err(), "{name}");
+        assert!(intent.stage(&target).is_err(), "{name}");
     }
     let setup = windows(slots.pair.vars, InstallerPhase::WindowsSetup);
-    let authority = intent.stage(setup).unwrap().consume(setup).unwrap();
+    let authority = intent.stage(&setup).unwrap().consume(&setup).unwrap();
     assert_eq!(authority.target(), &setup);
     assert_admission_closed();
 }
@@ -1252,7 +1252,7 @@ fn script_permit_binds_admitted_bytes_timeout_and_writer_epoch() {
             .launch(workspace(ACTIVE), &target(&inspect, &cwd, START_EPOCH))
             .is_err()
     );
-    assert!(intent.stage(stage_target(pair().disk)).is_err());
+    assert!(intent.stage(&stage_target(pair().disk)).is_err());
     let permit = intent.script(SCRIPT, 30).unwrap();
     assert!(intent.script(SCRIPT, 30).is_err());
     assert!(

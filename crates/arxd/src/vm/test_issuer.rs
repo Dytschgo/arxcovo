@@ -668,13 +668,13 @@ impl<S: SelectedSource, C: Clock> Intent<'_, S, C> {
     /// finalization never do.
     pub(crate) fn stage(
         &self,
-        target: StageTarget,
+        target: &StageTarget,
     ) -> Result<StagePermit<'_, S, C>, NativeRefusal> {
-        self.check_stage(&target)?;
+        self.check_stage(target)?;
         self.mint(Effect::Stage(target.slot), &[target.slot])?;
         Ok(StagePermit {
             intent: self,
-            target,
+            target: Box::new(*target),
         })
     }
 
@@ -792,18 +792,18 @@ impl<S: SelectedSource, C: Clock> LaunchPermit for Permit<'_, S, C> {
 #[must_use]
 pub(crate) struct StagePermit<'p, S, C> {
     intent: &'p Intent<'p, S, C>,
-    target: StageTarget,
+    target: Box<StageTarget>,
 }
 
 impl<S: SelectedSource, C: Clock> StagePermit<'_, S, C> {
     /// At the staged write: the exact target, still in phase, still fresh.
-    pub(crate) fn consume(self, target: StageTarget) -> Result<StageAuthority, NativeRefusal> {
-        if self.target != target {
+    pub(crate) fn consume(self, target: &StageTarget) -> Result<StageAuthority, NativeRefusal> {
+        if *self.target != *target {
             return Err(REFUSED);
         }
-        self.intent.check_stage(&target)?;
+        self.intent.check_stage(target)?;
         self.intent.verify(&[target.slot])?;
-        self.intent.check_stage(&target)?;
+        self.intent.check_stage(target)?;
         Ok(StageAuthority::new(Minted(()), target))
     }
 }

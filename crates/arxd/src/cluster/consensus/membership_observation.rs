@@ -1,5 +1,12 @@
 //! Guarded membership watermark, not atomic cross-store state or admission authority.
-use super::*;
+#[cfg(target_os = "linux")]
+use super::Instant;
+#[cfg(test)]
+use super::{Arc, BTreeSet, BasicNode, Command, Mutex, Outcome, Semaphore, Weak, WireMembership};
+use super::{
+    Arx, BTreeMap, ConsensusNode, Engine, Id, LeaderId, LogPos, Members, MembershipBlob, ReadError,
+    StateStore, Vote, decode, encode, id, pos,
+};
 use crate::cluster::{
     enrollment::{ClusterId, EnrollmentState, KeyDigest, NodeId},
     pki::verify::AuthenticatedPeer,

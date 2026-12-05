@@ -22,7 +22,7 @@ impl AllocationObserver {
         });
         Self
     }
-    fn check(&self, expected_wipes: usize, allocations: usize) {
+    fn check(self, expected_wipes: usize, allocations: usize) {
         OBSERVER.with(|o| {
             let o = o.borrow();
             let o = o.as_ref().unwrap();
@@ -31,6 +31,7 @@ impl AllocationObserver {
             assert!(o.stable, "JSON allocation changed");
             assert!(o.allocations == allocations, "serialization count");
         });
+        drop(self);
     }
 }
 impl Drop for AllocationObserver {
@@ -60,11 +61,10 @@ pub(super) fn observe_allocation(before: bool, pointer: usize, capacity: usize) 
 }
 const UNIX: &str = "/run/arxcovo/arxd.sock";
 const WINDOWS: &str = r"\\.\pipe\arxcovo-arxd";
-fn random(raw: &mut [u8; 32]) -> Result<(), ClientError> {
+fn fill_random(raw: &mut [u8; 32]) {
     for (i, b) in raw.iter_mut().enumerate() {
         *b = 0xa5 ^ u8::try_from(i).unwrap();
     }
-    Ok(())
 }
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -101,7 +101,10 @@ impl Fixture {
             UNIX,
             "0",
             || Ok(false),
-            random,
+            |raw| {
+                fill_random(raw);
+                Ok(())
+            },
             ops,
         )
     }
@@ -310,7 +313,10 @@ fn endpoint_allocation_hash_and_private_success() {
             address,
             server,
             || Ok(false),
-            random,
+            |raw| {
+                fill_random(raw);
+                Ok(())
+            },
             &mut ops,
         )
         .unwrap();
@@ -324,7 +330,7 @@ fn endpoint_allocation_hash_and_private_success() {
         );
         let token = v["token"].as_str().unwrap();
         let mut raw = [0; 32];
-        random(&mut raw).unwrap();
+        fill_random(&mut raw);
         assert!(token == hex::encode(raw), "exact token encoding");
         assert!(
             hash == hex::encode(Sha256::digest(token.as_bytes())),
@@ -506,7 +512,10 @@ fn missing_grandparent_refused_without_creation() {
             UNIX,
             "0",
             || Ok(false),
-            random,
+            |raw| {
+                fill_random(raw);
+                Ok(())
+            },
             &mut ops
         ),
         Err(ClientError::Parent)
@@ -533,7 +542,6 @@ fn unix_parent_privacy_and_symlink_ancestor() {
     );
     assert!(!std::path::Path::new(&f.out).exists() && ops.calls.is_empty());
     observer.check(1, 1);
-    drop(observer);
     let f = Fixture::new();
     let target = f.parent.with_file_name("target");
     fs::create_dir(&target).unwrap();
@@ -679,7 +687,10 @@ fn precreate_io_wipes_and_keeps_existing_parent() {
         UNIX,
         "0",
         || Ok(false),
-        random,
+        |raw| {
+            fill_random(raw);
+            Ok(())
+        },
         &mut ops,
     );
     assert!(
@@ -724,7 +735,6 @@ fn windows_nonprivate_parent_and_junction_refused_unchanged() {
         "parent ACL repaired"
     );
     observer.check(1, 1);
-    drop(observer);
     let f = Fixture::new();
     let target = f.parent.with_file_name("target");
     fs::create_dir(&target).unwrap();
@@ -845,7 +855,10 @@ fn held_file_is_noninheritable_and_existing_private_parent_unchanged() {
             UNIX,
             "0",
             || Ok(false),
-            random,
+            |raw| {
+                fill_random(raw);
+                Ok(())
+            },
             &mut ops
         )
         .is_ok(),
@@ -1085,7 +1098,10 @@ fn intermediate_link_ancestor_refused_without_mutation() {
                 UNIX,
                 "0",
                 || Ok(false),
-                random,
+                |raw| {
+                    fill_random(raw);
+                    Ok(())
+                },
                 &mut ops
             ),
             Err(ClientError::Parent)

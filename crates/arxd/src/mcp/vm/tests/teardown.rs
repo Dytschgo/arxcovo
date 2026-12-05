@@ -62,175 +62,42 @@ async fn stalled_boot_join_keeps_later_expiry_turns_unconfirmed() {
     }
 }
 
-#[tokio::test]
-async fn running_test_expiry_force_reaps_without_disposing_media_then_reconciles_pairs_active_last()
-{
-    let mut h = Harness::start_configured(false, false, true, |fixture| {
-        fixture.snapshot_test_media = true;
-    })
-    .await;
-    let a = h.client(0).await;
-    let ubu_build = call(
-        &a,
-        "vm_template_build",
-        json!({"recipe_id":hex::encode(RECIPE.0),"request_id":key(2600)}),
-    )
-    .await;
-    h.hold_build.notify_one();
-    let ubu_tpl = terminal(&a, &ubu_build).await["template_id"].clone();
-    let web_tpl = terminal(
-        &a,
-        &call(
-            &a,
-            "vm_template_build",
-            json!({"recipe_id":hex::encode(WEB_RECIPE_ID),"request_id":key(2601)}),
-        )
-        .await,
-    )
-    .await["template_id"]
-        .clone();
+fn query_pair_media_paths(h: &Harness, sql: &str, id: Id) -> [std::path::PathBuf; 2] {
+    h.supervisor()
+        .controller
+        .store_for_test()
+        .transact(|db| {
+            let mut stmt = db.prepare(sql)?;
+            let files = stmt
+                .query_map([id], |row| {
+                    Ok(h.media.join(format!(
+                        "{}-{}",
+                        row.get::<_, String>(0)?,
+                        hex::encode(row.get::<_, Id>(1)?)
+                    )))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(files.try_into().expect("artifact pair"))
+        })
+        .unwrap()
+}
 
-    let run_clone = call(
-        &a,
-        "vm_create",
-        json!({"template_id":ubu_tpl,"request_id":key(2602),"ttl_s":60}),
-    )
-    .await;
-    let vm_run = terminal(&a, &run_clone).await["vm_id"].clone();
-    let vm_run_id = parse_id(vm_run.as_str().unwrap()).unwrap();
-    let sib_test = terminal(
-        &a,
-        &call(
-            &a,
-            "vm_create",
-            json!({"template_id":ubu_tpl,"request_id":key(2603),"ttl_s":600}),
-        )
-        .await,
-    )
-    .await["vm_id"]
-        .clone();
-    let sib_static = terminal(
-        &a,
-        &call(
-            &a,
-            "static_vm_create",
-            json!({"name":"exp-sib-static","template_id":web_tpl,"request_id":key(2604)}),
-        )
-        .await,
-    )
-    .await["vm_id"]
-        .clone();
-    assert_eq!(
-        terminal(
-            &a,
-            &call(
-                &a,
-                "vm_snapshot_create",
-                json!({"vm_id":sib_static,"request_id":key(2605)}),
-            )
-            .await,
-        )
-        .await["state"],
-        "succeeded"
-    );
-
-    let snap1 = terminal(
-        &a,
-        &call(
-            &a,
-            "vm_snapshot_create",
-            json!({"vm_id":vm_run,"request_id":key(2606)}),
-        )
-        .await,
-    )
-    .await["snapshot_id"]
-        .clone();
-    let snap2 = terminal(
-        &a,
-        &call(
-            &a,
-            "vm_snapshot_create",
-            json!({"vm_id":vm_run,"request_id":key(2607)}),
-        )
-        .await,
-    )
-    .await["snapshot_id"]
-        .clone();
-
-    // Start vm_run and force expiry through force_reap (joining peer+guest).
-    assert_eq!(
-        terminal(
-            &a,
-            &call(
-                &a,
-                "vm_start",
-                json!({"vm_id":vm_run,"request_id":key(2608)})
-            )
-            .await,
-        )
-        .await["state"],
-        "succeeded"
-    );
-    h.fixture(|f| {
-        f.live.lock().unwrap().force_reap_only.insert(vm_run_id);
-    });
-
-    let active_paths = fixture_pair_paths(&h, &vm_run, true);
-    let sib_test_paths = fixture_pair_paths(&h, &sib_test, true);
-    let sib_static_paths = fixture_pair_paths(&h, &sib_static, true);
-    let snap_paths = |snap: &Value| -> [std::path::PathBuf; 2] {
-        let sid = parse_id(snap.as_str().unwrap()).unwrap();
+async fn assert_expiry_sweeps_active_last(
+    h: &Harness,
+    a: &Client,
+    vm_run: &Value,
+    vm_run_id: Id,
+    active_paths: &[std::path::PathBuf; 2],
+    first_snapshot_paths: &[std::path::PathBuf; 2],
+    second_snapshot_paths: &[std::path::PathBuf; 2],
+) {
+    let tombstones = || {
         h.supervisor()
             .controller
             .store_for_test()
-            .transact(|db| {
-                let mut stmt = db.prepare(
-                    "SELECT a.role,a.object_key FROM vm_restore_points p
-                         JOIN vm_artifacts a ON a.generation_id=p.generation
-                         WHERE p.id=?1 ORDER BY a.role",
-                )?;
-                let files = stmt
-                    .query_map([sid], |row| {
-                        Ok(h.media.join(format!(
-                            "{}-{}",
-                            row.get::<_, String>(0)?,
-                            hex::encode(row.get::<_, Id>(1)?)
-                        )))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(files.try_into().expect("snapshot pair"))
-            })
+            .transact(|db| crate::store::vm::count(db, "SELECT count(*) FROM vm_tombstones", []))
             .unwrap()
     };
-    let first_snapshot_paths = snap_paths(&snap1);
-    let second_snapshot_paths = snap_paths(&snap2);
-    let golden_paths: [std::path::PathBuf; 2] = {
-        let tpl_id = parse_id(ubu_tpl.as_str().unwrap()).unwrap();
-        h.supervisor()
-            .controller
-            .store_for_test()
-            .transact(|db| {
-                let mut stmt = db.prepare(
-                    "SELECT a.role,a.object_key FROM vm_build_intents b
-                         JOIN vm_generations g ON g.build_id=b.id AND g.active=1
-                         JOIN vm_artifacts a ON a.generation_id=g.id
-                         WHERE b.template_id=?1 ORDER BY a.role",
-                )?;
-                let files = stmt
-                    .query_map([tpl_id], |row| {
-                        Ok(h.media.join(format!(
-                            "{}-{}",
-                            row.get::<_, String>(0)?,
-                            hex::encode(row.get::<_, Id>(1)?)
-                        )))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(files.try_into().expect("golden pair"))
-            })
-            .unwrap()
-    };
-    let deadline = run_clone["expires_at_ms"].as_i64().unwrap();
-    h.now.store(deadline, Ordering::Relaxed);
 
     // Sweep 1: release-only force_reap joins boot without disposing active media,
     // then disposes exactly ONE non-active snapshot pair.
@@ -240,34 +107,20 @@ async fn running_test_expiry_force_reaps_without_disposing_media_then_reconciles
     let s1_alive = first_snapshot_paths.iter().all(|p| p.exists());
     let s2_alive = second_snapshot_paths.iter().all(|p| p.exists());
     assert_ne!(s1_alive, s2_alive, "exactly one snapshot pair disposed");
-    assert_eq!(
-        h.supervisor()
-            .controller
-            .store_for_test()
-            .transact(|db| crate::store::vm::count(db, "SELECT count(*) FROM vm_tombstones", []))
-            .unwrap(),
-        0
-    );
+    assert_eq!(tombstones(), 0);
 
     // Sweep 2: disposes the second non-active snapshot pair; active still kept.
     h.sweep().await;
     assert!(active_paths.iter().all(|p| p.exists()));
     assert!(first_snapshot_paths.iter().all(|p| !p.exists()));
     assert!(second_snapshot_paths.iter().all(|p| !p.exists()));
-    assert_eq!(
-        h.supervisor()
-            .controller
-            .store_for_test()
-            .transact(|db| crate::store::vm::count(db, "SELECT count(*) FROM vm_tombstones", []))
-            .unwrap(),
-        0
-    );
+    assert_eq!(tombstones(), 0);
 
     // Sweep 3: disposes active pair LAST and writes the tombstone.
     h.sweep().await;
     assert!(active_paths.iter().all(|p| !p.exists()));
     assert_eq!(
-        call(&a, "vm_get", json!({"vm_id":vm_run})).await["state"],
+        call(a, "vm_get", json!({"vm_id":vm_run})).await["state"],
         "expired"
     );
     h.supervisor()
@@ -294,6 +147,164 @@ async fn running_test_expiry_force_reaps_without_disposing_media_then_reconciles
             Ok(())
         })
         .unwrap();
+}
+
+struct RunningExpiryFixture {
+    ubu_tpl: Value,
+    run_clone: Value,
+    vm_run: Value,
+    vm_run_id: Id,
+    sib_test: Value,
+    sib_static: Value,
+    snap1: Value,
+    snap2: Value,
+}
+
+async fn create_fixture_snapshot(a: &Client, vm: &Value, key_id: u64) -> Value {
+    let reply = call(
+        a,
+        "vm_snapshot_create",
+        json!({"vm_id": vm, "request_id": key(key_id)}),
+    )
+    .await;
+    let settled = terminal(a, &reply).await;
+    assert_eq!(settled["state"], "succeeded");
+    settled["snapshot_id"].clone()
+}
+
+async fn seed_running_test_expiry_fixture(h: &Harness, a: &Client) -> RunningExpiryFixture {
+    let ubu_build = call(
+        a,
+        "vm_template_build",
+        json!({"recipe_id":hex::encode(RECIPE.0),"request_id":key(2600)}),
+    )
+    .await;
+    h.hold_build.notify_one();
+    let ubu_tpl = terminal(a, &ubu_build).await["template_id"].clone();
+    let web_tpl = terminal(
+        a,
+        &call(
+            a,
+            "vm_template_build",
+            json!({"recipe_id":hex::encode(WEB_RECIPE_ID),"request_id":key(2601)}),
+        )
+        .await,
+    )
+    .await["template_id"]
+        .clone();
+    let run_clone = call(
+        a,
+        "vm_create",
+        json!({"template_id":ubu_tpl,"request_id":key(2602),"ttl_s":60}),
+    )
+    .await;
+    let vm_run = terminal(a, &run_clone).await["vm_id"].clone();
+    let vm_run_id = parse_id(vm_run.as_str().unwrap()).unwrap();
+    let sib_test = terminal(
+        a,
+        &call(
+            a,
+            "vm_create",
+            json!({"template_id":ubu_tpl,"request_id":key(2603),"ttl_s":600}),
+        )
+        .await,
+    )
+    .await["vm_id"]
+        .clone();
+    let sib_static = terminal(
+        a,
+        &call(
+            a,
+            "static_vm_create",
+            json!({"name":"exp-sib-static","template_id":web_tpl,"request_id":key(2604)}),
+        )
+        .await,
+    )
+    .await["vm_id"]
+        .clone();
+    let _ = create_fixture_snapshot(a, &sib_static, 2605).await;
+    let snap1 = create_fixture_snapshot(a, &vm_run, 2606).await;
+    let snap2 = create_fixture_snapshot(a, &vm_run, 2607).await;
+    assert_eq!(
+        terminal(
+            a,
+            &call(
+                a,
+                "vm_start",
+                json!({"vm_id":vm_run,"request_id":key(2608)})
+            )
+            .await
+        )
+        .await["state"],
+        "succeeded"
+    );
+    h.fixture(|f| {
+        f.live.lock().unwrap().force_reap_only.insert(vm_run_id);
+    });
+    RunningExpiryFixture {
+        ubu_tpl,
+        run_clone,
+        vm_run,
+        vm_run_id,
+        sib_test,
+        sib_static,
+        snap1,
+        snap2,
+    }
+}
+
+#[tokio::test]
+async fn running_test_expiry_force_reaps_without_disposing_media_then_reconciles_pairs_active_last()
+{
+    let mut h = Harness::start_configured(false, false, true, |fixture| {
+        fixture.snapshot_test_media = true;
+    })
+    .await;
+    let a = h.client(0).await;
+    let RunningExpiryFixture {
+        ubu_tpl,
+        run_clone,
+        vm_run,
+        vm_run_id,
+        sib_test,
+        sib_static,
+        snap1,
+        snap2,
+    } = seed_running_test_expiry_fixture(&h, &a).await;
+
+    let active_paths = fixture_pair_paths(&h, &vm_run, true);
+    let sib_test_paths = fixture_pair_paths(&h, &sib_test, true);
+    let sib_static_paths = fixture_pair_paths(&h, &sib_static, true);
+    let snap_sql = "SELECT a.role,a.object_key FROM vm_restore_points p
+                         JOIN vm_artifacts a ON a.generation_id=p.generation
+                         WHERE p.id=?1 ORDER BY a.role";
+    let first_snapshot_paths =
+        query_pair_media_paths(&h, snap_sql, parse_id(snap1.as_str().unwrap()).unwrap());
+    let second_snapshot_paths =
+        query_pair_media_paths(&h, snap_sql, parse_id(snap2.as_str().unwrap()).unwrap());
+    let golden_paths = query_pair_media_paths(
+        &h,
+        "SELECT a.role,a.object_key FROM vm_build_intents b
+             JOIN vm_generations g ON g.build_id=b.id AND g.active=1
+             JOIN vm_artifacts a ON a.generation_id=g.id
+             WHERE b.template_id=?1 ORDER BY a.role",
+        parse_id(ubu_tpl.as_str().unwrap()).unwrap(),
+    );
+    h.now.store(
+        run_clone["expires_at_ms"].as_i64().unwrap(),
+        Ordering::Relaxed,
+    );
+
+    assert_expiry_sweeps_active_last(
+        &h,
+        &a,
+        &vm_run,
+        vm_run_id,
+        &active_paths,
+        &first_snapshot_paths,
+        &second_snapshot_paths,
+    )
+    .await;
 
     // Sibling TEST, sibling static (+ backup), and golden remain untouched.
     assert!(golden_paths.iter().all(|p| p.exists()));

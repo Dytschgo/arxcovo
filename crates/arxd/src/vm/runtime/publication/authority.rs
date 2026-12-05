@@ -5,7 +5,7 @@ const VM: Id = [7; 16];
 
 fn origin() -> Origin {
     Origin {
-        origin_generation: [1; 16],
+        source_generation: [1; 16],
         generation: [1; 16],
         boot: [2; 16],
         port: NonZeroU16::new(ORIGIN_PORT_FIRST).unwrap(),

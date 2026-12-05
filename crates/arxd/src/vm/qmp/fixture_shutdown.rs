@@ -36,7 +36,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
             check()?;
             let status: Status =
                 serde_json::from_value(reply).map_err(|_| ChannelError::Invalid)?;
-            if status.running || status.status != RunStatus::Paused || events.guest_shutdown {
+            if status.running || status.state != RunStatus::Paused || events.guest_shutdown {
                 return Err(ChannelError::Unexpected);
             }
             // Only a paused reply can dispatch cont. The guarded worker

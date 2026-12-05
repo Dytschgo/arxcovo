@@ -346,7 +346,7 @@ impl<S: SelectedSource, C: crate::vm::Clock> Effects for Peer<'_, S, C> {
                     }
                     _ => {}
                 }
-                let authority = self.intent.stage(target)?.consume(target)?;
+                let authority = self.intent.stage(&target)?.consume(&target)?;
                 if self.fault == Fault::CancelDuringStage {
                     self.cancel.cancel();
                 }
@@ -713,16 +713,14 @@ fn cleanup_post_run_fault(fx: &SweepFixture, fault: Fault, ledger: &Recorder<'_>
     );
 }
 
-async fn run(fx: &SweepFixture, windows: bool, fault: Fault, nonce: u32) -> Outcome {
-    let source = FakeSource::new(fx.clock.now().monotonic);
-    let recipes = (&source).recipes();
-    let recipe = if windows {
-        recipes.windows
-    } else {
-        recipes.ubuntu
-    };
-    let recipe_name = hex::encode(recipe.recipe_id);
-    let mut request = request(&recipe_name, recipe.recipe_sha256, nonce);
+fn admit_build_for_test<'a>(
+    fx: &SweepFixture,
+    recipe_name: &'a str,
+    recipe: RecipeIdentity,
+    fault: Fault,
+    nonce: u32,
+) -> (BuildRequest<'a>, BuildSlots, PendingOperation, i64) {
+    let mut request = request(recipe_name, recipe.recipe_sha256, nonce);
     if fault == Fault::OverRetained {
         request.retained.images = TIGHT;
     }
@@ -741,6 +739,20 @@ async fn run(fx: &SweepFixture, windows: bool, fault: Fault, nonce: u32) -> Outc
         fx.count("SELECT sum(staging_bytes) FROM vm_build_intents"),
         claim
     );
+    (request, slots, worker, claim)
+}
+
+async fn run(fx: &SweepFixture, windows: bool, fault: Fault, nonce: u32) -> Outcome {
+    let source = FakeSource::new(fx.clock.now().monotonic);
+    let recipes = (&source).recipes();
+    let recipe = if windows {
+        recipes.windows
+    } else {
+        recipes.ubuntu
+    };
+    let recipe_name = hex::encode(recipe.recipe_id);
+    let (request, slots, worker, claim) =
+        admit_build_for_test(fx, &recipe_name, recipe, fault, nonce);
     let cancel = Shutdown::default();
     let issuer = TestIssuer::open(&Installation::fixture(), fx.ctl(), &source, &config()).unwrap();
     let intent = issuer

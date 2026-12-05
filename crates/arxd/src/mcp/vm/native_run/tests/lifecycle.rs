@@ -500,7 +500,7 @@ async fn start_behind_a_held_registration_is_busy_without_a_durable_write() {
     let busy = supervisor.gate.lock().unwrap().start_native_run(
         supervisor,
         &Installation::fixture(),
-        start_request(vm, 505),
+        &start_request(vm, 505),
         HOST,
         RESOURCES,
         |_, _, _, _| panic!("a refused start reached its worker"),
@@ -528,7 +528,7 @@ async fn start_behind_a_held_registration_is_busy_without_a_durable_write() {
         .start_native_run(
             supervisor,
             &Installation::fixture(),
-            start_request(vm, 505),
+            &start_request(vm, 505),
             HOST,
             RESOURCES,
             move |_, _, _, _| {
@@ -592,7 +592,7 @@ fn assert_occupied_slot_start_requests_leave_ledger_unchanged(
         .start_native_run(
             supervisor,
             &Installation::fixture(),
-            start_request(vm, 505),
+            &start_request(vm, 505),
             HOST,
             RESOURCES,
             |_, _, _, _| panic!("a replay reached a worker"),
@@ -615,7 +615,7 @@ fn assert_occupied_slot_start_requests_leave_ledger_unchanged(
     let collision = supervisor.gate.lock().unwrap().start_native_run(
         supervisor,
         &Installation::fixture(),
-        start_request(vm, 501),
+        &start_request(vm, 501),
         HOST,
         RESOURCES,
         |_, _, _, _| panic!("a colliding key reached a worker"),
@@ -634,7 +634,7 @@ fn assert_occupied_slot_start_requests_leave_ledger_unchanged(
     let stale = supervisor.gate.lock().unwrap().start_native_run(
         supervisor,
         &Installation::fixture(),
-        stale_req,
+        &stale_req,
         HOST,
         RESOURCES,
         |_, _, _, _| panic!("a stale key reached a worker"),
@@ -648,7 +648,7 @@ fn assert_occupied_slot_start_requests_leave_ledger_unchanged(
     let fresh = supervisor.gate.lock().unwrap().start_native_run(
         supervisor,
         &Installation::fixture(),
-        start_request(vm, 506),
+        &start_request(vm, 506),
         HOST,
         RESOURCES,
         |_, _, _, _| panic!("a refused start reached its worker"),
