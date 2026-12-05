@@ -45,13 +45,17 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         .write_all(format!("{frame}\n").as_bytes())
         .await
         .unwrap();
+    receive(raw, &frame["id"]).await
+}
+
+async fn receive<S: AsyncRead + AsyncWrite + Unpin>(raw: &mut BufReader<S>, id: &Value) -> Value {
     let mut line = String::new();
     assert!(
         raw.read_line(&mut line).await.unwrap() > 0,
         "session closed"
     );
     let result: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(result["id"], frame["id"]);
+    assert_eq!(&result["id"], id);
     result
 }
 

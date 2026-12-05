@@ -3,6 +3,8 @@ use crate::mcp::vm::tests::{InstalledEnrollment, InstalledPause, InstalledWitnes
 use std::{future::Future, path::Path, pin::Pin};
 use tokio::sync::oneshot;
 
+mod receipt_edges;
+
 fn installed(
     dir: &Path,
     enrollment: &InstalledEnrollment,
@@ -62,7 +64,10 @@ async fn vm_tool<S: AsyncRead + AsyncWrite + Unpin>(
     name: &str,
     arguments: Value,
 ) -> Value {
-    let reply = exchange(raw, call(name, &arguments)).await;
+    vm_result(&exchange(raw, call(name, &arguments)).await)
+}
+
+fn vm_result(reply: &Value) -> Value {
     let row = &reply["result"]["structuredContent"];
     assert!(row["ok"].is_boolean(), "{reply}");
     assert_eq!(reply["result"]["isError"], row["ok"] == false);
