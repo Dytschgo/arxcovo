@@ -17,7 +17,7 @@ pub(crate) mod compose_secrets;
 )]
 pub(crate) mod host_registry;
 #[doc(hidden)]
-pub use host_registry::registry_import_cli;
+pub use host_registry::{calm_life_image_cli, registry_import_cli};
 pub mod console;
 mod controller;
 pub mod guest;

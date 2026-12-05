@@ -300,7 +300,9 @@ The registry pull, live workload, backup and offline restore are
 host-port policy with `HostPortUnheld`, including one that passed the
 fixture trial.
 
-Use the reviewed PR 4 release and registry setup commands. Check the
+Use the reviewed PR 4 release. Build, pin and import the Calm Life image
+with the [build and import steps](static-vm-acceptance.md#build-and-import-the-calm-life-image)
+before the workload daemon starts. Check the
 complete TEST and host-port Docker qualification chain against that
 release and its current boot and logon. Rerun qualification when the
 earlier release pins or boot differ. Enroll the host-port dossier for
