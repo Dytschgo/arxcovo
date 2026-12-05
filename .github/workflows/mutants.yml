@@ -38,6 +38,7 @@ on:
           - cluster-pki-ca-fence
           - cluster-membership-fence
           - cluster-pki-csr-fence
+          - dashboard-cpu-history
 permissions:
   contents: read
 concurrency:
