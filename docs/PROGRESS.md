@@ -1,5 +1,32 @@
 # Arxcovo progress
 
+## Linux hosts kickoff (2026-12-05)
+
+The owner approved [Roadmap item 1](ROADMAP.md) as a post-v1 feature track alongside the Ratchet. [ADR 0092](adr/0092-linux-test-vm-hosts.md) records the scope. The [ticket map](linux-hosts-plan.md) targets an Ubuntu TEST VM created, booted, and controlled from Claude Code through the installed `arxd` on Sentinel. It includes the KVM probe, bounded storage, cloud-init and clone reuse, installed dispatch, an acceptance runbook, and a later `swtpm` slice for guests that need it. Mac hosts and macOS guests remain a separate roadmap item.
+
+Two read-only design spikes (KVM and templates, installed service and MCP) and one hosted Ubuntu TEST template fixture slice started from `93019ac0` with Codex Sol high at the default tier. The fixture slice will use the existing Linux CI job if it produces a patch. All resulting PRs require a separate reviewer and the normal verify checks. Ratchet work continues with the existing build cap and owner reserve. The [owner test kit](owner-test-kit.md) stays on `df94760138d25082c0d8dbaa9b57936fe0c2b94c`.
+
+### Ratchet checkpoint
+
+Main CI passed through merge 77 at `7c031c42`. [Merge 78 main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47544204684) was running at this checkpoint. All four required checks passed before each merge.
+
+| Merge | Result | Builder and independent review |
+| --- | --- | --- |
+| 72, [#651](https://github.com/Dytschgo/arxcovo/pull/651), `a7d10630` | Batch 23 and experiment receipts. [Main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47521131839) passed. | Coordinator, Codex Sol high R1 pass |
+| 73, [#652](https://github.com/Dytschgo/arxcovo/pull/652), `cd7fd508` | Native fixture timeout diagnostics distinguish template build from clone. [Main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47524904287) passed. | Codex Sol high (1/3), independent Codex Sol high R1 pass |
+| 74, [#653](https://github.com/Dytschgo/arxcovo/pull/653), `0a58c2d4` | Typed Windows guest SetupAPI storage, 1,218 to 1,215 unsafe blocks. [Main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47526361557) passed. | Codex Sol high (0/3), independent Codex Sol high R1 pass, carried on identical patch |
+| 75, [#654](https://github.com/Dytschgo/arxcovo/pull/654), `ef2cfd12` | VM artifact API Rustdoc and result diagnostics, 276 to 260 pedantic warnings. [Main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47527636790/attempts/2) passed on attempt 2. | Codex Sol high (0/3), coordinator Rustdoc correction, independent Codex Sol high R2 pass, carried on identical patch |
+| 76, [#655](https://github.com/Dytschgo/arxcovo/pull/655), `93019ac0` | CPU display scope 29, 5/9 to 9/9 mutants caught on identical inventories. [Main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47539262926) and [Ratchet](https://github.com/Dytschgo/arxcovo/actions/runs/47539262933) passed. | Codex Sol high (0/3), independent Codex Sol high R1 pass, carried on identical patch |
+| 77, [#656](https://github.com/Dytschgo/arxcovo/pull/656), `7c031c42` | Typed Windows storage query buffers, 1,215 to 1,212 unsafe blocks. [Main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47543014918) passed. Native qualification remains **unverified on real hardware**. | Codex Sol high (0/3), coordinator ABI assertion, independent Codex Sol high R2 pass |
+| 78, [#657](https://github.com/Dytschgo/arxcovo/pull/657), `a285c4f2` | Public-egress integration fixture refactor, 260 to 255 pedantic warnings. The original Windows shard returned `test_inconclusive` with `cleanup_confirmed=false`. The rebased reviewed commit passed all 16 checks. Cause remains open. [Original Windows job](https://github.com/Dytschgo/arxcovo/actions/runs/47541570554/job/145742242568) | Codex Sol high (0/3), coordinator Rustdoc correction, independent Codex Sol high R2 pass |
+
+[Hosted Ratchet](https://github.com/Dytschgo/arxcovo/actions/runs/47543062275/job/145746679521) confirmed 255 pedantic warnings, 1,212 unsafe blocks, zero Rust files over 2,000 lines, and known-issue weight 53 before merge 78. There are 29 registered mutation scopes. The Windows MSVC inventory after merge 76 confirmed 179 warnings on 18 byte-pinned paths. Scope 30 storage rendering and manifest projection candidates stopped at their respective 6/6 and 13/13 baselines. [Storage render baseline](https://github.com/Dytschgo/arxcovo/actions/runs/47540585200) · [Manifest projection baseline](https://github.com/Dytschgo/arxcovo/actions/runs/47541948666)
+
+The macOS `interrupted_joint_exact_guarded_flatten` fixture returned `InProgress` during the ResumeFuture case and completed cleanup. The full same-commit retry passed. Treat it as a flake candidate with the cause open. [Failed job](https://github.com/Dytschgo/arxcovo/actions/runs/47527636790/job/145697615429)
+
+No Sentinel preflight or hardware execution ran in the kickoff. KVM, VM dispatch, host disk caps, and the Claude Code journey remain **unverified on real hardware**.
+
+
 ## Ratchet batch 23 (2026-12-05)
 
 *The latest merge at this checkpoint was [#648](https://github.com/Dytschgo/arxcovo/pull/648) at `55f4b74dcf347c5eed35117a46cceec12c7bf43d`. All four required PR checks passed before each merge. Main CI passed through merge 70. [Merge 71 main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47518421156) was running at this checkpoint.*
