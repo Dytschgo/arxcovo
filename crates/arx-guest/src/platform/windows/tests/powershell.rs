@@ -392,7 +392,7 @@ fn capture_powershell(
         Err(error) => return format!("output file OS error {:?}", error.raw_os_error()),
     };
     let job = Job::new().unwrap();
-    let (reader, writer) = stdin_pipe(MAX_SCRIPT as u32, pipe_client).unwrap();
+    let (reader, writer) = stdin_pipe(u32::try_from(MAX_SCRIPT).unwrap(), pipe_client).unwrap();
     let child = match create_suspended(&job, &reader, &output, &command, identity) {
         Ok(child) => child,
         Err(error) => return format!("launch: {:?}", error.outcome()),
@@ -405,13 +405,16 @@ fn capture_powershell(
     unsafe { ResumeThread(child.thread.as_raw_handle()) };
     let finished = signaled(
         child.process.as_handle(),
-        POWERSHELL_GUARD.as_millis() as u32,
+        u32::try_from(POWERSHELL_GUARD.as_millis()).unwrap(),
     )
     .unwrap_or(false);
     let code = finished.then(|| exit_code(&child.process).ok()).flatten();
     // SAFETY: held Job handle; the child is waited on below.
     unsafe { TerminateJobObject(job.0.as_raw_handle(), 1) };
-    let _ = signaled(child.process.as_handle(), GUARD.as_millis() as u32);
+    let _ = signaled(
+        child.process.as_handle(),
+        u32::try_from(GUARD.as_millis()).unwrap(),
+    );
     let pid = unsafe { GetProcessId(child.process.as_raw_handle()) };
     let output_bytes = File::from(output).metadata().ok().map(|file| file.len());
     format!(
@@ -582,11 +585,10 @@ fn open_key_for_security(key: &str) -> io::Result<DiagnosticKey> {
 fn restricted_access_report(profile: &Profile) -> String {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::System::Registry::{KEY_ALL_ACCESS, KEY_READ, KEY_WRITE};
-    let mut report = String::new();
     let token = &profile.token;
     let source = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).unwrap();
     let owner = token_buffer(token, TokenOwner).unwrap();
-    report.push_str(&format!(
+    let mut report = format!(
         "restricted user {} owner {} il {:?} session {:?}; runner il {:?} elevation-type {:?} session {:?}; EnableLUA {:?}\n",
         token_user_string(token).map_or("<sid>", |sid| diagnostic_sid_name(&sid)),
         diagnostic_sid(unsafe { (*owner.as_ptr().cast::<TOKEN_OWNER>()).Owner }),
@@ -600,7 +602,7 @@ fn restricted_access_report(profile: &Profile) -> String {
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
             "EnableLUA"
         ),
-    ));
+    );
     let windows = &profile.launcher.windows;
     let native = windows.join(r"assembly\NativeImages_v4.0.30319_64");
     let mut paths = vec![
@@ -687,6 +689,7 @@ fn restricted_access_report(profile: &Profile) -> String {
 /// access, the script re-run with captured output, and the same re-run
 /// with NGEN images disabled.
 fn restricted_failure_report(profile: &Arc<Profile>, script: &[u8]) -> String {
+    use std::fmt::Write as _;
     let mut report = restricted_access_report(profile);
     for extra in [None, Some("COMPlus_ZapDisable=1")] {
         let capture = match Workspace::create(&profile.launcher) {
@@ -703,7 +706,7 @@ fn restricted_failure_report(profile: &Arc<Profile>, script: &[u8]) -> String {
             }
             Err(error) => format!("workspace: {error:?}"),
         };
-        report.push_str(&format!("\n--- re-run with {extra:?}:\n{capture}\n"));
+        write!(report, "\n--- re-run with {extra:?}:\n{capture}\n").unwrap();
     }
     report
 }
