@@ -27,6 +27,20 @@ pub(crate) mod linux_kvm;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 #[allow(dead_code, reason = "the Linux VM worker is not wired yet")]
 mod linux_kvm_paused;
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
+#[allow(
+    dead_code,
+    reason = "the Linux TEST storage admission caller is not wired yet"
+)]
+pub(crate) mod linux_storage;
 mod model;
 pub mod paths;
 mod policy;
