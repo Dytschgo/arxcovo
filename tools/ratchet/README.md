@@ -286,6 +286,13 @@ red time.
   Synthetic fixtures check name formats, the project-volume separator,
   and the port assigned to each of the eight slots and four service indexes.
 
+  The `compose-base64-encoder` scope measures standard padded Base64 output
+  from the `encode_base64` function in `crates/arx-guest/src/compose/codec.rs`
+  across two Linux shards. Its judge is `cargo test -p arx-guest --lib
+  compose::codec::tests::`. RFC 4648 vectors cover empty input and all
+  padding widths. A synthetic binary fixture checks the full alphabet across
+  sixteen blocks against a fixed reference output.
+
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
   items compiled for another platform than the x86_64 Windows sweep

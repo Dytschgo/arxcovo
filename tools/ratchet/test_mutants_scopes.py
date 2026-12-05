@@ -119,6 +119,38 @@ class MutantsScopeTests(unittest.TestCase):
                 self.assertEqual(in_scope(spec, mutant), allowed)
                 self.assertFalse(in_scope(spec, {**mutant, "package": "arxd"}))
 
+    def test_compose_base64_encoder_uses_only_encoder_labels_and_tests(self):
+        scope = "compose-base64-encoder"
+        spec = SCOPES[scope]
+        path = "crates/arx-guest/src/compose/codec.rs"
+        self.assertEqual(spec["files"], [path])
+        self.assertEqual(judge(spec), ([], "compose::codec::tests::"))
+        self.assertEqual(pin_report(spec), [])
+        self.assertEqual(matrix(scope), {
+            "scopes": {"include": [{"scope": scope, "shards": 2, "platform": LINUX}]},
+            "shards": {"include": [
+                {"scope": scope, "shard": shard, "shards": 2, "runner": "ubuntu-24.04"}
+                for shard in range(2)
+            ]},
+        })
+        self.assertTrue(canonical_command(scope).endswith(
+            "--cargo-arg=--lib --cargo-test-arg=compose::codec::tests::",
+        ))
+
+        labels = {
+            "replace encode_base64 -> String with String::new()": True,
+            "replace <= with < in encode_base64": True,
+            "replace base64_len -> usize with 0": False,
+            "replace decode_base64 -> Option<Vec<u8>> with None": False,
+            "replace is_base64_text -> bool with true": False,
+            "replace encode_base64_extra -> String with String::new()": False,
+        }
+        for label, allowed in labels.items():
+            with self.subTest(label=label):
+                mutant = {"package": "arx-guest", "file": path, "name": f"{path}:184:22: {label}"}
+                self.assertEqual(in_scope(spec, mutant), allowed)
+                self.assertFalse(in_scope(spec, {**mutant, "package": "arxd"}))
+
 
 if __name__ == "__main__":
     unittest.main()
