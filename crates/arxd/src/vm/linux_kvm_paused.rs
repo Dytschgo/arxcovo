@@ -12,7 +12,7 @@ use tokio::{
 };
 
 use super::{
-    paths::ArtifactPin,
+    paths::{ArtifactPin, FileIdentity},
     qemu_args::KVM_PAUSED_ARGS,
     qmp::{ChannelError, Qmp, bounded, check_observation_cutoff},
 };
@@ -55,6 +55,8 @@ impl From<super::linux_kvm::KvmDeviceEvidence> for OwnerKvmEvidence {
 pub(super) enum Failure {
     ImagePin,
     FirmwarePin,
+    ImageCustody,
+    FirmwareCustody,
     Owner,
     OwnerKvm,
     Transport,
@@ -85,25 +87,39 @@ impl From<ChannelError> for Failure {
     }
 }
 
-/// Owns the same held objects checked for the launch. The adapter must obtain
-/// them under writer exclusion, which a matching digest alone cannot supply.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AssetEvidence {
+    identity: FileIdentity,
+    verity_sha256: [u8; 32],
+}
+
+/// Owns the same held objects checked for the launch, including writer
+/// exclusion on each object from before its byte-pin check.
 pub(super) struct PinnedAssets<A> {
     image: A,
     firmware: A,
-    image_pin: ArtifactPin,
+    image_identity: FileIdentity,
 }
 
 impl<A: Read + Seek> PinnedAssets<A> {
-    /// Prepare the held, bounded inputs before entering the startup deadline.
-    pub(super) fn verify(
-        (image, image_pin): (A, ArtifactPin),
-        (firmware, firmware_pin): (A, ArtifactPin),
+    fn verify(
+        (image, image_pin, expected_image): (A, ArtifactPin, AssetEvidence),
+        (firmware, firmware_pin, expected_firmware): (A, ArtifactPin, AssetEvidence),
+        inspect: impl Fn(&A) -> Option<AssetEvidence>,
     ) -> Result<Self, Failure> {
+        if inspect(&image) != Some(expected_image) {
+            return Err(Failure::ImageCustody);
+        }
+        if expected_firmware.identity == expected_image.identity
+            || inspect(&firmware) != Some(expected_firmware)
+        {
+            return Err(Failure::FirmwareCustody);
+        }
         Ok(Self {
             image: verify_asset(image, image_pin, MAX_IMAGE).ok_or(Failure::ImagePin)?,
             firmware: verify_asset(firmware, firmware_pin, MAX_FIRMWARE)
                 .ok_or(Failure::FirmwarePin)?,
-            image_pin,
+            image_identity: expected_image.identity,
         })
     }
 }
@@ -125,15 +141,16 @@ pub(super) struct Launch<A> {
 impl<A> Launch<A> {
     pub(super) const ARGS: &[&str] = KVM_PAUSED_ARGS;
 
-    pub(super) fn into_handles(self) -> (A, A) {
-        (self.assets.image, self.assets.firmware)
+    pub(super) fn handles(&self) -> (&A, &A) {
+        (&self.assets.image, &self.assets.firmware)
     }
 }
 
 pub(super) struct ChildObservation {
     pub uids: [u32; 3],
     pub gids: [u32; 3],
-    pub executable: ArtifactPin,
+    /// Filesystem object observed on this live child.
+    pub executable: FileIdentity,
 }
 
 #[cfg(not(test))]
@@ -182,17 +199,17 @@ pub(super) trait HeldChild {
     /// creates no QEMU process and must be safe to cancel.
     async fn owner_kvm(&mut self, owner: Owner) -> Option<OwnerKvmEvidence>;
 
-    /// Arm owned custody and retain both assets before any child can run.
-    /// Use only the held executable, fixed argv, read-only BIOS on fd 3, QMP
-    /// peer on stdin/stdout. Keep stderr separate, clear the environment and
-    /// inherit no other descriptors.
+    /// Arm owned custody before any child can run. The qualifier retains the
+    /// original descriptors. Use them with the fixed argv, read-only BIOS on
+    /// fd 3 and QMP peer on stdin/stdout. Keep stderr separate, clear the
+    /// environment and inherit no other descriptors.
     /// Dispatch only with an independently enforced hold that prevents any
     /// guest execution until the child is dead. QMP observations alone cannot
     /// establish that hold. Check the cutoff and cancellation before dispatch.
     /// Dropping this future must leave any partial launch under this custody.
     async fn start(
         &mut self,
-        plan: Launch<Self::Asset>,
+        plan: &Launch<Self::Asset>,
         qmp_peer: ChildTransport,
         cancel: &Shutdown,
         deadline: Instant,
@@ -207,27 +224,26 @@ pub(super) trait HeldChild {
 
     /// Report whether a child or peer entered custody and whether the child was
     /// reaped and its containment is empty. Report pause separately from reap.
-    /// Keep the asset holds and peer identity even if this future is dropped
+    /// Keep adapter-owned holds and peer identity even if this future is dropped
     /// or returns before the caller accepts the receipt. A worker abandoned
     /// before confirmation remains responsible for recovery of its custody.
     async fn reap(&mut self) -> ReapEvidence;
 
-    /// Release the retained assets and peer identity after a confirmed reap.
+    /// Release adapter-owned holds and peer identity after a confirmed reap.
     fn release_holds(&mut self);
 }
 
-#[derive(Clone, Copy)]
-enum CustodyState {
+enum CustodyState<A> {
     Fresh,
-    Pending,
+    Pending(Launch<A>),
     Settled(ReapEvidence),
 }
 
 /// One launch per adapter. A cancelled or unsettled attempt keeps its
 /// original custody here and cannot be overwritten by another attempt.
-pub(super) struct Custody<C> {
+pub(super) struct Custody<C: HeldChild> {
     child: C,
-    state: CustodyState,
+    state: CustodyState<C::Asset>,
 }
 
 impl<C: HeldChild> Custody<C> {
@@ -245,7 +261,7 @@ impl<C: HeldChild> Custody<C> {
         match self.state {
             CustodyState::Fresh => return ReapEvidence::Undispatched,
             CustodyState::Settled(evidence) => return evidence,
-            CustodyState::Pending => {}
+            CustodyState::Pending(_) => {}
         }
         let deadline = Instant::now() + CLEANUP;
         let Ok(evidence) = timeout_at(deadline, self.child.reap()).await else {
@@ -274,7 +290,7 @@ impl<C: HeldChild> Drop for TerminateOnDrop<'_, C> {
 /// custody evidence that the startup hold lasted through termination.
 pub(super) async fn qualify<C: HeldChild>(
     custody: &mut Custody<C>,
-    assets: PinnedAssets<C::Asset>,
+    assets: Result<PinnedAssets<C::Asset>, Failure>,
     owner: Owner,
     cancel: &Shutdown,
     cutoff: Instant,
@@ -289,7 +305,7 @@ pub(super) async fn qualify<C: HeldChild>(
 
 async fn qualify_with_transport<C: HeldChild>(
     custody: &mut Custody<C>,
-    assets: PinnedAssets<C::Asset>,
+    assets: Result<PinnedAssets<C::Asset>, Failure>,
     owner: Owner,
     cancel: &Shutdown,
     cutoff: Instant,
@@ -297,7 +313,7 @@ async fn qualify_with_transport<C: HeldChild>(
 ) -> Result<(), Refusal> {
     let release = match custody.state {
         CustodyState::Fresh => None,
-        CustodyState::Pending => Some(Release::Unconfirmed),
+        CustodyState::Pending(_) => Some(Release::Unconfirmed),
         CustodyState::Settled(evidence) => Some(evidence.release()),
     };
     if let Some(release) = release {
@@ -315,6 +331,7 @@ async fn qualify_with_transport<C: HeldChild>(
     if !owner.valid() {
         return Err(undispatched(Failure::Owner));
     }
+    let assets = assets.map_err(undispatched)?;
     let probe_start = HostInstant::now();
     let evidence = bounded(cancel, deadline, async {
         Ok(custody.child.owner_kvm(owner).await)
@@ -330,9 +347,11 @@ async fn qualify_with_transport<C: HeldChild>(
 
     let (parent, peer) = pair().map_err(|_| undispatched(Failure::Transport))?;
     check_observation_cutoff(cancel, deadline).map_err(|error| undispatched(error.into()))?;
-    let image = assets.image_pin;
-    let plan = Launch { assets, owner };
-    custody.state = CustodyState::Pending;
+    let image = assets.image_identity;
+    custody.state = CustodyState::Pending(Launch { assets, owner });
+    let CustodyState::Pending(plan) = &custody.state else {
+        unreachable!()
+    };
     let child = TerminateOnDrop(&mut custody.child);
     let paused = async {
         bounded(cancel, deadline, async {
@@ -366,7 +385,7 @@ async fn qualify_with_transport<C: HeldChild>(
 fn check_child(
     child: &mut impl HeldChild,
     owner: Owner,
-    image: ArtifactPin,
+    image: FileIdentity,
 ) -> Result<(), Failure> {
     let observed = child.observe().ok_or(Failure::ChildIdentity)?;
     if observed.uids != [owner.uid; 3]
@@ -377,6 +396,9 @@ fn check_child(
     }
     Ok(())
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) mod assets;
 
 #[cfg(test)]
 mod tests;
