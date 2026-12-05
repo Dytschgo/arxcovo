@@ -11,6 +11,7 @@
 //!   valid per-entry PAX numeric overrides;
 //! - entry types Docker applies: regular files, hard and symbolic links,
 //!   character and block devices, directories and FIFOs;
+//! - valid PAX textual records and no GNU sparse metadata;
 //! - no data on links, devices, directories or FIFOs;
 //! - relative names without a `..` component, and hard-link targets of the
 //!   same form. Symbolic-link targets may point anywhere, as Docker
@@ -425,11 +426,46 @@ fn pax_records(mut record: &[u8]) -> Result<BTreeMap<String, String>, ()> {
         }
         let entry = std::str::from_utf8(&record[space + 1..length - 1]).map_err(|_| ())?;
         let (key, value) = entry.split_once('=').ok_or(())?;
-        if key.is_empty() {
+        if key.is_empty()
+            || key.contains('\0')
+            || key.starts_with("GNU.sparse.")
+            || (matches!(key, "path" | "linkpath" | "uname" | "gname") && value.contains('\0'))
+        {
             return Err(());
         }
         records.insert(key.to_owned(), value.to_owned());
         record = &record[length..];
     }
     Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pax_records;
+
+    // A short record for the ingestion check, without a tar layer.
+    fn record(key: &str, value: &str) -> String {
+        let length = key.len() + value.len() + 5;
+        assert!((10..100).contains(&length));
+        format!("{length} {key}={value}\n")
+    }
+
+    #[test]
+    fn ingestion_checks_each_textual_record_before_it_can_be_superseded() {
+        for key in ["path", "linkpath", "uname", "gname"] {
+            let valid = record(key, "example");
+            assert!(pax_records(valid.as_bytes()).is_ok());
+            let malformed = record(key, "exam\0ple") + &valid;
+            assert!(pax_records(malformed.as_bytes()).is_err(), "{key}");
+        }
+        assert!(pax_records(record("la\0bel", "example").as_bytes()).is_err());
+        assert!(pax_records(record("SCHILY.xattr.user.label", "a\0b").as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn ingestion_refuses_gnu_sparse_metadata() {
+        for key in ["GNU.sparse.major", "GNU.sparse.map"] {
+            assert!(pax_records(record(key, "0").as_bytes()).is_err(), "{key}");
+        }
+    }
 }

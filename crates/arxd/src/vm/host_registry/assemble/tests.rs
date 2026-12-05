@@ -752,9 +752,16 @@ fn whiteouts_unsafe_names_and_incomplete_builds_are_refused() {
     let long = fixture_dir();
     copy_tree(fixture.context.path(), long.path());
     put(long.path(), &format!("dist/{}.js", "x".repeat(101)), b"");
+    assert_eq!(inventory(long.path(), store), Err(AssembleRefusal::Path));
     let out = fixture.out("long");
     assert_eq!(
-        assemble(&fixture.inputs_for(long.path()), &out),
+        assemble(
+            &Inputs {
+                context: long.path().to_path_buf(),
+                ..fixture.inputs()
+            },
+            &out,
+        ),
         Err(AssembleRefusal::Path)
     );
     assert!(!out.exists());
@@ -927,6 +934,86 @@ fn refusals_discard_only_what_they_created() {
         tree(&existing),
         [("keep.txt".to_owned(), b"owner file\n".to_vec())]
     );
+}
+
+#[test]
+fn inventory_bounds_the_total_payload_and_exact_tar_before_hashing() {
+    let fixture = Fixture::new();
+    let root = fixture.context.path();
+    let store = fixture.store.path();
+    let scan = Context::scan(root, Caps::STORE).unwrap();
+    let bytes = scan.bytes;
+    let tar_bytes = layer_size(&entries(&scan.files), &scan.files).unwrap();
+    assert!(scan.files.iter().all(|file| file.size < bytes));
+    assert!(tar_bytes > bytes);
+    for caps in [
+        Caps {
+            blob: bytes - 1,
+            ..Caps::STORE
+        },
+        Caps {
+            image: bytes - 1,
+            ..Caps::STORE
+        },
+    ] {
+        assert!(matches!(
+            Context::scan(root, caps),
+            Err(AssembleRefusal::Bounds)
+        ));
+    }
+    for caps in [
+        Caps {
+            blob: tar_bytes - 1,
+            ..Caps::STORE
+        },
+        Caps {
+            image: tar_bytes - 1,
+            ..Caps::STORE
+        },
+    ] {
+        assert!(Context::scan(root, caps).is_ok());
+        assert_eq!(
+            inventory_with(root, store, caps),
+            Err(AssembleRefusal::Bounds)
+        );
+    }
+    let exact = Caps {
+        blob: tar_bytes,
+        image: tar_bytes,
+        ..Caps::STORE
+    };
+    let inventory = inventory_with(root, store, exact).unwrap();
+    assert_eq!(inventory.bytes, bytes);
+    assert_eq!(inventory.files, scan.files.len());
+}
+
+#[test]
+fn context_entry_budget_spans_subtrees_and_charges_ignored_entries() {
+    let fixture = Fixture::new();
+    let root = fixture.context.path();
+    let store = fixture.store.path();
+    let original = inventory(root, store).unwrap();
+    let initial = Context::scan(root, Caps::STORE).unwrap();
+    let used = Caps::STORE.entries - initial.remaining_entries;
+    let caps = Caps {
+        entries: used + 2,
+        ..Caps::STORE
+    };
+    fs::create_dir(root.join("dist/empty")).unwrap();
+    fs::create_dir(root.join("server/empty")).unwrap();
+    assert_eq!(inventory_with(root, store, caps), Ok(original.clone()));
+
+    // A skipped test file still occupies a slot in the bounded enumeration.
+    put(root, "server/sample.test.mjs", b"");
+    assert_eq!(
+        inventory_with(root, store, caps),
+        Err(AssembleRefusal::Bounds)
+    );
+    let one_more = Caps {
+        entries: caps.entries + 1,
+        ..caps
+    };
+    assert_eq!(inventory_with(root, store, one_more), Ok(original));
 }
 
 /// Review blocker 7: the exact image size, including the generated config

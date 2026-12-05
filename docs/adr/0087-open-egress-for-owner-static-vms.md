@@ -917,6 +917,8 @@ has the exact commands.
     - valid local PAX numeric overrides, with signed decimal IDs and
       timestamps that may include a fractional part. A size override
       must fit a nonnegative signed 64-bit integer;
+    - valid PAX keys and textual fields at ingestion. Both the GNU sparse
+      type and GNU sparse PAX metadata are refused;
     - only regular files, hard and symbolic links, devices, directories
       and FIFOs, with no data on the non-regular types;
     - relative effective names and hard-link targets without a `..`
@@ -1016,13 +1018,19 @@ has the exact commands.
   - A refused assembly disposes of exactly the files it created, through
     those handles. It deletes no directory and no entry that anything else
     put there.
-- **Bounds before writing.** Digests have a fixed length, so the generated
+- **Bounds before reading and writing.** The held context walk counts
+  at most 65,536 nodes across the selected trees and explicit paths,
+  including empty directories and ignored listings, with a depth limit
+  of 32. Inventory checks both the combined payload and the app layer
+  including tar overhead against the store limits before hashing file
+  contents. Each read is limited to the file size recorded during the walk.
+  Digests have a fixed length, so the generated
   config and manifest are sized with placeholder digests before anything
   is written. The exact image size is then checked against the #474 store
   limits: 4 GiB per blob, 16 GiB per image, 4 MiB per manifest and 128
-  layers. The context is limited to 65,536 files and 32 levels, and each
-  base layer to 16 GiB uncompressed (`Bounds`). The port must be enrollable
-  and the epoch must fit a ustar mtime (`Argument`). The finished manifest
+  layers. Each base layer is limited to 16 GiB uncompressed (`Bounds`).
+  The port must be enrollable and the epoch must fit a ustar mtime
+  (`Argument`). The finished manifest
   passes the import's own validation, and the reference must pass the PR 3
   release guard for the given port.
 - **Tests.** The held backend runs on the Windows VM host. A portable path
@@ -1065,11 +1073,14 @@ has the exact commands.
     the held output during the run fails;
   - the exact size bound one byte under the image size, which only the
     generated JSON exceeds, and the scaled-down blob and file limits;
+  - the total context payload, exact tar size and traversal limits with
+    scaled bounds, including empty directories and ignored entries;
   - the epoch history:
     - a rebuild keeps its recorded epoch, and a moved or stale epoch
       refuses;
     - a same-size changed `sw.js` gets a later mtime;
-    - the floor survives losing the membership tree;
+    - absent Calm Life membership means no history. Inventory uses the
+      newest context file mtime and an explicit epoch can assemble again;
     - non-empty markers, markers without a Calm Life manifest, malformed
       record claims, conflicting epochs and a vanished store refuse;
     - two prepared layouts cannot both import one epoch, through the
