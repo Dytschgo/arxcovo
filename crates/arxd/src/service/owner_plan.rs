@@ -1077,13 +1077,13 @@ mod tests {
             running_binary: linux.binary(),
         };
         let resolver = FakeResolver::default();
-        let owner_config = |identity: &str| {
+        let owner_config = |login: &str| {
             let environment = [("PATH".into(), "/usr/bin".into())];
             let agents = [("test".into(), "a".repeat(64))];
             ServiceConfig::from_linux_owner_request(
                 &LinuxOwnerRequest {
-                    owner_account: identity,
-                    client_account: identity,
+                    owner_account: login,
+                    client_account: login,
                     workspace: "/var/lib/arxcovo-work",
                     environment: &environment,
                     agents: &agents,
@@ -1093,8 +1093,8 @@ mod tests {
             )
             .unwrap()
         };
-        let owner = owner_config("1000");
-        let other = owner_config("1001");
+        let owner = owner_config("owner");
+        let other = owner_config("other-owner");
         assert_eq!(
             owner.execution_preflight(&linux, &resolver),
             Err(ExecutionUnavailable::OwnerSessionAbsent)

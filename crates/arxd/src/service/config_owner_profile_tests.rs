@@ -36,6 +36,7 @@ impl Resolver for StaticResolver {
 fn owner(identity: &str, vm_config: Option<&str>) -> Owner {
     Owner {
         identity: identity.into(),
+        linux_account: None,
         vm_config: vm_config.map(str::to_owned),
     }
 }
@@ -295,7 +296,10 @@ fn validate_linux_owner_enforces_kind_identity_match_and_primary_gid_bounds() {
                 })
             }),
         };
-        assert_eq!(validate_linux_owner(&resolver, "1000"), Ok(()));
+        assert_eq!(
+            validate_linux_owner(&resolver, &owner("1000", None)),
+            Ok(())
+        );
     }
 
     let mismatched = StaticResolver::new(|_| {
@@ -307,7 +311,7 @@ fn validate_linux_owner_enforces_kind_identity_match_and_primary_gid_bounds() {
         })
     });
     assert_eq!(
-        validate_linux_owner(&mismatched, "1000"),
+        validate_linux_owner(&mismatched, &owner("1000", None)),
         Err(Error::Identity)
     );
 
@@ -347,7 +351,10 @@ fn validate_linux_owner_enforces_kind_identity_match_and_primary_gid_bounds() {
             })
         }),
     ] {
-        assert_eq!(validate_linux_owner(&failing, "1000"), Err(Error::Identity));
+        assert_eq!(
+            validate_linux_owner(&failing, &owner("1000", None)),
+            Err(Error::Identity)
+        );
     }
 }
 

@@ -186,21 +186,40 @@ pub(super) fn ensure_endpoint_directory(layout: &Layout) -> Result<Observed, Err
 }
 
 // Linux retains the conservative protected local-files database requirement.
-// getgrouplist still observes current supplementary membership (bounded).
 #[cfg(target_os = "linux")]
 pub fn account(value: &str) -> Result<Account, Error> {
-    let mut passwd =
-        open(Path::new("/etc/passwd"), false, true, true).map_err(|_| Error::Identity)?;
+    account_from_passwd(value, false, open_passwd(), &NativeNss)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn linux_owner_account(login: &str) -> Result<Account, Error> {
+    account_from_passwd(login, true, open_passwd(), &NativeNss)
+}
+
+#[cfg(target_os = "linux")]
+fn open_passwd() -> Result<Observed, Error> {
+    open(Path::new("/etc/passwd"), false, true, true)
+}
+
+#[cfg(target_os = "linux")]
+fn account_from_passwd(
+    value: &str,
+    owner_binding: bool,
+    passwd: Result<Observed, Error>,
+    nss: &impl AccountNss,
+) -> Result<Account, Error> {
+    let mut passwd = passwd.map_err(|_| Error::Identity)?;
     check_protection(PLATFORM, Policy::BinaryIntegrity, true, &passwd.protection)
         .map_err(|_| Error::Identity)?;
+    const MAX_PASSWD_BYTES: usize = 1024 * 1024;
     let mut data = Vec::new();
     passwd
         .file
         .by_ref()
-        .take(1024 * 1024 + 1)
+        .take((MAX_PASSWD_BYTES + 1) as u64)
         .read_to_end(&mut data)
         .map_err(|_| Error::Identity)?;
-    if data.len() > 1024 * 1024 {
+    if data.len() > MAX_PASSWD_BYTES {
         return Err(Error::Identity);
     }
     let text = std::str::from_utf8(&data).map_err(|_| Error::Identity)?;
@@ -210,97 +229,211 @@ pub fn account(value: &str) -> Result<Account, Error> {
         if p.len() != 7 {
             return Err(Error::Identity);
         }
-        if p[0] == value || p[2] == value {
+        if p[0] == value || (!owner_binding && p[2] == value) {
             if found.is_some() {
                 return Err(Error::Identity);
             }
             let uid = p[2].parse::<u32>().map_err(|_| Error::Identity)?;
             let gid = p[3].parse::<u32>().map_err(|_| Error::Identity)?;
-            if uid < 1000 || p[6].ends_with("nologin") || p[6].ends_with("false") || p[6].is_empty()
-            {
+            if uid < 1000 || !usable_shell(p[6].as_bytes()) {
                 return Err(Error::Identity);
             }
             found = Some((CString::new(p[0]).map_err(|_| Error::Identity)?, uid, gid));
         }
     }
-    let (name, uid, gid) = found.ok_or(Error::Identity)?;
-    // NSS must resolve the same user as the protected local database. Refuse
-    // a directory-service shadow or an undersized/ambiguous native record.
-    let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
-    let mut result = std::ptr::null_mut();
-    let mut buffer = vec![0i8; 65536];
-    if unsafe {
-        libc::getpwnam_r(
-            name.as_ptr(),
-            record.as_mut_ptr(),
-            buffer.as_mut_ptr(),
-            buffer.len(),
-            &mut result,
-        )
-    } != 0
-        || result.is_null()
+    let (name, uid, gid) = found.ok_or(if owner_binding {
+        Error::AccountMissing
+    } else {
+        Error::Identity
+    })?;
+    if owner_binding
+        && (uid == u32::MAX || gid == 0 || gid == u32::MAX || !unique_passwd_uid(text, uid))
     {
         return Err(Error::Identity);
     }
-    let record = unsafe { record.assume_init() };
-    if record.pw_uid != uid || record.pw_gid != gid {
+
+    // Each NSS record borrows strings from the caller's bounded buffer. Leave
+    // no implicit terminator for an incomplete answer.
+    let mut buffer = vec![0xff; 65536];
+    let record = nss.passwd(PasswdLookup::Name(&name), &mut buffer, owner_binding)?;
+    if owner_binding {
+        if !nss_login_matches(&record, &name, uid, gid, &buffer) {
+            return Err(Error::Identity);
+        }
+        buffer.fill(0xff);
+        let record = nss.passwd(PasswdLookup::Uid(uid), &mut buffer, true)?;
+        if !nss_login_matches(&record, &name, uid, gid, &buffer)
+            || !nss.primary_group_exists(gid, &mut buffer)?
+        {
+            return Err(Error::Identity);
+        }
+    } else if record.pw_uid != uid || record.pw_gid != gid {
         return Err(Error::Identity);
     }
-    #[cfg(target_os = "linux")]
-    type GroupId = libc::gid_t;
-    #[cfg(target_os = "macos")]
-    type GroupId = i32;
-    let primary = GroupId::try_from(gid).map_err(|_| Error::Identity)?;
-    let mut groups = vec![0 as GroupId; 1024];
-    let mut count = groups.len() as i32;
-    if unsafe { libc::getgrouplist(name.as_ptr(), primary, groups.as_mut_ptr(), &mut count) } < 0
-        || !(1..=1024).contains(&count)
-    {
-        return Err(Error::Identity);
+    Ok(Account {
+        identity: uid.to_string(),
+        gid: Some(gid),
+        kind: AccountKind::User,
+        administrative: nss.administrative(&name, gid)?,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn usable_shell(shell: &[u8]) -> bool {
+    !shell.is_empty() && !shell.ends_with(b"nologin") && !shell.ends_with(b"false")
+}
+
+#[cfg(target_os = "linux")]
+fn unique_passwd_uid(passwd: &str, uid: u32) -> bool {
+    passwd
+        .lines()
+        .filter_map(|line| line.split(':').nth(2)?.parse::<u32>().ok())
+        .filter(|candidate| *candidate == uid)
+        .take(2)
+        .count()
+        == 1
+}
+
+#[cfg(target_os = "linux")]
+fn nss_string(pointer: *const libc::c_char, buffer: &[u8]) -> Option<&[u8]> {
+    let offset = pointer.addr().checked_sub(buffer.as_ptr().addr())?;
+    std::ffi::CStr::from_bytes_until_nul(buffer.get(offset..)?)
+        .ok()
+        .map(std::ffi::CStr::to_bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn nss_login_matches(
+    record: &libc::passwd,
+    name: &std::ffi::CStr,
+    uid: u32,
+    gid: u32,
+    buffer: &[u8],
+) -> bool {
+    record.pw_uid == uid
+        && record.pw_gid == gid
+        && nss_string(record.pw_name, buffer) == Some(name.to_bytes())
+        && nss_string(record.pw_shell, buffer).is_some_and(usable_shell)
+}
+
+#[cfg(target_os = "linux")]
+enum PasswdLookup<'a> {
+    Name(&'a std::ffi::CStr),
+    Uid(u32),
+}
+
+#[cfg(target_os = "linux")]
+trait AccountNss {
+    fn passwd(
+        &self,
+        lookup: PasswdLookup<'_>,
+        buffer: &mut [u8],
+        strict: bool,
+    ) -> Result<libc::passwd, Error>;
+    fn primary_group_exists(&self, gid: u32, buffer: &mut [u8]) -> Result<bool, Error>;
+    fn administrative(&self, name: &std::ffi::CStr, gid: u32) -> Result<bool, Error>;
+}
+
+#[cfg(target_os = "linux")]
+struct NativeNss;
+
+#[cfg(target_os = "linux")]
+impl AccountNss for NativeNss {
+    fn passwd(
+        &self,
+        lookup: PasswdLookup<'_>,
+        buffer: &mut [u8],
+        strict: bool,
+    ) -> Result<libc::passwd, Error> {
+        let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        let status = unsafe {
+            match lookup {
+                PasswdLookup::Name(name) => libc::getpwnam_r(
+                    name.as_ptr(),
+                    record.as_mut_ptr(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    &mut result,
+                ),
+                PasswdLookup::Uid(uid) => libc::getpwuid_r(
+                    uid,
+                    record.as_mut_ptr(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    &mut result,
+                ),
+            }
+        };
+        if status != 0 || result.is_null() || (strict && result != record.as_mut_ptr()) {
+            return Err(Error::Identity);
+        }
+        Ok(unsafe { record.assume_init() })
     }
-    groups.truncate(count as usize);
-    let mut admin = groups.contains(&0);
-    #[cfg(target_os = "linux")]
-    let admin_groups: &[_] = &[c"sudo", c"wheel"];
-    #[cfg(target_os = "macos")]
-    let admin_groups: &[_] = &[c"admin"];
-    for group in admin_groups {
+
+    fn primary_group_exists(&self, gid: u32, buffer: &mut [u8]) -> Result<bool, Error> {
         let mut record = std::mem::MaybeUninit::<libc::group>::uninit();
         let mut result = std::ptr::null_mut();
-        let mut buf = vec![0i8; 65536];
         if unsafe {
-            libc::getgrnam_r(
-                group.as_ptr(),
+            libc::getgrgid_r(
+                gid,
                 record.as_mut_ptr(),
-                buf.as_mut_ptr(),
-                buf.len(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
                 &mut result,
             )
         } != 0
         {
             return Err(Error::Identity);
         }
-        if !result.is_null() {
-            admin |= groups.contains(
-                &GroupId::try_from(unsafe { record.assume_init() }.gr_gid)
-                    .map_err(|_| Error::Identity)?,
-            );
-        }
+        Ok(result == record.as_mut_ptr() && unsafe { record.assume_init() }.gr_gid == gid)
     }
-    Ok(Account {
-        identity: uid.to_string(),
-        gid: Some(gid),
-        kind: AccountKind::User,
-        administrative: admin,
-    })
+
+    fn administrative(&self, name: &std::ffi::CStr, gid: u32) -> Result<bool, Error> {
+        let mut groups = [0; 1024];
+        let mut count = groups.len() as i32;
+        if unsafe { libc::getgrouplist(name.as_ptr(), gid, groups.as_mut_ptr(), &mut count) } < 0
+            || !(1..=1024).contains(&count)
+        {
+            return Err(Error::Identity);
+        }
+        let groups = &groups[..count as usize];
+        let mut admin = groups.contains(&0);
+        for group in [c"sudo", c"wheel"] {
+            let mut record = std::mem::MaybeUninit::<libc::group>::uninit();
+            let mut result = std::ptr::null_mut();
+            let mut buf = vec![0; 65536];
+            if unsafe {
+                libc::getgrnam_r(
+                    group.as_ptr(),
+                    record.as_mut_ptr(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut result,
+                )
+            } != 0
+            {
+                return Err(Error::Identity);
+            }
+            if !result.is_null() {
+                admin |= groups.contains(&unsafe { record.assume_init() }.gr_gid);
+            }
+        }
+        Ok(admin)
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub use super::macos::account;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "native_unix_owner_tests.rs"]
+mod owner_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn owned_parent(path: &Path) -> Observed {
         let file = File::open(path).unwrap();
         let facts = protection(&file).unwrap();

@@ -91,6 +91,10 @@ pub(super) struct ServiceLaunch {
 #[serde(deny_unknown_fields)]
 struct Owner {
     identity: String,
+    /// ADR 0094 Linux login and primary group recorded by owner configure.
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    linux_account: Option<owner_linux::LinuxOwnerBinding>,
     /// ADR 0086 PR 5: the owner's foreground VM config, opened only by the
     /// worker as the owner. The service checks its form and never opens it.
     #[serde(default, deserialize_with = "crate::config::present")]
@@ -189,6 +193,15 @@ pub trait Resolver {
     ///
     /// Returns [`Error::Identity`] for a rejected name, or [`Error::AccountMissing`] when Windows reports the account absent.
     fn account(&self, name_or_identity: &str) -> Result<Account, Error>;
+    /// Resolve a Linux owner by login. The native resolver verifies that
+    /// protected local passwd and both NSS lookup directions agree.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the login cannot be verified.
+    fn linux_owner_account(&self, login: &str) -> Result<Account, Error> {
+        self.account(login)
+    }
     /// Owner configure only: existing directory, local disk, no symlinks/reparse ancestors.
     /// Service inventory/preflight must never call this method.
     ///
@@ -204,10 +217,15 @@ fn validate_platform_surfaces(wire: &Wire, platform: Platform) -> Result<(), Err
         .owner
         .as_ref()
         .is_some_and(|owner| owner.vm_config.is_some() && platform != Platform::Windows);
+    let linux_account = wire
+        .owner
+        .as_ref()
+        .is_some_and(|owner| owner.linux_account.is_some() && platform != Platform::Linux);
     if (wire.cluster.is_some() && platform != Platform::Linux)
         || (wire.dashboard.is_some() && platform != Platform::Windows)
         || (wire.owner.is_some() && platform == Platform::Macos)
         || owner_vm
+        || linux_account
     {
         return Err(Error::Config);
     }
@@ -373,6 +391,7 @@ impl ServiceConfig {
             owner: Some(Owner {
                 vm_config: r.vm_config.map(str::to_owned),
                 identity: r.owner.into(),
+                linux_account: None,
             }),
             rights: Rights::Standard,
             workspace: r.workspace.into(),
@@ -607,7 +626,7 @@ impl ServiceConfig {
         if self.platform == Platform::Linux
             && let Some(owner) = &w.owner
         {
-            owner_linux::validate_linux_owner(resolver, &owner.identity)?;
+            owner_linux::validate_linux_owner(resolver, owner)?;
         }
         if w.owner
             .as_ref()
@@ -639,8 +658,7 @@ impl ServiceConfig {
     ) -> Result<(), ExecutionUnavailable> {
         validate_platform_rights(self.platform, self.wire.rights)
             .map_err(|_| ExecutionUnavailable::AdminUnsupportedOnPlatform)?;
-        // ADR 0086: owner execution needs a verified owner worker, which this
-        // service does not launch yet. Never fall back to the service identity.
+        // Owner credentials alone do not qualify an execution backend.
         let Some(configured) = &self.wire.build_account else {
             return Err(ExecutionUnavailable::OwnerSessionAbsent);
         };
@@ -702,8 +720,7 @@ impl ServiceConfig {
             gid: b.gid,
         })
     }
-    /// ADR 0086: the owner SID the later worker launcher verifies against a
-    /// live session token; `None` in the dedicated profile.
+    /// Configured owner UID (Linux) or SID (Windows); absent in the dedicated profile.
     #[must_use]
     pub fn owner_identity(&self) -> Option<&str> {
         self.wire.owner.as_ref().map(|o| o.identity.as_str())
@@ -766,6 +783,7 @@ fn revisions(wire: &Wire, resolver: &impl Resolver) -> Result<[Option<String>; 2
 }
 #[path = "config_owner_linux.rs"]
 pub(crate) mod owner_linux;
+pub use owner_linux::LinuxOwnerCredential;
 pub(crate) use owner_linux::owner_sid_valid;
 /// Strict static facts for new owner input, checked before any observation.
 /// `Child::spawn` and the worker still vet the file, layout and accounts.
@@ -831,7 +849,11 @@ pub(crate) mod tests {
                 identity: if n == "builder" {
                     if self.changed { "1003" } else { "1002" }
                 } else {
-                    n
+                    match n {
+                        "owner" => "1000",
+                        "other-owner" => "1001",
+                        _ => n,
+                    }
                 }
                 .into(),
                 gid: Some(1002),

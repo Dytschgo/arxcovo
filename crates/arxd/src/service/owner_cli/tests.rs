@@ -1532,6 +1532,10 @@ fn owner_account_configure_is_linux_only_and_refuses_a_profile_switch() {
             });
             let value: serde_json::Value = serde_json::from_slice(bytes.unwrap()).unwrap();
             assert_eq!(value["owner"]["identity"], "1000");
+            assert_eq!(
+                value["owner"]["linux_account"],
+                serde_json::json!({ "login": "owner", "primary_gid": 1000 })
+            );
             assert_eq!(value["client"]["identity"], "1000");
             assert!(value.get("build_account").is_none());
             assert!(value.get("cluster").is_none());
@@ -1567,4 +1571,64 @@ fn owner_account_configure_is_linux_only_and_refuses_a_profile_switch() {
         ),
         Err(Error::Identity)
     );
+}
+
+#[test]
+fn only_authorized_linux_owner_configure_can_bind_a_legacy_owner() {
+    let Ok(Command::Configure(args)) = parse(&owner_account_command()) else {
+        panic!("owner-account configure");
+    };
+    let linux = Layout::for_test(Platform::Linux);
+    let login = LinuxLogin;
+    let mut legacy = crate::service::config::tests::fixture();
+    legacy.as_object_mut().unwrap().remove("build_account");
+    legacy["owner"] = serde_json::json!({ "identity": "1000" });
+    legacy["client"]["identity"] = "1000".into();
+    let bytes = ServiceConfig::parse(&serde_json::to_vec(&legacy).unwrap(), &linux, &login)
+        .unwrap()
+        .serialized(false)
+        .unwrap();
+    let mut context = OwnerContext {
+        admin: false,
+        running_binary: linux.binary(),
+    };
+    assert_eq!(
+        unix_configure(
+            || Ok(Some(bytes.clone())),
+            &login,
+            &linux,
+            &context,
+            &args,
+            |_| Ok(()),
+            |_| panic!("unauthorized config write"),
+        ),
+        Err(Error::OwnerRequired)
+    );
+    context.admin = true;
+    unix_configure(
+        || Ok(Some(bytes.clone())),
+        &login,
+        &linux,
+        &context,
+        &args,
+        |_| Ok(()),
+        |plan| {
+            let (replacement, expected) = plan
+                .operations()
+                .iter()
+                .find_map(|op| match op {
+                    Operation::AtomicConfig {
+                        bytes, expected, ..
+                    } => Some((bytes, expected)),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(expected.as_deref(), Some(bytes.as_slice()));
+            let config = ServiceConfig::parse_inventory(replacement, &linux, &login).unwrap();
+            let credential = config.linux_owner_preflight(&linux, &login).unwrap();
+            assert_eq!((credential.uid(), credential.primary_gid()), (1000, 1000));
+            Ok(())
+        },
+    )
+    .unwrap();
 }

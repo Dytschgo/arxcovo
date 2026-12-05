@@ -40,6 +40,10 @@ impl Resolver for NativeResolver {
         }
         os::account(value)
     }
+    #[cfg(target_os = "linux")]
+    fn linux_owner_account(&self, login: &str) -> Result<Account, Error> {
+        os::linux_owner_account(login)
+    }
     #[cfg(target_os = "macos")]
     fn revision(&self, value: &str) -> Result<Option<String>, Error> {
         macos::revision(value).map(Some)
