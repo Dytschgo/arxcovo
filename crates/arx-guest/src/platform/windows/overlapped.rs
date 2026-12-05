@@ -6,7 +6,7 @@ use std::ptr::null_mut;
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, HANDLE};
-use windows_sys::Win32::Storage::FileSystem::WriteFile;
+use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use super::CLEANUP_BUDGET;
@@ -51,6 +51,24 @@ impl InFlight {
             Box::from_raw(self.buffer).into_vec()
         }
     }
+}
+
+pub(super) fn read(
+    reader: &OwnedHandle,
+    cancel: &OwnedHandle,
+    deadline: Option<Instant>,
+    capacity: usize,
+) -> Result<Vec<u8>, TransferError> {
+    transfer(
+        reader,
+        cancel,
+        deadline,
+        vec![0; capacity],
+        |device, bytes, size, pending| {
+            // SAFETY: transfer holds the mutable read buffer until completion.
+            unsafe { ReadFile(device, bytes, size, null_mut(), pending) }
+        },
+    )
 }
 
 pub(super) fn write(

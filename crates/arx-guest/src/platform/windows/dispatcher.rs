@@ -22,8 +22,7 @@ use windows_sys::Win32::Foundation::{
     NO_ERROR, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, READ_CONTROL,
-    ReadFile,
+    FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, READ_CONTROL,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Services::{
@@ -37,7 +36,8 @@ use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
 use windows_sys::core::GUID;
 
 use super::native::{
-    Wait, event, handle, join_ready, millis_left, signal, signaled, succeeded, wait_for,
+    HandleInheritance, Wait, event, join_ready, millis_left, open_existing, signal, signaled,
+    succeeded, wait_for,
 };
 use super::overlapped::{self, TransferError, transfer};
 use super::policy::read_policy;
@@ -371,19 +371,13 @@ fn open_matching_port(
     stop: &OwnedHandle,
     deadline: Instant,
 ) -> Result<PortProbe, &'static str> {
-    // SAFETY: validated NUL-terminated path from this SetupAPI interface set.
-    let device = handle(unsafe {
-        CreateFileW(
-            path.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
-            0,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
-            null_mut(),
-        )
-    });
-    let device = match device {
+    let device = match open_existing(
+        path,
+        GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
+        0,
+        FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
+        HandleInheritance::Disabled,
+    ) {
         Ok(device) => device,
         Err(error)
             if matches!(
@@ -535,15 +529,11 @@ impl Read for &Port<'_> {
         // keepalives, like the Linux adapter's host. Only cancellation ends
         // that wait. A started frame keeps its bounded deadline.
         let frame_deadline = self.read_by.get();
-        let bytes = self.result(transfer(
+        let bytes = self.result(overlapped::read(
             &self.handle,
             self.stop,
             frame_deadline,
-            vec![0; dst.len()],
-            |device, bytes, size, pending| {
-                // SAFETY: transfer holds the mutable read buffer until completion.
-                unsafe { ReadFile(device, bytes, size, null_mut(), pending) }
-            },
+            dst.len(),
         ))?;
         if frame_deadline.is_none() && !bytes.is_empty() {
             self.read_by.set(Some(Instant::now() + IO_BUDGET));

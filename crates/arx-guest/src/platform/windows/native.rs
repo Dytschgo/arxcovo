@@ -1,12 +1,16 @@
-//! Win32 handle ownership, events and bounded waits.
+//! Win32 file opens, handle ownership, events and bounded waits.
 
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::ptr::null;
+use std::ptr::{from_ref, null, null_mut};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, OPEN_EXISTING,
+};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
@@ -32,6 +36,49 @@ pub(super) fn handle(raw: HANDLE) -> io::Result<OwnedHandle> {
         // SAFETY: callers pass a freshly returned, CloseHandle-owned handle.
         Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
     }
+}
+
+pub(super) fn inheritable() -> SECURITY_ATTRIBUTES {
+    SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("size fits in u32"),
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum HandleInheritance {
+    Disabled,
+    Enabled,
+}
+
+pub(super) fn open_existing(
+    name: &[u16],
+    access: u32,
+    share: FILE_SHARE_MODE,
+    flags: FILE_FLAGS_AND_ATTRIBUTES,
+    inheritance: HandleInheritance,
+) -> io::Result<OwnedHandle> {
+    if name.last() != Some(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let security = match inheritance {
+        HandleInheritance::Disabled => None,
+        HandleInheritance::Enabled => Some(inheritable()),
+    };
+    // SAFETY: name is NUL-terminated and the optional attributes are live,
+    // initialized, and carry a null security descriptor.
+    handle(unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            access,
+            share,
+            security.as_ref().map_or(null(), from_ref),
+            OPEN_EXISTING,
+            flags,
+            null_mut(),
+        )
+    })
 }
 
 pub(super) fn event() -> io::Result<OwnedHandle> {
