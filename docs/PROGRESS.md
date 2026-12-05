@@ -1,5 +1,31 @@
 # Arxcovo progress
 
+## Ratchet batch 23 (2026-12-05)
+
+*The latest merge at this checkpoint was [#648](https://github.com/Dytschgo/arxcovo/pull/648) at `55f4b74dcf347c5eed35117a46cceec12c7bf43d`. All four required PR checks passed before each merge. Main CI passed through merge 70. [Merge 71 main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47518421156) was running at this checkpoint.*
+
+[#644](https://github.com/Dytschgo/arxcovo/pull/644) recorded Batch 22 as merge 65 at `3337c8d1`. The coordinator wrote it, a separate Codex Sol high reviewer approved it, and [main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47508733974) passed.
+
+### Merges
+
+| PR and main SHA | Outcome and evidence | Builder | Independent review |
+| --- | --- | --- | --- |
+| [#645](https://github.com/Dytschgo/arxcovo/pull/645) `a5af5cfa` | Merge 66 consolidated Win32 guest events and two-handle waits. Unsafe blocks fell from 1,226 to 1,223. The corrected fixture checks reset behavior with nonblocking observations. [Main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47510143329) passed. | Codex Sol high with coordinator correction (1/3, fixture) | Codex Sol high R2 PASS/PASS |
+| [#646](https://github.com/Dytschgo/arxcovo/pull/646) `e64912f3` | Merge 67 added scope 27 for Compose layout names and port slots. [Baseline](https://github.com/Dytschgo/arxcovo/actions/runs/47507958554) caught 0/14 viable mutants. [Final](https://github.com/Dytschgo/arxcovo/actions/runs/47508147549) caught 14/14 on the same inventory. [Main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47511161647) passed. | Codex Sol high, coordinator PR-description correction | Codex Sol high R2 PASS/PASS, carried on identical patch |
+| [#647](https://github.com/Dytschgo/arxcovo/pull/647) `06d4815b` | Merge 68 clarified founder preflight and diagnostics. Pedantic warnings fell from 288 to 282. The initial Ubuntu C13 job failed and the same-head retry passed. [Main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47512701648) passed. Live cluster deployment is **unverified on real hardware**. | Codex Sol high (1/3) | Codex Sol high R1 PASS/PASS, carried on identical patch |
+| [#649](https://github.com/Dytschgo/arxcovo/pull/649) `c02a6627` | Merge 69 removed six PowerShell fixture warnings, bringing the workspace from 282 to 276. The quarantine-pinned assertion is byte-identical. [Main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47514957719) passed on full attempt 2 at 720 s wall and 715 s charged after attempt 1 failed C13. | Codex Sol high (0/3) | Codex Sol high R1 PASS/PASS |
+| [#650](https://github.com/Dytschgo/arxcovo/pull/650) `c8de73f9` | Merge 70 added scope 28 for Base64 encoder output. [Baseline](https://github.com/Dytschgo/arxcovo/actions/runs/47513389740) caught 0/16 viable mutants. [Final](https://github.com/Dytschgo/arxcovo/actions/runs/47513411911) caught 14/16 on the same inventory. The two survivors are equivalent OR-to-XOR substitutions on disjoint bit ranges. [Main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47517170920) passed at 548 s wall and 542 s charged. | Codex Sol high | Codex Sol high R1 PASS/PASS, carried on identical patch |
+| [#648](https://github.com/Dytschgo/arxcovo/pull/648) `55f4b74d` | Merge 71 replaced five Win32 current-process ID calls with `std::process::id()`. Unsafe blocks fell from 1,223 to 1,218. One local workspace cleanup assertion failed identically on the base and twice on the original head. The cause remains undetermined. The same-head Ubuntu C13 retry and fresh rebased PR checks passed. | Codex Sol high | Codex Sol high R1 PASS/PASS, carried on identical patch |
+
+### Metrics and remaining work
+
+The hosted comparison before merge 71 reported 276 pedantic warnings, 1,218 unsafe blocks, zero Rust files over 2,000 lines, and known-issue weight 53. The registry contains 28 mutation scopes. The [experiment ledger](../metrics/experiments.jsonl) records the ten measured experiments from Batches 22 and 23 in merge order.
+
+- The independent #647 inventory found 179 of 288 base warnings on ten byte-pinned files. Clearing every other warning under that inventory still leaves 29 above the target of 150. The later PowerShell fixture change removed six unpinned warnings and preserved the exact quarantine assertion.
+- The `join-refused` case at `m3_activation_linux.rs:1368` returned `view-changed` in the Ubuntu runs for [#647](https://github.com/Dytschgo/arxcovo/actions/runs/47511208576/job/145646650365) and [#648](https://github.com/Dytschgo/arxcovo/actions/runs/47513558347/job/145654011329). Same-head retries passed. The [#649 main attempt](https://github.com/Dytschgo/arxcovo/actions/runs/47514957719/job/145658321254) had the same assertion with terminal `join-publication unconfirmed` and `join-start refused` diagnostics instead. All three runs removed the eight fixture roles. Cause remains undetermined. The existing [C13 quarantine](ROADMAP.md) is unchanged.
+- Live guest devices, service handoff, and production PowerShell launches remain **unverified on real hardware**. Six local synthetic PowerShell tests passed in #649. The hosted Windows jobs passed for the reviewed changes.
+- The [owner test kit](owner-test-kit.md) remains pinned to `df94760138d25082c0d8dbaa9b57936fe0c2b94c` with the [feedback intake](v1-feedback.md). Batch 22’s pending owner acceptance and Sentinel items remain open.
+
 ## Ratchet batch 22 (2026-12-05)
 
 *The latest merge at this checkpoint was [#642](https://github.com/Dytschgo/arxcovo/pull/642) at `369aade9817bee348491cc9b4ac793bd3e4bbf25`. All four required checks passed before each merge below. Main CI confirmed 63 consecutive green Ratchet merges. [Merge 64 main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47507340192) was running at this checkpoint.*
