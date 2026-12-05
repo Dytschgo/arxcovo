@@ -2,6 +2,8 @@
 
 Status: Accepted. The owner decided on 2026-11-30: given the two options in `sudo-paths.md`, he replied "a". Oversight relayed the reply.
 
+The owner selected a narrow Sentinel exception on 2026-12-05. See [ADR 0093](0093-sentinel-scoped-passwordless-sudo.md) for the deployment proposal and approval gate. Path A continues to govern every root operation outside the approved rule.
+
 ## Context
 
 The owner's homelab arrived on 2026-11-30: one Linux host and a Mac mini. It will serve as the G3 off-host observer and as extra nodes for multi-host (M3) testing. AGENTS.md allows agents to perform admin steps only on the owner's Windows PC, and only for the scoped WHPX/QEMU/D: prerequisites. Setting up the homelab needs root on both new machines for six steps:
@@ -24,7 +26,7 @@ Agents run these six root steps themselves through one-use T3 secret cards (Path
 - **One card per step, six in total, each expiring after 15 minutes.** A card opens only when its step is ready and the owner is available. The coordinator tells oversight before opening any card.
 - **The password is used once.** It goes only to the stdin of one `sudo -S` invocation over SSH. It is never stored, logged, echoed, or passed as an argument.
 - **Every script is hash-pinned.** Each step's SHA-256 is checked on the host before `sudo` starts it.
-- **No standing access.** After every step the agent runs `sudo -k` and confirms that `sudo -n true` fails. `/etc/sudoers.d` is compared before and after. No sudoers entry and no sudo-capable account is created, and new service accounts are verified to have no sudo.
+- **No standing access.** After every step the agent runs `sudo -k` and confirms that `sudo -n true` fails. `/etc/sudoers.d` is compared before and after. These six blocks create no sudoers entry or sudo-capable account, and new service accounts are verified to have no sudo. The separate [ADR 0093](0093-sentinel-scoped-passwordless-sudo.md) exception applies only to the exact Sentinel status command after independent review, owner approval and its own authorized Path A installation.
 - **Every step is audited.** An audit log on D: records time, host, step, script hash, exit code, and the sudo-cleared check. Full output goes to owner-only logs. On the hosts, the owner can read sudo's own log with `journalctl _COMM=sudo` (Linux) or `log show` filtered to `sudo` (macOS).
 - **Agents don't retry on their own.** A failed step stops, and its evidence is reported.
 - **Out of scope:** the steps never touch the observer's private key, never change networking, and never create persistent grants.
