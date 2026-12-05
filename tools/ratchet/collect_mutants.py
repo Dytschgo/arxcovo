@@ -24,6 +24,7 @@ BACKUP_PINS = {
     OWNER: "0445a424f08a48b05868fc79620a492a5018486ca26200ad48eee4ccbab8f867",
 }
 VAULT_FILES = "crates/arxd/src/vault/files.rs"
+PREPROOF = "crates/arxd/src/cluster/pki/preproof.rs"
 VAULT_FILES_PIN = {
     VAULT_FILES: "ec9aa41804c72f16cddbd16aaf98e5313dd3ef0c6de2340e4af38023f93fb01a",
 }
@@ -401,6 +402,23 @@ SCOPES = {
                   "parameter allowlist, rcgen signature verification and error "
                   "mapping, SPKI byte-equality check, and KeyDigest derivation/"
                   "digest accessor",
+        "shards": 2,
+    },
+    "cluster-pki-preproof-fence": {
+        "package": "arxd",
+        "files": [PREPROOF],
+        "tests": [],
+        "lib_tests": "cluster::pki::",
+        "include_re": mutation_labels(
+            PREPROOF,
+            "<impl std::fmt::Display for Refused>::fmt|"
+            "<impl std::fmt::Debug for BootstrapVerifier>::fmt|"
+            "<impl ServerCertVerifier for BootstrapVerifier>::supported_verify_schemes|"
+            "client_config|check_voters",
+        ),
+        "covers": "Cluster PKI preproof fence: refusal and verifier formatting, "
+                  "advertised signature schemes, pinned root admission and TLS "
+                  "client settings, and anchored voter identity validation",
         "shards": 2,
     },
 }

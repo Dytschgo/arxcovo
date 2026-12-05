@@ -38,6 +38,7 @@ on:
           - cluster-pki-ca-fence
           - cluster-membership-fence
           - cluster-pki-csr-fence
+          - cluster-pki-preproof-fence
 permissions:
   contents: read
 concurrency:

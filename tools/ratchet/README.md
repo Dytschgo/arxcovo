@@ -270,6 +270,15 @@ red time.
   verification and error mapping, SPKI byte-equality verification, and
   `KeyDigest` derivation and `digest` accessor without platform exclusions.
 
+  `cluster-pki-preproof-fence` measures five functions in
+  `crates/arxd/src/cluster/pki/preproof.rs` with
+  `cargo test -p arxd --lib cluster::pki::` across two Windows shards.
+  It selects `Refused` display and `BootstrapVerifier` debug formatting, the
+  verifier's `supported_verify_schemes`, pinned-root admission and TLS client
+  settings in `client_config`, and anchored voter identity in `check_voters`.
+  The judge exercises these functions in memory. Socket exchange, deadline
+  handling and test-only transport helpers are outside the measured scope.
+
   The `public-egress` and `windows-security` scopes' `inactive_items`
   exclude, from both the sweep and the listing, only mutants on lines inside
   items compiled for another platform than the x86_64 Windows sweep
