@@ -1,5 +1,7 @@
 # Service config and owner-plan foundation
 
+> Historical implementation/design record. [ADR 0094](adr/0094-installing-owner-execution-accounts.md) supersedes separate build-account requirements for supported owner profiles. Keep the explicit executor prerequisites, authentication, identity refusals and legacy compatibility statements; this document does not claim an installed owner executor is currently available.
+
 Current S3 checkpoint (2026-11-12): owner service commands and client credential
 creation are wired in source through service::owner_cli. Parsing precedes Tokio;
 valid tests use RecordingOps and generic library seams. Windows guard-first

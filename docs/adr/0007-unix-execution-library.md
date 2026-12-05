@@ -1,5 +1,7 @@
 # 0007: Unix execution library before transport integration
 
+> Historical account-selection contract. [ADR 0094](0094-installing-owner-execution-accounts.md) supersedes the separate build-account requirement for supported owner profiles. Preserve cluster-private roles and deployment-specific service principals under their own contracts.
+
 Status: implementation candidate; independent security review required. Builds
 on proposed ADR 0006 (`dd0840f`). Unix execution is **unverified on real hardware**.
 This does not complete milestone 2 or authorize owner account/service operations.

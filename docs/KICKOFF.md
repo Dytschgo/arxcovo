@@ -19,7 +19,7 @@ Arxcovo is your base to manage home-lab hosts, VMs and agent deployments, all ex
 - Join: on an existing host "Add host" → one-time join code (15-minute expiry) → pasted on the new host → hosts trust each other via mutual TLS certificates issued by a cluster CA. No LAN auto-join.
 - Cluster state is replicated with Raft across all hosts. Any host can go down for updates while the others keep working.
 - Host modes: always-on (dedicated) or opportunistic (daily-use). Opportunistic hosts have a user RAM/CPU reserve, slow down or move test VMs away while the user is active, and only run static VMs if pinned.
-- Host settings dropdown "Agent rights on this host": standard privileges (default) | admin. Owner update 2026-11-18: Windows execution defaults to the account running the user-level Arxcovo app/daemon; a dedicated account is an explicit advanced choice. Current-user execution shares that account's access and refuses service/elevated identities. Dedicated execution retains its setup and qualification gates, and other OS account policies remain unchanged. See docs/adr/0029-owner-selectable-windows-execution-account.md.
+- Host settings dropdown "Agent rights on this host": standard privileges (default) | admin. Windows foreground execution uses the eligible account running the user-level Arxcovo app/daemon and shares that account's access; service and elevated identities are refused. Installation and host setup use the installing owner's own eligible login; no separate build account is required. Windows installed owner execution retains the verified owner-worker contract in ADR 0086. Linux owner execution remains unavailable (`owner_session_absent`) until its authenticated backend is wired and reviewed; macOS owner execution still needs its own reviewed implementation. Preserve the root supervisor and deployment-specific Linux service principal where configured. See ADRs 0029/0091 and [ADR 0094](adr/0094-installing-owner-execution-accounts.md).
 - Machine architecture (x86_64 / arm64 Apple) is shown on every host and VM. Incompatible targets are greyed out with a reason.
 
 **VMs**
@@ -66,9 +66,9 @@ Arxcovo is your base to manage home-lab hosts, VMs and agent deployments, all ex
 2. **Single host**
    - `arxd` runs as a per-OS service on Windows, macOS and Linux.
    - MCP server exposes host inventory and capabilities (OS, arch, CPU/RAM/disk, tools found).
-   - Agents run build commands on the host inside the dedicated Arxcovo account, according to the rights dropdown.
+   - Agents run host build commands under the eligible installing owner's own account, according to the rights dropdown; no separate build account is created or required.
    - Activity feed is stored.
-   - Acceptance: from Claude Code via MCP, list the host and run `cargo --version` under the selected execution identity; the action appears in the feed with truthful identity and cleanup evidence. Windows defaults to current-user execution under the owner update above; optional dedicated execution still needs its own qualified evidence. Other OS dedicated-account requirements remain unchanged.
+   - M2 acceptance remains: from Claude Code, list the host over MCP, run `cargo --version` as the selected eligible identity, and verify the activity-feed entry records truthful identity and cleanup evidence. Windows installed owner execution follows ADR 0086. Linux owner execution is unavailable (`owner_session_absent`) until its authenticated backend is wired and reviewed; qualification must prove effective child `NoNewPrivileges` and refusal of workload-side elevation, including `sudo` and set-ID programs. macOS still needs an owner executor.
 3. **Multiple hosts**
    - Join codes, cluster CA and mutual TLS, Raft state, reachability over LAN or Tailscale IPs.
    - An agent connected to host A runs a build on host B.
@@ -101,8 +101,8 @@ After v1 (roadmap only, do NOT build in this run; write it as docs/ROADMAP.md): 
 - Leave the existing babysitter and its schedule intact. The original setup instructions are historical; this routing update does not authorize cancelling or rescheduling it.
 
 # Development environment rules
-- Real VM tests run on Dylan's Windows 11 Pro PC under the same rules Arxcovo enforces: a dedicated standard (non-admin) user account, a dedicated folder with a disk cap for test VMs, and a RAM/CPU reserve for Dylan.
-- First deliverable before milestone 4: docs/dev-host-setup.md, a short one-time owner checklist (create the account, enable Windows Hypervisor Platform, install QEMU, set the caps). Do not perform admin steps yourself.
+- Real VM tests run on Dylan's Windows 11 Pro PC using the eligible installing owner's own login, a dedicated folder with a disk cap for test VMs, and a RAM/CPU reserve for Dylan. Do not create a separate build account.
+- First deliverable before milestone 4: docs/dev-host-setup.md, the one-time owner checklist (enable Windows Hypervisor Platform, install QEMU, set the caps). Use the installing owner's own eligible login; no separate account is needed. Do not perform admin steps yourself.
 - Never touch the old Lab Manager (D:\Code\LabManager), its installed app, its state, or its Hyper-V VM `agent-windows-test`. You may read its source as reference only. Lessons worth keeping: strict MCP argument validation, bounded log/evidence reads, path/reparse-point checks, never returning secrets.
 - No secrets in the repo, logs or MCP responses. Never expose private information about the owner in commits or requests to external services.
 

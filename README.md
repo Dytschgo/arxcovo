@@ -22,8 +22,13 @@ its launcher or actual Claude Code acceptance journey. This is a backend preview
 not an installer or completed single-host acceptance.
 
 The [installed-service guide](docs/service-install.md) covers a different,
-privileged deployment route with its own unavailable executor and owner setup.
-Its LocalSystem client identity must not be used for the per-user foreground route.
+privileged deployment route. Installation uses the eligible installing owner's
+own account under [ADR 0094](docs/adr/0094-installing-owner-execution-accounts.md);
+the service supervisor identity cannot substitute for owner execution. Windows
+retains the verified owner-worker contract; Linux reports `owner_session_absent`
+until its authenticated backend is wired and reviewed. macOS has no reviewed
+owner executor yet. The
+LocalSystem client identity must not be used for the per-user foreground route.
 
 Multi-host enrollment/startup and three-node acceptance remain incomplete. VM
 creation, snapshot/restore, script-vault activation and dashboard management are

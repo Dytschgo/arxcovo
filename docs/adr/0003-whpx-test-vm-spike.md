@@ -1,8 +1,10 @@
 # 0003: WHPX snapshot and network constraints
 
+> The 2026-12-06 owner-account policy in [ADR 0094](0094-installing-owner-execution-accounts.md) retires the separate Windows build-account requirement. Preserve this ADR's WHPX qualification, custody, resource-cap and guest identity gates; they do not require a separate installing-owner account.
+
 Status: proposed from an early source/documentation spike. No implementation or hardware acceptance yet. **Unverified on real hardware.**
 
-Keep the settled QEMU/WHPX stack and dedicated standard account. Pin the actual Windows QEMU distribution, bundled network library and firmware before testing; upstream source does not prove the selected binary behaves identically.
+Use the installing owner's eligible account for the Windows host. Keep the settled QEMU/WHPX stack, pinned distribution, bundled network library, firmware and native qualification gates; upstream source does not prove the selected binary behaves identically.
 
 ## Snapshot semantics
 

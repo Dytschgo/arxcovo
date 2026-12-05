@@ -1,6 +1,6 @@
 # Onboarding the Mac mini and the Linux host (owner runbook)
 
-Status: 2026-11-28. The runbook was written against main `4eb24e29` plus the
+Status: 2026-11-28 baseline, updated for [ADR 0094](adr/0094-installing-owner-execution-accounts.md). Use the installing owner's eligible account for setup; no separate standalone build account is required. Existing dedicated configurations remain compatible and are not converted automatically. The runbook was written against main `4eb24e29` plus the
 launchd parser and the Linux cluster owner commands (`service cluster-config`
 and the `service configure` cluster options). The pre-onboarding checklist
 below was checked against main `a6e7205c`, which includes ADR 0080. It covers
@@ -10,9 +10,18 @@ Every command was checked against the source named next to it. None of them
 has been run on either machine yet: real Mac mini and Linux host onboarding
 is **unverified on real hardware**. Record each real result in docs/PROGRESS.md.
 
-Steps marked **(admin)** need `sudo`. Everything else runs as your normal
-login. Never paste a password, token, join envelope or client file into chat,
-an issue, a command line or a log. Replace `<...>` placeholders with your own
+Steps marked **(admin)** need `sudo`; run them from the installing owner's
+eligible login. Linux owner-profile setup uses the existing non-root login. The
+installed Linux owner executor remains unavailable (`owner_session_absent`) until
+its authenticated backend is wired and reviewed. Linux owners may belong to `wheel`
+or `sudo`; future qualification must verify effective child `NoNewPrivileges` and
+that workload-side `sudo` and set-ID programs cannot elevate. Historical account-check
+rows below do not require a separate standalone build account; `arxcovo` remains
+only where a cluster-private role is explicitly named. Existing dedicated
+configurations remain compatible and do not migrate or fall back automatically.
+See [ADR 0094](adr/0094-installing-owner-execution-accounts.md). Everything else
+runs as your normal login. Never paste a password, token, join envelope or client
+file into chat, an issue, a command line or a log. Replace `<...>` placeholders with your own
 local values; do not commit them.
 
 ## What works today and what does not
@@ -22,7 +31,7 @@ local values; do not commit them.
 | Binary layout and `service install/start/stop/status/uninstall` | Implemented and unit tested | Implemented and unit tested; launchd absence pinned from hosted macOS evidence, loaded-job grammar synthetic | `service/owner_plan.rs`, `owner_unix.rs`, `owner_query.rs` |
 | `service configure` and `client-config new` | Implemented | Implemented; standard rights only | `service/owner_cli.rs`, `config.rs` |
 | Local MCP (`arxd mcp-stdio`) to the installed service | Implemented | Implemented | `main.rs` |
-| Agent commands as the dedicated build account (installed service) | Not available: the installed executor is inert and reports `execution.available: false` | Not available: no macOS UID-sweep executor; post-v1 | `service/executor.rs` (`Execution::configured`) |
+| Agent commands in the owner profile (installed service) | Owner profile is configurable; execution remains unavailable with `owner_session_absent` until the authenticated owner backend is wired and reviewed | No reviewed owner executor is available | ADR 0091, ADR 0094, `service/executor.rs` |
 | Cluster join (join code, cluster CA, mutual TLS, Raft) | Implemented in source for Linux; foreground and supervised worker; container-tested only | **Not available**: the cluster runtime is Linux-only, and macOS refuses a `cluster` service setting | `service/cluster_runtime.rs`, `cluster/consensus/bound_start.rs`, `service/config.rs` |
 | Owner CLI that writes the cluster installation file and the service `cluster` setting | Supports foreground and installed systemd activation with standard rights (Linux step 6d). Installed onboarding is **unverified on real hardware** | Refused (`cluster-config-unsupported`, `service-config`) | `service/cluster_install.rs`, `cluster_runtime/install.rs`, `config.rs` |
 | Test VMs (QEMU/KVM on Linux, HVF on Mac) | M4 is Windows/WHPX first; Linux KVM path unverified | QEMU HVF and Apple Virtualization.framework guests: post-v1 | KICKOFF, ROADMAP |
@@ -40,9 +49,7 @@ before `service install`, `service configure`, `service cluster-config`, or
 
 1. Download or build the `arxd` binary for the target from a reviewed main
    commit. Note the commit hash; you will record it with the result.
-2. Decide the build account name. This guide uses `arxcovo`, matching
-   [service-install.md](service-install.md). It must be a standard account,
-   never an administrator, and it must have no sudo rule.
+2. Use your own eligible installing-owner account for standalone service setup. Do not create a separate standalone build account. On Linux, `service configure --owner-account <your-login>` records the existing non-root owner profile under ADR 0091; agent execution remains unavailable with `owner_session_absent` until its backend is wired. No automatic conversion of a legacy dedicated configuration occurs. Cluster-private build roles later in this guide are distinct deployment roles and retain ADR 0046/0094 rules.
 3. Check reachability between the new host and an existing host. Over Tailscale
    (if both machines are in your tailnet):
 
@@ -63,8 +70,16 @@ before `service install`, `service configure`, `service cluster-config`, or
 
 ## Pre-onboarding read-only checklist
 
+The checklist preserves source-level checks for explicit legacy dedicated
+configurations and cluster deployment roles. For current standalone setup, check
+the installing owner's account; on Linux it must be the configured non-root owner
+from ADR 0091. Do not infer executor availability from passing account checks.
+
 Use this list on the Linux host and on the Mac mini before the owner commands
-that enforce these rules. Account and directory rows apply once those objects
+that enforce these rules. Rows naming `arxcovo` as a standalone build account are
+legacy-configuration checks; do not create that account for standalone owner
+execution. Rows for `arxd-cluster` and other cluster roles remain deployment-specific.
+Account and directory rows apply once those objects
 exist. The systemd unit and the launchd plist have one expectation before
 `service install` and another after it. Every command is read-only. Rows
 marked **(admin)** are privileged reads; they do not create, change, or
@@ -279,6 +294,12 @@ Run the lookup for `arxcovo`, `arxd-cluster`, `arxd-operator`, and
   this policy. The GID check above is the token `arxd` does print.
 
 #### Mac mini
+
+Setup commands use the installing owner's eligible login. There is no reviewed
+macOS owner executor in this release, so do not provision a separate build
+account or treat service configuration/status as execution acceptance. The
+account identity checks that follow are historical dedicated-config compatibility
+checks only.
 
 **UID, primary group, shell, generated UID, and local directory node.**
 
@@ -915,18 +936,9 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`):
 | Local endpoint | `/run/arxcovo/arxd.sock` (systemd creates `/run/arxcovo` at each start) |
 
 1. Confirm systemd is new enough: `systemctl --version` must show 254 or later.
-2. **(admin)** Create the build account and its workspace (home outside
-   `/home`, because the drop-in hides `/home` from builds):
+2. Configure the existing owner's non-root profile. The profile name must resolve through the protected local account checks described in ADR 0091. The root supervisor remains separate from the workload account; execution reports `owner_session_absent` until the installed owner backend is implemented and reviewed. Do not create a separate standalone build account:
 
-   ```sh
-   sudo useradd --create-home --home-dir /var/lib/arxcovo-build --shell /bin/sh arxcovo
-   sudo -u arxcovo mkdir /var/lib/arxcovo-build/work
-   ```
-
-   Do not use `--system` or a `nologin` shell. The native account lookup
-   (`service/native_unix.rs` `account`) accepts only UIDs of 1000 or more with
-   a login shell, so `service configure` would refuse such an account with
-   `service-identity`. The password stays locked; never add a sudo rule.
+   The owner profile requires a local non-root login with a valid shell; membership in `wheel` or `sudo` is allowed for the owner. The root supervisor remains separate from the workload account. Before Linux owner execution can be reported available, qualify effective child `NoNewPrivileges` and prove workload-side `sudo` and set-ID programs cannot elevate.
 
 3. **(admin)** Install the binary and register the service. Install never
    starts the daemon and leaves it off at boot.
@@ -946,12 +958,14 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`):
 5. **(admin)** Configure, start and check:
 
    ```sh
-   sudo /usr/local/libexec/arxcovo/arxd service configure --build-account arxcovo --client-account <your-login> --rights standard --workspace /var/lib/arxcovo-build/work --env PATH=/usr/local/bin:/usr/bin:/bin --env HOME=/var/lib/arxcovo-build --agent claude-code=<hash>
+   sudo /usr/local/libexec/arxcovo/arxd service configure --owner-account <your-login> --client-account <your-login> --rights standard --workspace <owner-workspace> --env PATH=/usr/local/bin:/usr/bin:/bin --env HOME=<owner-home> --agent claude-code=<hash>
    sudo /usr/local/libexec/arxcovo/arxd service start
    sudo /usr/local/libexec/arxcovo/arxd service status
    ```
 
-   `status` prints one token: `running`, `starting`, `stopping`, `stopped`,
+   The owner profile is configurable, but `execution.available` remains false with
+   `owner_session_absent` until the authenticated owner executor is wired and
+   reviewed. `status` prints one token: `running`, `starting`, `stopping`, `stopped`,
    `failed` or `not-installed`. Errors print `arxd: <token>` with a fixed exit
    code; see [service-install.md](service-install.md). Add `--env
    CARGO_HOME=...` and `--env RUSTUP_HOME=...` once tools are installed for
@@ -967,7 +981,7 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`):
    | Daemon | `arxd-cluster` (fixed name) | own primary group, not in `sudo`/`wheel` (`Child::spawn`) |
    | Operator | `arxd-operator` | member of the control group `arxd-control` |
    | Agent (local MCP) | `<your-login>` | not in `arxd-control` |
-   | Build | `arxcovo` | not in `arxd-control`, not an administrator |
+   | Cluster build worker | `arxcovo` | cluster-private deployment role, not in `arxd-control`, not an administrator |
 
    Every account needs a UID of 1000 or more and a login shell. The native
    account lookup (`service/native_unix.rs` `account`) refuses system accounts
@@ -1186,7 +1200,8 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`, ADR 0015):
 5. **(admin)** Configure, start and check:
 
    ```sh
-   sudo "/Library/Application Support/Arxcovo/libexec/arxd" service configure --build-account arxcovo --client-account <your-login> --rights standard --workspace <arxcovo-workspace> --env PATH=/usr/bin:/bin:/usr/sbin:/sbin --env HOME=<arxcovo-home> --agent claude-code=<hash>
+   # Do not configure a dedicated build account under the superseded contract.
+   # macOS installed execution is unavailable pending a reviewed owner backend.
    sudo "/Library/Application Support/Arxcovo/libexec/arxd" service start
    sudo "/Library/Application Support/Arxcovo/libexec/arxd" service status
    ```
@@ -1256,8 +1271,10 @@ claude mcp add --scope user arxcovo -- "<ABSOLUTE_ARXD_BINARY>" mcp-stdio --clie
 ```
 
 Then call `list_hosts` with `{}`. Expect host inventory (OS, architecture, CPUs,
-RAM, disk) and `execution.available: false` with a fixed reason: dedicated
-execution is not implemented for the installed service yet. Do not loosen file
+RAM, disk). Linux owner profile currently reports `execution.available: false`
+with `owner_session_absent`; its installed owner backend is not wired. macOS
+installed owner execution is also unavailable. Do not treat service status or
+configuration as execution acceptance. Do not loosen file
 modes to make the client connect.
 
 ## Stop, uninstall and upgrade

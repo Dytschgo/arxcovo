@@ -1,6 +1,16 @@
 # Installing and verifying the arxd service (owner guide)
 This guide covers the protected installed-service route and its historical
-baseline below. For the Windows per-user foreground backend preview, use
+baseline below. **Current owner-account policy (2026-12-06):** setup and
+installation use the eligible installing owner's own OS account. Do not create,
+require or pin a separate build account for supported owner profiles. Privileged
+maintenance follows existing owner procedures under that same login; elevated
+and root workload refusals remain in force. Windows retains its verified owner
+worker contract under ADR 0086. Linux's configurable owner profile currently
+refuses execution with `owner_session_absent` until the authenticated backend is
+wired and reviewed. macOS has no reviewed owner executor. This policy does not
+wire any backend. Preserve explicit
+legacy configuration compatibility without automatic conversion or fallback. See
+[ADR 0094](adr/0094-installing-owner-execution-accounts.md). For the Windows per-user foreground backend preview, use
 [Windows execution accounts](windows-execution-accounts.md). That route defaults
 to the unelevated daemon account; it does not use the installed service's
 LocalSystem client identity. Neither route has complete M2 acceptance.
@@ -51,8 +61,10 @@ They do not authorize agents to perform owner steps or change existing authority
 Configure fully revalidates the existing config before replacement. A missing
 old workspace refuses with `service-workspace` (exit 3), even if the new
 workspace is valid. Restore the old workspace, or uninstall, delete the config
-by hand, install and configure. Changing the pinned build account also requires
-uninstall, manual config deletion, install and configure (ADR 0009/0018).
+by hand, install and configure. Changing a historical pinned build-account field required uninstall, manual
+config deletion, install and configure (ADRs 0009/0018). Existing configurations
+remain compatible; do not migrate them automatically. For a deliberate profile
+change, follow the applicable current reconfiguration procedure in ADR 0094.
 
 A missing account in the existing config refuses with `service-identity`
 (exit 3), before checking its old workspace. Restore the old account facts,
@@ -84,19 +96,23 @@ Some steps need administrator or root rights. They are marked **(admin)**.
 Everything else runs as your normal, unelevated login. Never paste a password or
 token into chat, an issue, a command line or a log.
 
-## What you end up with
+## Current installation contract
 
-- A service `arxd`. It runs as SYSTEM on Windows and as root on Linux and macOS,
-  and it holds the private config and the activity database.
-- A separate **standard** account (`Arxcovo` on Windows, `arxcovo` on
-  Linux/macOS). The required production contract runs every agent command as that account;
-  this execution path is currently unavailable on every OS. If that account is
-  missing or misconfigured, commands are refused. They never run as you or as
-  the service.
-- A private client file in your profile. Claude Code uses it to reach the
+- The installing owner uses their own eligible account for setup and
+  configuration. Do not create a separate build account.
+- Service supervisor identities remain platform-specific and cannot substitute
+  for the verified owner execution identity.
+- A private client file in the owner's profile lets Claude Code reach the
   service through `arxd mcp-stdio`.
 
-## Windows
+The account-provisioning recipes and dedicated-account acceptance proposal below
+are historical and superseded by ADR 0094. Do not execute their separate-account
+creation, pinning or migration instructions. They do not establish current
+installed executor availability.
+
+## Historical dedicated-account recipes (superseded; do not execute)
+
+### Windows (historical)
 
 1. **(admin)** Create the build account as a standard user, and type the
    password at the hidden prompt: `net user Arxcovo * /add`. Leave it out of
@@ -344,7 +360,7 @@ private identity, configuration and credential data local.
    end at owner logoff.
 
 
-## Linux (systemd 254 or newer)
+### Linux (historical dedicated-account recipe; superseded)
 
 1. **(admin)** Create the account with no extra groups and a home outside
    `/home`, because the service hides `/home` from builds:
@@ -389,7 +405,7 @@ private identity, configuration and credential data local.
    and [Linux onboarding step 6d](host-onboarding.md#linux-step-6d) for the
    commands and recovery after a failed start.
 
-## macOS
+### macOS (historical dedicated-account recipe; superseded)
 
 1. **(admin)** Create a **standard** (not administrator) user named `arxcovo`
    in System Settings › Users & Groups, and create its workspace under its home.
@@ -480,7 +496,7 @@ The following lifecycle plans describe Linux/macOS; Windows SCM details follow.
   failed stop can leave the previous intent. Installed boot behavior remains
   **unverified on real hardware**.
 
-## Manual M2 acceptance (future, OS-aware)
+## Historical dedicated-account M2 acceptance proposal (superseded)
 
 1. Pin independently reviewed source and binary, target OS and time. Check
    readiness **before install**: at the baseline above, stop on every OS for
@@ -589,9 +605,9 @@ merge authority remain unchanged. This recipe adds no product approval flow.
 running, stopped or was never started. It turns off start at boot, stops the
 service and confirms it stopped, then removes the unit or plist. If the manager reports an
 unexpected error, a timeout, or a service with the same name that Arxcovo did
-not install, uninstall stops and leaves the files in place. It deliberately leaves the config, the activity state, the workspace
-and the build account. A later `service install` keeps and reuses them. Delete
-those yourself if you no longer want them.
+not install, uninstall stops and leaves the files in place. It deliberately leaves the config, activity state, workspace and any
+deployment-specific service principal. A later `service install` keeps and reuses
+them. Delete them yourself if you no longer want them.
 
 On Windows, it also prints one line about the batch-logon right (ADR 0012):
 
@@ -612,8 +628,8 @@ reset or reverting a VM or disk snapshot is different: Windows may lose
 Arxcovo's last change to `owner-record.json` even after the command reported
 success. Suppose that happens soon after an uninstall, or soon after a
 `configure` that failed or was interrupted while granting the right again.
-If you later grant **Log on as a batch job** to the build account yourself, a
-future uninstall can remove your grant and print `batch-right-removed`. Restoring an older
+If you later grant **Log on as a batch job** to an account recorded by the
+legacy build-account configuration, a future uninstall can remove your grant and print `batch-right-removed`. Restoring an older
 `owner-record.json` from a backup has the same effect. If you see that token
 and want to keep the right, grant it again in `secpol.msc`. No other right,
 account or file is affected. This case is not tested on real hardware (ADR

@@ -5,8 +5,9 @@ authorized Sentinel session. It records what is observable before any root
 work. The Arch-based host uses the standalone
 [Linux owner-account profile](adr/0091-linux-owner-account-service-profile.md).
 For Sentinel preflight, use only the three systemd manager calls below for
-service state. Cluster onboarding and dedicated build-account steps are
-outside this rollout. See [ADR 0092](adr/0092-linux-test-vm-hosts.md)
+service state. Cluster onboarding and its deployment-specific service principals are
+outside this checklist. Sentinel requires the owner's exact non-root login; a
+linked root session cannot qualify as that owner under [ADR 0094](adr/0094-installing-owner-execution-accounts.md). Every root operation remains on Path A under [ADR 0088](adr/0088-homelab-agent-sudo-via-secret-cards.md) until the exact status-only grant in [ADR 0093](adr/0093-sentinel-scoped-passwordless-sudo.md) is approved, deployed and verified. See [ADR 0092](adr/0092-linux-test-vm-hosts.md)
 and the [Linux hosts plan](linux-hosts-plan.md).
 
 Sentinel readiness, the installed KVM path, and disk enforcement are

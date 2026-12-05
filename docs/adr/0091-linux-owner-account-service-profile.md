@@ -1,5 +1,7 @@
 # ADR 0091: Linux owner-account (main-login) service profile
 
+> Current Linux owner profile, as refined by [ADR 0094](0094-installing-owner-execution-accounts.md): configuration uses the existing non-root owner login. The owner executor remains unwired and reports `owner_session_absent`; this ADR does not claim installed execution availability. Existing dedicated configurations remain explicitly compatible and are not automatically migrated.
+
 Status: Accepted. Owner decision 2026-12-03: Linux hosts, starting with `sentinel`, configure standalone `arxd` with the owner's existing non-root main login. No extra local service user is created. `arxcovo` is not created.
 
 The unit `packaging/linux/arxd.service` still starts `arxd service run` as root. It sets no `User=`, so the supervisor is UID 0. `require_service_identity()` accepts that process only when the effective user and group are both 0. The drop-in `packaging/linux/50-arxcovo-standard-rights.conf` confines it: `NoNewPrivileges=yes` (`PR_SET_NO_NEW_PRIVS`), `CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN`, `ProtectSystem=full`, `ProtectHome=yes`, and `PrivateTmp=yes`.

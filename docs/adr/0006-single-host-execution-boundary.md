@@ -1,5 +1,7 @@
 # 0006: Separate service authority from build execution
 
+> Historical account-selection contract. [ADR 0094](0094-installing-owner-execution-accounts.md) supersedes its separate build-account requirement for supported owner profiles. Security boundaries and service identity separation remain governed by later ADRs.
+
 Status: historical proposal from the Opus 5.5 high single-host security design.
 For the current production contract, follow [ADR 0009](0009-service-lifecycle-and-dedicated-execution.md).
 The separately owner-authorized development mode is [ADR 0010](0010-windows-current-user-development.md).

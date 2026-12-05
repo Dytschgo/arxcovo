@@ -1,5 +1,7 @@
 # 0009: Per-OS service lifecycle and dedicated-account execution
 
+> Historical contract. [ADR 0094](0094-installing-owner-execution-accounts.md) supersedes its separate build-account requirement for supported owner profiles. Preserve this ADR as the record of the earlier design; later executor identity refusals and service-principal separation remain in force.
+
 Status: settled implementation contract (Opus 5.5 high, architecture), revised
 2026-11-11 after the scoped other-provider review of PR20. No acceptance is
 claimed. Every privileged path below is **unverified on real hardware** until a

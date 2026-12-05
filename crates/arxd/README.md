@@ -293,7 +293,7 @@ normal cross-checks stop at unavailable SQLite C toolchains; a linked-SQLite
 build-script override permits Rust-only checking without claiming a native link.
 
 Still missing for M2 acceptance: independent review and hosted native checks,
-services and account isolation, dedicated-account execution and rights evidence,
+services and account isolation, authenticated owner-executor implementation and rights evidence (ADR 0094; the Linux owner profile currently reports `owner_session_absent`),
 account-scoped tool discovery, and real Claude Code list-host plus cargo --version
 acceptance with persisted execution identity/outcome. No account, service,
 elevation or old Lab Manager operation was performed for this slice.

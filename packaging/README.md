@@ -11,7 +11,11 @@ and native manager validation remain **unverified on real hardware**.
 
 - Linux requires systemd 254 or newer for `DelegateSubgroup=supervisor`. The
   standard-rights drop-in intentionally restricts build children too. Admin mode
-  requires the owner's explicit service reconfiguration and account setup.
+  requires the installing owner's explicit service reconfiguration under their
+  own eligible account. No separate build account is required by ADR 0094.
+  Elevated service maintenance does not change runtime identity refusals or
+  bypass the authenticated prerequisites of the selected owner profile. Linux
+  execution currently reports `owner_session_absent`; see ADR 0094.
 - The macOS plist runs as root and receives SIGTERM from launchd. The installer
   creates the private log directory before registration.
 - Windows uses native SCM registration with a fixed quoted executable path and
