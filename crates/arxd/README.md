@@ -73,11 +73,16 @@ with privilege or present it as dedicated-account execution isolation.
 
 `list_hosts` accepts an empty argument object and reports observed OS, machine
 architecture, logical CPU count, RAM and aggregate mounted-volume disk capacity
-and availability, plus a persistent `host_id`. No process/tool probes execute. It explicitly reports execution
-and tool discovery unavailable pending the dedicated-account backend. No hostname,
-user name, mount paths, environment values or configured execution identity is
-returned. Mounted volumes may overlap; disk totals are inventory facts, not a
-VM storage allocation budget.
+and availability, plus a persistent `host_id`. This development slice does not
+probe processes or tools, or execute user commands; those operations are
+outside its inventory API. Current installed owner-profile status is: Windows
+owner-worker dispatch remains gated and reports `owner_dispatch_unverified`
+pending owner-present G2 acceptance; Linux `--owner-account` configuration is
+available but execution reports `owner_session_absent` until its authenticated
+backend is wired; macOS owner-profile execution is unsupported in this release.
+No hostname, user name, mount paths, environment values or configured execution
+identity is returned. Mounted volumes may overlap; disk totals are inventory
+facts, not a VM storage allocation budget.
 
 The application `host_id` is 32 bytes from the OS cryptographic random source,
 encoded as 64 lowercase hex characters. It contains no hostname, account, MAC,

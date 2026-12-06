@@ -137,69 +137,103 @@ non-restricted, non-AppContainer token. If any condition is absent, execution
 remains unavailable. Follow [G2 acceptance](g2-acceptance.md) for the owner-present
 proof; do not infer dispatch readiness from install or status alone.
 
-1. **(admin, same installing owner)** Stage the reviewed dashboard distribution beside
-   arxd.exe when the dashboard is part of the reviewed installation. Use a fresh
-   dashboard.staging directory and a reviewed local package containing only
-   ordinary files and directories.
+1. **(admin, same installing owner)** On a clean installation, protect the
+   fixed binary directory, copy the reviewed executable into it, and install
+   the service without a dashboard. Do not repurpose an existing directory;
+   stop and inspect any existing install or SCM registration first. Set the
+   release path and expected SHA-256 from the reviewed pin before running this
+   block.
 
    ```powershell
+   $releaseBinary = 'D:\path\to\reviewed\arxd.exe'
+   $expectedSha256 = '<64-character-reviewed-sha256>'
    $install = 'C:\Program Files\Arxcovo'
-   $stage = Join-Path $install 'dashboard.staging'
-   $published = Join-Path $install 'dashboard'
-   if (Test-Path -LiteralPath $published) { throw 'Dashboard already exists' }
-   $dist = 'D:\path\to\reviewed\dashboard\dist'
-   New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
-   icacls.exe $stage /inheritancelevel:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
-   if ($LASTEXITCODE) { throw 'Dashboard staging ACL failed' }
-   Copy-Item -Path "$dist\*" -Destination $stage -Recurse -ErrorAction Stop
-   icacls.exe "$stage\*" /reset /T
-   if ($LASTEXITCODE) { throw 'Dashboard descendant ACL failed' }
-   icacls.exe $stage /setowner '*S-1-5-32-544' /T
-   if ($LASTEXITCODE) { throw 'Dashboard staging ownership failed' }
-   Rename-Item -LiteralPath $stage -NewName 'dashboard' -ErrorAction Stop
-   & "$install\arxd.exe" service install
+   $binary = Join-Path $install 'arxd.exe'
+   if ($expectedSha256 -notmatch '^[0-9A-Fa-f]{64}$') { throw 'Set the reviewed SHA-256 first' }
+   if (-not (Test-Path -LiteralPath $releaseBinary -PathType Leaf)) { throw 'Reviewed binary is missing' }
+   if (Test-Path -LiteralPath $install) { throw 'Install directory already exists; inspect it' }
+   if ((Get-FileHash -LiteralPath $releaseBinary -Algorithm SHA256).Hash -ine $expectedSha256) { throw 'Reviewed binary hash mismatch' }
+   New-Item -ItemType Directory -Path $install -ErrorAction Stop | Out-Null
+   icacls.exe $install /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
+   if ($LASTEXITCODE) { throw 'Binary directory ACL failed' }
+   icacls.exe $install /setowner '*S-1-5-32-544'
+   if ($LASTEXITCODE) { throw 'Binary directory owner failed' }
+   Copy-Item -LiteralPath $releaseBinary -Destination $binary -ErrorAction Stop
+   icacls.exe $binary /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' '*S-1-5-32-545:RX'
+   if ($LASTEXITCODE) { throw 'Executable ACL failed' }
+   icacls.exe $binary /setowner '*S-1-5-32-544'
+   if ($LASTEXITCODE) { throw 'Executable owner failed' }
+   if ((Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash -ine $expectedSha256) { throw 'Installed binary hash mismatch' }
+   & $binary service install
    if ($LASTEXITCODE) { throw 'Service install failed' }
    ```
 
-   Publish the ACL-protected tree before calling the installer. The
-   installer pins the binary directory against replacement, verifies each
-   object in the fixed dashboard tree, creates the private ProgramData
-   state\dashboard directory and registers SCM in demand-start mode.
-   A deployment without a dashboard tree can serve MCP alone. For a UI
-   update, stop the service and move the old tree out of the installation
-   directory before staging the replacement.
+   The Program Files directory and executable are owned by Administrators;
+   their protected DACL grants Full Control only to SYSTEM and Administrators,
+   and read/execute to Users. The installer checks the fixed binary directory,
+   protects private ProgramData state, and registers SCM in demand-start mode.
+   An ACL refusal, foreign registration, or unexpected ProgramData state stops
+   installation. Inspect the state rather than repairing or taking it over.
+   This ordinary path does not stage dashboard files.
 
-2. In the owner's normal, non-elevated session, create the private client
-   config. Get the SID from the current token locally. Open an elevated
-   maintenance shell as the same user. Set `$agentHash` to the 64-character SHA-256 hash printed by client-config,
-   without the `claude-code=` prefix. For the owner as MCP
-   client, pass that SID to both identity flags. Use the fixed absolute binary.
+2. In the owner's normal, non-elevated session, create the workspace and
+   private client config. Keep the printed registration hash local; it is not
+   secret, while the client file is. This example assumes the owner-approved
+   `D:\ArxcovoData` volume root is already prepared; see
+   [host setup](dev-host-setup.md) before creating owner work data there.
 
    ```powershell
-   # Run client-config in the owner's normal session.
+   $workspace = 'D:\ArxcovoData\work'
    $install = 'C:\Program Files\Arxcovo'
+   if (-not (Test-Path -LiteralPath $workspace -PathType Container)) {
+       New-Item -ItemType Directory -Path $workspace -ErrorAction Stop | Out-Null
+   }
    & "$install\arxd.exe" client-config new --principal claude-code --out "$env:USERPROFILE\.arxcovo\client.json"
-   # In an elevated maintenance shell for the same owner, use the printed hash.
-   $ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-   $agentHash = '<64-character-hex-sha256>'
-   & "$install\arxd.exe" service configure --owner-sid $ownerSid --client-account $ownerSid --rights standard --workspace 'D:\ArxcovoData\work' --env 'PATH=C:\ArxcovoTools\cargo\bin;C:\Windows\System32;C:\Windows' --agent "claude-code=$agentHash" --dashboard-listen 127.0.0.1:47613
-   & "$install\arxd.exe" service dashboard-password
+   if ($LASTEXITCODE) { throw 'Client config creation failed' }
    ```
 
-   The dashboard and VM flags are optional. `--dashboard-listen` takes a
-   literal loopback address and nonzero port. This owner profile uses exactly
-   `--owner-sid`; do not combine it with `--build-account`. `--owner-vm-config`
-   takes the absolute drive path of the owner's foreground VM config. The
-   service checks its form; only the worker opens it. See [Profile and identity
-   changes](#profile-and-identity-changes) before changing an existing SID or
-   switching a retained configuration.
+   Open an elevated maintenance shell as the same installing owner for each
+   remaining service command. Each block below defines its own paths and
+   identity; copy only the printed 64-character SHA-256 into `$agentHash`.
 
-   Enter the password at the hidden prompt. Follow the owner-present start and
-   acceptance sequence in [G2](g2-acceptance.md); install, configure, or status
-   alone does not establish execution. The runtime holds the credential lock
-   while serving, so stop it before rotation. Restart clears sessions.
-   Sign-in attempts share one throttle. Another local user can temporarily
-   consume the sign-in budget.
+3. **(admin, same installing owner)** Configure exactly the Windows owner
+   profile. This no-dashboard example uses standard rights and the owner's
+   current SID for both identities.
+
+   ```powershell
+   $install = 'C:\Program Files\Arxcovo'
+   $ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+   $agentHash = '<64-character-hex-sha256>'
+   & "$install\arxd.exe" service configure --owner-sid $ownerSid --client-account $ownerSid --rights standard --workspace 'D:\ArxcovoData\work' --env 'PATH=C:\ArxcovoTools\cargo\bin;C:\Windows\System32;C:\Windows' --agent "claude-code=$agentHash"
+   if ($LASTEXITCODE) { throw 'Service configure failed' }
+   ```
+
+   Do not combine `--owner-sid` with `--build-account` or cluster flags. The
+   worker still requires the active matching owner session, loaded profile,
+   Medium integrity, no enabled Administrators group, and a non-elevated,
+   non-restricted, non-AppContainer token. A refusal remains closed; do not
+   change the workload identity or elevate it.
+
+4. **(admin, same installing owner)** Start and check the configured service.
+
+   ```powershell
+   $install = 'C:\Program Files\Arxcovo'
+   & "$install\arxd.exe" service start
+   if ($LASTEXITCODE) { throw 'Service start failed' }
+   & "$install\arxd.exe" service status
+   if ($LASTEXITCODE) { throw 'Service status failed' }
+   ```
+
+   Install, configure, and status do not prove dispatch. Production owner
+   dispatch still requires the owner-present [G2 acceptance](g2-acceptance.md).
+   G2 separately stages the optional dashboard tree and runs its reviewed
+   acceptance batch; use that route when exercising the dashboard.
+
+   The dashboard and VM options are optional. G2 owns dashboard staging and
+   password provisioning. `--owner-vm-config` takes the absolute drive path of
+   the owner's foreground VM config; the service checks its form and only the
+   worker opens it. See [Profile and identity changes](#profile-and-identity-changes)
+   before changing an existing SID or switching a retained configuration.
 
 #### PR 7 owner-present checks
 

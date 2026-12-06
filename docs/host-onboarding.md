@@ -172,9 +172,10 @@ Run the lookup for `arxcovo`, `arxd-cluster`, `arxd-operator`, and
   `arxd: cluster-config-account` (exit 3). An administrative build account
   on the complete step 5 command with `--rights standard` prints
   `arxd: service-rights` (exit 3), from `config.rs` `execution_preflight`.
-  An administrative `arxd-cluster` on the complete step 6d command, which
-  repeats step 5 with the cluster options, prints `arxd: service-identity`
-  (exit 3), from `config.rs` `from_request`.
+  An administrative `arxd-cluster` is refused by `config.rs` `from_request`
+  with `arxd: service-identity` (exit 3). Step 6d uses a separate
+  cluster-private `--build-account` configuration; it does not append options
+  to step 5.
 
 **`arxd-cluster` primary GID matches the installation file.**
 
@@ -974,8 +975,9 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`):
    code; see [service-install.md](service-install.md). Add `--env
    CARGO_HOME=...` and `--env RUSTUP_HOME=...` for the installing owner. This
    standalone owner profile cannot be combined with cluster settings. If this
-   host will run the installed cluster service, skip this owner-profile
-   configure command; step 6d has the separate cluster-private configuration.
+   host will run the installed cluster service, skip this entire standalone
+   configure/start/status block. Complete the separate cluster provisioning,
+   configuration, and lifecycle path in steps 6a–6e instead.
 
 6. **Cluster setup (Linux only).** The cluster runtime is Linux-only, so the
    first Linux host creates the cluster (the *founder*). A later Linux host
@@ -1106,7 +1108,9 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`):
       macOS and Windows. A malformed command line prints `arxd: usage`
       (exit 2).
 
-   d. <a id="linux-step-6d"></a>**(admin) Configure and start the installed cluster service.** Do not append cluster flags to the step 5 `--owner-account` profile; the CLI rejects that combination. If an owner profile is already installed, first follow [Profile and identity changes](service-install.md#profile-and-identity-changes) to uninstall it and remove its retained config. Stop the service if it is running, then use this separate cluster-private `--build-account` profile with both cluster options:
+   d. <a id="linux-step-6d"></a>**(admin) Configure and start the installed cluster service.** Do not append cluster flags to step 5's `--owner-account` profile; the CLI rejects that combination. If an owner profile is already installed, first follow [Profile and identity changes](service-install.md#profile-and-identity-changes) to uninstall it and remove its retained config. Stop the service if it is running, then use this separate cluster-private `--build-account` profile with both cluster options. Use `create-founder` on the founder and `join` on the joiner:
+
+      Founder configure command:
 
       ```sh
       sudo /usr/local/libexec/arxcovo/arxd service configure \
@@ -1118,17 +1122,60 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`):
         --cluster-intent create-founder
       ```
 
-      Use `recover-founder` or `recover-joiner` after the first successful
-      start, as described below. Then start the service:
+      Joiner configure command:
+
+      ```sh
+      sudo /usr/local/libexec/arxcovo/arxd service configure \
+        --build-account arxcovo --client-account <your-login> --rights standard \
+        --workspace /var/lib/arxcovo-cluster-build/work \
+        --env PATH=/usr/local/bin:/usr/bin:/bin \
+        --env HOME=/var/lib/arxcovo-cluster-build --agent claude-code=<hash> \
+        --cluster-config /etc/arxcovo-cluster/cluster.json \
+        --cluster-intent join
+      ```
+
+      Then start and check the service:
 
       ```sh
       sudo /usr/local/libexec/arxcovo/arxd service start
       sudo /usr/local/libexec/arxcovo/arxd service status
       ```
 
-      Use `join` on a joiner. After the first successful founder start or
-      join, stop the service and repeat `configure` with `recover-founder`
-      or `recover-joiner` before starting it again.
+      After this first service start, complete step 6e. Only after founder
+      initialization or join succeeds, return here to recover the installed
+      cluster profile. Do not invoke standalone step 5. Stop the service,
+      configure the same cluster profile with the recovery intent for this
+      host, then start and check it again:
+
+      Founder recovery commands:
+
+      ```sh
+      sudo /usr/local/libexec/arxcovo/arxd service stop
+      sudo /usr/local/libexec/arxcovo/arxd service configure \
+        --build-account arxcovo --client-account <your-login> --rights standard \
+        --workspace /var/lib/arxcovo-cluster-build/work \
+        --env PATH=/usr/local/bin:/usr/bin:/bin \
+        --env HOME=/var/lib/arxcovo-cluster-build --agent claude-code=<hash> \
+        --cluster-config /etc/arxcovo-cluster/cluster.json \
+        --cluster-intent recover-founder
+      sudo /usr/local/libexec/arxcovo/arxd service start
+      sudo /usr/local/libexec/arxcovo/arxd service status
+      ```
+
+      For a joiner, use this recovery configure command instead:
+
+      ```sh
+      sudo /usr/local/libexec/arxcovo/arxd service stop
+      sudo /usr/local/libexec/arxcovo/arxd service configure \
+        --build-account arxcovo --client-account <your-login> --rights standard \
+        --workspace /var/lib/arxcovo-cluster-build/work \
+        --env PATH=/usr/local/bin:/usr/bin:/bin \
+        --env HOME=/var/lib/arxcovo-cluster-build --agent claude-code=<hash> \
+        --cluster-config /etc/arxcovo-cluster/cluster.json \
+        --cluster-intent recover-joiner
+      sudo /usr/local/libexec/arxcovo/arxd service start
+      sudo /usr/local/libexec/arxcovo/arxd service status
+      ```
 
       The standard-rights drop-in grants the parent `CAP_SETUID CAP_SETGID
       CAP_CHOWN`. The worker reads the `0600` cluster file and searches the
@@ -1142,8 +1189,10 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`):
       checks. If the start fails, inspect `journalctl -u arxd`. The owner
       command can report `service-manager` (exit 1) after enabling start at
       boot. Run `sudo /usr/local/libexec/arxcovo/arxd service stop` to turn
-      off start at boot. Correct the settings or repeat step 5
-      `configure` without the two cluster options to remove the setting.
+      off start at boot. Do not use standalone step 5 to repair or remove this
+      cluster profile. For a deliberate profile change, follow [Profile and
+      identity changes](service-install.md#profile-and-identity-changes) and
+      retain cluster data separately from the service configuration.
 
       For foreground diagnostics, run the daemon as the cluster account
       with the same file and intent. Stop it with Ctrl-C (SIGINT).
