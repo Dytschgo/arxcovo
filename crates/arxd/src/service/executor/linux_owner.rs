@@ -276,7 +276,7 @@ impl Execution {
                     Ok(bound) => execute(
                         &activity, &agent, tool, &operation, bound, &cancel, &this.stop,
                     ),
-                    Err(reason) => refuse(&activity, &agent, tool, &operation, reason),
+                    Err(reason) => refuse(&activity, &agent, tool, &operation, *reason),
                 };
                 if result
                     .as_ref()
