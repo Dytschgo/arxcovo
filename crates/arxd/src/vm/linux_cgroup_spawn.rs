@@ -398,7 +398,7 @@ pub(crate) mod native {
     }
 
     #[cfg(test)]
-    pub(super) fn spawn_pidfd_only(
+    pub(in crate::vm) fn spawn_pidfd_only(
         exec: &PreparedExec,
         attempt: Id,
     ) -> SpawnOutcome<Child, UncertainSpawn> {

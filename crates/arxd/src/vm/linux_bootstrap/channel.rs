@@ -1,0 +1,459 @@
+//! Single-use Linux channel for an authenticated bootstrap handshake.
+#![forbid(unsafe_code)]
+
+use super::{
+    invalid,
+    manifest::{Layout, MAX_RIGHTS},
+    wire::{Binding, FRAME_SIZE, Record, ready_policy},
+};
+use crate::vm::linux_cgroup_spawn::native::Child;
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    fs::{OFlags, fcntl_getfl},
+    io::Errno,
+    net::{
+        AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
+        SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags,
+        SocketType, UCred, getpeername, getsockname, recvmsg, sendmsg, socketpair, sockopt,
+    },
+    process::{Gid, Pid, PidfdFlags, Uid, getppid, pidfd_open},
+};
+use std::{
+    io::{self, IoSlice, IoSliceMut},
+    mem::MaybeUninit,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    time::Instant,
+};
+
+const CONTROL_SIZE: usize = rustix::cmsg_space!(ScmCredentials(1), ScmRights(MAX_RIGHTS));
+
+pub(in crate::vm) struct Wait<'a> {
+    pub(in crate::vm) until: Instant,
+    pub(in crate::vm) cancelled: &'a dyn Fn() -> bool,
+}
+
+impl Wait<'_> {
+    pub(super) fn check(&self) -> io::Result<()> {
+        if (self.cancelled)() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "bootstrap cancelled",
+            ));
+        }
+        if Instant::now() >= self.until {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "bootstrap deadline",
+            ));
+        }
+        Ok(())
+    }
+
+    fn retry(&self, fd: BorrowedFd<'_>, events: PollFlags) -> io::Result<()> {
+        self.check()?;
+        // Bound cancellation latency even when a silent peer leaves the
+        // socket idle. All retries share the caller's absolute cutoff.
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: self
+                .until
+                .saturating_duration_since(Instant::now())
+                .as_nanos()
+                .min(10_000_000)
+                .try_into()
+                .map_err(io::Error::other)?,
+        };
+        let mut fds = [PollFd::from_borrowed_fd(fd, events)];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(_) | Err(Errno::INTR) => self.check(),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::vm) struct OwnerIds {
+    pub(in crate::vm) uid: Uid,
+    pub(in crate::vm) gid: Gid,
+}
+
+impl OwnerIds {
+    fn credentials(self, pid: Pid) -> UCred {
+        UCred {
+            pid,
+            uid: self.uid,
+            gid: self.gid,
+        }
+    }
+}
+
+struct Peer<Fd> {
+    credentials: UCred,
+    pidfd: Fd,
+    direct_parent: bool,
+}
+
+impl<Fd: AsFd> Peer<Fd> {
+    fn check(&self, wait: &Wait<'_>) -> io::Result<()> {
+        loop {
+            wait.check()?;
+            if self.direct_parent && getppid() != Some(self.credentials.pid) {
+                return Err(invalid("bootstrap parent changed"));
+            }
+            let mut watched = [PollFd::new(&self.pidfd, PollFlags::IN)];
+            match poll(&mut watched, Some(&Timespec::default())) {
+                Ok(0) => return Ok(()),
+                Ok(_) => return Err(invalid("bootstrap peer is no longer live")),
+                Err(Errno::INTR) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::vm) struct Session {
+    layout: Layout,
+    binding: Binding,
+}
+
+impl Session {
+    pub(in crate::vm) fn new(layout: Layout, binding: Binding) -> io::Result<Self> {
+        binding.validate()?;
+        if binding.role != layout.role() {
+            return Err(invalid("bootstrap recipe role mismatch"));
+        }
+        Ok(Self { layout, binding })
+    }
+}
+
+pub(in crate::vm) struct BootstrapChannel(OwnedFd);
+
+impl BootstrapChannel {
+    pub(in crate::vm) fn pair() -> io::Result<(Self, OwnedFd)> {
+        let (actor, child) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )?;
+        sockopt::set_socket_passcred(&actor, true)?;
+        sockopt::set_socket_passcred(&child, true)?;
+        Ok((Self(actor), child))
+    }
+
+    /// Accepts the original child object from clone; borrowing it keeps its
+    /// pidfd live and its single consuming wait unavailable during handshake.
+    pub(in crate::vm) fn send_setup<'a>(
+        self,
+        session: Session,
+        child: &'a Child,
+        owner: OwnerIds,
+        rights: &[BorrowedFd<'_>],
+        wait: &Wait<'_>,
+    ) -> io::Result<AwaitReady<'a>> {
+        if child.attempt() != session.binding.attempt {
+            return Err(invalid("bootstrap child attempt mismatch"));
+        }
+        self.send_to(
+            session,
+            Peer {
+                credentials: owner.credentials(child.pid()),
+                pidfd: child.pidfd(),
+                direct_parent: false,
+            },
+            rights,
+            wait,
+        )
+    }
+
+    fn send_to<'a>(
+        self,
+        session: Session,
+        peer: Peer<BorrowedFd<'a>>,
+        rights: &[BorrowedFd<'_>],
+        wait: &Wait<'_>,
+    ) -> io::Result<AwaitReady<'a>> {
+        if rights.len() != session.layout.count() {
+            return Err(invalid("bootstrap setup descriptor count"));
+        }
+        let link = Link {
+            fd: self.0,
+            peer,
+            session,
+        };
+        link.send(Record::Setup, rights, wait, || Ok(()))?;
+        Ok(AwaitReady(link))
+    }
+}
+
+pub(in crate::vm) struct AwaitReady<'a>(Link<OwnedFd, BorrowedFd<'a>>);
+
+impl<'a> AwaitReady<'a> {
+    pub(in crate::vm) fn receive_ready(self, wait: &Wait<'_>) -> io::Result<SendGo<'a>> {
+        let link = self.0;
+        link.receive(
+            Record::Ready(ready_policy(link.session.binding.role)),
+            0,
+            wait,
+        )?;
+        link.check_queue(false, wait)?;
+        Ok(SendGo(link))
+    }
+}
+
+pub(in crate::vm) struct SendGo<'a>(Link<OwnedFd, BorrowedFd<'a>>);
+
+impl SendGo<'_> {
+    /// The actor supplies its journaled permit and rechecks it at each
+    /// possible send. This endpoint is consumed even if delivery is uncertain.
+    pub(in crate::vm) fn send_go(
+        self,
+        wait: &Wait<'_>,
+        mut permit: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.0.send(Record::Go, &[], wait, || {
+            self.0.check_queue(false, wait)?;
+            permit()
+        })
+    }
+}
+
+pub(super) struct ChildChannel<'a>(Link<BorrowedFd<'a>, OwnedFd>);
+
+impl<'a> ChildChannel<'a> {
+    pub(super) fn inherit(
+        fd: BorrowedFd<'a>,
+        session: Session,
+        parent: Pid,
+        owner: OwnerIds,
+        wait: &Wait<'_>,
+    ) -> io::Result<Self> {
+        wait.check()?;
+        if getppid() != Some(parent) {
+            return Err(invalid("bootstrap parent mismatch"));
+        }
+        let peer = Peer {
+            credentials: owner.credentials(parent),
+            pidfd: pidfd_open(parent, PidfdFlags::empty())?,
+            direct_parent: true,
+        };
+        peer.check(wait)?;
+        verify_endpoint(fd)?;
+        Ok(Self(Link { fd, peer, session }))
+    }
+
+    pub(super) fn receive_setup(
+        self,
+        wait: &Wait<'_>,
+    ) -> io::Result<(SendReady<'a>, Vec<OwnedFd>)> {
+        let link = self.0;
+        let rights = link.receive(Record::Setup, link.session.layout.count(), wait)?;
+        link.check_queue(false, wait)?;
+        Ok((SendReady(link), rights))
+    }
+}
+
+pub(super) struct SendReady<'a>(Link<BorrowedFd<'a>, OwnedFd>);
+
+impl<'a> SendReady<'a> {
+    pub(super) fn send_ready(self, policy: [u8; 32], wait: &Wait<'_>) -> io::Result<AwaitGo<'a>> {
+        let link = self.0;
+        link.send(Record::Ready(policy), &[], wait, || {
+            link.check_queue(false, wait)
+        })?;
+        Ok(AwaitGo(link))
+    }
+}
+
+pub(super) struct AwaitGo<'a>(Link<BorrowedFd<'a>, OwnedFd>);
+
+impl AwaitGo<'_> {
+    pub(super) fn receive_go(self, wait: &Wait<'_>) -> io::Result<()> {
+        self.0.receive(Record::Go, 0, wait)?;
+        self.0.check_queue(true, wait)
+    }
+}
+
+pub(super) fn is_unnamed_pair(fd: BorrowedFd<'_>, kind: SocketType) -> rustix::io::Result<bool> {
+    let unnamed = |addr| SocketAddrUnix::try_from(addr).is_ok_and(|addr| addr.is_unnamed());
+    Ok(sockopt::socket_type(fd)? == kind
+        && unnamed(getsockname(fd)?)
+        && getpeername(fd)?.is_some_and(unnamed))
+}
+
+fn verify_endpoint(fd: BorrowedFd<'_>) -> io::Result<()> {
+    let flags = fcntl_getfl(fd)?;
+    if flags & OFlags::ACCMODE != OFlags::RDWR
+        || !flags.contains(OFlags::NONBLOCK)
+        || !is_unnamed_pair(fd, SocketType::SEQPACKET)?
+        || !sockopt::socket_passcred(fd)?
+    {
+        return Err(invalid("unexpected bootstrap control socket"));
+    }
+    Ok(())
+}
+
+struct Link<Local, Remote> {
+    fd: Local,
+    peer: Peer<Remote>,
+    session: Session,
+}
+
+impl<Local: AsFd, Remote: AsFd> Link<Local, Remote> {
+    fn send(
+        &self,
+        record: Record,
+        rights: &[BorrowedFd<'_>],
+        wait: &Wait<'_>,
+        mut permit: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let frame = record.encode(self.session.binding)?;
+        let mut control = [MaybeUninit::uninit(); CONTROL_SIZE];
+        let mut ancillary = SendAncillaryBuffer::new(&mut control);
+        if !rights.is_empty() && !ancillary.push(SendAncillaryMessage::ScmRights(rights)) {
+            return Err(invalid("bootstrap descriptor control does not fit"));
+        }
+        loop {
+            wait.check()?;
+            permit()?;
+            self.peer.check(wait)?;
+            wait.check()?;
+            // SO_PASSCRED on the receiver supplies the kernel credentials
+            // independently of the creation-time peer of this socketpair.
+            match sendmsg(
+                &self.fd,
+                &[IoSlice::new(&frame)],
+                &mut ancillary,
+                SendFlags::NOSIGNAL,
+            ) {
+                Ok(FRAME_SIZE) => return Ok(()),
+                Ok(_) => return Err(invalid("partial bootstrap record")),
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN) => wait.retry(self.fd.as_fd(), PollFlags::OUT)?,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    fn receive(&self, record: Record, count: usize, wait: &Wait<'_>) -> io::Result<Vec<OwnedFd>> {
+        loop {
+            self.peer.check(wait)?;
+            match packet(self.fd.as_fd()) {
+                Ok(packet) => {
+                    self.peer.check(wait)?;
+                    return packet.validate(
+                        record,
+                        self.session.binding,
+                        self.peer.credentials,
+                        count,
+                    );
+                }
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN) => wait.retry(self.fd.as_fd(), PollFlags::IN)?,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    fn check_queue(&self, allow_eof: bool, wait: &Wait<'_>) -> io::Result<()> {
+        loop {
+            self.peer.check(wait)?;
+            match packet(self.fd.as_fd()) {
+                Ok(packet) if allow_eof && packet.eof() => return self.peer.check(wait),
+                Ok(_) => return Err(invalid("unexpected queued bootstrap record")),
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN) => return self.peer.check(wait),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+struct Packet {
+    frame: [u8; FRAME_SIZE],
+    bytes: usize,
+    truncated: bool,
+    credentials: Option<UCred>,
+    rights: Vec<OwnedFd>,
+    rights_vectors: usize,
+    unexpected: bool,
+}
+
+impl Packet {
+    fn eof(&self) -> bool {
+        self.bytes == 0
+            && !self.truncated
+            && self.credentials.is_none()
+            && self.rights_vectors == 0
+            && !self.unexpected
+    }
+
+    fn validate(
+        self,
+        record: Record,
+        binding: Binding,
+        peer: UCred,
+        count: usize,
+    ) -> io::Result<Vec<OwnedFd>> {
+        if self.eof() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if self.truncated
+            || self.unexpected
+            || self.credentials != Some(peer)
+            || self.rights_vectors != usize::from(count != 0)
+            || self.rights.len() != count
+        {
+            return Err(invalid("invalid bootstrap ancillary data or sender"));
+        }
+        let frame = self
+            .frame
+            .get(..self.bytes)
+            .ok_or_else(|| invalid("invalid bootstrap length"))?;
+        record.verify(frame, binding)?;
+        Ok(self.rights)
+    }
+}
+
+fn packet(fd: BorrowedFd<'_>) -> rustix::io::Result<Packet> {
+    let mut frame = [0; FRAME_SIZE];
+    let mut storage = [MaybeUninit::uninit(); CONTROL_SIZE];
+    let mut ancillary = RecvAncillaryBuffer::new(&mut storage);
+    let message = recvmsg(
+        fd,
+        &mut [IoSliceMut::new(&mut frame)],
+        &mut ancillary,
+        RecvFlags::CMSG_CLOEXEC,
+    )?;
+    let mut packet = Packet {
+        frame,
+        bytes: message.bytes,
+        truncated: message
+            .flags
+            .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC),
+        credentials: None,
+        rights: Vec::new(),
+        rights_vectors: 0,
+        unexpected: false,
+    };
+    // Drain on every successful recvmsg, even if the kernel truncated the
+    // packet. Rustix yields owned FDs and skips unknown cmsg types. No optional
+    // ancillary-producing socket options are enabled on the private pair.
+    for control in ancillary.drain() {
+        match control {
+            RecvAncillaryMessage::ScmCredentials(credentials) => {
+                packet.unexpected |= packet.credentials.replace(credentials).is_some();
+            }
+            RecvAncillaryMessage::ScmRights(rights) => {
+                packet.rights_vectors += 1;
+                packet.rights.extend(rights);
+            }
+            _ => packet.unexpected = true,
+        }
+    }
+    Ok(packet)
+}
+
+#[cfg(test)]
+mod tests;
