@@ -20,6 +20,10 @@ fn prepared_delivery() -> Option<Prepared> {
 // SHA256 of canonical reviewed package/default/policy/five-view facts (evidence
 // JSON, ADR0020 D9c). A label only: never host qualification or a live check.
 const A7_PROFILE: &str = "99e7f5b4b3b63ff13955432bf9b7cde0436c9ab57afbc93fbe99bb45eb17017e";
+#[expect(
+    clippy::unreadable_literal,
+    reason = "exact ungrouped byte counts are matched verbatim by tools/unix-exec-validation/test_driver.py"
+)]
 const PACKAGE: [(&str, u64, &str); 3] = [
     (
         "/usr/bin/sudo",
@@ -172,7 +176,7 @@ fn artifact_identity(a: &DeliveryArtifact, m: DeliveryIdentity) -> bool {
     m.size == a.size
         && m.dev == a.dev
         && m.ino == a.ino
-        && m.mode == 0o100755
+        && m.mode == 0o100_755
         && m.uid == 0
         && m.nlink == 1
 }
@@ -250,7 +254,7 @@ fn delivery_stage(exe: &Path, run: &str) -> Option<PathBuf> {
 // canonicalize away a link. Only root-writable ancestry makes path-based exec
 // after the immediate recheck safe: build accounts have no ancestor write bit.
 fn delivery_open(path: &Path, directory: bool) -> Option<std::fs::File> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let root = rustix::fs::open(c"/", flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
     let mut held = std::fs::File::from(root);
@@ -266,7 +270,6 @@ fn delivery_open(path: &Path, directory: bool) -> Option<std::fs::File> {
         let std::path::Component::Normal(name) = part else {
             return None;
         };
-        use std::os::unix::ffi::OsStrExt;
         let name = std::ffi::CString::new(name.as_bytes()).ok()?;
         let dir = directory || index + 1 < parts.len();
         let flags = if dir {
@@ -307,7 +310,7 @@ fn delivery_account(name: &str, a: &DeliveryAccount) -> Option<()> {
             pw.as_mut_ptr(),
             buffer.as_mut_ptr().cast(),
             buffer.len(),
-            &mut found,
+            &raw mut found,
         )
     };
     if rc != 0 || found.is_null() {
@@ -323,7 +326,8 @@ fn delivery_account(name: &str, a: &DeliveryAccount) -> Option<()> {
     }
     let mut groups = [0; 64];
     let mut count = 64;
-    let rc = unsafe { libc::getgrouplist(name.as_ptr(), a.gid, groups.as_mut_ptr(), &mut count) };
+    let rc =
+        unsafe { libc::getgrouplist(name.as_ptr(), a.gid, groups.as_mut_ptr(), &raw mut count) };
     if rc < 0 || count != 1 || groups[0] != a.gid {
         return None;
     }
@@ -335,7 +339,7 @@ fn delivery_account(name: &str, a: &DeliveryAccount) -> Option<()> {
             gr.as_mut_ptr(),
             buffer.as_mut_ptr().cast(),
             buffer.len(),
-            &mut found,
+            &raw mut found,
         )
     };
     if rc != 0 || found.is_null() {
@@ -361,7 +365,10 @@ fn delivery_workspace(
 ) -> Option<std::fs::File> {
     // The account owns the last two components, so open them below the protected
     // /var/lib descriptor, then compare both pinned identities without traversal.
-    use std::os::{fd::AsFd, unix::fs::MetadataExt};
+    use std::os::{
+        fd::AsFd,
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    };
     let parent = delivery_open(Path::new("/var/lib"), true)?;
     let relative = path.strip_prefix("/var/lib").ok()?;
     let mut held = parent;
@@ -369,7 +376,6 @@ fn delivery_workspace(
         let std::path::Component::Normal(name) = part else {
             return None;
         };
-        use std::os::unix::ffi::OsStrExt;
         let name = std::ffi::CString::new(name.as_bytes()).ok()?;
         let Ok(opened) = crate::unix_ffi::openat(
             held.as_fd(),
@@ -387,9 +393,106 @@ fn delivery_workspace(
     let m = held.metadata().ok()?;
     (m.dev() == dev && m.ino() == ino).then_some(held)
 }
-fn read_fixed_delivery(profile: &str) -> Option<(Prepared, Vec<std::fs::File>)> {
+fn check_delivery_digest(
+    file: &mut std::fs::File,
+    artifact: &DeliveryArtifact,
+    require_elf: bool,
+) -> Option<()> {
     use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut hash = Sha256::new();
+    let mut count = 0u64;
+    let mut buffer = vec![0u8; 65_536];
+    loop {
+        let n = file.read(&mut buffer).ok()?;
+        if n == 0 {
+            break;
+        }
+        if require_elf && count == 0 && !buffer[..n].starts_with(b"\x7fELF") {
+            return None;
+        }
+        count += n as u64;
+        if count > artifact.size {
+            return None;
+        }
+        hash.update(&buffer[..n]);
+    }
+    if count != artifact.size || format!("{:x}", hash.finalize()) != artifact.sha256 {
+        return None;
+    }
+    Some(())
+}
+
+fn open_delivery_accounts(
+    records: &[DeliveryAccount; 2],
+    names: [String; 2],
+    stage: &Path,
+    held: &mut Vec<std::fs::File>,
+) -> Option<Vec<OwnerConfig>> {
+    let mut accounts = Vec::new();
+    for (a, name) in records.iter().zip(names) {
+        delivery_account(&name, a)?;
+        let base = PathBuf::from(format!("/var/lib/{name}"));
+        let workspace = base.join("workspace");
+        held.push(delivery_workspace(
+            &base, a.base_dev, a.base_ino, a.uid, a.gid,
+        )?);
+        held.push(delivery_workspace(
+            &workspace,
+            a.workspace_dev,
+            a.workspace_ino,
+            a.uid,
+            a.gid,
+        )?);
+        accounts.push(OwnerConfig {
+            account: name,
+            uid: a.uid,
+            gid: a.gid,
+            workspace,
+            protected_directories: vec![stage.to_path_buf()],
+            environment: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            admin: false,
+            cgroup_parent: Some("/sys/fs/cgroup/system.slice/arxd.service/runs".into()),
+            memory_bytes: 64 * 1024 * 1024,
+            pids: 32,
+        });
+    }
+    Some(accounts)
+}
+
+fn read_delivery_record(
+    stage: &Path,
+    run: &str,
+    profile: &str,
+) -> Option<(Delivery, std::fs::File)> {
     use std::{io::Read, os::unix::fs::MetadataExt};
+    let env = |name| std::env::var(name).ok();
+    let source = env("GITHUB_SHA")?;
+    let mut file = delivery_open(&stage.join("a7-a11-delivery.json"), false)?;
+    let m = file.metadata().ok()?;
+    if !m.is_file()
+        || m.uid() != 0
+        || m.nlink() != 1
+        || m.mode() & 0o7777 != 0o600
+        || m.len() > 4096
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.by_ref().take(4097).read_to_end(&mut bytes).ok()?;
+    let d = delivery_schema(
+        &bytes,
+        run,
+        &source,
+        &env("ARX_WORKFLOW_SHA")?,
+        &env("ARX_REVIEWED_SHA")?,
+        profile,
+    )?;
+    Some((d, file))
+}
+
+fn read_fixed_delivery(profile: &str) -> Option<(Prepared, Vec<std::fs::File>)> {
+    use std::os::unix::fs::MetadataExt;
     let env = |name| std::env::var(name).ok();
     for (key, value) in [
         ("CI", "true"),
@@ -414,57 +517,10 @@ fn read_fixed_delivery(profile: &str) -> Option<(Prepared, Vec<std::fs::File>)> 
     if delivery_open(&stage, true)?.metadata().ok()?.mode() & 0o7777 != 0o700 {
         return None;
     }
-    let source = env("GITHUB_SHA")?;
-    let mut file = delivery_open(&stage.join("a7-a11-delivery.json"), false)?;
-    let m = file.metadata().ok()?;
-    if !m.is_file()
-        || m.uid() != 0
-        || m.nlink() != 1
-        || m.mode() & 0o7777 != 0o600
-        || m.len() > 4096
-    {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.by_ref().take(4097).read_to_end(&mut bytes).ok()?;
-    let d = delivery_schema(
-        &bytes,
-        &run,
-        &source,
-        &env("ARX_WORKFLOW_SHA")?,
-        &env("ARX_REVIEWED_SHA")?,
-        profile,
-    )?;
+    let (d, file) = read_delivery_record(&stage, &run, profile)?;
     let names = delivery_names(&run)?;
     let mut held = vec![file];
-    let mut accounts = Vec::new();
-    for (a, name) in d.accounts.iter().zip(names) {
-        delivery_account(&name, a)?;
-        let base = PathBuf::from(format!("/var/lib/{name}"));
-        let workspace = base.join("workspace");
-        held.push(delivery_workspace(
-            &base, a.base_dev, a.base_ino, a.uid, a.gid,
-        )?);
-        held.push(delivery_workspace(
-            &workspace,
-            a.workspace_dev,
-            a.workspace_ino,
-            a.uid,
-            a.gid,
-        )?);
-        accounts.push(OwnerConfig {
-            account: name,
-            uid: a.uid,
-            gid: a.gid,
-            workspace,
-            protected_directories: vec![stage.clone()],
-            environment: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
-            admin: false,
-            cgroup_parent: Some("/sys/fs/cgroup/system.slice/arxd.service/runs".into()),
-            memory_bytes: 64 * 1024 * 1024,
-            pids: 32,
-        });
-    }
+    let accounts = open_delivery_accounts(&d.accounts, names, &stage, &mut held)?;
     let directory = PathBuf::from(format!("/usr/libexec/arxcovo-a7-a11-{run}"));
     let dir = delivery_open(&directory, true)?;
     if dir.metadata().ok()?.mode() & 0o7777 != 0o755 {
@@ -476,26 +532,7 @@ fn read_fixed_delivery(profile: &str) -> Option<(Prepared, Vec<std::fs::File>)> 
         if !artifact_identity(a, file_identity(&file)?) {
             return None;
         }
-        let mut hash = Sha256::new();
-        let mut count = 0u64;
-        let mut buffer = [0u8; 65536];
-        loop {
-            let n = file.read(&mut buffer).ok()?;
-            if n == 0 {
-                break;
-            }
-            if count == 0 && !buffer[..n].starts_with(b"\x7fELF") {
-                return None;
-            }
-            count += n as u64;
-            if count > a.size {
-                return None;
-            }
-            hash.update(&buffer[..n]);
-        }
-        if count != a.size || format!("{:x}", hash.finalize()) != a.sha256 {
-            return None;
-        }
+        check_delivery_digest(&mut file, a, true)?;
         held.push(file);
     }
     // The controller is the original libtest from the SINGLE test build. Bind
@@ -510,23 +547,7 @@ fn read_fixed_delivery(profile: &str) -> Option<(Prepared, Vec<std::fs::File>)> 
     {
         return None;
     }
-    let mut hash = Sha256::new();
-    let mut count = 0u64;
-    let mut buffer = [0u8; 65536];
-    loop {
-        let n = harness.read(&mut buffer).ok()?;
-        if n == 0 {
-            break;
-        }
-        count += n as u64;
-        if count > d.artifacts[1].size {
-            return None;
-        }
-        hash.update(&buffer[..n]);
-    }
-    if count != d.artifacts[1].size || format!("{:x}", hash.finalize()) != d.artifacts[1].sha256 {
-        return None;
-    }
+    check_delivery_digest(&mut harness, &d.artifacts[1], false)?;
     held.push(harness);
     // Hashing is bounded but takes time. Reopen both names with NOFOLLOW and
     // CLOEXEC and fstat every pinned scalar immediately before admission returns.
@@ -667,7 +688,7 @@ fn empty_view(f: &EmptyView) -> bool {
     // Exactly root:root directory 0755. The real low-UID probe opens the C2
     // directory O_RDONLY|O_DIRECTORY: 0700 would give EACCES (unknown, refused)
     // instead of sudo ENOENT, and any group/other write bit is refused.
-    let node = |n: &ViewNode| n.uid == 0 && n.gid == 0 && n.mode == 0o040755;
+    let node = |n: &ViewNode| n.uid == 0 && n.gid == 0 && n.mode == 0o040_755;
     // A bind keeps st_dev/st_ino: every view and reopen IS the owned source inode.
     let same = |n: &ViewNode| n.dev == f.source[0].dev && n.ino == f.source[0].ino;
     f.source.iter().chain(f.view.iter()).all(node)
@@ -777,8 +798,100 @@ fn mount_readonly(view: &std::fs::File) -> bool {
     rustix::fs::fstatvfs(view).is_ok_and(|stat| stat.f_flag.contains(StatVfsMountFlags::RDONLY))
 }
 
-fn controlled_view(run: &str, accounts: &[OwnerConfig; 2]) -> Option<Vec<std::fs::File>> {
+fn open_controlled_entry(
+    stage: &Path,
+    name: &'static str,
+    observed: &mut Vec<(&'static str, Vec<u8>)>,
+) -> Option<[std::fs::File; 2]> {
     use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    let directory = name.is_empty() || name == "sudoers.d";
+    let source = delivery_open(&stage.join(name), directory)?;
+    let view = delivery_open(&Path::new("/etc").join(name), directory)?;
+    let a = source.metadata().ok()?;
+    let b = view.metadata().ok()?;
+    let valid = |m: &std::fs::Metadata| {
+        m.uid() == 0
+            && m.gid() == 0
+            && if directory {
+                m.is_dir() && m.mode() & 0o7777 == 0o700
+            } else {
+                m.is_file() && m.mode() == 0o100_440 && m.nlink() == 1
+            }
+    };
+    // fx itself maps no /etc directory. Validate its protected staging only.
+    if name.is_empty() {
+        if !valid(&a) {
+            return None;
+        }
+    } else {
+        if !valid(&a) || !valid(&b) || a.dev() != b.dev() || a.ino() != b.ino() {
+            return None;
+        }
+        if !mount_readonly(&view) {
+            return None;
+        }
+    }
+    if directory {
+        let expected: Vec<&str> = if name.is_empty() {
+            vec![
+                "sudoers",
+                "sudo.conf",
+                "nsswitch.conf",
+                "sudoers.d",
+                "c2-empty",
+            ]
+        } else {
+            vec!["10-a7-case0"]
+        };
+        // Held descriptor path, not an arbitrary caller path; no symlink traversal of entries.
+        for fd in if name.is_empty() {
+            vec![source.as_raw_fd()]
+        } else {
+            vec![source.as_raw_fd(), view.as_raw_fd()]
+        } {
+            let mut entries = Vec::new();
+            for entry in std::fs::read_dir(format!("/proc/self/fd/{fd}"))
+                .ok()?
+                .take(6)
+            {
+                entries.push(entry.ok()?.file_name().into_string().ok()?);
+            }
+            if entries.len() != expected.len()
+                || !expected.iter().all(|e| entries.iter().any(|n| n == e))
+            {
+                return None;
+            }
+        }
+    } else {
+        let source_bytes = controlled_read(&source, 4096)?;
+        let view_bytes = controlled_read(&view, 4096)?;
+        if source_bytes != view_bytes {
+            return None;
+        }
+        observed.push((name, view_bytes));
+    }
+    let again = delivery_open(&stage.join(name), directory)?
+        .metadata()
+        .ok()?;
+    if again.dev() != a.dev() || again.ino() != a.ino() {
+        return None;
+    }
+    if !name.is_empty() {
+        let again_view = delivery_open(&Path::new("/etc").join(name), directory)?
+            .metadata()
+            .ok()?;
+        if !valid(&again_view) || again_view.dev() != b.dev() || again_view.ino() != b.ino() {
+            return None;
+        }
+    }
+    if !valid(&again) {
+        return None;
+    }
+    Some([source, view])
+}
+
+fn controlled_view(run: &str, accounts: &[OwnerConfig; 2]) -> Option<Vec<std::fs::File>> {
+    use std::os::unix::fs::MetadataExt;
     let mappings = controlled_unit_mappings()?;
     if !controlled_mappings(run, &mappings.split_whitespace().collect::<Vec<_>>()) {
         return None;
@@ -802,90 +915,7 @@ fn controlled_view(run: &str, accounts: &[OwnerConfig; 2]) -> Option<Vec<std::fs
         "nsswitch.conf",
         "sudoers.d/10-a7-case0",
     ] {
-        let directory = name.is_empty() || name == "sudoers.d";
-        let source = delivery_open(&stage.join(name), directory)?;
-        let view = delivery_open(&Path::new("/etc").join(name), directory)?;
-        let a = source.metadata().ok()?;
-        let b = view.metadata().ok()?;
-        let valid = |m: &std::fs::Metadata| {
-            m.uid() == 0
-                && m.gid() == 0
-                && if directory {
-                    m.is_dir() && m.mode() & 0o7777 == 0o700
-                } else {
-                    m.is_file() && m.mode() == 0o100440 && m.nlink() == 1
-                }
-        };
-        // fx itself maps no /etc directory. Validate its protected staging only.
-        if name.is_empty() {
-            if !valid(&a) {
-                return None;
-            }
-        } else {
-            if !valid(&a) || !valid(&b) || a.dev() != b.dev() || a.ino() != b.ino() {
-                return None;
-            }
-            if !mount_readonly(&view) {
-                return None;
-            }
-        }
-        if directory {
-            let expected: Vec<&str> = if name.is_empty() {
-                vec![
-                    "sudoers",
-                    "sudo.conf",
-                    "nsswitch.conf",
-                    "sudoers.d",
-                    "c2-empty",
-                ]
-            } else {
-                vec!["10-a7-case0"]
-            };
-            // Held descriptor path, not an arbitrary caller path; no symlink traversal of entries.
-            for fd in if name.is_empty() {
-                vec![source.as_raw_fd()]
-            } else {
-                vec![source.as_raw_fd(), view.as_raw_fd()]
-            } {
-                let mut entries = Vec::new();
-                for entry in std::fs::read_dir(format!("/proc/self/fd/{fd}"))
-                    .ok()?
-                    .take(6)
-                {
-                    entries.push(entry.ok()?.file_name().into_string().ok()?);
-                }
-                if entries.len() != expected.len()
-                    || !expected.iter().all(|e| entries.iter().any(|n| n == e))
-                {
-                    return None;
-                }
-            }
-        } else {
-            let source_bytes = controlled_read(&source, 4096)?;
-            let view_bytes = controlled_read(&view, 4096)?;
-            if source_bytes != view_bytes {
-                return None;
-            }
-            observed.push((name, view_bytes));
-        }
-        let again = delivery_open(&stage.join(name), directory)?
-            .metadata()
-            .ok()?;
-        if again.dev() != a.dev() || again.ino() != a.ino() {
-            return None;
-        }
-        if !name.is_empty() {
-            let again_view = delivery_open(&Path::new("/etc").join(name), directory)?
-                .metadata()
-                .ok()?;
-            if !valid(&again_view) || again_view.dev() != b.dev() || again_view.ino() != b.ino() {
-                return None;
-            }
-        }
-        if !valid(&again) {
-            return None;
-        }
-        held.extend([source, view]);
+        held.extend(open_controlled_entry(&stage, name, &mut observed)?);
     }
     if !controlled_bytes(
         run,
@@ -943,6 +973,7 @@ fn controlled_view(run: &str, accounts: &[OwnerConfig; 2]) -> Option<Vec<std::fs
 
 #[test]
 fn a7_controlled_policy_discriminators() {
+    use std::fmt::Write;
     let run = "123-1";
     let literals = controlled_literals(run).unwrap();
     let entries: Vec<_> = literals.iter().map(|(n, b)| (*n, b.as_slice())).collect();
@@ -1001,10 +1032,14 @@ fn a7_controlled_policy_discriminators() {
         swapped[4] = wrong;
         assert!(!controlled_mappings(run, &swapped));
     }
-    let mut mounts: String = ["sudoers", "sudo.conf", "nsswitch.conf", "sudoers.d"]
-        .iter()
-        .map(|n| format!("1 2 0:1 /fx/{n} /etc/{n} ro,nosuid - ext4 /dev/x rw\n"))
-        .collect();
+    let mut mounts = String::new();
+    for name in ["sudoers", "sudo.conf", "nsswitch.conf", "sudoers.d"] {
+        writeln!(
+            mounts,
+            "1 2 0:1 /fx/{name} /etc/{name} ro,nosuid - ext4 /dev/x rw"
+        )
+        .unwrap();
+    }
     let view = "1 2 0:1 /fx/c2-empty /usr/local/bin ro,nosuid - ext4 /dev/x rw\n";
     // ProtectSystem's own /usr and /etc lines are not extra policy mounts.
     let protect = "3 1 0:1 /usr /usr ro - ext4 /dev/x rw\n3 1 0:1 /etc /etc ro - ext4 /dev/x rw\n";
@@ -1057,7 +1092,7 @@ fn a7_c2_empty_view_discriminators() {
     let owned = ViewNode {
         dev: 7,
         ino: 42,
-        mode: 0o040755,
+        mode: 0o040_755,
         uid: 0,
         gid: 0,
     };
@@ -1067,8 +1102,8 @@ fn a7_c2_empty_view_discriminators() {
         // 0700 would make the low-UID probe see EACCES/unknown, never ENOENT;
         // write bits, special bits, non-directories and foreign owners refuse.
         for mode in [
-            0o040700, 0o040711, 0o040750, 0o040775, 0o040757, 0o040777, 0o041755, 0o042755,
-            0o100755, 0o120777,
+            0o040_700, 0o040_711, 0o040_750, 0o040_775, 0o040_757, 0o040_777, 0o041_755, 0o042_755,
+            0o100_755, 0o120_777,
         ] {
             let mut nodes = [owned; 4];
             nodes[slot].mode = mode;
@@ -1096,7 +1131,7 @@ fn a7_c2_empty_view_discriminators() {
     let host = ViewNode {
         dev: 1,
         ino: 99,
-        mode: 0o040777,
+        mode: 0o040_777,
         uid: 0,
         gid: 0,
     };
@@ -1138,8 +1173,7 @@ fn recheck_delivery(config: &OwnerConfig, executable: &Path) -> Option<Vec<std::
         .then_some(held)
 }
 
-#[test]
-fn a7_a11_delivery_schema_rejections() {
+fn check_delivery_identity_pins() {
     let account_pin = DeliveryAccount {
         uid: 2000,
         gid: 2001,
@@ -1177,7 +1211,7 @@ fn a7_a11_delivery_schema_rejections() {
         size: 4,
         dev: 1,
         ino: 2,
-        mode: 0o100755,
+        mode: 0o100_755,
         uid: 0,
         nlink: 1,
     };
@@ -1190,11 +1224,11 @@ fn a7_a11_delivery_schema_rejections() {
         DeliveryIdentity { dev: 2, ..identity },
         DeliveryIdentity { ino: 3, ..identity },
         DeliveryIdentity {
-            mode: 0o120755,
+            mode: 0o120_755,
             ..identity
         },
         DeliveryIdentity {
-            mode: 0o100775,
+            mode: 0o100_775,
             ..identity
         },
         DeliveryIdentity {
@@ -1208,6 +1242,11 @@ fn a7_a11_delivery_schema_rejections() {
     ] {
         assert!(!artifact_identity(&pin, bad));
     }
+}
+
+#[test]
+fn a7_a11_delivery_schema_rejections() {
+    check_delivery_identity_pins();
     let source = "a".repeat(40);
     let profile = "b".repeat(64);
     let account = |uid| serde_json::json!({"uid":uid,"gid":uid,"base_dev":1,"base_ino":2,"workspace_dev":1,"workspace_ino":3});
@@ -1242,8 +1281,8 @@ fn a7_a11_delivery_schema_rejections() {
         ("/accounts/1/gid", serde_json::json!(2000)),
         ("/accounts/0/uid", serde_json::json!(999)),
         ("/accounts/0/gid", serde_json::json!(true)),
-        ("/accounts/0/uid", serde_json::json!(4294967296u64)),
-        ("/artifacts/0/size", serde_json::json!(134217729)),
+        ("/accounts/0/uid", serde_json::json!(4_294_967_296_u64)),
+        ("/artifacts/0/size", serde_json::json!(134_217_729)),
         ("/artifacts/0/sha256", serde_json::json!("invalid")),
     ] {
         let mut bad = good.clone();
@@ -1290,6 +1329,10 @@ fn a7_a11_delivery_schema_rejections() {
 }
 
 #[derive(Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each boolean is an independent acceptance fact flipped by the counterfactual tests"
+)]
 struct Facts {
     identity: bool,
     exited: bool,
@@ -1407,19 +1450,10 @@ fn valid_run(run: &RunResult, config: &OwnerConfig, residue: bool) -> bool {
 #[test]
 #[ignore = "A7/A11 fixed candidate; D7i review/gates/merge required before native execution"]
 fn disposable_linux_a7_a11() {
+    use hierarchy::linux::LinuxFs;
     let startup = std::time::Instant::now();
     // Refuse BEFORE any host observation, LinuxFs, account or process operation.
     let prepared = prepared_delivery().expect("A7/A11 host/policy/delivery unattested");
-    use hierarchy::{linux::LinuxFs, setup::Clock};
-    struct Monotonic(std::time::Instant);
-    impl Clock for Monotonic {
-        fn now(&self) -> Duration {
-            self.0.elapsed()
-        }
-        fn sleep(&self, duration: Duration) {
-            std::thread::sleep(duration);
-        }
-    }
     for (key, value) in [
         ("CI", "true"),
         ("GITHUB_ACTIONS", "true"),
@@ -1494,9 +1528,8 @@ fn a7_identity_ack() {
             assert_eq!(bytes, b"1");
             assert!(start.elapsed() <= Duration::from_secs(5));
             return;
-        } else {
-            assert_eq!(file.unwrap_err().kind(), std::io::ErrorKind::NotFound);
         }
+        assert_eq!(file.unwrap_err().kind(), std::io::ErrorKind::NotFound);
         assert!(start.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -1625,7 +1658,7 @@ fn a7_completion(good: bool, joined: [bool; 2], elapsed: Duration) -> bool {
     good && joined == [true, true] && elapsed <= Duration::from_secs(10)
 }
 fn a7_envelopes(calls: [Duration; 2], checks: Duration, total: Duration) -> bool {
-    calls[0] <= Duration::from_secs(60)
+    calls[0] <= Duration::from_mins(1)
         && calls[1] <= Duration::from_secs(15)
         && checks <= Duration::from_secs(15)
         && total <= Duration::from_secs(90)
@@ -1794,7 +1827,7 @@ fn a7_a11_run_discriminators() {
         environment: BTreeMap::new(),
         admin: false,
         cgroup_parent: None,
-        memory_bytes: 67108864,
+        memory_bytes: 67_108_864,
         pids: 32,
     };
     let mut run = RunResult {

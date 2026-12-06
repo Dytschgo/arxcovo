@@ -1,16 +1,19 @@
 //! Native operations have only one caller: the ignored A4 fixture below.
 use super::*;
+use a4::ChildOps;
 use hierarchy::{
     fake::{a4, a5},
     linux::{Dir, LinuxFs},
-    setup::{CgroupFs, Clock, PROC_MAGIC},
+    setup::{CgroupFs, PROC_MAGIC},
 };
 use rustix::fs::{CWD, Mode, OFlags, PROC_SUPER_MAGIC, fstatfs, openat};
 use std::{
     ffi::{CStr, CString},
     io::Read,
-    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
-    time::Instant,
+    os::{
+        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
+        unix::fs::MetadataExt,
+    },
 };
 
 // Pending driver delivery must stage this exact reviewed cross-image. No lookup,
@@ -46,7 +49,6 @@ fn helper() -> Option<OwnedFd> {
     }
     let mut file = fs::File::from(fd);
     let info = file.metadata().ok()?;
-    use std::os::unix::fs::MetadataExt;
     if info.len() != a4::IMAGE_SIZE as u64 || info.mode() & 0o111 == 0 || info.nlink() != 1 {
         return None;
     }
@@ -66,12 +68,12 @@ fn now() -> Option<u64> {
         return None;
     }
     let ts = unsafe { ts.assume_init() };
-    if ts.tv_sec < 0 || !(0..1_000_000_000).contains(&ts.tv_nsec) {
+    let seconds = u64::try_from(ts.tv_sec).ok()?;
+    let nanos = u64::try_from(ts.tv_nsec).ok()?;
+    if nanos >= 1_000_000_000 {
         return None;
     }
-    (ts.tv_sec as u64)
-        .checked_mul(1_000_000_000)?
-        .checked_add(ts.tv_nsec as u64)
+    seconds.checked_mul(1_000_000_000)?.checked_add(nanos)
 }
 fn pipe() -> Option<(OwnedFd, OwnedFd)> {
     let mut p = [-1; 2];
@@ -94,7 +96,6 @@ impl Child<'_> {
         if self.reaped || crate::unix_ffi::kill_pid(self.pid, libc::SIGKILL) != 0 {
             return false;
         }
-        use a4::ChildOps;
         self.killed() && self.reaped
     }
 
@@ -108,7 +109,7 @@ impl Child<'_> {
         loop {
             self.remaining_ns()?;
             let mut status = 0;
-            let rc = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
+            let rc = unsafe { libc::waitpid(self.pid, &raw mut status, libc::WNOHANG) };
             if rc == self.pid {
                 self.reaped = true;
                 self.remaining_ns()?;
@@ -136,13 +137,8 @@ impl Child<'_> {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let rc = unsafe {
-                libc::poll(
-                    &mut p,
-                    1,
-                    ns.div_ceil(1_000_000).min(i32::MAX as u64) as i32,
-                )
-            };
+            let timeout_ms = i32::try_from(ns.div_ceil(1_000_000)).unwrap_or(i32::MAX);
+            let rc = unsafe { libc::poll(&raw mut p, 1, timeout_ms) };
             if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
@@ -164,7 +160,7 @@ impl Child<'_> {
 impl a4::ChildOps for Child<'_> {
     fn live(&mut self) -> bool {
         let mut status = 0;
-        let rc = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
+        let rc = unsafe { libc::waitpid(self.pid, &raw mut status, libc::WNOHANG) };
         if rc == self.pid {
             self.reaped = true;
             return false;
@@ -200,10 +196,11 @@ impl a4::ChildOps for Child<'_> {
                 buf.len(),
             )
         };
-        if n <= 0 {
+        let Ok(n) = usize::try_from(n) else {
             return false;
-        }
-        if !a4::single_task(&buf[..n as usize], pid.as_bytes())
+        };
+        if n == 0
+            || !a4::single_task(&buf[..n], pid.as_bytes())
             || unsafe {
                 libc::syscall(
                     libc::SYS_getdents64,
@@ -215,12 +212,13 @@ impl a4::ChildOps for Child<'_> {
         {
             return false;
         }
+        let pid = u32::try_from(self.pid).expect("A4 child PID is positive");
         self.fs
             .read(self.leaf, "cgroup.procs", 4096)
             .ok()
             .and_then(|b| String::from_utf8(b).ok())
             .and_then(|s| hierarchy::parse::pids(&s))
-            == Some(vec![self.pid as u32])
+            == Some(vec![pid])
     }
     fn remaining(&mut self) -> Option<Duration> {
         self.remaining_ns().map(Duration::from_nanos)
@@ -275,6 +273,42 @@ enum Case {
     Omitted,
 }
 
+impl Case {
+    fn check_acceptance(self, fs: &LinuxFs, runs: &Dir, leaf: &Dir, child: &mut Child<'_>) {
+        match self {
+            Case::Positive => a4::acceptance(a4::finish(
+                fs,
+                runs,
+                leaf,
+                &Monotonic(Instant::now()),
+                child,
+            )),
+            Case::Omitted => {
+                let omitted = a4::OmitS7::new(fs).unwrap();
+                let (r, l) = omitted.held(runs, leaf);
+                let observation =
+                    a4::finish_observed(&omitted, &r, &l, &Monotonic(Instant::now()), child);
+                let panicked = a4::assertion_rejected(observation.accepted);
+                assert!(!child.reaped);
+                assert!(a4::rejection(
+                    &omitted,
+                    &r,
+                    &l,
+                    &observation,
+                    panicked,
+                    child
+                ));
+                assert!(!child.reaped);
+                fs.retained_a4(runs, leaf).unwrap();
+                assert!(rejection_marker());
+                // All attribution precedes the separately owned failure-only signal.
+                assert!(child.cleanup_failed_acceptance());
+                fs.cleanup_a4(runs, leaf).unwrap();
+            }
+        }
+    }
+}
+
 fn rejection_marker() -> bool {
     let bytes = b"ARX_A4_OMITTED_S7_REJECTED\n";
     let mut offset = 0;
@@ -287,7 +321,7 @@ fn rejection_marker() -> bool {
             )
         };
         if rc > 0 {
-            offset += rc as usize;
+            offset += usize::try_from(rc).expect("A4 write returned a positive byte count");
             if offset == bytes.len() {
                 return true;
             }
@@ -296,6 +330,43 @@ fn rejection_marker() -> bool {
         }
     }
     false
+}
+
+fn open_verified_null() -> OwnedFd {
+    let null = rustix::fs::open(
+        c"/dev/null",
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    assert!(null.as_raw_fd() > 2);
+    let st = crate::unix_ffi::fstat(null.as_fd()).unwrap();
+    assert_eq!(st.st_rdev, libc::makedev(1, 3));
+    assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFCHR);
+    assert_eq!(st.st_uid, 0);
+    null
+}
+
+fn assert_parent_fds_cloexec() {
+    // Parent-only bounded FD inventory. No child-side traversal or runtime audit.
+    // Temporarily inheritable endpoints are restored immediately after fork.
+    let entries: Vec<_> = fs::read_dir("/proc/self/fd").unwrap().take(513).collect();
+    assert!(entries.len() <= 512);
+    for entry in entries {
+        let fd: i32 = entry
+            .unwrap()
+            .file_name()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        if fd > 2 {
+            // A snapshot entry can already be closed, including the read_dir FD.
+            // SAFETY: F_GETFD accepts raw descriptor numbers and rejects closed ones.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(flags < 0 || flags & libc::FD_CLOEXEC != 0);
+        }
+    }
 }
 
 // Both literal entries use this one fixed spawn/seed/placement body.
@@ -326,52 +397,24 @@ fn fixture(case: Case) {
     let (runs, leaf) = fs.seed_a4(&location).unwrap();
     let (read, ready) = pipe().unwrap();
     let (release, write) = pipe().unwrap();
-    let null = rustix::fs::open(
-        c"/dev/null",
-        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .unwrap();
-    assert!(null.as_raw_fd() > 2);
-    let st = crate::unix_ffi::fstat(null.as_fd()).unwrap();
-    assert_eq!(st.st_rdev, libc::makedev(1, 3));
-    assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFCHR);
-    assert_eq!(st.st_uid, 0);
+    let null = open_verified_null();
     let start = now().unwrap();
     let deadline = start.checked_add(15_000_000_000).unwrap();
-    let args = [
+    let arguments = [
         CString::new("a4-helper").unwrap(),
         CString::new(ready.as_raw_fd().to_string()).unwrap(),
         CString::new(release.as_raw_fd().to_string()).unwrap(),
         CString::new(deadline.to_string()).unwrap(),
     ];
     let argv = [
-        args[0].as_ptr(),
-        args[1].as_ptr(),
-        args[2].as_ptr(),
-        args[3].as_ptr(),
+        arguments[0].as_ptr(),
+        arguments[1].as_ptr(),
+        arguments[2].as_ptr(),
+        arguments[3].as_ptr(),
         std::ptr::null(),
     ];
     let env = [std::ptr::null::<libc::c_char>()];
-    // Parent-only bounded FD inventory. No child-side traversal or runtime audit.
-    // Temporarily inheritable endpoints are restored immediately after fork.
-    let entries: Vec<_> = fs::read_dir("/proc/self/fd").unwrap().take(513).collect();
-    assert!(entries.len() <= 512);
-    for entry in entries {
-        let fd: i32 = entry
-            .unwrap()
-            .file_name()
-            .to_str()
-            .unwrap()
-            .parse()
-            .unwrap();
-        if fd > 2 {
-            // A snapshot entry can already be closed, including the read_dir FD.
-            // SAFETY: F_GETFD accepts raw descriptor numbers and rejects closed ones.
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-            assert!(flags < 0 || flags & libc::FD_CLOEXEC != 0);
-        }
-    }
+    assert_parent_fds_cloexec();
     for fd in [&ready, &release] {
         assert!(fd.as_raw_fd() > 2);
         assert!(crate::unix_ffi::set_fd_flags(fd.as_fd(), 0).is_ok());
@@ -416,47 +459,13 @@ fn fixture(case: Case) {
     drop((ready, release));
     let child = child.as_mut().expect("A4 fork failed");
     assert!(child.ready(&read));
-    fs.place_a4(&runs, &leaf, pid as u32).unwrap();
-    struct Monotonic(Instant);
-    impl Clock for Monotonic {
-        fn now(&self) -> Duration {
-            self.0.elapsed()
-        }
-        fn sleep(&self, d: Duration) {
-            std::thread::sleep(d);
-        }
-    }
-    match case {
-        Case::Positive => a4::acceptance(a4::finish(
-            &fs,
-            &runs,
-            &leaf,
-            &Monotonic(Instant::now()),
-            child,
-        )),
-        Case::Omitted => {
-            let omitted = a4::OmitS7::new(&fs).unwrap();
-            let (r, l) = omitted.held(&runs, &leaf);
-            let observation =
-                a4::finish_observed(&omitted, &r, &l, &Monotonic(Instant::now()), child);
-            let panicked = a4::assertion_rejected(observation.accepted);
-            assert!(!child.reaped);
-            assert!(a4::rejection(
-                &omitted,
-                &r,
-                &l,
-                &observation,
-                panicked,
-                child
-            ));
-            assert!(!child.reaped);
-            fs.retained_a4(&runs, &leaf).unwrap();
-            assert!(rejection_marker());
-            // All attribution precedes the separately owned failure-only signal.
-            assert!(child.cleanup_failed_acceptance());
-            fs.cleanup_a4(&runs, &leaf).unwrap();
-        }
-    }
+    fs.place_a4(
+        &runs,
+        &leaf,
+        u32::try_from(pid).expect("A4 child PID is positive"),
+    )
+    .unwrap();
+    case.check_acceptance(&fs, &runs, &leaf, child);
     a5::empty(&fs, &runs).unwrap();
     let socket = std::env::var_os("NOTIFY_SOCKET").unwrap();
     crate::service::unix::Notify::send_to(&socket, b"READY=1").unwrap();

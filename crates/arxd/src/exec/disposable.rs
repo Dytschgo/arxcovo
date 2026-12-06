@@ -7,7 +7,18 @@ use std::{
     fs,
     os::unix::fs::{DirBuilderExt, PermissionsExt, chown},
     process::Command,
+    time::Instant,
 };
+
+struct Monotonic(Instant);
+impl hierarchy::setup::Clock for Monotonic {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
 
 struct Fixture {
     name: String,
@@ -35,7 +46,7 @@ fn accessible_control_directory(path: &Path) -> std::io::Result<()> {
 
 #[test]
 fn positive_control_directories_are_traversable_without_provisioning() {
-    use std::{io::Read, os::unix::process::CommandExt, process::Stdio, time::Instant};
+    use std::{io::Read, os::unix::process::CommandExt, process::Stdio};
     const TEST: &str = "exec::disposable::restrictive_umask_control_fixture";
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
@@ -201,13 +212,40 @@ fn disposable_linux_cross_account() {
     assert_eq!(run.stdout.head, format!("{uid}\n").as_bytes());
     assert!(run.tree_cleanup_confirmed);
     assert_eq!(run.exit_code, Some(0));
+    check_cross_account_cgroup(&runner, &mut spec, config.cgroup_parent.as_deref().unwrap());
+    check_cross_account_paths(&runner, &mut spec, &base, &workspace, &private);
+    check_cross_account_cleanup(&runner, &mut spec);
+    check_cross_account_refusals(config, &spec);
+    drop(fixture);
+}
+
+fn check_cross_account_refusals(config: OwnerConfig, spec: &RunSpec) {
+    let mut changed = config.clone();
+    changed.uid += 1;
+    assert!(
+        Runner::new(changed)
+            .unwrap()
+            .run(spec, &Cancellation::default())
+            .is_err()
+    );
+    let mut absent = config;
+    absent.cgroup_parent = None;
+    assert!(
+        Runner::new(absent)
+            .unwrap()
+            .run(spec, &Cancellation::default())
+            .is_err()
+    );
+}
+
+fn check_cross_account_cgroup(runner: &Runner, spec: &mut RunSpec, parent: &Path) {
     // Actual membership and configured controls, plus enforced fork exhaustion.
     // This ignored runtime evidence is unrun until independently reviewed.
-    let parent = config.cgroup_parent.clone().unwrap();
+    let observed_parent = parent.to_path_buf();
     let controls = std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            for entry in fs::read_dir(&parent).unwrap() {
+            for entry in fs::read_dir(&observed_parent).unwrap() {
                 let path = entry.unwrap().path();
                 if path
                     .file_name()
@@ -249,7 +287,7 @@ fn disposable_linux_cross_account() {
     spec.executable = "/usr/bin/python3".into();
     spec.arguments = vec![
         "-c".into(),
-        r#"import os, errno, time
+        r"import os, errno, time
 print(open('/proc/self/cgroup').read(), flush=True)
 children=[]
 try:
@@ -266,35 +304,39 @@ else:
 assert 0 < len(children) < 32
 for pid in children:
     os.waitpid(pid, 0)
-"#
+"
         .into(),
     ];
-    let run = runner.run(&spec, &Cancellation::default()).unwrap();
+    let run = runner.run(spec, &Cancellation::default()).unwrap();
     controls.join().unwrap();
     assert_eq!(run.exit_code, Some(0));
     let membership = String::from_utf8(run.stdout.head).unwrap();
-    let expected = config
-        .cgroup_parent
-        .as_ref()
-        .unwrap()
-        .strip_prefix("/sys/fs/cgroup")
-        .unwrap();
+    let expected = parent.strip_prefix("/sys/fs/cgroup").unwrap();
     assert!(
         membership
             .trim()
             .starts_with(&format!("0::/{}/arx-", expected.display()))
     );
     assert!(run.tree_cleanup_confirmed);
+}
+
+fn check_cross_account_paths(
+    runner: &Runner,
+    spec: &mut RunSpec,
+    base: &Path,
+    workspace: &Path,
+    private: &Path,
+) {
     spec.executable = "/usr/bin/env".into();
     spec.arguments.clear();
-    let run = runner.run(&spec, &Cancellation::default()).unwrap();
+    let run = runner.run(spec, &Cancellation::default()).unwrap();
     assert_eq!(run.stdout.head, b"PATH=/usr/bin:/bin\n");
     assert!(run.stdout.tail.is_empty());
     spec.executable = "/bin/cat".into();
     spec.arguments = vec![private.join("denied").to_str().unwrap().into()];
     assert_ne!(
         runner
-            .run(&spec, &Cancellation::default())
+            .run(spec, &Cancellation::default())
             .unwrap()
             .exit_code,
         Some(0)
@@ -307,7 +349,7 @@ for pid in children:
     spec.arguments = vec!["-c".into(), format!("cd {}", outside.display())];
     assert_eq!(
         runner
-            .run(&spec, &Cancellation::default())
+            .run(spec, &Cancellation::default())
             .unwrap()
             .exit_code,
         Some(0)
@@ -318,29 +360,32 @@ for pid in children:
     spec.arguments.clear();
     assert_eq!(
         runner
-            .run(&spec, &Cancellation::default())
+            .run(spec, &Cancellation::default())
             .unwrap()
             .exit_code,
         Some(0)
     );
     std::os::unix::fs::symlink(&outside, workspace.join("link")).unwrap();
     spec.cwd = "link".into();
-    assert!(runner.run(&spec, &Cancellation::default()).is_err());
+    assert!(runner.run(spec, &Cancellation::default()).is_err());
     // This in-workspace target also catches removal of NO_SYMLINKS alone:
     // BENEATH would otherwise allow it.
     std::os::unix::fs::symlink("plain", workspace.join("inside-link")).unwrap();
     spec.cwd = "inside-link".into();
-    assert!(runner.run(&spec, &Cancellation::default()).is_err());
+    assert!(runner.run(spec, &Cancellation::default()).is_err());
+}
+
+fn check_cross_account_cleanup(runner: &Runner, spec: &mut RunSpec) {
     spec.cwd = PathBuf::new();
     spec.executable = "/bin/sh".into();
     spec.arguments = vec!["-c".into(), "i=0; while [ $i -lt 10000 ]; do printf 0123456789; printf abcdefghij >&2; i=$((i+1)); done".into()];
-    let run = runner.run(&spec, &Cancellation::default()).unwrap();
+    let run = runner.run(spec, &Cancellation::default()).unwrap();
     assert_eq!(run.exit_code, Some(0));
-    assert_eq!(run.stdout.dropped_bytes, 100000 - 1024);
-    assert_eq!(run.stderr.dropped_bytes, 100000 - 1024);
+    assert_eq!(run.stdout.dropped_bytes, 100_000 - 1024);
+    assert_eq!(run.stderr.dropped_bytes, 100_000 - 1024);
     spec.arguments = vec!["-c".into(), "setsid /bin/sleep 60 & wait".into()];
     spec.timeout = Duration::from_millis(150);
-    let run = runner.run(&spec, &Cancellation::default()).unwrap();
+    let run = runner.run(spec, &Cancellation::default()).unwrap();
     assert_eq!(run.outcome, Outcome::TimedOut);
     assert!(run.tree_cleanup_confirmed);
     spec.timeout = Duration::from_secs(5);
@@ -350,7 +395,7 @@ for pid in children:
         std::thread::sleep(Duration::from_millis(100));
         signal.cancel();
     });
-    let run = runner.run(&spec, &cancel).unwrap();
+    let run = runner.run(spec, &cancel).unwrap();
     thread.join().unwrap();
     assert_eq!(run.outcome, Outcome::Cancelled);
     assert!(run.tree_cleanup_confirmed);
@@ -359,34 +404,16 @@ for pid in children:
         std::thread::sleep(Duration::from_millis(100));
         signal.cancel();
     });
-    let run = runner.run(&spec, &Cancellation::default()).unwrap();
+    let run = runner.run(spec, &Cancellation::default()).unwrap();
     thread.join().unwrap();
     assert_eq!(run.outcome, Outcome::Shutdown);
     assert!(run.tree_cleanup_confirmed);
-    let mut changed = config.clone();
-    changed.uid += 1;
-    assert!(
-        Runner::new(changed)
-            .unwrap()
-            .run(&spec, &Cancellation::default())
-            .is_err()
-    );
-    let mut absent = config;
-    absent.cgroup_parent = None;
-    assert!(
-        Runner::new(absent)
-            .unwrap()
-            .run(&spec, &Cancellation::default())
-            .is_err()
-    );
-    drop(fixture);
 }
 
 #[test]
 #[ignore = "production setup + fixed packaged service; fresh disposable hosted Linux only"]
 fn disposable_linux_a1_a2() {
-    use hierarchy::{linux::LinuxFs, setup::Clock};
-    use std::time::Instant;
+    use hierarchy::linux::LinuxFs;
     for (key, value) in [
         ("CI", "true"),
         ("GITHUB_ACTIONS", "true"),
@@ -399,15 +426,6 @@ fn disposable_linux_a1_a2() {
     assert_eq!(crate::unix_ffi::effective_uid(), 0);
     // The selected ignored test is the only running test; umask changes no rights.
     assert_eq!(crate::unix_ffi::umask(0o077), 0o077);
-    struct Monotonic(Instant);
-    impl Clock for Monotonic {
-        fn now(&self) -> Duration {
-            self.0.elapsed()
-        }
-        fn sleep(&self, duration: Duration) {
-            std::thread::sleep(duration);
-        }
-    }
     let clock = Monotonic(Instant::now());
     assert!(!Path::new("identity-ack").exists());
     assert!(hierarchy::fake::prepare_a1a2(
@@ -421,10 +439,10 @@ fn disposable_linux_a1_a2() {
 }
 
 fn hold_identity_ack() {
-    use std::{io::Read, os::unix::fs::OpenOptionsExt, time::Instant};
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
     // Outer checks MainPID/executable/placement now, then releases us. The libtest
     // summary cannot exist until after this function returns.
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + Duration::from_mins(2);
     loop {
         match fs::OpenOptions::new()
             .read(true)
@@ -445,8 +463,7 @@ fn hold_identity_ack() {
                 assert_eq!(bytes, b"1");
                 break;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(_) => panic!("ack refused"),
+            Err(error) => assert!(error.kind() == std::io::ErrorKind::NotFound, "ack refused"),
         }
         assert!(Instant::now() < deadline, "identity hold timed out");
         std::thread::sleep(Duration::from_millis(10));
@@ -459,9 +476,8 @@ fn disposable_linux_a5() {
     use hierarchy::{
         fake::a5,
         linux::LinuxFs,
-        setup::{CgroupFs, Clock, PROC_MAGIC},
+        setup::{CgroupFs, PROC_MAGIC},
     };
-    use std::time::Instant;
     for (key, value) in [
         ("CI", "true"),
         ("GITHUB_ACTIONS", "true"),
@@ -473,15 +489,6 @@ fn disposable_linux_a5() {
     assert_eq!(crate::unix_ffi::real_uid(), 0);
     assert_eq!(crate::unix_ffi::effective_uid(), 0);
     assert_eq!(crate::unix_ffi::umask(0o077), 0o077);
-    struct Monotonic(Instant);
-    impl Clock for Monotonic {
-        fn now(&self) -> Duration {
-            self.0.elapsed()
-        }
-        fn sleep(&self, duration: Duration) {
-            std::thread::sleep(duration);
-        }
-    }
     assert!(!Path::new("identity-ack").exists());
     let fs = LinuxFs::system();
     let proc = fs.proc_cgroup().unwrap();
