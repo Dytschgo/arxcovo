@@ -235,20 +235,7 @@ fn linked_claim_keeps_its_exact_charge_when_the_held_storage_check_fails() {
     };
     assert_eq!(reserved.check_before_effect().unwrap(), Ok(()));
 
-    let original = reserved.slots;
-    reserved.slots.disk.key = reserved.slots.vars.key;
-    assert_eq!(
-        reserved.check_before_effect().unwrap(),
-        Err(Refusal::CleanupUnconfirmed)
-    );
-    reserved.slots = original;
-
-    reserved.disk.staging = 0;
-    assert_eq!(
-        reserved.check_before_effect().unwrap(),
-        Err(Refusal::CleanupUnconfirmed)
-    );
-    reserved.disk = DISK;
+    assert_claim_binding(&mut reserved);
 
     workspace.outer.set(DirectoryIdentity { mount: 3, ..OUTER });
     assert_eq!(
@@ -263,6 +250,7 @@ fn linked_claim_keeps_its_exact_charge_when_the_held_storage_check_fails() {
     );
     let before_replay = workspace.identity_reads.get();
     let operation = reserved.operation;
+    let slots = reserved.slots;
     assert!(matches!(reserve(1), Ok(StorageAdmission::Existing(prior)) if prior == operation));
     assert_eq!(workspace.identity_reads.get(), before_replay);
 
@@ -276,6 +264,32 @@ fn linked_claim_keeps_its_exact_charge_when_the_held_storage_check_fails() {
     workspace.during_identity.set(None);
     drop(controller);
     let controller = VmController::open(root.path(), policy, clock).unwrap();
+    assert_recovered_claim(&controller, operation, vm, slots);
+}
+
+fn assert_claim_binding(reserved: &mut ReservedClone<'_, TestClock>) {
+    let slots = reserved.slots;
+    reserved.slots.disk.key = reserved.slots.vars.key;
+    assert_eq!(
+        reserved.check_before_effect().unwrap(),
+        Err(Refusal::CleanupUnconfirmed)
+    );
+    reserved.slots = slots;
+
+    reserved.disk.staging = 0;
+    assert_eq!(
+        reserved.check_before_effect().unwrap(),
+        Err(Refusal::CleanupUnconfirmed)
+    );
+    reserved.disk = DISK;
+}
+
+fn assert_recovered_claim(
+    controller: &VmController<TestClock>,
+    operation: OperationRef,
+    vm: Id,
+    slots: PairSlots,
+) {
     let receipt = controller
         .operation_status(OWNER, operation.id)
         .unwrap()
@@ -309,7 +323,7 @@ fn linked_claim_keeps_its_exact_charge_when_the_held_storage_check_fails() {
                  WHERE g.id=?1 AND g.vm_id=?2 AND g.active=0
                    AND a.state='quarantined' AND a.file_id IS NULL
                AND ((a.role='disk' AND a.object_key=?3) OR (a.role='vars' AND a.object_key=?4))",
-            params![original.disk.generation, vm, original.disk.key, original.vars.key],
+            params![slots.disk.generation, vm, slots.disk.key, slots.vars.key],
         )?, 2);
             Ok(())
         })
