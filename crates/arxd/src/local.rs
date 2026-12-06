@@ -6,7 +6,7 @@ use std::{io::Read, path::Path, sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 #[cfg(any(target_os = "linux", test))]
-use crate::service::linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment;
+use crate::service::linux_test_installed::{InstalledLinuxSelection, IntakeBinding};
 
 #[cfg(windows)]
 #[path = "local_windows.rs"]
@@ -26,7 +26,11 @@ pub(crate) fn vm_supervisor_identity() -> Result<String> {
     #[cfg(windows)]
     return current_identity();
     #[cfg(unix)]
-    Ok(crate::unix_ffi::effective_uid().to_string())
+    {
+        let identity = crate::unix_ffi::effective_uid().to_string();
+        platform::validate_identity(&identity)?;
+        Ok(identity)
+    }
 }
 
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -179,8 +183,9 @@ pub(crate) struct LinuxPeer {
 pub struct Listener {
     inner: platform::Listener,
     pins: Vec<crate::service::native::Observed>,
+    endpoint_failure: Option<crate::service::Shutdown>,
     #[cfg(target_os = "linux")]
-    linux_test_vm: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
+    linux_test_vm: Option<Arc<InstalledLinuxSelection>>,
 }
 impl Acceptor for Listener {
     type Stream = <platform::Listener as Acceptor>::Stream;
@@ -223,6 +228,11 @@ impl Acceptor for TripAcceptor {
             stream = self.inner.accept() => stream,
         }
     }
+
+    #[cfg(target_os = "linux")]
+    fn linux_peer(&self, stream: &Self::Stream) -> Option<LinuxPeer> {
+        self.inner.linux_peer(stream)
+    }
 }
 impl Listener {
     /// # Errors
@@ -233,6 +243,7 @@ impl Listener {
         Ok(Self {
             inner: platform::Listener::bind(endpoint)?,
             pins: Vec::new(),
+            endpoint_failure: None,
             #[cfg(target_os = "linux")]
             linux_test_vm: None,
         })
@@ -258,6 +269,7 @@ impl Listener {
         Ok(Self {
             inner: platform::Listener::bind_service(&endpoint)?,
             pins,
+            endpoint_failure: None,
             #[cfg(target_os = "linux")]
             linux_test_vm: None,
         })
@@ -266,17 +278,13 @@ impl Listener {
     /// Bind the installed Linux endpoint to the enrolled owner when selected.
     /// An absent or disabled selection uses the configured inventory client.
     #[cfg(target_os = "linux")]
-    #[allow(dead_code, reason = "protected startup composition follows in LH-05")]
     pub(crate) fn bind_linux_test_service(
         layout: &crate::service::layout::Layout,
         client: String,
-        enrollment: Option<ValidatedLinuxTestVmEnrollment>,
+        selection: Arc<InstalledLinuxSelection>,
         #[cfg(test)] fixture_address: Option<&str>,
     ) -> Result<Self> {
-        let client = match &enrollment {
-            Some(enrollment) => enrollment.uid().to_string(),
-            None => client,
-        };
+        selection.bind_client(&client)?;
         #[cfg(not(test))]
         let mut listener = Self::bind_service(layout, client)?;
         // Linux fixtures use a private temporary socket under the test login.
@@ -289,8 +297,12 @@ impl Listener {
             })?,
             None => Self::bind_service(layout, client)?,
         };
-        listener.linux_test_vm = enrollment.map(Arc::new);
+        listener.linux_test_vm = Some(selection);
         Ok(listener)
+    }
+
+    pub(crate) fn observe_failure(&mut self, failure: crate::service::Shutdown) {
+        self.endpoint_failure = Some(failure);
     }
 
     pub(crate) async fn run_service(
@@ -302,6 +314,7 @@ impl Listener {
         #[cfg(test)] installed_test_vm: Option<Arc<crate::mcp::vm::Supervisor>>,
     ) -> Result<()> {
         let _pins = std::mem::take(&mut self.pins);
+        let endpoint_failure = self.endpoint_failure.take();
         #[cfg(target_os = "linux")]
         let linux_test_vm = self.linux_test_vm.take();
         #[cfg(test)]
@@ -319,6 +332,7 @@ impl Listener {
                 #[cfg(test)]
                 installed_test_vm,
                 request_frames,
+                endpoint_failure,
                 ..ConnectionProfile::default()
             },
         )
@@ -514,14 +528,9 @@ pub(crate) async fn run_vm_listener(
         None,
         stop,
         ConnectionProfile {
-            #[cfg(any(target_os = "linux", test))]
-            linux_test_vm: None,
-            #[cfg(target_os = "linux")]
-            build: None,
             vm: Some(supervisor),
             request_frames: FramePolicy::StrictTools,
-            #[cfg(test)]
-            installed_test_vm: None,
+            ..ConnectionProfile::default()
         },
     )
     .await
@@ -542,13 +551,14 @@ async fn run_listener(
 #[derive(Clone, Default)]
 struct ConnectionProfile {
     #[cfg(any(target_os = "linux", test))]
-    linux_test_vm: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
+    linux_test_vm: Option<Arc<InstalledLinuxSelection>>,
     #[cfg(target_os = "linux")]
     build: Option<Arc<crate::service::cluster_build::BuildService>>,
     vm: Option<Arc<crate::mcp::vm::Supervisor>>,
     #[cfg(test)]
     installed_test_vm: Option<crate::mcp::vm::tests::InstalledRoute>,
     request_frames: FramePolicy,
+    endpoint_failure: Option<crate::service::Shutdown>,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -556,19 +566,52 @@ fn select_request_frames(
     profile: &ConnectionProfile,
     peer: Option<LinuxPeer>,
     authenticated_principal: &str,
-) -> Result<FramePolicy> {
-    let Some(enrollment) = &profile.linux_test_vm else {
-        return Ok(profile.request_frames);
+) -> Result<(FramePolicy, Option<IntakeBinding>)> {
+    let binding = profile
+        .linux_test_vm
+        .as_ref()
+        .map(|slot| {
+            slot.read().authenticate(
+                peer.map(|peer| (peer.uid, peer.gid)),
+                authenticated_principal,
+            )
+        })
+        .transpose()?;
+    let policy = if binding.as_ref().is_some_and(IntakeBinding::is_strict) {
+        FramePolicy::StrictTools
+    } else {
+        profile.request_frames
     };
-    anyhow::ensure!(
-        peer.is_some_and(|peer| enrollment.matches_peer(
-            peer.uid,
-            peer.gid,
-            authenticated_principal
-        )),
-        "linux-test-peer-rejected"
-    );
-    Ok(FramePolicy::StrictTools)
+    Ok((policy, binding))
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn acknowledge_selection(
+    mut stream: impl AsyncWrite + Unpin,
+    slot: &InstalledLinuxSelection,
+    binding: &IntakeBinding,
+) -> Result<()> {
+    let mut ack = &b"OK\n"[..];
+    std::future::poll_fn(|cx| {
+        use std::{pin::Pin, task::Poll};
+        // Keep the fence only during each nonblocking poll. A partial write
+        // must still match on the poll that sends the final ACK byte.
+        let selected = slot.read();
+        if !selected.matches(binding) {
+            return Poll::Ready(Err(anyhow::anyhow!("linux-test-binding-replaced")));
+        }
+        while !ack.is_empty() {
+            let size = std::task::ready!(Pin::new(&mut stream).poll_write(cx, ack))?;
+            if size == 0 {
+                return Poll::Ready(Err(
+                    std::io::Error::from(std::io::ErrorKind::WriteZero).into()
+                ));
+            }
+            ack = &ack[size..];
+        }
+        Poll::Ready(Ok(()))
+    })
+    .await
 }
 
 async fn run_listener_until(
@@ -627,6 +670,13 @@ async fn run_listener_with(
                 let stream = match stream {
                     Ok(stream) => stream,
                     Err(error) => {
+                        if let Some(failed) = &profile.endpoint_failure {
+                            failed.cancel();
+                        }
+                        #[cfg(any(target_os = "linux", test))]
+                        if let Some(selection) = &profile.linux_test_vm {
+                            selection.close();
+                        }
                         if let Some(vm) = &profile.vm {
                             // Lock-free, so a stuck gate cannot hold the
                             // failure back from the supervisor.
@@ -709,6 +759,42 @@ async fn authenticate_local_peer(
     .await?
 }
 
+struct ConnectionIntake {
+    frames: FramePolicy,
+    #[cfg(any(target_os = "linux", test))]
+    binding: Option<IntakeBinding>,
+}
+
+async fn authenticate_connection(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    config: &crate::config::Config,
+    profile: &ConnectionProfile,
+    #[cfg(any(target_os = "linux", test))] peer: Option<LinuxPeer>,
+) -> Result<(crate::config::AuthenticatedAgent, ConnectionIntake)> {
+    let agent = authenticate_local_peer(stream, config).await?;
+    #[cfg(any(target_os = "linux", test))]
+    let (frames, binding) = select_request_frames(profile, peer, agent.principal())?;
+    #[cfg(not(any(target_os = "linux", test)))]
+    let frames = profile.request_frames;
+    tokio::time::timeout(AUTH_TIMEOUT, async {
+        #[cfg(any(target_os = "linux", test))]
+        if let (Some(slot), Some(binding)) = (&profile.linux_test_vm, &binding) {
+            return acknowledge_selection(stream, slot, binding).await;
+        }
+        stream.write_all(b"OK\n").await?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    Ok((
+        agent,
+        ConnectionIntake {
+            frames,
+            #[cfg(any(target_os = "linux", test))]
+            binding,
+        },
+    ))
+}
+
 async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
     config: Arc<crate::config::Config>,
@@ -716,12 +802,24 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     profile: ConnectionProfile,
     #[cfg(any(target_os = "linux", test))] peer: Option<LinuxPeer>,
 ) -> Result<()> {
-    let agent = authenticate_local_peer(&mut stream, &config).await?;
-    #[cfg(any(target_os = "linux", test))]
-    let request_frames = select_request_frames(&profile, peer, agent.principal())?;
-    #[cfg(not(any(target_os = "linux", test)))]
-    let request_frames = profile.request_frames;
-    tokio::time::timeout(AUTH_TIMEOUT, stream.write_all(b"OK\n")).await??;
+    let (agent, intake) = authenticate_connection(
+        &mut stream,
+        &config,
+        &profile,
+        #[cfg(any(target_os = "linux", test))]
+        peer,
+    )
+    .await?;
+    let invalidated = async {
+        #[cfg(any(target_os = "linux", test))]
+        if let (Some(slot), Some(binding)) = (&profile.linux_test_vm, &intake.binding)
+            && binding.is_strict()
+        {
+            slot.invalidated(binding).await;
+            return;
+        }
+        std::future::pending::<()>().await;
+    };
     let principal = agent.principal().to_owned();
     let (read, write) = tokio::io::split(stream);
     let vm = profile
@@ -745,7 +843,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .map(|_| CloseDelegated(crate::service::Shutdown::default()));
     // Only the strict intake's decoder admits growth from a classified
     // rewrite. The same policy selects the pump, which enforces the wire cap.
-    let sdk_limit = if request_frames == FramePolicy::StrictTools {
+    let sdk_limit = if intake.frames == FramePolicy::StrictTools {
         FRAME_LIMIT + REWRITE_GROWTH
     } else {
         FRAME_LIMIT
@@ -790,16 +888,17 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         serve_inventory(handler, transport).await
     };
     tokio::select! {
-        result = protocol => result?,
+        biased;
+        () = invalidated => Ok(()),
+        result = protocol => result,
         result = forward_checked(
             read,
             pump_write,
             FRAME_LIMIT,
-            request_frames,
-        ) => result?,
-        result = forward_bounded(pump_read, write, RESPONSE_LIMIT) => result?,
+            intake.frames,
+        ) => result,
+        result = forward_bounded(pump_read, write, RESPONSE_LIMIT) => result,
     }
-    Ok(())
 }
 
 async fn serve_inventory(

@@ -11,6 +11,12 @@ pub(super) mod os;
 #[path = "native_windows.rs"]
 mod os;
 
+#[cfg(target_os = "linux")]
+#[path = "native/linux_test_selection.rs"]
+mod linux_test_selection;
+#[cfg(target_os = "linux")]
+pub(super) use linux_test_selection::read_installed_config;
+
 #[cfg(target_os = "macos")]
 #[path = "native_macos.rs"]
 mod macos;
@@ -335,7 +341,7 @@ pub fn read_config(layout: &Layout) -> Result<ServiceConfig, Error> {
             parents.push(checked(path, true, Policy::PrivateDirectory, false)?);
         }
         let mut opened = checked(layout.config(), false, Policy::PrivateFile, true)?;
-        let bytes = bounded_read(&mut opened.file)?;
+        let bytes = bounded_read(&mut opened.file, Error::Config)?;
         // Reobserve the handle after reading, never reopen the symbolic path.
         check_protection(
             os::PLATFORM,
@@ -501,11 +507,11 @@ pub(crate) fn require_service_identity() -> Result<(), Error> {
         Err(Error::Permissions)
     }
 }
-fn bounded_read(file: &mut impl Read) -> Result<Vec<u8>, Error> {
+fn bounded_read(file: &mut impl Read, io_error: Error) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
     file.take((MAX_CONFIG_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
-        .map_err(|_| Error::Config)?;
+        .map_err(|_| io_error)?;
     if bytes.len() > MAX_CONFIG_BYTES {
         return Err(Error::Config);
     }
@@ -714,13 +720,13 @@ mod tests {
     #[test]
     fn reads_are_bounded_even_if_metadata_lies() {
         assert_eq!(
-            bounded_read(&mut &vec![0; MAX_CONFIG_BYTES][..])
+            bounded_read(&mut &vec![0; MAX_CONFIG_BYTES][..], Error::Config)
                 .unwrap()
                 .len(),
             MAX_CONFIG_BYTES
         );
         assert_eq!(
-            bounded_read(&mut &vec![0; MAX_CONFIG_BYTES + 1][..]),
+            bounded_read(&mut &vec![0; MAX_CONFIG_BYTES + 1][..], Error::Config),
             Err(Error::Config)
         );
     }

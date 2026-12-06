@@ -7,6 +7,11 @@ use super::{
     owner_worker::{Drain, OWNER_WORKER_DRAIN, OwnerExecution, Settings, Supervisor},
     preflight::ExecutionUnavailable,
 };
+#[cfg(target_os = "linux")]
+use super::{
+    linux_test_installed::InstalledLinuxSelection,
+    linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
+};
 use crate::{
     local::{FramePolicy, Listener},
     store::{Activity, Lifecycle},
@@ -47,9 +52,32 @@ pub(crate) trait Hooks: Send + Sync + 'static {
         None
     }
     fn load(&self) -> Result<(Layout, ServiceConfig), ExitCode>;
+    #[cfg(target_os = "linux")]
+    fn load_linux_test(
+        &self,
+    ) -> Result<
+        (
+            Layout,
+            ServiceConfig,
+            Option<ValidatedLinuxTestVmEnrollment>,
+        ),
+        ExitCode,
+    > {
+        let (layout, config) = self.load()?;
+        Ok((layout, config, None))
+    }
     fn layout(&self, layout: &Layout) -> Result<Vec<native::Observed>, ExitCode>;
     fn store(&self, layout: &Layout) -> Result<Activity, ExitCode>;
     fn bind(&self, layout: &Layout, client: String) -> Result<Listener, ExitCode>;
+    #[cfg(target_os = "linux")]
+    fn bind_linux_test(
+        &self,
+        layout: &Layout,
+        client: String,
+        _: Arc<InstalledLinuxSelection>,
+    ) -> Result<Listener, ExitCode> {
+        self.bind(layout, client)
+    }
     fn preflight(&self, layout: &Layout, config: &ServiceConfig) -> ExecutionUnavailable;
     fn executor(&self, _: &Layout, _: &ServiceConfig) -> Arc<super::executor::Execution> {
         super::executor::Execution::unavailable()
@@ -95,6 +123,22 @@ impl Hooks for Native {
         let config = native::read_config(&layout).map_err(category)?;
         Ok((layout, config))
     }
+    #[cfg(target_os = "linux")]
+    fn load_linux_test(
+        &self,
+    ) -> Result<
+        (
+            Layout,
+            ServiceConfig,
+            Option<ValidatedLinuxTestVmEnrollment>,
+        ),
+        ExitCode,
+    > {
+        native::require_service_identity().map_err(category)?;
+        let layout = Layout::system().map_err(category)?;
+        let (config, enrollment) = native::read_installed_config(&layout).map_err(category)?;
+        Ok((layout, config, enrollment))
+    }
     fn layout(&self, layout: &Layout) -> Result<Vec<native::Observed>, ExitCode> {
         if std::env::current_exe().map_err(|_| ExitCode::Layout)? != layout.binary() {
             return Err(ExitCode::Layout);
@@ -115,6 +159,22 @@ impl Hooks for Native {
     }
     fn bind(&self, layout: &Layout, client: String) -> Result<Listener, ExitCode> {
         Listener::bind_service(layout, client).map_err(|_| ExitCode::Endpoint)
+    }
+    #[cfg(target_os = "linux")]
+    fn bind_linux_test(
+        &self,
+        layout: &Layout,
+        client: String,
+        selection: Arc<InstalledLinuxSelection>,
+    ) -> Result<Listener, ExitCode> {
+        Listener::bind_linux_test_service(
+            layout,
+            client,
+            selection,
+            #[cfg(test)]
+            None,
+        )
+        .map_err(|_| ExitCode::Endpoint)
     }
     fn dashboard(&self, layout: &Layout) -> Result<DashboardPaths, ExitCode> {
         let observed = native::observe_dashboard(layout).map_err(category)?;
@@ -226,6 +286,8 @@ pub(crate) struct ServiceApplication<H = Native> {
     owner_drain_unconfirmed: bool,
     #[cfg(target_os = "linux")]
     cluster: Option<super::cluster_runtime::Child>,
+    #[cfg(target_os = "linux")]
+    linux_test_selection: Arc<InstalledLinuxSelection>,
     #[cfg(test)]
     discovery: Option<tokio::task::JoinHandle<Result<(), ExitCode>>>,
     #[cfg(test)]
@@ -233,6 +295,7 @@ pub(crate) struct ServiceApplication<H = Native> {
     #[cfg(test)]
     installed_test_vm: Option<Arc<crate::mcp::vm::Supervisor>>,
     stop: Shutdown,
+    endpoint_failure: Shutdown,
 }
 impl ServiceApplication<Native> {
     #[cfg(unix)]
@@ -276,6 +339,8 @@ impl<H: Hooks> ServiceApplication<H> {
             owner_drain_unconfirmed: false,
             #[cfg(target_os = "linux")]
             cluster: None,
+            #[cfg(target_os = "linux")]
+            linux_test_selection: Arc::default(),
             #[cfg(test)]
             discovery: None,
             #[cfg(test)]
@@ -283,6 +348,7 @@ impl<H: Hooks> ServiceApplication<H> {
             #[cfg(test)]
             installed_test_vm: None,
             stop: Shutdown::default(),
+            endpoint_failure: Shutdown::default(),
         }
     }
     async fn audit(&self, event: Lifecycle, outcome: &'static str) -> Result<(), ExitCode> {
@@ -342,6 +408,16 @@ impl<H: Hooks> ServiceApplication<H> {
 impl<H: Hooks> Application for ServiceApplication<H> {
     async fn load_config(&mut self) -> Result<(), ExitCode> {
         let hooks = self.hooks.clone();
+        #[cfg(target_os = "linux")]
+        let (layout, config) = {
+            let (layout, config, enrollment) =
+                self.blocking.run(move || hooks.load_linux_test()).await?;
+            self.linux_test_selection
+                .replace(enrollment.map(Arc::new))
+                .map_err(|_| ExitCode::Config)?;
+            (layout, config)
+        };
+        #[cfg(not(target_os = "linux"))]
         let (layout, config) = self.blocking.run(move || hooks.load()).await?;
         self.layout = Some(layout);
         self.config = Some(config);
@@ -405,9 +481,17 @@ impl<H: Hooks> Application for ServiceApplication<H> {
             .ok_or(ExitCode::Config)?
             .client_identity()
             .to_owned();
+        #[cfg(target_os = "linux")]
+        let selection = self.linux_test_selection.clone();
         self.listener = Some(
             self.blocking
-                .run(move || hooks.bind(&layout, client))
+                .run(move || {
+                    #[cfg(target_os = "linux")]
+                    let bound = hooks.bind_linux_test(&layout, client, selection);
+                    #[cfg(not(target_os = "linux"))]
+                    let bound = hooks.bind(&layout, client);
+                    bound
+                })
                 .await?,
         );
         #[cfg(test)]
@@ -548,6 +632,9 @@ impl<H: Hooks> Application for ServiceApplication<H> {
             }));
         }
     }
+    fn endpoint_failure(&self) -> Option<Shutdown> {
+        Some(self.endpoint_failure.clone())
+    }
     async fn serve(&mut self) -> Result<(), ExitCode> {
         let config = self.config.as_ref().ok_or(ExitCode::Config)?;
         let transport = Arc::new(crate::config::Config {
@@ -566,7 +653,8 @@ impl<H: Hooks> Application for ServiceApplication<H> {
                 })
                 .collect(),
         });
-        let listener = self.listener.take().ok_or(ExitCode::Endpoint)?;
+        let mut listener = self.listener.take().ok_or(ExitCode::Endpoint)?;
+        listener.observe_failure(self.endpoint_failure.clone());
         let activity = self.activity.clone().ok_or(ExitCode::Store)?;
         let stop = self.stop.clone();
         // Worker readiness is not SCM readiness: the owner may be logged off.
@@ -586,8 +674,7 @@ impl<H: Hooks> Application for ServiceApplication<H> {
                     .map_err(|_| ExitCode::Endpoint)
             }));
         }
-        // LH-05: exercise strict intake through the installed listener in
-        // fixtures. A production selection needs reviewed TEST enrollment.
+        // Fixtures can select strict intake without a native enrollment.
         #[cfg(test)]
         let request_frames = self.hooks.local_frame_policy();
         #[cfg(not(test))]
@@ -607,6 +694,7 @@ impl<H: Hooks> Application for ServiceApplication<H> {
                 .await
                 .map_err(|_| ExitCode::Endpoint)
         }));
+        let failure = self.endpoint_failure.clone();
         let task = self.serving.as_mut().unwrap();
         let dashboard = self.dashboard_serving.as_mut();
         // `None` means the dashboard listener ended while serving.
@@ -617,6 +705,13 @@ impl<H: Hooks> Application for ServiceApplication<H> {
             tokio::select! {
                 returned = task => Some(returned),
                 _ = dashboard => None,
+            }
+        };
+        let served = async {
+            tokio::select! {
+                biased;
+                () = failure.cancelled() => Err(ExitCode::Endpoint),
+                returned = served => Ok(returned),
             }
         };
         #[cfg(target_os = "linux")]
@@ -630,7 +725,7 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         };
         #[cfg(not(target_os = "linux"))]
         let served = served.await;
-        let Some(returned) = served else {
+        let Some(returned) = served? else {
             // Its handle has completed; drain must not poll it again.
             self.dashboard_serving.take();
             return Err(ExitCode::Endpoint);
@@ -639,6 +734,8 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         returned.map_err(|_| ExitCode::Endpoint)?
     }
     fn stop_accepting(&mut self) -> Result<(), ExitCode> {
+        #[cfg(target_os = "linux")]
+        self.linux_test_selection.close();
         if let Some(e) = self.activity.as_ref().and_then(|a| a.dedicated.as_ref()) {
             e.shutdown();
         }

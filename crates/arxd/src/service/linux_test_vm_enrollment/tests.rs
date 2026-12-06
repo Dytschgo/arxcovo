@@ -85,7 +85,6 @@ pub(crate) fn selection(active: bool) -> Option<ValidatedLinuxTestVmEnrollment> 
     validate(&wire, &owner_config(), Platform::Linux).unwrap()
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn active_for_peer(uid: u32, gid: u32) -> ValidatedLinuxTestVmEnrollment {
     let mut profile = owner_config();
     profile["client"]["identity"] = uid.to_string().into();

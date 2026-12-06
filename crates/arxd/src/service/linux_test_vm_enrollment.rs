@@ -63,7 +63,6 @@ pub(crate) struct ValidatedLinuxTestVmEnrollment {
 }
 
 impl ValidatedLinuxTestVmEnrollment {
-    #[cfg(target_os = "linux")]
     pub(crate) fn uid(&self) -> u32 {
         self.uid
     }

@@ -28,6 +28,8 @@ struct FakeApp {
     serve: ServeBehavior,
     drain_duration: Option<Duration>,
     audit_duration: Option<Duration>,
+    endpoint_failure: Option<Shutdown>,
+    drain_deadline: Option<Instant>,
 }
 impl FakeApp {
     fn event(&self, name: &'static str) -> Result<(), ExitCode> {
@@ -72,6 +74,9 @@ impl Application for FakeApp {
     fn start_discovery(&mut self) {
         self.event("discovery").unwrap();
     }
+    fn endpoint_failure(&self) -> Option<Shutdown> {
+        self.endpoint_failure.clone()
+    }
     async fn serve(&mut self) -> Result<(), ExitCode> {
         self.event("serve")?;
         if self.serve.unexpected_serve_end {
@@ -103,6 +108,10 @@ impl Application for FakeApp {
             std::future::pending::<()>().await;
         }
         Ok(())
+    }
+    async fn drain_within(&mut self, by: Instant) -> Result<(), ExitCode> {
+        self.drain_deadline = Some(by);
+        self.drain().await
     }
     async fn service_stop(&mut self) -> Result<(), ExitCode> {
         self.event("stop-audit")?;
@@ -237,6 +246,50 @@ async fn stuck_drain_is_bounded_and_never_claims_stop_audit() {
             >= 10
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn fatal_listener_wakes_pending_serve_and_keeps_the_first_signal_deadline() {
+    use std::task::Poll;
+
+    for stop_first in [false, true] {
+        let fatal = Shutdown::default();
+        let mut app = FakeApp {
+            endpoint_failure: Some(fatal.clone()),
+            stuck: true,
+            serve: ServeBehavior {
+                wait_signal: true,
+                ..ServeBehavior::default()
+            },
+            ..FakeApp::default()
+        };
+        let stop = app.request.clone();
+        let mut host = Box::pin(execute(&mut app));
+        std::future::poll_fn(|cx| {
+            assert!(host.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+
+        let first = Instant::now();
+        if stop_first {
+            stop.cancel();
+        } else {
+            fatal.cancel();
+        }
+        tokio::time::advance(Duration::from_secs(3)).await;
+        fatal.cancel();
+        stop.cancel();
+        let (code, reports) = host.await;
+        assert_eq!(code, ExitCode::Endpoint);
+        assert_eq!(
+            reports.0.last(),
+            Some(&(State::Stopped, ExitCode::Endpoint))
+        );
+        assert_eq!(first.elapsed(), Duration::from_secs(10));
+        assert_eq!(app.drain_deadline, Some(first + Duration::from_secs(10)));
+        assert!(!app.events.lock().unwrap().contains(&"stop-audit"));
+    }
+}
 #[tokio::test(start_paused = true)]
 async fn late_successful_drain_leaves_a_separate_stop_audit_budget() {
     let mut app = FakeApp {
@@ -330,10 +383,6 @@ async fn startup_heartbeats_and_late_cancellation_subscribers() {
 #[tokio::test]
 #[ignore = "subprocess-only signal fixture; parent runs this without privileges"]
 async fn unix_signal_fixture() {
-    assert_eq!(
-        std::env::var("ARX_SERVICE_SIGNAL_FIXTURE").as_deref(),
-        Ok("1")
-    );
     struct Ready(Reports);
     impl Reporter for Ready {
         fn report(&mut self, state: State, code: ExitCode) -> Result<(), ExitCode> {
@@ -345,6 +394,10 @@ async fn unix_signal_fixture() {
             self.0.report(state, code)
         }
     }
+    assert_eq!(
+        std::env::var("ARX_SERVICE_SIGNAL_FIXTURE").as_deref(),
+        Ok("1")
+    );
     let mut app = FakeApp {
         serve: ServeBehavior {
             wait_signal: true,
@@ -406,7 +459,7 @@ async fn native_term_and_int_drain_while_hup_and_pipe_are_ignored() {
         })
         .await
         .unwrap();
-        let pid = child.id().unwrap() as i32;
+        let pid = i32::try_from(child.id().unwrap()).unwrap();
         for ignored in [1, 13] {
             assert_eq!(unsafe { kill(pid, ignored) }, 0);
         }
