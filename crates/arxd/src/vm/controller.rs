@@ -834,11 +834,22 @@ impl<C: Clock> VmController<C> {
 
     pub(crate) fn admit_linked_clone(
         &self,
-        mut request: Request<'_>,
+        request: Request<'_>,
         host: HostObservation,
         resources: Resources,
         golden: PairSlots,
         proof: [ArtifactEvidence; 2],
+    ) -> Result<Result<CloneAdmission, Refusal>> {
+        self.admit_linked_clone_observing(request, resources, golden, proof, |_, _| host)
+    }
+
+    pub(super) fn admit_linked_clone_observing(
+        &self,
+        mut request: Request<'_>,
+        resources: Resources,
+        golden: PairSlots,
+        proof: [ArtifactEvidence; 2],
+        observe: impl FnOnce(VmPolicy, &C) -> HostObservation,
     ) -> Result<Result<CloneAdmission, Refusal>> {
         let Operation::Clone {
             template,
@@ -899,7 +910,7 @@ impl<C: Clock> VmController<C> {
                 {
                     return Ok(Err(Refusal::NotFound));
                 }
-                let capacity = match self.policy.host(host, resources) {
+                let capacity = match self.policy.host(observe(self.policy, &self.clock), resources) {
                     Ok(capacity) => capacity,
                     Err(reason) => return Ok(Err(reason)),
                 };
@@ -932,6 +943,65 @@ impl<C: Clock> VmController<C> {
                     ..pending
                 }, operation)))
         }))
+    }
+
+    /// Check the first allocation edge against the committed clone charge.
+    /// This read-only check supplies no writer or cleanup authority.
+    #[allow(dead_code, reason = "the Linux TEST writer is not wired yet")]
+    pub(super) fn check_linked_clone_capacity(
+        &self,
+        worker: &PendingOperation,
+        operation: Id,
+        slots: PairSlots,
+        disk: DiskClaim,
+        observe: impl FnOnce(VmPolicy, &C) -> Option<Capacity>,
+    ) -> Result<Result<(), Refusal>> {
+        self.check_worker(worker)?;
+        if slots.disk.role != "disk"
+            || slots.vars.role != "vars"
+            || slots.disk.generation != slots.vars.generation
+        {
+            return Ok(Err(Refusal::CleanupUnconfirmed));
+        }
+        let gate = self
+            .gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("VM gate unavailable"))?;
+        if gate.rejects_fresh() {
+            return Ok(Err(Refusal::Shutdown));
+        }
+        self.store.transact(|db| {
+            let expires: Option<i64> = db.query_row(
+                "SELECT v.expires_ms FROM vm_operations o
+                 JOIN vm_instances v ON v.id=o.vm AND v.principal=o.principal AND v.template=o.subject_id
+                 JOIN vm_disk_claims c ON c.vm=v.id AND c.activity_id=o.activity_id
+                 JOIN vm_generations g ON g.vm_id=v.id AND g.id=?3
+                 JOIN vm_artifacts d ON d.generation_id=g.id AND d.role='disk' AND d.object_key=?4
+                 JOIN vm_artifacts r ON r.generation_id=g.id AND r.role='vars' AND r.object_key=?5
+                 WHERE o.operation_id=?1 AND o.activity_id=?2 AND o.action=1
+                   AND o.binding_kind='template' AND o.status=0 AND v.state=0 AND g.active=0
+                   AND d.state='planned' AND r.state='planned'
+                   AND c.snapshot IS NULL AND c.persistent=?6 AND c.staging=?7",
+                params![
+                    operation, worker.activity_id, slots.disk.generation, slots.disk.key,
+                    slots.vars.key, disk.persistent(), disk.staging,
+                ],
+                |row| row.get(0),
+            ).optional()?;
+            let Some(expires) = expires else {
+                return Ok(Err(Refusal::CleanupUnconfirmed));
+            };
+            let Some(capacity) = observe(self.policy, &self.clock) else {
+                return Ok(Err(Refusal::DiskCeilingUnverified));
+            };
+            let now = self.clock.now();
+            if now.monotonic >= worker.deadline || utc(now)? >= expires {
+                return Ok(Err(Refusal::Expired));
+            }
+            // The existing charge already contributes both persistent and
+            // staging bytes to disk_bytes.
+            self.validate_disk(db, capacity, DiskClaim::default())
+        })
     }
 
     fn worker(&self, clock: ClockReading, seconds: u64) -> Result<PendingOperation> {

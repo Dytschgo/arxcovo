@@ -1,6 +1,6 @@
 use super::{
-    Capacity, Counters, Directory, DirectoryIdentity, FilesystemScope, HeldDirectories,
-    NativeRefusal, Sample, UNKNOWN, VmPolicy,
+    Counters, Directory, DirectoryIdentity, FilesystemObservation, FilesystemScope,
+    HeldDirectories, NativeRefusal, UNKNOWN,
 };
 use std::{
     mem::MaybeUninit,
@@ -53,10 +53,7 @@ impl<'fd> HeldFilesystem<'fd> {
     }
 
     pub(crate) fn observe(&self) -> Result<FilesystemObservation<'_>, NativeRefusal> {
-        Ok(FilesystemObservation {
-            held: self,
-            sample: Sample::read(self, self.scope, Instant::now())?,
-        })
+        FilesystemObservation::read(self, self.scope, Instant::now())
     }
 
     fn fd(&self, directory: Directory) -> BorrowedFd<'fd> {
@@ -64,18 +61,6 @@ impl<'fd> HeldFilesystem<'fd> {
             Directory::Workspace => self.workspace,
             Directory::Outer => self.outer,
         }
-    }
-}
-
-/// The sample borrows its exact descriptor pair and enrollment for its lifetime.
-pub(crate) struct FilesystemObservation<'held> {
-    held: &'held HeldFilesystem<'held>,
-    sample: Sample,
-}
-
-impl FilesystemObservation<'_> {
-    pub(crate) fn capacity(&self, policy: VmPolicy) -> Result<Capacity, NativeRefusal> {
-        self.sample.capacity(self.held, policy, Instant::now)
     }
 }
 

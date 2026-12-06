@@ -9,6 +9,8 @@ use super::{
 };
 use std::{num::NonZeroU64, time::Instant};
 
+mod clone;
+
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -37,7 +39,7 @@ struct FilesystemScope {
 }
 
 impl FilesystemScope {
-    fn verify(self, held: &impl HeldDirectories) -> Result<(), NativeRefusal> {
+    fn verify(self, held: &dyn HeldDirectories) -> Result<(), NativeRefusal> {
         if self.workspace.mount == self.outer.mount
             || self.workspace.device == self.outer.device
             || held.identity(Directory::Workspace)? != self.workspace
@@ -111,7 +113,7 @@ struct Sample {
 
 impl Sample {
     fn read(
-        held: &impl HeldDirectories,
+        held: &dyn HeldDirectories,
         scope: FilesystemScope,
         captured: Instant,
     ) -> Result<Self, NativeRefusal> {
@@ -126,7 +128,7 @@ impl Sample {
 
     fn capacity(
         &self,
-        held: &impl HeldDirectories,
+        held: &dyn HeldDirectories,
         policy: VmPolicy,
         now: impl FnOnce() -> Instant,
     ) -> Result<Capacity, NativeRefusal> {
@@ -148,6 +150,37 @@ impl Sample {
             policy.disk_cap,
             policy.free_floor,
         )
+    }
+}
+
+/// Capacity evidence borrows the directory pair it was sampled from.
+pub(crate) struct FilesystemObservation<'held> {
+    held: &'held dyn HeldDirectories,
+    sample: Sample,
+}
+
+impl<'held> FilesystemObservation<'held> {
+    fn read(
+        held: &'held dyn HeldDirectories,
+        scope: FilesystemScope,
+        captured: Instant,
+    ) -> Result<Self, NativeRefusal> {
+        Ok(Self {
+            held,
+            sample: Sample::read(held, scope, captured)?,
+        })
+    }
+
+    pub(crate) fn capacity(&self, policy: VmPolicy) -> Result<Capacity, NativeRefusal> {
+        self.capacity_at(policy, Instant::now)
+    }
+
+    fn capacity_at(
+        &self,
+        policy: VmPolicy,
+        now: impl FnOnce() -> Instant,
+    ) -> Result<Capacity, NativeRefusal> {
+        self.sample.capacity(self.held, policy, now)
     }
 }
 
