@@ -157,6 +157,29 @@ fn unexpected_abstract_and_pathname_peers_are_refused() {
 }
 
 #[test]
+fn maximum_width_pathname_peer_is_refused() {
+    const SUN_PATH_LEN: usize = 108;
+    let root = tempfile::tempdir().unwrap();
+    let name_len = SUN_PATH_LEN - root.path().as_os_str().len() - 1;
+    let path = root.path().join("s".repeat(name_len));
+    assert_eq!(path.as_os_str().len(), SUN_PATH_LEN);
+
+    let (actor, child, cookie) = BootstrapChannel::pair().unwrap();
+    bind(&actor.0, &SocketAddrUnix::new(&path).unwrap()).unwrap();
+    let peer = getpeername(&child).unwrap().unwrap();
+    // Linux appends the terminator in the larger returned sockaddr storage.
+    assert_eq!(
+        peer.addr_len() as usize,
+        size_of::<libc::sa_family_t>() + SUN_PATH_LEN + 1
+    );
+    assert!(!matches_autobind_name(peer));
+    assert_eq!(
+        verify_endpoint(child.as_fd(), cookie).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
 fn real_descriptors_arrive_cloexec_and_credentials_are_kernel_supplied() {
     let (actor, child, cookie) = BootstrapChannel::pair().unwrap();
     verify_endpoint(child.as_fd(), cookie).unwrap();

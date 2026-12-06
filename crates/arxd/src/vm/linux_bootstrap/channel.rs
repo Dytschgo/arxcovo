@@ -315,9 +315,17 @@ pub(super) fn is_unnamed_pair(fd: BorrowedFd<'_>, kind: SocketType) -> rustix::i
 }
 
 fn matches_autobind_name(addr: SocketAddrAny) -> bool {
+    const NAME_LEN: usize = 5;
+    // Linux can return a full-width pathname with an extra NUL beyond sun_path.
+    // Reject that length before rustix 1.1.6 tries to decode the pathname.
+    if addr.address_family() != AddressFamily::UNIX
+        || addr.addr_len() as usize != size_of::<libc::sa_family_t>() + 1 + NAME_LEN
+    {
+        return false;
+    }
     SocketAddrUnix::try_from(addr).is_ok_and(|addr| {
         addr.abstract_name().is_some_and(|name| {
-            name.len() == 5
+            name.len() == NAME_LEN
                 && name
                     .iter()
                     .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
