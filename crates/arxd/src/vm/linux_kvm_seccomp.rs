@@ -22,6 +22,8 @@ const IOCTL_REQUEST_OFFSET: u32 = 24;
 
 const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+const LEGACY_X32_START: u32 = 512;
+const LEGACY_X32_END_EXCLUSIVE: u32 = 548;
 const SYS_IOCTL: u32 = 16;
 const SYS_CLONE: u32 = 56;
 const SYS_FORK: u32 = 57;
@@ -77,7 +79,7 @@ impl BpfInsn {
     }
 }
 
-const fn qualifier_policy() -> [BpfInsn; 22] {
+const fn qualifier_policy() -> [BpfInsn; 24] {
     use BpfInsn as Insn;
 
     // Branch offsets count instructions beyond the next instruction.
@@ -86,7 +88,10 @@ const fn qualifier_policy() -> [BpfInsn; 22] {
         Insn::branch(JUMP_EQ, AUDIT_ARCH_X86_64, 1, 0),
         Insn::statement(RETURN, KILL_PROCESS),
         Insn::statement(LOAD_WORD_ABS, NR_OFFSET),
-        Insn::branch(JUMP_GE, X32_SYSCALL_BIT, 0, 1),
+        // Linux before 5.4 could also dispatch 512..=547 without the x32 bit.
+        Insn::branch(JUMP_GE, X32_SYSCALL_BIT, 2, 0),
+        Insn::branch(JUMP_GE, LEGACY_X32_START, 0, 2),
+        Insn::branch(JUMP_GE, LEGACY_X32_END_EXCLUSIVE, 1, 0),
         Insn::statement(RETURN, KILL_PROCESS),
         // Skip the ioctl handler for other syscalls. The FD is irrelevant.
         Insn::branch(JUMP_EQ, SYS_IOCTL, 0, 4),
@@ -100,7 +105,8 @@ const fn qualifier_policy() -> [BpfInsn; 22] {
         Insn::statement(RETURN, DENY_PROCESS_CREATION),
         Insn::branch(JUMP_EQ, SYS_CLONE3, 0, 1),
         Insn::statement(RETURN, CLONE3_FALLBACK),
-        // Native pthread clones share the thread group and its state.
+        // Legacy clone requires all five REQUIRED_THREAD_FLAGS bits in its low word.
+        // The high word is ignored and extra low-word flags go to the kernel.
         Insn::branch(JUMP_EQ, SYS_CLONE, 0, 4),
         Insn::statement(LOAD_WORD_ABS, CLONE_FLAGS_OFFSET),
         Insn::statement(AND, REQUIRED_THREAD_FLAGS),
@@ -112,8 +118,8 @@ const fn qualifier_policy() -> [BpfInsn; 22] {
 
 /// SHA-256 of the reviewed x86-64 instruction bytes in kernel field order.
 pub(crate) const QUALIFIER_POLICY_SHA256: [u8; 32] = [
-    0xf0, 0xb6, 0x3f, 0x9e, 0x1a, 0x7f, 0x45, 0x79, 0x3a, 0xaa, 0x30, 0xce, 0x87, 0x36, 0x52, 0x4c,
-    0x48, 0x80, 0x20, 0xb0, 0xab, 0xe8, 0xf9, 0x34, 0x8d, 0x03, 0x9b, 0x35, 0xc9, 0x1f, 0xc3, 0xbf,
+    0x6d, 0x6b, 0x71, 0xee, 0xce, 0xce, 0xfe, 0xd3, 0x4f, 0xfb, 0xa0, 0x92, 0xbc, 0x33, 0x3e, 0xf0,
+    0x81, 0x5c, 0x27, 0xd9, 0xe1, 0xc4, 0x91, 0x31, 0x23, 0x72, 0xbd, 0x28, 0xc4, 0xab, 0x55, 0x1c,
 ];
 
 fn verified_policy_digest(program: &[BpfInsn]) -> Option<[u8; 32]> {
@@ -130,8 +136,8 @@ fn verified_policy_digest(program: &[BpfInsn]) -> Option<[u8; 32]> {
 ///
 /// # Errors
 ///
-/// Returns an error if the generated program differs from the pin, or if the
-/// kernel refuses to set no-new-privileges or load the filter.
+/// Returns an error if the program differs from the pin, if the kernel cannot
+/// confirm support for process-wide kill, or if either installation step fails.
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -148,11 +154,22 @@ pub(crate) fn install_qualifier_filter() -> std::io::Result<[u8; 32]> {
         len: u16::try_from(program.len()).map_err(io::Error::other)?,
         filter: program.as_ptr().cast_mut().cast(),
     };
-    // SAFETY: prctl takes four unsigned-long values and no pointers for this
-    // option. seccomp reads the C-layout sock_fprog and exactly len C-layout
-    // instructions. Both remain live throughout the call. The kernel copies
-    // the program synchronously without writing to it or retaining the pointers.
+    let action = KILL_PROCESS;
+    // SAFETY: GET_ACTION_AVAIL reads one live u32. prctl takes four
+    // unsigned-long values and no pointers for this option. SET_MODE_FILTER
+    // reads the live C-layout sock_fprog and exactly len live C-layout
+    // instructions. Both seccomp operations copy synchronously without
+    // writing to the pointed-to data or retaining the pointers.
     let result = unsafe {
+        if libc::syscall(
+            libc::SYS_seccomp,
+            libc::SECCOMP_GET_ACTION_AVAIL,
+            0_u32,
+            std::ptr::addr_of!(action),
+        ) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1_u64, 0_u64, 0_u64, 0_u64) != 0 {
             return Err(io::Error::last_os_error());
         }

@@ -97,6 +97,16 @@ fn abi_guard_precedes_other_rules() {
 }
 
 #[test]
+fn historical_untagged_x32_range_is_killed() {
+    for nr in 512..=547 {
+        assert_eq!(interpret(&SeccompData::native(nr)), KILL, "syscall {nr}");
+    }
+    for nr in [511, 548] {
+        assert_eq!(interpret(&SeccompData::native(nr)), ALLOW, "syscall {nr}");
+    }
+}
+
+#[test]
 fn fork_and_process_clone_are_refused_and_clone3_requests_fallback() {
     for nr in [57, 58] {
         assert_eq!(interpret(&SeccompData::native(nr)), EPERM);
@@ -111,7 +121,7 @@ fn fork_and_process_clone_are_refused_and_clone3_requests_fallback() {
     }
     data.args[0] = 0x0001_0f00_0000_0011; // SIGCHLD and no low-word thread flags
     assert_eq!(interpret(&data), EPERM);
-    for flags in [0x0001_0f00, glibc_pthread_flags] {
+    for flags in [0x0001_0f00, glibc_pthread_flags, 0x8000_0000_0001_0f00] {
         data.args[0] = flags;
         assert_eq!(interpret(&data), ALLOW);
     }
@@ -137,8 +147,9 @@ mod hosted {
         env, fs,
         os::unix::process::{CommandExt, ExitStatusExt},
         path::Path,
-        process::Command,
+        process::{Child, Command, ExitStatus, Stdio},
         thread,
+        time::{Duration, Instant},
     };
 
     const MODE_ENV: &str = "ARX_QUALIFIER_SECCOMP_TEST_MODE";
@@ -160,7 +171,7 @@ mod hosted {
 
 static void *run_kvm(void *unused) {
     (void)unused;
-    (void)ioctl(-1, 0xae80UL, 0UL);
+    (void)ioctl(-1, 0xae80UL, (void *)0);
     return NULL;
 }
 
@@ -169,7 +180,7 @@ int main(int argc, char **argv) {
         return 10;
     }
     if (strcmp(argv[1], "allowed") == 0) {
-        if (ioctl(-1, 0xae00UL, 0UL) != -1 || errno != EBADF) {
+        if (ioctl(-1, 0xae00UL, (void *)0) != -1 || errno != EBADF) {
             return 11;
         }
         if (syscall(SYS_clone3, NULL, 0UL) != -1 || errno != ENOSYS) {
@@ -200,6 +211,21 @@ int main(int argc, char **argv) {
     fn exec_probe(probe: &Path, mode: &str) {
         let error = Command::new(probe).arg(mode).exec();
         panic!("could not exec seccomp probe: {error}");
+    }
+
+    fn wait_for_probe(mut child: Child, mode: &str) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let failure = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(None) => break "exceeded its 10-second deadline".to_owned(),
+                Err(error) => break format!("could not be polled: {error}"),
+            }
+        };
+        let killed = child.kill();
+        let reaped = child.wait();
+        panic!("seccomp probe {mode} {failure} (kill: {killed:?}, reap: {reaped:?})");
     }
 
     #[test]
@@ -240,25 +266,22 @@ int main(int argc, char **argv) {
 
         let child_test = "vm::linux_kvm_seccomp::tests::hosted::production_filter_survives_exec_and_thread_creation";
         for mode in ["allowed", "run", "run-from-rust-thread", "run-from-pthread"] {
-            let output = Command::new(env::current_exe().unwrap())
+            let child = Command::new(env::current_exe().unwrap())
                 .args(["--exact", child_test, "--test-threads=1", "--nocapture"])
                 .env(MODE_ENV, mode)
                 .env(PROBE_ENV, &probe)
-                .output()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
                 .unwrap();
-            let observed = (output.status.code(), output.status.signal());
+            let status = wait_for_probe(child, mode);
+            let observed = (status.code(), status.signal());
             let expected = if mode == "allowed" {
                 (Some(0), None)
             } else {
                 (None, Some(libc::SIGSYS))
             };
-            assert_eq!(
-                observed,
-                expected,
-                "{mode}: stdout={}, stderr={}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert_eq!(observed, expected, "seccomp probe {mode}");
         }
     }
 }
