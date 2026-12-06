@@ -38,7 +38,7 @@ fn service_address(value: &str) -> Result<bool> {
     Ok(Path::new(value) == crate::service::layout::Layout::system()?.endpoint())
 }
 pub struct Listener {
-    listener: UnixListener,
+    socket: UnixListener,
     path: PathBuf,
     dev: u64,
     ino: u64,
@@ -66,10 +66,10 @@ impl Listener {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let listener = UnixListener::bind(&endpoint.address)?;
+        let socket = UnixListener::bind(&endpoint.address)?;
         let m = std::fs::symlink_metadata(&endpoint.address)?;
         let mut listener = Self {
-            listener,
+            socket,
             path: endpoint.address.clone().into(),
             dev: m.dev(),
             ino: m.ino(),
@@ -90,7 +90,7 @@ impl Listener {
 impl super::Acceptor for Listener {
     type Stream = UnixStream;
     async fn accept(&mut self) -> Result<Option<UnixStream>> {
-        let (stream, _) = match self.listener.accept().await {
+        let (stream, _) = match self.socket.accept().await {
             Ok(stream) => stream,
             Err(error)
                 if matches!(
@@ -143,8 +143,26 @@ pub async fn connect(config: &ClientConfig) -> Result<UnixStream> {
 }
 
 #[cfg(target_os = "linux")]
+impl super::LoadedClient {
+    pub(crate) async fn connect_linux_test(&self) -> Result<(UnixStream, &str)> {
+        let config = &self.ordinary;
+        let layout = crate::service::layout::Layout::system()?;
+        if self.delegated.is_some()
+            || std::ffi::OsStr::new(&config.address) != layout.endpoint().as_os_str()
+            || config.expected_server_identity != "0"
+        {
+            bail!("installed control client required");
+        }
+        Ok((connect(config).await?, &config.token))
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(super) mod delegated {
-    use super::*;
+    use super::{
+        ClientConfig, FileTypeExt, MetadataExt, Path, PathBuf, PermissionsExt, Result,
+        UnixListener, UnixStream,
+    };
     use std::{
         ffi::CString,
         fs::{File, Metadata},
@@ -279,7 +297,7 @@ pub(super) mod delegated {
                 record.as_mut_ptr(),
                 bytes.as_mut_ptr().cast(),
                 bytes.len(),
-                &mut result,
+                &raw mut result,
             )
         };
         if status != 0 || result.is_null() {
@@ -288,17 +306,21 @@ pub(super) mod delegated {
         // SAFETY: success with a non-null result initializes record.
         let record = unsafe { record.assume_init() };
         let mut groups = [0; 64];
-        let mut count = groups.len() as libc::c_int;
+        let mut count = libc::c_int::try_from(groups.len()).expect("bounded group buffer");
         // SAFETY: the account name remains live in bytes; groups has count entries.
         let found = unsafe {
             libc::getgrouplist(
                 record.pw_name,
                 record.pw_gid,
                 groups.as_mut_ptr(),
-                &mut count,
+                &raw mut count,
             )
         };
-        found >= 0 && (1..=64).contains(&count) && groups[..count as usize].contains(&group)
+        found >= 0
+            && usize::try_from(count)
+                .ok()
+                .and_then(|count| groups.get(..count))
+                .is_some_and(|groups| groups.contains(&group))
     }
 
     struct Bound {
