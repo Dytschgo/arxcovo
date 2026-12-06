@@ -558,6 +558,16 @@ SCOPES = {
         "shards": 4,
         "platform": WINDOWS,
     },
+    "vm-aggregate-backing-cap": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/vm/qualification_record/backing_cap.rs"],
+        "tests": [],
+        "lib_tests": "vm::qualification_record::backing_cap::tests::",
+        "covers": "Qualification aggregate disk backing: approved byte ceilings, checked "
+                  "allocation totals, wire representation, and release contract binding",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {

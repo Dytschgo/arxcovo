@@ -51,6 +51,7 @@ on:
           - compose-base64-encoder
           - vm-console-png
           - vm-qemu-distribution
+          - vm-aggregate-backing-cap
 permissions:
   contents: read
 concurrency:
