@@ -155,8 +155,12 @@ impl Fixture {
         };
         enrollment.boot = self.enrollment_boot.get();
         let identity = directory_identity(self.workspace.as_fd()).unwrap();
+        let outer = disjoint_outer(identity);
         enrollment.bound.workspace = identity;
+        enrollment.bound.outer = outer;
         enrollment.scope.workspace = identity;
+        enrollment.scope.outer = outer;
+        enrollment.golden = disjoint_golden(identity);
         enrollment.scope.workspace_inode_floor = NonZeroU64::new(4096).unwrap();
         enrollment
     }
@@ -232,6 +236,33 @@ fn make_directory(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
+fn disjoint_identity(base: DirectoryIdentity, workspace: DirectoryIdentity) -> DirectoryIdentity {
+    let mount = if base.mount == 0 || base.mount == workspace.mount {
+        if workspace.mount == 1 { 2 } else { 1 }
+    } else {
+        base.mount
+    };
+    let device = if base.device == workspace.device {
+        (workspace.device.0.wrapping_add(1), workspace.device.1)
+    } else {
+        base.device
+    };
+    let inode = if base.inode == 0 { 1 } else { base.inode };
+    DirectoryIdentity {
+        mount,
+        device,
+        inode,
+    }
+}
+
+fn disjoint_outer(workspace: DirectoryIdentity) -> DirectoryIdentity {
+    disjoint_identity(OUTER, workspace)
+}
+
+fn disjoint_golden(workspace: DirectoryIdentity) -> DirectoryIdentity {
+    disjoint_identity(GOLDEN, workspace)
+}
+
 struct Backend<'a> {
     authority: InstalledOwnerAuthority<'a>,
     pin: EnrollmentPin,
@@ -256,10 +287,11 @@ impl<'a> WriterCustody for &'a Backend<'a> {
 
 impl HeldDirectories for Fixture {
     fn identity(&self, directory: Directory) -> Result<DirectoryIdentity, NativeRefusal> {
-        match directory {
-            Directory::Workspace => directory_identity(self.workspace.as_fd()),
-            Directory::Outer => Ok(OUTER),
-        }
+        let workspace = directory_identity(self.workspace.as_fd())?;
+        Ok(match directory {
+            Directory::Workspace => workspace,
+            Directory::Outer => disjoint_outer(workspace),
+        })
     }
 
     fn counters(&self, directory: Directory) -> Result<Counters, NativeRefusal> {
@@ -279,7 +311,9 @@ impl HeldDirectories for Fixture {
 impl EnrollmentEvidence for Fixture {
     fn provisioning(&self) -> Result<LiveProvisioning, NativeRefusal> {
         let mut bound = Workspace::new().enrollment().bound;
-        bound.workspace = directory_identity(self.workspace.as_fd())?;
+        let workspace = directory_identity(self.workspace.as_fd())?;
+        bound.workspace = workspace;
+        bound.outer = disjoint_outer(workspace);
         Ok(LiveProvisioning {
             boot: self.enrollment_boot.get(),
             hard_bound: Some(bound),
@@ -300,8 +334,9 @@ impl EnrollmentEvidence for Fixture {
     }
 
     fn golden(&self, _: &Path) -> Result<GoldenRoot, NativeRefusal> {
+        let workspace = directory_identity(self.workspace.as_fd())?;
         Ok(GoldenRoot {
-            identity: GOLDEN,
+            identity: disjoint_golden(workspace),
             read_only: true,
         })
     }
@@ -491,6 +526,57 @@ impl InstalledWriterLease for Lease<'_> {
 
     fn observer(&self) -> Result<&QuotaClient<'_>, Denied> {
         Ok(self.claim.get().unwrap_or(&self.initial))
+    }
+}
+
+#[test]
+fn disjoint_outer_avoids_workspace_mount_and_device_collisions() {
+    let cases = [
+        DirectoryIdentity {
+            mount: 42,
+            device: (8, 1),
+            inode: 100,
+        },
+        DirectoryIdentity {
+            mount: 2,
+            device: (8, 1),
+            inode: 3,
+        },
+        DirectoryIdentity {
+            mount: 1,
+            device: (8, 1),
+            inode: 1,
+        },
+        DirectoryIdentity {
+            mount: u64::MAX,
+            device: (u32::MAX, u32::MAX),
+            inode: u64::MAX,
+        },
+        DirectoryIdentity {
+            mount: 3,
+            device: (9, 1),
+            inode: 4,
+        },
+    ];
+    for workspace in cases {
+        for synthetic in [
+            disjoint_outer(workspace),
+            disjoint_golden(workspace),
+            disjoint_identity(workspace, workspace),
+            disjoint_identity(
+                DirectoryIdentity {
+                    mount: 0,
+                    device: workspace.device,
+                    inode: 0,
+                },
+                workspace,
+            ),
+        ] {
+            assert_ne!(synthetic.mount, 0);
+            assert_ne!(synthetic.mount, workspace.mount);
+            assert_ne!(synthetic.device, workspace.device);
+            assert_ne!(synthetic.inode, 0);
+        }
     }
 }
 
