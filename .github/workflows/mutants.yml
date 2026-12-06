@@ -38,6 +38,7 @@ on:
           - cluster-pki-verify-fence
           - cluster-pki-ca-fence
           - cluster-peer-wire
+          - cluster-peer-rpc-framing
           - cluster-membership-fence
           - cluster-pki-csr-fence
           - cluster-startup-plan

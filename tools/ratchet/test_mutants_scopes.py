@@ -31,6 +31,41 @@ class MutantsScopeTests(unittest.TestCase):
             "package": "arxd", "file": sibling, "name": f"{sibling}:84:20: {label}",
         }))
 
+    def test_cluster_peer_rpc_framing_uses_only_framing_labels_and_tests(self):
+        scope = "cluster-peer-rpc-framing"
+        spec = SCOPES[scope]
+        path = "crates/arxd/src/cluster/consensus/peer_rpc_wire.rs"
+        test_filter = "cluster::consensus::peer_rpc_wire::tests::"
+        self.assertEqual(spec["files"], [path])
+        self.assertEqual(judge(spec), ([], test_filter))
+        self.assertEqual(pin_report(spec), [])
+        self.assertEqual(matrix(scope), {
+            "scopes": {"include": [{"scope": scope, "shards": 4, "platform": WINDOWS}]},
+            "shards": {"include": [
+                {"scope": scope, "shard": shard, "shards": 4, "runner": "windows-latest"}
+                for shard in range(4)
+            ]},
+        })
+        self.assertTrue(canonical_command(scope).endswith(
+            f"--cargo-arg=--lib --cargo-test-arg={test_filter}",
+        ))
+
+        labels = {
+            "replace Kind::limit -> usize with 0": True,
+            "delete match arm Self::VoteRequest in Kind::reply": True,
+            "replace > with >= in inspect_header": True,
+            "replace || with && in frame": True,
+            "replace + with - in body": True,
+            "replace end -> Result<(), WireError> with Ok(())": False,
+            "replace > with >= in inspect_snapshot": False,
+            "replace || with && in decode_vote": False,
+            "replace + with - in tests::body": False,
+        }
+        for label, allowed in labels.items():
+            with self.subTest(label=label):
+                mutant = {"package": "arxd", "file": path, "name": f"{path}:123:4: {label}"}
+                self.assertEqual(in_scope(spec, mutant), allowed)
+
     def test_cluster_membership_fence_is_cross_platform_and_membership_judged(self):
         scope = "cluster-membership-fence"
         spec = SCOPES[scope]
