@@ -79,6 +79,37 @@ class MutantsScopeTests(unittest.TestCase):
                 mutant = {"package": "arxd", "file": path, "name": f"{path}:123:4: {label}"}
                 self.assertEqual(in_scope(spec, mutant), allowed)
 
+    def test_dashboard_terminal_output_selects_only_frame_projection(self):
+        scope = "dashboard-terminal-output"
+        spec = SCOPES[scope]
+        path = "crates/arxd/src/dashboard/streams/terminal.rs"
+        self.assertEqual(spec["files"], [path])
+        self.assertEqual(judge(spec), ([], "dashboard::streams::"))
+        self.assertEqual(pin_report(spec), [])
+        self.assertEqual(matrix(scope), {
+            "scopes": {"include": [{"scope": scope, "shards": 2, "platform": WINDOWS}]},
+            "shards": {"include": [
+                {"scope": scope, "shard": shard, "shards": 2, "runner": "windows-latest"}
+                for shard in range(2)
+            ]},
+        })
+        self.assertTrue(canonical_command(scope).endswith(
+            "--cargo-arg=--lib --cargo-test-arg=dashboard::streams::",
+        ))
+
+        labels = {
+            "replace output_frames -> Vec<Message> with vec![]": True,
+            "replace && with || in output_frames": True,
+            "delete ! in output_frames": True,
+            "replace error -> Message with Default::default()": False,
+            "replace output_frames_for_test -> Vec<Message> with vec![]": False,
+            "replace Command::run_tracked -> Result<Vec<Message>, Reason> with Ok(vec![])": False,
+        }
+        for label, allowed in labels.items():
+            with self.subTest(label=label):
+                mutant = {"package": "arxd", "file": path, "name": f"{path}:214:57: {label}"}
+                self.assertEqual(in_scope(spec, mutant), allowed)
+
     def test_dashboard_cpu_display_uses_only_projection_labels_and_tests(self):
         scope = "dashboard-cpu-display"
         spec = SCOPES[scope]

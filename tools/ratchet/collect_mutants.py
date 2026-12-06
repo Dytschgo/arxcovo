@@ -24,6 +24,7 @@ BACKUP_PINS = {
     OWNER: "0445a424f08a48b05868fc79620a492a5018486ca26200ad48eee4ccbab8f867",
 }
 VAULT_FILES = "crates/arxd/src/vault/files.rs"
+DASHBOARD_TERMINAL = "crates/arxd/src/dashboard/streams/terminal.rs"
 CPU_HISTORY = "crates/arxd/src/dashboard/cpu_history.rs"
 DASHBOARD_READ = "crates/arxd/src/dashboard/read.rs"
 DASHBOARD_ASSETS = "crates/arxd/src/dashboard/assets.rs"
@@ -421,6 +422,16 @@ SCOPES = {
         "covers": "Dashboard CPU history: UTC minute indexing, ring retention and gaps, "
                   "sample and bucket coverage, rounding, range dimensions and bucket boundaries",
         "shards": 4,
+    },
+    "dashboard-terminal-output": {
+        "package": "arxd",
+        "files": [DASHBOARD_TERMINAL],
+        "tests": [],
+        "lib_tests": "dashboard::streams::",
+        "include_re": mutation_labels(DASHBOARD_TERMINAL, "output_frames"),
+        "covers": "Terminal output projection: cleanup and identity gates, "
+                  "UTF-8 frame boundaries, shared byte budget, and truncation reporting",
+        "shards": 2,
     },
     "dashboard-cpu-display": {
         "package": "arxd",
