@@ -891,18 +891,18 @@ class MutationTests(unittest.TestCase):
         # Names as `cargo mutants --list` 27.1.0 prints them: the Unix and the
         # Windows variant of one function differ only in their line.
         pattern = re.compile(exclude)
-        for name in (f"{path}:1459:9: replace custody::private -> Result<()> with Ok(())",
-                     f"{path}:1462:58: replace & with | in custody::private",
-                     f"{path}:1404:70: replace | with & in custody::read_only"):
+        for name in (f"{path}:1532:9: replace custody::private -> Result<()> with Ok(())",
+                     f"{path}:1535:58: replace & with | in custody::private",
+                     f"{path}:1477:70: replace | with & in custody::read_only"):
             with self.subTest(excluded=name):
                 self.assertTrue(pattern.search(name))
-        for name in (f"{path}:1475:9: replace custody::private -> Result<()> with Ok(())",
-                     f"{path}:1438:45: replace | with & in custody::directory",
-                     f"{path}:1559:9: replace custody::directory_identity -> Result<FileIdentity> "
+        for name in (f"{path}:1548:9: replace custody::private -> Result<()> with Ok(())",
+                     f"{path}:1511:45: replace | with & in custody::directory",
+                     f"{path}:1636:9: replace custody::directory_identity -> Result<FileIdentity> "
                      "with Ok(Default::default())",
-                     f"{path}:1590:9: replace custody::identity -> Result<FileIdentity> with Ok(Default::default())",
-                     f"{path}:14040:9: replace Held::verify -> Result<(), HeldError> with Ok(())",
-                     f"crates/arxd/src/vm/other.rs:1404:9: replace f -> bool with true"):
+                     f"{path}:1667:9: replace custody::identity -> Result<FileIdentity> with Ok(Default::default())",
+                     f"{path}:14770:9: replace Held::verify -> Result<(), HeldError> with Ok(())",
+                     f"crates/arxd/src/vm/other.rs:1477:9: replace f -> bool with true"):
             with self.subTest(kept=name):
                 self.assertFalse(pattern.search(name))
 
@@ -1192,7 +1192,7 @@ class MutationTests(unittest.TestCase):
         spec = SCOPES["public-egress"]
         (path,) = spec["files"]
         check_inactive(spec)
-        self.assertEqual(inactive_lines(spec), [1404, 1427, 1459, 1462, 1543, 1548, 1575])
+        self.assertEqual(inactive_lines(spec), [1477, 1500, 1532, 1535, 1620, 1625, 1652])
         report = pin_report(spec)
         self.assertEqual(len(report), 7)
         self.assertEqual(report[0], f"{path}: file sha256 {spec['file_sha256']} pinned")
@@ -1270,7 +1270,7 @@ class MutationTests(unittest.TestCase):
 
         refused = {
             # Review 3 of #500: an inner attribute inside a macro token tree.
-            "macro inner attribute": replaced(1401, 1405, [
+            "macro inner attribute": replaced(1474, 1478, [
                 "macro_rules! ignore { ($($tokens:tt)*) => {} }",
                 "ignore!(#![cfg(unix)]);",
                 "pub fn shared(lhs: bool, rhs: bool) -> bool {",
@@ -1278,7 +1278,7 @@ class MutationTests(unittest.TestCase):
                 "}",
             ]),
             # Review 3 of #500: rustc decodes the escape to `windows`.
-            "escaped cfg value": replaced(1401, 1405, [
+            "escaped cfg value": replaced(1474, 1478, [
                 "",
                 '#[cfg(target_os = "win\\u{64}ows")]',
                 "pub fn shared(lhs: bool, rhs: bool) -> bool {",
@@ -1286,7 +1286,7 @@ class MutationTests(unittest.TestCase):
                 "}",
             ]),
             # Review 2 of #500: gate syntax spelled inside a block comment.
-            "block comment": replaced(1401, 1405, [
+            "block comment": replaced(1474, 1478, [
                 "/* #[cfg(unix)]",
                 "{ */",
                 "{",
@@ -1295,10 +1295,10 @@ class MutationTests(unittest.TestCase):
             ]),
             # Review c2900824: a same-line-count attribute on the enclosing module.
             "enclosing module attribute": edited(
-                1384, b"pub(super) mod custody {", b"#[strip_cfg] pub(super) mod custody {"),
-            "one byte in an excluded line": edited(1404, b"O_NONBLOCK", b"O_NONBLOCX"),
-            "one byte in a gate": edited(1457, b"cfg(unix)", b"cfg(unis)"),
-            "one byte in a closing brace line": edited(1585, b"}", b"} "),
+                1457, b"pub(super) mod custody {", b"#[strip_cfg] pub(super) mod custody {"),
+            "one byte in an excluded line": edited(1477, b"O_NONBLOCK", b"O_NONBLOCX"),
+            "one byte in a gate": edited(1530, b"cfg(unix)", b"cfg(unis)"),
+            "one byte in a closing brace line": edited(1662, b"}", b"} "),
             "a line inserted above": b"\n".join([*rows[:1300], b"", *rows[1300:]]),
             "CRLF line endings": reviewed.replace(b"\n", b"\r\n"),
             "truncated": b"\n".join(rows[:1500]),
@@ -1322,16 +1322,16 @@ class MutationTests(unittest.TestCase):
         (path,) = spec["files"]
         reviewed = (ROOT / path).read_bytes()
         rows = reviewed.split(b"\n")
-        self.assertEqual(rows[1383], b"pub(super) mod custody {")
+        self.assertEqual(rows[1456], b"pub(super) mod custody {")
         outside = list(rows)
-        outside[1383] = b"#[strip_cfg] pub(super) mod custody {"
+        outside[1456] = b"#[strip_cfg] pub(super) mod custody {"
         outside_bytes = b"\n".join(outside)
         self.assertEqual(outside_bytes.count(b"\n"), reviewed.count(b"\n"))
         for item in spec["inactive_items"]:
             self.assertEqual(item_digest(outside_bytes, item["lines"]), item["sha256"])
         changed = list(rows)
-        self.assertIn(b"O_NONBLOCK", changed[1403])
-        changed[1403] = changed[1403].replace(b"O_NONBLOCK", b"O_NONBLOCX", 1)
+        self.assertIn(b"O_NONBLOCK", changed[1476])
+        changed[1476] = changed[1476].replace(b"O_NONBLOCK", b"O_NONBLOCX", 1)
         edited = b"\n".join(changed)
 
         def with_pins(source, *, items=False, whole_file=False):
@@ -1361,7 +1361,7 @@ class MutationTests(unittest.TestCase):
             target.write_bytes(edited)
             with self.assertRaisesRegex(ValueError, "re-review exclusions"):
                 check_inactive(with_pins(edited, items=True), root)
-            with self.assertRaisesRegex(ValueError, "Lines 1401-1405 differ"):
+            with self.assertRaisesRegex(ValueError, "Lines 1474-1478 differ"):
                 check_inactive(with_pins(edited, whole_file=True), root)
             both = with_pins(edited, items=True, whole_file=True)
             check_inactive(both, root)
@@ -1654,7 +1654,7 @@ class MutationTests(unittest.TestCase):
                          "-o OUT --cargo-arg=--locked --cargo-arg=--test --cargo-arg=vm_policy",
             "public-egress": "cargo mutants --no-shuffle --test-package arxd --file "
                              "crates/arxd/src/vm/public_egress.rs --exclude-re "
-                             "^crates/arxd/src/vm/public_egress\\.rs:(1404|1427|1459|1462|1543|1548|1575): -o OUT "
+                             "^crates/arxd/src/vm/public_egress\\.rs:(1477|1500|1532|1535|1620|1625|1652): -o OUT "
                              "--cargo-arg=--locked --cargo-arg=--test --cargo-arg=vm_public_egress "
                              "--cargo-arg=--test --cargo-arg=vm_public_egress_policy",
             "vm-paths": "cargo mutants --no-shuffle --test-package arxd --file crates/arxd/src/vm/paths.rs "
