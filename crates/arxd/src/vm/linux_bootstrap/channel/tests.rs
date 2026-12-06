@@ -139,6 +139,7 @@ fn inherited_control_accepts_only_its_enrolled_endpoint_after_autobind() {
 fn unexpected_abstract_and_pathname_peers_are_refused() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("actor.sock");
+    assert!(path.as_os_str().len() < 107);
     for address in [
         SocketAddrUnix::new_abstract_name(b"explicit-bootstrap").unwrap(),
         SocketAddrUnix::new(&path).unwrap(),
@@ -146,6 +147,8 @@ fn unexpected_abstract_and_pathname_peers_are_refused() {
         let (actor, child, cookie) = BootstrapChannel::pair().unwrap();
         bind(&actor.0, &address).unwrap();
         let bound = getpeername(&child).unwrap().unwrap();
+        assert_eq!(bound.address_family(), AddressFamily::UNIX);
+        assert!((bound.addr_len() as usize) < size_of::<libc::sa_family_t>() + 108);
         assert!(!is_unnamed_address(&bound));
         assert!(!matches_autobind_name(bound.clone()));
         let converted = SocketAddrUnix::try_from(bound).unwrap();

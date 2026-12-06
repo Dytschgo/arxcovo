@@ -20,7 +20,7 @@ use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{Mode, OFlags, open},
     io::fcntl_dupfd_cloexec,
-    net::{SocketAddrUnix, bind, getpeername},
+    net::{AddressFamily, SocketAddrUnix, bind, getpeername},
     process::{Pid, Signal, getgid, getpid, getuid, pidfd_send_signal},
 };
 use std::{
@@ -254,6 +254,11 @@ fn bootstrap_fixture() {
     assert_eq!(poll(&mut readable, Some(&timeout)).unwrap(), 1);
     assert!(readable[0].revents().contains(PollFlags::IN));
     let actor_address = getpeername(&stdin).unwrap().unwrap();
+    assert_eq!(actor_address.address_family(), AddressFamily::UNIX);
+    assert_eq!(
+        actor_address.addr_len() as usize,
+        size_of::<libc::sa_family_t>() + 6
+    );
     assert!(
         SocketAddrUnix::try_from(actor_address)
             .unwrap()
