@@ -3,6 +3,7 @@
 use super::{Assets, Binding, Peak, Refusal, Result, TimePair, before, valid_utc};
 use crate::vm::{
     ClockReading, Id,
+    paths::FileIdentity,
     qemu_args::{GUEST_PORT, GUEST_PORT_ID, MACHINE, NETWORK},
     qualification_record::Hash,
 };
