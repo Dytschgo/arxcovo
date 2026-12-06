@@ -148,9 +148,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let policy = ProtectionPolicy {
-            fixture_owner: Some(crate::local::current_identity().unwrap()),
-        };
+        let policy = ProtectionPolicy::FixtureOwner(crate::local::current_identity().unwrap());
         // Every fixture path is beneath this owned temporary directory.
         directory(&temp.path().join("bin"), &policy, FILE_SHARE_READ).unwrap();
         let log = Log::default();

@@ -190,7 +190,8 @@ pub fn account(value: &str) -> Result<Account, Error> {
     if status != 0 || p.is_null() {
         return Err(Error::Identity);
     }
-    let info = unsafe { &*p.cast::<USER_INFO_23>() };
+    // Level 23 returns a complete USER_INFO_23 in a byte-typed NetAPI buffer.
+    let info = unsafe { p.cast::<USER_INFO_23>().read_unaligned() };
     if sid_string(info.usri23_user_sid)? != identity || info.usri23_flags & UF_NORMAL_ACCOUNT == 0 {
         return Err(Error::Identity);
     }
@@ -215,7 +216,13 @@ pub fn account(value: &str) -> Result<Account, Error> {
     }
     let mut admin = false;
     for i in 0..read as usize {
-        let group = unsafe { &*p.cast::<LOCALGROUP_USERS_INFO_0>().add(i) };
+        // Level 0 returns `read` consecutive records in the NetAPI buffer.
+        let offset = i * size_of::<LOCALGROUP_USERS_INFO_0>();
+        let group = unsafe {
+            p.add(offset)
+                .cast::<LOCALGROUP_USERS_INFO_0>()
+                .read_unaligned()
+        };
         let name = string(group.lgrui0_name, 257)?;
         let (sid, kind) = lookup(&name).map_err(|_| Error::Identity)?;
         if kind != SidTypeAlias {
@@ -611,7 +618,7 @@ mod tests {
             let status = NetUserGetInfo(null(), name.as_ptr(), 23, &raw mut local);
             let _guard = Net(local);
             if status == 0 && !local.is_null() {
-                let info = &*local.cast::<USER_INFO_23>();
+                let info = local.cast::<USER_INFO_23>().read_unaligned();
                 if sid_string(info.usri23_user_sid).unwrap() == pin
                     && info.usri23_flags & UF_NORMAL_ACCOUNT != 0
                 {

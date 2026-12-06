@@ -142,9 +142,7 @@ mod tests {
         let tree = tempfile::tempdir().unwrap();
         let files = ProtectedFiles {
             root: tree.path().to_path_buf(),
-            policy: ProtectionPolicy {
-                fixture_owner: Some(crate::local::current_identity().unwrap()),
-            },
+            policy: ProtectionPolicy::FixtureOwner(crate::local::current_identity().unwrap()),
         };
         assert!(matches!(
             load_with(&files.root, &files.policy),

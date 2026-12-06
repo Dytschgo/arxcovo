@@ -44,9 +44,7 @@ fn fixture_in(leaf: &str) -> (Fixture, ProtectionPolicy) {
 fn prepare(dir: &Path) -> ProtectionPolicy {
     std::fs::create_dir(dir).unwrap();
     let who = crate::local::current_identity().unwrap();
-    let policy = ProtectionPolicy {
-        fixture_owner: Some(who.clone()),
-    };
+    let policy = ProtectionPolicy::FixtureOwner(who.clone());
     let sd = descriptor(&format!("O:{who}D:P(A;OICI;FA;;;{who})")).unwrap();
     unsafe {
         let (mut owner, mut acl) = (null_mut(), null_mut());
@@ -351,9 +349,7 @@ fn n3_junction_parent_refuses() {
         message.contains("syntax"),
         message.contains("privilege")
     );
-    let p = ProtectionPolicy {
-        fixture_owner: Some(crate::local::current_identity().unwrap()),
-    };
+    let p = ProtectionPolicy::FixtureOwner(crate::local::current_identity().unwrap());
     assert!(session(&d.path().join("link/child"), p).is_err());
     let f = raw_open(
         &d.path().join("link"),
@@ -392,9 +388,7 @@ fn n4_parent_pin_allows_publication_blocks_parent_rename() {
 #[test]
 fn n5_lock_excludes_second_session_until_drop() {
     let (d, s) = open_fixture();
-    let p = || ProtectionPolicy {
-        fixture_owner: Some(crate::local::current_identity().unwrap()),
-    };
+    let p = || ProtectionPolicy::FixtureOwner(crate::local::current_identity().unwrap());
     assert!(matches!(session(d.path(), p()), Err(Failure::Busy)));
     drop(s);
     assert!(session(d.path(), p()).is_ok());
@@ -405,9 +399,7 @@ fn n6_cleanup_checks_policy_keeps_foreign_ace() {
     let staged = s.files.stage("arxd.json", b"first", None, 100).unwrap();
     drop(staged);
     drop(s);
-    let p = || ProtectionPolicy {
-        fixture_owner: Some(crate::local::current_identity().unwrap()),
-    };
+    let p = || ProtectionPolicy::FixtureOwner(crate::local::current_identity().unwrap());
     let s = session(d.path(), p()).unwrap();
     assert!(!d.path().join("arxd.json.staging").exists());
     drop(s);
@@ -495,7 +487,7 @@ fn n8_foreign_writer_refuses_without_change() {
 #[test]
 fn n9_exact_system_descriptor_and_default_owner() {
     use layout::{Ace, Protection};
-    let sd = descriptor(PRIVATE_DESCRIPTOR).unwrap();
+    let sd = descriptor(&ProtectionPolicy::production().creation_descriptor()).unwrap();
     let p = native::windows_descriptor_protection(sd.as_ptr()).unwrap();
     match p {
         Protection::Windows {
@@ -785,7 +777,7 @@ fn u3_unsafe_private_chains_stop_before_store_or_right() {
             let path = match case {
                 "missing" => missing.as_path(),
                 "unsafe" => {
-                    policy.fixture_owner = Some("S-1-0-0".into());
+                    policy = ProtectionPolicy::FixtureOwner("S-1-0-0".into());
                     d.path()
                 }
                 "replaced" => {

@@ -94,6 +94,19 @@ fn parks<F: std::future::Future>(future: std::pin::Pin<&mut F>) -> bool {
 }
 
 #[test]
+fn dispatch_clock_defaults_to_live_time_and_respects_fixture_time() {
+    let gate = DispatchGate::default();
+    let before = std::time::Instant::now();
+    let sampled = gate.now();
+    let after = std::time::Instant::now();
+    assert!((before..=after).contains(&sampled));
+
+    let fixture_time = after + FRESHNESS;
+    set_clock(&gate, fixture_time);
+    assert_eq!(gate.now(), fixture_time);
+}
+
+#[test]
 fn a_stale_cont_sample_never_arms_the_gate() {
     let base = std::time::Instant::now();
     let gate = DispatchGate::default();
