@@ -271,6 +271,7 @@ fn exercise(
 mod native {
     use super::*;
     use crate::exec::hierarchy::setup::CgroupFs;
+    use rustix::fs::Mode;
     use std::{
         cell::RefCell,
         fs::File,
@@ -657,9 +658,10 @@ mod native {
         ] {
             assert_eq!(std::env::var(key).as_deref(), Ok(value));
         }
-        assert_eq!(unsafe { libc::getuid() }, 0);
-        assert_eq!(unsafe { libc::geteuid() }, 0);
-        assert_eq!(unsafe { libc::umask(0o077) }, 0o077);
+        assert!(rustix::process::getuid().is_root());
+        assert!(rustix::process::geteuid().is_root());
+        let private_mask = Mode::RWXG | Mode::RWXO;
+        assert_eq!(rustix::process::umask(private_mask), private_mask);
         assert!(!Path::new("identity-ack").exists());
         let config = prepared.config.clone();
         assert!(config.uid >= 1000 && config.gid >= 1000 && !config.admin);
@@ -755,8 +757,8 @@ mod native {
 
     fn marker(bytes: &[u8]) {
         assert_eq!(
-            unsafe { libc::write(1, bytes.as_ptr().cast(), bytes.len()) },
-            bytes.len() as isize
+            rustix::io::write(std::io::stdout().as_fd(), bytes),
+            Ok(bytes.len())
         );
     }
 
@@ -1055,7 +1057,9 @@ fn a12_fixed_targets_and_candidate_source_gate() {
         .unwrap();
     for host in [
         "std::env::var(key)",
-        "libc::getuid()",
+        "rustix::process::getuid()",
+        "rustix::process::geteuid()",
+        "rustix::process::umask(",
         "LinuxFs::system()",
         "prepare_a1a2(",
         "Runner::new(",
