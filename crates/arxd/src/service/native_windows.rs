@@ -5,7 +5,7 @@ use super::super::{
 use super::{Account, Error, File, Observed, Path, Protection, components};
 #[cfg(test)]
 use super::{Policy, check_protection, checked};
-use crate::win32::{drive_type, file_information, last_error};
+use crate::win32::{LocalSecurity, drive_type, file_information, last_error};
 use std::{
     os::windows::{
         ffi::OsStrExt,
@@ -21,9 +21,7 @@ use windows_sys::Win32::{
     },
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION, AclSizeInformation,
-        Authorization::{
-            ConvertSidToStringSidW, ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT,
-        },
+        Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT},
         DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
         GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
         IsValidAcl, IsValidSecurityDescriptor, IsValidSid, LookupAccountNameW, LookupAccountSidW,
@@ -71,6 +69,8 @@ impl Drop for Net {
     }
 }
 fn sid_string(p: PSID) -> Result<String, Error> {
+    // SAFETY: callers keep the input SID storage live. Successful conversion
+    // returns a NUL-terminated string owned by the local allocation.
     unsafe {
         if p.is_null() || IsValidSid(p) == 0 || GetLengthSid(p) > 68 {
             return Err(Error::Identity);
@@ -80,14 +80,27 @@ fn sid_string(p: PSID) -> Result<String, Error> {
             return Err(Error::Identity);
         }
         let _guard = Local(out.cast());
-        string(out, 184)
+        native_string(out, 184)
     }
 }
-// Only native API-owned strings are accepted; each scan has a fixed cap.
-fn string(p: *const u16, cap: usize) -> Result<String, Error> {
+
+fn decode_lookup_buffer(buffer: &[u16]) -> Result<String, Error> {
+    let end = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .ok_or(Error::Identity)?;
+    String::from_utf16(&buffer[..end]).map_err(|_| Error::Identity)
+}
+
+/// # Safety
+/// A non-null pointer must be aligned and readable through its first NUL or
+/// through cap UTF-16 units, whichever comes first. Those units must stay live
+/// and unchanged throughout the scan and decode.
+unsafe fn native_string(p: *const u16, cap: usize) -> Result<String, Error> {
     if p.is_null() {
         return Err(Error::Identity);
     }
+    // SAFETY: the caller guarantees the scan can reach the terminator or cap.
     unsafe {
         let mut n = 0;
         while n < cap && *p.add(n) != 0 {
@@ -134,12 +147,8 @@ fn lookup(name: &str) -> Result<(Vec<u32>, SID_NAME_USE), Error> {
 pub fn account(value: &str) -> Result<Account, Error> {
     // Resolve SID inputs to a name, then require the local SAM user to have the
     // exact same SID. Domain and service accounts cannot pass that comparison.
-    let (sid, kind) = if value.starts_with("S-") {
-        let mut p = null_mut();
-        if unsafe { ConvertStringSidToSidW(wide(value).as_ptr(), &raw mut p) } == 0 {
-            return Err(Error::Identity);
-        }
-        let _guard = Local(p);
+    let (sid, kind, name) = if value.starts_with("S-") {
+        let sid = LocalSecurity::sid(value).map_err(|_| Error::Identity)?;
         let mut name = vec![0u16; 257];
         let mut domain = vec![0u16; 257];
         let mut n = 257;
@@ -148,7 +157,7 @@ pub fn account(value: &str) -> Result<Account, Error> {
         if unsafe {
             LookupAccountSidW(
                 null(),
-                p,
+                sid.as_ptr(),
                 name.as_mut_ptr(),
                 &raw mut n,
                 domain.as_mut_ptr(),
@@ -162,20 +171,14 @@ pub fn account(value: &str) -> Result<Account, Error> {
         if kind != SidTypeUser {
             return Err(Error::Identity);
         }
-        let name = string(name.as_ptr(), 257)?;
-        let (sid, kind) = lookup(&format!("{}\\{}", string(domain.as_ptr(), 257)?, name))?;
-        (sid, (kind, name))
+        let name = decode_lookup_buffer(&name)?;
+        let (sid, kind) = lookup(&format!("{}\\{}", decode_lookup_buffer(&domain)?, name))?;
+        (sid, kind, name)
     } else {
         let (sid, kind) = lookup(value)?;
-        (
-            sid,
-            (
-                kind,
-                value.rsplit('\\').next().ok_or(Error::Identity)?.to_owned(),
-            ),
-        )
+        let name = value.rsplit('\\').next().ok_or(Error::Identity)?.to_owned();
+        (sid, kind, name)
     };
-    let (kind, name) = kind;
     if kind != SidTypeUser {
         return Err(Error::Identity);
     }
@@ -184,22 +187,29 @@ pub fn account(value: &str) -> Result<Account, Error> {
         return Err(Error::Identity);
     }
     let user = wide(&name);
-    let mut p = null_mut();
-    let status = unsafe { NetUserGetInfo(null(), user.as_ptr(), 23, &raw mut p) };
-    let _guard = Net(p);
-    if status != 0 || p.is_null() {
+    // SAFETY: user is NUL-terminated. On success, the level 23 record and its
+    // SID remain live in the NetAPI allocation until the guard frees it.
+    let (sam_sid, flags) = unsafe {
+        let mut p = null_mut();
+        let status = NetUserGetInfo(null(), user.as_ptr(), 23, &raw mut p);
+        let _guard = Net(p);
+        if status != 0 || p.is_null() {
+            return Err(Error::Identity);
+        }
+        let info = p.cast::<USER_INFO_23>().read_unaligned();
+        (sid_string(info.usri23_user_sid)?, info.usri23_flags)
+    };
+    if sam_sid != identity || flags & UF_NORMAL_ACCOUNT == 0 {
         return Err(Error::Identity);
     }
-    // Level 23 returns a complete USER_INFO_23 in a byte-typed NetAPI buffer.
-    let info = unsafe { p.cast::<USER_INFO_23>().read_unaligned() };
-    if sid_string(info.usri23_user_sid)? != identity || info.usri23_flags & UF_NORMAL_ACCOUNT == 0 {
-        return Err(Error::Identity);
-    }
-    let mut p = null_mut();
-    let mut read = 0;
-    let mut total = 0;
-    let status = unsafe {
-        NetUserGetLocalGroups(
+
+    // SAFETY: the level 0 call returns read consecutive records on success.
+    // The guard keeps their NUL-terminated names live while they are copied.
+    let group_names = unsafe {
+        let mut p = null_mut();
+        let mut read = 0;
+        let mut total = 0;
+        let status = NetUserGetLocalGroups(
             null(),
             user.as_ptr(),
             0,
@@ -208,22 +218,23 @@ pub fn account(value: &str) -> Result<Account, Error> {
             65536,
             &raw mut read,
             &raw mut total,
-        )
+        );
+        let _groups = Net(p);
+        if status != 0 || read != total || read > 1024 || (read > 0 && p.is_null()) {
+            return Err(Error::Identity);
+        }
+        (0..read as usize)
+            .map(|i| {
+                let group = p
+                    .byte_add(i * size_of::<LOCALGROUP_USERS_INFO_0>())
+                    .cast::<LOCALGROUP_USERS_INFO_0>()
+                    .read_unaligned();
+                native_string(group.lgrui0_name, 257)
+            })
+            .collect::<Result<Vec<_>, _>>()?
     };
-    let _groups = Net(p);
-    if status != 0 || read != total || read > 1024 || (read > 0 && p.is_null()) {
-        return Err(Error::Identity);
-    }
     let mut admin = false;
-    for i in 0..read as usize {
-        // Level 0 returns `read` consecutive records in the NetAPI buffer.
-        let offset = i * size_of::<LOCALGROUP_USERS_INFO_0>();
-        let group = unsafe {
-            p.add(offset)
-                .cast::<LOCALGROUP_USERS_INFO_0>()
-                .read_unaligned()
-        };
-        let name = string(group.lgrui0_name, 257)?;
+    for name in group_names {
         let (sid, kind) = lookup(&name).map_err(|_| Error::Identity)?;
         if kind != SidTypeAlias {
             return Err(Error::Identity);
@@ -261,6 +272,8 @@ pub fn protection(file: &File) -> Result<Protection, Error> {
     }
 }
 pub(crate) fn descriptor_protection(sd: PSECURITY_DESCRIPTOR) -> Result<Protection, Error> {
+    // SAFETY: callers keep the security descriptor and its owner and ACL
+    // storage live while the Win32 queries and ACE reads borrow them.
     unsafe {
         let mut owner = null_mut();
         let mut acl = null_mut();
@@ -296,18 +309,22 @@ pub(crate) fn descriptor_protection(sd: PSECURITY_DESCRIPTOR) -> Result<Protecti
             }
             for i in 0..info.AceCount {
                 let mut p = null_mut();
-                if GetAce(acl, i, &raw mut p) == 0 {
+                if GetAce(acl, i, &raw mut p) == 0 || p.is_null() {
                     return Err(Error::Permissions);
                 }
-                let h = &*p.cast::<ACE_HEADER>();
+                let h = p.cast::<ACE_HEADER>().read_unaligned();
                 aces.push(match h.AceType {
                     0 | 1 => {
-                        if (h.AceSize as usize) < 16 {
+                        let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+                        if usize::from(h.AceSize) < sid_offset + 8 {
                             return Err(Error::Permissions);
                         }
-                        let a = &*p.cast::<ACCESS_ALLOWED_ACE>();
-                        let sid = (&raw const a.SidStart) as PSID;
-                        if IsValidSid(sid) == 0 || 8 + GetLengthSid(sid) > u32::from(h.AceSize) {
+                        // Keep the address derived from the full ACE allocation.
+                        // SidStart marks the beginning of a variable-length SID.
+                        let sid = p.byte_add(sid_offset);
+                        if IsValidSid(sid) == 0
+                            || sid_offset + GetLengthSid(sid) as usize > usize::from(h.AceSize)
+                        {
                             return Err(Error::Permissions);
                         }
                         if h.AceType == 1 {
@@ -315,7 +332,7 @@ pub(crate) fn descriptor_protection(sd: PSECURITY_DESCRIPTOR) -> Result<Protecti
                         } else {
                             Ace::Allow {
                                 sid: sid_string(sid).map_err(|_| Error::Permissions)?,
-                                mask: a.Mask,
+                                mask: p.cast::<ACCESS_ALLOWED_ACE>().read_unaligned().Mask,
                                 inherit_only: h.AceFlags & 8 != 0,
                             }
                         }
@@ -464,6 +481,53 @@ mod tests {
         ] {
             assert_eq!(lookup_failure(code), Error::Identity);
         }
+    }
+
+    #[test]
+    fn account_lookup_buffers_require_a_terminator_and_valid_utf16() {
+        let mut buffer = wide("Grüppe");
+        buffer.push(0xd800);
+        assert_eq!(decode_lookup_buffer(&buffer).unwrap(), "Grüppe");
+        assert_eq!(decode_lookup_buffer(&[0]), Ok(String::new()));
+        assert_eq!(decode_lookup_buffer(&[0xd800, 0]), Err(Error::Identity));
+        assert_eq!(
+            decode_lookup_buffer(&[u16::from(b'a')]),
+            Err(Error::Identity)
+        );
+    }
+
+    #[test]
+    fn descriptor_reads_the_full_ace_sid_and_preserves_ace_kind() {
+        let sid = "S-1-5-21-100-200-300-400";
+        let descriptor =
+            LocalSecurity::parse(&format!("O:SYG:SYD:P(D;;SD;;;WD)(A;OICIIO;0x6;;;{sid})"))
+                .unwrap();
+        let Protection::Windows {
+            owner,
+            protected,
+            dacl_present,
+            aces,
+        } = descriptor_protection(descriptor.as_ptr()).unwrap()
+        else {
+            panic!("expected Windows protection");
+        };
+        assert_eq!(owner, "S-1-5-18");
+        assert!(protected);
+        assert!(dacl_present);
+        let [
+            Ace::Deny,
+            Ace::Allow {
+                sid: actual,
+                mask,
+                inherit_only,
+            },
+        ] = aces.as_slice()
+        else {
+            panic!("expected one deny and one allow ACE");
+        };
+        assert_eq!(actual, sid);
+        assert_eq!(*mask, 6);
+        assert!(*inherit_only);
     }
 
     #[test]
