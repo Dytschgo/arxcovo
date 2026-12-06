@@ -12,7 +12,7 @@ use crate::vm::{
         Allocation, ClaimScope, Denied, HeldClaim, REFUSED, StorageEffects, StorageWriter,
         load_claim, receipt,
     },
-    paths::FileIdentity,
+    paths::{ArtifactPin, FileIdentity},
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, params};
@@ -58,6 +58,9 @@ pub(in crate::vm::linux_storage) trait PreparedStorage:
         scope: ClaimScope,
     ) -> Result<(), Denied>;
 }
+
+#[path = "boot.rs"]
+pub(super) mod boot;
 
 type EncodedMember = [u8; 52];
 
@@ -260,7 +263,8 @@ impl<'session, 'writer, G: PreparedStorage> PreparationSession<'session, 'writer
         db: &Connection,
         pair: PairSlots,
         evidence: [ArtifactEvidence; 2],
-        now: i64,
+        launch_seed: Option<ArtifactPin>,
+        live_now: impl FnOnce() -> Result<i64>,
     ) -> Result<()> {
         let claim = self.claim(db)?;
         ensure!(
@@ -276,7 +280,23 @@ impl<'session, 'writer, G: PreparedStorage> PreparationSession<'session, 'writer
             .check_released(self.allocation, claim.scope)?;
         let record = RecordedPreparation::load(db, claim.scope)?;
         let slot = record.slot.ok_or(REFUSED)?.identity;
-        let [_, vars, disk] = record.leaves;
+        let [seed, vars, disk] = record.leaves;
+        if let Some(pin) = launch_seed {
+            let member = seed.ok_or(REFUSED)?;
+            self.writer.guard.verify_prepared_artifact(
+                self.allocation,
+                claim.scope,
+                PreparationLeaf::Seed,
+                ArtifactEvidence {
+                    identity: FileIdentity {
+                        volume: member.identity.volume,
+                        file: member.identity.file,
+                    },
+                    directory: slot.file,
+                    pin,
+                },
+            )?;
+        }
         for (role, member, proof) in [
             (PreparationLeaf::Disk, disk.ok_or(REFUSED)?, evidence[0]),
             (PreparationLeaf::Vars, vars.ok_or(REFUSED)?, evidence[1]),
@@ -303,7 +323,7 @@ impl<'session, 'writer, G: PreparedStorage> PreparationSession<'session, 'writer
             self.allocation.operation,
             pair,
             evidence,
-            now,
+            live_now()?,
         )
     }
 

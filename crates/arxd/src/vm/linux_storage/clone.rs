@@ -8,7 +8,7 @@ use crate::vm::{
     PendingOperation, Refusal, Request, Resources, VmController,
 };
 use anyhow::{Result, ensure};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, params};
 use writer::{Allocation, Denied, StorageEffects, StorageWriter, WriterEpoch};
 
 #[path = "enrollment.rs"]
@@ -201,15 +201,47 @@ impl<C: Clock> ReservedClone<'_, C> {
         writer: &StorageWriter<'_, G>,
         session: &preparation::PreparationSession<'_, '_, G>,
         evidence: [ArtifactEvidence; 2],
-        now: i64,
+        seed: crate::vm::paths::ArtifactPin,
     ) -> Result<Result<(), Refusal>> {
         ensure!(
             session.matches(writer, self.allocation()),
             Denied(Refusal::CleanupUnconfirmed)
         );
+        let (request, golden) = self.controller.linked_clone_origin(&self.worker)?;
+        let (_, clock) = self.controller.linux_test_context();
         self.while_authorized(writer.enrollment, writer.held, |db| {
             writer.check_in(db, self.epoch)?;
-            session.finish(db, self.slots, evidence, now)
+            session.finish(db, self.slots, evidence, Some(seed), || {
+                let now = clock.now();
+                ensure!(
+                    now.monotonic < self.worker.deadline(),
+                    Denied(Refusal::Expired)
+                );
+                ensure!(
+                    (0..=crate::vm::MAX_UTC_MS).contains(&now.utc_ms)
+                        && db
+                            .query_row(
+                                "SELECT v.expires_ms FROM vm_instances v
+                             JOIN vm_operations o ON o.vm=v.id
+                             WHERE o.operation_id=?1 AND o.activity_id=?2 AND o.status=0",
+                                params![self.operation.id, self.worker.activity_id()],
+                                |row| row.get::<_, i64>(0),
+                            )
+                            .optional()?
+                            .is_some_and(|expires| now.utc_ms < expires),
+                    Denied(Refusal::Expired)
+                );
+                Ok(now.utc_ms)
+            })?;
+            crate::store::vm::linux_committed::proof::publish(
+                db,
+                self.operation.id,
+                self.worker.activity_id(),
+                request,
+                golden,
+                self.disk,
+                seed,
+            )
         })
     }
 

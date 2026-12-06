@@ -134,6 +134,12 @@ pub(in crate::vm) fn write_overlay(plan: &QemuImgCreate) -> io::Result<()> {
     fs::write(&argv[9], qcow(VIRTUAL, Some(&argv[8])))
 }
 
+pub(in crate::vm) fn stage_fixture_seed(slot: &TestSlot<'_>) -> PreparedArtifact {
+    let (recipe, guest) = test_recipe_fixture();
+    let seed = recipe.render_test_seed(slot.key.generation, guest).unwrap();
+    slot.stage_seed_bytes(&seed, pin(&seed)).unwrap()
+}
+
 fn reject_run(_: &QemuImgCreate) -> io::Result<()> {
     panic!("invalid preparation must refuse before calling qemu-img");
 }

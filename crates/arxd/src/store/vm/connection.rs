@@ -1,7 +1,8 @@
 #[cfg(all(windows, target_arch = "x86_64"))]
 use super::StoreIdentityMismatch;
 use super::{
-    LiveAccess, StateHeadroom, VM_SCHEMA_VERSION, compose, linux_test, native, publish, recover,
+    LiveAccess, StateHeadroom, VM_SCHEMA_VERSION, compose, linux_committed, linux_test, native,
+    publish, recover,
     schema::{MIGRATE_V6, MIGRATE_V7, MIGRATE_V8, MIGRATE_V9, SCHEMA_V5},
     snapshot, static_vm,
 };
@@ -120,6 +121,9 @@ impl VmStore {
         }
         if version < 19 {
             tx.execute_batch(linux_test::MIGRATE_V19)?;
+        }
+        if version < 20 {
+            linux_committed::migrate(&tx)?;
         }
         recover(&tx, now)?;
         check_size(&tx)?;

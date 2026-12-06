@@ -958,6 +958,14 @@ impl<C: Clock> VmController<C> {
         effect: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<Result<T, Refusal>> {
         self.check_worker(worker)?;
+        let Some(admitted) = worker.admitted.as_ref().filter(|admitted| {
+            admitted.operation == operation && admitted.action == Action::Clone as i64
+        }) else {
+            return Ok(Err(Refusal::CleanupUnconfirmed));
+        };
+        let AdmittedEffect::Clone { template, .. } = admitted.effect else {
+            return Ok(Err(Refusal::CleanupUnconfirmed));
+        };
         if slots.disk.role != "disk"
             || slots.vars.role != "vars"
             || slots.disk.generation != slots.vars.generation
@@ -972,26 +980,36 @@ impl<C: Clock> VmController<C> {
             return Ok(Err(Refusal::Shutdown));
         }
         self.store.transact(|db| {
+            if self.clock.now().monotonic >= worker.deadline {
+                return Ok(Err(Refusal::Expired));
+            }
             let expires: Option<i64> = db.query_row(
                 "SELECT v.expires_ms FROM vm_operations o
                  JOIN vm_instances v ON v.id=o.vm AND v.principal=o.principal AND v.template=o.subject_id
                  JOIN vm_disk_claims c ON c.vm=v.id AND c.activity_id=o.activity_id
+                 JOIN activity r ON r.id=o.activity_id AND r.vm=v.id AND r.principal=o.principal
                  JOIN vm_generations g ON g.vm_id=v.id AND g.id=?3
                  JOIN vm_artifacts d ON d.generation_id=g.id AND d.role='disk' AND d.object_key=?4
-                 JOIN vm_artifacts r ON r.generation_id=g.id AND r.role='vars' AND r.object_key=?5
+                 JOIN vm_artifacts f ON f.generation_id=g.id AND f.role='vars' AND f.object_key=?5
                  WHERE o.operation_id=?1 AND o.activity_id=?2 AND o.action=1
                    AND o.binding_kind='template' AND o.status=0 AND v.state=0 AND g.active=0
-                   AND d.state='planned' AND r.state='planned'
-                   AND c.snapshot IS NULL AND c.persistent=?6 AND c.staging=?7",
+                   AND d.state='planned' AND f.state='planned'
+                   AND c.snapshot IS NULL AND c.persistent=?6 AND c.staging=?7
+                   AND o.principal=?8 AND o.request_key=?9 AND r.action=1 AND r.status=0
+                   AND v.cleanup_id IS NULL AND v.cleanup_route IS NULL AND o.subject_id=?10",
                 params![
                     operation, worker.activity_id, slots.disk.generation, slots.disk.key,
                     slots.vars.key, disk.persistent(), disk.staging,
+                    admitted.principal, admitted.request.key, template,
                 ],
                 |row| row.get(0),
             ).optional()?;
             let Some(expires) = expires else {
                 return Ok(Err(Refusal::CleanupUnconfirmed));
             };
+            if utc(self.clock.now())? >= expires {
+                return Ok(Err(Refusal::Expired));
+            }
             let Some(capacity) = observe(self.policy, &self.clock) else {
                 return Ok(Err(Refusal::DiskCeilingUnverified));
             };
@@ -1008,6 +1026,23 @@ impl<C: Clock> VmController<C> {
             // releases the ledger and admission gate.
             Ok(Ok(effect(db)?))
         })
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    pub(super) fn linked_clone_origin(&self, worker: &PendingOperation) -> Result<(Id, Id)> {
+        self.check_worker(worker)?;
+        let Some(admitted) = worker.admitted.as_ref() else {
+            anyhow::bail!("Linux TEST clone admission missing");
+        };
+        let AdmittedEffect::Clone { golden, .. } = admitted.effect else {
+            anyhow::bail!("Linux TEST clone admission changed");
+        };
+        Ok((admitted.request.key, golden))
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    pub(super) fn linux_test_context(&self) -> (VmPolicy, &C) {
+        (self.policy, &self.clock)
     }
 
     fn worker(&self, clock: ClockReading, seconds: u64) -> Result<PendingOperation> {

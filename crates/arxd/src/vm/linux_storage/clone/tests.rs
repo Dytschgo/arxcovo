@@ -43,6 +43,9 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
+#[path = "tests/launch.rs"]
+mod launch;
+
 const MIB: u64 = 1024 * 1024;
 const NOW: i64 = 1_800_000_000_000;
 const OWNER: &str = "fixture";
@@ -250,6 +253,7 @@ struct Custody {
     preparation: RefCell<Vec<Checkpoint>>,
     released_boot: Cell<Option<BootEpoch>>,
     preparation_root: Option<PathBuf>,
+    after_pin: RefCell<Option<(TestClock, ClockReading)>>,
     slot: RefCell<Option<(Allocation, ObjectIdentity, Vec<u8>)>>,
 }
 
@@ -540,6 +544,9 @@ impl PreparedStorage for Guard<'_> {
                     .verify(file, evidence.pin.size)
                     .map_err(|_| FIXTURE_REFUSED)?
             {
+                if let Some((clock, reading)) = self.custody.after_pin.borrow_mut().take() {
+                    *clock.0.lock().unwrap() = reading;
+                }
                 return Ok(());
             }
             return Err(FIXTURE_REFUSED);
@@ -622,6 +629,19 @@ fn key(nonce: u8) -> RequestId {
 }
 
 fn seal_fixture(controller: &VmController<TestClock>) -> (Id, PairSlots, [ArtifactEvidence; 2]) {
+    seal_with_pins(
+        controller,
+        [1, 2].map(|tag| ArtifactPin {
+            size: 1,
+            sha256: [tag; 32],
+        }),
+    )
+}
+
+fn seal_with_pins(
+    controller: &VmController<TestClock>,
+    pins: [ArtifactPin; 2],
+) -> (Id, PairSlots, [ArtifactEvidence; 2]) {
     let build = BuildRequest {
         principal: OWNER,
         key: key(0),
@@ -655,7 +675,7 @@ fn seal_fixture(controller: &VmController<TestClock>) -> (Id, PairSlots, [Artifa
         slots.verification.disk,
         slots.verification.vars,
     ];
-    let evidence = [1, 2, 3, 4, 5].map(|tag| ArtifactEvidence {
+    let mut evidence = [1, 2, 3, 4, 5].map(|tag| ArtifactEvidence {
         identity: FileIdentity {
             volume: 1,
             file: [tag; 16],
@@ -666,6 +686,9 @@ fn seal_fixture(controller: &VmController<TestClock>) -> (Id, PairSlots, [Artifa
             sha256: [tag; 32],
         },
     });
+    for (proof, pin) in evidence.iter_mut().zip(pins) {
+        proof.pin = pin;
+    }
     let entries: Vec<_> = staged
         .into_iter()
         .zip(evidence)
@@ -1377,7 +1400,9 @@ fn publish_fixture_pair(
     });
     assert_eq!(
         clone
-            .finish_preparation(writer, session, evidence, NOW)
+            .while_authorized(writer.enrollment, writer.held, |db| {
+                session.finish(db, clone.slots, evidence, None, || Ok(NOW))
+            })
             .unwrap(),
         Ok(())
     );
