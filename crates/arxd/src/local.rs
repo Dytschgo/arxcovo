@@ -5,6 +5,9 @@ use serde::Deserialize;
 use std::{io::Read, path::Path, sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
+#[cfg(any(target_os = "linux", test))]
+use crate::service::linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment;
+
 #[cfg(windows)]
 #[path = "local_windows.rs"]
 mod platform;
@@ -159,12 +162,39 @@ fn verified_peer<S>(stream: S, identity_matches: &Result<bool>) -> Option<S> {
 pub(crate) trait Acceptor {
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
     fn accept(&mut self) -> impl std::future::Future<Output = Result<Option<Self::Stream>>> + Send;
+
+    #[cfg(any(target_os = "linux", test))]
+    fn linux_peer(&self, _stream: &Self::Stream) -> Option<LinuxPeer> {
+        None
+    }
 }
-pub struct Listener(platform::Listener, Vec<crate::service::native::Observed>);
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy)]
+pub(crate) struct LinuxPeer {
+    uid: u32,
+    gid: u32,
+}
+
+pub struct Listener {
+    inner: platform::Listener,
+    pins: Vec<crate::service::native::Observed>,
+    #[cfg(target_os = "linux")]
+    linux_test_vm: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
+}
 impl Acceptor for Listener {
     type Stream = <platform::Listener as Acceptor>::Stream;
     fn accept(&mut self) -> impl std::future::Future<Output = Result<Option<Self::Stream>>> + Send {
-        self.0.accept()
+        self.inner.accept()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_peer(&self, stream: &Self::Stream) -> Option<LinuxPeer> {
+        let cred = stream.peer_cred().ok()?;
+        Some(LinuxPeer {
+            uid: cred.uid(),
+            gid: cred.gid(),
+        })
     }
 }
 
@@ -200,7 +230,12 @@ impl Listener {
     /// Returns an error when endpoint validation or the platform bind fails.
     pub fn bind(endpoint: &Endpoint) -> Result<Self> {
         endpoint.validate()?;
-        Ok(Self(platform::Listener::bind(endpoint)?, Vec::new()))
+        Ok(Self {
+            inner: platform::Listener::bind(endpoint)?,
+            pins: Vec::new(),
+            #[cfg(target_os = "linux")]
+            linux_test_vm: None,
+        })
     }
     pub(crate) fn bind_service(
         layout: &crate::service::layout::Layout,
@@ -220,27 +255,67 @@ impl Listener {
         let pins = vec![crate::service::native::endpoint_guard(layout)?];
         #[cfg(windows)]
         let pins = Vec::new();
-        Ok(Self(platform::Listener::bind_service(&endpoint)?, pins))
+        Ok(Self {
+            inner: platform::Listener::bind_service(&endpoint)?,
+            pins,
+            #[cfg(target_os = "linux")]
+            linux_test_vm: None,
+        })
     }
+
+    /// Bind the installed Linux endpoint to the enrolled owner when selected.
+    /// An absent or disabled selection uses the configured inventory client.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code, reason = "protected startup composition follows in LH-05")]
+    pub(crate) fn bind_linux_test_service(
+        layout: &crate::service::layout::Layout,
+        client: String,
+        enrollment: Option<ValidatedLinuxTestVmEnrollment>,
+        #[cfg(test)] fixture_address: Option<&str>,
+    ) -> Result<Self> {
+        let client = match &enrollment {
+            Some(enrollment) => enrollment.uid().to_string(),
+            None => client,
+        };
+        #[cfg(not(test))]
+        let mut listener = Self::bind_service(layout, client)?;
+        // Linux fixtures use a private temporary socket under the test login.
+        // Only the low-level endpoint bind is substituted.
+        #[cfg(test)]
+        let mut listener = match fixture_address {
+            Some(address) => Self::bind(&Endpoint {
+                address: address.into(),
+                client_identity: client,
+            })?,
+            None => Self::bind_service(layout, client)?,
+        };
+        listener.linux_test_vm = enrollment.map(Arc::new);
+        Ok(listener)
+    }
+
     pub(crate) async fn run_service(
-        self,
+        mut self,
         config: Arc<crate::config::Config>,
         activity: Arc<crate::store::Activity>,
         stop: crate::service::Shutdown,
         request_frames: FramePolicy,
         #[cfg(test)] installed_test_vm: Option<Arc<crate::mcp::vm::Supervisor>>,
     ) -> Result<()> {
-        let _pins = self.1;
+        let _pins = std::mem::take(&mut self.pins);
+        #[cfg(target_os = "linux")]
+        let linux_test_vm = self.linux_test_vm.take();
         #[cfg(test)]
         let installed_test_vm = installed_test_vm
             .map(crate::mcp::vm::tests::InstalledRoute::new)
             .transpose()?;
         run_listener_with(
-            self.0,
+            self,
             config,
             Some(activity),
             stop,
             ConnectionProfile {
+                #[cfg(target_os = "linux")]
+                linux_test_vm,
                 #[cfg(test)]
                 installed_test_vm,
                 request_frames,
@@ -257,7 +332,7 @@ impl Listener {
         config: Arc<crate::config::Config>,
         activity: Arc<crate::store::Activity>,
     ) -> Result<()> {
-        run_listener(self.0, config, activity).await
+        run_listener(self.inner, config, activity).await
     }
     /// Stop accepting connections and join aborted connection tasks. Detached
     /// SDK request handlers are fenced by execution admission, not this join.
@@ -271,7 +346,7 @@ impl Listener {
         activity: Arc<crate::store::Activity>,
         stop: crate::service::Shutdown,
     ) -> Result<()> {
-        run_listener_until(self.0, config, activity, stop).await
+        run_listener_until(self.inner, config, activity, stop).await
     }
 }
 
@@ -439,6 +514,8 @@ pub(crate) async fn run_vm_listener(
         None,
         stop,
         ConnectionProfile {
+            #[cfg(any(target_os = "linux", test))]
+            linux_test_vm: None,
             #[cfg(target_os = "linux")]
             build: None,
             vm: Some(supervisor),
@@ -464,12 +541,34 @@ async fn run_listener(
 }
 #[derive(Clone, Default)]
 struct ConnectionProfile {
+    #[cfg(any(target_os = "linux", test))]
+    linux_test_vm: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
     #[cfg(target_os = "linux")]
     build: Option<Arc<crate::service::cluster_build::BuildService>>,
     vm: Option<Arc<crate::mcp::vm::Supervisor>>,
     #[cfg(test)]
     installed_test_vm: Option<crate::mcp::vm::tests::InstalledRoute>,
     request_frames: FramePolicy,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn select_request_frames(
+    profile: &ConnectionProfile,
+    peer: Option<LinuxPeer>,
+    authenticated_principal: &str,
+) -> Result<FramePolicy> {
+    let Some(enrollment) = &profile.linux_test_vm else {
+        return Ok(profile.request_frames);
+    };
+    anyhow::ensure!(
+        peer.is_some_and(|peer| enrollment.matches_peer(
+            peer.uid,
+            peer.gid,
+            authenticated_principal
+        )),
+        "linux-test-peer-rejected"
+    );
+    Ok(FramePolicy::StrictTools)
 }
 
 async fn run_listener_until(
@@ -558,10 +657,19 @@ async fn run_listener_with(
                 };
                 let config = config.clone();
                 let activity = activity.clone();
+                #[cfg(any(target_os = "linux", test))]
+                let peer = profile.linux_test_vm.as_ref().and_then(|_| listener.linux_peer(&stream));
                 let profile = profile.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    let _ = connection(stream, config, activity, profile).await;
+                    let _ = connection(
+                        stream,
+                        config,
+                        activity,
+                        profile,
+                        #[cfg(any(target_os = "linux", test))]
+                        peer,
+                    ).await;
                 });
             }
             _ = tasks.join_next(), if !tasks.is_empty() => {}
@@ -583,13 +691,11 @@ impl Drop for CloseDelegated {
     }
 }
 
-async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    mut stream: S,
-    config: Arc<crate::config::Config>,
-    activity: Option<Arc<crate::store::Activity>>,
-    profile: ConnectionProfile,
-) -> Result<()> {
-    let agent = tokio::time::timeout(AUTH_TIMEOUT, async {
+async fn authenticate_local_peer(
+    stream: &mut (impl AsyncRead + Unpin),
+    config: &crate::config::Config,
+) -> Result<crate::config::AuthenticatedAgent> {
+    tokio::time::timeout(AUTH_TIMEOUT, async {
         let mut preamble = [0u8; 70]; // "ARX1 " + exactly 64 hex + newline
         stream.read_exact(&mut preamble).await?;
         if &preamble[..5] != b"ARX1 " || preamble[69] != b'\n' {
@@ -600,9 +706,23 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             .authenticate_agent(token)
             .ok_or_else(|| anyhow::anyhow!("authentication failed"))
     })
-    .await??;
-    let principal = agent.principal().to_owned();
+    .await?
+}
+
+async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut stream: S,
+    config: Arc<crate::config::Config>,
+    activity: Option<Arc<crate::store::Activity>>,
+    profile: ConnectionProfile,
+    #[cfg(any(target_os = "linux", test))] peer: Option<LinuxPeer>,
+) -> Result<()> {
+    let agent = authenticate_local_peer(&mut stream, &config).await?;
+    #[cfg(any(target_os = "linux", test))]
+    let request_frames = select_request_frames(&profile, peer, agent.principal())?;
+    #[cfg(not(any(target_os = "linux", test)))]
+    let request_frames = profile.request_frames;
     tokio::time::timeout(AUTH_TIMEOUT, stream.write_all(b"OK\n")).await??;
+    let principal = agent.principal().to_owned();
     let (read, write) = tokio::io::split(stream);
     let vm = profile
         .vm
@@ -625,7 +745,6 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .map(|_| CloseDelegated(crate::service::Shutdown::default()));
     // Only the strict intake's decoder admits growth from a classified
     // rewrite. The same policy selects the pump, which enforces the wire cap.
-    let request_frames = profile.request_frames;
     let sdk_limit = if request_frames == FramePolicy::StrictTools {
         FRAME_LIMIT + REWRITE_GROWTH
     } else {
@@ -983,6 +1102,10 @@ pub(crate) fn check_json(bytes: &[u8]) -> Result<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::linux_test_vm_enrollment::tests as enrollment;
+    use serde_json::{Value, json};
+    use tokio::io::AsyncBufReadExt;
+
     struct Scripted(std::collections::VecDeque<Result<Option<tokio::io::DuplexStream>>>);
     impl Acceptor for Scripted {
         type Stream = tokio::io::DuplexStream;
@@ -1060,6 +1183,502 @@ mod tests {
         }
         dir
     }
+
+    struct EnrollmentFixture {
+        stop: crate::service::Shutdown,
+        task: tokio::task::JoinHandle<Result<()>>,
+        endpoint: Endpoint,
+        dir: tempfile::TempDir,
+    }
+
+    struct FixturePeerListener(Listener, Option<LinuxPeer>);
+    impl Acceptor for FixturePeerListener {
+        type Stream = <Listener as Acceptor>::Stream;
+
+        async fn accept(&mut self) -> Result<Option<Self::Stream>> {
+            self.0.accept().await
+        }
+
+        fn linux_peer(&self, _: &Self::Stream) -> Option<LinuxPeer> {
+            self.1
+        }
+    }
+
+    const ENROLLED_PEER: LinuxPeer = LinuxPeer {
+        uid: enrollment::UID,
+        gid: enrollment::GID,
+    };
+
+    impl EnrollmentFixture {
+        fn start(active: bool, peer: Option<LinuxPeer>) -> Self {
+            Self::start_profile(
+                enrollment::selection(active),
+                peer,
+                crate::store::Activity::open,
+            )
+        }
+
+        fn start_profile(
+            selection: Option<ValidatedLinuxTestVmEnrollment>,
+            peer: Option<LinuxPeer>,
+            open_activity: fn(&Path) -> Result<crate::store::Activity>,
+        ) -> Self {
+            Self::start_with(open_activity, move |endpoint, config, activity, stop| {
+                let listener = Listener::bind(endpoint).unwrap();
+                tokio::spawn(run_listener_with(
+                    FixturePeerListener(listener, peer),
+                    config,
+                    Some(activity),
+                    stop,
+                    ConnectionProfile {
+                        linux_test_vm: selection.map(Arc::new),
+                        ..ConnectionProfile::default()
+                    },
+                ))
+            })
+        }
+
+        #[cfg(target_os = "linux")]
+        fn start_kernel(selection: Option<ValidatedLinuxTestVmEnrollment>) -> Self {
+            use crate::service::layout::{Layout, Platform};
+            Self::start_with(
+                crate::store::Activity::open,
+                move |endpoint, config, activity, stop| {
+                    let listener = Listener::bind_linux_test_service(
+                        &Layout::for_test(Platform::Linux),
+                        endpoint.client_identity.clone(),
+                        selection,
+                        Some(&endpoint.address),
+                    )
+                    .unwrap();
+                    tokio::spawn(listener.run_service(
+                        config,
+                        activity,
+                        stop,
+                        FramePolicy::Opaque,
+                        None,
+                    ))
+                },
+            )
+        }
+
+        fn start_with(
+            open_activity: fn(&Path) -> Result<crate::store::Activity>,
+            serve: impl FnOnce(
+                &Endpoint,
+                Arc<crate::config::Config>,
+                Arc<crate::store::Activity>,
+                crate::service::Shutdown,
+            ) -> tokio::task::JoinHandle<Result<()>>,
+        ) -> Self {
+            use sha2::{Digest, Sha256};
+            let dir = create_private_test_dir();
+            #[cfg(windows)]
+            let endpoint = Endpoint {
+                address: format!(
+                    r"\\.\pipe\arxcovo-enrollment-{}-{}",
+                    std::process::id(),
+                    dir.path()
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('.', "-")
+                ),
+                client_identity: platform::current_identity().unwrap(),
+            };
+            #[cfg(unix)]
+            let endpoint = Endpoint {
+                address: dir.path().join("e.sock").to_str().unwrap().into(),
+                client_identity: crate::unix_ffi::effective_uid().to_string(),
+            };
+            let config = Arc::new(crate::config::Config {
+                execution: None,
+                execution_settings: None,
+                development_execution: None,
+                listen: None,
+                dashboard: None,
+                state_dir: dir.path().into(),
+                local: None,
+                agents: [(b'a', enrollment::PRINCIPAL), (b'b', "foreign")]
+                    .into_iter()
+                    .map(|(token, principal)| crate::config::Agent {
+                        principal: principal.into(),
+                        token_sha256: hex::encode(Sha256::digest([token; 64])),
+                    })
+                    .collect(),
+            });
+            let stop = crate::service::Shutdown::default();
+            let task = serve(
+                &endpoint,
+                config,
+                Arc::new(open_activity(dir.path()).unwrap()),
+                stop.clone(),
+            );
+            Self {
+                stop,
+                task,
+                endpoint,
+                dir,
+            }
+        }
+
+        async fn connect(&self, token: char) -> impl AsyncRead + AsyncWrite + Unpin + use<> {
+            let mut stream = fixture_connect(self.endpoint.clone()).await;
+            stream
+                .write_all(format!("ARX1 {}\n", token.to_string().repeat(64)).as_bytes())
+                .await
+                .unwrap();
+            stream
+        }
+
+        #[cfg(target_os = "linux")]
+        async fn assert_uid_rejected(&self) {
+            let mut stream = fixture_connect(self.endpoint.clone()).await;
+            // An accepted connection would wait the full authentication timeout.
+            assert!(matches!(
+                tokio::time::timeout(AUTH_TIMEOUT / 2, stream.read(&mut [0])).await,
+                Ok(Ok(0) | Err(_))
+            ));
+        }
+
+        async fn initialize(&self) -> BufReader<impl AsyncRead + AsyncWrite + Unpin + use<>> {
+            self.initialize_as('a').await
+        }
+
+        async fn initialize_as(
+            &self,
+            token: char,
+        ) -> BufReader<impl AsyncRead + AsyncWrite + Unpin + use<>> {
+            let mut stream = self.connect(token).await;
+            let mut ack = [0; 3];
+            tokio::time::timeout(AUTH_TIMEOUT, stream.read_exact(&mut ack))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&ack, b"OK\n");
+            let mut raw = BufReader::new(stream);
+            let init = exchange_fixture(
+                &mut raw,
+                json!({
+                    "jsonrpc":"2.0","id":0,"method":"initialize","params":{
+                        "protocolVersion":"2025-06-18","capabilities":{},
+                        "clientInfo":{"name":"fixture","version":"1"}
+                    }
+                }),
+            )
+            .await;
+            assert!(init["result"]["capabilities"]["tools"].is_object());
+            raw.get_mut()
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                .await
+                .unwrap();
+            raw
+        }
+
+        async fn finish(self) {
+            self.stop.cancel();
+            self.task.await.unwrap().unwrap();
+        }
+    }
+
+    async fn exchange_fixture(
+        raw: &mut BufReader<impl AsyncRead + AsyncWrite + Unpin>,
+        frame: Value,
+    ) -> Value {
+        raw.get_mut()
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+        receive_fixture(raw).await
+    }
+
+    async fn receive_fixture(raw: &mut BufReader<impl AsyncRead + AsyncWrite + Unpin>) -> Value {
+        let mut line = String::new();
+        tokio::time::timeout(AUTH_TIMEOUT, raw.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn assert_fixture_closed(mut stream: impl AsyncRead + Unpin) {
+        assert!(matches!(
+            tokio::time::timeout(AUTH_TIMEOUT, stream.read(&mut [0]))
+                .await
+                .unwrap(),
+            Ok(0) | Err(_)
+        ));
+    }
+
+    fn assert_redacted_invalid(response: &Value) {
+        assert_eq!(
+            response["error"],
+            json!({"code": -32602, "message": "unknown tool or arguments"})
+        );
+    }
+
+    #[tokio::test]
+    async fn enrolled_test_intake_authenticates_principal_and_both_peer_ids_before_ack() {
+        for (peer, token) in [
+            (Some(ENROLLED_PEER), 'b'), // a real credential for a different principal
+            (Some(ENROLLED_PEER), 'c'), // an unrecognized credential
+            (
+                Some(LinuxPeer {
+                    uid: enrollment::UID + 1,
+                    ..ENROLLED_PEER
+                }),
+                'a',
+            ),
+            (
+                Some(LinuxPeer {
+                    gid: enrollment::GID + 1,
+                    ..ENROLLED_PEER
+                }),
+                'a',
+            ),
+            (None, 'a'),
+        ] {
+            let fixture = EnrollmentFixture::start(true, peer);
+            assert_fixture_closed(fixture.connect(token).await).await;
+            fixture.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn enrollment_preserves_installed_linux_owner_agent_attribution() {
+        for (selection, strict, peer, token, principal) in [
+            (
+                enrollment::selection(true),
+                true,
+                Some(ENROLLED_PEER),
+                'a',
+                enrollment::PRINCIPAL,
+            ),
+            (enrollment::selection(false), false, None, 'b', "foreign"),
+            (None, false, None, 'b', "foreign"),
+        ] {
+            let fixture = EnrollmentFixture::start_profile(selection, peer, |path| {
+                let mut activity = crate::store::Activity::open_service_fixture(path)?;
+                // Exercise the owner route and its receipt without launching a process.
+                activity.dedicated = None;
+                activity.linux_owner_execution = Some(Arc::default());
+                Ok(activity)
+            });
+            let mut raw = fixture.initialize_as(token).await;
+
+            let response = exchange_fixture(
+                &mut raw,
+                json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"list_hosts","arguments":null}
+                }),
+            )
+            .await;
+            if strict {
+                assert_redacted_invalid(&response);
+            } else {
+                assert!(response["result"].is_object());
+            }
+
+            let response = exchange_fixture(
+                &mut raw,
+                json!({
+                    "jsonrpc":"2.0","id":2,"method":"tools/call",
+                    "params":{"name":"discover_tools","arguments":{}}
+                }),
+            )
+            .await;
+            let refusal = &response["error"]["data"];
+            assert_eq!(refusal["execution_reason"], "owner_session_absent");
+            let id = refusal["activity_id"].as_i64().unwrap();
+            let receipt: (String, String, String) =
+                rusqlite::Connection::open(fixture.dir.path().join("activity.sqlite3"))
+                    .unwrap()
+                    .query_row(
+                        "SELECT actor_kind, principal, identity_mode FROM activity WHERE id=?",
+                        [id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .unwrap();
+            assert_eq!(
+                receipt,
+                (
+                    "agent".into(),
+                    principal.into(),
+                    "installed_linux_owner".into()
+                )
+            );
+            drop(raw);
+            fixture.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn enrolled_test_intake_rejects_malformed_json_before_the_sdk() {
+        let fixture = EnrollmentFixture::start(true, Some(ENROLLED_PEER));
+        assert_strict_frame_refusals(&fixture).await;
+        fixture.finish().await;
+    }
+
+    async fn assert_strict_frame_refusals(fixture: &EnrollmentFixture) {
+        let mut boundary = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_vec();
+        boundary.resize(FRAME_LIMIT - 1, b' ');
+        boundary.push(b'\n');
+        let mut raw = fixture.initialize().await;
+        raw.get_mut().write_all(&boundary).await.unwrap();
+        let response = receive_fixture(&mut raw).await;
+        assert_eq!(response["id"], 1);
+        let tools = response["result"]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|tool| tool["name"] == "list_hosts"));
+        drop(raw);
+
+        // The same valid request with one extra space exceeds the wire limit.
+        boundary.insert(FRAME_LIMIT - 1, b' ');
+
+        let frames = [
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_hosts\",\"arguments\":{\"x\":1,\"x\":2}}}\n".to_vec(),
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_hosts","arguments":{"x":1,"\u0078":2}}}"#
+                .iter().copied().chain([b'\n']).collect(),
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"extra\":{}0{}}}\n",
+                "[".repeat(17), "]".repeat(17),
+            ).into_bytes(),
+            boundary,
+        ];
+        for frame in frames {
+            let mut raw = fixture.initialize().await;
+            let _ = raw.get_mut().write_all(&frame).await;
+            assert_fixture_closed(raw).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn enrolled_test_intake_classifies_bad_arguments_and_default_uses_legacy() {
+        for active in [true, false] {
+            // The default legacy path does not require Linux credentials.
+            let fixture = EnrollmentFixture::start(active, active.then_some(ENROLLED_PEER));
+            let mut raw = fixture.initialize().await;
+            let values: &[_] = if active {
+                &["null", "false", "[]", "1", "\"private-fixture-value\""]
+            } else {
+                &["null"]
+            };
+            for arguments in values {
+                // JSON decoding recognizes the escaped field. Classify the value
+                // on the wire before the SDK can normalize null to absent.
+                let frame = format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"list_hosts","\u0061rguments":{arguments}}}}}"#,
+                );
+                raw.get_mut()
+                    .write_all(format!("{frame}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let response = receive_fixture(&mut raw).await;
+                if active {
+                    assert_redacted_invalid(&response);
+                } else {
+                    assert!(response["result"].is_object());
+                }
+            }
+            let list = exchange_fixture(
+                &mut raw,
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            )
+            .await;
+            let tools = list["result"]["tools"].as_array().unwrap();
+            assert!(tools.iter().any(|tool| tool["name"] == "list_hosts"));
+            assert!(!tools.iter().any(|tool| tool["name"] == "vm_list"));
+            let response = exchange_fixture(
+                &mut raw,
+                json!({
+                    "jsonrpc":"2.0","id":2,"method":"tools/call",
+                    "params":{"name":"vm_list","arguments":{}}
+                }),
+            )
+            .await;
+            assert_redacted_invalid(&response);
+            fixture.finish().await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn installed_intake_uses_kernel_credentials_for_enrolled_strict_frames() {
+        let uid = crate::unix_ffi::effective_uid();
+        let gid = crate::unix_ffi::effective_gid();
+        if !(1000..u32::MAX).contains(&uid) || matches!(gid, 0 | u32::MAX) {
+            // Privileged or system-account runners can exercise refusal. The
+            // positive handshake requires an eligible non-root Linux runner.
+            let fixture = EnrollmentFixture::start_kernel(enrollment::selection(true));
+            if uid == enrollment::UID {
+                // The acceptor allows this UID. Authenticate to reach the GID check.
+                assert_fixture_closed(fixture.connect('a').await).await;
+            } else {
+                fixture.assert_uid_rejected().await;
+            }
+            fixture.finish().await;
+            return;
+        }
+
+        let fixture = EnrollmentFixture::start_kernel(Some(enrollment::active_for_peer(uid, gid)));
+        assert_fixture_closed(fixture.connect('b').await).await;
+        let mut raw = fixture.initialize().await;
+        let response = exchange_fixture(
+            &mut raw,
+            json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"list_hosts","arguments":null}
+            }),
+        )
+        .await;
+        assert_redacted_invalid(&response);
+        drop(raw);
+        assert_strict_frame_refusals(&fixture).await;
+        fixture.finish().await;
+
+        // A foreign UID fails at accept. A foreign GID for the enrolled UID
+        // fails after the valid preamble reaches the enrollment gate.
+        let other_uid = if uid == 1000 { 1001 } else { 1000 };
+        let other_gid = if gid == 1002 { 1003 } else { 1002 };
+        let fixture =
+            EnrollmentFixture::start_kernel(Some(enrollment::active_for_peer(other_uid, gid)));
+        fixture.assert_uid_rejected().await;
+        fixture.finish().await;
+        let fixture =
+            EnrollmentFixture::start_kernel(Some(enrollment::active_for_peer(uid, other_gid)));
+        assert_fixture_closed(fixture.connect('a').await).await;
+        fixture.finish().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn installed_kernel_intake_keeps_absent_and_disabled_enrollment_opaque() {
+        for selection in [None, enrollment::selection(false)] {
+            let fixture = EnrollmentFixture::start_kernel(selection);
+            let mut raw = fixture.initialize().await;
+            let response = exchange_fixture(
+                &mut raw,
+                json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"list_hosts","arguments":null}
+                }),
+            )
+            .await;
+            assert!(response["result"].is_object());
+            assert_redacted_invalid(
+                &exchange_fixture(
+                    &mut raw,
+                    json!({
+                        "jsonrpc":"2.0","id":2,"method":"tools/call",
+                        "params":{"name":"vm_list","arguments":{}}
+                    }),
+                )
+                .await,
+            );
+            fixture.finish().await;
+        }
+    }
+
     #[tokio::test]
     async fn rejected_peer_then_sdk_initialize_and_fatal_listener_error() {
         use sha2::{Digest, Sha256};
