@@ -35,6 +35,12 @@ fn recovered_floor_equality_behind_and_invalid_latch() {
 }
 
 #[test]
+fn sampling_entry_point_refuses_invalid_recovered_floor() {
+    let clock = HostClock::new(MAX_TIME_MS + 1);
+    assert_eq!(clock.sample_ms(), Err(ClockError::InvalidTime));
+}
+
+#[test]
 fn accepted_wall_range_and_invalid_range_latch() {
     for wall in [0, MAX_TIME_MS] {
         assert_eq!(sample(&HostClock::new(wall), pair(wall, 0, 0)), Ok(wall));
@@ -74,6 +80,16 @@ fn duration_conversion_checks_underflow_overflow_and_later_elapsed() {
     assert_eq!(
         observation(UNIX_EPOCH + ms(42), ms(3), ms(7)),
         Ok(pair(42, 7, 4))
+    );
+}
+
+#[test]
+fn duration_truncates_fraction_at_the_u64_millisecond_limit() {
+    let limit = Duration::from_millis(u64::MAX);
+    assert_eq!(millis(limit + Duration::from_nanos(999_999)), Ok(u64::MAX));
+    assert_eq!(
+        millis(limit + Duration::from_millis(1)),
+        Err(ClockError::InvalidTime)
     );
 }
 

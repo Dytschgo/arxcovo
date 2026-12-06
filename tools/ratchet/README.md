@@ -189,6 +189,13 @@ red time.
   `MAX_SESSIONS` bounds and rotation, the single-slot `hash_slot` concurrency
   fence, constant-time CSRF verification, renewal, and revocation without
   platform exclusions.
+
+  `cluster-checked-clock` measures `millis`, `observation`, `validate`, and
+  the `CheckedClock` implementation of `sample_ms` in
+  `crates/arxd/src/cluster/consensus/checked_clock.rs` across three Windows
+  shards. The `cluster::consensus::checked_clock::tests::` library judge
+  covers duration conversion, UTC range checks, and the sampling bracket.
+
   `cluster-enrollment-code-fence` measures
   `crates/arxd/src/cluster/enrollment/code.rs` with `cargo test -p arxd --lib
   cluster::enrollment::` across three Windows shards, covering join-code
