@@ -29,11 +29,11 @@ impl InstalledRoute {
         })
     }
 
-    pub(crate) fn inventory(
+    pub(crate) fn inventory<L: ServerHandler>(
         &self,
-        local: crate::mcp::Inventory,
+        local: L,
         vm: VmInventory,
-    ) -> InstalledInventory {
+    ) -> InstalledInventory<L> {
         InstalledInventory {
             local,
             vm,
@@ -42,13 +42,13 @@ impl InstalledRoute {
     }
 }
 
-pub(crate) struct InstalledInventory {
-    local: crate::mcp::Inventory,
+pub(crate) struct InstalledInventory<L> {
+    local: L,
     vm: VmInventory,
     controls: Arc<InstalledControls>,
 }
 
-impl ServerHandler for InstalledInventory {
+impl<L: ServerHandler> ServerHandler for InstalledInventory<L> {
     fn get_info(&self) -> ServerConfig {
         self.local.get_info()
     }

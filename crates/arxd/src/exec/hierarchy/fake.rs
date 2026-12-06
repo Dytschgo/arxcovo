@@ -52,7 +52,7 @@ struct Op {
     name: Vec<u8>,
     bytes: Vec<u8>,
 }
-type Hook = Box<dyn FnMut(&mut Model, &Op)>;
+type Hook = Box<dyn FnMut(&mut Model, &Op) + Send>;
 struct Model {
     nodes: Vec<Node>,
     log: Vec<Op>,
@@ -235,6 +235,11 @@ impl Fake {
             }
             _ => panic!("unknown owner setup fixture"),
         }
+    }
+    pub(crate) fn owner_tree(&self, runs: Dir, name: &[u8]) -> Dir {
+        let run = self.leaf(runs.0, name);
+        self.leaf(run, b"descendant");
+        Dir(run)
     }
     fn prepared(&self) -> usize {
         self.0.borrow_mut().child(1, b"runs")

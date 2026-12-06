@@ -83,6 +83,7 @@ struct Injected {
     owner_profile: bool,
     /// ADR 0091: Linux main-login owner profile, client UID `1000`.
     linux_owner: bool,
+    linux_owner_hardware: Option<super::super::owner_linux::backend::Installed>,
     /// ADR 0086 PR 5: name an owner VM config the service must never open.
     owner_vm: bool,
     local_frames: FramePolicy,
@@ -122,6 +123,9 @@ impl Hooks for Injected {
                 v["dashboard"] = serde_json::json!({ "listen": dashboard.listen.to_string() });
                 (Layout::for_test(Platform::Windows), v)
             }
+            None if self.owner.is_some() => {
+                (Layout::for_test(Platform::Windows), windows_fixture())
+            }
             None => (Layout::for_test(Platform::Linux), fixture()),
         };
         v["agents"][0]["token_sha256"] =
@@ -139,7 +143,7 @@ impl Hooks for Injected {
             v["workspace"] = "/var/lib/arxcovo-work".into();
             v["rights"] = "standard".into();
             v["granted_batch_right"] = false.into();
-        } else if self.owner_profile {
+        } else if self.owner_profile || self.owner.is_some() {
             let owner = crate::service::owner_worker::tests::OWNER;
             v.as_object_mut().unwrap().remove("build_account");
             v["owner"] = serde_json::json!({"identity":owner});
@@ -149,6 +153,10 @@ impl Hooks for Injected {
             }
             v["client"]["identity"] = owner.into();
             v["granted_batch_right"] = false.into();
+        }
+        if let Some(hardware) = &self.linux_owner_hardware {
+            let config = hardware.configuration(&layout);
+            return Ok((layout, config));
         }
         let config = ServiceConfig::parse_inventory(
             &serde_json::to_vec(&v).unwrap(),
@@ -172,10 +180,21 @@ impl Hooks for Injected {
     }
     fn bind(&self, _: &Layout, client: String) -> Result<Listener, ExitCode> {
         self.event("bind")?;
-        if self.linux_owner && client != "1000" {
+        if self.linux_owner && self.linux_owner_hardware.is_none() && client != "1000" {
             return Err(ExitCode::Endpoint);
         }
         Listener::bind(&self.endpoint).map_err(|_| ExitCode::Endpoint)
+    }
+    fn linux_owner_backend(
+        &self,
+        layout: &Layout,
+        config: &ServiceConfig,
+        stop: &crate::development::Cancellation,
+    ) -> Result<super::super::linux_owner_execution::Qualified, ExecutionUnavailable> {
+        self.linux_owner_hardware
+            .as_ref()
+            .ok_or(ExecutionUnavailable::OwnerSessionAbsent)?
+            .qualify(layout, config, stop)
     }
     fn preflight(&self, layout: &Layout, config: &ServiceConfig) -> ExecutionUnavailable {
         if self.linux_owner {
@@ -247,6 +266,7 @@ fn injected(dir: &std::path::Path, failure: Option<&'static str>) -> Injected {
         owner: None,
         owner_profile: false,
         linux_owner: false,
+        linux_owner_hardware: None,
         owner_vm: false,
         local_frames: FramePolicy::Opaque,
         installed_vm: None,

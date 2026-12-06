@@ -13,6 +13,8 @@ use std::sync::Arc;
 mod activity_tests;
 #[cfg(test)]
 mod discovery_tests;
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) mod linux_owner;
 pub(crate) mod vm;
 #[derive(Clone)]
 pub struct Inventory {
@@ -332,6 +334,10 @@ impl ServerHandler for Inventory {
         {
             return owner_vm(owner, self.principal.as_ref(), request, context).await;
         }
+        #[cfg(any(test, target_os = "linux"))]
+        let linux_execution = self.linux_owner_capability(&request).await?;
+        #[cfg(not(any(test, target_os = "linux")))]
+        let linux_execution = None;
         let observation = self.discovery_observation_for(label)?;
         if let Some(owner) = &self.activity.owner_execution
             && matches!(label, "run_command" | "discover_tools")
@@ -376,7 +382,7 @@ impl ServerHandler for Inventory {
             completed(&mut admission);
             return Err(ErrorData::invalid_params("unknown tool or arguments", None));
         }
-        self.call_list_hosts(id, &mut admission)
+        self.call_list_hosts(id, &mut admission, linux_execution)
     }
 }
 
@@ -408,9 +414,39 @@ impl Inventory {
         }
     }
 
+    #[cfg(any(test, target_os = "linux"))]
+    async fn linux_owner_capability(
+        &self,
+        request: &CallToolRequestParams,
+    ) -> Result<Option<serde_json::Value>, ErrorData> {
+        let Some(owner) = &self.activity.linux_owner_execution else {
+            return Ok(None);
+        };
+        match request.name.as_ref() {
+            "run_command" | "discover_tools" => Err(ErrorData::internal_error(
+                "local authentication context unavailable",
+                None,
+            )),
+            "list_hosts"
+                if request
+                    .arguments
+                    .as_ref()
+                    .is_none_or(serde_json::Map::is_empty) =>
+            {
+                Ok(Some(owner.capability().await))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn discovery_observation_for(&self, label: &str) -> Result<Option<(u64, u64)>, ErrorData> {
+        #[cfg(any(test, target_os = "linux"))]
+        let linux_owner = self.activity.linux_owner_execution.is_some();
+        #[cfg(not(any(test, target_os = "linux")))]
+        let linux_owner = false;
         if label == "discover_tools"
-            && (self.activity.dedicated.is_some()
+            && (linux_owner
+                || self.activity.dedicated.is_some()
                 || self.activity.owner_execution.is_some()
                 || self.execution.is_some())
         {
@@ -677,6 +713,7 @@ impl Inventory {
         &self,
         id: i64,
         admission: &mut Option<crate::development::Admission>,
+        linux_execution: Option<serde_json::Value>,
     ) -> Result<CallToolResponse, ErrorData> {
         let host_id = self.activity.host_id().map_err(|_| unavailable())?;
         let mut system = sysinfo::System::new();
@@ -722,6 +759,20 @@ impl Inventory {
             value["hosts"][0]["tools"] = cache.tools;
             value["hosts"][0]["tools_observed_at"] = json!(cache.observed_at_ms);
             value["hosts"][0]["last_observed_identity"] = cache.observed_identity;
+        }
+        if let Some(execution) = linux_execution {
+            let host = &mut value["hosts"][0];
+            let available = execution["available"] == true;
+            host["execution_available"] = json!(available);
+            host["execution_unavailable_reason"] = json!(execution["reason"].as_str());
+            if host["tool_discovery"] != "cached" {
+                host["tool_discovery"] = json!(if available {
+                    "discover_tools"
+                } else {
+                    "unavailable"
+                });
+            }
+            host["execution"] = execution;
         }
         self.activity
             .finish(id, "succeeded")

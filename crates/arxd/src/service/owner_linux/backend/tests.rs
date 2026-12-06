@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::Arc,
 };
 
 const WORKSPACE: &str = "/synthetic-owner-workspace";
@@ -24,6 +25,7 @@ const RIGHTS: &str = r#"{"rights":{"no_new_privs":true,"sudo":"absent"}}"#;
 enum Login {
     Valid,
     Missing,
+    Root,
     UidChanged,
     GidChanged,
 }
@@ -53,6 +55,7 @@ impl Resolver for LocalAccounts {
         self.lookups.set(count + 1);
         let (uid, gid) = match self.login.get() {
             Login::Valid => (OWNER, GROUP),
+            Login::Root => (0, 0),
             Login::Missing => return Err(Error::AccountMissing),
             Login::UidChanged => (OWNER + 1, GROUP),
             Login::GidChanged => (OWNER, GROUP + 1),
@@ -110,6 +113,7 @@ struct Fixture {
     probe_failure: Cell<Option<RunError>>,
     residue_after_probe: Cell<bool>,
     stop_probe: Cell<bool>,
+    installed: Option<Installed>,
 }
 
 impl Fixture {
@@ -138,6 +142,7 @@ impl Fixture {
             probe_failure: Cell::new(None),
             residue_after_probe: Cell::new(false),
             stop_probe: Cell::new(false),
+            installed: None,
         })
     }
     fn configuration(&self, layout: &Layout) -> ServiceConfig {
@@ -154,14 +159,19 @@ impl Fixture {
         )
         .unwrap()
     }
-    fn open(self: &Rc<Self>, shutdown: &Cancellation) -> Result<Backend<Rc<Self>>, Unavailable> {
+    fn open(
+        self: &Rc<Self>,
+        shutdown: &Cancellation,
+    ) -> Result<Backend<FixtureHost<Rc<Self>>>, Unavailable> {
         let layout = Layout::for_test(Platform::Linux);
         let config = self.configuration(&layout);
-        start_with(self.clone(), layout, config, shutdown)
+        start_with(FixtureHost(self.clone()), layout, config, shutdown)
     }
 }
 
-impl Host for Rc<Fixture> {
+struct FixtureHost<T>(T);
+
+impl<T: std::ops::Deref<Target = Fixture>> Host for FixtureHost<T> {
     type Fs = Fake;
     type Resolver = LocalAccounts;
     type Clock = ManualClock;
@@ -170,19 +180,19 @@ impl Host for Rc<Fixture> {
     type Runner = exec::OwnerConfig;
 
     fn fs(&self) -> &Fake {
-        &self.fs
+        &self.0.fs
     }
     fn resolver(&self) -> &LocalAccounts {
-        &self.resolver
+        &self.0.resolver
     }
     fn clock(&self) -> &ManualClock {
-        &self.clock
+        &self.0.clock
     }
     fn effective_gid(&self) -> u32 {
-        self.effective_gid.get()
+        self.0.effective_gid.get()
     }
     fn read_only(&self, dir: &Dir) -> FsResult<bool> {
-        if self.mounts_ok.get() {
+        if self.0.mounts_ok.get() {
             Ok(dir.0 == 0)
         } else {
             Err(FsError::Io)
@@ -192,26 +202,26 @@ impl Host for Rc<Fixture> {
         assert_eq!(layout.platform(), Platform::Linux);
         Ok(Held {
             handle: (),
-            facts: vec![self.layout.get().ok_or(PREFLIGHT)?, (1, 4, 0, 0, 0o40700)],
+            facts: vec![self.0.layout.get().ok_or(PREFLIGHT)?, (1, 4, 0, 0, 0o40700)],
         })
     }
     fn workspace(&self, path: &Path, uid: u32) -> Result<Held<Stamp, Stamp>, Unavailable> {
         assert_eq!(path, Path::new(WORKSPACE));
         assert_eq!(uid, OWNER);
-        let facts = self.workspace.get();
+        let facts = self.0.workspace.get();
         Ok(Held {
             handle: facts,
             facts,
         })
     }
     fn cgroup_stamp(&self, dir: &Dir) -> FsResult<(u64, u64)> {
-        if dir.0 == 3 && self.swap_runs_after_admission_stamp.replace(false) {
-            self.replaced.set(Some(self.fs.owner_swap_runs()));
+        if dir.0 == 3 && self.0.swap_runs_after_admission_stamp.replace(false) {
+            self.0.replaced.set(Some(self.0.fs.owner_swap_runs()));
         }
         Ok((3, dir.0 as u64))
     }
     fn runner(&self, config: exec::OwnerConfig) -> Result<Self::Runner, Unavailable> {
-        assert_eq!(self.fs.owner_mutations(), (0, false));
+        assert_eq!(self.0.fs.owner_mutations(), (0, false));
         assert_eq!((config.uid, config.gid), (OWNER, GROUP));
         assert_ne!(config.uid, CLIENT);
         assert_eq!(
@@ -228,13 +238,13 @@ impl Host for Rc<Fixture> {
             Some("/synthetic-owner-bin")
         );
         assert!(!config.admin);
-        if self.swap_unit_before_setup.get() {
-            self.replaced.set(Some(self.fs.owner_swap_unit()));
+        if self.0.swap_unit_before_setup.get() {
+            self.0.replaced.set(Some(self.0.fs.owner_swap_unit()));
         }
         Ok(config)
     }
     fn residue(&self, _: &Self::Runner) -> bool {
-        self.residue.get()
+        self.0.residue.get()
     }
     fn invoke(
         &self,
@@ -242,16 +252,16 @@ impl Host for Rc<Fixture> {
         target: Target<'_, Stamp, Dir>,
         invocation: LinuxOwnerInvocation<'_>,
         spec: &RunSpec,
-        _: &Cancellation,
+        cancel: &Cancellation,
         shutdown: &Cancellation,
     ) -> Result<RunResult, LinuxOwnerRunFailure> {
-        let (mutations, killed) = self.fs.owner_mutations();
+        let (mutations, killed) = self.0.fs.owner_mutations();
         assert!(mutations >= 4 && killed);
         assert_eq!(spec.executable, Layout::for_test(Platform::Linux).binary());
         assert_eq!(*target.workspace, (1, 10, OWNER, GROUP, 0o40700));
         assert_eq!(target.runs.0, 3, "invocation uses the verified object");
         assert_eq!((runner.uid, runner.gid), (OWNER, GROUP));
-        let mut calls = self.calls.borrow_mut();
+        let mut calls = self.0.calls.borrow_mut();
         assert!(calls.len() < 16);
         calls.push(Invocation {
             phase: invocation.phase,
@@ -262,28 +272,33 @@ impl Host for Rc<Fixture> {
             assert_eq!(calls.len(), 1);
             assert_eq!(spec.arguments, ["tool-probe"]);
             assert!(spec.cwd.as_os_str().is_empty());
-            if self.stop_probe.get() {
+            if self.0.stop_probe.get() {
                 shutdown.cancel();
             }
-            if self.residue_after_probe.get() {
-                self.residue.set(true);
+            if self.0.residue_after_probe.get() {
+                self.0.residue.set(true);
             }
-            if let Some(phase) = self.probe_failure.take() {
+            if let Some(phase) = self.0.probe_failure.take() {
                 return Err(LinuxOwnerRunFailure {
                     phase,
                     observed: LinuxOwnerObservation::default(),
                 });
             }
             return Ok(self
+                .0
                 .probe_result
                 .borrow_mut()
                 .take()
                 .unwrap_or_else(|| probe(None)));
         }
         assert_eq!(invocation.environment, &runner.environment);
-        self.effects.set(self.effects.get() + 1);
-        self.residue.set(self.residue_after_work.get());
-        self.work_result
+        if let Some(installed) = &self.0.installed {
+            return installed.invoke(&self.0, *target.runs, spec, cancel, shutdown);
+        }
+        self.0.effects.set(self.0.effects.get() + 1);
+        self.0.residue.set(self.0.residue_after_work.get());
+        self.0
+            .work_result
             .borrow_mut()
             .take()
             .unwrap_or_else(|| Ok(finished()))
@@ -649,7 +664,7 @@ fn linux_owner_mechanism_withholds_both_streams_and_discovery_on_first_bad_termi
             assert_eq!(
                 receipt["cleanup_confirmed"],
                 match edge {
-                    "false-cleanup" => json!(false),
+                    "false-cleanup" | "residue" => json!(false),
                     "missing-cleanup" => Value::Null,
                     _ => json!(true),
                 }
@@ -765,7 +780,12 @@ fn linux_owner_mechanism_rechecks_bound_credential_before_hierarchy_writes() {
     let layout = Layout::for_test(Platform::Linux);
     let config = fixture.configuration(&layout);
     fixture.resolver.login.set(Login::GidChanged);
-    let result = start_with(fixture.clone(), layout, config, &Cancellation::default());
+    let result = start_with(
+        FixtureHost(fixture.clone()),
+        layout,
+        config,
+        &Cancellation::default(),
+    );
     assert_eq!(result.err(), Some(Unavailable::AccountIdentityChanged));
     assert!(fixture.calls.borrow().is_empty());
     assert_eq!(fixture.fs.owner_mutations(), (0, false));
@@ -810,4 +830,157 @@ fn linux_owner_mechanism_detects_runs_replacement_between_admission_and_invocati
     );
     assert_eq!(fixture.effects.get(), 0);
     assert_eq!(backend.preflight(), Err(Unavailable::Quarantined));
+}
+
+/// Installed listener fixture using the real pinned admission domain with an
+/// in-memory kernel and an observable workload.
+#[derive(Clone)]
+pub(in crate::service) struct Installed {
+    pub scenario: Scenario,
+    pub entered: Arc<tokio::sync::Notify>,
+    pub invocations: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::service) enum Scenario {
+    Ready,
+    Root,
+    ClientMismatch,
+    Elevated,
+    Workspace,
+    CancelBeforeSpawn,
+    Cancel { cleanup: bool },
+    CleanupUnconfirmed,
+}
+
+impl Installed {
+    pub fn new(scenario: Scenario) -> Self {
+        Self {
+            scenario,
+            entered: Arc::default(),
+            invocations: Arc::default(),
+        }
+    }
+
+    pub fn configuration(&self, layout: &Layout) -> ServiceConfig {
+        use sha2::{Digest, Sha256};
+        ServiceConfig::from_linux_owner_request(
+            &LinuxOwnerRequest {
+                owner_account: "owner",
+                client_account: if matches!(self.scenario, Scenario::ClientMismatch) {
+                    "client"
+                } else {
+                    "owner"
+                },
+                workspace: WORKSPACE,
+                environment: &[("PATH".into(), "/synthetic-owner-bin".into())],
+                agents: &[
+                    (
+                        "test".into(),
+                        hex::encode(Sha256::digest("a".repeat(64).as_bytes())),
+                    ),
+                    (
+                        "other".into(),
+                        hex::encode(Sha256::digest("b".repeat(64).as_bytes())),
+                    ),
+                ],
+            },
+            layout,
+            &Fixture::new().resolver,
+        )
+        .unwrap()
+    }
+
+    pub fn qualify(
+        &self,
+        layout: &Layout,
+        config: &ServiceConfig,
+        stop: &Cancellation,
+    ) -> Result<crate::service::linux_owner_execution::Qualified, Unavailable> {
+        let mut fixture = Rc::try_unwrap(Fixture::new()).ok().unwrap();
+        match self.scenario {
+            Scenario::Root => fixture.resolver.login.set(Login::Root),
+            Scenario::Elevated => {
+                let mut result = probe(None);
+                result.stdout.head = String::from_utf8(result.stdout.head)
+                    .unwrap()
+                    .replace(r#""no_new_privs":true"#, r#""no_new_privs":false"#)
+                    .into_bytes();
+                fixture.probe_result.replace(Some(result));
+            }
+            Scenario::Workspace => fixture.workspace.set((1, 10, OWNER, GROUP, 0o40777)),
+            Scenario::ClientMismatch => {
+                panic!("a different client must not qualify an owner backend")
+            }
+            _ => {}
+        }
+        fixture.installed = Some(self.clone());
+        start_with(
+            FixtureHost(Box::new(fixture)),
+            layout.clone(),
+            config.clone(),
+            stop,
+        )
+        .map(Into::into)
+    }
+
+    fn invoke(
+        &self,
+        fixture: &Fixture,
+        runs: Dir,
+        spec: &RunSpec,
+        cancel: &Cancellation,
+        shutdown: &Cancellation,
+    ) -> Result<RunResult, LinuxOwnerRunFailure> {
+        use std::sync::atomic::Ordering;
+        if matches!(self.scenario, Scenario::CancelBeforeSpawn) {
+            self.wait_for_cancellation(cancel, shutdown);
+            return Err(LinuxOwnerRunFailure {
+                phase: RunError::NotStarted(NotStarted::Cancelled),
+                observed: LinuxOwnerObservation::default(),
+            });
+        }
+        self.invocations.fetch_add(1, Ordering::AcqRel);
+        if spec.arguments == ["tool-probe"] {
+            return Ok(probe(Some("cargo 1.95.0")));
+        }
+        assert_eq!(&spec.arguments[..4], ["exec-child", "tool", "cargo", ""]);
+        let mut result = finished();
+        if let Scenario::Cancel { cleanup } = self.scenario {
+            let name = b"arx-17-1";
+            let run = fixture.fs.owner_tree(runs, name);
+            self.wait_for_cancellation(cancel, shutdown);
+            let fs = &fixture.fs;
+            let events = || fs.read(&run, "cgroup.events", 4096).unwrap();
+            assert!(events().starts_with(b"populated 1"));
+            if cleanup {
+                fs.write(&run, "cgroup.kill", b"1").unwrap();
+                // The kernel model clears its descendant processes after
+                // two populated observations of a recursive kill.
+                assert!((0..3).any(|_| events().starts_with(b"populated 0")));
+                fs.rmdir(&run, b"descendant").unwrap();
+                fs.rmdir(&runs, name).unwrap();
+            }
+            result.outcome = Outcome::Cancelled;
+            result.exit_code = None;
+            result.tree_cleanup_confirmed = cleanup;
+        } else if matches!(self.scenario, Scenario::CleanupUnconfirmed) {
+            fixture.fs.owner_tree(runs, b"arx-17-1");
+            result.tree_cleanup_confirmed = false;
+        }
+        Ok(result)
+    }
+
+    fn wait_for_cancellation(&self, cancel: &Cancellation, shutdown: &Cancellation) {
+        self.entered.notify_one();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !cancel.is_cancelled() && !shutdown.is_cancelled() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the request did not cancel"
+            );
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+        assert!(cancel.is_cancelled() && !shutdown.is_cancelled());
+    }
 }

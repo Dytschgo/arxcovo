@@ -324,6 +324,23 @@ fn start_with<H: Host>(
 }
 
 impl<H: Host> Backend<H> {
+    pub(in crate::service) fn owner(&self) -> LinuxOwnerCredential {
+        self.owner
+    }
+
+    pub(in crate::service) fn matches_service(
+        &self,
+        layout: &Layout,
+        config: &ServiceConfig,
+    ) -> bool {
+        self.layout == *layout
+            && self.config.serialized(false).is_ok_and(|expected| {
+                config
+                    .serialized(false)
+                    .is_ok_and(|actual| actual == expected)
+            })
+    }
+
     fn gate(&self) -> Result<MutexGuard<'_, Option<Unavailable>>, Unavailable> {
         match self.gate.try_lock() {
             Ok(gate) => Ok(gate),
@@ -576,3 +593,6 @@ pub(in crate::service) mod native;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(in crate::service) use tests::{Installed, Scenario};
