@@ -22,6 +22,12 @@ TESTS = tuple(PREFIX + name for name in NAMES)
 S6 = "s6_probe_bounded_order_root_cwd_and_deadline"
 L8 = "exec::hierarchy::linux::tests::l8_unprivileged_hardening_zero_changes"
 LIMIT = 2 * 1024 * 1024
+# Leave one minute of the 14-minute workflow timeout for setup and teardown.
+HARNESS_SECONDS = 13 * 60
+INCREMENTAL_TEST_SECONDS = 75
+L8_SECONDS = 15
+FINAL_S6_SECONDS = 20
+FINAL_BASELINE_RESERVE = INCREMENTAL_TEST_SECONDS + L8_SECONDS + FINAL_S6_SECONDS
 BINARIES = {"arxd": ("arxd", ("--lib",)),
             "unix_shim": ("arxd::unix_shim", ("--test", "unix_shim"))}
 
@@ -259,7 +265,7 @@ def execute(root, runner=run_bounded):
         apply(originals[change["target"]], change)
     tracked(root, runner)
     before = fingerprint(root)
-    deadline = time.monotonic() + 480
+    deadline = time.monotonic() + HARNESS_SECONDS
     outcome = "complete"
 
     def budget(seconds, reserve=0):
@@ -268,14 +274,14 @@ def execute(root, runner=run_bounded):
     def baseline(label, first=False):
         if fingerprint(root) != before:
             raise GuardError("source_changed")
-        code, output, elapsed = runner(command(), root, budget(180 if first else 50))
+        code, output, elapsed = runner(command(), root, budget(180 if first else INCREMENTAL_TEST_SECONDS))
         observed = baseline_result(code, output)
         emit(label + "_library", "passed", seconds=elapsed,
              inherited_nnp=observed["inherited_nnp"], source_sha256=before)
-        code, output, elapsed = runner(command(L8), root, budget(15))
+        code, output, elapsed = runner(command(L8), root, budget(L8_SECONDS))
         observed = baseline_result(code, output, (L8,))
         emit(label + "_L8", observed["L8"], seconds=elapsed)
-        code, output, elapsed = runner(command(S6, "unix_shim"), root, budget(60 if first else 20))
+        code, output, elapsed = runner(command(S6, "unix_shim"), root, budget(60 if first else FINAL_S6_SECONDS))
         baseline_result(code, output, (S6,), "unix_shim")
         if fingerprint(root) != before:
             raise GuardError("source_changed")
@@ -290,7 +296,9 @@ def execute(root, runner=run_bounded):
                 break
             try:
                 with mutated(root, originals, row):
-                    code, output, elapsed = runner(command(row["assertion"], row["binary"]), root, budget(35, 85))
+                    code, output, elapsed = runner(
+                        command(row["assertion"], row["binary"]), root,
+                        budget(INCREMENTAL_TEST_SECONDS, FINAL_BASELINE_RESERVE))
                     result = classify(code, output, row["assertion"], row["binary"])
                 emit(row["mutation"], result, seconds=elapsed, exit=code)
                 if result != "killed":
