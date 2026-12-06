@@ -13,8 +13,9 @@ use rustix::{
     io::Errno,
     net::{
         AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
-        SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags,
-        SocketType, UCred, getpeername, getsockname, recvmsg, sendmsg, socketpair, sockopt,
+        SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrAny, SocketAddrUnix,
+        SocketFlags, SocketType, UCred, getpeername, getsockname, recvmsg, sendmsg, socketpair,
+        sockopt,
     },
     process::{Gid, Pid, PidfdFlags, Uid, getppid, pidfd_open},
 };
@@ -28,11 +29,22 @@ use std::{
 const CONTROL_SIZE: usize = rustix::cmsg_space!(ScmCredentials(1), ScmRights(MAX_RIGHTS));
 
 pub(in crate::vm) struct Wait<'a> {
-    pub(in crate::vm) until: Instant,
-    pub(in crate::vm) cancelled: &'a dyn Fn() -> bool,
+    until: Instant,
+    cancelled: &'a dyn Fn() -> bool,
+    #[cfg(test)]
+    after_poll: Option<&'a dyn Fn()>,
 }
 
-impl Wait<'_> {
+impl<'a> Wait<'a> {
+    pub(in crate::vm) fn new(until: Instant, cancelled: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            until,
+            cancelled,
+            #[cfg(test)]
+            after_poll: None,
+        }
+    }
+
     pub(super) fn check(&self) -> io::Result<()> {
         if (self.cancelled)() {
             return Err(io::Error::new(
@@ -64,7 +76,14 @@ impl Wait<'_> {
                 .map_err(io::Error::other)?,
         };
         let mut fds = [PollFd::from_borrowed_fd(fd, events)];
-        match poll(&mut fds, Some(&timeout)) {
+        let result = poll(&mut fds, Some(&timeout));
+        #[cfg(test)]
+        if result.is_ok()
+            && let Some(after_poll) = self.after_poll
+        {
+            after_poll();
+        }
+        match result {
             Ok(_) | Err(Errno::INTR) => self.check(),
             Err(error) => Err(error.into()),
         }
@@ -130,16 +149,22 @@ impl Session {
 pub(in crate::vm) struct BootstrapChannel(OwnedFd);
 
 impl BootstrapChannel {
-    pub(in crate::vm) fn pair() -> io::Result<(Self, OwnedFd)> {
+    /// Returns the actor, the child fd for remap, and its kernel socket
+    /// cookie for the same child's protected enrollment.
+    pub(in crate::vm) fn pair() -> io::Result<(Self, OwnedFd, u64)> {
         let (actor, child) = socketpair(
             AddressFamily::UNIX,
             SocketType::SEQPACKET,
             SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
             None,
         )?;
+        if !is_unnamed_pair(child.as_fd(), SocketType::SEQPACKET)? {
+            return Err(invalid("bootstrap pair must start unnamed"));
+        }
+        let child_cookie = sockopt::socket_cookie(&child)?;
         sockopt::set_socket_passcred(&actor, true)?;
         sockopt::set_socket_passcred(&child, true)?;
-        Ok((Self(actor), child))
+        Ok((Self(actor), child, child_cookie))
     }
 
     /// Accepts the original child object from clone; borrowing it keeps its
@@ -224,6 +249,7 @@ pub(super) struct ChildChannel<'a>(Link<BorrowedFd<'a>, OwnedFd>);
 impl<'a> ChildChannel<'a> {
     pub(super) fn inherit(
         fd: BorrowedFd<'a>,
+        child_cookie: u64,
         session: Session,
         parent: Pid,
         owner: OwnerIds,
@@ -239,7 +265,7 @@ impl<'a> ChildChannel<'a> {
             direct_parent: true,
         };
         peer.check(wait)?;
-        verify_endpoint(fd)?;
+        verify_endpoint(fd, child_cookie)?;
         Ok(Self(Link { fd, peer, session }))
     }
 
@@ -275,19 +301,43 @@ impl AwaitGo<'_> {
     }
 }
 
-pub(super) fn is_unnamed_pair(fd: BorrowedFd<'_>, kind: SocketType) -> rustix::io::Result<bool> {
-    let unnamed = |addr| SocketAddrUnix::try_from(addr).is_ok_and(|addr| addr.is_unnamed());
-    Ok(sockopt::socket_type(fd)? == kind
-        && unnamed(getsockname(fd)?)
-        && getpeername(fd)?.is_some_and(unnamed))
+fn is_unnamed_address(addr: &SocketAddrAny) -> bool {
+    // Linux returns only sa_family_t for an unnamed AF_UNIX address. Rustix
+    // 1.1.6's typed conversion can turn that into an empty abstract address.
+    addr.address_family() == AddressFamily::UNIX
+        && addr.addr_len() as usize == size_of::<libc::sa_family_t>()
 }
 
-fn verify_endpoint(fd: BorrowedFd<'_>) -> io::Result<()> {
+pub(super) fn is_unnamed_pair(fd: BorrowedFd<'_>, kind: SocketType) -> rustix::io::Result<bool> {
+    Ok(sockopt::socket_type(fd)? == kind
+        && is_unnamed_address(&getsockname(fd)?)
+        && getpeername(fd)?.as_ref().is_some_and(is_unnamed_address))
+}
+
+fn matches_autobind_name(addr: SocketAddrAny) -> bool {
+    SocketAddrUnix::try_from(addr).is_ok_and(|addr| {
+        addr.abstract_name().is_some_and(|name| {
+            name.len() == 5
+                && name
+                    .iter()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    })
+}
+
+fn verify_endpoint(fd: BorrowedFd<'_>, child_cookie: u64) -> io::Result<()> {
     let flags = fcntl_getfl(fd)?;
     if flags & OFlags::ACCMODE != OFlags::RDWR
         || !flags.contains(OFlags::NONBLOCK)
-        || !is_unnamed_pair(fd, SocketType::SEQPACKET)?
+        || sockopt::socket_type(fd)? != SocketType::SEQPACKET
         || !sockopt::socket_passcred(fd)?
+        || sockopt::socket_cookie(fd)? != child_cookie
+        || !is_unnamed_address(&getsockname(fd)?)
+        || !getpeername(fd)?.is_some_and(|addr| {
+            // The cookie identifies the child end of the fresh, connected
+            // socketpair. Setup can autobind its actor peer before inheritance.
+            is_unnamed_address(&addr) || matches_autobind_name(addr)
+        })
     {
         return Err(invalid("unexpected bootstrap control socket"));
     }

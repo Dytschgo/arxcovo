@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    BootstrapChannel, Link, OwnerIds, Packet, Peer, Session, Wait, packet, verify_endpoint,
+    BootstrapChannel, Link, OwnerIds, Packet, Peer, SendGo, Session, Wait, is_unnamed_address,
+    is_unnamed_pair, matches_autobind_name, packet, verify_endpoint,
 };
 use crate::vm::linux_bootstrap::{
     manifest::Layout,
@@ -9,12 +10,18 @@ use crate::vm::linux_bootstrap::{
     wire::{Binding, FRAME_SIZE, Record, Role, ready_policy},
 };
 use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
     fs::OFlags,
     io::{Errno, FdFlags, fcntl_dupfd_cloexec, fcntl_getfd},
-    net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg, sockopt},
+    net::{
+        AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix,
+        SocketFlags, SocketType, bind, connect, getpeername, getsockname, listen, sendmsg,
+        socket_with, socketpair, sockopt,
+    },
     process::{PidfdFlags, getgid, getpid, getuid, pidfd_open},
 };
 use std::{
+    cell::Cell,
     fs,
     io::{self, IoSlice},
     mem::MaybeUninit,
@@ -62,10 +69,98 @@ fn send_raw(fd: BorrowedFd<'_>, bytes: &[u8], fds: &[BorrowedFd<'_>]) {
 }
 
 #[test]
+fn raw_unix_address_length_distinguishes_unnamed_from_empty_abstract() {
+    for kind in [SocketType::SEQPACKET, SocketType::STREAM] {
+        let (_peer, endpoint) =
+            socketpair(AddressFamily::UNIX, kind, SocketFlags::CLOEXEC, None).unwrap();
+        assert!(is_unnamed_pair(endpoint.as_fd(), kind).unwrap());
+        let unnamed = getsockname(&endpoint).unwrap();
+        assert!(is_unnamed_address(&unnamed));
+        assert!(!matches_autobind_name(unnamed.clone()));
+        let converted = SocketAddrUnix::try_from(unnamed).unwrap();
+        // Pinned rustix 1.1.6 decodes Linux's family-only address as empty.
+        assert!(!converted.is_unnamed());
+        assert_eq!(converted.path_bytes(), None);
+        assert_eq!(converted.abstract_name(), Some(b"".as_slice()));
+    }
+
+    let empty: super::SocketAddrAny = SocketAddrUnix::new_abstract_name(b"").unwrap().into();
+    assert!(!is_unnamed_address(&empty));
+    assert!(!matches_autobind_name(empty));
+}
+
+#[test]
+fn inherited_control_accepts_only_its_enrolled_endpoint_after_autobind() {
+    let (actor, child, cookie) = BootstrapChannel::pair().unwrap();
+    verify_endpoint(child.as_fd(), cookie).unwrap();
+    send_raw(
+        actor.0.as_fd(),
+        &Record::Setup.encode(BINDING).unwrap(),
+        &[],
+    );
+    let actor_name = getpeername(&child).unwrap().unwrap();
+    assert!(!is_unnamed_address(&actor_name));
+    assert!(matches_autobind_name(actor_name.clone()));
+    let actor_name = SocketAddrUnix::try_from(actor_name).unwrap();
+    assert_eq!(actor_name.path_bytes(), None);
+    assert_eq!(actor_name.abstract_name().unwrap().len(), 5);
+    verify_endpoint(child.as_fd(), cookie).unwrap();
+
+    let (substitute_actor, substitute_child, _) = BootstrapChannel::pair().unwrap();
+    send_raw(substitute_actor.0.as_fd(), b"x", &[]);
+    assert!(matches_autobind_name(
+        getpeername(&substitute_child).unwrap().unwrap()
+    ));
+    assert!(verify_endpoint(substitute_child.as_fd(), cookie).is_err());
+    assert!(verify_endpoint(actor.0.as_fd(), cookie).is_err());
+
+    let seqpacket = || {
+        socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap()
+    };
+    let listener = seqpacket();
+    bind(&listener, &SocketAddrUnix::new_unnamed()).unwrap();
+    listen(&listener, 1).unwrap();
+    let connected = seqpacket();
+    connect(&connected, &getsockname(&listener).unwrap()).unwrap();
+    sockopt::set_socket_passcred(&connected, true).unwrap();
+    assert!(matches_autobind_name(
+        getpeername(&connected).unwrap().unwrap()
+    ));
+    assert!(verify_endpoint(connected.as_fd(), cookie).is_err());
+}
+
+#[test]
+fn unexpected_abstract_and_pathname_peers_are_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("actor.sock");
+    for address in [
+        SocketAddrUnix::new_abstract_name(b"explicit-bootstrap").unwrap(),
+        SocketAddrUnix::new(&path).unwrap(),
+    ] {
+        let (actor, child, cookie) = BootstrapChannel::pair().unwrap();
+        bind(&actor.0, &address).unwrap();
+        let bound = getpeername(&child).unwrap().unwrap();
+        assert!(!is_unnamed_address(&bound));
+        assert!(!matches_autobind_name(bound.clone()));
+        let converted = SocketAddrUnix::try_from(bound).unwrap();
+        assert_eq!(converted.abstract_name(), address.abstract_name());
+        assert_eq!(converted.path_bytes(), address.path_bytes());
+        assert!(!is_unnamed_pair(child.as_fd(), SocketType::SEQPACKET).unwrap());
+        assert!(verify_endpoint(child.as_fd(), cookie).is_err());
+    }
+}
+
+#[test]
 fn real_descriptors_arrive_cloexec_and_credentials_are_kernel_supplied() {
-    let (actor, child) = BootstrapChannel::pair().unwrap();
+    let (actor, child, cookie) = BootstrapChannel::pair().unwrap();
+    verify_endpoint(child.as_fd(), cookie).unwrap();
     for fd in [actor.0.as_fd(), child.as_fd()] {
-        verify_endpoint(fd).unwrap();
         assert!(fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC));
         assert!(
             rustix::fs::fcntl_getfl(fd)
@@ -86,10 +181,7 @@ fn real_descriptors_arrive_cloexec_and_credentials_are_kernel_supplied() {
             session: session(),
         },
     );
-    let wait = Wait {
-        until: Instant::now() + Duration::from_secs(5),
-        cancelled: &|| false,
-    };
+    let wait = Wait::new(Instant::now() + Duration::from_secs(5), &|| false);
     writer
         .send(Record::Setup, &[file.as_fd()], &wait, || Ok(()))
         .unwrap();
@@ -104,7 +196,7 @@ fn real_descriptors_arrive_cloexec_and_credentials_are_kernel_supplied() {
 
 #[test]
 fn refused_datagrams_release_all_rights_even_on_truncation() {
-    let (actor, child) = BootstrapChannel::pair().unwrap();
+    let (actor, child, _) = BootstrapChannel::pair().unwrap();
     let fixture = tempfile::NamedTempFile::new().unwrap();
     let fd = fixture.as_file().as_fd();
     let count = || {
@@ -161,7 +253,7 @@ fn refused_datagrams_release_all_rights_even_on_truncation() {
 
 #[test]
 fn binding_errors_replay_and_wrong_credentials_close_the_stage() {
-    let (actor, child) = BootstrapChannel::pair().unwrap();
+    let (actor, child, _) = BootstrapChannel::pair().unwrap();
     let ready = Record::Ready(ready_policy(Role::Qualifier));
     let peer = peer();
     for wrong in [
@@ -229,10 +321,7 @@ fn binding_errors_replay_and_wrong_credentials_close_the_stage() {
         peer,
         session: session(),
     };
-    let wait = Wait {
-        until: Instant::now() + Duration::from_secs(5),
-        cancelled: &|| false,
-    };
+    let wait = Wait::new(Instant::now() + Duration::from_secs(5), &|| false);
     let go = Record::Go.encode(BINDING).unwrap();
     send_raw(actor.0.as_fd(), &go, &[]);
     send_raw(actor.0.as_fd(), &go, &[]);
@@ -251,7 +340,7 @@ fn copied_endpoint_fixture() {
 
 #[test]
 fn copied_channel_does_not_authenticate_another_same_uid_pid() {
-    let (actor, child) = BootstrapChannel::pair().unwrap();
+    let (actor, child, _) = BootstrapChannel::pair().unwrap();
     let expected = peer();
     let copied = fcntl_dupfd_cloexec(&actor.0, 3).unwrap();
     let mut impostor = Command::new(std::env::current_exe().unwrap())
@@ -285,15 +374,10 @@ fn copied_channel_does_not_authenticate_another_same_uid_pid() {
 }
 
 #[test]
-fn every_stage_respects_deadline_and_cancellation_during_a_wait() {
-    let (actor, child) = BootstrapChannel::pair().unwrap();
+fn every_receive_stage_respects_deadline_and_cancellation_during_a_wait() {
+    let (_actor, child, _) = BootstrapChannel::pair().unwrap();
     let receiver = Link {
         fd: child,
-        peer: peer(),
-        session: session(),
-    };
-    let sender = Link {
-        fd: actor.0,
         peer: peer(),
         session: session(),
     };
@@ -302,39 +386,124 @@ fn every_stage_respects_deadline_and_cancellation_during_a_wait() {
         Record::Ready(ready_policy(Role::Qualifier)),
         Record::Go,
     ] {
-        let elapsed = Wait {
-            until: Instant::now() + Duration::from_millis(15),
-            cancelled: &|| false,
-        };
+        let elapsed = Wait::new(Instant::now() + Duration::from_millis(15), &|| false);
         assert_eq!(
             receiver.receive(record, 0, &elapsed).unwrap_err().kind(),
             io::ErrorKind::TimedOut
         );
-        assert_eq!(
-            sender
-                .send(record, &[], &elapsed, || Ok(()))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::TimedOut
-        );
         let start = Instant::now();
-        let cancelled = Wait {
-            until: start + Duration::from_secs(5),
-            cancelled: &|| start.elapsed() >= Duration::from_millis(15),
-        };
+        let cancelled = || start.elapsed() >= Duration::from_millis(15);
+        let wait = Wait::new(start + Duration::from_secs(5), &cancelled);
         assert_eq!(
-            receiver.receive(record, 0, &cancelled).unwrap_err().kind(),
-            io::ErrorKind::Interrupted
-        );
-        assert_eq!(
-            sender
-                .send(record, &[], &cancelled, || Ok(()))
-                .unwrap_err()
-                .kind(),
+            receiver.receive(record, 0, &wait).unwrap_err().kind(),
             io::ErrorKind::Interrupted
         );
     }
-    assert_eq!(packet(receiver.fd.as_fd()).err(), Some(Errno::AGAIN));
+}
+
+const FILLER: [u8; FRAME_SIZE] = [0x42; FRAME_SIZE];
+
+fn fill_send_queue(fd: BorrowedFd<'_>) -> usize {
+    sockopt::set_socket_send_buffer_size(fd, 4096).unwrap();
+    for count in 0..128 {
+        match sendmsg(
+            fd,
+            &[IoSlice::new(&FILLER)],
+            &mut SendAncillaryBuffer::default(),
+            SendFlags::NOSIGNAL,
+        ) {
+            Ok(bytes) => assert_eq!(bytes, FILLER.len()),
+            Err(Errno::AGAIN) if count != 0 => return count,
+            result => panic!("unexpected send while filling bootstrap queue: {result:?}"),
+        }
+    }
+    panic!("bootstrap send queue never filled");
+}
+
+fn drain_fillers(fd: BorrowedFd<'_>, count: usize) {
+    for _ in 0..count {
+        let received = packet(fd).unwrap();
+        assert_eq!(received.bytes, FILLER.len());
+        assert_eq!(received.frame, FILLER);
+        assert!(received.rights.is_empty());
+    }
+    assert_eq!(packet(fd).err(), Some(Errno::AGAIN));
+}
+
+#[test]
+fn backpressured_send_respects_cancellation_and_deadline() {
+    let (actor, child, _) = BootstrapChannel::pair().unwrap();
+    let sender = Link {
+        fd: actor.0,
+        peer: peer(),
+        session: session(),
+    };
+    let bios = tempfile::tempfile().unwrap();
+    for expected in [io::ErrorKind::Interrupted, io::ErrorKind::TimedOut] {
+        let count = fill_send_queue(sender.fd.as_fd());
+        let polled = Cell::new(false);
+        let cancelled = || expected == io::ErrorKind::Interrupted && polled.get();
+        let observe_poll = || polled.set(true);
+        let mut wait = Wait::new(Instant::now() + Duration::from_secs(1), &cancelled);
+        wait.after_poll = Some(&observe_poll);
+        assert_eq!(
+            sender
+                .send(Record::Setup, &[bios.as_fd()], &wait, || Ok(()))
+                .unwrap_err()
+                .kind(),
+            expected
+        );
+        // Only the EAGAIN branch enters send's polling retry.
+        assert!(polled.get());
+        drain_fillers(child.as_fd(), count);
+    }
+}
+
+#[test]
+fn go_revalidates_the_permit_after_backpressure_clears() {
+    let (actor, child, _) = BootstrapChannel::pair().unwrap();
+    let count = fill_send_queue(actor.0.as_fd());
+    // Keep a reference to the sending endpoint for the writable and empty
+    // queue assertions, since send_go consumes its reference on refusal.
+    let observer = fcntl_dupfd_cloexec(&actor.0, 3).unwrap();
+    let peer = peer();
+    let go = SendGo(Link {
+        fd: actor.0,
+        peer: Peer {
+            credentials: peer.credentials,
+            pidfd: peer.pidfd.as_fd(),
+            direct_parent: peer.direct_parent,
+        },
+        session: session(),
+    });
+    let invalidated = Cell::new(false);
+    let observe_poll = || {
+        assert!(!invalidated.replace(true));
+        drain_fillers(child.as_fd(), count);
+        let mut fds = [PollFd::new(&observer, PollFlags::OUT)];
+        assert_eq!(poll(&mut fds, Some(&Timespec::default())).unwrap(), 1);
+        assert!(fds[0].revents().contains(PollFlags::OUT));
+    };
+    let mut wait = Wait::new(Instant::now() + Duration::from_secs(5), &|| false);
+    wait.after_poll = Some(&observe_poll);
+    let permit_checks = Cell::new(0);
+    let error = go
+        .send_go(&wait, || {
+            permit_checks.set(permit_checks.get() + 1);
+            if invalidated.get() {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "permit revoked",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(permit_checks.get(), 2);
+    assert!(invalidated.get());
+    assert_eq!(packet(child.as_fd()).err(), Some(Errno::AGAIN));
 }
 
 // Probe the decoded representation too. The Linux kernel can coalesce

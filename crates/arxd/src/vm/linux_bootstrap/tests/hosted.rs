@@ -17,8 +17,10 @@ use crate::vm::{
     linux_kvm_seccomp::{QUALIFIER_POLICY_SHA256, install_qualifier_filter},
 };
 use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
     fs::{Mode, OFlags, open},
     io::fcntl_dupfd_cloexec,
+    net::{SocketAddrUnix, bind, getpeername},
     process::{Pid, Signal, getgid, getpid, getuid, pidfd_send_signal},
 };
 use std::{
@@ -140,15 +142,35 @@ fn genuine_manifest_checks_type_access_path_and_identity() {
     assert!(verify_fixture_descriptors(&manifest, &bundle).is_err());
     bundle[3] = open(&bios, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).unwrap();
     assert!(verify_fixture_descriptors(&manifest, &bundle).is_err());
-    let (_observer, wrong_socket) = BootstrapChannel::pair().unwrap();
+    let (_observer, wrong_socket, _) = BootstrapChannel::pair().unwrap();
     bundle[1] = wrong_socket;
     bundle[3] = File::open(&bios).unwrap().into();
     let same_objects = qualifier_manifest(&ids(&bundle));
     assert!(verify_fixture_descriptors(&same_objects, &bundle).is_err());
+
+    let named = root.path().join("qmp.sock");
+    for address in [
+        SocketAddrUnix::new_abstract_name(b"").unwrap(),
+        SocketAddrUnix::new(&named).unwrap(),
+    ] {
+        let (peer, qmp) = UnixStream::pair().unwrap();
+        bind(&peer, &address).unwrap();
+        bundle[1] = qmp.into();
+        let manifest = qualifier_manifest(&ids(&bundle));
+        assert!(verify_fixture_descriptors(&manifest, &bundle).is_err());
+    }
 }
 
-fn fixture_bootstrap(channel: &OwnedFd, objects: &[ObjectId], refuse: bool) -> PreparedExec {
-    let mut fixture_env = format!("{FIXTURE_ENV}={},{refuse}", getpid().as_raw_nonzero());
+fn fixture_bootstrap(
+    channel: &OwnedFd,
+    child_cookie: u64,
+    objects: &[ObjectId],
+    refuse: bool,
+) -> PreparedExec {
+    let mut fixture_env = format!(
+        "{FIXTURE_ENV}={},{child_cookie},{refuse}",
+        getpid().as_raw_nonzero()
+    );
     for object in objects {
         write!(
             fixture_env,
@@ -199,7 +221,7 @@ fn bootstrap_fixture() {
         return;
     };
     let fields: Vec<_> = config.split(',').collect();
-    let [parent, refuse, objects @ ..] = fields.as_slice() else {
+    let [parent, child_cookie, refuse, objects @ ..] = fields.as_slice() else {
         panic!("invalid fixture configuration")
     };
     let objects: Vec<_> = objects
@@ -214,10 +236,7 @@ fn bootstrap_fixture() {
     let refuse: bool = refuse.parse().unwrap();
     let manifest = qualifier_manifest(&objects);
     let session = Session::new(manifest.layout(), BINDING).unwrap();
-    let wait = Wait {
-        until: Instant::now() + BUDGET,
-        cancelled: &|| false,
-    };
+    let wait = Wait::new(Instant::now() + BUDGET, &|| false);
     let before = Status::read().unwrap();
     assert_ne!(before.mask("SigBlk").unwrap(), 0);
     // Libtest runs this entry on a worker even with --test-threads=1.
@@ -225,7 +244,31 @@ fn bootstrap_fixture() {
     clear_signal_mask().unwrap();
     assert_eq!(Status::read().unwrap().mask("SigBlk").unwrap(), 0);
     let stdin = io::stdin();
-    let channel = ChildChannel::inherit(stdin.as_fd(), session, parent, owner(), &wait).unwrap();
+    // Ensure that Setup is queued and the actor is already autobound when the
+    // re-execed child validates fd 0. Poll without consuming the record.
+    let mut readable = [PollFd::new(&stdin, PollFlags::IN)];
+    let timeout = Timespec {
+        tv_sec: BUDGET.as_secs().try_into().unwrap(),
+        tv_nsec: 0,
+    };
+    assert_eq!(poll(&mut readable, Some(&timeout)).unwrap(), 1);
+    assert!(readable[0].revents().contains(PollFlags::IN));
+    let actor_address = getpeername(&stdin).unwrap().unwrap();
+    assert!(
+        SocketAddrUnix::try_from(actor_address)
+            .unwrap()
+            .abstract_name()
+            .is_some_and(|name| name.len() == 5)
+    );
+    let channel = ChildChannel::inherit(
+        stdin.as_fd(),
+        child_cookie.parse().unwrap(),
+        session,
+        parent,
+        owner(),
+        &wait,
+    )
+    .unwrap();
     let outcome = exchange(channel, &wait, |fds| {
         verify_fixture_descriptors(&manifest, &fds)?;
         let exec = prepare_fixture(
@@ -317,8 +360,8 @@ fn hosted_original_pidfd_binds_both_held_execs_and_go_is_single_use() {
         let (bundle, mut monitor, _log) = setup_bundle(&final_image, &bios);
         monitor.set_read_timeout(Some(BUDGET)).unwrap();
         monitor.set_write_timeout(Some(BUDGET)).unwrap();
-        let (actor, child_socket) = BootstrapChannel::pair().unwrap();
-        let first_exec = fixture_bootstrap(&child_socket, &ids(&bundle), refuse);
+        let (actor, child_socket, child_cookie) = BootstrapChannel::pair().unwrap();
+        let first_exec = fixture_bootstrap(&child_socket, child_cookie, &ids(&bundle), refuse);
         let mut child = match spawn_pidfd_only(&first_exec, BINDING.attempt) {
             SpawnOutcome::Created(child) => Reaper(child),
             SpawnOutcome::Unknown(outcome) => {
@@ -336,10 +379,7 @@ fn hosted_original_pidfd_binds_both_held_execs_and_go_is_single_use() {
         let original_pidfd = fcntl_dupfd_cloexec(child.0.pidfd(), 3).unwrap();
         let pid = child.0.pid().as_raw_nonzero();
         let deadline = Instant::now() + BUDGET;
-        let wait = Wait {
-            until: deadline,
-            cancelled: &|| false,
-        };
+        let wait = Wait::new(deadline, &|| false);
         let session = Session::new(Layout::Qualifier, BINDING).unwrap();
         let expected_policy = crate::vm::linux_bootstrap::wire::ready_policy(BINDING.role);
         assert_eq!(expected_policy, QUALIFIER_POLICY_SHA256);
@@ -354,10 +394,7 @@ fn hosted_original_pidfd_binds_both_held_execs_and_go_is_single_use() {
             .unwrap();
         let go = awaiting.receive_ready(&wait).unwrap();
         if refuse {
-            let cutoff = Wait {
-                until: deadline,
-                cancelled: &|| true,
-            };
+            let cutoff = Wait::new(deadline, &|| true);
             assert_eq!(
                 go.send_go(&cutoff, || Ok(())).unwrap_err().kind(),
                 io::ErrorKind::Interrupted

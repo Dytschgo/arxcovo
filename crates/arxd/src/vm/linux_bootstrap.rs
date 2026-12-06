@@ -58,6 +58,7 @@ pub(super) mod native {
         pub(in crate::vm) binding: Binding,
         pub(in crate::vm) manifest: Manifest,
         pub(in crate::vm) actor: Pid,
+        pub(in crate::vm) child_cookie: u64,
         pub(in crate::vm) owner: OwnerIds,
         pub(in crate::vm) argv: Vec<CString>,
         pub(in crate::vm) envp: Vec<CString>,
@@ -72,6 +73,7 @@ pub(super) mod native {
             binding,
             manifest,
             actor,
+            child_cookie,
             owner,
             argv,
             envp,
@@ -82,7 +84,8 @@ pub(super) mod native {
         normalize_signals(&before)?;
         let session = Session::new(manifest.layout(), binding)?;
         let stdin = io::stdin();
-        let child = ChildChannel::inherit(stdin.as_fd(), session, actor, owner, wait)?;
+        let child =
+            ChildChannel::inherit(stdin.as_fd(), child_cookie, session, actor, owner, wait)?;
         let exec = exchange(child, wait, |fds| {
             let exec = manifest.hold(fds)?.prepare(argv, envp)?;
             wait.check()?;
