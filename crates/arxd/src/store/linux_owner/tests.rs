@@ -244,6 +244,14 @@ fn incomplete_or_mismatched_evidence_never_completes_as_success() {
             );
         }
     }
+}
+
+#[test]
+fn unsuccessful_stops_preserve_their_evidence() {
+    let dir = crate::service::application::tests::private_temp();
+    let store = Activity::open(dir.path()).unwrap();
+    let agent = authenticated_agent(dir.path());
+    let pin = LinuxOwnerPin::new(UID, GID).unwrap();
     for (stop, exit) in [
         (StopReason::Cancelled, None),
         (StopReason::Timeout, None),
