@@ -107,6 +107,7 @@ impl NativeWriter<'_> {
         let named = fstat(pin.as_fd())?;
         ensure!(
             named.st_mode & libc::S_IFMT == libc::S_IFREG
+                && named.st_mode & 0o7777 == 0o600
                 && named.st_uid == self.owner
                 && named.st_gid == scope.gid
                 && named.st_nlink == 1,
@@ -120,7 +121,9 @@ impl NativeWriter<'_> {
         )?;
         let reopened = fstat(file.as_fd())?;
         ensure!(
-            reopened.st_dev == named.st_dev && reopened.st_ino == named.st_ino,
+            reopened.st_dev == named.st_dev
+                && reopened.st_ino == named.st_ino
+                && super::file_identity(file.as_fd(), self.workspace.mount).is_ok(),
             UNCONFIRMED
         );
         Ok(file.into())

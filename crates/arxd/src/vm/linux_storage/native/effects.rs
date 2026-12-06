@@ -1,6 +1,6 @@
 //! Descriptor-bound custody for the qualified dedicated TEST workspace.
 
-use super::{Directory, DirectoryIdentity, NativeRefusal, UNKNOWN, directory_identity};
+use super::{DirectoryIdentity, NativeRefusal, UNKNOWN, directory_identity};
 use crate::{
     store::vm::linux_test::ReleaseOwner,
     unix_ffi::{self, storage},
@@ -30,6 +30,9 @@ use super::provisioning::{PinnedEnrollment, owner_credentials};
 #[path = "boot.rs"]
 mod boot;
 
+#[path = "owner_authority.rs"]
+pub(in crate::vm::linux_storage) mod owner_authority;
+
 const OPEN_LEAF: i32 = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
 const UNCONFIRMED: Denied = Denied(Refusal::CleanupUnconfirmed);
 
@@ -40,6 +43,8 @@ pub(in crate::vm::linux_storage) trait NativeAuthority {
 }
 
 pub(in crate::vm::linux_storage) trait NativeFence {
+    fn workspace_lock(&self) -> BorrowedFd<'_>;
+
     /// Verify the current thread, enrollment, namespace policy, launcher and
     /// backing/loop custody inside the installed enforcing domain.
     fn check(&self, binding: [u8; 32]) -> Result<(), Denied>;
@@ -65,6 +70,13 @@ pub(in crate::vm::linux_storage) trait NativeFence {
         owner: ReleaseOwner,
     ) -> Result<(), Denied>;
 
+    fn verify_disposal(
+        &self,
+        allocation: Allocation,
+        scope: ClaimScope,
+        expected: ObjectIdentity,
+    ) -> Result<(), Denied>;
+
     fn verify_prior_boot(&self) -> Result<(), Denied>;
 
     /// Return both inode and allocated plus reserved byte counters from one
@@ -80,7 +92,6 @@ pub(in crate::vm::linux_storage) struct QuotaObservation {
 }
 
 pub(in crate::vm::linux_storage) struct NativeWriter<'a> {
-    directory: File,
     proc_fds: File,
     workspace: DirectoryIdentity,
     binding: [u8; 32],
@@ -106,20 +117,6 @@ impl<'a> WriterCustody for PinnedEnrollment<'a> {
             return Err(UNCONFIRMED);
         }
         let owner = owner_credentials().map_err(|_| UNCONFIRMED)?;
-        let orig = self.filesystem.fd(Directory::Workspace);
-        // A separate open description contends across processes and instances
-        // even when both were handed the same enrollment descriptor.
-        let directory = File::from(
-            unix_ffi::openat(orig, c".", OPEN_LEAF | libc::O_DIRECTORY | libc::O_RDONLY)
-                .map_err(|_| UNCONFIRMED)?,
-        );
-        unix_ffi::flock(directory.as_fd(), libc::LOCK_EX | libc::LOCK_NB).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                Denied(Refusal::Busy)
-            } else {
-                UNCONFIRMED
-            }
-        })?;
         let proc_fds = File::open("/proc/thread-self/fd").map_err(|_| UNCONFIRMED)?;
         if storage::filesystem_type(proc_fds.as_fd()).map_err(|_| UNCONFIRMED)?
             != libc::PROC_SUPER_MAGIC
@@ -127,7 +124,6 @@ impl<'a> WriterCustody for PinnedEnrollment<'a> {
             return Err(UNCONFIRMED);
         }
         let guard = NativeWriter {
-            directory,
             proc_fds,
             workspace,
             binding,
@@ -141,6 +137,22 @@ impl<'a> WriterCustody for PinnedEnrollment<'a> {
 }
 
 impl NativeWriter<'_> {
+    pub(super) fn acquire_workspace(orig: BorrowedFd<'_>) -> Result<File, Denied> {
+        // Reopen, since duplicating orig would share its locked description.
+        let directory = File::from(
+            unix_ffi::openat(orig, c".", OPEN_LEAF | libc::O_DIRECTORY | libc::O_RDONLY)
+                .map_err(|_| UNCONFIRMED)?,
+        );
+        unix_ffi::flock(directory.as_fd(), libc::LOCK_EX | libc::LOCK_NB).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                Denied(Refusal::Busy)
+            } else {
+                UNCONFIRMED
+            }
+        })?;
+        Ok(directory)
+    }
+
     fn open_leaf(
         &self,
         scope: ClaimScope,
@@ -200,7 +212,7 @@ impl StorageEffects for NativeWriter<'_> {
 
     fn check(&self, binding: [u8; 32]) -> Result<(), Denied> {
         self.fence.check(binding)?;
-        let fd = self.directory.as_fd();
+        let fd = self.fence.workspace_lock();
         let stat = unix_ffi::fstat(fd).map_err(|_| UNCONFIRMED)?;
         if binding != self.binding
             || directory_identity(fd).map_err(|_| UNCONFIRMED)? != self.workspace
@@ -338,7 +350,9 @@ impl StorageEffects for NativeWriter<'_> {
         if self.inspect(&file, scope, 1)?.0 != expected {
             return Err(UNCONFIRMED);
         }
-        unix_ffi::unlinkat(self.checked_anchor(scope)?, &name, 0).map_err(|_| UNCONFIRMED)?;
+        let anchor = self.checked_anchor(scope)?;
+        self.fence.verify_disposal(allocation, scope, expected)?;
+        unix_ffi::unlinkat(anchor, &name, 0).map_err(|_| UNCONFIRMED)?;
         drop(file);
         Ok(())
     }
@@ -385,8 +399,8 @@ impl PreparedStorage for NativeWriter<'_> {
             || stat.st_dev != expected.volume
             || u128::from(stat.st_ino).to_le_bytes() != expected.file
             || stat.st_nlink == 0
-            || (!directory && stat.st_nlink != 1)
-            || (directory && stat.st_mode & libc::S_ISGID == 0)
+            || (!directory && (stat.st_nlink != 1 || stat.st_mode & 0o7777 != 0o600))
+            || (directory && stat.st_mode & 0o7777 != if root { 0o2770 } else { 0o2700 })
         {
             return Err(UNCONFIRMED);
         }
@@ -408,9 +422,11 @@ impl PreparedStorage for NativeWriter<'_> {
         let file = open_prepared_leaf(anchor, allocation, role)?;
         let stat = unix_ffi::fstat(file.as_fd()).map_err(|_| UNCONFIRMED)?;
         if stat.st_mode & libc::S_IFMT != libc::S_IFREG
+            || stat.st_mode & 0o7777 != 0o600
             || stat.st_uid != self.owner
             || stat.st_gid != scope.gid
             || stat.st_nlink != 1
+            || file_identity(file.as_fd(), self.workspace.mount).is_err()
             || evidence.pin.size == 0
             || u64::try_from(stat.st_size).ok() != Some(evidence.pin.size)
             || stat.st_dev != evidence.identity.volume
