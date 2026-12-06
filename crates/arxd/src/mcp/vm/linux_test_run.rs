@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt,
     future::Future,
     io::Cursor,
@@ -23,6 +23,7 @@ use tokio::{
     sync::watch,
     time::{Instant, timeout_at},
 };
+use tokio_util::sync::CancellationToken;
 
 const LAUNCH_BUDGET: Duration = Duration::from_secs(30);
 const GRACEFUL_BUDGET: Duration = Duration::from_secs(2);
@@ -341,26 +342,34 @@ struct Live {
 
 struct State {
     db: Connection,
-    jobs: HashSet<Id>,
+    jobs: HashMap<Id, JobKind>,
     live: HashMap<Id, Live>,
+}
+
+enum JobKind {
+    Starting(CancellationToken),
+    Recovering,
+    Teardown,
 }
 
 /// One controller under the installed supervisor's exclusive service custody.
 /// Its connection must be dedicated to this journal and held under protected
-/// state custody. This journal owns
-/// live intents only. The backend remains the authority for physical custody
+/// state custody. This journal owns live intents only.
+/// The backend remains the authority for physical custody
 /// and for the LH-03 charge. The supervisor must route disposal of these
 /// enrolled claims through this release gate.
 pub(crate) struct SessionController<B> {
     backend: B,
     runtime: Handle,
     state: Mutex<State>,
+    #[cfg(test)]
+    job_settled: tokio::sync::Notify,
 }
 
 impl<B: TestVmLiveBackend> SessionController<B> {
     pub(crate) fn open(backend: B, runtime: Handle, mut db: Connection) -> Result<Arc<Self>> {
         db.busy_timeout(Duration::from_millis(250))?;
-        db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")?;
+        configure_journal(&db)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS test_live_vms (
@@ -381,9 +390,11 @@ impl<B: TestVmLiveBackend> SessionController<B> {
             runtime,
             state: Mutex::new(State {
                 db,
-                jobs: HashSet::new(),
+                jobs: HashMap::new(),
                 live: HashMap::new(),
             }),
+            #[cfg(test)]
+            job_settled: tokio::sync::Notify::new(),
         }))
     }
 
@@ -428,7 +439,7 @@ impl<B: TestVmLiveBackend> SessionController<B> {
         let (receipt, work, job) = {
             let mut state = self.lock()?;
             let owned_boot = state.live.get(&vm.vm_id).map(|live| live.link.identity);
-            let busy = state.jobs.contains(&vm.vm_id);
+            let busy = state.jobs.contains_key(&vm.vm_id);
             let tx = state
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -451,11 +462,8 @@ impl<B: TestVmLiveBackend> SessionController<B> {
             if action == Action::Stop {
                 state.live.remove(&vm.vm_id);
             }
-            (
-                prepared.receipt,
-                prepared.work,
-                self.register(&mut state, vm),
-            )
+            let job = self.register(&mut state, vm, &prepared.work);
+            (prepared.receipt, prepared.work, job)
         };
         self.spawn(job, work);
         Ok(receipt)
@@ -473,23 +481,33 @@ impl<B: TestVmLiveBackend> SessionController<B> {
 
     pub(crate) fn observe(&self, vm: OwnedTestVm) -> Result<Observation> {
         let state = self.lock()?;
-        let phase = load_record(&state.db, vm)?.phase;
-        let busy = state.jobs.contains(&vm.vm_id);
+        let record = load_record(&state.db, vm)?;
+        let phase = record.phase;
+        let job = state.jobs.get(&vm.vm_id);
+        if matches!(job, Some(JobKind::Recovering))
+            && let Some((boot, _)) = phase.unreleased()
+        {
+            return Ok(Observation::Quarantined(Some(boot)));
+        }
+        let busy = job.is_some();
         Ok(match phase {
             Phase::Stopped(Some(release)) if busy => Observation::Stopping(release.evidence.boot),
             Phase::Stopped(release) => Observation::Stopped(release),
+            Phase::Starting(receipt) if busy && record.expiry_committed => {
+                Observation::Stopping(receipt.boot)
+            }
             Phase::Starting(receipt) if busy => Observation::Starting(receipt.boot),
             Phase::Stopping(receipt) if busy => Observation::Stopping(receipt.boot),
             Phase::Expiring(boot) if busy => Observation::Stopping(boot),
             Phase::Running(boot) if busy => Observation::Starting(boot),
             Phase::Running(boot) => match state.live.get(&vm.vm_id) {
                 Some(live) if live.link.identity == boot => {
-                    let witness = live
+                    let connected = live
                         .link
                         .guest_connected
                         .has_changed()
-                        .is_ok_and(|changed| !changed)
-                        .then_some(live.witness);
+                        .is_ok_and(|changed| !changed);
+                    let witness = (connected && !record.expiry_committed).then_some(live.witness);
                     Observation::Running(boot, witness)
                 }
                 _ => Observation::Quarantined(Some(boot)),
@@ -503,33 +521,39 @@ impl<B: TestVmLiveBackend> SessionController<B> {
 
     /// Reconcile a stranded intent, or run one TTL teardown turn. The caller
     /// selects exact enrolled TEST scopes under its normal reaper cadence.
-    /// Returns whether this turn took work, independently of eventual success.
+    /// Returns whether this turn scheduled a new job. An existing start
+    /// receives a cancellation signal only after the expiry latch commits.
     pub(crate) fn reap(self: &Arc<Self>, vm: OwnedTestVm, now_ms: i64) -> Result<bool> {
         check_time(now_ms)?;
         let (work, job) = {
             let mut state = self.lock()?;
-            if state.jobs.contains(&vm.vm_id) {
-                load_record(&state.db, vm)?;
-                return Ok(false);
-            }
+            let busy = state.jobs.contains_key(&vm.vm_id);
             let live = state.live.get(&vm.vm_id).map(|live| live.link.identity);
             let tx = state
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             let record = load_record(&tx, vm)?;
             let expired = record.expired(now_ms);
-            let Some(work) = reap_work(&tx, vm, record.phase, live, expired)? else {
-                return Ok(false);
-            };
             if expired && !record.expiry_committed {
                 tx.execute(
                     "UPDATE test_live_vms SET expiry_committed=1 WHERE vm=?1",
                     [vm.vm_id],
                 )?;
             }
+            if busy {
+                tx.commit()?;
+                if expired && let Some(JobKind::Starting(cancel)) = state.jobs.get(&vm.vm_id) {
+                    cancel.cancel();
+                }
+                return Ok(false);
+            }
+            let Some(work) = reap_work(&tx, vm, record.phase, live, expired)? else {
+                return Ok(false);
+            };
             tx.commit()?;
             state.live.remove(&vm.vm_id);
-            (work, self.register(&mut state, vm))
+            let job = self.register(&mut state, vm, &work);
+            (work, job)
         };
         self.spawn(job, work);
         Ok(true)
@@ -541,8 +565,16 @@ impl<B: TestVmLiveBackend> SessionController<B> {
             .map_err(|_| anyhow::anyhow!("TEST session state unavailable"))
     }
 
-    fn register(self: &Arc<Self>, state: &mut State, vm: OwnedTestVm) -> Job<B> {
-        state.jobs.insert(vm.vm_id);
+    fn register(self: &Arc<Self>, state: &mut State, vm: OwnedTestVm, work: &Work) -> Job<B> {
+        let kind = match work {
+            Work::Start { expiry, .. } => JobKind::Starting(expiry.clone()),
+            Work::Release(ReleaseWork {
+                route: ReleaseRoute::Orphan,
+                ..
+            }) => JobKind::Recovering,
+            Work::Release(_) | Work::Dispose(_) => JobKind::Teardown,
+        };
+        state.jobs.insert(vm.vm_id, kind);
         Job {
             controller: Arc::clone(self),
             vm,
@@ -561,19 +593,32 @@ impl<B: TestVmLiveBackend> SessionController<B> {
 
     async fn run(&self, work: Work) -> Result<()> {
         match work {
-            Work::Start { receipt, challenge } => self.start(receipt, &challenge).await,
+            Work::Start {
+                receipt,
+                challenge,
+                expiry,
+            } => self.start(receipt, &challenge, &expiry).await,
             Work::Release(release) => self.release(release).await,
             Work::Dispose(offline) => self.dispose(offline).await,
         }
     }
 
-    async fn start(&self, receipt: Receipt, challenge: &ReadinessChallenge) -> Result<()> {
+    async fn start(
+        &self,
+        receipt: Receipt,
+        challenge: &ReadinessChallenge,
+        expiry: &CancellationToken,
+    ) -> Result<()> {
         let boot = receipt.boot;
         let by = Instant::now() + LAUNCH_BUDGET;
-        let launched = bounded(by, || self.backend.start(boot, by)).await.flatten();
+        let launched = tokio::select! {
+            biased;
+            () = expiry.cancelled() => None,
+            result = bounded(by, || self.backend.start(boot, by)) => result.flatten(),
+        };
         let release = match launched {
             Some(mut link) if link.identity == boot => {
-                if let Some(witness) = self.ack(challenge, &mut link).await
+                if let Some(witness) = self.ack(challenge, &mut link, expiry).await
                     && self.commit_ready(receipt, Live { link, witness }).is_ok()
                 {
                     return Ok(());
@@ -583,13 +628,14 @@ impl<B: TestVmLiveBackend> SessionController<B> {
             Some(_) => None,
             None => self.recover_boot(boot).await,
         };
-        self.finish_release(
+        if let Some(offline) = self.finish_release(
             boot,
             Some(receipt.operation),
             Completion::StartFailed(release),
             release,
-            false,
-        )?;
+        )? {
+            self.dispose(offline).await?;
+        }
         Ok(())
     }
 
@@ -597,10 +643,12 @@ impl<B: TestVmLiveBackend> SessionController<B> {
         &self,
         challenge: &ReadinessChallenge,
         link: &mut LiveBoot,
+        expiry: &CancellationToken,
     ) -> Option<ReadinessWitness> {
         let by = Instant::now() + GUEST_READY_BUDGET;
         tokio::select! {
             biased;
+            () = expiry.cancelled() => None,
             _ = link.guest_connected.changed() => None,
             result = bounded(by, || self.backend.readiness(challenge, by)) => {
                 result.flatten().filter(|witness| *witness == challenge.witness())
@@ -617,6 +665,12 @@ impl<B: TestVmLiveBackend> SessionController<B> {
         let tx = state
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = load_record(&tx, receipt.boot.vm)?;
+        ensure!(!record.expiry_committed, SessionRefusal::Expired);
+        ensure!(
+            matches!(record.phase, Phase::Starting(pending) if pending == receipt),
+            "TEST start intent no longer current"
+        );
         set_phase(&tx, receipt.boot.vm, Phase::Running(receipt.boot))?;
         finish(
             &tx,
@@ -640,13 +694,9 @@ impl<B: TestVmLiveBackend> SessionController<B> {
             }
             ReleaseRoute::Orphan => Completion::Interrupted(released),
         };
-        if let Some(offline) = self.finish_release(
-            work.boot,
-            work.operation,
-            completion,
-            released,
-            work.expired,
-        )? {
+        if let Some(offline) =
+            self.finish_release(work.boot, work.operation, completion, released)?
+        {
             self.dispose(offline).await?;
         }
         Ok(())
@@ -681,8 +731,12 @@ impl<B: TestVmLiveBackend> SessionController<B> {
         operation: Option<Id>,
         completion: Completion,
         released: Option<ReleaseReceipt>,
-        expired: bool,
     ) -> Result<Option<OfflineTestVm>> {
+        let mut state = self.lock()?;
+        let tx = state
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let expired = load_record(&tx, boot.vm)?.expiry_committed;
         let offline = (expired && released.is_some()).then_some(OfflineTestVm {
             vm: boot.vm,
             release: released,
@@ -691,10 +745,6 @@ impl<B: TestVmLiveBackend> SessionController<B> {
             Some(_) => offline.map_or(Phase::Stopped(released), Phase::Cleaning),
             None => Phase::Quarantined(boot),
         };
-        let mut state = self.lock()?;
-        let tx = state
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         set_phase(&tx, boot.vm, phase)?;
         if let Some(operation) = operation {
             finish(&tx, boot.vm, operation, completion)?;
@@ -733,6 +783,8 @@ impl<B> Drop for Job<B> {
         if let Ok(mut state) = self.controller.state.lock() {
             state.jobs.remove(&self.vm.vm_id);
         }
+        #[cfg(test)]
+        self.controller.job_settled.notify_one();
     }
 }
 
@@ -740,6 +792,7 @@ enum Work {
     Start {
         receipt: Receipt,
         challenge: ReadinessChallenge,
+        expiry: CancellationToken,
     },
     Release(ReleaseWork),
     Dispose(OfflineTestVm),
@@ -754,7 +807,6 @@ struct ReleaseWork {
     boot: BootIdentity,
     operation: Option<Id>,
     route: ReleaseRoute,
-    expired: bool,
 }
 
 struct Prepared {
@@ -816,6 +868,7 @@ fn prepare(
             let work = Work::Start {
                 receipt,
                 challenge: ReadinessChallenge { boot, token },
+                expiry: CancellationToken::new(),
             };
             Ok(Prepared {
                 receipt,
@@ -833,7 +886,6 @@ fn prepare(
                 boot,
                 operation: Some(operation),
                 route: ReleaseRoute::Owned,
-                expired: false,
             });
             Ok(Prepared {
                 receipt,
@@ -866,7 +918,6 @@ fn reap_work(
             boot,
             operation: None,
             route: ReleaseRoute::Owned,
-            expired,
         })));
     }
     if let Some((boot, operation)) = phase.unreleased() {
@@ -874,7 +925,6 @@ fn reap_work(
             boot,
             operation,
             route: ReleaseRoute::Orphan,
-            expired,
         })));
     }
     match phase {
@@ -886,6 +936,19 @@ fn reap_work(
         Phase::Cleaning(offline) => Ok(Some(Work::Dispose(offline))),
         _ => Ok(None),
     }
+}
+
+fn configure_journal(db: &Connection) -> Result<()> {
+    // EXTRA syncs the containing directory after unlinking the rollback journal.
+    db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA;")?;
+    let mode: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    let synchronous: u32 = db.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+    let in_memory_fixture = cfg!(test) && mode == "memory" && db.path() == Some("");
+    ensure!(
+        (mode == "delete" || in_memory_fixture) && synchronous == 3,
+        "durable TEST session journal unavailable"
+    );
+    Ok(())
 }
 
 fn check_time(utc_ms: i64) -> Result<()> {

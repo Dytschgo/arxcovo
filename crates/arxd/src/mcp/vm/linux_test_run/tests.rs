@@ -1,7 +1,11 @@
 use super::*;
 use arx_guest::protocol::write_frame;
 use std::future::pending;
-use tokio::{runtime::Builder, sync::Notify, task::yield_now, time::advance};
+use tokio::{
+    runtime::Builder,
+    sync::Notify,
+    time::{advance, timeout},
+};
 
 const VM: OwnedTestVm = OwnedTestVm {
     owner: [1; 16],
@@ -41,9 +45,11 @@ struct Host {
     recover_calls: Vec<BootIdentity>,
     dispose_calls: Vec<OfflineTestVm>,
     reply: Reply,
+    pending_ack: Option<ReadinessWitness>,
     graceful: Release,
     force: Release,
     recover: Release,
+    hold_recovery: bool,
     refuse_dispose: bool,
     wait_after_dispose: bool,
     storage_released: bool,
@@ -59,7 +65,9 @@ struct Guest {
 #[derive(Clone, Default)]
 struct FrameworkFixture {
     host: Arc<Mutex<Host>>,
+    progress: Arc<Notify>,
     allow_ack: Arc<Notify>,
+    allow_recovery: Arc<Notify>,
 }
 
 impl FrameworkFixture {
@@ -129,6 +137,7 @@ impl TestVmLiveBackend for FrameworkFixture {
                 connection: Some(sender),
             },
         ));
+        self.progress.notify_one();
         Some(LiveBoot {
             identity: boot,
             guest_connected,
@@ -140,39 +149,28 @@ impl TestVmLiveBackend for FrameworkFixture {
         challenge: &ReadinessChallenge,
         _: Instant,
     ) -> Option<ReadinessWitness> {
-        let reply = self.host().reply;
-        if matches!(reply, Reply::Wait) {
+        let (witness, wait) = {
+            let mut host = self.host();
+            assert!(host.guest(challenge.boot())?.connection.is_some());
+            match host.reply {
+                Reply::PreviousFrame => return challenge.verify(host.frames.last()?),
+                Reply::PreviousWitness => return host.witnesses.last().copied(),
+                Reply::Fresh | Reply::Wait => {}
+            }
+            let frame = ack_frame(challenge);
+            let witness = challenge.verify(&frame)?;
+            host.frames.push(frame);
+            let wait = matches!(host.reply, Reply::Wait);
+            if wait {
+                host.pending_ack = Some(witness);
+                self.progress.notify_one();
+            }
+            (witness, wait)
+        };
+        if wait {
             self.allow_ack.notified().await;
         }
-        let mut host = self.host();
-        assert!(host.guest(challenge.boot())?.connection.is_some());
-        match reply {
-            Reply::PreviousFrame => return challenge.verify(host.frames.last()?),
-            Reply::PreviousWitness => return host.witnesses.last().copied(),
-            Reply::Fresh | Reply::Wait => {}
-        }
-        let mut hello = Vec::new();
-        write_frame(&mut hello, &challenge.request()).unwrap();
-        let Request::Hello {
-            challenge: token,
-            version,
-        } = read_frame(&mut Cursor::new(hello)).unwrap().unwrap()
-        else {
-            panic!("expected a framed guest challenge");
-        };
-        let mut frame = Vec::new();
-        write_frame(
-            &mut frame,
-            &Response::HelloAck {
-                challenge: token,
-                version,
-                script_execution: ScriptExecution::Available,
-            },
-        )
-        .unwrap();
-        let witness = challenge.verify(&frame)?;
-        host.frames.push(frame);
-        host.witnesses.push(witness);
+        self.host().witnesses.push(witness);
         Some(witness)
     }
 
@@ -182,6 +180,7 @@ impl TestVmLiveBackend for FrameworkFixture {
             host.stop_calls.push(boot);
             host.graceful
         };
+        self.progress.notify_one();
         Host::release(self, boot, release)
             .await
             .map_or(GracefulStop::NeedsReap, GracefulStop::Released)
@@ -193,15 +192,20 @@ impl TestVmLiveBackend for FrameworkFixture {
             host.force_calls.push(boot);
             host.force
         };
+        self.progress.notify_one();
         Host::release(self, boot, release).await
     }
 
     async fn recover(&self, boot: BootIdentity, _: Instant) -> Option<ReleaseEvidence> {
-        let release = {
+        let (release, hold) = {
             let mut host = self.host();
             host.recover_calls.push(boot);
-            host.recover
+            (host.recover, host.hold_recovery)
         };
+        self.progress.notify_one();
+        if hold {
+            self.allow_recovery.notified().await;
+        }
         Host::release(self, boot, release).await
     }
 
@@ -222,11 +226,35 @@ impl TestVmLiveBackend for FrameworkFixture {
             host.storage_released = true;
             host.wait_after_dispose
         };
+        self.progress.notify_one();
         if wait {
             return pending().await;
         }
         StorageRelease::verified(offline.vm(), true, true)
     }
+}
+
+fn ack_frame(challenge: &ReadinessChallenge) -> Vec<u8> {
+    let mut hello = Vec::new();
+    write_frame(&mut hello, &challenge.request()).unwrap();
+    let Request::Hello {
+        challenge: token,
+        version,
+    } = read_frame(&mut Cursor::new(hello)).unwrap().unwrap()
+    else {
+        panic!("expected a framed guest challenge");
+    };
+    let mut frame = Vec::new();
+    write_frame(
+        &mut frame,
+        &Response::HelloAck {
+            challenge: token,
+            version,
+            script_execution: ScriptExecution::Available,
+        },
+    )
+    .unwrap();
+    frame
 }
 
 type Controller = SessionController<FrameworkFixture>;
@@ -250,18 +278,21 @@ fn submit(controller: &Arc<Controller>, nonce: u8, action: Action) -> Receipt {
     controller.submit(VM, request(nonce), action, NOW).unwrap()
 }
 
-async fn until(mut predicate: impl FnMut() -> bool) {
-    for _ in 0..64 {
-        if predicate() {
-            return;
+async fn wait_for(change: &Notify, mut predicate: impl FnMut() -> bool) {
+    timeout(Duration::from_secs(10), async {
+        while !predicate() {
+            change.notified().await;
         }
-        yield_now().await;
-    }
-    panic!("fixture job did not reach its expected transition");
+    })
+    .await
+    .expect("fixture job did not reach its expected transition");
 }
 
 async fn idle(controller: &Controller) {
-    until(|| !controller.lock().unwrap().jobs.contains(&VM.vm_id)).await;
+    wait_for(&controller.job_settled, || {
+        !controller.lock().unwrap().jobs.contains_key(&VM.vm_id)
+    })
+    .await;
 }
 
 fn observation(controller: &Controller) -> Observation {
@@ -428,7 +459,7 @@ async fn committed_start_survives_client_cancellation_and_replays_while_pending(
             pending::<()>().await;
         })
     };
-    until(|| fixture.host().boots.len() == 1).await;
+    wait_for(&fixture.progress, || fixture.host().pending_ack.is_some()).await;
     let receipt = submit(&controller, 1, Action::Start);
     assert_eq!(
         observation(&controller),
@@ -506,7 +537,7 @@ async fn graceful_timeout_forces_reap_before_observed_stop() {
     fixture.host().graceful = Release::Wait;
 
     let stop = submit(&controller, 2, Action::Stop);
-    until(|| !fixture.host().stop_calls.is_empty()).await;
+    wait_for(&fixture.progress, || !fixture.host().stop_calls.is_empty()).await;
     assert_eq!(observation(&controller), Observation::Stopping(start.boot));
     assert!(fixture.host().force_calls.is_empty());
     advance(GRACEFUL_BUDGET).await;
@@ -529,9 +560,9 @@ async fn expired_live_boot_remains_charged_after_graceful_and_forced_timeouts() 
     fixture.host().graceful = Release::Wait;
     fixture.host().force = Release::Wait;
     assert!(controller.reap(VM, EXPIRES).unwrap());
-    until(|| !fixture.host().stop_calls.is_empty()).await;
+    wait_for(&fixture.progress, || !fixture.host().stop_calls.is_empty()).await;
     advance(GRACEFUL_BUDGET).await;
-    until(|| !fixture.host().force_calls.is_empty()).await;
+    wait_for(&fixture.progress, || !fixture.host().force_calls.is_empty()).await;
     advance(REAP_BUDGET).await;
     idle(&controller).await;
 
@@ -620,6 +651,80 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 #[test]
+fn file_backed_journal_uses_delete_with_extra_sync() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Connection::open(directory.path().join("sessions.db")).unwrap();
+    db.execute_batch("PRAGMA journal_mode=TRUNCATE; PRAGMA synchronous=OFF;")
+        .unwrap();
+    let runtime = runtime();
+    let _runtime_context = runtime.enter();
+    let controller = session(&FrameworkFixture::default(), db);
+    let state = controller.lock().unwrap();
+    let mode: String = state
+        .db
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    let synchronous: u32 = state
+        .db
+        .pragma_query_value(None, "synchronous", |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    assert_eq!(synchronous, 3);
+}
+
+#[tokio::test]
+async fn expiry_fences_a_pending_ack_and_survives_clock_regression() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("sessions.db");
+    let fixture = FrameworkFixture::default();
+    let controller = session(&fixture, Connection::open(&file).unwrap());
+    controller.enroll(VM, EXPIRES).unwrap();
+    fixture.host().reply = Reply::Wait;
+    let start = controller
+        .submit(VM, request(1), Action::Start, EXPIRES - 1)
+        .unwrap();
+    wait_for(&fixture.progress, || fixture.host().pending_ack.is_some()).await;
+    assert_eq!(observation(&controller), Observation::Starting(start.boot));
+
+    assert!(!controller.reap(VM, EXPIRES).unwrap());
+    assert!(!controller.reap(VM, NOW).unwrap());
+    assert_eq!(observation(&controller), Observation::Stopping(start.boot));
+    let reader = Connection::open(&file).unwrap();
+    assert!(load_record(&reader, VM).unwrap().expiry_committed);
+    drop(reader);
+
+    // Exercise the durable fence even if a validated ACK was already in hand
+    // when expiry committed, before the worker could look at its signal.
+    let live = {
+        let mut host = fixture.host();
+        let witness = host.pending_ack.unwrap();
+        let connection = host.guest(start.boot).unwrap().connection.as_ref().unwrap();
+        let link = LiveBoot {
+            identity: start.boot,
+            guest_connected: connection.subscribe(),
+        };
+        Live { link, witness }
+    };
+    let refused = controller.commit_ready(start, live).unwrap_err();
+    assert_eq!(refused.downcast_ref(), Some(&SessionRefusal::Expired));
+    assert_eq!(completion(&controller, start), None);
+    assert!(!fixture.host().storage_released);
+
+    fixture.allow_ack.notify_one();
+    idle(&controller).await;
+    let Some(Completion::StartFailed(Some(release))) = completion(&controller, start) else {
+        panic!("expired startup did not settle its boot release");
+    };
+    let Observation::Cleaned(cleanup) = observation(&controller) else {
+        panic!("expired startup did not hand off to cleanup");
+    };
+    assert_eq!(cleanup.released.release(), Some(release));
+    assert_eq!(release.evidence.boot(), start.boot);
+    assert!(fixture.host().witnesses.is_empty());
+    assert!(fixture.host().storage_released);
+}
+
+#[test]
 fn daemon_loss_during_stop_recovers_from_journal_and_replays_receipt() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("sessions.db");
@@ -631,7 +736,7 @@ fn daemon_loss_during_stop_recovers_from_journal_and_replays_receipt() {
         let (start, _) = ready(&controller, 1).await;
         fixture.host().graceful = Release::Wait;
         let stop = submit(&controller, 2, Action::Stop);
-        until(|| !fixture.host().stop_calls.is_empty()).await;
+        wait_for(&fixture.progress, || !fixture.host().stop_calls.is_empty()).await;
         assert_eq!(completion(&controller, stop), None);
         (start, stop)
     });
@@ -646,8 +751,23 @@ fn daemon_loss_during_stop_recovers_from_journal_and_replays_receipt() {
         assert_eq!(submit(&controller, 2, Action::Stop), stop);
         assert_eq!(completion(&controller, stop), None);
 
-        fixture.host().recover = Release::TreeOnly;
+        {
+            let mut host = fixture.host();
+            host.recover = Release::TreeOnly;
+            host.hold_recovery = true;
+        }
         assert!(controller.reap(VM, NOW).unwrap());
+        wait_for(&fixture.progress, || {
+            !fixture.host().recover_calls.is_empty()
+        })
+        .await;
+        assert_eq!(
+            observation(&controller),
+            Observation::Quarantined(Some(start.boot))
+        );
+        assert_eq!(completion(&controller, stop), None);
+        assert!(!fixture.host().storage_released);
+        fixture.allow_recovery.notify_one();
         idle(&controller).await;
         assert_eq!(
             completion(&controller, stop),
@@ -664,7 +784,11 @@ fn daemon_loss_during_stop_recovers_from_journal_and_replays_receipt() {
         assert!(fixture.host().dispose_calls.is_empty());
         assert!(!fixture.host().storage_released);
 
-        fixture.host().recover = Release::Both;
+        {
+            let mut host = fixture.host();
+            host.recover = Release::Both;
+            host.hold_recovery = false;
+        }
         assert!(controller.reap(VM, NOW).unwrap());
         idle(&controller).await;
         let Observation::Stopped(Some(release)) = observation(&controller) else {
@@ -690,7 +814,7 @@ fn daemon_loss_after_storage_settlement_replays_cleanup_without_boot() {
         controller.enroll(VM, EXPIRES).unwrap();
         fixture.host().wait_after_dispose = true;
         assert!(controller.reap(VM, EXPIRES).unwrap());
-        until(|| fixture.host().storage_released).await;
+        wait_for(&fixture.progress, || fixture.host().storage_released).await;
         assert_eq!(observation(&controller), Observation::Cleaning);
     });
     drop(first_runtime);
@@ -718,7 +842,7 @@ async fn readiness_deadline_tears_down_the_accounted_boot_without_ack() {
     let (fixture, controller) = setup();
     fixture.host().reply = Reply::Wait;
     let start = submit(&controller, 1, Action::Start);
-    until(|| !fixture.host().boots.is_empty()).await;
+    wait_for(&fixture.progress, || fixture.host().pending_ack.is_some()).await;
     assert_eq!(observation(&controller), Observation::Starting(start.boot));
 
     advance(GUEST_READY_BUDGET).await;
