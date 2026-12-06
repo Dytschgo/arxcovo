@@ -16,6 +16,8 @@ mod os;
 mod linux_test_selection;
 #[cfg(target_os = "linux")]
 pub(super) use linux_test_selection::read_installed_config;
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use linux_test_selection::tests::ConfigFixture as LinuxTestConfigFixture;
 
 #[cfg(target_os = "macos")]
 #[path = "native_macos.rs"]

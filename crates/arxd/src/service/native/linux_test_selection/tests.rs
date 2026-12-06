@@ -1,70 +1,101 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::service::config::{Account, Resolver, tests::fixture};
+use crate::service::{
+    config::{Account, Resolver, tests::FakeResolver},
+    linux_test_vm_enrollment::tests::owner_config,
+};
+use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     fs,
     os::unix::fs::{PermissionsExt, symlink},
     path::PathBuf,
 };
 
-struct NoActiveLookup;
-impl Resolver for NoActiveLookup {
-    fn account(&self, _: &str) -> Result<Account, Error> {
-        panic!("inventory startup should not look up Linux identities")
+#[derive(Default)]
+struct Lookups {
+    account: Cell<usize>,
+    workspace: Cell<usize>,
+}
+
+impl Resolver for Lookups {
+    fn account(&self, login: &str) -> Result<Account, Error> {
+        self.account.set(self.account.get() + 1);
+        assert_eq!(login, "owner");
+        FakeResolver::default().account(login)
     }
+
     fn workspace_safe(&self, _: &str) -> Result<bool, Error> {
-        panic!("inventory startup should not open a workspace")
+        self.workspace.set(self.workspace.get() + 1);
+        Err(Error::Workspace)
     }
 }
 
-fn config() -> Vec<u8> {
-    let mut wire = fixture();
-    wire.as_object_mut().unwrap().remove("build_account");
-    wire["client"]["identity"] = "1000".into();
-    wire["owner"] = serde_json::json!({
-        "identity":"1000","linux_account":{"login":"owner","primary_gid":1002}
-    });
-    serde_json::to_vec(&wire).unwrap()
-}
-
-struct Pair {
+pub(in crate::service) struct ConfigFixture {
     _root: tempfile::TempDir,
+    pub(in crate::service) layout: Layout,
+    root: File,
     parent: File,
     dir: PathBuf,
 }
 
-impl Pair {
-    fn new() -> Self {
+impl ConfigFixture {
+    pub(in crate::service) fn new() -> Self {
         // tmpfs is on the production filesystem allowlist, including under
         // containerized Linux test runners whose /tmp is an overlay.
         let root = tempfile::tempdir_in("/dev/shm").unwrap();
-        let dir = root.path().join("arxcovo");
-        fs::create_dir(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        let parent = File::open(&dir).unwrap();
-        write(&dir.join("arxd.json"), &config());
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let layout = Layout::linux_test_fixture(root.path());
+        let dir = layout.config().parent().unwrap().to_path_buf();
+        for path in [&*dir, layout.state()] {
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut wire = owner_config();
+        wire["agents"][0]["token_sha256"] = hex::encode(Sha256::digest([b'a'; 64])).into();
+        write(layout.config(), &serde_json::to_vec(&wire).unwrap());
         Self {
+            root: File::open(root.path()).unwrap(),
+            parent: File::open(&dir).unwrap(),
             _root: root,
-            parent,
+            layout,
             dir,
         }
     }
 
-    fn read(&self) -> Result<(ServiceConfig, Option<ValidatedLinuxTestVmEnrollment>), Error> {
+    pub(in crate::service) fn write_selection(&self, bytes: &[u8]) {
+        write(&self.dir.join("linux-test-vm.json"), bytes);
+    }
+
+    pub(in crate::service) fn read(
+        &self,
+    ) -> Result<(ServiceConfig, Option<ValidatedLinuxTestVmEnrollment>), Error> {
+        self.read_with(&Lookups::default())
+    }
+
+    fn read_with(
+        &self,
+        lookups: &Lookups,
+    ) -> Result<(ServiceConfig, Option<ValidatedLinuxTestVmEnrollment>), Error> {
         read_pair(
             &self.parent,
             fixture_protection,
-            || Ok(()),
-            |inventory, selection| {
-                parse_pair(
-                    &Layout::for_test(Platform::Linux),
-                    &NoActiveLookup,
-                    inventory,
-                    selection,
-                )
-            },
+            || verify_child(&self.root, &self.parent, c"arxcovo"),
+            |inventory, selection| parse_pair(&self.layout, lookups, inventory, selection),
         )
+    }
+
+    fn assert_inventory_only(&self) {
+        let lookups = Lookups::default();
+        assert!(self.read_with(&lookups).unwrap().1.is_none());
+        let extra = lookups
+            .account
+            .get()
+            .checked_sub(1)
+            .expect("inventory must validate the bound owner");
+        assert_eq!(extra, 0, "unexpected TEST preflight owner lookup");
+        assert_eq!(lookups.workspace.get(), 0, "unexpected workspace lookup");
     }
 }
 
@@ -92,15 +123,15 @@ fn fixture_protection(file: &File) -> Result<(), Error> {
 
 #[test]
 fn absent_and_disabled_never_enter_active_validation() {
-    let pair = Pair::new();
-    assert!(pair.read().unwrap().1.is_none());
+    let pair = ConfigFixture::new();
+    pair.assert_inventory_only();
     let path = pair.dir.join("linux-test-vm.json");
     for bytes in [
         b"{}".as_slice(),
         br#"{"enabled":false,"test_root":"not an absolute path","golden_path":"also not absolute"}"#,
     ] {
         write(&path, bytes);
-        assert!(pair.read().unwrap().1.is_none());
+        pair.assert_inventory_only();
     }
     assert!(!pair.dir.join("activity.sqlite3").exists());
     assert!(!pair.dir.join("linux-test").exists());
@@ -108,12 +139,12 @@ fn absent_and_disabled_never_enter_active_validation() {
 
 #[test]
 fn selection_checks_its_full_wire_and_reads_an_overflow_byte() {
-    let pair = Pair::new();
+    let pair = ConfigFixture::new();
     let path = pair.dir.join("linux-test-vm.json");
     let mut exact = b"{}".to_vec();
     exact.resize(16_384, b' ');
     write(&path, &exact);
-    assert!(pair.read().unwrap().1.is_none());
+    pair.assert_inventory_only();
     exact.push(b' ');
     write(&path, &exact);
     assert_eq!(pair.read().err(), Some(Error::Config));
@@ -140,7 +171,7 @@ fn selection_checks_its_full_wire_and_reads_an_overflow_byte() {
 #[test]
 fn special_files_and_untrusted_protection_fail_closed() {
     use rustix::fs::{FileType, Mode, XattrFlags, fsetxattr, mknodat};
-    let pair = Pair::new();
+    let pair = ConfigFixture::new();
     let path = pair.dir.join("linux-test-vm.json");
     symlink("missing-input", &path).unwrap();
     assert_eq!(pair.read().err(), Some(Error::Layout));
@@ -199,7 +230,7 @@ fn special_files_and_untrusted_protection_fail_closed() {
 #[test]
 fn rejects_swapped_parent_leaf_and_late_creation_under_the_pins() {
     for (replace_parent, replace_leaf) in [(true, false), (false, true), (false, false)] {
-        let pair = Pair::new();
+        let pair = ConfigFixture::new();
         let parent = File::open(pair.dir.parent().unwrap()).unwrap();
         let path = pair.dir.join("linux-test-vm.json");
         if replace_leaf {
@@ -228,7 +259,7 @@ fn rejects_swapped_parent_leaf_and_late_creation_under_the_pins() {
 
 #[test]
 fn refuses_an_in_progress_owner_publication_before_reading() {
-    let pair = Pair::new();
+    let pair = ConfigFixture::new();
     let writer = File::open(&pair.dir).unwrap();
     flock(writer.as_fd(), libc::LOCK_EX | libc::LOCK_NB).unwrap();
     assert_eq!(pair.read().err(), Some(Error::Layout));

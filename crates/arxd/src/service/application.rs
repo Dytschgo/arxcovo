@@ -568,6 +568,9 @@ impl<H: Hooks> Application for ServiceApplication<H> {
             activity.set_service_reason(reason);
         }
     }
+    fn endpoint_failure(&self) -> Option<Shutdown> {
+        Some(self.endpoint_failure.clone())
+    }
     fn start_discovery(&mut self) {
         // No build-account backend: never probe the privileged service's PATH.
         #[cfg(test)]
@@ -631,9 +634,6 @@ impl<H: Hooks> Application for ServiceApplication<H> {
                 Ok(())
             }));
         }
-    }
-    fn endpoint_failure(&self) -> Option<Shutdown> {
-        Some(self.endpoint_failure.clone())
     }
     async fn serve(&mut self) -> Result<(), ExitCode> {
         let config = self.config.as_ref().ok_or(ExitCode::Config)?;

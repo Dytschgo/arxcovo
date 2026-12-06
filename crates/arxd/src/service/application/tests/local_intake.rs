@@ -61,6 +61,8 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin>(raw: &mut BufReader<S>, id: 
 
 mod installed_vm;
 mod linux_owner;
+#[cfg(target_os = "linux")]
+mod linux_test_selection;
 
 fn call(name: &str, arguments: &Value) -> Value {
     json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}})

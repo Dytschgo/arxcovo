@@ -212,4 +212,4 @@ impl Leaf {
 
 #[cfg(test)]
 #[path = "linux_test_selection/tests.rs"]
-mod tests;
+pub(super) mod tests;

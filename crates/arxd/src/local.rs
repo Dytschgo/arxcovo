@@ -180,12 +180,21 @@ pub(crate) struct LinuxPeer {
     gid: u32,
 }
 
+/// Controlled peer evidence for an installed Unix socket on any test login.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct LinuxTestEndpoint<'a> {
+    pub(crate) address: &'a str,
+    pub(crate) peer: Option<(u32, u32)>,
+}
+
 pub struct Listener {
     inner: platform::Listener,
     pins: Vec<crate::service::native::Observed>,
     endpoint_failure: Option<crate::service::Shutdown>,
     #[cfg(target_os = "linux")]
     linux_test_vm: Option<Arc<InstalledLinuxSelection>>,
+    #[cfg(all(test, target_os = "linux"))]
+    fixture_peer: Option<LinuxPeer>,
 }
 impl Acceptor for Listener {
     type Stream = <platform::Listener as Acceptor>::Stream;
@@ -195,6 +204,10 @@ impl Acceptor for Listener {
 
     #[cfg(target_os = "linux")]
     fn linux_peer(&self, stream: &Self::Stream) -> Option<LinuxPeer> {
+        #[cfg(test)]
+        if let Some(peer) = self.fixture_peer {
+            return Some(peer);
+        }
         let cred = stream.peer_cred().ok()?;
         Some(LinuxPeer {
             uid: cred.uid(),
@@ -246,6 +259,8 @@ impl Listener {
             endpoint_failure: None,
             #[cfg(target_os = "linux")]
             linux_test_vm: None,
+            #[cfg(all(test, target_os = "linux"))]
+            fixture_peer: None,
         })
     }
     pub(crate) fn bind_service(
@@ -272,6 +287,8 @@ impl Listener {
             endpoint_failure: None,
             #[cfg(target_os = "linux")]
             linux_test_vm: None,
+            #[cfg(all(test, target_os = "linux"))]
+            fixture_peer: None,
         })
     }
 
@@ -282,19 +299,26 @@ impl Listener {
         layout: &crate::service::layout::Layout,
         client: String,
         selection: Arc<InstalledLinuxSelection>,
-        #[cfg(test)] fixture_address: Option<&str>,
+        #[cfg(test)] fixture: Option<LinuxTestEndpoint<'_>>,
     ) -> Result<Self> {
         selection.bind_client(&client)?;
         #[cfg(not(test))]
         let mut listener = Self::bind_service(layout, client)?;
-        // Linux fixtures use a private temporary socket under the test login.
-        // Only the low-level endpoint bind is substituted.
         #[cfg(test)]
-        let mut listener = match fixture_address {
-            Some(address) => Self::bind(&Endpoint {
-                address: address.into(),
-                client_identity: client,
-            })?,
+        let mut listener = match fixture {
+            Some(fixture) => {
+                // A controlled peer still connects from the test login and
+                // passes the real kernel UID check for this private socket.
+                let client_identity = fixture
+                    .peer
+                    .map_or(client, |_| crate::unix_ffi::effective_uid().to_string());
+                let mut listener = Self::bind(&Endpoint {
+                    address: fixture.address.into(),
+                    client_identity,
+                })?;
+                listener.fixture_peer = fixture.peer.map(|(uid, gid)| LinuxPeer { uid, gid });
+                listener
+            }
             None => Self::bind_service(layout, client)?,
         };
         listener.linux_test_vm = Some(selection);

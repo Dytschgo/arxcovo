@@ -130,6 +130,18 @@ impl Layout {
             _ => Self::unix(platform),
         }
     }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(in crate::service) fn linux_test_fixture(root: &Path) -> Self {
+        let mut layout = Self::for_test(Platform::Linux);
+        let config = root.join("arxcovo");
+        layout.binary = root.join("arxd");
+        layout.artifact = root.join("arxd.service");
+        layout.config = config.join("arxd.json");
+        layout.state = root.join("state");
+        layout.endpoint = root.join("arxd.sock");
+        layout.private_dirs = vec![config, layout.state.clone()];
+        layout
+    }
     #[must_use]
     pub fn platform(&self) -> Platform {
         self.platform

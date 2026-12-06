@@ -174,7 +174,10 @@ impl EnrollmentFixture {
                     &Layout::for_test(Platform::Linux),
                     client.map_or_else(|| endpoint.client_identity.clone(), |uid| uid.to_string()),
                     slot,
-                    Some(&endpoint.address),
+                    Some(super::LinuxTestEndpoint {
+                        address: &endpoint.address,
+                        peer: None,
+                    }),
                 )
                 .unwrap();
                 tokio::spawn(listener.run_service(
