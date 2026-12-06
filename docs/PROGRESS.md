@@ -1,8 +1,8 @@
 # Arxcovo progress
 
-## Ratchet batch 25 — exact main `2a986284` (2026-12-06)
+## Ratchet batch 25 — exact main `798acef6` (2026-12-06)
 
-*This docs-only batch is rebased onto exact main `2a986284d4d4bcac8e32722881f97409e12eec77`, immediately after Batch 24 [#673](https://github.com/Dytschgo/arxcovo/pull/673). The merged sequence below is #674–#678. Their hosted required checks and predecessor main CI passed as recorded in the sanitized coordinator ledger and exact PR head reads. The latest main CI, [47584182821](https://github.com/Dytschgo/arxcovo/actions/runs/47584182821), is still in progress at this checkpoint; the Ratchet run [47584182841](https://github.com/Dytschgo/arxcovo/actions/runs/47584182841) succeeded. #677's sole non-required Ratchet advisory is the expected five unsafe blocks from the native adapter. Native VM and Sentinel acceptance remain **unverified on real hardware**.*
+*This docs-only batch is based on exact main `798acef6f9174b35104edf3a00731fba04735685`. It follows Batch 24 [#673](https://github.com/Dytschgo/arxcovo/pull/673) and records #674–#679 in merge order. Hosted required checks and predecessor main CI passed for each merge. At this checkpoint, the post-#679 [CI](https://github.com/Dytschgo/arxcovo/actions/runs/47586399901) and [Ratchet run](https://github.com/Dytschgo/arxcovo/actions/runs/47586399981) were still in progress. #677's sole Ratchet advisory was the expected five unsafe blocks. Native VM and Sentinel acceptance remain **unverified on real hardware**.*
 
 | Merge | PR and main SHA | Result and checked state | Builder / independent review |
 | --- | --- | --- | --- |
@@ -11,18 +11,19 @@
 | 97 | [#676](https://github.com/Dytschgo/arxcovo/pull/676) `98d510d4` | Added offline Linux KVM prelaunch qualification fixtures. All 16 checks passed; predecessor main CI `47574513387` passed in 706 seconds and post-merge main CI `47578222543` passed in 555 seconds. KVM and native custody remain **unverified on real hardware**. | Codex Sol high / independent Sol R3 passed |
 | 98 | [#677](https://github.com/Dytschgo/arxcovo/pull/677) `b1dacf4b` | Added held Linux filesystem capacity fixtures. Four required checks passed and 15/16 total checks passed. The only failure was the expected Ratchet unsafe advisory, 1,215→1,220; pedantic remained 252, known-issue weight 53, oversized files 0. Dormant evidence only; native capacity enforcement remains **unverified on real hardware**. | Codex Sol high / independent Sol R2 passed |
 | 99 | [#678](https://github.com/Dytschgo/arxcovo/pull/678) `2a986284` | Added first-create cancellation after commit fixtures. Exact reviewed PR head `9ce249b6` passed all 16 checks, including Ratchet; predecessor main CI `47581536572` passed in 670 seconds. Installed Linux execution remains **unverified on real hardware**. | Codex Sol high / independent Sol passed |
+| 100 | [#679](https://github.com/Dytschgo/arxcovo/pull/679) `798acef6` | Adopted ADR 0094 for installing-owner execution. All 16 checks passed, including Ratchet. Predecessor main CI `47584182821` passed in 700 seconds. | Codex Sol high / independent Sol R2 passed |
 
 ### Open work and Ratchet evidence
 
 - The exact #678 Windows receipt records 12 focused tests and 252 pedantic warnings.
-- E31 scope 31's hosted candidate improved the identical inventory from 5/17 to 17/17 caught, with one to two judge tests and zero timeouts or unviable mutants. The candidate `b5f7b3ed` passed independent review with zero findings (report SHA-256 `6c4b7d13afee824cdaceb8e7d44db2abdc1129df968f3a24bd6bd4c49c0528a5`). It remains pending staggered publication and exact rebase; no new sweep was dispatched and the result is not merged.
+- E31 scope 31's hosted candidate improved the identical inventory from 5/17 to 17/17 caught, with one to two judge tests and zero timeouts or unviable mutants. The candidate `b5f7b3ed` passed independent review with zero findings (report SHA-256 `6c4b7d13afee824cdaceb8e7d44db2abdc1129df968f3a24bd6bd4c49c0528a5`). The local rebase preserved all reviewed blobs and passed 137 Ratchet tooling tests. The candidate awaits publication.
 - The #677 +5 unsafe advisory is expected and limited to native adapter code. No guard or threshold was changed. Existing historical evidence and known issues remain intact.
 
 ### Sentinel owner decisions and current evidence
 
 - On 2026-12-06 the owner approved a read-only preflight on the currently authenticated linked Sentinel login. Redacted native preflight confirmed the linked current user is non-root, the `arxd` unit is resident and enabled (activity was not inferred), cgroup v2 is present, and KVM metadata can be accessed. No host mutation, KVM open, sudo, or install card occurred.
 - A second read-only check matched the installed binary to its reviewed L2V digest and confirmed the current login in the local account database. Child access, the deployment manifest, effective sudo policy, loaded hardening, and TEST readiness remain unverified. The earlier status-only proposal approval remains status-only; it does not authorize an install or host change. Exact render/install steps still need independent review, owner approval of those exact bytes, and the owner's separate `Authorized` message in the execution thread before a single card.
-- The owner also decided to retire the dedicated build-account requirement through the installing-owner ADR, docs, and code. ADR 0094 is an unmerged local draft at exact Git object `23ec263626828e2640c15150fba1de6c5c6f2427`, rebased onto #678. R2 preserves M2 acceptance and requires proof that the installed Linux child cannot elevate. Independent review passed both axes with zero findings. The ADR and the installed-owner backend remain local at this checkpoint.
+- The owner retired the dedicated build-account requirement for supported owner profiles in [ADR 0094](adr/0094-installing-owner-execution-accounts.md), merged in #679. It preserves M2 acceptance and requires proof that the installed Linux child cannot elevate. Onboarding changes and the installed-owner backend are in progress. The installed Linux owner profile still reports `owner_session_absent`.
 
 ### Batch record and acceptance boundary
 
