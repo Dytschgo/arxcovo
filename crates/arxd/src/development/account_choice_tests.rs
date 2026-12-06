@@ -656,7 +656,7 @@ fn activity_v3_migration_preserves_legacy_modes_and_sequence_and_guards_current_
         assert_eq!(
             db.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
                 .unwrap(),
-            5
+            6
         );
         let current = activity
             .start_execution("fixture-agent", "run_command", IdentityMode::CurrentUser)
@@ -870,7 +870,7 @@ fn legacy_v1_v2_activity_upgrade_preserves_host_sequence_and_unknown_identity() 
         assert_eq!(
             db.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
                 .unwrap(),
-            5
+            6
         );
     }
 }

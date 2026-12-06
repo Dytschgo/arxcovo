@@ -9,6 +9,15 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
+/// The bounded agent label produced by transport credential verification.
+pub(crate) struct AuthenticatedAgent(String);
+
+impl AuthenticatedAgent {
+    pub(crate) fn principal(&self) -> &str {
+        &self.0
+    }
+}
+
 mod static_compose;
 #[cfg(all(windows, target_arch = "x86_64"))]
 use static_compose::StaticComposeCustody;
@@ -221,6 +230,10 @@ impl Config {
     }
     #[must_use]
     pub fn authenticate(&self, token: &str) -> Option<String> {
+        self.authenticate_agent(token).map(|agent| agent.0)
+    }
+
+    pub(crate) fn authenticate_agent(&self, token: &str) -> Option<AuthenticatedAgent> {
         // Provision 32 random bytes as 64 lowercase hex characters. Never accept passwords.
         if token.len() != 64
             || !token
@@ -237,7 +250,7 @@ impl Config {
                 principal = Some(agent.principal.clone());
             }
         }
-        principal
+        principal.map(AuthenticatedAgent)
     }
 }
 
