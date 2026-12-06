@@ -156,9 +156,10 @@ Run the lookup for `arxcovo`, `arxd-cluster`, `arxd-operator`, and
   beside an NSS line is an NSS-only account.
 - If wrong for `<your-login>`, Linux host step 5 refuses the standalone owner
   identity with `arxd: service-identity` (exit 3). For cluster setup, step 6c
-  reports `arxd: cluster-config-account` (exit 3) for an invalid
-  `arxd-operator` or `arxd-cluster`. Check `arxcovo` before running the
-  cluster build-profile configure command in step 6d.
+  (`service cluster-config`) reports `arxd: cluster-config-account` (exit 3)
+  if it cannot resolve an eligible `arxcovo`, `arxd-cluster`, `arxd-operator`,
+  or cluster MCP login. Once step 6c succeeds, step 6d configures the
+  cluster service with the standard-rights build profile.
 
 **Build account and `arxd-cluster` are outside `sudo`, `wheel`, and GID 0.**
 
@@ -168,11 +169,12 @@ Run the lookup for `arxcovo`, `arxd-cluster`, `arxd-operator`, and
   exists, neither list contains that line's field 3. Ubuntu and Debian often
   have no `wheel` group; a missing `wheel` line is the prepared case
   (`getgrnam_r` treats a missing group as not administrative).
-- If wrong, correct the cluster accounts before running steps 6c and 6d.
-  Step 6c checks the cluster service account. Step 6d checks the separate
-  `--build-account arxcovo` configuration with standard rights. Standalone
-  step 5 checks the eligible installing owner, who may belong to `sudo` or
-  `wheel` under the standard-rights owner profile.
+- If either `arxcovo` or `arxd-cluster` is administrative, step 6c reports
+  `arxd: cluster-config-account` (exit 3). Correct the account and rerun
+  step 6c before configuring the standard-rights cluster service with
+  `--build-account arxcovo` in step 6d. Standalone step 5 checks the eligible
+  installing owner, who may belong to `sudo` or `wheel` under the
+  standard-rights owner profile.
 
 **`arxd-cluster` primary GID matches the installation file.**
 
