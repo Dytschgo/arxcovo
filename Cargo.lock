@@ -60,7 +60,6 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "rusqlite",
- "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -91,6 +90,7 @@ dependencies = [
  "ring",
  "rmcp",
  "rusqlite",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
