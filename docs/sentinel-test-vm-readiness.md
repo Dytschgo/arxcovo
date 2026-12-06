@@ -103,6 +103,22 @@ paths locally.
 sha256sum -- "${artifact:?set the verified absolute artifact path}"
 ```
 
+Before LH-02 activation, the QEMU executable and BIOS each need a protected
+enrollment anchor and read-only access on an approved, protected
+fs-verity-capable filesystem mount.
+For each held file, record a redacted match for the approved full-byte SHA-256
+and the separate SHA-256 fs-verity digest. Require a trusted issuer to resolve
+both roles relative to the protected root on the approved mount and retain
+the role-bound anchors through identity comparison. Bind launch and recovery
+evidence to the same qualification attempt. Before activation, record that its
+confined child used the original descriptors, approved loader, libraries,
+modules, and ancillary firmware. Record exclusive descriptor and QMP custody
+and an independent pause fence through termination. Require the surviving
+recovery owner to durably settle the exact attempt after confirmed reap and
+empty containment, including after worker loss. Initial preflight collects only
+approved read-only evidence. Missing fs-verity support or an unproved pin
+leaves LH-02 closed. See [ADR 0095](adr/0095-held-qemu-assets-for-linux-qualification.md).
+
 [GNU uname](https://man.archlinux.org/man/uname.1.en) ·
 [busctl](https://www.freedesktop.org/software/systemd/man/latest/busctl.html) ·
 [systemd manager methods](https://www.freedesktop.org/software/systemd/man/254/org.freedesktop.systemd1.html#Methods) ·
