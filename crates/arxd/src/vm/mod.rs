@@ -42,6 +42,7 @@ pub(crate) mod linux_kvm_worker;
     reason = "the Linux TEST storage admission caller is not wired yet"
 )]
 pub(crate) mod linux_storage;
+pub(crate) mod linux_test_admission;
 mod model;
 pub mod paths;
 mod policy;
