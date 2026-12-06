@@ -1,8 +1,8 @@
 use super::*;
 use crate::vm::{
     linux_preparation::{
-        ClaimAllocation, CleanupClaim, DisposalProgress, ObjectIdentity, PreparationCleanup,
-        PreparationJournal, RecoveryRecord, ReleasedPreparation,
+        CleanupClaim, DisposalProgress, ObjectIdentity, PreparationCleanup, PreparationJournal,
+        RecoveryRecord, ReleasedPreparation,
     },
     template::linux_prepare::recovery::{
         InterruptedSlot, identity, open_directory, recover_interrupted,
@@ -127,7 +127,6 @@ impl PreparationJournal for FixtureJournal {
         };
         let member = match change {
             Checkpoint::Root(identity) if receipt.custody.root == identity => return Ok(()),
-            Checkpoint::Root(_) => return Err(io::ErrorKind::InvalidData.into()),
             Checkpoint::Slot(identity) => {
                 insert(&mut receipt.custody.slot, identity)?;
                 identity
@@ -141,7 +140,9 @@ impl PreparationJournal for FixtureJournal {
                 insert(&mut receipt.custody.leaves[index], identity)?;
                 identity
             }
-            Checkpoint::Leaf(..) => return Err(io::ErrorKind::InvalidData.into()),
+            Checkpoint::Root(_) | Checkpoint::Leaf(..) => {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
         };
         observer
             .scopes
@@ -254,7 +255,7 @@ impl ReleasedPreparation for FixtureFence<'_> {
         self.receipt.disposal
     }
 
-    fn observe_allocation(&self, survivors: &[ObjectIdentity]) -> io::Result<ClaimAllocation> {
+    fn verify_allocation(&self, survivors: &[ObjectIdentity]) -> io::Result<()> {
         if self.fault == Some(CleanupFault::Observe) {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -276,23 +277,21 @@ impl ReleasedPreparation for FixtureFence<'_> {
         for file in &scope.references {
             inventory_file(file, scope, &mut inventory)?;
         }
-        if survivors
-            .iter()
-            .any(|id| !inventory.iter().any(|(live, _)| live == id))
+        if survivors.len() != inventory.len()
+            || inventory.iter().any(|live| !survivors.contains(live))
+            || (survivors.is_empty() && self.fault == Some(CleanupFault::ResidualStorage))
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let mut charged_bytes = inventory.iter().map(|(_, bytes)| bytes).sum();
-        if survivors.is_empty() && self.fault == Some(CleanupFault::ResidualStorage) {
-            charged_bytes += 1;
-        }
-        Ok(ClaimAllocation {
-            live_objects: inventory.len(),
-            charged_bytes,
-        })
+        Ok(())
     }
 
-    fn begin_disposal(&mut self, next: DisposalProgress) -> io::Result<()> {
+    fn begin_disposal(
+        &mut self,
+        next: DisposalProgress,
+        survivors: &[ObjectIdentity],
+    ) -> io::Result<()> {
+        self.verify_allocation(survivors)?;
         if self.fault == Some(CleanupFault::Begin(next)) {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -312,8 +311,10 @@ impl ReleasedPreparation for FixtureFence<'_> {
     fn disposal_effect(
         &mut self,
         step: DisposalProgress,
+        survivors: &[ObjectIdentity],
         run: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<()> {
+        self.verify_allocation(survivors)?;
         let receipt = self.current()?;
         if step == DisposalProgress::NotStarted || step > receipt.disposal {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -347,7 +348,7 @@ fn inventory_directory(
     ledger: &Path,
     remaining: &mut usize,
     scope: &FixtureScope,
-    inventory: &mut Vec<(ObjectIdentity, u64)>,
+    inventory: &mut Vec<ObjectIdentity>,
 ) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
         *remaining = remaining.checked_sub(1).ok_or(io::ErrorKind::InvalidData)?;
@@ -374,11 +375,11 @@ fn inventory_directory(
 fn inventory_file(
     file: &File,
     scope: &FixtureScope,
-    inventory: &mut Vec<(ObjectIdentity, u64)>,
+    inventory: &mut Vec<ObjectIdentity>,
 ) -> io::Result<()> {
     let id = identity(file)?;
-    if scope.members.contains(&id) && !inventory.iter().any(|(live, _)| *live == id) {
-        inventory.push((id, file.metadata()?.len()));
+    if scope.members.contains(&id) && !inventory.contains(&id) {
+        inventory.push(id);
     }
     Ok(())
 }

@@ -34,6 +34,7 @@ pub(in crate::vm::linux_storage) mod metadata;
 mod mounts;
 pub(in crate::vm::linux_storage) mod trim;
 
+use super::effects::owner_authority::contract::{INNER_CEILING, admission_reserves};
 use mounts::{ext4_mount, legacy_mount, verify_outer};
 
 const OPEN_FILE: i32 = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
@@ -127,7 +128,10 @@ impl EnrollmentEvidence for PinnedEnrollment<'_> {
         )?;
         let outer_pin = super::effects::file_identity(outer, bound.outer.mount)?;
         let revision = volume_revision(outer_pin, &work, &golden);
-        if bound.filesystem != FilesystemType::Ext4
+        let inner = filesystem_counters(workspace)?.space(false)?;
+        if bound.bytes > INNER_CEILING
+            || inner.total_bytes != self.enrollment.scope.filesystem_bytes.get()
+            || bound.filesystem != FilesystemType::Ext4
             || work.bytes != bound.bytes
             || work.uuid != bound.workspace_uuid
             || bound.revision != revision
@@ -141,12 +145,25 @@ impl EnrollmentEvidence for PinnedEnrollment<'_> {
         })
     }
 
-    fn hold_metadata(&self) -> Result<Box<dyn MetadataPermit + '_>, NativeRefusal> {
+    fn hold_metadata(
+        &self,
+        remaining_inodes: u64,
+    ) -> Result<Box<dyn MetadataPermit + '_>, NativeRefusal> {
         let observer = self.metadata.ok_or(UNKNOWN)?;
         let fd = self.filesystem.fd(Directory::Outer);
         let enrolled = self.enrollment.outer;
         let fence = observer.exclude_balance(fd, enrolled.fsid, enrolled.metadata_profile)?;
         fence.check()?;
+        let workspace = self.filesystem.fd(Directory::Workspace);
+        let inner = filesystem_counters(workspace)?.space(false)?;
+        let outer = filesystem_counters(fd)?;
+        if !admission_reserves(
+            inner.available_inodes,
+            outer.space(outer.has_dynamic_inodes())?.available_bytes,
+            remaining_inodes,
+        ) {
+            return Err(UNKNOWN);
+        }
         let read_topology = || {
             let spaces = storage::btrfs_spaces(fd)
                 .map_err(|_| UNKNOWN)?
@@ -351,7 +368,11 @@ pub(super) fn owner_credentials() -> Result<libc::uid_t, NativeRefusal> {
     Ok(owner)
 }
 
-fn kernel_text(path: &str, filesystem: libc::c_long, limit: u64) -> Result<String, NativeRefusal> {
+pub(super) fn kernel_text(
+    path: &str,
+    filesystem: libc::c_long,
+    limit: u64,
+) -> Result<String, NativeRefusal> {
     kernel_file(File::open(path).map_err(|_| UNKNOWN)?, filesystem, limit)
 }
 

@@ -16,11 +16,12 @@ use std::{
 
 use crate::unix_ffi::storage;
 
-mod effects;
+pub(super) mod effects;
 pub(super) mod provisioning;
 
 /// Pin an already-open directory for enrollment. Its identity is kept with
 /// the live descriptor, so a reused inode cannot satisfy the original pin.
+#[derive(Clone, Copy)]
 pub(crate) struct PinnedDirectory<'fd> {
     fd: BorrowedFd<'fd>,
     identity: DirectoryIdentity,
@@ -75,7 +76,7 @@ impl<'fd> HeldFilesystem<'fd> {
 }
 
 // Linux must supply a unique mount ID (6.8 or newer).
-fn directory_identity(fd: BorrowedFd<'_>) -> Result<DirectoryIdentity, NativeRefusal> {
+pub(super) fn directory_identity(fd: BorrowedFd<'_>) -> Result<DirectoryIdentity, NativeRefusal> {
     let stat = storage::statx(fd, IDENTITY_FIELDS).map_err(|_| UNKNOWN)?;
     identity_from_statx(&stat)
 }

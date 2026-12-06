@@ -1,4 +1,4 @@
-use super::{NativeWriter, OPEN_LEAF, UNCONFIRMED, open_prepared_slot};
+use super::{NativeWriter, OPEN_LEAF, UNCONFIRMED, open_prepared_slot, valid_leaf_mode};
 use crate::store::vm::{
     linux_committed::proof::CommittedClone,
     linux_test::{BootEpoch, BootRequest},
@@ -11,7 +11,10 @@ use crate::vm::{
         DirectoryIdentity,
         clone::writer::{Allocation, ClaimScope, StorageEffects, StorageWriter},
         native::{directory_identity, filesystem_counters, resolve_directory},
-        preparation::boot::{BootFiles, BootStorage},
+        preparation::{
+            PreparationPhase,
+            boot::{BootFiles, BootStorage},
+        },
     },
 };
 use anyhow::{Result, ensure};
@@ -38,10 +41,7 @@ impl BootStorage for NativeWriter<'_> {
         ensure!(
             parent.st_dev == named.st_dev
                 && parent.st_ino == named.st_ino
-                && super::file_identity(root.as_fd(), self.workspace.mount)
-                    .map_err(|_| UNCONFIRMED)?
-                    .0
-                    == scope.anchor,
+                && self.incarnation(root.as_fd())?.0 == scope.anchor,
             UNCONFIRMED
         );
         let slot = open_prepared_slot(anchor, allocation)?;
@@ -66,23 +66,16 @@ impl BootStorage for NativeWriter<'_> {
         use crate::unix_ffi::{fstat, openat};
 
         let parent = path.parent().ok_or(UNCONFIRMED)?;
-        let directory = resolve_directory(parent, true).map_err(|_| UNCONFIRMED)?;
-        ensure!(
-            directory_identity(directory.as_fd()).map_err(|_| UNCONFIRMED)? == root
-                && filesystem_counters(directory.as_fd())
-                    .map_err(|_| UNCONFIRMED)?
-                    .read_only,
-            UNCONFIRMED
-        );
+        let (directory, mount_id, owner) = self.backing_directory(parent, root)?;
         let leaf = CString::new(path.file_name().ok_or(UNCONFIRMED)?.as_bytes())?;
         let file = openat(directory.as_fd(), &leaf, OPEN_LEAF | libc::O_RDONLY)?;
         let stat = fstat(file.as_fd())?;
         let mount = crate::unix_ffi::storage::statx(file.as_fd(), libc::STATX_MNT_ID_UNIQUE)?;
         ensure!(
             mount.stx_mask & libc::STATX_MNT_ID_UNIQUE != 0
-                && mount.stx_mnt_id == root.mount
+                && mount.stx_mnt_id == mount_id
                 && stat.st_mode & libc::S_IFMT == libc::S_IFREG
-                && stat.st_uid == 0
+                && stat.st_uid == owner
                 && stat.st_nlink == 1
                 && stat.st_dev == expected.identity.volume
                 && u128::from(stat.st_ino).to_le_bytes() == expected.identity.file
@@ -94,6 +87,40 @@ impl BootStorage for NativeWriter<'_> {
 }
 
 impl NativeWriter<'_> {
+    fn backing_directory(&self, path: &Path, root: DirectoryIdentity) -> Result<(File, u64, u32)> {
+        #[cfg(test)]
+        if self.fixture {
+            let directory = File::from(resolve_directory(path, false).map_err(|_| UNCONFIRMED)?);
+            let mount = directory_identity(directory.as_fd())
+                .map_err(|_| UNCONFIRMED)?
+                .mount;
+            return Ok((directory, mount, crate::unix_ffi::effective_uid()));
+        }
+        ensure!(root != self.workspace, UNCONFIRMED);
+        let directory = File::from(resolve_directory(path, true).map_err(|_| UNCONFIRMED)?);
+        ensure!(
+            directory_identity(directory.as_fd()).map_err(|_| UNCONFIRMED)? == root
+                && filesystem_counters(directory.as_fd())
+                    .map_err(|_| UNCONFIRMED)?
+                    .read_only,
+            UNCONFIRMED
+        );
+        Ok((directory, root.mount, 0))
+    }
+
+    pub(in crate::vm::linux_storage) fn with_runtime_recipe<T>(
+        &self,
+        uid: u32,
+        gid: u32,
+        path: &Path,
+        build: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.fence.check_boot_runtime(uid, gid, path)?;
+        let recipe = build()?;
+        self.fence.check_boot_runtime(uid, gid, path)?;
+        Ok(recipe)
+    }
+
     fn open_boot_leaf(
         &self,
         slot: &File,
@@ -107,8 +134,8 @@ impl NativeWriter<'_> {
         let named = fstat(pin.as_fd())?;
         ensure!(
             named.st_mode & libc::S_IFMT == libc::S_IFREG
-                && named.st_uid == self.owner
-                && named.st_gid == scope.gid
+                && valid_leaf_mode(role, PreparationPhase::Complete, named.st_mode)
+                && self.has_owner(named.st_uid, named.st_gid, scope.gid, false)
                 && named.st_nlink == 1,
             UNCONFIRMED
         );
@@ -120,7 +147,13 @@ impl NativeWriter<'_> {
         )?;
         let reopened = fstat(file.as_fd())?;
         ensure!(
-            reopened.st_dev == named.st_dev && reopened.st_ino == named.st_ino,
+            reopened.st_dev == named.st_dev
+                && reopened.st_ino == named.st_ino
+                && reopened.st_mode == named.st_mode
+                && reopened.st_uid == named.st_uid
+                && reopened.st_gid == named.st_gid
+                && reopened.st_nlink == named.st_nlink
+                && self.incarnation(file.as_fd()).is_ok(),
             UNCONFIRMED
         );
         Ok(file.into())
@@ -138,7 +171,6 @@ impl StorageWriter<'_, NativeWriter<'_>> {
         prior: BootEpoch,
         next: BootRequest,
     ) -> Result<(BootEpoch, PreparedTest)> {
-        ensure!(inputs.owner.uid == self.guard.owner, UNCONFIRMED);
         let (policy, _) = controller.linux_test_context();
         let slot = crate::vm::template::linux_prepare::slot_path(
             inputs.anchor,
@@ -152,14 +184,21 @@ impl StorageWriter<'_, NativeWriter<'_>> {
             prior,
             next,
             |files, golden, golden_path| {
-                inputs.prepare(
-                    policy,
-                    RecipeMedia {
-                        slot: &slot,
-                        files,
-                        golden_path,
-                        golden,
-                        image_budget: committed.disk.images,
+                self.guard.with_runtime_recipe(
+                    inputs.owner.uid,
+                    inputs.owner.gid,
+                    Path::new(inputs.boot.runtime_dir),
+                    || {
+                        inputs.prepare(
+                            policy,
+                            RecipeMedia {
+                                slot: &slot,
+                                files,
+                                golden_path,
+                                golden,
+                                image_budget: committed.disk.images,
+                            },
+                        )
                     },
                 )
             },
@@ -174,7 +213,6 @@ impl StorageWriter<'_, NativeWriter<'_>> {
         committed: &CommittedClone,
         inputs: &BootInputs<'_>,
     ) -> Result<PreparedTest> {
-        ensure!(inputs.owner.uid == self.guard.owner, UNCONFIRMED);
         let (policy, _) = controller.linux_test_context();
         let slot = crate::vm::template::linux_prepare::slot_path(
             inputs.anchor,
@@ -186,14 +224,21 @@ impl StorageWriter<'_, NativeWriter<'_>> {
             committed,
             inputs.anchor,
             |files, golden, golden_path| {
-                inputs.prepare(
-                    policy,
-                    RecipeMedia {
-                        slot: &slot,
-                        files,
-                        golden_path,
-                        golden,
-                        image_budget: committed.disk.images,
+                self.guard.with_runtime_recipe(
+                    inputs.owner.uid,
+                    inputs.owner.gid,
+                    Path::new(inputs.boot.runtime_dir),
+                    || {
+                        inputs.prepare(
+                            policy,
+                            RecipeMedia {
+                                slot: &slot,
+                                files,
+                                golden_path,
+                                golden,
+                                image_budget: committed.disk.images,
+                            },
+                        )
                     },
                 )
             },

@@ -1,12 +1,12 @@
 #[cfg(test)]
-use super::model::{OperationRef, RETRY_WINDOW_MS};
+use super::model::RETRY_WINDOW_MS;
 use super::{
     model::{
         Action, Admission, ArtifactEvidence, ArtifactSlot, BUILD_ACTION, BuildAdmission,
         BuildRequest, BuildSlots, Clock, ClockReading, CloneAdmission, Completion,
         DEFAULT_LEASE_SECONDS, DiskClaim, FailureReason, Guest, Id, MAX_UTC_MS, Operation,
-        OperationStatus, PairSlots, Refusal, Request, RequestId, ScriptResult, SealedTemplate,
-        Status, Subject, VmStatus,
+        OperationRef, OperationStatus, PairSlots, Refusal, Request, RequestId, ScriptResult,
+        SealedTemplate, Status, Subject, VmStatus,
     },
     policy::{Capacity, HostObservation, Resources, VmPolicy, lease},
     reaper::Sweeps,
@@ -183,6 +183,15 @@ pub struct VmController<C> {
 struct AdmissionGate {
     closed: bool,
     custody_uncertain: bool,
+    untouched_clone: Option<UntouchedClone>,
+}
+
+struct UntouchedClone {
+    vm: Id,
+    last_expiry_failure: Option<Instant>,
+    operation: Id,
+    activity: i64,
+    slots: PairSlots,
 }
 
 impl AdmissionGate {
@@ -840,7 +849,14 @@ impl<C: Clock> VmController<C> {
         golden: PairSlots,
         proof: [ArtifactEvidence; 2],
     ) -> Result<Result<CloneAdmission, Refusal>> {
-        self.admit_linked_clone_observing(request, resources, golden, proof, |_, _| host)
+        self.admit_linked_clone_observing(
+            request,
+            resources,
+            golden,
+            proof,
+            |_, _| host,
+            |_, _, _| Ok(()),
+        )
     }
 
     pub(super) fn admit_linked_clone_observing(
@@ -850,6 +866,7 @@ impl<C: Clock> VmController<C> {
         golden: PairSlots,
         proof: [ArtifactEvidence; 2],
         observe: impl FnOnce(VmPolicy, &C) -> HostObservation,
+        bind: impl FnOnce(&PendingOperation, PairSlots, OperationRef) -> Result<()>,
     ) -> Result<Result<CloneAdmission, Refusal>> {
         let Operation::Clone {
             template,
@@ -867,11 +884,12 @@ impl<C: Clock> VmController<C> {
             .chain_update(seconds.to_be_bytes())
             .finalize()
             .into();
-        let closed = self
+        let mut gate = self
             .gate
             .lock()
             .map_err(|_| anyhow::anyhow!("VM gate unavailable"))?;
-        map_full(self.store.transact(|db| {
+        self.drain_untouched_clone(&mut gate)?;
+        let admitted = map_full(self.store.transact(|db| {
             let clock = self.clock.now();
             let now = utc(clock)?;
             let binding = store::Binding {
@@ -881,7 +899,7 @@ impl<C: Clock> VmController<C> {
                 action: Action::Clone as i64,
             };
             match binding.replay(
-                db, now, closed.rejects_fresh() || store::has_failed_clone_cleanup(db)?,
+                db, now, gate.rejects_fresh() || store::has_failed_clone_cleanup(db)?,
             )? {
                     Ok(Some(prior)) => return Ok(Ok(CloneAdmission::Existing(prior.operation))),
                     Err(reason) => return Ok(Err(reason)),
@@ -942,7 +960,52 @@ impl<C: Clock> VmController<C> {
                     )),
                     ..pending
                 }, operation)))
-        }))
+        }))?;
+        if let Ok(admission) = &admitted {
+            self.bind_committed_clone(&mut gate, admission, bind)?;
+        }
+        Ok(admitted)
+    }
+
+    fn bind_committed_clone(
+        &self,
+        gate: &mut AdmissionGate,
+        admission: &CloneAdmission,
+        bind: impl FnOnce(&PendingOperation, PairSlots, OperationRef) -> Result<()>,
+    ) -> Result<()> {
+        // The issuer must see the committed keys. Admission remains serialized
+        // and the controller retains the worker until this pre-effect bind succeeds.
+        if let CloneAdmission::Fresh(vm, slots, worker, operation) = admission
+            && let Err(error) = bind(worker, *slots, *operation)
+        {
+            gate.untouched_clone = Some(UntouchedClone {
+                vm: *vm,
+                last_expiry_failure: None,
+                operation: operation.id,
+                activity: worker.activity_id,
+                slots: *slots,
+            });
+            self.drain_untouched_clone(gate)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn drain_untouched_clone(&self, gate: &mut AdmissionGate) -> Result<()> {
+        if let Some(clone) = &gate.untouched_clone {
+            self.store.transact(|db| {
+                store::fail_untouched_clone(
+                    db,
+                    clone.operation,
+                    clone.activity,
+                    clone.slots,
+                    utc(self.clock.now())?,
+                )
+            })?;
+            // The transaction can roll back at commit even after all SQL succeeds.
+            gate.untouched_clone = None;
+        }
+        Ok(())
     }
 
     /// Run a bounded filesystem edge while the controller and ledger still hold the clone.
@@ -954,7 +1017,7 @@ impl<C: Clock> VmController<C> {
         operation: Id,
         slots: PairSlots,
         disk: DiskClaim,
-        observe: impl FnOnce(VmPolicy, &C) -> Option<Capacity>,
+        observe: impl FnOnce(&Connection, VmPolicy, &C) -> Option<Capacity>,
         effect: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<Result<T, Refusal>> {
         self.check_worker(worker)?;
@@ -1010,7 +1073,7 @@ impl<C: Clock> VmController<C> {
             if utc(self.clock.now())? >= expires {
                 return Ok(Err(Refusal::Expired));
             }
-            let Some(capacity) = observe(self.policy, &self.clock) else {
+            let Some(capacity) = observe(db, self.policy, &self.clock) else {
                 return Ok(Err(Refusal::DiskCeilingUnverified));
             };
             let now = self.clock.now();
@@ -1449,11 +1512,12 @@ impl<C: Clock> VmController<C> {
             .sweeps
             .lock()
             .map_err(|_| anyhow::anyhow!("VM reaper unavailable"))?;
-        let gate = self
+        let mut gate = self
             .gate
             .lock()
             .map_err(|_| anyhow::anyhow!("VM gate unavailable"))?;
         ensure!(gate.closed, "close VM admission before recovery");
+        self.drain_untouched_clone(&mut gate)?;
         self.store
             .transact(|db| store::recover(db, utc(self.clock.now())?))
     }

@@ -3,7 +3,7 @@ use super::super::{
     reaper::{self, ArtifactCustody, ClosedCustody, ReaperTick, Sweeps},
     runtime::{CandidateRuntime, ReaperRuntime},
 };
-use super::{VmController, utc};
+use super::{AdmissionGate, VmController, utc};
 use crate::{
     service::Shutdown,
     store::{validate_principal, vm as store},
@@ -20,6 +20,7 @@ use std::{
 
 /// Bound for one static release proof inside a reaper turn.
 const STATIC_RELEASE_BUDGET: Duration = Duration::from_secs(1);
+const CLONE_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 // Held only while choosing a turn. The sweep lock owns runtime and store work.
 #[derive(Default)]
@@ -90,10 +91,38 @@ impl<C: Clock> VmController<C> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the clock reading is invalid or the store transaction fails.
+    /// Returns an error if the admission gate is poisoned, the clock reading is invalid,
+    /// or the store transaction fails.
     pub fn claim_expired(&self) -> Result<Vec<ExpiryClaim>> {
-        self.store
-            .transact(|db| store::expiry_claims(db, utc(self.clock.now())?))
+        let mut gate = self
+            .gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("VM gate unavailable"))?;
+        self.claim_expired_with(&mut gate, |_, claims| Ok(claims))
+    }
+
+    fn claim_expired_with<T>(
+        &self,
+        gate: &mut AdmissionGate,
+        select: impl FnOnce(&Connection, Vec<ExpiryClaim>) -> Result<T>,
+    ) -> Result<T> {
+        if let Some(clone) = &gate.untouched_clone
+            && clone.last_expiry_failure.is_none_or(|last| {
+                self.clock.now().monotonic.saturating_duration_since(last) >= CLONE_RETRY_DELAY
+            })
+            && self.drain_untouched_clone(gate).is_err()
+            && let Some(clone) = &mut gate.untouched_clone
+        {
+            // Foreground admission and recovery can still retry settlement directly.
+            clone.last_expiry_failure = Some(self.clock.now().monotonic);
+            tracing::warn!(target: "arxd::vm::controller", activity_id = clone.activity,
+                retry_seconds = CLONE_RETRY_DELAY.as_secs(), "Untouched clone settlement deferred");
+        }
+        let retained_vm = gate.untouched_clone.as_ref().map(|clone| clone.vm);
+        self.store.transact(|db| {
+            let claims = store::expiry_claims_excluding(db, utc(self.clock.now())?, retained_vm)?;
+            select(db, claims)
+        })
     }
 
     /// List outstanding expiry cleanup intents from the store.
@@ -322,9 +351,7 @@ impl<C: Clock> VmController<C> {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("VM gate unavailable"))?;
             gate.custody_uncertain = true;
-            self.store.transact(|db| {
-                let now = utc(self.clock.now())?;
-                store::expiry_claims(db, now)?;
+            self.claim_expired_with(&mut gate, |db, _| {
                 let mut items = store::cleanup_kinds(db)?
                     .into_iter()
                     .map(|kind| store::cleanup_work(db, kind))
@@ -374,10 +401,11 @@ impl<C: Clock> VmController<C> {
             self.schedule.lock().unwrap().ordinary_owed = false;
         }
         uncertain |= self.store.transact(|db| store::static_vm::recovering(db))?;
-        self.gate
+        let mut gate = self
+            .gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("VM gate unavailable"))?
-            .custody_uncertain = uncertain;
+            .map_err(|_| anyhow::anyhow!("VM gate unavailable"))?;
+        gate.custody_uncertain = uncertain || gate.untouched_clone.is_some();
         Ok(true)
     }
 

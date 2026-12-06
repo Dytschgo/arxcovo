@@ -22,8 +22,16 @@ const HEADROOM_PAGES: u64 = 64;
 
 pub(crate) struct VmStore {
     pub(super) db: Mutex<Connection>,
-    pub(super) _database: fs::File,
-    pub(super) _lock: fs::File,
+    #[cfg_attr(
+        not(all(windows, target_arch = "x86_64")),
+        allow(dead_code, reason = "holds the opened database")
+    )]
+    pub(super) database_hold: fs::File,
+    #[cfg_attr(
+        not(all(windows, target_arch = "x86_64")),
+        allow(dead_code, reason = "holds the database lock")
+    )]
+    pub(super) lock_hold: fs::File,
 }
 
 impl VmStore {
@@ -125,6 +133,9 @@ impl VmStore {
         if version < 20 {
             linux_committed::migrate(&tx)?;
         }
+        if version < 21 {
+            tx.execute_batch(linux_test::MIGRATE_V21)?;
+        }
         recover(&tx, now)?;
         check_size(&tx)?;
         if upgrade {
@@ -145,8 +156,8 @@ impl VmStore {
         }
         Ok(Self {
             db: Mutex::new(db),
-            _database: database,
-            _lock: lock,
+            database_hold: database,
+            lock_hold: lock,
         })
     }
 
@@ -184,8 +195,8 @@ impl VmStore {
         }
         Ok(Self {
             db: Mutex::new(db),
-            _database: database,
-            _lock: lock,
+            database_hold: database,
+            lock_hold: lock,
         })
     }
 
@@ -274,8 +285,8 @@ impl VmStore {
         let mut db = self.try_live_connection()?;
         let main_handle = sqlite_main_handle(&mut db)?;
         if windows_file_identity(main_handle)? != expected_database
-            || windows_file_identity(self._database.as_raw_handle())? != expected_database
-            || windows_file_identity(self._lock.as_raw_handle())? != expected_lock
+            || windows_file_identity(self.database_hold.as_raw_handle())? != expected_database
+            || windows_file_identity(self.lock_hold.as_raw_handle())? != expected_lock
         {
             return Err(StoreIdentityMismatch.into());
         }
@@ -655,9 +666,9 @@ fn sqlite_main_handle(db: &mut Connection) -> Result<windows_sys::Win32::Foundat
 fn sqlite_main_identity(db: &mut Connection) -> Result<(u64, u64)> {
     #[cfg(unix)]
     {
-        let handle = qualify_sqlite_main(db)?;
-        const MAGIC: u32 = 0x41525849;
+        const MAGIC: u32 = 0x4152_5849;
         const _: () = assert!(size_of::<ffi::ArxIdentityV1>() == 80);
+        let handle = qualify_sqlite_main(db)?;
         let mut identity = ffi::ArxIdentityV1 {
             magic: MAGIC,
             abi_version: 1,
@@ -696,7 +707,7 @@ fn sqlite_main_identity(db: &mut Connection) -> Result<(u64, u64)> {
                 && identity.vfs_kind == vfs_kind
                 && identity.nlink_lo == 1
                 && identity.nlink_hi == 0
-                && identity.mode & 0o170077 == 0o100000
+                && identity.mode & 0o170_077 == 0o100_000
                 && identity.flags == 0
                 && identity.reserved == [0; 6],
             "unavailable SQLite VM main database identity"

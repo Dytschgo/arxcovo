@@ -32,8 +32,8 @@ fn live_identity_read_refuses_while_transaction_is_held() -> Result<()> {
     use std::{os::windows::io::AsRawHandle, sync::mpsc, time::Duration};
     let dir = private_temp();
     let store = VmStore::open(dir.path(), NOW)?;
-    let database = windows_file_identity(store._database.as_raw_handle())?;
-    let lock = windows_file_identity(store._lock.as_raw_handle())?;
+    let database = windows_file_identity(store.database_hold.as_raw_handle())?;
+    let lock = windows_file_identity(store.lock_hold.as_raw_handle())?;
     store.read_host_for_identity(database, lock)?;
     std::thread::scope(|scope| {
         let guard = store.db.lock().unwrap();

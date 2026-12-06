@@ -38,8 +38,8 @@ pub(crate) mod native;
 
 pub(crate) use artifacts::{
     abandon_build, abandon_build_with, cancel_untouched_build, created, disk_bytes,
-    evidence_matches, identify, new_id, plan_clone, publish_build, reserve_build, sealed_pair,
-    settle_clone,
+    evidence_matches, fail_untouched_clone, identify, new_id, plan_clone, publish_build,
+    reserve_build, sealed_pair, settle_clone,
 };
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 use artifacts::{activate, plan};
@@ -60,16 +60,19 @@ pub(crate) use ledger::{
     Binding, Replay, activity, finish, finish_with_script, operation_expiry_needs_clock_advance,
     operation_status, prune_retaining, refusal, refusal_for, retry_time, vm_status_rows,
 };
+#[cfg(test)]
+pub(crate) use recovery::expiry_claims;
 use recovery::settle_test_operation;
 pub(crate) use recovery::{
-    begin_recovery, claim_disposal, cleanup_kinds, cleanup_work, expired_status, expiry_claims,
-    expiry_intents, has_failed_clone_cleanup, interrupt_pending, legacy_cleanup_uncertain,
-    purge_tombstones, record_expired, record_recovered, recover, recovery_intents, settle_cleanup,
-    settle_operation, settle_with_script, tombstone_proof, vault_test_expiry,
+    begin_recovery, claim_disposal, cleanup_kinds, cleanup_work, expired_status,
+    expiry_claims_excluding, expiry_intents, has_failed_clone_cleanup, interrupt_pending,
+    legacy_cleanup_uncertain, purge_tombstones, record_expired, record_recovered, recover,
+    recovery_intents, settle_cleanup, settle_operation, settle_with_script, tombstone_proof,
+    vault_test_expiry,
 };
 
 // The acceptance ledgers read this declaration from the built source.
-const VM_SCHEMA_VERSION: u32 = 20;
+const VM_SCHEMA_VERSION: u32 = 21;
 
 pub(crate) const MAX_CALLER_PENDING: i64 = 8;
 // One cleanup slot per live instance, shared by expiry and recovery. Cleanup

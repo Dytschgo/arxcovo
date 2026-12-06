@@ -1,4 +1,4 @@
-use super::{PreparedStorage, ROLES, RecordedPreparation};
+use super::{PreparationPhase, PreparedStorage, ROLES, RecordedPreparation};
 use crate::store::vm::linux_committed::proof::CommittedClone;
 use crate::vm::{
     ArtifactEvidence, Clock, Refusal, VmController,
@@ -68,7 +68,7 @@ impl<G: BootStorage> StorageWriter<'_, G> {
             let sampled = clock.now().monotonic;
             let (capacity, metadata) = self
                 .enrollment
-                .capacity(self.held, policy, || clock.now().monotonic)
+                .capacity(self.held, policy, 0, || clock.now().monotonic)
                 .map_err(|_| Denied(Refusal::DiskCeilingUnverified))?;
             policy.disk(capacity, charged, 0).map_err(Denied)?;
             let files = self.reopen_preparation(db, committed, root, true)?;
@@ -136,7 +136,12 @@ impl<G: BootStorage> StorageWriter<'_, G> {
             (Checkpoint::Slot(directory.identity), &files.slot, directory),
         ] {
             ensure!(identity(file)? == member.identity, REFUSED);
-            let found = self.guard.inspect_prepared(allocation, scope, checkpoint)?;
+            let found = self.guard.inspect_prepared(
+                allocation,
+                scope,
+                checkpoint,
+                PreparationPhase::Complete,
+            )?;
             ensure!(found == member.incarnation, REFUSED);
         }
         let slot = directory.identity;
@@ -156,9 +161,12 @@ impl<G: BootStorage> StorageWriter<'_, G> {
                 actual == member.identity && !identities.contains(&actual),
                 REFUSED
             );
-            let found =
-                self.guard
-                    .inspect_prepared(allocation, scope, Checkpoint::Leaf(role, actual))?;
+            let found = self.guard.inspect_prepared(
+                allocation,
+                scope,
+                Checkpoint::Leaf(role, actual),
+                PreparationPhase::Complete,
+            )?;
             ensure!(found == member.incarnation, REFUSED);
             let proof = ArtifactEvidence {
                 identity: FileIdentity {
@@ -178,6 +186,7 @@ impl<G: BootStorage> StorageWriter<'_, G> {
             }
             identities.push(actual);
         }
+        record.check_usage(&self.guard, allocation, scope, PreparationPhase::Complete)?;
         let accounting = self.guard.observe_allocation(allocation, scope)?;
         ensure!(
             usize::try_from(accounting.live_objects)? == identities.len()

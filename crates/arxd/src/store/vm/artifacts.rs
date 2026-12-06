@@ -426,6 +426,51 @@ pub(crate) fn abandon_build_with(
     )
 }
 
+/// Settle a reservation whose worker was never handed out for media creation.
+pub(crate) fn fail_untouched_clone(
+    db: &Connection,
+    operation: Id,
+    activity: i64,
+    pair: PairSlots,
+    now: i64,
+) -> Result<()> {
+    let vm: Id = db.query_row(
+        "SELECT o.vm FROM vm_operations o
+         JOIN vm_instances v ON v.id=o.vm AND v.principal=o.principal AND v.template=o.subject_id
+         JOIN vm_generations g ON g.vm_id=v.id AND g.id=?3
+         JOIN vm_artifacts d ON d.generation_id=g.id AND d.role='disk' AND d.object_key=?4
+         JOIN vm_artifacts a ON a.generation_id=g.id AND a.role='vars' AND a.object_key=?5
+         WHERE o.operation_id=?1 AND o.activity_id=?2 AND o.binding_kind='template'
+           AND o.action=1 AND o.status=0 AND v.state=0 AND v.cleanup_id IS NULL
+           AND g.active=0 AND g.static_id IS NULL AND d.state='planned' AND a.state='planned'
+           AND (SELECT count(*) FROM vm_artifacts WHERE generation_id=g.id)=2",
+        params![
+            operation,
+            activity,
+            pair.disk.generation,
+            pair.disk.key,
+            pair.vars.key
+        ],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        pair.disk.generation == pair.vars.generation
+            && !super::linux_test::holds_generation(db, pair.disk.generation)?,
+        "clone already has storage custody"
+    );
+    forget_generation(db, pair.disk.generation)?;
+    db.execute("DELETE FROM vm_instances WHERE id=?1", [vm])?;
+    finish_with_script(
+        db,
+        activity,
+        Status::Failed,
+        now,
+        Some(true),
+        None,
+        Some(FailureReason::CloneFailed),
+    )
+}
+
 /// Settle a linked clone, recording the worker's proven cause when it
 /// supplies no publishable pair.
 pub(crate) fn settle_clone(

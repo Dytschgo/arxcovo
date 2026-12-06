@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    ArtifactEvidence, BootFiles, BootStorage, Clock, CommittedClone, Denied, File, Path, REFUSED,
+    Refusal, Result, StorageWriter, VmController, ensure,
+};
 use crate::{
     store::vm::linux_test::{BootEpoch, BootRequest, record_restart},
     vm::{
@@ -36,7 +39,7 @@ impl<G: BootStorage> StorageWriter<'_, G> {
             let sampled = clock.now().monotonic;
             let (capacity, metadata) = self
                 .enrollment
-                .capacity(self.held, policy, || clock.now().monotonic)
+                .capacity(self.held, policy, 0, || clock.now().monotonic)
                 .map_err(|_| Denied(Refusal::DiskCeilingUnverified))?;
             policy.disk(capacity, charged, 0).map_err(Denied)?;
             let files = self.reopen_preparation(db, committed, root, false)?;

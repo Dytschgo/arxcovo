@@ -1,6 +1,6 @@
 //! Descriptor-bound custody for the qualified dedicated TEST workspace.
 
-use super::{Directory, DirectoryIdentity, NativeRefusal, UNKNOWN, directory_identity};
+use super::{DirectoryIdentity, NativeRefusal, UNKNOWN, directory_identity};
 use crate::{
     store::vm::linux_test::ReleaseOwner,
     unix_ffi::{self, storage},
@@ -10,9 +10,9 @@ use crate::{
         linux_storage::{
             clone::writer::{
                 Allocation, ClaimAllocation, ClaimScope, Denied, ObjectIdentity, Presence,
-                StorageEffects, WriterCustody,
+                StorageEffects, WriterCustody, WriterEpoch,
             },
-            preparation::PreparedStorage,
+            preparation::{PreparationPhase, PreparedStorage},
         },
     },
 };
@@ -22,6 +22,7 @@ use std::{
     fs::File,
     io::Write,
     os::fd::{AsFd, AsRawFd, BorrowedFd},
+    path::Path,
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
@@ -29,6 +30,9 @@ use super::provisioning::{PinnedEnrollment, owner_credentials};
 
 #[path = "boot.rs"]
 mod boot;
+
+#[path = "owner_authority.rs"]
+pub(in crate::vm::linux_storage) mod owner_authority;
 
 const OPEN_LEAF: i32 = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
 const UNCONFIRMED: Denied = Denied(Refusal::CleanupUnconfirmed);
@@ -40,9 +44,17 @@ pub(in crate::vm::linux_storage) trait NativeAuthority {
 }
 
 pub(in crate::vm::linux_storage) trait NativeFence {
+    fn workspace_lock(&self) -> BorrowedFd<'_>;
+
     /// Verify the current thread, enrollment, namespace policy, launcher and
     /// backing/loop custody inside the installed enforcing domain.
     fn check(&self, binding: [u8; 32]) -> Result<(), Denied>;
+
+    fn bind_reservation(&self, epoch: WriterEpoch, allocation: Allocation) -> Result<(), Denied>;
+    fn require_usage(&self, scope: ClaimScope, objects: u64, bytes: u64) -> Result<(), Denied>;
+    fn check_admission(&self) -> Result<(), Denied>;
+    fn check_headroom(&self, bytes: u64, objects: u64) -> Result<(), Denied>;
+    fn check_boot_runtime(&self, uid: u32, gid: u32, path: &Path) -> Result<(), Denied>;
 
     fn select_scope(&self, allocation: Allocation) -> Result<ClaimScope, Denied>;
 
@@ -65,7 +77,15 @@ pub(in crate::vm::linux_storage) trait NativeFence {
         owner: ReleaseOwner,
     ) -> Result<(), Denied>;
 
-    fn verify_prior_boot(&self) -> Result<(), Denied>;
+    fn verify_disposal(
+        &self,
+        allocation: Allocation,
+        scope: ClaimScope,
+        expected: ObjectIdentity,
+        owner: ReleaseOwner,
+    ) -> Result<(), Denied>;
+
+    fn verify_prior_boot(&self, predecessor: Id) -> Result<(), Denied>;
 
     /// Return both inode and allocated plus reserved byte counters from one
     /// dquot observation on the enrolled ext4 instance.
@@ -80,13 +100,14 @@ pub(in crate::vm::linux_storage) struct QuotaObservation {
 }
 
 pub(in crate::vm::linux_storage) struct NativeWriter<'a> {
-    directory: File,
     proc_fds: File,
     workspace: DirectoryIdentity,
     binding: [u8; 32],
     owner: libc::uid_t,
     ext4_uuid: Id,
     fence: Box<dyn NativeFence + 'a>,
+    #[cfg(test)]
+    fixture: bool,
 }
 
 impl<'a> WriterCustody for PinnedEnrollment<'a> {
@@ -106,9 +127,30 @@ impl<'a> WriterCustody for PinnedEnrollment<'a> {
             return Err(UNCONFIRMED);
         }
         let owner = owner_credentials().map_err(|_| UNCONFIRMED)?;
-        let orig = self.filesystem.fd(Directory::Workspace);
-        // A separate open description contends across processes and instances
-        // even when both were handed the same enrollment descriptor.
+        let proc_fds = File::open("/proc/thread-self/fd").map_err(|_| UNCONFIRMED)?;
+        if storage::filesystem_type(proc_fds.as_fd()).map_err(|_| UNCONFIRMED)?
+            != libc::PROC_SUPER_MAGIC
+        {
+            return Err(UNCONFIRMED);
+        }
+        let guard = NativeWriter {
+            proc_fds,
+            workspace,
+            binding,
+            owner,
+            ext4_uuid: self.enrollment.bound.workspace_uuid,
+            fence,
+            #[cfg(test)]
+            fixture: false,
+        };
+        guard.check(binding)?;
+        Ok(guard)
+    }
+}
+
+impl NativeWriter<'_> {
+    pub(super) fn acquire_workspace(orig: BorrowedFd<'_>) -> Result<File, Denied> {
+        // Reopen, since duplicating orig would share its locked description.
         let directory = File::from(
             unix_ffi::openat(orig, c".", OPEN_LEAF | libc::O_DIRECTORY | libc::O_RDONLY)
                 .map_err(|_| UNCONFIRMED)?,
@@ -120,27 +162,38 @@ impl<'a> WriterCustody for PinnedEnrollment<'a> {
                 UNCONFIRMED
             }
         })?;
-        let proc_fds = File::open("/proc/thread-self/fd").map_err(|_| UNCONFIRMED)?;
-        if storage::filesystem_type(proc_fds.as_fd()).map_err(|_| UNCONFIRMED)?
-            != libc::PROC_SUPER_MAGIC
-        {
+        Ok(directory)
+    }
+
+    fn current_owner(&self) -> Result<u32, Denied> {
+        #[cfg(test)]
+        if self.fixture {
+            return Ok(unix_ffi::effective_uid());
+        }
+        let owner = owner_credentials().map_err(|_| UNCONFIRMED)?;
+        if owner != self.owner {
             return Err(UNCONFIRMED);
         }
-        let guard = NativeWriter {
-            directory,
-            proc_fds,
-            workspace,
-            binding,
-            owner,
-            ext4_uuid: self.enrollment.bound.workspace_uuid,
-            fence,
-        };
-        guard.check(binding)?;
-        Ok(guard)
+        Ok(owner)
     }
-}
 
-impl NativeWriter<'_> {
+    fn has_owner(&self, uid: u32, gid: u32, group: u32, claim_root: bool) -> bool {
+        #[cfg(test)]
+        if self.fixture {
+            return (uid, gid) == (unix_ffi::effective_uid(), unix_ffi::effective_gid());
+        }
+        let owner = if claim_root { 0 } else { self.owner };
+        (uid, gid) == (owner, group)
+    }
+
+    fn incarnation(&self, fd: BorrowedFd<'_>) -> Result<Incarnation, Denied> {
+        #[cfg(test)]
+        if self.fixture {
+            return fixture_incarnation(fd, self.workspace.mount).map_err(|_| UNCONFIRMED);
+        }
+        file_identity(fd, self.workspace.mount).map_err(|_| UNCONFIRMED)
+    }
+
     fn open_leaf(
         &self,
         scope: ClaimScope,
@@ -159,15 +212,11 @@ impl NativeWriter<'_> {
         let fd = self.fence.anchor(scope)?;
         let stat = unix_ffi::fstat(fd).map_err(|_| UNCONFIRMED)?;
         let identity = directory_identity(fd).map_err(|_| UNCONFIRMED)?;
-        if stat.st_uid != 0
-            || stat.st_gid != scope.gid
+        if !self.has_owner(stat.st_uid, stat.st_gid, scope.gid, true)
             || stat.st_mode & 0o7777 != 0o2770
             || identity.mount != self.workspace.mount
             || identity.device != self.workspace.device
-            || file_identity(fd, self.workspace.mount)
-                .map_err(|_| UNCONFIRMED)?
-                .0
-                != scope.anchor
+            || self.incarnation(fd)?.0 != scope.anchor
         {
             return Err(UNCONFIRMED);
         }
@@ -185,13 +234,30 @@ impl NativeWriter<'_> {
         if stat.st_mode & libc::S_IFMT != libc::S_IFREG
             || stat.st_mode & 0o7777 != 0o600
             || stat.st_nlink != links
-            || stat.st_uid != self.owner
-            || stat.st_gid != scope.gid
+            || !self.has_owner(stat.st_uid, stat.st_gid, scope.gid, false)
         {
             return Err(UNCONFIRMED);
         }
-        let id = file_identity(fd, self.workspace.mount).map_err(|_| UNCONFIRMED)?;
+        let id = self.incarnation(fd)?;
         Ok((ObjectIdentity(id.0), stat.st_size))
+    }
+}
+
+#[cfg(test)]
+impl<'a> NativeWriter<'a> {
+    pub(in crate::vm::linux_storage) fn from_fixture(
+        fence: Box<dyn NativeFence + 'a>,
+        enrollment: owner_authority::contract::EnrollmentPin,
+    ) -> Result<Self, Denied> {
+        Ok(Self {
+            proc_fds: File::open("/proc/thread-self/fd").map_err(|_| UNCONFIRMED)?,
+            workspace: enrollment.workspace,
+            binding: enrollment.binding,
+            owner: enrollment.owner,
+            ext4_uuid: enrollment.ext4_uuid,
+            fence,
+            fixture: true,
+        })
     }
 }
 
@@ -200,13 +266,12 @@ impl StorageEffects for NativeWriter<'_> {
 
     fn check(&self, binding: [u8; 32]) -> Result<(), Denied> {
         self.fence.check(binding)?;
-        let fd = self.directory.as_fd();
+        let fd = self.fence.workspace_lock();
         let stat = unix_ffi::fstat(fd).map_err(|_| UNCONFIRMED)?;
         if binding != self.binding
             || directory_identity(fd).map_err(|_| UNCONFIRMED)? != self.workspace
-            || stat.st_uid != self.owner
+            || stat.st_uid != self.current_owner()?
             || stat.st_mode & 0o7777 != 0o700
-            || owner_credentials().map_err(|_| UNCONFIRMED)? != self.owner
         {
             return Err(UNCONFIRMED);
         }
@@ -215,9 +280,11 @@ impl StorageEffects for NativeWriter<'_> {
 
     fn stage_empty(&mut self, scope: ClaimScope) -> Result<(Self::Staged, ObjectIdentity), Denied> {
         self.check(self.binding)?;
+        let anchor = self.checked_anchor(scope)?;
+        self.fence.require_usage(scope, 0, 0)?;
         let file = File::from(
             unix_ffi::openat_create(
-                self.checked_anchor(scope)?,
+                anchor,
                 c".",
                 libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
                 0o600,
@@ -244,13 +311,11 @@ impl StorageEffects for NativeWriter<'_> {
         }
         let source = CString::new(staged.as_raw_fd().to_string()).map_err(|_| UNCONFIRMED)?;
         let leaf = leaf_name(allocation.key, "disk");
-        storage::link_proc_descriptor(
-            self.proc_fds.as_fd(),
-            &source,
-            self.checked_anchor(scope)?,
-            &leaf,
-        )
-        .map_err(|_| UNCONFIRMED)?;
+        let anchor = self.checked_anchor(scope)?;
+        self.fence
+            .require_usage(scope, 1, charged_bytes(&staged)?)?;
+        storage::link_proc_descriptor(self.proc_fds.as_fd(), &source, anchor, &leaf)
+            .map_err(|_| UNCONFIRMED)?;
         staged.sync_all().map_err(|_| UNCONFIRMED)?;
         self.sync_parent(allocation, scope)
     }
@@ -270,14 +335,31 @@ impl StorageEffects for NativeWriter<'_> {
         if self.inspect(&file, scope, 1)? != (identity, 0) {
             return Err(UNCONFIRMED);
         }
+        self.fence.require_usage(scope, 1, charged_bytes(&file)?)?;
         file.write_all(data).map_err(|_| Denied(Refusal::Disk))?;
         file.sync_all().map_err(|_| UNCONFIRMED)?;
         self.sync_parent(allocation, scope)
     }
 
-    fn verify_previous_boot_recovery(&self) -> Result<(), Denied> {
+    fn verify_previous_boot_recovery(&self, predecessor: Id) -> Result<(), Denied> {
         self.check(self.binding)?;
-        self.fence.verify_prior_boot()
+        self.fence.verify_prior_boot(predecessor)
+    }
+
+    fn bind_reservation(&self, epoch: WriterEpoch, allocation: Allocation) -> Result<(), Denied> {
+        self.fence.bind_reservation(epoch, allocation)
+    }
+
+    fn check_admission(&self) -> Result<(), Denied> {
+        self.fence.check_admission()
+    }
+
+    fn check_headroom(&self, bytes: u64, objects: u64) -> Result<(), Denied> {
+        self.fence.check_headroom(bytes, objects)
+    }
+
+    fn check_empty_plan(&self, scope: ClaimScope) -> Result<(), Denied> {
+        self.fence.require_usage(scope, 0, 0)
     }
 
     fn select_scope(&self, allocation: Allocation) -> Result<ClaimScope, Denied> {
@@ -304,7 +386,7 @@ impl StorageEffects for NativeWriter<'_> {
             return Ok(Presence::Absent);
         };
         Ok(match self.inspect(&file, scope, 1) {
-            Ok((identity, _)) => Presence::Owned(identity),
+            Ok((identity, _)) => Presence::Owned(identity, charged_bytes(&file)?),
             Err(_) => Presence::Foreign,
         })
     }
@@ -329,6 +411,7 @@ impl StorageEffects for NativeWriter<'_> {
         allocation: Allocation,
         scope: ClaimScope,
         expected: ObjectIdentity,
+        owner: ReleaseOwner,
     ) -> Result<(), Denied> {
         self.check_released(allocation, scope)?;
         let name = leaf_name(allocation.key, "disk");
@@ -338,9 +421,22 @@ impl StorageEffects for NativeWriter<'_> {
         if self.inspect(&file, scope, 1)?.0 != expected {
             return Err(UNCONFIRMED);
         }
-        unix_ffi::unlinkat(self.checked_anchor(scope)?, &name, 0).map_err(|_| UNCONFIRMED)?;
+        let anchor = self.checked_anchor(scope)?;
+        self.fence
+            .verify_disposal(allocation, scope, expected, owner)?;
+        self.fence.require_usage(scope, 1, charged_bytes(&file)?)?;
+        unix_ffi::unlinkat(anchor, &name, 0).map_err(|_| UNCONFIRMED)?;
         drop(file);
         Ok(())
+    }
+
+    fn verify_disposal_owner(
+        &self,
+        allocation: Allocation,
+        scope: ClaimScope,
+        owner: ReleaseOwner,
+    ) -> Result<(), Denied> {
+        self.verify_release_owner(allocation, scope, owner)
     }
 
     fn sync_parent(&self, _: Allocation, scope: ClaimScope) -> Result<(), Denied> {
@@ -354,46 +450,32 @@ impl PreparedStorage for NativeWriter<'_> {
         allocation: Allocation,
         scope: ClaimScope,
         checkpoint: Checkpoint,
+        phase: PreparationPhase,
     ) -> Result<Id, Denied> {
-        self.check_scope(allocation, scope)?;
-        let anchor = self.checked_anchor(scope)?;
-        let (file, directory, expected) = match checkpoint {
-            Checkpoint::Root(expected) => (
-                File::from(anchor.try_clone_to_owned().map_err(|_| UNCONFIRMED)?),
-                true,
-                expected,
-            ),
-            Checkpoint::Slot(expected) => (open_prepared_slot(anchor, allocation)?, true, expected),
-            Checkpoint::Leaf(role, expected) => (
-                open_prepared_leaf(anchor, allocation, role)?,
-                false,
-                expected,
-            ),
-        };
-        let fd = file.as_fd();
-        let stat = unix_ffi::fstat(fd).map_err(|_| UNCONFIRMED)?;
-        let root = matches!(checkpoint, Checkpoint::Root(_));
-        let kind = if directory {
-            libc::S_IFDIR
-        } else {
-            libc::S_IFREG
-        };
-        let owner = if root { 0 } else { self.owner };
-        if stat.st_mode & libc::S_IFMT != kind
-            || stat.st_uid != owner
-            || stat.st_gid != scope.gid
-            || stat.st_dev != expected.volume
-            || u128::from(stat.st_ino).to_le_bytes() != expected.file
-            || stat.st_nlink == 0
-            || (!directory && stat.st_nlink != 1)
-            || (directory && stat.st_mode & libc::S_ISGID == 0)
-        {
-            return Err(UNCONFIRMED);
+        self.prepared_member(allocation, scope, checkpoint, phase)
+            .map(|(id, _)| id)
+    }
+
+    fn check_preparation_usage(
+        &self,
+        allocation: Allocation,
+        scope: ClaimScope,
+        members: &[(Checkpoint, Id)],
+        phase: PreparationPhase,
+    ) -> Result<(), Denied> {
+        let mut objects: u64 = 0;
+        let mut bytes: u64 = 0;
+        for &(checkpoint, expected) in members {
+            let (actual, charged) = self.prepared_member(allocation, scope, checkpoint, phase)?;
+            if actual != expected {
+                return Err(UNCONFIRMED);
+            }
+            if !matches!(checkpoint, Checkpoint::Root(_)) {
+                objects += 1;
+                bytes = bytes.checked_add(charged).ok_or(UNCONFIRMED)?;
+            }
         }
-        check_birth(fd, expected)?;
-        Ok(file_identity(fd, self.workspace.mount)
-            .map_err(|_| UNCONFIRMED)?
-            .0)
+        self.fence.require_usage(scope, objects, bytes)
     }
 
     fn verify_prepared_artifact(
@@ -408,9 +490,10 @@ impl PreparedStorage for NativeWriter<'_> {
         let file = open_prepared_leaf(anchor, allocation, role)?;
         let stat = unix_ffi::fstat(file.as_fd()).map_err(|_| UNCONFIRMED)?;
         if stat.st_mode & libc::S_IFMT != libc::S_IFREG
-            || stat.st_uid != self.owner
-            || stat.st_gid != scope.gid
+            || !valid_leaf_mode(role, PreparationPhase::Complete, stat.st_mode)
+            || !self.has_owner(stat.st_uid, stat.st_gid, scope.gid, false)
             || stat.st_nlink != 1
+            || self.incarnation(file.as_fd()).is_err()
             || evidence.pin.size == 0
             || u64::try_from(stat.st_size).ok() != Some(evidence.pin.size)
             || stat.st_dev != evidence.identity.volume
@@ -452,6 +535,72 @@ impl PreparedStorage for NativeWriter<'_> {
             }
             _ => Err(UNCONFIRMED),
         }
+    }
+}
+
+impl NativeWriter<'_> {
+    fn prepared_member(
+        &self,
+        allocation: Allocation,
+        scope: ClaimScope,
+        checkpoint: Checkpoint,
+        phase: PreparationPhase,
+    ) -> Result<(Id, u64), Denied> {
+        self.check_scope(allocation, scope)?;
+        let anchor = self.checked_anchor(scope)?;
+        let (file, directory, expected) = match checkpoint {
+            Checkpoint::Root(expected) => (
+                File::from(anchor.try_clone_to_owned().map_err(|_| UNCONFIRMED)?),
+                true,
+                expected,
+            ),
+            Checkpoint::Slot(expected) => (open_prepared_slot(anchor, allocation)?, true, expected),
+            Checkpoint::Leaf(role, expected) => (
+                open_prepared_leaf(anchor, allocation, role)?,
+                false,
+                expected,
+            ),
+        };
+        let fd = file.as_fd();
+        let stat = unix_ffi::fstat(fd).map_err(|_| UNCONFIRMED)?;
+        let root = matches!(checkpoint, Checkpoint::Root(_));
+        let kind = if directory {
+            libc::S_IFDIR
+        } else {
+            libc::S_IFREG
+        };
+        if stat.st_mode & libc::S_IFMT != kind
+            || !self.has_owner(stat.st_uid, stat.st_gid, scope.gid, root)
+            || stat.st_dev != expected.volume
+            || u128::from(stat.st_ino).to_le_bytes() != expected.file
+            || stat.st_nlink == 0
+            || matches!(checkpoint, Checkpoint::Leaf(role, _) if stat.st_nlink != 1
+                || !valid_leaf_mode(role, phase, stat.st_mode))
+            || (directory && stat.st_mode & 0o7777 != if root { 0o2770 } else { 0o2700 })
+        {
+            return Err(UNCONFIRMED);
+        }
+        check_birth(fd, expected)?;
+        Ok((self.incarnation(fd)?.0, charged_bytes(&file)?))
+    }
+}
+
+fn charged_bytes(file: &File) -> Result<u64, Denied> {
+    let blocks = unix_ffi::fstat(file.as_fd())
+        .map_err(|_| UNCONFIRMED)?
+        .st_blocks;
+    u64::try_from(blocks)
+        .ok()
+        .and_then(|blocks| blocks.checked_mul(512))
+        .ok_or(UNCONFIRMED)
+}
+
+fn valid_leaf_mode(role: PreparationLeaf, phase: PreparationPhase, mode: u32) -> bool {
+    let mode = mode & 0o7777;
+    match (role, phase) {
+        (PreparationLeaf::Seed, PreparationPhase::Complete) => mode == 0o400,
+        (PreparationLeaf::Seed, PreparationPhase::InProgress) => matches!(mode, 0o400 | 0o600),
+        _ => mode == 0o600,
     }
 }
 
@@ -498,20 +647,36 @@ fn open_prepared_leaf(
         .map_err(|_| UNCONFIRMED)
 }
 
-pub(super) fn leaf_name(key: Id, role: &str) -> CString {
+pub(in crate::vm::linux_storage) fn leaf_name(key: Id, role: &str) -> CString {
     CString::new(format!("{}.{}", hex::encode(key), role)).expect("generated artifact leaf")
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Incarnation(pub(super) Id);
+pub(in crate::vm::linux_storage) struct Incarnation(pub(in crate::vm::linux_storage) Id);
 
 pub(super) fn file_identity(fd: BorrowedFd<'_>, mount: u64) -> Result<Incarnation, NativeRefusal> {
+    incarnation_using(fd, mount, storage::inode_generation)
+}
+
+#[cfg(test)]
+pub(in crate::vm::linux_storage) fn fixture_incarnation(
+    fd: BorrowedFd<'_>,
+    mount: u64,
+) -> Result<Incarnation, NativeRefusal> {
+    incarnation_using(fd, mount, |_| Ok([0; 4]))
+}
+
+fn incarnation_using(
+    fd: BorrowedFd<'_>,
+    mount: u64,
+    generation: impl FnOnce(BorrowedFd<'_>) -> std::io::Result<[u8; 4]>,
+) -> Result<Incarnation, NativeRefusal> {
     const FIELDS: u32 = libc::STATX_INO | libc::STATX_BTIME | libc::STATX_MNT_ID_UNIQUE;
     let stat = storage::statx(fd, FIELDS).map_err(|_| UNKNOWN)?;
     if stat.stx_mask & FIELDS != FIELDS || stat.stx_mnt_id != mount || stat.stx_ino == 0 {
         return Err(UNKNOWN);
     }
-    let generation = storage::inode_generation(fd).map_err(|_| UNKNOWN)?;
+    let generation = generation(fd).map_err(|_| UNKNOWN)?;
     let hash = Sha256::new()
         .chain_update(b"arxcovo.linux-test-inode.v1\0")
         .chain_update(stat.stx_ino.to_be_bytes())

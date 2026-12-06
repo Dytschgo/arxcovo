@@ -16,7 +16,7 @@ const VM: Id = [2; 16];
 const MIB: u64 = 1024 * 1024;
 /// The VM store's `user_version`. `store::vm::VM_SCHEMA_VERSION` is
 /// crate-private, so this integration test mirrors it; update both together.
-const VM_SCHEMA_VERSION: i64 = 20;
+const VM_SCHEMA_VERSION: i64 = 21;
 /// The shared activity store's `user_version` (crate-private in `store`),
 /// which must stay distinct from the VM store's.
 const ACTIVITY_SCHEMA_VERSION: i64 = 6;
@@ -241,7 +241,7 @@ impl Fixture {
     }
 
     fn clone_vm(&self, vm: Id, nonce: u64, ttl: Option<u64>) -> Admission {
-        self.admit(request(
+        self.admit(&request(
             vm,
             nonce,
             Operation::Clone {
@@ -255,10 +255,8 @@ impl Fixture {
         ))
     }
 
-    fn admit(&self, request: Request<'_>) -> Admission {
-        self.controller
-            .admit(&request, host(), resources())
-            .unwrap()
+    fn admit(&self, request: &Request<'_>) -> Admission {
+        self.controller.admit(request, host(), resources()).unwrap()
     }
 
     fn ready(&self, vm: Id, ttl: Option<u64>) {
@@ -267,7 +265,7 @@ impl Fixture {
 
     fn running(&self) {
         self.ready(VM, None);
-        self.finish(self.admit(request(VM, 100, Operation::Start, DiskClaim::default())));
+        self.finish(self.admit(&request(VM, 100, Operation::Start, DiskClaim::default())));
     }
 
     fn finish(&self, admission: Admission) -> i64 {
@@ -467,14 +465,14 @@ fn vm_admission_rolls_back_intent_activity_and_key_on_sql_failure() {
     db(f.dir.path())
         .execute_batch("DROP TRIGGER inject_claim_failure")
         .unwrap();
-    f.finish(f.admit(clone()));
+    f.finish(f.admit(&clone()));
 }
 
 #[test]
 fn sqlite_headroom_refuses_new_work_and_preserves_completion_and_cleanup() {
     let f = Fixture::sealed();
     f.ready(VM, Some(60));
-    let pending = admitted(f.admit(request(VM, 3, Operation::Start, DiskClaim::default())));
+    let pending = admitted(f.admit(&request(VM, 3, Operation::Start, DiskClaim::default())));
     let raw = db(f.dir.path());
     raw.execute_batch(
         "CREATE TABLE pressure(payload BLOB);
@@ -503,8 +501,8 @@ fn scoped_script_retries_only_return_status_and_never_persist_input() {
     let f = Fixture::sealed();
     f.running();
     let secret = "vm-policy fixture script sentinel café -- exactly these bytes";
-    let pending = admitted(f.admit(script(VM, 101, secret)));
-    let same = || f.admit(script(VM, 101, "\0 invalid changed arguments"));
+    let pending = admitted(f.admit(&script(VM, 101, secret)));
+    let same = || f.admit(&script(VM, 101, "\0 invalid changed arguments"));
     assert!(matches!(
         same(),
         Admission::Existing(Receipt {
@@ -513,16 +511,16 @@ fn scoped_script_retries_only_return_status_and_never_persist_input() {
         })
     ));
     refused(
-        &f.admit(script([3; 16], 101, "changed VM")),
+        &f.admit(&script([3; 16], 101, "changed VM")),
         Refusal::KeyCollision,
     );
     refused(
-        &f.admit(request(VM, 101, Operation::Stop, DiskClaim::default())),
+        &f.admit(&request(VM, 101, Operation::Stop, DiskClaim::default())),
         Refusal::KeyCollision,
     );
     let mut foreign = script(VM, 101, "same key, different principal");
     foreign.principal = "bob";
-    refused(&f.admit(foreign), Refusal::NotFound);
+    refused(&f.admit(&foreign), Refusal::NotFound);
     assert_eq!(
         f.controller
             .finish(&pending, Completion::Succeeded)
@@ -573,7 +571,7 @@ fn scoped_script_retries_only_return_status_and_never_persist_input() {
     f.clock.wall(NOW + RETRY_WINDOW_MS + 1);
     refused(&same(), Refusal::StaleKey);
     refused(
-        &f.admit(script(VM, 102, "stale first dispatch")),
+        &f.admit(&script(VM, 102, "stale first dispatch")),
         Refusal::StaleKey,
     );
     f.clock.wall(NOW);
@@ -584,7 +582,7 @@ fn scoped_script_retries_only_return_status_and_never_persist_input() {
 fn full_ledger_retains_replay_after_receipt_pruning_then_recovers() {
     let f = Fixture::sealed();
     f.running();
-    let first = f.finish(f.admit(script(VM, 101, "bounded fixture")));
+    let first = f.finish(f.admit(&script(VM, 101, "bounded fixture")));
     let mut raw = db(f.dir.path());
     let tx = raw.transaction().unwrap();
     for nonce in 102_u64..610 {
@@ -611,7 +609,7 @@ fn full_ledger_retains_replay_after_receipt_pruning_then_recovers() {
     )
     .unwrap();
     tx.commit().unwrap();
-    f.finish(f.admit(script(VM, 610, "last available slot")));
+    f.finish(f.admit(&script(VM, 610, "last available slot")));
     assert_eq!(
         scalar(f.dir.path(), "SELECT count(*) FROM vm_operations"),
         512
@@ -632,21 +630,21 @@ fn full_ledger_retains_replay_after_receipt_pruning_then_recovers() {
         0
     );
     assert!(
-        matches!(f.admit(script(VM, 101, "different")), Admission::Existing(Receipt { activity_id, status: Status::Succeeded }) if activity_id == first)
+        matches!(f.admit(&script(VM, 101, "different")), Admission::Existing(Receipt { activity_id, status: Status::Succeeded }) if activity_id == first)
     );
-    refused(&f.admit(script(VM, 611, "new")), Refusal::ReplayFull);
+    refused(&f.admit(&script(VM, 611, "new")), Refusal::ReplayFull);
     let later = NOW + RETRY_WINDOW_MS + 1;
     f.clock.wall(later);
     let mut fresh = script(VM, 611, "new");
     fresh.request_id = key(later, 611);
-    f.finish(f.admit(fresh));
+    f.finish(f.admit(&fresh));
     assert_eq!(
         scalar(f.dir.path(), "SELECT count(*) FROM vm_operations"),
         1
     );
-    refused(&f.admit(script(VM, 101, "old")), Refusal::StaleKey);
+    refused(&f.admit(&script(VM, 101, "old")), Refusal::StaleKey);
     f.clock.wall(NOW);
-    refused(&f.admit(script(VM, 101, "still old")), Refusal::StaleKey);
+    refused(&f.admit(&script(VM, 101, "still old")), Refusal::StaleKey);
 }
 
 #[test]
@@ -659,7 +657,7 @@ fn concurrent_duplicate_admission_has_one_worker() {
             .map(|_| {
                 s.spawn(|| {
                     barrier.wait();
-                    f.admit(script(VM, 101, "concurrent dispatch"))
+                    f.admit(&script(VM, 101, "concurrent dispatch"))
                 })
             })
             .collect::<Vec<_>>()
@@ -718,7 +716,7 @@ fn utc_lease_and_monotonic_work_deadlines_use_separate_clocks() {
         Err(Refusal::Invalid)
     );
 
-    let pending = admitted(f.admit(script(VM, 101, "still within deadline")));
+    let pending = admitted(f.admit(&script(VM, 101, "still within deadline")));
     f.clock.wall(NOW + 500_000_000);
     assert_eq!(
         f.controller
@@ -730,7 +728,7 @@ fn utc_lease_and_monotonic_work_deadlines_use_separate_clocks() {
     let mut late = script(VM, 102, "deadline passes despite backward UTC");
     late.request_id = key(NOW - 1000, 102);
     // The preceding finish did not consult the replay clock.
-    let pending = admitted(f.admit(late));
+    let pending = admitted(f.admit(&late));
     f.clock.advance(10);
     assert_eq!(
         f.controller
@@ -743,7 +741,7 @@ fn utc_lease_and_monotonic_work_deadlines_use_separate_clocks() {
 
     f.clock.wall(253_402_300_799_000);
     refused(
-        &f.admit(Request {
+        &f.admit(&Request {
             request_id: key(253_402_300_799_000, 555),
             ..request(
                 [3; 16],
@@ -906,7 +904,7 @@ fn restart_retains_expiry_and_staging_cleanup_intents_without_replay() {
             },
         )
     };
-    admitted(f.admit(clone()));
+    admitted(f.admit(&clone()));
     f.clock.wall(NOW + 60_000);
     let [claim]: [ExpiryClaim; 1] = f.controller.claim_expired().unwrap().try_into().unwrap();
     let Fixture {
@@ -982,7 +980,7 @@ fn catalog_pending_instance_and_snapshot_caps_hold() {
         )
     };
     // The metadata API has no paired-copy authority.
-    refused(&f.admit(snapshot(10, 1, 101)), Refusal::Invalid);
+    refused(&f.admit(&snapshot(10, 1, 101)), Refusal::Invalid);
     assert_eq!(scalar(f.dir.path(), "SELECT count(*) FROM vm_snapshots"), 0);
 }
 
@@ -1005,7 +1003,7 @@ fn disk_claims_serialize_with_staging_metadata_and_checked_arithmetic() {
         )
     };
     refused(
-        &f.admit(clone(
+        &f.admit(&clone(
             2,
             DiskClaim {
                 images: 2 * MIB,
@@ -1016,7 +1014,7 @@ fn disk_claims_serialize_with_staging_metadata_and_checked_arithmetic() {
         Refusal::Disk,
     );
     refused(
-        &f.admit(clone(
+        &f.admit(&clone(
             2,
             DiskClaim {
                 images: u64::MAX,
@@ -1027,7 +1025,7 @@ fn disk_claims_serialize_with_staging_metadata_and_checked_arithmetic() {
         Refusal::Disk,
     );
     refused(
-        &f.admit(clone(
+        &f.admit(&clone(
             2,
             DiskClaim {
                 images: i64::MAX as u64,
@@ -1046,7 +1044,7 @@ fn disk_claims_serialize_with_staging_metadata_and_checked_arithmetic() {
                 let f = &f;
                 s.spawn(move || {
                     barrier.wait();
-                    f.admit(clone(
+                    f.admit(&clone(
                         vm,
                         DiskClaim {
                             images: MIB,
@@ -1291,11 +1289,11 @@ fn disk_cap_and_free_floor_are_inclusive_at_the_exact_byte() {
 fn shutdown_is_durable_and_blocks_dispatch_after_lookup() {
     let f = Fixture::sealed();
     f.running();
-    let pending = admitted(f.admit(script(VM, 101, "interrupted")));
+    let pending = admitted(f.admit(&script(VM, 101, "interrupted")));
     assert!(f.controller.recover_after_drain().is_err());
     f.controller.close_admission().unwrap();
     assert!(matches!(
-        f.admit(script(VM, 101, "retry during drain")),
+        f.admit(&script(VM, 101, "retry during drain")),
         Admission::Existing(Receipt {
             status: Status::Pending,
             ..
@@ -1304,14 +1302,14 @@ fn shutdown_is_durable_and_blocks_dispatch_after_lookup() {
     assert!(f.controller.recovery_intents().unwrap().is_empty());
     f.controller.recover_after_drain().unwrap();
     assert!(matches!(
-        f.admit(script(VM, 101, "retry")),
+        f.admit(&script(VM, 101, "retry")),
         Admission::Existing(Receipt {
             status: Status::Interrupted,
             ..
         })
     ));
     refused(
-        &f.admit(script(VM, 102, "after shutdown")),
+        &f.admit(&script(VM, 102, "after shutdown")),
         Refusal::Shutdown,
     );
     assert!(
@@ -1366,7 +1364,7 @@ fn extension_replays_the_original_expiry_across_reopen() {
     );
     let mut collision = request(VM, 20, Operation::Start, DiskClaim::default());
     collision.request_id = original;
-    refused(&f.admit(collision), Refusal::KeyCollision);
+    refused(&f.admit(&collision), Refusal::KeyCollision);
     assert_eq!(
         f.controller
             .extend_lease("alice", VM, key(NOW, 21), 180)
@@ -1401,7 +1399,7 @@ fn extension_replays_the_original_expiry_across_reopen() {
 fn late_cleanup_confirmation_survives_terminal_pruning_and_backward_utc() {
     let f = Fixture::sealed();
     f.running();
-    let pending = admitted(f.admit(script(VM, 101, "uncertain cleanup fixture")));
+    let pending = admitted(f.admit(&script(VM, 101, "uncertain cleanup fixture")));
     assert_eq!(
         f.controller
             .finish(&pending, Completion::CleanupUnconfirmed)

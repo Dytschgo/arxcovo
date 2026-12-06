@@ -18,9 +18,18 @@ pub(crate) use boots::{
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) use settlement::{
-    designate_preparation_disposal, finish_prepared, pin_disposal_release, release_boot,
+    designate_disposal, finish_prepared, pin_disposal_release, pin_flat_disposal, release_boot,
     require_disposal_release, settle_released,
 };
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) use settlement::disposal_owner;
 
 pub(super) const MIGRATE_V19: &str = "
     CREATE TABLE linux_test_writer_v1 (
@@ -119,6 +128,10 @@ pub(super) const MIGRATE_V19: &str = "
     WHEN NEW.active<>0 AND EXISTS (SELECT 1 FROM linux_test_allocation_v1
                                   WHERE held_generation=OLD.id)
     BEGIN SELECT RAISE(ABORT,'unsettled Linux TEST generation'); END;";
+
+pub(super) const MIGRATE_V21: &str = "
+    ALTER TABLE linux_test_allocation_v1 ADD COLUMN flat_cleanup_owner INTEGER
+        CHECK (flat_cleanup_owner>0);";
 
 #[cfg(test)]
 pub(crate) const DROP_V19: &str = "
