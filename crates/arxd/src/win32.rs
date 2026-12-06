@@ -2,7 +2,9 @@
 //! local endpoint and the ADR 0086 owner-worker launcher. Each helper owns its
 //! handles from the moment they exist and states the invariant it relies on.
 #![cfg(windows)]
+pub(crate) use std::process::id as current_process_id;
 use std::{
+    ffi::c_void,
     fs::File,
     io,
     marker::PhantomData,
@@ -11,7 +13,7 @@ use std::{
         io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
-    ptr::{null, null_mut},
+    ptr::{from_mut, from_ref, null, null_mut},
 };
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::{
@@ -29,7 +31,11 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_TAG_INFO,
-        FILE_ID_INFO, FILE_STANDARD_INFO, GetDriveTypeW, GetFileInformationByHandle, GetFileType,
+        FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_ID_INFO,
+        FILE_STANDARD_INFO, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo,
+        FileDispositionInfoEx, FileIdInfo, FileStandardInfo, GetDriveTypeW,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
+        SetFileInformationByHandle,
     },
     System::{
         JobObjects::{
@@ -39,9 +45,9 @@ use windows_sys::Win32::{
         },
         RemoteDesktop::WTSGetActiveConsoleSessionId,
         Threading::{
-            DeleteProcThreadAttributeList, GetCurrentProcess, GetCurrentProcessId,
-            GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-            OpenProcessToken, ResumeThread, UpdateProcThreadAttribute, WaitForSingleObject,
+            DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
+            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
+            ResumeThread, UpdateProcThreadAttribute, WaitForSingleObject,
         },
     },
 };
@@ -84,23 +90,25 @@ pub(crate) fn token_data(
     token: &OwnedHandle,
     class: TOKEN_INFORMATION_CLASS,
 ) -> io::Result<Vec<usize>> {
+    let query = |buffer: &mut [usize], size: &mut u32| {
+        let (address, capacity) = if buffer.is_empty() {
+            (null_mut(), 0)
+        } else {
+            assert!(size_of_val(buffer) >= *size as usize);
+            (buffer.as_mut_ptr().cast(), *size)
+        };
+        // SAFETY: the token is borrowed. The first call uses null and zero to
+        // get the size. The second call writes at most capacity bytes into the
+        // aligned buffer, which stays alive for any interior SID views.
+        unsafe { GetTokenInformation(token.as_raw_handle(), class, address, capacity, size) }
+    };
     let mut size = 0;
-    // The first query supplies the needed allocation size.
-    unsafe { GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &raw mut size) };
+    query(&mut [], &mut size);
     if size == 0 || size > 65_536 {
         return Err(io::Error::other("unavailable token information"));
     }
     let mut result = vec![0; (size as usize).div_ceil(size_of::<usize>())];
-    // The aligned allocation remains alive while its interior SID views are used.
-    succeeded(unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            class,
-            result.as_mut_ptr().cast(),
-            size,
-            &raw mut size,
-        )
-    })?;
+    succeeded(query(&mut result, &mut size))?;
     Ok(result)
 }
 
@@ -124,13 +132,6 @@ pub(crate) fn current_process() -> HANDLE {
     // SAFETY: `GetCurrentProcess` returns a constant pseudo-handle, not an owned
     // handle. Closing it is undefined; callers only borrow it for one call.
     unsafe { GetCurrentProcess() }
-}
-
-/// The calling process id. The call has no failure mode.
-#[must_use]
-pub(crate) fn current_process_id() -> u32 {
-    // SAFETY: `GetCurrentProcessId` reads the calling process and returns a `u32`.
-    unsafe { GetCurrentProcessId() }
 }
 
 /// `GetLastError` for the calling thread. Call this immediately after the
@@ -189,7 +190,12 @@ impl TokenUserBuffer {
         // for `TokenUser`, and that buffer is at least one `TOKEN_USER`. The
         // SID it records lives in this allocation until `self` is dropped.
         unsafe {
-            let sid = (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            let sid = self
+                .0
+                .as_ptr()
+                .byte_add(std::mem::offset_of!(TOKEN_USER, User.Sid))
+                .cast::<PSID>()
+                .read();
             SidRef::from_raw(sid)
         }
     }
@@ -229,7 +235,7 @@ pub(crate) fn sid_wide(sid: SidRef<'_>, max_units: usize) -> io::Result<Vec<u16>
         if text.is_null() {
             return Err(io::Error::other("sid string"));
         }
-        let owned = LocalAlloc::from_api(text.cast());
+        let owned = LocalAlloc(text.cast());
         let wide = owned.as_ptr().cast::<u16>();
         let mut len = 0;
         while len < max_units && *wide.add(len) != 0 {
@@ -259,22 +265,16 @@ pub(crate) fn drive_type(root: &[u16]) -> u32 {
 /// the call. A missing NUL sets `ERROR_INVALID_NAME` and returns `0`.
 #[must_use]
 pub(crate) fn create_directory(name: &[u16], security: Option<&LocalSecurity>) -> i32 {
-    if name.last() != Some(&0) {
+    if name.last() == Some(&0)
+        && let Ok(attributes) = security.map(|item| item.attributes(false)).transpose()
+    {
+        // SAFETY: the terminated path and optional attributes live through the
+        // call. The API copies the descriptor before returning.
+        unsafe { CreateDirectoryW(name.as_ptr(), attributes.as_ref().map_or(null(), from_ref)) }
+    } else {
         // SAFETY: `SetLastError` writes the calling thread's last-error code.
         unsafe { SetLastError(ERROR_INVALID_NAME) };
-        return 0;
-    }
-    let Ok(attributes) = security.map(|item| item.attributes(false)).transpose() else {
-        unsafe { SetLastError(ERROR_INVALID_NAME) };
-        return 0;
-    };
-    // SAFETY: the path and optional attributes live through the call. The API
-    // copies the descriptor before returning.
-    unsafe {
-        CreateDirectoryW(
-            name.as_ptr(),
-            attributes.as_ref().map_or(null(), std::ptr::from_ref),
-        )
+        0
     }
 }
 
@@ -351,16 +351,10 @@ pub(crate) fn kill_on_close_job() -> io::Result<OwnedHandle> {
 }
 
 /// Owns one `LocalAlloc` pointer. `Drop` calls `LocalFree`. Null is a no-op.
-struct LocalAlloc(*mut core::ffi::c_void);
+struct LocalAlloc(*mut c_void);
 
 impl LocalAlloc {
-    /// # Safety
-    /// `ptr` is null or a unique `LocalAlloc` pointer this value will free.
-    unsafe fn from_api(ptr: *mut core::ffi::c_void) -> Self {
-        Self(ptr)
-    }
-
-    fn as_ptr(&self) -> *mut core::ffi::c_void {
+    fn as_ptr(&self) -> *mut c_void {
         self.0
     }
 }
@@ -373,7 +367,7 @@ impl Drop for LocalAlloc {
     }
 }
 
-pub(crate) struct LocalSecurity(*mut core::ffi::c_void);
+pub(crate) struct LocalSecurity(LocalAlloc);
 
 impl LocalSecurity {
     pub(crate) fn parse(sddl: &str) -> io::Result<Self> {
@@ -388,7 +382,7 @@ impl LocalSecurity {
                 null_mut(),
             )
         })?;
-        Ok(Self(descriptor))
+        Ok(Self(LocalAlloc(descriptor)))
     }
 
     pub(crate) fn sid(text: &str) -> io::Result<Self> {
@@ -396,26 +390,19 @@ impl LocalSecurity {
         let mut sid = null_mut();
         // The NUL-terminated input and the out pointer live through conversion.
         succeeded(unsafe { ConvertStringSidToSidW(text.as_ptr(), &raw mut sid) })?;
-        Ok(Self(sid))
+        Ok(Self(LocalAlloc(sid)))
     }
 
-    pub(crate) fn as_ptr(&self) -> *mut core::ffi::c_void {
-        self.0
+    pub(crate) fn as_ptr(&self) -> *mut c_void {
+        self.0.as_ptr()
     }
 
     fn attributes(&self, inherit: bool) -> io::Result<SECURITY_ATTRIBUTES> {
         Ok(SECURITY_ATTRIBUTES {
             nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).map_err(io::Error::other)?,
-            lpSecurityDescriptor: self.0,
+            lpSecurityDescriptor: self.as_ptr(),
             bInheritHandle: i32::from(inherit),
         })
-    }
-}
-
-impl Drop for LocalSecurity {
-    fn drop(&mut self) {
-        // The conversion allocated this descriptor with LocalAlloc.
-        unsafe { LocalFree(self.0) };
     }
 }
 
@@ -537,17 +524,24 @@ pub(crate) struct Attributes {
 
 impl Attributes {
     pub(crate) fn new(count: u32) -> io::Result<Self> {
+        let initialize = |storage: &mut [usize], bytes: &mut usize| {
+            let list = if storage.is_empty() {
+                null_mut()
+            } else {
+                assert!(size_of_val(storage) >= *bytes);
+                storage.as_mut_ptr().cast()
+            };
+            // SAFETY: null requests the size. For initialization, the aligned
+            // storage is large enough and lives through list destruction.
+            unsafe { InitializeProcThreadAttributeList(list, count, 0, bytes) }
+        };
         let mut bytes = 0;
-        // The first call obtains the required size.
-        unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &raw mut bytes) };
+        initialize(&mut [], &mut bytes);
         if bytes == 0 || bytes > 65_536 {
             return Err(io::Error::other("invalid attribute list size"));
         }
         let mut storage = vec![0; bytes.div_ceil(size_of::<usize>())];
-        // The heap allocation is aligned and lives until DeleteProcThreadAttributeList.
-        succeeded(unsafe {
-            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &raw mut bytes)
-        })?;
+        succeeded(initialize(&mut storage, &mut bytes))?;
         Ok(Self {
             storage,
             values: Vec::with_capacity(count as usize),
@@ -616,42 +610,46 @@ impl Drop for Attributes {
 /// the read, an oversize table or a short read is an error, never a partial
 /// table.
 pub(crate) fn tcp_listener_table(family: u32, row_words: usize) -> io::Result<Vec<u32>> {
-    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
-    const OWNER_PID_LISTENER: i32 = 3;
+    use windows_sys::Win32::{
+        Foundation::ERROR_INSUFFICIENT_BUFFER,
+        NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER},
+    };
+    let query = |buffer: &mut [u32], bytes: &mut u32| {
+        let address = if buffer.is_empty() {
+            null_mut()
+        } else {
+            assert!(size_of_val(buffer) >= *bytes as usize);
+            buffer.as_mut_ptr().cast()
+        };
+        // SAFETY: null requests the required byte count. Otherwise the aligned
+        // buffer holds at least the supplied byte count and lives through the call.
+        unsafe { GetExtendedTcpTable(address, bytes, 0, family, TCP_TABLE_OWNER_PID_LISTENER, 0) }
+    };
     let refused = || io::Error::new(io::ErrorKind::InvalidData, "listener table unavailable");
     let mut bytes = 0;
-    // Call once for the size and refuse table churn, oversize or short reads.
-    let sizing = unsafe {
-        GetExtendedTcpTable(null_mut(), &raw mut bytes, 0, family, OWNER_PID_LISTENER, 0)
-    };
-    if sizing != ERROR_INSUFFICIENT_BUFFER || !(4..=1024 * 1024).contains(&bytes) {
+    if query(&mut [], &mut bytes) != ERROR_INSUFFICIENT_BUFFER
+        || !(4..=1024 * 1024).contains(&bytes)
+    {
         return Err(refused());
     }
-    let capacity = bytes as usize;
-    let mut data = vec![0u32; capacity.div_ceil(4)];
-    let result = unsafe {
-        GetExtendedTcpTable(
-            data.as_mut_ptr().cast(),
-            &raw mut bytes,
-            0,
-            family,
-            OWNER_PID_LISTENER,
-            0,
-        )
-    };
-    let words = (data[0] as usize)
-        .checked_mul(row_words)
-        .ok_or_else(refused)?;
-    let needed = words
-        .checked_add(1)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(refused)?;
-    if result != 0 || bytes as usize > capacity || needed > bytes as usize {
+    let capacity = bytes;
+    let mut data = vec![0u32; (capacity as usize).div_ceil(size_of::<u32>())];
+    if query(&mut data, &mut bytes) != 0 || bytes > capacity {
         return Err(refused());
     }
-    data.truncate(words + 1);
+    let rows = listener_row_words(&data, bytes as usize, row_words).ok_or_else(refused)?;
+    data.truncate(rows.len() + 1);
     data.remove(0);
     Ok(data)
+}
+
+fn listener_row_words(data: &[u32], bytes: usize, row_words: usize) -> Option<&[u32]> {
+    if bytes > size_of_val(data) {
+        return None;
+    }
+    let data = &data[..bytes / size_of::<u32>()];
+    let (&count, rows) = data.split_first()?;
+    rows.get(..(count as usize).checked_mul(row_words)?)
 }
 
 /// Unnamed event. `inherit` publishes it to children; otherwise the attributes
@@ -707,39 +705,41 @@ pub(crate) fn terminate_job(job: BorrowedHandle<'_>, code: u32) -> io::Result<()
     succeeded(unsafe { TerminateJobObject(job.as_raw_handle(), code) })
 }
 
+enum FileInfoQuery<'a> {
+    Id(&'a mut FILE_ID_INFO),
+    Standard(&'a mut FILE_STANDARD_INFO),
+    AttributeTag(&'a mut FILE_ATTRIBUTE_TAG_INFO),
+}
+
+fn query_file_info(handle: BorrowedHandle<'_>, query: FileInfoQuery<'_>) -> io::Result<()> {
+    fn buffer<T>(info: &mut T) -> (*mut c_void, usize) {
+        (from_mut(info).cast(), size_of::<T>())
+    }
+
+    let (class, (address, size)) = match query {
+        FileInfoQuery::Id(info) => (FileIdInfo, buffer(info)),
+        FileInfoQuery::Standard(info) => (FileStandardInfo, buffer(info)),
+        FileInfoQuery::AttributeTag(info) => (FileAttributeTagInfo, buffer(info)),
+    };
+    let size = u32::try_from(size).map_err(io::Error::other)?;
+    // SAFETY: each class is paired above with its writable Win32 buffer.
+    // The buffer and borrowed handle live through the call.
+    succeeded(unsafe { GetFileInformationByHandleEx(handle.as_raw_handle(), class, address, size) })
+}
+
 /// `FileIdInfo` for a borrowed file handle.
 #[must_use = "the file id or the query error"]
 pub(crate) fn file_id(handle: BorrowedHandle<'_>) -> io::Result<FILE_ID_INFO> {
-    use windows_sys::Win32::Storage::FileSystem::{FileIdInfo, GetFileInformationByHandleEx};
-    let mut id = FILE_ID_INFO::default();
-    let size = u32::try_from(size_of_val(&id)).map_err(io::Error::other)?;
-    // SAFETY: `id` is a live out-buffer. `handle` is borrowed and not closed.
-    succeeded(unsafe {
-        GetFileInformationByHandleEx(
-            handle.as_raw_handle(),
-            FileIdInfo,
-            (&raw mut id).cast(),
-            size,
-        )
-    })?;
-    Ok(id)
+    let mut info = FILE_ID_INFO::default();
+    query_file_info(handle, FileInfoQuery::Id(&mut info))?;
+    Ok(info)
 }
 
 /// `FileStandardInfo` for a borrowed file handle.
 #[must_use = "the standard info or the query error"]
 pub(crate) fn file_standard(handle: BorrowedHandle<'_>) -> io::Result<FILE_STANDARD_INFO> {
-    use windows_sys::Win32::Storage::FileSystem::{FileStandardInfo, GetFileInformationByHandleEx};
     let mut info = FILE_STANDARD_INFO::default();
-    let size = u32::try_from(size_of_val(&info)).map_err(io::Error::other)?;
-    // SAFETY: `info` is a live out-buffer. `handle` is borrowed and not closed.
-    succeeded(unsafe {
-        GetFileInformationByHandleEx(
-            handle.as_raw_handle(),
-            FileStandardInfo,
-            (&raw mut info).cast(),
-            size,
-        )
-    })?;
+    query_file_info(handle, FileInfoQuery::Standard(&mut info))?;
     Ok(info)
 }
 
@@ -748,20 +748,8 @@ pub(crate) fn file_standard(handle: BorrowedHandle<'_>) -> io::Result<FILE_STAND
 pub(crate) fn file_attribute_tag(
     handle: BorrowedHandle<'_>,
 ) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        FileAttributeTagInfo, GetFileInformationByHandleEx,
-    };
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
-    let size = u32::try_from(size_of_val(&info)).map_err(io::Error::other)?;
-    // SAFETY: `info` is a live out-buffer. `handle` is borrowed and not closed.
-    succeeded(unsafe {
-        GetFileInformationByHandleEx(
-            handle.as_raw_handle(),
-            FileAttributeTagInfo,
-            (&raw mut info).cast(),
-            size,
-        )
-    })?;
+    query_file_info(handle, FileInfoQuery::AttributeTag(&mut info))?;
     Ok(info)
 }
 
@@ -911,71 +899,59 @@ pub(crate) fn generate_console_ctrl_event(event: u32, process_group: u32) -> io:
     succeeded(unsafe { GenerateConsoleCtrlEvent(event, process_group) })
 }
 
+#[derive(Clone, Copy)]
+enum FileInfoUpdate<'a> {
+    Disposition(&'a FILE_DISPOSITION_INFO),
+    DispositionEx(&'a FILE_DISPOSITION_INFO_EX),
+    Basic(&'a FILE_BASIC_INFO),
+}
+
+fn update_file_info(handle: BorrowedHandle<'_>, update: FileInfoUpdate<'_>) -> io::Result<()> {
+    fn buffer<T>(info: &T) -> (*const c_void, usize) {
+        (from_ref(info).cast(), size_of::<T>())
+    }
+
+    let (class, (address, size)) = match update {
+        FileInfoUpdate::Disposition(info) => (FileDispositionInfo, buffer(info)),
+        FileInfoUpdate::DispositionEx(info) => (FileDispositionInfoEx, buffer(info)),
+        FileInfoUpdate::Basic(info) => (FileBasicInfo, buffer(info)),
+    };
+    let size = u32::try_from(size).map_err(io::Error::other)?;
+    // SAFETY: each class is paired above with its Win32 input buffer.
+    // The buffer and borrowed handle live through the call.
+    succeeded(unsafe { SetFileInformationByHandle(handle.as_raw_handle(), class, address, size) })
+}
+
 /// Classic `FileDispositionInfo` delete-on-close mark.
 #[must_use = "the disposition result"]
 pub(crate) fn mark_delete(handle: BorrowedHandle<'_>) -> io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
-    };
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-    let size = u32::try_from(size_of_val(&info)).map_err(io::Error::other)?;
-    // SAFETY: `info` matches `FileDispositionInfo` and lives through the call.
-    // `handle` is borrowed and not closed.
-    succeeded(unsafe {
-        SetFileInformationByHandle(
-            handle.as_raw_handle(),
-            FileDispositionInfo,
-            std::ptr::from_ref(&info).cast(),
-            size,
-        )
-    })
+    update_file_info(
+        handle,
+        FileInfoUpdate::Disposition(&FILE_DISPOSITION_INFO { DeleteFile: true }),
+    )
 }
 
 /// `FileDispositionInfoEx`. `flags` is the disposition bit set stored in the
 /// single `Flags` field.
 #[must_use = "the disposition result"]
 pub(crate) fn mark_delete_ex(handle: BorrowedHandle<'_>, flags: u32) -> io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_DISPOSITION_INFO_EX, FileDispositionInfoEx, SetFileInformationByHandle,
-    };
-    let info = FILE_DISPOSITION_INFO_EX { Flags: flags };
-    let size = u32::try_from(size_of_val(&info)).map_err(io::Error::other)?;
-    // SAFETY: `info` matches `FileDispositionInfoEx` and lives through the call.
-    // `handle` is borrowed and not closed.
-    succeeded(unsafe {
-        SetFileInformationByHandle(
-            handle.as_raw_handle(),
-            FileDispositionInfoEx,
-            std::ptr::from_ref(&info).cast(),
-            size,
-        )
-    })
+    update_file_info(
+        handle,
+        FileInfoUpdate::DispositionEx(&FILE_DISPOSITION_INFO_EX { Flags: flags }),
+    )
 }
 
 /// Set `FILE_ATTRIBUTE_NORMAL` and leave the four timestamps unchanged (`0`).
 #[must_use = "the attribute result"]
 pub(crate) fn set_normal_attributes(handle: BorrowedHandle<'_>) -> io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FileBasicInfo, SetFileInformationByHandle,
-    };
-    let info = FILE_BASIC_INFO {
-        CreationTime: 0,
-        LastAccessTime: 0,
-        LastWriteTime: 0,
-        ChangeTime: 0,
-        FileAttributes: FILE_ATTRIBUTE_NORMAL,
-    };
-    let size = u32::try_from(size_of_val(&info)).map_err(io::Error::other)?;
-    // SAFETY: `info` matches `FileBasicInfo` and lives through the call.
-    // `handle` is borrowed and not closed. Zero times mean "do not change".
-    succeeded(unsafe {
-        SetFileInformationByHandle(
-            handle.as_raw_handle(),
-            FileBasicInfo,
-            std::ptr::from_ref(&info).cast(),
-            size,
-        )
-    })
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+    update_file_info(
+        handle,
+        FileInfoUpdate::Basic(&FILE_BASIC_INFO {
+            FileAttributes: FILE_ATTRIBUTE_NORMAL,
+            ..FILE_BASIC_INFO::default()
+        }),
+    )
 }
 
 /// Relative `NtCreateFile` that does not follow a reparse point in `name`.
@@ -998,7 +974,7 @@ pub(crate) fn nt_open_child(
         Foundation::{
             OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
         },
-        System::IO::{IO_STATUS_BLOCK, IO_STATUS_BLOCK_0},
+        System::IO::IO_STATUS_BLOCK,
     };
     if name.len() > usize::from(u16::MAX) / 2 {
         return Err(io::Error::other("name too long"));
@@ -1019,12 +995,7 @@ pub(crate) fn nt_open_child(
         SecurityQualityOfService: null(),
     };
     let mut handle = null_mut();
-    let mut status_block = IO_STATUS_BLOCK {
-        Anonymous: IO_STATUS_BLOCK_0 {
-            Pointer: null_mut(),
-        },
-        Information: 0,
-    };
+    let mut status_block = IO_STATUS_BLOCK::default();
     // `units` and `parent` live through the call. The object name is not retained.
     let status = unsafe {
         NtCreateFile(
@@ -1054,19 +1025,6 @@ pub(crate) fn nt_open_child(
     unsafe { owned(handle) }
 }
 
-// Win32_NetworkManagement_IpHelper is outside the manifest fence.
-#[link(name = "iphlpapi")]
-unsafe extern "system" {
-    fn GetExtendedTcpTable(
-        table: *mut std::ffi::c_void,
-        size: *mut u32,
-        order: windows_sys::core::BOOL,
-        family: u32,
-        class: i32,
-        reserved: u32,
-    ) -> u32;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1079,8 +1037,34 @@ mod tests {
     }
 
     #[test]
-    fn current_process_id_matches_std() {
-        assert_eq!(current_process_id(), std::process::id());
+    fn listener_rows_obey_the_reported_byte_length_and_count() {
+        let data = [2, 10, 11, 20, 21, 99];
+        assert_eq!(listener_row_words(&data, 20, 2), Some(&data[1..5]));
+        assert_eq!(listener_row_words(&data, 24, 2), Some(&data[1..5]));
+        assert_eq!(listener_row_words(&data, 19, 2), None);
+        assert_eq!(listener_row_words(&data, 25, 2), None);
+        assert_eq!(listener_row_words(&data, 3, 2), None);
+        assert_eq!(listener_row_words(&data, 20, usize::MAX), None);
+        assert_eq!(listener_row_words(&[0], 4, 2), Some([].as_slice()));
+    }
+
+    #[test]
+    fn listener_table_contains_the_live_loopback_listener() {
+        use std::net::{Ipv4Addr, TcpListener};
+        use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let [high, low] = listener.local_addr().unwrap().port().to_be_bytes();
+        let address = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
+        // Windows can return a size error if unrelated listeners appear
+        // between the two queries.
+        let rows = (0..4)
+            .find_map(|_| tcp_listener_table(u32::from(AF_INET), 6).ok())
+            .expect("IPv4 listener table");
+        assert!(rows.chunks_exact(6).any(|row| {
+            let [first, second, ..] = row[2].to_ne_bytes();
+            row[1] == address && [first, second] == [high, low] && row[5] == current_process_id()
+        }));
     }
 
     #[test]
@@ -1184,6 +1168,13 @@ mod tests {
         .unwrap();
         let id = file_id(created.as_handle()).unwrap();
         assert_ne!(id.VolumeSerialNumber, 0);
+        let standard = file_standard(created.as_handle()).unwrap();
+        assert_eq!(standard.EndOfFile, 2);
+        assert_eq!(standard.NumberOfLinks, 1);
+        assert_eq!(
+            file_attribute_tag(created.as_handle()).unwrap().ReparseTag,
+            0
+        );
         let final_path = final_path_guid(created.as_handle(), 512).unwrap();
         let text = String::from_utf16(&final_path).unwrap();
         assert!(text.starts_with(r"\\?\Volume{"));
@@ -1226,5 +1217,46 @@ mod tests {
         drop(created);
         drop(parent);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn file_info_updates_attributes_and_marks_delete_on_close() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            CREATE_NEW, DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_DISPOSITION_FLAG_DELETE,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_WRITE_ATTRIBUTES,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        for (leaf, mark) in [
+            (
+                "classic",
+                mark_delete as fn(BorrowedHandle<'_>) -> io::Result<()>,
+            ),
+            ("extended", |handle| {
+                mark_delete_ex(handle, FILE_DISPOSITION_FLAG_DELETE)
+            }),
+        ] {
+            let path = dir.path().join(leaf);
+            let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let file = create_file(
+                &name,
+                DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                FILE_SHARE_DELETE,
+                None,
+                false,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_HIDDEN,
+            )
+            .unwrap();
+            let handle = file.as_handle();
+            let attributes = || file_attribute_tag(handle).unwrap().FileAttributes;
+            assert_ne!(attributes() & FILE_ATTRIBUTE_HIDDEN, 0);
+            set_normal_attributes(handle).unwrap();
+            assert_eq!(attributes() & FILE_ATTRIBUTE_HIDDEN, 0);
+            mark(handle).unwrap();
+            assert!(file_standard(handle).unwrap().DeletePending);
+            drop(file);
+            assert!(!path.try_exists().unwrap());
+        }
     }
 }
