@@ -19,6 +19,7 @@ WINDOWS = "x86_64-pc-windows-msvc"
 LINUX = "x86_64-unknown-linux-gnu"
 BACKUP = "crates/arxd/src/vm/compose_backup.rs"
 OWNER = "crates/arxd/src/vm/compose_backup_owner.rs"
+CHECKED_CLOCK = "crates/arxd/src/cluster/consensus/checked_clock.rs"
 BACKUP_PINS = {
     BACKUP: "a14278f4fbcaa3ebbb5a18a9428561cf8f619ed189344e2aa0f5bedac7d94440",
     OWNER: "0445a424f08a48b05868fc79620a492a5018486ca26200ad48eee4ccbab8f867",
@@ -287,6 +288,18 @@ SCOPES = {
                   "single-slot hash concurrency fence, constant-time CSRF "
                   "verification, renewal, and revocation",
         "shards": 4,
+    },
+    "cluster-checked-clock": {
+        "package": "arxd",
+        "files": [CHECKED_CLOCK],
+        "tests": [],
+        "lib_tests": "cluster::consensus::checked_clock::tests::",
+        "include_re": mutation_labels(
+            CHECKED_CLOCK, "millis|observation|validate|<impl CheckedClock for HostClock>::sample_ms",
+        ),
+        "covers": "Checked clock duration conversion, wall and bracket bounds, and sampling entry point",
+        "shards": 3,
+        "platform": WINDOWS,
     },
     "cluster-enrollment-code-fence": {
         "package": "arxd",
