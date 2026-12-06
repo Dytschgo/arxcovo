@@ -142,17 +142,63 @@ fn cleanup_source_pins_release_sites_and_legacy_errno_order() {
     assert!(source.contains(
         "if !self.kill_and_confirm() {\n            self.residue.store(true, Ordering::Release);"
     ));
-    let unix = include_str!("unix.rs");
-    assert!(unix.contains("#[cfg(target_os = \"linux\")] residue: Arc<AtomicBool>"));
-    assert!(unix.contains("Group::create(c, residue)"));
+    let unix = include_str!("unix.rs")
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap();
+    let unix_compact: String = unix.split_whitespace().collect();
+    let (_, legacy) = unix_compact.split_once("pub(super)fnrun(").unwrap();
+    let (legacy, owner) = legacy.split_once("fnrun_linux_owner_observed(").unwrap();
+    let (owner, shared) = owner.split_once("fnrun_with_workspace(").unwrap();
+    let (shared, _) = shared.split_once("fnnonblocking(").unwrap();
+    for (function, signature) in [("run", legacy), ("run_with_workspace", shared)] {
+        let (parameters, _) = signature
+            .split_once(")->Result<RunResult,RunFailure>{")
+            .unwrap();
+        assert_eq!(
+            parameters
+                .matches("#[cfg(target_os=\"linux\")]residue:Arc<AtomicBool>,")
+                .count(),
+            1,
+            "{function} must take the Linux residue flag"
+        );
+    }
+    assert_eq!(
+        legacy
+            .matches(concat!(
+                "run_with_workspace(c,s,cancel,shutdown,caller_shutdown,",
+                "#[cfg(target_os=\"linux\")]residue,#[cfg(target_os=\"linux\")]None,)"
+            ))
+            .count(),
+        1,
+        "legacy execution must forward the incoming flag without owner context"
+    );
+    assert_eq!(
+        owner
+            .matches(concat!(
+                "run_with_workspace(&self.config,spec,cancel,&self.shutdown,Some(shutdown),",
+                "self.residue.clone(),Some(OwnerRun{workspace:target.0,runs:target.1,",
+                "observed,environment:invocation.environment,}),)"
+            ))
+            .count(),
+        1,
+        "owner execution must forward the runner flag with owner context"
+    );
+    assert_eq!(unix_compact.matches("Group::create(").count(), 1);
+    assert_eq!(
+        shared
+            .matches("letgroup=super::cgroup::Group::create(c,residue)")
+            .count(),
+        1,
+        "shared group creation must take the forwarded flag"
+    );
     let runner = include_str!("mod.rs").split("#[cfg(test)]").next().unwrap();
     assert_eq!(runner.matches("self.residue.clone()").count(), 1);
     assert_eq!(
         runner.matches("Arc::new(AtomicBool::new(false))").count(),
         1
     );
-    let unix = unix.split("#[cfg(test)]").next().unwrap();
-    assert_eq!(unix.matches("residue").count(), 2);
+    assert_eq!(unix.matches("residue").count(), 5);
     for production in [runner, unix, source] {
         let compact: String = production.split_whitespace().collect();
         assert!(!compact.contains(".store(false,"));
