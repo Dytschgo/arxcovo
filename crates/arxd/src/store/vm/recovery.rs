@@ -164,15 +164,24 @@ fn release_staging(db: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn expiry_claims(db: &Connection, now: i64) -> Result<Vec<ExpiryClaim>> {
+    expiry_claims_excluding(db, now, None)
+}
+
+pub(crate) fn expiry_claims_excluding(
+    db: &Connection,
+    now: i64,
+    retained_vm: Option<Id>,
+) -> Result<Vec<ExpiryClaim>> {
     purge_tombstones(db, now)?;
-    claim_staging(db, now)?;
+    claim_staging(db, now, retained_vm)?;
     let mut stmt = db.prepare(
-        "SELECT id,cleanup_id FROM vm_instances v WHERE state<>4 AND expires_ms<=?1
+        "SELECT id,cleanup_id FROM vm_instances v WHERE state<>4 AND expires_ms<=?1 AND id IS NOT ?2
         ORDER BY expires_ms,id LIMIT 8",
     )?;
     let due = stmt
-        .query_map([now], |row| {
+        .query_map(params![now, retained_vm], |row| {
             Ok((row.get::<_, Id>(0)?, row.get::<_, Option<i64>>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -323,23 +332,23 @@ pub(crate) fn has_failed_clone_cleanup(db: &Connection) -> Result<bool> {
     )? != 0)
 }
 
-fn claim_staging(db: &Connection, now: i64) -> Result<()> {
+fn claim_staging(db: &Connection, now: i64, retained_vm: Option<Id>) -> Result<()> {
     // Use the staging route for an unpublished durable clone, including
     // when its lease became due while the clone worker was still live.
     db.execute(
         "UPDATE vm_instances AS v SET state=4,cleanup_route='staging'
-         WHERE state=0 AND expires_ms<=?1
+         WHERE state=0 AND expires_ms<=?1 AND v.id IS NOT ?2
            AND EXISTS(SELECT 1 FROM vm_generations WHERE vm_id=v.id)",
-        [now],
+        params![now, retained_vm],
     )?;
     let mut stmt = db.prepare(
         "SELECT v.id,v.cleanup_id,coalesce(a.status=0,0)
          FROM vm_instances v LEFT JOIN activity a ON a.id=v.cleanup_id
-         WHERE v.cleanup_route='staging' AND (v.cleanup_id IS NULL OR a.action=7)
+         WHERE v.cleanup_route='staging' AND v.id IS NOT ?1 AND (v.cleanup_id IS NULL OR a.action=7)
          ORDER BY v.id LIMIT 8",
     )?;
     let staging = stmt
-        .query_map([], |row| {
+        .query_map([retained_vm], |row| {
             Ok((
                 row.get::<_, Id>(0)?,
                 row.get::<_, Option<i64>>(1)?,

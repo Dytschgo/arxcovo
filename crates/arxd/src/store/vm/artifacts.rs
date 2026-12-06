@@ -468,8 +468,7 @@ pub(crate) fn fail_untouched_clone(
         Some(true),
         None,
         Some(FailureReason::CloneFailed),
-    )?;
-    require_headroom(db)
+    )
 }
 
 /// Settle a linked clone, recording the worker's proven cause when it

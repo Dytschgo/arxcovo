@@ -187,6 +187,8 @@ struct AdmissionGate {
 }
 
 struct UntouchedClone {
+    vm: Id,
+    last_expiry_failure: Option<Instant>,
     operation: Id,
     activity: i64,
     slots: PairSlots,
@@ -973,10 +975,12 @@ impl<C: Clock> VmController<C> {
     ) -> Result<()> {
         // The issuer must see the committed keys. Admission remains serialized
         // and the controller retains the worker until this pre-effect bind succeeds.
-        if let CloneAdmission::Fresh(_, slots, worker, operation) = admission
+        if let CloneAdmission::Fresh(vm, slots, worker, operation) = admission
             && let Err(error) = bind(worker, *slots, *operation)
         {
             gate.untouched_clone = Some(UntouchedClone {
+                vm: *vm,
+                last_expiry_failure: None,
                 operation: operation.id,
                 activity: worker.activity_id,
                 slots: *slots,

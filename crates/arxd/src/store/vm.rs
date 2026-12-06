@@ -60,12 +60,15 @@ pub(crate) use ledger::{
     Binding, Replay, activity, finish, finish_with_script, operation_expiry_needs_clock_advance,
     operation_status, prune_retaining, refusal, refusal_for, retry_time, vm_status_rows,
 };
+#[cfg(test)]
+pub(crate) use recovery::expiry_claims;
 use recovery::settle_test_operation;
 pub(crate) use recovery::{
-    begin_recovery, claim_disposal, cleanup_kinds, cleanup_work, expired_status, expiry_claims,
-    expiry_intents, has_failed_clone_cleanup, interrupt_pending, legacy_cleanup_uncertain,
-    purge_tombstones, record_expired, record_recovered, recover, recovery_intents, settle_cleanup,
-    settle_operation, settle_with_script, tombstone_proof, vault_test_expiry,
+    begin_recovery, claim_disposal, cleanup_kinds, cleanup_work, expired_status,
+    expiry_claims_excluding, expiry_intents, has_failed_clone_cleanup, interrupt_pending,
+    legacy_cleanup_uncertain, purge_tombstones, record_expired, record_recovered, recover,
+    recovery_intents, settle_cleanup, settle_operation, settle_with_script, tombstone_proof,
+    vault_test_expiry,
 };
 
 // The acceptance ledgers read this declaration from the built source.

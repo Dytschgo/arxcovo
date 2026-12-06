@@ -36,22 +36,26 @@ impl Fixture {
         bind: impl FnOnce(OperationRef) -> Result<()>,
     ) -> Result<Result<CloneAdmission, Refusal>> {
         self.base.ctl.admit_linked_clone_observing(
-            Request {
-                principal: OWNER,
-                request_id: req_key(NOW, key),
-                vm: [0; 16],
-                disk: disk_claim(),
-                operation: Operation::Clone {
-                    template: self.template,
-                    lease_seconds: Some(600),
-                },
-            },
+            self.request(key),
             resources(),
             self.golden,
             self.proof,
             |_, _| host(),
             |_, _, operation| bind(operation),
         )
+    }
+
+    fn request(&self, key: u8) -> Request<'_> {
+        Request {
+            principal: OWNER,
+            request_id: req_key(NOW, key),
+            vm: [0; 16],
+            disk: disk_claim(),
+            operation: Operation::Clone {
+                template: self.template,
+                lease_seconds: Some(600),
+            },
+        }
     }
 
     fn fail_bind(&self, reader: Option<&Connection>, expected: ErrorCode) -> OperationRef {
@@ -168,12 +172,18 @@ fn same_request_drains_untouched_clone_after_repeated_busy_commits() {
     let error = fixture.reserve(2, |_| unreachable!()).unwrap_err();
     assert_sqlite(&error, ErrorCode::DatabaseBusy);
     let runtime = crate::vm::runtime::CandidateRuntime::new(None);
-    assert!(!fixture.base.ctl.sweep_once(&runtime).unwrap());
+    // The retained row is excluded, but this reader also blocks the ordinary claim commit.
+    assert_sqlite(
+        &fixture.base.ctl.sweep_once(&runtime).unwrap_err(),
+        ErrorCode::DatabaseBusy,
+    );
     fixture.assert_pending(attempted);
 
     drop(reader);
     let terminal = fixture.assert_settled(attempted);
     fixture.assert_charge(fixture.initial_charge);
+    // Complete the ordinary custody check that the busy claim transaction rolled back.
+    assert!(fixture.base.ctl.sweep_once(&runtime).unwrap());
     fixture.admit_fresh();
     assert_eq!(fixture.assert_settled(attempted), terminal);
     fixture.assert_charge(fixture.initial_charge + disk_claim().total().unwrap());
@@ -233,4 +243,175 @@ fn untouched_clone_survives_a_non_busy_store_error() {
     fixture.assert_settled(attempted);
     fixture.assert_charge(fixture.initial_charge);
     fixture.admit_fresh();
+}
+
+#[derive(Clone, Copy)]
+enum ExpiryTurn {
+    Explicit,
+    Periodic,
+}
+
+impl ExpiryTurn {
+    fn run(self, fx: &Fixture, newly_due: Option<Id>) {
+        match self {
+            Self::Explicit => {
+                let claims = fx.base.ctl.claim_expired().unwrap();
+                assert!(claims.iter().map(|claim| claim.vm).eq(newly_due));
+            }
+            Self::Periodic => {
+                let runtime = crate::vm::runtime::CandidateRuntime::new(None);
+                assert!(fx.base.ctl.sweep_once(&runtime).unwrap());
+            }
+        }
+    }
+}
+
+fn two_vms() -> (Fixture, Id, OperationRef) {
+    let mut fx = Fixture::new();
+    let golden = (fx.template, fx.golden, fx.proof, [1; 32]);
+    let other = fx.base.clone_test_vm(&golden, 4);
+    fx.initial_charge = fx
+        .base
+        .ctl
+        .store
+        .read_only(|db| store::disk_bytes(db))
+        .unwrap()
+        .unwrap();
+    fx.base.clock.set_utc(NOW + 5_000);
+    let reader = fx.reader();
+    let attempted = fx.fail_bind(Some(&reader), ErrorCode::DatabaseBusy);
+    drop(reader);
+    (fx, other, attempted)
+}
+
+fn assert_only_claim(fx: &Fixture, other: Id) {
+    let claims = fx.base.ctl.expiry_intents().unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].vm, other);
+}
+
+#[test]
+fn expiry_settles_retained_clone_with_forty_free_pages() {
+    for turn in [ExpiryTurn::Explicit, ExpiryTurn::Periodic] {
+        let (fx, other, attempted) = two_vms();
+        let ctl = &fx.base.ctl;
+        ctl.store
+            .transact(|db| {
+                let used = store::count(
+                    db,
+                    "SELECT page_count-freelist_count FROM pragma_page_count,pragma_freelist_count",
+                    [],
+                )?;
+                db.pragma_update(None, "max_page_count", used + 40)?;
+                assert_eq!(
+                    store::count(db, "SELECT max_page_count FROM pragma_max_page_count", [])?
+                        - used,
+                    40
+                );
+                Ok(())
+            })
+            .unwrap();
+        fx.base.clock.set_utc(NOW + 600_000);
+        turn.run(&fx, Some(other));
+        assert_only_claim(&fx, other);
+        fx.assert_charge(fx.initial_charge);
+        fx.assert_settled(attempted);
+        assert!(matches!(
+            ctl.admit(&fx.request(3), host(), resources()).unwrap(),
+            Admission::Refused(Refusal::StateHeadroom)
+        ));
+    }
+}
+
+#[test]
+fn expiry_isolates_a_persistently_failing_clone_until_settlement() {
+    for turn in [ExpiryTurn::Explicit, ExpiryTurn::Periodic] {
+        let (fx, other, attempted) = two_vms();
+        let ctl = &fx.base.ctl;
+        let vm = ctl
+            .operation_status(OWNER, attempted.id)
+            .unwrap()
+            .unwrap()
+            .vm
+            .unwrap();
+        let slots = ctl
+            .gate
+            .lock()
+            .unwrap()
+            .untouched_clone
+            .as_ref()
+            .unwrap()
+            .slots;
+        ctl.store
+            .transact(|db| {
+                db.execute_batch(&format!(
+                    "CREATE TEMP TRIGGER refuse_clone BEFORE DELETE ON vm_instances
+                WHEN OLD.id=x'{}' BEGIN SELECT RAISE(ABORT, 'fixture cleanup refusal'); END;",
+                    hex::encode(vm)
+                ))?;
+                Ok(())
+            })
+            .unwrap();
+        turn.run(&fx, None);
+        if matches!(turn, ExpiryTurn::Periodic) {
+            assert!(ctl.gate.lock().unwrap().custody_uncertain);
+        }
+
+        fx.base.clock.set_utc(NOW + 605_000);
+        let start = fx.base.clock.now().monotonic;
+        for (elapsed, newly_due) in [(60, Some(other)), (120, None)] {
+            fx.base
+                .clock
+                .set_monotonic(start + Duration::from_secs(elapsed));
+            turn.run(&fx, newly_due);
+            assert_only_claim(&fx, other);
+            fx.assert_pending(attempted);
+            let retained = ctl
+                .store
+                .read_only(|db| {
+                    store::count(
+                        db,
+                        "SELECT count(*) FROM vm_instances v JOIN vm_generations g ON g.vm_id=v.id
+                 JOIN vm_disk_claims c ON c.vm=v.id WHERE v.id=?1 AND v.state=0
+                 AND v.cleanup_id IS NULL AND v.cleanup_route IS NULL AND g.id=?2 AND g.active=0
+                 AND c.activity_id=?3 AND c.persistent+c.staging=?4",
+                        params![
+                            vm,
+                            slots.disk.generation,
+                            attempted.receipt.activity_id,
+                            disk_claim().total().unwrap()
+                        ],
+                    )
+                })
+                .unwrap();
+            assert_eq!(retained, 1);
+            for slot in [slots.disk, slots.vars] {
+                assert_eq!(fx.base.artifact_row(slot), ("planned".into(), None, None));
+            }
+        }
+        ctl.store
+            .transact(|db| {
+                db.execute_batch("DROP TRIGGER refuse_clone")?;
+                Ok(())
+            })
+            .unwrap();
+        turn.run(&fx, None);
+        fx.assert_pending(attempted); // The monotonic backoff is still active.
+        fx.base.clock.set_monotonic(start + Duration::from_mins(3));
+        turn.run(&fx, None);
+        fx.assert_charge(fx.initial_charge);
+        let terminal = fx.assert_settled(attempted);
+        turn.run(&fx, None);
+        assert_eq!(fx.assert_settled(attempted), terminal);
+        fx.assert_charge(fx.initial_charge);
+        let failed_receipts = ctl.store.read_only(|db| {
+            store::count(
+                db,
+                "SELECT count(*) FROM activity WHERE vm=?1 AND action=1 AND status=?2 AND cleanup_confirmed=1",
+                params![vm, Status::Failed.code()],
+            )
+        }).unwrap();
+        assert_eq!(failed_receipts, 1);
+        assert_only_claim(&fx, other);
+    }
 }
