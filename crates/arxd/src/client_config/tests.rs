@@ -1005,8 +1005,6 @@ fn native_readonly_handle_errors_reach_partial() {
     let readonly = fs::File::open(&f.out).unwrap_or_else(|_| panic!("readonly fixture"));
     #[cfg(windows)]
     let handle = readonly.as_handle();
-    #[cfg(unix)]
-    let handle = readonly.as_fd();
     let mut native = platform::NativeFileOps::new().unwrap();
     assert!(
         matches!(
