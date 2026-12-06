@@ -136,6 +136,7 @@ enum Fault {
     NoKvm,
     ForeignProcess,
     ForeignBinding,
+    ReplacedImage,
     LeafNeverCreated,
     GoUnknownDelivered,
     GoUnknownDropped,
@@ -394,11 +395,15 @@ impl SupervisorQualifierHost for Host {
         let task = self.kernel.borrow().task.unwrap();
         assert_eq!(task.process, child.process);
         let owner = scope().owner;
+        let mut image = plan().qemu;
+        if self.fault(Fault::ReplacedImage) {
+            image.file.inode += 1;
+        }
         Poll::Ready((task.exec && !task.zombie).then_some(ExecIdentity {
             process: task.process,
             uids: [owner.uid; 3],
             gids: [owner.gid; 3],
-            image: plan().qemu,
+            image,
         }))
     }
 
@@ -802,6 +807,26 @@ async fn qualification_orders_kernel_evidence_and_durable_release() {
             (Remove, Phase::Terminal as i64),
         ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacement_of_the_executable_before_or_after_qmp_cannot_qualify() {
+    for after_qmp in [false, true] {
+        let mut fx = Fixture::new();
+        fx.start();
+        if after_qmp {
+            fx.report(Peer::Valid).await;
+        } else {
+            fx.to(Phase::GoIntent);
+        }
+        fx.fault(Fault::ReplacedImage);
+
+        let receipt = fx.finish();
+        assert_eq!(receipt.disposition(), Disposition::Failed);
+        assert_eq!(receipt.cause(), Cause::ProcessIdentity);
+        fx.assert_count(Effect::Handoff, usize::from(after_qmp));
+        fx.assert_count(Effect::Wait, 1);
+    }
 }
 
 #[test]
