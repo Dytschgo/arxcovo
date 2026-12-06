@@ -3,9 +3,10 @@ use super::super::config::AccountKind;
 use super::*;
 use std::{
     ffi::CString,
+    fs::OpenOptions,
     os::{
-        fd::{AsFd, AsRawFd, FromRawFd},
-        unix::fs::MetadataExt,
+        fd::{AsFd, AsRawFd},
+        unix::fs::{MetadataExt, OpenOptionsExt},
     },
 };
 #[cfg(target_os = "linux")]
@@ -13,11 +14,27 @@ pub const PLATFORM: super::super::layout::Platform = super::super::layout::Platf
 #[cfg(target_os = "macos")]
 pub const PLATFORM: super::super::layout::Platform = super::super::layout::Platform::Macos;
 
+/// Opens the filesystem root for descriptor-relative traversal.
+pub(in crate::service) fn open_root() -> std::io::Result<File> {
+    traversal_directory_options().open("/")
+}
+
+fn traversal_directory_options() -> OpenOptions {
+    // OpenOptions intentionally retries EINTR and enforces O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC.
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    options
+}
+
 pub(in crate::service) fn local(file: &File) -> Result<(), Error> {
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the borrowed file stays open and stat is a writable output buffer.
     if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
         return Err(Error::Layout);
     }
+    // SAFETY: fstatfs returned success and initialized stat.
     let stat = unsafe { stat.assume_init() };
     #[cfg(target_os = "linux")]
     let ok = matches!(
@@ -33,6 +50,8 @@ pub fn protection(file: &File) -> Result<Protection, Error> {
     // interpreting a private mode as sufficient evidence.
     #[cfg(target_os = "linux")]
     {
+        // SAFETY: the file stays open, the name is NUL-terminated, and the
+        // null buffer with size zero asks only for the attribute length.
         let n = unsafe {
             libc::fgetxattr(
                 file.as_raw_fd(),
@@ -56,16 +75,7 @@ pub fn protection(file: &File) -> Result<Protection, Error> {
 }
 pub fn open(path: &Path, directory: bool, _read: bool, trusted: bool) -> Result<Observed, Error> {
     let parts = components(path, false)?;
-    let fd = unsafe {
-        libc::open(
-            c"/".as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
-    if fd < 0 {
-        return Err(Error::Layout);
-    }
-    let mut file = unsafe { File::from_raw_fd(fd) };
+    let mut file = open_root().map_err(|_| Error::Layout)?;
     let mut ancestors = Vec::new();
     for (i, part) in parts.iter().enumerate() {
         local(&file)?;
@@ -347,6 +357,8 @@ impl AccountNss for NativeNss {
     ) -> Result<libc::passwd, Error> {
         let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
         let mut result = std::ptr::null_mut();
+        // SAFETY: the name, if present, is NUL-terminated. The record, buffer,
+        // and result pointer are writable and live through the call.
         let status = unsafe {
             match lookup {
                 PasswdLookup::Name(name) => libc::getpwnam_r(
@@ -368,12 +380,15 @@ impl AccountNss for NativeNss {
         if status != 0 || result.is_null() || (strict && result != record.as_mut_ptr()) {
             return Err(Error::Identity);
         }
+        // SAFETY: a successful passwd lookup with a non-null result initializes record.
         Ok(unsafe { record.assume_init() })
     }
 
     fn primary_group_exists(&self, gid: u32, buffer: &mut [u8]) -> Result<bool, Error> {
         let mut record = std::mem::MaybeUninit::<libc::group>::uninit();
         let mut result = std::ptr::null_mut();
+        // SAFETY: the record, buffer, and result pointer are writable and live
+        // through the call.
         if unsafe {
             libc::getgrgid_r(
                 gid,
@@ -386,12 +401,15 @@ impl AccountNss for NativeNss {
         {
             return Err(Error::Identity);
         }
+        // SAFETY: the group record is read only if the successful call returned
+        // the address of that record as its result.
         Ok(result == record.as_mut_ptr() && unsafe { record.assume_init() }.gr_gid == gid)
     }
 
     fn administrative(&self, name: &std::ffi::CStr, gid: u32) -> Result<bool, Error> {
         let mut groups = [0; 1024];
         let mut count = groups.len() as i32;
+        // SAFETY: name is NUL-terminated and count is the writable array's capacity.
         if unsafe { libc::getgrouplist(name.as_ptr(), gid, groups.as_mut_ptr(), &mut count) } < 0
             || !(1..=1024).contains(&count)
         {
@@ -403,6 +421,8 @@ impl AccountNss for NativeNss {
             let mut record = std::mem::MaybeUninit::<libc::group>::uninit();
             let mut result = std::ptr::null_mut();
             let mut buf = vec![0; 65536];
+            // SAFETY: group is NUL-terminated, and the record, buffer and result
+            // pointer are writable and live through the call.
             if unsafe {
                 libc::getgrnam_r(
                     group.as_ptr(),
@@ -416,6 +436,7 @@ impl AccountNss for NativeNss {
                 return Err(Error::Identity);
             }
             if !result.is_null() {
+                // SAFETY: the successful lookup returned a non-null result and initialized record.
                 admin |= groups.contains(&unsafe { record.assume_init() }.gr_gid);
             }
         }
@@ -433,6 +454,58 @@ mod owner_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn traversal_root_is_read_only_close_on_exec_and_usable_for_relative_opens() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = open_root().unwrap();
+        let expected = std::fs::metadata("/").unwrap();
+        let relative = crate::unix_ffi::openat(
+            root.as_fd(),
+            c".",
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+        .map(File::from)
+        .unwrap();
+        for file in [&root, &relative] {
+            let observed = file.metadata().unwrap();
+            assert!(observed.is_dir());
+            assert_eq!(observed.dev(), expected.dev());
+            assert_eq!(observed.ino(), expected.ino());
+        }
+        let status = crate::unix_ffi::status_flags(root.as_fd()).unwrap();
+        assert_eq!(status & libc::O_ACCMODE, libc::O_RDONLY);
+        // SAFETY: root owns the open descriptor and F_GETFD takes no third argument.
+        let flags = unsafe { libc::fcntl(root.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(flags, -1);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+
+        let fixture = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let directory = fixture.path().canonicalize().unwrap();
+        let options = traversal_directory_options();
+        assert!(options.open(&directory).is_ok());
+
+        let regular = directory.join("regular");
+        File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&regular)
+            .unwrap();
+        assert!(options.open(&regular).is_err(), "regular file was accepted");
+
+        let link = directory.join("directory-link");
+        symlink(&directory, &link).unwrap();
+        assert!(std::fs::metadata(&link).unwrap().is_dir());
+        assert!(
+            options.open(&link).is_err(),
+            "directory symlink was followed"
+        );
+    }
 
     fn owned_parent(path: &Path) -> Observed {
         let file = File::open(path).unwrap();
@@ -456,6 +529,7 @@ mod tests {
             crate::unix_ffi::effective_gid(),
         );
         let mut groups = [0 as libc::gid_t; 1024];
+        // SAFETY: groups is writable and the count is its capacity in elements.
         let count = unsafe { libc::getgroups(groups.len() as i32, groups.as_mut_ptr()) };
         assert!(count >= 0, "fixture groups available");
         let other = groups[..count as usize]

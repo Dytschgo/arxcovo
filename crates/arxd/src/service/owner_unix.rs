@@ -164,7 +164,7 @@ mod imp {
         fs::File,
         io::{Read, Write},
         os::{
-            fd::{AsFd, AsRawFd, FromRawFd},
+            fd::{AsFd, AsRawFd},
             unix::fs::MetadataExt,
         },
         process::{Command, Stdio},
@@ -179,14 +179,6 @@ mod imp {
         root: File,
         uid: u32,
         gid: u32,
-    }
-    fn fd(result: i32) -> Result<File, Error> {
-        if result < 0 {
-            Err(Error::Permissions)
-        } else {
-            // SAFETY: successful open/openat transfers a new owned descriptor.
-            Ok(unsafe { File::from_raw_fd(result) })
-        }
     }
     fn name(value: &str) -> Result<CString, Error> {
         CString::new(value).map_err(|_| Error::Layout)
@@ -221,6 +213,8 @@ mod imp {
             let p = native::os::protection(f)?; // Reject ACLs on the opened object.
             #[cfg(target_os = "linux")]
             if directory {
+                // SAFETY: the file stays open, the name is NUL-terminated,
+                // and a null buffer with size zero requests only the length.
                 let n = unsafe {
                     libc::fgetxattr(
                         f.as_raw_fd(),
@@ -451,10 +445,12 @@ mod imp {
                 // Exclusive publication for a missing destination. For replacement,
                 // the private parent lock + trusted ancestry protects the CAS.
                 let rc = if old.is_none() {
+                    // SAFETY: p owns the directory descriptor and both names are NUL-terminated.
                     unsafe {
                         libc::linkat(p.as_raw_fd(), temp.as_ptr(), p.as_raw_fd(), n.as_ptr(), 0)
                     }
                 } else {
+                    // SAFETY: p owns the directory descriptor and both names are NUL-terminated.
                     unsafe {
                         libc::renameat(p.as_raw_fd(), temp.as_ptr(), p.as_raw_fd(), n.as_ptr())
                     }
@@ -489,12 +485,7 @@ mod imp {
                 return Err(Error::Layout);
             }
             let fs = Fs {
-                root: fd(unsafe {
-                    libc::open(
-                        c"/".as_ptr(),
-                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    )
-                })?,
+                root: native::os::open_root().map_err(|_| Error::Permissions)?,
                 uid: 0,
                 gid: 0,
             };
@@ -957,6 +948,7 @@ mod imp {
         }
         fn another_member_group() -> u32 {
             let mut groups = [0 as libc::gid_t; 1024];
+            // SAFETY: groups is writable and the count is its capacity in elements.
             let n = unsafe { libc::getgroups(groups.len() as i32, groups.as_mut_ptr()) };
             assert!(n >= 0, "fixture groups available");
             groups[..n as usize]
