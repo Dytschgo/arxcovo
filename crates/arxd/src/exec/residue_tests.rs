@@ -146,6 +146,20 @@ fn cleanup_source_pins_release_sites_and_legacy_errno_order() {
         .split("#[cfg(test)]")
         .next()
         .unwrap();
+    assert_unix_residue_forwarding(unix);
+    let runner = include_str!("mod.rs").split("#[cfg(test)]").next().unwrap();
+    assert_eq!(runner.matches("self.residue.clone()").count(), 1);
+    assert_eq!(
+        runner.matches("Arc::new(AtomicBool::new(false))").count(),
+        1
+    );
+    for production in [runner, unix, source] {
+        let compact: String = production.split_whitespace().collect();
+        assert!(!compact.contains(".store(false,"));
+    }
+}
+
+fn assert_unix_residue_forwarding(unix: &str) {
     let unix_compact: String = unix.split_whitespace().collect();
     let (_, legacy) = unix_compact.split_once("pub(super)fnrun(").unwrap();
     let (legacy, owner) = legacy.split_once("fnrun_linux_owner_observed(").unwrap();
@@ -192,15 +206,5 @@ fn cleanup_source_pins_release_sites_and_legacy_errno_order() {
         1,
         "shared group creation must take the forwarded flag"
     );
-    let runner = include_str!("mod.rs").split("#[cfg(test)]").next().unwrap();
-    assert_eq!(runner.matches("self.residue.clone()").count(), 1);
-    assert_eq!(
-        runner.matches("Arc::new(AtomicBool::new(false))").count(),
-        1
-    );
     assert_eq!(unix.matches("residue").count(), 5);
-    for production in [runner, unix, source] {
-        let compact: String = production.split_whitespace().collect();
-        assert!(!compact.contains(".store(false,"));
-    }
 }
