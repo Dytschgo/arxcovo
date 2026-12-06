@@ -544,7 +544,10 @@ mod tests {
             log_id: position(64),
             payload: EntryPayload::Blank,
         });
-        assert!(encode_request(route(), &request).is_err());
+        assert_eq!(
+            encode_request(route(), &request).err(),
+            Some(WireError::Limit),
+        );
         let mut payload = prefix();
         payload.push(65);
         for n in 0..65 {
@@ -552,17 +555,78 @@ mod tests {
             payload.extend(expected_position(n));
             payload.push(0);
         }
-        assert!(decode_request(&expected_frame(1, &payload)).is_err());
-        for (kind, max) in [(1, MAX_REQUEST), (2, MAX_REPLY)] {
+        assert_eq!(
+            decode_request(&expected_frame(1, &payload)).err(),
+            Some(WireError::Limit),
+        );
+        for kind in [1, 2] {
             let mut header = expected_frame(kind, &[]);
-            header[8..12].copy_from_slice(&u32::try_from(max).unwrap().to_be_bytes());
-            assert!(inspect_header(&header).is_ok());
-            header[8..12].copy_from_slice(&u32::try_from(max + 1).unwrap().to_be_bytes());
-            assert!(inspect_header(&header).is_err());
             header[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
-            assert!(inspect_header(&header).is_err());
+            assert_eq!(inspect_header(&header).err(), Some(WireError::Limit));
         }
     }
+    #[test]
+    fn frame_limits_are_inclusive_for_each_kind() {
+        for (kind, tag, limit) in [
+            (Kind::AppendRequest, 1, 264_068),
+            (Kind::AppendReply, 2, 26),
+        ] {
+            let mut payload = vec![0xa5; limit];
+            let bytes = frame(route(), kind, &payload).unwrap();
+            assert!(bytes == expected_frame(tag, &payload), "kind tag {tag}");
+
+            let header = inspect_header(&bytes[..HEADER_LEN]).unwrap();
+            assert!(header.route == route() && header.kind == kind);
+            assert_eq!(header.payload_len, limit);
+
+            let (decoded_route, decoded_payload) = body(&bytes, kind).unwrap();
+            assert!(decoded_route == route() && decoded_payload == payload.as_slice());
+
+            payload.push(0xa5);
+            assert_eq!(frame(route(), kind, &payload).err(), Some(WireError::Limit));
+            assert_eq!(
+                body(&expected_frame(tag, &payload), kind).err(),
+                Some(WireError::Limit),
+            );
+        }
+    }
+
+    #[test]
+    fn header_and_body_classify_length_and_kind_mismatches() {
+        let bytes = expected_frame(1, &[]);
+        assert!(body(&bytes, Kind::AppendRequest).unwrap().1.is_empty());
+        let short = &bytes[..HEADER_LEN - 1];
+        assert_eq!(inspect_header(short).err(), Some(WireError::Malformed));
+        assert_eq!(
+            body(short, Kind::AppendRequest).err(),
+            Some(WireError::Limit)
+        );
+        assert_eq!(
+            body(&bytes, Kind::AppendReply).err(),
+            Some(WireError::Unsupported),
+        );
+
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert_eq!(inspect_header(&trailing).err(), Some(WireError::Malformed));
+        assert_eq!(
+            body(&trailing, Kind::AppendRequest).err(),
+            Some(WireError::Malformed),
+        );
+        let truncated = expected_frame(1, &[0]);
+        assert_eq!(
+            body(&truncated[..HEADER_LEN], Kind::AppendRequest).err(),
+            Some(WireError::Malformed),
+        );
+
+        // The declaration is in bounds, but the actual frame exceeds the cap.
+        trailing.resize(264_113, 0);
+        assert_eq!(
+            body(&trailing, Kind::AppendRequest).err(),
+            Some(WireError::Limit),
+        );
+    }
+
     #[test]
     fn malformed_headers_lengths_options_and_truncations() {
         let (_, baseline) = mixed();
@@ -572,19 +636,19 @@ mod tests {
         let mut extra = baseline.clone();
         extra.push(0);
         assert!(decode_request(&extra).is_err());
-        for (offset, value) in [
-            (0, b'Z'),
-            (4, 0),
-            (4, 2),
-            (5, 0),
-            (5, 3),
-            (5, 255),
-            (6, 1),
-            (7, 1),
+        for (offset, value, error) in [
+            (0, b'Z', WireError::Unsupported),
+            (4, 0, WireError::Unsupported),
+            (4, 2, WireError::Unsupported),
+            (5, 0, WireError::Unsupported),
+            (5, 3, WireError::Unsupported),
+            (5, 255, WireError::Unsupported),
+            (6, 1, WireError::Malformed),
+            (7, 1, WireError::Malformed),
         ] {
             let mut altered = baseline.clone();
             altered[offset] = value;
-            assert!(decode_request(&altered).is_err());
+            assert_eq!(decode_request(&altered).err(), Some(error), "byte {offset}");
         }
         for span in [28..36, 36..44] {
             let mut altered = baseline.clone();
@@ -635,6 +699,70 @@ mod tests {
         assert!(decode_request(&expected_frame(1, &bytes)).is_err());
     }
     #[test]
+    fn entry_length_limits_precede_entry_syntax_checks() {
+        let mut entry = vec![0; 4123];
+        assert_eq!(get_entry(&entry).err(), Some(WireError::Malformed));
+        entry.push(0);
+        assert_eq!(get_entry(&entry).err(), Some(WireError::Limit));
+
+        for (declared, error) in [(4123_u16, WireError::Malformed), (4124, WireError::Limit)] {
+            // The count and length fields are present, but the entry is absent.
+            let mut payload = prefix();
+            payload.push(1);
+            payload.extend(declared.to_be_bytes());
+            assert_eq!(decode_append_body(&payload).err(), Some(error));
+        }
+
+        for (declared, error) in [(4096_u16, WireError::Malformed), (4097, WireError::Limit)] {
+            let mut row = expected_position(0);
+            row.push(3);
+            row.extend(declared.to_be_bytes());
+            assert_eq!(get_entry(&row).err(), Some(error));
+        }
+    }
+
+    #[test]
+    fn entry_reader_rejects_every_incomplete_payload() {
+        for payload in payload_cases() {
+            let mut row = expected_position(0);
+            row.extend_from_slice(&payload);
+            assert!(get_entry(&row).is_ok(), "entry tag {}", payload[0]);
+            for end in 0..row.len() {
+                assert_eq!(
+                    get_entry(&row[..end]).err(),
+                    Some(WireError::Malformed),
+                    "entry tag {}, prefix {end}",
+                    payload[0],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn append_body_decodes_optional_positions_and_uncommitted_vote() {
+        let mut request = heartbeat();
+        request.vote.committed = false;
+        request.prev_log_id = Some(position(0));
+        request.leader_commit = Some(position(i64::MAX.unsigned_abs()));
+
+        let mut payload = prefix()[..16].to_vec();
+        payload.extend([0, 1]);
+        payload.extend(expected_position(0));
+        payload.push(1);
+        payload.extend(expected_position(i64::MAX.unsigned_abs()));
+        payload.push(0);
+        assert_eq!(encode_append_body(&request).unwrap(), payload);
+        assert!(same(&decode_append_body(&payload).unwrap(), &request));
+        for end in 0..payload.len() {
+            assert_eq!(
+                decode_append_body(&payload[..end]).err(),
+                Some(WireError::Malformed),
+                "append prefix {end}",
+            );
+        }
+    }
+
+    #[test]
     fn native_reply_exact_ack_conflict_and_higher_vote() {
         let cases: Vec<(AppendResult<Arx>, Vec<u8>)> = vec![
             (Ok(None), vec![0, 0]),
@@ -662,6 +790,14 @@ mod tests {
             for end in 0..expected.len() {
                 assert!(decode_reply(&expected[..end]).is_err());
             }
+            for end in 0..payload.len() {
+                assert_eq!(
+                    decode_reply(&expected_frame(2, &payload[..end])).err(),
+                    Some(WireError::Malformed),
+                    "reply status {}, prefix {end}",
+                    payload[0],
+                );
+            }
             let mut trailing = expected;
             trailing.push(0);
             assert!(decode_reply(&trailing).is_err());
@@ -669,8 +805,16 @@ mod tests {
         // Reply decoding needs no request/predecessor and never invents a full acknowledgement.
         let bytes = encode_reply(route(), &Ok(Some(position(2)))).unwrap();
         assert!(decode_reply(&bytes).unwrap().1 == Ok(Some(position(2))));
-        for payload in [vec![], vec![0, 2], vec![3], vec![0, 0, 0]] {
-            assert!(decode_reply(&expected_frame(2, &payload)).is_err());
+        for (payload, error) in [
+            (vec![], WireError::Malformed),
+            (vec![0, 2], WireError::Malformed),
+            (vec![3], WireError::Unsupported),
+            (vec![0, 0, 0], WireError::Malformed),
+        ] {
+            assert_eq!(
+                decode_reply(&expected_frame(2, &payload)).err(),
+                Some(error)
+            );
         }
     }
     #[test]
@@ -719,14 +863,20 @@ mod tests {
         );
         let mut payload = vec![0, 1];
         payload.extend(expected_position(i64::MAX as u64 + 1));
-        assert!(decode_reply(&expected_frame(2, &payload)).is_err());
-        for source in [0, 7] {
+        assert_eq!(
+            decode_reply(&expected_frame(2, &payload)).err(),
+            Some(WireError::Limit),
+        );
+        for (source, target) in [(0, 9), (7, 0), (0, 0)] {
             let r = Route {
                 source,
-                target: 0,
+                target,
                 ..route()
             };
-            assert!(encode_request(r, &heartbeat()).is_err());
+            assert_eq!(
+                encode_request(r, &heartbeat()).err(),
+                Some(WireError::Malformed),
+            );
         }
     }
     #[test]
