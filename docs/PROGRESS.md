@@ -1,3 +1,36 @@
+## Ratchet batch 28 — exact main `e8972065` (2026-12-06)
+
+This batch records merges 116–129 in first-parent order at `e89720658d2a88dcee433dd28663737bfde729af`. Merge subjects and abbreviated SHAs were checked against local first-parent history. Hardware execution is not inferred from hosted checks.
+
+| Merge | PR and main SHA | Result and evidence | Builder / independent review |
+| --- | --- | --- | --- |
+| 116 | [#695](https://github.com/Dytschgo/arxcovo/pull/695) `b9fa025e` | LH-04 exposed the canonical Ubuntu TEST recipe digest on Linux (`ubuntu.rs`); 0 unsafe. Main CI 604s/599s. Linux VM execution remains **unverified on real hardware**. | Codex Sol high / independent Sol R1 PASS (`53760cb1`) |
+| 117 | [#697](https://github.com/Dytschgo/arxcovo/pull/697) `b5ed13a3` | LH-05 Slice C Linux TEST VM enrollment and strict socket intake (`local.rs`, 1,957 lines); 0 unsafe. Main CI 714s/710s. Linux VM execution remains **unverified on real hardware**. | Codex Sol high / independent Sol PASS (`3554224f`) |
+| 118 | [#698](https://github.com/Dytschgo/arxcovo/pull/698) `56fe7bf5` | Batch 27 docs-only progress and Ratchet update. Its post-merge main CI run `47628739434` was 640s/636s and was used by #696's predecessor budget check. #698's own predecessor budget check saw #697 main run `47627394036` (865s wall/861s charged; not green due to the Windows journey flake). | Codex Luna medium R2 / independent Sol R2 PASS (`a4c31f22`) |
+| 119 | [#696](https://github.com/Dytschgo/arxcovo/pull/696) `2ab11b45` | LH-04 prepared and recovered Linux Ubuntu TEST clones (`linux_prepare`) with canonical LE inode alignment; 0 unsafe. Advisory Ratchet reported Windows pedantic warnings 252→253 (+1). Linux clone custody remains **unverified on real hardware**. | Codex Sol high / independent Sol R2 PASS (`1f84f4f0`) |
+| 120 | [#700](https://github.com/Dytschgo/arxcovo/pull/700) `7c979625` | E33 `cluster-peer-wire`: 84.95%→95.70%, identical 125-mutant inventory `C6863CF2…`. Main CI 674s/668s. | Codex Sol high / independent Sol PASS (`de720357`) |
+| 121 | [#699](https://github.com/Dytschgo/arxcovo/pull/699) `0d478148` | LH-02 Slice A-2 supervisor-owned Linux KVM qualifier worker and recovery (3,213 lines); 0 unsafe. Linux KVM paths remain **unverified on real hardware**. | Codex Sol high / independent Sol R3 PASS (`ca7469a8`) |
+| 122 | [#702](https://github.com/Dytschgo/arxcovo/pull/702) `d7a76dd4` | Ratchet D isolated learner diagnostic test hooks; pedantic warnings 253→251 (-2). Main CI 661s/657s. | Codex Sol high / independent Sol PASS (`5388e08a`) |
+| 123 | [#701](https://github.com/Dytschgo/arxcovo/pull/701) `d62ec5e7` | Lane B widened non-timeout Linux `unix_shim` rights fixture startup deadline 200ms→5s (sleeper remains 200ms); refreshed E4 `source_pin` and `native-evidence` budgets (75s/mutant, 110s reserve, 13m/14m timeouts). 17/17 checks green; main CI 752s/748s. | Codex Sol high / independent Sol R3 PASS (`1262d3e0`) |
+| 124 | [#705](https://github.com/Dytschgo/arxcovo/pull/705) `f0f1798a` | E34 `cluster-startup-plan`: 14/22 (63.64%)→20/22 (90.91%), +27.27 points; identical 24-mutant inventory `2A5DA5E6…`; hosted cargo-mutants 27.1.0 runs `47627458549`→`47627460870`. Main CI 649s/644s. | Codex Sol high / independent Sol PASS (`94f22de2`) |
+| 125 | [#704](https://github.com/Dytschgo/arxcovo/pull/704) `689fc3e5` | LH-02/04 Slice B Linux TEST VM live admission and cgroup containment (3,697 lines); 0 unsafe, 0 pedantic regressions. Linux VM/cgroup paths remain **unverified on real hardware**. | Codex Sol high / independent Sol R5 PASS (`7aa33151`) |
+| 126 | [#703](https://github.com/Dytschgo/arxcovo/pull/703) `5254209f` | LH-03 Linux TEST storage custody and unified preparation ledger (38 files); unsafe blocks 1,218→1,215 (-3), 0 pedantic regressions; ADR 0096. ext4/quota/mount custody remains **unverified on real hardware**. | Codex Sol high / independent Sol R4 PASS (`9d29e529`) |
+| 127 | [#707](https://github.com/Dytschgo/arxcovo/pull/707) `ddce09b0` | LH-04 Slice D-2 Linux Ubuntu TEST template installer and detached clone custody (3,449 lines); 0 unsafe, 0 pedantic regressions. Linux VM paths remain **unverified on real hardware**. | Codex Sol high / independent Sol R2 PASS (`78846c63`) |
+| 128 | [#706](https://github.com/Dytschgo/arxcovo/pull/706) `65e317dc` | E35 `cluster-checked-clock`: 10/12 (83.33%)→12/12 (100.0%), +16.67 points, 0 missed; identical 13-mutant inventory `2834c574…`; hosted cargo-mutants 27.1.0 runs `47631298515`→`47631300712`. Main CI 688s/684s. | Codex Sol high R1 / independent Sol R1 PASS (`e1a2afd3`) |
+| 129 | [#710](https://github.com/Dytschgo/arxcovo/pull/710) `e8972065` | LH-02 gate paused KVM qualification on ADR 0095 held assets. Narrow Linux FFI held-asset descriptor inspection adds 2 unsafe blocks (1,215→1,217), each with `// SAFETY:` comments; this is the scoped exception. Together with #703 it is net -1; subsequent #709 CI evidence reports -4 and queued `00c37978` reports -2. Main CI 806s/802s. Linux KVM/QEMU and Sentinel host paths remain **unverified on real hardware**. | Codex Sol high / independent Sol PASS (`26baa1c6`) |
+
+### Ratchet snapshot and CI flake sightings
+
+- Guarded metrics at `e8972065`: 251 pedantic warnings, 1,217 unsafe blocks, 0 Rust files over 2,000 lines, known-issue weight 53, and 35 registered mutation scopes. #703 reduced unsafe by 3; #710 adds the explicitly scoped +2 Linux FFI exception. Subsequent #709 CI reports -4 unsafe blocks and queued commit `00c37978` reports -2; these later measurements are noted as in flight and are not included in the `e8972065` snapshot.
+- The known Windows journey flake `closed_and_opted_in_foreground_use_the_same_native_two_golden_ledger` had its third sighting on #697 main run `47627394036` (`146013269802`); it passed on #698 on the identical base.
+- Ubuntu A10 `TimeoutExpired` (`phase: "preflight-peer"`) was sighted on #709 run `47641753886`.
+- Linux KVM/QEMU, ext4/quota/mount custody, and Sentinel host paths are **unverified on real hardware**.
+
+### Owner decision and batch record
+
+- **2026-12-06, relayed via babysitter — ADR 0093:** Dylan selected “Wait for VM build,” deferring Sentinel sudoers deployment until Sentinel is upgraded to the final LH-07 Linux-VM candidate `arxd` binary. There will be no separate read-only discovery card for `fd7ac968`; baseline discovery belongs in one combined Sentinel approval package covering Arch packages and the `pacman -Syu` check, bounded ext4-on-btrfs TEST storage domain, final `arxd` SHA-256 upgrade, exact private sudoers bytes, and the minimal Path A card sequence.
+- This is a docs/metrics-only batch based on exact main. The experiment ledger appends records for #700, #702, #705, #703, #706, and #710 only; no prior ledger lines are changed. Zero private owner data is included.
+
 ## Ratchet batch 27 — exact main `3b08c64b` (2026-12-06)
 
 This batch records #686–#694 in first-parent merge order at `3b08c64bd96a80cca0c37a164768ecfe3468703e`. All merge subjects and abbreviated SHAs below were checked against the local first-parent history. Hardware execution is not inferred from hosted checks.
