@@ -9,13 +9,19 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
         unix::{fs::PermissionsExt, process::CommandExt},
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     thread::sleep,
     time::{Duration, Instant},
+};
+
+use rustix::{
+    fs::{OFlags, fcntl_getfl, fcntl_setfl},
+    io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd},
+    process::{Pid, Signal, geteuid, kill_process},
 };
 
 const OWNER: u32 = 21901;
@@ -83,10 +89,8 @@ impl OwnedChild {
     fn interrupt(&mut self) -> io::Result<()> {
         if !self.stop_sent && self.process.try_wait()?.is_none() {
             self.stop_sent = true;
-            // SAFETY: a still-owned, unreaped subprocess keeps its PID.
-            if unsafe { libc::kill(self.process.id() as i32, libc::SIGINT) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            // A still-owned, unreaped subprocess keeps its PID.
+            kill_process(Pid::from_child(&self.process), Signal::INT)?;
         }
         Ok(())
     }
@@ -182,8 +186,7 @@ impl DiagnosticPipe {
         // campaign stdout or write into a blocking stderr.
         if diagnostic_endpoint::pipe_writer_identity(libc::STDERR_FILENO).is_some() {
             self.drain(|line| {
-                // SAFETY: this slice is live and the fixed pipe is nonblocking.
-                unsafe { libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), line.len()) };
+                let _ = rustix::io::write(io::stderr(), line);
             });
         }
     }
@@ -458,19 +461,12 @@ fn reserve(address: std::net::SocketAddr) -> io::Result<tokio::net::TcpSocket> {
 }
 
 fn handoff_descriptor(socket: tokio::net::TcpSocket, listening: bool) -> io::Result<OwnedFd> {
-    // SAFETY: both calls operate on the owned TCP descriptor. Duplicate above
-    // the handoff slots so either dup2 order is safe at exec.
-    let fd = unsafe {
-        if listening && libc::listen(socket.as_raw_fd(), 128) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        libc::fcntl(socket.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 6)
-    };
-    if fd < 0 {
+    // SAFETY: listen operates on the owned TCP descriptor.
+    if listening && unsafe { libc::listen(socket.as_raw_fd(), 128) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: successful F_DUPFD_CLOEXEC returned a distinct owned descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    // Duplicate above the handoff slots so either dup2 order is safe at exec.
+    Ok(fcntl_dupfd_cloexec(socket.as_fd(), 6)?)
 }
 
 #[test]
@@ -481,11 +477,8 @@ fn c13_foreground_subprocess_rejects_invalid_inherited_socket_handoffs() {
     let listening = handoff_descriptor(reserve(loopback).unwrap(), true).unwrap();
     let second_listener = handoff_descriptor(reserve(loopback).unwrap(), true).unwrap();
     let datagram = std::net::UdpSocket::bind(loopback).unwrap();
-    // SAFETY: duplicate this live local fd above the handoff slots.
-    let datagram_fd = unsafe { libc::fcntl(datagram.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 6) };
-    assert!(datagram_fd >= 6);
-    // SAFETY: successful fcntl returned a distinct owned descriptor.
-    let datagram = unsafe { OwnedFd::from_raw_fd(datagram_fd) };
+    let datagram = fcntl_dupfd_cloexec(datagram.as_fd(), 6).unwrap();
+    assert!(datagram.as_raw_fd() >= 6);
 
     for (mode, intent, peer, enrollment, extra, status) in [
         (
@@ -812,20 +805,13 @@ fn pty() -> (File, File) {
     );
     // SAFETY: successful openpty returned two newly owned descriptors.
     let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
-    // SAFETY: fcntl sets descriptor flags on the live PTY master.
-    assert_eq!(
-        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
-        0
-    );
+    assert_eq!(fcntl_setfd(&master, FdFlags::CLOEXEC), Ok(()));
     (master, slave)
 }
 
-fn nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
-    // SAFETY: fcntl queries and updates scalar flags on the borrowed file.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
+fn nonblocking(fd: &impl AsFd) -> io::Result<()> {
+    let flags = fcntl_getfl(fd)?;
+    fcntl_setfl(fd, flags | OFlags::NONBLOCK)?;
     Ok(())
 }
 
@@ -882,7 +868,7 @@ fn owner_command(
     helpers: &mut Helpers,
 ) -> (ExitStatus, Secret) {
     let (mut master, slave) = pty();
-    nonblocking(master.as_raw_fd()).unwrap_or_else(|_| refuse("terminal-io"));
+    nonblocking(&master).unwrap_or_else(|_| refuse("terminal-io"));
     let fd = slave.as_raw_fd();
     let mut command = Command::new(binary);
     command
@@ -1013,7 +999,7 @@ fn mint_output(
 #[test]
 fn c13_mint_capture_waits_for_delayed_controlling_tty_open() {
     let (mut master, slave) = pty();
-    nonblocking(master.as_raw_fd()).unwrap();
+    nonblocking(&master).unwrap();
     let fd = slave.as_raw_fd();
     let mut command = Command::new("/bin/sh");
     command.args([
@@ -1078,7 +1064,7 @@ fn publish_final(
     }
     helpers.spawn(&mut command);
     drop(command);
-    nonblocking(write.as_raw_fd()).unwrap_or_else(|_| refuse("pipe-io"));
+    nonblocking(&write).unwrap_or_else(|_| refuse("pipe-io"));
     write_bounded(&mut write, &paste.0, phase_end()).unwrap_or_else(|_| refuse("pipe-io"));
     drop(write);
     assert!(
@@ -1290,8 +1276,7 @@ fn c13_activation_restarts_original_nodes_and_issues_after_founder_close() {
     let mut campaign = Campaign::default();
     campaign.diagnostics = DiagnosticPipe::new().ok();
     assert_eq!(std::env::var("ARX_C13_HOSTED").as_deref(), Ok("1"));
-    // SAFETY: this samples the process UID for the launcher precondition.
-    assert_eq!(unsafe { libc::geteuid() }, 0);
+    assert_eq!(geteuid().as_raw(), 0);
     let base = PathBuf::from(std::env::var_os("ARX_C13_BASE").expect("staged launcher root"));
     let binary = base.join("arxd");
     let probe = base.join("arxd-publication");
