@@ -1,5 +1,8 @@
 //! Byte pins for reviewed QEMU distribution candidates. Validation of these
 //! bytes does not confer authority or prove what a child loaded or opened.
+//! The enrolled Arch profile and distribution-aware QMP handshakes are
+//! inputs to the Linux lifecycle integration. The paused qualifier and
+//! Ubuntu installer wiring follows the held-asset change in §c09a3026§.
 
 use super::{
     paths::ArtifactPin,
@@ -67,6 +70,71 @@ pub const fn distribution_pin(id: &str) -> Option<DistributionPin> {
         b"qemu-11.1.3-windows-x64" => Some(STOCK),
         b"qemu-11.1.3-arx-witness-1-windows-x64" => Some(WITNESSED),
         _ => None,
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LinuxDistributionPin {
+    pub distribution: &'static str,
+    pub package: &'static str,
+    pub package_release: &'static str,
+    pub machine: &'static str,
+    pub accelerator: &'static str,
+    pub qmp_version: [u16; 3],
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+pub const ARCH_LINUX_X86_64_KVM: LinuxDistributionPin = LinuxDistributionPin {
+    distribution: "qemu-11.1.4-1-arch-linux-x86_64",
+    package: "qemu-system-x86",
+    package_release: "11.1.4-1",
+    machine: "pc-q35-11.1",
+    accelerator: "kvm",
+    qmp_version: [11, 1, 4],
+};
+
+/// A profile selected by matching the owner-enrolled distribution receipt.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EnrolledLinuxDistribution(LinuxDistributionPin);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+impl EnrolledLinuxDistribution {
+    /// Match the complete receipt to the size and digest from trusted
+    /// enrollment, then check its distribution, package, release, machine
+    /// and accelerator fields. Additional receipt fields are covered by
+    /// the digest. The caller verifies custody of the installed assets.
+    #[must_use]
+    pub fn from_receipt(approved_receipt: Option<ArtifactPin>, receipt: &[u8]) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct Receipt<'a> {
+            distribution: &'a str,
+            package: &'a str,
+            package_release: &'a str,
+            machine: &'a str,
+            accelerator: &'a str,
+        }
+
+        let approved = approved_receipt?;
+        if !approved.verify(receipt, approved.size).ok()?
+            || receipt.trim_ascii_start().first() != Some(&b'{')
+        {
+            return None;
+        }
+        let actual: Receipt<'_> = serde_json::from_slice(receipt).ok()?;
+        let pin = ARCH_LINUX_X86_64_KVM;
+        (actual.distribution == pin.distribution
+            && actual.package == pin.package
+            && actual.package_release == pin.package_release
+            && actual.machine == pin.machine
+            && actual.accelerator == pin.accelerator)
+            .then_some(Self(pin))
+    }
+
+    #[must_use]
+    pub const fn pin(self) -> LinuxDistributionPin {
+        self.0
     }
 }
 

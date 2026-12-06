@@ -1,5 +1,6 @@
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+use super::qemu_distribution::EnrolledLinuxDistribution;
 use super::{
-    qemu_args::QEMU_VERSION,
     qualification_record::{PausedCheck, PausedQmpStep},
     runtime::{InstallerPhase, InstallerStage},
 };
@@ -17,6 +18,7 @@ pub(crate) mod guarded_stdin;
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 pub(super) mod refusal_trace;
 
+const DEFAULT_QMP_VERSION: [u16; 3] = [11, 1, 3];
 const MAX_RECORD: usize = 65_536;
 const MAX_EVENTS: u8 = 64;
 const SETUP: Duration = Duration::from_secs(10);
@@ -453,22 +455,21 @@ impl InstallerEvents {
     }
 }
 
-fn verify_greeting(greeting: GreetingBody) -> Result<(), PausedCheck> {
+enum HandshakeMode {
+    Ordinary,
+    Installer(InstallerStage),
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    Prelaunch(Instant),
+}
+
+fn verify_greeting(greeting: GreetingBody, required: [u16; 3]) -> Result<(), PausedCheck> {
     const MAX_PACKAGE_BYTES: u32 = 256;
     const MAX_CAPABILITIES: u32 = 16;
     const MAX_CAPABILITY_BYTES: u32 = 64;
     let release = greeting.version.qemu;
-    if format!("{}.{}.{}", release.major, release.minor, release.micro) != QEMU_VERSION {
-        let mut required = QEMU_VERSION.split('.');
-        return Err(PausedCheck::QmpGreetingVersion {
-            measured: [release.major, release.minor, release.micro],
-            required: std::array::from_fn(|_| {
-                required
-                    .next()
-                    .and_then(|part| part.parse().ok())
-                    .expect("pinned QEMU version")
-            }),
-        });
+    let measured = [release.major, release.minor, release.micro];
+    if measured != required {
+        return Err(PausedCheck::QmpGreetingVersion { measured, required });
     }
     let package_bytes = u32::try_from(greeting.version.package.len()).unwrap_or(u32::MAX);
     if package_bytes > MAX_PACKAGE_BYTES {
@@ -567,7 +568,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
     ///
     /// Returns a [`ChannelError`] if the handshake times out, is cancelled, fails I/O, or receives an invalid greeting/reply.
     pub async fn handshake(reader: R, writer: W, cancel: &Shutdown) -> Result<Self, ChannelError> {
-        Self::handshake_for(reader, writer, cancel, None, None, || {}, |_| {}).await
+        Self::handshake_for(
+            reader,
+            writer,
+            cancel,
+            HandshakeMode::Ordinary,
+            || {},
+            |_| {},
+        )
+        .await
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
@@ -577,7 +586,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         cancel: &Shutdown,
         cutoff: Instant,
     ) -> Result<Self, ChannelError> {
-        Self::handshake_for(reader, writer, cancel, None, Some(cutoff), || {}, |_| {}).await
+        Self::handshake_for(
+            reader,
+            writer,
+            cancel,
+            HandshakeMode::Prelaunch(cutoff),
+            || {},
+            |_| {},
+        )
+        .await
     }
 
     /// Complete the initial QMP handshake bound to an installer `stage`.
@@ -591,7 +608,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         cancel: &Shutdown,
         stage: InstallerStage,
     ) -> Result<Self, ChannelError> {
-        Self::handshake_for(reader, writer, cancel, Some(stage), None, || {}, |_| {}).await
+        Self::handshake_for(
+            reader,
+            writer,
+            cancel,
+            HandshakeMode::Installer(stage),
+            || {},
+            |_| {},
+        )
+        .await
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -602,18 +627,126 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         on_capabilities: impl FnOnce(),
         report: impl FnMut(PausedCheck),
     ) -> Result<Self, ChannelError> {
-        Self::handshake_for(reader, writer, cancel, None, None, on_capabilities, report).await
+        Self::handshake_for(
+            reader,
+            writer,
+            cancel,
+            HandshakeMode::Ordinary,
+            on_capabilities,
+            report,
+        )
+        .await
+    }
+
+    /// Negotiate QMP using the version of the enrolled Linux distribution.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ChannelError`] for cancellation, timeout, I/O or protocol refusal.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    pub async fn handshake_with_distribution(
+        reader: R,
+        writer: W,
+        cancel: &Shutdown,
+        distribution: EnrolledLinuxDistribution,
+    ) -> Result<Self, ChannelError> {
+        Self::handshake_for_version(
+            reader,
+            writer,
+            cancel,
+            HandshakeMode::Ordinary,
+            distribution.pin().qmp_version,
+            || {},
+            |_| {},
+        )
+        .await
+    }
+
+    /// Negotiate QMP for an enrolled Linux distribution before the prelaunch cutoff.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ChannelError`] for cancellation, timeout, I/O or protocol refusal.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    pub async fn handshake_prelaunch_with_distribution(
+        reader: R,
+        writer: W,
+        cancel: &Shutdown,
+        cutoff: Instant,
+        distribution: EnrolledLinuxDistribution,
+    ) -> Result<Self, ChannelError> {
+        Self::handshake_for_version(
+            reader,
+            writer,
+            cancel,
+            HandshakeMode::Prelaunch(cutoff),
+            distribution.pin().qmp_version,
+            || {},
+            |_| {},
+        )
+        .await
+    }
+
+    /// Negotiate QMP for an enrolled Linux distribution within an installer stage.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ChannelError`] for cancellation, timeout, I/O or protocol refusal.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    pub async fn installer_handshake_with_distribution(
+        reader: R,
+        writer: W,
+        cancel: &Shutdown,
+        stage: InstallerStage,
+        distribution: EnrolledLinuxDistribution,
+    ) -> Result<Self, ChannelError> {
+        Self::handshake_for_version(
+            reader,
+            writer,
+            cancel,
+            HandshakeMode::Installer(stage),
+            distribution.pin().qmp_version,
+            || {},
+            |_| {},
+        )
+        .await
     }
 
     async fn handshake_for(
         reader: R,
         writer: W,
         cancel: &Shutdown,
-        stage: Option<InstallerStage>,
-        prelaunch_cutoff: Option<Instant>,
+        mode: HandshakeMode,
+        on_capabilities: impl FnOnce(),
+        report: impl FnMut(PausedCheck),
+    ) -> Result<Self, ChannelError> {
+        Self::handshake_for_version(
+            reader,
+            writer,
+            cancel,
+            mode,
+            DEFAULT_QMP_VERSION,
+            on_capabilities,
+            report,
+        )
+        .await
+    }
+
+    async fn handshake_for_version(
+        reader: R,
+        writer: W,
+        cancel: &Shutdown,
+        mode: HandshakeMode,
+        required: [u16; 3],
         on_capabilities: impl FnOnce(),
         mut report: impl FnMut(PausedCheck),
     ) -> Result<Self, ChannelError> {
+        let (stage, prelaunch_cutoff): (_, Option<Instant>) = match mode {
+            HandshakeMode::Ordinary => (None, None),
+            HandshakeMode::Installer(stage) => (Some(stage), None),
+            #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+            HandshakeMode::Prelaunch(cutoff) => (None, Some(cutoff)),
+        };
         let mut stream = Stream {
             reader: BufReader::new(reader),
             writer,
@@ -643,7 +776,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
                     error: *error,
                 });
             })?;
-            if let Err(failure) = verify_greeting(greeting) {
+            if let Err(failure) = verify_greeting(greeting, required) {
                 report(failure);
                 return Err(ChannelError::Invalid);
             }
@@ -1222,6 +1355,8 @@ pub(super) fn check_observation_cutoff(
 
 #[cfg(test)]
 mod kvm_tests;
+#[cfg(test)]
+mod version_pin_tests;
 
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod accelerator_tests {
