@@ -304,6 +304,12 @@ red time.
   `dashboard::assets::tests::`. It checks the content type returned for
   synthetic filenames without loading or serving assets.
 
+  The `cluster-peer-wire` scope measures the AppendEntries wire codec in
+  `crates/arxd/src/cluster/consensus/peer_wire.rs` across four Windows shards.
+  Its library judge is `cluster::consensus::peer_wire::tests::`. The tests
+  exercise request and reply encoding, decoding, framing, and bounds with
+  in-memory fixtures.
+
   The `compose-base64-encoder` scope measures standard padded Base64 output
   from the `encode_base64` function in `crates/arx-guest/src/compose/codec.rs`
   across two Linux shards. Its judge is `cargo test -p arx-guest --lib

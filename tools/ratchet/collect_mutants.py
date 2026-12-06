@@ -382,6 +382,16 @@ SCOPES = {
                   "binding, serial formatting, leaf extensions, and MAX_CSR cap",
         "shards": 6,
     },
+    "cluster-peer-wire": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/cluster/consensus/peer_wire.rs"],
+        "tests": [],
+        "lib_tests": "cluster::consensus::peer_wire::tests::",
+        "covers": "AppendEntries request and reply wire format: headers, routes, "
+                  "log IDs, votes, entry payloads, and size and count limits",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
     "cluster-membership-fence": {
         "package": "arxd",
         "files": ["crates/arxd/src/cluster/membership.rs"],

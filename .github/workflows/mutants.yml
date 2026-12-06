@@ -36,6 +36,7 @@ on:
           - cluster-enrollment-codec-fence
           - cluster-pki-verify-fence
           - cluster-pki-ca-fence
+          - cluster-peer-wire
           - cluster-membership-fence
           - cluster-pki-csr-fence
           - dashboard-cpu-history

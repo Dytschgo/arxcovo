@@ -4,6 +4,33 @@ from collect_mutants import LINUX, SCOPES, WINDOWS, canonical_command, check_ina
 
 
 class MutantsScopeTests(unittest.TestCase):
+    def test_cluster_peer_wire_is_file_scoped_and_uses_only_peer_wire_unit_tests(self):
+        scope = "cluster-peer-wire"
+        spec = SCOPES[scope]
+        path = "crates/arxd/src/cluster/consensus/peer_wire.rs"
+        self.assertEqual(spec["files"], [path])
+        self.assertEqual(judge(spec), ([], "cluster::consensus::peer_wire::tests::"))
+        self.assertEqual(pin_report(spec), [])
+        self.assertEqual(matrix(scope), {
+            "scopes": {"include": [{"scope": scope, "shards": 4, "platform": WINDOWS}]},
+            "shards": {"include": [
+                {"scope": scope, "shard": shard, "shards": 4, "runner": "windows-latest"}
+                for shard in range(4)
+            ]},
+        })
+        self.assertEqual(
+            canonical_command(scope),
+            "cargo mutants --no-shuffle --test-package arxd "
+            f"--file {path} -o OUT --cargo-arg=--locked --cargo-arg=--lib "
+            "--cargo-test-arg=cluster::consensus::peer_wire::tests::",
+        )
+        label = "replace > with >= in inspect_header"
+        self.assertTrue(in_scope(spec, {"package": "arxd", "file": path, "name": f"{path}:84:20: {label}"}))
+        sibling = "crates/arxd/src/cluster/consensus/peer_rpc_wire.rs"
+        self.assertFalse(in_scope(spec, {
+            "package": "arxd", "file": sibling, "name": f"{sibling}:84:20: {label}",
+        }))
+
     def test_cluster_membership_fence_is_cross_platform_and_membership_judged(self):
         scope = "cluster-membership-fence"
         spec = SCOPES[scope]
