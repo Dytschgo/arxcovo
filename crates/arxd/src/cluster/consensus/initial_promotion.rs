@@ -184,17 +184,16 @@ impl Work {
 
     async fn run(self) {
         let deadline = Instant::now() + learner_admission::BUDGET;
-        let disposition = match timeout_at(deadline, self.promote()).await {
-            Ok(Ok(disposition)) => disposition,
-            Ok(Err(reason)) => {
-                self.record_failure(reason);
+        let disposition = timeout_at(deadline, self.promote())
+            .await
+            .unwrap_or(Err("membership intent elapsed"))
+            .unwrap_or_else(|reason| {
+                #[cfg(test)]
+                self.controller.hooks.promotion.record_failure(reason);
+                #[cfg(not(test))]
+                let _ = reason;
                 self.deferred()
-            }
-            Err(_) => {
-                self.record_failure("membership intent elapsed");
-                self.deferred()
-            }
-        };
+            });
         #[cfg(test)]
         if disposition == Disposition::Unknown {
             self.controller
@@ -383,27 +382,6 @@ impl Work {
             }
         }
     }
-
-    fn record_failure(&self, reason: &'static str) {
-        let _ = reason;
-        #[cfg(test)]
-        if self
-            .controller
-            .hooks
-            .promotion
-            .active
-            .load(Ordering::Acquire)
-        {
-            self.controller
-                .hooks
-                .promotion
-                .failure
-                .lock()
-                .unwrap()
-                .get_or_insert(reason);
-            self.controller.hooks.promotion.finished.notify_one();
-        }
-    }
 }
 
 #[cfg(test)]
@@ -419,6 +397,16 @@ pub(super) struct Hooks {
     pub(super) reconciliation_wakes: std::sync::atomic::AtomicUsize,
     pub(super) unknown: std::sync::atomic::AtomicUsize,
     pub(super) finished: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl Hooks {
+    fn record_failure(&self, reason: &'static str) {
+        if self.active.load(Ordering::Acquire) {
+            self.failure.lock().unwrap().get_or_insert(reason);
+            self.finished.notify_one();
+        }
+    }
 }
 
 #[cfg(test)]
