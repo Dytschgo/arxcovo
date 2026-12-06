@@ -1,3 +1,6 @@
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[allow(dead_code, reason = "native Linux TEST preparation is not wired yet")]
+pub(in crate::vm) mod linux_prepare;
 mod media;
 mod ubuntu;
 pub mod ubuntu_compose;
