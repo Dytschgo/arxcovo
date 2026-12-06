@@ -72,7 +72,7 @@ mod linux {
     use std::{
         fs::{self, File},
         io::Write,
-        os::fd::{AsFd, AsRawFd},
+        os::fd::AsFd,
     };
     const RESERVATION: &str = "identity.json";
     const TEMP: &str = ".identity-publish";
@@ -345,19 +345,9 @@ mod linux {
                 )
                 .map_err(|_| Error::Context)?;
             let dir = layout(owner.publication_directory())?;
-            // SAFETY: fixed NUL-terminated names in the same retained directory.
             before(owner, "atomic-replace")?;
-            if unsafe {
-                libc::renameat(
-                    dir.as_raw_fd(),
-                    c".identity-publish".as_ptr(),
-                    dir.as_raw_fd(),
-                    c"identity.json".as_ptr(),
-                )
-            } != 0
-            {
-                return Err(Error::Unconfirmed);
-            }
+            rustix::fs::renameat(&dir, c".identity-publish", &dir, c"identity.json")
+                .map_err(|_| Error::Unconfirmed)?;
             owner.publication.files[temp].rename_to(owner.plan.credentials.join(RESERVATION));
             // Retire only the original reservation after successful atomic replacement.
             owner.publication.files.remove(0);
