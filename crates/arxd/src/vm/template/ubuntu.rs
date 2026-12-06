@@ -344,7 +344,7 @@ chmod 0600 "$file"
     /// seven external asset pins, and the embedded TEST recipe content
     /// (service unit, shared finalizer, `NoCloud` profile pin, TEST route late
     /// command, detached health script, and canonical `NoCloud` documents).
-    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
     pub(in crate::vm) fn test_recipe_digest(&self) -> Result<[u8; 32], RecipeError> {
         let schema = required(self.nocloud_schema)?;
         verify_nocloud_profile(schema)?;
@@ -365,7 +365,7 @@ chmod 0600 "$file"
         )
     }
 
-    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
     fn test_recipe_digest_with(
         &self,
         service_bytes: &[u8],
@@ -434,8 +434,12 @@ chmod 0600 "$file"
     }
 }
 
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+#[cfg(any(test, target_os = "linux", all(windows, target_arch = "x86_64")))]
 const TEST_RECIPE_DIGEST_BUILD_ID: Id = [0; 16];
+
+// Keep the recipe entry point type-checked in Linux builds before the caller is wired.
+#[cfg(all(target_os = "linux", not(test)))]
+const _: fn(&UbuntuRecipe) -> Result<[u8; 32], RecipeError> = UbuntuRecipe::test_recipe_digest;
 
 pub(super) fn nocloud_meta(build_id: Id) -> String {
     format!(
@@ -1660,9 +1664,62 @@ pub(super) fn test_recipe_fixture() -> (UbuntuRecipe, &'static [u8]) {
 }
 
 #[test]
+fn ubuntu_test_recipe_digest_binds_firmware_and_receipt_pins() {
+    type PinField = fn(&mut UbuntuRecipe) -> &mut Option<AssetPin>;
+
+    let mut recipe = UbuntuRecipe {
+        firmware_code: Some(test_fixture_pin(b"firmware code")),
+        firmware_vars: Some(test_fixture_pin(b"firmware vars")),
+        qemu_receipt: Some(test_fixture_pin(b"distribution receipt")),
+        ..test_recipe_fixture().0
+    };
+    let original = recipe.test_recipe_digest().unwrap();
+    let assets: [(&str, PinField); 3] = [
+        ("firmware code", |recipe| &mut recipe.firmware_code),
+        ("firmware vars", |recipe| &mut recipe.firmware_vars),
+        ("distribution receipt", |recipe| &mut recipe.qemu_receipt),
+    ];
+
+    for (name, field) in assets {
+        let pin = field(&mut recipe).take().unwrap();
+        assert!(
+            matches!(recipe.test_recipe_digest(), Err(RecipeError::Unqualified)),
+            "missing {name}"
+        );
+
+        *field(&mut recipe) = Some(AssetPin {
+            length: pin.length + 1,
+            ..pin
+        });
+        assert_ne!(
+            recipe.test_recipe_digest().unwrap(),
+            original,
+            "{name} length"
+        );
+
+        let mut changed_hash = pin;
+        changed_hash.sha256[0] ^= 1;
+        *field(&mut recipe) = Some(changed_hash);
+        assert_ne!(
+            recipe.test_recipe_digest().unwrap(),
+            original,
+            "{name} hash"
+        );
+        *field(&mut recipe) = Some(pin);
+    }
+
+    std::mem::swap(&mut recipe.firmware_vars, &mut recipe.qemu_receipt);
+    assert_ne!(recipe.test_recipe_digest().unwrap(), original);
+}
+
+#[test]
 fn ubuntu_test_recipe_identity_binds_embedded_route_and_preserves_shared_goldens() {
     let (recipe, guest) = test_recipe_fixture();
     let original = recipe.test_recipe_digest().unwrap();
+    assert_eq!(
+        hex::encode(original),
+        "161293c38af5cacb249d0b020c9f7468cf97a55603a2984649a7dcedddbfe7e2"
+    );
     let canonical = recipe
         .render_test_seed(TEST_RECIPE_DIGEST_BUILD_ID, guest)
         .unwrap();
