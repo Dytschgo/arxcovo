@@ -157,6 +157,24 @@ fn checked_file_preserves_directory_checks_and_missing_file_error() {
 }
 
 #[test]
+fn denied_requires_exact_os_error_and_releases_successful_open() {
+    denied(Err::<(), _>(io::Error::from_raw_os_error(
+        ERROR_ACCESS_DENIED.cast_signed(),
+    )))
+    .unwrap();
+    let unexpected = denied(Err::<(), _>(io::ErrorKind::PermissionDenied.into())).unwrap_err();
+    assert_eq!(unexpected.kind(), io::ErrorKind::PermissionDenied);
+
+    let root = TestRoot::new("unexpected-open");
+    let path = root.0.join("held.txt");
+    std::fs::write(&path, b"held").unwrap();
+    let handle = checked_file(&path, false).unwrap();
+    let unexpected = denied(Ok(handle)).unwrap_err();
+    assert_eq!(unexpected.kind(), io::ErrorKind::PermissionDenied);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn native_overlapped_file_io_preserves_byte_counts() {
     let root = TestRoot::new("native-transfer");
     let path = root.0.join("roundtrip.txt");

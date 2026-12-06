@@ -17,7 +17,7 @@ use arx_guest::{MAX_SCRIPT, ScriptExecution, ScriptExecutor, ScriptOutcome};
 use windows_sys::Win32::{
     Foundation::{
         ERROR_ACCESS_DENIED, ERROR_NO_TOKEN, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, GENERIC_ALL,
-        GENERIC_WRITE, GetLastError, HANDLE, LUID, LocalFree,
+        GENERIC_WRITE, HANDLE, LUID, LocalFree,
     },
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, AccessCheck,
@@ -424,12 +424,13 @@ fn verify_default_dacl(token: &OwnedHandle) -> io::Result<()> {
 fn no_thread_token(thread: HANDLE) -> io::Result<()> {
     let mut raw = null_mut();
     // SAFETY: initialized output for a live thread, including a pseudo handle.
-    let result = unsafe { OpenThreadToken(thread, TOKEN_QUERY, 1, &raw mut raw) };
-    if result != 0 {
-        drop(handle(raw)?);
-        return Err(refused());
+    match succeeded(unsafe { OpenThreadToken(thread, TOKEN_QUERY, 1, &raw mut raw) }) {
+        Ok(()) => {
+            drop(handle(raw)?);
+            Err(refused())
+        }
+        Err(error) => must(error.raw_os_error() == Some(ERROR_NO_TOKEN.cast_signed())),
     }
-    must(unsafe { GetLastError() } == ERROR_NO_TOKEN)
 }
 
 fn elevation_type_ok(kind: u32) -> bool {
@@ -751,8 +752,8 @@ fn as_restricted<T>(token: &OwnedHandle, check: impl FnOnce() -> T) -> io::Resul
     Ok(check())
 }
 
-fn denied(raw: io::Result<OwnedHandle>) -> io::Result<()> {
-    match raw {
+fn denied<T>(result: io::Result<T>) -> io::Result<()> {
+    match result {
         Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED.cast_signed()) => Ok(()),
         _ => Err(refused()),
     }
@@ -1013,12 +1014,9 @@ fn check_scm(token: &OwnedHandle, installed: &Path) -> io::Result<()> {
     must(sid_type.dwServiceSidType == SERVICE_SID_TYPE_UNRESTRICTED)?;
 
     as_restricted(token, || {
-        if let Ok(_manager) =
-            scm(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CREATE_SERVICE) })
-        {
-            return Err(refused());
-        }
-        must(unsafe { GetLastError() } == ERROR_ACCESS_DENIED)?;
+        denied(scm(unsafe {
+            OpenSCManagerW(null(), null(), SC_MANAGER_CREATE_SERVICE)
+        }))?;
         let restricted = scm(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) })?;
         for access in [
             SERVICE_CHANGE_CONFIG,
@@ -1030,12 +1028,9 @@ fn check_scm(token: &OwnedHandle, installed: &Path) -> io::Result<()> {
             WRITE_DAC,
             WRITE_OWNER,
         ] {
-            if let Ok(_service) =
-                scm(unsafe { OpenServiceW(restricted.0, SERVICE_NAME.as_ptr(), access) })
-            {
-                return Err(refused());
-            }
-            must(unsafe { GetLastError() } == ERROR_ACCESS_DENIED)?;
+            denied(scm(unsafe {
+                OpenServiceW(restricted.0, SERVICE_NAME.as_ptr(), access)
+            }))?;
         }
         Ok(())
     })?
