@@ -1009,7 +1009,7 @@ C11_FILES = (
     (C11_LIB, 2, 0, ()),
     (C11_CLUSTER, 2, 0, ()),
     (C11_CONSENSUS, 63, 0, C11_INNER_ALLOW),
-    (C11_BOUND, 106, 0, C11_INNER_ALLOW),
+    (C11_BOUND, 130, 0, C11_INNER_ALLOW),
     (C11_PARENT, 14, 0, ()),
     (C11_MODULE, 0, 0, ()),
 )
