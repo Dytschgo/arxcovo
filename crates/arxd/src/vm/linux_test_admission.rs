@@ -1,15 +1,16 @@
-//! Live TEST admission over held, supervisor-owned evidence. Platform selection
-//! stays with the installed issuer.
-#![allow(
-    dead_code,
-    reason = "the installed TEST supervisor will wire this seam"
-)]
+//! Live TEST admission over held, supervisor-owned evidence.
+//!
+//! Slice F supplies a `LinuxFence` from the authenticated installed issuer. It
+//! opens the protected ledger for replay before collecting live admission
+//! evidence for a new attempt. Pass the move-only authority from `LinuxTest::reserve`
+//! to `ContainmentBackend::start` and use that session for resume, readiness,
+//! stop and settlement. The runtime owns registration and platform selection.
+#![allow(dead_code, reason = "Slice F owns the installed runtime callers")]
 
 use super::{
     Action, ClockReading, Id, VmPolicy,
     model::MAX_UTC_MS,
     paths::{ArtifactPin, FileIdentity},
-    qemu_args::{GUEST_PORT, GUEST_PORT_ID, MACHINE, NETWORK},
     qualification_record::{GIB, Hash},
     runtime::{FRESHNESS, NativeRefusal, fresh_observation},
 };
@@ -17,6 +18,9 @@ use std::{
     io::Read,
     time::{Duration, Instant},
 };
+
+pub(in crate::vm) mod network;
+use network::{Descriptor, NetworkReceipt, NetworkSubject, Plan};
 
 const CONTROL_LIMIT: usize = 4096;
 const MAX_DEPTH: usize = 64;
@@ -28,7 +32,7 @@ const FRESHNESS_MS: i64 = 5_000;
 const CONTROLLERS: [&str; 4] = ["cpu", "cpuset", "memory", "pids"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Refusal {
+pub(in crate::vm) enum Refusal {
     Hierarchy,
     Control,
     Cpu,
@@ -51,7 +55,7 @@ pub(crate) enum Refusal {
     Spent,
 }
 
-type Result<T> = std::result::Result<T, Refusal>;
+pub(in crate::vm) type Result<T> = std::result::Result<T, Refusal>;
 
 fn line(buf: &[u8]) -> Result<&str> {
     if buf.len() > CONTROL_LIMIT {
@@ -96,10 +100,10 @@ fn controllers(text: &str) -> Result<bool> {
 
 /// Sorted, normalized intervals. CPU IDs from kernel inputs are never expanded.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Cpus(Vec<(u32, u32)>);
+pub(in crate::vm) struct Cpus(Vec<(u32, u32)>);
 
 impl Cpus {
-    pub(crate) fn parse(input: &[u8]) -> Result<Self> {
+    pub(in crate::vm) fn parse(input: &[u8]) -> Result<Self> {
         let mut cpus = Self(Vec::new());
         for word in line(input)?.split(',') {
             let (start, end) = word.split_once('-').unwrap_or((word, word));
@@ -178,9 +182,9 @@ impl Cpus {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Rate {
-    pub(crate) quota: u64,
-    pub(crate) period: u64,
+pub(in crate::vm) struct Rate {
+    pub(in crate::vm) quota: u64,
+    pub(in crate::vm) period: u64,
 }
 
 impl Rate {
@@ -230,7 +234,7 @@ fn product(a: u64, b: u64) -> Result<u128> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum Control {
+pub(in crate::vm) enum Control {
     Controllers,
     Subtree,
     Kind,
@@ -247,7 +251,7 @@ pub(crate) enum Control {
 }
 
 impl Control {
-    pub(crate) fn filename(self) -> &'static str {
+    pub(in crate::vm) fn filename(self) -> &'static str {
         match self {
             Self::Controllers => "cgroup.controllers",
             Self::Subtree => "cgroup.subtree_control",
@@ -269,7 +273,7 @@ impl Control {
 /// The supervisor holds the entire no-follow cgroup2 path and opens controls
 /// relative to the held directories. It reads no more than requested and
 /// writes only relative to the original unique attempt leaf.
-pub(crate) trait HeldControls {
+pub(in crate::vm) trait HeldControls {
     fn read(&self, directory: FileIdentity, control: Control) -> Result<impl Read>;
     fn write_leaf(&mut self, leaf: FileIdentity, control: Control, value: &str) -> Result<()>;
 }
@@ -289,13 +293,13 @@ fn read_control(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Sharing {
+pub(in crate::vm) enum Sharing {
     Owner,
     VmOnly,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ScopeRole {
+pub(in crate::vm) enum ScopeRole {
     HostRoot,
     Slice,
     InstalledUnit,
@@ -304,24 +308,24 @@ pub(crate) enum ScopeRole {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Scope {
-    pub(crate) directory: FileIdentity,
-    pub(crate) parent: Option<FileIdentity>,
-    pub(crate) role: ScopeRole,
-    pub(crate) sharing: Sharing,
+pub(in crate::vm) struct Scope {
+    pub(in crate::vm) directory: FileIdentity,
+    pub(in crate::vm) parent: Option<FileIdentity>,
+    pub(in crate::vm) role: ScopeRole,
+    pub(in crate::vm) sharing: Sharing,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Hierarchy {
-    pub(crate) boot: Id,
-    pub(crate) namespace: Id,
-    pub(crate) mount: Id,
+pub(in crate::vm) struct Hierarchy {
+    pub(in crate::vm) boot: Id,
+    pub(in crate::vm) namespace: Id,
+    pub(in crate::vm) mount: Id,
     scopes: Vec<Scope>,
 }
 
 impl Hierarchy {
     /// Input comes from the no-follow walk in the verified host namespace.
-    pub(crate) fn from_held_path(
+    pub(in crate::vm) fn from_held_path(
         boot: Id,
         namespace: Id,
         mount: Id,
@@ -337,7 +341,7 @@ impl Hierarchy {
         Ok(path)
     }
 
-    pub(crate) fn scopes(&self) -> &[Scope] {
+    pub(in crate::vm) fn scopes(&self) -> &[Scope] {
         &self.scopes
     }
 
@@ -392,31 +396,31 @@ impl Hierarchy {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct Counts {
-    pub(crate) bytes: u64,
-    pub(crate) tasks: u64,
+pub(in crate::vm) struct Counts {
+    pub(in crate::vm) bytes: u64,
+    pub(in crate::vm) tasks: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ScopeAccounting {
-    pub(crate) directory: FileIdentity,
+pub(in crate::vm) struct ScopeAccounting {
+    pub(in crate::vm) directory: FileIdentity,
     /// Other committed growth in this scope, without this attempt.
-    pub(crate) outstanding: Counts,
-    pub(crate) bandwidth: Rate,
+    pub(in crate::vm) outstanding: Counts,
+    pub(in crate::vm) bandwidth: Rate,
     /// Attributed once to this attempt and proved included in the exact sampled counters.
-    pub(crate) materialized: Option<(Counts, Counts)>,
+    pub(in crate::vm) materialized: Option<(Counts, Counts)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Peak {
-    pub(crate) vcpus: u32,
-    pub(crate) cpus: Cpus,
-    pub(crate) guest_bytes: u64,
-    pub(crate) leaf_overhead: Option<u64>,
-    pub(crate) external_overhead: Option<u64>,
-    pub(crate) tasks: u64,
-    pub(crate) disk_bytes: u64,
-    pub(crate) inodes: u64,
+pub(in crate::vm) struct Peak {
+    pub(in crate::vm) vcpus: u32,
+    pub(in crate::vm) cpus: Cpus,
+    pub(in crate::vm) guest_bytes: u64,
+    pub(in crate::vm) leaf_overhead: Option<u64>,
+    pub(in crate::vm) external_overhead: Option<u64>,
+    pub(in crate::vm) tasks: u64,
+    pub(in crate::vm) disk_bytes: u64,
+    pub(in crate::vm) inodes: u64,
 }
 
 impl Peak {
@@ -454,19 +458,19 @@ impl Peak {
 }
 
 #[derive(Clone)]
-pub(crate) struct HostSample {
-    pub(crate) possible_cpus: Cpus,
-    pub(crate) online: Cpus,
+pub(in crate::vm) struct HostSample {
+    pub(in crate::vm) possible_cpus: Cpus,
+    pub(in crate::vm) online: Cpus,
     /// Actual owner affinity, including all owner-side effective masks.
-    pub(crate) owner_eligible: Cpus,
-    pub(crate) child_affinity: Option<Cpus>,
-    pub(crate) mem_available_kib: u64,
-    pub(crate) page_size: u64,
-    pub(crate) outstanding_host_bytes: u64,
+    pub(in crate::vm) owner_eligible: Cpus,
+    pub(in crate::vm) child_affinity: Option<Cpus>,
+    pub(in crate::vm) mem_available_kib: u64,
+    pub(in crate::vm) page_size: u64,
+    pub(in crate::vm) outstanding_host_bytes: u64,
     /// This attempt's non-reclaimable bytes already excluded from this
-    /// MemAvailable estimate. Zero if attribution is unavailable.
-    pub(crate) materialized_host_bytes: u64,
-    pub(crate) accounting: Vec<ScopeAccounting>,
+    /// `MemAvailable` estimate. Zero if attribution is unavailable.
+    pub(in crate::vm) materialized_host_bytes: u64,
+    pub(in crate::vm) accounting: Vec<ScopeAccounting>,
 }
 
 #[derive(Clone, Copy)]
@@ -718,18 +722,18 @@ impl<'a> ResourceCheck<'a> {
 
 /// The shared TEST lifecycle carries only operation and boot identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct BootSubject {
-    pub(crate) store: Id,
-    pub(crate) operation: Id,
-    pub(crate) action: Action,
-    pub(crate) phase: Id,
-    pub(crate) vm: Id,
-    pub(crate) generation: Id,
-    pub(crate) boot_nonce: Id,
+pub(in crate::vm) struct BootSubject {
+    pub(in crate::vm) store: Id,
+    pub(in crate::vm) operation: Id,
+    pub(in crate::vm) action: Action,
+    pub(in crate::vm) phase: Id,
+    pub(in crate::vm) vm: Id,
+    pub(in crate::vm) generation: Id,
+    pub(in crate::vm) boot_nonce: Id,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Disposition {
+pub(in crate::vm) enum Disposition {
     Pending,
     Released,
     Dirty,
@@ -737,7 +741,7 @@ pub(crate) enum Disposition {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AdmissionError {
+pub(in crate::vm) enum AdmissionError {
     Refused(Refusal),
     Replay(Disposition),
 }
@@ -748,7 +752,7 @@ impl From<Refusal> for AdmissionError {
     }
 }
 
-pub(crate) trait ContainmentBackend {
+pub(in crate::vm) trait ContainmentBackend {
     type Authority;
     type Session;
 
@@ -761,11 +765,11 @@ pub(crate) trait ContainmentBackend {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Owner {
-    pub(crate) uid: u32,
-    pub(crate) primary_gid: u32,
-    pub(crate) peer: Id,
-    pub(crate) session: Id,
+pub(in crate::vm) struct Owner {
+    pub(in crate::vm) uid: u32,
+    pub(in crate::vm) primary_gid: u32,
+    pub(in crate::vm) peer: Id,
+    pub(in crate::vm) session: Id,
 }
 
 impl Owner {
@@ -780,49 +784,50 @@ impl Owner {
 
     #[cfg(not(any(test, all(target_os = "linux", target_arch = "x86_64"))))]
     fn eligible(self) -> bool {
+        let _ = self;
         false
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct RecipePin {
-    pub(crate) digest: Hash,
-    pub(crate) max_ram: u64,
+pub(in crate::vm) struct RecipePin {
+    pub(in crate::vm) digest: Hash,
+    pub(in crate::vm) max_ram: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ImmutableAsset {
-    pub(crate) held: FileIdentity,
-    pub(crate) anchor: FileIdentity,
-    pub(crate) pin: ArtifactPin,
-    pub(crate) verity: Hash,
+pub(in crate::vm) struct ImmutableAsset {
+    pub(in crate::vm) held: FileIdentity,
+    pub(in crate::vm) anchor: FileIdentity,
+    pub(in crate::vm) pin: ArtifactPin,
+    pub(in crate::vm) verity: Hash,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum VerityRole {
+pub(in crate::vm) enum VerityRole {
     Executable,
     UefiCode,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct HeldImmutable {
-    pub(crate) identity: FileIdentity,
-    pub(crate) anchor: FileIdentity,
-    pub(crate) readonly_regular: bool,
-    pub(crate) measured_verity: Hash,
+pub(in crate::vm) struct HeldImmutable {
+    pub(in crate::vm) identity: FileIdentity,
+    pub(in crate::vm) anchor: FileIdentity,
+    pub(in crate::vm) readonly_regular: bool,
+    pub(in crate::vm) measured_verity: Hash,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Assets {
-    pub(crate) qemu: ImmutableAsset,
-    pub(crate) code: ImmutableAsset,
-    pub(crate) vars: FileIdentity,
-    pub(crate) disk: FileIdentity,
-    pub(crate) seed: ImmutableAsset,
-    pub(crate) golden: Option<ImmutableAsset>,
+pub(in crate::vm) struct Assets {
+    pub(in crate::vm) qemu: ImmutableAsset,
+    pub(in crate::vm) code: ImmutableAsset,
+    pub(in crate::vm) vars: FileIdentity,
+    pub(in crate::vm) disk: FileIdentity,
+    pub(in crate::vm) seed: ImmutableAsset,
+    pub(in crate::vm) golden: Option<ImmutableAsset>,
     /// Protected, ordered identity and digest manifest for loader, libraries,
     /// modules and firmware. The adapter keeps the individual objects held.
-    pub(crate) runtime_closure: Hash,
+    pub(in crate::vm) runtime_closure: Hash,
 }
 
 impl Assets {
@@ -875,25 +880,25 @@ impl Assets {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Claim {
-    pub(crate) id: Id,
-    pub(crate) writer_epoch: Id,
-    pub(crate) workspace_mount: Id,
-    pub(crate) outer_mount: Id,
+pub(in crate::vm) struct Claim {
+    pub(in crate::vm) id: Id,
+    pub(in crate::vm) writer_epoch: Id,
+    pub(in crate::vm) workspace_mount: Id,
+    pub(in crate::vm) outer_mount: Id,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct StorageGrowth {
-    pub(crate) bytes: u64,
-    pub(crate) inodes: u64,
+pub(in crate::vm) struct StorageGrowth {
+    pub(in crate::vm) bytes: u64,
+    pub(in crate::vm) inodes: u64,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct StorageSample {
-    pub(crate) workspace: StorageGrowth,
-    pub(crate) outer: StorageGrowth,
+pub(in crate::vm) struct StorageSample {
+    pub(in crate::vm) workspace: StorageGrowth,
+    pub(in crate::vm) outer: StorageGrowth,
     /// Growth remaining against the charged claim, after proven materialization.
-    pub(crate) pending: StorageGrowth,
+    pub(in crate::vm) pending: StorageGrowth,
 }
 
 impl StorageSample {
@@ -913,12 +918,12 @@ impl StorageSample {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Idle {
-    pub(crate) owner: Owner,
-    pub(crate) boot: Id,
-    pub(crate) source: Id,
-    pub(crate) continuous_from: Instant,
-    pub(crate) source_capture: Stamp,
+pub(in crate::vm) struct Idle {
+    pub(in crate::vm) owner: Owner,
+    pub(in crate::vm) boot: Id,
+    pub(in crate::vm) source: Id,
+    pub(in crate::vm) continuous_from: Instant,
+    pub(in crate::vm) source_capture: Stamp,
 }
 
 impl Idle {
@@ -956,9 +961,28 @@ impl Idle {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Stamp {
-    pub(crate) monotonic: Instant,
-    pub(crate) utc_ms: Option<i64>,
+pub(in crate::vm) struct Stamp {
+    pub(in crate::vm) monotonic: Instant,
+    pub(in crate::vm) utc_ms: Option<i64>,
+}
+
+impl Stamp {
+    fn advance(self, previous: Option<Self>) -> Result<Self> {
+        let Some(previous) = previous else {
+            return Ok(self);
+        };
+        if self.monotonic < previous.monotonic
+            || matches!((self.utc_ms, previous.utc_ms), (Some(next), Some(last)) if next < last)
+        {
+            return Err(Refusal::Freshness);
+        }
+        // An optional UTC sample may be absent. Preserve the last source UTC
+        // so a missing field cannot reset the comparison at the next gate.
+        Ok(Self {
+            utc_ms: self.utc_ms.or(previous.utc_ms),
+            ..self
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1008,9 +1032,9 @@ impl Captures {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TimePair {
-    pub(crate) monotonic: Instant,
-    pub(crate) utc_ms: i64,
+pub(in crate::vm) struct TimePair {
+    pub(in crate::vm) monotonic: Instant,
+    pub(in crate::vm) utc_ms: i64,
 }
 
 impl TimePair {
@@ -1027,12 +1051,12 @@ fn valid_utc(utc: i64) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Validity {
-    pub(crate) issued: TimePair,
-    pub(crate) operation: TimePair,
-    pub(crate) claim: TimePair,
-    pub(crate) phase: TimePair,
-    pub(crate) lease: TimePair,
+pub(in crate::vm) struct Validity {
+    pub(in crate::vm) issued: TimePair,
+    pub(in crate::vm) operation: TimePair,
+    pub(in crate::vm) claim: TimePair,
+    pub(in crate::vm) phase: TimePair,
+    pub(in crate::vm) lease: TimePair,
 }
 
 impl Validity {
@@ -1078,247 +1102,24 @@ fn before(now: ClockReading, deadline: TimePair) -> Result<()> {
     Ok(())
 }
 
-/// Protected runtime and network stack enrollment, including the selected
-/// restricted-user network class. Diskless qualification has its own type.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct NetworkSubject {
-    pub(crate) host_boot: Id,
-    pub(crate) stack: Hash,
-    pub(crate) recipe: Hash,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Listener {
-    pub(crate) positive_control: bool,
-    pub(crate) tcp_accepts: u32,
-    pub(crate) udp_receipts: u32,
-    pub(crate) settled: bool,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct NetworkReceipt {
-    pub(crate) subject: NetworkSubject,
-    pub(crate) issued: TimePair,
-    pub(crate) expires: TimePair,
-    pub(crate) challenge: Id,
-    pub(crate) completed_challenge: Id,
-    /// Host management, loopback alias, LAN, resolver, in that order.
-    pub(crate) witnesses: [Listener; 4],
-    pub(crate) guest: GuestNetwork,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum GuestNetwork {
-    /// NIC operational, expected DHCP lease and on-link route, matching
-    /// nonce-bound attempts completed, and IPv6 proved unavailable.
-    RestrictedDhcp,
-    Incomplete,
-}
-
-impl NetworkReceipt {
-    fn check(self, binding: &Binding, now: ClockReading) -> Result<()> {
-        if self.subject != binding.network
-            || !valid_utc(self.issued.utc_ms)
-            || !valid_utc(self.expires.utc_ms)
-            || self.issued.monotonic > now.monotonic
-            || self.issued.utc_ms > now.utc_ms
-            || before(now, self.expires).is_err()
-            || self.challenge != self.completed_challenge
-            || self.guest != GuestNetwork::RestrictedDhcp
-            || self.witnesses.iter().any(|w| {
-                !w.positive_control || w.tcp_accepts != 0 || w.udp_receipts != 0 || !w.settled
-            })
-        {
-            return Err(Refusal::Network);
-        }
-        Ok(())
-    }
-}
-
-/// Dynamic values of the closed Linux boot plan. Media filenames are supplied
-/// by the held-object adapter and must resolve to the original role handles.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Plan {
-    pub(crate) code: String,
-    pub(crate) vars: String,
-    pub(crate) disk: String,
-    pub(crate) seed: String,
-    pub(crate) golden: Option<String>,
-    pub(crate) qmp: String,
-    pub(crate) guest: String,
-    pub(crate) descriptors: Vec<Descriptor>,
+pub(in crate::vm) struct Binding {
+    pub(in crate::vm) owner: Owner,
+    pub(in crate::vm) subject: BootSubject,
+    pub(in crate::vm) recipe: RecipePin,
+    pub(in crate::vm) assets: Assets,
+    pub(in crate::vm) claim: Claim,
+    pub(in crate::vm) peak: Peak,
+    pub(in crate::vm) hierarchy: Hierarchy,
+    pub(in crate::vm) issuer_epoch: Id,
+    pub(in crate::vm) activity_source: Id,
+    pub(in crate::vm) validity: Validity,
+    pub(in crate::vm) network: NetworkSubject,
+    pub(in crate::vm) plan: Plan,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Descriptor {
-    pub(crate) number: u32,
-    pub(crate) object: FileIdentity,
-}
-
-impl Plan {
-    fn check_slots(&self, peak: &Peak, assets: &Assets) -> Result<()> {
-        const MIB: u64 = 1 << 20;
-        let paths = [
-            Some(&self.code),
-            Some(&self.vars),
-            Some(&self.disk),
-            Some(&self.seed),
-            self.golden.as_ref(),
-            Some(&self.qmp),
-            Some(&self.guest),
-        ];
-        for (index, path) in paths.iter().copied().enumerate() {
-            if let Some(path) = path
-                && (!absolute_slot(path) || paths[..index].contains(&Some(path)))
-            {
-                return Err(Refusal::Network);
-            }
-        }
-        if self.qmp.len().max(self.guest.len()) > 107
-            || self.descriptors.len() > 32
-            || self.golden.is_some() != assets.golden.is_some()
-            || !peak.guest_bytes.is_multiple_of(MIB)
-        {
-            return Err(Refusal::Binding);
-        }
-        let media = [
-            Some(assets.code.held),
-            Some(assets.vars),
-            Some(assets.disk),
-            Some(assets.seed.held),
-            assets.golden.map(|golden| golden.held),
-        ];
-        for (index, desc) in self.descriptors.iter().enumerate() {
-            if desc.number < 3
-                || !media.contains(&Some(desc.object))
-                || self.descriptors[..index]
-                    .iter()
-                    .any(|entry| entry.number == desc.number || entry.object == desc.object)
-            {
-                return Err(Refusal::Assets);
-            }
-        }
-        Ok(())
-    }
-
-    fn arguments(&self, peak: &Peak, assets: &Assets) -> Result<Vec<String>> {
-        self.check_slots(peak, assets)?;
-        const MIB: u64 = 1 << 20;
-        let mut args = [
-            "-no-user-config",
-            "-nodefaults",
-            "-display",
-            "none",
-            "-serial",
-            "none",
-            "-parallel",
-            "none",
-            "-monitor",
-            "none",
-            "-accel",
-            "kvm",
-            "-S",
-            "-netdev",
-            NETWORK,
-            "-device",
-            "virtio-net-pci,netdev=arxnet0",
-            "-device",
-            "virtio-serial-pci,id=arxserial",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        args.extend([
-            "-machine".into(), format!("{MACHINE},pflash0=code,pflash1=vars"),
-            "-smp".into(), peak.vcpus.to_string(), "-m".into(), format!("{}M", peak.guest_bytes / MIB),
-            "-qmp".into(), format!("unix:{},server=on,wait=off", self.qmp),
-            "-chardev".into(), format!("socket,id=arxguest,path={},server=on,wait=off", self.guest),
-            "-device".into(), format!("virtserialport,bus=arxserial.0,chardev=arxguest,id={GUEST_PORT_ID},name={GUEST_PORT}"),
-        ]);
-        block(&mut args, "raw", "code", &self.code, true, None);
-        block(&mut args, "raw", "vars", &self.vars, false, None);
-        if let Some(golden) = &self.golden {
-            block(
-                &mut args,
-                "qcow2",
-                "golden",
-                golden,
-                true,
-                Some(serde_json::Value::Null),
-            );
-        }
-        let backing = self
-            .golden
-            .as_ref()
-            .map_or(serde_json::Value::Null, |_| serde_json::json!("golden"));
-        block(
-            &mut args,
-            "qcow2",
-            "guestdisk",
-            &self.disk,
-            false,
-            Some(backing),
-        );
-        block(&mut args, "raw", "seed", &self.seed, true, None);
-        args.extend(
-            [
-                "-device",
-                "virtio-blk-pci,drive=guestdisk,bootindex=1",
-                "-device",
-                "ide-cd,drive=seed,bus=ide.0",
-            ]
-            .map(str::to_owned),
-        );
-        Ok(args)
-    }
-}
-
-fn absolute_slot(path: &str) -> bool {
-    path.strip_prefix('/').is_some_and(|components| {
-        path.len() <= 4095
-            && !path.contains([',', ':', '\\'])
-            && !path.chars().any(char::is_control)
-            && components
-                .split('/')
-                .all(|part| !matches!(part, "" | "." | ".."))
-    })
-}
-
-fn block(
-    args: &mut Vec<String>,
-    driver: &str,
-    node: &str,
-    path: &str,
-    read_only: bool,
-    backing: Option<serde_json::Value>,
-) {
-    let mut spec = serde_json::json!({
-        "driver": driver, "node-name": node, "read-only": read_only,
-        "file": { "driver": "file", "filename": path, "read-only": read_only },
-    });
-    if let Some(backing) = backing {
-        spec["backing"] = backing;
-    }
-    args.extend(["-blockdev".into(), spec.to_string()]);
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Binding {
-    pub(crate) owner: Owner,
-    pub(crate) subject: BootSubject,
-    pub(crate) recipe: RecipePin,
-    pub(crate) assets: Assets,
-    pub(crate) claim: Claim,
-    pub(crate) peak: Peak,
-    pub(crate) hierarchy: Hierarchy,
-    pub(crate) issuer_epoch: Id,
-    pub(crate) activity_source: Id,
-    pub(crate) validity: Validity,
-    pub(crate) network: NetworkSubject,
-    pub(crate) plan: Plan,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Check {
+pub(in crate::vm) enum Check {
     Reserve,
     Exec,
     Resume,
@@ -1326,19 +1127,25 @@ pub(crate) enum Check {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Child {
+pub(in crate::vm) struct Child {
     /// Held process identity including birth, never a PID alone.
-    pub(crate) identity: Id,
-    pub(crate) leaf: FileIdentity,
-    pub(crate) uids: [u32; 4],
-    pub(crate) gids: [u32; 4],
-    pub(crate) kvm_probe_process: Id,
-    pub(crate) kvm_api: u32,
-    pub(crate) rights: Rights,
+    pub(in crate::vm) identity: Id,
+    pub(in crate::vm) leaf: FileIdentity,
+    pub(in crate::vm) uids: [u32; 4],
+    pub(in crate::vm) gids: [u32; 4],
+    pub(in crate::vm) kvm_probe_process: Id,
+    pub(in crate::vm) kvm_api: u32,
+    pub(in crate::vm) rights: Rights,
+}
+
+/// Owns the actual process and its one-use dispatch channel. The identity is
+/// for comparison and journaling. Process effects use the retained handle.
+pub(in crate::vm) trait ChildCustody {
+    fn identity(&self) -> Id;
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum Rights {
+pub(in crate::vm) enum Rights {
     /// Standard rights, empty capabilities and supplemental groups, NNP and
     /// fair-class scheduling. Changing credentials, affinity, the scheduler,
     /// cgroup membership or control files is fenced.
@@ -1363,7 +1170,7 @@ impl Child {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum ChannelCustody {
+pub(in crate::vm) enum ChannelCustody {
     /// Attempt-private distinct endpoints, with exclusive peer and same-UID
     /// exclusion. The protocol cannot mutate devices or network listeners.
     Exclusive,
@@ -1371,46 +1178,46 @@ pub(crate) enum ChannelCustody {
 }
 
 #[derive(Clone)]
-pub(crate) struct Channels {
-    pub(crate) qmp_endpoint: Id,
-    pub(crate) guest_endpoint: Id,
-    pub(crate) peer: Option<Id>,
-    pub(crate) custody: ChannelCustody,
-    pub(crate) publication_disabled: bool,
+pub(in crate::vm) struct Channels {
+    pub(in crate::vm) qmp_endpoint: Id,
+    pub(in crate::vm) guest_endpoint: Id,
+    pub(in crate::vm) peer: Option<Id>,
+    pub(in crate::vm) custody: ChannelCustody,
+    pub(in crate::vm) publication_disabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct EndpointBinding {
-    pub(crate) monitor: Id,
-    pub(crate) guest: Id,
+pub(in crate::vm) struct EndpointBinding {
+    pub(in crate::vm) monitor: Id,
+    pub(in crate::vm) guest: Id,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct PausedProof {
-    pub(crate) process: Id,
-    pub(crate) peer: Id,
+pub(in crate::vm) struct PausedProof {
+    pub(in crate::vm) process: Id,
+    pub(in crate::vm) peer: Id,
     /// Bounded query-accelerators followed by query-status on this peer.
-    pub(crate) kvm_present_enabled: bool,
-    pub(crate) non_running_prelaunch: bool,
+    pub(in crate::vm) kvm_present_enabled: bool,
+    pub(in crate::vm) non_running_prelaunch: bool,
 }
 
 #[derive(Clone)]
-pub(crate) struct Snapshot {
+pub(in crate::vm) struct Snapshot {
     /// Re-derived from protected enrollment, the pending operation, the
     /// original held objects and charged writer state. A failure to prove
     /// true host root, uninterrupted custody, or writer exclusions refuses
     /// the snapshot rather than returning a partial view.
-    pub(crate) binding: Binding,
-    pub(crate) host: HostSample,
-    pub(crate) stamp: Stamp,
-    pub(crate) idle: Option<Idle>,
-    pub(crate) storage: StorageSample,
-    pub(crate) network: Option<NetworkReceipt>,
-    pub(crate) channels: Channels,
-    pub(crate) argv: Vec<String>,
-    pub(crate) descriptors: Vec<Descriptor>,
-    pub(crate) child: Option<Child>,
-    pub(crate) paused: Option<PausedProof>,
+    pub(in crate::vm) binding: Binding,
+    pub(in crate::vm) host: HostSample,
+    pub(in crate::vm) stamp: Stamp,
+    pub(in crate::vm) idle: Option<Idle>,
+    pub(in crate::vm) storage: StorageSample,
+    pub(in crate::vm) network: Option<NetworkReceipt>,
+    pub(in crate::vm) channels: Channels,
+    pub(in crate::vm) argv: Vec<String>,
+    pub(in crate::vm) descriptors: Vec<Descriptor>,
+    pub(in crate::vm) child: Option<Child>,
+    pub(in crate::vm) paused: Option<PausedProof>,
 }
 
 impl Snapshot {
@@ -1444,30 +1251,30 @@ impl Snapshot {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Gate {
+pub(in crate::vm) enum Gate {
     Exec,
     Resume,
 }
 
 /// Move-only final check. The receiver checks it after every potentially
 /// blocking handoff, at release under the dispatch/writer fence.
-pub(crate) struct ReleaseGate {
+pub(in crate::vm) struct ReleaseGate {
     previous: ClockReading,
     captures: Captures,
     deadline: TimePair,
     watchdog: TimePair,
 }
 
-pub(crate) struct Released(ClockReading);
+pub(in crate::vm) struct Released(ClockReading);
 
 impl ReleaseGate {
     /// The adapter uses this deadline for the independent runtime quiescence
     /// watchdog before authorizing continuation.
-    pub(crate) fn watchdog(&self) -> TimePair {
+    pub(in crate::vm) fn watchdog(&self) -> TimePair {
         self.watchdog
     }
 
-    pub(crate) fn authorize(self, now: ClockReading) -> Result<Released> {
+    pub(in crate::vm) fn authorize(self, now: ClockReading) -> Result<Released> {
         if now.utc_ms < self.previous.utc_ms || now.monotonic < self.previous.monotonic {
             return Err(Refusal::Deadline);
         }
@@ -1477,38 +1284,38 @@ impl ReleaseGate {
     }
 }
 
-pub(crate) enum Dispatch {
+pub(in crate::vm) enum Dispatch {
     Sent(Released),
     Refused(Refusal),
     Uncertain,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct GuestAck {
-    pub(crate) subject: BootSubject,
-    pub(crate) endpoint: Id,
-    pub(crate) captured: Stamp,
+pub(in crate::vm) struct GuestAck {
+    pub(in crate::vm) subject: BootSubject,
+    pub(in crate::vm) endpoint: Id,
+    pub(in crate::vm) captured: Stamp,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum StopProof {
+pub(in crate::vm) enum StopProof {
     Closed(ClosedAttempt),
     Unconfirmed,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum ChildClosure {
+pub(in crate::vm) enum ChildClosure {
     NeverPlaced,
     Reaped(Id),
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct ClosedAttempt {
-    pub(crate) child: ChildClosure,
-    pub(crate) empty_leaf: Option<FileIdentity>,
-    pub(crate) closed_endpoints: Option<EndpointBinding>,
-    pub(crate) workers_joined: bool,
-    pub(crate) forced: bool,
+pub(in crate::vm) struct ClosedAttempt {
+    pub(in crate::vm) child: ChildClosure,
+    pub(in crate::vm) empty_leaf: Option<FileIdentity>,
+    pub(in crate::vm) closed_endpoints: Option<EndpointBinding>,
+    pub(in crate::vm) workers_joined: bool,
+    pub(in crate::vm) forced: bool,
 }
 
 impl ClosedAttempt {
@@ -1536,7 +1343,18 @@ impl ClosedAttempt {
 /// and child. Each effect uses the same held objects. Guard loss or abandonment
 /// leaves any durable reservation charged and recoverable by the supervisor.
 /// An implementation must never release a guest on a path bypassing this guard.
-pub(crate) trait LinuxFence: HeldControls {
+pub(in crate::vm) trait LinuxFence: HeldControls {
+    type Child: ChildCustody;
+
+    /// Read the protected operation ledger under the issuer fence. Authenticate
+    /// the current peer against the enrolled owner and match the recorded store,
+    /// operation and boot subject before disclosing a disposition. This lookup
+    /// does not need a live phase, idle sample, fresh claim or a usable leaf.
+    fn prior_disposition(
+        &mut self,
+        owner: Owner,
+        subject: &BootSubject,
+    ) -> Result<Option<Disposition>>;
     fn now(&self) -> ClockReading;
     /// Checks installed enablement, protected owner eligibility, operation
     /// phase/cancellation, the same issuer and both writer exclusions. Samples
@@ -1557,25 +1375,25 @@ pub(crate) trait LinuxFence: HeldControls {
     /// Replay returns its existing disposition without allocating or spawning.
     fn reserve(&mut self, binding: &Binding) -> std::result::Result<(), AdmissionError>;
     /// Place only the trusted gated bootstrap in the original configured leaf.
-    fn place_bootstrap(&mut self, binding: &Binding) -> Result<Id>;
+    fn place_bootstrap(&mut self, binding: &Binding) -> Result<Self::Child>;
     /// Write ahead before attempting any release. A crash here leaves a
     /// charged attempt with the exact child identity for reconciliation.
-    fn journal_gate(&mut self, child: Id, gate: Gate) -> Result<()>;
+    fn journal_gate(&mut self, child: &Self::Child, gate: Gate) -> Result<()>;
     /// Release against the original child only. Exec uses the original held
     /// image; all loaded objects are proved on the same paused child before
     /// resume. Authorize at the effect, after blocking waits. EOF aborts.
     /// "Refused" means definitively no release; uncertainty retains custody.
-    fn release_gate(&mut self, child: Id, gate: Gate, permit: ReleaseGate) -> Dispatch;
+    fn release_gate(&mut self, child: &Self::Child, gate: Gate, permit: ReleaseGate) -> Dispatch;
     fn guest_ack(&mut self) -> Result<Option<GuestAck>>;
     /// Quiesce even if called without a child identity (placement may have
     /// failed midway). Do not signal a sibling or use a reused PID.
-    fn quiesce(&mut self, binding: &Binding, child: Option<Id>) -> StopProof;
+    fn quiesce(&mut self, binding: &Binding, child: Option<&Self::Child>) -> StopProof;
     /// Atomically settle disposition and the charged claim under both writer
     /// exclusions. Ambiguous commits remain charged until reconciled.
     fn settle(&mut self, binding: &Binding, disposition: Disposition) -> Result<()>;
     /// Renew a live independent watchdog with the evidence deadline; an expired
     /// or fired watchdog cannot be rearmed for this attempt.
-    fn renew_watchdog(&mut self, child: Id, deadline: TimePair) -> Result<()>;
+    fn renew_watchdog(&mut self, child: &Self::Child, deadline: TimePair) -> Result<()>;
 }
 
 struct LiveCheck {
@@ -1583,14 +1401,15 @@ struct LiveCheck {
     permit: ReleaseGate,
 }
 
-struct Attempt<F> {
+struct Attempt<F: LinuxFence> {
     fence: F,
     binding: Box<Binding>,
     endpoint: EndpointBinding,
     policy: VmPolicy,
     previous: ClockReading,
     previous_idle: Option<Idle>,
-    child: Option<Id>,
+    previous_host: Option<Stamp>,
+    child: Option<F::Child>,
     state: State,
 }
 
@@ -1599,10 +1418,11 @@ impl<F: LinuxFence> Attempt<F> {
         let before_reads = self.fence.now();
         let snapshot = self.fence.snapshot(check)?;
         self.verify_binding(&snapshot)?;
+        let host_stamp = snapshot.stamp.advance(self.previous_host)?;
         if check == Check::Exec {
             self.binding.assets.verify_boot_bytes(&self.fence)?;
         }
-        snapshot.verify_child(check, self.child)?;
+        snapshot.verify_child(check, self.child.as_ref().map(ChildCustody::identity))?;
         snapshot.storage.check(&self.binding.peak)?;
         let host = &snapshot.host;
         let resources = ResourceCheck::new(
@@ -1645,6 +1465,7 @@ impl<F: LinuxFence> Attempt<F> {
         captures.check(now)?;
         self.previous = now;
         self.previous_idle = Some(final_idle);
+        self.previous_host = Some(host_stamp);
         let deadline = self.binding.validity.deadline(check).min(receipt.expires);
         // Quiesce by the first live evidence expiry, even if the worker stalls.
         let freshness = TimePair {
@@ -1707,9 +1528,10 @@ impl<F: LinuxFence> Attempt<F> {
     }
 
     fn dispatch(&mut self, gate: Gate, check: Check) -> Result<()> {
-        let child = self.child.ok_or(Refusal::Child)?;
-        self.fence.journal_gate(child, gate)?;
+        self.fence
+            .journal_gate(self.child.as_ref().ok_or(Refusal::Child)?, gate)?;
         let permit = self.check(check)?.permit;
+        let child = self.child.as_ref().ok_or(Refusal::Child)?;
         match self.fence.release_gate(child, gate, permit) {
             Dispatch::Sent(Released(released_at)) => {
                 self.previous = released_at;
@@ -1717,7 +1539,7 @@ impl<F: LinuxFence> Attempt<F> {
             }
             Dispatch::Refused(reason) => Err(reason),
             Dispatch::Uncertain => {
-                let _ = self.fence.quiesce(&self.binding, self.child);
+                let _ = self.fence.quiesce(&self.binding, Some(child));
                 self.state = State::Quarantined;
                 Err(Refusal::CleanupUnconfirmed)
             }
@@ -1731,10 +1553,15 @@ impl<F: LinuxFence> Attempt<F> {
             _ => (),
         }
         self.state = State::Quarantined;
-        let StopProof::Closed(proof) = self.fence.quiesce(&self.binding, self.child) else {
+        let child = self.child.as_ref();
+        let StopProof::Closed(proof) = self.fence.quiesce(&self.binding, child) else {
             return Err(Refusal::CleanupUnconfirmed);
         };
-        proof.check(&self.binding, self.child, self.endpoint)?;
+        proof.check(
+            &self.binding,
+            child.map(ChildCustody::identity),
+            self.endpoint,
+        )?;
         let disposition = if dirty || proof.forced {
             Disposition::Dirty
         } else {
@@ -1768,7 +1595,7 @@ impl<F: LinuxFence> Attempt<F> {
         // channel read cannot launder the age of any of the live evidence.
         let ack = self.fence.guest_ack()?;
         let live = self.check(Check::Running)?;
-        let child = self.child.ok_or(Refusal::Child)?;
+        let child = self.child.as_ref().ok_or(Refusal::Child)?;
         self.fence.renew_watchdog(child, live.permit.watchdog())?;
         let now = self.fence.now();
         before(now, live.permit.watchdog())?;
@@ -1799,23 +1626,37 @@ enum State {
     Quarantined,
 }
 
-pub(crate) struct AdmissionAuthority<F>(Attempt<F>);
+pub(in crate::vm) struct AdmissionAuthority<F: LinuxFence>(Attempt<F>);
 
-pub(crate) struct LinuxSession<F>(Attempt<F>);
+pub(in crate::vm) struct LinuxSession<F: LinuxFence>(Attempt<F>);
 
-pub(crate) struct LinuxTest<F>(std::marker::PhantomData<F>);
+pub(in crate::vm) struct LinuxTest<F>(std::marker::PhantomData<F>);
 
 impl<F: LinuxFence> LinuxTest<F> {
-    pub(crate) fn new() -> Self {
+    pub(in crate::vm) fn new() -> Self {
         Self(std::marker::PhantomData)
     }
 
-    pub(crate) fn reserve(
-        fence: F,
-        binding: Box<Binding>,
-        endpoint: EndpointBinding,
+    /// Consult the authenticated ledger before preparing or validating a new
+    /// attempt. The same issuer fence remains held through preparation and
+    /// atomic reservation. Preparation must leave guest effects gated.
+    pub(in crate::vm) fn reserve(
+        mut fence: F,
+        owner: Owner,
+        subject: &BootSubject,
         policy: VmPolicy,
+        prepare: impl FnOnce(&mut F) -> Result<(Box<Binding>, EndpointBinding)>,
     ) -> std::result::Result<AdmissionAuthority<F>, AdmissionError> {
+        if !owner.eligible() {
+            return Err(Refusal::Binding.into());
+        }
+        if let Some(disposition) = fence.prior_disposition(owner, subject)? {
+            return Err(AdmissionError::Replay(disposition));
+        }
+        let (binding, endpoint) = prepare(&mut fence)?;
+        if binding.owner != owner || binding.subject != *subject {
+            return Err(Refusal::Binding.into());
+        }
         let previous = fence.now();
         let mut attempt = Attempt {
             fence,
@@ -1824,6 +1665,7 @@ impl<F: LinuxFence> LinuxTest<F> {
             policy,
             previous,
             previous_idle: None,
+            previous_host: None,
             child: None,
             state: State::Reserved,
         };
@@ -1901,3 +1743,6 @@ impl<F: LinuxFence> ContainmentBackend for LinuxTest<F> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod portable_tests;

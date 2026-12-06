@@ -1,4 +1,6 @@
+use super::network::{GuestNetwork, Listener};
 use super::*;
+use crate::vm::qemu_args::NETWORK;
 use std::{cell::RefCell, collections::BTreeMap, io::Cursor, rc::Rc};
 
 const CHILD: Id = [80; 16];
@@ -32,11 +34,7 @@ fn immutable(key: u8) -> ImmutableAsset {
     }
 }
 
-fn make_binding(now: Instant) -> Binding {
-    let until = TimePair {
-        monotonic: now + Duration::from_secs(60),
-        utc_ms: NOW_UTC + 60_000,
-    };
+fn make_hierarchy() -> Hierarchy {
     let scopes = [
         (ScopeRole::HostRoot, Sharing::Owner),
         (ScopeRole::Slice, Sharing::Owner),
@@ -51,8 +49,31 @@ fn make_binding(now: Instant) -> Binding {
         parent: index.checked_sub(1).map(file),
         role,
         sharing,
-    })
-    .collect();
+    });
+    Hierarchy::from_held_path([28; 16], [29; 16], [30; 16], scopes).unwrap()
+}
+
+fn make_plan() -> Plan {
+    Plan {
+        code: "/held/code".into(),
+        vars: "/held/vars".into(),
+        disk: "/held/disk".into(),
+        seed: "/held/seed".into(),
+        golden: Some("/held/golden".into()),
+        qmp: "/held/qmp.sock".into(),
+        guest: "/held/guest.sock".into(),
+        descriptors: vec![Descriptor {
+            number: 3,
+            object: file(42),
+        }],
+    }
+}
+
+fn make_binding(now: Instant) -> Binding {
+    let until = TimePair {
+        monotonic: now + Duration::from_secs(60),
+        utc_ms: NOW_UTC + 60_000,
+    };
     Binding {
         owner: Owner {
             uid: 1000,
@@ -69,12 +90,7 @@ fn make_binding(now: Instant) -> Binding {
             generation: [26; 16],
             boot_nonce: [27; 16],
         },
-        hierarchy: Hierarchy {
-            boot: [28; 16],
-            namespace: [29; 16],
-            mount: [30; 16],
-            scopes,
-        },
+        hierarchy: make_hierarchy(),
         claim: Claim {
             id: [31; 16],
             writer_epoch: [32; 16],
@@ -121,19 +137,7 @@ fn make_binding(now: Instant) -> Binding {
             stack: [39; 32],
             recipe: [35; 32],
         },
-        plan: Plan {
-            code: "/held/code".into(),
-            vars: "/held/vars".into(),
-            disk: "/held/disk".into(),
-            seed: "/held/seed".into(),
-            golden: Some("/held/golden".into()),
-            qmp: "/held/qmp.sock".into(),
-            guest: "/held/guest.sock".into(),
-            descriptors: vec![Descriptor {
-                number: 3,
-                object: file(42),
-            }],
-        },
+        plan: make_plan(),
     }
 }
 
@@ -245,8 +249,14 @@ struct Machine {
     stop_proof: StopProof,
     commit_fails: bool,
     active: Option<Id>,
-    results: BTreeMap<Id, Disposition>,
+    results: BTreeMap<Id, RecordedDisposition>,
     sibling: Option<Id>,
+}
+
+struct RecordedDisposition {
+    owner: Owner,
+    subject: BootSubject,
+    disposition: Disposition,
 }
 
 #[derive(Clone, Copy)]
@@ -274,6 +284,14 @@ impl Machine {
 
 #[derive(Clone)]
 struct Fence(Rc<RefCell<Machine>>);
+
+struct HeldChild(Id);
+
+impl ChildCustody for HeldChild {
+    fn identity(&self) -> Id {
+        self.0
+    }
+}
 
 impl HeldControls for Fence {
     fn read(&self, directory: FileIdentity, control: Control) -> Result<impl Read> {
@@ -311,6 +329,26 @@ impl HeldControls for Fence {
 }
 
 impl LinuxFence for Fence {
+    type Child = HeldChild;
+
+    fn prior_disposition(
+        &mut self,
+        owner: Owner,
+        subject: &BootSubject,
+    ) -> Result<Option<Disposition>> {
+        let state = self.0.borrow();
+        if owner != state.snapshot.binding.owner {
+            return Err(Refusal::Binding);
+        }
+        match state.results.get(&subject.operation) {
+            Some(recorded) if recorded.owner == owner && recorded.subject == *subject => {
+                Ok(Some(recorded.disposition))
+            }
+            Some(_) => Err(Refusal::Binding),
+            None => Ok(None),
+        }
+    }
+
     fn now(&self) -> ClockReading {
         self.0.borrow().now
     }
@@ -366,20 +404,27 @@ impl LinuxFence for Fence {
     }
 
     fn reserve(&mut self, binding: &Binding) -> std::result::Result<(), AdmissionError> {
+        if let Some(previous) = self.prior_disposition(binding.owner, &binding.subject)? {
+            return Err(AdmissionError::Replay(previous));
+        }
         let mut state = self.0.borrow_mut();
         let operation = binding.subject.operation;
-        if let Some(previous) = state.results.get(&operation) {
-            return Err(AdmissionError::Replay(*previous));
-        }
         if state.active.is_some() {
             return Err(Refusal::Ledger.into());
         }
         state.active = Some(operation);
-        state.results.insert(operation, Disposition::Pending);
+        state.results.insert(
+            operation,
+            RecordedDisposition {
+                owner: binding.owner,
+                subject: binding.subject,
+                disposition: Disposition::Pending,
+            },
+        );
         Ok(())
     }
 
-    fn place_bootstrap(&mut self, binding: &Binding) -> Result<Id> {
+    fn place_bootstrap(&mut self, binding: &Binding) -> Result<HeldChild> {
         let mut state = self.0.borrow_mut();
         let owner = binding.owner;
         assert_eq!(state.active, Some(binding.subject.operation));
@@ -394,15 +439,16 @@ impl LinuxFence for Fence {
             kvm_probe_process: CHILD,
             kvm_api: 12,
         });
-        Ok(CHILD)
+        Ok(HeldChild(CHILD))
     }
 
-    fn journal_gate(&mut self, child: Id, gate: Gate) -> Result<()> {
-        self.0.borrow_mut().journal.push((child, gate));
+    fn journal_gate(&mut self, child: &HeldChild, gate: Gate) -> Result<()> {
+        self.0.borrow_mut().journal.push((child.identity(), gate));
         Ok(())
     }
 
-    fn release_gate(&mut self, child: Id, gate: Gate, permit: ReleaseGate) -> Dispatch {
+    fn release_gate(&mut self, child: &HeldChild, gate: Gate, permit: ReleaseGate) -> Dispatch {
+        let child = child.identity();
         let mut state = self.0.borrow_mut();
         assert_eq!(state.journal.last(), Some(&(child, gate)));
         assert_eq!(child, CHILD);
@@ -445,7 +491,7 @@ impl LinuxFence for Fence {
         Ok(self.0.borrow().ack)
     }
 
-    fn quiesce(&mut self, _: &Binding, child: Option<Id>) -> StopProof {
+    fn quiesce(&mut self, _: &Binding, child: Option<&HeldChild>) -> StopProof {
         let mut state = self.0.borrow_mut();
         state.stopped += 1;
         if state.placed == 0 {
@@ -457,7 +503,7 @@ impl LinuxFence for Fence {
                 forced: false,
             });
         }
-        assert_eq!(child, Some(CHILD));
+        assert_eq!(child.map(ChildCustody::identity), Some(CHILD));
         state.stop_proof
     }
 
@@ -467,13 +513,17 @@ impl LinuxFence for Fence {
             return Err(Refusal::CleanupUnconfirmed);
         }
         assert_eq!(state.active.take(), Some(binding.subject.operation));
-        state.results.insert(binding.subject.operation, disposition);
+        state
+            .results
+            .get_mut(&binding.subject.operation)
+            .unwrap()
+            .disposition = disposition;
         Ok(())
     }
 
-    fn renew_watchdog(&mut self, child: Id, deadline: TimePair) -> Result<()> {
+    fn renew_watchdog(&mut self, child: &HeldChild, deadline: TimePair) -> Result<()> {
         let mut state = self.0.borrow_mut();
-        assert_eq!(child, CHILD);
+        assert_eq!(child.identity(), CHILD);
         before(state.now, state.watchdog.ok_or(Refusal::Deadline)?)?;
         state.watchdog = Some(deadline);
         Ok(())
@@ -573,9 +623,10 @@ impl Fixture {
     fn reserve(&self) -> std::result::Result<AdmissionAuthority<Fence>, AdmissionError> {
         LinuxTest::reserve(
             self.fence.clone(),
-            Box::new(self.binding.clone()),
-            ENDPOINTS,
+            self.binding.owner,
+            &self.binding.subject,
             VmPolicy::default(),
+            |_| Ok((Box::new(self.binding.clone()), ENDPOINTS)),
         )
     }
 
@@ -647,7 +698,14 @@ fn equality_admits_once_and_leaves_five_cpus_and_sixteen_gib() {
     assert!(LinuxTest::ready(&mut session).unwrap());
     assert_eq!(stop_and_release(&mut session), Ok(Disposition::Released));
     assert_eq!(
-        fixture.reserve().err(),
+        LinuxTest::reserve(
+            fixture.fence.clone(),
+            fixture.binding.owner,
+            &fixture.binding.subject,
+            VmPolicy::default(),
+            |_| panic!("replay must not prepare a new attempt"),
+        )
+        .err(),
         Some(AdmissionError::Replay(Disposition::Released))
     );
     fixture.fence.0.borrow().assert_effects(1, 1, 1);
@@ -1413,76 +1471,6 @@ fn zombie_populated_leaf_open_endpoint_or_lost_release_commit_keep_charge() {
     );
 }
 
-struct VirtualizationFramework;
-struct MacAdmission(BootSubject);
-struct MacSession {
-    subject: BootSubject,
-    reply: Option<BootSubject>,
-    running: bool,
-    stopped: bool,
-}
-
-impl ContainmentBackend for VirtualizationFramework {
-    type Authority = MacAdmission;
-    type Session = MacSession;
-
-    fn start(&mut self, authority: MacAdmission) -> Result<MacSession> {
-        Ok(MacSession {
-            subject: authority.0,
-            reply: None,
-            running: false,
-            stopped: false,
-        })
-    }
-
-    fn resume(session: &mut MacSession) -> Result<()> {
-        session.running = true;
-        Ok(())
-    }
-
-    fn ready(session: &mut MacSession) -> Result<bool> {
-        Ok(session.running && session.reply == Some(session.subject))
-    }
-
-    fn stop(session: &mut MacSession) -> Result<()> {
-        session.running = false;
-        session.stopped = true;
-        Ok(())
-    }
-
-    fn release(session: &mut MacSession) -> Result<Disposition> {
-        if session.stopped {
-            Ok(Disposition::Released)
-        } else {
-            Err(Refusal::CleanupUnconfirmed)
-        }
-    }
-}
-
-#[test]
-fn native_macos_shaped_backend_runs_the_shared_lifecycle_and_reboots() {
-    let mut subject = Fixture::new().binding.subject;
-    let mut backend = VirtualizationFramework;
-    let mut session = backend.start(MacAdmission(subject)).unwrap();
-    VirtualizationFramework::resume(&mut session).unwrap();
-    session.reply = Some(subject);
-    assert_eq!(VirtualizationFramework::ready(&mut session), Ok(true));
-    VirtualizationFramework::stop(&mut session).unwrap();
-    assert_eq!(VirtualizationFramework::ready(&mut session), Ok(false));
-    assert_eq!(
-        VirtualizationFramework::release(&mut session),
-        Ok(Disposition::Released)
-    );
-
-    subject.boot_nonce = [99; 16];
-    let mut fresh = backend.start(MacAdmission(subject)).unwrap();
-    VirtualizationFramework::resume(&mut fresh).unwrap();
-    fresh.reply = session.reply;
-    assert_eq!(VirtualizationFramework::ready(&mut fresh), Ok(false));
-    fresh.reply = Some(subject);
-    assert_eq!(VirtualizationFramework::ready(&mut fresh), Ok(true));
-}
-
 #[test]
 fn loss_after_actual_go_reaps_only_held_child_and_retains_the_charge() {
     let mut fixture = Fixture::new();
@@ -1568,5 +1556,86 @@ fn pid_counter_at_or_over_limit_has_zero_growth() {
             counter.check(5, 0, 4, 0, Refusal::Tasks),
             Err(Refusal::Tasks)
         );
+    }
+}
+
+#[test]
+fn authenticated_retry_uses_recorded_disposition_after_phase_expiry_and_idle_loss() {
+    let mut fixture = Fixture::new();
+    let mut session = fixture.start();
+    assert_eq!(stop_and_release(&mut session), Ok(Disposition::Released));
+    {
+        let mut state = fixture.fence.0.borrow_mut();
+        state.now.utc_ms = fixture.binding.validity.phase.utc_ms;
+        state.now.monotonic = fixture.binding.validity.phase.monotonic;
+        state.snapshot.idle = None;
+        // Replay must not ask for a fresh launch snapshot.
+        state.missing_authority = Some((Check::Reserve, Refusal::Deadline));
+    }
+    assert_eq!(
+        fixture.reserve().err(),
+        Some(AdmissionError::Replay(Disposition::Released))
+    );
+
+    let mut untrusted = fixture.binding.owner;
+    untrusted.peer = SIBLING;
+    assert_eq!(
+        LinuxTest::reserve(
+            fixture.fence.clone(),
+            untrusted,
+            &fixture.binding.subject,
+            VmPolicy::default(),
+            |_| panic!("an unauthenticated peer must not prepare an attempt"),
+        )
+        .err(),
+        Some(Refusal::Binding.into())
+    );
+    fixture.binding.subject.generation = SIBLING;
+    assert_eq!(fixture.reserve().err(), Some(Refusal::Binding.into()));
+    fixture.fence.0.borrow().assert_effects(1, 1, 0);
+}
+
+fn advance_host_sample(fixture: &Fixture, host_utc_ms: Option<i64>) {
+    let mut state = fixture.fence.0.borrow_mut();
+    state.now.utc_ms += 1;
+    state.now.monotonic += Duration::from_millis(1);
+    let now = state.now;
+    state.snapshot.idle.as_mut().unwrap().source_capture = Stamp {
+        monotonic: now.monotonic,
+        utc_ms: Some(now.utc_ms),
+    };
+    state.snapshot.stamp = Stamp {
+        monotonic: now.monotonic,
+        utc_ms: host_utc_ms,
+    };
+}
+
+#[test]
+fn fresh_but_regressed_host_utc_prevents_exec() {
+    let mut fixture = Fixture::new();
+    let authority = fixture.reserve().unwrap();
+    advance_host_sample(&fixture, Some(NOW_UTC - 1));
+    assert_eq!(
+        fixture.backend.start(authority).err(),
+        Some(Refusal::Freshness)
+    );
+    fixture.fence.0.borrow().assert_effects(1, 0, 0);
+}
+
+#[test]
+fn fresh_but_regressed_host_utc_prevents_resume_even_across_a_missing_utc_sample() {
+    for exec_utc in [Some(NOW_UTC + 1), None] {
+        let mut fixture = Fixture::new();
+        let authority = fixture.reserve().unwrap();
+        advance_host_sample(&fixture, exec_utc);
+        let mut session = fixture
+            .backend
+            .start(authority)
+            .ok()
+            .expect("non-regressed exec");
+        advance_host_sample(&fixture, Some(NOW_UTC - 1));
+        assert_eq!(LinuxTest::resume(&mut session), Err(Refusal::Freshness));
+        assert_eq!(LinuxTest::ready(&mut session), Ok(false));
+        fixture.fence.0.borrow().assert_effects(1, 1, 0);
     }
 }
