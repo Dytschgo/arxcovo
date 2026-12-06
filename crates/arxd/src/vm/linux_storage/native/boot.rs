@@ -1,12 +1,16 @@
 use super::{NativeWriter, OPEN_LEAF, UNCONFIRMED, open_prepared_slot};
-use crate::store::vm::linux_committed::proof::CommittedClone;
+use crate::store::vm::{
+    linux_committed::proof::CommittedClone,
+    linux_test::{BootEpoch, BootRequest},
+};
 use crate::vm::{
-    Clock, VmController,
+    ArtifactEvidence, Clock, VmController,
     linux_kvm_launch::native::{BootInputs, PreparedTest, RecipeMedia},
     linux_preparation::PreparationLeaf,
     linux_storage::{
+        DirectoryIdentity,
         clone::writer::{Allocation, ClaimScope, StorageEffects, StorageWriter},
-        native::resolve_directory,
+        native::{directory_identity, filesystem_counters, resolve_directory},
         preparation::boot::{BootFiles, BootStorage},
     },
 };
@@ -15,6 +19,7 @@ use std::{
     ffi::CString,
     fs::File,
     os::fd::{AsFd, AsRawFd},
+    os::unix::ffi::OsStrExt,
     path::Path,
 };
 
@@ -50,6 +55,41 @@ impl BootStorage for NativeWriter<'_> {
             vars,
             disk,
         })
+    }
+
+    fn open_restart_backing(
+        &self,
+        path: &Path,
+        root: DirectoryIdentity,
+        expected: ArtifactEvidence,
+    ) -> Result<File> {
+        use crate::unix_ffi::{fstat, openat};
+
+        let parent = path.parent().ok_or(UNCONFIRMED)?;
+        let directory = resolve_directory(parent, true).map_err(|_| UNCONFIRMED)?;
+        ensure!(
+            directory_identity(directory.as_fd()).map_err(|_| UNCONFIRMED)? == root
+                && filesystem_counters(directory.as_fd())
+                    .map_err(|_| UNCONFIRMED)?
+                    .read_only,
+            UNCONFIRMED
+        );
+        let leaf = CString::new(path.file_name().ok_or(UNCONFIRMED)?.as_bytes())?;
+        let file = openat(directory.as_fd(), &leaf, OPEN_LEAF | libc::O_RDONLY)?;
+        let stat = fstat(file.as_fd())?;
+        let mount = crate::unix_ffi::storage::statx(file.as_fd(), libc::STATX_MNT_ID_UNIQUE)?;
+        ensure!(
+            mount.stx_mask & libc::STATX_MNT_ID_UNIQUE != 0
+                && mount.stx_mnt_id == root.mount
+                && stat.st_mode & libc::S_IFMT == libc::S_IFREG
+                && stat.st_uid == 0
+                && stat.st_nlink == 1
+                && stat.st_dev == expected.identity.volume
+                && u128::from(stat.st_ino).to_le_bytes() == expected.identity.file
+                && u64::try_from(stat.st_size).ok() == Some(expected.pin.size),
+            UNCONFIRMED
+        );
+        Ok(file.into())
     }
 }
 
@@ -88,6 +128,44 @@ impl NativeWriter<'_> {
 }
 
 impl StorageWriter<'_, NativeWriter<'_>> {
+    /// Re-attest mutable media and register its next epoch under the writer
+    /// fence. The recipe needs current containment authority before dispatch.
+    pub(in crate::vm::linux_storage) fn plan_restart(
+        &self,
+        controller: &VmController<impl Clock>,
+        committed: &CommittedClone,
+        inputs: &BootInputs<'_>,
+        prior: BootEpoch,
+        next: BootRequest,
+    ) -> Result<(BootEpoch, PreparedTest)> {
+        ensure!(inputs.owner.uid == self.guard.owner, UNCONFIRMED);
+        let (policy, _) = controller.linux_test_context();
+        let slot = crate::vm::template::linux_prepare::slot_path(
+            inputs.anchor,
+            committed.slots.disk.generation,
+        )
+        .map_err(|_| UNCONFIRMED)?;
+        self.checkpoint_restart(
+            controller,
+            committed,
+            inputs.anchor,
+            prior,
+            next,
+            |files, golden, golden_path| {
+                inputs.prepare(
+                    policy,
+                    RecipeMedia {
+                        slot: &slot,
+                        files,
+                        golden_path,
+                        golden,
+                        image_budget: committed.disk.images,
+                    },
+                )
+            },
+        )
+    }
+
     /// Build the paused QEMU recipe under live storage custody. Slice F must
     /// acquire launch authority separately and register the dispatched boot.
     pub(in crate::vm::linux_storage) fn plan_first_boot(

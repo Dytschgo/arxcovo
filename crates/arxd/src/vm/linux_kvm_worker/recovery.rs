@@ -260,7 +260,7 @@ impl Record {
 
     fn valid(&self) -> bool {
         self.scope.valid()
-            && self.plan.valid(self.plan.policy_sha256)
+            && self.plan.valid()
             && self.issuer > 0
             && self.revision > 0
             && self

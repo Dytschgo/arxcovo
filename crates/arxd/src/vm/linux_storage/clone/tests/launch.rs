@@ -42,6 +42,22 @@ impl BootStorage for Guard<'_> {
             disk: leaf(PreparationLeaf::Disk)?,
         })
     }
+
+    fn open_restart_backing(
+        &self,
+        path: &Path,
+        _: DirectoryIdentity,
+        expected: ArtifactEvidence,
+    ) -> Result<File> {
+        let parent = open_directory(path.parent().unwrap()).map_err(|_| FIXTURE_REFUSED)?;
+        let actual = artifact_evidence(path, &parent, expected.pin);
+        let file = File::open(path)?;
+        anyhow::ensure!(
+            actual == expected && expected.pin.verify(&file, expected.pin.size)?,
+            FIXTURE_REFUSED
+        );
+        Ok(file)
+    }
 }
 
 struct Case<'a> {
@@ -723,5 +739,166 @@ fn publication_refuses_a_preparation_anchor_with_a_comma() {
                 .unwrap(),
             0
         );
+    });
+}
+
+#[test]
+fn restart_rechecks_mutated_media_and_commits_one_new_boot_epoch() {
+    use std::io::Write;
+
+    run_case(|case| {
+        let session = case.clone.begin_preparation(case.writer, NOW).unwrap();
+        let (_, seed) = publish(case, &session);
+        let committed = case.read(OWNER).unwrap();
+        let first = start_prepared(case.controller, &session, case.vm, 2);
+        let released = stop_owner(case.controller, case.vm, first, 3);
+        assert!(session.settle_boot_release(released).is_err());
+
+        let vars = seed.path.with_file_name(PreparationLeaf::Vars.name());
+        let disk = seed.path.with_file_name(PreparationLeaf::Disk.name());
+        let vars_mutated = vec![0x2a; fs::read(&vars).unwrap().len()];
+        fs::write(&vars, &vars_mutated).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&disk)
+            .unwrap()
+            .write_all(&[0x53; 512])
+            .unwrap();
+
+        let read_epoch = || {
+            case.store()
+                .read_only(|db| crate::store::vm::linux_test::current_boot(db, committed.scope))
+                .unwrap()
+                .unwrap()
+        };
+        let restart = |previous, next| {
+            case.writer.checkpoint_restart(
+                case.controller,
+                &committed,
+                case.root,
+                previous,
+                next,
+                |files, _, _| {
+                    assert_eq!(case.workspace.held_metadata_permits.get(), 1);
+                    assert!(
+                        !committed.pair[0]
+                            .pin
+                            .verify(&files.disk, committed.pair[0].pin.size)?
+                    );
+                    assert!(
+                        !committed.pair[1]
+                            .pin
+                            .verify(&files.vars, committed.pair[1].pin.size)?
+                    );
+                    Ok(())
+                },
+            )
+        };
+
+        // A syntactically valid candidate cannot turn an unsettled stop into a new boot.
+        let mut next = first.request;
+        next.boot[0] ^= 1;
+        assert!(restart(first, next).is_err());
+        assert_eq!(read_epoch(), first);
+        case.custody.released_boot.set(Some(first));
+        session.settle_boot_release(released).unwrap();
+
+        let pending = admit_run_action(case.controller, case.vm, Operation::Start, 4);
+        let next = fixture_boot_request(case.controller, &pending, 4);
+        assert!(session.register_boot(next).is_err());
+        let mut stale = first;
+        stale.request.worker[0] ^= 1;
+        assert!(restart(stale, next).is_err());
+
+        // Same bytes on a replacement inode cannot stand in for the retained VARS.
+        let saved = vars.with_extension("original");
+        fs::rename(&vars, &saved).unwrap();
+        fs::copy(&saved, &vars).unwrap();
+        assert!(restart(first, next).is_err());
+        fs::remove_file(&vars).unwrap();
+        fs::rename(saved, &vars).unwrap();
+
+        // Change the backing name on the retained disk, keeping its inode and length.
+        let disk_mutated = fs::read(&disk).unwrap();
+        let backing = u64::from_be_bytes(disk_mutated[8..16].try_into().unwrap());
+        let mut substituted = disk_mutated.clone();
+        substituted[usize::try_from(backing).unwrap()] ^= 1;
+        fs::write(&disk, substituted).unwrap();
+        assert!(restart(first, next).is_err());
+        fs::write(&disk, disk_mutated).unwrap();
+
+        let (second, ()) = restart(first, next).unwrap();
+        assert_eq!(second.epoch, first.epoch + 1);
+        assert_ne!(second.request.boot, first.request.boot);
+        assert_ne!(second.request.worker, first.request.worker);
+        assert_ne!(second.request.transport, first.request.transport);
+        assert_eq!(read_epoch(), second);
+        assert!(restart(first, next).is_err());
+        assert_eq!(
+            case.controller
+                .finish(&pending, Completion::Succeeded)
+                .unwrap(),
+            Status::Succeeded
+        );
+        let released = stop_owner(case.controller, case.vm, second, 5);
+        case.custody.released_boot.set(Some(second));
+        session.settle_boot_release(released).unwrap();
+        assert_eq!(
+            case.writer.charged_bytes().unwrap(),
+            case.clone.disk.total().unwrap()
+        );
+    });
+}
+
+#[test]
+fn restart_holds_metadata_permit_until_sqlite_publishes_the_next_epoch() {
+    use crate::store::vm::linux_test::current_boot;
+    use std::rc::Rc;
+
+    run_case(|case| {
+        let session = case.clone.begin_preparation(case.writer, NOW).unwrap();
+        publish(case, &session);
+        let committed = case.read(OWNER).unwrap();
+        let first = start_prepared(case.controller, &session, case.vm, 2);
+        let released = stop_owner(case.controller, case.vm, first, 3);
+        case.custody.released_boot.set(Some(first));
+        session.settle_boot_release(released).unwrap();
+        let pending = admit_run_action(case.controller, case.vm, Operation::Start, 4);
+        let next = fixture_boot_request(case.controller, &pending, 4);
+        let reader = case
+            .store()
+            .read_only(|db| {
+                Ok(rusqlite::Connection::open_with_flags(
+                    db.path().unwrap(),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?)
+            })
+            .unwrap();
+        let scope = committed.scope;
+        assert_eq!(current_boot(&reader, scope).unwrap(), Some(first));
+        let observed = Rc::new(Cell::new(None));
+        let at_release = Rc::clone(&observed);
+        *case.workspace.on_metadata_release.borrow_mut() = Some(Box::new(move || {
+            // An independent connection can see the new epoch only after
+            // the writer has committed. Observe exactly when the permit drops.
+            at_release.set(current_boot(&reader, scope).unwrap());
+        }));
+
+        let (second, ()) = case
+            .writer
+            .checkpoint_restart(
+                case.controller,
+                &committed,
+                case.root,
+                first,
+                next,
+                |_, _, _| {
+                    assert_eq!(case.workspace.held_metadata_permits.get(), 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(observed.get(), Some(second));
+        assert_eq!(case.workspace.held_metadata_permits.get(), 0);
     });
 }

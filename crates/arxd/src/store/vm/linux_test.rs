@@ -12,7 +12,8 @@ mod settlement;
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) use boots::{
-    BootEpoch, BootRequest, ReleaseOwner, ReleaseRoute, current_boot, record_boot,
+    BootEpoch, BootRequest, ReleaseOwner, ReleaseRoute, current_boot, record_boot, record_restart,
+    require_released_boot,
 };
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]

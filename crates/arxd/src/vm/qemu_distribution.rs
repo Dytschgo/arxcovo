@@ -1,8 +1,7 @@
 //! Byte pins for reviewed QEMU distribution candidates. Validation of these
 //! bytes does not confer authority or prove what a child loaded or opened.
 //! The enrolled Arch profile and distribution-aware QMP handshakes are
-//! inputs to the Linux lifecycle integration. The paused qualifier and
-//! Ubuntu installer wiring follows the held-asset change in §c09a3026§.
+//! inputs to Linux lifecycle integration, including pause-only qualification.
 
 use super::{
     paths::ArtifactPin,
@@ -192,6 +191,25 @@ pub fn verify_payload<R: Read>(
     files.iter().all(|(name, pin)| {
         held_file(name).is_some_and(|file| matches!(pin.verify(file, MAX_PAYLOAD_FILE), Ok(true)))
     })
+}
+
+#[cfg(test)]
+pub(super) fn test_linux_distribution() -> EnrolledLinuxDistribution {
+    use sha2::{Digest, Sha256};
+
+    const RECEIPT: &[u8] = br#"{
+        "distribution":"qemu-11.1.4-1-arch-linux-x86_64",
+        "package":"qemu-system-x86","package_release":"11.1.4-1",
+        "machine":"pc-q35-11.1","accelerator":"kvm"
+    }"#;
+    EnrolledLinuxDistribution::from_receipt(
+        Some(ArtifactPin {
+            size: RECEIPT.len().try_into().unwrap(),
+            sha256: Sha256::digest(RECEIPT).into(),
+        }),
+        RECEIPT,
+    )
+    .unwrap()
 }
 
 #[cfg(test)]

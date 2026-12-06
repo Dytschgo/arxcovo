@@ -16,7 +16,11 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use super::qmp::{ChannelError, Qmp};
+use super::{
+    linux_kvm_seccomp::QUALIFIER_POLICY_SHA256,
+    qemu_distribution::EnrolledLinuxDistribution,
+    qmp::{ChannelError, Qmp},
+};
 use crate::service::Shutdown;
 
 mod recovery;
@@ -165,7 +169,7 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    fn valid(&self, qualifier_policy: Digest) -> bool {
+    fn valid(&self) -> bool {
         self.attempt.0 != [0; 16]
             && self.claim != [0; 16]
             && self.limits.pids > 0
@@ -181,8 +185,7 @@ impl Plan {
             && self.qemu.file != self.bios.file
             && self.runtime_generation != 0
             && self.firmware_generation != 0
-            && qualifier_policy != [0; 32]
-            && self.policy_sha256 == qualifier_policy
+            && self.policy_sha256 == QUALIFIER_POLICY_SHA256
             && self.worker_generation != 0
             && self.challenge != [0; 16]
     }
@@ -394,12 +397,20 @@ pub(super) enum WorkerPoll {
 pub(super) async fn observe_prelaunch(
     binding: WorkerBinding,
     peer: impl AsyncRead + AsyncWrite + Unpin,
+    distribution: EnrolledLinuxDistribution,
     cancel: &Shutdown,
     deadline: Instant,
 ) -> WorkerReport {
     let (reader, writer) = split(peer);
     let result = async {
-        let mut qmp = Qmp::handshake_prelaunch(reader, writer, cancel, deadline).await?;
+        let mut qmp = Qmp::handshake_prelaunch_with_distribution(
+            reader,
+            writer,
+            cancel,
+            deadline,
+            distribution,
+        )
+        .await?;
         qmp.observe_kvm_prelaunch(cancel, deadline).await
     }
     .await;
@@ -538,22 +549,14 @@ pub(super) struct Supervisor<H: SupervisorQualifierHost> {
     host: H,
     journal: Journal,
     capacity: i64,
-    policy: Digest,
     live: Option<Live<H>>,
     recovery_killed: Option<AttemptId>,
 }
 
 impl<H: SupervisorQualifierHost> Supervisor<H> {
-    /// The policy argument comes from the installed qualifier's A-1 constant,
-    /// independent of the candidate's requested policy digest.
-    pub(super) fn open(
-        mut host: H,
-        directory: &Path,
-        capacity: u64,
-        policy: Digest,
-    ) -> Result<Self, Error> {
+    pub(super) fn open(mut host: H, directory: &Path, capacity: u64) -> Result<Self, Error> {
         let capacity = i64::try_from(capacity).map_err(|_| Error::Invalid)?;
-        if capacity == 0 || policy == [0; 32] {
+        if capacity == 0 {
             return Err(Error::Invalid);
         }
         host.verify_storage(directory)?;
@@ -561,7 +564,6 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
             host,
             journal: Journal::open(directory)?,
             capacity,
-            policy,
             live: None,
             recovery_killed: None,
         })
@@ -573,7 +575,7 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
             return Err(Error::Busy);
         }
         let deadline = cutoff.min(Instant::now() + SETUP);
-        if cutoff <= Instant::now() || !plan.valid(self.policy) {
+        if cutoff <= Instant::now() || !plan.valid() {
             return Err(Error::Invalid);
         }
         self.host.verify_storage(self.journal.directory())?;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::vm::qemu_distribution::test_linux_distribution;
 use sha2::{Digest, Sha256};
 use std::{
     future::pending,
@@ -17,7 +18,7 @@ const OWNER: Owner = Owner {
 const IMAGE: &[u8] = b"synthetic QEMU bytes";
 const FIRMWARE: &[u8] = b"synthetic BIOS bytes";
 const GREETING: &str = concat!(
-    r#"{"QMP":{"version":{"qemu":{"major":11,"minor":1,"micro":3},"package":""},"capabilities":[]}}"#,
+    r#"{"QMP":{"version":{"qemu":{"major":11,"minor":1,"micro":4},"package":""},"capabilities":[]}}"#,
     "\r\n",
 );
 const CAPABILITIES: &str = "{\"execute\":\"qmp_capabilities\",\"id\":1}\r\n";
@@ -107,6 +108,7 @@ enum OwnerProof {
 enum Start {
     #[default]
     Kvm,
+    WrongMicro(u8),
     Tcg,
     Silent,
     Resumed,
@@ -270,7 +272,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         Start::Silent | Start::Stall | Start::PartialFailure
     ) {
         // Refusals before the handshake may already have closed the channel.
-        let _ = peer.write_all(GREETING.as_bytes()).await;
+        let hello = match behavior {
+            Start::WrongMicro(micro) => {
+                GREETING.replace("\"micro\":4", &format!("\"micro\":{micro}"))
+            }
+            _ => GREETING.to_owned(),
+        };
+        let _ = peer.write_all(hello.as_bytes()).await;
     }
     loop {
         let mut line = String::new();
@@ -312,6 +320,7 @@ async fn run(fixture: &mut Custody<Fixture>) -> Result<(), Refusal> {
         fixture,
         assets(),
         OWNER,
+        test_linux_distribution(),
         &Shutdown::default(),
         Instant::now() + SETUP,
     )
@@ -436,6 +445,7 @@ async fn unproved_or_mismatched_assets_refuse_before_probing_or_starting() {
             &mut custody,
             verify_assets((image, pin(IMAGE)), (firmware, pin(FIRMWARE))),
             OWNER,
+            test_linux_distribution(),
             &Shutdown::default(),
             Instant::now() + SETUP,
         )
@@ -488,9 +498,15 @@ async fn native_transport_exchanges_prelaunch_qmp_on_the_live_clock() {
     let ((), pause_intact) = timeout_at(cutoff, async {
         tokio::join!(
             async {
-                let mut qmp = Qmp::handshake_prelaunch(reader, writer, &cancel, cutoff)
-                    .await
-                    .unwrap();
+                let mut qmp = Qmp::handshake_prelaunch_with_distribution(
+                    reader,
+                    writer,
+                    &cancel,
+                    cutoff,
+                    test_linux_distribution(),
+                )
+                .await
+                .unwrap();
                 qmp.observe_kvm_prelaunch(&cancel, cutoff).await.unwrap();
             },
             serve(child, &commands, Start::Kvm),
@@ -567,7 +583,15 @@ async fn root_or_closed_cutoff_or_cancelled_request_cannot_probe_or_launch() {
             _ => unreachable!(),
         }
         assert_eq!(
-            qualify(&mut fixture, assets(), owner, &cancel, cutoff).await,
+            qualify(
+                &mut fixture,
+                assets(),
+                owner,
+                test_linux_distribution(),
+                &cancel,
+                cutoff
+            )
+            .await,
             Err(Refusal {
                 reason,
                 release: Release::Undispatched
@@ -657,6 +681,7 @@ async fn partial_start_and_qmp_refusals_keep_cleanup_under_custody() {
                 &mut fixture,
                 assets(),
                 OWNER,
+                test_linux_distribution(),
                 &Shutdown::default(),
                 begin + Duration::from_secs(1)
             )
@@ -746,6 +771,7 @@ async fn cleanup_still_runs_after_cancellation_and_late_reap_is_no_pass() {
             &mut fixture,
             assets(),
             OWNER,
+            test_linux_distribution(),
             &cancel,
             Instant::now() + SETUP
         ),
@@ -768,7 +794,15 @@ async fn cleanup_still_runs_after_cancellation_and_late_reap_is_no_pass() {
         ..Fixture::default()
     });
     let cutoff = Instant::now() + Duration::from_secs(1);
-    let result = qualify(&mut fixture, assets(), OWNER, &Shutdown::default(), cutoff).await;
+    let result = qualify(
+        &mut fixture,
+        assets(),
+        OWNER,
+        test_linux_distribution(),
+        &Shutdown::default(),
+        cutoff,
+    )
+    .await;
     assert_eq!(
         result,
         Err(Refusal {
@@ -794,6 +828,7 @@ async fn dropping_the_launch_future_requests_termination_and_retains_custody() {
             &mut fixture,
             Ok(assets),
             OWNER,
+            test_linux_distribution(),
             &cancel,
             Instant::now() + SETUP,
         ));
@@ -838,6 +873,7 @@ async fn dropping_qualification_during_reap_keeps_custody_recoverable() {
             &mut custody,
             assets(),
             OWNER,
+            test_linux_distribution(),
             &cancel,
             Instant::now() + SETUP,
         ));
@@ -889,6 +925,7 @@ async fn transport_creation_failure_never_attempts_start_or_cleanup() {
             &mut custody,
             assets(),
             OWNER,
+            test_linux_distribution(),
             &Shutdown::default(),
             Instant::now() + SETUP,
             || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
@@ -963,5 +1000,24 @@ async fn a_prelaunch_reply_cannot_substitute_for_continuous_pause_evidence() {
         assert_eq!(custody.child.observations, 2);
         assert_commands(&custody.child, &[CAPABILITIES, ACCELERATORS, STATUS]);
         assert_cleanup_finished(&custody);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn qualifier_rejects_stock_and_unknown_qmp_before_negotiation() {
+    for micro in [3, 5] {
+        let mut fixture = Custody::new(Fixture {
+            start: Start::WrongMicro(micro),
+            ..Fixture::default()
+        });
+        assert_eq!(
+            run(&mut fixture).await,
+            Err(Refusal {
+                reason: Failure::Channel(ChannelError::Invalid),
+                release: Release::Reaped,
+            })
+        );
+        assert_cleanup_finished(&fixture);
+        assert_commands(&fixture.child, &[]);
     }
 }

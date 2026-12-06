@@ -50,6 +50,8 @@ struct Host {
     witnesses: Vec<ReadinessWitness>,
     stop_calls: Vec<BootIdentity>,
     force_calls: Vec<BootIdentity>,
+    graceful_cutoff: Option<Instant>,
+    force_window: Option<(Instant, Instant)>,
     recover_calls: Vec<BootIdentity>,
     dispose_calls: Vec<OfflineTestVm>,
     reply: Reply,
@@ -181,10 +183,11 @@ impl TestVmLiveBackend for FrameworkFixture {
         Some(witness)
     }
 
-    async fn graceful_stop(&self, boot: BootIdentity, _: Instant) -> GracefulStop {
+    async fn graceful_stop(&self, boot: BootIdentity, by: Instant) -> GracefulStop {
         let release = {
             let mut host = self.host();
             host.stop_calls.push(boot);
+            host.graceful_cutoff = Some(by);
             host.graceful
         };
         self.progress.notify_one();
@@ -193,10 +196,11 @@ impl TestVmLiveBackend for FrameworkFixture {
             .map_or(GracefulStop::NeedsReap, GracefulStop::Released)
     }
 
-    async fn force_reap(&self, boot: BootIdentity, _: Instant) -> Option<ReleaseEvidence> {
+    async fn force_reap(&self, boot: BootIdentity, by: Instant) -> Option<ReleaseEvidence> {
         let release = {
             let mut host = self.host();
             host.force_calls.push(boot);
+            host.force_window = Some((Instant::now(), by));
             host.force
         };
         self.progress.notify_one();
@@ -296,10 +300,19 @@ async fn wait_for(change: &Notify, mut predicate: impl FnMut() -> bool) {
 }
 
 async fn idle(controller: &Controller) {
-    wait_for(&controller.job_settled, || {
-        !controller.lock().unwrap().jobs.contains_key(&VM.vm_id)
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let settled = controller.job_settled.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            if !controller.lock().unwrap().jobs.contains_key(&VM.vm_id) {
+                return;
+            }
+            settled.await;
+        }
     })
-    .await;
+    .await
+    .expect("fixture job did not settle");
 }
 
 fn observation(controller: &Controller) -> Observation {
@@ -863,4 +876,310 @@ async fn readiness_deadline_tears_down_the_accounted_boot_without_ack() {
     );
     assert!(fixture.host().witnesses.is_empty());
     assert!(!fixture.host().storage_released);
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_fences_submissions_and_stops_an_unexpired_boot_without_disposal() {
+    let (fixture, controller) = setup();
+    let (start, witness) = ready(&controller, 1).await;
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let drain = controller.close_within(deadline);
+    assert_eq!(
+        observation(&controller),
+        Observation::Running(start.boot, None)
+    );
+    for error in [
+        controller.enroll(VM, EXPIRES).unwrap_err(),
+        controller
+            .submit(VM, request(1), Action::Start, NOW)
+            .unwrap_err(),
+        controller
+            .submit(VM, request(2), Action::Stop, NOW)
+            .unwrap_err(),
+    ] {
+        assert_eq!(
+            error.downcast_ref::<SessionRefusal>(),
+            Some(&SessionRefusal::Closed)
+        );
+    }
+    assert!(!controller.reap(VM, EXPIRES).unwrap());
+    drain.await.unwrap();
+    controller.close_within(deadline).await.unwrap();
+    assert_eq!(
+        completion(&controller, start),
+        Some(Completion::GuestReady(witness))
+    );
+    let Observation::Stopped(Some(release)) = observation(&controller) else {
+        panic!("expected a release receipt");
+    };
+    assert_eq!(release.disposition, ReleaseDisposition::Graceful);
+    assert_eq!(release.evidence.boot(), start.boot);
+    let record = load_record(&controller.lock().unwrap().db, VM).unwrap();
+    assert_eq!(record.expires_ms, EXPIRES);
+    assert!(!record.expiry_committed);
+    let state = fixture.host();
+    assert_eq!(state.stop_calls, [start.boot]);
+    assert!(state.force_calls.is_empty());
+    assert!(state.dispose_calls.is_empty());
+    assert!(!state.storage_released);
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_reserves_time_for_force_reap_and_preserves_unconfirmed_custody() {
+    for (force, confirmed) in [(Release::Both, true), (Release::TreeOnly, false)] {
+        let (fixture, controller) = setup();
+        let (start, _) = ready(&controller, 1).await;
+        {
+            let mut state = fixture.host();
+            state.graceful = Release::Wait;
+            state.force = force;
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let result = controller.close_within(deadline).await;
+        assert!(Instant::now() < deadline);
+        if confirmed {
+            result.unwrap();
+            let Observation::Stopped(Some(release)) = observation(&controller) else {
+                panic!("expected force-reap evidence");
+            };
+            assert_eq!(release.disposition, ReleaseDisposition::Forced);
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<SessionRefusal>(),
+                Some(&SessionRefusal::UncertainCustody)
+            );
+            assert_eq!(
+                observation(&controller),
+                Observation::Quarantined(Some(start.boot))
+            );
+        }
+        let state = fixture.host();
+        assert_eq!(state.force_calls, [start.boot]);
+        assert!(state.recover_calls.is_empty());
+        assert!(state.dispose_calls.is_empty());
+        assert!(!state.storage_released);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_timeout_waits_for_the_owned_job_and_does_not_run_recovery() {
+    let (fixture, controller) = setup();
+    fixture.host().reply = Reply::Wait;
+    let start = submit(&controller, 1, Action::Start);
+    wait_for(&fixture.progress, || fixture.host().pending_ack.is_some()).await;
+    {
+        let mut state = fixture.host();
+        state.graceful = Release::Wait;
+        state.force = Release::Wait;
+    }
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let error = controller.close_within(deadline).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<SessionRefusal>(),
+        Some(&SessionRefusal::UncertainCustody)
+    );
+    idle(&controller).await;
+    assert_eq!(
+        completion(&controller, start),
+        Some(Completion::StartFailed(None))
+    );
+    assert_eq!(
+        observation(&controller),
+        Observation::Quarantined(Some(start.boot))
+    );
+    assert!(fixture.host().dispose_calls.is_empty());
+    assert!(fixture.host().recover_calls.is_empty());
+}
+
+#[tokio::test]
+async fn close_within_stays_bounded_by_its_deadline_with_the_journal_mutex_held() {
+    let (_fixture, controller) = setup();
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let locked = Arc::clone(&controller);
+    let holder = std::thread::spawn(move || {
+        let _journal = locked.lock().unwrap();
+        entered.send(()).unwrap();
+        let _result = held.recv_timeout(Duration::from_secs(3));
+    });
+    waiting.await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let drain = controller.close_within(deadline);
+    let refused = controller
+        .submit(VM, request(1), Action::Start, NOW)
+        .unwrap_err();
+    let result = drain.await;
+    let returned = Instant::now();
+    let remained_locked = matches!(
+        controller.state.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    );
+    drop(release);
+    holder.join().unwrap();
+
+    assert_eq!(refused.downcast_ref(), Some(&SessionRefusal::Closed));
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.downcast_ref(),
+        Some(&SessionRefusal::UncertainCustody)
+    );
+    assert!(remained_locked);
+    assert!(returned >= deadline && returned < deadline + Duration::from_millis(250));
+}
+
+#[tokio::test]
+async fn close_deadline_bounds_sqlite_busy_wait_during_quiescence_check() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("busy.sqlite3");
+    let controller = session(
+        &FrameworkFixture::default(),
+        Connection::open(&path).unwrap(),
+    );
+    controller.enroll(VM, EXPIRES).unwrap();
+    let writer = Connection::open(path).unwrap();
+    writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+    let deadline = Instant::now() + Duration::from_millis(30);
+    let result = controller.close_within(deadline).await;
+    let returned = Instant::now();
+    writer.execute_batch("ROLLBACK;").unwrap();
+
+    assert_eq!(
+        result.unwrap_err().downcast_ref(),
+        Some(&SessionRefusal::UncertainCustody)
+    );
+    assert!(returned >= deadline && returned < deadline + Duration::from_millis(150));
+    controller
+        .close_within(Instant::now() + Duration::from_secs(1))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_cancels_start_and_leaves_time_to_force_reap() {
+    let (fixture, controller) = setup();
+    fixture.host().reply = Reply::Wait;
+    fixture.host().graceful = Release::Wait;
+    let start = submit(&controller, 1, Action::Start);
+    wait_for(&fixture.progress, || fixture.host().pending_ack.is_some()).await;
+
+    let deadline = Instant::now() + Duration::from_millis(100);
+    controller.close_within(deadline).await.unwrap();
+    let Some(Completion::StartFailed(Some(receipt))) = completion(&controller, start) else {
+        panic!("shutdown did not confirm release of the pending start");
+    };
+    assert_eq!(receipt.disposition, ReleaseDisposition::Forced);
+    assert_eq!(receipt.evidence.boot(), start.boot);
+    assert_eq!(
+        observation(&controller),
+        Observation::Stopped(Some(receipt))
+    );
+    let host = fixture.host();
+    let (force_start, force_cutoff) = host.force_window.unwrap();
+    assert!(host.graceful_cutoff.unwrap() <= force_start);
+    assert!(force_start < force_cutoff);
+    assert_eq!(force_cutoff, deadline);
+    assert!(host.recover_calls.is_empty());
+    assert!(host.dispose_calls.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_shortens_grace_already_in_progress_without_reissuing_stop() {
+    let (fixture, controller) = setup();
+    let (start, _) = ready(&controller, 1).await;
+    fixture.host().graceful = Release::Wait;
+    let stop = submit(&controller, 2, Action::Stop);
+    wait_for(&fixture.progress, || !fixture.host().stop_calls.is_empty()).await;
+    let deadline = Instant::now() + Duration::from_millis(100);
+    assert!(fixture.host().graceful_cutoff.unwrap() > deadline);
+
+    controller.close_within(deadline).await.unwrap();
+    let Some(Completion::Stopped(receipt)) = completion(&controller, stop) else {
+        panic!("in-flight stop did not confirm release before close");
+    };
+    assert_eq!(receipt.disposition, ReleaseDisposition::Forced);
+    let host = fixture.host();
+    assert_eq!(host.stop_calls, [start.boot]);
+    let (force_start, force_cutoff) = host.force_window.unwrap();
+    assert!(force_start < deadline);
+    assert_eq!(force_cutoff, deadline);
+}
+
+#[tokio::test]
+async fn close_reaps_start_while_another_writer_blocks_readiness() {
+    close_during_blocked_readiness("BEGIN IMMEDIATE;").await;
+}
+
+#[tokio::test]
+async fn close_reaps_start_while_a_reader_blocks_readiness_commit() {
+    close_during_blocked_readiness("BEGIN DEFERRED;").await;
+}
+
+async fn close_during_blocked_readiness(begin: &str) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("blocked-ready.sqlite3");
+    let fixture = FrameworkFixture::default();
+    fixture.host().reply = Reply::Wait;
+    fixture.host().graceful = Release::Wait;
+    let controller = session(&fixture, Connection::open(&path).unwrap());
+    controller.enroll(VM, EXPIRES).unwrap();
+    let start = submit(&controller, 1, Action::Start);
+    wait_for(&fixture.progress, || fixture.host().pending_ack.is_some()).await;
+
+    let blocker = Connection::open(path).unwrap();
+    blocker.execute_batch(begin).unwrap();
+    assert_eq!(
+        lookup(&blocker, VM, start.operation).unwrap(),
+        Some((start, None))
+    );
+    fixture.allow_ack.notify_one();
+    // The ready writer is the only controller job that can take this mutex.
+    // Close after it enters the journal and blocks on the other connection.
+    timeout(Duration::from_secs(1), async {
+        while !matches!(
+            controller.state.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fixture.host().witnesses.len(), 1);
+
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let error = controller.close_within(deadline).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref(),
+        Some(&SessionRefusal::UncertainCustody)
+    );
+    {
+        let host = fixture.host();
+        assert_eq!(host.stop_calls, [start.boot]);
+        assert_eq!(host.force_calls, [start.boot]);
+        let (force_start, force_cutoff) = host.force_window.unwrap();
+        assert!(force_start < deadline);
+        assert_eq!(force_cutoff, deadline);
+    }
+    assert_eq!(
+        lookup(&blocker, VM, start.operation).unwrap(),
+        Some((start, None))
+    );
+
+    blocker.execute_batch("ROLLBACK;").unwrap();
+    idle(&controller).await;
+    let Some(Completion::StartFailed(Some(release))) = completion(&controller, start) else {
+        panic!("cancelled Start must settle as failed even after the blocker releases SQLite");
+    };
+    assert_eq!(release.disposition, ReleaseDisposition::Forced);
+    assert_eq!(release.evidence.boot(), start.boot);
+    assert_eq!(
+        observation(&controller),
+        Observation::Stopped(Some(release))
+    );
+    assert!(fixture.host().dispose_calls.is_empty());
 }

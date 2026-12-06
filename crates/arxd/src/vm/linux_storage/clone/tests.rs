@@ -76,6 +76,7 @@ struct Workspace<'a> {
     golden_is_read_only: Cell<bool>,
     identity_reads: Cell<u32>,
     held_metadata_permits: Cell<u32>,
+    on_metadata_release: RefCell<Option<Box<dyn FnOnce()>>>,
     during_counters: Cell<Option<&'a dyn Fn()>>,
 }
 
@@ -130,6 +131,7 @@ impl Workspace<'_> {
             outer_path: Cell::new(Some(OUTER)),
             identity_reads: Cell::new(0),
             held_metadata_permits: Cell::new(0),
+            on_metadata_release: RefCell::new(None),
             during_counters: Cell::new(None),
             bound: Cell::new(Some(HardBound {
                 revision: [12; 16],
@@ -183,18 +185,24 @@ impl Workspace<'_> {
     }
 }
 
-struct FixtureMetadataPermit<'a>(&'a Cell<u32>);
+struct FixtureMetadataPermit<'a> {
+    held: &'a Cell<u32>,
+    on_release: &'a RefCell<Option<Box<dyn FnOnce()>>>,
+}
 
 impl MetadataPermit for FixtureMetadataPermit<'_> {
     fn check(&self) -> Result<(), NativeRefusal> {
-        assert!(self.0.get() > 0);
+        assert!(self.held.get() > 0);
         Ok(())
     }
 }
 
 impl Drop for FixtureMetadataPermit<'_> {
     fn drop(&mut self) {
-        self.0.set(self.0.get() - 1);
+        if let Some(observe) = self.on_release.take() {
+            observe();
+        }
+        self.held.set(self.held.get() - 1);
     }
 }
 
@@ -217,7 +225,10 @@ impl EnrollmentEvidence for Workspace<'_> {
     fn hold_metadata(&self) -> Result<Box<dyn MetadataPermit + '_>, NativeRefusal> {
         let held = &self.held_metadata_permits;
         held.set(held.get() + 1);
-        Ok(Box::new(FixtureMetadataPermit(held)))
+        Ok(Box::new(FixtureMetadataPermit {
+            held,
+            on_release: &self.on_metadata_release,
+        }))
     }
 
     fn resolve(&self, directory: Directory, _: &Path) -> Result<DirectoryIdentity, NativeRefusal> {
@@ -1486,6 +1497,40 @@ fn register_fixture_boot(
     worker: &PendingOperation,
     nonce: u8,
 ) -> BootEpoch {
+    let request = fixture_boot_request(controller, worker, nonce);
+    let store = controller.compose_store();
+    let prior = store
+        .read_only(|db| {
+            let scope = db.query_row("SELECT scope_id FROM linux_test_allocation_v1", [], |r| {
+                r.get(0)
+            })?;
+            Ok(crate::store::vm::linux_test::current_boot(db, scope)?.map(|boot| (scope, boot)))
+        })
+        .unwrap();
+    if let Some((scope, prior)) = prior {
+        // This synthetic v19 fixture exercises release accounting without
+        // native media. Restart preparation is exercised by launch tests.
+        let allocation = session.key();
+        return store
+            .transact(|db| {
+                crate::store::vm::linux_test::record_restart(
+                    db,
+                    allocation.operation,
+                    scope,
+                    prior,
+                    request,
+                )
+            })
+            .unwrap();
+    }
+    session.register_boot(request).unwrap()
+}
+
+fn fixture_boot_request(
+    controller: &VmController<TestClock>,
+    worker: &PendingOperation,
+    nonce: u8,
+) -> BootRequest {
     let operation = controller
         .compose_store()
         .read_only(|db| {
@@ -1496,15 +1541,13 @@ fn register_fixture_boot(
             )?)
         })
         .unwrap();
-    session
-        .register_boot(BootRequest {
-            operation,
-            activity: worker.activity_id(),
-            boot: [nonce; 16],
-            worker: [nonce + 30; 16],
-            transport: [nonce + 60; 16],
-        })
-        .unwrap()
+    BootRequest {
+        operation,
+        activity: worker.activity_id(),
+        boot: [nonce; 16],
+        worker: [nonce + 30; 16],
+        transport: [nonce + 60; 16],
+    }
 }
 
 fn stop_owner(
