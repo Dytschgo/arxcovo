@@ -2,9 +2,18 @@ import type { Page } from '@playwright/test';
 
 // Report categories and counts only: titles, URLs, console text and errors may contain secrets.
 export async function startupFailureDiagnostics(page: Page, elapsedMs: number) {
-  const collect = async () => {
-    const [state, consoleMessages, pageErrors] = await Promise.all([
-      page.evaluate(() => {
+  const oneOf = (value: unknown, allowed: readonly string[]) =>
+    typeof value === 'string' && allowed.includes(value) ? value : 'other';
+  const snapshot: {
+    state: null | { readyState: string; url: string; title: string; navigation: null | { type: string; domContentLoaded: boolean; load: boolean } };
+    consoleCount: number | null;
+    pageErrorCount: number | null;
+  } = { state: null, consoleCount: null, pageErrorCount: null };
+
+  // Each request can fail or stall independently. Never include its error text.
+  const pending = [
+    Promise.resolve().then(async () => {
+      const state = await page.evaluate(() => {
         const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
         return {
           readyState: document.readyState,
@@ -16,14 +25,8 @@ export async function startupFailureDiagnostics(page: Page, elapsedMs: number) {
             load: navigation.loadEventEnd > 0,
           } : null,
         };
-      }),
-      page.consoleMessages(),
-      page.pageErrors(),
-    ]);
-    const oneOf = (value: unknown, allowed: readonly string[]) =>
-      typeof value === 'string' && allowed.includes(value) ? value : 'other';
-    return {
-      state: {
+      });
+      snapshot.state = {
         readyState: oneOf(state.readyState, ['loading', 'interactive', 'complete']),
         url: oneOf(state.url, ['expected', 'other']),
         title: oneOf(state.title, ['expected', 'initial', 'other']),
@@ -32,21 +35,19 @@ export async function startupFailureDiagnostics(page: Page, elapsedMs: number) {
           domContentLoaded: state.navigation.domContentLoaded === true,
           load: state.navigation.load === true,
         } : null,
-      },
-      consoleCount: Math.min(consoleMessages.length, 200),
-      pageErrorCount: Math.min(pageErrors.length, 200),
-    };
-  };
+      };
+    }),
+    Promise.resolve().then(async () => { snapshot.consoleCount = Math.min((await page.consoleMessages()).length, 200); }),
+    Promise.resolve().then(async () => { snapshot.pageErrorCount = Math.min((await page.pageErrors()).length, 200); }),
+  ];
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const snapshot = await Promise.race([
-      collect(),
-      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 1000); }),
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise<void>(resolve => { timer = setTimeout(resolve, 1000); }),
     ]);
-    return { elapsedMs: Math.round(elapsedMs), pollCount: null, snapshot };
-  } catch {
-    return { elapsedMs: Math.round(elapsedMs), pollCount: null, snapshot: null };
+    return { elapsedMs: Math.round(elapsedMs), pollCount: null, snapshot: { ...snapshot } };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
