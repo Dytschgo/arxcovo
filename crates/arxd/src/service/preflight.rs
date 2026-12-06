@@ -16,9 +16,25 @@ pub enum ExecutionUnavailable {
     Quarantined,
     Busy,
     Stopping,
-    /// ADR 0086 owner-session profile: no verified owner worker is available.
+    /// No verified executor is attached to the installed owner profile.
     OwnerSessionAbsent,
 }
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn linux_owner_client(
+    config: &super::config::ServiceConfig,
+) -> Result<(), ExecutionUnavailable> {
+    let Some(owner) = config.owner_identity() else {
+        return Err(ExecutionUnavailable::OwnerSessionAbsent);
+    };
+    if !super::config::owner_linux::linux_owner_uid(owner) {
+        return Err(ExecutionUnavailable::PreflightFailed);
+    }
+    if owner != config.client_identity() {
+        return Err(ExecutionUnavailable::AccountIdentityChanged);
+    }
+    Ok(())
+}
+
 impl ExecutionUnavailable {
     #[must_use]
     pub fn as_str(self) -> &'static str {

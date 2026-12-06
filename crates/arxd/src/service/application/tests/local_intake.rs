@@ -60,6 +60,7 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin>(raw: &mut BufReader<S>, id: 
 }
 
 mod installed_vm;
+mod linux_owner;
 
 fn call(name: &str, arguments: &Value) -> Value {
     json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}})
@@ -155,7 +156,13 @@ async fn installed_strict_intake_refuses_and_audits_without_vm_dispatch() {
         assert_strict_frame_boundaries(&endpoint).await;
 
         let mut raw = connect(&endpoint).await;
-        assert!(exchange(&mut raw, call("list_hosts", &json!({}))).await["result"].is_object());
+        let result = exchange(&mut raw, call("list_hosts", &json!({}))).await;
+        let hosts: Value =
+            serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let execution = &hosts["hosts"][0]["execution"];
+        assert_eq!(execution["available"], false);
+        assert_eq!(execution["reason"], "owner_session_absent");
+        assert!(execution["identity"].is_null());
         request.cancel();
         assert!(matches!(raw.read(&mut [0]).await, Ok(0) | Err(_)));
     };

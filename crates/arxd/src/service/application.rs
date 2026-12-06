@@ -65,6 +65,17 @@ pub(crate) trait Hooks: Send + Sync + 'static {
     ) -> Result<(crate::dashboard::password::Verifier, std::fs::File), ExitCode> {
         crate::dashboard::password::Verifier::load(path).map_err(|_| ExitCode::Config)
     }
+    /// Explicit composition seam for a qualified Linux backend. Native hooks
+    /// inherit the refusal until the installed route is qualified on Linux.
+    #[cfg(any(test, target_os = "linux"))]
+    fn linux_owner_backend(
+        &self,
+        _: &Layout,
+        _: &ServiceConfig,
+        _: &crate::development::Cancellation,
+    ) -> Result<super::linux_owner_execution::Qualified, ExecutionUnavailable> {
+        Err(ExecutionUnavailable::OwnerSessionAbsent)
+    }
     /// ADR 0086: no worker is started by the default hooks.
     fn owner_worker(&self, _: &Layout, _: &ServiceConfig) -> Option<Supervisor> {
         None
@@ -345,8 +356,22 @@ impl<H: Hooks> Application for ServiceApplication<H> {
     async fn open_store(&mut self) -> Result<(), ExitCode> {
         let hooks = self.hooks.clone();
         let layout = self.layout.clone().ok_or(ExitCode::Layout)?;
-        let mut activity = self.blocking.run(move || hooks.store(&layout)).await?;
+        let mut activity = self
+            .blocking
+            .run({
+                let layout = layout.clone();
+                move || hooks.store(&layout)
+            })
+            .await?;
         let config = self.config.as_ref().ok_or(ExitCode::Config)?;
+        #[cfg(any(test, target_os = "linux"))]
+        if layout.platform() == super::layout::Platform::Linux && config.owner_identity().is_some()
+        {
+            activity.dedicated = None;
+            activity.linux_owner_execution = Some(Arc::default());
+            self.activity = Some(Arc::new(activity));
+            return Ok(());
+        }
         if config.owner_identity().is_some() {
             let (_, memory_bytes, pids) = config.limits();
             activity.dedicated = None;
@@ -432,6 +457,25 @@ impl<H: Hooks> Application for ServiceApplication<H> {
             self.config.clone(),
             self.activity.clone(),
         ) {
+            #[cfg(any(test, target_os = "linux"))]
+            if let Some(execution) = activity.linux_owner_execution.clone() {
+                let startup = execution.clone();
+                let preflight = self
+                    .blocking
+                    .run(move || {
+                        // Keep the ordinary inventory preflight separate from owner
+                        // qualification. It cannot supply a dedicated executor.
+                        startup.preflight(&layout, &config, |stop| {
+                            hooks.linux_owner_backend(&layout, &config, stop)
+                        });
+                        Ok(())
+                    })
+                    .await;
+                if preflight.is_err() {
+                    execution.quarantine_startup();
+                }
+                return;
+            }
             let reason = self
                 .blocking
                 .run(move || Ok(hooks.preflight(&layout, &config)))
@@ -526,7 +570,7 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         let activity = self.activity.clone().ok_or(ExitCode::Store)?;
         let stop = self.stop.clone();
         // Worker readiness is not SCM readiness: the owner may be logged off.
-        if self.owner_worker.is_none() {
+        if activity.owner_execution.is_some() && self.owner_worker.is_none() {
             let layout = self.layout.as_ref().ok_or(ExitCode::Layout)?;
             self.owner_worker = self.hooks.owner_worker(layout, config);
         }
@@ -612,6 +656,14 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         if let Some(vm) = &self.installed_test_vm {
             vm.fence();
         }
+        #[cfg(any(test, target_os = "linux"))]
+        if let Some(execution) = self
+            .activity
+            .as_ref()
+            .and_then(|a| a.linux_owner_execution.as_ref())
+        {
+            execution.close();
+        }
         self.dashboard_stop.cancel();
         self.dashboard.take();
         #[cfg(target_os = "linux")]
@@ -691,6 +743,16 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         #[cfg(test)]
         self.hooks.discovery_barrier("drain_blocking");
         self.blocking.drain().await;
+        #[cfg(any(test, target_os = "linux"))]
+        if let Some(execution) = self
+            .activity
+            .as_ref()
+            .and_then(|a| a.linux_owner_execution.as_ref())
+            && !execution.drain().await
+        {
+            self.owner_drain_unconfirmed = true;
+            result = result.and(Err(ExitCode::Store));
+        }
         if let Some(activity) = self.activity.clone() {
             let pending = self
                 .blocking

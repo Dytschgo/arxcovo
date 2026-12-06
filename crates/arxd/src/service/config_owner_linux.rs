@@ -89,7 +89,7 @@ pub(crate) fn owner_vm_config_valid(path: &str) -> bool {
 }
 
 /// A Linux owner UID: decimal, at least 1000, and neither root nor `u32::MAX`.
-pub(super) fn linux_owner_uid(identity: &str) -> bool {
+pub(in crate::service) fn linux_owner_uid(identity: &str) -> bool {
     let Ok(uid) = identity.parse::<u32>() else {
         return false;
     };

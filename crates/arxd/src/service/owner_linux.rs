@@ -37,6 +37,8 @@ pub(super) struct TerminalEvidence {
     pub observed_gid: Option<u32>,
     pub observation_point: Option<ObservationPoint>,
     pub reason: Option<Reason>,
+    #[serde(skip)]
+    pre_exec: Option<(u32, u32)>,
 }
 
 enum Payload {
@@ -54,6 +56,21 @@ pub(super) struct Terminal {
 }
 
 impl Terminal {
+    pub(super) fn fault(&self) -> Option<Unavailable> {
+        self.fault
+    }
+
+    pub(super) fn receipt(&self) -> crate::store::linux_owner::LinuxOwnerEvidence {
+        crate::store::linux_owner::LinuxOwnerEvidence {
+            pre_exec: self.evidence.pre_exec,
+            standard_rights: self.evidence.reason.is_none(),
+            stop: self.evidence.stop_reason,
+            exit_code: self.evidence.exit_code,
+            boundary: self.evidence.tree_boundary,
+            cleanup_confirmed: self.evidence.cleanup_confirmed,
+        }
+    }
+
     /// Use after authenticated terminal persistence. A withheld stream has no
     /// retained bytes or byte counts, including when the identity still matches.
     pub(super) fn command_output(self, budget: usize) -> Value {
@@ -146,7 +163,7 @@ fn parse_tools(result: &RunResult) -> Option<(Vec<ToolVersion>, RightsFact)> {
 impl TerminalEvidence {
     fn observe(owner: LinuxOwnerCredential, observed: LinuxOwnerObservation) -> Self {
         let (mut uid, mut gid, mut matches) = (None, None, None);
-        if let Some(identity) = observed.identity {
+        if let Some(identity) = &observed.identity {
             uid = (identity.uid == owner.uid()).then_some(identity.uid);
             gid = (identity.gid == owner.primary_gid()).then_some(identity.gid);
             matches = Some(uid.is_some() && gid.is_some());
@@ -169,6 +186,9 @@ impl TerminalEvidence {
             observed_gid: gid,
             observation_point: matches.map(|_| ObservationPoint::PreExec),
             reason: None,
+            pre_exec: observed
+                .identity
+                .map(|identity| (identity.uid, identity.gid)),
         }
     }
 }
@@ -192,6 +212,9 @@ fn uncertain(
     residue: bool,
 ) -> Terminal {
     let mut evidence = TerminalEvidence::observe(owner, observation);
+    if residue {
+        evidence.cleanup_confirmed = Some(false);
+    }
     evidence.reason =
         Some(containment_fault(&evidence, residue).unwrap_or(Reason::ExecutionFailed));
     Terminal {
@@ -207,7 +230,7 @@ fn assess(
     result: RunResult,
     residue: bool,
 ) -> Terminal {
-    let cleanup = Some(result.tree_cleanup_confirmed);
+    let cleanup = Some(result.tree_cleanup_confirmed && !residue);
     let ObservedIdentity {
         uid,
         gid,

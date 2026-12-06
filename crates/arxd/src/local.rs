@@ -589,7 +589,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     activity: Option<Arc<crate::store::Activity>>,
     profile: ConnectionProfile,
 ) -> Result<()> {
-    let principal = tokio::time::timeout(AUTH_TIMEOUT, async {
+    let agent = tokio::time::timeout(AUTH_TIMEOUT, async {
         let mut preamble = [0u8; 70]; // "ARX1 " + exactly 64 hex + newline
         stream.read_exact(&mut preamble).await?;
         if &preamble[..5] != b"ARX1 " || preamble[69] != b'\n' {
@@ -597,10 +597,11 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
         let token = std::str::from_utf8(&preamble[5..69])?;
         config
-            .authenticate(token)
+            .authenticate_agent(token)
             .ok_or_else(|| anyhow::anyhow!("authentication failed"))
     })
     .await??;
+    let principal = agent.principal().to_owned();
     tokio::time::timeout(AUTH_TIMEOUT, stream.write_all(b"OK\n")).await??;
     let (read, write) = tokio::io::split(stream);
     let vm = profile
@@ -634,11 +635,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         let transport =
             AsyncRwTransport::new_server(sdk_read, sdk_write).with_max_line_length(sdk_limit);
         if let Some(connection) = &vm {
-            let service =
-                tokio::time::timeout(AUTH_TIMEOUT, connection.inventory().serve(transport))
-                    .await??;
-            service.waiting().await?;
-            return Ok::<_, anyhow::Error>(());
+            return serve_inventory(connection.inventory(), transport).await;
         }
         let handler = crate::mcp::Inventory {
             execution: config.execution.clone(),
@@ -647,33 +644,31 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         };
         #[cfg(test)]
         if let Some((route, vm)) = &installed_vm {
-            let service = tokio::time::timeout(
-                AUTH_TIMEOUT,
-                route.inventory(handler, vm.inventory()).serve(transport),
-            )
-            .await??;
-            service.waiting().await?;
-            return Ok::<_, anyhow::Error>(());
+            let owner = crate::mcp::linux_owner::Local {
+                inventory: handler,
+                agent: Arc::new(agent),
+            };
+            return serve_inventory(route.inventory(owner, vm.inventory()), transport).await;
         }
         #[cfg(target_os = "linux")]
         if let (Some(build), Some(close)) = (profile.build, &close) {
-            let service = tokio::time::timeout(
-                AUTH_TIMEOUT,
-                crate::mcp::DelegatedInventory {
-                    local: handler,
-                    build,
-                    closed: close.0.clone(),
-                }
-                .serve(transport),
-            )
-            .await??;
-            service.waiting().await?;
-            return Ok::<_, anyhow::Error>(());
+            let delegated = crate::mcp::DelegatedInventory {
+                local: handler,
+                build,
+                closed: close.0.clone(),
+            };
+            return serve_inventory(delegated, transport).await;
+        }
+        #[cfg(any(test, target_os = "linux"))]
+        if handler.activity.linux_owner_execution.is_some() {
+            let handler = crate::mcp::linux_owner::Local {
+                inventory: handler,
+                agent: Arc::new(agent),
+            };
+            return serve_inventory(handler, transport).await;
         }
         let _ = profile;
-        let service = tokio::time::timeout(AUTH_TIMEOUT, handler.serve(transport)).await??;
-        service.waiting().await?;
-        Ok::<_, anyhow::Error>(())
+        serve_inventory(handler, transport).await
     };
     tokio::select! {
         result = protocol => result?,
@@ -685,6 +680,15 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         ) => result?,
         result = forward_bounded(pump_read, write, RESPONSE_LIMIT) => result?,
     }
+    Ok(())
+}
+
+async fn serve_inventory(
+    handler: impl rmcp::ServerHandler,
+    transport: impl rmcp::transport::Transport<rmcp::RoleServer> + 'static,
+) -> Result<()> {
+    let service = tokio::time::timeout(AUTH_TIMEOUT, handler.serve(transport)).await??;
+    service.waiting().await?;
     Ok(())
 }
 

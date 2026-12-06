@@ -273,6 +273,9 @@ pub(crate) mod owner_worker;
 pub mod owner_install_windows;
 
 #[cfg(any(test, target_os = "linux"))]
+#[path = "executor/linux_owner.rs"]
+pub(crate) mod linux_owner_execution;
+#[cfg(any(test, target_os = "linux"))]
 mod owner_linux;
 mod unix_bridge;
 
