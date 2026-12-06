@@ -270,7 +270,8 @@ async fn installed_linux_owner_refusal_write_failure_fails_stop_audit() {
         ready.notified().await;
         let db = rusqlite::Connection::open(&db_path).unwrap();
         db.execute_batch(
-            "CREATE TRIGGER fail_owner_refusal BEFORE UPDATE OF outcome ON activity
+            "PRAGMA journal_mode=TRUNCATE;
+             CREATE TRIGGER fail_owner_refusal BEFORE UPDATE OF outcome ON activity
              WHEN OLD.tool='run_command' AND OLD.outcome='started' AND NEW.outcome='refused'
              BEGIN SELECT RAISE(FAIL, 'fixture'); END;",
         )
