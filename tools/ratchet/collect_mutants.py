@@ -31,6 +31,7 @@ DASHBOARD_READ = "crates/arxd/src/dashboard/read.rs"
 DASHBOARD_ASSETS = "crates/arxd/src/dashboard/assets.rs"
 PEER_RPC_WIRE = "crates/arxd/src/cluster/consensus/peer_rpc_wire.rs"
 CLUSTER_STARTUP_PLAN = "crates/arxd/src/cluster/startup_plan.rs"
+VM_CONSOLE = "crates/arxd/src/vm/console.rs"
 COMPOSE_LAYOUT = "crates/arx-guest/src/compose/layout.rs"
 COMPOSE_CODEC = "crates/arx-guest/src/compose/codec.rs"
 VAULT_FILES_PIN = {
@@ -535,6 +536,17 @@ SCOPES = {
         "covers": "Standard padded RFC 4648 Base64 output from encode_base64",
         "shards": 2,
         "platform": LINUX,
+    },
+    "vm-console-png": {
+        "package": "arxd",
+        "files": [VM_CONSOLE],
+        "tests": [],
+        "lib_tests": "vm::console::tests::",
+        "include_re": mutation_labels(VM_CONSOLE, "Frame::from_png"),
+        "covers": "VM console PNG admission: frame size, signature, chunk bounds and CRC, "
+                  "dimensions, and required chunk ordering",
+        "shards": 4,
+        "platform": WINDOWS,
     },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
