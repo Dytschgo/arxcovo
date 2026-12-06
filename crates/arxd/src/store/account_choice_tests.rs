@@ -205,7 +205,7 @@ fn empty_v1_deleted_row_sequence_survives_all_upgrades() {
 }
 
 /// Released v4/v5 activity DDL, before installed Linux owner provenance.
-fn released_activity_ddl(version: u32) -> String {
+pub(super) fn released_activity_ddl(version: u32) -> String {
     let v5_actor = "CHECK(actor_kind IN ('agent','daemon','owner')
         AND (actor_kind<>'daemon' OR principal='arxd')
         AND (actor_kind<>'owner' OR (principal='owner' AND tool='run_command' AND class='action')))";

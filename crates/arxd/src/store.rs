@@ -20,6 +20,20 @@ mod delegated_build_tests;
 )]
 pub(crate) mod linux_owner;
 
+const RETAIN_READ_ACTIVITY: &str = "DELETE FROM activity
+    WHERE class='read' AND identity_mode IS NOT 'installed_linux_owner'
+        AND id NOT IN (SELECT id FROM activity WHERE class='read'
+            AND identity_mode IS NOT 'installed_linux_owner' AND id NOT IN (SELECT activity_id FROM delegated_build)
+            ORDER BY id DESC LIMIT 200)
+        AND id NOT IN (SELECT activity_id FROM delegated_build)";
+
+// Keep the rejection visible to include_reads while retaining it separately
+// from ordinary reads. A delayed completion takes one of the 200 slots.
+const RETAIN_LINUX_OWNER_REJECTIONS: &str = "DELETE FROM activity
+    WHERE identity_mode='installed_linux_owner' AND outcome='rejected'
+        AND id NOT IN (SELECT id FROM activity WHERE identity_mode='installed_linux_owner' AND outcome='rejected'
+            ORDER BY (id=?1) DESC,id DESC LIMIT 200)";
+
 /// Memory-only cache of released discovery response metadata.
 #[derive(Clone)]
 pub(crate) struct ToolCache {
@@ -409,8 +423,8 @@ impl Activity {
 
     fn retain_activity(tx: rusqlite::Transaction<'_>) -> Result<i64> {
         let id = tx.last_insert_rowid();
-        tx.execute_batch("DELETE FROM activity WHERE class='read' AND id NOT IN (SELECT id FROM activity WHERE class='read' AND id NOT IN (SELECT activity_id FROM delegated_build) ORDER BY id DESC LIMIT 200) AND id NOT IN (SELECT activity_id FROM delegated_build);
-            DELETE FROM activity WHERE class<>'read'
+        tx.execute(RETAIN_READ_ACTIVITY, [])?;
+        tx.execute_batch("DELETE FROM activity WHERE class<>'read'
                 AND NOT (outcome='started' AND (actor_kind='owner' OR identity_mode IS 'installed_linux_owner'))
                 AND id NOT IN (SELECT id FROM activity WHERE class<>'read' AND id NOT IN (SELECT activity_id FROM delegated_build) ORDER BY id DESC LIMIT 1000)
                 AND id NOT IN (SELECT activity_id FROM delegated_build);")?;
@@ -514,7 +528,12 @@ impl Activity {
             .join(",");
         let changed = tx.execute(&format!("UPDATE activity SET outcome=?,finished_at_ms=?,class=CASE WHEN ?1='rejected' THEN 'read' ELSE class END,{assignments} WHERE id=? AND {predicate}"), rusqlite::params_from_iter(values))?;
         if changed == 1 {
-            tx.execute("DELETE FROM activity WHERE class='read' AND id NOT IN (SELECT id FROM activity WHERE class='read' AND id NOT IN (SELECT activity_id FROM delegated_build) ORDER BY id DESC LIMIT 200) AND id NOT IN (SELECT activity_id FROM delegated_build)", [])?;
+            tx.execute(RETAIN_READ_ACTIVITY, [])?;
+            if outcome == Outcome::Rejected
+                && metadata.identity_mode == Some(IdentityMode::InstalledLinuxOwner)
+            {
+                tx.execute(RETAIN_LINUX_OWNER_REJECTIONS, [id])?;
+            }
             check_size(tx)?;
         }
         Ok(changed)

@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::{Agent, Config};
 use crate::store::{ActivityRow, ListActivity};
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 
 const AGENT: &str = "fixture-agent";
@@ -27,6 +27,15 @@ fn authenticated_agent(state_dir: &std::path::Path) -> AuthenticatedAgent {
 }
 
 fn list(store: &Activity, principal: &str, activity_id: i64) -> Vec<ActivityRow> {
+    receipts(store, principal, Some(activity_id), true).unwrap()
+}
+
+fn receipts(
+    store: &Activity,
+    principal: &str,
+    activity_id: Option<i64>,
+    include_reads: bool,
+) -> Result<Vec<ActivityRow>> {
     let read = store.start(principal, "list_activity").unwrap();
     let result = store.list_filtered(
         principal,
@@ -34,12 +43,12 @@ fn list(store: &Activity, principal: &str, activity_id: i64) -> Vec<ActivityRow>
         &ListActivity {
             limit: 10,
             before_id: None,
-            include_reads: true,
+            include_reads,
         },
-        Some(activity_id),
+        activity_id,
     );
     store.finish(read, "succeeded").unwrap();
-    result.unwrap().activities
+    Ok(result?.activities)
 }
 
 fn clean_evidence() -> LinuxOwnerEvidence {
@@ -153,38 +162,44 @@ fn incomplete_or_mismatched_evidence_never_completes_as_success() {
     let pin = LinuxOwnerPin::new(UID, GID).unwrap();
     for (identity, boundary, cleanup, reason) in [
         (
-            (UID, GID),
+            Some((UID, GID)),
             TreeBoundary::LinuxCgroup,
             Some(false),
             Reason::CleanupUnconfirmed,
         ),
         (
-            (UID, GID),
+            Some((UID, GID)),
             TreeBoundary::LinuxCgroup,
             None,
             Reason::CleanupUnconfirmed,
         ),
         (
-            (UID, GID),
+            Some((UID, GID)),
             TreeBoundary::ProcessGroup,
             Some(true),
             Reason::CleanupUnconfirmed,
         ),
         (
-            (4421, GID),
+            Some((4421, GID)),
             TreeBoundary::LinuxCgroup,
             Some(true),
             Reason::IdentityMismatch,
         ),
         (
-            (UID, 8201),
+            Some((UID, 8201)),
             TreeBoundary::LinuxCgroup,
             Some(true),
             Reason::IdentityMismatch,
         ),
+        (
+            None,
+            TreeBoundary::LinuxCgroup,
+            Some(true),
+            Reason::ExecutionFailed,
+        ),
     ] {
         let evidence = || LinuxOwnerEvidence {
-            pre_exec: Some(identity),
+            pre_exec: identity,
             boundary: Some(boundary),
             cleanup_confirmed: cleanup,
             ..clean_evidence()
@@ -204,25 +219,30 @@ fn incomplete_or_mismatched_evidence_never_completes_as_success() {
             .unwrap()
             .finish(Outcome::Failed, Some(reason), Some(evidence()))
             .unwrap();
-        let row = list(&store, AGENT, id).pop().unwrap();
-        assert_eq!(row.outcome, Outcome::Failed);
-        assert_eq!(row.metadata.reason, Some(reason));
-        assert_eq!(row.metadata.stop_reason, Some(StopReason::Exited));
-        assert_eq!(row.metadata.exit_code, Some(0));
-        assert_eq!(row.metadata.cleanup_confirmed, cleanup);
-        assert_eq!(row.metadata.tree_boundary, Some(boundary));
-        assert_eq!(
-            row.metadata.identity_matches_pin,
-            Some(identity == (UID, GID))
-        );
-        assert_eq!(
-            row.metadata.observed_id,
-            (identity.0 == UID).then(|| UID.to_string())
-        );
-        assert_eq!(
-            row.metadata.observed_gid,
-            (identity.1 == GID).then_some(GID)
-        );
+        let exact = list(&store, AGENT, id).pop().unwrap();
+        let paged = receipts(&store, AGENT, None, false)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap();
+        let matched = identity.map(|observed| observed == (UID, GID));
+        for row in [exact, paged] {
+            assert_eq!(row.outcome, Outcome::Failed);
+            assert_eq!(row.metadata.reason, Some(reason));
+            assert_eq!(row.metadata.stop_reason, Some(StopReason::Exited));
+            assert_eq!(row.metadata.exit_code, Some(0));
+            assert_eq!(row.metadata.cleanup_confirmed, cleanup);
+            assert_eq!(row.metadata.tree_boundary, Some(boundary));
+            assert_eq!(row.metadata.identity_matches_pin, matched);
+            assert_eq!(
+                row.metadata.observed_id,
+                (matched == Some(true)).then(|| UID.to_string())
+            );
+            assert_eq!(
+                row.metadata.observed_gid,
+                (matched == Some(true)).then_some(GID)
+            );
+        }
     }
     for (stop, exit) in [
         (StopReason::Cancelled, None),
@@ -396,6 +416,63 @@ fn sqlite_and_bounded_reader_enforce_linux_owner_shape() {
 }
 
 #[test]
+fn migrated_owner_identity_constraints_agree_with_exact_and_paged_reader() {
+    for version in [4, 5] {
+        let dir = crate::service::application::tests::private_temp();
+        drop(Activity::open(dir.path()).unwrap());
+        let db = Connection::open(dir.path().join("activity.sqlite3")).unwrap();
+        let ddl = crate::store::account_choice_tests::released_activity_ddl(version);
+        db.execute_batch(&format!(
+            "DROP TABLE activity; {ddl} PRAGMA user_version={version};"
+        ))
+        .unwrap();
+        let store = Activity::open(dir.path()).unwrap();
+        assert_eq!(
+            db.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
+                .unwrap(),
+            6
+        );
+        let agent = authenticated_agent(dir.path());
+        let id = store
+            .start_linux_owner(
+                &agent,
+                Tool::RunCommand,
+                Some(LinuxOwnerPin::new(UID, GID).unwrap()),
+            )
+            .unwrap()
+            .finish(Outcome::Succeeded, None, Some(clean_evidence()))
+            .unwrap();
+        assert_eq!(list(&store, AGENT, id)[0].metadata.observed_gid, Some(GID));
+
+        let uid = UID.to_string();
+        let embedded_nul = format!("{uid}\0fixture-suffix");
+        let update = "UPDATE activity SET outcome='failed',reason='execution_failed',
+            observed_id=?1,observed_gid=?2,identity_matches_pin=?3 WHERE id=?4";
+        for (uid_text, gid, matches) in [
+            (Some(embedded_nul.as_str()), Some(GID), true),
+            (Some(uid.as_str()), None, false),
+            (None, Some(GID), false),
+            (Some(uid.as_str()), None, true),
+            (None, Some(GID), true),
+        ] {
+            assert!(
+                db.execute(update, params![uid_text, gid, matches, id])
+                    .is_err()
+            );
+            db.execute_batch("PRAGMA ignore_check_constraints=ON")
+                .unwrap();
+            db.execute(update, params![uid_text, gid, matches, id])
+                .unwrap();
+            assert!(receipts(&store, AGENT, Some(id), true).is_err());
+            assert!(receipts(&store, AGENT, None, false).is_err());
+            db.execute_batch("PRAGMA ignore_check_constraints=OFF")
+                .unwrap();
+            db.execute(update, params![uid, GID, true, id]).unwrap();
+        }
+    }
+}
+
+#[test]
 fn action_retention_preserves_an_in_flight_owner_receipt() {
     let dir = crate::service::application::tests::private_temp();
     let store = Activity::open(dir.path()).unwrap();
@@ -424,4 +501,43 @@ fn action_retention_preserves_an_in_flight_owner_receipt() {
     pending
         .finish(Outcome::Refused, Some(Reason::PreflightFailed), None)
         .unwrap();
+}
+
+#[test]
+fn delayed_rejection_survives_its_commit_and_first_audited_exact_read() {
+    let dir = crate::service::application::tests::private_temp();
+    let store = Activity::open(dir.path()).unwrap();
+    let agent = authenticated_agent(dir.path());
+    let pending = store
+        .start_linux_owner(&agent, Tool::RunCommand, None)
+        .unwrap();
+    let db = Connection::open(dir.path().join("activity.sqlite3")).unwrap();
+    db.execute_batch("WITH RECURSIVE newer(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM newer WHERE n<200)
+        INSERT INTO activity(principal,actor_kind,class,tool,outcome)
+        SELECT 'fixture-other','agent','read','list_hosts','succeeded' FROM newer;
+        WITH RECURSIVE newer(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM newer WHERE n<200)
+        INSERT INTO activity(principal,actor_kind,class,tool,outcome,started_at_ms,finished_at_ms,reason,identity_mode)
+        SELECT 'fixture-other','agent','read','run_command','rejected',1,2,'invalid_arguments','installed_linux_owner' FROM newer;").unwrap();
+
+    let id = pending
+        .finish(Outcome::Rejected, Some(Reason::InvalidArguments), None)
+        .unwrap();
+    let row = list(&store, AGENT, id).pop().unwrap();
+    assert_eq!(row.id, id);
+    assert_eq!(row.outcome, Outcome::Rejected);
+    assert_eq!(row.metadata.reason, Some(Reason::InvalidArguments));
+    assert!(row.finished_at_ms.is_some());
+    assert!(receipts(&store, AGENT, Some(id), false).unwrap().is_empty());
+    assert!(list(&store, "fixture-other", id).is_empty());
+
+    for mode_is_owner in [false, true] {
+        assert_eq!(
+            db.query_row::<i64, _, _>(
+                "SELECT count(*) FROM activity WHERE class='read' AND (identity_mode IS 'installed_linux_owner')=?1",
+                [mode_is_owner],
+                |r| r.get(0),
+            ).unwrap(),
+            200
+        );
+    }
 }

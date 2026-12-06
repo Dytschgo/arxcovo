@@ -9,6 +9,8 @@ use anyhow::{Result, ensure};
 
 // The original Windows constraints still apply to both current-user modes.
 // IS comparisons below also reject missing fields where positive proof is required.
+// SQLite's GLOB and numeric cast can stop at an embedded NUL. Check for it
+// separately so the Unix UID grammar applies to the entire stored text.
 pub(super) const IDENTITY_MODE_DDL: &str = "ALTER TABLE activity ADD COLUMN identity_mode TEXT
     CHECK(identity_mode IS NULL OR (typeof(identity_mode)='text' AND identity_mode IN
         ('dedicated_account','development_current_user','current_user','installed_linux_owner')))
@@ -23,13 +25,14 @@ pub(super) const IDENTITY_MODE_DDL: &str = "ALTER TABLE activity ADD COLUMN iden
         AND started_at_ms IS NOT NULL AND (outcome='started')=(finished_at_ms IS NULL)
         AND program IS NULL AND argc IS NULL AND integrity_rid IS NULL AND elevation IS NULL
         AND (rights IS NULL OR rights IS 'standard')
-        AND (observed_id IS NULL OR CAST(observed_id AS INTEGER) BETWEEN 1000 AND 4294967294)
+        AND (observed_id IS NULL OR (instr(observed_id,char(0))=0
+             AND CAST(observed_id AS INTEGER) BETWEEN 1000 AND 4294967294))
         AND (observed_gid IS NULL OR observed_gid BETWEEN 1 AND 4294967294)
         AND ((observed_kind IS NULL AND observation_point IS NULL AND identity_matches_pin IS NULL
               AND observed_id IS NULL AND observed_gid IS NULL)
              OR (observed_kind IS 'unix_uid' AND observation_point IS 'pre_exec'
                  AND ((identity_matches_pin IS 1 AND observed_id IS NOT NULL AND observed_gid IS NOT NULL)
-                      OR (identity_matches_pin IS 0 AND (observed_id IS NULL OR observed_gid IS NULL)))))
+                      OR (identity_matches_pin IS 0 AND observed_id IS NULL AND observed_gid IS NULL))))
         AND (outcome IN ('succeeded','failed') OR (rights IS NULL AND observed_kind IS NULL
              AND stop_reason IS NULL AND exit_code IS NULL AND tree_boundary IS NULL AND cleanup_confirmed IS NULL))
         AND (outcome NOT IN ('started','interrupted','succeeded') OR reason IS NULL)
@@ -141,13 +144,12 @@ impl StartedLinuxOwnerActivity<'_> {
             metadata.tree_boundary = evidence.boundary;
             metadata.cleanup_confirmed = evidence.cleanup_confirmed;
             if let Some((uid, gid)) = evidence.pre_exec {
-                let uid_matches = uid == pin.uid;
-                let gid_matches = gid == pin.gid;
+                let matches = (uid, gid) == (pin.uid, pin.gid);
                 metadata.observed_kind = Some(ObservedKind::UnixUid);
                 metadata.observation_point = Some(ObservationPoint::PreExec);
-                metadata.identity_matches_pin = Some(uid_matches && gid_matches);
-                metadata.observed_id = uid_matches.then(|| uid.to_string());
-                metadata.observed_gid = gid_matches.then_some(gid);
+                metadata.identity_matches_pin = Some(matches);
+                metadata.observed_id = matches.then(|| uid.to_string());
+                metadata.observed_gid = matches.then_some(gid);
             }
         }
         validate(self.tool, outcome, &metadata)?;
@@ -177,17 +179,24 @@ pub(super) fn validate(tool: Tool, outcome: Outcome, m: &Metadata) -> Result<()>
             && m.rights != Some(Rights::Admin),
         "invalid Linux owner activity metadata"
     );
-    let has_id = m.observed_id.is_some();
-    let has_gid = m.observed_gid.is_some();
-    let valid_identity = match (m.observed_kind, m.observation_point, m.identity_matches_pin) {
-        (None, None, None) => !has_id && !has_gid,
-        (Some(ObservedKind::UnixUid), Some(ObservationPoint::PreExec), Some(matches)) => {
-            matches == (has_id && has_gid)
-                && m.observed_id
-                    .as_deref()
-                    .is_none_or(|id| id.parse().is_ok_and(valid_uid))
-                && m.observed_gid.is_none_or(valid_gid)
+    let valid_identity = match (
+        m.observed_kind,
+        m.observation_point,
+        m.identity_matches_pin,
+        m.observed_id.as_deref(),
+        m.observed_gid,
+    ) {
+        (None, None, None, None, None)
+        | (Some(ObservedKind::UnixUid), Some(ObservationPoint::PreExec), Some(false), None, None) => {
+            true
         }
+        (
+            Some(ObservedKind::UnixUid),
+            Some(ObservationPoint::PreExec),
+            Some(true),
+            Some(id),
+            Some(gid),
+        ) => id.parse().is_ok_and(valid_uid) && valid_gid(gid),
         _ => false,
     };
     ensure!(valid_identity, "invalid Linux owner identity observation");
