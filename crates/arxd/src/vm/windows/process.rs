@@ -22,9 +22,9 @@ use std::{
     time::Duration,
 };
 #[cfg(test)]
-use windows_sys::Win32::System::Threading::CreateProcessW;
+use windows_sys::Win32::{Foundation::HANDLE, System::Threading::CreateProcessW};
 use windows_sys::Win32::{
-    Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT},
+    Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT},
     Security::{PSID, SECURITY_ATTRIBUTES},
     Storage::FileSystem::{
         FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, OPEN_EXISTING,
@@ -47,7 +47,8 @@ use windows_sys::Win32::{
             DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT, GetProcessId,
             PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
-            PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, WaitForSingleObject,
+            PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+            WaitForSingleObject,
         },
     },
 };
@@ -224,12 +225,17 @@ impl Stdio {
         ))
     }
 
-    pub(super) fn handles(&self) -> [HANDLE; 3] {
+    fn borrowed_handles(&self) -> [BorrowedHandle<'_>; 3] {
         [
-            self.input.as_raw_handle(),
-            self.output.as_raw_handle(),
-            self.error.as_raw_handle(),
+            self.input.as_handle(),
+            self.output.as_handle(),
+            self.error.as_handle(),
         ]
+    }
+
+    #[cfg(test)]
+    pub(super) fn handles(&self) -> [HANDLE; 3] {
+        self.borrowed_handles().map(|handle| handle.as_raw_handle())
     }
 }
 
@@ -237,14 +243,19 @@ pub(super) fn anonymous_pipe(
     attributes: &SECURITY_ATTRIBUTES,
     parent_reads: bool,
 ) -> io::Result<(OwnedHandle, OwnedHandle)> {
-    let mut read = null_mut();
-    let mut write = null_mut();
-    // The caller supplies an explicit descriptor for both pipe endpoints.
-    succeeded(unsafe { CreatePipe(&raw mut read, &raw mut write, attributes, 4096) })?;
-    // CreatePipe successfully transferred both handles.
-    let (read, write) = unsafe { (owned(read)?, owned(write)?) };
+    // SAFETY: both outputs are writable and any supplied descriptor stays live
+    // for CreatePipe. On success each endpoint is uniquely owned, so adopt both
+    // before propagating either ownership conversion error.
+    let (read, write) = unsafe {
+        let mut read = null_mut();
+        let mut write = null_mut();
+        succeeded(CreatePipe(&raw mut read, &raw mut write, attributes, 4096))?;
+        (owned(read), owned(write))
+    };
+    let (read, write) = (read?, write?);
     let child = if parent_reads { &write } else { &read };
-    // The parent ends keep their original non-inheritable flags.
+    // SAFETY: the child endpoint is held open. The parent endpoint retains
+    // its original non-inheritable flags.
     succeeded(unsafe {
         SetHandleInformation(
             child.as_raw_handle(),
@@ -465,7 +476,7 @@ fn build_command_line(
 fn build_launch_attributes(
     contained: bool,
     assignment: &Assignment<'_>,
-    handles: &[HANDLE; 3],
+    handles: [BorrowedHandle<'_>; 3],
 ) -> Result<Attributes, SpawnError> {
     let mut attributes =
         Attributes::new(if contained { 4 } else { 2 }).map_err(at(SpawnStage::Attributes))?;
@@ -474,13 +485,10 @@ fn build_launch_attributes(
             .insert_paused_policy()
             .map_err(at(SpawnStage::Attributes))?;
     }
-    for (index, handle) in handles.iter().copied().enumerate() {
-        // Verify the exact distinct child ends and their inheritance flags.
-        // SAFETY: each handle is one of the three stdio handles just created
-        // for this child and remains open through the query.
-        let flags = handle_flags(unsafe { BorrowedHandle::borrow_raw(handle) })
-            .map_err(at(SpawnStage::Attributes))?;
-        if handles[..index].contains(&handle) || flags & HANDLE_FLAG_INHERIT == 0 {
+    let raw_handles = handles.map(|handle| handle.as_raw_handle());
+    for (index, handle) in handles.into_iter().enumerate() {
+        let flags = handle_flags(handle).map_err(at(SpawnStage::Attributes))?;
+        if raw_handles[..index].contains(&raw_handles[index]) || flags & HANDLE_FLAG_INHERIT == 0 {
             return Err(at(SpawnStage::Attributes)(io::Error::other(
                 "invalid inherited handle list",
             )));
@@ -498,7 +506,7 @@ fn build_launch_attributes(
         Assignment::ControlWithoutJob => {}
     }
     attributes
-        .insert(PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, handles)
+        .insert(PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, &raw_handles)
         .map_err(at(SpawnStage::Attributes))?;
     Ok(attributes)
 }
@@ -568,11 +576,11 @@ pub(super) fn create_suspended(
         cwd,
         mut command,
     } = build_command_line(launch, cwd, environment)?;
-    let handles = stdio.handles();
+    let handles = stdio.borrowed_handles();
     let contained = matches!(launch, Launch::Paused { .. } | Launch::Restricted { .. });
     #[cfg(test)]
     let contained = contained || matches!(launch, Launch::ContainedFixture { .. });
-    let mut attributes = build_launch_attributes(contained, assignment, &handles)?;
+    let mut attributes = build_launch_attributes(contained, assignment, handles)?;
     let desktop = create_launch_desktop(launch)?;
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb =
@@ -585,7 +593,7 @@ pub(super) fn create_suspended(
         startup.StartupInfo.hStdInput,
         startup.StartupInfo.hStdOutput,
         startup.StartupInfo.hStdError,
-    ] = handles;
+    ] = handles.map(|handle| handle.as_raw_handle());
     #[cfg(test)]
     let interactive_desktop = wide(r"WinSta0\Default");
     #[cfg(test)]
@@ -611,33 +619,19 @@ pub(super) fn create_suspended(
     #[cfg(not(test))]
     let legacy_console = false;
     let flags = launch_creation_flags(contained, legacy_console);
-    // All arrays, command buffer, and attribute storage remain live for this call.
+    // Win32 receives a STARTUPINFOW pointer but reads the full extended
+    // structure with EXTENDED_STARTUPINFO_PRESENT. Derive it from that allocation.
+    const { assert!(std::mem::offset_of!(STARTUPINFOEXW, StartupInfo) == 0) };
+    let startup_ptr = std::ptr::from_ref(&startup).cast::<STARTUPINFOW>();
     let command = command.as_mut_ptr();
     let information = std::ptr::from_mut(&mut process);
-    let create_as_user = |token: &VmToken| unsafe {
-        CreateProcessAsUserW(
-            token.token.as_raw_handle(),
-            image.as_ptr(),
-            command,
-            null(),
-            null(),
-            1,
-            flags,
-            environment.as_ptr().cast(),
-            cwd.as_ptr(),
-            &raw const startup.StartupInfo,
-            information,
-        )
-    };
-    succeeded(match launch {
-        Launch::Restricted { token, .. } | Launch::Paused { token, .. } => create_as_user(token),
-        #[cfg(test)]
-        Launch::ContainedFixture {
-            token: Some(token), ..
-        } => create_as_user(token),
-        #[cfg(test)]
-        Launch::Fixture { .. } | Launch::ContainedFixture { .. } => unsafe {
-            CreateProcessW(
+    // SAFETY: the validated strings, writable command and output buffers,
+    // startup structure, and held token, stdio, Job and attributes live
+    // through either process-creation call.
+    let created = unsafe {
+        let create_as_user = |token: &VmToken| {
+            CreateProcessAsUserW(
+                token.token.as_raw_handle(),
                 image.as_ptr(),
                 command,
                 null(),
@@ -646,12 +640,34 @@ pub(super) fn create_suspended(
                 flags,
                 environment.as_ptr().cast(),
                 cwd.as_ptr(),
-                &raw const startup.StartupInfo,
+                startup_ptr,
                 information,
             )
-        },
-    })
-    .map_err(at(SpawnStage::Create))?;
+        };
+        match launch {
+            Launch::Restricted { token, .. } | Launch::Paused { token, .. } => {
+                create_as_user(token)
+            }
+            #[cfg(test)]
+            Launch::ContainedFixture {
+                token: Some(token), ..
+            } => create_as_user(token),
+            #[cfg(test)]
+            Launch::Fixture { .. } | Launch::ContainedFixture { .. } => CreateProcessW(
+                image.as_ptr(),
+                command,
+                null(),
+                null(),
+                1,
+                flags,
+                environment.as_ptr().cast(),
+                cwd.as_ptr(),
+                startup_ptr,
+                information,
+            ),
+        }
+    };
+    succeeded(created).map_err(at(SpawnStage::Create))?;
     drop(attributes);
     wrap_created_handles(process, desktop)
 }
@@ -823,5 +839,42 @@ impl Child {
         }
         self.release_suspended()
             .map_err(|_| NativeRefusal::JobUnverified)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_attributes_require_distinct_inheritable_stdio_handles() {
+        let security = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap(),
+            lpSecurityDescriptor: null_mut(),
+            bInheritHandle: 0,
+        };
+        let (child, parent) = Stdio::private(&security).unwrap();
+        let assignment = Assignment::ControlWithoutJob;
+        let attributes =
+            build_launch_attributes(false, &assignment, child.borrowed_handles()).unwrap();
+        let expected =
+            [&child.input, &child.output, &child.error].map(|handle| handle.as_raw_handle().addr());
+        assert_eq!(attributes.values().len(), 1);
+        assert_eq!(&*attributes.values()[0], &expected);
+
+        let [input, output, error] = child.borrowed_handles();
+        let [parent_input, parent_output, parent_error] = parent.borrowed_handles();
+        for handles in [
+            [input, input, error],
+            [parent_input, output, error],
+            [input, parent_output, error],
+            [input, output, parent_error],
+        ] {
+            let refusal = build_launch_attributes(false, &assignment, handles)
+                .err()
+                .expect("unexpected handle in the inheritance list");
+            assert_eq!(refusal.stage, SpawnStage::Attributes);
+            assert_eq!(refusal.error.to_string(), "invalid inherited handle list");
+        }
     }
 }
