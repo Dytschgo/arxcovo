@@ -448,15 +448,7 @@ fn verify_group(path: &Path, owner: u32) -> io::Result<()> {
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(path)?;
     let metadata = dir.metadata()?;
-    // SAFETY: fstatfs initializes the pointed-to storage on success, and dir
-    // holds the open descriptor until the call returns.
-    let kind = unsafe {
-        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-        if libc::fstatfs(dir.as_raw_fd(), stat.as_mut_ptr()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        stat.assume_init().f_type
-    };
+    let kind = filesystem_stat(dir.as_fd())?.f_type;
     if kind != libc::CGROUP2_SUPER_MAGIC || metadata.uid() != owner || metadata.mode() & 0o022 != 0
     {
         return Err(invalid());
@@ -894,18 +886,17 @@ impl ScriptChild {
 }
 
 fn open_pidfd(pid: libc::pid_t) -> io::Result<Option<OwnedFd>> {
-    // SAFETY: the caller has just forked this waitable child. The returned
-    // descriptor belongs to the caller and Linux opens it close-on-exec.
-    let fd = unsafe {
-        libc::syscall(
+    // SAFETY: the caller has just forked this waitable child. A successful
+    // pidfd_open fd is fresh, close-on-exec, and owned by the caller.
+    unsafe {
+        let fd = libc::syscall(
             libc::SYS_pidfd_open,
             libc::c_long::from(pid),
             0 as libc::c_ulong,
-        )
-    };
-    if fd >= 0 {
-        // SAFETY: a successful pidfd_open returns a fresh descriptor.
-        return Ok(Some(unsafe { OwnedFd::from_raw_fd(fd as RawFd) }));
+        );
+        if fd >= 0 {
+            return Ok(Some(OwnedFd::from_raw_fd(fd as RawFd)));
+        }
     }
     let error = io::Error::last_os_error();
     if error.raw_os_error() == Some(libc::ENOSYS) {
@@ -1057,6 +1048,17 @@ fn pause_until(deadline: Instant) -> io::Result<()> {
 fn effective_uid() -> u32 {
     // SAFETY: geteuid takes no arguments and has no failure mode.
     unsafe { libc::geteuid() }
+}
+
+fn filesystem_stat(fd: BorrowedFd<'_>) -> io::Result<libc::statfs> {
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: fd stays open, and fstatfs initializes stat on success.
+    unsafe {
+        if libc::fstatfs(fd.as_raw_fd(), stat.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(stat.assume_init())
+    }
 }
 
 fn bounded_read(reader: impl Read, limit: u64) -> io::Result<String> {
