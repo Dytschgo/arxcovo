@@ -49,6 +49,7 @@ on:
           - dashboard-asset-mime
           - compose-layout
           - compose-base64-encoder
+          - vm-qemu-args
 permissions:
   contents: read
 concurrency:

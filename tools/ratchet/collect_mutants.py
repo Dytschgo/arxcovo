@@ -33,6 +33,7 @@ PEER_RPC_WIRE = "crates/arxd/src/cluster/consensus/peer_rpc_wire.rs"
 CLUSTER_STARTUP_PLAN = "crates/arxd/src/cluster/startup_plan.rs"
 COMPOSE_LAYOUT = "crates/arx-guest/src/compose/layout.rs"
 COMPOSE_CODEC = "crates/arx-guest/src/compose/codec.rs"
+VM_QEMU_ARGS = "crates/arxd/src/vm/qemu_args.rs"
 VAULT_FILES_PIN = {
     VAULT_FILES: "ec9aa41804c72f16cddbd16aaf98e5313dd3ef0c6de2340e4af38023f93fb01a",
 }
@@ -535,6 +536,21 @@ SCOPES = {
         "covers": "Standard padded RFC 4648 Base64 output from encode_base64",
         "shards": 2,
         "platform": LINUX,
+    },
+    "vm-qemu-args": {
+        "package": "arxd",
+        "files": [VM_QEMU_ARGS],
+        "tests": [],
+        "lib_tests": "vm::qemu_args::tests::",
+        # The final block_path mutant would include the test module in its inventory diff.
+        "include_re": mutation_labels(
+            VM_QEMU_ARGS,
+            "info_args|SnapshotInfo<'a>::checked|create_args|held_executable|custodied_policy|bind|cd|block",
+        ),
+        "covers": "QEMU inspection and creation arguments, snapshot validation, "
+                  "public-egress and installer artifact custody, and block and CD arguments",
+        "shards": 4,
+        "platform": WINDOWS,
     },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
