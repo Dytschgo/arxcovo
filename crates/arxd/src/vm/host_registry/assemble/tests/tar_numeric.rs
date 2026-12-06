@@ -30,6 +30,25 @@ fn malformed_numeric_fields_are_refused_with_a_valid_checksum() {
 }
 
 #[test]
+fn octal_numeric_fields_stop_at_the_first_nul_after_trimming() {
+    let end = [0; 1024];
+    for magic in [USTAR, GNU] {
+        let mut header = raw_header("fixture.txt", b'0', 3, "", magic);
+        header[100..108].copy_from_slice(b"0644\0xyz");
+        header[124..136].copy_from_slice(b"\0 3\0\xffjunk\0  ");
+        set_tar_checksum(&mut header);
+        assert_eq!(checked_tar(&[entry(&header, b"abc")], &end), Ok(()));
+
+        // The bytes after the numeric terminator still count toward the checksum.
+        header[107] = b'w';
+        assert_eq!(
+            checked_tar(&[entry(&header, b"abc")], &end),
+            Err(AssembleRefusal::BaseImage)
+        );
+    }
+}
+
+#[test]
 fn numeric_fields_accept_padded_octal_and_signed_binary() {
     let end = [0; 1024];
     for magic in [USTAR, GNU] {
@@ -64,14 +83,15 @@ fn numeric_fields_accept_padded_octal_and_signed_binary() {
 }
 
 #[test]
-fn binary_overflow_negative_sizes_and_garbage_after_octal_are_refused() {
+fn binary_overflow_negative_sizes_and_invalid_octal_prefixes_are_refused() {
     let end = [0; 1024];
     let valid = raw_header("fixture.txt", b'0', 0, "", GNU);
     for (field, bytes) in [
         (124..136, &[0xff; 12][..]),
         (124..136, &[0x81, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
         (136..148, &[0xfe, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-        (100..108, b"0644\0xyz"),
+        (100..108, b"0648\0xyz"),
+        (100..108, b"+644\0xyz"),
     ] {
         let mut invalid = valid;
         invalid[field].copy_from_slice(bytes);
