@@ -90,7 +90,7 @@ fn limits() -> CloneLimits {
     CloneLimits {
         virtual_bytes: VIRTUAL,
         golden_bytes: CLUSTER as u64,
-        clone_bytes: 1024 * 1024,
+        clone_budget: 1024 * 1024,
     }
 }
 
@@ -325,7 +325,7 @@ fn firmware_vars_mismatch_and_disk_budget_refuse_before_any_write() {
         Err(PrepareError::PinMismatch)
     ));
     let mut constrained = limits();
-    constrained.clone_bytes = CLUSTER as u64 + fixture.vars.size - 1;
+    constrained.clone_budget = CLUSTER as u64 + fixture.vars.size - 1;
     assert!(matches!(
         slot.prepare_clone(
             fixture.golden_asset(),
@@ -368,7 +368,7 @@ fn output_lengths_are_checked_after_the_helper_exits() {
     let fixture = Fixture::new();
     let slot = fixture.slot();
     let mut constrained = limits();
-    constrained.clone_bytes = CLUSTER as u64 + fixture.vars.size;
+    constrained.clone_budget = CLUSTER as u64 + fixture.vars.size;
     assert!(matches!(
         slot.prepare_clone(
             fixture.golden_asset(),
@@ -505,6 +505,10 @@ fn overwrite_readonly(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let readonly = fs::metadata(path)?.permissions();
     let mut writable = readonly.clone();
     #[cfg(windows)]
+    #[allow(
+        clippy::permissions_set_readonly_false,
+        reason = "Windows clears only the read-only attribute"
+    )]
     writable.set_readonly(false);
     #[cfg(unix)]
     {

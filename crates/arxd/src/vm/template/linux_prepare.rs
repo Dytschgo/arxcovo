@@ -54,9 +54,9 @@ pub(in crate::vm) struct PinnedAsset<'a> {
 pub(in crate::vm) struct CloneLimits {
     pub virtual_bytes: u64,
     pub golden_bytes: u64,
-    /// Combined at-rest file lengths of the new overlay and private VARS.
+    /// Combined at-rest byte budget for the new overlay and private VARS.
     /// The caller enforces its filesystem or quota budget during writes and boot.
-    pub clone_bytes: u64,
+    pub clone_budget: u64,
 }
 
 /// Only validated preparation can mint this fixed operation. A native
@@ -201,8 +201,8 @@ impl<'a> TestSlot<'a> {
         let disk_path = self.path.join(DISK);
         let plan = QemuImgCreate::new(&golden.path, &disk_path, virtual_bytes)?;
 
-        let mut vars = self.open_asset(vars, MAX_VARS.min(limits.clone_bytes))?;
-        let disk_budget = limits.clone_bytes - vars.pin.size;
+        let mut vars = self.open_asset(vars, MAX_VARS.min(limits.clone_budget))?;
+        let disk_budget = limits.clone_budget - vars.pin.size;
         if disk_budget < CLUSTER as u64 {
             return Err(PrepareError::Bounds);
         }
