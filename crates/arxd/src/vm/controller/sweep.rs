@@ -106,11 +106,10 @@ impl<C: Clock> VmController<C> {
         gate: &mut AdmissionGate,
         select: impl FnOnce(&Connection, Vec<ExpiryClaim>) -> Result<T>,
     ) -> Result<T> {
-        let now = self.clock.now().monotonic;
         if let Some(clone) = &gate.untouched_clone
-            && clone
-                .last_expiry_failure
-                .is_none_or(|last| now.saturating_duration_since(last) >= CLONE_RETRY_DELAY)
+            && clone.last_expiry_failure.is_none_or(|last| {
+                self.clock.now().monotonic.saturating_duration_since(last) >= CLONE_RETRY_DELAY
+            })
             && self.drain_untouched_clone(gate).is_err()
             && let Some(clone) = &mut gate.untouched_clone
         {
