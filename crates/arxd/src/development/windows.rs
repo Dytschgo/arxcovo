@@ -38,12 +38,17 @@ fn diagnostic_failure(valid: bool, wait: Option<u32>) {
     diag::failure(last_error, valid, wait, diagnostic_snapshot);
 }
 #[cfg(test)]
+fn process_handle_count() -> Option<u32> {
+    let mut count = 0;
+    // SAFETY: the pseudo-handle is valid, and count is writable for the call.
+    (unsafe { GetProcessHandleCount(current_process(), &raw mut count) } != 0).then_some(count)
+}
+#[cfg(test)]
 fn diagnostic_snapshot() {
     let (process, job) = diag::borrowed();
     diag::enrich(|r| unsafe {
         // Entry elapsed time remains missing: no added success-path clock API call.
-        let mut count = 0;
-        if GetProcessHandleCount(GetCurrentProcess(), &raw mut count) != 0 {
+        if let Some(count) = process_handle_count() {
             r.handles = Some(count);
         }
         if process != 0 {
@@ -57,7 +62,7 @@ fn diagnostic_snapshot() {
             }
         }
         if job != 0 {
-            let mut a: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = zeroed();
+            let mut a = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
             if QueryInformationJobObject(
                 job as HANDLE,
                 JobObjectBasicAccountingInformation,
@@ -70,7 +75,7 @@ fn diagnostic_snapshot() {
                 r.total = Some(a.TotalProcesses);
                 r.terminated = Some(a.TotalTerminatedProcesses);
             }
-            let mut v: JOBOBJECT_LIMIT_VIOLATION_INFORMATION = zeroed();
+            let mut v = JOBOBJECT_LIMIT_VIOLATION_INFORMATION::default();
             if QueryInformationJobObject(
                 job as HANDLE,
                 JobObjectLimitViolationInformation,
@@ -104,13 +109,19 @@ use super::{
     Cancellation, Execution, Limits, Ordering, Path, PathBuf, Reason, Request, ResultData,
     Settings, StopReason, bounded_text, environment, quote, redact,
 };
-use crate::win32::current_process;
 #[cfg(test)]
 use crate::win32::last_error;
+use crate::win32::{current_process, current_process_token, owned};
+#[cfg(test)]
+use std::mem::zeroed;
 use std::{
     ffi::c_void,
-    mem::{size_of, zeroed},
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
+    mem::{offset_of, size_of},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, OwnedHandle},
+    },
     ptr::{null, null_mut},
     time::{Duration, Instant},
 };
@@ -121,11 +132,10 @@ use windows_sys::Win32::{
     },
     Security::{
         GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
-        IsWellKnownSid, PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, TOKEN_ELEVATION,
-        TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
-        TokenElevation, TokenGroups, TokenIntegrityLevel, TokenSessionId, TokenUser,
-        WinBuiltinAdministratorsSid, WinLocalServiceSid, WinLocalSystemSid, WinNetworkServiceSid,
-        WinServiceSid,
+        IsWellKnownSid, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_GROUPS,
+        TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenElevation,
+        TokenGroups, TokenIntegrityLevel, TokenSessionId, TokenUser, WinBuiltinAdministratorsSid,
+        WinLocalServiceSid, WinLocalSystemSid, WinNetworkServiceSid, WinServiceSid,
     },
     Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
@@ -136,19 +146,18 @@ use windows_sys::Win32::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
             JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-            JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JobObjectBasicAccountingInformation, JobObjectBasicUIRestrictions,
-            JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-            TerminateJobObject,
+            JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+            JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
         Pipes::{CreatePipe, PeekNamedPipe},
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-            GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcessToken,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread,
-            STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-            WaitForSingleObject,
+            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
+            InitializeProcThreadAttributeList, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+            TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
         },
     },
 };
@@ -161,7 +170,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_PIPE, GetFileType, SYNCHRONIZE, WriteFile},
     System::{
         JobObjects::{JOBOBJECT_LIMIT_VIOLATION_INFORMATION, JobObjectLimitViolationInformation},
-        Threading::{CreateEventW, GetProcessHandleCount, OpenEventW},
+        Threading::{CreateEventW, GetCurrentProcess, GetProcessHandleCount, OpenEventW},
     },
 };
 struct Handle(HANDLE);
@@ -208,54 +217,88 @@ fn policy(f: &Facts) -> std::result::Result<(), &'static str> {
         Ok(())
     }
 }
-unsafe fn info(
-    token: HANDLE,
+struct TokenInfo {
+    words: Vec<usize>,
+    bytes: usize,
+}
+
+fn info(
+    token: &OwnedHandle,
     class: TOKEN_INFORMATION_CLASS,
-) -> std::result::Result<Vec<usize>, Reason> {
+    min_bytes: usize,
+) -> std::result::Result<TokenInfo, Reason> {
+    // SAFETY: the token stays open through both calls. The first call sizes
+    // the aligned output allocation and the second receives its byte capacity.
     unsafe {
         let mut len = 0;
+        let token = token.as_raw_handle();
         GetTokenInformation(token, class, null_mut(), 0, &raw mut len);
-        if len == 0 || len > 65536 {
+        if len == 0 || len > 65_536 {
             return Err(Reason::PreflightFailed);
         }
-        let mut buf = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
+        let capacity = len;
+        let mut words = vec![0usize; (capacity as usize).div_ceil(size_of::<usize>())];
         stage!(diag::operation(diag::Op::TokenInfo));
         ok(GetTokenInformation(
             token,
             class,
-            buf.as_mut_ptr().cast(),
-            len,
+            words.as_mut_ptr().cast(),
+            capacity,
             &raw mut len,
         ))?;
-        Ok(buf)
+        if (len as usize) < min_bytes || len > capacity {
+            return Err(Reason::PreflightFailed);
+        }
+        Ok(TokenInfo {
+            words,
+            bytes: len as usize,
+        })
     }
 }
-unsafe fn sid_bytes(s: PSID) -> std::result::Result<Vec<u8>, Reason> {
-    unsafe {
-        if IsValidSid(s) == 0 {
-            return Err(Reason::PreflightFailed);
-        }
-        let n = GetLengthSid(s);
-        if n > 68 {
-            return Err(Reason::PreflightFailed);
-        }
-        Ok(std::slice::from_raw_parts(s.cast::<u8>(), n as usize).to_vec())
+
+const TOKEN_GROUPS_OFFSET: usize = offset_of!(TOKEN_GROUPS, Groups);
+
+fn token_group_count(bytes: usize, count: u32) -> std::result::Result<usize, Reason> {
+    let available = bytes
+        .checked_sub(TOKEN_GROUPS_OFFSET)
+        .ok_or(Reason::PreflightFailed)?;
+    let count = count as usize;
+    if count > 1024 || count > available / size_of::<SID_AND_ATTRIBUTES>() {
+        return Err(Reason::PreflightFailed);
     }
+    Ok(count)
 }
 fn facts(process: HANDLE) -> std::result::Result<Facts, Reason> {
+    // SAFETY: OpenProcessToken transfers ownership on success. Each info
+    // query bounds the returned data and keeps its backing allocation alive
+    // for the lifetime of the SID pointers and group records read below.
     unsafe {
         let mut token = null_mut();
         stage!(diag::operation(diag::Op::TokenOpen));
         ok(OpenProcessToken(process, TOKEN_QUERY, &raw mut token))?;
-        let token = Handle(token);
-        let u = info(token.0, TokenUser)?;
-        let user = sid_bytes((*(u.as_ptr().cast::<TOKEN_USER>())).User.Sid)?;
-        let e = info(token.0, TokenElevation)?;
-        let elevated = (*(e.as_ptr().cast::<TOKEN_ELEVATION>())).TokenIsElevated != 0;
-        let session = info(token.0, TokenSessionId)?;
-        let session = *session.as_ptr().cast::<u32>();
-        let i = info(token.0, TokenIntegrityLevel)?;
-        let sid = (*(i.as_ptr().cast::<TOKEN_MANDATORY_LABEL>())).Label.Sid;
+        let token = owned(token).map_err(|_| Reason::ExecutionFailed)?;
+        let u = info(&token, TokenUser, size_of::<TOKEN_USER>())?;
+        let user_sid = (*u.words.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        if IsValidSid(user_sid) == 0 {
+            return Err(Reason::PreflightFailed);
+        }
+        let user_len = GetLengthSid(user_sid);
+        if user_len > 68 {
+            return Err(Reason::PreflightFailed);
+        }
+        let user = std::slice::from_raw_parts(user_sid.cast::<u8>(), user_len as usize).to_vec();
+        let e = info(&token, TokenElevation, size_of::<TOKEN_ELEVATION>())?;
+        let elevated = (*e.words.as_ptr().cast::<TOKEN_ELEVATION>()).TokenIsElevated != 0;
+        let session = info(&token, TokenSessionId, size_of::<u32>())?;
+        let session = *session.words.as_ptr().cast::<u32>();
+        let i = info(
+            &token,
+            TokenIntegrityLevel,
+            size_of::<TOKEN_MANDATORY_LABEL>(),
+        )?;
+        let sid = (*i.words.as_ptr().cast::<TOKEN_MANDATORY_LABEL>())
+            .Label
+            .Sid;
         if IsValidSid(sid) == 0 {
             return Err(Reason::PreflightFailed);
         }
@@ -264,18 +307,20 @@ fn facts(process: HANDLE) -> std::result::Result<Facts, Reason> {
             return Err(Reason::PreflightFailed);
         }
         let integrity = *GetSidSubAuthority(sid, u32::from(count - 1));
-        let g = info(token.0, TokenGroups)?;
-        let groups = &*g.as_ptr().cast::<TOKEN_GROUPS>();
-        let count = groups.GroupCount as usize;
-        let offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
-        if count > 1024
-            || offset + count * size_of::<SID_AND_ATTRIBUTES>() > g.len() * size_of::<usize>()
-        {
-            return Err(Reason::PreflightFailed);
-        }
+        let g = info(&token, TokenGroups, TOKEN_GROUPS_OFFSET)?;
+        let base = g.words.as_ptr();
+        let count = base
+            .byte_add(offset_of!(TOKEN_GROUPS, GroupCount))
+            .cast::<u32>()
+            .read();
+        let count = token_group_count(g.bytes, count)?;
+        // Walk the variable-length array from the original allocation pointer.
+        let entries = base
+            .byte_add(TOKEN_GROUPS_OFFSET)
+            .cast::<SID_AND_ATTRIBUTES>();
         let mut admin = false;
         let mut service_logon = false;
-        for group in std::slice::from_raw_parts(groups.Groups.as_ptr(), count) {
+        for group in std::slice::from_raw_parts(entries, count) {
             if IsWellKnownSid(group.Sid, WinServiceSid) != 0 {
                 service_logon = true;
             }
@@ -287,7 +332,7 @@ fn facts(process: HANDLE) -> std::result::Result<Facts, Reason> {
         }
         let service = [WinLocalSystemSid, WinLocalServiceSid, WinNetworkServiceSid]
             .iter()
-            .any(|kind| IsWellKnownSid((*(u.as_ptr().cast::<TOKEN_USER>())).User.Sid, *kind) != 0);
+            .any(|kind| IsWellKnownSid(user_sid, *kind) != 0);
         Ok(Facts {
             user,
             service,
@@ -305,16 +350,13 @@ pub(super) fn preflight() -> std::result::Result<(), Reason> {
 }
 /// The current token's profile directory, for best-effort output redaction only.
 pub(super) fn profile() -> Option<String> {
+    let token = current_process_token(TOKEN_QUERY).ok()?;
+    // SAFETY: token stays open and buf has n writable UTF-16 units.
     unsafe {
-        let mut token = null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) == 0 {
-            return None;
-        }
-        let token = Handle(token);
         let mut buf = [0u16; 1024];
         let mut n = u32::try_from(buf.len()).expect("value fits the integer cast");
         if windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW(
-            token.0,
+            token.as_raw_handle(),
             buf.as_mut_ptr(),
             &raw mut n,
         ) == 0
@@ -392,13 +434,18 @@ impl Job {
             }
             let job = Self(Handle(h));
             diagnostic!(diag::handles(0, h as usize));
-            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-                | JOB_OBJECT_LIMIT_JOB_MEMORY
-                | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-            limits.BasicLimitInformation.ActiveProcessLimit = l.pids;
-            limits.JobMemoryLimit = l.memory_bytes;
+            let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+                BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                    LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                        | JOB_OBJECT_LIMIT_JOB_MEMORY
+                        | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+                    ActiveProcessLimit: l.pids,
+                    ..JOBOBJECT_BASIC_LIMIT_INFORMATION::default()
+                },
+                JobMemoryLimit: l.memory_bytes,
+                ..JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default()
+            };
             stage!(diag::Stage::JobLimits);
             ok(SetInformationJobObject(
                 h,
@@ -426,7 +473,7 @@ impl Job {
             }
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
-                let mut a: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = zeroed();
+                let mut a = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
                 if QueryInformationJobObject(
                     self.0.0,
                     JobObjectBasicAccountingInformation,
@@ -448,14 +495,17 @@ impl Job {
         }
     }
 }
+fn inheritable_attributes() -> SECURITY_ATTRIBUTES {
+    SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
+            .expect("value fits the integer cast"),
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    }
+}
 fn pipe() -> std::result::Result<(Handle, Handle), Reason> {
     unsafe {
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
-                .expect("value fits the integer cast"),
-            lpSecurityDescriptor: null_mut(),
-            bInheritHandle: 1,
-        };
+        let sa = inheritable_attributes();
         let (mut r, mut w) = (null_mut(), null_mut());
         stage!(diag::operation(diag::Op::PipeCreate));
         ok(CreatePipe(&raw mut r, &raw mut w, &raw const sa, 0))?;
@@ -634,12 +684,7 @@ fn run_inner(
     let (err_r, err_w) = pipe()?;
     let job = Job::new(&settings.limits)?;
     unsafe {
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
-                .expect("value fits the integer cast"),
-            lpSecurityDescriptor: null_mut(),
-            bInheritHandle: 1,
-        };
+        let sa = inheritable_attributes();
         stage!(diag::Stage::NulOpen);
         let nul = Handle(CreateFileW(
             wide(std::ffi::OsStr::new("NUL")).as_ptr(),
@@ -684,15 +729,19 @@ fn run_inner(
         // The list is sealed; fixture duplicates cannot enter child inheritance.
         #[cfg(test)]
         let mut replay_writers = native_replay::retain_if_active(&out_w, &err_w)?;
-        let mut startup: STARTUPINFOEXW = zeroed();
-        startup.StartupInfo.cb =
-            u32::try_from(size_of::<STARTUPINFOEXW>()).expect("value fits the integer cast");
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = nul.0;
-        startup.StartupInfo.hStdOutput = out_w.0;
-        startup.StartupInfo.hStdError = err_w.0;
-        startup.lpAttributeList = attributes.buf.as_mut_ptr().cast();
-        let mut pi: PROCESS_INFORMATION = zeroed();
+        let startup = STARTUPINFOEXW {
+            StartupInfo: STARTUPINFOW {
+                cb: u32::try_from(size_of::<STARTUPINFOEXW>())
+                    .expect("value fits the integer cast"),
+                dwFlags: STARTF_USESTDHANDLES,
+                hStdInput: nul.0,
+                hStdOutput: out_w.0,
+                hStdError: err_w.0,
+                ..STARTUPINFOW::default()
+            },
+            lpAttributeList: attributes.buf.as_mut_ptr().cast(),
+        };
+        let mut pi = PROCESS_INFORMATION::default();
         let env = environment(settings);
         stage!(diag::Stage::CreateProcess);
         #[cfg(test)]
@@ -1001,6 +1050,31 @@ pub(crate) mod tests {
             );
             assert_eq!((c.total, c.bytes.len()), (16384, 12288));
         }
+    }
+    #[test]
+    fn token_group_count_uses_reported_bytes_and_caps_entries() {
+        let entry = size_of::<SID_AND_ATTRIBUTES>();
+        assert_eq!(
+            token_group_count(TOKEN_GROUPS_OFFSET - 1, 0).unwrap_err(),
+            Reason::PreflightFailed
+        );
+        assert_eq!(token_group_count(TOKEN_GROUPS_OFFSET, 0).unwrap(), 0);
+        assert_eq!(
+            token_group_count(TOKEN_GROUPS_OFFSET + 2 * entry, 2).unwrap(),
+            2
+        );
+        assert_eq!(
+            token_group_count(TOKEN_GROUPS_OFFSET + 2 * entry - 1, 2).unwrap_err(),
+            Reason::PreflightFailed
+        );
+        assert_eq!(
+            token_group_count(TOKEN_GROUPS_OFFSET + 1024 * entry, 1024).unwrap(),
+            1024
+        );
+        assert_eq!(
+            token_group_count(TOKEN_GROUPS_OFFSET + 1025 * entry, 1025).unwrap_err(),
+            Reason::PreflightFailed
+        );
     }
     #[test]
     fn token_policy_refuses_every_unsafe_fact() {
@@ -1395,23 +1469,17 @@ pub(crate) mod tests {
     }
     fn sentinel_event(e: &mut Execution) -> Handle {
         let name = format!("Local\\Arxcovo-test-{:032x}", rand::random::<u128>());
+        let sa = inheritable_attributes();
+        // SAFETY: the attributes and NUL-terminated name are live for the call.
         let sentinel = unsafe {
             Handle(CreateEventW(
-                null(),
+                &raw const sa,
                 1,
                 0,
                 wide(std::ffi::OsStr::new(&name)).as_ptr(),
             ))
         };
         assert!(!sentinel.0.is_null());
-        unsafe {
-            ok(SetHandleInformation(
-                sentinel.0,
-                HANDLE_FLAG_INHERIT,
-                HANDLE_FLAG_INHERIT,
-            ))
-            .unwrap();
-        }
         e.settings.environment.insert("ARX_UNIT_EVENT".into(), name);
         e.settings
             .environment
@@ -1471,28 +1539,18 @@ pub(crate) mod tests {
     }
     #[test]
     fn production_preflight_matches_independent_elevation_query() {
-        unsafe {
-            let mut token = null_mut();
-            assert_ne!(
-                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token),
-                0
-            );
-            let token = Handle(token);
-            let mut elevation: TOKEN_ELEVATION = zeroed();
-            let mut n = 0;
-            assert_ne!(
-                GetTokenInformation(
-                    token.0,
-                    TokenElevation,
-                    (&raw mut elevation).cast(),
-                    u32::try_from(size_of_val(&elevation)).expect("value fits the integer cast"),
-                    &raw mut n
-                ),
-                0
-            );
-            if elevation.TokenIsElevated != 0 {
-                assert!(preflight().is_err());
-            }
+        let token = current_process_token(TOKEN_QUERY).unwrap();
+        let elevation = crate::win32::token_data(&token, TokenElevation).unwrap();
+        let word = elevation[0].to_ne_bytes();
+        let elevated = u32::from_ne_bytes(*word.first_chunk().unwrap()) != 0;
+        let _scope = diag::Scope::enter();
+        diag::role(diag::Role::Daemon);
+        assert_eq!(
+            facts(current_process()).unwrap().privileges.elevated,
+            elevated
+        );
+        if elevated {
+            assert!(preflight().is_err());
         }
     }
     #[test]
@@ -1638,13 +1696,7 @@ pub(crate) mod tests {
         }
         std::fs::remove_dir(root.join("outside").join("nested")).unwrap();
         drop(dir);
-        let mut before = 0;
-        unsafe {
-            assert_ne!(
-                GetProcessHandleCount(GetCurrentProcess(), &raw mut before),
-                0
-            );
-        }
+        let before = process_handle_count().expect("query process handle count");
         for index in 0..8 {
             let (_dir, e, r) = fixture("overflow");
             assert!(
@@ -1652,13 +1704,7 @@ pub(crate) mod tests {
                     .cleanup_confirmed
             );
         }
-        let mut after = 0;
-        unsafe {
-            assert_ne!(
-                GetProcessHandleCount(GetCurrentProcess(), &raw mut after),
-                0
-            );
-        }
+        let after = process_handle_count().expect("query process handle count");
         assert!(
             after <= before + 4,
             "native handles leaked: {before} -> {after}"
