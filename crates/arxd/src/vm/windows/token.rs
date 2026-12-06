@@ -693,8 +693,8 @@ pub(super) fn wts_session(id: u32) -> Option<WTSINFOEX_LEVEL1_W> {
     if ok == 0 || buffer.0.is_null() || (size as usize) < size_of::<WTSINFOEXW>() {
         return None;
     }
-    // The aligned buffer and reported level identify the active union member.
-    let raw = unsafe { &*buffer.0.cast::<WTSINFOEXW>() };
+    // The API returns WTSINFOEXW bytes and the level identifies the active union member.
+    let raw = unsafe { buffer.0.cast::<WTSINFOEXW>().read_unaligned() };
     if raw.Level != 1 {
         return None;
     }

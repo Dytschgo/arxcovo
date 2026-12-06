@@ -162,6 +162,7 @@ pub(super) enum Dispatch {
 /// dispatches `cont`; when the guest starts executing belongs to QEMU.
 pub(super) struct DispatchGate {
     pub(super) state: tokio::sync::watch::Sender<Dispatch>,
+    clock: fn() -> std::time::Instant,
     #[cfg(test)]
     pub(super) test: GateHooks,
 }
@@ -184,6 +185,7 @@ impl Default for DispatchGate {
     fn default() -> Self {
         Self {
             state: tokio::sync::watch::Sender::new(Dispatch::Idle),
+            clock: std::time::Instant::now,
             #[cfg(test)]
             test: GateHooks::default(),
         }
@@ -196,7 +198,7 @@ impl DispatchGate {
         if let Some(now) = *self.test.clock.lock().unwrap() {
             return now;
         }
-        std::time::Instant::now()
+        (self.clock)()
     }
 
     #[cfg(test)]

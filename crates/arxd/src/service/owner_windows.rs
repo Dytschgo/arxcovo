@@ -89,58 +89,61 @@ impl From<Failure> for OpenError {
 }
 
 // No runtime identity or layout selector. Fixture policy exists only in test builds.
-pub(super) struct ProtectionPolicy {
+pub(super) enum ProtectionPolicy {
+    Production,
     #[cfg(test)]
-    pub(super) fixture_owner: Option<String>,
+    FixtureOwner(String),
 }
+
 impl ProtectionPolicy {
     pub(super) fn production() -> Self {
-        Self {
-            #[cfg(test)]
-            fixture_owner: None,
-        }
+        Self::Production
     }
+
     pub(super) fn check(&self, f: &File, directory: bool) -> Result<(), Failure> {
         structural(f, directory)?;
         let p = native::windows_protection(f).map_err(|_| Failure::RecoveryRequired)?;
-        #[cfg(test)]
-        if let Some(who) = &self.fixture_owner {
-            use layout::{Ace, Protection};
-            return match p {
-                Protection::Windows {
-                    owner,
-                    protected: true,
-                    dacl_present: true,
-                    aces,
-                } if owner == *who
-                    && !aces.is_empty()
-                    && aces
-                        .iter()
-                        .all(|a| matches!(a,Ace::Allow{sid,..} if sid==who)) =>
-                {
-                    Ok(())
+        match self {
+            Self::Production => layout::check_protection(
+                Platform::Windows,
+                if directory {
+                    Policy::PrivateDirectory
+                } else {
+                    Policy::PrivateFile
+                },
+                true,
+                &p,
+            )
+            .map_err(|_| Failure::RecoveryRequired),
+            #[cfg(test)]
+            Self::FixtureOwner(who) => {
+                use layout::{Ace, Protection};
+                match p {
+                    Protection::Windows {
+                        owner,
+                        protected: true,
+                        dacl_present: true,
+                        aces,
+                    } if owner == *who
+                        && !aces.is_empty()
+                        && aces
+                            .iter()
+                            .all(|a| matches!(a, Ace::Allow { sid, .. } if sid == who)) =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(Failure::RecoveryRequired),
                 }
-                _ => Err(Failure::RecoveryRequired),
-            };
+            }
         }
-        layout::check_protection(
-            Platform::Windows,
-            if directory {
-                Policy::PrivateDirectory
-            } else {
-                Policy::PrivateFile
-            },
-            true,
-            &p,
-        )
-        .map_err(|_| Failure::RecoveryRequired)
     }
+
     pub(super) fn creation_descriptor(&self) -> String {
-        #[cfg(test)]
-        if let Some(who) = &self.fixture_owner {
-            return format!("O:{who}D:P(A;;FA;;;{who})");
+        match self {
+            Self::Production => PRIVATE_DESCRIPTOR.into(),
+            #[cfg(test)]
+            Self::FixtureOwner(who) => format!("O:{who}D:P(A;;FA;;;{who})"),
         }
-        PRIVATE_DESCRIPTOR.into()
     }
 }
 fn raw_open(

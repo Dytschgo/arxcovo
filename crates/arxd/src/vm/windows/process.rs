@@ -402,7 +402,7 @@ pub(super) fn spawn(
     job: Job,
     stdio: Stdio,
 ) -> Result<Child, (SpawnError, Job)> {
-    match create_suspended(launch, cwd, environment, &Assignment::Job(&job), &stdio) {
+    let result = match create_suspended(launch, cwd, environment, &Assignment::Job(&job), &stdio) {
         Ok((process, thread, desktop)) => Ok(Child {
             job,
             process,
@@ -410,7 +410,10 @@ pub(super) fn spawn(
             _desktop: desktop,
         }),
         Err(error) => Err((error, job)),
-    }
+    };
+    // Close the parent's copies after the spawn attempt has finished.
+    drop(stdio);
+    result
 }
 
 struct PreparedCommand {
