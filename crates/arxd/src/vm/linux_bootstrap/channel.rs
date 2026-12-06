@@ -23,6 +23,7 @@ use std::{
     io::{self, IoSlice, IoSliceMut},
     mem::MaybeUninit,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
+    task::Poll,
     time::Instant,
 };
 
@@ -31,6 +32,7 @@ const CONTROL_SIZE: usize = rustix::cmsg_space!(ScmCredentials(1), ScmRights(MAX
 pub(in crate::vm) struct Wait<'a> {
     until: Instant,
     cancelled: &'a dyn Fn() -> bool,
+    immediate: bool,
     #[cfg(test)]
     after_poll: Option<&'a dyn Fn()>,
 }
@@ -40,9 +42,16 @@ impl<'a> Wait<'a> {
         Self {
             until,
             cancelled,
+            immediate: false,
             #[cfg(test)]
             after_poll: None,
         }
+    }
+
+    /// Refuse backpressure instead of holding up the supervisor tick.
+    pub(in crate::vm) fn immediate(mut self) -> Self {
+        self.immediate = true;
+        self
     }
 
     pub(super) fn check(&self) -> io::Result<()> {
@@ -63,6 +72,9 @@ impl<'a> Wait<'a> {
 
     fn retry(&self, fd: BorrowedFd<'_>, events: PollFlags) -> io::Result<()> {
         self.check()?;
+        if self.immediate {
+            return Err(Errno::AGAIN.into());
+        }
         // Bound cancellation latency even when a silent peer leaves the
         // socket idle. All retries share the caller's absolute cutoff.
         let timeout = Timespec {
@@ -176,7 +188,7 @@ impl BootstrapChannel {
         owner: OwnerIds,
         rights: &[BorrowedFd<'_>],
         wait: &Wait<'_>,
-    ) -> io::Result<AwaitReady<'a>> {
+    ) -> io::Result<AwaitReady<BorrowedFd<'a>>> {
         if child.attempt() != session.binding.attempt {
             return Err(invalid("bootstrap child attempt mismatch"));
         }
@@ -192,13 +204,38 @@ impl BootstrapChannel {
         )
     }
 
-    fn send_to<'a>(
+    /// Retain an observation-only duplicate of the original pidfd across
+    /// ticks. The actor keeps the original Child and its sole consuming wait.
+    pub(in crate::vm) fn send_setup_owned(
         self,
         session: Session,
-        peer: Peer<BorrowedFd<'a>>,
+        child: &Child,
+        owner: OwnerIds,
         rights: &[BorrowedFd<'_>],
         wait: &Wait<'_>,
-    ) -> io::Result<AwaitReady<'a>> {
+    ) -> io::Result<AwaitReady<OwnedFd>> {
+        if child.attempt() != session.binding.attempt {
+            return Err(invalid("bootstrap child attempt mismatch"));
+        }
+        self.send_to(
+            session,
+            Peer {
+                credentials: owner.credentials(child.pid()),
+                pidfd: child.pidfd().try_clone_to_owned()?,
+                direct_parent: false,
+            },
+            rights,
+            wait,
+        )
+    }
+
+    fn send_to<P: AsFd>(
+        self,
+        session: Session,
+        peer: Peer<P>,
+        rights: &[BorrowedFd<'_>],
+        wait: &Wait<'_>,
+    ) -> io::Result<AwaitReady<P>> {
         if rights.len() != session.layout.count() {
             return Err(invalid("bootstrap setup descriptor count"));
         }
@@ -212,10 +249,10 @@ impl BootstrapChannel {
     }
 }
 
-pub(in crate::vm) struct AwaitReady<'a>(Link<OwnedFd, BorrowedFd<'a>>);
+pub(in crate::vm) struct AwaitReady<P>(Link<OwnedFd, P>);
 
-impl<'a> AwaitReady<'a> {
-    pub(in crate::vm) fn receive_ready(self, wait: &Wait<'_>) -> io::Result<SendGo<'a>> {
+impl<P: AsFd> AwaitReady<P> {
+    pub(in crate::vm) fn receive_ready(self, wait: &Wait<'_>) -> io::Result<SendGo<P>> {
         let link = self.0;
         link.receive(
             Record::Ready(ready_policy(link.session.binding.role)),
@@ -227,9 +264,24 @@ impl<'a> AwaitReady<'a> {
     }
 }
 
-pub(in crate::vm) struct SendGo<'a>(Link<OwnedFd, BorrowedFd<'a>>);
+pub(in crate::vm) enum ReadyPoll<P> {
+    Pending(AwaitReady<P>),
+    Ready(SendGo<P>),
+}
 
-impl SendGo<'_> {
+impl<P: AsFd> AwaitReady<P> {
+    pub(in crate::vm) fn poll_ready(self, wait: &Wait<'_>) -> io::Result<ReadyPoll<P>> {
+        let link = self.0;
+        match link.try_ready(wait)? {
+            Poll::Pending => Ok(ReadyPoll::Pending(Self(link))),
+            Poll::Ready(()) => Ok(ReadyPoll::Ready(SendGo(link))),
+        }
+    }
+}
+
+pub(in crate::vm) struct SendGo<P>(Link<OwnedFd, P>);
+
+impl<P: AsFd> SendGo<P> {
     /// The actor supplies its journaled permit and rechecks it at each
     /// possible send. This endpoint is consumed even if delivery is uncertain.
     pub(in crate::vm) fn send_go(
@@ -387,10 +439,29 @@ impl<Local: AsFd, Remote: AsFd> Link<Local, Remote> {
             ) {
                 Ok(FRAME_SIZE) => return Ok(()),
                 Ok(_) => return Err(invalid("partial bootstrap record")),
-                Err(Errno::INTR) => {}
+                Err(Errno::INTR) if !wait.immediate => {}
                 Err(Errno::AGAIN) => wait.retry(self.fd.as_fd(), PollFlags::OUT)?,
                 Err(error) => return Err(error.into()),
             }
+        }
+    }
+
+    fn try_ready(&self, wait: &Wait<'_>) -> io::Result<Poll<()>> {
+        self.peer.check(wait)?;
+        match packet(self.fd.as_fd()) {
+            Ok(packet) => {
+                self.peer.check(wait)?;
+                packet.validate(
+                    Record::Ready(ready_policy(self.session.binding.role)),
+                    self.session.binding,
+                    self.peer.credentials,
+                    0,
+                )?;
+                self.check_queue(false, wait)?;
+                Ok(Poll::Ready(()))
+            }
+            Err(Errno::AGAIN | Errno::INTR) => Ok(Poll::Pending),
+            Err(error) => Err(error.into()),
         }
     }
 

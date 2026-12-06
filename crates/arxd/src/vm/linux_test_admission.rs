@@ -20,7 +20,9 @@ use std::{
 };
 
 pub(in crate::vm) mod network;
+pub(in crate::vm) mod owner_custody;
 use network::{Descriptor, NetworkReceipt, NetworkSubject, Plan};
+use owner_custody::{EndpointProof, InstalledOwnerScope, OwnerChildProof};
 
 const CONTROL_LIMIT: usize = 4096;
 const MAX_DEPTH: usize = 64;
@@ -164,7 +166,7 @@ impl Cpus {
         Ok(self.intersect(set)? == *self)
     }
 
-    fn control_value(&self) -> String {
+    pub(super) fn control_value(&self) -> String {
         use std::fmt::Write as _;
         let mut text = String::new();
         for &(lo, hi) in &self.0 {
@@ -524,15 +526,19 @@ fn growth(needed: u64, other: u64, overlap: u64, reserve: u64, reason: Refusal) 
         .ok_or(reason)
 }
 
-struct Limits {
+pub(super) struct Limits {
     cpus: Cpus,
     quota: Rate,
-    memory: u64,
-    tasks: u64,
+    pub(super) memory: u64,
+    pub(super) tasks: u64,
 }
 
 impl Limits {
-    fn install(&self, controls: &mut impl HeldControls, leaf: FileIdentity) -> Result<()> {
+    pub(super) fn install(
+        &self,
+        controls: &mut impl HeldControls,
+        leaf: FileIdentity,
+    ) -> Result<()> {
         let cpus = self.cpus.control_value();
         line(cpus.as_bytes())?;
         for (control, value) in [
@@ -551,7 +557,7 @@ impl Limits {
         self.verify(controls, leaf)
     }
 
-    fn verify(&self, controls: &impl HeldControls, leaf: FileIdentity) -> Result<()> {
+    pub(super) fn verify(&self, controls: &impl HeldControls, leaf: FileIdentity) -> Result<()> {
         let read = |control| read_control(controls, leaf, control);
         let cpu = Rate::parse(&read(Control::CpuMax)?)?;
         if cpu != (Some(self.quota.quota), self.quota.period)
@@ -568,16 +574,16 @@ impl Limits {
     }
 }
 
-struct ResourceCheck<'a> {
+pub(super) struct ResourceCheck<'a> {
     host: &'a HostSample,
     peak: &'a Peak,
-    reserve: u64,
+    pub(super) reserve: u64,
     total: u64,
-    limits: Limits,
+    pub(super) limits: Limits,
 }
 
 impl<'a> ResourceCheck<'a> {
-    fn new(
+    pub(super) fn new(
         host: &'a HostSample,
         peak: &'a Peak,
         policy: VmPolicy,
@@ -627,7 +633,7 @@ impl<'a> ResourceCheck<'a> {
         })
     }
 
-    fn check(&self, controls: &impl HeldControls, hierarchy: &Hierarchy) -> Result<()> {
+    pub(super) fn check(&self, controls: &impl HeldControls, hierarchy: &Hierarchy) -> Result<()> {
         hierarchy.check()?;
         let mut eligible = self.host.online.clone();
         let mut quota = Rate::whole(eligible.count()?);
@@ -1118,6 +1124,7 @@ fn before(now: ClockReading, deadline: TimePair) -> Result<()> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::vm) struct Binding {
     pub(in crate::vm) owner: Owner,
+    pub(in crate::vm) owner_scope: InstalledOwnerScope,
     pub(in crate::vm) subject: BootSubject,
     pub(in crate::vm) recipe: RecipePin,
     pub(in crate::vm) assets: Assets,
@@ -1139,7 +1146,7 @@ pub(in crate::vm) enum Check {
     Running,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(in crate::vm) struct Child {
     /// Held process identity including birth, never a PID alone.
     pub(in crate::vm) identity: Id,
@@ -1157,36 +1164,33 @@ pub(in crate::vm) trait ChildCustody {
     fn identity(&self) -> Id;
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone)]
 pub(in crate::vm) enum Rights {
-    /// Standard rights, empty capabilities and supplemental groups, NNP and
-    /// fair-class scheduling. Changing credentials, affinity, the scheduler,
-    /// cgroup membership or control files is fenced.
-    Confined,
+    InstallingOwner(Box<OwnerChildProof>),
     Unknown,
 }
 
 impl Child {
-    fn check(self, binding: &Binding, held: Id) -> Result<()> {
+    fn check(&self, binding: &Binding, held: Id) -> Result<()> {
         if self.identity != held
             || self.leaf != binding.hierarchy.leaf()?
             || self.uids != [binding.owner.uid; 4]
             || self.gids != [binding.owner.primary_gid; 4]
-            || self.rights != Rights::Confined
             || self.kvm_probe_process != held
             || self.kvm_api != 12
         {
             return Err(Refusal::Child);
         }
-        Ok(())
+        match &self.rights {
+            Rights::InstallingOwner(proof) => proof.check(binding, held, self.leaf),
+            Rights::Unknown => Err(Refusal::Child),
+        }
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone)]
 pub(in crate::vm) enum ChannelCustody {
-    /// Attempt-private distinct endpoints, with exclusive peer and same-UID
-    /// exclusion. The protocol cannot mutate devices or network listeners.
-    Exclusive,
+    InstallingOwnerChannels(Box<EndpointProof>),
     Unproved,
 }
 
@@ -1234,21 +1238,36 @@ pub(in crate::vm) struct Snapshot {
 }
 
 impl Snapshot {
+    fn verify_endpoints(&self, peer: Option<Id>) -> Result<()> {
+        if self.channels.peer != peer {
+            return Err(Refusal::Network);
+        }
+        let endpoints = EndpointBinding {
+            monitor: self.channels.qmp_endpoint,
+            guest: self.channels.guest_endpoint,
+        };
+        match &self.channels.custody {
+            ChannelCustody::InstallingOwnerChannels(proof) => {
+                proof.check(&self.binding, endpoints, peer)
+            }
+            ChannelCustody::Unproved => Err(Refusal::Network),
+        }
+    }
+
     fn verify_child(&self, check: Check, child: Option<Id>) -> Result<()> {
         if check == Check::Reserve {
             return Ok(());
         }
         let child = child.ok_or(Refusal::Child)?;
         self.child
+            .as_ref()
             .ok_or(Refusal::Child)?
             .check(&self.binding, child)?;
         if self.host.child_affinity.is_none() {
             return Err(Refusal::Child);
         }
         let expected_peer = (check != Check::Exec).then_some(child);
-        if self.channels.peer != expected_peer {
-            return Err(Refusal::Network);
-        }
+        self.verify_endpoints(expected_peer)?;
         if check == Check::Resume {
             let paused = self.paused.ok_or(Refusal::Paused)?;
             if paused.process != child
@@ -1430,7 +1449,7 @@ impl<F: LinuxFence> Attempt<F> {
     fn check(&mut self, check: Check) -> Result<LiveCheck> {
         let before_reads = self.fence.now();
         let snapshot = self.fence.snapshot(check)?;
-        self.verify_binding(&snapshot)?;
+        self.verify_binding(&snapshot, check)?;
         let host_stamp = snapshot.stamp.advance(self.previous_host)?;
         if check == Check::Exec {
             self.binding.assets.verify_boot_bytes(&self.fence)?;
@@ -1510,7 +1529,7 @@ impl<F: LinuxFence> Attempt<F> {
         })
     }
 
-    fn verify_binding(&self, snapshot: &Snapshot) -> Result<()> {
+    fn verify_binding(&self, snapshot: &Snapshot, check: Check) -> Result<()> {
         let held = &self.binding;
         if &snapshot.binding != held.as_ref()
             || !held.owner.eligible()
@@ -1526,9 +1545,12 @@ impl<F: LinuxFence> Attempt<F> {
         {
             return Err(Refusal::Network);
         }
+        held.owner_scope.check(held)?;
         held.assets.check()?;
+        if check == Check::Reserve {
+            snapshot.verify_endpoints(None)?;
+        }
         if !snapshot.channels.publication_disabled
-            || snapshot.channels.custody != ChannelCustody::Exclusive
             || snapshot.channels.qmp_endpoint != self.endpoint.monitor
             || snapshot.channels.guest_endpoint != self.endpoint.guest
             || self.endpoint.monitor == self.endpoint.guest

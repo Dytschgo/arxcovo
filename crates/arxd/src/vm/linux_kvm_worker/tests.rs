@@ -24,6 +24,7 @@ const LEAF: LeafKey = LeafKey {
     },
     ancestor_pids_reserve: 100,
     ancestor_memory_reserve: 4096,
+    cpu_policy: None,
 };
 
 fn scope() -> Scope {
@@ -40,6 +41,7 @@ fn scope() -> Scope {
         },
         cgroup_namespace: 31,
         pid_namespace: 50,
+        owner_provenance: None,
         owner: Owner {
             uid: 1000,
             gid: 1000,
@@ -135,6 +137,7 @@ enum Fault {
     MissingPolicy,
     NoKvm,
     ForeignProcess,
+    ForeignLeafMember,
     ForeignBinding,
     ReplacedImage,
     LeafNeverCreated,
@@ -438,6 +441,9 @@ impl SupervisorQualifierHost for Host {
         assert_eq!(leaf.directory, LEAF.directory);
         if self.fault(Fault::KillUnknown) {
             return Err(Error::Storage);
+        }
+        if self.fault(Fault::ForeignLeafMember) {
+            return Ok(Kill::ForeignMembership);
         }
         self.audit(Effect::Kill, Some(leaf.directory));
         let mut kernel = self.kernel.borrow_mut();
@@ -957,6 +963,23 @@ fn invalid_ready_and_proven_no_clone_never_open_the_gate() {
         fx.assert_count(Effect::Go, 0);
         fx.assert_count(Effect::Wait, waits);
     }
+}
+
+#[test]
+fn foreign_leaf_members_quarantine_without_a_group_kill_or_release() {
+    let mut fixture = Fixture::new();
+    fixture.start();
+    fixture.to(Phase::Observing);
+    fixture.fault(Fault::WorkerDead);
+    fixture.fault(Fault::ForeignLeafMember);
+    let receipt = fixture.finish();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+    fixture.assert_count(Effect::Kill, 0);
+    fixture.assert_count(Effect::Wait, 0);
+    fixture.assert_count(Effect::Release, 0);
+    assert!(fixture.charged());
+    assert_eq!(fixture.kernel.borrow().sibling, SIBLING);
 }
 
 #[test]

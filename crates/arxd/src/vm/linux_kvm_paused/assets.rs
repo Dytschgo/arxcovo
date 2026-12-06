@@ -62,7 +62,7 @@ impl PinnedAssets<File> {
     }
 }
 
-fn check_held(file: &File, expected: &EnrolledAsset<'_>) -> Option<FileIdentity> {
+pub(super) fn check_held(file: &File, expected: &EnrolledAsset<'_>) -> Option<FileIdentity> {
     let measured = inspect(file)?;
     (measured == expected.evidence()?).then_some(measured.identity)
 }

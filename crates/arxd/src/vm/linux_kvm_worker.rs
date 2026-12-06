@@ -2,10 +2,7 @@
 //! The installed adapter drives the actor even when observers go away.
 //! Native clone3, cgroup and QEMU execution are unverified on real hardware.
 #![cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
-#![allow(
-    dead_code,
-    reason = "Slice F wires native supervisor adapter into linux_kvm_paused.rs"
-)]
+#![allow(dead_code, reason = "Slice F-2b owns installed dispatch")]
 
 use std::{path::Path, task::Poll, time::Duration};
 
@@ -38,7 +35,7 @@ pub(super) type Digest = [u8; 32];
 pub(super) struct AttemptId(pub Token);
 
 impl AttemptId {
-    fn leaf(self) -> String {
+    pub(super) fn leaf(self) -> String {
         format!("lh02-{}", hex::encode(self.0))
     }
 }
@@ -68,10 +65,13 @@ pub(super) struct Scope {
     pub cgroup_namespace: u64,
     pub pid_namespace: u64,
     pub owner: Owner,
+    /// Older records decode without installing-owner provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_provenance: Option<Digest>,
 }
 
 impl Scope {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         self.host != [0; 16]
             && self.boot != [0; 16]
             && self.invocation != [0; 16]
@@ -87,7 +87,7 @@ impl Scope {
             && (1..u32::MAX).contains(&self.owner.gid)
     }
 
-    fn binds(&self, leaf: LeafKey, limits: Limits) -> bool {
+    pub(super) fn binds(&self, leaf: LeafKey, limits: Limits) -> bool {
         leaf.directory.mount == self.parent.mount
             && leaf.directory.device == self.parent.device
             && leaf.directory.inode != 0
@@ -98,7 +98,7 @@ impl Scope {
     }
 }
 
-fn component(value: &str) -> bool {
+pub(super) fn component(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 255
         && !matches!(value, "." | "..")
@@ -128,6 +128,8 @@ pub(super) struct LeafKey {
     pub limits: Limits,
     pub ancestor_pids_reserve: u64,
     pub ancestor_memory_reserve: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_policy: Option<Digest>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -190,7 +192,7 @@ impl Plan {
             && self.challenge != [0; 16]
     }
 
-    fn binding(&self) -> WorkerBinding {
+    pub(super) fn binding(&self) -> WorkerBinding {
         WorkerBinding {
             attempt: self.attempt,
             generation: self.worker_generation,
@@ -375,6 +377,7 @@ pub(super) enum ProcessState {
 pub(super) enum Kill {
     Expected,
     UncertainCause,
+    ForeignMembership,
 }
 
 /// The port accepts this only on the authenticated attempt-bound channel.
@@ -436,6 +439,8 @@ pub(super) trait SupervisorQualifierHost {
     fn verify_storage(&mut self, directory: &Path) -> Result<(), Error>;
     /// Return identities from the trusted enrolled host and its current boot.
     fn attest_scope(&mut self) -> Result<Scope, Error>;
+    /// Install the observer cancellation token before any effect can occur.
+    fn bind_cancel(&mut self, _cancel: Shutdown) {}
     fn pin_assets(&mut self, plan: &Plan) -> Result<Self::Assets, Error>;
     fn create_leaf(
         &mut self,
@@ -586,6 +591,7 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
         let record = self.journal.reserve(plan, scope, self.capacity)?;
         let (sender, result) = oneshot::channel();
         let cancel = Shutdown::default();
+        self.host.bind_cancel(cancel.clone());
         self.live = Some(Live {
             record,
             pending: None,
@@ -631,6 +637,7 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
             drop(live.result.take());
             live.cleanup_deadline = None;
         }
+        self.host.verify_storage(self.journal.directory())?;
         self.journal.ensure_durable()?;
         let cutoff = live.cutoff();
         if let Some(next) = &mut live.pending {
@@ -911,6 +918,10 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
                 live.kill_uncertain = true;
                 return Ok(());
             };
+            if kill == Kill::ForeignMembership {
+                live.quarantine(&mut self.host, next, Cause::RecoveryIdentity);
+                return Ok(());
+            }
             live.kill = Some(kill);
         }
         match self.host.try_reap(child) {

@@ -1,0 +1,301 @@
+//! Held cgroup2 operations for the qualifier's single attempt leaf.
+#![forbid(unsafe_code)]
+
+use rustix::{
+    fs::{self, AtFlags, Mode, OFlags},
+    io::Errno,
+};
+use sha2::{Digest as _, Sha256};
+use std::{
+    fs::File,
+    io::{self, Write},
+};
+
+use crate::vm::{
+    VmPolicy,
+    linux_cgroup_controls::{ControlFence, HeldCgroup, directory_key, open_component},
+    linux_cgroup_spawn::native::CgroupLeaf,
+    linux_kvm_worker::{DirectoryKey, Error, LeafKey, LeafKind, Limits, Scope, component},
+    linux_test_admission::{Hierarchy, HostSample, Peak, ResourceCheck, ScopeRole, Sharing},
+};
+
+use super::process::{invalid, read_text};
+
+pub(in crate::vm) struct Resources {
+    pub(in crate::vm) generation: u64,
+    pub(in crate::vm) host: HostSample,
+    pub(in crate::vm) peak: Peak,
+    pub(in crate::vm) policy: VmPolicy,
+    pub(in crate::vm) recipe_ram: u64,
+}
+
+pub(in crate::vm) struct Leaf {
+    pub(super) name: String,
+    pub(super) fd: File,
+    pub(super) key: LeafKey,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Members {
+    Empty,
+    Exact,
+    Foreign,
+}
+
+pub(super) fn key(file: &File) -> Result<DirectoryKey, Error> {
+    let (identity, mount) = directory_key(file).map_err(|_| Error::Stale)?;
+    Ok(DirectoryKey {
+        mount,
+        device: identity.volume,
+        inode: u64::try_from(u128::from_le_bytes(identity.file)).map_err(|_| Error::Stale)?,
+    })
+}
+
+pub(super) fn parent(root: &File, scope: &Scope) -> Result<File, Error> {
+    let mut directory = root.try_clone().map_err(|_| Error::Stale)?;
+    if !scope.valid()
+        || fs::fstatfs(root).map_err(|_| Error::Stale)?.f_type != libc::CGROUP2_SUPER_MAGIC
+    {
+        return Err(Error::Stale);
+    }
+    for name in scope.delegation.split('/') {
+        if !component(name) {
+            return Err(Error::Stale);
+        }
+        directory = open_dir(&directory, name).map_err(|_| Error::Stale)?;
+    }
+    if key(&directory)? != scope.parent {
+        return Err(Error::Stale);
+    }
+    Ok(directory)
+}
+
+pub(super) fn open_dir(parent: &File, name: &str) -> rustix::io::Result<File> {
+    open_component(parent, name, OFlags::RDONLY | OFlags::DIRECTORY)
+}
+
+pub(super) fn attempt_name(name: &str) -> bool {
+    name.strip_prefix("lh02-").is_some_and(|id| {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+pub(super) fn create(parent: &File, name: &str) -> rustix::io::Result<()> {
+    if !attempt_name(name) {
+        return Err(Errno::INVAL);
+    }
+    fs::mkdirat(parent, name, Mode::RWXU)
+}
+
+pub(super) fn remove(parent: &File, name: &str) -> rustix::io::Result<()> {
+    if !attempt_name(name) {
+        return Err(Errno::INVAL);
+    }
+    fs::unlinkat(parent, name, AtFlags::REMOVEDIR)
+}
+
+struct HeldPermit<'a, T>(&'a T);
+
+impl<T> ControlFence for HeldPermit<'_, T> {
+    type Permit<'a>
+        = &'a T
+    where
+        Self: 'a;
+
+    fn permit(&self) -> crate::vm::linux_test_admission::Result<Self::Permit<'_>> {
+        Ok(self.0)
+    }
+}
+
+pub(super) fn validate<T>(
+    root: &File,
+    scope: &Scope,
+    (leaf, name, limits): (&File, &str, Limits),
+    check: impl FnOnce(&Hierarchy) -> Result<Resources, Error>,
+    permit: &T,
+    install: bool,
+) -> Result<LeafKey, Error> {
+    if !attempt_name(name) {
+        return Err(Error::Stale);
+    }
+    let mut components = Vec::new();
+    let mut seen_unit = false;
+    for component in scope.delegation.split('/') {
+        let role = if seen_unit {
+            ScopeRole::Delegation
+        } else if component == scope.unit {
+            seen_unit = true;
+            ScopeRole::InstalledUnit
+        } else {
+            ScopeRole::Slice
+        };
+        components.push((
+            component,
+            role,
+            if seen_unit {
+                Sharing::VmOnly
+            } else {
+                Sharing::Owner
+            },
+        ));
+    }
+    components.push((name, ScopeRole::Leaf, Sharing::VmOnly));
+    let namespace = u128::from(scope.cgroup_namespace).to_le_bytes();
+    let mut controls = HeldCgroup::open(
+        root.try_clone().map_err(|_| Error::Stale)?,
+        scope.boot,
+        namespace,
+        &components,
+        HeldPermit(permit),
+    )
+    .map_err(|_| Error::Stale)?;
+    controls.verify_path().map_err(|_| Error::Stale)?;
+    let hierarchy = controls.hierarchy().clone();
+    let [.., actual_parent, actual_leaf] = hierarchy.scopes() else {
+        return Err(Error::Stale);
+    };
+    let (identity, mount) = directory_key(leaf).map_err(|_| Error::Stale)?;
+    if actual_leaf.directory != identity
+        || actual_parent.directory.volume != scope.parent.device
+        || actual_parent.directory.file != u128::from(scope.parent.inode).to_le_bytes()
+        || mount != scope.parent.mount
+    {
+        return Err(Error::Stale);
+    }
+    let resources = check(&hierarchy)?;
+    let check = ResourceCheck::new(
+        &resources.host,
+        &resources.peak,
+        resources.policy,
+        resources.recipe_ram,
+    )
+    .map_err(|_| Error::Capacity)?;
+    if resources.generation != scope.policy_generation
+        || check.limits.memory != limits.memory
+        || check.limits.tasks != limits.pids
+        || limits.swap != 0
+    {
+        return Err(Error::Stale);
+    }
+    if install {
+        check
+            .limits
+            .install(&mut controls, identity)
+            .map_err(|_| Error::Stale)?;
+    } else {
+        check
+            .limits
+            .verify(&controls, identity)
+            .map_err(|_| Error::Stale)?;
+    }
+    check
+        .check(&controls, &hierarchy)
+        .map_err(|_| Error::Capacity)?;
+    controls.verify_path().map_err(|_| Error::Stale)?;
+    let mut digest = Sha256::new();
+    digest.update(resources.generation.to_le_bytes());
+    digest.update(resources.peak.vcpus.to_le_bytes());
+    digest.update(resources.peak.cpus.control_value().as_bytes());
+    Ok(LeafKey {
+        kind: LeafKind::Cgroup2Domain,
+        directory: key(leaf)?,
+        limits,
+        ancestor_pids_reserve: limits.pids,
+        ancestor_memory_reserve: check.reserve,
+        cpu_policy: Some(digest.finalize().into()),
+    })
+}
+
+impl Leaf {
+    pub(super) fn rebind(&self, root: &File, scope: &Scope) -> Result<File, Error> {
+        let parent = parent(root, scope)?;
+        let current = open_dir(&parent, &self.name).map_err(|_| Error::Stale)?;
+        if key(&current)? != self.key.directory || key(&self.fd)? != self.key.directory {
+            return Err(Error::Stale);
+        }
+        Ok(parent)
+    }
+
+    pub(super) fn target(&self) -> Result<CgroupLeaf, Error> {
+        CgroupLeaf::new(self.fd.try_clone().map_err(|_| Error::Stale)?.into())
+            .map_err(|_| Error::Stale)
+    }
+
+    fn read(&self, name: &str) -> io::Result<String> {
+        read_text(open_component(&self.fd, name, OFlags::RDONLY)?, 4096)
+    }
+
+    pub(super) fn populated(&self) -> io::Result<bool> {
+        match field(&self.read("cgroup.events")?, "populated")? {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            _ => Err(invalid()),
+        }
+    }
+
+    pub(super) fn members(&self, pid: Option<u32>) -> io::Result<Members> {
+        let stat = self.read("cgroup.stat")?;
+        let list = self.read("cgroup.procs")?;
+        classify_members(field(&stat, "nr_descendants")?, &list, pid)
+    }
+
+    pub(super) fn kill(&self) -> io::Result<()> {
+        let mut kill = open_component(&self.fd, "cgroup.kill", OFlags::WRONLY)?;
+        if kill.write(b"1")? != 1 {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+fn field<'a>(text: &'a str, key: &str) -> io::Result<&'a str> {
+    let mut values = text.lines().filter_map(|line| {
+        let (name, value) = line.split_once(' ')?;
+        (name == key).then_some(value)
+    });
+    let value = values.next().ok_or_else(invalid)?;
+    if values.next().is_some() {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+fn classify_members(descendants: &str, pids: &str, exact: Option<u32>) -> io::Result<Members> {
+    if descendants.parse::<u64>().map_err(|_| invalid())? != 0 {
+        return Ok(Members::Foreign);
+    }
+    let mut ids = pids.lines();
+    let Some(first) = ids.next() else {
+        return Ok(Members::Empty);
+    };
+    let first = first.parse::<u32>().map_err(|_| invalid())?;
+    if Some(first) == exact && ids.next().is_none() {
+        Ok(Members::Exact)
+    } else {
+        Ok(Members::Foreign)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_original_child_and_no_descendants_permit_group_kill() {
+        assert_eq!(
+            classify_members("0", "12\n", Some(12)).unwrap(),
+            Members::Exact
+        );
+        for (descendants, pids) in [("1", "12\n"), ("0", "12\n13\n"), ("0", "13\n")] {
+            assert_eq!(
+                classify_members(descendants, pids, Some(12)).unwrap(),
+                Members::Foreign
+            );
+        }
+        assert_eq!(classify_members("0", "", Some(12)).unwrap(), Members::Empty);
+        assert!(classify_members("0", "bad\n", Some(12)).is_err());
+    }
+}

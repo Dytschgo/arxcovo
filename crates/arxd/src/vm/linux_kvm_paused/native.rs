@@ -1,0 +1,1318 @@
+//! Dormant native port for the journaled pause-only qualifier.
+#![forbid(unsafe_code)]
+
+mod leaf;
+mod process;
+#[cfg(test)]
+mod tests;
+
+use std::{
+    ffi::CString,
+    fs::File,
+    io,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
+    path::Path,
+    task::Poll,
+    time::{Duration, Instant as HostInstant},
+};
+
+use rustix::{
+    fs::{self, FileType, Mode, OFlags, ResolveFlags},
+    io::Errno,
+    process::{Signal, pidfd_send_signal},
+};
+use sha2::{Digest as _, Sha256};
+use tokio::{runtime::Handle, task::JoinHandle, time::Instant};
+
+use super::{
+    ArtifactPin, PinnedAssets,
+    assets::{EnrolledAsset, check_held, from_start},
+};
+use crate::{
+    service::Shutdown,
+    vm::{
+        linux_bootstrap::{
+            channel::{
+                AwaitReady, BootstrapChannel, OwnerIds, ReadyPoll, SendGo, Session,
+                Wait as ChannelWait,
+            },
+            manifest::{Layout, Manifest, ObjectId, QualifierPins, native::object_id},
+            native::Enrollment,
+            wire::{Binding as WireBinding, Role},
+        },
+        linux_cgroup_controls::ControlFence,
+        linux_cgroup_spawn::{
+            Access, RemapEntry, RemapPlan, SpawnOutcome, WaitOutcome,
+            native::{Child, PreparedExec, UncertainSpawn, spawn},
+        },
+        linux_kvm_seccomp::QUALIFIER_POLICY_SHA256,
+        linux_kvm_worker::{
+            Asset, AttemptId, Digest, Error, ExecIdentity, GoDelivery, Kill, LeafBinding,
+            LeafCreation, LeafKey, Limits, Plan, ProcessKey, ProcessState, Ready, Reap, Scope,
+            Spawn, SupervisorQualifierHost, Wait, WaitCode, WorkerBinding, WorkerPoll,
+            WorkerReport, observe_prelaunch,
+        },
+        linux_test_admission::{
+            Hierarchy,
+            owner_custody::{InstalledOwnerScope, ScopeIdentity, ScopeWitness},
+        },
+        qemu_distribution::EnrolledLinuxDistribution,
+        qmp::ChannelError,
+    },
+};
+pub(in crate::vm) use leaf::Resources;
+use leaf::{Leaf, Members};
+pub(in crate::vm) use process::Birth;
+use process::{birth_id, check_namespaces, invalid, live, pid_directory, pid_u32, read_stat};
+
+/// The protected provider owns the manager-started actor enrollment, loaded
+/// policies, durable asset anchors and independent live observations. No
+/// provider may derive this authority from CLI arguments, a stock unit, or
+/// the user's UID. This slice supplies no installed provider or dispatch.
+pub(in crate::vm) trait InstalledQualifier: ScopeWitness + ControlFence {
+    fn journal_scope(&self) -> Result<Scope, Error>;
+    /// Attest protected ancestry, writer exclusion and sidecar headroom for
+    /// the exact held journal directory. The enclosing writer permit must
+    /// cover the subsequent journal operations.
+    fn journal_directory(&self, directory: &File) -> Result<(), Error>;
+    fn resources(&self, leaf: &str, hierarchy: &Hierarchy) -> Result<Resources, Error>;
+    fn assets(&self, plan: &Plan) -> Result<AssetEnrollment<'_>, Error>;
+    /// Stage a private, one-use enrollment before cloning. The early helper
+    /// consumes it through protected installed state bound to fd 0's cookie.
+    fn stage_bootstrap(&self, enrollment: Enrollment) -> Result<(), Error>;
+    /// Arm the installed watchdog with independent execution before any
+    /// birth. The protected provider retains its exact containment authority
+    /// through an actor crash and refuses to signal foreign members.
+    fn arm_watchdog(
+        &self,
+        binding: WorkerBinding,
+        leaf: &File,
+        deadline: Instant,
+    ) -> Result<(), Error>;
+    /// Bound this sample to the live original process and current loaded
+    /// closure. The BIOS observation must witness actual consumption.
+    fn observe_workload(&self, birth: &Birth) -> Result<Option<WorkloadSample>, Error>;
+    /// Check the enforcing policy and competing termination sources under
+    /// the writer fence. A non-positive observation can never qualify a kill.
+    fn termination_isolated(&self, birth: &Birth) -> bool;
+    /// Reconcile the exact durable asset/peer anchors. Refuse ambiguous
+    /// persistence or an absent producer. Release is idempotent after commit.
+    fn reconcile_anchors(&self, scope: &Scope, plan: &Plan) -> Result<(), Error>;
+    fn release_anchors(&self, scope: &Scope, plan: &Plan) -> Result<(), Error>;
+}
+
+pub(in crate::vm) struct AssetEnrollment<'a> {
+    pub(in crate::vm) qemu: EnrolledAsset<'a>,
+    pub(in crate::vm) bios: EnrolledAsset<'a>,
+    pub(in crate::vm) bootstrap: EnrolledAsset<'a>,
+    pub(in crate::vm) bootstrap_closure: Digest,
+    pub(in crate::vm) qemu_closure: Digest,
+    pub(in crate::vm) runtime_generation: u64,
+    pub(in crate::vm) firmware_generation: u64,
+    pub(in crate::vm) distribution: EnrolledLinuxDistribution,
+}
+
+pub(in crate::vm) struct WorkloadSample {
+    pub(in crate::vm) process: ProcessKey,
+    pub(in crate::vm) policy: Digest,
+    pub(in crate::vm) loaded_closure: Digest,
+    pub(in crate::vm) consumed_bios: Option<ObjectId>,
+    pub(in crate::vm) qualifier_filter: Option<Digest>,
+}
+
+pub(in crate::vm) struct Assets {
+    pinned: PinnedAssets<File>,
+    bootstrap: File,
+    bootstrap_closure: Digest,
+    qemu_closure: Digest,
+    distribution: EnrolledLinuxDistribution,
+    plan: Plan,
+}
+
+struct Stdio {
+    qmp_peer: Option<UnixStream>,
+    qmp: ObjectId,
+    bios: ObjectId,
+    _stderr: OwnedFd,
+}
+
+impl Stdio {
+    fn take_qmp(&mut self) -> Result<UnixStream, Error> {
+        self.qmp_peer.take().ok_or(Error::Stale)
+    }
+}
+
+struct LaunchIo {
+    channel: BootstrapChannel,
+    setup: Session,
+    qmp_actor: UnixStream,
+    qmp_peer: UnixStream,
+    qmp: ObjectId,
+    bios: ObjectId,
+    stderr_read: OwnedFd,
+    stderr_write: OwnedFd,
+}
+
+enum Bootstrap {
+    Fresh(LaunchIo),
+    AwaitReady(AwaitReady<OwnedFd>),
+    Ready(SendGo<OwnedFd>),
+    Closed,
+}
+
+enum Process {
+    Empty,
+    Child(Box<Current>),
+    // The syscall returned an ambiguous outcome. Keep even a possibly
+    // unclassifiable pidfd, with no authority to reopen or reap by number.
+    Unknown(UncertainSpawn),
+}
+
+struct Current {
+    child: Child,
+    birth: Option<Birth>,
+    cutoff: Instant,
+    scope: Scope,
+    leaf: Leaf,
+    binding: WorkerBinding,
+    assets: Assets,
+    bootstrap: Bootstrap,
+    stdio: Option<Stdio>,
+    worker: Option<Observation>,
+    cancel: Shutdown,
+    receipt: Option<Reap>,
+    go_sent: bool,
+}
+
+struct Observation {
+    result: tokio::sync::oneshot::Receiver<WorkerReport>,
+    task: JoinHandle<()>,
+}
+
+pub(in crate::vm) struct NativeQualifierHost<E: InstalledQualifier> {
+    enrolled: E,
+    cgroup: File,
+    procfs: File,
+    journal: File,
+    null: File,
+    runtime: Handle,
+    process: Process,
+    attempt_cancel: Shutdown,
+    never_created: Option<AttemptId>,
+    poisoned: bool,
+}
+
+impl<E: InstalledQualifier> NativeQualifierHost<E> {
+    pub(in crate::vm) fn new(
+        enrolled: E,
+        cgroup: File,
+        procfs: File,
+        journal: File,
+        null: File,
+        runtime: Handle,
+    ) -> Result<Self, Error> {
+        let root_is_proc =
+            fs::fstatfs(&procfs).is_ok_and(|stat| stat.f_type == libc::PROC_SUPER_MAGIC);
+        let null_stat = fs::fstat(&null).map_err(|_| Error::Invalid)?;
+        let flags = fs::fcntl_getfl(&null).map_err(|_| Error::Invalid)?;
+        if !root_is_proc
+            || FileType::from_raw_mode(null_stat.st_mode) != FileType::CharacterDevice
+            || (fs::major(null_stat.st_rdev), fs::minor(null_stat.st_rdev)) != (1, 3)
+            || flags.intersects(OFlags::PATH)
+            || flags & OFlags::ACCMODE != OFlags::WRONLY
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            enrolled,
+            cgroup,
+            procfs,
+            journal,
+            null,
+            runtime,
+            process: Process::Empty,
+            attempt_cancel: Shutdown::default(),
+            never_created: None,
+            poisoned: false,
+        })
+    }
+
+    fn scope(&self) -> Result<(Scope, ScopeIdentity), Error> {
+        if self.poisoned {
+            return Err(Error::Stale);
+        }
+        let owner = InstalledOwnerScope::attest(&self.enrolled)
+            .map_err(|_| Error::Stale)?
+            .identity();
+        let mut scope = self.enrolled.journal_scope()?;
+        let pid = rustix::process::getpid();
+        let actual = pid_directory(&self.procfs, pid).map_err(|_| Error::Stale)?;
+        let stat = read_stat(&actual).map_err(|_| Error::Stale)?;
+        let image = object_id(
+            process::held(&actual, "exe", OFlags::PATH)
+                .map_err(|_| Error::Stale)?
+                .as_fd(),
+        )
+        .map_err(|_| Error::Stale)?;
+        check_namespaces(&actual, &owner).map_err(|_| Error::Stale)?;
+        if scope.invocation != owner.service.id
+            || owner.actor.process != birth_id(pid_u32(pid).map_err(|_| Error::Stale)?, stat.start)
+            || owner.actor.image.volume != image.device
+            || owner.actor.image.file != u128::from(image.inode).to_le_bytes()
+            || scope.boot != owner.boot
+            || scope.pid_namespace == 0
+            || u128::from(scope.pid_namespace).to_le_bytes() != owner.pid_namespace
+            || u128::from(scope.cgroup_namespace).to_le_bytes() != owner.cgroup_namespace
+            || scope.policy_generation != owner.policy_generation
+            || (scope.owner.uid, scope.owner.gid) != (owner.owner.uid, owner.owner.primary_gid)
+        {
+            return Err(Error::Stale);
+        }
+        scope.owner_provenance = Some(scope_digest(&owner));
+        leaf::parent(&self.cgroup, &scope)?;
+        process::credentials(&actual, &owner, false).map_err(|_| Error::Stale)?;
+        let actual_ids = (
+            rustix::process::getuid().as_raw(),
+            rustix::process::getgid().as_raw(),
+        );
+        if actual_ids != (scope.owner.uid, scope.owner.gid) {
+            return Err(Error::Stale);
+        }
+        Ok((scope, owner))
+    }
+
+    fn current(&self, attempt: AttemptId) -> Option<&Current> {
+        match &self.process {
+            Process::Child(current) if current.binding.attempt == attempt => Some(current),
+            _ => None,
+        }
+    }
+
+    fn current_mut(&mut self, attempt: AttemptId) -> Option<&mut Current> {
+        match &mut self.process {
+            Process::Child(current) if current.binding.attempt == attempt => Some(current),
+            _ => None,
+        }
+    }
+
+    fn leaf_key<T>(
+        &self,
+        scope: &Scope,
+        leaf: &File,
+        name: &str,
+        limits: Limits,
+        permit: &T,
+        install: bool,
+    ) -> Result<LeafKey, Error> {
+        leaf::validate(
+            &self.cgroup,
+            scope,
+            (leaf, name, limits),
+            |hierarchy| self.enrolled.resources(name, hierarchy),
+            permit,
+            install,
+        )
+    }
+
+    fn verify_current(&self, current: &Current, owner: &ScopeIdentity) -> Result<(), Error> {
+        let birth = current.birth.as_ref().ok_or(Error::Stale)?;
+        birth
+            .check(&current.child, owner)
+            .map_err(|_| Error::Stale)?;
+        current.leaf.rebind(&self.cgroup, &current.scope)?;
+        if current.leaf.members(Some(birth.key().pid)).ok() != Some(Members::Exact) {
+            return Err(Error::Stale);
+        }
+        birth.check(&current.child, owner).map_err(|_| Error::Stale)
+    }
+
+    fn workload(
+        &self,
+        current: &Current,
+        owner: &ScopeIdentity,
+        stage: ImageStage,
+    ) -> Result<Option<ExecIdentity>, Error> {
+        let birth = current.birth.as_ref().ok_or(Error::Stale)?;
+        let Some(observed) = self.enrolled.observe_workload(birth)? else {
+            return Ok(None);
+        };
+        let (expected, closure) = match stage {
+            ImageStage::Bootstrap => (&current.assets.bootstrap, current.assets.bootstrap_closure),
+            ImageStage::Qemu => (&current.assets.pinned.image, current.assets.qemu_closure),
+        };
+        let image = object_id(expected.as_fd()).map_err(|_| Error::Stale)?;
+        if birth.image().ok() != Some(image)
+            || observed.process != birth.key()
+            || observed.policy != owner.workload_policy
+            || observed.loaded_closure != closure
+        {
+            return Err(Error::Stale);
+        }
+        let creds = process::credentials(birth.directory(), owner, stage == ImageStage::Qemu)
+            .map_err(|_| Error::Stale)?;
+        if stage == ImageStage::Qemu {
+            let stdio = current.stdio.as_ref().ok_or(Error::Stale)?;
+            if birth.object("fd/0").ok() != Some(stdio.qmp)
+                || birth.object("fd/1").ok() != Some(stdio.qmp)
+                || birth.object("fd/3").ok() != Some(stdio.bios)
+                || observed.consumed_bios != Some(stdio.bios)
+                || observed.qualifier_filter != Some(QUALIFIER_POLICY_SHA256)
+            {
+                return Err(Error::Stale);
+            }
+        }
+        self.verify_current(current, owner)?;
+        Ok(Some(ExecIdentity {
+            process: birth.key(),
+            uids: [creds.uids[0]; 3],
+            gids: [creds.gids[0]; 3],
+            image: current.assets.plan.qemu,
+        }))
+    }
+
+    fn prepare_launch(
+        &self,
+        assets: &Assets,
+        scope: &Scope,
+        leaf: &Leaf,
+        worker: WorkerBinding,
+    ) -> Result<(PreparedExec, LaunchIo), Error> {
+        let (channel, child, cookie) = BootstrapChannel::pair().map_err(|_| Error::Stale)?;
+        let (qmp_actor, qmp_peer) = UnixStream::pair().map_err(|_| Error::Stale)?;
+        let (stderr_read, stderr_write) = io::pipe().map_err(|_| Error::Stale)?;
+        fs::fcntl_setfl(&stderr_write, OFlags::NONBLOCK).map_err(|_| Error::Stale)?;
+        let (stderr_read, stderr_write) = (stderr_read.into(), OwnedFd::from(stderr_write));
+        let identify = |fd| object_id(fd).map_err(|_| Error::Stale);
+        let qmp = identify(qmp_peer.as_fd())?;
+        let bios = identify(assets.pinned.firmware.as_fd())?;
+        let manifest = Manifest::qualifier(&QualifierPins {
+            qemu: identify(assets.pinned.image.as_fd())?,
+            qmp,
+            stderr: identify(stderr_write.as_fd())?,
+            bios,
+        })
+        .map_err(|_| Error::Stale)?;
+        let plan =
+            serde_json::to_vec(&(&assets.plan, scope, leaf.key, cookie, qmp.inode, qmp.mount))
+                .map_err(|_| Error::Invalid)?;
+        let binding = WireBinding {
+            role: Role::Qualifier,
+            attempt: worker.attempt.0,
+            challenge: worker.challenge,
+            generation: worker.generation,
+            plan_digest: Sha256::digest(plan).into(),
+        };
+        let setup = Session::new(Layout::Qualifier, binding).map_err(|_| Error::Stale)?;
+        let remap = RemapPlan::new(&[
+            RemapEntry {
+                destination: 0,
+                access: Access::ReadWrite,
+            },
+            RemapEntry {
+                destination: 1,
+                access: Access::Write,
+            },
+            RemapEntry {
+                destination: 2,
+                access: Access::Write,
+            },
+        ])
+        .map_err(|_| Error::Invalid)?;
+        let exec = PreparedExec::new(
+            assets.bootstrap.as_fd(),
+            vec![c"arxd".to_owned(), c"--linux-test-bootstrap".to_owned()],
+            Vec::new(),
+            &remap,
+            &[child.as_fd(), self.null.as_fd(), self.null.as_fd()],
+        )
+        .map_err(|_| Error::Stale)?;
+        let argv = std::iter::once("qemu-system-x86_64")
+            .chain(super::Launch::<File>::ARGS.iter().copied())
+            .map(CString::new)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Error::Invalid)?;
+        self.enrolled.stage_bootstrap(Enrollment {
+            binding,
+            manifest,
+            actor: rustix::process::getpid(),
+            child_cookie: cookie,
+            owner: ids(scope),
+            argv,
+            envp: Vec::new(),
+        })?;
+        Ok((
+            exec,
+            LaunchIo {
+                channel,
+                setup,
+                qmp_actor,
+                qmp_peer,
+                qmp,
+                bios,
+                stderr_read,
+                stderr_write,
+            },
+        ))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageStage {
+    Bootstrap,
+    Qemu,
+}
+
+fn scope_digest(scope: &ScopeIdentity) -> Digest {
+    let mut digest = Sha256::new();
+    for id in [
+        scope.enrollment,
+        scope.issuer_epoch,
+        scope.service.id,
+        scope.service.process,
+        scope.actor.id,
+        scope.actor.process,
+        scope.boot,
+        scope.pid_namespace,
+        scope.user_namespace,
+        scope.cgroup_namespace,
+        scope.mount_namespace,
+        scope.writer_epoch,
+        scope.owner.peer,
+        scope.owner.session,
+    ] {
+        digest.update(id);
+    }
+    for image in [scope.service.image, scope.actor.image] {
+        digest.update(image.volume.to_le_bytes());
+        digest.update(image.file);
+    }
+    digest.update(scope.owner.uid.to_le_bytes());
+    digest.update(scope.owner.primary_gid.to_le_bytes());
+    digest.update(scope.policy_generation.to_le_bytes());
+    digest.update(scope.workload_policy);
+    digest.finalize().into()
+}
+
+fn ids(scope: &Scope) -> OwnerIds {
+    OwnerIds {
+        uid: rustix::process::Uid::from_raw(scope.owner.uid),
+        gid: rustix::process::Gid::from_raw(scope.owner.gid),
+    }
+}
+
+fn matches_asset(enrolled: &EnrolledAsset<'_>, asset: Asset) -> bool {
+    let Ok(actual) = object_id(enrolled.anchor.as_fd()) else {
+        return false;
+    };
+    (actual.device, actual.inode) == (asset.file.device, asset.file.inode)
+        && enrolled.pin
+            == (ArtifactPin {
+                size: asset.size,
+                sha256: asset.sha256,
+            })
+        && enrolled.verity_sha256 == asset.verity_sha256
+}
+
+impl Assets {
+    fn duplicate(&self) -> io::Result<Self> {
+        Ok(Self {
+            pinned: PinnedAssets {
+                image: self.pinned.image.try_clone()?,
+                firmware: self.pinned.firmware.try_clone()?,
+                image_identity: self.pinned.image_identity,
+            },
+            bootstrap: self.bootstrap.try_clone()?,
+            bootstrap_closure: self.bootstrap_closure,
+            qemu_closure: self.qemu_closure,
+            distribution: self.distribution,
+            plan: self.plan.clone(),
+        })
+    }
+}
+
+impl Leaf {
+    fn duplicate(&self) -> io::Result<Self> {
+        Ok(Self {
+            fd: self.fd.try_clone()?,
+            name: self.name.clone(),
+            key: self.key,
+        })
+    }
+}
+
+impl Current {
+    fn transports_closed(&self) -> bool {
+        self.stdio.is_none()
+            && matches!(self.bootstrap, Bootstrap::Closed)
+            && self
+                .worker
+                .as_ref()
+                .is_none_or(|worker| worker.task.is_finished())
+    }
+
+    fn close(&mut self) {
+        self.bootstrap = Bootstrap::Closed;
+        self.stdio = None;
+        self.cancel.cancel();
+        if let Some(worker) = &self.worker {
+            worker.task.abort();
+        }
+    }
+}
+impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
+    type Assets = Assets;
+    type Leaf = Leaf;
+    type Child = AttemptId;
+
+    fn verify_storage(&mut self, directory: &Path) -> Result<(), Error> {
+        if !directory.is_absolute() {
+            return Err(Error::Storage);
+        }
+        let _permit = self.enrolled.permit().map_err(|_| Error::Storage)?;
+        let observed = fs::openat2(
+            fs::CWD,
+            directory,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )
+        .map_err(|_| Error::Storage)?;
+        if object_id(observed.as_fd()).ok()
+            != Some(object_id(self.journal.as_fd()).map_err(|_| Error::Storage)?)
+        {
+            return Err(Error::Storage);
+        }
+        self.enrolled.journal_directory(&self.journal)
+    }
+
+    fn attest_scope(&mut self) -> Result<Scope, Error> {
+        self.scope().map(|(scope, _)| scope)
+    }
+
+    fn bind_cancel(&mut self, cancel: Shutdown) {
+        self.attempt_cancel = cancel;
+    }
+
+    fn pin_assets(&mut self, plan: &Plan) -> Result<Assets, Error> {
+        let _permit = self.enrolled.permit().map_err(|_| Error::Stale)?;
+        let enrolled = self.enrolled.assets(plan)?;
+        if !matches_asset(&enrolled.qemu, plan.qemu)
+            || !matches_asset(&enrolled.bios, plan.bios)
+            || enrolled.bootstrap_closure == [0; 32]
+            || enrolled.qemu_closure == [0; 32]
+            || enrolled.runtime_generation != plan.runtime_generation
+            || enrolled.firmware_generation != plan.firmware_generation
+        {
+            return Err(Error::Stale);
+        }
+        let pinned = PinnedAssets::verify_held(
+            (
+                enrolled.qemu.anchor.try_clone().map_err(|_| Error::Stale)?,
+                enrolled.qemu,
+            ),
+            (
+                enrolled.bios.anchor.try_clone().map_err(|_| Error::Stale)?,
+                enrolled.bios,
+            ),
+        )
+        .map_err(|_| Error::Stale)?;
+        let bootstrap = enrolled
+            .bootstrap
+            .anchor
+            .try_clone()
+            .map_err(|_| Error::Stale)?;
+        if object_id(bootstrap.as_fd()).ok() == object_id(pinned.image.as_fd()).ok()
+            || check_held(&bootstrap, &enrolled.bootstrap).is_none()
+            || !enrolled
+                .bootstrap
+                .pin
+                .verify(from_start(&bootstrap), super::MAX_IMAGE)
+                .unwrap_or(false)
+        {
+            return Err(Error::Stale);
+        }
+        Ok(Assets {
+            pinned,
+            bootstrap,
+            bootstrap_closure: enrolled.bootstrap_closure,
+            qemu_closure: enrolled.qemu_closure,
+            plan: plan.clone(),
+            distribution: enrolled.distribution,
+        })
+    }
+
+    fn create_leaf(&mut self, scope: &Scope, name: &str, limits: Limits) -> LeafCreation<Leaf> {
+        let prepared = (|| {
+            let permit = self.enrolled.permit().ok()?;
+            let (actual, _) = self.scope().ok()?;
+            if actual != *scope || !leaf::attempt_name(name) {
+                return None;
+            }
+            Some((permit, leaf::parent(&self.cgroup, scope).ok()?))
+        })();
+        let Some((permit, parent)) = prepared else {
+            return LeafCreation::NeverCreated;
+        };
+        match leaf::create(&parent, name) {
+            Ok(()) => {}
+            Err(Errno::EXIST) => return LeafCreation::Collision,
+            Err(Errno::INTR | Errno::IO) => return LeafCreation::Unknown,
+            Err(_) => return LeafCreation::NeverCreated,
+        }
+        let Ok(fd) = leaf::open_dir(&parent, name) else {
+            return LeafCreation::Unknown;
+        };
+        let Ok(key) = self.leaf_key(scope, &fd, name, limits, &permit, true) else {
+            return LeafCreation::Unknown;
+        };
+        let leaf = Leaf {
+            name: name.to_owned(),
+            fd,
+            key,
+        };
+        if leaf.populated().ok() != Some(false) || leaf.members(None).ok() != Some(Members::Empty) {
+            return LeafCreation::Unknown;
+        }
+        LeafCreation::Bound(leaf, key)
+    }
+
+    fn bind_leaf(
+        &mut self,
+        scope: &Scope,
+        name: &str,
+        expected: Option<LeafKey>,
+    ) -> LeafBinding<Leaf> {
+        let rebind = (|| {
+            let permit = self.enrolled.permit().map_err(|_| Error::Stale)?;
+            if self.attested_parent(scope).is_err() || !leaf::attempt_name(name) {
+                return Err(Error::Stale);
+            }
+            let parent = leaf::parent(&self.cgroup, scope)?;
+            let fd = match leaf::open_dir(&parent, name) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) => return Ok(LeafBinding::Missing),
+                Err(_) => return Err(Error::Stale),
+            };
+            let Some(key) = expected else {
+                return Ok(LeafBinding::Collision);
+            };
+            if leaf::key(&fd)? != key.directory {
+                return Ok(LeafBinding::Collision);
+            }
+            let observed = self.leaf_key(scope, &fd, name, key.limits, &permit, false)?;
+            if observed != key {
+                return Err(Error::Stale);
+            }
+            let leaf = Leaf {
+                name: name.into(),
+                fd,
+                key,
+            };
+            // Restart cannot invent parentage for a surviving numeric PID.
+            match (leaf.members(None), leaf.populated()) {
+                (Ok(Members::Empty), Ok(false)) => Ok(LeafBinding::Exact(leaf)),
+                _ => Err(Error::Stale),
+            }
+        })();
+        rebind.unwrap_or(LeafBinding::Unknown)
+    }
+
+    fn clone_gated(
+        &mut self,
+        leaf: &Leaf,
+        assets: &Assets,
+        binding: WorkerBinding,
+        deadline: Instant,
+    ) -> Spawn<AttemptId> {
+        if !matches!(self.process, Process::Empty) {
+            return Spawn::Unknown;
+        }
+        let prepared = (|| {
+            let permit = self.enrolled.permit().ok()?;
+            let (scope, _) = self.scope().ok()?;
+            if assets.plan.binding() != binding
+                || binding.attempt.leaf() != leaf.name
+                || !scope.binds(leaf.key, assets.plan.limits)
+                || self
+                    .leaf_key(
+                        &scope,
+                        &leaf.fd,
+                        &leaf.name,
+                        leaf.key.limits,
+                        &permit,
+                        false,
+                    )
+                    .ok()
+                    != Some(leaf.key)
+                || leaf.members(None).ok() != Some(Members::Empty)
+                || leaf.populated().ok() != Some(false)
+            {
+                return None;
+            }
+            let target = leaf.target().ok()?;
+            let held_leaf = leaf.duplicate().ok()?;
+            let assets = assets.duplicate().ok()?;
+            let (exec, io) = self.prepare_launch(&assets, &scope, leaf, binding).ok()?;
+            self.enrolled
+                .arm_watchdog(binding, &leaf.fd, deadline)
+                .ok()?;
+            let cancelled = self.attempt_cancel.cancel_state();
+            if *cancelled || Instant::now() >= deadline {
+                return None;
+            }
+            let outcome = spawn(&target, &exec, binding.attempt.0);
+            // PreparedExec owns a child socket duplicate. It must disappear
+            // before the actor waits for Ready or expects EOF on cancellation.
+            drop(exec);
+            Some((outcome, scope, held_leaf, assets, io))
+        })();
+        let Some((outcome, scope, leaf, assets, io)) = prepared else {
+            self.never_created = Some(binding.attempt);
+            return Spawn::NeverCreated;
+        };
+        self.record_spawn(outcome, binding.attempt, |child, cancel| Current {
+            child,
+            birth: None,
+            cutoff: deadline,
+            scope,
+            leaf,
+            binding,
+            assets,
+            bootstrap: Bootstrap::Fresh(io),
+            stdio: None,
+            worker: None,
+            cancel,
+            receipt: None,
+            go_sent: false,
+        })
+    }
+
+    fn identify(&mut self, attempt: &AttemptId) -> Option<ProcessKey> {
+        let _permit = self.enrolled.permit().ok()?;
+        let (scope, owner) = self.scope().ok()?;
+        let Process::Child(current) = &mut self.process else {
+            return None;
+        };
+        if current.binding.attempt != *attempt || scope != current.scope {
+            return None;
+        }
+        current.leaf.rebind(&self.cgroup, &scope).ok()?;
+        let birth = Birth::observe(
+            &current.child,
+            &self.procfs,
+            &scope,
+            &owner,
+            current.leaf.key.directory,
+        )
+        .ok()?;
+        let key = birth.key();
+        let members = current.leaf.members(Some(key.pid)).ok()?;
+        birth.check(&current.child, &owner).ok()?;
+        if members != Members::Exact {
+            let _ = pidfd_send_signal(current.child.pidfd(), Signal::KILL);
+            return None;
+        }
+        if current
+            .birth
+            .as_ref()
+            .is_some_and(|previous| previous.key() != key)
+        {
+            return None;
+        }
+        current.birth = Some(birth);
+        Some(key)
+    }
+
+    fn read_ready(&mut self, attempt: &AttemptId) -> Poll<Option<Ready>> {
+        let result = (|| {
+            let _permit = self.enrolled.permit().ok()?;
+            let (scope, owner) = self.scope().ok()?;
+            let current = self.current(*attempt)?;
+            if scope != current.scope || self.attempt_cancel.is_cancelled() {
+                return None;
+            }
+            self.verify_current(current, &owner).ok()?;
+            let birth = current.birth.as_ref()?;
+            let image = birth.image().ok()?;
+            let actor_image = owner.actor.image;
+            if matches!(current.bootstrap, Bootstrap::Fresh(_))
+                && (image.device, u128::from(image.inode).to_le_bytes())
+                    == (actor_image.volume, actor_image.file)
+                && image != object_id(current.assets.bootstrap.as_fd()).ok()?
+            {
+                return Some(Poll::Pending);
+            }
+            if self
+                .workload(current, &owner, ImageStage::Bootstrap)
+                .ok()?
+                .is_none()
+            {
+                return Some(Poll::Pending);
+            }
+            let Process::Child(current) = &mut self.process else {
+                return None;
+            };
+            let cancelled = || self.attempt_cancel.is_cancelled();
+            let result = current.poll_bootstrap(&cancelled)?;
+            if matches!(result, Poll::Ready(Some(_))) {
+                let confirmed = self.current(*attempt)?;
+                self.workload(confirmed, &owner, ImageStage::Bootstrap)
+                    .ok()??;
+            }
+            Some(result)
+        })();
+        result.unwrap_or(Poll::Ready(None))
+    }
+
+    fn worker_alive(&mut self, binding: WorkerBinding) -> bool {
+        match &self.process {
+            Process::Empty => self.scope().is_ok(),
+            Process::Unknown(_) => false,
+            Process::Child(current) => {
+                current.binding == binding
+                    && !self.attempt_cancel.is_cancelled()
+                    && self.scope().is_ok_and(|(scope, _)| scope == current.scope)
+            }
+        }
+    }
+
+    fn issue_go(
+        &mut self,
+        attempt: &AttemptId,
+        binding: WorkerBinding,
+        deadline: Instant,
+    ) -> GoDelivery {
+        // Supervisor holds the cancellation read lock across this one send.
+        let Ok(permit) = self.enrolled.permit() else {
+            return GoDelivery::NeverSent;
+        };
+        let Ok((scope, owner)) = self.scope() else {
+            return GoDelivery::NeverSent;
+        };
+        let Some(current) = self.current(*attempt) else {
+            return GoDelivery::NeverSent;
+        };
+        if binding != current.binding
+            || scope != current.scope
+            || deadline != current.cutoff
+            || self
+                .leaf_key(
+                    &scope,
+                    &current.leaf.fd,
+                    &current.leaf.name,
+                    current.leaf.key.limits,
+                    &permit,
+                    false,
+                )
+                .ok()
+                != Some(current.leaf.key)
+            || self.verify_current(current, &owner).is_err()
+            || !self
+                .workload(current, &owner, ImageStage::Bootstrap)
+                .is_ok_and(|evidence| evidence.is_some())
+        {
+            return GoDelivery::NeverSent;
+        }
+        let Process::Child(current) = &mut self.process else {
+            return GoDelivery::NeverSent;
+        };
+        let Bootstrap::Ready(go) = std::mem::replace(&mut current.bootstrap, Bootstrap::Closed)
+        else {
+            return GoDelivery::NeverSent;
+        };
+        if Instant::now() >= deadline {
+            return GoDelivery::NeverSent;
+        }
+        let wait = ChannelWait::new(deadline.into_std(), &|| false).immediate();
+        let result = go.send_go(&wait, || {
+            let _held = &permit;
+            current
+                .leaf
+                .rebind(&self.cgroup, &scope)
+                .map_err(|_| invalid())?;
+            current
+                .birth
+                .as_ref()
+                .ok_or_else(invalid)?
+                .check(&current.child, &owner)
+        });
+        current.go_sent = result.is_ok();
+        if result.is_ok() {
+            GoDelivery::Sent
+        } else {
+            GoDelivery::Unknown
+        }
+    }
+
+    fn observe_exec(&mut self, attempt: &AttemptId) -> Poll<Option<ExecIdentity>> {
+        let observed = (|| {
+            let permit = self.enrolled.permit().ok()?;
+            let (scope, owner) = self.scope().ok()?;
+            let current = self.current(*attempt)?;
+            if !current.go_sent
+                || scope != current.scope
+                || self.attempt_cancel.is_cancelled()
+                || Instant::now() >= current.cutoff
+            {
+                return None;
+            }
+            self.verify_current(current, &owner).ok()?;
+            let birth = current.birth.as_ref()?;
+            if birth.image().ok()? == object_id(current.assets.bootstrap.as_fd()).ok()? {
+                return Some(Poll::Pending);
+            }
+            if self
+                .leaf_key(
+                    &scope,
+                    &current.leaf.fd,
+                    &current.leaf.name,
+                    current.leaf.key.limits,
+                    &permit,
+                    false,
+                )
+                .ok()?
+                != current.leaf.key
+            {
+                return None;
+            }
+            Some(match self.workload(current, &owner, ImageStage::Qemu) {
+                Ok(None) => Poll::Pending,
+                Ok(Some(exec)) => Poll::Ready(Some(exec)),
+                Err(_) => Poll::Ready(None),
+            })
+        })();
+        observed.unwrap_or(Poll::Ready(None))
+    }
+
+    fn handoff_qmp(
+        &mut self,
+        attempt: &AttemptId,
+        binding: WorkerBinding,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        if !matches!(self.observe_exec(attempt), Poll::Ready(Some(_))) {
+            return Err(Error::Stale);
+        }
+        let runtime = self.runtime.clone();
+        let current = self.current_mut(*attempt).ok_or(Error::Stale)?;
+        if current.binding != binding || current.cutoff != deadline || current.worker.is_some() {
+            return Err(Error::Stale);
+        }
+        let peer = current.stdio.as_mut().ok_or(Error::Stale)?.take_qmp()?;
+        peer.set_nonblocking(true).map_err(|_| Error::Stale)?;
+        let distribution = current.assets.distribution;
+        let cancel = current.cancel.clone();
+        let (sender, result) = tokio::sync::oneshot::channel();
+        let task = runtime.spawn(async move {
+            let report = match tokio::net::UnixStream::from_std(peer) {
+                Ok(peer) => observe_prelaunch(binding, peer, distribution, &cancel, deadline).await,
+                Err(_) => WorkerReport {
+                    binding,
+                    completed: Instant::now(),
+                    result: Err(ChannelError::Closed),
+                },
+            };
+            let _ = sender.send(report);
+        });
+        current.worker = Some(Observation { result, task });
+        Ok(())
+    }
+
+    fn worker_report(&mut self, binding: WorkerBinding) -> WorkerPoll {
+        let Some(worker) = self
+            .current_mut(binding.attempt)
+            .filter(|current| current.binding == binding)
+            .and_then(|current| current.worker.as_mut())
+        else {
+            return WorkerPoll::Lost;
+        };
+        match worker.result.try_recv() {
+            Ok(report) => WorkerPoll::Report(report),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => WorkerPoll::Pending,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => WorkerPoll::Lost,
+        }
+    }
+
+    fn close_channels(&mut self, binding: WorkerBinding, _: Option<&AttemptId>) {
+        if let Some(current) = self
+            .current_mut(binding.attempt)
+            .filter(|current| current.binding == binding)
+        {
+            current.close();
+        }
+    }
+
+    fn kill_leaf(&mut self, leaf: &Leaf, exact: ProcessKey) -> Result<Kill, Error> {
+        let _permit = self.enrolled.permit().map_err(|_| Error::Stale)?;
+        let (scope, owner) = self.scope()?;
+        let current = self.current(exact.attempt).ok_or(Error::Stale)?;
+        let birth = current
+            .birth
+            .as_ref()
+            .filter(|birth| birth.key() == exact)
+            .ok_or(Error::Stale)?;
+        if scope != current.scope
+            || leaf.key.directory != exact.leaf
+            || leaf.key != current.leaf.key
+        {
+            return Err(Error::Stale);
+        }
+        leaf.rebind(&self.cgroup, &scope)?;
+        match leaf.members(Some(exact.pid)).map_err(|_| Error::Stale)? {
+            Members::Empty if !live(&current.child).map_err(|_| Error::Stale)? => {
+                Ok(Kill::UncertainCause)
+            }
+            Members::Foreign | Members::Empty => {
+                if birth.check(&current.child, &owner).is_ok() {
+                    let _ = pidfd_send_signal(current.child.pidfd(), Signal::KILL);
+                }
+                Ok(Kill::ForeignMembership)
+            }
+            Members::Exact => {
+                let exclusive = birth.check(&current.child, &owner).is_ok()
+                    && self.enrolled.termination_isolated(birth);
+                // Recheck original PID object and membership just before the
+                // fenced group write. Death in this window loses kill credit.
+                if leaf.members(Some(exact.pid)).ok() != Some(Members::Exact) {
+                    return Err(Error::Stale);
+                }
+                if birth.check(&current.child, &owner).is_err() {
+                    return Ok(Kill::UncertainCause);
+                }
+                leaf.kill().map_err(|_| Error::Stale)?;
+                Ok(if exclusive {
+                    Kill::Expected
+                } else {
+                    Kill::UncertainCause
+                })
+            }
+        }
+    }
+
+    fn try_reap(&mut self, attempt: &AttemptId) -> Wait {
+        self.current_mut(*attempt)
+            .map_or(Wait::Unavailable, |current| {
+                let Some(birth) = &current.birth else {
+                    return Wait::Unavailable;
+                };
+                reap_child(&mut current.child, birth.key(), &mut current.receipt)
+            })
+    }
+
+    fn populated(&mut self, leaf: &Leaf) -> Option<bool> {
+        let _permit = self.enrolled.permit().ok()?;
+        let (scope, _) = self.scope().ok()?;
+        leaf.rebind(&self.cgroup, &scope).ok()?;
+        if let Process::Child(current) = &self.process
+            && current.leaf.key == leaf.key
+            && !current.transports_closed()
+        {
+            return None;
+        }
+        match (leaf.populated().ok()?, leaf.members(None).ok()?) {
+            (false, Members::Empty) => Some(false),
+            (true, _) => Some(true),
+            _ => None,
+        }
+    }
+
+    fn classify_process(&mut self, scope: &Scope, key: ProcessKey) -> ProcessState {
+        let Some(current) = self
+            .current(key.attempt)
+            .filter(|child| child.scope == *scope)
+        else {
+            return ProcessState::Unknown;
+        };
+        if current.birth.as_ref().map(Birth::key) != Some(key) {
+            return ProcessState::Collision;
+        }
+        match live(&current.child) {
+            Ok(true) => ProcessState::Live,
+            Ok(false) if current.receipt.is_some() => ProcessState::Absent,
+            Ok(false) | Err(_) => ProcessState::Unknown,
+        }
+    }
+
+    fn prove_no_spawn(&mut self, attempt: AttemptId) -> bool {
+        self.never_created == Some(attempt) && matches!(self.process, Process::Empty)
+    }
+
+    fn reconcile_holds(&mut self, scope: &Scope, plan: &Plan) -> bool {
+        if scope.owner_provenance.is_none()
+            || self.attested_parent(scope).is_err()
+            || matches!(self.process, Process::Unknown(_))
+        {
+            return false;
+        }
+        let Ok(_permit) = self.enrolled.permit() else {
+            return false;
+        };
+        self.enrolled.reconcile_anchors(scope, plan).is_ok()
+    }
+
+    fn release_holds(&mut self, scope: &Scope, plan: &Plan, assets: &mut Option<Assets>) -> bool {
+        if scope.owner_provenance.is_none() || self.attested_parent(scope).is_err() {
+            return false;
+        }
+        match &self.process {
+            Process::Unknown(_) => return false,
+            Process::Child(current)
+                if current.binding.attempt != plan.attempt
+                    || current.receipt.is_none()
+                    || !current.transports_closed() =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        let Ok(_permit) = self.enrolled.permit() else {
+            return false;
+        };
+        if self.enrolled.release_anchors(scope, plan).is_err() {
+            return false;
+        }
+        *assets = None;
+        self.process = Process::Empty;
+        self.never_created = None;
+        true
+    }
+
+    fn remove_if_same_empty(&mut self, scope: &Scope, name: &str, key: LeafKey) -> bool {
+        let result = (|| {
+            let _permit = self.enrolled.permit().ok()?;
+            let parent = self.attested_parent(scope).ok()?;
+            if !leaf::attempt_name(name) || key.cpu_policy.is_none() {
+                return None;
+            }
+            let fd = match leaf::open_dir(&parent, name) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) => return Some(true),
+                Err(_) => return None,
+            };
+            let leaf = Leaf {
+                name: name.into(),
+                fd,
+                key,
+            };
+            leaf.rebind(&self.cgroup, scope).ok()?;
+            if leaf.populated().ok()? || leaf.members(None).ok()? != Members::Empty {
+                return None;
+            }
+            leaf::remove(&parent, name).ok()?;
+            Some(matches!(leaf::open_dir(&parent, name), Err(Errno::NOENT)))
+        })();
+        result == Some(true)
+    }
+}
+
+impl<E: InstalledQualifier> NativeQualifierHost<E> {
+    fn record_spawn(
+        &mut self,
+        outcome: SpawnOutcome<Child, UncertainSpawn>,
+        attempt: AttemptId,
+        ready: impl FnOnce(Child, Shutdown) -> Current,
+    ) -> Spawn<AttemptId> {
+        match outcome {
+            SpawnOutcome::Created(child) => {
+                self.process = Process::Child(Box::new(ready(child, Shutdown::default())));
+                Spawn::Child(attempt)
+            }
+            SpawnOutcome::NeverCreated {
+                mask_restore_error, ..
+            } => {
+                self.never_created = Some(attempt);
+                self.poisoned = mask_restore_error.is_some();
+                Spawn::NeverCreated
+            }
+            SpawnOutcome::Unknown(unknown) => {
+                self.process = Process::Unknown(unknown);
+                Spawn::Unknown
+            }
+        }
+    }
+
+    fn attested_parent(&self, expected: &Scope) -> Result<File, Error> {
+        let (actual, _) = self.scope()?;
+        if actual != *expected {
+            return Err(Error::Stale);
+        }
+        leaf::parent(&self.cgroup, expected)
+    }
+}
+
+impl Current {
+    fn poll_bootstrap(&mut self, cancelled: &dyn Fn() -> bool) -> Option<Poll<Option<Ready>>> {
+        let wait = ChannelWait::new(self.cutoff.into_std(), cancelled).immediate();
+        let stage = std::mem::replace(&mut self.bootstrap, Bootstrap::Closed);
+        let ready = match stage {
+            Bootstrap::Fresh(io) => {
+                let ready = io
+                    .channel
+                    .send_setup_owned(
+                        io.setup,
+                        &self.child,
+                        ids(&self.scope),
+                        &[
+                            self.assets.pinned.image.as_fd(),
+                            io.qmp_peer.as_fd(),
+                            io.stderr_write.as_fd(),
+                            self.assets.pinned.firmware.as_fd(),
+                        ],
+                        &wait,
+                    )
+                    .ok()?;
+                self.stdio = Some(Stdio {
+                    qmp_peer: Some(io.qmp_actor),
+                    qmp: io.qmp,
+                    bios: io.bios,
+                    _stderr: io.stderr_read,
+                });
+                ready
+            }
+            Bootstrap::AwaitReady(ready) => ready,
+            Bootstrap::Ready(_) | Bootstrap::Closed => return None,
+        };
+        match ready.poll_ready(&wait).ok()? {
+            ReadyPoll::Pending(ready) => {
+                self.bootstrap = Bootstrap::AwaitReady(ready);
+                Some(Poll::Pending)
+            }
+            ReadyPoll::Ready(go) => {
+                self.bootstrap = Bootstrap::Ready(go);
+                Some(Poll::Ready(Some(Ready {
+                    binding: self.binding,
+                    process: self.birth.as_ref()?.key(),
+                    owner: self.scope.owner,
+                    api_version: 12,
+                    policy_sha256: QUALIFIER_POLICY_SHA256,
+                })))
+            }
+        }
+    }
+}
+
+fn reap_child(child: &mut Child, process: ProcessKey, cached: &mut Option<Reap>) -> Wait {
+    if let Some(reap) = *cached {
+        return Wait::Consumed(reap);
+    }
+    let (code, status) = match child.wait(HostInstant::now() + Duration::from_millis(1)) {
+        Ok(WaitOutcome::Pending) => return Wait::Pending,
+        Ok(WaitOutcome::Exited(code)) => (WaitCode::Exited, code),
+        Ok(WaitOutcome::Killed(signal)) => (WaitCode::Killed, signal),
+        Ok(WaitOutcome::Dumped(signal)) => (WaitCode::Dumped, signal),
+        _ => return Wait::Unavailable,
+    };
+    let Ok(status) = u8::try_from(status) else {
+        return Wait::Unavailable;
+    };
+    let reap = Reap {
+        process,
+        code,
+        status,
+    };
+    *cached = Some(reap);
+    Wait::Consumed(reap)
+}

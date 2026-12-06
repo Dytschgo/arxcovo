@@ -11,9 +11,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavio
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AttemptId, Cause, ChannelError, Disposition, Error, ExecIdentity, LeafBinding, LeafKey, Plan,
-    ProcessKey, ProcessState, Ready, Reap, Receipt, Scope, Supervisor, SupervisorQualifierHost,
-    Token, WaitCode,
+    AttemptId, Cause, ChannelError, Disposition, Error, ExecIdentity, Kill, LeafBinding, LeafKey,
+    Plan, ProcessKey, ProcessState, Ready, Reap, Receipt, Scope, Supervisor,
+    SupervisorQualifierHost, Token, WaitCode,
 };
 
 const SCHEMA_VERSION: i64 = 1;
@@ -770,9 +770,16 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
                 ProcessState::Absent if record.reap.is_some() => Proof::PriorReap,
                 ProcessState::Absent => Proof::SameBootDisappearance,
                 ProcessState::Live if record.reap.is_none() => {
-                    if self.recovery_killed != Some(id) && self.host.kill_leaf(leaf, child).is_ok()
-                    {
-                        self.recovery_killed = Some(id);
+                    if self.recovery_killed != Some(id) {
+                        match self.host.kill_leaf(leaf, child) {
+                            Ok(Kill::ForeignMembership) => {
+                                return quarantine(Cause::RecoveryIdentity);
+                            }
+                            Ok(Kill::Expected | Kill::UncertainCause) => {
+                                self.recovery_killed = Some(id);
+                            }
+                            Err(_) => {}
+                        }
                     }
                     return None;
                 }

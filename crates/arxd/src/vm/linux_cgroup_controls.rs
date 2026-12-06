@@ -103,7 +103,7 @@ impl<F: ControlFence> HeldCgroup<F> {
         &self.hierarchy
     }
 
-    fn verify_path(&self) -> Result<()> {
+    pub(super) fn verify_path(&self) -> Result<()> {
         let [root, rest @ ..] = self.ancestors.as_slice() else {
             return Err(Refusal::Hierarchy);
         };
@@ -157,7 +157,7 @@ impl<F: ControlFence> HeldControls for HeldCgroup<F> {
     }
 }
 
-fn open_component(at: &File, name: &str, flags: OFlags) -> rustix::io::Result<File> {
+pub(super) fn open_component(at: &File, name: &str, flags: OFlags) -> rustix::io::Result<File> {
     if name.is_empty() || matches!(name, "." | "..") || name.contains('/') {
         return Err(Errno::INVAL);
     }
@@ -171,7 +171,7 @@ fn open_component(at: &File, name: &str, flags: OFlags) -> rustix::io::Result<Fi
     .map(File::from)
 }
 
-fn directory_key(file: &File) -> rustix::io::Result<(FileIdentity, u64)> {
+pub(super) fn directory_key(file: &File) -> rustix::io::Result<(FileIdentity, u64)> {
     let mask = StatxFlags::TYPE | StatxFlags::INO | StatxFlags::MNT_ID;
     let stat = fs::statx(file, c"", AtFlags::EMPTY_PATH, mask)?;
     if stat.stx_mask & mask.bits() != mask.bits()
