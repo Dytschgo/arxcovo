@@ -1,9 +1,20 @@
 //! Local console maintenance. Only this module can construct a completion proof.
-use super::*;
+#[cfg(unix)]
+use super::leaf_name;
+#[cfg(windows)]
+use super::open_readonly_no_reparse;
+use super::{
+    BackupRecordState, HostFileWitness, ManagedBackupDir, file_identity, is_reparse,
+    remove_attributed_file, remove_verified,
+};
 use crate::store::vm::VmStore;
-use anyhow::{Context, bail};
+use crate::store::vm::compose as store;
+use crate::vm::model::Id;
+use anyhow::{Context, Result, bail, ensure};
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{BufRead, IsTerminal};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) struct OwnerBackup {
@@ -57,6 +68,7 @@ fn parse(args: &[OsString]) -> Option<(PathBuf, Action)> {
 }
 
 /// Entry point for the standalone owner CLI.
+#[must_use]
 pub fn backup_retire_cli(args: &[OsString]) -> i32 {
     let Some((state, action)) = parse(args) else {
         eprintln!("usage: arxd backup-retire --state-dir DIR --list");
@@ -241,15 +253,15 @@ fn retire(
 
 #[cfg(windows)]
 fn pinned_leaf(dir: &File, path: &Path) -> Result<PathBuf> {
-    use std::ffi::OsString;
     use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_GUID};
-    let mut buffer = vec![0; 32768];
+    const PATH_CAPACITY: u16 = 32_768;
+    let mut buffer = vec![0; usize::from(PATH_CAPACITY)];
     let n = unsafe {
         GetFinalPathNameByHandleW(
             dir.as_raw_handle(),
             buffer.as_mut_ptr(),
-            buffer.len() as u32,
+            u32::from(PATH_CAPACITY),
             VOLUME_NAME_GUID,
         )
     } as usize;
@@ -298,7 +310,7 @@ fn open_at(dir: &File, name: &std::ffi::CStr, flags: i32) -> std::io::Result<Fil
 
 #[cfg(windows)]
 fn absent(_dir: &File, path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
+    match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
         Err(_) => bail!("cannot verify backup leaf absence"),
@@ -343,12 +355,16 @@ fn absent(dir: &File, path: &Path) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{BackupCustody, BackupFault, BackupIntent};
     use super::*;
+    use crate::vm::compose::Target;
     use crate::{
         mcp::vm::tests::backup_fixture_root,
         store::vm::{backup_owner_fixture, disk_bytes},
     };
     use rusqlite::params;
+    use sha2::{Digest, Sha256};
+    use std::fs;
 
     const NOW: i64 = 1_800_000_000_000;
 
