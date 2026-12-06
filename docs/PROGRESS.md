@@ -1,3 +1,31 @@
+# Arxcovo progress
+
+## Ratchet batch 31 — exact main `ce729db4` (2026-12-06)
+
+This docs-only update records the 12 first-parent merges from `a1cf796e` through `ce729db4`, in exact main order. The last merged PR is #740 (`ce729db4`). Current main metrics: `unsafe_blocks` 1,122; Windows MSVC `clippy_pedantic_warnings` 127; `mutation_scopes` 38; `known_issue_weight` 53; `rust_files_over_2000_lines` 0. Linux runtime, KVM, cgroup2, ext4/quota/btrfs, and Sentinel remain **unverified on real hardware**. `cursor/grok-4.7` weekly usage limit resets in 4 days.
+
+| PR and main SHA | Result | Builder / independent review |
+| --- | --- | --- |
+| [#730](https://github.com/Dytschgo/arxcovo/pull/730) `a1cf796e` | Ratchet D wave 17: −13 Windows, −13 Linux, and −12 macOS pedantic warnings across 9 non-`vm/` files; Windows pedantic 165→152. | Codex `gpt-6.2-sol` high / independent Sol high R2 PASS (`c3d7c015`) |
+| [#729](https://github.com/Dytschgo/arxcovo/pull/729) `2a0e3f85` | Prep extracted inline tests from `local.rs`, reducing it from 1,957 to 1,145 lines for Slice F-2b headroom. | Codex `gpt-6.2-sol` high / independent Sol high R1 PASS (`a279d795`) |
+| [#732](https://github.com/Dytschgo/arxcovo/pull/732) `0aca31ae` | Docs Batch 30 (`#723`–`#726`). Docs-only; no experiment row. | Codex `gpt-6-luna` medium / independent Sol high R1 PASS (`2252813c`) |
+| [#731](https://github.com/Dytschgo/arxcovo/pull/731) `4e989544` | Ratchet U wave 11: −12 `unsafe_blocks` (1,154→1,142) across custody/C13/diagnostics/restart/issuance. | Codex `gpt-6.2-sol` high / independent Sol high R2 PASS (`d1ce707e`) |
+| [#734](https://github.com/Dytschgo/arxcovo/pull/734) `d17d3276` | Ratchet U wave 10: −9 `unsafe_blocks` (1,142→1,133) in `m3_activation_linux.rs`; refreshed C13 line pins. | Codex `gpt-6.2-sol` high / independent Sol high R2 PASS (`3afffba4`) |
+| [#733](https://github.com/Dytschgo/arxcovo/pull/733) `163eea0a` | Ratchet D wave 18: −71 Linux pedantic warnings in `exec/disposable`. | Codex `gpt-6.2-sol` high / independent Sol high R2 PASS (`27277d54`) |
+| [#735](https://github.com/Dytschgo/arxcovo/pull/735) `b5d9e3a7` | Ratchet U wave 8: −7 `unsafe_blocks` (1,133→1,126) in `exec/unix.rs`. | Codex `gpt-6.2-sol` high / independent Sol high R2 PASS (`FC9179C6`) |
+| [#737](https://github.com/Dytschgo/arxcovo/pull/737) `dfa04ee3` | Ratchet E37 `vm-console-png`: hosted 17/27→27/27 (100.0%); `mutation_scopes` 36→37. | Codex `gpt-6.2-sol` high / independent Sol high R2 PASS (`11012C19`) |
+| [#738](https://github.com/Dytschgo/arxcovo/pull/738) `9577f8a2` | Ratchet D wave 14: −17 Windows pedantic warnings in `security.rs` (152→135). | Codex `gpt-6.2-sol` high / independent Sol high R1 PASS (`0d7e6e81`) |
+| [#739](https://github.com/Dytschgo/arxcovo/pull/739) `5be1844b` | Ratchet E38 `vm-qemu-distribution`: hosted 20/35→35/35 (100.0%); `mutation_scopes` 37→38. | Codex `gpt-6.2-sol` high / independent Sol high R1 PASS (`A62B9B37`) |
+| [#736](https://github.com/Dytschgo/arxcovo/pull/736) `e95c518c` | Ratchet U wave 3: −4 `unsafe_blocks` (1,126→1,122) in `client_config`. | Codex `gpt-6.2-sol` high / independent Sol high R1 (`aea6b339`) and R2 (`d9191ce0`) PASS |
+| [#740](https://github.com/Dytschgo/arxcovo/pull/740) `ce729db4` | Ratchet D wave 13: −8 Windows pedantic warnings in MCP VM tests (135→127). | Codex `gpt-6.2-sol` high / independent Sol high R1 PASS (`e416f2d2`) |
+
+### Owner directives (2026-12-06, relayed via babysitter)
+
+- **Scoped exception to `docs/KICKOFF.md:94`:** One attempt for LH-05/06 Slice F-2a-storage (`1b7bbaa2`, exhausted at 3/3) authorizes one `codex/gpt-6.2-astra` high fix (`66ac89ec`) for the confirmed P2 sweep-isolation defect in `artifacts.rs:430`, `controller.rs:981`, `sweep.rs:104`, and `recovery.rs:172`, followed by fresh independent `codex/gpt-6.2-sol` high delta review (`4E082299`, PASS) before PR/CI. This records the builder substitution and owner exception; it does not reset the exhausted counter.
+- **Scoped Neon cleanup override:** `antigravity/gemini-4-neon` subagents at `thought_level: "high"` are authorized for Linux First-Boot root-cause cleanup, starting with F-2a-qualifier and F-2b-cli after current Sol/Astra turns finish; no new Sol builders/fixers on Linux slices. Independent Codex Astra/Sol review remains required (Neon never reviews Neon); CI/merge/RAM/D:-scratch/hardware-label gates stay unchanged, and current Ratchet routing continues where converging. The override is limited to this cleanup scope; Neon starts stay paused otherwise.
+
+This docs-only batch changes no milestone acceptance status. Hardware paths listed above remain **unverified on real hardware**.
+
 ## Ratchet batch 28 — exact main `e8972065` (2026-12-06)
 
 This batch records merges 116–129 in first-parent order at `e89720658d2a88dcee433dd28663737bfde729af`. Merge subjects and abbreviated SHAs were checked against local first-parent history. Hardware execution is not inferred from hosted checks.
