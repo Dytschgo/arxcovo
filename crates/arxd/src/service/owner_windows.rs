@@ -23,8 +23,8 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE,
-        GetLastError, STATUS_OBJECT_NAME_NOT_FOUND, SetLastError,
+        ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE,
+        STATUS_OBJECT_NAME_NOT_FOUND, SetLastError,
     },
     Security::{
         AdjustTokenPrivileges,
@@ -43,7 +43,6 @@ use windows_sys::Win32::{
         FILE_READ_DATA, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         FileRenameInfoEx, OPEN_EXISTING, READ_CONTROL, SetFileInformationByHandle,
     },
-    System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
 // FILE_RENAME_INFO_EX flags (not exported by windows-sys 0.61).
@@ -57,7 +56,7 @@ fn digest(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
 }
 pub(super) use crate::win32::LocalSecurity as Local;
-use crate::win32::{drive_type, file_information};
+use crate::win32::{current_process_token, drive_type, file_information, last_error};
 
 pub(super) fn descriptor(text: &str) -> Result<Local, Failure> {
     Local::parse(text).map_err(|_| Failure::Io)
@@ -630,17 +629,19 @@ impl ProtectedFiles {
             };
             let (mut buf, size) = rename_info(&s.target, flags);
             let size_u32 = u32::try_from(size).map_err(|_| Failure::Io)?;
-            unsafe {
-                rename_attempted = true;
-                if SetFileInformationByHandle(
+            rename_attempted = true;
+            // SAFETY: the open file and the aligned rename buffer remain live,
+            // and the declared size includes the terminated name.
+            if unsafe {
+                SetFileInformationByHandle(
                     s.file.as_raw_handle(),
                     FileRenameInfoEx,
                     buf.as_mut_ptr().cast(),
                     size_u32,
-                ) == 0
-                {
-                    return Err(Failure::Io);
-                }
+                )
+            } == 0
+            {
+                return Err(Failure::Io);
             }
             // Once rename starts every error has unknown publication outcome.
             (|| {
@@ -677,17 +678,16 @@ fn rename_info(target: &Path, flags: u32) -> (Vec<usize>, usize) {
     let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let size = offset + (name.len() + 1) * 2;
     let mut buf = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
-    let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    let base = buf.as_mut_ptr();
+    let info = base.cast::<FILE_RENAME_INFO>();
     let file_name_len = u32::try_from(name.len() * 2).expect("rename target fits in u32");
+    // SAFETY: the allocation aligns the header and holds the full name and its
+    // terminator. The name destination is derived from the entire allocation.
     unsafe {
         (*info).Anonymous.Flags = flags;
         (*info).RootDirectory = null_mut();
         (*info).FileNameLength = file_name_len;
-        std::ptr::copy_nonoverlapping(
-            name.as_ptr(),
-            std::ptr::addr_of_mut!((*info).FileName).cast(),
-            name.len(),
-        );
+        std::ptr::copy_nonoverlapping(name.as_ptr(), base.byte_add(offset).cast(), name.len());
     }
     (buf, size)
 }
@@ -739,31 +739,33 @@ impl OwnerStore for WindowsOwnerStore {
 }
 
 fn owner_required() -> Result<(), Error> {
+    let token = current_process_token(TOKEN_QUERY).map_err(|_| Error::OwnerRequired)?;
+    let mut elevation = TOKEN_ELEVATION::default();
+    let elevation_size =
+        u32::try_from(std::mem::size_of_val(&elevation)).expect("size fits in u32");
+    let mut returned = 0;
+    let mut sid = [0u32; 17];
+    let mut sid_size = u32::try_from(std::mem::size_of_val(&sid)).expect("size fits in u32");
+    let mut enabled = 0;
+    // SAFETY: the token is live for the query, and the declared buffer sizes
+    // match the writable storage. Membership is checked only after SID creation
+    // succeeds. A null token preserves the effective-token membership check.
     unsafe {
-        let mut t = null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut t) == 0 {
-            return Err(Error::OwnerRequired);
-        }
-        let mut e = TOKEN_ELEVATION::default();
-        let mut len = 0;
         let ok = GetTokenInformation(
-            t,
+            token.as_raw_handle(),
             TokenElevation,
-            (&raw mut e).cast(),
-            u32::try_from(std::mem::size_of_val(&e)).expect("size fits in u32"),
-            &raw mut len,
+            (&raw mut elevation).cast(),
+            elevation_size,
+            &raw mut returned,
         );
-        CloseHandle(t);
-        let mut sid = [0u32; 17];
-        let mut size = 68;
-        let mut enabled = 0;
+        drop(token);
         if ok == 0
-            || e.TokenIsElevated == 0
+            || elevation.TokenIsElevated == 0
             || CreateWellKnownSid(
                 WinBuiltinAdministratorsSid,
                 null_mut(),
                 sid.as_mut_ptr().cast(),
-                &raw mut size,
+                &raw mut sid_size,
             ) == 0
             || CheckTokenMembership(null_mut(), sid.as_mut_ptr().cast(), &raw mut enabled) == 0
             || enabled == 0
@@ -774,36 +776,40 @@ fn owner_required() -> Result<(), Error> {
     Ok(())
 }
 pub(super) fn enable_restore() -> Result<(), Error> {
-    unsafe {
-        let mut t = null_mut();
-        if OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
-            &raw mut t,
-        ) == 0
-        {
-            return Err(Error::OwnerRequired);
-        }
-        let mut p = TOKEN_PRIVILEGES {
-            PrivilegeCount: 1,
-            ..Default::default()
-        };
+    let token = current_process_token(TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES)
+        .map_err(|_| Error::OwnerRequired)?;
+    let name = wide("SeRestorePrivilege");
+    let mut privileges = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        ..Default::default()
+    };
+    privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    // SAFETY: the terminated name, writable LUID, and one-entry privileges
+    // buffer live through their calls. Win32 updates the live token in place.
+    let adjusted = unsafe {
         let found = LookupPrivilegeValueW(
             null(),
-            wide("SeRestorePrivilege").as_ptr(),
-            &raw mut p.Privileges[0].Luid,
+            name.as_ptr(),
+            &raw mut privileges.Privileges[0].Luid,
         );
-        p.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
         SetLastError(0);
-        let ok =
-            found != 0 && AdjustTokenPrivileges(t, 0, &raw const p, 0, null_mut(), null_mut()) != 0;
-        let error = GetLastError();
-        CloseHandle(t);
-        if !ok || error != 0 {
-            return Err(Error::OwnerRequired);
-        }
+        found != 0
+            && AdjustTokenPrivileges(
+                token.as_raw_handle(),
+                0,
+                &raw const privileges,
+                0,
+                null_mut(),
+                null_mut(),
+            ) != 0
+    };
+    // AdjustTokenPrivileges can succeed with ERROR_NOT_ALL_ASSIGNED.
+    let error = last_error();
+    if adjusted && error == 0 {
+        Ok(())
+    } else {
+        Err(Error::OwnerRequired)
     }
-    Ok(())
 }
 
 /// Narrow direct-right adapter; obtainable only through the locked session.
@@ -862,45 +868,63 @@ fn policy(mutate: bool) -> Result<Lsa, Failure> {
     }
     Ok(Lsa(h))
 }
-// SAFETY: pointer/count must describe an OS-returned allocation or a live
-// synthetic array; each nonempty Buffer must have MaximumLength readable bytes.
+/// # Safety
+/// On success with a count between 1 and 64 and a non-null pointer, it must
+/// describe an aligned array of that many initialized entries. Each nonempty
+/// buffer whose lengths pass validation must be aligned and readable for
+/// `Length` bytes as UTF-16 code units.
 unsafe fn observed(status: i32, p: *const LSA_UNICODE_STRING, count: u32) -> Result<bool, Failure> {
     if status == STATUS_OBJECT_NAME_NOT_FOUND {
         return Ok(false);
     }
-    if status != 0 || count > 64 || (count > 0 && p.is_null()) {
+    if status != 0 || count > 64 {
         return Err(Failure::Io);
     }
-    let mut present = false;
-    for i in 0..count as usize {
-        let s = unsafe { &*p.add(i) };
-        if s.Length > 128
-            || s.Length % 2 != 0
-            || s.MaximumLength < s.Length
-            || s.MaximumLength % 2 != 0
-            || (s.Length > 0 && s.Buffer.is_null())
-        {
-            return Err(Failure::Io);
-        }
-        let name = if s.Length == 0 {
-            &[][..]
-        } else {
-            unsafe { std::slice::from_raw_parts(s.Buffer, (s.Length / 2) as usize) }
-        };
-        present |= name.iter().copied().eq("SeBatchLogonRight".encode_utf16());
+    if count == 0 {
+        return Ok(false);
     }
-    Ok(present)
+    if p.is_null() {
+        return Err(Failure::Io);
+    }
+
+    // SAFETY: the caller keeps the array and its name buffers alive. Validate
+    // each counted name before reading it, including entries after a match.
+    unsafe {
+        std::slice::from_raw_parts(p, count as usize)
+            .iter()
+            .try_fold(false, |present, entry| {
+                if entry.Length > 128
+                    || !entry.Length.is_multiple_of(2)
+                    || entry.MaximumLength < entry.Length
+                    || !entry.MaximumLength.is_multiple_of(2)
+                    || (entry.Length > 0 && entry.Buffer.is_null())
+                {
+                    return Err(Failure::Io);
+                }
+                let name = if entry.Length == 0 {
+                    &[]
+                } else {
+                    std::slice::from_raw_parts(entry.Buffer, usize::from(entry.Length / 2))
+                };
+                Ok(present || name.iter().copied().eq("SeBatchLogonRight".encode_utf16()))
+            })
+    }
 }
+
 impl BatchRight for WindowsBatchRight {
     fn observe(&mut self, value: &str) -> Result<bool, Failure> {
         let s = sid(value)?;
         let p = policy(false)?;
         let mut names = null_mut();
         let mut count = 0;
-        let status =
-            unsafe { LsaEnumerateAccountRights(p.0, s.as_ptr(), &raw mut names, &raw mut count) };
-        let _memory = LsaMemory(names.cast());
-        unsafe { observed(status, names, count) }
+        // SAFETY: the policy, SID and output storage are live for the call.
+        // A successful call supplies the array and count, and the guard keeps
+        // the array allocated through the read.
+        unsafe {
+            let status = LsaEnumerateAccountRights(p.0, s.as_ptr(), &raw mut names, &raw mut count);
+            let _memory = LsaMemory(names.cast());
+            observed(status, names, count)
+        }
     }
     fn grant(&mut self, value: &str) -> Result<(), Failure> {
         mutate(value, true)
