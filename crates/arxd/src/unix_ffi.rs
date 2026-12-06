@@ -1,17 +1,19 @@
 //! Audited POSIX helpers for calls that were duplicated across `arxd`.
 //!
-//! Each wrapper borrows Rust-owned descriptors and C strings, and each
-//! `unsafe` block is one foreign call or the matching `assume_init` /
-//! `from_raw_fd` after that call succeeds. Identity, `umask`, and `kill`
-//! wrappers do not allocate, so they stay async-signal-safe. Wrappers that
-//! return `io::Result` build `io::Error` only on failure.
+//! These wrappers borrow Rust-owned descriptors and C strings. They use
+//! `rustix` for directory-relative creation, opening, removal, and `fsync`.
+//! The remaining `unsafe` blocks call libc or initialize successful outputs.
+//! Identity, `umask`, and `kill` wrappers do not allocate, so they stay
+//! async-signal-safe. Wrappers that return `io::Result` build `io::Error`
+//! only on failure.
 #![cfg(unix)]
 
+use rustix::fs::{self, AtFlags, Mode, OFlags};
 use std::{
     ffi::CStr,
     io,
     mem::MaybeUninit,
-    os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+    os::fd::{AsRawFd, BorrowedFd, OwnedFd},
 };
 
 #[cfg(all(
@@ -131,9 +133,7 @@ pub(crate) fn fchown(fd: BorrowedFd<'_>, uid: libc::uid_t, gid: libc::gid_t) -> 
 ///
 /// Returns the last OS error when `fsync` does not report success.
 pub(crate) fn fsync(fd: BorrowedFd<'_>) -> io::Result<()> {
-    // SAFETY: `fd` is borrowed for the call and is not closed by `fsync`.
-    let rc = unsafe { libc::fsync(fd.as_raw_fd()) };
-    status(rc)
+    fs::fsync(fd).map_err(Into::into)
 }
 
 /// `flock` on a borrowed descriptor. `operation` is the lock flags.
@@ -186,8 +186,8 @@ pub(crate) fn set_fd_flags(fd: BorrowedFd<'_>, flags: libc::c_int) -> io::Result
 /// # Errors
 ///
 /// Returns `EINVAL` when `flags` include `O_CREAT` or, on Linux, `O_TMPFILE`,
-/// because this wrapper does not pass a creation mode. Returns the last OS
-/// error when `openat` fails.
+/// because callers of this wrapper do not supply a creation mode. Returns
+/// the last OS error when `openat` fails.
 pub(crate) fn openat(dir: BorrowedFd<'_>, path: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
     if (flags & libc::O_CREAT) != 0 {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
@@ -196,16 +196,10 @@ pub(crate) fn openat(dir: BorrowedFd<'_>, path: &CStr, flags: libc::c_int) -> io
     if (flags & libc::O_TMPFILE) == libc::O_TMPFILE {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
-    // SAFETY: `dir` is borrowed and `path` is NUL-terminated. Creation flags
-    // were rejected, so the 3-argument call does not read a missing mode.
-    let raw = unsafe { libc::openat(dir.as_raw_fd(), path.as_ptr(), flags) };
-    owned(raw)
+    openat_create(dir, path, flags, 0)
 }
 
-/// Opens `path` relative to `dir` with a creation mode (`O_CREAT` or `O_TMPFILE`).
-///
-/// `mode_t` is `u16` on macOS. `c_uint::from` promotes it for the variadic
-/// argument on both macOS and Linux.
+/// Opens `path` relative to `dir`. `O_CREAT` and `O_TMPFILE` use `mode`.
 ///
 /// # Errors
 ///
@@ -216,11 +210,15 @@ pub(crate) fn openat_create(
     flags: libc::c_int,
     mode: libc::mode_t,
 ) -> io::Result<OwnedFd> {
-    let mode = libc::c_uint::from(mode);
-    // SAFETY: `dir` is borrowed, `path` is NUL-terminated, and `mode` has been
-    // promoted to `c_uint` for the variadic creation argument.
-    let raw = unsafe { libc::openat(dir.as_raw_fd(), path.as_ptr(), flags, mode) };
-    owned(raw)
+    // Preserve caller flag bits, including explicit CLOEXEC. The rustix
+    // Linux backend also requests large-file support.
+    fs::openat(
+        dir,
+        path,
+        OFlags::from_bits_retain(flags.cast_unsigned()),
+        Mode::from_bits_retain(mode),
+    )
+    .map_err(Into::into)
 }
 
 /// Removes `path` relative to `dir`. `flags` is `0` or `AT_REMOVEDIR`.
@@ -229,9 +227,7 @@ pub(crate) fn openat_create(
 ///
 /// Returns the last OS error when `unlinkat` does not report success.
 pub(crate) fn unlinkat(dir: BorrowedFd<'_>, path: &CStr, flags: libc::c_int) -> io::Result<()> {
-    // SAFETY: `dir` is borrowed and `path` is NUL-terminated.
-    let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), path.as_ptr(), flags) };
-    status(rc)
+    fs::unlinkat(dir, path, AtFlags::from_bits_retain(flags.cast_unsigned())).map_err(Into::into)
 }
 
 /// Creates a directory named `path` relative to `dir`.
@@ -240,10 +236,7 @@ pub(crate) fn unlinkat(dir: BorrowedFd<'_>, path: &CStr, flags: libc::c_int) -> 
 ///
 /// Returns the last OS error when `mkdirat` does not report success.
 pub(crate) fn mkdirat(dir: BorrowedFd<'_>, path: &CStr, mode: libc::mode_t) -> io::Result<()> {
-    // SAFETY: `dir` is borrowed, `path` is NUL-terminated, and `mode` is passed
-    // by value as `mode_t` (not through a variadic argument).
-    let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), path.as_ptr(), mode) };
-    status(rc)
+    fs::mkdirat(dir, path, Mode::from_bits_retain(mode)).map_err(Into::into)
 }
 
 fn status(rc: libc::c_int) -> io::Result<()> {
@@ -271,18 +264,18 @@ fn initialized(rc: libc::c_int, stat: MaybeUninit<libc::stat>) -> io::Result<lib
     }
 }
 
-fn owned(raw: libc::c_int) -> io::Result<OwnedFd> {
-    if raw < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        // SAFETY: `openat` returned a new descriptor that no other owner holds.
-        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{fs::File, io::Write, os::fd::AsFd};
+    use std::{
+        fs::{File, Permissions},
+        io::Write,
+        os::{
+            fd::AsFd,
+            unix::fs::{PermissionsExt, symlink},
+        },
+    };
+
+    use rustix::io::{FdFlags, fcntl_getfd};
 
     use super::{
         effective_gid, effective_uid, fchmod, fchown, flock, fstat, fstatat, fsync, kill_pid,
@@ -291,7 +284,10 @@ mod tests {
     };
 
     fn scratch() -> (tempfile::TempDir, File) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let parent = File::open(dir.path()).unwrap();
         (dir, parent)
     }
@@ -405,8 +401,8 @@ mod tests {
     }
 
     #[test]
-    fn openat_rejects_creation_flags_without_calling_variadic_open() {
-        let (_dir, parent) = scratch();
+    fn openat_rejects_creation_flags_without_creating_a_file() {
+        let (dir, parent) = scratch();
         let error = openat(
             parent.as_fd(),
             c"not-created",
@@ -414,7 +410,20 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
-        assert!(!_dir.path().join("not-created").exists());
+        assert!(!dir.path().join("not-created").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn openat_rejects_tmpfile_without_a_creation_mode() {
+        let (_dir, parent) = scratch();
+        let error = openat(
+            parent.as_fd(),
+            c".",
+            libc::O_RDWR | libc::O_TMPFILE | libc::O_CLOEXEC,
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
     }
 
     #[test]
@@ -427,5 +436,57 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
+    }
+
+    #[test]
+    fn relative_file_operations_preserve_cloexec_and_reject_unsafe_paths() {
+        let (dir, parent) = scratch();
+        mkdirat(parent.as_fd(), c"nested", 0o700).unwrap();
+        assert_eq!(
+            mkdirat(parent.as_fd(), c"nested", 0o700)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EEXIST)
+        );
+        let nested = openat(
+            parent.as_fd(),
+            c"nested",
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+        .unwrap();
+        let create_flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
+        let file = openat_create(nested.as_fd(), c"leaf", create_flags, 0o600).unwrap();
+        for fd in [&nested, &file] {
+            assert!(fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC));
+        }
+        assert_eq!(
+            openat_create(nested.as_fd(), c"leaf", create_flags, 0o600)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EEXIST)
+        );
+        fsync(file.as_fd()).unwrap();
+
+        symlink("nested/leaf", dir.path().join("link")).unwrap();
+        assert_eq!(
+            openat(parent.as_fd(), c"link", libc::O_RDONLY | libc::O_NOFOLLOW)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ELOOP)
+        );
+        unlinkat(parent.as_fd(), c"link", 0).unwrap();
+        assert!(dir.path().join("nested/leaf").is_file());
+        assert_eq!(
+            unlinkat(parent.as_fd(), c"link", 0)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOENT)
+        );
+    }
+
+    #[test]
+    fn fsync_rejects_a_pipe() {
+        let (_reader, writer) = std::io::pipe().unwrap();
+        assert!(fsync(writer.as_fd()).is_err());
     }
 }
