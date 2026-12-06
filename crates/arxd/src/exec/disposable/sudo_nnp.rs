@@ -1,5 +1,6 @@
 //! Fixed disposable candidate; native authority requires the separate D7i gates.
 use super::*;
+use rustix::fs::{Mode, OFlags, StatVfsMountFlags};
 
 // Fixed test-only delivery; no environment/config selection of policy facts.
 struct Prepared {
@@ -77,7 +78,7 @@ fn package_file(path: &Path, size: u64, digest: &str) -> Option<std::fs::File> {
     Some(file)
 }
 fn runtime_link(parent: &std::fs::File, name: &std::ffi::CStr, targets: &[&[u8]]) -> Option<()> {
-    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::fd::AsFd;
     let read = || {
         let st = crate::unix_ffi::fstatat(parent.as_fd(), name, libc::AT_SYMLINK_NOFOLLOW).ok()?;
         (st.st_mode & libc::S_IFMT == libc::S_IFLNK && st.st_uid == 0 && st.st_nlink == 1)
@@ -85,18 +86,11 @@ fn runtime_link(parent: &std::fs::File, name: &std::ffi::CStr, targets: &[&[u8]]
     };
     let before = read()?;
     let mut bytes = [0u8; 32];
-    let n = unsafe {
-        libc::readlinkat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            bytes.as_mut_ptr().cast(),
-            bytes.len(),
-        )
-    };
-    if n < 0
-        || n as usize >= bytes.len()
-        || !targets.contains(&&bytes[..n as usize])
-        || before.2 != n as i64
+    let n = rustix::fs::readlinkat_raw(parent, name, &mut bytes).ok()?;
+    // A full buffer may be truncated. Reject it even if its bytes match.
+    if n >= bytes.len()
+        || !targets.contains(&&bytes[..n])
+        || before.2 != i64::try_from(n).ok()?
         || read()? != before
     {
         return None;
@@ -256,13 +250,10 @@ fn delivery_stage(exe: &Path, run: &str) -> Option<PathBuf> {
 // canonicalize away a link. Only root-writable ancestry makes path-based exec
 // after the immediate recheck safe: build accounts have no ancestor write bit.
 fn delivery_open(path: &Path, directory: bool) -> Option<std::fs::File> {
-    use std::os::{fd::FromRawFd, unix::fs::MetadataExt};
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
-    let root = unsafe { libc::open(c"/".as_ptr(), flags | libc::O_DIRECTORY) };
-    if root < 0 {
-        return None;
-    }
-    let mut held = unsafe { std::fs::File::from_raw_fd(root) };
+    use std::os::unix::fs::MetadataExt;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let root = rustix::fs::open(c"/", flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
+    let mut held = std::fs::File::from(root);
     let parts: Vec<_> = path.components().collect();
     if parts.first() != Some(&std::path::Component::RootDir) {
         return None;
@@ -278,13 +269,12 @@ fn delivery_open(path: &Path, directory: bool) -> Option<std::fs::File> {
         use std::os::unix::ffi::OsStrExt;
         let name = std::ffi::CString::new(name.as_bytes()).ok()?;
         let dir = directory || index + 1 < parts.len();
-        let Ok(opened) = crate::unix_ffi::openat(
-            std::os::fd::AsFd::as_fd(&held),
-            &name,
-            flags | if dir { libc::O_DIRECTORY } else { 0 },
-        ) else {
-            return None;
+        let flags = if dir {
+            flags | OFlags::DIRECTORY
+        } else {
+            flags
         };
+        let opened = rustix::fs::openat(&held, name.as_c_str(), flags, Mode::empty()).ok()?;
         held = std::fs::File::from(opened);
     }
     let info = held.metadata().ok()?;
@@ -783,11 +773,12 @@ fn controlled_unit_mappings() -> Option<String> {
     let _ = child.wait();
     result
 }
+fn mount_readonly(view: &std::fs::File) -> bool {
+    rustix::fs::fstatvfs(view).is_ok_and(|stat| stat.f_flag.contains(StatVfsMountFlags::RDONLY))
+}
+
 fn controlled_view(run: &str, accounts: &[OwnerConfig; 2]) -> Option<Vec<std::fs::File>> {
-    use std::{
-        mem::MaybeUninit,
-        os::{fd::AsRawFd, unix::fs::MetadataExt},
-    };
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
     let mappings = controlled_unit_mappings()?;
     if !controlled_mappings(run, &mappings.split_whitespace().collect::<Vec<_>>()) {
         return None;
@@ -834,10 +825,7 @@ fn controlled_view(run: &str, accounts: &[OwnerConfig; 2]) -> Option<Vec<std::fs
             if !valid(&a) || !valid(&b) || a.dev() != b.dev() || a.ino() != b.ino() {
                 return None;
             }
-            let mut fs = MaybeUninit::<libc::statvfs>::uninit();
-            if unsafe { libc::fstatvfs(view.as_raw_fd(), fs.as_mut_ptr()) } != 0
-                || unsafe { fs.assume_init() }.f_flag & libc::ST_RDONLY == 0
-            {
+            if !mount_readonly(&view) {
                 return None;
             }
         }
@@ -924,9 +912,7 @@ fn controlled_view(run: &str, accounts: &[OwnerConfig; 2]) -> Option<Vec<std::fs
     };
     let source_entries = held_entries(&source, 2)?;
     let view_entries = held_entries(&view, 2)?;
-    let mut fs = MaybeUninit::<libc::statvfs>::uninit();
-    let readonly = unsafe { libc::fstatvfs(view.as_raw_fd(), fs.as_mut_ptr()) } == 0
-        && unsafe { fs.assume_init() }.f_flag & libc::ST_RDONLY != 0;
+    let readonly = mount_readonly(&view);
     let held_c2 = view_c2(&view);
     let source_again = delivery_open(&stage.join("c2-empty"), true)?;
     let view_again = delivery_open(Path::new("/usr/local/bin"), true)?;
