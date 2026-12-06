@@ -1,6 +1,10 @@
 use super::*;
 use sha2::{Digest, Sha256};
-use std::{future::pending, io::Cursor, sync::Mutex};
+use std::{
+    future::pending,
+    io::{Cursor, SeekFrom},
+    sync::{Arc, Mutex},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     task::JoinHandle,
@@ -27,12 +31,65 @@ fn pin(bytes: &[u8]) -> ArtifactPin {
     }
 }
 
-type Asset = Cursor<&'static [u8]>;
+const IMAGE_EVIDENCE: AssetEvidence = AssetEvidence {
+    identity: FileIdentity {
+        volume: 1,
+        file: [1; 16],
+    },
+    verity_sha256: [2; 32],
+};
+const FIRMWARE_EVIDENCE: AssetEvidence = AssetEvidence {
+    identity: FileIdentity {
+        volume: 1,
+        file: [3; 16],
+    },
+    verity_sha256: [4; 32],
+};
 
-fn assets() -> PinnedAssets<Asset> {
-    let mut image = Cursor::new(IMAGE);
-    image.set_position(3);
-    PinnedAssets::verify((image, pin(IMAGE)), (Cursor::new(FIRMWARE), pin(FIRMWARE))).unwrap()
+struct Asset {
+    bytes: Cursor<Arc<[u8]>>,
+    evidence: Option<AssetEvidence>,
+}
+
+impl Asset {
+    fn new(bytes: &[u8], evidence: AssetEvidence) -> Self {
+        let mut bytes = Cursor::new(Arc::from(bytes));
+        bytes.set_position(3);
+        Self {
+            bytes,
+            evidence: Some(evidence),
+        }
+    }
+}
+
+impl Read for Asset {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.bytes.read(buf)
+    }
+}
+
+impl Seek for Asset {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.bytes.seek(pos)
+    }
+}
+
+fn verify_assets(
+    (image, image_pin): (Asset, ArtifactPin),
+    (firmware, firmware_pin): (Asset, ArtifactPin),
+) -> Result<PinnedAssets<Asset>, Failure> {
+    PinnedAssets::verify(
+        (image, image_pin, IMAGE_EVIDENCE),
+        (firmware, firmware_pin, FIRMWARE_EVIDENCE),
+        |asset| asset.evidence,
+    )
+}
+
+fn assets() -> Result<PinnedAssets<Asset>, Failure> {
+    verify_assets(
+        (Asset::new(IMAGE, IMAGE_EVIDENCE), pin(IMAGE)),
+        (Asset::new(FIRMWARE, FIRMWARE_EVIDENCE), pin(FIRMWARE)),
+    )
 }
 
 #[derive(Clone, Copy, Default)]
@@ -70,14 +127,13 @@ struct Fixture {
     start_delay: Duration,
     reap_delay: Duration,
     reported_uids: Option<[u32; 3]>,
-    reported_executable: Option<ArtifactPin>,
+    reported_executable: Option<FileIdentity>,
     lost_after_greeting: bool,
     probes: usize,
     starts: usize,
     observations: usize,
     terminations: usize,
     reaps: usize,
-    held: Option<(Asset, Asset)>,
     peer: Peer,
     commands: std::sync::Arc<Mutex<Vec<String>>>,
 }
@@ -107,7 +163,7 @@ impl HeldChild for Fixture {
 
     async fn start(
         &mut self,
-        plan: Launch<Asset>,
+        plan: &Launch<Asset>,
         qmp_peer: ChildTransport,
         _: &Shutdown,
         _: Instant,
@@ -121,12 +177,17 @@ impl HeldChild for Fixture {
             Start::PauseUnavailable => return Err(Failure::PauseUnconfirmed),
             _ => {}
         }
-        assert!(self.held.is_none() && self.peer.0.is_none());
+        assert!(self.peer.0.is_none());
         assert!(plan.owner == OWNER);
-        let (image, firmware) = plan.into_handles();
-        assert_eq!((*image.get_ref(), image.position()), (IMAGE, 0));
-        assert_eq!((*firmware.get_ref(), firmware.position()), (FIRMWARE, 0));
-        self.held = Some((image, firmware));
+        let (image, firmware) = plan.handles();
+        assert_eq!(
+            (&**image.bytes.get_ref(), image.bytes.position()),
+            (IMAGE, 0)
+        );
+        assert_eq!(
+            (&**firmware.bytes.get_ref(), firmware.bytes.position()),
+            (FIRMWARE, 0)
+        );
         let commands = self.commands.clone();
         let behavior = self.start;
         self.peer.0 = Some(tokio::spawn(async move {
@@ -147,7 +208,7 @@ impl HeldChild for Fixture {
         Some(ChildObservation {
             uids: self.reported_uids.unwrap_or([OWNER.uid; 3]),
             gids: [OWNER.gid; 3],
-            executable: self.reported_executable.unwrap_or_else(|| pin(IMAGE)),
+            executable: self.reported_executable.unwrap_or(IMAGE_EVIDENCE.identity),
         })
     }
 
@@ -168,7 +229,6 @@ impl HeldChild for Fixture {
             return evidence;
         }
         let Some(peer) = self.peer.0.as_mut() else {
-            assert!(self.held.is_none());
             return ReapEvidence::Undispatched;
         };
         let pause_intact = peer.await.unwrap();
@@ -184,7 +244,6 @@ impl HeldChild for Fixture {
     fn release_holds(&mut self) {
         assert!(self.reaped.is_some());
         self.peer.0 = None;
-        self.held = None;
     }
 }
 
@@ -259,11 +318,13 @@ async fn run(fixture: &mut Custody<Fixture>) -> Result<(), Refusal> {
     .await
 }
 
-fn assert_cleanup_finished(fixture: &Fixture) {
+fn assert_cleanup_finished(custody: &Custody<Fixture>) {
+    let fixture = &custody.child;
     assert_eq!(fixture.starts, 1);
     assert_eq!(fixture.terminations, 1);
     assert_eq!(fixture.reaps, 1);
-    assert!(fixture.held.is_none() && fixture.peer.0.is_none());
+    assert!(matches!(custody.state, CustodyState::Settled(_)));
+    assert!(fixture.peer.0.is_none());
 }
 
 fn assert_commands(fixture: &Fixture, expected: &[&str]) {
@@ -323,16 +384,16 @@ fn rejects_unpinned_or_out_of_bound_held_bytes() {
             ..pin(IMAGE)
         },
     ] {
-        let result = PinnedAssets::verify(
-            (Cursor::new(IMAGE), wrong_pin),
-            (Cursor::new(FIRMWARE), pin(FIRMWARE)),
+        let result = verify_assets(
+            (Asset::new(IMAGE, IMAGE_EVIDENCE), wrong_pin),
+            (Asset::new(FIRMWARE, FIRMWARE_EVIDENCE), pin(FIRMWARE)),
         );
         assert_eq!(result.err(), Some(Failure::ImagePin));
     }
-    let result = PinnedAssets::verify(
-        (Cursor::new(IMAGE), pin(IMAGE)),
+    let result = verify_assets(
+        (Asset::new(IMAGE, IMAGE_EVIDENCE), pin(IMAGE)),
         (
-            Cursor::new(FIRMWARE),
+            Asset::new(FIRMWARE, FIRMWARE_EVIDENCE),
             ArtifactPin {
                 size: MAX_FIRMWARE + 1,
                 ..pin(FIRMWARE)
@@ -340,6 +401,73 @@ fn rejects_unpinned_or_out_of_bound_held_bytes() {
         ),
     );
     assert_eq!(result.err(), Some(Failure::FirmwarePin));
+}
+
+#[tokio::test]
+async fn unproved_or_mismatched_assets_refuse_before_probing_or_starting() {
+    let different_object = AssetEvidence {
+        identity: FIRMWARE_EVIDENCE.identity,
+        ..IMAGE_EVIDENCE
+    };
+    let different_verity = AssetEvidence {
+        verity_sha256: IMAGE_EVIDENCE.verity_sha256,
+        ..FIRMWARE_EVIDENCE
+    };
+    for (image_proof, firmware_proof, reason) in [
+        (
+            Some(different_object),
+            Some(FIRMWARE_EVIDENCE),
+            Failure::ImageCustody,
+        ),
+        (None, Some(FIRMWARE_EVIDENCE), Failure::ImageCustody),
+        (Some(IMAGE_EVIDENCE), None, Failure::FirmwareCustody),
+        (
+            Some(IMAGE_EVIDENCE),
+            Some(different_verity),
+            Failure::FirmwareCustody,
+        ),
+    ] {
+        let mut image = Asset::new(IMAGE, IMAGE_EVIDENCE);
+        image.evidence = image_proof;
+        let mut firmware = Asset::new(FIRMWARE, FIRMWARE_EVIDENCE);
+        firmware.evidence = firmware_proof;
+        let mut custody = Custody::new(Fixture::default());
+        let result = qualify(
+            &mut custody,
+            verify_assets((image, pin(IMAGE)), (firmware, pin(FIRMWARE))),
+            OWNER,
+            &Shutdown::default(),
+            Instant::now() + SETUP,
+        )
+        .await;
+        assert_eq!(
+            result,
+            Err(Refusal {
+                reason,
+                release: Release::Undispatched
+            })
+        );
+        assert_eq!((custody.child.probes, custody.child.starts), (0, 0));
+        assert!(matches!(custody.state, CustodyState::Fresh));
+    }
+}
+
+#[test]
+fn one_enrolled_object_cannot_fill_both_asset_roles() {
+    let assets = PinnedAssets::verify(
+        (
+            Asset::new(IMAGE, IMAGE_EVIDENCE),
+            pin(IMAGE),
+            IMAGE_EVIDENCE,
+        ),
+        (
+            Asset::new(IMAGE, IMAGE_EVIDENCE),
+            pin(IMAGE),
+            IMAGE_EVIDENCE,
+        ),
+        |asset| asset.evidence,
+    );
+    assert_eq!(assets.err(), Some(Failure::FirmwareCustody));
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -383,7 +511,7 @@ async fn valid_held_child_is_observed_and_reaped_without_cont() {
     assert_eq!(run(&mut fixture).await, Ok(()));
     assert_eq!(fixture.child.observations, 2);
     assert_commands(&fixture.child, &[CAPABILITIES, ACCELERATORS, STATUS]);
-    assert_cleanup_finished(&fixture.child);
+    assert_cleanup_finished(&fixture);
 }
 
 #[tokio::test(start_paused = true)]
@@ -464,7 +592,7 @@ async fn child_identity_is_required_before_handshake_and_after_qmp_evidence() {
             ..Fixture::default()
         },
         Fixture {
-            reported_executable: Some(pin(FIRMWARE)),
+            reported_executable: Some(FIRMWARE_EVIDENCE.identity),
             ..Fixture::default()
         },
         Fixture {
@@ -485,7 +613,7 @@ async fn child_identity_is_required_before_handshake_and_after_qmp_evidence() {
         } else {
             assert_commands(&fixture.child, &[]);
         }
-        assert_cleanup_finished(&fixture.child);
+        assert_cleanup_finished(&fixture);
     }
 }
 
@@ -543,7 +671,7 @@ async fn partial_start_and_qmp_refusals_keep_cleanup_under_custody() {
             assert!((budget..=budget + Duration::from_millis(1)).contains(&begin.elapsed()));
         }
         assert_commands(&fixture.child, expected);
-        assert_cleanup_finished(&fixture.child);
+        assert_cleanup_finished(&fixture);
     }
 }
 
@@ -576,7 +704,8 @@ async fn refused_or_overdue_reap_keeps_custody_and_both_asset_holds() {
         fixture.child.reap_delay = Duration::ZERO;
         fixture.child.reap_refused = false;
         assert_eq!(fixture.settle().await, ReapEvidence::ReapedPaused);
-        assert!(fixture.child.held.is_none() && fixture.child.peer.0.is_none());
+        assert!(matches!(fixture.state, CustodyState::Settled(_)));
+        assert!(fixture.child.peer.0.is_none());
         assert_eq!(
             run(&mut fixture).await,
             Err(Refusal {
@@ -602,7 +731,7 @@ async fn unconfirmed_release_keeps_the_original_launch_refusal() {
         })
     );
     assert_eq!((fixture.child.terminations, fixture.child.reaps), (1, 1));
-    assert!(fixture.child.held.is_some());
+    assert!(matches!(fixture.state, CustodyState::Pending(_)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -632,7 +761,7 @@ async fn cleanup_still_runs_after_cancellation_and_late_reap_is_no_pass() {
             release: Release::Reaped
         })
     );
-    assert_cleanup_finished(&fixture.child);
+    assert_cleanup_finished(&fixture);
 
     let mut fixture = Custody::new(Fixture {
         reap_delay: Duration::from_secs(1),
@@ -647,7 +776,7 @@ async fn cleanup_still_runs_after_cancellation_and_late_reap_is_no_pass() {
             release: Release::Reaped
         })
     );
-    assert_cleanup_finished(&fixture.child);
+    assert_cleanup_finished(&fixture);
 }
 
 #[tokio::test]
@@ -656,11 +785,14 @@ async fn dropping_the_launch_future_requests_termination_and_retains_custody() {
         start: Start::Stall,
         ..Fixture::default()
     });
+    let assets = assets().unwrap();
+    let image = Arc::downgrade(assets.image.bytes.get_ref());
+    let firmware = Arc::downgrade(assets.firmware.bytes.get_ref());
     {
         let cancel = Shutdown::default();
         let mut trial = std::pin::pin!(qualify(
             &mut fixture,
-            assets(),
+            Ok(assets),
             OWNER,
             &cancel,
             Instant::now() + SETUP,
@@ -675,10 +807,22 @@ async fn dropping_the_launch_future_requests_termination_and_retains_custody() {
         ),
         (1, 1, 0)
     );
-    assert!(fixture.child.held.is_some());
     assert_custody_refuses_reuse(&mut fixture).await;
+    let CustodyState::Pending(plan) = &fixture.state else {
+        panic!("dropped qualification must retain the original plan");
+    };
+    let (held_image, held_firmware) = plan.handles();
+    assert!(Arc::ptr_eq(
+        &image.upgrade().unwrap(),
+        held_image.bytes.get_ref()
+    ));
+    assert!(Arc::ptr_eq(
+        &firmware.upgrade().unwrap(),
+        held_firmware.bytes.get_ref()
+    ));
     assert_eq!(fixture.settle().await, ReapEvidence::ReapedPaused);
-    assert_cleanup_finished(&fixture.child);
+    assert_cleanup_finished(&fixture);
+    assert!(image.upgrade().is_none() && firmware.upgrade().is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -705,7 +849,8 @@ async fn dropping_qualification_during_reap_keeps_custody_recoverable() {
 
     custody.child.reap_delay = Duration::ZERO;
     assert_eq!(custody.settle().await, ReapEvidence::ReapedPaused);
-    assert!(custody.child.held.is_none() && custody.child.peer.0.is_none());
+    assert!(matches!(custody.state, CustodyState::Settled(_)));
+    assert!(custody.child.peer.0.is_none());
     assert_eq!(custody.settle().await, ReapEvidence::ReapedPaused);
     assert_eq!((custody.child.terminations, custody.child.reaps), (1, 2));
 }
@@ -726,8 +871,14 @@ async fn assert_custody_refuses_reuse(custody: &mut Custody<Fixture>) {
         (1, 1, 1, reaps)
     );
     assert_eq!(child.peer.0.as_ref().unwrap().id(), identity);
-    let (image, firmware) = child.held.as_ref().unwrap();
-    assert_eq!((*image.get_ref(), *firmware.get_ref()), (IMAGE, FIRMWARE));
+    let CustodyState::Pending(plan) = &custody.state else {
+        panic!("pending custody must retain the original plan");
+    };
+    let (image, firmware) = plan.handles();
+    assert_eq!(
+        (&**image.bytes.get_ref(), &**firmware.bytes.get_ref()),
+        (IMAGE, FIRMWARE)
+    );
 }
 
 #[tokio::test]
@@ -753,7 +904,8 @@ async fn transport_creation_failure_never_attempts_start_or_cleanup() {
         (child.probes, child.starts, child.terminations, child.reaps),
         (1, 0, 0, 0)
     );
-    assert!(child.held.is_none() && child.peer.0.is_none());
+    assert!(matches!(custody.state, CustodyState::Fresh));
+    assert!(child.peer.0.is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -783,7 +935,7 @@ async fn startup_refusal_or_timeout_before_retaining_a_peer_settles_as_undispatc
                 release: Release::Undispatched
             }),
         );
-        assert_cleanup_finished(&custody.child);
+        assert_cleanup_finished(&custody);
         assert_commands(&custody.child, &[]);
     }
 }
@@ -810,6 +962,6 @@ async fn a_prelaunch_reply_cannot_substitute_for_continuous_pause_evidence() {
         );
         assert_eq!(custody.child.observations, 2);
         assert_commands(&custody.child, &[CAPABILITIES, ACCELERATORS, STATUS]);
-        assert_cleanup_finished(&custody.child);
+        assert_cleanup_finished(&custody);
     }
 }
