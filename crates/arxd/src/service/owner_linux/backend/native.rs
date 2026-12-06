@@ -11,7 +11,7 @@ use crate::{
 };
 use std::time::Instant;
 
-struct Monotonic(Instant);
+pub(in crate::service) struct Monotonic(Instant);
 impl Clock for Monotonic {
     fn now(&self) -> Duration {
         self.0.elapsed()
