@@ -254,11 +254,24 @@ fn service_sid() -> io::Result<[u32; 17]> {
     Ok(buffer)
 }
 
+/// The token user and its SID share the same Windows-filled allocation.
+struct TokenUserInfo(Vec<usize>);
+
+impl TokenUserInfo {
+    fn query(token: &OwnedHandle) -> io::Result<Self> {
+        token_buffer(token, TokenUser).map(Self)
+    }
+
+    fn sid(&self) -> PSID {
+        // SAFETY: query fills the aligned buffer with TOKEN_USER and its SID.
+        unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    }
+}
+
 fn token_user_is(token: &OwnedHandle, kind: WELL_KNOWN_SID_TYPE) -> io::Result<bool> {
-    let buffer = token_buffer(token, TokenUser)?;
-    // SAFETY: TokenUser embeds a SID pointer into the live aligned buffer.
-    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
-    Ok(unsafe { IsWellKnownSid(user.User.Sid, kind) } != 0)
+    let user = TokenUserInfo::query(token)?;
+    // SAFETY: user retains the SID allocation during the call.
+    Ok(unsafe { IsWellKnownSid(user.sid(), kind) } != 0)
 }
 
 fn token_groups(buffer: &[usize]) -> &[SID_AND_ATTRIBUTES] {
@@ -296,10 +309,17 @@ const TOKEN_SOURCE_ACCESS: u32 =
 fn integrity_rid(token: &OwnedHandle) -> io::Result<u32> {
     let buffer = token_buffer(token, TokenIntegrityLevel)?;
     // SAFETY: TokenIntegrityLevel embeds one mandatory-label SID in the live buffer.
-    let label = unsafe { &*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() };
-    let sid = label.Label.Sid;
-    must(unsafe { IsValidSid(sid) } != 0 && unsafe { *GetSidSubAuthorityCount(sid) } == 1)?;
-    Ok(unsafe { *GetSidSubAuthority(sid, 0) })
+    unsafe { single_sid_rid((*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid) }
+}
+
+/// The caller must keep the SID header and its first subauthority (if present)
+/// aligned and readable throughout the call.
+unsafe fn single_sid_rid(sid: PSID) -> io::Result<u32> {
+    // SAFETY: the caller provides the buffer, and each lookup follows its validity check.
+    unsafe {
+        must(IsValidSid(sid) != 0 && *GetSidSubAuthorityCount(sid) == 1)?;
+        Ok(*GetSidSubAuthority(sid, 0))
+    }
 }
 
 /// SCM starts `LocalService` processes at System integrity. Medium or High would
@@ -364,22 +384,15 @@ fn sid_string(sid: PSID) -> io::Result<String> {
 }
 
 fn token_user_string(token: &OwnedHandle) -> io::Result<String> {
-    let buffer = token_buffer(token, TokenUser)?;
-    // SAFETY: TokenUser embeds a SID pointer into the live aligned buffer.
-    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
-    sid_string(user.User.Sid)
+    let user = TokenUserInfo::query(token)?;
+    sid_string(user.sid())
 }
 
 fn token_owner_is_user(token: &OwnedHandle) -> io::Result<bool> {
     let owner = token_buffer(token, TokenOwner)?;
-    let user = token_buffer(token, TokenUser)?;
+    let user = TokenUserInfo::query(token)?;
     // SAFETY: both classes embed one SID pointer into their live aligned buffers.
-    Ok(unsafe {
-        EqualSid(
-            (*owner.as_ptr().cast::<TOKEN_OWNER>()).Owner,
-            (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid,
-        ) != 0
-    })
+    Ok(unsafe { EqualSid((*owner.as_ptr().cast::<TOKEN_OWNER>()).Owner, user.sid()) != 0 })
 }
 
 /// The script token's default DACL: SYSTEM and the token user only. Without it
@@ -531,11 +544,8 @@ fn restrict_token(source: &OwnedHandle, deny_only: &[PSID]) -> io::Result<OwnedH
     // An elevated administrator token defaults object ownership to
     // BUILTIN\Administrators, which is deny-only here. The script would then
     // create objects owned by a SID that grants it nothing. Own as the user.
-    let user = token_buffer(&token, TokenUser)?;
-    let owner = TOKEN_OWNER {
-        // SAFETY: TokenUser embeds a SID pointer into the live aligned buffer.
-        Owner: unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid },
-    };
+    let user = TokenUserInfo::query(&token)?;
+    let owner = TOKEN_OWNER { Owner: user.sid() };
     // SAFETY: the owner SID lives in `user`, which outlives this copying call.
     succeeded(unsafe {
         SetTokenInformation(
@@ -688,14 +698,9 @@ impl Descriptor {
         )?;
         let ace = unsafe { &*ace.cast::<SYSTEM_MANDATORY_LABEL_ACE>() };
         let sid = (&raw const ace.SidStart).cast_mut().cast();
-        must(
-            unsafe { IsValidSid(sid) } != 0
-                && unsafe {
-                    *GetSidSubAuthorityCount(sid) == 1
-                        && *GetSidSubAuthority(sid, 0) == SECURITY_MANDATORY_LOW_RID as u32
-                }
-                && ace.Mask & LABEL_NO_WRITE_UP != 0,
-        )
+        // SAFETY: the checked ACE contains SID storage and the descriptor remains live.
+        let rid = unsafe { single_sid_rid(sid) }?;
+        must(rid == SECURITY_MANDATORY_LOW_RID as u32 && ace.Mask & LABEL_NO_WRITE_UP != 0)
     }
 
     fn allowed(&self, token: &OwnedHandle, mapping: GENERIC_MAPPING) -> io::Result<u32> {
@@ -951,6 +956,27 @@ fn remove_tree(path: &Path, depth: usize, budget: &mut usize) -> io::Result<()> 
 
 struct ScHandle(SC_HANDLE);
 
+impl ScHandle {
+    fn manager(access: u32) -> io::Result<Self> {
+        // SAFETY: null names select the local machine and its active database.
+        Self::from_result(unsafe { OpenSCManagerW(null(), null(), access) })
+    }
+
+    fn service(&self, name: &[u16], access: u32) -> io::Result<Self> {
+        must(name.last() == Some(&0))?;
+        // SAFETY: name is terminated and the calling scope retains the SCM handle.
+        Self::from_result(unsafe { OpenServiceW(self.0, name.as_ptr(), access) })
+    }
+
+    fn from_result(handle: SC_HANDLE) -> io::Result<Self> {
+        if handle.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self(handle))
+        }
+    }
+}
+
 impl Drop for ScHandle {
     fn drop(&mut self) {
         // SAFETY: this SCM handle is owned by the wrapper.
@@ -958,24 +984,9 @@ impl Drop for ScHandle {
     }
 }
 
-fn scm(handle: SC_HANDLE) -> io::Result<ScHandle> {
-    if handle.is_null() {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(ScHandle(handle))
-    }
-}
-
 fn check_scm(token: &OwnedHandle, installed: &Path) -> io::Result<()> {
-    // SAFETY: fixed local SCM database and service name.
-    let manager = scm(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) })?;
-    let service = scm(unsafe {
-        OpenServiceW(
-            manager.0,
-            SERVICE_NAME.as_ptr(),
-            SERVICE_QUERY_CONFIG | READ_CONTROL,
-        )
-    })?;
+    let manager = ScHandle::manager(SC_MANAGER_CONNECT)?;
+    let service = manager.service(SERVICE_NAME, SERVICE_QUERY_CONFIG | READ_CONTROL)?;
     let security = Descriptor::object(service.0, SE_SERVICE, OWNER_SECURITY_INFORMATION)?;
     security.admin_owner()?;
 
@@ -1014,10 +1025,8 @@ fn check_scm(token: &OwnedHandle, installed: &Path) -> io::Result<()> {
     must(sid_type.dwServiceSidType == SERVICE_SID_TYPE_UNRESTRICTED)?;
 
     as_restricted(token, || {
-        denied(scm(unsafe {
-            OpenSCManagerW(null(), null(), SC_MANAGER_CREATE_SERVICE)
-        }))?;
-        let restricted = scm(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) })?;
+        denied(ScHandle::manager(SC_MANAGER_CREATE_SERVICE))?;
+        let restricted = ScHandle::manager(SC_MANAGER_CONNECT)?;
         for access in [
             SERVICE_CHANGE_CONFIG,
             SERVICE_START,
@@ -1028,9 +1037,7 @@ fn check_scm(token: &OwnedHandle, installed: &Path) -> io::Result<()> {
             WRITE_DAC,
             WRITE_OWNER,
         ] {
-            denied(scm(unsafe {
-                OpenServiceW(restricted.0, SERVICE_NAME.as_ptr(), access)
-            }))?;
+            denied(restricted.service(SERVICE_NAME, access))?;
         }
         Ok(())
     })?
@@ -1868,4 +1875,53 @@ fn admit(
             exit_code: SELF_TEST_SENTINEL,
         };
     Ok(passed.then_some(profile))
+}
+
+#[cfg(test)]
+mod ffi_tests {
+    use super::*;
+    use windows_sys::Win32::{Foundation::ERROR_INVALID_NAME, Security::WinLowLabelSid};
+
+    #[test]
+    fn token_user_info_keeps_the_user_sid_available() {
+        // SAFETY: this pseudo handle refers to the current process.
+        let token = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).unwrap();
+        let user = TokenUserInfo::query(&token).unwrap();
+        drop(token);
+        assert!(sid_string(user.sid()).unwrap().starts_with("S-1-"));
+    }
+
+    #[test]
+    fn sid_rid_requires_one_subauthority() {
+        let mut low = sid(WinLowLabelSid).unwrap();
+        let mut administrators = sid(WinBuiltinAdministratorsSid).unwrap();
+        // SAFETY: both SID buffers are aligned and were filled by CreateWellKnownSid.
+        let (rid, multiple) = unsafe {
+            (
+                single_sid_rid(low.as_mut_ptr().cast()),
+                single_sid_rid(administrators.as_mut_ptr().cast()),
+            )
+        };
+        assert_eq!(rid.unwrap(), SECURITY_MANDATORY_LOW_RID as u32);
+        assert_eq!(
+            multiple.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn scm_service_checks_termination_and_preserves_the_os_error() {
+        let manager = ScHandle::manager(SC_MANAGER_CONNECT).unwrap();
+        let name = wide("arx-guest/invalid");
+        let unterminated = manager.service(&name[..name.len() - 1], SERVICE_QUERY_CONFIG);
+        assert_eq!(
+            unterminated.err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let invalid = manager.service(&name, SERVICE_QUERY_CONFIG);
+        assert_eq!(
+            invalid.err().unwrap().raw_os_error(),
+            Some(ERROR_INVALID_NAME.cast_signed())
+        );
+    }
 }
