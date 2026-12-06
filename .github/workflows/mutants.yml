@@ -49,6 +49,7 @@ on:
           - dashboard-asset-mime
           - compose-layout
           - compose-base64-encoder
+          - guest-protocol
 permissions:
   contents: read
 concurrency:

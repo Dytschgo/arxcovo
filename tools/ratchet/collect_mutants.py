@@ -33,6 +33,7 @@ PEER_RPC_WIRE = "crates/arxd/src/cluster/consensus/peer_rpc_wire.rs"
 CLUSTER_STARTUP_PLAN = "crates/arxd/src/cluster/startup_plan.rs"
 COMPOSE_LAYOUT = "crates/arx-guest/src/compose/layout.rs"
 COMPOSE_CODEC = "crates/arx-guest/src/compose/codec.rs"
+GUEST_PROTOCOL = "crates/arx-guest/src/protocol.rs"
 VAULT_FILES_PIN = {
     VAULT_FILES: "ec9aa41804c72f16cddbd16aaf98e5313dd3ef0c6de2340e4af38023f93fb01a",
 }
@@ -535,6 +536,23 @@ SCOPES = {
         "covers": "Standard padded RFC 4648 Base64 output from encode_base64",
         "shards": 2,
         "platform": LINUX,
+    },
+    "guest-protocol": {
+        "package": "arx-guest",
+        "files": [GUEST_PROTOCOL],
+        "tests": [],
+        "lib_tests": "protocol::tests::",
+        # The EOF writer mutant would include appended tests in its inventory diff.
+        "include_re": mutation_labels(
+            GUEST_PROTOCOL,
+            "read_frame|read_bounded_frame|read_payload|read_bounded_payload|Payload::json|"
+            "read_retrying_interrupts|read_remaining|decode|peek_tag|write_frame|"
+            "<impl Message for Request>::validate|<impl Message for Response>::validate|"
+            "validate_hello|validate_id|deserialize_exit_code",
+        ),
+        "covers": "Guest frame bounds, transport and JSON decoding, handshake and field validation",
+        "shards": 4,
+        "platform": WINDOWS,
     },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
