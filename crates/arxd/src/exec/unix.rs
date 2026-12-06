@@ -13,14 +13,14 @@ use std::{
     ffi::CString,
     io::Read,
     os::{
-        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
         unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
     },
     process::{Command, Stdio},
     time::Instant,
 };
 #[cfg(target_os = "linux")]
-use std::{fs::File, io::Write};
+use std::{fs::File, io::Write, os::fd::FromRawFd};
 
 fn errno() -> std::io::Error {
     std::io::Error::last_os_error()
