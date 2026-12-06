@@ -362,9 +362,14 @@ owner profile and a legacy dedicated profile:
    Windows owner record until uninstall has resolved any batch-logon-right
    provenance. Preserve activity/state data, workspaces, client files and
    credentials. Do not edit or migrate the old config into a new profile.
-3. Run `service install`, then configure exactly one profile under the same
-   installing-owner login. Windows owner setup uses the `--owner-sid` example
-   in [Windows](#windows). Linux standalone owner setup is standard-only:
+3. Run `service install`, then configure the intended profile. For a Windows
+   SID change, use the incoming owner's login after completing steps 1 and 2.
+   Have the incoming owner create their private client config in an unelevated
+   session, then run `service configure --owner-sid` in an elevated shell under
+   that same incoming login. Use the client configuration and service setup
+   steps in [Windows](#windows). If the protected binary directory was retained,
+   verify its ACL and the installed binary against the approved pin before
+   reinstalling the service. Linux standalone owner setup is standard-only:
 
    ```sh
    sudo /usr/local/libexec/arxcovo/arxd service configure \

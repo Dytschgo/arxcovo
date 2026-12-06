@@ -154,11 +154,11 @@ Run the lookup for `arxcovo`, `arxd-cluster`, `arxd-operator`, and
   is the shell `account()` reads, is non-empty and does not end in `nologin`
   or `false`. `id <account>` shows that same UID. An empty files lookup
   beside an NSS line is an NSS-only account.
-- If wrong: for `arxcovo` or `<your-login>`, the complete command in Linux
-  host step 5 prints `arxd: service-identity` (exit 3). For `arxd-operator`,
-  that configure command has no token; the complete command in Linux host
-  step 6c prints `arxd: cluster-config-account` (exit 3). The same step 6c
-  token covers an invalid `arxd-cluster` or build account (`resolve`).
+- If wrong for `<your-login>`, Linux host step 5 refuses the standalone owner
+  identity with `arxd: service-identity` (exit 3). For cluster setup, step 6c
+  reports `arxd: cluster-config-account` (exit 3) for an invalid
+  `arxd-operator` or `arxd-cluster`. Check `arxcovo` before running the
+  cluster build-profile configure command in step 6d.
 
 **Build account and `arxd-cluster` are outside `sudo`, `wheel`, and GID 0.**
 
@@ -168,14 +168,11 @@ Run the lookup for `arxcovo`, `arxd-cluster`, `arxd-operator`, and
   exists, neither list contains that line's field 3. Ubuntu and Debian often
   have no `wheel` group; a missing `wheel` line is the prepared case
   (`getgrnam_r` treats a missing group as not administrative).
-- If wrong: the complete command in Linux host step 6c prints
-  `arxd: cluster-config-account` (exit 3). An administrative build account
-  on the complete step 5 command with `--rights standard` prints
-  `arxd: service-rights` (exit 3), from `config.rs` `execution_preflight`.
-  An administrative `arxd-cluster` is refused by `config.rs` `from_request`
-  with `arxd: service-identity` (exit 3). Step 6d uses a separate
-  cluster-private `--build-account` configuration; it does not append options
-  to step 5.
+- If wrong, correct the cluster accounts before running steps 6c and 6d.
+  Step 6c checks the cluster service account. Step 6d checks the separate
+  `--build-account arxcovo` configuration with standard rights. Standalone
+  step 5 checks the eligible installing owner, who may belong to `sudo` or
+  `wheel` under the standard-rights owner profile.
 
 **`arxd-cluster` primary GID matches the installation file.**
 
