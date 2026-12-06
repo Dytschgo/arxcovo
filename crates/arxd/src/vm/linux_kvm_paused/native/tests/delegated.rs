@@ -8,7 +8,7 @@ use crate::vm::{
     Id, VmPolicy,
     linux_bootstrap::native::exec_fixture,
     linux_kvm_worker::{
-        Disposition, FileKey, JournalAuthority, Observer, Owner, Receipt, Supervisor,
+        Cause, Disposition, FileKey, JournalAuthority, Observer, Owner, Receipt, Supervisor,
     },
     linux_test_admission::{
         Counts, Cpus, HostSample, Owner as InstallingOwner, Peak, Rate, Refusal, ScopeAccounting,
@@ -116,18 +116,18 @@ fn qualified_bootstrap_fixture() {
         progress.as_deref(),
     ) {
         Ok(never) => match never {},
-        // Remain the original live leaf member long enough for the parent
-        // to observe exact membership after the injected foreign task leaves.
         Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+            ) =>
+        {
             if progress
                 .as_ref()
                 .is_some_and(|dir| dir.join("ready-sent").exists())
-                && matches!(
-                    error.kind(),
-                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
-                ) =>
-        {
-            thread::sleep(HOLD);
+            {
+                thread::sleep(HOLD);
+            }
         }
         Err(error) => panic!("fixture handshake: {error}"),
     }
@@ -294,9 +294,12 @@ fn process_status(dir: &File) -> String {
     process::read_text(process::held(dir, "status", OFlags::RDONLY).unwrap(), 65536).unwrap()
 }
 
+type PermitHook = (usize, Box<dyn FnOnce()>);
+
 #[derive(Default)]
 struct Switches {
     writer_epoch: Cell<Option<Id>>,
+    attest_fail: Cell<bool>,
     no_filter: Cell<bool>,
     no_affinity: Cell<bool>,
     delay_ready: Cell<bool>,
@@ -305,6 +308,7 @@ struct Switches {
     watchdog_armed: Cell<bool>,
     prior_anchor: RefCell<Option<(AttemptId, Scope)>>,
     confirmed_absent: Cell<bool>,
+    permit_hook: RefCell<Option<PermitHook>>,
 }
 
 struct Provider {
@@ -323,12 +327,29 @@ impl ControlFence for Provider {
     type Permit<'a> = ();
 
     fn permit(&self) -> Result<(), Refusal> {
+        let fire = {
+            let mut slot = self.switches.permit_hook.borrow_mut();
+            match slot.as_mut() {
+                Some((remaining, _)) if *remaining > 0 => {
+                    *remaining -= 1;
+                    None
+                }
+                Some(_) => slot.take().map(|(_, hook)| hook),
+                None => None,
+            }
+        };
+        if let Some(hook) = fire {
+            hook();
+        }
         Ok(())
     }
 }
 
 impl InstalledQualifier for Provider {
     fn owner_scope(&self) -> Result<InstalledOwnerScope, Error> {
+        if self.switches.attest_fail.get() {
+            return Err(Error::Stale);
+        }
         let mut owner = self.owner;
         if let Some(epoch) = self.switches.writer_epoch.get() {
             owner.writer_epoch = epoch;
@@ -660,6 +681,29 @@ impl Fixture {
         self.delegated.join(self.plan.attempt.leaf())
     }
 
+    /// Report only structured allowlisted fields on timeout; never log raw
+    /// attempt JSON records or plan challenges.
+    fn diagnostic_summary(&self) -> String {
+        let (evidence, charged) = self.evidence();
+        let phase = evidence["phase"].as_str().unwrap_or("unknown");
+        let gate = evidence["gate"].as_str().unwrap_or("unknown");
+        let disposition = evidence["terminal"]["disposition"]
+            .as_str()
+            .unwrap_or("none");
+        let cause_value = if evidence["terminal"]["cause"].is_null() {
+            &evidence["stop"]["cause"]
+        } else {
+            &evidence["terminal"]["cause"]
+        };
+        let cause = cause_value
+            .as_str()
+            .or_else(|| cause_value.get("Peer").and_then(Value::as_str))
+            .unwrap_or("none");
+        format!(
+            "phase={phase}, gate={gate}, charged={charged}, disposition={disposition}, cause={cause}"
+        )
+    }
+
     async fn until(&self, actor: &mut Actor, phase: &str) {
         let until = Instant::now() + HOLD;
         loop {
@@ -670,7 +714,7 @@ impl Fixture {
             assert!(
                 Instant::now() < until,
                 "stalled before {phase}: {}",
-                self.evidence().0
+                self.diagnostic_summary()
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -685,7 +729,7 @@ impl Fixture {
             assert!(
                 Instant::now() < until,
                 "cleanup stalled: {}",
-                self.evidence().0
+                self.diagnostic_summary()
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -748,19 +792,52 @@ async fn native_gates_refuse_writer_turnover_and_missing_live_evidence() {
             _ => unreachable!(),
         }
         fixture.until(&mut actor, "Stopping").await;
-        fixture.switches.writer_epoch.set(None);
         let before_birth = phase == "LeafBound";
         assert_eq!(fixture.switches.watchdog_armed.get(), !before_birth);
         assert_eq!(fixture.evidence().0["child"].is_null(), before_birth);
-        assert_eq!(
-            fixture.finish(&mut actor).await.disposition(),
-            if after_go {
-                Disposition::Failed
-            } else {
-                Disposition::Undispatched
+        if switch == "epoch" {
+            // Keep the retired writer epoch retired through exit and settlement:
+            // group signaling stays withheld, the original pidfd is still reaped,
+            // unresolved leaf ownership stays charged, and the supervisor is not wedged.
+            let receipt = fixture.finish(&mut actor).await;
+            assert_eq!(receipt.disposition(), Disposition::Quarantined);
+            assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+            if !before_birth {
+                let until = Instant::now() + HOLD;
+                while fixture.evidence().0["reap"].is_null() {
+                    assert_eq!(actor.step().unwrap(), Some(receipt));
+                    assert!(
+                        Instant::now() < until,
+                        "reap stalled: {}",
+                        fixture.diagnostic_summary()
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(fixture.evidence().0["reap"]["code"], "Exited");
             }
-        );
-        assert!(!fixture.leaf().exists());
+            assert!(fixture.evidence().1);
+            assert!(!fixture.switches.confirmed_absent.get());
+            assert!(fixture.leaf().exists());
+            let mut next_plan = fixture.plan.clone();
+            next_plan.attempt = AttemptId([0xaa; 16]);
+            next_plan.claim = [0xbb; 16];
+            assert_eq!(
+                actor.start(next_plan, Instant::now() + HOLD).err(),
+                Some(Error::Capacity)
+            );
+            // Fixture teardown, after verifying the actor never removed the leaf.
+            std::fs::remove_dir(fixture.leaf()).unwrap();
+        } else {
+            assert_eq!(
+                fixture.finish(&mut actor).await.disposition(),
+                if after_go {
+                    Disposition::Failed
+                } else {
+                    Disposition::Undispatched
+                }
+            );
+            assert!(!fixture.leaf().exists());
+        }
     }
 }
 
@@ -844,10 +921,56 @@ async fn native_new_boot_recovery_keeps_charge_until_prior_anchor_absence() {
     fixture.switches.release_ack_lost.set(true);
     assert_eq!(actor.replay(id).unwrap(), None);
     assert!(fixture.evidence().1);
+    // Transient current-scope attestation loss must leave the outstanding
+    // prior-boot release intent pending and charged rather than quarantining.
+    fixture.switches.attest_fail.set(true);
+    assert_eq!(actor.replay(id).unwrap(), None);
+    assert!(fixture.evidence().1);
+    assert_ne!(fixture.evidence().0["phase"], "Terminal");
+    assert!(!fixture.switches.confirmed_absent.get());
+    fixture.switches.attest_fail.set(false);
     let receipt = actor.replay(id).unwrap().unwrap();
     assert_eq!(receipt.disposition(), Disposition::RecoveredRelease);
     assert!(fixture.switches.confirmed_absent.get());
     assert!(!fixture.evidence().1);
     assert_eq!(actor.replay(id).unwrap(), Some(receipt));
     assert_eq!(actor.next_housekeeping(None).unwrap(), None);
+}
+
+#[tokio::test]
+#[ignore = "needs an owning actor, a disposable delegated cgroup2 and fs-verity scratch"]
+async fn native_same_boot_recovery_foreign_between_bind_and_populated_quarantines() {
+    let fixture = Fixture::new(test_delegation());
+    let mut actor = fixture.open();
+    let observer = fixture.launch(&mut actor);
+    fixture.until(&mut actor, "LeafBound").await;
+    drop(observer);
+    drop(actor);
+
+    let leaf = fixture.leaf();
+    let mut foreign = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let foreign_pid = foreign.id().to_string();
+    let target_procs = leaf.join("cgroup.procs");
+    // In replay(LeafBound): permit #0 = attest_scope, #1 = reconcile_holds,
+    // #2 = bind_leaf (empty), #3 = populated (inject foreign right before!).
+    *fixture.switches.permit_hook.borrow_mut() = Some((
+        3,
+        Box::new(move || {
+            std::fs::write(&target_procs, &foreign_pid).unwrap();
+        }),
+    ));
+
+    let mut actor = fixture.open();
+    let id = fixture.plan.attempt;
+    let receipt = actor.replay(id).unwrap().unwrap();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+    assert!(foreign.try_wait().unwrap().is_none());
+    foreign.kill().unwrap();
+    foreign.wait().unwrap();
+    assert_eq!(actor.replay(id).unwrap(), Some(receipt));
+    assert!(fixture.evidence().1);
+    assert!(!fixture.switches.confirmed_absent.get());
+    assert!(leaf.exists());
+    std::fs::remove_dir(leaf).unwrap();
 }

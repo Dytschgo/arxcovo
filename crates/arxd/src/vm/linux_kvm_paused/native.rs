@@ -7,12 +7,17 @@ mod process;
 mod tests;
 
 use std::{
+    collections::HashMap,
     ffi::CString,
     fs::File,
     io,
     os::{
         fd::{AsFd, OwnedFd},
         unix::net::UnixStream,
+    },
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
     },
     task::Poll,
     time::{Duration, Instant as HostInstant},
@@ -49,9 +54,9 @@ use crate::{
         },
         linux_kvm_seccomp::QUALIFIER_POLICY_SHA256,
         linux_kvm_worker::{
-            Asset, AttemptId, Digest, Error, ExecIdentity, GoDelivery, Kill, LeafBinding,
-            LeafCreation, LeafKey, Limits, Plan, ProcessKey, ProcessState, Ready, Reap, Scope,
-            Spawn, SupervisorQualifierHost, Wait, WaitCode, WorkerBinding, WorkerPoll,
+            Asset, AttemptId, Digest, DirectoryKey, Error, ExecIdentity, GoDelivery, Kill,
+            LeafBinding, LeafCreation, LeafKey, Limits, Plan, ProcessKey, ProcessState, Ready,
+            Reap, Scope, Spawn, SupervisorQualifierHost, Wait, WaitCode, WorkerBinding, WorkerPoll,
             WorkerReport, observe_prelaunch,
         },
         linux_test_admission::{
@@ -221,6 +226,7 @@ pub(in crate::vm) struct NativeQualifierHost<E: InstalledQualifier> {
     process: Process,
     attempt_cancel: Shutdown,
     never_created: Option<AttemptId>,
+    foreign_leaves: HashMap<(u64, u64, u64), Arc<AtomicBool>>,
     poisoned: bool,
 }
 
@@ -253,6 +259,7 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
             process: Process::Empty,
             attempt_cancel: Shutdown::default(),
             never_created: None,
+            foreign_leaves: HashMap::new(),
             poisoned: false,
         })
     }
@@ -507,6 +514,29 @@ enum ImageStage {
     Qemu,
 }
 
+fn foreign_flag(
+    leaves: &mut HashMap<(u64, u64, u64), Arc<AtomicBool>>,
+    directory: DirectoryKey,
+) -> Arc<AtomicBool> {
+    leaves
+        .entry((directory.mount, directory.device, directory.inode))
+        .or_default()
+        .clone()
+}
+
+fn clear_clean_foreign_flag(
+    leaves: &mut HashMap<(u64, u64, u64), Arc<AtomicBool>>,
+    directory: DirectoryKey,
+) {
+    let key = (directory.mount, directory.device, directory.inode);
+    if leaves
+        .get(&key)
+        .is_some_and(|flag| !flag.load(Ordering::Acquire))
+    {
+        leaves.remove(&key);
+    }
+}
+
 fn scope_digest(scope: &ScopeIdentity) -> Digest {
     let mut digest = Sha256::new();
     for id in [
@@ -667,15 +697,16 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
     }
 
     fn create_leaf(&mut self, scope: &Scope, name: &str, limits: Limits) -> LeafCreation<Leaf> {
-        let prepared = (|| {
-            let permit = self.enrolled.permit().ok()?;
-            let actual = self.scope().ok()?;
-            if actual.journal != *scope || !leaf::attempt_name(name) {
-                return None;
-            }
-            Some((permit, leaf::parent(&self.cgroup, scope).ok()?, actual))
-        })();
-        let Some((permit, parent, actual)) = prepared else {
+        let Ok(permit) = self.enrolled.permit() else {
+            return LeafCreation::NeverCreated;
+        };
+        let Ok(actual) = self.scope() else {
+            return LeafCreation::NeverCreated;
+        };
+        if actual.journal != *scope || !leaf::attempt_name(name) {
+            return LeafCreation::NeverCreated;
+        }
+        let Ok(parent) = leaf::parent(&self.cgroup, scope) else {
             return LeafCreation::NeverCreated;
         };
         match leaf::create(&parent, name) {
@@ -690,8 +721,17 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         let Ok(key) = self.leaf_key(scope, &fd, name, limits, &permit, Gate::Install) else {
             return LeafCreation::Unknown;
         };
-        let leaf = Leaf::new(name, fd, key, actual);
-        if leaf.populated().ok() != Some(false) || leaf.members(None).ok() != Some(Members::Empty) {
+        let leaf = Leaf::with_foreign(
+            name,
+            fd,
+            key,
+            actual,
+            foreign_flag(&mut self.foreign_leaves, key.directory),
+        );
+        if leaf.foreign()
+            || leaf.populated().ok() != Some(false)
+            || leaf.members(None).ok() != Some(Members::Empty)
+        {
             return LeafCreation::Unknown;
         }
         LeafCreation::Bound(leaf, key)
@@ -703,37 +743,8 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         name: &str,
         expected: Option<LeafKey>,
     ) -> LeafBinding<Leaf> {
-        let rebind = (|| {
-            let permit = self.enrolled.permit().map_err(|_| Error::Stale)?;
-            let actual = self.scope()?;
-            if actual.journal != *scope || !leaf::attempt_name(name) {
-                return Err(Error::Stale);
-            }
-            let parent = leaf::parent(&self.cgroup, scope)?;
-            let fd = match leaf::open_dir(&parent, name) {
-                Ok(fd) => fd,
-                Err(Errno::NOENT) => return Ok(LeafBinding::Missing),
-                Err(_) => return Err(Error::Stale),
-            };
-            let Some(key) = expected else {
-                return Ok(LeafBinding::Collision);
-            };
-            if leaf::key(&fd)? != key.directory {
-                return Ok(LeafBinding::Collision);
-            }
-            let observed =
-                self.leaf_key(scope, &fd, name, key.limits, &permit, Gate::BeforeBirth)?;
-            if observed != key {
-                return Err(Error::Stale);
-            }
-            let leaf = Leaf::new(name, fd, key, actual);
-            // Restart cannot invent parentage for a surviving numeric PID.
-            match (leaf.members(None), leaf.populated()) {
-                (Ok(Members::Empty), Ok(false)) => Ok(LeafBinding::Exact(leaf)),
-                _ => Err(Error::Stale),
-            }
-        })();
-        rebind.unwrap_or(LeafBinding::Unknown)
+        self.bind_leaf_inner(scope, name, expected)
+            .unwrap_or(LeafBinding::Unknown)
     }
 
     fn clone_gated(
@@ -1110,6 +1121,7 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
                 Ok(Kill::UncertainCause)
             }
             Members::Foreign | Members::Empty => {
+                leaf.mark_foreign();
                 current.contain_child(birth, &owner);
                 Ok(Kill::ForeignMembership)
             }
@@ -1124,7 +1136,12 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
                     return Ok(Kill::ForeignMembership);
                 }
                 if latest != Members::Exact {
-                    return Err(Error::Stale);
+                    if !live(&current.child).map_err(|_| Error::Stale)? {
+                        return Ok(Kill::UncertainCause);
+                    }
+                    leaf.mark_foreign();
+                    current.contain_child(birth, &owner);
+                    return Ok(Kill::ForeignMembership);
                 }
                 if birth.check(&current.child, &owner).is_err() {
                     return Ok(Kill::UncertainCause);
@@ -1194,10 +1211,23 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         } else {
             leaf.members(None).ok()?
         };
+        if leaf.foreign() {
+            return None;
+        }
         match (leaf.populated().ok()?, members) {
             (false, Members::Empty) => Some(false),
             (true, _) => Some(true),
             _ => None,
+        }
+    }
+
+    fn retire_quarantined(&mut self, attempt: AttemptId) {
+        if let Process::Child(current) = &mut self.process
+            && current.binding.attempt == attempt
+            && (current.receipt.is_some() || current.birth.is_none())
+        {
+            current.close();
+            self.process = Process::Empty;
         }
     }
 
@@ -1273,34 +1303,104 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
     }
 
     fn remove_if_same_empty(&mut self, scope: &Scope, name: &str, key: LeafKey) -> bool {
-        let result = (|| {
-            let _permit = self.enrolled.permit().ok()?;
-            let actual = self.scope().ok()?;
-            if actual.journal != *scope {
-                return None;
-            }
-            let parent = leaf::parent(&self.cgroup, scope).ok()?;
-            if !leaf::attempt_name(name) || key.cpu_policy.is_none() {
-                return None;
-            }
-            let fd = match leaf::open_dir(&parent, name) {
-                Ok(fd) => fd,
-                Err(Errno::NOENT) => return Some(true),
-                Err(_) => return None,
-            };
-            let leaf = Leaf::new(name, fd, key, actual);
-            leaf.rebind(&self.cgroup, scope).ok()?;
-            if leaf.populated().ok()? || leaf.members(None).ok()? != Members::Empty {
-                return None;
-            }
-            leaf::remove(&parent, name).ok()?;
-            Some(matches!(leaf::open_dir(&parent, name), Err(Errno::NOENT)))
-        })();
-        result == Some(true)
+        self.remove_if_same_empty_inner(scope, name, key) == Some(true)
     }
 }
 
 impl<E: InstalledQualifier> NativeQualifierHost<E> {
+    fn bind_leaf_inner(
+        &mut self,
+        scope: &Scope,
+        name: &str,
+        expected: Option<LeafKey>,
+    ) -> Result<LeafBinding<Leaf>, Error> {
+        let permit = self.enrolled.permit().map_err(|_| Error::Stale)?;
+        let actual = self.scope()?;
+        if actual.journal != *scope || !leaf::attempt_name(name) {
+            return Err(Error::Stale);
+        }
+        let parent = leaf::parent(&self.cgroup, scope)?;
+        let fd = match leaf::open_dir(&parent, name) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(LeafBinding::Missing),
+            Err(_) => return Err(Error::Stale),
+        };
+        let Some(key) = expected else {
+            return Ok(LeafBinding::Collision);
+        };
+        if leaf::key(&fd)? != key.directory {
+            return Ok(LeafBinding::Collision);
+        }
+        let leaf = Leaf::with_foreign(
+            name,
+            fd,
+            key,
+            actual,
+            foreign_flag(&mut self.foreign_leaves, key.directory),
+        );
+        // Latch any foreign or oversized membership before resource validation.
+        if leaf.foreign() || leaf.members(None).ok() != Some(Members::Empty) {
+            return Err(Error::Stale);
+        }
+        let observed = self.leaf_key(
+            scope,
+            &leaf.fd,
+            name,
+            key.limits,
+            &permit,
+            Gate::BeforeBirth,
+        )?;
+        if observed != key {
+            return Err(Error::Stale);
+        }
+        // Restart cannot invent parentage for a surviving numeric PID.
+        match (leaf.members(None), leaf.populated()) {
+            (Ok(Members::Empty), Ok(false)) if !leaf.foreign() => Ok(LeafBinding::Exact(leaf)),
+            _ => Err(Error::Stale),
+        }
+    }
+
+    fn remove_if_same_empty_inner(
+        &mut self,
+        scope: &Scope,
+        name: &str,
+        key: LeafKey,
+    ) -> Option<bool> {
+        let _permit = self.enrolled.permit().ok()?;
+        let actual = self.scope().ok()?;
+        if actual.journal != *scope {
+            return None;
+        }
+        let parent = leaf::parent(&self.cgroup, scope).ok()?;
+        if !leaf::attempt_name(name) || key.cpu_policy.is_none() {
+            return None;
+        }
+        let fd = match leaf::open_dir(&parent, name) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Some(true),
+            Err(_) => return None,
+        };
+        let leaf = Leaf::with_foreign(
+            name,
+            fd,
+            key,
+            actual,
+            foreign_flag(&mut self.foreign_leaves, key.directory),
+        );
+        if leaf.foreign() {
+            return None;
+        }
+        leaf.rebind(&self.cgroup, scope).ok()?;
+        if leaf.populated().ok()? || leaf.members(None).ok()? != Members::Empty || leaf.foreign() {
+            return None;
+        }
+        leaf::remove(&parent, name).ok()?;
+        let removed = matches!(leaf::open_dir(&parent, name), Err(Errno::NOENT));
+        if removed {
+            clear_clean_foreign_flag(&mut self.foreign_leaves, key.directory);
+        }
+        Some(removed)
+    }
     fn record_spawn(
         &mut self,
         outcome: SpawnOutcome<Child, UncertainSpawn>,

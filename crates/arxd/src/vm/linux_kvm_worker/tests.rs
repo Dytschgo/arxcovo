@@ -158,6 +158,8 @@ enum Fault {
     PidReused,
     HiddenProcfs,
     UnitRebound,
+    AttestUnavailable,
+    PopulatedForeign,
     LostEnrollment,
     ReleaseBlocked,
     ReleaseAckLost,
@@ -212,6 +214,7 @@ struct Host {
     db: PathBuf,
     issuer: u64,
     report: Option<WorkerReport>,
+    leaf_foreign: Cell<bool>,
 }
 
 impl Host {
@@ -244,6 +247,9 @@ impl SupervisorQualifierHost for Host {
     type Child = Task;
 
     fn attest_scope(&mut self) -> Result<Scope, Error> {
+        if self.fault(Fault::AttestUnavailable) {
+            return Err(Error::Stale);
+        }
         let mut scope = self.kernel.borrow().scope.clone();
         if self.fault(Fault::UnitRebound) {
             scope.invocation = [70; 16];
@@ -287,6 +293,8 @@ impl SupervisorQualifierHost for Host {
     ) -> LeafBinding<Self::Leaf> {
         assert_eq!(scope, &self.kernel.borrow().scope);
         assert_eq!(name, ID.leaf());
+        // Model a fresh temporary leaf handle constructed on each replay.
+        self.leaf_foreign.set(false);
         match self.kernel.borrow().leaf {
             Some(leaf) if Some(leaf) == key => LeafBinding::Exact(leaf),
             Some(_) => LeafBinding::Collision,
@@ -456,7 +464,7 @@ impl SupervisorQualifierHost for Host {
     }
 
     fn foreign_membership(&self, _: &Self::Leaf) -> bool {
-        false
+        self.leaf_foreign.get()
     }
 
     fn try_reap(&mut self, child: &Self::Child) -> Wait {
@@ -486,6 +494,10 @@ impl SupervisorQualifierHost for Host {
     fn populated(&mut self, leaf: &Self::Leaf) -> Option<bool> {
         assert_eq!(self.kernel.borrow().leaf, Some(*leaf));
         self.audit(Effect::Empty, Some(leaf.directory));
+        if self.fault(Fault::PopulatedForeign) {
+            self.leaf_foreign.set(true);
+            return Some(true);
+        }
         if self.fault(Fault::EventsMalformed) {
             return None;
         }
@@ -629,6 +641,7 @@ impl Fixture {
             db: self.directory.path().join("attempts.sqlite3"),
             issuer: self.issuer,
             report: None,
+            leaf_foreign: Cell::new(false),
         }
     }
 
@@ -1661,4 +1674,120 @@ async fn cleanup_timeout_returns_unconfirmed_and_leaves_parent_custody_running()
     assert_eq!(fx.finish().disposition(), Disposition::Failed);
     fx.assert_count(Effect::Release, 1);
     fx.assert_count(Effect::Remove, 1);
+}
+
+#[test]
+fn same_boot_recovery_foreign_between_bind_and_populated_is_sticky_across_write_faults() {
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.to(Phase::LeafBound);
+    fx.restart(false);
+
+    // bind_leaf sees an empty leaf; populated observes a foreign member.
+    // Even if the quarantine journal write fails AND the foreign member departs
+    // before the next replay, the attempt cannot finish Undispatched or release.
+    fx.fault(Fault::PopulatedForeign);
+    fx.actor()
+        .journal
+        .fault(Phase::Terminal, CommitFault::Before);
+    assert_eq!(fx.actor().replay(ID), Err(Error::Storage));
+    fx.assert_no_release();
+
+    fx.clear(Fault::PopulatedForeign);
+    let receipt = fx.actor().replay(ID).unwrap().unwrap();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+    assert_eq!(fx.actor().replay(ID).unwrap(), Some(receipt));
+    fx.assert_no_release();
+}
+
+#[test]
+fn permanent_scope_turnover_withholds_group_kill_reaps_child_and_unwedges_supervisor() {
+    // Case 1: identified child awaiting Go exits after channel close while scope stays retired.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.to(Phase::Ready);
+    fx.fault(Fault::UnitRebound);
+    fx.fault(Fault::WorkerDead);
+    fx.fault(Fault::WaitBlocked);
+    fx.to(Phase::Stopping);
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+    fx.assert_count(Effect::Kill, 0);
+    fx.assert_count(Effect::Wait, 0);
+
+    // Child exits on channel close; original parent reaps it without group signaling.
+    fx.kernel.borrow_mut().task.as_mut().unwrap().zombie = true;
+    fx.fault(Fault::Exited);
+    fx.clear(Fault::WaitBlocked);
+    assert_eq!(fx.step(), Some(receipt));
+    assert_eq!(fx.step(), Some(receipt));
+    let reap = fx.record().reap.unwrap();
+    assert_eq!(reap.code, WaitCode::Exited);
+    assert!(fx.kernel.borrow().task.is_none());
+    fx.assert_count(Effect::Kill, 0);
+    fx.assert_count(Effect::Wait, 1);
+    fx.assert_no_release();
+
+    // Supervisor is no longer wedged as Busy; capacity enforcement still holds the charge.
+    let mut next_plan = plan();
+    next_plan.attempt = AttemptId([2; 16]);
+    next_plan.claim = [20; 16];
+    assert_eq!(
+        fx.actor().start(next_plan, Instant::now() + SETUP).err(),
+        Some(Error::Capacity)
+    );
+
+    // Case 2: child already exited before first Stopping tick reaps immediately without Kill.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.to(Phase::Ready);
+    fx.fault(Fault::UnitRebound);
+    fx.fault(Fault::WorkerDead);
+    fx.fault(Fault::Exited);
+    fx.kernel.borrow_mut().task.as_mut().unwrap().zombie = true;
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+    assert_eq!(fx.record().reap.unwrap().code, WaitCode::Exited);
+    fx.assert_count(Effect::Kill, 0);
+    fx.assert_count(Effect::Wait, 1);
+    fx.assert_no_release();
+}
+
+#[test]
+fn prior_boot_release_intent_survives_transient_attestation_loss() {
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.to(Phase::Ready);
+    fx.restart(true);
+
+    fx.fault(Fault::ReleaseAckLost);
+    assert_eq!(fx.actor().replay(ID).unwrap(), None);
+    assert!(fx.charged());
+    fx.assert_count(Effect::Release, 1);
+
+    // Transient attestation loss must keep the outstanding prior-boot release
+    // intent pending and charged with zero effects (never terminal Quarantined).
+    fx.fault(Fault::AttestUnavailable);
+    assert_eq!(fx.actor().replay(ID).unwrap(), None);
+    fx.restart(false);
+    assert_eq!(fx.actor().replay(ID).unwrap(), None);
+    assert!(fx.charged());
+    assert_eq!(fx.actor().open_attempt().unwrap(), Some(ID));
+    fx.assert_count(Effect::Release, 1);
+    fx.assert_count(Effect::VerifyReleased, 0);
+    fx.assert_count(Effect::Remove, 0);
+
+    // Once current-boot custody returns, reconciliation completes and releases charge.
+    fx.clear(Fault::AttestUnavailable);
+    fx.clear(Fault::ReleaseAckLost);
+    let receipt = fx.actor().replay(ID).unwrap().unwrap();
+    assert_eq!(receipt.disposition(), Disposition::RecoveredRelease);
+    assert!(!fx.charged());
+    assert_eq!(fx.actor().next_housekeeping(None).unwrap(), None);
+    fx.assert_count(Effect::Release, 1);
+    fx.assert_count(Effect::VerifyReleased, 1);
+    fx.assert_count(Effect::Remove, 0);
 }

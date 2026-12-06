@@ -23,7 +23,7 @@ use crate::vm::{
     linux_test_admission::{Hierarchy, HostSample, Peak, ResourceCheck, ScopeRole, Sharing},
 };
 
-use super::process::{invalid, read_text};
+use super::process::{invalid, read_bounded, read_text};
 
 pub(in crate::vm) struct Resources {
     pub(in crate::vm) generation: u64,
@@ -237,13 +237,19 @@ pub(super) fn validate<T>(
 }
 
 impl Leaf {
-    pub(super) fn new(name: &str, fd: File, key: LeafKey, scope: ReservationScope) -> Self {
+    pub(super) fn with_foreign(
+        name: &str,
+        fd: File,
+        key: LeafKey,
+        scope: ReservationScope,
+        foreign: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             name: name.into(),
             fd,
             key,
             scope,
-            foreign: Arc::default(),
+            foreign,
         }
     }
 
@@ -258,7 +264,11 @@ impl Leaf {
     }
 
     pub(super) fn foreign(&self) -> bool {
-        self.foreign.load(Ordering::Relaxed)
+        self.foreign.load(Ordering::Acquire)
+    }
+
+    pub(super) fn mark_foreign(&self) {
+        self.foreign.store(true, Ordering::Release);
     }
 
     pub(super) fn rebind(&self, root: &File, scope: &Scope) -> Result<File, Error> {
@@ -293,12 +303,19 @@ impl Leaf {
             .parse::<u64>()
             .map_err(|_| invalid())?;
         let members = if descendants == 0 {
-            classify_members(&self.read("cgroup.procs")?, pid)?
+            let procs = read_bounded(
+                open_component(&self.fd, "cgroup.procs", OFlags::RDONLY)?,
+                4096,
+            )?;
+            classify_procs(&procs.bytes, procs.truncated, pid)?
         } else {
             Members::Foreign
         };
         if members == Members::Foreign {
-            self.foreign.store(true, Ordering::Relaxed);
+            self.mark_foreign();
+        }
+        if self.foreign() {
+            return Ok(Members::Foreign);
         }
         Ok(members)
     }
@@ -327,12 +344,41 @@ fn field<'a>(text: &'a str, key: &str) -> io::Result<&'a str> {
     Ok(value)
 }
 
+fn classify_procs(bytes: &[u8], truncated: bool, exact: Option<u32>) -> io::Result<Members> {
+    if !truncated {
+        let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+        return classify_members(text, exact);
+    }
+    // Preserve the bounded read while classifying conclusive foreign PIDs from
+    // the prefix, and conservatively quarantine any over-limit cgroup.procs
+    // listing so overflowed membership evidence is never discarded.
+    if let Some(end) = bytes.iter().rposition(|&b| b == b'\n') {
+        let mut seen_exact = false;
+        for line in bytes[..end].split(|&b| b == b'\n') {
+            if let Some(pid) = std::str::from_utf8(line)
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&pid| pid > 0)
+            {
+                if Some(pid) != exact || seen_exact {
+                    return Ok(Members::Foreign);
+                }
+                seen_exact = true;
+            }
+        }
+    }
+    Ok(Members::Foreign)
+}
+
 fn classify_members(pids: &str, exact: Option<u32>) -> io::Result<Members> {
     let mut ids = pids.lines();
     let Some(first) = ids.next() else {
         return Ok(Members::Empty);
     };
     let first = first.parse::<u32>().map_err(|_| invalid())?;
+    if first == 0 {
+        return Err(invalid());
+    }
     if Some(first) == exact && ids.next().is_none() {
         Ok(Members::Exact)
     } else {
@@ -343,14 +389,50 @@ fn classify_members(pids: &str, exact: Option<u32>) -> io::Result<Members> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Seek, SeekFrom};
 
     #[test]
     fn only_the_original_child_and_no_descendants_permit_group_kill() {
         assert_eq!(classify_members("12\n", Some(12)).unwrap(), Members::Exact);
-        for pids in ["12\n13\n", "13\n"] {
+        for pids in ["12\n13\n", "13\n", "12\n12\n"] {
             assert_eq!(classify_members(pids, Some(12)).unwrap(), Members::Foreign);
         }
         assert_eq!(classify_members("", Some(12)).unwrap(), Members::Empty);
         assert!(classify_members("bad\n", Some(12)).is_err());
+        assert!(classify_members("0\n", Some(12)).is_err());
+    }
+
+    #[test]
+    fn oversized_cgroup_procs_reads_quarantine_from_prefix_and_overflow() {
+        use std::fmt::Write as _;
+
+        let mut oversized = String::from("12\n");
+        for pid in 100..1500 {
+            writeln!(oversized, "{pid}").unwrap();
+        }
+        assert!(oversized.len() > 4096);
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(oversized.as_bytes()).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+
+        let bounded = read_bounded(file, 4096).unwrap();
+        assert!(bounded.truncated);
+        assert_eq!(bounded.bytes.len(), 4096);
+        assert_eq!(
+            classify_procs(&bounded.bytes, bounded.truncated, Some(12)).unwrap(),
+            Members::Foreign
+        );
+        assert_eq!(
+            classify_procs(&bounded.bytes, bounded.truncated, None).unwrap(),
+            Members::Foreign
+        );
+
+        // Even an over-limit prefix without a newline conservatively quarantines.
+        assert_eq!(
+            classify_procs(&vec![b'9'; 4096], true, Some(12)).unwrap(),
+            Members::Foreign
+        );
+        // A bounded read within limit still rejects malformed data.
+        assert!(classify_procs(b"bad\n", false, Some(12)).is_err());
     }
 }

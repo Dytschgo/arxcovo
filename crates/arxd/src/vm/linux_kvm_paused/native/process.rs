@@ -30,13 +30,28 @@ pub(super) fn invalid() -> io::Error {
     )
 }
 
+pub(super) struct BoundedBytes {
+    pub(super) bytes: Vec<u8>,
+    pub(super) truncated: bool,
+}
+
+pub(super) fn read_bounded(file: File, limit: u64) -> io::Result<BoundedBytes> {
+    let limit_usize = usize::try_from(limit).map_err(io::Error::other)?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    let truncated = bytes.len() > limit_usize;
+    if truncated {
+        bytes.truncate(limit_usize);
+    }
+    Ok(BoundedBytes { bytes, truncated })
+}
+
 pub(super) fn read_text(file: File, limit: u64) -> io::Result<String> {
-    let mut text = String::new();
-    let count = file.take(limit + 1).read_to_string(&mut text)?;
-    if u64::try_from(count).map_err(io::Error::other)? > limit {
+    let read = read_bounded(file, limit)?;
+    if read.truncated {
         return Err(invalid());
     }
-    Ok(text)
+    String::from_utf8(read.bytes).map_err(|_| invalid())
 }
 
 pub(super) fn held(dir: &File, name: &str, flags: OFlags) -> io::Result<File> {

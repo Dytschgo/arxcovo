@@ -762,11 +762,14 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
         self.journal
             .write_access(|journal| journal.take_over(&mut record))?;
         record.require_next_revision()?;
-        let scope = self
-            .host
-            .attest_scope()
-            .ok()
-            .filter(|scope| scope.valid() && scope.host == record.scope.host);
+        let scope = match self.host.attest_scope() {
+            Ok(scope) if scope.valid() && scope.host == record.scope.host => Some(scope),
+            // An outstanding prior-boot release intent must stay pending and
+            // charged while current-scope attestation is transiently absent;
+            // refuse every effect until current custody returns.
+            Err(_) if record.boot_release_intent.is_some() => return Ok(None),
+            Ok(_) | Err(_) => None,
+        };
         if let Some(scope) = &scope
             && scope.boot != record.scope.boot
         {
@@ -831,7 +834,13 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
         current: Option<&Scope>,
     ) -> Option<(Disposition, Cause, Proof)> {
         let quarantine = |cause| Some((Disposition::Quarantined, cause, Proof::Unresolved));
-        let Some(scope) = current.filter(|&scope| scope == &record.scope) else {
+        let id = record.plan.attempt;
+        if self.recovery_foreign.contains(&id.0) {
+            return quarantine(Cause::RecoveryIdentity);
+        }
+        let Some(scope) =
+            current.filter(|&scope| scope == &record.scope && record.boot_release_intent.is_none())
+        else {
             return quarantine(Cause::RecoveryIdentity);
         };
         if !self
@@ -842,7 +851,6 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
         }
         let stop_cause = record.stop.map_or(Cause::Recovered, |stop| stop.cause);
 
-        let id = record.plan.attempt;
         let leaf = match self.host.bind_leaf(scope, &id.leaf(), record.leaf) {
             LeafBinding::Exact(leaf) if record.leaf.is_some() => Some(leaf),
             LeafBinding::Missing if record.leaf.is_none() && record.no_child => None,
@@ -853,6 +861,13 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
                 return quarantine(Cause::RecoveryIdentity);
             }
         };
+        if leaf
+            .as_ref()
+            .is_some_and(|leaf| self.host.foreign_membership(leaf))
+        {
+            self.recovery_foreign.insert(id.0);
+            return quarantine(Cause::RecoveryIdentity);
+        }
         let proof = if let Some(child) = record.child {
             let Some(leaf) = leaf.as_ref() else {
                 return quarantine(Cause::RecoveryIdentity);
@@ -864,6 +879,7 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
                     if self.recovery_killed != Some(id) {
                         match self.host.kill_leaf(leaf, child) {
                             Ok(Kill::ForeignMembership) => {
+                                self.recovery_foreign.insert(id.0);
                                 return quarantine(Cause::RecoveryIdentity);
                             }
                             Ok(Kill::Expected | Kill::UncertainCause) => {
@@ -871,6 +887,10 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
                             }
                             Err(_) => {}
                         }
+                    }
+                    if self.host.foreign_membership(leaf) {
+                        self.recovery_foreign.insert(id.0);
+                        return quarantine(Cause::RecoveryIdentity);
                     }
                     return None;
                 }
@@ -884,10 +904,15 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
         } else {
             return quarantine(Cause::SpawnUnknown);
         };
-        if let Some(leaf) = leaf.as_ref()
-            && self.host.populated(leaf) != Some(false)
-        {
-            return None;
+        if let Some(leaf) = leaf.as_ref() {
+            let populated = self.host.populated(leaf);
+            if self.host.foreign_membership(leaf) {
+                self.recovery_foreign.insert(id.0);
+                return quarantine(Cause::RecoveryIdentity);
+            }
+            if populated != Some(false) {
+                return None;
+            }
         }
         record.empty = true;
         let disposition = if record.gate.closed() {
