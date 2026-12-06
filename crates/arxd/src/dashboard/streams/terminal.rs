@@ -249,3 +249,111 @@ fn error(reason: Reason) -> Message {
     };
     message(&json!({"type":"error","code":reason.as_str(),"message":summary}))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(stdout: impl Into<String>, stderr: impl Into<String>) -> ResultData {
+        ResultData {
+            execution_mode: "current_user",
+            claim: "fixture",
+            dedicated: false,
+            stop_reason: StopReason::Exited,
+            exit_code: Some(0),
+            cleanup_confirmed: true,
+            matches_current_user: true,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            stdout_dropped_bytes: 0,
+            stderr_dropped_bytes: 0,
+        }
+    }
+
+    fn projected(outcome: Outcome, result: Option<&ResultData>) -> Vec<serde_json::Value> {
+        output_frames("cmd", outcome, result)
+            .into_iter()
+            .map(|frame| serde_json::from_str(&frame.into_text().unwrap()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn output_and_exit_code_require_both_cleanup_and_identity() {
+        for (cleanup_confirmed, matches_current_user) in [(false, true), (true, false)] {
+            let output = ResultData {
+                cleanup_confirmed,
+                matches_current_user,
+                stdout_dropped_bytes: 1,
+                ..result("fixture stdout", "fixture stderr")
+            };
+            assert_eq!(
+                projected(Outcome::Failed, Some(&output)),
+                [json!({
+                    "type": "exit", "commandId": "cmd", "exitCode": null,
+                    "outcome": "failed", "truncated": false,
+                })],
+                "cleanup={cleanup_confirmed}, identity={matches_current_user}"
+            );
+        }
+    }
+
+    #[test]
+    fn either_stream_reporting_dropped_bytes_marks_the_exit_as_truncated() {
+        for (stdout_dropped_bytes, stderr_dropped_bytes, truncated) in
+            [(0, 0, false), (1, 0, true), (0, 1, true)]
+        {
+            let output = ResultData {
+                stdout_dropped_bytes,
+                stderr_dropped_bytes,
+                ..result("", "")
+            };
+            assert_eq!(
+                projected(Outcome::Succeeded, Some(&output)),
+                [json!({
+                    "type": "exit", "commandId": "cmd", "exitCode": 0,
+                    "outcome": "succeeded", "truncated": truncated,
+                })],
+                "dropped bytes: stdout={stdout_dropped_bytes}, stderr={stderr_dropped_bytes}"
+            );
+        }
+    }
+
+    #[test]
+    fn utf8_frames_share_one_budget_without_splitting_code_points() {
+        let first = "a".repeat(2047);
+        let second = format!("🦊{}", "b".repeat(2044));
+        let output = result(format!("{first}{second}🦊"), "!");
+        // The first code point straddles the chunk boundary. The last one
+        // cannot fit in the shared budget, but a one-byte stderr frame can.
+        assert_eq!(
+            projected(Outcome::Succeeded, Some(&output)),
+            [
+                json!({"type": "output", "commandId": "cmd", "stream": "stdout", "data": first}),
+                json!({"type": "output", "commandId": "cmd", "stream": "stdout", "data": second}),
+                json!({"type": "output", "commandId": "cmd", "stream": "stderr", "data": "!"}),
+                json!({
+                    "type": "exit", "commandId": "cmd", "exitCode": 0,
+                    "outcome": "succeeded", "truncated": true,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn filling_the_shared_budget_exactly_does_not_mark_truncation() {
+        let stdout = "a".repeat(2048);
+        let stderr = "b".repeat(2048);
+        let output = result(stdout.clone(), stderr.clone());
+        assert_eq!(
+            projected(Outcome::Succeeded, Some(&output)),
+            [
+                json!({"type": "output", "commandId": "cmd", "stream": "stdout", "data": stdout}),
+                json!({"type": "output", "commandId": "cmd", "stream": "stderr", "data": stderr}),
+                json!({
+                    "type": "exit", "commandId": "cmd", "exitCode": 0,
+                    "outcome": "succeeded", "truncated": false,
+                }),
+            ]
+        );
+    }
+}

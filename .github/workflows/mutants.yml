@@ -39,6 +39,7 @@ on:
           - cluster-membership-fence
           - cluster-pki-csr-fence
           - dashboard-cpu-history
+          - dashboard-terminal-output
           - dashboard-cpu-display
           - dashboard-disk-display
           - dashboard-asset-mime
