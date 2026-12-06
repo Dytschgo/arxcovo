@@ -64,6 +64,7 @@ PIDS = 32
 CAPS = "00000000000000c1"
 TOTAL = 90
 CLEANUP = 18
+PEER_FIXTURE_LIMIT = 12
 WORKSPACE_PASS = "A10 child migration=1 limits=1 identity=1 denial=1 workspace=1"
 LEAF = re.compile(r"arx-[1-9][0-9]{0,9}-(?:0|[1-9][0-9]{0,19})")
 ID = re.compile(r"[1-9][0-9]{0,15}")
@@ -90,14 +91,24 @@ def remaining(deadline, limit):
 
 
 def command(argv, deadline, code, *, limit=5, env=ENV):
-    completed = subprocess.run(
-        argv, env=env, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        timeout=remaining(deadline, limit), check=False,
-    )
-    allowed = {0, 1} if code == "journal" else {0}
-    require(completed.returncode in allowed and len(completed.stdout) <= 16 * 1024, code)
-    return completed.stdout.decode("ascii", "strict")
+    started = time.monotonic()
+    timeout = min(deadline - started, limit)
+    if timeout > 0:
+        try:
+            completed = subprocess.run(
+                argv, env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=timeout, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            pass
+        else:
+            allowed = {0, 1} if code == "journal" else {0}
+            require(completed.returncode in allowed and len(completed.stdout) <= 16 * 1024, code)
+            return completed.stdout.decode("ascii", "strict")
+    # TimeoutExpired contains the command arguments and may carry child output.
+    emit("command-timeout", operation=code, elapsed_ms=round((time.monotonic() - started) * 1000))
+    raise Refusal(f"{code}-timeout")
 
 
 def read(path, n=MAX_TEXT, expected_uid=None):
@@ -418,7 +429,7 @@ def peer_status(root, expected):
 
 
 @contextmanager
-def restore_after(restore):
+def restore_on_error(restore):
     try:
         yield
     except (Refusal, OSError, subprocess.SubprocessError, UnicodeError, ValueError, KeyError):
@@ -427,11 +438,16 @@ def restore_after(restore):
         except (Refusal, OSError, subprocess.SubprocessError, ValueError, KeyError) as cleanup:
             emit("control-cleanup", category=str(cleanup) if isinstance(cleanup, Refusal) else type(cleanup).__name__)
         raise
-    else:
-        restore()
 
 
-def peer_controls(root, deadline, probe_peer):
+@contextmanager
+def restore_after(restore):
+    with restore_on_error(restore):
+        yield
+    restore()
+
+
+def peer_controls(root, deadline, probe_peer, cleanup_deadline):
     probe_peer("ready")
     settings = root / "broker/settings.json"
     settings.chmod(0o644)
@@ -440,10 +456,15 @@ def peer_controls(root, deadline, probe_peer):
 
     name = ROLES[1][0]
     usermod = ["/usr/sbin/usermod", "--gid"]
-    restore = lambda: command([*usermod, str(BUILD), name], deadline, "restore-fixture-group")
-    with restore_after(restore):
-        command([*usermod, str(DAEMON), name], deadline, "change-fixture-group")
+
+    def restore(end):
+        command([*usermod, str(BUILD), name], end, "restore-fixture-group", limit=PEER_FIXTURE_LIMIT)
+
+    # On refusal, restore within the same reserve used by final teardown.
+    with restore_on_error(lambda: restore(cleanup_deadline())):
+        command([*usermod, str(DAEMON), name], deadline, "change-fixture-group", limit=PEER_FIXTURE_LIMIT)
         probe_peer("account_identity_changed")
+        restore(deadline)
     role(name, BUILD)
     probe_peer("ready")
 
@@ -715,13 +736,21 @@ def qualify(root, stage, copy, deadline, receipt, *, mode):
     journal_identifier = None
     close_requested = []
     first, cleanup, identity_probes, daemon_probe_attempts, dispatch_attempts = None, "not-started", 0, 0, 0
+    cleanup_end = None
+
+    def cleanup_deadline():
+        nonlocal cleanup_end
+        if cleanup_end is None:
+            cleanup_end = time.monotonic() + CLEANUP
+        return cleanup_end
 
     def probe_peer(expected):
         nonlocal daemon_probe_attempts
         daemon_probe_attempts += 1
+        # Allow for helper startup while peer_status keeps its socket timeout.
         command(account_argv(DAEMON) + ["/usr/bin/python3", "-I", "-B", root / "tools/cargo",
                                       "--daemon-status", root, expected],
-                deadline, f"daemon-status-{expected}")
+                deadline, f"daemon-status-{expected}", limit=PEER_FIXTURE_LIMIT)
 
     try:
         emit("ancestors", entries=ancestry(PARENT))
@@ -764,7 +793,7 @@ def qualify(root, stage, copy, deadline, receipt, *, mode):
             "probes", "uid", "gid", "groups", "visible", "denied_controls", "inaccessible_directories"
         )})
         phase = "preflight-peer"
-        peer_controls(root, deadline, probe_peer)
+        peer_controls(root, deadline, probe_peer, cleanup_deadline)
         phase = "preflight-drain"
         stop(root, deadline, close_requested)
         stopped_identifier, journal_identifier = journal_identifier, None
@@ -785,7 +814,7 @@ def qualify(root, stage, copy, deadline, receipt, *, mode):
         emit("first", phase=phase, category=first)
     finally:
         try:
-            end = time.monotonic() + CLEANUP
+            end = cleanup_deadline()
             if journal_identifier is not None:
                 stop(root, end, close_requested)
                 try:

@@ -64,6 +64,7 @@ class ExecutorProbeTests(unittest.TestCase):
             "--property=CapabilityBoundingSet=CAP_CHOWN CAP_SETGID CAP_SETUID",
             "--property=ReadOnlyPaths=/sys/fs/cgroup",
             "--property=ReadWritePaths=/sys/fs/cgroup/system.slice/arxd.service",
+            "--property=RuntimeMaxSec=40s",
         ):
             self.assertIn(option, argv)
         self.assertNotIn("--property=ProtectControlGroups=yes", argv)
@@ -336,7 +337,8 @@ class ExecutorProbeTests(unittest.TestCase):
             probe.denied(lambda: None)
 
     def exercise(self, failing=None, cleanup_error=False, *, mode="build", missing_drain=False,
-                 preexisting=False, journal_history=None, missing_build_drain=False):
+                 preexisting=False, journal_history=None, missing_build_drain=False,
+                 peer_run=None, deadline=0):
         log = []
         out = io.StringIO()
         accounts = set()
@@ -388,6 +390,16 @@ class ExecutorProbeTests(unittest.TestCase):
                 return record("identity", 'A10 {"probes":1,"uid":21072,"gid":21072,"groups":[],"visible":true,"denied_controls":4,"inaccessible_directories":1}\n')()
             return ""
 
+        def run(args, *, timeout, **_kwargs):
+            if "--daemon-status" in args or args[0] == "/usr/sbin/usermod":
+                return peer_run(args, timeout)
+            return probe.subprocess.CompletedProcess(args, 0, command(args).encode("ascii"))
+
+        def stage(root, *_args):
+            record("stage")()
+            (root / "broker").mkdir()
+            (root / "broker/settings.json").touch(mode=0o600)
+
         replacements = {
             "ancestry": lambda _path: [],
             "role_unused": lambda name, _uid: name not in accounts,
@@ -414,6 +426,9 @@ class ExecutorProbeTests(unittest.TestCase):
             replacements.update(properties=properties, start=probe.start, stop=probe.stop,
                                 journal=probe.journal)
         with tempfile.TemporaryDirectory() as scratch, ExitStack() as stack:
+            if peer_run is not None:
+                replacements.update(command=probe.command, peer_controls=probe.peer_controls, stage_tree=stage)
+                stack.enter_context(patch.object(probe.subprocess, "run", side_effect=run))
             for name, value in replacements.items():
                 stack.enter_context(patch.object(probe, name, value))
             stack.enter_context(patch.object(probe.os, "uname", return_value=type("Uname", (), {"release": "6.17.0"})(), create=True))
@@ -422,8 +437,8 @@ class ExecutorProbeTests(unittest.TestCase):
             if preexisting:
                 root.mkdir()
                 (root / "sentinel").touch()
-            result = probe.qualify(root, Path(scratch), None, 0, RECEIPT, mode=mode)
-            if missing_drain:
+            result = probe.qualify(root, Path(scratch), None, deadline, RECEIPT, mode=mode)
+            if missing_drain or peer_run is not None:
                 self.assertEqual(accounts, set())
                 self.assertFalse(root.exists())
             if preexisting:
@@ -431,6 +446,128 @@ class ExecutorProbeTests(unittest.TestCase):
                 self.assertTrue((root / "sentinel").is_file())
         records = [probe.json.loads(line.removeprefix("A10 ")) for line in out.getvalue().splitlines()]
         return result, log, records
+
+    def exercise_peer(self, *, delayed=None, wrong_reply=False, deadline=72):
+        now = 0
+        gid = probe.BUILD
+        calls = []
+
+        def run(args, timeout):
+            nonlocal now, gid
+            peer = "--daemon-status" in args
+            if peer:
+                operation = args[-1]
+            else:
+                target_gid = int(args[-2])
+                operation = "change" if target_gid == probe.DAEMON else "restore"
+            calls.append((operation, timeout))
+            # Model child startup time at the subprocess boundary without making
+            # the hosted launcher spend over ten seconds running its unit tests.
+            if operation == delayed:
+                delay = 5.625
+                now += min(delay, timeout)
+                if delay > timeout:
+                    raise probe.subprocess.TimeoutExpired(
+                        ["private-argument"], timeout, output=b"private-output", stderr=b"private-error",
+                    )
+            if peer:
+                replies = {
+                    "ready": {"Ready": {"uid": probe.BUILD, "gid": probe.BUILD, "slots": 1}},
+                    "preflight_failed": {"Unavailable": "preflight_failed"},
+                    "account_identity_changed": {"Unavailable": "account_identity_changed"},
+                }
+                observed = operation
+                if operation != "preflight_failed":
+                    observed = "account_identity_changed" if gid == probe.DAEMON else "ready"
+                if wrong_reply and operation == "account_identity_changed":
+                    observed = "preflight_failed"
+                packet = probe.json.dumps(replies[observed]).encode("ascii")
+                connection.getsockopt.return_value = probe.struct.pack("3i", 1, 0, 0)
+                connection.makefile.return_value = io.BytesIO(probe.struct.pack(">I", len(packet)) + packet)
+                connection.settimeout.reset_mock()
+                try:
+                    probe.peer_status(args[-2], operation)
+                except probe.Refusal as error:
+                    self.assertEqual(str(error), "daemon-negative-control")
+                    return probe.subprocess.CompletedProcess(args, 1, b"")
+                finally:
+                    connection.settimeout.assert_called_once_with(2)
+            else:
+                gid = target_gid
+            return probe.subprocess.CompletedProcess(args, 0, b"")
+
+        with ExitStack() as stack:
+            socket = stack.enter_context(patch.object(probe.socket, "socket"))
+            connection = socket.return_value.__enter__.return_value
+            for name, value in (("AF_UNIX", 1), ("SO_PEERCRED", 17)):
+                stack.enter_context(patch.object(probe.socket, name, value, create=True))
+            for name, value in (("getuid", probe.DAEMON), ("getgid", probe.DAEMON), ("getgroups", [])):
+                stack.enter_context(patch.object(probe.os, name, return_value=value, create=True))
+            stack.enter_context(patch.object(probe.time, "monotonic", side_effect=lambda: now))
+            code, log, records = self.exercise(peer_run=run, deadline=deadline)
+        self.assertEqual(gid, probe.BUILD)
+        self.assertEqual(records[-1]["cleanup"], "confirmed")
+        return code, log, records, calls
+
+    def assert_slow_peer_fixture_passes(self, delayed):
+        code, log, records, calls = self.exercise_peer(delayed=delayed)
+        self.assertEqual(code, 0, records)
+        self.assertEqual(calls, [(operation, 12) for operation in (
+            "ready", "preflight_failed", "change", "account_identity_changed", "restore", "ready",
+        )])
+        self.assertEqual(records[-1]["daemon_identity_probes"], 4)
+        self.assertEqual(records[-1]["dispatch_attempts"], 1)
+        self.assertEqual(log.count("build"), 1)
+
+    def test_peer_preflight_allows_slow_daemon_status_startup(self):
+        self.assert_slow_peer_fixture_passes("preflight_failed")
+
+    def test_peer_preflight_allows_slow_group_change(self):
+        self.assert_slow_peer_fixture_passes("change")
+
+    def test_peer_preflight_never_retries_wrong_reply(self):
+        code, log, records, calls = self.exercise_peer(wrong_reply=True)
+        self.assertEqual(code, 1)
+        self.assertEqual([op for op, _ in calls], [
+            "ready", "preflight_failed", "change", "account_identity_changed", "restore",
+        ])
+        self.assertEqual(records[-1]["first"], "daemon-status-account_identity_changed")
+        self.assertEqual(records[-1]["dispatch_attempts"], 0)
+        self.assertNotIn("build", log)
+
+    def test_peer_preflight_deadline_refuses_and_restores_in_cleanup_reserve(self):
+        code, log, records, calls = self.exercise_peer(delayed="account_identity_changed", deadline=3)
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, [
+            ("ready", 3), ("preflight_failed", 3), ("change", 3),
+            ("account_identity_changed", 3), ("restore", 12),
+        ])
+        self.assertEqual([r for r in records if r["event"] == "command-timeout"], [{
+            "event": "command-timeout", "operation": "daemon-status-account_identity_changed", "elapsed_ms": 3000,
+        }])
+        self.assertIn({"event": "first", "phase": "preflight-peer",
+                       "category": "daemon-status-account_identity_changed-timeout"}, records)
+        self.assertEqual(records[-1]["dispatch_attempts"], 0)
+        self.assertNotIn("build", log)
+
+    def test_peer_preflight_restoration_timeout_fails_even_when_cleanup_restores_group(self):
+        code, log, records, calls = self.exercise_peer(delayed="restore", deadline=3)
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, [
+            ("ready", 3), ("preflight_failed", 3), ("change", 3),
+            ("account_identity_changed", 3), ("restore", 3), ("restore", 12),
+        ])
+        self.assertEqual(records[-1]["first"], "restore-fixture-group-timeout")
+        self.assertEqual(records[-1]["dispatch_attempts"], 0)
+        self.assertNotIn("build", log)
+
+    def test_command_refuses_expired_deadline_without_launch(self):
+        with patch.object(probe.time, "monotonic", return_value=10), \
+                patch.object(probe.subprocess, "run") as run, patch.object(probe, "emit") as emit:
+            with self.assertRaisesRegex(probe.Refusal, "^change-fixture-group-timeout$"):
+                probe.command(["private-argument"], 10, "change-fixture-group")
+        run.assert_not_called()
+        emit.assert_called_once_with("command-timeout", operation="change-fixture-group", elapsed_ms=0)
 
     def test_owned_stop_is_not_reissued_after_uncertain_result(self):
         with ExitStack() as stack:
