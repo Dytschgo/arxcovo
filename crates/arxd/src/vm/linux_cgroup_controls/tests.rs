@@ -19,8 +19,12 @@ fn cgroup_needs_cgroup2_and_never_follows_links() {
     symlink("member", temporary.path().join("replacement")).unwrap();
     let held = open_component(&root, "member", OFlags::DIRECTORY).unwrap();
     assert_ne!(directory_key(&root).unwrap(), directory_key(&held).unwrap());
+    assert!(matches!(
+        open_component(&root, "replacement", OFlags::DIRECTORY),
+        Err(Errno::LOOP | Errno::NOTDIR)
+    ));
     assert_eq!(
-        open_component(&root, "replacement", OFlags::DIRECTORY).unwrap_err(),
+        open_component(&root, "replacement", OFlags::empty()).unwrap_err(),
         Errno::LOOP
     );
     assert!(open_component(&root, "member/..", OFlags::DIRECTORY).is_err());
