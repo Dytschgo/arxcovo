@@ -98,6 +98,20 @@ struct Station(HWINSTA);
 unsafe impl Send for Station {}
 unsafe impl Sync for Station {}
 
+#[cfg(test)]
+impl Station {
+    fn open(name: &str, access: u32) -> io::Result<Self> {
+        let name = wide(name);
+        // SAFETY: `wide` NUL-terminates the name. A non-null result is an
+        // owned handle, which Station closes when it drops.
+        let raw = unsafe { OpenWindowStationW(name.as_ptr(), 0, access) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(raw))
+    }
+}
+
 impl Drop for Station {
     fn drop(&mut self) {
         // Windows refuses CloseWindowStation while the handle is still assigned
@@ -150,16 +164,14 @@ impl LaunchDesktop {
         let Ok((station_name, _)) = station_identity(self.station.0) else {
             panic!("fixture lost its station");
         };
-        let station_name = wide(station_name);
         let path = self.path.clone();
         let name = path
             .rsplit(|&unit| unit == u16::from(b'\\'))
             .next()
             .unwrap()
             .to_vec();
-        let raw = unsafe { OpenWindowStationW(station_name.as_ptr(), 0, STATION_OPEN_ACCESS) };
-        assert!(!raw.is_null(), "fixture station unavailable");
-        let station = Station(raw);
+        let station =
+            Station::open(&station_name, STATION_OPEN_ACCESS).expect("fixture station unavailable");
         move || {
             // Capture the owning guard itself. Edition 2021 would otherwise
             // copy only the raw handle and close the station on return.
@@ -168,8 +180,7 @@ impl LaunchDesktop {
             // them. Probe presence directly via DESKTOP_READOBJECTS under the
             // same serialized station-switch guard used by create_desktop.
             let mut healthy = host_station().unwrap();
-            let mut restore = Restore::capture(&mut healthy).unwrap();
-            succeeded(unsafe { SetProcessWindowStation(station.0) }).unwrap();
+            let mut restore = Restore::switch(&mut healthy, station).unwrap();
             let raw = unsafe { OpenDesktopW(name.as_ptr(), 0, 0, DESKTOP_READOBJECTS) };
             let error = if raw.is_null() {
                 Some(io::Error::last_os_error())
@@ -203,17 +214,14 @@ impl StationWitness {
     /// witness never creates the station with a default descriptor ahead of
     /// the launcher's first-create descriptor.
     pub(super) fn open_existing(token: &VmToken) -> io::Result<Option<Self>> {
-        let expected = wide(expected_station_name(token));
         let access = READ_CONTROL | WINSTA_READATTRIBUTES;
-        let raw = unsafe { OpenWindowStationW(expected.as_ptr(), 0, access) };
-        if raw.is_null() {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.cast_signed()) {
-                return Ok(None);
+        match Station::open(&expected_station_name(token), access) {
+            Ok(station) => Ok(Some(Self(station))),
+            Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.cast_signed()) => {
+                Ok(None)
             }
-            return Err(error);
+            Err(error) => Err(error),
         }
-        Ok(Some(Self(Station(raw))))
     }
 
     /// The owner and DACL as SDDL; the launcher must never change them.
@@ -472,8 +480,7 @@ fn create_desktop(
     attributes: &SECURITY_ATTRIBUTES,
 ) -> io::Result<Desktop> {
     let mut healthy = host_station()?;
-    let mut restore = Restore::capture(&mut healthy)?;
-    succeeded(unsafe { SetProcessWindowStation(station.0) })?;
+    let mut restore = Restore::switch(&mut healthy, station)?;
     let raw = unsafe {
         CreateDesktopW(
             name.as_ptr(),
@@ -504,20 +511,28 @@ struct Restore<'a> {
 }
 
 impl<'a> Restore<'a> {
-    fn capture(healthy: &'a mut bool) -> io::Result<Self> {
-        let original_station = unsafe { GetProcessWindowStation() };
-        let original_desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
-        if original_station.is_null() || original_desktop.is_null() {
-            return Err(io::Error::other(
-                "launcher's original station or desktop unavailable",
-            ));
+    fn switch(healthy: &'a mut MutexGuard<'_, bool>, station: &'a Station) -> io::Result<Self> {
+        // SAFETY: `healthy` holds the station lock throughout the switch and
+        // restore. The original handles are borrowed from the process and its
+        // current thread. `station` owns the destination handle.
+        unsafe {
+            let original_station = GetProcessWindowStation();
+            let original_desktop = GetThreadDesktop(GetCurrentThreadId());
+            if original_station.is_null() || original_desktop.is_null() {
+                return Err(io::Error::other(
+                    "launcher's original station or desktop unavailable",
+                ));
+            }
+            // Arm restoration before attempting to change the association.
+            let restore = Self {
+                original_station,
+                original_desktop,
+                healthy,
+                pending: true,
+            };
+            succeeded(SetProcessWindowStation(station.0))?;
+            Ok(restore)
         }
-        Ok(Self {
-            original_station,
-            original_desktop,
-            healthy,
-            pending: true,
-        })
     }
 
     fn apply(&mut self, restore: impl FnOnce(HWINSTA, HDESK) -> io::Result<()>) -> io::Result<()> {
@@ -574,8 +589,14 @@ impl ObjectSecurity {
             acl: null_mut(),
             protected: false,
         };
-        let status = unsafe {
-            GetSecurityInfo(
+        let mut control = 0;
+        let mut revision = 0;
+        // SAFETY: The output pointers refer to writable locals. Successful
+        // GetSecurityInfo provides the descriptor and its borrowed SID and ACL.
+        // `security` owns the allocation through the control read and frees it
+        // on every exit.
+        unsafe {
+            let status = GetSecurityInfo(
                 handle,
                 SE_WINDOW_OBJECT,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
@@ -584,21 +605,21 @@ impl ObjectSecurity {
                 &raw mut security.acl,
                 null_mut(),
                 &raw mut security.descriptor,
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(status.cast_signed()));
+            );
+            if status != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(status.cast_signed()));
+            }
+            if security.owner.is_null() || security.acl.is_null() || security.descriptor.is_null() {
+                return Err(io::Error::other(
+                    "incomplete window object security descriptor",
+                ));
+            }
+            succeeded(GetSecurityDescriptorControl(
+                security.descriptor,
+                &raw mut control,
+                &raw mut revision,
+            ))?;
         }
-        if security.owner.is_null() || security.acl.is_null() || security.descriptor.is_null() {
-            return Err(io::Error::other(
-                "incomplete window object security descriptor",
-            ));
-        }
-        let mut control = 0;
-        let mut revision = 0;
-        succeeded(unsafe {
-            GetSecurityDescriptorControl(security.descriptor, &raw mut control, &raw mut revision)
-        })?;
         security.protected = control & SE_DACL_PROTECTED != 0;
         Ok(security)
     }
@@ -651,6 +672,18 @@ mod tests {
         assert!(check_station(expected, VISIBLE, expected).is_err());
         assert!(check_station("WinSta0", 0, "WinSta0").is_err());
         assert!(check_station("Service-0x0-def$", 0, expected).is_err());
+    }
+
+    #[test]
+    fn opening_a_missing_station_preserves_the_win32_error() {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).unwrap();
+        let name = format!("Arxcovo-{}", hex::encode(random));
+        let error = Station::open(&name, STATION_OPEN_ACCESS).err().unwrap();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(ERROR_FILE_NOT_FOUND.cast_signed())
+        );
     }
 
     #[test]
@@ -797,8 +830,11 @@ mod tests {
         }
         let duplicate_imp = |src: HANDLE| -> OwnedHandle {
             let mut imp = null_mut();
-            succeeded(unsafe { DuplicateToken(src, SecurityImpersonation, &raw mut imp) }).unwrap();
-            unsafe { owned(imp) }.unwrap()
+            // SAFETY: A successful DuplicateToken returns a new owned handle.
+            unsafe {
+                succeeded(DuplicateToken(src, SecurityImpersonation, &raw mut imp)).unwrap();
+                owned(imp).unwrap()
+            }
         };
         let parent_imp = duplicate_imp(parent_primary.as_raw_handle());
         let child_imp = duplicate_imp(token.token.as_raw_handle());
