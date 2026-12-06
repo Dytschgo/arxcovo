@@ -35,6 +35,14 @@ enum Release {
     Wait,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Dispose {
+    #[default]
+    Complete,
+    Refuse,
+    WaitAfter,
+}
+
 #[derive(Default)]
 struct Host {
     boots: Vec<(BootIdentity, Guest)>,
@@ -49,9 +57,8 @@ struct Host {
     graceful: Release,
     force: Release,
     recover: Release,
+    dispose: Dispose,
     hold_recovery: bool,
-    refuse_dispose: bool,
-    wait_after_dispose: bool,
     storage_released: bool,
 }
 
@@ -220,11 +227,11 @@ impl TestVmLiveBackend for FrameworkFixture {
                     .any(|(_, guest)| guest.tree_present || guest.connection.is_some())
             );
             host.dispose_calls.push(offline);
-            if host.refuse_dispose {
+            if host.dispose == Dispose::Refuse {
                 return StorageRelease::verified(offline.vm(), true, false);
             }
             host.storage_released = true;
-            host.wait_after_dispose
+            host.dispose == Dispose::WaitAfter
         };
         self.progress.notify_one();
         if wait {
@@ -627,13 +634,13 @@ async fn unconfirmed_storage_settlement_keeps_cleanup_incomplete() {
     let (fixture, controller) = setup();
     ready(&controller, 1).await;
     let release = stopped(&controller, 2).await;
-    fixture.host().refuse_dispose = true;
+    fixture.host().dispose = Dispose::Refuse;
     assert!(controller.reap(VM, EXPIRES).unwrap());
     idle(&controller).await;
     assert_eq!(observation(&controller), Observation::Quarantined(None));
     assert!(!fixture.host().storage_released);
 
-    fixture.host().refuse_dispose = false;
+    fixture.host().dispose = Dispose::Complete;
     assert!(controller.reap(VM, EXPIRES).unwrap());
     idle(&controller).await;
     let Observation::Cleaned(cleanup) = observation(&controller) else {
@@ -812,7 +819,7 @@ fn daemon_loss_after_storage_settlement_replays_cleanup_without_boot() {
     first_runtime.block_on(async {
         let controller = session(&fixture, Connection::open(&file).unwrap());
         controller.enroll(VM, EXPIRES).unwrap();
-        fixture.host().wait_after_dispose = true;
+        fixture.host().dispose = Dispose::WaitAfter;
         assert!(controller.reap(VM, EXPIRES).unwrap());
         wait_for(&fixture.progress, || fixture.host().storage_released).await;
         assert_eq!(observation(&controller), Observation::Cleaning);
@@ -822,7 +829,7 @@ fn daemon_loss_after_storage_settlement_replays_cleanup_without_boot() {
     runtime().block_on(async {
         let controller = session(&fixture, Connection::open(&file).unwrap());
         assert_eq!(observation(&controller), Observation::Quarantined(None));
-        fixture.host().wait_after_dispose = false;
+        fixture.host().dispose = Dispose::Complete;
         assert!(controller.reap(VM, NOW).unwrap());
         idle(&controller).await;
         let Observation::Cleaned(cleanup) = observation(&controller) else {
