@@ -3,6 +3,8 @@ mod compose_tools;
 mod delete_fence;
 mod forwarded;
 mod inventory_reads;
+#[allow(dead_code, reason = "installed wiring is deferred to Slice F")]
+pub(crate) mod linux_test_run;
 mod mutation;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod native_run;
