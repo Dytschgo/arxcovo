@@ -370,6 +370,14 @@ mod tests {
         assert_eq!(events(&"a".repeat(4097)), None);
     }
     #[test]
+    fn events_validate_each_field_of_additional_counters() {
+        assert_eq!(events("populated 1\nnr_dying_descendants 12\n"), Some(true));
+        for malformed in [" 12", "nr_dying_descendants ", "nr_dying_descendants2 12"] {
+            let input = format!("populated 1\n{malformed}\n");
+            assert_eq!(events(&input), None, "{input:?}");
+        }
+    }
+    #[test]
     fn p4_controller_tokens() {
         for s in ["memoryx pids", "memory", "memory pidss", "xmemory pids", ""] {
             let c = controllers(s);
@@ -611,6 +619,22 @@ mod tests {
         ] {
             assert_eq!(classify_entry(b"cgroup.events", 0, mode), Refused);
         }
+    }
+    #[test]
+    fn child_entry_requires_a_bounded_single_component() {
+        assert_eq!(classify_entry(&[b'a'; 255], 4, None), Entry::Child);
+        assert_eq!(classify_entry(&[b'a'; 256], 4, None), Entry::Refused);
+
+        for name in [b"".as_slice(), b"a/b", b"a\\b", b"a\0b"] {
+            assert_eq!(classify_entry(name, 4, None), Entry::Refused, "{name:?}");
+        }
+    }
+    #[test]
+    fn control_entry_accepts_digits_and_underscores_in_dotted_segments() {
+        for name in [b"hugetlb.2mb.max".as_slice(), b"memory.oom_group"] {
+            assert_eq!(classify_entry(name, 8, None), Entry::Control, "{name:?}");
+        }
+        assert_eq!(classify_entry(b"memory.oom-group", 8, None), Entry::Refused);
     }
     #[test]
     fn p10_exact_bin_alias() {
