@@ -1458,17 +1458,17 @@ pub(super) mod custody {
     pub(super) fn private(file: &fs::File) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
         let metadata = file.metadata()?;
-        // SAFETY: geteuid has no preconditions.
-        let euid = unsafe { libc::geteuid() };
+        let euid = crate::unix_ffi::effective_uid();
+        let group_or_other_permissions = metadata.mode() & 0o077;
         ensure!(
-            metadata.uid() == euid && metadata.mode() & 0o077 == 0,
+            metadata.uid() == euid && group_or_other_permissions == 0,
             "owner-only permissions required"
         );
         Ok(())
     }
 
-    /// Through the held handle: TokenUser owns it, the DACL is protected and
-    /// is exactly one explicit, non-inheritable TokenUser FullControl entry,
+    /// Through the held handle: `TokenUser` owns it, the DACL is protected and
+    /// is exactly one explicit, non-inheritable `TokenUser` `FullControl` entry,
     /// matched with the ADR 0054 `vm_acl::exact` helper.
     #[cfg(all(windows, target_arch = "x86_64"))]
     pub(super) fn private(file: &fs::File) -> Result<()> {
@@ -1480,21 +1480,28 @@ pub(super) mod custody {
             Storage::FileSystem::FILE_ALL_ACCESS,
             System::Threading::{GetCurrentProcess, OpenProcessToken},
         };
-        // Every Win32 output below is checked and released before return;
-        // the TokenUser buffer outlives every use of its SID.
+        // SAFETY: The file handle stays live and the synchronous queries get
+        // writable output storage. The aligned TokenUser buffer is read only
+        // after a successful query and outlives its SID. The token and security
+        // descriptor are released with their matching Win32 APIs.
         unsafe {
             let mut token = ptr::null_mut();
             ensure!(
-                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0,
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) != 0,
                 "token unavailable"
             );
             let mut size = 0;
-            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut size);
+            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &raw mut size);
             let mut user = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
             let queried = size != 0
                 && size <= 4096
-                && GetTokenInformation(token, TokenUser, user.as_mut_ptr().cast(), size, &mut size)
-                    != 0;
+                && GetTokenInformation(
+                    token,
+                    TokenUser,
+                    user.as_mut_ptr().cast(),
+                    size,
+                    &raw mut size,
+                ) != 0;
             CloseHandle(token);
             ensure!(queried, "TokenUser unavailable");
             let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
@@ -1507,16 +1514,16 @@ pub(super) mod custody {
                     DACL_SECURITY_INFORMATION,
                     ptr::null_mut(),
                     ptr::null_mut(),
-                    &mut dacl,
+                    &raw mut dacl,
                     ptr::null_mut(),
-                    &mut descriptor,
+                    &raw mut descriptor,
                 ) == 0,
                 "security descriptor unavailable"
             );
             let (mut control, mut revision) = (0, 0);
-            let protected = GetSecurityDescriptorControl(descriptor, &mut control, &mut revision)
-                != 0
-                && control & SE_DACL_PROTECTED != 0;
+            let protected =
+                GetSecurityDescriptorControl(descriptor, &raw mut control, &raw mut revision) != 0
+                    && control & SE_DACL_PROTECTED != 0;
             LocalFree(descriptor);
             let only_user = [vm_acl::Entry {
                 deny: false,
@@ -1549,28 +1556,14 @@ pub(super) mod custody {
 
     #[cfg(windows)]
     pub(in crate::vm) fn directory_identity(directory: &fs::File) -> Result<FileIdentity> {
-        use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
-        };
+        use std::os::windows::{fs::MetadataExt, io::AsHandle};
         let metadata = directory.metadata()?;
         ensure!(
             metadata.is_dir() && metadata.file_attributes() & 0x400 == 0,
             "ordinary directory required"
         );
-        let mut id = FILE_ID_INFO::default();
-        // `directory` owns the handle; the query writes its fixed-size output.
-        ensure!(
-            unsafe {
-                GetFileInformationByHandleEx(
-                    directory.as_raw_handle(),
-                    FileIdInfo,
-                    std::ptr::from_mut(&mut id).cast(),
-                    size_of::<FILE_ID_INFO>() as u32,
-                ) != 0
-            },
-            "directory identity unavailable"
-        );
+        let id = crate::win32::file_id(directory.as_handle())
+            .map_err(|_| anyhow::anyhow!("directory identity unavailable"))?;
         Ok(FileIdentity {
             volume: id.VolumeSerialNumber,
             file: id.FileId.Identifier,
@@ -1594,31 +1587,20 @@ pub(super) mod custody {
     /// The same volume serial and 128-bit file ID as the native launcher.
     #[cfg(windows)]
     pub(super) fn identity(file: &fs::File) -> Result<FileIdentity> {
-        use std::os::windows::io::AsRawHandle;
+        use crate::win32::{file_id, file_information, file_type};
+        use std::os::windows::io::AsHandle;
         use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_ID_INFO, FILE_TYPE_DISK, FileIdInfo, GetFileInformationByHandle,
-            GetFileInformationByHandleEx, GetFileType,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_TYPE_DISK,
         };
-        let handle = file.as_raw_handle();
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        let mut id = FILE_ID_INFO::default();
-        // `file` owns the handle for every query; each writes its own
-        // fixed-size output structure.
+        let handle = file.as_handle();
+        let refused = || anyhow::anyhow!("single-link file required");
+        ensure!(file_type(handle) == FILE_TYPE_DISK, refused());
+        let info = file_information(handle).ok_or_else(refused)?;
+        let id = file_id(handle).map_err(|_| refused())?;
         ensure!(
-            unsafe {
-                GetFileType(handle) == FILE_TYPE_DISK
-                    && GetFileInformationByHandle(handle, &mut info) != 0
-                    && GetFileInformationByHandleEx(
-                        handle,
-                        FileIdInfo,
-                        std::ptr::from_mut(&mut id).cast(),
-                        size_of::<FILE_ID_INFO>() as u32,
-                    ) != 0
-            } && info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
-                == 0
+            info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0
                 && info.nNumberOfLinks == 1,
-            "single-link file required"
+            refused()
         );
         Ok(FileIdentity {
             volume: id.VolumeSerialNumber,
