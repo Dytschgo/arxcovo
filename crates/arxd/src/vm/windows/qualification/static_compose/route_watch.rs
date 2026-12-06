@@ -13,8 +13,9 @@ use crate::vm::public_egress::{
 use std::{
     collections::BTreeSet,
     ffi::c_void,
+    mem::offset_of,
     net::Ipv4Addr,
-    ptr::{NonNull, addr_of, null_mut},
+    ptr::{NonNull, null_mut},
     sync::{
         OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -26,8 +27,9 @@ use windows_sys::Win32::{
         IpHelper::{
             CancelMibChangeNotify2, ConvertInterfaceIndexToLuid, FreeMibTable, GetBestRoute,
             GetBestRoute2, GetIfTable2, GetIpForwardTable2, GetIpInterfaceTable,
-            GetUnicastIpAddressTable, MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPFORWARDROW,
-            MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+            GetUnicastIpAddressTable, MIB_IF_ROW2, MIB_IF_TABLE2, MIB_IPFORWARD_ROW2,
+            MIB_IPFORWARD_TABLE2, MIB_IPFORWARDROW, MIB_IPINTERFACE_ROW, MIB_IPINTERFACE_TABLE,
+            MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
             NotifyIpInterfaceChange, NotifyRouteChange2, NotifyUnicastIpAddressChange,
         },
         Ndis::{IfOperStatusUp, NET_LUID_LH},
@@ -255,7 +257,7 @@ unsafe extern "system" fn interface_changed(
     unsafe {
         mark_changed(context, |context| {
             row.as_ref().is_none_or(|row| {
-                let key = (row.InterfaceIndex, row.InterfaceLuid.Value);
+                let key = (row.InterfaceIndex, luid_value(row.InterfaceLuid));
                 context.policy.mode() == EgressMode::Open
                     || context.on_uplink(key)
                     || context
@@ -270,7 +272,9 @@ unsafe extern "system" fn interface_changed(
 struct Table<T>(NonNull<T>);
 
 impl<T> Table<T> {
-    fn read(load: impl FnOnce(*mut *mut T) -> u32) -> Result<Self, NativeRefusal> {
+    // SAFETY: A successful load must transfer ownership of any non-null table
+    // it writes to the out pointer. The allocation must be freed by FreeMibTable.
+    unsafe fn read(load: impl FnOnce(*mut *mut T) -> u32) -> Result<Self, NativeRefusal> {
         let mut table = null_mut();
         if load(&raw mut table) != 0 {
             return Err(NETWORK);
@@ -278,13 +282,26 @@ impl<T> Table<T> {
         NonNull::new(table).map(Self).ok_or(NETWORK)
     }
 
-    // The row pointer and count come from the same API-allocated table.
-    unsafe fn rows<R>(&self, first: *const R, len: u32) -> Result<&[R], NativeRefusal> {
-        let len = len as usize;
-        if len == 0 || len > MAX_TABLE_ROWS {
-            return Err(NETWORK);
+    // SAFETY: count_offset must locate the initialized, aligned u32 count.
+    // For an accepted count, rows_offset must locate that many initialized R
+    // entries at the correct alignment in the same immutable allocation.
+    // Their total size must fit in isize.
+    unsafe fn rows<R>(
+        &self,
+        count_offset: usize,
+        rows_offset: usize,
+    ) -> Result<&[R], NativeRefusal> {
+        let base = self.0.as_ptr();
+        // Use the allocation's raw pointer throughout. The generated Win32
+        // struct represents only one row and the row array may start after padding.
+        unsafe {
+            let len = base.byte_add(count_offset).cast::<u32>().read() as usize;
+            if !(1..=MAX_TABLE_ROWS).contains(&len) {
+                return Err(NETWORK);
+            }
+            let first = base.byte_add(rows_offset).cast::<R>();
+            Ok(std::slice::from_raw_parts(first, len))
         }
-        Ok(unsafe { std::slice::from_raw_parts(first, len) })
     }
 }
 
@@ -332,7 +349,7 @@ pub(in crate::vm::windows::qualification) fn best_route_with_host_prefix(
     }
     let observation = RouteObservation {
         interface_index: route.dwForwardIfIndex,
-        interface_luid: unsafe { luid.Value },
+        interface_luid: luid_value(luid),
         source,
         gateway: route.dwForwardNextHop.to_ne_bytes().into(),
         default_route: route.dwForwardDest == 0 && route.dwForwardMask == 0,
@@ -463,7 +480,7 @@ fn address_relevant(
     let uplink = policy.uplink();
     let ip = ipv4(row.Address)?;
     Ok(row.InterfaceIndex == uplink.interface_index
-        || unsafe { row.InterfaceLuid.Value } == uplink.interface_luid
+        || luid_value(row.InterfaceLuid) == uplink.interface_luid
         || policy.mode() == EgressMode::Open
         || !unrelated_prefix(policy, ip, row.OnLinkPrefixLength))
 }
@@ -479,7 +496,7 @@ fn route_relevant(
     // routes, even on secondary adapters. Only immutable denies can make a
     // non-uplink private route irrelevant to the public egress policy.
     Ok(row.InterfaceIndex == uplink.interface_index
-        || unsafe { row.InterfaceLuid.Value } == uplink.interface_luid
+        || luid_value(row.InterfaceLuid) == uplink.interface_luid
         || policy.mode() == EgressMode::Open
         || !unrelated_prefix(policy, ip, row.DestinationPrefix.PrefixLength)
         || (!gateway.is_unspecified() && !unrelated_prefix(policy, gateway, 32)))
@@ -501,14 +518,15 @@ fn project_addresses_and_routes(
         if !address_relevant(policy, row)? {
             continue;
         }
-        relevant.insert((row.InterfaceIndex, unsafe { row.InterfaceLuid.Value }));
+        let luid = luid_value(row.InterfaceLuid);
+        relevant.insert((row.InterfaceIndex, luid));
         let ip = ipv4(row.Address)?;
         if !address_is_fenced(policy, ip, row.OnLinkPrefixLength) {
             return Err(NETWORK);
         }
         address_projection.push((
             row.InterfaceIndex,
-            unsafe { row.InterfaceLuid.Value },
+            luid,
             ip,
             row.OnLinkPrefixLength,
             row.DadState,
@@ -530,7 +548,7 @@ fn project_addresses_and_routes(
         if !route_relevant(policy, row)? {
             continue;
         }
-        let interface = (row.InterfaceIndex, unsafe { row.InterfaceLuid.Value });
+        let interface = (row.InterfaceIndex, luid_value(row.InterfaceLuid));
         relevant.insert(interface);
         let address = ipv4(row.DestinationPrefix.Prefix)?;
         let prefix = row.DestinationPrefix.PrefixLength;
@@ -574,40 +592,43 @@ fn topology(
         }
     }
 
-    let addresses = Table::read(|out| unsafe { GetUnicastIpAddressTable(AF_INET, out) })?;
-    let routes = Table::read(|out| unsafe { GetIpForwardTable2(AF_INET, out) })?;
-    let interfaces = Table::read(|out| unsafe { GetIpInterfaceTable(AF_INET, out) })?;
-    let links = Table::read(|out| unsafe { GetIfTable2(out) })?;
+    // Each IP Helper loader initializes its out pointer on success and
+    // transfers ownership of the returned table to its caller.
+    let addresses = unsafe { Table::read(|out| GetUnicastIpAddressTable(AF_INET, out)) }?;
+    let routes = unsafe { Table::read(|out| GetIpForwardTable2(AF_INET, out)) }?;
+    let interfaces = unsafe { Table::read(|out| GetIpInterfaceTable(AF_INET, out)) }?;
+    let links = unsafe { Table::read(|out| GetIfTable2(out)) }?;
+    // Each successful loader returns the named layout with NumEntries
+    // initialized rows. The owners stay live while the slices are borrowed.
     let (addresses, routes, interfaces, links) = unsafe {
-        let a = addresses.0.as_ptr();
-        let r = routes.0.as_ptr();
-        let i = interfaces.0.as_ptr();
-        let l = links.0.as_ptr();
         (
-            addresses.rows(
-                addr_of!((*a).Table).cast::<MIB_UNICASTIPADDRESS_ROW>(),
-                (*a).NumEntries,
+            addresses.rows::<MIB_UNICASTIPADDRESS_ROW>(
+                offset_of!(MIB_UNICASTIPADDRESS_TABLE, NumEntries),
+                offset_of!(MIB_UNICASTIPADDRESS_TABLE, Table),
             )?,
-            routes.rows(
-                addr_of!((*r).Table).cast::<MIB_IPFORWARD_ROW2>(),
-                (*r).NumEntries,
+            routes.rows::<MIB_IPFORWARD_ROW2>(
+                offset_of!(MIB_IPFORWARD_TABLE2, NumEntries),
+                offset_of!(MIB_IPFORWARD_TABLE2, Table),
             )?,
-            interfaces.rows(
-                addr_of!((*i).Table).cast::<MIB_IPINTERFACE_ROW>(),
-                (*i).NumEntries,
+            interfaces.rows::<MIB_IPINTERFACE_ROW>(
+                offset_of!(MIB_IPINTERFACE_TABLE, NumEntries),
+                offset_of!(MIB_IPINTERFACE_TABLE, Table),
             )?,
-            links.rows(addr_of!((*l).Table).cast::<MIB_IF_ROW2>(), (*l).NumEntries)?,
+            links.rows::<MIB_IF_ROW2>(
+                offset_of!(MIB_IF_TABLE2, NumEntries),
+                offset_of!(MIB_IF_TABLE2, Table),
+            )?,
         )
     };
     let (relevant, mut address_projection, mut route_projection) =
         project_addresses_and_routes(policy, open, addresses, routes)?;
     let mut interface_projection: Vec<_> = interfaces
         .iter()
-        .filter(|row| relevant.contains(&(row.InterfaceIndex, unsafe { row.InterfaceLuid.Value })))
+        .filter(|row| relevant.contains(&(row.InterfaceIndex, luid_value(row.InterfaceLuid))))
         .map(|row| {
             (
                 row.InterfaceIndex,
-                unsafe { row.InterfaceLuid.Value },
+                luid_value(row.InterfaceLuid),
                 row.Metric,
                 row.Connected,
                 row.WeakHostSend,
@@ -618,11 +639,11 @@ fn topology(
         .collect();
     let mut link_projection: Vec<_> = links
         .iter()
-        .filter(|row| relevant.contains(&(row.InterfaceIndex, unsafe { row.InterfaceLuid.Value })))
+        .filter(|row| relevant.contains(&(row.InterfaceIndex, luid_value(row.InterfaceLuid))))
         .map(|row| {
             (
                 row.InterfaceIndex,
-                unsafe { row.InterfaceLuid.Value },
+                luid_value(row.InterfaceLuid),
                 row.OperStatus,
                 row.AdminStatus,
                 row.MediaConnectState,
@@ -776,6 +797,59 @@ fn verify_open_routes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem::ManuallyDrop;
+
+    #[test]
+    fn mib_rows_include_entries_past_the_windows_placeholder() {
+        #[repr(C)]
+        struct Fixture {
+            count: u32,
+            rows: [MIB_IPFORWARD_ROW2; 2],
+        }
+
+        let count_offset = offset_of!(MIB_IPFORWARD_TABLE2, NumEntries);
+        let rows_offset = offset_of!(MIB_IPFORWARD_TABLE2, Table);
+        assert_eq!(count_offset, offset_of!(Fixture, count));
+        assert_eq!(rows_offset, offset_of!(Fixture, rows));
+        let fixture = Fixture {
+            count: 2,
+            rows: [7, 19].map(|index| MIB_IPFORWARD_ROW2 {
+                InterfaceIndex: index,
+                ..MIB_IPFORWARD_ROW2::default()
+            }),
+        };
+        // The fixture stays on the stack and must not be passed to FreeMibTable.
+        let table = ManuallyDrop::new(Table(
+            NonNull::from(&fixture).cast::<MIB_IPFORWARD_TABLE2>(),
+        ));
+        // SAFETY: The offsets describe this fixture's count and both rows.
+        let rows = unsafe { table.rows::<MIB_IPFORWARD_ROW2>(count_offset, rows_offset) }.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].InterfaceIndex, 7);
+        assert_eq!(rows[1].InterfaceIndex, 19);
+    }
+
+    #[test]
+    fn mib_rows_reject_empty_and_over_limit_tables() {
+        #[repr(C)]
+        struct Fixture {
+            count: u32,
+            rows: [u8; MAX_TABLE_ROWS + 1],
+        }
+
+        for count in [0, u32::try_from(MAX_TABLE_ROWS).unwrap() + 1] {
+            let fixture = Fixture {
+                count,
+                rows: [0; MAX_TABLE_ROWS + 1],
+            };
+            let table = ManuallyDrop::new(Table(NonNull::from(&fixture)));
+            // SAFETY: Both fields are initialized and the fixture covers the
+            // full advertised length for either count.
+            let rows =
+                unsafe { table.rows::<u8>(offset_of!(Fixture, count), offset_of!(Fixture, rows)) };
+            assert_eq!(rows, Err(NETWORK));
+        }
+    }
 
     fn policy() -> PublicEgressPolicy {
         let body = "version=1\ninterface_index=7\ninterface_luid=8\nsource=10.8.0.4\ngateway=10.8.0.1\ndeny=11.0.0.4/32\ndeny=192.168.2.0/24\n";
