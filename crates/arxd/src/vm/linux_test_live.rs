@@ -36,7 +36,7 @@ pub(super) struct Started {
     pub(super) guest: Stream,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Release {
     Graceful,
     Force,
@@ -136,7 +136,8 @@ impl<C: Custody> LiveBackend<C> {
             return None;
         }
         entry.closed = Some(how);
-        self.entries.lock().ok()?.remove(&boot);
+        // Keep the terminal entry after dropping its transports. The same boot
+        // identity must never reach start again, including after recovery.
         ReleaseEvidence::verified(boot, true, true)
     }
 }

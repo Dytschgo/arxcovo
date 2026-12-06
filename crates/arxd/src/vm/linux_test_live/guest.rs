@@ -91,7 +91,14 @@ impl Guest {
 
     pub(super) async fn close(&mut self, by: Instant) -> Option<()> {
         self.revoke();
-        timeout_at(by, &mut self.task).await.ok()?.ok()
+        // A completed join, including cancellation or panic, has dropped the
+        // monitor's transport. Only a timeout leaves a join pending.
+        timeout_at(by, &mut self.task).await.ok().map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(super) fn abort(&self) {
+        self.task.abort();
     }
 }
 

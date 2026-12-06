@@ -8,6 +8,7 @@ use std::{
 
 use tokio::{
     io::{AsyncWrite, sink},
+    sync::oneshot,
     time::advance,
 };
 
@@ -26,6 +27,8 @@ struct Wire {
     continues: usize,
     pending: bool,
     partial: bool,
+    pending_flush: bool,
+    blocked: Option<oneshot::Sender<()>>,
 }
 
 impl AsyncWrite for Wire {
@@ -40,6 +43,9 @@ impl AsyncWrite for Wire {
                 return Poll::Ready(Ok(1));
             }
             if self.pending {
+                if let Some(blocked) = self.blocked.take() {
+                    blocked.send(()).unwrap();
+                }
                 if self.calls == 1 {
                     cx.waker().wake_by_ref();
                 }
@@ -50,7 +56,13 @@ impl AsyncWrite for Wire {
         Poll::Ready(Ok(bytes.len()))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.pending_flush && self.continues != 0 {
+            if let Some(blocked) = self.blocked.take() {
+                blocked.send(()).unwrap();
+            }
+            return Poll::Pending;
+        }
         Poll::Ready(Ok(()))
     }
 
@@ -160,4 +172,47 @@ async fn cutoff_at_entry_refuses_without_writer() {
         .await,
         Err(ContinueError::Refused(ChannelError::Timeout))
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_while_write_or_flush_is_pending_closes_the_stream() {
+    for (pending, partial, pending_flush) in [
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
+        let cancel = Shutdown::default();
+        let (blocked, waiting) = oneshot::channel();
+        let mut qmp = Qmp::handshake(
+            RECORDS,
+            Wire {
+                pending,
+                partial,
+                pending_flush,
+                blocked: Some(blocked),
+                ..Wire::default()
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let by = Instant::now() + Duration::from_secs(1);
+        let (result, ()) = tokio::join!(qmp.release_test_vm_hold(&cancel, by, || Ok(())), async {
+            waiting.await.unwrap();
+            cancel.cancel();
+        });
+        assert_eq!(
+            result,
+            Err(if partial || pending_flush {
+                ContinueError::Uncertain(ChannelError::Cancelled)
+            } else {
+                ContinueError::Refused(ChannelError::Cancelled)
+            })
+        );
+        assert_eq!(
+            qmp.release_test_vm_hold(&Shutdown::default(), by, || Ok(()))
+                .await,
+            Err(ContinueError::Refused(ChannelError::Closed))
+        );
+    }
 }

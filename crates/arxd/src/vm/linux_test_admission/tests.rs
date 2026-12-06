@@ -1,7 +1,13 @@
 use super::network::{GuestNetwork, Listener};
 use super::*;
 use crate::vm::qemu_args::NETWORK;
-use std::{cell::RefCell, collections::BTreeMap, io::Cursor, rc::Rc};
+use std::{
+    collections::BTreeMap,
+    io::Cursor,
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+use crate::mcp::vm::linux_test_run::{BootIdentity, ReadinessWitness};
 
 const CHILD: Id = [80; 16];
 const ENDPOINTS: EndpointBinding = EndpointBinding {
@@ -283,7 +289,13 @@ impl Machine {
 }
 
 #[derive(Clone)]
-struct Fence(Rc<RefCell<Machine>>);
+struct Fence(Arc<Mutex<Machine>>);
+
+impl Fence {
+    fn state(&self) -> MutexGuard<'_, Machine> {
+        self.0.lock().unwrap()
+    }
+}
 
 struct HeldChild(Id);
 
@@ -295,7 +307,7 @@ impl ChildCustody for HeldChild {
 
 impl HeldControls for Fence {
     fn read(&self, directory: FileIdentity, control: Control) -> Result<impl Read> {
-        let state = self.0.borrow();
+        let state = self.state();
         state
             .files
             .get(&(directory.file[0], control))
@@ -306,7 +318,7 @@ impl HeldControls for Fence {
 
     fn write_leaf(&mut self, leaf: FileIdentity, control: Control, value: &str) -> Result<()> {
         assert_eq!(leaf, file(4));
-        let mut state = self.0.borrow_mut();
+        let mut state = self.state();
         assert_eq!(state.placed, 0);
         let value = if state.bad_readback == Some(control) {
             match control {
@@ -336,7 +348,7 @@ impl LinuxFence for Fence {
         owner: Owner,
         subject: &BootSubject,
     ) -> Result<Option<Disposition>> {
-        let state = self.0.borrow();
+        let state = self.state();
         if owner != state.snapshot.binding.owner {
             return Err(Refusal::Binding);
         }
@@ -350,11 +362,11 @@ impl LinuxFence for Fence {
     }
 
     fn now(&self) -> ClockReading {
-        self.0.borrow().now
+        self.state().now
     }
 
     fn snapshot(&mut self, check: Check) -> Result<Snapshot> {
-        let state = self.0.borrow();
+        let state = self.state();
         if let Some((when, reason)) = state.missing_authority
             && check == when
         {
@@ -364,7 +376,7 @@ impl LinuxFence for Fence {
     }
 
     fn held_immutable(&self, role: VerityRole) -> Result<(HeldImmutable, impl Read)> {
-        let state = self.0.borrow();
+        let state = self.state();
         let immutable = match role {
             VerityRole::Executable => state.snapshot.binding.assets.qemu,
             VerityRole::UefiCode => state.snapshot.binding.assets.code,
@@ -393,7 +405,7 @@ impl LinuxFence for Fence {
     }
 
     fn final_idle(&mut self, _: &Binding, snapshot: &Snapshot) -> Result<Idle> {
-        let state = self.0.borrow();
+        let state = self.state();
         if let Some(reason) = state.final_fault {
             return Err(reason);
         }
@@ -407,7 +419,7 @@ impl LinuxFence for Fence {
         if let Some(previous) = self.prior_disposition(binding.owner, &binding.subject)? {
             return Err(AdmissionError::Replay(previous));
         }
-        let mut state = self.0.borrow_mut();
+        let mut state = self.state();
         let operation = binding.subject.operation;
         if state.active.is_some() {
             return Err(Refusal::Ledger.into());
@@ -425,7 +437,7 @@ impl LinuxFence for Fence {
     }
 
     fn place_bootstrap(&mut self, binding: &Binding) -> Result<HeldChild> {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.state();
         let owner = binding.owner;
         assert_eq!(state.active, Some(binding.subject.operation));
         state.placed += 1;
@@ -443,13 +455,13 @@ impl LinuxFence for Fence {
     }
 
     fn journal_gate(&mut self, child: &HeldChild, gate: Gate) -> Result<()> {
-        self.0.borrow_mut().journal.push((child.identity(), gate));
+        self.state().journal.push((child.identity(), gate));
         Ok(())
     }
 
     fn release_gate(&mut self, child: &HeldChild, gate: Gate, permit: ReleaseGate) -> Dispatch {
         let child = child.identity();
-        let mut state = self.0.borrow_mut();
+        let mut state = self.state();
         assert_eq!(state.journal.last(), Some(&(child, gate)));
         assert_eq!(child, CHILD);
         match state.handoff {
@@ -488,11 +500,11 @@ impl LinuxFence for Fence {
     }
 
     fn guest_ack(&mut self) -> Result<Option<GuestAck>> {
-        Ok(self.0.borrow().ack)
+        Ok(self.state().ack)
     }
 
     fn quiesce(&mut self, _: &Binding, child: Option<&HeldChild>) -> StopProof {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.state();
         state.stopped += 1;
         if state.placed == 0 {
             return StopProof::Closed(ClosedAttempt {
@@ -508,7 +520,7 @@ impl LinuxFence for Fence {
     }
 
     fn settle(&mut self, binding: &Binding, disposition: Disposition) -> Result<()> {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.state();
         if state.commit_fails {
             return Err(Refusal::CleanupUnconfirmed);
         }
@@ -522,7 +534,7 @@ impl LinuxFence for Fence {
     }
 
     fn renew_watchdog(&mut self, child: &HeldChild, deadline: TimePair) -> Result<()> {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.state();
         assert_eq!(child.identity(), CHILD);
         before(state.now, state.watchdog.ok_or(Refusal::Deadline)?)?;
         state.watchdog = Some(deadline);
@@ -539,9 +551,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::at(Instant::now() + Duration::from_hours(1))
+    }
+
+    fn at(monotonic: Instant) -> Self {
         let now = ClockReading {
             utc_ms: NOW_UTC,
-            monotonic: Instant::now() + Duration::from_hours(1),
+            monotonic,
         };
         let binding = make_binding(now.monotonic);
         let snapshot = make_snapshot(&binding, now);
@@ -611,7 +627,7 @@ impl Fixture {
         Self {
             now,
             binding,
-            fence: Fence(Rc::new(RefCell::new(state))),
+            fence: Fence(Arc::new(Mutex::new(state))),
             backend: LinuxTest::new(),
         }
     }
@@ -633,17 +649,97 @@ impl Fixture {
 
     fn assert_refused(&self, reason: Refusal) {
         assert_eq!(self.reserve().err(), Some(reason.into()));
-        self.fence.0.borrow().assert_effects(0, 0, 0);
+        self.fence.state().assert_effects(0, 0, 0);
     }
 
     fn rebinding(&mut self) {
-        let mut state = self.fence.0.borrow_mut();
+        let mut state = self.fence.state();
         state.snapshot.binding = self.binding.clone();
         state.snapshot.argv = self
             .binding
             .plan
             .arguments(&self.binding.peak, &self.binding.assets)
             .unwrap();
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::vm) enum ReadinessCase {
+    Running,
+    RefusedRunningCheck,
+    ExpiredWatchdog,
+}
+
+pub(in crate::vm) struct BridgeSession {
+    boot: BootIdentity,
+    fixture: Fixture,
+    session: LinuxSession<Fence>,
+}
+
+impl BridgeSession {
+    pub(in crate::vm) fn start(boot: BootIdentity) -> Self {
+        let mut fixture = Fixture::at(Instant::now());
+        fixture.binding.owner.peer = boot.vm.owner;
+        fixture.binding.subject.vm = boot.vm.vm_id;
+        fixture.binding.subject.generation = boot.vm.generation;
+        fixture.binding.subject.boot_nonce = boot.boot_id;
+        fixture.binding.claim.id = boot.vm.claim;
+        {
+            let mut state = fixture.fence.state();
+            state.snapshot.idle.as_mut().unwrap().owner = fixture.binding.owner;
+        }
+        fixture.rebinding();
+        let mut session = fixture.start();
+        LinuxTest::resume(&mut session).unwrap();
+        Self {
+            boot,
+            fixture,
+            session,
+        }
+    }
+
+    pub(in crate::vm) fn ready(
+        &mut self,
+        witness: ReadinessWitness,
+        observed: Instant,
+        case: ReadinessCase,
+    ) -> bool {
+        assert_eq!(witness.boot(), self.boot);
+        let previous = {
+            let mut state = self.fixture.fence.state();
+            state.now.monotonic = Instant::now();
+            state.snapshot.stamp.monotonic = state.now.monotonic;
+            let stamp = state.snapshot.stamp;
+            state.snapshot.idle.as_mut().unwrap().source_capture = stamp;
+            state.ack = Some(GuestAck {
+                subject: self.fixture.binding.subject,
+                endpoint: ENDPOINTS.guest,
+                captured: Stamp {
+                    monotonic: observed,
+                    utc_ms: None,
+                },
+            });
+            match case {
+                ReadinessCase::Running => (),
+                ReadinessCase::RefusedRunningCheck => {
+                    state.missing_authority = Some((Check::Running, Refusal::OwnerActive));
+                }
+                ReadinessCase::ExpiredWatchdog => {
+                    state.watchdog.as_mut().unwrap().monotonic = state.now.monotonic;
+                }
+            }
+            state.watchdog.unwrap().monotonic
+        };
+        let result = LinuxTest::ready(&mut self.session);
+        match case {
+            ReadinessCase::Running => {
+                assert_eq!(result, Ok(true));
+                assert!(self.fixture.fence.state().watchdog.unwrap().monotonic > previous);
+            }
+            ReadinessCase::RefusedRunningCheck => assert_eq!(result, Err(Refusal::OwnerActive)),
+            ReadinessCase::ExpiredWatchdog => assert_eq!(result, Err(Refusal::Deadline)),
+        }
+        result == Ok(true)
     }
 }
 
@@ -672,7 +768,7 @@ fn equality_admits_once_and_leaves_five_cpus_and_sixteen_gib() {
     );
     LinuxTest::resume(&mut session).unwrap();
     assert_eq!(LinuxTest::resume(&mut session), Err(Refusal::Spent));
-    let mut state = fixture.fence.0.borrow_mut();
+    let mut state = fixture.fence.state();
     state.assert_effects(1, 1, 1);
     assert_eq!(state.files[&(4, Control::EffectiveCpus)].as_slice(), b"0-3");
     assert_eq!(
@@ -704,7 +800,7 @@ fn equality_admits_once_and_leaves_five_cpus_and_sixteen_gib() {
         .err(),
         Some(AdmissionError::Replay(Disposition::Released))
     );
-    fixture.fence.0.borrow().assert_effects(1, 1, 1);
+    fixture.fence.state().assert_effects(1, 1, 1);
 }
 
 #[test]
@@ -716,17 +812,11 @@ fn individual_cpu_byte_and_task_deficits_refuse() {
         (Control::PidsMax, "47".to_owned(), Refusal::Tasks),
     ] {
         let fixture = Fixture::new();
-        fixture.fence.0.borrow_mut().set(2, control, &value);
+        fixture.fence.state().set(2, control, &value);
         fixture.assert_refused(reason);
     }
     let fixture = Fixture::new();
-    fixture
-        .fence
-        .0
-        .borrow_mut()
-        .snapshot
-        .host
-        .outstanding_host_bytes = 1;
+    fixture.fence.state().snapshot.host.outstanding_host_bytes = 1;
     fixture.assert_refused(Refusal::Ram);
 }
 
@@ -744,7 +834,7 @@ fn missing_controllers_or_interfaces_fail_at_every_edge() {
                     .filter(|c| *c != controller)
                     .collect::<Vec<_>>()
                     .join(" ");
-                fixture.fence.0.borrow_mut().set(index, control, &available);
+                fixture.fence.state().set(index, control, &available);
                 fixture.assert_refused(Refusal::Hierarchy);
             }
         }
@@ -758,7 +848,7 @@ fn missing_controllers_or_interfaces_fail_at_every_edge() {
         Control::EffectiveCpus,
     ] {
         let fixture = Fixture::new();
-        fixture.fence.0.borrow_mut().files.remove(&(2, control));
+        fixture.fence.state().files.remove(&(2, control));
         fixture.assert_refused(Refusal::Control);
     }
 }
@@ -798,28 +888,20 @@ fn malformed_control_and_hierarchy_fail_closed() {
         (Control::PidsCurrent, "0\n\n", Refusal::Control),
     ] {
         let fixture = Fixture::new();
-        fixture.fence.0.borrow_mut().set(4, control, value);
+        fixture.fence.state().set(4, control, value);
         fixture.assert_refused(reason);
     }
     let fixture = Fixture::new();
     fixture
         .fence
-        .0
-        .borrow_mut()
+        .state()
         .set(4, Control::PidsCurrent, &"0".repeat(4097));
     fixture.assert_refused(Refusal::Control);
 
     let mut fixture = Fixture::new();
     fixture.binding.hierarchy.scopes.remove(1);
     fixture.rebinding();
-    fixture
-        .fence
-        .0
-        .borrow_mut()
-        .snapshot
-        .host
-        .accounting
-        .remove(1);
+    fixture.fence.state().snapshot.host.accounting.remove(1);
     fixture.assert_refused(Refusal::Hierarchy);
 }
 
@@ -867,7 +949,7 @@ fn rational_limits_and_local_counter_headrooms() {
     fixture.binding.peak.vcpus = 1;
     fixture.rebinding();
     {
-        let mut state = fixture.fence.0.borrow_mut();
+        let mut state = fixture.fence.state();
         state.set(2, Control::CpuMax, "150000 100000");
         state.set(3, Control::CpuMax, "max 200000");
         for (node, memory_max, memory_current, tasks_max, tasks_current) in
@@ -884,18 +966,13 @@ fn rational_limits_and_local_counter_headrooms() {
 
     for current in [48, 49] {
         let fixture = Fixture::new();
-        fixture
-            .fence
-            .0
-            .borrow_mut()
-            .set(2, Control::PidsCurrent, &current);
+        fixture.fence.state().set(2, Control::PidsCurrent, &current);
         fixture.assert_refused(Refusal::Tasks);
     }
     let fixture = Fixture::new();
     fixture
         .fence
-        .0
-        .borrow_mut()
+        .state()
         .set(1, Control::CpuMax, "50000 100000");
     fixture.assert_refused(Refusal::Cpu);
 }
@@ -904,11 +981,11 @@ fn rational_limits_and_local_counter_headrooms() {
 fn owner_cpu_and_ram_reserves_apply_at_shared_scopes() {
     for online in ["0", "0-2,4-8"] {
         let fixture = Fixture::new();
-        fixture.fence.0.borrow_mut().snapshot.host.online = cpus(online);
+        fixture.fence.state().snapshot.host.online = cpus(online);
         fixture.assert_refused(Refusal::Cpu);
     }
     let fixture = Fixture::new();
-    fixture.fence.0.borrow_mut().snapshot.host.owner_eligible = cpus("0-7");
+    fixture.fence.state().snapshot.host.owner_eligible = cpus("0-7");
     fixture.assert_refused(Refusal::Cpu);
 
     let mut fixture = Fixture::new();
@@ -917,8 +994,7 @@ fn owner_cpu_and_ram_reserves_apply_at_shared_scopes() {
     fixture.assert_refused(Refusal::Ram);
     fixture
         .fence
-        .0
-        .borrow_mut()
+        .state()
         .set(2, Control::MemoryMax, &(22 * GIB));
     fixture.assert_refused(Refusal::Cpu);
 
@@ -931,7 +1007,7 @@ fn owner_cpu_and_ram_reserves_apply_at_shared_scopes() {
     fixture.assert_refused(Refusal::Ram);
     fixture.binding.peak.external_overhead = Some(0);
     fixture.rebinding();
-    fixture.fence.0.borrow_mut().snapshot.host.mem_available_kib = u64::MAX;
+    fixture.fence.state().snapshot.host.mem_available_kib = u64::MAX;
     fixture.assert_refused(Refusal::Ram);
 }
 
@@ -946,7 +1022,7 @@ fn unlimited_controls_need_exact_finite_readback_before_placement() {
         Control::PidsMax,
     ] {
         let fixture = Fixture::new();
-        let mut state = fixture.fence.0.borrow_mut();
+        let mut state = fixture.fence.state();
         for node in 1..=4 {
             state.set(node, Control::CpuMax, "max 200000");
             state.set(node, Control::MemoryMax, "max");
@@ -963,7 +1039,7 @@ fn materialized_bootstrap_overlap_is_bound_to_exact_local_counters() {
     for proven in [true, false] {
         let mut fixture = Fixture::new();
         let authority = fixture.reserve().unwrap();
-        let mut state = fixture.fence.0.borrow_mut();
+        let mut state = fixture.fence.state();
         let overlap = Counts {
             bytes: 4096,
             tasks: 1,
@@ -986,7 +1062,7 @@ fn materialized_bootstrap_overlap_is_bound_to_exact_local_counters() {
                 fixture.backend.start(authority).err(),
                 Some(Refusal::Ledger)
             );
-            fixture.fence.0.borrow().assert_effects(1, 0, 0);
+            fixture.fence.state().assert_effects(1, 0, 0);
         }
     }
 }
@@ -1002,12 +1078,12 @@ fn sole_host_slot_counts_pending_and_quarantine_across_issuer_restart() {
     fixture.binding = original;
     fixture.rebinding();
 
-    fixture.fence.0.borrow_mut().handoff = Handoff::Uncertain;
+    fixture.fence.state().handoff = Handoff::Uncertain;
     assert_eq!(
         fixture.backend.start(authority).err(),
         Some(Refusal::CleanupUnconfirmed)
     );
-    let state = fixture.fence.0.borrow();
+    let state = fixture.fence.state();
     state.assert_effects(1, 0, 0);
     assert_eq!(state.journal, vec![(CHILD, Gate::Exec)]);
     assert_eq!(state.active, Some(fixture.binding.subject.operation));
@@ -1027,7 +1103,7 @@ fn sole_host_slot_counts_pending_and_quarantine_across_issuer_restart() {
 fn idle_source_requires_continuity_and_inclusive_duration() {
     let mut fixture = Fixture::new();
     let authority = fixture.reserve().unwrap();
-    let mut state = fixture.fence.0.borrow_mut();
+    let mut state = fixture.fence.state();
     let mut idle = state.snapshot.idle.unwrap();
     idle.continuous_from += Duration::from_nanos(1);
     state.snapshot.idle = Some(idle);
@@ -1036,7 +1112,7 @@ fn idle_source_requires_continuity_and_inclusive_duration() {
         fixture.backend.start(authority).err(),
         Some(Refusal::OwnerActive)
     );
-    fixture.fence.0.borrow().assert_effects(1, 0, 0);
+    fixture.fence.state().assert_effects(1, 0, 0);
 
     let mutations: &[fn(&mut Idle)] = &[
         |idle: &mut Idle| idle.owner.uid += 1,
@@ -1046,11 +1122,11 @@ fn idle_source_requires_continuity_and_inclusive_duration() {
     ];
     for mutate in mutations {
         let fixture = Fixture::new();
-        mutate(fixture.fence.0.borrow_mut().snapshot.idle.as_mut().unwrap());
+        mutate(fixture.fence.state().snapshot.idle.as_mut().unwrap());
         fixture.assert_refused(Refusal::IdleUnverified);
     }
     let fixture = Fixture::new();
-    fixture.fence.0.borrow_mut().snapshot.idle = None;
+    fixture.fence.state().snapshot.idle = None;
     fixture.assert_refused(Refusal::IdleUnverified);
 }
 
@@ -1063,7 +1139,7 @@ fn capture_age_and_utc_use_independent_clocks_and_source_timestamps() {
         (-1_i64, Some(Refusal::Freshness)),
     ] {
         let mut fixture = Fixture::new();
-        let mut state = fixture.fence.0.borrow_mut();
+        let mut state = fixture.fence.state();
         state.snapshot.stamp.monotonic = if stamp < 0 {
             fixture.now.monotonic + Duration::from_nanos(1)
         } else {
@@ -1083,11 +1159,11 @@ fn capture_age_and_utc_use_independent_clocks_and_source_timestamps() {
 
     for utc in [NOW_UTC - 5001, NOW_UTC + 1, -1] {
         let fixture = Fixture::new();
-        fixture.fence.0.borrow_mut().snapshot.stamp.utc_ms = Some(utc);
+        fixture.fence.state().snapshot.stamp.utc_ms = Some(utc);
         fixture.assert_refused(Refusal::Freshness);
     }
     let fixture = Fixture::new();
-    let mut state = fixture.fence.0.borrow_mut();
+    let mut state = fixture.fence.state();
     let idle = state.snapshot.idle.as_mut().unwrap();
     idle.source_capture.monotonic -= Duration::from_secs(6);
     idle.continuous_from -= Duration::from_secs(6);
@@ -1104,12 +1180,12 @@ fn launch_deadlines_are_exclusive_and_cancel_wins_at_final_fence() {
     ] {
         let mut fixture = Fixture::new();
         let authority = fixture.reserve().unwrap();
-        let mut state = fixture.fence.0.borrow_mut();
+        let mut state = fixture.fence.state();
         state.now.utc_ms += utc_delta;
         state.now.monotonic += monotonic_delta;
         drop(state);
         assert_eq!(fixture.backend.start(authority).err(), Some(expected));
-        fixture.fence.0.borrow().assert_effects(1, 0, 0);
+        fixture.fence.state().assert_effects(1, 0, 0);
     }
 
     for (handoff, expected) in [
@@ -1119,18 +1195,18 @@ fn launch_deadlines_are_exclusive_and_cancel_wins_at_final_fence() {
     ] {
         let mut fixture = Fixture::new();
         let authority = fixture.reserve().unwrap();
-        fixture.fence.0.borrow_mut().handoff = handoff;
+        fixture.fence.state().handoff = handoff;
         assert_eq!(fixture.backend.start(authority).err(), Some(expected));
-        fixture.fence.0.borrow().assert_effects(1, 0, 0);
+        fixture.fence.state().assert_effects(1, 0, 0);
     }
 
     let mut fixture = Fixture::new();
     fixture.binding.validity.phase.utc_ms = NOW_UTC + 1;
     fixture.rebinding();
     let mut session = fixture.start();
-    fixture.fence.0.borrow_mut().now.utc_ms += 1;
+    fixture.fence.state().now.utc_ms += 1;
     assert_eq!(LinuxTest::resume(&mut session), Err(Refusal::Deadline));
-    fixture.fence.0.borrow().assert_effects(1, 1, 0);
+    fixture.fence.state().assert_effects(1, 1, 0);
 }
 
 #[test]
@@ -1138,30 +1214,30 @@ fn cancellation_activity_and_lost_writer_are_rechecked_before_resume() {
     for reason in [Refusal::Cancelled, Refusal::Storage] {
         let mut fixture = Fixture::new();
         let mut session = fixture.start();
-        fixture.fence.0.borrow_mut().final_fault = Some(reason);
+        fixture.fence.state().final_fault = Some(reason);
         assert_eq!(LinuxTest::resume(&mut session), Err(reason));
-        fixture.fence.0.borrow().assert_effects(1, 1, 0);
+        fixture.fence.state().assert_effects(1, 1, 0);
     }
     let mut fixture = Fixture::new();
     let mut session = fixture.start();
-    let mut state = fixture.fence.0.borrow_mut();
+    let mut state = fixture.fence.state();
     let mut idle = state.snapshot.idle.unwrap();
     idle.continuous_from = fixture.now.monotonic;
     state.final_idle = Some(idle);
     drop(state);
     assert_eq!(LinuxTest::resume(&mut session), Err(Refusal::OwnerActive));
-    fixture.fence.0.borrow().assert_effects(1, 1, 0);
+    fixture.fence.state().assert_effects(1, 1, 0);
 
     let mut fixture = Fixture::new();
     let mut session = fixture.start();
-    let mut state = fixture.fence.0.borrow_mut();
+    let mut state = fixture.fence.state();
     state.snapshot.idle.as_mut().unwrap().source_capture.utc_ms = Some(NOW_UTC - 1);
     drop(state);
     assert_eq!(
         LinuxTest::resume(&mut session),
         Err(Refusal::IdleUnverified)
     );
-    fixture.fence.0.borrow().assert_effects(1, 1, 0);
+    fixture.fence.state().assert_effects(1, 1, 0);
 }
 
 #[test]
@@ -1202,12 +1278,12 @@ fn protected_bindings_cannot_be_substituted_after_reserve() {
     for mutate in mutations {
         let mut fixture = Fixture::new();
         let authority = fixture.reserve().unwrap();
-        mutate(&mut fixture.fence.0.borrow_mut().snapshot.binding);
+        mutate(&mut fixture.fence.state().snapshot.binding);
         assert_eq!(
             fixture.backend.start(authority).err(),
             Some(Refusal::Binding)
         );
-        fixture.fence.0.borrow().assert_effects(1, 0, 0);
+        fixture.fence.state().assert_effects(1, 0, 0);
     }
 }
 
@@ -1225,32 +1301,22 @@ fn rechecks_use_actual_child_and_actual_loaded_assets() {
     for mutate in mutations {
         let mut fixture = Fixture::new();
         let authority = fixture.reserve().unwrap();
-        mutate(
-            fixture
-                .fence
-                .0
-                .borrow_mut()
-                .snapshot
-                .child
-                .as_mut()
-                .unwrap(),
-        );
+        mutate(fixture.fence.state().snapshot.child.as_mut().unwrap());
         assert_eq!(fixture.backend.start(authority).err(), Some(Refusal::Child));
-        fixture.fence.0.borrow().assert_effects(1, 0, 0);
+        fixture.fence.state().assert_effects(1, 0, 0);
     }
     for reason in [Refusal::Assets, Refusal::Storage] {
         let mut fixture = Fixture::new();
         let mut session = fixture.start();
-        fixture.fence.0.borrow_mut().missing_authority = Some((Check::Resume, reason));
+        fixture.fence.state().missing_authority = Some((Check::Resume, reason));
         assert_eq!(LinuxTest::resume(&mut session), Err(reason));
-        fixture.fence.0.borrow().assert_effects(1, 1, 0);
+        fixture.fence.state().assert_effects(1, 1, 0);
     }
     let mut fixture = Fixture::new();
     let mut session = fixture.start();
     fixture
         .fence
-        .0
-        .borrow_mut()
+        .state()
         .snapshot
         .paused
         .as_mut()
@@ -1260,7 +1326,7 @@ fn rechecks_use_actual_child_and_actual_loaded_assets() {
 
     let mut fixture = Fixture::new();
     let authority = fixture.reserve().unwrap();
-    fixture.fence.0.borrow_mut().snapshot.host.child_affinity = Some(cpus("0-2"));
+    fixture.fence.state().snapshot.host.child_affinity = Some(cpus("0-2"));
     assert_eq!(fixture.backend.start(authority).err(), Some(Refusal::Cpu));
 }
 
@@ -1275,7 +1341,7 @@ fn network_plan_refuses_extra_channels_devices_and_options() {
         "bridge,id=arxnet0",
     ] {
         let fixture = Fixture::new();
-        let mut state = fixture.fence.0.borrow_mut();
+        let mut state = fixture.fence.state();
         let net = state
             .snapshot
             .argv
@@ -1296,8 +1362,7 @@ fn network_plan_refuses_extra_channels_devices_and_options() {
         let fixture = Fixture::new();
         fixture
             .fence
-            .0
-            .borrow_mut()
+            .state()
             .snapshot
             .argv
             .retain(|arg| arg != option);
@@ -1313,41 +1378,28 @@ fn network_plan_refuses_extra_channels_devices_and_options() {
         let fixture = Fixture::new();
         fixture
             .fence
-            .0
-            .borrow_mut()
+            .state()
             .snapshot
             .argv
             .extend(extra.map(str::to_owned));
         fixture.assert_refused(Refusal::Network);
     }
     let fixture = Fixture::new();
-    fixture
-        .fence
-        .0
-        .borrow_mut()
-        .snapshot
-        .channels
-        .publication_disabled = false;
+    fixture.fence.state().snapshot.channels.publication_disabled = false;
     fixture.assert_refused(Refusal::Network);
 
     let fixture = Fixture::new();
-    fixture
-        .fence
-        .0
-        .borrow_mut()
-        .snapshot
-        .descriptors
-        .push(Descriptor {
-            number: 13,
-            object: file(99),
-        });
+    fixture.fence.state().snapshot.descriptors.push(Descriptor {
+        number: 13,
+        object: file(99),
+    });
     fixture.assert_refused(Refusal::Network);
 
     let mut fixture = Fixture::new();
     let mut session = fixture.start();
-    fixture.fence.0.borrow_mut().snapshot.channels.peer = Some(SIBLING);
+    fixture.fence.state().snapshot.channels.peer = Some(SIBLING);
     assert_eq!(LinuxTest::resume(&mut session), Err(Refusal::Network));
-    fixture.fence.0.borrow().assert_effects(1, 1, 0);
+    fixture.fence.state().assert_effects(1, 1, 0);
 }
 
 #[test]
@@ -1367,21 +1419,12 @@ fn network_receipt_requires_positive_controls_and_guest_attempts() {
     ];
     for mutate in mutations {
         let fixture = Fixture::new();
-        mutate(
-            fixture
-                .fence
-                .0
-                .borrow_mut()
-                .snapshot
-                .network
-                .as_mut()
-                .unwrap(),
-        );
+        mutate(fixture.fence.state().snapshot.network.as_mut().unwrap());
         fixture.assert_refused(Refusal::Network);
     }
     let fixture = Fixture::new();
     // The diskless qualifier cannot provide a network receipt or child proof.
-    fixture.fence.0.borrow_mut().snapshot.network = None;
+    fixture.fence.state().snapshot.network = None;
     fixture.assert_refused(Refusal::Network);
 }
 
@@ -1389,7 +1432,7 @@ fn network_receipt_requires_positive_controls_and_guest_attempts() {
 fn post_go_loss_and_bad_readiness_fail_closed() {
     let mut fixture = Fixture::new();
     let mut session = fixture.start();
-    fixture.fence.0.borrow_mut().snapshot.paused = None;
+    fixture.fence.state().snapshot.paused = None;
     assert_eq!(LinuxTest::resume(&mut session), Err(Refusal::Paused));
     assert_eq!(LinuxTest::ready(&mut session), Ok(false));
     assert_eq!(LinuxTest::release(&mut session), Ok(Disposition::Dirty));
@@ -1399,7 +1442,7 @@ fn post_go_loss_and_bad_readiness_fail_closed() {
     LinuxTest::resume(&mut session).unwrap();
     let mut old_boot = fixture.binding.subject;
     old_boot.boot_nonce = SIBLING;
-    let mut state = fixture.fence.0.borrow_mut();
+    let mut state = fixture.fence.state();
     state.ack = Some(GuestAck {
         subject: old_boot,
         endpoint: ENDPOINTS.guest,
@@ -1408,7 +1451,7 @@ fn post_go_loss_and_bad_readiness_fail_closed() {
     drop(state);
     assert_eq!(LinuxTest::ready(&mut session), Err(Refusal::Binding));
     assert_eq!(LinuxTest::release(&mut session), Ok(Disposition::Dirty));
-    fixture.fence.0.borrow().assert_effects(1, 1, 1);
+    fixture.fence.state().assert_effects(1, 1, 1);
 }
 
 #[test]
@@ -1416,10 +1459,10 @@ fn runtime_idle_loss_withdraws_readiness_and_quiesces() {
     let mut fixture = Fixture::new();
     let mut session = fixture.start();
     LinuxTest::resume(&mut session).unwrap();
-    fixture.fence.0.borrow_mut().snapshot.idle = None;
+    fixture.fence.state().snapshot.idle = None;
     assert_eq!(LinuxTest::ready(&mut session), Err(Refusal::IdleUnverified));
     assert_eq!(LinuxTest::release(&mut session), Ok(Disposition::Dirty));
-    assert_eq!(fixture.fence.0.borrow().stopped, 1);
+    assert_eq!(fixture.fence.state().stopped, 1);
 }
 
 #[test]
@@ -1436,7 +1479,7 @@ fn zombie_populated_leaf_open_endpoint_or_lost_release_commit_keep_charge() {
         let mut session = fixture.start();
         let mut proof = closed_child();
         mutate(&mut proof);
-        fixture.fence.0.borrow_mut().stop_proof = StopProof::Closed(proof);
+        fixture.fence.state().stop_proof = StopProof::Closed(proof);
         assert_eq!(
             stop_and_release(&mut session),
             Err(Refusal::CleanupUnconfirmed)
@@ -1445,14 +1488,14 @@ fn zombie_populated_leaf_open_endpoint_or_lost_release_commit_keep_charge() {
             LinuxTest::release(&mut session),
             Err(Refusal::CleanupUnconfirmed)
         );
-        let state = fixture.fence.0.borrow();
+        let state = fixture.fence.state();
         assert_eq!(state.active, Some(fixture.binding.subject.operation));
         state.assert_effects(1, 1, 0);
     }
 
     let mut fixture = Fixture::new();
     let mut session = fixture.start();
-    fixture.fence.0.borrow_mut().commit_fails = true;
+    fixture.fence.state().commit_fails = true;
     assert_eq!(
         stop_and_release(&mut session),
         Err(Refusal::CleanupUnconfirmed)
@@ -1462,7 +1505,7 @@ fn zombie_populated_leaf_open_endpoint_or_lost_release_commit_keep_charge() {
         Err(Refusal::CleanupUnconfirmed)
     );
     assert_eq!(
-        fixture.fence.0.borrow().active,
+        fixture.fence.state().active,
         Some(fixture.binding.subject.operation)
     );
 }
@@ -1471,12 +1514,12 @@ fn zombie_populated_leaf_open_endpoint_or_lost_release_commit_keep_charge() {
 fn loss_after_actual_go_reaps_only_held_child_and_retains_the_charge() {
     let mut fixture = Fixture::new();
     let authority = fixture.reserve().unwrap();
-    fixture.fence.0.borrow_mut().handoff = Handoff::LostAfterEffect;
+    fixture.fence.state().handoff = Handoff::LostAfterEffect;
     assert_eq!(
         fixture.backend.start(authority).err(),
         Some(Refusal::CleanupUnconfirmed)
     );
-    let state = fixture.fence.0.borrow();
+    let state = fixture.fence.state();
     state.assert_effects(1, 1, 0);
     assert_eq!(state.stopped, 1);
     assert_eq!(state.active, Some(fixture.binding.subject.operation));
@@ -1486,14 +1529,14 @@ fn loss_after_actual_go_reaps_only_held_child_and_retains_the_charge() {
 fn forced_proven_release_is_dirty_and_settled_once() {
     let mut fixture = Fixture::new();
     let mut session = fixture.start();
-    fixture.fence.0.borrow_mut().stop_proof = StopProof::Closed(ClosedAttempt {
+    fixture.fence.state().stop_proof = StopProof::Closed(ClosedAttempt {
         forced: true,
         ..closed_child()
     });
     assert_eq!(stop_and_release(&mut session), Ok(Disposition::Dirty));
     assert_eq!(LinuxTest::release(&mut session), Ok(Disposition::Dirty));
-    assert_eq!(fixture.fence.0.borrow().active, None);
-    assert_eq!(fixture.fence.0.borrow().stopped, 1);
+    assert_eq!(fixture.fence.state().active, None);
+    assert_eq!(fixture.fence.state().stopped, 1);
 }
 
 #[test]
@@ -1531,12 +1574,12 @@ fn held_byte_digest_and_independent_verity_refuse_at_the_exec_gate() {
     ] {
         let mut fixture = Fixture::new();
         let authority = fixture.reserve().unwrap();
-        fixture.fence.0.borrow_mut().asset_fault = Some(fault);
+        fixture.fence.state().asset_fault = Some(fault);
         assert_eq!(
             fixture.backend.start(authority).err(),
             Some(Refusal::Assets)
         );
-        fixture.fence.0.borrow().assert_effects(1, 0, 0);
+        fixture.fence.state().assert_effects(1, 0, 0);
     }
 }
 
@@ -1561,7 +1604,7 @@ fn authenticated_retry_uses_recorded_disposition_after_phase_expiry_and_idle_los
     let mut session = fixture.start();
     assert_eq!(stop_and_release(&mut session), Ok(Disposition::Released));
     {
-        let mut state = fixture.fence.0.borrow_mut();
+        let mut state = fixture.fence.state();
         state.now.utc_ms = fixture.binding.validity.phase.utc_ms;
         state.now.monotonic = fixture.binding.validity.phase.monotonic;
         state.snapshot.idle = None;
@@ -1588,11 +1631,11 @@ fn authenticated_retry_uses_recorded_disposition_after_phase_expiry_and_idle_los
     );
     fixture.binding.subject.generation = SIBLING;
     assert_eq!(fixture.reserve().err(), Some(Refusal::Binding.into()));
-    fixture.fence.0.borrow().assert_effects(1, 1, 0);
+    fixture.fence.state().assert_effects(1, 1, 0);
 }
 
 fn advance_host_sample(fixture: &Fixture, host_utc_ms: Option<i64>) {
-    let mut state = fixture.fence.0.borrow_mut();
+    let mut state = fixture.fence.state();
     state.now.utc_ms += 1;
     state.now.monotonic += Duration::from_millis(1);
     let now = state.now;
@@ -1615,7 +1658,7 @@ fn fresh_but_regressed_host_utc_prevents_exec() {
         fixture.backend.start(authority).err(),
         Some(Refusal::Freshness)
     );
-    fixture.fence.0.borrow().assert_effects(1, 0, 0);
+    fixture.fence.state().assert_effects(1, 0, 0);
 }
 
 #[test]
@@ -1631,6 +1674,6 @@ fn fresh_but_regressed_host_utc_prevents_resume_even_across_a_missing_utc_sample
         advance_host_sample(&fixture, Some(NOW_UTC - 1));
         assert_eq!(LinuxTest::resume(&mut session), Err(Refusal::Freshness));
         assert_eq!(LinuxTest::ready(&mut session), Ok(false));
-        fixture.fence.0.borrow().assert_effects(1, 1, 0);
+        fixture.fence.state().assert_effects(1, 1, 0);
     }
 }
