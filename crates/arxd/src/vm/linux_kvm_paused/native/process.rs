@@ -56,6 +56,24 @@ pub(super) fn pid_directory(procfs: &File, pid: Pid) -> io::Result<File> {
     )
 }
 
+pub(super) fn boot_id(procfs: &File) -> io::Result<Id> {
+    let mut dir = procfs.try_clone()?;
+    for component in ["sys", "kernel", "random"] {
+        dir = held(
+            &dir,
+            component,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        )?;
+    }
+    let text = read_text(
+        held(&dir, "boot_id", OFlags::RDONLY | OFlags::NOFOLLOW)?,
+        64,
+    )?;
+    let mut boot = [0; 16];
+    hex::decode_to_slice(text.trim().replace('-', ""), &mut boot).map_err(|_| invalid())?;
+    Ok(boot)
+}
+
 pub(super) fn birth_id(pid: u32, ticks: u64) -> Id {
     let mut id = [0; 16];
     id[..4].copy_from_slice(&pid.to_le_bytes());
@@ -63,7 +81,7 @@ pub(super) fn birth_id(pid: u32, ticks: u64) -> Id {
     id
 }
 
-fn namespace(dir: &File, name: &str) -> io::Result<u64> {
+pub(super) fn namespace(dir: &File, name: &str) -> io::Result<u64> {
     let stat = fs::statat(dir, name, AtFlags::empty())?;
     Ok(stat.st_ino)
 }

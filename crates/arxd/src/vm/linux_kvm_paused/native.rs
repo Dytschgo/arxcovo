@@ -14,13 +14,12 @@ use std::{
         fd::{AsFd, OwnedFd},
         unix::net::UnixStream,
     },
-    path::Path,
     task::Poll,
     time::{Duration, Instant as HostInstant},
 };
 
 use rustix::{
-    fs::{self, FileType, Mode, OFlags, ResolveFlags},
+    fs::{self, FileType, OFlags},
     io::Errno,
     process::{Signal, pidfd_send_signal},
 };
@@ -57,14 +56,14 @@ use crate::{
         },
         linux_test_admission::{
             Hierarchy,
-            owner_custody::{InstalledOwnerScope, ScopeIdentity, ScopeWitness},
+            owner_custody::{InstalledOwnerScope, ScopeIdentity},
         },
         qemu_distribution::EnrolledLinuxDistribution,
         qmp::ChannelError,
     },
 };
 pub(in crate::vm) use leaf::Resources;
-use leaf::{Leaf, Members};
+use leaf::{Gate, Leaf, Members};
 pub(in crate::vm) use process::Birth;
 use process::{birth_id, check_namespaces, invalid, live, pid_directory, pid_u32, read_stat};
 
@@ -72,17 +71,25 @@ use process::{birth_id, check_namespaces, invalid, live, pid_directory, pid_u32,
 /// policies, durable asset anchors and independent live observations. No
 /// provider may derive this authority from CLI arguments, a stock unit, or
 /// the user's UID. This slice supplies no installed provider or dispatch.
-pub(in crate::vm) trait InstalledQualifier: ScopeWitness + ControlFence {
+pub(in crate::vm) trait InstalledQualifier: ControlFence {
+    /// Obtain a fresh attestation from the protected issuer. Its writer
+    /// epoch must be the one excluded from turnover by the current permit.
+    fn owner_scope(&self) -> Result<InstalledOwnerScope, Error>;
     fn journal_scope(&self) -> Result<Scope, Error>;
-    /// Attest protected ancestry, writer exclusion and sidecar headroom for
-    /// the exact held journal directory. The enclosing writer permit must
-    /// cover the subsequent journal operations.
-    fn journal_directory(&self, directory: &File) -> Result<(), Error>;
-    fn resources(&self, leaf: &str, hierarchy: &Hierarchy) -> Result<Resources, Error>;
+    fn resources(
+        &self,
+        leaf: &str,
+        hierarchy: &Hierarchy,
+        child: Option<&Birth>,
+    ) -> Result<Resources, Error>;
     fn assets(&self, plan: &Plan) -> Result<AssetEnrollment<'_>, Error>;
     /// Stage a private, one-use enrollment before cloning. The early helper
     /// consumes it through protected installed state bound to fd 0's cookie.
     fn stage_bootstrap(&self, enrollment: Enrollment) -> Result<(), Error>;
+    #[cfg(test)]
+    fn bootstrap_fixture_env(&self, _: &Enrollment, _: &QualifierPins) -> Option<CString> {
+        None
+    }
     /// Arm the installed watchdog with independent execution before any
     /// birth. The protected provider retains its exact containment authority
     /// through an actor crash and refuses to signal foreign members.
@@ -100,8 +107,16 @@ pub(in crate::vm) trait InstalledQualifier: ScopeWitness + ControlFence {
     fn termination_isolated(&self, birth: &Birth) -> bool;
     /// Reconcile the exact durable asset/peer anchors. Refuse ambiguous
     /// persistence or an absent producer. Release is idempotent after commit.
-    fn reconcile_anchors(&self, scope: &Scope, plan: &Plan) -> Result<(), Error>;
-    fn release_anchors(&self, scope: &Scope, plan: &Plan) -> Result<(), Error>;
+    /// The original scope identifies the durable anchors. The current one
+    /// authorizes the writer, including prior-boot release after a restart.
+    /// Reconciliation accepts proved, synced absence on an idempotent retry.
+    fn reconcile_anchors(
+        &self,
+        original: &Scope,
+        current: &Scope,
+        plan: &Plan,
+    ) -> Result<(), Error>;
+    fn release_anchors(&self, original: &Scope, current: &Scope, plan: &Plan) -> Result<(), Error>;
 }
 
 pub(in crate::vm) struct AssetEnrollment<'a> {
@@ -171,11 +186,16 @@ enum Process {
     Unknown(UncertainSpawn),
 }
 
+#[derive(Clone, Eq, PartialEq)]
+struct ReservationScope {
+    journal: Scope,
+    owner: InstalledOwnerScope,
+}
+
 struct Current {
     child: Child,
     birth: Option<Birth>,
     cutoff: Instant,
-    scope: Scope,
     leaf: Leaf,
     binding: WorkerBinding,
     assets: Assets,
@@ -196,7 +216,6 @@ pub(in crate::vm) struct NativeQualifierHost<E: InstalledQualifier> {
     enrolled: E,
     cgroup: File,
     procfs: File,
-    journal: File,
     null: File,
     runtime: Handle,
     process: Process,
@@ -210,7 +229,6 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
         enrolled: E,
         cgroup: File,
         procfs: File,
-        journal: File,
         null: File,
         runtime: Handle,
     ) -> Result<Self, Error> {
@@ -230,7 +248,6 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
             enrolled,
             cgroup,
             procfs,
-            journal,
             null,
             runtime,
             process: Process::Empty,
@@ -240,13 +257,12 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
         })
     }
 
-    fn scope(&self) -> Result<(Scope, ScopeIdentity), Error> {
+    fn scope(&self) -> Result<ReservationScope, Error> {
         if self.poisoned {
             return Err(Error::Stale);
         }
-        let owner = InstalledOwnerScope::attest(&self.enrolled)
-            .map_err(|_| Error::Stale)?
-            .identity();
+        let attested = self.enrolled.owner_scope()?;
+        let owner = attested.identity();
         let mut scope = self.enrolled.journal_scope()?;
         let pid = rustix::process::getpid();
         let actual = pid_directory(&self.procfs, pid).map_err(|_| Error::Stale)?;
@@ -263,6 +279,7 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
             || owner.actor.image.volume != image.device
             || owner.actor.image.file != u128::from(image.inode).to_le_bytes()
             || scope.boot != owner.boot
+            || scope.boot != process::boot_id(&self.procfs).map_err(|_| Error::Stale)?
             || scope.pid_namespace == 0
             || u128::from(scope.pid_namespace).to_le_bytes() != owner.pid_namespace
             || u128::from(scope.cgroup_namespace).to_le_bytes() != owner.cgroup_namespace
@@ -281,7 +298,10 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
         if actual_ids != (scope.owner.uid, scope.owner.gid) {
             return Err(Error::Stale);
         }
-        Ok((scope, owner))
+        Ok(ReservationScope {
+            journal: scope,
+            owner: attested,
+        })
     }
 
     fn current(&self, attempt: AttemptId) -> Option<&Current> {
@@ -305,15 +325,15 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
         name: &str,
         limits: Limits,
         permit: &T,
-        install: bool,
+        gate: Gate<'_>,
     ) -> Result<LeafKey, Error> {
         leaf::validate(
             &self.cgroup,
             scope,
             (leaf, name, limits),
-            |hierarchy| self.enrolled.resources(name, hierarchy),
+            |hierarchy| self.enrolled.resources(name, hierarchy, gate.child()),
             permit,
-            install,
+            gate,
         )
     }
 
@@ -322,8 +342,12 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
         birth
             .check(&current.child, owner)
             .map_err(|_| Error::Stale)?;
-        current.leaf.rebind(&self.cgroup, &current.scope)?;
-        if current.leaf.members(Some(birth.key().pid)).ok() != Some(Members::Exact) {
+        current
+            .leaf
+            .rebind(&self.cgroup, &current.leaf.scope.journal)?;
+        if current.leaf.members(Some(birth.key().pid)).ok() != Some(Members::Exact)
+            || current.leaf.foreign()
+        {
             return Err(Error::Stale);
         }
         birth.check(&current.child, owner).map_err(|_| Error::Stale)
@@ -340,7 +364,9 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
             return Ok(None);
         };
         let (expected, closure) = match stage {
-            ImageStage::Bootstrap => (&current.assets.bootstrap, current.assets.bootstrap_closure),
+            ImageStage::BeforeReady | ImageStage::AfterReady => {
+                (&current.assets.bootstrap, current.assets.bootstrap_closure)
+            }
             ImageStage::Qemu => (&current.assets.pinned.image, current.assets.qemu_closure),
         };
         let image = object_id(expected.as_fd()).map_err(|_| Error::Stale)?;
@@ -351,15 +377,18 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
         {
             return Err(Error::Stale);
         }
-        let creds = process::credentials(birth.directory(), owner, stage == ImageStage::Qemu)
-            .map_err(|_| Error::Stale)?;
+        let filtered = stage != ImageStage::BeforeReady;
+        if filtered && observed.qualifier_filter != Some(QUALIFIER_POLICY_SHA256) {
+            return Err(Error::Stale);
+        }
+        let creds =
+            process::credentials(birth.directory(), owner, filtered).map_err(|_| Error::Stale)?;
         if stage == ImageStage::Qemu {
             let stdio = current.stdio.as_ref().ok_or(Error::Stale)?;
             if birth.object("fd/0").ok() != Some(stdio.qmp)
                 || birth.object("fd/1").ok() != Some(stdio.qmp)
                 || birth.object("fd/3").ok() != Some(stdio.bios)
                 || observed.consumed_bios != Some(stdio.bios)
-                || observed.qualifier_filter != Some(QUALIFIER_POLICY_SHA256)
             {
                 return Err(Error::Stale);
             }
@@ -388,13 +417,13 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
         let identify = |fd| object_id(fd).map_err(|_| Error::Stale);
         let qmp = identify(qmp_peer.as_fd())?;
         let bios = identify(assets.pinned.firmware.as_fd())?;
-        let manifest = Manifest::qualifier(&QualifierPins {
+        let pins = QualifierPins {
             qemu: identify(assets.pinned.image.as_fd())?,
             qmp,
             stderr: identify(stderr_write.as_fd())?,
             bios,
-        })
-        .map_err(|_| Error::Stale)?;
+        };
+        let manifest = Manifest::qualifier(&pins).map_err(|_| Error::Stale)?;
         let plan =
             serde_json::to_vec(&(&assets.plan, scope, leaf.key, cookie, qmp.inode, qmp.mount))
                 .map_err(|_| Error::Invalid)?;
@@ -421,20 +450,12 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
             },
         ])
         .map_err(|_| Error::Invalid)?;
-        let exec = PreparedExec::new(
-            assets.bootstrap.as_fd(),
-            vec![c"arxd".to_owned(), c"--linux-test-bootstrap".to_owned()],
-            Vec::new(),
-            &remap,
-            &[child.as_fd(), self.null.as_fd(), self.null.as_fd()],
-        )
-        .map_err(|_| Error::Stale)?;
         let argv = std::iter::once("qemu-system-x86_64")
             .chain(super::Launch::<File>::ARGS.iter().copied())
             .map(CString::new)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| Error::Invalid)?;
-        self.enrolled.stage_bootstrap(Enrollment {
+        let enrollment = Enrollment {
             binding,
             manifest,
             actor: rustix::process::getpid(),
@@ -442,7 +463,27 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
             owner: ids(scope),
             argv,
             envp: Vec::new(),
-        })?;
+        };
+        let (bootstrap_args, bootstrap_env) = (
+            vec![c"arxd".to_owned(), c"--linux-test-bootstrap".to_owned()],
+            Vec::new(),
+        );
+        #[cfg(test)]
+        let (bootstrap_args, bootstrap_env) = self
+            .enrolled
+            .bootstrap_fixture_env(&enrollment, &pins)
+            .map_or((bootstrap_args, bootstrap_env), |env| {
+                tests::delegated::bootstrap_args(env)
+            });
+        let exec = PreparedExec::new(
+            assets.bootstrap.as_fd(),
+            bootstrap_args,
+            bootstrap_env,
+            &remap,
+            &[child.as_fd(), self.null.as_fd(), self.null.as_fd()],
+        )
+        .map_err(|_| Error::Stale)?;
+        self.enrolled.stage_bootstrap(enrollment)?;
         Ok((
             exec,
             LaunchIo {
@@ -461,7 +502,8 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImageStage {
-    Bootstrap,
+    BeforeReady,
+    AfterReady,
     Qemu,
 }
 
@@ -533,17 +575,17 @@ impl Assets {
     }
 }
 
-impl Leaf {
-    fn duplicate(&self) -> io::Result<Self> {
-        Ok(Self {
-            fd: self.fd.try_clone()?,
-            name: self.name.clone(),
-            key: self.key,
-        })
-    }
-}
-
 impl Current {
+    fn contain_child(&self, birth: &Birth, owner: &ScopeIdentity) {
+        if birth.check(&self.child, owner).is_ok() {
+            let _ = pidfd_send_signal(self.child.pidfd(), Signal::KILL);
+        }
+    }
+
+    fn matches_scope(&self, scope: &ReservationScope) -> bool {
+        self.leaf.scope == *scope
+    }
+
     fn transports_closed(&self) -> bool {
         self.stdio.is_none()
             && matches!(self.bootstrap, Bootstrap::Closed)
@@ -567,29 +609,9 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
     type Leaf = Leaf;
     type Child = AttemptId;
 
-    fn verify_storage(&mut self, directory: &Path) -> Result<(), Error> {
-        if !directory.is_absolute() {
-            return Err(Error::Storage);
-        }
-        let _permit = self.enrolled.permit().map_err(|_| Error::Storage)?;
-        let observed = fs::openat2(
-            fs::CWD,
-            directory,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::empty(),
-            ResolveFlags::NO_SYMLINKS,
-        )
-        .map_err(|_| Error::Storage)?;
-        if object_id(observed.as_fd()).ok()
-            != Some(object_id(self.journal.as_fd()).map_err(|_| Error::Storage)?)
-        {
-            return Err(Error::Storage);
-        }
-        self.enrolled.journal_directory(&self.journal)
-    }
-
     fn attest_scope(&mut self) -> Result<Scope, Error> {
-        self.scope().map(|(scope, _)| scope)
+        let _permit = self.enrolled.permit().map_err(|_| Error::Stale)?;
+        self.scope().map(|scope| scope.journal)
     }
 
     fn bind_cancel(&mut self, cancel: Shutdown) {
@@ -647,13 +669,13 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
     fn create_leaf(&mut self, scope: &Scope, name: &str, limits: Limits) -> LeafCreation<Leaf> {
         let prepared = (|| {
             let permit = self.enrolled.permit().ok()?;
-            let (actual, _) = self.scope().ok()?;
-            if actual != *scope || !leaf::attempt_name(name) {
+            let actual = self.scope().ok()?;
+            if actual.journal != *scope || !leaf::attempt_name(name) {
                 return None;
             }
-            Some((permit, leaf::parent(&self.cgroup, scope).ok()?))
+            Some((permit, leaf::parent(&self.cgroup, scope).ok()?, actual))
         })();
-        let Some((permit, parent)) = prepared else {
+        let Some((permit, parent, actual)) = prepared else {
             return LeafCreation::NeverCreated;
         };
         match leaf::create(&parent, name) {
@@ -665,14 +687,10 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         let Ok(fd) = leaf::open_dir(&parent, name) else {
             return LeafCreation::Unknown;
         };
-        let Ok(key) = self.leaf_key(scope, &fd, name, limits, &permit, true) else {
+        let Ok(key) = self.leaf_key(scope, &fd, name, limits, &permit, Gate::Install) else {
             return LeafCreation::Unknown;
         };
-        let leaf = Leaf {
-            name: name.to_owned(),
-            fd,
-            key,
-        };
+        let leaf = Leaf::new(name, fd, key, actual);
         if leaf.populated().ok() != Some(false) || leaf.members(None).ok() != Some(Members::Empty) {
             return LeafCreation::Unknown;
         }
@@ -687,7 +705,8 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
     ) -> LeafBinding<Leaf> {
         let rebind = (|| {
             let permit = self.enrolled.permit().map_err(|_| Error::Stale)?;
-            if self.attested_parent(scope).is_err() || !leaf::attempt_name(name) {
+            let actual = self.scope()?;
+            if actual.journal != *scope || !leaf::attempt_name(name) {
                 return Err(Error::Stale);
             }
             let parent = leaf::parent(&self.cgroup, scope)?;
@@ -702,15 +721,12 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             if leaf::key(&fd)? != key.directory {
                 return Ok(LeafBinding::Collision);
             }
-            let observed = self.leaf_key(scope, &fd, name, key.limits, &permit, false)?;
+            let observed =
+                self.leaf_key(scope, &fd, name, key.limits, &permit, Gate::BeforeBirth)?;
             if observed != key {
                 return Err(Error::Stale);
             }
-            let leaf = Leaf {
-                name: name.into(),
-                fd,
-                key,
-            };
+            let leaf = Leaf::new(name, fd, key, actual);
             // Restart cannot invent parentage for a surviving numeric PID.
             match (leaf.members(None), leaf.populated()) {
                 (Ok(Members::Empty), Ok(false)) => Ok(LeafBinding::Exact(leaf)),
@@ -732,18 +748,20 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         }
         let prepared = (|| {
             let permit = self.enrolled.permit().ok()?;
-            let (scope, _) = self.scope().ok()?;
-            if assets.plan.binding() != binding
+            let actual = self.scope().ok()?;
+            let scope = &actual.journal;
+            if actual != leaf.scope
+                || assets.plan.binding() != binding
                 || binding.attempt.leaf() != leaf.name
                 || !scope.binds(leaf.key, assets.plan.limits)
                 || self
                     .leaf_key(
-                        &scope,
+                        scope,
                         &leaf.fd,
                         &leaf.name,
                         leaf.key.limits,
                         &permit,
-                        false,
+                        Gate::BeforeBirth,
                     )
                     .ok()
                     != Some(leaf.key)
@@ -755,7 +773,7 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             let target = leaf.target().ok()?;
             let held_leaf = leaf.duplicate().ok()?;
             let assets = assets.duplicate().ok()?;
-            let (exec, io) = self.prepare_launch(&assets, &scope, leaf, binding).ok()?;
+            let (exec, io) = self.prepare_launch(&assets, scope, leaf, binding).ok()?;
             self.enrolled
                 .arm_watchdog(binding, &leaf.fd, deadline)
                 .ok()?;
@@ -767,9 +785,12 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             // PreparedExec owns a child socket duplicate. It must disappear
             // before the actor waits for Ready or expects EOF on cancellation.
             drop(exec);
-            Some((outcome, scope, held_leaf, assets, io))
+            Some((outcome, held_leaf, assets, io))
         })();
-        let Some((outcome, scope, leaf, assets, io)) = prepared else {
+        let Some((outcome, leaf, assets, io)) = prepared else {
+            if leaf.foreign() {
+                return Spawn::Unknown;
+            }
             self.never_created = Some(binding.attempt);
             return Spawn::NeverCreated;
         };
@@ -777,7 +798,6 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             child,
             birth: None,
             cutoff: deadline,
-            scope,
             leaf,
             binding,
             assets,
@@ -792,18 +812,20 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
 
     fn identify(&mut self, attempt: &AttemptId) -> Option<ProcessKey> {
         let _permit = self.enrolled.permit().ok()?;
-        let (scope, owner) = self.scope().ok()?;
+        let actual = self.scope().ok()?;
+        let scope = &actual.journal;
+        let owner = actual.owner.identity();
         let Process::Child(current) = &mut self.process else {
             return None;
         };
-        if current.binding.attempt != *attempt || scope != current.scope {
+        if current.binding.attempt != *attempt || !current.matches_scope(&actual) {
             return None;
         }
-        current.leaf.rebind(&self.cgroup, &scope).ok()?;
+        current.leaf.rebind(&self.cgroup, scope).ok()?;
         let birth = Birth::observe(
             &current.child,
             &self.procfs,
-            &scope,
+            scope,
             &owner,
             current.leaf.key.directory,
         )
@@ -811,10 +833,6 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         let key = birth.key();
         let members = current.leaf.members(Some(key.pid)).ok()?;
         birth.check(&current.child, &owner).ok()?;
-        if members != Members::Exact {
-            let _ = pidfd_send_signal(current.child.pidfd(), Signal::KILL);
-            return None;
-        }
         if current
             .birth
             .as_ref()
@@ -823,15 +841,20 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             return None;
         }
         current.birth = Some(birth);
+        if members == Members::Empty {
+            let _ = pidfd_send_signal(current.child.pidfd(), Signal::KILL);
+            return None;
+        }
         Some(key)
     }
 
     fn read_ready(&mut self, attempt: &AttemptId) -> Poll<Option<Ready>> {
         let result = (|| {
             let _permit = self.enrolled.permit().ok()?;
-            let (scope, owner) = self.scope().ok()?;
+            let actual = self.scope().ok()?;
+            let owner = actual.owner.identity();
             let current = self.current(*attempt)?;
-            if scope != current.scope || self.attempt_cancel.is_cancelled() {
+            if !current.matches_scope(&actual) || self.attempt_cancel.is_cancelled() {
                 return None;
             }
             self.verify_current(current, &owner).ok()?;
@@ -846,7 +869,7 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
                 return Some(Poll::Pending);
             }
             if self
-                .workload(current, &owner, ImageStage::Bootstrap)
+                .workload(current, &owner, ImageStage::BeforeReady)
                 .ok()?
                 .is_none()
             {
@@ -859,7 +882,7 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             let result = current.poll_bootstrap(&cancelled)?;
             if matches!(result, Poll::Ready(Some(_))) {
                 let confirmed = self.current(*attempt)?;
-                self.workload(confirmed, &owner, ImageStage::Bootstrap)
+                self.workload(confirmed, &owner, ImageStage::AfterReady)
                     .ok()??;
             }
             Some(result)
@@ -868,13 +891,18 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
     }
 
     fn worker_alive(&mut self, binding: WorkerBinding) -> bool {
+        let Ok(_permit) = self.enrolled.permit() else {
+            return false;
+        };
         match &self.process {
             Process::Empty => self.scope().is_ok(),
             Process::Unknown(_) => false,
             Process::Child(current) => {
                 current.binding == binding
                     && !self.attempt_cancel.is_cancelled()
-                    && self.scope().is_ok_and(|(scope, _)| scope == current.scope)
+                    && self
+                        .scope()
+                        .is_ok_and(|scope| current.matches_scope(&scope))
             }
         }
     }
@@ -889,29 +917,34 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         let Ok(permit) = self.enrolled.permit() else {
             return GoDelivery::NeverSent;
         };
-        let Ok((scope, owner)) = self.scope() else {
+        let Ok(actual) = self.scope() else {
             return GoDelivery::NeverSent;
         };
+        let scope = &actual.journal;
+        let owner = actual.owner.identity();
         let Some(current) = self.current(*attempt) else {
             return GoDelivery::NeverSent;
         };
+        let Some(birth) = current.birth.as_ref() else {
+            return GoDelivery::NeverSent;
+        };
         if binding != current.binding
-            || scope != current.scope
+            || !current.matches_scope(&actual)
             || deadline != current.cutoff
+            || self.verify_current(current, &owner).is_err()
             || self
                 .leaf_key(
-                    &scope,
+                    scope,
                     &current.leaf.fd,
                     &current.leaf.name,
                     current.leaf.key.limits,
                     &permit,
-                    false,
+                    Gate::AfterBirth(birth),
                 )
                 .ok()
                 != Some(current.leaf.key)
-            || self.verify_current(current, &owner).is_err()
             || !self
-                .workload(current, &owner, ImageStage::Bootstrap)
+                .workload(current, &owner, ImageStage::AfterReady)
                 .is_ok_and(|evidence| evidence.is_some())
         {
             return GoDelivery::NeverSent;
@@ -931,13 +964,15 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             let _held = &permit;
             current
                 .leaf
-                .rebind(&self.cgroup, &scope)
+                .rebind(&self.cgroup, scope)
                 .map_err(|_| invalid())?;
-            current
-                .birth
-                .as_ref()
-                .ok_or_else(invalid)?
-                .check(&current.child, &owner)
+            let birth = current.birth.as_ref().ok_or_else(invalid)?;
+            if current.leaf.members(Some(birth.key().pid))? != Members::Exact
+                || current.leaf.foreign()
+            {
+                return Err(invalid());
+            }
+            birth.check(&current.child, &owner)
         });
         current.go_sent = result.is_ok();
         if result.is_ok() {
@@ -950,10 +985,12 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
     fn observe_exec(&mut self, attempt: &AttemptId) -> Poll<Option<ExecIdentity>> {
         let observed = (|| {
             let permit = self.enrolled.permit().ok()?;
-            let (scope, owner) = self.scope().ok()?;
+            let actual = self.scope().ok()?;
+            let scope = &actual.journal;
+            let owner = actual.owner.identity();
             let current = self.current(*attempt)?;
             if !current.go_sent
-                || scope != current.scope
+                || !current.matches_scope(&actual)
                 || self.attempt_cancel.is_cancelled()
                 || Instant::now() >= current.cutoff
             {
@@ -966,12 +1003,12 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             }
             if self
                 .leaf_key(
-                    &scope,
+                    scope,
                     &current.leaf.fd,
                     &current.leaf.name,
                     current.leaf.key.limits,
                     &permit,
-                    false,
+                    Gate::AfterBirth(birth),
                 )
                 .ok()?
                 != current.leaf.key
@@ -1047,28 +1084,33 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
 
     fn kill_leaf(&mut self, leaf: &Leaf, exact: ProcessKey) -> Result<Kill, Error> {
         let _permit = self.enrolled.permit().map_err(|_| Error::Stale)?;
-        let (scope, owner) = self.scope()?;
+        let actual = self.scope()?;
+        let scope = &actual.journal;
+        let owner = actual.owner.identity();
         let current = self.current(exact.attempt).ok_or(Error::Stale)?;
         let birth = current
             .birth
             .as_ref()
             .filter(|birth| birth.key() == exact)
             .ok_or(Error::Stale)?;
-        if scope != current.scope
+        if !current.matches_scope(&actual)
             || leaf.key.directory != exact.leaf
             || leaf.key != current.leaf.key
         {
             return Err(Error::Stale);
         }
-        leaf.rebind(&self.cgroup, &scope)?;
-        match leaf.members(Some(exact.pid)).map_err(|_| Error::Stale)? {
+        leaf.rebind(&self.cgroup, scope)?;
+        let members = leaf.members(Some(exact.pid)).map_err(|_| Error::Stale)?;
+        if leaf.foreign() {
+            current.contain_child(birth, &owner);
+            return Ok(Kill::ForeignMembership);
+        }
+        match members {
             Members::Empty if !live(&current.child).map_err(|_| Error::Stale)? => {
                 Ok(Kill::UncertainCause)
             }
             Members::Foreign | Members::Empty => {
-                if birth.check(&current.child, &owner).is_ok() {
-                    let _ = pidfd_send_signal(current.child.pidfd(), Signal::KILL);
-                }
+                current.contain_child(birth, &owner);
                 Ok(Kill::ForeignMembership)
             }
             Members::Exact => {
@@ -1076,7 +1118,12 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
                     && self.enrolled.termination_isolated(birth);
                 // Recheck original PID object and membership just before the
                 // fenced group write. Death in this window loses kill credit.
-                if leaf.members(Some(exact.pid)).ok() != Some(Members::Exact) {
+                let latest = leaf.members(Some(exact.pid)).map_err(|_| Error::Stale)?;
+                if leaf.foreign() {
+                    current.contain_child(birth, &owner);
+                    return Ok(Kill::ForeignMembership);
+                }
+                if latest != Members::Exact {
                     return Err(Error::Stale);
                 }
                 if birth.check(&current.child, &owner).is_err() {
@@ -1092,11 +1139,34 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         }
     }
 
+    fn foreign_membership(&self, leaf: &Leaf) -> bool {
+        leaf.foreign()
+    }
+
     fn try_reap(&mut self, attempt: &AttemptId) -> Wait {
+        if let Some(current) = self.current(*attempt)
+            && current.leaf.foreign()
+            && current.receipt.is_none()
+            && let Some(birth) = &current.birth
+            && let Ok(_permit) = self.enrolled.permit()
+            && let Ok(scope) = self.scope()
+            && current.matches_scope(&scope)
+        {
+            current.contain_child(birth, &scope.owner.identity());
+        }
         self.current_mut(*attempt)
             .map_or(Wait::Unavailable, |current| {
                 let Some(birth) = &current.birth else {
-                    return Wait::Unavailable;
+                    // A successful clone returned an original waitable handle
+                    // even when identity classification failed. The Child
+                    // caches the wait, but there is no publishable ProcessKey.
+                    return match current
+                        .child
+                        .wait(HostInstant::now() + Duration::from_millis(1))
+                    {
+                        Ok(WaitOutcome::Pending) => Wait::Pending,
+                        _ => Wait::Unavailable,
+                    };
                 };
                 reap_child(&mut current.child, birth.key(), &mut current.receipt)
             })
@@ -1104,15 +1174,27 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
 
     fn populated(&mut self, leaf: &Leaf) -> Option<bool> {
         let _permit = self.enrolled.permit().ok()?;
-        let (scope, _) = self.scope().ok()?;
-        leaf.rebind(&self.cgroup, &scope).ok()?;
-        if let Process::Child(current) = &self.process
-            && current.leaf.key == leaf.key
-            && !current.transports_closed()
-        {
+        let actual = self.scope().ok()?;
+        if leaf.scope != actual {
             return None;
         }
-        match (leaf.populated().ok()?, leaf.members(None).ok()?) {
+        leaf.rebind(&self.cgroup, &actual.journal).ok()?;
+        let members = if let Process::Child(current) = &self.process
+            && current.leaf.key == leaf.key
+        {
+            if !current.transports_closed() {
+                return None;
+            }
+            let pid = if current.receipt.is_some() {
+                None
+            } else {
+                Some(current.birth.as_ref()?.key().pid)
+            };
+            leaf.members(pid).ok()?
+        } else {
+            leaf.members(None).ok()?
+        };
+        match (leaf.populated().ok()?, members) {
             (false, Members::Empty) => Some(false),
             (true, _) => Some(true),
             _ => None,
@@ -1122,7 +1204,7 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
     fn classify_process(&mut self, scope: &Scope, key: ProcessKey) -> ProcessState {
         let Some(current) = self
             .current(key.attempt)
-            .filter(|child| child.scope == *scope)
+            .filter(|child| child.leaf.scope.journal == *scope)
         else {
             return ProcessState::Unknown;
         };
@@ -1140,27 +1222,36 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         self.never_created == Some(attempt) && matches!(self.process, Process::Empty)
     }
 
-    fn reconcile_holds(&mut self, scope: &Scope, plan: &Plan) -> bool {
-        if scope.owner_provenance.is_none()
-            || self.attested_parent(scope).is_err()
-            || matches!(self.process, Process::Unknown(_))
-        {
-            return false;
-        }
+    fn reconcile_holds(&mut self, original: &Scope, current: &Scope, plan: &Plan) -> bool {
         let Ok(_permit) = self.enrolled.permit() else {
             return false;
         };
-        self.enrolled.reconcile_anchors(scope, plan).is_ok()
+        self.can_access_anchors(original, current)
+            && self
+                .enrolled
+                .reconcile_anchors(original, current, plan)
+                .is_ok()
     }
 
-    fn release_holds(&mut self, scope: &Scope, plan: &Plan, assets: &mut Option<Assets>) -> bool {
-        if scope.owner_provenance.is_none() || self.attested_parent(scope).is_err() {
+    fn release_holds(
+        &mut self,
+        original: &Scope,
+        current: &Scope,
+        plan: &Plan,
+        assets: &mut Option<Assets>,
+    ) -> bool {
+        let Ok(_permit) = self.enrolled.permit() else {
+            return false;
+        };
+        if !self.can_access_anchors(original, current) {
             return false;
         }
         match &self.process {
             Process::Unknown(_) => return false,
             Process::Child(current)
                 if current.binding.attempt != plan.attempt
+                    || current.leaf.scope.journal != *original
+                    || current.leaf.foreign()
                     || current.receipt.is_none()
                     || !current.transports_closed() =>
             {
@@ -1168,10 +1259,11 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             }
             _ => {}
         }
-        let Ok(_permit) = self.enrolled.permit() else {
-            return false;
-        };
-        if self.enrolled.release_anchors(scope, plan).is_err() {
+        if self
+            .enrolled
+            .release_anchors(original, current, plan)
+            .is_err()
+        {
             return false;
         }
         *assets = None;
@@ -1183,7 +1275,11 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
     fn remove_if_same_empty(&mut self, scope: &Scope, name: &str, key: LeafKey) -> bool {
         let result = (|| {
             let _permit = self.enrolled.permit().ok()?;
-            let parent = self.attested_parent(scope).ok()?;
+            let actual = self.scope().ok()?;
+            if actual.journal != *scope {
+                return None;
+            }
+            let parent = leaf::parent(&self.cgroup, scope).ok()?;
             if !leaf::attempt_name(name) || key.cpu_policy.is_none() {
                 return None;
             }
@@ -1192,11 +1288,7 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
                 Err(Errno::NOENT) => return Some(true),
                 Err(_) => return None,
             };
-            let leaf = Leaf {
-                name: name.into(),
-                fd,
-                key,
-            };
+            let leaf = Leaf::new(name, fd, key, actual);
             leaf.rebind(&self.cgroup, scope).ok()?;
             if leaf.populated().ok()? || leaf.members(None).ok()? != Members::Empty {
                 return None;
@@ -1234,12 +1326,14 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
         }
     }
 
-    fn attested_parent(&self, expected: &Scope) -> Result<File, Error> {
-        let (actual, _) = self.scope()?;
-        if actual != *expected {
-            return Err(Error::Stale);
-        }
-        leaf::parent(&self.cgroup, expected)
+    fn can_access_anchors(&self, original: &Scope, current: &Scope) -> bool {
+        original.valid()
+            && original.owner_provenance.is_some()
+            && original.host == current.host
+            && (original == current || original.boot != current.boot)
+            && self.scope().is_ok_and(|scope| scope.journal == *current)
+            && !matches!(self.process, Process::Unknown(_))
+            && (original.boot == current.boot || matches!(self.process, Process::Empty))
     }
 }
 
@@ -1254,7 +1348,7 @@ impl Current {
                     .send_setup_owned(
                         io.setup,
                         &self.child,
-                        ids(&self.scope),
+                        ids(&self.leaf.scope.journal),
                         &[
                             self.assets.pinned.image.as_fd(),
                             io.qmp_peer.as_fd(),
@@ -1285,7 +1379,7 @@ impl Current {
                 Some(Poll::Ready(Some(Ready {
                     binding: self.binding,
                     process: self.birth.as_ref()?.key(),
-                    owner: self.scope.owner,
+                    owner: self.leaf.scope.journal.owner,
                     api_version: 12,
                     policy_sha256: QUALIFIER_POLICY_SHA256,
                 })))

@@ -1,4 +1,8 @@
 //! Installing-owner provenance for the dormant Linux TEST admission path.
+//!
+//! Issuance is private to this module and its descendants. An installed
+//! issuer must live here and own the protected enrollment and kernel handles.
+//! Other VM modules can consume proofs. This slice registers no issuer.
 #![forbid(unsafe_code)]
 
 use super::{
@@ -39,7 +43,7 @@ pub(in crate::vm) struct ScopeIdentity {
 /// service and direct actor. The observed actor must be authenticated, live
 /// and running the enrolled image. An owner-shell session cannot implement
 /// this contract from request values or same-UID credentials alone.
-pub(in crate::vm) trait ScopeWitness {
+trait ScopeWitness {
     fn enrollment(&self) -> Result<ScopeIdentity>;
     fn observe_invocations(&self) -> Result<ScopeIdentity>;
 }
@@ -48,7 +52,7 @@ pub(in crate::vm) trait ScopeWitness {
 pub(in crate::vm) struct InstalledOwnerScope(ScopeIdentity);
 
 impl InstalledOwnerScope {
-    pub(in crate::vm) fn attest(witness: &impl ScopeWitness) -> Result<Self> {
+    fn attest(witness: &impl ScopeWitness) -> Result<Self> {
         let expected = witness.enrollment()?;
         let observed = witness.observe_invocations()?;
         if expected == observed && expected.valid() {
@@ -133,17 +137,17 @@ impl Credentials {
 /// verify exact birth and leaf, and cover every workload thread. The policy
 /// identifier describes the effective installed restrictions on this process
 /// (credentials, scheduling, namespaces, cgroup controls and elevation).
-pub(in crate::vm) trait ChildWitness: ChildCustody {
+trait ChildWitness: ChildCustody {
     fn observe_owner_child(&self) -> Result<ChildEvidence>;
 }
 
-pub(in crate::vm) struct ChildEvidence {
-    pub(in crate::vm) scope: InstalledOwnerScope,
-    pub(in crate::vm) subject: BootSubject,
-    pub(in crate::vm) identity: Id,
-    pub(in crate::vm) leaf: FileIdentity,
-    pub(in crate::vm) credentials: Credentials,
-    pub(in crate::vm) workload_policy: [u8; 32],
+struct ChildEvidence {
+    scope: InstalledOwnerScope,
+    subject: BootSubject,
+    identity: Id,
+    leaf: FileIdentity,
+    credentials: Credentials,
+    workload_policy: [u8; 32],
 }
 
 #[derive(Clone)]
@@ -157,7 +161,7 @@ pub(in crate::vm) struct OwnerChildProof {
 }
 
 impl OwnerChildProof {
-    pub(in crate::vm) fn observe(binding: &Binding, held: &impl ChildWitness) -> Result<Self> {
+    fn observe(binding: &Binding, held: &impl ChildWitness) -> Result<Self> {
         let observed = held.observe_owner_child()?;
         let proof = Self {
             scope: observed.scope,
@@ -188,18 +192,18 @@ impl OwnerChildProof {
 /// Observations come from held private endpoints and the installed policy.
 /// After exec, each kernel peer must be checked against the live birth.
 /// Keep a fresh sample through each guarded check.
-pub(in crate::vm) trait EndpointWitness {
+trait EndpointWitness {
     fn observe_endpoints(&self) -> Result<EndpointEvidence>;
 }
 
-pub(in crate::vm) struct EndpointEvidence {
-    pub(in crate::vm) scope: InstalledOwnerScope,
-    pub(in crate::vm) subject: BootSubject,
-    pub(in crate::vm) endpoints: EndpointBinding,
-    pub(in crate::vm) stage: EndpointStage,
+struct EndpointEvidence {
+    scope: InstalledOwnerScope,
+    subject: BootSubject,
+    endpoints: EndpointBinding,
+    stage: EndpointStage,
 }
 
-pub(in crate::vm) enum EndpointStage {
+enum EndpointStage {
     Private,
     Connected { monitor_peer: Id, guest_peer: Id },
 }
@@ -213,7 +217,7 @@ pub(in crate::vm) struct EndpointProof {
 }
 
 impl EndpointProof {
-    pub(in crate::vm) fn observe(
+    fn observe(
         binding: &Binding,
         endpoints: EndpointBinding,
         live_child: Option<&impl ChildCustody>,
@@ -259,4 +263,4 @@ impl EndpointProof {
 }
 
 #[cfg(test)]
-pub(super) mod fixtures;
+pub(in crate::vm) mod fixtures;

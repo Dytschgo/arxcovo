@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 
+pub(super) mod delegated;
+
 use super::*;
 use crate::vm::{
     linux_cgroup_spawn::native::spawn_pidfd_only,
-    linux_test_admission::{Refusal, Result as AdmissionResult, owner_custody::ScopeIdentity},
+    linux_test_admission::{Refusal, Result as AdmissionResult},
 };
 use rustix::process::{PidfdFlags, WaitId, WaitIdOptions, getpid, pidfd_open, waitid};
-use std::{fs::OpenOptions, thread};
+use std::{fs::OpenOptions, path::Path, thread};
 
 struct AbsentProvider;
 
@@ -17,23 +19,14 @@ impl ControlFence for AbsentProvider {
     }
 }
 
-impl ScopeWitness for AbsentProvider {
-    fn enrollment(&self) -> AdmissionResult<ScopeIdentity> {
-        Err(Refusal::Binding)
-    }
-    fn observe_invocations(&self) -> AdmissionResult<ScopeIdentity> {
-        Err(Refusal::Binding)
-    }
-}
-
 impl InstalledQualifier for AbsentProvider {
+    fn owner_scope(&self) -> Result<InstalledOwnerScope, Error> {
+        Err(Error::Stale)
+    }
     fn journal_scope(&self) -> Result<Scope, Error> {
         Err(Error::Invalid)
     }
-    fn journal_directory(&self, _: &File) -> Result<(), Error> {
-        Err(Error::Invalid)
-    }
-    fn resources(&self, _: &str, _: &Hierarchy) -> Result<Resources, Error> {
+    fn resources(&self, _: &str, _: &Hierarchy, _: Option<&Birth>) -> Result<Resources, Error> {
         Err(Error::Invalid)
     }
     fn assets(&self, _: &Plan) -> Result<AssetEnrollment<'_>, Error> {
@@ -51,10 +44,10 @@ impl InstalledQualifier for AbsentProvider {
     fn termination_isolated(&self, _: &Birth) -> bool {
         false
     }
-    fn reconcile_anchors(&self, _: &Scope, _: &Plan) -> Result<(), Error> {
+    fn reconcile_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
         Err(Error::Invalid)
     }
-    fn release_anchors(&self, _: &Scope, _: &Plan) -> Result<(), Error> {
+    fn release_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
         Err(Error::Invalid)
     }
 }
@@ -64,7 +57,6 @@ fn host(runtime: &Handle, root: &Path) -> NativeQualifierHost<AbsentProvider> {
         AbsentProvider,
         File::open(root).unwrap(),
         File::open("/proc").unwrap(),
-        File::open(root).unwrap(),
         OpenOptions::new().write(true).open("/dev/null").unwrap(),
         runtime.clone(),
     )
@@ -72,10 +64,9 @@ fn host(runtime: &Handle, root: &Path) -> NativeQualifierHost<AbsentProvider> {
 }
 
 #[tokio::test]
-async fn absent_installed_writer_prevents_open_and_unknown_custody_keeps_pidfd() {
+async fn absent_installed_enrollment_refuses_scope_and_unknown_custody_keeps_pidfd() {
     let directory = tempfile::tempdir().unwrap();
     let mut host = host(&Handle::current(), directory.path());
-    assert_eq!(host.verify_storage(directory.path()), Err(Error::Storage));
     assert_eq!(host.attest_scope(), Err(Error::Stale));
     let attempt = AttemptId([4; 16]);
     let unknown = UncertainSpawn {

@@ -17,6 +17,13 @@ impl ScopeWitness for ScopeFixture {
     }
 }
 
+pub(in crate::vm) fn attest_scope(
+    enrolled: &ScopeIdentity,
+    observed: &ScopeIdentity,
+) -> Result<InstalledOwnerScope> {
+    InstalledOwnerScope::attest(&ScopeFixture(*enrolled, *observed))
+}
+
 pub(in crate::vm::linux_test_admission) fn scope(
     owner: Owner,
     issuer_epoch: Id,
@@ -171,6 +178,7 @@ fn stale_invocation_owner_shell_and_missing_fences_refuse_scope() {
         |live: &mut ScopeIdentity| live.boot = [1; 16],
         |live: &mut ScopeIdentity| live.pid_namespace = [1; 16],
         |live: &mut ScopeIdentity| live.policy_generation += 1,
+        |live: &mut ScopeIdentity| live.writer_epoch = [1; 16],
     ] {
         let mut live = scope;
         mutate(&mut live);
@@ -194,6 +202,32 @@ fn stale_invocation_owner_shell_and_missing_fences_refuse_scope() {
             Err(Refusal::Binding)
         );
     }
+}
+
+#[test]
+fn proofs_observed_under_a_retired_writer_epoch_cannot_attest_the_new_binding() {
+    let original = super::super::tests::make_binding(std::time::Instant::now());
+    let child = [80; 16];
+    let endpoints = EndpointBinding {
+        monitor: [81; 16],
+        guest: [82; 16],
+    };
+    let held = child_fixture(&original, child);
+    let stale_endpoints = EndpointsFixture(&original, endpoints, Some((child, child)));
+
+    let mut binding = original.clone();
+    let mut current = binding.owner_scope.identity();
+    current.writer_epoch = [99; 16];
+    binding.claim.writer_epoch = current.writer_epoch;
+    binding.owner_scope = attest_scope(&current, &current).unwrap();
+    assert_eq!(
+        OwnerChildProof::observe(&binding, &held).err(),
+        Some(Refusal::Child)
+    );
+    assert_eq!(
+        EndpointProof::observe(&binding, endpoints, Some(&held), &stale_endpoints).err(),
+        Some(Refusal::Network)
+    );
 }
 
 #[test]

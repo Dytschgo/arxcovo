@@ -9,6 +9,10 @@ use sha2::{Digest as _, Sha256};
 use std::{
     fs::File,
     io::{self, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::vm::{
@@ -29,10 +33,30 @@ pub(in crate::vm) struct Resources {
     pub(in crate::vm) recipe_ram: u64,
 }
 
+use super::{Birth, ReservationScope};
+
+#[derive(Clone, Copy)]
+pub(super) enum Gate<'a> {
+    Install,
+    BeforeBirth,
+    AfterBirth(&'a Birth),
+}
+
+impl<'a> Gate<'a> {
+    pub(super) fn child(self) -> Option<&'a Birth> {
+        match self {
+            Self::Install | Self::BeforeBirth => None,
+            Self::AfterBirth(child) => Some(child),
+        }
+    }
+}
+
 pub(in crate::vm) struct Leaf {
     pub(super) name: String,
     pub(super) fd: File,
     pub(super) key: LeafKey,
+    pub(super) scope: ReservationScope,
+    foreign: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -116,7 +140,7 @@ pub(super) fn validate<T>(
     (leaf, name, limits): (&File, &str, Limits),
     check: impl FnOnce(&Hierarchy) -> Result<Resources, Error>,
     permit: &T,
-    install: bool,
+    gate: Gate<'_>,
 ) -> Result<LeafKey, Error> {
     if !attempt_name(name) {
         return Err(Error::Stale);
@@ -166,6 +190,9 @@ pub(super) fn validate<T>(
         return Err(Error::Stale);
     }
     let resources = check(&hierarchy)?;
+    if gate.child().is_some() && resources.host.child_affinity.is_none() {
+        return Err(Error::Stale);
+    }
     let check = ResourceCheck::new(
         &resources.host,
         &resources.peak,
@@ -180,7 +207,7 @@ pub(super) fn validate<T>(
     {
         return Err(Error::Stale);
     }
-    if install {
+    if matches!(gate, Gate::Install) {
         check
             .limits
             .install(&mut controls, identity)
@@ -210,6 +237,30 @@ pub(super) fn validate<T>(
 }
 
 impl Leaf {
+    pub(super) fn new(name: &str, fd: File, key: LeafKey, scope: ReservationScope) -> Self {
+        Self {
+            name: name.into(),
+            fd,
+            key,
+            scope,
+            foreign: Arc::default(),
+        }
+    }
+
+    pub(super) fn duplicate(&self) -> io::Result<Self> {
+        Ok(Self {
+            fd: self.fd.try_clone()?,
+            name: self.name.clone(),
+            key: self.key,
+            scope: self.scope.clone(),
+            foreign: self.foreign.clone(),
+        })
+    }
+
+    pub(super) fn foreign(&self) -> bool {
+        self.foreign.load(Ordering::Relaxed)
+    }
+
     pub(super) fn rebind(&self, root: &File, scope: &Scope) -> Result<File, Error> {
         let parent = parent(root, scope)?;
         let current = open_dir(&parent, &self.name).map_err(|_| Error::Stale)?;
@@ -238,11 +289,24 @@ impl Leaf {
 
     pub(super) fn members(&self, pid: Option<u32>) -> io::Result<Members> {
         let stat = self.read("cgroup.stat")?;
-        let list = self.read("cgroup.procs")?;
-        classify_members(field(&stat, "nr_descendants")?, &list, pid)
+        let descendants = field(&stat, "nr_descendants")?
+            .parse::<u64>()
+            .map_err(|_| invalid())?;
+        let members = if descendants == 0 {
+            classify_members(&self.read("cgroup.procs")?, pid)?
+        } else {
+            Members::Foreign
+        };
+        if members == Members::Foreign {
+            self.foreign.store(true, Ordering::Relaxed);
+        }
+        Ok(members)
     }
 
     pub(super) fn kill(&self) -> io::Result<()> {
+        if self.foreign() {
+            return Err(invalid());
+        }
         let mut kill = open_component(&self.fd, "cgroup.kill", OFlags::WRONLY)?;
         if kill.write(b"1")? != 1 {
             return Err(invalid());
@@ -263,10 +327,7 @@ fn field<'a>(text: &'a str, key: &str) -> io::Result<&'a str> {
     Ok(value)
 }
 
-fn classify_members(descendants: &str, pids: &str, exact: Option<u32>) -> io::Result<Members> {
-    if descendants.parse::<u64>().map_err(|_| invalid())? != 0 {
-        return Ok(Members::Foreign);
-    }
+fn classify_members(pids: &str, exact: Option<u32>) -> io::Result<Members> {
     let mut ids = pids.lines();
     let Some(first) = ids.next() else {
         return Ok(Members::Empty);
@@ -285,17 +346,11 @@ mod tests {
 
     #[test]
     fn only_the_original_child_and_no_descendants_permit_group_kill() {
-        assert_eq!(
-            classify_members("0", "12\n", Some(12)).unwrap(),
-            Members::Exact
-        );
-        for (descendants, pids) in [("1", "12\n"), ("0", "12\n13\n"), ("0", "13\n")] {
-            assert_eq!(
-                classify_members(descendants, pids, Some(12)).unwrap(),
-                Members::Foreign
-            );
+        assert_eq!(classify_members("12\n", Some(12)).unwrap(), Members::Exact);
+        for pids in ["12\n13\n", "13\n"] {
+            assert_eq!(classify_members(pids, Some(12)).unwrap(), Members::Foreign);
         }
-        assert_eq!(classify_members("0", "", Some(12)).unwrap(), Members::Empty);
-        assert!(classify_members("0", "bad\n", Some(12)).is_err());
+        assert_eq!(classify_members("", Some(12)).unwrap(), Members::Empty);
+        assert!(classify_members("bad\n", Some(12)).is_err());
     }
 }

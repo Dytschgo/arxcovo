@@ -1,5 +1,9 @@
 use crate::vm::qemu_distribution::test_linux_distribution;
-use std::{cell::RefCell, path::PathBuf, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+};
 
 use rusqlite::{Connection, OpenFlags};
 use tempfile::TempDir;
@@ -239,14 +243,6 @@ impl SupervisorQualifierHost for Host {
     type Leaf = LeafKey;
     type Child = Task;
 
-    fn verify_storage(&mut self, directory: &Path) -> Result<(), Error> {
-        if self.db.parent() == Some(directory) {
-            Ok(())
-        } else {
-            Err(Error::Invalid)
-        }
-    }
-
     fn attest_scope(&mut self) -> Result<Scope, Error> {
         let mut scope = self.kernel.borrow().scope.clone();
         if self.fault(Fault::UnitRebound) {
@@ -443,6 +439,7 @@ impl SupervisorQualifierHost for Host {
             return Err(Error::Storage);
         }
         if self.fault(Fault::ForeignLeafMember) {
+            self.kernel.borrow_mut().task.as_mut().unwrap().zombie = true;
             return Ok(Kill::ForeignMembership);
         }
         self.audit(Effect::Kill, Some(leaf.directory));
@@ -456,6 +453,10 @@ impl SupervisorQualifierHost for Host {
         } else {
             Kill::Expected
         })
+    }
+
+    fn foreign_membership(&self, _: &Self::Leaf) -> bool {
+        false
     }
 
     fn try_reap(&mut self, child: &Self::Child) -> Wait {
@@ -512,28 +513,34 @@ impl SupervisorQualifierHost for Host {
         self.fault(Fault::CloneNeverCreated)
     }
 
-    fn reconcile_holds(&mut self, _scope: &Scope, current: &Plan) -> bool {
-        *current == plan() && !self.fault(Fault::LostEnrollment)
+    fn reconcile_holds(&mut self, original: &Scope, current: &Scope, requested: &Plan) -> bool {
+        self.anchor_scope(original, current)
+            && *requested == plan()
+            && !self.fault(Fault::LostEnrollment)
     }
 
     fn release_holds(
         &mut self,
-        original_scope: &Scope,
-        current: &Plan,
+        original: &Scope,
+        current: &Scope,
+        requested: &Plan,
         assets: &mut Option<Self::Assets>,
     ) -> bool {
-        assert_eq!(*original_scope, scope());
-        assert_eq!(*current, plan());
+        assert_eq!(*original, scope());
+        assert_eq!(*requested, plan());
+        if !self.anchor_scope(original, current) {
+            return false;
+        }
         assert!(
             assets
                 .as_ref()
-                .is_none_or(|assets| assets.0 == current.attempt)
+                .is_none_or(|assets| assets.0 == requested.attempt)
         );
         if self.fault(Fault::ReleaseBlocked) {
             return false;
         }
         let anchor = self.kernel.borrow_mut().asset_anchor.take();
-        assert!(anchor.is_none_or(|id| id == current.attempt));
+        assert!(anchor.is_none_or(|id| id == requested.attempt));
         *assets = None;
         if anchor.is_some() {
             self.audit(Effect::Release, None);
@@ -563,8 +570,32 @@ impl SupervisorQualifierHost for Host {
     }
 }
 
+impl Host {
+    fn anchor_scope(&self, original: &Scope, current: &Scope) -> bool {
+        let kernel = self.kernel.borrow();
+        *original == scope()
+            && *current == kernel.scope
+            && original.host == current.host
+            && (original == current || (original.boot != current.boot && kernel.task.is_none()))
+    }
+}
+
+struct TestStorage(PathBuf);
+
+impl JournalAuthority for TestStorage {
+    type Permit<'a> = ();
+
+    fn journal_permit(&self, directory: &Path) -> Result<(), Error> {
+        if self.0 == directory {
+            Ok(())
+        } else {
+            Err(Error::Storage)
+        }
+    }
+}
+
 struct Fixture {
-    actor: Option<Supervisor<Host>>,
+    actor: Option<Supervisor<Host, TestStorage>>,
     observer: Option<Observer>,
     kernel: Rc<RefCell<Kernel>>,
     directory: TempDir,
@@ -587,7 +618,9 @@ impl Fixture {
     fn open(&mut self) {
         assert!(self.actor.is_none());
         self.issuer += 1;
-        self.actor = Some(Supervisor::open(self.host(), self.directory.path(), 1024).unwrap());
+        self.actor = Some(
+            Supervisor::open(self.host(), self.storage(), self.directory.path(), 1024).unwrap(),
+        );
     }
 
     fn host(&self) -> Host {
@@ -599,7 +632,11 @@ impl Fixture {
         }
     }
 
-    fn actor(&mut self) -> &mut Supervisor<Host> {
+    fn storage(&self) -> TestStorage {
+        TestStorage(self.directory.path().to_path_buf())
+    }
+
+    fn actor(&mut self) -> &mut Supervisor<Host, TestStorage> {
         self.actor.as_mut().unwrap()
     }
 
@@ -642,7 +679,11 @@ impl Fixture {
     }
 
     fn record(&mut self) -> Record {
-        self.actor().journal.get(ID).unwrap().unwrap()
+        self.actor()
+            .journal
+            .read_access(|journal| journal.get(ID))
+            .unwrap()
+            .unwrap()
     }
 
     fn to(&mut self, phase: Phase) {
@@ -715,9 +756,14 @@ impl Drop for Fixture {
                 effect.effect,
                 Effect::Release | Effect::VerifyReleased | Effect::Remove
             ) {
-                assert_eq!(effect.phase, Phase::Terminal as i64);
-                assert!(!effect.charged);
-                assert!((1..=4).contains(&effect.verdict));
+                let prior_boot_release = effect.verdict == 0
+                    && matches!(effect.effect, Effect::Release | Effect::VerifyReleased)
+                    && kernel.scope.boot != scope().boot;
+                if !prior_boot_release {
+                    assert_eq!(effect.phase, Phase::Terminal as i64);
+                    assert!((1..=4).contains(&effect.verdict));
+                }
+                assert_eq!(effect.charged, prior_boot_release);
             }
         }
     }
@@ -972,14 +1018,46 @@ fn foreign_leaf_members_quarantine_without_a_group_kill_or_release() {
     fixture.to(Phase::Observing);
     fixture.fault(Fault::WorkerDead);
     fixture.fault(Fault::ForeignLeafMember);
+    fixture.fault(Fault::WaitBlocked);
     let receipt = fixture.finish();
     assert_eq!(receipt.disposition(), Disposition::Quarantined);
     assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
     fixture.assert_count(Effect::Kill, 0);
     fixture.assert_count(Effect::Wait, 0);
+    fixture.clear(Fault::ForeignLeafMember);
+    fixture.clear(Fault::WaitBlocked);
+    assert_eq!(fixture.step(), Some(receipt));
+    assert_eq!(fixture.step(), Some(receipt));
+    assert!(fixture.record().reap.is_some());
+    assert!(fixture.kernel.borrow().task.is_none());
+    fixture.assert_count(Effect::Wait, 1);
     fixture.assert_count(Effect::Release, 0);
     assert!(fixture.charged());
     assert_eq!(fixture.kernel.borrow().sibling, SIBLING);
+}
+
+#[test]
+fn quarantine_reaping_keeps_the_pending_terminal_write_intact_after_a_lost_ack() {
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.to(Phase::Observing);
+    fx.fault(Fault::WorkerDead);
+    fx.fault(Fault::ForeignLeafMember);
+    fx.fault(Fault::WaitBlocked);
+    fx.to(Phase::Stopping);
+    fx.step();
+    fx.actor()
+        .journal
+        .fault(Phase::Terminal, CommitFault::AfterUnreadable);
+    assert_eq!(fx.actor().step(), Err(Error::Storage));
+
+    fx.clear(Fault::WaitBlocked);
+    let receipt = fx.step().unwrap();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(fx.step(), Some(receipt));
+    assert!(fx.record().reap.is_some());
+    fx.assert_count(Effect::Wait, 1);
+    fx.assert_no_release();
 }
 
 #[test]
@@ -1020,7 +1098,7 @@ async fn write_faults_retain_custody_and_do_not_repeat_consumed_effects() {
         if phase != Phase::GoIntent {
             fx.report(Peer::Valid).await;
         }
-        fx.actor().journal.fault = Some((phase, fault));
+        fx.actor().journal.fault(phase, fault);
         if fault != CommitFault::After {
             let failure = (0..64).find_map(|_| fx.actor().step().err());
             assert_eq!(failure, Some(Error::Storage));
@@ -1173,6 +1251,35 @@ async fn restart_at_each_durable_phase_fences_issuer_and_never_sends_go_or_waits
 }
 
 #[test]
+fn reboot_keeps_the_charge_until_idempotent_anchor_absence_is_confirmed() {
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.to(Phase::Ready);
+    fx.restart(true);
+    fx.fault(Fault::LostEnrollment);
+    assert_eq!(fx.actor().replay(ID).unwrap(), None);
+    fx.assert_no_release();
+    fx.clear(Fault::LostEnrollment);
+
+    fx.fault(Fault::ReleaseAckLost);
+    assert_eq!(fx.actor().replay(ID).unwrap(), None);
+    assert!(fx.charged());
+    assert_eq!(fx.kernel.borrow().asset_anchor, None);
+    fx.assert_count(Effect::Release, 1);
+
+    fx.restart(false);
+    fx.clear(Fault::ReleaseAckLost);
+    let receipt = fx.actor().replay(ID).unwrap().unwrap();
+    assert_eq!(receipt.disposition(), Disposition::RecoveredRelease);
+    assert!(!fx.charged());
+    assert_eq!(fx.actor().replay(ID).unwrap(), Some(receipt));
+    assert_eq!(fx.actor().next_housekeeping(None).unwrap(), None);
+    fx.assert_count(Effect::Release, 1);
+    fx.assert_count(Effect::VerifyReleased, 1);
+    fx.assert_count(Effect::Remove, 0);
+}
+
+#[test]
 fn ambiguous_spawn_and_collisions_quarantine_without_adopting() {
     for fault in [
         Fault::SpawnUnknown,
@@ -1220,10 +1327,85 @@ fn ambiguous_spawn_and_collisions_quarantine_without_adopting() {
 }
 
 #[test]
+fn journal_access_holds_the_service_permit_and_refuses_revoked_access() {
+    struct ServiceFence {
+        allowed: Cell<bool>,
+        held: Cell<bool>,
+        directory: PathBuf,
+    }
+
+    struct Permit<'a>(&'a ServiceFence);
+
+    impl Drop for Permit<'_> {
+        fn drop(&mut self) {
+            assert!(self.0.held.replace(false));
+            assert!(self.0.directory.join("issuer.lock").is_file());
+            assert!(self.0.directory.join("attempts.sqlite3").is_file());
+        }
+    }
+
+    impl JournalAuthority for &ServiceFence {
+        type Permit<'a>
+            = Permit<'a>
+        where
+            Self: 'a;
+
+        fn journal_permit(&self, directory: &Path) -> Result<Self::Permit<'_>, Error> {
+            if !self.allowed.get() || self.directory != directory {
+                return Err(Error::Storage);
+            }
+            assert!(!self.held.replace(true));
+            Ok(Permit(self))
+        }
+    }
+
+    let directory = private_temp();
+    let fence = ServiceFence {
+        allowed: Cell::new(false),
+        held: Cell::new(false),
+        directory: directory.path().to_owned(),
+    };
+    assert!(matches!(
+        recovery::JournalStore::open(&fence, directory.path()),
+        Err(Error::Storage)
+    ));
+    assert!(!directory.path().join("issuer.lock").exists());
+    fence.allowed.set(true);
+    let mut journal = recovery::JournalStore::open(&fence, directory.path()).unwrap();
+    assert!(!fence.held.get());
+    journal
+        .write_access(|journal| {
+            assert!(fence.held.get());
+            journal.reserve(plan(), scope(), 1024)?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!fence.held.get());
+    assert_eq!(
+        journal
+            .read_access(|journal| {
+                assert!(fence.held.get());
+                journal.open_attempt()
+            })
+            .unwrap(),
+        Some(ID)
+    );
+    fence.allowed.set(false);
+    assert_eq!(
+        journal.read_access(|_| -> Result<(), Error> { unreachable!() }),
+        Err(Error::Storage)
+    );
+    assert_eq!(
+        journal.write_access(|_| -> Result<(), Error> { unreachable!() }),
+        Err(Error::Storage)
+    );
+}
+
+#[test]
 fn exclusive_issuer_and_spent_attempt_survive_terminal_and_cleanup_retry() {
     let mut fx = Fixture::new();
     assert!(matches!(
-        Supervisor::open(fx.host(), fx.directory.path(), 1024),
+        Supervisor::open(fx.host(), fx.storage(), fx.directory.path(), 1024),
         Err(Error::Busy)
     ));
     fx.start();
@@ -1277,7 +1459,9 @@ fn lost_terminal_acknowledgement_requires_hold_release_on_restart() {
     fx.fault(Fault::WorkerDead);
     fx.to(Phase::Empty);
     fx.step();
-    fx.actor().journal.fault = Some((Phase::Terminal, CommitFault::AfterUnreadable));
+    fx.actor()
+        .journal
+        .fault(Phase::Terminal, CommitFault::AfterUnreadable);
     assert_eq!(fx.actor().step(), Err(Error::Storage));
     assert_eq!(fx.kernel.borrow().asset_anchor, Some(ID));
     fx.assert_count(Effect::Release, 0);
@@ -1393,7 +1577,9 @@ async fn failed_sent_gate_write_does_not_send_a_second_token() {
     fx.to(Phase::GoIntent);
     fx.step();
     fx.assert_count(Effect::Go, 1);
-    fx.actor().journal.fault = Some((Phase::GoIntent, CommitFault::Before));
+    fx.actor()
+        .journal
+        .fault(Phase::GoIntent, CommitFault::Before);
     assert_eq!(fx.actor().step(), Err(Error::Storage));
     fx.assert_no_release();
     fx.report(Peer::Valid).await;

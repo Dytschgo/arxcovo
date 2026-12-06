@@ -11,8 +11,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavio
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AttemptId, Cause, ChannelError, Disposition, Error, ExecIdentity, Kill, LeafBinding, LeafKey,
-    Plan, ProcessKey, ProcessState, Ready, Reap, Receipt, Scope, Supervisor,
+    AttemptId, Cause, ChannelError, Disposition, Error, ExecIdentity, JournalAuthority, Kill,
+    LeafBinding, LeafKey, Plan, ProcessKey, ProcessState, Ready, Reap, Receipt, Scope, Supervisor,
     SupervisorQualifierHost, Token, WaitCode,
 };
 
@@ -130,6 +130,8 @@ pub(super) struct Record {
     revision: i64,
     terminal: Option<Terminal>,
     cleanup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_release_intent: Option<Token>,
 }
 
 impl Record {
@@ -153,6 +155,7 @@ impl Record {
             revision: 1,
             terminal: None,
             cleanup: false,
+            boot_release_intent: None,
         }
     }
 
@@ -261,6 +264,9 @@ impl Record {
     fn valid(&self) -> bool {
         self.scope.valid()
             && self.plan.valid()
+            && self
+                .boot_release_intent
+                .is_none_or(|boot| boot != [0; 16] && boot != self.scope.boot)
             && self.issuer > 0
             && self.revision > 0
             && self
@@ -332,7 +338,9 @@ impl Record {
                     && (terminal.proof != Proof::PriorReap || self.reap.is_some())
             }
             (Disposition::RecoveredRelease, Proof::NewBoot(boot)) => {
-                boot != [0; 16] && boot != self.scope.boot
+                boot != [0; 16]
+                    && boot != self.scope.boot
+                    && self.boot_release_intent.is_none_or(|intent| intent == boot)
             }
             _ => false,
         }
@@ -386,8 +394,44 @@ pub(super) enum CommitFault {
     AfterUnreadable,
 }
 
+pub(super) struct JournalStore<J> {
+    inner: Journal,
+    authority: J,
+}
+
+impl<J: JournalAuthority> JournalStore<J> {
+    pub(super) fn open(authority: J, directory: &Path) -> Result<Self, Error> {
+        let inner = {
+            let _permit = authority.journal_permit(directory)?;
+            Journal::open(directory)?
+        };
+        Ok(Self { inner, authority })
+    }
+
+    pub(super) fn read_access<T>(
+        &self,
+        operation: impl FnOnce(&Journal) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let _permit = self.authority.journal_permit(&self.inner.directory)?;
+        operation(&self.inner)
+    }
+
+    pub(super) fn write_access<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Journal) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let _permit = self.authority.journal_permit(&self.inner.directory)?;
+        operation(&mut self.inner)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fault(&mut self, phase: Phase, fault: CommitFault) {
+        self.inner.fault = Some((phase, fault));
+    }
+}
+
 impl Journal {
-    pub(super) fn open(directory: &Path) -> Result<Self, Error> {
+    fn open(directory: &Path) -> Result<Self, Error> {
         if !directory.is_absolute() {
             return Err(Error::Invalid);
         }
@@ -459,10 +503,6 @@ impl Journal {
             #[cfg(test)]
             fault: None,
         })
-    }
-
-    pub(super) fn directory(&self) -> &Path {
-        &self.directory
     }
 
     pub(super) fn open_attempt(&self) -> Result<Option<AttemptId>, Error> {
@@ -688,13 +728,14 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-impl<H: SupervisorQualifierHost> Supervisor<H> {
+impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
     pub(in crate::vm) fn receipt(&self, id: AttemptId) -> Result<Option<Receipt>, Error> {
-        Ok(self.journal.get(id)?.and_then(|record| record.receipt()))
+        self.journal
+            .read_access(|journal| Ok(journal.get(id)?.and_then(|record| record.receipt())))
     }
 
     pub(in crate::vm) fn open_attempt(&self) -> Result<Option<AttemptId>, Error> {
-        self.journal.open_attempt()
+        self.journal.read_access(Journal::open_attempt)
     }
 
     /// The caller can enumerate bounded post-commit retries by attempt ID.
@@ -702,57 +743,107 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
         &self,
         after: Option<AttemptId>,
     ) -> Result<Option<AttemptId>, Error> {
-        self.journal.next_housekeeping(after)
+        self.journal
+            .read_access(|journal| journal.next_housekeeping(after))
     }
 
     pub(in crate::vm) fn replay(&mut self, id: AttemptId) -> Result<Option<Receipt>, Error> {
         if self.live.is_some() {
             return Err(Error::Busy);
         }
-        self.journal.ensure_durable()?;
-        let mut record = self.journal.get(id)?.ok_or(Error::Invalid)?;
+        let mut record = self.journal.write_access(|journal| {
+            journal.ensure_durable()?;
+            journal.get(id)?.ok_or(Error::Invalid)
+        })?;
         if let Some(receipt) = record.receipt() {
             self.housekeep(&record, &mut None);
             return Ok(Some(receipt));
         }
-        self.journal.take_over(&mut record)?;
+        self.journal
+            .write_access(|journal| journal.take_over(&mut record))?;
         record.require_next_revision()?;
+        let scope = self
+            .host
+            .attest_scope()
+            .ok()
+            .filter(|scope| scope.valid() && scope.host == record.scope.host);
+        if let Some(scope) = &scope
+            && scope.boot != record.scope.boot
+        {
+            return self.recover_new_boot(record, scope);
+        }
         let mut next = record.clone();
-        let Some((disposition, cause, proof)) = self.recover(&mut next) else {
+        let Some((disposition, cause, proof)) = self.recover(&mut next, scope.as_ref()) else {
             return Ok(None);
         };
         next.finish(disposition, cause, proof);
         next.bump()?;
-        self.journal.write(&record, &next)?;
+        self.journal
+            .write_access(|journal| journal.write(&record, &next))?;
         self.housekeep(&next, &mut None);
         Ok(next.receipt())
     }
 
-    fn recover(&mut self, record: &mut Record) -> Option<(Disposition, Cause, Proof)> {
+    fn recover_new_boot(
+        &mut self,
+        mut record: Record,
+        current: &Scope,
+    ) -> Result<Option<Receipt>, Error> {
+        if !self
+            .host
+            .reconcile_holds(&record.scope, current, &record.plan)
+        {
+            return Ok(None);
+        }
+        if record.boot_release_intent != Some(current.boot) {
+            let mut intent = record.clone();
+            intent.boot_release_intent = Some(current.boot);
+            intent.bump()?;
+            self.journal
+                .write_access(|journal| journal.write(&record, &intent))?;
+            record = intent;
+        }
+        record.require_next_revision()?;
+        if !self
+            .host
+            .release_holds(&record.scope, current, &record.plan, &mut None)
+        {
+            return Ok(None);
+        }
+        let mut next = record.clone();
+        next.finish(
+            Disposition::RecoveredRelease,
+            record.stop.map_or(Cause::Recovered, |stop| stop.cause),
+            Proof::NewBoot(current.boot),
+        );
+        // Persistent absence was confirmed under current custody. A
+        // prior-boot cgroup has no pathname authority on this boot.
+        next.cleanup = false;
+        next.bump()?;
+        self.journal
+            .write_access(|journal| journal.write(&record, &next))?;
+        Ok(next.receipt())
+    }
+
+    fn recover(
+        &mut self,
+        record: &mut Record,
+        current: Option<&Scope>,
+    ) -> Option<(Disposition, Cause, Proof)> {
         let quarantine = |cause| Some((Disposition::Quarantined, cause, Proof::Unresolved));
-        let Ok(scope) = self.host.attest_scope() else {
+        let Some(scope) = current.filter(|&scope| scope == &record.scope) else {
             return quarantine(Cause::RecoveryIdentity);
         };
-        if !scope.valid() || scope.host != record.scope.host {
-            return quarantine(Cause::RecoveryIdentity);
-        }
-        if !self.host.reconcile_holds(&scope, &record.plan) {
+        if !self
+            .host
+            .reconcile_holds(&record.scope, scope, &record.plan)
+        {
             return quarantine(Cause::RecoveryCustody);
         }
         let stop_cause = record.stop.map_or(Cause::Recovered, |stop| stop.cause);
-        if scope.boot != record.scope.boot {
-            return Some((
-                Disposition::RecoveredRelease,
-                stop_cause,
-                Proof::NewBoot(scope.boot),
-            ));
-        }
-        if scope != record.scope {
-            return quarantine(Cause::RecoveryIdentity);
-        }
 
         let id = record.plan.attempt;
-        let leaf = match self.host.bind_leaf(&scope, &id.leaf(), record.leaf) {
+        let leaf = match self.host.bind_leaf(scope, &id.leaf(), record.leaf) {
             LeafBinding::Exact(leaf) if record.leaf.is_some() => Some(leaf),
             LeafBinding::Missing if record.leaf.is_none() && record.no_child => None,
             LeafBinding::Exact(_)
@@ -766,7 +857,7 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
             let Some(leaf) = leaf.as_ref() else {
                 return quarantine(Cause::RecoveryIdentity);
             };
-            match self.host.classify_process(&scope, child) {
+            match self.host.classify_process(scope, child) {
                 ProcessState::Absent if record.reap.is_some() => Proof::PriorReap,
                 ProcessState::Absent => Proof::SameBootDisappearance,
                 ProcessState::Live if record.reap.is_none() => {
@@ -818,7 +909,9 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
         };
         if !scope.valid()
             || scope.host != record.scope.host
-            || !self.host.release_holds(&record.scope, &record.plan, assets)
+            || !self
+                .host
+                .release_holds(&record.scope, &scope, &record.plan, assets)
             || assets.is_some()
         {
             return false;
@@ -842,10 +935,11 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
         // The terminal receipt's revision and charge transition are immutable.
         let mut next = record.clone();
         next.cleanup = false;
-        next.issuer = self.journal.generation;
-        if next.bump().is_ok() {
-            let _ = self.journal.write(record, &next);
-        }
+        let _ = self.journal.write_access(|journal| {
+            next.issuer = journal.generation;
+            next.bump()?;
+            journal.write(record, &next)
+        });
         true
     }
 }

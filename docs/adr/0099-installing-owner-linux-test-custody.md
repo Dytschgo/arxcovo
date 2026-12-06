@@ -25,6 +25,14 @@ Protected service state and credentials stay inaccessible to the workload.
 The same-UID exclusion language in the LH-07 package needs reviewed amendment
 before owner submission.
 
+On acceptance, this decision supersedes the general same-UID exclusion
+requirement and the `Rights::Confined` variant in lines 48–54 of
+[ADR 0098](0098-linux-test-custody-adapter-prerequisites.md#L48-L54).
+`Rights::InstallingOwner` requires an attempt-bound proof of the installed
+workload restrictions. ADR 0098's guest isolation, protected service
+state, enforcing writer domain and quota observer, and exclusion of
+competing leaf writers and signals still apply.
+
 The protected enrollment revision binds the service and actor invocations,
 their executable and live process identities, boot and namespace identities,
 the writer epoch and the installed workload policy generation. The owner
@@ -88,7 +96,11 @@ direct parent is the sole consuming waiter, caches the terminal result
 and journals it before dropping custody. ECHILD without a prior receipt
 leaves the charge unconfirmed. Terminal release requires original-leaf
 emptiness, closed transports, a finished observer, and durable settlement.
-Retain any uncertain custody and charge for reconciliation.
+Retain any uncertain custody and charge for reconciliation. After a
+reboot, commit a release intent under separately authenticated current
+custody, confirm durable absence of the previous attempt's exact anchors,
+then release its charge. A prior-boot leaf name confers no authority on
+the current boot.
 
 ## Installed acceptance
 
@@ -103,3 +115,13 @@ Linux runtime, KVM, delegated cgroup2, mounted storage, first VM boot and
 Sentinel are **unverified on real hardware**. A hosted pidfd-only fixture
 can exercise a wait or peer binding. It establishes no atomic leaf
 placement, installed policy, storage authority or Sentinel readiness.
+
+The opt-in delegated tests in `linux_kvm_paused/native/tests/delegated.rs`
+use a held test ELF that serves the qualifier's QMP exchange without KVM.
+Run the Linux arxd test binary with
+`linux_kvm_paused::native::tests::delegated --ignored --test-threads=1`
+under the eligible actor profile. Set `ARX_QUALIFIER_TEST_DELEGATION`
+to a disposable cgroup2 parent with all four controllers delegated and
+`TMPDIR` to executable fs-verity storage with `cc` and `fsverity` on
+`PATH`. The new-boot case seeds prior-boot evidence and checks it against
+the machine's actual current boot without rebooting the fixture.

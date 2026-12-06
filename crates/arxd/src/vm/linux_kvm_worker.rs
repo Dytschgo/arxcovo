@@ -24,7 +24,7 @@ mod recovery;
 #[cfg(test)]
 mod tests;
 
-use recovery::{Gate, Journal, Phase, Proof, Record, Stop};
+use recovery::{Gate, Phase, Proof, Record, Stop};
 
 const SETUP: Duration = Duration::from_secs(10);
 const CLEANUP: Duration = Duration::from_secs(2);
@@ -434,9 +434,6 @@ pub(super) trait SupervisorQualifierHost {
     type Leaf;
     type Child;
 
-    /// Check protected ancestry, exclusive writer policy and recovery
-    /// headroom for the journal, lock and `SQLite` sidecars under this directory.
-    fn verify_storage(&mut self, directory: &Path) -> Result<(), Error>;
     /// Return identities from the trusted enrolled host and its current boot.
     fn attest_scope(&mut self) -> Result<Scope, Error>;
     /// Install the observer cancellation token before any effect can occur.
@@ -489,6 +486,8 @@ pub(super) trait SupervisorQualifierHost {
     /// Close channels and revoke any unsent go, retaining custody until receipt.
     fn close_channels(&mut self, binding: WorkerBinding, child: Option<&Self::Child>);
     fn kill_leaf(&mut self, leaf: &Self::Leaf, exact_child: ProcessKey) -> Result<Kill, Error>;
+    /// Positive alien membership is sticky for the life of the held leaf.
+    fn foreign_membership(&self, leaf: &Self::Leaf) -> bool;
     fn try_reap(&mut self, child: &Self::Child) -> Wait;
     /// Read the exact leaf's bounded cgroup.events. None is unknown.
     fn populated(&mut self, leaf: &Self::Leaf) -> Option<bool>;
@@ -498,15 +497,16 @@ pub(super) trait SupervisorQualifierHost {
     fn prove_no_spawn(&mut self, attempt: AttemptId) -> bool;
     /// Verify persistent enrollment of both exact assets and runtime and
     /// firmware generations, including custody continuity across restart.
-    fn reconcile_holds(&mut self, scope: &Scope, plan: &Plan) -> bool;
-    /// Release the exact attempt's local handles and persistent asset and peer
-    /// anchors after the terminal commit. Confirm absence from the protected
-    /// anchor store even when replay has no local handles. Repeat safely if
-    /// release completed before a failure or the final journal update.
+    fn reconcile_holds(&mut self, original: &Scope, current: &Scope, plan: &Plan) -> bool;
+    /// Confirm durable absence of the original attempt's exact anchors. Use
+    /// separately authenticated current custody. On the original boot this
+    /// follows a terminal commit, and across a reboot it follows a durable
+    /// recovery release intent while the attempt stays charged. Repeat safely.
     /// False leaves release unconfirmed and any remaining handles in custody.
     fn release_holds(
         &mut self,
-        original_scope: &Scope,
+        original: &Scope,
+        current: &Scope,
         plan: &Plan,
         assets: &mut Option<Self::Assets>,
     ) -> bool;
@@ -548,26 +548,43 @@ struct Live<H: SupervisorQualifierHost> {
     handed_off: bool,
     kill: Option<Kill>,
     kill_uncertain: bool,
+    quarantine_wait_done: bool,
+    quarantine_reap: Option<Reap>,
 }
 
-pub(super) struct Supervisor<H: SupervisorQualifierHost> {
+/// Service-side access to the protected journal directory. The permit
+/// pins the directory and excludes ancestry, writer and sidecar changes for
+/// the operation. The owner custody actor does not implement this interface.
+pub(super) trait JournalAuthority {
+    type Permit<'a>
+    where
+        Self: 'a;
+
+    fn journal_permit(&self, directory: &Path) -> Result<Self::Permit<'_>, Error>;
+}
+
+pub(super) struct Supervisor<H: SupervisorQualifierHost, J: JournalAuthority> {
     host: H,
-    journal: Journal,
+    journal: recovery::JournalStore<J>,
     capacity: i64,
     live: Option<Live<H>>,
     recovery_killed: Option<AttemptId>,
 }
 
-impl<H: SupervisorQualifierHost> Supervisor<H> {
-    pub(super) fn open(mut host: H, directory: &Path, capacity: u64) -> Result<Self, Error> {
+impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
+    pub(super) fn open(
+        host: H,
+        journal_authority: J,
+        directory: &Path,
+        capacity: u64,
+    ) -> Result<Self, Error> {
         let capacity = i64::try_from(capacity).map_err(|_| Error::Invalid)?;
         if capacity == 0 {
             return Err(Error::Invalid);
         }
-        host.verify_storage(directory)?;
         Ok(Self {
             host,
-            journal: Journal::open(directory)?,
+            journal: recovery::JournalStore::open(journal_authority, directory)?,
             capacity,
             live: None,
             recovery_killed: None,
@@ -575,20 +592,30 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
     }
 
     pub(super) fn start(&mut self, plan: Plan, cutoff: Instant) -> Result<Observer, Error> {
-        self.journal.ensure_durable()?;
-        if self.live.is_some() || self.journal.open_attempt()?.is_some() {
+        if self.live.is_some() {
+            return Err(Error::Busy);
+        }
+        if self
+            .journal
+            .write_access(|journal| {
+                journal.ensure_durable()?;
+                journal.open_attempt()
+            })?
+            .is_some()
+        {
             return Err(Error::Busy);
         }
         let deadline = cutoff.min(Instant::now() + SETUP);
         if cutoff <= Instant::now() || !plan.valid() {
             return Err(Error::Invalid);
         }
-        self.host.verify_storage(self.journal.directory())?;
         let scope = self.host.attest_scope()?;
         if !scope.valid() || deadline <= Instant::now() {
             return Err(Error::Invalid);
         }
-        let record = self.journal.reserve(plan, scope, self.capacity)?;
+        let record = self
+            .journal
+            .write_access(|journal| journal.reserve(plan, scope, self.capacity))?;
         let (sender, result) = oneshot::channel();
         let cancel = Shutdown::default();
         self.host.bind_cancel(cancel.clone());
@@ -605,6 +632,8 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
             handed_off: false,
             kill: None,
             kill_uncertain: false,
+            quarantine_wait_done: false,
+            quarantine_reap: None,
         });
         Ok(Observer {
             cancel,
@@ -637,28 +666,42 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
             drop(live.result.take());
             live.cleanup_deadline = None;
         }
-        self.host.verify_storage(self.journal.directory())?;
-        self.journal.ensure_durable()?;
+        // Keep waiting even when the journal is unavailable. Hold the
+        // receipt separately from any possibly committed pending write.
+        live.reap_quarantined(&mut self.host);
+        self.journal
+            .write_access(recovery::Journal::ensure_durable)?;
         let cutoff = live.cutoff();
         if let Some(next) = &mut live.pending {
             if let Some(cause) = cutoff
                 && next
                     .receipt()
                     .is_some_and(|receipt| receipt.disposition == Disposition::Qualified)
-                && self.journal.get(next.plan.attempt)?.as_ref() == Some(&live.record)
+                && self
+                    .journal
+                    .read_access(|journal| journal.get(next.plan.attempt))?
+                    .as_ref()
+                    == Some(&live.record)
             {
                 next.refuse_late_success(cause);
             }
-            self.journal.write(&live.record, next)?;
+            self.journal
+                .write_access(|journal| journal.write(&live.record, next))?;
             live.record = live.pending.take().ok_or(Error::Stale)?;
             if live.record.phase != Phase::Terminal {
                 return Ok(None);
             }
         }
         if let Some(receipt) = live.record.receipt() {
-            if receipt.disposition != Disposition::Quarantined
-                && !self.housekeep(&live.record, &mut live.assets)
-            {
+            if receipt.disposition == Disposition::Quarantined {
+                if let Some(reap) = live.quarantine_reap {
+                    let mut next = live.record.clone();
+                    next.reap = Some(reap);
+                    next.bump()?;
+                    live.pending = Some(next);
+                    live.quarantine_reap = None;
+                }
+            } else if !self.housekeep(&live.record, &mut live.assets) {
                 return Ok(None);
             }
             if let Some(sender) = live.result.take() {
@@ -679,10 +722,24 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
                 None
             }
         });
-        if let Some(cause) = interruption {
+        if live
+            .leaf
+            .as_ref()
+            .is_some_and(|leaf| self.host.foreign_membership(leaf))
+        {
+            live.quarantine(&mut self.host, &mut next, Cause::RecoveryIdentity);
+        } else if let Some(cause) = interruption {
             live.stop(&mut self.host, &mut next, cause);
         } else {
             self.apply_phase(live, &mut next)?;
+        }
+        if next.phase != Phase::Terminal
+            && live
+                .leaf
+                .as_ref()
+                .is_some_and(|leaf| self.host.foreign_membership(leaf))
+        {
+            live.quarantine(&mut self.host, &mut next, Cause::RecoveryIdentity);
         }
         if next != live.record {
             if next.phase == Phase::Stopping && !live.record.phase.cleaning() {
@@ -941,6 +998,27 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
 }
 
 impl<H: SupervisorQualifierHost> Live<H> {
+    fn reap_quarantined(&mut self, host: &mut H) {
+        let record = self.pending.as_ref().unwrap_or(&self.record);
+        if !record
+            .receipt()
+            .is_some_and(|r| r.disposition == Disposition::Quarantined)
+            || record.reap.is_some()
+            || self.quarantine_wait_done
+        {
+            return;
+        }
+        let Some(child) = &self.child else {
+            return;
+        };
+        if let Wait::Consumed(reap) = host.try_reap(child) {
+            self.quarantine_wait_done = true;
+            if reap.valid() && Some(reap.process) == record.child {
+                self.quarantine_reap = Some(reap);
+            }
+        }
+    }
+
     fn cutoff(&self) -> Option<Cause> {
         if self.cancel.is_cancelled() {
             Some(Cause::Cancelled)
