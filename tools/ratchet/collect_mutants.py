@@ -28,6 +28,7 @@ DASHBOARD_TERMINAL = "crates/arxd/src/dashboard/streams/terminal.rs"
 CPU_HISTORY = "crates/arxd/src/dashboard/cpu_history.rs"
 DASHBOARD_READ = "crates/arxd/src/dashboard/read.rs"
 DASHBOARD_ASSETS = "crates/arxd/src/dashboard/assets.rs"
+CLUSTER_STARTUP_PLAN = "crates/arxd/src/cluster/startup_plan.rs"
 COMPOSE_LAYOUT = "crates/arx-guest/src/compose/layout.rs"
 COMPOSE_CODEC = "crates/arx-guest/src/compose/codec.rs"
 VAULT_FILES_PIN = {
@@ -418,6 +419,17 @@ SCOPES = {
                   "mapping, SPKI byte-equality check, and KeyDigest derivation/"
                   "digest accessor",
         "shards": 2,
+    },
+    "cluster-startup-plan": {
+        "package": "arxd",
+        "files": [CLUSTER_STARTUP_PLAN],
+        "tests": [],
+        "lib_tests": "cluster::startup_plan::tests::",
+        "include_re": mutation_labels(CLUSTER_STARTUP_PLAN, "endpoint|Plan::parse|Plan::validate"),
+        "covers": "Cluster startup plan JSON size, listener endpoint validation, "
+                  "and disjoint layout paths",
+        "shards": 4,
+        "platform": WINDOWS,
     },
     "dashboard-cpu-history": {
         "package": "arxd",

@@ -270,6 +270,12 @@ red time.
   verification and error mapping, SPKI byte-equality verification, and
   `KeyDigest` derivation and `digest` accessor without platform exclusions.
 
+  The `cluster-startup-plan` scope measures `endpoint`, `Plan::parse`, and
+  `Plan::validate` in `crates/arxd/src/cluster/startup_plan.rs` across four
+  Windows shards. Its library judge is `cluster::startup_plan::tests::`.
+  The scope covers the JSON size cap, canonical listener addresses, and
+  layout path validation, including overlap between plan paths.
+
   `dashboard-cpu-history` measures the in-memory aggregation in
   `crates/arxd/src/dashboard/cpu_history.rs` with `cargo test -p arxd
   --lib dashboard::cpu_history::tests::` across four Windows shards.

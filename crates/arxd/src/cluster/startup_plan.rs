@@ -1177,4 +1177,86 @@ pub(in crate::cluster) mod tests {
         .unwrap();
         assert!(Owner::acquire(l.plan("join")).is_err());
     }
+
+    #[test]
+    fn endpoint_accepts_canonical_v4_and_v6() {
+        assert_eq!(
+            endpoint("192.0.2.1:7001"),
+            Ok(SocketAddr::from(([192, 0, 2, 1], 7001))),
+        );
+        assert_eq!(
+            endpoint("[2001:db8::1]:7001"),
+            Ok(SocketAddr::from(([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], 7001))),
+        );
+    }
+
+    #[test]
+    fn endpoint_rejects_noncanonical_and_disallowed_addresses() {
+        for address in [
+            "[2001:0DB8:0:0:0:0:0:1]:7001",
+            "[2001:db8::1%3]:7001",
+            "192.0.2.1:0",
+            "0.0.0.0:7001",
+            "[::]:7001",
+            "224.0.0.1:7001",
+            "[ff02::1]:7001",
+            "169.254.1.2:7001",
+            "[fe80::1]:7001",
+            "[::ffff:192.0.2.1]:7001",
+        ] {
+            assert_eq!(endpoint(address), Err(Refusal::Plan), "{address}");
+        }
+    }
+
+    #[test]
+    fn parse_enforces_byte_limit_on_valid_json() {
+        let layout = Layout::new();
+        let root = layout.root.path();
+        let mut bytes = serde_json::to_vec(&serde_json::json!({
+            "mode": "join",
+            "config": root.join("config"),
+            "state": root.join("state"),
+            "credentials": root.join("credentials"),
+            "workspace": root.join("workspace"),
+            "peer": "192.0.2.1:7001",
+            "enrollment": "192.0.2.1:7002",
+        }))
+        .unwrap();
+        // Trailing JSON whitespace exercises the length check with a valid plan.
+        assert!(bytes.len() < 16_384);
+        bytes.resize(16_384, b' ');
+        assert_eq!(Plan::parse(&bytes).unwrap().mode, Mode::Join);
+
+        bytes.push(b' ');
+        assert_eq!(Plan::parse(&bytes).unwrap_err(), Refusal::Plan);
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_listeners() {
+        let layout = Layout::new();
+        let mut plan = layout.plan("join");
+        assert_eq!(plan.validate(), Ok(()));
+
+        plan.enrollment.clone_from(&plan.peer);
+        assert_eq!(plan.validate(), Err(Refusal::Plan));
+    }
+
+    #[test]
+    fn validate_rejects_overlapping_and_relative_paths() {
+        let layout = Layout::new();
+        let mut plan = layout.plan("join");
+
+        plan.credentials = plan.state.join("nested");
+        fs::create_dir(&plan.credentials).unwrap();
+        assert_eq!(plan.validate(), Err(Refusal::Layout));
+
+        std::mem::swap(&mut plan.state, &mut plan.credentials);
+        assert_eq!(plan.validate(), Err(Refusal::Layout));
+
+        plan.state.clone_from(&plan.credentials);
+        assert_eq!(plan.validate(), Err(Refusal::Layout));
+
+        plan.state = PathBuf::from("relative");
+        assert_eq!(plan.validate(), Err(Refusal::Layout));
+    }
 }
