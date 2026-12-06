@@ -521,6 +521,16 @@ SCOPES = {
         "shards": 2,
         "platform": LINUX,
     },
+    "vm-qemu-distribution": {
+        "package": "arxd",
+        "files": ["crates/arxd/src/vm/qemu_distribution.rs"],
+        "tests": [],
+        "lib_tests": "vm::qemu_distribution::tests::",
+        "covers": "QEMU distribution identity and enrollment: exact receipt and manifest pins, "
+                  "bounded manifest rows, executable bindings, and held payload verification",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {
