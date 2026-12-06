@@ -5,18 +5,22 @@ use crate::owner_exec::{
     LinuxOwnerInvocation, LinuxOwnerObservation, LinuxOwnerPhase, LinuxOwnerRunFailure,
     workspace as owner_workspace,
 };
+use rustix::{
+    fs::{self, Mode, OFlags},
+    process::{self, Pid, WaitId, WaitIdOptions},
+};
 use std::{
     ffi::CString,
     io::Read,
     os::{
-        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
         unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
     },
     process::{Command, Stdio},
     time::Instant,
 };
 #[cfg(target_os = "linux")]
-use std::{fs::File, io::Write};
+use std::{fs::File, io::Write, os::fd::FromRawFd};
 
 fn errno() -> std::io::Error {
     std::io::Error::last_os_error()
@@ -37,36 +41,20 @@ fn components(p: &Path) -> Vec<CString> {
 
 /// Descriptor-relative, no-follow directory walk. Called for workspace ONLY
 /// after dropping identity. No canonicalize / check-then-open pathname race.
-/// SAFETY: names are preallocated C strings; only async-signal-safe syscalls
-/// and stack values are used, so this can also run in pre_exec.
+/// Borrowed C strings take rustix's allocation-free path, and dropping
+/// an owned descriptor only closes it. The walk can also run in `pre_exec`.
 pub(super) fn walk(names: &[CString]) -> std::io::Result<OwnedFd> {
-    let mut fd = unsafe {
-        libc::open(
-            c"/".as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(errno());
-    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut fd = fs::open(c"/", flags, Mode::empty())?;
     for name in names {
-        let next = unsafe {
-            libc::openat(
-                fd,
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        let error = errno();
-        unsafe {
-            libc::close(fd);
-        }
-        if next < 0 {
-            return Err(error);
-        }
-        fd = next;
+        fd = fs::openat(
+            &fd,
+            name.as_c_str(),
+            flags | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?;
     }
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    Ok(fd)
 }
 
 fn account(c: &OwnerConfig) -> Result<Vec<OwnedFd>, RunFailure> {
@@ -329,14 +317,19 @@ fn run_with_workspace(
     };
     #[cfg(target_os = "macos")]
     let fd_limit = {
-        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
+        // rustix's infallible getrlimit cannot report the syscall's errno.
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: limit is writable storage that lives through the call.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
             return Err(RunFailure::os(
                 RunError::NotStarted(NotStarted::Containment),
                 errno(),
             ));
         }
-        let max = unsafe { limit.assume_init() }.rlim_max;
+        let max = limit.rlim_max;
         if max > 1_048_576 {
             return Err(RunFailure::new(
                 RunError::NotStarted(NotStarted::Containment),
@@ -568,7 +561,7 @@ fn run_with_workspace(
         ) {
             break reason;
         }
-        if exited_without_reaping(guard.child.id())
+        if exited_without_reaping(Pid::from_child(&guard.child))
             .map_err(|e| RunFailure::os(RunError::AfterSpawn, e))?
         {
             break Outcome::Exited;
@@ -703,20 +696,9 @@ pub(super) fn trusted_root(path: &Path) -> std::io::Result<OwnedFd> {
     walk(&names)
 }
 
-fn exited_without_reaping(pid: u32) -> std::io::Result<bool> {
-    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-    if unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid,
-            info.as_mut_ptr(),
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    } != 0
-    {
-        return Err(errno());
-    }
-    Ok(unsafe { info.assume_init() }.si_signo != 0)
+fn exited_without_reaping(pid: Pid) -> std::io::Result<bool> {
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    Ok(process::waitid(WaitId::Pid(pid), options)?.is_some())
 }
 
 #[cfg(target_os = "linux")]
@@ -750,4 +732,34 @@ fn clear_capabilities() -> std::io::Result<()> {
         return Err(std::io::Error::from_raw_os_error(libc::EPERM));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observes_exit_without_reaping() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read -r line; exit 7"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = Pid::from_child(&child);
+        assert!(!exited_without_reaping(pid).unwrap());
+        drop(child.stdin.take());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !exited_without_reaping(pid).unwrap() {
+            assert!(Instant::now() < deadline, "child did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+        assert_eq!(
+            exited_without_reaping(process::getpid())
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
 }
