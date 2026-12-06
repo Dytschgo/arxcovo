@@ -3,9 +3,9 @@ use crate::win32::{drive_type, file_information};
 use std::{
     ffi::c_void,
     fs::File,
-    io::{self, Write},
+    io,
     mem::MaybeUninit,
-    os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{AsHandle, AsRawHandle, OwnedHandle},
     ptr,
 };
 use windows_sys::Win32::{
@@ -39,12 +39,15 @@ fn wide(s: &str) -> Vec<u16> {
 struct Local(*mut c_void);
 impl Drop for Local {
     fn drop(&mut self) {
+        // SAFETY: `Local` owns a buffer allocated by a Windows API that uses LocalFree.
         unsafe {
             LocalFree(self.0);
         }
     }
 }
 unsafe fn sid_text(sid: PSID) -> io::Result<String> {
+    // SAFETY: the caller keeps the SID's descriptor live, and the guard keeps
+    // the returned NUL-terminated UTF-16 buffer live until conversion finishes.
     unsafe {
         if sid.is_null() || IsValidSid(sid) == 0 {
             return Err(fail());
@@ -171,6 +174,9 @@ fn information(handle: ClientHandle<'_>) -> io::Result<BY_HANDLE_FILE_INFORMATIO
     file_information(handle).ok_or_else(io::Error::last_os_error)
 }
 fn facts(handle: ClientHandle<'_>) -> io::Result<Facts> {
+    // SAFETY: the handle stays live and all out pointers refer to local storage.
+    // Windows supplies the owner and ACL in the descriptor kept live by `Local`,
+    // and each successful GetAce supplies an entry within that ACL.
     unsafe {
         let info = information(handle)?;
         let mut owner = ptr::null_mut();
@@ -345,16 +351,11 @@ impl NativeFileOps {
     }
 }
 impl PostCreateOps for NativeFileOps {
-    fn write(&mut self, f: ClientHandle<'_>, json: &[u8]) -> io::Result<()> {
-        let mut file =
-            std::mem::ManuallyDrop::new(unsafe { File::from_raw_handle(f.as_raw_handle()) });
-        file.write_all(json)
-    }
     fn flush(&mut self, f: ClientHandle<'_>) -> io::Result<()> {
         crate::win32::flush_file_buffers(f)
     }
-    fn verify(&mut self, f: ClientHandle<'_>, expected: u64) -> io::Result<()> {
-        self.verify_with(|| facts(f), expected)
+    fn verify(&mut self, f: &File, expected: u64) -> io::Result<()> {
+        self.verify_with(|| facts(f.as_handle()), expected)
     }
 }
 #[cfg(test)]
@@ -446,6 +447,8 @@ pub(super) fn fixture_junction(path: &str, target: &str) -> io::Result<()> {
     }
     let data_len = u32::try_from(data.len()).map_err(io::Error::other)?;
     let mut returned = 0;
+    // SAFETY: the handle, input buffer and byte-count output stay live during
+    // this synchronous call. The API requires no output buffer for this request.
     bool_result(unsafe {
         windows_sys::Win32::System::IO::DeviceIoControl(
             handle.as_raw_handle(),

@@ -1,7 +1,10 @@
 //! Private credential writer used by the local owner router.
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::io;
+use std::{
+    fs::File,
+    io::{self, Write},
+};
 #[cfg(unix)]
 #[path = "client_config/unix.rs"]
 mod platform;
@@ -28,11 +31,13 @@ type ClientHandle<'a> = std::os::windows::io::BorrowedHandle<'a>;
 trait PostCreateOps {
     #[cfg(unix)]
     fn mode(&mut self, file: ClientHandle<'_>) -> io::Result<()>;
-    fn write(&mut self, file: ClientHandle<'_>, json: &[u8]) -> io::Result<()>;
+    fn write(&mut self, mut file: &File, json: &[u8]) -> io::Result<()> {
+        file.write_all(json)
+    }
     fn flush(&mut self, file: ClientHandle<'_>) -> io::Result<()>;
     #[cfg(unix)]
     fn sync_parent(&mut self, parent: ClientHandle<'_>) -> io::Result<()>;
-    fn verify(&mut self, file: ClientHandle<'_>, expected_len: u64) -> io::Result<()>;
+    fn verify(&mut self, file: &File, expected_len: u64) -> io::Result<()>;
 }
 
 pub(crate) fn elevated() -> Result<bool, ClientError> {
@@ -122,6 +127,7 @@ impl Drop for Secrets {
         {
             // Best effort for initialized owned storage only; no promise for OS,
             // allocator/compiler copies or aborts. Vec never grows after RNG.
+            // SAFETY: `byte` points to a live, exclusively borrowed byte.
             unsafe {
                 std::ptr::write_volatile(byte, 0);
             }
@@ -194,10 +200,10 @@ fn create_with(
     let handle = file.as_fd();
     #[cfg(windows)]
     let handle = file.as_handle();
-    partial(ops.write(handle, &owner.json))?;
+    partial(ops.write(&file, &owner.json))?;
     partial(ops.flush(handle))?;
     #[cfg(unix)]
     partial(ops.sync_parent(parent.handle()))?;
-    partial(ops.verify(handle, owner.json.len() as u64))?;
+    partial(ops.verify(&file, owner.json.len() as u64))?;
     Ok(hex::encode(digest))
 }
