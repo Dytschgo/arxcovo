@@ -38,6 +38,7 @@ on:
           - cluster-pki-ca-fence
           - cluster-membership-fence
           - cluster-pki-csr-fence
+          - cluster-startup-plan
           - dashboard-cpu-history
           - dashboard-cpu-display
           - dashboard-disk-display
