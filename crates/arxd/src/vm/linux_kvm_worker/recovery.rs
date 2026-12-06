@@ -8,6 +8,7 @@ use std::{
 };
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 
 use super::{
     AttemptId, Cause, ChannelError, Disposition, Error, ExecIdentity, LeafBinding, LeafKey, Plan,
@@ -219,8 +220,8 @@ impl Record {
             revision: 0,
         });
         self.phase = Phase::Terminal;
-        self.cleanup =
-            self.leaf.is_some() && !matches!(proof, Proof::NewBoot(_) | Proof::Unresolved);
+        // Hold release must be reconciled even without a leaf to remove.
+        self.cleanup = disposition != Disposition::Quarantined;
     }
 
     pub(super) fn refuse_late_success(&mut self, cause: Cause) {
@@ -471,10 +472,7 @@ impl Journal {
         )
     }
 
-    pub(super) fn next_housekeeping(
-        &self,
-        after: Option<AttemptId>,
-    ) -> Result<Option<AttemptId>, Error> {
+    fn next_housekeeping(&self, after: Option<AttemptId>) -> Result<Option<AttemptId>, Error> {
         let after = after.as_ref().map(|id| id.0.as_slice());
         self.next_id(
             "SELECT id FROM attempt WHERE cleanup = 1 AND (?1 IS NULL OR id > ?1) ORDER BY id LIMIT 1",
@@ -714,7 +712,7 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
         self.journal.ensure_durable()?;
         let mut record = self.journal.get(id)?.ok_or(Error::Invalid)?;
         if let Some(receipt) = record.receipt() {
-            self.housekeep(&record);
+            self.housekeep(&record, &mut None);
             return Ok(Some(receipt));
         }
         self.journal.take_over(&mut record)?;
@@ -726,10 +724,7 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
         next.finish(disposition, cause, proof);
         next.bump()?;
         self.journal.write(&record, &next)?;
-        if disposition != Disposition::Quarantined {
-            self.host.release_holds(id, None);
-            self.housekeep(&next);
-        }
+        self.housekeep(&next, &mut None);
         Ok(next.receipt())
     }
 
@@ -805,31 +800,45 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
         Some((disposition, stop_cause, proof))
     }
 
-    pub(super) fn housekeep(&mut self, record: &Record) {
+    /// Return whether hold release is confirmed. Leaf removal can remain
+    /// pending after that point without retaining the live actor.
+    pub(super) fn housekeep(&mut self, record: &Record, assets: &mut Option<H::Assets>) -> bool {
         if !record.cleanup {
-            return;
+            return assets.is_none();
         }
-        let (Ok(scope), Some(key)) = (self.host.attest_scope(), record.leaf) else {
-            return;
+        let Ok(scope) = self.host.attest_scope() else {
+            return false;
         };
-        if !scope.valid() || scope.host != record.scope.host {
-            return;
+        if !scope.valid()
+            || scope.host != record.scope.host
+            || !self.host.release_holds(&record.scope, &record.plan, assets)
+            || assets.is_some()
+        {
+            return false;
         }
-        if scope.boot == record.scope.boot
+
+        let recovered_on_new_boot = record
+            .terminal
+            .is_some_and(|terminal| matches!(terminal.proof, Proof::NewBoot(_)));
+        if !recovered_on_new_boot
+            && scope.boot == record.scope.boot
+            && let Some(key) = record.leaf
             && (scope != record.scope
                 || !self
                     .host
                     .remove_if_same_empty(&scope, &record.plan.attempt.leaf(), key))
         {
-            return;
+            return true;
         }
-        // Removal and its acknowledgement are independently retryable. The
-        // terminal receipt's revision and the charge transition are immutable.
+        // Clearing this bit acknowledges both effects. A replay after a lost
+        // acknowledgement verifies the anchors again before touching the leaf.
+        // The terminal receipt's revision and charge transition are immutable.
         let mut next = record.clone();
         next.cleanup = false;
         next.issuer = self.journal.generation;
         if next.bump().is_ok() {
             let _ = self.journal.write(record, &next);
         }
+        true
     }
 }

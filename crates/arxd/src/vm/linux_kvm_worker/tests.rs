@@ -112,6 +112,7 @@ enum Effect {
     Wait,
     Empty,
     Release,
+    VerifyReleased,
     Remove,
 }
 
@@ -129,6 +130,7 @@ enum Fault {
     WorkerDead,
     ReadyPending,
     InvalidPolicy,
+    LeafNeverCreated,
     GoUnknownDelivered,
     GoUnknownDropped,
     GoNeverSent,
@@ -143,6 +145,8 @@ enum Fault {
     HiddenProcfs,
     UnitRebound,
     LostEnrollment,
+    ReleaseBlocked,
+    ReleaseAckLost,
     RemovalBlocked,
 }
 
@@ -154,8 +158,11 @@ struct Task {
     zombie: bool,
 }
 
+struct HeldAssets(AttemptId);
+
 struct Kernel {
     scope: Scope,
+    asset_anchor: Option<AttemptId>,
     leaf: Option<LeafKey>,
     task: Option<Task>,
     sibling: (u32, u64, DirectoryKey, bool),
@@ -168,6 +175,7 @@ impl Kernel {
     fn new() -> Self {
         Self {
             scope: scope(),
+            asset_anchor: None,
             leaf: None,
             task: None,
             sibling: SIBLING,
@@ -217,7 +225,7 @@ impl Host {
 }
 
 impl SupervisorQualifierHost for Host {
-    type Assets = AttemptId;
+    type Assets = HeldAssets;
     type Leaf = LeafKey;
     type Child = Task;
 
@@ -240,7 +248,9 @@ impl SupervisorQualifierHost for Host {
     fn pin_assets(&mut self, requested: &Plan) -> Result<Self::Assets, Error> {
         assert_eq!(requested.qemu, plan().qemu);
         assert_eq!(requested.bios, plan().bios);
-        Ok(requested.attempt)
+        assert!(self.kernel.borrow().asset_anchor.is_none());
+        self.kernel.borrow_mut().asset_anchor = Some(requested.attempt);
+        Ok(HeldAssets(requested.attempt))
     }
 
     fn create_leaf(
@@ -254,6 +264,9 @@ impl SupervisorQualifierHost for Host {
         assert_eq!(limits, LEAF.limits);
         if self.kernel.borrow().leaf.is_some() {
             return LeafCreation::Collision;
+        }
+        if self.fault(Fault::LeafNeverCreated) {
+            return LeafCreation::NeverCreated;
         }
         self.audit(Effect::Create, Some(LEAF.directory));
         self.kernel.borrow_mut().leaf = Some(LEAF);
@@ -283,7 +296,7 @@ impl SupervisorQualifierHost for Host {
         _deadline: Instant,
     ) -> Spawn<Self::Child> {
         assert_eq!(*leaf, LEAF);
-        assert_eq!(*assets, ID);
+        assert_eq!(assets.0, ID);
         assert_eq!(binding, plan().binding());
         assert!(self.kernel.borrow().task.is_none());
         self.audit(Effect::Clone, Some(leaf.directory));
@@ -475,15 +488,38 @@ impl SupervisorQualifierHost for Host {
         *current == plan() && !self.fault(Fault::LostEnrollment)
     }
 
-    fn release_holds(&mut self, attempt: AttemptId, assets: Option<Self::Assets>) {
-        assert_eq!(attempt, ID);
-        assert!(assets.is_none_or(|assets| assets == attempt));
-        self.audit(Effect::Release, None);
+    fn release_holds(
+        &mut self,
+        original_scope: &Scope,
+        current: &Plan,
+        assets: &mut Option<Self::Assets>,
+    ) -> bool {
+        assert_eq!(*original_scope, scope());
+        assert_eq!(*current, plan());
+        assert!(
+            assets
+                .as_ref()
+                .is_none_or(|assets| assets.0 == current.attempt)
+        );
+        if self.fault(Fault::ReleaseBlocked) {
+            return false;
+        }
+        let anchor = self.kernel.borrow_mut().asset_anchor.take();
+        assert!(anchor.is_none_or(|id| id == current.attempt));
+        *assets = None;
+        if anchor.is_some() {
+            self.audit(Effect::Release, None);
+            !self.fault(Fault::ReleaseAckLost)
+        } else {
+            self.audit(Effect::VerifyReleased, None);
+            true
+        }
     }
 
     fn remove_if_same_empty(&mut self, scope: &Scope, name: &str, key: LeafKey) -> bool {
         assert_eq!(scope, &self.kernel.borrow().scope);
         assert_eq!(name, ID.leaf());
+        assert!(self.kernel.borrow().asset_anchor.is_none());
         if self.fault(Fault::RemovalBlocked) {
             return false;
         }
@@ -614,6 +650,7 @@ impl Fixture {
     fn assert_no_release(&self) {
         assert!(self.charged());
         assert_eq!(self.kernel.borrow().effected(Effect::Release), 0);
+        assert_eq!(self.kernel.borrow().effected(Effect::VerifyReleased), 0);
         assert_eq!(self.kernel.borrow().effected(Effect::Remove), 0);
     }
 
@@ -641,7 +678,10 @@ impl Drop for Fixture {
         assert_eq!(kernel.sibling, SIBLING);
         for effect in &kernel.audit {
             assert!(effect.target.is_none_or(|target| target == LEAF.directory));
-            if matches!(effect.effect, Effect::Release | Effect::Remove) {
+            if matches!(
+                effect.effect,
+                Effect::Release | Effect::VerifyReleased | Effect::Remove
+            ) {
                 assert_eq!(effect.phase, Phase::Terminal as i64);
                 assert!(!effect.charged);
                 assert!((1..=4).contains(&effect.verdict));
@@ -1041,7 +1081,11 @@ async fn restart_at_each_durable_phase_fences_issuer_and_never_sends_go_or_waits
                 fx.assert_no_release();
             } else {
                 assert!(!fx.charged());
-                fx.assert_count(Effect::Release, 1);
+                fx.assert_count(Effect::Release, usize::from(phase != Phase::Reserved));
+                fx.assert_count(
+                    Effect::VerifyReleased,
+                    usize::from(phase == Phase::Reserved),
+                );
             }
         }
     }
@@ -1145,7 +1189,7 @@ fn quarantine_retains_charge_across_restart_and_fences_capacity() {
 }
 
 #[test]
-fn lost_commit_acknowledgement_then_restart_never_releases_or_waits_twice() {
+fn lost_terminal_acknowledgement_requires_hold_release_on_restart() {
     let mut fx = Fixture::new();
     fx.start();
     fx.to(Phase::Observing);
@@ -1154,17 +1198,95 @@ fn lost_commit_acknowledgement_then_restart_never_releases_or_waits_twice() {
     fx.step();
     fx.actor().journal.fault = Some((Phase::Terminal, CommitFault::AfterUnreadable));
     assert_eq!(fx.actor().step(), Err(Error::Storage));
+    assert_eq!(fx.kernel.borrow().asset_anchor, Some(ID));
     fx.assert_count(Effect::Release, 0);
     fx.assert_count(Effect::Remove, 0);
     fx.restart(false);
-    assert_eq!(
-        fx.actor().replay(ID).unwrap().unwrap().disposition(),
-        Disposition::Failed
-    );
+    fx.fault(Fault::ReleaseBlocked);
+    let receipt = fx.actor().replay(ID).unwrap().unwrap();
+    assert_eq!(receipt.disposition(), Disposition::Failed);
+    assert!(!fx.charged());
+    assert_eq!(fx.actor().next_housekeeping(None).unwrap(), Some(ID));
+    assert_eq!(fx.kernel.borrow().asset_anchor, Some(ID));
+    fx.assert_count(Effect::Release, 0);
+    fx.assert_count(Effect::Remove, 0);
+
+    fx.clear(Fault::ReleaseBlocked);
+    assert_eq!(fx.actor().replay(ID).unwrap(), Some(receipt));
+    assert_eq!(fx.actor().replay(ID).unwrap(), Some(receipt));
+    assert_eq!(fx.actor().next_housekeeping(None).unwrap(), None);
     fx.assert_count(Effect::Wait, 1);
     fx.assert_count(Effect::Kill, 1);
-    fx.assert_count(Effect::Release, 0);
+    fx.assert_count(Effect::Release, 1);
     fx.assert_count(Effect::Remove, 1);
+    let trace = &fx.kernel.borrow().audit;
+    let last: Vec<_> = trace
+        .iter()
+        .rev()
+        .take(2)
+        .map(|entry| entry.effect)
+        .collect();
+    assert_eq!(last, [Effect::Remove, Effect::Release]);
+}
+
+#[test]
+fn restart_after_hold_release_effect_verifies_absence_before_removal() {
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.to(Phase::Observing);
+    fx.fault(Fault::WorkerDead);
+    fx.to(Phase::Empty);
+    fx.step();
+    fx.fault(Fault::ReleaseAckLost);
+    assert!(fx.step().is_none());
+    assert!(!fx.charged());
+    assert_eq!(fx.kernel.borrow().asset_anchor, None);
+    assert_eq!(fx.actor().next_housekeeping(None).unwrap(), Some(ID));
+    let receipt = fx.actor().receipt(ID).unwrap().unwrap();
+    fx.assert_count(Effect::Release, 1);
+    fx.assert_count(Effect::Remove, 0);
+
+    fx.restart(false);
+    assert_eq!(fx.actor().replay(ID).unwrap(), Some(receipt));
+    assert_eq!(fx.actor().replay(ID).unwrap(), Some(receipt));
+    assert_eq!(fx.actor().next_housekeeping(None).unwrap(), None);
+    fx.assert_count(Effect::Release, 1);
+    fx.assert_count(Effect::VerifyReleased, 1);
+    fx.assert_count(Effect::Remove, 1);
+    fx.assert_count(Effect::Wait, 1);
+    let trace = &fx.kernel.borrow().audit;
+    let last: Vec<_> = trace
+        .iter()
+        .rev()
+        .take(3)
+        .map(|entry| entry.effect)
+        .collect();
+    assert_eq!(
+        last,
+        [Effect::Remove, Effect::VerifyReleased, Effect::Release]
+    );
+}
+
+#[test]
+fn terminal_without_a_leaf_still_reconciles_persistent_holds() {
+    let mut fx = Fixture::new();
+    fx.fault(Fault::LeafNeverCreated);
+    fx.fault(Fault::ReleaseBlocked);
+    fx.start();
+    fx.to(Phase::Empty);
+    fx.step();
+    assert!(fx.step().is_none());
+    assert!(fx.kernel.borrow().leaf.is_none());
+    assert_eq!(fx.kernel.borrow().asset_anchor, Some(ID));
+    assert_eq!(fx.actor().next_housekeeping(None).unwrap(), Some(ID));
+
+    fx.restart(false);
+    fx.clear(Fault::ReleaseBlocked);
+    let receipt = fx.actor().replay(ID).unwrap().unwrap();
+    assert_eq!(receipt.disposition(), Disposition::Undispatched);
+    assert_eq!(fx.actor().next_housekeeping(None).unwrap(), None);
+    fx.assert_count(Effect::Release, 1);
+    fx.assert_count(Effect::Remove, 0);
 }
 
 #[test]

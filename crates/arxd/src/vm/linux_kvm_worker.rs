@@ -1,9 +1,10 @@
 //! Supervisor protocol for the diskless Linux KVM qualifier.
-//! An installed adapter owns the actor and drives it even when observers go away.
+//! The installed adapter drives the actor even when observers go away.
+//! Native clone3, cgroup and QEMU execution are unverified on real hardware.
 #![cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 #![allow(
     dead_code,
-    reason = "the installed qualifier adapter follows this portable slice"
+    reason = "Slice F wires native supervisor adapter into linux_kvm_paused.rs"
 )]
 
 use std::{path::Path, task::Poll, time::Duration};
@@ -482,7 +483,17 @@ pub(super) trait SupervisorQualifierHost {
     /// Verify persistent enrollment of both exact assets and runtime and
     /// firmware generations, including custody continuity across restart.
     fn reconcile_holds(&mut self, scope: &Scope, plan: &Plan) -> bool;
-    fn release_holds(&mut self, attempt: AttemptId, assets: Option<Self::Assets>);
+    /// Release the exact attempt's local handles and persistent asset and peer
+    /// anchors after the terminal commit. Confirm absence from the protected
+    /// anchor store even when replay has no local handles. Repeat safely if
+    /// release completed before a failure or the final journal update.
+    /// False leaves release unconfirmed and any remaining handles in custody.
+    fn release_holds(
+        &mut self,
+        original_scope: &Scope,
+        plan: &Plan,
+        assets: &mut Option<Self::Assets>,
+    ) -> bool;
     /// Recheck identity and empty containment under the directory writer fence.
     /// True also permits an already absent leaf, without touching another one.
     fn remove_if_same_empty(&mut self, scope: &Scope, name: &str, key: LeafKey) -> bool;
@@ -636,9 +647,10 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
             }
         }
         if let Some(receipt) = live.record.receipt() {
-            if receipt.disposition != Disposition::Quarantined {
-                self.host.release_holds(receipt.attempt, live.assets.take());
-                self.housekeep(&live.record);
+            if receipt.disposition != Disposition::Quarantined
+                && !self.housekeep(&live.record, &mut live.assets)
+            {
+                return Ok(None);
             }
             if let Some(sender) = live.result.take() {
                 let _ = sender.send(receipt);
