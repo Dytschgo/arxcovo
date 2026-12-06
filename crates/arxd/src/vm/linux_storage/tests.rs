@@ -35,6 +35,8 @@ struct Fixture {
     outer: Cell<Option<DirectoryIdentity>>,
     workspace_space: Option<Counters>,
     outer_space: Option<Counters>,
+    outer_btrfs: Result<bool, NativeRefusal>,
+    fs_type_reads: Cell<u8>,
     replace_workspace_during_read: Option<DirectoryIdentity>,
     counter_reads: Cell<u8>,
 }
@@ -62,6 +64,8 @@ impl Fixture {
                 ..workspace
             }),
             replace_workspace_during_read: None,
+            outer_btrfs: Ok(false),
+            fs_type_reads: Cell::new(0),
             counter_reads: Cell::new(0),
         }
     }
@@ -97,6 +101,10 @@ impl HeldDirectories for Fixture {
             }
         }
         .ok_or(UNKNOWN)
+    }
+    fn outer_is_btrfs(&self) -> Result<bool, NativeRefusal> {
+        self.fs_type_reads.set(self.fs_type_reads.get() + 1);
+        self.outer_btrfs
     }
 }
 
@@ -280,4 +288,60 @@ fn measures_freshness_from_the_start_of_sampling_until_use() {
             Err(UNKNOWN)
         ));
     }
+}
+
+#[test]
+fn zero_inodes_are_only_byte_reserve_evidence_on_the_held_btrfs_outer() {
+    let mut fixture = Fixture::new();
+    fixture.outer_btrfs = Ok(true);
+    let finite = fixture.capacity(scope(), policy()).unwrap();
+    assert_eq!(fixture.fs_type_reads.get(), 0);
+    let mut dynamic = fixture.outer_space.unwrap();
+    dynamic.inodes = 0;
+    dynamic.inodes_free = 0;
+    dynamic.inodes_available = 0;
+    fixture.outer_space = Some(dynamic);
+
+    let btrfs = fixture.capacity(scope(), policy()).unwrap();
+    assert_eq!(btrfs.free_bytes, finite.free_bytes);
+    assert_eq!(btrfs.managed_bytes, finite.managed_bytes);
+    assert_eq!(fixture.fs_type_reads.get(), 1);
+
+    for proof in [Ok(false), Err(UNKNOWN)] {
+        fixture.outer_btrfs = proof;
+        assert!(matches!(fixture.capacity(scope(), policy()), Err(UNKNOWN)));
+    }
+
+    fixture.outer_btrfs = Ok(true);
+    for malformed in [
+        Counters {
+            inodes_free: 1,
+            ..dynamic
+        },
+        Counters {
+            inodes_available: 1,
+            ..dynamic
+        },
+        Counters {
+            inodes: u64::MAX,
+            ..dynamic
+        },
+        Counters {
+            read_only: true,
+            ..dynamic
+        },
+        Counters {
+            blocks_available: dynamic.blocks_free + 1,
+            ..dynamic
+        },
+    ] {
+        fixture.outer_space = Some(malformed);
+        assert!(matches!(fixture.capacity(scope(), policy()), Err(UNKNOWN)));
+    }
+
+    fixture.outer_space = Some(dynamic);
+    fixture.workspace_space = Some(dynamic);
+    let probe_count = fixture.fs_type_reads.get();
+    assert!(matches!(fixture.capacity(scope(), policy()), Err(UNKNOWN)));
+    assert_eq!(fixture.fs_type_reads.get(), probe_count);
 }

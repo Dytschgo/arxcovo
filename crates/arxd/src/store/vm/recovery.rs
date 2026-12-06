@@ -1,7 +1,7 @@
 use super::{
     MAX_CALLER_PENDING, activity,
     artifacts::{abandon_inactive, classify_abandoned_builds, forget_generations, identity_bytes},
-    count, finish, finish_with_script, native, publish, snapshot, static_vm,
+    count, finish, finish_with_script, linux_test, native, publish, snapshot, static_vm,
 };
 use crate::vm::{
     Action, Completion, ExpiredVm, ExpiryClaim, FailureReason, Id, RecoveryClaim, ScriptResult,
@@ -23,6 +23,7 @@ pub(crate) fn recover(db: &Connection, now: i64) -> Result<()> {
     classify_abandoned_builds(db, None)?;
     static_vm::recover(db, now)?;
     publish::recover(db, now)?;
+    linux_test::recover_unregistered_starts(db, now)?;
     db.execute("UPDATE vm_instances SET state=4 WHERE state=0", [])?;
     let mut stmt = db.prepare(
         "SELECT id FROM vm_instances WHERE state IN (1,2)
@@ -98,8 +99,20 @@ pub(super) fn settle_test_operation(
         script.is_none() || action == Action::Script as i64,
         "invalid script worker"
     );
+    if completion == Completion::Succeeded
+        && (action == Action::Start as i64 || action == Action::Stop as i64)
+    {
+        ensure!(
+            linux_test::permits_run_completion(db, vm, id, action == Action::Start as i64)?,
+            "Linux TEST run requires exact storage custody"
+        );
+    }
     let clone_due = action == Action::Clone as i64 && now >= expires_ms;
-    if completion == Completion::CleanupUnconfirmed || state == 4 || clone_due {
+    if completion == Completion::CleanupUnconfirmed
+        || state == 4
+        || clone_due
+        || (action == Action::Clone as i64 && linux_test::holds_vm(db, vm)?)
+    {
         if state == 0 {
             db.execute("UPDATE vm_instances SET state=4 WHERE id=?1", [vm])?;
         } else if state != 4 {
@@ -480,6 +493,11 @@ fn collect_cleanup_artifacts(
 }
 
 pub(crate) fn cleanup_work(db: &Connection, kind: CleanupKind) -> Result<Option<CleanupWork>> {
+    if let Some(vm) = kind.vm()
+        && linux_test::holds_vm(db, vm)?
+    {
+        return Ok(None);
+    }
     if let CleanupKind::Snapshot { vm, generation } = kind {
         return snapshot::cleanup_work(db, kind, vm, generation);
     }

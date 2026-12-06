@@ -945,17 +945,18 @@ impl<C: Clock> VmController<C> {
         }))
     }
 
-    /// Check the first allocation edge against the committed clone charge.
-    /// This read-only check supplies no writer or cleanup authority.
+    /// Run a bounded filesystem edge while the controller and ledger still hold the clone.
+    /// The callback uses the supplied ledger connection and performs no nested transaction.
     #[allow(dead_code, reason = "the Linux TEST writer is not wired yet")]
-    pub(super) fn check_linked_clone_capacity(
+    pub(super) fn with_linked_clone_effect<T>(
         &self,
         worker: &PendingOperation,
         operation: Id,
         slots: PairSlots,
         disk: DiskClaim,
         observe: impl FnOnce(VmPolicy, &C) -> Option<Capacity>,
-    ) -> Result<Result<(), Refusal>> {
+        effect: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<Result<T, Refusal>> {
         self.check_worker(worker)?;
         if slots.disk.role != "disk"
             || slots.vars.role != "vars"
@@ -1000,7 +1001,12 @@ impl<C: Clock> VmController<C> {
             }
             // The existing charge already contributes both persistent and
             // staging bytes to disk_bytes.
-            self.validate_disk(db, capacity, DiskClaim::default())
+            if let Err(refusal) = self.validate_disk(db, capacity, DiskClaim::default())? {
+                return Ok(Err(refusal));
+            }
+            // Retirement and shutdown must wait until this synchronous edge
+            // releases the ledger and admission gate.
+            Ok(Ok(effect(db)?))
         })
     }
 

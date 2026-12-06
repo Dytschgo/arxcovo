@@ -1,0 +1,431 @@
+use super::super::{
+    activity,
+    artifacts::{abandon_inactive, settle_clone},
+    cleanup_work, count, finish, interrupt_pending, require_headroom, settle_cleanup,
+    settle_operation,
+};
+use super::{ReleaseOwner, ReleaseRoute, boots::record_release, current_boot};
+use crate::vm::{
+    Action, ArtifactEvidence, Completion, Id, PairSlots, Status,
+    reaper::{CleanupKind, CleanupWork, ReconcileOutcome},
+};
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, params};
+
+/// Transfer the same held disk/VARS claim into the stopped VM generation.
+pub(crate) fn finish_prepared(
+    db: &Connection,
+    operation: Id,
+    pair: PairSlots,
+    evidence: [ArtifactEvidence; 2],
+    now: i64,
+) -> Result<()> {
+    let (activity, charge): (i64, i64) = db.query_row(
+        "SELECT a.activity_id,c.staging FROM linux_test_allocation_v1 a
+         JOIN vm_disk_claims c ON c.vm=a.vm AND c.activity_id=a.activity_id
+         WHERE a.operation=?1 AND a.held_generation=?2 AND a.object_key=?3 AND a.vars_key=?4
+           AND a.state='preparing' AND a.recovering=0",
+        params![
+            operation,
+            pair.disk.generation,
+            pair.disk.key,
+            pair.vars.key
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    // The normal clone settlement validates and publishes the exact pair. The
+    // immediate transaction keeps temporary hold and staging changes private.
+    db.execute(
+        "UPDATE linux_test_allocation_v1 SET state='settled',held_generation=NULL WHERE operation=?1",
+        [operation],
+    )?;
+    ensure!(
+        settle_clone(db, activity, pair, Some(evidence), true, now, None)? == Status::Succeeded,
+        "Linux TEST preparation publication refused"
+    );
+    ensure!(
+        db.execute(
+            "UPDATE vm_disk_claims SET staging=?2 WHERE activity_id=?1",
+            params![activity, charge],
+        )? == 1,
+        "Linux TEST preparation charge changed"
+    );
+    db.execute(
+        "UPDATE linux_test_allocation_v1 SET state='prepared',held_generation=generation
+         WHERE operation=?1",
+        [operation],
+    )?;
+    require_headroom(db)
+}
+
+/// Release one independently verified boot while retaining its prepared media.
+pub(crate) fn release_boot(
+    db: &Connection,
+    operation: Id,
+    scope: Id,
+    owner: ReleaseOwner,
+    now: i64,
+) -> Result<()> {
+    let boot = owner
+        .boot
+        .ok_or_else(|| anyhow::anyhow!("missing Linux TEST boot"))?;
+    ensure!(
+        current_boot(db, scope)? == Some(boot),
+        "Linux TEST boot epoch changed"
+    );
+    let vm: Id = db.query_row(
+        "SELECT a.vm FROM linux_test_allocation_v1 a
+         JOIN vm_generations g ON g.id=a.held_generation AND g.vm_id=a.vm
+         WHERE a.operation=?1 AND a.scope_id=?2 AND a.state='prepared' AND a.recovering=0
+           AND g.active=1",
+        params![operation, scope],
+        |r| r.get(0),
+    )?;
+    match owner.route {
+        ReleaseRoute::Stop => {
+            ensure!(
+                count(
+                    db,
+                    "SELECT count(*) FROM vm_instances v JOIN vm_operations o ON o.vm=v.id
+                 JOIN activity r ON r.id=o.activity_id AND r.vm=v.id
+                 WHERE v.id=?1 AND v.state=2 AND v.cleanup_id IS NULL AND o.activity_id=?2
+                   AND o.principal=v.principal AND o.action=4 AND o.status=0
+                   AND r.action=4 AND r.status=0",
+                    params![vm, owner.activity],
+                )? == 1,
+                "Linux TEST stop owner changed"
+            );
+            record_release(db, scope, boot, owner.activity)?;
+            ensure!(
+                settle_operation(db, owner.activity, now, Completion::Succeeded)?
+                    == Status::Succeeded,
+                "Linux TEST stop settlement refused"
+            );
+        }
+        ReleaseRoute::Recovery => {
+            ensure!(count(db,
+                "SELECT count(*) FROM vm_instances v JOIN activity r ON r.id=v.cleanup_id AND r.vm=v.id
+                 WHERE v.id=?1 AND v.state=3 AND v.cleanup_id=?2 AND v.cleanup_route IS NULL
+                   AND r.action=10 AND r.status=0",
+                params![vm, owner.activity],
+            )? == 1, "Linux TEST recovery owner changed");
+            record_release(db, scope, boot, owner.activity)?;
+            interrupt_pending(db, vm, now, true)?;
+            ensure!(
+                db.execute(
+                    "UPDATE vm_instances SET state=1,cleanup_id=NULL WHERE id=?1 AND state=3 AND cleanup_id=?2",
+                    params![vm, owner.activity],
+                )? == 1,
+                "Linux TEST recovery owner changed"
+            );
+            finish(db, owner.activity, Status::Succeeded, now, Some(true))?;
+        }
+        _ => anyhow::bail!("Linux TEST cleanup owner cannot settle a boot"),
+    }
+    Ok(())
+}
+
+/// Obtain the current designated cleanup activity and run epoch together.
+pub(crate) fn disposal_owner(
+    db: &Connection,
+    operation: Id,
+    scope: Id,
+) -> Result<Option<ReleaseOwner>> {
+    use rusqlite::OptionalExtension;
+    let owner = db
+        .query_row(
+            "SELECT v.cleanup_id,a.state='prepared' FROM linux_test_allocation_v1 a
+         JOIN vm_instances v ON v.id=a.vm
+         JOIN activity r ON r.id=v.cleanup_id AND r.vm=v.id
+         WHERE a.operation=?1 AND a.scope_id=?2 AND a.held_generation IS NOT NULL
+           AND v.state=4 AND r.status=0
+           AND ((a.state='preparing' AND v.cleanup_route='staging' AND r.action=10)
+             OR (a.state='prepared' AND v.cleanup_route='lease' AND r.action=7))",
+            params![operation, scope],
+            |r| Ok((r.get(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()?;
+    let Some((activity, prepared)) = owner else {
+        return Ok(None);
+    };
+    Ok(Some(ReleaseOwner {
+        activity,
+        route: if prepared {
+            ReleaseRoute::Expiry
+        } else {
+            ReleaseRoute::Staging
+        },
+        boot: current_boot(db, scope)?,
+    }))
+}
+
+pub(crate) fn designate_preparation_disposal(
+    db: &Connection,
+    operation: Id,
+    scope: Id,
+    now: i64,
+) -> Result<Option<ReleaseOwner>> {
+    use rusqlite::OptionalExtension;
+    if let Some(owner) = disposal_owner(db, operation, scope)? {
+        return Ok(Some(owner));
+    }
+    let staging = db
+        .query_row(
+            "SELECT a.vm,a.activity_id,a.generation,v.state=0 FROM linux_test_allocation_v1 a
+         JOIN vm_instances v ON v.id=a.vm
+         WHERE a.operation=?1 AND a.scope_id=?2 AND a.state='preparing'
+           AND ((v.state=0 AND v.cleanup_id IS NULL)
+             OR (v.state=4 AND v.cleanup_route='staging' AND v.cleanup_id IS NULL))",
+            params![operation, scope],
+            |r| {
+                Ok((
+                    r.get::<_, Id>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Id>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((vm, original, generation, pending)) = staging else {
+        return Ok(None);
+    };
+    if pending {
+        settle_operation(db, original, now, Completion::CleanupUnconfirmed)?;
+    }
+    prepare_staging(db, vm, generation, None, now)?;
+    disposal_owner(db, operation, scope)
+}
+
+/// The caller has independently confirmed this precise owner and boot.
+pub(crate) fn pin_disposal_release(
+    db: &Connection,
+    operation: Id,
+    scope: Id,
+    owner: ReleaseOwner,
+) -> Result<()> {
+    ensure!(
+        disposal_owner(db, operation, scope)? == Some(owner),
+        "Linux TEST disposal owner changed"
+    );
+    if let Some(boot) = owner.boot
+        && !run_is_released(db, scope)?
+    {
+        record_release(db, scope, boot, owner.activity)?;
+    }
+    ensure!(
+        db.execute(
+            "UPDATE linux_test_preparation_v1 SET cleanup_owner=?2
+             WHERE scope_id=?1 AND (cleanup_owner IS NULL OR cleanup_owner=?2)",
+            params![scope, owner.activity],
+        )? == 1,
+        "Linux TEST disposal owner changed"
+    );
+    Ok(())
+}
+
+pub(crate) fn require_disposal_release(
+    db: &Connection,
+    operation: Id,
+    scope: Id,
+    owner: ReleaseOwner,
+) -> Result<()> {
+    ensure!(
+        disposal_owner(db, operation, scope)? == Some(owner),
+        "Linux TEST disposal owner changed"
+    );
+    let saved: Option<i64> = db.query_row(
+        "SELECT cleanup_owner FROM linux_test_preparation_v1 WHERE scope_id=?1",
+        [scope],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        saved == Some(owner.activity) && (owner.boot.is_none() || run_is_released(db, scope)?),
+        "Linux TEST disposal release is unconfirmed"
+    );
+    Ok(())
+}
+
+fn run_is_released(db: &Connection, scope: Id) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM linux_test_run_v1 WHERE scope_id=?1 AND release_owner IS NOT NULL)",
+        [scope], |r| r.get(0),
+    )?)
+}
+
+/// Consume Linux absence proof, shared staging work and the single charge in
+/// one transaction. The caller holds current descriptor custody throughout.
+pub(crate) fn settle_released(
+    db: &Connection,
+    operation: Id,
+    expected: Option<ReleaseOwner>,
+    now: i64,
+) -> Result<()> {
+    let (vm, original, pending, cleanup, generation, key, vars, state, scope) = db.query_row(
+        "SELECT a.vm,a.activity_id,v.state=0,v.cleanup_id,a.generation,a.object_key,a.vars_key,
+                a.state,a.scope_id
+         FROM linux_test_allocation_v1 a
+         JOIN vm_instances v ON v.id=a.vm
+         JOIN vm_disk_claims c ON c.vm=a.vm AND c.activity_id=a.activity_id
+         JOIN vm_generations g ON g.id=a.held_generation AND g.vm_id=v.id
+         WHERE a.operation=?1 AND a.recovering=1 AND g.static_id IS NULL
+           AND ((a.state<>'prepared' AND g.active=0
+                 AND (v.state=0 OR (v.state=4 AND v.cleanup_route='staging')))
+                OR (a.state='prepared' AND g.active=1 AND v.state=4
+                    AND v.cleanup_route='lease' AND v.cleanup_id IS NOT NULL))",
+        [operation],
+        |row| {
+            Ok((
+                row.get::<_, Id>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Id>(4)?,
+                row.get::<_, Id>(5)?,
+                row.get::<_, Id>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Id>(8)?,
+            ))
+        },
+    )?;
+    let prepared = state == "prepared";
+    if prepared || state == "preparing" {
+        let owner = expected.ok_or_else(|| anyhow::anyhow!("missing Linux TEST disposal owner"))?;
+        require_disposal_release(db, operation, scope, owner)?;
+    } else {
+        ensure!(expected.is_none(), "unexpected Linux TEST disposal owner");
+    }
+    let kind = if prepared {
+        CleanupKind::Expiry {
+            vm,
+            activity_id: cleanup.ok_or_else(|| anyhow::anyhow!("missing TEST expiry owner"))?,
+        }
+    } else {
+        if pending {
+            settle_operation(db, original, now, Completion::CleanupUnconfirmed)?;
+        }
+        CleanupKind::Staging {
+            vm,
+            activity_id: prepare_staging(db, vm, generation, cleanup, now)?,
+        }
+    };
+    ensure!(
+        db.execute(
+            "INSERT INTO linux_test_disposal_v1
+             SELECT operation,vm,activity_id,generation,object_key,vars_key,scope_id,principal
+             FROM linux_test_allocation_v1 WHERE operation=?1 AND recovering=1",
+            [operation],
+        )? == 1,
+        "Linux TEST receipt scope changed"
+    );
+    ensure!(
+        db.execute(
+            "UPDATE linux_test_allocation_v1 SET state='settled',held_generation=NULL
+             WHERE operation=?1 AND recovering=1",
+            [operation],
+        )? == 1,
+        "Linux TEST hold changed"
+    );
+    if prepared {
+        // Generic expiry expects the staging component already released.
+        // Drop it only inside this terminal transaction, after disposal proof.
+        ensure!(
+            db.execute(
+                "UPDATE vm_disk_claims SET staging=0 WHERE vm=?1 AND activity_id=?2",
+                params![vm, original],
+            )? == 1,
+            "Linux TEST expiry charge changed"
+        );
+    }
+    let work = validated_cleanup_work(db, kind, generation, key, vars, prepared)?;
+    ensure!(
+        settle_cleanup(
+            db,
+            &work,
+            now,
+            ReconcileOutcome {
+                released: true,
+                disposed: true
+            }
+        )?,
+        "Linux TEST staging settlement incomplete"
+    );
+    db.execute("DELETE FROM linux_test_run_v1 WHERE scope_id=?1", [scope])?;
+    db.execute(
+        "DELETE FROM linux_test_preparation_v1
+         WHERE scope_id=(SELECT scope_id FROM linux_test_disposal_v1 WHERE operation=?1)",
+        [operation],
+    )?;
+    Ok(())
+}
+
+fn validated_cleanup_work(
+    db: &Connection,
+    kind: CleanupKind,
+    generation: Id,
+    key: Id,
+    vars: Id,
+    prepared: bool,
+) -> Result<CleanupWork> {
+    let Some(work) = cleanup_work(db, kind)? else {
+        anyhow::bail!("Linux TEST cleanup owner missing");
+    };
+    ensure!(
+        work.accounted
+            && !work.release_only
+            && work.artifacts.len() == 2
+            && work.artifacts.iter().all(|artifact| {
+                artifact.generation == generation
+                    && if prepared {
+                        artifact.state == "active"
+                            && artifact.identity.is_some()
+                            && artifact.directory.is_some()
+                    } else {
+                        artifact.state == "quarantined"
+                            && artifact.identity.is_none()
+                            && artifact.directory.is_none()
+                    }
+            })
+            && work
+                .artifacts
+                .iter()
+                .any(|artifact| artifact.role == "disk" && artifact.key == key)
+            && work
+                .artifacts
+                .iter()
+                .any(|artifact| artifact.role == "vars" && artifact.key == vars),
+        "Linux TEST cleanup scope changed"
+    );
+    Ok(work)
+}
+
+fn prepare_staging(
+    db: &Connection,
+    vm: Id,
+    generation: Id,
+    existing: Option<i64>,
+    now: i64,
+) -> Result<i64> {
+    abandon_inactive(db, Some(generation))?;
+    if let Some(id) = existing {
+        ensure!(
+            count(
+                db,
+                "SELECT count(*) FROM activity WHERE id=?1 AND vm=?2 AND action=?3 AND status=0",
+                params![id, vm, Action::Recover as i64]
+            )? == 1,
+            "Linux TEST staging receipt changed"
+        );
+        return Ok(id);
+    }
+    let id = activity(db, "arxd", vm, Action::Recover, now)?;
+    ensure!(
+        db.execute(
+            "UPDATE vm_instances SET cleanup_id=?1 WHERE id=?2 AND state=4
+             AND cleanup_route='staging' AND cleanup_id IS NULL",
+            params![id, vm],
+        )? == 1,
+        "Linux TEST staging state changed"
+    );
+    Ok(id)
+}

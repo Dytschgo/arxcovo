@@ -443,6 +443,10 @@ pub(crate) fn settle_clone(
             && pair.vars.role == "vars",
         "invalid clone settlement pair"
     );
+    ensure!(
+        !super::linux_test::holds_generation(db, pair.disk.generation)?,
+        "Linux TEST clone requires Linux custody settlement"
+    );
     let (state, expires, receipt) = db.query_row(
         "SELECT v.state,v.expires_ms,o.status FROM vm_operations o JOIN vm_instances v ON v.id=o.vm
          JOIN vm_generations g ON g.vm_id=v.id

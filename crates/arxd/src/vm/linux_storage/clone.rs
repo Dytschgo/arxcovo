@@ -1,13 +1,20 @@
-//! Disk precondition for a linked TEST clone. A matching capacity sample
-//! still requires independently established enrollment, writer exclusion,
-//! and durable Linux custody before a worker may allocate either slot.
+//! Linked TEST clone reservation and guarded allocation of its disk slot.
+//! The shared VM reservation remains authoritative for the entire clone. The
+//! Linux journal separately fences the physical disk slot through recovery.
 
-use super::FilesystemObservation;
+use super::preparation;
 use crate::vm::{
     ArtifactEvidence, Clock, CloneAdmission, DiskClaim, HostObservation, OperationRef, PairSlots,
     PendingOperation, Refusal, Request, Resources, VmController,
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
+use rusqlite::Connection;
+use writer::{Allocation, Denied, StorageEffects, StorageWriter, WriterEpoch};
+
+#[path = "enrollment.rs"]
+pub(super) mod enrollment;
+#[path = "writer.rs"]
+pub(super) mod writer;
 
 pub(super) enum StorageAdmission<'held, C> {
     Existing(OperationRef),
@@ -15,19 +22,20 @@ pub(super) enum StorageAdmission<'held, C> {
 }
 
 pub(super) struct ReservedClone<'held, C> {
-    observation: &'held FilesystemObservation<'held>,
     controller: &'held VmController<C>,
     worker: PendingOperation,
     slots: PairSlots,
     operation: OperationRef,
     disk: DiskClaim,
+    epoch: WriterEpoch,
 }
 
-impl FilesystemObservation<'_> {
+impl<G: StorageEffects> StorageWriter<'_, G> {
     /// Check scoped capacity after replay lookup and under the same ledger
-    /// transaction as disk accounting and reservation.
+    /// transaction as shared disk accounting and reservation. The held writer
+    /// prevents the Linux charge from changing between the two ledger reads.
     pub(super) fn reserve_clone<'a, C: Clock>(
-        &'a self,
+        &self,
         controller: &'a VmController<C>,
         request: Request<'_>,
         mut host: HostObservation,
@@ -35,42 +43,204 @@ impl FilesystemObservation<'_> {
         golden: PairSlots,
         proof: [ArtifactEvidence; 2],
     ) -> Result<Result<StorageAdmission<'a, C>, Refusal>> {
+        ensure!(
+            std::ptr::eq(self.store, controller.compose_store()),
+            Denied(Refusal::CleanupUnconfirmed)
+        );
+        let clear = self.charged_bytes()? == 0;
         let disk = request.disk;
-        Ok(controller
-            .admit_linked_clone_observing(request, resources, golden, proof, |policy, clock| {
-                host.capacity = self.capacity_at(policy, || clock.now().monotonic).ok();
+        let mut metadata = None;
+        let admission = controller.admit_linked_clone_observing(
+            request,
+            resources,
+            golden,
+            proof,
+            |policy, clock| {
+                host.capacity = if clear
+                    && proof.map(|artifact| artifact.pin) == self.enrollment.golden_pins
+                    && self.check_live().is_ok()
+                {
+                    self.held
+                        .verify_golden_pair(golden, proof)
+                        .ok()
+                        .and_then(|()| {
+                            let capacity = self
+                                .enrollment
+                                .capacity(self.held, policy, || clock.now().monotonic);
+                            self.check_live().ok()?;
+                            let (capacity, permit) = capacity.ok()?;
+                            metadata = Some(permit);
+                            Some(capacity)
+                        })
+                } else {
+                    None
+                };
                 host
-            })?
-            .map(|admission| match admission {
-                CloneAdmission::Existing(operation) => StorageAdmission::Existing(operation),
-                CloneAdmission::Fresh(_, slots, worker, operation) => {
-                    StorageAdmission::Fresh(Box::new(ReservedClone {
-                        observation: self,
-                        controller,
-                        worker,
-                        slots,
-                        operation,
-                        disk,
-                    }))
-                }
-            }))
+            },
+        )?;
+        drop(metadata);
+        Ok(admission.map(|admission| match admission {
+            CloneAdmission::Existing(operation) => StorageAdmission::Existing(operation),
+            CloneAdmission::Fresh(_, slots, worker, operation) => {
+                StorageAdmission::Fresh(Box::new(ReservedClone {
+                    controller,
+                    worker,
+                    slots,
+                    operation,
+                    disk,
+                    epoch: self.epoch(),
+                }))
+            }
+        }))
     }
 }
 
 impl<C: Clock> ReservedClone<'_, C> {
-    // Only the first edge is covered: both slots must still be planned.
-    pub(super) fn check_before_effect(&self) -> Result<Result<(), Refusal>> {
-        self.controller.check_linked_clone_capacity(
+    pub(super) fn allocation(&self) -> Allocation {
+        Allocation {
+            operation: self.operation.id,
+            generation: self.slots.disk.generation,
+            key: self.slots.disk.key,
+            vars: self.slots.vars.key,
+            activity: self.worker.activity_id(),
+        }
+    }
+
+    pub(super) fn while_authorized<T>(
+        &self,
+        enrollment: &enrollment::Enrollment<'_>,
+        held: &dyn enrollment::EnrollmentEvidence,
+        effect: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<Result<T, Refusal>> {
+        let mut metadata = None;
+        let result = self.controller.with_linked_clone_effect(
             &self.worker,
             self.operation.id,
             self.slots,
             self.disk,
             |policy, clock| {
-                self.observation
-                    .capacity_at(policy, || clock.now().monotonic)
-                    .ok()
+                let (capacity, permit) = enrollment
+                    .capacity(held, policy, || clock.now().monotonic)
+                    .ok()?;
+                metadata = Some(permit);
+                Some(capacity)
             },
+            effect,
+        );
+        drop(metadata);
+        match result {
+            Err(error) => {
+                if let Some(denial) = error.downcast_ref::<Denied>() {
+                    return Ok(Err(denial.0));
+                }
+                Err(error)
+            }
+            outcome => outcome,
+        }
+    }
+
+    fn check_before_effect(
+        &self,
+        writer: &StorageWriter<'_, impl StorageEffects>,
+    ) -> Result<Result<(), Refusal>> {
+        if !std::ptr::eq(writer.store, self.controller.compose_store()) {
+            return Ok(Err(Refusal::CleanupUnconfirmed));
+        }
+        if let Err(error) = writer.check(self.epoch) {
+            if let Some(denial) = error.downcast_ref::<Denied>() {
+                return Ok(Err(denial.0));
+            }
+            return Err(error);
+        }
+        self.while_authorized(writer.enrollment, writer.held, |db| {
+            writer.check_in(db, self.epoch)
+        })
+    }
+
+    fn run_effect<'a, G: StorageEffects, T>(
+        &self,
+        writer: &mut StorageWriter<'a, G>,
+        effect: impl FnOnce(&mut StorageWriter<'a, G>, &Connection) -> Result<T>,
+    ) -> Result<T> {
+        ensure!(
+            std::ptr::eq(writer.store, self.controller.compose_store()),
+            Denied(Refusal::CleanupUnconfirmed)
+        );
+        writer.check(self.epoch)?;
+        self.while_authorized(writer.enrollment, writer.held, |db| {
+            writer.check_in(db, self.epoch)?;
+            effect(writer, db)
+        })?
+        .map_err(|reason| Denied(reason).into())
+    }
+
+    /// Attach the scope before the preparation runner may create its slot.
+    pub(super) fn begin_preparation<'a, 'w, G: preparation::PreparedStorage>(
+        &'a self,
+        writer: &'a StorageWriter<'w, G>,
+        now: i64,
+    ) -> Result<preparation::PreparationSession<'a, 'w, G>> {
+        self.check_before_effect(writer)?.map_err(Denied)?;
+        let allocation = self.allocation();
+        let charge = self.disk.total().ok_or(Denied(Refusal::Disk))?;
+        writer.plan_preparation(self.epoch, allocation, charge)?;
+        Ok(
+            preparation::PreparationSession::new(writer, allocation, now).with_authorizer(
+                move |edge| {
+                    self.while_authorized(writer.enrollment, writer.held, edge)?
+                        .map_err(|reason| Denied(reason).into())
+                },
+            ),
         )
+    }
+
+    /// Admit the verified pair without releasing its charge. The durable
+    /// preparation state cannot be recovered as a flat-writer allocation.
+    pub(super) fn finish_preparation<G: preparation::PreparedStorage>(
+        &self,
+        writer: &StorageWriter<'_, G>,
+        session: &preparation::PreparationSession<'_, '_, G>,
+        evidence: [ArtifactEvidence; 2],
+        now: i64,
+    ) -> Result<Result<(), Refusal>> {
+        ensure!(
+            session.matches(writer, self.allocation()),
+            Denied(Refusal::CleanupUnconfirmed)
+        );
+        self.while_authorized(writer.enrollment, writer.held, |db| {
+            writer.check_in(db, self.epoch)?;
+            session.finish(db, self.slots, evidence, now)
+        })
+    }
+
+    /// Materialize only the reserved disk slot. The journal commits the full
+    /// charge before create, then the new object's identity before any write.
+    /// A partial write or a failed check leaves the allocation recoverable.
+    pub(super) fn allocate_disk(
+        &self,
+        writer: &mut StorageWriter<'_, impl StorageEffects>,
+        data: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            !data.is_empty() && u64::try_from(data.len())? <= self.disk.images,
+            Denied(Refusal::Disk)
+        );
+        self.check_before_effect(writer)?.map_err(Denied)?;
+        let allocation = self.allocation();
+        let charge = self.disk.total().ok_or(Denied(Refusal::Disk))?;
+        writer.plan(self.epoch, allocation, charge)?;
+
+        let (staged, identity) = self.run_effect(writer, |writer, db| {
+            writer.stage(db, self.epoch, allocation)
+        })?;
+        writer.identify(self.epoch, allocation, identity)?;
+        writer.intend_publish(self.epoch, allocation, identity)?;
+        self.run_effect(writer, |writer, db| {
+            writer.publish(db, self.epoch, allocation, staged, identity)
+        })?;
+        self.run_effect(writer, |writer, db| {
+            writer.write(db, self.epoch, allocation, identity, data)
+        })
     }
 }
 

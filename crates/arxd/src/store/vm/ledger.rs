@@ -301,7 +301,9 @@ impl Binding<'_> {
             return Ok(Err(Refusal::StateHeadroom));
         }
         db.execute(
-            "DELETE FROM vm_operations WHERE status<>0 AND valid_through_ms<?1",
+            "DELETE FROM vm_operations WHERE status<>0 AND valid_through_ms<?1
+             AND NOT EXISTS (SELECT 1 FROM linux_test_allocation_v1
+                             WHERE operation=operation_id AND held_generation IS NOT NULL)",
             [retry_now],
         )?;
         if count(db, "SELECT count(*) FROM vm_operations", [])? >= MAX_LEDGER {

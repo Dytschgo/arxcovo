@@ -1,0 +1,72 @@
+# 0096 Linux TEST storage custody
+
+Status: Proposed for LH-03 review under [ADR 0092](0092-linux-test-vm-hosts.md).
+
+## Storage identity and admission
+
+Protected provisioning supplies the expected Btrfs filesystem and subvolume
+identity, approved mount layout, exact ext4 capacity and backing identities.
+Use a unique mount ID to compare live descriptors. Use a separate legacy
+mount ID to resolve the calling thread's mountinfo row. The two observations
+serve different purposes and both are required. The stable journal binds the
+storage enrollment independently of boot-local device and mount numbers.
+
+Admission requires a coherent observation of one logical Btrfs metadata
+profile. Subtract used, reserved, pinned, read-only, zone-unusable and
+may-use bytes, ungranted demand, the unfunded global reserve and any
+unrepresented pending budget. A qualified allocator provider excludes
+maintenance on that filesystem and profile from observation until admission
+commits or the guarded effect completes. An active or paused balance or
+conversion invalidates the permit even when the counters match. Independent
+sysfs reads lack the required coherence. Cleanup requalifies custody without
+a free-space admission check.
+
+Verify the Sentinel workspace's explicit installed ext4 mount option
+`nodiscard` and the protected policy that excludes scheduled and explicit
+trim. Mountinfo must show no active discard. Ext4 can omit a default
+`nodiscard` from mountinfo, so the protected provider verifies the configured
+option on the exact held mount. The loop queue may still advertise discard.
+The policy and mount are rechecked during enrollment and requalification.
+
+## Claim custody and recovery
+
+Bind an exclusive preprovisioned ext4 group quota domain to the exact
+reservation before creation. Hold an enforcing writer domain across work
+and recovery. The writer lock serializes workers inside the enforcing
+domain. The confined observer reads allocated and reserved bytes and inode
+count together and subtracts only the pinned infrastructure baseline.
+
+Match named survivors to held descriptors and compare them with independent
+accounting before mutation. Persist disposal intent before unlink, sync the
+directory and require zero residual objects and bytes before releasing the
+charge. Persist the terminal receipt with the same transaction. Keep the
+prepared disk/VARS charge across stop and restart. At lease expiry, dispose
+only under the designated cleanup owner's released fence. Persist the start
+operation, activity, boot, worker and transport identity before the first
+launch effect. Stop and recovery settle only that released run with its
+current owner. Expiry pins its own cleanup activity before any unlink and
+checks the same owner inside the unlink and final settlement transactions.
+
+At startup, the ledger resolves an exact pending Start before generic
+recovery when there is no registered boot for that request and any earlier
+run is already released. SQLite's immediate transactions serialize registration and recovery. The interrupted receipt records confirmed no launch,
+the VM remains stopped, and the prior release receipt and media charge are
+retained. A registered boot still requires independent worker and transport
+release under its designated cleanup activity.
+
+## Preparation runner
+
+LH-04's slot creation, clone preparation and recovery share the canonical
+contract in [linux_preparation.rs](../../crates/arxd/src/vm/linux_preparation.rs).
+The runner holds the controller gate during each create, bounded write and
+helper call. It commits each filesystem checkpoint in a separate transaction
+after the gated create returns. Recovery commits an unlink intent before
+entering the effect fence and rechecks the designated owner while unlinking.
+The shared runner and storage session use the same platform configuration.
+Linux ioctl and native storage verification remain restricted to x86-64 LP64
+GNU and musl.
+
+The protected provisioning profile, enforcing writer policy, confined quota
+observer, coherent Btrfs metadata producer and installed Slice F dispatch
+still require qualification. Native dispatch stays dormant. Quota, mounts,
+disk allocation and disposal are **unverified on real hardware**.

@@ -10,6 +10,8 @@ use super::{
 use std::{num::NonZeroU64, time::Instant};
 
 mod clone;
+#[path = "linux_storage/preparation/ledger.rs"]
+mod preparation;
 
 #[cfg(all(
     target_os = "linux",
@@ -60,6 +62,11 @@ enum Directory {
 trait HeldDirectories {
     fn identity(&self, directory: Directory) -> Result<DirectoryIdentity, NativeRefusal>;
     fn counters(&self, directory: Directory) -> Result<Counters, NativeRefusal>;
+
+    /// The held outer descriptor must positively identify Btrfs.
+    fn outer_is_btrfs(&self) -> Result<bool, NativeRefusal> {
+        Ok(false)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -82,13 +89,18 @@ struct Space {
 }
 
 impl Counters {
-    fn space(self) -> Result<Space, NativeRefusal> {
+    fn has_dynamic_inodes(self) -> bool {
+        (self.inodes, self.inodes_free, self.inodes_available) == (0, 0, 0)
+    }
+
+    fn space(self, outer_dynamic_inodes: bool) -> Result<Space, NativeRefusal> {
         if self.read_only
             || self.fragment_bytes == 0
             || self.blocks == 0
             || self.blocks_available > self.blocks_free
             || self.blocks_free > self.blocks
-            || matches!(self.inodes, 0 | u64::MAX)
+            || (self.inodes == 0 && !outer_dynamic_inodes)
+            || self.inodes == u64::MAX
             || self.inodes_available > self.inodes_free
             || self.inodes_free > self.inodes
         {
@@ -118,11 +130,14 @@ impl Sample {
         captured: Instant,
     ) -> Result<Self, NativeRefusal> {
         scope.verify(held)?;
+        let workspace = held.counters(Directory::Workspace)?.space(false)?;
+        let outer = held.counters(Directory::Outer)?;
+        let dynamic = outer.has_dynamic_inodes() && held.outer_is_btrfs()?;
         Ok(Self {
             scope,
             captured,
-            workspace: held.counters(Directory::Workspace)?.space()?,
-            outer: held.counters(Directory::Outer)?.space()?,
+            workspace,
+            outer: outer.space(dynamic)?,
         })
     }
 
