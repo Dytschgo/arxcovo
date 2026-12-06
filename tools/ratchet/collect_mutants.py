@@ -30,6 +30,7 @@ CPU_HISTORY = "crates/arxd/src/dashboard/cpu_history.rs"
 DASHBOARD_READ = "crates/arxd/src/dashboard/read.rs"
 DASHBOARD_ASSETS = "crates/arxd/src/dashboard/assets.rs"
 PEER_RPC_WIRE = "crates/arxd/src/cluster/consensus/peer_rpc_wire.rs"
+HIERARCHY_PARSE = "crates/arxd/src/exec/hierarchy/parse.rs"
 CLUSTER_STARTUP_PLAN = "crates/arxd/src/cluster/startup_plan.rs"
 COMPOSE_LAYOUT = "crates/arx-guest/src/compose/layout.rs"
 COMPOSE_CODEC = "crates/arx-guest/src/compose/codec.rs"
@@ -532,6 +533,17 @@ SCOPES = {
         "covers": "Standard padded RFC 4648 Base64 output from encode_base64",
         "shards": 2,
         "platform": LINUX,
+    },
+    "exec-hierarchy-parse": {
+        "package": "arxd",
+        "files": [HIERARCHY_PARSE],
+        "tests": [],
+        "lib_tests": "exec::hierarchy::parse::tests::",
+        "include_re": mutation_labels(HIERARCHY_PARSE, "events|classify_entry"),
+        "covers": "ADR 0020 cgroup2 cleanup: population event grammar and bounds, "
+                  "and child and control entry classification",
+        "shards": 4,
+        "platform": WINDOWS,
     },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
