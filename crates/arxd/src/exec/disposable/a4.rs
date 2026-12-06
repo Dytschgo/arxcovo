@@ -5,6 +5,7 @@ use hierarchy::{
     linux::{Dir, LinuxFs},
     setup::{CgroupFs, Clock, PROC_MAGIC},
 };
+use rustix::fs::{CWD, Mode, OFlags, PROC_SUPER_MAGIC, fstatfs, openat};
 use std::{
     ffi::{CStr, CString},
     io::Read,
@@ -15,14 +16,12 @@ use std::{
 // Pending driver delivery must stage this exact reviewed cross-image. No lookup,
 // env override, build fallback or executable re-entry is permitted.
 const HELPER: &CStr = c"a4-helper";
-fn open(parent: i32, name: &CStr, directory: bool) -> Option<OwnedFd> {
-    let flags = libc::O_RDONLY
-        | libc::O_NOFOLLOW
-        | libc::O_CLOEXEC
-        | libc::O_NONBLOCK
-        | if directory { libc::O_DIRECTORY } else { 0 };
-    let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
-    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+fn open(parent: impl AsFd, name: &CStr, directory: bool) -> Option<OwnedFd> {
+    let mut flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    if directory {
+        flags |= OFlags::DIRECTORY;
+    }
+    openat(parent, name, flags, Mode::empty()).ok()
 }
 fn trusted(fd: &OwnedFd, kind: u32) -> bool {
     let Ok(s) = crate::unix_ffi::fstat(fd.as_fd()) else {
@@ -31,17 +30,17 @@ fn trusted(fd: &OwnedFd, kind: u32) -> bool {
     s.st_uid == 0 && s.st_mode & 0o022 == 0 && s.st_mode & libc::S_IFMT == kind
 }
 fn helper() -> Option<OwnedFd> {
-    let mut dir = open(libc::AT_FDCWD, c"/", true)?;
+    let mut dir = open(CWD, c"/", true)?;
     for part in [c"usr", c"libexec", c"arxcovo"] {
         if !trusted(&dir, libc::S_IFDIR) {
             return None;
         }
-        dir = open(dir.as_raw_fd(), part, true)?;
+        dir = open(&dir, part, true)?;
     }
     if !trusted(&dir, libc::S_IFDIR) {
         return None;
     }
-    let fd = open(dir.as_raw_fd(), HELPER, false)?;
+    let fd = open(&dir, HELPER, false)?;
     if !trusted(&fd, libc::S_IFREG) {
         return None;
     }
@@ -153,12 +152,12 @@ impl Child<'_> {
             {
                 return false;
             }
-            let mut byte = 0u8;
-            let rc = unsafe { libc::read(read.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) };
-            if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
+            let mut byte = [0];
+            match rustix::io::read(read, &mut byte) {
+                Err(rustix::io::Errno::INTR) => {}
+                Ok(1) => return byte == [b'R'] && self.remaining_ns().is_some(),
+                _ => return false,
             }
-            return rc == 1 && byte == b'R' && self.remaining_ns().is_some();
         }
     }
 }
@@ -178,20 +177,17 @@ impl a4::ChildOps for Child<'_> {
         }
         // Numeric, no-follow procfs descriptor: bounded task inventory and
         // actual kernel membership, never a task-count fixture assignment.
-        let Some(proc) = open(libc::AT_FDCWD, c"/proc", true) else {
+        let Some(proc) = open(CWD, c"/proc", true) else {
             return false;
         };
-        let mut magic = std::mem::MaybeUninit::<libc::statfs>::uninit();
-        if unsafe { libc::fstatfs(proc.as_raw_fd(), magic.as_mut_ptr()) } != 0
-            || unsafe { magic.assume_init() }.f_type as u64 != PROC_MAGIC
-        {
+        if !fstatfs(&proc).is_ok_and(|stat| stat.f_type == PROC_SUPER_MAGIC) {
             return false;
         }
         let pid = CString::new(self.pid.to_string()).unwrap();
-        let Some(own) = open(proc.as_raw_fd(), &pid, true) else {
+        let Some(own) = open(&proc, &pid, true) else {
             return false;
         };
-        let Some(tasks) = open(own.as_raw_fd(), c"task", true) else {
+        let Some(tasks) = open(&own, c"task", true) else {
             return false;
         };
         // getdents64 is bounded to one small buffer; require just dots + PID.
@@ -234,11 +230,10 @@ impl a4::ChildOps for Child<'_> {
             if self.remaining_ns().is_none() {
                 return false;
             }
-            let rc = unsafe { libc::write(self.release.as_raw_fd(), b"G".as_ptr().cast(), 1) };
-            if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
+            match rustix::io::write(&self.release, b"G") {
+                Err(rustix::io::Errno::INTR) => {}
+                result => return result == Ok(1),
             }
-            return rc == 1;
         }
     }
     fn killed(&mut self) -> bool {
@@ -331,14 +326,13 @@ fn fixture(case: Case) {
     let (runs, leaf) = fs.seed_a4(&location).unwrap();
     let (read, ready) = pipe().unwrap();
     let (release, write) = pipe().unwrap();
-    let null = unsafe {
-        libc::open(
-            c"/dev/null".as_ptr(),
-            libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    assert!(null > 2);
-    let null = unsafe { OwnedFd::from_raw_fd(null) };
+    let null = rustix::fs::open(
+        c"/dev/null",
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    assert!(null.as_raw_fd() > 2);
     let st = crate::unix_ffi::fstat(null.as_fd()).unwrap();
     assert_eq!(st.st_rdev, libc::makedev(1, 3));
     assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFCHR);
@@ -372,6 +366,8 @@ fn fixture(case: Case) {
             .parse()
             .unwrap();
         if fd > 2 {
+            // A snapshot entry can already be closed, including the read_dir FD.
+            // SAFETY: F_GETFD accepts raw descriptor numbers and rejects closed ones.
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
             assert!(flags < 0 || flags & libc::FD_CLOEXEC != 0);
         }
