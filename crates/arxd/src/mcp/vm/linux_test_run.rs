@@ -172,6 +172,14 @@ pub(crate) struct OfflineTestVm {
 }
 
 impl OfflineTestVm {
+    #[cfg(test)]
+    pub(crate) fn fixture(vm: OwnedTestVm, release: ReleaseReceipt) -> Self {
+        Self {
+            vm,
+            release: Some(release),
+        }
+    }
+
     pub(crate) fn vm(self) -> OwnedTestVm {
         self.vm
     }

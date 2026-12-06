@@ -1755,7 +1755,7 @@ impl<F: LinuxFence> ContainmentBackend for LinuxTest<F> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 mod portable_tests;

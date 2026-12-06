@@ -18,6 +18,23 @@ directory descriptors on one mount. Writes require an installed writer
 permit and follow a fresh comparison of the held relative path. Asset
 hashing uses positional reads from offset zero.
 
+## Pending native custody implementation
+
+- Implement `NativeQualifierHost` to hold and authenticate the qualifier
+  child, its original wait handle and its private channels.
+- Implement `NativeLinuxFence` and the native custody port over the durable
+  attempt ledger. Bind reservation and boot identity to the existing
+  admission gates, journal before release and map an unconfirmed guarded QMP
+  resume to `Dispatch::Uncertain`. Bind the exact guest acknowledgement and
+  its capture to the running check and independent watchdog renewal. Prove
+  exact closure or non-acquisition during recovery and retain the stopped
+  generation's charge until offline disposal syncs artifact absence and
+  settles the original claim.
+- Implement the authenticated bootstrap helper entrypoint to receive the held
+  descriptors and enforce the pre-exec gate before entering QEMU.
+- Wire installed TEST service dispatch in Slice F-2b once these components
+  and the installed enforcement prerequisites are available.
+
 ## Native launch prerequisites
 
 The qualifier and guest bootstrap require authenticated message credentials
@@ -35,6 +52,7 @@ same-UID interference. The owner-session profile has no provider for these
 proofs. Keep native launch and dispatch closed until the provider can bind
 them to the exact attempt and the original wait handle.
 
-Relative to F-1 `0e803b9b`, this change adds zero unsafe blocks.
+Relative to main at `f655184a` (F-1, F-2a-core and Wave 5), this change adds
+zero unsafe blocks.
 Linux runtime, KVM, delegated cgroup2 and Sentinel paths are
 **unverified on real hardware**.
