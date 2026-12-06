@@ -1,3 +1,4 @@
+import ast
 import contextlib
 import io
 import stat
@@ -58,6 +59,21 @@ def make_tree(directory):
     source.write_bytes(INDIRECT_SOURCE)
     (root / "apt-mirrors.txt").write_bytes(MIRRORS)
     return root, source
+
+
+def emitted_refusal_reasons():
+    source = Path(mirror.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    return {
+        node.args[0].value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "Refusal"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    }
 
 
 class UbuntuMirrorTests(unittest.TestCase):
@@ -204,6 +220,53 @@ class UbuntuMirrorTests(unittest.TestCase):
             self.assertIsInstance(caught.exception.__cause__, OSError)
             self.assertEqual(source.read_bytes(), INDIRECT_SOURCE)
             self.assertEqual((root / "apt-mirrors.txt").read_bytes(), MIRRORS)
+            self.assertFalse(any(root.rglob(".arxcovo-mirror-*")))
+
+    def test_stage_creation_error_is_distinct_and_preserves_targets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, source = make_tree(directory)
+            listing = root / "apt-mirrors.txt"
+            with patch.object(mirror.tempfile, "mkstemp", side_effect=OSError("private-stage-create")), \
+                 patch.object(mirror, "apply", side_effect=lambda: mirror._apply(
+                     root, fixture_reader, fixture_directory)), \
+                 patch.object(mirror.sys, "argv", ["ubuntu_mirror.py"]), \
+                 contextlib.redirect_stdout(io.StringIO()) as out, \
+                 contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(mirror.main(), 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(err.getvalue(),
+                             "ubuntu-mirror-refused reason=publish.stage_create detail=OSError\n")
+            self.assertEqual(source.read_bytes(), INDIRECT_SOURCE)
+            self.assertEqual(listing.read_bytes(), MIRRORS)
+            self.assertFalse(any(root.rglob(".arxcovo-mirror-*")))
+
+    def test_stage_write_error_reports_cause_and_cleans_its_stage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, source = make_tree(directory)
+            listing = root / "apt-mirrors.txt"
+            created_stages = []
+            real_mkstemp = mirror.tempfile.mkstemp
+
+            def record_stage(*args, **kwargs):
+                descriptor, name = real_mkstemp(*args, **kwargs)
+                created_stages.append(Path(name))
+                return descriptor, name
+
+            with patch.object(mirror.tempfile, "mkstemp", side_effect=record_stage), \
+                 patch.object(mirror.os, "fsync", side_effect=OSError("private-stage-write")), \
+                 patch.object(mirror, "apply", side_effect=lambda: mirror._apply(
+                     root, fixture_reader, fixture_directory)), \
+                 patch.object(mirror.sys, "argv", ["ubuntu_mirror.py"]), \
+                 contextlib.redirect_stdout(io.StringIO()) as out, \
+                 contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(mirror.main(), 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(err.getvalue(),
+                             "ubuntu-mirror-refused reason=publish.stage_write detail=OSError\n")
+            self.assertEqual(len(created_stages), 1)
+            self.assertFalse(created_stages[0].exists())
+            self.assertEqual(source.read_bytes(), INDIRECT_SOURCE)
+            self.assertEqual(listing.read_bytes(), MIRRORS)
             self.assertFalse(any(root.rglob(".arxcovo-mirror-*")))
 
     def test_parent_guards_file_count_and_empty_plan_refuse_before_writes(self):
@@ -411,6 +474,66 @@ class UbuntuMirrorTests(unittest.TestCase):
             with self.subTest(reason=expected), self.assertRaises(mirror.Refusal) as caught:
                 action()
             self.assertEqual(caught.exception.reason, expected)
+
+    def test_every_emitted_reason_survives_the_cli_formatter(self):
+        reasons = emitted_refusal_reasons() | {"filesystem.io_error", "invalid_input"}
+        self.assertIn("source.deb822_mixed_or_duplicate_uri", reasons)
+        self.assertIn("trust.foreign_deb822_keyring", reasons)
+        self.assertIn("input.invalid_utf8", reasons)
+        self.assertIn("mirror_list.invalid_utf8", reasons)
+        for reason in sorted(reasons):
+            with self.subTest(reason=reason), \
+                 patch.object(mirror.sys, "argv", ["ubuntu_mirror.py"]), \
+                 patch.object(mirror, "apply", side_effect=mirror.Refusal(reason)), \
+                 contextlib.redirect_stdout(io.StringIO()) as out, \
+                 contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(mirror.main(), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(
+                    err.getvalue(),
+                    f"ubuntu-mirror-refused reason={reason} detail=Refusal\n")
+
+    def test_deb822_and_utf8_parser_reasons_reach_cli_unchanged(self):
+        direct_uri = "http://archive.ubuntu.com/ubuntu"
+        cases = (
+            ("source.deb822_mixed_or_duplicate_uri",
+             lambda: mirror.rewrite_sources(
+                 "Types: deb\nURIs: " + direct_uri + " https://foreign.invalid/repo\n"
+                 "Suites: resolute\nComponents: main\n")),
+            ("source.deb822_malformed_field",
+             lambda: mirror.rewrite_sources(
+                 "Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n"
+                 "Components: main\nnot a field\n")),
+            ("source.deb822_required_field_missing",
+             lambda: mirror.rewrite_sources(
+                 "Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n")),
+            ("trust.foreign_deb822_keyring",
+             lambda: mirror.rewrite_sources(
+                 "Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n"
+                 "Components: main\nSigned-By: /private-keyring\n")),
+            ("trust.insecure_deb822_option",
+             lambda: mirror.rewrite_sources(
+                 "Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n"
+                 "Components: main\nTrusted: yes\n")),
+            ("trust.deb822_valid_until_disabled",
+             lambda: mirror.rewrite_sources(
+                 "Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n"
+                 "Components: main\nCheck-Valid-Until: no\n")),
+            ("input.invalid_utf8", lambda: mirror.rewrite(b"\xff", ".sources")),
+            ("mirror_list.invalid_utf8",
+             lambda: mirror._rewrite_mirror_list_counted(b"\xff")),
+        )
+        for reason, parser_action in cases:
+            with self.subTest(reason=reason), \
+                 patch.object(mirror.sys, "argv", ["ubuntu_mirror.py"]), \
+                 patch.object(mirror, "apply", side_effect=parser_action), \
+                 contextlib.redirect_stdout(io.StringIO()) as out, \
+                 contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(mirror.main(), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(
+                    err.getvalue(),
+                    f"ubuntu-mirror-refused reason={reason} detail=Refusal\n")
 
 
     def counted(self, data):

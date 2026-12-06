@@ -121,8 +121,8 @@ Success prints exactly `ubuntu-mirror-updated:N` and `ubuntu-mirror-omitted:M`
 (on separate lines), where M is 0–15 and direct mode reports 0. Refusal prints
 `ubuntu-mirror-refused` followed by a fixed `reason` and bounded `detail` token;
 invalid arguments print only `ubuntu-mirror-arguments`. The detail is an
-exception class name, never the exception message. No host, source bytes, index
-or raw error is printed.
+accepted exception class name, or `Error` for an unaccepted name, never the
+exception message. No host, source bytes, index or raw error is printed.
 
 This is the approved ADR 0021 availability tradeoff: removed hosts are never
 contacted or trusted. If only an omitted host was reachable, installation can

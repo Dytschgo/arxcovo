@@ -300,7 +300,7 @@ def main():
         reason = error.reason if isinstance(error, Refusal) else "filesystem.io_error"
         detail = (type(error.__cause__).__name__
                   if isinstance(error, Refusal) and error.__cause__ else type(error).__name__)
-        if len(reason) > 64 or not re.fullmatch(r"[a-z_]+(?:\.[a-z_]+)*", reason):
+        if len(reason) > 64 or not re.fullmatch(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*", reason):
             reason = "invalid_input"
         if len(detail) > 40 or not re.fullmatch(r"(?:Refusal|[A-Za-z]+Error)", detail):
             detail = "Error"
