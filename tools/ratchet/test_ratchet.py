@@ -1226,8 +1226,8 @@ class MutationTests(unittest.TestCase):
                      f"{path}:14:24: replace & with | in private_metadata"):
             with self.subTest(excluded=name):
                 self.assertTrue(pattern.search(name))
-        for name in (f"{path}:114:5: replace private -> Result<()> with Ok(())",
-                     f"{path}:164:35: replace == with != in private",
+        for name in (f"{path}:118:5: replace private -> Result<()> with Ok(())",
+                     f"{path}:178:35: replace == with != in private",
                      f"{path}:61:1: replace a with b",
                      "crates/arxd/src/security/tests.rs:6:5: replace a with b"):
             with self.subTest(kept=name):
@@ -1235,6 +1235,8 @@ class MutationTests(unittest.TestCase):
         reviewed = (ROOT / path).read_bytes()
         rows = reviewed.split(b"\n")
         self.assertTrue(rows[11].strip().startswith(b"// SAFETY:"))
+        active_windows_check = b"if EqualSid(sid, user) == 0"
+        self.assertEqual(reviewed.count(active_windows_check), 1)
 
         def edited(line, old, new):
             changed = list(rows)
@@ -1251,7 +1253,7 @@ class MutationTests(unittest.TestCase):
                 "gate": edited(9, b"cfg(unix)", b"cfg(windows)"),
                 "safety comment": edited(12, b"SAFETY:", b"SAFETY: }"),
                 "excluded line": edited(14, b"0o077", b"0o070"),
-                "active Windows code": edited(172, b"EqualSid", b"EqualSid "),
+                "active Windows code": reviewed.replace(active_windows_check, active_windows_check + b" ", 1),
                 "line inserted above": b"\n".join([b"", *rows]),
             }.items():
                 target.write_bytes(source)
