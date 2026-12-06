@@ -330,6 +330,13 @@ red time.
   exercise request and reply encoding, decoding, framing, and bounds with
   in-memory fixtures.
 
+  `cluster-peer-rpc-framing` measures `Kind::limit`, `Kind::reply`,
+  `inspect_header`, `frame`, and `body` in
+  `crates/arxd/src/cluster/consensus/peer_rpc_wire.rs` across four Windows
+  shards. Its library judge is `cluster::consensus::peer_rpc_wire::tests::`.
+  The scope covers ARXP/v2 version and kind checks, nonzero route IDs,
+  per-kind payload caps, exact frame length, and request-to-reply mapping.
+
   The `compose-base64-encoder` scope measures standard padded Base64 output
   from the `encode_base64` function in `crates/arx-guest/src/compose/codec.rs`
   across two Linux shards. Its judge is `cargo test -p arx-guest --lib
