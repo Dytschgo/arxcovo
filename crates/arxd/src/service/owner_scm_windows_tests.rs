@@ -140,7 +140,7 @@ fn constant_mirrors() {
 
 #[test]
 fn synthetic_status_process_and_empty_buffers() {
-    let mut s: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+    let mut s = SERVICE_STATUS_PROCESS::default();
     assert!(snapshot(&s).is_err());
     s.dwServiceType = TYPE;
     s.dwCurrentState = STOPPED;
