@@ -292,8 +292,11 @@ on real hardware**. Linux/macOS Rust type checks are distinct from native C buil
 normal cross-checks stop at unavailable SQLite C toolchains; a linked-SQLite
 build-script override permits Rust-only checking without claiming a native link.
 
-Still missing for M2 acceptance: independent review and hosted native checks,
-services and account isolation, authenticated owner-executor implementation and rights evidence (ADR 0094; the Linux owner profile currently reports `owner_session_absent`),
-account-scoped tool discovery, and real Claude Code list-host plus cargo --version
-acceptance with persisted execution identity/outcome. No account, service,
-elevation or old Lab Manager operation was performed for this slice.
+M2 acceptance remains: Claude Code lists the host over MCP, runs
+`cargo --version` as the selected eligible owner identity, and produces the
+activity-feed entry with truthful identity and cleanup evidence. No separate
+build account is required (ADR 0094). Windows owner-worker dispatch still needs
+the G2 owner-present proof. The configurable Linux owner profile reports
+`owner_session_absent` until its backend is wired and reviewed; that work must
+prove effective child `NoNewPrivileges` and refusal of workload-side `sudo` and
+set-ID elevation. Native Linux execution remains **unverified on real hardware**.

@@ -4,11 +4,12 @@ baseline below. **Current owner-account policy (2026-12-06):** setup and
 installation use the eligible installing owner's own OS account. Do not create,
 require or pin a separate build account for supported owner profiles. Privileged
 maintenance follows existing owner procedures under that same login; elevated
-and root workload refusals remain in force. Windows retains its verified owner
-worker contract under ADR 0086. Linux's configurable owner profile currently
+and root workload refusals remain in force. Windows supports the ADR 0086
+owner profile; production dispatch and G2 acceptance remain gated and
+**unverified on real hardware**. Linux's configurable owner profile currently
 refuses execution with `owner_session_absent` until the authenticated backend is
-wired and reviewed. macOS has no reviewed owner executor. This policy does not
-wire any backend. Preserve explicit
+wired and reviewed. macOS does not support the owner profile in this release.
+This policy does not wire any backend. Preserve explicit
 legacy configuration compatibility without automatic conversion or fallback. See
 [ADR 0094](adr/0094-installing-owner-execution-accounts.md). For the Windows per-user foreground backend preview, use
 [Windows execution accounts](windows-execution-accounts.md). That route defaults
@@ -25,8 +26,11 @@ acceptance preparation, **not an acceptance pass**. M2 is incomplete;
 real-Runner PA6 is OPEN. Installed and dedicated paths remain **unverified on
 real hardware**.
 
-**Stop before installation or acceptance at this baseline on every OS.**
-`Execution::configured` selects the inert `Native` executor: successful config
+**Historical baseline only.** This 2026-11-14 source snapshot predates the
+Windows owner-session profile below; its dedicated S4U and mechanism findings
+do not govern that supported profile. Do not apply this historical stop to the
+Windows `--owner-sid` route. The recorded baseline states that
+`Execution::configured` selected the inert `Native` executor: successful config
 preflight still returns `MechanismUnavailable`, `run` never launches, and
 `capability` always reports `available: false` with null hardening. Linux's
 standard bridge is test-constructible only. Windows S4U/shim/Job and macOS
@@ -55,16 +59,19 @@ Git objects at the pin, not candidate worktree source):
   [0019](adr/0019-unix-native-execution-bridge.md) and
   [0020](adr/0020-linux-execution-hierarchy-and-janitor.md).
 
-The recipes below describe future owner operations after implementation is ready.
-They do not authorize agents to perform owner steps or change existing authority.
+Historical recipes below retain the legacy dedicated-account contract. Current
+Windows owner-profile steps are in [Windows](#windows). Linux owner-profile
+configuration is described in [host onboarding](host-onboarding.md); execution
+remains unavailable until its authenticated backend is wired and reviewed.
+macOS does not support the owner profile in this release.
 
 Configure fully revalidates the existing config before replacement. A missing
 old workspace refuses with `service-workspace` (exit 3), even if the new
 workspace is valid. Restore the old workspace, or uninstall, delete the config
-by hand, install and configure. Changing a historical pinned build-account field required uninstall, manual
-config deletion, install and configure (ADRs 0009/0018). Existing configurations
-remain compatible; do not migrate them automatically. For a deliberate profile
-change, follow the applicable current reconfiguration procedure in ADR 0094.
+by hand, install and configure. A profile or identity change requires uninstalling the service, removing only
+the retained service config, and installing and configuring the new profile. Use
+[Profile and identity changes](#profile-and-identity-changes). Existing configs
+remain compatible; do not migrate them automatically (ADR 0094).
 
 A missing account in the existing config refuses with `service-identity`
 (exit 3), before checking its old workspace. Restore the old account facts,
@@ -110,98 +117,30 @@ are historical and superseded by ADR 0094. Do not execute their separate-account
 creation, pinning or migration instructions. They do not establish current
 installed executor availability.
 
-## Historical dedicated-account recipes (superseded; do not execute)
+## Windows
 
-### Windows (historical)
+The supported Windows service profile records the installing owner's SID and
+uses its verified, eligible interactive token for the owner worker. Do not create
+a separate build account. The service supervisor remains LocalSystem; workload
+execution must use the owner's live, non-elevated Medium token. The production
+MCP dispatch and G2 owner-present acceptance are still gated and **unverified
+on real hardware** at this pin.
 
-1. **(admin)** Create the build account as a standard user, and type the
-   password at the hidden prompt: `net user Arxcovo * /add`. Leave it out of
-   Administrators. The intended design does not need this password: it uses
-   S4U, a logon that needs no password (not yet established; see Current
-   status). Keep the password for your own records or disable
-   interactive use if you like. Optional hardening: in `secpol.msc`, add the
-   account to "Deny log on locally" and "Deny log on through Remote Desktop
-   Services". Do not add it to "Deny log on as a batch job".
-2. **(admin)** Create a workspace the account can modify, outside your profile
-   and outside `C:\ProgramData\Arxcovo`, for example `D:\ArxcovoData\work`. Do
-   not use a junction or symlink. Grant `Arxcovo` modify rights on that folder
-   only.
-3. **(admin)** Provide tools for the account. Suggested Rust recipe
-   (**unverified**):
-   - Install rustup with `RUSTUP_HOME=C:\ArxcovoTools\rustup` and
-     `CARGO_HOME=C:\ArxcovoTools\cargo` and `--no-modify-path`, so that only
-     administrators can write the toolchain.
-   - Give `Arxcovo` read and execute access on `C:\ArxcovoTools`.
-   - Builds that link need the MSVC build tools, which `cargo --version` does
-     not.
-4. **(owner only, admin; DOCUMENT ONLY, unverified on real hardware)** Create
-   `C:\Program Files\Arxcovo` and replace its inherited directory ACL before
-   copying the binary. The required protected ACL grants inheritable full
-   control to SYSTEM and Administrators, and read/execute to Users. Use fixed
-   SIDs so the recipe does not depend on localized group names:
+Before configuring, install the exact reviewed release at the fixed Program
+Files path using the owner's eligible account. The service registration and
+configuration commands require that same owner's elevated maintenance shell;
+`service configure` must observe the matching owner SID. The workload token is
+never elevated. Keep the reviewed binary and optional dashboard package pins
+with the G2 evidence. Require an active logged-in owner session, loaded profile,
+Medium integrity, no enabled Administrators group, and a non-elevated,
+non-restricted, non-AppContainer token. If any condition is absent, execution
+remains unavailable. Follow [G2 acceptance](g2-acceptance.md) for the owner-present
+proof; do not infer dispatch readiness from install or status alone.
 
-   ```powershell
-   New-Item -ItemType Directory -Path 'C:\Program Files\Arxcovo'
-   icacls 'C:\Program Files\Arxcovo' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
-   ```
-
-   This recipe assumes a new directory; `/grant:r` does not remove unrelated
-   explicit ACEs on an existing directory. The final directory policy must
-   reject those grants, including inherit-only CREATOR OWNER full control.
-   The owner must inspect any existing directory rather than treating this as
-   an ACL repair command. Agents must not execute these commands.
-   **Copy, do not move**, the release binary to exactly
-   `C:\Program Files\Arxcovo\arxd.exe` so it inherits the destination ACL;
-   moving can retain the source descriptor. The install library checks the
-   pinned binary directory before restore or creation and refuses unsafe ACLs.
-   Owner CLI wiring is present in source, unverified on real hardware. The owner invocation is:
-
-   ```powershell
-   & "C:\Program Files\Arxcovo\arxd.exe" service install
-   ```
-
-   Install refuses if `C:\ProgramData\Arxcovo` already exists with an unexpected
-   owner or permissions. In that case, inspect that folder and remove it
-   yourself. Install never takes it over.
-5. As yourself, **unelevated**, create the client file:
-
-   ```powershell
-   & "C:\Program Files\Arxcovo\arxd.exe" client-config new --principal claude-code --out "$env:USERPROFILE\.arxcovo\client.json"
-   ```
-
-   It prints the principal and a SHA-256 hash. The hash is not secret, but the
-   file is. Do not run this or Claude Code from an elevated terminal. Elevated
-   processes create files owned by Administrators, and the strict ownership
-   check refuses them.
-6. **(admin)** Configure and start the service:
-
-   ```powershell
-   & "C:\Program Files\Arxcovo\arxd.exe" service configure --build-account Arxcovo --client-account <your-login> --rights standard --workspace D:\ArxcovoData\work --env "PATH=C:\ArxcovoTools\cargo\bin;C:\Windows\System32;C:\Windows" --env RUSTUP_HOME=C:\ArxcovoTools\rustup --env CARGO_HOME=D:\ArxcovoData\work\.cargo --env SystemRoot=C:\Windows --agent claude-code=<hash>
-   & "C:\Program Files\Arxcovo\arxd.exe" service start
-   ```
-
-   If the `Arxcovo` account does not already have **Log on as a batch job**,
-   `configure` grants it to that account only, because S4U needs that right.
-   It records the grant in a private file, `owner-record.json`, next to the
-   config (ADR 0012). It never takes ownership of a right that was already
-   there. To change any setting later, rerun `configure`. If a configure was
-   interrupted, the next `configure` or `uninstall` resolves it automatically
-   and does not remove a right whose origin it cannot prove. The one exception
-   follows a power failure or a Windows crash, and it is described under
-   Uninstall. Do not edit
-   `arxd.json` or `owner-record.json` by hand. Startup checks the config's
-   owner and refuses unsafe config protection (exit code 4). The owner record
-   is checked by owner operations; service startup does not read that record.
-
-### Windows service dashboard and owner-session profile (ADR 0086)
-
-These steps prepare the authorized PR 7 test installation. They are
-**unverified on real hardware**. Use the reviewed executable at the fixed
-Program Files path and complete the Windows binary placement above.
-
-1. As administrator, stage the reviewed dashboard distribution beside
-   arxd.exe. Use a fresh dashboard.staging directory and a reviewed local
-   package containing only ordinary files and directories.
+1. **(admin, same installing owner)** Stage the reviewed dashboard distribution beside
+   arxd.exe when the dashboard is part of the reviewed installation. Use a fresh
+   dashboard.staging directory and a reviewed local package containing only
+   ordinary files and directories.
 
    ```powershell
    $install = 'C:\Program Files\Arxcovo'
@@ -230,27 +169,35 @@ Program Files path and complete the Windows binary placement above.
    update, stop the service and move the old tree out of the installation
    directory before staging the replacement.
 
-2. In the owner's normal session, create the private client config as
-   described above. Get the owner's SID locally with whoami.exe /user.
-   Open the elevated shell as the same user. For the owner as MCP client,
-   supply that SID to both flags. A different MCP client must still be a
-   local SAM user. Run both commands with the fixed absolute arxd.exe path.
+2. In the owner's normal, non-elevated session, create the private client
+   config. Get the SID from the current token locally. Open an elevated
+   maintenance shell as the same user. Set `$agentHash` to the 64-character SHA-256 hash printed by client-config,
+   without the `claude-code=` prefix. For the owner as MCP
+   client, pass that SID to both identity flags. Use the fixed absolute binary.
 
-   ```text
-   arxd service configure --owner-sid OWNER_SID --client-account OWNER_SID --rights standard --workspace WORKSPACE --env PATH=TOOL_PATH --agent PRINCIPAL=HASH --dashboard-listen 127.0.0.1:47613 --owner-vm-config OWNER_VM_CONFIG
-   arxd service dashboard-password
+   ```powershell
+   # Run client-config in the owner's normal session.
+   $install = 'C:\Program Files\Arxcovo'
+   & "$install\arxd.exe" client-config new --principal claude-code --out "$env:USERPROFILE\.arxcovo\client.json"
+   # In an elevated maintenance shell for the same owner, use the printed hash.
+   $ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+   $agentHash = '<64-character-hex-sha256>'
+   & "$install\arxd.exe" service configure --owner-sid $ownerSid --client-account $ownerSid --rights standard --workspace 'D:\ArxcovoData\work' --env 'PATH=C:\ArxcovoTools\cargo\bin;C:\Windows\System32;C:\Windows' --agent "claude-code=$agentHash" --dashboard-listen 127.0.0.1:47613
+   & "$install\arxd.exe" service dashboard-password
    ```
 
-   The dashboard and VM flags are optional. --dashboard-listen takes a
-   literal loopback address and nonzero port. It also works with
-   --build-account on Windows. --owner-vm-config takes the absolute drive
-   path of the owner's foreground VM config. The service checks its form.
-   Only the worker opens it. Changing an existing owner or switching
-   profiles requires an owner migration of the retained config after
-   uninstall and resolution of any batch-right provenance.
+   The dashboard and VM flags are optional. `--dashboard-listen` takes a
+   literal loopback address and nonzero port. This owner profile uses exactly
+   `--owner-sid`; do not combine it with `--build-account`. `--owner-vm-config`
+   takes the absolute drive path of the owner's foreground VM config. The
+   service checks its form; only the worker opens it. See [Profile and identity
+   changes](#profile-and-identity-changes) before changing an existing SID or
+   switching a retained configuration.
 
-   Enter the password at the hidden prompt. The runtime holds the credential
-   lock while serving, so stop it before rotation. Restart clears sessions.
+   Enter the password at the hidden prompt. Follow the owner-present start and
+   acceptance sequence in [G2](g2-acceptance.md); install, configure, or status
+   alone does not establish execution. The runtime holds the credential lock
+   while serving, so stop it before rotation. Restart clears sessions.
    Sign-in attempts share one throttle. Another local user can temporarily
    consume the sign-in budget.
 
@@ -359,6 +306,135 @@ private identity, configuration and credential data local.
    unverified. Under ADR 0086 option A, static VMs are session-bound and
    end at owner logoff.
 
+
+
+## Profile and identity changes
+
+A configured owner SID (Windows) or owner UID (Linux) is immutable for that
+installation. To deliberately change the owner identity or switch between an
+owner profile and a legacy dedicated profile:
+
+1. From the same installing-owner login, run `service stop` and verify the
+   service is stopped. Then run `service uninstall` using the platform's
+   elevated/root maintenance procedure. Uninstall disables boot start and
+   removes the service registration; it deliberately retains the config,
+   activity state, workspace, client credentials, deployment-specific
+   principals, and Windows `owner-record.json`.
+2. After uninstall completes, remove only the retained service config so the
+   next `configure` starts a new profile. The current config paths are
+   `C:\ProgramData\Arxcovo\config\arxd.json` on Windows,
+   `/etc/arxcovo/arxd.json` on Linux, and
+   `/Library/Application Support/Arxcovo/config/arxd.json` on macOS. Keep the
+   Windows owner record until uninstall has resolved any batch-logon-right
+   provenance. Preserve activity/state data, workspaces, client files and
+   credentials. Do not edit or migrate the old config into a new profile.
+3. Run `service install`, then configure exactly one profile under the same
+   installing-owner login. Windows owner setup uses the `--owner-sid` example
+   in [Windows](#windows). Linux standalone owner setup is standard-only:
+
+   ```sh
+   sudo /usr/local/libexec/arxcovo/arxd service configure \
+     --owner-account <owner-login> --client-account <owner-login> \
+     --rights standard --workspace <owner-workspace> \
+     --env PATH=/usr/local/bin:/usr/bin:/bin --agent claude-code=<hash>
+   ```
+
+   Linux owner accounts may belong to `wheel` or `sudo`. The installed child
+   must still have effective `NoNewPrivileges`; workload-side `sudo` and
+   set-ID programs must not elevate. `--rights admin` is not valid for the
+   Linux owner profile. The profile currently refuses execution with
+   `owner_session_absent`; configuration is not execution acceptance. For an
+   installed Linux cluster, use the separate cluster-private account and
+   configure command in [host onboarding](host-onboarding.md#linux-host-x86_64-systemd-254-or-newer),
+   without `--owner-account`.
+4. Re-run the relevant profile's acceptance. Windows owner dispatch remains
+   gated by the owner-present G2 proof. Linux owner execution remains
+   unavailable until its backend and the privilege/confinement proof pass.
+   No profile switch automatically converts an existing dedicated config or
+   falls back to another account.
+
+## Historical dedicated-account recipes (superseded; do not execute)
+
+### Windows (historical)
+
+1. **(admin)** Create the build account as a standard user, and type the
+   password at the hidden prompt: `net user Arxcovo * /add`. Leave it out of
+   Administrators. The intended design does not need this password: it uses
+   S4U, a logon that needs no password (not yet established; see Current
+   status). Keep the password for your own records or disable
+   interactive use if you like. Optional hardening: in `secpol.msc`, add the
+   account to "Deny log on locally" and "Deny log on through Remote Desktop
+   Services". Do not add it to "Deny log on as a batch job".
+2. **(admin)** Create a workspace the account can modify, outside your profile
+   and outside `C:\ProgramData\Arxcovo`, for example `D:\ArxcovoData\work`. Do
+   not use a junction or symlink. Grant `Arxcovo` modify rights on that folder
+   only.
+3. **(admin)** Provide tools for the account. Suggested Rust recipe
+   (**unverified**):
+   - Install rustup with `RUSTUP_HOME=C:\ArxcovoTools\rustup` and
+     `CARGO_HOME=C:\ArxcovoTools\cargo` and `--no-modify-path`, so that only
+     administrators can write the toolchain.
+   - Give `Arxcovo` read and execute access on `C:\ArxcovoTools`.
+   - Builds that link need the MSVC build tools, which `cargo --version` does
+     not.
+4. **(owner only, admin; DOCUMENT ONLY, unverified on real hardware)** Create
+   `C:\Program Files\Arxcovo` and replace its inherited directory ACL before
+   copying the binary. The required protected ACL grants inheritable full
+   control to SYSTEM and Administrators, and read/execute to Users. Use fixed
+   SIDs so the recipe does not depend on localized group names:
+
+   ```powershell
+   New-Item -ItemType Directory -Path 'C:\Program Files\Arxcovo'
+   icacls 'C:\Program Files\Arxcovo' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
+   ```
+
+   This recipe assumes a new directory; `/grant:r` does not remove unrelated
+   explicit ACEs on an existing directory. The final directory policy must
+   reject those grants, including inherit-only CREATOR OWNER full control.
+   The owner must inspect any existing directory rather than treating this as
+   an ACL repair command. Agents must not execute these commands.
+   **Copy, do not move**, the release binary to exactly
+   `C:\Program Files\Arxcovo\arxd.exe` so it inherits the destination ACL;
+   moving can retain the source descriptor. The install library checks the
+   pinned binary directory before restore or creation and refuses unsafe ACLs.
+   Owner CLI wiring is present in source, unverified on real hardware. The owner invocation is:
+
+   ```powershell
+   & "C:\Program Files\Arxcovo\arxd.exe" service install
+   ```
+
+   Install refuses if `C:\ProgramData\Arxcovo` already exists with an unexpected
+   owner or permissions. In that case, inspect that folder and remove it
+   yourself. Install never takes it over.
+5. As yourself, **unelevated**, create the client file:
+
+   ```powershell
+   & "C:\Program Files\Arxcovo\arxd.exe" client-config new --principal claude-code --out "$env:USERPROFILE\.arxcovo\client.json"
+   ```
+
+   It prints the principal and a SHA-256 hash. The hash is not secret, but the
+   file is. Do not run this or Claude Code from an elevated terminal. Elevated
+   processes create files owned by Administrators, and the strict ownership
+   check refuses them.
+6. **(admin)** Configure and start the service:
+
+   ```powershell
+   & "C:\Program Files\Arxcovo\arxd.exe" service configure --build-account Arxcovo --client-account <your-login> --rights standard --workspace D:\ArxcovoData\work --env "PATH=C:\ArxcovoTools\cargo\bin;C:\Windows\System32;C:\Windows" --env RUSTUP_HOME=C:\ArxcovoTools\rustup --env CARGO_HOME=D:\ArxcovoData\work\.cargo --env SystemRoot=C:\Windows --agent claude-code=<hash>
+   & "C:\Program Files\Arxcovo\arxd.exe" service start
+   ```
+
+   If the `Arxcovo` account does not already have **Log on as a batch job**,
+   `configure` grants it to that account only, because S4U needs that right.
+   It records the grant in a private file, `owner-record.json`, next to the
+   config (ADR 0012). It never takes ownership of a right that was already
+   there. To change any setting later, rerun `configure`. If a configure was
+   interrupted, the next `configure` or `uninstall` resolves it automatically
+   and does not remove a right whose origin it cannot prove. The one exception
+   follows a power failure or a Windows crash, and it is described under
+   Uninstall. Do not edit
+   `arxd.json` or `owner-record.json` by hand. Startup checks the config's
+   owner and refuses unsafe config protection (exit code 4). The owner record
+   is checked by owner operations; service startup does not read that record.
 
 ### Linux (historical dedicated-account recipe; superseded)
 

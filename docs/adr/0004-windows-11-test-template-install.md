@@ -1,6 +1,8 @@
 # 0004: Windows 11 unattended TEST templates
 
-Status: proposed from the early WHPX/install research. No install has run. **Unverified on real hardware.**
+> This early proposal is superseded for Windows TEST template recipe and lifecycle by [ADR 0055](0055-m4-offline-template-recipes.md). The separate host build-account requirement is superseded by [ADR 0094](0094-installing-owner-execution-accounts.md); use the eligible installing owner's own non-elevated account with the unchanged WHPX, custody, resource-cap and network gates.
+
+Status: historical proposal, superseded for the governing template recipe by ADR 0055. No install has run. **Unverified on real hardware.**
 
 ## Scope and supported facts
 
@@ -13,7 +15,7 @@ Sources: [Windows 11 requirements](https://learn.microsoft.com/en-us/windows/wha
 ## Proposed build contract
 
 - Identify a template by guest architecture, official ISO SHA-256, QEMU/firmware versions, driver bundle hashes, answer-file version and guest-agent version. Never substitute a different ISO silently after an install fails.
-- Start under the dedicated standard host account, within its data directory and enforced RAM/CPU/disk limits. The owner enables WHPX beforehand. Use no TCG fallback or host privilege escalation to make a probe pass.
+- Start under the eligible installing owner's own non-elevated account, within its data directory and enforced RAM/CPU/disk limits. Do not create a separate host build account. The owner enables WHPX beforehand. Use no TCG fallback or host privilege escalation to make a probe pass.
 - Generate the answer file with explicit TEST scope. Apply the necessary test-only setup bypass in windowsPE, then complete installation/OOBE and install the versioned arx-guest service. Treat offline local-account OOBE, unattended completion and reboot sequencing as unknown until exercised on the selected ISO.
 - Pin and verify the Windows virtio driver bundle required for the chosen disk/NIC/serial devices. Do not assume the official Windows ISO already contains virtio-serial drivers. Review the [virtio-win project](https://github.com/virtio-win/virtio-win-pkg-scripts) and the distribution's signatures/provenance before selecting a bundle.
 - Use the network fence in ADR 0003 and the serial guest channel for provisioning. Test-only bypass is not a reason to expose the home LAN, host management plane, QMP or host files. Required package delivery and permitted guest networking need explicit acceptance; an isolated boot alone does not prove them.
@@ -23,4 +25,4 @@ Sources: [Windows 11 requirements](https://learn.microsoft.com/en-us/windows/wha
 
 ## Required early probe
 
-After owner setup, install from the selected ISO without interactive input, observe guest-agent readiness, run a script, reboot and run it again. Prove the host account is standard and forbidden network paths fail. Build a linked clone, change a marker, take a stopped snapshot, break it, restore and cold-boot; verify the marker and untouched backing template. Exercise expiry and physical disk accounting separately. Record the actual ISO/build/driver versions and failures. None of these checks has passed yet.
+After owner setup, install from the selected ISO without interactive input, observe guest-agent readiness, run a script, reboot and run it again. Prove the workload token is eligible and non-elevated, and forbidden network paths fail. Build a linked clone, change a marker, take a stopped snapshot, break it, restore and cold-boot; verify the marker and untouched backing template. Exercise expiry and physical disk accounting separately. Record the actual ISO/build/driver versions and failures. None of these checks has passed yet.
