@@ -6,6 +6,8 @@ pub mod exec;
 pub mod http;
 pub mod local;
 mod mcp;
+#[cfg(any(test, target_os = "linux"))]
+mod owner_exec;
 mod security;
 pub mod service;
 pub mod store;

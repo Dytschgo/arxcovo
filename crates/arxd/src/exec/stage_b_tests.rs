@@ -827,6 +827,16 @@ fn e7_inactive_source_allowed(path: &str, source: &str) -> bool {
     let allowed = match path {
         "service/unix_bridge.rs" => E7_UNIX_BRIDGE_ALLOWANCES,
         "service/unix_bridge/readiness.rs" => &["use crate::exec::hierarchy::setup::SetupFailure;"],
+        "service/owner_linux.rs" => &[
+            "use crate::exec::hierarchy::parse::{Hardening, RightsFact, classify_rights, rights_line};",
+        ],
+        "service/owner_linux/backend.rs" => &[
+            "use crate::exec::hierarchy::{parse::{self, Entry, Hardening, Location}, setup::{self, CGROUP_MAGIC, CgroupFs, Clock, FsError, FsResult, PROC_MAGIC},};",
+        ],
+        "service/owner_linux/backend/native.rs" => &[
+            "use crate::exec::hierarchy::linux::{Dir, LinuxFs};",
+            "Runner::new(config).map_err(|_| PREFLIGHT)",
+        ],
         _ => &[],
     };
     for site in allowed {
@@ -894,6 +904,7 @@ fn assert_e7_reviewed_test_module_declarations(root: &std::path::Path) {
             "#[path = \"a4.rs\"] pub(crate) mod a4;",
         ),
         ("service/unix_bridge.rs", "#[cfg(test)] mod tests;"),
+        ("service/owner_linux/backend.rs", "#[cfg(test)] mod tests;"),
         ("service/unix_bridge/tests.rs", "mod a6;"),
         ("service/unix_bridge/tests.rs", "mod e6;"),
         ("service/unix_bridge/tests.rs", "mod e7;"),
@@ -926,6 +937,7 @@ fn w8_e7_crate_wide_inactive_source_inventory() {
         "exec/disposable/a12.rs",
         "exec/disposable/sudo_nnp.rs",
         "exec/hierarchy/fake.rs",
+        "service/owner_linux/backend/tests.rs",
         "service/unix_bridge/tests.rs",
         "service/unix_bridge/tests/a6.rs",
         "service/unix_bridge/tests/e6.rs",

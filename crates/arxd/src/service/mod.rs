@@ -272,6 +272,8 @@ pub(crate) mod owner_worker;
 #[cfg(windows)]
 pub mod owner_install_windows;
 
+#[cfg(any(test, target_os = "linux"))]
+mod owner_linux;
 mod unix_bridge;
 
 #[cfg(target_os = "linux")]
