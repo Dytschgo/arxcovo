@@ -797,7 +797,8 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
 
     /// Commit or confirm any staged transition. Returns `Ok(true)` when this
     /// tick should stop before advancing phases (non-terminal commit or a
-    /// known-uncommitted charge-clearing write held on unknown attestation).
+    /// known-uncommitted charge-clearing write held on unknown attestation or
+    /// leaf state).
     fn flush_pending(&mut self, live: &mut Live<H>, cutoff: Option<Cause>) -> Result<bool, Error> {
         let Some(pending) = live.pending.as_ref() else {
             return Ok(false);
@@ -811,16 +812,35 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
                 .as_ref()
                 == Some(&live.record);
         if uncommitted_release {
-            let scope_state = if live
+            let state = if live
                 .leaf
                 .as_ref()
                 .is_some_and(|leaf| self.host.foreign_membership(leaf))
             {
                 ScopeState::Retired
             } else {
-                self.check_scope(&live.record.scope)
+                match self.check_scope(&live.record.scope) {
+                    ScopeState::SameScope => {
+                        if let Some(leaf) = live.leaf.as_ref() {
+                            let populated =
+                                self.host.populated(leaf, LeafOccupancy::NoAuthorizedMember);
+                            if self.host.foreign_membership(leaf) || populated == Some(true) {
+                                ScopeState::Retired
+                            } else if populated == Some(false) {
+                                ScopeState::SameScope
+                            } else {
+                                ScopeState::Unknown
+                            }
+                        } else if live.record.leaf.is_some() {
+                            return Err(Error::Stale);
+                        } else {
+                            ScopeState::SameScope
+                        }
+                    }
+                    other => other,
+                }
             };
-            match scope_state {
+            match state {
                 ScopeState::SameScope => {
                     if let Some(cause) = cutoff
                         && let Some(next) = &mut live.pending

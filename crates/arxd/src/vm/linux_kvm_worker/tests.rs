@@ -910,6 +910,7 @@ async fn qualification_orders_kernel_evidence_and_durable_release() {
             (Kill, Phase::Stopping as i64),
             (Wait, Phase::Stopping as i64),
             (Empty, Phase::Reaped as i64),
+            (Empty, Phase::Empty as i64),
             (Release, Phase::Terminal as i64),
             (Remove, Phase::Terminal as i64),
         ]

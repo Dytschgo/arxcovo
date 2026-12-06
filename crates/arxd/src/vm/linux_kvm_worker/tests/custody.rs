@@ -341,8 +341,9 @@ fn scope_loss_while_empty_terminal_write_is_pending_keeps_charge_until_attestati
     assert!(fx.kernel.borrow().leaf.is_some());
 
     // Case 3: confirming an already-committed receipt (AfterUnreadable) under
-    // unavailable attestation accepts the durable receipt while still refusing
-    // anchor release until attestation returns.
+    // unavailable attestation and leaf-occupancy faults consumes live.pending
+    // and installs the durable receipt immediately, while still refusing anchor
+    // release until attestation returns.
     let mut fx = Fixture::new();
     fx.start();
     fx.fault(Fault::CloneNeverCreated);
@@ -355,16 +356,296 @@ fn scope_loss_while_empty_terminal_write_is_pending_keeps_charge_until_attestati
     fx.assert_count(Effect::Release, 0);
     fx.assert_count(Effect::Remove, 0);
 
+    let durable_text: String =
+        Connection::open_with_flags(&fx.host().db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row(
+                "SELECT evidence FROM attempt WHERE id = ?1",
+                [ID.0],
+                |row| row.get(0),
+            )
+            .unwrap();
+    let durable: Record = serde_json::from_str(&durable_text).unwrap();
+    let durable_receipt = durable.receipt().unwrap();
+    assert_eq!(durable.phase, Phase::Terminal);
+    assert_eq!(durable_receipt.disposition(), Disposition::Undispatched);
+    {
+        let live = fx.actor().live.as_ref().unwrap();
+        assert!(live.pending.is_some());
+        assert_eq!(live.record.phase, Phase::Empty);
+        assert_eq!(live.record.receipt(), None);
+    }
+
+    let empty_before = fx.kernel.borrow().effected(Effect::Empty);
     fx.fault(Fault::AttestUnavailable);
+    fx.fault(Fault::PopulatedOnly);
     assert_eq!(fx.actor().step().unwrap(), None);
-    assert_eq!(fx.record().phase, Phase::Terminal);
+    {
+        let live = fx.actor().live.as_ref().unwrap();
+        assert!(live.pending.is_none());
+        assert!(live.record == durable);
+        assert_eq!(live.record.receipt(), Some(durable_receipt));
+    }
+    assert!(fx.record() == durable);
     assert!(!fx.charged());
+    fx.assert_count(Effect::Empty, empty_before);
     fx.assert_count(Effect::Release, 0);
     fx.assert_count(Effect::Remove, 0);
 
+    fx.clear(Fault::PopulatedOnly);
     fx.clear(Fault::AttestUnavailable);
     let receipt = fx.finish();
+    assert_eq!(receipt, durable_receipt);
     assert_eq!(receipt.disposition(), Disposition::Undispatched);
     fx.assert_count(Effect::Release, 1);
     fx.assert_count(Effect::Remove, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_leaf_occupancy_and_unknown_leaf_at_pending_terminal_boundary_hold_charge() {
+    // Case 1: clean no-clone attempt reaches Empty, first terminal write rolls
+    // back (CommitFault::Before), then a foreign task occupies the held leaf
+    // while the sticky host flag is still clear. Retry must observe live leaf
+    // occupancy and quarantine rather than clearing the charge.
+    for foreign_fault in [Fault::PopulatedOnly, Fault::PopulatedForeign] {
+        let mut fx = Fixture::new();
+        fx.start();
+        fx.fault(Fault::CloneNeverCreated);
+        fx.to(Phase::Empty);
+        fx.step(); // Stage Terminal(Undispatched) in live.pending.
+        fx.actor()
+            .journal
+            .fault(Phase::Terminal, CommitFault::Before);
+        assert_eq!(fx.actor().step(), Err(Error::Storage));
+        assert_eq!(fx.record().phase, Phase::Empty);
+        assert_eq!(fx.record().receipt(), None);
+        assert!(!fx.actor().host.leaf_foreign.get());
+        fx.assert_no_release();
+
+        fx.fault(foreign_fault);
+        let receipt = fx.finish();
+        assert_eq!(receipt.disposition(), Disposition::Quarantined);
+        assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+        assert!(fx.charged());
+        assert_eq!(fx.actor().host.retired, [ID]);
+        fx.assert_no_release();
+        assert!(fx.kernel.borrow().leaf.is_some());
+
+        fx.clear(foreign_fault);
+        assert_eq!(fx.actor().replay(ID).unwrap(), Some(receipt));
+        fx.assert_no_release();
+        assert!(fx.kernel.borrow().leaf.is_some());
+    }
+
+    // Case 2: unknown/unreadable leaf evidence on retry of a known-uncommitted
+    // charge-clearing write leaves the durable row uncommitted and charged
+    // until leaf emptiness is re-confirmed.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.fault(Fault::CloneNeverCreated);
+    fx.to(Phase::Empty);
+    fx.step();
+    fx.actor()
+        .journal
+        .fault(Phase::Terminal, CommitFault::Before);
+    assert_eq!(fx.actor().step(), Err(Error::Storage));
+    assert_eq!(fx.record().phase, Phase::Empty);
+    fx.assert_no_release();
+
+    fx.fault(Fault::EventsMalformed);
+    for _ in 0..3 {
+        assert_eq!(fx.actor().step().unwrap(), None);
+        assert_eq!(fx.record().phase, Phase::Empty);
+        assert_eq!(fx.record().receipt(), None);
+        assert!(fx.actor().live.as_ref().unwrap().pending.is_some());
+        assert!(fx.charged());
+        fx.assert_no_release();
+    }
+
+    fx.clear(Fault::EventsMalformed);
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Undispatched);
+    assert!(!fx.charged());
+    fx.assert_count(Effect::Release, 1);
+    fx.assert_count(Effect::Remove, 1);
+
+    // Case 3: late leaf occupancy after a reaped child reaches Empty and its
+    // first terminal write rolls back also quarantines rather than qualifying.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.report(Peer::Valid).await;
+    fx.to(Phase::Empty);
+    fx.step();
+    fx.actor()
+        .journal
+        .fault(Phase::Terminal, CommitFault::Before);
+    assert_eq!(fx.actor().step(), Err(Error::Storage));
+    assert_eq!(fx.record().phase, Phase::Empty);
+    assert!(!fx.actor().host.leaf_foreign.get());
+    fx.assert_no_release();
+
+    fx.fault(Fault::PopulatedOnly);
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+    assert!(fx.charged());
+    fx.assert_no_release();
+    assert!(fx.kernel.borrow().leaf.is_some());
+}
+
+fn forged_new_boot_terminal(
+    base: &Record,
+    new_boot: Token,
+    issuer: i64,
+    intent: Option<Token>,
+    recovery_issuer: Option<i64>,
+) -> Record {
+    let mut value = serde_json::to_value(base).unwrap();
+    let revision = value["revision"].as_i64().unwrap() + 1;
+    value["issuer"] = serde_json::json!(issuer);
+    value["revision"] = serde_json::json!(revision);
+    value["phase"] = serde_json::json!(Phase::Terminal);
+    value["cleanup"] = serde_json::json!(false);
+    value["terminal"] = serde_json::json!({
+        "disposition": Disposition::RecoveredRelease,
+        "cause": Cause::Recovered,
+        "proof": Proof::NewBoot(new_boot),
+        "last_phase": base.phase,
+        "revision": revision,
+    });
+    match intent {
+        Some(boot) => value["boot_release_intent"] = serde_json::json!(boot),
+        None => {
+            value.as_object_mut().unwrap().remove("boot_release_intent");
+        }
+    }
+    match recovery_issuer {
+        Some(marker) => value["recovery_issuer"] = serde_json::json!(marker),
+        None => {
+            value.as_object_mut().unwrap().remove("recovery_issuer");
+        }
+    }
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn new_boot_record_validation_requires_matching_intent_for_marked_rows() {
+    let new_boot = [21u8; 16];
+    let wrong_boot = [22u8; 16];
+
+    // Record validation on read rejects marked NewBoot rows missing a matching
+    // boot_release_intent (both mismatched-issuer and same-issuer), while
+    // preserving legacy unmarked NewBoot receipts.
+    for (issuer, intent, recovery_issuer, expect_valid) in [
+        (2, None, Some(1), false),
+        (2, Some(wrong_boot), Some(1), false),
+        (2, None, Some(2), false),
+        (2, Some(new_boot), Some(1), true),
+        (2, None, None, true),
+    ] {
+        let mut fx = Fixture::new();
+        fx.start();
+        fx.fault(Fault::CloneNeverCreated);
+        fx.to(Phase::Reaped);
+        fx.restart(true);
+        let base = fx.record();
+        let forged = forged_new_boot_terminal(&base, new_boot, issuer, intent, recovery_issuer);
+        let evidence = serde_json::to_string(&forged).unwrap();
+        let revision = serde_json::to_value(&forged).unwrap()["revision"]
+            .as_i64()
+            .unwrap();
+        let db = Connection::open(fx.host().db).unwrap();
+        db.execute(
+            "UPDATE attempt SET issuer = ?1, revision = ?2, phase = ?3, verdict = 4,
+                 charged = 0, cleanup = 0, evidence = ?4 WHERE id = ?5",
+            rusqlite::params![issuer, revision, Phase::Terminal as i64, evidence, ID.0],
+        )
+        .unwrap();
+        drop(db);
+
+        let read = fx.actor().receipt(ID);
+        if expect_valid {
+            let receipt = read.unwrap().unwrap();
+            assert_eq!(receipt.disposition(), Disposition::RecoveredRelease);
+        } else {
+            assert_eq!(read, Err(Error::Storage));
+        }
+    }
+}
+
+#[test]
+fn fresh_new_boot_write_requires_inherited_durable_intent() {
+    let new_boot = [21u8; 16];
+    let wrong_boot = [22u8; 16];
+
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.to(Phase::Ready);
+    fx.restart(true);
+    let prior = fx.record();
+
+    // Unmarked fresh NewBoot write with no intent is rejected.
+    let no_intent = forged_new_boot_terminal(&prior, new_boot, 2, None, None);
+    assert_eq!(
+        fx.actor()
+            .journal
+            .write_access(|journal| journal.write(&prior, &no_intent)),
+        Err(Error::Stale)
+    );
+
+    // Setting boot_release_intent and Proof::NewBoot in the same write without
+    // a prior durable intent row is rejected.
+    let same_write_intent = forged_new_boot_terminal(&prior, new_boot, 2, Some(new_boot), None);
+    assert_eq!(
+        fx.actor()
+            .journal
+            .write_access(|journal| journal.write(&prior, &same_write_intent)),
+        Err(Error::Stale)
+    );
+
+    // Persisting a different boot token as prior intent still rejects NewBoot(new_boot).
+    let mut wrong_intent_val = serde_json::to_value(&prior).unwrap();
+    wrong_intent_val["issuer"] = serde_json::json!(2);
+    wrong_intent_val["revision"] =
+        serde_json::json!(wrong_intent_val["revision"].as_i64().unwrap() + 1);
+    wrong_intent_val["boot_release_intent"] = serde_json::json!(wrong_boot);
+    let wrong_intent_prior: Record = serde_json::from_value(wrong_intent_val).unwrap();
+    fx.actor()
+        .journal
+        .write_access(|journal| journal.write(&prior, &wrong_intent_prior))
+        .unwrap();
+    let mismatched_new_boot =
+        forged_new_boot_terminal(&wrong_intent_prior, new_boot, 2, Some(new_boot), None);
+    assert_eq!(
+        fx.actor()
+            .journal
+            .write_access(|journal| journal.write(&wrong_intent_prior, &mismatched_new_boot)),
+        Err(Error::Stale)
+    );
+
+    // Persisting matching prior intent but dropping intent on the NewBoot write
+    // is also rejected.
+    let mut good_intent_val = serde_json::to_value(&wrong_intent_prior).unwrap();
+    good_intent_val["revision"] =
+        serde_json::json!(good_intent_val["revision"].as_i64().unwrap() + 1);
+    good_intent_val["boot_release_intent"] = serde_json::json!(new_boot);
+    let good_intent_prior: Record = serde_json::from_value(good_intent_val).unwrap();
+    fx.actor()
+        .journal
+        .write_access(|journal| journal.write(&wrong_intent_prior, &good_intent_prior))
+        .unwrap();
+    let dropped_intent = forged_new_boot_terminal(&good_intent_prior, new_boot, 2, None, None);
+    assert_eq!(
+        fx.actor()
+            .journal
+            .write_access(|journal| journal.write(&good_intent_prior, &dropped_intent)),
+        Err(Error::Stale)
+    );
+
+    // The real recover_new_boot flow inherits the durable matching intent and succeeds.
+    let receipt = fx.actor().replay(ID).unwrap().unwrap();
+    assert_eq!(receipt.disposition(), Disposition::RecoveredRelease);
+    assert!(!fx.charged());
+    fx.assert_count(Effect::Release, 1);
+    fx.assert_count(Effect::Remove, 0);
 }

@@ -346,7 +346,8 @@ impl Record {
             && terminal.disposition != Disposition::Quarantined
             && !matches!(
                 (terminal.disposition, terminal.proof),
-                (Disposition::RecoveredRelease, Proof::NewBoot(_))
+                (Disposition::RecoveredRelease, Proof::NewBoot(boot))
+                    if self.boot_release_intent == Some(boot)
             )
         {
             return false;
@@ -369,10 +370,41 @@ impl Record {
             (Disposition::RecoveredRelease, Proof::NewBoot(boot)) => {
                 boot != [0; 16]
                     && boot != self.scope.boot
-                    && self.boot_release_intent.is_none_or(|intent| intent == boot)
+                    && if self.recovery_issuer.is_some() {
+                        self.boot_release_intent == Some(boot)
+                    } else {
+                        self.boot_release_intent.is_none_or(|intent| intent == boot)
+                    }
             }
             _ => false,
         }
+    }
+
+    fn valid_transition(&self, prior: &Self, generation: i64) -> bool {
+        if prior.plan != self.plan
+            || prior.scope != self.scope
+            || prior.revision.checked_add(1) != Some(self.revision)
+            || self.issuer != generation
+            || prior
+                .recovery_issuer
+                .is_some_and(|issuer| self.recovery_issuer != Some(issuer))
+            || prior
+                .terminal
+                .is_some_and(|terminal| self.terminal != Some(terminal))
+            || !self.valid()
+        {
+            return false;
+        }
+        if let Some(Terminal {
+            proof: Proof::NewBoot(boot),
+            ..
+        }) = self.terminal
+            && prior.terminal.is_none()
+        {
+            return prior.boot_release_intent == Some(boot)
+                && self.boot_release_intent == Some(boot);
+        }
+        true
     }
 
     fn live_release(&self) -> bool {
@@ -630,12 +662,7 @@ impl Journal {
     /// CAS against all persisted issuer/phase/revision fields. An ambiguous
     /// commit is accepted only after reading the same complete durable record.
     pub(super) fn write(&mut self, prior: &Record, next: &Record) -> Result<(), Error> {
-        if prior.plan != next.plan
-            || prior.scope != next.scope
-            || prior.revision.checked_add(1) != Some(next.revision)
-            || next.issuer != self.generation
-            || !next.valid()
-        {
+        if !next.valid_transition(prior, self.generation) {
             return Err(Error::Stale);
         }
         #[cfg(test)]
