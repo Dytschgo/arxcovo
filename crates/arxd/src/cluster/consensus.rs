@@ -167,6 +167,8 @@ use super::{
     state_store::{Init, StateStore},
 };
 use adapter::{LogAdapter, SmAdapter, blocking};
+#[cfg(test)]
+use issue::found::observation;
 use openraft::{
     Config, LinearizerOption, Raft, SnapshotPolicy,
     errors::{ClientWriteError, LinearizableReadError, RaftError},
@@ -271,6 +273,290 @@ pub(super) struct ConsensusNode {
     pub permits: Arc<Semaphore>,
     owners: Mutex<Owners>,
 }
+type ProposalReply = Result<openraft::raft::ClientWriteResponse<Arx>, ProposeError>;
+
+async fn run_proposal(
+    raft: Engine,
+    cmd: Command,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    tx: oneshot::Sender<ProposalReply>,
+    #[cfg(test)] obs: Option<observation::Handle>,
+) {
+    #[cfg(test)]
+    let obs = obs.as_ref();
+    #[cfg(test)]
+    observation::mark(obs, observation::Edge::OwnerEnter, observation::Reason::Ok);
+
+    let (responder, reply) = ProgressResponder::<Arx, _>::complete_only();
+    #[cfg(test)]
+    observation::mark(
+        obs,
+        observation::Edge::Submission,
+        observation::Reason::Pending,
+    );
+    let result = if raft.client_write_ff(cmd, Some(responder)).await.is_ok() {
+        #[cfg(test)]
+        observation::mark(
+            obs,
+            observation::Edge::SubmissionReply,
+            observation::Reason::Ok,
+        );
+        match reply.await {
+            Ok(Ok(r)) => {
+                #[cfg(test)]
+                observation::mark(obs, observation::Edge::EngineReply, observation::Reason::Ok);
+                Ok(r)
+            }
+            Ok(Err(ClientWriteError::ForwardToLeader(f))) => {
+                #[cfg(test)]
+                observation::mark(
+                    obs,
+                    observation::Edge::EngineReply,
+                    observation::Reason::Forward,
+                );
+                Err(ProposeError::NotLeader(f.leader_id))
+            }
+            #[cfg(test)]
+            Ok(Err(_)) => {
+                observation::mark(
+                    obs,
+                    observation::Edge::EngineReply,
+                    observation::Reason::ReplyError,
+                );
+                Err(ProposeError::Unknown)
+            }
+            _ => {
+                #[cfg(test)]
+                observation::mark(
+                    obs,
+                    observation::Edge::EngineReply,
+                    observation::Reason::ReceiverClosed,
+                );
+                Err(ProposeError::Unknown)
+            }
+        }
+    } else {
+        #[cfg(test)]
+        observation::mark(
+            obs,
+            observation::Edge::SubmissionReply,
+            observation::Reason::SubmitError,
+        );
+        Err(ProposeError::Unknown)
+    };
+    drop(permit);
+    #[cfg(test)]
+    observation::mark(
+        obs,
+        observation::Edge::OwnerSend,
+        observation::Reason::Pending,
+    );
+    let sent = tx.send(result).is_ok();
+    #[cfg(test)]
+    observation::sent(obs, sent);
+    let _ = sent;
+}
+
+async fn fresh_read_position<T>(
+    raft: &Engine,
+    deadline: Instant,
+    tx: &oneshot::Sender<Result<(LeaderId, T), ReadError>>,
+    #[cfg(test)] obs: Option<&observation::Handle>,
+) -> Result<(LeaderId, u64), ReadError> {
+    if Instant::now() >= deadline || tx.is_closed() {
+        return Err(ReadError::Unavailable);
+    }
+    // Never cancel this wait: only its reply proves that an
+    // unwithdrawable engine request no longer owns this unit.
+    #[cfg(test)]
+    observation::mark(
+        obs,
+        observation::Edge::LinearizerEnter,
+        observation::Reason::Pending,
+    );
+    let linearizer = raft
+        .get_read_linearizer(
+            LinearizerOption::new(Some(Duration::ZERO), true)
+                .with_wait_timeout(deadline.saturating_duration_since(Instant::now())),
+        )
+        .await
+        .map_err(|e| {
+            #[cfg(test)]
+            if obs.is_some() {
+                observation::mark(
+                    obs,
+                    observation::Edge::LinearizerReply,
+                    match &e {
+                        RaftError::APIError(LinearizableReadError::ForwardToLeader(_)) => {
+                            observation::Reason::Forward
+                        }
+                        RaftError::APIError(LinearizableReadError::QuorumNotEnough(_)) => {
+                            observation::Reason::NoQuorum
+                        }
+                        RaftError::Fatal(_) => observation::Reason::Fatal,
+                    },
+                );
+            }
+            match e {
+                RaftError::APIError(LinearizableReadError::ForwardToLeader(_)) => {
+                    ReadError::NotLeader
+                }
+                RaftError::APIError(LinearizableReadError::QuorumNotEnough(_)) => {
+                    ReadError::NoQuorum
+                }
+                _ => ReadError::Unavailable,
+            }
+        })?;
+    #[cfg(test)]
+    observation::mark(
+        obs,
+        observation::Edge::LinearizerReply,
+        observation::Reason::Ok,
+    );
+    if Instant::now() >= deadline || tx.is_closed() {
+        return Err(ReadError::Unavailable);
+    }
+    let ready = linearizer
+        .try_await_ready(
+            raft,
+            Some(deadline.saturating_duration_since(Instant::now())),
+        )
+        .await;
+    #[cfg(test)]
+    observation::mark(
+        obs,
+        observation::Edge::AppliedReady,
+        match &ready {
+            Ok(Ok(_)) => observation::Reason::Ok,
+            Ok(Err(_)) => observation::Reason::ReadyInnerError,
+            Err(_) => observation::Reason::ReadyOuterError,
+        },
+    );
+    let Ok(Ok(ready)) = ready else {
+        return Err(ReadError::Unavailable);
+    };
+    if Instant::now() >= deadline || tx.is_closed() {
+        return Err(ReadError::Unavailable);
+    }
+    let read = ready.read_log_id();
+    Ok((*read.committed_leader_id(), read.index()))
+}
+
+async fn read_applied<T: Send + 'static>(
+    #[cfg(test)] (obs, read_blocking): (
+        Option<&observation::Handle>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ),
+    sm: SmAdapter,
+    f: impl FnOnce(&StateStore) -> Result<T, StoreError> + Send + 'static,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    (leader, index): (LeaderId, u64),
+) -> Result<(LeaderId, T), ReadError> {
+    // Cancellation of the async owner cannot release either
+    // resource while this non-abortable closure still runs.
+    #[cfg(test)]
+    observation::mark(
+        obs,
+        observation::Edge::BlockingSubmit,
+        observation::Reason::Pending,
+    );
+    #[cfg(test)]
+    let blocking_obs = obs.cloned();
+    blocking(move || {
+        #[cfg(test)]
+        observation::mark(
+            blocking_obs.as_ref(),
+            observation::Edge::ClosureStart,
+            observation::Reason::Ok,
+        );
+        #[cfg(test)]
+        read_blocking.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let result = (|| {
+            let s = sm.0.lock().map_err(|_| StoreError::Poisoned)?;
+            #[cfg(test)]
+            observation::mark(
+                blocking_obs.as_ref(),
+                observation::Edge::MutexAcquired,
+                observation::Reason::Ok,
+            );
+            if s.applied().is_none_or(|p| p.index < index) {
+                Err(StoreError::Corrupt)
+            } else {
+                f(&s).map(|value| (leader, value))
+            }
+        })();
+        #[cfg(test)]
+        if blocking_obs.is_some() {
+            observation::mark(
+                blocking_obs.as_ref(),
+                observation::Edge::StoreReply,
+                observation::store_reason(&result),
+            );
+        }
+        // Guard, store Arc, permit, then completion (#147).
+        drop(sm);
+        drop(permit);
+        result
+    })
+    .await
+    .map_err(|_| {
+        #[cfg(test)]
+        observation::mark(
+            obs,
+            observation::Edge::BlockingJoin,
+            observation::Reason::BlockingError,
+        );
+        ReadError::Unavailable
+    })
+}
+
+async fn await_fresh_read<T>(
+    deadline: Instant,
+    rx: oneshot::Receiver<Result<(LeaderId, T), ReadError>>,
+    #[cfg(test)] obs: Option<observation::Handle>,
+) -> Result<(LeaderId, T), ReadError> {
+    match timeout_at(deadline, rx).await {
+        Ok(Ok(result)) if Instant::now() < deadline => {
+            #[cfg(test)]
+            observation::mark(
+                obs.as_ref(),
+                observation::Edge::CallerReply,
+                observation::Reason::Ok,
+            );
+            result
+        }
+        #[cfg(test)]
+        Ok(Ok(_)) => {
+            #[cfg(test)]
+            observation::mark(
+                obs.as_ref(),
+                observation::Edge::CallerReply,
+                observation::Reason::Expired,
+            );
+            Err(ReadError::Unavailable)
+        }
+        #[cfg(test)]
+        Ok(Err(_)) => {
+            #[cfg(test)]
+            observation::mark(
+                obs.as_ref(),
+                observation::Edge::CallerExpiry,
+                observation::Reason::ReceiverClosed,
+            );
+            Err(ReadError::Unavailable)
+        }
+        _ => {
+            #[cfg(test)]
+            observation::mark(
+                obs.as_ref(),
+                observation::Edge::CallerExpiry,
+                observation::Reason::Expired,
+            );
+            Err(ReadError::Unavailable)
+        }
+    }
+}
+
 impl ConsensusNode {
     pub async fn start<N>(
         node: u64,
@@ -322,29 +608,21 @@ impl ConsensusNode {
         let r = self.propose_response(cmd).await?;
         Ok((pos(r.log_id), r.data.0))
     }
-    async fn propose_response(
-        &self,
-        cmd: Command,
-    ) -> Result<openraft::raft::ClientWriteResponse<Arx>, ProposeError> {
-        #[cfg(test)]
-        use issue::found::observation;
+    async fn propose_response(&self, cmd: Command) -> ProposalReply {
         #[cfg(test)]
         let obs = observation::worker();
-        let permit = self.permits.clone().try_acquire_owned().map_err(|_| {
-            #[cfg(test)]
-            observation::mark(
-                obs.as_ref(),
-                observation::Edge::Admission,
-                observation::Reason::Busy,
-            );
-            ProposeError::Busy
-        })?;
+        let permit = self.permits.clone().try_acquire_owned();
         #[cfg(test)]
         observation::mark(
             obs.as_ref(),
             observation::Edge::Admission,
-            observation::Reason::Ok,
+            if permit.is_ok() {
+                observation::Reason::Ok
+            } else {
+                observation::Reason::Busy
+            },
         );
+        let permit = permit.map_err(|_| ProposeError::Busy)?;
         let (tx, rx) = oneshot::channel();
         {
             let mut owners = self.owners.lock().map_err(|_| {
@@ -375,89 +653,14 @@ impl ConsensusNode {
                 );
                 return Err(ProposeError::Stopped);
             };
-            #[cfg(test)]
-            let owner_obs = obs.clone();
-            owners.set.spawn(async move {
+            owners.set.spawn(run_proposal(
+                raft,
+                cmd,
+                permit,
+                tx,
                 #[cfg(test)]
-                observation::mark(
-                    owner_obs.as_ref(),
-                    observation::Edge::OwnerEnter,
-                    observation::Reason::Ok,
-                );
-
-                let (responder, reply) = ProgressResponder::<Arx, _>::complete_only();
-                #[cfg(test)]
-                observation::mark(
-                    owner_obs.as_ref(),
-                    observation::Edge::Submission,
-                    observation::Reason::Pending,
-                );
-                let result = if raft.client_write_ff(cmd, Some(responder)).await.is_ok() {
-                    #[cfg(test)]
-                    observation::mark(
-                        owner_obs.as_ref(),
-                        observation::Edge::SubmissionReply,
-                        observation::Reason::Ok,
-                    );
-                    match reply.await {
-                        Ok(Ok(r)) => {
-                            #[cfg(test)]
-                            observation::mark(
-                                owner_obs.as_ref(),
-                                observation::Edge::EngineReply,
-                                observation::Reason::Ok,
-                            );
-                            Ok(r)
-                        }
-                        Ok(Err(ClientWriteError::ForwardToLeader(f))) => {
-                            #[cfg(test)]
-                            observation::mark(
-                                owner_obs.as_ref(),
-                                observation::Edge::EngineReply,
-                                observation::Reason::Forward,
-                            );
-                            Err(ProposeError::NotLeader(f.leader_id))
-                        }
-                        #[cfg(test)]
-                        Ok(Err(_)) => {
-                            #[cfg(test)]
-                            observation::mark(
-                                owner_obs.as_ref(),
-                                observation::Edge::EngineReply,
-                                observation::Reason::ReplyError,
-                            );
-                            Err(ProposeError::Unknown)
-                        }
-                        _ => {
-                            #[cfg(test)]
-                            observation::mark(
-                                owner_obs.as_ref(),
-                                observation::Edge::EngineReply,
-                                observation::Reason::ReceiverClosed,
-                            );
-                            Err(ProposeError::Unknown)
-                        }
-                    }
-                } else {
-                    #[cfg(test)]
-                    observation::mark(
-                        owner_obs.as_ref(),
-                        observation::Edge::SubmissionReply,
-                        observation::Reason::SubmitError,
-                    );
-                    Err(ProposeError::Unknown)
-                };
-                drop(permit);
-                #[cfg(test)]
-                observation::mark(
-                    owner_obs.as_ref(),
-                    observation::Edge::OwnerSend,
-                    observation::Reason::Pending,
-                );
-                let _sent = tx.send(result).is_ok();
-                #[cfg(test)]
-                observation::sent(owner_obs.as_ref(), _sent);
-            });
+                obs.clone(),
+            ));
         }
         {
             #[cfg(test)]
@@ -503,25 +706,20 @@ impl ConsensusNode {
         F: FnOnce(&StateStore) -> Result<T, StoreError> + Send + 'static,
     {
         #[cfg(test)]
-        use issue::found::observation;
-        #[cfg(test)]
         let obs = observation::worker();
         let deadline = Instant::now() + READ_BUDGET;
-        let permit = self.read_permits.clone().try_acquire_owned().map_err(|_| {
-            #[cfg(test)]
-            observation::mark(
-                obs.as_ref(),
-                observation::Edge::Admission,
-                observation::Reason::Busy,
-            );
-            ReadError::Busy
-        })?;
+        let permit = self.read_permits.clone().try_acquire_owned();
         #[cfg(test)]
         observation::mark(
             obs.as_ref(),
             observation::Edge::Admission,
-            observation::Reason::Ok,
+            if permit.is_ok() {
+                observation::Reason::Ok
+            } else {
+                observation::Reason::Busy
+            },
         );
+        let permit = permit.map_err(|_| ReadError::Busy)?;
         let (tx, rx) = oneshot::channel();
         {
             let mut owners = self.owners.lock().map_err(|_| {
@@ -562,9 +760,7 @@ impl ConsensusNode {
                 return Err(ReadError::Unavailable);
             };
             #[cfg(test)]
-            let read_blocking = self.read_blocking.clone();
-            #[cfg(test)]
-            let owner_obs = obs.clone();
+            let (read_blocking, owner_obs) = (self.read_blocking.clone(), obs.clone());
             owners.set.spawn(async move {
                 #[cfg(test)]
                 observation::mark(
@@ -574,156 +770,23 @@ impl ConsensusNode {
                 );
 
                 let result = async {
-                    if Instant::now() >= deadline || tx.is_closed() {
-                        return Err(ReadError::Unavailable);
-                    }
-                    // Never cancel this wait: only its reply proves that an
-                    // unwithdrawable engine request no longer owns this unit.
-                    #[cfg(test)]
-                    observation::mark(
-                        owner_obs.as_ref(),
-                        observation::Edge::LinearizerEnter,
-                        observation::Reason::Pending,
-                    );
-                    let linearizer = raft
-                        .get_read_linearizer(
-                            LinearizerOption::new(Some(Duration::ZERO), true).with_wait_timeout(
-                                deadline.saturating_duration_since(Instant::now()),
-                            ),
-                        )
-                        .await
-                        .map_err(|e| {
-                            #[cfg(test)]
-                            if owner_obs.is_some() {
-                                observation::mark(
-                                    owner_obs.as_ref(),
-                                    observation::Edge::LinearizerReply,
-                                    match &e {
-                                        RaftError::APIError(
-                                            LinearizableReadError::ForwardToLeader(_),
-                                        ) => observation::Reason::Forward,
-                                        RaftError::APIError(
-                                            LinearizableReadError::QuorumNotEnough(_),
-                                        ) => observation::Reason::NoQuorum,
-                                        RaftError::Fatal(_) => observation::Reason::Fatal,
-                                    },
-                                );
-                            }
-                            match e {
-                                RaftError::APIError(LinearizableReadError::ForwardToLeader(_)) => {
-                                    ReadError::NotLeader
-                                }
-                                RaftError::APIError(LinearizableReadError::QuorumNotEnough(_)) => {
-                                    ReadError::NoQuorum
-                                }
-                                _ => ReadError::Unavailable,
-                            }
-                        })?;
-                    #[cfg(test)]
-                    observation::mark(
-                        owner_obs.as_ref(),
-                        observation::Edge::LinearizerReply,
-                        observation::Reason::Ok,
-                    );
-                    if Instant::now() >= deadline || tx.is_closed() {
-                        return Err(ReadError::Unavailable);
-                    }
-                    let ready = match linearizer
-                        .try_await_ready(
-                            &raft,
-                            Some(deadline.saturating_duration_since(Instant::now())),
-                        )
-                        .await
-                    {
-                        Ok(Ok(ready)) => ready,
+                    let position = fresh_read_position(
+                        &raft,
+                        deadline,
+                        &tx,
                         #[cfg(test)]
-                        Ok(Err(_)) => {
-                            #[cfg(test)]
-                            observation::mark(
-                                owner_obs.as_ref(),
-                                observation::Edge::AppliedReady,
-                                observation::Reason::ReadyInnerError,
-                            );
-                            return Err(ReadError::Unavailable);
-                        }
-                        _ => {
-                            #[cfg(test)]
-                            observation::mark(
-                                owner_obs.as_ref(),
-                                observation::Edge::AppliedReady,
-                                observation::Reason::ReadyOuterError,
-                            );
-                            return Err(ReadError::Unavailable);
-                        }
-                    };
-                    #[cfg(test)]
-                    observation::mark(
                         owner_obs.as_ref(),
-                        observation::Edge::AppliedReady,
-                        observation::Reason::Ok,
-                    );
-                    if Instant::now() >= deadline || tx.is_closed() {
-                        return Err(ReadError::Unavailable);
-                    }
-                    let read = ready.read_log_id();
-                    let leader = *read.committed_leader_id();
-                    let index = read.index();
-                    // Cancellation of the async owner cannot release either
-                    // resource while this non-abortable closure still runs.
-                    #[cfg(test)]
-                    observation::mark(
-                        owner_obs.as_ref(),
-                        observation::Edge::BlockingSubmit,
-                        observation::Reason::Pending,
-                    );
-                    #[cfg(test)]
-                    let blocking_obs = owner_obs.clone();
-                    blocking(move || {
+                    )
+                    .await?;
+                    read_applied(
                         #[cfg(test)]
-                        observation::mark(
-                            blocking_obs.as_ref(),
-                            observation::Edge::ClosureStart,
-                            observation::Reason::Ok,
-                        );
-                        #[cfg(test)]
-                        read_blocking.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        let result = (|| {
-                            let s = sm.0.lock().map_err(|_| StoreError::Poisoned)?;
-                            #[cfg(test)]
-                            observation::mark(
-                                blocking_obs.as_ref(),
-                                observation::Edge::MutexAcquired,
-                                observation::Reason::Ok,
-                            );
-                            if s.applied().is_none_or(|p| p.index < index) {
-                                Err(StoreError::Corrupt)
-                            } else {
-                                f(&s).map(|value| (leader, value))
-                            }
-                        })();
-                        #[cfg(test)]
-                        if blocking_obs.is_some() {
-                            observation::mark(
-                                blocking_obs.as_ref(),
-                                observation::Edge::StoreReply,
-                                observation::store_reason(&result),
-                            );
-                        }
-                        // Guard, store Arc, permit, then completion (#147).
-                        drop(sm);
-                        drop(permit);
-                        result
-                    })
+                        (owner_obs.as_ref(), read_blocking),
+                        sm,
+                        f,
+                        permit,
+                        position,
+                    )
                     .await
-                    .map_err(|_| {
-                        #[cfg(test)]
-                        observation::mark(
-                            owner_obs.as_ref(),
-                            observation::Edge::BlockingJoin,
-                            observation::Reason::BlockingError,
-                        );
-                        ReadError::Unavailable
-                    })
                 }
                 .await;
                 if Instant::now() < deadline && !tx.is_closed() {
@@ -737,48 +800,12 @@ impl ConsensusNode {
                 }
             });
         }
-        Ok(async move {
-            match timeout_at(deadline, rx).await {
-                Ok(Ok(result)) if Instant::now() < deadline => {
-                    #[cfg(test)]
-                    observation::mark(
-                        obs.as_ref(),
-                        observation::Edge::CallerReply,
-                        observation::Reason::Ok,
-                    );
-                    result
-                }
-                #[cfg(test)]
-                Ok(Ok(_)) => {
-                    #[cfg(test)]
-                    observation::mark(
-                        obs.as_ref(),
-                        observation::Edge::CallerReply,
-                        observation::Reason::Expired,
-                    );
-                    Err(ReadError::Unavailable)
-                }
-                #[cfg(test)]
-                Ok(Err(_)) => {
-                    #[cfg(test)]
-                    observation::mark(
-                        obs.as_ref(),
-                        observation::Edge::CallerExpiry,
-                        observation::Reason::ReceiverClosed,
-                    );
-                    Err(ReadError::Unavailable)
-                }
-                _ => {
-                    #[cfg(test)]
-                    observation::mark(
-                        obs.as_ref(),
-                        observation::Edge::CallerExpiry,
-                        observation::Reason::Expired,
-                    );
-                    Err(ReadError::Unavailable)
-                }
-            }
-        })
+        Ok(await_fresh_read(
+            deadline,
+            rx,
+            #[cfg(test)]
+            obs,
+        ))
     }
     pub async fn linearizable_state(&self) -> Result<(Option<LogPos>, Vec<u8>), ReadError> {
         self.fresh_read(|s| Ok((s.applied(), s.snapshot())))
