@@ -87,4 +87,53 @@ mod tests {
         assert!(!AggregateBackingCap::M4.fits([GIB, 134 * GIB, 134 * GIB]));
         assert!(AggregateBackingCap::G3.fits([GIB, 134 * GIB, 134 * GIB]));
     }
+
+    // Exact values accepted by the enrollment and runtime profiles (ADR 0085).
+    const M4_BYTES: u64 = 214_748_364_800;
+    const G3_BYTES: u64 = 289_910_292_480;
+
+    #[test]
+    fn approved_caps_round_trip_as_numeric_byte_limits() {
+        for (bytes, cap) in [
+            (M4_BYTES, AggregateBackingCap::M4),
+            (G3_BYTES, AggregateBackingCap::G3),
+        ] {
+            let json = serde_json::Value::from(bytes);
+            assert_eq!(serde_json::to_value(cap).unwrap(), json);
+            assert_eq!(
+                serde_json::from_value::<AggregateBackingCap>(json).unwrap(),
+                cap
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_byte_limits_outside_the_two_approved_values() {
+        for bytes in [
+            0,
+            M4_BYTES - 1,
+            M4_BYTES + 1,
+            G3_BYTES - 1,
+            G3_BYTES + 1,
+            u64::MAX,
+        ] {
+            let json = serde_json::Value::from(bytes);
+            assert!(
+                serde_json::from_value::<AggregateBackingCap>(json).is_err(),
+                "{bytes}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_and_g3_caps_bind_distinct_release_contracts() {
+        let legacy = AggregateBackingCap::default();
+        let g3 = AggregateBackingCap::G3;
+        assert_eq!(legacy, AggregateBackingCap::M4);
+        assert!(legacy.is_default(), "legacy cap is omitted from evidence");
+        assert!(!g3.is_default(), "G3 cap is retained in evidence");
+        assert_eq!(legacy.contract(), 4);
+        assert_eq!(g3.contract(), 5);
+        assert_ne!(release_for(legacy), release_for(g3));
+    }
 }
