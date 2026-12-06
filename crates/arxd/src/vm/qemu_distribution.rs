@@ -332,4 +332,121 @@ mod tests {
             assert_eq!(record["sha256"], hex::encode(pin.sha256));
         }
     }
+
+    const LINUX_RECEIPT: &[u8] = br#"{
+        "distribution": "qemu-11.1.4-1-arch-linux-x86_64",
+        "package": "qemu-system-x86",
+        "package_release": "11.1.4-1",
+        "machine": "pc-q35-11.1",
+        "accelerator": "kvm",
+        "closure": "fixture-a"
+    }"#;
+
+    #[test]
+    fn linux_receipt_requires_an_enrolled_byte_pin_and_object() {
+        let receipt = LINUX_RECEIPT;
+        let approved = Some(bytes_pin(receipt));
+        assert_eq!(
+            EnrolledLinuxDistribution::from_receipt(approved, receipt)
+                .map(EnrolledLinuxDistribution::pin),
+            Some(ARCH_LINUX_X86_64_KVM),
+        );
+        assert_eq!(EnrolledLinuxDistribution::from_receipt(None, receipt), None);
+
+        // An extra field is covered by the digest even though profile selection ignores it.
+        let changed = std::str::from_utf8(receipt)
+            .unwrap()
+            .replace("fixture-a", "fixture-b");
+        assert_eq!(changed.len(), receipt.len());
+        assert_eq!(
+            EnrolledLinuxDistribution::from_receipt(approved, changed.as_bytes()),
+            None,
+        );
+
+        // A sequence of the expected fields is not a receipt object, even with its own pin.
+        let sequence =
+            br#"["qemu-11.1.4-1-arch-linux-x86_64","qemu-system-x86","11.1.4-1","pc-q35-11.1","kvm"]"#;
+        assert_eq!(
+            EnrolledLinuxDistribution::from_receipt(Some(bytes_pin(sequence)), sequence),
+            None,
+        );
+    }
+
+    #[test]
+    fn linux_receipt_binds_each_reviewed_profile_field() {
+        let receipt: serde_json::Value = serde_json::from_slice(LINUX_RECEIPT).unwrap();
+        for (field, wrong) in [
+            ("distribution", "qemu-11.1.4-2-arch-linux-x86_64"),
+            ("package", "qemu-system-aarch64"),
+            ("package_release", "11.1.4-2"),
+            ("machine", "pc-q35-11.0"),
+            ("accelerator", "tcg"),
+        ] {
+            let mut changed = receipt.clone();
+            changed[field] = serde_json::Value::from(wrong);
+            let bytes = serde_json::to_vec(&changed).unwrap();
+            assert_eq!(
+                EnrolledLinuxDistribution::from_receipt(Some(bytes_pin(&bytes)), &bytes),
+                None,
+                "a matching byte pin must still reject {field}={wrong}",
+            );
+        }
+    }
+
+    #[test]
+    fn witnessed_manifest_binds_the_file_count_and_each_executable() {
+        let receipt = b"fixture receipt";
+        let system = bytes_pin(b"fixture system");
+        let image = bytes_pin(b"fixture image");
+        let manifest = format!(
+            "{} {}  qemu-system-x86_64.exe\n{} {}  qemu-img.exe\n",
+            system.size,
+            hex::encode(system.sha256),
+            image.size,
+            hex::encode(image.sha256),
+        );
+        let manifest = manifest.as_bytes();
+        let pin = DistributionPin {
+            receipt: bytes_pin(receipt),
+            manifest: bytes_pin(manifest),
+            system,
+            image,
+            payload_files: 2,
+        };
+        let files = witness_metadata(pin, receipt, manifest).unwrap();
+        assert_eq!(files["qemu-system-x86_64.exe"], system);
+        assert_eq!(files["qemu-img.exe"], image);
+
+        for (changed, field) in [
+            (
+                DistributionPin {
+                    payload_files: 3,
+                    ..pin
+                },
+                "file count",
+            ),
+            (
+                DistributionPin {
+                    system: bytes_pin(b"fixture systeM"),
+                    ..pin
+                },
+                "qemu-system-x86_64.exe digest",
+            ),
+            (
+                DistributionPin {
+                    image: ArtifactPin {
+                        size: image.size + 1,
+                        ..image
+                    },
+                    ..pin
+                },
+                "qemu-img.exe size",
+            ),
+        ] {
+            assert!(
+                witness_metadata(changed, receipt, manifest).is_none(),
+                "the manifest must agree with the reviewed {field}",
+            );
+        }
+    }
 }
