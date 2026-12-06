@@ -9,11 +9,20 @@ use std::str::FromStr;
 
 const VERSION: u8 = 1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
     Activate,
     Revoke,
+}
+
+impl<'de> Deserialize<'de> for Purpose {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "activate" => Ok(Self::Activate),
+            "revoke" => Ok(Self::Revoke),
+            _ => Err(de::Error::custom("invalid signed purpose")),
+        }
+    }
 }
 
 impl Purpose {

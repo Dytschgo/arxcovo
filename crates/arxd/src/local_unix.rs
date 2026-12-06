@@ -144,16 +144,29 @@ pub async fn connect(config: &ClientConfig) -> Result<UnixStream> {
 
 #[cfg(target_os = "linux")]
 impl super::LoadedClient {
-    pub(crate) async fn connect_linux_test(&self) -> Result<(UnixStream, &str)> {
+    pub(crate) async fn connect_linux_test(
+        &self,
+        installed_endpoint: &Path,
+    ) -> Result<(UnixStream, &str)> {
         let config = &self.ordinary;
-        let layout = crate::service::layout::Layout::system()?;
         if self.delegated.is_some()
-            || std::ffi::OsStr::new(&config.address) != layout.endpoint().as_os_str()
+            || std::ffi::OsStr::new(&config.address) != installed_endpoint.as_os_str()
             || config.expected_server_identity != "0"
         {
             bail!("installed control client required");
         }
         Ok((connect(config).await?, &config.token))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_delegation(mut self) -> Self {
+        // Model a loaded delegated profile independently of the endpoint and UID checks.
+        self.delegated = Some(delegated::Profile {
+            owner_uid: 1000,
+            daemon_uid: 1001,
+            agent_group: 1002,
+        });
+        self
     }
 }
 

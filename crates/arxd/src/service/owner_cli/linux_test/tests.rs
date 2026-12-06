@@ -49,16 +49,20 @@ fn payload(purpose: Purpose) -> Value {
     payload
 }
 
-fn envelope(payload: &str, message: &[u8], key: &Ed25519KeyPair) -> String {
+fn envelope(payload: &str, purpose: Purpose, message: &[u8], key: &Ed25519KeyPair) -> String {
     let signature = hex::encode(key.sign(message).as_ref());
-    let body: Value = serde_json::from_str(payload).unwrap();
-    let verb = body["purpose"].as_str().unwrap();
-    format!(r#"{{"verb":"{verb}","payload":{payload},"signature":"{signature}"}}"#)
+    let verb = serde_json::to_string(&match purpose {
+        Purpose::Activate => Verb::Activate,
+        Purpose::Revoke => Verb::Revoke,
+    })
+    .unwrap();
+    format!(r#"{{"verb":{verb},"payload":{payload},"signature":"{signature}"}}"#)
 }
 
 fn sign(payload: &str, purpose: Purpose, key: &Ed25519KeyPair) -> String {
     envelope(
         payload,
+        purpose,
         &purpose.signing_bytes(payload.as_bytes()).unwrap(),
         key,
     )
@@ -168,6 +172,7 @@ async fn strict_request_frame_refuses_ambiguous_or_oversized_input() {
         br#"{"verb":"activate","signature":null}"#,
         br#"{"verb":"revoke","payload":[]}"#,
         br#"{"verb":"restart"}"#,
+        br#"{"verb":{"qualify":null}}"#,
         br#"{"verb":"qualify"}{}"#,
         br#"["qualify"]"#,
         b"{\"verb\":\"qualify\xff\"}",
@@ -193,6 +198,10 @@ async fn strict_request_frame_refuses_ambiguous_or_oversized_input() {
     maximum.push(b' ');
     assert!(matches!(
         Request::read(&mut frame(&maximum).as_slice()).await,
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        Request::read(&mut [0; 4].as_slice()).await,
         Err(Error::Invalid)
     ));
     for length in [2, encoded.len() - 1] {
@@ -224,6 +233,7 @@ async fn strict_reply_requires_known_matching_outcome() {
     for payload in [
         br#"{"outcome":"active"}"#.as_slice(),
         br#"{"outcome":"qualify"}"#,
+        br#"{"outcome":{"qualified":null}}"#,
         br#"{"outcome":"qualified","extra":0}"#,
         br#"{"outcome":"qualified","outcome":"refused"}"#,
         br#"["qualified"]"#,
@@ -304,7 +314,12 @@ fn verifies_only_the_pinned_key_exact_bytes_and_purpose() {
                 .is_err()
         );
 
-        let cross = sign(&text, other, &signing_key);
+        let cross = envelope(
+            &text,
+            purpose,
+            &other.signing_bytes(text.as_bytes()).unwrap(),
+            &signing_key,
+        );
         let cross = SignedRecord::parse(cross.as_bytes()).unwrap();
         assert!(
             cross
@@ -314,7 +329,7 @@ fn verifies_only_the_pinned_key_exact_bytes_and_purpose() {
 
         let mut stage = b"arxcovo/linux-test/stage/v1\0".to_vec();
         stage.extend_from_slice(text.as_bytes());
-        let staged = envelope(&text, &stage, &signing_key);
+        let staged = envelope(&text, purpose, &stage, &signing_key);
         let staged = SignedRecord::parse(staged.as_bytes()).unwrap();
         assert!(
             staged
@@ -357,6 +372,7 @@ fn refuses_invalid_record_fields_even_with_valid_signatures() {
     let mut malformed = vec![
         wire.replace("\"version\":1", "\"version\":1,\"version\":1"),
         wire.replace("\"version\":1", "\"version\":2"),
+        wire.replace(r#""purpose":"activate""#, r#""purpose":{"activate":null}"#),
         wire.replace("\"version\":1", "\"version\":1,\"unexpected\":false"),
         wire.replace("\"uid\":1000", "\"uid\":1000,\"uid\":1000"),
         wire.replace("\"uid\":1000", "\"uid\":0"),
@@ -401,6 +417,70 @@ fn rejects_ambiguous_signed_envelope() {
         "[]".to_owned(),
     ] {
         assert!(SignedRecord::parse(bad.as_bytes()).is_err());
+    }
+}
+
+async fn authenticate(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
+    let mut got = [0; PREAMBLE_LEN];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(parse_preamble(&got), Ok(TOKEN));
+    stream.write_all(ACK).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn qualification_waits_for_delayed_durable_success() {
+    let (mut client, mut server) = tokio::io::duplex(128);
+    let request = Request::Qualify.encode().unwrap();
+    let delay = TIMEOUT + Duration::from_secs(1);
+    let start = tokio::time::Instant::now();
+    let (outcome, ()) = tokio::join!(
+        exchange(&mut client, TOKEN, Verb::Qualify, &request),
+        async {
+            authenticate(&mut server).await;
+            assert_eq!(
+                Request::read(&mut server).await.unwrap().verb(),
+                Verb::Qualify
+            );
+            tokio::time::sleep(delay).await;
+            Outcome::Qualified
+                .send(Verb::Qualify, &mut server)
+                .await
+                .unwrap();
+        }
+    );
+    assert_eq!(outcome, Outcome::Qualified);
+    assert_eq!(start.elapsed(), delay);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_reply_is_unconfirmed_five_seconds_after_reply_starts() {
+    let request = Request::Qualify.encode().unwrap();
+    let reply = encode_frame(&Reply {
+        outcome: Outcome::Qualified,
+    })
+    .unwrap();
+    let delay = TIMEOUT + Duration::from_secs(1);
+    // Stall in the header, in the body, and after the body without EOF.
+    for prefix in [&reply[..1], &reply[..5], &reply] {
+        let (mut client, mut server) = tokio::io::duplex(128);
+        let start = tokio::time::Instant::now();
+        let (outcome, ()) = tokio::join!(
+            tokio::time::timeout(
+                delay + TIMEOUT + Duration::from_secs(1),
+                exchange(&mut client, TOKEN, Verb::Qualify, &request),
+            ),
+            async {
+                authenticate(&mut server).await;
+                assert_eq!(
+                    Request::read(&mut server).await.unwrap().verb(),
+                    Verb::Qualify
+                );
+                tokio::time::sleep(delay).await;
+                server.write_all(prefix).await.unwrap();
+            }
+        );
+        assert_eq!(outcome, Ok(Outcome::Unconfirmed));
+        assert_eq!(start.elapsed(), delay + TIMEOUT);
     }
 }
 

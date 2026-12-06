@@ -4,7 +4,7 @@
 mod record;
 pub use record::{Bindings, ClockReading, NonzeroHex, Purpose, ReleaseRecord, SignedRecord};
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::value::RawValue;
 use std::{ffi::OsString, io::Read, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -21,12 +21,19 @@ pub enum Error {
     Transport,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Verb {
     Qualify,
     Activate,
     Revoke,
+}
+
+impl<'de> Deserialize<'de> for Verb {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let token = String::deserialize(deserializer)?;
+        Self::from_token(&token).ok_or_else(|| de::Error::custom("invalid control verb"))
+    }
 }
 
 impl Verb {
@@ -37,7 +44,11 @@ impl Verb {
         if service != "service" || linux_test != "linux-test" {
             return None;
         }
-        match verb.to_str()? {
+        Self::from_token(verb.to_str()?)
+    }
+
+    fn from_token(token: &str) -> Option<Self> {
+        match token {
             "qualify" => Some(Self::Qualify),
             "activate" => Some(Self::Activate),
             "revoke" => Some(Self::Revoke),
@@ -152,7 +163,7 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(deserializer).map(Some)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Outcome {
     Qualified,
@@ -160,6 +171,19 @@ pub enum Outcome {
     Revoked,
     Refused,
     Unconfirmed,
+}
+
+impl<'de> Deserialize<'de> for Outcome {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "qualified" => Ok(Self::Qualified),
+            "active" => Ok(Self::Active),
+            "revoked" => Ok(Self::Revoked),
+            "refused" => Ok(Self::Refused),
+            "unconfirmed" => Ok(Self::Unconfirmed),
+            _ => Err(de::Error::custom("invalid control outcome")),
+        }
+    }
 }
 
 impl Outcome {
@@ -209,7 +233,16 @@ impl Outcome {
     }
 
     async fn read(verb: Verb, stream: &mut (impl AsyncRead + Unpin)) -> Result<Self, Error> {
-        let reply: Reply = parse_object(&read_frame(stream).await?)?;
+        // The protected supervisor owns the completion cutoff and recovery
+        // budget. Its durable reply (or disconnect) ends the initial wait.
+        // Once the reply starts, bound the rest of the frame and EOF together.
+        let mut first = [0];
+        stream
+            .read_exact(&mut first)
+            .await
+            .map_err(|_| Error::Transport)?;
+        let mut frame = AsyncReadExt::chain(first.as_slice(), stream);
+        let reply: Reply = parse_object(&read_frame(&mut frame).await?)?;
         if !reply.outcome.matches(verb) {
             return Err(Error::Invalid);
         }
@@ -254,7 +287,7 @@ pub fn parse_preamble(bytes: &[u8]) -> Result<&str, Error> {
     std::str::from_utf8(credential).map_err(|_| Error::Invalid)
 }
 
-fn parse_object<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
+fn parse_object<T: de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     if bytes.len() > LIMIT {
         return Err(Error::Invalid);
     }
@@ -312,7 +345,7 @@ async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), frame: &[u8]) -> Re
     .map_err(|_| Error::Transport)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 async fn exchange(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     credential: &str,
@@ -343,6 +376,21 @@ async fn exchange(
 }
 
 #[cfg(target_os = "linux")]
+async fn send_request(
+    client: &crate::local::LoadedClient,
+    installed_endpoint: &std::path::Path,
+    verb: Verb,
+    frame: &[u8],
+) -> Outcome {
+    let Ok(Ok((mut stream, credential))) =
+        tokio::time::timeout(TIMEOUT, client.connect_linux_test(installed_endpoint)).await
+    else {
+        return Outcome::Refused;
+    };
+    exchange(&mut stream, credential, verb, frame).await
+}
+
+#[cfg(target_os = "linux")]
 fn run_request(verb: Verb) -> Outcome {
     use crate::local::ClientConfig;
     use rustix::process::{geteuid, getuid};
@@ -368,14 +416,10 @@ fn run_request(verb: Verb) -> Outcome {
     else {
         return Outcome::Refused;
     };
-    runtime.block_on(async {
-        let Ok(Ok((mut stream, credential))) =
-            tokio::time::timeout(TIMEOUT, client.connect_linux_test()).await
-        else {
-            return Outcome::Refused;
-        };
-        exchange(&mut stream, credential, verb, &frame).await
-    })
+    let Ok(layout) = crate::service::layout::Layout::system() else {
+        return Outcome::Refused;
+    };
+    runtime.block_on(send_request(&client, layout.endpoint(), verb, &frame))
 }
 
 #[cfg(target_os = "linux")]
