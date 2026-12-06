@@ -45,6 +45,7 @@ use std::os::windows::io::AsHandle;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_RENAME_INFORMATION, FileRenameInformation, NtSetInformationFile,
 };
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK_0;
 
 /// The fixed diagnostic outputs. A completion marker does not exist here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -965,8 +966,12 @@ pub(crate) fn rename_within(file: &File, dir: &File, name: &str) -> io::Result<(
     let size = size_of::<FILE_RENAME_INFORMATION>() + length;
     let mut buffer = vec![0u64; size.div_ceil(8)];
     let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
-    // Zero is a valid initial state for this output-only status block.
-    let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    let mut status_block = IO_STATUS_BLOCK {
+        Anonymous: IO_STATUS_BLOCK_0 {
+            Pointer: null_mut(),
+        },
+        Information: 0,
+    };
     let file_name_length = u32::try_from(length).map_err(io::Error::other)?;
     let info_size = u32::try_from(size).map_err(io::Error::other)?;
     // The zeroed, aligned buffer holds the header and the trailing name.

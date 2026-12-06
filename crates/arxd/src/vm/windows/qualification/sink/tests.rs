@@ -81,6 +81,23 @@ fn a_refusal_at_the_last_rename_never_exposes_the_marker() {
     assert_eq!(names(&path), [CLAIM]);
 }
 
+#[test]
+fn exclusive_rename_keeps_the_published_bytes_after_a_collision() {
+    use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let (path, sink) = claimed(scratch.path(), &[]);
+    sink.commit(COMPLETE, b"original").unwrap();
+
+    let collision = sink.commit(COMPLETE, b"replacement").unwrap_err();
+    assert_eq!(
+        collision.raw_os_error(),
+        Some(ERROR_ALREADY_EXISTS.cast_signed())
+    );
+    assert_eq!(read(&path, COMPLETE), b"original");
+    assert_eq!(names(&path), [CLAIM, COMPLETE]);
+}
+
 const INPUTS: &str = r#"{"passed":{"kind":"input_pins","held_roots":5,"enrollment_private":true,"evidence_private":true,"trial_root_private":true,"evidence_claimed":true}}"#;
 
 fn raw(text: &str) -> Box<serde_json::value::RawValue> {
