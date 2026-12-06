@@ -358,7 +358,14 @@ async fn installed_linux_owner_cancellation_persists_tree_cleanup_or_quarantines
                 assert_eq!(row["cleanup_confirmed"], cleanup);
                 assert_eq!(row["tree_boundary"], "linux_cgroup");
                 assert_receipt(&path, row["id"].as_i64().unwrap());
-                let hosts = value(&exchange(&mut other, call("list_hosts", &json!({}))).await);
+                // The worker can commit the receipt before releasing the backend lock.
+                let hosts = loop {
+                    let hosts = value(&exchange(&mut other, call("list_hosts", &json!({}))).await);
+                    if hosts["hosts"][0]["execution"]["reason"] != "busy" {
+                        break hosts;
+                    }
+                    tokio::task::yield_now().await;
+                };
                 assert_eq!(hosts["hosts"][0]["execution"]["available"], cleanup);
                 if !cleanup {
                     assert_eq!(row["reason"], "cleanup_unconfirmed");
