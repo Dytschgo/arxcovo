@@ -34,7 +34,7 @@ use windows_sys::Win32::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
         Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
         DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetTokenInformation, IsWellKnownSid,
-        OWNER_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
         WinBuiltinAdministratorsSid, WinLocalSystemSid,
     },
     Storage::FileSystem::*,
@@ -111,35 +111,52 @@ struct Identity {
     file: Id,
 }
 
-fn identity(handle: windows_sys::Win32::Foundation::HANDLE, directory: bool) -> Result<Identity> {
+struct FileIdentityInfo {
+    tag: FILE_ATTRIBUTE_TAG_INFO,
+    standard: FILE_STANDARD_INFO,
+    id: FILE_ID_INFO,
+}
+
+fn is_disk(handle: HANDLE) -> bool {
+    // SAFETY: GetFileType queries a handle value without dereferencing it in Rust.
+    unsafe { GetFileType(handle) == FILE_TYPE_DISK }
+}
+
+fn file_identity_info(handle: HANDLE, label: &'static str) -> Result<FileIdentityInfo> {
     let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
     let mut standard = FILE_STANDARD_INFO::default();
     let mut id = FILE_ID_INFO::default();
-    // Each output is a fixed-size structure from a live file handle.
+    // SAFETY: Each information class matches its writable output type and size.
     let valid = unsafe {
-        GetFileType(handle) == FILE_TYPE_DISK
-            && GetFileInformationByHandleEx(
-                handle,
-                FileAttributeTagInfo,
-                (&raw mut tag).cast(),
-                u32::try_from(size_of::<FILE_ATTRIBUTE_TAG_INFO>()).expect("size fits in u32"),
-            ) != 0
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            (&raw mut tag).cast(),
+            struct_size_u32::<FILE_ATTRIBUTE_TAG_INFO>(),
+        ) != 0
             && GetFileInformationByHandleEx(
                 handle,
                 FileStandardInfo,
                 (&raw mut standard).cast(),
-                u32::try_from(size_of::<FILE_STANDARD_INFO>()).expect("size fits in u32"),
+                struct_size_u32::<FILE_STANDARD_INFO>(),
             ) != 0
             && GetFileInformationByHandleEx(
                 handle,
                 FileIdInfo,
                 (&raw mut id).cast(),
-                u32::try_from(size_of::<FILE_ID_INFO>()).expect("size fits in u32"),
+                struct_size_u32::<FILE_ID_INFO>(),
             ) != 0
     };
+    check(valid, label)?;
+    Ok(FileIdentityInfo { tag, standard, id })
+}
+
+fn identity(handle: HANDLE, directory: bool) -> Result<Identity> {
+    check(is_disk(handle), "unsafe_file_identity")?;
+    let FileIdentityInfo { tag, standard, id } =
+        file_identity_info(handle, "unsafe_file_identity")?;
     check(
-        valid
-            && tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
             && standard.Directory == directory
             && !standard.DeletePending
             && (directory || standard.NumberOfLinks == 1),
@@ -178,11 +195,11 @@ fn nt_open_relative(
     };
     let options = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | kind;
     let mut handle = null_mut();
-    // Zero is a valid initial state for this output-only status block.
-    let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
-    // The name buffer, attributes and parent handle outlive this call.
-    let status = unsafe {
-        NtCreateFile(
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: The counted UTF-16 name, attributes, output storage and parent
+    // handle are live for the call. A successful open transfers a fresh handle.
+    unsafe {
+        let status = NtCreateFile(
             &raw mut handle,
             access,
             &raw const attributes,
@@ -194,17 +211,16 @@ fn nt_open_relative(
             options,
             null(),
             0,
-        )
-    };
-    if status < 0 {
-        let code = unsafe { RtlNtStatusToDosError(status) };
-        return Err(io::Error::from_raw_os_error(code.cast_signed()));
+        );
+        if status < 0 {
+            let code = RtlNtStatusToDosError(status);
+            return Err(io::Error::from_raw_os_error(code.cast_signed()));
+        }
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::other("invalid handle returned"));
+        }
+        Ok(File::from(OwnedHandle::from_raw_handle(handle)))
     }
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::other("invalid handle returned"));
-    }
-    // NtCreateFile succeeded and transferred ownership of a fresh handle.
-    Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
 }
 
 fn probe_relative(parent: &File, name: &str) -> io::Result<Option<File>> {
@@ -226,21 +242,23 @@ fn probe_relative(parent: &File, name: &str) -> io::Result<Option<File>> {
     }
 }
 
+const DIRECTORY_ENTRY_ALIGNMENT: usize = 8;
+
 fn listing_bounded(
     dir: &File,
     max_entries: usize,
     bound_err: &'static str,
 ) -> Result<Vec<(String, u32)>> {
-    let mut buffer = vec![0u64; 8192];
-    let capacity = buffer.len() * size_of::<u64>();
-    let header = size_of::<FILE_FULL_DIR_INFO>();
-    let name_offset = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+    const CAPACITY: usize = 65_536;
+    let mut storage = vec![0u8; CAPACITY + DIRECTORY_ENTRY_ALIGNMENT - 1];
+    let aligned_start = storage.as_ptr().align_offset(DIRECTORY_ENTRY_ALIGNMENT);
+    let buffer = &mut storage[aligned_start..][..CAPACITY];
+    let capacity_u32 = u32::try_from(buffer.len()).expect("buffer length fits in u32");
     let mut found = Vec::new();
     let mut class = FileFullDirectoryRestartInfo;
     loop {
-        // The aligned buffer receives a chain of variable-length directory records.
-        let capacity_u32 =
-            u32::try_from(capacity).map_err(|_| Failure::Check("media_inventory"))?;
+        // SAFETY: The live directory handle and aligned buffer match the
+        // directory information class, and the buffer length is exact.
         let ok = unsafe {
             GetFileInformationByHandleEx(
                 dir.as_raw_handle(),
@@ -257,48 +275,99 @@ fn listing_bounded(
             return Err(Failure::Check("media_inventory"));
         }
         class = FileFullDirectoryInfo;
-        let mut offset = 0usize;
+        let mut entries: &[u8] = buffer;
         loop {
-            check(
-                offset + header <= capacity && offset.is_multiple_of(size_of::<u64>()),
-                "media_inventory",
-            )?;
-            // The record starts inside the buffer at an 8-byte boundary.
-            let entry = unsafe {
-                &*buffer
-                    .as_ptr()
-                    .add(offset / size_of::<u64>())
-                    .cast::<FILE_FULL_DIR_INFO>()
-            };
-            let length = entry.FileNameLength as usize;
-            check(
-                offset + name_offset + length <= capacity && length.is_multiple_of(2),
-                "media_inventory",
-            )?;
-            // The UTF-16 name slice lies within the validated buffer bounds.
-            let units = unsafe {
-                std::slice::from_raw_parts(
-                    buffer
-                        .as_ptr()
-                        .cast::<u16>()
-                        .add(usize::midpoint(offset, name_offset)),
-                    length / 2,
-                )
-            };
-            let name = safe(String::from_utf16(units), "media_inventory")?;
+            let (name, attrs, next) = parse_directory_entry(entries)?;
             if name != "." && name != ".." {
                 check(found.len() < max_entries, bound_err)?;
-                found.push((name, entry.FileAttributes));
+                found.push((name, attrs));
             }
-            let next = entry.NextEntryOffset as usize;
             if next == 0 {
                 break;
             }
-            offset = offset
-                .checked_add(next)
-                .ok_or(Failure::Check("media_inventory"))?;
+            entries = &entries[next..];
         }
     }
+}
+
+fn parse_directory_entry(entries: &[u8]) -> Result<(String, u32, usize)> {
+    let header_size = size_of::<FILE_FULL_DIR_INFO>();
+    let header = entries
+        .get(..header_size)
+        .ok_or(Failure::Check("media_inventory"))?;
+    let read_u32 = |field: usize| {
+        u32::from_le_bytes(*header[field..].first_chunk().expect("field fits in header"))
+    };
+    let next = read_u32(std::mem::offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset)) as usize;
+    let entry = if next == 0 {
+        entries
+    } else {
+        check(
+            next >= header_size
+                && next.is_multiple_of(DIRECTORY_ENTRY_ALIGNMENT)
+                && next <= entries.len() - header_size,
+            "media_inventory",
+        )?;
+        &entries[..next]
+    };
+    let length = read_u32(std::mem::offset_of!(FILE_FULL_DIR_INFO, FileNameLength)) as usize;
+    let name_offset = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+    let name_bytes = entry[name_offset..]
+        .get(..length)
+        .ok_or(Failure::Check("media_inventory"))?;
+    let (units, remainder) = name_bytes.as_chunks::<2>();
+    check(remainder.is_empty(), "media_inventory")?;
+    let name = safe(
+        char::decode_utf16(units.iter().copied().map(u16::from_le_bytes)).collect(),
+        "media_inventory",
+    )?;
+    let attrs = read_u32(std::mem::offset_of!(FILE_FULL_DIR_INFO, FileAttributes));
+    Ok((name, attrs, next))
+}
+
+#[test]
+fn parse_directory_entry_rejects_overlapping_filename() {
+    let next_offset = std::mem::offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset);
+    let length_offset = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileNameLength);
+    let name_offset = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+    let name = "entry0";
+    let name_bytes: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let name_end = name_offset + name_bytes.len();
+    let next = name_end.next_multiple_of(DIRECTORY_ENTRY_ALIGNMENT);
+    let mut entries = vec![0; next + size_of::<FILE_FULL_DIR_INFO>()];
+    entries[next_offset..][..4].copy_from_slice(&u32::try_from(next).unwrap().to_le_bytes());
+    entries[length_offset..][..4]
+        .copy_from_slice(&u32::try_from(name_bytes.len()).unwrap().to_le_bytes());
+    entries[name_offset..name_end].copy_from_slice(&name_bytes);
+    assert_eq!(parse_directory_entry(&entries), Ok((name.into(), 0, next)));
+
+    let overlapping_length = u32::try_from(next - name_offset + 2).unwrap();
+    entries[length_offset..][..4].copy_from_slice(&overlapping_length.to_le_bytes());
+    assert_eq!(
+        parse_directory_entry(&entries),
+        Err(Failure::Check("media_inventory"))
+    );
+}
+
+#[test]
+fn listing_bounded_preserves_utf16_names_and_entry_limit() {
+    let fixture = tempfile::tempdir().unwrap();
+    let name = "Mixed-\u{1f4be}.qcow2";
+    std::fs::write(fixture.path().join(name), []).unwrap();
+    std::fs::create_dir(fixture.path().join("other")).unwrap();
+    let dir = open(fixture.path(), true, FILE_SHARE_READ | FILE_SHARE_WRITE).unwrap();
+
+    let entries: BTreeMap<_, _> = listing_bounded(&dir, 2, "entry_limit")
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[name] & FILE_ATTRIBUTE_DIRECTORY, 0);
+    assert_ne!(entries["other"] & FILE_ATTRIBUTE_DIRECTORY, 0);
+    assert_eq!(
+        listing_bounded(&dir, 1, "entry_limit"),
+        Err(Failure::Check("entry_limit"))
+    );
 }
 
 fn has_exact_leaf(file: &File, name: &str) -> bool {
@@ -320,106 +389,142 @@ fn has_exact_leaf(file: &File, name: &str) -> bool {
             .is_some_and(|leaf| leaf.iter().copied().eq(name.encode_utf16()))
 }
 
-fn current_user_sid_buffer() -> Result<Vec<usize>> {
+fn current_process_token() -> Result<OwnedHandle> {
     let mut raw_token: HANDLE = null_mut();
-    check(
-        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw_token) } != 0
-            && !raw_token.is_null()
-            && raw_token != INVALID_HANDLE_VALUE,
-        "owner_token",
-    )?;
-    // OpenProcessToken succeeded and transferred a fresh token handle.
-    let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
-    let mut needed = 0u32;
+    // SAFETY: The output pointer is writable. OpenProcessToken transfers
+    // ownership of a fresh token handle on success.
     unsafe {
+        check(
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw_token) != 0
+                && !raw_token.is_null()
+                && raw_token != INVALID_HANDLE_VALUE,
+            "owner_token",
+        )?;
+        Ok(OwnedHandle::from_raw_handle(raw_token))
+    }
+}
+
+fn query_token_user(token: &OwnedHandle, buffer: &mut [usize]) -> Result<(bool, u32)> {
+    let buffer_bytes = safe(u32::try_from(size_of_val(buffer)), "owner_token")?;
+    let output = if buffer.is_empty() {
+        null_mut()
+    } else {
+        buffer.as_mut_ptr().cast()
+    };
+    let mut written = 0u32;
+    // SAFETY: An empty buffer asks Windows for the size. Otherwise, the
+    // live token writes into the aligned buffer of the supplied length.
+    let ok = unsafe {
         GetTokenInformation(
             token.as_raw_handle(),
             TokenUser,
-            null_mut(),
-            0,
-            &raw mut needed,
-        );
-    }
-    check(needed > 0 && needed <= 65_536, "owner_token")?;
-    let words = (needed as usize).div_ceil(size_of::<usize>());
-    let mut buffer = vec![0usize; words];
-    let mut written = 0u32;
-    let buffer_bytes = u32::try_from(buffer.len() * size_of::<usize>())
-        .map_err(|_| Failure::Check("owner_token"))?;
-    check(
-        unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenUser,
-                buffer.as_mut_ptr().cast(),
-                buffer_bytes,
-                &raw mut written,
-            )
-        } != 0
-            && written as usize >= size_of::<TOKEN_USER>(),
-        "owner_token",
-    )?;
-    Ok(buffer)
-}
-
-fn user_sid(buffer: &[usize]) -> PSID {
-    // TokenUser data begins with a TOKEN_USER whose Sid points into `buffer`.
-    unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid }
-}
-
-/// Owner and DACL of the held object itself: owned by the current owner user,
-/// with allow entries only for that user, SYSTEM and Administrators.
-fn held_private(file: &File, owner: PSID) -> bool {
-    let mut actual_owner = null_mut();
-    let mut dacl = null_mut();
-    let mut descriptor = null_mut();
-    // The descriptor owns the returned owner and DACL pointers until LocalFree.
-    let status = unsafe {
-        GetSecurityInfo(
-            file.as_raw_handle(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &raw mut actual_owner,
-            null_mut(),
-            &raw mut dacl,
-            null_mut(),
-            &raw mut descriptor,
-        )
+            output,
+            buffer_bytes,
+            &raw mut written,
+        ) != 0
     };
-    if status != 0 {
-        return false;
-    }
-    let private = unsafe { private_descriptor(actual_owner, dacl, owner) };
-    unsafe { LocalFree(descriptor) };
-    private
+    Ok((ok, written))
 }
 
-unsafe fn private_descriptor(actual_owner: PSID, dacl: *const ACL, owner: PSID) -> bool {
-    // Caller keeps the owner SID and security descriptor alive for this call.
-    unsafe {
-        !actual_owner.is_null()
-            && EqualSid(actual_owner, owner) != 0
-            && !dacl.is_null()
-            && (0..u32::from((*dacl).AceCount)).all(|index| {
-                let mut ace = null_mut();
-                if GetAce(dacl, index, &raw mut ace) == 0 {
-                    return false;
-                }
-                let header = &*ace.cast::<ACE_HEADER>();
-                match header.AceType {
-                    // A deny entry grants nothing.
-                    1 => true,
-                    0 => {
-                        let allow = &*ace.cast::<ACCESS_ALLOWED_ACE>();
-                        let sid = std::ptr::addr_of!(allow.SidStart).cast_mut().cast();
-                        EqualSid(sid, owner) != 0
-                            || IsWellKnownSid(sid, WinLocalSystemSid) != 0
-                            || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
-                    }
-                    _ => false,
-                }
-            })
+struct CurrentUserSid {
+    buffer: Vec<usize>,
+}
+
+impl CurrentUserSid {
+    fn read() -> Result<Self> {
+        let token = current_process_token()?;
+        let (_, needed) = query_token_user(&token, &mut [])?;
+        check(needed > 0 && needed <= 65_536, "owner_token")?;
+        let words = (needed as usize).div_ceil(size_of::<usize>());
+        let mut buffer = vec![0usize; words];
+        let (ok, written) = query_token_user(&token, &mut buffer)?;
+        check(
+            ok && written as usize >= size_of::<TOKEN_USER>(),
+            "owner_token",
+        )?;
+        Ok(Self { buffer })
     }
+}
+
+struct FileSecurity {
+    descriptor: PSECURITY_DESCRIPTOR,
+    owner: PSID,
+    dacl: *mut ACL,
+}
+
+impl FileSecurity {
+    fn read(file: &File) -> Option<Self> {
+        let mut descriptor = null_mut();
+        let mut owner = null_mut();
+        let mut dacl = null_mut();
+        // SAFETY: The held file and output pointers are live for the call.
+        // The descriptor owns the returned SID and ACL.
+        let status = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &raw mut owner,
+                null_mut(),
+                &raw mut dacl,
+                null_mut(),
+                &raw mut descriptor,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        Some(Self {
+            descriptor,
+            owner,
+            dacl,
+        })
+    }
+
+    /// Require ownership by the current user and allow entries only for that
+    /// user, SYSTEM and Administrators.
+    fn is_private_to(&self, owner: &CurrentUserSid) -> bool {
+        // SAFETY: TokenUser data starts with an aligned TOKEN_USER, whose SID
+        // stays live in the token buffer. The descriptor owns the other SID,
+        // ACL and each ACE returned by GetAce for the duration of this check.
+        unsafe {
+            let owner = (*owner.buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            !self.owner.is_null()
+                && EqualSid(self.owner, owner) != 0
+                && !self.dacl.is_null()
+                && (0..u32::from((*self.dacl).AceCount)).all(|index| {
+                    let mut ace = null_mut();
+                    if GetAce(self.dacl, index, &raw mut ace) == 0 {
+                        return false;
+                    }
+                    let header = &*ace.cast::<ACE_HEADER>();
+                    match header.AceType {
+                        // A deny entry grants nothing.
+                        1 => true,
+                        0 => {
+                            let allow = &*ace.cast::<ACCESS_ALLOWED_ACE>();
+                            let sid = (&raw const allow.SidStart).cast_mut().cast();
+                            EqualSid(sid, owner) != 0
+                                || IsWellKnownSid(sid, WinLocalSystemSid) != 0
+                                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                        }
+                        _ => false,
+                    }
+                })
+        }
+    }
+}
+
+impl Drop for FileSecurity {
+    fn drop(&mut self) {
+        // SAFETY: GetSecurityInfo allocates the descriptor for LocalFree.
+        // LocalFree accepts null when no descriptor was acquired.
+        unsafe { LocalFree(self.descriptor) };
+    }
+}
+
+fn held_private(file: &File, owner: &CurrentUserSid) -> bool {
+    FileSecurity::read(file).is_some_and(|security| security.is_private_to(owner))
 }
 
 fn verify_native_lease(
@@ -428,7 +533,7 @@ fn verify_native_lease(
     dir: &File,
     dir_id: &Identity,
     binding: &NativeBinding,
-    owner: PSID,
+    owner: &CurrentUserSid,
 ) -> Result<()> {
     let lease = match nt_open_relative(
         dir,
@@ -444,39 +549,14 @@ fn verify_native_lease(
         Err(_) => return Err(Failure::Check("native_lease_open")),
     };
     let handle = lease.as_raw_handle();
-    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
-    let mut standard = FILE_STANDARD_INFO::default();
-    let mut id = FILE_ID_INFO::default();
-    let file_type = unsafe { GetFileType(handle) };
-    let queried = unsafe {
-        GetFileInformationByHandleEx(
-            handle,
-            FileAttributeTagInfo,
-            (&raw mut tag).cast(),
-            u32::try_from(size_of::<FILE_ATTRIBUTE_TAG_INFO>()).expect("size fits in u32"),
-        ) != 0
-            && GetFileInformationByHandleEx(
-                handle,
-                FileStandardInfo,
-                (&raw mut standard).cast(),
-                u32::try_from(size_of::<FILE_STANDARD_INFO>()).expect("size fits in u32"),
-            ) != 0
-            && GetFileInformationByHandleEx(
-                handle,
-                FileIdInfo,
-                (&raw mut id).cast(),
-                u32::try_from(size_of::<FILE_ID_INFO>()).expect("size fits in u32"),
-            ) != 0
-    };
-    check(queried, "native_lease_identity")?;
+    let disk = is_disk(handle);
+    let FileIdentityInfo { tag, standard, id } =
+        file_identity_info(handle, "native_lease_identity")?;
     check(
         tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0,
         "native_lease_reparse",
     )?;
-    check(
-        file_type == FILE_TYPE_DISK && !standard.Directory,
-        "native_lease_kind",
-    )?;
+    check(disk && !standard.Directory, "native_lease_kind")?;
     check(!standard.DeletePending, "native_lease_delete_pending")?;
     check(standard.NumberOfLinks == 1, "native_lease_links")?;
     check(standard.EndOfFile == 0, "native_lease_length")?;
@@ -1375,7 +1455,7 @@ impl Ledger {
     fn verify_generation_dir(
         root_handle: &File,
         root_id: &Identity,
-        owner: PSID,
+        owner: &CurrentUserSid,
         name: &str,
         expected: &ExpectedGeneration<'_>,
     ) -> Result<(usize, usize)> {
@@ -1524,8 +1604,7 @@ impl Ledger {
         let root_handle = self.root_handle()?;
         let root_id = identity(root_handle.as_raw_handle(), true)?;
         let _ = identity(self.database.as_raw_handle(), false)?;
-        let owner_buf = current_user_sid_buffer()?;
-        let owner = user_sid(&owner_buf);
+        let owner = CurrentUserSid::read()?;
 
         // Enumerate the held root and refuse any activity sidecar before
         // querying SQLite, so a live rollback journal is classified cleanly as
@@ -1601,7 +1680,7 @@ impl Ledger {
             )?;
             check(seen_gens.insert(name.clone()), "duplicate_generation")?;
             let (dir_artifacts, dir_leases) =
-                Self::verify_generation_dir(root_handle, &root_id, owner, &name, expected)?;
+                Self::verify_generation_dir(root_handle, &root_id, &owner, &name, expected)?;
             seen_artifacts += dir_artifacts;
             seen_leases += dir_leases;
         }
