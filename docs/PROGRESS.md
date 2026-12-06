@@ -1,5 +1,3 @@
-# Arxcovo progress
-
 ## Ratchet batch 31 — exact main `ce729db4` (2026-12-06)
 
 This docs-only update records the 12 first-parent merges from `a1cf796e` through `ce729db4`, in exact main order. The last merged PR is #740 (`ce729db4`). Current main metrics: `unsafe_blocks` 1,122; Windows MSVC `clippy_pedantic_warnings` 127; `mutation_scopes` 38; `known_issue_weight` 53; `rust_files_over_2000_lines` 0. Linux runtime, KVM, cgroup2, ext4/quota/btrfs, and Sentinel remain **unverified on real hardware**. `cursor/grok-4.7` weekly usage limit resets in 4 days.
@@ -8,7 +6,7 @@ This docs-only update records the 12 first-parent merges from `a1cf796e` through
 | --- | --- | --- |
 | [#730](https://github.com/Dytschgo/arxcovo/pull/730) `a1cf796e` | Ratchet D wave 17: −13 Windows, −13 Linux, and −12 macOS pedantic warnings across 9 non-`vm/` files; Windows pedantic 165→152. | Codex `gpt-6.2-sol` high / independent Sol high R2 PASS (`c3d7c015`) |
 | [#729](https://github.com/Dytschgo/arxcovo/pull/729) `2a0e3f85` | Prep extracted inline tests from `local.rs`, reducing it from 1,957 to 1,145 lines for Slice F-2b headroom. | Codex `gpt-6.2-sol` high / independent Sol high R1 PASS (`a279d795`) |
-| [#732](https://github.com/Dytschgo/arxcovo/pull/732) `0aca31ae` | Docs Batch 30 (`#723`–`#726`). Docs-only; no experiment row. | Codex `gpt-6-luna` medium / independent Sol high R1 PASS (`2252813c`) |
+| [#732](https://github.com/Dytschgo/arxcovo/pull/732) `0aca31ae` | Docs Batch 30 (`#723`, `#722`, `#724`, `#725`, `#727`, `#728`, and `#726`). Docs-only; no experiment row. | Codex `gpt-6-luna` medium / independent Sol high R1 PASS (`2252813c`) |
 | [#731](https://github.com/Dytschgo/arxcovo/pull/731) `4e989544` | Ratchet U wave 11: −12 `unsafe_blocks` (1,154→1,142) across custody/C13/diagnostics/restart/issuance. | Codex `gpt-6.2-sol` high / independent Sol high R2 PASS (`d1ce707e`) |
 | [#734](https://github.com/Dytschgo/arxcovo/pull/734) `d17d3276` | Ratchet U wave 10: −9 `unsafe_blocks` (1,142→1,133) in `m3_activation_linux.rs`; refreshed C13 line pins. | Codex `gpt-6.2-sol` high / independent Sol high R2 PASS (`3afffba4`) |
 | [#733](https://github.com/Dytschgo/arxcovo/pull/733) `163eea0a` | Ratchet D wave 18: −71 Linux pedantic warnings in `exec/disposable`. | Codex `gpt-6.2-sol` high / independent Sol high R2 PASS (`27277d54`) |
