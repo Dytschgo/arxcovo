@@ -892,11 +892,15 @@ class MutationTests(unittest.TestCase):
         # Windows variant of one function differ only in their line.
         pattern = re.compile(exclude)
         for name in (f"{path}:1459:9: replace custody::private -> Result<()> with Ok(())",
+                     f"{path}:1462:58: replace & with | in custody::private",
                      f"{path}:1404:70: replace | with & in custody::read_only"):
             with self.subTest(excluded=name):
                 self.assertTrue(pattern.search(name))
         for name in (f"{path}:1475:9: replace custody::private -> Result<()> with Ok(())",
                      f"{path}:1438:45: replace | with & in custody::directory",
+                     f"{path}:1559:9: replace custody::directory_identity -> Result<FileIdentity> "
+                     "with Ok(Default::default())",
+                     f"{path}:1590:9: replace custody::identity -> Result<FileIdentity> with Ok(Default::default())",
                      f"{path}:14040:9: replace Held::verify -> Result<(), HeldError> with Ok(())",
                      f"crates/arxd/src/vm/other.rs:1404:9: replace f -> bool with true"):
             with self.subTest(kept=name):
@@ -1188,7 +1192,7 @@ class MutationTests(unittest.TestCase):
         spec = SCOPES["public-egress"]
         (path,) = spec["files"]
         check_inactive(spec)
-        self.assertEqual(inactive_lines(spec), [1404, 1427, 1459, 1536, 1541, 1582])
+        self.assertEqual(inactive_lines(spec), [1404, 1427, 1459, 1462, 1543, 1548, 1575])
         report = pin_report(spec)
         self.assertEqual(len(report), 7)
         self.assertEqual(report[0], f"{path}: file sha256 {spec['file_sha256']} pinned")
@@ -1294,7 +1298,7 @@ class MutationTests(unittest.TestCase):
                 1384, b"pub(super) mod custody {", b"#[strip_cfg] pub(super) mod custody {"),
             "one byte in an excluded line": edited(1404, b"O_NONBLOCK", b"O_NONBLOCX"),
             "one byte in a gate": edited(1457, b"cfg(unix)", b"cfg(unis)"),
-            "one byte in a closing brace line": edited(1592, b"}", b"} "),
+            "one byte in a closing brace line": edited(1585, b"}", b"} "),
             "a line inserted above": b"\n".join([*rows[:1300], b"", *rows[1300:]]),
             "CRLF line endings": reviewed.replace(b"\n", b"\r\n"),
             "truncated": b"\n".join(rows[:1500]),
@@ -1643,14 +1647,14 @@ class MutationTests(unittest.TestCase):
                 read_summary({**summary, key: value})
 
     def test_existing_scope_commands_stay_byte_identical(self):
-        # Recorded from main before library judges existed: a summary is read
-        # only against this exact command, so a drift would void every baseline.
+        # Existing integration-test scopes use these exact commands. Changing
+        # a scope's command, including a deliberate re-pin, resets its baseline.
         commands = {
             "vm-policy": "cargo mutants --no-shuffle --test-package arxd --file crates/arxd/src/vm/policy.rs "
                          "-o OUT --cargo-arg=--locked --cargo-arg=--test --cargo-arg=vm_policy",
             "public-egress": "cargo mutants --no-shuffle --test-package arxd --file "
                              "crates/arxd/src/vm/public_egress.rs --exclude-re "
-                             "^crates/arxd/src/vm/public_egress\\.rs:(1404|1427|1459|1536|1541|1582): -o OUT "
+                             "^crates/arxd/src/vm/public_egress\\.rs:(1404|1427|1459|1462|1543|1548|1575): -o OUT "
                              "--cargo-arg=--locked --cargo-arg=--test --cargo-arg=vm_public_egress "
                              "--cargo-arg=--test --cargo-arg=vm_public_egress_policy",
             "vm-paths": "cargo mutants --no-shuffle --test-package arxd --file crates/arxd/src/vm/paths.rs "

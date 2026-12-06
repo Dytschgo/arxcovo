@@ -1,5 +1,82 @@
 use super::*;
 
+#[test]
+fn custody_distinguishes_file_and_directory_handles() {
+    use std::fs;
+
+    #[cfg(unix)]
+    let fixture = fixtures::private_dir();
+    #[cfg(windows)]
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("policy.txt");
+    fs::write(&path, b"policy").unwrap();
+    let directory = custody::directory(fixture.path()).unwrap();
+    let file = custody::read_only(&path).unwrap();
+
+    let directory_id = custody::directory_identity(&directory).unwrap();
+    assert_eq!(
+        custody::directory_identity(&custody::directory(fixture.path()).unwrap()).unwrap(),
+        directory_id
+    );
+    let file_id = custody::identity(&file).unwrap();
+    assert_eq!(file_id.volume, directory_id.volume);
+    assert_ne!(file_id.file, directory_id.file);
+    assert!(custody::directory_identity(&file).is_err());
+    assert_eq!(
+        custody::identity(&directory).unwrap_err().to_string(),
+        "single-link file required"
+    );
+}
+
+#[test]
+fn custody_rejects_both_names_of_a_hard_link() {
+    use std::fs;
+
+    #[cfg(unix)]
+    let fixture = fixtures::private_dir();
+    #[cfg(windows)]
+    let fixture = tempfile::tempdir().unwrap();
+    let original = fixture.path().join("policy.txt");
+    let alias = fixture.path().join("alias.txt");
+    fs::write(&original, b"policy").unwrap();
+    let original_id = custody::identity(&custody::read_only(&original).unwrap()).unwrap();
+
+    fs::hard_link(&original, &alias).unwrap();
+    for path in [&original, &alias] {
+        let file = custody::read_only(path).unwrap();
+        assert_eq!(
+            custody::identity(&file).unwrap_err().to_string(),
+            "single-link file required"
+        );
+    }
+    fs::remove_file(alias).unwrap();
+    assert_eq!(
+        custody::identity(&custody::read_only(&original).unwrap()).unwrap(),
+        original_id
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn custody_rejects_group_or_other_permissions_on_owned_file() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let directory = fixtures::private_dir();
+    let fixture = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+    let file = fixture.as_file();
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    custody::private(file).unwrap();
+    for mode in [0o640, 0o604] {
+        file.set_permissions(fs::Permissions::from_mode(mode))
+            .unwrap();
+        assert_eq!(
+            custody::private(file).unwrap_err().to_string(),
+            "owner-only permissions required"
+        );
+    }
+}
+
 fn pin(byte: u8) -> ArtifactPin {
     ArtifactPin {
         size: 1000 + u64::from(byte),
@@ -1237,7 +1314,10 @@ mod fixtures {
             Security::{Authorization::*, *},
             System::Threading::{GetCurrentProcess, OpenProcessToken},
         };
-        // Test-only Win32 calls on owned buffers that outlive each use.
+        // SAFETY: The token query writes to aligned storage, which keeps the
+        // SID live. The converted SID text is NUL-terminated, and the
+        // descriptor stays live while its DACL is used. The path and SDDL
+        // are NUL-terminated and all out-pointers are writable.
         unsafe {
             let mut token = ptr::null_mut();
             assert_ne!(
