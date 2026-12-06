@@ -549,9 +549,11 @@ struct Fixture {
     backend: LinuxTest<Fence>,
 }
 
+const CLOCK_SHIFT: Duration = Duration::from_hours(1);
+
 impl Fixture {
     fn new() -> Self {
-        Self::at(Instant::now() + Duration::from_hours(1))
+        Self::at(Instant::now() + CLOCK_SHIFT)
     }
 
     fn at(monotonic: Instant) -> Self {
@@ -678,7 +680,7 @@ pub(in crate::vm) struct BridgeSession {
 
 impl BridgeSession {
     pub(in crate::vm) fn start(boot: BootIdentity) -> Self {
-        let mut fixture = Fixture::at(Instant::now());
+        let mut fixture = Fixture::at(Instant::now() + CLOCK_SHIFT);
         fixture.binding.owner.peer = boot.vm.owner;
         fixture.binding.subject.vm = boot.vm.vm_id;
         fixture.binding.subject.generation = boot.vm.generation;
@@ -707,7 +709,7 @@ impl BridgeSession {
         assert_eq!(witness.boot(), self.boot);
         let previous = {
             let mut state = self.fixture.fence.state();
-            state.now.monotonic = Instant::now();
+            state.now.monotonic = Instant::now() + CLOCK_SHIFT;
             state.snapshot.stamp.monotonic = state.now.monotonic;
             let stamp = state.snapshot.stamp;
             state.snapshot.idle.as_mut().unwrap().source_capture = stamp;
@@ -715,7 +717,7 @@ impl BridgeSession {
                 subject: self.fixture.binding.subject,
                 endpoint: ENDPOINTS.guest,
                 captured: Stamp {
-                    monotonic: observed,
+                    monotonic: observed + CLOCK_SHIFT,
                     utc_ms: None,
                 },
             });
