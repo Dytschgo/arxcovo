@@ -1,5 +1,7 @@
 # 0018: Owner CLI wiring (PR-D): routing, exit classes and client credentials
 
+> Historical implementation contract. [ADR 0094](0094-installing-owner-execution-accounts.md) supersedes references here to requiring a separate build account for supported owner profiles. Preserve this ADR's CLI and migration history; use ADR 0094 for current setup.
+
 Status: **accepted contract; implementation remains gated by brief §0**.
 
 S3 review clarification, 2026-11-12 (coordinator OpenAI / gpt-6.1-sol /

@@ -1,5 +1,7 @@
 # ADR 0054 — Dedicated Windows VM runtime
 
+> Historical qualification design. [ADR 0094](0094-installing-owner-execution-accounts.md) supersedes any separate Windows installing-owner build-account requirement. Runtime same-account trust, custody, resource limits and owner-host qualification controls remain in scope; they do not require another installing-owner account.
+
 The VM runtime is a separate foreground candidate for a dedicated local
 standard account. Its profile has distinct owner and supervisor SID pins,
 a bundle outside the managed volume and a state root inside it. The installed

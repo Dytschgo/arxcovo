@@ -1,12 +1,12 @@
 # Windows development host: one-time owner checklist
 
-Status: see the owner update below, which supersedes the dedicated-account steps for this PC for both M2 and M4. No administrator changes or real VM tests have been performed by agents. Complete the account steps before dedicated-account host acceptance, and the remaining steps before milestone 4 VM acceptance. Keep the existing Lab Manager installation, state and `agent-windows-test` VM untouched.
+Status: the 2026-11-23 owner update supersedes the separate-account checklist for this PC; the 2026-12-06 owner-account policy supersedes any remaining dedicated build-account setup requirement ([ADR 0094](adr/0094-installing-owner-execution-accounts.md)). Use the eligible installing owner's own login. No administrator changes or real VM tests have been performed by agents. Complete the host prerequisites below before milestone 4 VM acceptance. Keep the existing Lab Manager installation, state and `agent-windows-test` VM untouched.
 
-## Owner update 2026-11-23 (supersedes the dedicated-account steps below for this PC, for M2 and M4)
+## Owner update 2026-11-23 (historical local host facts; see current policy above)
 
 Relayed by the babysitter on the owner's behalf.
 
-- **Execution account.** The owner's current login is the Windows host execution account, using ADR 0029 `current_user` execution. Elevated, admin and SYSTEM tokens are still refused. No separate Windows host account is created. Agents may create their own guest OS users inside VMs.
+- **Execution account.** The owner's current login is the Windows host execution account, using ADR 0029 `current_user` execution. Elevated, admin and SYSTEM tokens are still refused. No separate Windows host build account is created or required. Agents may create guest OS users inside VMs.
 - **Scoped install permission.** Agents verify the M4 host prerequisites read-only first. If something is missing, they may install or enable only: Windows Hypervisor Platform/WHPX, QEMU, and the `D:\ArxcovoData` disk cap and reserve settings.
   - An interactive UAC step is recorded here with its exact command and asked of the owner once.
   - Existing VMs, including Hyper-V `agent-windows-test`, and their hypervisor settings are never touched, stopped or reconfigured; changes are additive only.
@@ -524,7 +524,7 @@ Existing Windows x64 profiles with no `expected_store` can continue to use `comp
 
 DPAPI ciphertext leaves must be ordinary, uncompressed files. Before upgrading an existing profile with NTFS-compressed ciphertext, stop the foreground and run `compact /u "<ciphertext-file-path>"` on each affected `.dpapi` leaf as its owner. This removes NTFS compression while preserving the ciphertext bytes, filename and enrolled reference. Disable inherited compression on the secret directory before provisioning new ciphertext files.
 
-## Owner actions (historical; superseded on this PC by the 2026-11-23 update above)
+## Owner actions (historical; superseded on this PC by the 2026-11-23 update and ADR 0094)
 
 Kept for reference only. On this PC the execution account is the owner's current login, and agents perform the WHPX, QEMU and disk-cap steps under the scoped exception above. Do not follow the dedicated-account or owner-install steps below here.
 
@@ -539,7 +539,7 @@ Kept for reference only. On this PC the execution account is the owner's current
 - [ ] Supply an official Windows 11 ISO and an official Ubuntu image/ISO through a local path accessible to the dedicated account. Do not commit installation media or license material. Windows-host Windows 11 guests are TEST VMs only; template installation uses the planned test-only TPM/Secure Boot bypass.
 - [ ] When a verified service installer is ready, the owner installs `arxd` with its protected service identity and configures the separate dedicated build account. The build account must not read or modify service configuration, agent credentials, private keys or the activity database. Grant only the specific logon rights required by the verified execution mechanism. Keep standard build rights selected by default. Agents must not silently fall back to the owner's login when dedicated-account execution fails. The platform identity-switching mechanism still needs implementation and verification; do not apply speculative privilege or service changes from research notes.
 
-## Agent verification after setup (historical; superseded on this PC by the 2026-11-23 update above)
+## Agent verification after setup (historical; superseded on this PC by the 2026-11-23 update and ADR 0094)
 
 Run these checks as the dedicated account, recording bounded outputs without credentials:
 
@@ -551,7 +551,7 @@ Run these checks as the dedicated account, recording bounded outputs without cre
 
 Sources: [QEMU WHPX prerequisites](https://www.qemu.org/docs/master/system/whpx.html), [Microsoft virtualization hardware requirements](https://learn.microsoft.com/windows-server/virtualization/hyper-v/host-hardware-requirements).
 
-## Owner-authorized M2 setup on this PC (2026-11-18; historical, superseded by the 2026-11-23 update above)
+## Owner-authorized M2 setup on this PC (2026-11-18; historical, superseded by the 2026-11-23 update and ADR 0094)
 
 Dylan has designated this Windows PC for applicable M2 native acceptance. Before
 agents run it, the owner must complete this short subset of the checklist above:

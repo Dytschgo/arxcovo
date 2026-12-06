@@ -45,8 +45,9 @@ existing activity and identity provenance.
 
 This decision changes the Windows host execution default only. Other OS account
 policies and optional Windows Admin support remain in the full v1 scope. The
-dedicated account/caps/reserves requirements for privileged native or real VM
-qualification are not removed by a user-level current-account preview.
+platform-specific native VM identity, custody, caps and reserves remain required
+for qualification; a separate installing-owner build account is not required
+under ADR 0094.
 
 ## Verification and delivery
 

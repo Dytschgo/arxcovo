@@ -1,6 +1,6 @@
 # Onboarding the Mac mini and the Linux host (owner runbook)
 
-Status: 2026-11-28. The runbook was written against main `4eb24e29` plus the
+Status: 2026-11-28 baseline, updated for [ADR 0094](adr/0094-installing-owner-execution-accounts.md). Use the installing owner's eligible account for setup; no separate standalone build account is required. Existing dedicated configurations remain compatible and are not converted automatically. The runbook was written against main `4eb24e29` plus the
 launchd parser and the Linux cluster owner commands (`service cluster-config`
 and the `service configure` cluster options). The pre-onboarding checklist
 below was checked against main `a6e7205c`, which includes ADR 0080. It covers
@@ -10,9 +10,18 @@ Every command was checked against the source named next to it. None of them
 has been run on either machine yet: real Mac mini and Linux host onboarding
 is **unverified on real hardware**. Record each real result in docs/PROGRESS.md.
 
-Steps marked **(admin)** need `sudo`. Everything else runs as your normal
-login. Never paste a password, token, join envelope or client file into chat,
-an issue, a command line or a log. Replace `<...>` placeholders with your own
+Steps marked **(admin)** need `sudo`; run them from the installing owner's
+eligible login. Linux owner-profile setup uses the existing non-root login. The
+installed Linux owner executor remains unavailable (`owner_session_absent`) until
+its authenticated backend is wired and reviewed. Linux owners may belong to `wheel`
+or `sudo`; future qualification must verify effective child `NoNewPrivileges` and
+that workload-side `sudo` and set-ID programs cannot elevate. Historical account-check
+rows below do not require a separate standalone build account; `arxcovo` remains
+only where a cluster-private role is explicitly named. Existing dedicated
+configurations remain compatible and do not migrate or fall back automatically.
+See [ADR 0094](adr/0094-installing-owner-execution-accounts.md). Everything else
+runs as your normal login. Never paste a password, token, join envelope or client
+file into chat, an issue, a command line or a log. Replace `<...>` placeholders with your own
 local values; do not commit them.
 
 ## What works today and what does not
@@ -20,17 +29,20 @@ local values; do not commit them.
 | Capability | Linux host | Mac mini | Source |
 | --- | --- | --- | --- |
 | Binary layout and `service install/start/stop/status/uninstall` | Implemented and unit tested | Implemented and unit tested; launchd absence pinned from hosted macOS evidence, loaded-job grammar synthetic | `service/owner_plan.rs`, `owner_unix.rs`, `owner_query.rs` |
-| `service configure` and `client-config new` | Implemented | Implemented; standard rights only | `service/owner_cli.rs`, `config.rs` |
+| `service configure` and `client-config new` | Linux owner profile is configurable; execution reports `owner_session_absent` | macOS owner profile unsupported; fresh onboarding stops before configure/client config | `service/owner_cli.rs`, `config.rs`, ADR 0091/0094 |
 | Local MCP (`arxd mcp-stdio`) to the installed service | Implemented | Implemented | `main.rs` |
-| Agent commands as the dedicated build account (installed service) | Not available: the installed executor is inert and reports `execution.available: false` | Not available: no macOS UID-sweep executor; post-v1 | `service/executor.rs` (`Execution::configured`) |
+| Agent commands in the owner profile (installed service) | Owner profile is configurable; execution remains unavailable with `owner_session_absent` until the authenticated owner backend is wired and reviewed | No reviewed owner executor is available | ADR 0091, ADR 0094, `service/executor.rs` |
 | Cluster join (join code, cluster CA, mutual TLS, Raft) | Implemented in source for Linux; foreground and supervised worker; container-tested only | **Not available**: the cluster runtime is Linux-only, and macOS refuses a `cluster` service setting | `service/cluster_runtime.rs`, `cluster/consensus/bound_start.rs`, `service/config.rs` |
 | Owner CLI that writes the cluster installation file and the service `cluster` setting | Supports foreground and installed systemd activation with standard rights (Linux step 6d). Installed onboarding is **unverified on real hardware** | Refused (`cluster-config-unsupported`, `service-config`) | `service/cluster_install.rs`, `cluster_runtime/install.rs`, `config.rs` |
 | Test VMs (QEMU/KVM on Linux, HVF on Mac) | M4 is Windows/WHPX first; Linux KVM path unverified | QEMU HVF and Apple Virtualization.framework guests: post-v1 | KICKOFF, ROADMAP |
 | Installed boot behaviour, real launchd/systemd output on these machines | **unverified on real hardware** | **unverified on real hardware** | ADR 0014 |
 
-So the first useful milestone on each machine is: the service installs, starts,
-reports `running`, and Claude Code reaches it through `mcp-stdio` with
-`list_hosts`. Agent command execution and multi-host joining follow later.
+Linux owner-profile configuration and lifecycle can be inspected, but command
+execution remains unavailable (`owner_session_absent`) until its backend is wired
+and qualified. A fresh Mac stops after an optional disabled service install: do
+not start it or connect MCP without an owner profile. Windows owner-profile
+execution follows the separate [G2 runbook](g2-acceptance.md) and remains
+**unverified on real hardware** until that owner-present acceptance passes.
 
 ## Before you start (both machines)
 
@@ -40,9 +52,7 @@ before `service install`, `service configure`, `service cluster-config`, or
 
 1. Download or build the `arxd` binary for the target from a reviewed main
    commit. Note the commit hash; you will record it with the result.
-2. Decide the build account name. This guide uses `arxcovo`, matching
-   [service-install.md](service-install.md). It must be a standard account,
-   never an administrator, and it must have no sudo rule.
+2. Use your own eligible installing-owner account for standalone service setup. Do not create a separate standalone build account. On Linux, `service configure --owner-account <your-login>` records the existing non-root owner profile under ADR 0091; agent execution remains unavailable with `owner_session_absent` until its backend is wired. No automatic conversion of a legacy dedicated configuration occurs. Cluster-private build roles later in this guide are distinct deployment roles and retain ADR 0046/0094 rules.
 3. Check reachability between the new host and an existing host. Over Tailscale
    (if both machines are in your tailnet):
 
@@ -63,8 +73,16 @@ before `service install`, `service configure`, `service cluster-config`, or
 
 ## Pre-onboarding read-only checklist
 
+The checklist preserves source-level checks for explicit legacy dedicated
+configurations and cluster deployment roles. For current standalone setup, check
+the installing owner's account; on Linux it must be the configured non-root owner
+from ADR 0091. Do not infer executor availability from passing account checks.
+
 Use this list on the Linux host and on the Mac mini before the owner commands
-that enforce these rules. Account and directory rows apply once those objects
+that enforce these rules. Rows naming `arxcovo` as a standalone build account are
+legacy-configuration checks; do not create that account for standalone owner
+execution. Rows for `arxd-cluster` and other cluster roles remain deployment-specific.
+Account and directory rows apply once those objects
 exist. The systemd unit and the launchd plist have one expectation before
 `service install` and another after it. Every command is read-only. Rows
 marked **(admin)** are privileged reads; they do not create, change, or
@@ -78,7 +96,8 @@ exact `arxd` failure. Owner failures print `arxd: <token>` on stderr and exit
 with the code in `service/owner_cli.rs`. Where the source has no token, the
 row says so and names the function that was checked. A row that names
 `service configure` or `service cluster-config` means the complete command in
-Linux host step 5, Linux host step 6c or step 6d, or Mac mini step 5. A
+Linux host step 5, Linux host step 6c or step 6d, or a retained legacy macOS
+configure operation (fresh Mac owner configuration is unsupported). A
 flag-less copy of either verb is a different failure: `owner_cli.rs` `parse`
 and `parse_cluster_config` print `arxd: usage` (exit 2). Real output on these
 two machines is **unverified on real hardware**.
@@ -135,11 +154,12 @@ Run the lookup for `arxcovo`, `arxd-cluster`, `arxd-operator`, and
   is the shell `account()` reads, is non-empty and does not end in `nologin`
   or `false`. `id <account>` shows that same UID. An empty files lookup
   beside an NSS line is an NSS-only account.
-- If wrong: for `arxcovo` or `<your-login>`, the complete command in Linux
-  host step 5 prints `arxd: service-identity` (exit 3). For `arxd-operator`,
-  that configure command has no token; the complete command in Linux host
-  step 6c prints `arxd: cluster-config-account` (exit 3). The same step 6c
-  token covers an invalid `arxd-cluster` or build account (`resolve`).
+- If wrong for `<your-login>`, Linux host step 5 refuses the standalone owner
+  identity with `arxd: service-identity` (exit 3). For cluster setup, step 6c
+  (`service cluster-config`) reports `arxd: cluster-config-account` (exit 3)
+  if it cannot resolve an eligible `arxcovo`, `arxd-cluster`, `arxd-operator`,
+  or cluster MCP login. Once step 6c succeeds, step 6d configures the
+  cluster service with the standard-rights build profile.
 
 **Build account and `arxd-cluster` are outside `sudo`, `wheel`, and GID 0.**
 
@@ -149,13 +169,12 @@ Run the lookup for `arxcovo`, `arxd-cluster`, `arxd-operator`, and
   exists, neither list contains that line's field 3. Ubuntu and Debian often
   have no `wheel` group; a missing `wheel` line is the prepared case
   (`getgrnam_r` treats a missing group as not administrative).
-- If wrong: the complete command in Linux host step 6c prints
-  `arxd: cluster-config-account` (exit 3). An administrative build account
-  on the complete step 5 command with `--rights standard` prints
-  `arxd: service-rights` (exit 3), from `config.rs` `execution_preflight`.
-  An administrative `arxd-cluster` on the complete step 6d command, which
-  repeats step 5 with the cluster options, prints `arxd: service-identity`
-  (exit 3), from `config.rs` `from_request`.
+- If either `arxcovo` or `arxd-cluster` is administrative, step 6c reports
+  `arxd: cluster-config-account` (exit 3). Correct the account and rerun
+  step 6c before configuring the standard-rights cluster service with
+  `--build-account arxcovo` in step 6d. Standalone step 5 checks the eligible
+  installing owner, who may belong to `sudo` or `wheel` under the
+  standard-rights owner profile.
 
 **`arxd-cluster` primary GID matches the installation file.**
 
@@ -251,7 +270,7 @@ Run the lookup for `arxcovo`, `arxd-cluster`, `arxd-operator`, and
 
 - Command: `getent passwd arxcovo`
 - Expected: field 6, the home directory, is outside `/home`. This guide uses
-  `/var/lib/arxcovo-build`. The standard-rights drop-in sets `ProtectHome=yes`
+  `/var/lib/arxcovo-cluster-build`. The standard-rights drop-in sets `ProtectHome=yes`
   (`packaging/linux/50-arxcovo-standard-rights.conf`, ADR 0009), which hides
   `/home` from the service and from build children.
 - If wrong: home placement under `/home` has no owner-CLI token. A build
@@ -280,6 +299,12 @@ Run the lookup for `arxcovo`, `arxd-cluster`, `arxd-operator`, and
 
 #### Mac mini
 
+Setup commands use the installing owner's eligible login. There is no reviewed
+macOS owner executor in this release, so do not provision a separate build
+account or treat service configuration/status as execution acceptance. The
+account identity checks that follow are historical dedicated-config compatibility
+checks only.
+
 **UID, primary group, shell, generated UID, and local directory node.**
 
 - Command: `id <account>` and
@@ -295,7 +320,7 @@ Run the lookup for `arxcovo`, `arxd-cluster`, `arxd-operator`, and
   same read are still the record to compare. `id` shows the same UID.
   `classify` also refuses a name that starts with `_`, the name `root`, an
   empty name, and a name that contains a control character or `:`.
-- If wrong: the complete command in Mac mini step 5 prints
+- If wrong: a retained legacy macOS configure operation prints
   `arxd: service-identity` (exit 3). The complete macOS cluster-config
   command prints `arxd: cluster-config-unsupported` (exit 7) before it
   observes any account. This host has no operator account, so an operator
@@ -307,7 +332,7 @@ Run the lookup for `arxcovo`, `arxd-cluster`, `arxd-operator`, and
   `dseditgroup -o checkmember -m arxcovo admin` and `id arxcovo`
 - Expected: `PrimaryGroupID: 80`. `dseditgroup` reports that `arxcovo` is not
   a member of `admin`. `id arxcovo` omits `admin`, gid 80, `wheel`, and gid 0.
-- If wrong: membership of `admin` on the complete Mac mini step 5 command
+- If wrong: membership of `admin` on a retained legacy macOS configure operation
   (`--rights standard`) prints `arxd: service-rights` (exit 3). Primary GID
   0, or a GID 80 group that is not named `admin`, prints
   `arxd: service-identity` (exit 3). Supplementary `wheel` membership is a
@@ -318,7 +343,7 @@ Run the lookup for `arxcovo`, `arxd-cluster`, `arxd-operator`, and
 - Command: `id -u arxcovo` and `id -u <your-login>`
 - Expected: two different decimal UIDs, each at least 501, below 2147483647,
   and not 65534.
-- If wrong: the complete command in Mac mini step 5 prints
+- If wrong: the retained legacy macOS configure command prints
   `arxd: service-identity` (exit 3). `validate_inventory` compares
   `w.client.identity` with `w.build_account.identity` on every platform,
   including macOS, and returns `Error::Identity` when they are equal. A
@@ -471,7 +496,7 @@ object. A cluster leaf whose object is in an ordinary prefix is refused.
 An ordinary root that exists is refused when its own object equals a
 protected path or one of that path's ancestors: that is an ordinary
 endpoint aliasing a protected cluster component. Step 6c does
-not observe `/var/lib/arxcovo-build/work`. `publish` leaves that workspace
+not observe `/var/lib/arxcovo-cluster-build/work`. `publish` leaves that workspace
 for step 6d.
 
 Stat the leaves, the installation file, the custody parent, and the
@@ -519,13 +544,13 @@ acceptable.
   is the prefix `Child::qualify_parent` adds. Step 6c does not observe it.
 
   ```sh
-  sudo namei -l /var/lib/arxcovo-build/work
+  sudo namei -l /var/lib/arxcovo-cluster-build/work
   sudo stat -c '%F %d:%i %n' \
     / \
     /var \
     /var/lib \
-    /var/lib/arxcovo-build \
-    /var/lib/arxcovo-build/work
+    /var/lib/arxcovo-cluster-build \
+    /var/lib/arxcovo-cluster-build/work
   ```
 
 - Expected: each `readlink -f` line for a path that exists is that same
@@ -546,12 +571,12 @@ acceptable.
   `/run/arxcovo`, `/usr/local/libexec/arxcovo`, or the ancestors of those
   roots. No existing ordinary root's own `device:inode` equals a protected
   path or one of that path's ancestors, including `pki` and the
-  installation file. Before step 6d, `/var/lib/arxcovo-build/work` and
+  installation file. Before step 6d, `/var/lib/arxcovo-cluster-build/work` and
   every ancestor in that second command are real directories on the same
   terms: `namei -l` shows `d`, not `l`, on every component, and `stat` prints
   `directory`. No protected path's `device:inode` (the installation file,
   the six private leaves, or `control`) equals any line of that second
-  `stat`, including `/var/lib/arxcovo-build`, and the workspace's own
+  `stat`, including `/var/lib/arxcovo-cluster-build`, and the workspace's own
   `device:inode` does not equal a protected path or one of its ancestors.
   `/`, `/var`, and `/var/lib` may
   still match the cluster prefix. `/var/lib/arxcovo-cluster` does not overlap
@@ -568,7 +593,7 @@ acceptable.
   whose device/inode differs between the cluster walk and the ordinary
   walk, prints `arxd: cluster-config-layout` (exit 3) from `vetted_layout`
   and `OrdinaryRoots::disjoint`. Step 6c does not observe the build workspace.
-  Before step 6d, a missing `/var/lib/arxcovo-build/work`, or a symlink on
+  Before step 6d, a missing `/var/lib/arxcovo-cluster-build/work`, or a symlink on
   it or an ancestor, fails `NativeResolver::workspace_safe` in
   `ServiceConfig::from_request`, and the complete step 6d command prints
   `arxd: service-workspace` (exit 3) before cluster preflight. With a real
@@ -915,18 +940,9 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`):
 | Local endpoint | `/run/arxcovo/arxd.sock` (systemd creates `/run/arxcovo` at each start) |
 
 1. Confirm systemd is new enough: `systemctl --version` must show 254 or later.
-2. **(admin)** Create the build account and its workspace (home outside
-   `/home`, because the drop-in hides `/home` from builds):
+2. Configure the existing owner's non-root profile. The profile name must resolve through the protected local account checks described in ADR 0091. The root supervisor remains separate from the workload account; execution reports `owner_session_absent` until the installed owner backend is implemented and reviewed. Do not create a separate standalone build account:
 
-   ```sh
-   sudo useradd --create-home --home-dir /var/lib/arxcovo-build --shell /bin/sh arxcovo
-   sudo -u arxcovo mkdir /var/lib/arxcovo-build/work
-   ```
-
-   Do not use `--system` or a `nologin` shell. The native account lookup
-   (`service/native_unix.rs` `account`) accepts only UIDs of 1000 or more with
-   a login shell, so `service configure` would refuse such an account with
-   `service-identity`. The password stays locked; never add a sudo rule.
+   The owner profile requires a local non-root login with a valid shell; membership in `wheel` or `sudo` is allowed for the owner. The root supervisor remains separate from the workload account. Before Linux owner execution can be reported available, qualify effective child `NoNewPrivileges` and prove workload-side `sudo` and set-ID programs cannot elevate.
 
 3. **(admin)** Install the binary and register the service. Install never
    starts the daemon and leaves it off at boot.
@@ -946,16 +962,21 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`):
 5. **(admin)** Configure, start and check:
 
    ```sh
-   sudo /usr/local/libexec/arxcovo/arxd service configure --build-account arxcovo --client-account <your-login> --rights standard --workspace /var/lib/arxcovo-build/work --env PATH=/usr/local/bin:/usr/bin:/bin --env HOME=/var/lib/arxcovo-build --agent claude-code=<hash>
+   sudo /usr/local/libexec/arxcovo/arxd service configure --owner-account <your-login> --client-account <your-login> --rights standard --workspace <owner-workspace> --env PATH=/usr/local/bin:/usr/bin:/bin --env HOME=<owner-home> --agent claude-code=<hash>
    sudo /usr/local/libexec/arxcovo/arxd service start
    sudo /usr/local/libexec/arxcovo/arxd service status
    ```
 
-   `status` prints one token: `running`, `starting`, `stopping`, `stopped`,
+   The owner profile is configurable, but `execution.available` remains false with
+   `owner_session_absent` until the authenticated owner executor is wired and
+   reviewed. `status` prints one token: `running`, `starting`, `stopping`, `stopped`,
    `failed` or `not-installed`. Errors print `arxd: <token>` with a fixed exit
    code; see [service-install.md](service-install.md). Add `--env
-   CARGO_HOME=...` and `--env RUSTUP_HOME=...` once tools are installed for
-   `arxcovo`.
+   CARGO_HOME=...` and `--env RUSTUP_HOME=...` for the installing owner. This
+   standalone owner profile cannot be combined with cluster settings. If this
+   host will run the installed cluster service, skip this entire standalone
+   configure/start/status block. Complete the separate cluster provisioning,
+   configuration, and lifecycle path in steps 6a–6e instead.
 
 6. **Cluster setup (Linux only).** The cluster runtime is Linux-only, so the
    first Linux host creates the cluster (the *founder*). A later Linux host
@@ -967,20 +988,29 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`):
    | Daemon | `arxd-cluster` (fixed name) | own primary group, not in `sudo`/`wheel` (`Child::spawn`) |
    | Operator | `arxd-operator` | member of the control group `arxd-control` |
    | Agent (local MCP) | `<your-login>` | not in `arxd-control` |
-   | Build | `arxcovo` | not in `arxd-control`, not an administrator |
+   | Cluster build worker | `arxcovo` | cluster-private deployment role, not in `arxd-control`, not an administrator |
 
    Every account needs a UID of 1000 or more and a login shell. The native
    account lookup (`service/native_unix.rs` `account`) refuses system accounts
    and `nologin`/`false` shells. `useradd` leaves the password locked unless
    you set one.
 
-   a. **(admin)** Create the control group and the two cluster accounts:
+   a. **(admin)** Create the control group and cluster-private service
+      accounts, including the isolated cluster build worker. Do this only for
+      the installed cluster deployment; it is not standalone host provisioning.
 
       ```sh
       sudo groupadd arxd-control
+      sudo useradd --user-group --create-home --home-dir /var/lib/arxcovo-cluster-build --shell /bin/sh arxcovo
+      sudo install -d -o arxcovo -g arxcovo -m 0700 /var/lib/arxcovo-cluster-build/work
       sudo useradd --user-group --create-home --shell /bin/sh arxd-cluster
       sudo useradd --user-group --create-home --shell /bin/bash --groups arxd-control arxd-operator
       ```
+
+      Keep `arxcovo` out of `sudo`, `wheel`, and administrative groups. Install
+      only reviewed tools that the cluster worker needs. This account is a
+      cluster-private execution role retained by ADR 0094, not the standalone
+      installing-owner profile.
 
    b. **(admin)** Create the private layout. Keep it outside `/home`, because
       the service drop-in hides `/home`. Keep it outside `/etc/arxcovo` and
@@ -1077,24 +1107,74 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`):
       macOS and Windows. A malformed command line prints `arxd: usage`
       (exit 2).
 
-   d. <a id="linux-step-6d"></a>**(admin) Start the installed cluster service.** Stop the service if
-      it is running. Repeat your step 5 `service configure` command with
-      these two options appended:
+   d. <a id="linux-step-6d"></a>**(admin) Configure and start the installed cluster service.** Do not append cluster flags to step 5's `--owner-account` profile; the CLI rejects that combination. If an owner profile is already installed, first follow [Profile and identity changes](service-install.md#profile-and-identity-changes) to uninstall it and remove its retained config. Stop the service if it is running, then use this separate cluster-private `--build-account` profile with both cluster options. Use `create-founder` on the founder and `join` on the joiner:
+
+      Founder configure command:
 
       ```sh
-      --cluster-config /etc/arxcovo-cluster/cluster.json --cluster-intent create-founder
+      sudo /usr/local/libexec/arxcovo/arxd service configure \
+        --build-account arxcovo --client-account <your-login> --rights standard \
+        --workspace /var/lib/arxcovo-cluster-build/work \
+        --env PATH=/usr/local/bin:/usr/bin:/bin \
+        --env HOME=/var/lib/arxcovo-cluster-build --agent claude-code=<hash> \
+        --cluster-config /etc/arxcovo-cluster/cluster.json \
+        --cluster-intent create-founder
       ```
 
-      Then start the service:
+      Joiner configure command:
+
+      ```sh
+      sudo /usr/local/libexec/arxcovo/arxd service configure \
+        --build-account arxcovo --client-account <your-login> --rights standard \
+        --workspace /var/lib/arxcovo-cluster-build/work \
+        --env PATH=/usr/local/bin:/usr/bin:/bin \
+        --env HOME=/var/lib/arxcovo-cluster-build --agent claude-code=<hash> \
+        --cluster-config /etc/arxcovo-cluster/cluster.json \
+        --cluster-intent join
+      ```
+
+      Then start and check the service:
 
       ```sh
       sudo /usr/local/libexec/arxcovo/arxd service start
       sudo /usr/local/libexec/arxcovo/arxd service status
       ```
 
-      Use `join` on a joiner. After the first successful founder start or
-      join, stop the service and repeat `configure` with `recover-founder`
-      or `recover-joiner` before starting it again.
+      After this first service start, complete step 6e. Only after founder
+      initialization or join succeeds, return here to recover the installed
+      cluster profile. Do not invoke standalone step 5. Stop the service,
+      configure the same cluster profile with the recovery intent for this
+      host, then start and check it again:
+
+      Founder recovery commands:
+
+      ```sh
+      sudo /usr/local/libexec/arxcovo/arxd service stop
+      sudo /usr/local/libexec/arxcovo/arxd service configure \
+        --build-account arxcovo --client-account <your-login> --rights standard \
+        --workspace /var/lib/arxcovo-cluster-build/work \
+        --env PATH=/usr/local/bin:/usr/bin:/bin \
+        --env HOME=/var/lib/arxcovo-cluster-build --agent claude-code=<hash> \
+        --cluster-config /etc/arxcovo-cluster/cluster.json \
+        --cluster-intent recover-founder
+      sudo /usr/local/libexec/arxcovo/arxd service start
+      sudo /usr/local/libexec/arxcovo/arxd service status
+      ```
+
+      For a joiner, use this recovery configure command instead:
+
+      ```sh
+      sudo /usr/local/libexec/arxcovo/arxd service stop
+      sudo /usr/local/libexec/arxcovo/arxd service configure \
+        --build-account arxcovo --client-account <your-login> --rights standard \
+        --workspace /var/lib/arxcovo-cluster-build/work \
+        --env PATH=/usr/local/bin:/usr/bin:/bin \
+        --env HOME=/var/lib/arxcovo-cluster-build --agent claude-code=<hash> \
+        --cluster-config /etc/arxcovo-cluster/cluster.json \
+        --cluster-intent recover-joiner
+      sudo /usr/local/libexec/arxcovo/arxd service start
+      sudo /usr/local/libexec/arxcovo/arxd service status
+      ```
 
       The standard-rights drop-in grants the parent `CAP_SETUID CAP_SETGID
       CAP_CHOWN`. The worker reads the `0600` cluster file and searches the
@@ -1108,8 +1188,10 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`):
       checks. If the start fails, inspect `journalctl -u arxd`. The owner
       command can report `service-manager` (exit 1) after enabling start at
       boot. Run `sudo /usr/local/libexec/arxcovo/arxd service stop` to turn
-      off start at boot. Correct the settings or repeat step 5
-      `configure` without the two cluster options to remove the setting.
+      off start at boot. Do not use standalone step 5 to repair or remove this
+      cluster profile. For a deliberate profile change, follow [Profile and
+      identity changes](service-install.md#profile-and-identity-changes) and
+      retain cluster data separately from the service configuration.
 
       For foreground diagnostics, run the daemon as the cluster account
       with the same file and intent. Stop it with Ctrl-C (SIGINT).
@@ -1153,119 +1235,64 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`, ADR 0015):
 | Config | `/Library/Application Support/Arxcovo/config/arxd.json` |
 | State | `/Library/Application Support/Arxcovo/state` |
 | Log | `/Library/Logs/Arxcovo/arxd.log` |
-| Local endpoint | `/Library/Application Support/Arxcovo/run/arxd.sock` (the service creates `run`) |
+| Local endpoint | `/Library/Application Support/Arxcovo/run/arxd.sock` |
 
-1. **(admin)** Create a **standard** user `arxcovo` in System Settings › Users
-   & Groups and a workspace folder under its home. Do not add it to `admin`
-   or give it a sudoers rule; macOS supports standard rights only.
-2. **(admin)** Install the binary:
+macOS does not support the installing-owner profile in this release. Do not
+create a dedicated `arxcovo` account for a fresh host. Existing explicit legacy
+configurations retain their meaning and are not migrated automatically; that
+legacy path is separate from new owner-profile onboarding.
+
+If a non-executing service-layout inspection is required, use the installing
+owner's own login for setup and keep the job stopped:
+
+1. **(admin)** Install the reviewed binary at the fixed path and register the
+   launchd job. `service install` leaves it disabled and does not start it.
 
    ```sh
    sudo install -d -o root -g wheel -m 0755 "/Library/Application Support/Arxcovo/libexec"
    sudo install -o root -g wheel -m 0755 arxd "/Library/Application Support/Arxcovo/libexec/arxd"
-   ```
-
-   `/Library/Application Support/Arxcovo` must stay `0755` so your login can
-   reach the endpoint folder. If Gatekeeper quarantines a downloaded binary,
-   inspect it before clearing the attribute yourself.
-3. **(admin)** Register the daemon. Install first checks that the job is not
-   loaded, runs `launchctl disable system/com.arxcovo.arxd`, then writes the
-   plist, and finally confirms that `launchctl print` reports the job absent
-   (`owner_plan.rs`). It does not load or start it.
-
-   ```sh
    sudo "/Library/Application Support/Arxcovo/libexec/arxd" service install
    ```
 
-4. As yourself, **without sudo**:
+2. **Stop here for a fresh Mac host.** Do not configure an owner or dedicated
+   build account, run `service start`, create an MCP client file, or connect
+   Claude Code. There is no reviewed macOS owner executor, so installation or
+   status cannot establish command execution. Leave the job disabled until a
+   reviewed owner-profile implementation is delivered.
 
-   ```sh
-   "/Library/Application Support/Arxcovo/libexec/arxd" client-config new --principal claude-code --out "$HOME/.arxcovo/client.json"
-   ```
+3. For an already configured legacy installation, preserve its existing
+   configuration and identity. Do not auto-convert it to an owner profile or
+   create a replacement account. Legacy configurations retain their existing
+   compatibility meaning; they are not a new-host setup route.
 
-5. **(admin)** Configure, start and check:
+## Connect Claude Code (Linux; Windows through G2)
 
-   ```sh
-   sudo "/Library/Application Support/Arxcovo/libexec/arxd" service configure --build-account arxcovo --client-account <your-login> --rights standard --workspace <arxcovo-workspace> --env PATH=/usr/bin:/bin:/usr/sbin:/sbin --env HOME=<arxcovo-home> --agent claude-code=<hash>
-   sudo "/Library/Application Support/Arxcovo/libexec/arxd" service start
-   sudo "/Library/Application Support/Arxcovo/libexec/arxd" service status
-   ```
-
-   `start` runs `launchctl enable system/com.arxcovo.arxd` and then
-   `launchctl bootstrap system /Library/LaunchDaemons/com.arxcovo.arxd.plist`
-   when the job is not loaded. macOS status tokens: `not-installed`,
-   `stopped`, `starting` (`spawn scheduled` or `starting`), `running`.
-   `stopped` is ambiguous on purpose: it covers both a job that is not loaded
-   while the matching plist is installed, and a loaded job whose launchd state
-   is `not running` or `waiting`. The parser does not read launchd's last exit
-   code, so `stopped` says nothing about why the daemon is not running.
-
-   If `status` keeps printing `stopped` after `start`, the job is probably
-   loaded but not running: `start` skips `bootstrap` for a loaded job. Run
-   `service stop` and then `service start`, and check
-   `/Library/Logs/Arxcovo/arxd.log` for why it exited.
-
-   If `status` prints `arxd: service-manager` while the job is loaded, the real
-   `launchctl print` output did not match the synthetic loaded grammar; status
-   changes nothing. `stop` and `uninstall` re-query launchd at several points.
-   A failure at the first query changes nothing, but a later failure can leave
-   a partial stop: `disable` may already have run (the job will not start at
-   boot), or `bootout` may already have stopped the job while the plist stays
-   in place. Rerunning the same command is safe once the cause is fixed.
-   Report the macOS version; the fix is a reviewed fixture, not a manual
-   workaround.
-
-   `arxd: service-foreign-registration` has two sources (`owner_unix.rs`
-   `observe`). The first is an opened file at
-   `/Library/LaunchDaemons/com.arxcovo.arxd.plist` whose bytes differ from
-   Arxcovo's plist, or that fails the file-protection check even when its
-   bytes match. The opened descriptor must be a regular file on a local
-   filesystem with one hard link, owner and group `root:wheel`, mode `0644`,
-   no ACL entries, and readable within the size limit. An opened file with
-   a wrong mode such as `0600`, the wrong owner or group, or an opened
-   non-regular descriptor reports `service-foreign-registration`. A path that
-   fails `open` itself, other than a missing file (`ENOENT`), reports
-   `service-permissions`, including a symlink (`O_NOFOLLOW`) and a
-   Unix-domain socket. The second source is a launchd job with this label
-   whose recognized `launchctl print` output (recognized structure and
-   state, `owner_query.rs:396`) has a plist path, program, or arguments
-   that differ from Arxcovo's. Unrecognized structure or state reports
-   `service-manager` once the query is reached. Only `status` is
-   strictly read-only. The other verbs check first and change nothing when
-   that first check reports it, but they check again later (`owner_plan.rs`),
-   and nothing is rolled back: `install` can report it at its final check,
-   after it has created the private directories and state, run `disable` and
-   published the plist; `start` can report it before `bootstrap`, after
-   `enable` has run; `stop` and `uninstall` can report it before `bootout`,
-   after `disable` has run, or after `bootout` has already stopped the job,
-   and they never remove the plist in that case. Inspect the conflicting
-   file or job yourself before rerunning.
-6. Cluster join: not available on macOS in this version. The cluster runtime is
-   Linux-only (`cluster/consensus/bound_start.rs`), `--cluster-config` exits
-   with the config error on macOS, and the service refuses a `cluster`
-   setting on macOS (`service/config.rs`). The Mac mini can run as a
-   standalone host reached through its own `mcp-stdio` client.
-
-## Connect Claude Code (both machines)
-
-Register the stdio bridge in an unelevated Claude Code on that machine, using
-the fixed binary path for the OS and quoting paths with spaces:
+On Linux, register the stdio bridge in unelevated Claude Code only after the
+owner accepts inventory-only behavior; command execution remains unavailable
+until its backend is qualified. A fresh macOS host must stop before MCP setup.
+For Windows owner-profile acceptance, follow [G2](g2-acceptance.md) and its
+owner-present prerequisites. The bridge command is:
 
 ```text
 claude mcp add --scope user arxcovo -- "<ABSOLUTE_ARXD_BINARY>" mcp-stdio --client-config "<PRIVATE_CLIENT_FILE>"
 ```
 
 Then call `list_hosts` with `{}`. Expect host inventory (OS, architecture, CPUs,
-RAM, disk) and `execution.available: false` with a fixed reason: dedicated
-execution is not implemented for the installed service yet. Do not loosen file
+RAM, disk). Linux owner profile currently reports `execution.available: false`
+with `owner_session_absent`; its installed owner backend is not wired. macOS
+fresh onboarding stops before MCP because no owner profile is supported. Do not
+treat service status or configuration as execution acceptance. Do not loosen file
 modes to make the client connect.
 
 ## Stop, uninstall and upgrade
 
 - `sudo <binary> service stop` stops the daemon and keeps it off at boot.
 - `sudo <binary> service uninstall` disables, stops, proves the stop and then
-  removes the unit or plist. It keeps the config, state, workspace and build
-  account.
+  removes the unit or plist. It keeps the config, state, workspace, client credentials, Windows owner record,
+  and any deployment-specific principal. Changing profile or owner identity also
+  requires removing the retained config after uninstall; see [Profile and identity
+  changes](service-install.md#profile-and-identity-changes). A fresh Mac install
+  does not create a build account.
 - Before replacing the binary with one whose unit or plist differs, run
   `service uninstall` with the **old** binary, then `service install` and
   `service start` with the new one; otherwise install refuses with
@@ -1273,9 +1300,11 @@ modes to make the client connect.
 
 ## Evidence to record per machine
 
-Record the binary commit, OS version, date, and for each of `install`,
-`configure`, `start`, `status`, `stop`, `start` again and `uninstall`: the
-exit code and the single status or error token. On the Mac mini, also record
-whether `status` printed `running` (this is the first real check of the
-loaded-job grammar). Never record raw `launchctl print` output, UIDs, account
+Record the binary commit, OS version, date, and for every command actually
+performed the exit code and single status or error token. Fresh Mac onboarding stops after the optional disabled `service install`; do
+not run `configure`, `start`, client-config or MCP there. Existing legacy macOS configurations retain their own separate history.
+For Windows owner dispatch, use the G2 evidence collector and its owner-present
+acceptance record. On Linux, record `owner_session_absent` until the owner
+backend is implemented and qualified. For cluster onboarding, record the separate
+cluster-private account provisioning and configure/start/status results. Never record raw `launchctl print` output, UIDs, account
 names, IP addresses, client files or join envelopes.
