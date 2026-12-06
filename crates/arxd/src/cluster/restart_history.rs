@@ -19,7 +19,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     net::SocketAddr,
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -936,19 +936,14 @@ fn write_record<T: Serialize + DeserializeOwned>(
         return Err(Refusal::Ownership);
     }
     let dir = roots.directory();
-    // SAFETY: both fixed names are NUL-terminated and relative to the retained directory.
-    if unsafe {
-        libc::renameat2(
-            dir.as_raw_fd(),
-            spec.temp.as_ptr(),
-            dir.as_raw_fd(),
-            spec.final_name.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    } != 0
-    {
-        return Err(Refusal::Unavailable);
-    }
+    rustix::fs::renameat_with(
+        dir,
+        spec.temp,
+        dir,
+        spec.final_name,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map_err(|_| Refusal::Unavailable)?;
     #[cfg(test)]
     if fault == Some(TestFault::DirectorySync) {
         return Err(Refusal::Unavailable);

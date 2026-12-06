@@ -45,7 +45,9 @@ pub(crate) unsafe fn claim_publication_writer() -> Option<OwnedFd> {
     }
     // SAFETY: the verified handoff belongs to this child entry point.
     let writer = unsafe { OwnedFd::from_raw_fd(fd) };
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 || !nonblocking_writer(fd) {
+    if rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::CLOEXEC).is_err()
+        || !nonblocking_writer(fd)
+    {
         return None;
     }
     Some(writer)

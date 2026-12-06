@@ -206,20 +206,14 @@ mod custody {
 
     #[cfg(unix)]
     fn openat(directory: &fs::File, name: &std::ffi::CStr) -> std::io::Result<fs::File> {
-        use std::os::unix::io::{AsRawFd, FromRawFd};
-        // The directory descriptor stays open for the synchronous call.
-        let fd = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // The new descriptor is owned only by the returned file.
-        Ok(unsafe { fs::File::from_raw_fd(fd) })
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::openat(
+            directory,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        Ok(fs::File::from(fd))
     }
 
     fn id(value: u64) -> Id {
@@ -304,22 +298,22 @@ mod custody {
     /// never deleted.
     #[cfg(unix)]
     pub(super) fn dispose(held: &Held) -> Result<()> {
-        use std::ffi::CString;
-        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt, io::AsRawFd};
-        let dir = held.directory.as_raw_fd();
+        use rustix::fs::{AtFlags, renameat, statat, unlinkat};
+        use std::{
+            ffi::CString,
+            os::unix::{ffi::OsStrExt, fs::MetadataExt},
+        };
+        let dir = &held.directory;
         let name = CString::new(held.name.as_bytes())?;
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce)
             .map_err(|error| anyhow::anyhow!("fixture disposal nonce: {error}"))?;
         let quarantine = CString::new(format!(".arx-dispose-{}", hex::encode(nonce)))?;
-        // Both descriptors and names stay alive for each synchronous call.
-        ensure!(
-            unsafe { libc::renameat(dir, name.as_ptr(), dir, quarantine.as_ptr()) } == 0,
-            "fixture disposal move: {}",
-            std::io::Error::last_os_error()
-        );
+        renameat(dir, &name, dir, &quarantine).map_err(|error| {
+            anyhow::anyhow!("fixture disposal move: {}", std::io::Error::from(error))
+        })?;
         let expected = held.file.metadata()?;
-        let same = openat(&held.directory, &quarantine)
+        let same = openat(dir, &quarantine)
             .and_then(|moved| moved.metadata())
             .is_ok_and(|moved| {
                 moved.is_file()
@@ -327,25 +321,14 @@ mod custody {
                     && (moved.dev(), moved.ino()) == (expected.dev(), expected.ino())
             });
         if !same {
-            let mut probe = std::mem::MaybeUninit::<libc::stat>::uninit();
-            let slot_free = unsafe {
-                libc::fstatat(
-                    dir,
-                    name.as_ptr(),
-                    probe.as_mut_ptr(),
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            } != 0;
-            if slot_free {
-                unsafe { libc::renameat(dir, quarantine.as_ptr(), dir, name.as_ptr()) };
+            if statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW).is_err() {
+                let _ = renameat(dir, &quarantine, dir, &name);
             }
             anyhow::bail!("fixture disposal target changed");
         }
-        ensure!(
-            unsafe { libc::unlinkat(dir, quarantine.as_ptr(), 0) } == 0,
-            "fixture disposal unlink: {}",
-            std::io::Error::last_os_error()
-        );
+        unlinkat(dir, &quarantine, AtFlags::empty()).map_err(|error| {
+            anyhow::anyhow!("fixture disposal unlink: {}", std::io::Error::from(error))
+        })?;
         ensure!(
             held.file.metadata()?.nlink() == 0,
             "fixture disposal unproven"
@@ -363,7 +346,7 @@ fn protect_fixture(path: &Path, directory: bool) -> Result<()> {
     ensure!(
         metadata.is_dir() == directory
             && metadata.mode() & 0o7777 == mode
-            && metadata.uid() == unsafe { libc::geteuid() },
+            && metadata.uid() == rustix::process::geteuid().as_raw(),
         "static fixture permissions"
     );
     Ok(())

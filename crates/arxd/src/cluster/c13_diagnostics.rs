@@ -84,8 +84,7 @@ impl Sink {
         // A write well below PIPE_BUF is atomic. Drop on any error, including
         // EAGAIN/EPIPE. The executable uses Rust's default ignored SIGPIPE.
         if line.len() <= 128 {
-            // SAFETY: the slice is live and the fixture installed a nonblocking pipe.
-            unsafe { libc::write(fd, line.as_ptr().cast(), line.len()) };
+            let _ = rustix::io::write(&self.writer, line.as_bytes());
         }
     }
 }
@@ -185,11 +184,9 @@ mod tests {
             let fd = write.as_raw_fd();
             let capacity = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
             assert!(capacity > 0);
-            let fill = vec![b'x'; capacity as usize];
-            assert_eq!(
-                unsafe { libc::write(fd, fill.as_ptr().cast(), fill.len()) },
-                capacity as isize
-            );
+            let capacity = usize::try_from(capacity).unwrap();
+            let fill = vec![b'x'; capacity];
+            assert_eq!(rustix::io::write(&write, &fill).unwrap(), capacity);
             if blocking {
                 assert!(crate::unix_ffi::set_status_flags(write.as_fd(), 0).is_ok());
             }
