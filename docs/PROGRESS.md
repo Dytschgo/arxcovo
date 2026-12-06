@@ -1,3 +1,31 @@
+## Ratchet batch 27 — exact main `3b08c64b` (2026-12-06)
+
+This batch records #686–#694 in first-parent merge order at `3b08c64bd96a80cca0c37a164768ecfe3468703e`. All merge subjects and abbreviated SHAs below were checked against the local first-parent history. Hardware execution is not inferred from hosted checks.
+
+| Merge | PR and main SHA | Result and evidence | Builder / independent review |
+| --- | --- | --- | --- |
+| 107 | [#686](https://github.com/Dytschgo/arxcovo/pull/686) `05fa5ffe` | Added portable KVM startup and Ubuntu clone recovery boundary fixtures (LH-04). Real KVM/Linux paths remain **unverified on real hardware**. | Codex Sol high 1/3 / independent Sol high R2 passed (`56ca2426`); 0 unsafe |
+| 108 | [#690](https://github.com/Dytschgo/arxcovo/pull/690) `342fa314` | E31 scope 31 `dashboard-asset-mime`: hosted cargo-mutants 27.1.0 identical inventory `ae99d3bc`, kill rate 5/17 (29.41%)→17/17 (100.0%). | Codex Sol high / independent Sol high passed (`6c4b7d13`); 0 unsafe |
+| 109 | [#687](https://github.com/Dytschgo/arxcovo/pull/687) `04e50dbe` | Initialized Windows SCM status with `Default`; unsafe blocks 1,220→1,218 (-2). Live Windows SCM execution remains **unverified on real hardware**. | Codex Sol high / independent Sol high passed (`0677a786`) |
+| 110 | [#688](https://github.com/Dytschgo/arxcovo/pull/688) `a88a11fd` | Adopted ADR 0095 held QEMU asset proof for Linux qualification. Sentinel hardware execution remains **unverified on real hardware**. | Codex `gpt-6.2-astra` high (ADR 0095 design/specification) and `gpt-6-luna` medium (documentation authoring and updates to `docs/sentinel-test-vm-readiness.md`) / independent `gpt-6.2-sol` high PASS (`a8bb3094`) |
+| 111 | [#689](https://github.com/Dytschgo/arxcovo/pull/689) `273d676e` | Aligned standalone account guidance with ADR 0094 in `docs/dev-host-setup.md`. | Codex Luna medium 1/3 / independent Sol high R2 passed (`4b8dd4c5`) |
+| 112 | [#693](https://github.com/Dytschgo/arxcovo/pull/693) `ea339b96` | Added owned Linux TEST VM live session controller and teardown journal (LH-05/08 Slice E); 16/16 checks green, including `ci-time-budget` (948s wall / 849s charged). Native dispatch remains dormant and live Linux execution is **unverified on real hardware**. | Codex Sol high / independent Sol high R3 passed (`4c72f241`); 0 unsafe |
+| 113 | [#691](https://github.com/Dytschgo/arxcovo/pull/691) `d1b4c9cd` | Wired Linux installing-owner execution into the installed service (ADR 0094); 17 files, 0 unsafe, 17/17 checks green. Installed Linux owner execution remains **unverified on real hardware**. | Predecessor stopped at 3/3; Astra diagnosis `85640d24`; fresh replacement Sol high 2/3 / independent Sol high R3 passed (`62ca7703`) |
+| 114 | [#692](https://github.com/Dytschgo/arxcovo/pull/692) `0e0fce89` | Added Arch QEMU 11.1.4-1 pin and parameterized QMP greeting (LH-06); 4/4 required checks and Ratchet green. Main run `47623925761`: 582s wall / 577s charged. Real Arch QEMU launch remains **unverified on real hardware**. | Codex Sol high 2/3 / independent Sol high R3 passed (`5659cabe`); 0 unsafe |
+| 115 | [#694](https://github.com/Dytschgo/arxcovo/pull/694) `3b08c64b` | E32 scope 32 `dashboard-terminal-output`: hosted cargo-mutants 27.1.0 identical inventory `DC462283`, kill rate 9/15 (60.0%)→13/15 (86.67%); the remaining two mutants were proven equivalent (`cut == 0`). 16/16 checks green. | Codex Sol high / independent Sol high R2 passed (`8a7c2c10`); 0 unsafe |
+
+### Ratchet snapshot and Lane B sightings
+
+- Snapshot: 252 pedantic warnings, 1,218 unsafe blocks, 0 files over 2,000 lines, known-issue weight 53, and 32 registered mutation scopes. #687 reduced unsafe blocks by two; #690 and #694 raised the scope count from 30 to 32.
+- Existing Windows journey flake `closed_and_opted_in_foreground_use_the_same_native_two_golden_ledger` appeared on #689 (`47614109419/145971305107`, rerun passed) and #691 (`47616765626/145980010300`).
+- The upstream Ubuntu APT mirror sync mismatch appeared in `ui (ubuntu-latest)` on #692 (`47621095849/145992112860`): `security.ubuntu.com` `Translation-en.xz` size mismatch `141912 != 136168`; rerun passed.
+- First sighting of the 1 ms startup-deadline flake `unix_shim::rights::linux::tests::s9c_bound_object_survives_file_and_directory_swap` was on #691 main run `47622601928` (`145996821036`): `ARX_S8_ATTR v1 case=s9c_file ... deadline_ms=200 ... fixture_ms=201 elf_mib=196`; rerun attempt 2 passed.
+
+### Current blockers and batch record
+
+- ADR 0093 Sentinel status-only scoped sudo grant awaits owner reply via the babysitter. Sentinel Path A provisioning and qualification remain held until Slice F lands.
+- This is a docs/metrics-only local batch based on exact main. The experiment ledger appends records for #687, #690, and #694 only; no prior ledger lines are changed.
+
 # Arxcovo progress
 
 ## Ratchet batch 26 — exact main `74750425` (2026-12-06)
