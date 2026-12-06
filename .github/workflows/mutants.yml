@@ -50,6 +50,7 @@ on:
           - compose-layout
           - compose-base64-encoder
           - vm-console-png
+          - vm-qemu-distribution
 permissions:
   contents: read
 concurrency:
