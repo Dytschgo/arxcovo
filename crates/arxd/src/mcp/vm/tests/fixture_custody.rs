@@ -458,12 +458,30 @@ fn fixture_snapshot_overlay(golden: ArtifactSlot) -> Vec<u8> {
     let backing = fixture_snapshot_path(golden);
     let backing = backing.as_str().as_bytes();
     disk[8..16].copy_from_slice(&144u64.to_be_bytes());
-    disk[16..20].copy_from_slice(&(backing.len() as u32).to_be_bytes());
+    let backing_len = u32::try_from(backing.len()).expect("fixture backing path length");
+    disk[16..20].copy_from_slice(&backing_len.to_be_bytes());
     disk[112..116].copy_from_slice(&0xe279_2acau32.to_be_bytes());
     disk[116..120].copy_from_slice(&5u32.to_be_bytes());
     disk[120..125].copy_from_slice(b"qcow2");
     disk[144..144 + backing.len()].copy_from_slice(backing);
     disk
+}
+
+#[test]
+fn fixture_qcow2_overlay_records_the_backing_path_length() {
+    let golden = ArtifactSlot {
+        generation: [0x12; 16],
+        role: "disk",
+        key: [0x34; 16],
+    };
+    let overlay = fixture_snapshot_overlay(golden);
+    let backing = fixture_snapshot_path(golden);
+    let offset = usize::try_from(u64::from_be_bytes(overlay[8..16].try_into().unwrap())).unwrap();
+    let len = usize::try_from(u32::from_be_bytes(overlay[16..20].try_into().unwrap())).unwrap();
+    assert_eq!(offset, 144);
+    assert_eq!(len, backing.as_str().len());
+    assert_eq!(&overlay[offset..offset + len], backing.as_str().as_bytes());
+    assert_eq!(overlay[offset + len], 0);
 }
 
 fn qcow2_virtual_size(file: &mut fs::File) -> Result<u64> {
@@ -689,11 +707,7 @@ async fn copy_fixture_snapshot_inner(
     vm_cancel: &Shutdown,
     leaves: &mut [crate::store::vm::snapshot::StagedLeaf; 2],
 ) -> Result<Pair> {
-    use crate::store::vm::snapshot::StagedLeaf;
-    use snapshot::{
-        ActiveRelease, Compatibility, CopyPlan, Destination, Golden, Leaf, Limits, Lineage,
-        StoredPair,
-    };
+    use snapshot::{Golden, Lineage};
     let slots = work.candidate.expect("copy candidate");
     let held_pair = |(slots, [disk, vars]): Pair| {
         Ok::<_, anyhow::Error>([
@@ -727,14 +741,73 @@ async fn copy_fixture_snapshot_inner(
             None,
         )
     };
-    let firmware = crate::vm::paths::ArtifactPin {
-        size: b"fixture firmware".len() as u64,
-        sha256: Sha256::digest(b"fixture firmware").into(),
-    };
     let active_virtual = qcow2_virtual_size(&mut active[0].file)?;
     let source_virtual = match source.as_mut() {
         Some(opened) => qcow2_virtual_size(&mut opened[0].file)?,
         None => active_virtual,
+    };
+    let plan = fixture_snapshot_plan(work, slots, &lineage, active_virtual, source_virtual)?;
+    if matches!(fault, Some(SnapshotFault::FailBeforeCreate)) {
+        anyhow::bail!("injected snapshot fail before create");
+    }
+    let directory = work.active.pair.1[0].directory;
+    let [(disk, disk_identity), (vars, vars_identity)] = stage_fixture_snapshot(
+        (artifacts, controller, work, worker),
+        (slots, &*host),
+        hold,
+        fault,
+        (cancel, vm_cancel),
+        leaves,
+    )
+    .await?;
+    let mut custody = FixtureCopy {
+        controller,
+        work,
+        host,
+        staging_disk_path: plan.destination_paths()[0].clone(),
+        active,
+        source,
+        golden,
+        staging: [disk, vars],
+    };
+    let cancelled = || cancel.is_cancelled() || vm_cancel.is_cancelled();
+    let mut copied = snapshot::copy_pair(
+        &plan,
+        worker,
+        &mut custody,
+        [disk_identity, vars_identity],
+        &cancelled,
+    )
+    .map_err(|reason| anyhow::anyhow!("fixture snapshot copy: {reason:?}"))?;
+    let [disk, vars] = [&copied.pair().disk, &copied.pair().vars].map(|leaf| ArtifactEvidence {
+        identity: leaf.identity,
+        pin: leaf.pin,
+        directory,
+    });
+    controller.snapshot_leaf_complete(worker, work, slots.disk, disk)?;
+    controller.snapshot_leaf_complete(worker, work, slots.vars, vars)?;
+    copied
+        .recheck()
+        .map_err(|reason| anyhow::anyhow!("fixture snapshot recheck: {reason:?}"))?;
+    if matches!(fault, Some(SnapshotFault::FailAfterFlushBeforeCommit)) {
+        anyhow::bail!("injected snapshot fail after flush before commit");
+    }
+    let final_host = (custody.host)();
+    controller.finish_snapshot_copy(worker, work, [disk, vars], route, final_host, RESOURCES)?;
+    Ok((slots, [disk, vars]))
+}
+
+fn fixture_snapshot_plan(
+    work: &crate::store::vm::snapshot::Work,
+    slots: PairSlots,
+    lineage: &snapshot::Lineage,
+    active_virtual: u64,
+    source_virtual: u64,
+) -> Result<snapshot::CopyPlan> {
+    use snapshot::{ActiveRelease, Compatibility, CopyPlan, Destination, Leaf, Limits, StoredPair};
+    let firmware = crate::vm::paths::ArtifactPin {
+        size: b"fixture firmware".len() as u64,
+        sha256: Sha256::digest(b"fixture firmware").into(),
     };
     let map_leaf = |slot: ArtifactSlot, proof: ArtifactEvidence| Leaf {
         key: slot.key,
@@ -807,10 +880,23 @@ async fn copy_fixture_snapshot_inner(
         plan.additional_claim().total() == work.claim.total(),
         "fixture snapshot charge changed"
     );
-    if matches!(fault, Some(SnapshotFault::FailBeforeCreate)) {
-        anyhow::bail!("injected snapshot fail before create");
-    }
-    let mut hold = hold;
+    Ok(plan)
+}
+
+async fn stage_fixture_snapshot(
+    (artifacts, controller, work, worker): (
+        &Artifacts,
+        &Controller,
+        &crate::store::vm::snapshot::Work,
+        &PendingOperation,
+    ),
+    (slots, host): (PairSlots, &(dyn Fn() -> HostObservation + Send + Sync)),
+    mut hold: Option<(Arc<Notify>, Arc<Notify>)>,
+    fault: Option<SnapshotFault>,
+    (cancel, vm_cancel): (&Shutdown, &Shutdown),
+    leaves: &mut [crate::store::vm::snapshot::StagedLeaf; 2],
+) -> Result<[(fs::File, crate::vm::paths::FileIdentity); 2]> {
+    use crate::store::vm::snapshot::StagedLeaf;
     if matches!(fault, Some(SnapshotFault::HoldBeforeCreate))
         && let Some((entered, release)) = hold.take()
     {
@@ -864,39 +950,5 @@ async fn copy_fixture_snapshot_inner(
             () = release.notified() => {}
         }
     }
-    let mut custody = FixtureCopy {
-        controller,
-        work,
-        host,
-        staging_disk_path: plan.destination_paths()[0].clone(),
-        active,
-        source,
-        golden,
-        staging: [disk, vars],
-    };
-    let cancelled = || cancel.is_cancelled() || vm_cancel.is_cancelled();
-    let mut copied = snapshot::copy_pair(
-        &plan,
-        worker,
-        &mut custody,
-        [disk_identity, vars_identity],
-        &cancelled,
-    )
-    .map_err(|reason| anyhow::anyhow!("fixture snapshot copy: {reason:?}"))?;
-    let [disk, vars] = [&copied.pair().disk, &copied.pair().vars].map(|leaf| ArtifactEvidence {
-        identity: leaf.identity,
-        pin: leaf.pin,
-        directory,
-    });
-    controller.snapshot_leaf_complete(worker, work, slots.disk, disk)?;
-    controller.snapshot_leaf_complete(worker, work, slots.vars, vars)?;
-    copied
-        .recheck()
-        .map_err(|reason| anyhow::anyhow!("fixture snapshot recheck: {reason:?}"))?;
-    if matches!(fault, Some(SnapshotFault::FailAfterFlushBeforeCommit)) {
-        anyhow::bail!("injected snapshot fail after flush before commit");
-    }
-    let final_host = (custody.host)();
-    controller.finish_snapshot_copy(worker, work, [disk, vars], route, final_host, RESOURCES)?;
-    Ok((slots, [disk, vars]))
+    Ok([(disk, disk_identity), (vars, vars_identity)])
 }

@@ -329,7 +329,7 @@ async fn assert_snapshot_rehydration_after_skipped_map_update(
     .await["snapshot_id"]
         .clone();
     *nonce += 1;
-    h.fixture(|fixture| fixture.skip_restore_map_update = true);
+    h.fixture(|fixture| fixture.snapshot_options.skip_restore_map_update = true);
     assert_eq!(
         terminal(
             a,
@@ -344,7 +344,7 @@ async fn assert_snapshot_rehydration_after_skipped_map_update(
         "succeeded"
     );
     *nonce += 1;
-    h.fixture(|fixture| fixture.skip_restore_map_update = false);
+    h.fixture(|fixture| fixture.snapshot_options.skip_restore_map_update = false);
     h.sweep().await;
     for tool in ["vm_start", "vm_stop"] {
         assert_eq!(
@@ -363,9 +363,8 @@ async fn assert_snapshot_rehydration_after_skipped_map_update(
 async fn test_windows_and_ubuntu_snapshot_lifecycle_reopen_custody_and_stale_epoch() {
     let mut h = Harness::start_configured(false, false, true, |fixture| {
         fixture.windows_recipe = true;
-        fixture.snapshot_test_media = true;
-    })
-    .await;
+        fixture.snapshot_options.test_media = true;
+    });
     let a = h.client(0).await;
     let SnapshotLifecycleSeed {
         win_tpl,
@@ -396,12 +395,10 @@ async fn test_windows_and_ubuntu_snapshot_lifecycle_reopen_custody_and_stale_epo
 
     drop(a);
     h.shutdown().await.unwrap();
-    let mut h = h
-        .reopen(|fixture| {
-            fixture.windows_recipe = true;
-            fixture.snapshot_test_media = true;
-        })
-        .await;
+    let mut h = h.reopen(|fixture| {
+        fixture.windows_recipe = true;
+        fixture.snapshot_options.test_media = true;
+    });
     let a = h.client(0).await;
     assert_snapshot_reopen_tamper_and_stale_epoch(&h, &a, &win_vm, &ubu_vm, &mut nonce).await;
 
@@ -450,7 +447,7 @@ async fn assert_snapshot_abandoned_reopen(
     assert_eq!(failed["state"], "failed");
     drop(a);
     h.shutdown().await.unwrap();
-    h = h.reopen(|f| f.snapshot_test_media = true).await;
+    h = h.reopen(|f| f.snapshot_options.test_media = true);
     let a = h.client(0).await;
     h.supervisor()
         .controller
@@ -595,9 +592,8 @@ async fn create_quarantine_vm(a: &Client, tpl: &Value, req: u64) -> (Value, Id) 
 
 async fn assert_snapshot_quarantine_audit_and_replaced_staging() {
     let mut h2 = Harness::start_configured(false, false, false, |fixture| {
-        fixture.snapshot_test_media = true;
-    })
-    .await;
+        fixture.snapshot_options.test_media = true;
+    });
     let a2 = h2.client(0).await;
     let b2 = call(
         &a2,
@@ -785,7 +781,7 @@ async fn assert_snapshot_mid_delete_reopen(
     assert!(del_vars.exists());
     drop(a);
     h.shutdown().await.unwrap();
-    let h = h.reopen(|f| f.snapshot_test_media = true).await;
+    let h = h.reopen(|f| f.snapshot_options.test_media = true);
     let a = h.client(0).await;
     assert!(!del_vars.exists());
     assert_eq!(
@@ -854,9 +850,8 @@ async fn assert_snapshot_flush_fault_preserves_active_gen(
 #[tokio::test]
 async fn snapshot_copy_delete_failure_graph_reopen_orphan_expiry_and_sql_retry() {
     let h = Harness::start_configured(false, false, false, |fixture| {
-        fixture.snapshot_test_media = true;
-    })
-    .await;
+        fixture.snapshot_options.test_media = true;
+    });
     let a = h.client(0).await;
     let build = call(
         &a,

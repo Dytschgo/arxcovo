@@ -43,7 +43,7 @@ async fn assert_retrying(mut settle: std::pin::Pin<&mut impl Future>) {
 
 #[tokio::test]
 async fn shutdown_retries_a_contended_release_for_the_admitted_owner_stop() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let supervisor = h.supervisor().clone();
     let (
@@ -99,7 +99,7 @@ async fn shutdown_retries_a_contended_release_for_the_admitted_owner_stop() {
 
 #[tokio::test]
 async fn shutdown_retries_the_fence_when_release_cannot_be_proven() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let supervisor = h.supervisor().clone();
     let (starting, stop) = closed_with_stop(&h, &client).await;
@@ -137,7 +137,7 @@ async fn shutdown_retries_the_fence_when_release_cannot_be_proven() {
 
 #[tokio::test]
 async fn shutdown_reports_unconfirmed_when_the_exact_fence_stays_busy() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let supervisor = h.supervisor().clone();
     let (starting, stop) = closed_with_stop(&h, &client).await;

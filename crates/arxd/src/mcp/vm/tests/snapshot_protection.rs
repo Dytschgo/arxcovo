@@ -414,7 +414,7 @@ async fn assert_shared_host_snapshot_cap_and_untrusted_reopen(
     // 6. Reopen retaining the exact same host-side FixtureOrigin trust root.
     drop(a);
     h.shutdown().await.unwrap();
-    let mut h = h.reopen(|f| f.snapshot_test_media = true).await;
+    let mut h = h.reopen(|f| f.snapshot_options.test_media = true);
     let a = h.client(0).await;
     let untrusted_boot = terminal(
         &a,
@@ -436,9 +436,8 @@ async fn assert_shared_host_snapshot_cap_and_untrusted_reopen(
 #[tokio::test]
 async fn static_snapshot_protection_caps_dirty_displacement_and_negative_trust() {
     let h = Harness::start_configured(false, false, true, |fixture| {
-        fixture.snapshot_test_media = true;
-    })
-    .await;
+        fixture.snapshot_options.test_media = true;
+    });
     let a = h.client(0).await;
     let web_build = call(
         &a,
@@ -517,7 +516,7 @@ async fn assert_pending_dns_removal_fences_snapshots_across_restart(
         h.shutdown().await.unwrap_err().to_string(),
         "server-drain-unconfirmed"
     );
-    h = h.reopen(|_| {}).await;
+    h = h.reopen(|_| {});
     enroll(
         &h,
         fake,
@@ -596,7 +595,7 @@ async fn assert_pending_dns_removal_fences_snapshots_across_restart(
 #[tokio::test]
 async fn b2_snapshot_barrier_races_busy_unpublish_pending_removal_and_old_origin() {
     use std::sync::atomic::Ordering::SeqCst;
-    let h = Harness::start_with_web(false, false, true).await;
+    let h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 2500).await;
     let vm_id = parse_id(vm.as_str().unwrap()).unwrap();
@@ -688,7 +687,7 @@ async fn b2_snapshot_barrier_races_busy_unpublish_pending_removal_and_old_origin
 #[tokio::test]
 async fn stale_copy_cleanup_preserves_committed_static_point_and_active_media() {
     let mut h =
-        Harness::start_configured(false, false, true, |f| f.snapshot_test_media = true).await;
+        Harness::start_configured(false, false, true, |f| f.snapshot_options.test_media = true);
     let a = h.client(0).await;
     let build = call(
         &a,

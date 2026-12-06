@@ -180,7 +180,7 @@ async fn cloudflare_publication_follows_foreground_policy_origin_and_dns() {
     use crate::vm::runtime::publication::Fake;
     use std::sync::atomic::Ordering::SeqCst;
 
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let b = h.client(1).await;
     let build = call(
@@ -337,7 +337,7 @@ async fn settle(h: &Harness, a: &Client, vm: &Value) -> Value {
 #[tokio::test]
 async fn owner_unpublish_stops_local_ingress_before_dns_slot_and_store_pressure() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let b = h.client(1).await;
     let (vm, fake) = enrolled(&h, &a, 700).await;
@@ -474,7 +474,7 @@ async fn assert_late_post_survives_restart_and_drift(
     assert!(!fake.local.load(SeqCst));
     // Policy on and a drifted owner binding: the possible POST keeps the
     // whole original route pinned and blocks any fresh publication.
-    h = h.reopen(|_| {}).await;
+    h = h.reopen(|_| {});
     enroll(
         &h,
         fake,
@@ -555,7 +555,7 @@ async fn assert_shutdown_before_external_effect(
     assert_eq!(phase(&a, vm).await["phase"], "publishing");
     drop(a);
     h.shutdown().await.unwrap();
-    h = h.reopen(|_| {}).await;
+    h = h.reopen(|_| {});
     enroll(&h, fake, true, Profile::synthetic(host, "tunnel-site"));
     let a = h.client(0).await;
     assert!(
@@ -575,7 +575,7 @@ async fn assert_shutdown_before_external_effect(
 #[tokio::test]
 async fn publication_ledger_survives_restart_drift_and_a_late_post() {
     use std::sync::atomic::Ordering::SeqCst;
-    let h = Harness::start_with_web(false, false, true).await;
+    let h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 800).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -607,7 +607,7 @@ async fn publication_ledger_survives_restart_drift_and_a_late_post() {
 
     // A drifted owner binding with policy off: nothing republishes and
     // the original route stays pinned.
-    h = h.reopen(|_| {}).await;
+    h = h.reopen(|_| {});
     enroll(
         &h,
         &fake,
@@ -714,7 +714,7 @@ fn spawn_call(client: Client, name: &'static str, args: Value) -> tokio::task::J
 #[tokio::test]
 async fn owner_revocation_does_not_wait_on_the_dispatch_gate_or_the_store() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 900).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -799,7 +799,7 @@ fn published_witness_count(store: &crate::store::vm::VmStore) -> i64 {
 #[tokio::test]
 async fn publish_commit_never_overwrites_a_revocation() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 920).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -905,7 +905,7 @@ async fn publish_commit_never_overwrites_a_revocation() {
 #[tokio::test]
 async fn deferred_revocation_work_never_touches_a_later_activation() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 940).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -965,7 +965,7 @@ async fn deferred_revocation_work_never_touches_a_later_activation() {
 #[tokio::test]
 async fn publication_audit_write_failure_closes_ingress_and_the_reaper_retries() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 960).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});

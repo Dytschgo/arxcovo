@@ -182,8 +182,7 @@ async fn publication_route_watch_fences_activation_cleanup_and_restart() {
 
     let mut h = Harness::start_configured(false, false, true, |fixture| {
         fixture.static_compose = true;
-    })
-    .await;
+    });
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 4500).await;
     let id = parse_id(vm.as_str().unwrap()).unwrap();
@@ -432,8 +431,7 @@ async fn multihost_policy_off_and_happy_path_single_connector_with_per_host_stat
     use std::sync::atomic::Ordering::SeqCst;
     let mut h = Harness::start_configured(false, false, false, |fixture| {
         fixture.static_compose = true;
-    })
-    .await;
+    });
     let a = h.client(0).await;
     let host = h.supervisor().host_id;
     let zone = "b".repeat(32);
@@ -530,7 +528,7 @@ async fn multihost_policy_off_and_happy_path_single_connector_with_per_host_stat
 #[tokio::test]
 async fn multihost_origin_mismatch_blocks_before_dns_post() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let host = h.supervisor().host_id;
     let zone = "b".repeat(32);
@@ -572,7 +570,7 @@ async fn multihost_origin_mismatch_blocks_before_dns_post() {
 async fn multihost_ambiguous_middle_row_cleans_other_rows_and_preserves_binding_across_restart_and_drift()
  {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let host = h.supervisor().host_id;
     let zone = "b".repeat(32);
@@ -630,7 +628,7 @@ async fn multihost_ambiguous_middle_row_cleans_other_rows_and_preserves_binding_
 
     // Reopen with drifted owner config: original middle-row binding and marker
     // stay pinned, and replacement publish is refused.
-    let mut h = h.reopen(|_| {}).await;
+    let mut h = h.reopen(|_| {});
     let drifted = Profile::synthetic_multi(
         host,
         "docker-ambiguous",
@@ -713,7 +711,7 @@ async fn assert_drifted_middle_row_pinned(
 #[tokio::test]
 async fn multihost_partial_ownership_foreign_records_and_unpublish_under_failure() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let host = h.supervisor().host_id;
     let zone = "b".repeat(32);
@@ -829,7 +827,7 @@ async fn multihost_partial_ownership_foreign_records_and_unpublish_under_failure
 #[tokio::test]
 async fn multihost_config_drift_requires_explicit_unpublish_before_new_set() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let host = h.supervisor().host_id;
     let zone = "b".repeat(32);

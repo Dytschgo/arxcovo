@@ -45,7 +45,7 @@ fn foreground_delete_fence_refuses_only_protected_names() {
 
 #[tokio::test]
 async fn foreground_delete_fence_keeps_exact_refusals_and_leaves_shared_tools_routable() {
-    let mut h = Harness::start(false, false).await;
+    let mut h = Harness::start(false, false);
     let agent = h.client(0).await;
     for (names, reason, _) in PROTECTED_DELETE_NAMES {
         for name in names {

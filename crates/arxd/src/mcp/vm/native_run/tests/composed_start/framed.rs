@@ -390,7 +390,7 @@ impl FramedRun {
 
 #[tokio::test]
 async fn composed_ubuntu_start_rejects_the_prior_boot_ack() {
-    let mut h = Harness::start(false, false).await;
+    let mut h = Harness::start(false, false);
     let client = h.client(0).await;
     let (vm, _, _, scope) = bound_clone_for_recipe(&h, &client, RECIPE.0).await;
 
@@ -435,7 +435,7 @@ async fn composed_ubuntu_start_rejects_the_prior_boot_ack() {
 
 #[tokio::test]
 async fn composed_ubuntu_start_restarts_the_same_clone_with_a_fresh_witness() {
-    let mut h = Harness::start(false, false).await;
+    let mut h = Harness::start(false, false);
     let client = h.client(0).await;
     let other = h.client(1).await;
     let (vm, _, _, scope) = bound_clone_for_recipe(&h, &client, RECIPE.0).await;

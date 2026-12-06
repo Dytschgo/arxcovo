@@ -1,7 +1,7 @@
 use super::*;
 
 async fn script_at_a_busy_cutoff(revoke: bool) {
-    let h = windows_harness().await;
+    let h = windows_harness();
     let client = h.client(0).await;
     let supervisor = h.supervisor().clone();
     let run = script_run(&h, &client, 680).await;

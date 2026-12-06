@@ -236,6 +236,18 @@ pub(super) enum StaticFault {
     ReplaceBeforeBoot,
 }
 
+#[derive(Default)]
+struct FixtureWorkerFailures {
+    ordinary: bool,
+    snapshot: bool,
+}
+
+#[derive(Default)]
+struct FixtureSnapshotOptions {
+    test_media: bool,
+    skip_restore_map_update: bool,
+}
+
 pub(super) struct Fixture {
     installed: Option<Arc<InstalledControls>>,
     static_compose: bool,
@@ -251,16 +263,14 @@ pub(super) struct Fixture {
     static_hold: Option<Arc<Notify>>,
     static_fault: Option<StaticFault>,
     windows_recipe: bool,
-    pub(super) snapshot_test_media: bool,
+    snapshot_options: FixtureSnapshotOptions,
     host: HostObservation,
     pub(super) host_observer: Option<Arc<dyn Fn() -> HostObservation + Send + Sync>>,
     pub(super) snapshot_hold: Option<(Arc<Notify>, Arc<Notify>)>,
     pub(super) snapshot_fault: Option<SnapshotFault>,
-    pub(super) skip_restore_map_update: bool,
     /// A cancelled build worker reports failure, to witness drain errors.
     fail_cancelled: bool,
-    failed: bool,
-    snapshot_worker_failed: bool,
+    worker_failures: FixtureWorkerFailures,
     /// Shared with each [`FixtureOrigin`]. Tests store milliseconds here
     /// to delay the TLS client before it connects. Zero does not wait.
     probe_delay_ms: Arc<AtomicU64>,
@@ -321,15 +331,13 @@ impl Fixture {
             static_hold: None,
             static_fault: None,
             windows_recipe: false,
-            snapshot_test_media: false,
+            snapshot_options: FixtureSnapshotOptions::default(),
             host: HOST,
             host_observer: None,
             snapshot_hold: None,
             snapshot_fault: None,
-            skip_restore_map_update: false,
             fail_cancelled: false,
-            failed: false,
-            snapshot_worker_failed: false,
+            worker_failures: FixtureWorkerFailures::default(),
             probe_delay_ms: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -395,13 +403,13 @@ impl Fixture {
 
     fn reap(&mut self) {
         while let Some(result) = self.jobs.try_join_next() {
-            self.failed |= !matches!(result, Ok(Ok(())));
+            self.worker_failures.ordinary |= !matches!(result, Ok(Ok(())));
         }
         // Snapshot worker failures or panics are preserved for shutdown
         // evidence, while leaving same-process foreground SDK available
         // once the reaper reconciles the orphaned durable intent.
         while let Some(result) = self.snapshot_jobs.try_join_next() {
-            self.snapshot_worker_failed |= !matches!(result, Ok(Ok(())));
+            self.worker_failures.snapshot |= !matches!(result, Ok(Ok(())));
         }
     }
 
@@ -410,7 +418,7 @@ impl Fixture {
             jobs: std::mem::take(&mut self.jobs),
             snapshot_jobs: std::mem::take(&mut self.snapshot_jobs),
             live: self.live.clone(),
-            failed: self.failed || self.snapshot_worker_failed,
+            failed: self.worker_failures.ordinary || self.worker_failures.snapshot,
         }
     }
 
@@ -430,7 +438,7 @@ impl Fixture {
         else {
             unreachable!("snapshot mutation");
         };
-        if self.failed {
+        if self.worker_failures.ordinary {
             return Err(STATE_UNAVAILABLE);
         }
         let controller = &inventory.supervisor.controller;
@@ -486,7 +494,7 @@ impl Fixture {
                 .unwrap_or_else(|| Arc::new(move || host));
             let hold = self.snapshot_hold.take();
             let fault = self.snapshot_fault.take();
-            let skip_map_update = self.skip_restore_map_update;
+            let skip_map_update = self.snapshot_options.skip_restore_map_update;
             self.snapshot_jobs.spawn(async move {
                 let working_guard = working;
                 let copied = copy_fixture_snapshot(
@@ -578,7 +586,7 @@ impl Fixture {
         let web = id == WEB_RECIPE_ID
             || inventory.supervisor.recipes[3].is_some_and(|(recipe, _)| recipe == id);
         let windows = id == Controller::windows_recipe_id();
-        let snapshot_image = self.snapshot_test_media;
+        let snapshot_image = self.snapshot_options.test_media;
         let (retained, transient) = if web {
             (WEB_RETAINED, WEB_TRANSIENT)
         } else if windows && snapshot_image {
@@ -774,7 +782,7 @@ impl Fixture {
             .ok_or(STATE_UNAVAILABLE)?;
         artifacts.verify(golden.disk, proof[0])?;
         artifacts.verify(golden.vars, proof[1])?;
-        let snapshot_image = self.snapshot_test_media;
+        let snapshot_image = self.snapshot_options.test_media;
         let request = Request {
             principal,
             request_id: key,
@@ -1051,10 +1059,10 @@ impl Fixture {
         live: &Mutex<Live>,
         artifacts: &Artifacts,
         worker: &PendingOperation,
-        target: (Id, Id, Option<Pair>),
+        target: &(Id, Id, Option<Pair>),
         disposition: (runtime::StopDisposition, FailureReason, bool),
     ) -> Result<()> {
-        let (vm, writer_epoch, pair) = target;
+        let &(vm, writer_epoch, pair) = target;
         let (stop_disposition, err_reason, require_succeeded) = disposition;
         match pair.map(|pair| artifacts.released_pair(pair)).transpose() {
             Ok(Some((held, pair))) => {
@@ -1137,7 +1145,7 @@ impl Fixture {
                         &live,
                         &artifacts,
                         &worker,
-                        (vm, writer_epoch, pair),
+                        &(vm, writer_epoch, pair),
                         (
                             runtime::StopDisposition::DirtyRelease,
                             FailureReason::DirtyStop,
@@ -1168,7 +1176,7 @@ impl Fixture {
                     &live,
                     &artifacts,
                     &worker,
-                    (vm, writer_epoch, pair),
+                    &(vm, writer_epoch, pair),
                     (
                         runtime::StopDisposition::CleanRelease,
                         FailureReason::CleanupUnconfirmed,
@@ -1194,7 +1202,7 @@ impl Fixture {
         digest: Option<[u8; 32]>,
     ) -> Outcome<Value> {
         self.reap();
-        if self.failed {
+        if self.worker_failures.ordinary {
             return Err(STATE_UNAVAILABLE);
         }
         if self.jobs.len() >= 8 {

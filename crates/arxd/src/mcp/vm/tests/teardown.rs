@@ -257,9 +257,8 @@ async fn seed_running_test_expiry_fixture(h: &Harness, a: &Client) -> RunningExp
 async fn running_test_expiry_force_reaps_without_disposing_media_then_reconciles_pairs_active_last()
 {
     let mut h = Harness::start_configured(false, false, true, |fixture| {
-        fixture.snapshot_test_media = true;
-    })
-    .await;
+        fixture.snapshot_options.test_media = true;
+    });
     let a = h.client(0).await;
     let RunningExpiryFixture {
         ubu_tpl,
@@ -332,7 +331,7 @@ async fn fatal_listener_failure_drains_and_drain_failure_takes_precedence() {
         (false, true, "server-listener"),
         (true, true, "server-drain-unconfirmed"),
     ] {
-        let mut h = Harness::start(fail_cancelled, interrupt_on_close).await;
+        let mut h = Harness::start(fail_cancelled, interrupt_on_close);
         let a = h.client(0).await;
         let build = call(
             &a,

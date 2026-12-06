@@ -1,7 +1,7 @@
 #[tokio::test]
 async fn every_owner_unpublish_revokes_at_once_whatever_its_key() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let b = h.client(1).await;
     let (vm, fake) = enrolled(&h, &a, 1000).await;
@@ -72,7 +72,7 @@ async fn every_owner_unpublish_revokes_at_once_whatever_its_key() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn owner_cancel_inside_the_publish_commit_converges_to_unpublished() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 1020).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -111,7 +111,7 @@ async fn owner_cancel_inside_the_publish_commit_converges_to_unpublished() {
 #[tokio::test]
 async fn a_cancelled_publish_never_pins_a_post_it_did_not_submit() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 1040).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -263,7 +263,7 @@ async fn cancelled_publish_survives_release_and_withdrawal_outages(
 #[tokio::test]
 async fn publication_registry_and_stop_jobs_drain_on_every_terminal_path() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 1100).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -362,7 +362,7 @@ async fn publication_registry_and_stop_jobs_drain_on_every_terminal_path() {
 #[tokio::test]
 async fn every_confirmed_stop_retires_its_activation_at_once() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 1200).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -434,7 +434,7 @@ async fn every_confirmed_stop_retires_its_activation_at_once() {
 #[tokio::test]
 async fn cancellation_before_the_first_post_poll_keeps_the_no_submission_proof() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 1220).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -477,7 +477,7 @@ async fn cancellation_before_the_first_post_poll_keeps_the_no_submission_proof()
 #[tokio::test]
 async fn owner_revocation_before_the_first_post_poll_never_starts_dns() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 1300).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -516,7 +516,7 @@ async fn owner_revocation_before_the_first_post_poll_never_starts_dns() {
 #[tokio::test]
 async fn a_refused_publish_keeps_the_retired_revocation_cause() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 1320).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -562,7 +562,7 @@ async fn a_refused_publish_keeps_the_retired_revocation_cause() {
 
 #[tokio::test]
 async fn shutdown_leaves_an_unstarted_registration_to_its_worker() {
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, _fake) = enrolled(&h, &a, 1340).await;
     // The worker parks uncancellably before any effect, so it can only
@@ -607,7 +607,7 @@ async fn shutdown_leaves_an_unstarted_registration_to_its_worker() {
 #[tokio::test]
 async fn owner_revocation_during_tls_setup_never_writes_the_post() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 1400).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -641,7 +641,7 @@ async fn owner_revocation_during_tls_setup_never_writes_the_post() {
 #[tokio::test]
 async fn vm_stop_during_tls_setup_releases_as_never_sent() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 1420).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -682,7 +682,7 @@ async fn vm_stop_during_tls_setup_releases_as_never_sent() {
 #[tokio::test]
 async fn a_zero_byte_first_write_failure_releases_without_dns() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 1480).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -713,7 +713,7 @@ async fn a_zero_byte_first_write_failure_releases_without_dns() {
 #[tokio::test]
 async fn an_unremoved_ingress_residue_is_never_reported_as_confirmed_cleanup() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 1500).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -750,7 +750,7 @@ async fn an_unremoved_ingress_residue_is_never_reported_as_confirmed_cleanup() {
 #[tokio::test]
 async fn owner_revocation_is_authorized_generation_scoped_and_never_replayed() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let b = h.client(1).await;
     let (vm, fake) = enrolled(&h, &a, 1700).await;
@@ -914,7 +914,7 @@ fn release_cause(h: &Harness) -> Option<i64> {
 async fn the_owner_cause_survives_post_errors_checkpoint_outages_and_shutdown() {
     use std::sync::atomic::Ordering::SeqCst;
     let cancelled = Some(crate::vm::FailureReason::Cancelled as i64);
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 1800).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -972,7 +972,7 @@ async fn the_owner_cause_survives_post_errors_checkpoint_outages_and_shutdown() 
     trigger(&h, "DROP TRIGGER refuse_revoking");
     drop(a);
     h.shutdown().await.unwrap();
-    let h = h.reopen(|_| {}).await;
+    let h = h.reopen(|_| {});
     enroll(&h, &fake, true, Profile::synthetic(host, "tunnel-site"));
     let a = h.client(0).await;
     let failed = terminal(&a, &pending).await;
@@ -1039,7 +1039,7 @@ async fn withdrawal_and_release_failure_keeps_the_owner_cause(
     drop(a);
     h.shutdown().await.unwrap();
     assert!(fake.routes.lock().unwrap().is_empty(), "DNS consulted");
-    let mut h = h.reopen(|_| {}).await;
+    let mut h = h.reopen(|_| {});
     enroll(&h, &fake, true, Profile::synthetic(host, "tunnel-site"));
     let a = h.client(0).await;
     let failed = terminal(&a, &pending).await;
@@ -1064,7 +1064,7 @@ async fn withdrawal_and_release_failure_keeps_the_owner_cause(
 async fn a_later_admitted_unpublish_never_erases_a_durable_owner_cause() {
     use std::sync::atomic::Ordering::SeqCst;
     let cancelled = Some(crate::vm::FailureReason::Cancelled as i64);
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 2000).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -1086,7 +1086,7 @@ async fn a_later_admitted_unpublish_never_erases_a_durable_owner_cause() {
     // A new process holds no in-memory owner cause. A second admitted
     // unpublish writes a null reason and its cleanup a DNS failure; the
     // durable owner cause survives both.
-    let mut h = h.reopen(|_| {}).await;
+    let mut h = h.reopen(|_| {});
     enroll(&h, &fake, true, Profile::synthetic(host, "tunnel-site"));
     let a = h.client(0).await;
     let second = call(&a, "unpublish_site", args(2012)).await;
@@ -1108,7 +1108,7 @@ async fn a_later_admitted_unpublish_never_erases_a_durable_owner_cause() {
 #[tokio::test]
 async fn a_clean_foreground_drain_requires_full_publication_settlement() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 1900).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -1137,7 +1137,7 @@ async fn a_clean_foreground_drain_requires_full_publication_settlement() {
     // ingress stops, the intent and its record stay, and the drain is
     // unconfirmed. Restart cleanup removes the record once the credential
     // returns.
-    let mut h = h.reopen(|_| {}).await;
+    let mut h = h.reopen(|_| {});
     enroll(&h, &fake, true, Profile::synthetic(host, "tunnel-site"));
     let a = h.client(0).await;
     let start = call(&a, "vm_start", args(1911)).await;
@@ -1161,7 +1161,7 @@ async fn a_clean_foreground_drain_requires_full_publication_settlement() {
     );
     assert!(!fake.local.load(SeqCst));
     assert!(fake.record.load(SeqCst));
-    let mut h = h.reopen(|_| {}).await;
+    let mut h = h.reopen(|_| {});
     enroll(&h, &fake, true, Profile::synthetic(host, "tunnel-site"));
     let after = intent(&h).unwrap();
     assert_eq!(
@@ -1192,7 +1192,7 @@ async fn a_clean_foreground_drain_requires_full_publication_settlement() {
     );
     assert!(!fake.local.load(SeqCst));
     assert!(fake.record.load(SeqCst));
-    let mut h = h.reopen(|_| {}).await;
+    let mut h = h.reopen(|_| {});
     enroll(&h, &fake, true, Profile::synthetic(host, "tunnel-site"));
     assert!(intent(&h).is_some());
     let a = h.client(0).await;
@@ -1234,7 +1234,7 @@ async fn assert_deferred_stop_panic_unconfirmed_drain(
     args: &impl Fn(u64) -> Value,
 ) {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = h.reopen(|_| {}).await;
+    let mut h = h.reopen(|_| {});
     enroll(&h, fake, true, Profile::synthetic(host, "tunnel-site"));
     let a = h.client(0).await;
     let start = call(&a, "vm_start", args(1918)).await;
@@ -1267,7 +1267,7 @@ async fn assert_deferred_stop_panic_unconfirmed_drain(
 #[tokio::test]
 async fn a_start_that_cannot_confirm_termination_keeps_process_custody() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 2100).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -1326,7 +1326,7 @@ async fn a_start_that_cannot_confirm_termination_keeps_process_custody() {
 #[tokio::test]
 async fn an_orphaned_residue_receipt_stays_unconfirmed() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 2200).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -1357,7 +1357,7 @@ async fn an_orphaned_residue_receipt_stays_unconfirmed() {
     trigger(&h, "DROP TRIGGER terminal_failure");
     drop(a);
     assert!(h.shutdown().await.is_err());
-    let mut h = h.reopen(|_| {}).await;
+    let mut h = h.reopen(|_| {});
     enroll(&h, &fake, true, Profile::synthetic(host, "tunnel-site"));
     let a = h.client(0).await;
     unconfirmed(&terminal(&a, &pending).await);
@@ -1389,7 +1389,7 @@ async fn an_orphaned_residue_receipt_stays_unconfirmed() {
 #[tokio::test]
 async fn a_residue_receipt_stays_unconfirmed_when_worker_cleanup_fails() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 2300).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -1432,7 +1432,7 @@ async fn a_residue_receipt_stays_unconfirmed_when_worker_cleanup_fails() {
         h.shutdown().await.is_err(),
         "a residue drain reported clean"
     );
-    let mut h = h.reopen(|_| {}).await;
+    let mut h = h.reopen(|_| {});
     enroll(&h, &fake, true, Profile::synthetic(host, "tunnel-site"));
     let a = h.client(0).await;
     unconfirmed(&terminal(&a, &pending).await);
@@ -1447,7 +1447,7 @@ async fn a_residue_receipt_stays_unconfirmed_when_worker_cleanup_fails() {
 async fn a_failed_revoking_checkpoint_keeps_the_worker_cause() {
     use std::sync::atomic::Ordering::SeqCst;
 
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 2340).await;
     fake.health.store(1, SeqCst); // Connector exits before publication.
@@ -1482,7 +1482,7 @@ async fn a_failed_revoking_checkpoint_keeps_the_worker_cause() {
 
 #[tokio::test]
 async fn a_failed_revoking_checkpoint_keeps_the_owner_cause() {
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, _fake) = enrolled(&h, &a, 1440).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -1521,7 +1521,7 @@ async fn a_failed_revoking_checkpoint_keeps_the_owner_cause() {
 #[tokio::test]
 async fn a_stop_recorded_before_the_seal_settles_before_the_registry_clears() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 1460).await;
     let published = call(
@@ -1576,7 +1576,7 @@ async fn a_stop_recorded_before_the_seal_settles_before_the_registry_clears() {
 #[tokio::test]
 async fn an_accepted_stop_held_across_drain_entry_settles_before_the_registry_clears() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 1560).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});
@@ -1617,7 +1617,7 @@ async fn an_accepted_stop_held_across_drain_entry_settles_before_the_registry_cl
 /// cleared.
 #[tokio::test]
 async fn a_revocation_after_the_seal_records_no_stop() {
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, _fake) = enrolled(&h, &a, 1660).await;
     let (worker, worker_entered, release_worker) = gate();
@@ -1674,7 +1674,7 @@ async fn a_revocation_after_the_seal_records_no_stop() {
 #[tokio::test]
 async fn a_failed_deferred_stop_blocks_publish_only_until_a_confirmed_stop() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, fake) = enrolled(&h, &a, 1120).await;
     let args = |n| json!({"vm_id":vm,"request_id":key(n)});

@@ -394,8 +394,7 @@ async fn static_retirement_after_session_lookup_refuses_fresh_compose_and_backup
     use crate::store::vm::compose as db;
     let mut h = Harness::start_configured(false, false, true, |fixture| {
         fixture.static_compose = true;
-    })
-    .await;
+    });
     let a = h.client(0).await;
     let (vm, vm_id, generation, target, _root, _managed) =
         setup_compose_backup_project(&h, &a, 6100, 64 * 1024).await;
@@ -500,8 +499,7 @@ async fn static_retirement_after_session_lookup_refuses_fresh_compose_and_backup
 async fn static_retirement_backup_none_capacity_rolls_back_bookkeeping() {
     let mut h = Harness::start_configured(false, false, true, |fixture| {
         fixture.static_compose = true;
-    })
-    .await;
+    });
     let a = h.client(0).await;
     let (vm, vm_id, generation, _target, _root, _managed) =
         setup_compose_backup_project(&h, &a, 6200, 64 * 1024).await;
@@ -573,8 +571,7 @@ async fn static_retirement_backup_none_capacity_rolls_back_bookkeeping() {
 async fn static_retirement_compose_typed_refusal_rolls_back_bookkeeping() {
     let mut h = Harness::start_configured(false, false, true, |fixture| {
         fixture.static_compose = true;
-    })
-    .await;
+    });
     let a = h.client(0).await;
     let (vm, vm_id, generation, _target, _root, _managed) =
         setup_compose_backup_project(&h, &a, 6250, 64 * 1024).await;

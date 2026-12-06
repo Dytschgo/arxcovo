@@ -192,8 +192,8 @@ fn unresolved_epoch(h: &Harness, vm: Id) -> Option<(Id, Id)> {
         .unwrap()
 }
 
-async fn windows_harness() -> Harness {
-    Harness::start_configured(false, false, true, |fixture| fixture.windows_recipe = true).await
+fn windows_harness() -> Harness {
+    Harness::start_configured(false, false, true, |fixture| fixture.windows_recipe = true)
 }
 
 fn vm_state(h: &Harness, vm: Id) -> i64 {
