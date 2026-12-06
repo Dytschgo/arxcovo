@@ -11,6 +11,8 @@ use super::*;
 use crate::service::application::tests::private_temp;
 use std::fs;
 
+mod clone_cleanup;
+
 const NOW: i64 = 1_800_000_000_000;
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
@@ -85,7 +87,7 @@ struct SnapshotFixture {
     ctl: VmController<TestClock>,
     clock: TestClock,
     custody: FixtureCustody,
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
 }
 
 impl SnapshotFixture {
@@ -98,7 +100,7 @@ impl SnapshotFixture {
             ctl,
             clock,
             custody,
-            _root: root,
+            root,
         }
     }
 

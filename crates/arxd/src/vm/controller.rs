@@ -183,6 +183,13 @@ pub struct VmController<C> {
 struct AdmissionGate {
     closed: bool,
     custody_uncertain: bool,
+    untouched_clone: Option<UntouchedClone>,
+}
+
+struct UntouchedClone {
+    operation: Id,
+    activity: i64,
+    slots: PairSlots,
 }
 
 impl AdmissionGate {
@@ -875,10 +882,11 @@ impl<C: Clock> VmController<C> {
             .chain_update(seconds.to_be_bytes())
             .finalize()
             .into();
-        let closed = self
+        let mut gate = self
             .gate
             .lock()
             .map_err(|_| anyhow::anyhow!("VM gate unavailable"))?;
+        self.drain_untouched_clone(&mut gate)?;
         let admitted = map_full(self.store.transact(|db| {
             let clock = self.clock.now();
             let now = utc(clock)?;
@@ -889,7 +897,7 @@ impl<C: Clock> VmController<C> {
                 action: Action::Clone as i64,
             };
             match binding.replay(
-                db, now, closed.rejects_fresh() || store::has_failed_clone_cleanup(db)?,
+                db, now, gate.rejects_fresh() || store::has_failed_clone_cleanup(db)?,
             )? {
                     Ok(Some(prior)) => return Ok(Ok(CloneAdmission::Existing(prior.operation))),
                     Err(reason) => return Ok(Err(reason)),
@@ -952,13 +960,14 @@ impl<C: Clock> VmController<C> {
                 }, operation)))
         }))?;
         if let Ok(admission) = &admitted {
-            self.bind_committed_clone(admission, bind)?;
+            self.bind_committed_clone(&mut gate, admission, bind)?;
         }
         Ok(admitted)
     }
 
     fn bind_committed_clone(
         &self,
+        gate: &mut AdmissionGate,
         admission: &CloneAdmission,
         bind: impl FnOnce(&PendingOperation, PairSlots, OperationRef) -> Result<()>,
     ) -> Result<()> {
@@ -967,16 +976,30 @@ impl<C: Clock> VmController<C> {
         if let CloneAdmission::Fresh(_, slots, worker, operation) = admission
             && let Err(error) = bind(worker, *slots, *operation)
         {
+            gate.untouched_clone = Some(UntouchedClone {
+                operation: operation.id,
+                activity: worker.activity_id,
+                slots: *slots,
+            });
+            self.drain_untouched_clone(gate)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn drain_untouched_clone(&self, gate: &mut AdmissionGate) -> Result<()> {
+        if let Some(clone) = &gate.untouched_clone {
             self.store.transact(|db| {
                 store::fail_untouched_clone(
                     db,
-                    operation.id,
-                    worker.activity_id,
-                    *slots,
+                    clone.operation,
+                    clone.activity,
+                    clone.slots,
                     utc(self.clock.now())?,
                 )
             })?;
-            return Err(error);
+            // The transaction can roll back at commit even after all SQL succeeds.
+            gate.untouched_clone = None;
         }
         Ok(())
     }
@@ -1485,11 +1508,12 @@ impl<C: Clock> VmController<C> {
             .sweeps
             .lock()
             .map_err(|_| anyhow::anyhow!("VM reaper unavailable"))?;
-        let gate = self
+        let mut gate = self
             .gate
             .lock()
             .map_err(|_| anyhow::anyhow!("VM gate unavailable"))?;
         ensure!(gate.closed, "close VM admission before recovery");
+        self.drain_untouched_clone(&mut gate)?;
         self.store
             .transact(|db| store::recover(db, utc(self.clock.now())?))
     }

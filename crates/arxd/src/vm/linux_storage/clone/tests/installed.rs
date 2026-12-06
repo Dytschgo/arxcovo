@@ -49,6 +49,7 @@ struct Fixture {
     observer_down: Cell<bool>,
     bind_failure: Cell<Option<BindFailure>>,
     bind_attempt: Cell<Option<Allocation>>,
+    catalog_reader: RefCell<Option<Connection>>,
     claim_headroom: Cell<Option<(u64, u64)>>,
     hidden_bytes: Cell<u64>,
     interrupt_unlink: Cell<bool>,
@@ -79,6 +80,7 @@ impl Fixture {
             observer_down: Cell::new(false),
             bind_failure: Cell::new(None),
             bind_attempt: Cell::new(None),
+            catalog_reader: RefCell::new(None),
             claim_headroom: Cell::new(None),
             hidden_bytes: Cell::new(0),
             interrupt_unlink: Cell::new(false),
@@ -347,6 +349,7 @@ impl MetadataFence for Metadata {
 enum BindFailure {
     Refused,
     ObserverLost,
+    CatalogReader,
 }
 
 struct Lease<'a> {
@@ -390,6 +393,11 @@ impl InstalledWriterLease for Lease<'_> {
 
     fn bind(&self, epoch: WriterEpoch, allocation: Allocation) -> Result<LeasePin, Denied> {
         let db = self.fixture.connect()?;
+        let failure = self.fixture.bind_failure.take();
+        if matches!(failure, Some(BindFailure::CatalogReader)) {
+            db.execute_batch("BEGIN DEFERRED")
+                .map_err(|_| FIXTURE_REFUSED)?;
+        }
         let committed: bool = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM linux_test_writer_v1 w
@@ -414,9 +422,13 @@ impl InstalledWriterLease for Lease<'_> {
             return Err(FIXTURE_REFUSED);
         }
         self.fixture.bind_attempt.set(Some(allocation));
-        match self.fixture.bind_failure.take() {
+        match failure {
             Some(BindFailure::Refused) => return Err(FIXTURE_REFUSED),
             Some(BindFailure::ObserverLost) => self.fixture.observer_down.set(true),
+            Some(BindFailure::CatalogReader) => {
+                self.fixture.catalog_reader.replace(Some(db));
+                return Err(FIXTURE_REFUSED);
+            }
             None => {}
         }
         let mut pin = self.pin.get();

@@ -90,8 +90,14 @@ impl<C: Clock> VmController<C> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the clock reading is invalid or the store transaction fails.
+    /// Returns an error if the admission gate is poisoned, the clock reading is invalid,
+    /// or the store transaction fails.
     pub fn claim_expired(&self) -> Result<Vec<ExpiryClaim>> {
+        let mut gate = self
+            .gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("VM gate unavailable"))?;
+        self.drain_untouched_clone(&mut gate)?;
         self.store
             .transact(|db| store::expiry_claims(db, utc(self.clock.now())?))
     }
@@ -321,6 +327,11 @@ impl<C: Clock> VmController<C> {
                 .gate
                 .lock()
                 .map_err(|_| anyhow::anyhow!("VM gate unavailable"))?;
+            // Settle the untouched clone before expiry can claim its generation.
+            // A failed settlement leaves the tuple armed for the next turn or admission.
+            if self.drain_untouched_clone(&mut gate).is_err() {
+                return Ok(false);
+            }
             gate.custody_uncertain = true;
             self.store.transact(|db| {
                 let now = utc(self.clock.now())?;

@@ -722,7 +722,11 @@ fn lease_expires(controller: &VmController<TestClock>, vm: Id) -> i64 {
 
 #[test]
 fn post_commit_bind_failure_settles_and_releases_the_reservation() {
-    for failure in [BindFailure::Refused, BindFailure::ObserverLost] {
+    for failure in [
+        BindFailure::Refused,
+        BindFailure::ObserverLost,
+        BindFailure::CatalogReader,
+    ] {
         run_case(|case| {
             let initial_charge = ledger_bytes(&case.controller);
             let before = case.fixture.custody(&case.enrollment, None);
@@ -730,8 +734,34 @@ fn post_commit_bind_failure_settles_and_releases_the_reservation() {
                 StorageWriter::acquire(case.store(), &case.enrollment, case.fixture, &&before)
                     .unwrap();
             case.fixture.bind_failure.set(Some(failure));
-            assert!(case.reserve(&writer, 1, CloneLayout::Prepared).is_err());
+            let failed = case.reserve(&writer, 1, CloneLayout::Prepared);
             let attempted = case.fixture.bind_attempt.get().unwrap();
+            if matches!(failure, BindFailure::CatalogReader) {
+                let Err(error) = failed else {
+                    panic!("active catalog reader should block cleanup commit");
+                };
+                assert_eq!(
+                    error
+                        .downcast_ref::<rusqlite::Error>()
+                        .and_then(rusqlite::Error::sqlite_error_code),
+                    Some(rusqlite::ErrorCode::DatabaseBusy),
+                    "{error:#}"
+                );
+                assert_eq!(
+                    ledger_bytes(&case.controller),
+                    initial_charge + CHARGE.total().unwrap()
+                );
+                let status = case
+                    .controller
+                    .operation_status(OWNER, attempted.operation)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(status.state, Status::Pending);
+                assert_eq!(status.cleanup, None);
+                drop(case.fixture.catalog_reader.take().unwrap());
+            } else {
+                assert!(failed.is_err());
+            }
             let StorageAdmission::Existing(replay) = case
                 .reserve(&writer, 1, CloneLayout::Prepared)
                 .unwrap()
