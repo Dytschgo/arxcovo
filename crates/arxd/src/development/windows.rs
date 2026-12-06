@@ -583,6 +583,10 @@ pub(super) fn run(
         }
     })
 }
+#[expect(
+    clippy::too_many_lines,
+    reason = "The suspended process lifecycle keeps its native operations in one unsafe scope"
+)]
 fn run_inner(
     execution: &Execution,
     r: &Request,

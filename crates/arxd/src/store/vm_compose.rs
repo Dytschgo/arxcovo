@@ -1292,6 +1292,10 @@ pub(crate) fn prepare_owner_retirement(
     Ok(())
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Consume the retirement proof so a caller cannot reuse it"
+)]
 pub(crate) fn complete_owner_retirement(
     db: &Connection,
     proof: compose_backup::OwnerRetirementProof,
@@ -1512,6 +1516,10 @@ pub(crate) fn terminal_backup_on_boot(
 /// a `PartialCleanupProof` constructed by attributed custody after confirming
 /// removal of the staging leaf and any never-settled leaf. Settled backups are
 /// unaffected and guarded by `SQLite` immutability triggers.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Consume the attributed cleanup proof so a caller cannot reuse it"
+)]
 pub(crate) fn reconcile_partial_backup(
     db: &Connection,
     proof: compose_backup::PartialCleanupProof,

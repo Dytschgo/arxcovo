@@ -245,106 +245,135 @@ async fn observe_learner_worker(worker: LearnerWorker) -> Result<(), &'static st
     let mut handle = worker.lock().await;
     (&mut *handle).await.map_err(|_| "supervisor join")?
 }
-async fn learner_once(case: u8) -> Result<(), &'static str> {
-    use super::super::{ConsensusNode, MembershipBlob, Params, VoteLogStore, WireMembership};
-    use futures_util::FutureExt;
-    use openraft::network::{NetSnapshot, NetVote, RaftNetworkFactory};
-    let mut evidence = LearnerEvidence::default();
-    evidence.checkpoint(case);
-    let mut reservations = 0;
-    let mut setup_releases = Vec::new();
-    // Every fallible pre-Engine step is in one scope. Errors and unwinding drop
-    // its sockets/stores before the terminal checkpoint observes registered acks.
-    let setup = std::panic::AssertUnwindSafe(async {
-        let mut f = Fixture::new();
-        setup_releases.push(
-            f.sm.0
-                .lock()
-                .map_err(|_| "fixture release observer")?
-                .released(),
-        );
-        let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
-        let sl = TcpListener::bind(loopback)
-            .await
-            .map_err(|_| "sender reservation")?;
-        reservations += 1;
-        let rl = TcpListener::bind(loopback)
-            .await
-            .map_err(|_| "receiver reservation")?;
-        reservations += 1;
-        let sa = sl.local_addr().map_err(|_| "sender address")?;
-        let ra = rl.local_addr().map_err(|_| "receiver address")?;
-        if sa.ip() != loopback.ip()
-            || ra.ip() != loopback.ip()
-            || sa.port() == 0
-            || ra.port() == 0
-            || sa == ra
-        {
-            return Err("reservation identity");
-        }
-        let m = MembershipBlob::new(
-            WireMembership::new(
-                vec![std::collections::BTreeSet::from([1])],
-                BTreeMap::from([(1, sa.to_string()), (2, ra.to_string())]),
-            )
-            .map_err(|_| "membership")?
-            .encode()
-            .map_err(|_| "membership encoding")?,
+use super::super::{ConsensusNode, Engine, MembershipBlob, Params, VoteLogStore, WireMembership};
+use futures_util::FutureExt;
+use openraft::network::{NetSnapshot, NetVote, RaftNetworkFactory};
+
+struct LearnerSetup {
+    f: Fixture,
+    sa: SocketAddr,
+    ra: SocketAddr,
+    sl: TcpListener,
+    rl: TcpListener,
+    m: MembershipBlob,
+    sd: std::path::PathBuf,
+    rd: std::path::PathBuf,
+    original: Vec<u8>,
+    sender_original: Vec<u8>,
+    donor_snapshot: Option<Vec<u8>>,
+    init: Init,
+    original_enrollment: Vec<u8>,
+    sender_release: Released,
+    sender_weak: std::sync::Weak<Mutex<StateStore>>,
+    sender: TransportOwner,
+    sf: PeerFactory,
+    receiver: TransportOwner,
+    pending: AppendClient,
+    pending_refused: bool,
+}
+
+async fn reserve_learner_peers(
+    reservations: &mut usize,
+) -> Result<(TcpListener, TcpListener, SocketAddr, SocketAddr), &'static str> {
+    let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+    let sl = TcpListener::bind(loopback)
+        .await
+        .map_err(|_| "sender reservation")?;
+    *reservations += 1;
+    let rl = TcpListener::bind(loopback)
+        .await
+        .map_err(|_| "receiver reservation")?;
+    *reservations += 1;
+    let sa = sl.local_addr().map_err(|_| "sender address")?;
+    let ra = rl.local_addr().map_err(|_| "receiver address")?;
+    if sa.ip() != loopback.ip()
+        || ra.ip() != loopback.ip()
+        || sa.port() == 0
+        || ra.port() == 0
+        || sa == ra
+    {
+        return Err("reservation identity");
+    }
+    Ok((sl, rl, sa, ra))
+}
+
+async fn seed_learner_run(
+    case: u8,
+    reservations: &mut usize,
+    setup_releases: &mut Vec<Released>,
+) -> Result<(LearnerSetup, PeerFactory), &'static str> {
+    let mut f = Fixture::new();
+    setup_releases.push(
+        f.sm.0
+            .lock()
+            .map_err(|_| "fixture release observer")?
+            .released(),
+    );
+    let (sl, rl, sa, ra) = reserve_learner_peers(reservations).await?;
+    let m = MembershipBlob::new(
+        WireMembership::new(
+            vec![std::collections::BTreeSet::from([1])],
+            BTreeMap::from([(1, sa.to_string()), (2, ra.to_string())]),
         )
-        .map_err(|_| "membership bounds")?;
-        let sd = private_temp().keep();
-        let rd = private_temp().keep();
-        let original = seed_learner(&rd, &f, &m, None, &mut setup_releases)?;
-        let sender_original = seed_learner(&sd, &f, &m, None, &mut setup_releases)?;
-        let donor_snapshot = if case == 3 {
-            let donor = private_temp().keep();
-            Some(seed_learner(
-                &donor,
-                &f,
-                &m,
-                Some(LogPos {
-                    term: 1,
-                    leader: 1,
-                    index: 2,
-                }),
-                &mut setup_releases,
-            )?)
-        } else {
-            None
-        };
-        let init = Init {
-            cluster: CLUSTER,
-            first_free: node(3),
-        };
-        f.sm = SmAdapter(Arc::new(Mutex::new(
-            StateStore::open(&sd, init).map_err(|_| "sender reopen")?,
-        )));
-        let mut original_enrollment = Vec::new();
-        crate::cluster::enrollment::codec::encode(
-            f.sm.0.lock().map_err(|_| "sender enrollment lock")?.state(),
-            &mut original_enrollment,
-        );
-        let sender_release = f.sm.0.lock().map_err(|_| "sender lock")?.released();
-        setup_releases.push(sender_release.clone());
-        let sender_weak = Arc::downgrade(&f.sm.0);
-        let credentials = |identity: &Identity| Credentials {
-            root: f.root.clone(),
-            leaf: identity.cert.clone(),
-            key: identity.private_key(),
-            time: Arc::new(pki::FixedTime(1001)),
-        };
-        let (sender, mut sf) = TransportOwner::pending(CLUSTER, node(1), credentials(&f.client));
-        sf.loopback = true;
-        let (receiver, mut rf) = TransportOwner::pending(CLUSTER, node(2), credentials(&f.server));
-        rf.loopback = true;
-        let mut pending = sf
-            .new_client(2, &openraft::BasicNode::new(ra.to_string()))
-            .await;
-        let pending_refused = pending
-            .pre_vote(ballot_request(), RPCOption::new(Duration::from_secs(4)))
-            .await
-            .is_err();
-        Ok((
+        .map_err(|_| "membership")?
+        .encode()
+        .map_err(|_| "membership encoding")?,
+    )
+    .map_err(|_| "membership bounds")?;
+    let sd = private_temp().keep();
+    let rd = private_temp().keep();
+    let original = seed_learner(&rd, &f, &m, None, setup_releases)?;
+    let sender_original = seed_learner(&sd, &f, &m, None, setup_releases)?;
+    let donor_snapshot = if case == 3 {
+        let donor = private_temp().keep();
+        Some(seed_learner(
+            &donor,
+            &f,
+            &m,
+            Some(LogPos {
+                term: 1,
+                leader: 1,
+                index: 2,
+            }),
+            setup_releases,
+        )?)
+    } else {
+        None
+    };
+    let init = Init {
+        cluster: CLUSTER,
+        first_free: node(3),
+    };
+    f.sm = SmAdapter(Arc::new(Mutex::new(
+        StateStore::open(&sd, init).map_err(|_| "sender reopen")?,
+    )));
+    let mut original_enrollment = Vec::new();
+    crate::cluster::enrollment::codec::encode(
+        f.sm.0.lock().map_err(|_| "sender enrollment lock")?.state(),
+        &mut original_enrollment,
+    );
+    let sender_release = f.sm.0.lock().map_err(|_| "sender lock")?.released();
+    setup_releases.push(sender_release.clone());
+    let sender_weak = Arc::downgrade(&f.sm.0);
+    let credentials = |identity: &Identity| Credentials {
+        root: f.root.clone(),
+        leaf: identity.cert.clone(),
+        key: identity.private_key(),
+        time: Arc::new(pki::FixedTime(1001)),
+    };
+    let (sender, mut sf) = TransportOwner::pending(CLUSTER, node(1), credentials(&f.client));
+    sf.loopback = true;
+    let (receiver, mut rf) = TransportOwner::pending(CLUSTER, node(2), credentials(&f.server));
+    rf.loopback = true;
+    let mut pending = sf
+        .new_client(2, &openraft::BasicNode::new(ra.to_string()))
+        .await;
+    let pending_refused = pending
+        .pre_vote(ballot_request(), RPCOption::new(Duration::from_secs(4)))
+        .await
+        .is_err();
+    Ok((
+        LearnerSetup {
             f,
             sa,
             ra,
@@ -363,37 +392,24 @@ async fn learner_once(case: u8) -> Result<(), &'static str> {
             sender,
             sf,
             receiver,
-            rf,
             pending,
             pending_refused,
-        ))
-    })
-    .catch_unwind()
-    .await;
-    let (
-        f,
-        sa,
-        ra,
-        sl,
-        rl,
-        m,
-        sd,
-        rd,
-        original,
-        sender_original,
-        donor_snapshot,
-        init,
-        original_enrollment,
-        sender_release,
-        sender_weak,
-        mut sender,
-        mut sf,
-        mut receiver,
+        },
         rf,
-        mut pending,
-        pending_refused,
-    ) = finish_learner_setup(case, &mut evidence, setup, reservations, &setup_releases)?;
-    let rdir = rd.clone();
+    ))
+}
+
+type LearnerStartup =
+    Result<Result<ConsensusNode, super::super::StartError>, tokio::task::JoinError>;
+
+async fn start_learner(
+    case: u8,
+    evidence: &mut LearnerEvidence,
+    rd: &std::path::Path,
+    init: Init,
+    rf: PeerFactory,
+) -> (bool, LearnerStartup) {
+    let rdir = rd.to_owned();
     let mut startup =
         tokio::spawn(
             async move { ConsensusNode::start(2, &rdir, init, Params::default(), rf).await },
@@ -416,220 +432,309 @@ async fn learner_once(case: u8) -> Result<(), &'static str> {
         evidence.fail("startup observation expired");
     }
     evidence.checkpoint(case);
-    let mut receiver_node = match started {
-        Ok(Ok(n)) => n,
-        failure => {
-            evidence.startup = Some(if failure.is_err() {
-                "startup worker join failed"
-            } else {
-                "startup Fatal before node returned"
-            });
-            evidence.fail("startup failed; Engine cleanup unconfirmed");
-            let sc = sender.close().await;
-            let rc = receiver.close().await;
-            evidence.transport = Some((format!("{sc:?}"), format!("{rc:?}")));
-            evidence.reclaimed = Some((reclaimed(&sender), reclaimed(&receiver)));
-            evidence.checkpoint(case);
-            // Pre-return Fatal exposes no Engine/release handle. Only attempt one
-            // owned offline reopen after transport joins; it cannot erase Fatal.
-            if sender.joined() && receiver.joined() {
-                let rdir = rd.clone();
-                let mut reopen =
-                    tokio::task::spawn_blocking(move || -> Result<(), &'static str> {
-                        let log =
-                            VoteLogStore::open(&rdir, CLUSTER).map_err(|_| "fatal log reopen")?;
-                        let sm = StateStore::open(&rdir, init).map_err(|_| "fatal state reopen")?;
-                        let lr = log.released();
-                        let sr = sm.released();
-                        drop(log);
-                        drop(sm);
-                        if !lr.is_set() || !sr.is_set() {
-                            return Err("fatal reopened stores release");
-                        }
-                        Ok(())
-                    });
-                let result = if let Ok(r) = timeout(OBSERVE, &mut reopen).await {
-                    evidence.readback_observed = Some(true);
-                    r
-                } else {
-                    evidence.readback_observed = Some(false);
-                    evidence.checkpoint(case);
-                    reopen.await
-                };
-                evidence.readback = Some(result.unwrap_or(Err("fatal readback worker join")));
-                evidence.checkpoint(case);
-            }
-            LEARNER_RETAINED
-                .lock()
-                .unwrap()
-                .push(Box::new((sender, receiver, f, sl, rl, sf, pending)));
-            return Err(evidence.first.unwrap());
-        }
-    };
-    let log_release = receiver_node.log_released.clone();
-    let sm_release = receiver_node.sm_released.clone();
-    let log_weak = receiver_node.log_weak.clone();
-    let sm_weak = receiver_node.sm_weak.clone();
-    let mut expected_snapshot = if case < 2 {
-        Some(original.clone())
+    (startup_observed, started)
+}
+
+async fn retain_failed_learner(
+    case: u8,
+    evidence: &mut LearnerEvidence,
+    setup: LearnerSetup,
+    join_failed: bool,
+) -> &'static str {
+    let LearnerSetup {
+        mut sender,
+        mut receiver,
+        f,
+        rd,
+        init,
+        sl,
+        rl,
+        sf,
+        pending,
+        ..
+    } = setup;
+    evidence.startup = Some(if join_failed {
+        "startup worker join failed"
     } else {
-        None
-    };
-    let outcome = std::panic::AssertUnwindSafe(async {
-        if !startup_observed || !pending_refused {
-            return Err("startup/Pending observation");
-        }
-        let sm = receiver_node.sm.as_ref().ok_or("receiver sm")?;
-        let raft = receiver_node.raft.as_ref().ok_or("receiver raft")?;
-        receiver
-            .attach_reserved(
-                sm,
-                Arc::new(super::super::peer_network::EngineDispatch { raft: raft.clone() }),
-                rl,
-                ra,
-            )
-            .map_err(|_| "receiver attach")?;
-        sender
-            .attach_reserved(&f.sm, Spy::exact(None), sl, sa)
-            .map_err(|_| "sender attach")?;
-        let metrics = raft.metrics();
-        let initial = metrics.borrow_watched().clone();
-        drop(metrics);
-        let expected_membership = openraft::StoredMembership::new(
-            Some(log_id(1, 1, 1)),
-            super::super::decode(&m).map_err(|_| "initial membership decode")?,
-        );
-        if *initial.membership_config != expected_membership
-            || *initial.committed_membership_config != expected_membership
-            || initial.state != openraft::ServerState::Learner
-            || initial.last_applied != Some(log_id(1, 1, 1))
-            || initial.local_committed != Some(log_id(1, 1, 1))
-            || initial.vote
-                != vote(StoredVote {
-                    term: 2,
-                    node: 1,
-                    committed: false,
-                })
-        {
-            return Err("initial learner state");
-        }
-        let mut c = sf
-            .new_client(2, &openraft::BasicNode::new(ra.to_string()))
-            .await;
-        let v3 = vote(StoredVote {
-            term: 3,
-            node: 1,
-            committed: case >= 2,
+        "startup Fatal before node returned"
+    });
+    evidence.fail("startup failed; Engine cleanup unconfirmed");
+    let sc = sender.close().await;
+    let rc = receiver.close().await;
+    evidence.transport = Some((format!("{sc:?}"), format!("{rc:?}")));
+    evidence.reclaimed = Some((reclaimed(&sender), reclaimed(&receiver)));
+    evidence.checkpoint(case);
+    // Pre-return Fatal exposes no Engine/release handle. Only attempt one
+    // owned offline reopen after transport joins; it cannot erase Fatal.
+    if sender.joined() && receiver.joined() {
+        let rdir = rd.clone();
+        let mut reopen = tokio::task::spawn_blocking(move || -> Result<(), &'static str> {
+            let log = VoteLogStore::open(&rdir, CLUSTER).map_err(|_| "fatal log reopen")?;
+            let sm = StateStore::open(&rdir, init).map_err(|_| "fatal state reopen")?;
+            let lr = log.released();
+            let sr = sm.released();
+            drop(log);
+            drop(sm);
+            if !lr.is_set() || !sr.is_set() {
+                return Err("fatal reopened stores release");
+            }
+            Ok(())
         });
-        let l1 = log_id(1, 1, 1);
-        match case {
-            0 | 1 => {
-                let r = Ballot {
-                    vote: v3,
+        let result = if let Ok(r) = timeout(OBSERVE, &mut reopen).await {
+            evidence.readback_observed = Some(true);
+            r
+        } else {
+            evidence.readback_observed = Some(false);
+            evidence.checkpoint(case);
+            reopen.await
+        };
+        evidence.readback = Some(result.unwrap_or(Err("fatal readback worker join")));
+        evidence.checkpoint(case);
+    }
+    LEARNER_RETAINED
+        .lock()
+        .unwrap()
+        .push(Box::new((sender, receiver, f, sl, rl, sf, pending)));
+    evidence.first.unwrap()
+}
+
+struct LearnerRpc<'a> {
+    startup_observed: bool,
+    pending_refused: bool,
+    receiver_node: &'a ConsensusNode,
+    receiver: &'a mut TransportOwner,
+    sender: &'a mut TransportOwner,
+    sf: &'a mut PeerFactory,
+    f: &'a Fixture,
+    sl: TcpListener,
+    rl: TcpListener,
+    sa: SocketAddr,
+    ra: SocketAddr,
+    m: &'a MembershipBlob,
+    donor_snapshot: Option<&'a Vec<u8>>,
+    expected_snapshot: &'a mut Option<Vec<u8>>,
+}
+
+async fn exercise_learner(case: u8, run: LearnerRpc<'_>) -> Result<(), &'static str> {
+    let LearnerRpc {
+        startup_observed,
+        pending_refused,
+        receiver_node,
+        receiver,
+        sender,
+        sf,
+        f,
+        sl,
+        rl,
+        sa,
+        ra,
+        m,
+        donor_snapshot,
+        expected_snapshot,
+    } = run;
+    if !startup_observed || !pending_refused {
+        return Err("startup/Pending observation");
+    }
+    let sm = receiver_node.sm.as_ref().ok_or("receiver sm")?;
+    let raft = receiver_node.raft.as_ref().ok_or("receiver raft")?;
+    receiver
+        .attach_reserved(
+            sm,
+            Arc::new(super::super::peer_network::EngineDispatch { raft: raft.clone() }),
+            rl,
+            ra,
+        )
+        .map_err(|_| "receiver attach")?;
+    sender
+        .attach_reserved(&f.sm, Spy::exact(None), sl, sa)
+        .map_err(|_| "sender attach")?;
+    let metrics = raft.metrics();
+    let initial = metrics.borrow_watched().clone();
+    drop(metrics);
+    let expected_membership = openraft::StoredMembership::new(
+        Some(log_id(1, 1, 1)),
+        super::super::decode(m).map_err(|_| "initial membership decode")?,
+    );
+    if *initial.membership_config != expected_membership
+        || *initial.committed_membership_config != expected_membership
+        || initial.state != openraft::ServerState::Learner
+        || initial.last_applied != Some(log_id(1, 1, 1))
+        || initial.local_committed != Some(log_id(1, 1, 1))
+        || initial.vote
+            != vote(StoredVote {
+                term: 2,
+                node: 1,
+                committed: false,
+            })
+    {
+        return Err("initial learner state");
+    }
+    let c = sf
+        .new_client(2, &openraft::BasicNode::new(ra.to_string()))
+        .await;
+    let snapshot = LearnerSnapshot {
+        sf,
+        ra,
+        m,
+        sm,
+        donor_snapshot,
+        expected_snapshot,
+    };
+    exercise_learner_rpc(case, c, snapshot, raft).await
+}
+
+struct LearnerSnapshot<'a> {
+    sf: &'a mut PeerFactory,
+    ra: SocketAddr,
+    m: &'a MembershipBlob,
+    sm: &'a SmAdapter,
+    donor_snapshot: Option<&'a Vec<u8>>,
+    expected_snapshot: &'a mut Option<Vec<u8>>,
+}
+
+async fn exercise_learner_rpc(
+    case: u8,
+    mut c: AppendClient,
+    snapshot: LearnerSnapshot<'_>,
+    raft: &Engine,
+) -> Result<(), &'static str> {
+    let v3 = vote(StoredVote {
+        term: 3,
+        node: 1,
+        committed: case >= 2,
+    });
+    let l1 = log_id(1, 1, 1);
+    if case == 3 {
+        return exercise_learner_snapshot(snapshot, raft, v3).await;
+    }
+    match case {
+        0 | 1 => {
+            let r = Ballot {
+                vote: v3,
+                last_log_id: Some(l1),
+                leadership_transfer_from: None,
+            };
+            let reply = if case == 0 {
+                c.pre_vote(r, RPCOption::new(Duration::from_secs(4))).await
+            } else {
+                c.vote(r, RPCOption::new(Duration::from_secs(4))).await
+            }
+            .map_err(|_| "learner ballot RPC")?;
+            if reply
+                != (BallotReply {
+                    vote: if case == 0 {
+                        vote(StoredVote {
+                            term: 2,
+                            node: 1,
+                            committed: false,
+                        })
+                    } else {
+                        v3
+                    },
+                    vote_granted: true,
                     last_log_id: Some(l1),
-                    leadership_transfer_from: None,
-                };
-                let reply = if case == 0 {
-                    c.pre_vote(r, RPCOption::new(Duration::from_secs(4))).await
-                } else {
-                    c.vote(r, RPCOption::new(Duration::from_secs(4))).await
-                }
-                .map_err(|_| "learner ballot RPC")?;
-                if reply
-                    != (BallotReply {
-                        vote: if case == 0 {
-                            vote(StoredVote {
-                                term: 2,
-                                node: 1,
-                                committed: false,
-                            })
-                        } else {
-                            v3
-                        },
-                        vote_granted: true,
-                        last_log_id: Some(l1),
-                    })
-                {
-                    return Err("learner exact ballot reply");
-                }
+                })
+            {
+                return Err("learner exact ballot reply");
             }
-            2 => {
-                let a2 = log_id(3, 1, 2);
-                let r = AppendEntriesRequest {
-                    vote: v3,
-                    prev_log_id: Some(l1),
-                    entries: vec![Entry {
-                        log_id: a2,
-                        payload: EntryPayload::Blank,
-                    }],
-                    leader_commit: Some(a2),
-                };
-                if c.append_entries(r, RPCOption::new(Duration::from_secs(4)))
-                    .await
-                    .map_err(|_| "learner append RPC")?
-                    != Ok(Some(a2))
-                {
-                    return Err("learner exact append");
-                }
-                raft.wait(Some(OBSERVE))
-                    .applied_index(Some(2), "learner append applied")
-                    .await
-                    .map_err(|_| "append application observation")?;
-            }
-            3 => {
-                let bs = donor_snapshot.clone().ok_or("snapshot donor")?;
-                let meta = openraft::SnapshotMeta {
-                    last_log_id: Some(log_id(1, 1, 2)),
-                    last_membership: openraft::StoredMembership::new(
-                        Some(l1),
-                        super::super::decode(&m).map_err(|_| "snapshot membership")?,
-                    ),
-                };
-                let mut c = sf
-                    .new_snapshot_client(2, &openraft::BasicNode::new(ra.to_string()))
-                    .await;
-                let reply = c
-                    .full_snapshot(
-                        v3,
-                        Snapshot {
-                            meta,
-                            snapshot: bs.clone(),
-                        },
-                        std::future::pending(),
-                        RPCOption::new(Duration::from_secs(4)),
-                    )
-                    .await
-                    .map_err(|_| "learner snapshot RPC")?;
-                expected_snapshot = Some(bs.clone());
-                if reply.vote != v3 {
-                    return Err("snapshot exact reply");
-                }
-                raft.wait(Some(OBSERVE))
-                    .applied_index(Some(2), "learner snapshot applied")
-                    .await
-                    .map_err(|_| "snapshot applied observation")?;
-                raft.wait(Some(OBSERVE))
-                    .purged(Some(log_id(1, 1, 2)), "learner snapshot purge")
-                    .await
-                    .map_err(|_| "snapshot purge observation")?;
-                if sm
-                    .0
-                    .try_lock()
-                    .map_err(|_| "snapshot read lock")?
-                    .snapshot()
-                    != bs
-                {
-                    return Err("snapshot installed bytes");
-                }
-            }
-            _ => return Err("case"),
         }
-        Ok(())
-    })
-    .catch_unwind()
-    .await;
+        2 => {
+            let a2 = log_id(3, 1, 2);
+            let r = AppendEntriesRequest {
+                vote: v3,
+                prev_log_id: Some(l1),
+                entries: vec![Entry {
+                    log_id: a2,
+                    payload: EntryPayload::Blank,
+                }],
+                leader_commit: Some(a2),
+            };
+            if c.append_entries(r, RPCOption::new(Duration::from_secs(4)))
+                .await
+                .map_err(|_| "learner append RPC")?
+                != Ok(Some(a2))
+            {
+                return Err("learner exact append");
+            }
+            raft.wait(Some(OBSERVE))
+                .applied_index(Some(2), "learner append applied")
+                .await
+                .map_err(|_| "append application observation")?;
+        }
+        _ => return Err("case"),
+    }
+    Ok(())
+}
+
+async fn exercise_learner_snapshot(
+    snapshot: LearnerSnapshot<'_>,
+    raft: &Engine,
+    v3: openraft::Vote<super::super::LeaderId>,
+) -> Result<(), &'static str> {
+    let LearnerSnapshot {
+        sf,
+        ra,
+        m,
+        sm,
+        donor_snapshot,
+        expected_snapshot,
+    } = snapshot;
+    let l1 = log_id(1, 1, 1);
+    let bs = donor_snapshot.cloned().ok_or("snapshot donor")?;
+    let meta = openraft::SnapshotMeta {
+        last_log_id: Some(log_id(1, 1, 2)),
+        last_membership: openraft::StoredMembership::new(
+            Some(l1),
+            super::super::decode(m).map_err(|_| "snapshot membership")?,
+        ),
+    };
+    let mut c = sf
+        .new_snapshot_client(2, &openraft::BasicNode::new(ra.to_string()))
+        .await;
+    let reply = c
+        .full_snapshot(
+            v3,
+            Snapshot {
+                meta,
+                snapshot: bs.clone(),
+            },
+            std::future::pending(),
+            RPCOption::new(Duration::from_secs(4)),
+        )
+        .await
+        .map_err(|_| "learner snapshot RPC")?;
+    *expected_snapshot = Some(bs.clone());
+    if reply.vote != v3 {
+        return Err("snapshot exact reply");
+    }
+    raft.wait(Some(OBSERVE))
+        .applied_index(Some(2), "learner snapshot applied")
+        .await
+        .map_err(|_| "snapshot applied observation")?;
+    raft.wait(Some(OBSERVE))
+        .purged(Some(log_id(1, 1, 2)), "learner snapshot purge")
+        .await
+        .map_err(|_| "snapshot purge observation")?;
+    if sm
+        .0
+        .try_lock()
+        .map_err(|_| "snapshot read lock")?
+        .snapshot()
+        != bs
+    {
+        return Err("snapshot installed bytes");
+    }
+    Ok(())
+}
+
+async fn close_learner_transport(
+    case: u8,
+    evidence: &mut LearnerEvidence,
+    body: Result<(), &'static str>,
+    sender: &mut TransportOwner,
+    receiver: &mut TransportOwner,
+) {
     // No test assertions/panic before explicit joins and unchanged node shutdown.
-    let body = outcome.unwrap_or(Err("fixture body panic"));
     evidence.body = Some(body);
     if let Err(reason) = body {
         evidence.fail(reason);
@@ -642,24 +747,14 @@ async fn learner_once(case: u8) -> Result<(), &'static str> {
         .await
         .unwrap_or(Err(Refusal::Deadline));
     evidence.transport = Some((format!("{sc:?}"), format!("{rc:?}")));
-    evidence.reclaimed = Some((reclaimed(&sender), reclaimed(&receiver)));
+    evidence.reclaimed = Some((reclaimed(sender), reclaimed(receiver)));
     if sc.is_err() || rc.is_err() {
         evidence.fail("transport close failed");
     }
     evidence.checkpoint(case);
-    if !sender.joined() || !receiver.joined() {
-        evidence.fail("transport cleanup unconfirmed; node shutdown withheld");
-        evidence.checkpoint(case);
-        LEARNER_RETAINED.lock().unwrap().push(Box::new((
-            sender,
-            receiver,
-            receiver_node,
-            f,
-            sf,
-            pending,
-        )));
-        return Err(evidence.first.unwrap());
-    }
+}
+
+async fn shutdown_learner_node(receiver_node: &mut ConsensusNode, evidence: &mut LearnerEvidence) {
     let shutdown = receiver_node.shutdown().await;
     evidence.shutdown = Some(match &shutdown {
         Ok(()) => serde_json::json!({"outcome": "Ok"}),
@@ -676,153 +771,176 @@ async fn learner_once(case: u8) -> Result<(), &'static str> {
     if shutdown.is_err() {
         evidence.fail("node shutdown failed");
     }
-    let owners_released = log_release.is_set()
-        && sm_release.is_set()
-        && log_weak.strong_count() == 0
-        && sm_weak.strong_count() == 0;
-    drop(receiver_node);
-    drop(f.sm);
-    let sender_released = sender_release.is_set() && sender_weak.strong_count() == 0;
-    evidence.released = Some((owners_released, sender_released));
-    if !owners_released || !sender_released {
-        evidence.fail("store release incomplete");
-    }
-    evidence.checkpoint(case);
-    // Weak factory/client handles remain live during exact same-directory readback.
-    let expected_rows = {
-        let e = StoredEntry::Enrollment(Command::Found {
-            cluster: CLUSTER,
-            members: FoundMembers::new([
-                (node(1), f.client.digest()),
-                (node(2), f.server.digest()),
-            ])
-            .map_err(|_| "readback key members")?,
-            proposed_at_ms: 100,
-        });
-        let mut rows = vec![
-            (
-                LogPos {
-                    term: 1,
-                    leader: 1,
-                    index: 0,
-                },
-                e,
-            ),
-            (
-                LogPos {
-                    term: 1,
-                    leader: 1,
-                    index: 1,
-                },
-                StoredEntry::Membership(m.clone()),
-            ),
-        ];
-        if case == 2 {
-            rows.push((
-                LogPos {
-                    term: 3,
-                    leader: 1,
-                    index: 2,
-                },
-                StoredEntry::Blank,
-            ));
-        }
-        if case == 3 {
-            rows.clear();
-        }
-        rows
-    };
-    let k1 = f.client.digest();
-    let k2 = f.server.digest();
-    let mut readback = tokio::task::spawn_blocking(move || {
-        let mut log = VoteLogStore::open(&rd, CLUSTER).map_err(|_| "receiver log reopen")?;
-        let sm = StateStore::open(&rd, init).map_err(|_| "receiver state reopen")?;
-        let lr = log.released();
-        let sr = sm.released();
-        let receiver_result = (|| -> Result<(), &'static str> {
-            let expected = LogPos {
-                term: if case == 2 { 3 } else { 1 },
-                leader: 1,
-                index: if case >= 2 { 2 } else { 1 },
-            };
-            if sm.applied() != Some(expected)
-                || sm.membership()
-                    != Some(&(
-                        LogPos {
-                            term: 1,
-                            leader: 1,
-                            index: 1,
-                        },
-                        m,
-                    ))
-            {
-                return Err("reopened position/membership");
-            }
-            if log.vote().map_err(|_| "reopen vote")?
-                != Some(StoredVote {
-                    term: if case == 0 { 2 } else { 3 },
-                    node: 1,
-                    committed: case >= 2,
-                })
-            {
-                return Err("persisted vote");
-            }
-            if expected_snapshot.is_some_and(|b| sm.snapshot() != b) {
-                return Err("reopened snapshot bytes");
-            }
-            if log.entries(0, 3, 3).map_err(|_| "reopened rows")? != expected_rows {
-                return Err("reopened exact rows");
-            }
-            if sm.state().authorize_peer(CLUSTER, node(1), k1).is_err()
-                || sm.state().authorize_peer(CLUSTER, node(2), k2).is_err()
-            {
-                return Err("reopened applied registry");
-            }
+}
 
-            let state = log.log_state().map_err(|_| "reopened log state")?;
-            if state.last != Some(expected)
-                || state.purged != if case == 3 { Some(expected) } else { None }
-            {
-                return Err("reopened log bounds");
-            }
-            if log.live().map_err(|_| "reopen live")?
-                != if case == 3 {
-                    0
-                } else if case == 2 {
-                    3
-                } else {
-                    2
-                }
-            {
-                return Err("reopened row count");
-            }
-            super::super::preflight(&mut log, &sm).map_err(|_| "reopened preflight")?;
-            let mut enrollment = Vec::new();
-            crate::cluster::enrollment::codec::encode(sm.state(), &mut enrollment);
-            if enrollment != original_enrollment {
-                return Err("receiver enrollment bytes changed");
-            }
-            Ok(())
-        })();
-        drop(log);
-        drop(sm);
-        let sender_result = (|| -> Result<bool, &'static str> {
-            let sender = StateStore::open(&sd, init).map_err(|_| "sender state reopen")?;
-            if sender.snapshot() != sender_original {
-                return Err("sender seed changed");
-            }
-            let ss = sender.released();
-            drop(sender);
-            Ok(ss.is_set())
-        })();
-        let releases = (
-            lr.is_set(),
-            sr.is_set(),
-            sender_result.as_ref().is_ok_and(|v| *v),
-        );
-        let result = receiver_result.and(sender_result.map(|_| ()));
-        Ok::<_, &'static str>((result, releases))
+fn learner_readback_rows(
+    case: u8,
+    m: &MembershipBlob,
+    k1: KeyDigest,
+    k2: KeyDigest,
+) -> Result<Vec<(LogPos, StoredEntry)>, &'static str> {
+    let e = StoredEntry::Enrollment(Command::Found {
+        cluster: CLUSTER,
+        members: FoundMembers::new([(node(1), k1), (node(2), k2)])
+            .map_err(|_| "readback key members")?,
+        proposed_at_ms: 100,
     });
+    let mut rows = vec![
+        (
+            LogPos {
+                term: 1,
+                leader: 1,
+                index: 0,
+            },
+            e,
+        ),
+        (
+            LogPos {
+                term: 1,
+                leader: 1,
+                index: 1,
+            },
+            StoredEntry::Membership(m.clone()),
+        ),
+    ];
+    if case == 2 {
+        rows.push((
+            LogPos {
+                term: 3,
+                leader: 1,
+                index: 2,
+            },
+            StoredEntry::Blank,
+        ));
+    }
+    if case == 3 {
+        rows.clear();
+    }
+    Ok(rows)
+}
+
+struct LearnerReadback {
+    case: u8,
+    rd: std::path::PathBuf,
+    sd: std::path::PathBuf,
+    init: Init,
+    m: MembershipBlob,
+    expected_snapshot: Option<Vec<u8>>,
+    expected_rows: Vec<(LogPos, StoredEntry)>,
+    k1: KeyDigest,
+    k2: KeyDigest,
+    original_enrollment: Vec<u8>,
+    sender_original: Vec<u8>,
+}
+
+type LearnerReadbackResult = Result<(Result<(), &'static str>, (bool, bool, bool)), &'static str>;
+
+fn learner_readback(input: LearnerReadback) -> LearnerReadbackResult {
+    let LearnerReadback {
+        case,
+        rd,
+        sd,
+        init,
+        m,
+        expected_snapshot,
+        expected_rows,
+        k1,
+        k2,
+        original_enrollment,
+        sender_original,
+    } = input;
+    let mut log = VoteLogStore::open(&rd, CLUSTER).map_err(|_| "receiver log reopen")?;
+    let sm = StateStore::open(&rd, init).map_err(|_| "receiver state reopen")?;
+    let lr = log.released();
+    let sr = sm.released();
+    let receiver_result = (|| -> Result<(), &'static str> {
+        let expected = LogPos {
+            term: if case == 2 { 3 } else { 1 },
+            leader: 1,
+            index: if case >= 2 { 2 } else { 1 },
+        };
+        if sm.applied() != Some(expected)
+            || sm.membership()
+                != Some(&(
+                    LogPos {
+                        term: 1,
+                        leader: 1,
+                        index: 1,
+                    },
+                    m,
+                ))
+        {
+            return Err("reopened position/membership");
+        }
+        if log.vote().map_err(|_| "reopen vote")?
+            != Some(StoredVote {
+                term: if case == 0 { 2 } else { 3 },
+                node: 1,
+                committed: case >= 2,
+            })
+        {
+            return Err("persisted vote");
+        }
+        if expected_snapshot.is_some_and(|b| sm.snapshot() != b) {
+            return Err("reopened snapshot bytes");
+        }
+        if log.entries(0, 3, 3).map_err(|_| "reopened rows")? != expected_rows {
+            return Err("reopened exact rows");
+        }
+        if sm.state().authorize_peer(CLUSTER, node(1), k1).is_err()
+            || sm.state().authorize_peer(CLUSTER, node(2), k2).is_err()
+        {
+            return Err("reopened applied registry");
+        }
+
+        let state = log.log_state().map_err(|_| "reopened log state")?;
+        if state.last != Some(expected)
+            || state.purged != if case == 3 { Some(expected) } else { None }
+        {
+            return Err("reopened log bounds");
+        }
+        if log.live().map_err(|_| "reopen live")?
+            != if case == 3 {
+                0
+            } else if case == 2 {
+                3
+            } else {
+                2
+            }
+        {
+            return Err("reopened row count");
+        }
+        super::super::preflight(&mut log, &sm).map_err(|_| "reopened preflight")?;
+        let mut enrollment = Vec::new();
+        crate::cluster::enrollment::codec::encode(sm.state(), &mut enrollment);
+        if enrollment != original_enrollment {
+            return Err("receiver enrollment bytes changed");
+        }
+        Ok(())
+    })();
+    drop(log);
+    drop(sm);
+    let sender_result = (|| -> Result<bool, &'static str> {
+        let sender = StateStore::open(&sd, init).map_err(|_| "sender state reopen")?;
+        if sender.snapshot() != sender_original {
+            return Err("sender seed changed");
+        }
+        let ss = sender.released();
+        drop(sender);
+        Ok(ss.is_set())
+    })();
+    let releases = (
+        lr.is_set(),
+        sr.is_set(),
+        sender_result.as_ref().is_ok_and(|v| *v),
+    );
+    let result = receiver_result.and(sender_result.map(|_| ()));
+    Ok::<_, &'static str>((result, releases))
+}
+
+async fn observe_learner_readback(evidence: &mut LearnerEvidence, input: LearnerReadback) {
+    let case = input.case;
+    let mut readback = tokio::task::spawn_blocking(move || learner_readback(input));
     let (readback_observed, reopened) = if let Ok(r) = timeout(OBSERVE, &mut readback).await {
         (true, r)
     } else {
@@ -852,6 +970,15 @@ async fn learner_once(case: u8) -> Result<(), &'static str> {
     if let Err(reason) = reopened {
         evidence.fail(reason);
     }
+}
+
+async fn verify_learner_transport_closed(
+    case: u8,
+    evidence: &mut LearnerEvidence,
+    pending: &mut AppendClient,
+    sender: &TransportOwner,
+    receiver: &TransportOwner,
+) {
     let weak_refused = pending
         .pre_vote(ballot_request(), RPCOption::new(Duration::from_secs(4)))
         .await
@@ -860,12 +987,129 @@ async fn learner_once(case: u8) -> Result<(), &'static str> {
     if !weak_refused {
         evidence.fail("closed weak client accepted");
     }
-    if !reclaimed(&sender) || !reclaimed(&receiver) {
+    if !reclaimed(sender) || !reclaimed(receiver) {
         evidence.fail("transport units not reclaimed");
     }
     evidence.checkpoint(case);
+}
+
+async fn learner_once(case: u8) -> Result<(), &'static str> {
+    let mut evidence = LearnerEvidence::default();
+    evidence.checkpoint(case);
+    let mut reservations = 0;
+    let mut setup_releases = Vec::new();
+    // The scope drops sockets and stores before terminal setup evidence.
+    let setup = std::panic::AssertUnwindSafe(seed_learner_run(
+        case,
+        &mut reservations,
+        &mut setup_releases,
+    ))
+    .catch_unwind()
+    .await;
+    let (setup, rf) =
+        finish_learner_setup(case, &mut evidence, setup, reservations, &setup_releases)?;
+    run_learner_case(case, &mut evidence, setup, rf).await
+}
+
+async fn run_learner_case(
+    case: u8,
+    evidence: &mut LearnerEvidence,
+    mut setup: LearnerSetup,
+    rf: PeerFactory,
+) -> Result<(), &'static str> {
+    let (startup_observed, started) =
+        start_learner(case, evidence, &setup.rd, setup.init, rf).await;
+    let mut receiver_node = match started {
+        Ok(Ok(node)) => node,
+        failure => {
+            return Err(retain_failed_learner(case, evidence, setup, failure.is_err()).await);
+        }
+    };
+    let log_release = receiver_node.log_released.clone();
+    let sm_release = receiver_node.sm_released.clone();
+    let log_weak = receiver_node.log_weak.clone();
+    let sm_weak = receiver_node.sm_weak.clone();
+    let mut expected_snapshot = (case < 2).then(|| setup.original.clone());
+    let outcome = std::panic::AssertUnwindSafe(exercise_learner(
+        case,
+        LearnerRpc {
+            startup_observed,
+            pending_refused: setup.pending_refused,
+            receiver_node: &receiver_node,
+            receiver: &mut setup.receiver,
+            sender: &mut setup.sender,
+            sf: &mut setup.sf,
+            f: &setup.f,
+            sl: setup.sl,
+            rl: setup.rl,
+            sa: setup.sa,
+            ra: setup.ra,
+            m: &setup.m,
+            donor_snapshot: setup.donor_snapshot.as_ref(),
+            expected_snapshot: &mut expected_snapshot,
+        },
+    ))
+    .catch_unwind()
+    .await;
+    let body = outcome.unwrap_or(Err("fixture body panic"));
+    close_learner_transport(case, evidence, body, &mut setup.sender, &mut setup.receiver).await;
+    if !setup.sender.joined() || !setup.receiver.joined() {
+        evidence.fail("transport cleanup unconfirmed; node shutdown withheld");
+        evidence.checkpoint(case);
+        LEARNER_RETAINED.lock().unwrap().push(Box::new((
+            setup.sender,
+            setup.receiver,
+            receiver_node,
+            setup.f,
+            setup.sf,
+            setup.pending,
+        )));
+        return Err(evidence.first.unwrap());
+    }
+    shutdown_learner_node(&mut receiver_node, evidence).await;
+    let owners_released = log_release.is_set()
+        && sm_release.is_set()
+        && log_weak.strong_count() == 0
+        && sm_weak.strong_count() == 0;
+    drop(receiver_node);
+    drop(setup.f.sm);
+    let sender_released = setup.sender_release.is_set() && setup.sender_weak.strong_count() == 0;
+    evidence.released = Some((owners_released, sender_released));
+    if !owners_released || !sender_released {
+        evidence.fail("store release incomplete");
+    }
+    evidence.checkpoint(case);
+    // Weak factory/client handles remain live during exact same-directory readback.
+    let k1 = setup.f.client.digest();
+    let k2 = setup.f.server.digest();
+    let expected_rows = learner_readback_rows(case, &setup.m, k1, k2)?;
+    observe_learner_readback(
+        evidence,
+        LearnerReadback {
+            case,
+            rd: setup.rd,
+            sd: setup.sd,
+            init: setup.init,
+            m: setup.m,
+            expected_snapshot,
+            expected_rows,
+            k1,
+            k2,
+            original_enrollment: setup.original_enrollment,
+            sender_original: setup.sender_original,
+        },
+    )
+    .await;
+    verify_learner_transport_closed(
+        case,
+        evidence,
+        &mut setup.pending,
+        &setup.sender,
+        &setup.receiver,
+    )
+    .await;
     // Factories and weak clients outlive all reopen oracles.
-    drop((sf, pending));
+    drop((setup.sf, setup.pending));
     match evidence.first {
         Some(reason) => Err(reason),
         None => Ok(()),

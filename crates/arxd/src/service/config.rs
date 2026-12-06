@@ -827,6 +827,10 @@ pub(crate) mod owner_tests;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[expect(
+        clippy::struct_excessive_bools,
+        reason = "Independent fixture inputs are set by sibling tests using struct literals"
+    )]
     pub struct FakeResolver {
         pub admin: bool,
         pub group: bool,
@@ -872,6 +876,10 @@ pub(crate) mod tests {
     pub fn fixture() -> serde_json::Value {
         serde_json::json!({"schema":"arxd-service/1","client":{"identity":"1001"},"build_account":{"name":"builder","identity":"1002","gid":1002},"rights":"standard","workspace":"/work","environment":{"PATH":"/usr/bin"},"limits":{"max_concurrent_runs":1,"memory_bytes":1024,"pids":32},"agents":[{"principal":"test","token_sha256":"a".repeat(64)}],"granted_batch_right":false})
     }
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "The fixture API takes ownership of inputs assembled by sibling tests"
+    )]
     pub fn parse(v: serde_json::Value, r: &FakeResolver) -> Result<ServiceConfig, Error> {
         ServiceConfig::parse(
             &serde_json::to_vec(&v).unwrap(),

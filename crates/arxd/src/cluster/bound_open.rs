@@ -496,6 +496,7 @@ impl<'owner> BoundStores<'owner> {
         &mut self,
         validate: impl FnOnce(&Owner) -> Result<(), super::startup_plan::Refusal>,
     ) -> Result<(), BoundFailure> {
+        #[cfg(test)]
         self.access();
         validate(self.owner).map_err(BoundFailure::Inspection)
     }
@@ -577,11 +578,9 @@ impl<'owner> BoundStores<'owner> {
     pub(super) fn first_failure(&self) -> Option<BoundFailure> {
         self.failure
     }
+    #[cfg(test)]
     fn access(&mut self) {
-        #[cfg(test)]
-        {
-            self.accesses += 1;
-        }
+        self.accesses += 1;
     }
     fn original(&mut self, name: &str, fresh: bool) -> Result<File, BoundFailure> {
         if fresh {
@@ -602,6 +601,7 @@ impl<'owner> BoundStores<'owner> {
         }
     }
     fn open(&mut self, kind: StoreKind, fresh: bool, readonly: bool) -> Result<(), BoundFailure> {
+        #[cfg(test)]
         self.access();
         let stem = kind.stem();
         self.pending.lock = Some(StoreLock(
@@ -749,6 +749,7 @@ impl<'owner> BoundStores<'owner> {
         })
     }
     fn construct(&mut self, intent: BoundIntent) -> Result<(), BoundFailure> {
+        #[cfg(test)]
         self.access();
         let fresh = matches!(
             intent,
