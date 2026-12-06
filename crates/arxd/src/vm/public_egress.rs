@@ -94,27 +94,32 @@ impl Ipv4Cidr {
 
     /// Strict dotted-quad `a.b.c.d/p`: decimal octets without sign, space
     /// or leading zero, a prefix of 0 to 32, and zero host bits.
+    #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         let (address, prefix) = text.split_once('/')?;
         let address = parse_ipv4(address)?;
-        let prefix = decimal(prefix, 32)? as u8;
+        let prefix = u8::try_from(decimal(prefix, 32)?).ok()?;
         let network = u32::from(address);
         (network & !Self::mask(prefix) == 0).then_some(Self { network, prefix })
     }
 
+    #[must_use]
     pub fn contains(self, address: Ipv4Addr) -> bool {
         u32::from(address) & Self::mask(self.prefix) == self.network
     }
 
+    #[must_use]
     pub fn network(self) -> Ipv4Addr {
         self.network.into()
     }
 
+    #[must_use]
     pub fn prefix(self) -> u8 {
         self.prefix
     }
 
     /// The highest address inside the network.
+    #[must_use]
     pub fn last(self) -> Ipv4Addr {
         (self.network | !Self::mask(self.prefix)).into()
     }
@@ -139,11 +144,12 @@ fn decimal(text: &str, max: u32) -> Option<u32> {
 }
 
 /// Strict dotted quad without leading zeros, sign or whitespace.
+#[must_use]
 pub fn parse_ipv4(text: &str) -> Option<Ipv4Addr> {
     let mut octets = [0; 4];
     let mut parts = text.split('.');
     for octet in &mut octets {
-        *octet = decimal(parts.next()?, 255)? as u8;
+        *octet = u8::try_from(decimal(parts.next()?, 255)?).ok()?;
     }
     parts.next().is_none().then(|| Ipv4Addr::from(octets))
 }
@@ -520,6 +526,11 @@ impl PublicEgressPolicy {
     /// The mode's compiled special-purpose table and the synthetic subnet
     /// apply in addition to the `deny=` lines. The in-file digest checks
     /// integrity only; the supervisor authenticates the whole file by its pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal for an invalid version, malformed bytes, a
+    /// fingerprint mismatch, or an incomplete uplink deny policy.
     pub fn parse(bytes: &[u8]) -> Result<Self, EgressRefusal> {
         use EgressRefusal::{PolicyFingerprint, PolicyMalformed, PolicyVersion};
         if bytes.is_empty() || bytes.len() as u64 > MAX_POLICY_BYTES {
@@ -643,6 +654,7 @@ impl PublicEgressPolicy {
         Ok(())
     }
 
+    #[must_use]
     pub fn fingerprint(&self) -> [u8; 32] {
         self.fingerprint
     }
@@ -664,17 +676,20 @@ impl PublicEgressPolicy {
         self.host_port
     }
 
+    #[must_use]
     pub fn uplink(&self) -> Uplink {
         self.uplink
     }
 
     /// The enrolled host, LAN, VPN, router and hairpin inventory.
+    #[must_use]
     pub fn deny(&self) -> &[Ipv4Cidr] {
         &self.deny
     }
 
     /// The deny union for the boot: the mode's compiled frozen table, the
     /// synthetic subnet and the enrolled `deny=` inventory.
+    #[must_use]
     pub fn denies(&self, address: Ipv4Addr) -> bool {
         self.mode
             .frozen_deny()
@@ -686,6 +701,11 @@ impl PublicEgressPolicy {
 
     /// The best route must be the qualified default via the enrolled uplink,
     /// interface and source.
+    ///
+    /// # Errors
+    ///
+    /// Returns `RouteUnknown` without an observation or `RouteMismatch`
+    /// when the observation does not match the enrolled default route.
     pub fn verify_route(&self, route: Option<&RouteObservation>) -> Result<(), EgressRefusal> {
         let route = route.ok_or(EgressRefusal::RouteUnknown)?;
         let uplink = self.uplink;
@@ -722,6 +742,12 @@ impl PublicEgressPolicy {
     /// translation. The enrolled host port is the only flow that may reach
     /// the host: TCP to [`HOST_ALIAS`] at exactly that port, translated to
     /// host IPv4 loopback at the same port, with no route involved.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the transport or port is invalid, either
+    /// destination is denied, translation fails, or the required route
+    /// is missing or mismatched.
     pub fn admit_flow(
         &self,
         flow: GuestFlow,
@@ -782,10 +808,15 @@ impl LocalForward {
         lease.verify().then(|| Self { port: lease.port() })
     }
 
+    #[must_use]
     pub fn port(self) -> u16 {
         self.port
     }
 
+    /// # Errors
+    ///
+    /// Returns `Forward` unless the listener is on the leased loopback
+    /// port and the destination is [`GUEST_ORIGIN`].
     pub fn admit_inbound(
         self,
         listener: SocketAddrV4,
@@ -940,6 +971,7 @@ pub struct QualifiedEgressBinary {
 }
 
 impl QualifiedEgressBinary {
+    #[must_use]
     pub fn pin(self) -> EgressBinaryPin {
         self.pin
     }
@@ -959,7 +991,11 @@ impl QualifiedEgressBinary {
 }
 
 impl EgressBinaryPin {
-    /// Refuses the stock bytes and any pair that is not a reviewed build.
+    /// Matches the executable and receipt pins to a reviewed patched build.
+    ///
+    /// # Errors
+    ///
+    /// Refuses zero-sized pins, stock hashes, or an unreviewed pin pair.
     pub fn qualify(self) -> Result<QualifiedEgressBinary, EgressRefusal> {
         self.qualify_against(REVIEWED_EGRESS_BUILDS)
     }
@@ -1066,6 +1102,11 @@ pub struct EgressEvidence<'a> {
 
 /// Admission of a sealed public-egress plan. Success is a portable check
 /// only: native launch independently refuses `PublicEgressBoot`.
+///
+/// # Errors
+///
+/// Returns a refusal if the plan, enrollment, held policy or executable,
+/// build qualification, mode, host-port custody, or route check fails.
 pub fn admit(
     plan: &CommandPlan<'_>,
     evidence: EgressEvidence<'_>,
@@ -1225,8 +1266,8 @@ enum HeldError {
 /// A policy read through a held, read-only handle under an anchored private
 /// directory. Both held handles must be private to the current user: on
 /// POSIX, owned by the effective UID with no group or other bits; on
-/// Windows, owned by TokenUser with a protected DACL holding exactly one
-/// explicit, non-inheritable TokenUser FullControl entry (the ADR 0054
+/// Windows, owned by `TokenUser` with a protected DACL holding exactly one
+/// explicit, non-inheritable `TokenUser` `FullControl` entry (the ADR 0054
 /// `vm_acl::exact` rule). Windows holds the file without write or delete
 /// sharing and the directory without delete sharing, so neither can be
 /// replaced while custody lives. POSIX re-verifies the identity: the
@@ -1261,6 +1302,12 @@ fn leaf_name(name: &str) -> bool {
 impl CustodiedPolicy {
     /// Open `directory/name` read-only, verify the expected pin over the
     /// exact bytes read through the held handle, then parse.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PolicyCustody` if the name or custody checks fail,
+    /// `PolicyMismatch` if the content fails pin verification, or the
+    /// parser's refusal if the held bytes do not form a valid policy.
     pub fn open(
         directory: &Path,
         name: &str,
@@ -1293,6 +1340,10 @@ impl CustodiedPolicy {
 
     /// Both names still denote the held objects, and both held handles are
     /// still private: the leaf and the anchor directory, rechecked now.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PolicyCustody` if either identity or privacy check fails.
     pub fn verify(&self) -> Result<(), EgressRefusal> {
         let anchor = custody::private(&self.directory).is_ok()
             && custody::directory_identity(&self.directory)
@@ -1308,20 +1359,27 @@ impl CustodiedPolicy {
             .map_err(|_| EgressRefusal::PolicyCustody)
     }
 
+    #[must_use]
     pub fn pin(&self) -> ArtifactPin {
         self.held.pin
     }
 
+    #[must_use]
     pub fn identity(&self) -> FileIdentity {
         self.held.identity
     }
 
+    #[must_use]
     pub fn policy(&self) -> &PublicEgressPolicy {
         &self.policy
     }
 
     /// The plan input for exactly this held object: its local path,
-    /// identity and pin. Refuses a path a plan cannot name.
+    /// identity and pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PolicyCustody` if the held path cannot be a plan input.
     pub fn artifact(&self) -> Result<Artifact, EgressRefusal> {
         self.held
             .artifact(ArtifactRole::PublicEgressPolicy)
@@ -1350,6 +1408,12 @@ impl std::fmt::Debug for HeldExecutable {
 }
 
 impl HeldExecutable {
+    /// Holds and measures the executable against its expected pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BinaryCustody` if the custody checks fail or
+    /// `BinaryMismatch` if the content fails pin verification.
     pub fn open(path: &Path, expected: ArtifactPin) -> Result<Self, EgressRefusal> {
         let (held, _) = Held::open(path.to_owned(), expected, MAX_EXECUTABLE_BYTES, false)
             .map_err(|error| match error {
@@ -1359,21 +1423,30 @@ impl HeldExecutable {
         Ok(Self { held })
     }
 
+    /// # Errors
+    ///
+    /// Returns `BinaryCustody` if the held or named identity check fails.
     pub fn verify(&self) -> Result<(), EgressRefusal> {
         self.held
             .verify(false)
             .map_err(|_| EgressRefusal::BinaryCustody)
     }
 
+    #[must_use]
     pub fn pin(&self) -> ArtifactPin {
         self.held.pin
     }
 
+    #[must_use]
     pub fn identity(&self) -> FileIdentity {
         self.held.identity
     }
 
     /// The `PublicEgressQemu` plan input for exactly this held object.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BinaryCustody` if the held path cannot be a plan input.
     pub fn artifact(&self) -> Result<Artifact, EgressRefusal> {
         self.held
             .artifact(ArtifactRole::PublicEgressQemu)
@@ -1476,7 +1549,11 @@ pub(super) mod custody {
         use std::{os::windows::io::AsRawHandle, ptr};
         use windows_sys::Win32::{
             Foundation::{CloseHandle, LocalFree},
-            Security::{Authorization::*, *},
+            Security::{
+                Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+                DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, GetTokenInformation,
+                SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, TokenUser,
+            },
             Storage::FileSystem::FILE_ALL_ACCESS,
             System::Threading::{GetCurrentProcess, OpenProcessToken},
         };

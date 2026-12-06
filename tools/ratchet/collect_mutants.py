@@ -120,19 +120,19 @@ SCOPES = {
         # through its closing brace, and `file_sha256` pins the whole file.
         # `check_inactive` refuses a sweep when a pinned item or any other
         # byte of the file moves (README: re-pinning exclusions).
-        "file_sha256": "c9e13246d2333273a7052450d69da5e04f86316bd5af67351651614b1c77f3b1",
+        "file_sha256": "00ed13e390b8d9eb784aebdffa63cbfa77dd46f17af78a82fb93e55684b44a46",
         "inactive_items": [
-            {"lines": [1401, 1405], "excludes": [1404],
+            {"lines": [1474, 1478], "excludes": [1477],
              "sha256": "45733e58c6d2a957131548dd47c3e3c6c6575450ed6bd1cc0305ac09bd2a45a0"},
-            {"lines": [1424, 1428], "excludes": [1427],
+            {"lines": [1497, 1501], "excludes": [1500],
              "sha256": "6d4e0c8a920f6cc8e99e6504b588c3d2f89c1373d07146dc710f0b39a22437ef"},
-            {"lines": [1457, 1468], "excludes": [1459, 1462],
+            {"lines": [1530, 1541], "excludes": [1532, 1535],
              "sha256": "22222656cd427ad3144f5b47a8ec4434476d508cdd9b39313df68942bc956c65"},
-            {"lines": [1541, 1544], "excludes": [1543],
+            {"lines": [1618, 1621], "excludes": [1620],
              "sha256": "94d28bd4c8f0ce1d770d1a8a276e644993942c27929249600c30bae734271d42"},
-            {"lines": [1546, 1555], "excludes": [1548],
+            {"lines": [1623, 1632], "excludes": [1625],
              "sha256": "816a9a16306ef3d6e8b7d06bc8a1940015d5c684f9451c48b2a6770ebfaa22fb"},
-            {"lines": [1573, 1585], "excludes": [1575],
+            {"lines": [1650, 1662], "excludes": [1652],
              "sha256": "0e4415f6a5e75490fd4eba8e3ab67cb94780a13bb4f0bb4a08098b0de2d96d87"},
         ],
         "covers": "Static VM egress fence: policy grammar and fingerprint, frozen "
