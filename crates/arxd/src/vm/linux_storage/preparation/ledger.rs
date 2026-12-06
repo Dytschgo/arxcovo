@@ -22,6 +22,15 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+pub(super) const CLAIM_INODES: u64 = 4;
+
+#[derive(Clone, Copy)]
+pub(in crate::vm::linux_storage) enum PreparationPhase {
+    Create,
+    InProgress,
+    Complete,
+}
+
 pub(in crate::vm::linux_storage) trait PreparedStorage:
     StorageEffects
 {
@@ -30,8 +39,17 @@ pub(in crate::vm::linux_storage) trait PreparedStorage:
         &self,
         allocation: Allocation,
         scope: ClaimScope,
-        checkpoint: Checkpoint,
+        change: Checkpoint,
+        phase: PreparationPhase,
     ) -> Result<Id, Denied>;
+
+    fn check_preparation_usage(
+        &self,
+        allocation: Allocation,
+        scope: ClaimScope,
+        members: &[(Checkpoint, Id)],
+        phase: PreparationPhase,
+    ) -> Result<(), Denied>;
 
     fn verify_prepared_artifact(
         &self,
@@ -155,7 +173,58 @@ impl RecordedPreparation {
     }
 }
 
-type PreparationEdge<'a> = dyn Fn(&mut dyn FnMut(&Connection) -> Result<()>) -> Result<()> + 'a;
+pub(super) fn remaining_inodes(
+    db: &Connection,
+    writer: &StorageWriter<'_, impl PreparedStorage>,
+    allocation: Allocation,
+    pending: Option<Checkpoint>,
+) -> Result<u64> {
+    let claim = load_claim(db, allocation, writer.enrollment.journal_binding())?;
+    let record = RecordedPreparation::load(db, claim.scope)?;
+    let mut materialized = u64::from(record.slot.is_some());
+    for leaf in record.leaves {
+        materialized += u64::from(leaf.is_some());
+    }
+    // Checkpoints run after the create. Only the exact new identity can
+    // consume this discount, and it is reconciled before the ledger commits.
+    if record.missing(pending) {
+        materialized += 1;
+    }
+    CLAIM_INODES
+        .checked_sub(materialized)
+        .ok_or_else(|| REFUSED.into())
+}
+
+impl RecordedPreparation {
+    fn missing(&self, checkpoint: Option<Checkpoint>) -> bool {
+        match checkpoint {
+            Some(Checkpoint::Slot(_)) => self.slot.is_none(),
+            Some(Checkpoint::Leaf(role, _)) => ROLES
+                .iter()
+                .zip(self.leaves)
+                .any(|(&candidate, leaf)| candidate == role && leaf.is_none()),
+            _ => false,
+        }
+    }
+
+    fn check_usage(
+        &self,
+        writer: &impl PreparedStorage,
+        allocation: Allocation,
+        scope: ClaimScope,
+        phase: PreparationPhase,
+    ) -> Result<()> {
+        let members: Vec<_> = self
+            .checkpoints()
+            .map(|(edge, member)| (edge, member.incarnation))
+            .collect();
+        writer.check_preparation_usage(allocation, scope, &members, phase)?;
+        Ok(())
+    }
+}
+
+type PreparationEdge<'a> =
+    dyn Fn(Option<Checkpoint>, &mut dyn FnMut(&Connection) -> Result<()>) -> Result<()> + 'a;
 
 pub(in crate::vm::linux_storage) struct PreparationSession<'session, 'writer, G> {
     writer: &'session StorageWriter<'writer, G>,
@@ -184,20 +253,25 @@ impl<'session, 'writer, G: PreparedStorage> PreparationSession<'session, 'writer
 
     pub(in crate::vm::linux_storage) fn with_authorizer(
         mut self,
-        authorize: impl Fn(&mut dyn FnMut(&Connection) -> Result<()>) -> Result<()> + 'session,
+        authorize: impl Fn(Option<Checkpoint>, &mut dyn FnMut(&Connection) -> Result<()>) -> Result<()>
+        + 'session,
     ) -> Self {
         self.authorize = Some(Box::new(authorize));
         self
     }
 
-    fn run_authorized(&self, edge: &mut dyn FnMut(&Connection) -> Result<()>) -> Result<()> {
+    fn run_authorized(
+        &self,
+        checkpoint: Option<Checkpoint>,
+        edge: &mut dyn FnMut(&Connection) -> Result<()>,
+    ) -> Result<()> {
         let authorize = self.authorize.as_ref().ok_or(REFUSED)?;
         ensure!(
             !self.checked_out.get() && !self.executing.replace(true),
             REFUSED
         );
         let _reset = EdgeReset(&self.executing);
-        authorize(edge)
+        authorize(checkpoint, edge)
     }
 
     pub(in crate::vm::linux_storage) fn matches(
@@ -249,11 +323,17 @@ impl<'session, 'writer, G: PreparedStorage> PreparationSession<'session, 'writer
         Ok(())
     }
 
-    fn verify_member(&self, scope: ClaimScope, change: Checkpoint, member: Member) -> Result<()> {
+    fn verify_member(
+        &self,
+        scope: ClaimScope,
+        change: Checkpoint,
+        member: Member,
+        phase: PreparationPhase,
+    ) -> Result<()> {
         let actual = self
             .writer
             .guard
-            .inspect_prepared(self.allocation, scope, change)?;
+            .inspect_prepared(self.allocation, scope, change, phase)?;
         ensure!(actual == member.incarnation, REFUSED);
         Ok(())
     }
@@ -373,12 +453,18 @@ impl<'session, 'writer, G: PreparedStorage> PreparationSession<'session, 'writer
     fn verify_retained(&self, scope: ClaimScope, record: &RecordedPreparation) -> Result<()> {
         let mut survivors = Vec::new();
         for (checkpoint, member) in record.checkpoints() {
-            self.verify_member(scope, checkpoint, member)?;
+            self.verify_member(scope, checkpoint, member, PreparationPhase::Complete)?;
             if !matches!(checkpoint, Checkpoint::Root(_)) {
                 ensure!(!survivors.contains(&member.identity), REFUSED);
                 survivors.push(member.identity);
             }
         }
+        record.check_usage(
+            &self.writer.guard,
+            self.allocation,
+            scope,
+            PreparationPhase::Complete,
+        )?;
         let allocation = self
             .writer
             .guard
@@ -403,14 +489,14 @@ impl<'session, 'writer, G: PreparedStorage> PreparationSession<'session, 'writer
             accounting.live_objects == 0 && accounting.charged_bytes == 0,
             REFUSED
         );
-        linux_test::settle_released(db, self.allocation.operation, Some(owner), self.now)
+        linux_test::settle_released(db, self.allocation.operation, owner, self.now)
     }
 }
 
 impl<G: PreparedStorage> PreparationJournal for PreparationSession<'_, '_, G> {
     fn checkpoint(&self, key: PreparationKey, change: Checkpoint) -> io::Result<()> {
         ensure_io(key == self.key())?;
-        self.run_authorized(&mut |db| {
+        self.run_authorized(Some(change), &mut |db| {
             let claim = self.claim(db)?;
             ensure!(claim.state == "preparing" && !claim.recovering, REFUSED);
             let (field, identity) = match change {
@@ -420,10 +506,12 @@ impl<G: PreparedStorage> PreparationJournal for PreparationSession<'_, '_, G> {
                 Checkpoint::Leaf(PreparationLeaf::Vars, identity) => ("vars", identity),
                 Checkpoint::Leaf(PreparationLeaf::Disk, identity) => ("disk", identity),
             };
-            let incarnation =
-                self.writer
-                    .guard
-                    .inspect_prepared(self.allocation, claim.scope, change)?;
+            let incarnation = self.writer.guard.inspect_prepared(
+                self.allocation,
+                claim.scope,
+                change,
+                PreparationPhase::Create,
+            )?;
             ensure!(incarnation != [0; 16], REFUSED);
             let encoded = Member {
                 identity,
@@ -440,7 +528,12 @@ impl<G: PreparedStorage> PreparationJournal for PreparationSession<'_, '_, G> {
                 )? == 1,
                 REFUSED
             );
-            Ok(())
+            RecordedPreparation::load(db, claim.scope)?.check_usage(
+                &self.writer.guard,
+                self.allocation,
+                claim.scope,
+                PreparationPhase::InProgress,
+            )
         })
         .map_err(|_| refused())
     }
@@ -461,9 +554,15 @@ impl<G: PreparedStorage> PreparationEffects for PreparationSession<'_, '_, G> {
         run: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<()> {
         ensure_io(key == self.key())?;
-        self.run_authorized(&mut |db| {
+        self.run_authorized(None, &mut |db| {
             let claim = self.claim(db)?;
             ensure!(claim.state == "preparing" && !claim.recovering, REFUSED);
+            RecordedPreparation::load(db, claim.scope)?.check_usage(
+                &self.writer.guard,
+                self.allocation,
+                claim.scope,
+                PreparationPhase::InProgress,
+            )?;
             run()?;
             Ok(())
         })
@@ -496,7 +595,7 @@ impl<'s, 'w, G: PreparedStorage> PreparationCleanup for PreparationSession<'s, '
                 self.writer
                     .guard
                     .check_released(self.allocation, claim.scope)?;
-                let Some(owner) = linux_test::designate_preparation_disposal(
+                let Some(owner) = linux_test::designate_disposal(
                     db,
                     self.allocation.operation,
                     claim.scope.id,
@@ -505,31 +604,36 @@ impl<'s, 'w, G: PreparedStorage> PreparationCleanup for PreparationSession<'s, '
                 else {
                     return Ok(CleanupClaim::Refused);
                 };
-                self.writer
-                    .guard
-                    .verify_release_owner(self.allocation, claim.scope, owner)?;
-                linux_test::pin_disposal_release(
-                    db,
-                    self.allocation.operation,
-                    claim.scope.id,
-                    owner,
-                )?;
-                db.execute(
-                    "UPDATE linux_test_allocation_v1 SET recovering=1 WHERE operation=?1",
-                    [self.allocation.operation],
-                )?;
-                Ok(CleanupClaim::Released((
-                    claim.scope,
-                    owner,
-                    RecordedPreparation::load(db, claim.scope)?,
-                )))
+                Ok(CleanupClaim::Released((claim.scope, owner)))
             })
             .map_err(|_| refused())?;
-        let (scope, owner, stored) = match selected {
+        let (scope, owner) = match selected {
             CleanupClaim::Refused => return Ok(CleanupClaim::Refused),
             CleanupClaim::Settled(key) => return Ok(CleanupClaim::Settled(key)),
             CleanupClaim::Released(claim) => claim,
         };
+        let (stored, phase) = self
+            .writer
+            .store
+            .transact(|db| {
+                let claim = self.claim(db)?;
+                ensure!(claim.scope == scope, REFUSED);
+                self.writer
+                    .guard
+                    .verify_release_owner(self.allocation, scope, owner)?;
+                linux_test::pin_disposal_release(db, self.allocation.operation, scope.id, owner)?;
+                db.execute(
+                    "UPDATE linux_test_allocation_v1 SET recovering=1 WHERE operation=?1",
+                    [self.allocation.operation],
+                )?;
+                let phase = if claim.state == "prepared" {
+                    PreparationPhase::Complete
+                } else {
+                    PreparationPhase::InProgress
+                };
+                Ok((RecordedPreparation::load(db, scope)?, phase))
+            })
+            .map_err(|_| refused())?;
         let Some((root, slot)) = stored.root.zip(stored.slot) else {
             self.writer
                 .store
@@ -551,6 +655,7 @@ impl<'s, 'w, G: PreparedStorage> PreparationCleanup for PreparationSession<'s, '
             scope,
             owner,
             stored,
+            phase,
         }))
     }
 }
@@ -561,6 +666,7 @@ pub(in crate::vm::linux_storage) struct ReleasedFence<'a, 's, 'w, G> {
     scope: ClaimScope,
     owner: ReleaseOwner,
     stored: RecordedPreparation,
+    phase: PreparationPhase,
 }
 
 impl<G> Drop for ReleasedFence<'_, '_, '_, G> {
@@ -589,6 +695,7 @@ impl<G: PreparedStorage> ReleasedPreparation for ReleasedFence<'_, '_, '_, G> {
                         self.scope,
                         Checkpoint::Root(root.identity),
                         root,
+                        self.phase,
                     )?;
                 }
                 for (index, identity) in survivors.iter().enumerate() {
@@ -600,7 +707,8 @@ impl<G: PreparedStorage> ReleasedPreparation for ReleasedFence<'_, '_, '_, G> {
                             !matches!(role, Checkpoint::Root(_)) && entry.identity == *identity
                         })
                         .ok_or(REFUSED)?;
-                    self.session.verify_member(self.scope, checkpoint, member)?;
+                    self.session
+                        .verify_member(self.scope, checkpoint, member, self.phase)?;
                 }
                 for (checkpoint, member) in self.stored.checkpoints() {
                     if let Some(step) = disposal_step(checkpoint) {
@@ -633,7 +741,7 @@ impl<G: PreparedStorage> ReleasedPreparation for ReleasedFence<'_, '_, '_, G> {
                     let Some(step) = disposal_step(checkpoint) else { continue; };
                     ensure!(step <= self.stored.progress || step >= next, REFUSED);
                     if step == next {
-                        self.session.verify_member(self.scope, checkpoint, member)?;
+                        self.session.verify_member(self.scope, checkpoint, member, self.phase)?;
                     }
                 }
                 if next == DisposalProgress::Slot {

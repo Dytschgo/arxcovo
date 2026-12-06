@@ -145,7 +145,10 @@ impl EnrollmentEvidence for PinnedEnrollment<'_> {
         })
     }
 
-    fn hold_metadata(&self) -> Result<Box<dyn MetadataPermit + '_>, NativeRefusal> {
+    fn hold_metadata(
+        &self,
+        remaining_inodes: u64,
+    ) -> Result<Box<dyn MetadataPermit + '_>, NativeRefusal> {
         let observer = self.metadata.ok_or(UNKNOWN)?;
         let fd = self.filesystem.fd(Directory::Outer);
         let enrolled = self.enrollment.outer;
@@ -157,6 +160,7 @@ impl EnrollmentEvidence for PinnedEnrollment<'_> {
         if !admission_reserves(
             inner.available_inodes,
             outer.space(outer.has_dynamic_inodes())?.available_bytes,
+            remaining_inodes,
         ) {
             return Err(UNKNOWN);
         }

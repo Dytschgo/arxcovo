@@ -96,6 +96,20 @@ impl<'a> QuotaClient<'a> {
 
 fn request_payload(pin: &LeasePin, sequence: u64) -> [u8; REQUEST_BYTES] {
     let assignment = pin.assignment;
+    // Zero fields are reserved for workspace custody. An exact allocation
+    // always has a positive activity and four nonzero IDs.
+    let (activity, operation, generation, key, vars) =
+        assignment
+            .allocation
+            .map_or((0, [0; 16], [0; 16], [0; 16], [0; 16]), |claim| {
+                (
+                    claim.activity,
+                    claim.operation,
+                    claim.generation,
+                    claim.key,
+                    claim.vars,
+                )
+            });
     let mut context = digest::Context::new(&digest::SHA256);
     context.update(b"arxcovo.test-storage.group-quota.selection.v1");
     for field in [
@@ -103,9 +117,9 @@ fn request_payload(pin: &LeasePin, sequence: u64) -> [u8; REQUEST_BYTES] {
         &assignment.enrollment.invocation,
         &assignment.enrollment.ext4_uuid,
         &assignment.enrollment.workspace_incarnation,
-        &assignment.allocation.activity.to_be_bytes(),
-        &assignment.allocation.key,
-        &assignment.allocation.vars,
+        &activity.to_be_bytes(),
+        &key,
+        &vars,
         &assignment.scope.anchor,
         &assignment.scope.baseline_objects.to_be_bytes(),
         &assignment.scope.baseline_bytes.to_be_bytes(),
@@ -122,8 +136,8 @@ fn request_payload(pin: &LeasePin, sequence: u64) -> [u8; REQUEST_BYTES] {
         pin.lease.as_slice(),
         &pin.generation.to_be_bytes(),
         &assignment.enrollment.binding,
-        &assignment.allocation.operation,
-        &assignment.allocation.generation,
+        &operation,
+        &generation,
         &assignment.scope.id,
         &assignment.scope.gid.to_be_bytes(),
         context.as_ref(),
@@ -194,6 +208,46 @@ fn u64_at(bytes: &[u8], offset: usize) -> Result<u64, Denied> {
         .and_then(|field| field.try_into().ok())
         .map(u64::from_be_bytes)
         .ok_or(UNCONFIRMED)
+}
+
+#[cfg(test)]
+pub(in crate::vm::linux_storage) fn fixture_client<'a>(
+    pin: &LeasePin,
+    usage: impl Fn() -> Result<ClaimAllocation, Denied> + 'a,
+) -> QuotaClient<'a> {
+    struct Port<F> {
+        pin: LeasePin,
+        key: hmac::Key,
+        last: Cell<u64>,
+        usage: F,
+    }
+
+    impl<F: Fn() -> Result<ClaimAllocation, Denied>> QuotaPort for Port<F> {
+        fn exchange(&self, request: Request, _: Instant) -> Result<Response, Denied> {
+            let sequence = authenticate_request(&self.key, &self.pin, self.last.get(), &request)?;
+            self.last.set(sequence);
+            let usage = (self.usage)()?;
+            Ok(usage_reply(
+                &self.key,
+                &request,
+                usage.live_objects,
+                usage.charged_bytes,
+            ))
+        }
+    }
+
+    let key = [0xd1; TAG_BYTES];
+    QuotaClient::new(
+        pin,
+        &key,
+        Box::new(Port {
+            pin: *pin,
+            key: session_key(&key).unwrap(),
+            last: Cell::new(0),
+            usage,
+        }),
+    )
+    .unwrap()
 }
 
 #[cfg(test)]

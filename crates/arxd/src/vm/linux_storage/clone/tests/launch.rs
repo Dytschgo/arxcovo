@@ -200,7 +200,7 @@ fn run_case_in(state: &Path, disk: DiskClaim, anchor: &str, run: impl FnOnce(&Ca
     });
 }
 
-fn stage_golden(
+pub(super) fn stage_golden(
     assets: &RunnerAssets,
     enrollment: &Enrollment<'_>,
     slots: PairSlots,
@@ -225,7 +225,7 @@ fn stage_golden(
     })
 }
 
-fn artifact_evidence(path: &Path, parent: &File, pin: ArtifactPin) -> ArtifactEvidence {
+pub(super) fn artifact_evidence(path: &Path, parent: &File, pin: ArtifactPin) -> ArtifactEvidence {
     let id = identity(&File::open(path).unwrap()).unwrap();
     ArtifactEvidence {
         identity: FileIdentity {
@@ -507,7 +507,7 @@ fn publication_checks_worker_and_deadline_equality_on_entry_and_after_verificati
                     case.clone.operation.id,
                     case.clone.slots,
                     case.clone.disk,
-                    |_, _| panic!("stale worker observed storage"),
+                    |_, _, _| panic!("stale worker observed storage"),
                     |_| -> Result<()> { panic!("stale worker entered publication") },
                 )
                 .is_err()
@@ -623,22 +623,28 @@ fn assert_unpublished(case: &Case<'_>) {
 }
 
 #[test]
-fn v20_preserves_a_v19_prepared_hold_without_inventing_launch_origin() {
+fn v19_upgrade_preserves_a_prepared_hold_without_inventing_launch_origin() {
     let state = private_temp();
     run_case_in(state.path(), LAUNCH_DISK, "slots", |case| {
         let session = case.clone.begin_preparation(case.writer, NOW).unwrap();
         let (_, pair, _) = case.prepare(&session);
         assert_eq!(
             case.clone
-                .while_authorized(case.writer.enrollment, case.writer.held, |db| {
-                    session.finish(db, case.clone.slots, pair, None, || Ok(NOW))
-                })
+                .while_authorized(
+                    case.writer.enrollment,
+                    case.writer.held,
+                    |_| Ok(0),
+                    |db| { session.finish(db, case.clone.slots, pair, None, || Ok(NOW)) }
+                )
                 .unwrap(),
             Ok(())
         );
         case.store()
             .transact(|db| {
                 db.execute_batch(crate::store::vm::linux_committed::DROP_V20)?;
+                db.execute_batch(
+                    "ALTER TABLE linux_test_allocation_v1 DROP COLUMN flat_cleanup_owner",
+                )?;
                 db.pragma_update(None, "user_version", 19)?;
                 Ok(())
             })
@@ -659,7 +665,15 @@ fn v20_preserves_a_v19_prepared_hold_without_inventing_launch_origin() {
                 (persistent, staging),
                 (LAUNCH_DISK.persistent().unwrap(), LAUNCH_DISK.staging)
             );
-            assert_eq!(crate::store::vm::count(db, "PRAGMA user_version", [])?, 20);
+            assert_eq!(crate::store::vm::count(db, "PRAGMA user_version", [])?, 21);
+            assert_eq!(
+                db.query_row(
+                    "SELECT flat_cleanup_owner FROM linux_test_allocation_v1",
+                    [],
+                    |row| row.get::<_, Option<i64>>(0),
+                )?,
+                None
+            );
             assert_eq!(
                 crate::store::vm::count(db, "SELECT count(*) FROM linux_test_clone_origin", [])?,
                 0

@@ -28,13 +28,13 @@ pub(in crate::vm::linux_storage) fn pin() -> LeasePin {
             owner: 1000,
             primary_gid: 1001,
         },
-        Allocation {
+        Some(Allocation {
             operation: [21; 16],
             generation: [22; 16],
             activity: 23,
             vars: [24; 16],
             key: [25; 16],
-        },
+        }),
         ClaimScope {
             id: [31; 16],
             gid: 1020,
@@ -60,7 +60,7 @@ fn exact_reservation_and_group_are_required() {
     let pin = pin();
     let assignment = pin.assignment;
     let scope = assignment.scope;
-    let allocation = assignment.allocation;
+    let allocation = assignment.allocation.unwrap();
     assert!(pin.require(&assignment).is_ok());
     assert!(assignment.require(allocation, scope).is_ok());
 
@@ -99,7 +99,7 @@ fn exact_reservation_and_group_are_required() {
     assert!(
         Assignment::new(
             assignment.enrollment,
-            allocation,
+            Some(allocation),
             ClaimScope {
                 gid: assignment.enrollment.primary_gid,
                 ..scope
@@ -287,7 +287,8 @@ fn prior_boot_requires_exact_journal_filesystem_and_current_lease() {
         journal: enrollment.journal,
         ext4_uuid: enrollment.ext4_uuid,
     };
-    assert!(proof.require(&pin).is_ok());
+    assert!(proof.require(&pin, proof.boot).is_ok());
+    assert!(proof.require(&pin, [0xfd; 16]).is_err());
     for changed in [
         PriorBoot {
             boot: enrollment.boot,
@@ -309,15 +310,17 @@ fn prior_boot_requires_exact_journal_filesystem_and_current_lease() {
             ..proof
         },
     ] {
-        assert!(changed.require(&pin).is_err());
+        assert!(changed.require(&pin, proof.boot).is_err());
     }
 }
 
 #[test]
 fn admission_budgets_the_full_preparation_inode_peak_and_outer_floor() {
-    assert!(admission_reserves(4100, 50 << 30));
-    assert!(!admission_reserves(4099, 50 << 30));
-    assert!(!admission_reserves(4100, (50 << 30) - 1));
+    for remaining in 0..=4 {
+        assert!(admission_reserves(4096 + remaining, 50 << 30, remaining));
+        assert!(!admission_reserves(4095 + remaining, 50 << 30, remaining));
+    }
+    assert!(!admission_reserves(4100, (50 << 30) - 1, 4));
 }
 
 #[test]

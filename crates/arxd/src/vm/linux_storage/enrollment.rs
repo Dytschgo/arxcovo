@@ -90,7 +90,10 @@ pub(in crate::vm::linux_storage) trait EnrollmentEvidence:
 
     /// Require an independently coherent metadata observation for allocation.
     /// Cleanup uses provisioning and identity only.
-    fn hold_metadata(&self) -> Result<Box<dyn MetadataPermit + '_>, NativeRefusal>;
+    fn hold_metadata(
+        &self,
+        remaining_inodes: u64,
+    ) -> Result<Box<dyn MetadataPermit + '_>, NativeRefusal>;
 
     /// Resolve the configured path without symlinks or magic links. Compare
     /// the current name with the descriptor we would use for effects.
@@ -168,13 +171,22 @@ impl Enrollment<'_> {
         &self,
         held: &'held dyn EnrollmentEvidence,
         policy: VmPolicy,
+        remaining_inodes: u64,
         now: impl Fn() -> Instant,
     ) -> Result<(Capacity, Box<dyn MetadataPermit + 'held>), NativeRefusal> {
         let captured = now();
         self.check_binding(held)?;
         let sample = Sample::read(held, self.scope, captured)?;
         self.check_binding(held)?;
-        let metadata = held.hold_metadata()?;
+        if sample
+            .workspace
+            .available_inodes
+            .checked_sub(remaining_inodes)
+            .is_none_or(|free| free < self.scope.workspace_inode_floor.get())
+        {
+            return Err(UNKNOWN);
+        }
+        let metadata = held.hold_metadata(remaining_inodes)?;
         metadata.check()?;
         if sample.outer.available_bytes < policy.free_floor || self.bound.bytes > policy.disk_cap {
             return Err(UNKNOWN);

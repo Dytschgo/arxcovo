@@ -7,7 +7,10 @@ use super::{
     enrollment::{Enrollment, EnrollmentEvidence},
 };
 use crate::{
-    store::vm::{VmStore, linux_test},
+    store::vm::{
+        VmStore,
+        linux_test::{self, ReleaseOwner},
+    },
     vm::{Id, Refusal},
 };
 use anyhow::{Result, ensure};
@@ -29,8 +32,8 @@ impl std::error::Error for Denied {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::vm::linux_storage) struct WriterEpoch {
-    binding: Binding,
-    number: i64,
+    pub(in crate::vm::linux_storage) binding: Binding,
+    pub(in crate::vm::linux_storage) number: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,9 +122,15 @@ pub(in crate::vm::linux_storage) trait StorageEffects {
 
     /// Require a backend that can attribute objects independently of old
     /// mount IDs and that has proved custody after a genuine fresh boot.
-    fn verify_previous_boot_recovery(&self) -> Result<(), Denied> {
+    fn verify_previous_boot_recovery(&self, _: Id) -> Result<(), Denied> {
         Err(Denied(Refusal::CleanupUnconfirmed))
     }
+
+    fn check_admission(&self) -> Result<(), Denied>;
+
+    fn bind_reservation(&self, epoch: WriterEpoch, allocation: Allocation) -> Result<(), Denied>;
+
+    fn check_empty_plan(&self, scope: ClaimScope) -> Result<(), Denied>;
 
     /// Select a provisioned scope before handing out any allocation permission.
     fn select_scope(&self, allocation: Allocation) -> Result<ClaimScope, Denied>;
@@ -148,6 +157,14 @@ pub(in crate::vm::linux_storage) trait StorageEffects {
         allocation: Allocation,
         scope: ClaimScope,
         expected: ObjectIdentity,
+        owner: ReleaseOwner,
+    ) -> Result<(), Denied>;
+
+    fn verify_disposal_owner(
+        &self,
+        allocation: Allocation,
+        scope: ClaimScope,
+        owner: ReleaseOwner,
     ) -> Result<(), Denied>;
 
     fn sync_parent(&self, allocation: Allocation, scope: ClaimScope) -> Result<(), Denied>;
@@ -178,16 +195,18 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
             .map_err(|_| Denied(Refusal::DiskCeilingUnverified))?;
         let binding = enrollment.binding();
         let mut guard = custody.acquire(enrollment.bound.workspace, binding)?;
-        guard.verify_previous_boot_recovery()?;
-        let check = |db: &Connection| {
+        let check = |db: &Connection, guard: &G| {
             enrollment.check_binding(held).map_err(|_| REFUSED)?;
-            let matches: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM linux_test_writer_v1
-                 WHERE singleton=1 AND journal=?1 AND boot_id<>?2)",
-                params![enrollment.journal_binding(), enrollment.boot],
-                |row| row.get(0),
-            )?;
-            ensure!(matches, REFUSED);
+            let predecessor: Id = db
+                .query_row(
+                    "SELECT boot_id FROM linux_test_writer_v1
+                 WHERE singleton=1 AND journal=?1 AND boot_id<>?2",
+                    params![enrollment.journal_binding(), enrollment.boot],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(REFUSED)?;
+            guard.verify_previous_boot_recovery(predecessor)?;
             Ok(())
         };
         dispose(
@@ -218,13 +237,14 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
                 .map_err(|_| Denied(Refusal::DiskCeilingUnverified))?;
             let prior_boot = db
                 .query_row(
-                    "SELECT boot_id<>?1 FROM linux_test_writer_v1 WHERE singleton=1",
-                    [enrollment.boot],
-                    |row| row.get::<_, bool>(0),
+                    "SELECT boot_id FROM linux_test_writer_v1
+                     WHERE singleton=1 AND journal=?1 AND boot_id<>?2",
+                    params![enrollment.journal_binding(), enrollment.boot],
+                    |row| row.get::<_, Id>(0),
                 )
-                .optional()?
-                .unwrap_or(false);
-            let verified_recovery = prior_boot && guard.verify_previous_boot_recovery().is_ok();
+                .optional()?;
+            let verified_recovery =
+                prior_boot.is_some_and(|boot| guard.verify_previous_boot_recovery(boot).is_ok());
             db.query_row(
                 "INSERT INTO linux_test_writer_v1 VALUES (1,?1,?2,?3,1)
                  ON CONFLICT(singleton) DO UPDATE SET
@@ -349,6 +369,7 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
         self.store.transact(|db| {
             self.check_in(db, epoch)?;
             self.guard.check_scope(allocation, scope)?;
+            self.guard.check_empty_plan(scope)?;
             record_scope(db, self.enrollment.journal_binding(), scope)?;
             ensure!(
                 db.execute(
@@ -372,7 +393,8 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
                          generation=excluded.generation,object_key=excluded.object_key,
                          vars_key=excluded.vars_key,scope_id=excluded.scope_id,
                          writer_epoch=excluded.writer_epoch,identity=NULL,state=excluded.state,
-                         recovering=0,dispose_intent=0,held_generation=excluded.held_generation
+                         recovering=0,dispose_intent=0,flat_cleanup_owner=NULL,
+                         held_generation=excluded.held_generation
                      WHERE state='settled' AND operation<>excluded.operation",
                     params![
                         allocation.operation, allocation.generation, allocation.key,
@@ -475,8 +497,9 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
             epoch,
             invalidated,
         } = self;
-        let check = |db: &Connection| {
+        let check = |db: &Connection, guard: &G| {
             check_epoch(db, *epoch)?;
+            guard.check(epoch.binding)?;
             check_live(enrollment, *held, invalidated)
         };
         dispose(
@@ -625,19 +648,19 @@ pub(in crate::vm::linux_storage) fn receipt(
     )?)
 }
 
-fn dispose(
+fn dispose<G: StorageEffects>(
     store: &VmStore,
-    guard: &mut impl StorageEffects,
+    guard: &mut G,
     allocation: Allocation,
     journal: Binding,
     now: i64,
-    check: impl Fn(&Connection) -> Result<()>,
+    check: impl Fn(&Connection, &G) -> Result<()>,
 ) -> Result<()> {
-    let Some(claim) = store.transact(|db| {
+    let Some((claim, owner)) = store.transact(|db| {
         if receipt(db, allocation, journal)? {
             return Ok(None);
         }
-        check(db)?;
+        check(db, guard)?;
         let held = load_claim(db, allocation, journal)?;
         ensure!(
             matches!(
@@ -647,22 +670,24 @@ fn dispose(
             REFUSED
         );
         guard.check_released(allocation, held.scope)?;
-        db.execute(
-            "UPDATE linux_test_allocation_v1 SET recovering=1 WHERE operation=?1",
-            [allocation.operation],
-        )?;
-        Ok(Some(held))
+        let owner = linux_test::designate_disposal(db, allocation.operation, held.scope.id, now)?
+            .ok_or(REFUSED)?;
+        linux_test::pin_flat_disposal(db, allocation.operation, held.scope.id, owner)?;
+        Ok(Some((held, owner)))
     })?
     else {
         return Ok(());
     };
     let scope = claim.scope;
-    let check_claim = |db: &Connection| {
-        check(db)?;
+    let check_claim = |db: &Connection, guard: &G| {
+        check(db, guard)?;
         let current = load_claim(db, allocation, journal)?;
         ensure!(current.scope == scope && current.recovering, REFUSED);
+        linux_test::require_disposal_release(db, allocation.operation, scope.id, owner)?;
+        guard.verify_disposal_owner(allocation, scope, owner)?;
         Ok(())
     };
+    store.read_only(|db| check_claim(db, guard))?;
     let accounting = guard.observe_allocation(allocation, scope)?;
     match guard.presence(allocation, scope)? {
         Presence::Owned(found)
@@ -671,15 +696,18 @@ fn dispose(
                 && accounting.live_objects == 1 =>
         {
             store.transact(|db| {
-                check_claim(db)?;
-                guard.check_released(allocation, scope)?;
+                check_claim(db, guard)?;
                 db.execute(
                     "UPDATE linux_test_allocation_v1 SET dispose_intent=1 WHERE operation=?1",
                     [allocation.operation],
                 )?;
                 Ok(())
             })?;
-            guard.remove(allocation, scope, found)?;
+            store.transact(|db| {
+                check_claim(db, guard)?;
+                guard.remove(allocation, scope, found, owner)?;
+                Ok(())
+            })?;
         }
         Presence::Absent
             if (claim.intent || claim.state != "active")
@@ -689,8 +717,7 @@ fn dispose(
     }
     guard.sync_parent(allocation, scope)?;
     let settlement = store.transact(|db| {
-        check_claim(db)?;
-        guard.check_released(allocation, scope)?;
+        check_claim(db, guard)?;
         let final_accounting = guard.observe_allocation(allocation, scope)?;
         ensure!(
             guard.presence(allocation, scope)? == Presence::Absent
@@ -698,7 +725,7 @@ fn dispose(
                 && final_accounting.charged_bytes == 0,
             REFUSED
         );
-        linux_test::settle_released(db, allocation.operation, None, now)
+        linux_test::settle_released(db, allocation.operation, owner, now)
     });
     if settlement.is_err() && store.read_only(|db| receipt(db, allocation, journal))? {
         return Ok(());

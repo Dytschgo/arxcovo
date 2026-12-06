@@ -43,6 +43,15 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[path = "tests/installed.rs"]
+mod installed;
+
 #[path = "tests/launch.rs"]
 mod launch;
 
@@ -107,7 +116,7 @@ impl HeldDirectories for Workspace<'_> {
                 Directory::Outer => self.reserve.get(),
             },
             inodes: 16,
-            inodes_free: 8,
+            inodes_free: 12,
             inodes_available: self.available_inodes.get(),
             read_only: false,
         })
@@ -142,7 +151,7 @@ impl Workspace<'_> {
                 outer_metadata_floor: NonZeroU64::new(MIB).unwrap(),
                 bytes,
             })),
-            available_inodes: Cell::new(8),
+            available_inodes: Cell::new(12),
             reserve: Cell::new(VmPolicy::default().free_floor + bytes),
             golden_is_read_only: Cell::new(true),
         }
@@ -222,7 +231,7 @@ impl EnrollmentEvidence for Workspace<'_> {
         })
     }
 
-    fn hold_metadata(&self) -> Result<Box<dyn MetadataPermit + '_>, NativeRefusal> {
+    fn hold_metadata(&self, _: u64) -> Result<Box<dyn MetadataPermit + '_>, NativeRefusal> {
         let held = &self.held_metadata_permits;
         held.set(held.get() + 1);
         Ok(Box::new(FixtureMetadataPermit {
@@ -416,7 +425,19 @@ impl StorageEffects for Guard<'_> {
         Ok(())
     }
 
-    fn verify_previous_boot_recovery(&self) -> Result<(), Denied> {
+    fn check_admission(&self) -> Result<(), Denied> {
+        self.check(self.binding)
+    }
+
+    fn bind_reservation(&self, _: WriterEpoch, _: Allocation) -> Result<(), Denied> {
+        self.check(self.binding)
+    }
+
+    fn check_empty_plan(&self, _: ClaimScope) -> Result<(), Denied> {
+        self.check(self.binding)
+    }
+
+    fn verify_previous_boot_recovery(&self, _: Id) -> Result<(), Denied> {
         if !self.custody.enabled(FixtureFault::Reboot) {
             return Err(Denied(Refusal::CleanupUnconfirmed));
         }
@@ -482,6 +503,7 @@ impl StorageEffects for Guard<'_> {
         allocation: Allocation,
         scope: ClaimScope,
         expected: ObjectIdentity,
+        _: ReleaseOwner,
     ) -> Result<(), Denied> {
         self.check_released(allocation, scope)?;
         if self.presence(allocation, scope)? != Presence::Owned(expected) {
@@ -490,6 +512,15 @@ impl StorageEffects for Guard<'_> {
         *self.custody.slot.borrow_mut() = None;
         self.custody.releases.set(self.custody.releases.get() + 1);
         Ok(())
+    }
+
+    fn verify_disposal_owner(
+        &self,
+        allocation: Allocation,
+        scope: ClaimScope,
+        _: ReleaseOwner,
+    ) -> Result<(), Denied> {
+        self.check_released(allocation, scope)
     }
 
     fn sync_parent(&self, allocation: Allocation, scope: ClaimScope) -> Result<(), Denied> {
@@ -507,6 +538,7 @@ impl PreparedStorage for Guard<'_> {
         allocation: Allocation,
         scope: ClaimScope,
         checkpoint: Checkpoint,
+        _: preparation::PreparationPhase,
     ) -> Result<Id, Denied> {
         self.check_scope(allocation, scope)?;
         let identity = match checkpoint {
@@ -533,6 +565,16 @@ impl PreparedStorage for Guard<'_> {
             .contains(&checkpoint)
             .then_some(identity.file)
             .ok_or(Denied(Refusal::CleanupUnconfirmed))
+    }
+
+    fn check_preparation_usage(
+        &self,
+        allocation: Allocation,
+        scope: ClaimScope,
+        _: &[(Checkpoint, Id)],
+        _: preparation::PreparationPhase,
+    ) -> Result<(), Denied> {
+        self.check_scope(allocation, scope)
     }
 
     fn verify_prepared_artifact(
@@ -895,7 +937,7 @@ fn enrollment_requires_matching_live_bound_paths_and_headroom() {
     let mut enrollment = workspace.enrollment();
     let now = Instant::now();
     let check =
-        |binding: &Enrollment<'_>| binding.capacity(&workspace, VmPolicy::default(), || now);
+        |binding: &Enrollment<'_>| binding.capacity(&workspace, VmPolicy::default(), 0, || now);
     let denied = NativeRefusal::DiskCeilingUnverified;
     assert!(check(&enrollment).is_ok());
 
@@ -1279,7 +1321,7 @@ fn controller_revocation_after_anonymous_create_prevents_publication() {
         .unwrap();
 
     let (staged, identity) = clone
-        .run_effect(&mut writer, |writer, db| {
+        .run_effect(&mut writer, 1, |writer, db| {
             assert!(matches!(
                 controller.compose_store().try_live_connection(),
                 Err(LiveAccess::Contended)
@@ -1291,7 +1333,7 @@ fn controller_revocation_after_anonymous_create_prevents_publication() {
     assert_eq!(clone.check_before_effect(&writer).unwrap(), Ok(()));
     controller.close_admission().unwrap();
     let denied = clone
-        .run_effect(&mut writer, |writer, db| {
+        .run_effect(&mut writer, 0, |writer, db| {
             writer.publish(db, clone.epoch, allocation, staged, identity)
         })
         .unwrap_err();
@@ -1408,9 +1450,12 @@ fn publish_fixture_pair(
     });
     assert_eq!(
         clone
-            .while_authorized(writer.enrollment, writer.held, |db| {
-                session.finish(db, clone.slots, evidence, None, || Ok(NOW))
-            })
+            .while_authorized(
+                writer.enrollment,
+                writer.held,
+                |_| Ok(0),
+                |db| { session.finish(db, clone.slots, evidence, None, || Ok(NOW)) }
+            )
             .unwrap(),
         Ok(())
     );

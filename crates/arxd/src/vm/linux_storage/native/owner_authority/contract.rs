@@ -16,11 +16,15 @@ use crate::{
 
 pub(in crate::vm::linux_storage) const INNER_CEILING: u64 = 96 << 30;
 pub(in crate::vm::linux_storage) const OUTER_RESERVE: u64 = 50 << 30;
-// The singleton TEST reservation can allocate one slot, disk, VARS and seed.
-pub(in crate::vm::linux_storage) const INODE_FLOOR: u64 = 4_096 + 4;
-
-pub(in crate::vm::linux_storage) fn admission_reserves(inodes: u64, outer_bytes: u64) -> bool {
-    inodes >= INODE_FLOOR && outer_bytes >= OUTER_RESERVE
+pub(in crate::vm::linux_storage) fn admission_reserves(
+    inodes: u64,
+    outer_bytes: u64,
+    remaining_inodes: u64,
+) -> bool {
+    inodes
+        .checked_sub(remaining_inodes)
+        .is_some_and(|free| free >= 4_096)
+        && outer_bytes >= OUTER_RESERVE
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +71,7 @@ impl QuotaLimits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::vm::linux_storage) struct Assignment {
     pub(in crate::vm::linux_storage) enrollment: EnrollmentPin,
-    pub(in crate::vm::linux_storage) allocation: Allocation,
+    pub(in crate::vm::linux_storage) allocation: Option<Allocation>,
     pub(in crate::vm::linux_storage) scope: ClaimScope,
     pub(in crate::vm::linux_storage) limits: QuotaLimits,
 }
@@ -75,7 +79,7 @@ pub(in crate::vm::linux_storage) struct Assignment {
 impl Assignment {
     pub(super) fn new(
         enrollment: EnrollmentPin,
-        allocation: Allocation,
+        allocation: Option<Allocation>,
         scope: ClaimScope,
         limits: QuotaLimits,
     ) -> Result<Self, Denied> {
@@ -88,8 +92,11 @@ impl Assignment {
             || enrollment.outer.mount == 0
             || enrollment.outer.mount == enrollment.workspace.mount
             || enrollment.outer.device == enrollment.workspace.device
-            || allocation.activity <= 0
-            || allocation.key == allocation.vars
+            || allocation.is_some_and(|claim| {
+                claim.activity <= 0
+                    || claim.key == claim.vars
+                    || [claim.operation, claim.generation, claim.key, claim.vars].contains(&[0; 16])
+            })
             || scope.gid == 0
             || scope.gid == enrollment.primary_gid
             || scope.baseline_objects == 0
@@ -103,10 +110,6 @@ impl Assignment {
                 enrollment.ext4_uuid,
                 enrollment.outer_fsid,
                 enrollment.workspace_incarnation,
-                allocation.operation,
-                allocation.generation,
-                allocation.key,
-                allocation.vars,
                 scope.id,
                 scope.anchor,
             ]
@@ -123,7 +126,7 @@ impl Assignment {
     }
 
     pub(super) fn require(&self, allocation: Allocation, scope: ClaimScope) -> Result<(), Denied> {
-        if self.allocation != allocation || self.scope != scope {
+        if self.allocation != Some(allocation) || self.scope != scope {
             return Err(REFUSED);
         }
         Ok(())
@@ -243,9 +246,10 @@ pub(in crate::vm::linux_storage) struct PriorBoot {
 }
 
 impl PriorBoot {
-    pub(super) fn require(&self, pin: &LeasePin) -> Result<(), Denied> {
+    pub(super) fn require(&self, pin: &LeasePin, predecessor: Id) -> Result<(), Denied> {
         let enrollment = pin.assignment.enrollment;
         if &self.pin != pin
+            || self.boot != predecessor
             || self.boot == [0; 16]
             || self.boot == enrollment.boot
             || self.journal != enrollment.journal

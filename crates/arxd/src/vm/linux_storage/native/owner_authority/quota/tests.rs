@@ -70,7 +70,7 @@ fn authenticated_record_cannot_select_another_gid_reservation_or_writer() {
     foreign.assignment.scope.gid += 1;
     assert!(authenticate_request(&key, &pin, 0, &request(&foreign)).is_err());
     foreign = pin;
-    foreign.assignment.allocation.operation = [91; 16];
+    foreign.assignment.allocation.as_mut().unwrap().operation = [91; 16];
     assert!(authenticate_request(&key, &pin, 0, &request(&foreign)).is_err());
     foreign = pin;
     foreign.assignment.scope.baseline_bytes += 1;

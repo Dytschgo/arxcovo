@@ -61,14 +61,18 @@ impl<G: StorageEffects> StorageWriter<'_, G> {
                 host.capacity = if clear
                     && proof.map(|artifact| artifact.pin) == self.enrollment.golden_pins
                     && self.check_live().is_ok()
+                    && self.guard.check_admission().is_ok()
                 {
                     self.held
                         .verify_golden_pair(golden, proof)
                         .ok()
                         .and_then(|()| {
-                            let capacity = self
-                                .enrollment
-                                .capacity(self.held, policy, || clock.now().monotonic);
+                            let capacity = self.enrollment.capacity(
+                                self.held,
+                                policy,
+                                preparation::CLAIM_INODES,
+                                || clock.now().monotonic,
+                            );
                             self.check_live().ok()?;
                             let (capacity, permit) = capacity.ok()?;
                             metadata = Some(permit);
@@ -81,20 +85,28 @@ impl<G: StorageEffects> StorageWriter<'_, G> {
             },
         )?;
         drop(metadata);
-        Ok(admission.map(|admission| match admission {
-            CloneAdmission::Existing(operation) => StorageAdmission::Existing(operation),
-            CloneAdmission::Fresh(_, slots, worker, operation) => {
-                StorageAdmission::Fresh(Box::new(ReservedClone {
-                    controller,
-                    worker,
-                    slots,
-                    operation,
-                    disk,
-                    golden_disk: golden.disk.key,
-                    epoch: self.epoch(),
-                }))
+        let reserved = match admission {
+            Err(reason) => return Ok(Err(reason)),
+            Ok(CloneAdmission::Existing(operation)) => {
+                return Ok(Ok(StorageAdmission::Existing(operation)));
             }
-        }))
+            Ok(CloneAdmission::Fresh(_, slots, worker, operation)) => ReservedClone {
+                controller,
+                worker,
+                slots,
+                operation,
+                disk,
+                golden_disk: golden.disk.key,
+                epoch: self.epoch(),
+            },
+        };
+        // The operation and all artifact keys are now committed. Bind them
+        // under the original writer epoch without opening another lease.
+        self.check(reserved.epoch)?;
+        self.guard
+            .bind_reservation(reserved.epoch, reserved.allocation())?;
+        self.check(reserved.epoch)?;
+        Ok(Ok(StorageAdmission::Fresh(Box::new(reserved))))
     }
 }
 
@@ -113,6 +125,7 @@ impl<C: Clock> ReservedClone<'_, C> {
         &self,
         enrollment: &enrollment::Enrollment<'_>,
         held: &dyn enrollment::EnrollmentEvidence,
+        remaining_inodes: impl FnOnce(&Connection) -> Result<u64>,
         effect: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<Result<T, Refusal>> {
         let mut metadata = None;
@@ -121,9 +134,10 @@ impl<C: Clock> ReservedClone<'_, C> {
             self.operation.id,
             self.slots,
             self.disk,
-            |policy, clock| {
+            |db, policy, clock| {
+                let remaining = remaining_inodes(db).ok()?;
                 let (capacity, permit) = enrollment
-                    .capacity(held, policy, || clock.now().monotonic)
+                    .capacity(held, policy, remaining, || clock.now().monotonic)
                     .ok()?;
                 metadata = Some(permit);
                 Some(capacity)
@@ -155,14 +169,18 @@ impl<C: Clock> ReservedClone<'_, C> {
             }
             return Err(error);
         }
-        self.while_authorized(writer.enrollment, writer.held, |db| {
-            writer.check_in(db, self.epoch)
-        })
+        self.while_authorized(
+            writer.enrollment,
+            writer.held,
+            |_| Ok(preparation::CLAIM_INODES),
+            |db| writer.check_in(db, self.epoch),
+        )
     }
 
     fn run_effect<'a, G: StorageEffects, T>(
         &self,
         writer: &mut StorageWriter<'a, G>,
+        remaining_inodes: u64,
         effect: impl FnOnce(&mut StorageWriter<'a, G>, &Connection) -> Result<T>,
     ) -> Result<T> {
         ensure!(
@@ -170,10 +188,15 @@ impl<C: Clock> ReservedClone<'_, C> {
             Denied(Refusal::CleanupUnconfirmed)
         );
         writer.check(self.epoch)?;
-        self.while_authorized(writer.enrollment, writer.held, |db| {
-            writer.check_in(db, self.epoch)?;
-            effect(writer, db)
-        })?
+        self.while_authorized(
+            writer.enrollment,
+            writer.held,
+            |_| Ok(remaining_inodes),
+            |db| {
+                writer.check_in(db, self.epoch)?;
+                effect(writer, db)
+            },
+        )?
         .map_err(|reason| Denied(reason).into())
     }
 
@@ -189,9 +212,14 @@ impl<C: Clock> ReservedClone<'_, C> {
         writer.plan_preparation(self.epoch, allocation, charge)?;
         Ok(
             preparation::PreparationSession::new(writer, allocation, now).with_authorizer(
-                move |edge| {
-                    self.while_authorized(writer.enrollment, writer.held, edge)?
-                        .map_err(|reason| Denied(reason).into())
+                move |checkpoint, edge| {
+                    self.while_authorized(
+                        writer.enrollment,
+                        writer.held,
+                        |db| preparation::remaining_inodes(db, writer, allocation, checkpoint),
+                        edge,
+                    )?
+                    .map_err(|reason| Denied(reason).into())
                 },
             ),
         )
@@ -213,59 +241,64 @@ impl<C: Clock> ReservedClone<'_, C> {
         );
         let (request, golden) = self.controller.linked_clone_origin(&self.worker)?;
         let (policy, clock) = self.controller.linux_test_context();
-        self.while_authorized(writer.enrollment, writer.held, |db| {
-            writer.check_in(db, self.epoch)?;
-            // The producer matched both headers while checking the enrolled backing
-            // pin. Settlement below verifies the same output pins under custody.
-            let backing = writer.enrollment.golden_disk_path(self.golden_disk);
-            ensure!(
-                media.matches_first_boot(
-                    session.key(),
-                    &backing,
-                    [
-                        writer.enrollment.golden_pins[0],
-                        evidence[0].pin,
-                        evidence[1].pin
-                    ],
-                ),
-                Denied(Refusal::CleanupUnconfirmed)
-            );
-            ensure!(
-                media.fits_first_boot(policy.disk_cap, self.disk.images),
-                Denied(Refusal::Disk)
-            );
-            session.finish(db, self.slots, evidence, Some(seed), || {
-                let now = clock.now();
+        self.while_authorized(
+            writer.enrollment,
+            writer.held,
+            |_| Ok(0),
+            |db| {
+                writer.check_in(db, self.epoch)?;
+                // The producer matched both headers while checking the enrolled backing
+                // pin. Settlement below verifies the same output pins under custody.
+                let backing = writer.enrollment.golden_disk_path(self.golden_disk);
                 ensure!(
-                    now.monotonic < self.worker.deadline(),
-                    Denied(Refusal::Expired)
+                    media.matches_first_boot(
+                        session.key(),
+                        &backing,
+                        [
+                            writer.enrollment.golden_pins[0],
+                            evidence[0].pin,
+                            evidence[1].pin
+                        ],
+                    ),
+                    Denied(Refusal::CleanupUnconfirmed)
                 );
                 ensure!(
-                    (0..=crate::vm::MAX_UTC_MS).contains(&now.utc_ms)
-                        && db
-                            .query_row(
-                                "SELECT v.expires_ms FROM vm_instances v
+                    media.fits_first_boot(policy.disk_cap, self.disk.images),
+                    Denied(Refusal::Disk)
+                );
+                session.finish(db, self.slots, evidence, Some(seed), || {
+                    let now = clock.now();
+                    ensure!(
+                        now.monotonic < self.worker.deadline(),
+                        Denied(Refusal::Expired)
+                    );
+                    ensure!(
+                        (0..=crate::vm::MAX_UTC_MS).contains(&now.utc_ms)
+                            && db
+                                .query_row(
+                                    "SELECT v.expires_ms FROM vm_instances v
                              JOIN vm_operations o ON o.vm=v.id
                              WHERE o.operation_id=?1 AND o.activity_id=?2 AND o.status=0",
-                                params![self.operation.id, self.worker.activity_id()],
-                                |row| row.get::<_, i64>(0),
-                            )
-                            .optional()?
-                            .is_some_and(|expires| now.utc_ms < expires),
-                    Denied(Refusal::Expired)
-                );
-                Ok(now.utc_ms)
-            })?;
-            crate::store::vm::linux_committed::proof::publish(
-                db,
-                self.operation.id,
-                self.worker.activity_id(),
-                request,
-                golden,
-                self.disk,
-                seed,
-            )
-        })
+                                    params![self.operation.id, self.worker.activity_id()],
+                                    |row| row.get::<_, i64>(0),
+                                )
+                                .optional()?
+                                .is_some_and(|expires| now.utc_ms < expires),
+                        Denied(Refusal::Expired)
+                    );
+                    Ok(now.utc_ms)
+                })?;
+                crate::store::vm::linux_committed::proof::publish(
+                    db,
+                    self.operation.id,
+                    self.worker.activity_id(),
+                    request,
+                    golden,
+                    self.disk,
+                    seed,
+                )
+            },
+        )
     }
 
     /// Materialize only the reserved disk slot. The journal commits the full
@@ -285,15 +318,15 @@ impl<C: Clock> ReservedClone<'_, C> {
         let charge = self.disk.total().ok_or(Denied(Refusal::Disk))?;
         writer.plan(self.epoch, allocation, charge)?;
 
-        let (staged, identity) = self.run_effect(writer, |writer, db| {
+        let (staged, identity) = self.run_effect(writer, 1, |writer, db| {
             writer.stage(db, self.epoch, allocation)
         })?;
         writer.identify(self.epoch, allocation, identity)?;
         writer.intend_publish(self.epoch, allocation, identity)?;
-        self.run_effect(writer, |writer, db| {
+        self.run_effect(writer, 0, |writer, db| {
             writer.publish(db, self.epoch, allocation, staged, identity)
         })?;
-        self.run_effect(writer, |writer, db| {
+        self.run_effect(writer, 0, |writer, db| {
             writer.write(db, self.epoch, allocation, identity, data)
         })
     }

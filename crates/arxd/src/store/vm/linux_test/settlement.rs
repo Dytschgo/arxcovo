@@ -139,7 +139,8 @@ pub(crate) fn disposal_owner(
          JOIN activity r ON r.id=v.cleanup_id AND r.vm=v.id
          WHERE a.operation=?1 AND a.scope_id=?2 AND a.held_generation IS NOT NULL
            AND v.state=4 AND r.status=0
-           AND ((a.state='preparing' AND v.cleanup_route='staging' AND r.action=10)
+           AND ((a.state IN ('pending','identified','linking','active','preparing')
+                AND v.cleanup_route='staging' AND r.action=10)
              OR (a.state='prepared' AND v.cleanup_route='lease' AND r.action=7))",
             params![operation, scope],
             |r| Ok((r.get(0)?, r.get::<_, bool>(1)?)),
@@ -159,7 +160,7 @@ pub(crate) fn disposal_owner(
     }))
 }
 
-pub(crate) fn designate_preparation_disposal(
+pub(crate) fn designate_disposal(
     db: &Connection,
     operation: Id,
     scope: Id,
@@ -173,7 +174,8 @@ pub(crate) fn designate_preparation_disposal(
         .query_row(
             "SELECT a.vm,a.activity_id,a.generation,v.state=0 FROM linux_test_allocation_v1 a
          JOIN vm_instances v ON v.id=a.vm
-         WHERE a.operation=?1 AND a.scope_id=?2 AND a.state='preparing'
+         WHERE a.operation=?1 AND a.scope_id=?2
+           AND a.state IN ('pending','identified','linking','active','preparing')
            AND ((v.state=0 AND v.cleanup_id IS NULL)
              OR (v.state=4 AND v.cleanup_route='staging' AND v.cleanup_id IS NULL))",
             params![operation, scope],
@@ -193,8 +195,34 @@ pub(crate) fn designate_preparation_disposal(
     if pending {
         settle_operation(db, original, now, Completion::CleanupUnconfirmed)?;
     }
-    prepare_staging(db, vm, generation, None, now)?;
+    prepare_staging(db, vm, generation, now)?;
     disposal_owner(db, operation, scope)
+}
+
+/// Bind a flat allocation to its cleanup owner before any unlink intent.
+pub(crate) fn pin_flat_disposal(
+    db: &Connection,
+    operation: Id,
+    scope: Id,
+    owner: ReleaseOwner,
+) -> Result<()> {
+    ensure!(
+        disposal_owner(db, operation, scope)? == Some(owner)
+            && owner.route == ReleaseRoute::Staging
+            && owner.boot.is_none(),
+        "Linux TEST flat disposal owner changed"
+    );
+    ensure!(
+        db.execute(
+            "UPDATE linux_test_allocation_v1 SET flat_cleanup_owner=?3,recovering=1
+             WHERE operation=?1 AND scope_id=?2
+               AND state IN ('pending','identified','linking','active')
+               AND (flat_cleanup_owner=?3 OR (flat_cleanup_owner IS NULL AND dispose_intent=0))",
+            params![operation, scope, owner.activity],
+        )? == 1,
+        "Linux TEST flat disposal owner or prior intent is unconfirmed"
+    );
+    Ok(())
 }
 
 /// The caller has independently confirmed this precise owner and boot.
@@ -235,8 +263,11 @@ pub(crate) fn require_disposal_release(
         "Linux TEST disposal owner changed"
     );
     let saved: Option<i64> = db.query_row(
-        "SELECT cleanup_owner FROM linux_test_preparation_v1 WHERE scope_id=?1",
-        [scope],
+        "SELECT CASE WHEN a.state IN ('preparing','prepared') THEN p.cleanup_owner
+                     ELSE a.flat_cleanup_owner END
+         FROM linux_test_allocation_v1 a LEFT JOIN linux_test_preparation_v1 p USING(scope_id)
+         WHERE a.operation=?1 AND a.scope_id=?2",
+        params![operation, scope],
         |r| r.get(0),
     )?;
     ensure!(
@@ -258,11 +289,11 @@ fn run_is_released(db: &Connection, scope: Id) -> Result<bool> {
 pub(crate) fn settle_released(
     db: &Connection,
     operation: Id,
-    expected: Option<ReleaseOwner>,
+    owner: ReleaseOwner,
     now: i64,
 ) -> Result<()> {
-    let (vm, original, pending, cleanup, generation, key, vars, state, scope) = db.query_row(
-        "SELECT a.vm,a.activity_id,v.state=0,v.cleanup_id,a.generation,a.object_key,a.vars_key,
+    let (vm, original, generation, key, vars, state, scope) = db.query_row(
+        "SELECT a.vm,a.activity_id,a.generation,a.object_key,a.vars_key,
                 a.state,a.scope_id
          FROM linux_test_allocation_v1 a
          JOIN vm_instances v ON v.id=a.vm
@@ -270,7 +301,7 @@ pub(crate) fn settle_released(
          JOIN vm_generations g ON g.id=a.held_generation AND g.vm_id=v.id
          WHERE a.operation=?1 AND a.recovering=1 AND g.static_id IS NULL
            AND ((a.state<>'prepared' AND g.active=0
-                 AND (v.state=0 OR (v.state=4 AND v.cleanup_route='staging')))
+                 AND v.state=4 AND v.cleanup_route='staging' AND v.cleanup_id IS NOT NULL)
                 OR (a.state='prepared' AND g.active=1 AND v.state=4
                     AND v.cleanup_route='lease' AND v.cleanup_id IS NOT NULL))",
         [operation],
@@ -278,35 +309,25 @@ pub(crate) fn settle_released(
             Ok((
                 row.get::<_, Id>(0)?,
                 row.get::<_, i64>(1)?,
-                row.get::<_, bool>(2)?,
-                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Id>(2)?,
+                row.get::<_, Id>(3)?,
                 row.get::<_, Id>(4)?,
-                row.get::<_, Id>(5)?,
+                row.get::<_, String>(5)?,
                 row.get::<_, Id>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, Id>(8)?,
             ))
         },
     )?;
     let prepared = state == "prepared";
-    if prepared || state == "preparing" {
-        let owner = expected.ok_or_else(|| anyhow::anyhow!("missing Linux TEST disposal owner"))?;
-        require_disposal_release(db, operation, scope, owner)?;
-    } else {
-        ensure!(expected.is_none(), "unexpected Linux TEST disposal owner");
-    }
+    require_disposal_release(db, operation, scope, owner)?;
     let kind = if prepared {
         CleanupKind::Expiry {
             vm,
-            activity_id: cleanup.ok_or_else(|| anyhow::anyhow!("missing TEST expiry owner"))?,
+            activity_id: owner.activity,
         }
     } else {
-        if pending {
-            settle_operation(db, original, now, Completion::CleanupUnconfirmed)?;
-        }
         CleanupKind::Staging {
             vm,
-            activity_id: prepare_staging(db, vm, generation, cleanup, now)?,
+            activity_id: owner.activity,
         }
     };
     ensure!(
@@ -399,25 +420,8 @@ fn validated_cleanup_work(
     Ok(work)
 }
 
-fn prepare_staging(
-    db: &Connection,
-    vm: Id,
-    generation: Id,
-    existing: Option<i64>,
-    now: i64,
-) -> Result<i64> {
+fn prepare_staging(db: &Connection, vm: Id, generation: Id, now: i64) -> Result<()> {
     abandon_inactive(db, Some(generation))?;
-    if let Some(id) = existing {
-        ensure!(
-            count(
-                db,
-                "SELECT count(*) FROM activity WHERE id=?1 AND vm=?2 AND action=?3 AND status=0",
-                params![id, vm, Action::Recover as i64]
-            )? == 1,
-            "Linux TEST staging receipt changed"
-        );
-        return Ok(id);
-    }
     let id = activity(db, "arxd", vm, Action::Recover, now)?;
     ensure!(
         db.execute(
@@ -427,5 +431,5 @@ fn prepare_staging(
         )? == 1,
         "Linux TEST staging state changed"
     );
-    Ok(id)
+    Ok(())
 }

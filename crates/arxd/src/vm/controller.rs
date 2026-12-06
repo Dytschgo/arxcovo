@@ -954,7 +954,7 @@ impl<C: Clock> VmController<C> {
         operation: Id,
         slots: PairSlots,
         disk: DiskClaim,
-        observe: impl FnOnce(VmPolicy, &C) -> Option<Capacity>,
+        observe: impl FnOnce(&Connection, VmPolicy, &C) -> Option<Capacity>,
         effect: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<Result<T, Refusal>> {
         self.check_worker(worker)?;
@@ -1010,7 +1010,7 @@ impl<C: Clock> VmController<C> {
             if utc(self.clock.now())? >= expires {
                 return Ok(Err(Refusal::Expired));
             }
-            let Some(capacity) = observe(self.policy, &self.clock) else {
+            let Some(capacity) = observe(db, self.policy, &self.clock) else {
                 return Ok(Err(Refusal::DiskCeilingUnverified));
             };
             let now = self.clock.now();

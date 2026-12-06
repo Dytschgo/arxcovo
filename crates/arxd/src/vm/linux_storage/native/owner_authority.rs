@@ -11,7 +11,9 @@ use crate::{
         Id,
         linux_storage::{
             DirectoryIdentity, UNKNOWN,
-            clone::writer::{Allocation, ClaimScope, Denied, ObjectIdentity},
+            clone::writer::{
+                Allocation, ClaimAllocation, ClaimScope, Denied, ObjectIdentity, WriterEpoch,
+            },
             native::{directory_identity, effects::file_identity, provisioning::owner_credentials},
         },
     },
@@ -21,6 +23,8 @@ use std::{
     ffi::CStr,
     fs::File,
     os::fd::{AsFd, BorrowedFd},
+    path::Path,
+    time::Instant,
 };
 
 #[path = "owner_authority/contract.rs"]
@@ -57,6 +61,11 @@ pub(in crate::vm::linux_storage) trait InstalledWriterLease {
     /// the installed policy, the actual storage thread's write domain, and
     /// the exact live durable assignment. Return the current protected pin.
     fn check(&self) -> Result<LeasePin, Denied>;
+
+    /// Bind the committed reservation to the already-held lease and writer
+    /// epoch. The supervisor validates the complete tuple against its journal
+    /// and switches the quota channel to this exact assignment.
+    fn bind(&self, epoch: WriterEpoch, allocation: Allocation) -> Result<LeasePin, Denied>;
 
     /// Durable exact worker/transport outcome plus independent continued
     /// exclusion of all references issued under the earlier grant.
@@ -104,12 +113,20 @@ pub(in crate::vm::linux_storage) struct InstalledOwnerAuthority<'a> {
     directories: OwnerDirectories<'a>,
     issuer: &'a dyn InstalledWriterIssuer,
     metadata: OwnerMetadata<'a>,
+    #[cfg(test)]
+    fixture: bool,
 }
 
 impl<'a> InstalledOwnerAuthority<'a> {
+    #[cfg(test)]
+    pub(in crate::vm::linux_storage) fn with_fixture_kernel(mut self) -> Self {
+        self.fixture = true;
+        self
+    }
+
     pub(in crate::vm::linux_storage) fn new(
         enrollment: EnrollmentPin,
-        allocation: Allocation,
+        allocation: Option<Allocation>,
         scope: ClaimScope,
         limits: QuotaLimits,
         directories: OwnerDirectories<'a>,
@@ -129,6 +146,8 @@ impl<'a> InstalledOwnerAuthority<'a> {
             directories,
             issuer,
             metadata,
+            #[cfg(test)]
+            fixture: false,
         })
     }
 }
@@ -139,8 +158,37 @@ pub(in crate::vm::linux_storage) struct OwnerWriterFence<'a> {
     lease: Box<dyn InstalledWriterLease + 'a>,
     directory: File,
     directories: &'a OwnerDirectories<'a>,
-    pin: LeasePin,
+    pin: Cell<LeasePin>,
     invalidated: Cell<bool>,
+    #[cfg(test)]
+    fixture: bool,
+}
+
+impl InstalledOwnerAuthority<'_> {
+    fn check_outer(&self) -> Result<(), Denied> {
+        let metadata = &self.metadata;
+        let enrollment = self.assignment.enrollment;
+        let identity = directory_identity(metadata.outer).map_err(|_| UNCONFIRMED)?;
+        #[cfg(test)]
+        let identity = if self.fixture {
+            enrollment.outer
+        } else {
+            identity
+        };
+        if identity != enrollment.outer
+            || metadata.fsid != enrollment.outer_fsid
+            || metadata.profile != enrollment.metadata_profile
+        {
+            return Err(UNCONFIRMED);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DirectoryRole {
+    Private,
+    Claim,
 }
 
 impl NativeAuthority for InstalledOwnerAuthority<'_> {
@@ -149,14 +197,8 @@ impl NativeAuthority for InstalledOwnerAuthority<'_> {
         let lease = self.issuer.hold(&self.assignment)?;
         let pin = lease.check()?;
         pin.require(&self.assignment)?;
+        self.check_outer()?;
         let metadata = &self.metadata;
-        let enrollment = pin.assignment.enrollment;
-        if directory_identity(metadata.outer).map_err(|_| UNCONFIRMED)? != enrollment.outer
-            || metadata.fsid != enrollment.outer_fsid
-            || metadata.profile != enrollment.metadata_profile
-        {
-            return Err(UNCONFIRMED);
-        }
         let maintenance = metadata
             .observer
             .exclude_balance(metadata.outer, metadata.fsid, metadata.profile)
@@ -166,41 +208,40 @@ impl NativeAuthority for InstalledOwnerAuthority<'_> {
             lease,
             directory,
             directories: &self.directories,
-            pin,
+            pin: Cell::new(pin),
             invalidated: Cell::new(false),
+            #[cfg(test)]
+            fixture: self.fixture,
         };
-        fence.check(pin.assignment.enrollment.binding)?;
+        if pin.assignment.allocation.is_some() {
+            fence.check(pin.assignment.enrollment.binding)?;
+        } else {
+            fence.check_admission()?;
+        }
         Ok(Box::new(fence))
     }
 }
 
 impl OwnerWriterFence<'_> {
     fn held(&self) -> Result<(), Denied> {
-        self.check(self.pin.assignment.enrollment.binding)
+        self.check(self.pin.get().assignment.enrollment.binding)
     }
 
     fn check_live(&self, binding: [u8; 32]) -> Result<(), Denied> {
-        let enrollment = self.pin.assignment.enrollment;
-        if binding != enrollment.binding || self.lease.check()? != self.pin {
+        let pin = self.pin.get();
+        let enrollment = pin.assignment.enrollment;
+        if binding != enrollment.binding || self.lease.check()? != pin {
             return Err(UNCONFIRMED);
         }
         self.maintenance.check().map_err(|_| UNCONFIRMED)?;
-        self.lease.observer()?.check(&self.pin)?;
         let fd = self.directory.as_fd();
-        let owner = owner_credentials().map_err(|_| UNCONFIRMED)?;
-        if owner != enrollment.owner
-            || unix_ffi::effective_gid() != enrollment.primary_gid
-            || directory_identity(fd).map_err(|_| UNCONFIRMED)? != enrollment.workspace
-            || file_identity(fd, enrollment.workspace.mount)
-                .map_err(|_| UNCONFIRMED)?
-                .0
-                != enrollment.workspace_incarnation
-            || storage::filesystem_type(fd).map_err(|_| UNCONFIRMED)? != libc::EXT4_SUPER_MAGIC
+        if directory_identity(fd).map_err(|_| UNCONFIRMED)? != enrollment.workspace
+            || self.incarnation(fd)? != enrollment.workspace_incarnation
         {
             return Err(UNCONFIRMED);
         }
-        check_directory(fd, owner, enrollment.primary_gid, 0o700)?;
-        check_claim_group(self.pin.assignment.scope.gid)?;
+        self.check_worker(fd)?;
+        self.check_directory(fd, DirectoryRole::Private)?;
         self.check_anchor()?;
         if let Some(runtime) = &self.directories.runtime {
             let named = self.open_child(runtime.name)?;
@@ -213,9 +254,83 @@ impl OwnerWriterFence<'_> {
             {
                 return Err(UNCONFIRMED);
             }
-            check_directory(runtime.fd, owner, enrollment.primary_gid, 0o700)?;
+            self.check_directory(runtime.fd, DirectoryRole::Private)?;
         }
         Ok(())
+    }
+
+    fn check_worker(&self, fd: BorrowedFd<'_>) -> Result<(), Denied> {
+        #[cfg(test)]
+        if self.fixture {
+            return Ok(());
+        }
+        let assignment = self.pin.get().assignment;
+        let enrollment = assignment.enrollment;
+        if owner_credentials().map_err(|_| UNCONFIRMED)? != enrollment.owner
+            || unix_ffi::effective_gid() != enrollment.primary_gid
+            || storage::filesystem_type(fd).map_err(|_| UNCONFIRMED)? != libc::EXT4_SUPER_MAGIC
+        {
+            return Err(UNCONFIRMED);
+        }
+        check_claim_group(assignment.scope.gid)
+    }
+
+    fn check_directory(&self, fd: BorrowedFd<'_>, role: DirectoryRole) -> Result<(), Denied> {
+        let assignment = self.pin.get().assignment;
+        let (uid, gid, mode) = match role {
+            DirectoryRole::Private => (
+                assignment.enrollment.owner,
+                assignment.enrollment.primary_gid,
+                0o700,
+            ),
+            DirectoryRole::Claim => (0, assignment.scope.gid, 0o2770),
+        };
+        #[cfg(test)]
+        if self.fixture {
+            return check_directory(
+                fd,
+                unix_ffi::effective_uid(),
+                unix_ffi::effective_gid(),
+                mode,
+            );
+        }
+        check_directory(fd, uid, gid, mode)
+    }
+
+    fn incarnation(&self, fd: BorrowedFd<'_>) -> Result<Id, Denied> {
+        let mount = self.pin.get().assignment.enrollment.workspace.mount;
+        #[cfg(test)]
+        if self.fixture {
+            return super::fixture_incarnation(fd, mount)
+                .map(|id| id.0)
+                .map_err(|_| UNCONFIRMED);
+        }
+        file_identity(fd, mount)
+            .map(|id| id.0)
+            .map_err(|_| UNCONFIRMED)
+    }
+
+    fn checked_sample(&self, binding: [u8; 32]) -> Result<(ClaimAllocation, Instant), Denied> {
+        if self.invalidated.get() {
+            return Err(UNCONFIRMED);
+        }
+        let result = self.check_live(binding).and_then(|()| self.observe());
+        if result.is_err() {
+            self.invalidated.set(true);
+        }
+        result
+    }
+
+    fn observe(&self) -> Result<(ClaimAllocation, Instant), Denied> {
+        let pin = self.pin.get();
+        let (usage, captured) = self.lease.observer()?.observe(&pin)?;
+        if self.lease.check()? != pin {
+            return Err(UNCONFIRMED);
+        }
+        self.maintenance.check().map_err(|_| UNCONFIRMED)?;
+        crate::vm::runtime::fresh_observation(captured, Instant::now(), UNKNOWN)
+            .map_err(|_| UNCONFIRMED)?;
+        Ok((usage, captured))
     }
 
     fn open_child(&self, name: &CStr) -> Result<File, Denied> {
@@ -225,8 +340,9 @@ impl OwnerWriterFence<'_> {
     }
 
     fn check_anchor(&self) -> Result<(), Denied> {
-        let workspace = self.pin.assignment.enrollment.workspace;
-        let scope = self.pin.assignment.scope;
+        let assignment = self.pin.get().assignment;
+        let workspace = assignment.enrollment.workspace;
+        let scope = assignment.scope;
         let held = self.directories.anchor;
         let named = self.open_child(self.directories.anchor_name)?;
         let identity = directory_identity(held).map_err(|_| UNCONFIRMED)?;
@@ -234,14 +350,11 @@ impl OwnerWriterFence<'_> {
             || identity.mount != workspace.mount
             || identity.device != workspace.device
             || directory_identity(named.as_fd()).map_err(|_| UNCONFIRMED)? != identity
-            || file_identity(held, workspace.mount)
-                .map_err(|_| UNCONFIRMED)?
-                .0
-                != scope.anchor
+            || self.incarnation(held)? != scope.anchor
         {
             return Err(UNCONFIRMED);
         }
-        check_directory(held, 0, scope.gid, 0o2770)
+        self.check_directory(held, DirectoryRole::Claim)
     }
 }
 
@@ -251,35 +364,91 @@ impl NativeFence for OwnerWriterFence<'_> {
     }
 
     fn check(&self, binding: [u8; 32]) -> Result<(), Denied> {
-        if self.invalidated.get() {
-            return Err(UNCONFIRMED);
+        self.checked_sample(binding).map(|_| ())
+    }
+
+    fn bind_reservation(&self, epoch: WriterEpoch, allocation: Allocation) -> Result<(), Denied> {
+        self.held()?;
+        let old = self.pin.get();
+        if old.assignment.allocation.is_some() {
+            return old.assignment.require(allocation, old.assignment.scope);
         }
-        let result = self.check_live(binding);
-        if result.is_err() {
+        let assignment = Assignment::new(
+            old.assignment.enrollment,
+            Some(allocation),
+            old.assignment.scope,
+            old.assignment.limits,
+        )?;
+        self.require_usage(assignment.scope, 0, 0)?;
+        let bound = self.lease.bind(epoch, allocation).and_then(|pin| {
+            pin.require(&assignment)?;
+            if (pin.lease, pin.generation) != (old.lease, old.generation) {
+                return Err(UNCONFIRMED);
+            }
+            self.pin.set(pin);
+            self.require_usage(assignment.scope, 0, 0)
+        });
+        if bound.is_err() {
             self.invalidated.set(true);
         }
-        result
+        bound
+    }
+
+    fn check_admission(&self) -> Result<(), Denied> {
+        let assignment = self.pin.get().assignment;
+        if assignment.allocation.is_some() {
+            return Err(UNCONFIRMED);
+        }
+        self.require_usage(assignment.scope, 0, 0)
+    }
+
+    fn require_usage(&self, scope: ClaimScope, objects: u64, bytes: u64) -> Result<(), Denied> {
+        let usage = self
+            .quota(scope)?
+            .accounting
+            .excluding(scope)
+            .ok_or(UNCONFIRMED)?;
+        if (usage.live_objects, usage.charged_bytes) != (objects, bytes) {
+            self.invalidated.set(true);
+            return Err(UNCONFIRMED);
+        }
+        Ok(())
+    }
+
+    fn check_boot_runtime(&self, uid: u32, gid: u32, path: &Path) -> Result<(), Denied> {
+        self.held()?;
+        let enrollment = self.pin.get().assignment.enrollment;
+        let runtime = self.directories.runtime.as_ref().ok_or(UNCONFIRMED)?;
+        if (uid, gid) != (enrollment.owner, enrollment.primary_gid) {
+            return Err(UNCONFIRMED);
+        }
+        let named = super::super::resolve_directory(path, false).map_err(|_| UNCONFIRMED)?;
+        if directory_identity(named.as_fd()).map_err(|_| UNCONFIRMED)? != runtime.identity {
+            return Err(UNCONFIRMED);
+        }
+        self.check_directory(named.as_fd(), DirectoryRole::Private)
     }
 
     fn select_scope(&self, allocation: Allocation) -> Result<ClaimScope, Denied> {
-        let scope = self.pin.assignment.scope;
+        let scope = self.pin.get().assignment.scope;
         self.check_assignment(allocation, scope)?;
         Ok(scope)
     }
 
     fn check_assignment(&self, allocation: Allocation, scope: ClaimScope) -> Result<(), Denied> {
         self.held()?;
-        self.pin.assignment.require(allocation, scope)
+        self.pin.get().assignment.require(allocation, scope)
     }
 
     fn anchor(&self, scope: ClaimScope) -> Result<BorrowedFd<'_>, Denied> {
-        self.check_assignment(self.pin.assignment.allocation, scope)?;
+        let allocation = self.pin.get().assignment.allocation.ok_or(UNCONFIRMED)?;
+        self.check_assignment(allocation, scope)?;
         Ok(self.directories.anchor)
     }
 
     fn verify_released(&self, allocation: Allocation) -> Result<(), Denied> {
-        self.check_assignment(allocation, self.pin.assignment.scope)?;
-        self.lease.released()?.require(&self.pin, None)?;
+        self.check_assignment(allocation, self.pin.get().assignment.scope)?;
+        self.lease.released()?.require(&self.pin.get(), None)?;
         self.held()
     }
 
@@ -290,7 +459,9 @@ impl NativeFence for OwnerWriterFence<'_> {
         owner: ReleaseOwner,
     ) -> Result<(), Denied> {
         self.check_assignment(allocation, scope)?;
-        self.lease.released()?.require(&self.pin, Some(owner))?;
+        self.lease
+            .released()?
+            .require(&self.pin.get(), Some(owner))?;
         self.held()
     }
 
@@ -299,36 +470,35 @@ impl NativeFence for OwnerWriterFence<'_> {
         allocation: Allocation,
         scope: ClaimScope,
         expected: ObjectIdentity,
+        owner: ReleaseOwner,
     ) -> Result<(), Denied> {
         self.check_assignment(allocation, scope)?;
+        let pin = self.pin.get();
         let intent = self.lease.disposal_intent()?;
-        let owner = intent.require(&self.pin, expected)?;
-        self.lease.released()?.require(&self.pin, Some(owner))?;
+        if intent.require(&pin, expected)? != owner {
+            return Err(UNCONFIRMED);
+        }
+        self.lease.released()?.require(&pin, Some(owner))?;
         self.held()
     }
 
-    fn verify_prior_boot(&self) -> Result<(), Denied> {
+    fn verify_prior_boot(&self, predecessor: Id) -> Result<(), Denied> {
         self.held()?;
-        self.lease.prior_boot()?.require(&self.pin)?;
+        self.lease
+            .prior_boot()?
+            .require(&self.pin.get(), predecessor)?;
         self.held()
     }
 
     fn quota(&self, scope: ClaimScope) -> Result<QuotaObservation, Denied> {
-        self.check_assignment(self.pin.assignment.allocation, scope)?;
-        let sample = self
-            .lease
-            .observer()
-            .and_then(|observer| observer.observe(&self.pin));
-        if sample.is_err() {
-            self.invalidated.set(true);
+        let assignment = self.pin.get().assignment;
+        if scope != assignment.scope {
+            return Err(UNCONFIRMED);
         }
-        let (accounting, captured) = sample?;
-        self.held()?;
-        crate::vm::runtime::fresh_observation(captured, std::time::Instant::now(), UNKNOWN)
-            .map_err(|_| UNCONFIRMED)?;
+        let (accounting, captured) = self.checked_sample(assignment.enrollment.binding)?;
         Ok(QuotaObservation {
             scope,
-            ext4_uuid: self.pin.assignment.enrollment.ext4_uuid,
+            ext4_uuid: assignment.enrollment.ext4_uuid,
             accounting,
             captured,
         })
