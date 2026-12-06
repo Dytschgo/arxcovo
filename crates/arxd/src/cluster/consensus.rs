@@ -275,11 +275,16 @@ pub(super) struct ConsensusNode {
 }
 type ProposalReply = Result<openraft::raft::ClientWriteResponse<Arx>, ProposeError>;
 
+struct ProposalCompletion {
+    // Field drop order returns the permit before waking the caller on cancellation.
+    permit: tokio::sync::OwnedSemaphorePermit,
+    tx: oneshot::Sender<ProposalReply>,
+}
+
 async fn run_proposal(
     raft: Engine,
     cmd: Command,
-    permit: tokio::sync::OwnedSemaphorePermit,
-    tx: oneshot::Sender<ProposalReply>,
+    completion: ProposalCompletion,
     #[cfg(test)] obs: Option<observation::Handle>,
 ) {
     #[cfg(test)]
@@ -344,14 +349,14 @@ async fn run_proposal(
         );
         Err(ProposeError::Unknown)
     };
-    drop(permit);
+    drop(completion.permit);
     #[cfg(test)]
     observation::mark(
         obs,
         observation::Edge::OwnerSend,
         observation::Reason::Pending,
     );
-    let sent = tx.send(result).is_ok();
+    let sent = completion.tx.send(result).is_ok();
     #[cfg(test)]
     observation::sent(obs, sent);
     let _ = sent;
@@ -656,8 +661,7 @@ impl ConsensusNode {
             owners.set.spawn(run_proposal(
                 raft,
                 cmd,
-                permit,
-                tx,
+                ProposalCompletion { permit, tx },
                 #[cfg(test)]
                 obs.clone(),
             ));
