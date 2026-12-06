@@ -413,14 +413,21 @@ fn verify_default_dacl(token: &OwnedHandle) -> io::Result<()> {
         // SAFETY: index is below the checked ACE count of this retained ACL.
         succeeded(unsafe { GetAce(acl, index, &raw mut ace) })?;
         let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+        let sid_offset = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
         must(
             u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
                 && header.AceFlags == 0
-                && usize::from(header.AceSize) >= offset_of!(ACCESS_ALLOWED_ACE, SidStart) + 12,
+                && usize::from(header.AceSize) >= sid_offset + 12,
         )?;
-        let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-        let sid = (&raw const ace.SidStart).cast_mut().cast();
-        must(ace.Mask == GENERIC_ALL && unsafe { IsValidSid(sid) } != 0)?;
+        // SAFETY: The checked type and size cover Mask and the start of the SID.
+        // Offset the GetAce pointer directly to retain access to the variable-length SID.
+        let (mask, sid) = unsafe {
+            (
+                (*ace.cast::<ACCESS_ALLOWED_ACE>()).Mask,
+                ace.byte_add(sid_offset),
+            )
+        };
+        must(mask == GENERIC_ALL && unsafe { IsValidSid(sid) } != 0)?;
         let text = sid_string(sid)?;
         let slot = if text == "S-1-5-18" {
             0
@@ -691,16 +698,15 @@ impl Descriptor {
         succeeded(unsafe { GetAce(acl, 0, &raw mut ace) })?;
         // SAFETY: ACE has at least the common header. Check type and size before reading its SID.
         let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-        must(
-            header.AceType == 0x11
-                && usize::from(header.AceSize)
-                    >= offset_of!(SYSTEM_MANDATORY_LABEL_ACE, SidStart) + 12,
-        )?;
-        let ace = unsafe { &*ace.cast::<SYSTEM_MANDATORY_LABEL_ACE>() };
-        let sid = (&raw const ace.SidStart).cast_mut().cast();
-        // SAFETY: the checked ACE contains SID storage and the descriptor remains live.
-        let rid = unsafe { single_sid_rid(sid) }?;
-        must(rid == SECURITY_MANDATORY_LOW_RID as u32 && ace.Mask & LABEL_NO_WRITE_UP != 0)
+        let sid_offset = offset_of!(SYSTEM_MANDATORY_LABEL_ACE, SidStart);
+        must(header.AceType == 0x11 && usize::from(header.AceSize) >= sid_offset + 12)?;
+        // SAFETY: The descriptor keeps the checked ACE alive. Offset the GetAce pointer
+        // directly to retain access to the variable-length SID, including its subauthorities.
+        let rid = unsafe { single_sid_rid(ace.byte_add(sid_offset)) }?;
+        must(rid == SECURITY_MANDATORY_LOW_RID as u32)?;
+        // SAFETY: The checked ACE type and size cover the Mask field.
+        let mask = unsafe { (*ace.cast::<SYSTEM_MANDATORY_LABEL_ACE>()).Mask };
+        must(mask & LABEL_NO_WRITE_UP != 0)
     }
 
     fn allowed(&self, token: &OwnedHandle, mapping: GENERIC_MAPPING) -> io::Result<u32> {
