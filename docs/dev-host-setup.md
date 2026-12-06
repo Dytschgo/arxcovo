@@ -524,41 +524,41 @@ Existing Windows x64 profiles with no `expected_store` can continue to use `comp
 
 DPAPI ciphertext leaves must be ordinary, uncompressed files. Before upgrading an existing profile with NTFS-compressed ciphertext, stop the foreground and run `compact /u "<ciphertext-file-path>"` on each affected `.dpapi` leaf as its owner. This removes NTFS compression while preserving the ciphertext bytes, filename and enrolled reference. Disable inherited compression on the secret directory before provisioning new ciphertext files.
 
-## Owner actions (historical; superseded on this PC by the 2026-11-23 update and ADR 0094)
+## Owner actions (historical; account requirements superseded by ADR 0094)
 
-Kept for reference only. On this PC the execution account is the owner's current login, and agents perform the WHPX, QEMU and disk-cap steps under the scoped exception above. Do not follow the dedicated-account or owner-install steps below here.
+Kept for reference only. On this PC the execution account is the owner's current login, and agents perform the WHPX, QEMU and disk-cap steps under the scoped exception above. Do not follow the dedicated-account or owner-install steps below here. For supported owner profiles, use the installing owner's eligible non-root/non-elevated account; root and elevated workload tokens remain refused. The service supervisor keeps its separate protected identity and confinement requirements.
 
-- [ ] Create a dedicated local Windows account named `Arxcovo`, with account type **Standard user**. Keep its password out of chat, repository files and logs. ADR 0009 specifies S4U without collecting the account password; that mechanism remains unverified. A different mechanism requires a reviewed ADR, never an automatic password fallback. Do not add this account to Administrators or give it access to personal folders.
-- [ ] Keep the account out of Hyper-V Administrators too. Standard-account WHPX execution still requires a real probe; report failure rather than increasing its privileges. See docs/adr/0003-whpx-test-vm-spike.md.
+- Historical account setup (retired by ADR 0094): do not create a dedicated `Arxcovo` Windows build account or grant it host execution rights. Supported owner profiles use the installing owner's eligible, non-elevated login; agents may create guest OS users inside VMs.
 - [ ] Enable firmware virtualization if it is disabled. In Windows Features (`optionalfeatures.exe`), enable **Windows Hypervisor Platform**, then restart if requested. Do not disable host security features or change existing Hyper-V VMs. QEMU's WHPX backend requires this Windows feature; merely having QEMU installed is insufficient.
-- [ ] Install a Windows QEMU distribution reached through [QEMU's download page](https://www.qemu.org/download/). Make `qemu-system-x86_64.exe` and `qemu-img.exe` readable/executable by the dedicated account. Record the chosen version and installation directory locally. Agents will verify its accelerator support; installation alone does not prove WHPX works.
-- [ ] Keep the pinned QEMU installation read/execute-only for the account. Designate private network probe targets locally. Any owner-installed firewall rules are defense in depth and must be tested; a program-path rule alone is not a complete sandbox.
-- [ ] Create a separate data folder, for example `D:\ArxcovoData`, with subfolders for templates, test VMs and evidence. Give the dedicated account modify rights there. Do not reuse Lab Manager paths, VM disks or state. Avoid granting broad access to the rest of the drive.
+- [ ] Install a Windows QEMU distribution reached through [QEMU's download page](https://www.qemu.org/download/). Make `qemu-system-x86_64.exe` and `qemu-img.exe` readable/executable by the installing owner's eligible account. Record the chosen version and installation directory locally. Agents will verify its accelerator support; installation alone does not prove WHPX works.
+- [ ] Keep the pinned QEMU installation read/execute-only for the installing owner's eligible account. Designate private network probe targets locally. Any owner-installed firewall rules are defense in depth and must be tested; a program-path rule alone is not a complete sandbox.
+- [ ] Create a separate data folder, for example `D:\ArxcovoData`, with subfolders for templates, test VMs and evidence. Give the installing owner's eligible account the required access there. Do not reuse Lab Manager paths, VM disks or state. Avoid granting broad access to the rest of the drive.
 - [ ] Configure a disk cap before real tests: start with **200 GiB aggregate** for Arxcovo data, maintaining **50 GiB free space** on the host volume. The application must account for templates, linked clones, snapshots and temporary install files together. Until that enforcement exists, do not launch unattended VM workloads. If an OS-enforced quota is added, have the owner configure and verify it; a qcow2 virtual capacity or folder name is not a physical-space cap.
 - [ ] Configure opportunistic-host reserves before real tests: initially reserve **16 GiB RAM** and **half the logical CPUs** for the owner. Start with at most one VM, **8 GiB RAM and 4 vCPUs**, and adjust downward if these reserves or current free memory cannot be maintained. These are initial limits, not measurements of workload safety. Arxcovo must enforce them and defer VM work while the user is active as specified in the kickoff.
-- [ ] Supply an official Windows 11 ISO and an official Ubuntu image/ISO through a local path accessible to the dedicated account. Do not commit installation media or license material. Windows-host Windows 11 guests are TEST VMs only; template installation uses the planned test-only TPM/Secure Boot bypass.
-- [ ] When a verified service installer is ready, the owner installs `arxd` with its protected service identity and configures the separate dedicated build account. The build account must not read or modify service configuration, agent credentials, private keys or the activity database. Grant only the specific logon rights required by the verified execution mechanism. Keep standard build rights selected by default. Agents must not silently fall back to the owner's login when dedicated-account execution fails. The platform identity-switching mechanism still needs implementation and verification; do not apply speculative privilege or service changes from research notes.
+- [ ] Supply an official Windows 11 ISO and an official Ubuntu image/ISO through a local path accessible to the installing owner's eligible account. Do not commit installation media or license material. Windows-host Windows 11 guests are TEST VMs only; template installation uses the planned test-only TPM/Secure Boot bypass.
+- [ ] When a verified service installer is ready, install `arxd` with its protected service identity and configure the supported owner profile for the installing owner's eligible account. Do not create or configure a separate dedicated build account for a supported owner profile. Preserve root/elevated workload refusals, protected service configuration, agent credentials, private keys and activity database boundaries, and all required execution confinement. An unavailable or mismatched owner executor remains unavailable; it must not silently substitute the service identity or an elevated token.
 
 ## Agent verification after setup (historical; superseded on this PC by the 2026-11-23 update and ADR 0094)
 
-Run these checks as the dedicated account, recording bounded outputs without credentials:
+This historical verification recipe is superseded. For current owner-profile qualification, use the installing owner's eligible, non-elevated account and verify the actual runtime identity and refusals; do not create or use a dedicated build account. Record bounded outputs without credentials:
 
-1. Confirm `whoami` identifies the dedicated account and an elevated/admin operation is refused. Confirm the configured folder permissions and resource limits.
+1. Confirm `whoami` identifies the installing owner's eligible account and an elevated/admin operation is refused. Confirm the configured folder permissions and resource limits.
 2. Check `qemu-system-x86_64 --version`, `qemu-system-x86_64 -accel help` and `qemu-img --version`. Then exercise an isolated disposable WHPX boot; an accelerator appearing in a help list does not establish that it runs.
-3. From Claude Code through MCP, list host capabilities and run `cargo --version` under the dedicated account. Confirm the activity feed records the caller identity, dedicated execution account and outcome. Install the Rust toolchain for that account if needed through the owner's setup path.
+3. From Claude Code through MCP, list host capabilities and run `cargo --version` under the installing owner's eligible account. Confirm the activity feed records the caller identity, selected execution identity and outcome. Install the Rust toolchain for that account if needed through the owner's setup path.
 4. Before guest workload execution, verify the TEST network cannot reach the home LAN or host management plane, while permitted guest-to-guest paths work. Verify the agent command and guest channels do not bypass these fences.
 5. Exercise real Windows/Ubuntu creation, guest commands, snapshot break/restore, expiry cleanup, disk-cap rejection and RAM/CPU reserve rejection. Observe actual process memory and disk allocation. Leave every unexercised path labelled **unverified on real hardware**.
 
 Sources: [QEMU WHPX prerequisites](https://www.qemu.org/docs/master/system/whpx.html), [Microsoft virtualization hardware requirements](https://learn.microsoft.com/windows-server/virtualization/hyper-v/host-hardware-requirements).
 
-## Owner-authorized M2 setup on this PC (2026-11-18; historical, superseded by the 2026-11-23 update and ADR 0094)
+## Owner-authorized M2 setup on this PC (2026-11-18; historical evidence, superseded by ADR 0094)
 
 Dylan has designated this Windows PC for applicable M2 native acceptance. Before
 agents run it, the owner must complete this short subset of the checklist above:
 
-- Create the dedicated `Arxcovo` Standard account, outside Administrators and
-  Hyper-V Administrators. Keep its password out of chat and logs.
-- Create `D:\ArxcovoData` for test data, builds and evidence; grant the account
+- Use the installing owner's eligible, non-elevated login for supported owner
+  profile setup and execution. Do not create a dedicated `Arxcovo` build
+  account. Root/elevated workload refusals remain in force.
+- Create `D:\ArxcovoData` for test data, builds and evidence; grant the owner
   modify access there without broad D: or personal-folder access.
 - Configure and verify a 200 GiB aggregate disk cap with at least 50 GiB free on D:,
   reserving 16 GiB RAM and half the logical CPUs for the owner. A folder name or
@@ -567,10 +567,12 @@ agents run it, the owner must complete this short subset of the checklist above:
   installation or required logon rights are owner steps once the verified installer
   is ready; do not make speculative service/privilege changes.
 
-The coordinator sent this checklist to Dylan before any native run. Account
-existence and enforcement remain unverified; no owner credentials were requested.
-Run acceptance only as that account after preflight; no fallback to the owner's
-login. All task data, build output and TMP/TEMP are on D:. QEMU/WHPX and official
+The coordinator sent this checklist to Dylan before any native run. Its
+dedicated-account setup requirement is superseded by ADR 0094; account existence
+and enforcement remain unverified, and no owner credentials were requested.
+Run current owner-profile acceptance as the installing owner's eligible,
+non-elevated login after preflight; do not fall back to a service or elevated
+identity. All task data, build output and TMP/TEMP are on D:. QEMU/WHPX and official
 Windows/Ubuntu guest media are later M4 requirements, unnecessary for M2 alone.
 Linux-specific A7/A11 sudo/NNP and A12 need a qualifying Linux host and remain
 hardware-pending. Existing Lab Manager paths/state and agent-windows-test stay
