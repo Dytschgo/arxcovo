@@ -306,3 +306,6 @@ fn same_path(path: &Path, expected: &File, directory: bool) -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
