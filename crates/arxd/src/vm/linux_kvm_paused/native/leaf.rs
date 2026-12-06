@@ -285,39 +285,19 @@ impl Leaf {
             .map_err(|_| Error::Stale)
     }
 
-    fn read(&self, name: &str) -> io::Result<String> {
-        read_text(open_component(&self.fd, name, OFlags::RDONLY)?, 4096)
-    }
-
     pub(super) fn populated(&self) -> io::Result<bool> {
-        match field(&self.read("cgroup.events")?, "populated")? {
-            "0" => Ok(false),
-            "1" => Ok(true),
-            _ => Err(invalid()),
-        }
+        populated_fd(&self.fd)
     }
 
     pub(super) fn members(&self, pid: Option<u32>) -> io::Result<Members> {
-        let stat = self.read("cgroup.stat")?;
-        let descendants = field(&stat, "nr_descendants")?
-            .parse::<u64>()
-            .map_err(|_| invalid())?;
-        let members = if descendants == 0 {
-            let procs = read_bounded(
-                open_component(&self.fd, "cgroup.procs", OFlags::RDONLY)?,
-                4096,
-            )?;
-            classify_procs(&procs.bytes, procs.truncated, pid)?
-        } else {
-            Members::Foreign
-        };
-        if members == Members::Foreign {
-            self.mark_foreign();
-        }
-        if self.foreign() {
-            return Ok(Members::Foreign);
-        }
-        Ok(members)
+        members_fd(&self.fd, &self.foreign, pid)
+    }
+
+    /// Verify that a leaf with no authorized member has no tasks, no
+    /// descendants, and `populated=0`. Positive population latches the shared
+    /// sticky foreign flag before returning.
+    pub(super) fn check_empty_no_member(&self) -> io::Result<bool> {
+        check_empty_no_member_fd(&self.fd, &self.foreign)
     }
 
     pub(super) fn kill(&self) -> io::Result<()> {
@@ -330,6 +310,49 @@ impl Leaf {
         }
         Ok(())
     }
+}
+
+fn read_fd(dir: &File, name: &str) -> io::Result<String> {
+    read_text(open_component(dir, name, OFlags::RDONLY)?, 4096)
+}
+
+fn populated_fd(dir: &File) -> io::Result<bool> {
+    match field(&read_fd(dir, "cgroup.events")?, "populated")? {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(invalid()),
+    }
+}
+
+fn members_fd(dir: &File, foreign: &AtomicBool, pid: Option<u32>) -> io::Result<Members> {
+    let stat = read_fd(dir, "cgroup.stat")?;
+    let descendants = field(&stat, "nr_descendants")?
+        .parse::<u64>()
+        .map_err(|_| invalid())?;
+    let members = if descendants == 0 {
+        let procs = read_bounded(open_component(dir, "cgroup.procs", OFlags::RDONLY)?, 4096)?;
+        classify_procs(&procs.bytes, procs.truncated, pid)?
+    } else {
+        Members::Foreign
+    };
+    if members == Members::Foreign {
+        foreign.store(true, Ordering::Release);
+    }
+    if foreign.load(Ordering::Acquire) {
+        return Ok(Members::Foreign);
+    }
+    Ok(members)
+}
+
+fn check_empty_no_member_fd(dir: &File, foreign: &AtomicBool) -> io::Result<bool> {
+    if members_fd(dir, foreign, None)? != Members::Empty {
+        return Ok(false);
+    }
+    if populated_fd(dir)? {
+        foreign.store(true, Ordering::Release);
+        return Ok(false);
+    }
+    Ok(!foreign.load(Ordering::Acquire))
 }
 
 fn field<'a>(text: &'a str, key: &str) -> io::Result<&'a str> {
@@ -434,5 +457,23 @@ mod tests {
         );
         // A bounded read within limit still rejects malformed data.
         assert!(classify_procs(b"bad\n", false, Some(12)).is_err());
+    }
+
+    #[test]
+    fn population_only_occupancy_on_no_member_leaf_latches_sticky_foreign() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cgroup.stat"), "nr_descendants 0\n").unwrap();
+        std::fs::write(dir.path().join("cgroup.procs"), "").unwrap();
+        std::fs::write(dir.path().join("cgroup.events"), "populated 1\n").unwrap();
+
+        let fd = File::open(dir.path()).unwrap();
+        let foreign = AtomicBool::new(false);
+        assert!(!check_empty_no_member_fd(&fd, &foreign).unwrap());
+        assert!(foreign.load(Ordering::Acquire));
+
+        // Even after population clears, the latched foreign flag remains sticky.
+        std::fs::write(dir.path().join("cgroup.events"), "populated 0\n").unwrap();
+        assert!(!check_empty_no_member_fd(&fd, &foreign).unwrap());
+        assert!(foreign.load(Ordering::Acquire));
     }
 }

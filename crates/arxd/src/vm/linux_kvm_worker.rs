@@ -355,10 +355,27 @@ pub(super) enum GoDelivery {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LeafOccupancy {
+    /// No authorized child could exist in the leaf; any positive population
+    /// counter proves an unattributable live member in the subtree.
+    NoAuthorizedMember,
+    /// A sole authorized child existed and has already been reaped or observed
+    /// absent; wait for subtree emptiness while latching foreign PIDs.
+    ReapedChild,
+}
+
 pub(super) enum Wait {
     Pending,
     Consumed(Reap),
-    Unavailable,
+    /// The original child's terminal status was consumed without a publishable
+    /// `Reap` identity or status byte.
+    ConsumedUnidentifiable,
+    /// A retryable error prevented waiting; original custody stays intact and
+    /// polling must continue.
+    Error,
+    /// Definitive loss of wait custody (e.g. `ECHILD` or no held child).
+    LostCustody,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -488,13 +505,21 @@ pub(super) trait SupervisorQualifierHost {
     fn kill_leaf(&mut self, leaf: &Self::Leaf, exact_child: ProcessKey) -> Result<Kill, Error>;
     /// Positive alien membership is sticky for the life of the held leaf.
     fn foreign_membership(&self, leaf: &Self::Leaf) -> bool;
+    /// Return whether the host can safely accept a fresh reservation.
+    /// Returns false while ambiguous spawn custody or an unretired child
+    /// prevents processing new attempts.
+    fn ready_for_start(&self) -> bool {
+        true
+    }
     /// Release an already-reaped child handle after a quarantined attempt is
     /// terminal, without releasing anchors, removing the leaf, or dropping an
     /// ambiguous spawn pidfd.
     fn retire_quarantined(&mut self, _attempt: AttemptId) {}
     fn try_reap(&mut self, child: &Self::Child) -> Wait;
     /// Read the exact leaf's bounded cgroup.events. None is unknown.
-    fn populated(&mut self, leaf: &Self::Leaf) -> Option<bool>;
+    /// Under `LeafOccupancy::NoAuthorizedMember`, positive occupancy is latched
+    /// as foreign before returning.
+    fn populated(&mut self, leaf: &Self::Leaf, occupancy: LeafOccupancy) -> Option<bool>;
     fn classify_process(&mut self, scope: &Scope, child: ProcessKey) -> ProcessState;
     /// Positive evidence independent of leaf emptiness for a clone intent
     /// whose child identity never made it into the journal.
@@ -552,8 +577,22 @@ struct Live<H: SupervisorQualifierHost> {
     handed_off: bool,
     kill: Option<Kill>,
     kill_uncertain: bool,
-    quarantine_wait_done: bool,
-    quarantine_reap: Option<Reap>,
+    ambiguous_spawn: bool,
+    quarantine_wait: QuarantineWait,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum QuarantineWait {
+    Pending,
+    Reaped(Reap),
+    Done,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ScopeState {
+    SameScope,
+    Retired,
+    Unknown,
 }
 
 /// Service-side access to the protected journal directory. The permit
@@ -598,7 +637,7 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
     }
 
     pub(super) fn start(&mut self, plan: Plan, cutoff: Instant) -> Result<Observer, Error> {
-        if self.live.is_some() {
+        if self.live.is_some() || !self.host.ready_for_start() {
             return Err(Error::Busy);
         }
         if self
@@ -638,8 +677,8 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
             handed_off: false,
             kill: None,
             kill_uncertain: false,
-            quarantine_wait_done: false,
-            quarantine_reap: None,
+            ambiguous_spawn: false,
+            quarantine_wait: QuarantineWait::Pending,
         });
         Ok(Observer {
             cancel,
@@ -661,10 +700,11 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
             Ok(Some(receipt)) if receipt.disposition != Disposition::Quarantined => false,
             Ok(Some(_)) => {
                 live.pending.is_some()
-                    || live.quarantine_reap.is_some()
+                    || matches!(live.quarantine_wait, QuarantineWait::Reaped(_))
+                    || live.ambiguous_spawn
                     || (live.child.is_some()
                         && live.record.reap.is_none()
-                        && !live.quarantine_wait_done)
+                        && live.quarantine_wait == QuarantineWait::Pending)
             }
             _ => true,
         };
@@ -715,12 +755,12 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
         }
         if let Some(receipt) = live.record.receipt() {
             if receipt.disposition == Disposition::Quarantined {
-                if let Some(reap) = live.quarantine_reap {
+                if let QuarantineWait::Reaped(reap) = live.quarantine_wait {
                     let mut next = live.record.clone();
                     next.reap = Some(reap);
                     next.bump()?;
                     live.pending = Some(next);
-                    live.quarantine_reap = None;
+                    live.quarantine_wait = QuarantineWait::Done;
                 }
             } else if !self.housekeep(&live.record, &mut live.assets) {
                 return Ok(None);
@@ -844,7 +884,10 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
                 next.no_child = true;
                 live.stop(&mut self.host, next, Cause::Spawn);
             }
-            Spawn::Unknown => live.quarantine(&mut self.host, next, Cause::SpawnUnknown),
+            Spawn::Unknown => {
+                live.ambiguous_spawn = true;
+                live.quarantine(&mut self.host, next, Cause::SpawnUnknown);
+            }
         }
         Ok(())
     }
@@ -950,34 +993,57 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
         Ok(())
     }
 
-    fn scope_retired(&mut self, original: &Scope) -> bool {
-        self.host
-            .attest_scope()
-            .is_ok_and(|current| current.valid() && current != *original)
+    fn check_scope(&mut self, original: &Scope) -> ScopeState {
+        match self.host.attest_scope() {
+            Ok(current) if !current.valid() => ScopeState::Unknown,
+            Ok(current) if current == *original => ScopeState::SameScope,
+            Ok(_) => ScopeState::Retired,
+            Err(_) => ScopeState::Unknown,
+        }
     }
 
     fn cleanup(&mut self, live: &mut Live<H>, next: &mut Record) -> Result<(), Error> {
         match next.phase {
             Phase::Stopping => self.reap(live, next)?,
             Phase::Reaped => {
-                if self.scope_retired(&next.scope) {
-                    live.quarantine(&mut self.host, next, Cause::RecoveryIdentity);
-                    return Ok(());
+                match self.check_scope(&next.scope) {
+                    ScopeState::SameScope => {}
+                    ScopeState::Retired => {
+                        live.quarantine(&mut self.host, next, Cause::RecoveryIdentity);
+                        return Ok(());
+                    }
+                    ScopeState::Unknown => return Ok(()),
                 }
-                if next.leaf.is_none()
-                    || live
-                        .leaf
-                        .as_ref()
-                        .is_some_and(|leaf| self.host.populated(leaf) == Some(false))
-                {
+                if let Some(leaf) = live.leaf.as_ref() {
+                    let occupancy = if next.no_child {
+                        LeafOccupancy::NoAuthorizedMember
+                    } else {
+                        LeafOccupancy::ReapedChild
+                    };
+                    let populated = self.host.populated(leaf, occupancy);
+                    if self.host.foreign_membership(leaf)
+                        || (next.no_child && populated == Some(true))
+                    {
+                        live.quarantine(&mut self.host, next, Cause::RecoveryIdentity);
+                        return Ok(());
+                    }
+                    if populated == Some(false) {
+                        next.empty = true;
+                        next.phase = Phase::Empty;
+                    }
+                } else if next.leaf.is_none() {
                     next.empty = true;
                     next.phase = Phase::Empty;
                 }
             }
             Phase::Empty => {
-                if self.scope_retired(&next.scope) {
-                    live.quarantine(&mut self.host, next, Cause::RecoveryIdentity);
-                    return Ok(());
+                match self.check_scope(&next.scope) {
+                    ScopeState::SameScope => {}
+                    ScopeState::Retired => {
+                        live.quarantine(&mut self.host, next, Cause::RecoveryIdentity);
+                        return Ok(());
+                    }
+                    ScopeState::Unknown => return Ok(()),
                 }
                 let stop = next.stop.ok_or(Error::Stale)?;
                 let (disposition, cause) = if next.gate.closed() {
@@ -1000,32 +1066,36 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
 
     fn reap(&mut self, live: &mut Live<H>, next: &mut Record) -> Result<(), Error> {
         if next.no_child {
+            if next.leaf.is_some() {
+                next.mark_same_boot_recovery();
+            }
             next.phase = Phase::Reaped;
             return Ok(());
         }
         let leaf = live.leaf.as_ref().ok_or(Error::Stale)?;
         let child = live.child.as_ref().ok_or(Error::Stale)?;
         let exact = next.child.ok_or(Error::Stale)?;
-        let retired = self.scope_retired(&next.scope);
+        let scope_state = self.check_scope(&next.scope);
         if live.kill.is_none() {
-            if retired {
-                live.kill_uncertain = true;
-            } else {
-                match self.host.kill_leaf(leaf, exact) {
+            match scope_state {
+                ScopeState::SameScope => match self.host.kill_leaf(leaf, exact) {
                     Ok(Kill::ForeignMembership) => {
                         live.quarantine(&mut self.host, next, Cause::RecoveryIdentity);
                         return Ok(());
                     }
                     Ok(kill) => live.kill = Some(kill),
                     Err(_) => live.kill_uncertain = true,
+                },
+                ScopeState::Retired | ScopeState::Unknown => {
+                    live.kill_uncertain = true;
                 }
             }
         }
         // Poll the direct parent's original pidfd independently of permission
         // to signal the cgroup leaf so an exited child never leaks as a zombie.
         match self.host.try_reap(child) {
-            Wait::Pending => {
-                if retired {
+            Wait::Pending | Wait::Error => {
+                if scope_state == ScopeState::Retired {
                     live.quarantine(&mut self.host, next, Cause::RecoveryIdentity);
                 }
             }
@@ -1033,13 +1103,14 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
                 next.reap = Some(reap);
                 next.stop.as_mut().ok_or(Error::Stale)?.expected_kill =
                     !live.kill_uncertain && live.kill == Some(Kill::Expected);
-                if retired {
+                if scope_state == ScopeState::Retired {
                     live.quarantine(&mut self.host, next, Cause::RecoveryIdentity);
                 } else {
                     next.phase = Phase::Reaped;
                 }
             }
-            Wait::Consumed(_) | Wait::Unavailable => {
+            Wait::Consumed(_) | Wait::ConsumedUnidentifiable | Wait::LostCustody => {
+                live.quarantine_wait = QuarantineWait::Done;
                 live.quarantine(&mut self.host, next, Cause::WaitLost);
             }
         }
@@ -1054,7 +1125,7 @@ impl<H: SupervisorQualifierHost> Live<H> {
             .receipt()
             .is_some_and(|r| r.disposition == Disposition::Quarantined)
             || record.reap.is_some()
-            || self.quarantine_wait_done
+            || self.quarantine_wait != QuarantineWait::Pending
         {
             return;
         }
@@ -1062,15 +1133,16 @@ impl<H: SupervisorQualifierHost> Live<H> {
             return;
         };
         match host.try_reap(child) {
-            Wait::Pending => {}
+            Wait::Pending | Wait::Error => {}
             Wait::Consumed(reap) => {
-                self.quarantine_wait_done = true;
-                if reap.valid() && Some(reap.process) == record.child {
-                    self.quarantine_reap = Some(reap);
-                }
+                self.quarantine_wait = if reap.valid() && Some(reap.process) == record.child {
+                    QuarantineWait::Reaped(reap)
+                } else {
+                    QuarantineWait::Done
+                };
             }
-            Wait::Unavailable => {
-                self.quarantine_wait_done = true;
+            Wait::ConsumedUnidentifiable | Wait::LostCustody => {
+                self.quarantine_wait = QuarantineWait::Done;
             }
         }
     }

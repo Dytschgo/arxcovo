@@ -15,10 +15,7 @@ use std::{
         fd::{AsFd, OwnedFd},
         unix::net::UnixStream,
     },
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::AtomicBool},
     task::Poll,
     time::{Duration, Instant as HostInstant},
 };
@@ -55,9 +52,9 @@ use crate::{
         linux_kvm_seccomp::QUALIFIER_POLICY_SHA256,
         linux_kvm_worker::{
             Asset, AttemptId, Digest, DirectoryKey, Error, ExecIdentity, GoDelivery, Kill,
-            LeafBinding, LeafCreation, LeafKey, Limits, Plan, ProcessKey, ProcessState, Ready,
-            Reap, Scope, Spawn, SupervisorQualifierHost, Wait, WaitCode, WorkerBinding, WorkerPoll,
-            WorkerReport, observe_prelaunch,
+            LeafBinding, LeafCreation, LeafKey, LeafOccupancy, Limits, Plan, ProcessKey,
+            ProcessState, Ready, Reap, Scope, Spawn, SupervisorQualifierHost, Wait, WaitCode,
+            WorkerBinding, WorkerPoll, WorkerReport, observe_prelaunch,
         },
         linux_test_admission::{
             Hierarchy,
@@ -209,8 +206,11 @@ struct Current {
     worker: Option<Observation>,
     cancel: Shutdown,
     receipt: Option<Reap>,
+    wait_done: bool,
     go_sent: bool,
 }
+
+type ForeignLeafKey = (String, u64, u64, u64);
 
 struct Observation {
     result: tokio::sync::oneshot::Receiver<WorkerReport>,
@@ -226,7 +226,7 @@ pub(in crate::vm) struct NativeQualifierHost<E: InstalledQualifier> {
     process: Process,
     attempt_cancel: Shutdown,
     never_created: Option<AttemptId>,
-    foreign_leaves: HashMap<(u64, u64, u64), Arc<AtomicBool>>,
+    foreign_leaves: HashMap<ForeignLeafKey, Arc<AtomicBool>>,
     poisoned: bool,
 }
 
@@ -514,27 +514,40 @@ enum ImageStage {
     Qemu,
 }
 
+fn foreign_leaf_key(name: &str, directory: DirectoryKey) -> ForeignLeafKey {
+    (
+        name.to_owned(),
+        directory.mount,
+        directory.device,
+        directory.inode,
+    )
+}
+
 fn foreign_flag(
-    leaves: &mut HashMap<(u64, u64, u64), Arc<AtomicBool>>,
+    leaves: &mut HashMap<ForeignLeafKey, Arc<AtomicBool>>,
+    name: &str,
     directory: DirectoryKey,
 ) -> Arc<AtomicBool> {
     leaves
-        .entry((directory.mount, directory.device, directory.inode))
+        .entry(foreign_leaf_key(name, directory))
         .or_default()
         .clone()
 }
 
-fn clear_clean_foreign_flag(
-    leaves: &mut HashMap<(u64, u64, u64), Arc<AtomicBool>>,
+fn clear_foreign_flag(
+    leaves: &mut HashMap<ForeignLeafKey, Arc<AtomicBool>>,
+    name: &str,
     directory: DirectoryKey,
 ) {
-    let key = (directory.mount, directory.device, directory.inode);
-    if leaves
-        .get(&key)
-        .is_some_and(|flag| !flag.load(Ordering::Acquire))
-    {
-        leaves.remove(&key);
-    }
+    leaves.remove(&foreign_leaf_key(name, directory));
+}
+
+fn retire_attempt_foreign_flags(
+    leaves: &mut HashMap<ForeignLeafKey, Arc<AtomicBool>>,
+    attempt: AttemptId,
+) {
+    let leaf_name = attempt.leaf();
+    leaves.retain(|(name, _, _, _), _| *name != leaf_name);
 }
 
 fn scope_digest(scope: &ScopeIdentity) -> Digest {
@@ -726,12 +739,9 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             fd,
             key,
             actual,
-            foreign_flag(&mut self.foreign_leaves, key.directory),
+            foreign_flag(&mut self.foreign_leaves, name, key.directory),
         );
-        if leaf.foreign()
-            || leaf.populated().ok() != Some(false)
-            || leaf.members(None).ok() != Some(Members::Empty)
-        {
+        if leaf.foreign() || leaf.check_empty_no_member().ok() != Some(true) {
             return LeafCreation::Unknown;
         }
         LeafCreation::Bound(leaf, key)
@@ -776,8 +786,7 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
                     )
                     .ok()
                     != Some(leaf.key)
-                || leaf.members(None).ok() != Some(Members::Empty)
-                || leaf.populated().ok() != Some(false)
+                || leaf.check_empty_no_member().ok() != Some(true)
             {
                 return None;
             }
@@ -817,6 +826,7 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             worker: None,
             cancel,
             receipt: None,
+            wait_done: false,
             go_sent: false,
         })
     }
@@ -1160,6 +1170,10 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         leaf.foreign()
     }
 
+    fn ready_for_start(&self) -> bool {
+        !self.poisoned && matches!(self.process, Process::Empty)
+    }
+
     fn try_reap(&mut self, attempt: &AttemptId) -> Wait {
         if let Some(current) = self.current(*attempt)
             && current.leaf.foreign()
@@ -1172,31 +1186,52 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             current.contain_child(birth, &scope.owner.identity());
         }
         self.current_mut(*attempt)
-            .map_or(Wait::Unavailable, |current| {
+            .map_or(Wait::LostCustody, |current| {
                 let Some(birth) = &current.birth else {
                     // A successful clone returned an original waitable handle
-                    // even when identity classification failed. The Child
-                    // caches the wait, but there is no publishable ProcessKey.
+                    // even when identity classification failed. Keep polling on
+                    // Pending or retryable errors; only consumed terminal status
+                    // or definitive ECHILD finishes waiting.
                     return match current
                         .child
                         .wait(HostInstant::now() + Duration::from_millis(1))
                     {
                         Ok(WaitOutcome::Pending) => Wait::Pending,
-                        _ => Wait::Unavailable,
+                        Ok(
+                            WaitOutcome::Exited(_)
+                            | WaitOutcome::Killed(_)
+                            | WaitOutcome::Dumped(_)
+                            | WaitOutcome::Unknown,
+                        ) => {
+                            current.wait_done = true;
+                            Wait::ConsumedUnidentifiable
+                        }
+                        Ok(WaitOutcome::LostCustody | WaitOutcome::NeverCreated) => {
+                            current.wait_done = true;
+                            Wait::LostCustody
+                        }
+                        Err(_) => Wait::Error,
                     };
                 };
-                reap_child(&mut current.child, birth.key(), &mut current.receipt)
+                reap_child(
+                    &mut current.child,
+                    birth.key(),
+                    &mut current.receipt,
+                    &mut current.wait_done,
+                )
             })
     }
 
-    fn populated(&mut self, leaf: &Leaf) -> Option<bool> {
+    fn populated(&mut self, leaf: &Leaf, occupancy: LeafOccupancy) -> Option<bool> {
         let _permit = self.enrolled.permit().ok()?;
         let actual = self.scope().ok()?;
         if leaf.scope != actual {
             return None;
         }
         leaf.rebind(&self.cgroup, &actual.journal).ok()?;
-        let members = if let Process::Child(current) = &self.process
+        let members = if occupancy == LeafOccupancy::NoAuthorizedMember {
+            leaf.members(None).ok()?
+        } else if let Process::Child(current) = &self.process
             && current.leaf.key == leaf.key
         {
             if !current.transports_closed() {
@@ -1214,7 +1249,12 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         if leaf.foreign() {
             return None;
         }
-        match (leaf.populated().ok()?, members) {
+        let populated = leaf.populated().ok()?;
+        if populated && occupancy == LeafOccupancy::NoAuthorizedMember {
+            leaf.mark_foreign();
+            return Some(true);
+        }
+        match (populated, members) {
             (false, Members::Empty) => Some(false),
             (true, _) => Some(true),
             _ => None,
@@ -1224,10 +1264,13 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
     fn retire_quarantined(&mut self, attempt: AttemptId) {
         if let Process::Child(current) = &mut self.process
             && current.binding.attempt == attempt
-            && (current.receipt.is_some() || current.birth.is_none())
+            && (current.receipt.is_some() || current.wait_done)
         {
             current.close();
             self.process = Process::Empty;
+        }
+        if !matches!(&self.process, Process::Child(current) if current.binding.attempt == attempt) {
+            retire_attempt_foreign_flags(&mut self.foreign_leaves, attempt);
         }
     }
 
@@ -1336,10 +1379,10 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
             fd,
             key,
             actual,
-            foreign_flag(&mut self.foreign_leaves, key.directory),
+            foreign_flag(&mut self.foreign_leaves, name, key.directory),
         );
-        // Latch any foreign or oversized membership before resource validation.
-        if leaf.foreign() || leaf.members(None).ok() != Some(Members::Empty) {
+        // Latch any foreign, oversized, or populated membership before resource validation.
+        if leaf.foreign() || leaf.check_empty_no_member().ok() != Some(true) {
             return Err(Error::Stale);
         }
         let observed = self.leaf_key(
@@ -1354,9 +1397,10 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
             return Err(Error::Stale);
         }
         // Restart cannot invent parentage for a surviving numeric PID.
-        match (leaf.members(None), leaf.populated()) {
-            (Ok(Members::Empty), Ok(false)) if !leaf.foreign() => Ok(LeafBinding::Exact(leaf)),
-            _ => Err(Error::Stale),
+        if leaf.check_empty_no_member().ok() == Some(true) {
+            Ok(LeafBinding::Exact(leaf))
+        } else {
+            Err(Error::Stale)
         }
     }
 
@@ -1377,7 +1421,10 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
         }
         let fd = match leaf::open_dir(&parent, name) {
             Ok(fd) => fd,
-            Err(Errno::NOENT) => return Some(true),
+            Err(Errno::NOENT) => {
+                clear_foreign_flag(&mut self.foreign_leaves, name, key.directory);
+                return Some(true);
+            }
             Err(_) => return None,
         };
         let leaf = Leaf::with_foreign(
@@ -1385,19 +1432,19 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
             fd,
             key,
             actual,
-            foreign_flag(&mut self.foreign_leaves, key.directory),
+            foreign_flag(&mut self.foreign_leaves, name, key.directory),
         );
         if leaf.foreign() {
             return None;
         }
         leaf.rebind(&self.cgroup, scope).ok()?;
-        if leaf.populated().ok()? || leaf.members(None).ok()? != Members::Empty || leaf.foreign() {
+        if leaf.check_empty_no_member().ok() != Some(true) {
             return None;
         }
         leaf::remove(&parent, name).ok()?;
         let removed = matches!(leaf::open_dir(&parent, name), Err(Errno::NOENT));
         if removed {
-            clear_clean_foreign_flag(&mut self.foreign_leaves, key.directory);
+            clear_foreign_flag(&mut self.foreign_leaves, name, key.directory);
         }
         Some(removed)
     }
@@ -1488,7 +1535,12 @@ impl Current {
     }
 }
 
-fn reap_child(child: &mut Child, process: ProcessKey, cached: &mut Option<Reap>) -> Wait {
+fn reap_child(
+    child: &mut Child,
+    process: ProcessKey,
+    cached: &mut Option<Reap>,
+    wait_done: &mut bool,
+) -> Wait {
     if let Some(reap) = *cached {
         return Wait::Consumed(reap);
     }
@@ -1497,10 +1549,19 @@ fn reap_child(child: &mut Child, process: ProcessKey, cached: &mut Option<Reap>)
         Ok(WaitOutcome::Exited(code)) => (WaitCode::Exited, code),
         Ok(WaitOutcome::Killed(signal)) => (WaitCode::Killed, signal),
         Ok(WaitOutcome::Dumped(signal)) => (WaitCode::Dumped, signal),
-        _ => return Wait::Unavailable,
+        Ok(WaitOutcome::Unknown) => {
+            *wait_done = true;
+            return Wait::ConsumedUnidentifiable;
+        }
+        Ok(WaitOutcome::LostCustody | WaitOutcome::NeverCreated) => {
+            *wait_done = true;
+            return Wait::LostCustody;
+        }
+        Err(_) => return Wait::Error,
     };
+    *wait_done = true;
     let Ok(status) = u8::try_from(status) else {
-        return Wait::Unavailable;
+        return Wait::ConsumedUnidentifiable;
     };
     let reap = Reap {
         process,

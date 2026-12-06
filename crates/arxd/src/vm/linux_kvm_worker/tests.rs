@@ -1,3 +1,5 @@
+mod custody;
+
 use crate::vm::qemu_distribution::test_linux_distribution;
 use std::{
     cell::{Cell, RefCell},
@@ -151,6 +153,8 @@ enum Fault {
     SpawnUnknown,
     CloneNeverCreated,
     WaitBlocked,
+    WaitError,
+    WaitLost,
     EventsMalformed,
     KillUnknown,
     Exited,
@@ -159,7 +163,9 @@ enum Fault {
     HiddenProcfs,
     UnitRebound,
     AttestUnavailable,
+    AttestInvalid,
     PopulatedForeign,
+    PopulatedOnly,
     LostEnrollment,
     ReleaseBlocked,
     ReleaseAckLost,
@@ -215,6 +221,8 @@ struct Host {
     issuer: u64,
     report: Option<WorkerReport>,
     leaf_foreign: Cell<bool>,
+    ambiguous_spawn: bool,
+    retired: Vec<AttemptId>,
 }
 
 impl Host {
@@ -251,6 +259,10 @@ impl SupervisorQualifierHost for Host {
             return Err(Error::Stale);
         }
         let mut scope = self.kernel.borrow().scope.clone();
+        if self.fault(Fault::AttestInvalid) {
+            scope.host = [0; 16];
+            return Ok(scope);
+        }
         if self.fault(Fault::UnitRebound) {
             scope.invocation = [70; 16];
         }
@@ -326,6 +338,7 @@ impl SupervisorQualifierHost for Host {
         if self.fault(Fault::SpawnUnknown) {
             task.zombie = true;
             self.kernel.borrow_mut().task = Some(task);
+            self.ambiguous_spawn = true;
             return Spawn::Unknown;
         }
         self.kernel.borrow_mut().task = Some(task);
@@ -467,11 +480,25 @@ impl SupervisorQualifierHost for Host {
         self.leaf_foreign.get()
     }
 
+    fn ready_for_start(&self) -> bool {
+        !self.ambiguous_spawn
+    }
+
+    fn retire_quarantined(&mut self, attempt: AttemptId) {
+        self.retired.push(attempt);
+    }
+
     fn try_reap(&mut self, child: &Self::Child) -> Wait {
         assert_eq!(child.owner_issuer, self.issuer);
         let task = self.kernel.borrow().task.unwrap();
         assert_eq!(task.owner_issuer, self.issuer);
         assert_eq!(child.process, task.process);
+        if self.fault(Fault::WaitError) {
+            return Wait::Error;
+        }
+        if self.fault(Fault::WaitLost) {
+            return Wait::LostCustody;
+        }
         if self.fault(Fault::WaitBlocked) || !task.zombie {
             return Wait::Pending;
         }
@@ -491,9 +518,14 @@ impl SupervisorQualifierHost for Host {
         })
     }
 
-    fn populated(&mut self, leaf: &Self::Leaf) -> Option<bool> {
+    fn populated(&mut self, leaf: &Self::Leaf, _occupancy: LeafOccupancy) -> Option<bool> {
         assert_eq!(self.kernel.borrow().leaf, Some(*leaf));
         self.audit(Effect::Empty, Some(leaf.directory));
+        if self.fault(Fault::PopulatedOnly) {
+            // Deliberately do NOT set self.leaf_foreign: test that the worker
+            // treats positive population on a no-clone leaf as foreign evidence.
+            return Some(true);
+        }
         if self.fault(Fault::PopulatedForeign) {
             self.leaf_foreign.set(true);
             return Some(true);
@@ -616,6 +648,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_capacity(1024)
+    }
+
+    fn with_capacity(capacity: u64) -> Self {
         let mut fixture = Self {
             actor: None,
             observer: None,
@@ -623,15 +659,19 @@ impl Fixture {
             directory: private_temp(),
             issuer: 0,
         };
-        fixture.open();
+        fixture.open_with_capacity(capacity);
         fixture
     }
 
     fn open(&mut self) {
+        self.open_with_capacity(1024);
+    }
+
+    fn open_with_capacity(&mut self, capacity: u64) {
         assert!(self.actor.is_none());
         self.issuer += 1;
         self.actor = Some(
-            Supervisor::open(self.host(), self.storage(), self.directory.path(), 1024).unwrap(),
+            Supervisor::open(self.host(), self.storage(), self.directory.path(), capacity).unwrap(),
         );
     }
 
@@ -642,6 +682,8 @@ impl Fixture {
             issuer: self.issuer,
             report: None,
             leaf_foreign: Cell::new(false),
+            ambiguous_spawn: false,
+            retired: Vec::new(),
         }
     }
 

@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AttemptId, Cause, ChannelError, Disposition, Error, ExecIdentity, JournalAuthority, Kill,
-    LeafBinding, LeafKey, Plan, ProcessKey, ProcessState, Ready, Reap, Receipt, Scope, Supervisor,
-    SupervisorQualifierHost, Token, WaitCode,
+    LeafBinding, LeafKey, LeafOccupancy, Plan, ProcessKey, ProcessState, Ready, Reap, Receipt,
+    Scope, Supervisor, SupervisorQualifierHost, Token, WaitCode,
 };
 
 const SCHEMA_VERSION: i64 = 1;
@@ -132,6 +132,11 @@ pub(super) struct Record {
     cleanup: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     boot_release_intent: Option<Token>,
+    /// Issuer generation that entered same-boot leaf classification. If a
+    /// different issuer later takes over before terminal commit, interrupted
+    /// classification cannot clear the charge and must quarantine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_issuer: Option<i64>,
 }
 
 impl Record {
@@ -156,6 +161,13 @@ impl Record {
             terminal: None,
             cleanup: false,
             boot_release_intent: None,
+            recovery_issuer: None,
+        }
+    }
+
+    pub(super) fn mark_same_boot_recovery(&mut self) {
+        if self.recovery_issuer.is_none() && self.boot_release_intent.is_none() {
+            self.recovery_issuer = Some(self.issuer);
         }
     }
 
@@ -267,6 +279,9 @@ impl Record {
             && self
                 .boot_release_intent
                 .is_none_or(|boot| boot != [0; 16] && boot != self.scope.boot)
+            && self.recovery_issuer.is_none_or(|issuer| {
+                issuer > 0 && issuer <= self.issuer && self.boot_release_intent.is_none()
+            })
             && self.issuer > 0
             && self.revision > 0
             && self
@@ -319,6 +334,14 @@ impl Record {
     fn valid_terminal(&self, terminal: Terminal) -> bool {
         if !(1..=self.revision).contains(&terminal.revision)
             || terminal.last_phase == Phase::Terminal
+        {
+            return false;
+        }
+        if terminal.revision == self.revision
+            && self
+                .recovery_issuer
+                .is_some_and(|issuer| issuer != self.issuer)
+            && terminal.disposition != Disposition::Quarantined
         {
             return false;
         }
@@ -756,12 +779,40 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
             journal.get(id)?.ok_or(Error::Invalid)
         })?;
         if let Some(receipt) = record.receipt() {
-            self.housekeep(&record, &mut None);
+            self.recovery_foreign.remove(&id.0);
+            if self.recovery_killed == Some(id) {
+                self.recovery_killed = None;
+            }
+            if receipt.disposition == Disposition::Quarantined {
+                self.host.retire_quarantined(id);
+            } else {
+                self.housekeep(&record, &mut None);
+            }
             return Ok(Some(receipt));
         }
         self.journal
             .write_access(|journal| journal.take_over(&mut record))?;
         record.require_next_revision()?;
+        if record
+            .recovery_issuer
+            .is_some_and(|issuer| issuer != record.issuer)
+        {
+            let mut next = record.clone();
+            next.finish(
+                Disposition::Quarantined,
+                Cause::RecoveryIdentity,
+                Proof::Unresolved,
+            );
+            next.bump()?;
+            self.journal
+                .write_access(|journal| journal.write(&record, &next))?;
+            self.recovery_foreign.remove(&id.0);
+            if self.recovery_killed == Some(id) {
+                self.recovery_killed = None;
+            }
+            self.host.retire_quarantined(id);
+            return Ok(next.receipt());
+        }
         let scope = match self.host.attest_scope() {
             Ok(scope) if scope.valid() && scope.host == record.scope.host => Some(scope),
             // An outstanding prior-boot release intent must stay pending and
@@ -775,6 +826,15 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
         {
             return self.recover_new_boot(record, scope);
         }
+        if record.recovery_issuer != Some(record.issuer) && record.boot_release_intent.is_none() {
+            let mut marked = record.clone();
+            marked.mark_same_boot_recovery();
+            marked.bump()?;
+            self.journal
+                .write_access(|journal| journal.write(&record, &marked))?;
+            record = marked;
+            record.require_next_revision()?;
+        }
         let mut next = record.clone();
         let Some((disposition, cause, proof)) = self.recover(&mut next, scope.as_ref()) else {
             return Ok(None);
@@ -783,7 +843,15 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
         next.bump()?;
         self.journal
             .write_access(|journal| journal.write(&record, &next))?;
-        self.housekeep(&next, &mut None);
+        self.recovery_foreign.remove(&id.0);
+        if self.recovery_killed == Some(id) {
+            self.recovery_killed = None;
+        }
+        if disposition == Disposition::Quarantined {
+            self.host.retire_quarantined(id);
+        } else {
+            self.housekeep(&next, &mut None);
+        }
         Ok(next.receipt())
     }
 
@@ -905,8 +973,15 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
             return quarantine(Cause::SpawnUnknown);
         };
         if let Some(leaf) = leaf.as_ref() {
-            let populated = self.host.populated(leaf);
-            if self.host.foreign_membership(leaf) {
+            let occupancy = if proof == Proof::NoClone {
+                LeafOccupancy::NoAuthorizedMember
+            } else {
+                LeafOccupancy::ReapedChild
+            };
+            let populated = self.host.populated(leaf, occupancy);
+            if self.host.foreign_membership(leaf)
+                || (occupancy == LeafOccupancy::NoAuthorizedMember && populated == Some(true))
+            {
                 self.recovery_foreign.insert(id.0);
                 return quarantine(Cause::RecoveryIdentity);
             }
