@@ -701,3 +701,11 @@ mod cluster_enrollment;
 
 #[cfg(target_os = "linux")]
 mod cluster_control;
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) use cluster_control::set_empty_signal_mask;

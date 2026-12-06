@@ -401,21 +401,59 @@ fn set_mode(fd: libc::c_int, mode: &libc::termios, restoring: bool) -> io::Resul
 fn without_sigttou(operation: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     // Block SIGTTOU on this thread so restoration works even after a job-control
     // foreground change. Neither ioctl waits for the output queue to drain.
+    with_signal_mask(SignalMask::BlockSigttou, operation)
+}
+
+#[derive(Clone, Copy)]
+enum SignalMask {
+    BlockSigttou,
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    SetEmpty,
+}
+
+/// Only for the fresh synchronous Linux bootstrap, before any worker starts.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) fn set_empty_signal_mask() -> io::Result<()> {
+    with_signal_mask(SignalMask::SetEmpty, || Ok(()))
+}
+
+fn with_signal_mask(
+    mode: SignalMask,
+    operation: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let mut mask = std::mem::MaybeUninit::uninit();
     let mut previous = std::mem::MaybeUninit::uninit();
-    // SAFETY: initialized mask storage is passed to pthread_sigmask, which saves
-    // the previous mask on success. No async suspension occurs in this section.
+    let save = matches!(mode, SignalMask::BlockSigttou);
+    // SAFETY: sigemptyset initializes mask on success. pthread_sigmask borrows
+    // that storage and writes the previous mask only when given its pointer.
     let status = unsafe {
-        libc::sigemptyset(mask.as_mut_ptr());
-        libc::sigaddset(mask.as_mut_ptr(), libc::SIGTTOU);
-        libc::pthread_sigmask(libc::SIG_BLOCK, mask.as_ptr(), previous.as_mut_ptr())
+        tty_result(libc::sigemptyset(mask.as_mut_ptr()))?;
+        let (how, old_mask) = if save {
+            tty_result(libc::sigaddset(mask.as_mut_ptr(), libc::SIGTTOU))?;
+            (libc::SIG_BLOCK, previous.as_mut_ptr())
+        } else {
+            (libc::SIG_SETMASK, std::ptr::null_mut())
+        };
+        libc::pthread_sigmask(how, mask.as_ptr(), old_mask)
     };
     if status != 0 {
         return Err(io::Error::from_raw_os_error(status));
     }
     let result = operation();
-    // SAFETY: successful SIG_BLOCK wrote the previous mask.
-    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, previous.as_ptr(), std::ptr::null_mut()) };
+    if save {
+        // SAFETY: successful SIG_BLOCK wrote the previous mask.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, previous.as_ptr(), std::ptr::null_mut())
+        };
+    }
     result
 }
 
