@@ -1,5 +1,29 @@
 # Arxcovo progress
 
+## Ratchet batch 26 — exact main `74750425` (2026-12-06)
+
+This batch records #680–#684 in first-parent order at `74750425446086e733d1163a86b227be480d0247`. The audit receipt migration is the latest product merge. Every merge passed required checks and its predecessor main CI.
+
+| PR and main SHA | Result and evidence | Builder / independent review |
+| --- | --- | --- |
+| [#680](https://github.com/Dytschgo/arxcovo/pull/680) `b846ee02` | Published the prior docs-only progress batch. All 16 checks passed. | Codex Luna medium / Codex Sol high passed |
+| [#681](https://github.com/Dytschgo/arxcovo/pull/681) `41f714fb` | Documented installing-owner setup and separate cluster account procedures. All 16 checks passed. [Predecessor CI](https://github.com/Dytschgo/arxcovo/actions/runs/47589422121) | Codex Luna medium and coordinator Sol high / independent Sol high passed |
+| [#682](https://github.com/Dytschgo/arxcovo/pull/682) `61493d5b` | Bound fresh clone claims to held Linux capacity evidence and verified the reservation before its first allocation. The corrected fixture passed all eight focused Windows tests. All 16 hosted checks passed. [Predecessor CI](https://github.com/Dytschgo/arxcovo/actions/runs/47591788001) | Codex Sol high / independent Sol high passed |
+| [#683](https://github.com/Dytschgo/arxcovo/pull/683) `7e727ed5` | Added dormant Linux owner qualification with pinned credentials, held cgroup descriptors, and cleanup quarantine. The reviewed candidate passed 30 Windows tests and strict GNU cross-Clippy. All 17 hosted checks and independent review passed before merge. The ordinary-user E3 and S2b jobs killed all eight and two named mutations respectively and verified restoration. [Predecessor CI](https://github.com/Dytschgo/arxcovo/actions/runs/47594552842) · [E3](https://github.com/Dytschgo/arxcovo/actions/runs/47598843271/job/145923889038) · [S2b](https://github.com/Dytschgo/arxcovo/actions/runs/47598843280/job/145922138416) | Codex Sol high and coordinator Sol high / independent Sol high source and hosted evidence reviews passed |
+| [#684](https://github.com/Dytschgo/arxcovo/pull/684) `74750425` | Migrated shared activity to v6 and added authenticated Linux owner receipt storage. The final Windows inventory run passed all 37 tests, including rejection and redaction for malformed v6 stores. All 16 hosted checks passed. [Predecessor CI](https://github.com/Dytschgo/arxcovo/actions/runs/47600314220) · [Platform checks](https://github.com/Dytschgo/arxcovo/actions/runs/47603847344) | Codex Sol high and coordinator Sol high / independent Sol high passed |
+
+### Acceptance and blockers
+
+- The Linux owner profile still reports `owner_session_absent`. Installed execution requires a verified owner, protected cgroup and workspace custody, and authenticated receipt handling through the installed dispatcher. The full installed journey and real cgroup enforcement remain **unverified on real hardware**.
+- Native Linux VM storage still needs trusted enrollment, continuous writer exclusion, and durable settlement before activation. Quota, mount, and disk-allocation enforcement remain **unverified on real hardware**.
+- Sentinel still needs evidence for child access, loaded hardening, and effective policy. Any status-only sudo deployment remains subject to the exact private review and Path A steps recorded in Batch 25. Sentinel acceptance remains **unverified on real hardware**.
+
+### Ratchet and CI
+
+The executor workspace measurement held at 252 Windows pedantic warnings and 1,220 unsafe blocks. The audit fixture correction also measured 252 pedantic warnings. E3's first attempt reached both baseline deadlines and verified source restoration between them. The rerun passed on the reviewed tree with the same code and limits.
+
+Post-merge CI and Ratchet were running on `74750425` when this batch was prepared. [Main CI](https://github.com/Dytschgo/arxcovo/actions/runs/47604644510) · [Main Ratchet](https://github.com/Dytschgo/arxcovo/actions/runs/47604644513)
+
 ## Ratchet batch 25 — exact main `798acef6` (2026-12-06)
 
 *This docs-only batch is based on exact main `798acef6f9174b35104edf3a00731fba04735685`. It follows Batch 24 [#673](https://github.com/Dytschgo/arxcovo/pull/673) and records #674–#679 in merge order. Hosted required checks and predecessor main CI passed for each merge. At this checkpoint, the post-#679 [CI](https://github.com/Dytschgo/arxcovo/actions/runs/47586399901) and [Ratchet run](https://github.com/Dytschgo/arxcovo/actions/runs/47586399981) were still in progress. #677's sole Ratchet advisory was the expected five unsafe blocks. Native VM and Sentinel acceptance remain **unverified on real hardware**.*
