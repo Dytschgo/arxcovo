@@ -421,7 +421,7 @@ pub(super) trait SupervisorQualifierHost {
     type Child;
 
     /// Check protected ancestry, exclusive writer policy and recovery
-    /// headroom for the journal, lock and SQLite sidecars under this directory.
+    /// headroom for the journal, lock and `SQLite` sidecars under this directory.
     fn verify_storage(&mut self, directory: &Path) -> Result<(), Error>;
     /// Return identities from the trusted enrolled host and its current boot.
     fn attest_scope(&mut self) -> Result<Scope, Error>;
@@ -905,13 +905,11 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
         let leaf = live.leaf.as_ref().ok_or(Error::Stale)?;
         let child = live.child.as_ref().ok_or(Error::Stale)?;
         if live.kill.is_none() {
-            match self.host.kill_leaf(leaf, next.child.ok_or(Error::Stale)?) {
-                Ok(kill) => live.kill = Some(kill),
-                Err(_) => {
-                    live.kill_uncertain = true;
-                    return Ok(());
-                }
-            }
+            let Ok(kill) = self.host.kill_leaf(leaf, next.child.ok_or(Error::Stale)?) else {
+                live.kill_uncertain = true;
+                return Ok(());
+            };
+            live.kill = Some(kill);
         }
         match self.host.try_reap(child) {
             Wait::Pending => {}
@@ -922,7 +920,7 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
                 next.phase = Phase::Reaped;
             }
             Wait::Consumed(_) | Wait::Unavailable => {
-                live.quarantine(&mut self.host, next, Cause::WaitLost)
+                live.quarantine(&mut self.host, next, Cause::WaitLost);
             }
         }
         Ok(())

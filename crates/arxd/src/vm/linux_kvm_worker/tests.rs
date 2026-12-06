@@ -5,6 +5,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufStream, duplex};
 
 use super::{recovery::CommitFault, *};
+use crate::service::application::tests::private_temp;
 
 const ID: AttemptId = AttemptId([1; 16]);
 const POLICY: Digest = [3; 32];
@@ -549,7 +550,7 @@ impl Fixture {
             actor: None,
             observer: None,
             kernel: Rc::new(RefCell::new(Kernel::new())),
-            directory: tempfile::tempdir().unwrap(),
+            directory: private_temp(),
             issuer: 0,
         };
         fixture.open();

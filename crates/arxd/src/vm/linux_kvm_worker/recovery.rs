@@ -626,7 +626,7 @@ impl Journal {
     }
 
     /// Resolve an uncertain commit under the issuer lock. A successful EXTRA
-    /// commit syncs SQLite's database and rollback-journal directory before
+    /// commit syncs the `SQLite` database and rollback-journal directory before
     /// a read can be used as release authority.
     pub(super) fn ensure_durable(&mut self) -> Result<(), Error> {
         if self.uncertain {
