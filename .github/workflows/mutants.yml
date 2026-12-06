@@ -39,6 +39,7 @@ on:
           - cluster-peer-wire
           - cluster-membership-fence
           - cluster-pki-csr-fence
+          - cluster-startup-plan
           - dashboard-cpu-history
           - dashboard-terminal-output
           - dashboard-cpu-display

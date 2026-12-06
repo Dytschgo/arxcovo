@@ -69,6 +69,40 @@ class MutantsScopeTests(unittest.TestCase):
             "--cargo-test-arg=cluster::pki::",
         )
 
+    def test_cluster_startup_plan_uses_only_input_validation_labels(self):
+        scope = "cluster-startup-plan"
+        spec = SCOPES[scope]
+        path = "crates/arxd/src/cluster/startup_plan.rs"
+        self.assertEqual(spec["files"], [path])
+        self.assertEqual(judge(spec), ([], "cluster::startup_plan::tests::"))
+        self.assertEqual(pin_report(spec), [])
+        self.assertEqual(matrix(scope), {
+            "scopes": {"include": [{"scope": scope, "shards": 4, "platform": WINDOWS}]},
+            "shards": {"include": [
+                {"scope": scope, "shard": shard, "shards": 4, "runner": "windows-latest"}
+                for shard in range(4)
+            ]},
+        })
+        self.assertTrue(canonical_command(scope).endswith(
+            "--cargo-arg=--lib --cargo-test-arg=cluster::startup_plan::tests::",
+        ))
+
+        labels = {
+            "replace > with >= in endpoint": True,
+            "replace > with >= in Plan::parse": True,
+            "replace Plan::validate -> Result<()> with Ok(())": True,
+            "replace + with * in Plan::validate": True,
+            "replace Mode::founder -> bool with false": False,
+            "replace Mode::recovery -> bool with true": False,
+            "replace Plan::recover_joiner -> Self with Default::default()": False,
+            "replace Owner::acquire -> Result<Self> with Ok(Default::default())": False,
+            "replace > with >= in tests::endpoint": False,
+        }
+        for label, allowed in labels.items():
+            with self.subTest(label=label):
+                mutant = {"package": "arxd", "file": path, "name": f"{path}:123:4: {label}"}
+                self.assertEqual(in_scope(spec, mutant), allowed)
+
     def test_dashboard_cpu_history_uses_only_aggregation_labels_and_tests(self):
         scope = "dashboard-cpu-history"
         spec = SCOPES[scope]
