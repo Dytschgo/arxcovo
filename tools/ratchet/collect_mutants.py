@@ -164,7 +164,7 @@ SCOPES = {
         # The two `cfg(unix)` items (the Unix `private` and `private_metadata`)
         # build unchanged on the x86_64 Windows sweep. Same pin discipline as
         # public-egress: per-item bytes plus the whole file.
-        "file_sha256": "87769fad18202ee56969ee4fd239fbdec44cc9b57cb94268705ff0f6cb91d021",
+        "file_sha256": "d1da8288784feb8a299b5d004a240f3e961f25f249fbc40702e1b1a022ae37f9",
         "inactive_items": [
             {"lines": [4, 7], "excludes": [6],
              "sha256": "0d0e0a770281f009ac7a339c9915dc1b55208e7186b4a86c93f0894936961a4b"},

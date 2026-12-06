@@ -24,7 +24,11 @@ pub(crate) mod vm_acl {
     use std::{os::windows::io::AsRawHandle, ptr};
     use windows_sys::Win32::{
         Foundation::LocalFree,
-        Security::{Authorization::*, *},
+        Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+            DACL_SECURITY_INFORMATION, EqualSid, GetAce, OWNER_SECURITY_INFORMATION, PSID,
+        },
     };
 
     pub(crate) struct Entry {
@@ -48,11 +52,11 @@ pub(crate) mod vm_acl {
                 handle.as_raw_handle(),
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &mut owner,
+                &raw mut owner,
                 ptr::null_mut(),
-                &mut dacl,
+                &raw mut dacl,
                 ptr::null_mut(),
-                &mut descriptor,
+                &raw mut descriptor,
             )
         };
         if status != 0 {
@@ -87,7 +91,7 @@ pub(crate) mod vm_acl {
             }
             for (index, entry) in expected.iter().enumerate() {
                 let mut ace = ptr::null_mut();
-                if GetAce(dacl, index as u32, &mut ace) == 0 {
+                if GetAce(dacl, index as u32, &raw mut ace) == 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 let header = &*ace.cast::<ACE_HEADER>();
@@ -114,7 +118,12 @@ pub fn private(path: &Path) -> Result<()> {
     use std::{os::windows::ffi::OsStrExt, ptr};
     use windows_sys::Win32::{
         Foundation::{CloseHandle, LocalFree},
-        Security::{Authorization::*, *},
+        Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER,
+            Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
+            DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetTokenInformation, IsWellKnownSid,
+            TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        },
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
     // Inspect the DACL in-process; do not spawn shell/security probes.
@@ -128,9 +137,9 @@ pub fn private(path: &Path) -> Result<()> {
             DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
             ptr::null_mut(),
-            &mut acl,
+            &raw mut acl,
             ptr::null_mut(),
-            &mut descriptor,
+            &raw mut descriptor,
         );
         if status != 0 {
             bail!("cannot inspect private permissions");
@@ -140,14 +149,19 @@ pub fn private(path: &Path) -> Result<()> {
                 bail!("private DACL required");
             }
             let mut token = ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) == 0 {
                 bail!("cannot inspect foreground identity");
             }
             let mut size = 0;
-            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut size);
+            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &raw mut size);
             let mut data = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
-            let ok =
-                GetTokenInformation(token, TokenUser, data.as_mut_ptr().cast(), size, &mut size);
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                data.as_mut_ptr().cast(),
+                size,
+                &raw mut size,
+            );
             CloseHandle(token);
             if ok == 0 {
                 bail!("cannot inspect foreground identity");
@@ -155,7 +169,7 @@ pub fn private(path: &Path) -> Result<()> {
             let user = (*(data.as_ptr().cast::<TOKEN_USER>())).User.Sid;
             for i in 0..(*acl).AceCount {
                 let mut ace = ptr::null_mut();
-                if GetAce(acl, i as u32, &mut ace) == 0 {
+                if GetAce(acl, u32::from(i), &raw mut ace) == 0 {
                     bail!("cannot inspect DACL entry");
                 }
                 let header = &*(ace.cast::<ACE_HEADER>());
@@ -229,13 +243,13 @@ pub(crate) fn unprotect_current_user(
     // DPAPI allocates the output and transfers ownership on success.
     let ok = unsafe {
         CryptUnprotectData(
-            &input,
+            &raw const input,
             null_mut(),
             null(),
             null(),
             null(),
             CRYPTPROTECT_UI_FORBIDDEN,
-            &mut output,
+            &raw mut output,
         )
     };
     if ok == 0 || output.pbData.is_null() {
