@@ -62,7 +62,13 @@ impl BootInputs<'_> {
         policy: VmPolicy,
         media: RecipeMedia<'_>,
     ) -> Result<PreparedTest> {
-        self.prepare_observing(policy, media, &inspect, Instant::now)
+        self.prepare_observing(
+            policy,
+            media,
+            &inspect,
+            &std::convert::identity,
+            Instant::now,
+        )
     }
 
     fn prepare_observing(
@@ -70,6 +76,7 @@ impl BootInputs<'_> {
         policy: VmPolicy,
         media: RecipeMedia<'_>,
         inspect: &impl Fn(&str) -> Result<Option<DirectoryEntry>, LaunchError>,
+        observed_uid: &impl Fn(u32) -> u32,
         now: impl Fn() -> Instant,
     ) -> Result<PreparedTest> {
         let RecipeMedia {
@@ -86,18 +93,20 @@ impl BootInputs<'_> {
         endpoints.check(owner, inspect).map_err(recipe_error)?;
         check_media_paths(boot, slot, golden_path).map_err(recipe_error)?;
 
-        let mut image = open_asset(boot.image, owner, inspect).map_err(recipe_error)?;
-        let mut code = open_asset(boot.code, owner, inspect).map_err(recipe_error)?;
-        for (file, pin, ceiling) in [
-            (&mut image, self.pins.image, 512 * 1024 * 1024),
-            (&mut code, self.pins.code, 16 * 1024 * 1024),
+        let mut image =
+            open_asset(boot.image, owner, inspect, observed_uid).map_err(recipe_error)?;
+        let mut code = open_asset(boot.code, owner, inspect, observed_uid).map_err(recipe_error)?;
+        for (asset, file, pin, ceiling) in [
+            ("executable", &mut image, self.pins.image, 512 * 1024 * 1024),
+            ("firmware", &mut code, self.pins.code, 16 * 1024 * 1024),
         ] {
-            verify_pin(file, pin, ceiling).map_err(recipe_error)?;
+            verify_pin(file, pin, ceiling)
+                .map_err(|error| anyhow::anyhow!("Linux TEST {asset} pin refused: {error:?}"))?;
         }
         let name = golden_path
             .to_str()
             .ok_or_else(|| recipe_error(LaunchError::Path))?;
-        let file = open_asset(name, owner, inspect).map_err(recipe_error)?;
+        let file = open_asset(name, owner, inspect, observed_uid).map_err(recipe_error)?;
         let meta = file.metadata()?;
         ensure!(
             meta.dev() == golden.identity.volume
@@ -171,6 +180,7 @@ fn open_asset(
     path: &str,
     owner: Owner,
     inspect: &impl Fn(&str) -> Result<Option<DirectoryEntry>, LaunchError>,
+    observed_uid: &impl Fn(u32) -> u32,
 ) -> Result<File, LaunchError> {
     checked_path(path)?;
     trusted_ancestors(path, owner, inspect)?;
@@ -184,11 +194,12 @@ fn open_asset(
         .open(path)
         .map_err(|_| LaunchError::Asset)?;
     let held = file.metadata().map_err(|_| LaunchError::Asset)?;
+    let held_uid = observed_uid(held.uid());
     if !held.is_file()
         || held.dev() != named.dev()
         || held.ino() != named.ino()
         || held.mode() & 0o6022 != 0
-        || (held.uid() != 0 && held.uid() != owner.uid)
+        || (held_uid != 0 && held_uid != owner.uid)
     {
         return Err(LaunchError::Asset);
     }

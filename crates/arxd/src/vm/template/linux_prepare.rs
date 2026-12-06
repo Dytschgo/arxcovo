@@ -101,9 +101,14 @@ impl PreparedClone {
     ) -> bool {
         self.key == key
             && self.backing.path.as_os_str() == enrolled_backing.as_os_str()
-            && enrolled_backing
-                .to_str()
-                .is_some_and(|path| !path.contains(','))
+            && [
+                enrolled_backing,
+                &self.disk.path,
+                &self.vars.path,
+                &self.disk.path.with_file_name(SEED),
+            ]
+            .into_iter()
+            .all(valid_first_boot_path)
             && [self.backing.pin, self.disk.pin, self.vars.pin] == pins
     }
 
@@ -117,6 +122,35 @@ pub(in crate::vm) fn linked_media_fits(virtual_bytes: u64, vars_bytes: u64, imag
     virtual_bytes
         .checked_add(vars_bytes)
         .is_some_and(|bytes| bytes <= images)
+}
+
+/// Shared path syntax for the Linux TEST recipe and the prepared media it consumes.
+pub(in crate::vm) fn valid_qemu_path(path: &str) -> bool {
+    path.len() <= 4095
+        && !path.contains([',', ':', '\\'])
+        && !path.chars().any(char::is_control)
+        && path.strip_prefix('/').is_some_and(|parts| {
+            parts
+                .split('/')
+                .all(|part| !matches!(part, "" | "." | ".."))
+        })
+}
+
+fn valid_first_boot_path(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    // The Windows fixture runs the Linux producer on a disposable drive path.
+    #[cfg(all(test, windows))]
+    if matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+    ) {
+        return text
+            .get(2..)
+            .is_some_and(|tail| valid_qemu_path(&tail.replace('\\', "/")));
+    }
+    valid_qemu_path(text)
 }
 
 /// A fresh generation named by the durable TEST operation ID. The parent

@@ -15,6 +15,7 @@ const CODE: &[u8] = b"fixture read-only firmware";
 pub(in crate::vm) struct RecipeFixture<'a> {
     root: &'a Path,
     owner: Owner,
+    file_uid: u32,
     image: PathBuf,
     firmware: PathBuf,
     runtime_dir: PathBuf,
@@ -41,6 +42,7 @@ impl<'a> RecipeFixture<'a> {
         Self {
             root,
             owner,
+            file_uid: meta.uid(),
             image,
             firmware,
             runtime_dir,
@@ -87,7 +89,13 @@ impl<'a> RecipeFixture<'a> {
             },
             pins,
         };
-        inputs.prepare_observing(VmPolicy::default(), media, &|path| self.inspect(path), now)
+        inputs.prepare_observing(
+            VmPolicy::default(),
+            media,
+            &|path| self.inspect(path),
+            &|uid| self.observed_uid(uid),
+            now,
+        )
     }
 
     fn inspect(&self, path: &str) -> Result<Option<DirectoryEntry>, LaunchError> {
@@ -100,20 +108,27 @@ impl<'a> RecipeFixture<'a> {
         if path != self.root && self.root.starts_with(path) && found.directory {
             found.uid = 0;
             found.mode &= !0o022;
-        }
-        if path == self.runtime_dir {
-            found.uid = self.owner.uid;
+        } else {
+            found.uid = self.observed_uid(found.uid);
         }
         Ok(Some(found))
     }
+
+    fn observed_uid(&self, uid: u32) -> u32 {
+        if uid == self.file_uid {
+            self.owner.uid
+        } else {
+            uid
+        }
+    }
 }
 
-fn with_media(check: impl FnOnce(&RecipeFixture<'_>, RecipeMedia<'_>)) {
+fn with_media(check: impl FnOnce(&mut RecipeFixture<'_>, RecipeMedia<'_>)) {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = private_temp();
     let root = temp.path().canonicalize().unwrap();
-    let fixture = RecipeFixture::new(&root);
+    let mut fixture = RecipeFixture::new(&root);
     let slot = root.join("prepare-fixture");
     fs::create_dir(&slot).unwrap();
     let golden_path = root.join("golden.disk");
@@ -135,7 +150,7 @@ fn with_media(check: impl FnOnce(&RecipeFixture<'_>, RecipeMedia<'_>)) {
         seed: File::open(&seed).unwrap(),
     };
     check(
-        &fixture,
+        &mut fixture,
         RecipeMedia {
             slot: &slot,
             files: &files,
@@ -213,14 +228,25 @@ fn checks_kvm_owner_and_rechecks_freshness_after_file_validation() {
 #[test]
 fn refuses_wrong_executable_and_firmware_pins() {
     with_media(|fixture, media| {
+        // Exercise ownership translation even on hosts with an eligible UID.
+        fixture.owner.uid = if fixture.file_uid == 1000 { 1001 } else { 1000 };
         let now = Instant::now();
         let kvm = KvmDeviceEvidence::fixture(fixture.owner, now);
         let mut pins = RecipeFixture::pins();
         pins.image.sha256[0] ^= 1;
-        assert_refusal(fixture.compose(media, pins, &kvm, || now), "refused: Asset");
+        assert_refusal(
+            fixture.compose(media, pins, &kvm, || now),
+            "Linux TEST executable pin refused",
+        );
         let mut pins = RecipeFixture::pins();
         pins.code.sha256[0] ^= 1;
-        assert_refusal(fixture.compose(media, pins, &kvm, || now), "refused: Asset");
+        assert_refusal(
+            fixture.compose(media, pins, &kvm, || now),
+            "Linux TEST firmware pin refused",
+        );
+        fixture
+            .compose(media, RecipeFixture::pins(), &kvm, || now)
+            .unwrap();
     });
 }
 

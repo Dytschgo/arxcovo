@@ -115,16 +115,16 @@ impl Case<'_> {
 
 fn run_case(run: impl FnOnce(&Case<'_>)) {
     let state = private_temp();
-    run_case_in(state.path(), LAUNCH_DISK, run);
+    run_case_in(state.path(), LAUNCH_DISK, "slots", run);
 }
 
-fn run_case_in(state: &Path, disk: DiskClaim, run: impl FnOnce(&Case<'_>)) {
+fn run_case_in(state: &Path, disk: DiskClaim, anchor: &str, run: impl FnOnce(&Case<'_>)) {
     let data = private_temp();
     #[cfg(unix)]
     let scratch = data.path().canonicalize().unwrap();
     #[cfg(windows)]
     let scratch = data.path().to_owned();
-    let root = &scratch.join("slots");
+    let root = &scratch.join(anchor);
     fs::create_dir(root).unwrap();
     let golden_root = &scratch.join("golden");
     fs::create_dir(golden_root).unwrap();
@@ -609,7 +609,7 @@ fn assert_unpublished(case: &Case<'_>) {
 #[test]
 fn v20_preserves_a_v19_prepared_hold_without_inventing_launch_origin() {
     let state = private_temp();
-    run_case_in(state.path(), LAUNCH_DISK, |case| {
+    run_case_in(state.path(), LAUNCH_DISK, "slots", |case| {
         let session = case.clone.begin_preparation(case.writer, NOW).unwrap();
         let (_, pair, _) = case.prepare(&session);
         assert_eq!(
@@ -679,7 +679,7 @@ fn publication_refuses_an_overlay_with_an_unenrolled_backing() {
 #[test]
 fn publication_refuses_virtual_media_larger_than_the_retained_image_budget() {
     let state = private_temp();
-    run_case_in(state.path(), DISK, |case| {
+    run_case_in(state.path(), DISK, "slots", |case| {
         let session = case.clone.begin_preparation(case.writer, NOW).unwrap();
         let (media, pair, seed) = case.prepare(&session);
         assert!(pair[0].pin.size + pair[1].pin.size <= DISK.images);
@@ -688,6 +688,31 @@ fn publication_refuses_virtual_media_larger_than_the_retained_image_budget() {
                 .finish_preparation(case.writer, &session, &media, pair, seed.pin)
                 .unwrap(),
             Err(Refusal::Disk)
+        );
+        assert_unpublished(case);
+        assert_eq!(
+            case.store()
+                .read_only(|db| {
+                    crate::store::vm::count(db, "SELECT count(*) FROM linux_test_clone_origin", [])
+                })
+                .unwrap(),
+            0
+        );
+    });
+}
+
+#[test]
+fn publication_refuses_a_preparation_anchor_with_a_comma() {
+    let state = private_temp();
+    run_case_in(state.path(), LAUNCH_DISK, "arx,quota", |case| {
+        let session = case.clone.begin_preparation(case.writer, NOW).unwrap();
+        let (media, pair, seed) = case.prepare(&session);
+        assert!(media.fits_first_boot(VmPolicy::default().disk_cap, LAUNCH_DISK.images));
+        assert_eq!(
+            case.clone
+                .finish_preparation(case.writer, &session, &media, pair, seed.pin)
+                .unwrap(),
+            Err(Refusal::CleanupUnconfirmed)
         );
         assert_unpublished(case);
         assert_eq!(

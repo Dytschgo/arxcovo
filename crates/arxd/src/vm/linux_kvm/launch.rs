@@ -5,6 +5,7 @@ use super::{
     linux_kvm_paused::Owner,
     qemu_args::{GUEST_PORT, GUEST_PORT_ID, MACHINE, NETWORK, block_path},
     qemu_img::inspect_header_name,
+    template::linux_prepare::valid_qemu_path,
 };
 use serde_json::{Value, json};
 
@@ -19,7 +20,6 @@ pub(super) mod native;
 
 // Linux sockaddr_un.sun_path is 108 bytes, including the trailing NUL.
 const MAX_SOCKET_PATH: usize = 107;
-const MAX_PATH: usize = 4095;
 const MIB: u64 = 1024 * 1024;
 const QMP_SOCKET: &str = "qmp.sock";
 const GUEST_SOCKET: &str = "guest.sock";
@@ -251,17 +251,7 @@ fn trusted_ancestors(
 }
 
 fn checked_path(path: &str) -> Result<(), LaunchError> {
-    let components = path.strip_prefix('/').ok_or(LaunchError::Path)?;
-    if path.len() > MAX_PATH
-        || path.contains([',', ':', '\\'])
-        || path.chars().any(char::is_control)
-        || components
-            .split('/')
-            .any(|part| matches!(part, "" | "." | ".."))
-    {
-        return Err(LaunchError::Path);
-    }
-    Ok(())
+    valid_qemu_path(path).then_some(()).ok_or(LaunchError::Path)
 }
 
 #[cfg(test)]
