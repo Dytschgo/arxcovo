@@ -47,6 +47,9 @@ struct Fixture {
     runtime: File,
     enrollment_boot: Cell<Id>,
     observer_down: Cell<bool>,
+    bind_failure: Cell<Option<BindFailure>>,
+    bind_attempt: Cell<Option<Allocation>>,
+    claim_headroom: Cell<Option<(u64, u64)>>,
     hidden_bytes: Cell<u64>,
     interrupt_unlink: Cell<bool>,
     prior_boot: Cell<Id>,
@@ -74,6 +77,9 @@ impl Fixture {
             data,
             enrollment_boot: Cell::new(BOOT),
             observer_down: Cell::new(false),
+            bind_failure: Cell::new(None),
+            bind_attempt: Cell::new(None),
+            claim_headroom: Cell::new(None),
             hidden_bytes: Cell::new(0),
             interrupt_unlink: Cell::new(false),
             prior_boot: Cell::new(BOOT_A),
@@ -185,10 +191,16 @@ impl Fixture {
             pin,
             allocation,
             scope,
-            QuotaLimits {
-                objects: 16,
-                bytes: enrollment.bound.bytes,
-            },
+            self.claim_headroom.get().map_or(
+                QuotaLimits {
+                    objects: 16,
+                    bytes: enrollment.bound.bytes,
+                },
+                |(bytes, objects)| QuotaLimits {
+                    objects: scope.baseline_objects + objects,
+                    bytes: scope.baseline_bytes + bytes,
+                },
+            ),
             OwnerDirectories {
                 workspace: self.workspace.as_fd(),
                 anchor_name: c"claim",
@@ -331,6 +343,12 @@ impl MetadataFence for Metadata {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BindFailure {
+    Refused,
+    ObserverLost,
+}
+
 struct Lease<'a> {
     fixture: &'a Fixture,
     pin: Cell<LeasePin>,
@@ -394,6 +412,12 @@ impl InstalledWriterLease for Lease<'_> {
             .map_err(|_| FIXTURE_REFUSED)?;
         if !committed || self.pin.get().assignment.allocation.is_some() {
             return Err(FIXTURE_REFUSED);
+        }
+        self.fixture.bind_attempt.set(Some(allocation));
+        match self.fixture.bind_failure.take() {
+            Some(BindFailure::Refused) => return Err(FIXTURE_REFUSED),
+            Some(BindFailure::ObserverLost) => self.fixture.observer_down.set(true),
+            None => {}
         }
         let mut pin = self.pin.get();
         pin.assignment.allocation = Some(allocation);

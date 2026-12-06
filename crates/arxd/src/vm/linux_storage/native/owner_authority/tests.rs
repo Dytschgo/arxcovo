@@ -126,6 +126,21 @@ fn modes_and_protected_identities_are_exact() {
 }
 
 #[test]
+fn group_limits_must_fit_the_full_reservation_after_infrastructure() {
+    let Assignment { scope, limits, .. } = pin().assignment;
+    let bytes = limits.bytes - scope.baseline_bytes;
+    assert!(admission_reserves(4100, OUTER_RESERVE, 4));
+    assert!(limits.check_headroom(scope, bytes, 4).is_ok());
+    assert!(limits.check_headroom(scope, bytes + 1, 4).is_err());
+    let limited = QuotaLimits {
+        objects: scope.baseline_objects + 1,
+        ..limits
+    };
+    assert!(limited.check_headroom(scope, bytes, 4).is_err());
+    assert!(limited.check_headroom(scope, bytes, 1).is_ok());
+}
+
+#[test]
 fn quota_keeps_reserved_bytes_and_unlinked_inodes_charged() {
     let assignment = pin().assignment;
     let (scope, limits) = (assignment.scope, assignment.limits);

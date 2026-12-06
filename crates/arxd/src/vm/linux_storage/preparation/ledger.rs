@@ -2,9 +2,9 @@
 
 use crate::store::vm::linux_test::{self, BootEpoch, BootRequest, ReleaseOwner};
 use crate::vm::linux_preparation::{
-    Checkpoint, ClaimAllocation, CleanupClaim, DisposalProgress, ObjectIdentity,
-    PreparationCleanup, PreparationEffects, PreparationJournal, PreparationKey, PreparationLeaf,
-    RecoveryRecord, ReleasedPreparation,
+    Checkpoint, CleanupClaim, DisposalProgress, ObjectIdentity, PreparationCleanup,
+    PreparationEffects, PreparationJournal, PreparationKey, PreparationLeaf, RecoveryRecord,
+    ReleasedPreparation,
 };
 use crate::vm::{
     ArtifactEvidence, Id, PairSlots,
@@ -43,6 +43,7 @@ pub(in crate::vm::linux_storage) trait PreparedStorage:
         phase: PreparationPhase,
     ) -> Result<Id, Denied>;
 
+    /// Compare the exact held members with independent inode and byte accounting.
     fn check_preparation_usage(
         &self,
         allocation: Allocation,
@@ -675,6 +676,45 @@ impl<G> Drop for ReleasedFence<'_, '_, '_, G> {
     }
 }
 
+impl<G: PreparedStorage> ReleasedFence<'_, '_, '_, G> {
+    fn reconcile(&self, db: &Connection, survivors: &[ObjectIdentity]) -> Result<()> {
+        self.session.require_released(db, self.scope, self.owner)?;
+        for (index, survivor) in survivors.iter().enumerate() {
+            ensure!(!survivors[..index].contains(survivor), REFUSED);
+        }
+        let mut members = Vec::new();
+        let mut known_survivors = 0;
+        for (checkpoint, member) in self.stored.checkpoints() {
+            if let Some(step) = disposal_step(checkpoint) {
+                if !survivors.contains(&member.identity) {
+                    ensure!(step <= self.stored.progress, REFUSED);
+                    continue;
+                }
+                known_survivors += 1;
+            }
+            members.push((checkpoint, member.incarnation));
+        }
+        ensure!(known_survivors == survivors.len(), REFUSED);
+        self.session.writer.guard.check_preparation_usage(
+            self.session.allocation,
+            self.scope,
+            &members,
+            self.phase,
+        )?;
+        Ok(())
+    }
+
+    fn require_target(&self, step: DisposalProgress, survivors: &[ObjectIdentity]) -> Result<()> {
+        ensure!(
+            self.stored.checkpoints().any(|(checkpoint, member)| {
+                disposal_step(checkpoint) == Some(step) && survivors.contains(&member.identity)
+            }),
+            REFUSED
+        );
+        Ok(())
+    }
+}
+
 impl<G: PreparedStorage> ReleasedPreparation for ReleasedFence<'_, '_, '_, G> {
     fn record(&self) -> &RecoveryRecord {
         &self.record
@@ -684,71 +724,30 @@ impl<G: PreparedStorage> ReleasedPreparation for ReleasedFence<'_, '_, '_, G> {
         self.stored.progress
     }
 
-    fn observe_allocation(&self, survivors: &[ObjectIdentity]) -> io::Result<ClaimAllocation> {
+    fn verify_allocation(&self, survivors: &[ObjectIdentity]) -> io::Result<()> {
         self.session
             .writer
             .store
-            .read_only(|db| {
-                self.session.require_released(db, self.scope, self.owner)?;
-                if let Some(root) = self.stored.root {
-                    self.session.verify_member(
-                        self.scope,
-                        Checkpoint::Root(root.identity),
-                        root,
-                        self.phase,
-                    )?;
-                }
-                for (index, identity) in survivors.iter().enumerate() {
-                    ensure!(!survivors[..index].contains(identity), REFUSED);
-                    let (checkpoint, member) = self
-                        .stored
-                        .checkpoints()
-                        .find(|(role, entry)| {
-                            !matches!(role, Checkpoint::Root(_)) && entry.identity == *identity
-                        })
-                        .ok_or(REFUSED)?;
-                    self.session
-                        .verify_member(self.scope, checkpoint, member, self.phase)?;
-                }
-                for (checkpoint, member) in self.stored.checkpoints() {
-                    if let Some(step) = disposal_step(checkpoint) {
-                        ensure!(
-                            step <= self.stored.progress || survivors.contains(&member.identity),
-                            REFUSED
-                        );
-                    }
-                }
-                let sample = self
-                    .session
-                    .writer
-                    .guard
-                    .observe_allocation(self.session.allocation, self.scope)?;
-                let live_objects = usize::try_from(sample.live_objects)?;
-                ensure!(live_objects == survivors.len(), REFUSED);
-                Ok(ClaimAllocation {
-                    live_objects,
-                    charged_bytes: sample.charged_bytes,
-                })
-            })
+            .read_only(|db| self.reconcile(db, survivors))
             .map_err(|_| refused())
     }
 
-    fn begin_disposal(&mut self, next: DisposalProgress) -> io::Result<()> {
+    fn begin_disposal(
+        &mut self,
+        next: DisposalProgress,
+        survivors: &[ObjectIdentity],
+    ) -> io::Result<()> {
         ensure_io(next > self.stored.progress)?;
         self.session.writer.store.transact(|db| {
-            self.session.require_released(db, self.scope, self.owner)?;
-                for (checkpoint, member) in self.stored.checkpoints() {
-                    let Some(step) = disposal_step(checkpoint) else { continue; };
-                    ensure!(step <= self.stored.progress || step >= next, REFUSED);
-                    if step == next {
-                        self.session.verify_member(self.scope, checkpoint, member, self.phase)?;
-                    }
-                }
-                if next == DisposalProgress::Slot {
-                    let sample = self.session.writer.guard
-                        .observe_allocation(self.session.allocation, self.scope)?;
-                    ensure!(sample.live_objects == 1, REFUSED);
-                }
+            self.require_target(next, survivors)?;
+            self.reconcile(db, survivors)?;
+            for (checkpoint, _) in self.stored.checkpoints() {
+                let Some(step) = disposal_step(checkpoint) else { continue; };
+                ensure!(step <= self.stored.progress || step >= next, REFUSED);
+            }
+            if next == DisposalProgress::Slot {
+                ensure!(survivors.len() == 1, REFUSED);
+            }
             ensure!(db.execute(
                 "UPDATE linux_test_preparation_v1 SET progress=?1 WHERE scope_id=?2 AND progress=?3",
                 params![encode_progress(next), self.scope.id, encode_progress(self.stored.progress)],
@@ -762,11 +761,13 @@ impl<G: PreparedStorage> ReleasedPreparation for ReleasedFence<'_, '_, '_, G> {
     fn disposal_effect(
         &mut self,
         step: DisposalProgress,
+        survivors: &[ObjectIdentity],
         effect: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<()> {
         ensure_io(step != DisposalProgress::NotStarted && step <= self.stored.progress)?;
         self.session.writer.store.transact(|db| {
-            self.session.require_released(db, self.scope, self.owner)?;
+            self.require_target(step, survivors)?;
+            self.reconcile(db, survivors)?;
             let progress: u8 = db.query_row(
                 "SELECT progress FROM linux_test_preparation_v1 WHERE scope_id=?1 AND cleanup_owner=?2",
                 params![self.scope.id, self.owner.activity], |r| r.get(0),

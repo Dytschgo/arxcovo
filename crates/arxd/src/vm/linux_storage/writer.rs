@@ -78,7 +78,8 @@ pub(in crate::vm::linux_storage) struct ObjectIdentity(pub(in crate::vm::linux_s
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::vm::linux_storage) enum Presence {
     Absent,
-    Owned(ObjectIdentity),
+    /// Exact named inode and its allocated bytes from the held descriptor.
+    Owned(ObjectIdentity, u64),
     Foreign,
 }
 
@@ -130,6 +131,8 @@ pub(in crate::vm::linux_storage) trait StorageEffects {
 
     fn bind_reservation(&self, epoch: WriterEpoch, allocation: Allocation) -> Result<(), Denied>;
 
+    fn check_headroom(&self, bytes: u64, objects: u64) -> Result<(), Denied>;
+
     fn check_empty_plan(&self, scope: ClaimScope) -> Result<(), Denied>;
 
     /// Select a provisioned scope before handing out any allocation permission.
@@ -168,6 +171,21 @@ pub(in crate::vm::linux_storage) trait StorageEffects {
     ) -> Result<(), Denied>;
 
     fn sync_parent(&self, allocation: Allocation, scope: ClaimScope) -> Result<(), Denied>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::vm::linux_storage) enum CloneLayout {
+    Flat,
+    Prepared,
+}
+
+impl CloneLayout {
+    pub(super) const fn objects(self) -> u64 {
+        match self {
+            Self::Flat => 1,
+            Self::Prepared => super::super::preparation::CLAIM_INODES,
+        }
+    }
 }
 
 pub(in crate::vm::linux_storage) struct StorageWriter<'a, G> {
@@ -346,7 +364,7 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
         allocation: Allocation,
         bytes: u64,
     ) -> Result<()> {
-        self.plan_with_layout(epoch, allocation, bytes, "pending")
+        self.plan_with_layout(epoch, allocation, bytes, CloneLayout::Flat)
     }
 
     pub(super) fn plan_preparation(
@@ -355,7 +373,7 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
         allocation: Allocation,
         bytes: u64,
     ) -> Result<()> {
-        self.plan_with_layout(epoch, allocation, bytes, "preparing")
+        self.plan_with_layout(epoch, allocation, bytes, CloneLayout::Prepared)
     }
 
     fn plan_with_layout(
@@ -363,13 +381,18 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
         epoch: WriterEpoch,
         allocation: Allocation,
         bytes: u64,
-        layout: &str,
+        layout: CloneLayout,
     ) -> Result<()> {
         let scope = self.guard.select_scope(allocation)?;
+        let state = match layout {
+            CloneLayout::Flat => "pending",
+            CloneLayout::Prepared => "preparing",
+        };
         self.store.transact(|db| {
             self.check_in(db, epoch)?;
             self.guard.check_scope(allocation, scope)?;
             self.guard.check_empty_plan(scope)?;
+            self.guard.check_headroom(bytes, layout.objects())?;
             record_scope(db, self.enrollment.journal_binding(), scope)?;
             ensure!(
                 db.execute(
@@ -398,12 +421,12 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
                      WHERE state='settled' AND operation<>excluded.operation",
                     params![
                         allocation.operation, allocation.generation, allocation.key,
-                        epoch.number, bytes, allocation.vars, scope.id, allocation.activity, layout
+                        epoch.number, bytes, allocation.vars, scope.id, allocation.activity, state
                     ],
                 )? == 1,
                 REFUSED
             );
-            if layout == "preparing" {
+            if layout == CloneLayout::Prepared {
                 db.execute("INSERT INTO linux_test_preparation_v1(scope_id) VALUES (?1)", [scope.id])?;
             }
             Ok(())
@@ -687,33 +710,38 @@ fn dispose<G: StorageEffects>(
         guard.verify_disposal_owner(allocation, scope, owner)?;
         Ok(())
     };
-    store.read_only(|db| check_claim(db, guard))?;
-    let accounting = guard.observe_allocation(allocation, scope)?;
-    match guard.presence(allocation, scope)? {
-        Presence::Owned(found)
-            if Some(found) == claim.identity
-                && matches!(claim.state.as_str(), "linking" | "active")
-                && accounting.live_objects == 1 =>
-        {
-            store.transact(|db| {
-                check_claim(db, guard)?;
+    let disk_identity = store.transact(|db| {
+        check_claim(db, guard)?;
+        let accounting = guard.observe_allocation(allocation, scope)?;
+        match guard.presence(allocation, scope)? {
+            Presence::Owned(found, bytes)
+                if Some(found) == claim.identity
+                    && matches!(claim.state.as_str(), "linking" | "active")
+                    && accounting.live_objects == 1
+                    && accounting.charged_bytes == bytes =>
+            {
                 db.execute(
                     "UPDATE linux_test_allocation_v1 SET dispose_intent=1 WHERE operation=?1",
                     [allocation.operation],
                 )?;
-                Ok(())
-            })?;
-            store.transact(|db| {
-                check_claim(db, guard)?;
-                guard.remove(allocation, scope, found, owner)?;
-                Ok(())
-            })?;
+                Ok(Some(found))
+            }
+            Presence::Absent
+                if (claim.intent || claim.state != "active")
+                    && accounting.live_objects == 0
+                    && accounting.charged_bytes == 0 =>
+            {
+                Ok(None)
+            }
+            _ => Err(REFUSED.into()),
         }
-        Presence::Absent
-            if (claim.intent || claim.state != "active")
-                && accounting.live_objects == 0
-                && accounting.charged_bytes == 0 => {}
-        _ => return Err(REFUSED.into()),
+    })?;
+    if let Some(found) = disk_identity {
+        store.transact(|db| {
+            check_claim(db, guard)?;
+            guard.remove(allocation, scope, found, owner)?;
+            Ok(())
+        })?;
     }
     guard.sync_parent(allocation, scope)?;
     let settlement = store.transact(|db| {

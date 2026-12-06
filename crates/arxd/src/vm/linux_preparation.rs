@@ -123,13 +123,6 @@ pub(in crate::vm) struct RecoveryRecord {
     pub leaves: [Option<ObjectIdentity>; 3],
 }
 
-/// One coherent observation of the exact claim, excluding fixed accounting
-/// infrastructure. Empty and sparse objects still count as live objects.
-pub(in crate::vm) struct ClaimAllocation {
-    pub live_objects: usize,
-    pub charged_bytes: u64,
-}
-
 /// Write-ahead disposal progress for the exact released claim. Leaves are
 /// processed in seed, VARS, disk order. The slot intent follows a synced
 /// empty directory. A checkpoint permits absence at that step or earlier.
@@ -149,21 +142,23 @@ pub(in crate::vm) trait ReleasedPreparation {
     fn record(&self) -> &RecoveryRecord;
     fn progress(&self) -> DisposalProgress;
 
-    /// Prove every survivor belongs to the exclusive accounting scope and
-    /// observe its full live object count and charged bytes under this fence.
-    /// Include allocations outside the named slot and outstanding references.
-    /// Lost enrollment, incomplete accounting, or stale evidence is an error.
-    fn observe_allocation(&self, survivors: &[ObjectIdentity]) -> io::Result<ClaimAllocation>;
+    /// Reconcile held survivors' allocated bytes and inode count with
+    /// independent accounting, including outstanding reservations.
+    fn verify_allocation(&self, survivors: &[ObjectIdentity]) -> io::Result<()>;
 
-    /// Durably advance the exact fenced claim before the next unlink.
-    /// A successful return also updates the progress observed by this guard.
-    fn begin_disposal(&mut self, next: DisposalProgress) -> io::Result<()>;
+    /// Reconcile the survivors and durably advance the claim before unlink.
+    fn begin_disposal(
+        &mut self,
+        next: DisposalProgress,
+        survivors: &[ObjectIdentity],
+    ) -> io::Result<()>;
 
-    /// Revalidate the exact owner while executing one unlink. The runner
-    /// commits the intent first.
+    /// Reconcile the survivors again under the exact owner before unlink,
+    /// including when the intent was committed by a previous attempt.
     fn disposal_effect(
         &mut self,
         step: DisposalProgress,
+        survivors: &[ObjectIdentity],
         effect: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<()>;
 
@@ -177,12 +172,13 @@ pub(in crate::vm) trait ReleasedPreparation {
 pub(in crate::vm) fn dispose_checkpointed<E: From<io::Error>>(
     fence: &mut impl ReleasedPreparation,
     step: DisposalProgress,
+    survivors: &[ObjectIdentity],
     unlink: impl FnOnce() -> Result<(), E>,
 ) -> Result<(), E> {
     if fence.progress() < step {
-        fence.begin_disposal(step)?;
+        fence.begin_disposal(step, survivors)?;
     }
-    run_edge(|run| fence.disposal_effect(step, run), unlink)
+    run_edge(|run| fence.disposal_effect(step, survivors, run), unlink)
 }
 
 pub(in crate::vm) enum CleanupClaim<F> {

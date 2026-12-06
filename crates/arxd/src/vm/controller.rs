@@ -1,12 +1,12 @@
 #[cfg(test)]
-use super::model::{OperationRef, RETRY_WINDOW_MS};
+use super::model::RETRY_WINDOW_MS;
 use super::{
     model::{
         Action, Admission, ArtifactEvidence, ArtifactSlot, BUILD_ACTION, BuildAdmission,
         BuildRequest, BuildSlots, Clock, ClockReading, CloneAdmission, Completion,
         DEFAULT_LEASE_SECONDS, DiskClaim, FailureReason, Guest, Id, MAX_UTC_MS, Operation,
-        OperationStatus, PairSlots, Refusal, Request, RequestId, ScriptResult, SealedTemplate,
-        Status, Subject, VmStatus,
+        OperationRef, OperationStatus, PairSlots, Refusal, Request, RequestId, ScriptResult,
+        SealedTemplate, Status, Subject, VmStatus,
     },
     policy::{Capacity, HostObservation, Resources, VmPolicy, lease},
     reaper::Sweeps,
@@ -840,7 +840,14 @@ impl<C: Clock> VmController<C> {
         golden: PairSlots,
         proof: [ArtifactEvidence; 2],
     ) -> Result<Result<CloneAdmission, Refusal>> {
-        self.admit_linked_clone_observing(request, resources, golden, proof, |_, _| host)
+        self.admit_linked_clone_observing(
+            request,
+            resources,
+            golden,
+            proof,
+            |_, _| host,
+            |_, _, _| Ok(()),
+        )
     }
 
     pub(super) fn admit_linked_clone_observing(
@@ -850,6 +857,7 @@ impl<C: Clock> VmController<C> {
         golden: PairSlots,
         proof: [ArtifactEvidence; 2],
         observe: impl FnOnce(VmPolicy, &C) -> HostObservation,
+        bind: impl FnOnce(&PendingOperation, PairSlots, OperationRef) -> Result<()>,
     ) -> Result<Result<CloneAdmission, Refusal>> {
         let Operation::Clone {
             template,
@@ -871,7 +879,7 @@ impl<C: Clock> VmController<C> {
             .gate
             .lock()
             .map_err(|_| anyhow::anyhow!("VM gate unavailable"))?;
-        map_full(self.store.transact(|db| {
+        let admitted = map_full(self.store.transact(|db| {
             let clock = self.clock.now();
             let now = utc(clock)?;
             let binding = store::Binding {
@@ -942,7 +950,35 @@ impl<C: Clock> VmController<C> {
                     )),
                     ..pending
                 }, operation)))
-        }))
+        }))?;
+        if let Ok(admission) = &admitted {
+            self.bind_committed_clone(admission, bind)?;
+        }
+        Ok(admitted)
+    }
+
+    fn bind_committed_clone(
+        &self,
+        admission: &CloneAdmission,
+        bind: impl FnOnce(&PendingOperation, PairSlots, OperationRef) -> Result<()>,
+    ) -> Result<()> {
+        // The issuer must see the committed keys. Admission remains serialized
+        // and the controller retains the worker until this pre-effect bind succeeds.
+        if let CloneAdmission::Fresh(_, slots, worker, operation) = admission
+            && let Err(error) = bind(worker, *slots, *operation)
+        {
+            self.store.transact(|db| {
+                store::fail_untouched_clone(
+                    db,
+                    operation.id,
+                    worker.activity_id,
+                    *slots,
+                    utc(self.clock.now())?,
+                )
+            })?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Run a bounded filesystem edge while the controller and ledger still hold the clone.

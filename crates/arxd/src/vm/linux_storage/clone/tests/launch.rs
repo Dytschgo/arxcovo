@@ -170,8 +170,8 @@ fn run_case_in(state: &Path, disk: DiskClaim, anchor: &str, run: impl FnOnce(&Ca
             },
             HOST,
             RESOURCES,
-            golden,
-            proof,
+            (golden, proof),
+            CloneLayout::Prepared,
         )
         .unwrap()
         .unwrap()

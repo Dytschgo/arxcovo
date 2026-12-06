@@ -3,6 +3,7 @@
 use super::*;
 use crate::store::vm::linux_committed::proof::CommittedClone;
 use crate::vm::{
+    linux_preparation::{DisposalProgress, ReleasedPreparation},
     linux_storage::preparation::boot::BootFiles,
     template::linux_prepare::{PinnedAsset, PreparedArtifact, tests::stage_fixture_seed},
 };
@@ -53,25 +54,28 @@ impl<'a> Case<'a> {
     fn reserve(
         &self,
         writer: &StorageWriter<'_, NativeWriter<'_>>,
+        nonce: u8,
+        layout: CloneLayout,
     ) -> Result<Result<StorageAdmission<'_, TestClock>, Refusal>> {
         writer.reserve_clone(
             &self.controller,
             Request {
                 disk: CHARGE,
-                ..clone_request(1, self.template)
+                ..clone_request(nonce, self.template)
             },
             HOST,
             RESOURCES,
-            self.golden,
-            self.proof,
+            (self.golden, self.proof),
+            layout,
         )
     }
 
     fn fresh(
         &self,
         writer: &StorageWriter<'_, NativeWriter<'_>>,
+        layout: CloneLayout,
     ) -> Box<ReservedClone<'_, TestClock>> {
-        match self.reserve(writer).unwrap().unwrap() {
+        match self.reserve(writer, 1, layout).unwrap().unwrap() {
             StorageAdmission::Fresh(clone) => clone,
             StorageAdmission::Existing(_) => panic!("fixture request already exists"),
         }
@@ -146,7 +150,7 @@ fn fresh_reservation_binds_the_original_epoch_and_refuses_foreign_effects() {
             StorageWriter::acquire(case.store(), &case.enrollment, case.fixture, &&backend)
                 .unwrap();
         let before = writer.epoch();
-        let fresh = case.fresh(&writer);
+        let fresh = case.fresh(&writer, CloneLayout::Flat);
         let allocation = fresh.allocation();
         assert_eq!(case.fixture.bound_epoch.get(), Some(before));
         assert_eq!(fresh.epoch, before);
@@ -170,7 +174,7 @@ fn fresh_reservation_binds_the_original_epoch_and_refuses_foreign_effects() {
 }
 
 #[test]
-fn live_observer_loss_and_unexpected_initial_charge_close_effects() {
+fn nonempty_initial_charge_refuses_admission() {
     run_case(|case| {
         let backend = case.fixture.custody(&case.enrollment, None);
         case.fixture.hidden_bytes.set(512);
@@ -184,18 +188,22 @@ fn live_observer_loss_and_unexpected_initial_charge_close_effects() {
                 .unwrap();
         case.fixture.hidden_bytes.set(512);
         assert!(matches!(
-            case.reserve(&writer).unwrap(),
-            Err(Refusal::DiskCeilingUnverified)
+            case.reserve(&writer, 1, CloneLayout::Flat).unwrap(),
+            Err(Refusal::UnknownHost)
         ));
         assert!(writer.outstanding().unwrap().is_none());
         assert!(writer.check(writer.epoch()).is_err());
     });
+}
+
+#[test]
+fn observer_loss_prevents_publish() {
     run_case(|case| {
         let backend = case.fixture.custody(&case.enrollment, None);
         let mut writer =
             StorageWriter::acquire(case.store(), &case.enrollment, case.fixture, &&backend)
                 .unwrap();
-        let clone = case.fresh(&writer);
+        let clone = case.fresh(&writer, CloneLayout::Flat);
         let allocation = clone.allocation();
         writer
             .plan(clone.epoch, allocation, CHARGE.total().unwrap())
@@ -221,12 +229,16 @@ fn live_observer_loss_and_unexpected_initial_charge_close_effects() {
         case.fixture.observer_down.set(false);
         assert!(writer.check(writer.epoch()).is_err());
     });
+}
+
+#[test]
+fn unexpected_charge_prevents_write() {
     run_case(|case| {
         let backend = case.fixture.custody(&case.enrollment, None);
         let mut writer =
             StorageWriter::acquire(case.store(), &case.enrollment, case.fixture, &&backend)
                 .unwrap();
-        let clone = case.fresh(&writer);
+        let clone = case.fresh(&writer, CloneLayout::Flat);
         let allocation = clone.allocation();
         writer
             .plan(clone.epoch, allocation, CHARGE.total().unwrap())
@@ -270,7 +282,7 @@ fn flat_cleanup_reuses_the_designated_owner_after_committed_intent() {
             let mut writer =
                 StorageWriter::acquire(case.store(), &case.enrollment, case.fixture, &&backend)
                     .unwrap();
-            let clone = case.fresh(&writer);
+            let clone = case.fresh(&writer, CloneLayout::Flat);
             allocation = clone.allocation();
             clone.allocate_disk(&mut writer, b"recovery").unwrap();
             case.fixture.interrupt_unlink.set(true);
@@ -314,7 +326,7 @@ fn a_different_prior_boot_cannot_authorize_recovery_on_the_same_journal() {
             let mut writer =
                 StorageWriter::acquire(case.store(), &case.enrollment, case.fixture, &&backend)
                     .unwrap();
-            let clone = case.fresh(&writer);
+            let clone = case.fresh(&writer, CloneLayout::Flat);
             allocation = clone.allocation();
             clone
                 .allocate_disk(&mut writer, b"retained across boot")
@@ -439,7 +451,7 @@ fn exact_inode_boundary_completes_all_four_objects_and_resumes_prepared_disposal
             let writer =
                 StorageWriter::acquire(case.store(), &case.enrollment, case.fixture, &&backend)
                     .unwrap();
-            let clone = case.fresh(&writer);
+            let clone = case.fresh(&writer, CloneLayout::Prepared);
             allocation = clone.allocation();
             let session = clone.begin_preparation(&writer, NOW).unwrap();
             let (_, _, seed) = prepare(case, &session, clone.golden_disk);
@@ -469,11 +481,19 @@ fn exact_inode_boundary_completes_all_four_objects_and_resumes_prepared_disposal
             };
             owner = case.owner(allocation);
             let step = DisposalProgress::Leaf(PreparationLeaf::Seed);
-            cleanup.begin_disposal(step).unwrap();
+            let record = cleanup.record();
+            let survivors: Vec<_> = record
+                .slot
+                .into_iter()
+                .chain(record.leaves.into_iter().flatten())
+                .collect();
+            cleanup.begin_disposal(step, &survivors).unwrap();
             let replacement = case.replace_owner(owner, Action::Recover);
             assert!(
                 cleanup
-                    .disposal_effect(step, &mut || panic!("wrong cleanup owner unlinked"))
+                    .disposal_effect(step, &survivors, &mut || panic!(
+                        "wrong cleanup owner unlinked"
+                    ))
                     .is_err()
             );
             case.restore_owner(owner, replacement);
@@ -504,7 +524,7 @@ fn sealed_seed_runs_through_finish_boot_restart_and_cleanup() {
         let writer =
             StorageWriter::acquire(case.store(), &case.enrollment, case.fixture, &&backend)
                 .unwrap();
-        let clone = case.fresh(&writer);
+        let clone = case.fresh(&writer, CloneLayout::Prepared);
         let session = clone.begin_preparation(&writer, NOW).unwrap();
         let (media, pair, seed) = prepare(case, &session, clone.golden_disk);
         fs::set_permissions(&seed.path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -698,4 +718,227 @@ fn lease_expires(controller: &VmController<TestClock>, vm: Id) -> i64 {
             )?)
         })
         .unwrap()
+}
+
+#[test]
+fn post_commit_bind_failure_settles_and_releases_the_reservation() {
+    for failure in [BindFailure::Refused, BindFailure::ObserverLost] {
+        run_case(|case| {
+            let initial_charge = ledger_bytes(&case.controller);
+            let before = case.fixture.custody(&case.enrollment, None);
+            let writer =
+                StorageWriter::acquire(case.store(), &case.enrollment, case.fixture, &&before)
+                    .unwrap();
+            case.fixture.bind_failure.set(Some(failure));
+            assert!(case.reserve(&writer, 1, CloneLayout::Prepared).is_err());
+            let attempted = case.fixture.bind_attempt.get().unwrap();
+            let StorageAdmission::Existing(replay) = case
+                .reserve(&writer, 1, CloneLayout::Prepared)
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("bind failure did not leave a receipt");
+            };
+            assert_eq!(replay.id, attempted.operation);
+            assert_eq!(replay.receipt.activity_id, attempted.activity);
+            assert_eq!(replay.receipt.status, Status::Failed);
+            let status = case
+                .controller
+                .operation_status(OWNER, replay.id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(status.cleanup, Some("confirmed"));
+            assert_eq!(status.failure, Some(crate::vm::FailureReason::CloneFailed));
+            assert_eq!(ledger_bytes(&case.controller), initial_charge);
+            assert!(writer.outstanding().unwrap().is_none());
+            assert_eq!(fs::read_dir(case.fixture.anchor()).unwrap().count(), 0);
+            drop(writer);
+
+            case.fixture.observer_down.set(false);
+            let after = case.fixture.custody(&case.enrollment, None);
+            let writer =
+                StorageWriter::acquire(case.store(), &case.enrollment, case.fixture, &&after)
+                    .unwrap();
+            assert!(matches!(
+                case.reserve(&writer, 2, CloneLayout::Prepared)
+                    .unwrap()
+                    .unwrap(),
+                StorageAdmission::Fresh(_)
+            ));
+            assert_eq!(
+                ledger_bytes(&case.controller),
+                initial_charge + CHARGE.total().unwrap()
+            );
+        });
+    }
+}
+
+#[test]
+fn preparation_refuses_insufficient_group_bytes_with_ample_filesystem_space() {
+    check_preparation_headroom(CHARGE.total().unwrap() - 1, 4);
+}
+
+#[test]
+fn preparation_refuses_insufficient_group_inodes_with_ample_filesystem_space() {
+    check_preparation_headroom(CHARGE.total().unwrap(), 3);
+}
+
+fn check_preparation_headroom(bytes: u64, objects: u64) {
+    run_case(|case| {
+        let initial_charge = ledger_bytes(&case.controller);
+        case.fixture.claim_headroom.set(Some((bytes, objects)));
+        let backend = case.fixture.custody(&case.enrollment, None);
+        let writer =
+            StorageWriter::acquire(case.store(), &case.enrollment, case.fixture, &&backend)
+                .unwrap();
+        assert!(matches!(
+            case.reserve(&writer, 1, CloneLayout::Prepared).unwrap(),
+            Err(Refusal::UnknownHost)
+        ));
+        assert!(case.fixture.inode_edges.borrow().contains(&(4100, 4)));
+        assert!(case.fixture.bind_attempt.get().is_none());
+        assert!(writer.outstanding().unwrap().is_none());
+        assert_eq!(ledger_bytes(&case.controller), initial_charge);
+        assert_eq!(fs::read_dir(case.fixture.anchor()).unwrap().count(), 0);
+    });
+}
+
+#[test]
+fn flat_admission_and_creation_fit_exact_group_headroom() {
+    run_case(|case| {
+        case.fixture
+            .claim_headroom
+            .set(Some((CHARGE.total().unwrap(), 1)));
+        let backend = case.fixture.custody(&case.enrollment, None);
+        let mut writer =
+            StorageWriter::acquire(case.store(), &case.enrollment, case.fixture, &&backend)
+                .unwrap();
+        let clone = case.fresh(&writer, CloneLayout::Flat);
+        clone.allocate_disk(&mut writer, b"one object").unwrap();
+        assert!(flat_path(case, clone.allocation()).is_file());
+    });
+}
+
+#[test]
+fn unexplained_quota_bytes_preserve_flat_media_before_and_after_intent() {
+    for resumed in [false, true] {
+        run_case(|case| {
+            let allocation;
+            let path;
+            {
+                let backend = case.fixture.custody(&case.enrollment, None);
+                let mut writer =
+                    StorageWriter::acquire(case.store(), &case.enrollment, case.fixture, &&backend)
+                        .unwrap();
+                let clone = case.fresh(&writer, CloneLayout::Flat);
+                allocation = clone.allocation();
+                path = flat_path(case, allocation);
+                clone.allocate_disk(&mut writer, b"flat survivor").unwrap();
+                if resumed {
+                    case.fixture.interrupt_unlink.set(true);
+                    assert!(writer.recover(allocation, NOW).is_err());
+                }
+            }
+            let backend = case.fixture.custody(&case.enrollment, Some(allocation));
+            let mut writer =
+                StorageWriter::acquire(case.store(), &case.enrollment, case.fixture, &&backend)
+                    .unwrap();
+            case.fixture.hidden_bytes.set(512);
+            assert!(writer.recover(allocation, NOW).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"flat survivor");
+            let intent: bool = case
+                .store()
+                .read_only(|db| {
+                    Ok(db.query_row(
+                        "SELECT dispose_intent FROM linux_test_allocation_v1",
+                        [],
+                        |row| row.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(intent, resumed);
+            assert_eq!(writer.charged_bytes().unwrap(), CHARGE.total().unwrap());
+            case.fixture.hidden_bytes.set(0);
+            writer.recover(allocation, NOW).unwrap();
+            assert!(!path.exists());
+        });
+    }
+}
+
+#[test]
+fn unexplained_quota_bytes_preserve_prepared_media_before_and_after_intent() {
+    for resumed in [false, true] {
+        run_case(|case| {
+            let allocation;
+            let slot;
+            {
+                let backend = case.fixture.custody(&case.enrollment, None);
+                let writer =
+                    StorageWriter::acquire(case.store(), &case.enrollment, case.fixture, &&backend)
+                        .unwrap();
+                let clone = case.fresh(&writer, CloneLayout::Prepared);
+                allocation = clone.allocation();
+                let session = clone.begin_preparation(&writer, NOW).unwrap();
+                let (_, _, seed) = prepare(case, &session, clone.golden_disk);
+                slot = seed.path.parent().unwrap().to_owned();
+                if resumed {
+                    let CleanupClaim::Released(mut cleanup) =
+                        session.claim_released(session.key()).unwrap()
+                    else {
+                        panic!("expected a released preparation");
+                    };
+                    let record = cleanup.record();
+                    let survivors: Vec<_> = record
+                        .slot
+                        .into_iter()
+                        .chain(record.leaves.into_iter().flatten())
+                        .collect();
+                    cleanup
+                        .begin_disposal(DisposalProgress::Leaf(PreparationLeaf::Seed), &survivors)
+                        .unwrap();
+                }
+            }
+            let backend = case.fixture.custody(&case.enrollment, Some(allocation));
+            {
+                let writer =
+                    StorageWriter::acquire(case.store(), &case.enrollment, case.fixture, &&backend)
+                        .unwrap();
+                let session = preparation::PreparationSession::new(&writer, allocation, NOW);
+                case.fixture.hidden_bytes.set(512);
+                assert_eq!(
+                    recover_interrupted(&case.fixture.anchor(), session.key(), &session),
+                    InterruptedSlot::ChargedQuarantine
+                );
+                for role in [
+                    PreparationLeaf::Seed,
+                    PreparationLeaf::Vars,
+                    PreparationLeaf::Disk,
+                ] {
+                    assert!(slot.join(role.name()).is_file());
+                }
+                let progress: u8 = case
+                    .store()
+                    .read_only(|db| {
+                        Ok(db.query_row(
+                            "SELECT progress FROM linux_test_preparation_v1",
+                            [],
+                            |row| row.get(0),
+                        )?)
+                    })
+                    .unwrap();
+                assert_eq!(progress, u8::from(resumed));
+                assert_eq!(writer.charged_bytes().unwrap(), CHARGE.total().unwrap());
+            }
+            case.fixture.hidden_bytes.set(0);
+            let writer =
+                StorageWriter::acquire(case.store(), &case.enrollment, case.fixture, &&backend)
+                    .unwrap();
+            let session = preparation::PreparationSession::new(&writer, allocation, NOW);
+            assert_eq!(
+                recover_interrupted(&case.fixture.anchor(), session.key(), &session),
+                InterruptedSlot::Cleared
+            );
+            assert!(!slot.exists());
+        });
+    }
 }

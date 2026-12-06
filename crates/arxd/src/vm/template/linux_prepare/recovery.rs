@@ -88,7 +88,7 @@ fn recover_released(
         if fence.progress() != DisposalProgress::Slot {
             return Err(PrepareError::Path);
         }
-        verify_allocation(&fence, &[])?;
+        fence.verify_allocation(&[])?;
     }
 
     // Also synchronize absence on retry, in case the previous worker died
@@ -97,29 +97,11 @@ fn recover_released(
     if super::entry_exists(&path)? {
         return Err(PrepareError::Occupied);
     }
-    verify_allocation(&fence, &[])?;
+    fence.verify_allocation(&[])?;
     if let Err(error) = fence.settle()
         && !matches!(owner.claim_released(key)?, CleanupClaim::Settled(receipt) if receipt == key)
     {
         return Err(error.into());
-    }
-    Ok(())
-}
-
-fn verify_allocation(
-    fence: &impl ReleasedPreparation,
-    survivors: &[ObjectIdentity],
-) -> Result<(), PrepareError> {
-    for (index, identity) in survivors.iter().enumerate() {
-        if survivors[..index].contains(identity) {
-            return Err(PrepareError::Occupied);
-        }
-    }
-    let allocation = fence.observe_allocation(survivors)?;
-    if allocation.live_objects != survivors.len()
-        || (survivors.is_empty() && allocation.charged_bytes != 0)
-    {
-        return Err(PrepareError::Path);
     }
     Ok(())
 }
@@ -136,12 +118,13 @@ fn discard_slot(
         return Err(PrepareError::Occupied);
     }
     let present = check_contents(path, identified, fence.progress())?;
-    let survivors: Vec<_> = std::iter::once(expected)
-        .chain(present.iter().map(|leaf| leaf.identity))
+    let survivors: Vec<_> = present
+        .iter()
+        .map(|leaf| leaf.identity)
+        .chain(std::iter::once(expected))
         .collect();
-    verify_allocation(fence, &survivors)?;
-    for leaf in present {
-        dispose_checkpointed(fence, leaf.step, || {
+    for (index, leaf) in present.into_iter().enumerate() {
+        dispose_checkpointed(fence, leaf.step, &survivors[index..], || {
             remove_leaf(&slot, &leaf.path, leaf.identity)?;
             drop(leaf.file);
             sync_dir(&slot)?;
@@ -154,7 +137,7 @@ fn discard_slot(
         return Err(PrepareError::Occupied);
     }
     sync_dir(&slot)?;
-    dispose_checkpointed(fence, DisposalProgress::Slot, || {
+    dispose_checkpointed(fence, DisposalProgress::Slot, &[expected], || {
         if identity(&open_directory(path)?)? != expected
             || fs::read_dir(path)?.next().transpose()?.is_some()
         {

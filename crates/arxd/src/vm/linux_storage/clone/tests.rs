@@ -17,9 +17,8 @@ use crate::{
         Action, Admission, BuildAdmission, BuildRequest, Capacity, ClockReading, Completion, Id,
         Operation, RequestId, Status, VmPolicy,
         linux_preparation::{
-            Checkpoint, CleanupClaim, DisposalProgress, ObjectIdentity as PreparedIdentity,
-            PreparationCleanup, PreparationEffects, PreparationJournal, PreparationKey,
-            PreparationLeaf, ReleasedPreparation, dispose_checkpointed,
+            Checkpoint, CleanupClaim, ObjectIdentity as PreparedIdentity, PreparationCleanup,
+            PreparationEffects, PreparationJournal, PreparationKey, PreparationLeaf,
         },
         linux_storage::{Counters, Directory, DirectoryIdentity, FilesystemScope, HeldDirectories},
         paths::{ArtifactPin, FileIdentity},
@@ -51,6 +50,9 @@ use std::{
 ))]
 #[path = "tests/installed.rs"]
 mod installed;
+
+#[path = "tests/prepared_disposal.rs"]
+mod prepared_disposal;
 
 #[path = "tests/launch.rs"]
 mod launch;
@@ -433,6 +435,10 @@ impl StorageEffects for Guard<'_> {
         self.check(self.binding)
     }
 
+    fn check_headroom(&self, _: u64, _: u64) -> Result<(), Denied> {
+        self.check(self.binding)
+    }
+
     fn check_empty_plan(&self, _: ClaimScope) -> Result<(), Denied> {
         self.check(self.binding)
     }
@@ -448,7 +454,9 @@ impl StorageEffects for Guard<'_> {
         self.check(self.binding)?;
         Ok(match self.custody.slot.borrow().as_ref() {
             None => Presence::Absent,
-            Some((found, identity, _)) if *found == allocation => Presence::Owned(*identity),
+            Some((found, identity, bytes)) if *found == allocation => {
+                Presence::Owned(*identity, u64::try_from(bytes.len()).unwrap())
+            }
             Some(_) => Presence::Foreign,
         })
     }
@@ -506,7 +514,8 @@ impl StorageEffects for Guard<'_> {
         _: ReleaseOwner,
     ) -> Result<(), Denied> {
         self.check_released(allocation, scope)?;
-        if self.presence(allocation, scope)? != Presence::Owned(expected) {
+        if !matches!(self.presence(allocation, scope)?, Presence::Owned(found, _) if found == expected)
+        {
             return Err(Denied(Refusal::CleanupUnconfirmed));
         }
         *self.custody.slot.borrow_mut() = None;
@@ -571,10 +580,36 @@ impl PreparedStorage for Guard<'_> {
         &self,
         allocation: Allocation,
         scope: ClaimScope,
-        _: &[(Checkpoint, Id)],
-        _: preparation::PreparationPhase,
+        members: &[(Checkpoint, Id)],
+        phase: preparation::PreparationPhase,
     ) -> Result<(), Denied> {
-        self.check_scope(allocation, scope)
+        let mut expected = ClaimAllocation {
+            live_objects: 0,
+            charged_bytes: 0,
+        };
+        for &(checkpoint, id) in members {
+            if self.inspect_prepared(allocation, scope, checkpoint, phase)? != id {
+                return Err(FIXTURE_REFUSED);
+            }
+            match checkpoint {
+                Checkpoint::Root(_) => {}
+                Checkpoint::Slot(_) => expected.live_objects += 1,
+                Checkpoint::Leaf(role, _) => {
+                    expected.live_objects += 1;
+                    if let Some(root) = self.custody.preparation_root.as_deref() {
+                        let slot =
+                            slot_path(root, allocation.generation).map_err(|_| FIXTURE_REFUSED)?;
+                        expected.charged_bytes += fs::metadata(slot.join(role.name()))
+                            .map_err(|_| FIXTURE_REFUSED)?
+                            .len();
+                    }
+                }
+            }
+        }
+        if self.observe_allocation(allocation, scope)? != expected {
+            return Err(FIXTURE_REFUSED);
+        }
+        Ok(())
     }
 
     fn verify_prepared_artifact(
@@ -801,8 +836,8 @@ fn linked_claim_keeps_its_exact_charge_when_the_held_storage_check_fails() {
                 request(nonce),
                 HOST,
                 RESOURCES,
-                golden,
-                evidence,
+                (golden, evidence),
+                CloneLayout::Prepared,
             )
             .unwrap()
     };
@@ -1046,6 +1081,7 @@ fn clone_request(nonce: u8, template: Id) -> Request<'static> {
 fn tracked_clone<'a>(
     controller: &'a VmController<TestClock>,
     writer: &StorageWriter<'_, impl StorageEffects>,
+    layout: CloneLayout,
 ) -> Box<ReservedClone<'a, TestClock>> {
     let (template, golden, proof) = seal_fixture(controller);
     let StorageAdmission::Fresh(clone) = writer
@@ -1054,8 +1090,8 @@ fn tracked_clone<'a>(
             clone_request(1, template),
             HOST,
             RESOURCES,
-            golden,
-            proof,
+            (golden, proof),
+            layout,
         )
         .unwrap()
         .unwrap()
@@ -1133,7 +1169,7 @@ fn interrupted_write_remains_charged_and_only_proven_release_settles() {
         &&custody,
     )
     .unwrap();
-    let clone = tracked_clone(&controller, &writer);
+    let clone = tracked_clone(&controller, &writer, CloneLayout::Flat);
     let before = ledger_bytes(&controller);
     custody.set_fault(FixtureFault::Write, true);
     assert!(clone.allocate_disk(&mut writer, b"partial").is_err());
@@ -1268,7 +1304,7 @@ fn pending_create_without_identity_can_settle_only_proven_absence() {
         &&custody,
     )
     .unwrap();
-    let clone = tracked_clone(&controller, &writer);
+    let clone = tracked_clone(&controller, &writer, CloneLayout::Flat);
     let allocation = clone.allocation();
     let charge = DISK.total().unwrap();
     writer.plan(writer.epoch(), allocation, charge).unwrap();
@@ -1314,7 +1350,7 @@ fn controller_revocation_after_anonymous_create_prevents_publication() {
         &&custody,
     )
     .unwrap();
-    let clone = tracked_clone(&controller, &writer);
+    let clone = tracked_clone(&controller, &writer, CloneLayout::Flat);
     let allocation = clone.allocation();
     writer
         .plan(clone.epoch, allocation, DISK.total().unwrap())
@@ -1362,7 +1398,7 @@ fn interruption_after_link_keeps_an_attributable_identity_before_the_active_comm
         &&custody,
     )
     .unwrap();
-    let clone = tracked_clone(&controller, &writer);
+    let clone = tracked_clone(&controller, &writer, CloneLayout::Flat);
     let allocation = clone.allocation();
     custody.set_fault(FixtureFault::Publish, true);
     assert!(clone.allocate_disk(&mut writer, b"blocked").is_err());
@@ -1472,7 +1508,7 @@ fn preparation_handoff_retains_the_charge_until_expiry_and_disposal_replays() {
     let custody = Custody::default();
     let store = controller.compose_store();
     let writer = StorageWriter::acquire(store, &enrollment, &workspace, &&custody).unwrap();
-    let clone = tracked_clone(&controller, &writer);
+    let clone = tracked_clone(&controller, &writer, CloneLayout::Prepared);
     let session = clone.begin_preparation(&writer, NOW).unwrap();
     let key = session.key();
     let [slot, vars, disk] = publish_fixture_pair(&clone, &writer, &session, &custody);
@@ -1518,7 +1554,7 @@ fn preparation_handoff_retains_the_charge_until_expiry_and_disposal_replays() {
     assert!(session.claim_released(session.key()).is_err());
     assert_eq!(writer.charged_bytes().unwrap(), DISK.total().unwrap());
     custody.released_boot.set(Some(live));
-    check_preparation_disposal(&writer, &session, &custody, [slot, vars, disk]);
+    prepared_disposal::check_preparation_disposal(&writer, &session, &custody, [slot, vars, disk]);
 }
 
 fn start_prepared(
@@ -1636,130 +1672,6 @@ fn admit_run_action(
     worker
 }
 
-fn check_preparation_disposal(
-    writer: &StorageWriter<'_, Guard<'_>>,
-    session: &preparation::PreparationSession<'_, '_, Guard<'_>>,
-    custody: &Custody,
-    [slot, vars, disk]: [PreparedIdentity; 3],
-) {
-    let key = session.key();
-    let CleanupClaim::Released(mut cleanup) = session.claim_released(key).unwrap() else {
-        panic!("expected released claim");
-    };
-    assert!(matches!(
-        session.claim_released(key).unwrap(),
-        CleanupClaim::Refused
-    ));
-    assert_eq!(
-        cleanup
-            .observe_allocation(&[slot, vars, disk])
-            .unwrap()
-            .live_objects,
-        3
-    );
-    cleanup
-        .begin_disposal(DisposalProgress::Leaf(PreparationLeaf::Vars))
-        .unwrap();
-    let (vm, old_owner, new_owner) = writer.store.transact(|db| {
-        let (vm, current): (Id, i64) = db.query_row(
-            "SELECT a.vm,v.cleanup_id FROM linux_test_allocation_v1 a JOIN vm_instances v ON v.id=a.vm",
-            [], |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let replacement = crate::store::vm::activity(db, "arxd", vm, Action::Expire, NOW)?;
-        db.execute("UPDATE vm_instances SET cleanup_id=?2 WHERE id=?1", params![vm,replacement])?;
-        Ok((vm, current, replacement))
-    }).unwrap();
-    assert!(
-        cleanup
-            .begin_disposal(DisposalProgress::Leaf(PreparationLeaf::Disk))
-            .is_err()
-    );
-    let ran = Cell::new(false);
-    assert!(
-        cleanup
-            .disposal_effect(DisposalProgress::Leaf(PreparationLeaf::Vars), &mut || {
-                ran.set(true);
-                Ok(())
-            })
-            .is_err()
-    );
-    assert!(!ran.get());
-    assert!(cleanup.observe_allocation(&[slot, vars, disk]).is_err());
-    writer
-        .store
-        .transact(|db| {
-            assert_eq!(
-                db.execute(
-                    "UPDATE vm_instances SET cleanup_id=?2 WHERE id=?1 AND cleanup_id=?3",
-                    params![vm, old_owner, new_owner]
-                )?,
-                1
-            );
-            Ok(())
-        })
-        .unwrap();
-    remove_fixture_member(
-        &mut cleanup,
-        custody,
-        Checkpoint::Leaf(PreparationLeaf::Vars, vars),
-        DisposalProgress::Leaf(PreparationLeaf::Vars),
-    );
-    custody.hidden_objects.set(1);
-    assert!(cleanup.observe_allocation(&[slot, disk]).is_err());
-    custody.hidden_objects.set(0);
-    assert_eq!(
-        cleanup
-            .observe_allocation(&[slot, disk])
-            .unwrap()
-            .live_objects,
-        2
-    );
-    cleanup
-        .begin_disposal(DisposalProgress::Leaf(PreparationLeaf::Disk))
-        .unwrap();
-    remove_fixture_member(
-        &mut cleanup,
-        custody,
-        Checkpoint::Leaf(PreparationLeaf::Disk, disk),
-        DisposalProgress::Leaf(PreparationLeaf::Disk),
-    );
-    cleanup.begin_disposal(DisposalProgress::Slot).unwrap();
-    remove_fixture_member(
-        &mut cleanup,
-        custody,
-        Checkpoint::Slot(slot),
-        DisposalProgress::Slot,
-    );
-    custody.hidden_bytes.set(1);
-    assert!(cleanup.settle().is_err());
-    assert_eq!(writer.charged_bytes().unwrap(), DISK.total().unwrap());
-    custody.hidden_bytes.set(0);
-    let CleanupClaim::Released(cleanup) = session.claim_released(key).unwrap() else {
-        panic!("expected scoped retry");
-    };
-    cleanup.settle().unwrap();
-    assert!(
-        matches!(session.claim_released(key).unwrap(), CleanupClaim::Settled(found) if found == key)
-    );
-    assert_eq!(writer.charged_bytes().unwrap(), 0);
-}
-
-fn remove_fixture_member(
-    cleanup: &mut impl ReleasedPreparation,
-    custody: &Custody,
-    checkpoint: Checkpoint,
-    step: DisposalProgress,
-) {
-    dispose_checkpointed(cleanup, step, || -> io::Result<()> {
-        custody
-            .preparation
-            .borrow_mut()
-            .retain(|entry| *entry != checkpoint);
-        Ok(())
-    })
-    .unwrap();
-}
-
 struct CloseAfterRoot<'a> {
     session: &'a dyn PreparationEffects,
     controller: &'a VmController<TestClock>,
@@ -1802,7 +1714,7 @@ fn real_preparation_runner_gates_creation_and_disposes_through_the_storage_adapt
         };
         let store = controller.compose_store();
         let writer = StorageWriter::acquire(store, &enrollment, &workspace, &&custody).unwrap();
-        let clone = tracked_clone(&controller, &writer);
+        let clone = tracked_clone(&controller, &writer, CloneLayout::Prepared);
         let session = clone.begin_preparation(&writer, NOW).unwrap();
         let key = session.key();
         let path = slot_path(data.path(), key.generation).unwrap();
@@ -1899,7 +1811,7 @@ fn check_start_restart(previous_stop: bool, registered: bool) {
         let controller = open();
         let store = controller.compose_store();
         let writer = StorageWriter::acquire(store, &enrollment, &workspace, &&custody).unwrap();
-        let clone = tracked_clone(&controller, &writer);
+        let clone = tracked_clone(&controller, &writer, CloneLayout::Prepared);
         let session = clone.begin_preparation(&writer, NOW).unwrap();
         publish_fixture_pair(&clone, &writer, &session, &custody);
         let vm = store

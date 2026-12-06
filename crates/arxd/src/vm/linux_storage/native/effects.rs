@@ -53,6 +53,7 @@ pub(in crate::vm::linux_storage) trait NativeFence {
     fn bind_reservation(&self, epoch: WriterEpoch, allocation: Allocation) -> Result<(), Denied>;
     fn require_usage(&self, scope: ClaimScope, objects: u64, bytes: u64) -> Result<(), Denied>;
     fn check_admission(&self) -> Result<(), Denied>;
+    fn check_headroom(&self, bytes: u64, objects: u64) -> Result<(), Denied>;
     fn check_boot_runtime(&self, uid: u32, gid: u32, path: &Path) -> Result<(), Denied>;
 
     fn select_scope(&self, allocation: Allocation) -> Result<ClaimScope, Denied>;
@@ -353,6 +354,10 @@ impl StorageEffects for NativeWriter<'_> {
         self.fence.check_admission()
     }
 
+    fn check_headroom(&self, bytes: u64, objects: u64) -> Result<(), Denied> {
+        self.fence.check_headroom(bytes, objects)
+    }
+
     fn check_empty_plan(&self, scope: ClaimScope) -> Result<(), Denied> {
         self.fence.require_usage(scope, 0, 0)
     }
@@ -381,7 +386,7 @@ impl StorageEffects for NativeWriter<'_> {
             return Ok(Presence::Absent);
         };
         Ok(match self.inspect(&file, scope, 1) {
-            Ok((identity, _)) => Presence::Owned(identity),
+            Ok((identity, _)) => Presence::Owned(identity, charged_bytes(&file)?),
             Err(_) => Presence::Foreign,
         })
     }
@@ -419,6 +424,7 @@ impl StorageEffects for NativeWriter<'_> {
         let anchor = self.checked_anchor(scope)?;
         self.fence
             .verify_disposal(allocation, scope, expected, owner)?;
+        self.fence.require_usage(scope, 1, charged_bytes(&file)?)?;
         unix_ffi::unlinkat(anchor, &name, 0).map_err(|_| UNCONFIRMED)?;
         drop(file);
         Ok(())

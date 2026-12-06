@@ -10,7 +10,7 @@ use crate::vm::{
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
-use writer::{Allocation, Denied, StorageEffects, StorageWriter, WriterEpoch};
+use writer::{Allocation, CloneLayout, Denied, StorageEffects, StorageWriter, WriterEpoch};
 
 #[path = "enrollment.rs"]
 pub(super) mod enrollment;
@@ -29,6 +29,7 @@ pub(super) struct ReservedClone<'held, C> {
     operation: OperationRef,
     disk: DiskClaim,
     golden_disk: Id,
+    layout: CloneLayout,
     epoch: WriterEpoch,
 }
 
@@ -42,8 +43,8 @@ impl<G: StorageEffects> StorageWriter<'_, G> {
         request: Request<'_>,
         mut host: HostObservation,
         resources: Resources,
-        golden: PairSlots,
-        proof: [ArtifactEvidence; 2],
+        (golden, proof): (PairSlots, [ArtifactEvidence; 2]),
+        layout: CloneLayout,
     ) -> Result<Result<StorageAdmission<'a, C>, Refusal>> {
         ensure!(
             std::ptr::eq(self.store, controller.compose_store()),
@@ -52,6 +53,7 @@ impl<G: StorageEffects> StorageWriter<'_, G> {
         let clear = self.charged_bytes()? == 0;
         let disk = request.disk;
         let mut metadata = None;
+        let epoch = self.epoch();
         let admission = controller.admit_linked_clone_observing(
             request,
             resources,
@@ -70,11 +72,14 @@ impl<G: StorageEffects> StorageWriter<'_, G> {
                             let capacity = self.enrollment.capacity(
                                 self.held,
                                 policy,
-                                preparation::CLAIM_INODES,
+                                layout.objects(),
                                 || clock.now().monotonic,
                             );
                             self.check_live().ok()?;
                             let (capacity, permit) = capacity.ok()?;
+                            if let Some(bytes) = disk.total() {
+                                self.guard.check_headroom(bytes, layout.objects()).ok()?;
+                            }
                             metadata = Some(permit);
                             Some(capacity)
                         })
@@ -82,6 +87,12 @@ impl<G: StorageEffects> StorageWriter<'_, G> {
                     None
                 };
                 host
+            },
+            |worker, slots, operation| {
+                self.check(epoch)?;
+                self.guard
+                    .bind_reservation(epoch, reservation_allocation(worker, slots, operation))?;
+                self.check(epoch)
             },
         )?;
         drop(metadata);
@@ -97,28 +108,31 @@ impl<G: StorageEffects> StorageWriter<'_, G> {
                 operation,
                 disk,
                 golden_disk: golden.disk.key,
-                epoch: self.epoch(),
+                epoch,
+                layout,
             },
         };
-        // The operation and all artifact keys are now committed. Bind them
-        // under the original writer epoch without opening another lease.
-        self.check(reserved.epoch)?;
-        self.guard
-            .bind_reservation(reserved.epoch, reserved.allocation())?;
-        self.check(reserved.epoch)?;
         Ok(Ok(StorageAdmission::Fresh(Box::new(reserved))))
+    }
+}
+
+fn reservation_allocation(
+    worker: &PendingOperation,
+    slots: PairSlots,
+    operation: OperationRef,
+) -> Allocation {
+    Allocation {
+        operation: operation.id,
+        generation: slots.disk.generation,
+        key: slots.disk.key,
+        vars: slots.vars.key,
+        activity: worker.activity_id(),
     }
 }
 
 impl<C: Clock> ReservedClone<'_, C> {
     pub(super) fn allocation(&self) -> Allocation {
-        Allocation {
-            operation: self.operation.id,
-            generation: self.slots.disk.generation,
-            key: self.slots.disk.key,
-            vars: self.slots.vars.key,
-            activity: self.worker.activity_id(),
-        }
+        reservation_allocation(&self.worker, self.slots, self.operation)
     }
 
     pub(super) fn while_authorized<T>(
@@ -172,7 +186,7 @@ impl<C: Clock> ReservedClone<'_, C> {
         self.while_authorized(
             writer.enrollment,
             writer.held,
-            |_| Ok(preparation::CLAIM_INODES),
+            |_| Ok(self.layout.objects()),
             |db| writer.check_in(db, self.epoch),
         )
     }
@@ -206,6 +220,10 @@ impl<C: Clock> ReservedClone<'_, C> {
         writer: &'a StorageWriter<'w, G>,
         now: i64,
     ) -> Result<preparation::PreparationSession<'a, 'w, G>> {
+        ensure!(
+            self.layout == CloneLayout::Prepared,
+            Denied(Refusal::Invalid)
+        );
         self.check_before_effect(writer)?.map_err(Denied)?;
         let allocation = self.allocation();
         let charge = self.disk.total().ok_or(Denied(Refusal::Disk))?;
@@ -309,6 +327,7 @@ impl<C: Clock> ReservedClone<'_, C> {
         writer: &mut StorageWriter<'_, impl StorageEffects>,
         data: &[u8],
     ) -> Result<()> {
+        ensure!(self.layout == CloneLayout::Flat, Denied(Refusal::Invalid));
         ensure!(
             !data.is_empty() && u64::try_from(data.len())? <= self.disk.images,
             Denied(Refusal::Disk)

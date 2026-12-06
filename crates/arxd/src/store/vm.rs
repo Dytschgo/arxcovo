@@ -38,8 +38,8 @@ pub(crate) mod native;
 
 pub(crate) use artifacts::{
     abandon_build, abandon_build_with, cancel_untouched_build, created, disk_bytes,
-    evidence_matches, identify, new_id, plan_clone, publish_build, reserve_build, sealed_pair,
-    settle_clone,
+    evidence_matches, fail_untouched_clone, identify, new_id, plan_clone, publish_build,
+    reserve_build, sealed_pair, settle_clone,
 };
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 use artifacts::{activate, plan};

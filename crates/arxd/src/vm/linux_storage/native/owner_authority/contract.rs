@@ -53,6 +53,26 @@ pub(in crate::vm::linux_storage) struct QuotaLimits {
 }
 
 impl QuotaLimits {
+    pub(super) fn check_headroom(
+        self,
+        scope: ClaimScope,
+        bytes: u64,
+        objects: u64,
+    ) -> Result<(), Denied> {
+        if self
+            .bytes
+            .checked_sub(scope.baseline_bytes)
+            .is_none_or(|free| free < bytes)
+            || self
+                .objects
+                .checked_sub(scope.baseline_objects)
+                .is_none_or(|free| free < objects)
+        {
+            return Err(REFUSED);
+        }
+        Ok(())
+    }
+
     pub(super) fn check_usage(
         self,
         scope: ClaimScope,

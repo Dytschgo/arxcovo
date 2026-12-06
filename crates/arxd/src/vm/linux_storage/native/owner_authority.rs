@@ -402,6 +402,14 @@ impl NativeFence for OwnerWriterFence<'_> {
         self.require_usage(assignment.scope, 0, 0)
     }
 
+    fn check_headroom(&self, bytes: u64, objects: u64) -> Result<(), Denied> {
+        self.held()?;
+        let assignment = self.pin.get().assignment;
+        assignment
+            .limits
+            .check_headroom(assignment.scope, bytes, objects)
+    }
+
     fn require_usage(&self, scope: ClaimScope, objects: u64, bytes: u64) -> Result<(), Denied> {
         let usage = self
             .quota(scope)?
