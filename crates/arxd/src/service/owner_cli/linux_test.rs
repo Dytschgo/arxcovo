@@ -12,6 +12,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const LIMIT: usize = 16 * 1024;
 pub const PREAMBLE_LEN: usize = 70;
 pub const ACK: &[u8; 3] = b"OK\n";
+/// Protected manifest cutoff for a tracked Linux TEST qualification job.
+pub const QUALIFY_CUTOFF: Duration = Duration::from_secs(45);
+/// Bounded drain and durable-settlement allowance for private control verbs.
+pub const RECOVERY_ALLOWANCE: Duration = Duration::from_secs(15);
+/// Maximum pre-reply wait for qualification (`QUALIFY_CUTOFF` + `RECOVERY_ALLOWANCE`).
+pub const QUALIFY_COMPLETION_TIMEOUT: Duration = QUALIFY_CUTOFF.saturating_add(RECOVERY_ALLOWANCE);
 const TIMEOUT: Duration = crate::local::AUTH_TIMEOUT;
 const PREFIX: &[u8; 5] = b"ARXQ ";
 
@@ -37,6 +43,18 @@ impl<'de> Deserialize<'de> for Verb {
 }
 
 impl Verb {
+    /// Protected upper bound on awaiting the first reply byte after request
+    /// delivery. Qualification receives its manifest cutoff plus recovery
+    /// allowance; activation and revocation receive the bounded recovery
+    /// allowance.
+    #[must_use]
+    pub const fn completion_timeout(self) -> Duration {
+        match self {
+            Self::Qualify => QUALIFY_COMPLETION_TIMEOUT,
+            Self::Activate | Self::Revoke => RECOVERY_ALLOWANCE,
+        }
+    }
+
     fn parse(args: &[OsString]) -> Option<Self> {
         let [service, linux_test, verb] = args else {
             return None;
@@ -233,13 +251,15 @@ impl Outcome {
     }
 
     async fn read(verb: Verb, stream: &mut (impl AsyncRead + Unpin)) -> Result<Self, Error> {
-        // The protected supervisor owns the completion cutoff and recovery
-        // budget. Its durable reply (or disconnect) ends the initial wait.
-        // Once the reply starts, bound the rest of the frame and EOF together.
+        // Bound the pre-reply wait by the verb's protected completion cutoff
+        // (manifest cutoff plus recovery allowance for qualification, recovery
+        // allowance for activation/revocation). Once the first reply byte
+        // arrives, the remainder of the header, payload, and EOF share one
+        // non-resetting five-second deadline.
         let mut first = [0];
-        stream
-            .read_exact(&mut first)
+        tokio::time::timeout(verb.completion_timeout(), stream.read_exact(&mut first))
             .await
+            .map_err(|_| Error::Transport)?
             .map_err(|_| Error::Transport)?;
         let mut frame = AsyncReadExt::chain(first.as_slice(), stream);
         let reply: Reply = parse_object(&read_frame(&mut frame).await?)?;

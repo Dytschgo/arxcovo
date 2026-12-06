@@ -8,8 +8,22 @@ use std::{
 };
 use tokio::net::{UnixListener, UnixStream};
 
-async fn pair() -> (tempfile::TempDir, UnixStream, UnixStream) {
+fn private_dir() -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        std::fs::metadata(directory.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    directory
+}
+
+async fn pair() -> (tempfile::TempDir, UnixStream, UnixStream) {
+    let directory = private_dir();
     let socket = directory.path().join("control.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let client = UnixStream::connect(socket).await.unwrap();
@@ -39,7 +53,7 @@ async fn control_client_refuses_non_root_server_before_sending_credentials() {
         eprintln!("non-root listener fixture requires an unprivileged test process");
         return;
     }
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_dir();
     let endpoint = directory.path().join("arxd.sock");
     let listener = UnixListener::bind(&endpoint).unwrap();
     std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -58,7 +72,7 @@ async fn control_client_refuses_non_root_server_before_sending_credentials() {
 
 #[tokio::test]
 async fn control_client_rejects_invalid_configuration_before_connecting() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_dir();
     let endpoint = directory.path().join("arxd.sock");
     let listener = StdUnixListener::bind(&endpoint).unwrap();
     listener.set_nonblocking(true).unwrap();

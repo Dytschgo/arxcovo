@@ -243,6 +243,10 @@ async fn strict_reply_requires_known_matching_outcome() {
             Err(Error::Invalid)
         );
     }
+    assert_eq!(
+        Outcome::read(Verb::Qualify, &mut [0; 4].as_slice()).await,
+        Err(Error::Invalid)
+    );
     for (outcome, code) in [
         (Outcome::Qualified, 0),
         (Outcome::Active, 0),
@@ -429,27 +433,91 @@ async fn authenticate(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
 
 #[tokio::test(start_paused = true)]
 async fn qualification_waits_for_delayed_durable_success() {
-    let (mut client, mut server) = tokio::io::duplex(128);
-    let request = Request::Qualify.encode().unwrap();
-    let delay = TIMEOUT + Duration::from_secs(1);
-    let start = tokio::time::Instant::now();
-    let (outcome, ()) = tokio::join!(
-        exchange(&mut client, TOKEN, Verb::Qualify, &request),
-        async {
+    for (verb, request, delay, expected) in [
+        (
+            Verb::Qualify,
+            Request::Qualify.encode().unwrap(),
+            QUALIFY_CUTOFF,
+            Outcome::Qualified,
+        ),
+        (
+            Verb::Revoke,
+            Verb::Revoke
+                .request(signed(Purpose::Revoke).as_bytes())
+                .unwrap()
+                .encode()
+                .unwrap(),
+            TIMEOUT + Duration::from_secs(1),
+            Outcome::Revoked,
+        ),
+    ] {
+        assert!(delay > TIMEOUT && delay < verb.completion_timeout());
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let start = tokio::time::Instant::now();
+        let (outcome, ()) = tokio::join!(exchange(&mut client, TOKEN, verb, &request), async {
             authenticate(&mut server).await;
-            assert_eq!(
-                Request::read(&mut server).await.unwrap().verb(),
-                Verb::Qualify
-            );
+            assert_eq!(Request::read(&mut server).await.unwrap().verb(), verb);
             tokio::time::sleep(delay).await;
-            Outcome::Qualified
-                .send(Verb::Qualify, &mut server)
-                .await
-                .unwrap();
-        }
-    );
-    assert_eq!(outcome, Outcome::Qualified);
-    assert_eq!(start.elapsed(), delay);
+            expected.send(verb, &mut server).await.unwrap();
+        });
+        assert_eq!(outcome, expected);
+        assert_eq!(start.elapsed(), delay);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_authenticated_peer_expires_at_protected_completion_cutoff_without_redelivery() {
+    for (verb, request, expected_cutoff) in [
+        (
+            Verb::Qualify,
+            Request::Qualify.encode().unwrap(),
+            QUALIFY_COMPLETION_TIMEOUT,
+        ),
+        (
+            Verb::Activate,
+            Verb::Activate
+                .request(signed(Purpose::Activate).as_bytes())
+                .unwrap()
+                .encode()
+                .unwrap(),
+            RECOVERY_ALLOWANCE,
+        ),
+        (
+            Verb::Revoke,
+            Verb::Revoke
+                .request(signed(Purpose::Revoke).as_bytes())
+                .unwrap()
+                .encode()
+                .unwrap(),
+            RECOVERY_ALLOWANCE,
+        ),
+    ] {
+        assert_eq!(verb.completion_timeout(), expected_cutoff);
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let done = tokio::sync::Notify::new();
+        let start = tokio::time::Instant::now();
+        let (outcome, trailing_bytes) = tokio::join!(
+            async {
+                let result = tokio::time::timeout(
+                    expected_cutoff + Duration::from_secs(1),
+                    exchange(&mut client, TOKEN, verb, &request),
+                )
+                .await;
+                done.notify_one();
+                result
+            },
+            async {
+                authenticate(&mut server).await;
+                assert_eq!(Request::read(&mut server).await.unwrap().verb(), verb);
+                // Keep the authenticated peer open past the protected cutoff with zero reply bytes.
+                done.notified().await;
+                server.read(&mut [0]).await.unwrap()
+            }
+        );
+        assert_eq!(outcome, Ok(Outcome::Unconfirmed));
+        assert_eq!(start.elapsed(), expected_cutoff);
+        assert_eq!(trailing_bytes, 0);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -463,12 +531,18 @@ async fn stalled_reply_is_unconfirmed_five_seconds_after_reply_starts() {
     // Stall in the header, in the body, and after the body without EOF.
     for prefix in [&reply[..1], &reply[..5], &reply] {
         let (mut client, mut server) = tokio::io::duplex(128);
+        let done = tokio::sync::Notify::new();
         let start = tokio::time::Instant::now();
         let (outcome, ()) = tokio::join!(
-            tokio::time::timeout(
-                delay + TIMEOUT + Duration::from_secs(1),
-                exchange(&mut client, TOKEN, Verb::Qualify, &request),
-            ),
+            async {
+                let result = tokio::time::timeout(
+                    delay + TIMEOUT + Duration::from_secs(1),
+                    exchange(&mut client, TOKEN, Verb::Qualify, &request),
+                )
+                .await;
+                done.notify_one();
+                result
+            },
             async {
                 authenticate(&mut server).await;
                 assert_eq!(
@@ -477,11 +551,45 @@ async fn stalled_reply_is_unconfirmed_five_seconds_after_reply_starts() {
                 );
                 tokio::time::sleep(delay).await;
                 server.write_all(prefix).await.unwrap();
+                done.notified().await;
             }
         );
         assert_eq!(outcome, Ok(Outcome::Unconfirmed));
         assert_eq!(start.elapsed(), delay + TIMEOUT);
     }
+
+    // Drip header and body bytes across multiple sleeps without EOF to prove
+    // partial progress never resets the shared five-second frame deadline.
+    let (mut client, mut server) = tokio::io::duplex(128);
+    let done = tokio::sync::Notify::new();
+    let start = tokio::time::Instant::now();
+    let (outcome, ()) = tokio::join!(
+        async {
+            let result = tokio::time::timeout(
+                delay + TIMEOUT + Duration::from_secs(1),
+                exchange(&mut client, TOKEN, Verb::Qualify, &request),
+            )
+            .await;
+            done.notify_one();
+            result
+        },
+        async {
+            authenticate(&mut server).await;
+            assert_eq!(
+                Request::read(&mut server).await.unwrap().verb(),
+                Verb::Qualify
+            );
+            tokio::time::sleep(delay).await;
+            server.write_all(&reply[..1]).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            server.write_all(&reply[1..5]).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            server.write_all(&reply[5..]).await.unwrap();
+            done.notified().await;
+        }
+    );
+    assert_eq!(outcome, Ok(Outcome::Unconfirmed));
+    assert_eq!(start.elapsed(), delay + TIMEOUT);
 }
 
 #[cfg(target_os = "linux")]
