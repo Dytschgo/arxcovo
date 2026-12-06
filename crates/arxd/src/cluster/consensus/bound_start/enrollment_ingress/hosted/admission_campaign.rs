@@ -128,7 +128,7 @@ async fn mint_and_join(
     let (plan, [address, _], listeners) = plan_with_listeners(layout, "join", endpoint.ip())?;
     let [wrap, staging] = custody(layout)?;
     let paste = transfer::encode(endpoint, root, &code).map_err(|_| "paste encoding")?;
-    let (join, mut observer) = durable_join::start_retained(
+    let (join, mut progress) = durable_join::start_retained(
         Destination {
             plan,
             wrap,
@@ -142,9 +142,18 @@ async fn mint_and_join(
         ready_issuer.tls.time.clone(),
     )
     .map_err(|_| "join launch refused")?;
+    confirm_enrollment(observed, &mut progress, &voters).await?;
+    Ok((join, address, listeners))
+}
+
+async fn confirm_enrollment(
+    observed: &Observation,
+    progress: &mut durable_join::Observer,
+    voters: &BoundVoters,
+) -> Result<()> {
     timeout(OBSERVE, async {
         tokio::select! {
-            phase = observer.terminal() => {
+            phase = progress.terminal() => {
                 eprintln!("C10 early join phase={phase:?}");
                 return Err("join ended before actual issuer Redeem completion");
             }
@@ -169,14 +178,14 @@ async fn mint_and_join(
     })
     .await
     .map_err(|_| "issuer exchange elapsed")??;
-    if timeout(OBSERVE, observer.terminal())
+    if timeout(OBSERVE, progress.terminal())
         .await
         .map_err(|_| "publication elapsed")?
         != durable_join::Status::Published
     {
         return Err("retained publication refused");
     }
-    Ok((join, address, listeners))
+    Ok(())
 }
 
 fn stored(node: &ConsensusNode, end: u64) -> Result<Vec<(LogPos, StoredEntry)>> {
@@ -189,13 +198,12 @@ fn stored(node: &ConsensusNode, end: u64) -> Result<Vec<(LogPos, StoredEntry)>> 
         .map_err(|_| "bounded log read refused")
 }
 
-async fn retained_node(job: &Job) -> Result<Arc<tokio::sync::Mutex<ConsensusNode>>> {
+fn retained_node(job: &Job) -> Result<Arc<tokio::sync::Mutex<ConsensusNode>>> {
     job.state().node.clone().ok_or("retained node missing")
 }
 
 async fn engine(job: &Job) -> Result<Engine> {
-    retained_node(job)
-        .await?
+    retained_node(job)?
         .lock()
         .await
         .raft
@@ -270,7 +278,7 @@ fn arm(controller: &Controller) -> (oneshot::Receiver<()>, oneshot::Sender<()>) 
 }
 
 async fn advance_tail(issuer: &Job, root: &[u8]) -> Result<LogPos> {
-    let retained = retained_node(issuer).await?;
+    let retained = retained_node(issuer)?;
     let ready = issuer.state().issuer.clone().ok_or("issuer not ready")?;
     let node = retained.lock().await;
     let anchor = {
@@ -309,7 +317,7 @@ async fn advance_tail(issuer: &Job, root: &[u8]) -> Result<LogPos> {
 }
 
 async fn issuer_membership(issuer: &Job) -> Result<(LogPos, MembershipBlob)> {
-    let node = retained_node(issuer).await?;
+    let node = retained_node(issuer)?;
     let node = node.lock().await;
     let sm = node.sm.as_ref().ok_or("issuer store missing")?;
     let store = sm.0.lock().map_err(|_| "issuer store poisoned")?;
@@ -339,7 +347,7 @@ async fn stale_tail(
         }
     }
     let advanced = advance_tail(issuer, root).await?;
-    release.send(()).map_err(|_| "stale-tail barrier lost")?;
+    release.send(()).map_err(|()| "stale-tail barrier lost")?;
     let reply = request.await;
     let e = run.original();
     if reply != Reply::StaleTail {
@@ -354,7 +362,7 @@ async fn stale_tail(
     {
         return Err("stale-tail no-write evidence differed");
     }
-    let retained = retained_node(issuer).await?;
+    let retained = retained_node(issuer)?;
     let node = retained.lock().await;
     let rows = stored(&node, advanced.index + 2)?;
     if rows.last().map(|(p, _)| *p) != Some(advanced) {
@@ -375,7 +383,7 @@ async fn confirm_replication(run: &Run, position: LogPos, address: SocketAddr) -
     if run.admission_progress() != Some((Phase::Strict, Some(position))) {
         return Err("learner did not durably cross E and apply L");
     }
-    let retained = retained_node(run.job).await?;
+    let retained = retained_node(run.job)?;
     let node = retained.lock().await;
     let rows = stored(&node, position.index + 1)?;
     if !rows.iter().any(|(p, _)| *p == run.original()) {
@@ -423,7 +431,7 @@ async fn complete(
         return Err("same-address overlap did not refuse before SDK");
     }
     controller.hooks.suppress_success.store(true, Relaxed);
-    release.send(()).map_err(|_| "pending barrier lost")?;
+    release.send(()).map_err(|()| "pending barrier lost")?;
     let reply = admit.await;
     let lost = *controller.hooks.lost_reply.lock().unwrap();
     let Some(Reply::Applied(position, applied_address)) = lost else {
@@ -518,7 +526,7 @@ async fn campaign(
     if issuer_membership(issuer).await?.0 != position {
         return Err("issuer did not retain exact admission membership");
     }
-    let retained = retained_node(issuer).await?;
+    let retained = retained_node(issuer)?;
     let node = retained.lock().await;
     let rows = stored(&node, position.index + 2)?;
     let found = rows

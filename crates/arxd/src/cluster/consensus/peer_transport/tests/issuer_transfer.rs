@@ -483,6 +483,10 @@ mod issuer_refusals {
             run_with(stop, expected_stages, false).await;
         }
 
+        #[expect(
+            clippy::too_many_lines,
+            reason = "The receiver, transport, and custody fixtures stay in the same scope through the staged revocation and final proof checks"
+        )]
         async fn run_with(
             stop: Option<ReceiveStage>,
             expected_stages: &[ReceiveStage],
@@ -515,7 +519,8 @@ mod issuer_refusals {
                 KeyPair::try_from(custody::Wipe(ca.private_marker()).0.as_slice()).unwrap(),
             )
             .unwrap();
-            let seconds = (now / 1000) as i64;
+            let unix_seconds = now / 1000;
+            let seconds = i64::try_from(unix_seconds).unwrap();
             let client = Fixture::issue(&issuer, CLUSTER, 1, seconds - 60, seconds + 3600);
             let mut learner = LearnerCustody::create(&owner, &wrap, &staging).unwrap();
             let csr = ProvenCsr::parse(&learner.seal(CLUSTER, ca.fingerprint()).unwrap()).unwrap();
@@ -599,7 +604,7 @@ mod issuer_refusals {
                     custody: learner,
                     expected,
                     leaf,
-                    time: Arc::new(pki::FixedTime(seconds as u64)),
+                    time: Arc::new(pki::FixedTime(unix_seconds)),
                 },
                 &sm,
                 sample,
@@ -787,6 +792,10 @@ mod issuer_refusals {
             }
         }
 
+        #[expect(
+            clippy::too_many_lines,
+            reason = "The child keeps the live history, transports, and disk fault observations together until the subprocess exits"
+        )]
         async fn history_receiver_child(base: &std::path::Path, case: &str) {
             // The connection is to this process's own listener. Use the
             // host-local private address so the unchanged production route
@@ -819,7 +828,8 @@ mod issuer_refusals {
                 KeyPair::try_from(ca_key.0.as_slice()).unwrap(),
             )
             .unwrap();
-            let seconds = (now / 1000) as i64;
+            let unix_seconds = now / 1000;
+            let seconds = i64::try_from(unix_seconds).unwrap();
             let client = Fixture::issue(&issuer, CLUSTER, 1, seconds - 60, seconds + 3600);
             let mut learner = LearnerCustody::create(&owner, &wrap, &stage).unwrap();
             let csr = ProvenCsr::parse(&learner.seal(CLUSTER, ca.fingerprint()).unwrap()).unwrap();
@@ -943,7 +953,7 @@ mod issuer_refusals {
                     custody: learner,
                     expected,
                     leaf,
-                    time: Arc::new(pki::FixedTime(seconds as u64)),
+                    time: Arc::new(pki::FixedTime(unix_seconds)),
                 },
                 &sm,
                 sample,
