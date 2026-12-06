@@ -1,3 +1,4 @@
+use std::ffi::CStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -17,7 +18,7 @@ use arx_guest::compose_backup::{
     verify_pinned_sqlite, verify_portable_sqlite_file,
 };
 
-use super::{POLL_INTERVAL, bounded_read, effective_uid, invalid};
+use super::{POLL_INTERVAL, bounded_read, effective_uid, filesystem_stat, invalid, numeric_kill};
 
 // ---------------------------------------------------------------------------
 // Compose engine and storage. Everything below is **unverified on real
@@ -169,8 +170,8 @@ impl CommandRunner for DockerRunner {
         };
         let Some(status) = status else {
             if let Ok(group) = libc::pid_t::try_from(child.id()) {
-                // SAFETY: the unreaped child leads this process group.
-                unsafe { libc::kill(-group, libc::SIGKILL) };
+                // The unreaped child leads this process group.
+                let _ = numeric_kill(-group);
             }
             let _ = child.kill();
             let _ = child.wait();
@@ -340,10 +341,7 @@ impl compose::routing::NginxController for LinuxNginx {
     }
 
     fn remove_staging(&mut self) {
-        // SAFETY: held directory and fixed NUL-terminated basename.
-        unsafe {
-            libc::unlinkat(self.0.as_raw_fd(), c"nginx.conf.next".as_ptr(), 0);
-        }
+        let _ = unlink_file_at(self.0.as_fd(), c"nginx.conf.next");
     }
 
     fn run_fixed(&mut self, argv: &[&str]) -> bool {
@@ -392,12 +390,7 @@ impl compose::routing::NginxController for LinuxNginx {
                 .map(|_| ())
                 .map_err(|_| failed)
         } else {
-            // SAFETY: fixed basename in the held directory.
-            if unsafe { libc::unlinkat(self.0.as_raw_fd(), c"nginx.conf".as_ptr(), 0) } == 0 {
-                Ok(())
-            } else {
-                Err(failed)
-            }
+            unlink_file_at(self.0.as_fd(), c"nginx.conf").map_err(|_| failed)
         }
     }
 }
@@ -800,8 +793,8 @@ impl ComposeStore for LinuxComposeStore {
                 }
                 if Instant::now() >= hard_deadline {
                     if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
-                        // SAFETY: child leads its own process group and has not been reaped.
-                        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                        // The unreaped child leads this process group.
+                        let _ = numeric_kill(-pgid);
                     }
                     let _ = child.kill();
                     let _ = child.wait();
@@ -843,8 +836,7 @@ impl ComposeStore for LinuxComposeStore {
             }
             for suffix in ["-wal", "-shm", "-journal"] {
                 if let Ok(cname) = component(&format!("{final_name}{suffix}")) {
-                    // SAFETY: staging_dir is a live directory descriptor.
-                    unsafe { libc::unlinkat(staging_dir.as_raw_fd(), cname.as_ptr(), 0) };
+                    let _ = unlink_file_at(staging_dir.as_fd(), &cname);
                 }
             }
             let final_file = File::from(
@@ -866,10 +858,7 @@ impl ComposeStore for LinuxComposeStore {
                 .sync_all()
                 .map_err(|_| BackupHelperError::StoreFailed)?;
             drop(final_file);
-            // SAFETY: staging_dir is a live directory descriptor.
-            if unsafe { libc::fsync(staging_dir.as_raw_fd()) } != 0 {
-                return Err(BackupHelperError::StoreFailed);
-            }
+            sync_directory(staging_dir.as_fd()).map_err(|_| BackupHelperError::StoreFailed)?;
             verify_portable_sqlite_file(&dst_path, max_bytes)
         })();
 
@@ -970,38 +959,52 @@ impl ComposeStore for LinuxComposeStore {
         let dir = self.backup_staging_dir().map_err(|_| StoreError)?;
         let name = format!("{operation_id}.sqlite3");
         let cname = component(&name).map_err(|_| StoreError)?;
-        // SAFETY: dir is a live root-owned staging dir fd and cname is NUL-terminated.
-        let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), cname.as_ptr(), 0) };
-        if rc == 0 {
-            let _ = unsafe { libc::fsync(dir.as_raw_fd()) };
-            Ok(true)
-        } else {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::NotFound {
-                Ok(false)
-            } else {
-                Err(StoreError)
+        match unlink_file_at(dir.as_fd(), &cname) {
+            Ok(()) => {
+                let _ = sync_directory(dir.as_fd());
+                Ok(true)
             }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(StoreError),
         }
     }
 }
 
 fn dup_above_cloexec(fd: BorrowedFd<'_>, min_fd: libc::c_int) -> io::Result<OwnedFd> {
     // SAFETY: fd is a live descriptor and F_DUPFD_CLOEXEC returns a fresh fd >= min_fd.
-    let dup = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, min_fd) };
-    if dup < 0 {
-        return Err(io::Error::last_os_error());
+    unsafe {
+        let dup = libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, min_fd);
+        if dup < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedFd::from_raw_fd(dup))
     }
-    // SAFETY: dup is a fresh descriptor owned by this caller.
-    Ok(unsafe { OwnedFd::from_raw_fd(dup) })
 }
 
 fn unlink_staging_artifacts(dir: BorrowedFd<'_>, leaf_name: &str) {
     for suffix in ["", "-wal", "-shm", "-journal"] {
         if let Ok(cname) = component(&format!("{leaf_name}{suffix}")) {
-            // SAFETY: dir is a live directory descriptor and cname is NUL-terminated.
-            unsafe { libc::unlinkat(dir.as_raw_fd(), cname.as_ptr(), 0) };
+            let _ = unlink_file_at(dir, &cname);
         }
+    }
+}
+
+// Callers pass a fixed basename or one validated by component().
+fn unlink_file_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
+    // SAFETY: dir stays open and name is a live, NUL-terminated string.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn sync_directory(dir: BorrowedFd<'_>) -> io::Result<()> {
+    // SAFETY: dir stays open until fsync returns.
+    if unsafe { libc::fsync(dir.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -1019,20 +1022,20 @@ pub(super) fn open_at(
     mode: libc::mode_t,
 ) -> io::Result<OwnedFd> {
     let name = component(name)?;
-    // SAFETY: dir is a live descriptor and name a NUL-terminated component.
-    let fd = unsafe {
-        libc::openat(
+    // SAFETY: dir stays open, name is NUL-terminated, and a successful openat
+    // returns a fresh descriptor owned by the caller.
+    unsafe {
+        let fd = libc::openat(
             dir.as_raw_fd(),
             name.as_ptr(),
             flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             libc::c_uint::from(mode),
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
+        );
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedFd::from_raw_fd(fd))
     }
-    // SAFETY: openat returned a fresh descriptor owned by the caller.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// Opens an absolute path one component at a time from `/`. Every directory
@@ -1098,12 +1101,10 @@ pub(super) fn replace_at(
     let target = component(name)?;
     let temporary_name = format!(".{name}.tmp");
     let temporary = component(&temporary_name)?;
-    // SAFETY: dir is live and temporary a NUL-terminated component.
-    if unsafe { libc::unlinkat(dir.as_raw_fd(), temporary.as_ptr(), 0) } != 0 {
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::NotFound {
-            return Err(error);
-        }
+    if let Err(error) = unlink_file_at(dir, &temporary)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(error);
     }
     let mut file = File::from(open_at(
         dir,
@@ -1151,25 +1152,14 @@ pub(super) fn replace_at(
     let witness = match renamed {
         Ok(witness) => witness,
         Err(error) => {
-            // SAFETY: as above.
-            unsafe { libc::unlinkat(dir.as_raw_fd(), temporary.as_ptr(), 0) };
+            let _ = unlink_file_at(dir, &temporary);
             return Err(error);
         }
     };
-    // SAFETY: dir is a live descriptor.
-    if unsafe { libc::fsync(dir.as_raw_fd()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    sync_directory(dir)?;
     Ok(witness)
 }
 
 pub(super) fn is_tmpfs(dir: BorrowedFd<'_>) -> io::Result<bool> {
-    // SAFETY: fstatfs initializes the storage on success; dir stays open.
-    unsafe {
-        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-        if libc::fstatfs(dir.as_raw_fd(), stat.as_mut_ptr()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(stat.assume_init().f_type == libc::TMPFS_MAGIC)
-    }
+    Ok(filesystem_stat(dir)?.f_type == libc::TMPFS_MAGIC)
 }
