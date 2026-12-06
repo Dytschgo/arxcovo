@@ -279,6 +279,13 @@ red time.
   retention and gaps, sample and bucket coverage, and rounding. The HTTP
   route and response functions are outside the scope.
 
+  `dashboard-terminal-output` measures the pure `output_frames` projection in
+  `crates/arxd/src/dashboard/streams/terminal.rs` across two Windows shards.
+  The library judge is `dashboard::streams::`, which includes the existing
+  terminal protocol fixtures. The projection withholds output and exit codes
+  unless cleanup and execution identity are confirmed, chunks output on
+  UTF-8 boundaries within one shared byte budget, and reports truncation.
+
   `compose-layout` measures the fixed names and port calculation in
   `crates/arx-guest/src/compose/layout.rs` with `cargo test -p arx-guest
   --lib compose::layout::tests::` across two Linux shards. The label filter
