@@ -45,6 +45,14 @@ pub(crate) struct KvmDeviceEvidence {
 }
 
 impl KvmDeviceEvidence {
+    #[cfg(test)]
+    pub(super) fn fixture(owner: Owner, observed_since: Instant) -> Self {
+        Self {
+            owner,
+            observed_since,
+        }
+    }
+
     pub(crate) fn api_version(&self) -> i32 {
         KVM_API_VERSION
     }

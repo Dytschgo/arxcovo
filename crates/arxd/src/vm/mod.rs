@@ -24,6 +24,21 @@ pub mod guest;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[allow(dead_code, reason = "the Linux VM worker is not wired yet")]
 pub(crate) mod linux_kvm;
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
+#[allow(
+    dead_code,
+    reason = "the installed Linux TEST adapter is not wired yet"
+)]
+#[path = "linux_kvm/launch.rs"]
+mod linux_kvm_launch;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 #[allow(dead_code, reason = "the Linux VM worker is not wired yet")]
 mod linux_kvm_paused;

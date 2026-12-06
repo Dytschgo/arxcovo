@@ -12,6 +12,13 @@ use std::{num::NonZeroU64, time::Instant};
 mod clone;
 #[path = "linux_storage/preparation/ledger.rs"]
 mod preparation;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(super) use preparation::boot::BootFiles;
 
 #[cfg(all(
     target_os = "linux",

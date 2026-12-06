@@ -27,6 +27,9 @@ use std::{
 
 use super::provisioning::{PinnedEnrollment, owner_credentials};
 
+#[path = "boot.rs"]
+mod boot;
+
 const OPEN_LEAF: i32 = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
 const UNCONFIRMED: Denied = Denied(Refusal::CleanupUnconfirmed);
 

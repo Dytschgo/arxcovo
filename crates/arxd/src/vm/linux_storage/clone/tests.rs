@@ -43,6 +43,9 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
+#[path = "tests/launch.rs"]
+mod launch;
+
 const MIB: u64 = 1024 * 1024;
 const NOW: i64 = 1_800_000_000_000;
 const OWNER: &str = "fixture";
@@ -250,6 +253,7 @@ struct Custody {
     preparation: RefCell<Vec<Checkpoint>>,
     released_boot: Cell<Option<BootEpoch>>,
     preparation_root: Option<PathBuf>,
+    after_pin: RefCell<Option<(TestClock, ClockReading)>>,
     slot: RefCell<Option<(Allocation, ObjectIdentity, Vec<u8>)>>,
 }
 
@@ -540,6 +544,9 @@ impl PreparedStorage for Guard<'_> {
                     .verify(file, evidence.pin.size)
                     .map_err(|_| FIXTURE_REFUSED)?
             {
+                if let Some((clock, reading)) = self.custody.after_pin.borrow_mut().take() {
+                    *clock.0.lock().unwrap() = reading;
+                }
                 return Ok(());
             }
             return Err(FIXTURE_REFUSED);
@@ -622,6 +629,13 @@ fn key(nonce: u8) -> RequestId {
 }
 
 fn seal_fixture(controller: &VmController<TestClock>) -> (Id, PairSlots, [ArtifactEvidence; 2]) {
+    seal_with_pair(controller, |_| [1, 2].map(fixture_artifact))
+}
+
+fn seal_with_pair(
+    controller: &VmController<TestClock>,
+    produce_pair: impl FnOnce(PairSlots) -> [ArtifactEvidence; 2],
+) -> (Id, PairSlots, [ArtifactEvidence; 2]) {
     let build = BuildRequest {
         principal: OWNER,
         key: key(0),
@@ -655,17 +669,9 @@ fn seal_fixture(controller: &VmController<TestClock>) -> (Id, PairSlots, [Artifa
         slots.verification.disk,
         slots.verification.vars,
     ];
-    let evidence = [1, 2, 3, 4, 5].map(|tag| ArtifactEvidence {
-        identity: FileIdentity {
-            volume: 1,
-            file: [tag; 16],
-        },
-        directory: [6; 16],
-        pin: ArtifactPin {
-            size: 1,
-            sha256: [tag; 32],
-        },
-    });
+    let [disk, vars] = produce_pair(slots.pair);
+    let [seed, check_disk, check_vars] = [3, 4, 5].map(fixture_artifact);
+    let evidence = [disk, vars, seed, check_disk, check_vars];
     let entries: Vec<_> = staged
         .into_iter()
         .zip(evidence)
@@ -682,6 +688,20 @@ fn seal_fixture(controller: &VmController<TestClock>) -> (Id, PairSlots, [Artifa
         Status::Succeeded
     );
     (slots.id, slots.pair, pair)
+}
+
+fn fixture_artifact(tag: u8) -> ArtifactEvidence {
+    ArtifactEvidence {
+        identity: FileIdentity {
+            volume: 1,
+            file: [tag; 16],
+        },
+        directory: [6; 16],
+        pin: ArtifactPin {
+            size: 1,
+            sha256: [tag; 32],
+        },
+    }
 }
 
 #[test]
@@ -1377,7 +1397,9 @@ fn publish_fixture_pair(
     });
     assert_eq!(
         clone
-            .finish_preparation(writer, session, evidence, NOW)
+            .while_authorized(writer.enrollment, writer.held, |db| {
+                session.finish(db, clone.slots, evidence, None, || Ok(NOW))
+            })
             .unwrap(),
         Ok(())
     );
@@ -1734,7 +1756,12 @@ fn real_preparation_runner_gates_creation_and_disposes_through_the_storage_adapt
             )
             .unwrap();
         assert_eq!(workspace.held_metadata_permits.get(), 0);
-        assert!(prepared.disk.path.exists() && prepared.vars.path.exists());
+        assert!(
+            prepared
+                .pair()
+                .iter()
+                .all(|artifact| artifact.path.exists())
+        );
         drop(slot);
         assert_eq!(
             recover_interrupted(data.path(), key, &session),

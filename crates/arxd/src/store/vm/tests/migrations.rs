@@ -17,6 +17,7 @@ fn v14_upgrades_without_inventing_a_namespace_for_legacy_partials() -> Result<()
         )?
         .unwrap();
         compose::settle_backup_failed(db, &intent, "interrupted", true, false, NOW)?;
+        db.execute_batch(crate::store::vm::linux_committed::DROP_V20)?;
         db.execute_batch(crate::store::vm::linux_test::DROP_V19)?;
         db.execute_batch(static_vm::DROP_V18)?;
         db.execute_batch(

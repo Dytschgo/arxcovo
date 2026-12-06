@@ -24,6 +24,50 @@ pub enum NativeRefusal {
     InstallerDeadlineExpired,
 }
 
+/// Native host families, independent of enrollment and launch authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeHostBackend {
+    WindowsWhpx,
+    LinuxKvm,
+    /// Reserved for a future QEMU/HVF or Virtualization.framework backend.
+    MacOsPending,
+    Unsupported,
+}
+
+impl NativeHostBackend {
+    #[must_use]
+    pub const fn current() -> Self {
+        if cfg!(all(windows, target_arch = "x86_64")) {
+            Self::WindowsWhpx
+        } else if cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(target_env = "gnu", target_env = "musl")
+        )) {
+            Self::LinuxKvm
+        } else if cfg!(target_os = "macos") {
+            Self::MacOsPending
+        } else {
+            Self::Unsupported
+        }
+    }
+
+    // VmRuntimeProfile carries Windows paths, an owner SID and a Windows
+    // manifest. Linux TEST runs its own enrolled preflight.
+    fn candidate_refusal(self, enabled: bool) -> NativeRefusal {
+        if !enabled {
+            return NativeRefusal::Disabled;
+        }
+        match self {
+            Self::WindowsWhpx => NativeRefusal::QualificationMissing,
+            Self::LinuxKvm | Self::MacOsPending | Self::Unsupported => {
+                NativeRefusal::UnsupportedPlatform
+            }
+        }
+    }
+}
+
 pub enum NativeCapability {
     Unavailable(NativeRefusal),
     Qualified(LaunchAuthority),
@@ -153,14 +197,8 @@ impl<'a> CandidateRuntime<'a> {
     }
 
     pub fn capability(&self) -> NativeCapability {
-        let reason = if !self.profile.is_some_and(VmRuntimeProfile::enabled) {
-            NativeRefusal::Disabled
-        } else if !cfg!(all(windows, target_arch = "x86_64")) {
-            NativeRefusal::UnsupportedPlatform
-        } else {
-            NativeRefusal::QualificationMissing
-        };
-        NativeCapability::Unavailable(reason)
+        let enabled = self.profile.is_some_and(VmRuntimeProfile::enabled);
+        NativeCapability::Unavailable(NativeHostBackend::current().candidate_refusal(enabled))
     }
 
     /// A fixture copy receipt has no offline launch or native file authority.
@@ -199,6 +237,24 @@ impl<'a> CandidateRuntime<'a> {
         }
     }
 }
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[allow(
+    dead_code,
+    reason = "the installed Linux TEST adapter is not wired yet"
+)]
+pub(super) mod linux_test;
+
+#[allow(
+    dead_code,
+    reason = "native TEST lifecycle adapters are enrolled separately"
+)]
+pub(super) mod test_backend;
 
 /// Diagnostic checks can describe absent evidence but cannot issue authority.
 #[derive(Default)]
@@ -674,6 +730,66 @@ pub(crate) mod publication;
 mod tests {
     use super::{NativeRefusal, fresh_observation};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn backend_detection_preserves_windows_admission_and_keeps_native_dispatch_closed() {
+        use super::{CandidateRuntime, NativeCapability, NativeHostBackend, NativeMutation};
+
+        for (backend, enabled_refusal) in [
+            (
+                NativeHostBackend::WindowsWhpx,
+                NativeRefusal::QualificationMissing,
+            ),
+            (
+                NativeHostBackend::LinuxKvm,
+                NativeRefusal::UnsupportedPlatform,
+            ),
+            (
+                NativeHostBackend::MacOsPending,
+                NativeRefusal::UnsupportedPlatform,
+            ),
+            (
+                NativeHostBackend::Unsupported,
+                NativeRefusal::UnsupportedPlatform,
+            ),
+        ] {
+            assert_eq!(backend.candidate_refusal(false), NativeRefusal::Disabled);
+            assert_eq!(backend.candidate_refusal(true), enabled_refusal);
+        }
+
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        assert_eq!(NativeHostBackend::current(), NativeHostBackend::WindowsWhpx);
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(target_env = "gnu", target_env = "musl")
+        ))]
+        assert_eq!(NativeHostBackend::current(), NativeHostBackend::LinuxKvm);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            NativeHostBackend::current(),
+            NativeHostBackend::MacOsPending
+        );
+
+        let candidate = CandidateRuntime::new(None);
+        assert!(matches!(
+            candidate.capability(),
+            NativeCapability::Unavailable(NativeRefusal::Disabled)
+        ));
+        assert_eq!(
+            candidate.dispatch::<()>(NativeMutation::Boot, |_| panic!(
+                "native dispatch is closed"
+            )),
+            Err(NativeRefusal::Disabled)
+        );
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn configured_windows_enrollment_still_needs_native_qualification() {
+        crate::vm::test_issuer::tests::assert_admission_closed();
+    }
 
     #[test]
     fn fresh_observation_accepts_only_the_inclusive_age_window() {

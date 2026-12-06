@@ -1174,9 +1174,20 @@ pub(super) fn block(
     read_only: bool,
     backing: Option<Value>,
 ) {
+    block_path(args, driver, node, path.as_str(), read_only, backing);
+}
+
+pub(super) fn block_path(
+    args: &mut Vec<String>,
+    driver: &str,
+    node: &str,
+    path: &str,
+    read_only: bool,
+    backing: Option<Value>,
+) {
     let mut spec = json!({
         "driver": driver, "node-name": node, "read-only": read_only,
-        "file": { "driver": "file", "filename": path.as_str(), "read-only": read_only },
+        "file": { "driver": "file", "filename": path, "read-only": read_only },
     });
     if let Some(backing) = backing {
         spec["backing"] = backing;
