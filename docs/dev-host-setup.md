@@ -544,21 +544,22 @@ This historical verification recipe is superseded. For current owner-profile qua
 
 1. Confirm `whoami` identifies the installing owner's eligible account and an elevated/admin operation is refused. Confirm the configured folder permissions and resource limits.
 2. Check `qemu-system-x86_64 --version`, `qemu-system-x86_64 -accel help` and `qemu-img --version`. Then exercise an isolated disposable WHPX boot; an accelerator appearing in a help list does not establish that it runs.
-3. From Claude Code through MCP, list host capabilities and run `cargo --version` under the installing owner's eligible account. Confirm the activity feed records the caller identity, selected execution identity and outcome. Install the Rust toolchain for that account if needed through the owner's setup path.
+3. From Claude Code through MCP, list host capabilities and run `cargo --version` under the installing owner's eligible account. Confirm the activity feed records the caller identity, selected execution identity, outcome, and cleanup evidence. Install the Rust toolchain for that account if needed through the owner's setup path.
 4. Before guest workload execution, verify the TEST network cannot reach the home LAN or host management plane, while permitted guest-to-guest paths work. Verify the agent command and guest channels do not bypass these fences.
 5. Exercise real Windows/Ubuntu creation, guest commands, snapshot break/restore, expiry cleanup, disk-cap rejection and RAM/CPU reserve rejection. Observe actual process memory and disk allocation. Leave every unexercised path labelled **unverified on real hardware**.
 
 Sources: [QEMU WHPX prerequisites](https://www.qemu.org/docs/master/system/whpx.html), [Microsoft virtualization hardware requirements](https://learn.microsoft.com/windows-server/virtualization/hyper-v/host-hardware-requirements).
 
-## Owner-authorized M2 setup on this PC (2026-11-18; historical evidence, superseded by ADR 0094)
+## Owner-authorized M2 setup on this PC (2026-11-18; historical, superseded by the 2026-11-23 update and ADR 0094)
+
+Historical record of the original 2026-11-18 checklist (superseded — do not follow the dedicated-account steps below for current owner-profile setup):
 
 Dylan has designated this Windows PC for applicable M2 native acceptance. Before
 agents run it, the owner must complete this short subset of the checklist above:
 
-- Use the installing owner's eligible, non-elevated login for supported owner
-  profile setup and execution. Do not create a dedicated `Arxcovo` build
-  account. Root/elevated workload refusals remain in force.
-- Create `D:\ArxcovoData` for test data, builds and evidence; grant the owner
+- Create the dedicated `Arxcovo` Standard account, outside Administrators and
+  Hyper-V Administrators. Keep its password out of chat and logs.
+- Create `D:\ArxcovoData` for test data, builds and evidence; grant the account
   modify access there without broad D: or personal-folder access.
 - Configure and verify a 200 GiB aggregate disk cap with at least 50 GiB free on D:,
   reserving 16 GiB RAM and half the logical CPUs for the owner. A folder name or
@@ -567,16 +568,22 @@ agents run it, the owner must complete this short subset of the checklist above:
   installation or required logon rights are owner steps once the verified installer
   is ready; do not make speculative service/privilege changes.
 
-The coordinator sent this checklist to Dylan before any native run. Its
-dedicated-account setup requirement is superseded by ADR 0094; account existence
-and enforcement remain unverified, and no owner credentials were requested.
-Run current owner-profile acceptance as the installing owner's eligible,
-non-elevated login after preflight; do not fall back to a service or elevated
-identity. All task data, build output and TMP/TEMP are on D:. QEMU/WHPX and official
+The coordinator sent this checklist to Dylan before any native run. Account
+existence and enforcement remain unverified; no owner credentials were requested.
+Run acceptance only as that account after preflight; no fallback to the owner's
+login. All task data, build output and TMP/TEMP are on D:. QEMU/WHPX and official
 Windows/Ubuntu guest media are later M4 requirements, unnecessary for M2 alone.
 Linux-specific A7/A11 sudo/NNP and A12 need a qualifying Linux host and remain
 hardware-pending. Existing Lab Manager paths/state and agent-windows-test stay
 untouched. No admin or native acceptance action has been performed here.
+
+**Current policy ([ADR 0094](adr/0094-installing-owner-execution-accounts.md)):**
+The dedicated-account requirement above is retired for supported owner profiles.
+Run current M2 owner-profile acceptance as the installing owner's eligible,
+non-elevated login after preflight, verifying truthful identity and cleanup
+evidence in the activity feed. Root and elevated workload refusals remain in
+force, and an unavailable or mismatched owner executor must not fall back to a
+service or elevated identity.
 
 ## G3 host preparation and elevation
 
