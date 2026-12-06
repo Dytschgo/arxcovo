@@ -397,6 +397,12 @@ pub fn main(args: &[OsString]) -> i32 {
     {
         return cluster_control::run(args);
     }
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|value| value == "service")
+        && args.get(1).is_some_and(|value| value == "linux-test")
+    {
+        return linux_test::run(args);
+    }
     let Ok(cmd) = parse(args) else {
         eprintln!("arxd: usage");
         return 2;
@@ -627,7 +633,16 @@ impl OwnerOps for NativeOps {
                 l,
                 c,
                 a,
-                |new| linux_cluster_preflight(l, new),
+                |new| {
+                    // Linux vets the cluster file and layout as Child::spawn would at start.
+                    #[cfg(target_os = "linux")]
+                    if let Some(launch) = new.cluster() {
+                        return super::cluster_runtime::Child::preflight(launch, l, new)
+                            .map_err(|_| Error::Config);
+                    }
+                    let _ = new;
+                    Ok(())
+                },
                 super::owner_unix::execute,
             )?)
         })
@@ -682,16 +697,9 @@ impl OwnerOps for NativeOps {
         }
     }
 }
-/// Linux vets the cluster file and layout as `Child::spawn` would at start.
-#[cfg(all(not(test), unix))]
-fn linux_cluster_preflight(l: &Layout, new: &ServiceConfig) -> Result<(), Error> {
-    #[cfg(target_os = "linux")]
-    if let Some(launch) = new.cluster() {
-        return super::cluster_runtime::Child::preflight(launch, l, new).map_err(|_| Error::Config);
-    }
-    let _ = (l, new);
-    Ok(())
-}
+#[cfg(any(target_os = "linux", test))]
+#[doc(hidden)]
+pub mod linux_test;
 
 #[cfg(test)]
 mod tests;
