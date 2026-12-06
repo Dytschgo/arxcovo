@@ -1279,6 +1279,10 @@ mod fixture_files {
                 permissions.set_mode(permissions.mode() | 0o200);
             }
             #[cfg(windows)]
+            #[allow(
+                clippy::permissions_set_readonly_false,
+                reason = "Windows clears only the read-only attribute"
+            )]
             permissions.set_readonly(false);
             fs::set_permissions(path, permissions)?;
         }
