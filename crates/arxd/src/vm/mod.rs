@@ -21,6 +21,7 @@ pub use host_registry::{calm_life_image_cli, registry_import_cli};
 pub mod console;
 mod controller;
 pub mod guest;
+pub(crate) mod linux_cgroup_spawn;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[allow(dead_code, reason = "the Linux VM worker is not wired yet")]
 pub(crate) mod linux_kvm;
