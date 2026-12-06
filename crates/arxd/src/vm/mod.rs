@@ -27,6 +27,7 @@ pub(crate) mod linux_kvm;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 #[allow(dead_code, reason = "the Linux VM worker is not wired yet")]
 mod linux_kvm_paused;
+pub(crate) mod linux_kvm_worker;
 #[cfg(any(
     test,
     all(
