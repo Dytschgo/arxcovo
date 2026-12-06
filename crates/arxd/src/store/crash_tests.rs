@@ -203,7 +203,7 @@ fn assert_hot_journal_db_recovered(store: &Activity, ids: [i64; 3]) {
     assert_eq!(
         db.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
             .unwrap(),
-        5
+        6
     );
     assert_eq!(
         db.pragma_query_value::<String, _>(None, "journal_mode", |r| r.get(0))

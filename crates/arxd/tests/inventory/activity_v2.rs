@@ -256,7 +256,7 @@ fn v1_migration_is_lossless_and_failure_is_atomic() {
             assert_eq!(
                 db.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
                     .unwrap(),
-                5
+                6
             );
             let p = page(&store, &args(50, None, true));
             assert_eq!(p.activities.len(), 2);
@@ -496,21 +496,56 @@ async fn sdk_http_and_real_stdio_activity_visibility_storage_failures_and_bounds
 
 #[test]
 fn extra_or_missing_columns_refuse_without_exposing_values() {
-    for sql in [
-        "ALTER TABLE activity ADD COLUMN SECRET_MARKER TEXT",
-        "ALTER TABLE activity DROP COLUMN reason",
+    const PRINCIPAL: &str = "test-agent";
+    const EXTRA_COLUMN: &str = "SECRET_MARKER";
+
+    for (sql, column, present) in [
+        (
+            "ALTER TABLE activity ADD COLUMN SECRET_MARKER TEXT",
+            EXTRA_COLUMN,
+            true,
+        ),
+        // The v6 receipt CHECKs that reference reason belong to identity_mode.
+        (
+            "ALTER TABLE activity DROP COLUMN identity_mode",
+            "identity_mode",
+            false,
+        ),
     ] {
         let dir = private_dir();
         let store = Activity::open(dir.path()).unwrap();
-        let read = store.start("test-agent", "list_activity").unwrap();
-        db(dir.path()).execute_batch(sql).unwrap();
-        assert!(
-            store
-                .list("test-agent", read, &args(20, None, true))
-                .is_err()
+        let read = store.start(PRINCIPAL, "list_activity").unwrap();
+        let db = db(dir.path());
+        assert_eq!(
+            db.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
+                .unwrap(),
+            6
         );
+        db.execute_batch(sql).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('activity') WHERE name=?1)",
+                [column],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap(),
+            present
+        );
+        drop(db);
+
+        let live_error = store
+            .list(PRINCIPAL, read, &args(20, None, true))
+            .unwrap_err();
         drop(store);
-        assert!(Activity::open(dir.path()).is_err());
+        let Err(reopen_error) = Activity::open(dir.path()) else {
+            panic!("malformed activity store reopened");
+        };
+        for error in [live_error, reopen_error] {
+            assert_eq!(format!("{error:#}"), "invalid activity schema");
+            let diagnostic = format!("{error:?}");
+            assert!(!diagnostic.contains(EXTRA_COLUMN));
+            assert!(!diagnostic.contains(PRINCIPAL));
+        }
     }
 }
 
@@ -728,7 +763,7 @@ fn v3_development_constraints_and_v2_migration_preserve_identity_sequence() {
     assert_eq!(
         db.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
             .unwrap(),
-        5
+        6
     );
     assert!(
         page(&store, &args(50, None, false))

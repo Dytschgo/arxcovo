@@ -11,6 +11,28 @@ mod account_choice_tests;
 mod crash_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod delegated_build_tests;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "installed Linux owner dispatch is dormant under ADR 0094"
+    )
+)]
+pub(crate) mod linux_owner;
+
+const RETAIN_READ_ACTIVITY: &str = "DELETE FROM activity
+    WHERE class='read' AND identity_mode IS NOT 'installed_linux_owner'
+        AND id NOT IN (SELECT id FROM activity WHERE class='read'
+            AND identity_mode IS NOT 'installed_linux_owner' AND id NOT IN (SELECT activity_id FROM delegated_build)
+            ORDER BY id DESC LIMIT 200)
+        AND id NOT IN (SELECT activity_id FROM delegated_build)";
+
+// Keep the rejection visible to include_reads while retaining it separately
+// from ordinary reads. A delayed completion takes one of the 200 slots.
+const RETAIN_LINUX_OWNER_REJECTIONS: &str = "DELETE FROM activity
+    WHERE identity_mode='installed_linux_owner' AND outcome='rejected'
+        AND id NOT IN (SELECT id FROM activity WHERE identity_mode='installed_linux_owner' AND outcome='rejected'
+            ORDER BY (id=?1) DESC,id DESC LIMIT 200)";
 
 /// Memory-only cache of released discovery response metadata.
 #[derive(Clone)]
@@ -107,7 +129,7 @@ impl Activity {
                     [hex::encode(random)],
                 )?;
             }
-            1..=5 => {}
+            1..=6 => {}
             _ => anyhow::bail!("unsupported local state version"),
         }
         read_host_id(tx)?;
@@ -125,7 +147,7 @@ impl Activity {
         if version < 3 {
             tx.execute_batch("ALTER TABLE activity ADD COLUMN identity_mode TEXT CHECK(identity_mode IS NULL OR (typeof(identity_mode)='text' AND identity_mode IN ('dedicated_account','development_current_user'))) CHECK(identity_mode IS NOT 'development_current_user' OR (observed_kind IS NULL AND observed_id IS NULL AND observed_gid IS NULL AND rights IS NULL AND (elevation IS NULL OR elevation=0) AND (integrity_rid IS NULL OR integrity_rid=8192) AND (observation_point IS NULL OR observation_point='pre_exec') AND (tree_boundary IS NULL OR tree_boundary='windows_job'))); PRAGMA user_version=3;")?;
         }
-        if version < 5 {
+        if version < 6 {
             validate_columns(tx)?;
             // SQLite cannot widen a CHECK in place. Rebuild transactionally,
             // copying every historical value and the deleted-row sequence.
@@ -133,7 +155,7 @@ impl Activity {
                 "DROP INDEX activity_visibility; ALTER TABLE activity RENAME TO activity_previous;",
             )?;
             tx.execute_batch(&schema())?;
-            tx.execute_batch("ALTER TABLE activity ADD COLUMN identity_mode TEXT CHECK(identity_mode IS NULL OR (typeof(identity_mode)='text' AND identity_mode IN ('dedicated_account','development_current_user','current_user'))) CHECK(identity_mode NOT IN ('development_current_user','current_user') OR (observed_kind IS NULL AND observed_id IS NULL AND observed_gid IS NULL AND rights IS NULL AND (elevation IS NULL OR elevation=0) AND (integrity_rid IS NULL OR integrity_rid=8192) AND (observation_point IS NULL OR observation_point='pre_exec') AND (tree_boundary IS NULL OR tree_boundary='windows_job')));")?;
+            tx.execute_batch(linux_owner::IDENTITY_MODE_DDL)?;
             let mut columns = vec![
                 "id",
                 "principal",
@@ -146,7 +168,7 @@ impl Activity {
             ];
             columns.extend(FIELDS.iter().map(|(name, _)| *name));
             let columns = columns.join(",");
-            tx.execute_batch(&format!("INSERT INTO activity({columns}) SELECT {columns} FROM activity_previous; INSERT INTO sqlite_sequence(name,seq) SELECT 'activity',seq FROM sqlite_sequence WHERE name='activity_previous' AND NOT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='activity'); UPDATE sqlite_sequence SET seq=max(seq,coalesce((SELECT seq FROM sqlite_sequence WHERE name='activity_previous'),0)) WHERE name='activity'; DROP TABLE activity_previous; PRAGMA user_version=5;"))?;
+            tx.execute_batch(&format!("INSERT INTO activity({columns}) SELECT {columns} FROM activity_previous; INSERT INTO sqlite_sequence(name,seq) SELECT 'activity',seq FROM sqlite_sequence WHERE name='activity_previous' AND NOT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='activity'); UPDATE sqlite_sequence SET seq=max(seq,coalesce((SELECT seq FROM sqlite_sequence WHERE name='activity_previous'),0)) WHERE name='activity'; DROP TABLE activity_previous; PRAGMA user_version=6;"))?;
         }
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS delegated_build(
@@ -346,6 +368,9 @@ impl Activity {
     /// Returns an error if the tool or principal is invalid or the record cannot
     /// be persisted.
     pub fn start_execution(&self, principal: &str, tool: &str, mode: IdentityMode) -> Result<i64> {
+        if mode == IdentityMode::InstalledLinuxOwner {
+            anyhow::bail!("installed Linux owner requires authenticated activity");
+        }
         self.start_typed(principal, Tool::parse(tool)?, false, Some(mode))
     }
 
@@ -398,7 +423,11 @@ impl Activity {
 
     fn retain_activity(tx: rusqlite::Transaction<'_>) -> Result<i64> {
         let id = tx.last_insert_rowid();
-        tx.execute_batch("DELETE FROM activity WHERE class='read' AND id NOT IN (SELECT id FROM activity WHERE class='read' AND id NOT IN (SELECT activity_id FROM delegated_build) ORDER BY id DESC LIMIT 200) AND id NOT IN (SELECT activity_id FROM delegated_build); DELETE FROM activity WHERE class<>'read' AND NOT (actor_kind='owner' AND outcome='started') AND id NOT IN (SELECT id FROM activity WHERE class<>'read' AND id NOT IN (SELECT activity_id FROM delegated_build) ORDER BY id DESC LIMIT 1000) AND id NOT IN (SELECT activity_id FROM delegated_build);")?;
+        tx.execute(RETAIN_READ_ACTIVITY, [])?;
+        tx.execute_batch("DELETE FROM activity WHERE class<>'read'
+                AND NOT (outcome='started' AND (actor_kind='owner' OR identity_mode IS 'installed_linux_owner'))
+                AND id NOT IN (SELECT id FROM activity WHERE class<>'read' AND id NOT IN (SELECT activity_id FROM delegated_build) ORDER BY id DESC LIMIT 1000)
+                AND id NOT IN (SELECT activity_id FROM delegated_build);")?;
         check_size(&tx)?;
         tx.commit()?;
         Ok(id)
@@ -418,6 +447,24 @@ impl Activity {
     /// Returns an error if the outcome or metadata is invalid or the activity is
     /// not in the started state.
     pub fn finish_typed(&self, id: i64, outcome: Outcome, metadata: &Metadata) -> Result<()> {
+        if metadata.identity_mode == Some(IdentityMode::InstalledLinuxOwner) {
+            anyhow::bail!("installed Linux owner requires authenticated activity");
+        }
+        self.finish_matching(
+            id,
+            outcome,
+            metadata,
+            "outcome='started' AND identity_mode IS NOT 'installed_linux_owner'",
+        )
+    }
+
+    fn finish_matching(
+        &self,
+        id: i64,
+        outcome: Outcome,
+        metadata: &Metadata,
+        predicate: &str,
+    ) -> Result<()> {
         if outcome == Outcome::Started {
             anyhow::bail!("invalid completion");
         }
@@ -427,8 +474,7 @@ impl Activity {
             .lock()
             .map_err(|_| anyhow::anyhow!("activity unavailable"))?;
         let tx = db.transaction()?;
-        let changed =
-            Self::update_completion(&tx, id, outcome, metadata, "outcome='started'", &[])?;
+        let changed = Self::update_completion(&tx, id, outcome, metadata, predicate, &[])?;
         if changed != 1 {
             anyhow::bail!("activity completion refused");
         }
@@ -446,15 +492,16 @@ impl Activity {
     ) -> Result<usize> {
         // The mode recorded at start is authoritative; completion cannot relabel it.
         if let Some(mode) = metadata.identity_mode {
-            let current: Option<String> = tx
+            let matches_start: Option<bool> = tx
                 .query_row(
-                    "SELECT identity_mode FROM activity WHERE id=?1",
-                    [id],
+                    "SELECT identity_mode IS ?2 OR
+                         (identity_mode IS NULL AND ?2 <> 'installed_linux_owner')
+                     FROM activity WHERE id=?1",
+                    params![id, mode.as_str()],
                     |r| r.get(0),
                 )
-                .optional()?
-                .flatten();
-            if current.is_some_and(|c| c != mode.as_str()) {
+                .optional()?;
+            if matches_start == Some(false) {
                 anyhow::bail!("activity completion refused");
             }
         }
@@ -481,7 +528,12 @@ impl Activity {
             .join(",");
         let changed = tx.execute(&format!("UPDATE activity SET outcome=?,finished_at_ms=?,class=CASE WHEN ?1='rejected' THEN 'read' ELSE class END,{assignments} WHERE id=? AND {predicate}"), rusqlite::params_from_iter(values))?;
         if changed == 1 {
-            tx.execute("DELETE FROM activity WHERE class='read' AND id NOT IN (SELECT id FROM activity WHERE class='read' AND id NOT IN (SELECT activity_id FROM delegated_build) ORDER BY id DESC LIMIT 200) AND id NOT IN (SELECT activity_id FROM delegated_build)", [])?;
+            tx.execute(RETAIN_READ_ACTIVITY, [])?;
+            if outcome == Outcome::Rejected
+                && metadata.identity_mode == Some(IdentityMode::InstalledLinuxOwner)
+            {
+                tx.execute(RETAIN_LINUX_OWNER_REJECTIONS, [id])?;
+            }
             check_size(tx)?;
         }
         Ok(changed)
@@ -514,7 +566,8 @@ impl Activity {
             id,
             outcome,
             metadata,
-            "outcome IN ('started','interrupted') AND EXISTS (
+            "outcome IN ('started','interrupted') AND identity_mode IS NOT 'installed_linux_owner'
+             AND EXISTS (
                 SELECT 1 FROM delegated_build d WHERE d.activity_id=activity.id
                 AND d.forwarded=1 AND d.operation=? AND d.scope=?
             )",
@@ -752,7 +805,14 @@ impl Activity {
         .concat();
         // No arbitrary text/blob is ever loaded into Rust, even from a tampered DB.
         let columns = names.iter().map(|(n,_)| format!("CASE WHEN typeof({n})='text' AND length(CAST({n} AS BLOB))<=184 THEN {n} WHEN typeof({n}) IN ('null','integer') THEN {n} ELSE NULL END, typeof({n}), length(CAST({n} AS BLOB))")).collect::<Vec<_>>().join(",");
-        let mut stmt = db.prepare(&format!("SELECT {columns}, class IN ('read','action','lifecycle') FROM activity WHERE actor_kind='agent' AND principal=?1 AND id<?2 AND (?3=1 OR class<>'read') AND (?5 IS NULL OR id=?5) ORDER BY id DESC LIMIT ?4"))?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT {columns}, class IN ('read','action','lifecycle') AND
+                 (identity_mode IS NOT 'installed_linux_owner' OR
+                  class=CASE WHEN outcome='rejected' THEN 'read' ELSE 'action' END)
+             FROM activity WHERE actor_kind='agent' AND principal=?1 AND id<?2
+                 AND (?3=1 OR class<>'read') AND (?5 IS NULL OR id=?5)
+             ORDER BY id DESC LIMIT ?4"
+        ))?;
         let mut rows = stmt.query(params![
             principal,
             args.before_id.unwrap_or(read_id).min(read_id),
@@ -1156,6 +1216,7 @@ pub enum IdentityMode {
     DedicatedAccount,
     DevelopmentCurrentUser,
     CurrentUser,
+    InstalledLinuxOwner,
 }
 impl IdentityMode {
     #[must_use]
@@ -1164,6 +1225,7 @@ impl IdentityMode {
             Self::DedicatedAccount => "dedicated_account",
             Self::DevelopmentCurrentUser => "development_current_user",
             Self::CurrentUser => "current_user",
+            Self::InstalledLinuxOwner => "installed_linux_owner",
         }
     }
 }
@@ -1236,7 +1298,16 @@ impl ActivityRow {
         {
             anyhow::bail!("invalid activity record");
         }
-        self.metadata.validate()
+        self.metadata.validate()?;
+        if self.metadata.identity_mode == Some(IdentityMode::InstalledLinuxOwner) {
+            anyhow::ensure!(
+                self.started_at_ms.is_some()
+                    && (self.outcome == Outcome::Started) == self.finished_at_ms.is_none(),
+                "invalid Linux owner activity timestamps"
+            );
+            linux_owner::validate(self.tool, self.outcome, &self.metadata)?;
+        }
+        Ok(())
     }
 }
 #[derive(Debug, Serialize)]

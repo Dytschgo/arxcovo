@@ -19,7 +19,7 @@ const MIB: u64 = 1024 * 1024;
 const VM_SCHEMA_VERSION: i64 = 18;
 /// The shared activity store's `user_version` (crate-private in `store`),
 /// which must stay distinct from the VM store's.
-const ACTIVITY_SCHEMA_VERSION: i64 = 5;
+const ACTIVITY_SCHEMA_VERSION: i64 = 6;
 
 #[derive(Clone)]
 struct TestClock {

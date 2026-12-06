@@ -297,6 +297,9 @@ impl Execution {
             IdentityMode::CurrentUser => CURRENT_USER_CLAIM,
             IdentityMode::DevelopmentCurrentUser => CLAIM,
             IdentityMode::DedicatedAccount => "dedicated_account_setup_required",
+            IdentityMode::InstalledLinuxOwner => {
+                unreachable!("installed Linux owner is not a development executor")
+            }
         }
     }
     pub fn metadata(

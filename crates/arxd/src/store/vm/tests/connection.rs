@@ -181,7 +181,7 @@ fn general_and_service_profiles_keep_activity_schema() {
         assert_eq!(fs::read(&path).unwrap(), before);
         drop(open(dir.path()).unwrap());
         let db = open_sqlite(&path).unwrap();
-        assert_eq!(count(&db, "PRAGMA user_version", []).unwrap(), 5);
+        assert_eq!(count(&db, "PRAGMA user_version", []).unwrap(), 6);
         assert_eq!(
             count(
                 &db,

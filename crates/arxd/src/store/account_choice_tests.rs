@@ -200,33 +200,33 @@ fn empty_v1_deleted_row_sequence_survives_all_upgrades() {
     assert_eq!(
         db.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
             .unwrap(),
-        5
+        6
     );
 }
 
-/// The released v4 activity DDL: identical to v5 except that its actor CHECK
-/// admits only agents and the daemon.
-fn released_v4_ddl() -> String {
+/// Released v4/v5 activity DDL, before installed Linux owner provenance.
+pub(super) fn released_activity_ddl(version: u32) -> String {
     let v5_actor = "CHECK(actor_kind IN ('agent','daemon','owner')
         AND (actor_kind<>'daemon' OR principal='arxd')
         AND (actor_kind<>'owner' OR (principal='owner' AND tool='run_command' AND class='action')))";
     let v4_actor =
         "CHECK(actor_kind IN ('agent','daemon') AND (actor_kind<>'daemon' OR principal='arxd'))";
-    let current = schema();
-    assert_eq!(current.matches(v5_actor).count(), 1);
+    let mut current = schema();
+    if version == 4 {
+        assert_eq!(current.matches(v5_actor).count(), 1);
+        current = current.replace(v5_actor, v4_actor);
+    }
     format!(
-        "{} ALTER TABLE activity ADD COLUMN identity_mode TEXT CHECK(identity_mode IS NULL OR (typeof(identity_mode)='text' AND identity_mode IN ('dedicated_account','development_current_user','current_user'))) CHECK(identity_mode NOT IN ('development_current_user','current_user') OR (observed_kind IS NULL AND observed_id IS NULL AND observed_gid IS NULL AND rights IS NULL AND (elevation IS NULL OR elevation=0) AND (integrity_rid IS NULL OR integrity_rid=8192) AND (observation_point IS NULL OR observation_point='pre_exec') AND (tree_boundary IS NULL OR tree_boundary='windows_job')));",
-        current.replace(v5_actor, v4_actor)
+        "{current} ALTER TABLE activity ADD COLUMN identity_mode TEXT CHECK(identity_mode IS NULL OR (typeof(identity_mode)='text' AND identity_mode IN ('dedicated_account','development_current_user','current_user'))) CHECK(identity_mode NOT IN ('development_current_user','current_user') OR (observed_kind IS NULL AND observed_id IS NULL AND observed_gid IS NULL AND rights IS NULL AND (elevation IS NULL OR elevation=0) AND (integrity_rid IS NULL OR integrity_rid=8192) AND (observation_point IS NULL OR observation_point='pre_exec') AND (tree_boundary IS NULL OR tree_boundary='windows_job')));"
     )
 }
 
-fn assert_upgraded_v5_actor_fences_and_visibility(
+fn assert_upgraded_actor_fences_and_visibility(
     activity: &Activity,
     db: &Connection,
-    empty: bool,
     before: &[Vec<rusqlite::types::Value>],
 ) {
-    if !empty {
+    if !before.is_empty() {
         for assignment in [
             "rights='standard'",
             "elevation=1",
@@ -293,7 +293,7 @@ fn assert_upgraded_v5_actor_fences_and_visibility(
     assert_eq!(dashboard[0].id, owner);
     assert_eq!(dashboard[0].actor, "owner");
     assert_eq!(dashboard[0].name, "owner");
-    assert_eq!(dashboard.len(), if empty { 1 } else { 6 });
+    assert_eq!(dashboard.len(), before.len() + 1);
 
     let agent = activity
         .start_execution("owner", "run_command", IdentityMode::CurrentUser)
@@ -326,16 +326,16 @@ fn assert_upgraded_v5_actor_fences_and_visibility(
 }
 
 #[test]
-fn released_v4_upgrades_to_v5_preserving_rows_sequence_and_actor_fences() {
-    for empty in [false, true] {
+fn released_v4_and_v5_upgrade_preserving_rows_sequence_and_actor_fences() {
+    for (version, empty) in [(4, false), (4, true), (5, false), (5, true)] {
         let dir = crate::service::application::tests::private_temp();
         let activity = Activity::open(dir.path()).unwrap();
         let host = activity.host_id().unwrap();
         drop(activity);
         let db = Connection::open(dir.path().join("activity.sqlite3")).unwrap();
         db.execute_batch(&format!(
-            "DROP TABLE activity; {} PRAGMA user_version=4;",
-            released_v4_ddl()
+            "DROP TABLE activity; {} PRAGMA user_version={version};",
+            released_activity_ddl(version)
         ))
         .unwrap();
         db.execute_batch("INSERT INTO activity(id,principal,actor_kind,class,tool,outcome,started_at_ms,finished_at_ms,identity_mode,reason,program,argc,rights,observed_kind,observed_id,observed_gid,integrity_rid,elevation,observation_point,identity_matches_pin,stop_reason,exit_code,tree_boundary,cleanup_confirmed) VALUES
@@ -345,15 +345,27 @@ fn released_v4_upgrades_to_v5_preserving_rows_sequence_and_actor_fences() {
             (24,'current-agent','agent','action','run_command','succeeded',707,808,'current_user',NULL,'cargo',1,NULL,NULL,NULL,NULL,8192,0,'pre_exec',1,'exited',0,'windows_job',1),
             (25,'arxd','daemon','lifecycle','service_stop','succeeded',909,1010,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL);
             UPDATE sqlite_sequence SET seq=900 WHERE name='activity';").unwrap();
-        assert!(
-            db.execute_batch("INSERT INTO activity(principal,actor_kind,class,tool,outcome) VALUES('owner','owner','action','run_command','started')")
-                .is_err()
-        );
+        let owner = db.execute("INSERT INTO activity(id,principal,actor_kind,class,tool,outcome,identity_mode) VALUES(26,'owner','owner','action','run_command','succeeded','current_user')", []);
+        assert_eq!(owner.is_ok(), version == 5);
         if empty {
             db.execute("DELETE FROM activity", []).unwrap();
+        } else if version == 5 {
+            db.execute(
+                "INSERT INTO delegated_build(operation,scope,activity_id,forwarded)
+                 VALUES (zeroblob(32),zeroblob(32),21,1)",
+                [],
+            )
+            .unwrap();
         }
         let before = rows(&db);
-        assert_eq!(before.len(), if empty { 0 } else { 5 });
+        assert_eq!(
+            before.len(),
+            if empty {
+                0
+            } else {
+                5 + usize::from(version == 5)
+            }
+        );
         let index: String = db
             .query_row(
                 "SELECT sql FROM sqlite_schema WHERE name='activity_visibility'",
@@ -367,9 +379,19 @@ fn released_v4_upgrades_to_v5_preserving_rows_sequence_and_actor_fences() {
         assert_eq!(
             db.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
                 .unwrap(),
-            5
+            6
         );
         assert_eq!(rows(&db), before);
+        let delegated_rows: i64 = db
+            .query_row(
+                "SELECT count(*) FROM delegated_build d JOIN activity a ON a.id=d.activity_id
+                 WHERE d.operation=zeroblob(32) AND d.scope=zeroblob(32)
+                 AND d.forwarded=1 AND a.id=21 AND a.principal='legacy-agent'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(delegated_rows, i64::from(!empty && version == 5));
         assert_eq!(
             db.query_row::<String, _, _>(
                 "SELECT sql FROM sqlite_schema WHERE name='activity_visibility'",
@@ -397,6 +419,6 @@ fn released_v4_upgrades_to_v5_preserving_rows_sequence_and_actor_fences() {
             .unwrap(),
             0
         );
-        assert_upgraded_v5_actor_fences_and_visibility(&activity, &db, empty, &before);
+        assert_upgraded_actor_fences_and_visibility(&activity, &db, &before);
     }
 }
