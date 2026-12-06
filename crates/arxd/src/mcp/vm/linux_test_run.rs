@@ -36,7 +36,7 @@ const CLEANUP_BUDGET: Duration = Duration::from_secs(4);
 /// Issued by installed admission for a committed, disposable TEST clone only.
 /// The owner is its enrolled identity, and the claim refers to LH-03 custody.
 /// None of these identities can be taken from an unverified client argument.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct OwnedTestVm {
     pub owner: Id,
     pub vm_id: Id,
@@ -44,7 +44,7 @@ pub(crate) struct OwnedTestVm {
     pub claim: Id,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct BootIdentity {
     pub vm: OwnedTestVm,
     pub boot_id: Id,
@@ -56,6 +56,11 @@ pub(crate) struct ReadinessChallenge {
 }
 
 impl ReadinessChallenge {
+    #[cfg(test)]
+    pub(crate) fn fixture(boot: BootIdentity, token: Id) -> Self {
+        Self { boot, token }
+    }
+
     pub(crate) fn boot(&self) -> BootIdentity {
         self.boot
     }

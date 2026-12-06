@@ -17,6 +17,8 @@ use tokio::{
 pub(crate) mod guarded_stdin;
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 pub(super) mod refusal_trace;
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+pub(super) mod test_vm_start;
 
 const DEFAULT_QMP_VERSION: [u16; 3] = [11, 1, 3];
 const MAX_RECORD: usize = 65_536;
