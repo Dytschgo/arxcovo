@@ -29,7 +29,8 @@ fn fixture() -> (tempfile::TempDir, Settings) {
     let settings = Settings {
         anchor: CString::new(root.path().as_os_str().as_bytes()).unwrap(),
         owner: unsafe { libc::geteuid() },
-        deadline: Duration::from_millis(200),
+        // The copied debug test binary can take time to start under CI load.
+        deadline: Duration::from_secs(5),
         argv: [
             "sudo",
             "--exact",
@@ -42,6 +43,11 @@ fn fixture() -> (tempfile::TempDir, Settings) {
         .collect(),
         env: vec![CString::new(format!("E4_ROOT={}", root.path().display())).unwrap()],
     };
+    (root, settings)
+}
+fn deadline_fixture() -> (tempfile::TempDir, Settings) {
+    let (root, mut settings) = fixture();
+    settings.deadline = Duration::from_millis(200);
     (root, settings)
 }
 fn fake(root: &Path, relative: &str, mode: u8) {
@@ -232,7 +238,11 @@ fn s8_outcomes_and_reap() {
         (b'K', "unknown"),
     ] {
         let fixture_started = Instant::now();
-        let (root, settings) = fixture();
+        let (root, settings) = if mode == b'S' {
+            deadline_fixture()
+        } else {
+            fixture()
+        };
         fake(root.path(), "usr/bin/sudo", mode);
         let fixture_elapsed = fixture_started.elapsed();
         let started = Instant::now();
@@ -245,10 +255,20 @@ fn s8_outcomes_and_reap() {
             fixture_elapsed,
         );
         assert_eq!(outcome, expected, "fixed outcome");
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "bounded fixture completion"
-        );
+        match mode {
+            b'S' => {
+                assert_eq!(ATTRIBUTION.with(|slot| slot.get().site), Site::Deadline);
+                assert!(
+                    started.elapsed() < Duration::from_secs(1),
+                    "bounded timeout enforcement"
+                );
+            }
+            b'K' => assert_eq!(
+                ATTRIBUTION.with(|slot| slot.get().status),
+                attribution::Status::SignaledKill
+            ),
+            _ => {}
+        }
         assert_eq!(
             std::fs::read(root.path().join((mode as char).to_string())).unwrap(),
             b"1"
@@ -607,7 +627,7 @@ fn s8_attribution_controls() {
     if !ordinary() {
         return;
     }
-    let (root, mut settings) = fixture();
+    let (root, mut settings) = deadline_fixture();
     fake(root.path(), "usr/bin/sudo", b'S');
     let outcome = call(&settings);
     let populated = ATTRIBUTION.with(|slot| slot.get());

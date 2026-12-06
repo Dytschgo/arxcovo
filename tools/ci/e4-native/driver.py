@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 
-PINS = {'crates/arxd/src/unix_shim_rights_linux.rs': '34ab007813993cb2cdfd1f86a4e4e3112e0e13bc46551a14f9a851f888cd0cc2', 'crates/arxd/src/unix_shim.rs': '5e7a01094733e882b1ac67376cba5e24cbb1ad1db771d06a944806b747361fd4', 'crates/arxd/src/unix_shim_rights.rs': '17310f10a8035d2a732c7b2e87a3be4dae1d4caabdee8dade8c6cea8a7017928', 'crates/arxd/src/unix_shim_rights_linux_tests.rs': 'f60a73cc74adc0c7af9bdf3980d3a214012c7e088ea32698b18329791a6c2b92', 'crates/arxd/tests/unix_shim.rs': '20d0f61736d7d57c973ad19a9b027fa7d38bd05e45857c3dcee199570d905b7a'}
+PINS = {'crates/arxd/src/unix_shim_rights_linux.rs': '34ab007813993cb2cdfd1f86a4e4e3112e0e13bc46551a14f9a851f888cd0cc2', 'crates/arxd/src/unix_shim.rs': '5e7a01094733e882b1ac67376cba5e24cbb1ad1db771d06a944806b747361fd4', 'crates/arxd/src/unix_shim_rights.rs': '17310f10a8035d2a732c7b2e87a3be4dae1d4caabdee8dade8c6cea8a7017928', 'crates/arxd/src/unix_shim_rights_linux_tests.rs': '03f7053df58955b03c33a5174d2ee96ab620baa04104e0fdbeb4e2b491216fd2', 'crates/arxd/tests/unix_shim.rs': '20d0f61736d7d57c973ad19a9b027fa7d38bd05e45857c3dcee199570d905b7a'}
 TARGETS = tuple(PINS)
 MANIFEST = "tools/ci/e4-native/mutations.jsonl"
 MANIFEST_SHA = '6461e043931cde6e8f32eabcfd839d1ad0ecc0e36510b9f59b4660330c796e29'
@@ -22,6 +22,12 @@ TESTS = tuple(PREFIX + name for name in NAMES)
 S6 = "s6_probe_bounded_order_root_cwd_and_deadline"
 L8 = "exec::hierarchy::linux::tests::l8_unprivileged_hardening_zero_changes"
 LIMIT = 2 * 1024 * 1024
+# Leave one minute of the 14-minute workflow timeout for setup and teardown.
+HARNESS_SECONDS = 13 * 60
+INCREMENTAL_TEST_SECONDS = 75
+L8_SECONDS = 15
+FINAL_S6_SECONDS = 20
+FINAL_BASELINE_RESERVE = INCREMENTAL_TEST_SECONDS + L8_SECONDS + FINAL_S6_SECONDS
 BINARIES = {"arxd": ("arxd", ("--lib",)),
             "unix_shim": ("arxd::unix_shim", ("--test", "unix_shim"))}
 
@@ -259,7 +265,7 @@ def execute(root, runner=run_bounded):
         apply(originals[change["target"]], change)
     tracked(root, runner)
     before = fingerprint(root)
-    deadline = time.monotonic() + 480
+    deadline = time.monotonic() + HARNESS_SECONDS
     outcome = "complete"
 
     def budget(seconds, reserve=0):
@@ -268,14 +274,14 @@ def execute(root, runner=run_bounded):
     def baseline(label, first=False):
         if fingerprint(root) != before:
             raise GuardError("source_changed")
-        code, output, elapsed = runner(command(), root, budget(180 if first else 50))
+        code, output, elapsed = runner(command(), root, budget(180 if first else INCREMENTAL_TEST_SECONDS))
         observed = baseline_result(code, output)
         emit(label + "_library", "passed", seconds=elapsed,
              inherited_nnp=observed["inherited_nnp"], source_sha256=before)
-        code, output, elapsed = runner(command(L8), root, budget(15))
+        code, output, elapsed = runner(command(L8), root, budget(L8_SECONDS))
         observed = baseline_result(code, output, (L8,))
         emit(label + "_L8", observed["L8"], seconds=elapsed)
-        code, output, elapsed = runner(command(S6, "unix_shim"), root, budget(60 if first else 20))
+        code, output, elapsed = runner(command(S6, "unix_shim"), root, budget(60 if first else FINAL_S6_SECONDS))
         baseline_result(code, output, (S6,), "unix_shim")
         if fingerprint(root) != before:
             raise GuardError("source_changed")
@@ -290,7 +296,9 @@ def execute(root, runner=run_bounded):
                 break
             try:
                 with mutated(root, originals, row):
-                    code, output, elapsed = runner(command(row["assertion"], row["binary"]), root, budget(35, 85))
+                    code, output, elapsed = runner(
+                        command(row["assertion"], row["binary"]), root,
+                        budget(INCREMENTAL_TEST_SECONDS, FINAL_BASELINE_RESERVE))
                     result = classify(code, output, row["assertion"], row["binary"])
                 emit(row["mutation"], result, seconds=elapsed, exit=code)
                 if result != "killed":

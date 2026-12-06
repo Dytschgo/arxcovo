@@ -275,30 +275,38 @@ class HarnessTests(unittest.TestCase):
     def test_all_eleven_kills_require_final_restored_baselines(self):
         rows = [{**self.row, "mutation": f"S8_synthetic_{n}"} for n in range(10)]
         rows.append({**self.row, "mutation": "S11_nnp_true", "blocker": None})
-        native_calls = []
+        budgets = []
+        elapsed = 0
+        durations = iter([159, 1, 42] + [42] * 10 + [36, 36, 1, 15])
+
         def runner(cmd, root, seconds, limit=d.LIMIT):
-            self.assertGreater(seconds, 0)
+            nonlocal elapsed
             if cmd[0] == "git":
                 return 0, "".join(f"100644 {'b'*40} 0\t{p}\0" for p in (*d.TARGETS, d.MANIFEST)), 0.01
-            native_calls.append(cmd)
-            if 4 <= len(native_calls) <= 14:
+            budgets.append(seconds)
+            duration = next(durations)
+            elapsed += duration
+            if 4 <= len(budgets) <= 14:
                 self.assertIn(b"MUTANT", self.target.read_bytes())
-                return 100, status("FAIL", d.TESTS[0]) + "error: test run failed\n", 0.01
+                return 100, status("FAIL", d.TESTS[0]) + "error: test run failed\n", duration
             for target in d.TARGETS:
                 self.assertEqual((self.root / target).read_bytes(), self.original)
             selection = cmd[cmd.index("-E") + 1]
             if selection == f"test(={d.S6})":
-                return 0, status("PASS", d.S6, "unix_shim"), 0.01
+                return 0, status("PASS", d.S6, "unix_shim"), duration
             names = (d.L8,) if selection == f"test(={d.L8})" else d.TESTS
-            return 0, "".join(status("PASS", n) for n in names), 0.01
+            return 0, "".join(status("PASS", n) for n in names), duration
         output = io.StringIO()
         with patch.object(d, "PINS", {p: d.sha(self.original) for p in d.TARGETS}), \
-                patch.object(d, "load_mutations", return_value=rows), contextlib.redirect_stdout(output):
+                patch.object(d, "load_mutations", return_value=rows), \
+                patch.object(d.time, "monotonic", side_effect=lambda: elapsed), \
+                contextlib.redirect_stdout(output):
             self.assertEqual(d.execute(self.root, runner), 0)
         evidence = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual(sum(r["status"] == "killed" for r in evidence), 11)
         self.assertEqual(sum(r["status"] == "blocked" for r in evidence), 0)
-        self.assertEqual(len(native_calls), 17)
+        # The final mutant starts at 622s, leaving 48s before the 110s reserve.
+        self.assertEqual(budgets, [180, 15, 60] + [75] * 10 + [48, 75, 15, 20])
 
     def test_workflow_is_separate_read_only_plain_pr_with_fixed_actions(self):
         root = Path(__file__).absolute().parents[3]
@@ -306,7 +314,7 @@ class HarnessTests(unittest.TestCase):
         reference = (root / ".github/workflows/e3-native-evidence.yml").read_text()
         self.assertEqual(__import__("re").findall(r"uses: (.+)", workflow),
                          __import__("re").findall(r"uses: (.+)", reference))
-        for fragment in ("  pull_request:\n", "  contents: read\n", "timeout-minutes: 10",
+        for fragment in ("  pull_request:\n", "  contents: read\n", "timeout-minutes: 14",
                          "CARGO_PROFILE_DEV_DEBUG: '0'", "CARGO_INCREMENTAL: '1'",
                          "cargo-nextest@0.9.151", "persist-credentials: false",
                          "docs/evidence/linux-rights-probe-e4-native.md"):
