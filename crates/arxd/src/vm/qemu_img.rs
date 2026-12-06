@@ -35,6 +35,13 @@ const MAX_BACKING_NAME: usize = 1023;
 ///
 /// Returns [`InvalidImage`] when the cluster is not a pinned version-3 qcow2 header with the approved backing name.
 pub fn inspect_header(cluster: &[u8], expected: Option<&LocalPath>) -> Result<u64, InvalidImage> {
+    inspect_header_name(cluster, expected.map(LocalPath::as_str))
+}
+
+pub(super) fn inspect_header_name(
+    cluster: &[u8],
+    expected: Option<&str>,
+) -> Result<u64, InvalidImage> {
     if cluster.len() != CLUSTER || &cluster[..4] != b"QFI\xfb" {
         return Err(InvalidImage);
     }
@@ -84,7 +91,7 @@ pub fn inspect_header(cluster: &[u8], expected: Option<&LocalPath>) -> Result<u6
             if len <= MAX_BACKING_NAME
                 && offset >= header_length + 8
                 && offset.checked_add(len).and_then(|e| cluster.get(offset..e))
-                    == Some(backing.as_str().as_bytes()) =>
+                    == Some(backing.as_bytes()) =>
         {
             offset
         }
