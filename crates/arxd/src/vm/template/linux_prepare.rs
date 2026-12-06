@@ -79,11 +79,44 @@ pub(in crate::vm) struct PreparedArtifact {
     pub pin: ArtifactPin,
 }
 
+/// Produced only after the runner verifies the backing and both output files.
 pub(in crate::vm) struct PreparedClone {
-    pub backing: PreparedArtifact,
-    pub disk: PreparedArtifact,
-    pub vars: PreparedArtifact,
-    pub virtual_bytes: u64,
+    key: PreparationKey,
+    backing: PreparedArtifact,
+    disk: PreparedArtifact,
+    vars: PreparedArtifact,
+    virtual_bytes: u64,
+}
+
+impl PreparedClone {
+    pub(in crate::vm) fn pair(&self) -> [&PreparedArtifact; 2] {
+        [&self.disk, &self.vars]
+    }
+
+    pub(in crate::vm) fn matches_first_boot(
+        &self,
+        key: PreparationKey,
+        enrolled_backing: &Path,
+        pins: [ArtifactPin; 3],
+    ) -> bool {
+        self.key == key
+            && self.backing.path.as_os_str() == enrolled_backing.as_os_str()
+            && enrolled_backing
+                .to_str()
+                .is_some_and(|path| !path.contains(','))
+            && [self.backing.pin, self.disk.pin, self.vars.pin] == pins
+    }
+
+    pub(in crate::vm) fn fits_first_boot(&self, disk_cap: u64, image_budget: u64) -> bool {
+        self.virtual_bytes <= disk_cap
+            && linked_media_fits(self.virtual_bytes, self.vars.pin.size, image_budget)
+    }
+}
+
+pub(in crate::vm) fn linked_media_fits(virtual_bytes: u64, vars_bytes: u64, images: u64) -> bool {
+    virtual_bytes
+        .checked_add(vars_bytes)
+        .is_some_and(|bytes| bytes <= images)
 }
 
 /// A fresh generation named by the durable TEST operation ID. The parent
@@ -250,6 +283,7 @@ impl<'a> TestSlot<'a> {
             sync_dir(&self.directory)
         })?;
         Ok(PreparedClone {
+            key: self.key,
             backing: PreparedArtifact {
                 path: golden.path,
                 pin: golden.pin,

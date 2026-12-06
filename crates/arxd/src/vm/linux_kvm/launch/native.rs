@@ -5,6 +5,7 @@ use super::{
 use crate::vm::{
     ArtifactEvidence, VmPolicy, linux_kvm::KvmDeviceEvidence, linux_storage::BootFiles,
     paths::ArtifactPin, qemu_img::CLUSTER, runtime::linux_test::check_preflight,
+    template::linux_prepare::linked_media_fits,
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -12,6 +13,7 @@ use std::{
     io::{self, Seek},
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::Path,
+    time::Instant,
 };
 
 pub(in crate::vm) struct AssetPins {
@@ -45,25 +47,47 @@ pub(in crate::vm) struct BootInputs<'a> {
     pub pins: AssetPins,
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::vm) struct RecipeMedia<'a> {
+    pub slot: &'a Path,
+    pub files: &'a BootFiles,
+    pub golden_path: &'a Path,
+    pub golden: ArtifactEvidence,
+    pub image_budget: u64,
+}
+
 impl BootInputs<'_> {
     pub(in crate::vm) fn prepare(
         &self,
         policy: VmPolicy,
-        slot: &Path,
-        files: &BootFiles,
-        golden_path: &Path,
-        golden: ArtifactEvidence,
-        image_budget: u64,
+        media: RecipeMedia<'_>,
     ) -> Result<PreparedTest> {
+        self.prepare_observing(policy, media, &inspect, Instant::now)
+    }
+
+    fn prepare_observing(
+        &self,
+        policy: VmPolicy,
+        media: RecipeMedia<'_>,
+        inspect: &impl Fn(&str) -> Result<Option<DirectoryEntry>, LaunchError>,
+        now: impl Fn() -> Instant,
+    ) -> Result<PreparedTest> {
+        let RecipeMedia {
+            slot,
+            files,
+            golden_path,
+            golden,
+            image_budget,
+        } = media;
         let owner = self.owner;
-        check_preflight(self.kvm, owner)?;
+        check_preflight(self.kvm, owner, now())?;
         let boot = &self.boot;
         let endpoints = boot.validate_paths(policy).map_err(recipe_error)?;
-        endpoints.check(owner, &inspect).map_err(recipe_error)?;
+        endpoints.check(owner, inspect).map_err(recipe_error)?;
         check_media_paths(boot, slot, golden_path).map_err(recipe_error)?;
 
-        let mut image = open_asset(boot.image, owner).map_err(recipe_error)?;
-        let mut code = open_asset(boot.code, owner).map_err(recipe_error)?;
+        let mut image = open_asset(boot.image, owner, inspect).map_err(recipe_error)?;
+        let mut code = open_asset(boot.code, owner, inspect).map_err(recipe_error)?;
         for (file, pin, ceiling) in [
             (&mut image, self.pins.image, 512 * 1024 * 1024),
             (&mut code, self.pins.code, 16 * 1024 * 1024),
@@ -73,7 +97,7 @@ impl BootInputs<'_> {
         let name = golden_path
             .to_str()
             .ok_or_else(|| recipe_error(LaunchError::Path))?;
-        let file = open_asset(name, owner).map_err(recipe_error)?;
+        let file = open_asset(name, owner, inspect).map_err(recipe_error)?;
         let meta = file.metadata()?;
         ensure!(
             meta.dev() == golden.identity.volume
@@ -89,12 +113,10 @@ impl BootInputs<'_> {
             )
             .map_err(recipe_error)?;
         ensure!(
-            virtual_bytes
-                .checked_add(files.vars.metadata()?.len())
-                .is_some_and(|bytes| bytes <= image_budget),
+            linked_media_fits(virtual_bytes, files.vars.metadata()?.len(), image_budget),
             "Linux TEST media exceed the retained image budget"
         );
-        check_preflight(self.kvm, owner)?;
+        check_preflight(self.kvm, owner, now())?;
         Ok(PreparedTest {
             image: boot.image.to_owned(),
             argv: boot.argv(&endpoints, Accelerator::Kvm),
@@ -145,9 +167,13 @@ fn inspect(path: &str) -> Result<Option<DirectoryEntry>, LaunchError> {
     }
 }
 
-fn open_asset(path: &str, owner: Owner) -> Result<File, LaunchError> {
+fn open_asset(
+    path: &str,
+    owner: Owner,
+    inspect: &impl Fn(&str) -> Result<Option<DirectoryEntry>, LaunchError>,
+) -> Result<File, LaunchError> {
     checked_path(path)?;
-    trusted_ancestors(path, owner, &inspect)?;
+    trusted_ancestors(path, owner, inspect)?;
     let named = fs::symlink_metadata(path).map_err(|_| LaunchError::Asset)?;
     if !named.is_file() {
         return Err(LaunchError::Asset);
@@ -176,26 +202,5 @@ fn read_header(file: &File) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn requires_all_three_names_below_the_exact_preparation_slot() {
-        let mut boot = super::super::tests::boot();
-        let slot = Path::new("/srv/quota/prepare-01010101010101010101010101010101");
-        let golden = Path::new(boot.golden.unwrap());
-        boot.disk = "/srv/quota/prepare-01010101010101010101010101010101/disk.qcow2";
-        boot.vars = "/srv/quota/prepare-01010101010101010101010101010101/vars.fd";
-        boot.seed = "/srv/quota/prepare-01010101010101010101010101010101/cidata.iso";
-        assert_eq!(check_media_paths(&boot, slot, golden), Ok(()));
-        assert_eq!(
-            check_media_paths(&boot, Path::new("/srv/quota"), golden),
-            Err(LaunchError::Path)
-        );
-        boot.seed = boot.vars;
-        assert_eq!(
-            check_media_paths(&boot, slot, golden),
-            Err(LaunchError::Path)
-        );
-    }
-}
+#[path = "native_tests.rs"]
+pub(in crate::vm) mod tests;

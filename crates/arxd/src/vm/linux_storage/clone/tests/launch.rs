@@ -4,8 +4,23 @@ use crate::{
     vm::{
         DEFAULT_LEASE_SECONDS, RETRY_WINDOW_MS,
         linux_storage::preparation::boot::{BootFiles, BootStorage},
-        template::linux_prepare::{PreparedArtifact, tests::stage_fixture_seed},
+        template::linux_prepare::{
+            PinnedAsset, PreparedArtifact, PreparedClone, tests::stage_fixture_seed,
+        },
     },
+};
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+use crate::vm::linux_kvm_launch::native::{RecipeMedia, tests::RecipeFixture};
+
+const LAUNCH_DISK: DiskClaim = DiskClaim {
+    images: 32 * MIB,
+    ..DISK
 };
 
 impl BootStorage for Guard<'_> {
@@ -64,32 +79,32 @@ impl Case<'_> {
     fn prepare(
         &self,
         session: &preparation::PreparationSession<'_, '_, Guard<'_>>,
-    ) -> ([ArtifactEvidence; 2], PreparedArtifact) {
+    ) -> (PreparedClone, [ArtifactEvidence; 2], PreparedArtifact) {
+        let enrollment = self.writer.enrollment;
+        let path = enrollment.golden_disk_path(self.clone.golden_disk);
+        let backing = PinnedAsset {
+            root: enrollment.paths.golden,
+            relative: path.strip_prefix(enrollment.paths.golden).unwrap(),
+            pin: Some(enrollment.golden_pins[0]),
+        };
+        self.prepare_using(session, backing)
+    }
+
+    fn prepare_using(
+        &self,
+        session: &preparation::PreparationSession<'_, '_, Guard<'_>>,
+        backing: PinnedAsset<'_>,
+    ) -> (PreparedClone, [ArtifactEvidence; 2], PreparedArtifact) {
         let slot = TestSlot::create(self.root, session.key(), session).unwrap();
         let seed = stage_fixture_seed(&slot);
         let actual = slot
-            .prepare_clone(
-                self.assets.golden_asset(),
-                self.assets.vars_asset(),
-                limits(),
-                write_overlay,
-            )
+            .prepare_clone(backing, self.assets.vars_asset(), limits(), write_overlay)
             .unwrap();
-        let directory = identity(&open_directory(seed.path.parent().unwrap()).unwrap()).unwrap();
-        (
-            [actual.disk, actual.vars].map(|artifact| {
-                let id = identity(&File::open(artifact.path).unwrap()).unwrap();
-                ArtifactEvidence {
-                    identity: FileIdentity {
-                        volume: id.volume,
-                        file: id.file,
-                    },
-                    directory: directory.file,
-                    pin: artifact.pin,
-                }
-            }),
-            seed,
-        )
+        let parent = open_directory(seed.path.parent().unwrap()).unwrap();
+        let pair = actual
+            .pair()
+            .map(|artifact| artifact_evidence(&artifact.path, &parent, artifact.pin));
+        (actual, pair, seed)
     }
 
     fn open(&self, committed: &CommittedClone, anchor: &Path) -> Result<()> {
@@ -100,33 +115,43 @@ impl Case<'_> {
 
 fn run_case(run: impl FnOnce(&Case<'_>)) {
     let state = private_temp();
-    run_case_in(state.path(), run);
+    run_case_in(state.path(), LAUNCH_DISK, run);
 }
 
-fn run_case_in(state: &Path, run: impl FnOnce(&Case<'_>)) {
+fn run_case_in(state: &Path, disk: DiskClaim, run: impl FnOnce(&Case<'_>)) {
     let data = private_temp();
+    #[cfg(unix)]
+    let scratch = data.path().canonicalize().unwrap();
+    #[cfg(windows)]
+    let scratch = data.path().to_owned();
+    let root = &scratch.join("slots");
+    fs::create_dir(root).unwrap();
+    let golden_root = &scratch.join("golden");
+    fs::create_dir(golden_root).unwrap();
+
     let assets = RunnerAssets::new();
     let clock = controller_clock();
     let controller = VmController::open(state, VmPolicy::default(), clock.clone()).unwrap();
     let workspace = Workspace::new();
     let mut enrollment = workspace.enrollment();
-    let pins = [
-        assets.golden_asset().pin.unwrap(),
-        assets.vars_asset().pin.unwrap(),
-    ];
-    enrollment.golden_pins = pins;
-    let root = data.path();
+    enrollment.paths.golden = golden_root;
+    let (template, golden, proof) = seal_with_pair(&controller, |slots| {
+        stage_golden(&assets, &enrollment, slots)
+    });
+    enrollment.golden_pins = proof.map(|artifact| artifact.pin);
     let custody = Custody {
         preparation_root: Some(root.to_owned()),
         ..Custody::default()
     };
     let store = controller.compose_store();
     let writer = StorageWriter::acquire(store, &enrollment, &workspace, &&custody).unwrap();
-    let (template, golden, proof) = seal_with_pins(&controller, pins);
     let StorageAdmission::Fresh(clone) = writer
         .reserve_clone(
             &controller,
-            clone_request(1, template),
+            Request {
+                disk,
+                ..clone_request(1, template)
+            },
             HOST,
             RESOURCES,
             golden,
@@ -159,14 +184,51 @@ fn run_case_in(state: &Path, run: impl FnOnce(&Case<'_>)) {
     });
 }
 
+fn stage_golden(
+    assets: &RunnerAssets,
+    enrollment: &Enrollment<'_>,
+    slots: PairSlots,
+) -> [ArtifactEvidence; 2] {
+    let root = enrollment.paths.golden;
+    let parent = open_directory(root).unwrap();
+    [
+        (
+            assets.golden_asset(),
+            enrollment.golden_disk_path(slots.disk.key),
+        ),
+        (
+            assets.vars_asset(),
+            root.join(format!("{}.vars", hex::encode(slots.vars.key))),
+        ),
+    ]
+    .map(|(asset, dest)| {
+        fs::copy(asset.root.join(asset.relative), &dest).unwrap();
+        let pin = asset.pin.unwrap();
+        assert!(pin.verify(File::open(&dest).unwrap(), pin.size).unwrap());
+        artifact_evidence(&dest, &parent, pin)
+    })
+}
+
+fn artifact_evidence(path: &Path, parent: &File, pin: ArtifactPin) -> ArtifactEvidence {
+    let id = identity(&File::open(path).unwrap()).unwrap();
+    ArtifactEvidence {
+        identity: FileIdentity {
+            volume: id.volume,
+            file: id.file,
+        },
+        directory: identity(parent).unwrap().file,
+        pin,
+    }
+}
+
 fn publish(
     case: &Case<'_>,
     session: &preparation::PreparationSession<'_, '_, Guard<'_>>,
 ) -> ([ArtifactEvidence; 2], PreparedArtifact) {
-    let (pair, seed) = case.prepare(session);
+    let (media, pair, seed) = case.prepare(session);
     assert_eq!(
         case.clone
-            .finish_preparation(case.writer, session, pair, seed.pin)
+            .finish_preparation(case.writer, session, &media, pair, seed.pin)
             .unwrap(),
         Ok(())
     );
@@ -180,39 +242,100 @@ fn controller_preparation_reopens_the_real_slot_after_receipt_pruning() {
         let (pair, seed) = publish(case, &session);
         let original = case.read(OWNER).unwrap();
         assert_eq!(original.pair, pair);
-        case.writer
-            .with_first_boot(
-                case.controller,
-                &original,
-                case.root,
-                |files, golden, path| {
-                    assert_eq!(case.workspace.held_metadata_permits.get(), 1);
-                    assert_eq!(golden.pin, case.assets.golden_asset().pin.unwrap());
-                    assert_eq!(path.parent(), Some(Path::new("/golden")));
-                    assert!(seed.pin.verify(&files.seed, seed.pin.size)?);
-                    for (proof, file) in pair.into_iter().zip([&files.disk, &files.vars]) {
-                        assert!(proof.pin.verify(file, proof.pin.size)?);
-                        assert_eq!(identity(file)?.file, proof.identity.file);
-                        assert_eq!(identity(&files.slot)?.file, proof.directory);
-                    }
-                    Ok(())
-                },
-            )
-            .unwrap();
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(target_env = "gnu", target_env = "musl")
+        ))]
+        let recipe = RecipeFixture::new(case.root.parent().unwrap());
+        let reopen = |committed: &CommittedClone| {
+            case.writer
+                .with_first_boot(
+                    case.controller,
+                    committed,
+                    case.root,
+                    |files, golden, golden_path| {
+                        assert_eq!(case.workspace.held_metadata_permits.get(), 1);
+                        assert_eq!(golden.pin, case.assets.golden_asset().pin.unwrap());
+                        assert_eq!(
+                            golden_path,
+                            case.writer
+                                .enrollment
+                                .golden_disk_path(case.clone.golden_disk)
+                        );
+                        assert!(seed.pin.verify(&files.seed, seed.pin.size)?);
+                        for (proof, file) in pair.into_iter().zip([&files.disk, &files.vars]) {
+                            assert!(proof.pin.verify(file, proof.pin.size)?);
+                            assert_eq!(identity(file)?.file, proof.identity.file);
+                            assert_eq!(identity(&files.slot)?.file, proof.directory);
+                        }
+                        #[cfg(all(
+                            target_os = "linux",
+                            target_arch = "x86_64",
+                            target_pointer_width = "64",
+                            any(target_env = "gnu", target_env = "musl")
+                        ))]
+                        {
+                            let plan = recipe.prepare(RecipeMedia {
+                                slot: seed.path.parent().unwrap(),
+                                files,
+                                golden_path,
+                                golden,
+                                image_budget: committed.disk.images,
+                            })?;
+                            check_recipe(&plan.argv, golden_path, &seed.path);
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        };
+        reopen(&original);
         assert_eq!(case.workspace.held_metadata_permits.get(), 0);
         prune_receipts(case, &original);
         set_utc(case, NOW + RETRY_WINDOW_MS + 1);
         let reopened = case.read(OWNER).unwrap();
         assert_eq!(reopened, original);
-        assert_eq!(reopened.disk, DISK);
+        assert_eq!(reopened.disk, LAUNCH_DISK);
+        assert!(reopened.disk.staging > 0);
         assert_eq!(
             case.store()
                 .read_only(|db| reopened.boot_charge(db, case.clock.now().utc_ms))
                 .unwrap(),
-            DISK.total().unwrap() + DISK.persistent().unwrap()
+            LAUNCH_DISK.total().unwrap() + DISK.persistent().unwrap()
         );
-        case.open(&reopened, case.root).unwrap();
+        reopen(&reopened);
     });
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+fn check_recipe(argv: &[String], golden: &Path, seed: &Path) {
+    assert!(argv.windows(2).any(|pair| pair == ["-accel", "kvm"]));
+    let media = argv
+        .windows(2)
+        .filter(|pair| pair[0] == "-blockdev")
+        .map(|pair| serde_json::from_str::<serde_json::Value>(&pair[1]).unwrap())
+        .collect::<Vec<_>>();
+    let disk = media
+        .iter()
+        .find(|item| item["node-name"] == "guestdisk")
+        .unwrap();
+    assert_eq!(disk["backing"], "golden");
+    assert_eq!(
+        disk["file"]["filename"],
+        seed.with_file_name("disk.qcow2").to_str().unwrap()
+    );
+    for (node, path) in [("golden", golden), ("seed", seed)] {
+        assert!(media.iter().any(|item| item["node-name"] == node
+            && item["file"]["filename"] == path.to_str().unwrap()
+            && item["read-only"] == true));
+    }
 }
 
 fn prune_receipts(case: &Case<'_>, committed: &CommittedClone) {
@@ -347,7 +470,10 @@ fn release_of_the_current_boot_does_not_prove_the_next_boots_media() {
 
         fs::write(vars, original).unwrap();
         assert!(case.open(&committed, case.root).is_err());
-        assert_eq!(case.writer.charged_bytes().unwrap(), DISK.total().unwrap());
+        assert_eq!(
+            case.writer.charged_bytes().unwrap(),
+            case.clone.disk.total().unwrap()
+        );
     });
 }
 
@@ -355,7 +481,7 @@ fn release_of_the_current_boot_does_not_prove_the_next_boots_media() {
 fn publication_checks_worker_and_deadline_equality_on_entry_and_after_verification() {
     run_case(|case| {
         let session = case.clone.begin_preparation(case.writer, NOW).unwrap();
-        let (pair, seed) = case.prepare(&session);
+        let (media, pair, seed) = case.prepare(&session);
         let worker = &case.clone.worker;
         let stale = PendingOperation::for_test(worker.activity_id(), worker.deadline());
         assert!(
@@ -364,7 +490,7 @@ fn publication_checks_worker_and_deadline_equality_on_entry_and_after_verificati
                     &stale,
                     case.clone.operation.id,
                     case.clone.slots,
-                    DISK,
+                    case.clone.disk,
                     |_, _| panic!("stale worker observed storage"),
                     |_| -> Result<()> { panic!("stale worker entered publication") },
                 )
@@ -386,7 +512,7 @@ fn publication_checks_worker_and_deadline_equality_on_entry_and_after_verificati
                 *case.custody.after_pin.borrow_mut() = Some((case.clock.clone(), expired));
                 assert_eq!(
                     case.clone
-                        .finish_preparation(case.writer, &session, pair, seed.pin)
+                        .finish_preparation(case.writer, &session, &media, pair, seed.pin)
                         .unwrap(),
                     Err(Refusal::Expired)
                 );
@@ -398,7 +524,7 @@ fn publication_checks_worker_and_deadline_equality_on_entry_and_after_verificati
         *case.clock.0.lock().unwrap() = initial;
         assert_eq!(
             case.clone
-                .finish_preparation(case.writer, &session, pair, seed.pin)
+                .finish_preparation(case.writer, &session, &media, pair, seed.pin)
                 .unwrap(),
             Ok(())
         );
@@ -409,7 +535,7 @@ fn publication_checks_worker_and_deadline_equality_on_entry_and_after_verificati
 fn provenance_conflict_rolls_back_publication_and_keeps_the_charge() {
     run_case(|case| {
         let session = case.clone.begin_preparation(case.writer, NOW).unwrap();
-        let (pair, seed) = case.prepare(&session);
+        let (media, pair, seed) = case.prepare(&session);
         case.store()
             .transact(|db| {
                 db.execute(
@@ -423,7 +549,7 @@ fn provenance_conflict_rolls_back_publication_and_keeps_the_charge() {
                     params![
                         [0x71_u8; 16],
                         [0x72_u8; 16],
-                        DISK.images,
+                        case.clone.disk.images,
                         pair[0].pin.size,
                         pair[1].pin.size,
                         pair[0].pin.sha256,
@@ -437,7 +563,7 @@ fn provenance_conflict_rolls_back_publication_and_keeps_the_charge() {
             .unwrap();
         assert!(
             case.clone
-                .finish_preparation(case.writer, &session, pair, seed.pin)
+                .finish_preparation(case.writer, &session, &media, pair, seed.pin)
                 .is_err()
         );
         assert_unpublished(case);
@@ -449,7 +575,7 @@ fn provenance_conflict_rolls_back_publication_and_keeps_the_charge() {
             .unwrap();
         assert_eq!(
             case.clone
-                .finish_preparation(case.writer, &session, pair, seed.pin)
+                .finish_preparation(case.writer, &session, &media, pair, seed.pin)
                 .unwrap(),
             Ok(())
         );
@@ -474,15 +600,18 @@ fn assert_unpublished(case: &Case<'_>) {
             Ok(())
         })
         .unwrap();
-    assert_eq!(case.writer.charged_bytes().unwrap(), DISK.total().unwrap());
+    assert_eq!(
+        case.writer.charged_bytes().unwrap(),
+        case.clone.disk.total().unwrap()
+    );
 }
 
 #[test]
 fn v20_preserves_a_v19_prepared_hold_without_inventing_launch_origin() {
     let state = private_temp();
-    run_case_in(state.path(), |case| {
+    run_case_in(state.path(), LAUNCH_DISK, |case| {
         let session = case.clone.begin_preparation(case.writer, NOW).unwrap();
-        let (pair, _) = case.prepare(&session);
+        let (_, pair, _) = case.prepare(&session);
         assert_eq!(
             case.clone
                 .while_authorized(case.writer.enrollment, case.writer.held, |db| {
@@ -512,7 +641,7 @@ fn v20_preserves_a_v19_prepared_hold_without_inventing_launch_origin() {
             )?;
             assert_eq!(
                 (persistent, staging),
-                (DISK.persistent().unwrap(), DISK.staging)
+                (LAUNCH_DISK.persistent().unwrap(), LAUNCH_DISK.staging)
             );
             assert_eq!(crate::store::vm::count(db, "PRAGMA user_version", [])?, 20);
             assert_eq!(
@@ -522,4 +651,52 @@ fn v20_preserves_a_v19_prepared_hold_without_inventing_launch_origin() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn publication_refuses_an_overlay_with_an_unenrolled_backing() {
+    run_case(|case| {
+        let session = case.clone.begin_preparation(case.writer, NOW).unwrap();
+        let (media, pair, seed) = case.prepare_using(&session, case.assets.golden_asset());
+        assert_eq!(
+            case.clone
+                .finish_preparation(case.writer, &session, &media, pair, seed.pin)
+                .unwrap(),
+            Err(Refusal::CleanupUnconfirmed)
+        );
+        assert_unpublished(case);
+        assert_eq!(
+            case.store()
+                .read_only(|db| {
+                    crate::store::vm::count(db, "SELECT count(*) FROM linux_test_clone_origin", [])
+                })
+                .unwrap(),
+            0
+        );
+    });
+}
+
+#[test]
+fn publication_refuses_virtual_media_larger_than_the_retained_image_budget() {
+    let state = private_temp();
+    run_case_in(state.path(), DISK, |case| {
+        let session = case.clone.begin_preparation(case.writer, NOW).unwrap();
+        let (media, pair, seed) = case.prepare(&session);
+        assert!(pair[0].pin.size + pair[1].pin.size <= DISK.images);
+        assert_eq!(
+            case.clone
+                .finish_preparation(case.writer, &session, &media, pair, seed.pin)
+                .unwrap(),
+            Err(Refusal::Disk)
+        );
+        assert_unpublished(case);
+        assert_eq!(
+            case.store()
+                .read_only(|db| {
+                    crate::store::vm::count(db, "SELECT count(*) FROM linux_test_clone_origin", [])
+                })
+                .unwrap(),
+            0
+        );
+    });
 }

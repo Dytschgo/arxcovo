@@ -4,8 +4,9 @@
 
 use super::preparation;
 use crate::vm::{
-    ArtifactEvidence, Clock, CloneAdmission, DiskClaim, HostObservation, OperationRef, PairSlots,
-    PendingOperation, Refusal, Request, Resources, VmController,
+    ArtifactEvidence, Clock, CloneAdmission, DiskClaim, HostObservation, Id, OperationRef,
+    PairSlots, PendingOperation, Refusal, Request, Resources, VmController,
+    template::linux_prepare::PreparedClone,
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -27,6 +28,7 @@ pub(super) struct ReservedClone<'held, C> {
     slots: PairSlots,
     operation: OperationRef,
     disk: DiskClaim,
+    golden_disk: Id,
     epoch: WriterEpoch,
 }
 
@@ -88,6 +90,7 @@ impl<G: StorageEffects> StorageWriter<'_, G> {
                     slots,
                     operation,
                     disk,
+                    golden_disk: golden.disk.key,
                     epoch: self.epoch(),
                 }))
             }
@@ -200,6 +203,7 @@ impl<C: Clock> ReservedClone<'_, C> {
         &self,
         writer: &StorageWriter<'_, G>,
         session: &preparation::PreparationSession<'_, '_, G>,
+        media: &PreparedClone,
         evidence: [ArtifactEvidence; 2],
         seed: crate::vm::paths::ArtifactPin,
     ) -> Result<Result<(), Refusal>> {
@@ -208,9 +212,28 @@ impl<C: Clock> ReservedClone<'_, C> {
             Denied(Refusal::CleanupUnconfirmed)
         );
         let (request, golden) = self.controller.linked_clone_origin(&self.worker)?;
-        let (_, clock) = self.controller.linux_test_context();
+        let (policy, clock) = self.controller.linux_test_context();
         self.while_authorized(writer.enrollment, writer.held, |db| {
             writer.check_in(db, self.epoch)?;
+            // The producer matched both headers while checking the enrolled backing
+            // pin. Settlement below verifies the same output pins under custody.
+            let backing = writer.enrollment.golden_disk_path(self.golden_disk);
+            ensure!(
+                media.matches_first_boot(
+                    session.key(),
+                    &backing,
+                    [
+                        writer.enrollment.golden_pins[0],
+                        evidence[0].pin,
+                        evidence[1].pin
+                    ],
+                ),
+                Denied(Refusal::CleanupUnconfirmed)
+            );
+            ensure!(
+                media.fits_first_boot(policy.disk_cap, self.disk.images),
+                Denied(Refusal::Disk)
+            );
             session.finish(db, self.slots, evidence, Some(seed), || {
                 let now = clock.now();
                 ensure!(

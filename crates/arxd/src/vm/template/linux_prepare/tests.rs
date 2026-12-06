@@ -7,7 +7,7 @@ mod recovery;
 use recovery::FixtureJournal;
 
 const ID: Id = [0x42; 16];
-const VIRTUAL: u64 = 16 * 1024 * 1024;
+pub(in crate::vm) const VIRTUAL: u64 = 16 * 1024 * 1024;
 const FIRMWARE: &[u8] = b"pinned OVMF variables";
 const GOLDEN: &str = "golden.qcow2";
 const TEMPLATE: &str = "OVMF_VARS.fd";
@@ -94,7 +94,7 @@ pub(in crate::vm) fn limits() -> CloneLimits {
     }
 }
 
-fn pin(bytes: &[u8]) -> ArtifactPin {
+pub(in crate::vm) fn pin(bytes: &[u8]) -> ArtifactPin {
     ArtifactPin {
         size: bytes.len() as u64,
         sha256: Sha256::digest(bytes).into(),
@@ -109,7 +109,7 @@ fn write_readonly(path: &Path, bytes: &[u8]) -> ArtifactPin {
     pin(bytes)
 }
 
-fn qcow(size: u64, backing: Option<&str>) -> Vec<u8> {
+pub(in crate::vm) fn qcow(size: u64, backing: Option<&str>) -> Vec<u8> {
     let mut bytes = vec![0; CLUSTER];
     bytes[..4].copy_from_slice(b"QFI\xfb");
     bytes[4..8].copy_from_slice(&3_u32.to_be_bytes());

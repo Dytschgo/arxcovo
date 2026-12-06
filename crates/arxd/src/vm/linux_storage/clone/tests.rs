@@ -629,18 +629,12 @@ fn key(nonce: u8) -> RequestId {
 }
 
 fn seal_fixture(controller: &VmController<TestClock>) -> (Id, PairSlots, [ArtifactEvidence; 2]) {
-    seal_with_pins(
-        controller,
-        [1, 2].map(|tag| ArtifactPin {
-            size: 1,
-            sha256: [tag; 32],
-        }),
-    )
+    seal_with_pair(controller, |_| [1, 2].map(fixture_artifact))
 }
 
-fn seal_with_pins(
+fn seal_with_pair(
     controller: &VmController<TestClock>,
-    pins: [ArtifactPin; 2],
+    produce_pair: impl FnOnce(PairSlots) -> [ArtifactEvidence; 2],
 ) -> (Id, PairSlots, [ArtifactEvidence; 2]) {
     let build = BuildRequest {
         principal: OWNER,
@@ -675,20 +669,9 @@ fn seal_with_pins(
         slots.verification.disk,
         slots.verification.vars,
     ];
-    let mut evidence = [1, 2, 3, 4, 5].map(|tag| ArtifactEvidence {
-        identity: FileIdentity {
-            volume: 1,
-            file: [tag; 16],
-        },
-        directory: [6; 16],
-        pin: ArtifactPin {
-            size: 1,
-            sha256: [tag; 32],
-        },
-    });
-    for (proof, pin) in evidence.iter_mut().zip(pins) {
-        proof.pin = pin;
-    }
+    let [disk, vars] = produce_pair(slots.pair);
+    let [seed, check_disk, check_vars] = [3, 4, 5].map(fixture_artifact);
+    let evidence = [disk, vars, seed, check_disk, check_vars];
     let entries: Vec<_> = staged
         .into_iter()
         .zip(evidence)
@@ -705,6 +688,20 @@ fn seal_with_pins(
         Status::Succeeded
     );
     (slots.id, slots.pair, pair)
+}
+
+fn fixture_artifact(tag: u8) -> ArtifactEvidence {
+    ArtifactEvidence {
+        identity: FileIdentity {
+            volume: 1,
+            file: [tag; 16],
+        },
+        directory: [6; 16],
+        pin: ArtifactPin {
+            size: 1,
+            sha256: [tag; 32],
+        },
+    }
 }
 
 #[test]
@@ -1759,7 +1756,12 @@ fn real_preparation_runner_gates_creation_and_disposes_through_the_storage_adapt
             )
             .unwrap();
         assert_eq!(workspace.held_metadata_permits.get(), 0);
-        assert!(prepared.disk.path.exists() && prepared.vars.path.exists());
+        assert!(
+            prepared
+                .pair()
+                .iter()
+                .all(|artifact| artifact.path.exists())
+        );
         drop(slot);
         assert_eq!(
             recover_interrupted(data.path(), key, &session),

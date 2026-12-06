@@ -8,7 +8,11 @@ use super::super::{
 };
 use crate::vm::{ArtifactEvidence, Id, PairSlots, paths::ArtifactPin};
 use sha2::{Digest, Sha256};
-use std::{num::NonZeroU64, path::Path, time::Instant};
+use std::{
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::vm::linux_storage) enum FilesystemType {
@@ -107,6 +111,10 @@ pub(in crate::vm::linux_storage) trait EnrollmentEvidence:
 }
 
 impl Enrollment<'_> {
+    pub(in crate::vm::linux_storage) fn golden_disk_path(&self, key: Id) -> PathBuf {
+        self.paths.golden.join(format!("{}.disk", hex::encode(key)))
+    }
+
     pub(in crate::vm::linux_storage) fn check_binding(
         &self,
         held: &dyn EnrollmentEvidence,
@@ -123,9 +131,9 @@ impl Enrollment<'_> {
             || self.scope.workspace != self.bound.workspace
             || self.scope.outer != self.bound.outer
             || self.scope.filesystem_bytes.get() > self.bound.bytes
-            || [paths.workspace, paths.outer, paths.golden]
-                .iter()
-                .any(|path| !absolute_root(path))
+            || !absolute_root(paths.workspace)
+            || !absolute_root(paths.outer)
+            || !valid_golden_root(paths.golden)
             || self.outer.fsid == [0; 16]
             || self.outer.uuid == [0; 16]
             || self.outer.incarnation == [0; 16]
@@ -244,6 +252,19 @@ fn absolute_root(path: &Path) -> bool {
             && !component.contains(&0)
             && !component.contains(&b'\\')
     })
+}
+
+fn valid_golden_root(path: &Path) -> bool {
+    // Windows tests stage real backing files on a disposable drive path.
+    #[cfg(all(test, windows))]
+    if matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+    ) {
+        return path.is_absolute();
+    }
+    absolute_root(path)
 }
 
 fn valid_mount_path(path: &Path) -> bool {

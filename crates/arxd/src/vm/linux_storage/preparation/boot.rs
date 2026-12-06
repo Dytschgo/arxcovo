@@ -67,11 +67,7 @@ impl<G: BootStorage> StorageWriter<'_, G> {
             self.held
                 .verify_golden_pair(slots, pins)
                 .map_err(|_| REFUSED)?;
-            let golden = self.enrollment.paths.golden.join(format!(
-                "{}.{}",
-                hex::encode(slots.disk.key),
-                slots.disk.role
-            ));
+            let golden = self.enrollment.golden_disk_path(slots.disk.key);
             let plan = inspect(&files, pins[0], &golden)?;
             self.check_in(db, self.epoch())?;
             metadata

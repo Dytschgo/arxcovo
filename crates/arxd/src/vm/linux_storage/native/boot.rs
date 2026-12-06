@@ -2,7 +2,7 @@ use super::{NativeWriter, OPEN_LEAF, UNCONFIRMED, open_prepared_slot};
 use crate::store::vm::linux_committed::proof::CommittedClone;
 use crate::vm::{
     Clock, VmController,
-    linux_kvm_launch::native::{BootInputs, PreparedTest},
+    linux_kvm_launch::native::{BootInputs, PreparedTest, RecipeMedia},
     linux_preparation::PreparationLeaf,
     linux_storage::{
         clone::writer::{Allocation, ClaimScope, StorageEffects, StorageWriter},
@@ -107,8 +107,17 @@ impl StorageWriter<'_, NativeWriter<'_>> {
             controller,
             committed,
             inputs.anchor,
-            |files, golden, path| {
-                inputs.prepare(policy, &slot, files, path, golden, committed.disk.images)
+            |files, golden, golden_path| {
+                inputs.prepare(
+                    policy,
+                    RecipeMedia {
+                        slot: &slot,
+                        files,
+                        golden_path,
+                        golden,
+                        image_budget: committed.disk.images,
+                    },
+                )
             },
         )
     }
