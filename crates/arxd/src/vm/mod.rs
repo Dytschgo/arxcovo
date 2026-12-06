@@ -21,6 +21,13 @@ pub use host_registry::{calm_life_image_cli, registry_import_cli};
 pub mod console;
 mod controller;
 pub mod guest;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+mod linux_cgroup_controls;
 pub(crate) mod linux_cgroup_spawn;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[allow(dead_code, reason = "the Linux VM worker is not wired yet")]
@@ -55,6 +62,8 @@ mod linux_preparation;
 )]
 pub(crate) mod linux_storage;
 pub(crate) mod linux_test_admission;
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+mod linux_test_live;
 mod model;
 pub mod paths;
 mod policy;
