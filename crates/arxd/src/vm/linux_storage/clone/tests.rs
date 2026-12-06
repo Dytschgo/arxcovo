@@ -1002,7 +1002,7 @@ fn controller_clock() -> TestClock {
 fn ledger_bytes(controller: &VmController<TestClock>) -> u64 {
     controller
         .compose_store()
-        .read_only(crate::store::vm::disk_bytes)
+        .read_only(|db| crate::store::vm::disk_bytes(db))
         .unwrap()
         .unwrap()
 }

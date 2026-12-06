@@ -352,7 +352,7 @@ pub(crate) fn btrfs_spaces(fd: BorrowedFd<'_>) -> io::Result<Option<Vec<BtrfsSpa
     Ok((count < SPACE_SLOTS).then(|| args.spaces[..count].to_vec()))
 }
 
-/// Linux x86-64 struct if_dqblk. Values are bytes and inode counts.
+/// Linux x86-64 struct `if_dqblk`. Values are bytes and inode counts.
 #[derive(Default)]
 #[repr(C)]
 struct DiskQuota {

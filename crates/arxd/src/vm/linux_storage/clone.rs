@@ -171,7 +171,7 @@ impl<C: Clock> ReservedClone<'_, C> {
             writer.check_in(db, self.epoch)?;
             effect(writer, db)
         })?
-        .map_err(Into::into)
+        .map_err(|reason| Denied(reason).into())
     }
 
     /// Attach the scope before the preparation runner may create its slot.

@@ -6,7 +6,6 @@ use super::{
     slot_path, sync_dir,
 };
 use crate::vm::{
-    Id,
     linux_preparation::{
         CleanupClaim, DisposalProgress, ObjectIdentity, PreparationCleanup, PreparationKey,
         PreparationLeaf, ReleasedPreparation, dispose_checkpointed,
@@ -259,7 +258,7 @@ pub(super) fn file_identity(file: &File) -> io::Result<FileIdentity> {
 }
 
 #[cfg(unix)]
-pub(super) fn inode_bytes(inode: u64) -> Id {
+pub(super) fn inode_bytes(inode: u64) -> crate::vm::Id {
     u128::from(inode).to_le_bytes()
 }
 
