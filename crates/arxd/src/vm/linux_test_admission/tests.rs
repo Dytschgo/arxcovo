@@ -71,7 +71,7 @@ fn make_plan() -> Plan {
 
 fn make_binding(now: Instant) -> Binding {
     let until = TimePair {
-        monotonic: now + Duration::from_secs(60),
+        monotonic: now + Duration::from_mins(1),
         utc_ms: NOW_UTC + 60_000,
     };
     Binding {
@@ -150,7 +150,7 @@ fn make_snapshot(binding: &Binding, now: ClockReading) -> Snapshot {
         owner: binding.owner,
         boot: binding.hierarchy.boot,
         source: binding.activity_source,
-        continuous_from: now.monotonic - IDLE_MIN,
+        continuous_from: now.monotonic.checked_sub(IDLE_MIN).unwrap(),
         source_capture: stamp,
     };
     let accounting = binding
@@ -268,7 +268,7 @@ enum AssetFault {
 }
 
 impl Machine {
-    fn set(&mut self, node: u8, control: Control, value: impl ToString) {
+    fn set(&mut self, node: u8, control: Control, value: &(impl ToString + ?Sized)) {
         self.files
             .insert((node, control), value.to_string().into_bytes());
     }
@@ -311,7 +311,7 @@ impl HeldControls for Fence {
         let value = if state.bad_readback == Some(control) {
             match control {
                 Control::MemoryMax => {
-                    state.set(4, control, decimal(value)? + 4096);
+                    state.set(4, control, &(decimal(value)? + 4096));
                     return Ok(());
                 }
                 Control::Cpus => "0-4",
@@ -353,10 +353,10 @@ impl LinuxFence for Fence {
         self.0.borrow().now
     }
 
-    fn snapshot(&mut self, stage: Check) -> Result<Snapshot> {
+    fn snapshot(&mut self, check: Check) -> Result<Snapshot> {
         let state = self.0.borrow();
         if let Some((when, reason)) = state.missing_authority
-            && stage == when
+            && check == when
         {
             return Err(reason);
         }
@@ -379,13 +379,13 @@ impl LinuxFence for Fence {
         match (role, state.asset_fault) {
             (VerityRole::Executable, Some(AssetFault::ExecutableBytes)) => bytes[1] = 0,
             (VerityRole::Executable, Some(AssetFault::ExecutableAnchor)) => {
-                observed.anchor = file(99)
+                observed.anchor = file(99);
             }
             (VerityRole::UefiCode, Some(AssetFault::CodeVerity)) => {
-                observed.measured_verity = [99; 32]
+                observed.measured_verity = [99; 32];
             }
             (VerityRole::UefiCode, Some(AssetFault::CodeWritable)) => {
-                observed.readonly_regular = false
+                observed.readonly_regular = false;
             }
             _ => (),
         }
@@ -541,7 +541,7 @@ impl Fixture {
     fn new() -> Self {
         let now = ClockReading {
             utc_ms: NOW_UTC,
-            monotonic: Instant::now() + Duration::from_secs(3600),
+            monotonic: Instant::now() + Duration::from_hours(1),
         };
         let binding = make_binding(now.monotonic);
         let snapshot = make_snapshot(&binding, now);
@@ -595,15 +595,11 @@ impl Fixture {
                     "max 100000\n"
                 },
             );
-            state.set(
-                index,
-                Control::MemoryMax,
-                if index == 2 {
-                    (6 * GIB).to_string()
-                } else {
-                    "max".into()
-                },
-            );
+            if index == 2 {
+                state.set(index, Control::MemoryMax, &(6 * GIB));
+            } else {
+                state.set(index, Control::MemoryMax, "max");
+            }
             state.set(
                 index,
                 Control::PidsMax,
@@ -632,7 +628,7 @@ impl Fixture {
 
     fn start(&mut self) -> LinuxSession<Fence> {
         let authority = self.reserve().unwrap();
-        self.backend.start(authority).ok().expect("authorized exec")
+        self.backend.start(authority).expect("authorized exec")
     }
 
     fn assert_refused(&self, reason: Refusal) {
@@ -720,7 +716,7 @@ fn individual_cpu_byte_and_task_deficits_refuse() {
         (Control::PidsMax, "47".to_owned(), Refusal::Tasks),
     ] {
         let fixture = Fixture::new();
-        fixture.fence.0.borrow_mut().set(2, control, value);
+        fixture.fence.0.borrow_mut().set(2, control, &value);
         fixture.assert_refused(reason);
     }
     let fixture = Fixture::new();
@@ -748,7 +744,7 @@ fn missing_controllers_or_interfaces_fail_at_every_edge() {
                     .filter(|c| *c != controller)
                     .collect::<Vec<_>>()
                     .join(" ");
-                fixture.fence.0.borrow_mut().set(index, control, available);
+                fixture.fence.0.borrow_mut().set(index, control, &available);
                 fixture.assert_refused(Refusal::Hierarchy);
             }
         }
@@ -810,7 +806,7 @@ fn malformed_control_and_hierarchy_fail_closed() {
         .fence
         .0
         .borrow_mut()
-        .set(4, Control::PidsCurrent, "0".repeat(4097));
+        .set(4, Control::PidsCurrent, &"0".repeat(4097));
     fixture.assert_refused(Refusal::Control);
 
     let mut fixture = Fixture::new();
@@ -877,10 +873,10 @@ fn rational_limits_and_local_counter_headrooms() {
         for (node, memory_max, memory_current, tasks_max, tasks_current) in
             [(2, 20, 15, 80, 60), (3, 9, 2, 32, 4)]
         {
-            state.set(node, Control::MemoryMax, memory_max * GIB);
-            state.set(node, Control::MemoryCurrent, memory_current * GIB);
-            state.set(node, Control::PidsMax, tasks_max);
-            state.set(node, Control::PidsCurrent, tasks_current);
+            state.set(node, Control::MemoryMax, &(memory_max * GIB));
+            state.set(node, Control::MemoryCurrent, &(memory_current * GIB));
+            state.set(node, Control::PidsMax, &tasks_max);
+            state.set(node, Control::PidsCurrent, &tasks_current);
         }
     }
     let mut session = fixture.start();
@@ -892,7 +888,7 @@ fn rational_limits_and_local_counter_headrooms() {
             .fence
             .0
             .borrow_mut()
-            .set(2, Control::PidsCurrent, current);
+            .set(2, Control::PidsCurrent, &current);
         fixture.assert_refused(Refusal::Tasks);
     }
     let fixture = Fixture::new();
@@ -923,7 +919,7 @@ fn owner_cpu_and_ram_reserves_apply_at_shared_scopes() {
         .fence
         .0
         .borrow_mut()
-        .set(2, Control::MemoryMax, 22 * GIB);
+        .set(2, Control::MemoryMax, &(22 * GIB));
     fixture.assert_refused(Refusal::Cpu);
 
     let mut fixture = Fixture::new();
@@ -973,21 +969,17 @@ fn materialized_bootstrap_overlap_is_bound_to_exact_local_counters() {
             tasks: 1,
         };
         for node in [2_u8, 4] {
-            state.set(node, Control::MemoryCurrent, overlap.bytes);
-            state.set(node, Control::PidsCurrent, overlap.tasks);
+            state.set(node, Control::MemoryCurrent, &overlap.bytes);
+            state.set(node, Control::PidsCurrent, &overlap.tasks);
             state.snapshot.host.accounting[usize::from(node)].materialized =
                 Some((overlap, overlap));
         }
         if !proven {
-            state.set(4, Control::PidsCurrent, 2);
+            state.set(4, Control::PidsCurrent, &2);
         }
         drop(state);
         if proven {
-            let mut session = fixture
-                .backend
-                .start(authority)
-                .ok()
-                .expect("bounded overlap");
+            let mut session = fixture.backend.start(authority).expect("bounded overlap");
             assert_eq!(stop_and_release(&mut session), Ok(Disposition::Released));
         } else {
             assert_eq!(
@@ -1015,7 +1007,7 @@ fn sole_host_slot_counts_pending_and_quarantine_across_issuer_restart() {
         fixture.backend.start(authority).err(),
         Some(Refusal::CleanupUnconfirmed)
     );
-    let mut state = fixture.fence.0.borrow_mut();
+    let state = fixture.fence.0.borrow();
     state.assert_effects(1, 0, 0);
     assert_eq!(state.journal, vec![(CHILD, Gate::Exec)]);
     assert_eq!(state.active, Some(fixture.binding.subject.operation));
@@ -1075,7 +1067,11 @@ fn capture_age_and_utc_use_independent_clocks_and_source_timestamps() {
         state.snapshot.stamp.monotonic = if stamp < 0 {
             fixture.now.monotonic + Duration::from_nanos(1)
         } else {
-            fixture.now.monotonic - Duration::from_nanos(u64::try_from(stamp).unwrap())
+            fixture
+                .now
+                .monotonic
+                .checked_sub(Duration::from_nanos(u64::try_from(stamp).unwrap()))
+                .unwrap()
         };
         drop(state);
         if let Some(reason) = outcome {
@@ -1103,7 +1099,7 @@ fn capture_age_and_utc_use_independent_clocks_and_source_timestamps() {
 fn launch_deadlines_are_exclusive_and_cancel_wins_at_final_fence() {
     for (utc_delta, monotonic_delta, expected) in [
         (60_000, Duration::ZERO, Refusal::Deadline),
-        (0, Duration::from_secs(60), Refusal::Deadline),
+        (0, Duration::from_mins(1), Refusal::Deadline),
         (-1, Duration::ZERO, Refusal::Deadline),
     ] {
         let mut fixture = Fixture::new();
@@ -1631,7 +1627,6 @@ fn fresh_but_regressed_host_utc_prevents_resume_even_across_a_missing_utc_sample
         let mut session = fixture
             .backend
             .start(authority)
-            .ok()
             .expect("non-regressed exec");
         advance_host_sample(&fixture, Some(NOW_UTC - 1));
         assert_eq!(LinuxTest::resume(&mut session), Err(Refusal::Freshness));

@@ -27,7 +27,7 @@ const MAX_DEPTH: usize = 64;
 const MAX_RANGES: usize = CONTROL_LIMIT.div_ceil(2);
 const MAX_QUOTA: u64 = (1 << 44) - 1; // Linux scheduler MAX_BW, in microseconds.
 const PERIOD: u64 = 100_000;
-const IDLE_MIN: Duration = Duration::from_secs(600);
+const IDLE_MIN: Duration = Duration::from_mins(10);
 const FRESHNESS_MS: i64 = 5_000;
 const CONTROLLERS: [&str; 4] = ["cpu", "cpuset", "memory", "pids"];
 
