@@ -236,6 +236,132 @@ pub(crate) mod tests {
         ));
     }
 
+    fn png_with_chunks(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (kind, data) in chunks {
+            png.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+            let crc_start = png.len();
+            png.extend_from_slice(*kind);
+            png.extend_from_slice(data);
+            let crc = crc32(&png[crc_start..]);
+            png.extend_from_slice(&crc.to_be_bytes());
+        }
+        png
+    }
+
+    #[test]
+    fn png_admits_the_exact_byte_cap_and_refuses_one_byte_more() {
+        let fixture = hex::decode(PNG).unwrap();
+        let limit = 8 * 1024 * 1024;
+        // Add a CRC-valid ancillary chunk so only the frame size changes admission.
+        let padding = vec![0; limit - fixture.len() - 12 + 1];
+        let build = |padding: &[u8]| {
+            png_with_chunks(&[
+                (b"IHDR", &fixture[16..29]),
+                (b"arXc", padding),
+                (b"IDAT", &fixture[41..64]),
+                (b"IEND", &[]),
+            ])
+        };
+
+        let at_cap = build(&padding[..padding.len() - 1]);
+        assert_eq!(at_cap.len(), limit);
+        assert!(Frame::from_png(at_cap.into()).is_ok());
+
+        let above_cap = build(&padding);
+        assert_eq!(above_cap.len(), limit + 1);
+        assert!(matches!(
+            Frame::from_png(above_cap.into()),
+            Err(CaptureError::Fault)
+        ));
+    }
+
+    #[test]
+    fn png_refuses_a_bad_signature_and_every_truncated_prefix() {
+        let png: Bytes = hex::decode(PNG).unwrap().into();
+        for len in 0..png.len() {
+            assert!(
+                matches!(Frame::from_png(png.slice(..len)), Err(CaptureError::Fault)),
+                "truncated frame of {len} bytes"
+            );
+        }
+        let mut bad_signature = png.to_vec();
+        bad_signature[0] = 0;
+        assert!(matches!(
+            Frame::from_png(bad_signature.into()),
+            Err(CaptureError::Fault)
+        ));
+    }
+
+    #[test]
+    fn png_bounds_width_and_height_independently() {
+        for ((width, height), expected) in [
+            ((1u32, 8192u32), Ok((1, 8192))),
+            ((8192, 1), Ok((8192, 1))),
+            ((1, 0), Err(CaptureError::Fault)),
+            ((8193, 1), Err(CaptureError::Fault)),
+            ((1, 8193), Err(CaptureError::Fault)),
+        ] {
+            let mut png = hex::decode(PNG).unwrap();
+            png[16..20].copy_from_slice(&width.to_be_bytes());
+            png[20..24].copy_from_slice(&height.to_be_bytes());
+            reseal(&mut png, 8);
+            let dimensions = Frame::from_png(png.into()).map(|frame| {
+                let (width, height, _) = frame.image();
+                (width, height)
+            });
+            assert_eq!(dimensions, expected, "{width}x{height} header");
+        }
+    }
+
+    #[test]
+    fn png_requires_one_header_image_data_and_a_terminal_empty_end() {
+        let fixture = hex::decode(PNG).unwrap();
+        let header = (b"IHDR", &fixture[16..29]);
+        let data = (b"IDAT", &fixture[41..64]);
+        let end = (b"IEND", b"".as_slice());
+        let mut long_header = header.1.to_vec();
+        long_header.push(0);
+        for (case, chunks) in [
+            (
+                "ancillary before header",
+                &[(b"arXc", b"".as_slice()), header, data, end][..],
+            ),
+            ("short header", &[(b"IHDR", &header.1[..12]), data, end][..]),
+            (
+                "long header",
+                &[(b"IHDR", long_header.as_slice()), data, end][..],
+            ),
+            ("duplicate header", &[header, header, data, end][..]),
+            ("missing image data", &[header, end][..]),
+            ("empty image data", &[header, (b"IDAT", b""), end][..]),
+            ("nonempty end", &[header, data, (b"IEND", b"x")][..]),
+            ("duplicate end", &[header, data, end, end][..]),
+        ] {
+            assert!(
+                matches!(
+                    Frame::from_png(png_with_chunks(chunks).into()),
+                    Err(CaptureError::Fault)
+                ),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn png_accepts_an_image_stream_split_across_multiple_data_chunks() {
+        let fixture = hex::decode(PNG).unwrap();
+        let png = png_with_chunks(&[
+            (b"IHDR", &fixture[16..29]),
+            (b"IDAT", &fixture[41..51]),
+            (b"IDAT", &fixture[51..64]),
+            (b"IDAT", &[]),
+            (b"IEND", &[]),
+        ]);
+        let (width, height, _) = Frame::from_png(png.into()).unwrap().image();
+        assert_eq!((width, height), PNG_SIZE);
+    }
+
     struct FixtureFile(PathBuf);
 
     impl CaptureArtifact for FixtureFile {
