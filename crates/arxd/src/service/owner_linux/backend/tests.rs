@@ -3,7 +3,7 @@ use crate::exec::hierarchy::fake::{Dir, Fake};
 use crate::{
     exec::{CapturedOutput, ObservedIdentity, Outcome, RunResult, TreeBoundary},
     service::{
-        config::{Account, AccountKind, LinuxOwnerRequest},
+        config::{Account, AccountKind, owner_linux::LinuxOwnerRequest},
         layout::Error,
     },
 };
