@@ -66,6 +66,29 @@ fn fill_random(raw: &mut [u8; 32]) {
         *b = 0xa5 ^ u8::try_from(i).unwrap();
     }
 }
+pub(super) fn private_temp_dir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .prefix("arx-client-")
+        .tempdir()
+        .expect("owned temporary directory")
+}
+
+#[cfg(unix)]
+pub(super) fn assert_close_on_exec(file: ClientHandle<'_>) {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: `file` holds a live descriptor and F_GETFD takes no variadic argument.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+    assert_ne!(flags, -1, "descriptor flags acquired");
+    assert_ne!(flags & libc::FD_CLOEXEC, 0, "noninheritable descriptor");
+}
+
 struct Fixture {
     _temp: tempfile::TempDir,
     parent: PathBuf,
@@ -73,7 +96,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap_or_else(|_| panic!("owned temporary directory"));
+        let temp = private_temp_dir();
         // Canonicalize only the test-owned base (macOS /var is a symlink).
         let root = temp
             .path()
@@ -132,12 +155,11 @@ impl Fixture {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::io::AsHandle;
             let f = fs::File::open(&self.out).unwrap();
             assert!(
                 platform::NativeFileOps::new()
                     .unwrap()
-                    .verify(f.as_handle(), f.metadata().unwrap().len())
+                    .verify(&f, f.metadata().unwrap().len())
                     .is_ok(),
                 "file owner/link/ACL"
             );
@@ -200,7 +222,7 @@ impl PostCreateOps for Ops {
         self.result(Step::Mode)?;
         self.native.mode(f)
     }
-    fn write(&mut self, f: ClientHandle<'_>, b: &[u8]) -> io::Result<()> {
+    fn write(&mut self, f: &File, b: &[u8]) -> io::Result<()> {
         self.result(Step::Write)?;
         if self.prefix {
             self.native.write(f, &b[..13])?;
@@ -218,7 +240,7 @@ impl PostCreateOps for Ops {
         self.result(Step::SyncParent)?;
         self.native.sync_parent(f)
     }
-    fn verify(&mut self, f: ClientHandle<'_>, n: u64) -> io::Result<()> {
+    fn verify(&mut self, f: &File, n: u64) -> io::Result<()> {
         self.result(Step::Verify)?;
         if self.acquisition {
             self.native.verify_with(|| Err(error()), n)
@@ -226,6 +248,37 @@ impl PostCreateOps for Ops {
             self.native.verify(f, n)
         }
     }
+}
+
+#[test]
+fn write_uses_the_held_file_and_respects_read_only_access() {
+    use std::io::{Read, Seek};
+
+    let fixture = private_temp_dir();
+    let path = fixture.path().join("credential.json");
+    let mut options = File::options();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path).unwrap();
+    let mut ops = platform::NativeFileOps::new().unwrap();
+    ops.write(&file, b"first").unwrap();
+    ops.write(&file, b" second").unwrap();
+    assert_eq!((&file).stream_position().unwrap(), 12);
+    (&file).rewind().unwrap();
+    let mut observed = Vec::new();
+    (&file).read_to_end(&mut observed).unwrap();
+    assert_eq!(observed, b"first second");
+    drop(file);
+
+    let mut read_only = File::open(&path).unwrap();
+    assert!(ops.write(&read_only, b"rejected").is_err());
+    observed.clear();
+    read_only.read_to_end(&mut observed).unwrap();
+    assert_eq!(observed, b"first second");
 }
 #[test]
 fn lexical_matrix_and_order() {
@@ -564,7 +617,7 @@ fn unix_real_invalid_verify_retained_states() {
         fn mode(&mut self, f: ClientHandle<'_>) -> io::Result<()> {
             self.ops.mode(f)
         }
-        fn write(&mut self, f: ClientHandle<'_>, b: &[u8]) -> io::Result<()> {
+        fn write(&mut self, f: &File, b: &[u8]) -> io::Result<()> {
             self.ops.write(f, b)
         }
         fn flush(&mut self, f: ClientHandle<'_>) -> io::Result<()> {
@@ -573,11 +626,16 @@ fn unix_real_invalid_verify_retained_states() {
         fn sync_parent(&mut self, f: ClientHandle<'_>) -> io::Result<()> {
             self.ops.sync_parent(f)
         }
-        fn verify(&mut self, f: ClientHandle<'_>, n: u64) -> io::Result<()> {
+        fn verify(&mut self, f: &File, n: u64) -> io::Result<()> {
+            use std::os::fd::AsFd;
+
             match self.kind {
                 0 => fs::hard_link(&self.path, format!("{}.link", self.path))?,
                 1 => {
-                    assert!(crate::unix_ffi::fchmod(f, 0o640).is_ok(), "fixture mode");
+                    assert!(
+                        crate::unix_ffi::fchmod(f.as_fd(), 0o640).is_ok(),
+                        "fixture mode"
+                    );
                 }
                 _ => self.ops.native.write(f, b"x")?,
             }
@@ -632,13 +690,13 @@ fn windows_every_fact_rejection_traverses_verify_to_partial() {
         kind: u8,
     }
     impl PostCreateOps for Invalid {
-        fn write(&mut self, f: ClientHandle<'_>, b: &[u8]) -> io::Result<()> {
+        fn write(&mut self, f: &File, b: &[u8]) -> io::Result<()> {
             self.ops.write(f, b)
         }
         fn flush(&mut self, f: ClientHandle<'_>) -> io::Result<()> {
             self.ops.flush(f)
         }
-        fn verify(&mut self, _f: ClientHandle<'_>, n: u64) -> io::Result<()> {
+        fn verify(&mut self, _f: &File, n: u64) -> io::Result<()> {
             self.ops.calls.push(Step::Verify);
             let facts = self.ops.native.fixture_facts(self.kind, n);
             self.ops.native.verify_with(|| Ok(facts), n)
@@ -758,20 +816,17 @@ fn windows_nonprivate_parent_and_junction_refused_unchanged() {
 #[cfg(windows)]
 #[test]
 fn windows_native_verify_rejection_and_acquisition_reach_partial() {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsHandle};
+    use std::os::windows::fs::OpenOptionsExt;
     let f = Fixture::new();
     f.run(&mut Ops::new()).unwrap();
     let before = f.bytes();
     let len = before.len() as u64;
     let held = fs::File::open(&f.out).unwrap_or_else(|_| panic!("held fixture"));
     let mut native = platform::NativeFileOps::new().unwrap();
-    assert!(
-        native.verify(held.as_handle(), len).is_ok(),
-        "valid native control"
-    );
+    assert!(native.verify(&held, len).is_ok(), "valid native control");
     assert!(
         matches!(
-            partial(native.verify(held.as_handle(), len + 1)),
+            partial(native.verify(&held, len + 1)),
             Err(ClientError::Partial)
         ),
         "native checker rejection"
@@ -782,7 +837,7 @@ fn windows_native_verify_rejection_and_acquisition_reach_partial() {
         .unwrap_or_else(|_| panic!("attributes-only fixture"));
     assert!(
         matches!(
-            partial(native.verify(meta.as_handle(), len)),
+            partial(native.verify(&meta, len)),
             Err(ClientError::Partial)
         ),
         "native acquisition failure"
@@ -802,7 +857,7 @@ fn held_file_is_noninheritable_and_existing_private_parent_unchanged() {
         fn mode(&mut self, f: ClientHandle<'_>) -> io::Result<()> {
             self.ops.mode(f)
         }
-        fn write(&mut self, f: ClientHandle<'_>, b: &[u8]) -> io::Result<()> {
+        fn write(&mut self, f: &File, b: &[u8]) -> io::Result<()> {
             self.ops.write(f, b)
         }
         fn flush(&mut self, f: ClientHandle<'_>) -> io::Result<()> {
@@ -812,19 +867,17 @@ fn held_file_is_noninheritable_and_existing_private_parent_unchanged() {
         fn sync_parent(&mut self, f: ClientHandle<'_>) -> io::Result<()> {
             self.ops.sync_parent(f)
         }
-        fn verify(&mut self, f: ClientHandle<'_>, n: u64) -> io::Result<()> {
+        fn verify(&mut self, f: &File, n: u64) -> io::Result<()> {
             #[cfg(unix)]
             {
-                use std::os::fd::AsRawFd;
-                assert!(
-                    unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC != 0,
-                    "noninheritable file"
-                );
+                use std::os::fd::AsFd;
+                assert_close_on_exec(f.as_fd());
             }
             #[cfg(windows)]
             {
                 use std::os::windows::io::AsRawHandle;
                 let mut flags = 0;
+                // SAFETY: `f` is a live handle and `flags` is writable output storage.
                 assert!(
                     unsafe {
                         windows_sys::Win32::Foundation::GetHandleInformation(
@@ -952,12 +1005,10 @@ fn native_readonly_handle_errors_reach_partial() {
     let readonly = fs::File::open(&f.out).unwrap_or_else(|_| panic!("readonly fixture"));
     #[cfg(windows)]
     let handle = readonly.as_handle();
-    #[cfg(unix)]
-    let handle = readonly.as_fd();
     let mut native = platform::NativeFileOps::new().unwrap();
     assert!(
         matches!(
-            partial(native.write(handle, b"synthetic")),
+            partial(native.write(&readonly, b"synthetic")),
             Err(ClientError::Partial)
         ),
         "native Write failure"

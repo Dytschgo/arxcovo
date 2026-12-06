@@ -2,8 +2,12 @@ use super::{ClientError, ClientHandle, PostCreateOps};
 use std::{
     ffi::CString,
     fs::File,
-    io::{self, Write},
-    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
+    io,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::fs::OpenOptionsExt,
+    },
+    path::Path,
 };
 #[cfg(test)]
 fn cv(value: i32) -> io::Result<()> {
@@ -45,6 +49,14 @@ fn open_at(
         crate::unix_ffi::openat_create(fd, name, flags, mode)
     }
 }
+fn open_traversal_start(path: &Path) -> io::Result<OwnedFd> {
+    // OpenOptions retries EINTR. Keep the directory, no-follow and close-on-exec flags.
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map(OwnedFd::from)
+}
 pub(super) struct Parent {
     pins: Vec<OwnedFd>,
     name: CString,
@@ -54,16 +66,8 @@ impl Parent {
         let mut names: Vec<_> = out[1..].split('/').collect();
         let name = CString::new(names.pop().ok_or(ClientError::Argument)?)
             .map_err(|_| ClientError::Argument)?;
-        let root = unsafe {
-            libc::open(
-                c"/".as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if root == -1 {
-            return Err(ClientError::Parent);
-        }
-        let mut pins = vec![unsafe { OwnedFd::from_raw_fd(root) }];
+        let root = open_traversal_start(Path::new("/")).map_err(|_| ClientError::Parent)?;
+        let mut pins = vec![root];
         for (i, part) in names.iter().enumerate() {
             let c = CString::new(*part).map_err(|_| ClientError::Argument)?;
             let fd = pins.last().unwrap().as_fd();
@@ -158,18 +162,14 @@ impl PostCreateOps for NativeFileOps {
     fn mode(&mut self, f: ClientHandle<'_>) -> io::Result<()> {
         crate::unix_ffi::fchmod(f, 0o600)
     }
-    fn write(&mut self, f: ClientHandle<'_>, json: &[u8]) -> io::Result<()> {
-        let mut file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(f.as_raw_fd()) });
-        file.write_all(json)
-    }
     fn flush(&mut self, f: ClientHandle<'_>) -> io::Result<()> {
         crate::unix_ffi::fsync(f)
     }
     fn sync_parent(&mut self, f: ClientHandle<'_>) -> io::Result<()> {
         crate::unix_ffi::fsync(f)
     }
-    fn verify(&mut self, f: ClientHandle<'_>, expected: u64) -> io::Result<()> {
-        self.verify_with(|| stat(f), expected)
+    fn verify(&mut self, f: &File, expected: u64) -> io::Result<()> {
+        self.verify_with(|| stat(f.as_fd()), expected)
     }
 }
 
@@ -178,4 +178,45 @@ impl PostCreateOps for NativeFileOps {
 fn native_mode_sync_conversion() {
     assert!(cv(-1).is_err(), "failed native return");
     assert!(cv(0).is_ok(), "successful native return");
+}
+
+#[cfg(test)]
+#[test]
+fn traversal_starts_with_a_read_only_noninheritable_directory() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    let root = open_traversal_start(Path::new("/")).unwrap();
+    let same = open_at(
+        root.as_fd(),
+        &CString::new(".").unwrap(),
+        libc::O_DIRECTORY,
+        0,
+    )
+    .unwrap();
+    let flags = crate::unix_ffi::status_flags(root.as_fd()).unwrap();
+    assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
+    super::tests::assert_close_on_exec(root.as_fd());
+    let expected = std::fs::metadata("/").unwrap();
+    for fd in [root, same] {
+        let observed = File::from(fd).metadata().unwrap();
+        assert!(observed.is_dir());
+        assert_eq!(observed.dev(), expected.dev());
+        assert_eq!(observed.ino(), expected.ino());
+    }
+
+    let fixture = super::tests::private_temp_dir();
+    assert!(open_traversal_start(fixture.path()).is_ok());
+    let regular = fixture.path().join("regular");
+    File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&regular)
+        .unwrap();
+    assert!(open_traversal_start(&regular).is_err());
+
+    let link = fixture.path().join("directory-link");
+    symlink(".", &link).unwrap();
+    assert!(link.is_dir());
+    assert!(open_traversal_start(&link).is_err());
 }
