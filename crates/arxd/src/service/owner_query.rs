@@ -240,6 +240,10 @@ pub enum LaunchdTermination {
 }
 /// Borrowed capture boundary. Deliberately no Debug/Display of private streams.
 #[derive(Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Callers supply independent completeness and truncation flags for both streams"
+)]
 pub struct LaunchdObservation<'a> {
     pub termination: LaunchdTermination,
     pub stdout: &'a [u8],

@@ -33,6 +33,10 @@ pub enum Scm {
 }
 /// Complete fixed SCM registration contract, consumed by the future adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Public SCM registration fields represent independent native settings"
+)]
 pub struct Registration {
     pub name: &'static str,
     pub image: PathBuf,

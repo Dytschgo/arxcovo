@@ -170,7 +170,7 @@ fn durable_windows_negative_cases(win: &Evidence) -> Vec<(&'static str, Evidence
             e.observation = Some(Observation::Unix {
                 uid: 61001,
                 gid: 61001,
-            })
+            });
         },
         Reason::ExecutionFailed,
     );

@@ -1,13 +1,41 @@
 //! Process-retained bound startup. No service caller is activated by this slice.
 #![allow(dead_code)] // Private future composition entry; no activation in step 5a.
-use super::*;
+use super::adapter::{LogAdapter, SmAdapter};
+use super::{
+    Arx, ConsensusNode, Engine, Params, READ_PERMITS, ShutdownReport, issue, startup_recovery,
+};
+#[cfg(any(test, target_os = "linux"))]
+use super::{
+    BasicNode, LogPos, StateStore, StoredEntry, VoteLogStore, checked_clock, learner_admission,
+    peer_transport,
+};
+#[cfg(test)]
+use super::{Command, EngineEnd, Init, Members, MembershipBlob, Phase, encode, mem_net, preflight};
+#[cfg(target_os = "linux")]
+use super::{
+    Id, LeaderId, StoreError, WireMembership, anchor_query, id, initial_promotion, issuer_transfer,
+    membership_observation, peer_control_wire, peer_network, peer_registry,
+};
+#[cfg(all(test, target_os = "linux"))]
+use super::{decode, from_stored, pos};
 use crate::cluster::{
     bound_open::OwnedStores,
     join_receipt::ExpectedIdentity,
     startup_plan::{Owner, Plan, Refusal},
 };
+use openraft::network::{NetSnapshot, RaftNetworkFactory};
 use startup_recovery::{Observation, StartIntent};
+use std::sync::{Arc, Mutex};
+#[cfg(any(test, target_os = "linux"))]
+use std::time::Duration;
+#[cfg(all(test, target_os = "linux"))]
+use std::{collections::BTreeMap, sync::Weak};
+use tokio::sync::Semaphore;
+#[cfg(all(test, target_os = "linux"))]
+use tokio::sync::oneshot;
 use tokio::sync::{Notify, watch};
+#[cfg(target_os = "linux")]
+use tokio::time::Instant;
 
 pub(crate) mod activation {
     #[cfg(target_os = "linux")]
@@ -60,6 +88,10 @@ pub(super) enum Status {
     ClosedAfterFounderRefusal,
     Unconfirmed,
 }
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Child modules observe and update independent custody and close latches"
+)]
 struct State {
     owner: Option<Owner>,
     stores: Option<OwnedStores>,
@@ -525,22 +557,8 @@ where
         let intent_after_start = intent.peer;
         #[cfg(target_os = "linux")]
         let intent_after_start_cluster = intent.cluster;
-        let prepared = tokio::task::spawn_blocking(move || {
-            #[cfg(target_os = "linux")]
-            if founder::linux::has_recovered_issuer(job) {
-                return None;
-            }
-            if let Some(plan) = plan {
-                job.prepare(plan, &intent, expected.as_ref());
-            } else {
-                #[cfg(target_os = "linux")]
-                learner::prepare(job, &intent);
-            }
-            #[cfg(target_os = "linux")]
-            founder::prepare(job, &intent)
-        })
-        .await;
-        let Ok(_prepared) = prepared else {
+        let prepared = prepare_retained(job, plan, intent, expected).await;
+        let Ok(prepared) = prepared else {
             #[cfg(test)]
             if let Some(w) = &witness {
                 w.fail("preparation_join");
@@ -548,229 +566,350 @@ where
             job.set(Status::Unconfirmed);
             return;
         };
+        #[cfg(not(target_os = "linux"))]
+        let () = prepared;
         #[cfg(test)]
-        let original = if let Some(w) = &witness {
-            let proof = w.prepared(&job.state());
-            match proof {
-                Ok(pointers) => Some(pointers),
-                Err(reason) => {
-                    w.fail(reason);
-                    job.set(Status::Unconfirmed);
-                    return;
-                }
-            }
-        } else {
-            None
+        let Ok(original) = verify_prepared(job, witness.as_deref()) else {
+            return;
         };
         let prepared_to_start = {
             let state = job.state();
             state.status == Status::Prepared && !Job::process_stop_requested(&state)
         };
         if prepared_to_start {
-            let config = if let Ok(c) = params.config() {
-                Arc::new(c)
-            } else {
+            let Some(config) = prepare_engine(
+                job,
+                params,
                 #[cfg(test)]
-                if let Some(w) = &witness {
-                    w.fail("config");
-                    job.set(Status::Unconfirmed);
-                    return;
-                }
-                job.set(Status::Refused);
-                job.close.notified().await;
-                if job.begin_close() {
-                    job.finish_close(None, true, false);
-                }
+                witness.as_deref(),
+            )
+            .await
+            else {
                 return;
             };
-            if job.transfer().is_err() {
+            #[cfg(test)]
+            let Ok(startup_release) = verify_transfer(job, witness.as_deref().zip(original)) else {
+                return;
+            };
+            if !start_retained_engine(
+                job,
+                node_id,
+                config,
+                network,
                 #[cfg(test)]
-                if let Some(w) = &witness {
-                    w.fail("transfer");
-                }
-                job.set(Status::Unconfirmed);
+                startup_release,
+                #[cfg(test)]
+                witness.as_deref(),
+            )
+            .await
+            {
                 return;
             }
-            // Only the test-owned witness can pass the test-build stop.
-            #[cfg(test)]
-            let startup_release = if let Some((w, original)) = witness.as_ref().zip(original) {
-                let proof = w.transferred(&job.state(), original);
-                if let Err(reason) = proof {
-                    w.fail(reason);
-                    job.set(Status::Unconfirmed);
-                    return;
-                }
-                Some(w.take_startup_release())
-            } else {
-                // The Linux founder entry requires its own fixture capability.
-                #[cfg(target_os = "linux")]
-                let allowed = founder::linux::hosted_fixture(job) || learner::hosted_fixture(job);
-                #[cfg(not(target_os = "linux"))]
-                let allowed = false;
-                if !allowed {
-                    job.set(Status::Prepared);
-                    return;
-                }
-                None
-            };
+            #[cfg(target_os = "linux")]
             {
-                let (ls, sm) = job.state().adapters.as_ref().unwrap().clone();
-                let log_released = ls.0.lock().unwrap().released();
-                let sm_released = sm.0.lock().unwrap().released();
-                let log_weak = Arc::downgrade(&ls.0);
-                let sm_weak = Arc::downgrade(&sm.0);
-                job.set(Status::EngineMayExist);
-                let startup = tokio::spawn(async move {
-                    // Hold the published boundary until the test drops its observer.
-                    #[cfg(test)]
-                    if let Some(release) = startup_release {
-                        release.await.map_err(|_| ())?;
-                    }
-                    let raft = Engine::new(node_id, config, network, ls, sm.clone())
-                        .await
-                        .map_err(|_| ())?;
-                    let node = ConsensusNode {
-                        id: node_id,
-                        issue_permits: Arc::new(Semaphore::new(issue::MAX_ISSUING)),
-                        read_permits: Arc::new(Semaphore::new(READ_PERMITS)),
-                        #[cfg(test)]
-                        read_blocking: Arc::default(),
-                        raft: Some(raft),
-                        sm: Some(sm),
-                        log_released,
-                        sm_released,
-                        log_weak,
-                        sm_weak,
-                        permits: Arc::new(Semaphore::new(64)),
-                        owners: Mutex::default(),
-                    };
-                    // Install before notification, even without an observer.
-                    job.state().node = Some(Arc::new(tokio::sync::Mutex::new(node)));
-                    Ok::<_, ()>(())
-                })
-                .await;
-                if !matches!(startup, Ok(Ok(()))) {
-                    #[cfg(test)]
-                    if let Some(w) = &witness {
-                        w.fail("startup_join");
-                    }
-                    job.set(Status::Unconfirmed);
-                    return;
-                }
-                job.state().adapters = None; // release startup clones before shutdown
-                job.set(Status::Running);
-                #[cfg(target_os = "linux")]
-                {
-                    let outcome = if let Some(prepared) = _prepared {
-                        Some(prepared.run(job).await)
-                    } else if founder::linux::has_recovered_issuer(job) {
-                        Some(founder::linux::attach_recovered(job, intent_after_start).await)
-                    } else {
-                        None
-                    };
-                    match outcome {
-                        Some(Ok(())) => {
-                            if let Some(network) = issuer_network {
-                                job.install_learner_admission(&network);
-                            }
-                            job.set(Status::FounderReady);
+                let outcome = if let Some(prepared) = prepared {
+                    Some(prepared.run(job).await)
+                } else if founder::linux::has_recovered_issuer(job) {
+                    Some(founder::linux::attach_recovered(job, intent_after_start).await)
+                } else {
+                    None
+                };
+                match outcome {
+                    Some(Ok(())) => {
+                        if let Some(network) = issuer_network {
+                            job.install_learner_admission(&network);
                         }
-                        Some(Err(reason)) => founder::refuse(job, reason),
-                        None => {}
+                        job.set(Status::FounderReady);
                     }
+                    Some(Err(reason)) => founder::refuse(job, reason),
+                    None => {}
                 }
-                #[cfg(target_os = "linux")]
                 learner::attach(job, &intent_after_start).await;
             }
         }
+        close_after_start(
+            job,
+            #[cfg(target_os = "linux")]
+            intent_after_start_cluster,
+            #[cfg(test)]
+            witness.as_deref(),
+        )
+        .await;
+    });
+    let supervisor = supervise_driver(
+        job,
+        driver,
+        #[cfg(test)]
+        supervisor_witness,
+    );
+    (job, observer, supervisor)
+}
+
+#[cfg(target_os = "linux")]
+type PreparedFounder = Option<founder::linux::Prepared>;
+#[cfg(not(target_os = "linux"))]
+type PreparedFounder = ();
+
+async fn prepare_retained(
+    job: &'static Job,
+    plan: Option<Plan>,
+    intent: StartIntent,
+    expected: Option<ExpectedIdentity>,
+) -> Result<PreparedFounder, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "linux")]
-        tokio::select! {
-            biased;
-            () = job.close.notified() => {}
-            () = job.observe_promotion(intent_after_start_cluster) => job.close.notified().await,
+        if founder::linux::has_recovered_issuer(job) {
+            return None;
         }
-        #[cfg(not(target_os = "linux"))]
-        job.close.notified().await;
-        if !job.begin_close() {
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        drop(job.mint_lease.lock().await);
-        #[cfg(target_os = "linux")]
-        if !enrollment_ingress::close(job).await
-            || !founder::close_transport(job).await
-            || !learner::close_transport(job).await
-        {
-            job.finish_close(None, false, false);
-            return;
-        }
-        let node = job.state().node.clone();
-        if let Some(node) = node {
-            // The async mutex protects a node which remains in the process
-            // anchor even if the close task unwinds or execution is lost.
-            let closed = tokio::spawn(async move {
-                let mut node = node.lock().await;
-                let actual = node.raft.is_some();
-                let result = node.shutdown().await;
-                let released = node.log_released.is_set()
-                    && node.sm_released.is_set()
-                    && node.log_weak.upgrade().is_none()
-                    && node.sm_weak.upgrade().is_none();
-                #[cfg(test)]
-                let owners_drained = node
-                    .owners
-                    .lock()
-                    .is_ok_and(|owners| owners.closed && owners.set.is_empty());
-                (
-                    result,
-                    actual,
-                    released,
-                    #[cfg(test)]
-                    owners_drained,
-                )
-            })
-            .await;
-            if let Ok(closed) = closed {
-                #[cfg(test)]
-                let (result, actual, released, owners_drained) = closed;
-                #[cfg(not(test))]
-                let (result, actual, released) = closed;
-                #[cfg(test)]
-                if let Some(w) = &witness
-                    && result.is_ok()
-                {
-                    if actual && released && owners_drained {
-                        w.finish_close(job, actual);
-                    } else {
-                        w.fail("Engine join or store/owner release proof");
-                        job.finish_close(None, false, actual);
-                    }
-                    return;
-                }
-                job.finish_close(result.err().map(|e| e.0), released, actual);
-            } else {
-                #[cfg(test)]
-                if let Some(w) = &witness {
-                    w.fail("close_join");
-                }
-                job.finish_close(None, false, false);
-            }
+        if let Some(plan) = plan {
+            job.prepare(plan, &intent, expected.as_ref());
         } else {
-            // Only a proven pre-Engine refusal is disposable. No absent-node
-            // reconstruction can convert EngineMayExist into a clean close.
+            #[cfg(target_os = "linux")]
+            learner::prepare(job, &intent);
+        }
+        #[cfg(target_os = "linux")]
+        founder::prepare(job, &intent)
+    })
+    .await
+}
+
+#[cfg(test)]
+fn verify_prepared(
+    job: &'static Job,
+    witness: Option<&engine_tests::Witness>,
+) -> Result<Option<(usize, usize)>, ()> {
+    let Some(witness) = witness else {
+        return Ok(None);
+    };
+    let proof = witness.prepared(&job.state());
+    match proof {
+        Ok(pointers) => Ok(Some(pointers)),
+        Err(reason) => {
+            witness.fail(reason);
+            job.set(Status::Unconfirmed);
+            Err(())
+        }
+    }
+}
+
+#[cfg(test)]
+fn verify_transfer(
+    job: &'static Job,
+    witness: Option<(&engine_tests::Witness, (usize, usize))>,
+) -> Result<Option<tokio::sync::oneshot::Receiver<()>>, ()> {
+    // Only the test-owned witness can pass the test-build stop.
+    if let Some((w, original)) = witness {
+        let proof = w.transferred(&job.state(), original);
+        if let Err(reason) = proof {
+            w.fail(reason);
+            job.set(Status::Unconfirmed);
+            return Err(());
+        }
+        return Ok(Some(w.take_startup_release()));
+    }
+    // The Linux founder entry requires its own fixture capability.
+    #[cfg(target_os = "linux")]
+    let allowed = founder::linux::hosted_fixture(job) || learner::hosted_fixture(job);
+    #[cfg(not(target_os = "linux"))]
+    let allowed = false;
+    if allowed {
+        Ok(None)
+    } else {
+        job.set(Status::Prepared);
+        Err(())
+    }
+}
+
+async fn prepare_engine(
+    job: &'static Job,
+    params: Params,
+    #[cfg(test)] witness: Option<&engine_tests::Witness>,
+) -> Option<Arc<openraft::Config>> {
+    let config = if let Ok(c) = params.config() {
+        Arc::new(c)
+    } else {
+        #[cfg(test)]
+        if let Some(w) = witness {
+            w.fail("config");
+            job.set(Status::Unconfirmed);
+            return None;
+        }
+        job.set(Status::Refused);
+        job.close.notified().await;
+        if job.begin_close() {
             job.finish_close(None, true, false);
         }
-    });
-    let supervisor = tokio::spawn(async move {
+        return None;
+    };
+    if job.transfer().is_err() {
+        #[cfg(test)]
+        if let Some(w) = witness {
+            w.fail("transfer");
+        }
+        job.set(Status::Unconfirmed);
+        return None;
+    }
+    Some(config)
+}
+
+async fn start_retained_engine<N>(
+    job: &'static Job,
+    node_id: u64,
+    config: Arc<openraft::Config>,
+    network: N,
+    #[cfg(test)] startup_release: Option<tokio::sync::oneshot::Receiver<()>>,
+    #[cfg(test)] witness: Option<&engine_tests::Witness>,
+) -> bool
+where
+    N: RaftNetworkFactory<Arx> + Send + 'static,
+    N::Network: NetSnapshot<Arx, SnapshotData = Vec<u8>>,
+{
+    let (ls, sm) = job.state().adapters.as_ref().unwrap().clone();
+    let log_released = ls.0.lock().unwrap().released();
+    let sm_released = sm.0.lock().unwrap().released();
+    let log_weak = Arc::downgrade(&ls.0);
+    let sm_weak = Arc::downgrade(&sm.0);
+    job.set(Status::EngineMayExist);
+    let startup = tokio::spawn(async move {
+        // Hold the published boundary until the test drops its observer.
+        #[cfg(test)]
+        if let Some(release) = startup_release {
+            release.await.map_err(|_| ())?;
+        }
+        let raft = Engine::new(node_id, config, network, ls, sm.clone())
+            .await
+            .map_err(|_| ())?;
+        let node = ConsensusNode {
+            id: node_id,
+            issue_permits: Arc::new(Semaphore::new(issue::MAX_ISSUING)),
+            read_permits: Arc::new(Semaphore::new(READ_PERMITS)),
+            #[cfg(test)]
+            read_blocking: Arc::default(),
+            raft: Some(raft),
+            sm: Some(sm),
+            log_released,
+            sm_released,
+            log_weak,
+            sm_weak,
+            permits: Arc::new(Semaphore::new(64)),
+            owners: Mutex::default(),
+        };
+        // Install before notification, even without an observer.
+        job.state().node = Some(Arc::new(tokio::sync::Mutex::new(node)));
+        Ok::<_, ()>(())
+    })
+    .await;
+    if !matches!(startup, Ok(Ok(()))) {
+        #[cfg(test)]
+        if let Some(w) = witness {
+            w.fail("startup_join");
+        }
+        job.set(Status::Unconfirmed);
+        return false;
+    }
+    job.state().adapters = None; // release startup clones before shutdown
+    job.set(Status::Running);
+    true
+}
+
+fn supervise_driver(
+    job: &'static Job,
+    driver: tokio::task::JoinHandle<()>,
+    #[cfg(test)] witness: Option<Arc<engine_tests::Witness>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
         if driver.await.is_err() {
             #[cfg(test)]
-            if let Some(w) = &supervisor_witness {
+            if let Some(w) = &witness {
                 w.fail("driver_join");
             }
             job.set(Status::Unconfirmed);
         }
-    });
-    (job, observer, supervisor)
+    })
+}
+
+async fn close_after_start(
+    job: &'static Job,
+    #[cfg(target_os = "linux")] cluster: crate::cluster::enrollment::ClusterId,
+    #[cfg(test)] witness: Option<&engine_tests::Witness>,
+) {
+    #[cfg(target_os = "linux")]
+    tokio::select! {
+        biased;
+        () = job.close.notified() => {}
+        () = job.observe_promotion(cluster) => job.close.notified().await,
+    }
+    #[cfg(not(target_os = "linux"))]
+    job.close.notified().await;
+    if !job.begin_close() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    drop(job.mint_lease.lock().await);
+    #[cfg(target_os = "linux")]
+    if !enrollment_ingress::close(job).await
+        || !founder::close_transport(job).await
+        || !learner::close_transport(job).await
+    {
+        job.finish_close(None, false, false);
+        return;
+    }
+    let node = job.state().node.clone();
+    if let Some(node) = node {
+        // The async mutex protects a node which remains in the process
+        // anchor even if the close task unwinds or execution is lost.
+        let closed = tokio::spawn(async move {
+            let mut node = node.lock().await;
+            let actual = node.raft.is_some();
+            let result = node.shutdown().await;
+            let released = node.log_released.is_set()
+                && node.sm_released.is_set()
+                && node.log_weak.upgrade().is_none()
+                && node.sm_weak.upgrade().is_none();
+            #[cfg(test)]
+            let owners_drained = node
+                .owners
+                .lock()
+                .is_ok_and(|owners| owners.closed && owners.set.is_empty());
+            (
+                result,
+                actual,
+                released,
+                #[cfg(test)]
+                owners_drained,
+            )
+        })
+        .await;
+        if let Ok(closed) = closed {
+            #[cfg(test)]
+            let (result, actual, released, owners_drained) = closed;
+            #[cfg(not(test))]
+            let (result, actual, released) = closed;
+            #[cfg(test)]
+            if let Some(w) = witness
+                && result.is_ok()
+            {
+                if actual && released && owners_drained {
+                    w.finish_close(job, actual);
+                } else {
+                    w.fail("Engine join or store/owner release proof");
+                    job.finish_close(None, false, actual);
+                }
+                return;
+            }
+            job.finish_close(result.err().map(|e| e.0), released, actual);
+        } else {
+            #[cfg(test)]
+            if let Some(w) = witness {
+                w.fail("close_join");
+            }
+            job.finish_close(None, false, false);
+        }
+    } else {
+        // Only a proven pre-Engine refusal is disposable. No absent-node
+        // reconstruction can convert EngineMayExist into a clean close.
+        job.finish_close(None, true, false);
+    }
 }
 
 #[cfg(test)]
