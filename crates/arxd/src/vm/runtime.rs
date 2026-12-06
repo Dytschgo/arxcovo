@@ -258,6 +258,10 @@ pub(super) mod test_backend;
 
 /// Diagnostic checks can describe absent evidence but cannot issue authority.
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each qualification flag records an independent check with its own refusal reason"
+)]
 pub struct QualificationEvidence {
     pub identity: bool,
     pub distribution: bool,
@@ -537,6 +541,10 @@ pub struct InstallerFailure {
 }
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "shutdown, process exit, and resource release are independent observations used to verify cleanup"
+)]
 pub struct StopEvidence {
     pub guest_shutdown: bool,
     pub clean_process_exit: bool,

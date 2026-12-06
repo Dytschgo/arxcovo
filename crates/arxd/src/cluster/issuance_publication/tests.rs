@@ -17,7 +17,8 @@ fn publication_non_linux_refuses_without_io() {
 mod files {
     use super::*;
     use crate::cluster::{
-        join_receipt::{Origin, PublicIdentity},
+        enrollment::NodeId,
+        join_receipt::{ExpectedIdentity, Origin, PublicIdentity, tests::different_key},
         pki::custody,
     };
     use std::{
@@ -203,6 +204,60 @@ mod files {
             assert_eq!(l.snapshot(), before);
         }
     }
+
+    fn assert_fault_files(
+        owner: &Owner,
+        step: usize,
+        done: impl Fn(usize) -> bool,
+        encoded: &[u8],
+        root: &[u8],
+        member: &[u8],
+    ) {
+        let replaced = done(19);
+        let mut expected_files: Vec<(&str, &[u8])> = Vec::new();
+        if done(0) {
+            expected_files.push(("identity.json", if replaced { encoded } else { &[] }));
+        }
+        for (name, bytes, create, partial, full) in [
+            ("ca.der", root, 3, 4, 5),
+            ("member-key", member, 8, 9, 10),
+            (".identity-publish", encoded, 13, 14, 15),
+        ] {
+            if done(create) && !(name == ".identity-publish" && replaced) {
+                // Partial-write faults are observed after the real first write.
+                let len = if done(full) {
+                    bytes.len()
+                } else if step >= partial {
+                    bytes.len() / 2
+                } else {
+                    0
+                };
+                expected_files.push((name, &bytes[..len]));
+            }
+        }
+        expected_files.sort_by_key(|(name, _)| *name);
+        let objects = crate::cluster::startup_plan::tests::objects(&owner.plan.credentials);
+        assert_eq!(objects.len(), expected_files.len());
+        for (object, (name, bytes)) in objects.iter().zip(&expected_files) {
+            assert_eq!(object.0, *name);
+            assert!(object.3);
+            assert_eq!(object.4, bytes.len() as u64);
+            assert_eq!(fs::read(owner.plan.credentials.join(name)).unwrap(), *bytes);
+            // Retained descriptor and path must identify the same actual created object.
+            let guard = owner
+                .publication
+                .files
+                .iter()
+                .find(|g| {
+                    use std::os::unix::fs::MetadataExt;
+                    let m = g.file().metadata().unwrap();
+                    m.dev() == object.1 && m.ino() == object.2
+                })
+                .unwrap();
+            guard.recheck().unwrap();
+        }
+    }
+
     #[test]
     fn publication_durable_boundaries() {
         let fixture = setup();
@@ -241,48 +296,7 @@ mod files {
                 );
                 let done = |n: usize| step > n || (step == n && unwind);
                 let replaced = done(19);
-                let mut expected_files: Vec<(&str, &[u8])> = Vec::new();
-                if done(0) {
-                    expected_files.push(("identity.json", if replaced { &encoded } else { &[] }));
-                }
-                for (name, bytes, create, partial, full) in [
-                    ("ca.der", root.as_slice(), 3, 4, 5),
-                    ("member-key", member.bytes(), 8, 9, 10),
-                    (".identity-publish", encoded.as_slice(), 13, 14, 15),
-                ] {
-                    if done(create) && !(name == ".identity-publish" && replaced) {
-                        // Partial-write faults are observed after the real first write.
-                        let len = if done(full) {
-                            bytes.len()
-                        } else if step >= partial {
-                            bytes.len() / 2
-                        } else {
-                            0
-                        };
-                        expected_files.push((name, &bytes[..len]));
-                    }
-                }
-                expected_files.sort_by_key(|(name, _)| *name);
-                let objects = crate::cluster::startup_plan::tests::objects(&owner.plan.credentials);
-                assert_eq!(objects.len(), expected_files.len());
-                for (object, (name, bytes)) in objects.iter().zip(&expected_files) {
-                    assert_eq!(object.0, *name);
-                    assert!(object.3);
-                    assert_eq!(object.4, bytes.len() as u64);
-                    assert_eq!(fs::read(owner.plan.credentials.join(name)).unwrap(), *bytes);
-                    // Retained descriptor and path must identify the same actual created object.
-                    let guard = owner
-                        .publication
-                        .files
-                        .iter()
-                        .find(|g| {
-                            use std::os::unix::fs::MetadataExt;
-                            let m = g.file().metadata().unwrap();
-                            m.dev() == object.1 && m.ino() == object.2
-                        })
-                        .unwrap();
-                    guard.recheck().unwrap();
-                }
+                assert_fault_files(&owner, step, done, &encoded, &root, member.bytes());
                 let before = l.snapshot();
                 assert_eq!(
                     before
@@ -341,12 +355,14 @@ mod files {
             }
         }
     }
-    #[test]
-    fn publication_restart_partial_and_missing_history() {
-        let fixture = setup();
-        let (custody, install, root, leaf, expected) =
-            custody::publication_fixture(fixture.root.path());
-        let member = custody::member_copy(&custody).unwrap();
+
+    fn assert_partial_publication_blocks_restart(
+        expected: &ExpectedIdentity,
+        install: [u8; 16],
+        root: &[u8],
+        leaf: &[u8],
+        member: &custody::MemberCopy<'_>,
+    ) {
         for fault in [None, Some("member-partial-write"), Some("temp-full-write")] {
             let l = setup();
             let mut owner = Owner::acquire(l.plan("join")).unwrap();
@@ -356,11 +372,11 @@ mod files {
                 assert!(
                     linux::store(
                         &mut owner,
-                        Some(&expected),
+                        Some(expected),
                         install,
-                        &root,
-                        &leaf,
-                        &member,
+                        root,
+                        leaf,
+                        member,
                         Some(1_000_000)
                     )
                     .is_err()
@@ -377,6 +393,15 @@ mod files {
             }
             assert_eq!(l.snapshot(), before);
         }
+    }
+
+    #[test]
+    fn publication_restart_partial_and_missing_history() {
+        let fixture = setup();
+        let (custody, install, root, leaf, expected) =
+            custody::publication_fixture(fixture.root.path());
+        let member = custody::member_copy(&custody).unwrap();
+        assert_partial_publication_blocks_restart(&expected, install, &root, &leaf, &member);
         let l = setup();
         let mut owner = Owner::acquire(l.plan("join")).unwrap();
         reserve(&mut owner).unwrap();
@@ -457,11 +482,13 @@ mod files {
             );
         }
     }
-    #[test]
-    fn publication_wrong_context_and_origin() {
-        let l = setup();
-        let (custody, install, root, leaf, expected) = custody::publication_fixture(l.root.path());
-        let member = custody::member_copy(&custody).unwrap();
+
+    fn assert_public_identity_rejects_edits(
+        expected: &ExpectedIdentity,
+        root: &[u8],
+        leaf: &[u8],
+        member: &custody::MemberCopy<'_>,
+    ) {
         for (node, origin) in [
             (
                 1,
@@ -486,7 +513,7 @@ mod files {
             assert_ne!(altered, original, "role for node {node}");
             assert!(PublicIdentity::decode(&altered).is_err());
         }
-        let bytes = PublicIdentity::assemble(&expected, &leaf).unwrap();
+        let bytes = PublicIdentity::assemble(expected, leaf).unwrap();
         let original: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let original_bytes = serde_json::to_vec(&original).unwrap();
         for field in [
@@ -516,8 +543,8 @@ mod files {
                 assert!(
                     record
                         .verify(
-                            &expected,
-                            &root,
+                            expected,
+                            root,
                             rustls::pki_types::UnixTime::since_unix_epoch(
                                 std::time::Duration::from_secs(1000)
                             )
@@ -528,13 +555,17 @@ mod files {
             }
             // Unchanged AEAD/key remains valid despite edited public history.
             member
-                .validate_bytes(member.bytes(), &expected, &root, &leaf, Some(1_000_000))
+                .validate_bytes(member.bytes(), expected, root, leaf, Some(1_000_000))
                 .unwrap();
         }
-        use crate::cluster::{
-            enrollment::NodeId,
-            join_receipt::{ExpectedIdentity, tests::different_key},
-        };
+    }
+
+    #[test]
+    fn publication_wrong_context_and_origin() {
+        let l = setup();
+        let (custody, install, root, leaf, expected) = custody::publication_fixture(l.root.path());
+        let member = custody::member_copy(&custody).unwrap();
+        assert_public_identity_rejects_edits(&expected, &root, &leaf, &member);
         for field in [
             "cluster", "node", "key", "root", "role", "term", "leader", "index", "anchors", "leaf",
         ] {
@@ -630,32 +661,8 @@ mod files {
         );
         assert!(matches!(expected.origin, Origin::Redeem { .. }));
     }
-    #[test]
-    fn publication_original_owner_collision_and_unsafe_objects() {
-        let fixture = setup();
-        let (custody, install, root, leaf, expected) =
-            custody::publication_fixture(fixture.root.path());
-        let member = custody::member_copy(&custody).unwrap();
-        for destination in ["ca.der", "member-key", ".identity-publish"] {
-            let l = setup();
-            let mut owner = Owner::acquire(l.plan("join")).unwrap();
-            reserve(&mut owner).unwrap();
-            l.write(&format!("credentials/{destination}"), b"collision");
-            let before = l.snapshot();
-            assert!(
-                linux::store(
-                    &mut owner,
-                    Some(&expected),
-                    install,
-                    &root,
-                    &leaf,
-                    &member,
-                    Some(1_000_000)
-                )
-                .is_err()
-            );
-            assert_eq!(l.snapshot(), before);
-        }
+
+    fn assert_reservation_refuses_unsafe_objects() {
         for kind in [
             "collision",
             "symlink",
@@ -691,6 +698,64 @@ mod files {
             assert!(reserve(&mut owner).is_err());
             probe(&owner.plan.state.join("cluster-owner.lock"), true);
         }
+    }
+
+    fn replace_layout_directory(layout: &Layout, name: &str) {
+        if name == "ancestor" {
+            let old = layout.root.path().join("retired-tree");
+            fs::create_dir(&old).unwrap();
+            for child in ["credentials", "state", "workspace", "config"] {
+                fs::rename(layout.root.path().join(child), old.join(child)).unwrap();
+            }
+            // Replace the common ancestor using a nested disposable fixture.
+            let moved = layout.root.path().with_extension("retired");
+            fs::rename(layout.root.path(), &moved).unwrap();
+            fs::create_dir(layout.root.path()).unwrap();
+            fs::set_permissions(layout.root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            for child in ["credentials", "state", "workspace", "config"] {
+                fs::rename(
+                    moved.join("retired-tree").join(child),
+                    layout.root.path().join(child),
+                )
+                .unwrap();
+            }
+            // Keep the retired ancestor alive until after refusal; dispose by TempDir.
+            fs::rename(&moved, layout.root.path().join("retired-ancestor")).unwrap();
+        } else {
+            let path = layout.root.path().join(name);
+            fs::rename(&path, layout.root.path().join(format!("retired-{name}"))).unwrap();
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    #[test]
+    fn publication_original_owner_collision_and_unsafe_objects() {
+        let fixture = setup();
+        let (custody, install, root, leaf, expected) =
+            custody::publication_fixture(fixture.root.path());
+        let member = custody::member_copy(&custody).unwrap();
+        for destination in ["ca.der", "member-key", ".identity-publish"] {
+            let l = setup();
+            let mut owner = Owner::acquire(l.plan("join")).unwrap();
+            reserve(&mut owner).unwrap();
+            l.write(&format!("credentials/{destination}"), b"collision");
+            let before = l.snapshot();
+            assert!(
+                linux::store(
+                    &mut owner,
+                    Some(&expected),
+                    install,
+                    &root,
+                    &leaf,
+                    &member,
+                    Some(1_000_000)
+                )
+                .is_err()
+            );
+            assert_eq!(l.snapshot(), before);
+        }
+        assert_reservation_refuses_unsafe_objects();
         for reserved in [false, true] {
             for name in ["credentials", "state", "ancestor"] {
                 let l = setup();
@@ -698,32 +763,7 @@ mod files {
                 if reserved {
                     reserve(&mut owner).unwrap();
                 }
-                if name == "ancestor" {
-                    let old = l.root.path().join("retired-tree");
-                    fs::create_dir(&old).unwrap();
-                    for child in ["credentials", "state", "workspace", "config"] {
-                        fs::rename(l.root.path().join(child), old.join(child)).unwrap();
-                    }
-                    // Replace the common ancestor using a nested disposable fixture.
-                    let moved = l.root.path().with_extension("retired");
-                    fs::rename(l.root.path(), &moved).unwrap();
-                    fs::create_dir(l.root.path()).unwrap();
-                    fs::set_permissions(l.root.path(), fs::Permissions::from_mode(0o700)).unwrap();
-                    for child in ["credentials", "state", "workspace", "config"] {
-                        fs::rename(
-                            moved.join("retired-tree").join(child),
-                            l.root.path().join(child),
-                        )
-                        .unwrap();
-                    }
-                    // Keep the retired ancestor alive until after refusal; dispose by TempDir.
-                    fs::rename(&moved, l.root.path().join("retired-ancestor")).unwrap();
-                } else {
-                    let path = l.root.path().join(name);
-                    fs::rename(&path, l.root.path().join(format!("retired-{name}"))).unwrap();
-                    fs::create_dir(&path).unwrap();
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-                }
+                replace_layout_directory(&l, name);
                 let before = l.snapshot();
                 let result = if reserved {
                     linux::store(
