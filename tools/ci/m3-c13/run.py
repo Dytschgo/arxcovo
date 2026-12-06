@@ -67,7 +67,7 @@ DIAGNOSTIC = re.compile(
 )
 PIN = "C13 starts=6 closes=6 Found=1 Mint=3 AnchorQuery=3 Redeem=3 admissions=2 AddNodes=2 joint=1 flatten=1 transfer=2 enrollment_proposals=7"
 PUBLICATION = re.compile(r"C13 publication node=4 term=\d+ leader=\d+ index=\d+")
-# The pins are the panic lines from the runs that reddened main. Mint is
+# The pins locate the assertions that reddened main. Mint is
 # the owner-mint success check. Promotion-transfer is the readiness assert,
 # which other phases also call, so the phase stays part of the pin. A wider
 # line pin would hide a different assertion with the same message.
@@ -78,7 +78,7 @@ PUBLICATION = re.compile(r"C13 publication node=4 term=\d+ leader=\d+ index=\d+"
 # roles. Neither closed every worker gracefully (clean=2, spawned=3), so
 # graceful close stays required for success only.
 # Runs 45845285816 attempt 1 and 45906354582 attempt 1: join-refused at
-# m3_activation_linux.rs:1368, owner action join exit 8, and one stderr
+# m3_activation_linux.rs:1368 at the time, owner action join exit 8, and one stderr
 # diagnostic for that same node at stage=admission-exchange
 # category=identity. The node letter is part of the pair (b, then c) and is
 # not pinned to one letter. Other stderr diagnostics may accompany that
@@ -87,15 +87,15 @@ PUBLICATION = re.compile(r"C13 publication node=4 term=\d+ leader=\d+ index=\d+"
 # diagnostic category, or owner action stays red.
 MINT_QUARANTINE = (
     "C13 first phase=join category=assertion "
-    "at=m3_activation_linux.rs:1366 message=mint-refused"
+    "at=m3_activation_linux.rs:1351 message=mint-refused"
 )
 PROMOTION_QUARANTINE = (
     "C13 first phase=promotion-transfer category=assertion "
-    "at=m3_activation_linux.rs:766 message=process-exited"
+    "at=m3_activation_linux.rs:759 message=process-exited"
 )
 JOIN_QUARANTINE = (
     "C13 first phase=join category=assertion "
-    "at=m3_activation_linux.rs:1368 message=join-refused"
+    "at=m3_activation_linux.rs:1353 message=join-refused"
 )
 MINT_OWNER_QUARANTINE = "C13 owner node=a action=mint exit=8"
 JOIN_OWNER = re.compile(r"C13 owner node=([abcd]) action=join exit=8")
