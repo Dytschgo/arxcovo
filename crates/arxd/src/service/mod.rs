@@ -4,6 +4,7 @@ pub(crate) mod application;
 pub mod cluster_install;
 pub mod config;
 pub mod layout;
+pub(crate) mod linux_test_vm_enrollment;
 pub mod native;
 pub mod owner_cli;
 pub mod owner_plan;
