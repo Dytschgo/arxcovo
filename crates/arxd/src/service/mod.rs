@@ -4,6 +4,8 @@ pub(crate) mod application;
 pub mod cluster_install;
 pub mod config;
 pub mod layout;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod linux_test_installed;
 pub(crate) mod linux_test_vm_enrollment;
 pub mod native;
 pub mod owner_cli;
@@ -17,8 +19,12 @@ pub mod preflight;
 
 #[cfg(windows)]
 pub mod owner_windows;
-use std::{future::Future, time::Duration};
-use tokio::sync::watch;
+use std::{
+    future::Future,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+use tokio::{sync::watch, time::Instant};
 
 #[cfg(unix)]
 pub mod unix;
@@ -62,15 +68,19 @@ pub enum State {
 
 /// Level-triggered, cloneable cancellation, including subscribers created late.
 #[derive(Clone, Debug)]
-pub struct Shutdown(watch::Sender<bool>);
+pub struct Shutdown(watch::Sender<bool>, Arc<OnceLock<Instant>>);
 impl Default for Shutdown {
     fn default() -> Self {
-        Self(watch::channel(false).0)
+        Self(watch::channel(false).0, Arc::default())
     }
 }
 impl Shutdown {
     pub fn cancel(&self) {
+        self.1.get_or_init(Instant::now);
         self.0.send_replace(true);
+    }
+    fn cancelled_at(&self) -> Option<Instant> {
+        self.1.get().copied()
     }
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
@@ -110,12 +120,20 @@ pub trait Application {
     async fn bind(&mut self, cancellation: Shutdown) -> Result<(), ExitCode>;
     async fn preflight(&mut self);
     fn start_discovery(&mut self);
+    /// Level-triggered signal published before a failed listener joins its connections.
+    fn endpoint_failure(&self) -> Option<Shutdown> {
+        None
+    }
     async fn serve(&mut self) -> Result<(), ExitCode>;
     /// # Errors
     ///
     /// Returns [`ExitCode`] when the listener cannot stop accepting connections.
     fn stop_accepting(&mut self) -> Result<(), ExitCode>;
     async fn drain(&mut self) -> Result<(), ExitCode>;
+    /// Join service work under the host's absolute shutdown cutoff.
+    async fn drain_within(&mut self, _by: Instant) -> Result<(), ExitCode> {
+        self.drain().await
+    }
     async fn finish_after_drain(&mut self, _drained: bool) -> Result<(), ExitCode> {
         Ok(())
     }
@@ -141,6 +159,7 @@ impl Host {
         reporter: &mut R,
     ) -> ExitCode {
         let cancellation = Shutdown::default();
+        let endpoint_failure = app.endpoint_failure().unwrap_or_default();
         let mut audit_started = false;
         let mut result = reporter.report(State::Starting, ExitCode::Clean);
         if result.is_ok() {
@@ -171,6 +190,7 @@ impl Host {
                 app.start_discovery();
                 result = tokio::select! {
                     biased;
+                    () = endpoint_failure.cancelled() => Err(ExitCode::Endpoint),
                     () = request.cancelled() => Ok(()),
                     returned = app.serve() => match returned {
                         Ok(()) if !request.is_cancelled() => Err(ExitCode::Endpoint),
@@ -179,27 +199,39 @@ impl Host {
                 };
             }
         }
+        let terminal_at = [request.cancelled_at(), endpoint_failure.cancelled_at()]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or_else(Instant::now);
+        let by = terminal_at + Duration::from_secs(10);
         // Preserve the first failure; cleanup failures must never turn it clean.
+        if endpoint_failure.is_cancelled() {
+            retain(&mut result, Err(ExitCode::Endpoint));
+        }
         retain(
             &mut result,
             reporter.report(State::Stopping, ExitCode::Clean),
         );
         retain(&mut result, app.stop_accepting());
         cancellation.cancel();
-        let deadline = Shutdown::default(); // cleanup is bounded, never cancelled by a second stop
-        let drained = tokio::time::timeout(
-            Duration::from_secs(10),
-            pending(app.drain(), &deadline, reporter, State::Stopping),
+        let cleanup = Shutdown::default(); // a second stop never interrupts cleanup
+        let drained = tokio::time::timeout_at(
+            by,
+            pending(app.drain_within(by), &cleanup, reporter, State::Stopping),
         )
         .await;
         let drain_returned = drained.is_ok();
         let drain_succeeded = matches!(drained, Ok(Ok(())));
+        if endpoint_failure.is_cancelled() {
+            retain(&mut result, Err(ExitCode::Endpoint));
+        }
         retain(&mut result, drained.unwrap_or(Err(ExitCode::Store)));
         retain(
             &mut result,
             pending(
                 app.finish_after_drain(drain_succeeded),
-                &deadline,
+                &cleanup,
                 reporter,
                 State::Stopping,
             )
@@ -210,7 +242,7 @@ impl Host {
         if audit_started && drain_returned {
             let audited = tokio::time::timeout(
                 Duration::from_secs(5),
-                pending(app.service_stop(), &deadline, reporter, State::Stopping),
+                pending(app.service_stop(), &cleanup, reporter, State::Stopping),
             )
             .await;
             retain(&mut result, audited.unwrap_or(Err(ExitCode::Store)));
@@ -293,6 +325,7 @@ mod cluster_build_executor;
 pub(crate) mod cluster_build;
 
 #[cfg(target_os = "linux")]
+#[must_use]
 #[doc(hidden)]
 pub fn cluster_broker_entry(args: &[std::ffi::OsString]) -> Option<i32> {
     cluster_build_executor::entry(args)

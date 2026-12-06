@@ -34,7 +34,7 @@ impl Resolver for TestOwner {
     }
 }
 
-fn enabled() -> Value {
+pub(in crate::service) fn enabled() -> Value {
     json!({
         "enabled": true,
         "owner_uid": UID,
@@ -48,7 +48,7 @@ fn enabled() -> Value {
     })
 }
 
-fn owner_config() -> Value {
+pub(in crate::service) fn owner_config() -> Value {
     let mut wire = fixture();
     wire.as_object_mut().unwrap().remove("build_account");
     wire["client"]["identity"] = UID.to_string().into();
@@ -85,7 +85,6 @@ pub(crate) fn selection(active: bool) -> Option<ValidatedLinuxTestVmEnrollment> 
     validate(&wire, &owner_config(), Platform::Linux).unwrap()
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn active_for_peer(uid: u32, gid: u32) -> ValidatedLinuxTestVmEnrollment {
     let mut profile = owner_config();
     profile["client"]["identity"] = uid.to_string().into();

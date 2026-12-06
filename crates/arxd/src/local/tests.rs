@@ -14,6 +14,7 @@ use super::{
     REWRITE_GROWTH, fixture_connect, forward, forward_bounded, joined_task, run_listener,
     run_listener_with, strict_tool_frame, verified_peer,
 };
+use crate::service::linux_test_installed::InstalledLinuxSelection;
 use crate::service::linux_test_vm_enrollment::{
     ValidatedLinuxTestVmEnrollment, tests as enrollment,
 };
@@ -101,6 +102,7 @@ struct EnrollmentFixture {
     task: tokio::task::JoinHandle<Result<()>>,
     endpoint: Endpoint,
     dir: tempfile::TempDir,
+    selection: Arc<InstalledLinuxSelection>,
 }
 
 struct FixturePeerListener(Listener, Option<LinuxPeer>);
@@ -135,32 +137,47 @@ impl EnrollmentFixture {
         peer: Option<LinuxPeer>,
         open_activity: fn(&Path) -> Result<crate::store::Activity>,
     ) -> Self {
-        Self::start_with(open_activity, move |endpoint, config, activity, stop| {
-            let listener = Listener::bind(endpoint).unwrap();
-            tokio::spawn(run_listener_with(
-                FixturePeerListener(listener, peer),
-                config,
-                Some(activity),
-                stop,
-                ConnectionProfile {
-                    linux_test_vm: selection.map(Arc::new),
-                    ..ConnectionProfile::default()
-                },
-            ))
-        })
+        let slot = Arc::new(InstalledLinuxSelection::default());
+        slot.replace(selection.map(Arc::new)).unwrap();
+        Self::start_with(
+            slot,
+            open_activity,
+            move |endpoint, config, activity, stop, slot| {
+                let listener = Listener::bind(endpoint).unwrap();
+                tokio::spawn(run_listener_with(
+                    FixturePeerListener(listener, peer),
+                    config,
+                    Some(activity),
+                    stop,
+                    ConnectionProfile {
+                        linux_test_vm: Some(slot),
+                        ..ConnectionProfile::default()
+                    },
+                ))
+            },
+        )
     }
 
     #[cfg(target_os = "linux")]
     fn start_kernel(selection: Option<ValidatedLinuxTestVmEnrollment>) -> Self {
         use crate::service::layout::{Layout, Platform};
+        let slot = Arc::new(InstalledLinuxSelection::default());
+        // Retain the established wrong-kernel-UID fixture: it binds to the
+        // selected UID, which cannot be reached by the test login.
+        let client = selection.as_ref().map(ValidatedLinuxTestVmEnrollment::uid);
+        slot.replace(selection.map(Arc::new)).unwrap();
         Self::start_with(
+            slot,
             crate::store::Activity::open,
-            move |endpoint, config, activity, stop| {
+            move |endpoint, config, activity, stop, slot| {
                 let listener = Listener::bind_linux_test_service(
                     &Layout::for_test(Platform::Linux),
-                    endpoint.client_identity.clone(),
-                    selection,
-                    Some(&endpoint.address),
+                    client.map_or_else(|| endpoint.client_identity.clone(), |uid| uid.to_string()),
+                    slot,
+                    Some(super::LinuxTestEndpoint {
+                        address: &endpoint.address,
+                        peer: None,
+                    }),
                 )
                 .unwrap();
                 tokio::spawn(listener.run_service(
@@ -175,12 +192,14 @@ impl EnrollmentFixture {
     }
 
     fn start_with(
+        selection: Arc<InstalledLinuxSelection>,
         open_activity: fn(&Path) -> Result<crate::store::Activity>,
         serve: impl FnOnce(
             &Endpoint,
             Arc<crate::config::Config>,
             Arc<crate::store::Activity>,
             crate::service::Shutdown,
+            Arc<InstalledLinuxSelection>,
         ) -> tokio::task::JoinHandle<Result<()>>,
     ) -> Self {
         use sha2::{Digest, Sha256};
@@ -225,12 +244,14 @@ impl EnrollmentFixture {
             config,
             Arc::new(open_activity(dir.path()).unwrap()),
             stop.clone(),
+            selection.clone(),
         );
         Self {
             stop,
             task,
             endpoint,
             dir,
+            selection,
         }
     }
 
@@ -354,6 +375,29 @@ async fn enrolled_test_intake_authenticates_principal_and_both_peer_ids_before_a
         assert_fixture_closed(fixture.connect(token).await).await;
         fixture.finish().await;
     }
+}
+
+#[tokio::test]
+async fn installed_connections_keep_their_ack_binding_across_selection_changes() {
+    let fixture = EnrollmentFixture::start(false, Some(ENROLLED_PEER));
+    let mut ordinary = fixture.initialize_as('b').await;
+    let candidate = Arc::new(enrollment::selection(true).unwrap());
+    fixture.selection.replace(Some(candidate.clone())).unwrap();
+
+    let mut strict = fixture.initialize().await;
+    let bad_arguments = json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"list_hosts","arguments":null}
+    });
+    assert!(exchange_fixture(&mut ordinary, bad_arguments.clone()).await["result"].is_object());
+    assert_redacted_invalid(&exchange_fixture(&mut strict, bad_arguments.clone()).await);
+
+    fixture.selection.replace(Some(candidate)).unwrap();
+    assert_fixture_closed(strict).await;
+    assert!(exchange_fixture(&mut ordinary, bad_arguments.clone()).await["result"].is_object());
+    let mut reauthenticated = fixture.initialize().await;
+    assert_redacted_invalid(&exchange_fixture(&mut reauthenticated, bad_arguments).await);
+    fixture.finish().await;
 }
 
 #[tokio::test]
@@ -534,6 +578,7 @@ async fn installed_intake_uses_kernel_credentials_for_enrolled_strict_frames() {
 
     let fixture = EnrollmentFixture::start_kernel(Some(enrollment::active_for_peer(uid, gid)));
     assert_fixture_closed(fixture.connect('b').await).await;
+    assert_fixture_closed(fixture.connect('c').await).await;
     let mut raw = fixture.initialize().await;
     let response = exchange_fixture(
         &mut raw,
@@ -550,14 +595,14 @@ async fn installed_intake_uses_kernel_credentials_for_enrolled_strict_frames() {
 
     // A foreign UID fails at accept. A foreign GID for the enrolled UID
     // fails after the valid preamble reaches the enrollment gate.
-    let other_uid = if uid == 1000 { 1001 } else { 1000 };
-    let other_gid = if gid == 1002 { 1003 } else { 1002 };
+    let foreign_uid = if uid == 1000 { 1001 } else { 1000 };
+    let alternate_group = if gid == 1002 { 1003 } else { 1002 };
     let fixture =
-        EnrollmentFixture::start_kernel(Some(enrollment::active_for_peer(other_uid, gid)));
+        EnrollmentFixture::start_kernel(Some(enrollment::active_for_peer(foreign_uid, gid)));
     fixture.assert_uid_rejected().await;
     fixture.finish().await;
     let fixture =
-        EnrollmentFixture::start_kernel(Some(enrollment::active_for_peer(uid, other_gid)));
+        EnrollmentFixture::start_kernel(Some(enrollment::active_for_peer(uid, alternate_group)));
     assert_fixture_closed(fixture.connect('a').await).await;
     fixture.finish().await;
 }
@@ -653,12 +698,21 @@ async fn rejected_peer_then_sdk_initialize_and_fatal_listener_error() {
     assert!(!task.is_finished());
     task.abort();
     let _ = task.await;
+    let failure = crate::service::Shutdown::default();
+    let listener = ObserveFailedDrop {
+        failure: failure.clone(),
+    };
     let result = tokio::time::timeout(
         AUTH_TIMEOUT,
-        run_listener(
-            Scripted([Err(anyhow::anyhow!("injected listener failure"))].into()),
+        run_listener_with(
+            listener,
             cfg,
-            activity,
+            Some(activity),
+            crate::service::Shutdown::default(),
+            ConnectionProfile {
+                endpoint_failure: Some(failure.clone()),
+                ..ConnectionProfile::default()
+            },
         ),
     )
     .await
@@ -667,6 +721,28 @@ async fn rejected_peer_then_sdk_initialize_and_fatal_listener_error() {
         result.is_err(),
         "unrecoverable listener errors must terminate, never spin"
     );
+    failure.cancelled().await;
+}
+
+struct ObserveFailedDrop {
+    failure: crate::service::Shutdown,
+}
+
+impl Acceptor for ObserveFailedDrop {
+    type Stream = tokio::io::DuplexStream;
+
+    async fn accept(&mut self) -> Result<Option<Self::Stream>> {
+        anyhow::bail!("injected listener failure");
+    }
+}
+
+impl Drop for ObserveFailedDrop {
+    fn drop(&mut self) {
+        assert!(
+            self.failure.is_cancelled(),
+            "publish failure before teardown"
+        );
+    }
 }
 #[test]
 fn strict_rewrite_replaces_only_the_argument_value() {
