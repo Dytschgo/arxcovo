@@ -175,6 +175,41 @@ class MutantsScopeTests(unittest.TestCase):
                 mutant = {"package": "arxd", "file": path, "name": f"{path}:201:1: {label}"}
                 self.assertEqual(in_scope(spec, mutant), allowed)
 
+    def test_cluster_checked_clock_uses_only_sampling_labels_and_tests(self):
+        scope = "cluster-checked-clock"
+        spec = SCOPES[scope]
+        path = "crates/arxd/src/cluster/consensus/checked_clock.rs"
+        test_filter = "cluster::consensus::checked_clock::tests::"
+        self.assertEqual(spec["files"], [path])
+        self.assertEqual(judge(spec), ([], test_filter))
+        self.assertEqual(pin_report(spec), [])
+        self.assertEqual(matrix(scope), {
+            "scopes": {"include": [{"scope": scope, "shards": 3, "platform": WINDOWS}]},
+            "shards": {"include": [
+                {"scope": scope, "shard": shard, "shards": 3, "runner": "windows-latest"}
+                for shard in range(3)
+            ]},
+        })
+        self.assertTrue(canonical_command(scope).endswith(
+            f"--cargo-arg=--lib --cargo-test-arg={test_filter}",
+        ))
+
+        labels = {
+            "replace millis -> Result<u64, ClockError> with Ok(0)": True,
+            "delete ! in observation": True,
+            "replace > with >= in validate": True,
+            "replace <impl CheckedClock for HostClock>::sample_ms -> Result<u64, ClockError> with Ok(1)": True,
+            "replace < with <= in HostClock::validate_sample": False,
+            "replace HostClock::checkpoint_with -> Result<u64, ClockError> with Ok(0)": False,
+            "replace HostClock::observe_with -> Result<u64, ClockError> with Ok(0)": False,
+            ("replace HostClock::raw_pair -> Result<(SystemTime, Duration, Duration), ClockError> "
+             "with Ok((Default::default(), Default::default(), Default::default()))"): False,
+        }
+        for label, allowed in labels.items():
+            with self.subTest(label=label):
+                mutant = {"package": "arxd", "file": path, "name": f"{path}:123:4: {label}"}
+                self.assertEqual(in_scope(spec, mutant), allowed)
+
     def test_compose_layout_uses_only_name_and_port_labels_and_tests(self):
         scope = "compose-layout"
         spec = SCOPES[scope]
