@@ -40,7 +40,7 @@ fn simulate_pair_write(paths: &[std::path::PathBuf; 2]) -> [Vec<u8>; 2] {
 #[tokio::test]
 async fn static_snapshot_keeps_origin_and_refuses_a_durable_b2_route() {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let b = h.client(1).await;
     let (vm, fake) = enrolled(&h, &a, 1800).await;
@@ -230,8 +230,8 @@ fn only_the_retiring_snapshot_delete_fault_carries_a_retry_hint() {
 
 #[tokio::test]
 async fn test_snapshot_delete_after_restore_hints_one_reaper_period() {
-    let mut h = Harness::start(false, false).await;
-    h.fixture(|fixture| fixture.snapshot_test_media = true);
+    let mut h = Harness::start(false, false);
+    h.fixture(|fixture| fixture.snapshot_options.test_media = true);
     let a = h.client(0).await;
     let build = call(
         &a,
@@ -306,8 +306,8 @@ async fn test_snapshot_delete_after_restore_hints_one_reaper_period() {
 
 #[tokio::test]
 async fn test_snapshot_delete_behind_quarantined_copy_has_no_retry_hint() {
-    let mut h = Harness::start(false, false).await;
-    h.fixture(|fixture| fixture.snapshot_test_media = true);
+    let mut h = Harness::start(false, false);
+    h.fixture(|fixture| fixture.snapshot_options.test_media = true);
     let a = h.client(0).await;
     let build = call(
         &a,
@@ -377,8 +377,8 @@ async fn test_snapshot_delete_behind_quarantined_copy_has_no_retry_hint() {
 
 #[tokio::test]
 async fn test_snapshot_replay_survives_delete_and_original_lease_expiry() {
-    let mut h = Harness::start(false, false).await;
-    h.fixture(|fixture| fixture.snapshot_test_media = true);
+    let mut h = Harness::start(false, false);
+    h.fixture(|fixture| fixture.snapshot_options.test_media = true);
     let a = h.client(0).await;
     let build = call(
         &a,
@@ -738,9 +738,8 @@ async fn assert_typed_snapshot_key_collisions(
 #[tokio::test]
 async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
     let mut h = Harness::start_configured(false, false, false, |fixture| {
-        fixture.snapshot_test_media = true;
-    })
-    .await;
+        fixture.snapshot_options.test_media = true;
+    });
     let a = h.client(0).await;
     let b = h.client(1).await;
     let build = call(
@@ -814,7 +813,7 @@ async fn snapshot_sdk_validation_cursor_replay_legacy_collision_and_pruning() {
     drop(a);
     drop(b);
     h.shutdown().await.unwrap();
-    let mut h = h.reopen(|fixture| fixture.snapshot_test_media = true).await;
+    let mut h = h.reopen(|fixture| fixture.snapshot_options.test_media = true);
     let a = h.client(0).await;
     assert_eq!(
         call(&a, "vm_snapshot_create", create1).await,

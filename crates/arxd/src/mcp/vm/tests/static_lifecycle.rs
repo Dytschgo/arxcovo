@@ -514,7 +514,7 @@ async fn assert_static_vm_create_and_guards(
 
 #[tokio::test]
 async fn static_web_vm_local_sdk_keeps_independent_storage_through_expiry_and_restart() {
-    let h = Harness::start_with_web(false, false, true).await;
+    let h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let b = h.client(1).await;
     let template = web_template(&h, &a, 101).await;
@@ -638,7 +638,7 @@ fn static_charge(h: &Harness, name: &str) -> Option<(i64, u64, u64)> {
 
 #[tokio::test]
 async fn static_failed_copies_release_only_proven_untouched_candidates() {
-    let h = Harness::start_with_web(false, false, true).await;
+    let h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let template = web_template(&h, &a, 201).await;
     let create =
@@ -759,7 +759,7 @@ async fn interrupted_and_cancelled_creates_release_their_candidates(
     drop(a);
     h.shutdown().await.unwrap();
     assert_eq!(static_charge(&h, "site-four"), None);
-    let h = h.reopen(|_| {}).await;
+    let h = h.reopen(|_| {});
     let a = h.client(0).await;
     let cancelled = call(
         &a,
@@ -775,7 +775,7 @@ async fn interrupted_and_cancelled_creates_release_their_candidates(
 
 #[tokio::test]
 async fn static_vm_recovers_after_clean_and_dirty_shutdown() {
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let template = web_template(&h, &a, 301).await;
     let mut ids = vec![];
@@ -823,7 +823,7 @@ async fn static_vm_recovers_after_clean_and_dirty_shutdown() {
 
     // The reopened process rehydrates committed custody, restarts the
     // same VM and admits a later unrelated launch.
-    let h = h.reopen(|_| {}).await;
+    let h = h.reopen(|_| {});
     let a = h.client(0).await;
     let get = |vm: &Value| json!({"vm_id":vm});
     assert_eq!(
@@ -883,11 +883,9 @@ async fn dirty_shutdown_keeps_the_vm_fenced_until_release_is_proven(
     drop(a);
     assert!(h.shutdown().await.is_err());
     assert_eq!(recovery(&h, "site-b"), (3, 0, Some(false)));
-    let h = h
-        .reopen(|f| {
-            f.live.lock().unwrap().stuck.insert(vm_b);
-        })
-        .await;
+    let h = h.reopen(|f| {
+        f.live.lock().unwrap().stuck.insert(vm_b);
+    });
     let a = h.client(0).await;
     assert_eq!(
         call(&a, "static_vm_get", get(&site_b)).await["state"],
@@ -1019,7 +1017,7 @@ fn candidate_disposal_survives_a_replacement_after_verification() {
 
 #[tokio::test]
 async fn static_first_boot_requires_the_recorded_pair() {
-    let h = Harness::start_with_web(false, false, true).await;
+    let h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let template = web_template(&h, &a, 401).await;
     h.fixture(|f| f.static_fault = Some(StaticFault::ReplaceBeforeBoot));
@@ -1082,7 +1080,7 @@ async fn static_fixture_start_accepts_a_tls_probe_past_the_former_one_second_cut
     assert!(FIXTURE_TLS_DEADLINE > PROBE_DELAY);
     assert!(FIXTURE_START_GUARD > FIXTURE_TLS_DEADLINE);
 
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let template = web_template(&h, &a, 450).await;
     let created = call(

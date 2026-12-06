@@ -370,7 +370,7 @@ async fn assert_compose_retirement_second_boot(
     use crate::store::vm::compose as db;
     let (vm_id, generation, boot) = ids;
     let revision = journal.revision;
-    let mut h = h.reopen(|_| {}).await;
+    let mut h = h.reopen(|_| {});
     let a = h.client(0).await;
     let store = h.supervisor().controller.compose_store();
     let started = call(&a, "vm_start", json!({"vm_id":vm,"request_id":key(3022)})).await;
@@ -448,7 +448,7 @@ async fn compose_retirement(cleanup: Option<(bool, bool)>) {
     use arx_guest::compose::ComposeResponse as Resp;
     const PROJECT: &str = "reboot-test";
 
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, _) = enrolled(&h, &a, 3000).await;
     let vm_id = parse_id(vm.as_str().unwrap()).unwrap();
@@ -588,7 +588,7 @@ async fn restart_first_deploy_residue_harness(
     assert_eq!(terminal(&a, &stopped).await["state"], "succeeded");
     drop(a);
     h.shutdown().await.unwrap();
-    h = h.reopen(|_| {}).await;
+    h = h.reopen(|_| {});
     let a = h.client(0).await;
     let started = call(&a, "vm_start", json!({"vm_id":vm,"request_id":key(4012)})).await;
     assert_eq!(
@@ -833,7 +833,7 @@ async fn first_deploy_residue(restart: Option<bool>, down: bool) {
     use arx_guest::compose::{self as g, ComposeResponse as Resp};
     const PROJECT: &str = "first-same-boot";
 
-    let h = Harness::start_with_web(false, false, true).await;
+    let h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let (vm, _) = enrolled(&h, &a, 4000).await;
     let vm_id = parse_id(vm.as_str().unwrap()).unwrap();

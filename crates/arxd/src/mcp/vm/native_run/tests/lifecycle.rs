@@ -93,7 +93,7 @@ fn record_checked_creation(h: &Harness, observed: &Observed) {
 
 #[tokio::test]
 async fn live_windows_witness_is_withdrawn_before_teardown_and_never_resurrected() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let other = h.client(1).await;
     let Starting {
@@ -187,7 +187,7 @@ async fn live_windows_witness_is_withdrawn_before_teardown_and_never_resurrected
 
 #[tokio::test]
 async fn exact_starting_stop_replays_and_signals_under_closed_admission() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let other = h.client(1).await;
     let Starting {
@@ -233,7 +233,7 @@ async fn exact_starting_stop_replays_and_signals_under_closed_admission() {
 
 #[tokio::test]
 async fn unsuccessful_start_commit_and_expired_or_replaced_epochs_cannot_project() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let Starting {
         owner,
@@ -298,7 +298,7 @@ async fn unsuccessful_start_commit_and_expired_or_replaced_epochs_cannot_project
 #[tokio::test]
 async fn idle_stop_and_stale_start_epoch_each_clear_ready() {
     for replace in [false, true] {
-        let mut h = windows_harness().await;
+        let mut h = windows_harness();
         let client = h.client(0).await;
         let Starting {
             owner,
@@ -339,7 +339,7 @@ async fn idle_stop_and_stale_start_epoch_each_clear_ready() {
 
 #[tokio::test]
 async fn ready_commit_waits_out_a_concurrent_dispatch_on_the_gate() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let Starting {
         owner,
@@ -375,7 +375,7 @@ async fn ready_commit_waits_out_a_concurrent_dispatch_on_the_gate() {
 
 #[tokio::test]
 async fn ready_commit_resamples_a_child_lost_while_the_gate_was_busy() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let Starting {
         owner,
@@ -476,7 +476,7 @@ fn operation_exists(h: &Harness, operation: Id) -> bool {
 
 #[tokio::test]
 async fn start_behind_a_held_registration_is_busy_without_a_durable_write() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let (vm, _, _, scope) = bound_clone(&h, &client).await;
     let supervisor = h.supervisor();
@@ -696,7 +696,7 @@ fn operation_status(h: &Harness, operation: Id) -> i64 {
 
 #[tokio::test]
 async fn pre_entry_runtime_init_error_fences_epoch_and_releases_registration() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let (vm, _, _, scope) = bound_clone(&h, &client).await;
     let supervisor = h.supervisor().clone();
@@ -754,7 +754,7 @@ async fn pre_entry_runtime_init_error_fences_epoch_and_releases_registration() {
 
 #[tokio::test]
 async fn enqueue_refusal_with_transient_fence_failure_establishes_recovery_claim_promptly() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let (vm, _, _, scope) = bound_clone(&h, &client).await;
     let supervisor = h.supervisor().clone();
@@ -851,7 +851,7 @@ async fn enqueue_refusal_with_transient_fence_failure_establishes_recovery_claim
 
 #[tokio::test]
 async fn reaper_wakes_a_live_owner_and_recovers_only_without_one() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let Starting {
         owner,
@@ -897,7 +897,7 @@ async fn reaper_wakes_a_live_owner_and_recovers_only_without_one() {
 
 #[tokio::test]
 async fn expiry_ends_a_live_owner_and_waits_for_it_only_until_join_by() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let Starting {
         owner,
@@ -945,7 +945,7 @@ async fn expiry_ends_a_live_owner_and_waits_for_it_only_until_join_by() {
 
 #[tokio::test]
 async fn release_settles_without_a_receipt_and_keeps_its_proof_across_store_failure() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let Starting {
         owner,
@@ -990,7 +990,7 @@ async fn release_settles_without_a_receipt_and_keeps_its_proof_across_store_fail
 
 #[tokio::test]
 async fn release_after_owner_stop_carries_the_receipt_without_fencing() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let Starting {
         owner,
@@ -1026,7 +1026,7 @@ async fn release_after_owner_stop_carries_the_receipt_without_fencing() {
 
 #[tokio::test]
 async fn retryable_release_rollback_keeps_the_on_time_stop_and_its_receipt() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let Starting {
         owner,
@@ -1120,7 +1120,7 @@ impl Drop for ReleaseBarrierOnDrop {
 
 #[tokio::test]
 async fn retry_fence_serialized_with_concurrent_stop_admission_preserves_on_time_stop() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let Starting {
         owner,
@@ -1217,7 +1217,7 @@ async fn retry_fence_serialized_with_concurrent_stop_admission_preserves_on_time
 
 #[tokio::test]
 async fn teardown_retry_keeps_one_launch_and_is_woken_by_the_reaper() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let Starting {
         owner,
@@ -1277,7 +1277,7 @@ async fn teardown_retry_keeps_one_launch_and_is_woken_by_the_reaper() {
 
 #[tokio::test]
 async fn reopened_store_has_no_witness_and_reaches_orphan_recovery() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let Starting {
         owner,
@@ -1297,7 +1297,7 @@ async fn reopened_store_has_no_witness_and_reaches_orphan_recovery() {
     // The process ends without settling its release.
     drop((registration, owner, worker, client));
     let _ = h.shutdown().await;
-    let mut h = h.reopen(|fixture| fixture.windows_recipe = true).await;
+    let mut h = h.reopen(|fixture| fixture.windows_recipe = true);
     let client = h.client(0).await;
     let status = call(&client, "vm_get", args).await;
     assert_eq!(status["ready"], false, "{status}");

@@ -2,8 +2,7 @@
 async fn authenticated_windows_fixture_build_and_clone_keep_guest_kind() {
     let mut h = Harness::start_configured(false, false, true, |fixture| {
         fixture.windows_recipe = true;
-    })
-    .await;
+    });
     let client = h.client(0).await;
     let windows = hex::encode(Controller::windows_recipe_id());
     let first = call(&client, "vm_catalog", json!({"limit":1})).await;
@@ -681,7 +680,7 @@ async fn assert_journey_template_build_and_catalog(
 }
 
 async fn journey() {
-    let mut h = Harness::start(false, false).await;
+    let mut h = Harness::start(false, false);
     let a = h.client(0).await;
     let b = h.client(1).await;
     assert_journey_tool_schemas_and_auth(&h, &a).await;

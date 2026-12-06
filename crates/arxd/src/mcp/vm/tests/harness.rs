@@ -154,19 +154,15 @@ struct Harness {
 }
 
 impl Harness {
-    async fn start(fail_cancelled: bool, interrupt_on_fatal_accept: bool) -> Self {
-        Self::start_with_web(fail_cancelled, interrupt_on_fatal_accept, false).await
+    fn start(fail_cancelled: bool, interrupt_on_fatal_accept: bool) -> Self {
+        Self::start_with_web(fail_cancelled, interrupt_on_fatal_accept, false)
     }
 
-    async fn start_with_web(
-        fail_cancelled: bool,
-        interrupt_on_fatal_accept: bool,
-        web: bool,
-    ) -> Self {
-        Self::start_configured(fail_cancelled, interrupt_on_fatal_accept, web, |_| {}).await
+    fn start_with_web(fail_cancelled: bool, interrupt_on_fatal_accept: bool, web: bool) -> Self {
+        Self::start_configured(fail_cancelled, interrupt_on_fatal_accept, web, |_| {})
     }
 
-    async fn start_configured(
+    fn start_configured(
         fail_cancelled: bool,
         interrupt_on_fatal_accept: bool,
         web: bool,
@@ -185,12 +181,11 @@ impl Harness {
             web,
             configure,
         )
-        .await
     }
 
     /// Open a supervisor, fixture and server over existing state and
     /// fixture media, as a fresh foreground process would.
-    async fn launch(
+    fn launch(
         (temp, media, now, origins): HarnessState,
         fail_cancelled: bool,
         interrupt_on_fatal_accept: bool,
@@ -322,7 +317,7 @@ impl Harness {
     }
 
     /// A new foreground process over the same state and fixture media.
-    async fn reopen(self, configure: impl FnOnce(&mut Fixture)) -> Self {
+    fn reopen(self, configure: impl FnOnce(&mut Fixture)) -> Self {
         assert!(self.server.is_none(), "shut down before reopening");
         Self::launch(
             (self.temp, self.media, self.now, self.origins),
@@ -331,7 +326,6 @@ impl Harness {
             true,
             configure,
         )
-        .await
     }
 
     fn fixture<T>(&self, run: impl FnOnce(&mut Fixture) -> T) -> T {

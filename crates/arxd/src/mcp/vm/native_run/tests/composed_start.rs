@@ -336,7 +336,7 @@ fn assert_composed_replay_matches(
 
 #[tokio::test]
 async fn composed_start_replays_publishes_after_ping_and_withdraws_on_loss() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let (vm, _, _, scope) = bound_clone(&h, &client).await;
     let supervisor = h.supervisor().clone();
@@ -434,7 +434,7 @@ async fn composed_start_replays_publishes_after_ping_and_withdraws_on_loss() {
 
 #[tokio::test]
 async fn composed_start_restarted_before_creation_reaches_the_real_recovery_commit() {
-    let mut h = windows_harness().await;
+    let mut h = windows_harness();
     let client = h.client(0).await;
     let (vm, slots, pins, scope) = bound_clone(&h, &client).await;
     let supervisor = h.supervisor().clone();
@@ -474,7 +474,7 @@ async fn composed_start_restarted_before_creation_reaches_the_real_recovery_comm
     drop((supervisor, client));
     let _ = h.shutdown().await;
 
-    let mut h = h.reopen(|fixture| fixture.windows_recipe = true).await;
+    let mut h = h.reopen(|fixture| fixture.windows_recipe = true);
     let client = h.client(0).await;
     let reopened = call(&client, "vm_get", json!({"vm_id":hex::encode(vm)})).await;
     assert_eq!(reopened["ready"], false, "{reopened}");

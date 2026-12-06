@@ -29,7 +29,7 @@ async fn assert_no_queued_frame(peer: &mut DuplexStream) {
 #[tokio::test]
 async fn compose_backup_rechecks_held_capacity_before_guest_io_and_host_staging() {
     use compose_backup::{BackupHost, BackupOpStatus};
-    let h = Harness::start_with_web(false, false, true).await;
+    let h = Harness::start_with_web(false, false, true);
     let client = h.client(0).await;
     let (_, vm, generation, target, root, managed) =
         setup_compose_backup_project(&h, &client, 5900, 64 * 1024).await;
@@ -131,7 +131,7 @@ async fn compose_backup_rechecks_held_capacity_before_guest_io_and_host_staging(
 async fn compose_backup_queued_project_releases_lease_on_deadline_and_cancel() {
     use arx_guest::compose::{ComposeRequest as Req, ComposeResponse as Resp, RejectCode};
     use compose_backup::{BackupOpStatus, BackupRecordState};
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let client = h.client(0).await;
     let cap = 256 * 1024;
     let (_, vm, generation, first, _root, _managed) =
@@ -213,7 +213,7 @@ async fn compose_backup_queued_project_releases_lease_on_deadline_and_cancel() {
 #[tokio::test]
 async fn compose_backup_postpublication_commit_failure_and_witness_retry_keep_charge() {
     use compose_backup::{BackupOpStatus, BackupRecordState};
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let client = h.client(0).await;
     let cap = 256 * 1024;
     let (vm_value, vm, generation, target, root, managed) =
@@ -311,7 +311,7 @@ async fn compose_backup_postpublication_commit_failure_and_witness_retry_keep_ch
 #[tokio::test]
 async fn compose_backup_refuses_guest_named_unknown_and_pending_owners() {
     use arx_guest::compose::{ComposeRequest as Req, ComposeResponse as Resp, RejectCode};
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let client = h.client(0).await;
     let cap = 256 * 1024;
     let (_, vm, generation, target, _root, _managed) =
@@ -627,7 +627,7 @@ async fn assert_backup_delete_authority_and_pressure_survival(
 #[tokio::test]
 async fn compose_backup_wal_end_to_end_restore_retention_cap_and_delete_authority() {
     use arx_guest::compose_backup::BACKUP_CHUNK_BYTES;
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     let a = h.client(0).await;
     let max_bytes = 2 * 1024 * 1024;
     let (vm, vm_id, generation, target, backup_dir, managed) =

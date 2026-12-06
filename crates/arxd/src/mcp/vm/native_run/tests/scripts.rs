@@ -549,7 +549,7 @@ async fn finish_script_test(mut h: Harness, clients: Vec<Client>, run: ScriptRun
 
 #[tokio::test]
 async fn owned_scripts_keep_typed_results_and_the_witness_without_leaking_bytes() {
-    let h = windows_harness().await;
+    let h = windows_harness();
     let client = h.client(0).await;
     let run = script_run(&h, &client, 520).await;
     let cases = [
@@ -620,7 +620,7 @@ async fn owner_stop_interrupts_a_paused_script_before_its_timeout_and_stops_clea
     // Without a reply only the interrupt bound ends the exchange; a reply
     // that lands after the stop cannot replace the receipt the stop settled.
     for reply_after_stop in [false, true] {
-        let h = windows_harness().await;
+        let h = windows_harness();
         let client = h.client(0).await;
         let other = h.client(1).await;
         let run = script_run(&h, &client, 540).await;
@@ -696,7 +696,7 @@ async fn owner_stop_interrupts_a_paused_script_before_its_timeout_and_stops_clea
 #[tokio::test]
 async fn stop_or_loss_settles_a_queued_script_that_never_reached_the_guest() {
     for (number, by_stop) in [(550, true), (555, false)] {
-        let h = windows_harness().await;
+        let h = windows_harness();
         let client = h.client(0).await;
         let run = script_run(&h, &client, number).await;
         let supervisor = h.supervisor().clone();
@@ -751,7 +751,7 @@ async fn stop_or_loss_settles_a_queued_script_that_never_reached_the_guest() {
 
 #[tokio::test]
 async fn a_script_result_after_revocation_loses_to_the_terminal_cutoff() {
-    let h = windows_harness().await;
+    let h = windows_harness();
     let client = h.client(0).await;
     let run = script_run(&h, &client, 620).await;
     let supervisor = h.supervisor().clone();
@@ -782,7 +782,7 @@ async fn a_script_result_after_revocation_loses_to_the_terminal_cutoff() {
 #[tokio::test]
 async fn transport_loss_during_a_script_withdraws_before_teardown_and_reaches_recovery() {
     for (number, fault) in [(560, "drop"), (570, "garbage")] {
-        let h = windows_harness().await;
+        let h = windows_harness();
         let client = h.client(0).await;
         let run = script_run(&h, &client, number).await;
         let supervisor = h.supervisor().clone();
@@ -830,7 +830,7 @@ fn sql(h: &Harness, batch: &str) {
 
 #[tokio::test]
 async fn failed_script_receipt_keeps_its_typed_result_until_the_ledger_settles_it() {
-    let h = windows_harness().await;
+    let h = windows_harness();
     let client = h.client(0).await;
     let run = script_run(&h, &client, 580).await;
     sql(&h, FAIL_SCRIPT_RECEIPT);
@@ -862,7 +862,7 @@ async fn failed_script_receipt_keeps_its_typed_result_until_the_ledger_settles_i
 
 #[tokio::test]
 async fn a_failed_receipt_retry_past_its_deadline_starts_teardown() {
-    let h = windows_harness().await;
+    let h = windows_harness();
     let client = h.client(0).await;
     let run = script_run(&h, &client, 582).await;
     let supervisor = h.supervisor().clone();
@@ -919,7 +919,7 @@ async fn hold_script_store(
 
 #[tokio::test]
 async fn a_mismatched_queued_script_keeps_its_witness_during_store_contention() {
-    let h = windows_harness().await;
+    let h = windows_harness();
     let client = h.client(0).await;
     let run = script_run(&h, &client, 660).await;
     let supervisor = h.supervisor().clone();
@@ -970,7 +970,7 @@ async fn a_mismatched_queued_script_keeps_its_witness_during_store_contention() 
 
 #[tokio::test]
 async fn a_held_store_connection_cannot_delay_script_loss_teardown() {
-    let h = windows_harness().await;
+    let h = windows_harness();
     let client = h.client(0).await;
     let run = script_run(&h, &client, 584).await;
     let supervisor = h.supervisor().clone();
@@ -1000,7 +1000,7 @@ async fn a_held_store_connection_cannot_delay_script_loss_teardown() {
 
 #[tokio::test]
 async fn a_script_receipt_write_fault_preserves_the_owner_stop_and_starts_teardown() {
-    let h = windows_harness().await;
+    let h = windows_harness();
     let client = h.client(0).await;
     let run = script_run(&h, &client, 586).await;
     let supervisor = h.supervisor().clone();
@@ -1044,7 +1044,7 @@ async fn a_script_receipt_write_fault_preserves_the_owner_stop_and_starts_teardo
 #[tokio::test]
 async fn pending_cap_counts_the_script_replaced_by_an_authenticated_stop() {
     for (number, in_flight) in [(645, true), (650, false)] {
-        let h = windows_harness().await;
+        let h = windows_harness();
         let client = h.client(0).await;
         let run = script_run(&h, &client, number).await;
         let supervisor = h.supervisor().clone();
@@ -1108,7 +1108,7 @@ async fn pending_cap_counts_the_script_replaced_by_an_authenticated_stop() {
 
 #[tokio::test]
 async fn revocation_of_a_queued_script_withdraws_on_authorization_refusal() {
-    let h = windows_harness().await;
+    let h = windows_harness();
     let client = h.client(0).await;
     let run = script_run(&h, &client, 655).await;
     let supervisor = h.supervisor().clone();
@@ -1137,7 +1137,7 @@ async fn revocation_of_a_queued_script_withdraws_on_authorization_refusal() {
 
 #[tokio::test]
 async fn failed_loss_receipt_cannot_strand_the_withdrawn_teardown() {
-    let h = windows_harness().await;
+    let h = windows_harness();
     let client = h.client(0).await;
     let run = script_run(&h, &client, 590).await;
     let supervisor = h.supervisor().clone();
@@ -1168,7 +1168,7 @@ async fn failed_loss_receipt_cannot_strand_the_withdrawn_teardown() {
 
 #[tokio::test]
 async fn dispatch_refuses_mismatched_or_stale_script_bindings_without_an_exchange() {
-    let h = windows_harness().await;
+    let h = windows_harness();
     let client = h.client(0).await;
     let run = script_run(&h, &client, 600).await;
     let supervisor = h.supervisor().clone();
@@ -1226,7 +1226,7 @@ async fn dispatch_refuses_mismatched_or_stale_script_bindings_without_an_exchang
 
 #[tokio::test]
 async fn a_script_admitted_as_its_run_is_lost_is_settled_not_stranded() {
-    let h = windows_harness().await;
+    let h = windows_harness();
     let client = h.client(0).await;
     let run = script_run(&h, &client, 610).await;
     let supervisor = h.supervisor().clone();
@@ -1289,7 +1289,7 @@ async fn a_script_past_its_admitted_deadline_withdraws_and_tears_down() {
     // the queue. Both receipts can only settle as unconfirmed, so the run
     // must withdraw and tear down at the deadline instead of serving on.
     for (number, held_past_deadline) in [(630, false), (635, true)] {
-        let h = windows_harness().await;
+        let h = windows_harness();
         let client = h.client(0).await;
         let run = script_run(&h, &client, number).await;
         let supervisor = h.supervisor().clone();

@@ -93,7 +93,7 @@ async fn wait_for_vault_script(harness: &Harness) {
 async fn vault_tester_requires_exit_and_reconciled_throwaway_custody() {
     assert!(log::STATIC_MAX_LEVEL <= log::LevelFilter::Info);
     assert!(tracing::level_filters::STATIC_MAX_LEVEL <= tracing::level_filters::LevelFilter::INFO);
-    let mut h = Harness::start(false, false).await;
+    let mut h = Harness::start(false, false);
     h.supervisor().open_vault(h.temp.path()).unwrap();
     let client = h.client(0).await;
     let other = h.client(1).await;
@@ -198,7 +198,7 @@ async fn vault_tester_requires_exit_and_reconciled_throwaway_custody() {
 
 #[tokio::test]
 async fn vault_tester_retains_charge_when_next_retry_exceeds_cutoff() {
-    let mut h = Harness::start(false, false).await;
+    let mut h = Harness::start(false, false);
     h.supervisor().open_vault(h.temp.path()).unwrap();
     let client = h.client(0).await;
     seal_vault_template(&h, &client, 602).await;
@@ -245,7 +245,7 @@ async fn vault_tester_retains_charge_when_next_retry_exceeds_cutoff() {
 
 #[tokio::test]
 async fn vault_tester_gets_next_turn_ahead_of_periodic_backlog() {
-    let mut h = Harness::start(false, false).await;
+    let mut h = Harness::start(false, false);
     h.supervisor().open_vault(h.temp.path()).unwrap();
     let client = h.client(0).await;
     let template = seal_vault_template(&h, &client, 603).await;
@@ -336,7 +336,7 @@ async fn vault_tester_gets_next_turn_ahead_of_periodic_backlog() {
 
 #[tokio::test]
 async fn vault_tester_drain_joins_pending_guest_and_vault_settlement() {
-    let mut h = Harness::start(false, false).await;
+    let mut h = Harness::start(false, false);
     let supervisor = h.supervisor().clone();
     supervisor.open_vault(h.temp.path()).unwrap();
     let client = h.client(0).await;
@@ -392,7 +392,7 @@ async fn vault_tester_drain_joins_pending_guest_and_vault_settlement() {
 async fn failed_vault_job_drain_finishes_publication_cleanup() {
     use std::sync::atomic::Ordering::SeqCst;
 
-    let mut h = Harness::start_with_web(false, false, true).await;
+    let mut h = Harness::start_with_web(false, false, true);
     h.supervisor().open_vault(h.temp.path()).unwrap();
     let client = h.client(0).await;
     let (vm, fake) = enrolled(&h, &client, 624).await;
@@ -466,7 +466,7 @@ async fn failed_vault_job_drain_finishes_publication_cleanup() {
 
 #[tokio::test]
 async fn vault_fence_cancels_pre_custody_wait_while_guest_is_pending() {
-    let mut h = Harness::start(false, false).await;
+    let mut h = Harness::start(false, false);
     let supervisor = h.supervisor().clone();
     supervisor.open_vault(h.temp.path()).unwrap();
     let client = h.client(0).await;
@@ -510,7 +510,7 @@ async fn vault_fence_cancels_pre_custody_wait_while_guest_is_pending() {
 
 #[tokio::test]
 async fn vault_pre_custody_drain_timeout_allows_retry_after_reopen() {
-    let mut h = Harness::start(false, false).await;
+    let mut h = Harness::start(false, false);
     let supervisor = h.supervisor().clone();
     supervisor.open_vault(h.temp.path()).unwrap();
     let client = h.client(0).await;
@@ -554,7 +554,7 @@ async fn vault_pre_custody_drain_timeout_allows_retry_after_reopen() {
 
     // The preparation hook holds the sole pending job. Snapshot the quiescent
     // vault image at process exit, before allowing the old job to unwind.
-    let mut restarted = Harness::start(false, false).await;
+    let mut restarted = Harness::start(false, false);
     fs::copy(
         h.temp.path().join("vault.sqlite3"),
         restarted.temp.path().join("vault.sqlite3"),
@@ -607,7 +607,7 @@ fn hold_vault_custody_lock(harness: &Harness) -> (Stall, JoinHandle<()>) {
 
 #[tokio::test]
 async fn vault_tester_timeout_is_inconclusive_and_same_version_can_retry() {
-    let mut h = Harness::start(false, false).await;
+    let mut h = Harness::start(false, false);
     let supervisor = h.supervisor().clone();
     supervisor.open_vault(h.temp.path()).unwrap();
     let client = h.client(0).await;
@@ -674,7 +674,7 @@ async fn vault_tester_timeout_is_inconclusive_and_same_version_can_retry() {
 
 #[tokio::test]
 async fn vault_tester_reserves_an_ordinary_turn_across_successive_submissions() {
-    let mut h = Harness::start(false, false).await;
+    let mut h = Harness::start(false, false);
     let supervisor = h.supervisor().clone();
     supervisor.open_vault(h.temp.path()).unwrap();
     let client = h.client(0).await;
@@ -742,7 +742,7 @@ async fn vault_tester_reserves_an_ordinary_turn_across_successive_submissions() 
 
 #[tokio::test]
 async fn vault_missing_sealed_template_allows_same_version_retry() {
-    let mut h = Harness::start(false, false).await;
+    let mut h = Harness::start(false, false);
     h.supervisor().open_vault(h.temp.path()).unwrap();
     let client = h.client(0).await;
     let version = add_vault_version(&client, 1, VAULT_EXIT_0).await;
