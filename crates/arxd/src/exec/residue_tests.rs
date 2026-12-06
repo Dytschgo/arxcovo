@@ -35,6 +35,63 @@ fn independent_owned_domains_keep_distinct_monotone_runner_flags() {
     assert!(runners[0].cleanup_residue());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_owner_group_validates_held_parent_after_path_substitution() {
+    use std::{
+        fs::{self, File, Permissions},
+        os::{
+            fd::AsFd,
+            unix::fs::{MetadataExt, PermissionsExt, symlink},
+        },
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+    let configured = dir.path().join("runs");
+    let moved = dir.path().join("original");
+    fs::create_dir(&configured).unwrap();
+    fs::set_permissions(&configured, Permissions::from_mode(0o700)).unwrap();
+    let held = File::open(&configured).unwrap();
+    let original = held.metadata().unwrap();
+
+    fs::rename(&configured, &moved).unwrap();
+    symlink("missing", &configured).unwrap();
+    assert_eq!(
+        fs::read_link(&configured).unwrap(),
+        PathBuf::from("missing")
+    );
+    assert!(!configured.try_exists().unwrap());
+    let renamed = fs::metadata(&moved).unwrap();
+    assert_eq!(
+        (renamed.dev(), renamed.ino()),
+        (original.dev(), original.ino())
+    );
+
+    let mut config = super::tests::config();
+    config.cgroup_parent = Some(configured);
+    let residue = Arc::new(AtomicBool::new(false));
+    let create = |held| {
+        cgroup::Group::create(
+            cgroup::Parent {
+                config: &config,
+                held,
+            },
+            residue.clone(),
+        )
+        .err()
+    };
+    assert_eq!(
+        create(Some(held.as_fd())),
+        Some(ExecError::Unavailable(
+            "cgroup parent must be protected root-owned cgroup2"
+        ))
+    );
+    assert!(matches!(create(None), Some(ExecError::OperatingSystem(_))));
+    assert!(fs::read_dir(&moved).unwrap().next().is_none());
+    assert!(!residue.load(Ordering::Acquire));
+}
+
 #[test]
 fn cleanup_source_pins_release_sites_and_legacy_errno_order() {
     // A portable source guard, not evidence of Linux syscall behavior.

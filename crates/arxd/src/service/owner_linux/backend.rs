@@ -307,6 +307,7 @@ fn start_with<H: Host>(
     let terminal = backend
         .invoke(Operation::Qualification, None, &cancel, shutdown)
         .map_err(|error| match error.phase {
+            _ if backend.host.residue(&backend.runner) => Unavailable::Quarantined,
             RunError::NotStarted(NotStarted::Shutdown) => Unavailable::Stopping,
             RunError::SpawnFailed | RunError::AfterSpawn => Unavailable::Quarantined,
             RunError::NotStarted(_) => MECHANISM,

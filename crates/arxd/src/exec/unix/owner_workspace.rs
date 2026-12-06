@@ -120,15 +120,22 @@ mod tests {
     use std::{
         ffi::CString,
         fs,
-        os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+        os::unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, PermissionsExt},
+        },
     };
 
     #[test]
     fn linux_owner_workspace_fences_identity_inode_mode_and_cwd_links() {
         let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let root = dir.path().join("workspace");
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(root.join("child")).unwrap();
+        let child = root.join("child");
+        for path in [&root, &child] {
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         std::os::unix::fs::symlink("child", root.join("alias")).unwrap();
         let path = CString::new(root.as_os_str().as_bytes()).unwrap();
         let uid = crate::unix_ffi::real_uid();
@@ -142,8 +149,15 @@ mod tests {
         assert!(pin.cwd(&path, c".", uid).is_err());
         fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
         assert!(pin.cwd(&path, c".", uid).is_err());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(pin.cwd(&path, c".", uid).is_ok());
+        let original = fs::metadata(&root).unwrap();
         fs::rename(&root, dir.path().join("original")).unwrap();
         fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let replacement = fs::metadata(&root).unwrap();
+        assert_eq!(replacement.mode(), original.mode());
+        assert_ne!(replacement.ino(), original.ino());
         assert!(pin.cwd(&path, c".", uid).is_err());
     }
 }

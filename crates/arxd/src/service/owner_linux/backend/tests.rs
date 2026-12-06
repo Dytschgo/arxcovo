@@ -107,6 +107,8 @@ struct Fixture {
     calls: RefCell<Vec<Invocation>>,
     work_result: RefCell<Option<Result<RunResult, LinuxOwnerRunFailure>>>,
     probe_result: RefCell<Option<RunResult>>,
+    probe_failure: Cell<Option<RunError>>,
+    residue_after_probe: Cell<bool>,
     stop_probe: Cell<bool>,
 }
 
@@ -133,6 +135,8 @@ impl Fixture {
             calls: RefCell::new(Vec::new()),
             work_result: RefCell::new(None),
             probe_result: RefCell::new(None),
+            probe_failure: Cell::new(None),
+            residue_after_probe: Cell::new(false),
             stop_probe: Cell::new(false),
         })
     }
@@ -260,6 +264,15 @@ impl Host for Rc<Fixture> {
             assert!(spec.cwd.as_os_str().is_empty());
             if self.stop_probe.get() {
                 shutdown.cancel();
+            }
+            if self.residue_after_probe.get() {
+                self.residue.set(true);
+            }
+            if let Some(phase) = self.probe_failure.take() {
+                return Err(LinuxOwnerRunFailure {
+                    phase,
+                    observed: LinuxOwnerObservation::default(),
+                });
             }
             return Ok(self
                 .probe_result
@@ -455,6 +468,44 @@ fn linux_owner_mechanism_startup_refusals_skip_writes_or_probe_as_applicable() {
         if matches!(edge, "compete" | "setup-stop") {
             assert!(!killed, "{edge}");
         }
+    }
+}
+
+#[test]
+fn linux_owner_qualification_failure_prioritizes_cleanup_residue() {
+    use RunError::{AfterSpawn, SpawnFailed};
+    use Unavailable::{Quarantined, Stopping};
+
+    let containment = RunError::NotStarted(NotStarted::Containment);
+    let shutdown = RunError::NotStarted(NotStarted::Shutdown);
+    let cancelled = RunError::NotStarted(NotStarted::Cancelled);
+    for (phase, residue, stopping, expected) in [
+        (containment, false, false, MECHANISM),
+        (containment, true, false, Quarantined),
+        (containment, false, true, MECHANISM),
+        (containment, true, true, Quarantined),
+        (shutdown, false, true, Stopping),
+        (shutdown, true, true, Quarantined),
+        (cancelled, false, false, MECHANISM),
+        (cancelled, true, false, Quarantined),
+        (SpawnFailed, false, false, Quarantined),
+        (AfterSpawn, false, false, Quarantined),
+    ] {
+        let fixture = Fixture::new();
+        let stop = Cancellation::default();
+        fixture.probe_failure.set(Some(phase));
+        fixture.residue_after_probe.set(residue);
+        fixture.stop_probe.set(stopping);
+
+        assert_eq!(
+            fixture.open(&stop).err(),
+            Some(expected),
+            "{phase:?}, residue={residue}, stopping={stopping}"
+        );
+        assert_eq!(fixture.calls.borrow().len(), 1);
+        assert!(fixture.calls.borrow()[0].phase == LinuxOwnerPhase::Qualification);
+        assert_eq!(fixture.effects.get(), 0);
+        assert_eq!(stop.is_cancelled(), stopping);
     }
 }
 
