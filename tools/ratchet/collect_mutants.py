@@ -29,6 +29,7 @@ DASHBOARD_TERMINAL = "crates/arxd/src/dashboard/streams/terminal.rs"
 CPU_HISTORY = "crates/arxd/src/dashboard/cpu_history.rs"
 DASHBOARD_READ = "crates/arxd/src/dashboard/read.rs"
 DASHBOARD_ASSETS = "crates/arxd/src/dashboard/assets.rs"
+PEER_RPC_WIRE = "crates/arxd/src/cluster/consensus/peer_rpc_wire.rs"
 CLUSTER_STARTUP_PLAN = "crates/arxd/src/cluster/startup_plan.rs"
 COMPOSE_LAYOUT = "crates/arx-guest/src/compose/layout.rs"
 COMPOSE_CODEC = "crates/arx-guest/src/compose/codec.rs"
@@ -404,6 +405,17 @@ SCOPES = {
         "lib_tests": "cluster::consensus::peer_wire::tests::",
         "covers": "AppendEntries request and reply wire format: headers, routes, "
                   "log IDs, votes, entry payloads, and size and count limits",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
+    "cluster-peer-rpc-framing": {
+        "package": "arxd",
+        "files": [PEER_RPC_WIRE],
+        "tests": [],
+        "lib_tests": "cluster::consensus::peer_rpc_wire::tests::",
+        "include_re": mutation_labels(PEER_RPC_WIRE, "Kind::limit|Kind::reply|inspect_header|frame|body"),
+        "covers": "ARXP/v2 RPC framing: kind caps and request-to-reply mapping, "
+                  "version and route validation, and exact frame length",
         "shards": 4,
         "platform": WINDOWS,
     },
