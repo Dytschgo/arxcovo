@@ -242,9 +242,17 @@ pub(super) fn require_unimpersonated() -> io::Result<()> {
 }
 
 pub(super) fn require_unimpersonated_typed() -> Result<(), TokenCheckError> {
-    let mut impersonation = null_mut();
-    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &raw mut impersonation) } != 0 {
-        drop(unsafe { owned(impersonation) }.map_err(TokenCheckError::Io)?);
+    let mut handle = null_mut();
+    // SAFETY: the thread pseudo-handle is borrowed and the output is writable.
+    // Success transfers the token handle, which is immediately taken into RAII.
+    let impersonation = unsafe {
+        if OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &raw mut handle) == 0 {
+            None
+        } else {
+            Some(owned(handle).map_err(TokenCheckError::Io)?)
+        }
+    };
+    if impersonation.is_some() {
         return Err(TokenCheckError::Mismatch(
             "impersonation is outside the VM token policy",
         ));
@@ -297,9 +305,10 @@ pub(super) fn inspect_token_identity_typed(
         let restrictions = token_data(token, TokenRestrictedSids).map_err(TokenCheckError::Io)?;
         // The query owns the pointed-to SID. Require only the enrolled user
         // in the write restriction list, as supplied to CreateRestrictedToken.
-        let exact = unsafe {
-            let groups = &*restrictions.as_ptr().cast::<TOKEN_GROUPS>();
-            groups.GroupCount == 1 && EqualSid(groups.Groups[0].Sid, account.0) != 0
+        let entries = token_entries(&restrictions).map_err(TokenCheckError::Io)?;
+        let exact = match entries {
+            [entry] => (unsafe { EqualSid(entry.Sid, account.0) }) != 0,
+            _ => false,
         };
         if !exact {
             return Err(TokenCheckError::Mismatch(
@@ -326,7 +335,7 @@ pub(super) fn inspect_token_identity_typed(
             || session == 0
             || stats.TokenType != TokenPrimary
             || (IsTokenRestricted(token.as_raw_handle()) != 0) != restricted
-            || (*logon.as_ptr().cast::<TOKEN_GROUPS>()).GroupCount != 1
+            || token_entries(&logon).map_err(TokenCheckError::Io)?.len() != 1
             || !mode.accepts_groups(entries)
         {
             return Err(TokenCheckError::Mismatch("unqualified VM token"));
@@ -362,27 +371,46 @@ pub(super) fn inspect_token_identity_typed(
     }
 }
 
+/// Decode the inline `TOKEN_PRIVILEGES` array from the aligned query storage.
+fn privilege_entries(data: &[usize]) -> io::Result<impl Iterator<Item = LUID_AND_ATTRIBUTES> + '_> {
+    use std::mem::offset_of;
+
+    let offset = offset_of!(TOKEN_PRIVILEGES, Privileges);
+    let available = size_of_val(data)
+        .checked_sub(offset)
+        .ok_or_else(|| io::Error::other("invalid token privilege buffer"))?;
+    let mut bytes = data.iter().copied().flat_map(usize::to_ne_bytes);
+    let count = u32::from_ne_bytes(std::array::from_fn(|_| {
+        bytes.next().expect("validated TOKEN_PRIVILEGES header")
+    })) as usize;
+    if count > available / size_of::<LUID_AND_ATTRIBUTES>() {
+        return Err(io::Error::other("invalid token privilege count"));
+    }
+    let mut bytes = bytes.skip(offset - size_of::<u32>());
+    Ok((0..count).map(move |_| {
+        let entry: [u8; size_of::<LUID_AND_ATTRIBUTES>()] =
+            std::array::from_fn(|_| bytes.next().expect("validated privilege array length"));
+        let field = |offset: usize| {
+            *entry[offset..]
+                .first_chunk::<4>()
+                .expect("LUID_AND_ATTRIBUTES field fits in its record")
+        };
+        LUID_AND_ATTRIBUTES {
+            Luid: LUID {
+                LowPart: u32::from_ne_bytes(field(offset_of!(LUID_AND_ATTRIBUTES, Luid.LowPart))),
+                HighPart: i32::from_ne_bytes(field(offset_of!(LUID_AND_ATTRIBUTES, Luid.HighPart))),
+            },
+            Attributes: u32::from_ne_bytes(field(offset_of!(LUID_AND_ATTRIBUTES, Attributes))),
+        }
+    }))
+}
+
 pub(super) fn verify_privileges_typed(
     token: &OwnedHandle,
     current_user_child: bool,
 ) -> Result<(), TokenCheckError> {
     let data = token_data(token, TokenPrivileges).map_err(TokenCheckError::Io)?;
-    let privileges = data.as_ptr().cast::<TOKEN_PRIVILEGES>();
-    // The kernel returned a variable-length array with this layout.
-    let entries = unsafe {
-        let count = (*privileges).PrivilegeCount as usize;
-        let offset = std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges);
-        if count > (size_of_val(data.as_slice()) - offset) / size_of::<LUID_AND_ATTRIBUTES>() {
-            return Err(TokenCheckError::Io(io::Error::other(
-                "invalid token privilege count",
-            )));
-        }
-        std::slice::from_raw_parts(
-            std::ptr::addr_of!((*privileges).Privileges).cast::<LUID_AND_ATTRIBUTES>(),
-            count,
-        )
-    };
-    for entry in entries {
+    for entry in privilege_entries(&data).map_err(TokenCheckError::Io)? {
         let mut name = [0u16; 64];
         let mut size = u32::try_from(name.len()).expect("privilege name buffer fits in u32");
         // Resolve only a local privilege ID into the fixed buffer.
@@ -453,10 +481,7 @@ impl VmToken {
         let token = current_process_token(TOKEN_QUERY).unwrap();
         let (_, user) = super::tests::current_user();
         let logon = token_data(&token, TokenLogonSid).unwrap();
-        assert_eq!(
-            unsafe { (*logon.as_ptr().cast::<TOKEN_GROUPS>()).GroupCount },
-            1
-        );
+        assert_eq!(token_entries(&logon).unwrap().len(), 1);
         let stats = token_data(&token, TokenStatistics).unwrap();
         let authentication =
             unsafe { (*stats.as_ptr().cast::<TOKEN_STATISTICS>()).AuthenticationId };
@@ -482,14 +507,15 @@ impl VmToken {
         )?;
         let identity = token_identity(&supervisor, &account, false, mode)?;
         let groups = captured_groups(token_entries(&token_data(&supervisor, TokenGroups)?)?)?;
-        let mut token = null_mut();
+        let mut handle = null_mut();
         let restricting = SID_AND_ATTRIBUTES {
             Sid: account.0,
             Attributes: 0,
         };
-        // The account SID is retained. Write access also requires this explicit SID.
-        succeeded(unsafe {
-            CreateRestrictedToken(
+        // SAFETY: the supervisor, write-restricting account SID and output
+        // pointer are live for the call. Success transfers a new token handle.
+        let token = unsafe {
+            succeeded(CreateRestrictedToken(
                 supervisor.as_raw_handle(),
                 DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED,
                 0,
@@ -498,11 +524,10 @@ impl VmToken {
                 null(),
                 1,
                 &raw const restricting,
-                &raw mut token,
-            )
-        })?;
-        // CreateRestrictedToken transferred ownership.
-        let token = unsafe { owned(token) }?;
+                &raw mut handle,
+            ))?;
+            owned(handle)?
+        };
         let candidate = Self {
             token,
             account,
@@ -845,5 +870,45 @@ impl VmToken {
             bInheritHandle: 0,
         };
         Stdio::private(&attrs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn privilege_words(fields: &[u32]) -> Vec<usize> {
+        let mut bytes: Vec<_> = fields.iter().copied().flat_map(u32::to_ne_bytes).collect();
+        bytes.resize(bytes.len().next_multiple_of(size_of::<usize>()), 0);
+        bytes
+            .as_chunks::<{ size_of::<usize>() }>()
+            .0
+            .iter()
+            .copied()
+            .map(usize::from_ne_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn privilege_entries_preserve_signed_luids_and_full_masks() {
+        let data = privilege_words(&[2, 5, u32::MAX, SE_PRIVILEGE_ENABLED, 9, 3, 0x8000_0000]);
+        let entries: Vec<_> = privilege_entries(&data)
+            .unwrap()
+            .map(|entry| (entry.Luid.LowPart, entry.Luid.HighPart, entry.Attributes))
+            .collect();
+        assert_eq!(
+            entries,
+            [(5, -1, SE_PRIVILEGE_ENABLED), (9, 3, 0x8000_0000)]
+        );
+    }
+
+    #[test]
+    fn privilege_entries_reject_missing_headers_and_truncated_records() {
+        assert!(privilege_entries(&[]).is_err());
+        assert_eq!(privilege_entries(&[0]).unwrap().count(), 0);
+        let truncated = privilege_words(&[2, 5, 0, SE_PRIVILEGE_ENABLED]);
+        assert!(privilege_entries(&truncated).is_err());
+        let invalid_count = privilege_words(&[u32::MAX]);
+        assert!(privilege_entries(&invalid_count).is_err());
     }
 }
