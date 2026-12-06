@@ -268,6 +268,19 @@ impl Control {
             Self::PidsCurrent => "pids.current",
         }
     }
+
+    pub(in crate::vm) fn valid_leaf_value(self, value: &str) -> bool {
+        let Ok(value) = line(value.as_bytes()) else {
+            return false;
+        };
+        match self {
+            Self::Cpus => Cpus::parse(value.as_bytes()).is_ok(),
+            Self::CpuMax => matches!(Rate::parse(value), Ok((Some(_), _))),
+            Self::CpuBurst | Self::SwapMax => value == "0",
+            Self::MemoryMax | Self::PidsMax => decimal(value).is_ok_and(|limit| limit > 0),
+            _ => false,
+        }
+    }
 }
 
 /// The supervisor holds the entire no-follow cgroup2 path and opens controls
@@ -1742,7 +1755,7 @@ impl<F: LinuxFence> ContainmentBackend for LinuxTest<F> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 mod portable_tests;

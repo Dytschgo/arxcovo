@@ -1,6 +1,10 @@
 use std::{
     fs::File,
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    io::{self, Read},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, MetadataExt},
+    },
 };
 
 use super::{ArtifactPin, AssetEvidence, Failure, FileIdentity, PinnedAssets};
@@ -30,22 +34,59 @@ impl PinnedAssets<File> {
         (image, expected_image): (File, EnrolledAsset<'_>),
         (firmware, expected_firmware): (File, EnrolledAsset<'_>),
     ) -> Result<Self, Failure> {
-        Self::verify(
-            (
-                image,
-                expected_image.pin,
-                expected_image.evidence().ok_or(Failure::ImageCustody)?,
-            ),
-            (
-                firmware,
-                expected_firmware.pin,
-                expected_firmware
-                    .evidence()
-                    .ok_or(Failure::FirmwareCustody)?,
-            ),
-            inspect,
-        )
+        let image_identity = check_held(&image, &expected_image).ok_or(Failure::ImageCustody)?;
+        let firmware_identity =
+            check_held(&firmware, &expected_firmware).ok_or(Failure::FirmwareCustody)?;
+        if firmware_identity == image_identity {
+            return Err(Failure::FirmwareCustody);
+        }
+        if !expected_image
+            .pin
+            .verify(from_start(&image), super::MAX_IMAGE)
+            .unwrap_or(false)
+        {
+            return Err(Failure::ImagePin);
+        }
+        if !expected_firmware
+            .pin
+            .verify(from_start(&firmware), super::MAX_FIRMWARE)
+            .unwrap_or(false)
+        {
+            return Err(Failure::FirmwarePin);
+        }
+        Ok(Self {
+            image,
+            firmware,
+            image_identity,
+        })
     }
+}
+
+fn check_held(file: &File, expected: &EnrolledAsset<'_>) -> Option<FileIdentity> {
+    let measured = inspect(file)?;
+    (measured == expected.evidence()?).then_some(measured.identity)
+}
+
+struct AtOffset<'a> {
+    file: &'a File,
+    offset: u64,
+}
+
+impl Read for AtOffset<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.file.read_at(buf, self.offset)?;
+        self.offset = self
+            .offset
+            .checked_add(u64::try_from(count).map_err(io::Error::other)?)
+            .ok_or_else(|| io::Error::other("asset offset overflow"))?;
+        Ok(count)
+    }
+}
+
+/// Reads an anchored file without affecting the open description shared
+/// with the child.
+pub(in crate::vm) fn from_start(file: &File) -> impl Read + '_ {
+    AtOffset { file, offset: 0 }
 }
 
 fn identity(file: &File) -> Option<FileIdentity> {
@@ -56,6 +97,16 @@ fn identity(file: &File) -> Option<FileIdentity> {
     })
 }
 
+#[repr(C)]
+struct VerityDigest {
+    header: [u16; 2],
+    bytes: [u8; 32],
+}
+// linux/fsverity.h encodes only the fixed, two-u16 header in the request.
+const MEASURE_VERITY: libc::Ioctl = libc::_IOWR::<[u16; 2]>(b'f' as u32, 134);
+const SHA256: u16 = 1;
+const SHA256_SIZE: u16 = 32;
+
 fn inspect(file: &File) -> Option<AssetEvidence> {
     let identity = identity(file)?;
     let fd = file.as_raw_fd();
@@ -65,15 +116,6 @@ fn inspect(file: &File) -> Option<AssetEvidence> {
         return None;
     }
 
-    #[repr(C)]
-    struct VerityDigest {
-        header: [u16; 2],
-        bytes: [u8; 32],
-    }
-    // linux/fsverity.h encodes only the fixed, two-u16 header in the request.
-    const MEASURE_VERITY: libc::Ioctl = libc::_IOWR::<[u16; 2]>(b'f' as u32, 134);
-    const SHA256: u16 = 1;
-    const SHA256_SIZE: u16 = 32;
     let mut digest = VerityDigest {
         header: [0, SHA256_SIZE],
         bytes: [0; SHA256_SIZE as usize],
@@ -95,7 +137,19 @@ fn inspect(file: &File) -> Option<AssetEvidence> {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
+
+    #[test]
+    fn held_asset_reads_start_at_zero_without_disturbing_the_child_offset() {
+        let mut original = tempfile::tempfile().unwrap();
+        original.write_all(b"firmware").unwrap();
+        original.seek(SeekFrom::Start(5)).unwrap();
+        let mut inherited = original.try_clone().unwrap();
+        let mut asset = Vec::new();
+        from_start(&original).read_to_end(&mut asset).unwrap();
+        assert_eq!(asset, b"firmware");
+        assert_eq!(inherited.stream_position().unwrap(), 5);
+    }
 
     #[test]
     fn read_only_descriptor_with_matching_identity_and_bytes_still_needs_verity() {
