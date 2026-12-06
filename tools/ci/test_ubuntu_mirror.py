@@ -497,43 +497,54 @@ class UbuntuMirrorTests(unittest.TestCase):
         direct_uri = "http://archive.ubuntu.com/ubuntu"
         cases = (
             ("source.deb822_mixed_or_duplicate_uri",
-             lambda: mirror.rewrite_sources(
-                 "Types: deb\nURIs: " + direct_uri + " https://foreign.invalid/repo\n"
-                 "Suites: resolute\nComponents: main\n")),
+             "source",
+             ("Types: deb\nURIs: " + direct_uri + " https://foreign.invalid/repo\n"
+              "Suites: resolute\nComponents: main\n").encode()),
             ("source.deb822_malformed_field",
-             lambda: mirror.rewrite_sources(
-                 "Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n"
-                 "Components: main\nnot a field\n")),
+             "source",
+             ("Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n"
+              "Components: main\nnot a field\n").encode()),
             ("source.deb822_required_field_missing",
-             lambda: mirror.rewrite_sources(
-                 "Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n")),
+             "source",
+             ("Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n").encode()),
             ("trust.foreign_deb822_keyring",
-             lambda: mirror.rewrite_sources(
-                 "Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n"
-                 "Components: main\nSigned-By: /private-keyring\n")),
+             "source",
+             ("Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n"
+              "Components: main\nSigned-By: /private-keyring\n").encode()),
             ("trust.insecure_deb822_option",
-             lambda: mirror.rewrite_sources(
-                 "Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n"
-                 "Components: main\nTrusted: yes\n")),
+             "source",
+             ("Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n"
+              "Components: main\nTrusted: yes\n").encode()),
             ("trust.deb822_valid_until_disabled",
-             lambda: mirror.rewrite_sources(
-                 "Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n"
-                 "Components: main\nCheck-Valid-Until: no\n")),
-            ("input.invalid_utf8", lambda: mirror.rewrite(b"\xff", ".sources")),
-            ("mirror_list.invalid_utf8",
-             lambda: mirror._rewrite_mirror_list_counted(b"\xff")),
+             "source",
+             ("Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n"
+              "Components: main\nCheck-Valid-Until: no\n").encode()),
+            ("input.invalid_utf8", "source", b"\xff"),
+            ("mirror_list.invalid_utf8", "mirror-list", b"\xff"),
         )
-        for reason, parser_action in cases:
-            with self.subTest(reason=reason), \
-                 patch.object(mirror.sys, "argv", ["ubuntu_mirror.py"]), \
-                 patch.object(mirror, "apply", side_effect=parser_action), \
-                 contextlib.redirect_stdout(io.StringIO()) as out, \
-                 contextlib.redirect_stderr(io.StringIO()) as err:
-                self.assertEqual(mirror.main(), 1)
+        for reason, target, data in cases:
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                root, source = make_tree(directory)
+                listing = root / "apt-mirrors.txt"
+                if target == "source":
+                    source.write_bytes(data)
+                else:
+                    listing.write_bytes(data)
+
+                def apply_owned_tree():
+                    return mirror._apply(root, fixture_reader, fixture_directory)
+
+                with patch.object(mirror.sys, "argv", ["ubuntu_mirror.py"]), \
+                     patch.object(mirror, "apply", side_effect=apply_owned_tree), \
+                     contextlib.redirect_stdout(io.StringIO()) as out, \
+                     contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(mirror.main(), 1)
                 self.assertEqual(out.getvalue(), "")
                 self.assertEqual(
                     err.getvalue(),
                     f"ubuntu-mirror-refused reason={reason} detail=Refusal\n")
+                self.assertEqual(source.read_bytes(), data if target == "source" else INDIRECT_SOURCE)
+                self.assertEqual(listing.read_bytes(), data if target == "mirror-list" else MIRRORS)
 
 
     def counted(self, data):
