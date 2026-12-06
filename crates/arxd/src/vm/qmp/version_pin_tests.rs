@@ -309,7 +309,7 @@ async fn matching_linux_greeting_cannot_qualify_changed_assets_or_reuse_a_stale_
     let recipe = ubuntu_recipe(&receipt);
     let digest = recipe.test_recipe_digest().unwrap();
     let recipe_id = hex::encode(&digest[..16]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::service::application::tests::private_temp();
     let store = VmStore::open(dir.path(), 1).unwrap();
     record_fixture_golden(&store, &recipe_id, digest);
     assert!(
