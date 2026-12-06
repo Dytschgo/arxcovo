@@ -1065,10 +1065,10 @@ fn idle_source_requires_continuity_and_inclusive_duration() {
 #[test]
 fn capture_age_and_utc_use_independent_clocks_and_source_timestamps() {
     for (stamp, outcome) in [
-        (0, None),
-        (5_000_000_000, None),
-        (5_000_000_001, Some(Refusal::Freshness)),
-        (-1, Some(Refusal::Freshness)),
+        (0_i64, None),
+        (5_000_000_000_i64, None),
+        (5_000_000_001_i64, Some(Refusal::Freshness)),
+        (-1_i64, Some(Refusal::Freshness)),
     ] {
         let mut fixture = Fixture::new();
         let mut state = fixture.fence.0.borrow_mut();
