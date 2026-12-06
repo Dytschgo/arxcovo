@@ -1427,7 +1427,7 @@ fn preparation_handoff_retains_the_charge_until_expiry_and_disposal_replays() {
     let live = start_prepared(&controller, &session, vm, 6);
     // The ledger holds the pair until expiry, even though the original
     // preparation worker is already released.
-    let expired = NOW + 60 * 60 * 1000;
+    let expired = NOW + i64::try_from(crate::vm::DEFAULT_LEASE_SECONDS).unwrap() * 1000;
     store
         .transact(|db| {
             let due = crate::store::vm::expiry_claims(db, expired)?;
