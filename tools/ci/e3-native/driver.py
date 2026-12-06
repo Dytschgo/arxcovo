@@ -13,8 +13,8 @@ import threading
 import time
 
 TARGET = "crates/arxd/src/exec/hierarchy/linux.rs"
-SOURCE_SHA = "ce50718d209389fdab9119176c9e0d73ebfcbdc09aea67bfae66d8017c21f430"
-MANIFEST_SHA = "c824820588a406800124352931597e3a220a32b945333e85d3a186612bca3d93"
+SOURCE_SHA = "9e75f597f5c0b769e9957874c4b4c6943b3d40da835e70581856a4f7a7693b63"
+MANIFEST_SHA = "0c6df0630fbbf183881d5090b43d7dc51390722731204500aeeeeb42932233af"
 PREFIX = "exec::hierarchy::linux::tests::"
 NAMES = (
     "l1_read_limit_leaves_excess_pipe_bytes_unread", "l1_bounds_and_bounded_writes",

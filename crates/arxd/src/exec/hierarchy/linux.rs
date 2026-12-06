@@ -2,20 +2,29 @@
 use super::setup::{
     CGROUP_MAGIC, CgroupFs, Created, FsError, FsResult, PROC_MAGIC, ProcFile, RawEntry, Stat,
 };
+use rustix::{
+    fs::{self, AtFlags, CWD, Mode, OFlags, StatVfsMountFlags},
+    io::Errno,
+};
 use std::{
     ffi::{CStr, CString},
     fs::File,
-    io::{self, Read},
-    mem::MaybeUninit,
-    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd},
+    io::{self, Read, Write},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd},
+    process,
 };
 
 const TEXT_MAX: usize = 4096;
 const STATUS_MAX: usize = 8192;
 const RECORD_MAX: usize = 512;
-const DIR_FLAGS: i32 = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
 // NONBLOCK prevents a substituted FIFO from hanging before fstat rejects it.
-const FILE_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+const FILE_FLAGS: OFlags = OFlags::NOFOLLOW
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NONBLOCK);
 pub(crate) struct Dir(OwnedFd);
 impl Dir {
     pub(crate) fn as_fd(&self) -> BorrowedFd<'_> {
@@ -23,18 +32,12 @@ impl Dir {
     }
 
     pub(crate) fn read_only(&self) -> FsResult<bool> {
-        let mut stat = MaybeUninit::<libc::statvfs>::uninit();
-        // SAFETY: fstatvfs initializes the record only on success.
-        unsafe {
-            if libc::fstatvfs(self.0.as_raw_fd(), stat.as_mut_ptr()) != 0 {
-                return Err(last());
-            }
-            Ok(stat.assume_init().f_flag & libc::ST_RDONLY != 0)
-        }
+        let stat = fs::fstatvfs(self.as_fd()).map_err(errno)?;
+        Ok(stat.f_flag.contains(StatVfsMountFlags::RDONLY))
     }
 
     pub(crate) fn inode(&self) -> FsResult<(u64, u64)> {
-        let stat = crate::unix_ffi::fstat(self.0.as_fd()).map_err(error)?;
+        let stat = fs::fstat(self.as_fd()).map_err(errno)?;
         Ok((stat.st_dev, stat.st_ino))
     }
 }
@@ -45,10 +48,10 @@ pub(crate) struct LinuxFs {
     #[cfg(test)]
     owned: bool,
     #[cfg(test)]
-    observer: Option<fn(i32, i32)>,
+    observer: Option<fn(BorrowedFd<'_>, BorrowedFd<'_>)>,
 }
-fn error(e: io::Error) -> FsError {
-    match e.raw_os_error() {
+fn error(code: Option<i32>) -> FsError {
+    match code {
         Some(libc::ENOENT) => FsError::Missing,
         Some(libc::EBUSY) => FsError::Busy,
         Some(libc::EFBIG | libc::ERANGE) => FsError::TooBig,
@@ -58,7 +61,10 @@ fn error(e: io::Error) -> FsError {
     }
 }
 fn last() -> FsError {
-    error(io::Error::last_os_error())
+    error(io::Error::last_os_error().raw_os_error())
+}
+fn errno(e: Errno) -> FsError {
+    error(Some(e.raw_os_error()))
 }
 fn component(name: &[u8]) -> FsResult<CString> {
     if name.is_empty()
@@ -71,32 +77,21 @@ fn component(name: &[u8]) -> FsResult<CString> {
     }
     CString::new(name).map_err(|_| FsError::Invalid)
 }
-fn open(parent: i32, name: &CStr, flags: i32) -> FsResult<OwnedFd> {
-    let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
-    if fd < 0 {
-        return Err(last());
-    }
-    // Ownership transfers exactly once, including all subsequent error paths.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+fn open(parent: BorrowedFd<'_>, name: &CStr, flags: OFlags) -> FsResult<OwnedFd> {
+    fs::openat(parent, name, flags, Mode::empty()).map_err(errno)
 }
-fn facts(fd: i32) -> FsResult<Stat> {
-    let mut st = MaybeUninit::<libc::stat>::uninit();
-    let mut fs = MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: both records are read only after their initializing call succeeds.
-    let (st, fs) = unsafe {
-        if libc::fstat(fd, st.as_mut_ptr()) != 0 || libc::fstatfs(fd, fs.as_mut_ptr()) != 0 {
-            return Err(last());
-        }
-        (st.assume_init(), fs.assume_init())
-    };
+fn facts(fd: BorrowedFd<'_>) -> FsResult<Stat> {
+    let st = fs::fstat(fd).map_err(errno)?;
+    let fs = fs::fstatfs(fd).map_err(errno)?;
     Ok(Stat {
         uid: st.st_uid,
         mode: st.st_mode,
-        magic: fs.f_type as u64,
+        magic: u64::from_ne_bytes(fs.f_type.to_ne_bytes()),
     })
 }
-fn close(fd: OwnedFd) -> FsResult<()> {
+fn close_checked(fd: OwnedFd) -> FsResult<()> {
     // Linux releases the fd even on EINTR. Never retry close on a reused number.
+    // SAFETY: into_raw_fd transfers ownership, so this is its only close.
     if unsafe { libc::close(fd.into_raw_fd()) } == 0 {
         Ok(())
     } else {
@@ -109,8 +104,8 @@ fn text(fd: OwnedFd, max: usize) -> FsResult<Vec<u8>> {
     let result = (&mut file)
         .take((max + 1) as u64)
         .read_to_end(&mut bytes)
-        .map_err(error);
-    let closed = close(file.into());
+        .map_err(|e| error(e.raw_os_error()));
+    let closed = close_checked(file.into());
     result?;
     closed?;
     if bytes.len() > max {
@@ -131,15 +126,7 @@ impl LinuxFs {
     #[cfg(test)]
     pub(crate) fn place_a4(&self, runs: &Dir, leaf: &Dir, pid: u32) -> FsResult<()> {
         let fresh = self.open_child(runs, b"arx-0-0")?;
-        let inode = |d: &Dir| -> FsResult<(u64, u64)> {
-            let mut s = MaybeUninit::<libc::stat>::uninit();
-            if unsafe { libc::fstat(d.0.as_raw_fd(), s.as_mut_ptr()) } != 0 {
-                return Err(last());
-            }
-            let s = unsafe { s.assume_init() };
-            Ok((s.st_dev, s.st_ino))
-        };
-        if inode(&fresh)? != inode(leaf)? {
+        if fresh.inode()? != leaf.inode()? {
             return Err(FsError::Refused);
         }
         super::fake::a5::empty(self, leaf)?;
@@ -148,16 +135,11 @@ impl LinuxFs {
     /// Failure-only A4 cleanup, after retained-identity reap. No adoption.
     #[cfg(test)]
     pub(crate) fn retained_a4(&self, runs: &Dir, leaf: &Dir) -> FsResult<()> {
-        self.trust(runs.0.as_raw_fd(), libc::S_IFDIR, Some(CGROUP_MAGIC))?;
+        self.trust(runs.as_fd(), libc::S_IFDIR, Some(CGROUP_MAGIC))?;
         let fresh = self.open_child(runs, b"arx-0-0")?;
         let inode = |d: &Dir| -> FsResult<(u64, u64)> {
-            self.trust(d.0.as_raw_fd(), libc::S_IFDIR, Some(CGROUP_MAGIC))?;
-            let mut s = MaybeUninit::<libc::stat>::uninit();
-            if unsafe { libc::fstat(d.0.as_raw_fd(), s.as_mut_ptr()) } != 0 {
-                return Err(last());
-            }
-            let s = unsafe { s.assume_init() };
-            Ok((s.st_dev, s.st_ino))
+            self.trust(d.as_fd(), libc::S_IFDIR, Some(CGROUP_MAGIC))?;
+            d.inode()
         };
         if inode(&fresh)? != inode(leaf)? {
             return Err(FsError::Refused);
@@ -194,7 +176,7 @@ impl LinuxFs {
             return Err(FsError::Refused);
         }
         let runs = self.open_child(&unit, b"runs")?;
-        self.trust(runs.0.as_raw_fd(), libc::S_IFDIR, Some(CGROUP_MAGIC))?;
+        self.trust(runs.as_fd(), libc::S_IFDIR, Some(CGROUP_MAGIC))?;
         if self.stat(&runs)?.mode & 0o777 != 0o700 {
             return Err(FsError::Refused);
         }
@@ -203,11 +185,9 @@ impl LinuxFs {
             return Err(FsError::Invalid);
         }
         // mkdirat is exclusive: EEXIST is failure, never reuse a leaf.
-        if unsafe { libc::mkdirat(runs.0.as_raw_fd(), c"arx-0-0".as_ptr(), 0o700) } != 0 {
-            return Err(last());
-        }
+        fs::mkdirat(runs.as_fd(), c"arx-0-0", Mode::RWXU).map_err(errno)?;
         let leaf = self.open_child(&runs, b"arx-0-0")?;
-        self.trust(leaf.0.as_raw_fd(), libc::S_IFDIR, Some(CGROUP_MAGIC))?;
+        self.trust(leaf.as_fd(), libc::S_IFDIR, Some(CGROUP_MAGIC))?;
         a5::empty(self, &leaf)?;
         Ok((runs, leaf))
     }
@@ -240,7 +220,7 @@ impl LinuxFs {
             false
         }
     }
-    fn trust(&self, fd: i32, kind: u32, magic: Option<u64>) -> FsResult<Stat> {
+    fn trust(&self, fd: BorrowedFd<'_>, kind: u32, magic: Option<u64>) -> FsResult<Stat> {
         let st = facts(fd)?;
         if st.mode & libc::S_IFMT != kind
             || st.mode & 0o022 != 0
@@ -251,42 +231,42 @@ impl LinuxFs {
         Ok(st)
     }
     fn root(&self) -> FsResult<Dir> {
-        let fd = open(libc::AT_FDCWD, c"/", DIR_FLAGS)?;
-        self.trust(fd.as_raw_fd(), libc::S_IFDIR, None)?;
+        let fd = open(CWD, c"/", DIR_FLAGS)?;
+        self.trust(fd.as_fd(), libc::S_IFDIR, None)?;
         Ok(Dir(fd))
     }
     fn directory(&self, parent: &Dir, name: &CStr, magic: Option<u64>) -> FsResult<Dir> {
-        let fd = open(parent.0.as_raw_fd(), name, DIR_FLAGS)?;
-        self.trust(fd.as_raw_fd(), libc::S_IFDIR, magic)?;
+        let fd = open(parent.as_fd(), name, DIR_FLAGS)?;
+        self.trust(fd.as_fd(), libc::S_IFDIR, magic)?;
         Ok(Dir(fd))
     }
     fn control(&self, dir: &Dir, file: &str, write: bool) -> FsResult<OwnedFd> {
-        self.trust(dir.0.as_raw_fd(), libc::S_IFDIR, Some(self.cgroup_magic))?;
+        self.trust(dir.as_fd(), libc::S_IFDIR, Some(self.cgroup_magic))?;
         let fd = open(
-            dir.0.as_raw_fd(),
+            dir.as_fd(),
             &component(file.as_bytes())?,
             FILE_FLAGS
                 | if write {
-                    libc::O_WRONLY
+                    OFlags::WRONLY
                 } else {
-                    libc::O_RDONLY
+                    OFlags::RDONLY
                 },
         )?;
-        self.trust(fd.as_raw_fd(), libc::S_IFREG, Some(self.cgroup_magic))?;
+        self.trust(fd.as_fd(), libc::S_IFREG, Some(self.cgroup_magic))?;
         Ok(fd)
     }
     fn proc_file(&self, name: &CStr, max: usize) -> FsResult<ProcFile> {
         let root = self.root()?;
         let proc = self.directory(&root, c"proc", Some(self.proc_magic))?;
         // /proc/self is a kernel symlink: bind our numeric PID directory instead.
-        let pid = component(unsafe { libc::getpid() }.to_string().as_bytes())?;
-        let own = open(proc.0.as_raw_fd(), &pid, DIR_FLAGS)?;
-        let st = facts(own.as_raw_fd())?;
+        let pid = component(process::id().to_string().as_bytes())?;
+        let own = open(proc.as_fd(), &pid, DIR_FLAGS)?;
+        let st = facts(own.as_fd())?;
         if st.mode & libc::S_IFMT != libc::S_IFDIR || st.magic != self.proc_magic {
             return Err(FsError::Refused);
         }
-        let fd = open(own.as_raw_fd(), name, FILE_FLAGS | libc::O_RDONLY)?;
-        let st = facts(fd.as_raw_fd())?;
+        let fd = open(own.as_fd(), name, FILE_FLAGS | OFlags::RDONLY)?;
+        let st = facts(fd.as_fd())?;
         if st.mode & libc::S_IFMT != libc::S_IFREG || st.magic != self.proc_magic {
             return Err(FsError::Refused);
         }
@@ -296,12 +276,13 @@ impl LinuxFs {
         })
     }
 }
-// A separate stream owns only the fresh listing description. Early failures
-// close through Drop; successful listings also propagate closedir errors.
+// The stream owns only the fresh listing description. rustix's directory
+// iterators erase unrecognized d_type values and cannot report close errors.
 struct Stream(*mut libc::DIR);
 impl Stream {
     fn finish(mut self) -> FsResult<()> {
         let ptr = std::mem::replace(&mut self.0, std::ptr::null_mut());
+        // SAFETY: ptr is this stream's live DIR. Drop sees null after the transfer.
         if unsafe { libc::closedir(ptr) } == 0 {
             Ok(())
         } else {
@@ -312,6 +293,7 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: finish clears the pointer, so a non-null DIR is still owned here.
             unsafe {
                 libc::closedir(self.0);
             }
@@ -327,10 +309,13 @@ impl CgroupFs for LinuxFs {
         self.proc_file(c"status", STATUS_MAX)
     }
     fn identity(&self) -> FsResult<(u32, u32)> {
-        Ok(unsafe { (libc::getuid(), libc::geteuid()) })
+        Ok((
+            crate::unix_ffi::real_uid(),
+            crate::unix_ffi::effective_uid(),
+        ))
     }
     fn pid(&self) -> FsResult<u32> {
-        Ok(unsafe { libc::getpid() } as u32)
+        Ok(process::id())
     }
     fn open_root(&self) -> FsResult<Dir> {
         let mut dir = self.root()?;
@@ -340,11 +325,11 @@ impl CgroupFs for LinuxFs {
         self.directory(&dir, c"cgroup", Some(self.cgroup_magic))
     }
     fn open_child(&self, dir: &Dir, name: &[u8]) -> FsResult<Dir> {
-        self.trust(dir.0.as_raw_fd(), libc::S_IFDIR, Some(self.cgroup_magic))?;
+        self.trust(dir.as_fd(), libc::S_IFDIR, Some(self.cgroup_magic))?;
         self.directory(dir, &component(name)?, Some(self.cgroup_magic))
     }
     fn stat(&self, dir: &Dir) -> FsResult<Stat> {
-        facts(dir.0.as_raw_fd())
+        facts(dir.as_fd())
     }
     fn read(&self, dir: &Dir, file: &str, max: usize) -> FsResult<Vec<u8>> {
         text(self.control(dir, file, false)?, max.min(TEXT_MAX))
@@ -353,58 +338,43 @@ impl CgroupFs for LinuxFs {
         if bytes.is_empty() || bytes.len() > TEXT_MAX {
             return Err(FsError::TooBig);
         }
-        let fd = self.control(dir, file, true)?;
+        let mut file = File::from(self.control(dir, file, true)?);
         // One kernel control transaction; never retry a short write.
-        let n = unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
-        let result = if n < 0 {
-            Err(last())
-        } else if n as usize != bytes.len() {
-            Err(FsError::Io)
-        } else {
-            Ok(())
+        let result = match file.write(bytes) {
+            Ok(n) if n == bytes.len() => Ok(()),
+            Ok(_) => Err(FsError::Io),
+            Err(e) => Err(error(e.raw_os_error())),
         };
-        let closed = close(fd);
+        let closed = close_checked(file.into());
         result.and(closed)
     }
     fn xattr_delegate(&self, dir: &Dir) -> FsResult<Option<Vec<u8>>> {
-        self.trust(dir.0.as_raw_fd(), libc::S_IFDIR, Some(self.cgroup_magic))?;
+        self.trust(dir.as_fd(), libc::S_IFDIR, Some(self.cgroup_magic))?;
         let mut bytes = [0u8; 2];
-        let n = unsafe {
-            libc::fgetxattr(
-                dir.0.as_raw_fd(),
-                c"user.delegate".as_ptr(),
-                bytes.as_mut_ptr().cast(),
-                bytes.len(),
-            )
-        };
-        if n < 0 {
-            return if io::Error::last_os_error().raw_os_error() == Some(libc::ENODATA) {
-                Ok(None)
-            } else {
-                Err(last())
-            };
+        match fs::fgetxattr(dir.as_fd(), c"user.delegate", &mut bytes) {
+            Ok(n) => Ok(Some(bytes[..n].to_vec())),
+            Err(Errno::NODATA) => Ok(None),
+            Err(e) => Err(errno(e)),
         }
-        Ok(Some(bytes[..n as usize].to_vec()))
     }
     fn mkdir_runs(&self, dir: &Dir) -> FsResult<Created> {
-        self.trust(dir.0.as_raw_fd(), libc::S_IFDIR, Some(self.cgroup_magic))?;
-        if unsafe { libc::mkdirat(dir.0.as_raw_fd(), c"runs".as_ptr(), 0o700) } == 0 {
-            return Ok(Created::Created);
-        }
-        if io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
-            Ok(Created::Exists)
-        } else {
-            Err(last())
+        self.trust(dir.as_fd(), libc::S_IFDIR, Some(self.cgroup_magic))?;
+        match fs::mkdirat(dir.as_fd(), c"runs", Mode::RWXU) {
+            Ok(()) => Ok(Created::Created),
+            Err(Errno::EXIST) => Ok(Created::Exists),
+            Err(e) => Err(errno(e)),
         }
     }
     fn list(&self, dir: &Dir, max_records: usize) -> FsResult<Vec<RawEntry>> {
-        self.trust(dir.0.as_raw_fd(), libc::S_IFDIR, Some(self.cgroup_magic))?;
-        let fd = open(dir.0.as_raw_fd(), c".", DIR_FLAGS)?;
-        self.trust(fd.as_raw_fd(), libc::S_IFDIR, Some(self.cgroup_magic))?;
+        self.trust(dir.as_fd(), libc::S_IFDIR, Some(self.cgroup_magic))?;
+        let fd = open(dir.as_fd(), c".", DIR_FLAGS)?;
+        self.trust(fd.as_fd(), libc::S_IFDIR, Some(self.cgroup_magic))?;
         #[cfg(test)]
         if let Some(observe) = self.observer {
-            observe(dir.0.as_raw_fd(), fd.as_raw_fd());
+            observe(dir.as_fd(), fd.as_fd());
         }
+        // SAFETY: fd is a fresh, owned directory description. On success the stream
+        // takes ownership and we disarm the OwnedFd below.
         let stream = unsafe { libc::fdopendir(fd.as_raw_fd()) };
         if stream.is_null() {
             return Err(last());
@@ -413,9 +383,11 @@ impl CgroupFs for LinuxFs {
         let stream = Stream(stream);
         let mut records = Vec::new();
         loop {
+            // SAFETY: errno is thread-local and writable. Clear it to distinguish EOF.
             unsafe {
                 *libc::__errno_location() = 0;
             }
+            // SAFETY: the stream remains open and is exclusively used by this loop.
             let entry = unsafe { libc::readdir(stream.0) };
             if entry.is_null() {
                 if io::Error::last_os_error().raw_os_error() != Some(0) {
@@ -426,34 +398,25 @@ impl CgroupFs for LinuxFs {
             if records.len() >= max_records.min(RECORD_MAX) {
                 return Err(FsError::TooBig);
             }
-            let entry = unsafe { &*entry };
-            let name = unsafe { CStr::from_ptr(entry.d_name.as_ptr()) }
-                .to_bytes()
-                .to_vec();
-            let mode = if entry.d_type == libc::DT_UNKNOWN {
-                let mut st = MaybeUninit::<libc::stat>::uninit();
-                let name_c = CString::new(name.as_slice()).map_err(|_| FsError::Invalid)?;
+            // SAFETY: the non-null entry and its terminated name are valid until the next read.
+            let (name, d_type) = unsafe {
+                (
+                    CStr::from_ptr((&raw const (*entry).d_name).cast()),
+                    (*entry).d_type,
+                )
+            };
+            let mode = if d_type == libc::DT_UNKNOWN {
                 Some(
-                    if unsafe {
-                        libc::fstatat(
-                            dir.0.as_raw_fd(),
-                            name_c.as_ptr(),
-                            st.as_mut_ptr(),
-                            libc::AT_SYMLINK_NOFOLLOW,
-                        )
-                    } == 0
-                    {
-                        Ok(unsafe { st.assume_init() }.st_mode)
-                    } else {
-                        Err(())
-                    },
+                    fs::statat(dir.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW)
+                        .map(|st| st.st_mode)
+                        .map_err(|_| ()),
                 )
             } else {
                 None
             };
             records.push(RawEntry {
-                name,
-                d_type: entry.d_type,
+                name: name.to_bytes().to_vec(),
+                d_type,
                 fstatat_mode: mode,
             });
         }
@@ -461,16 +424,12 @@ impl CgroupFs for LinuxFs {
         Ok(records)
     }
     fn rmdir(&self, dir: &Dir, name: &[u8]) -> FsResult<()> {
-        self.trust(dir.0.as_raw_fd(), libc::S_IFDIR, Some(self.cgroup_magic))?;
+        self.trust(dir.as_fd(), libc::S_IFDIR, Some(self.cgroup_magic))?;
         let name = component(name)?;
-        if unsafe { libc::unlinkat(dir.0.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } == 0 {
-            Ok(())
-        } else {
-            Err(last())
-        }
+        fs::unlinkat(dir.as_fd(), name.as_c_str(), AtFlags::REMOVEDIR).map_err(errno)
     }
     fn open_ro(&self, dir: &Dir, file: &str) -> FsResult<()> {
-        close(self.control(dir, file, false)?)
+        close_checked(self.control(dir, file, false)?)
     }
 }
 
@@ -478,6 +437,11 @@ impl CgroupFs for LinuxFs {
 mod tests {
     use super::super::parse::{self, Entry};
     use super::*;
+    use crate::unix_ffi::effective_uid;
+    use rustix::{
+        fs::{SeekFrom, XattrFlags},
+        io::{FdFlags, fcntl_getfd},
+    };
     use std::{
         os::unix::{
             ffi::OsStrExt,
@@ -487,7 +451,7 @@ mod tests {
         path::Path,
     };
     fn ordinary() -> bool {
-        if unsafe { libc::geteuid() } == 0 {
+        if effective_uid() == 0 {
             eprintln!("SKIP E3 owned native tests: root");
             false
         } else {
@@ -500,30 +464,25 @@ mod tests {
         }
         let temp = tempfile::tempdir().unwrap();
         let name = CString::new(temp.path().as_os_str().as_bytes()).unwrap();
-        let fd = open(libc::AT_FDCWD, &name, DIR_FLAGS).unwrap();
-        Some((temp, LinuxFs::owned(unsafe { libc::geteuid() }), Dir(fd)))
+        let fd = open(CWD, &name, DIR_FLAGS).unwrap();
+        Some((temp, LinuxFs::owned(effective_uid()), Dir(fd)))
     }
     fn file(path: &Path) {
         std::fs::write(path, b"safe").unwrap();
     }
     #[test]
     fn l1_read_limit_leaves_excess_pipe_bytes_unread() {
-        use std::io::Write;
         if !ordinary() {
             return;
         }
-        let mut descriptors = [-1; 2];
-        assert_eq!(
-            unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC) },
-            0
-        );
-        let reader = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
-        let writer = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
-        let mut remaining = File::from(reader.try_clone().unwrap());
-        let mut writer = File::from(writer);
+        let (reader, mut writer) = io::pipe().unwrap();
+        for fd in [reader.as_fd(), writer.as_fd()] {
+            assert!(fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC));
+        }
+        let mut remaining = reader.try_clone().unwrap();
         writer.write_all(&[b'x'; 32]).unwrap();
         drop(writer);
-        assert!(matches!(text(reader, 7), Err(FsError::TooBig)));
+        assert!(matches!(text(reader.into(), 7), Err(FsError::TooBig)));
         let mut unread = Vec::new();
         remaining.read_to_end(&mut unread).unwrap();
         assert_eq!(unread, vec![b'x'; 24]);
@@ -577,11 +536,10 @@ mod tests {
             Err(FsError::Refused)
         ));
         assert!(std::fs::read(t.path().join("target")).unwrap() == b"safe");
-        let fifo = CString::new(t.path().join("fifo").as_os_str().as_bytes()).unwrap();
-        assert!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) } == 0);
-        assert!(fs.read(&dir, "fifo", 4096).is_err());
-        assert!(fs.open_ro(&dir, "fifo").is_err());
-        assert!(fs.write(&dir, "fifo", b"x").is_err());
+        fs::mkfifoat(dir.as_fd(), c"fifo", Mode::RUSR | Mode::WUSR).unwrap();
+        assert!(matches!(fs.read(&dir, "fifo", 4096), Err(FsError::Refused)));
+        assert!(matches!(fs.open_ro(&dir, "fifo"), Err(FsError::Refused)));
+        assert!(matches!(fs.write(&dir, "fifo", b"x"), Err(FsError::Io)));
     }
     #[test]
     fn l3_raw_budget_includes_dots() {
@@ -620,8 +578,8 @@ mod tests {
         let Some((t, owned, dir)) = fixture() else {
             return;
         };
-        assert!(fs.stat(&dir).unwrap().uid == unsafe { libc::geteuid() });
-        assert!(fs.trust(dir.0.as_raw_fd(), libc::S_IFDIR, None).is_err());
+        assert!(fs.stat(&dir).unwrap().uid == effective_uid());
+        assert!(fs.trust(dir.as_fd(), libc::S_IFDIR, None).is_err());
         std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o720)).unwrap();
         assert!(owned.list(&dir, 512).is_err());
         std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -630,48 +588,39 @@ mod tests {
         assert!(owned.stat(&runs).unwrap().mode & 0o777 == 0o700);
         assert!(owned.mkdir_runs(&dir).unwrap() == Created::Exists);
         owned.rmdir(&dir, b"runs").unwrap();
-        assert!(owned.open_child(&dir, b"runs").is_err());
+        assert!(matches!(
+            owned.open_child(&dir, b"runs"),
+            Err(FsError::Missing)
+        ));
     }
     #[test]
     fn l7_xattr_bounded() {
         let Some((_t, fs, dir)) = fixture() else {
             return;
         };
-        let rc = unsafe {
-            libc::fsetxattr(
-                dir.0.as_raw_fd(),
-                c"user.delegate".as_ptr(),
-                b"1".as_ptr().cast(),
-                1,
-                0,
-            )
-        };
-        if rc != 0 {
-            let e = io::Error::last_os_error().raw_os_error();
-            if matches!(e, Some(libc::ENOTSUP | libc::EPERM | libc::EACCES)) {
+        let name = c"user.delegate";
+        let set = |value: &[u8]| fs::fsetxattr(dir.as_fd(), name, value, XattrFlags::empty());
+        if let Err(e) = set(b"1") {
+            if matches!(e, Errno::NOTSUP | Errno::PERM | Errno::ACCESS) {
                 eprintln!("SKIP L7: user xattrs refused");
                 return;
             }
             panic!("xattr fixture failure");
         }
         assert!(fs.xattr_delegate(&dir).unwrap().as_deref() == Some(b"1"));
-        assert!(
-            unsafe {
-                libc::fsetxattr(
-                    dir.0.as_raw_fd(),
-                    c"user.delegate".as_ptr(),
-                    b"111".as_ptr().cast(),
-                    3,
-                    0,
-                )
-            } == 0
-        );
+        set(b"").unwrap();
+        assert!(fs.xattr_delegate(&dir).unwrap().as_deref() == Some(b""));
+        set(b"11").unwrap();
+        assert!(fs.xattr_delegate(&dir).unwrap().as_deref() == Some(b"11"));
+        set(b"111").unwrap();
         assert!(matches!(fs.xattr_delegate(&dir), Err(FsError::TooBig)));
+        fs::fremovexattr(dir.as_fd(), name).unwrap();
+        assert!(fs.xattr_delegate(&dir).unwrap().is_none());
     }
-    fn observe(handle: i32, listing: i32) {
-        assert!(handle != listing);
-        assert!(unsafe { libc::fcntl(listing, libc::F_GETFD) } & libc::FD_CLOEXEC != 0);
-        assert!(unsafe { libc::lseek(handle, 0, libc::SEEK_CUR) } == 0);
+    fn observe(handle: BorrowedFd<'_>, listing: BorrowedFd<'_>) {
+        assert!(handle.as_raw_fd() != listing.as_raw_fd());
+        assert!(fcntl_getfd(listing).unwrap().contains(FdFlags::CLOEXEC));
+        assert!(fs::seek(handle, SeekFrom::Current(0)).unwrap() == 0);
     }
     #[test]
     fn l9_fresh_descriptions_and_owned_lifetime() {
@@ -695,10 +644,8 @@ mod tests {
         std::fs::remove_file(t.path().join("two")).unwrap();
         assert!(!fs.list(&dir, 512).unwrap().iter().any(|r| r.name == b"two"));
         observe(
-            dir.0.as_raw_fd(),
-            open(dir.0.as_raw_fd(), c".", DIR_FLAGS)
-                .unwrap()
-                .as_raw_fd(),
+            dir.as_fd(),
+            open(dir.as_fd(), c".", DIR_FLAGS).unwrap().as_fd(),
         );
         // The owned handle remains bound when its path entry is renamed.
         let moved = t.path().with_extension("moved");
@@ -716,8 +663,7 @@ mod tests {
             file(&t.path().join(n));
         }
         symlink("target", t.path().join("memory.max")).unwrap();
-        let fifo = CString::new(t.path().join("fifo").as_os_str().as_bytes()).unwrap();
-        assert!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) } == 0);
+        fs::mkfifoat(dir.as_fd(), c"fifo", Mode::RUSR | Mode::WUSR).unwrap();
         let _socket = UnixListener::bind(t.path().join("socket")).unwrap();
         let records = fs.list(&dir, 512).unwrap();
         for (name, expected) in [
