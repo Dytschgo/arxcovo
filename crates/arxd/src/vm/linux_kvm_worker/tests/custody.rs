@@ -230,3 +230,141 @@ async fn unknown_scope_attestation_keeps_live_empty_settlement_pending_and_charg
     assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
     fx.assert_no_release();
 }
+
+#[test]
+fn clean_no_clone_reaped_recovers_and_releases_across_reboot() {
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.fault(Fault::CloneNeverCreated);
+    fx.to(Phase::Reaped);
+    fx.assert_no_release();
+    fx.clear(Fault::CloneNeverCreated);
+
+    fx.restart(true);
+    let receipt = fx.actor().replay(ID).unwrap().unwrap();
+    assert_eq!(receipt.disposition(), Disposition::RecoveredRelease);
+    assert!(!fx.charged());
+    assert_eq!(fx.actor().replay(ID).unwrap(), Some(receipt));
+    assert_eq!(fx.actor().next_housekeeping(None).unwrap(), None);
+    fx.assert_count(Effect::Release, 1);
+    fx.assert_count(Effect::Remove, 0);
+    assert!(fx.kernel.borrow().leaf.is_some());
+
+    // Also verify prior-boot release intent survives transient attestation loss
+    // after a clean no-clone Reaped reboot.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.fault(Fault::CloneNeverCreated);
+    fx.to(Phase::Reaped);
+    fx.clear(Fault::CloneNeverCreated);
+    fx.restart(true);
+
+    fx.fault(Fault::ReleaseAckLost);
+    assert_eq!(fx.actor().replay(ID).unwrap(), None);
+    assert!(fx.charged());
+    fx.assert_count(Effect::Release, 1);
+
+    fx.fault(Fault::AttestUnavailable);
+    assert_eq!(fx.actor().replay(ID).unwrap(), None);
+    fx.restart(false);
+    assert_eq!(fx.actor().replay(ID).unwrap(), None);
+    assert!(fx.charged());
+    fx.assert_count(Effect::Release, 1);
+    fx.assert_count(Effect::VerifyReleased, 0);
+    fx.assert_count(Effect::Remove, 0);
+
+    fx.clear(Fault::AttestUnavailable);
+    fx.clear(Fault::ReleaseAckLost);
+    let receipt = fx.actor().replay(ID).unwrap().unwrap();
+    assert_eq!(receipt.disposition(), Disposition::RecoveredRelease);
+    assert!(!fx.charged());
+    fx.assert_count(Effect::Release, 1);
+    fx.assert_count(Effect::VerifyReleased, 1);
+    fx.assert_count(Effect::Remove, 0);
+    assert!(fx.kernel.borrow().leaf.is_some());
+}
+
+#[test]
+fn scope_loss_while_empty_terminal_write_is_pending_keeps_charge_until_attestation_returns() {
+    // Case 1: confirmed pre-commit storage error leaves durable row at Empty;
+    // unavailable scope attestation on retry must keep the attempt pending and
+    // charged until attestation returns, then complete cleanly.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.fault(Fault::CloneNeverCreated);
+    fx.to(Phase::Empty);
+    fx.step(); // Stage Terminal(Undispatched) in live.pending.
+    fx.actor()
+        .journal
+        .fault(Phase::Terminal, CommitFault::Before);
+    assert_eq!(fx.actor().step(), Err(Error::Storage));
+    assert_eq!(fx.record().phase, Phase::Empty);
+    assert_eq!(fx.record().receipt(), None);
+    fx.assert_no_release();
+
+    fx.fault(Fault::AttestUnavailable);
+    for _ in 0..3 {
+        assert_eq!(fx.actor().step().unwrap(), None);
+        assert_eq!(fx.record().phase, Phase::Empty);
+        assert_eq!(fx.record().receipt(), None);
+        assert!(fx.charged());
+        fx.assert_no_release();
+    }
+
+    fx.clear(Fault::AttestUnavailable);
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Undispatched);
+    assert!(!fx.charged());
+    fx.assert_count(Effect::Release, 1);
+    fx.assert_count(Effect::Remove, 1);
+
+    // Case 2: retired scope on retry of a known-uncommitted terminal write
+    // quarantines instead of clearing the charge.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.fault(Fault::CloneNeverCreated);
+    fx.to(Phase::Empty);
+    fx.step();
+    fx.actor()
+        .journal
+        .fault(Phase::Terminal, CommitFault::Before);
+    assert_eq!(fx.actor().step(), Err(Error::Storage));
+    assert_eq!(fx.record().phase, Phase::Empty);
+    fx.assert_no_release();
+
+    fx.fault(Fault::UnitRebound);
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+    assert!(fx.charged());
+    fx.assert_no_release();
+    assert!(fx.kernel.borrow().leaf.is_some());
+
+    // Case 3: confirming an already-committed receipt (AfterUnreadable) under
+    // unavailable attestation accepts the durable receipt while still refusing
+    // anchor release until attestation returns.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.fault(Fault::CloneNeverCreated);
+    fx.to(Phase::Empty);
+    fx.step();
+    fx.actor()
+        .journal
+        .fault(Phase::Terminal, CommitFault::AfterUnreadable);
+    assert_eq!(fx.actor().step(), Err(Error::Storage));
+    fx.assert_count(Effect::Release, 0);
+    fx.assert_count(Effect::Remove, 0);
+
+    fx.fault(Fault::AttestUnavailable);
+    assert_eq!(fx.actor().step().unwrap(), None);
+    assert_eq!(fx.record().phase, Phase::Terminal);
+    assert!(!fx.charged());
+    fx.assert_count(Effect::Release, 0);
+    fx.assert_count(Effect::Remove, 0);
+
+    fx.clear(Fault::AttestUnavailable);
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Undispatched);
+    fx.assert_count(Effect::Release, 1);
+    fx.assert_count(Effect::Remove, 1);
+}

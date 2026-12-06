@@ -133,8 +133,10 @@ pub(super) struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     boot_release_intent: Option<Token>,
     /// Issuer generation that entered same-boot leaf classification. If a
-    /// different issuer later takes over before terminal commit, interrupted
-    /// classification cannot clear the charge and must quarantine.
+    /// different issuer later takes over on the same boot before terminal
+    /// commit, interrupted classification cannot clear the charge and must
+    /// quarantine. Authenticated prior-boot recovery still reconciles via
+    /// `Proof::NewBoot`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery_issuer: Option<i64>,
 }
@@ -279,9 +281,9 @@ impl Record {
             && self
                 .boot_release_intent
                 .is_none_or(|boot| boot != [0; 16] && boot != self.scope.boot)
-            && self.recovery_issuer.is_none_or(|issuer| {
-                issuer > 0 && issuer <= self.issuer && self.boot_release_intent.is_none()
-            })
+            && self
+                .recovery_issuer
+                .is_none_or(|issuer| issuer > 0 && issuer <= self.issuer)
             && self.issuer > 0
             && self.revision > 0
             && self
@@ -342,6 +344,10 @@ impl Record {
                 .recovery_issuer
                 .is_some_and(|issuer| issuer != self.issuer)
             && terminal.disposition != Disposition::Quarantined
+            && !matches!(
+                (terminal.disposition, terminal.proof),
+                (Disposition::RecoveredRelease, Proof::NewBoot(_))
+            )
         {
             return false;
         }
@@ -793,6 +799,19 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
         self.journal
             .write_access(|journal| journal.take_over(&mut record))?;
         record.require_next_revision()?;
+        let scope = match self.host.attest_scope() {
+            Ok(scope) if scope.valid() && scope.host == record.scope.host => Some(scope),
+            // An outstanding prior-boot release intent must stay pending and
+            // charged while current-scope attestation is transiently absent;
+            // refuse every effect until current custody returns.
+            Err(_) if record.boot_release_intent.is_some() => return Ok(None),
+            Ok(_) | Err(_) => None,
+        };
+        if let Some(scope) = &scope
+            && scope.boot != record.scope.boot
+        {
+            return self.recover_new_boot(record, scope);
+        }
         if record
             .recovery_issuer
             .is_some_and(|issuer| issuer != record.issuer)
@@ -812,19 +831,6 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
             }
             self.host.retire_quarantined(id);
             return Ok(next.receipt());
-        }
-        let scope = match self.host.attest_scope() {
-            Ok(scope) if scope.valid() && scope.host == record.scope.host => Some(scope),
-            // An outstanding prior-boot release intent must stay pending and
-            // charged while current-scope attestation is transiently absent;
-            // refuse every effect until current custody returns.
-            Err(_) if record.boot_release_intent.is_some() => return Ok(None),
-            Ok(_) | Err(_) => None,
-        };
-        if let Some(scope) = &scope
-            && scope.boot != record.scope.boot
-        {
-            return self.recover_new_boot(record, scope);
         }
         if record.recovery_issuer != Some(record.issuer) && record.boot_release_intent.is_none() {
             let mut marked = record.clone();
@@ -893,6 +899,10 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
         next.bump()?;
         self.journal
             .write_access(|journal| journal.write(&record, &next))?;
+        self.recovery_foreign.remove(&record.plan.attempt.0);
+        if self.recovery_killed == Some(record.plan.attempt) {
+            self.recovery_killed = None;
+        }
         Ok(next.receipt())
     }
 

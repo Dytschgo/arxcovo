@@ -733,25 +733,8 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
         self.journal
             .write_access(recovery::Journal::ensure_durable)?;
         let cutoff = live.cutoff();
-        if let Some(next) = &mut live.pending {
-            if let Some(cause) = cutoff
-                && next
-                    .receipt()
-                    .is_some_and(|receipt| receipt.disposition == Disposition::Qualified)
-                && self
-                    .journal
-                    .read_access(|journal| journal.get(next.plan.attempt))?
-                    .as_ref()
-                    == Some(&live.record)
-            {
-                next.refuse_late_success(cause);
-            }
-            self.journal
-                .write_access(|journal| journal.write(&live.record, next))?;
-            live.record = live.pending.take().ok_or(Error::Stale)?;
-            if live.record.phase != Phase::Terminal {
-                return Ok(None);
-            }
+        if self.flush_pending(live, cutoff)? {
+            return Ok(None);
         }
         if let Some(receipt) = live.record.receipt() {
             if receipt.disposition == Disposition::Quarantined {
@@ -810,6 +793,55 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
             live.pending = Some(next);
         }
         Ok(None)
+    }
+
+    /// Commit or confirm any staged transition. Returns `Ok(true)` when this
+    /// tick should stop before advancing phases (non-terminal commit or a
+    /// known-uncommitted charge-clearing write held on unknown attestation).
+    fn flush_pending(&mut self, live: &mut Live<H>, cutoff: Option<Cause>) -> Result<bool, Error> {
+        let Some(pending) = live.pending.as_ref() else {
+            return Ok(false);
+        };
+        let uncommitted_release = pending
+            .receipt()
+            .is_some_and(|receipt| receipt.disposition != Disposition::Quarantined)
+            && self
+                .journal
+                .read_access(|journal| journal.get(pending.plan.attempt))?
+                .as_ref()
+                == Some(&live.record);
+        if uncommitted_release {
+            let scope_state = if live
+                .leaf
+                .as_ref()
+                .is_some_and(|leaf| self.host.foreign_membership(leaf))
+            {
+                ScopeState::Retired
+            } else {
+                self.check_scope(&live.record.scope)
+            };
+            match scope_state {
+                ScopeState::SameScope => {
+                    if let Some(cause) = cutoff
+                        && let Some(next) = &mut live.pending
+                    {
+                        next.refuse_late_success(cause);
+                    }
+                }
+                ScopeState::Retired => {
+                    let mut quarantined = live.record.clone();
+                    live.quarantine(&mut self.host, &mut quarantined, Cause::RecoveryIdentity);
+                    quarantined.bump()?;
+                    live.pending = Some(quarantined);
+                }
+                ScopeState::Unknown => return Ok(true),
+            }
+        }
+        let next = live.pending.as_ref().ok_or(Error::Stale)?;
+        self.journal
+            .write_access(|journal| journal.write(&live.record, next))?;
+        live.record = live.pending.take().ok_or(Error::Stale)?;
+        Ok(live.record.phase != Phase::Terminal)
     }
 
     fn apply_phase(&mut self, live: &mut Live<H>, next: &mut Record) -> Result<(), Error> {
