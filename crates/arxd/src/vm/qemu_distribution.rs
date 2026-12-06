@@ -1,5 +1,8 @@
 //! Byte pins for reviewed QEMU distribution candidates. Validation of these
 //! bytes does not confer authority or prove what a child loaded or opened.
+//! The enrolled Arch profile and distribution-aware QMP handshakes are
+//! inputs to the Linux lifecycle integration. The paused qualifier and
+//! Ubuntu installer wiring follows the held-asset change in §c09a3026§.
 
 use super::{
     paths::ArtifactPin,

@@ -1,11 +1,16 @@
 use super::*;
+use crate::store::vm::{VmStore, sealed_pair};
 use crate::vm::{
+    AssetPin, UbuntuRecipe,
     paths::ArtifactPin,
     qemu_args::{MACHINE, QEMU_VERSION},
-    qemu_distribution::{ARCH_LINUX_X86_64_KVM, STOCK, WITNESSED, distribution_pin},
+    qemu_distribution::{
+        ARCH_LINUX_X86_64_KVM, STOCK, WITNESSED, distribution_pin, verify_payload,
+    },
     runtime::{InstallerBudget, InstallerRecipe},
 };
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use tokio::io::sink;
 
 const RECEIPT: &[u8] = br#"{
@@ -188,6 +193,188 @@ async fn every_handshake_entry_point_uses_its_exact_version() {
             linux
         );
     }
+}
+
+fn receipt_with_assets(pins: &BTreeMap<&str, ArtifactPin>, revision: u8) -> Vec<u8> {
+    // The fixture puts the independently measured asset pins inside the exact
+    // bytes signed off at enrollment. Its closure fields are fixture data.
+    let mut receipt: Value = serde_json::from_slice(RECEIPT).unwrap();
+    let closure: serde_json::Map<String, Value> = pins
+        .iter()
+        .map(|(&name, pin)| {
+            (
+                name.to_owned(),
+                serde_json::json!({"size": pin.size, "sha256": hex::encode(pin.sha256)}),
+            )
+        })
+        .collect();
+    receipt["closure"] = Value::Object(closure);
+    receipt["revision"] = Value::from(revision);
+    serde_json::to_vec(&receipt).unwrap()
+}
+
+fn ubuntu_recipe(receipt: &[u8]) -> UbuntuRecipe {
+    fn pin(bytes: &[u8]) -> AssetPin {
+        let pin = bytes_pin(bytes);
+        AssetPin {
+            length: pin.size,
+            sha256: pin.sha256,
+        }
+    }
+
+    UbuntuRecipe {
+        iso: Some(AssetPin {
+            length: 19,
+            sha256: UbuntuRecipe::ISO_SHA256,
+        }),
+        kernel: Some(pin(b"fixture kernel A")),
+        initrd: Some(pin(b"fixture initrd")),
+        guest: Some(pin(b"fixture guest")),
+        service: Some(pin(UbuntuRecipe::SERVICE)),
+        finalize: Some(pin(UbuntuRecipe::FINALIZE)),
+        nocloud_schema: Some(UbuntuRecipe::NOCLOUD_PROFILE_PIN),
+        firmware_code: Some(pin(b"fixture OVMF code")),
+        firmware_vars: Some(pin(b"fixture OVMF vars")),
+        qemu_receipt: Some(pin(receipt)),
+    }
+}
+
+fn record_fixture_golden(store: &VmStore, recipe: &str, digest: [u8; 32]) {
+    store
+        .transact(|db| {
+            db.execute(
+                "INSERT INTO vm_templates (id,guest,recipe_digest,disk_digest,vars_digest,bytes)
+                 VALUES (zeroblob(16),1,?1,zeroblob(32),zeroblob(32),2)",
+                [digest],
+            )?;
+            db.execute(
+                "INSERT INTO vm_build_intents
+                    (id,recipe_id,recipe_digest,staging_bytes,template_id,health_verified,state)
+                 VALUES (zeroblob(16),?1,?2,0,zeroblob(16),1,'sealed')",
+                rusqlite::params![recipe, digest],
+            )?;
+            db.execute_batch(
+                "INSERT INTO vm_generations (id,build_id,generation,active)
+                 VALUES (zeroblob(16),zeroblob(16),1,1);
+                 INSERT INTO vm_artifacts
+                    (generation_id,role,object_key,state,volume_id,directory_id,file_id,
+                     content_digest,bytes)
+                 VALUES
+                    (zeroblob(16),'disk',zeroblob(16),'sealed',zeroblob(8),zeroblob(16),
+                     zeroblob(16),zeroblob(32),1),
+                    (zeroblob(16),'vars',X'00000000000000000000000000000001','sealed',
+                     zeroblob(8),zeroblob(16),X'00000000000000000000000000000001',zeroblob(32),1);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn assert_stale_golden(store: &VmStore, recipe_id: &str, recipe: &UbuntuRecipe, changed: &str) {
+    let digest = recipe.test_recipe_digest().unwrap();
+    assert!(
+        store
+            .read_only(|db| sealed_pair(db, recipe_id, digest))
+            .unwrap()
+            .is_none(),
+        "the sealed golden was returned after changing {changed}",
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn matching_linux_greeting_cannot_qualify_changed_assets_or_reuse_a_stale_golden() {
+    let assets: BTreeMap<&str, &[u8]> = BTreeMap::from([
+        ("package", b"fixture signed package A".as_slice()),
+        ("elf", b"fixture QEMU ELF A".as_slice()),
+        ("bios", b"fixture SeaBIOS A".as_slice()),
+    ]);
+    let pins: BTreeMap<_, _> = assets
+        .iter()
+        .map(|(&name, &bytes)| (name, bytes_pin(bytes)))
+        .collect();
+    let receipt = receipt_with_assets(&pins, 1);
+    let approved = Some(bytes_pin(&receipt));
+    let distribution = EnrolledLinuxDistribution::from_receipt(approved, &receipt).unwrap();
+    let hello = greeting([11, 1, 4], "qemu-system-x86 11.1.4-1", &[]);
+    let transcript = format!("{hello}{CAPABILITIES_REPLY}");
+    let cancel = Shutdown::default();
+    let input = transcript.as_bytes();
+    assert!(
+        Qmp::handshake_with_distribution(input, sink(), &cancel, distribution)
+            .await
+            .is_ok()
+    );
+    assert!(verify_payload(&pins, |name| assets.get(name).copied()));
+
+    let recipe = ubuntu_recipe(&receipt);
+    let digest = recipe.test_recipe_digest().unwrap();
+    let recipe_id = hex::encode(&digest[..16]);
+    let dir = tempfile::tempdir().unwrap();
+    let store = VmStore::open(dir.path(), 1).unwrap();
+    record_fixture_golden(&store, &recipe_id, digest);
+    assert!(
+        store
+            .read_only(|db| sealed_pair(db, &recipe_id, digest))
+            .unwrap()
+            .is_some()
+    );
+
+    for (name, replacement) in [
+        ("package", b"fixture signed package B".as_slice()),
+        ("elf", b"fixture QEMU ELF B".as_slice()),
+        ("bios", b"fixture SeaBIOS B".as_slice()),
+    ] {
+        let held = |role: &str| {
+            if role == name {
+                Some(replacement)
+            } else {
+                assets.get(role).copied()
+            }
+        };
+        assert_eq!(replacement.len(), assets[name].len());
+        assert!(!verify_payload(&pins, held), "{name}");
+        let mut changed_pins = pins.clone();
+        changed_pins.insert(name, bytes_pin(replacement));
+        assert!(verify_payload(&changed_pins, held), "{name}");
+        let changed_receipt = receipt_with_assets(&changed_pins, 1);
+        assert_eq!(
+            EnrolledLinuxDistribution::from_receipt(approved, &changed_receipt),
+            None
+        );
+        let reenrolled = EnrolledLinuxDistribution::from_receipt(
+            Some(bytes_pin(&changed_receipt)),
+            &changed_receipt,
+        )
+        .unwrap();
+        assert!(
+            Qmp::handshake_with_distribution(input, sink(), &cancel, reenrolled)
+                .await
+                .is_ok()
+        );
+        assert_stale_golden(&store, &recipe_id, &ubuntu_recipe(&changed_receipt), name);
+    }
+
+    let changed_receipt = receipt_with_assets(&pins, 2);
+    assert_eq!(
+        EnrolledLinuxDistribution::from_receipt(approved, &changed_receipt),
+        None
+    );
+    assert_stale_golden(
+        &store,
+        &recipe_id,
+        &ubuntu_recipe(&changed_receipt),
+        "receipt",
+    );
+
+    let mut changed_recipe = recipe;
+    changed_recipe.kernel.as_mut().unwrap().sha256[0] ^= 1;
+    assert_stale_golden(&store, &recipe_id, &changed_recipe, "Ubuntu kernel pin");
+    assert!(
+        store
+            .read_only(|db| sealed_pair(db, &recipe_id, digest))
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test(start_paused = true)]
