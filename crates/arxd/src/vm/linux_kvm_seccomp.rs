@@ -42,7 +42,7 @@ const KILL_PROCESS: u32 = 0x8000_0000;
 const ALLOW: u32 = 0x7fff_0000;
 const ERRNO: u32 = 0x0005_0000;
 const DENY_PROCESS_CREATION: u32 = ERRNO | 1; // EPERM on Linux x86-64
-const CLONE3_FALLBACK: u32 = ERRNO | 38; // ENOSYS on Linux x86-64
+const CLONE3_FALLBACK: u32 = ERRNO | 0x0026; // ENOSYS on Linux x86-64
 
 /// Linux UAPI `struct sock_filter`.
 #[repr(C)]
