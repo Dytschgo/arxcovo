@@ -332,7 +332,10 @@ impl ServiceConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Account, Profile, tests::fixture};
+    use super::super::{
+        Account, Profile,
+        tests::{FakeResolver, fixture},
+    };
     use super::*;
     use std::cell::Cell;
 
@@ -594,7 +597,7 @@ mod tests {
         assert_eq!(resolver.calls.get(), 0);
 
         let layout = Layout::for_test(Platform::Linux);
-        let dedicated = super::super::tests::parse(fixture(), &Default::default()).unwrap();
+        let dedicated = super::super::tests::parse(fixture(), &FakeResolver::default()).unwrap();
         assert_eq!(
             dedicated.linux_owner_preflight(&layout, &resolver).err(),
             Some(ExecutionUnavailable::NotConfigured)

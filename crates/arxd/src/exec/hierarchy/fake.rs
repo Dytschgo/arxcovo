@@ -220,7 +220,7 @@ impl Fake {
                     if op.kind == "mkdir" {
                         m.child(1, b"runs");
                     }
-                }))
+                }));
             }
             "setup-failure" => m
                 .faults

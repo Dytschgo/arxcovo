@@ -339,11 +339,11 @@ fn terminal(reply: Reply) -> Terminal {
     }
 }
 
-fn refused(reply: Reply, expected: Unavailable) {
-    assert!(matches!(reply, Reply::Refused(reason) if reason == expected));
+fn refused(reply: &Reply, expected: Unavailable) {
+    assert!(matches!(reply, Reply::Refused(reason) if *reason == expected));
 }
 
-fn assert_withheld(output: Value) {
+fn assert_withheld(output: &Value) {
     for stream in ["stdout", "stderr"] {
         assert_eq!(
             output[stream],
@@ -546,14 +546,60 @@ fn linux_owner_mechanism_pin_changes_refuse_workload_and_stay_latched() {
             "workspace-inode" | "workspace-mode" | "layout" => PREFLIGHT,
             _ => Unavailable::Quarantined,
         };
-        refused(backend.run(Some(&request()), &cancel, &stop), expected);
+        refused(&backend.run(Some(&request()), &cancel, &stop), expected);
         assert_eq!(fixture.resolver.lookups.get(), before + 1);
         fixture.resolver.login.set(Login::Valid);
         assert_eq!(backend.preflight(), Err(expected));
         assert_eq!(backend.readiness(), Err(expected));
-        refused(backend.run(None, &cancel, &stop), expected);
+        refused(&backend.run(None, &cancel, &stop), expected);
         assert_eq!(fixture.resolver.lookups.get(), before + 1);
         assert_eq!(fixture.calls.borrow().len(), 1, "{edge}");
+    }
+}
+
+fn faulted_result(
+    fixture: &Fixture,
+    edge: &str,
+    discovery: bool,
+) -> Result<RunResult, LinuxOwnerRunFailure> {
+    let mut result = if discovery {
+        probe(Some(MARKER))
+    } else {
+        finished()
+    };
+    match edge {
+        "false-cleanup" => {
+            result.outcome = Outcome::Cancelled;
+            result.exit_code = None;
+            result.tree_cleanup_confirmed = false;
+        }
+        "missing-cleanup" => {
+            result.outcome = Outcome::TimedOut;
+            result.exit_code = None;
+        }
+        "identity" => {
+            result.identity.uid = OWNER + 1;
+        }
+        "boundary" => result.tree_boundary = TreeBoundary::MacProcessGroupBestEffort,
+        "supervisor" => result.identity.daemon_was_root = false,
+        "missing-exit" => result.exit_code = None,
+        "residue" => fixture.residue_after_work.set(true),
+        "rights" => result.stdout.head.extend_from_slice(b"\nforged"),
+        _ => unreachable!(),
+    }
+    if edge == "missing-cleanup" {
+        Err(LinuxOwnerRunFailure {
+            phase: RunError::AfterSpawn,
+            observed: LinuxOwnerObservation {
+                identity: Some(result.identity),
+                outcome: Some(result.outcome),
+                exit_code: result.exit_code,
+                boundary: Some(result.tree_boundary),
+                cleanup: None,
+            },
+        })
+    } else {
+        Ok(result)
     }
 }
 
@@ -577,46 +623,9 @@ fn linux_owner_mechanism_withholds_both_streams_and_discovery_on_first_bad_termi
             let stop = Cancellation::default();
             let cancel = Cancellation::default();
             let backend = fixture.open(&stop).unwrap();
-            let mut result = if discovery {
-                probe(Some(MARKER))
-            } else {
-                finished()
-            };
-            match edge {
-                "false-cleanup" => {
-                    result.outcome = Outcome::Cancelled;
-                    result.exit_code = None;
-                    result.tree_cleanup_confirmed = false;
-                }
-                "missing-cleanup" => {
-                    result.outcome = Outcome::TimedOut;
-                    result.exit_code = None;
-                }
-                "identity" => {
-                    result.identity.uid = OWNER + 1;
-                }
-                "boundary" => result.tree_boundary = TreeBoundary::MacProcessGroupBestEffort,
-                "supervisor" => result.identity.daemon_was_root = false,
-                "missing-exit" => result.exit_code = None,
-                "residue" => fixture.residue_after_work.set(true),
-                "rights" => result.stdout.head.extend_from_slice(b"\nforged"),
-                _ => unreachable!(),
-            }
-            let result = if edge == "missing-cleanup" {
-                Err(LinuxOwnerRunFailure {
-                    phase: RunError::AfterSpawn,
-                    observed: LinuxOwnerObservation {
-                        identity: Some(result.identity),
-                        outcome: Some(result.outcome),
-                        exit_code: result.exit_code,
-                        boundary: Some(result.tree_boundary),
-                        cleanup: None,
-                    },
-                })
-            } else {
-                Ok(result)
-            };
-            fixture.work_result.replace(Some(result));
+            fixture
+                .work_result
+                .replace(Some(faulted_result(&fixture, edge, discovery)));
             let request = (!discovery).then(request);
             let terminal = terminal(backend.run(request.as_ref(), &cancel, &stop));
             let receipt = serde_json::to_value(&terminal.evidence).unwrap();
@@ -665,7 +674,7 @@ fn linux_owner_mechanism_withholds_both_streams_and_discovery_on_first_bad_termi
             if discovery {
                 assert!(terminal.into_tools().is_none(), "{edge}");
             } else {
-                assert_withheld(terminal.command_output(4096));
+                assert_withheld(&terminal.command_output(4096));
             }
             let reason = if edge == "rights" {
                 Unavailable::RightsMismatch
@@ -674,7 +683,7 @@ fn linux_owner_mechanism_withholds_both_streams_and_discovery_on_first_bad_termi
             };
             assert_eq!(backend.preflight(), Err(reason));
             assert_eq!(backend.readiness(), Err(reason));
-            refused(backend.run(Some(&self::request()), &cancel, &stop), reason);
+            refused(&backend.run(Some(&self::request()), &cancel, &stop), reason);
             assert_eq!(fixture.calls.borrow().len(), 2, "{edge}");
             assert_eq!(backend.confirm_cleanup(), edge == "rights");
         }
@@ -713,7 +722,7 @@ fn linux_owner_mechanism_proven_stops_keep_their_evidence_and_drain() {
         assert!(backend.confirm_cleanup());
     }
     assert_eq!(backend.readiness(), Err(Unavailable::Stopping));
-    refused(backend.run(None, &cancel, &stop), Unavailable::Stopping);
+    refused(&backend.run(None, &cancel, &stop), Unavailable::Stopping);
     assert_eq!(fixture.calls.borrow().len(), 4);
 }
 
@@ -745,8 +754,8 @@ fn linux_owner_mechanism_preserves_partial_native_observations_on_pipe_failure()
     assert_eq!(receipt["stop_reason"], "cancelled");
     assert_eq!(receipt["exit_code"], 13);
     assert_eq!(receipt["cleanup_confirmed"], false);
-    assert_withheld(result.command_output(4096));
-    refused(backend.run(None, &cancel, &stop), Unavailable::Quarantined);
+    assert_withheld(&result.command_output(4096));
+    refused(&backend.run(None, &cancel, &stop), Unavailable::Quarantined);
     assert_eq!(fixture.calls.borrow().len(), 2);
 }
 
@@ -788,7 +797,7 @@ fn linux_owner_mechanism_detects_runs_replacement_between_admission_and_invocati
     let setup_mutations = fixture.fs.owner_mutations();
     fixture.swap_runs_after_admission_stamp.set(true);
     refused(
-        backend.run(Some(&request()), &Cancellation::default(), &shutdown),
+        &backend.run(Some(&request()), &Cancellation::default(), &shutdown),
         Unavailable::Quarantined,
     );
     let replacement = fixture.replaced.get().unwrap();
