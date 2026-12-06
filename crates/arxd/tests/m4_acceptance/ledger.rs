@@ -242,15 +242,16 @@ fn probe_relative(parent: &File, name: &str) -> io::Result<Option<File>> {
     }
 }
 
+const DIRECTORY_ENTRY_ALIGNMENT: usize = 8;
+
 fn listing_bounded(
     dir: &File,
     max_entries: usize,
     bound_err: &'static str,
 ) -> Result<Vec<(String, u32)>> {
     const CAPACITY: usize = 65_536;
-    const ALIGNMENT: usize = 8;
-    let mut storage = vec![0u8; CAPACITY + ALIGNMENT - 1];
-    let aligned_start = storage.as_ptr().align_offset(ALIGNMENT);
+    let mut storage = vec![0u8; CAPACITY + DIRECTORY_ENTRY_ALIGNMENT - 1];
+    let aligned_start = storage.as_ptr().align_offset(DIRECTORY_ENTRY_ALIGNMENT);
     let buffer = &mut storage[aligned_start..][..CAPACITY];
     let capacity_u32 = u32::try_from(buffer.len()).expect("buffer length fits in u32");
     let mut found = Vec::new();
@@ -274,42 +275,78 @@ fn listing_bounded(
             return Err(Failure::Check("media_inventory"));
         }
         class = FileFullDirectoryInfo;
-        let mut offset = 0usize;
+        let mut entries: &[u8] = buffer;
         loop {
-            check(offset.is_multiple_of(ALIGNMENT), "media_inventory")?;
-            let entry = buffer
-                .get(offset..)
-                .filter(|entry| entry.len() >= size_of::<FILE_FULL_DIR_INFO>())
-                .ok_or(Failure::Check("media_inventory"))?;
-            let read_u32 = |field: usize| {
-                u32::from_le_bytes(*entry[field..].first_chunk().expect("field fits in header"))
-            };
-            let length =
-                read_u32(std::mem::offset_of!(FILE_FULL_DIR_INFO, FileNameLength)) as usize;
-            let name_offset = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
-            let name_bytes = entry[name_offset..]
-                .get(..length)
-                .ok_or(Failure::Check("media_inventory"))?;
-            let (units, remainder) = name_bytes.as_chunks::<2>();
-            check(remainder.is_empty(), "media_inventory")?;
-            let name: String = safe(
-                char::decode_utf16(units.iter().copied().map(u16::from_le_bytes)).collect(),
-                "media_inventory",
-            )?;
+            let (name, attrs, next) = parse_directory_entry(entries)?;
             if name != "." && name != ".." {
                 check(found.len() < max_entries, bound_err)?;
-                let attrs = read_u32(std::mem::offset_of!(FILE_FULL_DIR_INFO, FileAttributes));
                 found.push((name, attrs));
             }
-            let next = read_u32(std::mem::offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset)) as usize;
             if next == 0 {
                 break;
             }
-            offset = offset
-                .checked_add(next)
-                .ok_or(Failure::Check("media_inventory"))?;
+            entries = &entries[next..];
         }
     }
+}
+
+fn parse_directory_entry(entries: &[u8]) -> Result<(String, u32, usize)> {
+    let header_size = size_of::<FILE_FULL_DIR_INFO>();
+    let header = entries
+        .get(..header_size)
+        .ok_or(Failure::Check("media_inventory"))?;
+    let read_u32 = |field: usize| {
+        u32::from_le_bytes(*header[field..].first_chunk().expect("field fits in header"))
+    };
+    let next = read_u32(std::mem::offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset)) as usize;
+    let entry = if next == 0 {
+        entries
+    } else {
+        check(
+            next >= header_size
+                && next.is_multiple_of(DIRECTORY_ENTRY_ALIGNMENT)
+                && next <= entries.len() - header_size,
+            "media_inventory",
+        )?;
+        &entries[..next]
+    };
+    let length = read_u32(std::mem::offset_of!(FILE_FULL_DIR_INFO, FileNameLength)) as usize;
+    let name_offset = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+    let name_bytes = entry[name_offset..]
+        .get(..length)
+        .ok_or(Failure::Check("media_inventory"))?;
+    let (units, remainder) = name_bytes.as_chunks::<2>();
+    check(remainder.is_empty(), "media_inventory")?;
+    let name = safe(
+        char::decode_utf16(units.iter().copied().map(u16::from_le_bytes)).collect(),
+        "media_inventory",
+    )?;
+    let attrs = read_u32(std::mem::offset_of!(FILE_FULL_DIR_INFO, FileAttributes));
+    Ok((name, attrs, next))
+}
+
+#[test]
+fn parse_directory_entry_rejects_overlapping_filename() {
+    let next_offset = std::mem::offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset);
+    let length_offset = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileNameLength);
+    let name_offset = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+    let name = "entry0";
+    let name_bytes: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let name_end = name_offset + name_bytes.len();
+    let next = name_end.next_multiple_of(DIRECTORY_ENTRY_ALIGNMENT);
+    let mut entries = vec![0; next + size_of::<FILE_FULL_DIR_INFO>()];
+    entries[next_offset..][..4].copy_from_slice(&u32::try_from(next).unwrap().to_le_bytes());
+    entries[length_offset..][..4]
+        .copy_from_slice(&u32::try_from(name_bytes.len()).unwrap().to_le_bytes());
+    entries[name_offset..name_end].copy_from_slice(&name_bytes);
+    assert_eq!(parse_directory_entry(&entries), Ok((name.into(), 0, next)));
+
+    let overlapping_length = u32::try_from(next - name_offset + 2).unwrap();
+    entries[length_offset..][..4].copy_from_slice(&overlapping_length.to_le_bytes());
+    assert_eq!(
+        parse_directory_entry(&entries),
+        Err(Failure::Check("media_inventory"))
+    );
 }
 
 #[test]
