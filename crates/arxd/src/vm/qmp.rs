@@ -579,7 +579,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Qmp<R, W> {
         .await
     }
 
-    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(test)]
     pub(super) async fn handshake_prelaunch(
         reader: R,
         writer: W,

@@ -96,16 +96,7 @@ impl CommittedClone {
     /// receipt alone cannot establish the contents left by that run.
     pub(crate) fn boot_charge(&self, db: &Connection, now: i64) -> Result<u64> {
         ensure!(
-            Self::read(
-                db,
-                &self.principal,
-                self.vm,
-                self.slots.disk.generation,
-                self.operation,
-                now
-            )?
-            .as_ref()
-                == Some(self)
+            self.is_current(db, now)?
                 && count(
                     db,
                     "SELECT count(*) FROM linux_test_run_v1 WHERE scope_id=?1",
@@ -113,6 +104,37 @@ impl CommittedClone {
                 )? == 0,
             "Linux TEST first-boot custody unavailable"
         );
+        Self::retained_charge(db)
+    }
+
+    pub(crate) fn restart_charge(
+        &self,
+        db: &Connection,
+        prior: super::super::linux_test::BootEpoch,
+        now: i64,
+    ) -> Result<u64> {
+        ensure!(
+            self.is_current(db, now)?,
+            "Linux TEST clone custody unavailable"
+        );
+        super::super::linux_test::require_released_boot(db, self.scope, prior)?;
+        Self::retained_charge(db)
+    }
+
+    fn is_current(&self, db: &Connection, now: i64) -> Result<bool> {
+        Ok(Self::read(
+            db,
+            &self.principal,
+            self.vm,
+            self.slots.disk.generation,
+            self.operation,
+            now,
+        )?
+        .as_ref()
+            == Some(self))
+    }
+
+    fn retained_charge(db: &Connection) -> Result<u64> {
         disk_bytes(db)?.ok_or_else(|| anyhow::anyhow!("invalid Linux TEST storage charges"))
     }
 

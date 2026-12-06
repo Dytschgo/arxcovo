@@ -1,3 +1,4 @@
+use crate::vm::qemu_distribution::test_linux_distribution;
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use rusqlite::{Connection, OpenFlags};
@@ -8,7 +9,7 @@ use super::{recovery::CommitFault, *};
 use crate::service::application::tests::private_temp;
 
 const ID: AttemptId = AttemptId([1; 16]);
-const POLICY: Digest = [3; 32];
+const POLICY: Digest = QUALIFIER_POLICY_SHA256;
 const LEAF: LeafKey = LeafKey {
     kind: LeafKind::Cgroup2Domain,
     directory: DirectoryKey {
@@ -131,6 +132,10 @@ enum Fault {
     WorkerDead,
     ReadyPending,
     InvalidPolicy,
+    MissingPolicy,
+    NoKvm,
+    ForeignProcess,
+    ForeignBinding,
     LeafNeverCreated,
     GoUnknownDelivered,
     GoUnknownDropped,
@@ -327,17 +332,28 @@ impl SupervisorQualifierHost for Host {
         if self.fault(Fault::ReadyPending) {
             return Poll::Pending;
         }
-        Poll::Ready(Some(Ready {
+        let mut ready = Ready {
             binding: plan().binding(),
             process: child.process,
             owner: scope().owner,
             api_version: 12,
-            policy_sha256: if self.fault(Fault::InvalidPolicy) {
-                [9; 32]
-            } else {
-                POLICY
-            },
-        }))
+            policy_sha256: POLICY,
+        };
+        for (fault, update) in [
+            (
+                Fault::InvalidPolicy,
+                (|r: &mut Ready| r.policy_sha256 = [9; 32]) as fn(&mut Ready),
+            ),
+            (Fault::MissingPolicy, |r| r.policy_sha256 = [0; 32]),
+            (Fault::NoKvm, |r| r.api_version = 0),
+            (Fault::ForeignProcess, |r| r.process.start_ticks += 1),
+            (Fault::ForeignBinding, |r| r.binding.challenge[0] ^= 1),
+        ] {
+            if self.fault(fault) {
+                update(&mut ready);
+            }
+        }
+        Poll::Ready(Some(ready))
     }
 
     fn worker_alive(&mut self, binding: WorkerBinding) -> bool {
@@ -560,8 +576,7 @@ impl Fixture {
     fn open(&mut self) {
         assert!(self.actor.is_none());
         self.issuer += 1;
-        self.actor =
-            Some(Supervisor::open(self.host(), self.directory.path(), 1024, POLICY).unwrap());
+        self.actor = Some(Supervisor::open(self.host(), self.directory.path(), 1024).unwrap());
     }
 
     fn host(&self) -> Host {
@@ -666,7 +681,13 @@ impl Fixture {
         let cancel = Shutdown::default();
         let (worker, qemu) = duplex(4096);
         let (report, ()) = tokio::join!(
-            observe_prelaunch(plan().binding(), worker, &cancel, deadline),
+            observe_prelaunch(
+                plan().binding(),
+                worker,
+                test_linux_distribution(),
+                &cancel,
+                deadline
+            ),
             serve(qemu, peer),
         );
         self.actor().host.report = Some(report);
@@ -698,6 +719,7 @@ enum Peer {
     Malformed,
     Silent,
     Tcg,
+    WrongMicro(u8),
 }
 
 async fn serve(qemu: tokio::io::DuplexStream, peer: Peer) {
@@ -714,13 +736,17 @@ async fn serve(qemu: tokio::io::DuplexStream, peer: Peer) {
             assert_eq!(qemu.read_line(&mut line).await.unwrap(), 0);
             return;
         }
-        Peer::Valid | Peer::Tcg => {}
+        Peer::Valid | Peer::Tcg | Peer::WrongMicro(_) => {}
     }
-    qemu
-        .write_all(concat!(
-            r#"{"QMP":{"version":{"qemu":{"major":11,"minor":1,"micro":3},"package":""},"capabilities":[]}}"#,
-            "\r\n",
-        ).as_bytes())
+    let micro = match peer {
+        Peer::WrongMicro(micro) => micro,
+        _ => 4,
+    };
+    let hello = serde_json::json!({"QMP":{
+        "version":{"qemu":{"major":11,"minor":1,"micro":micro},"package":""},
+        "capabilities":[]
+    }});
+    qemu.write_all(format!("{hello}\r\n").as_bytes())
         .await
         .unwrap();
     qemu.flush().await.unwrap();
@@ -853,6 +879,8 @@ async fn qmp_eof_malformed_timeout_and_non_kvm_refuse() {
     for (peer, expected) in [
         (Peer::Eof, Cause::Peer(ChannelError::Eof)),
         (Peer::Malformed, Cause::Peer(ChannelError::Invalid)),
+        (Peer::WrongMicro(3), Cause::Peer(ChannelError::Invalid)),
+        (Peer::WrongMicro(5), Cause::Peer(ChannelError::Invalid)),
         (Peer::Tcg, Cause::Peer(ChannelError::Unexpected)),
         (Peer::Silent, Cause::Deadline),
     ] {
@@ -887,6 +915,10 @@ async fn unexpected_exit_or_seccomp_termination_cannot_qualify() {
 fn invalid_ready_and_proven_no_clone_never_open_the_gate() {
     for (fault, cause, waits) in [
         (Fault::InvalidPolicy, Cause::Bootstrap, 1),
+        (Fault::MissingPolicy, Cause::Bootstrap, 1),
+        (Fault::NoKvm, Cause::Bootstrap, 1),
+        (Fault::ForeignProcess, Cause::Bootstrap, 1),
+        (Fault::ForeignBinding, Cause::Bootstrap, 1),
         (Fault::CloneNeverCreated, Cause::Spawn, 0),
     ] {
         let mut fx = Fixture::new();
@@ -1143,7 +1175,7 @@ fn ambiguous_spawn_and_collisions_quarantine_without_adopting() {
 fn exclusive_issuer_and_spent_attempt_survive_terminal_and_cleanup_retry() {
     let mut fx = Fixture::new();
     assert!(matches!(
-        Supervisor::open(fx.host(), fx.directory.path(), 1024, POLICY),
+        Supervisor::open(fx.host(), fx.directory.path(), 1024),
         Err(Error::Busy)
     ));
     fx.start();

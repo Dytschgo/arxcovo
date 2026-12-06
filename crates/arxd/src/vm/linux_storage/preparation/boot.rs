@@ -3,6 +3,7 @@ use crate::store::vm::linux_committed::proof::CommittedClone;
 use crate::vm::{
     ArtifactEvidence, Clock, Refusal, VmController,
     linux_preparation::{Checkpoint, DisposalProgress},
+    linux_storage::DirectoryIdentity,
     linux_storage::clone::writer::{
         Allocation, ClaimScope, Denied, REFUSED, StorageWriter, load_claim,
     },
@@ -12,6 +13,9 @@ use crate::vm::{
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
 use std::{fs::File, path::Path};
+
+#[path = "boot/restart.rs"]
+mod restart;
 
 pub(in crate::vm) struct BootFiles {
     pub(in crate::vm) root: File,
@@ -32,6 +36,15 @@ pub(in crate::vm::linux_storage) trait BootStorage:
         scope: ClaimScope,
         root: &Path,
     ) -> Result<BootFiles>;
+
+    /// Open a regular backing descriptor under the approved read-only mount.
+    /// The caller has verified that the sealed pair matches enrollment.
+    fn open_restart_backing(
+        &self,
+        path: &Path,
+        root: DirectoryIdentity,
+        expected: ArtifactEvidence,
+    ) -> Result<File>;
 }
 
 impl<G: BootStorage> StorageWriter<'_, G> {
@@ -58,16 +71,8 @@ impl<G: BootStorage> StorageWriter<'_, G> {
                 .capacity(self.held, policy, || clock.now().monotonic)
                 .map_err(|_| Denied(Refusal::DiskCeilingUnverified))?;
             policy.disk(capacity, charged, 0).map_err(Denied)?;
-            let files = self.reopen_preparation(db, committed, root)?;
-            let (slots, pins) = committed.golden_pair(db)?;
-            ensure!(
-                pins.map(|proof| proof.pin) == self.enrollment.golden_pins,
-                REFUSED
-            );
-            self.held
-                .verify_golden_pair(slots, pins)
-                .map_err(|_| REFUSED)?;
-            let golden = self.enrollment.golden_disk_path(slots.disk.key);
+            let files = self.reopen_preparation(db, committed, root, true)?;
+            let (golden, pins) = self.verify_boot_golden(db, committed)?;
             let plan = inspect(&files, pins[0], &golden)?;
             self.check_in(db, self.epoch())?;
             metadata
@@ -84,11 +89,28 @@ impl<G: BootStorage> StorageWriter<'_, G> {
         })
     }
 
+    fn verify_boot_golden(
+        &self,
+        db: &Connection,
+        committed: &CommittedClone,
+    ) -> Result<(std::path::PathBuf, [ArtifactEvidence; 2])> {
+        let (slots, pins) = committed.golden_pair(db)?;
+        ensure!(
+            pins.map(|proof| proof.pin) == self.enrollment.golden_pins,
+            REFUSED
+        );
+        self.held
+            .verify_golden_pair(slots, pins)
+            .map_err(|_| REFUSED)?;
+        Ok((self.enrollment.golden_disk_path(slots.disk.key), pins))
+    }
+
     fn reopen_preparation(
         &self,
         db: &Connection,
         committed: &CommittedClone,
         root: &Path,
+        verify_initial_contents: bool,
     ) -> Result<BootFiles> {
         let allocation = Allocation {
             operation: committed.operation,
@@ -150,8 +172,10 @@ impl<G: BootStorage> StorageWriter<'_, G> {
                 published.is_none_or(|published| published == proof),
                 REFUSED
             );
-            self.guard
-                .verify_prepared_artifact(allocation, scope, role, proof)?;
+            if verify_initial_contents || published.is_none() {
+                self.guard
+                    .verify_prepared_artifact(allocation, scope, role, proof)?;
+            }
             identities.push(actual);
         }
         let accounting = self.guard.observe_allocation(allocation, scope)?;

@@ -11,7 +11,7 @@ use crate::vm::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use tokio::io::sink;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufStream, duplex, sink, split};
 
 const RECEIPT: &[u8] = br#"{
     "distribution":"qemu-11.1.4-1-arch-linux-x86_64",
@@ -482,5 +482,116 @@ async fn windows_greeting_refusals_keep_their_serialized_diagnostics() {
         assert!(output.is_empty());
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(serde_json::to_string(&diagnostics[0]).unwrap(), diagnostic);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn duplex_negotiation_writes_only_after_the_selected_greeting() {
+    let cancel = Shutdown::default();
+    for (micro, linux, accepted) in [
+        (3, false, true),
+        (4, false, false),
+        (3, true, false),
+        (4, true, true),
+        (5, true, false),
+    ] {
+        let (client, mut peer) = duplex(4096);
+        let (reader, writer) = split(client);
+        let (result, commands) = tokio::join!(
+            async {
+                if linux {
+                    Qmp::handshake_with_distribution(reader, writer, &cancel, enrolled()).await
+                } else {
+                    Qmp::handshake(reader, writer, &cancel).await
+                }
+                .map(drop)
+            },
+            async {
+                let hello = greeting([11, 1, micro], "", &[]);
+                peer.write_all(hello.as_bytes()).await.unwrap();
+                if accepted {
+                    peer.write_all(CAPABILITIES_REPLY.as_bytes()).await.unwrap();
+                }
+                let mut commands = String::new();
+                peer.read_to_string(&mut commands).await.unwrap();
+                commands
+            },
+        );
+        if accepted {
+            assert_eq!(result, Ok(()));
+            assert_eq!(commands, CAPABILITIES);
+        } else {
+            assert_eq!(result, Err(ChannelError::Invalid));
+            assert!(commands.is_empty());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn enrolled_guest_powerdown_requires_the_guest_shutdown_event() {
+    let cancel = Shutdown::default();
+    for (guest, reason) in [
+        (false, "guest-shutdown"),
+        (true, "host-qmp-quit"),
+        (true, "guest-shutdown"),
+    ] {
+        let (client, peer) = duplex(4096);
+        let (reader, writer) = split(client);
+        let (result, ()) = tokio::join!(
+            async {
+                let mut qmp = Qmp::handshake_with_distribution(reader, writer, &cancel, enrolled())
+                    .await
+                    .unwrap();
+                qmp.observe_kvm_prelaunch(&cancel, Instant::now() + SETUP)
+                    .await
+                    .unwrap();
+                qmp.release_startup_hold(&cancel, || true).await.unwrap();
+                qmp.powerdown(&cancel).await
+            },
+            async {
+                let mut peer = BufStream::new(peer);
+                let hello = greeting([11, 1, 4], "", &[]);
+                peer.write_all(hello.as_bytes()).await.unwrap();
+                peer.flush().await.unwrap();
+                for (id, (command, response)) in [
+                    ("qmp_capabilities", "{}"),
+                    (
+                        "query-accelerators",
+                        r#"{"enabled":"kvm","present":["kvm"]}"#,
+                    ),
+                    ("query-status", r#"{"running":false,"status":"prelaunch"}"#),
+                    ("query-status", r#"{"running":false,"status":"prelaunch"}"#),
+                    ("cont", "{}"),
+                    ("system_powerdown", "{}"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let id = id + 1;
+                    let mut line = String::new();
+                    peer.read_line(&mut line).await.unwrap();
+                    assert_eq!(
+                        line,
+                        format!("{{\"execute\":\"{command}\",\"id\":{id}}}\r\n")
+                    );
+                    let reply = format!("{{\"return\":{response},\"id\":{id}}}\r\n");
+                    peer.write_all(reply.as_bytes()).await.unwrap();
+                    peer.flush().await.unwrap();
+                }
+                let event = serde_json::json!({
+                    "event": "SHUTDOWN",
+                    "data": { "guest": guest, "reason": reason }
+                });
+                peer.write_all(format!("{event}\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                peer.flush().await.unwrap();
+            },
+        );
+        assert_eq!(
+            result.is_ok(),
+            guest && reason == "guest-shutdown",
+            "{result:?}",
+        );
     }
 }

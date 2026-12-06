@@ -14,6 +14,7 @@ use tokio::{
 use super::{
     paths::{ArtifactPin, FileIdentity},
     qemu_args::KVM_PAUSED_ARGS,
+    qemu_distribution::EnrolledLinuxDistribution,
     qmp::{ChannelError, Qmp, bounded, check_observation_cutoff},
 };
 use crate::service::Shutdown;
@@ -292,6 +293,7 @@ pub(super) async fn qualify<C: HeldChild>(
     custody: &mut Custody<C>,
     assets: Result<PinnedAssets<C::Asset>, Failure>,
     owner: Owner,
+    distribution: EnrolledLinuxDistribution,
     cancel: &Shutdown,
     cutoff: Instant,
 ) -> Result<(), Refusal> {
@@ -300,13 +302,14 @@ pub(super) async fn qualify<C: HeldChild>(
     // Tokio's auto-advancing test clock can outrun kernel socket readiness.
     #[cfg(test)]
     let pair = || Ok(tokio::io::duplex(4096));
-    qualify_with_transport(custody, assets, owner, cancel, cutoff, pair).await
+    qualify_with_transport(custody, assets, owner, distribution, cancel, cutoff, pair).await
 }
 
 async fn qualify_with_transport<C: HeldChild>(
     custody: &mut Custody<C>,
     assets: Result<PinnedAssets<C::Asset>, Failure>,
     owner: Owner,
+    distribution: EnrolledLinuxDistribution,
     cancel: &Shutdown,
     cutoff: Instant,
     pair: impl FnOnce() -> io::Result<(ParentTransport, ChildTransport)>,
@@ -361,7 +364,14 @@ async fn qualify_with_transport<C: HeldChild>(
         .await??;
         check_child(child.0, owner, image)?;
         let (reader, writer) = split(parent);
-        let mut qmp = Qmp::handshake_prelaunch(reader, writer, cancel, deadline).await?;
+        let mut qmp = Qmp::handshake_prelaunch_with_distribution(
+            reader,
+            writer,
+            cancel,
+            deadline,
+            distribution,
+        )
+        .await?;
         qmp.observe_kvm_prelaunch(cancel, deadline).await?;
         check_child(child.0, owner, image)
     }
