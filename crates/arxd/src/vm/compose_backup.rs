@@ -1,4 +1,4 @@
-//! Protected host-side SQLite backup custody and serial streaming driver
+//! Protected host-side `SQLite` backup custody and serial streaming driver
 //! for static Ubuntu Docker Compose VMs (ADR 0064 §6, ADR 0070, leg E4).
 //!
 //! Host custody guarantees:
@@ -9,9 +9,9 @@
 //! - Chunks are read sequentially in 16 KiB decoded units up to the enrolled
 //!   size cap (512 MiB default), bounded by explicit idle and absolute deadlines
 //!   and cancellation.
-//! - Streaming SHA-256, exact size, SQLite header magic and `PRAGMA quick_check`
+//! - Streaming SHA-256, exact size, `SQLite` header magic and `PRAGMA quick_check`
 //!   are verified before exclusive settled publication, flush, and durable
-//!   attribution in SQLite; only after durable commit is an opaque backup ID
+//!   attribution in `SQLite`; only after durable commit is an opaque backup ID
 //!   returned.
 //! - Uncertain partial writes stay charged (`partial_uncertain`) until
 //!   attributed staging cleanup confirms removal of the exact staging leaf.
@@ -29,18 +29,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
+#[cfg(test)]
 use arx_guest::compose::{
-    ComposeRequest as Req, ComposeResponse as Resp, OperationKind, OperationStage, OperationState,
-    OperationView, RejectCode, decode_base64_bounded,
+    ComposeRequest as Req, ComposeResponse as Resp, OperationStage, OperationState,
 };
+use arx_guest::compose::{OperationKind, OperationView};
 use arx_guest::compose_backup::{
-    BACKUP_CHUNK_BYTES, BackupRestoreReport, DEFAULT_BACKUP_DEADLINE_S, MAX_BACKUP_BYTES,
-    SQLITE_HEADER_MAGIC, chunk_count, expected_chunk_len, restore_sqlite_offline,
-    verify_portable_sqlite_file,
+    BackupRestoreReport, DEFAULT_BACKUP_DEADLINE_S, MAX_BACKUP_BYTES, SQLITE_HEADER_MAGIC,
+    chunk_count, restore_sqlite_offline, verify_portable_sqlite_file,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::time::{Instant, sleep};
+use tokio::time::Instant;
 
 use super::compose::Target;
 use super::guest::ComposeChannel;
@@ -49,6 +49,9 @@ use super::paths::{Artifact, ArtifactRole, FileIdentity, LocalPath};
 use super::policy::Capacity;
 use crate::service::Shutdown;
 use crate::store::vm::compose as store;
+
+mod exchange;
+use exchange::{BackupExchange, BackupMetadata};
 
 #[path = "compose_backup_owner.rs"]
 mod owner;
@@ -66,8 +69,8 @@ pub const MAX_RETAINED_BACKUPS_PER_PROJECT: i64 = 2;
 /// Default idle deadline per guest backup frame / chunk exchange.
 pub const DEFAULT_IDLE_DEADLINE: Duration = Duration::from_secs(15);
 /// Default absolute deadline for the complete guest backup + serial transfer.
-pub const DEFAULT_ABSOLUTE_DEADLINE: Duration = Duration::from_secs(600);
-/// Default poll interval while the guest runs the SQLite Online Backup helper.
+pub const DEFAULT_ABSOLUTE_DEADLINE: Duration = Duration::from_mins(10);
+/// Default poll interval while the guest runs the `SQLite` Online Backup helper.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// Minimum remaining wall-clock budget required to start a new serial exchange,
 /// so an almost-expired absolute deadline settles `deadline_exceeded` cleanly
@@ -168,6 +171,13 @@ impl BackupIntent {
             && view.kind == OperationKind::Backup
             && view.revision == self.revision
     }
+
+    fn rejects_extent(&self, total_bytes: u64, chunks: u32) -> bool {
+        total_bytes == 0
+            || total_bytes > self.max_bytes
+            || total_bytes > MAX_BACKUP_BYTES
+            || chunk_count(total_bytes) != Some(chunks)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,7 +273,7 @@ pub(crate) enum PublishError {
 }
 
 /// Held handle keeping the published backup protected (deny write/delete, allow
-/// read on Windows) through the durable SQLite commit, after which transient
+/// read on Windows) through the durable `SQLite` commit, after which transient
 /// staging cleanup runs.
 pub(crate) trait BackupHold: Send {
     fn finish_committed(self: Box<Self>);
@@ -279,7 +289,7 @@ pub(crate) trait StagingWriter: Send {
     fn witness(&self) -> HostFileWitness;
     fn write_chunk(&mut self, bytes: &[u8]) -> Result<()>;
     /// Flushes staging, verifies exact size/digest through the held handle and
-    /// SQLite `quick_check`, promotes into an exclusive settled leaf in the
+    /// `SQLite` `quick_check`, promotes into an exclusive settled leaf in the
     /// managed backup role, verifies identity, flushes post-link, and returns
     /// the settled witness plus the held handle for the store commit.
     fn finish_and_publish(
@@ -563,7 +573,10 @@ fn directory_handle(path: &Path) -> Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::*;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
         options
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
@@ -611,7 +624,7 @@ impl BackupNamespace {
     }
 
     #[cfg(windows)]
-    fn link(&self, staging: &Path, settled: &Path) -> std::io::Result<()> {
+    fn link(_namespace: &Self, staging: &Path, settled: &Path) -> std::io::Result<()> {
         fs::hard_link(staging, settled)
     }
 
@@ -778,39 +791,7 @@ impl StagingWriter for LocalStagingWriter {
             );
             file.sync_all()?;
 
-            // Verify exact size, SQLite magic, and SHA-256 directly through the
-            // held handle so no TOCTOU gap exists between write and digest check.
-            file.seek(SeekFrom::Start(0))?;
-            let mut verify_hasher = Sha256::new();
-            let mut verify_total = 0u64;
-            let mut verify_header = [0u8; 16];
-            file.read_exact(&mut verify_header)?;
-            ensure!(
-                &verify_header == SQLITE_HEADER_MAGIC,
-                "held staging header mismatch"
-            );
-            verify_hasher.update(verify_header);
-            verify_total += verify_header.len() as u64;
-            let mut buf = [0u8; 16 * 1024];
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                verify_total = verify_total
-                    .checked_add(n as u64)
-                    .ok_or_else(|| anyhow::anyhow!("held staging size overflow"))?;
-                ensure!(
-                    verify_total <= expected_size,
-                    "held staging exceeds expected size"
-                );
-                verify_hasher.update(&buf[..n]);
-            }
-            ensure!(
-                verify_total == expected_size,
-                "held staging length mismatch"
-            );
-            let verified_digest: [u8; 32] = verify_hasher.finalize().into();
+            let verified_digest = verify_held_staging(&mut file, expected_size)?;
             ensure!(
                 verified_digest == expected_sha256,
                 "held staging SHA-256 mismatch"
@@ -890,6 +871,42 @@ impl StagingWriter for LocalStagingWriter {
         drop(self.file.take());
         remove_attributed_file(&self.namespace.staging, &self.staging_path, self.witness)
     }
+}
+
+fn verify_held_staging(file: &mut File, expected_size: u64) -> Result<[u8; 32]> {
+    // Verify exact size, SQLite magic, and SHA-256 directly through the
+    // held handle so no TOCTOU gap exists between write and digest check.
+    file.seek(SeekFrom::Start(0))?;
+    let mut verify_hasher = Sha256::new();
+    let mut verify_total = 0u64;
+    let mut verify_header = [0u8; 16];
+    file.read_exact(&mut verify_header)?;
+    ensure!(
+        &verify_header == SQLITE_HEADER_MAGIC,
+        "held staging header mismatch"
+    );
+    verify_hasher.update(verify_header);
+    verify_total += verify_header.len() as u64;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        verify_total = verify_total
+            .checked_add(n as u64)
+            .ok_or_else(|| anyhow::anyhow!("held staging size overflow"))?;
+        ensure!(
+            verify_total <= expected_size,
+            "held staging exceeds expected size"
+        );
+        verify_hasher.update(&buf[..n]);
+    }
+    ensure!(
+        verify_total == expected_size,
+        "held staging length mismatch"
+    );
+    Ok(verify_hasher.finalize().into())
 }
 
 #[allow(
@@ -1074,7 +1091,10 @@ fn remove_verified(
     after_verify: impl FnOnce(),
 ) -> Result<bool> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::*;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FileDispositionInfo, SetFileInformationByHandle,
+    };
     let file = match OpenOptions::new()
         .access_mode(DELETE | FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ)
@@ -1090,12 +1110,13 @@ fn remove_verified(
     }
     after_verify();
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let size = u32::try_from(size_of_val(&disposition)).expect("FILE_DISPOSITION_INFO fits in u32");
     Ok(unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
             FileDispositionInfo,
-            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
-            size_of_val(&disposition) as u32,
+            (&raw const disposition).cast(),
+            size,
         ) != 0
     })
 }
@@ -1230,15 +1251,18 @@ fn file_identity(file: &File) -> Result<FileIdentity> {
 #[cfg(windows)]
 fn file_identity(file: &File) -> Result<FileIdentity> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::*;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
     let mut info = FILE_ID_INFO::default();
+    let size = u32::try_from(size_of_val(&info)).expect("FILE_ID_INFO fits in u32");
     ensure!(
         unsafe {
             GetFileInformationByHandleEx(
                 file.as_raw_handle(),
                 FileIdInfo,
-                (&mut info as *mut FILE_ID_INFO).cast(),
-                size_of_val(&info) as u32,
+                (&raw mut info).cast(),
+                size,
             )
         } != 0,
         "backup identity unavailable"
@@ -1458,297 +1482,73 @@ impl BackupHost {
         let min_budget = timeouts.idle.min(MIN_EXCHANGE_BUDGET);
         let abs_deadline = Instant::now() + timeouts.absolute;
         let op_hex = hex::encode(intent.id);
-        let mut channel = match super::qmp::bounded(cancel, abs_deadline, async {
+        let locked = super::qmp::bounded(cancel, abs_deadline, async {
             Ok(session.channel.lock().await)
         })
-        .await
-        {
-            Ok(channel) => channel,
-            Err(_) => return settle_fail("guest_channel_error", true, true),
+        .await;
+        let Ok(mut channel) = locked else {
+            return settle_fail("guest_channel_error", true, true);
         };
-
-        let next_timeout = || -> Option<Instant> {
-            let left = abs_deadline.saturating_duration_since(Instant::now());
-            if left < min_budget || left.is_zero() {
-                None
-            } else {
-                Some(abs_deadline.min(Instant::now() + timeouts.idle))
-            }
+        let mut exchange = BackupExchange {
+            channel: &mut channel,
+            intent: &intent,
+            op_hex,
+            cancel,
+            timeouts,
+            abs_deadline,
+            min_budget,
+            settle_fail: &settle_fail,
         };
-
-        // 1. Query before submit: never blind-retry an operation after a lost reply.
-        let Some(t) = next_timeout() else {
-            return settle_fail("deadline_exceeded", true, true);
+        let capacity_available = || self.live_capacity.is_none() || refresh_capacity();
+        let Some(mut view) = exchange
+            .query_before_submit(db, target, capacity_available)
+            .await?
+        else {
+            return Ok(());
         };
-        let query = match channel
-            .exchange_until(cancel, t, |id| Req::ComposeOperation {
-                id,
-                operation_id: op_hex.clone(),
-            })
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                let interrupted = matches!(
-                    err,
-                    super::qmp::ChannelError::Cancelled | super::qmp::ChannelError::Timeout
-                );
-                return settle_fail("guest_channel_error", interrupted, true);
-            }
-        };
-
-        let mut view = match query {
-            Resp::ComposeOperationState { operation, .. } if intent.sent => operation,
-            Resp::ComposeRejected {
-                code: RejectCode::UnknownOperation,
-                ..
-            } if !intent.sent => {
-                if self.live_capacity.is_some() && !refresh_capacity() {
-                    return settle_fail("backup_capacity_unavailable", false, true);
-                }
-                // Persist submission boundary BEFORE transmitting ComposeBackupBegin.
-                if db
-                    .transact(|tx| {
-                        ensure!(
-                            store::live_boot(tx, target.vm, intent.generation, intent.boot)?,
-                            "Compose backup boot changed"
-                        );
-                        store::mark_backup_sent(tx, intent.id)
-                    })
-                    .is_err()
-                {
-                    return settle_fail("retired_boot", true, true);
-                }
-                let mut retried_stale_staging = false;
-                loop {
-                    let Some(t) = next_timeout() else {
-                        return settle_fail("deadline_exceeded", true, true);
-                    };
-                    match channel
-                        .exchange_until(cancel, t, |id| Req::ComposeBackupBegin {
-                            id,
-                            operation_id: op_hex.clone(),
-                            generation: intent.boot,
-                            project_id: intent.target.project.clone(),
-                            volume: intent.volume.clone(),
-                            database: intent.database.clone(),
-                            max_bytes: intent.max_bytes,
-                            deadline_s: timeouts.guest_deadline_s,
-                        })
-                        .await
-                    {
-                        Ok(Resp::ComposeOperationState { operation, .. }) => break operation,
-                        Ok(Resp::ComposeBackupOccupied {
-                            operation_id: stale_hex,
-                            ..
-                        }) if !retried_stale_staging => {
-                            retried_stale_staging = true;
-                            let mut stale_id = [0; 16];
-                            if hex::decode_to_slice(&stale_hex, &mut stale_id).is_err()
-                                || !db.transact(|tx| {
-                                    store::terminal_backup_on_boot(
-                                        tx,
-                                        target,
-                                        intent.generation,
-                                        intent.boot,
-                                        stale_id,
-                                    )
-                                })?
-                            {
-                                return settle_fail("backup_staging_occupied", false, true);
-                            }
-                            let Some(rel_t) = next_timeout() else {
-                                return settle_fail("deadline_exceeded", true, true);
-                            };
-
-                            match channel
-                                .exchange_until(cancel, rel_t, |id| Req::ComposeBackupRelease {
-                                    id,
-                                    operation_id: stale_hex.clone(),
-                                })
-                                .await
-                            {
-                                Ok(Resp::ComposeBackupReleased {
-                                    operation_id,
-                                    removed: true,
-                                    ..
-                                }) if operation_id == stale_hex => continue,
-                                _ => {
-                                    return settle_fail(
-                                        reject_label(RejectCode::BackupStagingOccupied),
-                                        false,
-                                        true,
-                                    );
-                                }
-                            }
-                        }
-                        Ok(Resp::ComposeRejected { code, .. }) => {
-                            return settle_fail(reject_label(code), false, true);
-                        }
-                        Ok(_) => return settle_fail("unexpected_guest_reply", false, true),
-                        Err(err) => {
-                            let interrupted = matches!(
-                                err,
-                                super::qmp::ChannelError::Cancelled
-                                    | super::qmp::ChannelError::Timeout
-                            );
-                            // Submission crossed wire; guest staging may exist, host staging untouched.
-                            return settle_fail("guest_channel_error", interrupted, true);
-                        }
-                    }
-                }
-            }
-            Resp::ComposeRejected {
-                code: RejectCode::UnknownOperation,
-                ..
-            } => {
-                // Already marked sent, yet guest reports UnknownOperation: do not blindly resubmit.
-                return settle_fail("lost_operation_unknown", true, true);
-            }
-            _ => return settle_fail("unexpected_guest_reply", false, true),
-        };
-
-        // 2. Poll until the guest SQLite Online Backup helper settles.
-        let mut reconciled = false;
-        loop {
-            if cancel.is_cancelled() {
-                let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                return settle_fail("cancelled", true, true);
-            }
-            if !intent.accepts(&view) {
-                let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                return settle_fail("attribution_mismatch", false, true);
-            }
-            match view.state {
-                OperationState::Succeeded | OperationState::Failed => break,
-                OperationState::Ambiguous if !reconciled => {
-                    reconciled = true;
-                    let Some(t) = next_timeout() else {
-                        let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                        return settle_fail("deadline_exceeded", true, true);
-                    };
-                    match channel
-                        .exchange_until(cancel, t, |id| Req::ComposeReconcile {
-                            id,
-                            operation_id: op_hex.clone(),
-                        })
-                        .await
-                    {
-                        Ok(Resp::ComposeOperationState { operation, .. }) => view = operation,
-                        _ => {
-                            let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                            return settle_fail("reconcile_failed", true, true);
-                        }
-                    }
-                }
-                OperationState::Running => {
-                    let left = abs_deadline.saturating_duration_since(Instant::now());
-                    if left < min_budget || left.is_zero() {
-                        let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                        return settle_fail("deadline_exceeded", true, true);
-                    }
-                    tokio::select! {
-                        _ = cancel.cancelled() => {
-                            let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                            return settle_fail("cancelled", true, true);
-                        }
-                        _ = sleep(left.min(timeouts.poll)) => {}
-                    }
-                    let Some(t) = next_timeout() else {
-                        let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                        return settle_fail("deadline_exceeded", true, true);
-                    };
-                    match channel
-                        .exchange_until(cancel, t, |id| Req::ComposeOperation {
-                            id,
-                            operation_id: op_hex.clone(),
-                        })
-                        .await
-                    {
-                        Ok(Resp::ComposeOperationState { operation, .. }) => view = operation,
-                        _ => {
-                            let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                            return settle_fail("poll_failed", true, true);
-                        }
-                    }
-                }
-                _ => {
-                    let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                    return settle_fail("ambiguous_backup", true, true);
-                }
-            }
+        if exchange.wait_for_guest(&mut view).await?.is_none() {
+            return Ok(());
         }
-
-        if view.stage != OperationStage::Settled || view.state != OperationState::Succeeded {
-            let reason = view.failure.map_or("guest_backup_failed", failure_label);
-            let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-            return settle_fail(reason, false, true);
-        }
-
-        // 3. Fetch and strictly validate backup metadata (size, chunk count, digest).
-        let Some(t) = next_timeout() else {
-            let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-            return settle_fail("deadline_exceeded", true, true);
+        let Some(metadata) = exchange.metadata().await? else {
+            return Ok(());
         };
-        let (total_bytes, chunks, digest_hex) = match channel
-            .exchange_until(cancel, t, |id| Req::ComposeBackupMeta {
-                id,
-                operation_id: op_hex.clone(),
-            })
-            .await
-        {
-            Ok(Resp::ComposeBackupReady {
-                operation_id,
-                project_id,
-                revision,
-                total_bytes,
-                chunks,
-                digest,
-                ..
-            }) => {
-                if operation_id != op_hex
-                    || project_id != intent.target.project
-                    || revision != intent.revision
-                    || total_bytes == 0
-                    || total_bytes > intent.max_bytes
-                    || total_bytes > MAX_BACKUP_BYTES
-                    || chunk_count(total_bytes) != Some(chunks)
-                    || digest.len() != 64
-                    || !digest
-                        .bytes()
-                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                {
-                    let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                    return settle_fail("invalid_backup_metadata", false, true);
-                }
-                (total_bytes, chunks, digest)
-            }
-            Ok(Resp::ComposeRejected { code, .. }) => {
-                let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                return settle_fail(reject_label(code), false, true);
-            }
-            _ => {
-                let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                return settle_fail("backup_meta_failed", true, true);
-            }
-        };
-        let mut expected_sha = [0u8; 32];
-        if hex::decode_to_slice(&digest_hex, &mut expected_sha).is_err() {
-            let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-            return settle_fail("invalid_backup_digest", false, true);
-        }
 
         // 4. Recheck capacity after the guest work, before any host write.
         if self.live_capacity.is_some() && !refresh_capacity() {
-            let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
+            exchange.release().await;
             return settle_fail("backup_capacity_unavailable", false, true);
         }
-        let mut writer = match custody.begin_staging(intent.id) {
-            Ok(w) => w,
-            Err(_) => {
-                let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                return settle_fail("host_staging_create_failed", false, false);
-            }
+        Self::transfer_and_commit(
+            controller,
+            principal,
+            target,
+            custody.as_ref(),
+            metadata,
+            &mut exchange,
+        )
+        .await
+    }
+
+    async fn transfer_and_commit<C: Clock>(
+        controller: &super::VmController<C>,
+        principal: &str,
+        target: &Target,
+        custody: &dyn BackupCustody,
+        metadata: BackupMetadata,
+        exchange: &mut BackupExchange<'_>,
+    ) -> Result<()> {
+        let db = controller.compose_store();
+        let intent = exchange.intent;
+        let settle_fail = exchange.settle_fail;
+        let BackupMetadata {
+            total_bytes,
+            chunks,
+            expected_sha,
+        } = metadata;
+        let staged = custody.begin_staging(intent.id);
+        let Ok(writer) = staged else {
+            exchange.release().await;
+            return settle_fail("host_staging_create_failed", false, false);
         };
         let staging_witness = writer.witness();
         if db
@@ -1764,101 +1564,13 @@ impl BackupHost {
             .is_err()
         {
             let cleaned = writer.abort_and_cleanup().unwrap_or(false);
-            let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
+            exchange.release().await;
             return settle_fail("store_identity_failed", false, cleaned);
         }
 
-        // 5. Stream exact-sequence 16 KiB chunks under idle + absolute deadlines.
-        let mut received_bytes = 0u64;
-        for index in 0..chunks {
-            if cancel.is_cancelled() {
-                let cleaned = writer.abort_and_cleanup().unwrap_or(false);
-                let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                return settle_fail("cancelled", true, cleaned);
-            }
-            let Some(t) = next_timeout() else {
-                let cleaned = writer.abort_and_cleanup().unwrap_or(false);
-                let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                return settle_fail("deadline_exceeded", true, cleaned);
-            };
-            let Some(want_len) = expected_chunk_len(total_bytes, index) else {
-                let cleaned = writer.abort_and_cleanup().unwrap_or(false);
-                let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                return settle_fail("chunk_bounds_error", false, cleaned);
-            };
-            let reply = channel
-                .exchange_until(cancel, t, |id| Req::ComposeBackupChunk {
-                    id,
-                    operation_id: op_hex.clone(),
-                    index,
-                })
-                .await;
-            let data_b64 = match reply {
-                Ok(Resp::ComposeBackupData {
-                    operation_id,
-                    index: got_idx,
-                    data,
-                    ..
-                }) if operation_id == op_hex && got_idx == index => data,
-                Ok(Resp::ComposeBackupData { .. }) => {
-                    let cleaned = writer.abort_and_cleanup().unwrap_or(false);
-                    let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                    return settle_fail("chunk_sequence_mismatch", false, cleaned);
-                }
-                Ok(Resp::ComposeRejected { code, .. }) => {
-                    let cleaned = writer.abort_and_cleanup().unwrap_or(false);
-                    let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                    return settle_fail(reject_label(code), false, cleaned);
-                }
-                Err(super::qmp::ChannelError::Cancelled) => {
-                    let cleaned = writer.abort_and_cleanup().unwrap_or(false);
-                    let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                    return settle_fail("cancelled", true, cleaned);
-                }
-                Err(super::qmp::ChannelError::Timeout) => {
-                    let cleaned = writer.abort_and_cleanup().unwrap_or(false);
-                    let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                    return settle_fail("idle_deadline_exceeded", true, cleaned);
-                }
-                _ => {
-                    let cleaned = writer.abort_and_cleanup().unwrap_or(false);
-                    let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                    return settle_fail("chunk_transfer_failed", true, cleaned);
-                }
-            };
-            let Some(decoded) = decode_base64_bounded(&data_b64, BACKUP_CHUNK_BYTES) else {
-                let cleaned = writer.abort_and_cleanup().unwrap_or(false);
-                let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                return settle_fail("chunk_decode_failed", false, cleaned);
-            };
-            if decoded.len() != want_len {
-                let cleaned = writer.abort_and_cleanup().unwrap_or(false);
-                let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                return settle_fail("chunk_size_mismatch", false, cleaned);
-            }
-            let Some(next_total) = received_bytes.checked_add(decoded.len() as u64) else {
-                let cleaned = writer.abort_and_cleanup().unwrap_or(false);
-                let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                return settle_fail("backup_size_overflow", false, cleaned);
-            };
-            if next_total > total_bytes || next_total > intent.max_bytes {
-                let cleaned = writer.abort_and_cleanup().unwrap_or(false);
-                let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                return settle_fail("backup_size_exceeded", false, cleaned);
-            }
-            if writer.write_chunk(&decoded).is_err() {
-                let cleaned = writer.abort_and_cleanup().unwrap_or(false);
-                let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-                return settle_fail("host_write_failed", false, cleaned);
-            }
-            received_bytes = next_total;
-        }
-
-        if received_bytes != total_bytes {
-            let cleaned = writer.abort_and_cleanup().unwrap_or(false);
-            let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
-            return settle_fail("backup_size_mismatch", false, cleaned);
-        }
+        let Some(writer) = exchange.stream(writer, total_bytes, chunks).await? else {
+            return Ok(());
+        };
 
         // 6. Verify digest, SQLite quick_check, flush, and publish exclusive
         // settled leaf in the separate managed D: backup role while holding
@@ -1872,7 +1584,7 @@ impl BackupHost {
                 let cleaned = custody
                     .cleanup_partial_staging(intent.id, intent.backup_id, Some(staging_witness))
                     .unwrap_or(false);
-                let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
+                exchange.release().await;
                 return settle_fail(
                     if error == PublishError::HardLinkUnavailable {
                         "hard_link_unavailable"
@@ -1886,7 +1598,7 @@ impl BackupHost {
             Err(PublishError::PostPublishUncertain) => {
                 // Publication started or hit an occupied settled leaf: ALWAYS
                 // stay partial_uncertain (charged) until attributed reconciler runs.
-                let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
+                exchange.release().await;
                 return settle_fail("verification_or_flush_failed", false, false);
             }
         };
@@ -1904,7 +1616,7 @@ impl BackupHost {
                 );
                 store::settle_backup_succeeded(
                     tx,
-                    &intent,
+                    intent,
                     total_bytes,
                     expected_sha,
                     settled_witness.identity.volume,
@@ -1919,69 +1631,15 @@ impl BackupHost {
             // and record its settled identity so the reconciler can attribute it.
             drop(published.hold);
             settle_fail("attribution_commit_failed", true, false)?;
-            let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
+            exchange.release().await;
             return Err(error);
         }
 
         // Durable store commit succeeded: release the held handle and remove
         // the transient staging leaf, then best-effort release guest staging.
         published.hold.finish_committed();
-        let _ = best_effort_release(&mut channel, &op_hex, timeouts.idle).await;
+        exchange.release().await;
         Ok(())
-    }
-}
-
-async fn best_effort_release(
-    channel: &mut ComposeChannel,
-    operation_id: &str,
-    timeout: Duration,
-) -> Result<()> {
-    if !channel.is_open() {
-        return Ok(());
-    }
-    // Use a fresh local shutdown token with a short bound so release is still
-    // attempted when the caller's shutdown token was cancelled mid-transfer.
-    let local = Shutdown::default();
-    let _ = channel
-        .exchange_until(
-            &local,
-            Instant::now() + timeout.min(Duration::from_secs(2)),
-            |id| Req::ComposeBackupRelease {
-                id,
-                operation_id: operation_id.to_owned(),
-            },
-        )
-        .await;
-    Ok(())
-}
-
-fn reject_label(code: RejectCode) -> &'static str {
-    match code {
-        RejectCode::Busy => "guest_busy",
-        RejectCode::ReconcileRequired => "compose_recovery_required",
-        RejectCode::UnknownProject => "unknown_project",
-        RejectCode::NotCommitted => "not_committed",
-        RejectCode::UnknownVolume => "unknown_volume",
-        RejectCode::InvalidDatabase => "invalid_database",
-        RejectCode::BackupNotReady => "backup_not_ready",
-        RejectCode::BackupChunkOutOfRange => "backup_chunk_out_of_range",
-        RejectCode::BackupStagingOccupied => "backup_staging_occupied",
-        RejectCode::GenerationMismatch => "generation_mismatch",
-        RejectCode::OperationConflict => "operation_conflict",
-        RejectCode::StoreFailure => "guest_store_failure",
-        _ => "guest_rejected",
-    }
-}
-
-fn failure_label(code: arx_guest::compose::FailureCode) -> &'static str {
-    use arx_guest::compose::FailureCode as F;
-    match code {
-        F::BackupNotFound => "backup_not_found",
-        F::BackupTimedOut => "backup_timed_out",
-        F::BackupTooLarge => "backup_too_large",
-        F::BackupCorrupt => "backup_corrupt",
-        F::StoreFailed => "guest_store_failed",
-        _ => "guest_backup_failed",
     }
 }
 

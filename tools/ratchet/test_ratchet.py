@@ -917,18 +917,19 @@ class MutationTests(unittest.TestCase):
         admitted = [
             {"package": "arxd", "file": file, "name": f"{file}:{label}"}
             for file, label in [
-                (managed, "960:5: replace check_no_reparse -> Result<()> with Ok(())"),
-                (managed, "650:9: replace <impl BackupHold for LocalBackupHold>::finish_committed with ()"),
-                (managed, "724:23: replace && with || in <impl BackupCustody for ManagedBackupDir>::cleanup_partial_staging"),
-                (owner, "43:19: replace match guard list == \"--list\" with true in parse"),
-                (owner, "217:12: delete ! in retire"),
+                (managed, "977:5: replace check_no_reparse -> Result<()> with Ok(())"),
+                (managed, "663:9: replace <impl BackupHold for LocalBackupHold>::finish_committed with ()"),
+                (managed, "737:23: replace && with || in <impl BackupCustody for ManagedBackupDir>::cleanup_partial_staging"),
+                (managed, "893:14: replace == with != in verify_held_staging"),
+                (owner, "54:19: replace match guard list == \"--list\" with true in parse"),
+                (owner, "229:12: delete ! in retire"),
             ]
         ]
         self.assertEqual(collect_mutants.read_mutant_list(scope, admitted), [row["name"] for row in admitted])
         for file, label in [
-            (managed, "87:9: replace BackupOpStatus::parse -> rusqlite::Result<Self> with Ok(Default::default())"),
-            (owner, "290:38: replace | with & in open_at"),
-            (owner, "97:21: delete match arm (_, _, Some(_), _) in run"),
+            (managed, "90:9: replace BackupOpStatus::parse -> rusqlite::Result<Self> with Ok(Default::default())"),
+            (owner, "302:38: replace | with & in open_at"),
+            (owner, "109:21: delete match arm (_, _, Some(_), _) in run"),
         ]:
             with self.subTest(label=label), self.assertRaisesRegex(ValueError, "outside scope"):
                 record = {"package": "arxd", "file": file, "name": f"{file}:{label}"}
@@ -939,11 +940,11 @@ class MutationTests(unittest.TestCase):
         unix = "compose-backup-custody-unix"
         managed, owner = SCOPES[windows]["files"]
         cases = [
-            (windows, unix, managed, "1088:70: replace != with == in remove_verified"),
-            (windows, unix, owner, "303:36: replace == with != in absent"),
-            (unix, windows, managed, "1169:13: replace && with || in remove_verified"),
-            (unix, windows, owner, "290:19: replace | with & in open_at"),
-            (unix, windows, owner, "322:11: replace == with != in absent::missing"),
+            (windows, unix, managed, "1108:70: replace != with == in remove_verified"),
+            (windows, unix, owner, "315:36: replace == with != in absent"),
+            (unix, windows, managed, "1190:13: replace && with || in remove_verified"),
+            (unix, windows, owner, "302:19: replace | with & in open_at"),
+            (unix, windows, owner, "334:11: replace == with != in absent::missing"),
         ]
         for admitted, refused, file, label in cases:
             with self.subTest(label=label):
@@ -960,12 +961,16 @@ class MutationTests(unittest.TestCase):
     def test_both_compose_custody_scopes_admit_the_driver_write_gates(self):
         for scope in ("compose-backup-custody", "compose-backup-custody-unix"):
             path = SCOPES[scope]["files"][0]
-            for label in ("1451:16: delete !", "1713:36: replace > with >=", "1742:44: delete !"):
+            for label in (
+                "1475:16: delete ! in BackupHost::drive",
+                "1517:44: delete ! in BackupHost::drive",
+                "177:28: replace > with >= in BackupIntent::rejects_extent",
+            ):
                 with self.subTest(scope=scope, label=label):
-                    name = f"{path}:{label} in BackupHost::drive"
+                    name = f"{path}:{label}"
                     record = {"package": "arxd", "file": path, "name": name}
                     self.assertEqual(collect_mutants.read_mutant_list(scope, [record]), [name])
-            deadline = f"{path}:1459:43: replace + with - in BackupHost::drive"
+            deadline = f"{path}:1483:43: replace + with - in BackupHost::drive"
             with self.assertRaisesRegex(ValueError, "outside scope"):
                 collect_mutants.read_mutant_list(scope, [{"package": "arxd", "file": path, "name": deadline}])
 
