@@ -253,3 +253,174 @@ async fn read_command(peer: &mut BufReader<tokio::io::DuplexStream>, expected: &
     peer.read_line(&mut line).await.unwrap();
     assert_eq!(line, expected);
 }
+
+type StartedQmp = Qmp<
+    tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    tokio::io::WriteHalf<tokio::io::DuplexStream>,
+>;
+
+async fn checked_kvm_start(
+    approve: bool,
+) -> Option<(StartedQmp, BufReader<tokio::io::DuplexStream>)> {
+    use std::cell::Cell;
+
+    const RELEASE_STATUS: &str = "{\"execute\":\"query-status\",\"id\":4}\r\n";
+    const RELEASE_PRELAUNCH: &str =
+        "{\"return\":{\"running\":false,\"status\":\"prelaunch\"},\"id\":4}\r\n";
+    const CONT: &str = "{\"execute\":\"cont\",\"id\":5}\r\n";
+    let (host, peer) = tokio::io::duplex(1024);
+    let (reader, writer) = tokio::io::split(host);
+    let mut peer = BufReader::new(peer);
+    peer.write_all(HANDSHAKE.as_bytes()).await.unwrap();
+    let cancel = Shutdown::default();
+    let mut qmp = Qmp::handshake(reader, writer, &cancel).await.unwrap();
+    read_command(&mut peer, CAPABILITIES).await;
+    let (kvm, ()) = tokio::join!(
+        qmp.observe_kvm_prelaunch(&cancel, Instant::now() + SETUP),
+        async {
+            read_command(&mut peer, ACCELERATORS).await;
+            peer.write_all(KVM.as_bytes()).await.unwrap();
+            read_command(&mut peer, STATUS).await;
+            peer.write_all(PRELAUNCH.as_bytes()).await.unwrap();
+        }
+    );
+    kvm.unwrap();
+
+    let status_complete = Cell::new(false);
+    let revalidated = Cell::new(false);
+    let (released, ()) = tokio::join!(
+        qmp.release_startup_hold(&cancel, || {
+            assert!(
+                status_complete.get(),
+                "revalidated before the complete status reply"
+            );
+            assert!(!revalidated.replace(true), "revalidated more than once");
+            approve
+        }),
+        async {
+            read_command(&mut peer, RELEASE_STATUS).await;
+            let (last, partial) = RELEASE_PRELAUNCH.as_bytes().split_last().unwrap();
+            peer.write_all(partial).await.unwrap();
+            tokio::task::yield_now().await;
+            assert!(!revalidated.get());
+            peer.write_all(std::slice::from_ref(last)).await.unwrap();
+            status_complete.set(true);
+            if approve {
+                read_command(&mut peer, CONT).await;
+                assert!(revalidated.get(), "cont arrived before revalidation");
+                peer.write_all(b"{\"return\":{},\"id\":5}\r\n")
+                    .await
+                    .unwrap();
+            } else {
+                let mut extra = String::new();
+                assert_eq!(peer.read_line(&mut extra).await.unwrap(), 0, "{extra}");
+            }
+        }
+    );
+    assert!(revalidated.get());
+    if approve {
+        assert_eq!(released, Ok(()));
+        Some((qmp, peer))
+    } else {
+        assert_eq!(released, Err(ChannelError::Refused));
+        None
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn kvm_start_revalidates_between_complete_status_and_cont() {
+    for approve in [false, true] {
+        let started = tokio::time::timeout(SETUP * 3, checked_kvm_start(approve))
+            .await
+            .expect("QMP exchange did not finish");
+        if let Some((qmp, mut peer)) = started {
+            drop(qmp);
+            let mut extra = String::new();
+            assert_eq!(peer.read_line(&mut extra).await.unwrap(), 0, "{extra}");
+        }
+    }
+}
+
+async fn guest_exchange(replay: Option<&str>) -> (String, Result<(), ChannelError>) {
+    use arx_guest::protocol::{self, ScriptExecution};
+
+    let (mut qmp, mut peer) = tokio::time::timeout(SETUP * 3, checked_kvm_start(true))
+        .await
+        .expect("QMP exchange did not finish")
+        .unwrap();
+    peer.write_all(
+        b"{\"event\":\"VSERPORT_CHANGE\",\"data\":{\"id\":\"arxguestport\",\"open\":true}}\r\n",
+    )
+    .await
+    .unwrap();
+
+    let (serial, mut guest) = tokio::io::duplex(1024);
+    let cancel = Shutdown::default();
+    let answer = async {
+        let length = guest.read_u32().await.unwrap();
+        let size = usize::try_from(length).unwrap();
+        assert!(size <= protocol::MAX_FRAME);
+        let mut bytes = length.to_be_bytes().to_vec();
+        bytes.resize(4 + size, 0);
+        guest.read_exact(&mut bytes[4..]).await.unwrap();
+        let Some(protocol::Request::Hello { challenge, .. }) =
+            protocol::read_frame(&mut bytes.as_slice()).unwrap()
+        else {
+            panic!("expected Hello on this guest session");
+        };
+        let mut ack = Vec::new();
+        protocol::write_frame(
+            &mut ack,
+            &protocol::Response::HelloAck {
+                version: protocol::PROTOCOL_VERSION,
+                challenge: replay.unwrap_or(&challenge).to_owned(),
+                script_execution: ScriptExecution::Available,
+            },
+        )
+        .unwrap();
+        guest.write_all(&ack).await.unwrap();
+        challenge
+    };
+    let (ready, challenge) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            crate::vm::guest::GuestChannel::ready(serial, &mut qmp, &cancel),
+            answer
+        )
+    })
+    .await
+    .expect("the guest did not complete the Hello exchange");
+    (challenge, ready.map(|_| ()))
+}
+
+#[tokio::test(start_paused = true)]
+async fn kvm_started_guest_sessions_accept_fresh_hello_and_reject_a_prior_echo() {
+    let (first, ready) = guest_exchange(None).await;
+    assert_eq!(ready, Ok(()));
+    let (second, ready) = guest_exchange(None).await;
+    assert_eq!(ready, Ok(()));
+    assert_ne!(first, second);
+    let (third, stale) = guest_exchange(Some(&first)).await;
+    assert_ne!(first, third);
+    assert_eq!(stale, Err(ChannelError::Unexpected));
+}
+
+#[tokio::test(start_paused = true)]
+async fn kvm_started_session_with_a_silent_guest_exhausts_readiness_budget() {
+    use crate::vm::guest::{GUEST_READY_BUDGET, GuestChannel};
+
+    let (mut qmp, _peer) = tokio::time::timeout(SETUP * 3, checked_kvm_start(true))
+        .await
+        .expect("QMP exchange did not finish")
+        .unwrap();
+    let (serial, _silent_guest) = tokio::io::duplex(4096);
+    let cancel = Shutdown::default();
+    let started = Instant::now();
+    let result = tokio::time::timeout(
+        GUEST_READY_BUDGET + Duration::from_secs(1),
+        GuestChannel::ready(serial, &mut qmp, &cancel),
+    )
+    .await
+    .expect("guest readiness outlived its budget");
+    assert_eq!(result.err(), Some(ChannelError::Timeout));
+    assert_eq!(started.elapsed(), GUEST_READY_BUDGET);
+}
