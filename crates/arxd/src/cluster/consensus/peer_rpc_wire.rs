@@ -464,20 +464,6 @@ mod tests {
         let mut x = expected.clone();
         x.push(0);
         assert!(decode_vote(&x, Kind::PreVoteRequest).is_err());
-        for (k, max) in [
-            (1, 264_068_u32),
-            (2, 26),
-            (3, 60),
-            (4, 43),
-            (5, 60),
-            (6, 43),
-            (7, 20551),
-            (8, 17),
-        ] {
-            let mut h = literal(k, &[]);
-            h[8..12].copy_from_slice(&(max + 1).to_be_bytes());
-            assert!(matches!(inspect_header(&h), Err(WireError::Limit)));
-        }
         let response = SnapshotResponse { vote: ballot() };
         let b = [
             11u64.to_be_bytes().as_slice(),
@@ -492,6 +478,130 @@ mod tests {
         assert_eq!(
             decode_snapshot_reply(&literal(8, &b)).unwrap().1.vote,
             ballot()
+        );
+    }
+
+    #[test]
+    fn header_accepts_every_kind_at_its_payload_cap() {
+        for (tag, kind, max) in [
+            (1, Kind::AppendRequest, 264_068_u32),
+            (2, Kind::AppendReply, 26),
+            (3, Kind::VoteRequest, 60),
+            (4, Kind::VoteReply, 43),
+            (5, Kind::PreVoteRequest, 60),
+            (6, Kind::PreVoteReply, 43),
+            (7, Kind::SnapshotRequest, 20_551),
+            (8, Kind::SnapshotReply, 17),
+        ] {
+            let mut bytes = literal(tag, &[]);
+            bytes[8..12].copy_from_slice(&max.to_be_bytes());
+            let header = inspect_header(&bytes).unwrap();
+            assert_eq!(header.kind, kind);
+            assert!(header.route == route());
+            assert_eq!(header.payload_len, max as usize);
+
+            bytes[8..12].copy_from_slice(&(max + 1).to_be_bytes());
+            assert_eq!(inspect_header(&bytes).err(), Some(WireError::Limit));
+        }
+    }
+
+    #[test]
+    fn header_rejects_wrong_size_and_invalid_fields() {
+        let valid = literal(1, &[]);
+        let mut long = valid.clone();
+        long.push(0);
+        for bytes in [&valid[..43], long.as_slice()] {
+            assert_eq!(inspect_header(bytes).err(), Some(WireError::Malformed));
+        }
+        for (offset, value, error) in [
+            (0, b'X', WireError::Unsupported),
+            (4, 1, WireError::Unsupported),
+            (5, 0, WireError::Unsupported),
+            (5, 9, WireError::Unsupported),
+            (7, 1, WireError::Malformed),
+            (35, 0, WireError::Malformed),
+            (43, 0, WireError::Malformed),
+        ] {
+            let mut bytes = valid.clone();
+            bytes[offset] = value;
+            assert_eq!(inspect_header(&bytes).err(), Some(error), "byte {offset}");
+        }
+    }
+
+    #[test]
+    fn only_request_kinds_have_replies() {
+        for (request, reply) in [
+            (Kind::AppendRequest, Kind::AppendReply),
+            (Kind::VoteRequest, Kind::VoteReply),
+            (Kind::PreVoteRequest, Kind::PreVoteReply),
+            (Kind::SnapshotRequest, Kind::SnapshotReply),
+        ] {
+            assert_eq!(request.reply(), Ok(reply));
+            assert_eq!(reply.reply(), Err(WireError::Unsupported));
+        }
+    }
+
+    #[test]
+    fn frame_and_body_accept_exact_minimum_and_maximum_sizes() {
+        for size in [0, 264_068] {
+            let payload = vec![0xA5; size];
+            let encoded = frame(route(), Kind::AppendRequest, &payload).unwrap();
+            assert_eq!(encoded, literal(1, &payload));
+            let (received_route, received_payload) = body(&encoded, Kind::AppendRequest).unwrap();
+            assert!(received_route == route());
+            assert_eq!(received_payload, payload);
+        }
+    }
+
+    #[test]
+    fn frame_rejects_oversize_payload_and_either_zero_route_id() {
+        assert_eq!(
+            frame(route(), Kind::SnapshotReply, &[0; 18]),
+            Err(WireError::Limit),
+        );
+        for invalid_route in [
+            Route {
+                source: 0,
+                ..route()
+            },
+            Route {
+                target: 0,
+                ..route()
+            },
+        ] {
+            assert_eq!(
+                frame(invalid_route, Kind::SnapshotReply, &[]),
+                Err(WireError::Malformed),
+            );
+        }
+    }
+
+    #[test]
+    fn body_rejects_size_kind_and_length_mismatches() {
+        let mut padded = literal(1, &vec![0; 264_068]);
+        padded.push(0);
+        assert_eq!(
+            body(&padded, Kind::AppendRequest).err(),
+            Some(WireError::Limit)
+        );
+
+        let mut frame = literal(3, &[0xA5]);
+        assert_eq!(
+            body(&frame[..43], Kind::VoteRequest).err(),
+            Some(WireError::Limit)
+        );
+        assert_eq!(
+            body(&frame, Kind::PreVoteRequest).err(),
+            Some(WireError::Unsupported)
+        );
+        assert_eq!(
+            body(&frame[..44], Kind::VoteRequest).err(),
+            Some(WireError::Malformed)
+        );
+        frame.push(0);
+        assert_eq!(
+            body(&frame, Kind::VoteRequest).err(),
+            Some(WireError::Malformed)
         );
     }
 }
