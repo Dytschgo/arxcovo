@@ -1,18 +1,22 @@
 //! Inactive bridge's standalone Unix child protocol. No service state access.
 #[path = "unix_shim_rights.rs"]
 mod rights;
+#[cfg(target_os = "linux")]
+use std::os::fd::FromRawFd;
 #[cfg(unix)]
 use std::{
     ffi::{CString, OsString},
     io::{Read, Write},
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
         unix::{ffi::OsStrExt, process::ExitStatusExt},
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
+#[cfg(target_os = "macos")]
+use std::{fs::File, os::unix::fs::OpenOptionsExt};
 
 fn with_identity(uid: u32, step: impl FnOnce() -> i32) -> i32 {
     if uid == 0 { 125 } else { step() }
@@ -21,6 +25,7 @@ fn with_identity(uid: u32, step: impl FnOnce() -> i32) -> i32 {
 /// Only main's reserved Unix routes call this, before creating any threads.
 #[cfg(unix)]
 pub fn entry(args: &[OsString]) -> i32 {
+    // SAFETY: `geteuid` reads the calling process identity without pointer arguments.
     silent_entry(|| with_identity(unsafe { libc::geteuid() }, || body(args)))
 }
 
@@ -137,6 +142,7 @@ fn change_cwd(cwd: &str) -> std::io::Result<()> {
         return Ok(());
     }
     let fd = open_cwd(cwd)?;
+    // SAFETY: the owned directory descriptor stays live through `fchdir`.
     if unsafe { libc::fchdir(fd.as_raw_fd()) } == 0 {
         Ok(())
     } else {
@@ -158,6 +164,7 @@ fn open_cwd(cwd: &str) -> std::io::Result<OwnedFd> {
         mode: 0,
         resolve: 0x08 | 0x04,
     };
+    // SAFETY: `name` is NUL-terminated and `how` is a live C-layout input with its exact size.
     let raw = unsafe {
         libc::syscall(
             libc::SYS_openat2,
@@ -170,41 +177,37 @@ fn open_cwd(cwd: &str) -> std::io::Result<OwnedFd> {
     if raw < 0 {
         Err(std::io::Error::last_os_error())
     } else {
+        // SAFETY: successful `openat2` returns a fresh descriptor representable as a C int.
         Ok(unsafe { OwnedFd::from_raw_fd(raw as i32) })
     }
 }
 
 #[cfg(target_os = "macos")]
 fn open_cwd(cwd: &str) -> std::io::Result<OwnedFd> {
-    let raw = unsafe {
-        libc::open(
-            c".".as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // std sets CLOEXEC atomically and retries the initial open on EINTR.
+    let base = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(".")?;
+    walk_cwd(base.into(), cwd)
+}
+
+#[cfg(target_os = "macos")]
+fn walk_cwd(mut fd: OwnedFd, cwd: &str) -> std::io::Result<OwnedFd> {
     for component in cwd.split('/').filter(|s| !s.is_empty()) {
         let name = CString::new(component)?;
-        let raw = unsafe {
-            libc::openat(
-                fd.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if raw < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        fd = crate::unix_ffi::openat(
+            fd.as_fd(),
+            &name,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )?;
     }
     Ok(fd)
 }
 
 #[cfg(unix)]
 fn probe() -> i32 {
+    // SAFETY: the static NUL-terminated path stays live through `chdir`.
     if unsafe { libc::chdir(c"/".as_ptr()) } != 0 {
         return 125;
     }
@@ -246,14 +249,15 @@ impl Drop for ProbeChild {
     }
 }
 #[cfg(unix)]
+fn set_probe_nonblocking(fd: BorrowedFd<'_>) -> std::io::Result<()> {
+    let flags = crate::unix_ffi::status_flags(fd)?;
+    crate::unix_ffi::set_status_flags(fd, flags | libc::O_NONBLOCK)
+}
+#[cfg(unix)]
 fn probe_version(child: Child) -> Option<String> {
     let mut child = ProbeChild(child);
     let mut pipe = child.0.stdout.take()?;
-    let fd = pipe.as_raw_fd();
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return None;
-    }
+    set_probe_nonblocking(pipe.as_fd()).ok()?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut bytes = Vec::new();
     let mut eof = false;
