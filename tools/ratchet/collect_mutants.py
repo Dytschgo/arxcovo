@@ -34,6 +34,7 @@ CLUSTER_STARTUP_PLAN = "crates/arxd/src/cluster/startup_plan.rs"
 VM_CONSOLE = "crates/arxd/src/vm/console.rs"
 COMPOSE_LAYOUT = "crates/arx-guest/src/compose/layout.rs"
 COMPOSE_CODEC = "crates/arx-guest/src/compose/codec.rs"
+GUEST_PROTOCOL = "crates/arx-guest/src/protocol.rs"
 VAULT_FILES_PIN = {
     VAULT_FILES: "ec9aa41804c72f16cddbd16aaf98e5313dd3ef0c6de2340e4af38023f93fb01a",
 }
@@ -565,6 +566,23 @@ SCOPES = {
         "lib_tests": "vm::qualification_record::backing_cap::tests::",
         "covers": "Qualification aggregate disk backing: approved byte ceilings, checked "
                   "allocation totals, wire representation, and release contract binding",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
+    "guest-protocol": {
+        "package": "arx-guest",
+        "files": [GUEST_PROTOCOL],
+        "tests": [],
+        "lib_tests": "protocol::tests::",
+        # The EOF writer mutant would include appended tests in its inventory diff.
+        "include_re": mutation_labels(
+            GUEST_PROTOCOL,
+            "read_frame|read_bounded_frame|read_payload|read_bounded_payload|Payload::json|"
+            "read_retrying_interrupts|read_remaining|decode|peek_tag|write_frame|"
+            "<impl Message for Request>::validate|<impl Message for Response>::validate|"
+            "validate_hello|validate_id|deserialize_exit_code",
+        ),
+        "covers": "Guest frame bounds, transport and JSON decoding, handshake and field validation",
         "shards": 4,
         "platform": WINDOWS,
     },
