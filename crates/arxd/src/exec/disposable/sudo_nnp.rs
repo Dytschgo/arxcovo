@@ -20,20 +20,24 @@ fn prepared_delivery() -> Option<Prepared> {
 // SHA256 of canonical reviewed package/default/policy/five-view facts (evidence
 // JSON, ADR0020 D9c). A label only: never host qualification or a live check.
 const A7_PROFILE: &str = "99e7f5b4b3b63ff13955432bf9b7cde0436c9ab57afbc93fbe99bb45eb17017e";
+#[expect(
+    clippy::unreadable_literal,
+    reason = "exact ungrouped byte counts are matched verbatim by tools/unix-exec-validation/test_driver.py"
+)]
 const PACKAGE: [(&str, u64, &str); 3] = [
     (
         "/usr/bin/sudo",
-        282_032,
+        282032,
         "6ae6665cc51295ea8aaba94a3377dafa563f950aafc6296c0704fb33401a31ff",
     ),
     (
         "/usr/libexec/sudo/sudoers.so",
-        588_080,
+        588080,
         "151d681d51293a040dc479cb0175d1a6d461a40ff455661cf6ad485adf305d4c",
     ),
     (
         "/usr/libexec/sudo/libsudo_util.so.0.0.0",
-        133_944,
+        133944,
         "aae167b9da2436a31eba12d9fb20b36120fd204b2c720d62881d09e89eecd26d",
     ),
 ];
