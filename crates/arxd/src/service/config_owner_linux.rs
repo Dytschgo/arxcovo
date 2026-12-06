@@ -8,7 +8,36 @@ use super::{
     Wire,
 };
 use crate::service::layout::{Error, Layout, Platform};
+use crate::service::preflight::ExecutionUnavailable;
 use std::collections::BTreeMap;
+
+/// The persisted Linux owner binding, inside the protected service config.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LinuxOwnerBinding {
+    login: String,
+    primary_gid: u32,
+}
+
+/// Verified at the time of a Linux owner preflight. A backend must still
+/// enforce the workspace, privileges and process containment at execution.
+#[derive(Clone, Copy)]
+pub struct LinuxOwnerCredential {
+    uid: u32,
+    primary_gid: u32,
+}
+
+impl LinuxOwnerCredential {
+    #[must_use]
+    pub fn uid(self) -> u32 {
+        self.uid
+    }
+
+    #[must_use]
+    pub fn primary_gid(self) -> u32 {
+        self.primary_gid
+    }
+}
 
 /// Configure input for the Linux owner profile. The owner is a login name,
 /// not a Windows SID. Deliberately neither Debug nor Clone.
@@ -83,7 +112,10 @@ pub(super) fn check_owner(
     if rights != Rights::Standard {
         return Err(Error::Rights);
     }
-    if granted_batch_right || cluster || (platform == Platform::Linux && owner.vm_config.is_some())
+    if granted_batch_right
+        || cluster
+        || (platform == Platform::Linux && owner.vm_config.is_some())
+        || (platform != Platform::Linux && owner.linux_account.is_some())
     {
         return Err(Error::Config);
     }
@@ -92,7 +124,12 @@ pub(super) fn check_owner(
             owner_sid_valid(&owner.identity)
                 && owner.vm_config.as_deref().is_none_or(owner_vm_config_valid)
         }
-        Platform::Linux => linux_owner_uid(&owner.identity),
+        Platform::Linux => {
+            linux_owner_uid(&owner.identity)
+                && owner.linux_account.as_ref().is_none_or(|binding| {
+                    linux_login_valid(&binding.login) && !refused_primary_gid(binding.primary_gid)
+                })
+        }
         Platform::Macos => false,
     };
     if platform == Platform::Macos || !identity_ok {
@@ -113,26 +150,110 @@ const fn refused_primary_gid(gid: u32) -> bool {
     gid == 0 || gid == u32::MAX
 }
 
+fn linux_login_valid(login: &str) -> bool {
+    !login.is_empty()
+        && login.len() <= 256
+        && !login.chars().any(|c| c.is_control() || c == ':')
+        && !login.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn primary_gid(account: &super::Account) -> Result<u32, Error> {
+    if account.kind != AccountKind::User || !linux_owner_uid(&account.identity) {
+        return Err(Error::Identity);
+    }
+    account
+        .gid
+        .filter(|gid| !refused_primary_gid(*gid))
+        .ok_or(Error::Identity)
+}
+
 /// The Linux owner must be a local non-root user. `administrative` is not a
 /// refusal: systemd `NoNewPrivileges` blocks `sudo` and setuid (ADR 0091).
-pub(super) fn validate_linux_owner(resolver: &impl Resolver, identity: &str) -> Result<(), Error> {
-    let account = resolver.account(identity).map_err(|_| Error::Identity)?;
-    if account.kind != AccountKind::User
-        || account.identity != identity
-        || account.gid.is_none_or(refused_primary_gid)
-    {
+pub(super) fn validate_linux_owner(resolver: &impl Resolver, owner: &Owner) -> Result<(), Error> {
+    if let Some(binding) = &owner.linux_account {
+        return binding
+            .verify(resolver, &owner.identity)
+            .map(|_| ())
+            .map_err(|_| Error::Identity);
+    }
+    // Older configs still load under ADR 0091's UID-only owner check.
+    let account = resolver
+        .account(&owner.identity)
+        .map_err(|_| Error::Identity)?;
+    primary_gid(&account)?;
+    if account.identity != owner.identity {
         return Err(Error::Identity);
     }
     Ok(())
 }
 
+impl LinuxOwnerBinding {
+    fn verify(
+        &self,
+        resolver: &impl Resolver,
+        identity: &str,
+    ) -> Result<LinuxOwnerCredential, ExecutionUnavailable> {
+        let account = resolver.linux_owner_account(&self.login).map_err(|error| {
+            if error == Error::AccountMissing {
+                ExecutionUnavailable::AccountMissing
+            } else {
+                ExecutionUnavailable::PreflightFailed
+            }
+        })?;
+        let primary_gid =
+            primary_gid(&account).map_err(|_| ExecutionUnavailable::PreflightFailed)?;
+        if account.identity != identity || primary_gid != self.primary_gid {
+            return Err(ExecutionUnavailable::AccountIdentityChanged);
+        }
+        let uid = account
+            .identity
+            .parse()
+            .map_err(|_| ExecutionUnavailable::PreflightFailed)?;
+        Ok(LinuxOwnerCredential { uid, primary_gid })
+    }
+}
+
 impl ServiceConfig {
+    /// Recheck the configured standalone Linux owner before a verified backend
+    /// uses the account. This checks identity only. The caller must authenticate
+    /// the client and qualify the execution backend independently.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for other profiles, an unbound ADR 0091 owner config,
+    /// or a refused, missing, or changed Linux account.
+    pub fn linux_owner_preflight(
+        &self,
+        layout: &Layout,
+        resolver: &impl Resolver,
+    ) -> Result<LinuxOwnerCredential, ExecutionUnavailable> {
+        if self.platform != Platform::Linux || layout.platform() != Platform::Linux {
+            return Err(ExecutionUnavailable::PlatformUnsupported);
+        }
+        let owner = self
+            .wire
+            .owner
+            .as_ref()
+            .ok_or(ExecutionUnavailable::NotConfigured)?;
+        self.validate_profile().map_err(|error| {
+            if error == Error::Rights {
+                ExecutionUnavailable::RightsMismatch
+            } else {
+                ExecutionUnavailable::PreflightFailed
+            }
+        })?;
+        let binding = owner
+            .linux_account
+            .as_ref()
+            .ok_or(ExecutionUnavailable::ServiceReconfigurationRequired)?;
+        binding.verify(resolver, &owner.identity)
+    }
+
     /// ADR 0091 Linux owner-account profile.
     ///
-    /// Resolves `--owner-account` through [`Resolver`]. Configure runs as root,
-    /// so there is no caller-token check. A login whose shell is `nologin` or
-    /// `false`, or whose NSS record does not match the local passwd file, is
-    /// [`Error::Identity`] from [`Resolver::account`] (see `native_unix::account`).
+    /// The privileged configure path binds the login from `--owner-account`
+    /// through [`Resolver::linux_owner_account`]. The native resolver refuses
+    /// a disabled login or NSS records that disagree with local passwd.
     /// Wheel or sudo membership is allowed.
     ///
     /// # Errors
@@ -155,13 +276,11 @@ impl ServiceConfig {
                 return Err(Error::Config);
             }
         }
-        let owner = resolver.account(request.owner_account)?;
-        if owner.kind != AccountKind::User
-            || owner.gid.is_none_or(refused_primary_gid)
-            || !linux_owner_uid(&owner.identity)
-        {
+        if !linux_login_valid(request.owner_account) {
             return Err(Error::Identity);
         }
+        let owner = resolver.linux_owner_account(request.owner_account)?;
+        let primary_gid = primary_gid(&owner)?;
         let client = if request.client_account == request.owner_account {
             owner.identity.clone()
         } else {
@@ -177,6 +296,10 @@ impl ServiceConfig {
             build_account: None,
             owner: Some(Owner {
                 identity: owner.identity,
+                linux_account: Some(LinuxOwnerBinding {
+                    login: request.owner_account.into(),
+                    primary_gid,
+                }),
                 vm_config: None,
             }),
             rights: Rights::Standard,
@@ -209,7 +332,10 @@ impl ServiceConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Account, Profile, tests::fixture};
+    use super::super::{
+        Account, Profile,
+        tests::{FakeResolver, fixture},
+    };
     use super::*;
     use std::cell::Cell;
 
@@ -275,6 +401,7 @@ mod tests {
             "nogroup" => user("1000", None, false, AccountKind::User),
             "rootgid" => user("1000", Some(0), true, AccountKind::User),
             "maxgid" => user("1000", Some(u32::MAX), false, AccountKind::User),
+            "newgid" => user("1000", Some(1234), false, AccountKind::User),
             "group" => user("1000", Some(1000), false, AccountKind::Group),
             "missing" => Err(Error::AccountMissing),
             _ => Err(Error::Identity),
@@ -316,6 +443,10 @@ mod tests {
             assert!(config.dashboard_listen().is_none());
             assert!(config.revalidate(&layout, &resolver).is_ok());
             assert_eq!(
+                config.linux_owner_preflight(&layout, &resolver).err(),
+                Some(ExecutionUnavailable::ServiceReconfigurationRequired)
+            );
+            assert_eq!(
                 config.execution_preflight(&layout, &resolver),
                 Err(crate::service::preflight::ExecutionUnavailable::OwnerSessionAbsent)
             );
@@ -334,6 +465,144 @@ mod tests {
             both(Platform::Linux, &distinct, &resolver),
             [Ok(()), Ok(())]
         );
+    }
+
+    #[test]
+    fn linux_owner_setup_binds_login_uid_and_gid_across_config_reads() {
+        let layout = Layout::for_test(Platform::Linux);
+        let resolver = Script::new(login);
+        let agents = [("test".into(), "a".repeat(64))];
+        let configured = ServiceConfig::from_linux_owner_request(
+            &request("owner", "reader", &[], &agents),
+            &layout,
+            &resolver,
+        )
+        .unwrap();
+        let bytes = configured.serialized(false).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            value["owner"],
+            serde_json::json!({
+                "identity": "1000",
+                "linux_account": { "login": "owner", "primary_gid": 1000 }
+            })
+        );
+        for config in [
+            ServiceConfig::parse(&bytes, &layout, &resolver).unwrap(),
+            ServiceConfig::parse_inventory(&bytes, &layout, &resolver).unwrap(),
+        ] {
+            assert_eq!(config.client_identity(), "1001");
+            let credential = config.linux_owner_preflight(&layout, &resolver).unwrap();
+            assert_eq!((credential.uid(), credential.primary_gid()), (1000, 1000));
+            assert_eq!(
+                config.execution_preflight(&layout, &resolver),
+                Err(ExecutionUnavailable::OwnerSessionAbsent)
+            );
+        }
+    }
+
+    #[test]
+    fn linux_owner_preflight_refuses_drift_at_runtime_and_config_load() {
+        struct ChangedOwner<'a>(&'a str);
+        impl Resolver for ChangedOwner<'_> {
+            fn account(&self, name: &str) -> Result<Account, Error> {
+                login(name)
+            }
+            fn linux_owner_account(&self, name: &str) -> Result<Account, Error> {
+                assert_eq!(name, "owner");
+                login(self.0)
+            }
+            fn workspace_safe(&self, _: &str) -> Result<bool, Error> {
+                Ok(true)
+            }
+        }
+        let layout = Layout::for_test(Platform::Linux);
+        let mut value = owner_value("1000");
+        value["owner"]["linux_account"] =
+            serde_json::json!({ "login": "owner", "primary_gid": 1000 });
+        let bytes = serde_json::to_vec(&value).unwrap();
+        let config = ServiceConfig::parse_inventory(&bytes, &layout, &Script::new(login)).unwrap();
+        for (observed, expected) in [
+            ("reader", ExecutionUnavailable::AccountIdentityChanged),
+            ("newgid", ExecutionUnavailable::AccountIdentityChanged),
+            ("root", ExecutionUnavailable::PreflightFailed),
+            ("rootgid", ExecutionUnavailable::PreflightFailed),
+            ("maxgid", ExecutionUnavailable::PreflightFailed),
+            ("nogroup", ExecutionUnavailable::PreflightFailed),
+            ("group", ExecutionUnavailable::PreflightFailed),
+            ("missing", ExecutionUnavailable::AccountMissing),
+            ("nss-mismatch", ExecutionUnavailable::PreflightFailed),
+        ] {
+            let resolver = ChangedOwner(observed);
+            assert_eq!(
+                config.linux_owner_preflight(&layout, &resolver).err(),
+                Some(expected),
+                "{observed}"
+            );
+            assert_eq!(config.revalidate(&layout, &resolver), Err(Error::Identity));
+            assert_eq!(
+                both(Platform::Linux, &value, &resolver),
+                [Err(Error::Identity), Err(Error::Identity)]
+            );
+        }
+    }
+
+    #[test]
+    fn linux_owner_binding_is_closed_and_only_valid_for_linux_owner() {
+        let resolver = Script::new(login);
+        let mut value = owner_value("1000");
+        for binding in [
+            serde_json::Value::Null,
+            serde_json::json!({ "login": "owner" }),
+            serde_json::json!({ "login": "owner", "primary_gid": 1000, "extra": true }),
+        ] {
+            value["owner"]["linux_account"] = binding;
+            assert_eq!(
+                both(Platform::Linux, &value, &resolver),
+                [Err(Error::Config); 2]
+            );
+        }
+        for binding in [
+            serde_json::json!({ "login": "owner", "primary_gid": 0 }),
+            serde_json::json!({ "login": "owner", "primary_gid": u32::MAX }),
+            serde_json::json!({ "login": "1000", "primary_gid": 1000 }),
+            serde_json::json!({ "login": "owner:extra", "primary_gid": 1000 }),
+        ] {
+            value["owner"]["linux_account"] = binding;
+            assert_eq!(
+                both(Platform::Linux, &value, &resolver),
+                [Err(Error::Identity); 2]
+            );
+        }
+        assert_eq!(resolver.calls.get(), 0);
+
+        let binding = serde_json::json!({ "login": "owner", "primary_gid": 1000 });
+        value["owner"]["linux_account"] = binding.clone();
+        value["rights"] = "admin".into();
+        assert_eq!(
+            both(Platform::Linux, &value, &resolver),
+            [Err(Error::Rights); 2]
+        );
+
+        let mut windows = super::super::tests::windows_fixture();
+        windows.as_object_mut().unwrap().remove("build_account");
+        windows["owner"] = serde_json::json!({
+            "identity": windows["client"]["identity"],
+            "linux_account": binding
+        });
+        assert_eq!(
+            both(Platform::Windows, &windows, &resolver),
+            [Err(Error::Config); 2]
+        );
+        assert_eq!(resolver.calls.get(), 0);
+
+        let layout = Layout::for_test(Platform::Linux);
+        let dedicated = super::super::tests::parse(fixture(), &FakeResolver::default()).unwrap();
+        assert_eq!(
+            dedicated.linux_owner_preflight(&layout, &resolver).err(),
+            Some(ExecutionUnavailable::NotConfigured)
+        );
+        assert_eq!(resolver.calls.get(), 0);
     }
 
     #[test]

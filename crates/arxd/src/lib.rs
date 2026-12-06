@@ -6,6 +6,7 @@ pub mod exec;
 pub mod http;
 pub mod local;
 mod mcp;
+mod owner_exec;
 mod security;
 pub mod service;
 pub mod store;

@@ -35,6 +35,63 @@ fn independent_owned_domains_keep_distinct_monotone_runner_flags() {
     assert!(runners[0].cleanup_residue());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_owner_group_validates_held_parent_after_path_substitution() {
+    use std::{
+        fs::{self, File, Permissions},
+        os::{
+            fd::AsFd,
+            unix::fs::{MetadataExt, PermissionsExt, symlink},
+        },
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+    let configured = dir.path().join("runs");
+    let moved = dir.path().join("original");
+    fs::create_dir(&configured).unwrap();
+    fs::set_permissions(&configured, Permissions::from_mode(0o700)).unwrap();
+    let held = File::open(&configured).unwrap();
+    let original = held.metadata().unwrap();
+
+    fs::rename(&configured, &moved).unwrap();
+    symlink("missing", &configured).unwrap();
+    assert_eq!(
+        fs::read_link(&configured).unwrap(),
+        PathBuf::from("missing")
+    );
+    assert!(!configured.try_exists().unwrap());
+    let renamed = fs::metadata(&moved).unwrap();
+    assert_eq!(
+        (renamed.dev(), renamed.ino()),
+        (original.dev(), original.ino())
+    );
+
+    let mut config = super::tests::config();
+    config.cgroup_parent = Some(configured);
+    let residue = Arc::new(AtomicBool::new(false));
+    let create = |held| {
+        cgroup::Group::create(
+            cgroup::Parent {
+                config: &config,
+                held,
+            },
+            residue.clone(),
+        )
+        .err()
+    };
+    assert_eq!(
+        create(Some(held.as_fd())),
+        Some(ExecError::Unavailable(
+            "cgroup parent must be protected root-owned cgroup2"
+        ))
+    );
+    assert!(matches!(create(None), Some(ExecError::OperatingSystem(_))));
+    assert!(fs::read_dir(&moved).unwrap().next().is_none());
+    assert!(!residue.load(Ordering::Acquire));
+}
+
 #[test]
 fn cleanup_source_pins_release_sites_and_legacy_errno_order() {
     // A portable source guard, not evidence of Linux syscall behavior.
@@ -85,19 +142,69 @@ fn cleanup_source_pins_release_sites_and_legacy_errno_order() {
     assert!(source.contains(
         "if !self.kill_and_confirm() {\n            self.residue.store(true, Ordering::Release);"
     ));
-    let unix = include_str!("unix.rs");
-    assert!(unix.contains("#[cfg(target_os = \"linux\")] residue: Arc<AtomicBool>"));
-    assert!(unix.contains("Group::create(c, residue)"));
+    let unix = include_str!("unix.rs")
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap();
+    assert_unix_residue_forwarding(unix);
     let runner = include_str!("mod.rs").split("#[cfg(test)]").next().unwrap();
     assert_eq!(runner.matches("self.residue.clone()").count(), 1);
     assert_eq!(
         runner.matches("Arc::new(AtomicBool::new(false))").count(),
         1
     );
-    let unix = unix.split("#[cfg(test)]").next().unwrap();
-    assert_eq!(unix.matches("residue").count(), 2);
     for production in [runner, unix, source] {
         let compact: String = production.split_whitespace().collect();
         assert!(!compact.contains(".store(false,"));
     }
+}
+
+fn assert_unix_residue_forwarding(unix: &str) {
+    let unix_compact: String = unix.split_whitespace().collect();
+    let (_, legacy) = unix_compact.split_once("pub(super)fnrun(").unwrap();
+    let (legacy, owner) = legacy.split_once("fnrun_linux_owner_observed(").unwrap();
+    let (owner, shared) = owner.split_once("fnrun_with_workspace(").unwrap();
+    let (shared, _) = shared.split_once("fnnonblocking(").unwrap();
+    for (function, signature) in [("run", legacy), ("run_with_workspace", shared)] {
+        let (parameters, _) = signature
+            .split_once(")->Result<RunResult,RunFailure>{")
+            .unwrap();
+        assert_eq!(
+            parameters
+                .matches("#[cfg(target_os=\"linux\")]residue:Arc<AtomicBool>,")
+                .count(),
+            1,
+            "{function} must take the Linux residue flag"
+        );
+    }
+    assert_eq!(
+        legacy
+            .matches(concat!(
+                "run_with_workspace(c,s,cancel,shutdown,caller_shutdown,",
+                "#[cfg(target_os=\"linux\")]residue,#[cfg(target_os=\"linux\")]None,)"
+            ))
+            .count(),
+        1,
+        "legacy execution must forward the incoming flag without owner context"
+    );
+    assert_eq!(
+        owner
+            .matches(concat!(
+                "run_with_workspace(&self.config,spec,cancel,&self.shutdown,Some(shutdown),",
+                "self.residue.clone(),Some(OwnerRun{workspace:target.0,runs:target.1,",
+                "observed,environment:invocation.environment,}),)"
+            ))
+            .count(),
+        1,
+        "owner execution must forward the runner flag with owner context"
+    );
+    assert_eq!(unix_compact.matches("Group::create(").count(), 1);
+    assert_eq!(
+        shared
+            .matches("letgroup=super::cgroup::Group::create(c,residue)")
+            .count(),
+        1,
+        "shared group creation must take the forwarded flag"
+    );
+    assert_eq!(unix.matches("residue").count(), 5);
 }

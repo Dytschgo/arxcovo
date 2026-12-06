@@ -1,5 +1,10 @@
 use super::output::Capture;
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::owner_exec::{
+    LinuxOwnerInvocation, LinuxOwnerObservation, LinuxOwnerPhase, LinuxOwnerRunFailure,
+    workspace as owner_workspace,
+};
 use std::{
     ffi::CString,
     io::Read,
@@ -131,6 +136,10 @@ fn account(c: &OwnerConfig) -> Result<Vec<OwnedFd>, RunFailure> {
             ExecError::Unavailable("dedicated account-named primary group required"),
         ));
     }
+    private_roots(c)
+}
+
+fn private_roots(c: &OwnerConfig) -> Result<Vec<OwnedFd>, RunFailure> {
     // Private roots must be actual root-owned no-follow directories, inaccessible
     // to group/other. Owner configuration must enumerate all private roots.
     let mut private_roots = Vec::new();
@@ -159,12 +168,137 @@ pub(super) fn run(
     caller_shutdown: Option<&Cancellation>,
     #[cfg(target_os = "linux")] residue: Arc<AtomicBool>,
 ) -> Result<RunResult, RunFailure> {
+    run_with_workspace(
+        c,
+        s,
+        cancel,
+        shutdown,
+        caller_shutdown,
+        #[cfg(target_os = "linux")]
+        residue,
+        #[cfg(target_os = "linux")]
+        None,
+    )
+}
+
+#[cfg(target_os = "linux")]
+impl Runner {
+    /// The installed owner adapter must reverify local account custody here
+    /// through its admission check. This path always clears supplementary groups.
+    pub(crate) fn run_linux_owner(
+        &self,
+        target: (&owner_workspace::Workspace, BorrowedFd<'_>),
+        spec: &RunSpec,
+        cancel: &Cancellation,
+        shutdown: &Cancellation,
+        invocation: LinuxOwnerInvocation<'_>,
+    ) -> Result<RunResult, LinuxOwnerRunFailure> {
+        let mut observed = LinuxOwnerObservation::default();
+        let result = self.run_linux_owner_observed(
+            target,
+            spec,
+            cancel,
+            shutdown,
+            invocation,
+            &mut observed,
+        );
+        result.map_err(|failure| LinuxOwnerRunFailure {
+            phase: failure.phase,
+            observed,
+        })
+    }
+
+    fn run_linux_owner_observed(
+        &self,
+        target: (&owner_workspace::Workspace, BorrowedFd<'_>),
+        spec: &RunSpec,
+        cancel: &Cancellation,
+        shutdown: &Cancellation,
+        invocation: LinuxOwnerInvocation<'_>,
+        observed: &mut LinuxOwnerObservation,
+    ) -> Result<RunResult, RunFailure> {
+        validate_phased_spec(spec)
+            .map_err(|error| RunFailure::new(RunError::NotStarted(NotStarted::Invalid), error))?;
+        let valid = match invocation.phase {
+            LinuxOwnerPhase::Qualification => {
+                invocation.environment.is_empty()
+                    && spec.arguments == ["tool-probe"]
+                    && spec.cwd.as_os_str().is_empty()
+            }
+            LinuxOwnerPhase::Workload => invocation.environment == &self.config.environment,
+        };
+        if !valid {
+            return Err(RunFailure::new(
+                RunError::NotStarted(NotStarted::Invalid),
+                ExecError::Invalid("owner invocation or environment"),
+            ));
+        }
+        run_with_workspace(
+            &self.config,
+            spec,
+            cancel,
+            &self.shutdown,
+            Some(shutdown),
+            self.residue.clone(),
+            Some(OwnerRun {
+                workspace: target.0,
+                runs: target.1,
+                observed,
+                environment: invocation.environment,
+            }),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct OwnerRun<'a> {
+    workspace: &'a owner_workspace::Workspace,
+    runs: BorrowedFd<'a>,
+    observed: &'a mut LinuxOwnerObservation,
+    environment: &'a BTreeMap<String, String>,
+}
+
+fn run_with_workspace(
+    c: &OwnerConfig,
+    s: &RunSpec,
+    cancel: &Cancellation,
+    shutdown: &Cancellation,
+    caller_shutdown: Option<&Cancellation>,
+    #[cfg(target_os = "linux")] residue: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")] owner: Option<OwnerRun<'_>>,
+) -> Result<RunResult, RunFailure> {
     if crate::unix_ffi::real_uid() != 0 || crate::unix_ffi::effective_uid() != 0 {
         return Err(RunFailure::new(
             RunError::NotStarted(NotStarted::ServiceIdentity),
             ExecError::Unavailable("root service identity required; no owner fallback"),
         ));
     }
+    #[cfg(target_os = "linux")]
+    let (owner_workspace, mut owner_observed, environment, owner_runs) =
+        owner.map_or((None, None, &c.environment, None), |owner| {
+            (
+                Some(owner.workspace),
+                Some(owner.observed),
+                owner.environment,
+                Some(owner.runs),
+            )
+        });
+    #[cfg(target_os = "linux")]
+    if owner_runs.is_some() && crate::unix_ffi::effective_gid() != 0 {
+        return Err(RunFailure::new(
+            RunError::NotStarted(NotStarted::ServiceIdentity),
+            ExecError::Unavailable("root service group required"),
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    let environment = &c.environment;
+    #[cfg(target_os = "linux")]
+    let private_roots = if owner_workspace.is_some() {
+        private_roots(c)?
+    } else {
+        account(c)?
+    };
+    #[cfg(target_os = "macos")]
     let private_roots = account(c)?;
     if let Some(failure) = recheck(
         cancel.is_cancelled(),
@@ -212,19 +346,27 @@ pub(super) fn run(
         max as i32
     };
     #[cfg(target_os = "linux")]
-    let group = super::cgroup::Group::create(c, residue)
-        .map_err(|e| RunFailure::new(RunError::NotStarted(NotStarted::Containment), e))?;
-    #[cfg(target_os = "linux")]
-    let procs_fd = group.procs.as_raw_fd();
+    let (group, procs_fd) = {
+        let c = super::cgroup::Parent {
+            config: c,
+            held: owner_runs,
+        };
+        let group = super::cgroup::Group::create(c, residue)
+            .map_err(|e| RunFailure::new(RunError::NotStarted(NotStarted::Containment), e))?;
+        let procs_fd = group.procs.as_raw_fd();
+        (group, procs_fd)
+    };
     let (mut observer, reporter) = UnixStream::pair()
         .map_err(|e| RunFailure::os(RunError::NotStarted(NotStarted::Resource), e))?;
     let report_fd = reporter.as_raw_fd();
     let (uid, gid) = (c.uid, c.gid);
+    #[cfg(target_os = "linux")]
+    let owner_workspace = owner_workspace.map(owner_workspace::Workspace::observation);
     let mut command = Command::new(&s.executable);
     command
         .args(&s.arguments)
         .env_clear()
-        .envs(&c.environment)
+        .envs(environment)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -274,7 +416,7 @@ pub(super) fn run(
                 }
             }
             // Use setgroups rather than initgroups (NSS/allocator unsafe after fork).
-            // Account membership was resolved and rejected unless exactly pinned gid.
+            // Dedicated account policy also checks group membership before spawn.
             if libc::setgroups(0, std::ptr::null()) != 0 {
                 return Err(errno());
             }
@@ -323,7 +465,10 @@ pub(super) fn run(
             #[cfg(target_os = "macos")]
             let directory = walk(&cwd)?;
             #[cfg(target_os = "linux")]
-            let directory = workspace_cwd(&workspace_path, &relative_cwd)?;
+            let directory = match owner_workspace {
+                Some(pin) => pin.cwd(&workspace_path, &relative_cwd, uid)?,
+                None => workspace_cwd(&workspace_path, &relative_cwd)?,
+            };
             if libc::fchdir(directory.as_raw_fd()) != 0 {
                 return Err(errno());
             }
@@ -361,6 +506,10 @@ pub(super) fn run(
         #[cfg(target_os = "linux")]
         group,
     };
+    #[cfg(target_os = "linux")]
+    if let Some(observed) = owner_observed.as_deref_mut() {
+        observed.boundary = Some(boundary);
+    }
     let mut observation = [0u8; 8];
     observer
         .read_exact(&mut observation)
@@ -377,7 +526,19 @@ pub(super) fn run(
         observation[6],
         observation[7],
     ]);
-    if observed_uid != uid || observed_gid != gid {
+    #[cfg(target_os = "linux")]
+    if let Some(observed) = owner_observed.as_deref_mut() {
+        observed.identity = Some(ObservedIdentity {
+            uid: observed_uid,
+            gid: observed_gid,
+            daemon_was_root: true,
+        });
+    }
+    #[cfg(target_os = "linux")]
+    let dedicated = owner_workspace.is_none();
+    #[cfg(target_os = "macos")]
+    let dedicated = true;
+    if dedicated && (observed_uid != uid || observed_gid != gid) {
         return Err(RunFailure::new(
             RunError::AfterSpawn,
             ExecError::Unavailable("child identity attestation mismatch"),
@@ -414,6 +575,10 @@ pub(super) fn run(
         }
         std::thread::sleep(Duration::from_millis(5));
     };
+    #[cfg(target_os = "linux")]
+    if let Some(observed) = owner_observed.as_deref_mut() {
+        observed.outcome = Some(outcome);
+    }
     let cleaned = guard.kill_tree();
     // Bounded reaping: a task stuck in uninterruptible kernel sleep must not hang
     // daemon shutdown. Never report tree cleanup confirmed in that case.
@@ -428,18 +593,25 @@ pub(super) fn run(
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+    let exit_code = status.and_then(|x| x.code());
+    let cleanup = cleaned && status.is_some();
+    #[cfg(target_os = "linux")]
+    if let Some(observed) = owner_observed {
+        observed.exit_code = exit_code;
+        observed.cleanup = Some(cleanup);
+    }
     drain(&mut out, &mut stdout).map_err(|e| RunFailure::os(RunError::AfterSpawn, e))?;
     drain(&mut err, &mut stderr).map_err(|e| RunFailure::os(RunError::AfterSpawn, e))?;
     Ok(RunResult {
         outcome,
-        exit_code: status.and_then(|x| x.code()),
+        exit_code,
         identity: ObservedIdentity {
             uid: observed_uid,
             gid: observed_gid,
             daemon_was_root: true,
         },
         tree_boundary: boundary,
-        tree_cleanup_confirmed: cleaned && status.is_some(),
+        tree_cleanup_confirmed: cleanup,
         stdout: stdout.finish(),
         stderr: stderr.finish(),
     })
@@ -549,37 +721,11 @@ fn exited_without_reaping(pid: u32) -> std::io::Result<bool> {
 
 #[cfg(target_os = "linux")]
 fn workspace_cwd(root: &std::ffi::CStr, relative: &std::ffi::CStr) -> std::io::Result<OwnedFd> {
-    #[repr(C)]
-    struct OpenHow {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
-    }
-    let open = |fd: i32, path: &std::ffi::CStr, resolve: u64| {
-        let how = OpenHow {
-            flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
-            mode: 0,
-            resolve,
-        };
-        let raw = unsafe {
-            libc::syscall(
-                libc::SYS_openat2,
-                fd,
-                path.as_ptr(),
-                &how,
-                std::mem::size_of::<OpenHow>(),
-            )
-        };
-        if raw < 0 {
-            Err(errno())
-        } else {
-            Ok(unsafe { OwnedFd::from_raw_fd(raw as i32) })
-        }
-    };
     // No symlinks/magiclinks while opening owner root; then atomic beneath
     // resolution for cwd. Kernel EAGAIN/ENOSYS is a refusal, never a fallback.
-    let root = open(libc::AT_FDCWD, root, 0x04)?;
-    open(root.as_raw_fd(), relative, 0x04 | 0x08)
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let root = owner_workspace::open_workspace(libc::AT_FDCWD, root, flags, 0x04)?;
+    owner_workspace::open_workspace(root.as_raw_fd(), relative, flags, 0x04 | 0x08)
 }
 
 #[cfg(target_os = "linux")]

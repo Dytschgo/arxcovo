@@ -7,7 +7,7 @@ use std::{
     fs::File,
     io::{self, Read},
     mem::MaybeUninit,
-    os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd},
 };
 
 const TEXT_MAX: usize = 4096;
@@ -17,6 +17,27 @@ const DIR_FLAGS: i32 = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | l
 // NONBLOCK prevents a substituted FIFO from hanging before fstat rejects it.
 const FILE_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
 pub(crate) struct Dir(OwnedFd);
+impl Dir {
+    pub(crate) fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+
+    pub(crate) fn read_only(&self) -> FsResult<bool> {
+        let mut stat = MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: fstatvfs initializes the record only on success.
+        unsafe {
+            if libc::fstatvfs(self.0.as_raw_fd(), stat.as_mut_ptr()) != 0 {
+                return Err(last());
+            }
+            Ok(stat.assume_init().f_flag & libc::ST_RDONLY != 0)
+        }
+    }
+
+    pub(crate) fn inode(&self) -> FsResult<(u64, u64)> {
+        let stat = crate::unix_ffi::fstat(self.0.as_fd()).map_err(error)?;
+        Ok((stat.st_dev, stat.st_ino))
+    }
+}
 pub(crate) struct LinuxFs {
     uid: u32,
     proc_magic: u64,
@@ -61,14 +82,13 @@ fn open(parent: i32, name: &CStr, flags: i32) -> FsResult<OwnedFd> {
 fn facts(fd: i32) -> FsResult<Stat> {
     let mut st = MaybeUninit::<libc::stat>::uninit();
     let mut fs = MaybeUninit::<libc::statfs>::uninit();
-    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
-        return Err(last());
-    }
-    if unsafe { libc::fstatfs(fd, fs.as_mut_ptr()) } != 0 {
-        return Err(last());
-    }
-    let st = unsafe { st.assume_init() };
-    let fs = unsafe { fs.assume_init() };
+    // SAFETY: both records are read only after their initializing call succeeds.
+    let (st, fs) = unsafe {
+        if libc::fstat(fd, st.as_mut_ptr()) != 0 || libc::fstatfs(fd, fs.as_mut_ptr()) != 0 {
+            return Err(last());
+        }
+        (st.assume_init(), fs.assume_init())
+    };
     Ok(Stat {
         uid: st.st_uid,
         mode: st.st_mode,

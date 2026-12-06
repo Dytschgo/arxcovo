@@ -40,6 +40,10 @@ impl Resolver for NativeResolver {
         }
         os::account(value)
     }
+    #[cfg(target_os = "linux")]
+    fn linux_owner_account(&self, login: &str) -> Result<Account, Error> {
+        os::linux_owner_account(login)
+    }
     #[cfg(target_os = "macos")]
     fn revision(&self, value: &str) -> Result<Option<String>, Error> {
         macos::revision(value).map(Some)
@@ -74,6 +78,13 @@ pub struct Observed {
     protection: Protection,
 }
 impl Observed {
+    #[cfg(target_os = "linux")]
+    pub(super) fn linux_stamp(&self) -> std::io::Result<(u64, u64, u32, u32, u32)> {
+        use std::os::unix::fs::MetadataExt;
+        let m = self.file.metadata()?;
+        Ok((m.dev(), m.ino(), m.uid(), m.gid(), m.mode()))
+    }
+
     #[must_use]
     pub fn protection(&self) -> &Protection {
         &self.protection

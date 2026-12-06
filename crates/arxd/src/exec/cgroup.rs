@@ -8,7 +8,7 @@ use std::{
     ffi::CString,
     fs::File,
     io::Read,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -41,15 +41,25 @@ fn text(fd: i32, name: &std::ffi::CStr) -> std::io::Result<String> {
     }
     Ok(s)
 }
+/// Owner execution supplies the same directory object that passed admission.
+pub(super) struct Parent<'a> {
+    pub config: &'a OwnerConfig,
+    pub held: Option<BorrowedFd<'a>>,
+}
+
 impl Group {
-    pub fn create(c: &OwnerConfig, residue: Arc<AtomicBool>) -> Result<Self, ExecError> {
+    pub fn create(parent: Parent<'_>, residue: Arc<AtomicBool>) -> Result<Self, ExecError> {
+        let c = parent.config;
         let path = c.cgroup_parent.as_ref().ok_or(ExecError::Unavailable(
             "verified Linux cgroup delegation required",
         ))?;
         if !super::clean_path(path, true) {
             return Err(ExecError::Invalid("cgroup path"));
         }
-        let parent = trusted_root(path)?;
+        let parent = match parent.held {
+            Some(dir) => dir.try_clone_to_owned()?,
+            None => trusted_root(path)?,
+        };
         let fd = parent.as_raw_fd();
         let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
         let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();

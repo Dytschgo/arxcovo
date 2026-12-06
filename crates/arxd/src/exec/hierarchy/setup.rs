@@ -188,21 +188,42 @@ pub(crate) fn setup<F: CgroupFs + ?Sized>(
     clock: &dyn Clock,
     token: &Cancellation,
 ) -> SetupOutcome {
-    // Never inspect or format a panic payload. No hook replacement here.
-    match catch_unwind(AssertUnwindSafe(|| body(fs, location, clock, token))) {
+    // Never inspect or format a panic payload.
+    match catch_unwind(AssertUnwindSafe(|| {
+        let unit = open_verified_unit(fs, location, token)?;
+        prepare_runs(fs, &unit, clock, token, false).map(|(_, evidence)| evidence)
+    })) {
         Ok(Ok(e)) => SetupOutcome::Ready(e),
         Ok(Err(f)) => SetupOutcome::Unavailable(f),
         Err(_) => SetupOutcome::Unavailable(SetupFailure::Panicked),
     }
 }
-fn open_verified_unit<F: CgroupFs + ?Sized>(
+
+/// The owner mechanism has already opened and retained these two objects.
+/// Return the very runs handle used for setup, even if its name changes.
+pub(crate) fn setup_fresh<F: CgroupFs + ?Sized>(
+    fs: &F,
+    location: &Location,
+    unit: &F::Dir,
+    supervisor: &F::Dir,
+    clock: &dyn Clock,
+    token: &Cancellation,
+) -> Result<F::Dir, SetupFailure> {
+    catch_unwind(AssertUnwindSafe(|| {
+        verify_membership(fs, location, token)?;
+        check(trusted(fs, unit), SetupFailure::Unit)?;
+        verify_unit(fs, unit, Some(supervisor), token)?;
+        prepare_runs(fs, unit, clock, token, true).map(|(runs, _)| runs)
+    }))
+    .unwrap_or(Err(SetupFailure::Panicked))
+}
+
+fn verify_membership<F: CgroupFs + ?Sized>(
     fs: &F,
     location: &Location,
     token: &Cancellation,
-) -> Result<F::Dir, SetupFailure> {
-    use SetupFailure::{
-        Delegation, EnableUnit, Hardening, Identity, Locate, Root, Supervisor, Unit, UnitState,
-    };
+) -> Result<(), SetupFailure> {
+    use SetupFailure::{Hardening, Identity, Locate};
     stopped(token)?;
     let status = fs.proc_status().map_err(|_| Hardening)?;
     check(
@@ -218,7 +239,16 @@ fn open_verified_unit<F: CgroupFs + ?Sized>(
         proc.magic == PROC_MAGIC && located.unit_components() == location.unit_components(),
         Locate,
     )?;
-    stopped(token)?;
+    stopped(token)
+}
+
+fn open_verified_unit<F: CgroupFs + ?Sized>(
+    fs: &F,
+    location: &Location,
+    token: &Cancellation,
+) -> Result<F::Dir, SetupFailure> {
+    use SetupFailure::{Root, Unit};
+    verify_membership(fs, location, token)?;
     let root = fs.open_root().map_err(|_| Root)?;
     check(trusted(fs, &root), Root)?;
     stopped(token)?;
@@ -230,44 +260,65 @@ fn open_verified_unit<F: CgroupFs + ?Sized>(
             .map_err(|_| Unit)?;
         check(trusted(fs, &unit), Unit)?;
     }
-    check(
-        fs.xattr_delegate(&unit).map_err(|_| Delegation)?.as_deref() == Some(b"1"),
-        Delegation,
-    )?;
-    check(
-        domain(fs, &unit) && empty_procs(fs, &unit) && controllers(fs, &unit, "cgroup.controllers"),
-        UnitState,
-    )?;
-    let supervisor = fs
-        .open_child(&unit, b"supervisor")
-        .map_err(|_| Supervisor)?;
-    check(trusted(fs, &supervisor), Supervisor)?;
-    let own = fs.pid().map_err(|_| Supervisor)?;
-    check(
-        text(fs, &supervisor, "cgroup.procs").and_then(|s| parse::pids(&s)) == Some(vec![own]),
-        Supervisor,
-    )?;
-    stopped(token)?;
-    check(enable(fs, &unit), EnableUnit)?;
+    verify_unit(fs, &unit, None, token)?;
     Ok(unit)
 }
 
-fn body<F: CgroupFs + ?Sized>(
+fn verify_unit<F: CgroupFs + ?Sized>(
     fs: &F,
-    location: &Location,
+    unit: &F::Dir,
+    held_supervisor: Option<&F::Dir>,
+    token: &Cancellation,
+) -> Result<(), SetupFailure> {
+    use SetupFailure::{Delegation, Supervisor, UnitState};
+    check(
+        fs.xattr_delegate(unit).map_err(|_| Delegation)?.as_deref() == Some(b"1"),
+        Delegation,
+    )?;
+    check(
+        domain(fs, unit) && empty_procs(fs, unit) && controllers(fs, unit, "cgroup.controllers"),
+        UnitState,
+    )?;
+    let opened;
+    let supervisor = if let Some(held) = held_supervisor {
+        held
+    } else {
+        opened = fs.open_child(unit, b"supervisor").map_err(|_| Supervisor)?;
+        &opened
+    };
+    check(trusted(fs, supervisor), Supervisor)?;
+    let own = fs.pid().map_err(|_| Supervisor)?;
+    check(
+        text(fs, supervisor, "cgroup.procs").and_then(|s| parse::pids(&s)) == Some(vec![own]),
+        Supervisor,
+    )?;
+    stopped(token)
+}
+
+fn prepare_runs<F: CgroupFs + ?Sized>(
+    fs: &F,
+    unit: &F::Dir,
     clock: &dyn Clock,
     token: &Cancellation,
-) -> Result<SetupEvidence, SetupFailure> {
+    fresh_only: bool,
+) -> Result<(F::Dir, SetupEvidence), SetupFailure> {
     use SetupFailure::{
-        EnableRuns, KillInterface, KillTimeout, LeafRemoval, LeafStructure, Postcondition, Runs,
-        VerifyFailed,
+        EnableRuns, EnableUnit, KillInterface, KillTimeout, LeafRemoval, LeafStructure,
+        Postcondition, Runs, VerifyFailed,
     };
-    let unit = open_verified_unit(fs, location, token)?;
+    check(enable(fs, unit), EnableUnit)?;
     stopped(token)?;
-    let created = fs.mkdir_runs(&unit).map_err(|_| Runs)? == Created::Created;
-    let runs = fs.open_child(&unit, b"runs").map_err(|_| Runs)?;
+    let created = fs.mkdir_runs(unit).map_err(|_| Runs)? == Created::Created;
+    // A competing creation is no more trusted than a pre-existing subtree.
+    check(created || !fresh_only, Runs)?;
+    let runs = fs.open_child(unit, b"runs").map_err(|_| Runs)?;
     check(
         trusted(fs, &runs) && domain(fs, &runs) && empty_procs(fs, &runs),
+        Runs,
+    )?;
+    check(
+        !fresh_only
+            || (empty_events(fs, &runs) && children(fs, &runs).is_some_and(|c| c.is_empty())),
         Runs,
     )?;
     stopped(token)?;
@@ -287,6 +338,7 @@ fn body<F: CgroupFs + ?Sized>(
     }
     stopped(token)?;
     let leaves = children(fs, &runs).ok_or(LeafStructure)?;
+    check(!fresh_only || leaves.is_empty(), LeafStructure)?;
     for name in &leaves {
         stopped(token)?;
         check(parse::leaf_name(name), LeafStructure)?;
@@ -320,10 +372,13 @@ fn body<F: CgroupFs + ?Sized>(
         Postcondition,
     )?;
     stopped(token)?;
-    Ok(SetupEvidence {
-        leaves_removed: u8::try_from(leaves.len()).unwrap_or(u8::MAX),
-        runs_created: created,
-        unit_written: true,
-        runs_written: true,
-    })
+    Ok((
+        runs,
+        SetupEvidence {
+            leaves_removed: u8::try_from(leaves.len()).unwrap_or(u8::MAX),
+            runs_created: created,
+            unit_written: true,
+            runs_written: true,
+        },
+    ))
 }

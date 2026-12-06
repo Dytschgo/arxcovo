@@ -12,7 +12,7 @@ use std::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Dir(usize);
+pub(crate) struct Dir(pub(crate) usize);
 struct Node {
     parent: Option<usize>,
     children: BTreeMap<Vec<u8>, usize>,
@@ -66,7 +66,7 @@ struct Model {
     killing: Option<(usize, usize)>,
     panic_remove: bool,
 }
-struct Fake(RefCell<Model>);
+pub(crate) struct Fake(RefCell<Model>);
 fn op(kind: &'static str, dir: usize, name: &[u8]) -> Op {
     Op {
         kind,
@@ -125,7 +125,7 @@ impl Model {
     }
 }
 impl Fake {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut m = Model {
             nodes: vec![Node::new(None)],
             log: vec![],
@@ -163,6 +163,78 @@ impl Fake {
             return Err(*error);
         }
         f(&mut m)
+    }
+    pub(crate) fn owner_mutations(&self) -> (usize, bool) {
+        let m = self.0.borrow();
+        let mut writes = m
+            .log
+            .iter()
+            .filter(|o| ["write", "mkdir", "rmdir"].contains(&o.kind));
+        (
+            writes.clone().count(),
+            writes.any(|o| o.name == b"cgroup.kill"),
+        )
+    }
+
+    pub(crate) fn owner_swap_unit(&self) -> Dir {
+        let mut m = self.0.borrow_mut();
+        let unit = m.child(0, b"arxd.service");
+        let supervisor = m.child(unit, b"supervisor");
+        m.nodes[supervisor].procs = vec![42];
+        Dir(unit)
+    }
+
+    pub(crate) fn owner_swap_runs(&self) -> Dir {
+        Dir(self.0.borrow_mut().child(1, b"runs"))
+    }
+
+    pub(crate) fn owner_touched(&self, dir: Dir) -> bool {
+        let m = self.0.borrow();
+        m.log.iter().any(|op| {
+            if !["write", "mkdir", "rmdir"].contains(&op.kind) {
+                return false;
+            }
+            let mut node = Some(op.dir);
+            while let Some(id) = node {
+                if id == dir.0 {
+                    return true;
+                }
+                node = m.nodes[id].parent;
+            }
+            false
+        })
+    }
+
+    pub(crate) fn owner_change(&self, edge: &str, shutdown: &Cancellation) {
+        let mut m = self.0.borrow_mut();
+        match edge {
+            "root" => m.identity = (0, 1001),
+            "status" => m.status.bytes = b"NoNewPrivs:\t0\n".to_vec(),
+            "procfs" => m.cgroup.magic = 0,
+            "membership" => m.cgroup.bytes = b"0::/other.service/supervisor\n".to_vec(),
+            "existing" | "replace-runs" => {
+                m.child(1, b"runs");
+            }
+            "compete" => {
+                m.hook = Some(Box::new(|m, op| {
+                    if op.kind == "mkdir" {
+                        m.child(1, b"runs");
+                    }
+                }));
+            }
+            "setup-failure" => m
+                .faults
+                .push((op("ro", 3, b"memory.max"), FsError::Missing)),
+            "setup-stop" => {
+                let token = shutdown.clone();
+                m.hook = Some(Box::new(move |_, op| {
+                    if op.kind == "mkdir" {
+                        token.cancel();
+                    }
+                }));
+            }
+            _ => panic!("unknown owner setup fixture"),
+        }
     }
     fn prepared(&self) -> usize {
         self.0.borrow_mut().child(1, b"runs")
