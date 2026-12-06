@@ -5,6 +5,10 @@
 use super::{RecipeError, UbuntuAssets, UbuntuRecipe};
 use crate::vm::{
     Id,
+    linux_preparation::{
+        Checkpoint, PreparationEffects, PreparationKey, PreparationLeaf, create_checkpointed,
+        preparation_effect,
+    },
     paths::ArtifactPin,
     qemu_img::{CLUSTER, inspect_header_name},
 };
@@ -15,7 +19,6 @@ use std::{
 };
 
 pub(in crate::vm) mod recovery;
-use recovery::{Checkpoint, PreparationJournal, PreparationKey, PreparationLeaf};
 
 const SEED: &str = "cidata.iso";
 const VARS: &str = "vars.fd";
@@ -92,36 +95,33 @@ pub(in crate::vm) struct TestSlot<'a> {
     path: PathBuf,
     directory: File,
     key: PreparationKey,
-    journal: &'a dyn PreparationJournal,
+    journal: &'a dyn PreparationEffects,
 }
 
 impl<'a> TestSlot<'a> {
     pub(in crate::vm) fn create(
         root: &Path,
         key: PreparationKey,
-        journal: &'a dyn PreparationJournal,
+        journal: &'a dyn PreparationEffects,
     ) -> Result<Self, PrepareError> {
         let path = slot_path(root, key.generation)?;
         let parent = recovery::open_directory(root)?;
         let root_id = recovery::identity(&parent)?;
         journal.checkpoint(key, Checkpoint::Root(root_id))?;
 
-        let builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        let builder = {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = builder;
-            builder.mode(0o700);
-            builder
-        };
-        builder.create(&path).map_err(exclusive_create_error)?;
-        let directory = recovery::open_directory(&path)?;
-        let slot_id = recovery::identity(&directory)?;
-        if slot_id.volume != root_id.volume {
-            return Err(PrepareError::Path);
-        }
-        sync_dir(&parent)?;
-        journal.checkpoint(key, Checkpoint::Slot(slot_id))?;
+        let directory = create_checkpointed(journal, key, || {
+            if recovery::identity(&recovery::open_directory(root)?)? != root_id {
+                return Err(PrepareError::Path);
+            }
+            create_slot_directory(&parent, &path)?;
+            let directory = recovery::open_directory(&path)?;
+            let slot_id = recovery::identity(&directory)?;
+            if slot_id.volume != root_id.volume {
+                return Err(PrepareError::Path);
+            }
+            sync_dir(&parent)?;
+            Ok((directory, Checkpoint::Slot(slot_id)))
+        })?;
         Ok(Self {
             path,
             directory,
@@ -131,19 +131,19 @@ impl<'a> TestSlot<'a> {
     }
 
     fn claim_file(&self, role: PreparationLeaf) -> Result<File, PrepareError> {
-        let slot_id = recovery::identity(&self.directory)?;
-        if recovery::identity(&recovery::open_directory(&self.path)?)? != slot_id {
-            return Err(PrepareError::Path);
-        }
-        let file = create_new(&self.directory, &self.path, role)?;
-        let identity = recovery::identity(&file)?;
-        if identity.volume != slot_id.volume {
-            return Err(PrepareError::Path);
-        }
-        sync_dir(&self.directory)?;
-        self.journal
-            .checkpoint(self.key, Checkpoint::Leaf(role, identity))?;
-        Ok(file)
+        create_checkpointed(self.journal, self.key, || {
+            let slot_id = recovery::identity(&self.directory)?;
+            if recovery::identity(&recovery::open_directory(&self.path)?)? != slot_id {
+                return Err(PrepareError::Path);
+            }
+            let file = create_new(&self.directory, &self.path, role)?;
+            let identity = recovery::identity(&file)?;
+            if identity.volume != slot_id.volume {
+                return Err(PrepareError::Path);
+            }
+            sync_dir(&self.directory)?;
+            Ok((file, Checkpoint::Leaf(role, identity)))
+        })
     }
 
     /// Stage the verified Ubuntu TEST recipe as the pinned CIDATA image.
@@ -169,13 +169,12 @@ impl<'a> TestSlot<'a> {
     ) -> Result<PreparedArtifact, PrepareError> {
         verify_pin(expected, bytes, MAX_SEED)?;
         let path = self.path.join(SEED);
-        write_claimed(
-            self.claim_file(PreparationLeaf::Seed)?,
-            bytes,
-            expected,
-            true,
-        )?;
-        sync_dir(&self.directory)?;
+        let seed = self.claim_file(PreparationLeaf::Seed)?;
+        preparation_effect(self.journal, self.key, || {
+            write_claimed(seed, bytes, expected, true)?;
+            sync_dir(&self.directory)?;
+            Ok::<(), PrepareError>(())
+        })?;
         Ok(PreparedArtifact {
             path,
             pin: expected,
@@ -215,16 +214,14 @@ impl<'a> TestSlot<'a> {
         if entry_exists(&disk_path)? || entry_exists(&vars_path)? {
             return Err(PrepareError::Occupied);
         }
-        let claimed_vars = write_claimed(
-            self.claim_file(PreparationLeaf::Vars)?,
-            &vars_bytes,
-            vars.pin,
-            false,
-        )?;
+        let claimed_vars = self.claim_file(PreparationLeaf::Vars)?;
+        let claimed_vars = preparation_effect(self.journal, self.key, || {
+            write_claimed(claimed_vars, &vars_bytes, vars.pin, false)
+        })?;
 
         // Claim the leaf exclusively before letting qemu-img populate it.
         let claimed_disk = self.claim_file(PreparationLeaf::Disk)?;
-        run(&plan)?;
+        preparation_effect(self.journal, self.key, || run(&plan))?;
         let mut disk = open_regular(&disk_path)?;
         if !same_file(&claimed_disk, &disk)? {
             return Err(PrepareError::Path);
@@ -248,8 +245,10 @@ impl<'a> TestSlot<'a> {
         }
         verify_pin(vars.pin, copied_vars, MAX_VARS)?;
         let disk_pin = pin_file(&mut disk, metadata.len())?;
-        claimed_disk.sync_all()?;
-        sync_dir(&self.directory)?;
+        preparation_effect(self.journal, self.key, || {
+            claimed_disk.sync_all()?;
+            sync_dir(&self.directory)
+        })?;
         Ok(PreparedClone {
             backing: PreparedArtifact {
                 path: golden.path,
@@ -320,7 +319,7 @@ impl VerifiedAsset {
     }
 }
 
-fn slot_path(root: &Path, id: Id) -> Result<PathBuf, PrepareError> {
+pub(in crate::vm) fn slot_path(root: &Path, id: Id) -> Result<PathBuf, PrepareError> {
     check_directory(root)?;
     let path = root.join(format!("prepare-{}", hex::encode(id)));
     path_text(&path)?;
@@ -475,6 +474,19 @@ fn exclusive_create_error(error: io::Error) -> PrepareError {
 }
 
 #[cfg(unix)]
+fn create_slot_directory(parent: &File, path: &Path) -> Result<(), PrepareError> {
+    use std::os::{fd::AsFd, unix::ffi::OsStrExt};
+    let leaf = path.file_name().ok_or(PrepareError::Path)?;
+    let leaf = std::ffi::CString::new(leaf.as_bytes()).map_err(|_| PrepareError::Path)?;
+    crate::unix_ffi::mkdirat(parent.as_fd(), &leaf, 0o700).map_err(exclusive_create_error)
+}
+
+#[cfg(windows)]
+fn create_slot_directory(_parent: &File, path: &Path) -> Result<(), PrepareError> {
+    fs::create_dir(path).map_err(exclusive_create_error)
+}
+
+#[cfg(unix)]
 fn create_new(dir: &File, path: &Path, role: PreparationLeaf) -> Result<File, PrepareError> {
     use std::os::fd::AsFd;
     path_text(&path.join(role.name()))?;
@@ -558,4 +570,4 @@ fn pin_file(file: &mut File, limit: u64) -> Result<ArtifactPin, PrepareError> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::vm) mod tests;

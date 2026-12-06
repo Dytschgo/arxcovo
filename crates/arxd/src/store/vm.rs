@@ -16,6 +16,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 mod artifacts;
 mod connection;
 mod ledger;
+pub(crate) mod linux_test;
 mod recovery;
 mod schema;
 
@@ -67,7 +68,7 @@ pub(crate) use recovery::{
 };
 
 // The acceptance ledgers read this declaration from the built source.
-const VM_SCHEMA_VERSION: u32 = 18;
+const VM_SCHEMA_VERSION: u32 = 19;
 
 pub(crate) const MAX_CALLER_PENDING: i64 = 8;
 // One cleanup slot per live instance, shared by expiry and recovery. Cleanup

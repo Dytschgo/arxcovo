@@ -5,152 +5,30 @@ use super::{
     DISK, PrepareError, SEED, VARS, check_directory, check_regular, is_link, open_regular,
     slot_path, sync_dir,
 };
-use crate::vm::{Id, OperationRef, paths::FileIdentity};
+use crate::vm::{
+    Id,
+    linux_preparation::{
+        CleanupClaim, DisposalProgress, ObjectIdentity, PreparationCleanup, PreparationKey,
+        PreparationLeaf, ReleasedPreparation, dispose_checkpointed,
+    },
+    paths::FileIdentity,
+};
 use std::{
     fs::{self, File, OpenOptions},
     io,
     path::Path,
-    time::SystemTime,
 };
-
-/// The operation receipt and its reserved generation. The activity identifies
-/// the worker that the cleanup owner must fence and independently release.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[cfg_attr(test, derive(serde::Deserialize, serde::Serialize))]
-pub(in crate::vm) struct PreparationKey {
-    pub operation: Id,
-    pub activity: i64,
-    pub generation: Id,
-}
-
-impl PreparationKey {
-    pub(in crate::vm) fn from_reservation(operation: OperationRef, generation: Id) -> Self {
-        Self {
-            operation: operation.id,
-            activity: operation.receipt.activity_id,
-            generation,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(test, derive(serde::Deserialize, serde::Serialize))]
-pub(in crate::vm) struct ObjectIdentity {
-    pub volume: u64,
-    pub file: Id,
-    /// Require a birth time for durable custody. Device and inode alone
-    /// can be reused after the original object is unlinked.
-    pub created: SystemTime,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-#[cfg_attr(test, derive(serde::Deserialize, serde::Serialize))]
-pub(in crate::vm) enum PreparationLeaf {
-    Seed,
-    Vars,
-    Disk,
-}
 
 impl PreparationLeaf {
     const ALL: [Self; 3] = [Self::Seed, Self::Vars, Self::Disk];
 
-    pub(super) const fn name(self) -> &'static str {
+    pub(in crate::vm) const fn name(self) -> &'static str {
         match self {
             Self::Seed => SEED,
             Self::Vars => VARS,
             Self::Disk => DISK,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::vm) enum Checkpoint {
-    Root(ObjectIdentity),
-    Slot(ObjectIdentity),
-    Leaf(PreparationLeaf, ObjectIdentity),
-}
-
-/// Only the current reservation writer may commit these checkpoints. Each
-/// call must match the exact operation, worker and generation and persist
-/// the new identity before returning success. A failed update leaves the
-/// charge in place. An unidentified create is never adopted by recovery.
-/// Before the first create, the adapter must bind both disk and VARS
-/// reservations and their enrolled storage to a unique accounting scope
-/// for this key. Scope membership follows allocations across renames and
-/// restarts, including partial creates and open-but-unlinked objects.
-pub(in crate::vm) trait PreparationJournal {
-    fn checkpoint(&self, key: PreparationKey, change: Checkpoint) -> io::Result<()>;
-}
-
-#[derive(Debug, Eq, PartialEq)]
-#[cfg_attr(test, derive(serde::Deserialize, serde::Serialize))]
-pub(in crate::vm) struct RecoveryRecord {
-    pub key: PreparationKey,
-    pub root: ObjectIdentity,
-    pub slot: Option<ObjectIdentity>,
-    /// In seed, VARS, disk order. Only objects identified by the creator.
-    pub leaves: [Option<ObjectIdentity>; 3],
-}
-
-/// One coherent observation of the exact claim, excluding fixed accounting
-/// infrastructure. Empty and sparse objects still count as live objects.
-pub(in crate::vm) struct ClaimAllocation {
-    pub live_objects: usize,
-    pub charged_bytes: u64,
-}
-
-/// Write-ahead disposal progress for the exact released claim. Leaves are
-/// processed in seed, VARS, disk order. The slot intent follows a synced
-/// empty directory. A checkpoint permits absence at that step or earlier.
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
-#[cfg_attr(test, derive(serde::Deserialize, serde::Serialize))]
-pub(in crate::vm) enum DisposalProgress {
-    #[default]
-    NotStarted,
-    Leaf(PreparationLeaf),
-    Slot,
-}
-
-/// A checked-out reservation claim with independent worker and helper
-/// release proof. Its implementation holds exclusive namespace and mount
-/// custody and fences preparation for the lifetime of this guard.
-pub(in crate::vm) trait ReleasedPreparation {
-    fn record(&self) -> &RecoveryRecord;
-    fn progress(&self) -> DisposalProgress;
-
-    /// Prove every survivor belongs to the exclusive accounting scope and
-    /// observe its full live object count and charged bytes under this fence.
-    /// Include allocations outside the named slot and outstanding references.
-    /// Lost enrollment, incomplete accounting, or stale evidence is an error.
-    fn observe_allocation(&self, survivors: &[ObjectIdentity]) -> io::Result<ClaimAllocation>;
-
-    /// Durably advance the exact fenced claim before the next unlink.
-    /// A successful return also updates the progress observed by this guard.
-    fn begin_disposal(&mut self, next: DisposalProgress) -> io::Result<()>;
-
-    /// Keep the scope fenced through one durable transition that releases
-    /// this exact claim and records its terminal receipt.
-    fn settle(self) -> io::Result<()>;
-}
-
-pub(in crate::vm) enum CleanupClaim<F> {
-    Refused,
-    Released(F),
-    Settled(PreparationKey),
-}
-
-/// The native LH-03 adapter must supply the fence from the durable ledger
-/// and designated cleanup owner before native recovery is enabled. It must
-/// revalidate both storage enrollments, verify worker and helper release and
-/// exclude other writers and scope reassignment. Saved intent alone confers
-/// no authority. The adapter must reject legacy or unknown identity encodings.
-pub(in crate::vm) trait PreparationCleanup {
-    type Fence<'a>: ReleasedPreparation
-    where
-        Self: 'a;
-
-    /// Return the exact terminal receipt on replay, even after a lost reply.
-    fn claim_released(&self, key: PreparationKey) -> io::Result<CleanupClaim<Self::Fence<'_>>>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -264,9 +142,12 @@ fn discard_slot(
         .collect();
     verify_allocation(fence, &survivors)?;
     for leaf in present {
-        advance_disposal(fence, leaf.step)?;
-        remove_leaf(&slot, &leaf.path, leaf.identity)?;
-        drop(leaf.file);
+        dispose_checkpointed(fence, leaf.step, || {
+            remove_leaf(&slot, &leaf.path, leaf.identity)?;
+            drop(leaf.file);
+            sync_dir(&slot)?;
+            Ok::<(), PrepareError>(())
+        })?;
     }
     if identity(&open_directory(path)?)? != expected
         || fs::read_dir(path)?.next().transpose()?.is_some()
@@ -274,19 +155,15 @@ fn discard_slot(
         return Err(PrepareError::Occupied);
     }
     sync_dir(&slot)?;
-    advance_disposal(fence, DisposalProgress::Slot)?;
-    remove_directory(parent, path)?;
+    dispose_checkpointed(fence, DisposalProgress::Slot, || {
+        if identity(&open_directory(path)?)? != expected
+            || fs::read_dir(path)?.next().transpose()?.is_some()
+        {
+            return Err(PrepareError::Occupied);
+        }
+        remove_directory(parent, path)
+    })?;
     drop(slot);
-    Ok(())
-}
-
-fn advance_disposal(
-    fence: &mut impl ReleasedPreparation,
-    next: DisposalProgress,
-) -> io::Result<()> {
-    if fence.progress() < next {
-        fence.begin_disposal(next)?;
-    }
     Ok(())
 }
 
@@ -335,7 +212,7 @@ fn check_contents(
     Ok(present)
 }
 
-pub(super) fn open_directory(path: &Path) -> Result<File, PrepareError> {
+pub(in crate::vm) fn open_directory(path: &Path) -> Result<File, PrepareError> {
     check_directory(path)?;
     let mut options = OpenOptions::new();
     directory_options(&mut options);
@@ -362,7 +239,7 @@ fn directory_options(options: &mut OpenOptions) {
     options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
 }
 
-pub(super) fn identity(file: &File) -> io::Result<ObjectIdentity> {
+pub(in crate::vm) fn identity(file: &File) -> io::Result<ObjectIdentity> {
     let id = file_identity(file)?;
     Ok(ObjectIdentity {
         volume: id.volume,

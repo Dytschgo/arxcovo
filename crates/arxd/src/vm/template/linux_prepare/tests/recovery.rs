@@ -1,8 +1,12 @@
 use super::*;
-use crate::vm::template::linux_prepare::recovery::{
-    ClaimAllocation, CleanupClaim, DisposalProgress, InterruptedSlot, ObjectIdentity,
-    PreparationCleanup, RecoveryRecord, ReleasedPreparation, identity, open_directory,
-    recover_interrupted,
+use crate::vm::{
+    linux_preparation::{
+        ClaimAllocation, CleanupClaim, DisposalProgress, ObjectIdentity, PreparationCleanup,
+        PreparationJournal, RecoveryRecord, ReleasedPreparation,
+    },
+    template::linux_prepare::recovery::{
+        InterruptedSlot, identity, open_directory, recover_interrupted,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -149,6 +153,21 @@ impl PreparationJournal for FixtureJournal {
     }
 }
 
+impl PreparationEffects for FixtureJournal {
+    fn effect(
+        &self,
+        key: PreparationKey,
+        run: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let _observer = self.lock()?;
+        let receipt = self.load(key)?.ok_or(io::ErrorKind::PermissionDenied)?;
+        if receipt.released || receipt.settled {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        run()
+    }
+}
+
 fn insert(entry: &mut Option<ObjectIdentity>, identity: ObjectIdentity) -> io::Result<()> {
     if entry.is_some() {
         return Err(io::ErrorKind::AlreadyExists.into());
@@ -288,6 +307,18 @@ impl ReleasedPreparation for FixtureFence<'_> {
             return Err(io::ErrorKind::Interrupted.into());
         }
         Ok(())
+    }
+
+    fn disposal_effect(
+        &mut self,
+        step: DisposalProgress,
+        run: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let receipt = self.current()?;
+        if step == DisposalProgress::NotStarted || step > receipt.disposal {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        run()
     }
 
     fn settle(mut self) -> io::Result<()> {

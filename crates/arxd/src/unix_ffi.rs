@@ -14,6 +14,15 @@ use std::{
     os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
 };
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[path = "unix_ffi_storage.rs"]
+pub(crate) mod storage;
+
 /// Effective user id of the calling process. `geteuid` cannot fail.
 #[must_use]
 pub(crate) fn effective_uid() -> libc::uid_t {
@@ -255,8 +264,7 @@ fn fcntl_result(rc: libc::c_int) -> io::Result<libc::c_int> {
 
 fn initialized(rc: libc::c_int, stat: MaybeUninit<libc::stat>) -> io::Result<libc::stat> {
     if rc == 0 {
-        // SAFETY: the preceding `fstat` or `fstatat` returned success, so it
-        // wrote a complete `stat` into this buffer.
+        // SAFETY: the preceding fstat or fstatat returned success and wrote the complete stat.
         Ok(unsafe { stat.assume_init() })
     } else {
         Err(io::Error::last_os_error())

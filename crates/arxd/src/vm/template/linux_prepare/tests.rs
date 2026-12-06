@@ -12,7 +12,7 @@ const FIRMWARE: &[u8] = b"pinned OVMF variables";
 const GOLDEN: &str = "golden.qcow2";
 const TEMPLATE: &str = "OVMF_VARS.fd";
 
-struct Fixture {
+pub(in crate::vm) struct Fixture {
     _temp: TempDir,
     assets: PathBuf,
     slots: PathBuf,
@@ -22,8 +22,8 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+    pub(in crate::vm) fn new() -> Self {
+        let temp = crate::service::application::tests::private_temp();
         #[cfg(unix)]
         let root = temp.path().canonicalize().unwrap();
         #[cfg(windows)]
@@ -63,11 +63,11 @@ impl Fixture {
         }
     }
 
-    fn golden_asset(&self) -> PinnedAsset<'_> {
+    pub(in crate::vm) fn golden_asset(&self) -> PinnedAsset<'_> {
         self.asset(GOLDEN, Some(self.golden))
     }
 
-    fn vars_asset(&self) -> PinnedAsset<'_> {
+    pub(in crate::vm) fn vars_asset(&self) -> PinnedAsset<'_> {
         self.asset(TEMPLATE, Some(self.vars))
     }
 }
@@ -86,7 +86,7 @@ fn key(generation: Id) -> PreparationKey {
     )
 }
 
-fn limits() -> CloneLimits {
+pub(in crate::vm) fn limits() -> CloneLimits {
     CloneLimits {
         virtual_bytes: VIRTUAL,
         golden_bytes: CLUSTER as u64,
@@ -126,6 +126,12 @@ fn qcow(size: u64, backing: Option<&str>) -> Vec<u8> {
         bytes[136..][..backing.len()].copy_from_slice(backing.as_bytes());
     }
     bytes
+}
+
+pub(in crate::vm) fn write_overlay(plan: &QemuImgCreate) -> io::Result<()> {
+    let argv = plan.args();
+    assert_eq!(fs::metadata(&argv[9])?.len(), 0);
+    fs::write(&argv[9], qcow(VIRTUAL, Some(&argv[8])))
 }
 
 fn reject_run(_: &QemuImgCreate) -> io::Result<()> {

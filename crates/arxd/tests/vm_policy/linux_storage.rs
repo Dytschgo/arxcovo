@@ -338,3 +338,43 @@ fn one_concurrent_clone_fits_the_held_volume_with_durable_staging_charged() {
         CLAIM.staging.cast_signed()
     );
 }
+
+#[test]
+fn interrupted_clone_charge_still_limits_next_linux_test_admission_after_reopen() {
+    let f = Fixture::sealed();
+    let (held, evidence) = observations(VOLUME, f.clock.now().monotonic);
+    let first = admitted(admit_clone(&f, held, evidence, 2, CLAIM));
+    let activity = first.activity_id();
+    drop(first);
+
+    let Fixture {
+        controller,
+        dir,
+        clock,
+    } = f;
+    drop(controller);
+    let controller = VmController::open(dir.path(), VmPolicy::default(), clock.clone()).unwrap();
+    let reopened = Fixture {
+        controller,
+        dir,
+        clock,
+    };
+    assert!(matches!(
+        admit_clone(&reopened, held, evidence, 2, CLAIM),
+        Admission::Existing(Receipt {
+            activity_id,
+            status: Status::Interrupted,
+        }) if activity_id == activity
+    ));
+    refused(
+        &admit_clone(&reopened, held, evidence, 3, CLAIM),
+        Refusal::Disk,
+    );
+    assert_eq!(
+        scalar(
+            reopened.dir.path(),
+            "SELECT sum(persistent + staging) FROM vm_disk_claims"
+        ),
+        (CLAIM.images + CLAIM.metadata + CLAIM.staging).cast_signed()
+    );
+}
