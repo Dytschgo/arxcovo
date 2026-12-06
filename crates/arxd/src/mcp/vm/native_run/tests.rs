@@ -45,11 +45,15 @@ type BoundClone = (
 /// A stopped TEST clone whose clean released pair is bound to a native
 /// workspace. Every later request goes through the closed dispatcher.
 async fn bound_clone(h: &Harness, client: &Client) -> BoundClone {
+    bound_clone_for_recipe(h, client, Controller::windows_recipe_id()).await
+}
+
+async fn bound_clone_for_recipe(h: &Harness, client: &Client, recipe: Id) -> BoundClone {
     let build = call(
         client,
         "vm_template_build",
         json!({
-            "recipe_id":hex::encode(Controller::windows_recipe_id()), "request_id":key(500)
+            "recipe_id":hex::encode(recipe), "request_id":key(500)
         }),
     )
     .await;

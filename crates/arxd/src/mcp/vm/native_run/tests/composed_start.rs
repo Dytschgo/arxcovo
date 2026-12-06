@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "composed_start/framed.rs"]
+mod framed;
+
 /// A known fixture child: a liveness flag stands in for the process and its
 /// Job, and duplex QMP and guest peers answer like the real endpoints.
 struct FixtureLaunch {
@@ -137,8 +140,6 @@ async fn guest_peer(stream: DuplexStream) {
 struct ComposedWorkerInput {
     worker_gate: std::sync::mpsc::Receiver<()>,
     scope: native::Scope,
-    slots: PairSlots,
-    pins: [ArtifactEvidence; 2],
     launch: FixtureLaunch,
     worker_finished: Arc<AtomicBool>,
 }
@@ -153,8 +154,6 @@ fn run_composed_fixture_worker(
     let ComposedWorkerInput {
         worker_gate,
         scope,
-        slots,
-        pins,
         mut launch,
         worker_finished,
     } = input;
@@ -163,16 +162,34 @@ fn run_composed_fixture_worker(
     if worker_gate.recv().is_err() {
         return Ok(());
     }
+    run_owned_fixture_worker(supervisor, runtime, owner, start, scope, false, |proof| {
+        launch.proof = Some(proof);
+        launch
+    })?;
+    worker_finished.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+fn run_owned_fixture_worker<L: LiveLaunch<Proof = Observed>>(
+    supervisor: &Supervisor,
+    runtime: &tokio::runtime::Runtime,
+    owner: &native_run::Run,
+    start: &native_run::Start,
+    scope: native::Scope,
+    clean: bool,
+    fixture: impl FnOnce(Observed) -> L,
+) -> anyhow::Result<()> {
     let target = owner.target();
     supervisor.controller.native_store().transact(|db| {
         native::recovery::record_job(db, scope, target.epoch, fixture_origin(scope))
     })?;
-    launch.proof = Some(Observed {
+    let (slots, pins) = start.active.pair;
+    let mut launch = fixture(Observed {
         target,
         scope,
         slots,
         pins,
-        clean: false,
+        clean,
     });
     let revoked = AtomicBool::new(false);
     let authorize = FixtureAuthorizer {
@@ -204,14 +221,16 @@ fn run_composed_fixture_worker(
                 )
                 .await
         },
-    ))?;
-    worker_finished.store(true, Ordering::SeqCst);
-    Ok(())
+    ))
 }
 
-async fn assert_composed_running_witness(client: &Client, vm: Id, generation: Id, epoch: Id) {
-    let args = json!({"vm_id":hex::encode(vm)});
-    let status = call(client, "vm_get", args).await;
+async fn assert_running_witness(
+    client: &Client,
+    status: &Value,
+    vm: Id,
+    generation: Id,
+    epoch: Id,
+) -> Id {
     assert_eq!(status["state"], "running", "{status}");
     assert_eq!(status["ready"], true, "{status}");
     let witness = &status["native_boot_witness"];
@@ -229,6 +248,8 @@ async fn assert_composed_running_witness(client: &Client, vm: Id, generation: Id
     )
     .await;
     assert_eq!(start["state"], "succeeded", "{start}");
+    assert_eq!(start["vm_id"], hex::encode(vm), "{start}");
+    witness_id
 }
 
 async fn assert_composed_loss_withdrawal_and_fence(
@@ -317,7 +338,7 @@ fn assert_composed_replay_matches(
 async fn composed_start_replays_publishes_after_ping_and_withdraws_on_loss() {
     let mut h = windows_harness().await;
     let client = h.client(0).await;
-    let (vm, slots, pins, scope) = bound_clone(&h, &client).await;
+    let (vm, _, _, scope) = bound_clone(&h, &client).await;
     let supervisor = h.supervisor().clone();
     let (launch_qmp, peer_qmp) = tokio::io::duplex(1024);
     let (launch_guest, peer_guest) = tokio::io::duplex(1024);
@@ -367,8 +388,6 @@ async fn composed_start_replays_publishes_after_ping_and_withdraws_on_loss() {
                     ComposedWorkerInput {
                         worker_gate,
                         scope,
-                        slots,
-                        pins,
                         launch,
                         worker_finished,
                     },
@@ -394,7 +413,8 @@ async fn composed_start_replays_publishes_after_ping_and_withdraws_on_loss() {
     .await;
     assert!(booted.load(Ordering::SeqCst));
     assert!(!teardown.has_entered());
-    assert_composed_running_witness(&client, vm, scope.generation, epoch).await;
+    let status = call(&client, "vm_get", json!({"vm_id":hex::encode(vm)})).await;
+    assert_running_witness(&client, &status, vm, scope.generation, epoch).await;
 
     // The child is lost while teardown is blocked: the read stays unready.
     assert_composed_loss_withdrawal_and_fence(
