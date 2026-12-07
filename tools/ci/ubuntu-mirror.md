@@ -118,11 +118,25 @@ Direct sources still refuse unsupported Ubuntu-domain URIs. Third-party source
 preservation, HOSTS, Kernel endpoint, keyring, signature and Valid-Until checks,
 file guards, rechecks and publication-error behavior remain unchanged.
 Success prints exactly `ubuntu-mirror-updated:N` and `ubuntu-mirror-omitted:M`
-(on separate lines), where M is 0–15 and direct mode reports 0. Refusal prints
-`ubuntu-mirror-refused` followed by a fixed `reason` and bounded `detail` token;
-invalid arguments print only `ubuntu-mirror-arguments`. The detail is an
-accepted exception class name, or `Error` for an unaccepted name, never the
-exception message. No host, source bytes, index or raw error is printed.
+on separate lines and exits 0. M is 0–15 and direct mode reports 0. A refusal
+exits 1 and writes one line to stderr in the form
+`ubuntu-mirror-refused phase=<phase> reason=<reason> detail=<detail>`. Invalid
+arguments print only `ubuntu-mirror-arguments` and exit 2.
+
+A directory enumeration failure reports `phase=source_directory` and
+`reason=filesystem.source_directory_list`. A missing mirror list reports
+`phase=mirror_list_read`, `reason=file.open_error`, and
+`detail=FileNotFoundError`. The same native file guards also serve `source_read`
+and `recheck`. A recheck distinguishes changed
+bytes from changed file identity. The `publish` phase distinguishes temporary
+file creation, staged writes, replacement, and cleanup failures.
+
+Phases and reasons come from fixed tokens. Detail is a fixed built-in exception
+label, `Refusal` for a policy check, or `Error` for an unrecognized exception
+type. Each refusal line is at most 128 ASCII bytes including its newline. It
+contains no paths, hostnames, source content, argument values, or raw error
+messages. The new diagnostics are **unverified on real hardware** on the hosted
+Ubuntu runner.
 
 This is the approved ADR 0021 availability tradeoff: removed hosts are never
 contacted or trusted. If only an omitted host was reachable, installation can
