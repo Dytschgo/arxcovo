@@ -694,6 +694,7 @@ class Campaign:
                        "engine_starts": 0, "leader_kill": 0, "normal_closes": 0}
         self.checkpoints = {}
         self.anchor_diagnostic = None
+        self.reconnect_diagnostic = None
         self.build_diagnostic = None
         self.ledger_diagnostic = {}
         self.identities = None
@@ -717,6 +718,24 @@ class Campaign:
             if evidence[0] in states:
                 return evidence
             time.sleep(min(0.04, remaining(end)))
+
+    def reconnect_phase_recovery(self, end):
+        end = min(end, time.monotonic() + 0.2)
+        try:
+            for _ in range(3):
+                if remaining(end) <= 0.04:
+                    return "unavailable"
+                time.sleep(0.04)
+                remaining(end)
+                phase = self.evidence("a", end)[0]
+                remaining(end)
+                if phase == 4:
+                    return "returned-to-4"
+                if phase != 3:
+                    return "other-phase"
+        except ERRORS:
+            return "unavailable"
+        return "still-3"
 
     def data(self, node):
         return self.resources.root / node
@@ -786,7 +805,24 @@ class Campaign:
         after = time_evidence(self.owner("a", "owner-time", 16, 53, end))
         evidence = self.evidence("a", end)
         latest = log_audit(self.data("a"))
-        require(evidence[0] == 4 and first[:3] == latest[:3], "reconnect-no-binding")
+        try:
+            require(evidence[0] == 4 and first[:3] == latest[:3], "reconnect-no-binding")
+        except Refusal:
+            phase = evidence[0]
+            founder_phase = {"initial": phase}
+            if phase == 3:
+                founder_phase["recovery"] = self.reconnect_phase_recovery(end)
+            self.reconnect_diagnostic = {
+                "founder_phase": founder_phase,
+                "audit_drift": {
+                    # log_audit validates the kind and caps each audit at 64 rows.
+                    "count_deltas": {str(kind): latest[0].get(kind, 0) - first[0].get(kind, 0)
+                                     for kind in (1, 3, 4, 6)},
+                    "membership_changed": first[1] != latest[1],
+                    "mint_positions_changed": first[2] != latest[2],
+                },
+            }
+            raise
         check_reconnect(before, after, mint_clock, first[3], latest[3], tuple(evidence[1:3]))
 
     @contextmanager
@@ -1074,6 +1110,8 @@ def live_run(env, uid):
         driver.latch(error)
         if campaign is not None and driver.receipt["first"]["category"] == "anchor-client-refusal":
             driver.receipt["anchor_diagnostic"] = campaign.anchor_diagnostic
+        if campaign is not None and driver.receipt["first"]["category"] == "reconnect-no-binding":
+            driver.receipt.update(campaign.reconnect_diagnostic)
         if campaign is not None and driver.receipt["first"]["category"] == "target-build-result":
             driver.receipt["diagnostic"] = campaign.build_diagnostic
 

@@ -1565,6 +1565,157 @@ class LiveCampaign(unittest.TestCase):
         res.cleanup.assert_called_once()
 
 
+class ReconnectDiagnostics(unittest.TestCase):
+    baseline = ({1: 1, 3: 2, 4: 1, 6: 1},
+                [((5, 1, 9), b"membership-before-sentinel"), ((5, 1, 10), b"membership-second-sentinel")],
+                [(5, 1, 8)], (5, 1))
+
+    def observe(self, phase, followups=(), *, latest=None, cleanup=(), budget=60.0):
+        resources = Mock(root=Path("/fixture"), facts={}, failure_diagnostic=None)
+        resources.cleanup.return_value = list(cleanup)
+        campaign = run.Campaign(resources)
+        campaign.status = {**run.ACCOUNT, "normal_closes": 0}
+        clock = SimpleNamespace(now=0.0)
+        samples = []
+        observations = Mock(side_effect=[phase, *followups])
+        handle = b"query-handle-sentinel".ljust(32, b"h")
+        before = bytes((1, 1, 1, 1, 1)) + struct.pack(">QQ", 120, 121) + handle
+        after = bytes((1, 2, 2, 1, 1)) + struct.pack(">QQ", 130, 131) + handle
+        stdout = (b"raw-output-sentinel\nC16_ANCHOR anchor-refused\n"
+                  b"test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n")
+
+        def sleep(delay):
+            clock.now += delay
+
+        def evidence(node, end):
+            samples.append((node, round(clock.now, 3), round(end, 3)))
+            return bytes([observations(), 2, 1]) + b"status-payload-sentinel".ljust(26, b"s")
+
+        def activate(end):
+            clock.now = end - budget
+            campaign.retry_consumed(bytearray(b"paste-sentinel"), 100, end)
+
+        with patch.object(run, "checked_metadata", return_value=({"modules": {}}, None, None, None, None)), \
+             patch.object(run, "Resources", return_value=resources), patch.object(run, "stage", return_value={}), \
+             patch.object(run, "Campaign", return_value=campaign), \
+             patch.object(campaign, "activate", side_effect=activate), \
+             patch.object(campaign, "build_and_mint") as build, patch.object(campaign, "recover"), \
+             patch.object(campaign, "seal"), patch.object(campaign, "ready", return_value=b"\x04\x01\x01"), \
+             patch.object(campaign, "owner", side_effect=[before, after]), \
+             patch.object(campaign, "evidence", side_effect=evidence), \
+             patch.object(run, "log_audit", side_effect=[self.baseline, self.baseline if latest is None else latest]) as audit, \
+             patch.object(run, "child_reply", return_value=stdout) as child, \
+             patch.object(run.time, "monotonic", side_effect=lambda: clock.now), \
+             patch.object(run.time, "sleep", side_effect=sleep):
+            encoded = run.encode_receipt(run.live_run({}, 1001))
+        receipt = json.loads(encoded)
+        child.assert_called_once()
+        self.assertEqual(audit.call_args_list, [call(resources.root / "a")] * 2)
+        self.assertEqual(build.call_count, int(receipt["first"] is None))
+        for sentinel in ("query-handle", "membership-before", "membership-second", "membership-after",
+                         "raw-output", "paste", "status-payload", "read-error"):
+            self.assertNotIn(sentinel + "-sentinel", encoded)
+        return receipt, samples
+
+    def assert_reconnect_failure(self, receipt, phase, *, recovery=None, deltas=None, membership=False, mints=False):
+        self.assertEqual(receipt["first"], {"phase": "activation", "category": "reconnect-no-binding"})
+        founder_phase = {"initial": phase}
+        if recovery is not None:
+            founder_phase["recovery"] = recovery
+        self.assertEqual(receipt["founder_phase"], founder_phase)
+        self.assertEqual(receipt["audit_drift"], {
+            "count_deltas": {"1": 0, "3": 0, "4": 0, "6": 0, **(deltas or {})},
+            "membership_changed": membership,
+            "mint_positions_changed": mints,
+        })
+        for field in ("membership_changed", "mint_positions_changed"):
+            self.assertIs(type(receipt["audit_drift"][field]), bool)
+
+    def test_passing_reconnect_emits_no_diagnostics_or_followup(self):
+        receipt, samples = self.observe(4)
+        self.assertIsNone(receipt["first"])
+        self.assertEqual(receipt["cleanup"], "confirmed")
+        self.assertNotIn("founder_phase", receipt)
+        self.assertNotIn("audit_drift", receipt)
+        self.assertEqual(samples, [("a", 0.0, 60.0)])
+
+    def test_transient_phase_preserves_failed_assertion_and_incomplete_cleanup(self):
+        receipt, samples = self.observe(3, [4], cleanup=["unit-a2"])
+        self.assert_reconnect_failure(receipt, 3, recovery="returned-to-4")
+        self.assertEqual(receipt["cleanup"], "incomplete")
+        self.assertEqual(receipt["cleanup_errors"], ["unit-a2"])
+        self.assertEqual(samples, [("a", 0.0, 60.0), ("a", 0.04, 0.2)])
+
+    def test_persistent_phase_uses_at_most_three_followups(self):
+        receipt, samples = self.observe(3, [3, 3, 3, 4])
+        self.assert_reconnect_failure(receipt, 3, recovery="still-3")
+        self.assertEqual(samples, [("a", 0.0, 60.0), ("a", 0.04, 0.2), ("a", 0.08, 0.2), ("a", 0.12, 0.2)])
+
+    def test_unavailable_and_other_phase_preserve_failed_assertion(self):
+        for followup, recovery in ((fixture.Refusal("read-error-sentinel"), "unavailable"), (5, "other-phase")):
+            with self.subTest(recovery=recovery):
+                receipt, samples = self.observe(3, [followup])
+                self.assert_reconnect_failure(receipt, 3, recovery=recovery)
+                self.assertEqual(samples, [("a", 0.0, 60.0), ("a", 0.04, 0.2)])
+        receipt, samples = self.observe(5)
+        self.assert_reconnect_failure(receipt, 5)
+        self.assertEqual(samples, [("a", 0.0, 60.0)])
+
+    def test_followup_deadline_is_capped_by_activation(self):
+        receipt, samples = self.observe(3, [3, 3, 4], budget=0.1)
+        self.assert_reconnect_failure(receipt, 3, recovery="unavailable")
+        self.assertEqual(samples, [("a", 59.9, 60.0), ("a", 59.94, 60.0), ("a", 59.98, 60.0)])
+        receipt, samples = self.observe(3, budget=0.03)
+        self.assert_reconnect_failure(receipt, 3, recovery="unavailable")
+        self.assertEqual(samples, [("a", 59.97, 60.0)])
+
+    def test_followup_cannot_observe_recovery_after_deadline(self):
+        campaign = run.Campaign(None)
+        for overrun in ("sleep", "read"):
+            with self.subTest(overrun=overrun):
+                clock = SimpleNamespace(now=0.0)
+
+                def sleep(delay):
+                    clock.now += 0.201 if overrun == "sleep" else delay
+
+                def late_evidence(_node, _end):
+                    clock.now = 0.201
+                    return b"\x04"
+
+                with patch.object(run.time, "monotonic", side_effect=lambda: clock.now), \
+                     patch.object(run.time, "sleep", side_effect=sleep), \
+                     patch.object(campaign, "evidence", side_effect=late_evidence) as sample:
+                    self.assertEqual(campaign.reconnect_phase_recovery(60.0), "unavailable")
+                self.assertEqual(sample.call_args_list, [call("a", 0.2)] if overrun == "read" else [])
+
+    def test_issuer_with_audit_drift_reports_each_changed_field(self):
+        counts, members, mints, vote = self.baseline
+        for latest, flags in (
+            (({**counts, 6: 2}, members, mints, vote), {"deltas": {"6": 1}}),
+            ((counts, list(reversed(members)), mints, vote), {"membership": True}),
+            ((counts, [members[0], (members[1][0], b"membership-after-sentinel")], mints, vote), {"membership": True}),
+            ((counts, members, [(5, 1, 7)], vote), {"mints": True}),
+        ):
+            with self.subTest(flags=flags):
+                receipt, samples = self.observe(4, latest=latest)
+                self.assert_reconnect_failure(receipt, 4, **flags)
+                self.assertEqual(samples, [("a", 0.0, 60.0)])
+
+    def test_combined_drift_records_original_audit_and_recovered_phase(self):
+        latest = ({3: 1, 6: 63}, self.baseline[1][:1], [], self.baseline[3])
+        receipt, samples = self.observe(3, [3, 4], latest=latest)
+        self.assert_reconnect_failure(receipt, 3, recovery="returned-to-4",
+                                      deltas={"1": -1, "3": -1, "4": -1, "6": 62}, membership=True, mints=True)
+        self.assertEqual(samples, [("a", 0.0, 60.0), ("a", 0.04, 0.2), ("a", 0.08, 0.2)])
+
+    def test_vote_only_drift_keeps_consumed_anchor_category(self):
+        receipt, samples = self.observe(4, latest=(*self.baseline[:3], (6, 1)))
+        self.assertEqual(receipt["first"], {"phase": "activation", "category": "consumed-anchor-evidence"})
+        self.assertNotIn("founder_phase", receipt)
+        self.assertNotIn("audit_drift", receipt)
+        self.assertEqual(samples, [("a", 0.0, 60.0)])
+
+
 class MarkerPublication(unittest.TestCase):
     def assert_exclusive_publication(self, payload, relative=None):
         with TemporaryDirectory() as directory:
