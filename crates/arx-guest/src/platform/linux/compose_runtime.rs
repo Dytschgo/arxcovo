@@ -364,20 +364,8 @@ impl compose::routing::NginxController for LinuxNginx {
     }
 
     fn activate_staging(&mut self) -> Result<(), compose::routing::NginxError> {
-        let dir = self.0.as_raw_fd();
-        // SAFETY: both fixed basenames refer to entries of the held directory.
-        if unsafe {
-            libc::renameat(
-                dir,
-                c"nginx.conf.next".as_ptr(),
-                dir,
-                c"nginx.conf".as_ptr(),
-            )
-        } != 0
-        {
-            return Err(compose::routing::NginxError::ActivateFailed);
-        }
-        Ok(())
+        rename_in_directory(self.0.as_fd(), c"nginx.conf.next", c"nginx.conf", false)
+            .map_err(|_| compose::routing::NginxError::ActivateFailed)
     }
 
     fn restore_active(
@@ -999,6 +987,36 @@ fn unlink_file_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
     }
 }
 
+// Both names are fixed basenames or have been validated by component().
+fn rename_in_directory(
+    dir: BorrowedFd<'_>,
+    source: &CStr,
+    destination: &CStr,
+    no_replace: bool,
+) -> io::Result<()> {
+    // Zero flags give renameat semantics, including replacement.
+    let flags = if no_replace {
+        libc::RENAME_NOREPLACE
+    } else {
+        0
+    };
+    // SAFETY: dir stays open and both names are live, NUL-terminated strings.
+    if unsafe {
+        libc::renameat2(
+            dir.as_raw_fd(),
+            source.as_ptr(),
+            dir.as_raw_fd(),
+            destination.as_ptr(),
+            flags,
+        )
+    } == 0
+    {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 fn sync_directory(dir: BorrowedFd<'_>) -> io::Result<()> {
     // SAFETY: dir stays open until fsync returns.
     if unsafe { libc::fsync(dir.as_raw_fd()) } == 0 {
@@ -1128,26 +1146,9 @@ pub(super) fn replace_at(
         })
     })();
     drop(file);
-    // SAFETY: both names are NUL-terminated components of the live dir.
     let renamed = written.and_then(|witness| {
-        if unsafe {
-            libc::renameat2(
-                dir.as_raw_fd(),
-                temporary.as_ptr(),
-                dir.as_raw_fd(),
-                target.as_ptr(),
-                if owner.is_some() {
-                    libc::RENAME_NOREPLACE
-                } else {
-                    0
-                },
-            )
-        } != 0
-        {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(witness)
-        }
+        rename_in_directory(dir, &temporary, &target, owner.is_some())?;
+        Ok(witness)
     });
     let witness = match renamed {
         Ok(witness) => witness,
@@ -1162,4 +1163,35 @@ pub(super) fn replace_at(
 
 pub(super) fn is_tmpfs(dir: BorrowedFd<'_>) -> io::Result<bool> {
     Ok(filesystem_stat(dir)?.f_type == libc::TMPFS_MAGIC)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compose::routing::NginxController;
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn directory_rename_preserves_both_files_on_no_replace_then_activates_staging() {
+        let path = std::env::temp_dir().join(format!("arx-compose-rename-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let staging = path.join("nginx.conf.next");
+        let active = path.join("nginx.conf");
+        fs::write(&staging, b"next").unwrap();
+        fs::write(&active, b"previous").unwrap();
+        let mut nginx = LinuxNginx(File::open(&path).unwrap().into());
+
+        let result = rename_in_directory(nginx.0.as_fd(), c"nginx.conf.next", c"nginx.conf", true);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&staging).unwrap(), b"next");
+        assert_eq!(fs::read(&active).unwrap(), b"previous");
+        nginx.activate_staging().unwrap();
+        assert_eq!(fs::read(&active).unwrap(), b"next");
+        assert!(!staging.exists());
+        assert_eq!(
+            nginx.activate_staging().unwrap_err(),
+            compose::routing::NginxError::ActivateFailed,
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
 }

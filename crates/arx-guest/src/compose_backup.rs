@@ -127,14 +127,12 @@ pub fn is_volume_slot(name: &str) -> bool {
 /// Returns [`BackupHelperError::Unavailable`] if the linked version or
 /// source ID differs from the workspace pin.
 pub fn verify_pinned_sqlite() -> Result<(), BackupHelperError> {
-    // SAFETY: sqlite3_libversion_number and sqlite3_sourceid return static
-    // read-only values from the bundled SQLite library.
-    let ok = unsafe {
-        ffi::sqlite3_libversion_number() == SQLITE_PINNED_VERSION_NUMBER
-            && CStr::from_ptr(ffi::sqlite3_sourceid()).to_bytes()
-                == SQLITE_PINNED_SOURCE_ID.as_bytes()
-    };
-    if ok {
+    if rusqlite::version_number() != SQLITE_PINNED_VERSION_NUMBER {
+        return Err(BackupHelperError::Unavailable);
+    }
+    // SAFETY: the bundled SQLite returns a static NUL-terminated source ID.
+    let source_id = unsafe { CStr::from_ptr(ffi::sqlite3_sourceid()) };
+    if source_id.to_bytes() == SQLITE_PINNED_SOURCE_ID.as_bytes() {
         Ok(())
     } else {
         Err(BackupHelperError::Unavailable)
@@ -783,36 +781,22 @@ pub fn verify_dir_file_no_follow_fstatat(
     required: bool,
 ) -> Result<(), BackupHelperError> {
     use std::ffi::CString;
-    use std::os::fd::AsRawFd;
 
     if name.is_empty() || name == "." || name == ".." || name.contains('/') {
         return Err(BackupHelperError::InvalidInput);
     }
     let cname = CString::new(name).map_err(|_| BackupHelperError::InvalidInput)?;
-    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
-    // SAFETY: dir_fd is a live directory descriptor, cname is NUL-terminated,
-    // and st points to writable storage for libc::stat.
-    let rc = unsafe {
-        libc::fstatat(
-            dir_fd.as_raw_fd(),
-            cname.as_ptr(),
-            st.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc != 0 {
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::NotFound {
+    let st = match stat_at_no_follow(dir_fd, &cname) {
+        Ok(st) => st,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return if required {
                 Err(BackupHelperError::NotFound)
             } else {
                 Ok(())
             };
         }
-        return Err(BackupHelperError::PathViolation);
-    }
-    // SAFETY: fstatat succeeded and initialized st.
-    let st = unsafe { st.assume_init() };
+        Err(_) => return Err(BackupHelperError::PathViolation),
+    };
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return Err(BackupHelperError::PathViolation);
     }
@@ -820,6 +804,34 @@ pub fn verify_dir_file_no_follow_fstatat(
         return Err(BackupHelperError::PathViolation);
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn stat_at_no_follow(dir: std::os::fd::BorrowedFd<'_>, name: &CStr) -> io::Result<libc::stat> {
+    use std::os::fd::AsRawFd;
+
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: dir stays open, name is NUL-terminated, and fstatat initializes
+    // the writable stat buffer on success.
+    unsafe {
+        if libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        ) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(stat.assume_init())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn staging_file_exceeds_limit(file: &File, max_bytes: u64) -> bool {
+    // Linux Metadata::len returns the descriptor's signed size cast to u64.
+    // Negative sizes therefore also exceed the bounded backup size limits.
+    file.metadata().is_ok_and(|meta| meta.len() > max_bytes)
 }
 
 /// Entry point for the internal Linux `arx-guest backup-sqlite-helper`
@@ -895,6 +907,7 @@ fn run_linux_backup_helper_inner() -> Result<(), BackupHelperError> {
     let vol_fd = unsafe { OwnedFd::from_raw_fd(LINUX_HELPER_VOL_FD) };
     let dst_stat_fd = unsafe { OwnedFd::from_raw_fd(LINUX_HELPER_DST_STAT_FD) };
     let config_file = unsafe { File::from_raw_fd(LINUX_HELPER_CONFIG_FD) };
+    let dst_stat_file = File::from(dst_stat_fd);
 
     // Read bounded JSON config from pipe fd 5.
     let mut cfg_bytes = Vec::new();
@@ -924,13 +937,10 @@ fn run_linux_backup_helper_inner() -> Result<(), BackupHelperError> {
     if is_symlink_or_reparse(&dst_path_meta) || !dst_path_meta.is_file() {
         return Err(BackupHelperError::PathViolation);
     }
-    let dst_fd_meta = File::from(
-        dst_stat_fd
-            .try_clone()
-            .map_err(|_| BackupHelperError::StoreFailed)?,
-    )
-    .metadata()
-    .map_err(|_| BackupHelperError::StoreFailed)?;
+    let dst_fd_meta = dst_stat_file
+        .try_clone()
+        .and_then(|file| file.metadata())
+        .map_err(|_| BackupHelperError::StoreFailed)?;
     if (dst_path_meta.dev(), dst_path_meta.ino()) != (dst_fd_meta.dev(), dst_fd_meta.ino()) {
         return Err(BackupHelperError::PathViolation);
     }
@@ -1048,23 +1058,16 @@ fn run_linux_backup_helper_inner() -> Result<(), BackupHelperError> {
                 }
                 Err(_) => return Err(BackupHelperError::BackupFailed),
             }
-            // Check size ceiling mid-copy via fstat on the open staging descriptor
-            // (works even inside chroot where the staging path is invisible).
-            let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
-            // SAFETY: dst_stat_fd is a live file descriptor and st is writable.
-            if unsafe { libc::fstat(dst_stat_fd.as_raw_fd(), st.as_mut_ptr()) } == 0 {
-                // SAFETY: fstat succeeded and initialized st.
-                let st = unsafe { st.assume_init() };
-                if st.st_size < 0 || (st.st_size as u64) > cfg.max_bytes {
-                    return Err(BackupHelperError::TooLarge);
-                }
+            // The open descriptor remains usable when chroot hides the staging path.
+            if staging_file_exceeds_limit(&dst_stat_file, cfg.max_bytes) {
+                return Err(BackupHelperError::TooLarge);
             }
         }
     }
 
     drop(dst);
     drop(src);
-    drop(dst_stat_fd);
+    drop(dst_stat_file);
     Ok(())
 }
 
@@ -1089,6 +1092,54 @@ mod tests {
         {
             dir
         }
+    }
+
+    #[test]
+    fn bundled_sqlite_satisfies_the_version_and_source_pin() {
+        assert_eq!(verify_pinned_sqlite(), Ok(()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn directory_stat_rejects_symlinks_and_distinguishes_optional_missing_files() {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let path = scratch_dir("directory-stat");
+        fs::write(path.join("valid.db"), []).unwrap();
+        symlink("valid.db", path.join("linked.db")).unwrap();
+        let dir = File::open(&path).unwrap();
+        let meta = fs::metadata(path.join("valid.db")).unwrap();
+        let owner = (meta.uid(), meta.gid());
+        let verify =
+            |name, required| verify_dir_file_no_follow_fstatat(dir.as_fd(), name, owner, required);
+        assert_eq!(verify("valid.db", true), Ok(()));
+        assert_eq!(
+            verify("linked.db", false),
+            Err(BackupHelperError::PathViolation)
+        );
+        assert_eq!(verify("absent.db", true), Err(BackupHelperError::NotFound));
+        assert_eq!(verify("absent.db", false), Ok(()));
+        assert_eq!(
+            verify("../valid.db", true),
+            Err(BackupHelperError::InvalidInput)
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staging_size_check_uses_the_open_file_after_path_replacement() {
+        let dir = scratch_dir("staging-size");
+        let path = dir.join("staging.db");
+        let file = File::create_new(&path).unwrap();
+        file.set_len(64).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, []).unwrap();
+
+        assert!(!staging_file_exceeds_limit(&file, 64));
+        assert!(staging_file_exceeds_limit(&file, 63));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
