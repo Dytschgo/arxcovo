@@ -57,6 +57,7 @@ on:
           - vm-qemu-args
           - guest-compose-render
           - guest-session
+          - guest-compose-manifest
 permissions:
   contents: read
 concurrency:

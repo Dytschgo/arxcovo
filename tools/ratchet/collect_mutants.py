@@ -36,6 +36,7 @@ VM_CONSOLE = "crates/arxd/src/vm/console.rs"
 COMPOSE_LAYOUT = "crates/arx-guest/src/compose/layout.rs"
 COMPOSE_CODEC = "crates/arx-guest/src/compose/codec.rs"
 COMPOSE_RENDER = "crates/arx-guest/src/compose/render.rs"
+COMPOSE_MANIFEST = "crates/arx-guest/src/compose/manifest.rs"
 GUEST_PROTOCOL = "crates/arx-guest/src/protocol.rs"
 GUEST_SESSION = "crates/arx-guest/src/session.rs"
 VM_QEMU_ARGS = "crates/arxd/src/vm/qemu_args.rs"
@@ -640,6 +641,16 @@ SCOPES = {
         # The generated body replacement fails to compile because Response lacks Default.
         "exclude_re": rf"^{re.escape(GUEST_SESSION)}:93:5: replace run_script -> Response with Default::default\(\)$",
         "covers": "Guest handshake, legacy and Compose mode switches, and script dispatch",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
+    "guest-compose-manifest": {
+        "package": "arx-guest",
+        "files": [COMPOSE_MANIFEST],
+        "tests": [],
+        "lib_tests": "compose::manifest::tests::",
+        "include_re": mutation_labels(COMPOSE_MANIFEST, "check_environment|is_env_name"),
+        "covers": "Compose environment name and value rules, uniqueness, and byte limits",
         "shards": 4,
         "platform": WINDOWS,
     },
