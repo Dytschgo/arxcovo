@@ -389,6 +389,11 @@ impl<'port> ScriptRunner<'port> {
 // PID until that waiter reaps it.
 struct ReapOwner;
 
+struct SigchldAction {
+    sa_sigaction: libc::sighandler_t,
+    sa_flags: libc::c_int,
+}
+
 impl ReapOwner {
     fn establish() -> io::Result<Self> {
         Self::from_sigchld_action(&sigchld_action_with_reset(true)?)
@@ -399,7 +404,7 @@ impl ReapOwner {
         Self::from_sigchld_action(&sigchld_action()?)
     }
 
-    fn from_sigchld_action(action: &libc::sigaction) -> io::Result<Self> {
+    fn from_sigchld_action(action: &SigchldAction) -> io::Result<Self> {
         if action.sa_sigaction != libc::SIG_DFL || action.sa_flags & libc::SA_NOCLDWAIT != 0 {
             return Err(invalid());
         }
@@ -408,13 +413,14 @@ impl ReapOwner {
 }
 
 #[cfg(test)]
-fn sigchld_action() -> io::Result<libc::sigaction> {
+fn sigchld_action() -> io::Result<SigchldAction> {
     sigchld_action_with_reset(false)
 }
 
-fn sigchld_action_with_reset(reset_to_default: bool) -> io::Result<libc::sigaction> {
-    // SAFETY: sigaction copies the initialized replacement and initializes
-    // the output on a successful read-back. Both records live on the stack.
+fn sigchld_action_with_reset(reset_to_default: bool) -> io::Result<SigchldAction> {
+    // SAFETY: sigaction copies the initialized replacement and writes the
+    // handler and flags to the output storage on success. The mask may be
+    // partly uninitialized, so only those two fields are read via raw pointers.
     unsafe {
         if reset_to_default {
             let mut replacement: libc::sigaction = std::mem::zeroed();
@@ -425,11 +431,15 @@ fn sigchld_action_with_reset(reset_to_default: bool) -> io::Result<libc::sigacti
                 return Err(io::Error::last_os_error());
             }
         }
-        let mut action = std::mem::MaybeUninit::uninit();
-        if libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) != 0 {
+        let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+        let current = action.as_mut_ptr();
+        if libc::sigaction(libc::SIGCHLD, std::ptr::null(), current) != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(action.assume_init())
+        Ok(SigchldAction {
+            sa_sigaction: (&raw const (*current).sa_sigaction).read(),
+            sa_flags: (&raw const (*current).sa_flags).read(),
+        })
     }
 }
 
@@ -1097,13 +1107,14 @@ mod ffi_tests {
     use std::io;
     use std::os::fd::AsFd;
 
-    use super::{KillTarget, ReapOwner, send_sigkill, sigchld_action};
+    use super::{KillTarget, ReapOwner, SigchldAction, send_sigkill};
 
     #[test]
     fn reap_owner_requires_default_sigchld_and_waitable_children() {
-        let mut action = sigchld_action().unwrap();
-        action.sa_sigaction = libc::SIG_DFL;
-        action.sa_flags = libc::SA_RESTART;
+        let mut action = SigchldAction {
+            sa_sigaction: libc::SIG_DFL,
+            sa_flags: libc::SA_RESTART,
+        };
         assert!(ReapOwner::from_sigchld_action(&action).is_ok());
 
         action.sa_flags |= libc::SA_NOCLDWAIT;
