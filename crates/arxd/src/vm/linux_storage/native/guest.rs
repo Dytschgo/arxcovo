@@ -303,7 +303,7 @@ impl<'a, 'w> GuestStorage<'a, 'w> {
             }
             #[cfg(test)]
             StorageBackend::Test(t) => {
-                chk(&t.0)?;
+                chk(t.0)?;
                 t.recover(self.anchor_root, claim, now)
             }
         };

@@ -18,6 +18,8 @@ use std::{
 };
 
 use rustix::fs as rfs;
+use rustix::process::{getgid, getuid};
+use tempfile::TempDir;
 
 use super::{
     AttemptKey, EndpointObservationStage, InstalledIssuer, SpawnPolicy, child as ch,
@@ -27,7 +29,7 @@ use super::{
 };
 use crate::vm::{
     Id,
-    linux_cgroup_spawn::{RemapPlan, SpawnOutcome, WaitOutcome, native as cgn},
+    linux_cgroup_spawn::{Access, RemapEntry, RemapPlan, SpawnOutcome, WaitOutcome, native as cgn},
     linux_test_admission::{
         Binding, Cpus, Owner, Refusal, Result,
         owner_custody::{Credentials, ScopeIdentity},
@@ -129,17 +131,29 @@ fn encode_enrollment(r: &sc::EnrolledRecord) -> Vec<u8> {
     out
 }
 fn spawn_sleep(attempt: Id) -> cgn::Child {
-    let p = if Path::new("/bin/sleep").exists() {
-        "/bin/sleep"
-    } else {
-        "/usr/bin/sleep"
+    let bin = ["/bin/sleep", "/usr/bin/sleep"];
+    let bin = *bin.iter().find(|bin| Path::new(bin).exists()).unwrap();
+    // RemapPlan requires explicit stdio; /dev/null keeps the helper's output out of the test.
+    let null = |w: bool| File::options().read(!w).write(w).open("/dev/null").unwrap();
+    let e = |destination, access| RemapEntry {
+        destination,
+        access,
     };
-    let (exe, plan) = (File::open(p).unwrap(), RemapPlan::new(&[]).unwrap());
-    let argv = vec![CString::new(p).unwrap(), CString::new("30").unwrap()];
-    let exec = cgn::PreparedExec::new(exe.as_fd(), argv, Vec::new(), &plan, &[]).unwrap();
+    let ents = [e(0, Access::Read), e(1, Access::Write), e(2, Access::Write)];
+    let (exe, plan) = (File::open(bin).unwrap(), RemapPlan::new(&ents).unwrap());
+    let argv = vec![CString::new(bin).unwrap(), CString::new("30").unwrap()];
+    let (input, output) = (null(false), null(true));
+    let fds = [input.as_fd(), output.as_fd(), output.as_fd()];
+    let exec = cgn::PreparedExec::new(exe.as_fd(), argv, Vec::new(), &plan, &fds).unwrap();
     let SpawnOutcome::Created(c) = cgn::spawn_pidfd_only(&exec, attempt) else {
         panic!("spawn")
     };
+    // The clone returns before the child's execveat: wait until /proc shows the held image.
+    let want = fid(&rfs::fstat(&exe).unwrap());
+    let link = format!("/proc/{}/exe", c.pid().as_raw_nonzero());
+    while rfs::stat(link.as_str()).map(|st| fid(&st)) != Ok(want) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     c
 }
 fn terminate(mut c: cgn::Child) {
@@ -180,14 +194,7 @@ fn proc_meta(pid: u32) -> (u64, FileIdentity, [Id; 4], Id) {
     )
 }
 
-type Fx = (
-    tempfile::TempDir,
-    PathBuf,
-    Binding,
-    State,
-    InstalledIssuer,
-    u32,
-);
+type Fx = (TempDir, PathBuf, Binding, State, InstalledIssuer, u32);
 fn make_obs(
     binding: &Binding,
     s: &ScopeIdentity,
@@ -246,10 +253,7 @@ fn fixture(use_cur: bool) -> Fx {
     let (rt_dir, rt_id, rt_mnt) = open_rt_pin(&rt_path);
     let mut binding = make_binding(Instant::now());
     if use_cur {
-        let (u, g) = (
-            rustix::process::getuid().as_raw(),
-            rustix::process::getgid().as_raw(),
-        );
+        let (u, g) = (getuid().as_raw(), getgid().as_raw());
         if u >= 1000 && g >= 1 {
             (binding.owner.uid, binding.owner.primary_gid) = (u, g);
         }
@@ -400,6 +404,10 @@ fn child_registration_preserves_handle_checks_attempt_and_requires_producers() {
         let g = prod.registry.lock().unwrap();
         let h = g.children[&key].handle.as_ref().unwrap();
         let _ = rustix::process::pidfd_send_signal(h.pidfd(), rustix::process::Signal::KILL);
+        // `wait` is one WNOHANG probe: let the kill land before retiring.
+        while sc::pidfd_live(h.pidfd()).unwrap() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
     let dl = Instant::now() + Duration::from_secs(2);
     let rcpt = prod.wait_and_retire(key, dl).unwrap();

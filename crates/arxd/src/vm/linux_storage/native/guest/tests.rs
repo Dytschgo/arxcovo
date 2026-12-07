@@ -15,14 +15,15 @@ use super::{
 };
 use crate::mcp::vm::linux_test_run as ltr;
 use crate::service::application::tests::private_temp;
-use crate::store::vm::{VmStore, linux_committed::proof::CommittedClone, linux_test as lt};
+use crate::store::vm::{VmStore, finish, linux_committed::proof::CommittedClone, linux_test as lt};
 use crate::vm::linux_kvm_launch::{TestBoot, native as kln};
 use crate::vm::linux_storage::{clone::writer::WriterEpoch, preparation::boot::BootFiles};
-use crate::vm::paths::{ArtifactPin, FileIdentity};
+use crate::vm::paths::FileIdentity;
 use crate::vm::template::linux_prepare as lp;
 use crate::vm::{Action, ArtifactEvidence, Clock, ClockReading, Id, Status};
 use crate::vm::{VmController, VmPolicy};
 use lp::recovery::InterruptedSlot as IS;
+use lp::tests::{VIRTUAL, pin, qcow};
 
 const NOW: i64 = 1_700_000_000_000;
 const OWNER: &str = "owner-principal";
@@ -44,10 +45,11 @@ impl Clock for TestClock {
     }
 }
 pub(super) struct TestStorageBackend(
-    pub(super) VmStore,
+    pub(super) &'static VmStore,
     pub(super) Cell<WriterEpoch>,
     ArtifactEvidence,
     Cell<u8>,
+    kln::tests::RecipeFixture<'static>,
 );
 impl TestStorageBackend {
     pub(super) fn plan_boot(
@@ -64,7 +66,6 @@ impl TestStorageBackend {
         }
         let slot = lp::slot_path(anchor, cm.slots.disk.generation).map_err(cu)?;
         let files = open_slot_files(anchor, &slot);
-        let fx = kln::tests::RecipeFixture::new(anchor);
         let gp = anchor.join("golden.qcow2");
         let rm = kln::RecipeMedia {
             slot: &slot,
@@ -84,7 +85,7 @@ impl TestStorageBackend {
                     cm.boot_charge(db, now)?;
                     lt::record_boot(db, cm.operation, cm.scope, req)?
                 };
-                Ok((bt, (med, fx.prepare(rm)?)))
+                Ok((bt, (med, self.4.prepare(rm)?)))
             })
             .map_err(cu)
     }
@@ -191,6 +192,9 @@ fn seed_clone(store: &VmStore, anchor: &Path, salt: u8) -> Seeded {
     let (tid, vid, gid, op, dk, vk) = (mk(0x10), mk(0x20), mk(0x30), mk(0x40), mk(0x50), mk(0x60));
     let slot = lp::slot_path(anchor, gid).unwrap();
     create_slot_files(&slot);
+    let gp = anchor.join("golden.qcow2");
+    fs::write(&gp, qcow(VIRTUAL, None)).unwrap();
+    fs::write(slot.join("disk.qcow2"), qcow(VIRTUAL, gp.to_str())).unwrap();
     let fid = |pt: &Path| {
         let obj = lp::recovery::identity(&File::open(pt).unwrap()).unwrap();
         FileIdentity {
@@ -212,28 +216,23 @@ fn seed_clone(store: &VmStore, anchor: &Path, salt: u8) -> Seeded {
         db.execute("INSERT INTO vm_instances (id,template,principal,expires_ms,state) VALUES (?1,?2,?3,?4,1)", params![vid, tid, OWNER, NOW + 600_000])?;
         db.execute("INSERT INTO vm_generations (id,vm_id,generation,active) VALUES (?1,?2,1,1)", params![gid, vid])?;
         let act = crate::store::vm::activity(db, OWNER, vid, Action::Clone, NOW)?;
-        crate::store::vm::finish(db, act, Status::Succeeded, NOW, Some(true))?;
-        db.execute("INSERT INTO vm_disk_claims (activity_id,vm,snapshot,persistent,staging) VALUES (?1,?2,NULL,4096,1024)", params![act, vid])?;
+        finish(db, act, Status::Succeeded, NOW, Some(true))?;
+        db.execute("INSERT INTO vm_disk_claims (activity_id,vm,snapshot,persistent,staging) VALUES (?1,?2,NULL,67108864,1024)", params![act, vid])?;
+        db.execute("INSERT INTO vm_operations (principal,request_key,operation_id,vm,action,activity_id,valid_through_ms,status,binding_kind,subject_id,request_digest) VALUES (?1,?2,?3,?4,1,?5,?6,1,'template',?7,?8)", params![OWNER, [0xa0 + salt; 16], op, vid, act, NOW + 60_000, tid, [0x5au8; 32]])?;
         for (rl, ky, md) in [("disk", dk, dm), ("vars", vk, vm)] {
             let qr = "INSERT INTO vm_artifacts (generation_id,role,object_key,state,volume_id,directory_id,file_id,content_digest,bytes) VALUES (?1,?2,?3,'active',?4,?5,?6,?7,?8)";
-            db.execute(qr, params![gid, rl, ky, md.0.volume.to_le_bytes(), sid.file, md.0.file, md.2, md.1])?;
+            db.execute(qr, params![gid, rl, ky, md.0.volume.to_be_bytes(), sid.file, md.0.file, md.2, md.1])?;
         }
-        db.execute("INSERT OR REPLACE INTO linux_test_writer_v1 (singleton,journal,boot_id,binding,epoch) VALUES (1,?1,?2,?3,1)", params![[0x11u8; 32], [0x12u8; 16], [0x13u8; 32]])?;
+        db.execute("INSERT OR IGNORE INTO linux_test_writer_v1 (singleton,journal,boot_id,binding,epoch) VALUES (1,?1,?2,?3,1)", params![[0x11u8; 32], [0x12u8; 16], [0x13u8; 32]])?;
         db.execute("INSERT OR IGNORE INTO linux_test_scope_v1 (id,journal,gid,anchor,baseline_objects,baseline_bytes) VALUES (?1,?2,1002,?3,1,4096)", params![SCOPE_ID, [0x11u8; 32], ENROLLED])?;
         let qa = "INSERT OR REPLACE INTO linux_test_allocation_v1 (singleton,operation,vm,activity_id,generation,held_generation,object_key,vars_key,scope_id,principal,state,recovering,dispose_intent,writer_epoch) VALUES (1,?1,?2,?3,?4,?4,?5,?6,?7,?8,'prepared',0,0,1)";
         db.execute(qa, params![op, vid, act, gid, dk, vk, SCOPE_ID, OWNER])?;
         let qp = "INSERT OR REPLACE INTO linux_test_preparation_v1 (scope_id,root,slot,seed,vars,disk,progress) VALUES (?1,?2,?3,?4,?5,?6,0)";
         db.execute(qp, params![SCOPE_ID, enc(rid), enc(sid), enc(sm.0), enc(vm.0), enc(dm.0)])?;
-        let qo = "INSERT INTO linux_test_clone_origin (generation,activity_id,operation,principal,request_key,scope_id,template,golden,disk_key,vars_key,persistent,staging,images,disk_size,vars_size,disk_pin,vars_pin,seed_size,seed_pin) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,4096,1024,2048,?11,?12,?13,?14,?15,?16)";
-        db.execute(qo, params![gid, act, op, OWNER, [0x71 + salt; 16], SCOPE_ID, tid, [0x98u8; 16], dk, vk, dm.1, vm.1, dm.2, vm.2, sm.1, sm.2])?;
+        let qo = "INSERT INTO linux_test_clone_origin (generation,activity_id,operation,principal,request_key,scope_id,template,golden,disk_key,vars_key,persistent,staging,images,disk_size,vars_size,disk_pin,vars_pin,seed_size,seed_pin) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,67108864,1024,33554432,?11,?12,?13,?14,?15,?16)";
+        db.execute(qo, params![gid, act, op, OWNER, [0xa0 + salt; 16], SCOPE_ID, tid, [0x98u8; 16], dk, vk, dm.1, vm.1, dm.2, vm.2, sm.1, sm.2])?;
         Ok(act)
     }).unwrap();
-    let gp = anchor.join("golden.qcow2");
-    fs::write(&gp, b"golden-disk").unwrap();
-    let pin = ArtifactPin {
-        size: 11,
-        sha256: sha2::Sha256::digest(b"golden-disk").into(),
-    };
     let ow = ltr::OwnedTestVm {
         owner: ENROLLED,
         vm_id: vid,
@@ -249,7 +248,7 @@ fn seed_clone(store: &VmStore, anchor: &Path, salt: u8) -> Seeded {
     let gev = ArtifactEvidence {
         identity: fid(&gp),
         directory: rid.file,
-        pin,
+        pin: pin(&fs::read(&gp).unwrap()),
     };
     (ow, cl, gev)
 }
@@ -296,10 +295,7 @@ fn boot_fixture<'a>(
     anchor: &'a Path,
     kvm: &'a crate::vm::linux_kvm::KvmDeviceEvidence,
 ) -> kln::BootInputs<'a> {
-    let pin = ArtifactPin {
-        size: 1,
-        sha256: [1; 32],
-    };
+    let pin = pin(&[1]);
     let boot = TestBoot {
         image: "",
         code: "",
@@ -334,6 +330,7 @@ fn guest_storage_boot_release_restart_and_interrupted_disposal() {
     let (state, anchor) = (private_temp(), private_temp());
     let clk = TestClock(NOW, Instant::now());
     let ctrl = VmController::open(state.path(), VmPolicy::default(), clk).unwrap();
+    let ctrl = &*Box::leak(Box::new(ctrl)); // One VmStore handle: it flocks the state dir.
     let store = ctrl.compose_store();
     let (owned, claim, golden) = seed_clone(store, anchor.path(), 1);
     let res = resolve_committed_clone(store, OWNER, ENROLLED, owned, NOW).unwrap();
@@ -348,15 +345,15 @@ fn guest_storage_boot_release_restart_and_interrupted_disposal() {
         let rc = resolve_committed_clone(store, pr, eo, vm, ts);
         assert_eq!(rc, Err(E::CloneRejected));
     }
-    let db2 = VmStore::open(state.path(), NOW).unwrap();
-    let backend = TestStorageBackend(db2, Cell::new(we(1)), golden, Cell::new(2));
+    let fx = kln::tests::RecipeFixture::new(Box::<Path>::leak(anchor.path().into()));
+    let backend = TestStorageBackend(store, Cell::new(we(1)), golden, Cell::new(2), fx);
     let st = GuestStorage {
         backend: StorageBackend::Test(&backend),
         anchor_root: anchor.path(),
     };
     let kvm = crate::vm::linux_kvm::KvmDeviceEvidence::fixture(KVM_OWNER, Instant::now());
     let inp = boot_fixture(anchor.path(), &kvm);
-    let plan = |pr, rq| st.plan_boot(&ctrl, &res, &inp, pr, rq);
+    let plan = |pr, rq| st.plan_boot(ctrl, &res, &inp, pr, rq);
     let op = |vm, sl, ac, sx| seed_op(store, vm, sl, ac, sx);
     let ep = |epoch, request| lt::BootEpoch { epoch, request };
     let settle = |activity, route, bt, ts| {
@@ -367,17 +364,20 @@ fn guest_storage_boot_release_restart_and_interrupted_disposal() {
         };
         st.settle_boot_release(&res, ro, ts).unwrap();
     };
-    let (_, req1) = op(owned.vm_id, 1, Action::Start, 0);
+    let (a1, req1) = op(owned.vm_id, 1, Action::Start, 0);
     let first = plan(None, req1).unwrap();
     assert_eq!(first.boot.epoch, 1);
     let mut v1 = first.media.files().1.try_clone().unwrap();
     v1.write_all(b"vars-after-boot1").unwrap();
     drop(first);
-    let (_, req2) = op(owned.vm_id, 2, Action::Start, 0);
     let ep1 = ep(1, req1);
-    assert_eq!(plan(Some(ep1), req2).err(), Some(E::CustodyRefused));
+    assert_eq!(plan(Some(ep1), req1).err(), Some(E::CustodyRefused));
+    // `pending_vm` admits one pending lifecycle activity per VM: finish the Start.
+    let started = store.transact(|db| finish(db, a1, Status::Succeeded, NOW, Some(true)));
+    started.unwrap();
     let (stop1, _) = op(owned.vm_id, 5, Action::Stop, 2);
     settle(stop1, lt::ReleaseRoute::Stop, ep1, NOW + 10);
+    let (_, req2) = op(owned.vm_id, 2, Action::Start, 0);
     backend.3.set(3);
     assert_eq!(plan(Some(ep1), req2).err(), Some(E::CustodyRefused));
     backend.3.set(2);

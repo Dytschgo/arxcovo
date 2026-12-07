@@ -114,7 +114,9 @@ fn seed_writer(store: &VmStore, epoch: i64, binding: [u8; 32]) {
 
 fn seed_origin(store: &VmStore, req: &mut ReserveAttempt, salt: u8) {
     let vm = req.query.boot.vm;
-    let scope_id = [0x31 + salt; 16];
+    // One scope per (journal, enrolled anchor): UNIQUE (journal,anchor) and ORIGIN_SQL's
+    // `s.anchor = vm.owner` admit no second scope; the singleton allocation is replaced.
+    let scope_id = [0x31u8; 16];
     let tid = [0x99u8; 16];
     let (disk_key, vars_key) = ([0x55 + salt; 16], [0x65 + salt; 16]);
     let run_act = store
@@ -127,7 +129,7 @@ fn seed_origin(store: &VmStore, req: &mut ReserveAttempt, salt: u8) {
             db.execute(
                 "INSERT OR IGNORE INTO linux_test_scope_v1 (id,journal,gid,anchor,baseline_objects,baseline_bytes)
                  VALUES (?1,?2,?3,?4,1,4096)",
-                params![scope_id, [0x11u8; 32], 1002 + i64::from(salt), vm.owner],
+                params![scope_id, [0x11u8; 32], 1002, vm.owner],
             )?;
             db.execute(
                 "INSERT INTO vm_instances (id,template,principal,expires_ms,state) VALUES (?1,?2,?3,?4,1)",
@@ -307,9 +309,16 @@ fn advance_and_settle_lifecycle(
     let op = subject.operation;
     let mut steps = to_running([0xd1; 16]);
     steps.push(T::StopIntent(Route::Graceful));
+    // Revision 0 is refused as malformed before any stored revision is compared.
+    let zero = ledger.transition(INSTALLATION, op, 0, auth, T::Ready);
+    assert_eq!(zero, Err(Refusal::Binding));
     for step in steps {
-        let stale = ledger.transition(INSTALLATION, op, rec.revision - 1, auth, T::Ready);
+        let stale = ledger.transition(INSTALLATION, op, rec.revision + 1, auth, T::Ready);
         assert_eq!(stale, Err(Refusal::Ledger));
+        if rec.revision > 1 {
+            let old = ledger.transition(INSTALLATION, op, rec.revision - 1, auth, T::Ready);
+            assert_eq!(old, Err(Refusal::Ledger));
+        }
         rec = tr(ledger, auth, &rec, step).unwrap();
     }
     let np = T::MarkClosed(Route::Graceful, ClosureEvidence::NEVER_PLACED);
