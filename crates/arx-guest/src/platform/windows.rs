@@ -608,7 +608,10 @@ fn check_linked_token(query: io::Result<Option<OwnedHandle>>) -> io::Result<()> 
     // Failure codes vary by token origin. Any success refuses and releases
     // the returned handle when present.
     match query {
-        Ok(_) => Err(refused()),
+        Ok(linked) => {
+            drop(linked);
+            Err(refused())
+        }
         Err(_) => Ok(()),
     }
 }

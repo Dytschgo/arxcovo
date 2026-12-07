@@ -374,7 +374,7 @@ impl DeviceSet {
             }
             succeeded(SetupDiGetDeviceInterfaceDetailW(
                 self.0,
-                &interface,
+                &raw const interface,
                 (&raw mut detail).cast(),
                 capacity,
                 &raw mut used,

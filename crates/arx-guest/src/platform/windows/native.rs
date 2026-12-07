@@ -58,6 +58,7 @@ pub(super) enum HandleInheritance {
     Enabled,
 }
 
+#[derive(Clone, Copy)]
 enum HandleSource<'a> {
     File {
         name: &'a [u16],
