@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use rustix::{
-    fs::{self, AtFlags, Mode, OFlags},
+    fs::{self, AtFlags, FileType, Mode, OFlags, StatxFlags},
     io::Errno,
 };
 use sha2::{Digest as _, Sha256};
@@ -23,7 +23,10 @@ use crate::vm::{
     linux_test_admission::{Hierarchy, HostSample, Peak, ResourceCheck, ScopeRole, Sharing},
 };
 
-use super::process::{invalid, read_bounded, read_text};
+use super::process::{held, invalid, pid_directory, read_bounded, read_text};
+
+const MOUNTINFO_LIMIT: u64 = 4 * 1024 * 1024;
+const MAX_HIERARCHY_DEPTH: usize = 64;
 
 pub(in crate::vm) struct Resources {
     pub(in crate::vm) generation: u64,
@@ -75,20 +78,151 @@ pub(super) fn key(file: &File) -> Result<DirectoryKey, Error> {
     })
 }
 
-pub(super) fn parent(root: &File, scope: &Scope) -> Result<File, Error> {
-    let mut directory = root.try_clone().map_err(|_| Error::Stale)?;
-    if !scope.valid()
-        || fs::fstatfs(root).map_err(|_| Error::Stale)?.f_type != libc::CGROUP2_SUPER_MAGIC
-    {
+pub(super) fn delegation_components(
+    scope: &Scope,
+) -> Result<Vec<(&str, ScopeRole, Sharing)>, Error> {
+    if !scope.valid() {
         return Err(Error::Stale);
     }
+    let mut components = Vec::new();
+    let mut seen_unit = false;
     for name in scope.delegation.split('/') {
         if !component(name) {
             return Err(Error::Stale);
         }
-        directory = open_dir(&directory, name).map_err(|_| Error::Stale)?;
+        let role = if seen_unit {
+            ScopeRole::Delegation
+        } else if name == scope.unit {
+            seen_unit = true;
+            ScopeRole::InstalledUnit
+        } else {
+            ScopeRole::Slice
+        };
+        components.push((
+            name,
+            role,
+            if seen_unit {
+                Sharing::VmOnly
+            } else {
+                Sharing::Owner
+            },
+        ));
     }
-    if key(&directory)? != scope.parent {
+    // Leave room for the attempt leaf inside HeldCgroup's depth bound.
+    if !seen_unit || components.is_empty() || components.len() + 1 >= MAX_HIERARCHY_DEPTH {
+        return Err(Error::Stale);
+    }
+    Ok(components)
+}
+
+fn is_true_cgroup2_root_mount(mountinfo: &str, mnt_id: u64, major: u32, minor: u32) -> bool {
+    let mut matched = false;
+    for line in mountinfo.lines() {
+        let mut fields = line.split(' ');
+        let Some(id) = fields.next().and_then(|value| value.parse::<u64>().ok()) else {
+            return false;
+        };
+        if id != mnt_id {
+            continue;
+        }
+        let _parent_id = fields.next();
+        let Some((dev_major, dev_minor)) = fields
+            .next()
+            .and_then(|dev| dev.split_once(':'))
+            .and_then(|(maj, min)| Some((maj.parse::<u32>().ok()?, min.parse::<u32>().ok()?)))
+        else {
+            return false;
+        };
+        let Some(root) = fields.next() else {
+            return false;
+        };
+        let Some(_mount_point) = fields.next() else {
+            return false;
+        };
+        let Some(_mount_options) = fields.next() else {
+            return false;
+        };
+        let Some(fstype) = fields
+            .find(|&field| field == "-")
+            .and_then(|_| fields.next())
+        else {
+            return false;
+        };
+        if matched || (dev_major, dev_minor) != (major, minor) || root != "/" || fstype != "cgroup2"
+        {
+            return false;
+        }
+        matched = true;
+    }
+    matched
+}
+
+pub(super) fn verify_cgroup_root(root: &File, procfs: &File) -> Result<(), Error> {
+    if fs::fstatfs(root).map_err(|_| Error::Stale)?.f_type != libc::CGROUP2_SUPER_MAGIC
+        || fs::fstatfs(procfs).map_err(|_| Error::Stale)?.f_type != libc::PROC_SUPER_MAGIC
+    {
+        return Err(Error::Stale);
+    }
+    let mask = StatxFlags::TYPE | StatxFlags::INO | StatxFlags::MNT_ID;
+    let root_stat = fs::statx(root, c"", AtFlags::EMPTY_PATH, mask).map_err(|_| Error::Stale)?;
+    if root_stat.stx_mask & mask.bits() != mask.bits()
+        || FileType::from_raw_mode(root_stat.stx_mode.into()) != FileType::Directory
+        || root_stat.stx_ino == 0
+        || root_stat.stx_mnt_id == 0
+    {
+        return Err(Error::Stale);
+    }
+    let parent_stat =
+        fs::statx(root, c"..", AtFlags::SYMLINK_NOFOLLOW, mask).map_err(|_| Error::Stale)?;
+    if parent_stat.stx_mask & mask.bits() != mask.bits()
+        || (parent_stat.stx_mnt_id == root_stat.stx_mnt_id
+            && parent_stat.stx_ino != root_stat.stx_ino)
+    {
+        return Err(Error::Stale);
+    }
+    open_component(root, "cgroup.controllers", OFlags::RDONLY).map_err(|_| Error::Stale)?;
+    if !matches!(
+        open_component(root, "cgroup.events", OFlags::RDONLY),
+        Err(Errno::NOENT)
+    ) {
+        return Err(Error::Stale);
+    }
+    let proc_dir = pid_directory(procfs, rustix::process::getpid()).map_err(|_| Error::Stale)?;
+    let mountinfo = read_text(
+        held(&proc_dir, "mountinfo", OFlags::RDONLY | OFlags::NOFOLLOW)
+            .map_err(|_| Error::Stale)?,
+        MOUNTINFO_LIMIT,
+    )
+    .map_err(|_| Error::Stale)?;
+    if !is_true_cgroup2_root_mount(
+        &mountinfo,
+        root_stat.stx_mnt_id,
+        root_stat.stx_dev_major,
+        root_stat.stx_dev_minor,
+    ) {
+        return Err(Error::Stale);
+    }
+    Ok(())
+}
+
+pub(super) fn parent(root: &File, procfs: &File, scope: &Scope) -> Result<File, Error> {
+    let components = delegation_components(scope)?;
+    verify_cgroup_root(root, procfs)?;
+    let root_key = key(root)?;
+    let mut seen = vec![root_key];
+    let mut directory = root.try_clone().map_err(|_| Error::Stale)?;
+    for (name, _, _) in components {
+        directory = open_dir(&directory, name).map_err(|_| Error::Stale)?;
+        let current = key(&directory)?;
+        if current.mount != root_key.mount
+            || current.device != root_key.device
+            || seen.contains(&current)
+        {
+            return Err(Error::Stale);
+        }
+        seen.push(current);
+    }
+    if seen.last().copied() != Some(scope.parent) {
         return Err(Error::Stale);
     }
     Ok(directory)
@@ -136,6 +270,7 @@ impl<T> ControlFence for HeldPermit<'_, T> {
 
 pub(super) fn validate<T>(
     root: &File,
+    procfs: &File,
     scope: &Scope,
     (leaf, name, limits): (&File, &str, Limits),
     check: impl FnOnce(&Hierarchy) -> Result<Resources, Error>,
@@ -145,27 +280,8 @@ pub(super) fn validate<T>(
     if !attempt_name(name) {
         return Err(Error::Stale);
     }
-    let mut components = Vec::new();
-    let mut seen_unit = false;
-    for component in scope.delegation.split('/') {
-        let role = if seen_unit {
-            ScopeRole::Delegation
-        } else if component == scope.unit {
-            seen_unit = true;
-            ScopeRole::InstalledUnit
-        } else {
-            ScopeRole::Slice
-        };
-        components.push((
-            component,
-            role,
-            if seen_unit {
-                Sharing::VmOnly
-            } else {
-                Sharing::Owner
-            },
-        ));
-    }
+    verify_cgroup_root(root, procfs)?;
+    let mut components = delegation_components(scope)?;
     components.push((name, ScopeRole::Leaf, Sharing::VmOnly));
     let namespace = u128::from(scope.cgroup_namespace).to_le_bytes();
     let mut controls = HeldCgroup::open(
@@ -271,8 +387,8 @@ impl Leaf {
         self.foreign.store(true, Ordering::Release);
     }
 
-    pub(super) fn rebind(&self, root: &File, scope: &Scope) -> Result<File, Error> {
-        let parent = parent(root, scope)?;
+    pub(super) fn rebind(&self, root: &File, procfs: &File, scope: &Scope) -> Result<File, Error> {
+        let parent = parent(root, procfs, scope)?;
         let current = open_dir(&parent, &self.name).map_err(|_| Error::Stale)?;
         if key(&current)? != self.key.directory || key(&self.fd)? != self.key.directory {
             return Err(Error::Stale);
@@ -475,5 +591,56 @@ mod tests {
         std::fs::write(dir.path().join("cgroup.events"), "populated 0\n").unwrap();
         assert!(!check_empty_no_member_fd(&fd, &foreign).unwrap());
         assert!(foreign.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn delegation_components_requires_enrolled_unit_and_mountinfo_requires_true_cgroup2_root() {
+        let mut scope = Scope {
+            host: [1; 16],
+            boot: [2; 16],
+            policy_generation: 1,
+            unit: "arxcovo.service".into(),
+            invocation: [3; 16],
+            delegation: "system.slice/arxcovo.service/work".into(),
+            parent: DirectoryKey {
+                mount: 10,
+                device: 20,
+                inode: 30,
+            },
+            cgroup_namespace: 40,
+            pid_namespace: 50,
+            owner: crate::vm::linux_kvm_worker::Owner {
+                uid: 1000,
+                gid: 1000,
+            },
+            owner_provenance: Some([4; 32]),
+        };
+        let components = delegation_components(&scope).unwrap();
+        assert_eq!(
+            components,
+            vec![
+                ("system.slice", ScopeRole::Slice, Sharing::Owner),
+                ("arxcovo.service", ScopeRole::InstalledUnit, Sharing::VmOnly),
+                ("work", ScopeRole::Delegation, Sharing::VmOnly),
+            ]
+        );
+
+        scope.unit = "other.service".into();
+        assert_eq!(delegation_components(&scope), Err(Error::Stale));
+
+        let mountinfo = "\
+28 22 0:25 / /sys/fs/cgroup rw,nosuid,nodev,noexec shared:4 - cgroup2 cgroup2 rw,nsdelegate\n\
+29 22 0:25 /user.slice /tmp/fake-cgroup rw - cgroup2 cgroup2 rw\n\
+30 22 0:26 / /tmp rw - tmpfs tmpfs rw\n";
+        assert!(is_true_cgroup2_root_mount(mountinfo, 28, 0, 25));
+        assert!(!is_true_cgroup2_root_mount(mountinfo, 29, 0, 25));
+        assert!(!is_true_cgroup2_root_mount(mountinfo, 30, 0, 26));
+        assert!(!is_true_cgroup2_root_mount(mountinfo, 28, 0, 99));
+        assert!(!is_true_cgroup2_root_mount(mountinfo, 99, 0, 25));
+
+        let duplicate = "\
+28 22 0:25 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n\
+28 22 0:25 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
+        assert!(!is_true_cgroup2_root_mount(duplicate, 28, 0, 25));
     }
 }

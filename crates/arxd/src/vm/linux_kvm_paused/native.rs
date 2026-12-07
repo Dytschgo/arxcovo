@@ -296,7 +296,7 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
             return Err(Error::Stale);
         }
         scope.owner_provenance = Some(scope_digest(&owner));
-        leaf::parent(&self.cgroup, &scope)?;
+        leaf::parent(&self.cgroup, &self.procfs, &scope)?;
         process::credentials(&actual, &owner, false).map_err(|_| Error::Stale)?;
         let actual_ids = (
             rustix::process::getuid().as_raw(),
@@ -336,6 +336,7 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
     ) -> Result<LeafKey, Error> {
         leaf::validate(
             &self.cgroup,
+            &self.procfs,
             scope,
             (leaf, name, limits),
             |hierarchy| self.enrolled.resources(name, hierarchy, gate.child()),
@@ -351,7 +352,7 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
             .map_err(|_| Error::Stale)?;
         current
             .leaf
-            .rebind(&self.cgroup, &current.leaf.scope.journal)?;
+            .rebind(&self.cgroup, &self.procfs, &current.leaf.scope.journal)?;
         if current.leaf.members(Some(birth.key().pid)).ok() != Some(Members::Exact)
             || current.leaf.foreign()
         {
@@ -719,7 +720,7 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         if actual.journal != *scope || !leaf::attempt_name(name) {
             return LeafCreation::NeverCreated;
         }
-        let Ok(parent) = leaf::parent(&self.cgroup, scope) else {
+        let Ok(parent) = leaf::parent(&self.cgroup, &self.procfs, scope) else {
             return LeafCreation::NeverCreated;
         };
         match leaf::create(&parent, name) {
@@ -808,10 +809,9 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             Some((outcome, held_leaf, assets, io))
         })();
         let Some((outcome, leaf, assets, io)) = prepared else {
-            if leaf.foreign() {
-                return Spawn::Unknown;
+            if !leaf.foreign() {
+                self.never_created = Some(binding.attempt);
             }
-            self.never_created = Some(binding.attempt);
             return Spawn::NeverCreated;
         };
         self.record_spawn(outcome, binding.attempt, |child, cancel| Current {
@@ -842,7 +842,10 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         if current.binding.attempt != *attempt || !current.matches_scope(&actual) {
             return None;
         }
-        current.leaf.rebind(&self.cgroup, scope).ok()?;
+        current
+            .leaf
+            .rebind(&self.cgroup, &self.procfs, scope)
+            .ok()?;
         let birth = Birth::observe(
             &current.child,
             &self.procfs,
@@ -985,7 +988,7 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             let _held = &permit;
             current
                 .leaf
-                .rebind(&self.cgroup, scope)
+                .rebind(&self.cgroup, &self.procfs, scope)
                 .map_err(|_| invalid())?;
             let birth = current.birth.as_ref().ok_or_else(invalid)?;
             if current.leaf.members(Some(birth.key().pid))? != Members::Exact
@@ -1120,7 +1123,7 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         {
             return Err(Error::Stale);
         }
-        leaf.rebind(&self.cgroup, scope)?;
+        leaf.rebind(&self.cgroup, &self.procfs, scope)?;
         let members = leaf.members(Some(exact.pid)).map_err(|_| Error::Stale)?;
         if leaf.foreign() {
             current.contain_child(birth, &owner);
@@ -1228,7 +1231,8 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
         if leaf.scope != actual {
             return None;
         }
-        leaf.rebind(&self.cgroup, &actual.journal).ok()?;
+        leaf.rebind(&self.cgroup, &self.procfs, &actual.journal)
+            .ok()?;
         let members = if occupancy == LeafOccupancy::NoAuthorizedMember {
             leaf.members(None).ok()?
         } else if let Process::Child(current) = &self.process
@@ -1267,7 +1271,9 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
             && (current.receipt.is_some() || current.wait_done)
         {
             current.close();
-            self.process = Process::Empty;
+            if current.transports_closed() {
+                self.process = Process::Empty;
+            }
         }
         if !matches!(&self.process, Process::Child(current) if current.binding.attempt == attempt) {
             retire_attempt_foreign_flags(&mut self.foreign_leaves, attempt);
@@ -1362,7 +1368,7 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
         if actual.journal != *scope || !leaf::attempt_name(name) {
             return Err(Error::Stale);
         }
-        let parent = leaf::parent(&self.cgroup, scope)?;
+        let parent = leaf::parent(&self.cgroup, &self.procfs, scope)?;
         let fd = match leaf::open_dir(&parent, name) {
             Ok(fd) => fd,
             Err(Errno::NOENT) => return Ok(LeafBinding::Missing),
@@ -1415,7 +1421,7 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
         if actual.journal != *scope {
             return None;
         }
-        let parent = leaf::parent(&self.cgroup, scope).ok()?;
+        let parent = leaf::parent(&self.cgroup, &self.procfs, scope).ok()?;
         if !leaf::attempt_name(name) || key.cpu_policy.is_none() {
             return None;
         }
@@ -1437,7 +1443,7 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
         if leaf.foreign() {
             return None;
         }
-        leaf.rebind(&self.cgroup, scope).ok()?;
+        leaf.rebind(&self.cgroup, &self.procfs, scope).ok()?;
         if leaf.check_empty_no_member().ok() != Some(true) {
             return None;
         }

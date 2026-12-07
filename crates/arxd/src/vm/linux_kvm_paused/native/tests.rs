@@ -267,3 +267,307 @@ async fn foreign_leaf_cache_is_attempt_scoped_and_retires_clean_and_quarantined_
     host.retire_quarantined(attempt_a);
     assert!(host.foreign_leaves.is_empty());
 }
+
+fn fixture_scope(parent: DirectoryKey, unit: &str, delegation: &str) -> Scope {
+    Scope {
+        host: [1; 16],
+        boot: [2; 16],
+        policy_generation: 1,
+        unit: unit.into(),
+        invocation: [3; 16],
+        delegation: delegation.into(),
+        parent,
+        cgroup_namespace: 40,
+        pid_namespace: 50,
+        owner: crate::vm::linux_kvm_worker::Owner {
+            uid: 1000,
+            gid: 1000,
+        },
+        owner_provenance: Some([4; 32]),
+    }
+}
+
+fn fixture_owner_scope(scope: &Scope) -> InstalledOwnerScope {
+    use crate::vm::{
+        linux_test_admission::{
+            Owner as InstallingOwner,
+            owner_custody::{Invocation, fixtures::attest_scope},
+        },
+        paths::FileIdentity,
+    };
+
+    let image = FileIdentity {
+        volume: 1,
+        file: 2_u128.to_le_bytes(),
+    };
+    let identity = ScopeIdentity {
+        enrollment: [4; 16],
+        issuer_epoch: [5; 16],
+        service: Invocation {
+            id: scope.invocation,
+            process: [6; 16],
+            image,
+        },
+        actor: Invocation {
+            id: [7; 16],
+            process: [8; 16],
+            image,
+        },
+        boot: scope.boot,
+        pid_namespace: u128::from(scope.pid_namespace).to_le_bytes(),
+        user_namespace: 9_u128.to_le_bytes(),
+        cgroup_namespace: u128::from(scope.cgroup_namespace).to_le_bytes(),
+        mount_namespace: 10_u128.to_le_bytes(),
+        policy_generation: scope.policy_generation,
+        workload_policy: [11; 32],
+        writer_epoch: [12; 16],
+        owner: InstallingOwner {
+            uid: scope.owner.uid,
+            primary_gid: scope.owner.gid,
+            peer: [13; 16],
+            session: [14; 16],
+        },
+    };
+    attest_scope(&identity, &identity).unwrap()
+}
+
+fn fixture_plan(attempt: AttemptId) -> Plan {
+    let qemu = Asset {
+        file: crate::vm::linux_kvm_worker::FileKey {
+            device: 1,
+            inode: 2,
+        },
+        size: 1024,
+        sha256: [3; 32],
+        verity_sha256: [4; 32],
+    };
+    let bios = Asset {
+        file: crate::vm::linux_kvm_worker::FileKey {
+            device: 1,
+            inode: 3,
+        },
+        sha256: [5; 32],
+        verity_sha256: [6; 32],
+        ..qemu
+    };
+    Plan {
+        attempt,
+        claim: [7; 16],
+        charge: 1024,
+        limits: Limits {
+            pids: 50,
+            memory: 1024,
+            swap: 0,
+        },
+        qemu,
+        bios,
+        runtime_generation: 1,
+        firmware_generation: 2,
+        policy_sha256: QUALIFIER_POLICY_SHA256,
+        worker_generation: 3,
+        challenge: [8; 16],
+    }
+}
+
+fn fixture_leaf(
+    host: &mut NativeQualifierHost<AbsentProvider>,
+    dir: &Path,
+    attempt: AttemptId,
+    foreign: bool,
+) -> Leaf {
+    let fd = File::open(dir).unwrap();
+    let dir_key = leaf::key(&fd).unwrap();
+    let scope = fixture_scope(
+        DirectoryKey {
+            inode: dir_key.inode.saturating_sub(1).max(1),
+            ..dir_key
+        },
+        "arxcovo.service",
+        "system.slice/arxcovo.service",
+    );
+    let key = LeafKey {
+        kind: crate::vm::linux_kvm_worker::LeafKind::Cgroup2Domain,
+        directory: dir_key,
+        limits: Limits {
+            pids: 50,
+            memory: 1024,
+            swap: 0,
+        },
+        ancestor_pids_reserve: 50,
+        ancestor_memory_reserve: 4096,
+        cpu_policy: Some([9; 32]),
+    };
+    let reservation = ReservationScope {
+        owner: fixture_owner_scope(&scope),
+        journal: scope,
+    };
+    let flag = foreign_flag(&mut host.foreign_leaves, &attempt.leaf(), dir_key);
+    flag.store(foreign, Ordering::Release);
+    Leaf::with_foreign(&attempt.leaf(), fd, key, reservation, flag)
+}
+
+fn fixture_assets(plan: Plan) -> Assets {
+    let image = File::open("/dev/null").unwrap();
+    let firmware = File::open("/dev/null").unwrap();
+    let bootstrap = File::open("/dev/null").unwrap();
+    Assets {
+        pinned: PinnedAssets {
+            image,
+            firmware,
+            image_identity: crate::vm::paths::FileIdentity {
+                volume: 1,
+                file: 2_u128.to_le_bytes(),
+            },
+        },
+        bootstrap,
+        bootstrap_closure: [1; 32],
+        qemu_closure: [2; 32],
+        distribution: crate::vm::qemu_distribution::test_linux_distribution(),
+        plan,
+    }
+}
+
+#[tokio::test]
+async fn pre_clone_foreign_leaf_refuses_as_never_created_without_ambiguous_process() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut host = host(&Handle::current(), directory.path());
+    let attempt = AttemptId([0xc1; 16]);
+    let plan = fixture_plan(attempt);
+    let leaf = fixture_leaf(&mut host, directory.path(), attempt, true);
+    let assets = fixture_assets(plan.clone());
+
+    let outcome = host.clone_gated(
+        &leaf,
+        &assets,
+        plan.binding(),
+        Instant::now() + Duration::from_secs(5),
+    );
+    assert!(matches!(outcome, Spawn::NeverCreated));
+    assert!(host.foreign_membership(&leaf));
+    assert!(host.ready_for_start());
+    assert!(matches!(host.process, Process::Empty));
+    assert!(!host.prove_no_spawn(attempt));
+}
+
+#[tokio::test]
+async fn inconsistent_unit_and_non_root_cgroup_leave_candidate_parent_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let candidate_parent = root.path().join("system.slice").join("arxcovo.service");
+    std::fs::create_dir_all(&candidate_parent).unwrap();
+    let parent_fd = File::open(&candidate_parent).unwrap();
+    let parent_key = leaf::key(&parent_fd).unwrap();
+    let procfs = File::open("/proc").unwrap();
+    let root_fd = File::open(root.path()).unwrap();
+
+    let mismatched = fixture_scope(parent_key, "other.service", "system.slice/arxcovo.service");
+    assert_eq!(
+        leaf::parent(&root_fd, &procfs, &mismatched).unwrap_err(),
+        Error::Stale
+    );
+
+    let matching = fixture_scope(
+        parent_key,
+        "arxcovo.service",
+        "system.slice/arxcovo.service",
+    );
+    assert_eq!(
+        leaf::parent(&root_fd, &procfs, &matching).unwrap_err(),
+        Error::Stale
+    );
+
+    let mut host = host(&Handle::current(), root.path());
+    let attempt = AttemptId([0xc2; 16]);
+    let limits = Limits {
+        pids: 50,
+        memory: 1024,
+        swap: 0,
+    };
+    assert!(matches!(
+        host.create_leaf(&mismatched, &attempt.leaf(), limits),
+        LeafCreation::NeverCreated
+    ));
+    assert!(matches!(
+        host.create_leaf(&matching, &attempt.leaf(), limits),
+        LeafCreation::NeverCreated
+    ));
+    assert!(
+        std::fs::read_dir(&candidate_parent)
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn quarantine_retirement_waits_for_observer_completion_before_freeing_slot() {
+    use std::io::Read;
+
+    let attempt = AttemptId([0xc3; 16]);
+    let Some(child) = terminating_child(attempt) else {
+        return;
+    };
+    let key = test_key(&child);
+    let directory = tempfile::tempdir().unwrap();
+    let mut host = host(&Handle::current(), directory.path());
+    let plan = fixture_plan(attempt);
+    let leaf = fixture_leaf(&mut host, directory.path(), attempt, true);
+    let assets = fixture_assets(plan.clone());
+
+    let (actor_qmp, mut peer_qmp) = UnixStream::pair().unwrap();
+    peer_qmp.set_nonblocking(true).unwrap();
+    let (_tx, result) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _held_endpoint = actor_qmp;
+        std::future::pending::<()>().await;
+    });
+
+    host.process = Process::Child(Box::new(Current {
+        child,
+        birth: None,
+        cutoff: Instant::now() + Duration::from_secs(5),
+        leaf,
+        binding: plan.binding(),
+        assets,
+        bootstrap: Bootstrap::Closed,
+        stdio: None,
+        worker: Some(Observation { result, task }),
+        cancel: Shutdown::default(),
+        receipt: Some(Reap {
+            process: key,
+            code: WaitCode::Killed,
+            status: 9,
+        }),
+        wait_done: true,
+        go_sent: true,
+    }));
+
+    // Synchronously calling retire_quarantined aborts the observer task, but
+    // before the runtime polls cancellation to completion the slot must remain
+    // held and ready_for_start() must stay false.
+    host.retire_quarantined(attempt);
+    assert!(!host.ready_for_start());
+    assert!(matches!(host.process, Process::Child(_)));
+    assert_eq!(host.foreign_leaves.len(), 1);
+    let mut buf = [0_u8; 1];
+    assert_eq!(
+        peer_qmp.read(&mut buf).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    // Yield until the aborted observer task finishes and drops its QMP stream.
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+        if let Process::Child(current) = &host.process
+            && current.transports_closed()
+        {
+            break;
+        }
+    }
+    assert_eq!(peer_qmp.read(&mut buf).unwrap(), 0);
+
+    // Retrying retire_quarantined now frees the slot and clears attempt flags.
+    host.retire_quarantined(attempt);
+    assert!(host.ready_for_start());
+    assert!(matches!(host.process, Process::Empty));
+    assert!(host.foreign_leaves.is_empty());
+}

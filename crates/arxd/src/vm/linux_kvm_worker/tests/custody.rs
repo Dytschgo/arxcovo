@@ -197,3 +197,125 @@ fn ambiguous_spawn_refuses_new_reservations_even_with_spare_capacity() {
     assert_eq!(fx.actor().open_attempt().unwrap(), None);
     fx.assert_no_release();
 }
+
+#[test]
+fn pre_clone_foreign_membership_quarantines_without_blocking_spare_capacity() {
+    let mut fx = Fixture::with_capacity(2048);
+    fx.start();
+    fx.fault(Fault::PreCloneForeignMember);
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+    assert!(fx.charged());
+    assert!(fx.kernel.borrow().leaf.is_some());
+    assert!(fx.actor().live.is_none());
+    assert!(fx.actor().host.ready_for_start());
+    assert_eq!(fx.actor().host.retired, [ID]);
+    fx.assert_count(Effect::Clone, 0);
+    fx.assert_no_release();
+
+    // Spare capacity permits a different attempt once the pre-clone quarantine
+    // is durable, while the quarantined attempt's leaf and charge stay held.
+    fx.clear(Fault::PreCloneForeignMember);
+    let mut next_plan = plan();
+    next_plan.attempt = AttemptId([9; 16]);
+    next_plan.claim = [19; 16];
+    let _observer = fx
+        .actor()
+        .start(next_plan.clone(), Instant::now() + SETUP)
+        .unwrap();
+    assert_eq!(fx.actor().open_attempt().unwrap(), Some(next_plan.attempt));
+    assert_eq!(fx.actor().receipt(ID).unwrap(), Some(receipt));
+    assert!(fx.charged());
+
+    // Without spare capacity the quarantined charge still enforces Capacity
+    // (never permanent Busy).
+    let mut tight = Fixture::with_capacity(1024);
+    tight.start();
+    tight.fault(Fault::PreCloneForeignMember);
+    let tight_receipt = tight.finish();
+    assert_eq!(tight_receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(tight_receipt.cause(), Cause::RecoveryIdentity);
+    assert!(tight.actor().live.is_none());
+    assert!(tight.actor().host.ready_for_start());
+    tight.clear(Fault::PreCloneForeignMember);
+    assert_eq!(
+        tight.actor().start(next_plan, Instant::now() + SETUP).err(),
+        Some(Error::Capacity)
+    );
+}
+
+#[test]
+fn inconsistent_enrolled_unit_is_rejected_before_leaf_creation() {
+    let mut mismatched = scope();
+    mismatched.unit = "other.service".into();
+    assert!(!mismatched.valid());
+
+    let mut fx = Fixture::new();
+    fx.fault(Fault::UnitMismatch);
+    assert_eq!(
+        fx.actor().start(plan(), Instant::now() + SETUP).err(),
+        Some(Error::Invalid)
+    );
+    assert_eq!(fx.actor().open_attempt().unwrap(), None);
+    assert_eq!(fx.actor().receipt(ID).unwrap(), None);
+    assert!(fx.kernel.borrow().leaf.is_none());
+    fx.assert_count(Effect::Create, 0);
+}
+
+#[test]
+fn quarantine_blocks_slot_reuse_until_qmp_observer_closes_and_retains_charge() {
+    let mut fx = Fixture::with_capacity(2048);
+    fx.start();
+    fx.to(Phase::Observing);
+    fx.fault(Fault::WorkerDead);
+    fx.fault(Fault::ForeignLeafMember);
+    fx.fault(Fault::ObserverPending);
+
+    // Quarantine and reap complete, but the QMP observer endpoint is still
+    // open so the live slot must stay occupied and refuse new starts.
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+    assert!(fx.record().reap.is_none());
+    assert_eq!(fx.step(), Some(receipt));
+    assert_eq!(fx.step(), Some(receipt));
+    assert!(fx.record().reap.is_some());
+
+    let mut next_plan = plan();
+    next_plan.attempt = AttemptId([8; 16]);
+    next_plan.claim = [18; 16];
+    for _ in 0..3 {
+        assert_eq!(fx.step(), Some(receipt));
+        assert!(fx.actor().live.is_some());
+        assert!(!fx.actor().host.ready_for_start());
+        assert!(fx.actor().host.retired.is_empty());
+        assert!(fx.charged());
+        fx.assert_no_release();
+        assert_eq!(
+            fx.actor()
+                .start(next_plan.clone(), Instant::now() + SETUP)
+                .err(),
+            Some(Error::Busy)
+        );
+    }
+
+    // Once the cancelled observer finishes and closes its QMP endpoint, the
+    // next tick retires the actor slot while keeping the quarantined charge.
+    fx.clear(Fault::ObserverPending);
+    assert_eq!(fx.step(), Some(receipt));
+    assert!(fx.actor().live.is_none());
+    assert!(fx.actor().host.ready_for_start());
+    assert_eq!(fx.actor().host.retired, [ID]);
+    assert!(fx.charged());
+    fx.assert_no_release();
+
+    let _observer = fx
+        .actor()
+        .start(next_plan.clone(), Instant::now() + SETUP)
+        .unwrap();
+    assert_eq!(fx.actor().open_attempt().unwrap(), Some(next_plan.attempt));
+    assert_eq!(fx.actor().receipt(ID).unwrap(), Some(receipt));
+    assert!(fx.charged());
+    fx.assert_no_release();
+}

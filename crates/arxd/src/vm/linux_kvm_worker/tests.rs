@@ -145,6 +145,7 @@ enum Fault {
     NoKvm,
     ForeignProcess,
     ForeignLeafMember,
+    PreCloneForeignMember,
     ForeignBinding,
     ReplacedImage,
     LeafNeverCreated,
@@ -156,6 +157,7 @@ enum Fault {
     WaitBlocked,
     WaitError,
     WaitLost,
+    ObserverPending,
     EventsMalformed,
     KillUnknown,
     Exited,
@@ -163,6 +165,7 @@ enum Fault {
     PidReused,
     HiddenProcfs,
     UnitRebound,
+    UnitMismatch,
     AttestUnavailable,
     AttestInvalid,
     MissingOwnerProvenance,
@@ -227,6 +230,7 @@ struct Host {
     report: Option<WorkerReport>,
     leaf_foreign: Cell<bool>,
     ambiguous_spawn: bool,
+    observer_pending: Cell<bool>,
     retired: Vec<AttemptId>,
 }
 
@@ -275,6 +279,9 @@ impl SupervisorQualifierHost for Host {
         }
         if self.fault(Fault::UnitRebound) {
             scope.invocation = [70; 16];
+        }
+        if self.fault(Fault::UnitMismatch) {
+            scope.unit = "other.service".into();
         }
         Ok(scope)
     }
@@ -341,6 +348,10 @@ impl SupervisorQualifierHost for Host {
         assert_eq!(assets.0, ID);
         assert_eq!(binding, plan().binding());
         assert!(self.kernel.borrow().task.is_none());
+        if self.fault(Fault::PreCloneForeignMember) {
+            self.leaf_foreign.set(true);
+            return Spawn::NeverCreated;
+        }
         self.audit(Effect::Clone, Some(leaf.directory));
         if self.fault(Fault::CloneNeverCreated) {
             return Spawn::NeverCreated;
@@ -497,10 +508,15 @@ impl SupervisorQualifierHost for Host {
     }
 
     fn ready_for_start(&self) -> bool {
-        !self.ambiguous_spawn
+        !self.ambiguous_spawn && !self.observer_pending.get()
     }
 
     fn retire_quarantined(&mut self, attempt: AttemptId) {
+        if self.fault(Fault::ObserverPending) {
+            self.observer_pending.set(true);
+            return;
+        }
+        self.observer_pending.set(false);
         self.retired.push(attempt);
     }
 
@@ -699,6 +715,7 @@ impl Fixture {
             report: None,
             leaf_foreign: Cell::new(false),
             ambiguous_spawn: false,
+            observer_pending: Cell::new(false),
             retired: Vec::new(),
         }
     }

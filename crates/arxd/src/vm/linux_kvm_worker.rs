@@ -79,6 +79,7 @@ impl Scope {
             && component(&self.unit)
             && self.delegation.len() <= 1024
             && self.delegation.split('/').all(component)
+            && self.delegation.split('/').any(|name| name == self.unit)
             && self.parent.mount != 0
             && self.parent.inode != 0
             && self.cgroup_namespace != 0
@@ -706,7 +707,7 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
             return Ok(None);
         };
         let result = self.drive(&mut live);
-        let keep_live = match &result {
+        let mut keep_live = match &result {
             Ok(Some(receipt)) if receipt.disposition != Disposition::Quarantined => false,
             Ok(Some(_)) => {
                 live.pending.is_some()
@@ -718,13 +719,19 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
             }
             _ => true,
         };
+        if !keep_live
+            && matches!(
+                &result,
+                Ok(Some(receipt)) if receipt.disposition == Disposition::Quarantined
+            )
+        {
+            self.host.retire_quarantined(live.record.plan.attempt);
+            if !self.host.ready_for_start() {
+                keep_live = true;
+            }
+        }
         if keep_live {
             self.live = Some(live);
-        } else if matches!(
-            &result,
-            Ok(Some(receipt)) if receipt.disposition == Disposition::Quarantined
-        ) {
-            self.host.retire_quarantined(live.record.plan.attempt);
         }
         result
     }
@@ -917,8 +924,12 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
                 }
             }
             Spawn::NeverCreated => {
-                next.no_child = true;
-                live.stop(&mut self.host, next, Cause::Spawn);
+                if self.host.foreign_membership(leaf) {
+                    live.quarantine(&mut self.host, next, Cause::RecoveryIdentity);
+                } else {
+                    next.no_child = true;
+                    live.stop(&mut self.host, next, Cause::Spawn);
+                }
             }
             Spawn::Unknown => {
                 live.ambiguous_spawn = true;
