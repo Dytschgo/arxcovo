@@ -30,12 +30,7 @@ pub(super) fn succeeded(ok: i32) -> io::Result<()> {
 }
 
 pub(super) fn handle(raw: HANDLE) -> io::Result<OwnedHandle> {
-    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
-        Err(io::Error::last_os_error())
-    } else {
-        // SAFETY: callers pass a freshly returned, CloseHandle-owned handle.
-        Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
-    }
+    acquire(HandleSource::Returned(raw), HandleInheritance::Disabled)
 }
 
 pub(super) fn inheritable() -> SECURITY_ATTRIBUTES {
@@ -52,6 +47,63 @@ pub(super) enum HandleInheritance {
     Enabled,
 }
 
+enum HandleSource<'a> {
+    Returned(HANDLE),
+    File {
+        name: &'a [u16],
+        access: u32,
+        share: FILE_SHARE_MODE,
+        flags: FILE_FLAGS_AND_ATTRIBUTES,
+    },
+    Event(Option<&'a [u16]>),
+}
+
+fn acquire(source: HandleSource<'_>, inheritance: HandleInheritance) -> io::Result<OwnedHandle> {
+    let name = match source {
+        HandleSource::Returned(_) => None,
+        HandleSource::File { name, .. } => Some(name),
+        HandleSource::Event(name) => name,
+    };
+    if name.is_some_and(|name| name.last() != Some(&0)) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let attributes = matches!(inheritance, HandleInheritance::Enabled).then(inheritable);
+    let security = attributes.as_ref().map_or(null(), from_ref);
+
+    // SAFETY: any supplied name is NUL-terminated. The optional security
+    // attributes have a null descriptor and stay live across the call. Both
+    // constructors return CloseHandle-owned handles on success. Callers of
+    // handle transfer that same ownership through Returned. Reject both
+    // failure sentinels before transferring ownership to OwnedHandle.
+    unsafe {
+        let raw = match source {
+            HandleSource::Returned(raw) => raw,
+            HandleSource::File {
+                name,
+                access,
+                share,
+                flags,
+            } => CreateFileW(
+                name.as_ptr(),
+                access,
+                share,
+                security,
+                OPEN_EXISTING,
+                flags,
+                null_mut(),
+            ),
+            HandleSource::Event(name) => {
+                CreateEventW(security, 1, 0, name.map_or(null(), <[u16]>::as_ptr))
+            }
+        };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(OwnedHandle::from_raw_handle(raw))
+        }
+    }
+}
+
 pub(super) fn open_existing(
     name: &[u16],
     access: u32,
@@ -59,26 +111,15 @@ pub(super) fn open_existing(
     flags: FILE_FLAGS_AND_ATTRIBUTES,
     inheritance: HandleInheritance,
 ) -> io::Result<OwnedHandle> {
-    if name.last() != Some(&0) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let security = match inheritance {
-        HandleInheritance::Disabled => None,
-        HandleInheritance::Enabled => Some(inheritable()),
-    };
-    // SAFETY: name is NUL-terminated and the optional attributes are live,
-    // initialized, and carry a null security descriptor.
-    handle(unsafe {
-        CreateFileW(
-            name.as_ptr(),
+    acquire(
+        HandleSource::File {
+            name,
             access,
             share,
-            security.as_ref().map_or(null(), from_ref),
-            OPEN_EXISTING,
             flags,
-            null_mut(),
-        )
-    })
+        },
+        inheritance,
+    )
 }
 
 pub(super) fn event() -> io::Result<OwnedHandle> {
@@ -90,17 +131,7 @@ pub(super) fn create_event(
     inheritance: HandleInheritance,
 ) -> io::Result<OwnedHandle> {
     let name = name.map(wide);
-    let attributes = matches!(inheritance, HandleInheritance::Enabled).then(inheritable);
-    // SAFETY: the optional UTF-16 name is NUL-terminated, and the optional
-    // attributes are initialized with a null security descriptor.
-    handle(unsafe {
-        CreateEventW(
-            attributes.as_ref().map_or(null(), from_ref),
-            1,
-            0,
-            name.as_ref().map_or(null(), Vec::as_ptr),
-        )
-    })
+    acquire(HandleSource::Event(name.as_deref()), inheritance)
 }
 
 pub(super) fn signal(event: &OwnedHandle) {
@@ -128,6 +159,23 @@ pub(super) enum Wait {
 
 const CANCELLED_INDEX: u32 = WAIT_OBJECT_0 + 1;
 
+fn wait_for_handles(
+    first: BorrowedHandle<'_>,
+    second: Option<BorrowedHandle<'_>>,
+    millis: u32,
+) -> u32 {
+    // SAFETY: the borrows keep the objects live for the call. The two-object
+    // wait takes an array of exactly two initialized entries, in priority order.
+    unsafe {
+        if let Some(second) = second {
+            let handles = [first.as_raw_handle(), second.as_raw_handle()];
+            WaitForMultipleObjects(2, handles.as_ptr(), 0, millis)
+        } else {
+            WaitForSingleObject(first.as_raw_handle(), millis)
+        }
+    }
+}
+
 /// `INFINITE` is only reachable through an explicit `None` deadline, because
 /// `millis_left` saturates below it. Readiness takes priority when both signal.
 pub(super) fn wait_for(
@@ -136,9 +184,7 @@ pub(super) fn wait_for(
     deadline: Option<Instant>,
 ) -> io::Result<Wait> {
     let millis = deadline.map_or(INFINITE, millis_left);
-    let handles = [ready.as_raw_handle(), cancel.as_raw_handle()];
-    // SAFETY: the borrows keep both handles live for the wait.
-    match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, millis) } {
+    match wait_for_handles(ready, Some(cancel), millis) {
         WAIT_OBJECT_0 => Ok(Wait::Ready),
         CANCELLED_INDEX => Ok(Wait::Cancelled),
         WAIT_TIMEOUT => Ok(Wait::Deadline),
@@ -147,8 +193,7 @@ pub(super) fn wait_for(
 }
 
 pub(super) fn signaled(handle: BorrowedHandle<'_>, millis: u32) -> io::Result<bool> {
-    // SAFETY: the borrow keeps the handle live for the wait.
-    match unsafe { WaitForSingleObject(handle.as_raw_handle(), millis) } {
+    match wait_for_handles(handle, None, millis) {
         WAIT_OBJECT_0 => Ok(true),
         WAIT_TIMEOUT => Ok(false),
         _ => Err(io::Error::last_os_error()),
@@ -206,4 +251,54 @@ pub(super) fn bounded<T: Send + 'static>(
         return Bounded::Missed;
     }
     join_ready(worker).map_or(Bounded::Missed, Bounded::Done)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::IntoRawHandle;
+
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, GENERIC_READ};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    use super::*;
+
+    #[test]
+    fn acquire_rejects_both_win32_failure_sentinels() {
+        assert!(handle(null_mut()).is_err());
+        assert!(handle(INVALID_HANDLE_VALUE).is_err());
+    }
+
+    #[test]
+    fn acquire_preserves_file_open_and_error_semantics() {
+        let path = std::env::current_exe().unwrap();
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let open =
+            |name: &[u16]| open_existing(name, GENERIC_READ, share, 0, HandleInheritance::Enabled);
+        let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
+        assert_eq!(open(&name).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        name.push(0);
+        let file = std::fs::File::from(open(&name).unwrap());
+        assert!(file.metadata().unwrap().len() > 0);
+
+        let missing = path.with_extension("arx-guest-missing-file");
+        let name: Vec<_> = missing.as_os_str().encode_wide().chain([0]).collect();
+        assert_eq!(
+            open(&name).unwrap_err().raw_os_error(),
+            Some(ERROR_FILE_NOT_FOUND.cast_signed())
+        );
+    }
+
+    #[test]
+    fn readopted_event_can_be_signaled_and_waited_on() {
+        let ready = handle(event().unwrap().into_raw_handle()).unwrap();
+        let cancel = event().unwrap();
+        let poll = || wait_for(ready.as_handle(), cancel.as_handle(), Some(Instant::now()));
+        assert_eq!(poll().unwrap(), Wait::Deadline);
+        signal(&ready);
+        assert_eq!(poll().unwrap(), Wait::Ready);
+        assert!(signaled(ready.as_handle(), 0).unwrap());
+    }
 }

@@ -65,27 +65,27 @@ struct Status {
     handle: SERVICE_STATUS_HANDLE,
 }
 
-// SCM may invoke the registered callback from another thread. The opaque
+// SAFETY: SCM may invoke the registered callback from another thread. The opaque
 // status handle is SCM-owned and only accessed under Service::status.
 unsafe impl Send for Status {}
 
-impl Status {
-    fn publish(&self, failed: bool) -> bool {
-        let (state, controls, hint) = match self.phase {
-            Phase::Starting => (
+impl Phase {
+    fn report(self, failed: bool) -> SERVICE_STATUS {
+        let (state, controls, hint) = match self {
+            Self::Starting => (
                 SERVICE_START_PENDING,
                 0,
                 u32::try_from(START_BUDGET.as_millis()).expect("start budget fits in u32"),
             ),
-            Phase::Running => (
+            Self::Running => (
                 SERVICE_RUNNING,
                 SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
                 0,
             ),
-            Phase::Stopping => (SERVICE_STOP_PENDING, 0, 4000),
-            Phase::Stopped => (SERVICE_STOPPED, 0, 0),
+            Self::Stopping => (SERVICE_STOP_PENDING, 0, 4000),
+            Self::Stopped => (SERVICE_STOPPED, 0, 0),
         };
-        let status = SERVICE_STATUS {
+        SERVICE_STATUS {
             dwServiceType: SERVICE_WIN32_OWN_PROCESS,
             dwCurrentState: state,
             dwControlsAccepted: controls,
@@ -97,9 +97,13 @@ impl Status {
             dwServiceSpecificExitCode: u32::from(failed),
             dwCheckPoint: u32::from(hint != 0),
             dwWaitHint: hint,
-        };
-        // SAFETY: this handle is the live registration and status is initialized.
-        unsafe { SetServiceStatus(self.handle, &raw const status) != 0 }
+        }
+    }
+}
+
+impl Status {
+    fn publish(&self, failed: bool) -> bool {
+        ScmCall::Publish(self, &self.phase.report(failed)).run()
     }
 }
 
@@ -125,6 +129,44 @@ struct Service {
 }
 
 static SERVICE: OnceLock<Service> = OnceLock::new();
+
+enum ScmCall<'a> {
+    Dispatch,
+    Register(&'a mut SERVICE_STATUS_HANDLE),
+    Publish(&'a Status, &'a SERVICE_STATUS),
+}
+
+impl ScmCall<'_> {
+    fn run(self) -> bool {
+        // SAFETY: Dispatch runs after SERVICE is initialized and uses a live,
+        // terminated table. Register uses the static service name and callback
+        // with no context. Publish uses a live SCM registration under the status
+        // lock and borrows an initialized native report for the call.
+        unsafe {
+            match self {
+                Self::Dispatch => {
+                    StartServiceCtrlDispatcherW(service_table(SERVICE_NAME).as_ptr()) != 0
+                }
+                Self::Register(handle) => {
+                    *handle =
+                        RegisterServiceCtrlHandlerExW(SERVICE_NAME.as_ptr(), Some(control), null());
+                    !handle.is_null()
+                }
+                Self::Publish(status, report) => SetServiceStatus(status.handle, report) != 0,
+            }
+        }
+    }
+}
+
+fn service_table(name: &'static [u16]) -> [SERVICE_TABLE_ENTRYW; 2] {
+    [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: name.as_ptr().cast_mut(),
+            lpServiceProc: Some(service_main),
+        },
+        SERVICE_TABLE_ENTRYW::default(),
+    ]
+}
 
 unsafe extern "system" fn control(
     code: u32,
@@ -168,16 +210,9 @@ pub(crate) fn serve_service() -> Result<(), &'static str> {
             result: OnceLock::new(),
         })
         .map_err(|_| "service dispatcher unavailable")?;
-    let table = [
-        SERVICE_TABLE_ENTRYW {
-            lpServiceName: SERVICE_NAME.as_ptr().cast_mut(),
-            lpServiceProc: Some(service_main),
-        },
-        SERVICE_TABLE_ENTRYW::default(),
-    ];
-    // SAFETY: table is terminated and lives until the dispatcher returns.
-    succeeded(unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) })
-        .map_err(|_| "service dispatcher unavailable")?;
+    if !ScmCall::Dispatch.run() {
+        return Err("service dispatcher unavailable");
+    }
     SERVICE
         .get()
         .and_then(|service| service.result.get())
@@ -189,10 +224,8 @@ fn run_service(service: &Service) -> Result<(), &'static str> {
     let deadline = Instant::now() + START_BUDGET;
     {
         let mut registration = service.status.lock().expect("service status lock");
-        // SAFETY: fixed terminated name and static callback/state.
-        let handle =
-            unsafe { RegisterServiceCtrlHandlerExW(SERVICE_NAME.as_ptr(), Some(control), null()) };
-        if handle.is_null() {
+        let mut handle = null_mut();
+        if !ScmCall::Register(&mut handle).run() {
             return Err("service control unavailable");
         }
         let status = registration.insert(Status {
@@ -302,6 +335,23 @@ pub(super) fn port_name(info: &[u8]) -> Option<&[u8]> {
 
 struct DeviceSet(HDEVINFO);
 
+enum InterfacePath {
+    End,
+    Disappeared,
+    Present(Vec<u16>),
+}
+
+fn interface_available(result: io::Result<()>, index: u32) -> Result<bool, &'static str> {
+    match result {
+        Ok(()) if index == MAX_INTERFACES => Err("serial interface limit"),
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_NO_MORE_ITEMS) => {
+            Ok(false)
+        }
+        Err(_) => Err("serial enumeration failed"),
+    }
+}
+
 impl DeviceSet {
     fn present_serial() -> Result<Self, &'static str> {
         // SAFETY: fixed present-interface query, no caller-provided path or class.
@@ -319,56 +369,38 @@ impl DeviceSet {
         Ok(Self(raw))
     }
 
-    fn interface_at(&self, index: u32) -> Result<Option<SP_DEVICE_INTERFACE_DATA>, &'static str> {
+    fn interface_path_at(&self, index: u32) -> Result<InterfacePath, &'static str> {
         let mut interface = SP_DEVICE_INTERFACE_DATA {
             cbSize: u32::try_from(size_of::<SP_DEVICE_INTERFACE_DATA>()).expect("size fits in u32"),
             ..Default::default()
         };
-        // SAFETY: self owns the live set and interface is a correctly sized output.
-        let result = succeeded(unsafe {
-            SetupDiEnumDeviceInterfaces(self.0, null(), &PORT_GUID, index, &raw mut interface)
-        });
-        match result {
-            Ok(()) => Ok(Some(interface)),
-            Err(error)
-                if error.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_NO_MORE_ITEMS) =>
-            {
-                Ok(None)
-            }
-            Err(_) => Err("serial enumeration failed"),
-        }
-    }
-
-    fn interface_device_path(
-        &self,
-        interface: &SP_DEVICE_INTERFACE_DATA,
-    ) -> Result<Option<Vec<u16>>, &'static str> {
         let mut detail = InterfaceDetail::new();
         let mut used = 0;
-        // SAFETY: interface came from this live set. The output has the native
-        // field offsets, initialized cbSize and capacity passed to SetupAPI.
-        let result = succeeded(unsafe {
-            SetupDiGetDeviceInterfaceDetailW(
+        let capacity = u32::try_from(size_of::<InterfaceDetail>()).expect("size fits in u32");
+        // SAFETY: self owns the live set. Both output buffers have initialized
+        // native headers and sufficient capacity. The detail call only uses
+        // an interface successfully enumerated from this same set.
+        let result = unsafe {
+            let enumerated = succeeded(SetupDiEnumDeviceInterfaces(
                 self.0,
-                interface,
+                null(),
+                &PORT_GUID,
+                index,
+                &raw mut interface,
+            ));
+            if !interface_available(enumerated, index)? {
+                return Ok(InterfacePath::End);
+            }
+            succeeded(SetupDiGetDeviceInterfaceDetailW(
+                self.0,
+                &interface,
                 (&raw mut detail).cast(),
-                u32::try_from(size_of::<InterfaceDetail>()).expect("size fits in u32"),
+                capacity,
                 &raw mut used,
                 null_mut(),
-            )
-        });
-        match result {
-            Ok(()) => detail
-                .path(used)
-                .map(|path| Some(path.to_vec()))
-                .ok_or("serial interface detail malformed"),
-            Err(error)
-                if error.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_NO_SUCH_DEVICE) =>
-            {
-                Ok(None)
-            }
-            Err(_) => Err("serial interface detail failed"),
-        }
+            ))
+        };
+        detail.finish_lookup(result, used)
     }
 }
 
@@ -415,6 +447,25 @@ impl InterfaceDetail {
         let path = self.path.get(..bytes / size_of::<u16>())?;
         let (&last, name) = path.split_last()?;
         (last == 0 && !name.is_empty() && !name.contains(&0)).then_some(path)
+    }
+
+    fn finish_lookup(
+        &self,
+        result: io::Result<()>,
+        used: u32,
+    ) -> Result<InterfacePath, &'static str> {
+        match result {
+            Ok(()) => self
+                .path(used)
+                .map(|path| InterfacePath::Present(path.to_vec()))
+                .ok_or("serial interface detail malformed"),
+            Err(error)
+                if error.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_NO_SUCH_DEVICE) =>
+            {
+                Ok(InterfacePath::Disappeared)
+            }
+            Err(_) => Err("serial interface detail failed"),
+        }
     }
 }
 
@@ -489,14 +540,10 @@ fn discover_once(stop: &OwnedHandle, deadline: Instant) -> Result<Discovery, &'s
         if Instant::now() >= deadline || signaled(stop.as_handle(), 0).unwrap_or(true) {
             return Err("serial discovery interrupted");
         }
-        let Some(interface) = devices.interface_at(index)? else {
-            return Ok(found.map_or(Discovery::Absent, Discovery::Found));
-        };
-        if index == MAX_INTERFACES {
-            return Err("serial interface limit");
-        }
-        let Some(path) = devices.interface_device_path(&interface)? else {
-            return Ok(Discovery::Absent);
+        let path = match devices.interface_path_at(index)? {
+            InterfacePath::End => return Ok(found.map_or(Discovery::Absent, Discovery::Found)),
+            InterfacePath::Disappeared => return Ok(Discovery::Absent),
+            InterfacePath::Present(path) => path,
         };
         match open_matching_port(&path, stop, deadline)? {
             PortProbe::Disappeared => return Ok(Discovery::Absent),
@@ -658,8 +705,107 @@ pub(super) fn serve_sessions(
 }
 
 #[cfg(test)]
+mod scm_tests {
+    use super::*;
+
+    #[test]
+    fn scm_dispatch_table_contains_one_service_and_null_terminator() {
+        let name = SERVICE_NAME;
+        let [entry, terminator] = service_table(name);
+        assert_eq!(name.last(), Some(&0));
+        assert_eq!(entry.lpServiceName.cast_const(), name.as_ptr());
+        assert!(entry.lpServiceProc.is_some());
+        assert!(terminator.lpServiceName.is_null());
+        assert!(terminator.lpServiceProc.is_none());
+    }
+
+    #[test]
+    fn scm_reports_preserve_controls_checkpoints_and_exit_codes() {
+        for (phase, state, controls, checkpoint, hint) in [
+            (Phase::Starting, SERVICE_START_PENDING, 0, 1, 30_000),
+            (
+                Phase::Running,
+                SERVICE_RUNNING,
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+                0,
+                0,
+            ),
+            (Phase::Stopping, SERVICE_STOP_PENDING, 0, 1, 4000),
+            (Phase::Stopped, SERVICE_STOPPED, 0, 0, 0),
+        ] {
+            let report = phase.report(false);
+            assert_eq!(report.dwServiceType, SERVICE_WIN32_OWN_PROCESS);
+            assert_eq!(report.dwCurrentState, state);
+            assert_eq!(report.dwControlsAccepted, controls);
+            assert_eq!(report.dwCheckPoint, checkpoint);
+            assert_eq!(report.dwWaitHint, hint);
+            assert_eq!(report.dwWin32ExitCode, NO_ERROR);
+            assert_eq!(report.dwServiceSpecificExitCode, 0);
+        }
+
+        let report = Phase::Stopped.report(true);
+        assert_eq!(report.dwWin32ExitCode, ERROR_SERVICE_SPECIFIC_ERROR);
+        assert_eq!(report.dwServiceSpecificExitCode, 1);
+    }
+}
+
+#[cfg(test)]
 mod detail_tests {
     use super::*;
+
+    #[test]
+    fn setupapi_checks_exhaustion_before_enforcing_interface_limit() {
+        assert_eq!(interface_available(Ok(()), MAX_INTERFACES - 1), Ok(true));
+        assert_eq!(
+            interface_available(Ok(()), MAX_INTERFACES),
+            Err("serial interface limit")
+        );
+        assert_eq!(
+            interface_available(
+                Err(io::Error::from_raw_os_error(
+                    ERROR_NO_MORE_ITEMS.cast_signed()
+                )),
+                MAX_INTERFACES,
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            interface_available(
+                Err(io::Error::from_raw_os_error(
+                    ERROR_FILE_NOT_FOUND.cast_signed()
+                )),
+                0,
+            ),
+            Err("serial enumeration failed")
+        );
+    }
+
+    #[test]
+    fn setupapi_distinguishes_disappeared_interfaces_from_bad_details() {
+        let detail = InterfaceDetail::new();
+        assert!(matches!(
+            detail.finish_lookup(
+                Err(io::Error::from_raw_os_error(
+                    ERROR_NO_SUCH_DEVICE.cast_signed()
+                )),
+                0,
+            ),
+            Ok(InterfacePath::Disappeared)
+        ));
+        assert!(matches!(
+            detail.finish_lookup(
+                Err(io::Error::from_raw_os_error(
+                    ERROR_FILE_NOT_FOUND.cast_signed()
+                )),
+                0,
+            ),
+            Err("serial interface detail failed")
+        ));
+        assert!(matches!(
+            detail.finish_lookup(Ok(()), 0),
+            Err("serial interface detail malformed")
+        ));
+    }
 
     fn returned_size(units: usize) -> u32 {
         let offset = offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
@@ -678,6 +824,10 @@ mod detail_tests {
             detail.path(returned_size(3)),
             Some([0x0061, 0xd800, 0].as_slice())
         );
+        assert!(matches!(
+            detail.finish_lookup(Ok(()), returned_size(3)),
+            Ok(InterfacePath::Present(path)) if path == [0x0061, 0xd800, 0]
+        ));
     }
 
     #[test]
