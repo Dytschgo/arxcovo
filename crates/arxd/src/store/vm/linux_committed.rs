@@ -40,6 +40,9 @@ pub(crate) const DROP_V20: &str = "
     DROP TRIGGER linux_test_clone_origin_immutable;
     DROP TABLE linux_test_clone_origin;";
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
-#[allow(dead_code, reason = "installed Linux TEST boot dispatch is dormant")]
+#[cfg(any(test, target_os = "linux"))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "installed Linux TEST boot dispatch is dormant")
+)]
 pub(crate) mod proof;

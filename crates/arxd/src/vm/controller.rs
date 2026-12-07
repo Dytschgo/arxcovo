@@ -30,6 +30,8 @@ use std::{
 use std::sync::atomic::Ordering;
 
 mod foreground;
+#[cfg(any(target_os = "linux", test))]
+mod installed_linux;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod native;
 mod publication;
@@ -38,6 +40,11 @@ mod sweep;
 
 use foreground::static_target;
 pub(crate) use foreground::{ActivityReceipt, CatalogEntry, ForegroundSubject, Precheck};
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use installed_linux::{
+    InstalledCreateAdmission, InstalledCreatePlan, InstalledCreateRequest, InstalledRunAdmission,
+    InstalledRunPlan, InstalledRunRequest, RunSettlement, pre_recover_run_in_tx,
+};
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) use native::{ClonePublication, OwnedStop, SealedGolden};
 use sweep::SweepSchedule;
@@ -174,6 +181,7 @@ pub struct VmController<C> {
     policy: VmPolicy,
     clock: C,
     gate: Mutex<AdmissionGate>,
+    admission_closed: AtomicBool,
     sweeps: Mutex<Sweeps>,
     schedule: Mutex<SweepSchedule>,
     worker_binding: Arc<()>,
@@ -295,10 +303,40 @@ impl<C: Clock> VmController<C> {
             policy,
             clock,
             gate: Mutex::default(),
+            admission_closed: AtomicBool::new(false),
             sweeps: Mutex::default(),
             schedule: Mutex::default(),
             worker_binding: Arc::new(()),
         })
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "consumed by F-2b Part 2"))]
+    pub(crate) fn open_with_pre_recovery(
+        vm_state_root: &Path,
+        policy: VmPolicy,
+        clock: C,
+        pre_recover: impl FnOnce(&Connection, i64) -> Result<()>,
+    ) -> Result<Self> {
+        let store = VmStore::open_with_pre_recovery(vm_state_root, utc(clock.now())?, pre_recover)?;
+        Ok(Self {
+            store: Arc::new(store),
+            policy,
+            clock,
+            gate: Mutex::default(),
+            admission_closed: AtomicBool::new(false),
+            sweeps: Mutex::default(),
+            schedule: Mutex::default(),
+            worker_binding: Arc::new(()),
+        })
+    }
+
+    /// Lock-free immediate admission fence for synchronous `stop_accepting` / fatal accept.
+    #[cfg(any(target_os = "linux", test))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "consumed by F-2b Part 2"))]
+    pub(crate) fn fence_admission(&self) {
+        self.admission_closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Admit or refuse a VM lifecycle request against host policy and store state.
@@ -1493,6 +1531,8 @@ impl<C: Clock> VmController<C> {
     ///
     /// Returns an error if the admission gate lock is poisoned.
     pub fn close_admission(&self) -> Result<()> {
+        self.admission_closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut gate = self
             .gate
             .lock()

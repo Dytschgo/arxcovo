@@ -292,6 +292,28 @@ pub(crate) fn settle_released(
     owner: ReleaseOwner,
     now: i64,
 ) -> Result<()> {
+    settle_released_inner(db, operation, owner, None, now)
+}
+
+/// Scope-isolated variant of `settle_released` for installed Linux TEST expiry sweeps,
+/// preventing enrollment A's tombstone purge/eviction from touching enrollment B's rows.
+pub(crate) fn settle_released_scoped(
+    db: &Connection,
+    operation: Id,
+    owner: ReleaseOwner,
+    scope: &super::super::installed_linux::InstalledScope,
+    now: i64,
+) -> Result<()> {
+    settle_released_inner(db, operation, owner, Some(scope), now)
+}
+
+fn settle_released_inner(
+    db: &Connection,
+    operation: Id,
+    owner: ReleaseOwner,
+    installed_scope: Option<&super::super::installed_linux::InstalledScope>,
+    now: i64,
+) -> Result<()> {
     let (vm, original, generation, key, vars, state, scope) = db.query_row(
         "SELECT a.vm,a.activity_id,a.generation,a.object_key,a.vars_key,
                 a.state,a.scope_id
@@ -359,18 +381,16 @@ pub(crate) fn settle_released(
         );
     }
     let work = validated_cleanup_work(db, kind, generation, key, vars, prepared)?;
-    ensure!(
-        settle_cleanup(
-            db,
-            &work,
-            now,
-            ReconcileOutcome {
-                released: true,
-                disposed: true
-            }
-        )?,
-        "Linux TEST staging settlement incomplete"
-    );
+    let outcome = ReconcileOutcome {
+        released: true,
+        disposed: true,
+    };
+    let settled = if let Some(s) = installed_scope {
+        super::super::recovery::settle_cleanup_scoped(db, &work, s, now, outcome)?
+    } else {
+        settle_cleanup(db, &work, now, outcome)?
+    };
+    ensure!(settled, "Linux TEST staging settlement incomplete");
     db.execute("DELETE FROM linux_test_run_v1 WHERE scope_id=?1", [scope])?;
     db.execute(
         "DELETE FROM linux_test_preparation_v1

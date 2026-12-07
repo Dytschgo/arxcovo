@@ -27,7 +27,11 @@ pub(crate) fn recover(db: &Connection, now: i64) -> Result<()> {
     db.execute("UPDATE vm_instances SET state=4 WHERE state=0", [])?;
     let mut stmt = db.prepare(
         "SELECT id FROM vm_instances WHERE state IN (1,2)
-        AND (state=2 OR id IN (SELECT vm FROM activity WHERE status=0 AND action<=6)) LIMIT 8",
+        AND (state=2 OR id IN (SELECT vm FROM activity WHERE status=0 AND action<=6))
+        AND id NOT IN (
+            SELECT vm_id FROM installed_linux_outbox
+            WHERE kind IN ('start','stop') AND state IN ('pending','dispatched')
+        ) LIMIT 8",
     )?;
     let interrupted = stmt
         .query_map([], |row| row.get::<_, Id>(0))?
@@ -36,7 +40,15 @@ pub(crate) fn recover(db: &Connection, now: i64) -> Result<()> {
         begin_recovery(db, vm, now)?;
     }
     let mut stmt = db.prepare(
-        "SELECT id FROM activity WHERE status=0 AND (action<=6 OR action IN (11,12,18)) ORDER BY id LIMIT ?1",
+        "SELECT id FROM activity WHERE status=0 AND (action<=6 OR action IN (11,12,18))
+         AND NOT (
+             action IN (3, 4)
+             AND id IN (
+                 SELECT activity_id FROM installed_linux_outbox
+                 WHERE kind IN ('start','stop') AND state IN ('pending','dispatched')
+             )
+         )
+         ORDER BY id LIMIT ?1",
     )?;
     let pending = stmt
         .query_map([MAX_CALLER_PENDING], |row| row.get(0))?
@@ -210,7 +222,12 @@ pub(crate) fn vault_test_expiry(db: &Connection, vm: Id, now: i64) -> Result<Opt
     }
 }
 
-fn begin_expiry(db: &Connection, vm: Id, previous: Option<i64>, now: i64) -> Result<ExpiryClaim> {
+pub(super) fn begin_expiry(
+    db: &Connection,
+    vm: Id,
+    previous: Option<i64>,
+    now: i64,
+) -> Result<ExpiryClaim> {
     if let Some(previous) = previous {
         db.execute(
             "UPDATE vm_instances SET state=4,cleanup_route='lease',cleanup_id=NULL WHERE id=?1",
@@ -236,16 +253,89 @@ pub(crate) fn purge_tombstones(db: &Connection, now: i64) -> Result<()> {
 }
 
 pub(crate) fn record_expired(db: &Connection, claim: ExpiryClaim, now: i64) -> Result<()> {
+    record_expired_inner(
+        db,
+        claim,
+        #[cfg(any(target_os = "linux", test))]
+        None,
+        now,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn record_expired_scoped(
+    db: &Connection,
+    claim: ExpiryClaim,
+    scope: &super::installed_linux::InstalledScope,
+    now: i64,
+) -> Result<()> {
+    record_expired_inner(db, claim, Some(scope), now)
+}
+
+fn record_expired_inner(
+    db: &Connection,
+    claim: ExpiryClaim,
+    #[cfg(any(target_os = "linux", test))] scope: Option<&super::installed_linux::InstalledScope>,
+    now: i64,
+) -> Result<()> {
     ensure!(
         !snapshot::expiry_waits(db, claim.vm)?,
         "snapshot expiry work remains"
     );
+    #[cfg(any(target_os = "linux", test))]
+    if let Some(s) = scope {
+        db.execute(
+            "DELETE FROM vm_tombstones
+             WHERE expired_at_ms<=?1
+               AND id IN (
+                   SELECT vm_id FROM installed_linux_tombstones
+                   WHERE enrollment_id=?2 AND owner_id=?3 AND principal=?4
+               )",
+            params![
+                now - TOMBSTONE_LIFETIME_MS,
+                s.enrollment_id,
+                s.owner_id,
+                s.principal,
+            ],
+        )?;
+    } else {
+        purge_tombstones(db, now)?;
+    }
+    #[cfg(not(any(target_os = "linux", test)))]
     purge_tombstones(db, now)?;
     db.execute(
         "INSERT INTO vm_tombstones(id,principal,activity_id,expired_at_ms)
         SELECT id,principal,cleanup_id,?2 FROM vm_instances WHERE id=?1",
         params![claim.vm, now],
     )?;
+    super::installed_linux::record_tombstone(db, claim.vm, claim.activity_id, now)?;
+    #[cfg(any(target_os = "linux", test))]
+    if let Some(s) = scope {
+        db.execute(
+            "DELETE FROM vm_tombstones WHERE id IN (
+                 SELECT t.id FROM vm_tombstones t
+                 JOIN installed_linux_tombstones s ON s.vm_id=t.id
+                 WHERE s.enrollment_id=?2 AND s.owner_id=?3 AND s.principal=?4
+                 ORDER BY (t.id=?5) DESC, t.expired_at_ms DESC, t.activity_id DESC
+                 LIMIT -1 OFFSET ?1
+             )",
+            params![
+                MAX_TOMBSTONES,
+                s.enrollment_id,
+                s.owner_id,
+                s.principal,
+                claim.vm,
+            ],
+        )?;
+    } else {
+        db.execute(
+            "DELETE FROM vm_tombstones WHERE id IN
+            (SELECT id FROM vm_tombstones ORDER BY (id=?2) DESC, expired_at_ms DESC, activity_id DESC
+             LIMIT -1 OFFSET ?1)",
+            params![MAX_TOMBSTONES, claim.vm],
+        )?;
+    }
+    #[cfg(not(any(target_os = "linux", test)))]
     db.execute(
         "DELETE FROM vm_tombstones WHERE id IN
         (SELECT id FROM vm_tombstones ORDER BY (id=?2) DESC, expired_at_ms DESC, activity_id DESC
@@ -620,6 +710,34 @@ pub(crate) fn settle_cleanup(
     now: i64,
     outcome: crate::vm::reaper::ReconcileOutcome,
 ) -> Result<bool> {
+    settle_cleanup_inner(
+        db,
+        work,
+        #[cfg(any(target_os = "linux", test))]
+        None,
+        now,
+        outcome,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn settle_cleanup_scoped(
+    db: &Connection,
+    work: &CleanupWork,
+    scope: &super::installed_linux::InstalledScope,
+    now: i64,
+    outcome: crate::vm::reaper::ReconcileOutcome,
+) -> Result<bool> {
+    settle_cleanup_inner(db, work, Some(scope), now, outcome)
+}
+
+fn settle_cleanup_inner(
+    db: &Connection,
+    work: &CleanupWork,
+    #[cfg(any(target_os = "linux", test))] scope: Option<&super::installed_linux::InstalledScope>,
+    now: i64,
+    outcome: crate::vm::reaper::ReconcileOutcome,
+) -> Result<bool> {
     if let CleanupKind::Snapshot { vm, generation } = work.kind {
         return snapshot::settle_cleanup(db, work, vm, generation, now, outcome);
     }
@@ -670,6 +788,13 @@ pub(crate) fn settle_cleanup(
             finish(db, activity_id, Status::Succeeded, now, Some(true))?;
         }
         CleanupKind::Expiry { vm, activity_id } if confirmed => {
+            #[cfg(any(target_os = "linux", test))]
+            if let Some(s) = scope {
+                record_expired_scoped(db, ExpiryClaim { vm, activity_id }, s, now)?;
+            } else {
+                record_expired(db, ExpiryClaim { vm, activity_id }, now)?;
+            }
+            #[cfg(not(any(target_os = "linux", test)))]
             record_expired(db, ExpiryClaim { vm, activity_id }, now)?;
         }
         CleanupKind::Recovery { vm, activity_id } if confirmed => {

@@ -726,7 +726,7 @@ pub(crate) fn native_golden_pair(
     )))
 }
 
-pub(super) fn abandon_inactive(db: &Connection, generation: Option<Id>) -> Result<()> {
+pub(crate) fn abandon_inactive(db: &Connection, generation: Option<Id>) -> Result<()> {
     // Identity is custody evidence, never evidence that a process exited.
     // Keep every charge and never publish an incomplete generation.
     // Typed snapshot candidates keep their own durable leaf classification.

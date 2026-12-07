@@ -1,0 +1,1245 @@
+//! Service-owned release receipts (`release.sqlite3`), one-use nonces, and live release predicate.
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    allow(dead_code, reason = "F-2b-dispatch Part 2 consumes this seam")
+)]
+
+#[cfg(test)]
+mod tests;
+
+use super::{InstalledLinuxSelection, IntakeBinding, SelectionSnapshot, SelectionWriteGuard};
+use crate::{
+    service::{
+        linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
+        owner_cli::linux_test::{
+            Bindings, ClockReading, NonzeroHex, Outcome, Purpose, ReleaseRecord, SignedRecord,
+        },
+    },
+    store::vm::{CustodyHandles, open_custody_sqlite},
+};
+use anyhow::{Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+/// Pinned LH-02 seccomp filter SHA-256 digest required for installed qualification.
+pub(crate) const LH02_SECCOMP_DIGEST: [u8; 32] = [
+    0x6d, 0x6b, 0x71, 0xee, 0xce, 0xce, 0xfe, 0xd3, 0x4f, 0xfb, 0xa0, 0x92, 0xbc, 0x33, 0x3e, 0xf0,
+    0x81, 0x5c, 0x27, 0xd9, 0xe1, 0xc4, 0x91, 0x31, 0x23, 0x72, 0xbd, 0x28, 0xc4, 0xab, 0x55, 0x1c,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReceiptKey {
+    Lh02,
+    Lh03,
+}
+
+impl ReceiptKey {
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lh02 => "lh02",
+            Self::Lh03 => "lh03",
+        }
+    }
+}
+
+/// Live independently held supervisor witnesses checked on every public call and guarded effect.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct LiveWitnesses {
+    pub(crate) transaction_id: NonzeroHex<16>,
+    pub(crate) deployment_id: NonzeroHex<16>,
+    pub(crate) candidate_digest: NonzeroHex<32>,
+    pub(crate) policy_clearance_digest: NonzeroHex<32>,
+    pub(crate) running_elf_digest: NonzeroHex<32>,
+    pub(crate) source_revision: [u8; 32],
+    pub(crate) host_boot_id: NonzeroHex<16>,
+    pub(crate) service_invocation_id: NonzeroHex<16>,
+    pub(crate) principal: String,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) enrollment_generation: u64,
+    pub(crate) golden_generation: [u8; 16],
+    pub(crate) asset_generation: [u8; 32],
+    pub(crate) cgroup_identity: [u8; 32],
+    pub(crate) storage_mount_identity: [u8; 32],
+    pub(crate) writer_identity: [u8; 32],
+    pub(crate) endpoint_identity: [u8; 32],
+    pub(crate) public_preimage_digest: [u8; 32],
+    pub(crate) recovery_public_key: [u8; 32],
+    pub(crate) custody_intact: bool,
+}
+
+/// Durable receipt row stored under fixed keys `lh02` or `lh03` in `release.sqlite3`.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ReceiptRecord {
+    pub(crate) key: ReceiptKey,
+    pub(crate) receipt_id: NonzeroHex<16>,
+    pub(crate) service_invocation_id: NonzeroHex<16>,
+    pub(crate) host_boot_id: NonzeroHex<16>,
+    pub(crate) running_elf_digest: NonzeroHex<32>,
+    pub(crate) source_revision: [u8; 32],
+    pub(crate) enrollment_generation: u64,
+    pub(crate) golden_generation: [u8; 16],
+    pub(crate) asset_generation: [u8; 32],
+    pub(crate) cgroup_identity: [u8; 32],
+    pub(crate) storage_mount_identity: [u8; 32],
+    pub(crate) writer_identity: [u8; 32],
+    pub(crate) endpoint_identity: [u8; 32],
+    pub(crate) seccomp_digest: Option<[u8; 32]>,
+    pub(crate) observed_utc_ms: u64,
+    pub(crate) expires_utc_ms: u64,
+    pub(crate) observed_monotonic_ms: u64,
+    pub(crate) expires_monotonic_ms: u64,
+}
+
+impl ReceiptRecord {
+    fn matches_live(&self, witnesses: &LiveWitnesses, now: ClockReading) -> bool {
+        let seccomp_ok = match self.key {
+            ReceiptKey::Lh02 => self.seccomp_digest == Some(LH02_SECCOMP_DIGEST),
+            ReceiptKey::Lh03 => true,
+        };
+        seccomp_ok
+            && self.service_invocation_id == witnesses.service_invocation_id
+            && self.host_boot_id == witnesses.host_boot_id
+            && self.running_elf_digest == witnesses.running_elf_digest
+            && self.source_revision == witnesses.source_revision
+            && self.enrollment_generation == witnesses.enrollment_generation
+            && self.golden_generation == witnesses.golden_generation
+            && self.asset_generation == witnesses.asset_generation
+            && self.cgroup_identity == witnesses.cgroup_identity
+            && self.storage_mount_identity == witnesses.storage_mount_identity
+            && self.writer_identity == witnesses.writer_identity
+            && self.endpoint_identity == witnesses.endpoint_identity
+            && self.observed_utc_ms <= now.utc_ms
+            && now.utc_ms < self.expires_utc_ms
+            && self.observed_monotonic_ms <= now.monotonic_ms
+            && now.monotonic_ms < self.expires_monotonic_ms
+    }
+}
+
+struct ActiveRelease {
+    incarnation: u64,
+    activation_digest: [u8; 32],
+    preimage_digest: [u8; 32],
+    enrollment_generation: u64,
+    bindings: Bindings,
+}
+
+impl ActiveRelease {
+    fn to_pending(&self) -> PendingInverse {
+        PendingInverse {
+            digest: self.activation_digest,
+            invocation_id: *self.bindings.service_invocation_id.as_bytes(),
+            preimage_digest: self.preimage_digest,
+            incarnation: Some(self.incarnation),
+        }
+    }
+
+    fn matches_live(
+        &self,
+        incarnation: u64,
+        witnesses: &LiveWitnesses,
+        lh02: &ReceiptRecord,
+        lh03: &ReceiptRecord,
+        now: ClockReading,
+    ) -> bool {
+        self.incarnation == incarnation
+            && self.preimage_digest == witnesses.public_preimage_digest
+            && self.enrollment_generation == witnesses.enrollment_generation
+            && witnesses.custody_intact
+            && self.bindings.transaction_id == witnesses.transaction_id
+            && self.bindings.deployment_id == witnesses.deployment_id
+            && self.bindings.candidate_digest == witnesses.candidate_digest
+            && self.bindings.policy_clearance_digest == witnesses.policy_clearance_digest
+            && self.bindings.running_elf_digest == witnesses.running_elf_digest
+            && self.bindings.host_boot_id == witnesses.host_boot_id
+            && self.bindings.service_invocation_id == witnesses.service_invocation_id
+            && self.bindings.principal == witnesses.principal
+            && self.bindings.uid == witnesses.uid
+            && self.bindings.gid == witnesses.gid
+            && self.bindings.lh02_receipt_id == lh02.receipt_id
+            && self.bindings.lh03_receipt_id == lh03.receipt_id
+            && now.utc_ms < self.bindings.expires_utc_ms
+            && now.monotonic_ms < self.bindings.expires_monotonic_ms
+            && lh02.matches_live(witnesses, now)
+            && lh03.matches_live(witnesses, now)
+    }
+}
+
+/// Proof token returned by `ReleaseGate::check_live` for the current operation step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LiveReleaseProof {
+    pub(crate) incarnation: u64,
+    pub(crate) activation_digest: [u8; 32],
+}
+
+/// Held release-gate AND selection-writer guards proving the exact `LiveReleaseProof`,
+/// incarnation, peer binding, and enrollment `Arc` remain live across a `SQLite` commit.
+/// Field order ensures the inner `selection` guard drops before the outer `gate` guard.
+pub(crate) struct ReleaseCommitGuard<'a> {
+    _selection_guard: SelectionWriteGuard<'a>,
+    _gate_guard: MutexGuard<'a, GateState>,
+    pub(crate) proof: LiveReleaseProof,
+    enrollment: Arc<ValidatedLinuxTestVmEnrollment>,
+}
+
+impl ReleaseCommitGuard<'_> {
+    pub(crate) fn enrollment(&self) -> &Arc<ValidatedLinuxTestVmEnrollment> {
+        &self.enrollment
+    }
+}
+
+/// Durably latched inverse obligation blocking fresh activation until drain + preimage
+/// readback + closed selection restoration commit. `invocation_id` binds resumed work;
+/// `incarnation` is process-local and `None` across restarts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingInverse {
+    pub(crate) digest: [u8; 32],
+    pub(crate) invocation_id: [u8; 16],
+    pub(crate) preimage_digest: [u8; 32],
+    pub(crate) incarnation: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReleaseDenial {
+    Closed,
+    WitnessLost([u8; 32], u64),
+}
+
+/// Result of a signed `Revoke` control operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RevokeResult {
+    pub(crate) outcome: Outcome,
+    pub(crate) needs_inverse: Option<PendingInverse>,
+}
+
+/// Witnesses, clock, scope, and local custody sampled strictly INSIDE `ReleaseGate.state`
+/// AND `selection.writer` after sampling the slot.
+pub(crate) struct WitnessSample {
+    pub(crate) witnesses: LiveWitnesses,
+    pub(crate) now: ClockReading,
+    pub(crate) scope_ok: bool,
+    pub(crate) local_custody_ok: bool,
+}
+
+/// Grouped inputs for committing verified qualification receipts and conditional selection update.
+pub(crate) struct QualificationCommit {
+    pub(crate) expected_incarnation: u64,
+    pub(crate) candidate: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
+    pub(crate) lh02: ReceiptRecord,
+    pub(crate) lh03: ReceiptRecord,
+}
+
+/// Grouped inputs proving drain, private restoration, and preimage readback for inverse completion.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InverseConfirmation {
+    pub(crate) digest: [u8; 32],
+    pub(crate) observed_preimage_digest: [u8; 32],
+    pub(crate) drain_confirmed: bool,
+    pub(crate) restoration_confirmed: bool,
+    pub(crate) now_utc_ms: u64,
+}
+
+struct GateState {
+    db: Connection,
+    lh02: Option<ReceiptRecord>,
+    lh03: Option<ReceiptRecord>,
+    active: Option<ActiveRelease>,
+    pending_inverse: Option<PendingInverse>,
+}
+
+/// Service-owned release gate backed by `release.sqlite3` under held file custody.
+/// Always defaults closed on open/restart; never auto-activates from prior invocation state.
+pub(crate) struct ReleaseGate {
+    closed: AtomicBool,
+    unresolved_custody: AtomicBool,
+    dir: PathBuf,
+    custody: CustodyHandles,
+    state: Mutex<GateState>,
+}
+
+const RELEASE_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS release_receipts (
+        key TEXT PRIMARY KEY CHECK(key IN ('lh02','lh03')),
+        receipt_id BLOB NOT NULL CHECK(length(receipt_id)=16 AND receipt_id<>zeroblob(16)),
+        invocation_id BLOB NOT NULL CHECK(length(invocation_id)=16),
+        host_boot_id BLOB NOT NULL CHECK(length(host_boot_id)=16),
+        elf_digest BLOB NOT NULL CHECK(length(elf_digest)=32),
+        source_revision BLOB NOT NULL CHECK(length(source_revision)=32),
+        enrollment_generation INTEGER NOT NULL CHECK(enrollment_generation>0),
+        golden_generation BLOB NOT NULL CHECK(length(golden_generation)=16),
+        asset_generation BLOB NOT NULL CHECK(length(asset_generation)=32),
+        cgroup_identity BLOB NOT NULL CHECK(length(cgroup_identity)=32),
+        storage_mount_identity BLOB NOT NULL CHECK(length(storage_mount_identity)=32),
+        writer_identity BLOB NOT NULL CHECK(length(writer_identity)=32),
+        endpoint_identity BLOB NOT NULL CHECK(length(endpoint_identity)=32),
+        seccomp_digest BLOB CHECK(seccomp_digest IS NULL OR length(seccomp_digest)=32),
+        observed_utc_ms INTEGER NOT NULL CHECK(observed_utc_ms>=0),
+        expires_utc_ms INTEGER NOT NULL CHECK(expires_utc_ms>observed_utc_ms),
+        observed_monotonic_ms INTEGER NOT NULL CHECK(observed_monotonic_ms>=0),
+        expires_monotonic_ms INTEGER NOT NULL CHECK(expires_monotonic_ms>observed_monotonic_ms)
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS release_nonces (
+        nonce BLOB PRIMARY KEY CHECK(length(nonce)=32 AND nonce<>zeroblob(32)),
+        transaction_id BLOB NOT NULL CHECK(length(transaction_id)=16),
+        used_at_utc_ms INTEGER NOT NULL CHECK(used_at_utc_ms>=0)
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS release_activations (
+        activation_digest BLOB PRIMARY KEY CHECK(length(activation_digest)=32),
+        transaction_id BLOB NOT NULL CHECK(length(transaction_id)=16),
+        invocation_id BLOB NOT NULL CHECK(length(invocation_id)=16),
+        preimage_digest BLOB NOT NULL CHECK(length(preimage_digest)=32),
+        enrollment_generation INTEGER NOT NULL CHECK(enrollment_generation>0),
+        status TEXT NOT NULL CHECK(status IN ('active','revoked'))
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS release_pending_inverse (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        activation_digest BLOB NOT NULL CHECK(length(activation_digest)=32),
+        invocation_id BLOB NOT NULL CHECK(length(invocation_id)=16),
+        preimage_digest BLOB NOT NULL CHECK(length(preimage_digest)=32),
+        reason TEXT NOT NULL CHECK(reason IN ('revoke','witness_loss','activate_rollback','startup_recovery')),
+        recorded_utc_ms INTEGER NOT NULL CHECK(recorded_utc_ms>=0)
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS release_journal (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        verb TEXT NOT NULL CHECK(verb IN ('qualify','activate','revoke','witness_loss','startup_recovery','shutdown')),
+        outcome TEXT NOT NULL CHECK(outcome IN ('qualified','active','revoked','refused','unconfirmed','closed')),
+        recorded_utc_ms INTEGER NOT NULL CHECK(recorded_utc_ms>=0)
+    ) STRICT;";
+
+impl ReleaseGate {
+    fn is_fenced(&self, selection: &InstalledLinuxSelection) -> bool {
+        self.closed.load(Ordering::SeqCst)
+            || selection.is_closed()
+            || self.unresolved_custody.load(Ordering::SeqCst)
+    }
+
+    fn fail_active_witness(
+        &self,
+        state: &mut GateState,
+        selection_guard: &SelectionWriteGuard<'_>,
+        active: &ActiveRelease,
+        utc_ms: u64,
+    ) -> PendingInverse {
+        selection_guard.clear_release_locked(Some(active.incarnation));
+        let pending = active.to_pending();
+        let _ = self.latch_inverse(state, pending, "witness_loss", "witness_loss", utc_ms);
+        pending
+    }
+
+    /// Open or initialize `release.sqlite3` under exclusive held-handle custody.
+    /// Always starts closed; never issues a blanket `UPDATE` to `'revoked'`.
+    pub(crate) fn open(dir: &Path) -> Result<Self> {
+        let (mut db, custody) = open_custody_sqlite(dir, "release")?;
+        db.busy_timeout(Duration::from_millis(250))?;
+        db.execute_batch(
+            "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;
+             PRAGMA foreign_keys=ON; PRAGMA max_page_count=512;",
+        )?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(RELEASE_SCHEMA)?;
+        let pending_inverse = reconcile_startup_inverse(&tx)?;
+        tx.commit()?;
+        let (lh02, lh03) = (
+            load_receipt(&db, ReceiptKey::Lh02)?,
+            load_receipt(&db, ReceiptKey::Lh03)?,
+        );
+        Ok(Self {
+            closed: AtomicBool::new(false),
+            unresolved_custody: AtomicBool::new(false),
+            dir: dir.to_path_buf(),
+            custody,
+            state: Mutex::new(GateState {
+                db,
+                lh02,
+                lh03,
+                active: None,
+                pending_inverse,
+            }),
+        })
+    }
+
+    pub(crate) fn pending_inverse(&self) -> Option<PendingInverse> {
+        self.state.lock().ok().and_then(|s| s.pending_inverse)
+    }
+
+    /// Confirm an incomplete inverse ONLY AFTER drain + restoration + closed selection + preimage
+    /// readback succeed. Atomically revokes the matching activation, deletes pending, and journals.
+    pub(crate) fn confirm_inverse_complete(
+        &self,
+        selection: &InstalledLinuxSelection,
+        preimage_enrollment: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
+        c: InverseConfirmation,
+    ) -> Result<bool> {
+        if !c.drain_confirmed || !c.restoration_confirmed || self.verify_custody().is_err() {
+            return Ok(false);
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("release gate unavailable"))?;
+        let selection_guard = selection.lock_writer()?;
+        let Some(p) = state.pending_inverse else {
+            return Ok(false);
+        };
+        if p.digest != c.digest || p.preimage_digest != c.observed_preimage_digest {
+            return Ok(false);
+        }
+        selection_guard.restore_preimage_closed_locked(preimage_enrollment)?;
+        ensure!(
+            selection_guard.snapshot().public_release.is_none(),
+            "selection remained publicly released"
+        );
+        let tx = state
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sp = load_pending_inverse(&tx)?
+            .ok_or_else(|| anyhow::anyhow!("durable pending inverse missing during completion"))?;
+        ensure!(
+            sp.digest == c.digest
+                && sp.invocation_id == p.invocation_id
+                && sp.preimage_digest == c.observed_preimage_digest,
+            "durable pending inverse mismatch during completion"
+        );
+        let key_params = params![
+            c.digest.as_slice(),
+            p.invocation_id.as_slice(),
+            c.observed_preimage_digest.as_slice()
+        ];
+        if let Some(row) = lookup_activation_row(&tx, c.digest)? {
+            ensure!(
+                row.preimage_digest == c.observed_preimage_digest
+                    && row.invocation_id == p.invocation_id,
+                "durable activation row preimage or invocation mismatch"
+            );
+            tx.execute(
+                "UPDATE release_activations SET status='revoked'
+                 WHERE activation_digest=?1 AND invocation_id=?2 AND preimage_digest=?3",
+                key_params,
+            )?;
+        }
+        ensure!(
+            tx.execute(
+                "DELETE FROM release_pending_inverse
+                 WHERE singleton=1 AND activation_digest=?1 AND invocation_id=?2 AND preimage_digest=?3",
+                key_params,
+            )? == 1,
+            "pending inverse delete mismatch"
+        );
+        record_journal(&tx, "revoke", "revoked", c.now_utc_ms)?;
+        tx.commit()?;
+        state.pending_inverse = None;
+        Ok(true)
+    }
+
+    pub(crate) fn latch_unresolved_custody(
+        &self,
+        selection: &InstalledLinuxSelection,
+        now_utc_ms: u64,
+    ) -> Option<PendingInverse> {
+        self.unresolved_custody.store(true, Ordering::SeqCst);
+        let Ok(mut state) = self.state.lock() else {
+            return None;
+        };
+        let selection_guard = selection.lock_writer().ok();
+        if let Some(active) = state.active.take() {
+            if let Some(guard) = selection_guard.as_ref() {
+                self.fail_active_witness(&mut state, guard, &active, now_utc_ms);
+            } else {
+                let _ = self.latch_inverse(
+                    &mut state,
+                    active.to_pending(),
+                    "witness_loss",
+                    "witness_loss",
+                    now_utc_ms,
+                );
+            }
+            return state.pending_inverse;
+        }
+        if let Some(guard) = selection_guard.as_ref() {
+            guard.clear_release_locked(None);
+        }
+        state.pending_inverse
+    }
+
+    pub(crate) fn verify_custody(&self) -> Result<()> {
+        self.custody.verify(&self.dir, "release")
+    }
+
+    pub(crate) fn has_other_active(&self, digest: [u8; 32]) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.activation_digest != digest)
+        })
+    }
+
+    /// Synchronous lock-free shutdown/fatal-accept fence.
+    pub(crate) fn close_immediately(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Ok(mut state) = self.state.try_lock() {
+            state.active = None;
+        }
+    }
+
+    /// Atomically commit qualification receipts (`lh02` + `lh03`) and conditionally replace
+    /// the selection CLOSED in ONE critical section (`ReleaseGate.state -> selection.writer`).
+    /// Refuses turnover while any activation is active or any pending inverse is unsettled.
+    pub(crate) fn commit_qualification(
+        &self,
+        selection: &InstalledLinuxSelection,
+        commit: QualificationCommit,
+        sample: impl FnOnce(&SelectionSnapshot) -> WitnessSample,
+    ) -> Result<u64> {
+        self.commit_qualification_with_hook(selection, commit, sample, |_| Ok(()))
+    }
+
+    /// Qualification commit with a post-commit publication hook so post-commit failure
+    /// receipt invalidation can be verified deterministically.
+    pub(crate) fn commit_qualification_with_hook(
+        &self,
+        selection: &InstalledLinuxSelection,
+        commit: QualificationCommit,
+        sample: impl FnOnce(&SelectionSnapshot) -> WitnessSample,
+        post_publish: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<u64> {
+        ensure!(
+            !self.closed.load(Ordering::SeqCst) && !selection.is_closed(),
+            "release gate or selection closed"
+        );
+        ensure!(
+            commit.lh02.key == ReceiptKey::Lh02 && commit.lh03.key == ReceiptKey::Lh03,
+            "qualification receipt keys invalid"
+        );
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("release gate unavailable"))?;
+        let selection_guard = selection.lock_writer()?;
+        ensure!(
+            !self.is_fenced(selection) && state.active.is_none() && state.pending_inverse.is_none(),
+            "qualification refused while release is active, pending inverse, or closed"
+        );
+        let snap = selection_guard.snapshot();
+        ensure!(
+            !snap.stopped && snap.incarnation == commit.expected_incarnation,
+            "qualification incarnation mismatch"
+        );
+        let q = sample(&snap);
+        if !q.local_custody_ok {
+            self.unresolved_custody.store(true, Ordering::SeqCst);
+        }
+        ensure!(
+            q.local_custody_ok
+                && q.scope_ok
+                && self.verify_custody().is_ok()
+                && commit.lh02.matches_live(&q.witnesses, q.now)
+                && commit.lh03.matches_live(&q.witnesses, q.now),
+            "qualification witnesses drifted or custody lost"
+        );
+        if let Some(ref cand) = commit.candidate {
+            ensure!(
+                selection_guard.can_replace(commit.expected_incarnation, Some(cand)),
+                "candidate cannot replace selection"
+            );
+        } else {
+            ensure!(snap.enrollment.is_some(), "missing existing enrollment");
+        }
+        let tx = state
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            !has_unsettled_durable_release(&tx)?,
+            "qualification refused while durable release or pending inverse remains unsettled"
+        );
+        store_receipt(&tx, &commit.lh02)?;
+        store_receipt(&tx, &commit.lh03)?;
+        record_journal(&tx, "qualify", "qualified", q.now.utc_ms)?;
+        tx.commit()?;
+
+        let publish_result = (|| -> Result<u64> {
+            let published_inc = if let Some(cand) = commit.candidate {
+                selection_guard.replace_locked(Some(commit.expected_incarnation), Some(cand))?
+            } else {
+                selection_guard.clear_release_locked(None);
+                commit.expected_incarnation
+            };
+            post_publish(published_inc)?;
+            Ok(published_inc)
+        })();
+        match publish_result {
+            Ok(inc) => {
+                (state.lh02, state.lh03) = (Some(commit.lh02), Some(commit.lh03));
+                Ok(inc)
+            }
+            Err(error) => {
+                selection_guard.clear_release_locked(None);
+                (state.active, state.lh02, state.lh03) = (None, None, None);
+                if invalidate_durable_receipts(&mut state.db, q.now.utc_ms).is_err() {
+                    self.unresolved_custody.store(true, Ordering::SeqCst);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn latch_inverse(
+        &self,
+        state: &mut GateState,
+        pending: PendingInverse,
+        verb: &str,
+        reason: &str,
+        now_utc_ms: u64,
+    ) -> Result<()> {
+        if let Some(existing) = state.pending_inverse
+            && (existing.digest != pending.digest
+                || existing.invocation_id != pending.invocation_id
+                || existing.preimage_digest != pending.preimage_digest)
+        {
+            self.unresolved_custody.store(true, Ordering::SeqCst);
+            bail!("cannot overwrite distinct pending inverse digest or preimage");
+        }
+        state.pending_inverse = Some(pending);
+        if let Err(error) =
+            latch_pending_inverse_tx(&mut state.db, pending, verb, reason, now_utc_ms)
+        {
+            self.unresolved_custody.store(true, Ordering::SeqCst);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Verify and durably publish an activation record under `ReleaseGate.state -> selection.writer`.
+    /// Consumes nonce and journals `status='active'` before publishing selection; refuses while
+    /// any active release or pending inverse exists.
+    pub(crate) fn activate(
+        &self,
+        selection: &InstalledLinuxSelection,
+        record: &SignedRecord,
+        selection_incarnation: u64,
+        refresh: impl Fn(&SelectionSnapshot) -> (LiveWitnesses, ClockReading, bool),
+        after_publish: impl FnOnce(u64) -> Result<()>,
+    ) -> Outcome {
+        if self.is_fenced(selection) {
+            return Outcome::Refused;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return Outcome::Unconfirmed;
+        };
+        let Ok(selection_guard) = selection.lock_writer() else {
+            return Outcome::Unconfirmed;
+        };
+        let snap = selection_guard.snapshot();
+        let (witnesses, now, local_custody_ok) = refresh(&snap);
+        if !local_custody_ok {
+            self.unresolved_custody.store(true, Ordering::SeqCst);
+        }
+        if self.is_fenced(selection)
+            || snap.stopped
+            || snap.incarnation != selection_incarnation
+            || snap.enrollment.is_none()
+            || state.active.is_some()
+            || state.pending_inverse.is_some()
+            || !local_custody_ok
+            || !witnesses.custody_intact
+            || self.verify_custody().is_err()
+        {
+            let _ = record_journal(&state.db, "activate", "refused", now.utc_ms);
+            return Outcome::Refused;
+        }
+        let Ok(ReleaseRecord::Activate { bindings, .. }) =
+            record.verify(Purpose::Activate, &witnesses.recovery_public_key, now)
+        else {
+            let _ = record_journal(&state.db, "activate", "refused", now.utc_ms);
+            return Outcome::Refused;
+        };
+        let (Some(lh02), Some(lh03)) = (state.lh02.as_ref(), state.lh03.as_ref()) else {
+            let _ = record_journal(&state.db, "activate", "refused", now.utc_ms);
+            return Outcome::Refused;
+        };
+        let activation_digest: [u8; 32] = Sha256::digest(record.payload()).into();
+        let candidate = ActiveRelease {
+            incarnation: selection_incarnation,
+            activation_digest,
+            preimage_digest: witnesses.public_preimage_digest,
+            enrollment_generation: witnesses.enrollment_generation,
+            bindings: clone_bindings(bindings),
+        };
+        if !candidate.matches_live(selection_incarnation, &witnesses, lh02, lh03, now) {
+            let _ = record_journal(&state.db, "activate", "refused", now.utc_ms);
+            return Outcome::Refused;
+        }
+        match commit_activation(&mut state.db, &candidate, now) {
+            Ok(true) => {}
+            Ok(false) => return Outcome::Refused,
+            Err(_) => return Outcome::Unconfirmed,
+        }
+        let fresh_snap = selection_guard.snapshot();
+        let (fresh_w, fresh_now, fresh_custody_ok) = refresh(&fresh_snap);
+        if !fresh_custody_ok {
+            self.unresolved_custody.store(true, Ordering::SeqCst);
+        }
+        let live_ok = !self.is_fenced(selection)
+            && fresh_custody_ok
+            && !fresh_snap.stopped
+            && fresh_snap.incarnation == selection_incarnation
+            && self.verify_custody().is_ok()
+            && state
+                .lh02
+                .as_ref()
+                .zip(state.lh03.as_ref())
+                .is_some_and(|(r02, r03)| {
+                    candidate.matches_live(selection_incarnation, &fresh_w, r02, r03, fresh_now)
+                });
+        let published = live_ok
+            && selection_guard
+                .publish_release_locked(selection_incarnation)
+                .is_ok()
+            && after_publish(selection_incarnation).is_ok();
+        if !published {
+            selection_guard.clear_release_locked(Some(selection_incarnation));
+            let res = self.latch_inverse(
+                &mut state,
+                candidate.to_pending(),
+                "activate",
+                "activate_rollback",
+                fresh_now.utc_ms,
+            );
+            return if res.is_err() {
+                Outcome::Unconfirmed
+            } else {
+                Outcome::Refused
+            };
+        }
+        state.active = Some(candidate);
+        Outcome::Active
+    }
+
+    /// Consume a signed inverse revocation record under `ReleaseGate.state -> selection.writer`.
+    pub(crate) fn revoke(
+        &self,
+        selection: &InstalledLinuxSelection,
+        record: &SignedRecord,
+        sample: impl FnOnce(&SelectionSnapshot) -> (LiveWitnesses, ClockReading, bool),
+    ) -> RevokeResult {
+        let mk = |outcome, needs_inverse| RevokeResult {
+            outcome,
+            needs_inverse,
+        };
+        let refused = mk(Outcome::Refused, None);
+        let Ok(mut state) = self.state.lock() else {
+            return mk(Outcome::Unconfirmed, None);
+        };
+        let Ok(selection_guard) = selection.lock_writer() else {
+            return mk(Outcome::Unconfirmed, None);
+        };
+        let snap = selection_guard.snapshot();
+        let (witnesses, now, incarnation_ok) = sample(&snap);
+        let Ok(ReleaseRecord::Revoke {
+            bindings,
+            activation_digest,
+            ..
+        }) = record.verify(Purpose::Revoke, &witnesses.recovery_public_key, now)
+        else {
+            return refused;
+        };
+        if !incarnation_ok || !revoke_bindings_match(bindings, &witnesses) {
+            return refused;
+        }
+        let digest = *activation_digest.as_bytes();
+        let Ok(stored) = lookup_activation_row(&state.db, digest) else {
+            self.unresolved_custody.store(true, Ordering::SeqCst);
+            return mk(Outcome::Unconfirmed, None);
+        };
+        let Some(stored) = stored else {
+            let _ = record_journal(&state.db, "revoke", "refused", now.utc_ms);
+            return refused;
+        };
+        if stored.transaction_id != *bindings.transaction_id.as_bytes()
+            || stored.invocation_id != *bindings.service_invocation_id.as_bytes()
+        {
+            let _ = record_journal(&state.db, "revoke", "refused", now.utc_ms);
+            return refused;
+        }
+        if stored.status == "revoked" {
+            return match state.pending_inverse.filter(|p| p.digest == digest) {
+                Some(pending) => mk(Outcome::Unconfirmed, Some(pending)),
+                None => mk(Outcome::Revoked, None),
+            };
+        }
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|a| a.activation_digest != digest)
+            || state.pending_inverse.is_some_and(|p| p.digest != digest)
+        {
+            let _ = record_journal(&state.db, "revoke", "refused", now.utc_ms);
+            return refused;
+        }
+        let fenced_incarnation = state
+            .active
+            .take()
+            .filter(|a| a.activation_digest == digest)
+            .map(|a| a.incarnation);
+        selection_guard.clear_release_locked(fenced_incarnation);
+        let pending = PendingInverse {
+            digest,
+            invocation_id: stored.invocation_id,
+            preimage_digest: stored.preimage_digest,
+            incarnation: fenced_incarnation,
+        };
+        let _ = self.latch_inverse(&mut state, pending, "revoke", "revoke", now.utc_ms);
+        mk(Outcome::Unconfirmed, Some(pending))
+    }
+
+    fn is_active_healthy(
+        &self,
+        selection: &InstalledLinuxSelection,
+        state: &GateState,
+        active: &ActiveRelease,
+        snap: &SelectionSnapshot,
+        s: &WitnessSample,
+    ) -> bool {
+        !self.is_fenced(selection)
+            && s.local_custody_ok
+            && s.scope_ok
+            && state.pending_inverse.is_none()
+            && self.verify_custody().is_ok()
+            && !snap.stopped
+            && snap.enrollment.is_some()
+            && snap.incarnation == active.incarnation
+            && snap.public_release == Some(active.incarnation)
+            && state
+                .lh02
+                .as_ref()
+                .zip(state.lh03.as_ref())
+                .is_some_and(|(r02, r03)| {
+                    active.matches_live(active.incarnation, &s.witnesses, r02, r03, s.now)
+                })
+    }
+
+    /// Passive observer hook checking active health under `ReleaseGate.state -> selection.writer`.
+    pub(crate) fn observe_active_health(
+        &self,
+        selection: &InstalledLinuxSelection,
+        sample: impl FnOnce(&SelectionSnapshot) -> WitnessSample,
+    ) -> Option<PendingInverse> {
+        let Ok(mut state) = self.state.lock() else {
+            self.unresolved_custody.store(true, Ordering::SeqCst);
+            return None;
+        };
+        let Ok(selection_guard) = selection.lock_writer() else {
+            self.unresolved_custody.store(true, Ordering::SeqCst);
+            return None;
+        };
+        let snap = selection_guard.snapshot();
+        let s = sample(&snap);
+        if !s.local_custody_ok {
+            self.unresolved_custody.store(true, Ordering::SeqCst);
+        }
+        let active = state.active.as_ref()?;
+        if self.is_active_healthy(selection, &state, active, &snap, &s) {
+            return None;
+        }
+        let active = state.active.take()?;
+        Some(self.fail_active_witness(&mut state, &selection_guard, &active, s.now.utc_ms))
+    }
+
+    /// Evaluate the live release predicate acquiring `ReleaseGate.state` and `selection.writer`
+    /// BEFORE sampling the slot, returning `ReleaseCommitGuard` owning both across commit.
+    pub(crate) fn check_and_hold_live<'a>(
+        &'a self,
+        selection: &'a InstalledLinuxSelection,
+        binding: &IntakeBinding,
+        expected_digest: Option<[u8; 32]>,
+        sample: impl FnOnce(&SelectionSnapshot) -> WitnessSample,
+    ) -> std::result::Result<ReleaseCommitGuard<'a>, ReleaseDenial> {
+        if self.closed.load(Ordering::SeqCst) || selection.is_closed() || !binding.is_strict() {
+            return Err(ReleaseDenial::Closed);
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return Err(ReleaseDenial::Closed);
+        };
+        let Ok(selection_guard) = selection.lock_writer() else {
+            return Err(ReleaseDenial::Closed);
+        };
+        let snap = selection_guard.snapshot();
+        let s = sample(&snap);
+        if !s.local_custody_ok {
+            self.unresolved_custody.store(true, Ordering::SeqCst);
+        }
+        if state.pending_inverse.is_some() {
+            return Err(ReleaseDenial::Closed);
+        }
+        let Some(active) = state.active.as_ref() else {
+            return Err(ReleaseDenial::Closed);
+        };
+        if expected_digest.is_some_and(|e| active.activation_digest != e) {
+            return Err(ReleaseDenial::Closed);
+        }
+        if !self.is_active_healthy(selection, &state, active, &snap, &s) {
+            let lost = state.active.take().expect("checked active");
+            let (digest, inc) = (lost.activation_digest, lost.incarnation);
+            let _ = self.fail_active_witness(&mut state, &selection_guard, &lost, s.now.utc_ms);
+            return Err(ReleaseDenial::WitnessLost(digest, inc));
+        }
+        let Some(enrollment) = snap.enrollment.clone() else {
+            return Err(ReleaseDenial::Closed);
+        };
+        if !snap.matches(binding) || binding.incarnation() != active.incarnation {
+            return Err(ReleaseDenial::Closed);
+        }
+        let proof = LiveReleaseProof {
+            incarnation: active.incarnation,
+            activation_digest: active.activation_digest,
+        };
+        Ok(ReleaseCommitGuard {
+            _selection_guard: selection_guard,
+            _gate_guard: state,
+            proof,
+            enrollment,
+        })
+    }
+
+    pub(crate) fn check_live(
+        &self,
+        selection: &InstalledLinuxSelection,
+        binding: &IntakeBinding,
+        expected_digest: Option<[u8; 32]>,
+        sample: impl FnOnce(&SelectionSnapshot) -> WitnessSample,
+    ) -> std::result::Result<LiveReleaseProof, ReleaseDenial> {
+        self.check_and_hold_live(selection, binding, expected_digest, sample)
+            .map(|guard| guard.proof)
+    }
+}
+
+fn reconcile_startup_inverse(tx: &Connection) -> Result<Option<PendingInverse>> {
+    let mut stmt = tx.prepare(
+        "SELECT activation_digest,invocation_id,preimage_digest
+         FROM release_activations WHERE status='active' ORDER BY activation_digest",
+    )?;
+    let active_rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, [u8; 32]>(0)?,
+                r.get::<_, [u8; 16]>(1)?,
+                r.get::<_, [u8; 32]>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(
+        active_rows.len() <= 1,
+        "multiple active release rows on open"
+    );
+    let existing = load_pending_inverse(tx)?;
+    match (active_rows.into_iter().next(), existing) {
+        (None, None) => Ok(None),
+        (None, Some(p)) => {
+            if let Some(row) = lookup_activation_row(tx, p.digest)? {
+                ensure!(
+                    row.invocation_id == p.invocation_id
+                        && row.preimage_digest == p.preimage_digest,
+                    "pending inverse conflict"
+                );
+            }
+            Ok(Some(p))
+        }
+        (Some((digest, invocation_id, preimage_digest)), None) => {
+            tx.execute(
+                "INSERT INTO release_pending_inverse(singleton,activation_digest,invocation_id,preimage_digest,reason,recorded_utc_ms)
+                 VALUES(1,?1,?2,?3,'startup_recovery',0)",
+                params![digest.as_slice(), invocation_id.as_slice(), preimage_digest.as_slice()],
+            )?;
+            record_journal(tx, "startup_recovery", "unconfirmed", 0)?;
+            Ok(Some(PendingInverse {
+                digest,
+                invocation_id,
+                preimage_digest,
+                incarnation: None,
+            }))
+        }
+        (Some((digest, inv, pre)), Some(p)) => {
+            ensure!(
+                p.digest == digest && p.invocation_id == inv && p.preimage_digest == pre,
+                "active row conflicts with pending inverse"
+            );
+            Ok(Some(p))
+        }
+    }
+}
+
+fn has_unsettled_durable_release(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM release_pending_inverse)
+            OR EXISTS(SELECT 1 FROM release_activations WHERE status='active')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+fn invalidate_durable_receipts(db: &mut Connection, utc_ms: u64) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "DELETE FROM release_receipts WHERE key IN ('lh02','lh03')",
+        [],
+    )?;
+    record_journal(&tx, "qualify", "refused", utc_ms)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn commit_activation(db: &mut Connection, c: &ActiveRelease, now: ClockReading) -> Result<bool> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let blocked: bool = has_unsettled_durable_release(&tx)?
+        || tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM release_nonces WHERE nonce=?1)
+                 OR EXISTS(SELECT 1 FROM release_activations WHERE activation_digest=?2)",
+            params![
+                c.bindings.release_nonce.as_bytes().as_slice(),
+                c.activation_digest.as_slice()
+            ],
+            |r| r.get(0),
+        )?;
+    if blocked {
+        record_journal(&tx, "activate", "refused", now.utc_ms)?;
+        tx.commit()?;
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO release_nonces(nonce,transaction_id,used_at_utc_ms) VALUES(?1,?2,?3)",
+        params![
+            c.bindings.release_nonce.as_bytes().as_slice(),
+            c.bindings.transaction_id.as_bytes().as_slice(),
+            i64::try_from(now.utc_ms)?,
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO release_activations(activation_digest,transaction_id,invocation_id,preimage_digest,enrollment_generation,status)
+         VALUES(?1,?2,?3,?4,?5,'active')",
+        params![
+            c.activation_digest.as_slice(),
+            c.bindings.transaction_id.as_bytes().as_slice(),
+            c.bindings.service_invocation_id.as_bytes().as_slice(),
+            c.preimage_digest.as_slice(),
+            i64::try_from(c.enrollment_generation)?,
+        ],
+    )?;
+    record_journal(&tx, "activate", "active", now.utc_ms)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+fn latch_pending_inverse_tx(
+    db: &mut Connection,
+    pending: PendingInverse,
+    verb: &str,
+    reason: &str,
+    now_utc_ms: u64,
+) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(existing) = load_pending_inverse(&tx)? {
+        ensure!(
+            existing.digest == pending.digest
+                && existing.invocation_id == pending.invocation_id
+                && existing.preimage_digest == pending.preimage_digest,
+            "cannot overwrite distinct pending inverse digest or preimage in release.sqlite3"
+        );
+    }
+    tx.execute(
+        "INSERT INTO release_pending_inverse(
+            singleton, activation_digest, invocation_id, preimage_digest, reason, recorded_utc_ms
+         ) VALUES(1, ?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(singleton) DO UPDATE SET
+            reason=excluded.reason,
+            recorded_utc_ms=excluded.recorded_utc_ms
+         WHERE activation_digest=excluded.activation_digest
+           AND invocation_id=excluded.invocation_id
+           AND preimage_digest=excluded.preimage_digest",
+        params![
+            pending.digest.as_slice(),
+            pending.invocation_id.as_slice(),
+            pending.preimage_digest.as_slice(),
+            reason,
+            i64::try_from(now_utc_ms)?,
+        ],
+    )?;
+    record_journal(&tx, verb, "unconfirmed", now_utc_ms)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn load_pending_inverse(db: &Connection) -> Result<Option<PendingInverse>> {
+    Ok(db
+        .query_row(
+            "SELECT activation_digest, invocation_id, preimage_digest
+             FROM release_pending_inverse WHERE singleton=1",
+            [],
+            |row| {
+                Ok(PendingInverse {
+                    digest: row.get(0)?,
+                    invocation_id: row.get(1)?,
+                    preimage_digest: row.get(2)?,
+                    incarnation: None,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn revoke_bindings_match(bindings: &Bindings, witnesses: &LiveWitnesses) -> bool {
+    bindings.transaction_id == witnesses.transaction_id
+        && bindings.deployment_id == witnesses.deployment_id
+        && bindings.service_invocation_id == witnesses.service_invocation_id
+        && bindings.host_boot_id == witnesses.host_boot_id
+        && bindings.running_elf_digest == witnesses.running_elf_digest
+        && bindings.principal == witnesses.principal
+        && bindings.uid == witnesses.uid
+        && bindings.gid == witnesses.gid
+}
+
+struct StoredActivationRow {
+    transaction_id: [u8; 16],
+    invocation_id: [u8; 16],
+    preimage_digest: [u8; 32],
+    status: String,
+}
+
+fn lookup_activation_row(
+    db: &Connection,
+    digest: [u8; 32],
+) -> rusqlite::Result<Option<StoredActivationRow>> {
+    db.query_row(
+        "SELECT transaction_id, invocation_id, preimage_digest, status
+         FROM release_activations WHERE activation_digest=?1",
+        [digest.as_slice()],
+        |row| {
+            Ok(StoredActivationRow {
+                transaction_id: row.get(0)?,
+                invocation_id: row.get(1)?,
+                preimage_digest: row.get(2)?,
+                status: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+}
+
+fn clone_bindings(src: &Bindings) -> Bindings {
+    Bindings {
+        transaction_id: src.transaction_id,
+        deployment_id: src.deployment_id,
+        candidate_digest: src.candidate_digest,
+        policy_clearance_digest: src.policy_clearance_digest,
+        running_elf_digest: src.running_elf_digest,
+        host_boot_id: src.host_boot_id,
+        service_invocation_id: src.service_invocation_id,
+        principal: src.principal.clone(),
+        uid: src.uid,
+        gid: src.gid,
+        lh02_receipt_id: src.lh02_receipt_id,
+        lh03_receipt_id: src.lh03_receipt_id,
+        expires_utc_ms: src.expires_utc_ms,
+        expires_monotonic_ms: src.expires_monotonic_ms,
+        release_nonce: src.release_nonce,
+    }
+}
+
+fn store_receipt(db: &Connection, r: &ReceiptRecord) -> Result<()> {
+    let sql = "INSERT OR REPLACE INTO release_receipts(key,receipt_id,invocation_id,host_boot_id,\
+        elf_digest,source_revision,enrollment_generation,golden_generation,asset_generation,\
+        cgroup_identity,storage_mount_identity,writer_identity,endpoint_identity,seccomp_digest,\
+        observed_utc_ms,expires_utc_ms,observed_monotonic_ms,expires_monotonic_ms) \
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)";
+    let sec = r.seccomp_digest.as_ref().map(<[u8; 32]>::as_slice);
+    db.execute(
+        sql,
+        params![
+            r.key.as_str(),
+            r.receipt_id.as_bytes().as_slice(),
+            r.service_invocation_id.as_bytes().as_slice(),
+            r.host_boot_id.as_bytes().as_slice(),
+            r.running_elf_digest.as_bytes().as_slice(),
+            r.source_revision.as_slice(),
+            i64::try_from(r.enrollment_generation)?,
+            r.golden_generation.as_slice(),
+            r.asset_generation.as_slice(),
+            r.cgroup_identity.as_slice(),
+            r.storage_mount_identity.as_slice(),
+            r.writer_identity.as_slice(),
+            r.endpoint_identity.as_slice(),
+            sec,
+            i64::try_from(r.observed_utc_ms)?,
+            i64::try_from(r.expires_utc_ms)?,
+            i64::try_from(r.observed_monotonic_ms)?,
+            i64::try_from(r.expires_monotonic_ms)?,
+        ],
+    )?;
+    Ok(())
+}
+
+fn parse_u64(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<u64> {
+    u64::try_from(row.get::<_, i64>(idx)?).map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+fn parse_hex<const N: usize>(
+    row: &rusqlite::Row<'_>,
+    idx: usize,
+) -> rusqlite::Result<NonzeroHex<N>> {
+    hex::encode(row.get::<_, [u8; N]>(idx)?)
+        .parse()
+        .map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+fn load_receipt(db: &Connection, key: ReceiptKey) -> Result<Option<ReceiptRecord>> {
+    let sql = "SELECT receipt_id,invocation_id,host_boot_id,elf_digest,source_revision,\
+        enrollment_generation,golden_generation,asset_generation,cgroup_identity,\
+        storage_mount_identity,writer_identity,endpoint_identity,seccomp_digest,\
+        observed_utc_ms,expires_utc_ms,observed_monotonic_ms,expires_monotonic_ms \
+        FROM release_receipts WHERE key=?1";
+    Ok(db
+        .query_row(sql, [key.as_str()], |r| {
+            Ok(ReceiptRecord {
+                key,
+                receipt_id: parse_hex::<16>(r, 0)?,
+                service_invocation_id: parse_hex::<16>(r, 1)?,
+                host_boot_id: parse_hex::<16>(r, 2)?,
+                running_elf_digest: parse_hex::<32>(r, 3)?,
+                source_revision: r.get(4)?,
+                enrollment_generation: parse_u64(r, 5)?,
+                golden_generation: r.get(6)?,
+                asset_generation: r.get(7)?,
+                cgroup_identity: r.get(8)?,
+                storage_mount_identity: r.get(9)?,
+                writer_identity: r.get(10)?,
+                endpoint_identity: r.get(11)?,
+                seccomp_digest: r.get(12)?,
+                observed_utc_ms: parse_u64(r, 13)?,
+                expires_utc_ms: parse_u64(r, 14)?,
+                observed_monotonic_ms: parse_u64(r, 15)?,
+                expires_monotonic_ms: parse_u64(r, 16)?,
+            })
+        })
+        .optional()?)
+}
+
+fn record_journal(db: &Connection, verb: &str, outcome: &str, utc_ms: u64) -> Result<()> {
+    let ins = "INSERT INTO release_journal(verb,outcome,recorded_utc_ms) VALUES(?1,?2,?3)";
+    db.execute(ins, params![verb, outcome, i64::try_from(utc_ms)?])?;
+    let del = "DELETE FROM release_journal WHERE seq NOT IN (SELECT seq FROM release_journal ORDER BY seq DESC LIMIT 256)";
+    db.execute(del, [])?;
+    Ok(())
+}

@@ -126,20 +126,101 @@ fn write_boot(
 }
 
 pub(crate) fn current_boot(db: &Connection, scope: Id) -> Result<Option<BootEpoch>> {
-    Ok(db.query_row(
-        "SELECT epoch,operation,activity,boot,worker,transport FROM linux_test_run_v1 WHERE scope_id=?1",
-        [scope],
-        |r| Ok(BootEpoch {
-            epoch: r.get(0)?,
-            request: BootRequest {
-                operation: r.get(1)?, activity: r.get(2)?, boot: r.get(3)?,
-                worker: r.get(4)?, transport: r.get(5)?,
-            },
-        }),
-    ).optional()?)
+    Ok(current_boot_with_release(db, scope)?.map(|(boot, _)| boot))
 }
 
-pub(super) fn record_release(
+pub(crate) fn current_boot_with_release(
+    db: &Connection,
+    scope: Id,
+) -> Result<Option<(BootEpoch, Option<i64>)>> {
+    Ok(db
+        .query_row(
+            "SELECT epoch,operation,activity,boot,worker,transport,release_owner
+             FROM linux_test_run_v1 WHERE scope_id=?1",
+            [scope],
+            |r| {
+                Ok((
+                    BootEpoch {
+                        epoch: r.get(0)?,
+                        request: BootRequest {
+                            operation: r.get(1)?,
+                            activity: r.get(2)?,
+                            boot: r.get(3)?,
+                            worker: r.get(4)?,
+                            transport: r.get(5)?,
+                        },
+                    },
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?)
+}
+
+/// Roll back a `linux_test_run_v1` boot epoch that was pre-recorded immediately before F-1
+/// submission failed or crashed before F-1 committed the boot.
+pub(crate) fn rollback_unstarted_boot(
+    db: &Connection,
+    scope: Id,
+    prior: Option<(BootEpoch, i64)>,
+    recorded: BootEpoch,
+) -> Result<()> {
+    let key = recorded.request;
+    if let Some((prev, prev_release_owner)) = prior {
+        ensure!(
+            prev_release_owner > 0,
+            "Linux TEST prior release owner must be positive"
+        );
+        let pkey = prev.request;
+        ensure!(
+            db.execute(
+                "UPDATE linux_test_run_v1
+                 SET epoch=?2, operation=?3, activity=?4, boot=?5,
+                     worker=?6, transport=?7, release_owner=?8
+                 WHERE scope_id=?1 AND epoch=?9 AND operation=?10 AND activity=?11
+                   AND boot=?12 AND worker=?13 AND transport=?14 AND release_owner IS NULL",
+                params![
+                    scope,
+                    prev.epoch,
+                    pkey.operation,
+                    pkey.activity,
+                    pkey.boot,
+                    pkey.worker,
+                    pkey.transport,
+                    prev_release_owner,
+                    recorded.epoch,
+                    key.operation,
+                    key.activity,
+                    key.boot,
+                    key.worker,
+                    key.transport,
+                ],
+            )? == 1,
+            "Linux TEST unstarted restart epoch rollback mismatch"
+        );
+    } else {
+        ensure!(
+            db.execute(
+                "DELETE FROM linux_test_run_v1
+                 WHERE scope_id=?1 AND epoch=?2 AND operation=?3 AND activity=?4
+                   AND boot=?5 AND worker=?6 AND transport=?7 AND release_owner IS NULL",
+                params![
+                    scope,
+                    recorded.epoch,
+                    key.operation,
+                    key.activity,
+                    key.boot,
+                    key.worker,
+                    key.transport,
+                ],
+            )? == 1,
+            "Linux TEST unstarted initial boot epoch rollback mismatch"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn record_release(
     db: &Connection,
     scope: Id,
     boot: BootEpoch,

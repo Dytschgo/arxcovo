@@ -19,6 +19,7 @@ mod preparation;
     any(target_env = "gnu", target_env = "musl")
 ))]
 pub(super) use preparation::boot::BootFiles;
+pub(crate) use preparation::verify_recorded_preparation;
 
 #[cfg(all(
     target_os = "linux",

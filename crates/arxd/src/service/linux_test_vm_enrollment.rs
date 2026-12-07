@@ -67,6 +67,16 @@ impl ValidatedLinuxTestVmEnrollment {
         self.uid
     }
 
+    #[cfg_attr(not(test), allow(dead_code, reason = "consumed by F-2b Part 2"))]
+    pub(crate) fn primary_gid(&self) -> u32 {
+        self.primary_gid
+    }
+
+    #[cfg_attr(not(test), allow(dead_code, reason = "consumed by F-2b Part 2"))]
+    pub(crate) fn principal(&self) -> &str {
+        &self.principal
+    }
+
     pub(crate) fn matches_peer(&self, uid: u32, gid: u32, principal: &str) -> bool {
         (uid, gid) == (self.uid, self.primary_gid) && principal == self.principal
     }

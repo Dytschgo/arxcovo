@@ -101,6 +101,15 @@ pub(crate) use controller::{
 pub(crate) use controller::{AdmittedEffect, OwnedStop};
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) use controller::{ClonePublication, SealedGolden};
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "F-2b-dispatch Part 2 consumes this seam")
+)]
+pub(crate) use controller::{
+    InstalledCreateAdmission, InstalledCreatePlan, InstalledCreateRequest, InstalledRunAdmission,
+    InstalledRunPlan, InstalledRunRequest, RunSettlement, pre_recover_run_in_tx,
+};
 pub use model::*;
 pub use policy::{Capacity, HostObservation, Resources, VmPolicy};
 pub use reaper::{MonotonicReaperTicks, ReaperTick};

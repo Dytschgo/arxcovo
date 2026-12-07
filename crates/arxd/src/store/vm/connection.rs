@@ -1,8 +1,8 @@
 #[cfg(all(windows, target_arch = "x86_64"))]
 use super::StoreIdentityMismatch;
 use super::{
-    LiveAccess, StateHeadroom, VM_SCHEMA_VERSION, compose, linux_committed, linux_test, native,
-    publish, recover,
+    LiveAccess, StateHeadroom, VM_SCHEMA_VERSION, compose, installed_linux, linux_committed,
+    linux_test, native, publish, recover,
     schema::{MIGRATE_V6, MIGRATE_V7, MIGRATE_V8, MIGRATE_V9, SCHEMA_V5},
     snapshot, static_vm,
 };
@@ -23,15 +23,77 @@ const HEADROOM_PAGES: u64 = 64;
 pub(crate) struct VmStore {
     pub(super) db: Mutex<Connection>,
     #[cfg_attr(
-        not(all(windows, target_arch = "x86_64")),
+        not(any(target_os = "linux", test, all(windows, target_arch = "x86_64"))),
         allow(dead_code, reason = "holds the opened database")
     )]
     pub(super) database_hold: fs::File,
     #[cfg_attr(
-        not(all(windows, target_arch = "x86_64")),
+        not(any(target_os = "linux", test, all(windows, target_arch = "x86_64"))),
         allow(dead_code, reason = "holds the database lock")
     )]
     pub(super) lock_hold: fs::File,
+}
+
+fn apply_migrations(tx: &rusqlite::Transaction<'_>, version: u32) -> Result<()> {
+    if version == 0 {
+        ensure!(
+            count(tx, "SELECT count(*) FROM sqlite_schema", [])? == 0,
+            "VM state must start with an empty database"
+        );
+        tx.execute_batch(SCHEMA_V5)?;
+    }
+    if version < 6 {
+        tx.execute_batch(MIGRATE_V6)?;
+    }
+    if version < 7 {
+        tx.execute_batch(MIGRATE_V7)?;
+    }
+    if version < 8 {
+        tx.execute_batch(MIGRATE_V8)?;
+    }
+    if version < 9 {
+        tx.execute_batch(MIGRATE_V9)?;
+    }
+    if version < 10 {
+        tx.execute_batch(publish::MIGRATE_V10)?;
+    }
+    if version < 11 {
+        tx.execute_batch(snapshot::MIGRATE_V11)?;
+    }
+    if version < 12 {
+        tx.execute_batch(compose::MIGRATE_V12)?;
+    }
+    if version < 13 {
+        tx.execute_batch(publish::MIGRATE_V13)?;
+    }
+    if version < 14 {
+        tx.execute_batch(compose::MIGRATE_V14)?;
+    }
+    if version < 15 {
+        tx.execute_batch(compose::MIGRATE_V15)?;
+    }
+    if version < 16 {
+        tx.execute_batch(native::MIGRATE_V16)?;
+    }
+    if version < 17 {
+        tx.execute_batch(native::recovery::MIGRATE_V17)?;
+    }
+    if version < 18 {
+        tx.execute_batch(static_vm::MIGRATE_V18)?;
+    }
+    if version < 19 {
+        tx.execute_batch(linux_test::MIGRATE_V19)?;
+    }
+    if version < 20 {
+        linux_committed::migrate(tx)?;
+    }
+    if version < 21 {
+        tx.execute_batch(linux_test::MIGRATE_V21)?;
+    }
+    if version < 22 {
+        tx.execute_batch(installed_linux::MIGRATE_V22)?;
+    }
+    Ok(())
 }
 
 impl VmStore {
@@ -48,13 +110,32 @@ impl VmStore {
     }
 
     pub(crate) fn open(dir: &Path, now: i64) -> Result<Self> {
-        Self::open_inner(dir, now, open_sqlite)
+        Self::open_inner_with(dir, now, open_sqlite, |_, _| Ok(()))
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn open_with_pre_recovery(
+        dir: &Path,
+        now: i64,
+        pre_recover: impl FnOnce(&Connection, i64) -> Result<()>,
+    ) -> Result<Self> {
+        Self::open_inner_with(dir, now, open_sqlite, pre_recover)
+    }
+
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
     pub(super) fn open_inner(
         dir: &Path,
         now: i64,
         connect: impl FnOnce(&Path) -> Result<Connection>,
+    ) -> Result<Self> {
+        Self::open_inner_with(dir, now, connect, |_, _| Ok(()))
+    }
+
+    fn open_inner_with(
+        dir: &Path,
+        now: i64,
+        connect: impl FnOnce(&Path) -> Result<Connection>,
+        pre_recover: impl FnOnce(&Connection, i64) -> Result<()>,
     ) -> Result<Self> {
         let (mut db, database, lock) = Self::open_locked(dir, false, connect)?;
         db.busy_timeout(Duration::from_millis(250))?;
@@ -81,61 +162,9 @@ impl VmStore {
             tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? == version,
             "VM state version changed"
         );
-        if version == 0 {
-            ensure!(
-                count(&tx, "SELECT count(*) FROM sqlite_schema", [])? == 0,
-                "VM state must start with an empty database"
-            );
-            tx.execute_batch(SCHEMA_V5)?;
-        }
-        if version < 6 {
-            tx.execute_batch(MIGRATE_V6)?;
-        }
-        if version < 7 {
-            tx.execute_batch(MIGRATE_V7)?;
-        }
-        if version < 8 {
-            tx.execute_batch(MIGRATE_V8)?;
-        }
-        if version < 9 {
-            tx.execute_batch(MIGRATE_V9)?;
-        }
-        if version < 10 {
-            tx.execute_batch(publish::MIGRATE_V10)?;
-        }
-        if version < 11 {
-            tx.execute_batch(snapshot::MIGRATE_V11)?;
-        }
-        if version < 12 {
-            tx.execute_batch(compose::MIGRATE_V12)?;
-        }
-        if version < 13 {
-            tx.execute_batch(publish::MIGRATE_V13)?;
-        }
-        if version < 14 {
-            tx.execute_batch(compose::MIGRATE_V14)?;
-        }
-        if version < 15 {
-            tx.execute_batch(compose::MIGRATE_V15)?;
-        }
-        if version < 16 {
-            tx.execute_batch(native::MIGRATE_V16)?;
-        }
-        if version < 17 {
-            tx.execute_batch(native::recovery::MIGRATE_V17)?;
-        }
-        if version < 18 {
-            tx.execute_batch(static_vm::MIGRATE_V18)?;
-        }
-        if version < 19 {
-            tx.execute_batch(linux_test::MIGRATE_V19)?;
-        }
-        if version < 20 {
-            linux_committed::migrate(&tx)?;
-        }
-        if version < 21 {
-            tx.execute_batch(linux_test::MIGRATE_V21)?;
-        }
+        apply_migrations(&tx, version)?;
+        installed_linux::verify_v22_schema(&tx)?;
+        pre_recover(&tx, now)?;
         recover(&tx, now)?;
         check_size(&tx)?;
         if upgrade {
@@ -185,6 +214,7 @@ impl VmStore {
                 == VM_SCHEMA_VERSION,
             "start the current controller once to upgrade the VM store"
         );
+        installed_linux::verify_v22_schema(&db)?;
         db.execute_batch(
             "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;",
         )?;
@@ -326,6 +356,35 @@ impl VmStore {
         let result = run(&tx)?;
         tx.commit()?;
         Ok(result)
+    }
+
+    /// Execute a `SQLite` IMMEDIATE transaction while holding the caller-supplied
+    /// commit guard ACROSS `tx.commit()` so release revocation/expiry/selection turnover
+    /// cannot interleave between the final authorization check and durable commit.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn transact_guarded<T, G>(
+        &self,
+        run: impl FnOnce(&Transaction<'_>) -> Result<T>,
+        commit_guard: impl FnOnce() -> Result<G>,
+    ) -> Result<T> {
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("VM state unavailable"))?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = run(&tx)?;
+        let guard = commit_guard()?;
+        tx.commit()?;
+        drop(guard);
+        Ok(result)
+    }
+
+    /// Re-verify held VM database and lock file identities against their on-disk directory.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn verify_custody(&self, dir: &Path) -> Result<()> {
+        verify_state_identity(&self.lock_hold, &dir.join("activity.lock"))?;
+        verify_state_identity(&self.database_hold, &dir.join("activity.sqlite3"))?;
+        Ok(())
     }
 }
 
@@ -761,4 +820,59 @@ pub(crate) fn full(error: &anyhow::Error) -> bool {
             error.downcast_ref::<rusqlite::Error>(),
             Some(rusqlite::Error::SqliteFailure(err, _)) if err.code == ErrorCode::DiskFull
         )
+}
+
+/// Held custody handles pinning a private `SQLite` database and its lock file.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) struct CustodyHandles {
+    database: fs::File,
+    lock: fs::File,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl CustodyHandles {
+    /// Verify the held handles still refer to single-link regular private files with unchanged identity.
+    pub(crate) fn verify(&self, dir: &Path, stem: &str) -> Result<()> {
+        verify_state_identity(&self.lock, &dir.join(format!("{stem}.lock")))?;
+        verify_state_identity(&self.database, &dir.join(format!("{stem}.sqlite3")))?;
+        Ok(())
+    }
+}
+
+/// Open a private `SQLite` database with the same held-handle custody guarantees as `VmStore`:
+/// single-link regular files, sidecar privacy checks propagating all non-`NotFound` errors,
+/// exclusive lock file, and pinned main-file identity verification before and after `SQLite` open.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn open_custody_sqlite(dir: &Path, stem: &str) -> Result<(Connection, CustodyHandles)> {
+    crate::config::checked_path(dir)?;
+    crate::security::private(dir)?;
+    ensure!(dir.is_dir(), "private SQLite state directory required");
+
+    let lock_path = dir.join(format!("{stem}.lock"));
+    check_existing_file(&lock_path)?;
+    let lock = state_options().write(true).create(true).open(&lock_path)?;
+    lock.try_lock()
+        .map_err(|_| anyhow::anyhow!("private SQLite lock unavailable"))?;
+    verify_state_identity(&lock, &lock_path)?;
+
+    let path = dir.join(format!("{stem}.sqlite3"));
+    let exists = check_existing_file(&path)?;
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let companion = dir.join(format!("{stem}.sqlite3{suffix}"));
+        check_existing_file(&companion)?;
+    }
+    let database = if exists {
+        state_options().open(&path)?
+    } else {
+        state_options().write(true).create_new(true).open(&path)?
+    };
+    verify_state_identity(&database, &path)?;
+    let expected = state_identity(&database)?;
+    let mut db = open_sqlite(&path)?;
+    ensure!(
+        sqlite_main_identity(&mut db)? == expected && state_identity(&database)? == expected,
+        "private SQLite main database identity changed"
+    );
+    verify_state_identity(&database, &path)?;
+    Ok((db, CustodyHandles { database, lock }))
 }

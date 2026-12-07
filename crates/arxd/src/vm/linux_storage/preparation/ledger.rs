@@ -154,7 +154,31 @@ impl RecordedPreparation {
             progress: decode_progress(progress)?,
         })
     }
+}
 
+/// Verify that `linux_test_preparation_v1` for `scope_id` decodes cleanly through the
+/// native F-2a `RecordedPreparation::load` decoder (requiring nonzero incarnations,
+/// valid timestamps, and all five member slots).
+pub(crate) fn verify_recorded_preparation(db: &Connection, scope_id: Id) -> Result<()> {
+    let scope = ClaimScope {
+        id: scope_id,
+        gid: 1,
+        anchor: [1; 16],
+        baseline_objects: 1,
+        baseline_bytes: 0,
+    };
+    let record = RecordedPreparation::load(db, scope)?;
+    ensure!(
+        record.root.is_some()
+            && record.slot.is_some()
+            && record.leaves.iter().all(Option::is_some)
+            && record.progress == DisposalProgress::NotStarted,
+        REFUSED
+    );
+    Ok(())
+}
+
+impl RecordedPreparation {
     fn checkpoints(&self) -> impl Iterator<Item = (Checkpoint, Member)> + '_ {
         self.root
             .map(|member| (Checkpoint::Root(member.identity), member))

@@ -3,33 +3,31 @@
 use crate::vm::Id;
 use rusqlite::Connection;
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
-#[allow(dead_code, reason = "the installed Linux TEST dispatcher is dormant")]
+#[cfg(any(test, target_os = "linux"))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the installed Linux TEST dispatcher is dormant")
+)]
 mod boots;
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(test, target_os = "linux"))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the installed Linux TEST dispatcher is dormant")
+)]
 mod settlement;
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) use boots::{
-    BootEpoch, BootRequest, ReleaseOwner, ReleaseRoute, current_boot, record_boot, record_restart,
-    require_released_boot,
+    BootEpoch, BootRequest, ReleaseOwner, ReleaseRoute, current_boot, current_boot_with_release,
+    record_boot, record_release, record_restart, require_released_boot, rollback_unstarted_boot,
 };
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) use settlement::{
-    designate_disposal, finish_prepared, pin_disposal_release, pin_flat_disposal, release_boot,
-    require_disposal_release, settle_released,
+    designate_disposal, disposal_owner, finish_prepared, pin_disposal_release, pin_flat_disposal,
+    release_boot, require_disposal_release, settle_released, settle_released_scoped,
 };
-
-#[cfg(all(
-    test,
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_pointer_width = "64",
-    any(target_env = "gnu", target_env = "musl")
-))]
-pub(crate) use settlement::disposal_owner;
 
 pub(super) const MIGRATE_V19: &str = "
     CREATE TABLE linux_test_writer_v1 (
@@ -179,7 +177,11 @@ pub(super) fn recover_unregistered_starts(db: &Connection, now: i64) -> anyhow::
            AND r.action=3 AND r.status=0 AND o.action=3 AND o.status=0
            AND o.binding_kind='vm' AND o.subject_id=v.id
            AND (b.scope_id IS NULL OR
-                (b.release_owner IS NOT NULL AND b.activity<r.id AND b.operation<>o.operation_id))",
+                (b.release_owner IS NOT NULL AND b.activity<r.id AND b.operation<>o.operation_id))
+           AND r.id NOT IN (
+                SELECT activity_id FROM installed_linux_outbox
+                WHERE kind='start' AND state IN ('pending','dispatched')
+           )",
     )?;
     let pending = query
         .query_map([], |r| r.get::<_, i64>(0))?

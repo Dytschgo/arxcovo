@@ -8,6 +8,7 @@ impl<C: Clock> VmController<C> {
             policy: VmPolicy::default(),
             clock,
             gate: Mutex::default(),
+            admission_closed: AtomicBool::new(false),
             sweeps: Mutex::default(),
             schedule: Mutex::default(),
             worker_binding: Arc::new(()),
