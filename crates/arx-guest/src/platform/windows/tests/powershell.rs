@@ -586,17 +586,17 @@ fn restricted_access_report(profile: &Profile) -> String {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::System::Registry::{KEY_ALL_ACCESS, KEY_READ, KEY_WRITE};
     let token = &profile.token;
-    let source = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).unwrap();
-    let owner = token_buffer(token, TokenOwner).unwrap();
+    let source = open_token(TokenSource::CurrentProcess, TOKEN_QUERY).unwrap();
+    let owner = token_buffer(token, TokenBufferClass::Owner).unwrap();
     let mut report = format!(
         "restricted user {} owner {} il {:?} session {:?}; runner il {:?} elevation-type {:?} session {:?}; EnableLUA {:?}\n",
         token_user_string(token).map_or("<sid>", |sid| diagnostic_sid_name(&sid)),
         diagnostic_sid(unsafe { (*owner.as_ptr().cast::<TOKEN_OWNER>()).Owner }),
         integrity_rid(token).ok().map(|rid| format!("{rid:#x}")),
-        token_dword(token, TokenSessionId).ok(),
+        token_dword(token, TokenDwordClass::SessionId).ok(),
         integrity_rid(&source).ok().map(|rid| format!("{rid:#x}")),
-        token_dword(&source, TokenElevationType).ok(),
-        token_dword(&source, TokenSessionId).ok(),
+        token_dword(&source, TokenDwordClass::ElevationType).ok(),
+        token_dword(&source, TokenDwordClass::SessionId).ok(),
         read_policy_value(
             Hive::Machine,
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",

@@ -72,16 +72,22 @@ pub(super) fn stdin_pipe(
         FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
         HandleInheritance::Disabled,
     )?;
-    // SAFETY: the live server is synchronous and its client has already opened.
-    let connection = succeeded(unsafe { ConnectNamedPipe(reader.as_raw_handle(), null_mut()) });
-    if let Err(error) = connection
-        && error.raw_os_error() != Some(ERROR_PIPE_CONNECTED.cast_signed())
-    {
-        return Err(error);
-    }
-    let mut pid = 0;
-    // SAFETY: the server is connected and pid is a live writable DWORD.
-    succeeded(unsafe { GetNamedPipeClientProcessId(reader.as_raw_handle(), &raw mut pid) })?;
+    // SAFETY: the live server is synchronous and its client has already
+    // opened. Query the client's PID into a writable DWORD after connection.
+    let pid = unsafe {
+        let connection = succeeded(ConnectNamedPipe(reader.as_raw_handle(), null_mut()));
+        if let Err(error) = connection
+            && error.raw_os_error() != Some(ERROR_PIPE_CONNECTED.cast_signed())
+        {
+            return Err(error);
+        }
+        let mut pid = 0;
+        succeeded(GetNamedPipeClientProcessId(
+            reader.as_raw_handle(),
+            &raw mut pid,
+        ))?;
+        pid
+    };
     must(pid == std::process::id())?;
     Ok((reader, writer))
 }

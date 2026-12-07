@@ -233,7 +233,7 @@ const EVENT_MAPPING: GENERIC_MAPPING = GENERIC_MAPPING {
 #[test]
 fn script_token_write_access_is_decided_by_label_and_deny_only_groups() {
     fn run() -> Result<(), TokenStep> {
-        let source = open_token(unsafe { GetCurrentProcess() }, TOKEN_SOURCE_ACCESS)
+        let source = open_token(TokenSource::CurrentProcess, TOKEN_SOURCE_ACCESS)
             .map_err(TokenStep::OpenSource)?;
         let token = restrict_token(&source, &[]).map_err(TokenStep::Restrict)?;
         verify_restrictions(&token).map_err(TokenStep::Shape)?;
@@ -283,9 +283,9 @@ fn script_token_write_access_is_decided_by_label_and_deny_only_groups() {
 
 #[test]
 fn script_token_has_no_privileges_and_a_fixed_default_dacl() {
-    let source = open_token(unsafe { GetCurrentProcess() }, TOKEN_SOURCE_ACCESS).unwrap();
+    let source = open_token(TokenSource::CurrentProcess, TOKEN_SOURCE_ACCESS).unwrap();
     let token = restrict_token(&source, &[]).unwrap();
-    let privileges = token_buffer(&token, TokenPrivileges).unwrap();
+    let privileges = token_buffer(&token, TokenBufferClass::Privileges).unwrap();
     assert!(privilege_entries(&privileges).unwrap().is_empty());
     verify_default_dacl(&token).unwrap();
     // ADR 0059 group policy: broad groups keep their ordinary read grants.
@@ -297,8 +297,8 @@ fn script_token_has_no_privileges_and_a_fixed_default_dacl() {
     for kind in [WinBuiltinUsersSid, WinAuthenticatedUserSid, WinWorldSid] {
         assert!(!DENY_ONLY_GROUPS.contains(&kind));
         let mut group = sid(kind).unwrap();
-        let before = group_attributes(&source, TokenGroups, group.as_mut_ptr().cast()).unwrap();
-        let after = group_attributes(&token, TokenGroups, group.as_mut_ptr().cast()).unwrap();
+        let before = group_attributes(&source, group.as_mut_ptr().cast()).unwrap();
+        let after = group_attributes(&token, group.as_mut_ptr().cast()).unwrap();
         if let Some(flags) = before.filter(|flags| flags & GROUP_ENABLED != 0) {
             assert_eq!(after, Some(flags), "group {kind} unchanged");
         }

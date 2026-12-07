@@ -113,54 +113,56 @@ pub(super) fn transfer(
     let event = event().map_err(TransferError::Os)?;
     let io = InFlight::new(event.as_raw_handle(), bytes);
     let device = device.as_raw_handle();
-    if start(device, io.buffer.cast::<u8>(), capacity, io.overlapped) == 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(ERROR_IO_PENDING.cast_signed()) {
-            // SAFETY: the operation did not start, so nothing references the allocations.
-            drop(unsafe { io.reclaim() });
-            return Err(TransferError::Os(error));
-        }
-        let wait = wait_for(event.as_handle(), cancel.as_handle(), deadline);
-        if !matches!(wait, Ok(Wait::Ready)) {
-            // SAFETY: the raw pointer used at submission names only this
-            // operation. A normal completion can race the cancellation.
-            unsafe { CancelIoEx(device, io.overlapped) };
-            if !signaled(
-                event.as_handle(),
-                u32::try_from(CLEANUP_BUDGET.as_millis()).expect("cleanup budget fits in u32"),
-            )
-            .unwrap_or(false)
-            {
-                // The kernel may still write both allocations and signal the
-                // event. Relinquish all three without forming a reference:
-                // `InFlight` has no Drop, so returning leaks its allocations. The
-                // service exits on Undrained and the OS reclaims them.
-                std::mem::forget(event);
-                return Err(TransferError::Undrained);
-            }
-        }
-        match wait {
-            Ok(Wait::Ready) => {}
-            other => {
-                // SAFETY: the private event signaled after CancelIoEx: completed.
-                drop(unsafe { io.reclaim() });
-                return Err(match other {
-                    Ok(Wait::Cancelled) => TransferError::Cancelled,
-                    Ok(Wait::Deadline) => TransferError::Deadline,
-                    Err(error) => TransferError::Os(error),
-                    Ok(Wait::Ready) => unreachable!(),
-                });
-            }
-        }
-    }
     let mut count = 0;
-    // SAFETY: the operation completed synchronously or its private event
-    // signaled; the raw OVERLAPPED pointer is still the submitted one.
-    let result =
-        succeeded(unsafe { GetOverlappedResult(device, io.overlapped, &raw mut count, 0) });
-    // SAFETY: completion was observed above, so the kernel is done with both.
-    let mut bytes = unsafe { io.reclaim() };
-    result.map_err(TransferError::Os)?;
+    // SAFETY: cancellation and result queries use the exact submitted
+    // OVERLAPPED and live device. Reclaim only after a failed submission,
+    // synchronous completion, or signal from this operation's private event.
+    // If termination cannot be confirmed, retain both allocations and the event.
+    let mut bytes = unsafe {
+        let completion = if start(device, io.buffer.cast::<u8>(), capacity, io.overlapped) != 0 {
+            Ok(())
+        } else {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_IO_PENDING.cast_signed()) {
+                let wait = wait_for(event.as_handle(), cancel.as_handle(), deadline);
+                if !matches!(wait, Ok(Wait::Ready)) {
+                    CancelIoEx(device, io.overlapped);
+                    if !signaled(
+                        event.as_handle(),
+                        u32::try_from(CLEANUP_BUDGET.as_millis())
+                            .expect("cleanup budget fits in u32"),
+                    )
+                    .unwrap_or(false)
+                    {
+                        // InFlight has no Drop and forms no references. The
+                        // service exits on Undrained and the OS reclaims all three.
+                        std::mem::forget(event);
+                        return Err(TransferError::Undrained);
+                    }
+                }
+                match wait {
+                    Ok(Wait::Ready) => Ok(()),
+                    Ok(Wait::Cancelled) => Err(TransferError::Cancelled),
+                    Ok(Wait::Deadline) => Err(TransferError::Deadline),
+                    Err(error) => Err(TransferError::Os(error)),
+                }
+            } else {
+                Err(TransferError::Os(error))
+            }
+        };
+        let result = completion.and_then(|()| {
+            succeeded(GetOverlappedResult(
+                device,
+                io.overlapped,
+                &raw mut count,
+                0,
+            ))
+            .map_err(TransferError::Os)
+        });
+        let bytes = io.reclaim();
+        result?;
+        bytes
+    };
     if count as usize > bytes.len() {
         return Err(TransferError::Os(io::ErrorKind::InvalidData.into()));
     }

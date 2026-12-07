@@ -154,11 +154,14 @@ pub(super) fn read_policy_value(hive: Hive, key: &str, value: &str) -> PolicyVal
         Hive::User => HKEY_CURRENT_USER,
     };
     let (key, value) = (wide(key), wide(value));
-    let mut kind = 0;
-    let mut size = 0;
-    // SAFETY: fixed terminated subkey and value names; size query only.
-    let found = unsafe {
-        RegGetValueW(
+    let mut data = 0u32;
+    // SAFETY: both calls use the same live NUL-terminated names. The first
+    // asks only for metadata. The second requests a DWORD and supplies
+    // initialized storage of its stated size, even if the value changes.
+    let read = unsafe {
+        let mut kind = 0;
+        let mut size = 0;
+        match RegGetValueW(
             root,
             key.as_ptr(),
             value.as_ptr(),
@@ -166,18 +169,13 @@ pub(super) fn read_policy_value(hive: Hive, key: &str, value: &str) -> PolicyVal
             &raw mut kind,
             null_mut(),
             &raw mut size,
-        )
-    };
-    match found {
-        ERROR_SUCCESS if kind == REG_DWORD => {}
-        ERROR_SUCCESS => return PolicyValue::Other,
-        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => return PolicyValue::Absent,
-        _ => return PolicyValue::Unreadable,
-    }
-    let mut data = 0u32;
-    let mut size = struct_size_u32::<u32>();
-    // SAFETY: DWORD-typed read into initialized DWORD storage of the stated size.
-    let read = unsafe {
+        ) {
+            ERROR_SUCCESS if kind == REG_DWORD => {}
+            ERROR_SUCCESS => return PolicyValue::Other,
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => return PolicyValue::Absent,
+            _ => return PolicyValue::Unreadable,
+        }
+        size = struct_size_u32::<u32>();
         RegGetValueW(
             root,
             key.as_ptr(),
