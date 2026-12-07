@@ -747,6 +747,21 @@ SCOPES = {
         "shards": 4,
         "platform": WINDOWS,
     },
+    "guest-compose-wire-decode": {
+        "package": "arx-guest",
+        "files": [COMPOSE_WIRE],
+        "tests": [],
+        "lib_tests": "compose::wire::decode_tests::",
+        "include_re": mutation_labels(
+            COMPOSE_WIRE,
+            "take_field|RequestFields::read_field|RequestFields::build_core_request|"
+            "RequestFields::build_ops_request",
+        ),
+        "covers": "Compose request construction: exact per-variant field extraction, required-field names, "
+                  "the optional private route flag, and unknown-tag refusal",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {

@@ -65,6 +65,7 @@ on:
           - guest-compose-wire-validate
           - guest-compose-engine-ps-mounts
           - guest-compose-engine-invocations
+          - guest-compose-wire-decode
 permissions:
   contents: read
 concurrency:
