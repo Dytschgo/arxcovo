@@ -261,7 +261,7 @@ pub(super) fn parent(root: &File, procfs: &File, scope: &Scope) -> Result<File, 
     parent_with(root, scope, || verify_cgroup_root(root, procfs))
 }
 
-fn parent_with(
+pub(super) fn parent_with(
     root: &File,
     scope: &Scope,
     verify_root: impl FnOnce() -> Result<(), Error>,

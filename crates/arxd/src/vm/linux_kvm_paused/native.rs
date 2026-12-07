@@ -265,6 +265,13 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
     }
 
     fn scope(&self) -> Result<ReservationScope, Error> {
+        self.scope_with(leaf::verify_cgroup_root)
+    }
+
+    fn scope_with(
+        &self,
+        mut verify_root: impl FnMut(&File, &File) -> Result<(), Error>,
+    ) -> Result<ReservationScope, Error> {
         if self.poisoned {
             return Err(Error::Stale);
         }
@@ -296,7 +303,9 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
             return Err(Error::Stale);
         }
         scope.owner_provenance = Some(scope_digest(&owner));
-        leaf::parent(&self.cgroup, &self.procfs, &scope)?;
+        leaf::parent_with(&self.cgroup, &scope, || {
+            verify_root(&self.cgroup, &self.procfs)
+        })?;
         process::credentials(&actual, &owner, false).map_err(|_| Error::Stale)?;
         let actual_ids = (
             rustix::process::getuid().as_raw(),
@@ -343,6 +352,52 @@ impl<E: InstalledQualifier> NativeQualifierHost<E> {
             permit,
             gate,
         )
+    }
+
+    fn create_leaf_with(
+        &mut self,
+        scope: &Scope,
+        name: &str,
+        limits: Limits,
+        mut verify_root: impl FnMut(&File, &File) -> Result<(), Error>,
+    ) -> LeafCreation<Leaf> {
+        let Ok(permit) = self.enrolled.permit() else {
+            return LeafCreation::NeverCreated;
+        };
+        let Ok(actual) = self.scope_with(&mut verify_root) else {
+            return LeafCreation::NeverCreated;
+        };
+        if actual.journal != *scope || !leaf::attempt_name(name) {
+            return LeafCreation::NeverCreated;
+        }
+        let Ok(parent) = leaf::parent_with(&self.cgroup, scope, || {
+            verify_root(&self.cgroup, &self.procfs)
+        }) else {
+            return LeafCreation::NeverCreated;
+        };
+        match leaf::create(&parent, name) {
+            Ok(()) => {}
+            Err(Errno::EXIST) => return LeafCreation::Collision,
+            Err(Errno::INTR | Errno::IO) => return LeafCreation::Unknown,
+            Err(_) => return LeafCreation::NeverCreated,
+        }
+        let Ok(fd) = leaf::open_dir(&parent, name) else {
+            return LeafCreation::Unknown;
+        };
+        let Ok(key) = self.leaf_key(scope, &fd, name, limits, &permit, Gate::Install) else {
+            return LeafCreation::Unknown;
+        };
+        let leaf = Leaf::with_foreign(
+            name,
+            fd,
+            key,
+            actual,
+            foreign_flag(&mut self.foreign_leaves, name, key.directory),
+        );
+        if leaf.foreign() || leaf.check_empty_no_member().ok() != Some(true) {
+            return LeafCreation::Unknown;
+        }
+        LeafCreation::Bound(leaf, key)
     }
 
     fn verify_current(&self, current: &Current, owner: &ScopeIdentity) -> Result<(), Error> {
@@ -711,41 +766,7 @@ impl<E: InstalledQualifier> SupervisorQualifierHost for NativeQualifierHost<E> {
     }
 
     fn create_leaf(&mut self, scope: &Scope, name: &str, limits: Limits) -> LeafCreation<Leaf> {
-        let Ok(permit) = self.enrolled.permit() else {
-            return LeafCreation::NeverCreated;
-        };
-        let Ok(actual) = self.scope() else {
-            return LeafCreation::NeverCreated;
-        };
-        if actual.journal != *scope || !leaf::attempt_name(name) {
-            return LeafCreation::NeverCreated;
-        }
-        let Ok(parent) = leaf::parent(&self.cgroup, &self.procfs, scope) else {
-            return LeafCreation::NeverCreated;
-        };
-        match leaf::create(&parent, name) {
-            Ok(()) => {}
-            Err(Errno::EXIST) => return LeafCreation::Collision,
-            Err(Errno::INTR | Errno::IO) => return LeafCreation::Unknown,
-            Err(_) => return LeafCreation::NeverCreated,
-        }
-        let Ok(fd) = leaf::open_dir(&parent, name) else {
-            return LeafCreation::Unknown;
-        };
-        let Ok(key) = self.leaf_key(scope, &fd, name, limits, &permit, Gate::Install) else {
-            return LeafCreation::Unknown;
-        };
-        let leaf = Leaf::with_foreign(
-            name,
-            fd,
-            key,
-            actual,
-            foreign_flag(&mut self.foreign_leaves, name, key.directory),
-        );
-        if leaf.foreign() || leaf.check_empty_no_member().ok() != Some(true) {
-            return LeafCreation::Unknown;
-        }
-        LeafCreation::Bound(leaf, key)
+        self.create_leaf_with(scope, name, limits, leaf::verify_cgroup_root)
     }
 
     fn bind_leaf(

@@ -363,3 +363,61 @@ fn quarantine_blocks_slot_reuse_until_qmp_observer_closes_and_retains_charge() {
     assert!(fx.charged());
     fx.assert_no_release();
 }
+
+#[test]
+fn invalid_unit_mismatch_at_pending_empty_rollback_holds_charge_until_valid_attestation_returns() {
+    // Confirmed pre-commit rollback at Empty followed by an invalid live scope
+    // sample (unit absent from delegation) must keep the durable Empty row and
+    // live.pending transition intact (never Quarantined(RecoveryIdentity)).
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.fault(Fault::CloneNeverCreated);
+    fx.to(Phase::Empty);
+    assert_eq!(fx.step(), None); // Stage Terminal(Undispatched) in live.pending.
+    fx.actor()
+        .journal
+        .fault(Phase::Terminal, CommitFault::Before);
+    assert_eq!(fx.actor().step(), Err(Error::Storage));
+    assert_eq!(fx.record().phase, Phase::Empty);
+    assert_eq!(fx.record().receipt(), None);
+    assert!(fx.charged());
+    fx.assert_no_release();
+
+    fx.fault(Fault::UnitMismatch);
+    for _ in 0..3 {
+        assert_eq!(fx.actor().step().unwrap(), None);
+        assert_eq!(fx.record().phase, Phase::Empty);
+        assert_eq!(fx.record().receipt(), None);
+        assert!(fx.actor().live.as_ref().unwrap().pending.is_some());
+        assert!(fx.charged());
+        fx.assert_no_release();
+    }
+
+    // Restoring valid attestation commits the original settlement cleanly.
+    fx.clear(Fault::UnitMismatch);
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Undispatched);
+    assert_eq!(fx.actor().receipt(ID).unwrap(), Some(receipt));
+    assert!(!fx.charged());
+    fx.assert_count(Effect::Release, 1);
+    fx.assert_count(Effect::Remove, 1);
+
+    // Control: a valid replacement scope (unit in delegation, new invocation)
+    // on the same confirmed rollback boundary still quarantines cleanly.
+    let mut retired = Fixture::new();
+    retired.start();
+    retired.fault(Fault::CloneNeverCreated);
+    retired.to(Phase::Empty);
+    assert_eq!(retired.step(), None);
+    retired
+        .actor()
+        .journal
+        .fault(Phase::Terminal, CommitFault::Before);
+    assert_eq!(retired.actor().step(), Err(Error::Storage));
+    retired.fault(Fault::UnitRebound);
+    let receipt = retired.finish();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+    assert!(retired.charged());
+    retired.assert_no_release();
+}

@@ -449,56 +449,146 @@ async fn pre_clone_foreign_leaf_refuses_as_never_created_without_ambiguous_proce
     assert!(!host.prove_no_spawn(attempt));
 }
 
+fn observed_actor_scope(
+    procfs: &File,
+    parent: DirectoryKey,
+    unit: &str,
+    delegation: &str,
+) -> (Scope, Scope, InstalledOwnerScope) {
+    use crate::vm::{
+        linux_kvm_worker::Owner,
+        linux_test_admission::{
+            Owner as InstallingOwner,
+            owner_custody::{Invocation, fixtures::attest_scope},
+        },
+        paths::FileIdentity,
+    };
+
+    let pid = rustix::process::getpid();
+    let process = pid_directory(procfs, pid).unwrap();
+    let start = read_stat(&process).unwrap().start;
+    let image = object_id(
+        process::held(&process, "exe", OFlags::PATH)
+            .unwrap()
+            .as_fd(),
+    )
+    .unwrap();
+    let namespace = |name| process::namespace(&process, name).unwrap();
+    let boot = process::boot_id(procfs).unwrap();
+    let actor_image = FileIdentity {
+        volume: image.device,
+        file: u128::from(image.inode).to_le_bytes(),
+    };
+    let owner = Owner {
+        uid: rustix::process::getuid().as_raw(),
+        gid: rustix::process::getgid().as_raw(),
+    };
+    let service = Invocation {
+        id: [1; 16],
+        process: [2; 16],
+        image: actor_image,
+    };
+    let scope = Scope {
+        host: [3; 16],
+        boot,
+        policy_generation: 1,
+        unit: unit.into(),
+        invocation: service.id,
+        delegation: delegation.into(),
+        parent,
+        cgroup_namespace: namespace("ns/cgroup"),
+        pid_namespace: namespace("ns/pid"),
+        owner,
+        owner_provenance: None,
+    };
+    let identity = ScopeIdentity {
+        enrollment: [4; 16],
+        issuer_epoch: [5; 16],
+        service,
+        actor: Invocation {
+            id: [6; 16],
+            process: birth_id(pid_u32(pid).unwrap(), start),
+            image: actor_image,
+        },
+        boot,
+        pid_namespace: u128::from(scope.pid_namespace).to_le_bytes(),
+        user_namespace: u128::from(namespace("ns/user")).to_le_bytes(),
+        cgroup_namespace: u128::from(scope.cgroup_namespace).to_le_bytes(),
+        mount_namespace: u128::from(namespace("ns/mnt")).to_le_bytes(),
+        policy_generation: 1,
+        workload_policy: [7; 32],
+        writer_epoch: [8; 16],
+        owner: InstallingOwner {
+            uid: owner.uid,
+            primary_gid: owner.gid,
+            peer: [9; 16],
+            session: [10; 16],
+        },
+    };
+    let mut attested_scope = scope.clone();
+    attested_scope.owner_provenance = Some(scope_digest(&identity));
+    (
+        scope,
+        attested_scope,
+        attest_scope(&identity, &identity).unwrap(),
+    )
+}
+
+struct PermittedProvider {
+    permits: std::sync::atomic::AtomicUsize,
+    scope: Scope,
+    owner: InstalledOwnerScope,
+}
+
+impl ControlFence for PermittedProvider {
+    type Permit<'a> = ();
+
+    fn permit(&self) -> AdmissionResult<()> {
+        self.permits.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+impl InstalledQualifier for PermittedProvider {
+    fn owner_scope(&self) -> Result<InstalledOwnerScope, Error> {
+        Ok(self.owner)
+    }
+    fn journal_scope(&self) -> Result<Scope, Error> {
+        Ok(self.scope.clone())
+    }
+    fn resources(&self, _: &str, _: &Hierarchy, _: Option<&Birth>) -> Result<Resources, Error> {
+        Err(Error::Invalid)
+    }
+    fn assets(&self, _: &Plan) -> Result<AssetEnrollment<'_>, Error> {
+        Err(Error::Invalid)
+    }
+    fn stage_bootstrap(&self, _: Enrollment) -> Result<(), Error> {
+        Err(Error::Invalid)
+    }
+    fn arm_watchdog(&self, _: WorkerBinding, _: &File, _: Instant) -> Result<(), Error> {
+        Err(Error::Invalid)
+    }
+    fn observe_workload(&self, _: &Birth) -> Result<Option<WorkloadSample>, Error> {
+        Err(Error::Invalid)
+    }
+    fn termination_isolated(&self, _: &Birth) -> bool {
+        false
+    }
+    fn reconcile_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
+        Err(Error::Invalid)
+    }
+    fn release_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
+        Err(Error::Invalid)
+    }
+}
+
 #[tokio::test]
 async fn inconsistent_unit_and_non_root_cgroup_leave_candidate_parent_untouched() {
     use std::sync::atomic::AtomicUsize;
 
-    struct PermittedProvider {
-        permits: AtomicUsize,
-        scope: Scope,
-        owner: InstalledOwnerScope,
-    }
-
-    impl ControlFence for PermittedProvider {
-        type Permit<'a> = ();
-
-        fn permit(&self) -> AdmissionResult<()> {
-            self.permits.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-    }
-
-    impl InstalledQualifier for PermittedProvider {
-        fn owner_scope(&self) -> Result<InstalledOwnerScope, Error> {
-            Ok(self.owner)
-        }
-        fn journal_scope(&self) -> Result<Scope, Error> {
-            Ok(self.scope.clone())
-        }
-        fn resources(&self, _: &str, _: &Hierarchy, _: Option<&Birth>) -> Result<Resources, Error> {
-            Err(Error::Invalid)
-        }
-        fn assets(&self, _: &Plan) -> Result<AssetEnrollment<'_>, Error> {
-            Err(Error::Invalid)
-        }
-        fn stage_bootstrap(&self, _: Enrollment) -> Result<(), Error> {
-            Err(Error::Invalid)
-        }
-        fn arm_watchdog(&self, _: WorkerBinding, _: &File, _: Instant) -> Result<(), Error> {
-            Err(Error::Invalid)
-        }
-        fn observe_workload(&self, _: &Birth) -> Result<Option<WorkloadSample>, Error> {
-            Err(Error::Invalid)
-        }
-        fn termination_isolated(&self, _: &Birth) -> bool {
-            false
-        }
-        fn reconcile_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
-            Err(Error::Invalid)
-        }
-        fn release_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
-            Err(Error::Invalid)
-        }
+    // Scope::valid rejects system/root UIDs (< 1000).
+    if rustix::process::getuid().as_raw() < 1000 {
+        return;
     }
 
     let root = tempfile::tempdir().unwrap();
@@ -507,38 +597,76 @@ async fn inconsistent_unit_and_non_root_cgroup_leave_candidate_parent_untouched(
     let parent_fd = File::open(&candidate_parent).unwrap();
     let parent_key = leaf::key(&parent_fd).unwrap();
     let procfs = File::open("/proc").unwrap();
-    let root_fd = File::open(root.path()).unwrap();
-
-    let mismatched = fixture_scope(parent_key, "other.service", "system.slice/arxcovo.service");
-    assert_eq!(
-        leaf::parent(&root_fd, &procfs, &mismatched).unwrap_err(),
-        Error::Stale
-    );
-
-    let provider = PermittedProvider {
-        permits: AtomicUsize::new(0),
-        owner: fixture_owner_scope(&mismatched),
-        scope: mismatched.clone(),
-    };
-    let mut host = NativeQualifierHost::new(
-        provider,
-        File::open(root.path()).unwrap(),
-        File::open("/proc").unwrap(),
-        OpenOptions::new().write(true).open("/dev/null").unwrap(),
-        Handle::current(),
-    )
-    .unwrap();
     let attempt = AttemptId([0xc2; 16]);
     let limits = Limits {
         pids: 50,
         memory: 1024,
         swap: 0,
     };
+
+    // Positive reachability control: with observed current-actor identity and
+    // a matching enrolled unit, create_leaf passes permit, birth, namespaces,
+    // boot and ancestry checks and reaches root verification before mkdirat.
+    let (matching_raw, matching_scope, matching_owner) = observed_actor_scope(
+        &procfs,
+        parent_key,
+        "arxcovo.service",
+        "system.slice/arxcovo.service",
+    );
+    let mut matching_host = NativeQualifierHost::new(
+        PermittedProvider {
+            permits: AtomicUsize::new(0),
+            scope: matching_raw,
+            owner: matching_owner,
+        },
+        File::open(root.path()).unwrap(),
+        File::open("/proc").unwrap(),
+        OpenOptions::new().write(true).open("/dev/null").unwrap(),
+        Handle::current(),
+    )
+    .unwrap();
+    let mut matching_root_checks = 0_usize;
     assert!(matches!(
-        host.create_leaf(&mismatched, &attempt.leaf(), limits),
+        matching_host.create_leaf_with(&matching_scope, &attempt.leaf(), limits, |_, _| {
+            matching_root_checks += 1;
+            Err(Error::Stale)
+        }),
         LeafCreation::NeverCreated
     ));
-    assert_eq!(host.enrolled.permits.load(Ordering::Relaxed), 1);
+    assert_eq!(matching_host.enrolled.permits.load(Ordering::Relaxed), 1);
+    assert_eq!(matching_root_checks, 1);
+
+    // Negative ancestry control: identical observed current-actor identity
+    // with a mismatched enrolled unit fails specifically at the ancestry check
+    // before root verification or mkdirat, leaving the candidate parent empty.
+    let (mismatched_raw, mismatched_scope, mismatched_owner) = observed_actor_scope(
+        &procfs,
+        parent_key,
+        "other.service",
+        "system.slice/arxcovo.service",
+    );
+    let mut mismatched_host = NativeQualifierHost::new(
+        PermittedProvider {
+            permits: AtomicUsize::new(0),
+            scope: mismatched_raw,
+            owner: mismatched_owner,
+        },
+        File::open(root.path()).unwrap(),
+        File::open("/proc").unwrap(),
+        OpenOptions::new().write(true).open("/dev/null").unwrap(),
+        Handle::current(),
+    )
+    .unwrap();
+    let mut mismatched_root_checks = 0_usize;
+    assert!(matches!(
+        mismatched_host.create_leaf_with(&mismatched_scope, &attempt.leaf(), limits, |_, _| {
+            mismatched_root_checks += 1;
+            Ok(())
+        }),
+        LeafCreation::NeverCreated
+    ));
+    assert_eq!(mismatched_host.enrolled.permits.load(Ordering::Relaxed), 1);
+    assert_eq!(mismatched_root_checks, 0);
     assert!(
         std::fs::read_dir(&candidate_parent)
             .unwrap()

@@ -88,10 +88,12 @@ impl Scope {
             && self.owner_provenance.is_none_or(|digest| digest != [0; 32])
     }
 
+    fn has_enrolled_unit(&self) -> bool {
+        self.delegation.split('/').any(|name| name == self.unit)
+    }
+
     fn valid_for_new_attempt(&self) -> bool {
-        self.valid()
-            && self.owner_provenance.is_some()
-            && self.delegation.split('/').any(|name| name == self.unit)
+        self.valid() && self.owner_provenance.is_some() && self.has_enrolled_unit()
     }
 
     pub(super) fn binds(&self, leaf: LeafKey, limits: Limits) -> bool {
@@ -1045,6 +1047,7 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
         match self.host.attest_scope() {
             Ok(current)
                 if !current.valid()
+                    || !current.has_enrolled_unit()
                     || (original.owner_provenance.is_some()
                         && current.owner_provenance.is_none()) =>
             {
