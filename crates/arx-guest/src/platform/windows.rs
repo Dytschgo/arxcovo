@@ -2,9 +2,11 @@
 //! Launch workers can create a suspended child but cannot run it or hold the port.
 
 use std::cell::Cell;
+use std::fs::File;
 use std::io;
 use std::mem::{offset_of, size_of, size_of_val};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -26,30 +28,26 @@ use windows_sys::Win32::{
             GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SE_OBJECT_TYPE,
         },
         CreateRestrictedToken, CreateWellKnownSid, DACL_SECURITY_INFORMATION, DuplicateTokenEx,
-        EqualSid, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorDacl,
-        GetSecurityDescriptorOwner, GetSecurityDescriptorSacl, GetTokenInformation,
-        IsTokenRestricted, IsWellKnownSid, LABEL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
-        LookupAccountNameW, LookupPrivilegeValueW, OBJECT_SECURITY_INFORMATION,
-        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SID,
-        SID_AND_ATTRIBUTES, SYSTEM_MANDATORY_LABEL_ACE, SecurityImpersonation,
+        EqualSid, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+        GetSecurityDescriptorOwner, GetSecurityDescriptorSacl, IsTokenRestricted, IsWellKnownSid,
+        LABEL_SECURITY_INFORMATION, LookupAccountNameW, LookupPrivilegeValueW,
+        OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SYSTEM_MANDATORY_LABEL_ACE, SecurityImpersonation,
         SetKernelObjectSecurity, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
         TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE,
-        TOKEN_GROUPS, TOKEN_IMPERSONATE, TOKEN_INFORMATION_CLASS, TOKEN_LINKED_TOKEN,
-        TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
-        TokenDefaultDacl, TokenElevation, TokenElevationType, TokenElevationTypeDefault,
-        TokenGroups, TokenImpersonation, TokenIntegrityLevel, TokenLinkedToken, TokenOwner,
-        TokenPrimary, TokenPrivileges, TokenSessionId, TokenType, TokenUser, WELL_KNOWN_SID_TYPE,
-        WinBuiltinAdministratorsSid, WinBuiltinBackupOperatorsSid, WinBuiltinPowerUsersSid,
-        WinLocalAccountAndAdministratorSid, WinLocalServiceSid, WinLocalSystemSid,
+        TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_QUERY, TokenDefaultDacl,
+        TokenElevationTypeDefault, TokenImpersonation, TokenIntegrityLevel, TokenOwner,
+        TokenPrimary, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid,
+        WinBuiltinBackupOperatorsSid, WinBuiltinPowerUsersSid, WinLocalAccountAndAdministratorSid,
+        WinLocalServiceSid, WinLocalSystemSid,
     },
     Storage::FileSystem::{
         CreateDirectoryW, DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_ATTRIBUTE_TAG_INFO, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FileAttributeTagInfo,
-        GetFileInformationByHandleEx, READ_CONTROL, SetFileAttributesW, WRITE_DAC, WRITE_OWNER,
+        FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+        FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        FILE_WRITE_EA, READ_CONTROL, SetFileAttributesW, WRITE_DAC, WRITE_OWNER,
     },
     System::{
         JobObjects::{
@@ -64,7 +62,7 @@ use windows_sys::Win32::{
         SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW},
         SystemServices::{
             ACCESS_ALLOWED_ACE_TYPE, MAXIMUM_ALLOWED, SECURITY_MANDATORY_LOW_RID,
-            SECURITY_MANDATORY_SYSTEM_RID, SID_MAX_SUB_AUTHORITIES,
+            SECURITY_MANDATORY_SYSTEM_RID,
         },
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
@@ -79,6 +77,9 @@ use windows_sys::Win32::{
     },
 };
 
+#[cfg(test)]
+use windows_sys::Win32::Security::{GetAce, TOKEN_USER};
+
 mod dispatcher;
 #[cfg(test)]
 mod ffi_tests;
@@ -89,6 +90,7 @@ mod policy;
 mod scm;
 #[cfg(test)]
 mod tests;
+mod token;
 
 pub(crate) use dispatcher::serve_service;
 use named_pipe::stdin_pipe;
@@ -101,6 +103,12 @@ use native::{
 use overlapped::TransferError;
 use policy::{POLICY_VALUES, PolicyValue, policy_conflict};
 use scm::check_scm;
+#[cfg(test)]
+use token::TokenStorage;
+use token::{
+    Sid, TokenBufferClass, TokenDwordClass, TokenOutput, privilege_entries, token_buffer,
+    token_dword, token_information,
+};
 
 const SERVICE_NAME: &[u16] = &[97, 114, 120, 45, 103, 117, 101, 115, 116, 0];
 const MAX_PATH_UNITS: usize = 1024;
@@ -239,145 +247,6 @@ fn opened_token(
     adopt().map_err(|_| refused())
 }
 
-#[derive(Clone, Copy)]
-#[repr(i32)]
-enum TokenBufferClass {
-    User = TokenUser,
-    Groups = TokenGroups,
-    Privileges = TokenPrivileges,
-    Integrity = TokenIntegrityLevel,
-    Owner = TokenOwner,
-    DefaultDacl = TokenDefaultDacl,
-}
-
-#[derive(Clone, Copy)]
-#[repr(i32)]
-enum TokenDwordClass {
-    Elevation = TokenElevation,
-    ElevationType = TokenElevationType,
-    SessionId = TokenSessionId,
-    Type = TokenType,
-}
-
-enum TokenOutput<'a> {
-    Buffer(TokenBufferClass, &'a mut [usize]),
-    Dword(TokenDwordClass, &'a mut u32),
-    Linked(&'a mut Option<OwnedHandle>),
-}
-
-fn token_information(
-    token: &OwnedHandle,
-    mut output: TokenOutput<'_>,
-    bytes: &mut u32,
-) -> io::Result<()> {
-    let mut raw_linked = TOKEN_LINKED_TOKEN::default();
-    let (class, out, capacity) = match &mut output {
-        TokenOutput::Buffer(class, buffer) => {
-            let out = if buffer.is_empty() {
-                null_mut()
-            } else {
-                buffer.as_mut_ptr().cast()
-            };
-            (
-                *class as TOKEN_INFORMATION_CLASS,
-                out,
-                (*bytes as usize).min(size_of_val(*buffer)),
-            )
-        }
-        TokenOutput::Dword(class, value) => (
-            *class as TOKEN_INFORMATION_CLASS,
-            std::ptr::from_mut(*value).cast(),
-            size_of::<u32>(),
-        ),
-        TokenOutput::Linked(_) => (
-            TokenLinkedToken,
-            (&raw mut raw_linked).cast(),
-            size_of::<TOKEN_LINKED_TOKEN>(),
-        ),
-    };
-    let capacity = u32::try_from(capacity).expect("token buffer size fits in u32");
-    // SAFETY: each output supplies aligned writable storage of its declared
-    // size, or a null pointer and zero capacity for a size query. The handle and
-    // all outputs remain live until Win32 returns. A successful TokenLinkedToken
-    // query transfers ownership of the returned handle to this call site.
-    unsafe {
-        succeeded(GetTokenInformation(
-            token.as_raw_handle(),
-            class,
-            out,
-            capacity,
-            bytes,
-        ))?;
-        if let TokenOutput::Linked(owner) = output {
-            *owner = handle(raw_linked.LinkedToken).ok();
-        }
-    }
-    Ok(())
-}
-
-struct TokenBuffer {
-    words: Vec<usize>,
-    bytes: usize,
-    class: TokenBufferClass,
-}
-
-impl TokenBuffer {
-    #[cfg(test)]
-    fn as_ptr(&self) -> *const usize {
-        self.words.as_ptr()
-    }
-
-    // The variable data starts at the pointer in the native header.
-    fn embedded_bytes(&self) -> io::Result<&[u8]> {
-        const {
-            assert!(offset_of!(TOKEN_USER, User.Sid) == 0);
-            assert!(offset_of!(TOKEN_OWNER, Owner) == 0);
-            assert!(offset_of!(TOKEN_MANDATORY_LABEL, Label.Sid) == 0);
-            assert!(offset_of!(TOKEN_DEFAULT_DACL, DefaultDacl) == 0);
-        }
-        let base = self.words.as_ptr();
-        let address = *self.words.first().ok_or_else(refused)?;
-        let offset = address.checked_sub(base.addr()).ok_or_else(refused)?;
-        let bytes = self.bytes.min(size_of_val(self.words.as_slice()));
-        must(
-            (size_of::<usize>()..bytes).contains(&offset)
-                && offset.is_multiple_of(align_of::<u32>()),
-        )?;
-        // SAFETY: the word allocation is initialized. Rebase the checked offset
-        // on that allocation's provenance and bound the view by the query length.
-        Ok(unsafe { std::slice::from_raw_parts(base.byte_add(offset).cast(), bytes - offset) })
-    }
-
-    fn sid(&self) -> io::Result<Sid<'_>> {
-        must(matches!(
-            self.class,
-            TokenBufferClass::User | TokenBufferClass::Owner | TokenBufferClass::Integrity
-        ))?;
-        Sid::parse(self.embedded_bytes()?)
-    }
-}
-
-fn token_buffer(token: &OwnedHandle, class: TokenBufferClass) -> io::Result<TokenBuffer> {
-    let mut bytes = 0;
-    let _ = token_information(token, TokenOutput::Buffer(class, &mut []), &mut bytes);
-    must((1..=65536).contains(&bytes))?;
-    let capacity = bytes;
-    let mut words = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
-    token_information(token, TokenOutput::Buffer(class, &mut words), &mut bytes)?;
-    must((1..=capacity).contains(&bytes))?;
-    Ok(TokenBuffer {
-        words,
-        bytes: bytes as usize,
-        class,
-    })
-}
-
-fn token_dword(token: &OwnedHandle, class: TokenDwordClass) -> io::Result<u32> {
-    let mut value = 0;
-    token_information(token, TokenOutput::Dword(class, &mut value), &mut 0)?;
-    Ok(value)
-}
-
 fn sid(kind: WELL_KNOWN_SID_TYPE) -> io::Result<[u32; 17]> {
     let mut buffer = [0u32; 17];
     let mut bytes = u32::try_from(size_of_val(&buffer)).expect("size fits in u32");
@@ -410,90 +279,19 @@ fn service_sid() -> io::Result<[u32; 17]> {
     Ok(buffer)
 }
 
-#[derive(PartialEq, Eq)]
-struct Sid<'a>(&'a [u8]);
-
-impl<'a> Sid<'a> {
-    const HEADER: usize = offset_of!(SID, SubAuthority);
-
-    fn parse(bytes: &'a [u8]) -> io::Result<Self> {
-        let [1, count, ..] = bytes else {
-            return Err(refused());
-        };
-        must(u32::from(*count) <= SID_MAX_SUB_AUTHORITIES)?;
-        let len = Self::HEADER + usize::from(*count) * size_of::<u32>();
-        Ok(Self(bytes.get(..len).ok_or_else(refused)?))
-    }
-
-    fn psid(&self) -> PSID {
-        self.0.as_ptr().cast_mut().cast()
-    }
-
-    fn single_rid(&self) -> io::Result<u32> {
-        let rid = self.0[Self::HEADER..].try_into().map_err(|_| refused())?;
-        Ok(u32::from_le_bytes(rid))
-    }
-}
-
 fn token_user_is(token: &OwnedHandle, kind: WELL_KNOWN_SID_TYPE) -> io::Result<bool> {
     let user = token_buffer(token, TokenBufferClass::User)?;
     let known = sid(kind)?.map(u32::to_le_bytes);
     Ok(user.sid()? == Sid::parse(known.as_flattened())?)
 }
 
-/// An entry in a Windows token buffer prefixed by a DWORD count.
-///
-/// # Safety
-/// The entry must be nonzero-sized, contain no interior mutability, and be
-/// valid for all initialized bit patterns. Its offset must be the documented
-/// trailing-array offset of the native structure.
-unsafe trait TokenEntry: Copy {
-    const OFFSET: usize;
-}
-
-// SAFETY: the entry contains only a raw pointer and DWORD attributes.
-unsafe impl TokenEntry for SID_AND_ATTRIBUTES {
-    const OFFSET: usize = offset_of!(TOKEN_GROUPS, Groups);
-}
-
-// SAFETY: the LUID and attributes contain only integer fields.
-unsafe impl TokenEntry for LUID_AND_ATTRIBUTES {
-    const OFFSET: usize = offset_of!(TOKEN_PRIVILEGES, Privileges);
-}
-
-fn token_entries<T: TokenEntry>(buffer: &TokenBuffer) -> io::Result<&[T]> {
-    const {
-        assert!(T::OFFSET.is_multiple_of(align_of::<T>()));
-        assert!(align_of::<T>() <= align_of::<usize>());
-    }
-    let bytes = buffer.bytes.min(size_of_val(buffer.words.as_slice()));
-    must(bytes >= size_of::<u32>())?;
-    let base = buffer.words.as_ptr();
-    // SAFETY: a nonempty word buffer covers the count. T is valid for any
-    // initialized bits. Bound the array and offset the original allocation
-    // pointer so it covers the entire trailing array.
-    unsafe {
-        let count = *base.cast::<u32>() as usize;
-        if count == 0 {
-            return Ok(&[]);
-        }
-        let remaining = bytes.checked_sub(T::OFFSET).ok_or_else(refused)?;
-        must(count <= remaining / size_of::<T>())?;
-        Ok(std::slice::from_raw_parts(
-            base.byte_add(T::OFFSET).cast(),
-            count,
-        ))
-    }
-}
-
 fn group_attributes(token: &OwnedHandle, sid: PSID) -> io::Result<Option<u32>> {
     let buffer = token_buffer(token, TokenBufferClass::Groups)?;
-    Ok(token_entries::<SID_AND_ATTRIBUTES>(&buffer)?
-        .iter()
-        .find_map(|group| {
-            // SAFETY: both SIDs remain live during the comparison.
-            (unsafe { EqualSid(group.Sid, sid) } != 0).then_some(group.Attributes)
-        }))
+    buffer.find_group(|group| {
+        // SAFETY: each queried SID is bounded by the live output buffer.
+        // All callers supply an aligned SID from a retained native SID buffer.
+        unsafe { EqualSid(group.psid(), sid) != 0 }
+    })
 }
 
 const GROUP_ENABLED: u32 = 0x0000_0004;
@@ -514,10 +312,6 @@ fn integrity_rid(token: &OwnedHandle) -> io::Result<u32> {
 /// mean the binary is not running as the provisioned built-in service.
 fn authority_integrity_ok(rid: u32) -> bool {
     rid == SECURITY_MANDATORY_SYSTEM_RID as u32
-}
-
-fn privilege_entries(buffer: &TokenBuffer) -> io::Result<&[LUID_AND_ATTRIBUTES]> {
-    token_entries(buffer)
 }
 
 fn only_privileges(token: &OwnedHandle, names: &[&str]) -> io::Result<()> {
@@ -589,8 +383,6 @@ fn allowed_ace_sid(bytes: &[u8]) -> io::Result<(Sid<'_>, &[u8])> {
 }
 
 fn verify_default_dacl(token: &OwnedHandle) -> io::Result<()> {
-    // S-1-5-18, with the NT authority and the LocalSystem RID.
-    const SYSTEM: Sid<'static> = Sid(&[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]);
     const { assert!(offset_of!(ACL, AclSize) == 2 && offset_of!(ACL, AceCount) == 4) }
     let buffer = token_buffer(token, TokenBufferClass::DefaultDacl)?;
     let bytes = buffer.embedded_bytes()?;
@@ -603,8 +395,9 @@ fn verify_default_dacl(token: &OwnedHandle) -> io::Result<()> {
     let user = token_buffer(token, TokenBufferClass::User)?;
     let user = user.sid()?;
     must(
-        user != SYSTEM
-            && ((first == SYSTEM && second == user) || (first == user && second == SYSTEM)),
+        user != Sid::SYSTEM
+            && ((first == Sid::SYSTEM && second == user)
+                || (first == user && second == Sid::SYSTEM)),
     )
 }
 
@@ -785,6 +578,12 @@ fn verify_service_child_token(token: &OwnedHandle, service_sid: &[u32; 17]) -> i
 
 struct Descriptor(PSECURITY_DESCRIPTOR);
 
+#[derive(Clone, Copy)]
+enum DescriptorAcl {
+    Discretionary,
+    LowLabel,
+}
+
 impl Drop for Descriptor {
     fn drop(&mut self) {
         // SAFETY: security APIs returned a LocalFree-owned allocation.
@@ -834,18 +633,6 @@ impl Descriptor {
         }
     }
 
-    fn dacl(&self) -> io::Result<*mut ACL> {
-        let mut present = 0;
-        let mut acl = null_mut();
-        let mut defaulted = 0;
-        // SAFETY: the returned ACL points into the retained descriptor.
-        succeeded(unsafe {
-            GetSecurityDescriptorDacl(self.0, &raw mut present, &raw mut acl, &raw mut defaulted)
-        })?;
-        must(present != 0 && !acl.is_null())?;
-        Ok(acl)
-    }
-
     fn admin_owner(&self) -> io::Result<()> {
         let mut owner = null_mut();
         let mut defaulted = 0;
@@ -865,35 +652,65 @@ impl Descriptor {
         }
     }
 
+    fn dacl(&self) -> io::Result<*mut ACL> {
+        self.acl(DescriptorAcl::Discretionary)
+    }
+
     fn low_label(&self) -> io::Result<()> {
+        self.acl(DescriptorAcl::LowLabel).map(|_| ())
+    }
+
+    fn acl(&self, kind: DescriptorAcl) -> io::Result<*mut ACL> {
+        let query = match kind {
+            DescriptorAcl::Discretionary => GetSecurityDescriptorDacl,
+            DescriptorAcl::LowLabel => GetSecurityDescriptorSacl,
+        };
         let mut acl = null_mut();
         let mut present = 0;
         let mut defaulted = 0;
-        // SAFETY: the descriptor keeps the SACL and ACE live. The presence and
-        // count checks precede GetAce. The header checks cover the mask and the
-        // SID, which is reached through the original pointer's trailing bytes.
+        // SAFETY: both getters return an ACL borrowed from the live descriptor.
+        // The label check reads only the initialized ACL header and first ACE,
+        // validating their lengths before reading the fixed mask and SID.
         unsafe {
-            succeeded(GetSecurityDescriptorSacl(
+            succeeded(query(
                 self.0,
                 &raw mut present,
                 &raw mut acl,
                 &raw mut defaulted,
             ))?;
-            must(present != 0 && !acl.is_null() && (*acl).AceCount == 1)?;
-            let mut ace = null_mut();
-            succeeded(GetAce(acl, 0, &raw mut ace))?;
-            let header = *ace.cast::<ACE_HEADER>();
-            let sid_offset = offset_of!(SYSTEM_MANDATORY_LABEL_ACE, SidStart);
-            let sid_size = Sid::HEADER + size_of::<u32>();
-            must(header.AceType == 0x11 && usize::from(header.AceSize) >= sid_offset + sid_size)?;
-            let sid = ace.byte_add(sid_offset).cast();
-            // Keep the read within the fixed header and first subauthority.
-            let sid = Sid::parse(std::slice::from_raw_parts(sid, sid_size))?;
-            let rid = sid.single_rid()?;
-            must(rid == SECURITY_MANDATORY_LOW_RID as u32)?;
-            let mask = (*ace.cast::<SYSTEM_MANDATORY_LABEL_ACE>()).Mask;
-            must(mask & LABEL_NO_WRITE_UP != 0)
+            must(present != 0 && !acl.is_null())?;
+            if matches!(kind, DescriptorAcl::LowLabel) {
+                const HEADER_SIZE: usize = size_of::<ACE_HEADER>();
+                const SID_OFFSET: usize = offset_of!(SYSTEM_MANDATORY_LABEL_ACE, SidStart);
+                const LABEL_SIZE: usize = SID_OFFSET + Sid::HEADER + size_of::<u32>();
+                const {
+                    assert!(HEADER_SIZE == 4);
+                    assert!(offset_of!(SYSTEM_MANDATORY_LABEL_ACE, Mask) == HEADER_SIZE);
+                    assert!(SID_OFFSET == HEADER_SIZE + size_of::<u32>());
+                }
+                let acl_size = usize::from((*acl).AclSize);
+                must(
+                    (*acl).AceCount == 1 && acl_size >= size_of::<ACL>() + size_of::<ACE_HEADER>(),
+                )?;
+                // The first ACE immediately follows the ACL header.
+                let ace = acl.cast::<u8>().add(size_of::<ACL>());
+                let [ace_type, _, lo, hi] = ace.cast::<[u8; HEADER_SIZE]>().read();
+                let size = usize::from(u16::from_le_bytes([lo, hi]));
+                must(
+                    ace_type == 0x11 && size >= LABEL_SIZE && size <= acl_size - size_of::<ACL>(),
+                )?;
+                let bytes = std::slice::from_raw_parts(ace, LABEL_SIZE);
+                let sid = Sid::parse(&bytes[SID_OFFSET..])?;
+                must(sid.single_rid()? == SECURITY_MANDATORY_LOW_RID as u32)?;
+                let mask = u32::from_le_bytes(
+                    bytes[HEADER_SIZE..SID_OFFSET]
+                        .try_into()
+                        .expect("DWORD mask"),
+                );
+                must(mask & LABEL_NO_WRITE_UP != 0)?;
+            }
         }
+        Ok(acl)
     }
 
     fn allowed(&self, token: &OwnedHandle, mapping: GENERIC_MAPPING) -> io::Result<u32> {
@@ -1016,21 +833,13 @@ fn checked_file(path: &Path, directory: bool) -> io::Result<OwnedHandle> {
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
         HandleInheritance::Disabled,
     )?;
-    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
-    // SAFETY: initialized output of the exact documented class and size.
-    succeeded(unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileAttributeTagInfo,
-            (&raw mut info).cast(),
-            u32::try_from(size_of_val(&info)).expect("size fits in u32"),
-        )
-    })?;
+    let file = File::from(file);
+    let attributes = file.metadata()?.file_attributes();
     must(
-        info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
-            && (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) == directory,
+        attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && (attributes & FILE_ATTRIBUTE_DIRECTORY != 0) == directory,
     )?;
-    Ok(file)
+    Ok(file.into())
 }
 
 fn protected_file(path: &Path, token: &OwnedHandle, directory: bool) -> io::Result<OwnedHandle> {
@@ -1125,7 +934,6 @@ impl Workspace {
 }
 
 fn remove_tree(path: &Path, depth: usize, budget: &mut usize) -> io::Result<()> {
-    use std::os::windows::fs::MetadataExt;
     must(depth <= MAX_WORKSPACE_DEPTH)?;
     for entry in std::fs::read_dir(path)? {
         *budget = budget.checked_sub(1).ok_or_else(refused)?;
