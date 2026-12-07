@@ -48,12 +48,18 @@ IMPORT_PORTABLE = [
     ("endpoint_stage", {"E0603"}, "EndpointStage", f"use {MOD}::EndpointStage as _E3;"),
     ("fixtures_absent", {"E0432", "E0603"}, f"{MOD}::fixtures as _F1", f"use {MOD}::fixtures as _F1;"),
 ]
-IMPORT_LINUX = [("native_mod_private", {"E0603"}, "native", f"use {MOD}::native as _N1;")]
+ADM = "crate::vm::linux_test_admission::native"
+IMPORT_LINUX = [
+    ("native_mod_private", {"E0603"}, "native", f"use {MOD}::native as _N1;"),
+    ("persisted_closure_private", {"E0603"}, "Closure", f"use {ADM}::Closure as _N2;"),
+]
 HEADER_PORTABLE = (
     "use crate::vm::linux_test_admission::{Binding, EndpointBinding};\n"
     f"use {MOD}::{{EndpointProof, InstalledOwnerScope, OwnerChildProof, ScopeIdentity}};\nstruct _Fake;\n"
 )
-HEADER_LINUX = HEADER_PORTABLE + f"use {MOD}::{{ChildToken, InstalledIssuer}};\n"
+HEADER_LINUX = HEADER_PORTABLE + (
+    f"use {MOD}::{{AttemptKey, ChildClosureReceipt, ChildToken, InstalledIssuer}};\nuse {ADM}::ClosureEvidence;\n"
+)
 TRAIT_AND_CALL_PORTABLE = [
     ("impl_scope_witness", {"E0603"}, "ScopeWitness", {"E0046"}, f"impl {MOD}::ScopeWitness for _Fake {{}}"),
     ("impl_child_witness", {"E0603"}, "ChildWitness", {"E0046", "E0277"}, f"impl {MOD}::ChildWitness for _Fake {{}}"),
@@ -67,13 +73,21 @@ TRAIT_AND_CALL_PORTABLE = [
 TRAIT_AND_CALL_LINUX = [
     ("open_installed_fabricated_scope", {"E0308"}, "id", set(), "pub fn _m6(id: ScopeIdentity) { let _ = InstalledIssuer::open_installed(id); }"),
     ("issuer_test_ctor_absent", {"E0599"}, "from_parts", set(), "pub fn _m7() { let _ = InstalledIssuer::from_parts; }"),
+    ("receipt_ctor_private", {"E0624"}, "new", set(), "pub fn _m8() { let _ = ChildClosureReceipt::new; }"),
+    ("receipt_test_ctor_absent", {"E0599"}, "fixture", set(), "pub fn _m9() { let _ = ChildClosureReceipt::fixture; }"),
+    # Tuple-privacy errors stop rustc before E0451, so they share this typeck-phase batch.
+    ("receipt_tuple_ctor", {"E0423"}, "ChildClosureReceipt", set(), "pub fn _s5(k: AttemptKey) -> ChildClosureReceipt { ChildClosureReceipt(k, [1; 16], loop {}, loop {}) }"),
+    ("receipt_tuple_field", {"E0616"}, "1", set(), "pub fn _s6(r: ChildClosureReceipt) -> [u8; 16] { r.1 }"),
+    ("closure_evidence_ctor", {"E0423"}, "ClosureEvidence", set(), "pub fn _s7() -> ClosureEvidence { ClosureEvidence(loop {}) }"),
+    ("closure_evidence_field", {"E0616"}, "0", set(), "pub fn _s8(e: ClosureEvidence) { let _ = e.0; }"),
 ]
 STRUCT_PORTABLE = [
     ("child_struct_ctor", {"E0451"}, "scope: loop {}", "pub fn _s1(c: OwnerChildProof) -> OwnerChildProof { OwnerChildProof { scope: loop {}, ..c } }"),
     ("endpoint_struct_ctor", {"E0451"}, "scope: loop {}", "pub fn _s2(e: EndpointProof) -> EndpointProof { EndpointProof { scope: loop {}, ..e } }"),
 ]
 STRUCT_LINUX = [
-    ("issuer_struct_private", {"E0451"}, "registry: loop {}", "pub fn _s3(i: InstalledIssuer) -> InstalledIssuer { InstalledIssuer { registry: loop {}, ..i } }"),
+    # Every issuer field has a private type; rustc adds a code-less same-line privacy error.
+    ("issuer_struct_private", {"E0451"}, "registry: loop {}", {None}, "pub fn _s3(i: InstalledIssuer) -> InstalledIssuer { InstalledIssuer { registry: loop {}, ..i } }"),
     ("child_token_private", {"E0451"}, "identity: [0; 16]", "pub fn _s4(t: ChildToken) -> ChildToken { ChildToken { identity: [0; 16], ..t } }"),
 ]
 WRAPPER_PY = f"""import json, os, subprocess, sys
@@ -109,7 +123,9 @@ def _reject_ancestors(root: Path, rel: Path, checked: set[Path]) -> None:
 
 
 def _copy_tracked(root: Path, dst: Path) -> None:
-    proc = subprocess.run(["git", "ls-files", "-z", "--", "crates/arxd/src", "packaging"], cwd=root, capture_output=True, check=True)
+    # Linux lib builds also `#[path]`-include crates/arxd/tests/support (C13 diagnostics).
+    specs = ["crates/arxd/src", "crates/arxd/tests/support", "packaging"]
+    proc = subprocess.run(["git", "ls-files", "-z", "--", *specs], cwd=root, capture_output=True, check=True)
     checked: set[Path] = set()
     for raw in proc.stdout.split(b"\0"):
         if not raw:

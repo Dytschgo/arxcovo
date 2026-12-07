@@ -290,6 +290,7 @@ fn fixture(use_cur: bool) -> Fx {
         parent_pid: 4200,
         start_ticks: ticks,
         leaf: binding.hierarchy.scopes().last().unwrap().directory,
+        origin: ([0; 16], [0; 16], 0, [0; 16]),
         expected_exe: exe,
         expected_cgroup_path: cg,
         allowed_cpus: binding.peak.cpus.clone(),
@@ -402,7 +403,10 @@ fn child_registration_preserves_handle_checks_attempt_and_requires_producers() {
     }
     let dl = Instant::now() + Duration::from_secs(2);
     let rcpt = prod.wait_and_retire(key, dl).unwrap();
-    assert!(rcpt.key() == key && matches!(rcpt.outcome(), WaitOutcome::Killed(_)));
+    let (rk, _, origin, out) = rcpt.parts();
+    assert!(rk == key && matches!(out, WaitOutcome::Killed(_)));
+    let s = bnd.owner_scope.identity();
+    assert_eq!((origin.0, origin.1), (s.boot, s.actor.id));
 }
 
 #[test]

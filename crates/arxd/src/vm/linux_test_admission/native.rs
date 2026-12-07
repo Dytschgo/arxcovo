@@ -7,12 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BootSubject, Disposition, EndpointBinding, Id, Owner, Refusal, Result,
-    owner_custody::{InstalledOwnerScope, ScopeIdentity},
+    owner_custody::{AttemptKey, ChildClosureReceipt, InstalledOwnerScope, ScopeIdentity},
 };
 use crate::{
     mcp::vm::linux_test_run::BootIdentity,
     store::vm::linux_test::BootEpoch,
-    vm::{Action, paths::FileIdentity},
+    vm::{Action, linux_cgroup_spawn::WaitOutcome as Wait, paths::FileIdentity},
 };
 
 pub(in crate::vm) mod ledger;
@@ -28,7 +28,8 @@ pub(in crate::vm) const FLAG_RESUME_INTENT: u32 = 1 << 4;
 pub(in crate::vm) const FLAG_RUNNING_CONFIRMED: u32 = 1 << 5;
 pub(in crate::vm) const FLAG_STOP_INTENT: u32 = 1 << 6;
 pub(in crate::vm) const FLAG_BIRTH_RECORDED: u32 = 1 << 7;
-pub(super) const ALL_KNOWN_FLAGS: u32 = 0xff;
+pub(in crate::vm) const FLAG_SPAWN_INTENT: u32 = 1 << 8;
+pub(super) const ALL_KNOWN_FLAGS: u32 = 0x1ff;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -57,14 +58,6 @@ pub(in crate::vm) enum ReleaseRouteKind {
     Graceful = 1,
     Force = 2,
     Recover = 3,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[repr(u8)]
-pub(in crate::vm) enum ReapEvidenceKind {
-    NeverPlaced = 1,
-    Reaped = 2,
-    Uncertain = 3,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -114,20 +107,30 @@ pub(in crate::vm) struct ActiveCapacityCharge {
     pub(in crate::vm) sticky_charge: bool,
 }
 
+/// Producer-sealed `MarkClosed` evidence: no visible field, serde or caller-fact
+/// constructor. `reaped` needs the issuer's sealed `ChildClosureReceipt`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::vm) struct ClosureEvidence(Closure);
+
+/// Persisted closure form; private, so siblings can neither name nor submit it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(in crate::vm) struct ClosureProof {
-    pub(in crate::vm) installation: Id,
-    pub(in crate::vm) operation: Id,
-    pub(in crate::vm) boot: BootIdentity,
-    pub(in crate::vm) boot_nonce: Id,
-    pub(in crate::vm) leaf_volume: u64,
-    pub(in crate::vm) leaf_file: Id,
-    pub(in crate::vm) child_birth: Option<Id>,
-    pub(in crate::vm) leaf_empty: bool,
-    pub(in crate::vm) transports_closed: bool,
-    pub(in crate::vm) foreign_absent: bool,
-    pub(in crate::vm) evidence_digest: [u8; 32],
+enum Closure {
+    NeverPlaced,
+    Reaped(Id, Id, (Id, Id, u64, Id)),
+    OtherBoot(Id),
+}
+
+impl ClosureEvidence {
+    pub(in crate::vm) const NEVER_PLACED: Self = Self(Closure::NeverPlaced);
+    pub(in crate::vm) fn reaped(receipt: ChildClosureReceipt) -> Result<Self> {
+        let (key, child, origin, outcome) = receipt.parts();
+        matches!(outcome, Wait::Exited(_) | Wait::Killed(_) | Wait::Dumped(_))
+            .then_some(Self(Closure::Reaped(key.spawn_attempt_id(), child, origin)))
+            .ok_or(Refusal::CleanupUnconfirmed)
+    }
+    pub(in crate::vm) fn other_boot(current: &InstalledOwnerScope) -> Self {
+        Self(Closure::OtherBoot(current.identity().boot))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -219,7 +222,7 @@ pub(in crate::vm) enum AttemptTransition {
     RunningConfirmed,
     StopIntent(ReleaseRouteKind),
     RecordForeignMember(Vec<u8>),
-    MarkClosed(ReleaseRouteKind, ReapEvidenceKind, ClosureProof),
+    MarkClosed(ReleaseRouteKind, ClosureEvidence),
     SettleRuntime(Disposition),
     Quarantine(Vec<u8>),
 }
@@ -248,8 +251,7 @@ pub(in crate::vm) struct AttemptRecord {
     pub(in crate::vm) sticky_charge: bool,
     pub(in crate::vm) stop_route: Option<ReleaseRouteKind>,
     pub(in crate::vm) release_route: Option<ReleaseRouteKind>,
-    pub(in crate::vm) reap_evidence: Option<ReapEvidenceKind>,
-    pub(in crate::vm) closure_proof: Option<ClosureProof>,
+    closure: Option<Closure>,
     pub(in crate::vm) terminal_evidence: Option<Vec<u8>>,
 }
 
@@ -291,66 +293,73 @@ impl AttemptRecord {
                     )
         })
     }
-    pub(super) fn reap_compatible(&self, route: ReleaseRouteKind, reap: ReapEvidenceKind) -> bool {
-        let post_birth = self.child_birth.is_some()
-            || self.has_flag(
-                FLAG_BIRTH_RECORDED
-                    | FLAG_EXEC_INTENT
-                    | FLAG_GO_CONFIRMED
-                    | FLAG_PAUSED_OBSERVED
-                    | FLAG_RESUME_INTENT
-                    | FLAG_RUNNING_CONFIRMED,
-            );
-        match reap {
-            ReapEvidenceKind::Uncertain => false,
-            ReapEvidenceKind::Reaped => self.child_birth.is_some(),
-            ReapEvidenceKind::NeverPlaced => {
-                !post_birth
-                    && (!self.has_flag(FLAG_BIRTH_UNCERTAIN) || route == ReleaseRouteKind::Recover)
+    fn attempt_id(&self) -> Id {
+        let (store, operation, _, phase, boot_nonce) = self.subject_meta;
+        let (vm, generation) = (self.boot.vm.vm_id, self.boot.vm.generation);
+        // The attempt key binds store, operation, VM, generation and nonce only.
+        let subject = BootSubject {
+            store,
+            operation,
+            action: Action::Start,
+            phase,
+            vm,
+            generation,
+            boot_nonce,
+        };
+        AttemptKey::from_subject(subject).spawn_attempt_id()
+    }
+    fn closure_compatible(&self, route: ReleaseRouteKind, c: Closure) -> bool {
+        match c {
+            // Durable non-acquisition: spawn intent is write-ahead, so no
+            // spawn/birth/release flag and no foreign member means no child.
+            Closure::NeverPlaced => {
+                self.child_birth.is_none()
+                    && self.flags & !FLAG_STOP_INTENT == 0
+                    && self.foreign_member_evidence.is_none()
+            }
+            Closure::Reaped(_, child, _) => self.child_birth == Some(child),
+            Closure::OtherBoot(boot) => {
+                route == ReleaseRouteKind::Recover && boot != self.host_actor_leaf.0
             }
         }
     }
     pub(super) fn reap_consistent(&self) -> bool {
         matches!(
-            (self.reap_evidence, self.release_route),
-            (Some(r), Some(route)) if self.reap_compatible(route, r)
+            (self.closure, self.release_route),
+            (Some(c), Some(route)) if self.closure_compatible(route, c)
         )
     }
+    /// Same boot needs the original parent's exact receipt or durable non-acquisition;
+    /// foreign/quarantine evidence stays charged. Other boot: reconciled `Recover` only.
     pub(super) fn validate_closure(
         &self,
         route: ReleaseRouteKind,
-        reap: ReapEvidenceKind,
-        proof: ClosureProof,
+        ev: ClosureEvidence,
         reconciling: bool,
-        writer_turned_over: bool,
+        current: &ScopeIdentity,
         sticky_foreign: bool,
     ) -> Result<()> {
+        let same_boot = current.boot == self.host_actor_leaf.0;
+        let clean_history =
+            self.foreign_member_evidence.is_none() && self.terminal_evidence.is_none();
+        let evidence_ok = match ev.0 {
+            Closure::NeverPlaced => clean_history,
+            Closure::Reaped(attempt, _, origin) => {
+                same_boot
+                    && clean_history
+                    && origin == self.host_actor_leaf
+                    && attempt == self.attempt_id()
+            }
+            Closure::OtherBoot(boot) => reconciling && !same_boot && boot == current.boot,
+        };
         let phase_ok = if reconciling {
-            matches!(
+            !matches!(
                 self.phase,
-                AttemptPhase::Quarantined | AttemptPhase::BirthUncertain | AttemptPhase::StopIntent
-            ) || (writer_turned_over
-                && route == ReleaseRouteKind::Recover
-                && !matches!(
-                    self.phase,
-                    AttemptPhase::Closed
-                        | AttemptPhase::SettledReleased
-                        | AttemptPhase::SettledDirty
-                ))
+                AttemptPhase::Closed | AttemptPhase::SettledReleased | AttemptPhase::SettledDirty
+            )
         } else {
             self.phase == AttemptPhase::StopIntent && !self.sticky_charge
         };
-        let proof_ok = proof.installation == self.installation
-            && proof.operation == self.operation_id()
-            && proof.boot == self.boot
-            && proof.boot_nonce == self.subject_meta.4
-            && (proof.leaf_volume, proof.leaf_file)
-                == (self.host_actor_leaf.2, self.host_actor_leaf.3)
-            && proof.leaf_empty
-            && proof.transports_closed
-            && proof.foreign_absent
-            && proof.evidence_digest != [0; 32]
-            && proof.child_birth == self.child_birth;
         let route_ok = match route {
             ReleaseRouteKind::Graceful => {
                 !reconciling
@@ -361,7 +370,7 @@ impl AttemptRecord {
                 self.stop_route != Some(ReleaseRouteKind::Graceful) || reconciling || sticky_foreign
             }
         };
-        (phase_ok && proof_ok && route_ok && self.reap_compatible(route, reap))
+        (phase_ok && evidence_ok && route_ok && self.closure_compatible(route, ev.0))
             .then_some(())
             .ok_or(Refusal::CleanupUnconfirmed)
     }
@@ -408,8 +417,7 @@ impl AttemptRecord {
             sticky_charge: false,
             stop_route: None,
             release_route: None,
-            reap_evidence: None,
-            closure_proof: None,
+            closure: None,
             terminal_evidence: None,
         })
     }

@@ -95,28 +95,21 @@ impl ChildCustody for ChildToken {
     }
 }
 
+/// Sealed direct-parent reap receipt (attempt, child, original boot/actor/leaf,
+/// terminal outcome); only `InstalledIssuer::wait_and_retire` constructs one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::vm) struct ChildClosureReceipt {
-    key: AttemptKey,
-    child_identity: Id,
-    outcome: WaitOutcome,
-}
+pub(in crate::vm) struct ChildClosureReceipt(AttemptKey, Id, (Id, Id, u64, Id), WaitOutcome);
+pub(in crate::vm) type ReceiptParts = (AttemptKey, Id, (Id, Id, u64, Id), WaitOutcome);
 impl ChildClosureReceipt {
-    pub(super) const fn new(key: AttemptKey, child_identity: Id, outcome: WaitOutcome) -> Self {
-        Self {
-            key,
-            child_identity,
-            outcome,
-        }
+    pub(super) fn new(e: &RegisteredChild, outcome: WaitOutcome) -> Self {
+        Self(e.key, e.identity, e.origin, outcome)
     }
-    pub(in crate::vm) const fn key(self) -> AttemptKey {
-        self.key
+    #[cfg(test)]
+    pub(in crate::vm) const fn fixture(p: ReceiptParts) -> Self {
+        Self(p.0, p.1, p.2, p.3)
     }
-    pub(in crate::vm) const fn child_identity(self) -> Id {
-        self.child_identity
-    }
-    pub(in crate::vm) const fn outcome(self) -> WaitOutcome {
-        self.outcome
+    pub(in crate::vm) const fn parts(self) -> ReceiptParts {
+        (self.0, self.1, self.2, self.3)
     }
 }
 
@@ -186,6 +179,7 @@ pub(super) struct RegisteredChild {
     pub(super) parent_pid: u32,
     pub(super) start_ticks: u64,
     pub(super) leaf: FileIdentity,
+    pub(super) origin: (Id, Id, u64, Id),
     pub(super) expected_exe: FileIdentity,
     pub(super) expected_cgroup_path: String,
     pub(super) allowed_cpus: Cpus,
@@ -205,7 +199,10 @@ impl RegisteredChild {
         procfs: &File,
         policy: SpawnPolicy<'_>,
     ) -> std::result::Result<Self, (Refusal, SpawnedChild)> {
-        let key = AttemptKey::from_subject(binding.subject);
+        let (key, s) = (
+            AttemptKey::from_subject(binding.subject),
+            binding.owner_scope.identity(),
+        );
         match inspect_spawned(binding, &child, key, procfs, policy) {
             Ok((pid, parent_pid, start_ticks, leaf)) => Ok(Self {
                 key,
@@ -215,6 +212,7 @@ impl RegisteredChild {
                 parent_pid,
                 start_ticks,
                 leaf,
+                origin: (s.boot, s.actor.id, leaf.volume, leaf.file),
                 expected_exe: policy.expected_exe,
                 expected_cgroup_path: policy.expected_cgroup_path.to_owned(),
                 allowed_cpus: binding.peak.cpus.clone(),

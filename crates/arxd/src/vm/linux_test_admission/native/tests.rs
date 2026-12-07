@@ -6,15 +6,15 @@ use std::time::Instant;
 use rusqlite::params;
 
 use super::super::{
-    AdmissionError, BootSubject, Disposition, EndpointBinding, Refusal, tests::make_binding,
+    AdmissionError, BootSubject, Disposition, EndpointBinding, Refusal, Result,
+    owner_custody::{AttemptKey, ChildClosureReceipt, fixtures::attest_scope},
+    tests::make_binding,
 };
 use super::{
-    ClosureProof, ResourceCharge, StorageWriterGrant,
+    ClosureEvidence, ResourceCharge, StorageWriterGrant,
     ledger::{
-        AttemptPhase, AttemptRecord, AttemptTransition, FLAG_BIRTH_RECORDED, FLAG_BIRTH_UNCERTAIN,
-        FLAG_EXEC_INTENT, FLAG_GO_CONFIRMED, FLAG_PAUSED_OBSERVED, FLAG_RESUME_INTENT,
-        FLAG_RUNNING_CONFIRMED, FLAG_STOP_INTENT, GuestLedger, LedgerAuthority, ReapEvidenceKind,
-        ReleaseRouteKind, ReplayQuery, ReserveAttempt,
+        AttemptPhase, AttemptRecord, AttemptTransition as T, FLAG_BIRTH_UNCERTAIN, GuestLedger,
+        LedgerAuthority, ReleaseRouteKind as Route, ReplayQuery, ReserveAttempt,
     },
 };
 use crate::{
@@ -24,7 +24,7 @@ use crate::{
         VmStore,
         linux_test::{BootEpoch, BootRequest},
     },
-    vm::{Action, Id, paths::FileIdentity},
+    vm::{Action, Id, linux_cgroup_spawn::WaitOutcome, paths::FileIdentity},
 };
 
 const NOW_MS: i64 = 1_800_000_000_000;
@@ -172,20 +172,57 @@ fn seed_origin(store: &VmStore, req: &mut ReserveAttempt, salt: u8) {
     req.run_epoch.request.activity = run_act;
 }
 
-fn closure_for(rec: &AttemptRecord) -> ClosureProof {
-    ClosureProof {
-        installation: rec.installation,
-        operation: rec.operation_id(),
-        boot: rec.boot,
-        boot_nonce: rec.subject_meta.4,
-        leaf_volume: rec.host_actor_leaf.2,
-        leaf_file: rec.host_actor_leaf.3,
-        child_birth: rec.child_birth,
-        leaf_empty: true,
-        transports_closed: true,
-        foreign_absent: true,
-        evidence_digest: [0x5a; 32],
+type Origin = (Id, Id, u64, Id);
+const DENY: Result<AttemptRecord> = Err(Refusal::CleanupUnconfirmed);
+
+fn reaped(s: BootSubject, child: Id, origin: Origin, out: WaitOutcome) -> Result<ClosureEvidence> {
+    let parts = (AttemptKey::from_subject(s), child, origin, out);
+    ClosureEvidence::reaped(ChildClosureReceipt::fixture(parts))
+}
+
+fn recover(ev: ClosureEvidence) -> T {
+    T::MarkClosed(Route::Recover, ev)
+}
+
+fn other_boot(auth: &LedgerAuthority) -> LedgerAuthority {
+    let mut id = auth.scope.identity();
+    id.boot = [0x77; 16];
+    let scope = attest_scope(&id, &id).unwrap();
+    LedgerAuthority { scope, ..*auth }
+}
+
+fn tr(l: &GuestLedger<'_>, a: &LedgerAuthority, r: &AttemptRecord, t: T) -> Result<AttemptRecord> {
+    l.transition(INSTALLATION, r.operation_id(), r.revision, a, t)
+}
+
+fn rc(l: &GuestLedger<'_>, a: &LedgerAuthority, r: &AttemptRecord, t: T) -> Result<AttemptRecord> {
+    l.reconcile(INSTALLATION, r.operation_id(), r.revision, a, t)
+}
+
+fn drive(
+    l: &GuestLedger<'_>,
+    a: &LedgerAuthority,
+    mut r: AttemptRecord,
+    s: Vec<T>,
+) -> AttemptRecord {
+    for t in s {
+        r = tr(l, a, &r, t).unwrap();
     }
+    r
+}
+
+fn to_running(birth: Id) -> Vec<T> {
+    vec![
+        T::LeafConfigured,
+        T::SpawnIntent,
+        T::BirthRecorded(birth),
+        T::Ready,
+        T::ExecIntent,
+        T::GoConfirmed,
+        T::PausedObserved,
+        T::ResumeIntent,
+        T::RunningConfirmed,
+    ]
 }
 
 #[test]
@@ -223,7 +260,6 @@ fn reserve_requires_foreign_origin_redacts_active_charge_and_tracks_lifecycle() 
     );
     seed_origin(&store, &mut first, 1);
 
-    let op = first.query.subject.operation;
     assert_eq!(ledger.authenticate_replay(&first.query, &auth), Ok(None));
     let rec = ledger.reserve(&first, &auth).unwrap();
     assert_eq!(
@@ -259,82 +295,39 @@ fn reserve_requires_foreign_origin_redacts_active_charge_and_tracks_lifecycle() 
         (summary.charge, summary.phase, summary.sticky_charge),
         (first.charge, AttemptPhase::Reserved, false)
     );
-    advance_and_settle_lifecycle(&ledger, op, &auth, rec);
+    advance_and_settle_lifecycle(&ledger, first.query.subject, &auth, rec);
 }
 
 fn advance_and_settle_lifecycle(
     ledger: &GuestLedger<'_>,
-    op: Id,
+    subject: BootSubject,
     auth: &LedgerAuthority,
     mut rec: AttemptRecord,
 ) {
-    for step in [
-        AttemptTransition::LeafConfigured,
-        AttemptTransition::SpawnIntent,
-        AttemptTransition::BirthRecorded([0xd1; 16]),
-        AttemptTransition::Ready,
-        AttemptTransition::ExecIntent,
-        AttemptTransition::GoConfirmed,
-        AttemptTransition::PausedObserved,
-        AttemptTransition::ResumeIntent,
-        AttemptTransition::RunningConfirmed,
-        AttemptTransition::StopIntent(ReleaseRouteKind::Graceful),
-    ] {
-        assert_eq!(
-            ledger.transition(
-                INSTALLATION,
-                op,
-                rec.revision - 1,
-                auth,
-                AttemptTransition::Ready
-            ),
-            Err(Refusal::Ledger)
-        );
-        rec = ledger
-            .transition(INSTALLATION, op, rec.revision, auth, step)
-            .unwrap();
+    let op = subject.operation;
+    let mut steps = to_running([0xd1; 16]);
+    steps.push(T::StopIntent(Route::Graceful));
+    for step in steps {
+        let stale = ledger.transition(INSTALLATION, op, rec.revision - 1, auth, T::Ready);
+        assert_eq!(stale, Err(Refusal::Ledger));
+        rec = tr(ledger, auth, &rec, step).unwrap();
     }
-    let bad_np = AttemptTransition::MarkClosed(
-        ReleaseRouteKind::Graceful,
-        ReapEvidenceKind::NeverPlaced,
-        closure_for(&rec),
-    );
-    assert_eq!(
-        ledger.transition(INSTALLATION, op, rec.revision, auth, bad_np),
-        Err(Refusal::CleanupUnconfirmed)
-    );
-    let ok_cl = AttemptTransition::MarkClosed(
-        ReleaseRouteKind::Graceful,
-        ReapEvidenceKind::Reaped,
-        closure_for(&rec),
-    );
-    rec = ledger
-        .transition(INSTALLATION, op, rec.revision, auth, ok_cl)
-        .unwrap();
-    rec = ledger
-        .transition(
-            INSTALLATION,
-            op,
-            rec.revision,
-            auth,
-            AttemptTransition::SettleRuntime(Disposition::Released),
-        )
-        .unwrap();
+    let np = T::MarkClosed(Route::Graceful, ClosureEvidence::NEVER_PLACED);
+    assert_eq!(tr(ledger, auth, &rec, np), DENY);
+    let ev = reaped(
+        subject,
+        [0xd1; 16],
+        rec.host_actor_leaf,
+        WaitOutcome::Exited(0),
+    )
+    .unwrap();
+    rec = tr(ledger, auth, &rec, T::MarkClosed(Route::Graceful, ev)).unwrap();
+    rec = tr(ledger, auth, &rec, T::SettleRuntime(Disposition::Released)).unwrap();
     assert_eq!(
         (rec.phase, rec.disposition()),
         (AttemptPhase::SettledReleased, Ok(Disposition::Released))
     );
-    for flag in [
-        FLAG_BIRTH_RECORDED,
-        FLAG_EXEC_INTENT,
-        FLAG_GO_CONFIRMED,
-        FLAG_PAUSED_OBSERVED,
-        FLAG_RESUME_INTENT,
-        FLAG_RUNNING_CONFIRMED,
-        FLAG_STOP_INTENT,
-    ] {
-        assert!(rec.has_flag(flag));
-    }
+    assert_eq!(rec.flags, super::ALL_KNOWN_FLAGS & !FLAG_BIRTH_UNCERTAIN);
     assert!(ledger.active_charge(INSTALLATION, auth).unwrap().is_none());
 }
 
@@ -349,28 +342,12 @@ fn rejects_writer_turnover_stale_mutations_and_corrupted_record_columns() {
     seed_origin(&store, &mut req, 3);
     let op = req.query.subject.operation;
     let rec = ledger.reserve(&req, &auth1).unwrap();
-    let rec = ledger
-        .transition(
-            INSTALLATION,
-            op,
-            rec.revision,
-            &auth1,
-            AttemptTransition::LeafConfigured,
-        )
-        .unwrap();
+    let rec = tr(&ledger, &auth1, &rec, T::LeafConfigured).unwrap();
     assert_eq!(rec.revision, 2);
 
     seed_writer(&store, 2, WRITER_BINDING_2);
-    assert_eq!(
-        ledger.transition(
-            INSTALLATION,
-            op,
-            rec.revision,
-            &auth1,
-            AttemptTransition::SpawnIntent
-        ),
-        Err(Refusal::Binding)
-    );
+    let stale = tr(&ledger, &auth1, &rec, T::SpawnIntent);
+    assert_eq!(stale, Err(Refusal::Binding));
     let auth2 = make_authority(2, WRITER_BINDING_2);
     let unchanged = ledger.read_attempt(&req.query, &auth2).unwrap().unwrap();
     assert_eq!(
@@ -393,123 +370,168 @@ fn rejects_writer_turnover_stale_mutations_and_corrupted_record_columns() {
     );
 }
 
-fn seed_sticky_attempt(
-    dir: &std::path::Path,
-    auth: &LedgerAuthority,
-    req: &mut ReserveAttempt,
-) -> i64 {
-    let op = req.query.subject.operation;
+fn seed_sticky_attempt(dir: &std::path::Path, auth: &LedgerAuthority, req: &mut ReserveAttempt) {
     let store = VmStore::open(dir, NOW_MS).unwrap();
     let ledger = GuestLedger::open_private(&store).unwrap();
     seed_writer(&store, 1, WRITER_BINDING_1);
     seed_origin(&store, req, 4);
-    let mut rec = ledger.reserve(req, auth).unwrap();
-    for step in [
-        AttemptTransition::LeafConfigured,
-        AttemptTransition::SpawnIntent,
-        AttemptTransition::BirthUncertain(Some([0xd3; 16])),
-        AttemptTransition::RecordForeignMember(b"foreign-pid=9999".to_vec()),
-        AttemptTransition::RecordForeignMember(b"foreign-pid=8888".to_vec()),
-    ] {
-        rec = ledger
-            .transition(INSTALLATION, op, rec.revision, auth, step)
-            .unwrap();
-    }
+    let rec = ledger.reserve(req, auth).unwrap();
+    let mut steps = vec![T::LeafConfigured, T::SpawnIntent];
+    steps.push(T::BirthUncertain(Some([0xd3; 16])));
+    steps.push(T::RecordForeignMember(b"foreign-pid=9999".to_vec()));
+    steps.push(T::RecordForeignMember(b"foreign-pid=8888".to_vec()));
+    let rec = drive(&ledger, auth, rec, steps);
     assert!(rec.sticky_charge && rec.has_flag(FLAG_BIRTH_UNCERTAIN));
-    assert_eq!(
-        rec.foreign_member_evidence.as_deref(),
-        Some(b"foreign-pid=9999".as_slice())
-    );
-    rec.revision
 }
 
 #[test]
-fn sticky_charge_persists_across_store_reopen_and_requires_corroborated_reconcile() {
+fn foreign_uncertain_attempt_stays_charged_on_same_boot_until_different_boot_recovery() {
     let dir = private_temp();
     let auth1 = make_authority(1, WRITER_BINDING_1);
     let mut req = sample_reserve(4, &auth1);
-    let op = req.query.subject.operation;
-    let saved_rev = seed_sticky_attempt(dir.path(), &auth1, &mut req);
-
+    seed_sticky_attempt(dir.path(), &auth1, &mut req);
     let store = VmStore::open(dir.path(), NOW_MS + 5_000).unwrap();
     let ledger = GuestLedger::open_private(&store).unwrap();
-    let reopened = ledger.read_attempt(&req.query, &auth1).unwrap().unwrap();
+    let rec = ledger.read_attempt(&req.query, &auth1).unwrap().unwrap();
+    let foreign = Some(b"foreign-pid=9999".as_slice());
     assert_eq!(
-        (reopened.revision, reopened.sticky_charge),
-        (saved_rev, true)
+        (rec.sticky_charge, rec.foreign_member_evidence.as_deref()),
+        (true, foreign)
     );
     let mut contender = sample_reserve(5, &auth1);
     seed_origin(&store, &mut contender, 5);
-    assert_eq!(
-        ledger.reserve(&contender, &auth1),
-        Err(AdmissionError::Refused(Refusal::Ledger))
-    );
+    let busy = Err(AdmissionError::Refused(Refusal::Ledger));
+    assert_eq!(ledger.reserve(&contender, &auth1), busy);
 
     seed_writer(&store, 2, WRITER_BINDING_2);
-    let proof = closure_for(&reopened);
-    let close_ok =
-        AttemptTransition::MarkClosed(ReleaseRouteKind::Recover, ReapEvidenceKind::Reaped, proof);
+    let auth2 = make_authority(2, WRITER_BINDING_2);
+    let lf = rec.host_actor_leaf;
+    let exact = reaped(req.query.subject, [0xd3; 16], lf, WaitOutcome::Killed(9)).unwrap();
     assert_eq!(
-        ledger.reconcile(
-            INSTALLATION,
-            op,
-            reopened.revision,
-            &auth1,
-            close_ok.clone()
-        ),
+        rc(&ledger, &auth1, &rec, recover(exact)),
         Err(Refusal::Binding)
     );
-    let auth2 = make_authority(2, WRITER_BINDING_2);
-    let mut bad_p = proof;
-    bad_p.child_birth = Some([0xee; 16]);
-    let close_bad =
-        AttemptTransition::MarkClosed(ReleaseRouteKind::Recover, ReapEvidenceKind::Reaped, bad_p);
+    // Same boot: no receipt, non-acquisition or cold claim clears recorded foreign evidence.
+    let same_boot = ClosureEvidence::other_boot(&auth2.scope);
+    for ev in [exact, ClosureEvidence::NEVER_PLACED, same_boot] {
+        assert_eq!(rc(&ledger, &auth2, &rec, recover(ev)), DENY);
+    }
+    let held = ledger.active_charge(INSTALLATION, &auth2).unwrap().unwrap();
+    assert!(held.sticky_charge && held.phase == AttemptPhase::Quarantined);
+    let still = ledger.read_attempt(&req.query, &auth2).unwrap().unwrap();
+    assert_eq!(still, rec);
+
+    // Different boot: only the attested current boot, through reconciled Recover.
+    let cold = other_boot(&auth2);
+    let cold_ev = ClosureEvidence::other_boot(&cold.scope);
+    assert_eq!(rc(&ledger, &cold, &rec, recover(same_boot)), DENY);
+    let graceful = T::MarkClosed(Route::Graceful, cold_ev);
+    assert_eq!(rc(&ledger, &cold, &rec, graceful), DENY);
+    let rec = rc(&ledger, &cold, &rec, recover(cold_ev)).unwrap();
+    let released = T::SettleRuntime(Disposition::Released);
+    assert_eq!(rc(&ledger, &cold, &rec, released), DENY);
+    let done = rc(&ledger, &cold, &rec, T::SettleRuntime(Disposition::Dirty)).unwrap();
     assert_eq!(
-        ledger.reconcile(INSTALLATION, op, reopened.revision, &auth2, close_bad),
-        Err(Refusal::CleanupUnconfirmed)
-    );
-    assert_eq!(
-        ledger
-            .read_attempt(&req.query, &auth2)
-            .unwrap()
-            .unwrap()
-            .revision,
-        saved_rev
-    );
-    let rec = ledger
-        .reconcile(INSTALLATION, op, reopened.revision, &auth2, close_ok)
-        .unwrap();
-    assert_eq!(
-        ledger.reconcile(
-            INSTALLATION,
-            op,
-            rec.revision,
-            &auth2,
-            AttemptTransition::SettleRuntime(Disposition::Released)
-        ),
-        Err(Refusal::CleanupUnconfirmed)
-    );
-    let settled = ledger
-        .reconcile(
-            INSTALLATION,
-            op,
-            rec.revision,
-            &auth2,
-            AttemptTransition::SettleRuntime(Disposition::Dirty),
-        )
-        .unwrap();
-    assert_eq!(
-        (settled.phase, settled.disposition()),
+        (done.phase, done.disposition()),
         (AttemptPhase::SettledDirty, Ok(Disposition::Dirty))
     );
+    assert_eq!(done.foreign_member_evidence.as_deref(), foreign);
+    assert!(ledger.active_charge(INSTALLATION, &cold).unwrap().is_none());
+}
+
+#[test]
+fn same_boot_writer_turnover_needs_the_exact_original_parent_receipt_for_a_live_attempt() {
+    let dir = private_temp();
+    let store = VmStore::open(dir.path(), NOW_MS).unwrap();
+    let ledger = GuestLedger::open_private(&store).unwrap();
+    let auth1 = make_authority(1, WRITER_BINDING_1);
+    seed_writer(&store, 1, WRITER_BINDING_1);
+    let mut req = sample_reserve(6, &auth1);
+    seed_origin(&store, &mut req, 6);
+    let (s, child) = (req.query.subject, [0xd6; 16]);
+    let rec = ledger.reserve(&req, &auth1).unwrap();
+    let rec = drive(&ledger, &auth1, rec, to_running(child));
+    // Same writer epoch, different actor: ordinary transitions stay with the original actor.
+    let mut id = auth1.scope.identity();
+    id.actor.id = [0xee; 16];
+    let scope = attest_scope(&id, &id).unwrap();
+    let alien = LedgerAuthority { scope, ..auth1 };
+    let stop = T::StopIntent(Route::Force);
+    assert_eq!(tr(&ledger, &alien, &rec, stop), Err(Refusal::Binding));
+    seed_writer(&store, 2, WRITER_BINDING_2);
+    let auth2 = make_authority(2, WRITER_BINDING_2);
+    let (lf, ok, bad) = (rec.host_actor_leaf, WaitOutcome::Exited(0), [0xee; 16]);
+    let mut other = s;
+    other.operation = bad;
+    let forged = [
+        Ok(ClosureEvidence::NEVER_PLACED),
+        Ok(ClosureEvidence::other_boot(&auth2.scope)),
+        reaped(s, bad, lf, ok),
+        reaped(other, child, lf, ok),
+        reaped(s, child, (bad, lf.1, lf.2, lf.3), ok),
+        reaped(s, child, (lf.0, bad, lf.2, lf.3), ok),
+        reaped(s, child, (lf.0, lf.1, lf.2, bad), ok),
+    ];
+    for ev in forged {
+        assert_eq!(rc(&ledger, &auth2, &rec, recover(ev.unwrap())), DENY);
+    }
+    let pending = reaped(s, child, lf, WaitOutcome::Pending);
+    assert_eq!(pending, Err(Refusal::CleanupUnconfirmed));
     assert_eq!(
-        settled.foreign_member_evidence.as_deref(),
-        Some(b"foreign-pid=9999".as_slice())
+        ledger.read_attempt(&req.query, &auth2).unwrap(),
+        Some(rec.clone())
     );
     assert!(
         ledger
             .active_charge(INSTALLATION, &auth2)
             .unwrap()
-            .is_none()
+            .is_some()
     );
+    let ev = reaped(s, child, lf, WaitOutcome::Killed(9)).unwrap();
+    let closed = rc(&ledger, &auth2, &rec, recover(ev)).unwrap();
+    assert_eq!(
+        (closed.phase, closed.sticky_charge),
+        (AttemptPhase::Closed, false)
+    );
+}
+
+#[test]
+fn never_placed_requires_durable_non_acquisition_and_cold_claims_require_reconcile() {
+    let dir = private_temp();
+    let store = VmStore::open(dir.path(), NOW_MS).unwrap();
+    let ledger = GuestLedger::open_private(&store).unwrap();
+    let auth = make_authority(1, WRITER_BINDING_1);
+    seed_writer(&store, 1, WRITER_BINDING_1);
+    let np = ClosureEvidence::NEVER_PLACED;
+    for (salt, spawned) in [(7, false), (8, true)] {
+        let mut req = sample_reserve(salt, &auth);
+        seed_origin(&store, &mut req, salt);
+        let rec = ledger.reserve(&req, &auth).unwrap();
+        let mut steps = vec![T::LeafConfigured];
+        steps.extend(spawned.then_some(T::SpawnIntent));
+        steps.push(T::StopIntent(Route::Force));
+        let rec = drive(&ledger, &auth, rec, steps);
+        let cold = ClosureEvidence::other_boot(&other_boot(&auth).scope);
+        let lf = rec.host_actor_leaf;
+        let receipt = reaped(req.query.subject, [0xd8; 16], lf, WaitOutcome::Exited(0));
+        for ev in [cold, receipt.unwrap()] {
+            assert_eq!(
+                tr(&ledger, &auth, &rec, T::MarkClosed(Route::Force, ev)),
+                DENY
+            );
+        }
+        // SpawnIntent is write-ahead: once durable, birth is unknown and stays charged.
+        let closed = tr(&ledger, &auth, &rec, T::MarkClosed(Route::Force, np));
+        if spawned {
+            assert_eq!(
+                (closed, rc(&ledger, &auth, &rec, recover(np))),
+                (DENY, DENY)
+            );
+        } else {
+            let dirty = T::SettleRuntime(Disposition::Dirty);
+            let done = tr(&ledger, &auth, &closed.unwrap(), dirty).unwrap();
+            assert_eq!(done.phase, AttemptPhase::SettledDirty);
+        }
+    }
+    assert!(ledger.active_charge(INSTALLATION, &auth).unwrap().is_some());
 }

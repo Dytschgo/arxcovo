@@ -8,10 +8,10 @@ use super::{ALL_KNOWN_FLAGS, nonzero};
 pub(in crate::vm) use super::{
     ActiveCapacityCharge, AttemptPhase, AttemptRecord, AttemptTransition, FLAG_BIRTH_RECORDED,
     FLAG_BIRTH_UNCERTAIN, FLAG_EXEC_INTENT, FLAG_GO_CONFIRMED, FLAG_PAUSED_OBSERVED,
-    FLAG_RESUME_INTENT, FLAG_RUNNING_CONFIRMED, FLAG_STOP_INTENT, LedgerAuthority,
-    ReapEvidenceKind, ReleaseRouteKind, ReplayQuery, ReserveAttempt, TransitionScope,
+    FLAG_RESUME_INTENT, FLAG_RUNNING_CONFIRMED, FLAG_SPAWN_INTENT, FLAG_STOP_INTENT,
+    LedgerAuthority, ReleaseRouteKind, ReplayQuery, ReserveAttempt, TransitionScope,
 };
-use crate::store::vm::VmStore;
+use crate::{store::vm::VmStore, vm::linux_test_admission::owner_custody::ScopeIdentity};
 
 const MAX_EVIDENCE: usize = 512;
 const MAX_RECORD_BYTES: usize = 4096;
@@ -156,11 +156,8 @@ impl<'a> GuestLedger<'a> {
         auth: &LedgerAuthority,
         tr: AttemptTransition,
     ) -> Result<AttemptRecord> {
-        let ok = matches!(
-            &tr,
-            AttemptTransition::MarkClosed(r, p, _)
-                if *r != ReleaseRouteKind::Graceful && *p != ReapEvidenceKind::Uncertain
-        ) || matches!(tr, AttemptTransition::SettleRuntime(Disposition::Dirty));
+        let ok = matches!(&tr, AttemptTransition::MarkClosed(r, _) if *r != ReleaseRouteKind::Graceful)
+            || matches!(tr, AttemptTransition::SettleRuntime(Disposition::Dirty));
         if !ok {
             return Err(Refusal::CleanupUnconfirmed);
         }
@@ -305,13 +302,15 @@ fn run_apply(
             && (sid.owner.uid, sid.owner.primary_gid) == (rec.owner.0, rec.owner.1)
             && we >= rec.storage_writer_epoch
     } else {
-        rec.scope == cur && rec.storage_writer_epoch == we
+        // Ordinary transitions belong to the original actor on the original boot.
+        rec.scope == cur
+            && rec.storage_writer_epoch == we
+            && (sid.boot, sid.actor.id) == (rec.host_actor_leaf.0, rec.host_actor_leaf.1)
     };
     if !auth_ok {
         return Ok(Err(Refusal::Binding));
     }
-    let turned_over = we > rec.storage_writer_epoch;
-    let slot = match advance(&mut rec, tr, reconciling, turned_over) {
+    let slot = match advance(&mut rec, tr, reconciling, &sid) {
         Ok(s) => s,
         Err(e) => return Ok(Err(e)),
     };
@@ -346,7 +345,9 @@ fn linear_step(tr: &AttemptTransition) -> Option<(AttemptPhase, AttemptPhase, u3
     use AttemptPhase as P;
     match tr {
         AttemptTransition::LeafConfigured => Some((P::Reserved, P::LeafConfigured, 0)),
-        AttemptTransition::SpawnIntent => Some((P::LeafConfigured, P::SpawnIntent, 0)),
+        AttemptTransition::SpawnIntent => {
+            Some((P::LeafConfigured, P::SpawnIntent, FLAG_SPAWN_INTENT))
+        }
         AttemptTransition::Ready => Some((P::BirthRecorded, P::Ready, 0)),
         AttemptTransition::ExecIntent => Some((P::Ready, P::ExecIntent, FLAG_EXEC_INTENT)),
         AttemptTransition::GoConfirmed => Some((P::ExecIntent, P::GoConfirmed, FLAG_GO_CONFIRMED)),
@@ -367,7 +368,7 @@ fn advance(
     rec: &mut AttemptRecord,
     tr: AttemptTransition,
     reconciling: bool,
-    turned_over: bool,
+    sid: &ScopeIdentity,
 ) -> Result<Option<i64>> {
     if matches!(
         rec.phase,
@@ -446,11 +447,9 @@ fn advance(
             (rec.sticky_charge, rec.disposition_code, rec.phase) =
                 (true, 3, AttemptPhase::Quarantined);
         }
-        AttemptTransition::MarkClosed(route, reap, proof) => {
-            rec.validate_closure(route, reap, proof, reconciling, turned_over, sf)?;
-            rec.release_route = Some(route);
-            rec.reap_evidence = Some(reap);
-            rec.closure_proof = Some(proof);
+        AttemptTransition::MarkClosed(route, ev) => {
+            rec.validate_closure(route, ev, reconciling, sid, sf)?;
+            (rec.release_route, rec.closure) = (Some(route), Some(ev.0));
             (rec.sticky_charge, rec.phase) = (false, AttemptPhase::Closed);
         }
         AttemptTransition::SettleRuntime(d) => return settle_runtime(rec, d),
@@ -462,7 +461,7 @@ fn advance(
 fn settle_runtime(rec: &mut AttemptRecord, d: Disposition) -> Result<Option<i64>> {
     let ready = rec.phase == AttemptPhase::Closed
         && !rec.sticky_charge
-        && rec.closure_proof.is_some()
+        && rec.closure.is_some()
         && rec.reap_consistent();
     if !ready {
         return Err(Refusal::CleanupUnconfirmed);

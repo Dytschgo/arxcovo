@@ -310,10 +310,10 @@ impl InstalledIssuer {
         {
             return Err(Refusal::CleanupUnconfirmed);
         }
-        let child_identity = entry.identity;
+        let receipt = ChildClosureReceipt::new(entry, outcome);
         guard.endpoints.remove(&key);
         guard.children.remove(&key);
-        Ok(ChildClosureReceipt::new(key, child_identity, outcome))
+        Ok(receipt)
     }
 }
 
