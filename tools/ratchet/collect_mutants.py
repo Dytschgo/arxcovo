@@ -704,6 +704,21 @@ SCOPES = {
         "shards": 4,
         "platform": WINDOWS,
     },
+    "guest-compose-wire-validate": {
+        "package": "arx-guest",
+        "files": [COMPOSE_WIRE],
+        "tests": [],
+        "lib_tests": "compose::wire::tests::",
+        "include_re": mutation_labels(
+            COMPOSE_WIRE,
+            "ComposeRequest::validate_hello|ComposeRequest::validate_routes|"
+            "ComposeRequest::validate_secret_or_backup|validate_hello|validate_id|field|is_compose_tag",
+        ),
+        "covers": "Compose hello version, challenge, generation and capability pins, route install, secret "
+                  "and backup request field bounds, nonzero IDs, and Compose tag classification",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {
