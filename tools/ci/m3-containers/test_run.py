@@ -1724,7 +1724,7 @@ class ReconnectDiagnostics(unittest.TestCase):
                 with self.subTest(budget=budget, stalled_at=stalled_at):
                     self.check_stalled_followup(budget, stalled_at, reap_delay=0.01, launch_delay=0.25)
 
-    def test_unsettled_launch_leaves_teardown_budget_and_cli_exits_with_receipt(self):
+    def check_unsettled_launch_cli(self, slack, expected_deferred_wait):
         child = """
 import sys
 from threading import Event
@@ -1733,11 +1733,13 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, sys.argv[1])
 from test_run import ReconnectDiagnostics, fixture, isolation, run
 
+slack = float(sys.argv[2])
 identity = {"repo": run.REPO, "head": "0" * 40, "run": "1", "attempt": "1"}
 resources = isolation.Resources(identity, fixture.load_pins(), fixture.TOOLS, live=True)
 entered, blocked = Event(), Event()
 waits = []
 real_live_run = run.live_run
+real_result = run.Future.result
 
 def stall(*_args, **_options):
     entered.set()
@@ -1746,15 +1748,18 @@ def stall(*_args, **_options):
 def timeout_pending(_future, *, timeout):
     assert entered.wait(timeout=5)
     waits.append(timeout)
-    run.time.sleep(timeout)
-    raise TimeoutError
+    try:
+        return real_result(_future, timeout=timeout)
+    except TimeoutError:
+        run.time.sleep(timeout)
+        raise
 
 def followup(_node, _end, *, launch, **_options):
     launch(["fixture-helper"], start_new_session=True)
 
 def teardown(end):
     resources.facts["fixture_budget"] = fixture.remaining(end)
-    run.time.sleep(fixture.LIVE_TIME["cleanup"] - 0.05)
+    run.time.sleep(fixture.LIVE_TIME["cleanup"] - slack)
     resources.facts["fixture_removed"] = True
 
 resources.remember("fixture-teardown", teardown)
@@ -1766,6 +1771,7 @@ def live_fixture(_env, _uid):
     assert len(waits) == 2
     assert 0 <= waits[1] <= 0.020001, waits
     assert not blocked.is_set()
+    receipt["containment"]["deferred_wait"] = waits[1]
     return receipt
 
 with patch.multiple(resources, contain=Mock(), network=Mock(), retire_probes=Mock()), \\
@@ -1775,7 +1781,7 @@ with patch.multiple(resources, contain=Mock(), network=Mock(), retire_probes=Moc
      patch.object(run.sys, "platform", "linux"), patch.object(run.os, "geteuid", return_value=0, create=True):
     sys.exit(run.entry(["--mode", "live"], {"SUDO_UID": "1001"}))
 """
-        result = subprocess.run([sys.executable, "-I", "-B", "-c", child, str(fixture.HERE)],
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", child, str(fixture.HERE), str(slack)],
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(result.stderr, "")
@@ -1786,8 +1792,39 @@ with patch.multiple(resources, contain=Mock(), network=Mock(), retire_probes=Moc
         self.assert_reconnect_failure(receipt, 3, recovery="unavailable")
         self.assertAlmostEqual(receipt["containment"]["fixture_budget"], fixture.LIVE_TIME["cleanup"])
         self.assertIs(receipt["containment"]["fixture_removed"], True)
+        self.assertAlmostEqual(receipt["containment"]["deferred_wait"], expected_deferred_wait, places=6)
         self.assertEqual(receipt["cleanup"], "incomplete")
         self.assertEqual(receipt["cleanup_errors"], ["status-launch"])
+        if slack <= 0.02:
+            self.assertGreaterEqual(receipt["durations_seconds"]["cleanup"], fixture.LIVE_TIME["cleanup"])
+
+    def test_unsettled_launch_leaves_teardown_budget_and_cli_exits_with_receipt(self):
+        self.check_unsettled_launch_cli(0.05, 0.02)
+
+    def test_unsettled_launch_preserves_cleanup_errors_at_phase_deadline(self):
+        for slack in (0.01, 0.0):
+            with self.subTest(slack=slack):
+                self.check_unsettled_launch_cli(slack, slack)
+
+    def test_cleanup_phase_deadline_preserves_collected_errors_and_deadline_classification(self):
+        for collected in (["status-launch"], []):
+            with self.subTest(collected=collected):
+                clock = SimpleNamespace(now=0.0)
+
+                def cleanup(end):
+                    clock.now = end
+                    return list(collected)
+
+                resource = SimpleNamespace(contain=lambda _end: None, network=lambda _end: None,
+                                           facts={}, cleanup=cleanup)
+                with patch.object(run.time, "monotonic", side_effect=lambda: clock.now):
+                    receipt = run.Qualification().run(lambda _end: ({}, {}, resource), lambda *_: {})
+                self.assertEqual(receipt["first"], {"phase": "cleanup", "category": "phase-deadline"})
+                self.assertEqual(receipt["cleanup"], "incomplete")
+                if collected:
+                    self.assertEqual(receipt["cleanup_errors"], collected)
+                else:
+                    self.assertNotIn("cleanup_errors", receipt)
 
     def check_stalled_followup(self, budget, stalled_at, *, reap_delay, launch_delay=0):
         identity = {"repo": run.REPO, "head": "0" * 40, "run": "1", "attempt": "1"}

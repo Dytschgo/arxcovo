@@ -171,6 +171,26 @@ class Qualification:
         finally:
             self.receipt["durations_seconds"][name] = round(time.monotonic() - start, 3)
 
+    def finish_cleanup(self, callback):
+        errors = []
+
+        def run_cleanup(end):
+            collected = callback(end)
+            if collected:
+                errors.extend(collected)
+            return collected
+
+        try:
+            self.phase("cleanup", run_cleanup)
+            self.receipt["cleanup"] = "incomplete" if errors else "confirmed"
+            if errors:
+                self.latch(Refusal("partial-cleanup"))
+        except ERRORS as error:
+            self.receipt["cleanup"] = "incomplete"
+            self.latch(error)
+        if errors:
+            self.receipt["cleanup_errors"] = errors
+
     def run(self, preflight, stage):
         try:
             identity, assets, resources = self.phase("preflight", preflight)
@@ -182,15 +202,7 @@ class Qualification:
             self.receipt["containment"] = resources.facts
         except ERRORS as error:
             self.latch(error)
-        try:
-            errors = self.phase("cleanup", self.resources.cleanup if self.resources else lambda _end: [])
-            self.receipt["cleanup"] = "confirmed" if not errors else "incomplete"
-            if errors:
-                self.receipt["cleanup_errors"] = errors
-                self.latch(Refusal("partial-cleanup"))
-        except ERRORS as error:
-            self.receipt["cleanup"] = "incomplete"
-            self.latch(error)
+        self.finish_cleanup(self.resources.cleanup if self.resources else lambda _end: [])
         diagnostic = getattr(self.resources, "failure_diagnostic", None)
         if diagnostic is not None:
             self.receipt["diagnostic"] = diagnostic
@@ -1198,15 +1210,7 @@ def live_run(env, uid):
                 driver.latch(Refusal("operation-accounting"))
         return driver.resources.cleanup(end) if driver.resources else []
 
-    try:
-        errors = driver.phase("cleanup", cleanup)
-        driver.receipt["cleanup"] = "incomplete" if errors else "confirmed"
-        if errors:
-            driver.receipt["cleanup_errors"] = errors
-            driver.latch(Refusal("partial-cleanup"))
-    except ERRORS as error:
-        driver.receipt["cleanup"] = "incomplete"
-        driver.latch(error)
+    driver.finish_cleanup(cleanup)
     if driver.resources and driver.resources.failure_diagnostic is not None:
         driver.receipt.setdefault("diagnostic", driver.resources.failure_diagnostic)
     if campaign is not None and campaign.ledger_diagnostic:
