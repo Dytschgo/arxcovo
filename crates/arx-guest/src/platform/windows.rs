@@ -422,6 +422,18 @@ fn default_dacl_sddl(user: &str) -> String {
     format!("D:(A;;GA;;;SY)(A;;GA;;;{user})")
 }
 
+fn read_bounded_ace_sid(
+    header: ACE_HEADER,
+    subauthority_count: u8,
+    read: impl FnOnce() -> io::Result<String>,
+) -> io::Result<String> {
+    let sid_end = offset_of!(ACCESS_ALLOWED_ACE, SidStart)
+        + offset_of!(SID, SubAuthority)
+        + usize::from(subauthority_count) * size_of::<u32>();
+    must(sid_end <= usize::from(header.AceSize))?;
+    read()
+}
+
 fn verify_default_dacl(token: &OwnedHandle) -> io::Result<()> {
     let buffer = token_buffer(token, TokenDefaultDacl)?;
     let user = token_user_string(token)?;
@@ -444,14 +456,11 @@ fn verify_default_dacl(token: &OwnedHandle) -> io::Result<()> {
             )?;
             let mask = (*ace.cast::<ACCESS_ALLOWED_ACE>()).Mask;
             let sid = ace.byte_add(sid_offset);
-            let count = usize::from(*sid.cast::<u8>().add(offset_of!(SID, SubAuthorityCount)));
-            must(
-                offset_of!(SID, SubAuthority) + count * size_of::<u32>()
-                    <= usize::from(header.AceSize) - sid_offset
-                    && mask == GENERIC_ALL
-                    && IsValidSid(sid) != 0,
-            )?;
-            let text = sid_string(sid)?;
+            let count = *sid.cast::<u8>().add(offset_of!(SID, SubAuthorityCount));
+            let text = read_bounded_ace_sid(header, count, || {
+                must(mask == GENERIC_ALL && IsValidSid(sid) != 0)?;
+                sid_string(sid)
+            })?;
             let slot = if text == "S-1-5-18" {
                 0
             } else if text == user {
