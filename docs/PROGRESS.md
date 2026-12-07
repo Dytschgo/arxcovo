@@ -1,3 +1,24 @@
+## Docs Batch 33 — exact main `d519659a` (2026-12-07)
+
+This docs-only batch records the eight requested merges since Batch 32. Latest merged PR is #764 (`d519659ac33ba0483e6e680b87259462ceeb17af`). Current main Ratchet metrics: `unsafe_blocks: 1,046`; Windows MSVC `clippy_pedantic_warnings: 105`; `mutation_scopes: 40`; `known_issue_weight: 53`; `rust_files_over_2000_lines: 0`. Linux/KVM/cgroup2/Sentinel runtime paths remain **unverified on real hardware**. Hosted checks do not qualify hardware paths.
+
+| PR and exact main merge SHA | Scope and acceptance evidence | Builder / independent review |
+| --- | --- | --- |
+| [#758](https://github.com/Dytschgo/arxcovo/pull/758) `31999a13d6d16f4d568194da9757b62f81537284` | Ratchet U Wave 21, `development/windows.rs`; workspace `unsafe_blocks` 1,064→1,060 (−4). | Codex `gpt-6.2-sol` high / independent Sol high R1 PASS (`1ef92f39`) |
+| [#756](https://github.com/Dytschgo/arxcovo/pull/756) `b717112d744c70f687f981e4998ab800113ee874` | Ratchet U Wave 20 Fix 1/3, `arxd/src/win32.rs`; workspace `unsafe_blocks` 1,060→1,051 (−9), file-local 58→49. | Codex `gpt-6.2-sol` high / independent Sol high R2 PASS (`7F5C06DD`) |
+| [#759](https://github.com/Dytschgo/arxcovo/pull/759) `8f319f1839c4d2457a35b5166f7e243e783cef67` | Ratchet U Wave 18, `service/native_windows.rs`; workspace `unsafe_blocks` 1,051→1,048 (−3). | Codex `gpt-6.2-sol` high / independent Sol high R1 PASS (`a36b280f`) |
+| [#760](https://github.com/Dytschgo/arxcovo/pull/760) `64ec414d` | Docs Batch 32; docs-only, recorded in progress without a synthetic metric row. | Codex `gpt-6-luna` medium / independent Sol high R2 PASS (`74EC1FEE`) |
+| [#761](https://github.com/Dytschgo/arxcovo/pull/761) `a7c27119b20da03519184e7210fdda95f84c0e68` | Ratchet U Wave 19, `service/owner_windows.rs`; workspace `unsafe_blocks` 1,048→1,046 (−2), file-local 13→11. | Codex `gpt-6.2-sol` high / independent Sol high R1 PASS (`2a37d4f7`) |
+| [#762](https://github.com/Dytschgo/arxcovo/pull/762) `375e30b81db7c3a4678cd433a8ac0c47a61d73e3` | Ratchet D Wave 19; Windows MSVC workspace warnings 107→105; Linux −48 and macOS −2 also recorded in metric notes. | Codex `gpt-6.2-sol` high / independent Sol high R1 PASS (`975a5bc0`) |
+| [#763](https://github.com/Dytschgo/arxcovo/pull/763) `1fd6fceddc25e6e8a908cdc9763a70ba32255842` | Ratchet D Wave 21; Linux pedantic warnings −36, recorded in the existing Linux-only reduction series. | Codex `gpt-6.2-sol` high / independent Sol high R1 PASS (`32f5c173`) |
+| [#764](https://github.com/Dytschgo/arxcovo/pull/764) `d519659ac33ba0483e6e680b87259462ceeb17af` | Ratchet E41 `guest-protocol`; workspace `mutation_scopes` 39→40; hosted initial mutation kill rate 38/38. | Codex `gpt-6.2-sol` high / independent Sol high R1 (`073036D1`) and Sol Delta PASS (`BF1543B0`) |
+
+### Linux First-Boot Slice F and owner decisions
+
+- F-2a-qualifier Part 1 (Option B split) is on Neon high Fix 2/3 in Astra R3 review. F-2b-dispatch is on Neon high Fix 1/3, closing Astra R1 findings.
+- Zero-Cargo Astra design specs are complete for F-2a-qualifier Part 2 (`7d2ac992`), F-2a-fence (`84bc133e`), LH-07 Package v5 Delta (`9824c77f`, v5 submission held until final native composition), and Slice F-3 Final Composition (`d05afec9`).
+- Linux/KVM/cgroup2/Sentinel runtime paths remain **unverified on real hardware**.
+
 ## Docs Batch 32 — exact main `642b6b1d` (2026-12-07)
 
 This docs-only batch records the 15 requested merged PRs since Batch 31 in first-parent order. Latest merged PR is #757 (`642b6b1d9207e07cfea03acb9d25f380bc3e93ab`). Current main Ratchet scoreboard: `unsafe_blocks: 1,064`; Windows MSVC `clippy_pedantic_warnings: 107`; `mutation_scopes: 39`; `rust_files_over_2000_lines: 0`. Linux runtime/KVM, cgroup2, mounted ext4/enforced quota, btrfs, Windows live OS APIs and Sentinel remain **unverified on real hardware**. Hosted CI evidence below is not hardware qualification.
