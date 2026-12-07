@@ -68,7 +68,7 @@ use windows_sys::Win32::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
             GetCurrentThread, GetExitCodeProcess, InitializeProcThreadAttributeList,
-            LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenProcessToken, OpenThreadToken,
+            LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, OpenThreadToken,
             PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
             PROCESS_CREATE_PROCESS, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_INFORMATION,
             PROCESS_VM_OPERATION, PROCESS_VM_WRITE, ResumeThread, STARTF_USESTDHANDLES,
@@ -78,7 +78,9 @@ use windows_sys::Win32::{
 };
 
 #[cfg(test)]
-use windows_sys::Win32::Security::{GetAce, TOKEN_USER};
+use windows_sys::Win32::Security::TOKEN_USER;
+#[cfg(test)]
+use windows_sys::Win32::System::JobObjects::JobObjectBasicProcessIdList;
 
 mod dispatcher;
 #[cfg(test)]
@@ -98,7 +100,7 @@ use named_pipe::stdin_pipe;
 use native::cancel_deadline;
 use native::{
     Bounded, HandleInheritance, Wait, bounded, handle, join_ready, millis_left, open_existing,
-    signaled, succeeded, wait_for, wide,
+    open_process, signaled, succeeded, wait_for, wide,
 };
 use overlapped::TransferError;
 use policy::{POLICY_VALUES, PolicyValue, policy_conflict};
@@ -644,39 +646,54 @@ impl Descriptor {
         Ok(Self(value))
     }
 
-    /// The owner SID, as bytes bounded by this self-relative descriptor.
-    fn owner(&self) -> io::Result<Sid<'_>> {
-        const SELF_RELATIVE: usize = size_of::<SECURITY_DESCRIPTOR_RELATIVE>();
-        let mut owner: PSID = null_mut();
-        let mut defaulted = 0;
+    const SELF_RELATIVE: usize = size_of::<SECURITY_DESCRIPTOR_RELATIVE>();
+
+    /// The whole descriptor as bytes, refused unless it is self-relative.
+    /// Every embedded SID or ACL is then located by checked offset into
+    /// these bytes, never by dereferencing an address a getter returned.
+    fn bytes(&self) -> io::Result<&[u8]> {
         // SAFETY: the retained descriptor is a non-null LocalAlloc result
         // from a security API, at least one relative header long in either
         // layout, so the unaligned header read is in bounds. Only a
         // self-relative descriptor is one allocation of its reported length,
         // so the slice covers initialized bytes for the borrow of self.
-        let bytes = unsafe {
-            succeeded(GetSecurityDescriptorOwner(
-                self.0,
-                &raw mut owner,
-                &raw mut defaulted,
-            ))?;
+        unsafe {
             let header = self
                 .0
                 .cast::<SECURITY_DESCRIPTOR_RELATIVE>()
                 .read_unaligned();
             let control = header.Control;
             let length = GetSecurityDescriptorLength(self.0) as usize;
-            must(control & SE_SELF_RELATIVE != 0 && length >= SELF_RELATIVE)?;
-            std::slice::from_raw_parts(self.0.cast::<u8>(), length)
-        };
-        // The owner is located by checked offset into the descriptor bytes,
-        // never by dereferencing the returned address.
-        let offset = owner
+            must(control & SE_SELF_RELATIVE != 0 && length >= Self::SELF_RELATIVE)?;
+            Ok(std::slice::from_raw_parts(self.0.cast::<u8>(), length))
+        }
+    }
+
+    /// The checked offset of an address a descriptor getter returned.
+    fn embedded_offset<T>(&self, embedded: *const T) -> io::Result<usize> {
+        let offset = embedded
             .addr()
             .checked_sub(self.0.addr())
             .ok_or_else(refused)?;
-        must(!owner.is_null() && offset >= SELF_RELATIVE)?;
-        Sid::parse(bytes.get(offset..).ok_or_else(refused)?)
+        must(!embedded.is_null() && offset >= Self::SELF_RELATIVE)?;
+        Ok(offset)
+    }
+
+    /// The owner SID, as bytes bounded by this self-relative descriptor.
+    fn owner(&self) -> io::Result<Sid<'_>> {
+        let bytes = self.bytes()?;
+        let mut owner: PSID = null_mut();
+        let mut defaulted = 0;
+        // SAFETY: the live descriptor is only read, and both outputs are
+        // live local slots. The returned address is never dereferenced.
+        succeeded(unsafe {
+            GetSecurityDescriptorOwner(self.0, &raw mut owner, &raw mut defaulted)
+        })?;
+        Sid::parse(
+            bytes
+                .get(self.embedded_offset(owner)?..)
+                .ok_or_else(refused)?,
+        )
     }
 
     fn admin_owner(&self) -> io::Result<()> {
@@ -826,9 +843,8 @@ fn protect_parent(token: &OwnedHandle, authority: &OwnedHandle) -> io::Result<()
             WRITE_DAC,
             WRITE_OWNER,
         ] {
-            // SAFETY: the current process keeps this PID live. Success
-            // returns a new non-inheritable handle for the probe to own.
-            denied(unsafe { handle(OpenProcess(access, 0, pid)) })?;
+            // The current process keeps this PID live; a successful open is refused.
+            denied(open_process(access, pid))?;
         }
         denied(open_token(TokenSource::CurrentProcess, TOKEN_DUPLICATE))?;
         denied(open_token(
@@ -1195,6 +1211,10 @@ struct Job(OwnedHandle);
 enum JobQuery<'a> {
     Limits(&'a mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION),
     Accounting(&'a mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION),
+    /// Aligned storage for `JOBOBJECT_BASIC_PROCESS_ID_LIST`; the kernel
+    /// bounds its writes by the slice length.
+    #[cfg(test)]
+    ProcessIds(&'a mut [usize]),
 }
 
 impl Job {
@@ -1267,9 +1287,16 @@ impl Job {
                 std::ptr::from_mut(out).cast(),
                 size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(),
             ),
+            #[cfg(test)]
+            JobQuery::ProcessIds(out) => (
+                JobObjectBasicProcessIdList,
+                out.as_mut_ptr().cast(),
+                size_of_val(out),
+            ),
         };
-        // SAFETY: the live Job handle and initialized output remain valid
-        // throughout the query. The variant selects the matching class and size.
+        // SAFETY: the live Job handle and initialized, aligned output remain
+        // valid throughout the query. The variant selects the matching class
+        // and an output size that never exceeds the borrowed storage.
         succeeded(unsafe {
             QueryInformationJobObject(
                 self.0.as_raw_handle(),
@@ -1279,6 +1306,13 @@ impl Job {
                 null_mut(),
             )
         })
+    }
+
+    /// Terminates every process in the Job with exit code 1.
+    fn terminate(&self) -> io::Result<()> {
+        // SAFETY: the live Job handle is borrowed for the call, which reads no
+        // caller memory.
+        succeeded(unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) })
     }
 }
 
@@ -1344,6 +1378,26 @@ impl Drop for Attributes<'_> {
 struct Child {
     process: OwnedHandle,
     thread: OwnedHandle,
+}
+
+impl Child {
+    /// Resumes the primary thread once and returns its previous suspend count,
+    /// or `u32::MAX` on failure. Only a child already verified in its Job may
+    /// be resumed; `execute_ready` is the one production caller.
+    fn resume(&self) -> u32 {
+        // SAFETY: the owned thread handle is borrowed for the call, which
+        // reads no caller memory.
+        unsafe { ResumeThread(self.thread.as_raw_handle()) }
+    }
+
+    /// The child's process ID, or 0 on failure.
+    #[cfg(test)]
+    fn id(&self) -> u32 {
+        use windows_sys::Win32::System::Threading::GetProcessId;
+        // SAFETY: the owned process handle is borrowed for the call, which
+        // reads no caller memory.
+        unsafe { GetProcessId(self.process.as_raw_handle()) }
+    }
 }
 
 #[derive(Debug)]
@@ -1550,8 +1604,7 @@ struct Contained<'a> {
 
 impl Cleanup for Contained<'_> {
     fn kill(&self) -> io::Result<()> {
-        // SAFETY: retain the exact Job handle through termination and accounting.
-        succeeded(unsafe { TerminateJobObject(self.job.0.as_raw_handle(), 1) })
+        self.job.terminate()
     }
 
     fn signaled(&self, wait_ms: u32) -> io::Result<bool> {
@@ -1650,8 +1703,8 @@ fn execute_ready(
     if Instant::now() >= deadline {
         return Ok(ScriptOutcome::TimedOut);
     }
-    // SAFETY: caller verified the suspended child and Job before this handoff.
-    match unsafe { ResumeThread(child.thread.as_raw_handle()) } {
+    // The caller verified the suspended child and Job before this handoff.
+    match child.resume() {
         1 => {}
         u32::MAX => return Ok(ScriptOutcome::LaunchFailed),
         _ => return Err(CLEANUP_UNKNOWN),

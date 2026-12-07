@@ -8,12 +8,15 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+#[cfg(test)]
+use windows_sys::Win32::Storage::FileSystem::CREATE_NEW;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, OPEN_EXISTING,
+    CreateFileW, FILE_CREATION_DISPOSITION, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE,
+    OPEN_EXISTING,
 };
 use windows_sys::Win32::System::SystemServices::MAXIMUM_WAIT_OBJECTS;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
+    CreateEventW, INFINITE, OpenProcess, PROCESS_ACCESS_RIGHTS, SetEvent, WaitForMultipleObjects,
 };
 
 use super::CLEANUP_UNKNOWN;
@@ -65,6 +68,7 @@ enum HandleSource<'a> {
         name: &'a [u16],
         access: u32,
         share: FILE_SHARE_MODE,
+        disposition: FILE_CREATION_DISPOSITION,
         flags: FILE_FLAGS_AND_ATTRIBUTES,
     },
     Event(Option<&'a [u16]>),
@@ -91,13 +95,14 @@ fn acquire(source: HandleSource<'_>, inheritance: HandleInheritance) -> io::Resu
                 name,
                 access,
                 share,
+                disposition,
                 flags,
             } => CreateFileW(
                 name.as_ptr(),
                 access,
                 share,
                 security,
-                OPEN_EXISTING,
+                disposition,
                 flags,
                 null_mut(),
             ),
@@ -121,10 +126,41 @@ pub(super) fn open_existing(
             name,
             access,
             share,
+            disposition: OPEN_EXISTING,
             flags,
         },
         inheritance,
     )
+}
+
+/// Creates a file that must not already exist, through the same audited
+/// constructor and inheritance choice as [`open_existing`].
+#[cfg(test)]
+pub(super) fn create_new(
+    name: &[u16],
+    access: u32,
+    share: FILE_SHARE_MODE,
+    flags: FILE_FLAGS_AND_ATTRIBUTES,
+    inheritance: HandleInheritance,
+) -> io::Result<OwnedHandle> {
+    acquire(
+        HandleSource::File {
+            name,
+            access,
+            share,
+            disposition: CREATE_NEW,
+            flags,
+        },
+        inheritance,
+    )
+}
+
+/// Opens a non-inheritable handle to process `pid` with exactly `access`.
+pub(super) fn open_process(access: PROCESS_ACCESS_RIGHTS, pid: u32) -> io::Result<OwnedHandle> {
+    // SAFETY: OpenProcess reads no caller memory. With inheritance disabled it
+    // returns null or a new non-inheritable CloseHandle-owned handle from this
+    // call, whose sole ownership transfers directly to handle.
+    unsafe { handle(OpenProcess(access, 0, pid)) }
 }
 
 pub(super) fn event() -> io::Result<OwnedHandle> {
@@ -263,10 +299,14 @@ mod tests {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::IntoRawHandle;
 
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, GENERIC_READ};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_SHARING_VIOLATION,
+        GENERIC_READ, GENERIC_WRITE,
     };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
+    };
+    use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
 
     use super::*;
 
@@ -287,6 +327,70 @@ mod tests {
         assert_eq!(
             open(&name).unwrap_err().raw_os_error(),
             Some(ERROR_FILE_NOT_FOUND.cast_signed())
+        );
+    }
+
+    #[test]
+    fn create_new_refuses_an_existing_file_and_keeps_the_share_mode() {
+        let path =
+            std::env::temp_dir().join(format!("arx-guest-create-new-{}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let create = |inheritance| {
+            create_new(
+                &name,
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                0,
+                inheritance,
+            )
+        };
+        assert_eq!(
+            create_new(
+                &name[..name.len() - 1],
+                GENERIC_WRITE,
+                0,
+                0,
+                HandleInheritance::Disabled
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let file = create(HandleInheritance::Enabled).unwrap();
+        // FILE_SHARE_WRITE was not granted, so a second writer is refused.
+        assert_eq!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION.cast_signed())
+        );
+        drop(file);
+        assert_eq!(
+            create(HandleInheritance::Disabled)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(ERROR_FILE_EXISTS.cast_signed())
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn open_process_owns_a_query_handle_and_reports_os_errors() {
+        let current = open_process(
+            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            std::process::id(),
+        )
+        .unwrap();
+        assert!(!signaled(current.as_handle(), 0).unwrap());
+        // The System Idle Process (PID 0) cannot be opened.
+        assert_eq!(
+            open_process(PROCESS_QUERY_LIMITED_INFORMATION, 0)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(ERROR_INVALID_PARAMETER.cast_signed())
         );
     }
 

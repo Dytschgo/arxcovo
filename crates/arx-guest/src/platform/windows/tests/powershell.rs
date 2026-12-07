@@ -375,19 +375,15 @@ fn capture_powershell(
         with_env(&mut command, entry);
     }
     let path = wide_path(&work.join("diagnostic-output.txt")).unwrap();
-    // SAFETY: test-owned file in the request directory; inherited only through
-    // the explicit handle list. The successful open transfers one owned handle.
-    let opened = unsafe {
-        handle(CreateFileW(
-            path.as_ptr(),
-            GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
-            FILE_SHARE_READ | FILE_SHARE_DELETE,
-            &inheritable(),
-            CREATE_NEW,
-            FILE_FLAG_DELETE_ON_CLOSE,
-            null_mut(),
-        ))
-    };
+    // Test-owned file in the request directory; inherited only through the
+    // explicit handle list.
+    let opened = create_new(
+        &path,
+        GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
+        FILE_SHARE_READ | FILE_SHARE_DELETE,
+        FILE_FLAG_DELETE_ON_CLOSE,
+        HandleInheritance::Enabled,
+    );
     let output = match opened {
         Ok(output) => output,
         Err(error) => return format!("output file OS error {:?}", error.raw_os_error()),
@@ -402,21 +398,21 @@ fn capture_powershell(
     let stop = event().unwrap();
     let input = overlapped::write(&writer, &stop, Instant::now() + GUARD, script.to_vec());
     drop(writer);
-    // SAFETY: the suspended child is contained in the held Job.
-    unsafe { ResumeThread(child.thread.as_raw_handle()) };
+    // The suspended child is contained in the held Job.
+    child.resume();
     let finished = signaled(
         child.process.as_handle(),
         u32::try_from(POWERSHELL_GUARD.as_millis()).unwrap(),
     )
     .unwrap_or(false);
     let code = finished.then(|| exit_code(&child.process).ok()).flatten();
-    // SAFETY: held Job handle; the child is waited on below.
-    unsafe { TerminateJobObject(job.0.as_raw_handle(), 1) };
+    // The child is waited on below.
+    let _ = job.terminate();
     let _ = signaled(
         child.process.as_handle(),
         u32::try_from(GUARD.as_millis()).unwrap(),
     );
-    let pid = unsafe { GetProcessId(child.process.as_raw_handle()) };
+    let pid = child.id();
     let output_bytes = File::from(output).metadata().ok().map(|file| file.len());
     format!(
         "input accepted {}; finished {finished}; exit {code:#x?}; pid {pid}; \
@@ -483,22 +479,10 @@ fn object_access(
         Err(error) => return format!("{name}: security OS error {:?}\n", error.raw_os_error()),
     };
     let mut aces = Vec::new();
-    if let Ok(acl) = descriptor.dacl() {
-        // SAFETY: the ACL is retained by `descriptor`; ACE index below AceCount.
-        let count = unsafe { (*acl).AceCount };
-        for index in 0..u32::from(count).min(8) {
-            let mut ace = null_mut();
-            if unsafe { GetAce(acl, index, &raw mut ace) } == 0 {
-                break;
-            }
-            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-            let kind = u32::from(header.AceType);
+    if let Ok(dacl) = dacl_aces(&descriptor) {
+        for bytes in dacl.into_iter().take(8) {
+            let kind = u32::from(bytes[0]);
             if kind == ACCESS_ALLOWED_ACE_TYPE || kind == ACCESS_DENIED_ACE_TYPE {
-                // SAFETY: GetAce returned this ACE inside the retained ACL,
-                // and its own header bounds it to AceSize bytes.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(ace.cast::<u8>(), usize::from(header.AceSize))
-                };
                 let sid_start = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
                 let mask = bytes
                     .get(size_of::<ACE_HEADER>()..sid_start)
@@ -528,6 +512,54 @@ fn object_access(
         diagnostic_sid(descriptor.owner()),
         aces.join(" ")
     )
+}
+
+/// The DACL's ACEs, each bounded by its own `AceSize`, found by checked
+/// offsets into the self-relative descriptor bytes. A header or ACE that
+/// overruns the ACL or descriptor is refused.
+fn dacl_aces(descriptor: &Descriptor) -> io::Result<Vec<&[u8]>> {
+    const ACL_HEADER: usize = size_of::<ACL>();
+    const ACE: usize = size_of::<ACE_HEADER>();
+    const {
+        assert!(offset_of!(ACL, AclSize) == 2 && offset_of!(ACL, AceCount) == 4);
+        assert!(ACL_HEADER == 8 && ACE == 4);
+    }
+    let bytes = descriptor.bytes()?;
+    let offset = descriptor.embedded_offset(descriptor.dacl()?)?;
+    let header = bytes.get(offset..offset + ACL_HEADER).ok_or_else(refused)?;
+    let size = usize::from(u16::from_le_bytes([header[2], header[3]]));
+    let count = u16::from_le_bytes([header[4], header[5]]);
+    let acl = bytes.get(offset..offset + size).ok_or_else(refused)?;
+    let mut at = ACL_HEADER;
+    (0..count)
+        .map(|_| {
+            let ace = acl.get(at..at + ACE).ok_or_else(refused)?;
+            let ace_size = usize::from(u16::from_le_bytes([ace[2], ace[3]]));
+            must(ace_size >= ACE)?;
+            let ace = acl.get(at..at + ace_size).ok_or_else(refused)?;
+            at += ace_size;
+            Ok(ace)
+        })
+        .collect()
+}
+
+#[test]
+fn dacl_aces_walk_only_bytes_inside_the_descriptor() {
+    let descriptor = Descriptor::from_sddl("O:SYD:P(A;;GA;;;SY)(D;;0x1;;;WD)").unwrap();
+    let aces = dacl_aces(&descriptor).unwrap();
+    assert_eq!(aces.len(), 2);
+    let sid_start = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+    let mask = |ace: &[u8]| u32::from_le_bytes(ace[size_of::<ACE_HEADER>()..sid_start].try_into().unwrap());
+    assert_eq!(u32::from(aces[0][0]), ACCESS_ALLOWED_ACE_TYPE);
+    assert_eq!(mask(aces[0]), GENERIC_ALL);
+    assert!(Sid::parse(&aces[0][sid_start..]).unwrap() == Sid::SYSTEM);
+    assert_eq!(u32::from(aces[1][0]), ACCESS_DENIED_ACE_TYPE);
+    assert_eq!(mask(aces[1]), 1);
+    assert_eq!(diagnostic_sid(Sid::parse(&aces[1][sid_start..])), "<sid>");
+    assert!(descriptor.owner().unwrap() == Sid::SYSTEM);
+    // An empty, present DACL has no ACEs; an absent one is refused.
+    assert!(dacl_aces(&Descriptor::from_sddl("D:P").unwrap()).unwrap().is_empty());
+    assert!(dacl_aces(&Descriptor::from_sddl("O:SY").unwrap()).is_err());
 }
 
 fn open_for_security(path: &Path) -> io::Result<OwnedHandle> {
