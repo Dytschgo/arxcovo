@@ -1,0 +1,199 @@
+use super::*;
+
+#[test]
+fn foreign_leaf_members_quarantine_without_a_group_kill_or_release() {
+    let mut fixture = Fixture::new();
+    fixture.start();
+    fixture.to(Phase::Observing);
+    fixture.fault(Fault::WorkerDead);
+    fixture.fault(Fault::ForeignLeafMember);
+    fixture.fault(Fault::WaitBlocked);
+    let receipt = fixture.finish();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+    fixture.assert_count(Effect::Kill, 0);
+    fixture.assert_count(Effect::Wait, 0);
+    fixture.clear(Fault::ForeignLeafMember);
+    fixture.clear(Fault::WaitBlocked);
+    assert_eq!(fixture.step(), Some(receipt));
+    assert_eq!(fixture.step(), Some(receipt));
+    assert!(fixture.record().reap.is_some());
+    assert!(fixture.kernel.borrow().task.is_none());
+    fixture.assert_count(Effect::Wait, 1);
+    fixture.assert_count(Effect::Release, 0);
+    assert!(fixture.charged());
+    assert_eq!(fixture.kernel.borrow().sibling, SIBLING);
+}
+
+#[test]
+fn quarantine_reaping_keeps_the_pending_terminal_write_intact_after_a_lost_ack() {
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.to(Phase::Observing);
+    fx.fault(Fault::WorkerDead);
+    fx.fault(Fault::ForeignLeafMember);
+    fx.fault(Fault::WaitBlocked);
+    fx.to(Phase::Stopping);
+    fx.step();
+    fx.actor()
+        .journal
+        .fault(Phase::Terminal, CommitFault::AfterUnreadable);
+    assert_eq!(fx.actor().step(), Err(Error::Storage));
+
+    fx.clear(Fault::WaitBlocked);
+    let receipt = fx.step().unwrap();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(fx.step(), Some(receipt));
+    assert!(fx.record().reap.is_some());
+    fx.assert_count(Effect::Wait, 1);
+    fx.assert_no_release();
+}
+
+#[test]
+fn permanent_scope_turnover_withholds_group_kill_reaps_child_and_unwedges_supervisor() {
+    // Case 1: identified child awaiting Go exits after channel close while scope stays retired.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.to(Phase::Ready);
+    fx.fault(Fault::UnitRebound);
+    fx.fault(Fault::WorkerDead);
+    fx.fault(Fault::WaitBlocked);
+    fx.to(Phase::Stopping);
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+    fx.assert_count(Effect::Kill, 0);
+    fx.assert_count(Effect::Wait, 0);
+
+    // Child exits on channel close; original parent reaps it without group signaling.
+    fx.kernel.borrow_mut().task.as_mut().unwrap().zombie = true;
+    fx.fault(Fault::Exited);
+    fx.clear(Fault::WaitBlocked);
+    assert_eq!(fx.step(), Some(receipt));
+    assert_eq!(fx.step(), Some(receipt));
+    let reap = fx.record().reap.unwrap();
+    assert_eq!(reap.code, WaitCode::Exited);
+    assert!(fx.kernel.borrow().task.is_none());
+    fx.assert_count(Effect::Kill, 0);
+    fx.assert_count(Effect::Wait, 1);
+    fx.assert_no_release();
+
+    // Supervisor is no longer wedged as Busy; capacity enforcement still holds the charge.
+    let mut next_plan = plan();
+    next_plan.attempt = AttemptId([2; 16]);
+    next_plan.claim = [20; 16];
+    assert_eq!(
+        fx.actor().start(next_plan, Instant::now() + SETUP).err(),
+        Some(Error::Capacity)
+    );
+
+    // Case 2: child already exited before first Stopping tick reaps immediately without Kill.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.to(Phase::Ready);
+    fx.fault(Fault::UnitRebound);
+    fx.fault(Fault::WorkerDead);
+    fx.fault(Fault::Exited);
+    fx.kernel.borrow_mut().task.as_mut().unwrap().zombie = true;
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+    assert_eq!(fx.record().reap.unwrap().code, WaitCode::Exited);
+    fx.assert_count(Effect::Kill, 0);
+    fx.assert_count(Effect::Wait, 1);
+    fx.assert_no_release();
+}
+
+#[test]
+fn retryable_wait_error_keeps_polling_until_child_is_reaped() {
+    // Case 1: quarantined identified child keeps polling across Wait::Error.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.to(Phase::Ready);
+    fx.fault(Fault::UnitRebound);
+    fx.fault(Fault::WorkerDead);
+    fx.fault(Fault::WaitError);
+    fx.kernel.borrow_mut().task.as_mut().unwrap().zombie = true;
+
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+    for _ in 0..3 {
+        assert_eq!(fx.step(), Some(receipt));
+        assert!(fx.actor().live.is_some());
+        assert!(fx.record().reap.is_none());
+        assert!(fx.actor().host.retired.is_empty());
+        fx.assert_count(Effect::Wait, 0);
+    }
+
+    fx.clear(Fault::WaitError);
+    fx.fault(Fault::Exited);
+    assert_eq!(fx.step(), Some(receipt));
+    assert_eq!(fx.step(), Some(receipt));
+    assert_eq!(fx.record().reap.unwrap().code, WaitCode::Exited);
+    assert!(fx.actor().live.is_none());
+    assert_eq!(fx.actor().host.retired, [ID]);
+    fx.assert_count(Effect::Wait, 1);
+    fx.assert_no_release();
+
+    // Case 2: live Phase::Stopping retries across Wait::Error without WaitLost.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.to(Phase::Observing);
+    fx.fault(Fault::WorkerDead);
+    fx.fault(Fault::WaitError);
+    fx.to(Phase::Stopping);
+    assert!(fx.step().is_none());
+    assert_eq!(fx.record().phase, Phase::Stopping);
+    fx.clear(Fault::WaitError);
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Failed);
+    assert_eq!(receipt.cause(), Cause::WorkerLost);
+    fx.assert_count(Effect::Wait, 1);
+
+    // Case 3: definitive Wait::LostCustody finishes quarantined polling cleanly.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.to(Phase::Ready);
+    fx.fault(Fault::UnitRebound);
+    fx.fault(Fault::WorkerDead);
+    fx.fault(Fault::WaitBlocked);
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert!(fx.actor().live.is_some());
+    fx.clear(Fault::WaitBlocked);
+    fx.fault(Fault::WaitLost);
+    assert_eq!(fx.step(), Some(receipt));
+    assert!(fx.actor().live.is_none());
+    assert_eq!(fx.actor().host.retired, [ID]);
+    assert!(fx.record().reap.is_none());
+    fx.assert_no_release();
+}
+
+#[test]
+fn ambiguous_spawn_refuses_new_reservations_even_with_spare_capacity() {
+    let mut fx = Fixture::with_capacity(2048);
+    fx.start();
+    fx.fault(Fault::SpawnUnknown);
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(receipt.cause(), Cause::SpawnUnknown);
+    assert!(fx.actor().live.is_some());
+    assert!(!fx.actor().host.ready_for_start());
+    assert!(fx.actor().host.retired.is_empty());
+    assert_eq!(fx.kernel.borrow().asset_anchor, Some(ID));
+    fx.assert_no_release();
+
+    let mut next_plan = plan();
+    next_plan.attempt = AttemptId([9; 16]);
+    next_plan.claim = [19; 16];
+    assert_eq!(
+        fx.actor()
+            .start(next_plan.clone(), Instant::now() + SETUP)
+            .err(),
+        Some(Error::Busy)
+    );
+    assert_eq!(fx.actor().receipt(next_plan.attempt).unwrap(), None);
+    assert_eq!(fx.actor().open_attempt().unwrap(), None);
+    fx.assert_no_release();
+}

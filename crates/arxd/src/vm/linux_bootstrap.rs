@@ -116,6 +116,57 @@ pub(super) mod native {
         Ok(exec)
     }
 
+    #[cfg(test)]
+    pub(in crate::vm) fn exec_fixture(
+        manifest: &Manifest,
+        binding: Binding,
+        actor: Pid,
+        cookie: u64,
+        owner: OwnerIds,
+        wait: &Wait<'_>,
+        progress: Option<&std::path::Path>,
+    ) -> io::Result<Infallible> {
+        use super::manifest::native::{prepare_fixture, verify_fixture_descriptors};
+        use crate::vm::linux_kvm_seccomp::install_fixture_qualifier_filter;
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+        clear_signal_mask()?;
+        let stdin = io::stdin();
+        // Wait for Setup to autobind the actor's PASSCRED socket.
+        let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+        let timeout = Timespec {
+            tv_sec: 10,
+            tv_nsec: 0,
+        };
+        if poll(&mut fds, Some(&timeout))? != 1 || !fds[0].revents().contains(PollFlags::IN) {
+            return Err(invalid("fixture setup missing"));
+        }
+        let session = Session::new(manifest.layout(), binding)?;
+        let child = ChildChannel::inherit(stdin.as_fd(), cookie, session, actor, owner, wait)?;
+        let (ready, fds) = child.receive_setup(wait)?;
+        verify_fixture_descriptors(manifest, &fds)?;
+        let exec = prepare_fixture(
+            manifest.layout(),
+            &fds,
+            vec![c"fixture-qmp".to_owned()],
+            vec![],
+        )?;
+        let policy = install_fixture_qualifier_filter()?;
+        if let Some(dir) = progress {
+            std::fs::write(dir.join("ready-prepared"), b"")?;
+            while !dir.join("allow-ready").exists() {
+                wait.check()?;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        let go = ready.send_ready(policy, wait)?;
+        if let Some(dir) = progress {
+            std::fs::write(dir.join("ready-sent"), b"")?;
+        }
+        go.receive_go(wait)?;
+        exec.exec()
+    }
+
     const STATUS_BOUND: u64 = 32 * 1024;
 
     pub(super) struct Status(String);

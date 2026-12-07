@@ -1,5 +1,4 @@
-//! Diskless pause-only KVM qualification. The installed owner worker has no
-//! adapter for this transaction yet.
+//! Diskless pause-only KVM qualification. Installed dispatch stays dormant.
 
 use std::{
     io::{self, Read, Seek},
@@ -412,3 +411,11 @@ pub(super) mod assets;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(super) mod native;

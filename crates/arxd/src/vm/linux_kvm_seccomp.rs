@@ -144,6 +144,27 @@ fn verified_policy_digest(program: &[BpfInsn]) -> Option<[u8; 32]> {
     target_pointer_width = "64"
 ))]
 pub(crate) fn install_qualifier_filter() -> std::io::Result<[u8; 32]> {
+    install_filter(0)
+}
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+pub(in crate::vm) fn install_fixture_qualifier_filter() -> std::io::Result<[u8; 32]> {
+    // Libtest runs the fixture on a worker. Synchronize the same pinned
+    // program to its harness thread so the parent can inspect every task.
+    install_filter(libc::SECCOMP_FILTER_FLAG_TSYNC)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+fn install_filter(flags: libc::c_ulong) -> std::io::Result<[u8; 32]> {
     use std::io;
 
     let program = qualifier_policy();
@@ -176,11 +197,14 @@ pub(crate) fn install_qualifier_filter() -> std::io::Result<[u8; 32]> {
         libc::syscall(
             libc::SYS_seccomp,
             libc::SECCOMP_SET_MODE_FILTER,
-            0_u32,
+            flags,
             std::ptr::addr_of!(filter),
         )
     };
-    if result != 0 {
+    if result > 0 {
+        return Err(io::Error::other("qualifier filter was not synchronized"));
+    }
+    if result < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(digest)
