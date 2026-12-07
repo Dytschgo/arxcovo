@@ -62,6 +62,7 @@ on:
           - guest-compose-engine
           - guest-compose-codec-decode
           - guest-compose-secrets-pure
+          - guest-compose-wire-validate
 permissions:
   contents: read
 concurrency:
