@@ -39,6 +39,7 @@ COMPOSE_RENDER = "crates/arx-guest/src/compose/render.rs"
 COMPOSE_MANIFEST = "crates/arx-guest/src/compose/manifest.rs"
 COMPOSE_WIRE = "crates/arx-guest/src/compose/wire.rs"
 COMPOSE_ENGINE = "crates/arx-guest/src/compose/engine.rs"
+COMPOSE_SECRETS = "crates/arx-guest/src/compose/service/secrets.rs"
 GUEST_PROTOCOL = "crates/arx-guest/src/protocol.rs"
 GUEST_SESSION = "crates/arx-guest/src/session.rs"
 VM_QEMU_ARGS = "crates/arxd/src/vm/qemu_args.rs"
@@ -688,6 +689,18 @@ SCOPES = {
             "decode_base64|decode_secret|sextet|base64_len|is_lower_hex|is_base64_text|sha256_hex",
         ),
         "covers": "Canonical padded Base64 decoding, secret decoding, hex and Base64 text validation, and SHA-256 hex",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
+    "guest-compose-secrets-pure": {
+        "package": "arx-guest",
+        "files": [COMPOSE_SECRETS],
+        "tests": [],
+        "lib_tests": "compose::service::secrets::tests::",
+        "include_re": mutation_labels(COMPOSE_SECRETS, "build_binding_from_op|updated_committed_bindings_if_matching|"
+                                      "resolve_release_manifest|reserve_secret_epoch|ensure_secret_binding_capacity"),
+        "covers": "Compose secret binding construction, committed binding update, release manifest resolution, "
+                  "epoch reservation and bounded binding reclamation",
         "shards": 4,
         "platform": WINDOWS,
     },
