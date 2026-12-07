@@ -296,9 +296,9 @@ fn script_token_has_no_privileges_and_a_fixed_default_dacl() {
     );
     for kind in [WinBuiltinUsersSid, WinAuthenticatedUserSid, WinWorldSid] {
         assert!(!DENY_ONLY_GROUPS.contains(&kind));
-        let mut group = sid(kind).unwrap();
-        let before = group_attributes(&source, group.as_mut_ptr().cast()).unwrap();
-        let after = group_attributes(&token, group.as_mut_ptr().cast()).unwrap();
+        let group = sid(kind).unwrap();
+        let before = group_attributes(&source, &group).unwrap();
+        let after = group_attributes(&token, &group).unwrap();
         if let Some(flags) = before.filter(|flags| flags & GROUP_ENABLED != 0) {
             assert_eq!(after, Some(flags), "group {kind} unchanged");
         }

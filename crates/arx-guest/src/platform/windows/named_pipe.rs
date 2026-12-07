@@ -62,7 +62,7 @@ pub(super) fn stdin_pipe(
         std::process::id(),
         SERIAL.fetch_add(1, Ordering::Relaxed)
     ));
-    let client = sid_string(client.as_ptr().cast_mut().cast())?;
+    let client = sid_string(client)?;
     let descriptor = Descriptor::from_sddl(&format!("D:P(A;;GA;;;SY)(A;;GA;;;{client})"))?;
     let reader = create_local_pipe(&name, PIPE_ACCESS_INBOUND, 0, capacity, Some(&descriptor))?;
     let writer = open_existing(
