@@ -166,7 +166,7 @@ impl Cpus {
         Ok(self.intersect(set)? == *self)
     }
 
-    fn control_value(&self) -> String {
+    pub(super) fn control_value(&self) -> String {
         use std::fmt::Write as _;
         let mut text = String::new();
         for &(lo, hi) in &self.0 {
@@ -526,15 +526,19 @@ fn growth(needed: u64, other: u64, overlap: u64, reserve: u64, reason: Refusal) 
         .ok_or(reason)
 }
 
-struct Limits {
+pub(super) struct Limits {
     cpus: Cpus,
     quota: Rate,
-    memory: u64,
-    tasks: u64,
+    pub(super) memory: u64,
+    pub(super) tasks: u64,
 }
 
 impl Limits {
-    fn install(&self, controls: &mut impl HeldControls, leaf: FileIdentity) -> Result<()> {
+    pub(super) fn install(
+        &self,
+        controls: &mut impl HeldControls,
+        leaf: FileIdentity,
+    ) -> Result<()> {
         let cpus = self.cpus.control_value();
         line(cpus.as_bytes())?;
         for (control, value) in [
@@ -553,7 +557,7 @@ impl Limits {
         self.verify(controls, leaf)
     }
 
-    fn verify(&self, controls: &impl HeldControls, leaf: FileIdentity) -> Result<()> {
+    pub(super) fn verify(&self, controls: &impl HeldControls, leaf: FileIdentity) -> Result<()> {
         let read = |control| read_control(controls, leaf, control);
         let cpu = Rate::parse(&read(Control::CpuMax)?)?;
         if cpu != (Some(self.quota.quota), self.quota.period)
@@ -570,16 +574,16 @@ impl Limits {
     }
 }
 
-struct ResourceCheck<'a> {
+pub(super) struct ResourceCheck<'a> {
     host: &'a HostSample,
     peak: &'a Peak,
-    reserve: u64,
+    pub(super) reserve: u64,
     total: u64,
-    limits: Limits,
+    pub(super) limits: Limits,
 }
 
 impl<'a> ResourceCheck<'a> {
-    fn new(
+    pub(super) fn new(
         host: &'a HostSample,
         peak: &'a Peak,
         policy: VmPolicy,
@@ -629,7 +633,7 @@ impl<'a> ResourceCheck<'a> {
         })
     }
 
-    fn check(&self, controls: &impl HeldControls, hierarchy: &Hierarchy) -> Result<()> {
+    pub(super) fn check(&self, controls: &impl HeldControls, hierarchy: &Hierarchy) -> Result<()> {
         hierarchy.check()?;
         let mut eligible = self.host.online.clone();
         let mut quota = Rate::whole(eligible.count()?);

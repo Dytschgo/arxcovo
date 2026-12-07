@@ -1,3 +1,4 @@
+mod custody;
 mod recovery;
 
 use crate::vm::qemu_distribution::test_linux_distribution;
@@ -143,6 +144,8 @@ enum Fault {
     MissingPolicy,
     NoKvm,
     ForeignProcess,
+    ForeignLeafMember,
+    PreCloneForeignMember,
     ForeignBinding,
     ReplacedImage,
     LeafNeverCreated,
@@ -152,6 +155,9 @@ enum Fault {
     SpawnUnknown,
     CloneNeverCreated,
     WaitBlocked,
+    WaitError,
+    WaitLost,
+    ObserverPending,
     EventsMalformed,
     KillUnknown,
     Exited,
@@ -159,6 +165,7 @@ enum Fault {
     PidReused,
     HiddenProcfs,
     UnitRebound,
+    UnitMismatch,
     AttestUnavailable,
     AttestInvalid,
     MissingOwnerProvenance,
@@ -222,6 +229,8 @@ struct Host {
     issuer: u64,
     report: Option<WorkerReport>,
     leaf_foreign: Cell<bool>,
+    ambiguous_spawn: bool,
+    observer_pending: Cell<bool>,
     retired: Vec<AttemptId>,
 }
 
@@ -270,6 +279,9 @@ impl SupervisorQualifierHost for Host {
         }
         if self.fault(Fault::UnitRebound) {
             scope.invocation = [70; 16];
+        }
+        if self.fault(Fault::UnitMismatch) {
+            scope.unit = "other.service".into();
         }
         Ok(scope)
     }
@@ -336,6 +348,10 @@ impl SupervisorQualifierHost for Host {
         assert_eq!(assets.0, ID);
         assert_eq!(binding, plan().binding());
         assert!(self.kernel.borrow().task.is_none());
+        if self.fault(Fault::PreCloneForeignMember) {
+            self.leaf_foreign.set(true);
+            return Spawn::NeverCreated;
+        }
         self.audit(Effect::Clone, Some(leaf.directory));
         if self.fault(Fault::CloneNeverCreated) {
             return Spawn::NeverCreated;
@@ -349,6 +365,7 @@ impl SupervisorQualifierHost for Host {
         if self.fault(Fault::SpawnUnknown) {
             task.zombie = true;
             self.kernel.borrow_mut().task = Some(task);
+            self.ambiguous_spawn = true;
             return Spawn::Unknown;
         }
         self.kernel.borrow_mut().task = Some(task);
@@ -469,6 +486,10 @@ impl SupervisorQualifierHost for Host {
         if self.fault(Fault::KillUnknown) {
             return Err(Error::Storage);
         }
+        if self.fault(Fault::ForeignLeafMember) {
+            self.kernel.borrow_mut().task.as_mut().unwrap().zombie = true;
+            return Ok(Kill::ForeignMembership);
+        }
         self.audit(Effect::Kill, Some(leaf.directory));
         let mut kernel = self.kernel.borrow_mut();
         let task = kernel.task.as_mut().unwrap();
@@ -486,7 +507,16 @@ impl SupervisorQualifierHost for Host {
         self.leaf_foreign.get()
     }
 
+    fn ready_for_start(&self) -> bool {
+        !self.ambiguous_spawn && !self.observer_pending.get()
+    }
+
     fn retire_quarantined(&mut self, attempt: AttemptId) {
+        if self.fault(Fault::ObserverPending) {
+            self.observer_pending.set(true);
+            return;
+        }
+        self.observer_pending.set(false);
         self.retired.push(attempt);
     }
 
@@ -495,6 +525,12 @@ impl SupervisorQualifierHost for Host {
         let task = self.kernel.borrow().task.unwrap();
         assert_eq!(task.owner_issuer, self.issuer);
         assert_eq!(child.process, task.process);
+        if self.fault(Fault::WaitError) {
+            return Wait::Error;
+        }
+        if self.fault(Fault::WaitLost) {
+            return Wait::LostCustody;
+        }
         if self.fault(Fault::WaitBlocked) || !task.zombie {
             return Wait::Pending;
         }
@@ -644,6 +680,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_capacity(1024)
+    }
+
+    fn with_capacity(capacity: u64) -> Self {
         let mut fixture = Self {
             actor: None,
             observer: None,
@@ -651,15 +691,19 @@ impl Fixture {
             directory: private_temp(),
             issuer: 0,
         };
-        fixture.open();
+        fixture.open_with_capacity(capacity);
         fixture
     }
 
     fn open(&mut self) {
+        self.open_with_capacity(1024);
+    }
+
+    fn open_with_capacity(&mut self, capacity: u64) {
         assert!(self.actor.is_none());
         self.issuer += 1;
         self.actor = Some(
-            Supervisor::open(self.host(), self.storage(), self.directory.path(), 1024).unwrap(),
+            Supervisor::open(self.host(), self.storage(), self.directory.path(), capacity).unwrap(),
         );
     }
 
@@ -670,6 +714,8 @@ impl Fixture {
             issuer: self.issuer,
             report: None,
             leaf_foreign: Cell::new(false),
+            ambiguous_spawn: false,
+            observer_pending: Cell::new(false),
             retired: Vec::new(),
         }
     }
