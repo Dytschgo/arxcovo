@@ -17,6 +17,7 @@ use std::{
 use crate::unix_ffi::storage;
 
 pub(super) mod effects;
+pub(in crate::vm) mod guest;
 pub(super) mod provisioning;
 
 /// Pin an already-open directory for enrollment. Its identity is kept with
