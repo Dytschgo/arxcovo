@@ -367,7 +367,7 @@ impl Drop for LocalAlloc {
     }
 }
 
-pub(crate) struct LocalSecurity(LocalAlloc);
+pub(crate) struct LocalSecurity(*mut core::ffi::c_void);
 
 impl LocalSecurity {
     pub(crate) fn parse(sddl: &str) -> io::Result<Self> {
@@ -382,7 +382,7 @@ impl LocalSecurity {
                 null_mut(),
             )
         })?;
-        Ok(Self(LocalAlloc(descriptor)))
+        Ok(Self(descriptor))
     }
 
     pub(crate) fn sid(text: &str) -> io::Result<Self> {
@@ -390,11 +390,11 @@ impl LocalSecurity {
         let mut sid = null_mut();
         // The NUL-terminated input and the out pointer live through conversion.
         succeeded(unsafe { ConvertStringSidToSidW(text.as_ptr(), &raw mut sid) })?;
-        Ok(Self(LocalAlloc(sid)))
+        Ok(Self(sid))
     }
 
     pub(crate) fn as_ptr(&self) -> *mut c_void {
-        self.0.as_ptr()
+        self.0
     }
 
     fn attributes(&self, inherit: bool) -> io::Result<SECURITY_ATTRIBUTES> {
@@ -403,6 +403,13 @@ impl LocalSecurity {
             lpSecurityDescriptor: self.as_ptr(),
             bInheritHandle: i32::from(inherit),
         })
+    }
+}
+
+impl Drop for LocalSecurity {
+    fn drop(&mut self) {
+        // SAFETY: the conversion transferred this unique LocalAlloc pointer.
+        unsafe { LocalFree(self.0) };
     }
 }
 
