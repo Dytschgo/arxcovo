@@ -101,6 +101,12 @@ pub(crate) use controller::{
 pub(crate) use controller::{AdmittedEffect, OwnedStop};
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) use controller::{ClonePublication, SealedGolden};
+#[cfg(test)]
+pub(crate) use controller::{
+    InstalledCreateAdmission, InstalledCreatePlan, InstalledCreateRequest, InstalledRunAdmission,
+    InstalledRunPlan, InstalledRunRequest, RunSettlement, installed_linux_tests,
+    pre_recover_run_in_tx,
+};
 pub use model::*;
 pub use policy::{Capacity, HostObservation, Resources, VmPolicy};
 pub use reaper::{MonotonicReaperTicks, ReaperTick};

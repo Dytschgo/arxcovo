@@ -17,6 +17,7 @@ fn v14_upgrades_without_inventing_a_namespace_for_legacy_partials() -> Result<()
         )?
         .unwrap();
         compose::settle_backup_failed(db, &intent, "interrupted", true, false, NOW)?;
+        db.execute_batch(crate::store::vm::installed_linux::DROP_V22)?;
         db.execute_batch(crate::store::vm::linux_committed::DROP_V20)?;
         db.execute_batch(crate::store::vm::linux_test::DROP_V19)?;
         db.execute_batch(static_vm::DROP_V18)?;
@@ -1591,4 +1592,99 @@ fn v14_rollback_retry_retention_cap_retire_and_bounded_failed_rows() -> Result<(
         Ok(())
     })?;
     assert_v14_bounded_failed_rows(&store, &target2, gen_id, t)
+}
+
+#[test]
+fn v21_upgrades_to_v22_idempotently_without_inventing_scope_and_keeps_v6_isolated() -> Result<()> {
+    let dir = private_temp();
+    let store = VmStore::open(dir.path(), NOW)?;
+    let (vm_id, before_instances, before_ops) = store.transact(|db| {
+        let tpl = [0x41u8; 16];
+        let vm_id = [0x42u8; 16];
+        db.execute(
+            "INSERT INTO vm_templates(id,guest,recipe_digest,disk_digest,vars_digest,bytes)
+             VALUES(?1,1,?2,?3,?4,4096)",
+            params![tpl, [1u8; 32], [2u8; 32], [3u8; 32]],
+        )?;
+        let act = crate::store::vm::activity(db, "alice", vm_id, crate::vm::Action::Clone, NOW)?;
+        db.execute(
+            "INSERT INTO vm_instances(id,principal,template,state,expires_ms)
+             VALUES(?1,'alice',?2,1,?3)",
+            params![vm_id, tpl, NOW + 3_600_000],
+        )?;
+        crate::store::vm::finish(db, act, crate::vm::Status::Succeeded, NOW, Some(true))?;
+        let instances = count(db, "SELECT count(*) FROM vm_instances", [])?;
+        let ops = count(db, "SELECT count(*) FROM activity", [])?;
+        Ok((vm_id, instances, ops))
+    })?;
+    drop(store);
+
+    // Downgrade to populated v21.
+    let db = open_sqlite(&dir.path().join("activity.sqlite3"))?;
+    db.execute_batch(crate::store::vm::installed_linux::DROP_V22)?;
+    db.pragma_update(None, "user_version", 21)?;
+    drop(db);
+
+    // Upgrade v21 -> v22 and reopen v22 -> v22 twice.
+    for _ in 0..3 {
+        let store = VmStore::open(dir.path(), NOW)?;
+        store.transact(|db| {
+            assert_eq!(count(db, "PRAGMA user_version", [])?, 22);
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+                    []
+                )?,
+                1
+            );
+            assert_eq!(
+                count(db, "SELECT count(*) FROM vm_instances WHERE id=?1", [vm_id])?,
+                before_instances
+            );
+            assert_eq!(count(db, "SELECT count(*) FROM activity", [])?, before_ops);
+            assert_eq!(
+                count(db, "SELECT count(*) FROM installed_linux_enrollments", [])?,
+                0
+            );
+            assert_eq!(
+                count(db, "SELECT count(*) FROM installed_linux_vms", [])?,
+                0
+            );
+            assert_eq!(
+                count(db, "SELECT count(*) FROM installed_linux_outbox", [])?,
+                0
+            );
+            Ok(())
+        })?;
+    }
+
+    // Corrupt v21 migration target rolls back cleanly including user_version.
+    let corrupt_dir = private_temp();
+    let store = VmStore::open(corrupt_dir.path(), NOW)?;
+    drop(store);
+    let db = open_sqlite(&corrupt_dir.path().join("activity.sqlite3"))?;
+    db.execute_batch(crate::store::vm::installed_linux::DROP_V22)?;
+    db.execute_batch("CREATE TABLE installed_linux_vms(bad INTEGER);")?;
+    db.pragma_update(None, "user_version", 21)?;
+    drop(db);
+    assert!(VmStore::open(corrupt_dir.path(), NOW).is_err());
+    let db = open_sqlite(&corrupt_dir.path().join("activity.sqlite3"))?;
+    assert_eq!(count(&db, "PRAGMA user_version", [])?, 21);
+    drop(db);
+
+    // Ordinary service activity v6 store stays isolated with zero installed_linux_* tables.
+    let svc_dir = private_temp();
+    let _svc = crate::store::Activity::open(svc_dir.path())?;
+    let svc_db = open_sqlite(&svc_dir.path().join("activity.sqlite3"))?;
+    assert_eq!(count(&svc_db, "PRAGMA user_version", [])?, 6);
+    assert_eq!(
+        count(
+            &svc_db,
+            "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'installed_linux_%'",
+            []
+        )?,
+        0
+    );
+    Ok(())
 }

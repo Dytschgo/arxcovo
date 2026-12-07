@@ -67,6 +67,16 @@ impl ValidatedLinuxTestVmEnrollment {
         self.uid
     }
 
+    #[cfg(test)]
+    pub(crate) fn primary_gid(&self) -> u32 {
+        self.primary_gid
+    }
+
+    #[cfg(test)]
+    pub(crate) fn principal(&self) -> &str {
+        &self.principal
+    }
+
     pub(crate) fn matches_peer(&self, uid: u32, gid: u32, principal: &str) -> bool {
         (uid, gid) == (self.uid, self.primary_gid) && principal == self.principal
     }

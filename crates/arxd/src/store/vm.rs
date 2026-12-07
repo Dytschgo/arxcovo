@@ -15,6 +15,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 mod artifacts;
 mod connection;
+pub(crate) mod installed_linux;
 mod ledger;
 pub(crate) mod linux_committed;
 pub(crate) mod linux_test;
@@ -36,6 +37,8 @@ pub(crate) mod static_vm;
 #[path = "vm_native.rs"]
 pub(crate) mod native;
 
+#[cfg(test)]
+pub(crate) use artifacts::abandon_inactive;
 pub(crate) use artifacts::{
     abandon_build, abandon_build_with, cancel_untouched_build, created, disk_bytes,
     evidence_matches, fail_untouched_clone, identify, new_id, plan_clone, publish_build,
@@ -52,6 +55,8 @@ pub(crate) use artifacts::{
 };
 #[cfg(test)]
 use connection::open_sqlite;
+#[cfg(test)]
+pub(crate) use connection::{CustodyHandles, open_custody_sqlite};
 pub(crate) use connection::{
     DashboardCatalog, DashboardSnapshot, DashboardVm, VmStore, contended, count, full, headroom,
     require_headroom,
@@ -62,6 +67,8 @@ pub(crate) use ledger::{
 };
 #[cfg(test)]
 pub(crate) use recovery::expiry_claims;
+#[cfg(test)]
+pub(crate) use recovery::record_expired_scoped;
 use recovery::settle_test_operation;
 pub(crate) use recovery::{
     begin_recovery, claim_disposal, cleanup_kinds, cleanup_work, expired_status,
@@ -72,7 +79,7 @@ pub(crate) use recovery::{
 };
 
 // The acceptance ledgers read this declaration from the built source.
-const VM_SCHEMA_VERSION: u32 = 21;
+const VM_SCHEMA_VERSION: u32 = 22;
 
 pub(crate) const MAX_CALLER_PENDING: i64 = 8;
 // One cleanup slot per live instance, shared by expiry and recovery. Cleanup
