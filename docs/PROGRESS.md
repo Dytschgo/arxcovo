@@ -4,7 +4,7 @@ This docs-only batch records PRs #765–#775 since Batch 33 in the requested mer
 
 | PR and exact main merge SHA | Scope and acceptance outcome | Builder / independent review |
 | --- | --- | --- |
-| [#765](https://github.com/Dytschgo/arxcovo/pull/765) `6fe1ba6d` | Dashboard hash-router fix; `known_issue_weight` 53→52. | Codex `gpt-6.2-sol` high / independent Sol R1 PASS (`bbb434ce`) |
+| [#765](https://github.com/Dytschgo/arxcovo/pull/765) `6fe1ba6d` | Dashboard hash-router fix; `known_issue_weight` 53→52. | Codex `gpt-6.1-terra` high / independent Codex Sol `gpt-6.2-sol` high R1 PASS (`bbb434ce`) |
 | [#766](https://github.com/Dytschgo/arxcovo/pull/766) `94618719` | Ratchet E40 `exec-hierarchy-parse`; `mutation_scopes` 40→41; initial hosted kill rate 43/43. | Codex `gpt-6.2-sol` high / independent Sol R2 (`3958EC0F`) and Sol Delta PASS (`927149e4`) |
 | [#767](https://github.com/Dytschgo/arxcovo/pull/767) `83e0afbc` | LH-05/06 Slice F-2a-qualifier Part 1 (Option B split), ADR 0099 Installing-Owner Custody & Recovery Journal; 0 added `unsafe`; 16/16 first-run CI green. Linux/KVM/cgroup2/Sentinel runtime paths **unverified on real hardware**. | `antigravity/gemini-4-neon` high / independent Astra R3 PASS (`6C28CF61`) |
 | [#768](https://github.com/Dytschgo/arxcovo/pull/768) `d19dacad` | Ratchet U Wave 24, `arx-guest/src/platform/windows.rs`; workspace `unsafe_blocks` 1,046→1,029 (−17); file-local 84→65 plus 2 moved test blocks. | Codex `gpt-6.2-sol` high / independent Sol R1 PASS (`87c96bfe`) |
