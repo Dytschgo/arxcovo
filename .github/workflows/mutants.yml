@@ -59,6 +59,7 @@ on:
           - guest-session
           - guest-compose-manifest
           - guest-compose-wire
+          - guest-compose-engine
 permissions:
   contents: read
 concurrency:
