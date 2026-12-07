@@ -115,22 +115,39 @@ pub(super) fn delegation_components(
     Ok(components)
 }
 
-fn is_true_cgroup2_root_mount(mountinfo: &str, mnt_id: u64, major: u32, minor: u32) -> bool {
+fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+fn is_true_cgroup2_root_mount(mountinfo: &[u8], mnt_id: u64, major: u32, minor: u32) -> bool {
     let mut matched = false;
-    for line in mountinfo.lines() {
-        let mut fields = line.split(' ');
-        let Some(id) = fields.next().and_then(|value| value.parse::<u64>().ok()) else {
+    for line in mountinfo.split(|&byte| byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split(|&byte| byte == b' ');
+        let Some(id) = fields.next().and_then(parse_ascii_u64) else {
             return false;
         };
         if id != mnt_id {
             continue;
         }
         let _parent_id = fields.next();
-        let Some((dev_major, dev_minor)) = fields
-            .next()
-            .and_then(|dev| dev.split_once(':'))
-            .and_then(|(maj, min)| Some((maj.parse::<u32>().ok()?, min.parse::<u32>().ok()?)))
-        else {
+        let Some(dev) = fields.next() else {
+            return false;
+        };
+        let Some(colon) = dev.iter().position(|&byte| byte == b':') else {
+            return false;
+        };
+        let Some(dev_major) = parse_ascii_u32(&dev[..colon]) else {
+            return false;
+        };
+        let Some(dev_minor) = parse_ascii_u32(&dev[colon + 1..]) else {
             return false;
         };
         let Some(root) = fields.next() else {
@@ -143,12 +160,15 @@ fn is_true_cgroup2_root_mount(mountinfo: &str, mnt_id: u64, major: u32, minor: u
             return false;
         };
         let Some(fstype) = fields
-            .find(|&field| field == "-")
+            .find(|&field| field == b"-")
             .and_then(|_| fields.next())
         else {
             return false;
         };
-        if matched || (dev_major, dev_minor) != (major, minor) || root != "/" || fstype != "cgroup2"
+        if matched
+            || (dev_major, dev_minor) != (major, minor)
+            || root != b"/"
+            || fstype != b"cgroup2"
         {
             return false;
         }
@@ -157,57 +177,97 @@ fn is_true_cgroup2_root_mount(mountinfo: &str, mnt_id: u64, major: u32, minor: u
     matched
 }
 
-pub(super) fn verify_cgroup_root(root: &File, procfs: &File) -> Result<(), Error> {
-    if fs::fstatfs(root).map_err(|_| Error::Stale)?.f_type != libc::CGROUP2_SUPER_MAGIC
-        || fs::fstatfs(procfs).map_err(|_| Error::Stale)?.f_type != libc::PROC_SUPER_MAGIC
+#[derive(Clone, Copy)]
+struct RootObservation<'a> {
+    root_fs_type: libc::c_long,
+    procfs_fs_type: libc::c_long,
+    root_type: FileType,
+    root_ino: u64,
+    root_mnt_id: u64,
+    root_dev_major: u32,
+    root_dev_minor: u32,
+    parent_mnt_id: u64,
+    parent_ino: u64,
+    controllers_readable: bool,
+    events_absent: bool,
+    mountinfo_truncated: bool,
+    mountinfo: &'a [u8],
+}
+
+fn check_cgroup_root(obs: &RootObservation<'_>) -> Result<(), Error> {
+    if obs.root_fs_type != libc::CGROUP2_SUPER_MAGIC
+        || obs.procfs_fs_type != libc::PROC_SUPER_MAGIC
+        || obs.root_type != FileType::Directory
+        || obs.root_ino == 0
+        || obs.root_mnt_id == 0
+        || (obs.parent_mnt_id == obs.root_mnt_id && obs.parent_ino != obs.root_ino)
+        || !obs.controllers_readable
+        || !obs.events_absent
+        || obs.mountinfo_truncated
+        || !is_true_cgroup2_root_mount(
+            obs.mountinfo,
+            obs.root_mnt_id,
+            obs.root_dev_major,
+            obs.root_dev_minor,
+        )
     {
-        return Err(Error::Stale);
-    }
-    let mask = StatxFlags::TYPE | StatxFlags::INO | StatxFlags::MNT_ID;
-    let root_stat = fs::statx(root, c"", AtFlags::EMPTY_PATH, mask).map_err(|_| Error::Stale)?;
-    if root_stat.stx_mask & mask.bits() != mask.bits()
-        || FileType::from_raw_mode(root_stat.stx_mode.into()) != FileType::Directory
-        || root_stat.stx_ino == 0
-        || root_stat.stx_mnt_id == 0
-    {
-        return Err(Error::Stale);
-    }
-    let parent_stat =
-        fs::statx(root, c"..", AtFlags::SYMLINK_NOFOLLOW, mask).map_err(|_| Error::Stale)?;
-    if parent_stat.stx_mask & mask.bits() != mask.bits()
-        || (parent_stat.stx_mnt_id == root_stat.stx_mnt_id
-            && parent_stat.stx_ino != root_stat.stx_ino)
-    {
-        return Err(Error::Stale);
-    }
-    open_component(root, "cgroup.controllers", OFlags::RDONLY).map_err(|_| Error::Stale)?;
-    if !matches!(
-        open_component(root, "cgroup.events", OFlags::RDONLY),
-        Err(Errno::NOENT)
-    ) {
-        return Err(Error::Stale);
-    }
-    let proc_dir = pid_directory(procfs, rustix::process::getpid()).map_err(|_| Error::Stale)?;
-    let mountinfo = read_text(
-        held(&proc_dir, "mountinfo", OFlags::RDONLY | OFlags::NOFOLLOW)
-            .map_err(|_| Error::Stale)?,
-        MOUNTINFO_LIMIT,
-    )
-    .map_err(|_| Error::Stale)?;
-    if !is_true_cgroup2_root_mount(
-        &mountinfo,
-        root_stat.stx_mnt_id,
-        root_stat.stx_dev_major,
-        root_stat.stx_dev_minor,
-    ) {
         return Err(Error::Stale);
     }
     Ok(())
 }
 
+pub(super) fn verify_cgroup_root(root: &File, procfs: &File) -> Result<(), Error> {
+    let root_fs_type = fs::fstatfs(root).map_err(|_| Error::Stale)?.f_type;
+    let procfs_fs_type = fs::fstatfs(procfs).map_err(|_| Error::Stale)?.f_type;
+    let mask = StatxFlags::TYPE | StatxFlags::INO | StatxFlags::MNT_ID;
+    let root_stat = fs::statx(root, c"", AtFlags::EMPTY_PATH, mask).map_err(|_| Error::Stale)?;
+    let parent_stat =
+        fs::statx(root, c"..", AtFlags::SYMLINK_NOFOLLOW, mask).map_err(|_| Error::Stale)?;
+    if root_stat.stx_mask & mask.bits() != mask.bits()
+        || parent_stat.stx_mask & mask.bits() != mask.bits()
+    {
+        return Err(Error::Stale);
+    }
+    let controllers_readable = open_component(root, "cgroup.controllers", OFlags::RDONLY).is_ok();
+    let events_absent = matches!(
+        open_component(root, "cgroup.events", OFlags::RDONLY),
+        Err(Errno::NOENT)
+    );
+    let proc_dir = pid_directory(procfs, rustix::process::getpid()).map_err(|_| Error::Stale)?;
+    let mountinfo = read_bounded(
+        held(&proc_dir, "mountinfo", OFlags::RDONLY | OFlags::NOFOLLOW)
+            .map_err(|_| Error::Stale)?,
+        MOUNTINFO_LIMIT,
+    )
+    .map_err(|_| Error::Stale)?;
+    check_cgroup_root(&RootObservation {
+        root_fs_type,
+        procfs_fs_type,
+        root_type: FileType::from_raw_mode(root_stat.stx_mode.into()),
+        root_ino: root_stat.stx_ino,
+        root_mnt_id: root_stat.stx_mnt_id,
+        root_dev_major: root_stat.stx_dev_major,
+        root_dev_minor: root_stat.stx_dev_minor,
+        parent_mnt_id: parent_stat.stx_mnt_id,
+        parent_ino: parent_stat.stx_ino,
+        controllers_readable,
+        events_absent,
+        mountinfo_truncated: mountinfo.truncated,
+        mountinfo: &mountinfo.bytes,
+    })
+}
+
 pub(super) fn parent(root: &File, procfs: &File, scope: &Scope) -> Result<File, Error> {
+    parent_with(root, scope, || verify_cgroup_root(root, procfs))
+}
+
+fn parent_with(
+    root: &File,
+    scope: &Scope,
+    verify_root: impl FnOnce() -> Result<(), Error>,
+) -> Result<File, Error> {
     let components = delegation_components(scope)?;
-    verify_cgroup_root(root, procfs)?;
+    verify_root()?;
     let root_key = key(root)?;
     let mut seen = vec![root_key];
     let mut directory = root.try_clone().map_err(|_| Error::Stale)?;
@@ -628,19 +688,112 @@ mod tests {
         scope.unit = "other.service".into();
         assert_eq!(delegation_components(&scope), Err(Error::Stale));
 
-        let mountinfo = "\
-28 22 0:25 / /sys/fs/cgroup rw,nosuid,nodev,noexec shared:4 - cgroup2 cgroup2 rw,nsdelegate\n\
-29 22 0:25 /user.slice /tmp/fake-cgroup rw - cgroup2 cgroup2 rw\n\
-30 22 0:26 / /tmp rw - tmpfs tmpfs rw\n";
-        assert!(is_true_cgroup2_root_mount(mountinfo, 28, 0, 25));
-        assert!(!is_true_cgroup2_root_mount(mountinfo, 29, 0, 25));
-        assert!(!is_true_cgroup2_root_mount(mountinfo, 30, 0, 26));
-        assert!(!is_true_cgroup2_root_mount(mountinfo, 28, 0, 99));
-        assert!(!is_true_cgroup2_root_mount(mountinfo, 99, 0, 25));
+        let mut mountinfo = Vec::new();
+        mountinfo.extend_from_slice(
+            b"31 22 0:27 / /tmp/nonutf8-\xff rw - tmpfs tmpfs rw\n\
+              28 22 0:25 / /sys/fs/my\\040cgroup rw,nosuid,nodev,noexec shared:4 - cgroup2 cgroup2 rw,nsdelegate\n\
+              29 22 0:25 /user.slice /tmp/fake-cgroup rw - cgroup2 cgroup2 rw\n\
+              30 22 0:26 / /tmp rw - tmpfs tmpfs rw\n",
+        );
+        assert!(is_true_cgroup2_root_mount(&mountinfo, 28, 0, 25));
+        assert!(!is_true_cgroup2_root_mount(&mountinfo, 29, 0, 25));
+        assert!(!is_true_cgroup2_root_mount(&mountinfo, 30, 0, 26));
+        assert!(!is_true_cgroup2_root_mount(&mountinfo, 28, 0, 99));
+        assert!(!is_true_cgroup2_root_mount(&mountinfo, 99, 0, 25));
 
-        let duplicate = "\
+        let duplicate = b"\
 28 22 0:25 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n\
 28 22 0:25 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
         assert!(!is_true_cgroup2_root_mount(duplicate, 28, 0, 25));
+    }
+
+    #[test]
+    fn pre_write_parent_distinguishes_true_cgroup2_root_from_subtrees_and_unit_mismatch() {
+        let mountinfo = b"\
+31 22 0:27 / /tmp/nonutf8-\xff rw - tmpfs tmpfs rw\n\
+28 22 0:25 / /sys/fs/my\\040cgroup rw,nosuid,nodev,noexec shared:4 - cgroup2 cgroup2 rw,nsdelegate\n\
+29 22 0:25 /user.slice /tmp/fake-cgroup rw - cgroup2 cgroup2 rw\n";
+        let dir = tempfile::tempdir().unwrap();
+        let candidate_parent = dir.path().join("system.slice").join("arxcovo.service");
+        std::fs::create_dir_all(&candidate_parent).unwrap();
+        let root_fd = File::open(dir.path()).unwrap();
+        let parent_fd = File::open(&candidate_parent).unwrap();
+        let mut scope = Scope {
+            host: [1; 16],
+            boot: [2; 16],
+            policy_generation: 1,
+            unit: "arxcovo.service".into(),
+            invocation: [3; 16],
+            delegation: "system.slice/arxcovo.service".into(),
+            parent: key(&parent_fd).unwrap(),
+            cgroup_namespace: 40,
+            pid_namespace: 50,
+            owner: crate::vm::linux_kvm_worker::Owner {
+                uid: 1000,
+                gid: 1000,
+            },
+            owner_provenance: Some([4; 32]),
+        };
+
+        let genuine = RootObservation {
+            root_fs_type: libc::CGROUP2_SUPER_MAGIC,
+            procfs_fs_type: libc::PROC_SUPER_MAGIC,
+            root_type: FileType::Directory,
+            root_ino: 1,
+            root_mnt_id: 28,
+            root_dev_major: 0,
+            root_dev_minor: 25,
+            parent_mnt_id: 22,
+            parent_ino: 2,
+            controllers_readable: true,
+            events_absent: true,
+            mountinfo_truncated: false,
+            mountinfo,
+        };
+        assert!(parent_with(&root_fd, &scope, || check_cgroup_root(&genuine)).is_ok());
+
+        for rejected in [
+            RootObservation {
+                parent_mnt_id: 28,
+                parent_ino: 99,
+                ..genuine
+            },
+            RootObservation {
+                events_absent: false,
+                ..genuine
+            },
+            RootObservation {
+                root_mnt_id: 29,
+                ..genuine
+            },
+            RootObservation {
+                mountinfo_truncated: true,
+                ..genuine
+            },
+        ] {
+            assert_eq!(
+                parent_with(&root_fd, &scope, || check_cgroup_root(&rejected)).unwrap_err(),
+                Error::Stale
+            );
+        }
+
+        // Inconsistent enrolled unit fails before root verification or mkdirat.
+        scope.unit = "other.service".into();
+        let mut root_checked = false;
+        assert_eq!(
+            parent_with(&root_fd, &scope, || {
+                root_checked = true;
+                check_cgroup_root(&genuine)
+            })
+            .unwrap_err(),
+            Error::Stale
+        );
+        assert!(!root_checked);
+        assert!(
+            std::fs::read_dir(&candidate_parent)
+                .unwrap()
+                .next()
+                .is_none()
+        );
     }
 }

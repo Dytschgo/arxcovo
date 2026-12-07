@@ -451,6 +451,56 @@ async fn pre_clone_foreign_leaf_refuses_as_never_created_without_ambiguous_proce
 
 #[tokio::test]
 async fn inconsistent_unit_and_non_root_cgroup_leave_candidate_parent_untouched() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct PermittedProvider {
+        permits: AtomicUsize,
+        scope: Scope,
+        owner: InstalledOwnerScope,
+    }
+
+    impl ControlFence for PermittedProvider {
+        type Permit<'a> = ();
+
+        fn permit(&self) -> AdmissionResult<()> {
+            self.permits.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    impl InstalledQualifier for PermittedProvider {
+        fn owner_scope(&self) -> Result<InstalledOwnerScope, Error> {
+            Ok(self.owner)
+        }
+        fn journal_scope(&self) -> Result<Scope, Error> {
+            Ok(self.scope.clone())
+        }
+        fn resources(&self, _: &str, _: &Hierarchy, _: Option<&Birth>) -> Result<Resources, Error> {
+            Err(Error::Invalid)
+        }
+        fn assets(&self, _: &Plan) -> Result<AssetEnrollment<'_>, Error> {
+            Err(Error::Invalid)
+        }
+        fn stage_bootstrap(&self, _: Enrollment) -> Result<(), Error> {
+            Err(Error::Invalid)
+        }
+        fn arm_watchdog(&self, _: WorkerBinding, _: &File, _: Instant) -> Result<(), Error> {
+            Err(Error::Invalid)
+        }
+        fn observe_workload(&self, _: &Birth) -> Result<Option<WorkloadSample>, Error> {
+            Err(Error::Invalid)
+        }
+        fn termination_isolated(&self, _: &Birth) -> bool {
+            false
+        }
+        fn reconcile_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
+            Err(Error::Invalid)
+        }
+        fn release_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
+            Err(Error::Invalid)
+        }
+    }
+
     let root = tempfile::tempdir().unwrap();
     let candidate_parent = root.path().join("system.slice").join("arxcovo.service");
     std::fs::create_dir_all(&candidate_parent).unwrap();
@@ -465,17 +515,19 @@ async fn inconsistent_unit_and_non_root_cgroup_leave_candidate_parent_untouched(
         Error::Stale
     );
 
-    let matching = fixture_scope(
-        parent_key,
-        "arxcovo.service",
-        "system.slice/arxcovo.service",
-    );
-    assert_eq!(
-        leaf::parent(&root_fd, &procfs, &matching).unwrap_err(),
-        Error::Stale
-    );
-
-    let mut host = host(&Handle::current(), root.path());
+    let provider = PermittedProvider {
+        permits: AtomicUsize::new(0),
+        owner: fixture_owner_scope(&mismatched),
+        scope: mismatched.clone(),
+    };
+    let mut host = NativeQualifierHost::new(
+        provider,
+        File::open(root.path()).unwrap(),
+        File::open("/proc").unwrap(),
+        OpenOptions::new().write(true).open("/dev/null").unwrap(),
+        Handle::current(),
+    )
+    .unwrap();
     let attempt = AttemptId([0xc2; 16]);
     let limits = Limits {
         pids: 50,
@@ -486,10 +538,7 @@ async fn inconsistent_unit_and_non_root_cgroup_leave_candidate_parent_untouched(
         host.create_leaf(&mismatched, &attempt.leaf(), limits),
         LeafCreation::NeverCreated
     ));
-    assert!(matches!(
-        host.create_leaf(&matching, &attempt.leaf(), limits),
-        LeafCreation::NeverCreated
-    ));
+    assert_eq!(host.enrolled.permits.load(Ordering::Relaxed), 1);
     assert!(
         std::fs::read_dir(&candidate_parent)
             .unwrap()
@@ -503,10 +552,21 @@ async fn quarantine_retirement_waits_for_observer_completion_before_freeing_slot
     use std::io::Read;
 
     let attempt = AttemptId([0xc3; 16]);
-    let Some(child) = terminating_child(attempt) else {
+    let Some(mut child) = terminating_child(attempt) else {
         return;
     };
     let key = test_key(&child);
+    let mut cached = None;
+    let mut wait_done = false;
+    let until = HostInstant::now() + Duration::from_secs(3);
+    let receipt = loop {
+        match reap_child(&mut child, key, &mut cached, &mut wait_done) {
+            Wait::Consumed(reap) => break reap,
+            Wait::Pending if HostInstant::now() < until => thread::yield_now(),
+            _ => panic!("no wait receipt for fixture child"),
+        }
+    };
+    assert!(wait_done);
     let directory = tempfile::tempdir().unwrap();
     let mut host = host(&Handle::current(), directory.path());
     let plan = fixture_plan(attempt);
@@ -532,12 +592,8 @@ async fn quarantine_retirement_waits_for_observer_completion_before_freeing_slot
         stdio: None,
         worker: Some(Observation { result, task }),
         cancel: Shutdown::default(),
-        receipt: Some(Reap {
-            process: key,
-            code: WaitCode::Killed,
-            status: 9,
-        }),
-        wait_done: true,
+        receipt: Some(receipt),
+        wait_done,
         go_sent: true,
     }));
 

@@ -249,7 +249,10 @@ fn pre_clone_foreign_membership_quarantines_without_blocking_spare_capacity() {
 fn inconsistent_enrolled_unit_is_rejected_before_leaf_creation() {
     let mut mismatched = scope();
     mismatched.unit = "other.service".into();
-    assert!(!mismatched.valid());
+    // Historical rows without unit-in-delegation remain decodable, while fresh
+    // admission refuses them before reserving or creating any leaf.
+    assert!(mismatched.valid());
+    assert!(!mismatched.valid_for_new_attempt());
 
     let mut fx = Fixture::new();
     fx.fault(Fault::UnitMismatch);
@@ -261,6 +264,47 @@ fn inconsistent_enrolled_unit_is_rejected_before_leaf_creation() {
     assert_eq!(fx.actor().receipt(ID).unwrap(), None);
     assert!(fx.kernel.borrow().leaf.is_none());
     fx.assert_count(Effect::Create, 0);
+
+    // A previously persisted Reserved row whose unit is absent from delegation
+    // must still decode cleanly, reach conservative charged quarantine on
+    // replay (never Error::Storage), and avoid wedging spare-capacity starts.
+    let mut legacy = Fixture::with_capacity(2048);
+    legacy.start();
+    let mut legacy_record = serde_json::to_value(legacy.record()).unwrap();
+    legacy_record["scope"]["unit"] = serde_json::json!("other.service");
+    let evidence = serde_json::to_string(&legacy_record).unwrap();
+    let db = Connection::open(legacy.host().db).unwrap();
+    db.execute(
+        "UPDATE attempt SET evidence = ?1 WHERE id = ?2",
+        rusqlite::params![evidence, ID.0],
+    )
+    .unwrap();
+    drop(db);
+
+    legacy.actor = None;
+    legacy.observer = None;
+    legacy.open_with_capacity(2048);
+    assert_eq!(legacy.actor().open_attempt().unwrap(), Some(ID));
+    let receipt = legacy.actor().replay(ID).unwrap().unwrap();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+    assert!(legacy.charged());
+    legacy.assert_no_release();
+    assert_eq!(legacy.actor().open_attempt().unwrap(), None);
+
+    let mut next_plan = plan();
+    next_plan.attempt = AttemptId([9; 16]);
+    next_plan.claim = [19; 16];
+    let _observer = legacy
+        .actor()
+        .start(next_plan.clone(), Instant::now() + SETUP)
+        .unwrap();
+    assert_eq!(
+        legacy.actor().open_attempt().unwrap(),
+        Some(next_plan.attempt)
+    );
+    assert_eq!(legacy.actor().receipt(ID).unwrap(), Some(receipt));
+    assert!(legacy.charged());
 }
 
 #[test]

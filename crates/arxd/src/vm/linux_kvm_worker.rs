@@ -79,7 +79,6 @@ impl Scope {
             && component(&self.unit)
             && self.delegation.len() <= 1024
             && self.delegation.split('/').all(component)
-            && self.delegation.split('/').any(|name| name == self.unit)
             && self.parent.mount != 0
             && self.parent.inode != 0
             && self.cgroup_namespace != 0
@@ -90,7 +89,9 @@ impl Scope {
     }
 
     fn valid_for_new_attempt(&self) -> bool {
-        self.valid() && self.owner_provenance.is_some()
+        self.valid()
+            && self.owner_provenance.is_some()
+            && self.delegation.split('/').any(|name| name == self.unit)
     }
 
     pub(super) fn binds(&self, leaf: LeafKey, limits: Limits) -> bool {
