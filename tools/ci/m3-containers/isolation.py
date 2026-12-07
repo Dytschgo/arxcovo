@@ -913,18 +913,17 @@ class Resources:
         self.remember(f"daemon-{instance}", lambda deadline: self.reap_live(launcher, deadline))
         self.wait_socket(node, "/run/c16/owner/socket", (21071, 21070), end, launcher)
 
-    def spawn_live(self, node, action, end, *, reap=None, **stdio):
+    def spawn_live(self, node, action, end, *, reap=None, launch=None, **stdio):
         instance, (unit, invocation, pid), init, _ = self.nodes[node]
-        facts = self.attributed_unit(unit, invocation, end, reap=reap)
+        facts = self.attributed_unit(unit, invocation, end, reap=reap, launch=launch)
         require(facts["MainPID"] == str(pid) and init.is_dir(), "live-unit-attribution")
         if reap is not None:
             remaining(end)
-        return subprocess.Popen([self.root / "bootstrap", "enter", self.id, instance, init.name, action],
-                                env={"PATH": "/usr/bin", "LC_ALL": "C"}, close_fds=True,
-                                start_new_session=reap is not None,
-                                stdin=stdio.get("stdin", subprocess.DEVNULL),
-                                stdout=stdio.get("stdout", subprocess.DEVNULL),
-                                stderr=subprocess.DEVNULL)
+        spawn = subprocess.Popen if launch is None else launch
+        return spawn([self.root / "bootstrap", "enter", self.id, instance, init.name, action],
+                     env={"PATH": "/usr/bin", "LC_ALL": "C"}, close_fds=True,
+                     start_new_session=reap is not None, stdin=stdio.get("stdin", subprocess.DEVNULL),
+                     stdout=stdio.get("stdout", subprocess.DEVNULL), stderr=subprocess.DEVNULL)
 
     @staticmethod
     def reap_live(process, end):
@@ -964,11 +963,11 @@ class Resources:
                 require(process.poll() is None, "live-process-exit")
             time.sleep(min(0.01, remaining(end)))
 
-    def daemon_identity(self, node, end, *, reap=None):
+    def daemon_identity(self, node, end, *, reap=None, launch=None):
         _, (unit, invocation, main), init, _ = self.nodes[node]
         launcher = self.daemons[node]
         require(launcher.poll() is None
-                and self.attributed_unit(unit, invocation, end, reap=reap)["MainPID"] == str(main),
+                and self.attributed_unit(unit, invocation, end, reap=reap, launch=launch)["MainPID"] == str(main),
                 "daemon-unit-attribution")
         launcher_path = Path(f"/proc/{launcher.pid}")
         found = bounded_read(launcher_path / f"task/{launcher.pid}/children", 64).split()

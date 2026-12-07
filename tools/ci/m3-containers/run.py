@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+from concurrent.futures import Future
 from contextlib import closing, contextmanager
 import hashlib
 import json
@@ -15,6 +16,7 @@ import struct
 import stat
 import subprocess
 import sys
+from threading import Event, Thread
 import time
 
 # Python isolated mode removes the script directory from sys.path.
@@ -23,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixture import (ANCHOR_TEST, ENV, HERE, LIVE_TIME, MIB, ROOT, TIME, TOOLS, Refusal, bounded_read, capture,
                      check_host_profiles, file_digest, host_command, load_pins, plain_path, publish_exclusive,
                      require, select_daemon, stage_copy, stage_rootfs, verify_manifest, vet_tools, build_descriptor,
-                     install_live, node_endpoint, open_artifact, remaining, select_anchor_probe)
+                     install_live, kill_group, node_endpoint, open_artifact, remaining, select_anchor_probe)
 from isolation import Resources, check_host_routes, json_rows, stable_rules
 
 REPO = "Dytschgo/arxcovo"
@@ -512,8 +514,8 @@ def activity(path, forwarded):
 
 
 @contextmanager
-def child(resources, node, action, end, *, reap=None, **streams):
-    process = resources.spawn_live(node, action, end, reap=reap, **streams)
+def child(resources, node, action, end, *, reap=None, launch=None, **streams):
+    process = resources.spawn_live(node, action, end, reap=reap, launch=launch, **streams)
     try:
         yield process
     finally:
@@ -546,8 +548,9 @@ def write_fd(fd, payload, end):
             total += count
 
 
-def child_reply(resources, node, action, end, data=b"", limit=256, *, reap=None):
-    with child(resources, node, action, end, reap=reap, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+def child_reply(resources, node, action, end, data=b"", limit=256, *, reap=None, launch=None):
+    with child(resources, node, action, end, reap=reap, launch=launch,
+               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         deadline = min(end, time.monotonic() + 16)
         os.set_blocking(proc.stdin.fileno(), False)
         write_fd(proc.stdin.fileno(), data, deadline)
@@ -562,6 +565,59 @@ def child_reply(resources, node, action, end, data=b"", limit=256, *, reap=None)
             require(len(result) <= limit, "live-command-output")
         require(proc.wait(timeout=remaining(deadline)) == 0, "live-command-exit")
         return bytes(result)
+
+
+def launch_status_helper(resources, end, argv, **options):
+    launched = Future()
+    finished = Future()
+    handoff = Event()
+    adopted = False
+
+    def spawn():
+        try:
+            remaining(end)
+            process = subprocess.Popen(argv, **options)
+        except BaseException as error:
+            launched.set_exception(error)
+            finished.set_result(None)
+            return
+        launched.set_result(process)
+        handoff.wait()
+        try:
+            if not adopted:
+                try:
+                    if process.poll() is None:
+                        kill_group(process)
+                finally:
+                    try:
+                        for stream in (process.stdin, process.stdout, process.stderr):
+                            if stream is not None:
+                                stream.close()
+                    finally:
+                        process.wait()
+        except BaseException as error:
+            finished.set_exception(error)
+        else:
+            finished.set_result(None)
+
+    def reap_launch(cleanup_end):
+        finished.result(timeout=max(0, cleanup_end - time.monotonic()))
+
+    remaining(end)
+    # Retain ownership even if Popen finishes after the activation or cleanup deadline.
+    try:
+        Thread(target=spawn, daemon=False).start()
+    except RuntimeError:
+        raise Refusal("status-launch") from None
+    try:
+        process = launched.result(timeout=remaining(end))
+        remaining(end)
+        adopted = True
+        return process
+    finally:
+        handoff.set()
+        if not adopted:
+            resources.remember("status-launch", reap_launch)
 
 
 @contextmanager
@@ -731,13 +787,16 @@ class Campaign:
         def reap(process):
             self.resources.reap_status_helper(process, end)
 
+        def launch(argv, **options):
+            return launch_status_helper(self.resources, read_end, argv, **options)
+
         try:
             for _ in range(3):
                 if remaining(read_end) <= 0.04:
                     return "unavailable"
                 time.sleep(0.04)
                 remaining(read_end)
-                phase = self.evidence("a", read_end, reap=reap)[0]
+                phase = self.evidence("a", read_end, reap=reap, launch=launch)[0]
                 remaining(read_end)
                 if phase == 4:
                     return "returned-to-4"

@@ -11,6 +11,7 @@ import stat
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import get_ident
 from types import SimpleNamespace
 import time
 import unittest
@@ -1704,18 +1705,25 @@ class ReconnectDiagnostics(unittest.TestCase):
                      patch.object(run.time, "sleep", side_effect=sleep), \
                      patch.object(campaign, "evidence", side_effect=late_evidence) as sample:
                     self.assertEqual(campaign.reconnect_phase_recovery(60.0), "unavailable")
-                self.assertEqual(sample.call_args_list, [call("a", 0.2 - 0.02, reap=ANY)] if overrun == "read" else [])
+                self.assertEqual(sample.call_args_list,
+                                 [call("a", 0.2 - 0.02, reap=ANY, launch=ANY)] if overrun == "read" else [])
 
     def test_stalled_followup_kills_and_reaps_within_both_deadlines(self):
         for budget in (60.0, 0.1):
-            for stalled_at in ("identity", "spawn", "status"):
+            for stalled_at in ("identity", "entry-attribution", "status"):
                 with self.subTest(budget=budget, stalled_at=stalled_at):
                     self.check_stalled_followup(budget, stalled_at, reap_delay=0.01)
 
     def test_followup_defers_reaping_when_sigkill_exit_outlasts_budget(self):
         self.check_stalled_followup(0.1, "status", reap_delay=0.03)
 
-    def check_stalled_followup(self, budget, stalled_at, *, reap_delay):
+    def test_followup_times_out_stalled_popen_and_reaps_late_child(self):
+        for budget in (60.0, 0.1):
+            for stalled_at in ("identity", "entry-attribution", "status"):
+                with self.subTest(budget=budget, stalled_at=stalled_at):
+                    self.check_stalled_followup(budget, stalled_at, reap_delay=0.01, launch_delay=0.25)
+
+    def check_stalled_followup(self, budget, stalled_at, *, reap_delay, launch_delay=0):
         identity = {"repo": run.REPO, "head": "0" * 40, "run": "1", "attempt": "1"}
         resources = isolation.Resources(identity, fixture.load_pins(), fixture.TOOLS, live=True)
         unit, invocation, main = "fixture-a2.service", "invocation", 2468
@@ -1732,12 +1740,45 @@ class ReconnectDiagnostics(unittest.TestCase):
         completed = Mock()
         completed.wait.return_value = 0
         commands, sessions, waits, kills = [], [], [], []
-        stop_index = {"identity": 0, "spawn": 1, "status": 2}[stalled_at]
+        stop_index = {"identity": 0, "entry-attribution": 1, "status": 2}[stalled_at]
+        activated_on = get_ident()
+        constructor_entered, release_constructor = run.Event(), run.Event()
+        workers, future_waits = [], []
+        real_thread, real_result = run.Thread, run.Future.result
+        started_launch = None
+
+        def thread(**options):
+            worker = real_thread(**options)
+            workers.append(worker)
+            return worker
+
+        def future_result(future, *, timeout):
+            index = len(future_waits)
+            future_waits.append(timeout)
+            if launch_delay and index == stop_index:
+                self.assertTrue(constructor_entered.wait(timeout=5))
+                run.time.sleep(timeout)
+                raise TimeoutError
+            if launch_delay and index == stop_index + 1:
+                # Cleanup begins after activation has returned. Only then finish Popen.
+                run.time.sleep(started_launch + launch_delay - run.time.monotonic())
+                release_constructor.set()
+            return real_result(future, timeout=5)
 
         def popen(argv, *, start_new_session=False, **_options):
+            nonlocal started_launch
             commands.append(Path(argv[0]).name)
             sessions.append(start_new_session)
-            return stalled if len(commands) == stop_index + 1 else completed
+            if len(commands) != stop_index + 1:
+                return completed
+            if launch_delay:
+                started_launch = run.time.monotonic()
+                constructor_entered.set()
+                if get_ident() == activated_on:
+                    run.time.sleep(launch_delay)
+                else:
+                    self.assertTrue(release_constructor.wait(timeout=5))
+            return stalled
 
         def select_capture(timeout):
             if len(commands) == stop_index + 1:
@@ -1752,9 +1793,15 @@ class ReconnectDiagnostics(unittest.TestCase):
         def kill(pid, signum):
             kills.append((pid, signum, run.time.monotonic()))
 
-        def wait(timeout):
+        def wait(timeout=None):
             started = run.time.monotonic()
             until_exit = max(0, kills[0][2] + reap_delay - started) if kills else float("inf")
+            if timeout is None:
+                self.assertTrue(kills)
+                run.time.sleep(until_exit)
+                waits.append((started, None, run.time.monotonic()))
+                stalled.poll.return_value = -9
+                return -9
             run.time.sleep(min(timeout, until_exit))
             waits.append((started, timeout, run.time.monotonic()))
             if until_exit > timeout:
@@ -1771,12 +1818,19 @@ class ReconnectDiagnostics(unittest.TestCase):
              patch.object(isolation, "bounded_read", side_effect=lambda path, _limit: proc_files[path.name]), \
              patch.object(isolation, "check_security_status"), patch.object(type(resources.root), "stat", return_value=stat_facts), \
              patch.object(run.subprocess, "Popen", side_effect=popen), \
+             patch.object(run, "Thread", side_effect=thread), patch.object(run.Future, "result", future_result), \
              patch.object(fixture.selectors, "DefaultSelector", return_value=nullcontext(selector)), \
              patch.object(run.os, "read", side_effect=[facts, b"", facts, b""]), \
              patch.object(run.os, "set_blocking"), patch.object(run.os, "killpg", side_effect=kill, create=True), \
              patch.object(fixture.signal, "SIGKILL", 9, create=True), \
              patch.object(run.select, "select", side_effect=select_status):
-            receipt, _samples = self.observe(3, None, budget=budget, resources=resources)
+            try:
+                receipt, _samples = self.observe(3, None, budget=budget, resources=resources)
+            finally:
+                release_constructor.set()
+                for worker in workers:
+                    worker.join(timeout=5)
+                    self.assertFalse(worker.is_alive())
 
         self.assert_reconnect_failure(receipt, 3, recovery="unavailable")
         self.assertEqual(receipt["cleanup"], "confirmed")
@@ -1785,6 +1839,18 @@ class ReconnectDiagnostics(unittest.TestCase):
         cutoff = start + min(budget, 0.2)
         self.assertLessEqual(receipt["durations_seconds"]["activation"], cutoff)
         self.assertTrue(all(sessions))
+        if launch_delay:
+            self.assertAlmostEqual(started_launch, start + 0.04)
+            self.assertAlmostEqual(started_launch + future_waits[stop_index], cutoff - 0.02)
+            self.assertAlmostEqual(kills[0][2], started_launch + launch_delay)
+            self.assertEqual(kills[0][:2], (stalled.pid, 9))
+            self.assertEqual(stalled.poll(), -9)
+            self.assertEqual(len(waits), 1)
+            self.assertIsNone(waits[0][1])
+            self.assertEqual([label for label, _action in resources.cleanup_stack], ["status-launch"])
+            stalled.stdin.close.assert_called_once()
+            stalled.stdout.close.assert_called_once()
+            return
         self.assertAlmostEqual(kills[0][2], cutoff - 0.02)
         self.assertEqual(kills[0][:2], (stalled.pid, 9))
         self.assertAlmostEqual(waits[0][0] + waits[0][1], cutoff)

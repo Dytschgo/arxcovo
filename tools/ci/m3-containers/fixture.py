@@ -185,12 +185,13 @@ def kill_group(process):
         process.kill()
 
 
-def capture(argv, end, *, env=ENV, limit=65536, statuses=(0,), reap=None):
+def capture(argv, end, *, env=ENV, limit=65536, statuses=(0,), reap=None, launch=None):
     """Read bounded output without logging user-controlled environment or stdout."""
     if reap is not None:
         remaining(end)
-    child = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, start_new_session=True)
+    spawn = subprocess.Popen if launch is None else launch
+    child = spawn(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT, start_new_session=True)
     try:
         result = bytearray()
         with selectors.DefaultSelector() as selector:
