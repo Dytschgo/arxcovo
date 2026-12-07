@@ -205,3 +205,6 @@ fn line(out: &mut String, args: std::fmt::Arguments<'_>) {
     let _ = out.write_fmt(args);
     out.push('\n');
 }
+
+#[cfg(test)]
+mod tests;
