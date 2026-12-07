@@ -394,14 +394,15 @@ fn group_array_checks_each_sid_against_the_returned_buffer() {
     }
 }
 
+struct Cleanup(PathBuf);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn checked_file_distinguishes_files_and_directories_on_live_handles() {
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
     let path = std::env::temp_dir().join(format!("arx-ffi-readonly-{}", std::process::id()));
     std::fs::create_dir(&path).unwrap();
     let _cleanup = Cleanup(path.clone());
@@ -431,4 +432,41 @@ fn checked_file_distinguishes_files_and_directories_on_live_handles() {
         path.symlink_metadata().unwrap_err().kind(),
         io::ErrorKind::NotFound
     );
+}
+
+#[test]
+fn checked_file_pins_file_and_directory_against_delete_access() {
+    use windows_sys::Win32::{
+        Foundation::ERROR_SHARING_VIOLATION, Storage::FileSystem::FILE_SHARE_DELETE,
+    };
+
+    let root = std::env::temp_dir().join(format!("arx-ffi-pin-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let file = root.join("entry.txt");
+    std::fs::write(&file, b"fixture").unwrap();
+
+    for (path, directory) in [(&file, false), (&root, true)] {
+        let name = wide_path(path).unwrap();
+        let open = |access| {
+            open_existing(
+                &name,
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                HandleInheritance::Disabled,
+            )
+        };
+        // The fixture permits DELETE access when no checked handle is live.
+        drop(open(DELETE).unwrap());
+        let pin = checked_file(path, directory).unwrap();
+        drop(open(FILE_READ_DATA).unwrap());
+        assert_eq!(
+            open(DELETE).err().and_then(|error| error.raw_os_error()),
+            Some(ERROR_SHARING_VIOLATION.cast_signed()),
+            "DELETE access must be refused while the path is pinned (directory={directory})"
+        );
+        drop(pin);
+        drop(open(DELETE).unwrap());
+    }
 }

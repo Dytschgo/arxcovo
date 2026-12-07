@@ -825,10 +825,12 @@ const FILE_MUTATION: u32 = FILE_WRITE_DATA
 
 fn checked_file(path: &Path, directory: bool) -> io::Result<OwnedHandle> {
     let path = wide_path(path)?;
-    // Open the reparse point itself without requesting delete sharing.
+    // Open the reparse point itself. A metadata-only open does not enforce
+    // delete sharing on NTFS. FILE_READ_DATA is FILE_LIST_DIRECTORY for
+    // directories and makes the no-delete share mode effective for both.
     let file = open_existing(
         &path,
-        READ_CONTROL | FILE_READ_ATTRIBUTES,
+        READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_READ_DATA,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
         HandleInheritance::Disabled,
