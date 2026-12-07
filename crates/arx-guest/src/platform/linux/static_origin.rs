@@ -106,14 +106,7 @@ fn ensure_ca(dir: BorrowedFd<'_>, name: &str) -> io::Result<OwnedFd> {
     let staging = private_subdir(dir, STAGING, ROOT_UID, true)?;
     // Recover the exclusively named, private staging slot after a partial
     // first boot. The committed CA directory is never replaced.
-    for name in ["ca.key", "ca.pem"] {
-        let leaf = component(name)?;
-        if unsafe { libc::unlinkat(staging.as_raw_fd(), leaf.as_ptr(), 0) } != 0
-            && io::Error::last_os_error().kind() != io::ErrorKind::NotFound
-        {
-            return Err(io::Error::last_os_error());
-        }
-    }
+    clear_staged_ca(staging.as_fd())?;
     call(
         OPENSSL,
         &[
@@ -144,6 +137,28 @@ fn ensure_ca(dir: BorrowedFd<'_>, name: &str) -> io::Result<OwnedFd> {
         private_file(staging.as_fd(), name, 4096)?.sync_all()?;
     }
     File::from(staging).sync_all()?;
+    publish_staged_ca(dir)?;
+    File::from(dir.try_clone_to_owned()?).sync_all()?;
+    private_subdir(dir, "origin-ca", ROOT_UID, false)
+}
+
+fn clear_staged_ca(staging: BorrowedFd<'_>) -> io::Result<()> {
+    for leaf in [c"ca.key", c"ca.pem"] {
+        // SAFETY: staging stays open and leaf is a static, NUL-terminated
+        // basename. Zero flags unlink the leaf without following a symlink.
+        if unsafe { libc::unlinkat(staging.as_raw_fd(), leaf.as_ptr(), 0) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn publish_staged_ca(dir: BorrowedFd<'_>) -> io::Result<()> {
+    // SAFETY: dir stays open and both paths are static, NUL-terminated
+    // basenames. The atomic no-replace flag protects any existing CA.
     if unsafe {
         libc::renameat2(
             dir.as_raw_fd(),
@@ -156,8 +171,7 @@ fn ensure_ca(dir: BorrowedFd<'_>, name: &str) -> io::Result<OwnedFd> {
     {
         return Err(io::Error::last_os_error());
     }
-    File::from(dir.try_clone_to_owned()?).sync_all()?;
-    private_subdir(dir, "origin-ca", ROOT_UID, false)
+    Ok(())
 }
 
 fn provision(
@@ -375,4 +389,54 @@ fn config_has_the_static_loopback_forward_target_and_boot_witness() {
     assert_eq!(parse_generation(&"02".repeat(16)).unwrap(), [2; 16]);
     assert!(parse_generation(&"00".repeat(16)).is_err());
     assert!(parse_generation(&"FF".repeat(16)).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn ca_staging_recovery_and_publication_preserve_existing_entries() -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("arx-ca-staging-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path)?;
+    let scratch = Scratch(path);
+    let dir = File::open(&scratch.0)?;
+    let stage = scratch.0.join("origin-ca-stage");
+    let published = scratch.0.join("origin-ca");
+    fs::create_dir(&stage)?;
+    let staging = File::open(&stage)?;
+    let outside = scratch.0.join("keep");
+    fs::write(&outside, b"outside")?;
+    symlink(&outside, stage.join("ca.key"))?;
+    fs::create_dir(stage.join("ca.pem"))?;
+    assert_eq!(
+        clear_staged_ca(staging.as_fd()).unwrap_err().raw_os_error(),
+        Some(libc::EISDIR)
+    );
+    assert_eq!(
+        stage.join("ca.key").symlink_metadata().unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(fs::read(&outside)?, b"outside");
+    fs::remove_dir(stage.join("ca.pem"))?;
+    clear_staged_ca(staging.as_fd())?;
+    fs::write(stage.join("ca.pem"), b"fresh")?;
+
+    fs::create_dir(&published)?;
+    assert_eq!(
+        publish_staged_ca(dir.as_fd()).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(stage.join("ca.pem"))?, b"fresh");
+    fs::remove_dir(&published)?;
+    publish_staged_ca(dir.as_fd())?;
+    assert_eq!(fs::read(published.join("ca.pem"))?, b"fresh");
+    assert!(!stage.exists());
+    Ok(())
 }

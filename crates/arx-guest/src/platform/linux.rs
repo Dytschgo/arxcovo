@@ -19,9 +19,8 @@ mod docker_trial;
 mod static_origin;
 
 use compose_runtime::{
-    DockerRunner, OPERATION_DRAIN, ROOT_UID, component, compose_finalized, is_tmpfs, open_at,
-    private_subdir, qualify_compose, replace_at, verify_engine, verify_private_dir,
-    walk_owned_dirs,
+    DockerRunner, OPERATION_DRAIN, ROOT_UID, compose_finalized, is_tmpfs, open_at, private_subdir,
+    qualify_compose, replace_at, verify_engine, verify_private_dir, walk_owned_dirs,
 };
 
 const PORT: &str = "org.arxcovo.agent.0";
@@ -97,15 +96,43 @@ fn open_port() -> io::Result<File> {
         return Err(invalid());
     }
     verify_port_name(opened.rdev())?;
-    // SAFETY: the open File owns this descriptor for both fcntl calls.
-    unsafe {
-        let fd = port.as_raw_fd();
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags == -1 || libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) == -1 {
-            return Err(io::Error::last_os_error());
-        }
-    }
+    set_blocking(port.as_fd())?;
     Ok(port)
+}
+
+#[derive(Clone, Copy)]
+enum FcntlInt {
+    GetStatusFlags,
+    SetStatusFlags(libc::c_int),
+    GetPipeCapacity,
+}
+
+fn fcntl_int(fd: BorrowedFd<'_>, request: FcntlInt) -> io::Result<libc::c_int> {
+    let (command, argument) = match request {
+        FcntlInt::GetStatusFlags => (libc::F_GETFL, None),
+        FcntlInt::SetStatusFlags(flags) => (libc::F_SETFL, Some(flags)),
+        FcntlInt::GetPipeCapacity => (libc::F_GETPIPE_SZ, None),
+    };
+    // SAFETY: the borrowed descriptor stays open. The enum selects the
+    // command and its variadic ABI together: no argument for either getter,
+    // and a promoted C int for F_SETFL.
+    let result = unsafe {
+        match argument {
+            Some(value) => libc::fcntl(fd.as_raw_fd(), command, value),
+            None => libc::fcntl(fd.as_raw_fd(), command),
+        }
+    };
+    if result == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(result)
+    }
+}
+
+fn set_blocking(fd: BorrowedFd<'_>) -> io::Result<()> {
+    let flags = fcntl_int(fd, FcntlInt::GetStatusFlags)?;
+    fcntl_int(fd, FcntlInt::SetStatusFlags(flags & !libc::O_NONBLOCK))?;
+    Ok(())
 }
 
 fn verify_port_name(device: libc::dev_t) -> io::Result<()> {
@@ -606,8 +633,8 @@ impl PreparedScript {
             return Err(invalid());
         }
         let (input, mut writer) = io::pipe()?;
-        // SAFETY: writer owns the pipe descriptor. F_GETPIPE_SZ takes no argument.
-        let capacity = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETPIPE_SZ) };
+        let capacity =
+            fcntl_int(writer.as_fd(), FcntlInt::GetPipeCapacity).map_err(|_| invalid())?;
         if !usize::try_from(capacity).is_ok_and(|capacity| capacity >= script.len()) {
             return Err(invalid());
         }
@@ -1104,10 +1131,38 @@ fn invalid() -> io::Error {
 
 #[cfg(test)]
 mod ffi_tests {
-    use std::io;
-    use std::os::fd::AsFd;
+    use super::*;
 
-    use super::{KillTarget, ReapOwner, SigchldAction, send_sigkill};
+    #[test]
+    fn set_blocking_clears_only_nonblocking_status() -> io::Result<()> {
+        let file = OpenOptions::new()
+            .append(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/null")?;
+        let flags = fcntl_int(file.as_fd(), FcntlInt::GetStatusFlags)?;
+        let expected = libc::O_APPEND | libc::O_NONBLOCK;
+        assert_eq!(flags & expected, expected);
+        set_blocking(file.as_fd())?;
+        assert_eq!(
+            fcntl_int(file.as_fd(), FcntlInt::GetStatusFlags)?,
+            flags & !libc::O_NONBLOCK
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pipe_capacity_is_positive_and_reports_non_pipe_errors() -> io::Result<()> {
+        let (_reader, writer) = io::pipe()?;
+        assert!(fcntl_int(writer.as_fd(), FcntlInt::GetPipeCapacity)? > 0);
+        let file = File::open("/dev/null")?;
+        assert_eq!(
+            fcntl_int(file.as_fd(), FcntlInt::GetPipeCapacity)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EBADF)
+        );
+        Ok(())
+    }
 
     #[test]
     fn reap_owner_requires_default_sigchld_and_waitable_children() {
