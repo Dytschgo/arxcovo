@@ -35,8 +35,8 @@ fn create_local_pipe(
     });
     // SAFETY: the name is NUL-terminated, and the optional attributes refer to
     // a live security descriptor. A successful call transfers one owned handle.
-    handle(unsafe {
-        CreateNamedPipeW(
+    unsafe {
+        handle(CreateNamedPipeW(
             name.as_ptr(),
             access | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_REJECT_REMOTE_CLIENTS,
@@ -45,8 +45,8 @@ fn create_local_pipe(
             input_capacity,
             0,
             security.as_ref().map_or(null(), from_ref),
-        )
-    })
+        ))
+    }
 }
 
 /// Private stdin pipe. Only `client` (the service SID in production, never the

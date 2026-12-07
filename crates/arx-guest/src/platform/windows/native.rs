@@ -29,8 +29,19 @@ pub(super) fn succeeded(ok: i32) -> io::Result<()> {
     }
 }
 
-pub(super) fn handle(raw: HANDLE) -> io::Result<OwnedHandle> {
-    acquire(HandleSource::Returned(raw), HandleInheritance::Disabled)
+/// Adopts a handle returned by Win32, or captures the last OS error for a failure sentinel.
+///
+/// # Safety
+/// Unless `raw` is null or `INVALID_HANDLE_VALUE`, it must be a live handle
+/// that can be closed with `CloseHandle`. The caller transfers sole ownership
+/// and must relinquish responsibility for closing the handle.
+pub(super) unsafe fn handle(raw: HANDLE) -> io::Result<OwnedHandle> {
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        Err(io::Error::last_os_error())
+    } else {
+        // SAFETY: the caller transferred exclusive CloseHandle ownership.
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
 }
 
 pub(super) fn inheritable() -> SECURITY_ATTRIBUTES {
@@ -48,7 +59,6 @@ pub(super) enum HandleInheritance {
 }
 
 enum HandleSource<'a> {
-    Returned(HANDLE),
     File {
         name: &'a [u16],
         access: u32,
@@ -60,7 +70,6 @@ enum HandleSource<'a> {
 
 fn acquire(source: HandleSource<'_>, inheritance: HandleInheritance) -> io::Result<OwnedHandle> {
     let name = match source {
-        HandleSource::Returned(_) => None,
         HandleSource::File { name, .. } => Some(name),
         HandleSource::Event(name) => name,
     };
@@ -72,12 +81,10 @@ fn acquire(source: HandleSource<'_>, inheritance: HandleInheritance) -> io::Resu
 
     // SAFETY: any supplied name is NUL-terminated. The optional security
     // attributes have a null descriptor and stay live across the call. Both
-    // constructors return CloseHandle-owned handles on success. Callers of
-    // handle transfer that same ownership through Returned. Reject both
-    // failure sentinels before transferring ownership to OwnedHandle.
+    // constructors return a new CloseHandle-owned handle or a failure sentinel.
+    // Ownership of a successful result transfers directly to handle.
     unsafe {
         let raw = match source {
-            HandleSource::Returned(raw) => raw,
             HandleSource::File {
                 name,
                 access,
@@ -96,11 +103,7 @@ fn acquire(source: HandleSource<'_>, inheritance: HandleInheritance) -> io::Resu
                 CreateEventW(security, 1, 0, name.map_or(null(), <[u16]>::as_ptr))
             }
         };
-        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(OwnedHandle::from_raw_handle(raw))
-        }
+        handle(raw)
     }
 }
 
@@ -253,12 +256,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn acquire_rejects_both_win32_failure_sentinels() {
-        assert!(handle(null_mut()).is_err());
-        assert!(handle(INVALID_HANDLE_VALUE).is_err());
-    }
-
-    #[test]
     fn acquire_preserves_file_open_and_error_semantics() {
         let path = std::env::current_exe().unwrap();
         let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -279,8 +276,15 @@ mod tests {
     }
 
     #[test]
-    fn readopted_event_can_be_signaled_and_waited_on() {
-        let ready = handle(event().unwrap().into_raw_handle()).unwrap();
+    fn raw_adoption_rejects_failure_sentinels_and_owns_the_event() {
+        let raw = event().unwrap().into_raw_handle();
+        // SAFETY: the first two inputs are failure sentinels. into_raw_handle
+        // has relinquished sole ownership of the third input.
+        let [null, invalid, ready] =
+            [null_mut(), INVALID_HANDLE_VALUE, raw].map(|raw| unsafe { handle(raw) });
+        assert!(null.is_err());
+        assert!(invalid.is_err());
+        let ready = ready.unwrap();
         let cancel = event().unwrap();
         let poll = || wait_for(ready.as_handle(), cancel.as_handle(), Some(Instant::now()));
         assert_eq!(poll().unwrap(), Wait::Deadline);

@@ -376,9 +376,9 @@ fn capture_powershell(
     }
     let path = wide_path(&work.join("diagnostic-output.txt")).unwrap();
     // SAFETY: test-owned file in the request directory; inherited only through
-    // the explicit handle list. Windows removes it after the last handle closes.
-    let output = match handle(unsafe {
-        CreateFileW(
+    // the explicit handle list. The successful open transfers one owned handle.
+    let opened = unsafe {
+        handle(CreateFileW(
             path.as_ptr(),
             GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
             FILE_SHARE_READ | FILE_SHARE_DELETE,
@@ -386,8 +386,9 @@ fn capture_powershell(
             CREATE_NEW,
             FILE_FLAG_DELETE_ON_CLOSE,
             null_mut(),
-        )
-    }) {
+        ))
+    };
+    let output = match opened {
         Ok(output) => output,
         Err(error) => return format!("output file OS error {:?}", error.raw_os_error()),
     };
@@ -530,18 +531,13 @@ fn object_access(
 
 fn open_for_security(path: &Path) -> io::Result<OwnedHandle> {
     let name = wide_path(path)?;
-    // SAFETY: fixed system path, metadata-only access.
-    handle(unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            READ_CONTROL | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            null_mut(),
-        )
-    })
+    open_existing(
+        &name,
+        READ_CONTROL | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        HandleInheritance::Disabled,
+    )
 }
 
 struct DiagnosticKey(windows_sys::Win32::System::Registry::HKEY);

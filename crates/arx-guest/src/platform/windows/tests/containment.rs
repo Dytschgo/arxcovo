@@ -542,9 +542,15 @@ fn held_descendant(job: &Job, parent: &Child) -> OwnedHandle {
             .expect("descendant in Job"),
     )
     .expect("pid fits in u32");
-    let process =
-        handle(unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
-            .unwrap();
+    // SAFETY: OpenProcess returns a fresh, non-inheritable handle on success.
+    let process = unsafe {
+        handle(OpenProcess(
+            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        ))
+    }
+    .unwrap();
     assert!(job.contains(&process).unwrap());
     assert!(!signaled(process.as_handle(), 0).unwrap());
     process
