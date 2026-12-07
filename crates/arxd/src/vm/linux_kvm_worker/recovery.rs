@@ -11,9 +11,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavio
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AttemptId, Cause, ChannelError, Disposition, Error, ExecIdentity, LeafBinding, LeafKey, Plan,
-    ProcessKey, ProcessState, Ready, Reap, Receipt, Scope, Supervisor, SupervisorQualifierHost,
-    Token, WaitCode,
+    AttemptId, Cause, ChannelError, Disposition, Error, ExecIdentity, JournalAuthority, Kill,
+    LeafBinding, LeafKey, LeafOccupancy, Plan, ProcessKey, ProcessState, Ready, Reap, Receipt,
+    Scope, Supervisor, SupervisorQualifierHost, Token, WaitCode,
 };
 
 const SCHEMA_VERSION: i64 = 1;
@@ -130,6 +130,15 @@ pub(super) struct Record {
     revision: i64,
     terminal: Option<Terminal>,
     cleanup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_release_intent: Option<Token>,
+    /// Issuer generation that entered same-boot leaf classification. If a
+    /// different issuer later takes over on the same boot before terminal
+    /// commit, interrupted classification cannot clear the charge and must
+    /// quarantine. Authenticated prior-boot recovery still reconciles via
+    /// `Proof::NewBoot`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_issuer: Option<i64>,
 }
 
 impl Record {
@@ -153,6 +162,14 @@ impl Record {
             revision: 1,
             terminal: None,
             cleanup: false,
+            boot_release_intent: None,
+            recovery_issuer: None,
+        }
+    }
+
+    pub(super) fn mark_same_boot_recovery(&mut self) {
+        if self.recovery_issuer.is_none() && self.boot_release_intent.is_none() {
+            self.recovery_issuer = Some(self.issuer);
         }
     }
 
@@ -261,6 +278,12 @@ impl Record {
     fn valid(&self) -> bool {
         self.scope.valid()
             && self.plan.valid()
+            && self
+                .boot_release_intent
+                .is_none_or(|boot| boot != [0; 16] && boot != self.scope.boot)
+            && self
+                .recovery_issuer
+                .is_none_or(|issuer| issuer > 0 && issuer <= self.issuer)
             && self.issuer > 0
             && self.revision > 0
             && self
@@ -316,6 +339,19 @@ impl Record {
         {
             return false;
         }
+        if terminal.revision == self.revision
+            && self
+                .recovery_issuer
+                .is_some_and(|issuer| issuer != self.issuer)
+            && terminal.disposition != Disposition::Quarantined
+            && !matches!(
+                (terminal.disposition, terminal.proof),
+                (Disposition::RecoveredRelease, Proof::NewBoot(boot))
+                    if self.boot_release_intent == Some(boot)
+            )
+        {
+            return false;
+        }
         match (terminal.disposition, terminal.proof) {
             (Disposition::Quarantined, Proof::Unresolved) => true,
             (Disposition::Qualified, Proof::Live) => self.proves_qualification(),
@@ -332,10 +368,43 @@ impl Record {
                     && (terminal.proof != Proof::PriorReap || self.reap.is_some())
             }
             (Disposition::RecoveredRelease, Proof::NewBoot(boot)) => {
-                boot != [0; 16] && boot != self.scope.boot
+                boot != [0; 16]
+                    && boot != self.scope.boot
+                    && if self.recovery_issuer.is_some() {
+                        self.boot_release_intent == Some(boot)
+                    } else {
+                        self.boot_release_intent.is_none_or(|intent| intent == boot)
+                    }
             }
             _ => false,
         }
+    }
+
+    fn valid_transition(&self, prior: &Self, generation: i64) -> bool {
+        if prior.plan != self.plan
+            || prior.scope != self.scope
+            || prior.revision.checked_add(1) != Some(self.revision)
+            || self.issuer != generation
+            || prior
+                .recovery_issuer
+                .is_some_and(|issuer| self.recovery_issuer != Some(issuer))
+            || prior
+                .terminal
+                .is_some_and(|terminal| self.terminal != Some(terminal))
+            || !self.valid()
+        {
+            return false;
+        }
+        if let Some(Terminal {
+            proof: Proof::NewBoot(boot),
+            ..
+        }) = self.terminal
+            && prior.terminal.is_none()
+        {
+            return prior.boot_release_intent == Some(boot)
+                && self.boot_release_intent == Some(boot);
+        }
+        true
     }
 
     fn live_release(&self) -> bool {
@@ -386,8 +455,44 @@ pub(super) enum CommitFault {
     AfterUnreadable,
 }
 
+pub(super) struct JournalStore<J> {
+    inner: Journal,
+    authority: J,
+}
+
+impl<J: JournalAuthority> JournalStore<J> {
+    pub(super) fn open(authority: J, directory: &Path) -> Result<Self, Error> {
+        let inner = {
+            let _permit = authority.journal_permit(directory)?;
+            Journal::open(directory)?
+        };
+        Ok(Self { inner, authority })
+    }
+
+    pub(super) fn read_access<T>(
+        &self,
+        operation: impl FnOnce(&Journal) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let _permit = self.authority.journal_permit(&self.inner.directory)?;
+        operation(&self.inner)
+    }
+
+    pub(super) fn write_access<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Journal) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let _permit = self.authority.journal_permit(&self.inner.directory)?;
+        operation(&mut self.inner)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fault(&mut self, phase: Phase, fault: CommitFault) {
+        self.inner.fault = Some((phase, fault));
+    }
+}
+
 impl Journal {
-    pub(super) fn open(directory: &Path) -> Result<Self, Error> {
+    fn open(directory: &Path) -> Result<Self, Error> {
         if !directory.is_absolute() {
             return Err(Error::Invalid);
         }
@@ -459,10 +564,6 @@ impl Journal {
             #[cfg(test)]
             fault: None,
         })
-    }
-
-    pub(super) fn directory(&self) -> &Path {
-        &self.directory
     }
 
     pub(super) fn open_attempt(&self) -> Result<Option<AttemptId>, Error> {
@@ -561,12 +662,7 @@ impl Journal {
     /// CAS against all persisted issuer/phase/revision fields. An ambiguous
     /// commit is accepted only after reading the same complete durable record.
     pub(super) fn write(&mut self, prior: &Record, next: &Record) -> Result<(), Error> {
-        if prior.plan != next.plan
-            || prior.scope != next.scope
-            || prior.revision.checked_add(1) != Some(next.revision)
-            || next.issuer != self.generation
-            || !next.valid()
-        {
+        if !next.valid_transition(prior, self.generation) {
             return Err(Error::Stale);
         }
         #[cfg(test)]
@@ -688,13 +784,14 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-impl<H: SupervisorQualifierHost> Supervisor<H> {
+impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
     pub(in crate::vm) fn receipt(&self, id: AttemptId) -> Result<Option<Receipt>, Error> {
-        Ok(self.journal.get(id)?.and_then(|record| record.receipt()))
+        self.journal
+            .read_access(|journal| Ok(journal.get(id)?.and_then(|record| record.receipt())))
     }
 
     pub(in crate::vm) fn open_attempt(&self) -> Result<Option<AttemptId>, Error> {
-        self.journal.open_attempt()
+        self.journal.read_access(Journal::open_attempt)
     }
 
     /// The caller can enumerate bounded post-commit retries by attempt ID.
@@ -702,57 +799,164 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
         &self,
         after: Option<AttemptId>,
     ) -> Result<Option<AttemptId>, Error> {
-        self.journal.next_housekeeping(after)
+        self.journal
+            .read_access(|journal| journal.next_housekeeping(after))
     }
 
     pub(in crate::vm) fn replay(&mut self, id: AttemptId) -> Result<Option<Receipt>, Error> {
         if self.live.is_some() {
             return Err(Error::Busy);
         }
-        self.journal.ensure_durable()?;
-        let mut record = self.journal.get(id)?.ok_or(Error::Invalid)?;
+        let mut record = self.journal.write_access(|journal| {
+            journal.ensure_durable()?;
+            journal.get(id)?.ok_or(Error::Invalid)
+        })?;
         if let Some(receipt) = record.receipt() {
-            self.housekeep(&record, &mut None);
+            self.recovery_foreign.remove(&id.0);
+            if self.recovery_killed == Some(id) {
+                self.recovery_killed = None;
+            }
+            if receipt.disposition == Disposition::Quarantined {
+                self.host.retire_quarantined(id);
+            } else {
+                self.housekeep(&record, &mut None);
+            }
             return Ok(Some(receipt));
         }
-        self.journal.take_over(&mut record)?;
+        self.journal
+            .write_access(|journal| journal.take_over(&mut record))?;
         record.require_next_revision()?;
+        let scope = match self.host.attest_scope() {
+            Ok(scope) if scope.valid() && scope.host == record.scope.host => Some(scope),
+            // An outstanding prior-boot release intent must stay pending and
+            // charged while current-scope attestation is transiently absent;
+            // refuse every effect until current custody returns.
+            Err(_) if record.boot_release_intent.is_some() => return Ok(None),
+            Ok(_) | Err(_) => None,
+        };
+        if let Some(scope) = &scope
+            && scope.boot != record.scope.boot
+        {
+            return self.recover_new_boot(record, scope);
+        }
+        if record
+            .recovery_issuer
+            .is_some_and(|issuer| issuer != record.issuer)
+        {
+            let mut next = record.clone();
+            next.finish(
+                Disposition::Quarantined,
+                Cause::RecoveryIdentity,
+                Proof::Unresolved,
+            );
+            next.bump()?;
+            self.journal
+                .write_access(|journal| journal.write(&record, &next))?;
+            self.recovery_foreign.remove(&id.0);
+            if self.recovery_killed == Some(id) {
+                self.recovery_killed = None;
+            }
+            self.host.retire_quarantined(id);
+            return Ok(next.receipt());
+        }
+        if record.recovery_issuer != Some(record.issuer) && record.boot_release_intent.is_none() {
+            let mut marked = record.clone();
+            marked.mark_same_boot_recovery();
+            marked.bump()?;
+            self.journal
+                .write_access(|journal| journal.write(&record, &marked))?;
+            record = marked;
+            record.require_next_revision()?;
+        }
         let mut next = record.clone();
-        let Some((disposition, cause, proof)) = self.recover(&mut next) else {
+        let Some((disposition, cause, proof)) = self.recover(&mut next, scope.as_ref()) else {
             return Ok(None);
         };
         next.finish(disposition, cause, proof);
         next.bump()?;
-        self.journal.write(&record, &next)?;
-        self.housekeep(&next, &mut None);
+        self.journal
+            .write_access(|journal| journal.write(&record, &next))?;
+        self.recovery_foreign.remove(&id.0);
+        if self.recovery_killed == Some(id) {
+            self.recovery_killed = None;
+        }
+        if disposition == Disposition::Quarantined {
+            self.host.retire_quarantined(id);
+        } else {
+            self.housekeep(&next, &mut None);
+        }
         Ok(next.receipt())
     }
 
-    fn recover(&mut self, record: &mut Record) -> Option<(Disposition, Cause, Proof)> {
+    fn recover_new_boot(
+        &mut self,
+        mut record: Record,
+        current: &Scope,
+    ) -> Result<Option<Receipt>, Error> {
+        if !self
+            .host
+            .reconcile_holds(&record.scope, current, &record.plan)
+        {
+            return Ok(None);
+        }
+        if record.boot_release_intent != Some(current.boot) {
+            let mut intent = record.clone();
+            intent.boot_release_intent = Some(current.boot);
+            intent.bump()?;
+            self.journal
+                .write_access(|journal| journal.write(&record, &intent))?;
+            record = intent;
+        }
+        record.require_next_revision()?;
+        if !self
+            .host
+            .release_holds(&record.scope, current, &record.plan, &mut None)
+        {
+            return Ok(None);
+        }
+        let mut next = record.clone();
+        next.finish(
+            Disposition::RecoveredRelease,
+            record.stop.map_or(Cause::Recovered, |stop| stop.cause),
+            Proof::NewBoot(current.boot),
+        );
+        // Persistent absence was confirmed under current custody. A
+        // prior-boot cgroup has no pathname authority on this boot.
+        next.cleanup = false;
+        next.bump()?;
+        self.journal
+            .write_access(|journal| journal.write(&record, &next))?;
+        self.recovery_foreign.remove(&record.plan.attempt.0);
+        if self.recovery_killed == Some(record.plan.attempt) {
+            self.recovery_killed = None;
+        }
+        Ok(next.receipt())
+    }
+
+    fn recover(
+        &mut self,
+        record: &mut Record,
+        current: Option<&Scope>,
+    ) -> Option<(Disposition, Cause, Proof)> {
         let quarantine = |cause| Some((Disposition::Quarantined, cause, Proof::Unresolved));
-        let Ok(scope) = self.host.attest_scope() else {
-            return quarantine(Cause::RecoveryIdentity);
-        };
-        if !scope.valid() || scope.host != record.scope.host {
+        let id = record.plan.attempt;
+        if self.recovery_foreign.contains(&id.0) {
             return quarantine(Cause::RecoveryIdentity);
         }
-        if !self.host.reconcile_holds(&scope, &record.plan) {
+        let Some(scope) =
+            current.filter(|&scope| scope == &record.scope && record.boot_release_intent.is_none())
+        else {
+            return quarantine(Cause::RecoveryIdentity);
+        };
+        if !self
+            .host
+            .reconcile_holds(&record.scope, scope, &record.plan)
+        {
             return quarantine(Cause::RecoveryCustody);
         }
         let stop_cause = record.stop.map_or(Cause::Recovered, |stop| stop.cause);
-        if scope.boot != record.scope.boot {
-            return Some((
-                Disposition::RecoveredRelease,
-                stop_cause,
-                Proof::NewBoot(scope.boot),
-            ));
-        }
-        if scope != record.scope {
-            return quarantine(Cause::RecoveryIdentity);
-        }
 
-        let id = record.plan.attempt;
-        let leaf = match self.host.bind_leaf(&scope, &id.leaf(), record.leaf) {
+        let leaf = match self.host.bind_leaf(scope, &id.leaf(), record.leaf) {
             LeafBinding::Exact(leaf) if record.leaf.is_some() => Some(leaf),
             LeafBinding::Missing if record.leaf.is_none() && record.no_child => None,
             LeafBinding::Exact(_)
@@ -762,17 +966,36 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
                 return quarantine(Cause::RecoveryIdentity);
             }
         };
+        if leaf
+            .as_ref()
+            .is_some_and(|leaf| self.host.foreign_membership(leaf))
+        {
+            self.recovery_foreign.insert(id.0);
+            return quarantine(Cause::RecoveryIdentity);
+        }
         let proof = if let Some(child) = record.child {
             let Some(leaf) = leaf.as_ref() else {
                 return quarantine(Cause::RecoveryIdentity);
             };
-            match self.host.classify_process(&scope, child) {
+            match self.host.classify_process(scope, child) {
                 ProcessState::Absent if record.reap.is_some() => Proof::PriorReap,
                 ProcessState::Absent => Proof::SameBootDisappearance,
                 ProcessState::Live if record.reap.is_none() => {
-                    if self.recovery_killed != Some(id) && self.host.kill_leaf(leaf, child).is_ok()
-                    {
-                        self.recovery_killed = Some(id);
+                    if self.recovery_killed != Some(id) {
+                        match self.host.kill_leaf(leaf, child) {
+                            Ok(Kill::ForeignMembership) => {
+                                self.recovery_foreign.insert(id.0);
+                                return quarantine(Cause::RecoveryIdentity);
+                            }
+                            Ok(Kill::Expected | Kill::UncertainCause) => {
+                                self.recovery_killed = Some(id);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    if self.host.foreign_membership(leaf) {
+                        self.recovery_foreign.insert(id.0);
+                        return quarantine(Cause::RecoveryIdentity);
                     }
                     return None;
                 }
@@ -786,10 +1009,22 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
         } else {
             return quarantine(Cause::SpawnUnknown);
         };
-        if let Some(leaf) = leaf.as_ref()
-            && self.host.populated(leaf) != Some(false)
-        {
-            return None;
+        if let Some(leaf) = leaf.as_ref() {
+            let occupancy = if proof == Proof::NoClone {
+                LeafOccupancy::NoAuthorizedMember
+            } else {
+                LeafOccupancy::ReapedChild
+            };
+            let populated = self.host.populated(leaf, occupancy);
+            if self.host.foreign_membership(leaf)
+                || (occupancy == LeafOccupancy::NoAuthorizedMember && populated == Some(true))
+            {
+                self.recovery_foreign.insert(id.0);
+                return quarantine(Cause::RecoveryIdentity);
+            }
+            if populated != Some(false) {
+                return None;
+            }
         }
         record.empty = true;
         let disposition = if record.gate.closed() {
@@ -811,7 +1046,9 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
         };
         if !scope.valid()
             || scope.host != record.scope.host
-            || !self.host.release_holds(&record.scope, &record.plan, assets)
+            || !self
+                .host
+                .release_holds(&record.scope, &scope, &record.plan, assets)
             || assets.is_some()
         {
             return false;
@@ -835,10 +1072,11 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
         // The terminal receipt's revision and charge transition are immutable.
         let mut next = record.clone();
         next.cleanup = false;
-        next.issuer = self.journal.generation;
-        if next.bump().is_ok() {
-            let _ = self.journal.write(record, &next);
-        }
+        let _ = self.journal.write_access(|journal| {
+            next.issuer = journal.generation;
+            next.bump()?;
+            journal.write(record, &next)
+        });
         true
     }
 }

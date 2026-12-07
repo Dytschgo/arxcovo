@@ -7,7 +7,7 @@
     reason = "Slice F wires native supervisor adapter into linux_kvm_paused.rs"
 )]
 
-use std::{path::Path, task::Poll, time::Duration};
+use std::{collections::BTreeSet, path::Path, task::Poll, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -27,7 +27,7 @@ mod recovery;
 #[cfg(test)]
 mod tests;
 
-use recovery::{Gate, Journal, Phase, Proof, Record, Stop};
+use recovery::{Gate, Phase, Proof, Record, Stop};
 
 const SETUP: Duration = Duration::from_secs(10);
 const CLEANUP: Duration = Duration::from_secs(2);
@@ -68,6 +68,9 @@ pub(super) struct Scope {
     pub cgroup_namespace: u64,
     pub pid_namespace: u64,
     pub owner: Owner,
+    /// Older records decode without installing-owner provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_provenance: Option<Digest>,
 }
 
 impl Scope {
@@ -128,6 +131,8 @@ pub(super) struct LeafKey {
     pub limits: Limits,
     pub ancestor_pids_reserve: u64,
     pub ancestor_memory_reserve: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_policy: Option<Digest>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -353,6 +358,16 @@ pub(super) enum GoDelivery {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LeafOccupancy {
+    /// No authorized child could exist in the leaf; any positive population
+    /// counter proves an unattributable live member in the subtree.
+    NoAuthorizedMember,
+    /// A sole authorized child existed and has already been reaped or observed
+    /// absent; wait for subtree emptiness while latching foreign PIDs.
+    ReapedChild,
+}
+
 pub(super) enum Wait {
     Pending,
     Consumed(Reap),
@@ -375,6 +390,7 @@ pub(super) enum ProcessState {
 pub(super) enum Kill {
     Expected,
     UncertainCause,
+    ForeignMembership,
 }
 
 /// The port accepts this only on the authenticated attempt-bound channel.
@@ -431,9 +447,6 @@ pub(super) trait SupervisorQualifierHost {
     type Leaf;
     type Child;
 
-    /// Check protected ancestry, exclusive writer policy and recovery
-    /// headroom for the journal, lock and `SQLite` sidecars under this directory.
-    fn verify_storage(&mut self, directory: &Path) -> Result<(), Error>;
     /// Return identities from the trusted enrolled host and its current boot.
     fn attest_scope(&mut self) -> Result<Scope, Error>;
     fn pin_assets(&mut self, plan: &Plan) -> Result<Self::Assets, Error>;
@@ -484,24 +497,33 @@ pub(super) trait SupervisorQualifierHost {
     /// Close channels and revoke any unsent go, retaining custody until receipt.
     fn close_channels(&mut self, binding: WorkerBinding, child: Option<&Self::Child>);
     fn kill_leaf(&mut self, leaf: &Self::Leaf, exact_child: ProcessKey) -> Result<Kill, Error>;
+    /// Positive alien membership is sticky for the life of the held leaf.
+    fn foreign_membership(&self, leaf: &Self::Leaf) -> bool;
+    /// Release an already-reaped child handle after a quarantined attempt is
+    /// terminal, without releasing anchors, removing the leaf, or dropping an
+    /// ambiguous spawn pidfd.
+    fn retire_quarantined(&mut self, _attempt: AttemptId) {}
     fn try_reap(&mut self, child: &Self::Child) -> Wait;
     /// Read the exact leaf's bounded cgroup.events. None is unknown.
-    fn populated(&mut self, leaf: &Self::Leaf) -> Option<bool>;
+    /// Under `LeafOccupancy::NoAuthorizedMember`, positive occupancy is latched
+    /// as foreign before returning.
+    fn populated(&mut self, leaf: &Self::Leaf, occupancy: LeafOccupancy) -> Option<bool>;
     fn classify_process(&mut self, scope: &Scope, child: ProcessKey) -> ProcessState;
     /// Positive evidence independent of leaf emptiness for a clone intent
     /// whose child identity never made it into the journal.
     fn prove_no_spawn(&mut self, attempt: AttemptId) -> bool;
     /// Verify persistent enrollment of both exact assets and runtime and
     /// firmware generations, including custody continuity across restart.
-    fn reconcile_holds(&mut self, scope: &Scope, plan: &Plan) -> bool;
-    /// Release the exact attempt's local handles and persistent asset and peer
-    /// anchors after the terminal commit. Confirm absence from the protected
-    /// anchor store even when replay has no local handles. Repeat safely if
-    /// release completed before a failure or the final journal update.
+    fn reconcile_holds(&mut self, original: &Scope, current: &Scope, plan: &Plan) -> bool;
+    /// Confirm durable absence of the original attempt's exact anchors. Use
+    /// separately authenticated current custody. On the original boot this
+    /// follows a terminal commit, and across a reboot it follows a durable
+    /// recovery release intent while the attempt stays charged. Repeat safely.
     /// False leaves release unconfirmed and any remaining handles in custody.
     fn release_holds(
         &mut self,
-        original_scope: &Scope,
+        original: &Scope,
+        current: &Scope,
         plan: &Plan,
         assets: &mut Option<Self::Assets>,
     ) -> bool;
@@ -545,45 +567,72 @@ struct Live<H: SupervisorQualifierHost> {
     kill_uncertain: bool,
 }
 
-pub(super) struct Supervisor<H: SupervisorQualifierHost> {
+/// Service-side access to the protected journal directory. The permit
+/// pins the directory and excludes ancestry, writer and sidecar changes for
+/// the operation. The owner custody actor does not implement this interface.
+pub(super) trait JournalAuthority {
+    type Permit<'a>
+    where
+        Self: 'a;
+
+    fn journal_permit(&self, directory: &Path) -> Result<Self::Permit<'_>, Error>;
+}
+
+pub(super) struct Supervisor<H: SupervisorQualifierHost, J: JournalAuthority> {
     host: H,
-    journal: Journal,
+    journal: recovery::JournalStore<J>,
     capacity: i64,
     live: Option<Live<H>>,
     recovery_killed: Option<AttemptId>,
+    recovery_foreign: BTreeSet<Token>,
 }
 
-impl<H: SupervisorQualifierHost> Supervisor<H> {
-    pub(super) fn open(mut host: H, directory: &Path, capacity: u64) -> Result<Self, Error> {
+impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
+    pub(super) fn open(
+        host: H,
+        journal_authority: J,
+        directory: &Path,
+        capacity: u64,
+    ) -> Result<Self, Error> {
         let capacity = i64::try_from(capacity).map_err(|_| Error::Invalid)?;
         if capacity == 0 {
             return Err(Error::Invalid);
         }
-        host.verify_storage(directory)?;
         Ok(Self {
             host,
-            journal: Journal::open(directory)?,
+            journal: recovery::JournalStore::open(journal_authority, directory)?,
             capacity,
             live: None,
             recovery_killed: None,
+            recovery_foreign: BTreeSet::new(),
         })
     }
 
     pub(super) fn start(&mut self, plan: Plan, cutoff: Instant) -> Result<Observer, Error> {
-        self.journal.ensure_durable()?;
-        if self.live.is_some() || self.journal.open_attempt()?.is_some() {
+        if self.live.is_some() {
+            return Err(Error::Busy);
+        }
+        if self
+            .journal
+            .write_access(|journal| {
+                journal.ensure_durable()?;
+                journal.open_attempt()
+            })?
+            .is_some()
+        {
             return Err(Error::Busy);
         }
         let deadline = cutoff.min(Instant::now() + SETUP);
         if cutoff <= Instant::now() || !plan.valid() {
             return Err(Error::Invalid);
         }
-        self.host.verify_storage(self.journal.directory())?;
         let scope = self.host.attest_scope()?;
         if !scope.valid() || deadline <= Instant::now() {
             return Err(Error::Invalid);
         }
-        let record = self.journal.reserve(plan, scope, self.capacity)?;
+        let record = self
+            .journal
+            .write_access(|journal| journal.reserve(plan, scope, self.capacity))?;
         let (sender, result) = oneshot::channel();
         let cancel = Shutdown::default();
         self.live = Some(Live {
@@ -631,18 +680,24 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
             drop(live.result.take());
             live.cleanup_deadline = None;
         }
-        self.journal.ensure_durable()?;
+        self.journal
+            .write_access(recovery::Journal::ensure_durable)?;
         let cutoff = live.cutoff();
         if let Some(next) = &mut live.pending {
             if let Some(cause) = cutoff
                 && next
                     .receipt()
                     .is_some_and(|receipt| receipt.disposition == Disposition::Qualified)
-                && self.journal.get(next.plan.attempt)?.as_ref() == Some(&live.record)
+                && self
+                    .journal
+                    .read_access(|journal| journal.get(next.plan.attempt))?
+                    .as_ref()
+                    == Some(&live.record)
             {
                 next.refuse_late_success(cause);
             }
-            self.journal.write(&live.record, next)?;
+            self.journal
+                .write_access(|journal| journal.write(&live.record, next))?;
             live.record = live.pending.take().ok_or(Error::Stale)?;
             if live.record.phase != Phase::Terminal {
                 return Ok(None);
@@ -869,11 +924,16 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
         match next.phase {
             Phase::Stopping => self.reap(live, next)?,
             Phase::Reaped => {
+                let occupancy = if next.no_child {
+                    LeafOccupancy::NoAuthorizedMember
+                } else {
+                    LeafOccupancy::ReapedChild
+                };
                 if next.leaf.is_none()
                     || live
                         .leaf
                         .as_ref()
-                        .is_some_and(|leaf| self.host.populated(leaf) == Some(false))
+                        .is_some_and(|leaf| self.host.populated(leaf, occupancy) == Some(false))
                 {
                     next.empty = true;
                     next.phase = Phase::Empty;
@@ -901,17 +961,26 @@ impl<H: SupervisorQualifierHost> Supervisor<H> {
 
     fn reap(&mut self, live: &mut Live<H>, next: &mut Record) -> Result<(), Error> {
         if next.no_child {
+            if next.leaf.is_some() {
+                next.mark_same_boot_recovery();
+            }
             next.phase = Phase::Reaped;
             return Ok(());
         }
         let leaf = live.leaf.as_ref().ok_or(Error::Stale)?;
         let child = live.child.as_ref().ok_or(Error::Stale)?;
         if live.kill.is_none() {
-            let Ok(kill) = self.host.kill_leaf(leaf, next.child.ok_or(Error::Stale)?) else {
-                live.kill_uncertain = true;
-                return Ok(());
-            };
-            live.kill = Some(kill);
+            match self.host.kill_leaf(leaf, next.child.ok_or(Error::Stale)?) {
+                Ok(Kill::ForeignMembership) => {
+                    live.quarantine(&mut self.host, next, Cause::RecoveryIdentity);
+                    return Ok(());
+                }
+                Ok(kill) => live.kill = Some(kill),
+                Err(_) => {
+                    live.kill_uncertain = true;
+                    return Ok(());
+                }
+            }
         }
         match self.host.try_reap(child) {
             Wait::Pending => {}
