@@ -879,3 +879,6 @@ fn ensure_secret_binding_capacity(
     }
     Err(RejectCode::StoreFailure)
 }
+
+#[cfg(test)]
+mod tests;
