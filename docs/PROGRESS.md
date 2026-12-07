@@ -1,3 +1,24 @@
+## Docs Batch 35 — exact main `4d49731b` (2026-12-07)
+
+This docs-only batch records the five merged PRs #776–#779 and #781 after Batch 34. Latest merged PR is #781 (`4d49731b53dce2226c2e61575f9bc1141037f0f1`); #780 is not merged and is not recorded. This session has 94 merges. Main Ratchet snapshot: `unsafe_blocks: 992` (−553 from the 2026-11-29 baseline 1,545, below 1,000); Windows MSVC `clippy_pedantic_warnings: 101`; `mutation_scopes: 42`; `known_issue_weight: 51`; `rust_files_over_2000_lines: 0`.
+
+| PR and exact main merge SHA | Scope and acceptance outcome | Builder / independent review |
+| --- | --- | --- |
+| [#776](https://github.com/Dytschgo/arxcovo/pull/776) `1bad83de` | Ratchet U Wave 27 consolidated Windows guest FFI; workspace `unsafe_blocks` 1,013→994 (−19), crossing below 1,000. CI 16/16 green; main `ci-time-budget` 675s wall / 671s charged. Live VM guest and Windows service paths **unverified on real hardware**. | Codex `gpt-6.2-sol` high, Fix 1/3 plus uncounted `assert_powershell` pin restore / independent Sol high R2 PASS (`92AF2AE3`) and Delta PASS (`c1226f65`) |
+| [#777](https://github.com/Dytschgo/arxcovo/pull/777) `8c602146` | Docs Batch 34 recorded #765–#775; docs-only, no experiment row. CI 16/16 green; main `ci-time-budget` 664s / 658s. | Codex `gpt-6-luna` medium, Fix 1/3 / independent Sol high R2 PASS (`016dd94d`) |
+| [#778](https://github.com/Dytschgo/arxcovo/pull/778) `36e9c851` | Ratchet D Wave 8 reduced Windows `clippy::pedantic` warnings 105→101 (−4) and releases proposal permits before cancellation replies. First CI attempt hit the documented C16 `reconnect-no-binding` activation flake (see `docs/ROADMAP.md:52,104`); attempt 2 passed 16/16. Main `ci-time-budget` 838s / 834s. | Codex `gpt-6.2-sol` high / independent Sol high R2 PASS (`AF965ADF`) |
+| [#779](https://github.com/Dytschgo/arxcovo/pull/779) `3ea80c88` | Ratchet U Wave 28 reduced Windows guest workspace `unsafe_blocks` 994→992 (−2), and closed raw-`HANDLE` ownership soundness gaps in `native::handle` and linked-token query. CI 16/16 green including Ratchet; main `ci-time-budget` 752s / 747s. Live VM guest, Windows SCM, and SetupAPI paths **unverified on real hardware**. | Codex `gpt-6.2-sol` high, Fix 2/3 plus uncounted pedantic-lint fix 104→101 / independent Sol high R3 PASS (`da217072`) and Delta PASS (`65414147`) |
+| [#781](https://github.com/Dytschgo/arxcovo/pull/781) `4d49731b` | LH-05/06 Slice F-2a-qualifier Part 2 (Option B split): `NativeQualifierHost`, delegated cgroup2 root/ancestry verification, byte-based `mountinfo` parsing, QMP observer retirement ordering, and supervisor live-scope custody. Added 0 unsafe blocks; `native*` remains `#![forbid(unsafe_code)]`; no Win/Linux/macOS pedantic warnings added; all six E4 pins and Part 1 protected files untouched. CI 16/16 green on first run, including native Ubuntu Linux Rust. Live Linux/KVM/cgroup2/QMP/fs-verity/Sentinel paths **unverified on real hardware**. | `antigravity/gemini-4-neon` high, Fix 3/3 under scoped owner override / independent Codex `gpt-6.2-astra` high R4 PASS (`8c61fe93`), zero blocking defects |
+
+### Linux First-Boot Slice F status
+
+- Eight slices are merged on main: F-2a-core (#721), F-2a-bootstrap (#728), F-2a-bridge (#726), F-2b-loader (#742), F-2b-cli (#744), F-2a-storage (#743), and F-2a-qualifier Parts 1 and 2 (#767, #781).
+- F-2a-fence is split into two dependent PRs per Astra pre-flight (`31fa8492`). Part 1, “Sealed Production Issuer, Guest Ledger & Storage Boundary,” is active on Neon high at `t3/linux-slice-f2a-fence-part1`.
+- F-2b-dispatch (`t3/linux-slice-f2b-dispatch`, `2fc7963b`) is STOPPED and PARKED after exhausting 3/3 Neon high attempts. Independent Astra R4 (`55a02401`) found eight blocking defects (seven Spec, one Standards), exceeding the standing <=3-defect Neon exception. It was escalated to Dylan through the babysitter with an options memo recommending Option A: split into Part 1 Store v22/ReleaseGate and Part 2 MCP Compositor/Drain.
+- Linux/KVM/cgroup2/QMP/fs-verity/Sentinel runtime paths remain **unverified on real hardware**. This batch does not accept a milestone.
+
+The experiment ledger appends rows for #776, #778, #779, and #781. #777 is docs-only and has no synthetic experiment row; all earlier ledger rows are preserved.
+
 ## Docs Batch 34 — exact main `283f124c` (2026-12-07)
 
 This docs-only batch records PRs #765–#775 since Batch 33 in the requested merge sequence. Latest merged PR is #775 (`283f124ce128103ebbb78d987aac259d3893be3d`). Current main Ratchet metrics: `unsafe_blocks: 1,013`; Windows MSVC `clippy_pedantic_warnings: 105`; `mutation_scopes: 42`; `known_issue_weight: 51`; `rust_files_over_2000_lines: 0`. Linux/KVM/cgroup2/Sentinel runtime paths remain **unverified on real hardware**.
