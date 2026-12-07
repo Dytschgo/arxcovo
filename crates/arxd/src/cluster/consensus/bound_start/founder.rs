@@ -71,24 +71,30 @@ pub(super) use linux::{close_transport, prepare, refuse};
 
 #[cfg(target_os = "linux")]
 pub(super) mod linux {
-    use super::*;
-    use crate::cluster::consensus::bound_start::*;
+    use super::super::{
+        BasicNode, ConsensusNode, Job, LogPos, Observer, Params, State, StateStore, Status,
+        StoreError, WireMembership, dispatch_on, drive, enrollment_ingress, issuer_transfer,
+        membership_observation, peer_network, peer_registry, peer_transport, startup_recovery,
+    };
+    use super::{CheckedClock, ClockBridge, checked_clock, issue};
     use crate::cluster::{
         c13_diagnostics::record,
         enrollment::{BoundVoters, ClusterId, KeyDigest, NodeId},
         issuance_publication,
-        join_receipt::Origin,
+        join_receipt::{ExpectedIdentity, Origin},
         pki::{ca::ClusterCa, csr::ProvenCsr, custody::FounderCustody},
         restart_history::{self, Fresh, Slot},
-        startup_plan::Mode,
+        startup_plan::{Mode, Plan},
     };
     use checked_clock::HostClock;
     use issue::found::{FOUNDER, FoundError};
     use membership_observation::MembershipReadError;
     use peer_network::EngineDispatch;
-    use peer_transport::{self, Credentials, TransportOwner};
+    use peer_transport::{Credentials, TransportOwner};
     use rustls::{pki_types::UnixTime, time_provider::TimeProvider};
-    use std::path::PathBuf;
+    use startup_recovery::{Observation, StartIntent};
+    use std::{path::PathBuf, sync::Arc, time::Duration};
+    use tokio::time::Instant;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(in crate::cluster::consensus) enum Error {
@@ -586,21 +592,8 @@ pub(super) mod linux {
             let issued = result.map_err(Error::Found)?;
             let issued = bridge.seal(issued).map_err(|_| Error::Clock)?;
             let e = issued.identity_commit;
-            if issued.node != FOUNDER || e.leader != FOUNDER.get() {
-                return Err(Error::Eligibility);
-            }
             let issuance = Issuance {
-                expected: ExpectedIdentity {
-                    cluster: self.cluster,
-                    node: issued.node,
-                    key: self.key,
-                    ca: self.ca.fingerprint(),
-                    origin: Origin::Found {
-                        term: e.term,
-                        leader: e.leader,
-                        index: e.index,
-                    },
-                },
+                expected: self.qualify_identity(issued.node, e)?,
                 leaf: issued.der,
             };
             let root = self.ca.cert_der().to_vec();
@@ -651,6 +644,23 @@ pub(super) mod linux {
                 enrollment,
             )));
             Ok(())
+        }
+
+        fn qualify_identity(&self, node: NodeId, e: LogPos) -> Result<ExpectedIdentity, Error> {
+            if node != FOUNDER || e.leader != FOUNDER.get() {
+                return Err(Error::Eligibility);
+            }
+            Ok(ExpectedIdentity {
+                cluster: self.cluster,
+                node,
+                key: self.key,
+                ca: self.ca.fingerprint(),
+                origin: Origin::Found {
+                    term: e.term,
+                    leader: e.leader,
+                    index: e.index,
+                },
+            })
         }
     }
 
@@ -1038,7 +1048,10 @@ pub(super) mod linux {
 
     #[cfg(test)]
     mod tests {
+        use super::super::super::{Command, LeaderId, READ_PERMITS, Semaphore, StoredEntry};
+        use super::super::{ClockError, MAX_TIME_MS, SignerClock};
         use super::*;
+        use std::sync::Weak;
         include!("founder_tests.rs");
 
         fn transfer_offer() -> issuer_transfer::Offer {
@@ -1153,7 +1166,7 @@ pub(super) mod linux {
                 offer,
                 None,
                 |_| Ok(()),
-                |_, _| Ok(42)
+                |(), _| Ok(42)
             ));
             {
                 let _node = node.try_lock().unwrap();
@@ -1168,7 +1181,7 @@ pub(super) mod linux {
                 offer,
                 None,
                 |_| Ok(()),
-                |_, _| match store.try_lock() {
+                |(), _| match store.try_lock() {
                     Ok(_store) => Ok(42),
                     Err(std::sync::TryLockError::WouldBlock) => {
                         Err(SealError::Retry(TransferRefusal::Identity))
@@ -1196,7 +1209,7 @@ pub(super) mod linux {
                 offer,
                 None,
                 |_| Ok(()),
-                |_, _| Ok(())
+                |(), _| Ok(())
             ));
             assert!(futures_util::poll!(&mut timed_out).is_pending());
             tokio::time::advance(peer_registry::STORE_WAIT).await;
@@ -1212,7 +1225,7 @@ pub(super) mod linux {
                 offer,
                 None,
                 |deadline| check_transfer_open(job, deadline),
-                |_, _| panic!("closed transfer sealed"),
+                |(), _| panic!("closed transfer sealed"),
             ));
             assert!(futures_util::poll!(&mut closing).is_pending());
             job.state().close_requested = true;
@@ -1236,7 +1249,7 @@ pub(super) mod linux {
                     offer,
                     Some(outer_deadline),
                     |_| Ok(()),
-                    |_, deadline| {
+                    |(), deadline| {
                         attempts.set(attempts.get() + 1);
                         assert_eq!(
                             deadline,
@@ -1271,7 +1284,7 @@ pub(super) mod linux {
                 offer,
                 None,
                 |_| Ok(()),
-                |_, deadline| {
+                |(), deadline| {
                     calls.set(calls.get() + 1);
                     if calls.get() == 1 {
                         return Err(SealError::Retry(TransferRefusal::Identity));
@@ -1305,7 +1318,7 @@ pub(super) mod linux {
                 changed,
                 None,
                 |_| panic!("changed offer reached the sealing retry"),
-                |_, _| panic!("changed offer reached custody"),
+                |(), _| panic!("changed offer reached custody"),
             ));
             assert_eq!(
                 futures_util::poll!(&mut seal),

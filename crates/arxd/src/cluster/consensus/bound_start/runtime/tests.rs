@@ -175,10 +175,10 @@ mod ledger {
                 _owner: owner,
                 _layout: layout,
             };
-            let members = FoundMembers::new((1..=3).map(|n| {
+            let members = FoundMembers::new((1_u8..=3).map(|n| {
                 (
-                    NodeId::new(n).unwrap(),
-                    KeyDigest::of_spki(&[n as u8]).unwrap(),
+                    NodeId::new(u64::from(n)).unwrap(),
+                    KeyDigest::of_spki(&[n]).unwrap(),
                 )
             }))
             .unwrap();
@@ -269,45 +269,45 @@ mod ledger {
         }
     }
 
+    fn recovered_founder() -> (Layout, RecoveredHistory) {
+        let mut fixture = history_fixture::Fixture::new(true, true, None);
+        let address = fixture.owner.plan.peer.clone();
+        fixture.seed(history_fixture::E, history_fixture::E, Some(&address));
+        let layout = fixture.release();
+        let base = layout.root.path();
+        let ready = startup_recovery::recover_process(
+            Owner::acquire(history_fixture::plan(base, Mode::RecoverFounder)).unwrap(),
+            history_fixture::slot(base),
+            &base.join("wrap"),
+            &base.join("custody"),
+            false,
+        )
+        .into_ready()
+        .unwrap_or_else(|_| panic!("fixture recovery refused"));
+        (layout, ready.history)
+    }
+
+    fn metrics(
+        leader: u64,
+        role: openraft::ServerState,
+        membership: LogPos,
+    ) -> openraft::RaftMetrics<Arx> {
+        let mut m = openraft::RaftMetrics::<Arx>::new_initial(1);
+        m.vote = openraft::Vote::new(1, leader);
+        m.vote.committed = true;
+        m.current_leader = Some(leader);
+        m.state = role;
+        m.membership_config = Arc::new(openraft::StoredMembership::new(
+            Some(id(membership)),
+            m.membership_config.membership().clone(),
+        ));
+        m.committed_membership_config = m.membership_config.clone();
+        m
+    }
+
     #[test]
     fn ledger_checkpoint_qualifies_retained_origin_and_live_epoch_against_stores() {
         use openraft::type_config::{alias::WatchOf, async_runtime::watch::Watch};
-
-        fn recovered_founder() -> (Layout, RecoveredHistory) {
-            let mut fixture = history_fixture::Fixture::new(true, true, None);
-            let address = fixture.owner.plan.peer.clone();
-            fixture.seed(history_fixture::E, history_fixture::E, Some(&address));
-            let layout = fixture.release();
-            let base = layout.root.path();
-            let ready = startup_recovery::recover_process(
-                Owner::acquire(history_fixture::plan(base, Mode::RecoverFounder)).unwrap(),
-                history_fixture::slot(base),
-                &base.join("wrap"),
-                &base.join("custody"),
-                false,
-            )
-            .into_ready()
-            .unwrap_or_else(|_| panic!("fixture recovery refused"));
-            (layout, ready.history)
-        }
-
-        fn metrics(
-            leader: u64,
-            role: openraft::ServerState,
-            membership: LogPos,
-        ) -> openraft::RaftMetrics<Arx> {
-            let mut m = openraft::RaftMetrics::<Arx>::new_initial(1);
-            m.vote = openraft::Vote::new(1, leader);
-            m.vote.committed = true;
-            m.current_leader = Some(leader);
-            m.state = role;
-            m.membership_config = Arc::new(openraft::StoredMembership::new(
-                Some(id(membership)),
-                m.membership_config.membership().clone(),
-            ));
-            m.committed_membership_config = m.membership_config.clone();
-            m
-        }
 
         let (_layout, history) = recovered_founder();
         let installation = history.founder().unwrap().installation();
@@ -441,12 +441,13 @@ mod ledger {
         let slots = LedgerSlots::for_test(&[first, second]);
         let epoch = id(position(3)).leader_id;
 
-        for (node, role, status, custody) in [(1, 1, 4, false), (2, 2, 3, true)] {
+        for (fixture_id, role, status, custody) in [(1_u8, 1, 4, false), (2, 2, 3, true)] {
+            let node = u64::from(fixture_id);
             let member = NodeId::new(node).unwrap();
-            let key = KeyDigest::of_spki(&[node as u8]).unwrap();
+            let key = KeyDigest::of_spki(&[fixture_id]).unwrap();
             let origin = LedgerOrigin {
                 binding: stores.binding(member),
-                installation: [node as u8 + 10; 16],
+                installation: [fixture_id + 10; 16],
                 custody,
                 cluster: CLUSTER,
                 member,
@@ -462,7 +463,7 @@ mod ledger {
             assert_eq!(&checkpoint[4..12], &node.to_be_bytes());
             assert_eq!(&checkpoint[12..20], &1_u64.to_be_bytes());
             assert_eq!(&checkpoint[20..28], &1_u64.to_be_bytes());
-            assert_eq!(&checkpoint[28..44], &[node as u8 + 10; 16]);
+            assert_eq!(&checkpoint[28..44], &[fixture_id + 10; 16]);
             assert_eq!(&checkpoint[44..60], &CLUSTER);
             assert_eq!(&checkpoint[60..92], key.as_bytes());
             assert_eq!(&checkpoint[92..116], &position_bytes(position(1)));
@@ -511,7 +512,7 @@ mod ledger {
     #[test]
     fn every_named_receipt_matches_applied_state_and_exact_retained_position() {
         let stores = Fixture::new(vec![[1, 2, 3].into()]);
-        let slots = std::array::from_fn::<_, 4, _>(|i| stores.pending(i as u64 + 2, i as u8 + 1));
+        let slots = [1_u8, 2, 3, 4].map(|seed| stores.pending(u64::from(seed) + 1, seed));
         for receipts in [&slots[..2], &slots[..]] {
             let observed = stores.observe(receipts).unwrap();
             assert_eq!(observed.voters, [1, 2, 3]);

@@ -4,7 +4,10 @@
 use super::*;
 use crate::{
     cluster::{
-        consensus::{anchor_query::AnchorQueryError, checked_clock::TestShift},
+        consensus::{
+            anchor_query::AnchorQueryError, bound_start::founder::Operation,
+            checked_clock::TestShift,
+        },
         enrollment::{
             CODE_TTL_MS, CodeId, RequestId, SKEW_MS,
             durable_join::{self, Destination},
@@ -110,7 +113,11 @@ fn read_rows(log: &mut VoteLogStore, cluster: ClusterId) -> Result<Vec<(LogPos, 
     }
     let mut rows = Vec::new();
     for (at, entry) in log
-        .entries(0, LOG_WINDOW, LOG_WINDOW as usize)
+        .entries(
+            0,
+            LOG_WINDOW,
+            usize::try_from(LOG_WINDOW).expect("log window fits usize"),
+        )
         .map_err(|e| format!("{e:?}"))?
     {
         let row = match entry {
@@ -478,7 +485,7 @@ async fn refused_query(
 
 const DEADLINE: &str = "deadline";
 
-/// The quota socket enforces the same deadline by returning TimedOut when
+/// The quota socket enforces the same deadline by returning `TimedOut` when
 /// polled; report that as the deadline, not as a transport failure.
 fn io_failure(what: &str, error: &std::io::Error) -> String {
     if error.kind() == std::io::ErrorKind::TimedOut {
@@ -504,7 +511,7 @@ async fn retained_issuer_replays_exact_request_and_refuses_controlled_expiry() {
     };
     let [wrap, staging] = private_dirs(&layout, ["wrap", "custody"]);
 
-    let (job, mut observer, supervisor) = dispatch_founder(
+    let (job, mut lifecycle, supervisor) = dispatch_founder(
         plan,
         intent,
         Params::default(),
@@ -521,7 +528,7 @@ async fn retained_issuer_replays_exact_request_and_refuses_controlled_expiry() {
     };
     let first = AssertUnwindSafe(drive(
         job,
-        &mut observer,
+        &mut lifecycle,
         &observed,
         &mut evidence,
         endpoint,
@@ -562,10 +569,13 @@ async fn retained_issuer_replays_exact_request_and_refuses_controlled_expiry() {
     require_attempt(CASE, first, &close, job);
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The campaign keeps the held continuation, destination handles and timing witnesses together so their lifetime and enrollment order are visible"
+)]
 async fn drive(
     job: &Job,
-    observer: &mut Observer,
+    lifecycle: &mut Observer,
     observed: &Arc<Observation>,
     evidence: &mut Evidence,
     endpoint: SocketAddr,
@@ -573,7 +583,7 @@ async fn drive(
     cluster: ClusterId,
 ) -> Result<(), String> {
     evidence.phase = "founder";
-    observe_retained_status(observer, Status::FounderReady, job).await?;
+    observe_retained_status(lifecycle, Status::FounderReady, job).await?;
     eprintln!("{CASE} founder ready; issuer Engine started");
     let (node, root, clock, time, installation, founder_key) = {
         let state = job.state();
@@ -593,7 +603,7 @@ async fn drive(
             state
                 .founder
                 .as_ref()
-                .and_then(|founder| founder.installation_id())
+                .and_then(Operation::installation_id)
                 .ok_or("installation unavailable")?,
             ready.key,
         )
@@ -677,11 +687,11 @@ async fn drive(
     let original = {
         let node = node.lock().await;
         let inventory = inventory(&node, cluster)?;
-        let [(at, r, c, k)] = inventory.redeems()[..] else {
+        let [(at, applied_request, applied_code, applied_key)] = inventory.redeems()[..] else {
             return Err(format!("{CASE} original Redeem not uniquely applied"));
         };
         let store = node.sm.as_ref().unwrap().0.lock().unwrap();
-        if (r, c, k) != (request, code_a.code_id(), key)
+        if (applied_request, applied_code, applied_key) != (request, code_a.code_id(), key)
             || inventory.applied != Some(at)
             || inventory.next_node.get() != first_free.get() + 1
             || store.state().bound_key(cluster, first_free) != Ok(key)
@@ -701,7 +711,9 @@ async fn drive(
     // key come from its retained publication. Everything stays inside the
     // unchanged admission window; a miss is a failed observation.
     evidence.phase = "A first-client witness";
-    let window = SOCKET_BUDGET - SERVER_WORK_RESERVE;
+    let window = SOCKET_BUDGET
+        .checked_sub(SERVER_WORK_RESERVE)
+        .expect("socket budget covers server work reserve");
     let remaining = window
         .checked_sub(held_at.elapsed())
         .ok_or_else(|| format!("{CASE} replay window elapsed before the first-client witness"))?;
@@ -774,11 +786,15 @@ async fn drive(
     let replay_at = {
         let node = node.lock().await;
         let inventory = inventory(&node, cluster)?;
-        let [(first, ..), (second, r, c, k)] = inventory.redeems()[..] else {
+        let [
+            (first, ..),
+            (second, replay_request, replay_code, replay_key),
+        ] = inventory.redeems()[..]
+        else {
             return Err(format!("{CASE} replay Redeem not applied once"));
         };
         if first != original
-            || (r, c, k) != (request, code_a.code_id(), key)
+            || (replay_request, replay_code, replay_key) != (request, code_a.code_id(), key)
             || second.index <= original.index
             || inventory.next_node.get() != first_free.get() + 1
         {
@@ -793,10 +809,10 @@ async fn drive(
     let completed = replay
         .await
         .map_err(|e| format!("{CASE} replay result: {e:?}"))?;
-    let (node_id, e, leaf) = completed.reply().parts();
-    if (node_id, e) != (first_free, original) {
+    let (node_id, returned_at, leaf) = completed.reply().parts();
+    if (node_id, returned_at) != (first_free, original) {
         return Err(format!(
-            "{CASE} replay returned node {} at {e:?}",
+            "{CASE} replay returned node {} at {returned_at:?}",
             node_id.get()
         ));
     }
@@ -981,19 +997,19 @@ async fn drive(
         enrollment.as_slice(),
         [
             (_, Row::Found),
-            (_, Row::Mint { code: a, .. }),
-            (o, Row::Redeem { request: r1, code: c1, key: k1 }),
-            (p, Row::Redeem { request: r2, code: c2, key: k2 }),
-            (_, Row::Mint { code: b, .. }),
-            (_, Row::Mint { code: c, .. }),
-            (q, Row::Redeem { request: r3, code: c3, key: k3 }),
-        ] if *a == code_a.code_id()
-            && (*o, *r1, *c1, *k1) == (original, request, code_a.code_id(), key)
-            && (*p, *r2, *c2, *k2) == (replay_at, request, code_a.code_id(), key)
-            && *b == code_b.code_id()
-            && *c == code_c.code_id()
+            (_, Row::Mint { code: mint_a, .. }),
+            (original_at, Row::Redeem { request: r1, code: c1, key: k1 }),
+            (replayed_at, Row::Redeem { request: r2, code: c2, key: k2 }),
+            (_, Row::Mint { code: mint_b, .. }),
+            (_, Row::Mint { code: mint_c, .. }),
+            (latest_at, Row::Redeem { request: r3, code: c3, key: k3 }),
+        ] if *mint_a == code_a.code_id()
+            && (*original_at, *r1, *c1, *k1) == (original, request, code_a.code_id(), key)
+            && (*replayed_at, *r2, *c2, *k2) == (replay_at, request, code_a.code_id(), key)
+            && *mint_b == code_b.code_id()
+            && *mint_c == code_c.code_id()
             && (*r3, *c3, *k3) == (request_c, code_c.code_id(), key_c)
-            && Some(*q) == inventory.applied
+            && Some(*latest_at) == inventory.applied
     );
     let store = node.sm.as_ref().unwrap().0.lock().unwrap();
     if !shape_ok
@@ -1026,7 +1042,7 @@ enum Stub {
 
 /// One-connection stub issuer on loopback with the preproof fixture identity.
 /// It returns the number of bytes the client sent after its Query, or
-/// usize::MAX when no Query arrived.
+/// `usize::MAX` when no Query arrived.
 async fn stub_issuer(
     fixture: &crate::cluster::pki::preproof_tests::Fixture,
     stub: Stub,

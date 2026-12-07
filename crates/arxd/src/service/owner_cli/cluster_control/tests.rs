@@ -9,7 +9,7 @@ use std::{
             process::CommandExt,
         },
     },
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::Instant,
 };
 use tokio::io::AsyncReadExt;
@@ -148,33 +148,7 @@ fn owner_private_pty_full_paste_and_refusals() {
 }
 
 fn run_pty(case: &str, target: Option<(&Path, u32)>) {
-    let mut master = -1;
-    let mut slave = -1;
-    // SAFETY: openpty returns two fresh descriptors; optional outputs are omitted.
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-            )
-        },
-        0
-    );
-    // SAFETY: successful openpty transferred these distinct descriptors to us.
-    let (mut master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
-    if case == "valid-cr" {
-        let mut inherited = mode(&slave);
-        inherited.c_lflag |= libc::EXTPROC;
-        // SAFETY: the owned slave descriptor and initialized termios are live.
-        assert_eq!(
-            unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &inherited) },
-            0
-        );
-        assert_ne!(mode(&slave).c_lflag & libc::EXTPROC, 0);
-    }
+    let (mut master, slave) = open_pty(case);
     let original = mode(&slave);
     let mfd = master.as_raw_fd();
     let sfd = slave.as_raw_fd();
@@ -213,94 +187,8 @@ fn run_pty(case: &str, target: Option<(&Path, u32)>) {
     let deadline = Instant::now() + Duration::from_secs(6);
     let paste = valid_paste();
     assert!(paste.bytes().len() > 4096);
-    if !matches!(
-        case,
-        "display" | "no-tty" | "wrong-daemon" | "partial-entry"
-    ) {
-        while !noecho(&slave) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        if !noecho(&slave) {
-            expire(&mut child);
-        }
-        match case {
-            "valid" | "valid-cr" | "partial-restore" => {
-                for bytes in paste.bytes().chunks(1024) {
-                    send_input(&master, bytes, deadline, &mut child);
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                let enter = if case == "valid-cr" { b"\r" } else { b"\n" };
-                send_input(&master, enter, deadline, &mut child);
-            }
-            "overflow" => {
-                for _ in 0..9 {
-                    send_input(&master, &[b'a'; 1024], deadline, &mut child);
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-            "extra" | "truncated" => {
-                let bytes = paste.bytes();
-                let end = bytes.len() - 8;
-                for part in bytes[..end].chunks(1024) {
-                    send_input(&master, part, deadline, &mut child);
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                if case == "extra" {
-                    let mut last = [0; 10];
-                    last[..8].copy_from_slice(&bytes[end..]);
-                    last[8..].copy_from_slice(b"\nx");
-                    send_input(&master, &last, deadline, &mut child);
-                } else {
-                    send_input(&master, b"\n", deadline, &mut child);
-                }
-            }
-            "backpressure" => send_input(&master, b"invalid\n", deadline, &mut child),
-            "late-suffix" => {
-                // A control byte refuses the frame. Send the remaining bytes
-                // only after the production discard boundary has started.
-                send_input(&master, b"\x00", deadline, &mut child);
-                await_suffix_drain(&mut child, deadline);
-                assert!(noecho(&slave), "suffix arrived outside the protected mode");
-                let suffix = &paste.bytes()[paste.bytes().len() - 64..];
-                send_input(&master, suffix, deadline, &mut child);
-                send_input(&master, b"\n", deadline, &mut child);
-            }
-            "signal" => {
-                assert_eq!(
-                    crate::unix_ffi::kill_pid(child.id() as i32, libc::SIGTERM),
-                    0
-                );
-            }
-            _ => unreachable!(),
-        }
-    }
-    let mut observed = Paste::empty();
-    if case == "backpressure" {
-        // Keep the master unread until the child has completed restoration.
-        while child.try_wait().unwrap().is_none() {
-            if Instant::now() >= deadline {
-                expire(&mut child);
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    } else {
-        let mut chunk = InputChunk([0; 1024]);
-        loop {
-            match master.read(&mut chunk.0) {
-                Ok(n) if n != 0 => assert!(observed.extend(&chunk.0[..n])),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if child.try_wait().unwrap().is_some() {
-                        break;
-                    }
-                }
-                _ => panic!("invalid private terminal observation"),
-            }
-            if Instant::now() >= deadline {
-                expire(&mut child);
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
+    send_pty_case(case, &master, &slave, &paste, &mut child, deadline);
+    let observed = read_pty_output(case, &mut master, &mut child, deadline);
     let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
@@ -358,6 +246,139 @@ fn run_pty(case: &str, target: Option<(&Path, u32)>) {
     assert_eq!(restored.c_cflag, original.c_cflag);
     assert_eq!(restored.c_lflag, original.c_lflag);
     assert_eq!(restored.c_cc, original.c_cc);
+}
+
+fn open_pty(case: &str) -> (File, File) {
+    let mut master = -1;
+    let mut slave = -1;
+    // SAFETY: openpty returns two fresh descriptors; optional outputs are omitted.
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        },
+        0
+    );
+    // SAFETY: successful openpty transferred these distinct descriptors to us.
+    let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+    if case == "valid-cr" {
+        let mut inherited = mode(&slave);
+        inherited.c_lflag |= libc::EXTPROC;
+        // SAFETY: the owned slave descriptor and initialized termios are live.
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &raw const inherited) },
+            0
+        );
+        assert_ne!(mode(&slave).c_lflag & libc::EXTPROC, 0);
+    }
+    (master, slave)
+}
+
+fn send_pty_case(
+    case: &str,
+    master: &File,
+    slave: &File,
+    paste: &Paste,
+    child: &mut Child,
+    deadline: Instant,
+) {
+    if !matches!(
+        case,
+        "display" | "no-tty" | "wrong-daemon" | "partial-entry"
+    ) {
+        while !noecho(slave) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !noecho(slave) {
+            expire(child);
+        }
+        match case {
+            "valid" | "valid-cr" | "partial-restore" => {
+                for bytes in paste.bytes().chunks(1024) {
+                    send_input(master, bytes, deadline, child);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let enter = if case == "valid-cr" { b"\r" } else { b"\n" };
+                send_input(master, enter, deadline, child);
+            }
+            "overflow" => {
+                for _ in 0..9 {
+                    send_input(master, &[b'a'; 1024], deadline, child);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            "extra" | "truncated" => {
+                let bytes = paste.bytes();
+                let end = bytes.len() - 8;
+                for part in bytes[..end].chunks(1024) {
+                    send_input(master, part, deadline, child);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if case == "extra" {
+                    let mut last = [0; 10];
+                    last[..8].copy_from_slice(&bytes[end..]);
+                    last[8..].copy_from_slice(b"\nx");
+                    send_input(master, &last, deadline, child);
+                } else {
+                    send_input(master, b"\n", deadline, child);
+                }
+            }
+            "backpressure" => send_input(master, b"invalid\n", deadline, child),
+            "late-suffix" => {
+                // A control byte refuses the frame. Send the remaining bytes
+                // only after the production discard boundary has started.
+                send_input(master, b"\x00", deadline, child);
+                await_suffix_drain(child, deadline);
+                assert!(noecho(slave), "suffix arrived outside the protected mode");
+                let suffix = &paste.bytes()[paste.bytes().len() - 64..];
+                send_input(master, suffix, deadline, child);
+                send_input(master, b"\n", deadline, child);
+            }
+            "signal" => {
+                assert_eq!(
+                    crate::unix_ffi::kill_pid(i32::try_from(child.id()).unwrap(), libc::SIGTERM),
+                    0
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn read_pty_output(case: &str, master: &mut File, child: &mut Child, deadline: Instant) -> Paste {
+    let mut observed = Paste::empty();
+    if case == "backpressure" {
+        // Keep the master unread until the child has completed restoration.
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                expire(child);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    } else {
+        let mut chunk = InputChunk([0; 1024]);
+        loop {
+            match master.read(&mut chunk.0) {
+                Ok(n) if n != 0 => assert!(observed.extend(&chunk.0[..n])),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if child.try_wait().unwrap().is_some() {
+                        break;
+                    }
+                }
+                _ => panic!("invalid private terminal observation"),
+            }
+            if Instant::now() >= deadline {
+                expire(child);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    observed
 }
 
 pub(super) fn observe_suffix_drain() {
@@ -633,42 +654,7 @@ async fn production_pty() {
         (DAEMON, group, 0o660)
     );
 
-    let mut daemon = tokio::process::Command::new("/usr/bin/sudo")
-        .args([
-            "-n",
-            "--",
-            "/usr/bin/setpriv",
-            "--reuid",
-            "65534",
-            "--regid",
-            &group.to_string(),
-            "--clear-groups",
-            "--no-new-privs",
-            "--",
-            "/usr/bin/python3",
-            "-I",
-            "-B",
-            "-c",
-            SYNTHETIC_DAEMON,
-        ])
-        .arg(&path)
-        .arg(&wrong)
-        .arg(owner.to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut ready = [0];
-    timeout(
-        Duration::from_secs(4),
-        daemon.stdout.as_mut().unwrap().read_exact(&mut ready),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(ready, *b"R");
+    let mut daemon = start_synthetic_daemon(&path, &wrong, owner, group).await;
     for case in [
         "valid-cr",
         "overflow",
@@ -706,4 +692,49 @@ async fn production_pty() {
             .success()
     );
     std::fs::remove_dir(&dir).unwrap();
+}
+
+async fn start_synthetic_daemon(
+    path: &Path,
+    wrong: &Path,
+    owner: u32,
+    group: u32,
+) -> tokio::process::Child {
+    let mut daemon = tokio::process::Command::new("/usr/bin/sudo")
+        .args([
+            "-n",
+            "--",
+            "/usr/bin/setpriv",
+            "--reuid",
+            "65534",
+            "--regid",
+            &group.to_string(),
+            "--clear-groups",
+            "--no-new-privs",
+            "--",
+            "/usr/bin/python3",
+            "-I",
+            "-B",
+            "-c",
+            SYNTHETIC_DAEMON,
+        ])
+        .arg(path)
+        .arg(wrong)
+        .arg(owner.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut ready = [0];
+    timeout(
+        Duration::from_secs(4),
+        daemon.stdout.as_mut().unwrap().read_exact(&mut ready),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(ready, *b"R");
+    daemon
 }
