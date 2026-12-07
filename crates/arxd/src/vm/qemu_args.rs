@@ -1662,4 +1662,253 @@ mod tests {
             "backing role"
         );
     }
+
+    #[test]
+    fn golden_inspection_uses_exact_read_only_qemu_img_arguments() {
+        let tool = artifact(ArtifactRole::QemuImg, "E:/QEMU tools/qemu-img.exe");
+        let golden = artifact(ArtifactRole::Golden, "D:/VM images/golden.qcow2");
+        let plan = golden_info(&tool, &golden, &header(None)).unwrap();
+        assert_eq!(plan.image().as_str(), r"E:\QEMU tools\qemu-img.exe");
+        assert_eq!(
+            plan.args(),
+            [
+                "info",
+                "--output=json",
+                "-f",
+                "qcow2",
+                r"D:\VM images\golden.qcow2"
+            ]
+        );
+    }
+
+    #[test]
+    fn image_creation_reserves_whole_clusters_and_accepts_the_exact_ceiling() {
+        let tool = artifact(ArtifactRole::QemuImg, "E:/bundle/qemu-img.exe");
+        let staging = artifact(ArtifactRole::Staging, "D:/VM images/staging.qcow2");
+        // One and two 64 KiB data clusters, 32 bytes per cluster, and four metadata clusters.
+        for (size, ceiling, accepted) in [
+            (1, 327_712, true),
+            (65_536, 327_711, false),
+            (65_536, 327_712, true),
+            (65_537, 327_712, false),
+            (65_537, 393_279, false),
+            (65_537, 393_280, true),
+        ] {
+            assert_eq!(
+                create_args(&tool, &staging, None, size, ceiling).is_ok(),
+                accepted,
+                "size {size}, ceiling {ceiling}"
+            );
+        }
+
+        let golden = artifact(ArtifactRole::Golden, "D:/VM images/golden.qcow2");
+        let plain = header(None);
+        let (image, args) =
+            create_args(&tool, &staging, Some((&golden, &plain)), 65_537, 393_280).unwrap();
+        assert_eq!(image.as_str(), r"E:\bundle\qemu-img.exe");
+        assert_eq!(
+            args,
+            [
+                "create",
+                "-f",
+                "qcow2",
+                "-o",
+                "compat=1.1,cluster_size=65536,lazy_refcounts=off",
+                "-F",
+                "qcow2",
+                "-b",
+                r"D:\VM images\golden.qcow2",
+                r"D:\VM images\staging.qcow2",
+                "65537",
+            ]
+        );
+    }
+
+    #[test]
+    fn snapshot_inspection_binds_the_role_to_position_and_backing() {
+        use ArtifactRole::{Golden, GuestDisk, SnapshotDisk, SnapshotStagingDisk, StaticDisk};
+        use SnapshotDiskRole::{Active, Backup, Staging};
+
+        let golden = artifact(Golden, "D:/vm/golden.qcow2");
+        let plain = header(None);
+        let backed = header(Some(r"D:\vm\golden.qcow2"));
+        let backing = Some((&golden, plain.as_slice()));
+        let size = 1_048_576;
+        for (position, role, header, expected_golden) in [
+            (Active, StaticDisk, plain.as_slice(), None),
+            (Active, GuestDisk, backed.as_slice(), backing),
+            (Backup, SnapshotDisk, plain.as_slice(), None),
+            (Staging, SnapshotStagingDisk, backed.as_slice(), backing),
+        ] {
+            let disk = artifact(role, "D:/vm/snapshot.qcow2");
+            let info =
+                SnapshotInfo::checked(&disk, position, header, expected_golden, size).unwrap();
+            assert_eq!(info.disk_role, role);
+            assert!(std::ptr::eq(info.disk(), &raw const disk));
+            assert_eq!(info.path().as_str(), r"D:\vm\snapshot.qcow2");
+            assert_eq!(info.golden().is_some(), expected_golden.is_some());
+            assert_eq!(
+                info.args(),
+                [
+                    "info",
+                    "--output=json",
+                    "-f",
+                    "qcow2",
+                    r"D:\vm\snapshot.qcow2"
+                ]
+            );
+        }
+
+        let static_disk = artifact(StaticDisk, "D:/vm/static.qcow2");
+        assert!(SnapshotInfo::checked(&static_disk, Active, &backed, backing, size).is_err());
+        assert!(SnapshotInfo::checked(&static_disk, Active, &plain, None, size + 1).is_err());
+
+        let guest = artifact(GuestDisk, "D:/vm/guest.qcow2");
+        let mut wrong_golden_size = plain.clone();
+        wrong_golden_size[24..32].copy_from_slice(&2_097_152u64.to_be_bytes());
+        assert!(
+            SnapshotInfo::checked(
+                &guest,
+                Active,
+                &backed,
+                Some((&golden, &wrong_golden_size)),
+                size,
+            )
+            .is_err()
+        );
+        let alias = artifact(GuestDisk, "d:/VM/GOLDEN.qcow2");
+        assert!(SnapshotInfo::checked(&alias, Active, &backed, backing, size).is_err());
+    }
+
+    fn fixture_identity(tag: u8) -> FileIdentity {
+        FileIdentity {
+            volume: 1,
+            file: [tag; 16],
+        }
+    }
+
+    fn fixture_pin(size: u64) -> ArtifactPin {
+        ArtifactPin {
+            size,
+            sha256: [1; 32],
+        }
+    }
+
+    #[test]
+    fn public_egress_custody_requires_identity_and_an_independently_bounded_pin() {
+        use crate::vm::public_egress::{MAX_EXECUTABLE_BYTES, MAX_POLICY_BYTES};
+        use ArtifactRole::{PublicEgressPolicy, PublicEgressQemu};
+
+        for (role, maximum) in [
+            (PublicEgressQemu, MAX_EXECUTABLE_BYTES),
+            (PublicEgressPolicy, MAX_POLICY_BYTES),
+        ] {
+            for (identified, size, accepted) in [
+                (false, Some(1), false),
+                (true, None, false),
+                (true, Some(0), false),
+                (true, Some(1), true),
+                (true, Some(maximum), true),
+                (true, Some(maximum + 1), false),
+            ] {
+                let mut input = artifact(role, "D:/egress/input");
+                if identified {
+                    input = input.with_identity(fixture_identity(1));
+                }
+                if let Some(size) = size {
+                    input = input.with_pin(fixture_pin(size));
+                }
+                let result = match role {
+                    PublicEgressQemu => held_executable(&input),
+                    PublicEgressPolicy => custodied_policy(&input).map(|path| {
+                        assert_eq!(path.as_str(), r"D:\egress\input");
+                    }),
+                    _ => unreachable!(),
+                };
+                assert_eq!(result.is_ok(), accepted, "{role:?}, {identified}, {size:?}");
+            }
+        }
+        let tool = artifact(PublicEgressQemu, "D:/egress/qemu.exe")
+            .with_identity(fixture_identity(1))
+            .with_pin(fixture_pin(1));
+        assert_eq!(custodied_policy(&tool), Err(InvalidPath));
+    }
+
+    #[test]
+    fn installer_binding_rejects_missing_identity_or_required_pin_and_empty_pins() {
+        use ArtifactRole::{StaticDisk, UbuntuInstallIso};
+
+        let bare = artifact(StaticDisk, "D:/installer/disk.qcow2");
+        let held = bare.clone().with_identity(fixture_identity(1));
+        let empty = held.clone().with_pin(fixture_pin(0));
+        let pinned = held.clone().with_pin(fixture_pin(17));
+        for (input, role, needs_pin, accepted) in [
+            (&bare, StaticDisk, false, false),
+            (&held, StaticDisk, false, true),
+            (&held, StaticDisk, true, false),
+            (&empty, StaticDisk, false, false),
+            (&pinned, StaticDisk, true, true),
+            (&pinned, UbuntuInstallIso, true, false),
+        ] {
+            let mut inputs = Vec::new();
+            let result = bind(&mut inputs, input, role, needs_pin);
+            assert_eq!(result.is_ok(), accepted, "{input:?}, {role:?}, {needs_pin}");
+            if accepted {
+                let [bound] = inputs.as_slice() else {
+                    panic!("expected one installer artifact");
+                };
+                assert_eq!(result, Ok(bound.path));
+                assert_eq!(bound.role, role);
+                assert_eq!(Some(bound.identity), input.identity());
+                assert_eq!(bound.pin, input.pin());
+            } else {
+                assert!(inputs.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn installer_binding_rejects_object_identity_and_case_insensitive_path_aliases() {
+        use ArtifactRole::{UbuntuCidata, UbuntuInstallIso};
+
+        let first = artifact(UbuntuInstallIso, "D:/installer/setup.iso")
+            .with_identity(fixture_identity(1))
+            .with_pin(fixture_pin(17));
+        for (path, tag, accepted) in [
+            ("D:/installer/seed.iso", 1, false),
+            ("d:/INSTALLER/SETUP.ISO", 2, false),
+            ("D:/installer/seed.iso", 2, true),
+            ("D:/installer/setup.iso/seed.iso", 2, true),
+            ("D:/installer", 2, true),
+        ] {
+            let second = artifact(UbuntuCidata, path)
+                .with_identity(fixture_identity(tag))
+                .with_pin(fixture_pin(17));
+            let mut inputs = Vec::new();
+            bind(&mut inputs, &first, UbuntuInstallIso, true).unwrap();
+            assert_eq!(
+                bind(&mut inputs, &second, UbuntuCidata, true).is_ok(),
+                accepted,
+                "{path}, identity {tag}"
+            );
+            assert_eq!(inputs.len(), 1 + usize::from(accepted));
+        }
+    }
+
+    #[test]
+    fn installer_cd_uses_a_read_only_raw_node_with_an_explicit_device_bus() {
+        let path = LocalPath::parse("D:/VM media/setup.iso").unwrap();
+        let mut args = vec!["-nodefaults".to_owned()];
+        cd(&mut args, "installer", &path, "ide.1");
+        assert_eq!(args.len(), 5);
+        assert_eq!(args[..2], ["-nodefaults", "-blockdev"]);
+        assert_eq!(
+            serde_json::from_str::<Value>(&args[2]).unwrap(),
+            json!({
+                "driver": "raw", "node-name": "installer", "read-only": true,
+                "file": {"driver": "file", "filename": r"D:\VM media\setup.iso", "read-only": true},
+            })
+        );
+        assert_eq!(args[3..], ["-device", "ide-cd,drive=installer,bus=ide.1"]);
+    }
 }
