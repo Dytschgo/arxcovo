@@ -27,9 +27,9 @@ use windows_sys::Win32::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
             GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SE_OBJECT_TYPE,
         },
-        CreateRestrictedToken, CreateWellKnownSid, DACL_SECURITY_INFORMATION, DuplicateTokenEx,
-        EqualSid, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
-        GetSecurityDescriptorOwner, GetSecurityDescriptorSacl, IsTokenRestricted, IsWellKnownSid,
+        CreateRestrictedToken, DACL_SECURITY_INFORMATION, DuplicateTokenEx, EqualSid,
+        GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+        GetSecurityDescriptorOwner, GetSecurityDescriptorSacl, IsWellKnownSid,
         LABEL_SECURITY_INFORMATION, LookupAccountNameW, LookupPrivilegeValueW,
         OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
         SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SYSTEM_MANDATORY_LABEL_ACE, SecurityImpersonation,
@@ -43,11 +43,11 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         CreateDirectoryW, DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-        FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
-        FILE_WRITE_EA, READ_CONTROL, SetFileAttributesW, WRITE_DAC, WRITE_OWNER,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, READ_CONTROL, WRITE_DAC,
+        WRITE_OWNER,
     },
     System::{
         JobObjects::{
@@ -106,7 +106,7 @@ use scm::check_scm;
 #[cfg(test)]
 use token::TokenStorage;
 use token::{
-    Sid, TokenBufferClass, TokenDwordClass, TokenOutput, privilege_entries, token_buffer,
+    Sid, TokenBufferClass, TokenDwordClass, TokenOutput, privilege_entries, sid, token_buffer,
     token_dword, token_information,
 };
 
@@ -245,16 +245,6 @@ fn opened_token(
     // Only a failed native open may report ERROR_NO_TOKEN. If it succeeded
     // with an invalid output, reject it independently of the last error.
     adopt().map_err(|_| refused())
-}
-
-fn sid(kind: WELL_KNOWN_SID_TYPE) -> io::Result<[u32; 17]> {
-    let mut buffer = [0u32; 17];
-    let mut bytes = u32::try_from(size_of_val(&buffer)).expect("size fits in u32");
-    // SAFETY: aligned SECURITY_MAX_SID_SIZE output, no domain needed.
-    succeeded(unsafe {
-        CreateWellKnownSid(kind, null_mut(), buffer.as_mut_ptr().cast(), &raw mut bytes)
-    })?;
-    Ok(buffer)
 }
 
 fn service_sid() -> io::Result<[u32; 17]> {
@@ -543,9 +533,11 @@ fn restrict_token(source: &OwnedHandle, deny_only: &[PSID]) -> io::Result<OwnedH
 }
 
 fn no_restricting_sids(token: &OwnedHandle) -> bool {
-    // SAFETY: the live token handle has TOKEN_QUERY. IsTokenRestricted checks
-    // for restricting SIDs, which ADR 0059 omits so MIC decides write access.
-    (unsafe { IsTokenRestricted(token.as_raw_handle()) }) == 0
+    // ADR 0059 omits restricting SIDs so MIC decides write access. Require a
+    // successful, bounded query: a failed query does not prove the list empty.
+    token_buffer(token, TokenBufferClass::RestrictedSids)
+        .and_then(|buffer| buffer.restricting_sids_empty())
+        .is_ok_and(|empty| empty)
 }
 
 fn verify_restrictions(token: &OwnedHandle) -> io::Result<()> {
@@ -579,6 +571,16 @@ fn verify_service_child_token(token: &OwnedHandle, service_sid: &[u32; 17]) -> i
 struct Descriptor(PSECURITY_DESCRIPTOR);
 
 #[derive(Clone, Copy)]
+enum DescriptorSource<'a> {
+    Sddl(&'a [u16]),
+    Object {
+        handle: HANDLE,
+        kind: SE_OBJECT_TYPE,
+        flags: OBJECT_SECURITY_INFORMATION,
+    },
+}
+
+#[derive(Clone, Copy)]
 enum DescriptorAcl {
     Discretionary,
     LowLabel,
@@ -593,44 +595,66 @@ impl Drop for Descriptor {
 
 impl Descriptor {
     fn from_sddl(sddl: &str) -> io::Result<Self> {
-        let sddl = wide(sddl);
-        let mut value = null_mut();
-        // SAFETY: fixed terminated SDDL and initialized output slot.
-        succeeded(unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &raw mut value,
-                null_mut(),
-            )
-        })?;
-        Ok(Self(value))
+        Self::acquire(DescriptorSource::Sddl(&wide(sddl)))
     }
 
     fn object(
-        h: HANDLE,
+        handle: HANDLE,
         kind: SE_OBJECT_TYPE,
         flags: OBJECT_SECURITY_INFORMATION,
     ) -> io::Result<Self> {
-        let mut value = null_mut();
-        // SAFETY: handle supports READ_CONTROL and descriptor is allocated by Windows.
-        let error = unsafe {
-            GetSecurityInfo(
-                h,
-                kind,
-                flags,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                &raw mut value,
-            )
-        };
-        if error == ERROR_SUCCESS {
-            Ok(Self(value))
-        } else {
-            Err(io::Error::from_raw_os_error(error.cast_signed()))
+        Self::acquire(DescriptorSource::Object {
+            handle,
+            kind,
+            flags,
+        })
+    }
+
+    fn acquire(source: DescriptorSource<'_>) -> io::Result<Self> {
+        if let DescriptorSource::Sddl(text) = source {
+            must(
+                text.split_last()
+                    .is_some_and(|(&last, body)| last == 0 && !body.contains(&0)),
+            )?;
         }
+        let mut value = null_mut();
+        // SAFETY: the SDDL is NUL-terminated, or the object is passed as an
+        // opaque handle without dereferencing or taking ownership of it. Both
+        // constructors write to the live output slot and transfer a descriptor
+        // allocated for LocalFree only on success.
+        unsafe {
+            match source {
+                DescriptorSource::Sddl(text) => {
+                    succeeded(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        text.as_ptr(),
+                        SDDL_REVISION_1,
+                        &raw mut value,
+                        null_mut(),
+                    ))?;
+                }
+                DescriptorSource::Object {
+                    handle,
+                    kind,
+                    flags,
+                } => {
+                    let error = GetSecurityInfo(
+                        handle,
+                        kind,
+                        flags,
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                        &raw mut value,
+                    );
+                    if error != ERROR_SUCCESS {
+                        return Err(io::Error::from_raw_os_error(error.cast_signed()));
+                    }
+                }
+            }
+        }
+        must(!value.is_null())?;
+        Ok(Self(value))
     }
 
     fn admin_owner(&self) -> io::Result<()> {
@@ -942,12 +966,9 @@ fn remove_tree(path: &Path, depth: usize, budget: &mut usize) -> io::Result<()> 
         let entry = entry?.path();
         // symlink_metadata opens the reparse point itself, never its target.
         let attributes = std::fs::symlink_metadata(&entry)?.file_attributes();
-        if attributes & FILE_ATTRIBUTE_READONLY != 0 {
-            let name = wide_path(&entry)?;
-            // SAFETY: fixed absolute path of an entry inside this workspace.
-            succeeded(unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_NORMAL) })?;
-        }
         if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            // On Windows 11, std retries a read-only file with no-follow
+            // POSIX deletion. This avoids changing the entry's attributes.
             std::fs::remove_file(&entry)?;
         } else if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             // Removes the junction or link itself, whatever its target holds.

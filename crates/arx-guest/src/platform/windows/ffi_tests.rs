@@ -1,6 +1,8 @@
 use super::token::TokenBuffer;
 use super::*;
-use windows_sys::Win32::Security::{TOKEN_GROUPS, WinLowLabelSid};
+use windows_sys::Win32::Security::{
+    TOKEN_GROUPS, WinAuthenticatedUserSid, WinBuiltinUsersSid, WinLowLabelSid, WinWorldSid,
+};
 
 const SYSTEM_SID: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
 
@@ -77,6 +79,26 @@ fn sid_checks_revision_width_and_single_subauthority() {
 }
 
 #[test]
+fn fixed_sids_match_windows_notation() {
+    for (kind, expected) in [
+        (WinBuiltinAdministratorsSid, "S-1-5-32-544"),
+        (WinBuiltinBackupOperatorsSid, "S-1-5-32-551"),
+        (WinBuiltinPowerUsersSid, "S-1-5-32-547"),
+        (WinLocalAccountAndAdministratorSid, "S-1-5-114"),
+        (WinLocalServiceSid, "S-1-5-19"),
+        (WinLocalSystemSid, "S-1-5-18"),
+        (WinLowLabelSid, "S-1-16-4096"),
+        (WinAuthenticatedUserSid, "S-1-5-11"),
+        (WinBuiltinUsersSid, "S-1-5-32-545"),
+        (WinWorldSid, "S-1-1-0"),
+    ] {
+        let mut words = sid(kind).unwrap();
+        assert_eq!(sid_string(words.as_mut_ptr().cast()).unwrap(), expected);
+    }
+    assert!(sid(windows_sys::Win32::Security::WinAccountDomainAdminsSid).is_err());
+}
+
+#[test]
 fn allowed_ace_rejects_a_sid_that_crosses_its_boundary() {
     let mut two_aces = [0; 40];
     let kind = u8::try_from(ACCESS_ALLOWED_ACE_TYPE).unwrap();
@@ -103,6 +125,33 @@ fn default_dacl_verifies_a_restricted_token() {
     let source = open_token(TokenSource::CurrentProcess, TOKEN_SOURCE_ACCESS).unwrap();
     let restricted = restrict_token(&source, &[]).unwrap();
     verify_default_dacl(&restricted).unwrap();
+}
+
+#[test]
+fn restricting_sid_check_requires_a_readable_empty_list() {
+    const OFFSET: usize = offset_of!(TOKEN_GROUPS, Groups);
+    let bytes = [0];
+    let truncated = test_buffer(&bytes, bytes.len(), TokenBufferClass::RestrictedSids);
+    assert!(truncated.restricting_sids_empty().is_err());
+    let empty = 0u32.to_ne_bytes();
+    let wrong_class = test_buffer(&empty, empty.len(), TokenBufferClass::Groups);
+    assert!(wrong_class.restricting_sids_empty().is_err());
+    let empty = test_buffer(&empty, empty.len(), TokenBufferClass::RestrictedSids);
+    assert!(empty.restricting_sids_empty().unwrap());
+
+    let mut nonempty = [0; OFFSET + size_of::<SID_AND_ATTRIBUTES>()];
+    nonempty[..4].copy_from_slice(&1u32.to_ne_bytes());
+    let buffer = test_buffer(&nonempty, nonempty.len(), TokenBufferClass::RestrictedSids);
+    assert!(!buffer.restricting_sids_empty().unwrap());
+    let buffer = test_buffer(
+        &nonempty,
+        nonempty.len() - 1,
+        TokenBufferClass::RestrictedSids,
+    );
+    assert!(buffer.restricting_sids_empty().is_err());
+
+    let unreadable = open_token(TokenSource::CurrentProcess, TOKEN_DUPLICATE).unwrap();
+    assert!(!no_restricting_sids(&unreadable));
 }
 
 #[test]
@@ -182,6 +231,37 @@ fn descriptor_acl_kinds_are_checked_independently() {
     let both = Descriptor::from_sddl("D:(A;;GA;;;SY)S:(ML;;NR;;;LW)").unwrap();
     assert!(!both.dacl().unwrap().is_null());
     assert!(both.low_label().is_err());
+}
+
+#[test]
+fn descriptor_acquisition_checks_inputs_and_owns_the_returned_buffer() {
+    use windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE;
+
+    let from_sddl = Descriptor::from_sddl("O:SYD:(A;;GA;;;SY)").unwrap();
+    from_sddl.admin_owner().unwrap();
+    assert!(!from_sddl.dacl().unwrap().is_null());
+    assert!(Descriptor::from_sddl("O:SY\0O:LS").is_err());
+    assert!(Descriptor::from_sddl("invalid").is_err());
+
+    let root = std::env::temp_dir().join(format!("arx-ffi-descriptor-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let retained = {
+        let directory = checked_file(&root, true).unwrap();
+        Descriptor::object(
+            directory.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+        )
+        .unwrap()
+    };
+    assert!(!retained.dacl().unwrap().is_null());
+    assert_eq!(
+        Descriptor::object(null_mut(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION)
+            .err()
+            .and_then(|error| error.raw_os_error()),
+        Some(ERROR_INVALID_HANDLE.cast_signed())
+    );
 }
 
 #[test]
@@ -432,6 +512,31 @@ fn checked_file_distinguishes_files_and_directories_on_live_handles() {
         path.symlink_metadata().unwrap_err().kind(),
         io::ErrorKind::NotFound
     );
+}
+
+#[test]
+fn workspace_removes_readonly_link_without_changing_other_links() {
+    let root = std::env::temp_dir().join(format!("arx-ffi-readonly-link-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let workspace = root.join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let original = root.join("retained.txt");
+    let entry = workspace.join("entry.txt");
+    std::fs::write(&original, b"fixture").unwrap();
+    std::fs::hard_link(&original, &entry).unwrap();
+    let mut permissions = original.metadata().unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&original, permissions).unwrap();
+    assert!(entry.metadata().unwrap().permissions().readonly());
+
+    Workspace(workspace.clone()).remove().unwrap();
+    assert_eq!(
+        workspace.symlink_metadata().unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(std::fs::read(&original).unwrap(), b"fixture");
+    assert!(original.metadata().unwrap().permissions().readonly());
 }
 
 #[test]
