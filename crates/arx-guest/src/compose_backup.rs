@@ -1072,6 +1072,9 @@ fn run_linux_backup_helper_inner() -> Result<(), BackupHelperError> {
 }
 
 #[cfg(test)]
+mod pure_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};

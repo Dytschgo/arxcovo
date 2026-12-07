@@ -69,6 +69,7 @@ on:
           - guest-static-origin
           - guest-fixture-probe
           - guest-docker-trial
+          - guest-compose-backup-pure
 permissions:
   contents: read
 concurrency:
