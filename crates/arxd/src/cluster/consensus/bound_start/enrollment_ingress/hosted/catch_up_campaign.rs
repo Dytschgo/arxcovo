@@ -143,7 +143,7 @@ async fn mint_and_join(
     let (plan, [address, _], listeners) = plan_with_listeners(layout, "join", endpoint.ip())?;
     let [wrap, staging] = custody(layout)?;
     let paste = transfer::encode(endpoint, root, &code).map_err(|_| "paste encoding")?;
-    let (join, mut observer) = durable_join::start_retained(
+    let (join, mut progress) = durable_join::start_retained(
         Destination {
             plan,
             wrap,
@@ -157,9 +157,19 @@ async fn mint_and_join(
         ready_issuer.tls.time.clone(),
     )
     .map_err(|_| "join launch refused")?;
+    confirm_enrollment(observed, &mut progress, &voters, sequence).await?;
+    Ok((join, address, listeners))
+}
+
+async fn confirm_enrollment(
+    observed: &Observation,
+    progress: &mut durable_join::Observer,
+    voters: &BoundVoters,
+    sequence: u8,
+) -> Result<()> {
     timeout(OBSERVE, async {
         tokio::select! {
-            phase = observer.terminal() => {
+            phase = progress.terminal() => {
                 eprintln!("C9 early join phase={phase:?}");
                 return Err("join ended before actual issuer Redeem completion");
             }
@@ -184,14 +194,14 @@ async fn mint_and_join(
     })
     .await
     .map_err(|_| "issuer exchange elapsed")??;
-    if timeout(OBSERVE, observer.terminal())
+    if timeout(OBSERVE, progress.terminal())
         .await
         .map_err(|_| "publication elapsed")?
         != durable_join::Status::Published
     {
         return Err("retained publication refused");
     }
-    Ok((join, address, listeners))
+    Ok(())
 }
 
 fn stored(node: &ConsensusNode, end: u64) -> Result<Vec<(LogPos, StoredEntry)>> {
@@ -204,13 +214,12 @@ fn stored(node: &ConsensusNode, end: u64) -> Result<Vec<(LogPos, StoredEntry)>> 
         .map_err(|_| "bounded log read refused")
 }
 
-async fn retained_node(job: &Job) -> Result<Arc<tokio::sync::Mutex<ConsensusNode>>> {
+fn retained_node(job: &Job) -> Result<Arc<tokio::sync::Mutex<ConsensusNode>>> {
     job.state().node.clone().ok_or("retained node missing")
 }
 
 async fn engine(job: &Job) -> Result<Engine> {
-    retained_node(job)
-        .await?
+    retained_node(job)?
         .lock()
         .await
         .raft
@@ -275,7 +284,7 @@ async fn applied(
     if run.phase() != Some(phase) {
         return Err("applied phase mismatch");
     }
-    let node = retained_node(run.job).await?;
+    let node = retained_node(run.job)?;
     let node = node.lock().await;
     let store = node
         .sm
@@ -352,49 +361,21 @@ struct Learners {
     recovered: Option<Run>,
 }
 
-async fn campaign(
+struct AppendedHistory {
+    redeem: LogPos,
+    vote: openraft::Vote<crate::cluster::consensus::LeaderId>,
+    membership: (LogPos, MembershipBlob),
+}
+
+async fn append_learner_history(
     issuer: &Job,
-    issuer_observer: &mut Observer,
-    layouts: [&Layout; 2],
-    endpoint: SocketAddr,
-    observed: &Arc<Observation>,
-    learners: &mut Learners,
-) -> Result<()> {
-    ready(issuer, issuer_observer, Status::FounderReady).await?;
-    let root = issuer
-        .state()
-        .owner
-        .as_ref()
-        .ok_or("issuer owner missing")?
-        .read("ca.der", 4096)
-        .map_err(|_| "issuer CA unavailable")?;
-    let transport = {
-        let state = issuer.state();
-        state
-            .founder
-            .as_ref()
-            .ok_or("founder transport missing")?
-            .transport_for_test()
-            .try_lock()
-            .map_err(|_| "issuer transport busy")?
-            .factory_for_test()
-    };
-    let mut factory = transport;
-    let (one, address, listeners) =
-        mint_and_join(issuer, layouts[0], endpoint, &root, observed, 1).await?;
-    learners.one = Some(
-        learner::start_published(one, Params::default(), Some(HostedCatchUp(())))
-            .map_err(|_| "consume first publication")?,
-    );
-    let one = learners.one.as_mut().unwrap();
-    hand_off_listeners(one.job, listeners);
-    ready(one.job, &mut one.observer, Status::LearnerReady).await?;
-    if one.phase() != Some(Phase::Bootstrap) {
-        return Err("initial learner was not virgin");
-    }
+    factory: &mut PeerFactory,
+    one: &Run,
+    address: SocketAddr,
+) -> Result<AppendedHistory> {
     let e1 = one.original();
     let (vote, rows) = {
-        let issuer_node = retained_node(issuer).await?;
+        let issuer_node = retained_node(issuer)?;
         let node = issuer_node.lock().await;
         let vote = node
             .raft
@@ -433,7 +414,7 @@ async fn campaign(
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| "encode crossing entries")?;
     append(
-        &mut factory,
+        factory,
         one,
         address,
         AppendEntriesRequest {
@@ -450,7 +431,7 @@ async fn campaign(
         .ok_or("applied founder membership missing")?;
     {
         let key = issuer.state().issuer.as_ref().ok_or("issuer missing")?.key;
-        let learner_node = retained_node(one.job).await?;
+        let learner_node = retained_node(one.job)?;
         let node = learner_node.lock().await;
         let store = node
             .sm
@@ -466,7 +447,7 @@ async fn campaign(
         }
     }
     append(
-        &mut factory,
+        factory,
         one,
         address,
         AppendEntriesRequest {
@@ -482,16 +463,22 @@ async fn campaign(
         return Err("E1 membership changed");
     }
     eprintln!("C9 Append replies and durable apply checked at {prefix:?} and {e1:?}");
+    Ok(AppendedHistory {
+        redeem: e1,
+        vote,
+        membership: founding_membership,
+    })
+}
 
-    let (two, address2, listeners) =
-        mint_and_join(issuer, layouts[1], endpoint, &root, observed, 2).await?;
-    learners.two = Some(
-        learner::start_published(two, Params::default(), Some(HostedCatchUp(())))
-            .map_err(|_| "consume second publication")?,
-    );
-    let two = learners.two.as_mut().unwrap();
-    hand_off_listeners(two.job, listeners);
-    ready(two.job, &mut two.observer, Status::LearnerReady).await?;
+async fn install_issuer_snapshot(
+    issuer: &Job,
+    factory: &mut PeerFactory,
+    two: &Run,
+    address2: SocketAddr,
+    appended: &AppendedHistory,
+) -> Result<()> {
+    let e1 = appended.redeem;
+    let vote = appended.vote;
     let e2 = two.original();
     if two.phase() != Some(Phase::Bootstrap) || e2.index <= e1.index {
         return Err("second learner not virgin or E2 not distinct");
@@ -503,7 +490,7 @@ async fn campaign(
         .map_err(|_| "issuer E2 apply elapsed")?
         .map_err(|_| "issuer apply closed")?;
     {
-        let issuer_node = retained_node(issuer).await?;
+        let issuer_node = retained_node(issuer)?;
         let node = issuer_node.lock().await;
         let history = stored(&node, e2.index + 1)?;
         let mut membership = 0;
@@ -547,7 +534,7 @@ async fn campaign(
     if snapshot.meta.last_log_id != built
         || built != Some(id(snap_pos))
         || snap_pos != e2
-        || snap_members != Some(founding_membership.clone())
+        || snap_members.as_ref() != Some(&appended.membership)
         || metrics.vote != vote
     {
         return Err("issuer snapshot differed from observed build");
@@ -570,10 +557,65 @@ async fn campaign(
         eprintln!("C9 full snapshot reply refused: {reply:?}");
         return Err("full snapshot reply refused");
     }
-    if applied(two, snap_pos, Phase::Strict).await? != Some(founding_membership) {
+    if applied(two, snap_pos, Phase::Strict).await?.as_ref() != Some(&appended.membership) {
         return Err("installed membership mismatch");
     }
     eprintln!("C9 snapshot reply and durable install checked at {snap_pos:?}");
+    Ok(())
+}
+
+async fn campaign(
+    issuer: &Job,
+    issuer_observer: &mut Observer,
+    layouts: [&Layout; 2],
+    endpoint: SocketAddr,
+    observed: &Arc<Observation>,
+    learners: &mut Learners,
+) -> Result<()> {
+    ready(issuer, issuer_observer, Status::FounderReady).await?;
+    let root = issuer
+        .state()
+        .owner
+        .as_ref()
+        .ok_or("issuer owner missing")?
+        .read("ca.der", 4096)
+        .map_err(|_| "issuer CA unavailable")?;
+    let transport = {
+        let state = issuer.state();
+        state
+            .founder
+            .as_ref()
+            .ok_or("founder transport missing")?
+            .transport_for_test()
+            .try_lock()
+            .map_err(|_| "issuer transport busy")?
+            .factory_for_test()
+    };
+    let mut factory = transport;
+    let (one, address, listeners) =
+        mint_and_join(issuer, layouts[0], endpoint, &root, observed, 1).await?;
+    learners.one = Some(
+        learner::start_published(one, Params::default(), Some(HostedCatchUp(())))
+            .map_err(|_| "consume first publication")?,
+    );
+    let one = learners.one.as_mut().unwrap();
+    hand_off_listeners(one.job, listeners);
+    ready(one.job, &mut one.observer, Status::LearnerReady).await?;
+    if one.phase() != Some(Phase::Bootstrap) {
+        return Err("initial learner was not virgin");
+    }
+    let appended = append_learner_history(issuer, &mut factory, one, address).await?;
+
+    let (two, address2, listeners) =
+        mint_and_join(issuer, layouts[1], endpoint, &root, observed, 2).await?;
+    learners.two = Some(
+        learner::start_published(two, Params::default(), Some(HostedCatchUp(())))
+            .map_err(|_| "consume second publication")?,
+    );
+    let two = learners.two.as_mut().unwrap();
+    hand_off_listeners(two.job, listeners);
+    ready(two.job, &mut two.observer, Status::LearnerReady).await?;
+    install_issuer_snapshot(issuer, &mut factory, two, address2, &appended).await?;
 
     let expectation = close_run(learners.one.take().unwrap(), true)
         .await?
@@ -589,8 +631,10 @@ async fn campaign(
     if recovered.phase() != Some(Phase::Strict) || recovered.has_receipt() {
         return Err("reopened learner not strict");
     }
+    let e1 = appended.redeem;
+    let vote = appended.vote;
     let rows_before = {
-        let node = retained_node(recovered.job).await?;
+        let node = retained_node(recovered.job)?;
         let node = node.lock().await;
         stored(&node, i64::MAX as u64 + 1)?
             .into_iter()
@@ -611,7 +655,7 @@ async fn campaign(
     )
     .await?;
     let rows_after = {
-        let node = retained_node(recovered.job).await?;
+        let node = retained_node(recovered.job)?;
         let node = node.lock().await;
         stored(&node, i64::MAX as u64 + 1)?
             .into_iter()
@@ -639,7 +683,7 @@ async fn retained_learner_append_snapshot_and_recover() {
         enrollment: endpoint,
     };
     let [wrap, staging] = custody(&issuer_layout).unwrap();
-    let (job, mut observer, supervisor) = dispatch_founder(
+    let (job, mut founder_status, supervisor) = dispatch_founder(
         plan,
         intent,
         Params::default(),
@@ -653,7 +697,7 @@ async fn retained_learner_append_snapshot_and_recover() {
     let mut learners = Learners::default();
     let first = campaign(
         job,
-        &mut observer,
+        &mut founder_status,
         [&one, &two],
         endpoint,
         &observed,
@@ -677,7 +721,7 @@ async fn retained_learner_append_snapshot_and_recover() {
     }
     let issuer_closed = matches!(timeout(CLEANUP, supervisor).await, Ok(Ok(())))
         && matches!(
-            observer.status(),
+            founder_status.status(),
             Status::Clean | Status::ClosedAfterFounderRefusal
         );
     if issuer_closed {
@@ -685,7 +729,7 @@ async fn retained_learner_append_snapshot_and_recover() {
     } else {
         eprintln!(
             "C9 frozen issuer close refused: {:?} {:?}",
-            observer.status(),
+            founder_status.status(),
             job.state().close_failure
         );
         cleanup.push(Err("issuer close unproven"));

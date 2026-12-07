@@ -88,7 +88,7 @@ fn resolve(
         Ok((uid, account.gid.ok_or(InstallError::Account)?))
     };
     // ADR 0047: the service worker account is fixed and never an administrator.
-    let (daemon_uid, daemon_gid) = user(DAEMON_ACCOUNT, false)?;
+    let (daemon_uid, primary_group) = user(DAEMON_ACCOUNT, false)?;
     let (owner_uid, _) = user(&r.operator_account, true)?;
     let (agent_uid, _) = user(&r.agent_account, true)?;
     // The standard-rights build account never has administrator membership.
@@ -97,7 +97,7 @@ fn resolve(
         owner_uid,
         owner_gid: group(&r.control_group)?,
         daemon_uid,
-        daemon_gid,
+        daemon_gid: primary_group,
         agent_uid,
         build_uid,
     })
@@ -122,14 +122,14 @@ fn group(value: &str) -> Result<u32, InstallError> {
                 record.as_mut_ptr(),
                 buffer.as_mut_ptr(),
                 buffer.len(),
-                &mut result,
+                &raw mut result,
             ),
             None => libc::getgrnam_r(
                 name.as_ptr(),
                 record.as_mut_ptr(),
                 buffer.as_mut_ptr(),
                 buffer.len(),
-                &mut result,
+                &raw mut result,
             ),
         }
     };
@@ -502,7 +502,7 @@ fn write_private(
         libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
         0o600,
     ) {
-        Ok(owned) => File::from(owned),
+        Ok(fd) => File::from(fd),
         // No O_TMPFILE support on this filesystem: refuse rather than stage
         // under a mutable name.
         Err(_) => return Err(InstallError::Io),

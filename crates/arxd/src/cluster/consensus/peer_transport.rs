@@ -543,15 +543,17 @@ impl TransportOwner {
                     _ = stop.changed() => return,
                     incoming = listener.accept() => incoming,
                 };
-                let Ok((socket, _peer)) = incoming else {
+                let Ok((socket, peer)) = incoming else {
                     return;
                 };
+                #[cfg(not(all(test, target_os = "linux")))]
+                let _ = peer;
                 let deadline = Instant::now() + INBOUND_BUDGET;
                 #[cfg(all(test, target_os = "linux"))]
                 let trace = shared.hooks.gated_inbound.get().and_then(Weak::upgrade);
                 #[cfg(all(test, target_os = "linux"))]
                 if let Some(trace) = &trace {
-                    trace.inbound(_peer, "accepted", None);
+                    trace.inbound(peer, "accepted", None);
                 }
                 let Ok(mut state) = shared.state.lock() else {
                     return;
@@ -564,7 +566,7 @@ impl TransportOwner {
                 };
                 #[cfg(all(test, target_os = "linux"))]
                 if let Some(trace) = &trace {
-                    trace.inbound(_peer, "admission", trace_refusal(admitted.as_ref().err()));
+                    trace.inbound(peer, "admission", trace_refusal(admitted.as_ref().err()));
                 }
                 let admission = match admitted {
                     Ok(admission) => admission,
@@ -573,7 +575,7 @@ impl TransportOwner {
                         drop(join_errors);
                         #[cfg(all(test, target_os = "linux"))]
                         GatedCallTrace::server_event(
-                            trace.as_deref().map(|trace| (trace, _peer)),
+                            trace.as_deref().map(|trace| (trace, peer)),
                             Event::Refused(reason),
                         );
                         event(&shared, Event::Refused(reason));
@@ -596,16 +598,16 @@ impl TransportOwner {
                             handshake,
                             deadline,
                             #[cfg(all(test, target_os = "linux"))]
-                            trace.as_deref().map(|trace| (trace, _peer)),
+                            trace.as_deref().map(|trace| (trace, peer)),
                         ),
                     )
                     .await
                     .unwrap_or(Err(Refusal::Deadline));
                     #[cfg(all(test, target_os = "linux"))]
                     if let Some(trace) = &trace {
-                        trace.inbound(_peer, "finished", trace_refusal(result.as_ref().err()));
+                        trace.inbound(peer, "finished", trace_refusal(result.as_ref().err()));
                         GatedCallTrace::server_event(
-                            Some((trace, _peer)),
+                            Some((trace, peer)),
                             Event::Finished(result.as_ref().err().copied()),
                         );
                     }

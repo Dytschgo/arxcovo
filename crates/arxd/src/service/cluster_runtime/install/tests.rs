@@ -18,14 +18,14 @@ impl Fixture {
     /// The `private_fixture` layout from `cluster_runtime::tests`, without a
     /// configuration file. Root tests use an unprivileged daemon identity.
     fn new() -> Self {
-        let (euid, egid) = (
+        let (caller, caller_group) = (
             crate::unix_ffi::effective_uid(),
             crate::unix_ffi::effective_gid(),
         );
-        let (uid, gid) = if euid == 0 {
+        let (uid, gid) = if caller == 0 {
             (65534, 65534)
         } else {
-            (euid, egid)
+            (caller, caller_group)
         };
         let root = tempfile::tempdir().unwrap();
         let fixture = Self { root, uid, gid };
@@ -605,7 +605,7 @@ fn extended_acl(mode: u32, named: u32) -> Vec<u8> {
         (0x20, other, u32::MAX),
     ] {
         value.extend(tag.to_le_bytes());
-        value.extend((perm as u16).to_le_bytes());
+        value.extend(u16::try_from(perm).unwrap().to_le_bytes());
         value.extend(id.to_le_bytes());
     }
     value
@@ -975,13 +975,25 @@ impl Resolver for Accounts {
 
 #[test]
 fn accounts_resolve_to_the_fixed_daemon_and_named_roles() {
+    type Field = fn(&mut Request) -> &mut String;
+    struct AdminDaemon;
+    impl Resolver for AdminDaemon {
+        fn account(&self, value: &str) -> Result<Account, Error> {
+            let mut account = Accounts.account(value)?;
+            account.administrative |= value == "arxd-cluster";
+            Ok(account)
+        }
+        fn workspace_safe(&self, _: &str) -> Result<bool, Error> {
+            panic!("no workspace observation")
+        }
+    }
+
     let control = |name: &str| match name {
         "arxd-control" => Ok(1200),
         _ => Err(InstallError::Account),
     };
     let r = request(Role::Founder);
     assert_eq!(resolve(&r, &Accounts, control), Ok(IDS));
-    type Field = fn(&mut Request) -> &mut String;
     let cases: [(Field, &str); 6] = [
         (|r| &mut r.build_account, "admin-build"),
         (|r| &mut r.build_account, "missing"),
@@ -998,17 +1010,6 @@ fn accounts_resolve_to_the_fixed_daemon_and_named_roles() {
             Err(InstallError::Account),
             "{value}"
         );
-    }
-    struct AdminDaemon;
-    impl Resolver for AdminDaemon {
-        fn account(&self, value: &str) -> Result<Account, Error> {
-            let mut account = Accounts.account(value)?;
-            account.administrative |= value == "arxd-cluster";
-            Ok(account)
-        }
-        fn workspace_safe(&self, _: &str) -> Result<bool, Error> {
-            panic!("no workspace observation")
-        }
     }
     assert_eq!(
         resolve(&r, &AdminDaemon, control),

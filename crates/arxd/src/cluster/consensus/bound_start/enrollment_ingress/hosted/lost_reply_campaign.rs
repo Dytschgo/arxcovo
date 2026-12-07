@@ -67,7 +67,7 @@ fn retained_destination(path: &Path) -> DestinationObjects {
     DestinationObjects { directories }
 }
 
-const LOG_WINDOW: u64 = 16;
+const LOG_WINDOW: u16 = 16;
 
 struct LogReadback {
     state: LogState,
@@ -77,7 +77,7 @@ struct LogReadback {
 fn read_log(log: &mut VoteLogStore) -> Result<LogReadback, String> {
     let state = log.log_state().map_err(|error| format!("{error:?}"))?;
     let rows = log
-        .entries(0, LOG_WINDOW, LOG_WINDOW as usize)
+        .entries(0, u64::from(LOG_WINDOW), usize::from(LOG_WINDOW))
         .map_err(|error| format!("{error:?}"))?;
     Ok(LogReadback { state, rows })
 }
@@ -245,7 +245,10 @@ fn inventory(
     let LogReadback { state, rows } = read_log(&mut log.lock().unwrap()).unwrap();
     assert!(state.purged.is_none());
     let last = state.last.expect("J4 nonempty log");
-    assert!(last.index < LOG_WINDOW, "J4 log exceeds bounded inventory");
+    assert!(
+        last.index < u64::from(LOG_WINDOW),
+        "J4 log exceeds bounded inventory"
+    );
     let key = suppressed.key.expect("J4 accepted CSR key");
     let mut enroll = Vec::new();
     let mut membership = Vec::new();
@@ -278,7 +281,7 @@ fn inventory(
                             "J4 applied Redeem differs from dispatched attempt"
                         );
                     }
-                    _ => panic!("J4 unexpected enrollment command"),
+                    Command::Remove { .. } => panic!("J4 unexpected enrollment command"),
                 }
                 enroll.push((at, command));
             }
@@ -308,6 +311,10 @@ fn inventory(
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The campaign traces both client flows through shared failure evidence and the same guaranteed teardown"
+)]
 async fn retained_issuer_lost_reply_leaves_original_destination_spent() {
     let layout = Layout::new();
     let (plan, [peer_addr, endpoint], listeners) =
@@ -322,7 +329,7 @@ async fn retained_issuer_lost_reply_leaves_original_destination_spent() {
     };
     let [wrap, staging] = private_dirs(&layout, ["wrap", "custody"]);
 
-    let (job, mut observer, supervisor) = dispatch_founder(
+    let (job, mut founder_status, supervisor) = dispatch_founder(
         plan,
         intent,
         Params::default(),
@@ -335,7 +342,7 @@ async fn retained_issuer_lost_reply_leaves_original_destination_spent() {
     let observed = Arc::new(Observation::default());
     let mut evidence = AttemptEvidence::default();
     let first = AssertUnwindSafe(async {
-        observe_retained_status(&mut observer, Status::FounderReady, job).await?;
+        observe_retained_status(&mut founder_status, Status::FounderReady, job).await?;
         eprintln!("J4 founder ready; issuer Engine started");
         let (node, root, clock, time) = {
             let state = job.state();
@@ -486,27 +493,27 @@ async fn retained_issuer_lost_reply_leaves_original_destination_spent() {
     require_attempt("J4", first, &close, job);
 }
 
-#[tokio::test]
-async fn applied_redeem_then_issuance_refusal_keeps_effect_evidence() {
+fn synthetic_position(index: u64) -> LogPos {
+    LogPos {
+        term: 4,
+        leader: 1,
+        index,
+    }
+}
+
+fn apply_synthetic_redemption(dir: &Path) -> (VoteLogStore, StateStore, NodeId, LogPos) {
     use crate::cluster::{enrollment::FoundMembers, state_store::Init};
 
-    let layout = Layout::new();
-    let dir = layout.root.path().join("state");
     let cluster = [1; 16];
     let first_free = NodeId::new(2).unwrap();
     let mut store = StateStore::open(
-        &dir,
+        dir,
         Init {
             cluster,
             first_free,
         },
     )
     .unwrap();
-    let position = |index| LogPos {
-        term: 4,
-        leader: 1,
-        index,
-    };
     let founder_key = KeyDigest::of_spki(b"J4 synthetic founder").unwrap();
     let membership = WireMembership::new(
         vec![[1].into_iter().collect()],
@@ -515,11 +522,11 @@ async fn applied_redeem_then_issuance_refusal_keeps_effect_evidence() {
     .unwrap();
     let mut rows = vec![
         (
-            position(0),
+            synthetic_position(0),
             StoredEntry::Membership(MembershipBlob::new(membership.encode().unwrap()).unwrap()),
         ),
         (
-            position(1),
+            synthetic_position(1),
             StoredEntry::Enrollment(Command::Found {
                 cluster,
                 members: FoundMembers::new([(FOUNDER, founder_key)]).unwrap(),
@@ -537,10 +544,10 @@ async fn applied_redeem_then_issuance_refusal_keeps_effect_evidence() {
         Ok::<_, ()>(())
     })
     .unwrap();
-    let redeemed = position(3);
+    let redeemed = synthetic_position(3);
     rows.extend([
         (
-            position(2),
+            synthetic_position(2),
             StoredEntry::Enrollment(Command::Mint {
                 cluster,
                 actor: [3; 16],
@@ -566,8 +573,16 @@ async fn applied_redeem_then_issuance_refusal_keeps_effect_evidence() {
     for (at, entry) in &rows[2..] {
         store.apply(*at, entry).unwrap();
     }
-    let mut log = VoteLogStore::open(&dir, cluster).unwrap();
+    let mut log = VoteLogStore::open(dir, cluster).unwrap();
     log.append(&rows).unwrap();
+    (log, store, first_free, redeemed)
+}
+
+#[tokio::test]
+async fn applied_redeem_then_issuance_refusal_keeps_effect_evidence() {
+    let layout = Layout::new();
+    let (log, store, first_free, redeemed) =
+        apply_synthetic_redemption(&layout.root.path().join("state"));
 
     let log = Arc::new(Mutex::new(log));
     let state = Arc::new(Mutex::new(store));
@@ -593,9 +608,9 @@ async fn applied_redeem_then_issuance_refusal_keeps_effect_evidence() {
     assert_eq!(
         proposal_positions(&readback.log.unwrap()),
         [
-            ("Membership", position(0)),
-            ("Found", position(1)),
-            ("Mint", position(2)),
+            ("Membership", synthetic_position(0)),
+            ("Found", synthetic_position(1)),
+            ("Mint", synthetic_position(2)),
             ("Redeem", redeemed),
         ]
     );
