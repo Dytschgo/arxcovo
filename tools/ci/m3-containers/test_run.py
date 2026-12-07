@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 import stat
 import struct
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import get_ident
 from types import SimpleNamespace
@@ -1571,7 +1572,7 @@ class ReconnectDiagnostics(unittest.TestCase):
                 [((5, 1, 9), b"membership-before-sentinel"), ((5, 1, 10), b"membership-second-sentinel")],
                 [(5, 1, 8)], (5, 1))
 
-    def observe(self, phase, followups=(), *, latest=None, cleanup=(), budget=60.0, resources=None):
+    def observe(self, phase, followups=(), *, latest=None, cleanup=(), budget=60.0, resources=None, read_followup=None):
         if resources is None:
             resources = Mock(root=Path("/fixture"), facts={}, failure_diagnostic=None)
             resources.cleanup.return_value = list(cleanup)
@@ -1580,7 +1581,7 @@ class ReconnectDiagnostics(unittest.TestCase):
         clock = SimpleNamespace(now=0.0)
         samples = []
         observations = Mock(side_effect=[phase, *(followups or ())])
-        read_evidence, read_owner = campaign.evidence, campaign.owner
+        read_evidence, read_owner = read_followup or campaign.evidence, campaign.owner
         handle = b"query-handle-sentinel".ljust(32, b"h")
         before = bytes((1, 1, 1, 1, 1)) + struct.pack(">QQ", 120, 121) + handle
         after = bytes((1, 2, 2, 1, 1)) + struct.pack(">QQ", 130, 131) + handle
@@ -1723,6 +1724,71 @@ class ReconnectDiagnostics(unittest.TestCase):
                 with self.subTest(budget=budget, stalled_at=stalled_at):
                     self.check_stalled_followup(budget, stalled_at, reap_delay=0.01, launch_delay=0.25)
 
+    def test_unsettled_launch_leaves_teardown_budget_and_cli_exits_with_receipt(self):
+        child = """
+import sys
+from threading import Event
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, sys.argv[1])
+from test_run import ReconnectDiagnostics, fixture, isolation, run
+
+identity = {"repo": run.REPO, "head": "0" * 40, "run": "1", "attempt": "1"}
+resources = isolation.Resources(identity, fixture.load_pins(), fixture.TOOLS, live=True)
+entered, blocked = Event(), Event()
+waits = []
+real_live_run = run.live_run
+
+def stall(*_args, **_options):
+    entered.set()
+    blocked.wait()
+
+def timeout_pending(_future, *, timeout):
+    assert entered.wait(timeout=5)
+    waits.append(timeout)
+    run.time.sleep(timeout)
+    raise TimeoutError
+
+def followup(_node, _end, *, launch, **_options):
+    launch(["fixture-helper"], start_new_session=True)
+
+def teardown(end):
+    resources.facts["fixture_budget"] = fixture.remaining(end)
+    run.time.sleep(fixture.LIVE_TIME["cleanup"] - 0.05)
+    resources.facts["fixture_removed"] = True
+
+resources.remember("fixture-teardown", teardown)
+
+def live_fixture(_env, _uid):
+    with patch.object(run, "live_run", real_live_run):
+        receipt, _samples = ReconnectDiagnostics().observe(
+            3, None, resources=resources, budget=0.1, read_followup=followup)
+    assert len(waits) == 2
+    assert 0 <= waits[1] <= 0.020001, waits
+    assert not blocked.is_set()
+    return receipt
+
+with patch.multiple(resources, contain=Mock(), network=Mock(), retire_probes=Mock()), \\
+     patch.object(run.subprocess, "Popen", side_effect=stall), \\
+     patch.object(run.Future, "result", timeout_pending), \\
+     patch.object(run, "live_run", side_effect=live_fixture), \\
+     patch.object(run.sys, "platform", "linux"), patch.object(run.os, "geteuid", return_value=0, create=True):
+    sys.exit(run.entry(["--mode", "live"], {"SUDO_UID": "1001"}))
+"""
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", child, str(fixture.HERE)],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr, "")
+        lines = result.stdout.splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("C16 receipt "))
+        receipt = json.loads(lines[0].removeprefix("C16 receipt "))
+        self.assert_reconnect_failure(receipt, 3, recovery="unavailable")
+        self.assertAlmostEqual(receipt["containment"]["fixture_budget"], fixture.LIVE_TIME["cleanup"])
+        self.assertIs(receipt["containment"]["fixture_removed"], True)
+        self.assertEqual(receipt["cleanup"], "incomplete")
+        self.assertEqual(receipt["cleanup_errors"], ["status-launch"])
+
     def check_stalled_followup(self, budget, stalled_at, *, reap_delay, launch_delay=0):
         identity = {"repo": run.REPO, "head": "0" * 40, "run": "1", "attempt": "1"}
         resources = isolation.Resources(identity, fixture.load_pins(), fixture.TOOLS, live=True)
@@ -1760,10 +1826,18 @@ class ReconnectDiagnostics(unittest.TestCase):
                 run.time.sleep(timeout)
                 raise TimeoutError
             if launch_delay and index == stop_index + 1:
-                # Cleanup begins after activation has returned. Only then finish Popen.
-                run.time.sleep(started_launch + launch_delay - run.time.monotonic())
-                release_constructor.set()
+                self.assertTrue(release_constructor.is_set())
+                self.assertLessEqual(timeout, 0.020001)
             return real_result(future, timeout=5)
+
+        def fixture_teardown(end):
+            until_launch = started_launch + launch_delay - run.time.monotonic()
+            self.assertGreater(fixture.remaining(end), until_launch)
+            run.time.sleep(until_launch)
+            release_constructor.set()
+
+        if launch_delay:
+            resources.remember("fixture-teardown", fixture_teardown)
 
         def popen(argv, *, start_new_session=False, **_options):
             nonlocal started_launch
@@ -1847,7 +1921,7 @@ class ReconnectDiagnostics(unittest.TestCase):
             self.assertEqual(stalled.poll(), -9)
             self.assertEqual(len(waits), 1)
             self.assertIsNone(waits[0][1])
-            self.assertEqual([label for label, _action in resources.cleanup_stack], ["status-launch"])
+            self.assertEqual([label for label, _action in resources.status_cleanup_stack], ["status-launch"])
             stalled.stdin.close.assert_called_once()
             stalled.stdout.close.assert_called_once()
             return

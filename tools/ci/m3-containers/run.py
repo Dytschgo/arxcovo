@@ -604,9 +604,9 @@ def launch_status_helper(resources, end, argv, **options):
         finished.result(timeout=max(0, cleanup_end - time.monotonic()))
 
     remaining(end)
-    # Retain ownership even if Popen finishes after the activation or cleanup deadline.
+    # A pending launch makes cleanup incomplete. The receipt can still reach the caller.
     try:
-        Thread(target=spawn, daemon=False).start()
+        Thread(target=spawn, daemon=True).start()
     except RuntimeError:
         raise Refusal("status-launch") from None
     try:
@@ -617,7 +617,7 @@ def launch_status_helper(resources, end, argv, **options):
     finally:
         handoff.set()
         if not adopted:
-            resources.remember("status-launch", reap_launch)
+            resources.remember_status_cleanup("status-launch", reap_launch)
 
 
 @contextmanager

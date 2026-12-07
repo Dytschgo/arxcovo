@@ -168,6 +168,7 @@ class Resources:
         self.probe_units = {}
         self.node_links = {}
         self.cleanup_stack = []
+        self.status_cleanup_stack = []
         self.facts = {}
         self.failure_diagnostic = None
 
@@ -177,13 +178,23 @@ class Resources:
     def remember(self, label, cleanup):
         self.cleanup_stack.append((label, cleanup))
 
+    def remember_status_cleanup(self, label, cleanup):
+        self.status_cleanup_stack.append((label, cleanup))
+
     def cleanup(self, end):
         errors = []
-        for label, action in reversed(self.cleanup_stack):
-            try:
-                action(end)
-            except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
-                errors.append(label)
+
+        def unwind(stack, deadline):
+            for label, action in reversed(stack):
+                try:
+                    action(deadline)
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+                    errors.append(label)
+
+        unwind(self.cleanup_stack, end)
+        if self.status_cleanup_stack:
+            # Give all deferred status helpers one shared wait after fixture teardown.
+            unwind(self.status_cleanup_stack, min(end, time.monotonic() + 0.02))
         return errors
 
     def arena(self):
@@ -940,7 +951,7 @@ class Resources:
         try:
             kill_and_reap(end)
         except (OSError, subprocess.TimeoutExpired):
-            self.remember("status-helper", kill_and_reap)
+            self.remember_status_cleanup("status-helper", kill_and_reap)
 
     def wait_path(self, node, path, end, process=None):
         result = self.nodes[node][2] / "root" / path.removeprefix("/")
