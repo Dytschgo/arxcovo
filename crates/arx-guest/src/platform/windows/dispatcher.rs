@@ -23,7 +23,6 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, READ_CONTROL,
 };
-use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Services::{
     RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
     SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING,
@@ -37,7 +36,7 @@ use super::native::{
     HandleInheritance, Wait, event, finite_wait_millis, join_ready, millis_left, open_existing,
     signal, signaled, succeeded, wait_for,
 };
-use super::overlapped::{self, TransferError, transfer};
+use super::overlapped::{self, TransferError};
 use super::policy::read_policy;
 use super::{
     CLEANUP_BUDGET, Executor, MAX_PATH_UNITS, Profile, SELF_TEST, SERVICE_NAME, admit, run_profile,
@@ -45,9 +44,7 @@ use super::{
 
 pub(super) const PORT_NAME: &[u8] = b"org.arxcovo.agent.0";
 const PORT_GUID: GUID = GUID::from_u128(0x6fde7521_1b65_48ae_b628_80be62016026);
-const PORT_INFO_IOCTL: u32 = 0x0022_2002;
 const MAX_INTERFACES: u32 = 64;
-const MAX_PORT_INFO: usize = 512;
 const START_BUDGET: Duration = Duration::from_secs(30);
 const IO_BUDGET: Duration = Duration::from_secs(5);
 const SESSION_BACKOFF: Duration = Duration::from_millis(250);
@@ -484,28 +481,8 @@ fn open_matching_port(
         }
         Err(_) => return Err("serial interface inaccessible"),
     };
-    let info = transfer(
-        &device,
-        stop,
-        Some(deadline.min(Instant::now() + IO_BUDGET)),
-        vec![0; MAX_PORT_INFO],
-        |device, bytes, size, pending| {
-            // SAFETY: transfer holds the output buffer and OVERLAPPED through completion.
-            unsafe {
-                DeviceIoControl(
-                    device,
-                    PORT_INFO_IOCTL,
-                    null(),
-                    0,
-                    bytes.cast(),
-                    size,
-                    null_mut(),
-                    pending,
-                )
-            }
-        },
-    )
-    .map_err(|_| "serial port information unavailable")?;
+    let info = overlapped::read_port_info(&device, stop, deadline.min(Instant::now() + IO_BUDGET))
+        .map_err(|_| "serial port information unavailable")?;
     let name = port_name(&info).ok_or("serial port information malformed")?;
     Ok(if name == PORT_NAME {
         PortProbe::Matched(device)

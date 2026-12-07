@@ -316,20 +316,12 @@ fn overlapped_input_timeout_and_stop_cancel_and_drain() {
         } else {
             Instant::now() + Duration::from_millis(250)
         };
-        let started = Cell::new(false);
-        let result = transfer(
+        let result = overlapped::write_observing_pending(
             &writer,
             &stop,
-            Some(deadline),
+            deadline,
             vec![1; 256 * 1024],
-            |h, buf, len, ov| {
-                // SAFETY: held, overdemanding write on a connected non-reading endpoint.
-                let pending = unsafe { WriteFile(h, buf, len, null_mut(), ov) };
-                assert_eq!(
-                    succeeded(pending).unwrap_err().raw_os_error(),
-                    Some(ERROR_IO_PENDING.cast_signed())
-                );
-                started.set(true);
+            || {
                 if cancel {
                     signal(&stop);
                 } else {
@@ -338,11 +330,8 @@ fn overlapped_input_timeout_and_stop_cancel_and_drain() {
                         thread::sleep(Duration::from_millis(5));
                     }
                 }
-                unsafe { SetLastError(ERROR_IO_PENDING) };
-                pending
             },
         );
-        assert!(started.get(), "overlapped I/O started before expiry");
         if cancel {
             assert!(
                 matches!(result, Err(TransferError::Cancelled)),
