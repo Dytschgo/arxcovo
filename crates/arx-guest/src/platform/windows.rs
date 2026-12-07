@@ -579,14 +579,19 @@ fn no_linked_token(token: &OwnedHandle) -> io::Result<()> {
         token,
         TokenDwordClass::ElevationType,
     )?))?;
-    // Secondary check: a returned linked handle always refuses. Its failure
-    // codes vary by token origin, so they are deliberately not interpreted.
     let mut linked = TOKEN_LINKED_TOKEN::default();
-    if token_information(token, TokenOutput::Linked(&mut linked), &mut 0).is_ok() {
-        drop(handle(linked.LinkedToken)?);
-        return Err(refused());
+    let query = token_information(token, TokenOutput::Linked(&mut linked), &mut 0);
+    check_linked_token(&query, linked)
+}
+
+fn check_linked_token(query: &io::Result<()>, linked: TOKEN_LINKED_TOKEN) -> io::Result<()> {
+    // Failure codes vary by token origin. Success always refuses, while
+    // ownership of a valid output still transfers back from Windows.
+    if query.is_err() {
+        return Ok(());
     }
-    Ok(())
+    drop(handle(linked.LinkedToken).map_err(|_| refused())?);
+    Err(refused())
 }
 
 /// Groups that become deny-only in every script token. `CreateRestrictedToken`
@@ -866,22 +871,19 @@ fn impersonation_token(token: &OwnedHandle) -> io::Result<OwnedHandle> {
 }
 
 fn as_restricted<T>(token: &OwnedHandle, check: impl FnOnce() -> T) -> io::Result<T> {
-    struct Revert(fn());
+    struct Revert;
     impl Drop for Revert {
         fn drop(&mut self) {
-            (self.0)();
-        }
-    }
-    // SAFETY: this dedicated worker owns its impersonation scope. A
-    // successful assignment immediately arms reversion, including on unwind.
-    let _revert = unsafe {
-        succeeded(SetThreadToken(null(), token.as_raw_handle()))?;
-        Revert(|| {
-            if RevertToSelf() == 0 {
+            // SAFETY: this guard is armed only after successful impersonation
+            // and stays on the same worker thread through normal return or unwind.
+            if unsafe { RevertToSelf() } == 0 {
                 std::process::abort();
             }
-        })
-    };
+        }
+    }
+    // SAFETY: this worker owns its impersonation scope and retains the token.
+    succeeded(unsafe { SetThreadToken(null(), token.as_raw_handle()) })?;
+    let _revert = Revert;
     Ok(check())
 }
 
@@ -894,38 +896,37 @@ fn denied<T>(result: io::Result<T>) -> io::Result<()> {
 
 fn protect_parent(token: &OwnedHandle, authority: &OwnedHandle) -> io::Result<()> {
     let security = Descriptor::from_sddl("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;RC;;;OW)")?;
-    let pid = std::process::id();
-    // SAFETY: apply the live descriptor to the current process and retained
-    // authority token. Then probe that same process under the restricted
-    // identity; successful OpenProcess calls transfer non-inheritable handles.
-    unsafe {
-        for target in [GetCurrentProcess(), authority.as_raw_handle()] {
-            succeeded(SetKernelObjectSecurity(
-                target,
-                DACL_SECURITY_INFORMATION,
-                security.0,
-            ))?;
-        }
-        as_restricted(token, || {
-            // Probe one right at a time: denial of a union would hide an allowed right.
-            for access in [
-                PROCESS_CREATE_PROCESS,
-                PROCESS_CREATE_THREAD,
-                PROCESS_VM_WRITE,
-                PROCESS_VM_OPERATION,
-                PROCESS_DUP_HANDLE,
-                WRITE_DAC,
-                WRITE_OWNER,
-            ] {
-                denied(handle(OpenProcess(access, 0, pid)))?;
-            }
-            denied(open_token(TokenSource::CurrentProcess, TOKEN_DUPLICATE))?;
-            denied(open_token(
-                TokenSource::CurrentProcess,
-                TOKEN_ADJUST_PRIVILEGES,
-            ))
-        })?
+    for target in [None, Some(authority)] {
+        // SAFETY: the descriptor is live, and both the process pseudo handle
+        // and the retained authority handle permit writes to their DACLs.
+        let updated = unsafe {
+            let target = target.map_or_else(|| GetCurrentProcess(), OwnedHandle::as_raw_handle);
+            SetKernelObjectSecurity(target, DACL_SECURITY_INFORMATION, security.0)
+        };
+        succeeded(updated)?;
     }
+    let pid = std::process::id();
+    as_restricted(token, || {
+        // Probe one right at a time: denial of a union would hide an allowed right.
+        for access in [
+            PROCESS_CREATE_PROCESS,
+            PROCESS_CREATE_THREAD,
+            PROCESS_VM_WRITE,
+            PROCESS_VM_OPERATION,
+            PROCESS_DUP_HANDLE,
+            WRITE_DAC,
+            WRITE_OWNER,
+        ] {
+            // SAFETY: the current process keeps this PID live. Success
+            // returns a new non-inheritable handle for the probe to own.
+            denied(handle(unsafe { OpenProcess(access, 0, pid) }))?;
+        }
+        denied(open_token(TokenSource::CurrentProcess, TOKEN_DUPLICATE))?;
+        denied(open_token(
+            TokenSource::CurrentProcess,
+            TOKEN_ADJUST_PRIVILEGES,
+        ))
+    })?
 }
 
 fn file_mapping() -> GENERIC_MAPPING {

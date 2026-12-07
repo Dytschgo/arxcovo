@@ -147,6 +147,41 @@ fn token_query_respects_requested_and_allocated_buffer_sizes() {
 }
 
 #[test]
+fn linked_token_query_distinguishes_failure_from_all_success_outputs() {
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::Foundation::{CompareObjectHandles, INVALID_HANDLE_VALUE};
+
+    let source = open_token(TokenSource::CurrentProcess, TOKEN_DUPLICATE).unwrap();
+    let mut linked = TOKEN_LINKED_TOKEN::default();
+    let error = token_information(&source, TokenOutput::Linked(&mut linked), &mut 0).unwrap_err();
+    assert_eq!(
+        error.raw_os_error(),
+        Some(ERROR_ACCESS_DENIED.cast_signed())
+    );
+    check_linked_token(&Err(error), linked).unwrap();
+
+    // Use a private token and retain a second handle to that same kernel
+    // object. Even if the raw handle slot is reused, the new object cannot
+    // be this token, which was never shared with other tests.
+    let observer = impersonation_token(&source).unwrap();
+    // SAFETY: the observer stays live. CompareObjectHandles reads the handle
+    // table and can reject a closed slot without dereferencing or owning it.
+    let refers_to_token = |raw| unsafe { CompareObjectHandles(raw, observer.as_raw_handle()) != 0 };
+    let returned = observer.try_clone().unwrap();
+    assert!(refers_to_token(returned.as_raw_handle()));
+    let raw = returned.into_raw_handle();
+    let error = check_linked_token(&Ok(()), TOKEN_LINKED_TOKEN { LinkedToken: raw }).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(!refers_to_token(raw));
+
+    for raw in [null_mut(), INVALID_HANDLE_VALUE] {
+        let error =
+            check_linked_token(&Ok(()), TOKEN_LINKED_TOKEN { LinkedToken: raw }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+}
+
+#[test]
 fn token_queries_distinguish_primary_thread_and_impersonation_tokens() {
     thread::spawn(|| {
         let primary =
