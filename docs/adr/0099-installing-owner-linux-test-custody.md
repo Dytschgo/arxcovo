@@ -116,11 +116,15 @@ Sentinel are **unverified on real hardware**. A hosted pidfd-only fixture
 can exercise a wait or peer binding. It establishes no atomic leaf
 placement, installed policy, storage authority or Sentinel readiness.
 
-The opt-in delegated tests in `linux_kvm_paused/native/tests/delegated.rs`
-use a held test ELF that serves the qualifier's QMP exchange without KVM.
-Run the Linux arxd test binary with
+Slice F-2a-qualifier Part 1 delivers the installing-owner custody proof types,
+visibility fence and portable supervisor recovery/settlement invariants. The
+native Linux qualifier adapter and its opt-in delegated test suite
+(`linux_kvm_paused/native/tests/delegated.rs`) are planned for Slice
+F-2a-qualifier Part 2 and are not yet present in Part 1. Once landed in Part 2,
+those opt-in delegated tests will use a held test ELF that serves the
+qualifier's QMP exchange without KVM: run the Linux `arxd` test binary with
 `linux_kvm_paused::native::tests::delegated --ignored --test-threads=1`
-under the eligible actor profile. Set `ARX_QUALIFIER_TEST_DELEGATION`
+under the eligible actor profile, setting `ARX_QUALIFIER_TEST_DELEGATION`
 to a disposable cgroup2 parent with all four controllers delegated and
 `TMPDIR` to executable fs-verity storage with `cc` and `fsverity` on
 `PATH`. The new-boot case seeds prior-boot evidence and checks it against

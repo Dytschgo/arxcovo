@@ -88,6 +88,11 @@ impl Scope {
             && self.pid_namespace != 0
             && (1000..u32::MAX).contains(&self.owner.uid)
             && (1..u32::MAX).contains(&self.owner.gid)
+            && self.owner_provenance.is_none_or(|digest| digest != [0; 32])
+    }
+
+    fn valid_for_new_attempt(&self) -> bool {
+        self.valid() && self.owner_provenance.is_some()
     }
 
     fn binds(&self, leaf: LeafKey, limits: Limits) -> bool {
@@ -98,6 +103,11 @@ impl Scope {
             && leaf.limits == limits
             && leaf.ancestor_pids_reserve > 0
             && leaf.ancestor_memory_reserve > 0
+            && leaf.cpu_policy.is_none_or(|digest| digest != [0; 32])
+    }
+
+    fn binds_new_leaf(&self, leaf: LeafKey, limits: Limits) -> bool {
+        self.binds(leaf, limits) && leaf.cpu_policy.is_some()
     }
 }
 
@@ -567,6 +577,13 @@ struct Live<H: SupervisorQualifierHost> {
     kill_uncertain: bool,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ScopeState {
+    SameScope,
+    Retired,
+    Unknown,
+}
+
 /// Service-side access to the protected journal directory. The permit
 /// pins the directory and excludes ancestry, writer and sidecar changes for
 /// the operation. The owner custody actor does not implement this interface.
@@ -627,7 +644,7 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
             return Err(Error::Invalid);
         }
         let scope = self.host.attest_scope()?;
-        if !scope.valid() || deadline <= Instant::now() {
+        if !scope.valid_for_new_attempt() || deadline <= Instant::now() {
             return Err(Error::Invalid);
         }
         let record = self
@@ -665,9 +682,22 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
             return Ok(None);
         };
         let result = self.drive(&mut live);
-        if !matches!(&result, Ok(Some(receipt)) if receipt.disposition != Disposition::Quarantined)
-        {
+        let keep_live = match &result {
+            Ok(Some(receipt)) if receipt.disposition != Disposition::Quarantined => false,
+            Ok(Some(receipt)) => {
+                live.pending.is_some()
+                    || receipt.cause() == Cause::SpawnUnknown
+                    || (live.child.is_some() && live.record.reap.is_none())
+            }
+            _ => true,
+        };
+        if keep_live {
             self.live = Some(live);
+        } else if matches!(
+            &result,
+            Ok(Some(receipt)) if receipt.disposition == Disposition::Quarantined
+        ) {
+            self.host.retire_quarantined(live.record.plan.attempt);
         }
         result
     }
@@ -683,25 +713,8 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
         self.journal
             .write_access(recovery::Journal::ensure_durable)?;
         let cutoff = live.cutoff();
-        if let Some(next) = &mut live.pending {
-            if let Some(cause) = cutoff
-                && next
-                    .receipt()
-                    .is_some_and(|receipt| receipt.disposition == Disposition::Qualified)
-                && self
-                    .journal
-                    .read_access(|journal| journal.get(next.plan.attempt))?
-                    .as_ref()
-                    == Some(&live.record)
-            {
-                next.refuse_late_success(cause);
-            }
-            self.journal
-                .write_access(|journal| journal.write(&live.record, next))?;
-            live.record = live.pending.take().ok_or(Error::Stale)?;
-            if live.record.phase != Phase::Terminal {
-                return Ok(None);
-            }
+        if self.flush_pending(live, cutoff)? {
+            return Ok(None);
         }
         if let Some(receipt) = live.record.receipt() {
             if receipt.disposition != Disposition::Quarantined
@@ -727,10 +740,24 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
                 None
             }
         });
-        if let Some(cause) = interruption {
+        if live
+            .leaf
+            .as_ref()
+            .is_some_and(|leaf| self.host.foreign_membership(leaf))
+        {
+            live.quarantine(&mut self.host, &mut next, Cause::RecoveryIdentity);
+        } else if let Some(cause) = interruption {
             live.stop(&mut self.host, &mut next, cause);
         } else {
             self.apply_phase(live, &mut next)?;
+        }
+        if next.phase != Phase::Terminal
+            && live
+                .leaf
+                .as_ref()
+                .is_some_and(|leaf| self.host.foreign_membership(leaf))
+        {
+            live.quarantine(&mut self.host, &mut next, Cause::RecoveryIdentity);
         }
         if next != live.record {
             if next.phase == Phase::Stopping && !live.record.phase.cleaning() {
@@ -740,6 +767,75 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
             live.pending = Some(next);
         }
         Ok(None)
+    }
+
+    /// Commit or confirm any staged transition. Returns `Ok(true)` when this
+    /// tick should stop before advancing phases (non-terminal commit or a
+    /// known-uncommitted charge-clearing write held on unknown attestation or
+    /// leaf state).
+    fn flush_pending(&mut self, live: &mut Live<H>, cutoff: Option<Cause>) -> Result<bool, Error> {
+        let Some(pending) = live.pending.as_ref() else {
+            return Ok(false);
+        };
+        let uncommitted_release = pending
+            .receipt()
+            .is_some_and(|receipt| receipt.disposition != Disposition::Quarantined)
+            && self
+                .journal
+                .read_access(|journal| journal.get(pending.plan.attempt))?
+                .as_ref()
+                == Some(&live.record);
+        if uncommitted_release {
+            let state = if live
+                .leaf
+                .as_ref()
+                .is_some_and(|leaf| self.host.foreign_membership(leaf))
+            {
+                ScopeState::Retired
+            } else {
+                match self.check_scope(&live.record.scope) {
+                    ScopeState::SameScope => {
+                        if let Some(leaf) = live.leaf.as_ref() {
+                            let populated =
+                                self.host.populated(leaf, LeafOccupancy::NoAuthorizedMember);
+                            if self.host.foreign_membership(leaf) || populated == Some(true) {
+                                ScopeState::Retired
+                            } else if populated == Some(false) {
+                                ScopeState::SameScope
+                            } else {
+                                ScopeState::Unknown
+                            }
+                        } else if live.record.leaf.is_some() {
+                            return Err(Error::Stale);
+                        } else {
+                            ScopeState::SameScope
+                        }
+                    }
+                    other => other,
+                }
+            };
+            match state {
+                ScopeState::SameScope => {
+                    if let Some(cause) = cutoff
+                        && let Some(next) = &mut live.pending
+                    {
+                        next.refuse_late_success(cause);
+                    }
+                }
+                ScopeState::Retired => {
+                    let mut quarantined = live.record.clone();
+                    live.quarantine(&mut self.host, &mut quarantined, Cause::RecoveryIdentity);
+                    quarantined.bump()?;
+                    live.pending = Some(quarantined);
+                }
+                ScopeState::Unknown => return Ok(true),
+            }
+        }
+        let next = live.pending.as_ref().ok_or(Error::Stale)?;
+        self.journal
+            .write_access(|journal| journal.write(&live.record, next))?;
+        live.record = live.pending.take().ok_or(Error::Stale)?;
+        Ok(live.record.phase != Phase::Terminal)
     }
 
     fn apply_phase(&mut self, live: &mut Live<H>, next: &mut Record) -> Result<(), Error> {
@@ -757,7 +853,9 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
                     &next.plan.attempt.leaf(),
                     next.plan.limits,
                 ) {
-                    LeafCreation::Bound(leaf, key) if next.scope.binds(key, next.plan.limits) => {
+                    LeafCreation::Bound(leaf, key)
+                        if next.scope.binds_new_leaf(key, next.plan.limits) =>
+                    {
                         live.leaf = Some(leaf);
                         next.leaf = Some(key);
                         next.phase = Phase::LeafBound;
@@ -920,26 +1018,58 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
         Ok(())
     }
 
+    fn check_scope(&mut self, original: &Scope) -> ScopeState {
+        match self.host.attest_scope() {
+            Ok(current) if !current.valid() => ScopeState::Unknown,
+            Ok(current) if current == *original => ScopeState::SameScope,
+            Ok(_) => ScopeState::Retired,
+            Err(_) => ScopeState::Unknown,
+        }
+    }
+
     fn cleanup(&mut self, live: &mut Live<H>, next: &mut Record) -> Result<(), Error> {
         match next.phase {
             Phase::Stopping => self.reap(live, next)?,
             Phase::Reaped => {
-                let occupancy = if next.no_child {
-                    LeafOccupancy::NoAuthorizedMember
-                } else {
-                    LeafOccupancy::ReapedChild
-                };
-                if next.leaf.is_none()
-                    || live
-                        .leaf
-                        .as_ref()
-                        .is_some_and(|leaf| self.host.populated(leaf, occupancy) == Some(false))
-                {
+                match self.check_scope(&next.scope) {
+                    ScopeState::SameScope => {}
+                    ScopeState::Retired => {
+                        live.quarantine(&mut self.host, next, Cause::RecoveryIdentity);
+                        return Ok(());
+                    }
+                    ScopeState::Unknown => return Ok(()),
+                }
+                if let Some(leaf) = live.leaf.as_ref() {
+                    let occupancy = if next.no_child {
+                        LeafOccupancy::NoAuthorizedMember
+                    } else {
+                        LeafOccupancy::ReapedChild
+                    };
+                    let populated = self.host.populated(leaf, occupancy);
+                    if self.host.foreign_membership(leaf)
+                        || (next.no_child && populated == Some(true))
+                    {
+                        live.quarantine(&mut self.host, next, Cause::RecoveryIdentity);
+                        return Ok(());
+                    }
+                    if populated == Some(false) {
+                        next.empty = true;
+                        next.phase = Phase::Empty;
+                    }
+                } else if next.leaf.is_none() {
                     next.empty = true;
                     next.phase = Phase::Empty;
                 }
             }
             Phase::Empty => {
+                match self.check_scope(&next.scope) {
+                    ScopeState::SameScope => {}
+                    ScopeState::Retired => {
+                        live.quarantine(&mut self.host, next, Cause::RecoveryIdentity);
+                        return Ok(());
+                    }
+                    ScopeState::Unknown => return Ok(()),
+                }
                 let stop = next.stop.ok_or(Error::Stale)?;
                 let (disposition, cause) = if next.gate.closed() {
                     (Disposition::Undispatched, stop.cause)

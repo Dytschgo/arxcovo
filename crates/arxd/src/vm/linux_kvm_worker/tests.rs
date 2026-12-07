@@ -30,7 +30,7 @@ const LEAF: LeafKey = LeafKey {
     },
     ancestor_pids_reserve: 100,
     ancestor_memory_reserve: 4096,
-    cpu_policy: None,
+    cpu_policy: Some([0x33; 32]),
 };
 
 fn scope() -> Scope {
@@ -47,7 +47,7 @@ fn scope() -> Scope {
         },
         cgroup_namespace: 31,
         pid_namespace: 50,
-        owner_provenance: None,
+        owner_provenance: Some([0x44; 32]),
         owner: Owner {
             uid: 1000,
             gid: 1000,
@@ -160,6 +160,11 @@ enum Fault {
     HiddenProcfs,
     UnitRebound,
     AttestUnavailable,
+    AttestInvalid,
+    MissingOwnerProvenance,
+    ZeroOwnerProvenance,
+    MissingCpuPolicy,
+    ZeroCpuPolicy,
     PopulatedForeign,
     PopulatedOnly,
     LostEnrollment,
@@ -254,6 +259,15 @@ impl SupervisorQualifierHost for Host {
             return Err(Error::Stale);
         }
         let mut scope = self.kernel.borrow().scope.clone();
+        if self.fault(Fault::AttestInvalid) {
+            scope.host = [0; 16];
+            return Ok(scope);
+        }
+        if self.fault(Fault::MissingOwnerProvenance) {
+            scope.owner_provenance = None;
+        } else if self.fault(Fault::ZeroOwnerProvenance) {
+            scope.owner_provenance = Some([0; 32]);
+        }
         if self.fault(Fault::UnitRebound) {
             scope.invocation = [70; 16];
         }
@@ -284,8 +298,14 @@ impl SupervisorQualifierHost for Host {
             return LeafCreation::NeverCreated;
         }
         self.audit(Effect::Create, Some(LEAF.directory));
-        self.kernel.borrow_mut().leaf = Some(LEAF);
-        LeafCreation::Bound(LEAF, LEAF)
+        let mut leaf = LEAF;
+        if self.fault(Fault::MissingCpuPolicy) {
+            leaf.cpu_policy = None;
+        } else if self.fault(Fault::ZeroCpuPolicy) {
+            leaf.cpu_policy = Some([0; 32]);
+        }
+        self.kernel.borrow_mut().leaf = Some(leaf);
+        LeafCreation::Bound(leaf, leaf)
     }
 
     fn bind_leaf(
@@ -877,6 +897,7 @@ async fn qualification_orders_kernel_evidence_and_durable_release() {
             (Kill, Phase::Stopping as i64),
             (Wait, Phase::Stopping as i64),
             (Empty, Phase::Reaped as i64),
+            (Empty, Phase::Empty as i64),
             (Release, Phase::Terminal as i64),
             (Remove, Phase::Terminal as i64),
         ]

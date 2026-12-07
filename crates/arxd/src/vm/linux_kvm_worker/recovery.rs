@@ -385,9 +385,16 @@ impl Record {
             || prior.scope != self.scope
             || prior.revision.checked_add(1) != Some(self.revision)
             || self.issuer != generation
+            || prior.leaf.is_some_and(|leaf| self.leaf != Some(leaf))
+            || (prior.leaf.is_none()
+                && self.scope.owner_provenance.is_some()
+                && self
+                    .leaf
+                    .is_some_and(|leaf| !self.scope.binds_new_leaf(leaf, self.plan.limits)))
             || prior
                 .recovery_issuer
                 .is_some_and(|issuer| self.recovery_issuer != Some(issuer))
+            || (prior.boot_release_intent.is_some() && self.boot_release_intent.is_none())
             || prior
                 .terminal
                 .is_some_and(|terminal| self.terminal != Some(terminal))
@@ -395,14 +402,16 @@ impl Record {
         {
             return false;
         }
-        if let Some(Terminal {
-            proof: Proof::NewBoot(boot),
-            ..
-        }) = self.terminal
+        if let Some(terminal) = self.terminal
             && prior.terminal.is_none()
         {
-            return prior.boot_release_intent == Some(boot)
-                && self.boot_release_intent == Some(boot);
+            if terminal.revision != self.revision {
+                return false;
+            }
+            if let Proof::NewBoot(boot) = terminal.proof {
+                return prior.boot_release_intent == Some(boot)
+                    && self.boot_release_intent == Some(boot);
+            }
         }
         true
     }
@@ -613,6 +622,9 @@ impl Journal {
         scope: Scope,
         capacity: i64,
     ) -> Result<Record, Error> {
+        if !plan.valid() || !scope.valid_for_new_attempt() {
+            return Err(Error::Invalid);
+        }
         let record = Record::reserved(plan, scope, self.generation);
         let plan = &record.plan;
         let evidence = serde_json::to_string(&record).map_err(|_| Error::Storage)?;
@@ -659,10 +671,39 @@ impl Journal {
         Ok(record)
     }
 
-    /// CAS against all persisted issuer/phase/revision fields. An ambiguous
-    /// commit is accepted only after reading the same complete durable record.
+    /// Validate the persisted predecessor record inside an immediate `SQLite`
+    /// transaction and CAS against it. An ambiguous commit is accepted only
+    /// after reading the same complete durable record.
     pub(super) fn write(&mut self, prior: &Record, next: &Record) -> Result<(), Error> {
         if !next.valid_transition(prior, self.generation) {
+            return Err(Error::Stale);
+        }
+        let evidence = serde_json::to_string(next).map_err(|_| Error::Storage)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let persisted = {
+            let mut query = tx.prepare(
+                "SELECT id, leaf, claim, charge, issuer, revision, phase, verdict, charged, evidence, cleanup
+                 FROM attempt WHERE id = ?1",
+            )?;
+            let mut rows = query.query([prior.plan.attempt.0])?;
+            rows.next()?.map(Record::decode).transpose()?
+        };
+        let Some(persisted) = persisted else {
+            tx.rollback()?;
+            return Err(Error::Stale);
+        };
+        if persisted.issuer > self.generation {
+            tx.rollback()?;
+            return Err(Error::Storage);
+        }
+        if persisted == *next {
+            tx.rollback()?;
+            return self.confirm(next);
+        }
+        if persisted != *prior || !next.valid_transition(&persisted, self.generation) {
+            tx.rollback()?;
             return Err(Error::Stale);
         }
         #[cfg(test)]
@@ -670,10 +711,6 @@ impl Journal {
             .fault
             .take_if(|(phase, _)| *phase == next.phase)
             .map(|(_, fault)| fault);
-        let evidence = serde_json::to_string(next).map_err(|_| Error::Storage)?;
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let updated = tx.execute(
             "UPDATE attempt SET issuer = ?1, revision = ?2, phase = ?3, verdict = ?4,
                  charged = ?5, evidence = ?6, cleanup = ?7
@@ -686,15 +723,15 @@ impl Journal {
                 next.charged(),
                 evidence,
                 next.cleanup,
-                prior.plan.attempt.0,
-                prior.issuer,
-                prior.phase as i64,
-                prior.revision
+                persisted.plan.attempt.0,
+                persisted.issuer,
+                persisted.phase as i64,
+                persisted.revision
             ],
         )?;
         if updated == 0 {
             tx.rollback()?;
-            return self.confirm(next);
+            return Err(Error::Stale);
         }
         #[cfg(test)]
         if fault == Some(CommitFault::Before) {
