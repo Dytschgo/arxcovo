@@ -1,13 +1,13 @@
+use super::token::TokenBuffer;
 use super::*;
-use windows_sys::Win32::Security::WinLowLabelSid;
+use windows_sys::Win32::Security::{TOKEN_GROUPS, WinLowLabelSid};
 
-fn test_buffer(words: Vec<usize>, bytes: usize, class: TokenBufferClass) -> TokenBuffer {
-    assert!(bytes <= size_of_val(words.as_slice()));
-    TokenBuffer {
-        words,
-        bytes,
-        class,
-    }
+const SYSTEM_SID: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+
+fn test_buffer(bytes: &[u8], len: usize, class: TokenBufferClass) -> TokenBuffer {
+    let mut storage = TokenStorage::new(bytes.len());
+    storage.bytes_mut().copy_from_slice(bytes);
+    TokenBuffer::from_test_output(storage, len, class)
 }
 
 #[test]
@@ -34,12 +34,16 @@ fn token_sid_borrows_the_query_allocation() {
 
 #[test]
 fn token_sid_rejects_wrong_class_and_embedded_address_outside_output() {
-    let bytes = 2 * size_of::<usize>();
-    for offset in [0, size_of::<usize>() + 1, bytes] {
-        let mut words = vec![0; 3];
-        words[0] = words.as_ptr().addr() + offset;
+    let header = size_of::<TOKEN_USER>();
+    let bytes = header + SYSTEM_SID.len();
+    let allocation = bytes + 4 + SYSTEM_SID.len();
+    for offset in [0, size_of::<usize>(), header + 1, bytes, bytes + 4] {
+        let mut storage = TokenStorage::new(allocation);
+        let address = storage.bytes().as_ptr().addr() + offset;
+        storage.bytes_mut()[offset..offset + SYSTEM_SID.len()].copy_from_slice(SYSTEM_SID);
+        storage.bytes_mut()[..size_of::<usize>()].copy_from_slice(&address.to_ne_bytes());
         assert!(
-            test_buffer(words, bytes, TokenBufferClass::User)
+            TokenBuffer::from_test_output(storage, bytes, TokenBufferClass::User)
                 .sid()
                 .is_err()
         );
@@ -103,28 +107,31 @@ fn default_dacl_verifies_a_restricted_token() {
 
 #[test]
 fn token_arrays_reject_missing_or_out_of_bounds_counts() {
-    for words in [vec![], vec![usize::try_from(u32::MAX).unwrap(); 2]] {
-        let bytes = size_of_val(words.as_slice());
-        let buffer = test_buffer(words, bytes, TokenBufferClass::Groups);
+    for bytes in [&[][..], &u32::MAX.to_ne_bytes()] {
+        let groups = test_buffer(bytes, bytes.len(), TokenBufferClass::Groups);
+        let privileges = test_buffer(bytes, bytes.len(), TokenBufferClass::Privileges);
         assert_eq!(
-            token_entries::<SID_AND_ATTRIBUTES>(&buffer)
-                .err()
-                .unwrap()
+            groups
+                .find_group(|_| panic!("invalid output reached the predicate"))
+                .unwrap_err()
                 .kind(),
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(
-            privilege_entries(&buffer).err().unwrap().kind(),
+            privilege_entries(&privileges).err().unwrap().kind(),
             io::ErrorKind::PermissionDenied
         );
     }
 
-    let zero = test_buffer(vec![0], size_of::<u32>(), TokenBufferClass::Groups);
-    assert!(
-        token_entries::<SID_AND_ATTRIBUTES>(&zero)
-            .unwrap()
-            .is_empty()
+    let bytes = 0u32.to_ne_bytes();
+    let zero = test_buffer(&bytes, bytes.len(), TokenBufferClass::Groups);
+    assert_eq!(
+        zero.find_group(|_| panic!("zero count reached the predicate"))
+            .unwrap(),
+        None
     );
+    assert!(privilege_entries(&zero).is_err());
+    let zero = test_buffer(&bytes, bytes.len(), TokenBufferClass::Privileges);
     assert!(privilege_entries(&zero).unwrap().is_empty());
 }
 
@@ -163,6 +170,21 @@ fn descriptor_low_label_requires_one_low_no_write_up_ace() {
 }
 
 #[test]
+fn descriptor_acl_kinds_are_checked_independently() {
+    let label_only = Descriptor::from_sddl("S:(ML;;NW;;;LW)").unwrap();
+    assert!(label_only.dacl().is_err());
+    label_only.low_label().unwrap();
+
+    let dacl_only = Descriptor::from_sddl("D:(A;;GA;;;SY)").unwrap();
+    assert!(!dacl_only.dacl().unwrap().is_null());
+    assert!(dacl_only.low_label().is_err());
+
+    let both = Descriptor::from_sddl("D:(A;;GA;;;SY)S:(ML;;NR;;;LW)").unwrap();
+    assert!(!both.dacl().unwrap().is_null());
+    assert!(both.low_label().is_err());
+}
+
+#[test]
 fn native_path_query_returns_the_current_executable() {
     assert_eq!(
         fixed_path(SystemPath::Executable).unwrap(),
@@ -191,7 +213,9 @@ fn token_query_respects_requested_and_allocated_buffer_sizes() {
     use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 
     let token = open_token(TokenSource::CurrentProcess, TOKEN_QUERY).unwrap();
-    for (mut buffer, mut bytes) in [(vec![0; 1], 256), (vec![0; 256], 1)] {
+    for (capacity, mut bytes) in [(size_of::<usize>(), 256), (256, 1)] {
+        let mut buffer = TokenStorage::new(capacity);
+        assert_eq!(buffer.bytes().as_ptr().addr() % align_of::<usize>(), 0);
         let error = token_information(
             &token,
             TokenOutput::Buffer(TokenBufferClass::User, &mut buffer),
@@ -203,7 +227,7 @@ fn token_query_respects_requested_and_allocated_buffer_sizes() {
             Some(ERROR_INSUFFICIENT_BUFFER.cast_signed())
         );
         assert!(bytes as usize > size_of::<usize>());
-        assert!(buffer.iter().all(|&word| word == 0));
+        assert!(buffer.bytes().iter().all(|&byte| byte == 0));
     }
 }
 
@@ -299,45 +323,150 @@ fn job_query_pairs_each_class_with_its_output() {
 }
 
 #[test]
-fn token_entries_reads_the_trailing_array_and_rejects_an_overrun() {
-    let words = |count| {
-        // Four DWORDs precede the second entry's first field: the count
-        // and the first entry's LUID and attributes.
-        let mut bytes = Vec::new();
-        for value in [count, 7u32, 0, 2, 19, 0, 4] {
-            bytes.extend(value.to_ne_bytes());
-        }
-        bytes.resize(bytes.len().next_multiple_of(size_of::<usize>()), 0);
-        bytes
-            .chunks_exact(size_of::<usize>())
-            .map(|chunk| usize::from_ne_bytes(chunk.try_into().unwrap()))
+fn privilege_array_reads_the_trailing_entries_and_rejects_an_overrun() {
+    let bytes = |count| {
+        [count, 7u32, 0, 2, 19, u32::MAX, 4]
+            .map(u32::to_ne_bytes)
+            .into_iter()
+            .flatten()
             .collect::<Vec<_>>()
     };
 
-    let bytes = 7 * size_of::<u32>();
-    let valid = test_buffer(words(2), bytes, TokenBufferClass::Privileges);
-    let entries = token_entries::<LUID_AND_ATTRIBUTES>(&valid).unwrap();
+    let valid = bytes(2);
+    let buffer = test_buffer(&valid, valid.len(), TokenBufferClass::Privileges);
+    let entries = privilege_entries(&buffer).unwrap();
     assert_eq!(entries.len(), 2);
-    assert_eq!((entries[1].Luid.LowPart, entries[1].Attributes), (19, 4));
-
-    assert!(
-        token_entries::<LUID_AND_ATTRIBUTES>(&test_buffer(
-            words(2),
-            bytes - 1,
-            TokenBufferClass::Privileges,
-        ))
-        .is_err()
+    assert_eq!(
+        (
+            entries[1].Luid.LowPart,
+            entries[1].Luid.HighPart,
+            entries[1].Attributes
+        ),
+        (19, -1, 4)
     );
 
+    let truncated = test_buffer(&valid, valid.len() - 1, TokenBufferClass::Privileges);
+    assert!(privilege_entries(&truncated).is_err());
+    let overrun = test_buffer(&bytes(3), valid.len(), TokenBufferClass::Privileges);
     assert_eq!(
-        token_entries::<LUID_AND_ATTRIBUTES>(&test_buffer(
-            words(3),
-            bytes,
-            TokenBufferClass::Privileges
-        ))
-        .err()
-        .unwrap()
-        .kind(),
+        privilege_entries(&overrun).err().unwrap().kind(),
         io::ErrorKind::PermissionDenied
     );
+}
+
+#[test]
+fn group_array_checks_each_sid_against_the_returned_buffer() {
+    const START: usize = offset_of!(TOKEN_GROUPS, Groups) + size_of::<SID_AND_ATTRIBUTES>();
+    let len = START + SYSTEM_SID.len();
+    let buffer_at = |sid_offset: usize, returned_len| {
+        let mut storage = TokenStorage::new(len);
+        let base = storage.bytes().as_ptr().addr();
+        let bytes = storage.bytes_mut();
+        let entry = offset_of!(TOKEN_GROUPS, Groups);
+        let attributes = entry + offset_of!(SID_AND_ATTRIBUTES, Attributes);
+        bytes[..4].copy_from_slice(&1u32.to_ne_bytes());
+        bytes[entry..entry + size_of::<usize>()]
+            .copy_from_slice(&(base + sid_offset).to_ne_bytes());
+        bytes[attributes..attributes + 4].copy_from_slice(&GROUP_DENY_ONLY.to_ne_bytes());
+        bytes[START..].copy_from_slice(SYSTEM_SID);
+        TokenBuffer::from_test_output(storage, returned_len, TokenBufferClass::Groups)
+    };
+
+    let valid = buffer_at(START, len);
+    assert_eq!(
+        valid
+            .find_group(|sid| sid == Sid::parse(SYSTEM_SID).unwrap())
+            .unwrap(),
+        Some(GROUP_DENY_ONLY)
+    );
+    assert_eq!(valid.find_group(|_| false).unwrap(), None);
+    for (offset, used) in [
+        (START - 4, len),
+        (START + 1, len),
+        (START, len - 1),
+        (len, len),
+    ] {
+        assert!(
+            buffer_at(offset, used)
+                .find_group(|_| panic!("invalid SID reached the predicate"))
+                .is_err()
+        );
+    }
+}
+
+struct Cleanup(PathBuf);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn checked_file_distinguishes_files_and_directories_on_live_handles() {
+    let path = std::env::temp_dir().join(format!("arx-ffi-readonly-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let _cleanup = Cleanup(path.clone());
+    let entry = path.join("read-only.txt");
+    std::fs::write(&entry, b"fixture").unwrap();
+    let file = File::options().write(true).open(&entry).unwrap();
+    let mut permissions = file.metadata().unwrap().permissions();
+    permissions.set_readonly(true);
+    file.set_permissions(permissions).unwrap();
+    drop(file);
+
+    assert!(checked_file(&path, true).is_ok());
+    assert_eq!(
+        checked_file(&path, false).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        checked_file(&entry, true).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let file = File::from(checked_file(&entry, false).unwrap());
+    assert!(file.metadata().unwrap().permissions().readonly());
+    drop(file);
+
+    Workspace(path.clone()).remove().unwrap();
+    assert_eq!(
+        path.symlink_metadata().unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn checked_file_pins_file_and_directory_against_delete_access() {
+    use windows_sys::Win32::{
+        Foundation::ERROR_SHARING_VIOLATION, Storage::FileSystem::FILE_SHARE_DELETE,
+    };
+
+    let root = std::env::temp_dir().join(format!("arx-ffi-pin-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let file = root.join("entry.txt");
+    std::fs::write(&file, b"fixture").unwrap();
+
+    for (path, directory) in [(&file, false), (&root, true)] {
+        let name = wide_path(path).unwrap();
+        let open = |access| {
+            open_existing(
+                &name,
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                HandleInheritance::Disabled,
+            )
+        };
+        // The fixture permits DELETE access when no checked handle is live.
+        drop(open(DELETE).unwrap());
+        let pin = checked_file(path, directory).unwrap();
+        drop(open(FILE_READ_DATA).unwrap());
+        assert_eq!(
+            open(DELETE).err().and_then(|error| error.raw_os_error()),
+            Some(ERROR_SHARING_VIOLATION.cast_signed()),
+            "DELETE access must be refused while the path is pinned (directory={directory})"
+        );
+        drop(pin);
+        drop(open(DELETE).unwrap());
+    }
 }
