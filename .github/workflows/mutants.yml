@@ -58,6 +58,7 @@ on:
           - guest-compose-render
           - guest-session
           - guest-compose-manifest
+          - guest-compose-wire
 permissions:
   contents: read
 concurrency:

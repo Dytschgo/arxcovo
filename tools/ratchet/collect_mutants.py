@@ -37,6 +37,7 @@ COMPOSE_LAYOUT = "crates/arx-guest/src/compose/layout.rs"
 COMPOSE_CODEC = "crates/arx-guest/src/compose/codec.rs"
 COMPOSE_RENDER = "crates/arx-guest/src/compose/render.rs"
 COMPOSE_MANIFEST = "crates/arx-guest/src/compose/manifest.rs"
+COMPOSE_WIRE = "crates/arx-guest/src/compose/wire.rs"
 GUEST_PROTOCOL = "crates/arx-guest/src/protocol.rs"
 GUEST_SESSION = "crates/arx-guest/src/session.rs"
 VM_QEMU_ARGS = "crates/arxd/src/vm/qemu_args.rs"
@@ -651,6 +652,16 @@ SCOPES = {
         "lib_tests": "compose::manifest::tests::",
         "include_re": mutation_labels(COMPOSE_MANIFEST, "check_environment|is_env_name"),
         "covers": "Compose environment name and value rules, uniqueness, and byte limits",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
+    "guest-compose-wire": {
+        "package": "arx-guest",
+        "files": [COMPOSE_WIRE],
+        "tests": [],
+        "lib_tests": "compose::wire::tests::",
+        "include_re": mutation_labels(COMPOSE_WIRE, "set_once|RequestFields::has_remaining"),
+        "covers": "Compose request frame decoding rejects duplicate and variant-inapplicable fields",
         "shards": 4,
         "platform": WINDOWS,
     },
