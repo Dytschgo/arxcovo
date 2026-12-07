@@ -37,6 +37,7 @@ COMPOSE_LAYOUT = "crates/arx-guest/src/compose/layout.rs"
 COMPOSE_CODEC = "crates/arx-guest/src/compose/codec.rs"
 COMPOSE_RENDER = "crates/arx-guest/src/compose/render.rs"
 GUEST_PROTOCOL = "crates/arx-guest/src/protocol.rs"
+GUEST_SESSION = "crates/arx-guest/src/session.rs"
 VM_QEMU_ARGS = "crates/arxd/src/vm/qemu_args.rs"
 VAULT_FILES_PIN = {
     VAULT_FILES: "ec9aa41804c72f16cddbd16aaf98e5313dd3ef0c6de2340e4af38023f93fb01a",
@@ -627,6 +628,18 @@ SCOPES = {
         ),
         "covers": "Canonical Compose YAML: service limits, loopback ports, "
                   "volume and secret bindings, and log policy",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
+    "guest-session": {
+        "package": "arx-guest",
+        "files": [GUEST_SESSION],
+        "tests": [],
+        "lib_tests": "session::tests::",
+        # run_script's only generated replacement needs Response: Default,
+        # which the wire response type does not implement.
+        "include_re": mutation_labels(GUEST_SESSION, "serve|serve_with_compose"),
+        "covers": "Guest handshake, legacy and Compose mode switches, and script dispatch",
         "shards": 4,
         "platform": WINDOWS,
     },

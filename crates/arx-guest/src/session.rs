@@ -27,6 +27,9 @@ use crate::protocol::{
     read_payload, write_frame,
 };
 
+#[cfg(test)]
+mod tests;
+
 pub trait ScriptExecutor {
     fn script_execution(&self) -> ScriptExecution;
 

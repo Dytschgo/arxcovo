@@ -962,6 +962,10 @@ struct Harness {
     disk: Arc<Mutex<Disk>>,
 }
 
+pub(crate) fn session_service() -> ComposeService {
+    Harness::new().svc
+}
+
 impl Harness {
     fn new() -> Self {
         Self::on(Arc::new(Mutex::new(Disk::default())))
