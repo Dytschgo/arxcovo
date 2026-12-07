@@ -52,6 +52,7 @@ on:
           - vm-console-png
           - vm-qemu-distribution
           - vm-aggregate-backing-cap
+          - guest-protocol
 permissions:
   contents: read
 concurrency:
