@@ -1,3 +1,26 @@
+## Docs Batch 37 — exact main `54ab0ac1` (2026-12-07)
+
+This docs-only batch records merged PRs #791–#793 following Docs Batch 36 (#793). Latest merged PR is #793 (`54ab0ac1b49fdacab4d5cfab7cbb5018e0791a07`), which is the preceding docs-only batch and has no synthetic experiment row, matching #786. Current main Ratchet snapshot: `unsafe_blocks: 973` (−572 from the 2026-11-29 baseline 1,545); Windows MSVC `clippy_pedantic_warnings: 101`; `mutation_scopes: 45`; `known_issue_weight: 51`; `rust_files_over_2000_lines: 0`.
+
+| PR and exact main merge SHA | Scope and acceptance outcome | Builder / independent review |
+| --- | --- | --- |
+| [#791](https://github.com/Dytschgo/arxcovo/pull/791) `40b3179e` | Ratchet U Wave 32 consolidated Linux FFI boundaries in `arx-guest` `platform/linux.rs` and `static_origin.rs`; `unsafe_blocks` 977→976 (−1), Windows and Linux pedantic +0. Live Linux guest paths **unverified on real hardware**. | Codex `gpt-6.2-sol` high / independent Sol R1 PASS (`68c39907`) |
+| [#792](https://github.com/Dytschgo/arxcovo/pull/792) `c3332513` | Ratchet U Wave 33 consolidated Win32 SD/SID/token boundaries in `arx-guest` `platform/windows.rs`, `token.rs` and `ffi_tests.rs`, with ADR 0059 no-follow read-only directory, junction and hard-link cleanup; `unsafe_blocks` 976→973 (−3), Windows pedantic +0. Live VM guest and Windows service paths **unverified on real hardware**. | Codex `gpt-6.2-sol` high / independent Sol R2 PASS (`a34eba09`) |
+| [#793](https://github.com/Dytschgo/arxcovo/pull/793) `54ab0ac1` | Docs Batch 36 recorded #780 and #782–#790; docs-only, no experiment row. | Codex `gpt-6-luna` medium / independent Sol R2 PASS (`aa2753ef`) |
+
+### Owner routing switch (2026-12-07)
+
+- Dylan (directly, via the babysitter) switched routing to Claude, superseding the 2026-12-05b Codex routing, the 2026-12-06 Neon Linux-builder override and the 2026-12-02 no-Opus-subagents rule. New builders, fixers, design agents and separate-thread independent authoritative reviewers use `claude-opus-5-5` high (default tier, fast mode off); docs and triage use `claude-sonnet-5-5`. Neon is orchestrator only; no new Codex or Neon builder/fixer starts. In-flight pre-override Codex/Neon turns finish, with all later fixes and reviews on Claude. Grok remains an extra independent reviewer once its limit resets.
+- The standing `<= 3`-defect exception to `docs/KICKOFF.md:94` now sends its one fresh attempt to a fresh Opus 5.5 high builder instead of Neon; all other guardrails are unchanged. Attempt counters and `KICKOFF.md:94` are unchanged (a model switch grants no new attempts), as are CI/merge/agent-review gates, Cargo/RAM/CPU/C:/D: limits, hardware labels and Sentinel Path A. See `AGENTS.md`.
+
+### Linux First-Boot Slice F status
+
+- F-2a-fence Part 1 (`b31c60fd`) is finishing its pre-override Neon high Fix 1/3 (`48c48865`) after Astra R1 (`1f7a3423`, CHANGES_REQUESTED); later fixes and reviews go to Claude.
+- F-2b-dispatch Part 1 completed Astra R1 review (`3c5577da`) and entered Opus 5.5 high Fix 1/3 (`7c5149c9`). F-2b-dispatch Part 2 launches on merged Part 1 with a fresh 0/3 counter.
+- Linux/KVM/cgroup2/QMP/fs-verity/Sentinel runtime paths remain **unverified on real hardware**. This batch does not accept a milestone.
+
+The experiment ledger appends rows for #791 and #792 (220 → 222 rows). #793 is docs-only and has no synthetic experiment row; all earlier ledger rows are preserved.
+
 ## Docs Batch 36 — exact main `3dfcc3c6` (2026-12-07)
 
 This docs-only batch records merged PRs #780, #782–#790 following Docs Batch 35 (#786). Latest merged PR is #790 (`3dfcc3c64d4763679e9d28a05391ee8877189833`); #786 is recorded below as the preceding docs-only batch and has no synthetic experiment row. Current main Ratchet snapshot: `unsafe_blocks: 977` (−568 from the 2026-11-29 baseline 1,545); Windows MSVC `clippy_pedantic_warnings: 101`; `mutation_scopes: 45`; `known_issue_weight: 51`; `rust_files_over_2000_lines: 0`.
