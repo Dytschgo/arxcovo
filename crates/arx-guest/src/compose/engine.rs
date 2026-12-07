@@ -563,4 +563,6 @@ pub fn parse_ps(stdout: &[u8], project: &str) -> Option<Vec<ServiceView>> {
 }
 
 #[cfg(test)]
+mod invocation_tests;
+#[cfg(test)]
 mod tests;
