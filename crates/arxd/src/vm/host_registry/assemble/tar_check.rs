@@ -340,8 +340,8 @@ fn checksum(block: &[u8; BLOCK]) -> bool {
     stored == unsigned || i64::try_from(stored).is_ok_and(|stored| stored == signed)
 }
 
-/// An octal number field: optional leading spaces, octal digits, then only
-/// NULs or spaces. Base-256 and other forms are refused.
+/// An octal checksum field: optional leading spaces, at least one octal
+/// digit, then only NULs or spaces.
 fn octal(field: &[u8]) -> Option<u64> {
     let start = field.iter().position(|byte| *byte != b' ')?;
     let digits = field[start..]
@@ -349,11 +349,8 @@ fn octal(field: &[u8]) -> Option<u64> {
         .take_while(|byte| (b'0'..=b'7').contains(*byte))
         .count();
     let rest = &field[start + digits..];
-    if rest.iter().any(|byte| *byte != 0 && *byte != b' ') {
+    if digits == 0 || rest.iter().any(|byte| *byte != 0 && *byte != b' ') {
         return None;
-    }
-    if digits == 0 {
-        return Some(0);
     }
     u64::from_str_radix(std::str::from_utf8(&field[start..start + digits]).ok()?, 8).ok()
 }
@@ -364,15 +361,17 @@ fn octal(field: &[u8]) -> Option<u64> {
 fn numeric(field: &[u8]) -> Option<i64> {
     let (&first, rest) = field.split_first()?;
     if first & 0x80 == 0 {
-        let field = std::str::from_utf8(field).ok()?.trim_matches([' ', '\0']);
-        if !field.bytes().all(|byte| matches!(byte, b'0'..=b'7')) {
+        // Go trims both ends before parsing the NUL-terminated octal prefix.
+        let non_padding = |byte: &u8| !matches!(byte, b' ' | 0);
+        let Some(start) = field.iter().position(non_padding) else {
+            return Some(0);
+        };
+        let end = field.iter().rposition(non_padding)?;
+        let digits = field[start..=end].split(|byte| *byte == 0).next()?;
+        if !digits.iter().all(|byte| matches!(byte, b'0'..=b'7')) {
             return None;
         }
-        return if field.is_empty() {
-            Some(0)
-        } else {
-            i64::from_str_radix(field, 8).ok()
-        };
+        return i64::from_str_radix(std::str::from_utf8(digits).ok()?, 8).ok();
     }
 
     let signed_prefix = i128::from(first & 0x3f) - i128::from(first & 0x40);
@@ -441,7 +440,15 @@ fn pax_records(mut record: &[u8]) -> Result<BTreeMap<String, String>, ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::pax_records;
+    use super::{octal, pax_records};
+
+    #[test]
+    fn octal_checksum_requires_at_least_one_digit() {
+        assert_eq!(octal(b"000000\0 "), Some(0));
+        for field in [b"        ", b"\0\0\0\0\0\0\0\0", b" \0 \0 \0 \0"] {
+            assert_eq!(octal(field), None, "padding {field:?}");
+        }
+    }
 
     // A short record for the ingestion check, without a tar layer.
     fn record(key: &str, value: &str) -> String {
