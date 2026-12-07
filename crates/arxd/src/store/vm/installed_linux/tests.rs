@@ -2,10 +2,10 @@
 
 use super::{
     BootIntent, EnrollmentInput, InstalledScope, OutboxKind, OutboxRecord, OutboxState,
-    ScopedVmRecord, bind_vm,
+    ScopedVmRecord, bind_operation, bind_vm,
     boot_intent::{FIRST_INTENT_LEN, RESTART_INTENT_LEN},
     ensure_enrollment, insert_outbox, pending_outbox, pending_run_outbox_for_pre_recovery,
-    prune_outbox, scoped_get, scoped_list,
+    prune_outbox, scoped_fresh_admission, scoped_get, scoped_list,
 };
 use crate::{
     store::vm::{
@@ -13,7 +13,7 @@ use crate::{
         linux_test::{BootEpoch, BootRequest},
         record_expired_scoped,
     },
-    vm::{Action, ExpiryClaim, Id, Status},
+    vm::{Action, ExpiryClaim, Id, RequestId, Status},
 };
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags, params};
@@ -506,15 +506,18 @@ fn scope_first_pagination_and_tombstone_isolation() -> Result<()> {
             "UPDATE vm_instances SET state=4, cleanup_route='lease', cleanup_id=?2 WHERE id=?1",
             params![alice_second, exp_act],
         )?;
-        record_expired_scoped(
-            db,
-            ExpiryClaim {
-                vm: alice_second,
-                activity_id: exp_act,
-            },
-            &scope_a,
-            NOW + 50,
-        )?;
+        // The scoped tombstone write refuses a foreign scope and a VM without installed origin.
+        let claim = ExpiryClaim {
+            vm: alice_second,
+            activity_id: exp_act,
+        };
+        let legacy = ExpiryClaim {
+            vm: vm_legacy,
+            ..claim
+        };
+        assert!(record_expired_scoped(db, claim, &scope_b, NOW + 50).is_err());
+        assert!(record_expired_scoped(db, legacy, &scope_a, NOW + 50).is_err());
+        record_expired_scoped(db, claim, &scope_a, NOW + 50)?;
 
         // Page size 1 must join scope BEFORE cursor/limit and skip other_scope_vm and vm_legacy!
         let p1 = scoped_list(db, &scope_a, None, 1, NOW + 60)?;
@@ -537,6 +540,58 @@ fn scope_first_pagination_and_tombstone_isolation() -> Result<()> {
                 .id,
             other_scope_vm
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn fresh_admission_prunes_only_this_scopes_expired_receipts() -> Result<()> {
+    let dir = private_temp();
+    let store = VmStore::open(dir.path(), NOW)?;
+    store.transact(|db| {
+        let enroll = |principal, n: u8| {
+            let input = EnrollmentInput {
+                principal,
+                uid: 1000 + u32::from(n),
+                gid: 1000 + u32::from(n),
+                credential_incarnation: 1,
+                template_id: [0x10; 16],
+                golden_generation: [0x20; 16],
+                binding_digest: [n; 32],
+            };
+            ensure_enrollment(db, &input)
+        };
+        let (alice, bob) = (enroll("alice", 1)?, enroll("bob", 2)?);
+        let receipt = |principal: &str, op: u8, owner: Option<&InstalledScope>| -> Result<()> {
+            let (id, act) = ([op; 16], i64::from(op));
+            db.execute(
+                "INSERT INTO vm_operations(principal,request_key,operation_id,vm,action,
+                     activity_id,valid_through_ms,status) VALUES(?1,?2,?2,?2,3,?3,?4,1)",
+                params![principal, id, act, NOW],
+            )?;
+            if let Some(scope) = owner {
+                let request = RequestId {
+                    key: id,
+                    issued_at_ms: NOW,
+                };
+                bind_operation(db, scope, id, id, request, id)?;
+            }
+            Ok(())
+        };
+        // An unrelated legacy receipt of the same principal, another enrollment's expired
+        // receipt, and this scope's expired receipt.
+        receipt("alice", 1, None)?;
+        receipt("bob", 2, Some(&bob))?;
+        receipt("alice", 3, Some(&alice))?;
+        assert_eq!(scoped_fresh_admission(db, &alice, NOW + 1)?, Ok(()));
+        let left = |op: u8| {
+            count(
+                db,
+                "SELECT count(*) FROM vm_operations WHERE operation_id=?1",
+                [[op; 16]],
+            )
+        };
+        assert_eq!((left(1)?, left(2)?, left(3)?), (1, 1, 0));
         Ok(())
     })
 }

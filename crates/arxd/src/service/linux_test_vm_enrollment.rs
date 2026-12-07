@@ -67,12 +67,12 @@ impl ValidatedLinuxTestVmEnrollment {
         self.uid
     }
 
-    #[cfg_attr(not(test), allow(dead_code, reason = "consumed by F-2b Part 2"))]
+    #[cfg(test)]
     pub(crate) fn primary_gid(&self) -> u32 {
         self.primary_gid
     }
 
-    #[cfg_attr(not(test), allow(dead_code, reason = "consumed by F-2b Part 2"))]
+    #[cfg(test)]
     pub(crate) fn principal(&self) -> &str {
         &self.principal
     }

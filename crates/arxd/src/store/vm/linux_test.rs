@@ -3,31 +3,28 @@
 use crate::vm::Id;
 use rusqlite::Connection;
 
-#[cfg(any(test, target_os = "linux"))]
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the installed Linux TEST dispatcher is dormant")
-)]
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[allow(dead_code, reason = "the installed Linux TEST dispatcher is dormant")]
 mod boots;
 
-#[cfg(any(test, target_os = "linux"))]
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the installed Linux TEST dispatcher is dormant")
-)]
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 mod settlement;
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) use boots::{
-    BootEpoch, BootRequest, ReleaseOwner, ReleaseRoute, current_boot, current_boot_with_release,
-    record_boot, record_release, record_restart, require_released_boot, rollback_unstarted_boot,
+    BootEpoch, BootRequest, ReleaseOwner, ReleaseRoute, current_boot, record_boot, record_restart,
+    require_released_boot,
 };
+#[cfg(test)]
+pub(crate) use boots::{current_boot_with_release, record_release, rollback_unstarted_boot};
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) use settlement::{
-    designate_disposal, disposal_owner, finish_prepared, pin_disposal_release, pin_flat_disposal,
-    release_boot, require_disposal_release, settle_released, settle_released_scoped,
+    designate_disposal, finish_prepared, pin_disposal_release, pin_flat_disposal, release_boot,
+    require_disposal_release, settle_released,
 };
+#[cfg(test)]
+pub(crate) use settlement::{disposal_owner, settle_released_scoped};
 
 pub(super) const MIGRATE_V19: &str = "
     CREATE TABLE linux_test_writer_v1 (

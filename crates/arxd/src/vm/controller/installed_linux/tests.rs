@@ -5,10 +5,11 @@ use crate::{
     store::vm::{
         count,
         installed_linux::{
-            BootIntent, EnrollmentInput, InstalledScope, OutboxKind, OutboxState,
+            BootIntent, EnrollmentInput, InstalledScope, OutboxKind, OutboxRecord, OutboxState,
             PreparationMember, PreparedCloneCustody, RestartMediaProof, StartReconciliationStatus,
             StorageScopeCustody, StorageWriterCustody, boot_intent, load_vm_storage_meta,
         },
+        linux_committed::proof::CommittedClone,
         linux_test::{BootEpoch, current_boot_with_release, record_release},
     },
     vm::{
@@ -26,7 +27,7 @@ use rusqlite::params;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicI64, Ordering},
     },
     time::Instant,
 };
@@ -36,7 +37,7 @@ const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 
 #[derive(Clone)]
-struct FakeClock(Arc<AtomicI64>);
+pub(crate) struct FakeClock(Arc<AtomicI64>);
 impl FakeClock {
     fn set(&self, ms: i64) {
         self.0.store(ms, Ordering::SeqCst);
@@ -121,16 +122,17 @@ fn prepared_custody(tag: u8) -> PreparedCloneCustody {
     }
 }
 
-struct Setup {
+/// Installed controller fixture shared with the release-gate concurrency tests.
+pub(crate) struct Setup {
     dir: tempfile::TempDir,
     clock: FakeClock,
-    ctrl: VmController<FakeClock>,
-    scope: InstalledScope,
+    pub(crate) ctrl: VmController<FakeClock>,
+    pub(crate) scope: InstalledScope,
     golden: (PairSlots, [ArtifactEvidence; 2]),
 }
 
 impl Setup {
-    fn open() -> Result<Self> {
+    pub(crate) fn open() -> Result<Self> {
         let (dir, clock) = (private_temp(), FakeClock(Arc::new(AtomicI64::new(T0))));
         let ctrl = VmController::open(dir.path(), VmPolicy::default(), clock.clone())?;
         let (tpl, ggen) = ([0x10; 16], [0x20; 16]);
@@ -145,10 +147,8 @@ impl Setup {
             binding_digest: [0x44; 32],
         })?;
         let golden = ctrl.installed_sealed_golden(&scope)?.expect("golden");
-        assert_eq!(
-            ctrl.installed_catalog_template(&scope)?.as_deref(),
-            Some("ubuntu-test")
-        );
+        let catalog = ctrl.installed_catalog_template(&scope)?;
+        assert_eq!(catalog.as_deref(), Some("ubuntu-test"));
         Ok(Self {
             dir,
             clock,
@@ -158,7 +158,7 @@ impl Setup {
         })
     }
 
-    fn create_req(&self, vm_id: Id, claim_id: Id, key: u8, gid: u32) -> InstalledCreateRequest {
+    pub(crate) fn new_req(&self, vm: Id, claim: Id, key: u8, gid: u32) -> InstalledCreateRequest {
         let (host, resources, disk) = test_host();
         let request_id = RequestId {
             key: [key; 16],
@@ -170,14 +170,14 @@ impl Setup {
             binding: [0x53; 32],
         };
         let storage_scope = StorageScopeCustody {
-            id: claim_id,
+            id: claim,
             gid,
             anchor: [key; 16],
             baseline_objects: 8,
             baseline_bytes: 1024,
         };
         InstalledCreateRequest {
-            vm_id,
+            vm_id: vm,
             request_id,
             template_id: self.scope.template_id,
             ttl_seconds: 3600,
@@ -206,11 +206,8 @@ impl Setup {
     }
 
     fn create_and_publish(&self, vm_id: Id, claim_id: Id, key: u8) -> Result<InstalledCreatePlan> {
-        let (c, sc, req) = (
-            &self.ctrl,
-            &self.scope,
-            self.create_req(vm_id, claim_id, key, 2001),
-        );
+        let (c, sc) = (&self.ctrl, &self.scope);
+        let req = self.new_req(vm_id, claim_id, key, 2001);
         let admit = || c.installed_admit_create(sc, &req, || Ok(()));
         let InstalledCreateAdmission::Fresh(plan) = admit()?.expect("admit") else {
             anyhow::bail!("fresh create");
@@ -227,8 +224,25 @@ impl Setup {
         assert!(c.installed_vm_is_unstarted_for_expiry(vm_id)?);
         c.installed_mark_enrolling(vm_id)?;
         assert!(!c.installed_vm_is_unstarted_for_expiry(vm_id)?);
-        c.installed_mark_outbox(sc, plan.operation.id, OutboxState::Settled)?;
+        c.installed_mark_outbox(sc, &self.outbox(plan.operation.id)?, OutboxState::Settled)?;
         Ok(plan)
+    }
+
+    fn outbox(&self, op: Id) -> Result<OutboxRecord> {
+        let rows = self.ctrl.installed_pending_outbox(&self.scope)?;
+        Ok(*rows.iter().find(|r| r.operation_id == op).expect("row"))
+    }
+
+    fn foreign(&self) -> Result<InstalledScope> {
+        self.ctrl.installed_ensure_enrollment(&EnrollmentInput {
+            principal: "bob",
+            uid: 1001,
+            gid: 1001,
+            credential_incarnation: 1,
+            template_id: self.scope.template_id,
+            golden_generation: self.scope.golden_generation,
+            binding_digest: [0x99; 32],
+        })
     }
 
     fn admit_run(&self, action: Action, vm_id: Id, key: u8) -> Result<InstalledRunPlan> {
@@ -245,43 +259,32 @@ impl Setup {
     }
 
     fn rec_first(&self, plan: &InstalledRunPlan, boot: Id) -> Result<BootIntent> {
-        let r = self.ctrl.installed_record_boot_epoch(
-            &self.scope,
-            plan,
-            boot,
-            |_, _| anyhow::bail!("r"),
-            || Ok(()),
-        )?;
+        let (c, sc, no_restart) = (&self.ctrl, &self.scope, |_: &_, _| anyhow::bail!("r"));
+        let r = c.installed_record_boot_epoch(sc, plan, boot, no_restart, || Ok(()))?;
         Ok(r.expect("intent"))
     }
 
+    /// Restart with real held media; `vars` overrides the checkpoint size, `shift` the epoch.
     fn rec_restart(
         &self,
         plan: &InstalledRunPlan,
-        claim_id: Id,
         boot: Id,
-        digest: u8,
-        cust: Box<dyn std::any::Any + Send>,
-        guard: impl FnOnce() -> std::result::Result<(), Refusal>,
+        vars: Option<u64>,
+        shift: i64,
     ) -> Result<BootIntent> {
-        let mut cell = Some(cust);
-        let res = self.ctrl.installed_record_boot_epoch(
-            &self.scope,
-            plan,
-            boot,
-            |c, p| {
-                let (disk_size, vars_size) = (c.pair[0].pin.size, c.pair[1].pin.size);
-                Ok(RestartMediaProof {
-                    scope_id: claim_id,
-                    prior_epoch: p.epoch,
-                    disk_size,
-                    vars_size,
-                    media_digest: [digest; 32],
-                    _held_custody: cell.take().expect("once"),
-                })
-            },
-            guard,
-        )?;
+        let dir = self.dir.path();
+        let media = |name: &str, len: u64| -> Result<std::fs::File> {
+            let f = std::fs::File::create(dir.join(format!("{name}-{}", hex::encode(boot))))?;
+            f.set_len(len)?;
+            Ok(f)
+        };
+        let checkpoint = |c: &CommittedClone, mut prior: BootEpoch| {
+            let vars = media("vars", vars.unwrap_or(c.pair[1].pin.size))?;
+            prior.epoch += shift;
+            RestartMediaProof::hold(c, prior, media("disk", MIB)?, vars)
+        };
+        let (c, sc) = (&self.ctrl, &self.scope);
+        let res = c.installed_record_boot_epoch(sc, plan, boot, checkpoint, || Ok(()))?;
         Ok(res.expect("restart"))
     }
 
@@ -342,16 +345,21 @@ fn verify_first_start_undo(s: &mut Setup, vm_id: Id, claim_id: Id) -> Result<()>
             .installed_record_boot_epoch(sc, &start1, b, |_, _| anyhow::bail!("x"), || Ok(()))
     };
     assert!(fail(&s.scope, [0xB2; 16]).is_err());
-    let foreign = s.ctrl.installed_ensure_enrollment(&EnrollmentInput {
-        principal: "bob",
-        uid: 1001,
-        gid: 1001,
-        credential_incarnation: 1,
-        template_id: s.scope.template_id,
-        golden_generation: s.scope.golden_generation,
-        binding_digest: [0x99; 32],
-    })?;
+    let foreign = s.foreign()?;
     assert!(fail(&foreign, boot1).is_err());
+    // Generic outbox writes bind the exact scoped row and never consume a Start intent.
+    let (row, c, st) = (
+        s.outbox(start1.operation.id)?,
+        &s.ctrl,
+        OutboxState::Settled,
+    );
+    let refused =
+        |sc: &InstalledScope, r: OutboxRecord| c.installed_mark_outbox(sc, &r, st).is_err();
+    let (mut other, mut missing) = (row, row);
+    (other.enrollment_id, other.owner_id) = (foreign.enrollment_id, foreign.owner_id);
+    (other.boot_intent, missing.boot_intent, missing.operation_id) = (None, None, [0xEE; 16]);
+    assert!(refused(&foreign, row) && refused(&foreign, other) && refused(&s.scope, missing));
+    assert!(refused(&s.scope, row));
     let unc1 = StartReconciliationStatus::Uncertain {
         intent: Some(intent1),
     };
@@ -368,6 +376,17 @@ fn verify_first_start_undo(s: &mut Setup, vm_id: Id, claim_id: Id) -> Result<()>
             Some(StartReconciliationStatus::ConfirmedNonDelivery)
         )
     );
+    // A late completion cannot overwrite confirmed non-delivery.
+    let all = [
+        Completion::Succeeded,
+        Completion::Failed,
+        Completion::CleanupUnconfirmed,
+    ];
+    let late = settle(vm_id, &start1, OutboxKind::Start, Some(boot1));
+    for completion in all {
+        let replay = RunSettlement { completion, ..late };
+        assert!(s.ctrl.installed_settle_run(replay).is_err());
+    }
     for _ in 0..2 {
         s.reopen()?;
         assert_eq!(
@@ -452,13 +471,6 @@ fn first_and_restart_boot_intent_record_replay_undo_and_reopen() -> Result<()> {
     verify_restart_undo_and_live_stop(&mut s, vm_id, claim_id, intent2, prior_owner)
 }
 
-struct DropFlag(Arc<AtomicBool>);
-impl Drop for DropFlag {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-}
-
 fn verify_restart_undo_and_live_stop(
     s: &mut Setup,
     vm_id: Id,
@@ -466,26 +478,13 @@ fn verify_restart_undo_and_live_stop(
     intent2: BootIntent,
     prior_owner: i64,
 ) -> Result<()> {
-    // Start #3 (Restart): non-Copy RestartMediaProof stays alive through commit and drops after.
+    // Start #3 (Restart): the opaque media proof must match the committed clone and prior epoch.
     s.clock.set(T0 + 300);
     let start3 = s.admit_run(Action::Start, vm_id, 5)?;
-    let (dropped, alive) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
-    );
-    let (pf, af, pc) = (dropped.clone(), alive.clone(), dropped.clone());
-    let intent3 = s.rec_restart(
-        &start3,
-        claim_id,
-        [0xB4; 16],
-        0xEE,
-        Box::new(DropFlag(pf)),
-        || {
-            af.store(!pc.load(Ordering::SeqCst), Ordering::SeqCst);
-            Ok(())
-        },
-    )?;
-    assert!(alive.load(Ordering::SeqCst) && dropped.load(Ordering::SeqCst));
+    let boot3 = [0xB4; 16];
+    assert!(s.rec_restart(&start3, boot3, Some(MIB), 0).is_err());
+    assert!(s.rec_restart(&start3, boot3, None, 1).is_err());
+    let intent3 = s.rec_restart(&start3, boot3, None, 0)?;
     assert_eq!(
         (intent3.tentative.epoch, intent3.prior),
         (2, Some((intent2.tentative, prior_owner)))
@@ -519,13 +518,20 @@ fn verify_restart_undo_and_live_stop(
     s.clock.set(T0 + 400);
     let start4 = s.admit_run(Action::Start, vm_id, 6)?;
     let boot4 = [0xB5; 16];
-    let intent4 = s.rec_restart(&start4, claim_id, boot4, 0xEF, Box::new(()), || Ok(()))?;
+    let intent4 = s.rec_restart(&start4, boot4, None, 0)?;
     assert_eq!(
         (intent4.tentative.epoch, intent4.prior),
         (2, Some((intent2.tentative, prior_owner)))
     );
     let r4 = settle(vm_id, &start4, OutboxKind::Start, Some(boot4));
     assert_eq!(s.ctrl.installed_settle_run(r4)?, Status::Succeeded);
+    // Matching replay returns the stored status unchanged; a conflicting replay is refused.
+    assert_eq!(s.ctrl.installed_settle_run(r4)?, Status::Succeeded);
+    let conflict = RunSettlement {
+        completion: Completion::Failed,
+        ..r4
+    };
+    assert!(s.ctrl.installed_settle_run(conflict).is_err());
     let stop2 = s.admit_run(Action::Stop, vm_id, 7)?;
     assert_eq!(
         s.ctrl.installed_verify_stop_boot(vm_id, boot4)?,
@@ -616,27 +622,17 @@ fn create_pruning_incomplete_prep_expiry_owner_and_retry_clock_rollback() -> Res
     // 2. Guarded retry-clock rollback on refused installed_operation; clone association survives receipt expiry.
     let exp = T0 + crate::vm::RETRY_WINDOW_MS + 10_000;
     s.clock.set(exp);
-    let before = c.store.read_only(|db| {
-        Ok(
-            db.query_row("SELECT high_water_ms FROM vm_retry_clock", [], |r| {
-                r.get::<_, i64>(0)
-            })?,
-        )
-    })?;
+    let hw_sql = "SELECT high_water_ms FROM vm_retry_clock";
+    let high_water = || {
+        c.store
+            .read_only(|db| Ok(db.query_row(hw_sql, [], |r| r.get(0))?))
+    };
+    let before: i64 = high_water()?;
     let r_miss = c.installed_operation(sc, created.operation.id, || {
         Err::<(), Refusal>(Refusal::QualificationMissing)
     })?;
-    let after = c.store.read_only(|db| {
-        Ok(
-            db.query_row("SELECT high_water_ms FROM vm_retry_clock", [], |r| {
-                r.get::<_, i64>(0)
-            })?,
-        )
-    })?;
-    assert_eq!(
-        (r_miss, after),
-        (Err(Refusal::QualificationMissing), before)
-    );
+    let missing = (Err(Refusal::QualificationMissing), before);
+    assert_eq!((r_miss, high_water()?), missing);
     assert_eq!(
         c.installed_operation(sc, created.operation.id, || Ok(()))?,
         Err(Refusal::NotFound)
@@ -649,11 +645,9 @@ fn create_pruning_incomplete_prep_expiry_owner_and_retry_clock_rollback() -> Res
 
     // 3. Expiry disposal requires exact boot release & release owner proof.
     let claim = c.installed_begin_expiry(sc, exp)?[0].1;
-    assert!(c.installed_complete_expiry(sc, claim, None, exp).is_err());
-    assert!(
-        c.installed_complete_expiry(sc, claim, Some([0xFF; 16]), exp)
-            .is_err()
-    );
+    for boot in [None, Some([0xFF; 16])] {
+        assert!(c.installed_complete_expiry(sc, claim, boot, exp).is_err());
+    }
     let epoch = s.boot_row(claim_id)?.expect("epoch").0;
     let owner_act = start_unrel.operation.receipt.activity_id;
     c.store
@@ -662,10 +656,17 @@ fn create_pruning_incomplete_prep_expiry_owner_and_retry_clock_rollback() -> Res
         vm: vm_id,
         activity_id: claim.activity_id + 999,
     };
-    assert!(
-        c.installed_complete_expiry(sc, bad, Some([0xD1; 16]), exp)
-            .is_err()
-    );
+    let orphan = ExpiryClaim {
+        vm: [0xEE; 16],
+        ..claim
+    };
+    let foreign = s.foreign()?;
+    for (scope, cl) in [(sc, bad), (sc, orphan), (&foreign, claim)] {
+        assert!(
+            c.installed_complete_expiry(scope, cl, Some([0xD1; 16]), exp)
+                .is_err()
+        );
+    }
     c.installed_complete_expiry(sc, claim, Some([0xD1; 16]), exp)?;
     let tomb = c.installed_get(sc, vm_id)?.expect("tomb");
     assert_eq!(
@@ -675,7 +676,7 @@ fn create_pruning_incomplete_prep_expiry_owner_and_retry_clock_rollback() -> Res
 
     // 4. Incomplete preparation preserves all 5 members, recovering=1, held_generation, CleanupUnconfirmed.
     let (vm2, claim2) = ([0x64; 16], [0x74; 16]);
-    let req2 = s.create_req(vm2, claim2, 23, 2002);
+    let req2 = s.new_req(vm2, claim2, 23, 2002);
     let InstalledCreateAdmission::Fresh(plan2) = c
         .installed_admit_create(sc, &req2, || Ok(()))?
         .expect("vm2")

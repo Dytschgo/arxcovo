@@ -1,9 +1,5 @@
 //! Service-owned release receipts (`release.sqlite3`), one-use nonces, and live release predicate.
 #![forbid(unsafe_code)]
-#![cfg_attr(
-    not(test),
-    allow(dead_code, reason = "F-2b-dispatch Part 2 consumes this seam")
-)]
 
 #[cfg(test)]
 mod tests;
@@ -182,9 +178,8 @@ pub(crate) struct LiveReleaseProof {
     pub(crate) activation_digest: [u8; 32],
 }
 
-/// Held release-gate AND selection-writer guards proving the exact `LiveReleaseProof`,
-/// incarnation, peer binding, and enrollment `Arc` remain live across a `SQLite` commit.
-/// Field order ensures the inner `selection` guard drops before the outer `gate` guard.
+/// Held gate + selection-writer guards keeping the exact proof, binding and enrollment live
+/// across a `SQLite` commit; field order drops `selection` before `gate`.
 pub(crate) struct ReleaseCommitGuard<'a> {
     _selection_guard: SelectionWriteGuard<'a>,
     _gate_guard: MutexGuard<'a, GateState>,
@@ -198,9 +193,8 @@ impl ReleaseCommitGuard<'_> {
     }
 }
 
-/// Durably latched inverse obligation blocking fresh activation until drain + preimage
-/// readback + closed selection restoration commit. `invocation_id` binds resumed work;
-/// `incarnation` is process-local and `None` across restarts.
+/// Durable inverse obligation blocking activation until drain, readback and closed restoration
+/// commit. `invocation_id` binds resumed work; `incarnation` is `None` across restarts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PendingInverse {
     pub(crate) digest: [u8; 32],
@@ -222,8 +216,7 @@ pub(crate) struct RevokeResult {
     pub(crate) needs_inverse: Option<PendingInverse>,
 }
 
-/// Witnesses, clock, scope, and local custody sampled strictly INSIDE `ReleaseGate.state`
-/// AND `selection.writer` after sampling the slot.
+/// Witnesses, clock, scope and custody sampled INSIDE `ReleaseGate.state` + `selection.writer`.
 pub(crate) struct WitnessSample {
     pub(crate) witnesses: LiveWitnesses,
     pub(crate) now: ClockReading,
@@ -257,14 +250,15 @@ struct GateState {
     pending_inverse: Option<PendingInverse>,
 }
 
-/// Service-owned release gate backed by `release.sqlite3` under held file custody.
-/// Always defaults closed on open/restart; never auto-activates from prior invocation state.
+/// Release gate over held-custody `release.sqlite3`; always opens closed, never auto-activates.
 pub(crate) struct ReleaseGate {
     closed: AtomicBool,
     unresolved_custody: AtomicBool,
     dir: PathBuf,
     custody: CustodyHandles,
     state: Mutex<GateState>,
+    #[cfg(test)] // Signalled where qualification reaches the shared lock boundary.
+    lock_arrivals: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 const RELEASE_SCHEMA: &str = "
@@ -288,13 +282,15 @@ const RELEASE_SCHEMA: &str = "
         observed_monotonic_ms INTEGER NOT NULL CHECK(observed_monotonic_ms>=0),
         expires_monotonic_ms INTEGER NOT NULL CHECK(expires_monotonic_ms>observed_monotonic_ms)
     ) STRICT, WITHOUT ROWID;
-
+    CREATE TABLE IF NOT EXISTS release_qualification (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        state TEXT NOT NULL CHECK(state IN ('publishing','published'))
+    ) STRICT, WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS release_nonces (
         nonce BLOB PRIMARY KEY CHECK(length(nonce)=32 AND nonce<>zeroblob(32)),
         transaction_id BLOB NOT NULL CHECK(length(transaction_id)=16),
         used_at_utc_ms INTEGER NOT NULL CHECK(used_at_utc_ms>=0)
     ) STRICT, WITHOUT ROWID;
-
     CREATE TABLE IF NOT EXISTS release_activations (
         activation_digest BLOB PRIMARY KEY CHECK(length(activation_digest)=32),
         transaction_id BLOB NOT NULL CHECK(length(transaction_id)=16),
@@ -303,7 +299,6 @@ const RELEASE_SCHEMA: &str = "
         enrollment_generation INTEGER NOT NULL CHECK(enrollment_generation>0),
         status TEXT NOT NULL CHECK(status IN ('active','revoked'))
     ) STRICT, WITHOUT ROWID;
-
     CREATE TABLE IF NOT EXISTS release_pending_inverse (
         singleton INTEGER PRIMARY KEY CHECK(singleton=1),
         activation_digest BLOB NOT NULL CHECK(length(activation_digest)=32),
@@ -312,13 +307,30 @@ const RELEASE_SCHEMA: &str = "
         reason TEXT NOT NULL CHECK(reason IN ('revoke','witness_loss','activate_rollback','startup_recovery')),
         recorded_utc_ms INTEGER NOT NULL CHECK(recorded_utc_ms>=0)
     ) STRICT, WITHOUT ROWID;
-
     CREATE TABLE IF NOT EXISTS release_journal (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         verb TEXT NOT NULL CHECK(verb IN ('qualify','activate','revoke','witness_loss','startup_recovery','shutdown')),
         outcome TEXT NOT NULL CHECK(outcome IN ('qualified','active','revoked','refused','unconfirmed','closed')),
         recorded_utc_ms INTEGER NOT NULL CHECK(recorded_utc_ms>=0)
     ) STRICT;";
+
+/// Digest of the listener-relevant closed selection state that an inverse restores.
+pub(crate) fn selection_preimage_digest(
+    enrollment: Option<&ValidatedLinuxTestVmEnrollment>,
+) -> [u8; 32] {
+    let mut h = Sha256::new().chain_update(b"arxcovo.linux.test.selection.preimage.v1\0");
+    h.update([u8::from(enrollment.is_some())]);
+    if let Some(e) = enrollment {
+        let (root, golden) = e.paths();
+        h.update(e.uid().to_be_bytes());
+        h.update(e.primary_gid().to_be_bytes());
+        for part in [e.principal(), root, golden] {
+            h.update((part.len() as u64).to_be_bytes());
+            h.update(part.as_bytes());
+        }
+    }
+    h.finalize().into()
+}
 
 impl ReleaseGate {
     fn is_fenced(&self, selection: &InstalledLinuxSelection) -> bool {
@@ -330,18 +342,19 @@ impl ReleaseGate {
     fn fail_active_witness(
         &self,
         state: &mut GateState,
-        selection_guard: &SelectionWriteGuard<'_>,
+        selection_guard: Option<&SelectionWriteGuard<'_>>,
         active: &ActiveRelease,
         utc_ms: u64,
     ) -> PendingInverse {
-        selection_guard.clear_release_locked(Some(active.incarnation));
+        if let Some(guard) = selection_guard {
+            guard.clear_release_locked(Some(active.incarnation));
+        }
         let pending = active.to_pending();
         let _ = self.latch_inverse(state, pending, "witness_loss", "witness_loss", utc_ms);
         pending
     }
 
-    /// Open or initialize `release.sqlite3` under exclusive held-handle custody.
-    /// Always starts closed; never issues a blanket `UPDATE` to `'revoked'`.
+    /// Open `release.sqlite3` under held custody, closed, without any blanket revocation.
     pub(crate) fn open(dir: &Path) -> Result<Self> {
         let (mut db, custody) = open_custody_sqlite(dir, "release")?;
         db.busy_timeout(Duration::from_millis(250))?;
@@ -351,6 +364,7 @@ impl ReleaseGate {
         )?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(RELEASE_SCHEMA)?;
+        discard_unpublished_receipts(&tx)?;
         let pending_inverse = reconcile_startup_inverse(&tx)?;
         tx.commit()?;
         let (lh02, lh03) = (
@@ -369,6 +383,8 @@ impl ReleaseGate {
                 active: None,
                 pending_inverse,
             }),
+            #[cfg(test)]
+            lock_arrivals: Mutex::new(None),
         })
     }
 
@@ -376,15 +392,16 @@ impl ReleaseGate {
         self.state.lock().ok().and_then(|s| s.pending_inverse)
     }
 
-    /// Confirm an incomplete inverse ONLY AFTER drain + restoration + closed selection + preimage
-    /// readback succeed. Atomically revokes the matching activation, deletes pending, and journals.
+    /// Confirm an inverse ONLY AFTER drain + restoration. Under both locks the target, effective
+    /// closed selection, readback and custody must match the pending preimage; one transaction
+    /// then revokes the exact historical activation. Any mismatch keeps the obligation.
     pub(crate) fn confirm_inverse_complete(
         &self,
         selection: &InstalledLinuxSelection,
         preimage_enrollment: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
         c: InverseConfirmation,
     ) -> Result<bool> {
-        if !c.drain_confirmed || !c.restoration_confirmed || self.verify_custody().is_err() {
+        if !c.drain_confirmed || !c.restoration_confirmed {
             return Ok(false);
         }
         let mut state = self
@@ -395,49 +412,43 @@ impl ReleaseGate {
         let Some(p) = state.pending_inverse else {
             return Ok(false);
         };
-        if p.digest != c.digest || p.preimage_digest != c.observed_preimage_digest {
+        let target = selection_preimage_digest(preimage_enrollment.as_deref());
+        if p.digest != c.digest || p.preimage_digest != target || self.verify_custody().is_err() {
             return Ok(false);
         }
         selection_guard.restore_preimage_closed_locked(preimage_enrollment)?;
-        ensure!(
-            selection_guard.snapshot().public_release.is_none(),
-            "selection remained publicly released"
-        );
+        let effective = selection_guard.snapshot();
+        if effective.public_release.is_some()
+            || selection_preimage_digest(effective.enrollment.as_deref()) != p.preimage_digest
+            || c.observed_preimage_digest != p.preimage_digest
+        {
+            return Ok(false);
+        }
         let tx = state
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let sp = load_pending_inverse(&tx)?
-            .ok_or_else(|| anyhow::anyhow!("durable pending inverse missing during completion"))?;
-        ensure!(
-            sp.digest == c.digest
-                && sp.invocation_id == p.invocation_id
-                && sp.preimage_digest == c.observed_preimage_digest,
-            "durable pending inverse mismatch during completion"
-        );
-        let key_params = params![
-            c.digest.as_slice(),
+        let key = params![
+            p.digest.as_slice(),
             p.invocation_id.as_slice(),
-            c.observed_preimage_digest.as_slice()
+            p.preimage_digest.as_slice()
         ];
-        if let Some(row) = lookup_activation_row(&tx, c.digest)? {
-            ensure!(
-                row.preimage_digest == c.observed_preimage_digest
-                    && row.invocation_id == p.invocation_id,
-                "durable activation row preimage or invocation mismatch"
-            );
-            tx.execute(
-                "UPDATE release_activations SET status='revoked'
-                 WHERE activation_digest=?1 AND invocation_id=?2 AND preimage_digest=?3",
-                key_params,
-            )?;
+        let revoked = tx.execute(
+            "UPDATE release_activations SET status='revoked'
+             WHERE activation_digest=?1 AND invocation_id=?2 AND preimage_digest=?3",
+            key,
+        )?;
+        let deleted = tx.execute(
+            "DELETE FROM release_pending_inverse WHERE singleton=1
+             AND activation_digest=?1 AND invocation_id=?2 AND preimage_digest=?3",
+            key,
+        )?;
+        // No exact historical activation to revoke: roll back and keep the pending evidence.
+        if revoked != 1 {
+            return Ok(false);
         }
         ensure!(
-            tx.execute(
-                "DELETE FROM release_pending_inverse
-                 WHERE singleton=1 AND activation_digest=?1 AND invocation_id=?2 AND preimage_digest=?3",
-                key_params,
-            )? == 1,
-            "pending inverse delete mismatch"
+            deleted == 1,
+            "durable pending inverse mismatch during completion"
         );
         record_journal(&tx, "revoke", "revoked", c.now_utc_ms)?;
         tx.commit()?;
@@ -456,17 +467,7 @@ impl ReleaseGate {
         };
         let selection_guard = selection.lock_writer().ok();
         if let Some(active) = state.active.take() {
-            if let Some(guard) = selection_guard.as_ref() {
-                self.fail_active_witness(&mut state, guard, &active, now_utc_ms);
-            } else {
-                let _ = self.latch_inverse(
-                    &mut state,
-                    active.to_pending(),
-                    "witness_loss",
-                    "witness_loss",
-                    now_utc_ms,
-                );
-            }
+            self.fail_active_witness(&mut state, selection_guard.as_ref(), &active, now_utc_ms);
             return state.pending_inverse;
         }
         if let Some(guard) = selection_guard.as_ref() {
@@ -480,11 +481,11 @@ impl ReleaseGate {
     }
 
     pub(crate) fn has_other_active(&self, digest: [u8; 32]) -> bool {
-        self.state.lock().is_ok_and(|state| {
-            state
-                .active
+        let state = self.state.lock();
+        state.is_ok_and(|s| {
+            s.active
                 .as_ref()
-                .is_some_and(|active| active.activation_digest != digest)
+                .is_some_and(|a| a.activation_digest != digest)
         })
     }
 
@@ -496,21 +497,10 @@ impl ReleaseGate {
         }
     }
 
-    /// Atomically commit qualification receipts (`lh02` + `lh03`) and conditionally replace
-    /// the selection CLOSED in ONE critical section (`ReleaseGate.state -> selection.writer`).
-    /// Refuses turnover while any activation is active or any pending inverse is unsettled.
+    /// Commit qualification receipts and replace the selection CLOSED in ONE critical section
+    /// (`ReleaseGate.state -> selection.writer`); `post_publish` runs after publication. Refuses
+    /// turnover while any activation is active or any pending inverse is unsettled.
     pub(crate) fn commit_qualification(
-        &self,
-        selection: &InstalledLinuxSelection,
-        commit: QualificationCommit,
-        sample: impl FnOnce(&SelectionSnapshot) -> WitnessSample,
-    ) -> Result<u64> {
-        self.commit_qualification_with_hook(selection, commit, sample, |_| Ok(()))
-    }
-
-    /// Qualification commit with a post-commit publication hook so post-commit failure
-    /// receipt invalidation can be verified deterministically.
-    pub(crate) fn commit_qualification_with_hook(
         &self,
         selection: &InstalledLinuxSelection,
         commit: QualificationCommit,
@@ -525,6 +515,10 @@ impl ReleaseGate {
             commit.lh02.key == ReceiptKey::Lh02 && commit.lh03.key == ReceiptKey::Lh03,
             "qualification receipt keys invalid"
         );
+        #[cfg(test)]
+        if let Some(arrived) = self.lock_arrivals.lock().ok().and_then(|g| g.clone()) {
+            let _ = arrived.send(());
+        }
         let mut state = self
             .state
             .lock()
@@ -551,14 +545,15 @@ impl ReleaseGate {
                 && commit.lh03.matches_live(&q.witnesses, q.now),
             "qualification witnesses drifted or custody lost"
         );
-        if let Some(ref cand) = commit.candidate {
-            ensure!(
-                selection_guard.can_replace(commit.expected_incarnation, Some(cand)),
-                "candidate cannot replace selection"
-            );
-        } else {
-            ensure!(snap.enrollment.is_some(), "missing existing enrollment");
-        }
+        // Re-qualifying the existing enrollment still turns the incarnation over, so every
+        // connection authenticated before this qualification must authenticate again.
+        let target = commit.candidate.or(snap.enrollment).ok_or_else(|| {
+            anyhow::anyhow!("qualification requires a candidate or existing enrollment")
+        })?;
+        ensure!(
+            selection_guard.can_replace(commit.expected_incarnation, Some(&target)),
+            "candidate cannot replace selection"
+        );
         let tx = state
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -568,18 +563,25 @@ impl ReleaseGate {
         );
         store_receipt(&tx, &commit.lh02)?;
         store_receipt(&tx, &commit.lh03)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO release_qualification(singleton,state) VALUES(1,'publishing')",
+            [],
+        )?;
         record_journal(&tx, "qualify", "qualified", q.now.utc_ms)?;
         tx.commit()?;
 
+        // Receipts stay durably fail-closed (`publishing`) until publication is recorded.
         let publish_result = (|| -> Result<u64> {
-            let published_inc = if let Some(cand) = commit.candidate {
-                selection_guard.replace_locked(Some(commit.expected_incarnation), Some(cand))?
-            } else {
-                selection_guard.clear_release_locked(None);
-                commit.expected_incarnation
-            };
-            post_publish(published_inc)?;
-            Ok(published_inc)
+            let inc =
+                selection_guard.replace_locked(Some(commit.expected_incarnation), Some(target))?;
+            post_publish(inc)?;
+            let done = state.db.execute(
+                "UPDATE release_qualification SET state='published'
+                 WHERE singleton=1 AND state='publishing'",
+                [],
+            )?;
+            ensure!(done == 1, "qualification publication was not recorded");
+            Ok(inc)
         })();
         match publish_result {
             Ok(inc) => {
@@ -623,9 +625,8 @@ impl ReleaseGate {
         Ok(())
     }
 
-    /// Verify and durably publish an activation record under `ReleaseGate.state -> selection.writer`.
-    /// Consumes nonce and journals `status='active'` before publishing selection; refuses while
-    /// any active release or pending inverse exists.
+    /// Verify, consume the nonce and journal `active` before publishing the selection under
+    /// `ReleaseGate.state -> selection.writer`; refuses while any release or inverse exists.
     pub(crate) fn activate(
         &self,
         selection: &InstalledLinuxSelection,
@@ -856,11 +857,10 @@ impl ReleaseGate {
             return None;
         }
         let active = state.active.take()?;
-        Some(self.fail_active_witness(&mut state, &selection_guard, &active, s.now.utc_ms))
+        Some(self.fail_active_witness(&mut state, Some(&selection_guard), &active, s.now.utc_ms))
     }
 
-    /// Evaluate the live release predicate acquiring `ReleaseGate.state` and `selection.writer`
-    /// BEFORE sampling the slot, returning `ReleaseCommitGuard` owning both across commit.
+    /// Live release predicate under both locks, returning a guard that owns them across commit.
     pub(crate) fn check_and_hold_live<'a>(
         &'a self,
         selection: &'a InstalledLinuxSelection,
@@ -894,7 +894,8 @@ impl ReleaseGate {
         if !self.is_active_healthy(selection, &state, active, &snap, &s) {
             let lost = state.active.take().expect("checked active");
             let (digest, inc) = (lost.activation_digest, lost.incarnation);
-            let _ = self.fail_active_witness(&mut state, &selection_guard, &lost, s.now.utc_ms);
+            let _ =
+                self.fail_active_witness(&mut state, Some(&selection_guard), &lost, s.now.utc_ms);
             return Err(ReleaseDenial::WitnessLost(digest, inc));
         }
         let Some(enrollment) = snap.enrollment.clone() else {
@@ -932,15 +933,8 @@ fn reconcile_startup_inverse(tx: &Connection) -> Result<Option<PendingInverse>> 
         "SELECT activation_digest,invocation_id,preimage_digest
          FROM release_activations WHERE status='active' ORDER BY activation_digest",
     )?;
-    let active_rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, [u8; 32]>(0)?,
-                r.get::<_, [u8; 16]>(1)?,
-                r.get::<_, [u8; 32]>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let active_rows: Vec<([u8; 32], [u8; 16], [u8; 32])> = rows.collect::<Result<_, _>>()?;
     ensure!(
         active_rows.len() <= 1,
         "multiple active release rows on open"
@@ -993,12 +987,23 @@ fn has_unsettled_durable_release(db: &Connection) -> Result<bool> {
 
 fn invalidate_durable_receipts(db: &mut Connection, utc_ms: u64) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute(
-        "DELETE FROM release_receipts WHERE key IN ('lh02','lh03')",
-        [],
-    )?;
+    tx.execute_batch("DELETE FROM release_receipts; DELETE FROM release_qualification;")?;
     record_journal(&tx, "qualify", "refused", utc_ms)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Receipts from an unpublished (failed, interrupted, uncompensated) qualification are discarded.
+fn discard_unpublished_receipts(tx: &Connection) -> Result<()> {
+    let published: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM release_qualification WHERE state='published')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !published && tx.execute("DELETE FROM release_receipts", [])? > 0 {
+        record_journal(tx, "qualify", "refused", 0)?;
+    }
+    tx.execute_batch("DELETE FROM release_qualification WHERE state<>'published'")?;
     Ok(())
 }
 

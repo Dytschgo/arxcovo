@@ -1,12 +1,8 @@
 //! Scoped VM controller transactions and cross-journal outbox for installed Linux TEST VMs.
 #![forbid(unsafe_code)]
-#![cfg_attr(
-    not(test),
-    allow(dead_code, reason = "F-2b-dispatch Part 2 consumes this seam")
-)]
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use super::super::{
     model::{
@@ -136,119 +132,121 @@ pub(crate) fn pre_recover_run_in_tx(
 }
 
 fn settle_run_in_tx(db: &Connection, s: RunSettlement, now: i64) -> Result<Status> {
-    let current_status: i64 = db
-        .query_row(
-            "SELECT status FROM activity WHERE id=?1",
-            [s.activity_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| anyhow::anyhow!("installed run activity {} missing", s.activity_id))?;
-    let status = if current_status == 0 {
-        settle_pending_run_activity(db, s, now)?
+    let row = installed_linux::load_outbox_row(db, s.operation_id)?
+        .ok_or_else(|| anyhow::anyhow!("installed run outbox row missing"))?;
+    let action = if s.kind == OutboxKind::Start {
+        Action::Start
     } else {
-        Status::from_code(current_status)?
+        Action::Stop
     };
-    installed_linux::update_outbox_state(
-        db,
-        s.operation_id,
-        if status == Status::Succeeded {
+    let receipt_ok: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM vm_operations o
+         JOIN installed_linux_operations i ON i.operation_id=o.operation_id AND i.principal=o.principal
+         WHERE o.operation_id=?1 AND o.activity_id=?2 AND o.action=?3 AND o.vm=?4 AND i.vm_id=?4
+           AND i.enrollment_id=?5 AND i.owner_id=?6 AND i.live_key=?7)",
+        params![
+            s.operation_id,
+            s.activity_id,
+            action as i64,
+            s.vm_id,
+            row.enrollment_id,
+            row.owner_id,
+            row.live_key
+        ],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        matches!(s.kind, OutboxKind::Start | OutboxKind::Stop)
+            && (row.kind, row.vm_id, row.activity_id) == (s.kind, s.vm_id, s.activity_id)
+            && receipt_ok,
+        "installed run receipt does not match its durable operation"
+    );
+    let q = "SELECT status FROM activity WHERE id=?1";
+    let current: i64 = db.query_row(q, [s.activity_id], |r| r.get(0))?;
+    if current != 0 {
+        // Replay preserves a matching terminal projection unchanged and refuses any other.
+        let status = Status::from_code(current)?;
+        let possible = match s.completion {
+            Completion::Succeeded => matches!(status, Status::Succeeded | Status::Interrupted),
+            Completion::Failed => matches!(status, Status::Failed | Status::Interrupted),
+            Completion::CleanupUnconfirmed => status == Status::Interrupted,
+        };
+        let projected = if status == Status::Succeeded {
             OutboxState::Settled
         } else {
             OutboxState::Failed
-        },
-    )?;
-    if let Some((enrollment_id, owner_id)) = db
-        .query_row(
-            "SELECT enrollment_id, owner_id FROM installed_linux_outbox WHERE operation_id=?1",
-            [s.operation_id],
-            |row| Ok((row.get::<_, Id>(0)?, row.get::<_, Id>(1)?)),
-        )
-        .optional()?
-    {
-        installed_linux::prune_outbox(db, enrollment_id, owner_id)?;
+        };
+        ensure!(
+            possible && row.state == projected && row.boot_intent.is_none(),
+            "conflicting installed run completion replay"
+        );
+        return Ok(status);
     }
+    if let Some(intent) = row.boot_intent {
+        ensure!(
+            s.boot_id == Some(intent.tentative.request.boot),
+            "Start completion does not match its durable boot intent"
+        );
+    }
+    let status = settle_pending_run_activity(db, s, now)?;
+    let to = if status == Status::Succeeded {
+        OutboxState::Settled
+    } else {
+        OutboxState::Failed
+    };
+    installed_linux::transition_outbox(db, &row, to, true)?;
+    installed_linux::prune_outbox(db, row.enrollment_id, row.owner_id)?;
     Ok(status)
 }
 
 fn settle_pending_run_activity(db: &Connection, s: RunSettlement, now: i64) -> Result<Status> {
-    if s.completion == Completion::Succeeded
-        && matches!(s.kind, OutboxKind::Start | OutboxKind::Stop)
-    {
-        ensure!(
-            installed_linux::has_prepared_allocation(db, s.vm_id)?,
-            "installed run completion missing prepared storage allocation"
-        );
-        let (create_op, claim_scope, _) = installed_linux::load_vm_storage_meta(db, s.vm_id)?
-            .ok_or_else(|| {
-                anyhow::anyhow!("installed run completion missing VM storage metadata")
-            })?;
-        match s.kind {
-            OutboxKind::Start => {
-                let bid = s.boot_id.ok_or_else(|| {
-                    anyhow::anyhow!("Start completion missing verified F-1 boot identity")
-                })?;
-                let existing = current_boot(db, claim_scope)?.ok_or_else(|| {
-                    anyhow::anyhow!("Start completion lacks pre-recorded durable storage epoch")
-                })?;
-                ensure!(
-                    existing.request.operation == s.operation_id
-                        && existing.request.activity == s.activity_id
-                        && existing.request.boot == bid,
-                    "F-1 Start completion boot identity mismatches durable storage epoch"
-                );
-                return store::settle_with_script(
-                    db,
-                    s.activity_id,
-                    now,
-                    s.completion,
-                    None,
-                    s.cause,
-                );
-            }
-            OutboxKind::Stop => {
-                let bid = s.boot_id.ok_or_else(|| {
-                    anyhow::anyhow!("Stop completion missing verified F-1 boot release identity")
-                })?;
-                let existing = current_boot(db, claim_scope)?.ok_or_else(|| {
-                    anyhow::anyhow!("Stop completion lacks active durable storage epoch")
-                })?;
-                ensure!(
-                    existing.request.boot == bid,
-                    "F-1 Stop completion boot identity mismatches active storage epoch"
-                );
-                let owner = ReleaseOwner {
-                    activity: s.activity_id,
-                    route: ReleaseRoute::Stop,
-                    boot: Some(existing),
-                };
-                release_boot(db, create_op, claim_scope, owner, now)?;
-                return Ok(Status::Succeeded);
-            }
-            OutboxKind::Enroll | OutboxKind::Expire => {}
-        }
+    let start_failed = s.kind == OutboxKind::Start && s.completion == Completion::Failed;
+    if !(s.completion == Completion::Succeeded || (start_failed && s.boot_id.is_some())) {
+        return store::settle_with_script(db, s.activity_id, now, s.completion, None, s.cause);
     }
-    if s.kind == OutboxKind::Start
-        && s.completion == Completion::Failed
-        && let Some(bid) = s.boot_id
-    {
-        ensure!(
-            installed_linux::has_prepared_allocation(db, s.vm_id)?,
-            "StartFailed release missing prepared storage allocation"
-        );
-        let (_, claim_scope, _) = installed_linux::load_vm_storage_meta(db, s.vm_id)?
-            .ok_or_else(|| anyhow::anyhow!("StartFailed release missing VM storage metadata"))?;
-        let existing = current_boot(db, claim_scope)?
-            .ok_or_else(|| anyhow::anyhow!("StartFailed release lacks active storage epoch"))?;
-        ensure!(
-            existing.request.operation == s.operation_id
-                && existing.request.activity == s.activity_id
-                && existing.request.boot == bid,
-            "F-1 StartFailed release boot identity mismatches durable storage epoch"
-        );
+    ensure!(
+        installed_linux::has_prepared_allocation(db, s.vm_id)?,
+        "installed run completion missing prepared storage allocation"
+    );
+    let (create_op, claim_scope, _) = installed_linux::load_vm_storage_meta(db, s.vm_id)?
+        .ok_or_else(|| anyhow::anyhow!("installed run completion missing VM storage metadata"))?;
+    let bid = s
+        .boot_id
+        .ok_or_else(|| anyhow::anyhow!("run completion missing verified F-1 boot identity"))?;
+    let existing = current_boot(db, claim_scope)?
+        .ok_or_else(|| anyhow::anyhow!("run completion lacks a durable storage epoch"))?;
+    let key = existing.request;
+    ensure!(
+        key.boot == bid
+            && (s.kind == OutboxKind::Stop
+                || (key.operation, key.activity) == (s.operation_id, s.activity_id)),
+        "F-1 run completion boot identity mismatches durable storage epoch"
+    );
+    if s.kind == OutboxKind::Stop {
+        let owner = ReleaseOwner {
+            activity: s.activity_id,
+            route: ReleaseRoute::Stop,
+            boot: Some(existing),
+        };
+        release_boot(db, create_op, claim_scope, owner, now)?;
+        return Ok(Status::Succeeded);
+    }
+    if start_failed {
         record_release(db, claim_scope, existing, s.activity_id)?;
     }
     store::settle_with_script(db, s.activity_id, now, s.completion, None, s.cause)
+}
+
+/// The exact Enroll outbox row admitted with `plan`.
+fn plan_enroll_row(db: &Connection, plan: &InstalledCreatePlan) -> Result<OutboxRecord> {
+    let row = installed_linux::load_outbox_row(db, plan.operation.id)?;
+    row.filter(|r| {
+        let v = &plan.owned_vm;
+        r.kind == OutboxKind::Enroll
+            && (r.owner_id, r.vm_id, r.claim_scope) == (v.owner, v.vm_id, v.claim)
+            && r.activity_id == plan.operation.receipt.activity_id
+    })
+    .ok_or_else(|| anyhow::anyhow!("installed create outbox row missing"))
 }
 
 impl<C: Clock> VmController<C> {
@@ -453,7 +451,6 @@ impl<C: Clock> VmController<C> {
                     subject,
                     Action::Clone as i64,
                     now,
-                    true,
                 )? {
                     Ok(Some(prior)) => {
                         let _replay_guard = match hold_commit() {
@@ -559,12 +556,13 @@ impl<C: Clock> VmController<C> {
                         custody: *custody,
                         disk: plan.disk,
                     };
+                    let row = plan_enroll_row(db, plan)?;
+                    ensure!(
+                        row.enrollment_id == scope.enrollment_id,
+                        "create outside scope"
+                    );
                     let committed = installed_linux::publish_storage_clone(db, scope, &input, now)?;
-                    installed_linux::update_outbox_state(
-                        db,
-                        plan.operation.id,
-                        OutboxState::Dispatched,
-                    )?;
+                    installed_linux::transition_outbox(db, &row, OutboxState::Dispatched, false)?;
                     Ok(Ok((Status::Succeeded, committed)))
                 },
                 || hold_commit().map_err(|reason| InstalledAuthAbort(reason).into()),
@@ -583,6 +581,7 @@ impl<C: Clock> VmController<C> {
     ) -> Result<Status> {
         self.store.transact(|db| {
             let now = utc(self.clock.now())?;
+            let row = plan_enroll_row(db, plan)?;
             let status = if let Some(custody) = unconfirmed_custody {
                 installed_linux::preserve_unconfirmed_preparation(
                     db,
@@ -626,7 +625,7 @@ impl<C: Clock> VmController<C> {
                     cause,
                 )?
             };
-            installed_linux::update_outbox_state(db, plan.operation.id, OutboxState::Failed)?;
+            installed_linux::transition_outbox(db, &row, OutboxState::Failed, false)?;
             Ok(status)
         })
     }
@@ -675,7 +674,6 @@ impl<C: Clock> VmController<C> {
                     subject,
                     req.action as i64,
                     now,
-                    true,
                 )? {
                     Ok(Some(prior)) => {
                         let _replay_guard = match hold_commit() {
@@ -853,15 +851,20 @@ impl<C: Clock> VmController<C> {
         })
     }
 
-    /// Update an outbox entry's state durably and prune strictly within `scope`.
+    /// Move the exact existing scoped outbox `row` along an allowed edge and prune within
+    /// `scope`. Never consumes a durable Start boot intent; reconciliation APIs own that.
     pub(crate) fn installed_mark_outbox(
         &self,
         scope: &InstalledScope,
-        operation_id: Id,
+        row: &OutboxRecord,
         state: OutboxState,
     ) -> Result<()> {
+        ensure!(
+            (row.enrollment_id, row.owner_id) == (scope.enrollment_id, scope.owner_id),
+            "outbox row outside installed scope"
+        );
         self.store.transact(|db| {
-            installed_linux::update_outbox_state(db, operation_id, state)?;
+            installed_linux::transition_outbox(db, row, state, false)?;
             if matches!(state, OutboxState::Settled | OutboxState::Failed) {
                 installed_linux::prune_outbox(db, scope.enrollment_id, scope.owner_id)?;
             }
@@ -927,8 +930,9 @@ impl<C: Clock> VmController<C> {
     }
 
     /// Commit tombstone and release charge ONLY AFTER verified release and exact disposal-owner proof.
-    /// Prepared clones MUST prove exact `disposal_owner.activity == claim.activity_id` and, when an
-    /// unreleased boot epoch exists, an exact `verified_released_boot` match; never bypasses proof.
+    /// Both branches first require the installed VM to belong to `scope` and `claim` to be its
+    /// actual current cleanup owner. Prepared clones also prove `disposal_owner == claim` and an
+    /// exact released boot; without a prepared hold, any attributable allocation work is retained.
     pub(crate) fn installed_complete_expiry(
         &self,
         scope: &InstalledScope,
@@ -937,33 +941,24 @@ impl<C: Clock> VmController<C> {
         now_ms: i64,
     ) -> Result<()> {
         self.store.transact(|db| {
+            let vm = installed_linux::load_scoped_vm(db, scope, claim.vm)?
+                .ok_or_else(|| anyhow::anyhow!("expiry VM has no installed origin in scope"))?;
+            let (create_op, claim_scope) = (vm.create_operation, vm.claim_scope);
+            let owns: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM vm_instances WHERE id=?1 AND principal=?2
+                 AND state=4 AND cleanup_route='lease' AND cleanup_id=?3)",
+                params![claim.vm, scope.principal, claim.activity_id],
+                |r| r.get(0),
+            )?;
+            ensure!(owns, "expiry claim is not the VM's current cleanup owner");
             if installed_linux::has_prepared_allocation(db, claim.vm)? {
-                let (create_op, claim_scope, _) =
-                    installed_linux::load_vm_storage_meta(db, claim.vm)?
-                        .ok_or_else(|| anyhow::anyhow!("expiry missing VM storage metadata"))?;
-                if let Some((boot, existing_release_owner)) =
-                    current_boot_with_release(db, claim_scope)?
-                {
-                    if existing_release_owner.is_none() {
-                        let verified_boot = verified_released_boot.ok_or_else(|| {
-                            anyhow::anyhow!("expiry disposal lacks verified boot release proof")
-                        })?;
-                        ensure!(
-                            boot.request.boot == verified_boot,
-                            "expiry disposal boot identity mismatches active storage epoch"
-                        );
-                    } else if let Some(verified_boot) = verified_released_boot {
-                        ensure!(
-                            boot.request.boot == verified_boot,
-                            "expiry disposal boot identity mismatches released storage epoch"
-                        );
-                    }
-                } else {
-                    ensure!(
-                        verified_released_boot.is_none(),
-                        "expiry disposal supplied boot release for missing storage epoch"
-                    );
-                }
+                let boot = current_boot_with_release(db, claim_scope)?;
+                let proven = match (boot, verified_released_boot) {
+                    (Some((b, _)), Some(v)) => b.request.boot == v,
+                    (Some((_, released)), None) => released.is_some(),
+                    (None, v) => v.is_none(),
+                };
+                ensure!(proven, "expiry disposal lacks exact boot release proof");
                 let owner = disposal_owner(db, create_op, claim_scope)?.ok_or_else(|| {
                     anyhow::anyhow!("expiry disposal lacks verified release owner proof")
                 })?;
@@ -978,6 +973,14 @@ impl<C: Clock> VmController<C> {
                 )?;
                 settle_released_scoped(db, create_op, owner, scope, now_ms)?;
             } else {
+                let ambiguous: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM linux_test_allocation_v1
+                     WHERE (vm=?1 OR scope_id=?2 OR operation=?3)
+                       AND (state<>'settled' OR held_generation IS NOT NULL))",
+                    params![claim.vm, claim_scope, create_op],
+                    |r| r.get(0),
+                )?;
+                ensure!(!ambiguous, "expiry retains ambiguous allocation work");
                 store::record_expired_scoped(db, claim, scope, now_ms)?;
             }
             db.execute(
@@ -1220,6 +1223,9 @@ fn record_installed_create(
         subject,
         action: Action::Clone as i64,
     };
+    if let Err(reason) = installed_linux::scoped_fresh_admission(db, scope, now)? {
+        return Ok(Err(reason));
+    }
     let operation = binding.record(db, now, Some(vm_id), Some(expires))?;
     target.insert(db, &request, operation.receipt.activity_id, req.resources)?;
     let slots = store::plan_clone(db, vm_id)?;
@@ -1288,6 +1294,9 @@ fn record_installed_run(
     now: i64,
 ) -> Result<Result<InstalledRunAdmission, Refusal>> {
     let vm_id = scoped_vm.vm_id;
+    if let Err(reason) = installed_linux::scoped_fresh_admission(db, scope, now)? {
+        return Ok(Err(reason));
+    }
     let operation = binding.record(db, now, Some(vm_id), None)?;
     let live_key = operation.id;
     if req.action == Action::Start {
@@ -1370,7 +1379,6 @@ fn record_boot_epoch_in_tx(
         );
         return Ok(Ok((intent, None)));
     }
-    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
     crate::vm::linux_storage::verify_recorded_preparation(db, vm.claim_scope)?;
     let committed = CommittedClone::read(
         db,
@@ -1388,17 +1396,8 @@ fn record_boot_epoch_in_tx(
             let _ = committed.restart_charge(db, prior, now)?;
             let proof = checkpoint_restart(&committed, prior)?;
             ensure!(
-                proof.scope_id == vm.claim_scope
-                    && proof.prior_epoch == prior.epoch
-                    && proof.media_digest != [0; 32]
-                    && proof.media_digest != committed.pair[0].pin.sha256
-                    && proof.vars_size == committed.pair[1].pin.size
-                    && proof.vars_size > 0
-                    && proof
-                        .disk_size
-                        .checked_add(proof.vars_size)
-                        .is_some_and(|total| total <= committed.disk.images),
-                "restart media checkpoint proof does not match CommittedClone bounds"
+                proof.proves(vm.claim_scope, prior),
+                "restart media checkpoint proof does not match the released epoch"
             );
             let next = record_restart(db, vm.create_operation, vm.claim_scope, prior, req)?;
             (BootIntent::restart(next, prior, owner)?, Some(proof))

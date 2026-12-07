@@ -159,6 +159,7 @@ pub(crate) fn current_boot_with_release(
 
 /// Roll back a `linux_test_run_v1` boot epoch that was pre-recorded immediately before F-1
 /// submission failed or crashed before F-1 committed the boot.
+#[cfg(test)]
 pub(crate) fn rollback_unstarted_boot(
     db: &Connection,
     scope: Id,

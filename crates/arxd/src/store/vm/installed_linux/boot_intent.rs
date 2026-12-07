@@ -1,9 +1,10 @@
 //! Frozen v1 crash-recovery `boot_intent` codec and in-transaction Start reconciliation.
 #![forbid(unsafe_code)]
-#![cfg(any(target_os = "linux", test))]
-#![cfg_attr(not(test), allow(dead_code, reason = "consumed by F-2b Part 2"))]
 
-use super::{InstalledScope, OutboxKind, OutboxRecord, OutboxState, prune_outbox, scoped};
+use super::{
+    InstalledScope, OutboxKind, OutboxRecord, OutboxState, load_outbox_row, prune_outbox,
+    transition_outbox, update_exact_row,
+};
 use crate::{
     store::vm::{
         self as store,
@@ -12,7 +13,7 @@ use crate::{
     vm::{FailureReason, Id, Status},
 };
 use anyhow::{Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 const VERSION_V1: u8 = 1;
 const TAG_ABSENT: u8 = 0;
@@ -184,28 +185,11 @@ pub(crate) fn load_start_outbox(
     scope: &InstalledScope,
     op: Id,
 ) -> Result<Option<(OutboxRecord, Option<BootIntent>)>> {
-    let raw = db
-        .query_row(
-            "SELECT operation_id,enrollment_id,owner_id,vm_id,generation,claim_scope,
-                    activity_id,kind,live_key,expires_ms,state,created_ms,boot_intent
-             FROM installed_linux_outbox
-             WHERE operation_id=?1 AND enrollment_id=?2 AND owner_id=?3 AND kind='start'",
-            params![op, scope.enrollment_id, scope.owner_id],
-            scoped::parse_outbox_row,
-        )
-        .optional()?;
-    let Some((mut row, blob)) = raw else {
-        return Ok(None);
-    };
-    let intent = blob
-        .map(|b| {
-            let d = BootIntent::decode(&b)?;
-            d.validate_for_outbox(&row)?;
-            Ok::<_, anyhow::Error>(d)
-        })
-        .transpose()?;
-    row.boot_intent = intent;
-    Ok(Some((row, intent)))
+    let row = load_outbox_row(db, op)?.filter(|r| {
+        (r.enrollment_id, r.owner_id, r.kind)
+            == (scope.enrollment_id, scope.owner_id, OutboxKind::Start)
+    });
+    Ok(row.map(|r| (r, r.boot_intent)))
 }
 
 fn require_start(
@@ -221,42 +205,15 @@ fn activity_status(db: &Connection, id: i64) -> Result<i64> {
     Ok(db.query_row(q, [id], |r| r.get(0))?)
 }
 
-fn update_exact_start(
-    db: &Connection,
-    r: &OutboxRecord,
-    set: &str,
-    cond: &str,
-    blob: Option<&[u8]>,
-) -> Result<()> {
-    let sql = format!(
-        "UPDATE installed_linux_outbox SET {set} WHERE operation_id=?1 AND enrollment_id=?2 \
-         AND owner_id=?3 AND vm_id=?4 AND generation=?5 AND claim_scope=?6 AND activity_id=?7 \
-         AND kind='start' AND live_key=?8 AND {cond}"
-    );
-    let p = params![
-        r.operation_id,
-        r.enrollment_id,
-        r.owner_id,
-        r.vm_id,
-        r.generation,
-        r.claim_scope,
-        r.activity_id,
-        r.live_key,
-        blob
-    ];
-    ensure!(db.execute(&sql, p)? == 1, "Start outbox update mismatch");
-    Ok(())
-}
-
 pub(crate) fn write_boot_intent(
     db: &Connection,
     r: &OutboxRecord,
     intent: BootIntent,
 ) -> Result<()> {
     intent.validate_for_outbox(r)?;
+    ensure!(r.state == OutboxState::Pending, "Start outbox not pending");
     let enc = intent.encode()?;
-    let cond = "state='pending' AND boot_intent IS NULL";
-    update_exact_start(db, r, "boot_intent=?9", cond, Some(&enc))
+    update_exact_row(db, r, "boot_intent=?2", Some(&enc))
 }
 
 pub(crate) fn reconcile_start_non_delivery_in_tx(
@@ -288,8 +245,7 @@ pub(crate) fn reconcile_start_non_delivery_in_tx(
         None,
         cause,
     )?;
-    let set = "state='settled', boot_intent=?9";
-    update_exact_start(db, &row, set, "state='pending'", None)?;
+    transition_outbox(db, &row, OutboxState::Settled, true)?;
     prune_outbox(db, row.enrollment_id, row.owner_id)?;
     store::require_headroom(db)?;
     Ok(Status::Interrupted)
@@ -314,8 +270,7 @@ pub(crate) fn reconcile_start_accepted_in_tx(
         "activity not pending"
     );
     if row.state == OutboxState::Pending {
-        let cond = "?9 IS NULL AND state='pending' AND boot_intent IS NOT NULL";
-        update_exact_start(db, &row, "state='dispatched'", cond, None)?;
+        update_exact_row(db, &row, "state='dispatched'", None)?;
     }
     Ok(intent)
 }

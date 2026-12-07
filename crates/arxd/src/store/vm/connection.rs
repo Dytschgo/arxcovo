@@ -23,12 +23,12 @@ const HEADROOM_PAGES: u64 = 64;
 pub(crate) struct VmStore {
     pub(super) db: Mutex<Connection>,
     #[cfg_attr(
-        not(any(target_os = "linux", test, all(windows, target_arch = "x86_64"))),
+        not(all(windows, target_arch = "x86_64")),
         allow(dead_code, reason = "holds the opened database")
     )]
     pub(super) database_hold: fs::File,
     #[cfg_attr(
-        not(any(target_os = "linux", test, all(windows, target_arch = "x86_64"))),
+        not(all(windows, target_arch = "x86_64")),
         allow(dead_code, reason = "holds the database lock")
     )]
     pub(super) lock_hold: fs::File,
@@ -113,7 +113,7 @@ impl VmStore {
         Self::open_inner_with(dir, now, open_sqlite, |_, _| Ok(()))
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(test)]
     pub(crate) fn open_with_pre_recovery(
         dir: &Path,
         now: i64,
@@ -361,7 +361,7 @@ impl VmStore {
     /// Execute a `SQLite` IMMEDIATE transaction while holding the caller-supplied
     /// commit guard ACROSS `tx.commit()` so release revocation/expiry/selection turnover
     /// cannot interleave between the final authorization check and durable commit.
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(test)]
     pub(crate) fn transact_guarded<T, G>(
         &self,
         run: impl FnOnce(&Transaction<'_>) -> Result<T>,
@@ -380,7 +380,7 @@ impl VmStore {
     }
 
     /// Re-verify held VM database and lock file identities against their on-disk directory.
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(test)]
     pub(crate) fn verify_custody(&self, dir: &Path) -> Result<()> {
         verify_state_identity(&self.lock_hold, &dir.join("activity.lock"))?;
         verify_state_identity(&self.database_hold, &dir.join("activity.sqlite3"))?;
@@ -823,13 +823,13 @@ pub(crate) fn full(error: &anyhow::Error) -> bool {
 }
 
 /// Held custody handles pinning a private `SQLite` database and its lock file.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub(crate) struct CustodyHandles {
     database: fs::File,
     lock: fs::File,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 impl CustodyHandles {
     /// Verify the held handles still refer to single-link regular private files with unchanged identity.
     pub(crate) fn verify(&self, dir: &Path, stem: &str) -> Result<()> {
@@ -842,7 +842,7 @@ impl CustodyHandles {
 /// Open a private `SQLite` database with the same held-handle custody guarantees as `VmStore`:
 /// single-link regular files, sidecar privacy checks propagating all non-`NotFound` errors,
 /// exclusive lock file, and pinned main-file identity verification before and after `SQLite` open.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub(crate) fn open_custody_sqlite(dir: &Path, stem: &str) -> Result<(Connection, CustodyHandles)> {
     crate::config::checked_path(dir)?;
     crate::security::private(dir)?;

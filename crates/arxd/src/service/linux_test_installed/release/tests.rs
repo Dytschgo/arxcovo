@@ -3,34 +3,29 @@
 use super::{
     InverseConfirmation, LH02_SECCOMP_DIGEST, LiveWitnesses, QualificationCommit, ReceiptKey,
     ReceiptRecord, ReleaseDenial, ReleaseGate, RevokeResult, WitnessSample,
+    selection_preimage_digest,
 };
 use crate::{
     service::{
         application::tests::private_temp,
-        linux_test_installed::InstalledLinuxSelection,
+        linux_test_installed::{InstalledLinuxSelection, SelectionSnapshot},
         linux_test_vm_enrollment::tests::{GID, PRINCIPAL, UID, active_for_peer},
         owner_cli::linux_test::{
             Bindings, ClockReading, NonzeroHex, Outcome, Purpose, ReleaseRecord, SignedRecord,
         },
     },
-    store::vm::installed_linux::{EnrollmentInput, StorageScopeCustody, StorageWriterCustody},
-    vm::{
-        ArtifactEvidence, Capacity, Clock, ClockReading as VmClockReading, DiskClaim,
-        HostObservation, InstalledCreateAdmission, InstalledCreateRequest, PairSlots, Refusal,
-        RequestId, Resources, VmController, VmPolicy,
-    },
+    vm::{InstalledCreateAdmission, Refusal, installed_linux_tests::Setup},
 };
 use anyhow::Result;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use rusqlite::{Connection, OpenFlags, params};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
+    io::Read,
     path::Path,
-    sync::{
-        Arc, Barrier,
-        atomic::{AtomicBool, AtomicI64, Ordering},
-        mpsc,
-    },
+    process::{Command, Stdio},
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -233,14 +228,15 @@ fn qok(
     rec_pair: (&ReceiptRecord, &ReceiptRecord),
     w: &LiveWitnesses,
 ) -> Result<u64> {
-    gate.commit_qualification(sel, qcom(expected, rec_pair.0, rec_pair.1), |_| smp(w))
+    let qc = qcom(expected, rec_pair.0, rec_pair.1);
+    gate.commit_qualification(sel, qc, |_| smp(w), |_| Ok(()))
 }
 
 #[test]
 fn inverse_write_failure_reopens_pending_until_drain_and_readback() -> Result<()> {
     let dir = private_temp();
     let (k, pubkey) = kp(0x5A);
-    let pre = [0xAA; 32];
+    let pre = selection_preimage_digest(None);
     let w = wit(pubkey, pre, 0x31);
     let (r2, r3) = recs(&w, 0x41);
     let sel = InstalledLinuxSelection::default();
@@ -303,8 +299,15 @@ fn inverse_write_failure_reopens_pending_until_drain_and_readback() -> Result<()
     let dup_dig = dup.needs_inverse.map(|p| p.digest);
     assert_eq!((dup.outcome, dup_dig), (Outcome::Unconfirmed, Some(dig_a)));
 
-    // Failed drain, wrong preimage, and completion-commit failure all keep pending A intact.
+    // Failed drain, wrong restoration target, wrong readback, and completion-commit failure
+    // all keep pending A intact.
     assert!(!g.confirm_inverse_complete(&fsel, None, cfm(dig_a, pre, false, NOW_UTC + 10))?);
+    let wrong_target = Some(Arc::new(active_for_peer(UID, GID)));
+    assert!(!g.confirm_inverse_complete(
+        &fsel,
+        wrong_target,
+        cfm(dig_a, pre, true, NOW_UTC + 11)
+    )?);
     let bad_p = cfm(dig_a, [0xBB; 32], true, NOW_UTC + 11);
     assert!(!g.confirm_inverse_complete(&fsel, None, bad_p)?);
     let ok_c = cfm(dig_a, pre, true, NOW_UTC + 20);
@@ -323,6 +326,7 @@ fn inverse_write_failure_reopens_pending_until_drain_and_readback() -> Result<()
     assert_eq!((done.outcome, done.needs_inverse), (Outcome::Revoked, None));
 
     let inc_b = qok(&g, &fsel, fsel.snapshot().incarnation, (&r2, &r3), &w)?;
+    assert!(fsel.snapshot().enrollment.is_some() && inc_b != inc_r);
     assert_eq!(act(&g, &fsel, &act_b, inc_b, &w), Outcome::Active);
     drop(g);
 
@@ -339,259 +343,178 @@ fn inverse_write_failure_reopens_pending_until_drain_and_readback() -> Result<()
     Ok(())
 }
 
-#[derive(Clone)]
-struct FixedClock(Arc<AtomicI64>);
-impl Clock for FixedClock {
-    fn now(&self) -> VmClockReading {
-        VmClockReading {
-            utc_ms: self.0.load(Ordering::SeqCst),
-            monotonic: Instant::now(),
+const CHILD_ENV: &str = "ARX_RELEASE_BOUNDED_CHILD";
+const T5: Duration = Duration::from_secs(5);
+
+/// Run `scenario` in a child test process so a lock-order bug cannot hang the suite: the
+/// parent polls until a deadline, then kills and reaps the child.
+fn bounded(name: &str, scenario: fn() -> Result<()>) -> Result<()> {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        return scenario();
+    }
+    let filter = format!("service::linux_test_installed::release::tests::{name}");
+    let mut child = Command::new(std::env::current_exe()?)
+        .args([filter.as_str(), "--exact", "--test-threads=1"])
+        .env(CHILD_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_mins(2);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            let mut out = String::new();
+            child
+                .stdout
+                .take()
+                .expect("piped")
+                .read_to_string(&mut out)?;
+            anyhow::ensure!(
+                status.success() && out.contains("1 passed"),
+                "{name}: {out}"
+            );
+            return Ok(());
         }
+        thread::sleep(Duration::from_millis(25));
     }
-}
-
-fn req_a(
-    vm_id: [u8; 16],
-    claim_id: [u8; 16],
-    tpl: [u8; 16],
-    golden: (PairSlots, [ArtifactEvidence; 2]),
-) -> InstalledCreateRequest {
-    let request_id = RequestId {
-        key: [1; 16],
-        issued_at_ms: i64::try_from(NOW_UTC).unwrap(),
-    };
-    let disk = DiskClaim {
-        staging: 128 << 20,
-        images: 2 << 30,
-        metadata: 64 << 20,
-    };
-    let cap = Capacity {
-        free_bytes: 200 << 30,
-        managed_bytes: 0,
-    };
-    let host = HostObservation {
-        owner_idle: Some(true),
-        logical_cpus: Some(16),
-        available_ram: Some(48 << 30),
-        capacity: Some(cap),
-    };
-    let resources = Resources {
-        vcpus: 2,
-        guest_ram: 2 << 30,
-        overhead_ram: 256 << 20,
-    };
-    let writer = StorageWriterCustody {
-        journal: [0x51; 32],
-        boot_id: [0x52; 16],
-        binding: [0x53; 32],
-    };
-    let storage_scope = StorageScopeCustody {
-        id: claim_id,
-        gid: 2001,
-        anchor: [1; 16],
-        baseline_objects: 8,
-        baseline_bytes: 1024,
-    };
-    InstalledCreateRequest {
-        vm_id,
-        request_id,
-        template_id: tpl,
-        ttl_seconds: 3600,
-        disk,
-        host,
-        resources,
-        golden,
-        writer,
-        storage_scope,
-    }
-}
-
-use crate::store::vm::installed_linux::InstalledScope;
-
-type GoldenPair = (PairSlots, [ArtifactEvidence; 2]);
-
-fn open_test_ctrl(
-    dir: &Path,
-) -> Result<(Arc<VmController<FixedClock>>, InstalledScope, GoldenPair)> {
-    let fclk = FixedClock(Arc::new(AtomicI64::new(i64::try_from(NOW_UTC)?)));
-    let ctrl = Arc::new(VmController::open(dir, VmPolicy::default(), fclk)?);
-    let (tpl, ggen) = ([0x10; 16], [0x20; 16]);
-    ctrl.installed_seed_template(tpl, ggen, "ubuntu-test", [0x33; 32])?;
-    let input = EnrollmentInput {
-        principal: PRINCIPAL,
-        uid: UID,
-        gid: GID,
-        credential_incarnation: 1,
-        template_id: tpl,
-        golden_generation: ggen,
-        binding_digest: [0x55; 32],
-    };
-    let scope = ctrl.installed_ensure_enrollment(&input)?;
-    let golden = ctrl.installed_sealed_golden(&scope)?.expect("golden");
-    Ok((ctrl, scope, golden))
+    child.kill()?;
+    child.wait()?;
+    anyhow::bail!("{name} exceeded its deadline; child killed and reaped")
 }
 
 #[test]
 fn qualification_waits_for_held_public_commit() -> Result<()> {
-    let (vm_dir, rel_dir) = (private_temp(), private_temp());
-    let (k, pubkey) = kp(0x7B);
-    let pre = [0xCC; 32];
-    let w = wit(pubkey, pre, 0x71);
-    let ((r2a, r3a), (r2b, r3b)) = (recs(&w, 0x81), recs(&w, 0x91));
-
-    let sel = Arc::new(InstalledLinuxSelection::default());
-    sel.bind_client(&UID.to_string())?;
-    let gate = Arc::new(ReleaseGate::open(rel_dir.path())?);
-    let inc_a = gate.commit_qualification(&sel, qcom(0, &r2a, &r3a), |_| smp(&w))?;
-    let act_a = sign_rec(&k, &w, (&r2a, &r3a), 0xA1, None);
-    let dig_a: [u8; 32] = Sha256::digest(act_a.payload()).into();
-    assert_eq!(act(&gate, &sel, &act_a, inc_a, &w), Outcome::Active);
-    let bind_a = sel.read().authenticate(Some((UID, GID)), PRINCIPAL)?;
-    let (ctrl, scope, golden) = open_test_ctrl(vm_dir.path())?;
-    let tpl = scope.template_id;
-
-    // Forward order: pause real guarded VM tx for A AFTER guard acquisition & BEFORE SQLite commit.
-    let (a_holds, rel_a) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
-    let ((qa_tx, qa_rx), (qd_tx, qd_rx), (ad_tx, ad_rx)) =
-        (mpsc::channel(), mpsc::channel(), mpsc::channel());
-    let (vm_a, claim_a) = ([0xE1; 16], [0xF1; 16]);
-    let (ca, ga, sa, sca, wa) = (
-        ctrl.clone(),
-        gate.clone(),
-        sel.clone(),
-        scope.clone(),
-        w.clone(),
-    );
-    let (ba, bh, br, calls) = (
-        bind_a.clone_for_dispatch(),
-        a_holds.clone(),
-        rel_a.clone(),
-        Arc::new(AtomicBool::new(false)),
-    );
-    let t_a = thread::spawn(move || {
-        let req = req_a(vm_a, claim_a, tpl, golden);
-        let res = ca.installed_admit_create(&sca, &req, || {
-            let g = ga
-                .check_and_hold_live(&sa, &ba, Some(dig_a), |_| smp(&wa))
-                .map_err(|_| Refusal::QualificationMissing)?;
-            assert_eq!(
-                (g.enrollment().primary_gid(), g.enrollment().principal()),
-                (GID, PRINCIPAL)
-            );
-            if calls.swap(true, Ordering::SeqCst) {
-                bh.wait();
-                br.wait();
-            }
-            Ok(g)
-        });
-        let _ = ad_tx.send(res.map(|r| matches!(r, Ok(InstalledCreateAdmission::Fresh(_)))));
-    });
-
-    a_holds.wait();
-    assert!(sel.try_lock_writer().is_err() && sel.snapshot().incarnation == inc_a);
-
-    let (gq, sq, wq, r2q, r3q) = (
-        gate.clone(),
-        sel.clone(),
-        w.clone(),
-        r2b.clone(),
-        r3b.clone(),
-    );
-    let t_q = thread::spawn(move || {
-        let _ = qa_tx.send(());
-        let ok = gq
-            .commit_qualification(&sq, qcom(inc_a, &r2q, &r3q), |_| smp(&wq))
-            .is_ok();
-        let _ = qd_tx.send(ok);
-    });
-
-    qa_rx.recv_timeout(Duration::from_secs(5)).expect("arrived");
-    assert!(qd_rx.recv_timeout(Duration::from_millis(80)).is_err());
-    assert!(sel.try_lock_writer().is_err() && sel.snapshot().incarnation == inc_a);
-
-    rel_a.wait();
-    let t10 = Duration::from_secs(10);
-    assert!(ad_rx.recv_timeout(t10).expect("watchdog A")?);
-    assert!(!qd_rx.recv_timeout(t10).expect("watchdog Q"));
-    t_a.join().expect("join A");
-    t_q.join().expect("join Q");
-    assert_eq!(ctrl.installed_get(&scope, vm_a)?.expect("vm_a").id, vm_a);
-
-    // Finish A's inverse, permit B, verify stale A rolls back, then reverse order & health checks.
-    let revoke_a = sign_rec(&k, &w, (&r2a, &r3a), 0xA2, Some(dig_a));
-    assert_eq!(
-        rev(&gate, &sel, &revoke_a, &w).outcome,
-        Outcome::Unconfirmed
-    );
-    assert!(gate.confirm_inverse_complete(&sel, None, cfm(dig_a, pre, true, NOW_UTC + 50))?);
-    let inc_b = qok(&gate, &sel, sel.snapshot().incarnation, (&r2b, &r3b), &w)?;
-    assert_ne!(inc_b, inc_a);
-    let act_b = sign_rec(&k, &w, (&r2b, &r3b), 0xA3, None);
-    assert_eq!(act(&gate, &sel, &act_b, inc_b, &w), Outcome::Active);
-    let vm_ctx = (&ctrl, &scope, vm_a);
-    let ctx = (&r2b, &r3b, &act_b, &bind_a, dig_a, pre);
-    verify_stale_reverse_and_health(&gate, &sel, &k, &w, vm_ctx, ctx)
+    bounded(
+        "qualification_waits_for_held_public_commit",
+        qualification_lock_order,
+    )
 }
 
-type VmCtx<'a> = (
-    &'a Arc<VmController<FixedClock>>,
-    &'a InstalledScope,
-    [u8; 16],
-);
-type RevCtx<'a> = (
-    &'a ReceiptRecord,
-    &'a ReceiptRecord,
-    &'a SignedRecord,
-    &'a super::IntakeBinding,
-    [u8; 32],
-    [u8; 32],
-);
-
-fn verify_stale_reverse_and_health(
-    gate: &Arc<ReleaseGate>,
-    sel: &Arc<InstalledLinuxSelection>,
-    keypair: &Ed25519KeyPair,
-    w: &LiveWitnesses,
-    vm_ctx: VmCtx<'_>,
-    ctx: RevCtx<'_>,
-) -> Result<()> {
-    let (ctrl, scope, vm_a) = vm_ctx;
-    let (r2b, r3b, act_b, bind_a, dig_a, pre) = ctx;
-    let stale = ctrl.installed_refusal(scope, 1, Some(vm_a), Refusal::Busy, || {
-        gate.check_and_hold_live(sel, bind_a, Some(dig_a), |_| smp(w))
+fn qualification_lock_order() -> Result<()> {
+    let (rel_dir, s) = (private_temp(), Setup::open()?);
+    let (key, pubkey) = kp(0x7B);
+    let pre = selection_preimage_digest(None);
+    let wits = wit(pubkey, pre, 0x71);
+    let ((r2a, r3a), (r2b, r3b)) = (recs(&wits, 0x81), recs(&wits, 0x91));
+    let sel = InstalledLinuxSelection::default();
+    sel.bind_client(&UID.to_string())?;
+    let gate = ReleaseGate::open(rel_dir.path())?;
+    let inc_a = qok(&gate, &sel, 0, (&r2a, &r3a), &wits)?;
+    let act_a = sign_rec(&key, &wits, (&r2a, &r3a), 0xA1, None);
+    let dig_a: [u8; 32] = Sha256::digest(act_a.payload()).into();
+    assert_eq!(act(&gate, &sel, &act_a, inc_a, &wits), Outcome::Active);
+    let bind_a = sel.read().authenticate(Some((UID, GID)), PRINCIPAL)?;
+    let hold_a = || {
+        gate.check_and_hold_live(&sel, &bind_a, Some(dig_a), |_| smp(&wits))
             .map_err(|_| Refusal::QualificationMissing)
+    };
+    let (arrive_tx, arrive_rx) = mpsc::channel();
+    *gate.lock_arrivals.lock().expect("hook") = Some(arrive_tx);
+    let vm_a = [0xE1; 16];
+
+    // Forward: A's guarded VM tx holds gate + writer before its commit; Q arrives at the
+    // shared lock boundary, waits, and is refused once A's release commit becomes durable.
+    let ((held_tx, held_rx), (go_tx, go_rx)) = (mpsc::channel(), mpsc::channel::<()>());
+    thread::scope(|scope| -> Result<()> {
+        let (s, hold_a) = (&s, &hold_a);
+        let admit = scope.spawn(move || {
+            let (req, calls) = (s.new_req(vm_a, [0xF1; 16], 1, 2001), Cell::new(false));
+            let res = s.ctrl.installed_admit_create(&s.scope, &req, || {
+                let guard = hold_a()?;
+                assert_eq!(guard.enrollment().principal(), PRINCIPAL);
+                if calls.replace(true) {
+                    let _ = held_tx.send(());
+                    let _ = go_rx.recv_timeout(Duration::from_secs(10));
+                }
+                Ok(guard)
+            });
+            res.map(|r| matches!(r, Ok(InstalledCreateAdmission::Fresh(_))))
+        });
+        held_rx.recv_timeout(T5)?;
+        assert!(sel.try_lock_writer().is_none() && sel.snapshot().incarnation == inc_a);
+        let qc = qcom(inc_a, &r2b, &r3b);
+        let qual = scope.spawn(|| gate.commit_qualification(&sel, qc, |_| smp(&wits), |_| Ok(())));
+        arrive_rx.recv_timeout(T5)?;
+        thread::sleep(Duration::from_millis(80));
+        assert!(!qual.is_finished() && sel.snapshot().incarnation == inc_a);
+        go_tx.send(())?;
+        assert!(admit.join().expect("join A")?);
+        assert!(qual.join().expect("join Q").is_err());
+        Ok(())
     })?;
-    assert_eq!(stale, Err(Refusal::QualificationMissing));
+    let created = s.ctrl.installed_get(&s.scope, vm_a)?.expect("vm_a");
+    assert_eq!(created.id, vm_a);
+
+    // Finish A's inverse, qualify + activate B; the stale A binding is refused afterwards.
+    let revoke_a = sign_rec(&key, &wits, (&r2a, &r3a), 0xA2, Some(dig_a));
+    let revoked = rev(&gate, &sel, &revoke_a, &wits);
+    assert_eq!(revoked.outcome, Outcome::Unconfirmed);
+    assert!(gate.confirm_inverse_complete(&sel, None, cfm(dig_a, pre, true, NOW_UTC + 50))?);
+    let inc_b = qok(&gate, &sel, sel.snapshot().incarnation, (&r2b, &r3b), &wits)?;
+    let act_b = sign_rec(&key, &wits, (&r2b, &r3b), 0xA3, None);
     let dig_b: [u8; 32] = Sha256::digest(act_b.payload()).into();
-    let cancel_b = sign_rec(keypair, w, (r2b, r3b), 0xA4, Some(dig_b));
-    let _ = rev(gate, sel, &cancel_b, w);
-    assert!(gate.confirm_inverse_complete(sel, None, cfm(dig_b, pre, true, NOW_UTC + 60))?);
+    assert_eq!(act(&gate, &sel, &act_b, inc_b, &wits), Outcome::Active);
+    let stale = s
+        .ctrl
+        .installed_refusal(&s.scope, 1, Some(vm_a), Refusal::Busy, hold_a);
+    assert_eq!(stale?, Err(Refusal::QualificationMissing));
+    let cancel_b = sign_rec(&key, &wits, (&r2b, &r3b), 0xA4, Some(dig_b));
+    let _ = rev(&gate, &sel, &cancel_b, &wits);
+    assert!(gate.confirm_inverse_complete(&sel, None, cfm(dig_b, pre, true, NOW_UTC + 60))?);
+    reverse_lock_order(
+        &s,
+        (&gate, &sel),
+        &wits,
+        (&r2b, &r3b),
+        (&bind_a, dig_a, vm_a),
+    )
+}
+
+/// Reverse: Q pauses inside its sample holding gate + writer; A's guarded tx arrives at the
+/// gate, waits without deadlock, and is refused after Q publishes.
+fn reverse_lock_order(
+    s: &Setup,
+    (gate, sel): (&ReleaseGate, &InstalledLinuxSelection),
+    wits: &LiveWitnesses,
+    (r2, r3): (&ReceiptRecord, &ReceiptRecord),
+    (bind_a, dig_a, vm_a): (&super::IntakeBinding, [u8; 32], [u8; 16]),
+) -> Result<()> {
+    let hold_a = || {
+        gate.check_and_hold_live(sel, bind_a, Some(dig_a), |_| smp(wits))
+            .map_err(|_| Refusal::QualificationMissing)
+    };
     let inc_c = sel.snapshot().incarnation;
-    let (qi, qo) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
-    let (rd_tx, rd_rx) = mpsc::channel();
-    let (gc, sc, wc, bi, bo) = (gate.clone(), sel.clone(), w.clone(), qi.clone(), qo.clone());
-    let (r2c, r3c) = (r2b.clone(), r3b.clone());
-    let t_c = thread::spawn(move || {
-        let qc = qcom(inc_c, &r2c, &r3c);
-        let ok = gc
-            .commit_qualification(&sc, qc, |_| {
-                bi.wait();
-                bo.wait();
-                smp(&wc)
-            })
-            .is_ok();
-        let _ = rd_tx.send(ok);
-    });
-    qi.wait();
-    assert!(sel.try_lock_writer().is_err());
-    qo.wait();
-    let t10 = Duration::from_secs(10);
-    assert!(rd_rx.recv_timeout(t10).expect("watchdog C"));
-    t_c.join().expect("join C");
-    let closed = gate.check_live(sel, bind_a, Some(dig_a), |_| smp(w));
-    assert_eq!(closed, Err(ReleaseDenial::Closed));
-    assert!(!gate.has_other_active(dig_a));
-    let mut bad_w = w.clone();
+    let ((in_tx, in_rx), (out_tx, out_rx)) = (mpsc::channel(), mpsc::channel::<()>());
+    let (a_tx, a_rx) = mpsc::channel();
+    thread::scope(|scope| -> Result<()> {
+        let paused = move |_: &SelectionSnapshot| {
+            let _ = in_tx.send(());
+            let _ = out_rx.recv_timeout(Duration::from_secs(10));
+            smp(wits)
+        };
+        let qc = qcom(inc_c, r2, r3);
+        let qual = scope.spawn(|| gate.commit_qualification(sel, qc, paused, |_| Ok(())));
+        in_rx.recv_timeout(T5)?;
+        assert!(sel.try_lock_writer().is_none());
+        let admit = scope.spawn(|| {
+            s.ctrl
+                .installed_refusal(&s.scope, 2, Some(vm_a), Refusal::Busy, || {
+                    let _ = a_tx.send(());
+                    hold_a()
+                })
+        });
+        a_rx.recv_timeout(T5)?;
+        thread::sleep(Duration::from_millis(80));
+        assert!(!admit.is_finished());
+        out_tx.send(())?;
+        assert!(qual.join().expect("join Q")? != inc_c);
+        let refused = admit.join().expect("join A")?;
+        assert_eq!(refused, Err(Refusal::QualificationMissing));
+        Ok(())
+    })?;
+    let closed = gate.check_live(sel, bind_a, Some(dig_a), |_| smp(wits));
+    assert!(closed == Err(ReleaseDenial::Closed) && !gate.has_other_active(dig_a));
+    let mut bad_w = wits.clone();
     bad_w.custody_intact = false;
     assert_eq!(gate.observe_active_health(sel, |_| smp(&bad_w)), None);
     sel.clear_release();
@@ -601,47 +524,87 @@ fn verify_stale_reverse_and_health(
 }
 
 #[test]
-fn post_commit_publication_failure_invalidates_receipts_and_startup_edge_cases() -> Result<()> {
+fn qualification_publication_is_durably_fail_closed_and_always_turns_over() -> Result<()> {
     let dir = private_temp();
     let (_, pubkey) = kp(0x3D);
-    let pre = [0xDD; 32];
+    let pre = selection_preimage_digest(None);
     let w = wit(pubkey, pre, 0x3D);
     let (r2, r3) = recs(&w, 0x51);
     let sel = InstalledLinuxSelection::default();
     sel.bind_client(&UID.to_string())?;
     let gate = ReleaseGate::open(dir.path())?;
+    let receipts = |db: &Connection| cnt(db, "SELECT count(*) FROM release_receipts");
 
-    let qc = qcom(0, &r2, &r3);
-    let err = gate.commit_qualification_with_hook(&sel, qc, |_| smp(&w), |_| anyhow::bail!("fail"));
+    // Post-commit publication failure with successful compensation leaves no receipts.
+    let fail = |_| anyhow::bail!("fail");
+    let err = gate.commit_qualification(&sel, qcom(0, &r2, &r3), |_| smp(&w), fail);
     assert!(err.is_err() && sel.snapshot().public_release.is_none());
-    drop(gate);
-    let raw = raw_db(dir.path())?;
-    assert_eq!(cnt(&raw, "SELECT count(*) FROM release_receipts")?, 0);
+    assert_eq!(receipts(&raw_db(dir.path())?)?, 0);
 
-    // Zero active + existing pending row on reopen STILL requires inverse.
-    ins_pending(&raw, [0xAA; 32], &w.service_invocation_id, pre)?;
-    drop(raw);
-    let g = ReleaseGate::open(dir.path())?;
-    let pend = g.pending_inverse().map(|p| (p.digest, p.preimage_digest));
-    assert_eq!(pend, Some(([0xAA; 32], pre)));
-    drop(g);
+    // Failed compensation keeps `publishing` receipts durable; reopen discards them.
+    let blk = raw_db(dir.path())?;
+    let inc = sel.snapshot().incarnation;
+    let lock = |_| {
+        blk.execute_batch("BEGIN IMMEDIATE;")?;
+        anyhow::bail!("fail")
+    };
+    assert!(
+        gate.commit_qualification(&sel, qcom(inc, &r2, &r3), |_| smp(&w), lock)
+            .is_err()
+    );
+    assert_eq!(receipts(&blk)?, 2);
+    blk.execute_batch("ROLLBACK;")?;
+    drop(gate);
+    let gate = ReleaseGate::open(dir.path())?;
+    let pending = "SELECT count(*) FROM release_qualification";
+    assert_eq!((receipts(&blk)?, cnt(&blk, pending)?), (0, 0));
+    let (k, _) = kp(0x3D);
+    let act_x = sign_rec(&k, &w, (&r2, &r3), 0x5A, None);
+    let inc = sel.snapshot().incarnation;
+    assert_eq!(act(&gate, &sel, &act_x, inc, &w), Outcome::Refused);
+
+    // A published qualification survives reopen; re-qualifying without a candidate keeps the
+    // enrollment but turns the incarnation over, revoking every earlier binding.
+    let inc = qok(&gate, &sel, inc, (&r2, &r3), &w)?;
+    drop(gate);
+    let gate = ReleaseGate::open(dir.path())?;
+    assert_eq!(receipts(&blk)?, 2);
+    let (before, bound) = (
+        sel.snapshot(),
+        sel.read().authenticate(Some((UID, GID)), PRINCIPAL)?,
+    );
+    let again = QualificationCommit {
+        candidate: None,
+        ..qcom(inc, &r2, &r3)
+    };
+    let next = gate.commit_qualification(&sel, again, |_| smp(&w), |_| Ok(()))?;
+    let (after, enr) = (sel.snapshot(), before.enrollment.expect("enrollment"));
+    assert!(next != inc && !sel.read().matches(&bound));
+    assert!(Arc::ptr_eq(&enr, after.enrollment.as_ref().expect("same")));
+    drop(gate);
+
+    // A pending-only inverse (no historical activation) cannot complete and survives reopen.
+    ins_pending(&blk, [0xAA; 32], &w.service_invocation_id, pre)?;
+    for _ in 0..2 {
+        let g = ReleaseGate::open(dir.path())?;
+        let pend = g.pending_inverse().map(|p| (p.digest, p.preimage_digest));
+        assert_eq!(pend, Some(([0xAA; 32], pre)));
+        assert!(!g.confirm_inverse_complete(&sel, None, cfm([0xAA; 32], pre, true, NOW_UTC))?);
+    }
 
     // Multiple durable active rows on reopen MUST fail closed preserving original rows.
-    let raw = raw_db(dir.path())?;
-    raw.execute("DELETE FROM release_pending_inverse", [])?;
+    blk.execute("DELETE FROM release_pending_inverse", [])?;
     let ins_a = "INSERT INTO release_activations(activation_digest,transaction_id,invocation_id,preimage_digest,enrollment_generation,status) VALUES(?1,?2,?3,?4,1,'active')";
     let inv = w.service_invocation_id.as_bytes().as_slice();
     for tag in [0x11u8, 0x22u8] {
         let (d, t) = ([tag; 32], [tag; 16]);
-        raw.execute(
+        blk.execute(
             ins_a,
             params![d.as_slice(), t.as_slice(), inv, pre.as_slice()],
         )?;
     }
-    drop(raw);
     assert!(ReleaseGate::open(dir.path()).is_err());
-    let raw = raw_db(dir.path())?;
     let q = "SELECT count(*) FROM release_activations WHERE status='active'";
-    assert_eq!(cnt(&raw, q)?, 2);
+    assert_eq!(cnt(&blk, q)?, 2);
     Ok(())
 }

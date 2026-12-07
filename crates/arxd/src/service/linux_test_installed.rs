@@ -1,12 +1,11 @@
 //! The installed listener and TEST lifecycle share one selection and writer fence.
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), allow(dead_code, reason = "consumed by F-2b Part 2"))]
 
+// Part 1 seam: production Linux builds gain the release gate once Part 2 composes it.
+#[cfg(test)]
 pub(crate) mod release;
 
 use super::linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment;
-#[cfg(test)]
-use std::sync::TryLockError;
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicBool, Ordering},
@@ -17,6 +16,7 @@ type SharedEnr = Arc<ValidatedLinuxTestVmEnrollment>;
 
 /// Shared installed Linux TEST selection slot serialized by `writer`.
 /// Lock order: `F-1 session state -> VM DB -> ReleaseGate -> selection.writer -> watch`.
+/// `closed` is the terminal fence every listener read observes without taking `writer`.
 pub(crate) struct InstalledLinuxSelection {
     closed: AtomicBool,
     writer: Mutex<()>,
@@ -25,21 +25,22 @@ pub(crate) struct InstalledLinuxSelection {
 
 impl Default for InstalledLinuxSelection {
     fn default() -> Self {
+        let (closed, writer) = (AtomicBool::new(false), Mutex::new(()));
         let tx = watch::channel(Selection::default()).0;
-        Self {
-            closed: AtomicBool::new(false),
-            writer: Mutex::new(()),
-            tx,
-        }
+        Self { closed, writer, tx }
     }
 }
 
+/// Holder of `writer`, the only path that mutates the selection.
 pub(crate) struct SelectionWriteGuard<'a> {
-    _lock: MutexGuard<'a, ()>,
-    selection: &'a InstalledLinuxSelection,
+    _g: MutexGuard<'a, ()>,
+    sel: &'a InstalledLinuxSelection,
 }
 
-#[derive(Default)]
+/// Short listener borrow whose admission and ACK checks re-read the terminal fence.
+pub(crate) struct SelectionView<'a>(watch::Ref<'a, Selection>, &'a AtomicBool);
+
+#[derive(Clone, Default)]
 pub(crate) struct Selection {
     enrollment: Option<SharedEnr>,
     incarnation: u64,
@@ -53,7 +54,6 @@ pub(crate) struct IntakeBinding {
     peer: Option<SelectedPeer>,
 }
 
-#[derive(Clone)]
 struct SelectedPeer {
     enrollment: SharedEnr,
     uid: u32,
@@ -65,24 +65,18 @@ impl IntakeBinding {
     pub(crate) fn is_strict(&self) -> bool {
         self.peer.is_some()
     }
+}
+
+#[cfg(test)]
+impl IntakeBinding {
     pub(crate) fn incarnation(&self) -> u64 {
         self.incarnation
     }
-    pub(crate) fn clone_for_dispatch(&self) -> Self {
-        Self {
-            incarnation: self.incarnation,
-            peer: self.peer.clone(),
-        }
-    }
 }
 
-#[derive(Clone)]
-pub(crate) struct SelectionSnapshot {
-    pub(crate) enrollment: Option<SharedEnr>,
-    pub(crate) incarnation: u64,
-    pub(crate) public_release: Option<u64>,
-    pub(crate) stopped: bool,
-}
+/// Test view of the selection with the terminal fence folded into `stopped`.
+#[cfg(test)]
+pub(crate) type SelectionSnapshot = Selection;
 
 fn binding_matches(stopped: bool, inc: u64, enr: Option<&SharedEnr>, b: &IntakeBinding) -> bool {
     !stopped
@@ -96,95 +90,72 @@ fn binding_matches(stopped: bool, inc: u64, enr: Option<&SharedEnr>, b: &IntakeB
         }
 }
 
-impl SelectionSnapshot {
+impl Selection {
     pub(crate) fn matches(&self, b: &IntakeBinding) -> bool {
         binding_matches(self.stopped, self.incarnation, self.enrollment.as_ref(), b)
     }
+    #[cfg(test)]
+    fn snapshot(&self, closed: bool) -> Self {
+        let mut s = self.clone();
+        s.stopped |= closed;
+        s.public_release = s.public_release.filter(|_| !s.stopped);
+        s
+    }
 }
 
-impl Selection {
-    pub(crate) fn snapshot(&self, closed: bool) -> SelectionSnapshot {
-        let stopped = closed || self.stopped;
-        let public_release = (!stopped).then_some(self.public_release).flatten();
-        SelectionSnapshot {
-            enrollment: self.enrollment.clone(),
-            incarnation: self.incarnation,
-            public_release,
-            stopped,
-        }
-    }
-    pub(crate) fn enrollment(&self) -> Option<SharedEnr> {
-        self.enrollment.clone()
+impl SelectionView<'_> {
+    fn stopped(&self) -> bool {
+        self.1.load(Ordering::SeqCst) || self.0.stopped
     }
     pub(crate) fn authenticate(
         &self,
         creds: Option<(u32, u32)>,
         principal: &str,
     ) -> anyhow::Result<IntakeBinding> {
-        anyhow::ensure!(!self.stopped, "linux-test-intake-closed");
-        let peer = if let Some(enrollment) = self.enrollment() {
+        anyhow::ensure!(!self.stopped(), "linux-test-intake-closed");
+        let peer = self.0.enrollment.clone().map(|enrollment| {
             let (uid, gid) = creds.ok_or_else(|| anyhow::anyhow!("linux-test-peer-rejected"))?;
+            let principal = principal.to_owned();
             anyhow::ensure!(
-                enrollment.matches_peer(uid, gid, principal),
+                enrollment.matches_peer(uid, gid, &principal),
                 "linux-test-peer-rejected"
             );
-            Some(SelectedPeer {
+            Ok(SelectedPeer {
                 enrollment,
                 uid,
                 gid,
-                principal: principal.into(),
+                principal,
             })
-        } else {
-            None
-        };
-        Ok(IntakeBinding {
-            incarnation: self.incarnation,
-            peer,
-        })
+        });
+        let (incarnation, peer) = (self.0.incarnation, peer.transpose()?);
+        Ok(IntakeBinding { incarnation, peer })
     }
     pub(crate) fn matches(&self, b: &IntakeBinding) -> bool {
-        binding_matches(self.stopped, self.incarnation, self.enrollment.as_ref(), b)
+        !self.stopped() && self.0.matches(b)
     }
     #[cfg(test)]
     fn permits_public(&self, b: &IntakeBinding) -> bool {
-        b.is_strict() && self.public_release == Some(b.incarnation) && self.matches(b)
+        b.is_strict() && self.0.public_release == Some(b.incarnation) && self.matches(b)
     }
 }
 
 impl SelectionWriteGuard<'_> {
-    pub(crate) fn snapshot(&self) -> SelectionSnapshot {
-        self.selection.snapshot()
-    }
-    pub(crate) fn can_replace(
-        &self,
-        expected: u64,
-        enr: Option<&ValidatedLinuxTestVmEnrollment>,
-    ) -> bool {
-        if self.selection.is_closed() {
-            return false;
-        }
-        let s = self.selection.tx.borrow();
-        !s.stopped
-            && s.incarnation == expected
-            && s.incarnation.checked_add(1).is_some()
-            && s.bound_uid.zip(enr).is_none_or(|(u, c)| u == c.uid())
-    }
     pub(crate) fn replace_locked(
         &self,
         expected: Option<u64>,
         enr: Option<SharedEnr>,
     ) -> anyhow::Result<u64> {
-        anyhow::ensure!(!self.selection.is_closed(), "selection closed");
+        anyhow::ensure!(!self.sel.is_closed(), "selection closed");
         let mut next = None;
-        let ok = self.selection.tx.send_if_modified(|s| {
+        let ok = self.sel.tx.send_if_modified(|s| {
             let Some(inc) = s.incarnation.checked_add(1) else {
                 return false;
             };
-            let uid_bad = s
+            let uid_ok = s
                 .bound_uid
                 .zip(enr.as_ref())
-                .is_some_and(|(u, c)| u != c.uid());
-            if s.stopped || expected.is_some_and(|e| s.incarnation != e) || uid_bad {
+                .is_none_or(|(u, c)| u == c.uid());
+            if s.stopped || expected.is_some_and(|e| s.incarnation != e) || !uid_ok {
                 return false;
             }
             (s.enrollment, s.incarnation, s.public_release, next) = (enr, inc, None, Some(inc));
@@ -196,59 +167,64 @@ impl SelectionWriteGuard<'_> {
     pub(crate) fn bind_client_locked(&self, client: &str) -> anyhow::Result<()> {
         let uid: u32 = client.parse()?;
         anyhow::ensure!(
-            uid.to_string() == client && !self.selection.is_closed(),
+            uid.to_string() == client && !self.sel.is_closed(),
             "bad client"
         );
-        let ok = self.selection.tx.send_if_modified(|s| {
-            if s.stopped
-                || s.bound_uid.is_some()
-                || s.enrollment.as_ref().is_some_and(|e| e.uid() != uid)
-            {
-                return false;
-            }
-            s.bound_uid = Some(uid);
-            true
+        let ok = self.sel.tx.send_if_modified(|s| {
+            let free = !s.stopped && s.bound_uid.is_none();
+            let ok = free && s.enrollment.as_ref().is_none_or(|e| e.uid() == uid);
+            s.bound_uid = if ok { Some(uid) } else { s.bound_uid };
+            ok
         });
         anyhow::ensure!(ok, "selection bind refused");
         Ok(())
     }
+}
+
+#[cfg(test)]
+impl SelectionWriteGuard<'_> {
+    pub(crate) fn snapshot(&self) -> SelectionSnapshot {
+        self.sel.snapshot()
+    }
+    pub(crate) fn can_replace(
+        &self,
+        expected: u64,
+        enr: Option<&ValidatedLinuxTestVmEnrollment>,
+    ) -> bool {
+        let s = self.sel.tx.borrow();
+        !self.sel.is_closed()
+            && !s.stopped
+            && s.incarnation == expected
+            && s.incarnation.checked_add(1).is_some()
+            && s.bound_uid.zip(enr).is_none_or(|(u, c)| u == c.uid())
+    }
     pub(crate) fn publish_release_locked(&self, inc: u64) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.selection.is_closed(), "selection closed");
-        let ok = self.selection.tx.send_if_modified(|s| {
-            if s.stopped || s.incarnation != inc || s.enrollment.is_none() {
-                return false;
-            }
-            s.public_release = Some(inc);
-            true
+        anyhow::ensure!(!self.sel.is_closed(), "selection closed");
+        let ok = self.sel.tx.send_if_modified(|s| {
+            let ok = !s.stopped && s.incarnation == inc && s.enrollment.is_some();
+            s.public_release = if ok { Some(inc) } else { s.public_release };
+            ok
         });
         anyhow::ensure!(ok, "release publish refused");
         Ok(())
     }
     pub(crate) fn clear_release_locked(&self, expected: Option<u64>) {
-        self.selection.tx.send_if_modified(|s| {
-            let clear =
-                expected.map_or(s.public_release.is_some(), |e| s.public_release == Some(e));
-            if clear {
-                s.public_release = None;
-            }
-            clear
+        self.sel.tx.send_if_modified(|s| {
+            let hit = expected.is_none_or(|e| s.public_release == Some(e));
+            hit && s.public_release.take().is_some()
         });
     }
+    /// Restore `pre` closed: same `Arc` keeps its incarnation, anything else turns over.
     pub(crate) fn restore_preimage_closed_locked(
         &self,
         pre: Option<SharedEnr>,
     ) -> anyhow::Result<u64> {
         self.clear_release_locked(None);
         let snap = self.snapshot();
-        let same = match (&snap.enrollment, &pre) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if same {
-            Ok(snap.incarnation)
-        } else {
-            self.replace_locked(None, pre)
+        match (&snap.enrollment, &pre) {
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => Ok(snap.incarnation),
+            (None, None) => Ok(snap.incarnation),
+            _ => self.replace_locked(None, pre),
         }
     }
 }
@@ -257,11 +233,8 @@ impl InstalledLinuxSelection {
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
-    pub(crate) fn read(&self) -> watch::Ref<'_, Selection> {
-        self.tx.borrow()
-    }
-    pub(crate) fn snapshot(&self) -> SelectionSnapshot {
-        self.tx.borrow().snapshot(self.is_closed())
+    pub(crate) fn read(&self) -> SelectionView<'_> {
+        SelectionView(self.tx.borrow(), &self.closed)
     }
     pub(crate) fn lock_writer(&self) -> anyhow::Result<SelectionWriteGuard<'_>> {
         let lock = self
@@ -269,25 +242,41 @@ impl InstalledLinuxSelection {
             .lock()
             .map_err(|_| anyhow::anyhow!("selection writer unavailable"))?;
         Ok(SelectionWriteGuard {
-            _lock: lock,
-            selection: self,
-        })
-    }
-    #[cfg(test)]
-    pub(crate) fn try_lock_writer(
-        &self,
-    ) -> std::result::Result<SelectionWriteGuard<'_>, TryLockError<MutexGuard<'_, ()>>> {
-        self.writer.try_lock().map(|lock| SelectionWriteGuard {
-            _lock: lock,
-            selection: self,
+            _g: lock,
+            sel: self,
         })
     }
     pub(crate) fn bind_client(&self, client: &str) -> anyhow::Result<()> {
         self.lock_writer()?.bind_client_locked(client)
     }
     pub(crate) fn replace(&self, e: Option<SharedEnr>) -> anyhow::Result<()> {
-        self.lock_writer()?.replace_locked(None, e)?;
-        Ok(())
+        self.lock_writer()?.replace_locked(None, e).map(drop)
+    }
+    /// Publish the terminal state before contending for `writer`, then serialize it again.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let stop = |s: &mut Selection| {
+            let changed = !s.stopped || s.public_release.is_some();
+            (s.stopped, s.public_release) = (true, None);
+            changed
+        };
+        self.tx.send_if_modified(stop);
+        let _g = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        self.tx.send_if_modified(stop);
+    }
+    pub(crate) async fn invalidated(&self, b: &IntakeBinding) {
+        let _ = self.tx.subscribe().wait_for(|s| !s.matches(b)).await;
+    }
+}
+
+#[cfg(test)]
+impl InstalledLinuxSelection {
+    pub(crate) fn snapshot(&self) -> SelectionSnapshot {
+        self.tx.borrow().snapshot(self.is_closed())
+    }
+    pub(crate) fn try_lock_writer(&self) -> Option<SelectionWriteGuard<'_>> {
+        let g = self.writer.try_lock().ok()?;
+        Some(SelectionWriteGuard { _g: g, sel: self })
     }
     pub(crate) fn publish_release(&self, inc: u64) -> anyhow::Result<()> {
         self.lock_writer()?.publish_release_locked(inc)
@@ -297,24 +286,13 @@ impl InstalledLinuxSelection {
             g.clear_release_locked(None);
         }
     }
-    pub(crate) fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        let _g = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        self.tx.send_if_modified(|s| {
-            let changed = !s.stopped || s.public_release.is_some();
-            (s.stopped, s.public_release) = (true, None);
-            changed
-        });
-    }
-    pub(crate) async fn invalidated(&self, b: &IntakeBinding) {
-        let _ = self.tx.subscribe().wait_for(|s| !s.matches(b)).await;
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::service::linux_test_vm_enrollment::tests::{GID, PRINCIPAL, UID, active_for_peer};
+    use std::{sync::mpsc, time::Duration};
 
     #[tokio::test]
     async fn replacement_preserves_socket_uid_and_revokes_only_old_tickets() {
@@ -324,26 +302,48 @@ mod tests {
         let enr = Arc::new(active_for_peer(UID, GID));
         slot.replace(Some(enr.clone())).unwrap();
         let auth = || slot.read().authenticate(Some((UID, GID)), PRINCIPAL);
+        let public = |b: &IntakeBinding| slot.read().permits_public(b);
         let sel = auth().unwrap();
-        assert!(
-            Arc::ptr_eq(&enr, &sel.peer.as_ref().unwrap().enrollment)
-                && !slot.read().permits_public(&sel)
-        );
+        assert!(Arc::ptr_eq(&enr, &sel.peer.as_ref().unwrap().enrollment) && !public(&sel));
         slot.publish_release(sel.incarnation()).unwrap();
-        assert!(slot.read().permits_public(&sel) && !slot.read().permits_public(&ord));
-        assert!(
-            slot.replace(Some(Arc::new(active_for_peer(UID + 1, GID))))
-                .is_err()
-        );
-        assert!(slot.read().permits_public(&sel));
+        assert!(public(&sel) && !public(&ord));
+        let other = Some(Arc::new(active_for_peer(UID + 1, GID)));
+        assert!(slot.replace(other).is_err() && public(&sel));
         slot.replace(Some(enr)).unwrap();
         slot.invalidated(&sel).await;
-        assert!(!slot.read().permits_public(&sel));
         let cur = auth().unwrap();
-        assert!(!slot.read().permits_public(&cur));
+        assert!(!public(&sel) && !public(&cur));
         slot.close();
-        assert!(slot.is_closed());
         slot.invalidated(&cur).await;
-        assert!(slot.replace(None).is_err() && auth().is_err());
+        assert!(slot.is_closed() && slot.replace(None).is_err() && auth().is_err());
+    }
+
+    /// Listener admission and in-flight ACKs observe the terminal fence while a transition
+    /// still holds `writer`; shutdown completes once that holder releases.
+    #[tokio::test]
+    async fn terminal_fence_reaches_listener_while_writer_is_held() {
+        let slot = Arc::new(InstalledLinuxSelection::default());
+        slot.bind_client(&UID.to_string()).unwrap();
+        slot.replace(Some(Arc::new(active_for_peer(UID, GID))))
+            .unwrap();
+        let acked = slot
+            .read()
+            .authenticate(Some((UID, GID)), PRINCIPAL)
+            .unwrap();
+        let (held, (done_tx, done_rx)) = (slot.lock_writer().unwrap(), mpsc::channel());
+        let closer = slot.clone();
+        let close = std::thread::spawn(move || (closer.close(), done_tx.send(())));
+        let bound = Duration::from_secs(5);
+        tokio::time::timeout(bound, slot.invalidated(&acked))
+            .await
+            .expect("fence");
+        let view = slot.read();
+        assert!(!view.matches(&acked) && view.authenticate(Some((UID, GID)), PRINCIPAL).is_err());
+        drop(view);
+        assert!(done_rx.try_recv().is_err() && slot.try_lock_writer().is_none());
+        drop(held);
+        done_rx.recv_timeout(bound).expect("bounded shutdown");
+        close.join().unwrap().1.unwrap();
+        assert!(slot.snapshot().stopped && slot.replace(None).is_err());
     }
 }

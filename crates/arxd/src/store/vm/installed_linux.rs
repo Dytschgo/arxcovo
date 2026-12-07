@@ -1,13 +1,10 @@
 //! Bounded installed-scope associations and cross-journal outbox for Linux TEST VMs.
 #![forbid(unsafe_code)]
 
-#[cfg(any(target_os = "linux", test))]
-pub(crate) mod boot_intent;
 #[cfg(test)]
-mod tests;
-
+pub(crate) mod boot_intent;
 use crate::vm::Id;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 use crate::{
     store::validate_principal,
     vm::{
@@ -16,9 +13,9 @@ use crate::{
     },
 };
 use anyhow::{Result, ensure};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub(crate) use boot_intent::{BootIntent, StartReconciliationStatus};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 use rusqlite::OptionalExtension;
 use rusqlite::{Connection, params};
 
@@ -187,11 +184,8 @@ pub(super) fn record_tombstone(
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", test))]
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "F-2b-dispatch Part 2 consumes this seam")
-)]
+// Part 1 seam: production Linux builds gain these once Part 2 composes a consumer.
+#[cfg(test)]
 mod scoped {
     use super::{
         BootIntent, Connection, FailureReason, Guest, Id, OperationRef, OperationStatus,
@@ -326,16 +320,6 @@ mod scoped {
         db: &Connection,
         input: &EnrollmentInput<'_>,
     ) -> Result<InstalledScope> {
-        struct EnrollmentRow {
-            id: Id,
-            owner_id: Id,
-            inc: i64,
-            principal: String,
-            uid: u32,
-            gid: u32,
-            template_id: Id,
-            golden_generation: Id,
-        }
         validate_principal(input.principal)?;
         ensure!(
             input.uid > 0
@@ -354,39 +338,31 @@ mod scoped {
                  FROM installed_linux_enrollments
                  WHERE binding_digest=?1",
                 [input.binding_digest],
-                |row| {
-                    Ok(EnrollmentRow {
-                        id: row.get(0)?,
-                        owner_id: row.get(1)?,
-                        inc: row.get(2)?,
-                        principal: row.get(3)?,
-                        uid: row.get(4)?,
-                        gid: row.get(5)?,
-                        template_id: row.get(6)?,
-                        golden_generation: row.get(7)?,
-                    })
+                |r| {
+                    let ids: (Id, Id) = (r.get(0)?, r.get(1)?);
+                    let who: (i64, String, u32, u32) = (r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?);
+                    Ok((ids, who, (r.get::<_, Id>(6)?, r.get::<_, Id>(7)?)))
                 },
             )
             .optional()?;
-        if let Some(row) = existing {
+        if let Some(((id, owner_id), (inc, principal, uid, gid), assets)) = existing {
             ensure!(
-                row.principal == input.principal
-                    && row.uid == input.uid
-                    && row.gid == input.gid
-                    && row.template_id == input.template_id
-                    && row.golden_generation == input.golden_generation
-                    && u64::try_from(row.inc).ok() == Some(input.credential_incarnation),
+                (principal.as_str(), uid, gid) == (input.principal, input.uid, input.gid)
+                    && assets == (input.template_id, input.golden_generation)
+                    && u64::try_from(inc).ok() == Some(input.credential_incarnation),
                 "installed Linux enrollment binding mismatch"
             );
+            let (template_id, golden_generation) = assets;
+            let inc = input.credential_incarnation;
             return Ok(InstalledScope {
-                enrollment_id: row.id,
-                owner_id: row.owner_id,
-                credential_incarnation: input.credential_incarnation,
-                principal: row.principal,
-                uid: row.uid,
-                gid: row.gid,
-                template_id: row.template_id,
-                golden_generation: row.golden_generation,
+                enrollment_id: id,
+                owner_id,
+                credential_incarnation: inc,
+                principal,
+                uid,
+                gid,
+                template_id,
+                golden_generation,
             });
         }
         let enrollment_id = nonzero_id()?;
@@ -518,24 +494,57 @@ mod scoped {
         Ok(())
     }
 
-    pub(crate) fn update_outbox_state(
+    /// Update exactly one existing outbox row only when the durable row (identity, state and
+    /// decoded boot intent) still equals `r`. Callers run inside the store transaction, so
+    /// the comparison and the update are serialized. `?2` binds the optional blob.
+    pub(crate) fn update_exact_row(
         db: &Connection,
-        operation_id: Id,
-        state: OutboxState,
+        r: &OutboxRecord,
+        set: &str,
+        blob: Option<&[u8]>,
     ) -> Result<()> {
-        if matches!(state, OutboxState::Settled | OutboxState::Failed) {
-            db.execute(
-                "UPDATE installed_linux_outbox SET state=?2, boot_intent=NULL WHERE operation_id=?1",
-                params![operation_id, state.as_str()],
-            )?;
-        } else {
-            db.execute(
-                "UPDATE installed_linux_outbox SET state=?2 WHERE operation_id=?1",
-                params![operation_id, state.as_str()],
-            )?;
-        }
+        let current = load_outbox_row(db, r.operation_id)?;
+        ensure!(current.as_ref() == Some(r), "scoped outbox row mismatch");
+        let sql = format!("UPDATE installed_linux_outbox SET {set} WHERE operation_id=?1");
+        let n = match blob {
+            Some(b) => db.execute(&sql, params![r.operation_id, b])?,
+            None => db.execute(&sql, [r.operation_id])?,
+        };
+        ensure!(n == 1, "scoped outbox row mismatch");
         Ok(())
     }
+
+    /// Move one exact scoped outbox row along an allowed edge. A durable Start boot intent is
+    /// cleared only by the attributable reconciliation that consumes it at a terminal state.
+    pub(crate) fn transition_outbox(
+        db: &Connection,
+        r: &OutboxRecord,
+        to: OutboxState,
+        consume_intent: bool,
+    ) -> Result<()> {
+        use OutboxState::{Dispatched, Failed, Pending, Settled};
+        let terminal = matches!(to, Settled | Failed);
+        ensure!(
+            matches!(
+                (r.state, to),
+                (Pending, Dispatched) | (Pending | Dispatched, Settled | Failed)
+            ) && (r.boot_intent.is_none() || (consume_intent && terminal)),
+            "outbox transition refused"
+        );
+        let clear = if terminal { ", boot_intent=NULL" } else { "" };
+        update_exact_row(db, r, &format!("state='{}'{clear}", to.as_str()), None)
+    }
+
+    /// Load one outbox row by canonical operation ID with its validated boot intent.
+    pub(crate) fn load_outbox_row(db: &Connection, op: Id) -> Result<Option<OutboxRecord>> {
+        let sql = format!("{OUTBOX_SELECT} WHERE operation_id=?1");
+        let raw = db.query_row(&sql, [op], parse_outbox_row).optional()?;
+        Ok(decode_outbox_rows(raw.into_iter().collect())?.pop())
+    }
+
+    const OUTBOX_SELECT: &str =
+        "SELECT operation_id, enrollment_id, owner_id, vm_id, generation, claim_scope, activity_id,
+                kind, live_key, expires_ms, state, created_ms, boot_intent FROM installed_linux_outbox";
 
     fn decode_outbox_rows(raw: Vec<(OutboxRecord, Option<Vec<u8>>)>) -> Result<Vec<OutboxRecord>> {
         let mut out = Vec::with_capacity(raw.len());
@@ -577,14 +586,11 @@ mod scoped {
         db: &Connection,
         scope: &InstalledScope,
     ) -> Result<Vec<OutboxRecord>> {
-        let mut stmt = db.prepare(
-            "SELECT operation_id, enrollment_id, owner_id, vm_id, generation, claim_scope,
-                    activity_id, kind, live_key, expires_ms, state, created_ms, boot_intent
-             FROM installed_linux_outbox
-             WHERE enrollment_id=?1 AND owner_id=?2
+        let mut stmt = db.prepare(&format!(
+            "{OUTBOX_SELECT} WHERE enrollment_id=?1 AND owner_id=?2
                AND (state IN ('pending','dispatched') OR boot_intent IS NOT NULL)
-             ORDER BY created_ms, operation_id",
-        )?;
+             ORDER BY created_ms, operation_id"
+        ))?;
         let raw = stmt
             .query_map(
                 params![scope.enrollment_id, scope.owner_id],
@@ -630,6 +636,19 @@ mod scoped {
         Ok(())
     }
 
+    fn vm_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScopedVmRecord> {
+        Ok(ScopedVmRecord {
+            vm_id: row.get(0)?,
+            enrollment_id: row.get(1)?,
+            owner_id: row.get(2)?,
+            generation: row.get(3)?,
+            claim_scope: row.get(4)?,
+            create_operation: row.get(5)?,
+            create_activity_id: row.get(6)?,
+            expires_ms: row.get(7)?,
+        })
+    }
+
     /// Look up an active scoped VM association by `(enrollment_id, owner_id, principal, vm_id)`.
     pub(crate) fn load_scoped_vm(
         db: &Connection,
@@ -643,18 +662,7 @@ mod scoped {
                  FROM installed_linux_vms
                  WHERE enrollment_id=?1 AND owner_id=?2 AND principal=?3 AND vm_id=?4",
                 params![scope.enrollment_id, scope.owner_id, scope.principal, vm_id],
-                |row| {
-                    Ok(ScopedVmRecord {
-                        vm_id: row.get(0)?,
-                        enrollment_id: row.get(1)?,
-                        owner_id: row.get(2)?,
-                        generation: row.get(3)?,
-                        claim_scope: row.get(4)?,
-                        create_operation: row.get(5)?,
-                        create_activity_id: row.get(6)?,
-                        expires_ms: row.get(7)?,
-                    })
-                },
+                vm_record,
             )
             .optional()?)
     }
@@ -674,18 +682,7 @@ mod scoped {
         )?;
         let rows = stmt.query_map(
             params![scope.enrollment_id, scope.owner_id, scope.principal],
-            |row| {
-                Ok(ScopedVmRecord {
-                    vm_id: row.get(0)?,
-                    enrollment_id: row.get(1)?,
-                    owner_id: row.get(2)?,
-                    generation: row.get(3)?,
-                    claim_scope: row.get(4)?,
-                    create_operation: row.get(5)?,
-                    create_activity_id: row.get(6)?,
-                    expires_ms: row.get(7)?,
-                })
-            },
+            vm_record,
         )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -695,6 +692,27 @@ mod scoped {
         db: &Connection,
         scope: &InstalledScope,
         after: Option<Id>,
+        limit: u32,
+        now: i64,
+    ) -> Result<Vec<VmStatus>> {
+        scoped_rows(db, scope, after, None, limit, now)
+    }
+
+    /// Scoped exact VM lookup (live or tombstone). Foreign scopes and unknown IDs both return `None`.
+    pub(crate) fn scoped_get(
+        db: &Connection,
+        scope: &InstalledScope,
+        vm_id: Id,
+        now: i64,
+    ) -> Result<Option<VmStatus>> {
+        Ok(scoped_rows(db, scope, None, Some(vm_id), 1, now)?.pop())
+    }
+
+    fn scoped_rows(
+        db: &Connection,
+        scope: &InstalledScope,
+        after: Option<Id>,
+        exact: Option<Id>,
         limit: u32,
         now: i64,
     ) -> Result<Vec<VmStatus>> {
@@ -712,6 +730,7 @@ mod scoped {
                  LEFT JOIN activity a ON a.id=v.cleanup_id
                  WHERE s.enrollment_id=?1 AND s.owner_id=?2 AND s.principal=?3
                    AND s.template_id=?4 AND s.golden_generation=?5
+                   AND (?9 IS NULL OR s.vm_id=?9)
                  UNION ALL
                  SELECT tb.id AS id, st.template_id AS template, 1 AS guest,
                         5 AS state_code, NULL AS expires_ms,
@@ -723,7 +742,7 @@ mod scoped {
                  LEFT JOIN activity a ON a.id=tb.activity_id
                  WHERE st.enrollment_id=?1 AND st.owner_id=?2 AND st.principal=?3
                    AND st.template_id=?4 AND st.golden_generation=?5
-                   AND tb.expired_at_ms>?8
+                   AND tb.expired_at_ms>?8 AND (?9 IS NULL OR st.vm_id=?9)
              )
              WHERE (?6 IS NULL OR id>?6)
              ORDER BY id
@@ -740,60 +759,11 @@ mod scoped {
                 after,
                 limit,
                 tombstone_cutoff,
+                exact,
             ],
             |row| decode_scoped_vm_status(row, now),
         )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Scoped exact VM lookup (live or tombstone). Foreign scopes and unknown IDs both return `None`.
-    pub(crate) fn scoped_get(
-        db: &Connection,
-        scope: &InstalledScope,
-        vm_id: Id,
-        now: i64,
-    ) -> Result<Option<VmStatus>> {
-        let tombstone_cutoff = now.saturating_sub(super::super::recovery::TOMBSTONE_LIFETIME_MS);
-        Ok(db
-            .query_row(
-                "SELECT id, template, guest, state_code, expires_ms, expired_at_ms,
-                        cleanup_confirmed, cleanup_activity
-                 FROM (
-                     SELECT v.id AS id, v.template AS template, t.guest AS guest,
-                            v.state AS state_code, v.expires_ms AS expires_ms,
-                            NULL AS expired_at_ms, a.cleanup_confirmed AS cleanup_confirmed,
-                            NULL AS cleanup_activity
-                     FROM installed_linux_vms s
-                     JOIN vm_instances v ON v.id=s.vm_id AND v.principal=s.principal
-                     JOIN vm_templates t ON t.id=v.template
-                     LEFT JOIN activity a ON a.id=v.cleanup_id
-                     WHERE s.enrollment_id=?1 AND s.owner_id=?2 AND s.principal=?3
-                       AND s.template_id=?4 AND s.golden_generation=?5 AND s.vm_id=?6
-                     UNION ALL
-                     SELECT tb.id AS id, st.template_id AS template, 1 AS guest,
-                            5 AS state_code, NULL AS expires_ms,
-                            tb.expired_at_ms AS expired_at_ms, a.cleanup_confirmed AS cleanup_confirmed,
-                            tb.activity_id AS cleanup_activity
-                     FROM installed_linux_tombstones st
-                     JOIN vm_tombstones tb ON tb.id=st.vm_id AND tb.principal=st.principal
-                        AND tb.activity_id=st.cleanup_activity_id
-                     LEFT JOIN activity a ON a.id=tb.activity_id
-                     WHERE st.enrollment_id=?1 AND st.owner_id=?2 AND st.principal=?3
-                       AND st.template_id=?4 AND st.golden_generation=?5 AND st.vm_id=?6
-                       AND tb.expired_at_ms>?7
-                 ) LIMIT 1",
-                params![
-                    scope.enrollment_id,
-                    scope.owner_id,
-                    scope.principal,
-                    scope.template_id,
-                    scope.golden_generation,
-                    vm_id,
-                    tombstone_cutoff,
-                ],
-                |row| decode_scoped_vm_status(row, now),
-            )
-            .optional()?)
     }
 
     fn decode_scoped_vm_status(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<VmStatus> {
@@ -948,8 +918,8 @@ mod scoped {
         )?)
     }
 
-    /// Scoped replay lookup inside a write or read transaction.
-    /// Checks `installed_linux_operations` joined with `vm_operations` so foreign scopes never replay.
+    /// Scoped replay lookup. Scope is checked before any clock, high-water, or pruning effect;
+    /// this lookup itself never mutates the store (see `scoped_fresh_admission`).
     pub(crate) fn scoped_replay(
         db: &Connection,
         scope: &InstalledScope,
@@ -957,17 +927,12 @@ mod scoped {
         subject: Subject<'_>,
         action: i64,
         now: i64,
-        advance_clock: bool,
     ) -> Result<Result<Option<super::super::Replay>, Refusal>> {
-        let retry_now = if advance_clock {
-            super::super::retry_time(db, now)?
-        } else {
-            db.query_row(
-                "SELECT max(high_water_ms,?1) FROM vm_retry_clock",
-                [now],
-                |row| row.get(0),
-            )?
-        };
+        let retry_now: i64 = db.query_row(
+            "SELECT max(high_water_ms,?1) FROM vm_retry_clock",
+            [now],
+            |row| row.get(0),
+        )?;
         if key.issued_at_ms + crate::vm::RETRY_WINDOW_MS < retry_now {
             return Ok(Err(Refusal::StaleKey));
         }
@@ -1021,21 +986,37 @@ mod scoped {
         if key.issued_at_ms > now {
             return Ok(Err(Refusal::StaleKey));
         }
-        if advance_clock {
-            if !super::super::headroom(db)? {
-                return Ok(Err(Refusal::StateHeadroom));
-            }
-            db.execute(
-                "DELETE FROM vm_operations WHERE status<>0 AND valid_through_ms<?1
-                 AND NOT EXISTS (SELECT 1 FROM linux_test_allocation_v1
-                                 WHERE operation=operation_id AND held_generation IS NOT NULL)",
-                [retry_now],
-            )?;
-            if super::super::count(db, "SELECT count(*) FROM vm_operations", [])? >= 512 {
-                return Ok(Err(Refusal::ReplayFull));
-            }
-        }
         Ok(Ok(None))
+    }
+
+    /// Admit a fresh scoped operation after every business check passed: advance the shared
+    /// retry clock and prune expired terminal receipts owned by THIS installed scope only.
+    pub(crate) fn scoped_fresh_admission(
+        db: &Connection,
+        scope: &InstalledScope,
+        now: i64,
+    ) -> Result<Result<(), Refusal>> {
+        if !super::super::headroom(db)? {
+            return Ok(Err(Refusal::StateHeadroom));
+        }
+        let retry_now = super::super::retry_time(db, now)?;
+        db.execute(
+            "DELETE FROM vm_operations WHERE status<>0 AND valid_through_ms<?1
+             AND operation_id IN (SELECT operation_id FROM installed_linux_operations
+                                  WHERE enrollment_id=?2 AND owner_id=?3 AND principal=?4)
+             AND NOT EXISTS (SELECT 1 FROM linux_test_allocation_v1
+                             WHERE operation=operation_id AND held_generation IS NOT NULL)",
+            params![
+                retry_now,
+                scope.enrollment_id,
+                scope.owner_id,
+                scope.principal
+            ],
+        )?;
+        if super::super::count(db, "SELECT count(*) FROM vm_operations", [])? >= 512 {
+            return Ok(Err(Refusal::ReplayFull));
+        }
+        Ok(Ok(()))
     }
 
     /// Select and claim expired VMs STRICTLY within `scope` BEFORE purging tombstones,
@@ -1075,20 +1056,8 @@ mod scoped {
             .query_map(
                 params![scope.enrollment_id, scope.owner_id, scope.principal, now],
                 |row| {
-                    Ok((
-                        ScopedVmRecord {
-                            vm_id: row.get(0)?,
-                            enrollment_id: row.get(1)?,
-                            owner_id: row.get(2)?,
-                            generation: row.get(3)?,
-                            claim_scope: row.get(4)?,
-                            create_operation: row.get(5)?,
-                            create_activity_id: row.get(6)?,
-                            expires_ms: row.get(7)?,
-                        },
-                        row.get::<_, i64>(8)?,
-                        row.get::<_, Option<i64>>(9)?,
-                    ))
+                    let state = row.get::<_, i64>(8)?;
+                    Ok((vm_record(row)?, state, row.get::<_, Option<i64>>(9)?))
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1114,14 +1083,10 @@ mod scoped {
     pub(crate) fn pending_run_outbox_for_pre_recovery(
         db: &Connection,
     ) -> Result<Vec<OutboxRecord>> {
-        let mut stmt = db.prepare(
-            "SELECT operation_id, enrollment_id, owner_id, vm_id, generation, claim_scope,
-                    activity_id, kind, live_key, expires_ms, state, created_ms, boot_intent
-             FROM installed_linux_outbox
-             WHERE (state IN ('pending','dispatched') OR boot_intent IS NOT NULL)
-               AND kind IN ('start','stop')
-             ORDER BY created_ms, operation_id",
-        )?;
+        let mut stmt = db.prepare(&format!(
+            "{OUTBOX_SELECT} WHERE (state IN ('pending','dispatched') OR boot_intent IS NOT NULL)
+               AND kind IN ('start','stop') ORDER BY created_ms, operation_id"
+        ))?;
         let raw = stmt
             .query_map([], parse_outbox_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1189,16 +1154,44 @@ mod scoped {
         pub(crate) vars_member: PreparationMember,
     }
 
-    /// Owned RAII proof returned by the restart media checkpoint after re-opening and verifying
-    /// the clone's held writable disk/vars descriptors against `CommittedClone`.
-    /// Keeps its reopened file descriptors / native custody alive until AFTER `record_restart` commits.
+    /// Opaque proof that a restart checkpoint holds the clone's reopened writable disk and VARS.
+    /// Only `hold` constructs it from the verified `CommittedClone` and concrete media handles,
+    /// which stay owned until AFTER `record_restart` commits.
     pub(crate) struct RestartMediaProof {
-        pub(crate) scope_id: Id,
-        pub(crate) prior_epoch: i64,
-        pub(crate) disk_size: u64,
-        pub(crate) vars_size: u64,
-        pub(crate) media_digest: [u8; 32],
-        pub(crate) _held_custody: Box<dyn std::any::Any + Send>,
+        scope_id: Id,
+        prior_epoch: i64,
+        _media: (std::fs::File, std::fs::File),
+    }
+
+    impl RestartMediaProof {
+        pub(crate) fn hold(
+            committed: &super::super::linux_committed::proof::CommittedClone,
+            prior: super::super::linux_test::BootEpoch,
+            disk: std::fs::File,
+            vars: std::fs::File,
+        ) -> Result<Self> {
+            let (d, v) = (disk.metadata()?, vars.metadata()?);
+            ensure!(
+                d.is_file()
+                    && v.is_file()
+                    && d.len() > 0
+                    && v.len() == committed.pair[1].pin.size
+                    && d.len()
+                        .checked_add(v.len())
+                        .is_some_and(|total| total <= committed.disk.images),
+                "restart media does not match CommittedClone bounds"
+            );
+            let (scope_id, prior_epoch) = (committed.scope, prior.epoch);
+            Ok(Self {
+                scope_id,
+                prior_epoch,
+                _media: (disk, vars),
+            })
+        }
+
+        pub(crate) fn proves(&self, scope: Id, prior: super::super::linux_test::BootEpoch) -> bool {
+            (self.scope_id, self.prior_epoch) == (scope, prior.epoch)
+        }
     }
 
     /// Bind the F-2a storage custody chain (`linux_test_{writer,scope,allocation,preparation}_v1`)
@@ -1333,7 +1326,6 @@ mod scoped {
             )? == 1,
             "installed Linux TEST preparation row missing"
         );
-        #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
         crate::vm::linux_storage::verify_recorded_preparation(db, claim_scope)?;
         Ok(())
     }
@@ -1482,15 +1474,19 @@ mod scoped {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub(crate) use scoped::{
     EnrollmentInput, InstalledScope, OutboxKind, OutboxRecord, OutboxState, PreparationMember,
     PreparedCloneCustody, PublishCloneInput, RestartMediaProof, ScopedVmRecord,
     StorageScopeCustody, StorageWriterCustody, advance_boot_delivery_state, bind_operation,
     bind_storage_allocation, bind_vm, derive_boot_request, ensure_enrollment,
-    has_prepared_allocation, insert_outbox, list_live_scoped_vms, load_scoped_vm,
+    has_prepared_allocation, insert_outbox, list_live_scoped_vms, load_outbox_row, load_scoped_vm,
     load_vm_storage_meta, pending_outbox, pending_run_outbox_for_pre_recovery,
     preserve_unconfirmed_preparation, prune_outbox, publish_storage_clone, scoped_expiry_claims,
-    scoped_get, scoped_list, scoped_operation, scoped_operation_expiry_needs_clock_advance,
-    scoped_replay, settle_failed_storage_allocation, update_outbox_state,
+    scoped_fresh_admission, scoped_get, scoped_list, scoped_operation,
+    scoped_operation_expiry_needs_clock_advance, scoped_replay, settle_failed_storage_allocation,
+    transition_outbox, update_exact_row,
 };
+
+#[cfg(test)]
+mod tests;
