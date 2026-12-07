@@ -283,7 +283,7 @@ fn groups(uid: u32) -> Result<Vec<libc::gid_t>, Failure> {
             record.as_mut_ptr(),
             buffer.as_mut_ptr().cast(),
             buffer.len(),
-            &mut result,
+            &raw mut result,
         )
     };
     if status != 0 || result.is_null() {
@@ -292,16 +292,21 @@ fn groups(uid: u32) -> Result<Vec<libc::gid_t>, Failure> {
     // SAFETY: a successful lookup initialized the record in the caller's storage.
     let record = unsafe { record.assume_init() };
     let mut ids = [0; 128];
-    let mut count = ids.len() as libc::c_int;
+    let mut count = libc::c_int::try_from(ids.len()).map_err(|_| Failure::Refused)?;
     // SAFETY: the password record's name remains backed by buffer and ids has count slots.
-    if unsafe { libc::getgrouplist(record.pw_name, record.pw_gid, ids.as_mut_ptr(), &mut count) }
-        < 0
-    {
+    let status = unsafe {
+        libc::getgrouplist(
+            record.pw_name,
+            record.pw_gid,
+            ids.as_mut_ptr(),
+            &raw mut count,
+        )
+    };
+    if status < 0 {
         return Err(Failure::Refused);
     }
-    ids.get(..count as usize)
-        .map(<[_]>::to_vec)
-        .ok_or(Failure::Refused)
+    let count = usize::try_from(count).map_err(|_| Failure::Refused)?;
+    ids.get(..count).map(<[_]>::to_vec).ok_or(Failure::Refused)
 }
 
 pub(super) fn address(path: &Path) -> bool {
@@ -523,7 +528,7 @@ impl Server {
         loop {
             tokio::select! {
                 biased;
-                _ = stop.cancelled() => break,
+                () = stop.cancelled() => break,
                 Some(joined) = work.join_next(), if !work.is_empty() => {
                     if joined.is_err() {
                         outcome = Err(Failure::Unknown);
@@ -648,7 +653,7 @@ async fn connection_with_status<F, Work, S, T>(
 {
     let request = tokio::select! {
         biased;
-        _ = stop.cancelled() => return,
+        () = stop.cancelled() => return,
         request = timeout(HANDSHAKE, receive(&mut stream)) => request,
     };
     let reply = match request {

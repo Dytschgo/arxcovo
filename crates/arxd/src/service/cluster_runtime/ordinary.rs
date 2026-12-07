@@ -31,38 +31,7 @@ impl OrdinaryRoots {
     }
 
     pub(super) fn add_workspace(&mut self, path: &Path, uid: u32, gid: u32) -> anyhow::Result<()> {
-        let observe = || OrdinaryRoot::observe(&mut LayoutPass::new()?, path);
-        let root = match observe() {
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
-            {
-                // Linux filesystem IDs are per thread. This short-lived
-                // thread only opens O_PATH handles and never reuses its
-                // changed credentials for any other service work.
-                std::thread::scope(|scope| {
-                    std::thread::Builder::new()
-                        .spawn_scoped(scope, || {
-                            // SAFETY: scalar Linux filesystem identity calls.
-                            unsafe {
-                                libc::setfsgid(gid);
-                                libc::setfsuid(uid);
-                                if libc::setfsuid(u32::MAX) as u32 != uid
-                                    || libc::setfsgid(u32::MAX) as u32 != gid
-                                {
-                                    return Err(refusal());
-                                }
-                            }
-                            observe()
-                        })
-                        .map_err(|_| refusal())?
-                        .join()
-                        .map_err(|_| refusal())?
-                })?
-            }
-            result => result?,
-        };
+        let root = observe_workspace(path, uid, gid)?;
         self.0.push(root);
         Ok(())
     }
@@ -109,7 +78,8 @@ impl OrdinaryRoots {
         if size > MAX_FRAME {
             return Err(());
         }
-        frame[..4].copy_from_slice(&(size as u32).to_be_bytes());
+        let size = u32::try_from(size).map_err(|_| ())?;
+        frame[..4].copy_from_slice(&size.to_be_bytes());
         Ok(frame)
     }
 
@@ -142,6 +112,41 @@ impl OrdinaryRoots {
     }
 }
 
+fn observe_workspace(path: &Path, uid: u32, gid: u32) -> anyhow::Result<OrdinaryRoot> {
+    let observe = || OrdinaryRoot::observe(&mut LayoutPass::new()?, path);
+    match observe() {
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
+        {
+            // Linux filesystem IDs are per thread. This short-lived
+            // thread only opens O_PATH handles and never reuses its
+            // changed credentials for any other service work.
+            std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, || {
+                        // SAFETY: scalar Linux filesystem identity calls.
+                        unsafe {
+                            libc::setfsgid(gid);
+                            libc::setfsuid(uid);
+                            if libc::setfsuid(u32::MAX).cast_unsigned() != uid
+                                || libc::setfsgid(u32::MAX).cast_unsigned() != gid
+                            {
+                                return Err(refusal());
+                            }
+                        }
+                        observe()
+                    })
+                    .map_err(|_| refusal())?
+                    .join()
+                    .map_err(|_| refusal())?
+            })
+        }
+        result => result,
+    }
+}
+
 impl OrdinaryRoot {
     fn observe(pass: &mut LayoutPass, path: &Path) -> anyhow::Result<Self> {
         let exists = pass.open(path, false)?;
@@ -168,8 +173,8 @@ mod tests {
         // SAFETY: the reserved ID queries the current filesystem IDs.
         unsafe {
             (
-                libc::setfsuid(u32::MAX) as u32,
-                libc::setfsgid(u32::MAX) as u32,
+                libc::setfsuid(u32::MAX).cast_unsigned(),
+                libc::setfsgid(u32::MAX).cast_unsigned(),
             )
         }
     }
@@ -186,7 +191,7 @@ mod tests {
                         pid: i32,
                     }
                     let header = CapHeader {
-                        version: 0x20080522,
+                        version: 0x2008_0522,
                         pid: 0,
                     };
                     let mut data = [0u32; 6];
@@ -236,7 +241,7 @@ mod tests {
             let (mut real, mut effective, mut saved) = (0, 0, 0);
             // SAFETY: every pointer refers to separate writable UID storage.
             assert_eq!(
-                unsafe { libc::getresuid(&mut real, &mut effective, &mut saved) },
+                unsafe { libc::getresuid(&raw mut real, &raw mut effective, &raw mut saved) },
                 0
             );
             let denied = (65531..=65535)

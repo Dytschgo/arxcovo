@@ -12,12 +12,12 @@ use tokio::sync::Notify;
 fn ledger_frame(count: u8) -> [u8; LEDGER_REQUEST_LEN] {
     let mut bytes = [0; LEDGER_REQUEST_LEN];
     bytes[..2].copy_from_slice(&[1, count]);
-    for i in 0..usize::from(count).min(SLOT_COUNT) {
-        let offset = 2 + i * SLOT_LEN;
+    for i in (0..count).take(SLOT_COUNT) {
+        let offset = 2 + usize::from(i) * SLOT_LEN;
         bytes[offset + 7] = 2;
         bytes[offset + 15] = 1;
-        bytes[offset + 23] = (i + 5) as u8;
-        bytes[offset + 24..offset + SLOT_LEN].fill((i + 10) as u8);
+        bytes[offset + 23] = i + 5;
+        bytes[offset + 24..offset + SLOT_LEN].fill(i + 10);
     }
     bytes
 }
@@ -349,6 +349,10 @@ async fn owner_kernel_peer_rejects_wrong_daemon_even_with_connected_socket() {
 
 #[tokio::test]
 async fn owner_hosted_disposable_uids_enforce_group_and_kernel_credentials() {
+    const OWNER: u32 = 65534; // nobody
+    const AGENT: u32 = 33; // www-data
+    const BUILD: u32 = 1; // daemon
+
     // Ordinary unprivileged runs exercise the other socket tests. This preflight
     // is scoped to the explicitly granted disposable hosted Ubuntu worker.
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
@@ -359,9 +363,6 @@ async fn owner_hosted_disposable_uids_enforce_group_and_kernel_credentials() {
     {
         return;
     }
-    const OWNER: u32 = 65534; // nobody
-    const AGENT: u32 = 33; // www-data
-    const BUILD: u32 = 1; // daemon
     let daemon = crate::unix_ffi::effective_uid();
     let roles = Roles {
         owner: OWNER,
@@ -443,6 +444,20 @@ async fn owner_hosted_disposable_uids_enforce_group_and_kernel_credentials() {
         }
     });
 
+    for (uid, group, expected) in [
+        (AGENT, AGENT, 20),
+        (BUILD, BUILD, 20),
+        (AGENT, OWNER, 21),
+        (BUILD, OWNER, 21),
+        (OWNER, OWNER, 0),
+    ] {
+        assert_disposable_owner_client(&path, uid, group, expected).await;
+    }
+    assert_eq!(running.close(HANDSHAKE).await, Ok(()));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+async fn assert_disposable_owner_client(path: &Path, uid: u32, group: u32, expected: i32) {
     // No password prompt, account, membership or service changes. Each
     // subprocess switches only its own credentials on the disposable worker.
     // The fixed Python program sends only a public Mint opcode.
@@ -462,48 +477,38 @@ except ConnectionError:
     reply = b''
 sys.exit(21 if reply == b'' else 0 if reply == b'ARXO\\x0e\\x00\\x00' else 22)
 ";
-    for (uid, group, expected) in [
-        (AGENT, AGENT, 20),
-        (BUILD, BUILD, 20),
-        (AGENT, OWNER, 21),
-        (BUILD, OWNER, 21),
-        (OWNER, OWNER, 0),
-    ] {
-        let mut client = tokio::process::Command::new("/usr/bin/sudo");
-        client
-            .args([
-                "-n",
-                "--",
-                "/usr/bin/setpriv",
-                "--reuid",
-                &uid.to_string(),
-                "--regid",
-                &group.to_string(),
-                "--clear-groups",
-                "--no-new-privs",
-                "--",
-                "/usr/bin/python3",
-                "-I",
-                "-B",
-                "-c",
-                CLIENT,
-            ])
-            .arg(&path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let status = timeout(Duration::from_secs(4), client.status())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            status.code(),
-            Some(expected),
-            "disposable role exit, signal {:?}",
-            status.signal()
-        );
-    }
-    assert_eq!(running.close(HANDSHAKE).await, Ok(()));
-    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let mut client = tokio::process::Command::new("/usr/bin/sudo");
+    client
+        .args([
+            "-n",
+            "--",
+            "/usr/bin/setpriv",
+            "--reuid",
+            &uid.to_string(),
+            "--regid",
+            &group.to_string(),
+            "--clear-groups",
+            "--no-new-privs",
+            "--",
+            "/usr/bin/python3",
+            "-I",
+            "-B",
+            "-c",
+            CLIENT,
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let status = timeout(Duration::from_secs(4), client.status())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        status.code(),
+        Some(expected),
+        "disposable role exit, signal {:?}",
+        status.signal()
+    );
 }

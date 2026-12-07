@@ -446,22 +446,21 @@ impl Reply {
 }
 
 fn unavailable(reason: &str) -> Option<Unavailable> {
-    use Unavailable::*;
     [
-        NotConfigured,
-        ServiceModeRequired,
-        PlatformUnsupported,
-        AccountMissing,
-        AccountIdentityChanged,
-        RightsMismatch,
-        AdminUnsupportedOnPlatform,
-        BatchRightMissing,
-        MechanismUnavailable,
-        ServiceReconfigurationRequired,
-        PreflightFailed,
-        Quarantined,
-        Busy,
-        Stopping,
+        Unavailable::NotConfigured,
+        Unavailable::ServiceModeRequired,
+        Unavailable::PlatformUnsupported,
+        Unavailable::AccountMissing,
+        Unavailable::AccountIdentityChanged,
+        Unavailable::RightsMismatch,
+        Unavailable::AdminUnsupportedOnPlatform,
+        Unavailable::BatchRightMissing,
+        Unavailable::MechanismUnavailable,
+        Unavailable::ServiceReconfigurationRequired,
+        Unavailable::PreflightFailed,
+        Unavailable::Quarantined,
+        Unavailable::Busy,
+        Unavailable::Stopping,
     ]
     .into_iter()
     .find(|r| r.as_str() == reason)
@@ -472,7 +471,8 @@ fn frame(value: &impl Serialize) -> io::Result<Vec<u8>> {
     if body.len() > MAX_FRAME {
         return Err(bad());
     }
-    let mut record = (body.len() as u32).to_be_bytes().to_vec();
+    let length = u32::try_from(body.len()).map_err(|_| bad())?;
+    let mut record = length.to_be_bytes().to_vec();
     record.extend_from_slice(&body);
     Ok(record)
 }
@@ -496,18 +496,20 @@ fn credentials(stream: &UnixStream) -> io::Result<Peer> {
     // SAFETY: SO_PEERCRED initializes a ucred when the syscall succeeds.
     unsafe {
         let mut credentials = std::mem::zeroed::<libc::ucred>();
-        let mut size = std::mem::size_of_val(&credentials) as libc::socklen_t;
+        let expected =
+            libc::socklen_t::try_from(std::mem::size_of_val(&credentials)).map_err(|_| bad())?;
+        let mut size = expected;
         if libc::getsockopt(
             stream.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_PEERCRED,
-            (&mut credentials as *mut libc::ucred).cast(),
-            &mut size,
+            (&raw mut credentials).cast(),
+            &raw mut size,
         ) != 0
         {
             return Err(io::Error::last_os_error());
         }
-        if size as usize != std::mem::size_of_val(&credentials) || credentials.pid <= 0 {
+        if size != expected || credentials.pid <= 0 {
             return Err(bad());
         }
         Ok(Peer {
@@ -534,11 +536,12 @@ fn open_socket(path: &Path) -> io::Result<UnixStream> {
     if name.is_empty() || name.len() >= address.sun_path.len() || name.contains(&0) {
         return Err(bad());
     }
-    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    address.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX).map_err(|_| bad())?;
     for (slot, byte) in address.sun_path.iter_mut().zip(name) {
-        *slot = *byte as libc::c_char;
+        *slot = libc::c_char::from_ne_bytes([*byte]);
     }
     let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + name.len() + 1;
+    let length = libc::socklen_t::try_from(length).map_err(|_| bad())?;
     // SAFETY: connect uses the initialized, length-delimited sockaddr above.
     let fd = unsafe {
         let raw = libc::socket(
@@ -552,12 +555,7 @@ fn open_socket(path: &Path) -> io::Result<UnixStream> {
         let fd = OwnedFd::from_raw_fd(raw);
         // A full AF_UNIX backlog returns EAGAIN on Linux. Refuse without
         // queuing a blocking connect behind an unresponsive broker.
-        if libc::connect(
-            raw,
-            (&address as *const libc::sockaddr_un).cast(),
-            length as libc::socklen_t,
-        ) != 0
-        {
+        if libc::connect(raw, (&raw const address).cast(), length) != 0 {
             return Err(io::Error::last_os_error());
         }
         fd
@@ -570,7 +568,7 @@ fn open_socket(path: &Path) -> io::Result<UnixStream> {
 impl Client {
     fn transact(
         &self,
-        operation: Operation,
+        operation: &Operation,
         budget: Duration,
         stopping: impl Fn() -> bool,
     ) -> io::Result<Reply> {
@@ -579,11 +577,11 @@ impl Client {
             if credentials(&stream)? != self.peer {
                 return Err(bad());
             }
-            exchange(&stream, &operation, budget, stopping)
+            exchange(&stream, operation, budget, stopping)
         })();
         // Cancellation is sent on Execute's stream and needs the same
         // terminal evidence. A later successful exchange never clears this.
-        let confirmed = match (&operation, &reply) {
+        let confirmed = match (operation, &reply) {
             (Operation::Status, Ok(Reply::Ready(pin))) => *pin == self.pin,
             (Operation::Status | Operation::Execute(_), Ok(Reply::Unavailable(reason))) => {
                 unavailable(reason).is_some()
@@ -811,7 +809,7 @@ impl PreparedBuild {
 
 impl Executor for Client {
     fn preflight(&self) -> Result<(), Unavailable> {
-        if status(self.transact(Operation::Status, HANDSHAKE, || false))? != self.pin {
+        if status(self.transact(&Operation::Status, HANDSHAKE, || false))? != self.pin {
             return Err(Unavailable::AccountIdentityChanged);
         }
         Ok(())
@@ -823,7 +821,7 @@ impl Executor for Client {
 
     fn confirm_cleanup(&self) -> bool {
         let acknowledged = matches!(
-            self.transact(Operation::Drain, HANDSHAKE, || false),
+            self.transact(&Operation::Drain, HANDSHAKE, || false),
             Ok(Reply::Drained)
         );
         acknowledged && !self.cleanup_unknown.load(Ordering::Acquire)
@@ -844,7 +842,7 @@ impl Executor for Client {
             return Report::CancelledBeforeSpawn;
         }
         let budget = Duration::from_secs(request.timeout_s + 6);
-        self.transact(Operation::Execute(request.clone()), budget, || {
+        self.transact(&Operation::Execute(request.clone()), budget, || {
             cancel.is_cancelled() || shutdown.is_cancelled()
         })
         .map_or(
@@ -982,12 +980,16 @@ impl Workspace {
         let mut files = vec![File::open("/")?];
         for (i, name) in names.into_iter().enumerate() {
             let name = CString::new(name)?;
-            // SAFETY: openat2 receives a live dirfd and this fixed ABI record.
+            let mut resolve = libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_BENEATH;
+            if i == slot_index {
+                resolve |= libc::RESOLVE_NO_XDEV;
+            }
             let how = [
                 u64::try_from(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC).unwrap(),
                 0,
-                (if i == slot_index { 0x01 } else { 0 }) | 0x04 | 0x08,
-            ]; // NO_XDEV below workspace root, NO_SYMLINKS | BENEATH throughout
+                resolve,
+            ];
+            // SAFETY: openat2 receives a live dirfd and this fixed ABI record.
             let raw = unsafe {
                 libc::syscall(
                     libc::SYS_openat2,
@@ -1000,8 +1002,9 @@ impl Workspace {
             if raw < 0 {
                 return Err(io::Error::last_os_error());
             }
+            let fd = i32::try_from(raw).map_err(|_| bad())?;
             // SAFETY: a successful open returned a new owned descriptor.
-            files.push(unsafe { File::from_raw_fd(raw as i32) });
+            files.push(unsafe { File::from_raw_fd(fd) });
         }
         let mut identity = Vec::with_capacity(files.len());
         for (i, file) in files.iter().enumerate() {
@@ -1238,28 +1241,22 @@ async fn serve_broker(
                             .then_some(())
                             .ok_or(Unavailable::PreflightFailed)
                     });
-                    match recheck {
-                        Err(reason) => Err(reason),
-                        Ok(()) => {
-                            let cancel = Cancellation::default();
-                            let child_cancel = cancel.clone();
-                            let mut work = tokio::task::spawn_blocking(move || {
-                                let _permit = permit;
-                                let _workspace = workspace;
-                                bridge.run_build(
-                                    &request,
-                                    Path::new(&slot),
-                                    &child_cancel,
-                                    &shutdown,
-                                )
-                            });
-                            let result = tokio::select! {
-                                biased;
-                                _ = stream.read_u8() => { cancel.cancel(); work.await }
-                                result = &mut work => result,
-                            };
-                            Ok(result.map_or(Reply::Failed(Creation::Unknown), Reply::from_report))
-                        }
+                    if let Err(reason) = recheck {
+                        Err(reason)
+                    } else {
+                        let cancel = Cancellation::default();
+                        let child_cancel = cancel.clone();
+                        let mut work = tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            let _workspace = workspace;
+                            bridge.run_build(&request, Path::new(&slot), &child_cancel, &shutdown)
+                        });
+                        let result = tokio::select! {
+                            biased;
+                            _ = stream.read_u8() => { cancel.cancel(); work.await }
+                            result = &mut work => result,
+                        };
+                        Ok(result.map_or(Reply::Failed(Creation::Unknown), Reply::from_report))
                     }
                 }
             }
@@ -1345,7 +1342,7 @@ async fn broker(policy: Arc<Policy>, binary: PathBuf) -> Result<(), BrokerRefusa
     loop {
         tokio::select! {
             biased;
-            _ = stop.cancelled() => break,
+            () = stop.cancelled() => break,
             result = work.join_next(), if !work.is_empty() => {
                 if result.is_some_and(|r| r.is_err()) {
                     failed = true;
