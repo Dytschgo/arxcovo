@@ -35,6 +35,7 @@ CLUSTER_STARTUP_PLAN = "crates/arxd/src/cluster/startup_plan.rs"
 VM_CONSOLE = "crates/arxd/src/vm/console.rs"
 COMPOSE_LAYOUT = "crates/arx-guest/src/compose/layout.rs"
 COMPOSE_CODEC = "crates/arx-guest/src/compose/codec.rs"
+COMPOSE_RENDER = "crates/arx-guest/src/compose/render.rs"
 GUEST_PROTOCOL = "crates/arx-guest/src/protocol.rs"
 VM_QEMU_ARGS = "crates/arxd/src/vm/qemu_args.rs"
 VAULT_FILES_PIN = {
@@ -611,6 +612,21 @@ SCOPES = {
         ),
         "covers": "QEMU inspection and creation arguments, snapshot validation, "
                   "public-egress and installer artifact custody, and block and CD arguments",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
+    "guest-compose-render": {
+        "package": "arx-guest",
+        "files": [COMPOSE_RENDER],
+        "tests": [],
+        "lib_tests": "compose::render::tests::",
+        "include_re": mutation_labels(
+            COMPOSE_RENDER,
+            "render|render_service|render_service_env_and_ports|"
+            "render_service_storage_and_labels|render_top_level_resources|line",
+        ),
+        "covers": "Canonical Compose YAML: service limits, loopback ports, "
+                  "volume and secret bindings, and log policy",
         "shards": 4,
         "platform": WINDOWS,
     },

@@ -55,6 +55,7 @@ on:
           - guest-protocol
           - exec-hierarchy-parse
           - vm-qemu-args
+          - guest-compose-render
 permissions:
   contents: read
 concurrency:
