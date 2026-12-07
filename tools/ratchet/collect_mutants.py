@@ -719,6 +719,17 @@ SCOPES = {
         "shards": 4,
         "platform": WINDOWS,
     },
+    "guest-compose-engine-ps-mounts": {
+        "package": "arx-guest",
+        "files": [COMPOSE_ENGINE],
+        "tests": [],
+        "lib_tests": "compose::engine::tests::",
+        "include_re": mutation_labels(COMPOSE_ENGINE, "parse_ps_attributed|parse_container_mounts|parse_ps"),
+        "covers": "Compose engine project container attribution with state, health and revision, and exact "
+                  "container mount inspection",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {
