@@ -4,6 +4,7 @@
 use std::{fs::File, os::fd::AsFd};
 
 use rustix::fs::{self, Dir, Mode, OFlags};
+use sha2::{Digest, Sha256};
 
 use super::{
     super::{
@@ -14,7 +15,7 @@ use super::{
     scope::{birth_id, pidfd_live},
     status_field,
 };
-use crate::vm::linux_cgroup_spawn::native::Child as SpawnedChild;
+use crate::vm::linux_cgroup_spawn::{WaitOutcome, native::Child as SpawnedChild};
 
 const THREAD_LIMIT: usize = 256;
 const STATUS_LIMIT: u64 = 64 * 1024;
@@ -22,8 +23,12 @@ const STAT_LIMIT: u64 = 4096;
 const CGROUP_LIMIT: u64 = 4096;
 const STABLE_TASK_RETRIES: usize = 3;
 const REQUIRED_KVM_API: u32 = 12;
+const ATTEMPT_DOMAIN: &[u8] = b"arxcovo.linux-guest-spawn-attempt.v1\0";
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
 
-/// Exact attempt identity key used by the direct-parent child registry.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(in crate::vm) struct AttemptKey {
     store: Id,
@@ -34,49 +39,114 @@ pub(in crate::vm) struct AttemptKey {
 }
 
 impl AttemptKey {
-    pub(in crate::vm) fn from_subject(subject: BootSubject) -> Self {
+    pub(in crate::vm) fn from_subject(s: BootSubject) -> Self {
         Self {
-            store: subject.store,
-            operation: subject.operation,
-            vm: subject.vm,
-            generation: subject.generation,
-            boot_nonce: subject.boot_nonce,
+            store: s.store,
+            operation: s.operation,
+            vm: s.vm,
+            generation: s.generation,
+            boot_nonce: s.boot_nonce,
         }
     }
-
-    pub(super) fn valid(self) -> bool {
-        [
+    pub(in crate::vm) fn spawn_attempt_id(self) -> Id {
+        let mut h = Sha256::new();
+        h.update(ATTEMPT_DOMAIN);
+        let ids = [
             self.store,
             self.operation,
             self.vm,
             self.generation,
             self.boot_nonce,
-        ]
-        .into_iter()
-        .all(|id| id != [0; 16])
+        ];
+        for id in ids {
+            h.update(id);
+        }
+        let mut out = [0; 16];
+        out.copy_from_slice(&h.finalize()[..16]);
+        out
+    }
+    pub(super) fn valid(self) -> bool {
+        let ids = [
+            self.store,
+            self.operation,
+            self.vm,
+            self.generation,
+            self.boot_nonce,
+        ];
+        ids.into_iter().all(|id| id != [0; 16])
     }
 }
 
-/// Non-cloneable token returned by validated placement. Implements only
-/// `ChildCustody::identity` for comparison and journaling.
 pub(in crate::vm) struct ChildToken {
     identity: Id,
     key: AttemptKey,
 }
-
 impl ChildToken {
     pub(super) fn new(identity: Id, key: AttemptKey) -> Self {
         Self { identity, key }
     }
-
     pub(in crate::vm) fn attempt_key(&self) -> AttemptKey {
         self.key
     }
 }
-
 impl ChildCustody for ChildToken {
     fn identity(&self) -> Id {
         self.identity
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::vm) struct ChildClosureReceipt {
+    key: AttemptKey,
+    child_identity: Id,
+    outcome: WaitOutcome,
+}
+impl ChildClosureReceipt {
+    pub(super) const fn new(key: AttemptKey, child_identity: Id, outcome: WaitOutcome) -> Self {
+        Self {
+            key,
+            child_identity,
+            outcome,
+        }
+    }
+    pub(in crate::vm) const fn key(self) -> AttemptKey {
+        self.key
+    }
+    pub(in crate::vm) const fn child_identity(self) -> Id {
+        self.child_identity
+    }
+    pub(in crate::vm) const fn outcome(self) -> WaitOutcome {
+        self.outcome
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct IndependentChildEvidence {
+    pub(super) earliest_leaf: FileIdentity,
+    pub(super) boot_operation: Id,
+    pub(super) kvm_api: u32,
+    pub(super) kvm_birth: Id,
+    pub(super) workload_policy: [u8; 32],
+    pub(super) policy_generation: u64,
+}
+
+pub(super) trait ChildAuthorityProducers: Send + Sync {
+    fn observe_independent(
+        &self,
+        key: AttemptKey,
+        child_birth: Id,
+        pid: u32,
+    ) -> Result<IndependentChildEvidence>;
+}
+pub(super) struct UnavailableChildProducers;
+impl ChildAuthorityProducers for UnavailableChildProducers {
+    fn observe_independent(
+        &self,
+        _: AttemptKey,
+        _: Id,
+        _: u32,
+    ) -> Result<IndependentChildEvidence> {
+        Err(Refusal::Child)
     }
 }
 
@@ -86,10 +156,7 @@ pub(super) struct ThreadSample {
     pub(super) policy: u32,
     pub(super) credentials: Credentials,
     pub(super) allowed_cpus: Cpus,
-    pub(super) pid_namespace: Id,
-    pub(super) user_namespace: Id,
-    pub(super) cgroup_namespace: Id,
-    pub(super) mount_namespace: Id,
+    pub(super) nss: [Id; 4],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -103,10 +170,7 @@ pub(super) struct ChildObservation {
     pub(super) cgroup_path: String,
     pub(super) threads_stable: bool,
     pub(super) threads: Vec<ThreadSample>,
-    pub(super) kvm_api: u32,
-    pub(super) kvm_birth: Id,
-    pub(super) workload_policy: [u8; 32],
-    pub(super) policy_generation: u64,
+    pub(super) independent: IndependentChildEvidence,
 }
 
 pub(super) trait ChildSnapshotSource: Send + Sync {
@@ -124,22 +188,14 @@ pub(super) struct RegisteredChild {
     pub(super) leaf: FileIdentity,
     pub(super) expected_exe: FileIdentity,
     pub(super) expected_cgroup_path: String,
-    pub(super) kvm_api: u32,
-    pub(super) workload_policy: [u8; 32],
-    pub(super) policy_generation: u64,
     pub(super) allowed_cpus: Cpus,
     pub(super) handle: Option<SpawnedChild>,
 }
 
-/// Expected phase-specific kernel and workload-policy anchors bound at child
-/// registration. Confers no issuance right without a genuine spawned `Child`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::vm) struct SpawnPolicy<'a> {
     pub(in crate::vm) expected_exe: FileIdentity,
     pub(in crate::vm) expected_cgroup_path: &'a str,
-    pub(in crate::vm) kvm_api: u32,
-    pub(in crate::vm) workload_policy: [u8; 32],
-    pub(in crate::vm) policy_generation: u64,
 }
 
 impl RegisteredChild {
@@ -148,83 +204,94 @@ impl RegisteredChild {
         child: SpawnedChild,
         procfs: &File,
         policy: SpawnPolicy<'_>,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, (Refusal, SpawnedChild)> {
         let key = AttemptKey::from_subject(binding.subject);
-        if !key.valid()
-            || policy.expected_cgroup_path.is_empty()
-            || !policy.expected_cgroup_path.starts_with('/')
-        {
-            return Err(Refusal::Child);
+        match inspect_spawned(binding, &child, key, procfs, policy) {
+            Ok((pid, parent_pid, start_ticks, leaf)) => Ok(Self {
+                key,
+                subject: binding.subject,
+                identity: birth_id(pid, start_ticks),
+                pid,
+                parent_pid,
+                start_ticks,
+                leaf,
+                expected_exe: policy.expected_exe,
+                expected_cgroup_path: policy.expected_cgroup_path.to_owned(),
+                allowed_cpus: binding.peak.cpus.clone(),
+                handle: Some(child),
+            }),
+            Err(r) => Err((r, child)),
         }
-        if !pidfd_live(child.pidfd())? {
-            return Err(Refusal::Child);
-        }
-        let pid = u32::try_from(child.pid().as_raw_nonzero().get()).map_err(|_| Refusal::Child)?;
-        let parent_pid = u32::try_from(rustix::process::getpid().as_raw_nonzero().get())
-            .map_err(|_| Refusal::Child)?;
-        let dir = open_pid_dir(procfs, pid)?;
-        let (observed_parent, start_ticks, _) =
-            parse_proc_stat(&read_text(open_proc_file(&dir, "stat")?, STAT_LIMIT)?)
-                .map_err(|_| Refusal::Child)?;
-        if observed_parent != parent_pid || !pidfd_live(child.pidfd())? {
-            return Err(Refusal::Child);
-        }
-        let leaf = binding
-            .hierarchy
-            .scopes()
-            .last()
-            .ok_or(Refusal::Child)?
-            .directory;
-        let identity = birth_id(pid, start_ticks);
-        Ok(Self {
-            key,
-            subject: binding.subject,
-            identity,
-            pid,
-            parent_pid,
-            start_ticks,
-            leaf,
-            expected_exe: policy.expected_exe,
-            expected_cgroup_path: policy.expected_cgroup_path.to_owned(),
-            kvm_api: policy.kvm_api,
-            workload_policy: policy.workload_policy,
-            policy_generation: policy.policy_generation,
-            allowed_cpus: binding.peak.cpus.clone(),
-            handle: Some(child),
-        })
     }
+}
+
+fn inspect_spawned(
+    binding: &Binding,
+    child: &SpawnedChild,
+    key: AttemptKey,
+    procfs: &File,
+    policy: SpawnPolicy<'_>,
+) -> Result<(u32, u32, u64, FileIdentity)> {
+    let ok = key.valid()
+        && child.attempt() != [0; 16]
+        && child.attempt() == key.spawn_attempt_id()
+        && policy.expected_exe.file != [0; 16]
+        && policy.expected_cgroup_path.starts_with('/')
+        && pidfd_live(child.pidfd()).map_err(ch)?;
+    if !ok {
+        return Err(Refusal::Child);
+    }
+    let pid = u32::try_from(child.pid().as_raw_nonzero().get()).map_err(ch)?;
+    let parent = u32::try_from(rustix::process::getpid().as_raw_nonzero().get()).map_err(ch)?;
+    let dir = open_dir(procfs, &pid.to_string())?;
+    let proc_text = read_text(open_proc_file(&dir, "stat")?, STAT_LIMIT)?;
+    let (ppid_seen, born_ticks, _) = parse_proc_stat(&proc_text).map_err(ch)?;
+    if ppid_seen != parent || !pidfd_live(child.pidfd()).map_err(ch)? {
+        return Err(Refusal::Child);
+    }
+    let leaf = binding
+        .hierarchy
+        .scopes()
+        .last()
+        .ok_or(Refusal::Child)?
+        .directory;
+    Ok((pid, parent, born_ticks, leaf))
 }
 
 pub(super) struct KernelChildSource {
     procfs: File,
+    producers: Box<dyn ChildAuthorityProducers>,
 }
-
 impl KernelChildSource {
-    pub(super) fn new(procfs: File) -> Self {
-        Self { procfs }
+    pub(super) fn new(procfs: File, producers: Box<dyn ChildAuthorityProducers>) -> Self {
+        Self { procfs, producers }
     }
 }
 
 impl ChildSnapshotSource for KernelChildSource {
-    fn observe(&self, entry: &RegisteredChild, _scope: &ScopeIdentity) -> Result<ChildObservation> {
-        let Some(handle) = entry.handle.as_ref() else {
-            return Err(Refusal::Child);
-        };
-        let live_before = pidfd_live(handle.pidfd()).map_err(|_| Refusal::Child)?;
+    fn observe(&self, entry: &RegisteredChild, _: &ScopeIdentity) -> Result<ChildObservation> {
+        let handle = entry.handle.as_ref().ok_or(Refusal::Child)?;
+        let live_before = pidfd_live(handle.pidfd()).map_err(ch)?;
         if !live_before {
             return Err(Refusal::Child);
         }
-        let dir = open_pid_dir(&self.procfs, entry.pid)?;
-        let (parent_pid, start_ticks, _) =
-            parse_proc_stat(&read_text(open_proc_file(&dir, "stat")?, STAT_LIMIT)?)
-                .map_err(|_| Refusal::Child)?;
-        let executable = read_exe_identity(&dir)?;
-        let cgroup_path = parse_cgroup_v2_path(
-            &read_text(open_proc_file(&dir, "cgroup")?, CGROUP_LIMIT)
-                .map_err(|_| Refusal::Child)?,
-        )?;
+        let dir = open_dir(&self.procfs, &entry.pid.to_string())?;
+        let stat = read_text(open_proc_file(&dir, "stat")?, STAT_LIMIT)?;
+        let (parent_pid, start_ticks, _) = parse_proc_stat(&stat).map_err(ch)?;
+        let fl = OFlags::PATH | OFlags::CLOEXEC;
+        let exe = File::from(fs::openat(&dir, "exe", fl, Mode::empty()).map_err(ch)?);
+        let st = fs::fstat(&exe).map_err(ch)?;
+        let executable = FileIdentity {
+            volume: st.st_dev,
+            file: u128::from(st.st_ino).to_le_bytes(),
+        };
+        let cg = read_text(open_proc_file(&dir, "cgroup")?, CGROUP_LIMIT).map_err(ch)?;
+        let cgroup_path = parse_cgroup_v2_path(&cg)?;
         let (threads_stable, threads) = read_stable_threads(&dir)?;
-        let live_after = pidfd_live(handle.pidfd()).map_err(|_| Refusal::Child)?;
+        let independent =
+            self.producers
+                .observe_independent(entry.key, entry.identity, entry.pid)?;
+        let live_after = pidfd_live(handle.pidfd()).map_err(ch)?;
         Ok(ChildObservation {
             pid: entry.pid,
             parent_pid,
@@ -235,18 +302,15 @@ impl ChildSnapshotSource for KernelChildSource {
             cgroup_path,
             threads_stable,
             threads,
-            kvm_api: entry.kvm_api,
-            kvm_birth: entry.identity,
-            workload_policy: entry.workload_policy,
-            policy_generation: entry.policy_generation,
+            independent,
         })
     }
 
     fn is_live(&self, entry: &RegisteredChild) -> Result<bool> {
-        let Some(handle) = entry.handle.as_ref() else {
-            return Ok(false);
-        };
-        pidfd_live(handle.pidfd()).map_err(|_| Refusal::Child)
+        entry
+            .handle
+            .as_ref()
+            .map_or(Ok(false), |h| pidfd_live(h.pidfd()).map_err(ch))
     }
 }
 
@@ -255,25 +319,23 @@ pub(super) struct RegisteredChildWitness<'a> {
     pub(super) entry: &'a RegisteredChild,
     pub(super) source: &'a dyn ChildSnapshotSource,
 }
-
 impl ChildCustody for RegisteredChildWitness<'_> {
     fn identity(&self) -> Id {
         self.entry.identity
     }
 }
-
 impl ChildWitness for RegisteredChildWitness<'_> {
     fn observe_owner_child(&self) -> Result<ChildEvidence> {
         let scope_id = self.scope.identity();
-        let observed = self.source.observe(self.entry, &scope_id)?;
-        let credentials = validate_child_observation(self.entry, &scope_id, &observed)?;
+        let obs = self.source.observe(self.entry, &scope_id)?;
+        let credentials = validate_child_observation(self.entry, &scope_id, &obs)?;
         Ok(ChildEvidence {
             scope: self.scope,
             subject: self.entry.subject,
             identity: self.entry.identity,
-            leaf: self.entry.leaf,
+            leaf: obs.independent.earliest_leaf,
             credentials,
-            workload_policy: observed.workload_policy,
+            workload_policy: obs.independent.workload_policy,
         })
     }
 }
@@ -281,217 +343,151 @@ impl ChildWitness for RegisteredChildWitness<'_> {
 pub(super) fn validate_child_observation(
     entry: &RegisteredChild,
     scope: &ScopeIdentity,
-    observed: &ChildObservation,
+    o: &ChildObservation,
 ) -> Result<Credentials> {
-    if !observed.live_before
-        || !observed.live_after
-        || !observed.threads_stable
-        || observed.threads.is_empty()
-        || observed.pid != entry.pid
-        || observed.parent_pid != entry.parent_pid
-        || observed.start_ticks != entry.start_ticks
-        || birth_id(observed.pid, observed.start_ticks) != entry.identity
-        || observed.executable != entry.expected_exe
-        || observed.cgroup_path != entry.expected_cgroup_path
-        || observed.kvm_api != REQUIRED_KVM_API
-        || observed.kvm_birth != entry.identity
-        || observed.policy_generation != scope.policy_generation
-        || observed.workload_policy != scope.workload_policy
-    {
+    let i = o.independent;
+    let ok = o.live_before
+        && o.live_after
+        && o.threads_stable
+        && !o.threads.is_empty()
+        && (o.pid, o.parent_pid, o.start_ticks) == (entry.pid, entry.parent_pid, entry.start_ticks)
+        && birth_id(o.pid, o.start_ticks) == entry.identity
+        && o.executable == entry.expected_exe
+        && o.cgroup_path == entry.expected_cgroup_path
+        && i.earliest_leaf == entry.leaf
+        && i.boot_operation == entry.subject.operation
+        && i.kvm_api == REQUIRED_KVM_API
+        && i.kvm_birth == entry.identity
+        && i.policy_generation == scope.policy_generation
+        && i.workload_policy == scope.workload_policy;
+    if !ok {
         return Err(Refusal::Child);
     }
+    let exp_ns = [
+        scope.pid_namespace,
+        scope.user_namespace,
+        scope.cgroup_namespace,
+        scope.mount_namespace,
+    ];
     let mut first = None;
-    for thread in &observed.threads {
-        if thread.policy != 0
-            || thread.pid_namespace != scope.pid_namespace
-            || thread.user_namespace != scope.user_namespace
-            || thread.cgroup_namespace != scope.cgroup_namespace
-            || thread.mount_namespace != scope.mount_namespace
-        {
+    for t in &o.threads {
+        if t.policy != 0 || t.nss != exp_ns || !cpus_within(&t.allowed_cpus, &entry.allowed_cpus)? {
             return Err(Refusal::Child);
         }
-        thread
-            .credentials
+        t.credentials
             .check(scope.owner.uid, scope.owner.primary_gid)?;
-        if !cpus_within(&thread.allowed_cpus, &entry.allowed_cpus)? {
-            return Err(Refusal::Child);
-        }
-        first = Some(thread.credentials);
+        first = Some(t.credentials);
     }
     first.ok_or(Refusal::Child)
 }
 
+fn ch<E>(_: E) -> Refusal {
+    Refusal::Child
+}
+fn open_dir(dir: &File, name: &str) -> Result<File> {
+    fs::openat(dir, name, DIR_FLAGS, Mode::empty())
+        .map(File::from)
+        .map_err(ch)
+}
+
 fn cpus_within(thread_cpus: &Cpus, allowed: &Cpus) -> Result<bool> {
-    // Compare normalized interval representations via control_value roundtrip
-    // or exact containment: every thread CPU must lie inside the leaf's cpuset.
-    let parse_ranges = |value: &Cpus| -> Result<Vec<(u32, u32)>> {
-        let mut ranges = Vec::new();
-        for part in value.control_value().split(',') {
-            if part.is_empty() {
-                return Err(Refusal::Child);
-            }
-            let (lo, hi) = part.split_once('-').unwrap_or((part, part));
-            let lo: u32 = lo.parse().map_err(|_| Refusal::Child)?;
-            let hi: u32 = hi.parse().map_err(|_| Refusal::Child)?;
-            ranges.push((lo, hi));
-        }
-        Ok(ranges)
+    let parse = |v: &Cpus| -> Result<Vec<(u32, u32)>> {
+        v.control_value()
+            .split(',')
+            .map(|p| {
+                let (lo, hi) = p.split_once('-').unwrap_or((p, p));
+                Ok((lo.parse().map_err(ch)?, hi.parse().map_err(ch)?))
+            })
+            .collect()
     };
-    let want = parse_ranges(thread_cpus)?;
-    let bound = parse_ranges(allowed)?;
+    let (want, bound) = (parse(thread_cpus)?, parse(allowed)?);
     Ok(want
         .into_iter()
-        .all(|(lo, hi)| bound.iter().any(|&(b_lo, b_hi)| lo >= b_lo && hi <= b_hi)))
-}
-
-fn open_pid_dir(procfs: &File, pid: u32) -> Result<File> {
-    fs::openat(
-        procfs,
-        pid.to_string(),
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map(File::from)
-    .map_err(|_| Refusal::Child)
-}
-
-fn read_exe_identity(dir: &File) -> Result<FileIdentity> {
-    let exe = File::from(
-        fs::openat(dir, "exe", OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
-            .map_err(|_| Refusal::Child)?,
-    );
-    let stat = fs::fstat(&exe).map_err(|_| Refusal::Child)?;
-    Ok(FileIdentity {
-        volume: stat.st_dev,
-        file: u128::from(stat.st_ino).to_le_bytes(),
-    })
+        .all(|(lo, hi)| bound.iter().any(|&(b0, b1)| lo >= b0 && hi <= b1)))
 }
 
 pub(super) fn parse_cgroup_v2_path(text: &str) -> Result<String> {
     let mut lines = text.lines();
     let first = lines.next().ok_or(Refusal::Child)?;
-    if lines.next().is_some() {
-        return Err(Refusal::Child);
-    }
     let path = first.strip_prefix("0::").ok_or(Refusal::Child)?;
-    if !path.starts_with('/') || path.contains("..") {
-        return Err(Refusal::Child);
-    }
-    Ok(path.to_owned())
+    (lines.next().is_none() && path.starts_with('/') && !path.contains(".."))
+        .then(|| path.to_owned())
+        .ok_or(Refusal::Child)
 }
 
 fn read_stable_threads(proc_pid_dir: &File) -> Result<(bool, Vec<ThreadSample>)> {
     for _ in 0..STABLE_TASK_RETRIES {
         let before = list_task_ids(proc_pid_dir)?;
+        let tasks = open_dir(proc_pid_dir, "task")?;
         let mut samples = Vec::with_capacity(before.len());
-        let tasks = open_task_dir(proc_pid_dir)?;
         for &tid in &before {
-            let thread_dir = File::from(
-                fs::openat(
-                    &tasks,
-                    tid.to_string(),
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .map_err(|_| Refusal::Child)?,
-            );
-            let (_, _, policy) = parse_proc_stat(&read_text(
-                open_proc_file(&thread_dir, "stat")?,
-                STAT_LIMIT,
-            )?)
-            .map_err(|_| Refusal::Child)?;
-            let status = read_text(open_proc_file(&thread_dir, "status")?, STATUS_LIMIT)
-                .map_err(|_| Refusal::Child)?;
+            let td = open_dir(&tasks, &tid.to_string())?;
+            let st = read_text(open_proc_file(&td, "stat")?, STAT_LIMIT)?;
+            let (_, _, policy) = parse_proc_stat(&st).map_err(ch)?;
+            let status = read_text(open_proc_file(&td, "status")?, STATUS_LIMIT).map_err(ch)?;
             let (credentials, allowed_cpus) = parse_thread_status(&status)?;
+            let nss = [
+                read_ns(&td, "ns/pid").map_err(ch)?,
+                read_ns(&td, "ns/user").map_err(ch)?,
+                read_ns(&td, "ns/cgroup").map_err(ch)?,
+                read_ns(&td, "ns/mnt").map_err(ch)?,
+            ];
             samples.push(ThreadSample {
                 tid,
                 policy,
                 credentials,
                 allowed_cpus,
-                pid_namespace: read_ns(&thread_dir, "ns/pid").map_err(|_| Refusal::Child)?,
-                user_namespace: read_ns(&thread_dir, "ns/user").map_err(|_| Refusal::Child)?,
-                cgroup_namespace: read_ns(&thread_dir, "ns/cgroup").map_err(|_| Refusal::Child)?,
-                mount_namespace: read_ns(&thread_dir, "ns/mnt").map_err(|_| Refusal::Child)?,
+                nss,
             });
         }
-        let after = list_task_ids(proc_pid_dir)?;
-        if before == after {
+        if before == list_task_ids(proc_pid_dir)? {
             return Ok((true, samples));
         }
     }
     Ok((false, Vec::new()))
 }
 
-fn open_task_dir(proc_pid_dir: &File) -> Result<File> {
-    fs::openat(
-        proc_pid_dir,
-        "task",
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map(File::from)
-    .map_err(|_| Refusal::Child)
-}
-
 fn list_task_ids(proc_pid_dir: &File) -> Result<Vec<u32>> {
-    let tasks = open_task_dir(proc_pid_dir)?;
+    let tasks = open_dir(proc_pid_dir, "task")?;
     let mut ids = Vec::new();
-    for entry in Dir::read_from(tasks.as_fd()).map_err(|_| Refusal::Child)? {
-        let entry = entry.map_err(|_| Refusal::Child)?;
-        let name = entry.file_name().to_str().map_err(|_| Refusal::Child)?;
+    for entry in Dir::read_from(tasks.as_fd()).map_err(ch)? {
+        let entry = entry.map_err(ch)?;
+        let name = entry.file_name().to_str().map_err(ch)?;
         if matches!(name, "." | "..") {
             continue;
         }
         if ids.len() == THREAD_LIMIT || !name.bytes().all(|b| b.is_ascii_digit()) {
             return Err(Refusal::Child);
         }
-        let tid: u32 = name.parse().map_err(|_| Refusal::Child)?;
-        ids.push(tid);
+        ids.push(name.parse().map_err(ch)?);
     }
     ids.sort_unstable();
-    if ids.is_empty() {
-        return Err(Refusal::Child);
-    }
-    Ok(ids)
+    (!ids.is_empty()).then_some(ids).ok_or(Refusal::Child)
 }
 
 pub(super) fn parse_thread_status(text: &str) -> Result<(Credentials, Cpus)> {
-    let ids = |key: &str| -> Result<[u32; 4]> {
-        let values: Vec<u32> = status_field(text, key)
-            .map_err(|_| Refusal::Child)?
+    let f = |k: &str| status_field(text, k).map_err(ch);
+    let ids = |k: &str| -> Result<[u32; 4]> {
+        let v: Vec<u32> = f(k)?
             .split_ascii_whitespace()
-            .map(|word| word.parse::<u32>().map_err(|_| Refusal::Child))
+            .map(|w| w.parse::<u32>().map_err(ch))
             .collect::<Result<_>>()?;
-        values.try_into().map_err(|_| Refusal::Child)
+        v.try_into().map_err(ch)
     };
-    let mask = |key: &str| -> Result<u64> {
-        u64::from_str_radix(status_field(text, key).map_err(|_| Refusal::Child)?, 16)
-            .map_err(|_| Refusal::Child)
+    let m = |k: &str| u64::from_str_radix(f(k)?, 16).map_err(ch);
+    let allowed = Cpus::parse(f("Cpus_allowed_list:")?.as_bytes()).map_err(ch)?;
+    let creds = Credentials {
+        uids: ids("Uid:")?,
+        gids: ids("Gid:")?,
+        masks: [
+            m("CapInh:")?,
+            m("CapPrm:")?,
+            m("CapEff:")?,
+            m("CapBnd:")?,
+            m("CapAmb:")?,
+        ],
+        no_new_privs: f("NoNewPrivs:")?.parse().map_err(ch)?,
+        groups: f("Groups:")?.split_ascii_whitespace().count(),
     };
-    let no_new_privs: u8 = status_field(text, "NoNewPrivs:")
-        .map_err(|_| Refusal::Child)?
-        .parse()
-        .map_err(|_| Refusal::Child)?;
-    let groups = status_field(text, "Groups:")
-        .map_err(|_| Refusal::Child)?
-        .split_ascii_whitespace()
-        .count();
-    let allowed_text = status_field(text, "Cpus_allowed_list:").map_err(|_| Refusal::Child)?;
-    let allowed_cpus = Cpus::parse(allowed_text.as_bytes()).map_err(|_| Refusal::Child)?;
-    Ok((
-        Credentials {
-            uids: ids("Uid:")?,
-            gids: ids("Gid:")?,
-            masks: [
-                mask("CapInh:")?,
-                mask("CapPrm:")?,
-                mask("CapEff:")?,
-                mask("CapBnd:")?,
-                mask("CapAmb:")?,
-            ],
-            no_new_privs,
-            groups,
-        },
-        allowed_cpus,
-    ))
+    Ok((creds, allowed))
 }

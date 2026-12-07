@@ -1,18 +1,15 @@
 //! Private versioned service-side guest operation ledger.
-//!
-//! Creates `linux_test_guest_attempt_v1` only when explicitly constructing the
-//! private backend, leaving ordinary installed service DBs untouched.
 #![forbid(unsafe_code)]
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::super::{AdmissionError, Disposition, Id, Refusal, Result};
-use super::encode_action;
+use super::{ALL_KNOWN_FLAGS, nonzero};
 pub(in crate::vm) use super::{
-    AttemptPhase, AttemptRecord, AttemptTransition, FLAG_BIRTH_UNCERTAIN, FLAG_EXEC_INTENT,
-    FLAG_GO_CONFIRMED, FLAG_PAUSED_OBSERVED, FLAG_RESUME_INTENT, FLAG_RUNNING_CONFIRMED,
-    FLAG_STOP_INTENT, ReapEvidenceKind, ReleaseRouteKind, ReplayQuery, ReserveAttempt,
-    TransitionScope,
+    ActiveCapacityCharge, AttemptPhase, AttemptRecord, AttemptTransition, FLAG_BIRTH_RECORDED,
+    FLAG_BIRTH_UNCERTAIN, FLAG_EXEC_INTENT, FLAG_GO_CONFIRMED, FLAG_PAUSED_OBSERVED,
+    FLAG_RESUME_INTENT, FLAG_RUNNING_CONFIRMED, FLAG_STOP_INTENT, LedgerAuthority,
+    ReapEvidenceKind, ReleaseRouteKind, ReplayQuery, ReserveAttempt, TransitionScope,
 };
 use crate::store::vm::VmStore;
 
@@ -42,10 +39,24 @@ const CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS linux_test_guest_attempt_v1
         OR (phase NOT IN (13,14) AND active_slot=1))
 ) STRICT;";
 
-const SELECT_SQL: &str =
-    "SELECT revision,phase,disposition,sticky_charge,record FROM linux_test_guest_attempt_v1";
+const SELECT_SQL: &str = "SELECT installation,principal,vm_id,generation,boot_id,operation_id,boot_nonce,revision,phase,active_slot,disposition,sticky_charge,foreign_present,record FROM linux_test_guest_attempt_v1";
 
-/// Service-side private guest-attempt ledger backed by `VmStore`.
+const ORIGIN_SQL: &str = "SELECT count(*) FROM linux_test_run_v1 r
+JOIN linux_test_allocation_v1 a ON a.scope_id=r.scope_id
+JOIN linux_test_scope_v1 s ON s.id=a.scope_id
+JOIN linux_test_clone_origin c ON c.scope_id=a.scope_id AND c.generation=a.held_generation
+ AND c.operation=a.operation AND c.principal=a.principal
+JOIN vm_instances v ON v.id=a.vm AND v.principal=a.principal
+JOIN vm_generations g ON g.id=a.held_generation AND g.vm_id=v.id AND g.static_id IS NULL AND g.active=1
+JOIN vm_operations o ON o.operation_id=r.operation AND o.activity_id=r.activity AND o.vm=v.id AND o.principal=a.principal
+JOIN activity act ON act.id=o.activity_id AND act.vm=v.id AND act.principal=a.principal
+WHERE a.operation=?1 AND a.vm=?2 AND a.generation=?3 AND a.principal=?4 AND s.anchor=?5
+  AND a.state='prepared' AND a.recovering=0
+  AND o.action=3 AND o.status=0 AND o.binding_kind='vm' AND o.subject_id=v.id
+  AND act.action=3 AND act.status=0
+  AND r.epoch=?6 AND r.operation=?7 AND r.activity=?8 AND r.boot=?9
+  AND r.worker=?10 AND r.transport=?11 AND r.release_owner IS NULL";
+
 pub(in crate::vm) struct GuestLedger<'a>(&'a VmStore);
 
 impl<'a> GuestLedger<'a> {
@@ -53,11 +64,8 @@ impl<'a> GuestLedger<'a> {
         store
             .transact(|db| {
                 db.execute_batch(CREATE_SQL)?;
-                let bad: i64 = db.query_row(
-                    "SELECT count(*) FROM linux_test_guest_attempt_v1 WHERE schema_version<>1",
-                    [],
-                    |r| r.get(0),
-                )?;
+                let q = "SELECT count(*) FROM linux_test_guest_attempt_v1 WHERE schema_version<>1";
+                let bad: i64 = db.query_row(q, [], |r| r.get(0))?;
                 anyhow::ensure!(bad == 0, "unsupported guest ledger schema");
                 Ok(())
             })
@@ -68,33 +76,64 @@ impl<'a> GuestLedger<'a> {
     pub(in crate::vm) fn authenticate_replay(
         &self,
         q: &ReplayQuery,
+        auth: &LedgerAuthority,
     ) -> Result<Option<Disposition>> {
-        self.read_attempt(q)?.map(|r| r.disposition()).transpose()
+        self.read_attempt(q, auth)?
+            .map(|r| r.disposition())
+            .transpose()
     }
 
-    pub(in crate::vm) fn read_attempt(&self, q: &ReplayQuery) -> Result<Option<AttemptRecord>> {
-        validate_query(q)?;
+    pub(in crate::vm) fn read_attempt(
+        &self,
+        q: &ReplayQuery,
+        auth: &LedgerAuthority,
+    ) -> Result<Option<AttemptRecord>> {
+        q.validate()?;
         self.0
-            .read_only(|db| Ok(lookup_exact(db, q)))
+            .read_only(|db| {
+                if let Err(e) = verify_current_authority(db, auth) {
+                    return Ok(Err(e));
+                }
+                if q.owner != auth.scope.identity().owner {
+                    return Ok(Err(Refusal::Binding));
+                }
+                Ok(lookup_exact(db, q))
+            })
             .map_err(|_| Refusal::Ledger)?
     }
 
-    pub(in crate::vm) fn active_charge(&self, inst: Id) -> Result<Option<AttemptRecord>> {
+    pub(in crate::vm) fn active_charge(
+        &self,
+        inst: Id,
+        auth: &LedgerAuthority,
+    ) -> Result<Option<ActiveCapacityCharge>> {
         nonzero(&[inst])?;
         let sql = format!("{SELECT_SQL} WHERE installation=?1 AND active_slot=1");
         self.0
-            .read_only(|db| Ok(db.query_row(&sql, [inst], decode_row).optional()?))
+            .read_only(|db| {
+                if let Err(e) = verify_current_authority(db, auth) {
+                    return Ok(Err(e));
+                }
+                let row = db.query_row(&sql, [inst], decode_row).optional()?;
+                Ok(row.transpose().map(|o| {
+                    o.map(|r| ActiveCapacityCharge {
+                        charge: r.charge,
+                        phase: r.phase,
+                        sticky_charge: r.sticky_charge,
+                    })
+                }))
+            })
             .map_err(|_| Refusal::Ledger)?
-            .transpose()
     }
 
     pub(in crate::vm) fn reserve(
         &self,
         req: &ReserveAttempt,
+        auth: &LedgerAuthority,
     ) -> std::result::Result<AttemptRecord, AdmissionError> {
-        validate_reserve(req).map_err(AdmissionError::Refused)?;
+        req.validate(auth).map_err(AdmissionError::Refused)?;
         self.0
-            .transact(|db| run_reserve(db, req))
+            .transact(|db| run_reserve(db, req, auth))
             .map_err(|_| AdmissionError::Refused(Refusal::Ledger))?
     }
 
@@ -103,10 +142,10 @@ impl<'a> GuestLedger<'a> {
         inst: Id,
         op: Id,
         rev: i64,
-        scope: TransitionScope,
+        auth: &LedgerAuthority,
         tr: AttemptTransition,
     ) -> Result<AttemptRecord> {
-        self.apply(inst, op, rev, Some(scope), tr)
+        self.apply(inst, op, rev, auth, tr, false)
     }
 
     pub(in crate::vm) fn reconcile(
@@ -114,13 +153,9 @@ impl<'a> GuestLedger<'a> {
         inst: Id,
         op: Id,
         rev: i64,
-        auth: TransitionScope,
+        auth: &LedgerAuthority,
         tr: AttemptTransition,
     ) -> Result<AttemptRecord> {
-        nonzero(&[auth.enrollment, auth.issuer_epoch, auth.writer_epoch])?;
-        if auth.policy_generation == 0 {
-            return Err(Refusal::Binding);
-        }
         let ok = matches!(
             &tr,
             AttemptTransition::MarkClosed(r, p, _)
@@ -129,7 +164,7 @@ impl<'a> GuestLedger<'a> {
         if !ok {
             return Err(Refusal::CleanupUnconfirmed);
         }
-        self.apply(inst, op, rev, None, tr)
+        self.apply(inst, op, rev, auth, tr, true)
     }
 
     fn apply(
@@ -137,94 +172,109 @@ impl<'a> GuestLedger<'a> {
         inst: Id,
         op: Id,
         rev: i64,
-        scope: Option<TransitionScope>,
+        auth: &LedgerAuthority,
         tr: AttemptTransition,
+        reconciling: bool,
     ) -> Result<AttemptRecord> {
         if nonzero(&[inst, op]).is_err() || rev < 1 {
             return Err(Refusal::Binding);
         }
         self.0
-            .transact(|db| run_apply(db, inst, op, rev, scope, tr))
+            .transact(|db| run_apply(db, inst, op, rev, auth, tr, reconciling))
             .map_err(|_| Refusal::Ledger)?
     }
+}
+
+fn verify_current_authority(db: &Connection, auth: &LedgerAuthority) -> Result<()> {
+    let s = auth.scope.identity();
+    let w = auth.storage_writer;
+    if w.epoch <= 0
+        || w.binding == [0; 32]
+        || s.policy_generation == 0
+        || s.workload_policy == [0; 32]
+    {
+        return Err(Refusal::Binding);
+    }
+    nonzero(&[
+        s.enrollment,
+        s.issuer_epoch,
+        s.writer_epoch,
+        s.boot,
+        s.actor.id,
+    ])?;
+    let sql =
+        "SELECT count(*) FROM linux_test_writer_v1 WHERE singleton=1 AND binding=?1 AND epoch=?2";
+    let active: i64 = db
+        .query_row(sql, params![w.binding, w.epoch], |r| r.get(0))
+        .map_err(|_| Refusal::Ledger)?;
+    (active == 1).then_some(()).ok_or(Refusal::Binding)
+}
+
+fn verify_foreign_origin(db: &Connection, req: &ReserveAttempt) -> Result<()> {
+    let (q, r) = (&req.query, req.run_epoch.request);
+    let p = params![
+        req.prep_operation,
+        q.boot.vm.vm_id,
+        q.boot.vm.generation,
+        q.principal,
+        q.boot.vm.owner,
+        req.run_epoch.epoch,
+        r.operation,
+        r.activity,
+        r.boot,
+        r.worker,
+        r.transport,
+    ];
+    let n: i64 = db
+        .query_row(ORIGIN_SQL, p, |row| row.get(0))
+        .map_err(|_| Refusal::Ledger)?;
+    (n == 1).then_some(()).ok_or(Refusal::Binding)
 }
 
 fn run_reserve(
     db: &Connection,
     req: &ReserveAttempt,
+    auth: &LedgerAuthority,
 ) -> anyhow::Result<std::result::Result<AttemptRecord, AdmissionError>> {
+    if let Err(e) = verify_current_authority(db, auth) {
+        return Ok(Err(AdmissionError::Refused(e)));
+    }
     match lookup_exact(db, &req.query) {
         Ok(Some(ex)) => {
-            return Ok(ex.disposition().map_or_else(
+            let res = ex.disposition().map_or_else(
                 |e| Err(AdmissionError::Refused(e)),
                 |d| Err(AdmissionError::Replay(d)),
-            ));
+            );
+            return Ok(res);
         }
         Err(e) => return Ok(Err(AdmissionError::Refused(e))),
         Ok(None) => {}
     }
-    let busy: i64 = db.query_row(
-        "SELECT count(*) FROM linux_test_guest_attempt_v1 WHERE installation=?1 AND active_slot=1",
-        [req.query.installation],
-        |r| r.get(0),
-    )?;
-    if busy > 0 {
+    if let Err(e) = verify_foreign_origin(db, req) {
+        return Ok(Err(AdmissionError::Refused(e)));
+    }
+    let busy_sql =
+        "SELECT count(*) FROM linux_test_guest_attempt_v1 WHERE installation=?1 AND active_slot=1";
+    if db.query_row(busy_sql, [req.query.installation], |r| r.get::<_, i64>(0))? > 0 {
         return Ok(Err(AdmissionError::Refused(Refusal::Ledger)));
     }
-    let q = &req.query;
-    let Ok(act) = encode_action(q.subject.action) else {
-        return Ok(Err(AdmissionError::Refused(Refusal::Binding)));
-    };
-    let rec = AttemptRecord {
-        v: 1,
-        installation: q.installation,
-        principal: q.principal.clone(),
-        owner: (
-            q.owner.uid,
-            q.owner.primary_gid,
-            q.owner.peer,
-            q.owner.session,
-        ),
-        boot: q.boot,
-        subject_meta: (
-            q.subject.store,
-            q.subject.operation,
-            act,
-            q.subject.phase,
-            q.subject.boot_nonce,
-        ),
-        run_meta: (
-            req.prep_operation,
-            req.run_epoch.epoch,
-            req.run_epoch.request.activity,
-            req.run_epoch.request.worker,
-            req.run_epoch.request.transport,
-        ),
-        scope: TransitionScope::from_scope(&req.scope),
-        host_actor_leaf: (
-            req.scope.boot,
-            req.scope.actor.id,
-            req.leaf.volume,
-            req.leaf.file,
-        ),
-        charge: req.charge,
-        endpoints: (req.endpoints.monitor, req.endpoints.guest),
-        revision: 1,
-        phase: AttemptPhase::Reserved,
-        disposition_code: 0,
-        child_birth: None,
-        flags: 0,
-        foreign_member_evidence: None,
-        sticky_charge: false,
-        release_route: None,
-        reap_evidence: None,
-        terminal_evidence: None,
+    let rec = match AttemptRecord::new_reserved(req, auth) {
+        Ok(r) => r,
+        Err(e) => return Ok(Err(AdmissionError::Refused(e))),
     };
     let raw = encode_json(&rec)?;
-    db.execute(
-        "INSERT INTO linux_test_guest_attempt_v1 (schema_version,installation,principal,vm_id,generation,boot_id,operation_id,boot_nonce,revision,phase,active_slot,disposition,sticky_charge,foreign_present,record) VALUES (1,?1,?2,?3,?4,?5,?6,?7,1,0,1,0,0,0,?8)",
-        params![rec.installation, rec.principal, rec.boot.vm.vm_id, rec.boot.vm.generation, rec.boot.boot_id, rec.operation_id(), rec.subject_meta.4, raw],
-    )?;
+    let ins = "INSERT INTO linux_test_guest_attempt_v1 (schema_version,installation,principal,vm_id,generation,boot_id,operation_id,boot_nonce,revision,phase,active_slot,disposition,sticky_charge,foreign_present,record) VALUES (1,?1,?2,?3,?4,?5,?6,?7,1,0,1,0,0,0,?8)";
+    let p = params![
+        rec.installation,
+        rec.principal,
+        rec.boot.vm.vm_id,
+        rec.boot.vm.generation,
+        rec.boot.boot_id,
+        rec.operation_id(),
+        rec.subject_meta.4,
+        raw
+    ];
+    db.execute(ins, p)?;
     Ok(load_op(db, rec.installation, rec.operation_id())?
         .ok_or(AdmissionError::Refused(Refusal::Ledger)))
 }
@@ -234,47 +284,90 @@ fn run_apply(
     inst: Id,
     op: Id,
     rev: i64,
-    scope: Option<TransitionScope>,
+    auth: &LedgerAuthority,
     tr: AttemptTransition,
+    reconciling: bool,
 ) -> anyhow::Result<Result<AttemptRecord>> {
+    if let Err(e) = verify_current_authority(db, auth) {
+        return Ok(Err(e));
+    }
     let Some(mut rec) = load_op(db, inst, op)? else {
         return Ok(Err(Refusal::Ledger));
     };
     if rec.revision != rev {
         return Ok(Err(Refusal::Ledger));
     }
-    if scope.is_some_and(|s| rec.scope != s) {
+    let sid = auth.scope.identity();
+    let cur = TransitionScope::from_scope(&sid);
+    let we = auth.storage_writer.epoch;
+    let auth_ok = if reconciling {
+        sid.enrollment == rec.scope.enrollment
+            && (sid.owner.uid, sid.owner.primary_gid) == (rec.owner.0, rec.owner.1)
+            && we >= rec.storage_writer_epoch
+    } else {
+        rec.scope == cur && rec.storage_writer_epoch == we
+    };
+    if !auth_ok {
         return Ok(Err(Refusal::Binding));
     }
-    let slot = match advance(&mut rec, tr, scope.is_none()) {
+    let turned_over = we > rec.storage_writer_epoch;
+    let slot = match advance(&mut rec, tr, reconciling, turned_over) {
         Ok(s) => s,
         Err(e) => return Ok(Err(e)),
     };
+    if reconciling {
+        (rec.scope, rec.storage_writer_epoch) = (cur, we);
+    }
+    let Some(next_rev) = rev.checked_add(1) else {
+        return Ok(Err(Refusal::Ledger));
+    };
+    rec.revision = next_rev;
     let raw = encode_json(&rec)?;
-    let n = db.execute(
-        "UPDATE linux_test_guest_attempt_v1 SET revision=revision+1,phase=?4,active_slot=?5,disposition=?6,sticky_charge=?7,foreign_present=?8,record=?9 WHERE installation=?1 AND operation_id=?2 AND revision=?3",
-        params![
-            rec.installation,
-            rec.operation_id(),
-            rec.revision,
-            i64::from(rec.phase as u8),
-            slot,
-            i64::from(rec.disposition_code),
-            i64::from(rec.sticky_charge),
-            i64::from(rec.foreign_member_evidence.is_some()),
-            raw,
-        ],
-    )?;
-    if n != 1 {
+    let upd = "UPDATE linux_test_guest_attempt_v1 SET revision=?4,phase=?5,active_slot=?6,disposition=?7,sticky_charge=?8,foreign_present=?9,record=?10 WHERE installation=?1 AND operation_id=?2 AND revision=?3";
+    let p = params![
+        rec.installation,
+        rec.operation_id(),
+        rev,
+        next_rev,
+        i64::from(rec.phase as u8),
+        slot,
+        i64::from(rec.disposition_code),
+        i64::from(rec.sticky_charge),
+        i64::from(rec.foreign_member_evidence.is_some()),
+        raw,
+    ];
+    if db.execute(upd, p)? != 1 {
         return Ok(Err(Refusal::Ledger));
     }
     Ok(load_op(db, inst, op)?.ok_or(Refusal::Ledger))
+}
+
+fn linear_step(tr: &AttemptTransition) -> Option<(AttemptPhase, AttemptPhase, u32)> {
+    use AttemptPhase as P;
+    match tr {
+        AttemptTransition::LeafConfigured => Some((P::Reserved, P::LeafConfigured, 0)),
+        AttemptTransition::SpawnIntent => Some((P::LeafConfigured, P::SpawnIntent, 0)),
+        AttemptTransition::Ready => Some((P::BirthRecorded, P::Ready, 0)),
+        AttemptTransition::ExecIntent => Some((P::Ready, P::ExecIntent, FLAG_EXEC_INTENT)),
+        AttemptTransition::GoConfirmed => Some((P::ExecIntent, P::GoConfirmed, FLAG_GO_CONFIRMED)),
+        AttemptTransition::PausedObserved => {
+            Some((P::GoConfirmed, P::PausedObserved, FLAG_PAUSED_OBSERVED))
+        }
+        AttemptTransition::ResumeIntent => {
+            Some((P::PausedObserved, P::ResumeIntent, FLAG_RESUME_INTENT))
+        }
+        AttemptTransition::RunningConfirmed => {
+            Some((P::ResumeIntent, P::RunningConfirmed, FLAG_RUNNING_CONFIRMED))
+        }
+        _ => None,
+    }
 }
 
 fn advance(
     rec: &mut AttemptRecord,
     tr: AttemptTransition,
     reconciling: bool,
+    turned_over: bool,
 ) -> Result<Option<i64>> {
     if matches!(
         rec.phase,
@@ -282,42 +375,7 @@ fn advance(
     ) {
         return Err(Refusal::Spent);
     }
-    let linear = match tr {
-        AttemptTransition::LeafConfigured => {
-            Some((AttemptPhase::Reserved, AttemptPhase::LeafConfigured, 0))
-        }
-        AttemptTransition::SpawnIntent => {
-            Some((AttemptPhase::LeafConfigured, AttemptPhase::SpawnIntent, 0))
-        }
-        AttemptTransition::Ready => Some((AttemptPhase::BirthRecorded, AttemptPhase::Ready, 0)),
-        AttemptTransition::ExecIntent => Some((
-            AttemptPhase::Ready,
-            AttemptPhase::ExecIntent,
-            FLAG_EXEC_INTENT,
-        )),
-        AttemptTransition::GoConfirmed => Some((
-            AttemptPhase::ExecIntent,
-            AttemptPhase::GoConfirmed,
-            FLAG_GO_CONFIRMED,
-        )),
-        AttemptTransition::PausedObserved => Some((
-            AttemptPhase::GoConfirmed,
-            AttemptPhase::PausedObserved,
-            FLAG_PAUSED_OBSERVED,
-        )),
-        AttemptTransition::ResumeIntent => Some((
-            AttemptPhase::PausedObserved,
-            AttemptPhase::ResumeIntent,
-            FLAG_RESUME_INTENT,
-        )),
-        AttemptTransition::RunningConfirmed => Some((
-            AttemptPhase::ResumeIntent,
-            AttemptPhase::RunningConfirmed,
-            FLAG_RUNNING_CONFIRMED,
-        )),
-        _ => None,
-    };
-    if let Some((need, to, flag)) = linear {
+    if let Some((need, to, flag)) = linear_step(&tr) {
         if rec.phase != need {
             return Err(Refusal::Ledger);
         }
@@ -327,17 +385,11 @@ fn advance(
         (rec.flags, rec.phase) = (rec.flags | flag, to);
         return Ok(Some(1));
     }
-    advance_branch(rec, tr, reconciling)
-}
-
-fn advance_branch(
-    rec: &mut AttemptRecord,
-    tr: AttemptTransition,
-    reconciling: bool,
-) -> Result<Option<i64>> {
     let sf = rec.sticky_charge
+        || rec.foreign_member_evidence.is_some()
+        || rec.has_flag(FLAG_BIRTH_UNCERTAIN)
         || matches!(
-            rec.release_route,
+            rec.stop_route.or(rec.release_route),
             Some(ReleaseRouteKind::Force | ReleaseRouteKind::Recover)
         );
     match tr {
@@ -348,6 +400,7 @@ fn advance_branch(
             if rec.phase != AttemptPhase::SpawnIntent {
                 return Err(Refusal::Ledger);
             }
+            rec.flags |= FLAG_BIRTH_RECORDED;
             (rec.child_birth, rec.phase) = (Some(c), AttemptPhase::BirthRecorded);
         }
         AttemptTransition::BirthUncertain(c) => {
@@ -372,24 +425,9 @@ fn advance_branch(
                 return Err(Refusal::CleanupUnconfirmed);
             }
             rec.flags |= FLAG_STOP_INTENT;
-            (rec.release_route, rec.phase) = (Some(route), AttemptPhase::StopIntent);
+            (rec.stop_route, rec.release_route, rec.phase) =
+                (Some(route), Some(route), AttemptPhase::StopIntent);
         }
-        AttemptTransition::RecordForeignMember(_)
-        | AttemptTransition::Quarantine(_)
-        | AttemptTransition::MarkClosed(..)
-        | AttemptTransition::SettleRuntime(_) => return advance_terminal(rec, tr, reconciling, sf),
-        _ => return Err(Refusal::Ledger),
-    }
-    Ok(Some(1))
-}
-
-fn advance_terminal(
-    rec: &mut AttemptRecord,
-    tr: AttemptTransition,
-    reconciling: bool,
-    sticky_foreign: bool,
-) -> Result<Option<i64>> {
-    match tr {
         AttemptTransition::RecordForeignMember(ev) => {
             if ev.is_empty() || ev.len() > MAX_EVIDENCE {
                 return Err(Refusal::Ledger);
@@ -408,121 +446,37 @@ fn advance_terminal(
             (rec.sticky_charge, rec.disposition_code, rec.phase) =
                 (true, 3, AttemptPhase::Quarantined);
         }
-        AttemptTransition::MarkClosed(route, reap, ev) => {
-            if ev.is_empty()
-                || ev.len() > MAX_EVIDENCE
-                || reap == ReapEvidenceKind::Uncertain
-                || (!reconciling && (rec.phase != AttemptPhase::StopIntent || rec.sticky_charge))
-                || (route == ReleaseRouteKind::Graceful && sticky_foreign)
-            {
-                return Err(Refusal::CleanupUnconfirmed);
-            }
-            (
-                rec.release_route,
-                rec.reap_evidence,
-                rec.terminal_evidence,
-                rec.sticky_charge,
-                rec.phase,
-            ) = (
-                Some(route),
-                Some(reap),
-                Some(ev),
-                false,
-                AttemptPhase::Closed,
-            );
+        AttemptTransition::MarkClosed(route, reap, proof) => {
+            rec.validate_closure(route, reap, proof, reconciling, turned_over, sf)?;
+            rec.release_route = Some(route);
+            rec.reap_evidence = Some(reap);
+            rec.closure_proof = Some(proof);
+            (rec.sticky_charge, rec.phase) = (false, AttemptPhase::Closed);
         }
-        AttemptTransition::SettleRuntime(d) => {
-            if rec.phase != AttemptPhase::Closed
-                || rec.sticky_charge
-                || !matches!(
-                    rec.reap_evidence,
-                    Some(ReapEvidenceKind::NeverPlaced | ReapEvidenceKind::Reaped)
-                )
-            {
-                return Err(Refusal::CleanupUnconfirmed);
-            }
-            (rec.phase, rec.disposition_code) = match d {
-                Disposition::Released
-                    if rec.release_route == Some(ReleaseRouteKind::Graceful)
-                        && rec.foreign_member_evidence.is_none()
-                        && !rec.has_flag(FLAG_BIRTH_UNCERTAIN) =>
-                {
-                    (AttemptPhase::SettledReleased, 1)
-                }
-                Disposition::Dirty => (AttemptPhase::SettledDirty, 2),
-                _ => return Err(Refusal::CleanupUnconfirmed),
-            };
-            return Ok(None);
-        }
+        AttemptTransition::SettleRuntime(d) => return settle_runtime(rec, d),
         _ => return Err(Refusal::Ledger),
     }
     Ok(Some(1))
 }
 
-fn nonzero(ids: &[Id]) -> Result<()> {
-    ids.iter()
-        .all(|id| *id != [0; 16])
-        .then_some(())
-        .ok_or(Refusal::Binding)
-}
-
-fn validate_query(q: &ReplayQuery) -> Result<()> {
-    if q.principal.is_empty()
-        || q.principal.len() > 256
-        || !q.owner.eligible()
-        || q.subject.vm != q.boot.vm.vm_id
-        || q.subject.generation != q.boot.vm.generation
-    {
-        return Err(Refusal::Binding);
+fn settle_runtime(rec: &mut AttemptRecord, d: Disposition) -> Result<Option<i64>> {
+    let ready = rec.phase == AttemptPhase::Closed
+        && !rec.sticky_charge
+        && rec.closure_proof.is_some()
+        && rec.reap_consistent();
+    if !ready {
+        return Err(Refusal::CleanupUnconfirmed);
     }
-    nonzero(&[
-        q.installation,
-        q.owner.peer,
-        q.owner.session,
-        q.boot.vm.owner,
-        q.boot.vm.vm_id,
-        q.boot.vm.generation,
-        q.boot.vm.claim,
-        q.boot.boot_id,
-        q.subject.store,
-        q.subject.operation,
-        q.subject.phase,
-        q.subject.boot_nonce,
-    ])?;
-    encode_action(q.subject.action).map(|_| ())
-}
-
-fn validate_reserve(req: &ReserveAttempt) -> Result<()> {
-    validate_query(&req.query)?;
-    let c = req.charge;
-    if req.scope.owner != req.query.owner
-        || c.vcpus == 0
-        || c.memory_bytes == 0
-        || c.tasks == 0
-        || c.disk_bytes == 0
-        || c.inodes == 0
-        || req.run_epoch.epoch <= 0
-        || req.run_epoch.request.activity <= 0
-        || req.scope.policy_generation == 0
-        || req.endpoints.monitor == req.endpoints.guest
-        || req.run_epoch.request.operation != req.query.subject.operation
-        || req.run_epoch.request.boot != req.query.boot.boot_id
-    {
-        return Err(Refusal::Binding);
-    }
-    nonzero(&[
-        req.prep_operation,
-        req.run_epoch.request.worker,
-        req.run_epoch.request.transport,
-        req.scope.boot,
-        req.scope.enrollment,
-        req.scope.actor.id,
-        req.scope.issuer_epoch,
-        req.scope.writer_epoch,
-        req.leaf.file,
-        req.endpoints.monitor,
-        req.endpoints.guest,
-    ])
+    let clean = rec.release_route == Some(ReleaseRouteKind::Graceful)
+        && rec.stop_route == Some(ReleaseRouteKind::Graceful)
+        && rec.foreign_member_evidence.is_none()
+        && !rec.has_flag(FLAG_BIRTH_UNCERTAIN);
+    (rec.phase, rec.disposition_code) = match d {
+        Disposition::Released if clean => (AttemptPhase::SettledReleased, 1),
+        Disposition::Dirty => (AttemptPhase::SettledDirty, 2),
+        _ => return Err(Refusal::CleanupUnconfirmed),
+    };
+    Ok(None)
 }
 
 fn lookup_exact(db: &Connection, q: &ReplayQuery) -> Result<Option<AttemptRecord>> {
@@ -530,19 +484,15 @@ fn lookup_exact(db: &Connection, q: &ReplayQuery) -> Result<Option<AttemptRecord
         "{SELECT_SQL} WHERE installation=?1 AND (operation_id=?2 OR (vm_id=?3 AND generation=?4 AND boot_id=?5) OR boot_nonce=?6)"
     );
     let mut stmt = db.prepare(&sql).map_err(|_| Refusal::Ledger)?;
-    let rows = stmt
-        .query_map(
-            params![
-                q.installation,
-                q.subject.operation,
-                q.boot.vm.vm_id,
-                q.boot.vm.generation,
-                q.boot.boot_id,
-                q.subject.boot_nonce
-            ],
-            decode_row,
-        )
-        .map_err(|_| Refusal::Ledger)?;
+    let p = params![
+        q.installation,
+        q.subject.operation,
+        q.boot.vm.vm_id,
+        q.boot.vm.generation,
+        q.boot.boot_id,
+        q.subject.boot_nonce
+    ];
+    let rows = stmt.query_map(p, decode_row).map_err(|_| Refusal::Ledger)?;
     let mut found = None;
     for row in rows {
         let rec = row.map_err(|_| Refusal::Ledger)??;
@@ -551,9 +501,9 @@ fn lookup_exact(db: &Connection, q: &ReplayQuery) -> Result<Option<AttemptRecord
         }
         found = Some(rec);
     }
-    found.map_or(Ok(None), |rec| {
-        rec.matches_query(q)
-            .then_some(Some(rec))
+    found.map_or(Ok(None), |r| {
+        r.matches_query(q)
+            .then_some(Some(r))
             .ok_or(Refusal::Binding)
     })
 }
@@ -567,15 +517,60 @@ fn load_op(db: &Connection, inst: Id, op: Id) -> rusqlite::Result<Option<Attempt
 }
 
 fn decode_row(r: &Row<'_>) -> rusqlite::Result<Result<AttemptRecord>> {
-    let (rev, p, d, s, raw): (i64, i64, i64, i64, Vec<u8>) =
-        (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+    let c: (Id, String, Id, Id, Id, Id, Id) = (
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+    );
+    let m: (i64, i64, Option<i64>, i64, i64, i64) = (
+        r.get(7)?,
+        r.get(8)?,
+        r.get(9)?,
+        r.get(10)?,
+        r.get(11)?,
+        r.get(12)?,
+    );
+    let raw: Vec<u8> = r.get(13)?;
     Ok((|| {
-        let mut rec: AttemptRecord = serde_json::from_slice(&raw).map_err(|_| Refusal::Ledger)?;
-        rec.revision = rev;
+        let rec: AttemptRecord = serde_json::from_slice(&raw).map_err(|_| Refusal::Ledger)?;
+        let settled = matches!(
+            rec.phase,
+            AttemptPhase::SettledReleased | AttemptPhase::SettledDirty
+        );
+        let slot = (!settled).then_some(1);
+        let ids_ok = (
+            rec.installation,
+            &rec.principal,
+            rec.boot.vm.vm_id,
+            rec.boot.vm.generation,
+            rec.boot.boot_id,
+            rec.operation_id(),
+            rec.subject_meta.4,
+        ) == (c.0, &c.1, c.2, c.3, c.4, c.5, c.6);
+        let meta_ok = rec.revision == m.0
+            && rec.revision >= 1
+            && (
+                i64::from(rec.phase as u8),
+                slot,
+                i64::from(rec.disposition_code),
+                i64::from(rec.sticky_charge),
+                i64::from(rec.foreign_member_evidence.is_some()),
+            ) == (m.1, m.2, m.3, m.4, m.5);
+        let rel_ok = rec.phase != AttemptPhase::SettledReleased
+            || (rec.foreign_member_evidence.is_none()
+                && !rec.sticky_charge
+                && !rec.has_flag(FLAG_BIRTH_UNCERTAIN)
+                && rec.reap_consistent());
         if rec.v != 1
-            || i64::from(rec.phase as u8) != p
-            || i64::from(rec.disposition_code) != d
-            || i64::from(rec.sticky_charge) != s
+            || !ids_ok
+            || !meta_ok
+            || rec.flags & !ALL_KNOWN_FLAGS != 0
+            || rec.storage_writer_epoch <= 0
+            || !rel_ok
         {
             return Err(Refusal::Ledger);
         }
@@ -586,8 +581,7 @@ fn decode_row(r: &Row<'_>) -> rusqlite::Result<Result<AttemptRecord>> {
 
 fn encode_json(rec: &AttemptRecord) -> rusqlite::Result<Vec<u8>> {
     let raw = serde_json::to_vec(rec).map_err(|_| rusqlite::Error::InvalidQuery)?;
-    if raw.len() > MAX_RECORD_BYTES {
-        return Err(rusqlite::Error::InvalidQuery);
-    }
-    Ok(raw)
+    (raw.len() <= MAX_RECORD_BYTES)
+        .then_some(raw)
+        .ok_or(rusqlite::Error::InvalidQuery)
 }

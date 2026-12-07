@@ -281,5 +281,6 @@ mod native;
     any(target_env = "gnu", target_env = "musl")
 ))]
 pub(in crate::vm) use native::{
-    AttemptKey, ChildToken, EndpointObservationStage, InstalledIssuer, SpawnPolicy,
+    AttemptKey, ChildClosureReceipt, ChildToken, EndpointObservationStage, InstalledIssuer,
+    SpawnPolicy,
 };

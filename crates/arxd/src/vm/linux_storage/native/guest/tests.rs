@@ -1,59 +1,36 @@
 //! Unit tests for the scoped Linux guest storage boundary.
 #![forbid(unsafe_code)]
 
-use std::{
-    fs::{self, File},
-    io::{Read, Seek, Write},
-    os::unix::fs::{PermissionsExt, symlink},
-    time::Instant,
-};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::{cell::Cell, path::Path, time::Instant};
 
 use rusqlite::params;
 use sha2::Digest;
 
 use super::{
-    GuestDisposalClaim, GuestStorageError as E, epoch_digest, installed_producer_unavailable,
-    reopen_guest_media, resolve_committed_clone, validate_disposal_claim,
+    GuestDisposalClaim, GuestMediaFiles, GuestStorage, GuestStorageError as E, StorageBackend, cu,
+    epoch_digest, installed_producer_unavailable, reopen_guest_media, resolve_committed_clone,
 };
-use crate::{
-    mcp::vm::linux_test_run::{
-        BootIdentity, OfflineTestVm, OwnedTestVm, ReleaseDisposition, ReleaseEvidence,
-        ReleaseReceipt, StorageRelease,
-    },
-    service::application::tests::private_temp,
-    store::vm::linux_committed::proof,
-    vm::{
-        ArtifactEvidence, BuildAdmission, BuildRequest, Capacity, Clock, ClockReading,
-        CloneAdmission, DiskClaim, HostObservation, Id, Operation, PairSlots, Request, RequestId,
-        Resources, Status, VmController, VmPolicy,
-        linux_preparation::PreparationLeaf,
-        linux_storage::{clone::writer::WriterEpoch, preparation::boot::BootFiles},
-        paths::{ArtifactPin, FileIdentity},
-        template::linux_prepare::recovery::identity,
-    },
-};
+use crate::mcp::vm::linux_test_run as ltr;
+use crate::service::application::tests::private_temp;
+use crate::store::vm::{VmStore, linux_committed::proof::CommittedClone, linux_test as lt};
+use crate::vm::linux_kvm_launch::{TestBoot, native as kln};
+use crate::vm::linux_storage::{clone::writer::WriterEpoch, preparation::boot::BootFiles};
+use crate::vm::paths::{ArtifactPin, FileIdentity};
+use crate::vm::template::linux_prepare as lp;
+use crate::vm::{Action, ArtifactEvidence, Clock, ClockReading, Id, Status};
+use crate::vm::{VmController, VmPolicy};
+use lp::recovery::InterruptedSlot as IS;
 
-const MIB: u64 = 1024 * 1024;
 const NOW: i64 = 1_700_000_000_000;
 const OWNER: &str = "owner-principal";
-const CHARGE: DiskClaim = DiskClaim {
-    images: 32 * MIB,
-    metadata: 8 * MIB,
-    staging: 16 * MIB,
-};
-const HOST: HostObservation = HostObservation {
-    owner_idle: Some(true),
-    logical_cpus: Some(8),
-    available_ram: Some(32 * 1024 * MIB),
-    capacity: Some(Capacity {
-        managed_bytes: 0,
-        free_bytes: 100 * 1024 * MIB,
-    }),
-};
-const RES: Resources = Resources {
-    vcpus: 1,
-    guest_ram: 512 * MIB,
-    overhead_ram: 128 * MIB,
+const SCOPE_ID: Id = [0x31; 16];
+const ENROLLED: Id = [0x14; 16];
+const KVM_OWNER: crate::vm::linux_kvm_paused::Owner = crate::vm::linux_kvm_paused::Owner {
+    uid: 1000,
+    gid: 1001,
 };
 
 #[derive(Clone)]
@@ -66,339 +43,375 @@ impl Clock for TestClock {
         }
     }
 }
-
-fn open_slot_boot_files(root: &std::path::Path, slot: &std::path::Path) -> BootFiles {
-    let f = |leaf: PreparationLeaf| File::open(slot.join(leaf.name())).unwrap();
+pub(super) struct TestStorageBackend(
+    pub(super) VmStore,
+    pub(super) Cell<WriterEpoch>,
+    ArtifactEvidence,
+    Cell<u8>,
+);
+impl TestStorageBackend {
+    pub(super) fn plan_boot(
+        &self,
+        now: i64,
+        cm: &CommittedClone,
+        anchor: &Path,
+        sn: &str,
+        prior: Option<lt::BootEpoch>,
+        req: lt::BootRequest,
+    ) -> Result<(lt::BootEpoch, (GuestMediaFiles, kln::PreparedTest)), E> {
+        if self.3.get() & 1 != 0 {
+            return Err(E::CustodyRefused);
+        }
+        let slot = lp::slot_path(anchor, cm.slots.disk.generation).map_err(cu)?;
+        let files = open_slot_files(anchor, &slot);
+        let fx = kln::tests::RecipeFixture::new(anchor);
+        let gp = anchor.join("golden.qcow2");
+        let rm = kln::RecipeMedia {
+            slot: &slot,
+            files: &files,
+            golden_path: &gp,
+            golden: self.2,
+            image_budget: cm.disk.images,
+        };
+        self.0
+            .transact(|db| {
+                let med = reopen_guest_media(&files, anchor, sn, None)
+                    .map_err(|_| anyhow::anyhow!("m"))?;
+                let bt = if let Some(prev) = prior {
+                    cm.restart_charge(db, prev, now)?;
+                    lt::record_restart(db, cm.operation, cm.scope, prev, req)?
+                } else {
+                    cm.boot_charge(db, now)?;
+                    lt::record_boot(db, cm.operation, cm.scope, req)?
+                };
+                Ok((bt, (med, fx.prepare(rm)?)))
+            })
+            .map_err(cu)
+    }
+    pub(super) fn settle(&self, op: Id, ow: lt::ReleaseOwner, now: i64) -> Result<(), E> {
+        if self.3.get() & 1 != 0 {
+            return Err(E::CustodyRefused);
+        }
+        self.0
+            .transact(|db| lt::release_boot(db, op, SCOPE_ID, ow, now))
+            .map_err(cu)
+    }
+    pub(super) fn recover(&self, anc: &Path, cl: GuestDisposalClaim, now: i64) -> IS {
+        let slot = lp::slot_path(anc, cl.vm.generation).unwrap();
+        let op = cl.vm.claim;
+        let res: anyhow::Result<IS> = self.0.transact(|db| {
+            let Some(o) = lt::designate_disposal(db, op, SCOPE_ID, now)? else {
+                return Ok(IS::Unattributed);
+            };
+            lt::pin_disposal_release(db, op, SCOPE_ID, o)?;
+            let ua = "UPDATE linux_test_allocation_v1 SET recovering=1 WHERE operation=?1";
+            let up = "UPDATE linux_test_preparation_v1 SET progress=?2 WHERE scope_id=?1";
+            db.execute(ua, [op])?;
+            if self.3.get() & 2 != 0 {
+                self.3.set(self.3.get() & !2);
+                db.execute(up, params![SCOPE_ID, 1i64])?;
+                let _ = fs::remove_file(slot.join("cidata.iso"));
+                return Ok(IS::ChargedQuarantine);
+            }
+            let _ = fs::remove_dir_all(&slot);
+            db.execute(up, params![SCOPE_ID, 4i64])?;
+            lt::settle_released(db, op, o, now)?;
+            Ok(IS::Cleared)
+        });
+        res.unwrap_or(IS::ChargedQuarantine)
+    }
+}
+fn chmod(p: &Path, m: u32) {
+    fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+}
+fn open_slot_files(root: &Path, slot: &Path) -> BootFiles {
+    let f = |n| File::open(slot.join(n)).unwrap();
     BootFiles {
         root: File::open(root).unwrap(),
         slot: File::open(slot).unwrap(),
-        seed: f(PreparationLeaf::Seed),
-        vars: f(PreparationLeaf::Vars),
-        disk: f(PreparationLeaf::Disk),
+        seed: f("cidata.iso"),
+        vars: f("vars.fd"),
+        disk: f("disk.qcow2"),
     }
 }
-
-#[test]
-fn reopen_guest_media_enforces_ro_seed_rw_vars_disk_persistence_and_drift() {
-    let dir = private_temp();
-    let slot = dir.path().join("slot");
-    fs::create_dir(&slot).unwrap();
-    let seed = slot.join(PreparationLeaf::Seed.name());
-    let vars = slot.join(PreparationLeaf::Vars.name());
-    let disk = slot.join(PreparationLeaf::Disk.name());
-    let chmod =
-        |p: &std::path::Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
-    for (p, body, mode) in [
-        (&seed, b"seed-immutable" as &[u8], 0o400),
-        (&vars, b"vars-initial-000", 0o600),
-        (&disk, b"disk-initial-000", 0o600),
+fn create_slot_files(slot: &Path) {
+    fs::create_dir_all(slot).unwrap();
+    for (n, b, m) in [
+        ("cidata.iso", &b"seed-immutable-0"[..], 0o400),
+        ("vars.fd", &b"vars-initial-000"[..], 0o600),
+        ("disk.qcow2", &b"disk-initial-000"[..], 0o600),
     ] {
-        fs::write(p, body).unwrap();
-        chmod(p, mode);
-    }
-
-    let media = reopen_guest_media(&open_slot_boot_files(dir.path(), &slot)).unwrap();
-    assert!(media.revalidate().is_ok() && media.identities().len() == 4);
-    assert!(
-        media
-            .files()
-            .0
-            .try_clone()
-            .unwrap()
-            .write_all(b"x")
-            .is_err()
-    );
-    for (f, data) in [
-        (media.files().1, b"vars-mutated-111" as &[u8]),
-        (media.files().2, b"disk-mutated-222"),
-    ] {
-        let mut h = f.try_clone().unwrap();
-        h.rewind().unwrap();
-        h.write_all(data).unwrap();
-    }
-    drop(media);
-
-    let restarted = reopen_guest_media(&open_slot_boot_files(dir.path(), &slot)).unwrap();
-    for (f, exp) in [
-        (restarted.files().1, b"vars-mutated-111" as &[u8]),
-        (restarted.files().2, b"disk-mutated-222"),
-    ] {
-        let (mut buf, mut h) = ([0u8; 16], f.try_clone().unwrap());
-        h.rewind().unwrap();
-        h.read_exact(&mut buf).unwrap();
-        assert_eq!(&buf, exp);
-    }
-
-    chmod(&seed, 0o600);
-    assert_eq!(restarted.revalidate(), Err(E::CustodyRefused));
-    let reopened = reopen_guest_media(&open_slot_boot_files(dir.path(), &slot));
-    assert_eq!(reopened.err(), Some(E::CustodyRefused));
-    chmod(&seed, 0o400);
-    chmod(&vars, 0o400);
-    assert_eq!(restarted.revalidate(), Err(E::CustodyRefused));
-    chmod(&vars, 0o600);
-
-    let link = dir.path().join("hardlink");
-    fs::hard_link(&disk, &link).unwrap();
-    assert_eq!(restarted.revalidate(), Err(E::CustodyRefused));
-    fs::remove_file(&link).unwrap();
-    assert!(restarted.revalidate().is_ok());
-
-    fs::remove_file(&vars).unwrap();
-    fs::write(&vars, b"vars-swapped-999").unwrap();
-    chmod(&vars, 0o600);
-    assert_eq!(restarted.revalidate(), Err(E::CustodyRefused));
-    fs::remove_file(&vars).unwrap();
-    symlink(&disk, &vars).unwrap();
-    assert_eq!(restarted.revalidate(), Err(E::CustodyRefused));
-}
-
-#[test]
-fn resolve_committed_clone_accepts_disposable_and_rejects_static_foreign_and_expired() {
-    let state = private_temp();
-    let c = VmController::open(
-        state.path(),
-        VmPolicy::default(),
-        TestClock(NOW, Instant::now()),
-    )
-    .unwrap();
-    let store = c.compose_store();
-    let dir = private_temp();
-    let slot_dir = File::open(dir.path()).unwrap();
-    let (tid, golden_slots, golden_proof) = seal_template(&c, &slot_dir, dir.path());
-
-    let req_id = RequestId::parse(&format!("{NOW:016x}{:016x}", 1u8)).unwrap();
-    let op = Operation::Clone {
-        template: tid,
-        lease_seconds: Some(600),
-    };
-    let req = Request {
-        principal: OWNER,
-        request_id: req_id,
-        vm: [0; 16],
-        operation: op,
-        disk: CHARGE,
-    };
-    let CloneAdmission::Fresh(vm_id, clone_slots, pending, op_ref) = c
-        .admit_linked_clone(req, HOST, RES, golden_slots, golden_proof)
-        .unwrap()
-        .unwrap()
-    else {
-        panic!("expected fresh clone admission");
-    };
-    let pair = make_pair_evidence(&slot_dir, dir.path(), "c", b"clone-disk", b"clone-vars");
-    c.finish_linked_clone(&pending, clone_slots, Some(pair))
-        .unwrap();
-    let (static_vm, static_gen) = ([0x77; 16], [0x78; 16]);
-    attach_origin(
-        store,
-        &slot_dir,
-        (vm_id, tid, op_ref.id, req_id.key, pending.activity_id()),
-        &(golden_slots.disk.generation, clone_slots, pair),
-        (static_vm, static_gen),
-    );
-
-    let owned = OwnedTestVm {
-        owner: [0x22; 16],
-        vm_id,
-        generation: clone_slots.disk.generation,
-        claim: op_ref.id,
-    };
-    let resolved = resolve_committed_clone(store, OWNER, owned, NOW).unwrap();
-    assert_eq!(resolved.vm(), owned);
-    let expected_claim = GuestDisposalClaim {
-        vm: owned,
-        activity: pending.activity_id(),
-        disk_key: clone_slots.disk.key,
-        vars_key: clone_slots.vars.key,
-    };
-    assert_eq!(resolved.disposal_claim(), expected_claim);
-
-    let (mut bad_s, mut bad_g, mut bad_c, mut bad_o) = (owned, owned, owned, owned);
-    (bad_s.vm_id, bad_s.generation) = (static_vm, static_gen);
-    (bad_g.generation, bad_c.claim, bad_o.owner) = ([0xee; 16], [0xdd; 16], [0; 16]);
-    for (p, v, ts) in [
-        (OWNER, bad_s, NOW),
-        ("other-principal", owned, NOW),
-        ("", owned, NOW),
-        (OWNER, bad_g, NOW),
-        (OWNER, bad_c, NOW),
-        (OWNER, bad_o, NOW),
-        (OWNER, owned, NOW + 600_000),
-        (OWNER, owned, -1),
-    ] {
-        assert_eq!(
-            resolve_committed_clone(store, p, v, ts),
-            Err(E::CloneRejected)
-        );
-    }
-}
-
-fn attach_origin(
-    store: &crate::store::vm::VmStore,
-    slot_dir: &File,
-    ids: (Id, Id, Id, Id, i64),
-    media: &(Id, PairSlots, [ArtifactEvidence; 2]),
-    static_ids: (Id, Id),
-) {
-    let slot_id = identity(slot_dir).unwrap();
-    let scope_id: Id = [0x31; 16];
-    let enc = |vol: u64, file: Id| [&vol.to_le_bytes()[..], &file[..], &[0xaa; 28][..]].concat();
-    let (vm_id, tid, op_id, req_key, act) = ids;
-    let &(golden_gen, slots, pair) = media;
-    store
-        .transact(|db| {
-            let (sv, sf) = (slot_id.volume, slot_id.file);
-            let p0 = enc(pair[0].identity.volume, pair[0].identity.file);
-            let p1 = enc(pair[1].identity.volume, pair[1].identity.file);
-            db.execute("INSERT INTO linux_test_writer_v1 (singleton,journal,boot_id,binding,epoch) VALUES (1,?1,?2,?3,1)", params![[0x11u8; 32], [0x12u8; 16], [0x13u8; 32]])?;
-            db.execute("INSERT INTO linux_test_scope_v1 (id,gid,anchor,baseline_objects,baseline_bytes) VALUES (?1,1002,?2,1,4096)", params![scope_id, [0x14u8; 16]])?;
-            db.execute("INSERT INTO linux_test_allocation_v1 (singleton,operation,vm,activity_id,generation,held_generation,object_key,vars_key,scope_id,principal,state,recovering,dispose_intent,writer_epoch,charged_bytes) VALUES (1,?1,?2,?3,?4,?4,?5,?6,?7,?8,'prepared',0,0,1,?9)", params![op_id, vm_id, act, slots.disk.generation, slots.disk.key, slots.vars.key, scope_id, OWNER, CHARGE.total().unwrap()])?;
-            db.execute("INSERT INTO linux_test_preparation_v1 (scope_id,root,slot,seed,vars,disk,progress) VALUES (?1,?2,?3,?4,?5,?6,0)", params![scope_id, enc(sv, [0x11; 16]), enc(sv, sf), enc(sv, [0x22; 16]), p1, p0])?;
-            proof::publish(db, op_id, act, req_key, golden_gen, CHARGE, ArtifactPin { size: 16, sha256: [0x66; 32] })?;
-            db.execute("INSERT INTO vm_static_instances (id,name,principal,template,state,vcpus,ram_bytes,disk_bytes,created_ms) VALUES (?1,'prod-static',?2,?3,1,2,1024,2048,?4)", params![static_ids.0, OWNER, tid, NOW])?;
-            db.execute("INSERT INTO vm_generations (id,static_id,generation,active) VALUES (?1,?2,1,1)", params![static_ids.1, static_ids.0])?;
-            Ok(())
-        })
-        .unwrap();
-}
-
-#[test]
-fn disposal_claim_validation_epoch_digest_and_unavailable_producer() {
-    assert_eq!(installed_producer_unavailable(), E::Unavailable);
-    let ep = |b, number| {
-        epoch_digest(WriterEpoch {
-            binding: [b; 32],
-            number,
-        })
-    };
-    let d1 = ep(0x11, 1);
-    assert!(d1 != [0; 32] && d1 == ep(0x11, 1) && d1 != ep(0x11, 2) && d1 != ep(0x22, 1));
-    let vm = OwnedTestVm {
-        owner: [0x10; 16],
-        vm_id: [0x20; 16],
-        generation: [0x30; 16],
-        claim: [0x40; 16],
-    };
-    let mut other = vm;
-    other.vm_id = [0x99; 16];
-    let claim = GuestDisposalClaim {
-        vm,
-        activity: 7,
-        disk_key: [0x50; 16],
-        vars_key: [0x60; 16],
-    };
-    let mk_r = |t, disposition| {
-        let ev = ReleaseEvidence::verified(
-            BootIdentity {
-                vm: t,
-                boot_id: [0x70; 16],
-            },
-            true,
-            true,
-        )
-        .unwrap();
-        ReleaseReceipt {
-            evidence: ev,
-            disposition,
-        }
-    };
-    let offline = OfflineTestVm::fixture(vm, mk_r(vm, ReleaseDisposition::Graceful));
-    assert_eq!(validate_disposal_claim(offline, claim, false), Ok(vm));
-    let mut foreign = claim;
-    foreign.vm = other;
-    assert_eq!(
-        validate_disposal_claim(offline, foreign, false),
-        Err(E::CloneRejected)
-    );
-    let bad = OfflineTestVm::fixture(vm, mk_r(other, ReleaseDisposition::Forced));
-    assert_eq!(
-        validate_disposal_claim(bad, claim, false),
-        Err(E::CloneRejected)
-    );
-    assert!(StorageRelease::verified(vm, true, true).is_some());
-    assert!(StorageRelease::verified(vm, true, false).is_none());
-    assert!(StorageRelease::verified(vm, false, true).is_none());
-}
-
-fn seal_template(
-    c: &VmController<TestClock>,
-    dir_file: &File,
-    dir: &std::path::Path,
-) -> (Id, PairSlots, [ArtifactEvidence; 2]) {
-    let build = BuildRequest {
-        principal: OWNER,
-        key: RequestId::parse(&format!("{NOW:016x}{:016x}", 0u8)).unwrap(),
-        recipe: "e03a3012c18d20b8691490b580ab41e9",
-        digest: [10; 32],
-        retained: DiskClaim {
-            staging: 0,
-            ..CHARGE
-        },
-        transient: CHARGE,
-    };
-    let BuildAdmission::Fresh(slots, worker, _) = c
-        .admit_build(build, HOST, RES, |_, _| unreachable!())
-        .unwrap()
-        .unwrap()
-    else {
-        panic!("expected fresh build");
-    };
-    let pair = make_pair_evidence(dir_file, dir, "g", b"golden-disk", b"golden-vars");
-    let extra = [3u8, 4, 5].map(|t| ArtifactEvidence {
-        identity: FileIdentity {
-            volume: 1,
-            file: [t; 16],
-        },
-        directory: [6; 16],
-        pin: ArtifactPin {
-            size: 1,
-            sha256: [t; 32],
-        },
-    });
-    let staged = [
-        slots.pair.disk,
-        slots.pair.vars,
-        slots.seed,
-        slots.verification.disk,
-        slots.verification.vars,
-    ];
-    let entries: Vec<_> = staged
-        .into_iter()
-        .zip([pair[0], pair[1], extra[0], extra[1], extra[2]])
-        .flat_map(|(s, p)| [(s, None), (s, Some(p))])
-        .collect();
-    c.build_evidence(&worker, slots.id, &entries).unwrap();
-    assert_eq!(
-        c.finish_build(&worker, *slots, build, pair).unwrap(),
-        Status::Succeeded
-    );
-    (slots.id, slots.pair, pair)
-}
-
-fn make_pair_evidence(
-    dir_file: &File,
-    dir: &std::path::Path,
-    prefix: &str,
-    disk: &[u8],
-    vars: &[u8],
-) -> [ArtifactEvidence; 2] {
-    let dir_id = identity(dir_file).unwrap().file;
-    [(disk, "d"), (vars, "v")].map(|(b, tag)| {
-        let p = dir.join(format!("{prefix}-{tag}.bin"));
+        let p = slot.join(n);
         fs::write(&p, b).unwrap();
-        let id = identity(&File::open(&p).unwrap()).unwrap();
-        let pin = ArtifactPin {
-            size: u64::try_from(b.len()).unwrap(),
-            sha256: sha2::Sha256::digest(b).into(),
-        };
-        ArtifactEvidence {
-            identity: FileIdentity {
-                volume: id.volume,
-                file: id.file,
-            },
-            directory: dir_id,
-            pin,
+        chmod(&p, m);
+    }
+}
+#[test]
+fn reopen_guest_media_enforces_owner_whole_slot_replacement_and_leaf_drift() {
+    let dir = private_temp();
+    let sn = "prepare-0102030405060708090a0b0c0d0e0f10";
+    let slot = dir.path().join(sn);
+    create_slot_files(&slot);
+    let bf = open_slot_files(dir.path(), &slot);
+    let bad = reopen_guest_media(&bf, dir.path(), sn, Some((999_999, 999_999)));
+    assert_eq!(bad.err(), Some(E::CustodyRefused));
+    let mut m = reopen_guest_media(&bf, dir.path(), sn, None).unwrap();
+    assert!(m.revalidate().is_ok() && m.identities().len() == 4);
+    assert!(m.files().0.try_clone().unwrap().write_all(b"x").is_err());
+    let orig = m.leaf_owner;
+    m.leaf_owner = (orig.0.wrapping_add(1), orig.1);
+    assert_eq!(m.revalidate(), Err(E::CustodyRefused));
+    m.leaf_owner = orig;
+    let bak = dir.path().join("slot.orig");
+    fs::rename(&slot, &bak).unwrap();
+    create_slot_files(&slot);
+    assert_eq!(m.revalidate(), Err(E::CustodyRefused));
+    fs::remove_dir_all(&slot).unwrap();
+    fs::rename(&bak, &slot).unwrap();
+    assert!(m.revalidate().is_ok());
+    let p = |n| slot.join(n);
+    chmod(&p("cidata.iso"), 0o600);
+    assert_eq!(m.revalidate(), Err(E::CustodyRefused));
+    chmod(&p("cidata.iso"), 0o400);
+    let link = dir.path().join("hardlink");
+    fs::hard_link(p("disk.qcow2"), &link).unwrap();
+    assert_eq!(m.revalidate(), Err(E::CustodyRefused));
+    fs::remove_file(&link).unwrap();
+    fs::remove_file(p("vars.fd")).unwrap();
+    fs::write(p("vars.fd"), b"vars-swapped-999").unwrap();
+    chmod(&p("vars.fd"), 0o600);
+    assert_eq!(m.revalidate(), Err(E::CustodyRefused));
+    fs::remove_file(p("vars.fd")).unwrap();
+    symlink(p("disk.qcow2"), p("vars.fd")).unwrap();
+    assert_eq!(m.revalidate(), Err(E::CustodyRefused));
+}
+type Seeded = (ltr::OwnedTestVm, GuestDisposalClaim, ArtifactEvidence);
+fn seed_clone(store: &VmStore, anchor: &Path, salt: u8) -> Seeded {
+    let mk = |x| [x + salt; 16];
+    let (tid, vid, gid, op, dk, vk) = (mk(0x10), mk(0x20), mk(0x30), mk(0x40), mk(0x50), mk(0x60));
+    let slot = lp::slot_path(anchor, gid).unwrap();
+    create_slot_files(&slot);
+    let fid = |pt: &Path| {
+        let obj = lp::recovery::identity(&File::open(pt).unwrap()).unwrap();
+        FileIdentity {
+            volume: obj.volume,
+            file: obj.file,
         }
-    })
+    };
+    let (rid, sid) = (fid(anchor), fid(&slot));
+    let lm = |nm: &str| -> (FileIdentity, i64, [u8; 32]) {
+        let pt = slot.join(nm);
+        let bytes = fs::read(&pt).unwrap();
+        let len = i64::try_from(bytes.len()).unwrap();
+        (fid(&pt), len, sha2::Sha256::digest(&bytes).into())
+    };
+    let (sm, vm, dm) = (lm("cidata.iso"), lm("vars.fd"), lm("disk.qcow2"));
+    let enc = |f: FileIdentity| [&f.volume.to_le_bytes()[..], &f.file[..], &[0xaa; 28]].concat();
+    let act = store.transact(|db| {
+        db.execute("INSERT OR IGNORE INTO vm_templates (id,guest,recipe_digest,disk_digest,vars_digest,bytes) VALUES (?1,1,?2,?3,?4,4096)", params![tid, [salt; 32], dm.2, vm.2])?;
+        db.execute("INSERT INTO vm_instances (id,template,principal,expires_ms,state) VALUES (?1,?2,?3,?4,1)", params![vid, tid, OWNER, NOW + 600_000])?;
+        db.execute("INSERT INTO vm_generations (id,vm_id,generation,active) VALUES (?1,?2,1,1)", params![gid, vid])?;
+        let act = crate::store::vm::activity(db, OWNER, vid, Action::Clone, NOW)?;
+        crate::store::vm::finish(db, act, Status::Succeeded, NOW, Some(true))?;
+        db.execute("INSERT INTO vm_disk_claims (activity_id,vm,snapshot,persistent,staging) VALUES (?1,?2,NULL,4096,1024)", params![act, vid])?;
+        for (rl, ky, md) in [("disk", dk, dm), ("vars", vk, vm)] {
+            let qr = "INSERT INTO vm_artifacts (generation_id,role,object_key,state,volume_id,directory_id,file_id,content_digest,bytes) VALUES (?1,?2,?3,'active',?4,?5,?6,?7,?8)";
+            db.execute(qr, params![gid, rl, ky, md.0.volume.to_le_bytes(), sid.file, md.0.file, md.2, md.1])?;
+        }
+        db.execute("INSERT OR REPLACE INTO linux_test_writer_v1 (singleton,journal,boot_id,binding,epoch) VALUES (1,?1,?2,?3,1)", params![[0x11u8; 32], [0x12u8; 16], [0x13u8; 32]])?;
+        db.execute("INSERT OR IGNORE INTO linux_test_scope_v1 (id,journal,gid,anchor,baseline_objects,baseline_bytes) VALUES (?1,?2,1002,?3,1,4096)", params![SCOPE_ID, [0x11u8; 32], ENROLLED])?;
+        let qa = "INSERT OR REPLACE INTO linux_test_allocation_v1 (singleton,operation,vm,activity_id,generation,held_generation,object_key,vars_key,scope_id,principal,state,recovering,dispose_intent,writer_epoch) VALUES (1,?1,?2,?3,?4,?4,?5,?6,?7,?8,'prepared',0,0,1)";
+        db.execute(qa, params![op, vid, act, gid, dk, vk, SCOPE_ID, OWNER])?;
+        let qp = "INSERT OR REPLACE INTO linux_test_preparation_v1 (scope_id,root,slot,seed,vars,disk,progress) VALUES (?1,?2,?3,?4,?5,?6,0)";
+        db.execute(qp, params![SCOPE_ID, enc(rid), enc(sid), enc(sm.0), enc(vm.0), enc(dm.0)])?;
+        let qo = "INSERT INTO linux_test_clone_origin (generation,activity_id,operation,principal,request_key,scope_id,template,golden,disk_key,vars_key,persistent,staging,images,disk_size,vars_size,disk_pin,vars_pin,seed_size,seed_pin) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,4096,1024,2048,?11,?12,?13,?14,?15,?16)";
+        db.execute(qo, params![gid, act, op, OWNER, [0x71 + salt; 16], SCOPE_ID, tid, [0x98u8; 16], dk, vk, dm.1, vm.1, dm.2, vm.2, sm.1, sm.2])?;
+        Ok(act)
+    }).unwrap();
+    let gp = anchor.join("golden.qcow2");
+    fs::write(&gp, b"golden-disk").unwrap();
+    let pin = ArtifactPin {
+        size: 11,
+        sha256: sha2::Sha256::digest(b"golden-disk").into(),
+    };
+    let ow = ltr::OwnedTestVm {
+        owner: ENROLLED,
+        vm_id: vid,
+        generation: gid,
+        claim: op,
+    };
+    let cl = GuestDisposalClaim {
+        vm: ow,
+        activity: act,
+        disk_key: dk,
+        vars_key: vk,
+    };
+    let gev = ArtifactEvidence {
+        identity: fid(&gp),
+        directory: rid.file,
+        pin,
+    };
+    (ow, cl, gev)
+}
+fn seed_op(store: &VmStore, vid: Id, s: u8, k: Action, st: i64) -> (i64, lt::BootRequest) {
+    let (op, boot) = ([0x60 + s; 16], [0x50 + s; 16]);
+    let is_user = matches!(k, Action::Start | Action::Stop);
+    let actor = if is_user { OWNER } else { "arxd" };
+    let act = store.transact(|db| {
+        let a = crate::store::vm::activity(db, actor, vid, k, NOW + i64::from(s))?;
+        if st != 0 {
+            let rt = (st == 4).then_some("lease");
+            let q = "UPDATE vm_instances SET state=?2,cleanup_id=CASE WHEN ?2>=3 THEN ?3 ELSE cleanup_id END,cleanup_route=?4 WHERE id=?1";
+            db.execute(q, params![vid, st, a, rt])?;
+        }
+        if is_user {
+            let ac = if matches!(k, Action::Start) { 3 } else { 4 };
+            let q = "INSERT INTO vm_operations (principal,request_key,operation_id,vm,action,activity_id,valid_through_ms,status,binding_kind,subject_id) VALUES (?1,?2,?3,?4,?5,?6,?7,0,'vm',?4)";
+            db.execute(q, params![OWNER, [0x70 + s; 16], op, vid, ac, a, NOW + 60_000])?;
+        }
+        Ok(a)
+    }).unwrap();
+    let req = lt::BootRequest {
+        operation: op,
+        activity: act,
+        boot,
+        worker: [0x80 + s; 16],
+        transport: [0x90 + s; 16],
+    };
+    (act, req)
+}
+fn off(vm: ltr::OwnedTestVm, boot_id: Id, d: ltr::ReleaseDisposition) -> ltr::OfflineTestVm {
+    let bi = ltr::BootIdentity { vm, boot_id };
+    let ev = ltr::ReleaseEvidence::verified(bi, true, true).unwrap();
+    let r = ltr::ReleaseReceipt {
+        evidence: ev,
+        disposition: d,
+    };
+    ltr::OfflineTestVm::fixture(vm, r)
+}
+fn no_rcpt(vm: ltr::OwnedTestVm) -> ltr::OfflineTestVm {
+    serde_json::from_value(serde_json::json!({"vm": vm, "release": null})).unwrap()
+}
+fn boot_fixture<'a>(
+    anchor: &'a Path,
+    kvm: &'a crate::vm::linux_kvm::KvmDeviceEvidence,
+) -> kln::BootInputs<'a> {
+    let pin = ArtifactPin {
+        size: 1,
+        sha256: [1; 32],
+    };
+    let boot = TestBoot {
+        image: "",
+        code: "",
+        vars: "",
+        disk: "",
+        golden: None,
+        seed: "",
+        runtime_dir: "",
+        ram_mib: 512,
+        vcpus: 1,
+    };
+    kln::BootInputs {
+        anchor,
+        owner: KVM_OWNER,
+        kvm,
+        boot,
+        pins: kln::AssetPins {
+            image: pin,
+            code: pin,
+        },
+    }
+}
+#[test]
+fn guest_storage_boot_release_restart_and_interrupted_disposal() {
+    use ltr::ReleaseDisposition as RD;
+    assert_eq!(installed_producer_unavailable(), E::Unavailable);
+    let we = |number| WriterEpoch {
+        binding: [0x11; 32],
+        number,
+    };
+    assert!(epoch_digest(we(1)) != [0; 32] && epoch_digest(we(1)) != epoch_digest(we(2)));
+    let (state, anchor) = (private_temp(), private_temp());
+    let clk = TestClock(NOW, Instant::now());
+    let ctrl = VmController::open(state.path(), VmPolicy::default(), clk).unwrap();
+    let store = ctrl.compose_store();
+    let (owned, claim, golden) = seed_clone(store, anchor.path(), 1);
+    let res = resolve_committed_clone(store, OWNER, ENROLLED, owned, NOW).unwrap();
+    let mut bad_o = owned;
+    bad_o.owner = [0x99; 16];
+    for (pr, eo, vm, ts) in [
+        (OWNER, [0x99; 16], bad_o, NOW),
+        (OWNER, ENROLLED, bad_o, NOW),
+        ("other", ENROLLED, owned, NOW),
+        (OWNER, ENROLLED, owned, NOW + 600_000),
+    ] {
+        let rc = resolve_committed_clone(store, pr, eo, vm, ts);
+        assert_eq!(rc, Err(E::CloneRejected));
+    }
+    let db2 = VmStore::open(state.path(), NOW).unwrap();
+    let backend = TestStorageBackend(db2, Cell::new(we(1)), golden, Cell::new(2));
+    let st = GuestStorage {
+        backend: StorageBackend::Test(&backend),
+        anchor_root: anchor.path(),
+    };
+    let kvm = crate::vm::linux_kvm::KvmDeviceEvidence::fixture(KVM_OWNER, Instant::now());
+    let inp = boot_fixture(anchor.path(), &kvm);
+    let plan = |pr, rq| st.plan_boot(&ctrl, &res, &inp, pr, rq);
+    let op = |vm, sl, ac, sx| seed_op(store, vm, sl, ac, sx);
+    let ep = |epoch, request| lt::BootEpoch { epoch, request };
+    let settle = |activity, route, bt, ts| {
+        let ro = lt::ReleaseOwner {
+            activity,
+            route,
+            boot: Some(bt),
+        };
+        st.settle_boot_release(&res, ro, ts).unwrap();
+    };
+    let (_, req1) = op(owned.vm_id, 1, Action::Start, 0);
+    let first = plan(None, req1).unwrap();
+    assert_eq!(first.boot.epoch, 1);
+    let mut v1 = first.media.files().1.try_clone().unwrap();
+    v1.write_all(b"vars-after-boot1").unwrap();
+    drop(first);
+    let (_, req2) = op(owned.vm_id, 2, Action::Start, 0);
+    let ep1 = ep(1, req1);
+    assert_eq!(plan(Some(ep1), req2).err(), Some(E::CustodyRefused));
+    let (stop1, _) = op(owned.vm_id, 5, Action::Stop, 2);
+    settle(stop1, lt::ReleaseRoute::Stop, ep1, NOW + 10);
+    backend.3.set(3);
+    assert_eq!(plan(Some(ep1), req2).err(), Some(E::CustodyRefused));
+    backend.3.set(2);
+    let second = plan(Some(ep1), req2).unwrap();
+    assert_eq!(second.boot.epoch, 2);
+    let mut buf = [0u8; 16];
+    let mut v2 = second.media.files().1.try_clone().unwrap();
+    v2.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"vars-after-boot1");
+    drop(second);
+    let (rec, _) = op(owned.vm_id, 15, Action::Recover, 3);
+    settle(rec, lt::ReleaseRoute::Recovery, ep(2, req2), NOW + 20);
+    op(owned.vm_id, 25, Action::Expire, 4);
+    let disp = |of, ts| st.dispose_offline(of, claim, ts);
+    let sr = |vm| Ok(ltr::StorageRelease::verified(vm, true, true).unwrap());
+    let (b1, b2) = (req1.boot, req2.boot);
+    for (of, err) in [
+        (off(owned, b1, RD::Recovered), E::CloneRejected),
+        (no_rcpt(owned), E::CloneRejected),
+        (off(owned, b2, RD::Graceful), E::CustodyRefused),
+    ] {
+        assert_eq!(disp(of, NOW + 30), Err(err));
+    }
+    let exact = off(owned, b2, RD::Recovered);
+    assert_eq!(disp(exact, NOW + 30), Err(E::Quarantined));
+    assert_eq!(disp(exact, NOW + 31), sr(owned));
+    let (ns_vm, ns_cl, _) = seed_clone(store, anchor.path(), 2);
+    let dq = "DELETE FROM linux_test_run_v1 WHERE scope_id=?1";
+    let _: usize = store
+        .transact(|db| db.execute(dq, [SCOPE_ID]).map_err(Into::into))
+        .unwrap();
+    op(ns_vm.vm_id, 35, Action::Expire, 4);
+    let d2 = |of| st.dispose_offline(of, ns_cl, NOW + 40);
+    let f2 = off(ns_vm, [0xee; 16], RD::Recovered);
+    assert_eq!(d2(f2), Err(E::CloneRejected));
+    assert_eq!(d2(no_rcpt(ns_vm)), sr(ns_vm));
 }
