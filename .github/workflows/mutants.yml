@@ -67,6 +67,7 @@ on:
           - guest-compose-engine-invocations
           - guest-compose-wire-decode
           - guest-static-origin
+          - guest-fixture-probe
 permissions:
   contents: read
 concurrency:
