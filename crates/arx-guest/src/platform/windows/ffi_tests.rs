@@ -113,15 +113,17 @@ fn native_path_query_returns_the_current_executable() {
 
 #[test]
 fn successful_token_open_with_invalid_output_is_refused() {
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    // Only a failure in the native open may surface ERROR_NO_TOKEN. A failure
+    // to adopt its result is always treated as refusal, even with that error.
+    let absent = || io::Error::from_raw_os_error(ERROR_NO_TOKEN.cast_signed());
+    let error = opened_token(Ok(()), || Err(absent())).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(error.raw_os_error(), None);
 
-    for raw in [null_mut(), INVALID_HANDLE_VALUE] {
-        let error = opened_token(Ok(()), raw).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(error.raw_os_error(), None);
-    }
-    let absent = io::Error::from_raw_os_error(ERROR_NO_TOKEN.cast_signed());
-    let error = opened_token(Err(absent), null_mut()).unwrap_err();
+    let error = opened_token(Err(absent()), || {
+        panic!("failed opens cannot transfer ownership")
+    })
+    .unwrap_err();
     assert_eq!(error.raw_os_error(), Some(ERROR_NO_TOKEN.cast_signed()));
 }
 
@@ -148,17 +150,17 @@ fn token_query_respects_requested_and_allocated_buffer_sizes() {
 
 #[test]
 fn linked_token_query_distinguishes_failure_from_all_success_outputs() {
-    use std::os::windows::io::IntoRawHandle;
-    use windows_sys::Win32::Foundation::{CompareObjectHandles, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::CompareObjectHandles;
 
     let source = open_token(TokenSource::CurrentProcess, TOKEN_DUPLICATE).unwrap();
-    let mut linked = TOKEN_LINKED_TOKEN::default();
+    let mut linked = None;
     let error = token_information(&source, TokenOutput::Linked(&mut linked), &mut 0).unwrap_err();
     assert_eq!(
         error.raw_os_error(),
         Some(ERROR_ACCESS_DENIED.cast_signed())
     );
-    check_linked_token(&Err(error), linked).unwrap();
+    assert!(linked.is_none());
+    check_linked_token(Err(error)).unwrap();
 
     // Use a private token and retain a second handle to that same kernel
     // object. Even if the raw handle slot is reused, the new object cannot
@@ -168,17 +170,14 @@ fn linked_token_query_distinguishes_failure_from_all_success_outputs() {
     // table and can reject a closed slot without dereferencing or owning it.
     let refers_to_token = |raw| unsafe { CompareObjectHandles(raw, observer.as_raw_handle()) != 0 };
     let returned = observer.try_clone().unwrap();
-    assert!(refers_to_token(returned.as_raw_handle()));
-    let raw = returned.into_raw_handle();
-    let error = check_linked_token(&Ok(()), TOKEN_LINKED_TOKEN { LinkedToken: raw }).unwrap_err();
+    let raw = returned.as_raw_handle();
+    assert!(refers_to_token(raw));
+    let error = check_linked_token(Ok(Some(returned))).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert!(!refers_to_token(raw));
 
-    for raw in [null_mut(), INVALID_HANDLE_VALUE] {
-        let error =
-            check_linked_token(&Ok(()), TOKEN_LINKED_TOKEN { LinkedToken: raw }).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-    }
+    let error = check_linked_token(Ok(None)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
 }
 
 #[test]

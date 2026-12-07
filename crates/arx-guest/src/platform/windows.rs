@@ -203,8 +203,8 @@ fn open_token(source: TokenSource<'_>, access: u32) -> io::Result<OwnedHandle> {
     let mut raw = null_mut();
     // SAFETY: inputs are live borrowed handles or current pseudo handles. All
     // operations write one owned token handle to the initialized slot on success.
-    let result = succeeded(unsafe {
-        match source {
+    unsafe {
+        let result = succeeded(match source {
             TokenSource::CurrentProcess => {
                 OpenProcessToken(GetCurrentProcess(), access, &raw mut raw)
             }
@@ -225,16 +225,19 @@ fn open_token(source: TokenSource<'_>, access: u32) -> io::Result<OwnedHandle> {
                 TokenImpersonation,
                 &raw mut raw,
             ),
-        }
-    });
-    opened_token(result, raw)
+        });
+        opened_token(result, || handle(raw))
+    }
 }
 
-fn opened_token(result: io::Result<()>, raw: HANDLE) -> io::Result<OwnedHandle> {
+fn opened_token(
+    result: io::Result<()>,
+    adopt: impl FnOnce() -> io::Result<OwnedHandle>,
+) -> io::Result<OwnedHandle> {
     result?;
     // Only a failed native open may report ERROR_NO_TOKEN. If it succeeded
     // with an invalid output, reject it independently of the last error.
-    handle(raw).map_err(|_| refused())
+    adopt().map_err(|_| refused())
 }
 
 #[derive(Clone, Copy)]
@@ -260,7 +263,7 @@ enum TokenOutput<'a> {
     Size(TokenBufferClass),
     Buffer(TokenBufferClass, &'a mut Vec<usize>),
     Dword(TokenDwordClass, &'a mut u32),
-    Linked(&'a mut TOKEN_LINKED_TOKEN),
+    Linked(&'a mut Option<OwnedHandle>),
 }
 
 fn token_information(
@@ -268,8 +271,9 @@ fn token_information(
     output: TokenOutput<'_>,
     bytes: &mut u32,
 ) -> io::Result<()> {
-    let (class, out, capacity) = match output {
-        TokenOutput::Size(class) => (class as TOKEN_INFORMATION_CLASS, null_mut(), 0),
+    let mut raw_linked = TOKEN_LINKED_TOKEN::default();
+    let (class, out, capacity, linked_output) = match output {
+        TokenOutput::Size(class) => (class as TOKEN_INFORMATION_CLASS, null_mut(), 0, None),
         TokenOutput::Buffer(class, buffer) => {
             // Honor the queried size without letting it exceed the backing
             // buffer. Returned fields can point into the original allocation.
@@ -278,24 +282,40 @@ fn token_information(
                 class as TOKEN_INFORMATION_CLASS,
                 buffer.as_mut_ptr().cast(),
                 capacity,
+                None,
             )
         }
         TokenOutput::Dword(class, value) => (
             class as TOKEN_INFORMATION_CLASS,
             std::ptr::from_mut(value).cast(),
             size_of::<u32>(),
+            None,
         ),
         TokenOutput::Linked(value) => (
             TokenLinkedToken,
-            std::ptr::from_mut(value).cast(),
+            (&raw mut raw_linked).cast(),
             size_of::<TOKEN_LINKED_TOKEN>(),
+            Some(value),
         ),
     };
     let capacity = u32::try_from(capacity).expect("token buffer size fits in u32");
     // SAFETY: each output supplies aligned writable storage of its declared
     // size, or a null pointer and zero capacity for a size query. The handle and
-    // all outputs remain live until Win32 returns.
-    succeeded(unsafe { GetTokenInformation(token.as_raw_handle(), class, out, capacity, bytes) })
+    // all outputs remain live until Win32 returns. A successful TokenLinkedToken
+    // query transfers ownership of the returned handle to this call site.
+    unsafe {
+        succeeded(GetTokenInformation(
+            token.as_raw_handle(),
+            class,
+            out,
+            capacity,
+            bytes,
+        ))?;
+        if let Some(owner) = linked_output {
+            *owner = handle(raw_linked.LinkedToken).ok();
+        }
+    }
+    Ok(())
 }
 
 fn token_buffer(token: &OwnedHandle, class: TokenBufferClass) -> io::Result<Vec<usize>> {
@@ -579,19 +599,21 @@ fn no_linked_token(token: &OwnedHandle) -> io::Result<()> {
         token,
         TokenDwordClass::ElevationType,
     )?))?;
-    let mut linked = TOKEN_LINKED_TOKEN::default();
+    let mut linked = None;
     let query = token_information(token, TokenOutput::Linked(&mut linked), &mut 0);
-    check_linked_token(&query, linked)
+    check_linked_token(query.map(|()| linked))
 }
 
-fn check_linked_token(query: &io::Result<()>, linked: TOKEN_LINKED_TOKEN) -> io::Result<()> {
-    // Failure codes vary by token origin. Success always refuses, while
-    // ownership of a valid output still transfers back from Windows.
-    if query.is_err() {
-        return Ok(());
+fn check_linked_token(query: io::Result<Option<OwnedHandle>>) -> io::Result<()> {
+    // Failure codes vary by token origin. Any success refuses and releases
+    // the returned handle when present.
+    match query {
+        Ok(linked) => {
+            drop(linked);
+            Err(refused())
+        }
+        Err(_) => Ok(()),
     }
-    drop(handle(linked.LinkedToken).map_err(|_| refused())?);
-    Err(refused())
 }
 
 /// Groups that become deny-only in every script token. `CreateRestrictedToken`
@@ -919,7 +941,7 @@ fn protect_parent(token: &OwnedHandle, authority: &OwnedHandle) -> io::Result<()
         ] {
             // SAFETY: the current process keeps this PID live. Success
             // returns a new non-inheritable handle for the probe to own.
-            denied(handle(unsafe { OpenProcess(access, 0, pid) }))?;
+            denied(unsafe { handle(OpenProcess(access, 0, pid)) })?;
         }
         denied(open_token(TokenSource::CurrentProcess, TOKEN_DUPLICATE))?;
         denied(open_token(

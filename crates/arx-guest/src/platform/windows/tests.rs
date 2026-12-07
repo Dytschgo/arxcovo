@@ -19,7 +19,7 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         CREATE_NEW, CreateFileW, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OVERLAPPED,
-        FILE_SHARE_DELETE, OPEN_EXISTING, SYNCHRONIZE, WriteFile,
+        FILE_SHARE_DELETE, SYNCHRONIZE, WriteFile,
     },
     System::{
         JobObjects::{JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList},
@@ -84,8 +84,9 @@ impl Drop for TestRoot {
 
 fn open_signal_event(name: &str) -> OwnedHandle {
     let name = wide(name);
-    // SAFETY: the event name is NUL-terminated and remains live during the call.
-    handle(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) }).unwrap()
+    // SAFETY: the event name is NUL-terminated and lives through the call.
+    // On success OpenEventW transfers a new owned handle.
+    unsafe { handle(OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr())) }.unwrap()
 }
 
 #[test]
