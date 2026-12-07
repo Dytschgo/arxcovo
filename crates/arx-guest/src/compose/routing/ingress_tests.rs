@@ -331,16 +331,22 @@ mod service_name {
 mod nginx {
     use super::*;
 
+    /// A controller step the fake can be told to fail.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Step {
+        Read,
+        Write,
+        Validate,
+        Activate,
+        Reload,
+        Restore,
+    }
+
     #[derive(Debug, Default)]
     struct Recording {
         active: Option<String>,
         staging: Option<String>,
-        read_fails: bool,
-        write_fails: bool,
-        validate_ok: bool,
-        activate_fails: bool,
-        reload_ok: bool,
-        restore_fails: bool,
+        failing: Vec<Step>,
         events: Vec<String>,
         commands: Vec<Vec<String>>,
         restored: Vec<Option<String>>,
@@ -350,16 +356,18 @@ mod nginx {
         fn new(active: Option<&str>) -> Self {
             Self {
                 active: active.map(str::to_owned),
-                validate_ok: true,
-                reload_ok: true,
                 ..Self::default()
             }
+        }
+
+        fn fails(&self, step: Step) -> bool {
+            self.failing.contains(&step)
         }
     }
 
     impl NginxController for Recording {
         fn read_active(&self) -> Result<Option<String>, NginxError> {
-            if self.read_fails {
+            if self.fails(Step::Read) {
                 return Err(NginxError::ReadActiveFailed);
             }
             Ok(self.active.clone())
@@ -367,7 +375,7 @@ mod nginx {
 
         fn write_staging(&mut self, config: &str) -> Result<(), NginxError> {
             self.events.push("write_staging".into());
-            if self.write_fails {
+            if self.fails(Step::Write) {
                 // A controller may report any variant; the caller pins it.
                 return Err(NginxError::ActivateFailed);
             }
@@ -385,9 +393,9 @@ mod nginx {
             self.commands
                 .push(argv.iter().map(|arg| (*arg).to_owned()).collect());
             if argv == nginx_validate_argv() {
-                self.validate_ok
+                !self.fails(Step::Validate)
             } else if argv == nginx_reload_argv() {
-                self.reload_ok
+                !self.fails(Step::Reload)
             } else {
                 false
             }
@@ -395,7 +403,7 @@ mod nginx {
 
         fn activate_staging(&mut self) -> Result<(), NginxError> {
             self.events.push("activate_staging".into());
-            if self.activate_fails {
+            if self.fails(Step::Activate) {
                 return Err(NginxError::ActivateFailed);
             }
             self.active = Some(self.staging.take().ok_or(NginxError::ActivateFailed)?);
@@ -405,7 +413,7 @@ mod nginx {
         fn restore_active(&mut self, previous: Option<&str>) -> Result<(), NginxError> {
             self.events.push("restore_active".into());
             self.restored.push(previous.map(str::to_owned));
-            if self.restore_fails {
+            if self.fails(Step::Restore) {
                 return Err(NginxError::RollbackFailed);
             }
             self.active = previous.map(str::to_owned);
@@ -484,7 +492,7 @@ mod nginx {
     #[test]
     fn unreadable_active_config_stops_before_staging_or_commands() {
         let mut fake = Recording::new(Some("prior-config"));
-        fake.read_fails = true;
+        fake.failing = vec![Step::Read];
         assert_eq!(
             apply_nginx_config(&table(), &mut fake),
             Err(NginxError::ReadActiveFailed)
@@ -496,7 +504,7 @@ mod nginx {
     #[test]
     fn staging_write_failure_reports_stage_failure_and_runs_nothing() {
         let mut fake = Recording::new(Some("prior-config"));
-        fake.write_fails = true;
+        fake.failing = vec![Step::Write];
         assert_eq!(
             apply_nginx_config(&table(), &mut fake),
             Err(NginxError::StageWriteFailed)
@@ -509,7 +517,7 @@ mod nginx {
     #[test]
     fn validation_failure_removes_staging_keeps_active_and_never_reloads() {
         let mut fake = Recording::new(Some("prior-config"));
-        fake.validate_ok = false;
+        fake.failing = vec![Step::Validate];
         assert_eq!(
             apply_nginx_config(&table(), &mut fake),
             Err(NginxError::ValidationFailed)
@@ -530,7 +538,7 @@ mod nginx {
     #[test]
     fn activation_failure_removes_staging_and_never_reloads() {
         let mut fake = Recording::new(Some("prior-config"));
-        fake.activate_fails = true;
+        fake.failing = vec![Step::Activate];
         assert_eq!(
             apply_nginx_config(&table(), &mut fake),
             Err(NginxError::ActivateFailed)
@@ -552,7 +560,7 @@ mod nginx {
     #[test]
     fn reload_failure_restores_the_prior_config() {
         let mut fake = Recording::new(Some("prior-config"));
-        fake.reload_ok = false;
+        fake.failing = vec![Step::Reload];
         assert_eq!(
             apply_nginx_config(&table(), &mut fake),
             Err(NginxError::ReloadFailed)
@@ -574,7 +582,7 @@ mod nginx {
     #[test]
     fn reload_failure_on_first_install_restores_absence() {
         let mut fake = Recording::new(None);
-        fake.reload_ok = false;
+        fake.failing = vec![Step::Reload];
         assert_eq!(
             apply_nginx_config(&table(), &mut fake),
             Err(NginxError::ReloadFailed)
@@ -586,8 +594,7 @@ mod nginx {
     #[test]
     fn rollback_failure_after_reload_failure_is_reported_separately() {
         let mut fake = Recording::new(Some("prior-config"));
-        fake.reload_ok = false;
-        fake.restore_fails = true;
+        fake.failing = vec![Step::Reload, Step::Restore];
         assert_eq!(
             apply_nginx_config(&table(), &mut fake),
             Err(NginxError::RollbackFailed)
@@ -603,7 +610,7 @@ mod nginx {
     fn restore_failure_is_irrelevant_when_reload_succeeds() {
         let table = table();
         let mut fake = Recording::new(Some("prior-config"));
-        fake.restore_fails = true;
+        fake.failing = vec![Step::Restore];
         assert_eq!(
             apply_nginx_config(&table, &mut fake),
             Ok(table.render_nginx_config())
