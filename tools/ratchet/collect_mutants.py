@@ -30,6 +30,7 @@ CPU_HISTORY = "crates/arxd/src/dashboard/cpu_history.rs"
 DASHBOARD_READ = "crates/arxd/src/dashboard/read.rs"
 DASHBOARD_ASSETS = "crates/arxd/src/dashboard/assets.rs"
 PEER_RPC_WIRE = "crates/arxd/src/cluster/consensus/peer_rpc_wire.rs"
+HIERARCHY_PARSE = "crates/arxd/src/exec/hierarchy/parse.rs"
 CLUSTER_STARTUP_PLAN = "crates/arxd/src/cluster/startup_plan.rs"
 VM_CONSOLE = "crates/arxd/src/vm/console.rs"
 COMPOSE_LAYOUT = "crates/arx-guest/src/compose/layout.rs"
@@ -583,6 +584,17 @@ SCOPES = {
             "validate_hello|validate_id|deserialize_exit_code",
         ),
         "covers": "Guest frame bounds, transport and JSON decoding, handshake and field validation",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
+    "exec-hierarchy-parse": {
+        "package": "arxd",
+        "files": [HIERARCHY_PARSE],
+        "tests": [],
+        "lib_tests": "exec::hierarchy::parse::tests::",
+        "include_re": mutation_labels(HIERARCHY_PARSE, "events|classify_entry"),
+        "covers": "ADR 0020 cgroup2 cleanup: population event grammar and bounds, "
+                  "and child and control entry classification",
         "shards": 4,
         "platform": WINDOWS,
     },

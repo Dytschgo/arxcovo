@@ -53,6 +53,7 @@ on:
           - vm-qemu-distribution
           - vm-aggregate-backing-cap
           - guest-protocol
+          - exec-hierarchy-parse
 permissions:
   contents: read
 concurrency:
