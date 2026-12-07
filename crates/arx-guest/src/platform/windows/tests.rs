@@ -36,8 +36,8 @@ use windows_sys::Win32::{
 const GUARD: Duration = Duration::from_secs(10);
 
 fn current_user_sid() -> [u32; 17] {
-    let token = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).unwrap();
-    let buffer = token_buffer(&token, TokenUser).unwrap();
+    let token = open_token(TokenSource::CurrentProcess, TOKEN_QUERY).unwrap();
+    let buffer = token_buffer(&token, TokenBufferClass::User).unwrap();
     // SAFETY: TokenUser embeds a SID pointer into the live aligned buffer.
     let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
     let mut sid = [0u32; 17];
@@ -227,7 +227,7 @@ fn native_overlapped_file_io_preserves_byte_counts() {
 /// `restrict_token`, request directories, pipe DACL and child verification,
 /// minus the `LocalService` and SCM checks only an owner host can provide.
 fn test_profile(work: &Path) -> Profile {
-    let source = open_token(unsafe { GetCurrentProcess() }, TOKEN_SOURCE_ACCESS).unwrap();
+    let source = open_token(TokenSource::CurrentProcess, TOKEN_SOURCE_ACCESS).unwrap();
     let token = restrict_token(&source, &[]).unwrap();
     let probe = impersonation_token(&token).unwrap();
     let (windows, system) = system_paths().unwrap();

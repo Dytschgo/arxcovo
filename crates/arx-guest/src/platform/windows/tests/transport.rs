@@ -437,3 +437,19 @@ fn ended_session_rediscovers_and_retire_fails_the_service() {
         Ok(())
     );
 }
+
+#[test]
+fn overlapped_failed_submission_preserves_the_pipe_error() {
+    let (_reader, writer) = stdin_pipe(16, &current_user_sid()).unwrap();
+    let stop = event().unwrap();
+    // The connected writer was opened exclusively for writing. ReadFile
+    // must reject it during submission and preserve the native error.
+    let result = overlapped::read(&writer, &stop, Some(Instant::now() + GUARD), 1);
+    let Err(TransferError::Os(error)) = result else {
+        panic!("expected a failed pipe submission, got {result:?}");
+    };
+    assert_eq!(
+        error.raw_os_error(),
+        Some(ERROR_ACCESS_DENIED.cast_signed())
+    );
+}

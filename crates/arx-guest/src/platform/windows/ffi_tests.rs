@@ -3,8 +3,7 @@ use windows_sys::Win32::Security::WinLowLabelSid;
 
 #[test]
 fn token_user_info_keeps_the_user_sid_available() {
-    // SAFETY: this pseudo handle refers to the current process.
-    let token = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).unwrap();
+    let token = open_token(TokenSource::CurrentProcess, TOKEN_QUERY).unwrap();
     let user = TokenUserInfo::query(&token).unwrap();
     drop(token);
     assert!(sid_string(user.sid()).unwrap().starts_with("S-1-"));
@@ -102,4 +101,136 @@ fn descriptor_low_label_requires_one_low_no_write_up_ace() {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{sddl}");
     }
+}
+
+#[test]
+fn native_path_query_returns_the_current_executable() {
+    assert_eq!(
+        fixed_path(SystemPath::Executable).unwrap(),
+        std::env::current_exe().unwrap()
+    );
+}
+
+#[test]
+fn successful_token_open_with_invalid_output_is_refused() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+
+    for raw in [null_mut(), INVALID_HANDLE_VALUE] {
+        let error = opened_token(Ok(()), raw).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.raw_os_error(), None);
+    }
+    let absent = io::Error::from_raw_os_error(ERROR_NO_TOKEN.cast_signed());
+    let error = opened_token(Err(absent), null_mut()).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(ERROR_NO_TOKEN.cast_signed()));
+}
+
+#[test]
+fn token_query_respects_requested_and_allocated_buffer_sizes() {
+    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+
+    let token = open_token(TokenSource::CurrentProcess, TOKEN_QUERY).unwrap();
+    for (mut buffer, mut bytes) in [(vec![0; 1], 256), (vec![0; 256], 1)] {
+        let error = token_information(
+            &token,
+            TokenOutput::Buffer(TokenBufferClass::User, &mut buffer),
+            &mut bytes,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(ERROR_INSUFFICIENT_BUFFER.cast_signed())
+        );
+        assert!(bytes as usize > size_of::<usize>());
+        assert!(buffer.iter().all(|&word| word == 0));
+    }
+}
+
+#[test]
+fn token_queries_distinguish_primary_thread_and_impersonation_tokens() {
+    thread::spawn(|| {
+        let primary =
+            open_token(TokenSource::CurrentProcess, TOKEN_QUERY | TOKEN_DUPLICATE).unwrap();
+        assert_eq!(
+            token_dword(&primary, TokenDwordClass::Type).unwrap(),
+            TokenPrimary as u32
+        );
+        let probe = impersonation_token(&primary).unwrap();
+        assert_eq!(
+            token_dword(&probe, TokenDwordClass::Type).unwrap(),
+            TokenImpersonation as u32
+        );
+        no_thread_token(None).unwrap();
+
+        as_restricted(&probe, || {
+            let active = open_token(TokenSource::CurrentThread, TOKEN_QUERY).unwrap();
+            assert_eq!(
+                token_dword(&active, TokenDwordClass::Type).unwrap(),
+                TokenImpersonation as u32
+            );
+            assert_eq!(
+                no_thread_token(None).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        })
+        .unwrap();
+        no_thread_token(None).unwrap();
+
+        assert!(as_restricted(&primary, || panic!("invalid token entered the scope")).is_err());
+        no_thread_token(None).unwrap();
+
+        let unwind = std::panic::catch_unwind(|| {
+            let _ = as_restricted(&probe, || std::panic::panic_any(0u8));
+        });
+        assert_eq!(unwind.unwrap_err().downcast_ref::<u8>(), Some(&0));
+        no_thread_token(None).unwrap();
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn job_query_pairs_each_class_with_its_output() {
+    let job = Job::new().unwrap();
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    job.query(JobQuery::Limits(&mut limits)).unwrap();
+    assert_eq!(limits.BasicLimitInformation.LimitFlags, JOB_FLAGS);
+    assert_eq!(limits.JobMemoryLimit, JOB_MEMORY);
+
+    let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION {
+        ActiveProcesses: 1,
+        ..Default::default()
+    };
+    job.query(JobQuery::Accounting(&mut accounting)).unwrap();
+    assert_eq!(accounting.ActiveProcesses, 0);
+}
+
+#[test]
+fn token_entries_reads_the_trailing_array_and_rejects_an_overrun() {
+    let words = |count| {
+        // Four DWORDs precede the second entry's first field: the count
+        // and the first entry's LUID and attributes.
+        let mut bytes = Vec::new();
+        for value in [count, 7u32, 0, 2, 19, 0, 4] {
+            bytes.extend(value.to_ne_bytes());
+        }
+        bytes.resize(bytes.len().next_multiple_of(size_of::<usize>()), 0);
+        bytes
+            .chunks_exact(size_of::<usize>())
+            .map(|chunk| usize::from_ne_bytes(chunk.try_into().unwrap()))
+            .collect::<Vec<_>>()
+    };
+
+    let valid = words(2);
+    let entries = token_entries::<LUID_AND_ATTRIBUTES>(&valid).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!((entries[1].Luid.LowPart, entries[1].Attributes), (19, 4));
+
+    assert_eq!(
+        token_entries::<LUID_AND_ATTRIBUTES>(&words(3))
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
 }

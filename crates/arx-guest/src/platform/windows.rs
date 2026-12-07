@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::io;
 use std::mem::{offset_of, size_of, size_of_val};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
@@ -35,13 +35,13 @@ use windows_sys::Win32::{
         SYSTEM_MANDATORY_LABEL_ACE, SecurityImpersonation, SetKernelObjectSecurity,
         SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY,
         TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_IMPERSONATE,
-        TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_PRIVILEGES, TOKEN_QUERY,
-        TOKEN_USER, TokenDefaultDacl, TokenElevation, TokenElevationType,
-        TokenElevationTypeDefault, TokenGroups, TokenImpersonation, TokenIntegrityLevel,
-        TokenLinkedToken, TokenOwner, TokenPrimary, TokenPrivileges, TokenSessionId, TokenType,
-        TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinBuiltinBackupOperatorsSid,
-        WinBuiltinPowerUsersSid, WinLocalAccountAndAdministratorSid, WinLocalServiceSid,
-        WinLocalSystemSid,
+        TOKEN_INFORMATION_CLASS, TOKEN_LINKED_TOKEN, TOKEN_MANDATORY_LABEL, TOKEN_OWNER,
+        TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenDefaultDacl, TokenElevation,
+        TokenElevationType, TokenElevationTypeDefault, TokenGroups, TokenImpersonation,
+        TokenIntegrityLevel, TokenLinkedToken, TokenOwner, TokenPrimary, TokenPrivileges,
+        TokenSessionId, TokenType, TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid,
+        WinBuiltinBackupOperatorsSid, WinBuiltinPowerUsersSid, WinLocalAccountAndAdministratorSid,
+        WinLocalServiceSid, WinLocalSystemSid,
     },
     Storage::FileSystem::{
         CreateDirectoryW, DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
@@ -150,12 +150,26 @@ fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     Ok(units)
 }
 
-fn fixed_path(read: impl FnOnce(*mut u16, u32) -> u32) -> io::Result<PathBuf> {
+#[derive(Clone, Copy)]
+enum SystemPath {
+    Windows,
+    System,
+    Executable,
+}
+
+fn fixed_path(path: SystemPath) -> io::Result<PathBuf> {
     let mut buf = [0; MAX_PATH_UNITS];
-    let count = read(
-        buf.as_mut_ptr(),
-        u32::try_from(buf.len()).expect("path buffer fits in u32"),
-    ) as usize;
+    let capacity = u32::try_from(buf.len()).expect("path buffer fits in u32");
+    let out = buf.as_mut_ptr();
+    // SAFETY: all three queries receive the same bounded, writable UTF-16
+    // storage. A null module selects the current executable.
+    let count = unsafe {
+        match path {
+            SystemPath::Windows => GetWindowsDirectoryW(out, capacity),
+            SystemPath::System => GetSystemDirectoryW(out, capacity),
+            SystemPath::Executable => GetModuleFileNameW(null_mut(), out, capacity),
+        }
+    } as usize;
     must((1..buf.len()).contains(&count) && !buf[..count].contains(&0))?;
     let path = PathBuf::from(String::from_utf16(&buf[..count]).map_err(|_| refused())?);
     must(path.is_absolute())?;
@@ -163,14 +177,8 @@ fn fixed_path(read: impl FnOnce(*mut u16, u32) -> u32) -> io::Result<PathBuf> {
 }
 
 fn system_paths() -> io::Result<(PathBuf, PathBuf)> {
-    // SAFETY: both directory queries receive bounded, writable UTF-16 buffers
-    // from fixed_path and complete before those buffers are reused or dropped.
-    let (windows, system) = unsafe {
-        (
-            fixed_path(|buf, count| GetWindowsDirectoryW(buf, count))?,
-            fixed_path(|buf, count| GetSystemDirectoryW(buf, count))?,
-        )
-    };
+    let windows = fixed_path(SystemPath::Windows)?;
+    let system = fixed_path(SystemPath::System)?;
     must(
         windows
             .join("System32")
@@ -182,45 +190,126 @@ fn system_paths() -> io::Result<(PathBuf, PathBuf)> {
     Ok((windows, system))
 }
 
-fn open_token(process: HANDLE, access: u32) -> io::Result<OwnedHandle> {
+#[derive(Clone, Copy)]
+enum TokenSource<'a> {
+    CurrentProcess,
+    CurrentThread,
+    Process(BorrowedHandle<'a>),
+    Thread(BorrowedHandle<'a>),
+    Impersonation(BorrowedHandle<'a>),
+}
+
+fn open_token(source: TokenSource<'_>, access: u32) -> io::Result<OwnedHandle> {
     let mut raw = null_mut();
-    // SAFETY: initialized output for the token of a live process.
-    succeeded(unsafe { OpenProcessToken(process, access, &raw mut raw) })?;
-    handle(raw)
+    // SAFETY: inputs are live borrowed handles or current pseudo handles. All
+    // operations write one owned token handle to the initialized slot on success.
+    let result = succeeded(unsafe {
+        match source {
+            TokenSource::CurrentProcess => {
+                OpenProcessToken(GetCurrentProcess(), access, &raw mut raw)
+            }
+            TokenSource::CurrentThread => {
+                OpenThreadToken(GetCurrentThread(), access, 1, &raw mut raw)
+            }
+            TokenSource::Process(process) => {
+                OpenProcessToken(process.as_raw_handle(), access, &raw mut raw)
+            }
+            TokenSource::Thread(thread) => {
+                OpenThreadToken(thread.as_raw_handle(), access, 1, &raw mut raw)
+            }
+            TokenSource::Impersonation(token) => DuplicateTokenEx(
+                token.as_raw_handle(),
+                access,
+                null(),
+                SecurityImpersonation,
+                TokenImpersonation,
+                &raw mut raw,
+            ),
+        }
+    });
+    opened_token(result, raw)
 }
 
-fn token_buffer(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<usize>> {
+fn opened_token(result: io::Result<()>, raw: HANDLE) -> io::Result<OwnedHandle> {
+    result?;
+    // Only a failed native open may report ERROR_NO_TOKEN. If it succeeded
+    // with an invalid output, reject it independently of the last error.
+    handle(raw).map_err(|_| refused())
+}
+
+#[derive(Clone, Copy)]
+#[repr(i32)]
+enum TokenBufferClass {
+    User = TokenUser,
+    Groups = TokenGroups,
+    Privileges = TokenPrivileges,
+    Integrity = TokenIntegrityLevel,
+    Owner = TokenOwner,
+    DefaultDacl = TokenDefaultDacl,
+}
+
+#[repr(i32)]
+enum TokenDwordClass {
+    Elevation = TokenElevation,
+    ElevationType = TokenElevationType,
+    SessionId = TokenSessionId,
+    Type = TokenType,
+}
+
+enum TokenOutput<'a> {
+    Size(TokenBufferClass),
+    Buffer(TokenBufferClass, &'a mut Vec<usize>),
+    Dword(TokenDwordClass, &'a mut u32),
+    Linked(&'a mut TOKEN_LINKED_TOKEN),
+}
+
+fn token_information(
+    token: &OwnedHandle,
+    output: TokenOutput<'_>,
+    bytes: &mut u32,
+) -> io::Result<()> {
+    let (class, out, capacity) = match output {
+        TokenOutput::Size(class) => (class as TOKEN_INFORMATION_CLASS, null_mut(), 0),
+        TokenOutput::Buffer(class, buffer) => {
+            // Honor the queried size without letting it exceed the backing
+            // buffer. Returned fields can point into the original allocation.
+            let capacity = (*bytes as usize).min(size_of_val(buffer.as_slice()));
+            (
+                class as TOKEN_INFORMATION_CLASS,
+                buffer.as_mut_ptr().cast(),
+                capacity,
+            )
+        }
+        TokenOutput::Dword(class, value) => (
+            class as TOKEN_INFORMATION_CLASS,
+            std::ptr::from_mut(value).cast(),
+            size_of::<u32>(),
+        ),
+        TokenOutput::Linked(value) => (
+            TokenLinkedToken,
+            std::ptr::from_mut(value).cast(),
+            size_of::<TOKEN_LINKED_TOKEN>(),
+        ),
+    };
+    let capacity = u32::try_from(capacity).expect("token buffer size fits in u32");
+    // SAFETY: each output supplies aligned writable storage of its declared
+    // size, or a null pointer and zero capacity for a size query. The handle and
+    // all outputs remain live until Win32 returns.
+    succeeded(unsafe { GetTokenInformation(token.as_raw_handle(), class, out, capacity, bytes) })
+}
+
+fn token_buffer(token: &OwnedHandle, class: TokenBufferClass) -> io::Result<Vec<usize>> {
     let mut bytes = 0;
-    // SAFETY: the live handle is queried first with a null output. The second
-    // call receives aligned, initialized storage of at least the queried size.
-    unsafe {
-        GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &raw mut bytes);
-        must(bytes != 0 && bytes <= 65536)?;
-        let mut buffer = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
-        succeeded(GetTokenInformation(
-            token.as_raw_handle(),
-            class,
-            buffer.as_mut_ptr().cast(),
-            bytes,
-            &raw mut bytes,
-        ))?;
-        Ok(buffer)
-    }
+    let _ = token_information(token, TokenOutput::Size(class), &mut bytes);
+    must(bytes != 0 && bytes <= 65536)?;
+    let mut buffer = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+    token_information(token, TokenOutput::Buffer(class, &mut buffer), &mut bytes)?;
+    Ok(buffer)
 }
 
-fn token_dword(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<u32> {
+fn token_dword(token: &OwnedHandle, class: TokenDwordClass) -> io::Result<u32> {
     let mut value = 0;
-    let mut bytes = 0;
-    // SAFETY: each caller selects a token information class with a DWORD payload.
-    succeeded(unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            class,
-            (&raw mut value).cast(),
-            u32::try_from(size_of::<u32>()).expect("size fits in u32"),
-            &raw mut bytes,
-        )
-    })?;
+    token_information(token, TokenOutput::Dword(class, &mut value), &mut 0)?;
     Ok(value)
 }
 
@@ -261,7 +350,7 @@ struct TokenUserInfo(Vec<usize>);
 
 impl TokenUserInfo {
     fn query(token: &OwnedHandle) -> io::Result<Self> {
-        token_buffer(token, TokenUser).map(Self)
+        token_buffer(token, TokenBufferClass::User).map(Self)
     }
 
     fn sid(&self) -> PSID {
@@ -276,38 +365,58 @@ fn token_user_is(token: &OwnedHandle, kind: WELL_KNOWN_SID_TYPE) -> io::Result<b
     Ok(unsafe { IsWellKnownSid(user.sid(), kind) } != 0)
 }
 
-fn token_groups(buffer: &[usize]) -> io::Result<&[SID_AND_ATTRIBUTES]> {
-    let offset = offset_of!(TOKEN_GROUPS, Groups);
+/// An entry in a Windows token buffer prefixed by a DWORD count.
+///
+/// # Safety
+/// The entry must be nonzero-sized, contain no interior mutability, and be
+/// valid for all initialized bit patterns. Its offset must be the documented
+/// trailing-array offset of the native structure.
+unsafe trait TokenEntry: Copy {
+    const OFFSET: usize;
+}
+
+// SAFETY: the entry contains only a raw pointer and DWORD attributes.
+unsafe impl TokenEntry for SID_AND_ATTRIBUTES {
+    const OFFSET: usize = offset_of!(TOKEN_GROUPS, Groups);
+}
+
+// SAFETY: the LUID and attributes contain only integer fields.
+unsafe impl TokenEntry for LUID_AND_ATTRIBUTES {
+    const OFFSET: usize = offset_of!(TOKEN_PRIVILEGES, Privileges);
+}
+
+fn token_entries<T: TokenEntry>(buffer: &[usize]) -> io::Result<&[T]> {
     const {
-        assert!(offset_of!(TOKEN_GROUPS, Groups).is_multiple_of(align_of::<SID_AND_ATTRIBUTES>()));
-        assert!(align_of::<SID_AND_ATTRIBUTES>() <= align_of::<usize>());
+        assert!(T::OFFSET.is_multiple_of(align_of::<T>()));
+        assert!(align_of::<T>() <= align_of::<usize>());
     }
     must(!buffer.is_empty())?;
     let base = buffer.as_ptr();
-    // SAFETY: a nonempty word buffer covers the count. The offset is aligned,
-    // and the checked capacity bounds the array within the same allocation.
+    // SAFETY: a nonempty word buffer covers the count. T is valid for any
+    // initialized bits. Bound the array and offset the original allocation
+    // pointer so it covers the entire trailing array.
     unsafe {
         let count = *base.cast::<u32>() as usize;
         if count == 0 {
             return Ok(&[]);
         }
         let remaining = size_of_val(buffer)
-            .checked_sub(offset)
+            .checked_sub(T::OFFSET)
             .ok_or_else(refused)?;
-        must(count <= remaining / size_of::<SID_AND_ATTRIBUTES>())?;
+        must(count <= remaining / size_of::<T>())?;
         Ok(std::slice::from_raw_parts(
-            base.byte_add(offset).cast(),
+            base.byte_add(T::OFFSET).cast(),
             count,
         ))
     }
 }
 
-fn group_attributes(
-    token: &OwnedHandle,
-    class: TOKEN_INFORMATION_CLASS,
-    sid: PSID,
-) -> io::Result<Option<u32>> {
-    let buffer = token_buffer(token, class)?;
+fn token_groups(buffer: &[usize]) -> io::Result<&[SID_AND_ATTRIBUTES]> {
+    token_entries(buffer)
+}
+
+fn group_attributes(token: &OwnedHandle, sid: PSID) -> io::Result<Option<u32>> {
+    let buffer = token_buffer(token, TokenBufferClass::Groups)?;
     Ok(token_groups(&buffer)?.iter().find_map(|group| {
         // SAFETY: both SIDs remain live during the comparison.
         (unsafe { EqualSid(group.Sid, sid) } != 0).then_some(group.Attributes)
@@ -323,7 +432,7 @@ const TOKEN_SOURCE_ACCESS: u32 =
     TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_ASSIGN_PRIMARY;
 
 fn integrity_rid(token: &OwnedHandle) -> io::Result<u32> {
-    let buffer = token_buffer(token, TokenIntegrityLevel)?;
+    let buffer = token_buffer(token, TokenBufferClass::Integrity)?;
     // SAFETY: TokenIntegrityLevel embeds one mandatory-label SID in the live buffer.
     unsafe { single_sid_rid((*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid) }
 }
@@ -345,29 +454,7 @@ fn authority_integrity_ok(rid: u32) -> bool {
 }
 
 fn privilege_entries(buffer: &[usize]) -> io::Result<&[LUID_AND_ATTRIBUTES]> {
-    let offset = offset_of!(TOKEN_PRIVILEGES, Privileges);
-    const {
-        assert!(
-            offset_of!(TOKEN_PRIVILEGES, Privileges)
-                .is_multiple_of(align_of::<LUID_AND_ATTRIBUTES>())
-        );
-        assert!(align_of::<LUID_AND_ATTRIBUTES>() <= align_of::<usize>());
-    }
-    must(!buffer.is_empty())?;
-    let remaining = size_of_val(buffer)
-        .checked_sub(offset)
-        .ok_or_else(refused)?;
-    let base = buffer.as_ptr();
-    // SAFETY: a nonempty word buffer covers the count. The offset is aligned,
-    // and the checked capacity bounds the array within the same allocation.
-    unsafe {
-        let count = *base.cast::<u32>() as usize;
-        must(count <= remaining / size_of::<LUID_AND_ATTRIBUTES>())?;
-        Ok(std::slice::from_raw_parts(
-            base.byte_add(offset).cast(),
-            count,
-        ))
-    }
+    token_entries(buffer)
 }
 
 fn only_privileges(token: &OwnedHandle, names: &[&str]) -> io::Result<()> {
@@ -379,7 +466,7 @@ fn only_privileges(token: &OwnedHandle, names: &[&str]) -> io::Result<()> {
         succeeded(unsafe { LookupPrivilegeValueW(null(), name.as_ptr(), &raw mut luid) })?;
         allowed.push(luid);
     }
-    let buffer = token_buffer(token, TokenPrivileges)?;
+    let buffer = token_buffer(token, TokenBufferClass::Privileges)?;
     must(privilege_entries(&buffer)?.iter().all(|entry| {
         allowed
             .iter()
@@ -410,7 +497,7 @@ fn token_user_string(token: &OwnedHandle) -> io::Result<String> {
 }
 
 fn token_owner_is_user(token: &OwnedHandle) -> io::Result<bool> {
-    let owner = token_buffer(token, TokenOwner)?;
+    let owner = token_buffer(token, TokenBufferClass::Owner)?;
     let user = TokenUserInfo::query(token)?;
     // SAFETY: both classes embed one SID pointer into their live aligned buffers.
     Ok(unsafe { EqualSid((*owner.as_ptr().cast::<TOKEN_OWNER>()).Owner, user.sid()) != 0 })
@@ -435,7 +522,7 @@ fn read_bounded_ace_sid(
 }
 
 fn verify_default_dacl(token: &OwnedHandle) -> io::Result<()> {
-    let buffer = token_buffer(token, TokenDefaultDacl)?;
+    let buffer = token_buffer(token, TokenBufferClass::DefaultDacl)?;
     let user = token_user_string(token)?;
     // SAFETY: the aligned token buffer retains the ACL and its ACEs. Check the
     // ACL and count before GetAce, then the header before reading each mask
@@ -474,14 +561,10 @@ fn verify_default_dacl(token: &OwnedHandle) -> io::Result<()> {
     Ok(())
 }
 
-fn no_thread_token(thread: HANDLE) -> io::Result<()> {
-    let mut raw = null_mut();
-    // SAFETY: initialized output for a live thread, including a pseudo handle.
-    match succeeded(unsafe { OpenThreadToken(thread, TOKEN_QUERY, 1, &raw mut raw) }) {
-        Ok(()) => {
-            drop(handle(raw)?);
-            Err(refused())
-        }
+fn no_thread_token(thread: Option<BorrowedHandle<'_>>) -> io::Result<()> {
+    let source = thread.map_or(TokenSource::CurrentThread, TokenSource::Thread);
+    match open_token(source, TOKEN_QUERY) {
+        Ok(_) => Err(refused()),
         Err(error) => must(error.raw_os_error() == Some(ERROR_NO_TOKEN.cast_signed())),
     }
 }
@@ -492,23 +575,15 @@ fn elevation_type_ok(kind: u32) -> bool {
 
 fn no_linked_token(token: &OwnedHandle) -> io::Result<()> {
     // Primary check: only a default-type token has no UAC split partner.
-    must(elevation_type_ok(token_dword(token, TokenElevationType)?))?;
+    must(elevation_type_ok(token_dword(
+        token,
+        TokenDwordClass::ElevationType,
+    )?))?;
     // Secondary check: a returned linked handle always refuses. Its failure
     // codes vary by token origin, so they are deliberately not interpreted.
-    let mut raw: HANDLE = null_mut();
-    let mut bytes = 0;
-    // SAFETY: TOKEN_LINKED_TOKEN consists of one handle.
-    let result = unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenLinkedToken,
-            (&raw mut raw).cast(),
-            u32::try_from(size_of::<HANDLE>()).expect("size fits in u32"),
-            &raw mut bytes,
-        )
-    };
-    if result != 0 {
-        drop(handle(raw)?);
+    let mut linked = TOKEN_LINKED_TOKEN::default();
+    if token_information(token, TokenOutput::Linked(&mut linked), &mut 0).is_ok() {
+        drop(handle(linked.LinkedToken)?);
         return Err(refused());
     }
     Ok(())
@@ -547,7 +622,7 @@ fn restrict_token(source: &OwnedHandle, deny_only: &[PSID]) -> io::Result<OwnedH
             Attributes: 0,
         })
         .collect();
-    let privileges = token_buffer(source, TokenPrivileges)?;
+    let privileges = token_buffer(source, TokenBufferClass::Privileges)?;
     let delete = privilege_entries(&privileges)?;
     let mut raw = null_mut();
     let disabled_len = u32::try_from(disabled.len()).map_err(io::Error::other)?;
@@ -626,14 +701,14 @@ fn no_restricting_sids(token: &OwnedHandle) -> bool {
 
 fn verify_restrictions(token: &OwnedHandle) -> io::Result<()> {
     must(no_restricting_sids(token))?;
-    must(token_dword(token, TokenType)? == TokenPrimary as u32)?;
+    must(token_dword(token, TokenDwordClass::Type)? == TokenPrimary as u32)?;
     must(integrity_rid(token)? == SECURITY_MANDATORY_LOW_RID as u32)?;
     only_privileges(token, &[])?;
     must(token_owner_is_user(token)?)?;
     for kind in DENY_ONLY_GROUPS {
         let mut group = sid(kind)?;
         must(
-            group_attributes(token, TokenGroups, group.as_mut_ptr().cast())?
+            group_attributes(token, group.as_mut_ptr().cast())?
                 .is_none_or(|flags| flags & GROUP_DENY_ONLY != 0 && flags & GROUP_ENABLED == 0),
         )?;
     }
@@ -644,10 +719,10 @@ fn verify_service_child_token(token: &OwnedHandle, service_sid: &[u32; 17]) -> i
     verify_restrictions(token)?;
     must(
         token_user_is(token, WinLocalServiceSid)?
-            && token_dword(token, TokenSessionId)? == 0
-            && token_dword(token, TokenElevation)? == 0,
+            && token_dword(token, TokenDwordClass::SessionId)? == 0
+            && token_dword(token, TokenDwordClass::Elevation)? == 0,
     )?;
-    let flags = group_attributes(token, TokenGroups, service_sid.as_ptr().cast_mut().cast())?;
+    let flags = group_attributes(token, service_sid.as_ptr().cast_mut().cast())?;
     must(flags.is_some_and(|flags| flags & GROUP_DENY_ONLY != 0 && flags & GROUP_ENABLED == 0))?;
     no_linked_token(token)
 }
@@ -784,34 +859,29 @@ impl Descriptor {
 }
 
 fn impersonation_token(token: &OwnedHandle) -> io::Result<OwnedHandle> {
-    let mut raw = null_mut();
-    // SAFETY: copy for authorization checks only, with a bounded impersonation level.
-    succeeded(unsafe {
-        DuplicateTokenEx(
-            token.as_raw_handle(),
-            TOKEN_QUERY | TOKEN_IMPERSONATE,
-            null(),
-            SecurityImpersonation,
-            TokenImpersonation,
-            &raw mut raw,
-        )
-    })?;
-    handle(raw)
+    open_token(
+        TokenSource::Impersonation(token.as_handle()),
+        TOKEN_QUERY | TOKEN_IMPERSONATE,
+    )
 }
 
 fn as_restricted<T>(token: &OwnedHandle, check: impl FnOnce() -> T) -> io::Result<T> {
-    struct Revert;
+    struct Revert(fn());
     impl Drop for Revert {
         fn drop(&mut self) {
-            // Continuing under an unexpected identity is unsafe.
-            if unsafe { RevertToSelf() } == 0 {
-                std::process::abort();
-            }
+            (self.0)();
         }
     }
-    // SAFETY: this dedicated worker owns its impersonation scope.
-    succeeded(unsafe { SetThreadToken(null(), token.as_raw_handle()) })?;
-    let _revert = Revert;
+    // SAFETY: this dedicated worker owns its impersonation scope. A
+    // successful assignment immediately arms reversion, including on unwind.
+    let _revert = unsafe {
+        succeeded(SetThreadToken(null(), token.as_raw_handle()))?;
+        Revert(|| {
+            if RevertToSelf() == 0 {
+                std::process::abort();
+            }
+        })
+    };
     Ok(check())
 }
 
@@ -824,37 +894,38 @@ fn denied<T>(result: io::Result<T>) -> io::Result<()> {
 
 fn protect_parent(token: &OwnedHandle, authority: &OwnedHandle) -> io::Result<()> {
     let security = Descriptor::from_sddl("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;RC;;;OW)")?;
-    // SAFETY: apply the live descriptor to the current process pseudo handle
-    // and its retained authority token handle with WRITE_DAC.
-    let parent = unsafe {
-        let parent = GetCurrentProcess();
-        for target in [parent, authority.as_raw_handle()] {
+    let pid = std::process::id();
+    // SAFETY: apply the live descriptor to the current process and retained
+    // authority token. Then probe that same process under the restricted
+    // identity; successful OpenProcess calls transfer non-inheritable handles.
+    unsafe {
+        for target in [GetCurrentProcess(), authority.as_raw_handle()] {
             succeeded(SetKernelObjectSecurity(
                 target,
                 DACL_SECURITY_INFORMATION,
                 security.0,
             ))?;
         }
-        parent
-    };
-    let pid = std::process::id();
-    as_restricted(token, || {
-        // Probe one right at a time: denial of a union would hide an allowed right.
-        for access in [
-            PROCESS_CREATE_PROCESS,
-            PROCESS_CREATE_THREAD,
-            PROCESS_VM_WRITE,
-            PROCESS_VM_OPERATION,
-            PROCESS_DUP_HANDLE,
-            WRITE_DAC,
-            WRITE_OWNER,
-        ] {
-            // SAFETY: fixed self PID and no inheritable handle. The live parent owns this identity.
-            denied(handle(unsafe { OpenProcess(access, 0, pid) }))?;
-        }
-        denied(open_token(parent, TOKEN_DUPLICATE))?;
-        denied(open_token(parent, TOKEN_ADJUST_PRIVILEGES))
-    })?
+        as_restricted(token, || {
+            // Probe one right at a time: denial of a union would hide an allowed right.
+            for access in [
+                PROCESS_CREATE_PROCESS,
+                PROCESS_CREATE_THREAD,
+                PROCESS_VM_WRITE,
+                PROCESS_VM_OPERATION,
+                PROCESS_DUP_HANDLE,
+                WRITE_DAC,
+                WRITE_OWNER,
+            ] {
+                denied(handle(OpenProcess(access, 0, pid)))?;
+            }
+            denied(open_token(TokenSource::CurrentProcess, TOKEN_DUPLICATE))?;
+            denied(open_token(
+                TokenSource::CurrentProcess,
+                TOKEN_ADJUST_PRIVILEGES,
+            ))
+        })?
+    }
 }
 
 fn file_mapping() -> GENERIC_MAPPING {
@@ -1096,8 +1167,8 @@ struct Profile {
 
 impl Profile {
     fn verify_child(&self, child: &Child) -> io::Result<()> {
-        no_thread_token(child.thread.as_raw_handle())?;
-        let effective = open_token(child.process.as_raw_handle(), TOKEN_QUERY)?;
+        no_thread_token(Some(child.thread.as_handle()))?;
+        let effective = open_token(TokenSource::Process(child.process.as_handle()), TOKEN_QUERY)?;
         match &self.check {
             ChildCheck::Service(service_sid) => verify_service_child_token(&effective, service_sid),
             #[cfg(test)]
@@ -1106,27 +1177,20 @@ impl Profile {
     }
 
     fn for_service() -> io::Result<Self> {
-        // SAFETY: both pseudo handles refer to this worker's identities.
         // Admit the process authority only after ruling out thread impersonation.
-        let authority = unsafe {
-            no_thread_token(GetCurrentThread())?;
-            open_token(GetCurrentProcess(), TOKEN_SOURCE_ACCESS | WRITE_DAC)?
-        };
+        no_thread_token(None)?;
+        let authority = open_token(TokenSource::CurrentProcess, TOKEN_SOURCE_ACCESS | WRITE_DAC)?;
         let service_sid = service_sid()?;
         let mut admins = sid(WinBuiltinAdministratorsSid)?;
         must(
             token_user_is(&authority, WinLocalServiceSid)?
-                && token_dword(&authority, TokenSessionId)? == 0
-                && token_dword(&authority, TokenElevation)? == 0
+                && token_dword(&authority, TokenDwordClass::SessionId)? == 0
+                && token_dword(&authority, TokenDwordClass::Elevation)? == 0
                 && no_restricting_sids(&authority)
-                && group_attributes(&authority, TokenGroups, admins.as_mut_ptr().cast())?
+                && group_attributes(&authority, admins.as_mut_ptr().cast())?
                     .is_none_or(|flags| flags & GROUP_ENABLED == 0)
-                && group_attributes(
-                    &authority,
-                    TokenGroups,
-                    service_sid.as_ptr().cast_mut().cast(),
-                )?
-                .is_some_and(|flags| flags & GROUP_ENABLED != 0),
+                && group_attributes(&authority, service_sid.as_ptr().cast_mut().cast())?
+                    .is_some_and(|flags| flags & GROUP_ENABLED != 0),
         )?;
         must(authority_integrity_ok(integrity_rid(&authority)?))?;
         no_linked_token(&authority)?;
@@ -1141,7 +1205,7 @@ impl Profile {
         protect_parent(&probe, &authority)?;
 
         let (windows, system) = system_paths()?;
-        let installed = fixed_path(|out, cap| unsafe { GetModuleFileNameW(null_mut(), out, cap) })?;
+        let installed = fixed_path(SystemPath::Executable)?;
         let dir = installed.parent().ok_or_else(refused)?;
         let work = dir.join("work");
         let shell = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
@@ -1193,6 +1257,11 @@ impl Profile {
 
 struct Job(OwnedHandle);
 
+enum JobQuery<'a> {
+    Limits(&'a mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION),
+    Accounting(&'a mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION),
+}
+
 impl Job {
     fn new() -> io::Result<Self> {
         let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
@@ -1223,16 +1292,7 @@ impl Job {
 
     fn verify_limits(&self) -> io::Result<()> {
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        // SAFETY: output size matches the documented information class.
-        succeeded(unsafe {
-            QueryInformationJobObject(
-                self.0.as_raw_handle(),
-                JobObjectExtendedLimitInformation,
-                (&raw mut limits).cast(),
-                u32::try_from(size_of_val(&limits)).expect("size fits in u32"),
-                null_mut(),
-            )
-        })?;
+        self.query(JobQuery::Limits(&mut limits))?;
         must(
             limits.BasicLimitInformation.LimitFlags == JOB_FLAGS
                 && limits.BasicLimitInformation.ActiveProcessLimit == JOB_PROCESSES
@@ -1256,17 +1316,34 @@ impl Job {
 
     fn active(&self) -> io::Result<u32> {
         let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        // SAFETY: output size matches the documented information class.
+        self.query(JobQuery::Accounting(&mut accounting))?;
+        Ok(accounting.ActiveProcesses)
+    }
+
+    fn query(&self, query: JobQuery<'_>) -> io::Result<()> {
+        let (class, out, size) = match query {
+            JobQuery::Limits(out) => (
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_mut(out).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(),
+            ),
+            JobQuery::Accounting(out) => (
+                JobObjectBasicAccountingInformation,
+                std::ptr::from_mut(out).cast(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(),
+            ),
+        };
+        // SAFETY: the live Job handle and initialized output remain valid
+        // throughout the query. The variant selects the matching class and size.
         succeeded(unsafe {
             QueryInformationJobObject(
                 self.0.as_raw_handle(),
-                JobObjectBasicAccountingInformation,
-                (&raw mut accounting).cast(),
-                u32::try_from(size_of_val(&accounting)).expect("size fits in u32"),
+                class,
+                out,
+                u32::try_from(size).expect("size fits in u32"),
                 null_mut(),
             )
-        })?;
-        Ok(accounting.ActiveProcesses)
+        })
     }
 }
 
