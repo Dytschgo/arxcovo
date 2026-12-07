@@ -66,6 +66,7 @@ on:
           - guest-compose-engine-ps-mounts
           - guest-compose-engine-invocations
           - guest-compose-wire-decode
+          - guest-static-origin
 permissions:
   contents: read
 concurrency:
