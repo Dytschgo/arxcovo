@@ -1306,12 +1306,17 @@ impl ReleaseGate {
         self.watchdog
     }
 
-    pub(in crate::vm) fn authorize(self, now: ClockReading) -> Result<Released> {
+    /// Borrowed final predicate for a guarded native effect; `authorize` consumes.
+    pub(in crate::vm) fn check(&self, now: ClockReading) -> Result<()> {
         if now.utc_ms < self.previous.utc_ms || now.monotonic < self.previous.monotonic {
             return Err(Refusal::Deadline);
         }
         before(now, self.deadline)?;
-        self.captures.check(now)?;
+        self.captures.check(now)
+    }
+
+    pub(in crate::vm) fn authorize(self, now: ClockReading) -> Result<Released> {
+        self.check(now)?;
         Ok(Released(now))
     }
 }

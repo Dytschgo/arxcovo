@@ -310,7 +310,7 @@ fn run_apply(
     if !auth_ok {
         return Ok(Err(Refusal::Binding));
     }
-    let slot = match advance(&mut rec, tr, reconciling, &sid) {
+    let slot = match advance(&mut rec, tr, reconciling, &sid, we) {
         Ok(s) => s,
         Err(e) => return Ok(Err(e)),
     };
@@ -369,6 +369,7 @@ fn advance(
     tr: AttemptTransition,
     reconciling: bool,
     sid: &ScopeIdentity,
+    writer_epoch: i64,
 ) -> Result<Option<i64>> {
     if matches!(
         rec.phase,
@@ -448,8 +449,9 @@ fn advance(
                 (true, 3, AttemptPhase::Quarantined);
         }
         AttemptTransition::MarkClosed(route, ev) => {
-            rec.validate_closure(route, ev, reconciling, sid, sf)?;
-            (rec.release_route, rec.closure) = (Some(route), Some(ev.0));
+            ev.validate_for(rec, route, reconciling, sid, writer_epoch, sf)?;
+            let (c, r) = ev.parts();
+            (rec.release_route, rec.closure, rec.residue) = (Some(route), Some(c), Some(r));
             (rec.sticky_charge, rec.phase) = (false, AttemptPhase::Closed);
         }
         AttemptTransition::SettleRuntime(d) => return settle_runtime(rec, d),

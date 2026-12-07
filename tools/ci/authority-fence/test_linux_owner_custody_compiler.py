@@ -51,7 +51,7 @@ IMPORT_PORTABLE = [
 ADM = "crate::vm::linux_test_admission::native"
 IMPORT_LINUX = [
     ("native_mod_private", {"E0603"}, "native", f"use {MOD}::native as _N1;"),
-    ("persisted_closure_private", {"E0603"}, "Closure", f"use {ADM}::Closure as _N2;"),
+    ("persisted_closure_private", {"E0603"}, "closure", f"use {ADM}::closure::Closure as _N2;"),
 ]
 HEADER_PORTABLE = (
     "use crate::vm::linux_test_admission::{Binding, EndpointBinding};\n"
