@@ -512,18 +512,22 @@ def activity(path, forwarded):
 
 
 @contextmanager
-def child(resources, node, action, end, **streams):
-    process = resources.spawn_live(node, action, end, **streams)
+def child(resources, node, action, end, *, reap=None, **streams):
+    process = resources.spawn_live(node, action, end, reap=reap, **streams)
     try:
         yield process
     finally:
         if process.stdin is not None:
             process.stdin.close()
         try:
-            process.wait(timeout=max(0.05, min(1, end - time.monotonic())))
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=1)
+            if reap is not None:
+                reap(process)
+            else:
+                try:
+                    process.wait(timeout=max(0.05, min(1, end - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=1)
         finally:
             if process.stdout is not None:
                 process.stdout.close()
@@ -542,8 +546,8 @@ def write_fd(fd, payload, end):
             total += count
 
 
-def child_reply(resources, node, action, end, data=b"", limit=256):
-    with child(resources, node, action, end, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+def child_reply(resources, node, action, end, data=b"", limit=256, *, reap=None):
+    with child(resources, node, action, end, reap=reap, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         deadline = min(end, time.monotonic() + 16)
         os.set_blocking(proc.stdin.fileno(), False)
         write_fd(proc.stdin.fileno(), data, deadline)
@@ -699,16 +703,16 @@ class Campaign:
         self.ledger_diagnostic = {}
         self.identities = None
 
-    def owner(self, node, action, tag, width, end, data=b""):
-        _, pid = self.resources.daemon_identity(node, end)
-        raw = child_reply(self.resources, node, action, end, data)
+    def owner(self, node, action, tag, width, end, data=b"", **options):
+        _, pid = self.resources.daemon_identity(node, end, **options)
+        raw = child_reply(self.resources, node, action, end, data, **options)
         require(len(raw) == width + 11 and raw[:4] == pid.to_bytes(4, "big")
                 and raw[4:9] == b"ARXO" + bytes([tag]) and raw[9:11] == width.to_bytes(2, "big"),
                 "owner-reply")
         return raw[11:]
 
-    def evidence(self, node, end):
-        raw = self.owner(node, "owner-status", 15, 29, end)
+    def evidence(self, node, end, **options):
+        raw = self.owner(node, "owner-status", 15, 29, end, **options)
         require(raw[0] < 6, "daemon-refused")
         return raw
 
@@ -721,14 +725,20 @@ class Campaign:
 
     def reconnect_phase_recovery(self, end):
         end = min(end, time.monotonic() + 0.2)
+        # Reserve part of the same window to kill and reap a stalled helper.
+        read_end = end - 0.02
+
+        def reap(process):
+            self.resources.reap_status_helper(process, end)
+
         try:
             for _ in range(3):
-                if remaining(end) <= 0.04:
+                if remaining(read_end) <= 0.04:
                     return "unavailable"
                 time.sleep(0.04)
-                remaining(end)
-                phase = self.evidence("a", end)[0]
-                remaining(end)
+                remaining(read_end)
+                phase = self.evidence("a", read_end, reap=reap)[0]
+                remaining(read_end)
                 if phase == 4:
                     return "returned-to-4"
                 if phase != 3:
