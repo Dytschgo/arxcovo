@@ -752,6 +752,9 @@ class Mcp:
         return self.tool_result()
 
 
+SETTLE_WINDOW = 1.0
+SETTLE_INTERVAL = 0.04
+
 ACCOUNT = {"found": 1, "mints": 6, "anchor_queries": 3, "redeems": 2, "enrollment_proposals": 9,
            "add_nodes": 2, "joint": 1, "flatten": 1, "ca_handoffs": 2, "builds": 1,
            "engine_starts": 4, "leader_kill": 1, "normal_closes": 3}
@@ -767,6 +770,7 @@ class Campaign:
         self.checkpoints = {}
         self.anchor_diagnostic = None
         self.reconnect_diagnostic = None
+        self.reconnect_settle = None
         self.build_diagnostic = None
         self.ledger_diagnostic = {}
         self.identities = None
@@ -817,6 +821,59 @@ class Campaign:
         except ERRORS:
             return "unavailable"
         return "still-3"
+
+    def settle_issuer(self, end, counters):
+        # The founder publishes issuer readiness from a 40 ms non-blocking
+        # sample, so lock contention can show Strict (3) for one tick. Wait
+        # only through 3 toward Issuer (4), within one second and the phase.
+        # The query and redeem counters must not move on any sample.
+        started = time.monotonic()
+        end = min(end, started + SETTLE_WINDOW)
+        # Reserve part of the same window to kill and reap a stalled helper.
+        read_end = end - 0.02
+
+        def reap(process):
+            self.resources.reap_status_helper(process, end)
+
+        def launch(argv, **options):
+            return launch_status_helper(self.resources, read_end, argv, **options)
+
+        outcome, sample = "still-3", None
+        try:
+            while read_end - time.monotonic() > SETTLE_INTERVAL:
+                time.sleep(SETTLE_INTERVAL)
+                remaining(read_end)
+                sample = self.evidence("a", read_end, reap=reap, launch=launch)
+                # A sample that completes after the window cannot count.
+                remaining(read_end)
+                if sample[1:3] != counters:
+                    outcome = "counters-moved"
+                    break
+                if sample[0] == 4:
+                    outcome = "returned-to-4"
+                    break
+                if sample[0] != 3:
+                    outcome = "other-phase"
+                    break
+        except Refusal as error:
+            outcome = "other-phase" if str(error) == "daemon-refused" else "unavailable"
+        except ERRORS:
+            outcome = "unavailable"
+        settled_ms = min(1000, max(0, round((time.monotonic() - started) * 1000)))
+        return outcome, sample, settled_ms
+
+    def reconnect_failure(self, founder_phase, first, latest):
+        self.reconnect_diagnostic = {
+            "founder_phase": founder_phase,
+            "audit_drift": {
+                # log_audit validates the kind and caps each audit at 64 rows.
+                "count_deltas": {str(kind): latest[0].get(kind, 0) - first[0].get(kind, 0)
+                                 for kind in (1, 3, 4, 6)},
+                "membership_changed": first[1] != latest[1],
+                "mint_positions_changed": first[2] != latest[2],
+            },
+        }
+        raise Refusal("reconnect-no-binding")
 
     def data(self, node):
         return self.resources.root / node
@@ -886,24 +943,29 @@ class Campaign:
         after = time_evidence(self.owner("a", "owner-time", 16, 53, end))
         evidence = self.evidence("a", end)
         latest = log_audit(self.data("a"))
-        try:
-            require(evidence[0] == 4 and first[:3] == latest[:3], "reconnect-no-binding")
-        except Refusal:
-            phase = evidence[0]
-            founder_phase = {"initial": phase}
+        phase = evidence[0]
+        founder_phase = {"initial": phase}
+        if phase == 3 and first[:3] == latest[:3]:
+            outcome, settled, founder_phase["settled_ms"] = self.settle_issuer(end, evidence[1:3])
+            if outcome == "counters-moved":
+                self.reconnect_settle = dict(founder_phase)
+                raise Refusal("consumed-anchor-evidence")
+            if outcome != "returned-to-4":
+                founder_phase["recovery"] = outcome
+                self.reconnect_failure(founder_phase, first, latest)
+            self.reconnect_settle = dict(founder_phase)
+            # Nothing may move while the status settles: not the log, the
+            # vote, nor the query and redeem counters.
+            audit = log_audit(self.data("a"))
+            if audit[:3] != latest[:3]:
+                founder_phase["recovery"] = outcome
+                self.reconnect_failure(founder_phase, first, audit)
+            require(audit[3] == latest[3] and settled[1:3] == evidence[1:3], "consumed-anchor-evidence")
+            latest, evidence = audit, settled
+        elif phase != 4 or first[:3] != latest[:3]:
             if phase == 3:
                 founder_phase["recovery"] = self.reconnect_phase_recovery(end)
-            self.reconnect_diagnostic = {
-                "founder_phase": founder_phase,
-                "audit_drift": {
-                    # log_audit validates the kind and caps each audit at 64 rows.
-                    "count_deltas": {str(kind): latest[0].get(kind, 0) - first[0].get(kind, 0)
-                                     for kind in (1, 3, 4, 6)},
-                    "membership_changed": first[1] != latest[1],
-                    "mint_positions_changed": first[2] != latest[2],
-                },
-            }
-            raise
+            self.reconnect_failure(founder_phase, first, latest)
         check_reconnect(before, after, mint_clock, first[3], latest[3], tuple(evidence[1:3]))
 
     @contextmanager
@@ -1195,6 +1257,9 @@ def live_run(env, uid):
             driver.receipt.update(campaign.reconnect_diagnostic)
         if campaign is not None and driver.receipt["first"]["category"] == "target-build-result":
             driver.receipt["diagnostic"] = campaign.build_diagnostic
+    if campaign is not None and campaign.reconnect_settle is not None:
+        # Record how long a settled Strict dip lasted, on success too.
+        driver.receipt.setdefault("founder_phase", campaign.reconnect_settle)
 
     def cleanup(end):
         if sealed:
