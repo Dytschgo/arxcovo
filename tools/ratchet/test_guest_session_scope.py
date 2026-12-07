@@ -1,6 +1,9 @@
+import re
 import unittest
 
-from collect_mutants import SCOPES, WINDOWS, canonical_command, in_scope, judge, matrix, pin_report
+from collect_mutants import (
+    SCOPES, WINDOWS, canonical_command, in_scope, judge, list_argv, matrix, mutants_argv, pin_report,
+)
 
 
 class GuestSessionScopeTests(unittest.TestCase):
@@ -30,7 +33,6 @@ class GuestSessionScopeTests(unittest.TestCase):
             "delete ! in serve": True,
             "replace && with || in serve_with_compose": True,
             "replace match guard mode == Mode::Compose with false in serve_with_compose": True,
-            "replace run_script -> Response with Default::default()": False,
             "replace tests::serve with ()": False,
             "replace serve_other with ()": False,
         }.items():
@@ -45,3 +47,24 @@ class GuestSessionScopeTests(unittest.TestCase):
             with self.subTest(package=package, source=source):
                 mutant = {"package": package, "file": source, "name": f"{source}:123:4: delete ! in serve"}
                 self.assertFalse(in_scope(spec, mutant))
+
+    def test_guest_session_excludes_only_the_unviable_run_script_replacement(self):
+        scope = "guest-session"
+        spec = SCOPES[scope]
+        path = "crates/arx-guest/src/session.rs"
+        for label, excluded in {
+            "93:5: replace run_script -> Response with Default::default()": True,
+            "93:5: replace run_script -> Response with other_response()": False,
+            "93:5: delete ! in run_script": False,
+            "94:5: replace run_script -> Response with Default::default()": False,
+        }.items():
+            with self.subTest(label=label):
+                name = f"{path}:{label}"
+                self.assertEqual(
+                    in_scope(spec, {"package": "arx-guest", "file": path, "name": name}),
+                    not excluded,
+                )
+                for argv in [list_argv(scope), mutants_argv(scope, "out")]:
+                    self.assertIn("--exclude-re", argv)
+                    pattern = argv[argv.index("--exclude-re") + 1]
+                    self.assertEqual(re.search(pattern, name) is not None, excluded)

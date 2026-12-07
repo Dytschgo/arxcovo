@@ -636,9 +636,9 @@ SCOPES = {
         "files": [GUEST_SESSION],
         "tests": [],
         "lib_tests": "session::tests::",
-        # run_script's only generated replacement needs Response: Default,
-        # which the wire response type does not implement.
-        "include_re": mutation_labels(GUEST_SESSION, "serve|serve_with_compose"),
+        "include_re": mutation_labels(GUEST_SESSION, "serve|serve_with_compose|run_script"),
+        # The generated body replacement fails to compile because Response lacks Default.
+        "exclude_re": rf"^{re.escape(GUEST_SESSION)}:93:5: replace run_script -> Response with Default::default\(\)$",
         "covers": "Guest handshake, legacy and Compose mode switches, and script dispatch",
         "shards": 4,
         "platform": WINDOWS,
@@ -733,6 +733,8 @@ def scope_filters(spec):
     argv = [arg for path in spec["files"] for arg in ("--file", path)]
     if "include_re" in spec:
         argv += ["--re", spec["include_re"]]
+    if "exclude_re" in spec:
+        argv += ["--exclude-re", spec["exclude_re"]]
     if inactive_lines(spec):
         (path,) = spec["files"]
         lines = "|".join(str(line) for line in inactive_lines(spec))
@@ -1007,7 +1009,8 @@ def in_scope(spec, mutant):
     name, path = mutant.get("name"), mutant.get("file")
     return (mutant.get("package") == spec["package"] and path in spec["files"]
             and type(name) is str and name.startswith(f"{path}:")
-            and ("include_re" not in spec or re.search(spec["include_re"], name) is not None))
+            and ("include_re" not in spec or re.search(spec["include_re"], name) is not None)
+            and ("exclude_re" not in spec or re.search(spec["exclude_re"], name) is None))
 
 
 def read_mutant_list(scope, document):
