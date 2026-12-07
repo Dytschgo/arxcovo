@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { auditText, freezeMotion } from './contrast';
 import { nonTextFailures } from './nontext';
+import { startupFailureDiagnostics } from './startup-diagnostics';
 import { viewPartFailures } from './nontext-views';
 
 // Runs against `vite dev`, so the deterministic stand-in adapter is active.
@@ -24,7 +25,14 @@ const overflowX = (page: Page) => page.evaluate(() => document.documentElement.s
 
 test('login: demo banner, wrong password, keyboard sign-in', async ({ page }) => {
   await page.goto('/');
-  await expect(page).toHaveTitle('Sign in · Arxcovo');
+  const titleStarted = performance.now();
+  try {
+    await expect(page).toHaveTitle('Sign in · Arxcovo');
+  } catch (error) {
+    const diagnostic = await startupFailureDiagnostics(page, performance.now() - titleStarted);
+    console.error('Sign-in title diagnostics:', JSON.stringify(diagnostic));
+    throw error;
+  }
   await expect(page.getByRole('note', { name: 'Demo data' })).toBeVisible();
   await expect(page.getByLabel('Password')).toBeFocused();
   await shot(page, '01-login');
