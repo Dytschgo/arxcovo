@@ -451,10 +451,13 @@ fn job_fixture_process() {
 }
 
 fn fixture_launch(job: &Job) -> Option<(Child, OwnedHandle, OwnedHandle)> {
+    // A per-process serial keeps concurrent fixtures apart without reusing a
+    // recycled thread ID.
+    static SERIAL: AtomicU32 = AtomicU32::new(0);
     let name = format!(
         r"Local\arx-guest-job-test-{}-{}",
         std::process::id(),
-        unsafe { GetCurrentThreadId() }
+        SERIAL.fetch_add(1, Ordering::Relaxed)
     );
     let ready = create_event(Some(&name), HandleInheritance::Disabled).unwrap();
     let sentinel = create_event(None, HandleInheritance::Enabled).unwrap();
@@ -487,7 +490,7 @@ fn fixture_launch(job: &Job) -> Option<(Child, OwnedHandle, OwnedHandle)> {
     };
     assert!(job.contains(&child.process).unwrap());
     assert_eq!(job.active().unwrap(), 1);
-    assert_eq!(unsafe { ResumeThread(child.thread.as_raw_handle()) }, 1);
+    assert_eq!(child.resume(), 1);
     assert!(
         signaled(
             child.process.as_handle(),
@@ -507,34 +510,66 @@ fn fixture_launch(job: &Job) -> Option<(Child, OwnedHandle, OwnedHandle)> {
     Some((child, ready, sentinel))
 }
 
-fn held_descendant(job: &Job, parent: &Child) -> OwnedHandle {
-    const PID_LIST_OFFSET: usize = offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+/// The process IDs a `JOBOBJECT_BASIC_PROCESS_ID_LIST` reports, read by
+/// checked offsets from its aligned storage. A count beyond the storage is
+/// refused rather than read past the buffer.
+fn job_process_ids(list: &[usize]) -> io::Result<&[usize]> {
+    const COUNT: usize = offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, NumberOfProcessIdsInList);
+    const IDS: usize = offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
     const {
-        assert!(PID_LIST_OFFSET.is_multiple_of(size_of::<usize>()));
+        assert!(IDS.is_multiple_of(size_of::<usize>()));
+        assert!(COUNT + size_of::<u32>() <= IDS);
     }
-    let mut list = [0usize; 4];
-    // SAFETY: aligned storage fits the header and both known PIDs. A signaled
-    // parent can remain in the accounting list while the kernel finalizes it.
-    succeeded(unsafe {
-        QueryInformationJobObject(
-            job.0.as_raw_handle(),
-            JobObjectBasicProcessIdList,
-            list.as_mut_ptr().cast(),
-            u32::try_from(size_of_val(&list)).expect("size fits in u32"),
-            null_mut(),
-        )
-    })
-    .unwrap();
-    let ptr = list.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
-    let count = unsafe { (*ptr).NumberOfProcessIdsInList } as usize;
-    assert!((1..=2).contains(&count));
-    let parent_id = unsafe { GetProcessId(parent.process.as_raw_handle()) } as usize;
-    let pids = unsafe {
-        std::slice::from_raw_parts(
-            list.as_ptr().add(PID_LIST_OFFSET / size_of::<usize>()),
-            count,
-        )
+    let header: Vec<u8> = list
+        .get(..IDS / size_of::<usize>())
+        .ok_or_else(refused)?
+        .iter()
+        .flat_map(|word| word.to_ne_bytes())
+        .collect();
+    let count = header
+        .get(COUNT..COUNT + size_of::<u32>())
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u32::from_ne_bytes)
+        .ok_or_else(refused)?;
+    let count = usize::try_from(count).map_err(|_| refused())?;
+    list.get(IDS / size_of::<usize>()..)
+        .and_then(|ids| ids.get(..count))
+        .ok_or_else(refused)
+}
+
+#[test]
+fn job_process_ids_are_bounded_by_the_reported_count_and_storage() {
+    let words = |count: u32, ids: [usize; 2]| {
+        let mut header = [0u8; size_of::<usize>()];
+        let at = offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, NumberOfProcessIdsInList);
+        header[at..at + 4].copy_from_slice(&count.to_ne_bytes());
+        [usize::from_ne_bytes(header), ids[0], ids[1]]
     };
+    assert_eq!(job_process_ids(&words(0, [7, 9])).unwrap(), &[] as &[usize]);
+    assert_eq!(job_process_ids(&words(1, [7, 9])).unwrap(), &[7]);
+    assert_eq!(job_process_ids(&words(2, [7, 9])).unwrap(), &[7, 9]);
+    assert_eq!(
+        job_process_ids(&words(3, [7, 9])).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        job_process_ids(&words(u32::MAX, [7, 9]))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(job_process_ids(&[]).is_err());
+}
+
+fn held_descendant(job: &Job, parent: &Child) -> OwnedHandle {
+    let mut list = [0usize; 4];
+    // The storage fits the header and both known PIDs. A signaled parent can
+    // remain in the accounting list while the kernel finalizes it.
+    job.query(JobQuery::ProcessIds(&mut list)).unwrap();
+    let pids = job_process_ids(&list).unwrap();
+    assert!((1..=2).contains(&pids.len()));
+    let parent_id = parent.id() as usize;
+    assert_ne!(parent_id, 0);
     let pid = u32::try_from(
         *pids
             .iter()
@@ -542,15 +577,7 @@ fn held_descendant(job: &Job, parent: &Child) -> OwnedHandle {
             .expect("descendant in Job"),
     )
     .expect("pid fits in u32");
-    // SAFETY: OpenProcess returns a fresh, non-inheritable handle on success.
-    let process = unsafe {
-        handle(OpenProcess(
-            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-            0,
-            pid,
-        ))
-    }
-    .unwrap();
+    let process = open_process(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, pid).unwrap();
     assert!(job.contains(&process).unwrap());
     assert!(!signaled(process.as_handle(), 0).unwrap());
     process

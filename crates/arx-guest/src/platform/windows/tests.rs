@@ -1,6 +1,6 @@
 use super::dispatcher::{PORT_NAME, Phase, Port, PortInfo, on_control, port_name, serve_sessions};
 use super::named_pipe::duplex_pipe;
-use super::native::{create_event, event, inheritable, signal};
+use super::native::{create_event, create_new, event, open_process, signal};
 use super::policy::{Hive, PolicyRule, read_policy, read_policy_value};
 use super::*;
 use arx_guest::{Request, Response, ScriptStatus, read_frame, serve, write_frame};
@@ -17,18 +17,14 @@ use windows_sys::Win32::{
         WinWorldSid,
     },
     Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OVERLAPPED,
-        FILE_SHARE_DELETE, SYNCHRONIZE,
+        FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, SYNCHRONIZE,
     },
     System::{
-        JobObjects::{JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList},
+        JobObjects::JOBOBJECT_BASIC_PROCESS_ID_LIST,
         Registry::HKEY_LOCAL_MACHINE,
         Services::{SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP},
         SystemServices::ACCESS_DENIED_ACE_TYPE,
-        Threading::{
-            EVENT_MODIFY_STATE, GetCurrentThreadId, GetProcessId, OpenEventW,
-            PROCESS_QUERY_LIMITED_INFORMATION, SetEvent,
-        },
+        Threading::{EVENT_MODIFY_STATE, OpenEventW, PROCESS_QUERY_LIMITED_INFORMATION, SetEvent},
     },
 };
 
