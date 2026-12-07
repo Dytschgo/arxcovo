@@ -89,6 +89,8 @@ use windows_sys::Win32::{
 };
 
 mod dispatcher;
+#[cfg(test)]
+mod ffi_tests;
 mod named_pipe;
 mod native;
 mod overlapped;
@@ -190,20 +192,21 @@ fn open_token(process: HANDLE, access: u32) -> io::Result<OwnedHandle> {
 
 fn token_buffer(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<usize>> {
     let mut bytes = 0;
-    // SAFETY: size query followed by an aligned bounded token information buffer.
-    unsafe { GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &raw mut bytes) };
-    must(bytes != 0 && bytes <= 65536)?;
-    let mut buffer = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
-    succeeded(unsafe {
-        GetTokenInformation(
+    // SAFETY: the live handle is queried first with a null output. The second
+    // call receives aligned, initialized storage of at least the queried size.
+    unsafe {
+        GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &raw mut bytes);
+        must(bytes != 0 && bytes <= 65536)?;
+        let mut buffer = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+        succeeded(GetTokenInformation(
             token.as_raw_handle(),
             class,
             buffer.as_mut_ptr().cast(),
             bytes,
             &raw mut bytes,
-        )
-    })?;
-    Ok(buffer)
+        ))?;
+        Ok(buffer)
+    }
 }
 
 fn token_dword(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<u32> {
@@ -274,16 +277,30 @@ fn token_user_is(token: &OwnedHandle, kind: WELL_KNOWN_SID_TYPE) -> io::Result<b
     Ok(unsafe { IsWellKnownSid(user.sid(), kind) } != 0)
 }
 
-fn token_groups(buffer: &[usize]) -> &[SID_AND_ATTRIBUTES] {
-    // SAFETY: callers request TokenGroups or TokenRestrictedSids, both of which
-    // are OS-initialized TOKEN_GROUPS buffers. Check the variable array extent.
-    let count = unsafe { *buffer.as_ptr().cast::<u32>() } as usize;
-    if count == 0 {
-        return &[];
-    }
+fn token_groups(buffer: &[usize]) -> io::Result<&[SID_AND_ATTRIBUTES]> {
     let offset = offset_of!(TOKEN_GROUPS, Groups);
-    assert!(offset + count * size_of::<SID_AND_ATTRIBUTES>() <= size_of_val(buffer));
-    unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>().add(offset).cast(), count) }
+    const {
+        assert!(offset_of!(TOKEN_GROUPS, Groups).is_multiple_of(align_of::<SID_AND_ATTRIBUTES>()));
+        assert!(align_of::<SID_AND_ATTRIBUTES>() <= align_of::<usize>());
+    }
+    must(!buffer.is_empty())?;
+    let base = buffer.as_ptr();
+    // SAFETY: a nonempty word buffer covers the count. The offset is aligned,
+    // and the checked capacity bounds the array within the same allocation.
+    unsafe {
+        let count = *base.cast::<u32>() as usize;
+        if count == 0 {
+            return Ok(&[]);
+        }
+        let remaining = size_of_val(buffer)
+            .checked_sub(offset)
+            .ok_or_else(refused)?;
+        must(count <= remaining / size_of::<SID_AND_ATTRIBUTES>())?;
+        Ok(std::slice::from_raw_parts(
+            base.byte_add(offset).cast(),
+            count,
+        ))
+    }
 }
 
 fn group_attributes(
@@ -292,7 +309,7 @@ fn group_attributes(
     sid: PSID,
 ) -> io::Result<Option<u32>> {
     let buffer = token_buffer(token, class)?;
-    Ok(token_groups(&buffer).iter().find_map(|group| {
+    Ok(token_groups(&buffer)?.iter().find_map(|group| {
         // SAFETY: both SIDs remain live during the comparison.
         (unsafe { EqualSid(group.Sid, sid) } != 0).then_some(group.Attributes)
     }))
@@ -329,24 +346,29 @@ fn authority_integrity_ok(rid: u32) -> bool {
 }
 
 fn privilege_entries(buffer: &[usize]) -> io::Result<&[LUID_AND_ATTRIBUTES]> {
-    // SAFETY: TokenPrivileges starts with a count and a flexible array. Check its extent.
-    let count = unsafe { *buffer.as_ptr().cast::<u32>() } as usize;
     let offset = offset_of!(TOKEN_PRIVILEGES, Privileges);
     const {
-        assert!(offset_of!(TOKEN_PRIVILEGES, Privileges).is_multiple_of(size_of::<u32>()));
-        assert!(align_of::<LUID_AND_ATTRIBUTES>() <= align_of::<u32>());
+        assert!(
+            offset_of!(TOKEN_PRIVILEGES, Privileges)
+                .is_multiple_of(align_of::<LUID_AND_ATTRIBUTES>())
+        );
+        assert!(align_of::<LUID_AND_ATTRIBUTES>() <= align_of::<usize>());
     }
-    must(offset + count * size_of::<LUID_AND_ATTRIBUTES>() <= size_of_val(buffer))?;
-    Ok(unsafe {
-        std::slice::from_raw_parts(
-            buffer
-                .as_ptr()
-                .cast::<u32>()
-                .add(offset / size_of::<u32>())
-                .cast::<LUID_AND_ATTRIBUTES>(),
+    must(!buffer.is_empty())?;
+    let remaining = size_of_val(buffer)
+        .checked_sub(offset)
+        .ok_or_else(refused)?;
+    let base = buffer.as_ptr();
+    // SAFETY: a nonempty word buffer covers the count. The offset is aligned,
+    // and the checked capacity bounds the array within the same allocation.
+    unsafe {
+        let count = *base.cast::<u32>() as usize;
+        must(count <= remaining / size_of::<LUID_AND_ATTRIBUTES>())?;
+        Ok(std::slice::from_raw_parts(
+            base.byte_add(offset).cast(),
             count,
-        )
-    })
+        ))
+    }
 }
 
 fn only_privileges(token: &OwnedHandle, names: &[&str]) -> io::Result<()> {
@@ -368,10 +390,10 @@ fn only_privileges(token: &OwnedHandle, names: &[&str]) -> io::Result<()> {
 
 fn sid_string(sid: PSID) -> io::Result<String> {
     let mut raw = null_mut();
-    // SAFETY: valid SID from a live token or SID buffer; Windows allocates the string.
-    succeeded(unsafe { ConvertSidToStringSidW(sid, &raw mut raw) })?;
-    // SAFETY: Windows returned a NUL-terminated LocalAlloc string.
+    // SAFETY: callers provide a valid SID from a live buffer. On success Windows
+    // returns a NUL-terminated string to read before releasing it with LocalFree.
     let text = unsafe {
+        succeeded(ConvertSidToStringSidW(sid, &raw mut raw))?;
         let len = (0..256).position(|i| *raw.add(i) == 0);
         let text = len.map(|len| String::from_utf16(std::slice::from_raw_parts(raw, len)));
         LocalFree(raw.cast());
@@ -405,30 +427,31 @@ fn verify_default_dacl(token: &OwnedHandle) -> io::Result<()> {
     let buffer = token_buffer(token, TokenDefaultDacl)?;
     let user = token_user_string(token)?;
     // SAFETY: TokenDefaultDacl is one ACL pointer into the live aligned buffer.
-    let acl = unsafe { (*buffer.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl };
-    must(!acl.is_null() && unsafe { (*acl).AceCount } == 2)?;
+    let acl = unsafe {
+        let acl = (*buffer.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl;
+        must(!acl.is_null() && (*acl).AceCount == 2)?;
+        acl
+    };
     let mut seen = [false; 2];
     for index in 0..2 {
         let mut ace = null_mut();
-        // SAFETY: index is below the checked ACE count of this retained ACL.
-        succeeded(unsafe { GetAce(acl, index, &raw mut ace) })?;
-        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-        let sid_offset = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
-        must(
-            u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
-                && header.AceFlags == 0
-                && usize::from(header.AceSize) >= sid_offset + 12,
-        )?;
-        // SAFETY: The checked type and size cover Mask and the start of the SID.
-        // Offset the GetAce pointer directly to retain access to the variable-length SID.
-        let (mask, sid) = unsafe {
-            (
-                (*ace.cast::<ACCESS_ALLOWED_ACE>()).Mask,
-                ace.byte_add(sid_offset),
-            )
+        // SAFETY: the index is below the checked count of the live ACL. GetAce
+        // provides the header and the checked type and size cover Mask and the
+        // SID. Offset the original pointer to preserve the trailing SID bytes.
+        let text = unsafe {
+            succeeded(GetAce(acl, index, &raw mut ace))?;
+            let header = *ace.cast::<ACE_HEADER>();
+            let sid_offset = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+            must(
+                u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
+                    && header.AceFlags == 0
+                    && usize::from(header.AceSize) >= sid_offset + 12,
+            )?;
+            let mask = (*ace.cast::<ACCESS_ALLOWED_ACE>()).Mask;
+            let sid = ace.byte_add(sid_offset);
+            must(mask == GENERIC_ALL && IsValidSid(sid) != 0)?;
+            sid_string(sid)?
         };
-        must(mask == GENERIC_ALL && unsafe { IsValidSid(sid) } != 0)?;
-        let text = sid_string(sid)?;
         let slot = if text == "S-1-5-18" {
             0
         } else if text == user {
@@ -674,39 +697,47 @@ impl Descriptor {
     fn admin_owner(&self) -> io::Result<()> {
         let mut owner = null_mut();
         let mut defaulted = 0;
-        // SAFETY: owner SID references the retained descriptor.
-        succeeded(unsafe {
-            GetSecurityDescriptorOwner(self.0, &raw mut owner, &raw mut defaulted)
-        })?;
-        must(
-            !owner.is_null()
-                && (unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) } != 0
-                    || unsafe { IsWellKnownSid(owner, WinLocalSystemSid) } != 0),
-        )
+        // SAFETY: the output SID references the retained descriptor and is
+        // tested only after the successful query and null check.
+        unsafe {
+            succeeded(GetSecurityDescriptorOwner(
+                self.0,
+                &raw mut owner,
+                &raw mut defaulted,
+            ))?;
+            must(
+                !owner.is_null()
+                    && (IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
+                        || IsWellKnownSid(owner, WinLocalSystemSid) != 0),
+            )
+        }
     }
 
     fn low_label(&self) -> io::Result<()> {
         let mut acl = null_mut();
         let mut present = 0;
         let mut defaulted = 0;
-        // SAFETY: retained descriptor contains the file's requested label information.
-        succeeded(unsafe {
-            GetSecurityDescriptorSacl(self.0, &raw mut present, &raw mut acl, &raw mut defaulted)
-        })?;
-        must(present != 0 && !acl.is_null() && unsafe { (*acl).AceCount } == 1)?;
-        let mut ace = null_mut();
-        succeeded(unsafe { GetAce(acl, 0, &raw mut ace) })?;
-        // SAFETY: ACE has at least the common header. Check type and size before reading its SID.
-        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-        let sid_offset = offset_of!(SYSTEM_MANDATORY_LABEL_ACE, SidStart);
-        must(header.AceType == 0x11 && usize::from(header.AceSize) >= sid_offset + 12)?;
-        // SAFETY: The descriptor keeps the checked ACE alive. Offset the GetAce pointer
-        // directly to retain access to the variable-length SID, including its subauthorities.
-        let rid = unsafe { single_sid_rid(ace.byte_add(sid_offset)) }?;
-        must(rid == SECURITY_MANDATORY_LOW_RID as u32)?;
-        // SAFETY: The checked ACE type and size cover the Mask field.
-        let mask = unsafe { (*ace.cast::<SYSTEM_MANDATORY_LABEL_ACE>()).Mask };
-        must(mask & LABEL_NO_WRITE_UP != 0)
+        // SAFETY: the descriptor keeps the SACL and ACE live. The presence and
+        // count checks precede GetAce. The header checks cover the mask and the
+        // SID, which is reached through the original pointer's trailing bytes.
+        unsafe {
+            succeeded(GetSecurityDescriptorSacl(
+                self.0,
+                &raw mut present,
+                &raw mut acl,
+                &raw mut defaulted,
+            ))?;
+            must(present != 0 && !acl.is_null() && (*acl).AceCount == 1)?;
+            let mut ace = null_mut();
+            succeeded(GetAce(acl, 0, &raw mut ace))?;
+            let header = *ace.cast::<ACE_HEADER>();
+            let sid_offset = offset_of!(SYSTEM_MANDATORY_LABEL_ACE, SidStart);
+            must(header.AceType == 0x11 && usize::from(header.AceSize) >= sid_offset + 12)?;
+            let rid = single_sid_rid(ace.byte_add(sid_offset))?;
+            must(rid == SECURITY_MANDATORY_LOW_RID as u32)?;
+            let mask = (*ace.cast::<SYSTEM_MANDATORY_LABEL_ACE>()).Mask;
+            must(mask & LABEL_NO_WRITE_UP != 0)
+        }
     }
 
     fn allowed(&self, token: &OwnedHandle, mapping: GENERIC_MAPPING) -> io::Result<u32> {
@@ -1318,17 +1349,19 @@ struct Attributes {
 impl Attributes {
     fn new() -> io::Result<Self> {
         let mut size = 0;
-        // SAFETY: initial size query with null output by API contract.
-        unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &raw mut size) };
-        must(size > 0 && size <= 65536)?;
-        let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
-        let list = buffer.as_mut_ptr().cast();
-        // SAFETY: aligned storage meeting the exact size query.
-        succeeded(unsafe { InitializeProcThreadAttributeList(list, 2, 0, &raw mut size) })?;
-        Ok(Self {
-            _buffer: buffer,
-            list,
-        })
+        // SAFETY: the null query obtains the required size for two attributes.
+        // Initialization uses aligned storage of at least that size, kept in Self.
+        unsafe {
+            InitializeProcThreadAttributeList(null_mut(), 2, 0, &raw mut size);
+            must(size > 0 && size <= 65536)?;
+            let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
+            let list = buffer.as_mut_ptr().cast();
+            succeeded(InitializeProcThreadAttributeList(list, 2, 0, &raw mut size))?;
+            Ok(Self {
+                _buffer: buffer,
+                list,
+            })
+        }
     }
 
     fn insert(&mut self, kind: u32, handles: &[HANDLE]) -> io::Result<()> {
@@ -1432,8 +1465,9 @@ fn create_suspended(
     // SAFETY: explicit executable, mutable terminated command line, terminated fixed
     // environment and working directory. Both attribute arrays and all handles
     // survive the call. Inheritance is restricted by the HANDLE_LIST attribute.
-    let ok = unsafe {
-        match identity {
+    // Success transfers two valid CloseHandle-owned handles from this same call.
+    unsafe {
+        let ok = match identity {
             Identity::Restricted(token) => CreateProcessAsUserW(
                 token.as_raw_handle(),
                 command.application.as_ptr(),
@@ -1460,16 +1494,13 @@ fn create_suspended(
                 &raw const start.StartupInfo,
                 &raw mut out,
             ),
-        }
-    };
-    succeeded(ok).map_err(SpawnError::Creation)?;
-    // SAFETY: a successful creation transfers two valid CloseHandle-owned handles.
-    Ok(unsafe {
-        Child {
+        };
+        succeeded(ok).map_err(SpawnError::Creation)?;
+        Ok(Child {
             process: OwnedHandle::from_raw_handle(out.hProcess),
             thread: OwnedHandle::from_raw_handle(out.hThread),
-        }
-    })
+        })
+    }
 }
 
 fn null_output() -> io::Result<OwnedHandle> {
@@ -1881,53 +1912,4 @@ fn admit(
             exit_code: SELF_TEST_SENTINEL,
         };
     Ok(passed.then_some(profile))
-}
-
-#[cfg(test)]
-mod ffi_tests {
-    use super::*;
-    use windows_sys::Win32::{Foundation::ERROR_INVALID_NAME, Security::WinLowLabelSid};
-
-    #[test]
-    fn token_user_info_keeps_the_user_sid_available() {
-        // SAFETY: this pseudo handle refers to the current process.
-        let token = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).unwrap();
-        let user = TokenUserInfo::query(&token).unwrap();
-        drop(token);
-        assert!(sid_string(user.sid()).unwrap().starts_with("S-1-"));
-    }
-
-    #[test]
-    fn sid_rid_requires_one_subauthority() {
-        let mut low = sid(WinLowLabelSid).unwrap();
-        let mut administrators = sid(WinBuiltinAdministratorsSid).unwrap();
-        // SAFETY: both SID buffers are aligned and were filled by CreateWellKnownSid.
-        let (rid, multiple) = unsafe {
-            (
-                single_sid_rid(low.as_mut_ptr().cast()),
-                single_sid_rid(administrators.as_mut_ptr().cast()),
-            )
-        };
-        assert_eq!(rid.unwrap(), SECURITY_MANDATORY_LOW_RID as u32);
-        assert_eq!(
-            multiple.unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-    }
-
-    #[test]
-    fn scm_service_checks_termination_and_preserves_the_os_error() {
-        let manager = ScHandle::manager(SC_MANAGER_CONNECT).unwrap();
-        let name = wide("arx-guest/invalid");
-        let unterminated = manager.service(&name[..name.len() - 1], SERVICE_QUERY_CONFIG);
-        assert_eq!(
-            unterminated.err().unwrap().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        let invalid = manager.service(&name, SERVICE_QUERY_CONFIG);
-        assert_eq!(
-            invalid.err().unwrap().raw_os_error(),
-            Some(ERROR_INVALID_NAME.cast_signed())
-        );
-    }
 }
