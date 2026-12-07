@@ -1028,3 +1028,6 @@ fn field(valid: bool) -> Result<(), ProtocolError> {
 pub(crate) fn is_compose_tag(tag: &str) -> bool {
     tag.starts_with("Compose")
 }
+
+#[cfg(test)]
+mod tests;
