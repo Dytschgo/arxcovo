@@ -1,72 +1,131 @@
 use super::*;
 use windows_sys::Win32::Security::WinLowLabelSid;
 
+fn test_buffer(words: Vec<usize>, bytes: usize, class: TokenBufferClass) -> TokenBuffer {
+    assert!(bytes <= size_of_val(words.as_slice()));
+    TokenBuffer {
+        words,
+        bytes,
+        class,
+    }
+}
+
 #[test]
-fn token_user_info_keeps_the_user_sid_available() {
+fn token_sid_borrows_the_query_allocation() {
     let token = open_token(TokenSource::CurrentProcess, TOKEN_QUERY).unwrap();
-    let user = TokenUserInfo::query(&token).unwrap();
-    drop(token);
-    assert!(sid_string(user.sid()).unwrap().starts_with("S-1-"));
-}
-
-#[test]
-fn sid_rid_requires_one_subauthority() {
-    let mut low = sid(WinLowLabelSid).unwrap();
-    let mut administrators = sid(WinBuiltinAdministratorsSid).unwrap();
-    // SAFETY: both SID buffers are aligned and were filled by CreateWellKnownSid.
-    let (rid, multiple) = unsafe {
-        (
-            single_sid_rid(low.as_mut_ptr().cast()),
-            single_sid_rid(administrators.as_mut_ptr().cast()),
-        )
-    };
-    assert_eq!(rid.unwrap(), SECURITY_MANDATORY_LOW_RID as u32);
+    let user = token_buffer(&token, TokenBufferClass::User).unwrap();
+    let owner = token_buffer(&token, TokenBufferClass::Owner).unwrap();
+    let integrity = token_buffer(&token, TokenBufferClass::Integrity).unwrap();
+    let rid = integrity_rid(&token).unwrap();
+    let system = sid(WinLocalSystemSid).unwrap().map(u32::to_le_bytes);
+    let is_system = token_user_is(&token, WinLocalSystemSid).unwrap();
     assert_eq!(
-        multiple.unwrap_err().kind(),
-        io::ErrorKind::PermissionDenied
+        user.sid().unwrap() == Sid::parse(system.as_flattened()).unwrap(),
+        is_system
     );
+    let same_owner = token_owner_is_user(&token).unwrap();
+    drop(token);
+
+    let user = user.sid().unwrap();
+    assert!(sid_string(user.psid()).unwrap().starts_with("S-1-"));
+    assert_eq!(owner.sid().unwrap() == user, same_owner);
+    assert_eq!(integrity.sid().unwrap().single_rid().unwrap(), rid);
 }
 
 #[test]
-fn default_dacl_ace_bounds_sid_before_validation() {
-    let header = ACE_HEADER {
-        AceType: u8::try_from(ACCESS_ALLOWED_ACE_TYPE).unwrap(),
-        AceFlags: 0,
-        // Eight bytes for the ACE prefix, eight for the SID header, and two DWORDs.
-        AceSize: 24,
-    };
+fn token_sid_rejects_wrong_class_and_embedded_address_outside_output() {
+    let bytes = 2 * size_of::<usize>();
+    for offset in [0, size_of::<usize>() + 1, bytes] {
+        let mut words = vec![0; 3];
+        words[0] = words.as_ptr().addr() + offset;
+        assert!(
+            test_buffer(words, bytes, TokenBufferClass::User)
+                .sid()
+                .is_err()
+        );
+    }
 
-    let error = read_bounded_ace_sid(header, 3, || {
-        panic!("out-of-bounds SID reached validation");
-    })
-    .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    let token = open_token(TokenSource::CurrentProcess, TOKEN_QUERY).unwrap();
+    let groups = token_buffer(&token, TokenBufferClass::Groups).unwrap();
+    assert!(groups.sid().is_err());
+}
 
-    let text = read_bounded_ace_sid(header, 2, || Ok("S-1-5-32-544".to_owned())).unwrap();
-    assert_eq!(text, "S-1-5-32-544");
+#[test]
+fn sid_checks_revision_width_and_single_subauthority() {
+    let low = sid(WinLowLabelSid).unwrap().map(u32::to_le_bytes);
+    let administrators = sid(WinBuiltinAdministratorsSid)
+        .unwrap()
+        .map(u32::to_le_bytes);
+    let low = low.as_flattened();
+    assert_eq!(
+        Sid::parse(low).unwrap().single_rid().unwrap(),
+        SECURITY_MANDATORY_LOW_RID as u32
+    );
+    assert!(
+        Sid::parse(administrators.as_flattened())
+            .unwrap()
+            .single_rid()
+            .is_err()
+    );
+    assert!(Sid::parse(&low[..Sid::HEADER + 3]).is_err());
+    assert!(Sid::parse(&[2, 1, 0, 0, 0, 0, 0, 16, 0, 16, 0, 0]).is_err());
+    assert!(Sid::parse(&[1, 16, 0, 0, 0, 0, 0, 16]).is_err());
+}
+
+#[test]
+fn allowed_ace_rejects_a_sid_that_crosses_its_boundary() {
+    let mut two_aces = [0; 40];
+    let kind = u8::try_from(ACCESS_ALLOWED_ACE_TYPE).unwrap();
+    let [a, b, c, d] = GENERIC_ALL.to_le_bytes();
+    let ace = [
+        kind, 0, 20, 0, a, b, c, d, 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0,
+    ];
+    two_aces[..20].copy_from_slice(&ace);
+    two_aces[20..].copy_from_slice(&ace);
+    let (system, next) = allowed_ace_sid(&two_aces).unwrap();
+    let expected = sid(WinLocalSystemSid).unwrap().map(u32::to_le_bytes);
+    assert!(system == Sid::parse(expected.as_flattened()).unwrap());
+    assert_eq!(next, ace);
+    assert!(allowed_ace_sid(&two_aces[..19]).is_err());
+    for (offset, value) in [(0, kind + 1), (1, 1), (2, 19), (4, a ^ 1), (9, 2)] {
+        let mut invalid = two_aces;
+        invalid[offset] = value;
+        assert!(allowed_ace_sid(&invalid).is_err());
+    }
+}
+
+#[test]
+fn default_dacl_verifies_a_restricted_token() {
+    let source = open_token(TokenSource::CurrentProcess, TOKEN_SOURCE_ACCESS).unwrap();
+    let restricted = restrict_token(&source, &[]).unwrap();
+    verify_default_dacl(&restricted).unwrap();
 }
 
 #[test]
 fn token_arrays_reject_missing_or_out_of_bounds_counts() {
-    assert_eq!(
-        token_groups(&[]).err().unwrap().kind(),
-        io::ErrorKind::PermissionDenied
+    for words in [vec![], vec![usize::try_from(u32::MAX).unwrap(); 2]] {
+        let bytes = size_of_val(words.as_slice());
+        let buffer = test_buffer(words, bytes, TokenBufferClass::Groups);
+        assert_eq!(
+            token_entries::<SID_AND_ATTRIBUTES>(&buffer)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            privilege_entries(&buffer).err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    let zero = test_buffer(vec![0], size_of::<u32>(), TokenBufferClass::Groups);
+    assert!(
+        token_entries::<SID_AND_ATTRIBUTES>(&zero)
+            .unwrap()
+            .is_empty()
     );
-    assert_eq!(
-        privilege_entries(&[]).err().unwrap().kind(),
-        io::ErrorKind::PermissionDenied
-    );
-    let truncated = [usize::try_from(u32::MAX).unwrap(); 2];
-    assert_eq!(
-        token_groups(&truncated).err().unwrap().kind(),
-        io::ErrorKind::PermissionDenied
-    );
-    assert_eq!(
-        privilege_entries(&truncated).err().unwrap().kind(),
-        io::ErrorKind::PermissionDenied
-    );
-    assert!(token_groups(&[0]).unwrap().is_empty());
-    assert!(privilege_entries(&[0]).unwrap().is_empty());
+    assert!(privilege_entries(&zero).unwrap().is_empty());
 }
 
 #[test]
@@ -255,16 +314,30 @@ fn token_entries_reads_the_trailing_array_and_rejects_an_overrun() {
             .collect::<Vec<_>>()
     };
 
-    let valid = words(2);
+    let bytes = 7 * size_of::<u32>();
+    let valid = test_buffer(words(2), bytes, TokenBufferClass::Privileges);
     let entries = token_entries::<LUID_AND_ATTRIBUTES>(&valid).unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!((entries[1].Luid.LowPart, entries[1].Attributes), (19, 4));
 
+    assert!(
+        token_entries::<LUID_AND_ATTRIBUTES>(&test_buffer(
+            words(2),
+            bytes - 1,
+            TokenBufferClass::Privileges,
+        ))
+        .is_err()
+    );
+
     assert_eq!(
-        token_entries::<LUID_AND_ATTRIBUTES>(&words(3))
-            .err()
-            .unwrap()
-            .kind(),
+        token_entries::<LUID_AND_ATTRIBUTES>(&test_buffer(
+            words(3),
+            bytes,
+            TokenBufferClass::Privileges
+        ))
+        .err()
+        .unwrap()
+        .kind(),
         io::ErrorKind::PermissionDenied
     );
 }
