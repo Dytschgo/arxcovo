@@ -1,6 +1,6 @@
 """Pure controls for the R2 launcher and stage receipts."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import errno
 import hashlib
 import io
@@ -10,11 +10,13 @@ from pathlib import Path, PurePosixPath
 import stat
 import struct
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
+from threading import get_ident
 from types import SimpleNamespace
 import time
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 
 import fixture
 import isolation
@@ -1563,6 +1565,443 @@ class LiveCampaign(unittest.TestCase):
         operations.recover.assert_not_called()
         res.stop_live.assert_not_called()
         res.cleanup.assert_called_once()
+
+
+class ReconnectDiagnostics(unittest.TestCase):
+    baseline = ({1: 1, 3: 2, 4: 1, 6: 1},
+                [((5, 1, 9), b"membership-before-sentinel"), ((5, 1, 10), b"membership-second-sentinel")],
+                [(5, 1, 8)], (5, 1))
+
+    def observe(self, phase, followups=(), *, latest=None, cleanup=(), budget=60.0, resources=None, read_followup=None):
+        if resources is None:
+            resources = Mock(root=Path("/fixture"), facts={}, failure_diagnostic=None)
+            resources.cleanup.return_value = list(cleanup)
+        campaign = run.Campaign(resources)
+        campaign.status = {**run.ACCOUNT, "normal_closes": 0}
+        clock = SimpleNamespace(now=0.0)
+        samples = []
+        observations = Mock(side_effect=[phase, *(followups or ())])
+        read_evidence, read_owner = read_followup or campaign.evidence, campaign.owner
+        handle = b"query-handle-sentinel".ljust(32, b"h")
+        before = bytes((1, 1, 1, 1, 1)) + struct.pack(">QQ", 120, 121) + handle
+        after = bytes((1, 2, 2, 1, 1)) + struct.pack(">QQ", 130, 131) + handle
+        owner_times = iter((before, after))
+        stdout = (b"raw-output-sentinel\nC16_ANCHOR anchor-refused\n"
+                  b"test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n")
+
+        def sleep(delay):
+            clock.now += delay
+
+        def owner(node, action, tag, width, end, **options):
+            if action == "owner-time":
+                return next(owner_times)
+            return read_owner(node, action, tag, width, end, **options)
+
+        def evidence(node, end, **options):
+            samples.append((node, round(clock.now, 3), round(end, 3)))
+            if followups is None and len(samples) > 1:
+                return read_evidence(node, end, **options)
+            return bytes([observations(), 2, 1]) + b"status-payload-sentinel".ljust(26, b"s")
+
+        def child_reply(resources, node, action, end, data=b"", limit=256, **options):
+            if action == "anchor":
+                return stdout
+            return read_child(resources, node, action, end, data, limit, **options)
+
+        read_child = run.child_reply
+
+        def activate(end):
+            clock.now = end - budget
+            campaign.retry_consumed(bytearray(b"paste-sentinel"), 100, end)
+
+        with patch.object(run, "checked_metadata", return_value=({"modules": {}}, None, None, None, None)), \
+             patch.object(run, "Resources", return_value=resources), patch.object(run, "stage", return_value={}), \
+             patch.object(run, "Campaign", return_value=campaign), \
+             patch.object(campaign, "activate", side_effect=activate), \
+             patch.object(campaign, "build_and_mint") as build, patch.object(campaign, "recover"), \
+             patch.object(campaign, "seal"), patch.object(campaign, "ready", return_value=b"\x04\x01\x01"), \
+             patch.object(campaign, "owner", side_effect=owner), \
+             patch.object(campaign, "evidence", side_effect=evidence), \
+             patch.object(run, "log_audit", side_effect=[self.baseline, self.baseline if latest is None else latest]) as audit, \
+             patch.object(run, "child_reply", side_effect=child_reply) as child, \
+             patch.object(run.time, "monotonic", side_effect=lambda: clock.now), \
+             patch.object(run.time, "sleep", side_effect=sleep):
+            encoded = run.encode_receipt(run.live_run({}, 1001))
+        receipt = json.loads(encoded)
+        self.assertEqual([args for args in child.call_args_list if args.args[2] == "anchor"],
+                         [call(resources, "b", "anchor", 60.0, bytearray(b"paste-sentinel"), limit=1024)])
+        self.assertEqual(audit.call_args_list, [call(resources.root / "a")] * 2)
+        self.assertEqual(build.call_count, int(receipt["first"] is None))
+        for sentinel in ("query-handle", "membership-before", "membership-second", "membership-after",
+                         "raw-output", "paste", "status-payload", "read-error"):
+            self.assertNotIn(sentinel + "-sentinel", encoded)
+        return receipt, samples
+
+    def assert_reconnect_failure(self, receipt, phase, *, recovery=None, deltas=None, membership=False, mints=False):
+        self.assertEqual(receipt["first"], {"phase": "activation", "category": "reconnect-no-binding"})
+        founder_phase = {"initial": phase}
+        if recovery is not None:
+            founder_phase["recovery"] = recovery
+        self.assertEqual(receipt["founder_phase"], founder_phase)
+        self.assertEqual(receipt["audit_drift"], {
+            "count_deltas": {"1": 0, "3": 0, "4": 0, "6": 0, **(deltas or {})},
+            "membership_changed": membership,
+            "mint_positions_changed": mints,
+        })
+        for field in ("membership_changed", "mint_positions_changed"):
+            self.assertIs(type(receipt["audit_drift"][field]), bool)
+
+    def test_passing_reconnect_emits_no_diagnostics_or_followup(self):
+        receipt, samples = self.observe(4)
+        self.assertIsNone(receipt["first"])
+        self.assertEqual(receipt["cleanup"], "confirmed")
+        self.assertNotIn("founder_phase", receipt)
+        self.assertNotIn("audit_drift", receipt)
+        self.assertEqual(samples, [("a", 0.0, 60.0)])
+
+    def test_transient_phase_preserves_failed_assertion_and_incomplete_cleanup(self):
+        receipt, samples = self.observe(3, [4], cleanup=["unit-a2"])
+        self.assert_reconnect_failure(receipt, 3, recovery="returned-to-4")
+        self.assertEqual(receipt["cleanup"], "incomplete")
+        self.assertEqual(receipt["cleanup_errors"], ["unit-a2"])
+        self.assertEqual(samples, [("a", 0.0, 60.0), ("a", 0.04, 0.18)])
+
+    def test_persistent_phase_uses_at_most_three_followups(self):
+        receipt, samples = self.observe(3, [3, 3, 3, 4])
+        self.assert_reconnect_failure(receipt, 3, recovery="still-3")
+        self.assertEqual(samples, [("a", 0.0, 60.0), ("a", 0.04, 0.18), ("a", 0.08, 0.18), ("a", 0.12, 0.18)])
+
+    def test_unavailable_and_other_phase_preserve_failed_assertion(self):
+        for followup, recovery in ((fixture.Refusal("read-error-sentinel"), "unavailable"), (5, "other-phase")):
+            with self.subTest(recovery=recovery):
+                receipt, samples = self.observe(3, [followup])
+                self.assert_reconnect_failure(receipt, 3, recovery=recovery)
+                self.assertEqual(samples, [("a", 0.0, 60.0), ("a", 0.04, 0.18)])
+        receipt, samples = self.observe(5)
+        self.assert_reconnect_failure(receipt, 5)
+        self.assertEqual(samples, [("a", 0.0, 60.0)])
+
+    def test_followup_deadline_is_capped_by_activation(self):
+        receipt, samples = self.observe(3, [3, 3, 4], budget=0.11)
+        self.assert_reconnect_failure(receipt, 3, recovery="unavailable")
+        self.assertEqual(samples, [("a", 59.89, 60.0), ("a", 59.93, 59.98), ("a", 59.97, 59.98)])
+        receipt, samples = self.observe(3, budget=0.03)
+        self.assert_reconnect_failure(receipt, 3, recovery="unavailable")
+        self.assertEqual(samples, [("a", 59.97, 60.0)])
+
+    def test_followup_cannot_observe_recovery_after_deadline(self):
+        campaign = run.Campaign(None)
+        for overrun in ("sleep", "read"):
+            with self.subTest(overrun=overrun):
+                clock = SimpleNamespace(now=0.0)
+
+                def sleep(delay):
+                    clock.now += 0.201 if overrun == "sleep" else delay
+
+                def late_evidence(_node, _end, **_options):
+                    clock.now = 0.201
+                    return b"\x04"
+
+                with patch.object(run.time, "monotonic", side_effect=lambda: clock.now), \
+                     patch.object(run.time, "sleep", side_effect=sleep), \
+                     patch.object(campaign, "evidence", side_effect=late_evidence) as sample:
+                    self.assertEqual(campaign.reconnect_phase_recovery(60.0), "unavailable")
+                self.assertEqual(sample.call_args_list,
+                                 [call("a", 0.2 - 0.02, reap=ANY, launch=ANY)] if overrun == "read" else [])
+
+    def test_stalled_followup_kills_and_reaps_within_both_deadlines(self):
+        for budget in (60.0, 0.1):
+            for stalled_at in ("identity", "entry-attribution", "status"):
+                with self.subTest(budget=budget, stalled_at=stalled_at):
+                    self.check_stalled_followup(budget, stalled_at, reap_delay=0.01)
+
+    def test_followup_defers_reaping_when_sigkill_exit_outlasts_budget(self):
+        self.check_stalled_followup(0.1, "status", reap_delay=0.03)
+
+    def test_followup_times_out_stalled_popen_and_reaps_late_child(self):
+        for budget in (60.0, 0.1):
+            for stalled_at in ("identity", "entry-attribution", "status"):
+                with self.subTest(budget=budget, stalled_at=stalled_at):
+                    self.check_stalled_followup(budget, stalled_at, reap_delay=0.01, launch_delay=0.25)
+
+    def check_unsettled_launch_cli(self, slack, expected_deferred_wait):
+        child = """
+import sys
+from threading import Event
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, sys.argv[1])
+from test_run import ReconnectDiagnostics, fixture, isolation, run
+
+slack = float(sys.argv[2])
+identity = {"repo": run.REPO, "head": "0" * 40, "run": "1", "attempt": "1"}
+resources = isolation.Resources(identity, fixture.load_pins(), fixture.TOOLS, live=True)
+entered, blocked = Event(), Event()
+waits = []
+real_live_run = run.live_run
+real_result = run.Future.result
+
+def stall(*_args, **_options):
+    entered.set()
+    blocked.wait()
+
+def timeout_pending(_future, *, timeout):
+    assert entered.wait(timeout=5)
+    waits.append(timeout)
+    try:
+        return real_result(_future, timeout=timeout)
+    except TimeoutError:
+        run.time.sleep(timeout)
+        raise
+
+def followup(_node, _end, *, launch, **_options):
+    launch(["fixture-helper"], start_new_session=True)
+
+def teardown(end):
+    resources.facts["fixture_budget"] = fixture.remaining(end)
+    run.time.sleep(fixture.LIVE_TIME["cleanup"] - slack)
+    resources.facts["fixture_removed"] = True
+
+resources.remember("fixture-teardown", teardown)
+
+def live_fixture(_env, _uid):
+    with patch.object(run, "live_run", real_live_run):
+        receipt, _samples = ReconnectDiagnostics().observe(
+            3, None, resources=resources, budget=0.1, read_followup=followup)
+    assert len(waits) == 2
+    assert 0 <= waits[1] <= 0.020001, waits
+    assert not blocked.is_set()
+    receipt["containment"]["deferred_wait"] = waits[1]
+    return receipt
+
+with patch.multiple(resources, contain=Mock(), network=Mock(), retire_probes=Mock()), \\
+     patch.object(run.subprocess, "Popen", side_effect=stall), \\
+     patch.object(run.Future, "result", timeout_pending), \\
+     patch.object(run, "live_run", side_effect=live_fixture), \\
+     patch.object(run.sys, "platform", "linux"), patch.object(run.os, "geteuid", return_value=0, create=True):
+    sys.exit(run.entry(["--mode", "live"], {"SUDO_UID": "1001"}))
+"""
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", child, str(fixture.HERE), str(slack)],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr, "")
+        lines = result.stdout.splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("C16 receipt "))
+        receipt = json.loads(lines[0].removeprefix("C16 receipt "))
+        self.assert_reconnect_failure(receipt, 3, recovery="unavailable")
+        self.assertAlmostEqual(receipt["containment"]["fixture_budget"], fixture.LIVE_TIME["cleanup"])
+        self.assertIs(receipt["containment"]["fixture_removed"], True)
+        self.assertAlmostEqual(receipt["containment"]["deferred_wait"], expected_deferred_wait, places=6)
+        self.assertEqual(receipt["cleanup"], "incomplete")
+        self.assertEqual(receipt["cleanup_errors"], ["status-launch"])
+        if slack <= 0.02:
+            self.assertGreaterEqual(receipt["durations_seconds"]["cleanup"], fixture.LIVE_TIME["cleanup"])
+
+    def test_unsettled_launch_leaves_teardown_budget_and_cli_exits_with_receipt(self):
+        self.check_unsettled_launch_cli(0.05, 0.02)
+
+    def test_unsettled_launch_preserves_cleanup_errors_at_phase_deadline(self):
+        for slack in (0.01, 0.0):
+            with self.subTest(slack=slack):
+                self.check_unsettled_launch_cli(slack, slack)
+
+    def test_cleanup_phase_deadline_preserves_collected_errors_and_deadline_classification(self):
+        for collected in (["status-launch"], []):
+            with self.subTest(collected=collected):
+                clock = SimpleNamespace(now=0.0)
+
+                def cleanup(end):
+                    clock.now = end
+                    return list(collected)
+
+                resource = SimpleNamespace(contain=lambda _end: None, network=lambda _end: None,
+                                           facts={}, cleanup=cleanup)
+                with patch.object(run.time, "monotonic", side_effect=lambda: clock.now):
+                    receipt = run.Qualification().run(lambda _end: ({}, {}, resource), lambda *_: {})
+                self.assertEqual(receipt["first"], {"phase": "cleanup", "category": "phase-deadline"})
+                self.assertEqual(receipt["cleanup"], "incomplete")
+                if collected:
+                    self.assertEqual(receipt["cleanup_errors"], collected)
+                else:
+                    self.assertNotIn("cleanup_errors", receipt)
+
+    def check_stalled_followup(self, budget, stalled_at, *, reap_delay, launch_delay=0):
+        identity = {"repo": run.REPO, "head": "0" * 40, "run": "1", "attempt": "1"}
+        resources = isolation.Resources(identity, fixture.load_pins(), fixture.TOOLS, live=True)
+        unit, invocation, main = "fixture-a2.service", "invocation", 2468
+        resources.nodes["a"] = ("a2", (unit, invocation, main), Path("/proc/2468"), None)
+        resources.daemons["a"] = Mock(pid=3000)
+        resources.daemons["a"].poll.return_value = None
+        facts = (f"Id={unit}\nLoadState=loaded\nActiveState=active\nControlGroup=/system.slice/{unit}\n"
+                 f"MainPID={main}\nInvocationID={invocation}\n").encode("ascii")
+        proc_files = {"children": b"3001\n", "cgroup": f"0::/system.slice/{unit}/init\n".encode("ascii"),
+                      "status": b"NSpid:\t3001\t99\n"}
+        stalled = Mock(pid=9000)
+        stalled.stdin = Mock()
+        stalled.poll.return_value = None
+        completed = Mock()
+        completed.wait.return_value = 0
+        commands, sessions, waits, kills = [], [], [], []
+        stop_index = {"identity": 0, "entry-attribution": 1, "status": 2}[stalled_at]
+        activated_on = get_ident()
+        constructor_entered, release_constructor = run.Event(), run.Event()
+        workers, future_waits = [], []
+        real_thread, real_result = run.Thread, run.Future.result
+        started_launch = None
+
+        def thread(**options):
+            worker = real_thread(**options)
+            workers.append(worker)
+            return worker
+
+        def future_result(future, *, timeout):
+            index = len(future_waits)
+            future_waits.append(timeout)
+            if launch_delay and index == stop_index:
+                self.assertTrue(constructor_entered.wait(timeout=5))
+                run.time.sleep(timeout)
+                raise TimeoutError
+            if launch_delay and index == stop_index + 1:
+                self.assertTrue(release_constructor.is_set())
+                self.assertLessEqual(timeout, 0.020001)
+            return real_result(future, timeout=5)
+
+        def fixture_teardown(end):
+            until_launch = started_launch + launch_delay - run.time.monotonic()
+            self.assertGreater(fixture.remaining(end), until_launch)
+            run.time.sleep(until_launch)
+            release_constructor.set()
+
+        if launch_delay:
+            resources.remember("fixture-teardown", fixture_teardown)
+
+        def popen(argv, *, start_new_session=False, **_options):
+            nonlocal started_launch
+            commands.append(Path(argv[0]).name)
+            sessions.append(start_new_session)
+            if len(commands) != stop_index + 1:
+                return completed
+            if launch_delay:
+                started_launch = run.time.monotonic()
+                constructor_entered.set()
+                if get_ident() == activated_on:
+                    run.time.sleep(launch_delay)
+                else:
+                    self.assertTrue(release_constructor.wait(timeout=5))
+            return stalled
+
+        def select_capture(timeout):
+            if len(commands) == stop_index + 1:
+                run.time.sleep(timeout)
+                return []
+            return [object()]
+
+        def select_status(_read, _write, _error, timeout):
+            run.time.sleep(timeout)
+            return [], [], []
+
+        def kill(pid, signum):
+            kills.append((pid, signum, run.time.monotonic()))
+
+        def wait(timeout=None):
+            started = run.time.monotonic()
+            until_exit = max(0, kills[0][2] + reap_delay - started) if kills else float("inf")
+            if timeout is None:
+                self.assertTrue(kills)
+                run.time.sleep(until_exit)
+                waits.append((started, None, run.time.monotonic()))
+                stalled.poll.return_value = -9
+                return -9
+            run.time.sleep(min(timeout, until_exit))
+            waits.append((started, timeout, run.time.monotonic()))
+            if until_exit > timeout:
+                raise subprocess.TimeoutExpired(["status-helper"], timeout)
+            stalled.poll.return_value = -9
+            return -9
+
+        stalled.wait.side_effect = wait
+        stalled.kill.side_effect = lambda: kill(stalled.pid, 9)
+        selector = Mock()
+        selector.select.side_effect = select_capture
+        stat_facts = os.stat_result((stat.S_IFDIR, 1, 1, 1, 0, 21071, 0, 0, 0, 0))
+        with patch.multiple(resources, contain=Mock(), network=Mock(), retire_probes=Mock()), \
+             patch.object(isolation, "bounded_read", side_effect=lambda path, _limit: proc_files[path.name]), \
+             patch.object(isolation, "check_security_status"), patch.object(type(resources.root), "stat", return_value=stat_facts), \
+             patch.object(run.subprocess, "Popen", side_effect=popen), \
+             patch.object(run, "Thread", side_effect=thread), patch.object(run.Future, "result", future_result), \
+             patch.object(fixture.selectors, "DefaultSelector", return_value=nullcontext(selector)), \
+             patch.object(run.os, "read", side_effect=[facts, b"", facts, b""]), \
+             patch.object(run.os, "set_blocking"), patch.object(run.os, "killpg", side_effect=kill, create=True), \
+             patch.object(fixture.signal, "SIGKILL", 9, create=True), \
+             patch.object(run.select, "select", side_effect=select_status):
+            try:
+                receipt, _samples = self.observe(3, None, budget=budget, resources=resources)
+            finally:
+                release_constructor.set()
+                for worker in workers:
+                    worker.join(timeout=5)
+                    self.assertFalse(worker.is_alive())
+
+        self.assert_reconnect_failure(receipt, 3, recovery="unavailable")
+        self.assertEqual(receipt["cleanup"], "confirmed")
+        self.assertEqual(commands, ["systemctl", "systemctl", "bootstrap"][:stop_index + 1])
+        start = 60.0 - budget
+        cutoff = start + min(budget, 0.2)
+        self.assertLessEqual(receipt["durations_seconds"]["activation"], cutoff)
+        self.assertTrue(all(sessions))
+        if launch_delay:
+            self.assertAlmostEqual(started_launch, start + 0.04)
+            self.assertAlmostEqual(started_launch + future_waits[stop_index], cutoff - 0.02)
+            self.assertAlmostEqual(kills[0][2], started_launch + launch_delay)
+            self.assertEqual(kills[0][:2], (stalled.pid, 9))
+            self.assertEqual(stalled.poll(), -9)
+            self.assertEqual(len(waits), 1)
+            self.assertIsNone(waits[0][1])
+            self.assertEqual([label for label, _action in resources.status_cleanup_stack], ["status-launch"])
+            stalled.stdin.close.assert_called_once()
+            stalled.stdout.close.assert_called_once()
+            return
+        self.assertAlmostEqual(kills[0][2], cutoff - 0.02)
+        self.assertEqual(kills[0][:2], (stalled.pid, 9))
+        self.assertAlmostEqual(waits[0][0] + waits[0][1], cutoff)
+        self.assertLessEqual(waits[0][2], cutoff)
+        stalled.stdout.close.assert_called_once()
+        if stalled_at == "status":
+            self.assertTrue(stalled.stdin.close.called)
+        if reap_delay > 0.02:
+            self.assertEqual(len(waits), 2)
+            self.assertAlmostEqual(waits[1][0], cutoff)
+        else:
+            self.assertEqual(len(waits), 1)
+        self.assertEqual(stalled.poll(), -9)
+
+    def test_issuer_with_audit_drift_reports_each_changed_field(self):
+        counts, members, mints, vote = self.baseline
+        for latest, flags in (
+            (({**counts, 6: 2}, members, mints, vote), {"deltas": {"6": 1}}),
+            ((counts, list(reversed(members)), mints, vote), {"membership": True}),
+            ((counts, [members[0], (members[1][0], b"membership-after-sentinel")], mints, vote), {"membership": True}),
+            ((counts, members, [(5, 1, 7)], vote), {"mints": True}),
+        ):
+            with self.subTest(flags=flags):
+                receipt, samples = self.observe(4, latest=latest)
+                self.assert_reconnect_failure(receipt, 4, **flags)
+                self.assertEqual(samples, [("a", 0.0, 60.0)])
+
+    def test_combined_drift_records_original_audit_and_recovered_phase(self):
+        latest = ({3: 1, 6: 63}, self.baseline[1][:1], [], self.baseline[3])
+        receipt, samples = self.observe(3, [3, 4], latest=latest)
+        self.assert_reconnect_failure(receipt, 3, recovery="returned-to-4",
+                                      deltas={"1": -1, "3": -1, "4": -1, "6": 62}, membership=True, mints=True)
+        self.assertEqual(samples, [("a", 0.0, 60.0), ("a", 0.04, 0.18), ("a", 0.08, 0.18)])
+
+    def test_vote_only_drift_keeps_consumed_anchor_category(self):
+        receipt, samples = self.observe(4, latest=(*self.baseline[:3], (6, 1)))
+        self.assertEqual(receipt["first"], {"phase": "activation", "category": "consumed-anchor-evidence"})
+        self.assertNotIn("founder_phase", receipt)
+        self.assertNotIn("audit_drift", receipt)
+        self.assertEqual(samples, [("a", 0.0, 60.0)])
 
 
 class MarkerPublication(unittest.TestCase):

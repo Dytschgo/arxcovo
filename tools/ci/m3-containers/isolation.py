@@ -17,7 +17,7 @@ import subprocess
 import time
 
 from fixture import (INNER, NETWORK, OUTER, Refusal, allocate, bounded_read, capture, data_layout,
-                     filesystem_facts, host_command, image_stat, private_directory, publish_exclusive,
+                     filesystem_facts, host_command, image_stat, kill_group, private_directory, publish_exclusive,
                      remaining, require, unique_pairs, vet_tool)
 
 
@@ -168,6 +168,7 @@ class Resources:
         self.probe_units = {}
         self.node_links = {}
         self.cleanup_stack = []
+        self.status_cleanup_stack = []
         self.facts = {}
         self.failure_diagnostic = None
 
@@ -177,13 +178,23 @@ class Resources:
     def remember(self, label, cleanup):
         self.cleanup_stack.append((label, cleanup))
 
+    def remember_status_cleanup(self, label, cleanup):
+        self.status_cleanup_stack.append((label, cleanup))
+
     def cleanup(self, end):
         errors = []
-        for label, action in reversed(self.cleanup_stack):
-            try:
-                action(end)
-            except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
-                errors.append(label)
+
+        def unwind(stack, deadline):
+            for label, action in reversed(stack):
+                try:
+                    action(deadline)
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+                    errors.append(label)
+
+        unwind(self.cleanup_stack, end)
+        if self.status_cleanup_stack:
+            # Give all deferred status helpers one shared wait after fixture teardown.
+            unwind(self.status_cleanup_stack, min(end, time.monotonic() + 0.02))
         return errors
 
     def arena(self):
@@ -617,16 +628,16 @@ class Resources:
             ipv6 = json_rows(self.ns(end, node, "-j", "-6", "route", "show", "table", "main"))
             endpoint_inventory(node, address, mac, links, ipv4, ipv6, temporary)
 
-    def unit_info(self, unit, end):
+    def unit_info(self, unit, end, **options):
         keys = ("Id", "LoadState", "ActiveState", "ControlGroup", "MainPID", "InvocationID",
                 "MemoryMax", "MemorySwapMax", "TasksMax", "CPUQuotaPerSecUSec", "LimitNOFILE", "LimitCORE")
-        result = self.cmd("systemctl", end, "show", unit, "--property=" + ",".join(keys), statuses=(0, 1))
+        result = self.cmd("systemctl", end, "show", unit, "--property=" + ",".join(keys), statuses=(0, 1), **options)
         rows = [line.split("=", 1) for line in result.splitlines()]
         require(all(len(row) == 2 for row in rows) and len(dict(rows)) == len(rows), "unit-fields")
         return dict(rows)
 
-    def attributed_unit(self, unit, invocation, end):
-        facts = self.unit_info(unit, end)
+    def attributed_unit(self, unit, invocation, end, **options):
+        facts = self.unit_info(unit, end, **options)
         if facts.get("LoadState") != "not-found":
             require(facts.get("LoadState") == "loaded" and facts.get("Id") == unit
                     and facts.get("InvocationID") == invocation
@@ -913,21 +924,34 @@ class Resources:
         self.remember(f"daemon-{instance}", lambda deadline: self.reap_live(launcher, deadline))
         self.wait_socket(node, "/run/c16/owner/socket", (21071, 21070), end, launcher)
 
-    def spawn_live(self, node, action, end, **stdio):
+    def spawn_live(self, node, action, end, *, reap=None, launch=None, **stdio):
         instance, (unit, invocation, pid), init, _ = self.nodes[node]
-        facts = self.attributed_unit(unit, invocation, end)
+        facts = self.attributed_unit(unit, invocation, end, reap=reap, launch=launch)
         require(facts["MainPID"] == str(pid) and init.is_dir(), "live-unit-attribution")
-        return subprocess.Popen([self.root / "bootstrap", "enter", self.id, instance, init.name, action],
-                                env={"PATH": "/usr/bin", "LC_ALL": "C"}, close_fds=True,
-                                stdin=stdio.get("stdin", subprocess.DEVNULL),
-                                stdout=stdio.get("stdout", subprocess.DEVNULL),
-                                stderr=subprocess.DEVNULL)
+        if reap is not None:
+            remaining(end)
+        spawn = subprocess.Popen if launch is None else launch
+        return spawn([self.root / "bootstrap", "enter", self.id, instance, init.name, action],
+                     env={"PATH": "/usr/bin", "LC_ALL": "C"}, close_fds=True,
+                     start_new_session=reap is not None, stdin=stdio.get("stdin", subprocess.DEVNULL),
+                     stdout=stdio.get("stdout", subprocess.DEVNULL), stderr=subprocess.DEVNULL)
 
     @staticmethod
     def reap_live(process, end):
         if process.poll() is None:
             process.kill()
         process.wait(timeout=remaining(end))
+
+    def reap_status_helper(self, process, end):
+        def kill_and_reap(deadline):
+            if process.poll() is None:
+                kill_group(process)
+                process.wait(timeout=max(0, deadline - time.monotonic()))
+
+        try:
+            kill_and_reap(end)
+        except (OSError, subprocess.TimeoutExpired):
+            self.remember_status_cleanup("status-helper", kill_and_reap)
 
     def wait_path(self, node, path, end, process=None):
         result = self.nodes[node][2] / "root" / path.removeprefix("/")
@@ -950,10 +974,11 @@ class Resources:
                 require(process.poll() is None, "live-process-exit")
             time.sleep(min(0.01, remaining(end)))
 
-    def daemon_identity(self, node, end):
+    def daemon_identity(self, node, end, *, reap=None, launch=None):
         _, (unit, invocation, main), init, _ = self.nodes[node]
         launcher = self.daemons[node]
-        require(launcher.poll() is None and self.attributed_unit(unit, invocation, end)["MainPID"] == str(main),
+        require(launcher.poll() is None
+                and self.attributed_unit(unit, invocation, end, reap=reap, launch=launch)["MainPID"] == str(main),
                 "daemon-unit-attribution")
         launcher_path = Path(f"/proc/{launcher.pid}")
         found = bounded_read(launcher_path / f"task/{launcher.pid}/children", 64).split()

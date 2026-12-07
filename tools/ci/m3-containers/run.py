@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+from concurrent.futures import Future
 from contextlib import closing, contextmanager
 import hashlib
 import json
@@ -15,6 +16,7 @@ import struct
 import stat
 import subprocess
 import sys
+from threading import Event, Thread
 import time
 
 # Python isolated mode removes the script directory from sys.path.
@@ -23,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixture import (ANCHOR_TEST, ENV, HERE, LIVE_TIME, MIB, ROOT, TIME, TOOLS, Refusal, bounded_read, capture,
                      check_host_profiles, file_digest, host_command, load_pins, plain_path, publish_exclusive,
                      require, select_daemon, stage_copy, stage_rootfs, verify_manifest, vet_tools, build_descriptor,
-                     install_live, node_endpoint, open_artifact, remaining, select_anchor_probe)
+                     install_live, kill_group, node_endpoint, open_artifact, remaining, select_anchor_probe)
 from isolation import Resources, check_host_routes, json_rows, stable_rules
 
 REPO = "Dytschgo/arxcovo"
@@ -169,6 +171,26 @@ class Qualification:
         finally:
             self.receipt["durations_seconds"][name] = round(time.monotonic() - start, 3)
 
+    def finish_cleanup(self, callback):
+        errors = []
+
+        def run_cleanup(end):
+            collected = callback(end)
+            if collected:
+                errors.extend(collected)
+            return collected
+
+        try:
+            self.phase("cleanup", run_cleanup)
+            self.receipt["cleanup"] = "incomplete" if errors else "confirmed"
+            if errors:
+                self.latch(Refusal("partial-cleanup"))
+        except ERRORS as error:
+            self.receipt["cleanup"] = "incomplete"
+            self.latch(error)
+        if errors:
+            self.receipt["cleanup_errors"] = errors
+
     def run(self, preflight, stage):
         try:
             identity, assets, resources = self.phase("preflight", preflight)
@@ -180,15 +202,7 @@ class Qualification:
             self.receipt["containment"] = resources.facts
         except ERRORS as error:
             self.latch(error)
-        try:
-            errors = self.phase("cleanup", self.resources.cleanup if self.resources else lambda _end: [])
-            self.receipt["cleanup"] = "confirmed" if not errors else "incomplete"
-            if errors:
-                self.receipt["cleanup_errors"] = errors
-                self.latch(Refusal("partial-cleanup"))
-        except ERRORS as error:
-            self.receipt["cleanup"] = "incomplete"
-            self.latch(error)
+        self.finish_cleanup(self.resources.cleanup if self.resources else lambda _end: [])
         diagnostic = getattr(self.resources, "failure_diagnostic", None)
         if diagnostic is not None:
             self.receipt["diagnostic"] = diagnostic
@@ -512,18 +526,22 @@ def activity(path, forwarded):
 
 
 @contextmanager
-def child(resources, node, action, end, **streams):
-    process = resources.spawn_live(node, action, end, **streams)
+def child(resources, node, action, end, *, reap=None, launch=None, **streams):
+    process = resources.spawn_live(node, action, end, reap=reap, launch=launch, **streams)
     try:
         yield process
     finally:
         if process.stdin is not None:
             process.stdin.close()
         try:
-            process.wait(timeout=max(0.05, min(1, end - time.monotonic())))
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=1)
+            if reap is not None:
+                reap(process)
+            else:
+                try:
+                    process.wait(timeout=max(0.05, min(1, end - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=1)
         finally:
             if process.stdout is not None:
                 process.stdout.close()
@@ -542,8 +560,9 @@ def write_fd(fd, payload, end):
             total += count
 
 
-def child_reply(resources, node, action, end, data=b"", limit=256):
-    with child(resources, node, action, end, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+def child_reply(resources, node, action, end, data=b"", limit=256, *, reap=None, launch=None):
+    with child(resources, node, action, end, reap=reap, launch=launch,
+               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         deadline = min(end, time.monotonic() + 16)
         os.set_blocking(proc.stdin.fileno(), False)
         write_fd(proc.stdin.fileno(), data, deadline)
@@ -558,6 +577,59 @@ def child_reply(resources, node, action, end, data=b"", limit=256):
             require(len(result) <= limit, "live-command-output")
         require(proc.wait(timeout=remaining(deadline)) == 0, "live-command-exit")
         return bytes(result)
+
+
+def launch_status_helper(resources, end, argv, **options):
+    launched = Future()
+    finished = Future()
+    handoff = Event()
+    adopted = False
+
+    def spawn():
+        try:
+            remaining(end)
+            process = subprocess.Popen(argv, **options)
+        except BaseException as error:
+            launched.set_exception(error)
+            finished.set_result(None)
+            return
+        launched.set_result(process)
+        handoff.wait()
+        try:
+            if not adopted:
+                try:
+                    if process.poll() is None:
+                        kill_group(process)
+                finally:
+                    try:
+                        for stream in (process.stdin, process.stdout, process.stderr):
+                            if stream is not None:
+                                stream.close()
+                    finally:
+                        process.wait()
+        except BaseException as error:
+            finished.set_exception(error)
+        else:
+            finished.set_result(None)
+
+    def reap_launch(cleanup_end):
+        finished.result(timeout=max(0, cleanup_end - time.monotonic()))
+
+    remaining(end)
+    # A pending launch makes cleanup incomplete. The receipt can still reach the caller.
+    try:
+        Thread(target=spawn, daemon=True).start()
+    except RuntimeError:
+        raise Refusal("status-launch") from None
+    try:
+        process = launched.result(timeout=remaining(end))
+        remaining(end)
+        adopted = True
+        return process
+    finally:
+        handoff.set()
+        if not adopted:
+            resources.remember_status_cleanup("status-launch", reap_launch)
 
 
 @contextmanager
@@ -694,20 +766,21 @@ class Campaign:
                        "engine_starts": 0, "leader_kill": 0, "normal_closes": 0}
         self.checkpoints = {}
         self.anchor_diagnostic = None
+        self.reconnect_diagnostic = None
         self.build_diagnostic = None
         self.ledger_diagnostic = {}
         self.identities = None
 
-    def owner(self, node, action, tag, width, end, data=b""):
-        _, pid = self.resources.daemon_identity(node, end)
-        raw = child_reply(self.resources, node, action, end, data)
+    def owner(self, node, action, tag, width, end, data=b"", **options):
+        _, pid = self.resources.daemon_identity(node, end, **options)
+        raw = child_reply(self.resources, node, action, end, data, **options)
         require(len(raw) == width + 11 and raw[:4] == pid.to_bytes(4, "big")
                 and raw[4:9] == b"ARXO" + bytes([tag]) and raw[9:11] == width.to_bytes(2, "big"),
                 "owner-reply")
         return raw[11:]
 
-    def evidence(self, node, end):
-        raw = self.owner(node, "owner-status", 15, 29, end)
+    def evidence(self, node, end, **options):
+        raw = self.owner(node, "owner-status", 15, 29, end, **options)
         require(raw[0] < 6, "daemon-refused")
         return raw
 
@@ -717,6 +790,33 @@ class Campaign:
             if evidence[0] in states:
                 return evidence
             time.sleep(min(0.04, remaining(end)))
+
+    def reconnect_phase_recovery(self, end):
+        end = min(end, time.monotonic() + 0.2)
+        # Reserve part of the same window to kill and reap a stalled helper.
+        read_end = end - 0.02
+
+        def reap(process):
+            self.resources.reap_status_helper(process, end)
+
+        def launch(argv, **options):
+            return launch_status_helper(self.resources, read_end, argv, **options)
+
+        try:
+            for _ in range(3):
+                if remaining(read_end) <= 0.04:
+                    return "unavailable"
+                time.sleep(0.04)
+                remaining(read_end)
+                phase = self.evidence("a", read_end, reap=reap, launch=launch)[0]
+                remaining(read_end)
+                if phase == 4:
+                    return "returned-to-4"
+                if phase != 3:
+                    return "other-phase"
+        except ERRORS:
+            return "unavailable"
+        return "still-3"
 
     def data(self, node):
         return self.resources.root / node
@@ -786,7 +886,24 @@ class Campaign:
         after = time_evidence(self.owner("a", "owner-time", 16, 53, end))
         evidence = self.evidence("a", end)
         latest = log_audit(self.data("a"))
-        require(evidence[0] == 4 and first[:3] == latest[:3], "reconnect-no-binding")
+        try:
+            require(evidence[0] == 4 and first[:3] == latest[:3], "reconnect-no-binding")
+        except Refusal:
+            phase = evidence[0]
+            founder_phase = {"initial": phase}
+            if phase == 3:
+                founder_phase["recovery"] = self.reconnect_phase_recovery(end)
+            self.reconnect_diagnostic = {
+                "founder_phase": founder_phase,
+                "audit_drift": {
+                    # log_audit validates the kind and caps each audit at 64 rows.
+                    "count_deltas": {str(kind): latest[0].get(kind, 0) - first[0].get(kind, 0)
+                                     for kind in (1, 3, 4, 6)},
+                    "membership_changed": first[1] != latest[1],
+                    "mint_positions_changed": first[2] != latest[2],
+                },
+            }
+            raise
         check_reconnect(before, after, mint_clock, first[3], latest[3], tuple(evidence[1:3]))
 
     @contextmanager
@@ -1074,6 +1191,8 @@ def live_run(env, uid):
         driver.latch(error)
         if campaign is not None and driver.receipt["first"]["category"] == "anchor-client-refusal":
             driver.receipt["anchor_diagnostic"] = campaign.anchor_diagnostic
+        if campaign is not None and driver.receipt["first"]["category"] == "reconnect-no-binding":
+            driver.receipt.update(campaign.reconnect_diagnostic)
         if campaign is not None and driver.receipt["first"]["category"] == "target-build-result":
             driver.receipt["diagnostic"] = campaign.build_diagnostic
 
@@ -1091,15 +1210,7 @@ def live_run(env, uid):
                 driver.latch(Refusal("operation-accounting"))
         return driver.resources.cleanup(end) if driver.resources else []
 
-    try:
-        errors = driver.phase("cleanup", cleanup)
-        driver.receipt["cleanup"] = "incomplete" if errors else "confirmed"
-        if errors:
-            driver.receipt["cleanup_errors"] = errors
-            driver.latch(Refusal("partial-cleanup"))
-    except ERRORS as error:
-        driver.receipt["cleanup"] = "incomplete"
-        driver.latch(error)
+    driver.finish_cleanup(cleanup)
     if driver.resources and driver.resources.failure_diagnostic is not None:
         driver.receipt.setdefault("diagnostic", driver.resources.failure_diagnostic)
     if campaign is not None and campaign.ledger_diagnostic:

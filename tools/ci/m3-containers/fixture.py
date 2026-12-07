@@ -178,10 +178,20 @@ def load_pins():
     return check_pins(pins)
 
 
-def capture(argv, end, *, env=ENV, limit=65536, statuses=(0,)):
+def kill_group(process):
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (AttributeError, OSError):
+        process.kill()
+
+
+def capture(argv, end, *, env=ENV, limit=65536, statuses=(0,), reap=None, launch=None):
     """Read bounded output without logging user-controlled environment or stdout."""
-    child = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, start_new_session=True)
+    if reap is not None:
+        remaining(end)
+    spawn = subprocess.Popen if launch is None else launch
+    child = spawn(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT, start_new_session=True)
     try:
         result = bytearray()
         with selectors.DefaultSelector() as selector:
@@ -200,15 +210,15 @@ def capture(argv, end, *, env=ENV, limit=65536, statuses=(0,)):
         require(status in statuses, "command-status")
         return bytes(result)
     except BaseException:
-        if child.poll() is None:
+        if reap is None:
+            if child.poll() is None:
+                kill_group(child)
             try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except (AttributeError, ProcessLookupError, OSError):
-                child.kill()
-        try:
-            child.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            pass
+                child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            reap(child)
         raise
     finally:
         if child.stdout is not None:
