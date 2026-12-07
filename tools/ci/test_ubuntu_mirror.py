@@ -1,4 +1,3 @@
-import ast
 import contextlib
 import io
 import stat
@@ -61,21 +60,6 @@ def make_tree(directory):
     return root, source
 
 
-def emitted_refusal_reasons():
-    source = Path(mirror.__file__).read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    return {
-        node.args[0].value
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "Refusal"
-        and node.args
-        and isinstance(node.args[0], ast.Constant)
-        and isinstance(node.args[0].value, str)
-    }
-
-
 class UbuntuMirrorTests(unittest.TestCase):
     def setUp(self):
         # Windows lacks fchmod. Record the publication request on owned temp
@@ -83,6 +67,17 @@ class UbuntuMirrorTests(unittest.TestCase):
         chmod = patch.object(mirror.os, "fchmod", create=True)
         self.addCleanup(chmod.stop)
         chmod.start()
+
+    def assert_cli_refusal(self, action, phase, reason, detail="Refusal"):
+        with patch.object(mirror.sys, "argv", ["ubuntu_mirror.py"]), \
+             patch.object(mirror, "apply", side_effect=action), \
+             contextlib.redirect_stdout(io.StringIO()) as out, \
+             contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(mirror.main(), 1)
+        self.assertEqual(out.getvalue(), "")
+        diagnostic = err.getvalue()
+        self.assertEqual(diagnostic, f"ubuntu-mirror-refused phase={phase} reason={reason} detail={detail}\n")
+        self.assertLessEqual(len(diagnostic.encode("ascii")), 128)
 
     def test_complete_indirect_runner_plan_rechecks_and_publishes(self):
         self.assertEqual(len(MIRRORS), 144)
@@ -202,92 +197,125 @@ class UbuntuMirrorTests(unittest.TestCase):
                                 facts.st_ino += 1
                     return data, facts
 
+                reason = {"bytes": "filesystem.source_changed",
+                          "identity": "filesystem.source_identity_changed"}[change]
                 with patch.object(mirror.os, "replace") as publish:
-                    with self.assertRaises(mirror.Refusal):
-                        mirror._apply(root, read, fixture_directory)
+                    self.assert_cli_refusal(lambda: mirror._apply(root, read, fixture_directory),
+                                            "recheck", reason)
                 publish.assert_not_called()
                 self.assertEqual(source.read_bytes(), INDIRECT_SOURCE)
                 self.assertEqual(listing.read_bytes(), MIRRORS)
 
-    def test_publication_error_cleans_only_its_stage_and_preserves_target(self):
+    def test_publication_errors_identify_the_operation_and_preserve_targets(self):
+        cases = (
+            (mirror.tempfile, "mkstemp", "publish.stage_create", PermissionError),
+            (mirror.os, "fsync", "publish.stage_write", OSError),
+            (mirror.os, "replace", "publish.replace", PermissionError),
+        )
+        for module, operation, reason, error_type in cases:
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as directory:
+                root, source = make_tree(directory)
+                with patch.object(module, operation, side_effect=error_type("private-stage-input")):
+                    self.assert_cli_refusal(
+                        lambda: mirror._apply(root, fixture_reader, fixture_directory),
+                        "publish", reason, error_type.__name__)
+                self.assertEqual(source.read_bytes(), INDIRECT_SOURCE)
+                self.assertEqual((root / "apt-mirrors.txt").read_bytes(), MIRRORS)
+                self.assertFalse(any(root.rglob(".arxcovo-mirror-*")))
+
+    def test_stage_cleanup_error_has_its_own_attribution(self):
         with tempfile.TemporaryDirectory() as directory:
             root, source = make_tree(directory)
-            with patch.object(mirror.os, "replace", side_effect=OSError("injected")), \
-                 patch.object(mirror.os, "fchmod", create=True):
-                with self.assertRaises(mirror.Refusal) as caught:
-                    mirror._apply(root, fixture_reader, fixture_directory)
-            self.assertEqual(caught.exception.reason, "publish.replace")
-            self.assertIsInstance(caught.exception.__cause__, OSError)
+            with patch.object(mirror.os, "replace", side_effect=OSError("private-replace")), \
+                 patch.object(mirror.os, "unlink", side_effect=PermissionError("private-unlink")):
+                self.assert_cli_refusal(
+                    lambda: mirror._apply(root, fixture_reader, fixture_directory),
+                    "publish", "publish.stage_cleanup", "PermissionError")
             self.assertEqual(source.read_bytes(), INDIRECT_SOURCE)
             self.assertEqual((root / "apt-mirrors.txt").read_bytes(), MIRRORS)
-            self.assertFalse(any(root.rglob(".arxcovo-mirror-*")))
+            self.assertEqual(len(list(root.rglob(".arxcovo-mirror-*"))), 1)
 
-    def test_stage_creation_error_is_distinct_and_preserves_targets(self):
+    def test_later_publication_failure_preserves_prior_success(self):
         with tempfile.TemporaryDirectory() as directory:
             root, source = make_tree(directory)
+            direct = root / "sources.list"
+            direct.write_bytes(b"deb http://archive.ubuntu.com/ubuntu resolute main\n")
             listing = root / "apt-mirrors.txt"
-            with patch.object(mirror.tempfile, "mkstemp", side_effect=OSError("private-stage-create")), \
-                 patch.object(mirror, "apply", side_effect=lambda: mirror._apply(
-                     root, fixture_reader, fixture_directory)), \
-                 patch.object(mirror.sys, "argv", ["ubuntu_mirror.py"]), \
-                 contextlib.redirect_stdout(io.StringIO()) as out, \
-                 contextlib.redirect_stderr(io.StringIO()) as err:
-                self.assertEqual(mirror.main(), 1)
-            self.assertEqual(out.getvalue(), "")
-            self.assertEqual(err.getvalue(),
-                             "ubuntu-mirror-refused reason=publish.stage_create detail=OSError\n")
+            real_replace = mirror.os.replace
+
+            def replace(staged, target):
+                if target == listing:
+                    raise OSError("private-path")
+                real_replace(staged, target)
+
+            with patch.object(mirror.os, "replace", side_effect=replace):
+                self.assert_cli_refusal(lambda: mirror._apply(root, fixture_reader, fixture_directory),
+                                        "publish", "publish.replace", "OSError")
+            self.assertEqual(direct.read_bytes(),
+                             b"deb https://mirrors.edge.kernel.org/ubuntu resolute main\n")
             self.assertEqual(source.read_bytes(), INDIRECT_SOURCE)
             self.assertEqual(listing.read_bytes(), MIRRORS)
             self.assertFalse(any(root.rglob(".arxcovo-mirror-*")))
 
-    def test_stage_write_error_reports_cause_and_cleans_its_stage(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root, source = make_tree(directory)
-            listing = root / "apt-mirrors.txt"
-            created_stages = []
-            real_mkstemp = mirror.tempfile.mkstemp
-
-            def record_stage(*args, **kwargs):
-                descriptor, name = real_mkstemp(*args, **kwargs)
-                created_stages.append(Path(name))
-                return descriptor, name
-
-            with patch.object(mirror.tempfile, "mkstemp", side_effect=record_stage), \
-                 patch.object(mirror.os, "fsync", side_effect=OSError("private-stage-write")), \
-                 patch.object(mirror, "apply", side_effect=lambda: mirror._apply(
-                     root, fixture_reader, fixture_directory)), \
-                 patch.object(mirror.sys, "argv", ["ubuntu_mirror.py"]), \
-                 contextlib.redirect_stdout(io.StringIO()) as out, \
-                 contextlib.redirect_stderr(io.StringIO()) as err:
-                self.assertEqual(mirror.main(), 1)
-            self.assertEqual(out.getvalue(), "")
-            self.assertEqual(err.getvalue(),
-                             "ubuntu-mirror-refused reason=publish.stage_write detail=OSError\n")
-            self.assertEqual(len(created_stages), 1)
-            self.assertFalse(created_stages[0].exists())
-            self.assertEqual(source.read_bytes(), INDIRECT_SOURCE)
-            self.assertEqual(listing.read_bytes(), MIRRORS)
-            self.assertFalse(any(root.rglob(".arxcovo-mirror-*")))
-
-    def test_parent_guards_file_count_and_empty_plan_refuse_before_writes(self):
+    def test_directory_checks_identify_which_directory_refused(self):
         with tempfile.TemporaryDirectory() as directory:
             root, _ = make_tree(directory)
-            for mode, uid in [(stat.S_IFDIR | 0o777, 0), (stat.S_IFDIR | 0o755, 1),
-                              (stat.S_IFLNK | 0o755, 0)]:
-                with self.subTest(mode=mode, uid=uid), patch.object(mirror.os, "replace") as publish:
-                    with self.assertRaises(mirror.Refusal):
-                        mirror._apply(root, fixture_reader,
-                                      lambda _: SimpleNamespace(st_mode=mode, st_uid=uid))
+            for target, phase in ((root, "apt_root"), (root / "sources.list.d", "source_directory")):
+                for mode, uid in ((stat.S_IFDIR | 0o777, 0), (stat.S_IFDIR | 0o755, 1),
+                                  (stat.S_IFLNK | 0o755, 0)):
+                    def inspect(path):
+                        if path == target:
+                            return SimpleNamespace(st_mode=mode, st_uid=uid)
+                        return fixture_directory(path)
+
+                    with self.subTest(phase=phase, mode=mode, uid=uid), \
+                         patch.object(mirror.os, "replace") as publish:
+                        self.assert_cli_refusal(lambda: mirror._apply(root, fixture_reader, inspect),
+                                                phase, "filesystem.unsafe_apt_directory")
                     publish.assert_not_called()
-            for i in range(32):
-                (root / "sources.list.d" / f"vendor-{i}.list").write_bytes(b"# empty\n")
-            with self.assertRaises(mirror.Refusal):
-                mirror._apply(root, fixture_reader, fixture_directory)
-        with tempfile.TemporaryDirectory() as directory:
-            root, source = make_tree(directory)
-            source.write_bytes(b"# no active Ubuntu source\n")
-            with self.assertRaises(mirror.Refusal):
-                mirror._apply(root, fixture_reader, fixture_directory)
+
+                def fail_stat(path):
+                    if path == target:
+                        raise PermissionError("private-directory")
+                    return fixture_directory(path)
+
+                with self.subTest(phase=phase), patch.object(mirror.os, "replace") as publish:
+                    self.assert_cli_refusal(lambda: mirror._apply(root, fixture_reader, fail_stat),
+                                            phase, "filesystem.directory_stat", "PermissionError")
+                publish.assert_not_called()
+
+    def test_discovery_io_errors_identify_the_operation(self):
+        cases = (("iterdir", "source_directory", "filesystem.source_directory_list"),
+                 ("exists", "filesystem", "filesystem.legacy_source_probe"),
+                 ("is_symlink", "filesystem", "filesystem.legacy_source_probe"))
+        for operation, phase, reason in cases:
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as directory:
+                root, source = make_tree(directory)
+                with patch.object(mirror.Path, operation, side_effect=OSError("private-path")), \
+                     patch.object(mirror.os, "replace") as publish:
+                    self.assert_cli_refusal(
+                        lambda: mirror._apply(root, fixture_reader, fixture_directory),
+                        phase, reason, "OSError")
+                publish.assert_not_called()
+                self.assertEqual(source.read_bytes(), INDIRECT_SOURCE)
+
+    def test_empty_discovery_source_limit_and_empty_plan_refuse_before_writes(self):
+        cases = (("filesystem", "filesystem.no_sources"),
+                 ("filesystem", "filesystem.too_many_sources"), ("plan", "plan.no_changes"))
+        for phase, reason in cases:
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                root, source = make_tree(directory)
+                if reason == "filesystem.no_sources":
+                    source.unlink()
+                elif reason == "filesystem.too_many_sources":
+                    for i in range(32):
+                        (root / "sources.list.d" / f"vendor-{i}.list").write_bytes(b"# empty\n")
+                else:
+                    source.write_bytes(b"# no active Ubuntu source\n")
+                with patch.object(mirror.os, "replace") as publish:
+                    self.assert_cli_refusal(
+                        lambda: mirror._apply(root, fixture_reader, fixture_directory), phase, reason)
+                publish.assert_not_called()
 
     def test_lowercase_deb822_uri_is_recognized(self):
         before = INDIRECT_SOURCE.replace(b"URIs:", b"uris:")
@@ -312,15 +340,20 @@ class UbuntuMirrorTests(unittest.TestCase):
             mirror.rewrite(before, ".sources")
 
     def test_source_reads_are_bounded_and_check_native_facts(self):
-        facts = dict(st_mode=stat.S_IFREG | 0o644, st_uid=0, st_nlink=1, st_size=5)
-        cases = [(None, b"fixed", True), (dict(st_uid=1), b"fixed", False),
-                 (dict(st_nlink=2), b"fixed", False),
-                 (dict(st_mode=stat.S_IFREG | 0o666), b"fixed", False),
-                 (dict(st_mode=stat.S_IFDIR | 0o755), b"fixed", False),
-                 (dict(st_size=65537), b"fixed", False), (None, b"x" * 65537, False)]
-        for changes, data, accepted in cases:
-            info = SimpleNamespace(**(facts | (changes or {})))
-            with self.subTest(changes=changes, accepted=accepted), \
+        good = b"fixed"
+        cases = (
+            ({}, good, None, True),
+            ({"st_uid": 1}, good, "file.unsafe_metadata", False),
+            ({"st_nlink": 2}, good, "file.unsafe_metadata", False),
+            ({"st_mode": stat.S_IFREG | 0o666}, good, "file.unsafe_metadata", False),
+            ({"st_mode": stat.S_IFDIR | 0o755}, good, "file.unsafe_metadata", False),
+            ({"st_size": mirror.MAX_BYTES + 1}, good, "file.too_large", False),
+            ({}, b"x" * (mirror.MAX_BYTES + 1), "file.read_limit_exceeded", True),
+        )
+        facts = dict(st_mode=stat.S_IFREG | 0o644, st_uid=0, st_nlink=1, st_size=len(good))
+        for changes, data, reason, reads in cases:
+            info = SimpleNamespace(**(facts | changes))
+            with self.subTest(changes=changes, reason=reason), \
                  patch.object(mirror.os, "O_NOFOLLOW", 0x20000, create=True), \
                  patch.object(mirror.os, "O_CLOEXEC", 0x80000, create=True), \
                  patch.object(mirror.os, "O_NONBLOCK", 0x800, create=True), \
@@ -329,14 +362,93 @@ class UbuntuMirrorTests(unittest.TestCase):
                  patch.object(mirror.os, "fdopen") as file:
                 stream = file.return_value.__enter__.return_value
                 stream.read.return_value = data
-                if accepted:
-                    self.assertEqual(mirror.read_source("fixed"), (data, info))
-                    stream.read.assert_called_once_with(65537)
+                if reason is None:
+                    self.assertEqual(mirror.read_source("fixture"), (data, info))
                 else:
-                    with self.assertRaises(mirror.Refusal):
-                        mirror.read_source("fixed")
+                    self.assert_cli_refusal(lambda: mirror.read_source("fixture"), "file", reason)
+                if reads:
+                    stream.read.assert_called_once_with(mirror.MAX_BYTES + 1)
+                else:
+                    stream.read.assert_not_called()
                 self.assertEqual(opened.call_args.args[1],
                                  mirror.os.O_RDONLY | 0x20000 | 0x80000 | 0x800)
+
+    def test_native_read_faults_identify_the_operation_and_phase(self):
+        cases = (("open", "file.open_error"), ("fdopen", "file.stream_error"),
+                 ("fstat", "file.stat_error"), ("read", "file.read_error"),
+                 ("close", "file.stream_error"), ("unsafe", "file.unsafe_metadata"),
+                 ("oversized_metadata", "file.too_large"), ("oversized_read", "file.read_limit_exceeded"))
+        for phase in ("source_read", "mirror_list_read", "recheck"):
+            for operation, reason in cases:
+                with self.subTest(phase=phase, operation=operation), tempfile.TemporaryDirectory() as directory:
+                    root, source = make_tree(directory)
+                    listing = root / "apt-mirrors.txt"
+                    listing_reads = 0
+                    error_type = PermissionError
+                    if (phase, operation) == ("mirror_list_read", "open"):
+                        error_type = FileNotFoundError
+                    detail = ("Refusal" if operation in ("unsafe", "oversized_metadata", "oversized_read")
+                              else error_type.__name__)
+
+                    def read(path):
+                        nonlocal listing_reads
+                        if path == listing:
+                            listing_reads += 1
+                        fails = ((phase == "source_read" and path == source)
+                                 or (phase == "mirror_list_read" and listing_reads == 1)
+                                 or (phase == "recheck" and listing_reads == 2))
+                        if not fails:
+                            return fixture_reader(path)
+                        error = error_type("private-message\nprivate-tail", str(path))
+                        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0, st_nlink=1, st_size=0)
+                        with patch.object(mirror.os, "O_NOFOLLOW", 0x20000, create=True), \
+                             patch.object(mirror.os, "O_CLOEXEC", 0x80000, create=True), \
+                             patch.object(mirror.os, "O_NONBLOCK", 0x800, create=True), \
+                             patch.object(mirror.os, "open", return_value=123) as opened, \
+                             patch.object(mirror.os, "fstat", return_value=info) as metadata, \
+                             patch.object(mirror.os, "fdopen") as file:
+                            stream = file.return_value.__enter__.return_value
+                            stream.read.return_value = b""
+                            failing_call = {"open": opened, "fdopen": file, "fstat": metadata,
+                                            "read": stream.read, "close": file.return_value.__exit__}.get(operation)
+                            if failing_call is not None:
+                                failing_call.side_effect = error
+                            elif operation == "unsafe":
+                                info.st_nlink = 2
+                            elif operation == "oversized_metadata":
+                                info.st_size = mirror.MAX_BYTES + 1
+                            else:
+                                stream.read.return_value = b"x" * (mirror.MAX_BYTES + 1)
+                            return mirror.read_source(path)
+
+                    with patch.object(mirror.os, "replace") as publish:
+                        self.assert_cli_refusal(
+                            lambda: mirror._apply(root, read, fixture_directory),
+                            phase, reason, detail)
+                    publish.assert_not_called()
+                    self.assertEqual(source.read_bytes(), INDIRECT_SOURCE)
+                    self.assertEqual(listing.read_bytes(), MIRRORS)
+
+    def test_unclassified_read_errors_still_identify_the_phase(self):
+        for phase, fail_at in (("source_read", 1), ("mirror_list_read", 2), ("recheck", 3)):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                root, source = make_tree(directory)
+                reads = 0
+
+                def read(path):
+                    nonlocal reads
+                    reads += 1
+                    if reads == fail_at:
+                        raise FileNotFoundError(2, "private-message", str(path))
+                    return fixture_reader(path)
+
+                with patch.object(mirror.os, "replace") as publish:
+                    self.assert_cli_refusal(
+                        lambda: mirror._apply(root, read, fixture_directory),
+                        phase, "filesystem.io_error", "FileNotFoundError")
+                publish.assert_not_called()
+                self.assertEqual(source.read_bytes(), INDIRECT_SOURCE)
+                self.assertEqual((root / "apt-mirrors.txt").read_bytes(), MIRRORS)
 
     def test_deb822_preserves_every_byte_except_uri_values(self):
         before = (b"# fixed comment\nTypes: deb deb-src\nURIs: http://azure.archive.ubuntu.com/ubuntu/\n"
@@ -411,141 +523,130 @@ class UbuntuMirrorTests(unittest.TestCase):
 
     def test_context_refusal_precedes_any_filesystem_access(self):
         with patch.object(mirror, "runner_context", return_value=False), \
-             patch.object(mirror.Path, "lstat") as filesystem:
-            with self.assertRaises(mirror.Refusal) as caught:
-                mirror.apply()
-        self.assertEqual(caught.exception.reason, "runner.context_mismatch")
+             patch.object(mirror, "_apply") as filesystem:
+            self.assert_cli_refusal(mirror.apply, "runner", "runner.context_mismatch")
         filesystem.assert_not_called()
 
     def test_invalid_arguments_never_apply_or_echo(self):
         with patch.object(mirror.sys, "argv", ["ubuntu_mirror.py", "private-input"]), \
              patch.object(mirror, "apply") as apply, \
+             contextlib.redirect_stdout(io.StringIO()) as out, \
              contextlib.redirect_stderr(io.StringIO()) as error:
             self.assertEqual(mirror.main(), 2)
         apply.assert_not_called()
+        self.assertEqual(out.getvalue(), "")
         self.assertEqual(error.getvalue(), "ubuntu-mirror-arguments\n")
 
-    def test_native_failure_reports_only_fixed_token(self):
-        with patch.object(mirror.sys, "argv", ["ubuntu_mirror.py"]), \
-             patch.object(mirror, "apply", side_effect=OSError("private-error")), \
-             contextlib.redirect_stderr(io.StringIO()) as error:
-            self.assertEqual(mirror.main(), 1)
-        self.assertEqual(error.getvalue(),
-                         "ubuntu-mirror-refused reason=filesystem.io_error detail=OSError\n")
-
-    def test_refusal_diagnostic_uses_reason_and_safe_bounded_detail(self):
+    def test_fallback_diagnostics_use_only_fixed_tokens(self):
+        private_error_type = type("PrivateAccountError", (OSError,), {})
         cases = (
-            (mirror.Refusal("uri.not_allowlisted"),
-             "ubuntu-mirror-refused reason=uri.not_allowlisted detail=Refusal\n"),
-            (mirror.Refusal("publish.replace"),
-             "ubuntu-mirror-refused reason=publish.replace detail=Refusal\n"),
-            (mirror.Refusal("private host and secret"),
-             "ubuntu-mirror-refused reason=invalid_input detail=Refusal\n"),
-            (mirror.Refusal("r" * 300),
-             "ubuntu-mirror-refused reason=invalid_input detail=Refusal\n"),
+            (OSError("private-message", "/private-path"), "filesystem.io_error", "OSError"),
+            (private_error_type("private-message"), "filesystem.io_error", "Error"),
+            (mirror.Refusal("private_token"), "invalid_input", "Refusal"),
+            (mirror.Refusal("x" * 300), "invalid_input", "Refusal"),
+            (mirror.Refusal("private\nsecond line"), "invalid_input", "Refusal"),
         )
-        for failure, expected in cases:
-            with self.subTest(expected=expected), \
-                 patch.object(mirror.sys, "argv", ["ubuntu_mirror.py"]), \
-                 patch.object(mirror, "apply", side_effect=failure), \
-                 contextlib.redirect_stdout(io.StringIO()) as out, \
-                 contextlib.redirect_stderr(io.StringIO()) as err:
-                self.assertEqual(mirror.main(), 1)
-                self.assertEqual(out.getvalue(), "")
-                self.assertEqual(err.getvalue(), expected)
-                self.assertLessEqual(len(err.getvalue()), 160)
+        for failure, reason, detail in cases:
+            with self.subTest(detail=detail):
+                def fail():
+                    raise failure
+                self.assert_cli_refusal(fail, "internal", reason, detail)
 
-    def test_refusal_checks_keep_distinct_machine_readable_causes(self):
+    def test_source_validation_reasons_reach_cli_before_any_publication(self):
+        uri = b"http://archive.ubuntu.com/ubuntu"
+        prefix = b"deb " + uri + b" resolute main\n#"
+        deb822 = INDIRECT_SOURCE.replace(mirror.MIRROR_LIST.encode(), uri)
         cases = (
-            ("uri.unrecognized_ubuntu_host",
-             lambda: mirror.replacement("https://fixture.ubuntu.com/ubuntu")),
-            ("trust.insecure_option", lambda: mirror.trust("trusted=yes")),
-            ("source.list_malformed", lambda: mirror.rewrite_list("not a source")),
-            ("source.deb822_mixed_or_duplicate_uri",
-             lambda: mirror.rewrite_sources(
-                 "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu https://foreign.invalid/repo\n"
-                 "Suites: resolute\nComponents: main\n")),
-            ("input.too_large", lambda: mirror.rewrite(b"x" * 65537, ".list")),
-            ("input.nul_byte", lambda: mirror.rewrite(b"\x00", ".list")),
-            ("mirror_list.invalid_entry_syntax",
-             lambda: mirror.rewrite_mirror_list(b"https://archive.ubuntu.com/ubuntu priority:x\n")),
+            ("input.nul_byte", ".list", b"\x00"),
+            ("input.invalid_utf8", ".sources", b"\xff"),
+            ("input.invalid_value", ".list", b"deb https://[bad/ resolute main\n"),
+            ("output.too_large", ".list", prefix.ljust(mirror.MAX_BYTES, b"x")),
+            ("uri.unrecognized_ubuntu_host", ".list",
+             b"deb https://private.ubuntu.com/ubuntu resolute main\n"),
+            ("uri.not_allowlisted", ".list", b"deb " + uri + b"?private-data resolute main\n"),
+            ("source.list_malformed", ".list", b"private-source"),
+            ("source.list_missing_components", ".list", b"deb " + uri + b" resolute\n"),
+            ("trust.insecure_option", ".list", b"deb [trusted=yes] " + uri + b" resolute main\n"),
+            ("trust.valid_until_disabled", ".list",
+             b"deb [check-valid-until=no] " + uri + b" resolute main\n"),
+            ("trust.foreign_keyring", ".list",
+             b"deb [signed-by=/private] " + uri + b" resolute main\n"),
+            ("source.deb822_mixed_or_duplicate_uri", ".sources",
+             deb822.replace(uri, uri + b" https://foreign.invalid/repo")),
+            ("source.deb822_mixed_or_duplicate_uri", ".sources", deb822 + b"URIs: " + uri + b"\n"),
+            ("source.deb822_malformed_field", ".sources", deb822 + b"not a field\n"),
+            ("source.deb822_required_field_missing", ".sources",
+             b"Types: deb\nURIs: " + uri + b"\nSuites: resolute\n"),
+            ("trust.foreign_deb822_keyring", ".sources",
+             deb822.replace(mirror.KEYRING.encode(), b"/private-keyring")),
+            ("trust.insecure_deb822_option", ".sources", deb822 + b"Trusted: yes\n"),
+            ("trust.deb822_valid_until_disabled", ".sources", deb822 + b"Check-Valid-Until: no\n"),
         )
-        for expected, action in cases:
-            with self.subTest(reason=expected), self.assertRaises(mirror.Refusal) as caught:
-                action()
-            self.assertEqual(caught.exception.reason, expected)
+        for reason, suffix, data in cases:
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                root, source = make_tree(directory)
+                bad = source.with_name("z-private" + suffix)
+                bad.write_bytes(data)
+                direct = source.with_name("a.list")
+                good = b"deb " + uri + b" resolute main\n"
+                direct.write_bytes(good)
+                listing = root / "apt-mirrors.txt"
+                with patch.object(mirror.os, "replace") as publish:
+                    self.assert_cli_refusal(
+                        lambda: mirror._apply(root, fixture_reader, fixture_directory),
+                        reason.split(".")[0], reason)
+                publish.assert_not_called()
+                self.assertEqual(source.read_bytes(), INDIRECT_SOURCE)
+                self.assertEqual(bad.read_bytes(), data)
+                self.assertEqual(direct.read_bytes(), good)
+                self.assertEqual(listing.read_bytes(), MIRRORS)
 
-    def test_every_emitted_reason_survives_the_cli_formatter(self):
-        reasons = emitted_refusal_reasons() | {"filesystem.io_error", "invalid_input"}
-        self.assertIn("source.deb822_mixed_or_duplicate_uri", reasons)
-        self.assertIn("trust.foreign_deb822_keyring", reasons)
-        self.assertIn("input.invalid_utf8", reasons)
-        self.assertIn("mirror_list.invalid_utf8", reasons)
-        for reason in sorted(reasons):
-            with self.subTest(reason=reason), \
-                 patch.object(mirror.sys, "argv", ["ubuntu_mirror.py"]), \
-                 patch.object(mirror, "apply", side_effect=mirror.Refusal(reason)), \
-                 contextlib.redirect_stdout(io.StringIO()) as out, \
-                 contextlib.redirect_stderr(io.StringIO()) as err:
-                self.assertEqual(mirror.main(), 1)
-                self.assertEqual(out.getvalue(), "")
-                self.assertEqual(
-                    err.getvalue(),
-                    f"ubuntu-mirror-refused reason={reason} detail=Refusal\n")
-
-    def test_deb822_and_utf8_parser_reasons_reach_cli_unchanged(self):
-        direct_uri = "http://archive.ubuntu.com/ubuntu"
+    def test_rewrite_preconditions_emit_fixed_reasons(self):
+        # Native reads, source discovery and indirect detection enforce these
+        # prerequisites before this helper runs in the real apply path.
         cases = (
-            ("source.deb822_mixed_or_duplicate_uri",
-             "source",
-             ("Types: deb\nURIs: " + direct_uri + " https://foreign.invalid/repo\n"
-              "Suites: resolute\nComponents: main\n").encode()),
-            ("source.deb822_malformed_field",
-             "source",
-             ("Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n"
-              "Components: main\nnot a field\n").encode()),
-            ("source.deb822_required_field_missing",
-             "source",
-             ("Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n").encode()),
-            ("trust.foreign_deb822_keyring",
-             "source",
-             ("Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n"
-              "Components: main\nSigned-By: /private-keyring\n").encode()),
-            ("trust.insecure_deb822_option",
-             "source",
-             ("Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n"
-              "Components: main\nTrusted: yes\n").encode()),
-            ("trust.deb822_valid_until_disabled",
-             "source",
-             ("Types: deb\nURIs: " + direct_uri + "\nSuites: resolute\n"
-              "Components: main\nCheck-Valid-Until: no\n").encode()),
-            ("input.invalid_utf8", "source", b"\xff"),
-            ("mirror_list.invalid_utf8", "mirror-list", b"\xff"),
+            ("input", "input.too_large", b"x" * (mirror.MAX_BYTES + 1), ".list"),
+            ("input", "input.unsupported_source_format", b"", ".unknown"),
+            ("uri", "uri.indirect_not_allowed", INDIRECT_SOURCE, ".sources"),
         )
-        for reason, target, data in cases:
+        for phase, reason, data, suffix in cases:
+            with self.subTest(reason=reason):
+                self.assert_cli_refusal(lambda: mirror.rewrite(data, suffix), phase, reason)
+
+    def test_mirror_list_validation_reasons_reach_cli_before_any_publication(self):
+        retained = b"http://archive.ubuntu.com/ubuntu\n"
+        omitted = b"http://fixture-unlisted.ubuntu.com/ubuntu\n"
+        cases = (
+            ("mirror_list.too_large", retained.ljust(mirror.MAX_MIRROR_LIST + 1, b"x")),
+            ("mirror_list.nul_byte", retained + b"\x00"),
+            ("mirror_list.invalid_utf8", retained + b"\xff"),
+            ("mirror_list.invalid_separator", retained + b"# invalid\x0bseparator\n"),
+            ("mirror_list.invalid_entry_syntax", b"https://archive.ubuntu.com/ubuntu priority:x\n"),
+            ("mirror_list.entry_not_allowlisted", retained + b"http://foreign.invalid/ubuntu\n"),
+            ("uri.not_allowlisted", retained + b"http://archive.ubuntu.com/ubuntu?private-data\n"),
+            ("mirror_list.invalid_uri", retained + b"https://[bad/\n"),
+            ("mirror_list.no_entries", b"# empty\n"),
+            ("mirror_list.too_many_entries", retained + omitted * 16),
+            ("mirror_list.no_supported_entries", omitted),
+            ("mirror_list.output_too_large",
+             retained + b"#".ljust(mirror.MAX_MIRROR_LIST - len(retained), b"x")),
+        )
+        for reason, data in cases:
             with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
                 root, source = make_tree(directory)
                 listing = root / "apt-mirrors.txt"
-                if target == "source":
-                    source.write_bytes(data)
-                else:
-                    listing.write_bytes(data)
-
-                def apply_owned_tree():
-                    return mirror._apply(root, fixture_reader, fixture_directory)
-
-                with patch.object(mirror.sys, "argv", ["ubuntu_mirror.py"]), \
-                     patch.object(mirror, "apply", side_effect=apply_owned_tree), \
-                     contextlib.redirect_stdout(io.StringIO()) as out, \
-                     contextlib.redirect_stderr(io.StringIO()) as err:
-                    self.assertEqual(mirror.main(), 1)
-                self.assertEqual(out.getvalue(), "")
-                self.assertEqual(
-                    err.getvalue(),
-                    f"ubuntu-mirror-refused reason={reason} detail=Refusal\n")
-                self.assertEqual(source.read_bytes(), data if target == "source" else INDIRECT_SOURCE)
-                self.assertEqual(listing.read_bytes(), data if target == "mirror-list" else MIRRORS)
-
+                listing.write_bytes(data)
+                direct = source.with_name("direct.list")
+                before = b"deb " + retained.rstrip() + b" resolute main\n"
+                direct.write_bytes(before)
+                with patch.object(mirror.os, "replace") as publish:
+                    self.assert_cli_refusal(
+                        lambda: mirror._apply(root, fixture_reader, fixture_directory),
+                        "mirror_list", reason)
+                publish.assert_not_called()
+                self.assertEqual(source.read_bytes(), INDIRECT_SOURCE)
+                self.assertEqual(listing.read_bytes(), data)
+                self.assertEqual(direct.read_bytes(), before)
 
     def counted(self, data):
         try:
@@ -704,7 +805,7 @@ class UbuntuMirrorTests(unittest.TestCase):
             self.assertEqual(self.apply_owned(root), (1, 0))
             self.assertEqual((root / "apt-mirrors.txt").read_bytes(), MIRRORS)
 
-    def test_main_success_and_refusals_have_only_fixed_count_tokens(self):
+    def test_main_success_has_only_fixed_count_tokens(self):
         for result in ((1, 0), (2, 1), (1, 15)):
             with patch.object(mirror.sys, "argv", ["ubuntu_mirror.py"]), \
                  patch.object(mirror, "apply", return_value=result), \
@@ -713,25 +814,6 @@ class UbuntuMirrorTests(unittest.TestCase):
                 self.assertEqual(mirror.main(), 0)
             self.assertEqual(out.getvalue(), f"ubuntu-mirror-updated:{result[0]}\nubuntu-mirror-omitted:{result[1]}\n")
             self.assertEqual(err.getvalue(), "")
-        for failure in (OSError("private-error"), mirror.Refusal("private-error")):
-            with patch.object(mirror.sys, "argv", ["ubuntu_mirror.py"]), \
-                 patch.object(mirror, "apply", side_effect=failure), \
-                 contextlib.redirect_stdout(io.StringIO()) as out, \
-                 contextlib.redirect_stderr(io.StringIO()) as err:
-                self.assertEqual(mirror.main(), 1)
-            self.assertEqual(out.getvalue(), "")
-            expected = ("ubuntu-mirror-refused reason=filesystem.io_error detail=OSError\n"
-                        if isinstance(failure, OSError) else
-                        "ubuntu-mirror-refused reason=invalid_input detail=Refusal\n")
-            self.assertEqual(err.getvalue(), expected)
-        with patch.object(mirror.sys, "argv", ["ubuntu_mirror.py", "private-input"]), \
-             patch.object(mirror, "apply") as apply, \
-             contextlib.redirect_stdout(io.StringIO()) as out, \
-             contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(mirror.main(), 2)
-        apply.assert_not_called()
-        self.assertEqual(out.getvalue(), "")
-        self.assertEqual(err.getvalue(), "ubuntu-mirror-arguments\n")
 
 
 if __name__ == "__main__":
