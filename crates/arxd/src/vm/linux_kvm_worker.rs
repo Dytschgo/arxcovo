@@ -786,35 +786,7 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
                 .as_ref()
                 == Some(&live.record);
         if uncommitted_release {
-            let state = if live
-                .leaf
-                .as_ref()
-                .is_some_and(|leaf| self.host.foreign_membership(leaf))
-            {
-                ScopeState::Retired
-            } else {
-                match self.check_scope(&live.record.scope) {
-                    ScopeState::SameScope => {
-                        if let Some(leaf) = live.leaf.as_ref() {
-                            let populated =
-                                self.host.populated(leaf, LeafOccupancy::NoAuthorizedMember);
-                            if self.host.foreign_membership(leaf) || populated == Some(true) {
-                                ScopeState::Retired
-                            } else if populated == Some(false) {
-                                ScopeState::SameScope
-                            } else {
-                                ScopeState::Unknown
-                            }
-                        } else if live.record.leaf.is_some() {
-                            return Err(Error::Stale);
-                        } else {
-                            ScopeState::SameScope
-                        }
-                    }
-                    other => other,
-                }
-            };
-            match state {
+            match self.settlement_state(live, &live.record.scope)? {
                 ScopeState::SameScope => {
                     if let Some(cause) = cutoff
                         && let Some(next) = &mut live.pending
@@ -1020,10 +992,47 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
 
     fn check_scope(&mut self, original: &Scope) -> ScopeState {
         match self.host.attest_scope() {
-            Ok(current) if !current.valid() => ScopeState::Unknown,
+            Ok(current)
+                if !current.valid()
+                    || (original.owner_provenance.is_some()
+                        && current.owner_provenance.is_none()) =>
+            {
+                ScopeState::Unknown
+            }
             Ok(current) if current == *original => ScopeState::SameScope,
             Ok(_) => ScopeState::Retired,
             Err(_) => ScopeState::Unknown,
+        }
+    }
+
+    /// Re-attest the active scope and sample exact held-leaf occupancy before
+    /// staging or committing a charge-clearing live terminal transition.
+    fn settlement_state(&mut self, live: &Live<H>, scope: &Scope) -> Result<ScopeState, Error> {
+        if live
+            .leaf
+            .as_ref()
+            .is_some_and(|leaf| self.host.foreign_membership(leaf))
+        {
+            return Ok(ScopeState::Retired);
+        }
+        match self.check_scope(scope) {
+            ScopeState::SameScope => {
+                if let Some(leaf) = live.leaf.as_ref() {
+                    let populated = self.host.populated(leaf, LeafOccupancy::NoAuthorizedMember);
+                    if self.host.foreign_membership(leaf) || populated == Some(true) {
+                        Ok(ScopeState::Retired)
+                    } else if populated == Some(false) {
+                        Ok(ScopeState::SameScope)
+                    } else {
+                        Ok(ScopeState::Unknown)
+                    }
+                } else if live.record.leaf.is_some() {
+                    Err(Error::Stale)
+                } else {
+                    Ok(ScopeState::SameScope)
+                }
+            }
+            other => Ok(other),
         }
     }
 
@@ -1062,7 +1071,7 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
                 }
             }
             Phase::Empty => {
-                match self.check_scope(&next.scope) {
+                match self.settlement_state(live, &next.scope)? {
                     ScopeState::SameScope => {}
                     ScopeState::Retired => {
                         live.quarantine(&mut self.host, next, Cause::RecoveryIdentity);
@@ -1118,6 +1127,9 @@ impl<H: SupervisorQualifierHost, J: JournalAuthority> Supervisor<H, J> {
                 next.reap = Some(reap);
                 next.stop.as_mut().ok_or(Error::Stale)?.expected_kill =
                     !live.kill_uncertain && live.kill == Some(Kill::Expected);
+                if next.leaf.is_some() {
+                    next.mark_same_boot_recovery();
+                }
                 next.phase = Phase::Reaped;
             }
             Wait::Consumed(_) | Wait::Unavailable => {

@@ -922,3 +922,212 @@ fn journal_write_validates_persisted_predecessor_and_forbids_intent_clearing_or_
     fx.assert_count(Effect::Release, 1);
     fx.assert_count(Effect::Remove, 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn reaped_child_failed_quarantine_write_survives_same_boot_issuer_turnover() {
+    // Case 1: reaped child observes foreign membership at Phase::Reaped, its
+    // quarantine terminal write rolls back, the foreign member departs, and a
+    // fresh issuer opens with a clean host latch and empty leaf. Replay must
+    // still quarantine, retain the SQLite charge, and perform zero releases.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.to(Phase::Observing);
+    fx.fault(Fault::WorkerDead);
+    fx.to(Phase::Reaped);
+    assert!(fx.record().reap.is_some());
+    assert!(!fx.record().no_child);
+
+    fx.fault(Fault::PopulatedForeign);
+    assert_eq!(fx.step(), None); // Stage Terminal(Quarantined) in live.pending.
+    assert!(fx.actor().host.leaf_foreign.get());
+    assert!(fx.actor().live.as_ref().unwrap().pending.is_some());
+    fx.actor()
+        .journal
+        .fault(Phase::Terminal, CommitFault::Before);
+    assert_eq!(fx.actor().step(), Err(Error::Storage));
+    assert_eq!(fx.record().phase, Phase::Reaped);
+    assert_eq!(fx.record().receipt(), None);
+    assert!(fx.charged());
+    fx.assert_no_release();
+
+    fx.clear(Fault::PopulatedForeign);
+    fx.restart(false);
+    assert!(!fx.actor().host.leaf_foreign.get());
+    let receipt = fx.actor().replay(ID).unwrap().unwrap();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+    assert_eq!(fx.actor().receipt(ID).unwrap(), Some(receipt));
+    assert_eq!(fx.actor().host.retired, [ID]);
+    assert!(fx.charged());
+    assert_eq!(fx.actor().replay(ID).unwrap(), Some(receipt));
+    fx.assert_no_release();
+    assert!(fx.kernel.borrow().leaf.is_some());
+
+    // Case 2: reaped child reaches Phase::Empty, foreign occupancy appears on
+    // the staging tick and quarantine commit rolls back, then foreign member
+    // departs and a fresh same-boot issuer reopens. Must still quarantine.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.report(Peer::Valid).await;
+    fx.to(Phase::Empty);
+    fx.fault(Fault::PopulatedOnly);
+    assert_eq!(fx.step(), None); // Stage Terminal(Quarantined) in live.pending.
+    fx.actor()
+        .journal
+        .fault(Phase::Terminal, CommitFault::Before);
+    assert_eq!(fx.actor().step(), Err(Error::Storage));
+    assert_eq!(fx.record().phase, Phase::Empty);
+    assert_eq!(fx.record().receipt(), None);
+    assert!(fx.charged());
+    fx.assert_no_release();
+
+    fx.clear(Fault::PopulatedOnly);
+    fx.restart(false);
+    assert!(!fx.actor().host.leaf_foreign.get());
+    let receipt = fx.actor().replay(ID).unwrap().unwrap();
+    assert_eq!(receipt.disposition(), Disposition::Quarantined);
+    assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+    assert_eq!(fx.actor().receipt(ID).unwrap(), Some(receipt));
+    assert!(fx.charged());
+    fx.assert_no_release();
+    assert!(fx.kernel.borrow().leaf.is_some());
+
+    // Case 3: a marked reaped-child row still reconciles cleanly after reboot.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.report(Peer::Valid).await;
+    fx.to(Phase::Reaped);
+    fx.restart(true);
+    let receipt = fx.actor().replay(ID).unwrap().unwrap();
+    assert_eq!(receipt.disposition(), Disposition::RecoveredRelease);
+    assert!(!fx.charged());
+    fx.assert_count(Effect::Release, 1);
+    fx.assert_count(Effect::Remove, 0);
+    assert!(fx.kernel.borrow().leaf.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn staging_tick_occupancy_quarantines_and_unknown_occupancy_stages_nothing() {
+    // Case 1: transient occupancy confined strictly to the Phase::Empty
+    // staging tick (cleared before the commit tick) must quarantine rather
+    // than staging or committing a release.
+    for foreign_fault in [Fault::PopulatedOnly, Fault::PopulatedForeign] {
+        let mut fx = Fixture::new();
+        fx.start();
+        fx.report(Peer::Valid).await;
+        fx.to(Phase::Empty);
+        assert!(fx.actor().live.as_ref().unwrap().pending.is_none());
+        assert!(!fx.actor().host.leaf_foreign.get());
+
+        fx.fault(foreign_fault);
+        assert_eq!(fx.step(), None); // Staging tick observes transient occupancy.
+        {
+            let pending = fx.actor().live.as_ref().unwrap().pending.as_ref().unwrap();
+            let staged = pending.receipt().unwrap();
+            assert_eq!(staged.disposition(), Disposition::Quarantined);
+            assert_eq!(staged.cause(), Cause::RecoveryIdentity);
+        }
+        assert_eq!(fx.record().phase, Phase::Empty);
+        assert_eq!(fx.record().receipt(), None);
+        assert!(fx.charged());
+        fx.assert_no_release();
+
+        // Transient occupancy clears BEFORE the commit tick.
+        fx.clear(foreign_fault);
+        let receipt = fx.finish();
+        assert_eq!(receipt.disposition(), Disposition::Quarantined);
+        assert_eq!(receipt.cause(), Cause::RecoveryIdentity);
+        assert_eq!(fx.actor().receipt(ID).unwrap(), Some(receipt));
+        assert!(fx.charged());
+        assert_eq!(fx.actor().host.retired, [ID]);
+        assert_eq!(fx.actor().replay(ID).unwrap(), Some(receipt));
+        fx.assert_no_release();
+        assert!(fx.kernel.borrow().leaf.is_some());
+    }
+
+    // Case 2: unknown/unreadable occupancy at the Phase::Empty staging tick
+    // must stage no pending terminal write and retain the SQLite charge until
+    // emptiness is readable again.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.report(Peer::Valid).await;
+    fx.to(Phase::Empty);
+    fx.fault(Fault::EventsMalformed);
+    for _ in 0..3 {
+        assert_eq!(fx.step(), None);
+        assert!(fx.actor().live.as_ref().unwrap().pending.is_none());
+        assert_eq!(fx.record().phase, Phase::Empty);
+        assert_eq!(fx.record().receipt(), None);
+        assert!(fx.charged());
+        fx.assert_no_release();
+    }
+
+    fx.clear(Fault::EventsMalformed);
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Qualified);
+    assert_eq!(fx.actor().receipt(ID).unwrap(), Some(receipt));
+    assert!(!fx.charged());
+    fx.assert_count(Effect::Release, 1);
+    fx.assert_count(Effect::Remove, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_live_owner_provenance_holds_charge_as_unknown_and_recovers_on_retry() {
+    // Case 1: missing owner_provenance on a live sample at Phase::Empty
+    // staging must be treated as Unknown (no quarantine, no staged release),
+    // then cleanly qualify once provenance is readable again.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.report(Peer::Valid).await;
+    fx.to(Phase::Empty);
+    fx.fault(Fault::MissingOwnerProvenance);
+    for _ in 0..3 {
+        assert_eq!(fx.step(), None);
+        assert!(fx.actor().live.as_ref().unwrap().pending.is_none());
+        assert_eq!(fx.record().phase, Phase::Empty);
+        assert_eq!(fx.record().receipt(), None);
+        assert!(fx.charged());
+        fx.assert_no_release();
+    }
+    fx.clear(Fault::MissingOwnerProvenance);
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Qualified);
+    assert_eq!(fx.actor().receipt(ID).unwrap(), Some(receipt));
+    assert!(!fx.charged());
+    fx.assert_count(Effect::Release, 1);
+    fx.assert_count(Effect::Remove, 1);
+
+    // Case 2: missing owner_provenance on retry of a rolled-back pending
+    // terminal write must keep live.pending and the SQLite charge intact
+    // (never permanent quarantine), then qualify once provenance returns.
+    let mut fx = Fixture::new();
+    fx.start();
+    fx.report(Peer::Valid).await;
+    fx.to(Phase::Empty);
+    assert_eq!(fx.step(), None); // Stage Terminal(Qualified) in live.pending.
+    fx.actor()
+        .journal
+        .fault(Phase::Terminal, CommitFault::Before);
+    assert_eq!(fx.actor().step(), Err(Error::Storage));
+    assert_eq!(fx.record().phase, Phase::Empty);
+    assert_eq!(fx.record().receipt(), None);
+    assert!(fx.charged());
+    fx.assert_no_release();
+
+    fx.fault(Fault::MissingOwnerProvenance);
+    for _ in 0..3 {
+        assert_eq!(fx.actor().step().unwrap(), None);
+        assert!(fx.actor().live.as_ref().unwrap().pending.is_some());
+        assert_eq!(fx.record().phase, Phase::Empty);
+        assert_eq!(fx.record().receipt(), None);
+        assert!(fx.charged());
+        fx.assert_no_release();
+    }
+    fx.clear(Fault::MissingOwnerProvenance);
+    let receipt = fx.finish();
+    assert_eq!(receipt.disposition(), Disposition::Qualified);
+    assert_eq!(fx.actor().receipt(ID).unwrap(), Some(receipt));
+    assert!(!fx.charged());
+    fx.assert_count(Effect::Release, 1);
+    fx.assert_count(Effect::Remove, 1);
+}

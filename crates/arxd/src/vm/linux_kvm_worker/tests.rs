@@ -897,6 +897,9 @@ async fn qualification_orders_kernel_evidence_and_durable_release() {
             (Kill, Phase::Stopping as i64),
             (Wait, Phase::Stopping as i64),
             (Empty, Phase::Reaped as i64),
+            // Phase::Empty samples held-leaf occupancy before staging Terminal,
+            // and flush_pending re-samples immediately before committing Terminal.
+            (Empty, Phase::Empty as i64),
             (Empty, Phase::Empty as i64),
             (Release, Phase::Terminal as i64),
             (Remove, Phase::Terminal as i64),
@@ -1212,7 +1215,10 @@ async fn restart_at_each_durable_phase_fences_issuer_and_never_sends_go_or_waits
                     Phase::Reserved | Phase::LeafBound | Phase::ChildBound | Phase::Ready => {
                         Disposition::Undispatched
                     }
-                    Phase::SpawnIntent => Disposition::Quarantined,
+                    // Post-reap leaf classification marks recovery_issuer so a
+                    // same-boot takeover cannot clear the charge after a lost
+                    // foreign-occupancy quarantine write; reboot still reconciles.
+                    Phase::SpawnIntent | Phase::Reaped | Phase::Empty => Disposition::Quarantined,
                     _ => Disposition::RecoveredRelease,
                 }
             };
