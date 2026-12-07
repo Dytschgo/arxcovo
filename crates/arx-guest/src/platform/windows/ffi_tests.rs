@@ -1,7 +1,8 @@
 use super::token::TokenBuffer;
 use super::*;
 use windows_sys::Win32::Security::{
-    TOKEN_GROUPS, WinAuthenticatedUserSid, WinBuiltinUsersSid, WinLowLabelSid, WinWorldSid,
+    TOKEN_GROUPS, WinAuthenticatedUserSid, WinBuiltinUsersSid, WinLocalSystemSid, WinLowLabelSid,
+    WinWorldSid,
 };
 
 const SYSTEM_SID: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
@@ -26,10 +27,12 @@ fn token_sid_borrows_the_query_allocation() {
         is_system
     );
     let same_owner = token_owner_is_user(&token).unwrap();
+    let user_string = token_user_string(&token).unwrap();
     drop(token);
 
     let user = user.sid().unwrap();
-    assert!(sid_string(user.psid()).unwrap().starts_with("S-1-"));
+    assert!(user.string().starts_with("S-1-"));
+    assert_eq!(user_string, user.string());
     assert_eq!(owner.sid().unwrap() == user, same_owner);
     assert_eq!(integrity.sid().unwrap().single_rid().unwrap(), rid);
 }
@@ -92,10 +95,125 @@ fn fixed_sids_match_windows_notation() {
         (WinBuiltinUsersSid, "S-1-5-32-545"),
         (WinWorldSid, "S-1-1-0"),
     ] {
-        let mut words = sid(kind).unwrap();
-        assert_eq!(sid_string(words.as_mut_ptr().cast()).unwrap(), expected);
+        assert_eq!(sid_string(&sid(kind).unwrap()).unwrap(), expected);
     }
     assert!(sid(windows_sys::Win32::Security::WinAccountDomainAdminsSid).is_err());
+}
+
+fn sid_words(bytes: &[u8]) -> [u32; 17] {
+    let mut words = [0; 17];
+    for (word, chunk) in words.iter_mut().zip(bytes.chunks(4)) {
+        let mut le = [0; 4];
+        le[..chunk.len()].copy_from_slice(chunk);
+        *word = u32::from_le_bytes(le);
+    }
+    words
+}
+
+#[test]
+fn sid_string_matches_convert_sid_to_string_sid_notation() {
+    // Expected strings were taken from ConvertSidToStringSidW on Windows 11,
+    // which prints authorities of 2^32 and above as unpadded uppercase hex.
+    for (bytes, expected) in [
+        (&[1, 0, 0, 0, 0, 0, 0, 5][..], "S-1-5"),
+        (
+            &[1, 1, 0, 0, 255, 255, 255, 255, 7, 0, 0, 0],
+            "S-1-4294967295-7",
+        ),
+        (
+            &[1, 1, 0, 1, 0, 0, 0, 0xab, 2, 0, 0, 0],
+            "S-1-0x1000000AB-2",
+        ),
+        (
+            &[
+                1, 2, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 5, 0, 0, 0, 255, 255, 255, 255,
+            ],
+            "S-1-0x123456789ABC-5-4294967295",
+        ),
+        (
+            &[
+                1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0xf4, 1,
+                0, 0,
+            ],
+            "S-1-5-21-1-2-3-500",
+        ),
+    ] {
+        assert_eq!(Sid::parse(bytes).unwrap().string(), expected);
+        assert_eq!(sid_string(&sid_words(bytes)).unwrap(), expected);
+    }
+    let mut widest = vec![1, 15, 0, 0, 0, 0, 0, 5];
+    widest.extend((1..=15u32).flat_map(u32::to_le_bytes));
+    let rids: Vec<_> = (1..=15u32).map(|rid| rid.to_string()).collect();
+    let expected = format!("S-1-5-{}", rids.join("-"));
+    assert_eq!(sid_string(&sid_words(&widest)).unwrap(), expected);
+    assert!(sid_string(&sid_words(&[2, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0])).is_err());
+    assert!(sid_string(&sid_words(&[1, 16, 0, 0, 0, 0, 0, 5])).is_err());
+}
+
+#[test]
+fn group_attributes_compares_bounded_sid_bytes() {
+    let token = open_token(TokenSource::CurrentProcess, TOKEN_QUERY).unwrap();
+    // Every interactive and service token carries Everyone, enabled.
+    let world = group_attributes(&token, &sid(WinWorldSid).unwrap()).unwrap();
+    assert!(world.is_some_and(|flags| flags & GROUP_ENABLED != 0));
+    // A domain SID this machine cannot have is absent, not an error.
+    let absent = sid_words(&[
+        1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0xf4, 1, 0, 0,
+    ]);
+    assert_eq!(group_attributes(&token, &absent).unwrap(), None);
+    // Same authority and leading RID as Everyone but a longer SID: EqualSid
+    // compares lengths, so a prefix match must not count.
+    let longer = sid_words(&[1, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(group_attributes(&token, &longer).unwrap(), None);
+    let malformed = sid_words(&[2, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+    assert!(group_attributes(&token, &malformed).is_err());
+}
+
+#[test]
+fn descriptor_owner_is_bounded_by_the_self_relative_descriptor() {
+    let admins = sid(WinBuiltinAdministratorsSid)
+        .unwrap()
+        .map(u32::to_le_bytes);
+    let admins = Sid::parse(admins.as_flattened()).unwrap();
+    let system = Descriptor::from_sddl("O:SYD:(A;;GA;;;SY)").unwrap();
+    assert!(system.owner().unwrap() == Sid::SYSTEM);
+    system.admin_owner().unwrap();
+    let administrators = Descriptor::from_sddl("O:BAD:(A;;GA;;;BA)").unwrap();
+    assert!(administrators.owner().unwrap() == admins);
+    administrators.admin_owner().unwrap();
+    let world = Descriptor::from_sddl("O:WDD:(A;;GA;;;WD)").unwrap();
+    assert_eq!(world.owner().unwrap().string(), "S-1-1-0");
+    assert!(world.admin_owner().is_err());
+    // No owner at all is refused rather than read through a null address.
+    let ownerless = Descriptor::from_sddl("D:(A;;GA;;;SY)").unwrap();
+    assert!(ownerless.owner().is_err());
+    assert!(ownerless.admin_owner().is_err());
+
+    let path = wide_path(&std::env::current_exe().unwrap()).unwrap();
+    let file = open_existing(
+        &path,
+        READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        0,
+        HandleInheritance::Disabled,
+    )
+    .unwrap();
+    let object = Descriptor::object(
+        file.as_raw_handle(),
+        SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION,
+    )
+    .unwrap();
+    assert!(object.owner().unwrap().string().starts_with("S-1-"));
+}
+
+#[test]
+fn signaled_reports_a_non_waitable_handle_as_an_os_error() {
+    // A token is not a dispatcher object, so the shared wait boundary must
+    // surface the failed wait rather than report readiness or a timeout.
+    let token = open_token(TokenSource::CurrentProcess, TOKEN_QUERY).unwrap();
+    let error = signaled(token.as_handle(), 0).unwrap_err();
+    assert!(error.raw_os_error().is_some());
 }
 
 #[test]

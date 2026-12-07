@@ -438,11 +438,8 @@ fn diagnostic_sid_name(sid: &str) -> &'static str {
     }
 }
 
-fn diagnostic_sid(sid: PSID) -> &'static str {
-    if sid.is_null() {
-        return "none";
-    }
-    sid_string(sid).map_or("<sid>", |sid| diagnostic_sid_name(&sid))
+fn diagnostic_sid(sid: io::Result<Sid<'_>>) -> &'static str {
+    sid.map_or("none", |sid| diagnostic_sid_name(&sid.string()))
 }
 
 #[test]
@@ -485,10 +482,6 @@ fn object_access(
         Ok(descriptor) => descriptor,
         Err(error) => return format!("{name}: security OS error {:?}\n", error.raw_os_error()),
     };
-    let mut owner = null_mut();
-    let mut defaulted = 0;
-    // SAFETY: the owner pointer refers into the retained descriptor.
-    unsafe { GetSecurityDescriptorOwner(descriptor.0, &raw mut owner, &raw mut defaulted) };
     let mut aces = Vec::new();
     if let Ok(acl) = descriptor.dacl() {
         // SAFETY: the ACL is retained by `descriptor`; ACE index below AceCount.
@@ -501,17 +494,25 @@ fn object_access(
             let header = unsafe { &*ace.cast::<ACE_HEADER>() };
             let kind = u32::from(header.AceType);
             if kind == ACCESS_ALLOWED_ACE_TYPE || kind == ACCESS_DENIED_ACE_TYPE {
-                let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-                let sid = (&raw const ace.SidStart).cast_mut().cast();
+                // SAFETY: GetAce returned this ACE inside the retained ACL,
+                // and its own header bounds it to AceSize bytes.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(ace.cast::<u8>(), usize::from(header.AceSize))
+                };
+                let sid_start = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+                let mask = bytes
+                    .get(size_of::<ACE_HEADER>()..sid_start)
+                    .and_then(|mask| mask.try_into().ok())
+                    .map_or(0, u32::from_le_bytes);
+                let sid = bytes.get(sid_start..).ok_or_else(refused);
                 aces.push(format!(
-                    "{}:{}:{:#x}",
+                    "{}:{}:{mask:#x}",
                     if kind == ACCESS_ALLOWED_ACE_TYPE {
                         "A"
                     } else {
                         "D"
                     },
-                    diagnostic_sid(sid),
-                    ace.Mask
+                    diagnostic_sid(sid.and_then(Sid::parse)),
                 ));
             } else {
                 aces.push(format!("type{kind}"));
@@ -524,7 +525,7 @@ fn object_access(
     );
     format!(
         "{name}: owner {} granted-to-restricted {granted} dacl [{}]\n",
-        diagnostic_sid(owner),
+        diagnostic_sid(descriptor.owner()),
         aces.join(" ")
     )
 }
@@ -587,7 +588,7 @@ fn restricted_access_report(profile: &Profile) -> String {
     let mut report = format!(
         "restricted user {} owner {} il {:?} session {:?}; runner il {:?} elevation-type {:?} session {:?}; EnableLUA {:?}\n",
         token_user_string(token).map_or("<sid>", |sid| diagnostic_sid_name(&sid)),
-        diagnostic_sid(unsafe { (*owner.as_ptr().cast::<TOKEN_OWNER>()).Owner }),
+        diagnostic_sid(owner.sid()),
         integrity_rid(token).ok().map(|rid| format!("{rid:#x}")),
         token_dword(token, TokenDwordClass::SessionId).ok(),
         integrity_rid(&source).ok().map(|rid| format!("{rid:#x}")),

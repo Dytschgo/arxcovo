@@ -24,22 +24,22 @@ use windows_sys::Win32::{
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, AccessCheck,
         Authorization::{
-            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SE_OBJECT_TYPE,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+            SE_FILE_OBJECT, SE_OBJECT_TYPE,
         },
-        CreateRestrictedToken, DACL_SECURITY_INFORMATION, DuplicateTokenEx, EqualSid,
-        GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
-        GetSecurityDescriptorOwner, GetSecurityDescriptorSacl, IsWellKnownSid,
-        LABEL_SECURITY_INFORMATION, LookupAccountNameW, LookupPrivilegeValueW,
-        OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-        SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SYSTEM_MANDATORY_LABEL_ACE, SecurityImpersonation,
-        SetKernelObjectSecurity, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
-        TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE,
-        TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_QUERY, TokenDefaultDacl,
-        TokenElevationTypeDefault, TokenImpersonation, TokenIntegrityLevel, TokenOwner,
-        TokenPrimary, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid,
-        WinBuiltinBackupOperatorsSid, WinBuiltinPowerUsersSid, WinLocalAccountAndAdministratorSid,
-        WinLocalServiceSid, WinLocalSystemSid,
+        CreateRestrictedToken, DACL_SECURITY_INFORMATION, DuplicateTokenEx, GENERIC_MAPPING,
+        GROUP_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorLength,
+        GetSecurityDescriptorOwner, GetSecurityDescriptorSacl, LABEL_SECURITY_INFORMATION,
+        LookupAccountNameW, LookupPrivilegeValueW, OBJECT_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_SELF_RELATIVE,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR_RELATIVE, SID_AND_ATTRIBUTES,
+        SYSTEM_MANDATORY_LABEL_ACE, SecurityImpersonation, SetKernelObjectSecurity,
+        SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY,
+        TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_OWNER,
+        TOKEN_QUERY, TokenDefaultDacl, TokenElevationTypeDefault, TokenImpersonation,
+        TokenIntegrityLevel, TokenOwner, TokenPrimary, WELL_KNOWN_SID_TYPE,
+        WinBuiltinAdministratorsSid, WinBuiltinBackupOperatorsSid, WinBuiltinPowerUsersSid,
+        WinLocalAccountAndAdministratorSid, WinLocalServiceSid,
     },
     Storage::FileSystem::{
         CreateDirectoryW, DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
@@ -275,13 +275,12 @@ fn token_user_is(token: &OwnedHandle, kind: WELL_KNOWN_SID_TYPE) -> io::Result<b
     Ok(user.sid()? == Sid::parse(known.as_flattened())?)
 }
 
-fn group_attributes(token: &OwnedHandle, sid: PSID) -> io::Result<Option<u32>> {
-    let buffer = token_buffer(token, TokenBufferClass::Groups)?;
-    buffer.find_group(|group| {
-        // SAFETY: each queried SID is bounded by the live output buffer.
-        // All callers supply an aligned SID from a retained native SID buffer.
-        unsafe { EqualSid(group.psid(), sid) != 0 }
-    })
+/// Compares bounds-checked SID bytes, as `EqualSid` compares revision, length
+/// and contents, so no raw SID pointer is read.
+fn group_attributes(token: &OwnedHandle, words: &[u32; 17]) -> io::Result<Option<u32>> {
+    let known = words.map(u32::to_le_bytes);
+    let known = Sid::parse(known.as_flattened())?;
+    token_buffer(token, TokenBufferClass::Groups)?.find_group(|group| group == known)
 }
 
 const GROUP_ENABLED: u32 = 0x0000_0004;
@@ -321,26 +320,15 @@ fn only_privileges(token: &OwnedHandle, names: &[&str]) -> io::Result<()> {
     }))
 }
 
-fn sid_string(sid: PSID) -> io::Result<String> {
-    let mut raw = null_mut();
-    // SAFETY: callers provide a valid SID from a live buffer. On success Windows
-    // returns a NUL-terminated string to read before releasing it with LocalFree.
-    let text = unsafe {
-        succeeded(ConvertSidToStringSidW(sid, &raw mut raw))?;
-        let len = (0..256).position(|i| *raw.add(i) == 0);
-        let text = len.map(|len| String::from_utf16(std::slice::from_raw_parts(raw, len)));
-        LocalFree(raw.cast());
-        text
-    };
-    match text {
-        Some(Ok(text)) if text.starts_with("S-1-") => Ok(text),
-        _ => Err(refused()),
-    }
+/// Windows string notation for a SID held in DWORD-aligned native storage.
+fn sid_string(words: &[u32; 17]) -> io::Result<String> {
+    let bytes = words.map(u32::to_le_bytes);
+    Ok(Sid::parse(bytes.as_flattened())?.string())
 }
 
 fn token_user_string(token: &OwnedHandle) -> io::Result<String> {
     let user = token_buffer(token, TokenBufferClass::User)?;
-    sid_string(user.sid()?.psid())
+    Ok(user.sid()?.string())
 }
 
 fn token_owner_is_user(token: &OwnedHandle) -> io::Result<bool> {
@@ -516,7 +504,7 @@ fn restrict_token(source: &OwnedHandle, deny_only: &[PSID]) -> io::Result<OwnedH
             (&raw const owner).cast(),
             u32::try_from(size_of_val(&owner)).expect("size fits in u32"),
         ))?;
-        let dacl = Descriptor::from_sddl(&default_dacl_sddl(&sid_string(owner.Owner)?))?;
+        let dacl = Descriptor::from_sddl(&default_dacl_sddl(&user.sid()?.string()))?;
         let default = TOKEN_DEFAULT_DACL {
             DefaultDacl: dacl.dacl()?,
         };
@@ -547,9 +535,8 @@ fn verify_restrictions(token: &OwnedHandle) -> io::Result<()> {
     only_privileges(token, &[])?;
     must(token_owner_is_user(token)?)?;
     for kind in DENY_ONLY_GROUPS {
-        let mut group = sid(kind)?;
         must(
-            group_attributes(token, group.as_mut_ptr().cast())?
+            group_attributes(token, &sid(kind)?)?
                 .is_none_or(|flags| flags & GROUP_DENY_ONLY != 0 && flags & GROUP_ENABLED == 0),
         )?;
     }
@@ -563,7 +550,7 @@ fn verify_service_child_token(token: &OwnedHandle, service_sid: &[u32; 17]) -> i
             && token_dword(token, TokenDwordClass::SessionId)? == 0
             && token_dword(token, TokenDwordClass::Elevation)? == 0,
     )?;
-    let flags = group_attributes(token, service_sid.as_ptr().cast_mut().cast())?;
+    let flags = group_attributes(token, service_sid)?;
     must(flags.is_some_and(|flags| flags & GROUP_DENY_ONLY != 0 && flags & GROUP_ENABLED == 0))?;
     no_linked_token(token)
 }
@@ -657,23 +644,45 @@ impl Descriptor {
         Ok(Self(value))
     }
 
-    fn admin_owner(&self) -> io::Result<()> {
-        let mut owner = null_mut();
+    /// The owner SID, as bytes bounded by this self-relative descriptor.
+    fn owner(&self) -> io::Result<Sid<'_>> {
+        const SELF_RELATIVE: usize = size_of::<SECURITY_DESCRIPTOR_RELATIVE>();
+        let mut owner: PSID = null_mut();
         let mut defaulted = 0;
-        // SAFETY: the output SID references the retained descriptor and is
-        // tested only after the successful query and null check.
-        unsafe {
+        // SAFETY: the retained descriptor is a non-null LocalAlloc result
+        // from a security API, at least one relative header long in either
+        // layout, so the unaligned header read is in bounds. Only a
+        // self-relative descriptor is one allocation of its reported length,
+        // so the slice covers initialized bytes for the borrow of self.
+        let bytes = unsafe {
             succeeded(GetSecurityDescriptorOwner(
                 self.0,
                 &raw mut owner,
                 &raw mut defaulted,
             ))?;
-            must(
-                !owner.is_null()
-                    && (IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
-                        || IsWellKnownSid(owner, WinLocalSystemSid) != 0),
-            )
-        }
+            let header = self
+                .0
+                .cast::<SECURITY_DESCRIPTOR_RELATIVE>()
+                .read_unaligned();
+            let control = header.Control;
+            let length = GetSecurityDescriptorLength(self.0) as usize;
+            must(control & SE_SELF_RELATIVE != 0 && length >= SELF_RELATIVE)?;
+            std::slice::from_raw_parts(self.0.cast::<u8>(), length)
+        };
+        // The owner is located by checked offset into the descriptor bytes,
+        // never by dereferencing the returned address.
+        let offset = owner
+            .addr()
+            .checked_sub(self.0.addr())
+            .ok_or_else(refused)?;
+        must(!owner.is_null() && offset >= SELF_RELATIVE)?;
+        Sid::parse(bytes.get(offset..).ok_or_else(refused)?)
+    }
+
+    fn admin_owner(&self) -> io::Result<()> {
+        let owner = self.owner()?;
+        let admins = sid(WinBuiltinAdministratorsSid)?.map(u32::to_le_bytes);
+        must(owner == Sid::SYSTEM || owner == Sid::parse(admins.as_flattened())?)
     }
 
     fn dacl(&self) -> io::Result<*mut ACL> {
@@ -1107,15 +1116,15 @@ impl Profile {
         no_thread_token(None)?;
         let authority = open_token(TokenSource::CurrentProcess, TOKEN_SOURCE_ACCESS | WRITE_DAC)?;
         let service_sid = service_sid()?;
-        let mut admins = sid(WinBuiltinAdministratorsSid)?;
+        let admins = sid(WinBuiltinAdministratorsSid)?;
         must(
             token_user_is(&authority, WinLocalServiceSid)?
                 && token_dword(&authority, TokenDwordClass::SessionId)? == 0
                 && token_dword(&authority, TokenDwordClass::Elevation)? == 0
                 && no_restricting_sids(&authority)
-                && group_attributes(&authority, admins.as_mut_ptr().cast())?
+                && group_attributes(&authority, &admins)?
                     .is_none_or(|flags| flags & GROUP_ENABLED == 0)
-                && group_attributes(&authority, service_sid.as_ptr().cast_mut().cast())?
+                && group_attributes(&authority, &service_sid)?
                     .is_some_and(|flags| flags & GROUP_ENABLED != 0),
         )?;
         must(authority_integrity_ok(integrity_rid(&authority)?))?;

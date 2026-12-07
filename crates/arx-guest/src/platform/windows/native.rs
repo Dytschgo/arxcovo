@@ -11,8 +11,9 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, OPEN_EXISTING,
 };
+use windows_sys::Win32::System::SystemServices::MAXIMUM_WAIT_OBJECTS;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
 };
 
 use super::CLEANUP_UNKNOWN;
@@ -161,7 +162,29 @@ pub(super) enum Wait {
     Deadline,
 }
 
-const CANCELLED_INDEX: u32 = WAIT_OBJECT_0 + 1;
+/// The one native wait. Returns the lowest signaled index, or `None` once
+/// `millis` elapse. The array length is checked at compile time against the
+/// Win32 limit, and the borrows keep every handle live through the wait.
+/// Abandoned mutexes and failures are errors, never readiness.
+fn wait_any<const N: usize>(
+    handles: [BorrowedHandle<'_>; N],
+    millis: u32,
+) -> io::Result<Option<usize>> {
+    const { assert!(N >= 1 && N <= MAXIMUM_WAIT_OBJECTS as usize) }
+    let count = u32::try_from(N).expect("wait count fits in u32");
+    let raw = handles.map(|handle| handle.as_raw_handle());
+    // SAFETY: `raw` holds `count` initialized handles kept live by their
+    // borrows, and WaitForMultipleObjects only reads the array.
+    match unsafe { WaitForMultipleObjects(count, raw.as_ptr(), 0, millis) } {
+        WAIT_TIMEOUT => Ok(None),
+        result => result
+            .checked_sub(WAIT_OBJECT_0)
+            .and_then(|index| usize::try_from(index).ok())
+            .filter(|&index| index < N)
+            .map(Some)
+            .ok_or_else(io::Error::last_os_error),
+    }
+}
 
 /// `INFINITE` is only reachable through an explicit `None` deadline, because
 /// `millis_left` saturates below it. Readiness takes priority when both signal.
@@ -171,24 +194,15 @@ pub(super) fn wait_for(
     deadline: Option<Instant>,
 ) -> io::Result<Wait> {
     let millis = deadline.map_or(INFINITE, millis_left);
-    let handles = [ready.as_raw_handle(), cancel.as_raw_handle()];
-    // SAFETY: callers supply distinct ready and cancellation handles and both
-    // borrows keep them live. The array has two initialized entries.
-    match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, millis) } {
-        WAIT_OBJECT_0 => Ok(Wait::Ready),
-        CANCELLED_INDEX => Ok(Wait::Cancelled),
-        WAIT_TIMEOUT => Ok(Wait::Deadline),
-        _ => Err(io::Error::last_os_error()),
-    }
+    Ok(match wait_any([ready, cancel], millis)? {
+        Some(0) => Wait::Ready,
+        Some(_) => Wait::Cancelled,
+        None => Wait::Deadline,
+    })
 }
 
 pub(super) fn signaled(handle: BorrowedHandle<'_>, millis: u32) -> io::Result<bool> {
-    // SAFETY: the borrow keeps the single wait handle live through the call.
-    match unsafe { WaitForSingleObject(handle.as_raw_handle(), millis) } {
-        WAIT_OBJECT_0 => Ok(true),
-        WAIT_TIMEOUT => Ok(false),
-        _ => Err(io::Error::last_os_error()),
-    }
+    Ok(wait_any([handle], millis)?.is_some())
 }
 
 pub(super) fn join_ready<T>(worker: JoinHandle<T>) -> Result<T, &'static str> {
@@ -292,5 +306,45 @@ mod tests {
         signal(&ready);
         assert_eq!(poll().unwrap(), Wait::Ready);
         assert!(signaled(ready.as_handle(), 0).unwrap());
+    }
+
+    #[test]
+    fn wait_any_reports_the_lowest_signaled_index_or_timeout() {
+        let [first, second, third] = [(); 3].map(|()| event().unwrap());
+        let handles = || [first.as_handle(), second.as_handle(), third.as_handle()];
+        assert_eq!(wait_any(handles(), 0).unwrap(), None);
+        signal(&third);
+        assert_eq!(wait_any(handles(), 0).unwrap(), Some(2));
+        signal(&second);
+        assert_eq!(wait_any(handles(), 0).unwrap(), Some(1));
+        assert!(!signaled(first.as_handle(), 0).unwrap());
+        // Readiness wins over a concurrent cancellation.
+        signal(&first);
+        let both = wait_for(first.as_handle(), second.as_handle(), None).unwrap();
+        assert_eq!(both, Wait::Ready);
+        let idle = event().unwrap();
+        assert_eq!(
+            wait_for(idle.as_handle(), second.as_handle(), None).unwrap(),
+            Wait::Cancelled
+        );
+    }
+
+    #[test]
+    fn bounded_returns_a_quick_step_and_misses_a_stalled_one() {
+        let stop = event().unwrap();
+        let now = Instant::now();
+        let limit = now + Duration::from_secs(10);
+        let done = bounded(&stop, limit, Duration::ZERO, limit, || 7);
+        assert!(matches!(done, Bounded::Done(7)));
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let missed = bounded(
+            &stop,
+            Instant::now() + Duration::from_millis(20),
+            Duration::ZERO,
+            limit,
+            move || wait.recv().is_ok(),
+        );
+        assert!(matches!(missed, Bounded::Missed));
+        drop(release);
     }
 }

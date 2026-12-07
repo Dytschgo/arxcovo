@@ -396,6 +396,28 @@ impl<'a> Sid<'a> {
         self.0.as_ptr().cast_mut().cast()
     }
 
+    /// Windows string notation, formatted from the bounds-checked bytes
+    /// without a native allocation. Like `ConvertSidToStringSidW`, an
+    /// identifier authority of 2^32 or more is unpadded uppercase hexadecimal.
+    pub(super) fn string(&self) -> String {
+        let authority = self.0[2..Self::HEADER]
+            .iter()
+            .fold(0u64, |value, &byte| value << 8 | u64::from(byte));
+        let authority = if authority >> 32 == 0 {
+            authority.to_string()
+        } else {
+            format!("0x{authority:X}")
+        };
+        let rids = self.0[Self::HEADER..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|rid| u32::from_le_bytes(*rid).to_string());
+        let parts: Vec<_> = std::iter::once(authority).chain(rids).collect();
+        // Parsing admits revision 1 only.
+        format!("S-1-{}", parts.join("-"))
+    }
+
     pub(super) fn single_rid(&self) -> io::Result<u32> {
         let rid = self.0[Self::HEADER..].try_into().map_err(|_| refused())?;
         Ok(u32::from_le_bytes(rid))
