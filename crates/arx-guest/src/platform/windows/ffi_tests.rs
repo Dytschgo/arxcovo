@@ -515,6 +515,93 @@ fn checked_file_distinguishes_files_and_directories_on_live_handles() {
 }
 
 #[test]
+fn workspace_removes_readonly_subdirectory() {
+    let root = std::env::temp_dir().join(format!("arx-ffi-readonly-dir-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let workspace = root.join("work");
+    let entry = workspace.join("entry");
+    std::fs::create_dir_all(&entry).unwrap();
+    std::fs::write(entry.join("file.txt"), b"fixture").unwrap();
+    mark_fixture_readonly(&entry);
+    assert!(entry.symlink_metadata().unwrap().permissions().readonly());
+
+    Workspace(workspace.clone()).remove().unwrap();
+    assert_eq!(
+        workspace.symlink_metadata().unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn workspace_removes_readonly_junction_and_preserves_target() {
+    let root =
+        std::env::temp_dir().join(format!("arx-ffi-readonly-junction-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let workspace = root.join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let target = root.join("target");
+    std::fs::create_dir(&target).unwrap();
+    let retained = target.join("retained.txt");
+    std::fs::write(&retained, b"fixture").unwrap();
+    let cmd = fixed_path(SystemPath::System).unwrap().join("cmd.exe");
+    let status = std::process::Command::new(cmd)
+        .args(["/d", "/c", "mklink", "/J", r"work\entry", "target"])
+        .current_dir(&root)
+        .status()
+        .unwrap();
+    assert!(status.success(), "junction creation failed: {status}");
+    let entry = workspace.join("entry");
+    assert_ne!(
+        entry.symlink_metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+        0
+    );
+    assert_eq!(
+        std::fs::read(entry.join("retained.txt")).unwrap(),
+        b"fixture"
+    );
+    for path in [&entry, &target, &retained] {
+        mark_fixture_readonly(path);
+        assert!(path.symlink_metadata().unwrap().permissions().readonly());
+    }
+    let target_attributes = target.metadata().unwrap().file_attributes();
+    let file_attributes = retained.metadata().unwrap().file_attributes();
+
+    Workspace(workspace.clone()).remove().unwrap();
+    assert_eq!(
+        workspace.symlink_metadata().unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        target.metadata().unwrap().file_attributes(),
+        target_attributes
+    );
+    assert_eq!(
+        retained.metadata().unwrap().file_attributes(),
+        file_attributes
+    );
+    assert_eq!(std::fs::read(&retained).unwrap(), b"fixture");
+}
+
+fn mark_fixture_readonly(path: &Path) {
+    let name = wide_path(path).unwrap();
+    let file = File::from(
+        open_existing(
+            &name,
+            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            HandleInheritance::Disabled,
+        )
+        .unwrap(),
+    );
+    let mut permissions = file.metadata().unwrap().permissions();
+    permissions.set_readonly(true);
+    file.set_permissions(permissions).unwrap();
+}
+
+#[test]
 fn workspace_removes_readonly_link_without_changing_other_links() {
     let root = std::env::temp_dir().join(format!("arx-ffi-readonly-link-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();

@@ -43,11 +43,11 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         CreateDirectoryW, DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, READ_CONTROL, WRITE_DAC,
-        WRITE_OWNER,
+        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DELETE_CHILD,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+        FileBasicInfo, READ_CONTROL, SetFileInformationByHandle, WRITE_DAC, WRITE_OWNER,
     },
     System::{
         JobObjects::{
@@ -970,7 +970,12 @@ fn remove_tree(path: &Path, depth: usize, budget: &mut usize) -> io::Result<()> 
             // On Windows 11, std retries a read-only file with no-follow
             // POSIX deletion. This avoids changing the entry's attributes.
             std::fs::remove_file(&entry)?;
-        } else if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            continue;
+        }
+        if attributes & FILE_ATTRIBUTE_READONLY != 0 {
+            clear_directory_readonly(&entry)?;
+        }
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             // Removes the junction or link itself, whatever its target holds.
             std::fs::remove_dir(&entry)?;
         } else {
@@ -978,6 +983,36 @@ fn remove_tree(path: &Path, depth: usize, budget: &mut usize) -> io::Result<()> 
         }
     }
     std::fs::remove_dir(path)
+}
+
+fn clear_directory_readonly(path: &Path) -> io::Result<()> {
+    // Directory deletion needs the read-only bit cleared. Open the directory
+    // or junction itself so only that entry's attributes can change.
+    let name = wide_path(path)?;
+    let directory = File::from(open_existing(
+        &name,
+        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        HandleInheritance::Disabled,
+    )?);
+    let attributes = directory.metadata()?.file_attributes();
+    must(attributes & FILE_ATTRIBUTE_DIRECTORY != 0)?;
+    let info = FILE_BASIC_INFO {
+        FileAttributes: attributes & !FILE_ATTRIBUTE_READONLY,
+        ..Default::default()
+    };
+    let bytes = u32::try_from(size_of_val(&info)).expect("size fits in u32");
+    // SAFETY: the no-follow directory handle is live and has attribute write
+    // access. The pointed-to FILE_BASIC_INFO matches the class and byte count.
+    succeeded(unsafe {
+        SetFileInformationByHandle(
+            directory.as_raw_handle(),
+            FileBasicInfo,
+            (&raw const info).cast(),
+            bytes,
+        )
+    })
 }
 
 struct CommandLine {
