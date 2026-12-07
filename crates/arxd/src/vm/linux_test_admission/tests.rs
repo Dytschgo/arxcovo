@@ -1,4 +1,5 @@
 use super::network::{GuestNetwork, Listener};
+use super::owner_custody::fixtures::{child_rights, endpoints, scope};
 use super::*;
 use crate::vm::qemu_args::NETWORK;
 use std::{
@@ -75,18 +76,20 @@ fn make_plan() -> Plan {
     }
 }
 
-fn make_binding(now: Instant) -> Binding {
+pub(super) fn make_binding(now: Instant) -> Binding {
     let until = TimePair {
         monotonic: now + Duration::from_mins(1),
         utc_ms: NOW_UTC + 60_000,
     };
+    let owner = Owner {
+        uid: 1000,
+        primary_gid: 1001,
+        peer: [20; 16],
+        session: [21; 16],
+    };
     Binding {
-        owner: Owner {
-            uid: 1000,
-            primary_gid: 1001,
-            peer: [20; 16],
-            session: [21; 16],
-        },
+        owner,
+        owner_scope: scope(owner, [37; 16]),
         subject: BootSubject {
             store: [22; 16],
             operation: [23; 16],
@@ -212,7 +215,7 @@ fn make_snapshot(binding: &Binding, now: ClockReading) -> Snapshot {
             qmp_endpoint: ENDPOINTS.monitor,
             guest_endpoint: ENDPOINTS.guest,
             peer: None,
-            custody: ChannelCustody::Exclusive,
+            custody: endpoints(binding, ENDPOINTS, None),
             publication_disabled: true,
         },
         argv: binding
@@ -447,7 +450,7 @@ impl LinuxFence for Fence {
             leaf: binding.hierarchy.leaf()?,
             uids: [owner.uid; 4],
             gids: [owner.primary_gid; 4],
-            rights: Rights::Confined,
+            rights: child_rights(binding, CHILD),
             kvm_probe_process: CHILD,
             kvm_api: 12,
         });
@@ -480,6 +483,8 @@ impl LinuxFence for Fence {
             Gate::Exec => {
                 state.execs += 1;
                 state.snapshot.channels.peer = Some(child);
+                state.snapshot.channels.custody =
+                    endpoints(&state.snapshot.binding, ENDPOINTS, Some(child));
                 state.snapshot.paused = Some(PausedProof {
                     process: child,
                     peer: ENDPOINTS.monitor,
@@ -657,6 +662,8 @@ impl Fixture {
     fn rebinding(&mut self) {
         let mut state = self.fence.state();
         state.snapshot.binding = self.binding.clone();
+        state.snapshot.channels.custody =
+            endpoints(&self.binding, ENDPOINTS, state.snapshot.channels.peer);
         state.snapshot.argv = self
             .binding
             .plan
@@ -682,6 +689,7 @@ impl BridgeSession {
     pub(in crate::vm) fn start(boot: BootIdentity) -> Self {
         let mut fixture = Fixture::at(Instant::now() + CLOCK_SHIFT);
         fixture.binding.owner.peer = boot.vm.owner;
+        fixture.binding.owner_scope = scope(fixture.binding.owner, fixture.binding.issuer_epoch);
         fixture.binding.subject.vm = boot.vm.vm_id;
         fixture.binding.subject.generation = boot.vm.generation;
         fixture.binding.subject.boot_nonce = boot.boot_id;
@@ -1091,6 +1099,7 @@ fn sole_host_slot_counts_pending_and_quarantine_across_issuer_restart() {
     assert_eq!(state.active, Some(fixture.binding.subject.operation));
     drop(state);
     fixture.binding.issuer_epoch = [93; 16];
+    fixture.binding.owner_scope = scope(fixture.binding.owner, fixture.binding.issuer_epoch);
     fixture.rebinding();
     assert_eq!(
         fixture.reserve().err(),
