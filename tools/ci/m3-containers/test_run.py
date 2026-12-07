@@ -5,6 +5,7 @@ import errno
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import stat
@@ -1362,6 +1363,7 @@ class LiveCampaign(unittest.TestCase):
         resources.failure_diagnostic = {"setup": "discarded"}
         campaign = Mock()
         campaign.ledger_diagnostic = {}
+        campaign.reconnect_settle = None
         campaign.build_and_mint.side_effect = fixture.Refusal("target-build-result")
         campaign.build_diagnostic = run.build_result_diagnostic({"outcome": "failed"}, {"exit_code": 101})
         with patch.object(run, "checked_metadata", return_value=({"modules": {}}, None, None, None, None)), \
@@ -1507,6 +1509,7 @@ class LiveCampaign(unittest.TestCase):
         res.cleanup.return_value = ["mount-b"]
         operations = Mock()
         operations.ledger_diagnostic = {}
+        operations.reconnect_settle = None
         operations.checkpoints = {"activation": {"consumed_refusals": 1}}
         operations.status = {**run.ACCOUNT, "normal_closes": 0}
         for name in ("activate", "build_and_mint", "recover", "seal"):
@@ -1532,6 +1535,7 @@ class LiveCampaign(unittest.TestCase):
         resources.failure_diagnostic = None
         campaign = Mock()
         campaign.ledger_diagnostic = {}
+        campaign.reconnect_settle = None
         campaign.activate.side_effect = fixture.Refusal("anchor-client-refusal")
         campaign.anchor_diagnostic = {
             "token": "input-refused", "passed": "1",
@@ -1553,6 +1557,7 @@ class LiveCampaign(unittest.TestCase):
         res.failure_diagnostic = None
         operations = Mock()
         operations.ledger_diagnostic = {}
+        operations.reconnect_settle = None
         operations.activate.side_effect = fixture.Refusal("consumed-anchor-evidence")
         with patch.object(run, "checked_metadata", return_value=({"modules": {}}, None, None, None, None)), \
              patch.object(run, "Resources", return_value=res), patch.object(run, "stage", return_value={}), \
@@ -1572,7 +1577,8 @@ class ReconnectDiagnostics(unittest.TestCase):
                 [((5, 1, 9), b"membership-before-sentinel"), ((5, 1, 10), b"membership-second-sentinel")],
                 [(5, 1, 8)], (5, 1))
 
-    def observe(self, phase, followups=(), *, latest=None, cleanup=(), budget=60.0, resources=None, read_followup=None):
+    def observe(self, phase, followups=(), *, latest=None, settled=None, cleanup=(), budget=60.0, resources=None,
+                read_followup=None):
         if resources is None:
             resources = Mock(root=Path("/fixture"), facts={}, failure_diagnostic=None)
             resources.cleanup.return_value = list(cleanup)
@@ -1601,7 +1607,10 @@ class ReconnectDiagnostics(unittest.TestCase):
             samples.append((node, round(clock.now, 3), round(end, 3)))
             if followups is None and len(samples) > 1:
                 return read_evidence(node, end, **options)
-            return bytes([observations(), 2, 1]) + b"status-payload-sentinel".ljust(26, b"s")
+            observed = observations()
+            prefix = observed if isinstance(observed, bytes) else bytes([observed, 2, 1])
+            fixture.require(prefix[0] < 6, "daemon-refused")
+            return prefix + b"status-payload-sentinel".ljust(26, b"s")
 
         def child_reply(resources, node, action, end, data=b"", limit=256, **options):
             if action == "anchor":
@@ -1622,7 +1631,8 @@ class ReconnectDiagnostics(unittest.TestCase):
              patch.object(campaign, "seal"), patch.object(campaign, "ready", return_value=b"\x04\x01\x01"), \
              patch.object(campaign, "owner", side_effect=owner), \
              patch.object(campaign, "evidence", side_effect=evidence), \
-             patch.object(run, "log_audit", side_effect=[self.baseline, self.baseline if latest is None else latest]) as audit, \
+             patch.object(run, "log_audit", side_effect=[self.baseline, self.baseline if latest is None else latest,
+                                                         self.baseline if settled is None else settled]) as audit, \
              patch.object(run, "child_reply", side_effect=child_reply) as child, \
              patch.object(run.time, "monotonic", side_effect=lambda: clock.now), \
              patch.object(run.time, "sleep", side_effect=sleep):
@@ -1630,18 +1640,24 @@ class ReconnectDiagnostics(unittest.TestCase):
         receipt = json.loads(encoded)
         self.assertEqual([args for args in child.call_args_list if args.args[2] == "anchor"],
                          [call(resources, "b", "anchor", 60.0, bytearray(b"paste-sentinel"), limit=1024)])
-        self.assertEqual(audit.call_args_list, [call(resources.root / "a")] * 2)
+        self.audits = audit.call_count
+        self.assertIn(self.audits, (2, 3))
+        self.assertEqual(audit.call_args_list, [call(resources.root / "a")] * self.audits)
         self.assertEqual(build.call_count, int(receipt["first"] is None))
         for sentinel in ("query-handle", "membership-before", "membership-second", "membership-after",
                          "raw-output", "paste", "status-payload", "read-error"):
             self.assertNotIn(sentinel + "-sentinel", encoded)
         return receipt, samples
 
-    def assert_reconnect_failure(self, receipt, phase, *, recovery=None, deltas=None, membership=False, mints=False):
+    def assert_reconnect_failure(self, receipt, phase, *, recovery=None, deltas=None, membership=False, mints=False,
+                                 settled_ms=None):
         self.assertEqual(receipt["first"], {"phase": "activation", "category": "reconnect-no-binding"})
         founder_phase = {"initial": phase}
         if recovery is not None:
             founder_phase["recovery"] = recovery
+        if settled_ms is not None:
+            self.assert_settled_ms(receipt["founder_phase"], settled_ms)
+            founder_phase["settled_ms"] = receipt["founder_phase"]["settled_ms"]
         self.assertEqual(receipt["founder_phase"], founder_phase)
         self.assertEqual(receipt["audit_drift"], {
             "count_deltas": {"1": 0, "3": 0, "4": 0, "6": 0, **(deltas or {})},
@@ -1659,34 +1675,38 @@ class ReconnectDiagnostics(unittest.TestCase):
         self.assertNotIn("audit_drift", receipt)
         self.assertEqual(samples, [("a", 0.0, 60.0)])
 
+    # Phase 3 with log drift fails at once; the #790 follow-up only describes it.
+    drift = ({1: 1, 3: 2, 4: 1, 6: 2}, baseline[1], baseline[2], baseline[3])
+    drift_deltas = {"6": 1}
+
     def test_transient_phase_preserves_failed_assertion_and_incomplete_cleanup(self):
-        receipt, samples = self.observe(3, [4], cleanup=["unit-a2"])
-        self.assert_reconnect_failure(receipt, 3, recovery="returned-to-4")
+        receipt, samples = self.observe(3, [4], latest=self.drift, cleanup=["unit-a2"])
+        self.assert_reconnect_failure(receipt, 3, recovery="returned-to-4", deltas=self.drift_deltas)
         self.assertEqual(receipt["cleanup"], "incomplete")
         self.assertEqual(receipt["cleanup_errors"], ["unit-a2"])
         self.assertEqual(samples, [("a", 0.0, 60.0), ("a", 0.04, 0.18)])
 
     def test_persistent_phase_uses_at_most_three_followups(self):
-        receipt, samples = self.observe(3, [3, 3, 3, 4])
-        self.assert_reconnect_failure(receipt, 3, recovery="still-3")
+        receipt, samples = self.observe(3, [3, 3, 3, 4], latest=self.drift)
+        self.assert_reconnect_failure(receipt, 3, recovery="still-3", deltas=self.drift_deltas)
         self.assertEqual(samples, [("a", 0.0, 60.0), ("a", 0.04, 0.18), ("a", 0.08, 0.18), ("a", 0.12, 0.18)])
 
     def test_unavailable_and_other_phase_preserve_failed_assertion(self):
         for followup, recovery in ((fixture.Refusal("read-error-sentinel"), "unavailable"), (5, "other-phase")):
             with self.subTest(recovery=recovery):
-                receipt, samples = self.observe(3, [followup])
-                self.assert_reconnect_failure(receipt, 3, recovery=recovery)
+                receipt, samples = self.observe(3, [followup], latest=self.drift)
+                self.assert_reconnect_failure(receipt, 3, recovery=recovery, deltas=self.drift_deltas)
                 self.assertEqual(samples, [("a", 0.0, 60.0), ("a", 0.04, 0.18)])
         receipt, samples = self.observe(5)
         self.assert_reconnect_failure(receipt, 5)
         self.assertEqual(samples, [("a", 0.0, 60.0)])
 
     def test_followup_deadline_is_capped_by_activation(self):
-        receipt, samples = self.observe(3, [3, 3, 4], budget=0.11)
-        self.assert_reconnect_failure(receipt, 3, recovery="unavailable")
+        receipt, samples = self.observe(3, [3, 3, 4], latest=self.drift, budget=0.11)
+        self.assert_reconnect_failure(receipt, 3, recovery="unavailable", deltas=self.drift_deltas)
         self.assertEqual(samples, [("a", 59.89, 60.0), ("a", 59.93, 59.98), ("a", 59.97, 59.98)])
-        receipt, samples = self.observe(3, budget=0.03)
-        self.assert_reconnect_failure(receipt, 3, recovery="unavailable")
+        receipt, samples = self.observe(3, latest=self.drift, budget=0.03)
+        self.assert_reconnect_failure(receipt, 3, recovery="unavailable", deltas=self.drift_deltas)
         self.assertEqual(samples, [("a", 59.97, 60.0)])
 
     def test_followup_cannot_observe_recovery_after_deadline(self):
@@ -1710,21 +1730,28 @@ class ReconnectDiagnostics(unittest.TestCase):
                                  [call("a", 0.2 - 0.02, reap=ANY, launch=ANY)] if overrun == "read" else [])
 
     def test_stalled_followup_kills_and_reaps_within_both_deadlines(self):
-        for budget in (60.0, 0.1):
-            for stalled_at in ("identity", "entry-attribution", "status"):
-                with self.subTest(budget=budget, stalled_at=stalled_at):
-                    self.check_stalled_followup(budget, stalled_at, reap_delay=0.01)
+        for settle in (False, True):
+            for budget in (60.0, 0.1):
+                for stalled_at in ("identity", "entry-attribution", "status"):
+                    with self.subTest(settle=settle, budget=budget, stalled_at=stalled_at):
+                        self.check_stalled_followup(budget, stalled_at, reap_delay=0.01, settle=settle)
 
     def test_followup_defers_reaping_when_sigkill_exit_outlasts_budget(self):
-        self.check_stalled_followup(0.1, "status", reap_delay=0.03)
+        for settle in (False, True):
+            with self.subTest(settle=settle):
+                self.check_stalled_followup(0.1, "status", reap_delay=0.03, settle=settle)
 
     def test_followup_times_out_stalled_popen_and_reaps_late_child(self):
-        for budget in (60.0, 0.1):
-            for stalled_at in ("identity", "entry-attribution", "status"):
-                with self.subTest(budget=budget, stalled_at=stalled_at):
-                    self.check_stalled_followup(budget, stalled_at, reap_delay=0.01, launch_delay=0.25)
+        for settle in (False, True):
+            for budget in (60.0, 0.1):
+                # The stalled constructor outlasts the whole read window.
+                launch_delay = 1.05 if settle and budget > 1 else 0.25
+                for stalled_at in ("identity", "entry-attribution", "status"):
+                    with self.subTest(settle=settle, budget=budget, stalled_at=stalled_at):
+                        self.check_stalled_followup(budget, stalled_at, reap_delay=0.01,
+                                                    launch_delay=launch_delay, settle=settle)
 
-    def check_unsettled_launch_cli(self, slack, expected_deferred_wait):
+    def check_unsettled_launch_cli(self, slack, expected_deferred_wait, settle=False):
         child = """
 import sys
 from threading import Event
@@ -1734,6 +1761,7 @@ sys.path.insert(0, sys.argv[1])
 from test_run import ReconnectDiagnostics, fixture, isolation, run
 
 slack = float(sys.argv[2])
+latest = None if sys.argv[3] == "settle" else ReconnectDiagnostics.drift
 identity = {"repo": run.REPO, "head": "0" * 40, "run": "1", "attempt": "1"}
 resources = isolation.Resources(identity, fixture.load_pins(), fixture.TOOLS, live=True)
 entered, blocked = Event(), Event()
@@ -1767,7 +1795,7 @@ resources.remember("fixture-teardown", teardown)
 def live_fixture(_env, _uid):
     with patch.object(run, "live_run", real_live_run):
         receipt, _samples = ReconnectDiagnostics().observe(
-            3, None, resources=resources, budget=0.1, read_followup=followup)
+            3, None, latest=latest, resources=resources, budget=0.1, read_followup=followup)
     assert len(waits) == 2
     assert 0 <= waits[1] <= 0.020001, waits
     assert not blocked.is_set()
@@ -1781,7 +1809,8 @@ with patch.multiple(resources, contain=Mock(), network=Mock(), retire_probes=Moc
      patch.object(run.sys, "platform", "linux"), patch.object(run.os, "geteuid", return_value=0, create=True):
     sys.exit(run.entry(["--mode", "live"], {"SUDO_UID": "1001"}))
 """
-        result = subprocess.run([sys.executable, "-I", "-B", "-c", child, str(fixture.HERE), str(slack)],
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", child, str(fixture.HERE), str(slack),
+                                 "settle" if settle else "drift"],
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(result.stderr, "")
@@ -1789,7 +1818,8 @@ with patch.multiple(resources, contain=Mock(), network=Mock(), retire_probes=Moc
         self.assertEqual(len(lines), 1)
         self.assertTrue(lines[0].startswith("C16 receipt "))
         receipt = json.loads(lines[0].removeprefix("C16 receipt "))
-        self.assert_reconnect_failure(receipt, 3, recovery="unavailable")
+        self.assert_reconnect_failure(receipt, 3, recovery="unavailable",
+                                      **({"settled_ms": True} if settle else {"deltas": self.drift_deltas}))
         self.assertAlmostEqual(receipt["containment"]["fixture_budget"], fixture.LIVE_TIME["cleanup"])
         self.assertIs(receipt["containment"]["fixture_removed"], True)
         self.assertAlmostEqual(receipt["containment"]["deferred_wait"], expected_deferred_wait, places=6)
@@ -1800,6 +1830,9 @@ with patch.multiple(resources, contain=Mock(), network=Mock(), retire_probes=Moc
 
     def test_unsettled_launch_leaves_teardown_budget_and_cli_exits_with_receipt(self):
         self.check_unsettled_launch_cli(0.05, 0.02)
+
+    def test_unsettled_settle_launch_leaves_teardown_budget_and_cli_exits_with_receipt(self):
+        self.check_unsettled_launch_cli(0.05, 0.02, settle=True)
 
     def test_unsettled_launch_preserves_cleanup_errors_at_phase_deadline(self):
         for slack in (0.01, 0.0):
@@ -1826,7 +1859,7 @@ with patch.multiple(resources, contain=Mock(), network=Mock(), retire_probes=Moc
                 else:
                     self.assertNotIn("cleanup_errors", receipt)
 
-    def check_stalled_followup(self, budget, stalled_at, *, reap_delay, launch_delay=0):
+    def check_stalled_followup(self, budget, stalled_at, *, reap_delay, launch_delay=0, settle=False):
         identity = {"repo": run.REPO, "head": "0" * 40, "run": "1", "attempt": "1"}
         resources = isolation.Resources(identity, fixture.load_pins(), fixture.TOOLS, live=True)
         unit, invocation, main = "fixture-a2.service", "invocation", 2468
@@ -1936,18 +1969,20 @@ with patch.multiple(resources, contain=Mock(), network=Mock(), retire_probes=Moc
              patch.object(fixture.signal, "SIGKILL", 9, create=True), \
              patch.object(run.select, "select", side_effect=select_status):
             try:
-                receipt, _samples = self.observe(3, None, budget=budget, resources=resources)
+                receipt, _samples = self.observe(3, None, latest=None if settle else self.drift,
+                                                 budget=budget, resources=resources)
             finally:
                 release_constructor.set()
                 for worker in workers:
                     worker.join(timeout=5)
                     self.assertFalse(worker.is_alive())
 
-        self.assert_reconnect_failure(receipt, 3, recovery="unavailable")
+        self.assert_reconnect_failure(receipt, 3, recovery="unavailable",
+                                      **({"settled_ms": True} if settle else {"deltas": self.drift_deltas}))
         self.assertEqual(receipt["cleanup"], "confirmed")
         self.assertEqual(commands, ["systemctl", "systemctl", "bootstrap"][:stop_index + 1])
         start = 60.0 - budget
-        cutoff = start + min(budget, 0.2)
+        cutoff = start + min(budget, run.SETTLE_WINDOW if settle else 0.2)
         self.assertLessEqual(receipt["durations_seconds"]["activation"], cutoff)
         self.assertTrue(all(sessions))
         if launch_delay:
@@ -2002,6 +2037,155 @@ with patch.multiple(resources, contain=Mock(), network=Mock(), retire_probes=Moc
         self.assertNotIn("founder_phase", receipt)
         self.assertNotIn("audit_drift", receipt)
         self.assertEqual(samples, [("a", 0.0, 60.0)])
+
+    def assert_settled_ms(self, founder_phase, expected):
+        value = founder_phase["settled_ms"]
+        self.assertIs(type(value), int)
+        self.assertGreaterEqual(value, 0)
+        self.assertLessEqual(value, 1000)
+        if expected is not True:
+            self.assertEqual(value, expected)
+
+    def settle_reads(self, samples, start, budget):
+        read_end = round(min(60.0, start + run.SETTLE_WINDOW) - 0.02, 3)
+        followups = samples[1:]
+        self.assertEqual(samples[0], ("a", round(start, 3), 60.0))
+        self.assertTrue(all(end == read_end for _node, _now, end in followups))
+        self.assertTrue(all(now <= read_end for _node, now, _end in followups))
+        self.assertLessEqual(len(followups), math.ceil(min(budget, run.SETTLE_WINDOW) / run.SETTLE_INTERVAL) + 1)
+        return read_end, followups
+
+    def test_strict_dip_that_returns_to_issuer_settles_and_passes(self):
+        # Main run 47815142427: Strict (3) right after the refusal, with equal
+        # audits, then Issuer (4) again on a later supervisor tick.
+        receipt, samples = self.observe(3, [3, 4])
+        self.assertIsNone(receipt["first"])
+        self.assertEqual(receipt["cleanup"], "confirmed")
+        self.assertEqual(receipt["founder_phase"], {"initial": 3, "settled_ms": 80})
+        self.assertNotIn("audit_drift", receipt)
+        self.assertEqual(self.audits, 3)
+        self.assertEqual(samples, [("a", 0.0, 60.0), ("a", 0.04, 0.98), ("a", 0.08, 0.98)])
+
+    def test_strict_that_never_returns_fails_at_the_one_second_bound(self):
+        receipt, samples = self.observe(3, [3] * 40)
+        self.assert_reconnect_failure(receipt, 3, recovery="still-3", settled_ms=True)
+        read_end, followups = self.settle_reads(samples, 0.0, 60.0)
+        self.assertEqual(read_end, 0.98)
+        # Polling continues up to the bound and stops before it.
+        self.assertGreater(followups[-1][1], read_end - 2 * run.SETTLE_INTERVAL)
+        self.assertGreaterEqual(receipt["founder_phase"]["settled_ms"], 900)
+        self.assertEqual(self.audits, 2)
+
+    def test_other_phase_during_settle_fails_on_first_sample(self):
+        for followup, recovery in ((5, "other-phase"), (2, "other-phase"), (0, "other-phase"),
+                                   (6, "other-phase"), (fixture.Refusal("read-error-sentinel"), "unavailable")):
+            with self.subTest(followup=followup):
+                receipt, samples = self.observe(3, [followup, 4])
+                self.assert_reconnect_failure(receipt, 3, recovery=recovery, settled_ms=40)
+                self.assertEqual(samples, [("a", 0.0, 60.0), ("a", 0.04, 0.98)])
+                self.assertEqual(self.audits, 2)
+        for phase in (0, 2, 5):
+            with self.subTest(initial=phase):
+                receipt, samples = self.observe(phase, [4])
+                self.assert_reconnect_failure(receipt, phase)
+                self.assertEqual(samples, [("a", 0.0, 60.0)])
+
+    def test_initial_log_drift_fails_without_settling(self):
+        counts, members, mints, vote = self.baseline
+        for latest, flags in ((self.drift, {"deltas": self.drift_deltas}),
+                              ((counts, members[:1], mints, vote), {"membership": True}),
+                              ((counts, members, [], vote), {"mints": True})):
+            with self.subTest(flags=flags):
+                receipt, samples = self.observe(4, [4], latest=latest)
+                self.assert_reconnect_failure(receipt, 4, **flags)
+                self.assertEqual(samples, [("a", 0.0, 60.0)])
+                # Drift wins over phase: only the bounded #790 description runs.
+                receipt, samples = self.observe(3, [4], latest=latest)
+                self.assert_reconnect_failure(receipt, 3, recovery="returned-to-4", **flags)
+                self.assertEqual(samples, [("a", 0.0, 60.0), ("a", 0.04, 0.18)])
+                self.assertEqual(self.audits, 2)
+
+    def test_log_drift_during_settle_fails(self):
+        counts, members, mints, vote = self.baseline
+        for settled, flags in ((self.drift, {"deltas": self.drift_deltas}),
+                               (({**counts, 4: 2}, members, mints, vote), {"deltas": {"4": 1}}),
+                               ((counts, list(reversed(members)), mints, vote), {"membership": True}),
+                               ((counts, members, [(5, 1, 7)], vote), {"mints": True})):
+            with self.subTest(flags=flags):
+                receipt, samples = self.observe(3, [4], settled=settled)
+                self.assert_reconnect_failure(receipt, 3, recovery="returned-to-4", settled_ms=40, **flags)
+                self.assertEqual(samples, [("a", 0.0, 60.0), ("a", 0.04, 0.98)])
+                self.assertEqual(self.audits, 3)
+
+    def test_counter_movement_during_settle_fails(self):
+        # Movement on the converged sample or on any Strict sample fails at
+        # that sample, before the re-audit and without waiting further.
+        for counters in (b"\x04\x03\x01", b"\x04\x02\x02", b"\x04\x01\x01", b"\x03\x03\x01", b"\x03\x02\x02"):
+            with self.subTest(counters=counters):
+                receipt, samples = self.observe(3, [3, counters, 4])
+                self.assertEqual(receipt["first"], {"phase": "activation", "category": "consumed-anchor-evidence"})
+                self.assertEqual(receipt["founder_phase"], {"initial": 3, "settled_ms": 80})
+                self.assertNotIn("audit_drift", receipt)
+                self.assertEqual(samples, [("a", 0.0, 60.0), ("a", 0.04, 0.98), ("a", 0.08, 0.98)])
+                self.assertEqual(self.audits, 2)
+
+    def test_vote_change_during_settle_fails(self):
+        moved = (*self.baseline[:3], (6, 1))
+        for latest, settled in ((None, moved), (moved, moved), (moved, None)):
+            with self.subTest(latest=latest is None, settled=settled is None):
+                receipt, samples = self.observe(3, [4], latest=latest, settled=settled)
+                self.assertEqual(receipt["first"], {"phase": "activation", "category": "consumed-anchor-evidence"})
+                self.assertEqual(receipt["founder_phase"], {"initial": 3, "settled_ms": 40})
+                self.assertNotIn("audit_drift", receipt)
+                self.assertEqual(self.audits, 3)
+
+    def test_settle_window_clamps_to_phase_deadline_and_one_second_cap(self):
+        for budget in (60.0, 2.0, 1.0, 0.5, 0.05):
+            with self.subTest(budget=budget):
+                start = 60.0 - budget
+                receipt, samples = self.observe(3, [3] * 40, budget=budget)
+                self.assert_reconnect_failure(receipt, 3, recovery="still-3", settled_ms=True)
+                read_end, followups = self.settle_reads(samples, start, budget)
+                self.assertLessEqual(read_end, round(start + run.SETTLE_WINDOW, 3))
+                self.assertLess(read_end, 60.0)
+                self.assertLessEqual(receipt["founder_phase"]["settled_ms"],
+                                     round(min(budget, run.SETTLE_WINDOW) * 1000))
+                if budget < 2 * run.SETTLE_INTERVAL:
+                    self.assertEqual(followups, [])
+                    self.assertEqual(receipt["founder_phase"]["settled_ms"], 0)
+
+    def test_settled_receipt_adds_only_bounded_settled_ms(self):
+        direct, _samples = self.observe(4)
+        settled, _samples = self.observe(3, [3, 3, 4])
+        self.assertIsNone(settled["first"])
+        self.assertEqual(set(settled) - set(direct), {"founder_phase"})
+        self.assertEqual(set(direct) - set(settled), set())
+        self.assertEqual(settled["founder_phase"], {"initial": 3, "settled_ms": 120})
+        self.assert_settled_ms(settled["founder_phase"], 120)
+        # A late Issuer sample never counts and settled_ms stays capped.
+        campaign = run.Campaign(None)
+        clock = SimpleNamespace(now=0.0)
+
+        def late(_node, _end, **_options):
+            clock.now = 5.0
+            return b"\x04\x02\x01"
+
+        with patch.object(run.time, "monotonic", side_effect=lambda: clock.now), \
+             patch.object(run.time, "sleep", side_effect=lambda delay: setattr(clock, "now", clock.now + delay)), \
+             patch.object(campaign, "evidence", side_effect=late) as sample:
+            self.assertEqual(campaign.settle_issuer(60.0, b"\x02\x01"), ("unavailable", b"\x04\x02\x01", 1000))
+        sample.assert_called_once_with("a", 0.98, reap=ANY, launch=ANY)
+
+    def test_settle_failure_keeps_first_category_through_incomplete_cleanup(self):
+        receipt, _samples = self.observe(3, [3] * 40, cleanup=["unit-a2"])
+        self.assert_reconnect_failure(receipt, 3, recovery="still-3", settled_ms=True)
+        self.assertEqual(receipt["cleanup"], "incomplete")
+        self.assertEqual(receipt["cleanup_errors"], ["unit-a2"])
+        receipt, _samples = self.observe(3, [b"\x04\x03\x01"], cleanup=["unit-a2"])
+        self.assertEqual(receipt["first"], {"phase": "activation", "category": "consumed-anchor-evidence"})
+        self.assertEqual(receipt["founder_phase"], {"initial": 3, "settled_ms": 40})
+        self.assertEqual(receipt["cleanup"], "incomplete")
+        self.assertEqual(receipt["cleanup_errors"], ["unit-a2"])
 
 
 class MarkerPublication(unittest.TestCase):
