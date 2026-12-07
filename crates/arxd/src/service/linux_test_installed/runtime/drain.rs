@@ -5,12 +5,13 @@
 
 use super::InstalledTestRuntime;
 use anyhow::{Result, anyhow};
+use futures_util::FutureExt;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::{
     future::Future,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -33,7 +34,9 @@ pub(super) struct Jobs {
     handle: Handle,
     registry: Mutex<Registry>,
     drain_owner: tokio::sync::Mutex<()>,
-    panicked: AtomicBool,
+    /// Shared with every task's `PanicLatch`, so a panic latches here before its handle
+    /// resolves and survives reaping of the finished handle.
+    panicked: Arc<AtomicBool>,
     #[cfg(test)]
     joins: AtomicUsize,
 }
@@ -57,8 +60,10 @@ impl Drop for Batch<'_> {
     }
 }
 
-/// Latches a task panic (unwinding drop of an armed guard) before its handle resolves.
+/// Latches a task panic (unwinding drop of an armed guard) before its handle resolves: the
+/// drain's flag first, then the runtime's custody/public fence.
 struct PanicLatch<F: Fn()> {
+    panicked: Arc<AtomicBool>,
     on_panic: F,
     armed: bool,
 }
@@ -66,6 +71,7 @@ struct PanicLatch<F: Fn()> {
 impl<F: Fn()> Drop for PanicLatch<F> {
     fn drop(&mut self) {
         if self.armed {
+            self.panicked.store(true, Ordering::SeqCst);
             (self.on_panic)();
         }
     }
@@ -77,7 +83,7 @@ impl Jobs {
             handle,
             registry: Mutex::default(),
             drain_owner: tokio::sync::Mutex::new(()),
-            panicked: AtomicBool::new(false),
+            panicked: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             joins: AtomicUsize::new(0),
         }
@@ -102,9 +108,11 @@ impl Jobs {
         if registry.sealed {
             return false;
         }
-        registry.tasks.retain(|task| !task.is_finished());
+        registry.tasks.retain_mut(|task| self.unobserved(task));
+        let panicked = Arc::clone(&self.panicked);
         registry.tasks.push(self.handle.spawn(async move {
             let mut latch = PanicLatch {
+                panicked,
                 on_panic,
                 armed: true,
             };
@@ -116,8 +124,25 @@ impl Jobs {
 
     fn reap_finished(&self) {
         if let Ok(mut registry) = self.registry.lock() {
-            registry.tasks.retain(|task| !task.is_finished());
+            registry.tasks.retain_mut(|task| self.unobserved(task));
         }
+    }
+
+    /// Keep a handle unless it is observed Ready now; a ready `JoinError` latches the panic
+    /// before the handle is dropped, so reaping never discards a failure.
+    fn unobserved(&self, task: &mut JoinHandle<()>) -> bool {
+        if !task.is_finished() {
+            return true;
+        }
+        let Some(joined) = task.now_or_never() else {
+            return true;
+        };
+        #[cfg(test)]
+        self.joins.fetch_add(1, Ordering::SeqCst);
+        if joined.is_err() {
+            self.panicked.store(true, Ordering::SeqCst);
+        }
+        false
     }
 
     #[cfg(test)]
@@ -183,7 +208,7 @@ impl InstalledTestRuntime {
         })
     }
 
-    /// Drop completed task handles; panics stay latched.
+    /// Drop completed task handles; a panic stays latched on the drain and the release.
     pub(crate) fn reap_finished_jobs(&self) {
         self.jobs.reap_finished();
     }

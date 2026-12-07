@@ -209,3 +209,51 @@ async fn session_close_and_job_joins_share_one_absolute_cutoff() {
         "unconfirmed handle stays owned"
     );
 }
+
+/// Spawn a worker that panics on release, let it finish, then reap with `reap` until its
+/// finished handle is gone (`remaining` handles stay); the later drain must still fail.
+async fn reaped_panic_fails_the_drain(seed: u8, remaining: usize, reap: fn(&InstalledTestRuntime)) {
+    let dir = private_temp();
+    let effects = Arc::new(ControlledEffects::new(seed));
+    let (_selection, runtime) = open_direct(dir.path(), &effects);
+    let (fire, parked) = oneshot::channel::<()>();
+    assert!(runtime.spawn_tracked(async move {
+        let _ = parked.await;
+        panic!("deliberate reaped worker panic");
+    }));
+    assert_eq!(runtime.tracked_job_count(), 1);
+    fire.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        reap(&runtime);
+        if runtime.tracked_job_count() == remaining {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "finished handle was never reaped"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let drained = runtime.drain_within(within(5_000)).await;
+    assert!(
+        drained.is_err(),
+        "a reaped panic never yields a confirmed drain"
+    );
+    assert_eq!(runtime.tracked_job_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panic_reaped_by_the_expiry_reap_path_fails_the_drain() {
+    reaped_panic_fails_the_drain(0xd6, 0, InstalledTestRuntime::reap_finished_jobs).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panic_reaped_by_a_later_spawn_fails_the_drain() {
+    // Each spawn reaps finished handles, then registers one short-lived worker of its own:
+    // one handle left means the panicked handle was reaped.
+    reaped_panic_fails_the_drain(0xd7, 1, |runtime| {
+        assert!(runtime.spawn_tracked(async {}));
+    })
+    .await;
+}
