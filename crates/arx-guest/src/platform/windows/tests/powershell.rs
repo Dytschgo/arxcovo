@@ -549,7 +549,9 @@ fn dacl_aces_walk_only_bytes_inside_the_descriptor() {
     let aces = dacl_aces(&descriptor).unwrap();
     assert_eq!(aces.len(), 2);
     let sid_start = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
-    let mask = |ace: &[u8]| u32::from_le_bytes(ace[size_of::<ACE_HEADER>()..sid_start].try_into().unwrap());
+    let mask = |ace: &[u8]| {
+        u32::from_le_bytes(ace[size_of::<ACE_HEADER>()..sid_start].try_into().unwrap())
+    };
     assert_eq!(u32::from(aces[0][0]), ACCESS_ALLOWED_ACE_TYPE);
     assert_eq!(mask(aces[0]), GENERIC_ALL);
     assert!(Sid::parse(&aces[0][sid_start..]).unwrap() == Sid::SYSTEM);
@@ -558,7 +560,11 @@ fn dacl_aces_walk_only_bytes_inside_the_descriptor() {
     assert_eq!(diagnostic_sid(Sid::parse(&aces[1][sid_start..])), "<sid>");
     assert!(descriptor.owner().unwrap() == Sid::SYSTEM);
     // An empty, present DACL has no ACEs; an absent one is refused.
-    assert!(dacl_aces(&Descriptor::from_sddl("D:P").unwrap()).unwrap().is_empty());
+    assert!(
+        dacl_aces(&Descriptor::from_sddl("D:P").unwrap())
+            .unwrap()
+            .is_empty()
+    );
     assert!(dacl_aces(&Descriptor::from_sddl("O:SY").unwrap()).is_err());
 }
 

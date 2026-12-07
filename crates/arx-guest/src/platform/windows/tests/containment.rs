@@ -553,7 +553,9 @@ fn job_process_ids_are_bounded_by_the_reported_count_and_storage() {
         io::ErrorKind::PermissionDenied
     );
     assert_eq!(
-        job_process_ids(&words(u32::MAX, [7, 9])).unwrap_err().kind(),
+        job_process_ids(&words(u32::MAX, [7, 9]))
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::PermissionDenied
     );
     assert!(job_process_ids(&[]).is_err());
