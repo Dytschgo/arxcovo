@@ -464,3 +464,6 @@ pub fn is_image_ref(text: &str) -> bool {
             .iter()
             .all(|component| is_path_component(component))
 }
+
+#[cfg(test)]
+mod tests;
