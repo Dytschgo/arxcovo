@@ -159,23 +159,6 @@ pub(super) enum Wait {
 
 const CANCELLED_INDEX: u32 = WAIT_OBJECT_0 + 1;
 
-fn wait_for_handles(
-    first: BorrowedHandle<'_>,
-    second: Option<BorrowedHandle<'_>>,
-    millis: u32,
-) -> u32 {
-    // SAFETY: the borrows keep the objects live for the call. The two-object
-    // wait takes an array of exactly two initialized entries, in priority order.
-    unsafe {
-        if let Some(second) = second {
-            let handles = [first.as_raw_handle(), second.as_raw_handle()];
-            WaitForMultipleObjects(2, handles.as_ptr(), 0, millis)
-        } else {
-            WaitForSingleObject(first.as_raw_handle(), millis)
-        }
-    }
-}
-
 /// `INFINITE` is only reachable through an explicit `None` deadline, because
 /// `millis_left` saturates below it. Readiness takes priority when both signal.
 pub(super) fn wait_for(
@@ -184,7 +167,10 @@ pub(super) fn wait_for(
     deadline: Option<Instant>,
 ) -> io::Result<Wait> {
     let millis = deadline.map_or(INFINITE, millis_left);
-    match wait_for_handles(ready, Some(cancel), millis) {
+    let handles = [ready.as_raw_handle(), cancel.as_raw_handle()];
+    // SAFETY: callers supply distinct ready and cancellation handles and both
+    // borrows keep them live. The array has two initialized entries.
+    match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, millis) } {
         WAIT_OBJECT_0 => Ok(Wait::Ready),
         CANCELLED_INDEX => Ok(Wait::Cancelled),
         WAIT_TIMEOUT => Ok(Wait::Deadline),
@@ -193,7 +179,8 @@ pub(super) fn wait_for(
 }
 
 pub(super) fn signaled(handle: BorrowedHandle<'_>, millis: u32) -> io::Result<bool> {
-    match wait_for_handles(handle, None, millis) {
+    // SAFETY: the borrow keeps the single wait handle live through the call.
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), millis) } {
         WAIT_OBJECT_0 => Ok(true),
         WAIT_TIMEOUT => Ok(false),
         _ => Err(io::Error::last_os_error()),

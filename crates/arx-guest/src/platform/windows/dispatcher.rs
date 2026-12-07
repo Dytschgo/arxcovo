@@ -103,7 +103,11 @@ impl Phase {
 
 impl Status {
     fn publish(&self, failed: bool) -> bool {
-        ScmCall::Publish(self, &self.phase.report(failed)).run()
+        let report = self.phase.report(failed);
+        // SAFETY: the caller holds Service::status and this handle is its live
+        // SCM registration. The initialized report stays live for the call.
+        let published = unsafe { SetServiceStatus(self.handle, &raw const report) };
+        published != 0
     }
 }
 
@@ -129,34 +133,6 @@ struct Service {
 }
 
 static SERVICE: OnceLock<Service> = OnceLock::new();
-
-enum ScmCall<'a> {
-    Dispatch,
-    Register(&'a mut SERVICE_STATUS_HANDLE),
-    Publish(&'a Status, &'a SERVICE_STATUS),
-}
-
-impl ScmCall<'_> {
-    fn run(self) -> bool {
-        // SAFETY: Dispatch runs after SERVICE is initialized and uses a live,
-        // terminated table. Register uses the static service name and callback
-        // with no context. Publish uses a live SCM registration under the status
-        // lock and borrows an initialized native report for the call.
-        unsafe {
-            match self {
-                Self::Dispatch => {
-                    StartServiceCtrlDispatcherW(service_table(SERVICE_NAME).as_ptr()) != 0
-                }
-                Self::Register(handle) => {
-                    *handle =
-                        RegisterServiceCtrlHandlerExW(SERVICE_NAME.as_ptr(), Some(control), null());
-                    !handle.is_null()
-                }
-                Self::Publish(status, report) => SetServiceStatus(status.handle, report) != 0,
-            }
-        }
-    }
-}
 
 fn service_table(name: &'static [u16]) -> [SERVICE_TABLE_ENTRYW; 2] {
     [
@@ -210,9 +186,11 @@ pub(crate) fn serve_service() -> Result<(), &'static str> {
             result: OnceLock::new(),
         })
         .map_err(|_| "service dispatcher unavailable")?;
-    if !ScmCall::Dispatch.run() {
-        return Err("service dispatcher unavailable");
-    }
+    let table = service_table(SERVICE_NAME);
+    // SAFETY: SERVICE is initialized before callbacks can run. The table has a
+    // static, NUL-terminated name and a null final entry, and lives until return.
+    succeeded(unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) })
+        .map_err(|_| "service dispatcher unavailable")?;
     SERVICE
         .get()
         .and_then(|service| service.result.get())
@@ -224,8 +202,11 @@ fn run_service(service: &Service) -> Result<(), &'static str> {
     let deadline = Instant::now() + START_BUDGET;
     {
         let mut registration = service.status.lock().expect("service status lock");
-        let mut handle = null_mut();
-        if !ScmCall::Register(&mut handle).run() {
+        // SAFETY: service_main calls run_service with SERVICE initialized.
+        // The name is static and terminated, and control uses no context pointer.
+        let handle =
+            unsafe { RegisterServiceCtrlHandlerExW(SERVICE_NAME.as_ptr(), Some(control), null()) };
+        if handle.is_null() {
             return Err("service control unavailable");
         }
         let status = registration.insert(Status {
