@@ -38,6 +38,7 @@ COMPOSE_CODEC = "crates/arx-guest/src/compose/codec.rs"
 COMPOSE_RENDER = "crates/arx-guest/src/compose/render.rs"
 COMPOSE_MANIFEST = "crates/arx-guest/src/compose/manifest.rs"
 COMPOSE_WIRE = "crates/arx-guest/src/compose/wire.rs"
+COMPOSE_ENGINE = "crates/arx-guest/src/compose/engine.rs"
 GUEST_PROTOCOL = "crates/arx-guest/src/protocol.rs"
 GUEST_SESSION = "crates/arx-guest/src/session.rs"
 VM_QEMU_ARGS = "crates/arxd/src/vm/qemu_args.rs"
@@ -662,6 +663,18 @@ SCOPES = {
         "lib_tests": "compose::wire::tests::",
         "include_re": mutation_labels(COMPOSE_WIRE, "set_once|RequestFields::has_remaining"),
         "covers": "Compose request frame decoding rejects duplicate and variant-inapplicable fields",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
+    "guest-compose-engine": {
+        "package": "arx-guest",
+        "files": [COMPOSE_ENGINE],
+        "tests": [],
+        "lib_tests": "compose::engine::tests::",
+        "include_re": mutation_labels(COMPOSE_ENGINE, "parse_json_objects|find_label|is_container_id|"
+                                      "parse_network_inventory|parse_volume_inventory|to_service_views"),
+        "covers": "Compose engine bounded Docker inventory parsing and owned, foreign and duplicate "
+                  "network, volume and service classification",
         "shards": 4,
         "platform": WINDOWS,
     },

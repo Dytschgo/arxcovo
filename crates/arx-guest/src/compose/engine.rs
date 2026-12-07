@@ -561,3 +561,6 @@ pub(crate) fn to_service_views(containers: &[ObservedContainer]) -> Vec<ServiceV
 pub fn parse_ps(stdout: &[u8], project: &str) -> Option<Vec<ServiceView>> {
     parse_ps_attributed(stdout, project).map(|containers| to_service_views(&containers))
 }
+
+#[cfg(test)]
+mod tests;
