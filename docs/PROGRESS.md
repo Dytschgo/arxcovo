@@ -1,3 +1,31 @@
+## Docs Batch 38 — exact main `f6aeed69` (2026-12-07)
+
+This docs-only batch records merged PRs #794–#802 following Docs Batch 37 (#795). #794 merged just before #795 and was not recorded in Batch 37, so it is recorded here. Latest merged PR is #802 (`f6aeed6985e941dcbf8f0fe6bcc8d010b65e6553`). Current main Ratchet snapshot: `unsafe_blocks: 952` (−593 from the 2026-11-29 baseline 1,545); Windows MSVC `clippy_pedantic_warnings: 101`; `mutation_scopes: 48`; `known_issue_weight: 51`; `rust_files_over_2000_lines: 0`.
+
+| PR and exact main merge SHA | Scope and acceptance outcome | Builder / independent review |
+| --- | --- | --- |
+| [#794](https://github.com/Dytschgo/arxcovo/pull/794) `8388dd70` | Ratchet E46 `guest-compose-wire` mutation scope; `mutation_scopes` 45→46, 27/27 mutants caught (100.0%). | Codex `gpt-6.2-sol` high / independent Sol R1 PASS (`0a7689ad`) |
+| [#795](https://github.com/Dytschgo/arxcovo/pull/795) `75255323` | Docs Batch 37: `AGENTS.md` 2026-12-07 Claude routing override and #791–#793; docs-only, no experiment row. | Claude `claude-sonnet-5-5` / independent Opus 5.5 high R1 PASS (`d2c5817d`) |
+| [#796](https://github.com/Dytschgo/arxcovo/pull/796) `ab0ef88f` | Ratchet U Wave 35 replaced raw SID/wait/SCM/SD reads in `arx-guest` with checked safe boundaries; `unsafe_blocks` 973→967 (−6). First code PR built under the Claude routing. Live VM guest and Windows service paths **unverified on real hardware**. | Claude `claude-opus-5-5` high / separate-thread Opus 5.5 high R1 PASS (`e27dec36`) |
+| [#797](https://github.com/Dytschgo/arxcovo/pull/797) `84f1f058` | Ratchet U Wave 34 typed Windows overlapped I/O boundary in `arx-guest`; `unsafe_blocks` 967→965 (−2). Live VM guest paths **unverified on real hardware**. | Codex `gpt-6.2-sol` high / independent Sol R1 PASS (`259496fc`) |
+| [#798](https://github.com/Dytschgo/arxcovo/pull/798) `201c67ab` | Ratchet E47 `guest-compose-engine` mutation scope; `mutation_scopes` 46→47, 21/21 eligible mutants caught (100.0%), 3 unviable. | Claude `claude-opus-5-5` high / separate-thread Opus 5.5 high R1 PASS (`ab7adc5c`) |
+| [#800](https://github.com/Dytschgo/arxcovo/pull/800) `107cc639` | LH-05/06 Slice F-2b-dispatch Part 1 (Option A split): Store v22, frozen `boot_intent` codec, scoped installed controller, and `ReleaseGate`/`InstalledLinuxSelection` durability and lock serialization. +0 unsafe, +0 Windows/Linux pedantic; CI 16/16 on the first run. Ninth major Linux First-Boot slice on main. Linux/KVM/cgroup2/QMP/fs-verity/Sentinel runtime paths **unverified on real hardware**. | Neon high R1 → Astra R1 (`3c5577da`) → Claude `claude-opus-5-5` high Fix 1/3 → separate-thread Opus 5.5 high R2 PASS (`139c767a`) |
+| [#799](https://github.com/Dytschgo/arxcovo/pull/799) `c1a50581` | Ratchet E48 `guest-compose-codec-decode` mutation scope; `mutation_scopes` 47→48, 80/80 eligible mutants caught (100.0%), 3 unviable. | Claude `claude-opus-5-5` high / separate-thread Opus 5.5 high R1 PASS (`7aeba154`) |
+| [#801](https://github.com/Dytschgo/arxcovo/pull/801) `d695b38b` | Lane B CI fix: `tools/ci/m3-containers/run.py` settles a transient founder `Strict (3)` dip before the C16 `reconnect-no-binding` check (diagnosed from the first live #790 receipt on main run `47815142427`, report `b79d19cd`); 161/161 `m3-containers` tests. Hosted Ubuntu container execution **unverified on real hardware**. | Claude `claude-opus-5-5` high / separate-thread Opus 5.5 high R1 PASS (`a03981b0`) |
+| [#802](https://github.com/Dytschgo/arxcovo/pull/802) `f6aeed69` | Ratchet U Wave 36 replaced duplicated Windows process/job/DACL raw FFI in `arx-guest` with checked helpers; `unsafe_blocks` 965→952 (−13). Live VM guest and Windows service paths **unverified on real hardware**. | Claude `claude-opus-5-5` high / separate-thread Opus 5.5 high R1 PASS (`f4f6f7fe`) plus Delta PASS (`e28570f8`) |
+
+### Linux First-Boot Slice F status
+
+- Nine major Linux First-Boot slices are now merged on main, the latest being F-2b-dispatch Part 1 (#800). F-2b-dispatch Part 2 launched on Claude `claude-opus-5-5` high (`2d16938b`) from merged `107cc639` with a fresh 0/3 counter and was reported to the babysitter.
+- F-2a-fence Part 1 completed Opus 5.5 R2 (`f081eeac`, Standards PASS, one remaining Spec blocker) and entered a fresh Opus 5.5 high Fix 2/3 (`23d03711`, reported to the babysitter).
+- Linux/KVM/cgroup2/QMP/fs-verity/Sentinel runtime paths remain **unverified on real hardware**. This batch does not accept a milestone.
+
+### AGENTS.md wording nits
+
+Two non-blocking nits from the Batch 37 review are fixed with every rule preserved verbatim: the capacity gate now says "Subagents have no count cap" instead of naming Codex, and the three-failed-fixes rule points to "the active owner routing above" instead of the dated 2026-12-02/2026-12-03 entries.
+
+The experiment ledger appends rows for #794, #796, #797, #798, #800, #799, #801 and #802 in main merge order (222 → 230 rows). #795 is docs-only and has no synthetic experiment row; all earlier ledger rows are preserved byte-for-byte.
+
 ## Docs Batch 37 — exact main `54ab0ac1` (2026-12-07)
 
 This docs-only batch records merged PRs #791–#793 following Docs Batch 36 (#793). Latest merged PR is #793 (`54ab0ac1b49fdacab4d5cfab7cbb5018e0791a07`), which is the preceding docs-only batch and has no synthetic experiment row, matching #786. Current main Ratchet snapshot: `unsafe_blocks: 973` (−572 from the 2026-11-29 baseline 1,545); Windows MSVC `clippy_pedantic_warnings: 101`; `mutation_scopes: 45`; `known_issue_weight: 51`; `rust_files_over_2000_lines: 0`.
