@@ -678,6 +678,19 @@ SCOPES = {
         "shards": 4,
         "platform": WINDOWS,
     },
+    "guest-compose-codec-decode": {
+        "package": "arx-guest",
+        "files": [COMPOSE_CODEC],
+        "tests": [],
+        "lib_tests": "compose::codec::tests::",
+        "include_re": mutation_labels(
+            COMPOSE_CODEC,
+            "decode_base64|decode_secret|sextet|base64_len|is_lower_hex|is_base64_text|sha256_hex",
+        ),
+        "covers": "Canonical padded Base64 decoding, secret decoding, hex and Base64 text validation, and SHA-256 hex",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {

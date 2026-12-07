@@ -152,7 +152,8 @@ pub(crate) fn decode_base64(text: &str, max: usize) -> Option<Vec<u8>> {
             wipe(&mut out);
             return None;
         }
-        acc = (acc << 6) | u32::from(value);
+        // The shift leaves the low six bits clear, so adding packs the sextet.
+        acc = (acc << 6) + u32::from(value);
         bits += 6;
         if bits >= 8 {
             bits -= 8;

@@ -60,6 +60,7 @@ on:
           - guest-compose-manifest
           - guest-compose-wire
           - guest-compose-engine
+          - guest-compose-codec-decode
 permissions:
   contents: read
 concurrency:
