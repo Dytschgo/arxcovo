@@ -1,7 +1,6 @@
 use super::dispatcher::{PORT_NAME, Phase, Port, PortInfo, on_control, port_name, serve_sessions};
 use super::named_pipe::duplex_pipe;
 use super::native::{create_event, event, inheritable, signal};
-use super::overlapped::transfer;
 use super::policy::{Hive, PolicyRule, read_policy, read_policy_value};
 use super::*;
 use arx_guest::{Request, Response, ScriptStatus, read_frame, serve, write_frame};
@@ -10,8 +9,8 @@ use std::io::Read;
 use windows_sys::Win32::{
     Foundation::{
         ERROR_BAD_TOKEN_TYPE, ERROR_CALL_NOT_IMPLEMENTED, ERROR_EXE_MACHINE_TYPE_MISMATCH,
-        ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NOT_SUPPORTED,
-        ERROR_SHARING_VIOLATION, GENERIC_READ, NO_ERROR, SetLastError,
+        ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+        ERROR_SHARING_VIOLATION, GENERIC_READ, NO_ERROR,
     },
     Security::{
         Authorization::SE_REGISTRY_KEY, CopySid, WinAuthenticatedUserSid, WinBuiltinUsersSid,
@@ -19,7 +18,7 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         CREATE_NEW, CreateFileW, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OVERLAPPED,
-        FILE_SHARE_DELETE, SYNCHRONIZE, WriteFile,
+        FILE_SHARE_DELETE, SYNCHRONIZE,
     },
     System::{
         JobObjects::{JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList},
