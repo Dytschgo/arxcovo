@@ -716,11 +716,12 @@ fn assert_powershell(
     expected: ScriptOutcome,
     diagnose: impl FnOnce() -> String,
 ) {
-    assert!(
-        outcome == Ok(expected),
-        "PowerShell returned {outcome:?}, expected {expected:?}\ndiagnostics:\n{}",
-        diagnose()
-    );
+    if outcome != Ok(expected) {
+        panic!(
+            "PowerShell returned {outcome:?}, expected {expected:?}\ndiagnostics:\n{}",
+            diagnose()
+        );
+    }
 }
 
 /// The hosted `Ok(TimedOut)` known issue. It is kept apart from the
