@@ -22,6 +22,8 @@ mod wire;
 
 pub(crate) use codec::wipe;
 pub use codec::{SecretText, base64_len, encode_base64, sha256_hex, wipe_bytes};
+#[cfg(test)]
+pub(crate) use tests::session_service;
 
 /// Decodes a canonical padded Base64 payload up to `max` decoded bytes.
 #[must_use]
