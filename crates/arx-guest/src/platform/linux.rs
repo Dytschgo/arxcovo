@@ -391,21 +391,15 @@ struct ReapOwner;
 
 impl ReapOwner {
     fn establish() -> io::Result<Self> {
-        // SAFETY: sigaction accepts a live, initialized action and copies it.
-        unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = libc::SIG_DFL;
-            if libc::sigemptyset(&mut action.sa_mask) != 0
-                || libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()) != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Self::verify()
+        Self::from_sigchld_action(&sigchld_action_with_reset(true)?)
     }
 
+    #[cfg(test)]
     fn verify() -> io::Result<Self> {
-        let action = sigchld_action()?;
+        Self::from_sigchld_action(&sigchld_action()?)
+    }
+
+    fn from_sigchld_action(action: &libc::sigaction) -> io::Result<Self> {
         if action.sa_sigaction != libc::SIG_DFL || action.sa_flags & libc::SA_NOCLDWAIT != 0 {
             return Err(invalid());
         }
@@ -413,9 +407,24 @@ impl ReapOwner {
     }
 }
 
+#[cfg(test)]
 fn sigchld_action() -> io::Result<libc::sigaction> {
-    // SAFETY: sigaction initializes the output on a successful read-back.
+    sigchld_action_with_reset(false)
+}
+
+fn sigchld_action_with_reset(reset_to_default: bool) -> io::Result<libc::sigaction> {
+    // SAFETY: sigaction copies the initialized replacement and initializes
+    // the output on a successful read-back. Both records live on the stack.
     unsafe {
+        if reset_to_default {
+            let mut replacement: libc::sigaction = std::mem::zeroed();
+            replacement.sa_sigaction = libc::SIG_DFL;
+            if libc::sigemptyset(&raw mut replacement.sa_mask) != 0
+                || libc::sigaction(libc::SIGCHLD, &raw const replacement, std::ptr::null_mut()) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
         let mut action = std::mem::MaybeUninit::uninit();
         if libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) != 0 {
             return Err(io::Error::last_os_error());
@@ -866,19 +875,7 @@ impl ScriptChild {
         }
         let group = numeric_kill(-self.pid);
         let direct = match &self.pidfd {
-            Some(pidfd) => {
-                // SAFETY: this live descriptor identifies our forked child.
-                let sent = unsafe {
-                    libc::syscall(
-                        libc::SYS_pidfd_send_signal,
-                        libc::c_long::from(pidfd.as_raw_fd()),
-                        libc::c_long::from(libc::SIGKILL),
-                        std::ptr::null::<libc::siginfo_t>(),
-                        0 as libc::c_ulong,
-                    )
-                };
-                kill_result(sent)
-            }
+            Some(pidfd) => send_sigkill(KillTarget::PidFd(pidfd.as_fd())),
             None => numeric_kill(self.pid),
         };
         group.and(direct)
@@ -912,26 +909,29 @@ fn wait_child(
 ) -> io::Result<Option<ExitStatus>> {
     loop {
         // SAFETY: siginfo is valid writable storage. waitid with WNOHANG
-        // leaves si_pid zero when the child has no reportable exit.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let waited =
-            unsafe { libc::waitid(kind, id, &mut info, libc::WEXITED | libc::WNOHANG | flags) };
-        if waited == 0 {
-            // SAFETY: WEXITED reports SIGCHLD status information.
-            return unsafe {
+        // reports si_pid zero when there is no exit. A successful WEXITED
+        // report with a nonzero PID contains SIGCHLD status information.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            if libc::waitid(
+                kind,
+                id,
+                &raw mut info,
+                libc::WEXITED | libc::WNOHANG | flags,
+            ) == 0
+            {
                 if info.si_pid() == 0 {
-                    Ok(None)
-                } else {
-                    let status = info.si_status();
-                    let raw = match info.si_code {
-                        libc::CLD_EXITED => status << 8,
-                        libc::CLD_KILLED => status,
-                        libc::CLD_DUMPED => status | 0x80,
-                        _ => return Err(invalid()),
-                    };
-                    Ok(Some(ExitStatus::from_raw(raw)))
+                    return Ok(None);
                 }
-            };
+                let status = info.si_status();
+                let raw = match info.si_code {
+                    libc::CLD_EXITED => status << 8,
+                    libc::CLD_KILLED => status,
+                    libc::CLD_DUMPED => status | 0x80,
+                    _ => return Err(invalid()),
+                };
+                return Ok(Some(ExitStatus::from_raw(raw)));
+            }
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -1019,13 +1019,31 @@ fn reap(child: &mut ScriptChild, deadline: Instant) -> io::Result<()> {
 }
 
 fn numeric_kill(pid: libc::pid_t) -> io::Result<()> {
-    // SAFETY: the caller verified ownership and holds the unreaped child.
-    kill_result(libc::c_long::from(unsafe {
-        libc::kill(pid, libc::SIGKILL)
-    }))
+    send_sigkill(KillTarget::Numeric(pid))
 }
 
-fn kill_result(result: libc::c_long) -> io::Result<()> {
+#[derive(Clone, Copy)]
+enum KillTarget<'fd> {
+    Numeric(libc::pid_t),
+    PidFd(BorrowedFd<'fd>),
+}
+
+fn send_sigkill(target: KillTarget<'_>) -> io::Result<()> {
+    // SAFETY: numeric targets are scalar PIDs or process groups whose
+    // ownership the caller verified. The borrowed descriptor stays open
+    // during the syscall, and null siginfo asks the kernel to supply it.
+    let result = unsafe {
+        match target {
+            KillTarget::Numeric(pid) => libc::c_long::from(libc::kill(pid, libc::SIGKILL)),
+            KillTarget::PidFd(pidfd) => libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                libc::c_long::from(pidfd.as_raw_fd()),
+                libc::c_long::from(libc::SIGKILL),
+                std::ptr::null::<libc::siginfo_t>(),
+                0 as libc::c_ulong,
+            ),
+        }
+    };
     if result == 0 {
         return Ok(());
     }
@@ -1072,6 +1090,39 @@ fn bounded_read(reader: impl Read, limit: u64) -> io::Result<String> {
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
+}
+
+#[cfg(test)]
+mod ffi_tests {
+    use std::io;
+    use std::os::fd::AsFd;
+
+    use super::{KillTarget, ReapOwner, send_sigkill, sigchld_action};
+
+    #[test]
+    fn reap_owner_requires_default_sigchld_and_waitable_children() {
+        let mut action = sigchld_action().unwrap();
+        action.sa_sigaction = libc::SIG_DFL;
+        action.sa_flags = libc::SA_RESTART;
+        assert!(ReapOwner::from_sigchld_action(&action).is_ok());
+
+        action.sa_flags |= libc::SA_NOCLDWAIT;
+        assert!(ReapOwner::from_sigchld_action(&action).is_err());
+
+        action.sa_flags = 0;
+        action.sa_sigaction = libc::SIG_IGN;
+        assert!(ReapOwner::from_sigchld_action(&action).is_err());
+    }
+
+    #[test]
+    fn pidfd_signal_rejects_a_non_pidfd() {
+        let (reader, _writer) = io::pipe().unwrap();
+        let error = send_sigkill(KillTarget::PidFd(reader.as_fd())).unwrap_err();
+        assert!(
+            matches!(error.raw_os_error(), Some(libc::EBADF | libc::ENOSYS)),
+            "{error}"
+        );
+    }
 }
 
 // Keep the test module names and the child-process fixture entry points.
