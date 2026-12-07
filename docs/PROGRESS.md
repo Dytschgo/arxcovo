@@ -1,3 +1,26 @@
+## Docs Batch 34 — exact main `283f124c` (2026-12-07)
+
+This docs-only batch records PRs #765–#775 since Batch 33 in the requested merge sequence. Latest merged PR is #775 (`283f124ce128103ebbb78d987aac259d3893be3d`). Current main Ratchet metrics: `unsafe_blocks: 1,013`; Windows MSVC `clippy_pedantic_warnings: 105`; `mutation_scopes: 42`; `known_issue_weight: 51`; `rust_files_over_2000_lines: 0`. Linux/KVM/cgroup2/Sentinel runtime paths remain **unverified on real hardware**.
+
+| PR and exact main merge SHA | Scope and acceptance outcome | Builder / independent review |
+| --- | --- | --- |
+| [#765](https://github.com/Dytschgo/arxcovo/pull/765) `6fe1ba6d` | Dashboard hash-router fix; `known_issue_weight` 53→52. | Codex `gpt-6.1-terra` high / independent Codex Sol `gpt-6.2-sol` high R1 PASS (`bbb434ce`) |
+| [#766](https://github.com/Dytschgo/arxcovo/pull/766) `94618719` | Ratchet E40 `exec-hierarchy-parse`; `mutation_scopes` 40→41; initial hosted kill rate 43/43. | Codex `gpt-6.2-sol` high / independent Sol R2 (`3958EC0F`) and Sol Delta PASS (`927149e4`) |
+| [#767](https://github.com/Dytschgo/arxcovo/pull/767) `83e0afbc` | LH-05/06 Slice F-2a-qualifier Part 1 (Option B split), ADR 0099 Installing-Owner Custody & Recovery Journal; 0 added `unsafe`; 16/16 first-run CI green. Linux/KVM/cgroup2/Sentinel runtime paths **unverified on real hardware**. | `antigravity/gemini-4-neon` high / independent Astra R3 PASS (`6C28CF61`) |
+| [#768](https://github.com/Dytschgo/arxcovo/pull/768) `d19dacad` | Ratchet U Wave 24, `arx-guest/src/platform/windows.rs`; workspace `unsafe_blocks` 1,046→1,029 (−17); file-local 84→65 plus 2 moved test blocks. | Codex `gpt-6.2-sol` high / independent Sol R1 PASS (`87c96bfe`) |
+| [#769](https://github.com/Dytschgo/arxcovo/pull/769) `78530176` | Ratchet E42 `vm-qemu-args`; `mutation_scopes` 41→42; initial hosted kill rate 31/31. | Codex `gpt-6.2-sol` high / independent Sol R1 (`8B960E48`) and Sol Delta PASS (`AF788D4D`) |
+| [#770](https://github.com/Dytschgo/arxcovo/pull/770) `a357db6b` | Calm Life tar octal fix; `known_issue_weight` 52→51. | Codex `gpt-6.2-sol` high / independent Sol R2 PASS (`aa3188f2`) |
+| [#771](https://github.com/Dytschgo/arxcovo/pull/771) `5013fd53` | Ratchet D Wave 20; −28 Linux pedantic warnings, following the Linux-only reduction series. | Codex `gpt-6.2-sol` high / independent Sol R1 PASS (`c424fe5f`) |
+| [#772](https://github.com/Dytschgo/arxcovo/pull/772) `96468873` | Ratchet U Wave 25 Fix 1/3, `arx-guest/src/platform/linux.rs`; workspace `unsafe_blocks` 1,029→1,025 (−4), file-local 17→13; Linux pedantic 25→19; glibc `sigaction` `sa_mask` UB fixed. | Codex `gpt-6.2-sol` high / independent Sol R2 PASS (`e2a63d83`) |
+| [#773](https://github.com/Dytschgo/arxcovo/pull/773) `f00be106` | Docs Batch 33; docs-only, no synthetic experiment row. | Codex `gpt-6-luna` medium / independent Sol R1 PASS (`8acf0f37`) |
+| [#774](https://github.com/Dytschgo/arxcovo/pull/774) `612ab918` | Ratchet U Wave 26 Fix 1/3, Windows guest/SCM; workspace `unsafe_blocks` 1,025→1,013 (−12), module 67→55. | Codex `gpt-6.2-sol` high / independent Sol R2 PASS (`dae16c85`) |
+| [#775](https://github.com/Dytschgo/arxcovo/pull/775) `283f124c` | Lane B `A10 preflight-peer` subprocess timeout hardening; pure CI flake follow-up, no metric row. | Codex `gpt-6.2-sol` high / independent Sol R1 PASS (`8dfa4eca`) |
+
+### Linux First-Boot Slice F status
+
+- Slice F-2a-qualifier Part 1 (#767) merged green. Part 2 is actively converging on Neon high Fix 2/3. Slice F-2b-dispatch is actively converging on Neon high Fix 2/3 in Astra R3 review.
+- Linux/KVM/cgroup2/Sentinel runtime paths remain **unverified on real hardware**.
+
 ## Docs Batch 33 — exact main `d519659a` (2026-12-07)
 
 This docs-only batch records the eight requested merges since Batch 32. Latest merged PR is #764 (`d519659ac33ba0483e6e680b87259462ceeb17af`). Current main Ratchet metrics: `unsafe_blocks: 1,046`; Windows MSVC `clippy_pedantic_warnings: 105`; `mutation_scopes: 40`; `known_issue_weight: 53`; `rust_files_over_2000_lines: 0`. Linux/KVM/cgroup2/Sentinel runtime paths remain **unverified on real hardware**. Hosted checks do not qualify hardware paths.
