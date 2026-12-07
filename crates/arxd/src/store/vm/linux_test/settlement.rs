@@ -299,7 +299,7 @@ pub(crate) fn settle_released(
 
 /// Scope-isolated variant of `settle_released` for installed Linux TEST expiry sweeps,
 /// preventing enrollment A's tombstone purge/eviction from touching enrollment B's rows.
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) fn settle_released_scoped(
     db: &Connection,
     operation: Id,

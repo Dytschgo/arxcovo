@@ -2,6 +2,8 @@
 mod compose_tools;
 mod delete_fence;
 mod forwarded;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod installed;
 mod inventory_reads;
 #[allow(dead_code, reason = "installed wiring is deferred to Slice F")]
 pub(crate) mod linux_test_run;
@@ -362,8 +364,6 @@ struct Gate {
     fixture: Option<tests::Fixture>,
     #[cfg(test)]
     drained: Option<tests::FixtureDrain>,
-    #[cfg(test)]
-    installed: Option<tests::InstalledAdmission>,
 }
 
 pub(crate) struct Supervisor {
@@ -560,14 +560,6 @@ impl Supervisor {
     }
 
     fn capability(&self, gate: &Gate) -> Value {
-        #[cfg(test)]
-        if let Some(installed) = &gate.installed {
-            return if installed.available(self, gate) {
-                json!({"available":true})
-            } else {
-                json!({"available":false,"reason":"qualification_missing"})
-            };
-        }
         #[cfg(test)]
         if gate.fixture.is_some() {
             return json!({"available":true});
@@ -1226,10 +1218,6 @@ impl VmInventory {
             // caller-supplied name is never stored.
             return self.refuse(HOST_REFUSAL_ACTION, None, Refusal::UnknownTool.into());
         };
-        #[cfg(test)]
-        if gate.installed.is_some() && !tests::INSTALLED_TOOLS.contains(&tool) {
-            return self.refuse(HOST_REFUSAL_ACTION, None, Refusal::UnknownTool.into());
-        }
         let args = Args::new(request.arguments.unwrap_or_default());
         if args.malformed() {
             return self.refuse(tool.action().unwrap_or(READ_REFUSAL_ACTION), None, INVALID);

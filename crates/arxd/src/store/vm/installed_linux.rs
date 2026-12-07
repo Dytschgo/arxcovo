@@ -1,10 +1,10 @@
 //! Bounded installed-scope associations and cross-journal outbox for Linux TEST VMs.
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) mod boot_intent;
 use crate::vm::Id;
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 use crate::{
     store::validate_principal,
     vm::{
@@ -13,9 +13,9 @@ use crate::{
     },
 };
 use anyhow::{Result, ensure};
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) use boot_intent::{BootIntent, StartReconciliationStatus};
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 use rusqlite::OptionalExtension;
 use rusqlite::{Connection, params};
 
@@ -185,7 +185,7 @@ pub(super) fn record_tombstone(
 }
 
 // Part 1 seam: production Linux builds gain these once Part 2 composes a consumer.
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 mod scoped {
     use super::{
         BootIntent, Connection, FailureReason, Guest, Id, OperationRef, OperationStatus,
@@ -1475,17 +1475,18 @@ mod scoped {
 }
 
 #[cfg(test)]
+pub(crate) use scoped::PreparationMember;
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) use scoped::{
-    EnrollmentInput, InstalledScope, OutboxKind, OutboxRecord, OutboxState, PreparationMember,
-    PreparedCloneCustody, PublishCloneInput, RestartMediaProof, ScopedVmRecord,
-    StorageScopeCustody, StorageWriterCustody, advance_boot_delivery_state, bind_operation,
-    bind_storage_allocation, bind_vm, derive_boot_request, ensure_enrollment,
-    has_prepared_allocation, insert_outbox, list_live_scoped_vms, load_outbox_row, load_scoped_vm,
-    load_vm_storage_meta, pending_outbox, pending_run_outbox_for_pre_recovery,
-    preserve_unconfirmed_preparation, prune_outbox, publish_storage_clone, scoped_expiry_claims,
-    scoped_fresh_admission, scoped_get, scoped_list, scoped_operation,
-    scoped_operation_expiry_needs_clock_advance, scoped_replay, settle_failed_storage_allocation,
-    transition_outbox, update_exact_row,
+    EnrollmentInput, InstalledScope, OutboxKind, OutboxRecord, OutboxState, PreparedCloneCustody,
+    PublishCloneInput, RestartMediaProof, ScopedVmRecord, StorageScopeCustody,
+    StorageWriterCustody, advance_boot_delivery_state, bind_operation, bind_storage_allocation,
+    bind_vm, derive_boot_request, ensure_enrollment, has_prepared_allocation, insert_outbox,
+    list_live_scoped_vms, load_outbox_row, load_scoped_vm, load_vm_storage_meta, pending_outbox,
+    pending_run_outbox_for_pre_recovery, preserve_unconfirmed_preparation, prune_outbox,
+    publish_storage_clone, scoped_expiry_claims, scoped_fresh_admission, scoped_get, scoped_list,
+    scoped_operation, scoped_operation_expiry_needs_clock_advance, scoped_replay,
+    settle_failed_storage_allocation, transition_outbox, update_exact_row,
 };
 
 #[cfg(test)]

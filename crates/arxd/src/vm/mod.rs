@@ -93,6 +93,8 @@ pub use windows::qualification;
 
 pub(crate) use crate::store::vm::{DashboardCatalog, DashboardVm};
 pub use controller::VmController;
+#[cfg(test)]
+pub(crate) use controller::installed_linux_tests;
 pub(crate) use controller::{
     ActivityReceipt, CatalogEntry, ForegroundSubject, Precheck, VaultSweepPriority,
     VaultTestCleanup,
@@ -101,11 +103,10 @@ pub(crate) use controller::{
 pub(crate) use controller::{AdmittedEffect, OwnedStop};
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) use controller::{ClonePublication, SealedGolden};
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) use controller::{
     InstalledCreateAdmission, InstalledCreatePlan, InstalledCreateRequest, InstalledRunAdmission,
-    InstalledRunPlan, InstalledRunRequest, RunSettlement, installed_linux_tests,
-    pre_recover_run_in_tx,
+    InstalledRunPlan, InstalledRunRequest, RunSettlement, pre_recover_run_in_tx,
 };
 pub use model::*;
 pub use policy::{Capacity, HostObservation, Resources, VmPolicy};

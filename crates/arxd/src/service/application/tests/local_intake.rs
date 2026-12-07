@@ -221,13 +221,17 @@ fn assert_strict_intake_audit(state_dir: &Path, forbidden_count: usize) {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert_eq!(rows.len(), forbidden_count + 5);
+    // Closed calls to the seven installed Linux TEST VM tools (including the
+    // boundary-sized `vm_create` frame) return -32602 directly BEFORE normal
+    // activity insert, producing zero public activity rows. Unrelated unknown
+    // tool names retain sanitized `unknown_tool/rejected` auditing.
+    let unrelated_forbidden = forbidden_count - 7;
+    assert_eq!(rows.len(), unrelated_forbidden + 4);
     assert!(rows.iter().all(|row| row.0 == "test"));
-    let expected = std::iter::repeat_n(("unknown_tool", "rejected"), forbidden_count).chain([
+    let expected = std::iter::repeat_n(("unknown_tool", "rejected"), unrelated_forbidden).chain([
         ("run_command", "refused"),
         ("discover_tools", "refused"),
         ("list_hosts", "rejected"),
-        ("unknown_tool", "rejected"),
         ("list_hosts", "succeeded"),
     ]);
     assert!(

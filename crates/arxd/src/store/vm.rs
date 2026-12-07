@@ -37,7 +37,7 @@ pub(crate) mod static_vm;
 #[path = "vm_native.rs"]
 pub(crate) mod native;
 
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) use artifacts::abandon_inactive;
 pub(crate) use artifacts::{
     abandon_build, abandon_build_with, cancel_untouched_build, created, disk_bytes,
@@ -55,7 +55,7 @@ pub(crate) use artifacts::{
 };
 #[cfg(test)]
 use connection::open_sqlite;
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) use connection::{CustodyHandles, open_custody_sqlite};
 pub(crate) use connection::{
     DashboardCatalog, DashboardSnapshot, DashboardVm, VmStore, contended, count, full, headroom,
@@ -67,7 +67,7 @@ pub(crate) use ledger::{
 };
 #[cfg(test)]
 pub(crate) use recovery::expiry_claims;
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) use recovery::record_expired_scoped;
 use recovery::settle_test_operation;
 pub(crate) use recovery::{

@@ -6,7 +6,9 @@ use std::{io::Read, path::Path, sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 #[cfg(any(target_os = "linux", test))]
-use crate::service::linux_test_installed::{InstalledLinuxSelection, IntakeBinding};
+use crate::service::linux_test_installed::{
+    InstalledControlEntry, InstalledLinuxSelection, IntakeBinding,
+};
 
 #[cfg(windows)]
 #[path = "local_windows.rs"]
@@ -191,9 +193,9 @@ pub struct Listener {
     inner: platform::Listener,
     pins: Vec<crate::service::native::Observed>,
     endpoint_failure: Option<crate::service::Shutdown>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     linux_test_vm: Option<Arc<InstalledLinuxSelection>>,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     fixture_peer: Option<LinuxPeer>,
 }
 impl Acceptor for Listener {
@@ -202,17 +204,25 @@ impl Acceptor for Listener {
         self.inner.accept()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     fn linux_peer(&self, stream: &Self::Stream) -> Option<LinuxPeer> {
         #[cfg(test)]
         if let Some(peer) = self.fixture_peer {
             return Some(peer);
         }
-        let cred = stream.peer_cred().ok()?;
-        Some(LinuxPeer {
-            uid: cred.uid(),
-            gid: cred.gid(),
-        })
+        #[cfg(target_os = "linux")]
+        {
+            let cred = stream.peer_cred().ok()?;
+            Some(LinuxPeer {
+                uid: cred.uid(),
+                gid: cred.gid(),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = stream;
+            None
+        }
     }
 }
 
@@ -242,7 +252,7 @@ impl Acceptor for TripAcceptor {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     fn linux_peer(&self, stream: &Self::Stream) -> Option<LinuxPeer> {
         self.inner.linux_peer(stream)
     }
@@ -257,9 +267,9 @@ impl Listener {
             inner: platform::Listener::bind(endpoint)?,
             pins: Vec::new(),
             endpoint_failure: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", test))]
             linux_test_vm: None,
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(test)]
             fixture_peer: None,
         })
     }
@@ -285,9 +295,9 @@ impl Listener {
             inner: platform::Listener::bind_service(&endpoint)?,
             pins,
             endpoint_failure: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", test))]
             linux_test_vm: None,
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(test)]
             fixture_peer: None,
         })
     }
@@ -325,6 +335,16 @@ impl Listener {
         Ok(listener)
     }
 
+    #[cfg(test)]
+    pub(crate) fn attach_linux_test(
+        &mut self,
+        selection: Arc<InstalledLinuxSelection>,
+        peer: Option<(u32, u32)>,
+    ) {
+        self.linux_test_vm = Some(selection);
+        self.fixture_peer = peer.map(|(uid, gid)| LinuxPeer { uid, gid });
+    }
+
     pub(crate) fn observe_failure(&mut self, failure: crate::service::Shutdown) {
         self.endpoint_failure = Some(failure);
     }
@@ -335,26 +355,24 @@ impl Listener {
         activity: Arc<crate::store::Activity>,
         stop: crate::service::Shutdown,
         request_frames: FramePolicy,
-        #[cfg(test)] installed_test_vm: Option<Arc<crate::mcp::vm::Supervisor>>,
+        #[cfg(any(target_os = "linux", test))] linux_test_control: Option<
+            Arc<InstalledControlEntry>,
+        >,
     ) -> Result<()> {
         let _pins = std::mem::take(&mut self.pins);
         let endpoint_failure = self.endpoint_failure.take();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", test))]
         let linux_test_vm = self.linux_test_vm.take();
-        #[cfg(test)]
-        let installed_test_vm = installed_test_vm
-            .map(crate::mcp::vm::tests::InstalledRoute::new)
-            .transpose()?;
         run_listener_with(
             self,
             config,
             Some(activity),
             stop,
             ConnectionProfile {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", test))]
                 linux_test_vm,
-                #[cfg(test)]
-                installed_test_vm,
+                #[cfg(any(target_os = "linux", test))]
+                linux_test_control,
                 request_frames,
                 endpoint_failure,
                 ..ConnectionProfile::default()
@@ -576,11 +594,11 @@ async fn run_listener(
 struct ConnectionProfile {
     #[cfg(any(target_os = "linux", test))]
     linux_test_vm: Option<Arc<InstalledLinuxSelection>>,
+    #[cfg(any(target_os = "linux", test))]
+    linux_test_control: Option<Arc<InstalledControlEntry>>,
     #[cfg(target_os = "linux")]
     build: Option<Arc<crate::service::cluster_build::BuildService>>,
     vm: Option<Arc<crate::mcp::vm::Supervisor>>,
-    #[cfg(test)]
-    installed_test_vm: Option<crate::mcp::vm::tests::InstalledRoute>,
     request_frames: FramePolicy,
     endpoint_failure: Option<crate::service::Shutdown>,
 }
@@ -701,16 +719,16 @@ async fn run_listener_with(
                         if let Some(selection) = &profile.linux_test_vm {
                             selection.close();
                         }
+                        #[cfg(any(target_os = "linux", test))]
+                        if let Some(control) = &profile.linux_test_control {
+                            control.stop_accepting();
+                        }
                         if let Some(vm) = &profile.vm {
                             // Lock-free, so a stuck gate cannot hold the
                             // failure back from the supervisor.
                             vm.fence();
                             #[cfg(test)]
                             vm.fatal_accept_observed(&stop).await;
-                        }
-                        #[cfg(test)]
-                        if let Some(vm) = &profile.installed_test_vm {
-                            vm.supervisor.fence();
                         }
                         break Err(error);
                     }
@@ -765,20 +783,38 @@ impl Drop for CloseDelegated {
     }
 }
 
+enum LocalPreamble {
+    Mcp(crate::config::AuthenticatedAgent),
+    #[cfg(any(target_os = "linux", test))]
+    LinuxTestControl(crate::config::AuthenticatedAgent),
+}
+
 async fn authenticate_local_peer(
     stream: &mut (impl AsyncRead + Unpin),
     config: &crate::config::Config,
-) -> Result<crate::config::AuthenticatedAgent> {
+    allow_linux_control: bool,
+) -> Result<LocalPreamble> {
     tokio::time::timeout(AUTH_TIMEOUT, async {
-        let mut preamble = [0u8; 70]; // "ARX1 " + exactly 64 hex + newline
+        let mut preamble = [0u8; 70]; // "ARX1 " or "ARXQ " + exactly 64 hex + newline
         stream.read_exact(&mut preamble).await?;
+        #[cfg(any(target_os = "linux", test))]
+        if allow_linux_control && &preamble[..5] == b"ARXQ " {
+            let token = crate::service::owner_cli::linux_test::parse_preamble(&preamble)
+                .map_err(|_| anyhow::anyhow!("invalid control authentication"))?;
+            let agent = config
+                .authenticate_agent(token)
+                .ok_or_else(|| anyhow::anyhow!("authentication failed"))?;
+            return Ok(LocalPreamble::LinuxTestControl(agent));
+        }
+        let _ = allow_linux_control;
         if &preamble[..5] != b"ARX1 " || preamble[69] != b'\n' {
             bail!("invalid authentication");
         }
         let token = std::str::from_utf8(&preamble[5..69])?;
-        config
+        let agent = config
             .authenticate_agent(token)
-            .ok_or_else(|| anyhow::anyhow!("authentication failed"))
+            .ok_or_else(|| anyhow::anyhow!("authentication failed"))?;
+        Ok(LocalPreamble::Mcp(agent))
     })
     .await?
 }
@@ -789,13 +825,12 @@ struct ConnectionIntake {
     binding: Option<IntakeBinding>,
 }
 
-async fn authenticate_connection(
+async fn authenticate_mcp_connection(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    config: &crate::config::Config,
+    agent: crate::config::AuthenticatedAgent,
     profile: &ConnectionProfile,
     #[cfg(any(target_os = "linux", test))] peer: Option<LinuxPeer>,
 ) -> Result<(crate::config::AuthenticatedAgent, ConnectionIntake)> {
-    let agent = authenticate_local_peer(stream, config).await?;
     #[cfg(any(target_os = "linux", test))]
     let (frames, binding) = select_request_frames(profile, peer, agent.principal())?;
     #[cfg(not(any(target_os = "linux", test)))]
@@ -826,17 +861,44 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     profile: ConnectionProfile,
     #[cfg(any(target_os = "linux", test))] peer: Option<LinuxPeer>,
 ) -> Result<()> {
-    let (agent, intake) = authenticate_connection(
+    #[cfg(any(target_os = "linux", test))]
+    let agent = match authenticate_local_peer(&mut stream, &config, profile.linux_test_vm.is_some())
+        .await?
+    {
+        LocalPreamble::Mcp(agent) => agent,
+        LocalPreamble::LinuxTestControl(agent) => {
+            let control = profile.linux_test_control.ok_or_else(
+                crate::service::linux_test_installed::control::refuse_unconfigured_control,
+            )?;
+            return crate::service::linux_test_installed::control::serve_control_stream(
+                stream,
+                control,
+                peer.map(|p| (p.uid, p.gid)),
+                agent.principal(),
+            )
+            .await;
+        }
+    };
+    #[cfg(not(any(target_os = "linux", test)))]
+    let LocalPreamble::Mcp(agent) = authenticate_local_peer(&mut stream, &config, false).await?;
+    let (agent, intake) = authenticate_mcp_connection(
         &mut stream,
-        &config,
+        agent,
         &profile,
         #[cfg(any(target_os = "linux", test))]
         peer,
     )
     .await?;
+    #[cfg(any(target_os = "linux", test))]
+    let watch_binding = intake
+        .binding
+        .as_ref()
+        .map(IntakeBinding::clone_for_dispatch);
+    #[cfg(any(target_os = "linux", test))]
+    let watch_slot = profile.linux_test_vm.clone();
     let invalidated = async {
         #[cfg(any(target_os = "linux", test))]
-        if let (Some(slot), Some(binding)) = (&profile.linux_test_vm, &intake.binding)
+        if let (Some(slot), Some(binding)) = (&watch_slot, &watch_binding)
             && binding.is_strict()
         {
             slot.invalidated(binding).await;
@@ -844,73 +906,30 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
         std::future::pending::<()>().await;
     };
-    let principal = agent.principal().to_owned();
     let (read, write) = tokio::io::split(stream);
-    let vm = profile
-        .vm
-        .as_ref()
-        .map(|vm| vm.connection(principal.clone()));
-    #[cfg(test)]
-    let installed_vm = profile
-        .installed_test_vm
-        .as_ref()
-        .map(|route| (route, route.supervisor.connection(principal.clone())));
     // Bound SDK requests at 32 KiB and response frames at 64 KiB. Idle authenticated
     // sessions may retain one of eight slots; partial frames and writes time out.
     let (sdk, pump) = tokio::io::duplex(FRAME_LIMIT);
     let (sdk_read, sdk_write) = tokio::io::split(sdk);
     let (pump_read, pump_write) = tokio::io::split(pump);
-    #[cfg(target_os = "linux")]
-    let close = profile
-        .build
-        .as_ref()
-        .map(|_| CloseDelegated(crate::service::Shutdown::default()));
-    // Only the strict intake's decoder admits growth from a classified
-    // rewrite. The same policy selects the pump, which enforces the wire cap.
     let sdk_limit = if intake.frames == FramePolicy::StrictTools {
         FRAME_LIMIT + REWRITE_GROWTH
     } else {
         FRAME_LIMIT
     };
-    let protocol = async {
-        let transport =
-            AsyncRwTransport::new_server(sdk_read, sdk_write).with_max_line_length(sdk_limit);
-        if let Some(connection) = &vm {
-            return serve_inventory(connection.inventory(), transport).await;
-        }
-        let handler = crate::mcp::Inventory {
-            execution: config.execution.clone(),
-            activity: activity.context("missing inventory")?,
-            principal: Some(crate::mcp::Principal(principal)),
-        };
-        #[cfg(test)]
-        if let Some((route, vm)) = &installed_vm {
-            let owner = crate::mcp::linux_owner::Local {
-                inventory: handler,
-                agent: Arc::new(agent),
-            };
-            return serve_inventory(route.inventory(owner, vm.inventory()), transport).await;
-        }
-        #[cfg(target_os = "linux")]
-        if let (Some(build), Some(close)) = (profile.build, &close) {
-            let delegated = crate::mcp::DelegatedInventory {
-                local: handler,
-                build,
-                closed: close.0.clone(),
-            };
-            return serve_inventory(delegated, transport).await;
-        }
-        #[cfg(any(test, target_os = "linux"))]
-        if handler.activity.linux_owner_execution.is_some() {
-            let handler = crate::mcp::linux_owner::Local {
-                inventory: handler,
-                agent: Arc::new(agent),
-            };
-            return serve_inventory(handler, transport).await;
-        }
-        let _ = profile;
-        serve_inventory(handler, transport).await
-    };
+    let protocol = serve_mcp_protocol(
+        sdk_read,
+        sdk_write,
+        McpProtocolContext {
+            sdk_limit,
+            config,
+            activity,
+            profile,
+            agent,
+            #[cfg(any(target_os = "linux", test))]
+            binding: intake.binding,
+        },
+    );
     tokio::select! {
         biased;
         () = invalidated => Ok(()),
@@ -923,6 +942,92 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         ) => result,
         result = forward_bounded(pump_read, write, RESPONSE_LIMIT) => result,
     }
+}
+
+struct McpProtocolContext {
+    sdk_limit: usize,
+    config: Arc<crate::config::Config>,
+    activity: Option<Arc<crate::store::Activity>>,
+    profile: ConnectionProfile,
+    agent: crate::config::AuthenticatedAgent,
+    #[cfg(any(target_os = "linux", test))]
+    binding: Option<IntakeBinding>,
+}
+
+async fn serve_mcp_protocol<R, W>(sdk_read: R, sdk_write: W, ctx: McpProtocolContext) -> Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let McpProtocolContext {
+        sdk_limit,
+        config,
+        activity,
+        profile,
+        agent,
+        #[cfg(any(target_os = "linux", test))]
+        binding,
+    } = ctx;
+    let principal = agent.principal().to_owned();
+    let vm = profile
+        .vm
+        .as_ref()
+        .map(|vm| vm.connection(principal.clone()));
+    #[cfg(target_os = "linux")]
+    let close = profile
+        .build
+        .as_ref()
+        .map(|_| CloseDelegated(crate::service::Shutdown::default()));
+    let transport =
+        AsyncRwTransport::new_server(sdk_read, sdk_write).with_max_line_length(sdk_limit);
+    if let Some(connection) = &vm {
+        return serve_inventory(connection.inventory(), transport).await;
+    }
+    let handler = crate::mcp::Inventory {
+        execution: config.execution.clone(),
+        activity: activity.context("missing inventory")?,
+        principal: Some(crate::mcp::Principal(principal)),
+    };
+    #[cfg(target_os = "linux")]
+    if let (Some(build), Some(close)) = (profile.build, &close) {
+        let delegated = crate::mcp::DelegatedInventory {
+            local: handler,
+            build,
+            closed: close.0.clone(),
+        };
+        return serve_inventory(delegated, transport).await;
+    }
+    #[cfg(any(test, target_os = "linux"))]
+    if profile.linux_test_vm.is_some() {
+        if handler.activity.linux_owner_execution.is_some() {
+            let owner = crate::mcp::linux_owner::Local {
+                inventory: handler,
+                agent: Arc::new(agent),
+            };
+            let composed = crate::mcp::vm::installed::InstalledCompositor::new(
+                owner,
+                binding,
+                profile.linux_test_control.clone(),
+            );
+            return serve_inventory(composed, transport).await;
+        }
+        let composed = crate::mcp::vm::installed::InstalledCompositor::new(
+            handler,
+            binding,
+            profile.linux_test_control.clone(),
+        );
+        return serve_inventory(composed, transport).await;
+    }
+    #[cfg(any(test, target_os = "linux"))]
+    if handler.activity.linux_owner_execution.is_some() {
+        let handler = crate::mcp::linux_owner::Local {
+            inventory: handler,
+            agent: Arc::new(agent),
+        };
+        return serve_inventory(handler, transport).await;
+    }
+    let _ = profile;
+    serve_inventory(handler, transport).await
 }
 
 async fn serve_inventory(

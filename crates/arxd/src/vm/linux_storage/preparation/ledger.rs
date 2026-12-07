@@ -159,7 +159,7 @@ impl RecordedPreparation {
 /// Verify that `linux_test_preparation_v1` for `scope_id` decodes cleanly through the
 /// native F-2a `RecordedPreparation::load` decoder (requiring nonzero incarnations,
 /// valid timestamps, and all five member slots).
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) fn verify_recorded_preparation(db: &Connection, scope_id: Id) -> Result<()> {
     let scope = ClaimScope {
         id: scope_id,

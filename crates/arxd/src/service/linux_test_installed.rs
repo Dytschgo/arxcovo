@@ -2,8 +2,16 @@
 #![forbid(unsafe_code)]
 
 // Part 1 seam: production Linux builds gain the release gate once Part 2 composes it.
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) mod control;
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) mod release;
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) mod runtime;
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) use control::{InstalledControlEntry, LazyEffectsFactory, StagedPeerCheck};
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) use runtime::{InstalledTestEffects, InstalledTestRuntime, NativeDormantEffects};
 
 use super::linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment;
 use std::sync::{
@@ -67,7 +75,7 @@ impl IntakeBinding {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 impl IntakeBinding {
     pub(crate) fn incarnation(&self) -> u64 {
         self.incarnation
@@ -75,7 +83,7 @@ impl IntakeBinding {
 }
 
 /// Test view of the selection with the terminal fence folded into `stopped`.
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) type SelectionSnapshot = Selection;
 
 fn binding_matches(stopped: bool, inc: u64, enr: Option<&SharedEnr>, b: &IntakeBinding) -> bool {
@@ -94,7 +102,7 @@ impl Selection {
     pub(crate) fn matches(&self, b: &IntakeBinding) -> bool {
         binding_matches(self.stopped, self.incarnation, self.enrollment.as_ref(), b)
     }
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "linux"))]
     fn snapshot(&self, closed: bool) -> Self {
         let mut s = self.clone();
         s.stopped |= closed;
@@ -181,7 +189,7 @@ impl SelectionWriteGuard<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 impl SelectionWriteGuard<'_> {
     pub(crate) fn snapshot(&self) -> SelectionSnapshot {
         self.sel.snapshot()
@@ -267,20 +275,28 @@ impl InstalledLinuxSelection {
     pub(crate) async fn invalidated(&self, b: &IntakeBinding) {
         let _ = self.tx.subscribe().wait_for(|s| !s.matches(b)).await;
     }
+    /// The currently selected enrollment, for installed runtime composition.
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn enrollment(&self) -> Option<SharedEnr> {
+        self.tx.borrow().enrollment.clone()
+    }
 }
 
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 impl InstalledLinuxSelection {
     pub(crate) fn snapshot(&self) -> SelectionSnapshot {
         self.tx.borrow().snapshot(self.is_closed())
     }
+    #[cfg(test)]
     pub(crate) fn try_lock_writer(&self) -> Option<SelectionWriteGuard<'_>> {
         let g = self.writer.try_lock().ok()?;
         Some(SelectionWriteGuard { _g: g, sel: self })
     }
+    #[cfg(test)]
     pub(crate) fn publish_release(&self, inc: u64) -> anyhow::Result<()> {
         self.lock_writer()?.publish_release_locked(inc)
     }
+    #[cfg(test)]
     pub(crate) fn clear_release(&self) {
         if let Ok(g) = self.lock_writer() {
             g.clear_release_locked(None);

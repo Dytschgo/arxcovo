@@ -30,7 +30,7 @@ use std::{
 use std::sync::atomic::Ordering;
 
 mod foreground;
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 mod installed_linux;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod native;
@@ -41,10 +41,11 @@ mod sweep;
 use foreground::static_target;
 pub(crate) use foreground::{ActivityReceipt, CatalogEntry, ForegroundSubject, Precheck};
 #[cfg(test)]
+pub(crate) use installed_linux::tests as installed_linux_tests;
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) use installed_linux::{
     InstalledCreateAdmission, InstalledCreatePlan, InstalledCreateRequest, InstalledRunAdmission,
     InstalledRunPlan, InstalledRunRequest, RunSettlement, pre_recover_run_in_tx,
-    tests as installed_linux_tests,
 };
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) use native::{ClonePublication, OwnedStop, SealedGolden};
@@ -182,7 +183,7 @@ pub struct VmController<C> {
     policy: VmPolicy,
     clock: C,
     gate: Mutex<AdmissionGate>,
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "linux"))]
     admission_closed: AtomicBool,
     sweeps: Mutex<Sweeps>,
     schedule: Mutex<SweepSchedule>,
@@ -305,7 +306,7 @@ impl<C: Clock> VmController<C> {
             policy,
             clock,
             gate: Mutex::default(),
-            #[cfg(test)]
+            #[cfg(any(test, target_os = "linux"))]
             admission_closed: AtomicBool::new(false),
             sweeps: Mutex::default(),
             schedule: Mutex::default(),
@@ -313,7 +314,7 @@ impl<C: Clock> VmController<C> {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn open_with_pre_recovery(
         vm_state_root: &Path,
         policy: VmPolicy,
@@ -334,7 +335,7 @@ impl<C: Clock> VmController<C> {
     }
 
     /// Lock-free immediate admission fence for synchronous `stop_accepting` / fatal accept.
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn fence_admission(&self) {
         self.admission_closed
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1532,7 +1533,7 @@ impl<C: Clock> VmController<C> {
     ///
     /// Returns an error if the admission gate lock is poisoned.
     pub fn close_admission(&self) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, target_os = "linux"))]
         self.admission_closed
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut gate = self

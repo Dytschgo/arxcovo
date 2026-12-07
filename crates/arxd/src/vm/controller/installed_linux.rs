@@ -819,6 +819,7 @@ impl<C: Clock> VmController<C> {
 
     /// Read API distinguishing (a) confirmed non-delivery, (b) exact F-1 acceptance/completion,
     /// and (c) unreconciled uncertainty.
+    #[cfg(test)]
     pub(crate) fn installed_start_reconciliation_status(
         &self,
         scope: &InstalledScope,

@@ -104,24 +104,11 @@ impl VmInventory {
         let replay = controller.foreground_replay(&self.principal, request.key, subject, action);
         match replay {
             Ok(Ok(Some(replay))) => {
-                #[cfg(test)]
-                if let Some(installed) = &gate.installed {
-                    installed.operation(self, replay.operation.id)?;
-                }
                 return Ok(receipt(replay.operation.id, replay.lease_end));
             }
             Ok(Ok(None)) => {}
             Ok(Err(reason)) => return self.refuse(action, request.vm(), reason.into()),
             Err(error) => return Err(error.into()),
-        }
-        #[cfg(test)]
-        if let Some(installed) = &gate.installed {
-            if let Err(reason) = installed.subject(self, &request) {
-                return self.refuse(action, None, reason);
-            }
-            if !matches!(request.work, Work::Stop) && !installed.available(&self.supervisor, gate) {
-                return self.refuse(action, request.vm(), Refusal::QualificationMissing.into());
-            }
         }
         // Scope and subject state precede native or fixture eligibility.
         let subject = match &request.work {
@@ -168,10 +155,6 @@ impl VmInventory {
                 Precheck::NotReady => NOT_READY,
             };
             return self.refuse(action, request.vm(), reason);
-        }
-        #[cfg(test)]
-        if gate.installed.is_some() {
-            return self.dispatch_non_static(gate, action, request, digest);
         }
         if self.is_static_effect(&request)? {
             return self.static_effect(gate, action, request, digest);

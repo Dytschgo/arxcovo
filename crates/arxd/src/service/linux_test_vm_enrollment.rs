@@ -67,12 +67,12 @@ impl ValidatedLinuxTestVmEnrollment {
         self.uid
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn primary_gid(&self) -> u32 {
         self.primary_gid
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn principal(&self) -> &str {
         &self.principal
     }

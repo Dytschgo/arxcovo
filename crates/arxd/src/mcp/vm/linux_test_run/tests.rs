@@ -725,7 +725,7 @@ async fn expiry_fences_a_pending_ack_and_survives_clock_regression() {
         };
         Live { link, witness }
     };
-    let refused = controller.commit_ready(start, live).unwrap_err();
+    let refused = controller.commit_ready(start, live, None).unwrap_err();
     assert_eq!(refused.downcast_ref(), Some(&SessionRefusal::Expired));
     assert_eq!(completion(&controller, start), None);
     assert!(!fixture.host().storage_released);
