@@ -8,13 +8,36 @@ use std::ptr::null_mut;
 use windows_sys::Win32::{
     Foundation::LUID,
     Security::{
-        GetTokenInformation, LUID_AND_ATTRIBUTES, PSID, SID, SID_AND_ATTRIBUTES,
-        TOKEN_DEFAULT_DACL, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_LINKED_TOKEN,
-        TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_PRIVILEGES, TOKEN_USER, TokenDefaultDacl,
-        TokenElevation, TokenElevationType, TokenGroups, TokenIntegrityLevel, TokenLinkedToken,
-        TokenOwner, TokenPrivileges, TokenSessionId, TokenType, TokenUser,
+        GetTokenInformation, LUID_AND_ATTRIBUTES, PSID, SECURITY_NT_AUTHORITY, SID,
+        SID_AND_ATTRIBUTES, TOKEN_DEFAULT_DACL, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS,
+        TOKEN_LINKED_TOKEN, TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_PRIVILEGES, TOKEN_USER,
+        TokenDefaultDacl, TokenElevation, TokenElevationType, TokenGroups, TokenIntegrityLevel,
+        TokenLinkedToken, TokenOwner, TokenPrivileges, TokenRestrictedSids, TokenSessionId,
+        TokenType, TokenUser, WELL_KNOWN_SID_TYPE,
+        WinBuiltinAdministratorsSid as WIN_BUILTIN_ADMINISTRATORS_SID,
+        WinBuiltinBackupOperatorsSid as WIN_BUILTIN_BACKUP_OPERATORS_SID,
+        WinBuiltinPowerUsersSid as WIN_BUILTIN_POWER_USERS_SID,
+        WinLocalAccountAndAdministratorSid as WIN_LOCAL_ACCOUNT_AND_ADMINISTRATOR_SID,
+        WinLocalServiceSid as WIN_LOCAL_SERVICE_SID, WinLocalSystemSid as WIN_LOCAL_SYSTEM_SID,
     },
-    System::SystemServices::SID_MAX_SUB_AUTHORITIES,
+    System::SystemServices::{
+        DOMAIN_ALIAS_RID_ADMINS, DOMAIN_ALIAS_RID_BACKUP_OPS, DOMAIN_ALIAS_RID_POWER_USERS,
+        SECURITY_BUILTIN_DOMAIN_RID, SECURITY_LOCAL_ACCOUNT_AND_ADMIN_RID,
+        SECURITY_LOCAL_SERVICE_RID, SECURITY_LOCAL_SYSTEM_RID, SID_MAX_SUB_AUTHORITIES,
+    },
+};
+#[cfg(test)]
+use windows_sys::Win32::{
+    Security::{
+        SECURITY_MANDATORY_LABEL_AUTHORITY, SECURITY_WORLD_SID_AUTHORITY,
+        WinAuthenticatedUserSid as WIN_AUTHENTICATED_USER_SID,
+        WinBuiltinUsersSid as WIN_BUILTIN_USERS_SID, WinLowLabelSid as WIN_LOW_LABEL_SID,
+        WinWorldSid as WIN_WORLD_SID,
+    },
+    System::SystemServices::{
+        DOMAIN_ALIAS_RID_USERS, SECURITY_AUTHENTICATED_USER_RID, SECURITY_MANDATORY_LOW_RID,
+        SECURITY_WORLD_RID,
+    },
 };
 
 use super::{handle, must, refused, succeeded};
@@ -24,6 +47,7 @@ use super::{handle, must, refused, succeeded};
 pub(super) enum TokenBufferClass {
     User = TokenUser,
     Groups = TokenGroups,
+    RestrictedSids = TokenRestrictedSids,
     Privileges = TokenPrivileges,
     Integrity = TokenIntegrityLevel,
     Owner = TokenOwner,
@@ -212,6 +236,15 @@ impl TokenBuffer {
         Ok(&available[..count * width])
     }
 
+    pub(super) fn restricting_sids_empty(&self) -> io::Result<bool> {
+        must(matches!(self.class, TokenBufferClass::RestrictedSids))?;
+        let entries = self.entries(
+            offset_of!(TOKEN_GROUPS, Groups),
+            size_of::<SID_AND_ATTRIBUTES>(),
+        )?;
+        Ok(entries.is_empty())
+    }
+
     pub(super) fn find_group(
         &self,
         mut matches: impl FnMut(Sid<'_>) -> bool,
@@ -288,6 +321,55 @@ pub(super) fn token_dword(token: &OwnedHandle, class: TokenDwordClass) -> io::Re
     let mut value = 0;
     token_information(token, TokenOutput::Dword(class, &mut value), &mut 0)?;
     Ok(value)
+}
+
+/// The fixed, domain-independent SIDs this profile uses, in DWORD-aligned
+/// storage so the same value can be passed to Win32 or parsed as bytes.
+pub(super) fn sid(kind: WELL_KNOWN_SID_TYPE) -> io::Result<[u32; 17]> {
+    let (authority, rids): (_, &[i32]) = match kind {
+        WIN_BUILTIN_ADMINISTRATORS_SID => (
+            SECURITY_NT_AUTHORITY,
+            &[SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS],
+        ),
+        WIN_BUILTIN_BACKUP_OPERATORS_SID => (
+            SECURITY_NT_AUTHORITY,
+            &[SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_BACKUP_OPS],
+        ),
+        WIN_BUILTIN_POWER_USERS_SID => (
+            SECURITY_NT_AUTHORITY,
+            &[SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_POWER_USERS],
+        ),
+        WIN_LOCAL_ACCOUNT_AND_ADMINISTRATOR_SID => (
+            SECURITY_NT_AUTHORITY,
+            &[SECURITY_LOCAL_ACCOUNT_AND_ADMIN_RID],
+        ),
+        WIN_LOCAL_SERVICE_SID => (SECURITY_NT_AUTHORITY, &[SECURITY_LOCAL_SERVICE_RID]),
+        WIN_LOCAL_SYSTEM_SID => (SECURITY_NT_AUTHORITY, &[SECURITY_LOCAL_SYSTEM_RID]),
+        #[cfg(test)]
+        WIN_AUTHENTICATED_USER_SID => (SECURITY_NT_AUTHORITY, &[SECURITY_AUTHENTICATED_USER_RID]),
+        #[cfg(test)]
+        WIN_BUILTIN_USERS_SID => (
+            SECURITY_NT_AUTHORITY,
+            &[SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_USERS],
+        ),
+        #[cfg(test)]
+        WIN_LOW_LABEL_SID => (
+            SECURITY_MANDATORY_LABEL_AUTHORITY,
+            &[SECURITY_MANDATORY_LOW_RID],
+        ),
+        #[cfg(test)]
+        WIN_WORLD_SID => (SECURITY_WORLD_SID_AUTHORITY, &[SECURITY_WORLD_RID]),
+        _ => return Err(refused()),
+    };
+    let authority = authority.Value;
+    let count = u8::try_from(rids.len()).expect("fixed SID subauthority count");
+    let mut words = [0; 17];
+    words[0] = u32::from_le_bytes([1, count, authority[0], authority[1]]);
+    words[1] = u32::from_le_bytes(authority[2..].try_into().expect("trailing authority bytes"));
+    for (word, rid) in words[2..].iter_mut().zip(rids) {
+        *word = rid.cast_unsigned();
+    }
+    Ok(words)
 }
 
 #[derive(PartialEq, Eq)]
