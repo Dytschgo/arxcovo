@@ -1,5 +1,5 @@
 use super::*;
-use windows_sys::Win32::{Foundation::ERROR_INVALID_NAME, Security::WinLowLabelSid};
+use windows_sys::Win32::Security::WinLowLabelSid;
 
 #[test]
 fn token_user_info_keeps_the_user_sid_available() {
@@ -29,19 +29,22 @@ fn sid_rid_requires_one_subauthority() {
 }
 
 #[test]
-fn scm_service_checks_termination_and_preserves_the_os_error() {
-    let manager = ScHandle::manager(SC_MANAGER_CONNECT).unwrap();
-    let name = wide("arx-guest/invalid");
-    let unterminated = manager.service(&name[..name.len() - 1], SERVICE_QUERY_CONFIG);
-    assert_eq!(
-        unterminated.err().unwrap().kind(),
-        io::ErrorKind::PermissionDenied
-    );
-    let invalid = manager.service(&name, SERVICE_QUERY_CONFIG);
-    assert_eq!(
-        invalid.err().unwrap().raw_os_error(),
-        Some(ERROR_INVALID_NAME.cast_signed())
-    );
+fn default_dacl_ace_bounds_sid_before_validation() {
+    let header = ACE_HEADER {
+        AceType: u8::try_from(ACCESS_ALLOWED_ACE_TYPE).unwrap(),
+        AceFlags: 0,
+        // Eight bytes for the ACE prefix, eight for the SID header, and two DWORDs.
+        AceSize: 24,
+    };
+
+    let error = read_bounded_ace_sid(header, 3, || {
+        panic!("out-of-bounds SID reached validation");
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+
+    let text = read_bounded_ace_sid(header, 2, || Ok("S-1-5-32-544".to_owned())).unwrap();
+    assert_eq!(text, "S-1-5-32-544");
 }
 
 #[test]

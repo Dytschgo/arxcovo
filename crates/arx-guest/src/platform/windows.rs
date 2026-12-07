@@ -23,7 +23,7 @@ use windows_sys::Win32::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, AccessCheck,
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SE_OBJECT_TYPE, SE_SERVICE,
+            GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SE_OBJECT_TYPE,
         },
         CreateRestrictedToken, CreateWellKnownSid, DACL_SECURITY_INFORMATION, DuplicateTokenEx,
         EqualSid, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorDacl,
@@ -31,7 +31,7 @@ use windows_sys::Win32::{
         GetSidSubAuthorityCount, GetTokenInformation, IsTokenRestricted, IsValidSid,
         IsWellKnownSid, LABEL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, LookupAccountNameW,
         LookupPrivilegeValueW, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
+        PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SECURITY_ATTRIBUTES, SID, SID_AND_ATTRIBUTES,
         SYSTEM_MANDATORY_LABEL_ACE, SecurityImpersonation, SetKernelObjectSecurity,
         SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY,
         TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_IMPERSONATE,
@@ -62,14 +62,6 @@ use windows_sys::Win32::{
             QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
         LibraryLoader::GetModuleFileNameW,
-        Services::{
-            CloseServiceHandle, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
-            QueryServiceConfig2W, QueryServiceConfigW, SC_HANDLE, SC_MANAGER_CONNECT,
-            SC_MANAGER_CREATE_SERVICE, SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG,
-            SERVICE_CONFIG_SERVICE_SID_INFO, SERVICE_PAUSE_CONTINUE, SERVICE_QUERY_CONFIG,
-            SERVICE_SID_INFO, SERVICE_SID_TYPE_UNRESTRICTED, SERVICE_START, SERVICE_STOP,
-            SERVICE_USER_DEFINED_CONTROL, SERVICE_WIN32_OWN_PROCESS,
-        },
         SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW},
         SystemServices::{
             ACCESS_ALLOWED_ACE_TYPE, MAXIMUM_ALLOWED, SECURITY_MANDATORY_LOW_RID,
@@ -95,6 +87,7 @@ mod named_pipe;
 mod native;
 mod overlapped;
 mod policy;
+mod scm;
 #[cfg(test)]
 mod tests;
 
@@ -108,6 +101,7 @@ use native::{
 };
 use overlapped::TransferError;
 use policy::{POLICY_VALUES, PolicyValue, policy_conflict};
+use scm::check_scm;
 
 const SERVICE_NAME: &[u16] = &[97, 114, 120, 45, 103, 117, 101, 115, 116, 0];
 const MAX_PATH_UNITS: usize = 1024;
@@ -169,9 +163,14 @@ fn fixed_path(read: impl FnOnce(*mut u16, u32) -> u32) -> io::Result<PathBuf> {
 }
 
 fn system_paths() -> io::Result<(PathBuf, PathBuf)> {
-    // SAFETY: fixed_path provides bounded, writable output buffers.
-    let windows = fixed_path(|buf, count| unsafe { GetWindowsDirectoryW(buf, count) })?;
-    let system = fixed_path(|buf, count| unsafe { GetSystemDirectoryW(buf, count) })?;
+    // SAFETY: both directory queries receive bounded, writable UTF-16 buffers
+    // from fixed_path and complete before those buffers are reused or dropped.
+    let (windows, system) = unsafe {
+        (
+            fixed_path(|buf, count| GetWindowsDirectoryW(buf, count))?,
+            fixed_path(|buf, count| GetSystemDirectoryW(buf, count))?,
+        )
+    };
     must(
         windows
             .join("System32")
@@ -423,22 +422,30 @@ fn default_dacl_sddl(user: &str) -> String {
     format!("D:(A;;GA;;;SY)(A;;GA;;;{user})")
 }
 
+fn read_bounded_ace_sid(
+    header: ACE_HEADER,
+    subauthority_count: u8,
+    read: impl FnOnce() -> io::Result<String>,
+) -> io::Result<String> {
+    let sid_end = offset_of!(ACCESS_ALLOWED_ACE, SidStart)
+        + offset_of!(SID, SubAuthority)
+        + usize::from(subauthority_count) * size_of::<u32>();
+    must(sid_end <= usize::from(header.AceSize))?;
+    read()
+}
+
 fn verify_default_dacl(token: &OwnedHandle) -> io::Result<()> {
     let buffer = token_buffer(token, TokenDefaultDacl)?;
     let user = token_user_string(token)?;
-    // SAFETY: TokenDefaultDacl is one ACL pointer into the live aligned buffer.
-    let acl = unsafe {
+    // SAFETY: the aligned token buffer retains the ACL and its ACEs. Check the
+    // ACL and count before GetAce, then the header before reading each mask
+    // and SID. Offset the original ACE pointer to retain its trailing bytes.
+    unsafe {
         let acl = (*buffer.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl;
         must(!acl.is_null() && (*acl).AceCount == 2)?;
-        acl
-    };
-    let mut seen = [false; 2];
-    for index in 0..2 {
-        let mut ace = null_mut();
-        // SAFETY: the index is below the checked count of the live ACL. GetAce
-        // provides the header and the checked type and size cover Mask and the
-        // SID. Offset the original pointer to preserve the trailing SID bytes.
-        let text = unsafe {
+        let mut seen = [false; 2];
+        for index in 0..2 {
+            let mut ace = null_mut();
             succeeded(GetAce(acl, index, &raw mut ace))?;
             let header = *ace.cast::<ACE_HEADER>();
             let sid_offset = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
@@ -449,17 +456,20 @@ fn verify_default_dacl(token: &OwnedHandle) -> io::Result<()> {
             )?;
             let mask = (*ace.cast::<ACCESS_ALLOWED_ACE>()).Mask;
             let sid = ace.byte_add(sid_offset);
-            must(mask == GENERIC_ALL && IsValidSid(sid) != 0)?;
-            sid_string(sid)?
-        };
-        let slot = if text == "S-1-5-18" {
-            0
-        } else if text == user {
-            1
-        } else {
-            return Err(refused());
-        };
-        must(!std::mem::replace(&mut seen[slot], true))?;
+            let count = *sid.cast::<u8>().add(offset_of!(SID, SubAuthorityCount));
+            let text = read_bounded_ace_sid(header, count, || {
+                must(mask == GENERIC_ALL && IsValidSid(sid) != 0)?;
+                sid_string(sid)
+            })?;
+            let slot = if text == "S-1-5-18" {
+                0
+            } else if text == user {
+                1
+            } else {
+                return Err(refused());
+            };
+            must(!std::mem::replace(&mut seen[slot], true))?;
+        }
     }
     Ok(())
 }
@@ -518,6 +528,12 @@ const DENY_ONLY_GROUPS: [WELL_KNOWN_SID_TYPE; 4] = [
 /// an explicit default DACL. There are no restricting SIDs: the designed
 /// `WRITE_RESTRICTED` profile cannot start the PowerShell CLR (0x80070005).
 fn restrict_token(source: &OwnedHandle, deny_only: &[PSID]) -> io::Result<OwnedHandle> {
+    #[repr(C)]
+    struct LowIntegrityLabel {
+        header: TOKEN_MANDATORY_LABEL,
+        sid: [u32; 3],
+    }
+
     let mut groups = Vec::with_capacity(DENY_ONLY_GROUPS.len());
     for kind in DENY_ONLY_GROUPS {
         groups.push(sid(kind)?);
@@ -536,9 +552,12 @@ fn restrict_token(source: &OwnedHandle, deny_only: &[PSID]) -> io::Result<OwnedH
     let mut raw = null_mut();
     let disabled_len = u32::try_from(disabled.len()).map_err(io::Error::other)?;
     let delete_len = u32::try_from(delete.len()).map_err(io::Error::other)?;
-    // SAFETY: all SID buffers and arrays live until CreateRestrictedToken copies them.
-    succeeded(unsafe {
-        CreateRestrictedToken(
+    // SAFETY: the source handle, SID buffers and arrays live through creation.
+    // Own the returned handle before configuring it so any later error closes
+    // it. The label and its SID occupy one allocation covering the declared
+    // input size. The owner SID and default ACL also outlive their setters.
+    let token = unsafe {
+        succeeded(CreateRestrictedToken(
             source.as_raw_handle(),
             0,
             disabled_len,
@@ -548,63 +567,65 @@ fn restrict_token(source: &OwnedHandle, deny_only: &[PSID]) -> io::Result<OwnedH
             0,
             null(),
             &raw mut raw,
-        )
-    })?;
-    let token = handle(raw)?;
-    let mut low = [0u32; 3];
-    // S-1-16-4096, with one subauthority in a SID of known size.
-    low[0] = u32::from_le_bytes([1, 1, 0, 0]);
-    low[1] = u32::from_le_bytes([0, 0, 0, 16]);
-    low[2] = SECURITY_MANDATORY_LOW_RID as u32;
-    let label = TOKEN_MANDATORY_LABEL {
-        Label: SID_AND_ATTRIBUTES {
-            Sid: low.as_mut_ptr().cast(),
-            Attributes: GROUP_INTEGRITY,
-        },
-    };
-    // SAFETY: label and its SID both remain live for the call.
-    succeeded(unsafe {
-        SetTokenInformation(
+        ))?;
+        let token = handle(raw)?;
+        // S-1-16-4096, with one subauthority in a SID of known size.
+        let mut low = LowIntegrityLabel {
+            header: TOKEN_MANDATORY_LABEL {
+                Label: SID_AND_ATTRIBUTES {
+                    Sid: null_mut(),
+                    Attributes: GROUP_INTEGRITY,
+                },
+            },
+            sid: [
+                u32::from_le_bytes([1, 1, 0, 0]),
+                u32::from_le_bytes([0, 0, 0, 16]),
+                SECURITY_MANDATORY_LOW_RID as u32,
+            ],
+        };
+        let label = &raw mut low;
+        (*label).header.Label.Sid = (&raw mut (*label).sid).cast();
+        let label_size = offset_of!(LowIntegrityLabel, sid) + size_of::<[u32; 3]>();
+        succeeded(SetTokenInformation(
             token.as_raw_handle(),
             TokenIntegrityLevel,
-            (&raw const label).cast(),
-            u32::try_from(size_of_val(&label) + size_of_val(&low)).expect("size fits in u32"),
-        )
-    })?;
-    // An elevated administrator token defaults object ownership to
-    // BUILTIN\Administrators, which is deny-only here. The script would then
-    // create objects owned by a SID that grants it nothing. Own as the user.
-    let user = TokenUserInfo::query(&token)?;
-    let owner = TOKEN_OWNER { Owner: user.sid() };
-    // SAFETY: the owner SID lives in `user`, which outlives this copying call.
-    succeeded(unsafe {
-        SetTokenInformation(
+            label.cast(),
+            u32::try_from(label_size).expect("size fits in u32"),
+        ))?;
+        // An elevated administrator token defaults object ownership to its
+        // deny-only Administrators group. Own script objects as the user.
+        let user = TokenUserInfo::query(&token)?;
+        let owner = TOKEN_OWNER { Owner: user.sid() };
+        succeeded(SetTokenInformation(
             token.as_raw_handle(),
             TokenOwner,
             (&raw const owner).cast(),
             u32::try_from(size_of_val(&owner)).expect("size fits in u32"),
-        )
-    })?;
-    let dacl = Descriptor::from_sddl(&default_dacl_sddl(&token_user_string(&token)?))?;
-    let default = TOKEN_DEFAULT_DACL {
-        DefaultDacl: dacl.dacl()?,
-    };
-    // SAFETY: the ACL is owned by `dacl`, which outlives this copying call.
-    succeeded(unsafe {
-        SetTokenInformation(
+        ))?;
+        let dacl = Descriptor::from_sddl(&default_dacl_sddl(&token_user_string(&token)?))?;
+        let default = TOKEN_DEFAULT_DACL {
+            DefaultDacl: dacl.dacl()?,
+        };
+        succeeded(SetTokenInformation(
             token.as_raw_handle(),
             TokenDefaultDacl,
             (&raw const default).cast(),
             u32::try_from(size_of_val(&default)).expect("size fits in u32"),
-        )
-    })?;
+        ))?;
+        token
+    };
     verify_restrictions(&token)?;
     Ok(token)
 }
 
+fn no_restricting_sids(token: &OwnedHandle) -> bool {
+    // SAFETY: the live token handle has TOKEN_QUERY. IsTokenRestricted checks
+    // for restricting SIDs, which ADR 0059 omits so MIC decides write access.
+    (unsafe { IsTokenRestricted(token.as_raw_handle()) }) == 0
+}
+
 fn verify_restrictions(token: &OwnedHandle) -> io::Result<()> {
-    // ADR 0059: no restricting SIDs, so the write check is MIC, not a second pass.
-    must(unsafe { IsTokenRestricted(token.as_raw_handle()) } == 0)?;
+    must(no_restricting_sids(token))?;
     must(token_dword(token, TokenType)? == TokenPrimary as u32)?;
     must(integrity_rid(token)? == SECURITY_MANDATORY_LOW_RID as u32)?;
     only_privileges(token, &[])?;
@@ -803,13 +824,19 @@ fn denied<T>(result: io::Result<T>) -> io::Result<()> {
 
 fn protect_parent(token: &OwnedHandle, authority: &OwnedHandle) -> io::Result<()> {
     let security = Descriptor::from_sddl("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;RC;;;OW)")?;
-    // SAFETY: pseudo process handle and retained token handle with WRITE_DAC.
-    let parent = unsafe { GetCurrentProcess() };
-    for target in [parent, authority.as_raw_handle()] {
-        succeeded(unsafe {
-            SetKernelObjectSecurity(target, DACL_SECURITY_INFORMATION, security.0)
-        })?;
-    }
+    // SAFETY: apply the live descriptor to the current process pseudo handle
+    // and its retained authority token handle with WRITE_DAC.
+    let parent = unsafe {
+        let parent = GetCurrentProcess();
+        for target in [parent, authority.as_raw_handle()] {
+            succeeded(SetKernelObjectSecurity(
+                target,
+                DACL_SECURITY_INFORMATION,
+                security.0,
+            ))?;
+        }
+        parent
+    };
     let pid = std::process::id();
     as_restricted(token, || {
         // Probe one right at a time: denial of a union would hide an allowed right.
@@ -991,106 +1018,6 @@ fn remove_tree(path: &Path, depth: usize, budget: &mut usize) -> io::Result<()> 
     std::fs::remove_dir(path)
 }
 
-struct ScHandle(SC_HANDLE);
-
-impl ScHandle {
-    fn manager(access: u32) -> io::Result<Self> {
-        // SAFETY: null names select the local machine and its active database.
-        Self::from_result(unsafe { OpenSCManagerW(null(), null(), access) })
-    }
-
-    fn service(&self, name: &[u16], access: u32) -> io::Result<Self> {
-        must(name.last() == Some(&0))?;
-        // SAFETY: name is terminated and the calling scope retains the SCM handle.
-        Self::from_result(unsafe { OpenServiceW(self.0, name.as_ptr(), access) })
-    }
-
-    fn from_result(handle: SC_HANDLE) -> io::Result<Self> {
-        if handle.is_null() {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(Self(handle))
-        }
-    }
-}
-
-impl Drop for ScHandle {
-    fn drop(&mut self) {
-        // SAFETY: this SCM handle is owned by the wrapper.
-        unsafe { CloseServiceHandle(self.0) };
-    }
-}
-
-fn check_scm(token: &OwnedHandle, installed: &Path) -> io::Result<()> {
-    let manager = ScHandle::manager(SC_MANAGER_CONNECT)?;
-    let service = manager.service(SERVICE_NAME, SERVICE_QUERY_CONFIG | READ_CONTROL)?;
-    let security = Descriptor::object(service.0, SE_SERVICE, OWNER_SECURITY_INFORMATION)?;
-    security.admin_owner()?;
-
-    let mut config = [0usize; 8192 / size_of::<usize>()];
-    let mut needed = 0;
-    // SAFETY: aligned fixed buffer and live service handle.
-    succeeded(unsafe {
-        QueryServiceConfigW(
-            service.0,
-            config.as_mut_ptr().cast(),
-            u32::try_from(size_of_val(&config)).expect("size fits in u32"),
-            &raw mut needed,
-        )
-    })?;
-    let config_data = unsafe { &*config.as_ptr().cast::<QUERY_SERVICE_CONFIGW>() };
-    let quoted = wide(&format!("\"{}\" serve-service", installed.display()));
-    let expected_user = wide(r"NT AUTHORITY\LocalService");
-    must(
-        config_data.dwServiceType == SERVICE_WIN32_OWN_PROCESS
-            && config_data.dwStartType == SERVICE_AUTO_START
-            && config_field(&config, config_data.lpBinaryPathName) == Some(quoted.as_slice())
-            && config_field(&config, config_data.lpServiceStartName)
-                == Some(expected_user.as_slice()),
-    )?;
-    let mut sid_type = SERVICE_SID_INFO::default();
-    // SAFETY: exact service SID info output size and initialized storage.
-    succeeded(unsafe {
-        QueryServiceConfig2W(
-            service.0,
-            SERVICE_CONFIG_SERVICE_SID_INFO,
-            (&raw mut sid_type).cast(),
-            u32::try_from(size_of_val(&sid_type)).expect("size fits in u32"),
-            &raw mut needed,
-        )
-    })?;
-    must(sid_type.dwServiceSidType == SERVICE_SID_TYPE_UNRESTRICTED)?;
-
-    as_restricted(token, || {
-        denied(ScHandle::manager(SC_MANAGER_CREATE_SERVICE))?;
-        let restricted = ScHandle::manager(SC_MANAGER_CONNECT)?;
-        for access in [
-            SERVICE_CHANGE_CONFIG,
-            SERVICE_START,
-            SERVICE_STOP,
-            SERVICE_PAUSE_CONTINUE,
-            SERVICE_USER_DEFINED_CONTROL,
-            DELETE,
-            WRITE_DAC,
-            WRITE_OWNER,
-        ] {
-            denied(restricted.service(SERVICE_NAME, access))?;
-        }
-        Ok(())
-    })?
-}
-
-fn config_field(buffer: &[usize], ptr: *const u16) -> Option<&[u16]> {
-    let remaining = (buffer.as_ptr() as usize + size_of_val(buffer)).checked_sub(ptr as usize)?;
-    if (ptr as usize) < buffer.as_ptr() as usize || !ptr.is_aligned() {
-        return None;
-    }
-    // SAFETY: bounds and alignment are checked against the initialized output buffer.
-    let units = unsafe { std::slice::from_raw_parts(ptr, remaining / 2) };
-    let end = units.iter().position(|&c| c == 0)?;
-    units.get(..=end)
-}
-
 struct CommandLine {
     application: Vec<u16>,
     command: Vec<u16>,
@@ -1179,19 +1106,19 @@ impl Profile {
     }
 
     fn for_service() -> io::Result<Self> {
-        // SAFETY: pseudo handles describe the current process and current thread.
-        no_thread_token(unsafe { GetCurrentThread() })?;
-        let authority = open_token(
-            unsafe { GetCurrentProcess() },
-            TOKEN_SOURCE_ACCESS | WRITE_DAC,
-        )?;
+        // SAFETY: both pseudo handles refer to this worker's identities.
+        // Admit the process authority only after ruling out thread impersonation.
+        let authority = unsafe {
+            no_thread_token(GetCurrentThread())?;
+            open_token(GetCurrentProcess(), TOKEN_SOURCE_ACCESS | WRITE_DAC)?
+        };
         let service_sid = service_sid()?;
         let mut admins = sid(WinBuiltinAdministratorsSid)?;
         must(
             token_user_is(&authority, WinLocalServiceSid)?
                 && token_dword(&authority, TokenSessionId)? == 0
                 && token_dword(&authority, TokenElevation)? == 0
-                && unsafe { IsTokenRestricted(authority.as_raw_handle()) } == 0
+                && no_restricting_sids(&authority)
                 && group_attributes(&authority, TokenGroups, admins.as_mut_ptr().cast())?
                     .is_none_or(|flags| flags & GROUP_ENABLED == 0)
                 && group_attributes(
@@ -1268,8 +1195,6 @@ struct Job(OwnedHandle);
 
 impl Job {
     fn new() -> io::Result<Self> {
-        // SAFETY: unnamed, non-inheritable Job and a fully initialized limits structure.
-        let job = Self(handle(unsafe { CreateJobObjectW(null(), null()) })?);
         let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
             BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
                 LimitFlags: JOB_FLAGS,
@@ -1280,14 +1205,18 @@ impl Job {
             JobMemoryLimit: JOB_MEMORY,
             ..Default::default()
         };
-        succeeded(unsafe {
-            SetInformationJobObject(
+        // SAFETY: create an unnamed, non-inheritable Job and own its handle
+        // before setting limits. The input matches the information class.
+        let job = unsafe {
+            let job = Self(handle(CreateJobObjectW(null(), null()))?);
+            succeeded(SetInformationJobObject(
                 job.0.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 (&raw const limits).cast(),
                 u32::try_from(size_of_val(&limits)).expect("size fits in u32"),
-            )
-        })?;
+            ))?;
+            job
+        };
         job.verify_limits()?;
         Ok(job)
     }
@@ -1341,46 +1270,59 @@ impl Job {
     }
 }
 
-struct Attributes {
+struct Attributes<'a> {
     _buffer: Vec<usize>,
     list: LPPROC_THREAD_ATTRIBUTE_LIST,
+    _inherited: &'a [HANDLE; 2],
+    _jobs: &'a [HANDLE; 1],
 }
 
-impl Attributes {
-    fn new() -> io::Result<Self> {
+impl<'a> Attributes<'a> {
+    fn new(inherited: &'a [HANDLE; 2], jobs: &'a [HANDLE; 1]) -> Result<Self, SpawnError> {
         let mut size = 0;
-        // SAFETY: the null query obtains the required size for two attributes.
-        // Initialization uses aligned storage of at least that size, kept in Self.
+        // SAFETY: the size query is followed by initialization in aligned
+        // storage. Both correctly sized handle arrays outlive the list. From
+        // successful initialization onward Drop deletes the list even if an
+        // update fails.
         unsafe {
             InitializeProcThreadAttributeList(null_mut(), 2, 0, &raw mut size);
-            must(size > 0 && size <= 65536)?;
+            must(size > 0 && size <= 65536).map_err(SpawnError::Setup)?;
             let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
             let list = buffer.as_mut_ptr().cast();
-            succeeded(InitializeProcThreadAttributeList(list, 2, 0, &raw mut size))?;
-            Ok(Self {
+            succeeded(InitializeProcThreadAttributeList(list, 2, 0, &raw mut size))
+                .map_err(SpawnError::Setup)?;
+            let attributes = Self {
                 _buffer: buffer,
                 list,
-            })
-        }
-    }
-
-    fn insert(&mut self, kind: u32, handles: &[HANDLE]) -> io::Result<()> {
-        // SAFETY: caller keeps each handle array live and unmoved through process creation.
-        succeeded(unsafe {
-            UpdateProcThreadAttribute(
-                self.list,
+                _inherited: inherited,
+                _jobs: jobs,
+            };
+            succeeded(UpdateProcThreadAttribute(
+                attributes.list,
                 0,
-                kind as usize,
-                handles.as_ptr().cast(),
-                size_of_val(handles),
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                inherited.as_ptr().cast(),
+                size_of_val(inherited),
                 null_mut(),
                 null_mut(),
-            )
-        })
+            ))
+            .map_err(SpawnError::Setup)?;
+            succeeded(UpdateProcThreadAttribute(
+                attributes.list,
+                0,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                jobs.as_ptr().cast(),
+                size_of_val(jobs),
+                null_mut(),
+                null_mut(),
+            ))
+            .map_err(SpawnError::JobAttribute)?;
+            Ok(attributes)
+        }
     }
 }
 
-impl Drop for Attributes {
+impl Drop for Attributes<'_> {
     fn drop(&mut self) {
         // SAFETY: one successful initialization and storage remains live here.
         unsafe { DeleteProcThreadAttributeList(self.list) };
@@ -1438,13 +1380,7 @@ fn create_suspended(
 ) -> Result<Child, SpawnError> {
     let inherited = [input.as_raw_handle(), output.as_raw_handle()];
     let jobs = [job.0.as_raw_handle()];
-    let mut attributes = Attributes::new().map_err(SpawnError::Setup)?;
-    attributes
-        .insert(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited)
-        .map_err(SpawnError::Setup)?;
-    attributes
-        .insert(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)
-        .map_err(SpawnError::JobAttribute)?;
+    let attributes = Attributes::new(&inherited, &jobs)?;
     let start = STARTUPINFOEXW {
         StartupInfo: STARTUPINFOW {
             cb: u32::try_from(size_of::<STARTUPINFOEXW>()).expect("size fits in u32"),
