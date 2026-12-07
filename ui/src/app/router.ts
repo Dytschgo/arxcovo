@@ -64,7 +64,17 @@ export function navigate(route: Route): void {
 export function useRoute(): Route {
   const [route, setRoute] = useState(() => parseRoute(window.location.hash));
   useEffect(() => {
-    const onChange = () => setRoute(parseRoute(window.location.hash));
+    const onChange = (event: HashChangeEvent) => {
+      let hash = window.location.hash;
+      if (event.newURL) {
+        try {
+          hash = new URL(event.newURL).hash;
+        } catch {
+          // Synthetic events may omit or provide an invalid destination.
+        }
+      }
+      setRoute(parseRoute(hash));
+    };
     window.addEventListener('hashchange', onChange);
     return () => window.removeEventListener('hashchange', onChange);
   }, []);
