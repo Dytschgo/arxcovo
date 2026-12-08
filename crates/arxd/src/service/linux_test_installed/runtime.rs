@@ -1260,9 +1260,12 @@ impl InstalledTestRuntime {
             generation: committed.slots.disk.generation,
             claim: committed.scope,
         };
-        if self.enroll_owned(owned, plan.expires_ms)
-            && let Ok(Some(row)) = self.outbox_row(plan.operation.id)
-        {
+        if !self.enroll_owned(owned, plan.expires_ms) {
+            return;
+        }
+        #[cfg(test)]
+        self.effects.barrier("after_create_enroll_before_settle");
+        if let Ok(Some(row)) = self.outbox_row(plan.operation.id) {
             let _ = self
                 .controller
                 .installed_mark_outbox(&self.scope, &row, OutboxState::Settled);

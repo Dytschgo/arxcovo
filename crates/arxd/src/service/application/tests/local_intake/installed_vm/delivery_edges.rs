@@ -143,11 +143,12 @@ async fn late_witness_loss_leaves_successor_dispatchable() {
 }
 
 /// The create operation reads `Succeeded` as soon as publication commits, before its worker
-/// enrolls the clone in the F-1 journal. A caller that starts the VM inside that window must
-/// complete the exact published enrollment first: one dispatch, one readiness, no false
-/// `Interrupted` or custody fence, and the resumed create worker settles nothing twice.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn start_inside_create_enroll_window_enrolls_once_and_dispatches() {
+/// enrolls the clone in the F-1 journal and settles its `Enroll` row. A caller that starts the
+/// VM inside either sub-window must complete the exact published enrollment and settle that row
+/// first: one dispatch, one readiness, no false `Interrupted` from the boot-epoch guard's
+/// unresolved-handoff check, no custody fence, and the resumed create worker settles nothing
+/// twice. `journal_enrolled` says whether the worker parks after its own `sessions.enroll`.
+async fn start_inside_create_enroll_window(point: &'static str, journal_enrolled: bool) {
     let dir = private_temp();
     let fx = Arc::new(ControlledEffects::new(0xe5));
     let d = Driver::open(dir.path(), fx.clone(), Some(0x87)).await;
@@ -162,8 +163,7 @@ async fn start_inside_create_enroll_window_enrolls_once_and_dispatches() {
             .collect::<Vec<_>>()
     };
 
-    // Park the create worker between the VM DB publication and `sessions.enroll`.
-    let (entered, resume) = fx.park("after_create_publish");
+    let (entered, resume) = fx.park(point);
     let reply = Driver::reply();
     let created = d
         .runtime
@@ -182,12 +182,14 @@ async fn start_inside_create_enroll_window_enrolls_once_and_dispatches() {
         .installed_owned_vm(&d.runtime.scope, vm)
         .unwrap()
         .unwrap();
-    assert!(
-        matches!(d.runtime.sessions.observe_optional(owned), Ok(None)),
-        "the parked worker has not enrolled the clone yet"
+    let observed = d.runtime.sessions.observe_optional(owned).unwrap();
+    assert_eq!(
+        observed.is_some(),
+        journal_enrolled,
+        "{point}: {observed:?}"
     );
 
-    // An immediate Start enrolls the published clone itself and dispatches exactly once.
+    // An immediate Start completes the enrollment, settles the `Enroll` row and dispatches once.
     let start = d.submit(Action::Start, vm, 2).unwrap();
     let started = d.terminal(start).await;
     assert_eq!(started.state, Status::Succeeded, "{started:?}");
@@ -233,6 +235,19 @@ async fn start_inside_create_enroll_window_enrolls_once_and_dispatches() {
     assert_eq!(d.terminal(stop).await.state, Status::Succeeded);
     assert_eq!(fx.counters.starts.load(Ordering::SeqCst), 1);
     d.close().await;
+}
+
+/// Sub-window 1: the worker parks between the VM DB publication and `sessions.enroll`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_inside_create_enroll_window_enrolls_once_and_dispatches() {
+    start_inside_create_enroll_window("after_create_publish", false).await;
+}
+
+/// Sub-window 2: the worker parks after `sessions.enroll` but before settling its `Enroll` row,
+/// which the boot-epoch guard would otherwise read as another unresolved handoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_after_create_enroll_before_settle_settles_row_and_dispatches() {
+    start_inside_create_enroll_window("after_create_enroll_before_settle", true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
