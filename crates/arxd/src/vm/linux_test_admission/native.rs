@@ -22,7 +22,6 @@ mod journal;
 pub(in crate::vm) mod ledger;
 mod recovery;
 
-#[cfg(test)]
 pub(in crate::vm) use birth::GuestMedia;
 pub(in crate::vm) use closure::{
     BootTurnover, ClosedAttemptEvidence, ClosureEvidence, LeafEmptyEvidence, TransportsRetired,

@@ -361,11 +361,15 @@ impl LinuxFence for NativeLinuxFence {
         Ok(found)
     }
 
-    /// A failed or regressed sample latches; every gate then refuses.
+    /// A failed or regressed sample latches; every gate then refuses. The
+    /// projection is the last good sample, never a zero wall clock; with no
+    /// good sample the wall clock is out of range, so every window refuses.
     fn now(&self) -> ClockReading {
-        self.sample().unwrap_or(ClockReading {
-            utc_ms: 0,
-            monotonic: Instant::now(),
+        self.sample().unwrap_or_else(|_| {
+            self.clock.get().0.unwrap_or(ClockReading {
+                utc_ms: i64::MAX,
+                monotonic: Instant::now(),
+            })
         })
     }
 

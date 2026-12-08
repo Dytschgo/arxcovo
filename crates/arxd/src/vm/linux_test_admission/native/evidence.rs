@@ -27,8 +27,9 @@ use super::super::{
     },
 };
 use super::{
-    ClosedAttemptEvidence, ReplayQuery, ReserveAttempt, ResourceCharge, StorageWriterGrant,
-    birth::{GuestMedia, GuestPipes, LeafMembership, Staged, classify_leaf},
+    ClosedAttemptEvidence, GuestMedia, ReplayQuery, ReserveAttempt, ResourceCharge,
+    StorageWriterGrant,
+    birth::{GuestPipes, LeafMembership, Staged, classify_leaf},
     fence::{GuestWriterFence, NativeLinuxFence, Placement},
     gates::MonitorSlot,
 };

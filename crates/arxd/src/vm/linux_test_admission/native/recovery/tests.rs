@@ -135,8 +135,10 @@ fn population_between_quiesce_and_settle_records_a_foreign_member() {
     set_leaf(&rig.leaf_dir(), &[7777]);
     let settled = rig.fence.settle(&rig.binding(), Disposition::Dirty);
     assert_eq!(settled.err(), DENY);
+    // The foreign member quarantines the closed record and keeps the charge.
     let rec = rig.record();
-    assert_eq!(rec.phase, AttemptPhase::Closed);
+    assert_eq!(rec.phase, AttemptPhase::Quarantined);
+    assert!(rec.sticky_charge && rec.foreign_member_evidence.is_some());
     assert!(rig.with(|e| e.settled.is_none() && e.leaf.foreign().is_some()));
     // No durable settlement, so the leaf is never removed.
     assert!(rig.leaf_dir().is_dir());
@@ -243,18 +245,28 @@ impl GuestJournal for Faulty {
         self.inner.reserve(r, a)
     }
     fn transition(&self, t: (Id, Id, i64), a: &LedgerAuthority, tr: T) -> Result<AttemptRecord> {
+        self.fault(tr, |tr| self.inner.transition(t, a, tr))
+    }
+    fn reconcile(&self, t: (Id, Id, i64), a: &LedgerAuthority, tr: T) -> Result<AttemptRecord> {
+        self.fault(tr, |tr| self.inner.reconcile(t, a, tr))
+    }
+}
+
+impl Faulty {
+    fn fault(
+        &self,
+        tr: T,
+        write: impl FnOnce(T) -> Result<AttemptRecord>,
+    ) -> Result<AttemptRecord> {
         let fault = (self.hit)(&tr) && self.armed.swap(false, Ordering::SeqCst);
         if fault && self.before {
             return Err(Refusal::Ledger);
         }
-        let rec = self.inner.transition(t, a, tr)?;
+        let rec = write(tr)?;
         if fault {
             return Err(Refusal::Ledger);
         }
         Ok(rec)
-    }
-    fn reconcile(&self, t: (Id, Id, i64), a: &LedgerAuthority, tr: T) -> Result<AttemptRecord> {
-        self.inner.reconcile(t, a, tr)
     }
 }
 
@@ -304,4 +316,50 @@ fn cold_recovery_refuses_the_same_boot_and_reconciles_another_boot_once() {
         .unwrap()
         .unwrap();
     assert_eq!(same.revision, rec.revision);
+}
+
+/// Reboots the rig's host with a live record parked at `phase`.
+fn rebooted(rig: &Rig, steps: Vec<T>, boot: Id) -> ReplayQuery {
+    let _child = rig.born("30");
+    rig.commit(steps);
+    kill(rig);
+    rig.fx.reboot(boot);
+    rig.producers.req.query.clone()
+}
+
+#[test]
+fn cold_recovery_from_running_confirmed_survives_each_lost_reconcile_ack() {
+    let hits: [fn(&T) -> bool; 2] = [
+        |t| matches!(t, T::MarkClosed(..)),
+        |t| matches!(t, T::SettleRuntime(_)),
+    ];
+    for (salt, hit) in [(0x2c_u8, hits[0]), (0x2d, hits[1])] {
+        let rig = Rig::with_journal(salt, Faulty::journal(hit, false));
+        let running = vec![
+            T::Ready,
+            T::ExecIntent,
+            T::GoConfirmed,
+            T::PausedObserved,
+            T::ResumeIntent,
+            T::RunningConfirmed,
+        ];
+        let query = rebooted(&rig, running, [salt; 16]);
+        let auth = LedgerAuthority {
+            scope: rig.fx.issuer.scope().unwrap(),
+            ..rig.auth
+        };
+        // The write landed but its ACK was lost: the durable row confirms it.
+        let mut cold = NativeLinuxFence::open(rig.parts.clone()).unwrap();
+        assert_eq!(cold.recover(&query), Ok(Disposition::Dirty));
+        let rec = rig.parts.journal.read_attempt(&query, &auth).unwrap();
+        let rec = rec.unwrap();
+        assert_eq!(rec.phase, AttemptPhase::SettledDirty);
+        assert_eq!(rec.release_route, Some(Route::Recover));
+        assert!(!rec.sticky_charge && rec.stop_route.is_none());
+        // A second recovery replays the settled row without another write.
+        let mut again = NativeLinuxFence::open(rig.parts.clone()).unwrap();
+        assert_eq!(again.recover(&query), Ok(Disposition::Dirty));
+        let same = rig.parts.journal.read_attempt(&query, &auth).unwrap();
+        assert_eq!(same.unwrap().revision, rec.revision);
+    }
 }

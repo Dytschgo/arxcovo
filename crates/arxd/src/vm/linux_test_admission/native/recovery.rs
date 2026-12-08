@@ -210,7 +210,9 @@ impl NativeLinuxFence {
 
     /// Cold recovery without this process's registry entry. Same boot needs
     /// the original actor (and it would hold the entry), so it refuses; a
-    /// different boot reconciles `Recover` then settles `Dirty`.
+    /// different boot reconciles `MarkClosed(Recover)` from any open phase,
+    /// then settles `Dirty`. The ordinary `StopIntent` belongs to the original
+    /// actor on its own boot, so cross-boot recovery never writes one.
     pub(in crate::vm) fn recover(&mut self, query: &ReplayQuery) -> Result<Disposition> {
         self.sample()?;
         let auth = self.authority()?;
@@ -229,13 +231,6 @@ impl NativeLinuxFence {
         }
         let target = |r: &AttemptRecord| (self.parts.installation, r.operation_id(), r.revision);
         let mut rec = rec;
-        if !matches!(
-            rec.phase,
-            AttemptPhase::StopIntent | AttemptPhase::Closed | AttemptPhase::Quarantined
-        ) {
-            let intent = AttemptTransition::StopIntent(Route::Recover);
-            rec = journal.transition(target(&rec), &auth, intent)?;
-        }
         if rec.phase != AttemptPhase::Closed {
             let turnover = BootTurnover::observe(&scope, prior_boot)?;
             let other = ClosureEvidence::other_boot(&scope);

@@ -298,10 +298,10 @@ fn validate_for_rejects_residue_drift() {
     }
     let mut aging = leaf.clone();
     aging.observed = Instant::now()
-        .checked_sub(Duration::from_millis(1900))
+        .checked_sub(Duration::from_millis(1500))
         .unwrap();
     let sealed = ClosedAttemptEvidence::seal_same_boot(Route::Graceful, good, &aging, &transports);
-    std::thread::sleep(Duration::from_millis(250));
+    std::thread::sleep(Duration::from_millis(600));
     let late = tr(
         &ledger,
         &fx.auth,
@@ -356,6 +356,9 @@ fn settle_runtime_requires_persisted_residue() {
     assert!(bare.residue.is_none() && bare.closure.is_some() && !bare.reap_consistent());
     let settle = T::SettleRuntime(Disposition::Released);
     assert_eq!(tr(&ledger, &fx.auth, &bare, settle), DENY);
+    // The unsettled row keeps the installation's only active slot: use a fresh store.
+    let fx = fixture();
+    let ledger = GuestLedger::open_private(fx.store).unwrap();
     let rec = stopped(&fx, 0x15, Route::Graceful);
     let ev = ClosureEvidence::reaped(receipt(&rec, CHILD, rec.host_actor_leaf)).unwrap();
     let closed = tr(

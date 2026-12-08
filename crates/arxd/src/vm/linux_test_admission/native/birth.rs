@@ -355,6 +355,9 @@ impl NativeLinuxFence {
             pipes,
         } = staged;
         e.pipes = Some(pipes);
+        // Fallible inputs first: once the spawned child leaves `placement`, only
+        // the issuer registration or a restore may follow.
+        let st = rustix::fs::fstat(launcher).map_err(|_| Refusal::Child)?;
         let child = match std::mem::replace(&mut e.placement, Placement::Unplaced) {
             Placement::Unregistered(child) => child,
             other => {
@@ -374,7 +377,6 @@ impl NativeLinuxFence {
         let setup = channel.send_setup_owned(session, &child, enrollment.owner, &borrowed, &wait);
         drop(borrowed);
         drop(rights);
-        let st = rustix::fs::fstat(launcher).map_err(|_| Refusal::Child)?;
         let policy = SpawnPolicy {
             expected_exe: FileIdentity {
                 volume: st.st_dev,
@@ -382,7 +384,10 @@ impl NativeLinuxFence {
             },
             expected_cgroup_path: &e.cgroup_path,
         };
-        let pid = u32::try_from(child.pid().as_raw_nonzero().get()).map_err(|_| Refusal::Child)?;
+        let Ok(pid) = u32::try_from(child.pid().as_raw_nonzero().get()) else {
+            e.placement = Placement::Unregistered(child);
+            return Err(Refusal::Child);
+        };
         let token: ChildToken = match self
             .parts
             .issuer

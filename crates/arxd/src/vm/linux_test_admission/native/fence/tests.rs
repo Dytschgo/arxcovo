@@ -31,7 +31,7 @@ use crate::{
                 GuestMediaSource, GuestProducers, LedgerAuthority, LocalGuestJournal,
                 ReleaseRouteKind, ReplayQuery, ReserveAttempt, StorageWriterGrant, VmStoreHandle,
                 birth::GuestPipes,
-                evidence::{ChildProbe, GuestLeaf, GuestWatchdog},
+                evidence::{ChildProbe, GuestLeaf, GuestWatchdog, charge},
                 tests::{
                     INSTALLATION, NOW_MS, WRITER_BINDING_1, sample_reserve, seed_origin,
                     seed_writer,
@@ -239,6 +239,7 @@ impl Rig {
         fs::create_dir(cg.path().join("leaf")).unwrap();
         set_leaf(&cg.path().join("leaf"), &[]);
         let leaf = GuestLeaf::fake(File::open(cg.path()).unwrap(), "leaf").unwrap();
+        fx.state.lock().unwrap().child_leaf = Some(leaf.identity());
         let store = Arc::new(VmStore::open(store_dir.path(), NOW_MS).unwrap());
         seed_writer(&store, 1, WRITER_BINDING_1);
         let writer = StorageWriterGrant {
@@ -255,7 +256,8 @@ impl Rig {
         let mut binding = fx.binding.clone();
         binding.subject = req.query.subject;
         binding.hierarchy = hierarchy(&binding.hierarchy, leaf.identity());
-        req.leaf = leaf.identity();
+        // `reserve` admits only the binding's own peak charge.
+        (req.leaf, req.charge) = (leaf.identity(), charge(&binding).unwrap());
         req.endpoints = fx.issuer.derive_endpoints(&binding).unwrap();
         let handle: Arc<dyn VmStoreHandle> = store.clone();
         let journal = journal(handle);
@@ -419,7 +421,9 @@ fn clock_latch_refuses_after_failure_or_regression() {
         rig.fence.sample().is_err(),
         "a recovered producer stays latched"
     );
-    assert_eq!(rig.fence.now().utc_ms, 0);
+    // The latched projection is the last good sample, never a zero clock.
+    let latched = rig.fence.now();
+    assert!(latched.utc_ms == NOW_MS && latched.monotonic == early.monotonic);
     let rig = Rig::new(0x03);
     *rig.producers.clock.lock().unwrap() = vec![Ok(early), Ok(later)];
     assert!(rig.fence.sample().is_ok());
