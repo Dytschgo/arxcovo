@@ -533,7 +533,7 @@ fn check_existing_file(path: &Path) -> Result<bool> {
             crate::config::checked_path(path)?;
             ensure!(meta.is_file(), "regular VM state file required");
             crate::security::private(path)?;
-            state_identity(&state_options().open(path)?)?;
+            path_identity(path)?;
             Ok(true)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -568,10 +568,33 @@ fn state_options() -> fs::OpenOptions {
 fn verify_state_identity(file: &fs::File, path: &Path) -> Result<()> {
     ensure!(check_existing_file(path)?, "VM state file disappeared");
     ensure!(
-        state_identity(file)? == state_identity(&state_options().open(path)?)?,
+        state_identity(file)? == path_identity(path)?,
         "VM state file identity changed"
     );
     Ok(())
+}
+
+/// Read the identity of the file currently at `path` without opening it.
+///
+/// POSIX `fcntl` locks belong to the process and inode, so closing any
+/// descriptor for the inode releases every lock the process holds on it,
+/// including `SQLite`'s database locks during an open transaction.
+#[cfg(unix)]
+fn path_identity(path: &Path) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::symlink_metadata(path)?;
+    ensure!(
+        !m.file_type().is_symlink() && m.is_file() && m.nlink() == 1,
+        "single-link regular VM state file required"
+    );
+    Ok((m.dev(), m.ino()))
+}
+
+/// Windows locks are per handle, and the volume serial and file index come
+/// from an open handle.
+#[cfg(windows)]
+fn path_identity(path: &Path) -> Result<(u64, u64)> {
+    state_identity(&state_options().open(path)?)
 }
 
 #[cfg(unix)]
