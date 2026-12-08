@@ -98,48 +98,4 @@ pub fn health_body(nonce: [u8; 16]) -> String {
 }
 
 #[cfg(test)]
-#[test]
-fn wrong_generation_and_zero_nonce_refuse_before_provisioning() {
-    let expected = [1; 16];
-    for request in [
-        Request::StaticOrigin {
-            generation: [2; 16],
-            nonce: [3; 16],
-        },
-        Request::StaticOrigin {
-            generation: expected,
-            nonce: [0; 16],
-        },
-    ] {
-        let mut input = Vec::new();
-        // Encode directly so the receiver must enforce the validation.
-        let body = serde_json::to_vec(&request).unwrap();
-        let body_len = u32::try_from(body.len()).unwrap();
-        input.extend_from_slice(&body_len.to_be_bytes());
-        input.extend_from_slice(&body);
-        let mut out = Vec::new();
-        assert!(
-            serve(&*input, &mut out, expected, |_| panic!(
-                "unexpected provision"
-            ))
-            .is_err()
-        );
-        assert!(out.is_empty());
-    }
-    let request = Request::StaticOrigin {
-        generation: expected,
-        nonce: [3; 16],
-    };
-    let mut input = Vec::new();
-    write_frame(&mut input, &request).unwrap();
-    let mut out = Vec::new();
-    serve(&*input, &mut out, expected, |_| Ok([vec![1], vec![2]])).unwrap();
-    assert_eq!(
-        read_frame(&mut out.as_slice()).unwrap(),
-        Some(Response::StaticOriginReady {
-            request,
-            ca: vec![1],
-            leaf: vec![2]
-        }),
-    );
-}
+mod tests;

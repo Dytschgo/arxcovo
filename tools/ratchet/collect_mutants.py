@@ -42,6 +42,7 @@ COMPOSE_ENGINE = "crates/arx-guest/src/compose/engine.rs"
 COMPOSE_SECRETS = "crates/arx-guest/src/compose/service/secrets.rs"
 GUEST_PROTOCOL = "crates/arx-guest/src/protocol.rs"
 GUEST_SESSION = "crates/arx-guest/src/session.rs"
+GUEST_STATIC_ORIGIN = "crates/arx-guest/src/static_origin.rs"
 VM_QEMU_ARGS = "crates/arxd/src/vm/qemu_args.rs"
 VAULT_FILES_PIN = {
     VAULT_FILES: "ec9aa41804c72f16cddbd16aaf98e5313dd3ef0c6de2340e4af38023f93fb01a",
@@ -759,6 +760,21 @@ SCOPES = {
         ),
         "covers": "Compose request construction: exact per-variant field extraction, required-field names, "
                   "the optional private route flag, and unknown-tag refusal",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
+    "guest-static-origin": {
+        "package": "arx-guest",
+        "files": [GUEST_STATIC_ORIGIN],
+        "tests": [],
+        "lib_tests": "static_origin::tests::",
+        "include_re": mutation_labels(
+            GUEST_STATIC_ORIGIN,
+            "<impl Message for Request>::validate|<impl Message for Response>::validate|"
+            "serve|server_name|health_body",
+        ),
+        "covers": "Static origin provisioning: generation and nonce validation, certificate bounds, "
+                  "the single-frame activation handshake, and TLS name and health body hex",
         "shards": 4,
         "platform": WINDOWS,
     },
