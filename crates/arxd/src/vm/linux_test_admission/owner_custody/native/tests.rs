@@ -312,11 +312,15 @@ fn host_ns_opens_numeric_proc_dir_without_weakening_nofollow() {
         u128::from(st.st_ino).to_le_bytes()
     };
     assert_eq!(sc::host_ns(&procfs), Ok((ns("mnt"), ns("user"))));
-    // `/proc/self` is a symlink: an `O_NOFOLLOW` directory open must keep refusing it.
-    let fl =
-        rfs::OFlags::RDONLY | rfs::OFlags::DIRECTORY | rfs::OFlags::NOFOLLOW | rfs::OFlags::CLOEXEC;
-    let self_open = rfs::openat(&procfs, "self", fl, rfs::Mode::empty());
-    assert_eq!(self_open.err(), Some(rustix::io::Errno::LOOP));
+    // `/proc/self` is a symlink: an `O_NOFOLLOW` directory open must keep refusing it. Linux
+    // checks `O_DIRECTORY` against the unfollowed symlink inode, so this refusal is `ENOTDIR`.
+    let base = rfs::OFlags::RDONLY | rfs::OFlags::NOFOLLOW | rfs::OFlags::CLOEXEC;
+    let dir = base | rfs::OFlags::DIRECTORY;
+    let dir_open = rfs::openat(&procfs, "self", dir, rfs::Mode::empty());
+    assert_eq!(dir_open.err(), Some(rustix::io::Errno::NOTDIR));
+    // Without `O_DIRECTORY`, `O_NOFOLLOW` on the trailing symlink refuses with `ELOOP`.
+    let plain_open = rfs::openat(&procfs, "self", base, rfs::Mode::empty());
+    assert_eq!(plain_open.err(), Some(rustix::io::Errno::LOOP));
 }
 
 #[test]
