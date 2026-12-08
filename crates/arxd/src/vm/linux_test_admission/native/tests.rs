@@ -12,6 +12,7 @@ use super::super::{
 };
 use super::{
     ClosureEvidence, ResourceCharge, StorageWriterGrant,
+    birth::tests::salted,
     closure::tests::mc,
     ledger::{
         AttemptPhase, AttemptRecord, AttemptTransition as T, FLAG_BIRTH_UNCERTAIN, GuestLedger,
@@ -40,14 +41,6 @@ pub(super) fn make_authority(epoch: i64, binding: [u8; 32]) -> LedgerAuthority {
         scope: b.owner_scope,
         storage_writer: StorageWriterGrant { binding, epoch },
     }
-}
-
-/// A nonzero id unique per `(base, salt)`: the salt lives in byte 0, so no
-/// `u8` sum can overflow (debug builds panic) or wrap to zero or alias.
-fn salted(base: u8, salt: u8) -> Id {
-    let mut id = [base; 16];
-    id[0] = salt;
-    id
 }
 
 pub(super) fn sample_reserve(salt: u8, auth: &LedgerAuthority) -> ReserveAttempt {
@@ -125,8 +118,7 @@ pub(super) fn seed_origin(store: &VmStore, req: &mut ReserveAttempt, salt: u8) {
     let vm = req.query.boot.vm;
     // One scope per (journal, enrolled anchor): UNIQUE (journal,anchor) and ORIGIN_SQL's
     // `s.anchor = vm.owner` admit no second scope; the singleton allocation is replaced.
-    let scope_id = [0x31u8; 16];
-    let tid = [0x99u8; 16];
+    let (scope_id, tid) = ([0x31u8; 16], [0x99u8; 16]);
     let (disk_key, vars_key) = (salted(0x55, salt), salted(0x65, salt));
     let run_act = store
         .transact(|db| {
@@ -234,20 +226,6 @@ pub(super) fn to_running(birth: Id) -> Vec<T> {
         T::ResumeIntent,
         T::RunningConfirmed,
     ]
-}
-
-#[test]
-fn salted_fixture_ids_are_nonzero_and_distinct_for_every_salt() {
-    let bases = [
-        0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0x55, 0x65, 0x71, 0x72,
-    ];
-    let mut seen = std::collections::HashSet::new();
-    for salt in 0..=u8::MAX {
-        for base in bases {
-            let id = salted(base, salt);
-            assert!(id != [0; 16] && seen.insert(id));
-        }
-    }
 }
 
 #[test]

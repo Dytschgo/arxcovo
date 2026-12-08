@@ -31,6 +31,28 @@ use crate::vm::{
     },
 };
 
+/// A nonzero id unique per `(base, salt)`: the salt lives in byte 0, so no
+/// `u8` sum can overflow (debug builds panic) or wrap to zero or alias.
+pub(in super::super) fn salted(base: u8, salt: u8) -> [u8; 16] {
+    let mut id = [base; 16];
+    id[0] = salt;
+    id
+}
+
+#[test]
+fn salted_fixture_ids_are_nonzero_and_distinct_for_every_salt() {
+    let bases = [
+        0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0x55, 0x65, 0x71, 0x72,
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for salt in 0..=u8::MAX {
+        for base in bases {
+            let id = salted(base, salt);
+            assert!(id != [0; 16] && seen.insert(id));
+        }
+    }
+}
+
 fn media(dir: &Path, golden: bool, alias: bool) -> GuestMedia {
     let file = |name: &str| {
         let path = dir.join(name);
