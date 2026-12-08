@@ -260,10 +260,14 @@ impl<H: SupervisorQualifierHost> SupervisorQualifierHost for OpaqueHost<H> {
     }
 
     fn close_channels(&mut self, binding: WorkerBinding, child: Option<&Ref>) {
-        let slot = child.and_then(|c| self.slot(c));
-        let held = slot
-            .and_then(|slot| self.children.get(&slot))
-            .map(|(_, c)| c);
+        let held = match child {
+            None => None,
+            // A foreign or stale child handle reaches no inner effect.
+            Some(child) => match self.slot(child).and_then(|s| self.children.get(&s)) {
+                Some((_, held)) => Some(held),
+                None => return,
+            },
+        };
         self.inner.close_channels(binding, held);
     }
 
@@ -330,7 +334,14 @@ impl<H: SupervisorQualifierHost> SupervisorQualifierHost for OpaqueHost<H> {
         plan: &Plan,
         assets: &mut Option<Ref>,
     ) -> bool {
-        let slot = assets.as_ref().and_then(|handle| self.slot(handle));
+        let slot = match assets.as_ref() {
+            None => None,
+            // A foreign or stale handle reaches no inner effect and reports no release.
+            Some(handle) => match self.slot(handle).filter(|s| self.assets.contains_key(s)) {
+                Some(slot) => Some(slot),
+                None => return false,
+            },
+        };
         let mut held = slot.and_then(|slot| self.assets.remove(&slot));
         let released = self.inner.release_holds(original, current, plan, &mut held);
         match (slot, held) {

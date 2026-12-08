@@ -1093,7 +1093,8 @@ mod scoped {
         decode_outbox_rows(raw)
     }
 
-    /// Typed native writer custody identity obtained from the F-2a storage port.
+    /// Typed writer custody identity (test fixtures; native custody is F-2a's `StorageWriter`).
+    #[cfg(test)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct StorageWriterCustody {
         pub(crate) journal: [u8; 32],
@@ -1194,7 +1195,7 @@ mod scoped {
         }
     }
 
-    /// Writer epoch acquired in its own transaction **before** the VM gate.
+    /// Writer epoch borrowed for one storage reservation; it must still be current at bind.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct HeldWriterEpoch {
         pub(crate) journal: [u8; 32],
@@ -1214,34 +1215,29 @@ mod scoped {
     }
 
     /// Storage side of the single clone admission transaction. `reserve` runs only after exact
-    /// replay, gate, capacity and fresh admission passed, and never writes durable rows itself.
+    /// replay, gate, capacity and fresh admission passed, so replays and refusals never touch
+    /// the writer epoch or select a scope; it writes no allocation row itself.
     pub(crate) trait InstalledStorageAdmission {
-        fn held(&self) -> HeldWriterEpoch;
-
         fn reserve(
             &self,
             db: &Connection,
             allocation: StorageAllocation,
-        ) -> Result<Result<StorageScopeCustody, Refusal>>;
+        ) -> Result<Result<(HeldWriterEpoch, StorageScopeCustody), Refusal>>;
     }
 
-    /// Typed-custody storage admission; the scope is allocated only inside `reserve`.
-    pub(crate) struct TypedCustodyStorage<'a> {
-        pub(crate) held: HeldWriterEpoch,
-        pub(crate) allocate: Box<dyn Fn(Id) -> Result<StorageScopeCustody> + 'a>,
-    }
+    /// The dormant native port has no storage admission: a fresh create fails at `reserve`,
+    /// after exact replay already returned (F-3b wires `InstalledReservation`).
+    #[cfg(not(test))]
+    pub(crate) struct NoStorageAdmission;
 
-    impl InstalledStorageAdmission for TypedCustodyStorage<'_> {
-        fn held(&self) -> HeldWriterEpoch {
-            self.held
-        }
-
+    #[cfg(not(test))]
+    impl InstalledStorageAdmission for NoStorageAdmission {
         fn reserve(
             &self,
             _: &Connection,
-            allocation: StorageAllocation,
-        ) -> Result<Result<StorageScopeCustody, Refusal>> {
-            (self.allocate)(allocation.vm).map(Ok)
+            _: StorageAllocation,
+        ) -> Result<Result<(HeldWriterEpoch, StorageScopeCustody), Refusal>> {
+            anyhow::bail!("native Linux TEST storage admission unavailable")
         }
     }
 
@@ -1500,20 +1496,24 @@ mod scoped {
     }
 }
 
+#[cfg(all(target_os = "linux", not(test)))]
+pub(crate) use scoped::NoStorageAdmission;
 #[cfg(test)]
 pub(crate) use scoped::PreparationMember;
+#[cfg(test)]
+pub(crate) use scoped::StorageWriterCustody;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) use scoped::{
     EnrollmentInput, HeldWriterEpoch, InstalledScope, InstalledStorageAdmission, OutboxKind,
     OutboxRecord, OutboxState, PreparedCloneCustody, PublishCloneInput, RestartMediaProof,
-    ScopedVmRecord, StorageAllocation, StorageScopeCustody, StorageWriterCustody,
-    TypedCustodyStorage, advance_boot_delivery_state, bind_operation, bind_storage_allocation,
-    bind_vm, derive_boot_request, ensure_enrollment, has_prepared_allocation, insert_outbox,
-    list_live_scoped_vms, load_outbox_row, load_scoped_vm, load_vm_storage_meta, pending_outbox,
-    pending_run_outbox_for_pre_recovery, preserve_unconfirmed_preparation, prune_outbox,
-    publish_storage_clone, scoped_expiry_claims, scoped_fresh_admission, scoped_get, scoped_list,
-    scoped_operation, scoped_operation_expiry_needs_clock_advance, scoped_replay,
-    settle_failed_storage_allocation, transition_outbox, update_exact_row,
+    ScopedVmRecord, StorageAllocation, StorageScopeCustody, advance_boot_delivery_state,
+    bind_operation, bind_storage_allocation, bind_vm, derive_boot_request, ensure_enrollment,
+    has_prepared_allocation, insert_outbox, list_live_scoped_vms, load_outbox_row, load_scoped_vm,
+    load_vm_storage_meta, pending_outbox, pending_run_outbox_for_pre_recovery,
+    preserve_unconfirmed_preparation, prune_outbox, publish_storage_clone, scoped_expiry_claims,
+    scoped_fresh_admission, scoped_get, scoped_list, scoped_operation,
+    scoped_operation_expiry_needs_clock_advance, scoped_replay, settle_failed_storage_allocation,
+    transition_outbox, update_exact_row,
 };
 
 #[cfg(test)]

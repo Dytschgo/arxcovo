@@ -1,30 +1,32 @@
 //! Revocable cross-process public effect grants (alignment §4.5/§4.6).
 //!
-//! The service registers an `EffectGrant` while its release guards are held
-//! and pushes the wire form to the owner actor or storage worker. Each grant
-//! carries a `CLOCK_MONOTONIC` deadline capped at `min(by, receipt expiry,
-//! now + LEASE_MS)`, so actor loss retires every grant within the lease with
-//! no revoke. Closing is lock-free: an atomic `closed` flag plus a pending
-//! `Revoke(epoch)`. The registry mutex is a leaf after `public_gate` and is
-//! never held across an `.await` or an RPC. Effects the actor reports after
-//! its last renewal stay charged until accounted `Delivered`.
+//! The service registers an `EffectGrant` while its release guards are held and pushes the
+//! wire form to the owner actor or storage worker. Each grant carries a `CLOCK_MONOTONIC`
+//! deadline capped at `min(by, receipt expiry, now + LEASE_MS)`, so actor loss retires every
+//! grant within the lease with no revoke. Closing is lock-free: an atomic `closed` flag plus a
+//! pending `Revoke(epoch)`. The registry mutex is a leaf after `public_gate` and is never held
+//! across an `.await` or an RPC. Effects the actor reports after its last renewal stay charged
+//! until accounted `Delivered`. The runtime holds the registry and its close/revoke latch now;
+//! the issue/renew/ACK surface compiles under test until F-3b composes the actor push.
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
 use std::{
     collections::BTreeMap,
-    sync::{
-        Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::{Mutex, PoisonError},
 };
 
-/// Heartbeat lease: an unrenewed grant expires this long after issue.
+/// Heartbeat lease (an unrenewed grant expires this long after issue) and the fixed wire form.
+#[cfg(test)]
 pub(crate) const LEASE_MS: u64 = 2_000;
-/// Fixed wire size of one pushed grant.
+#[cfg(test)]
 pub(crate) const GRANT_WIRE: usize = 101;
+#[cfg(test)]
 const MAGIC: &[u8; 4] = b"ARXG";
 
 /// The single physical operation a grant may authorize.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GrantKind {
     Clone = 1,
@@ -34,6 +36,7 @@ pub(crate) enum GrantKind {
 
 /// One operation-scoped public effect grant. Fields are private: only
 /// `GrantRegistry::issue` inside `service::linux_test_installed` builds one.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct EffectGrant {
     grant_id: [u8; 16],
@@ -46,6 +49,7 @@ pub(crate) struct EffectGrant {
 }
 
 /// Inputs bound when the release guards are held at issue time.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GrantRequest {
     pub(crate) boot: [u8; 16],
@@ -58,6 +62,7 @@ pub(crate) struct GrantRequest {
     pub(crate) receipts_expire_mono_ms: u64,
 }
 
+#[cfg(test)]
 impl EffectGrant {
     pub(crate) fn grant_id(&self) -> [u8; 16] {
         self.grant_id
@@ -81,6 +86,7 @@ impl EffectGrant {
 }
 
 /// Actor-reported outcome of one effect that started under a grant.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EffectReport {
     Delivered,
@@ -89,6 +95,7 @@ pub(crate) enum EffectReport {
 
 /// The actor's ACK of `Revoke(epoch)`: in-flight reached zero, then these
 /// effects (started after its last renewal) were reported.
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RevokeAck {
     pub(crate) epoch: u64,
@@ -97,12 +104,14 @@ pub(crate) struct RevokeAck {
 
 /// Inverse disposition: `Revoked` only after a complete matching ACK with no
 /// uncertain effect; otherwise the charges stay retained.
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RevokeOutcome {
     Revoked,
     Unconfirmed { charged: Vec<[u8; 16]> },
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct Inner {
     live: BTreeMap<[u8; 16], EffectGrant>,
@@ -115,6 +124,7 @@ pub(crate) struct GrantRegistry {
     epoch: u64,
     closed: AtomicBool,
     revoke_pending: AtomicU64,
+    #[cfg(test)]
     inner: Mutex<Inner>,
 }
 
@@ -124,10 +134,26 @@ impl GrantRegistry {
             epoch,
             closed: AtomicBool::new(false),
             revoke_pending: AtomicU64::new(0),
+            #[cfg(test)]
             inner: Mutex::default(),
         })
     }
 
+    /// Lock-free close: no new grant issues and `Revoke(epoch)` is queued.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.revoke_pending.store(self.epoch, Ordering::SeqCst);
+    }
+
+    /// Takes the queued `Revoke(epoch)` for the actor; only a closed registry has one.
+    pub(crate) fn take_revoke(&self) -> Option<u64> {
+        let epoch = self.revoke_pending.swap(0, Ordering::SeqCst);
+        (self.closed.load(Ordering::SeqCst) && epoch != 0).then_some(epoch)
+    }
+}
+
+#[cfg(test)]
+impl GrantRegistry {
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -158,7 +184,7 @@ impl GrantRegistry {
             deadline_mono_ms: deadline,
         };
         let mut inner = self.inner();
-        // Recheck under the leaf lock so a racing close cannot miss it.
+        // Recheck under the leaf lock; a close racing past it still fails closed in `accept_ack`.
         if self.closed.load(Ordering::SeqCst) {
             return None;
         }
@@ -200,18 +226,6 @@ impl GrantRegistry {
         let live: Vec<_> = inner.live.keys().copied().collect();
         inner.caps.retain(|id, _| live.contains(id));
         before - inner.live.len()
-    }
-
-    /// Lock-free close: no new grant issues and `Revoke(epoch)` is queued.
-    pub(crate) fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.revoke_pending.store(self.epoch, Ordering::SeqCst);
-    }
-
-    /// Takes the queued `Revoke(epoch)` for delivery to the actor.
-    pub(crate) fn take_revoke(&self) -> Option<u64> {
-        let epoch = self.revoke_pending.swap(0, Ordering::SeqCst);
-        (epoch != 0).then_some(epoch)
     }
 
     /// Accounts the actor's ACK. Every reported effect is charged; only a matching-epoch ACK
@@ -259,7 +273,6 @@ mod tests {
     use super::*;
 
     const NOW: u64 = 1_000_000;
-
     fn request(kind: GrantKind) -> GrantRequest {
         GrantRequest {
             boot: [1; 16],

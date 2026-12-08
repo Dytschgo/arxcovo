@@ -7,7 +7,8 @@
 //! `source_revision`, NULL `seccomp_digest` enforced for `lh03`), a
 //! recoverable activation preimage/intent with distinct nonce uses, and
 //! durable inverse phases. Historic `active` rows with insufficient
-//! provenance are held: they never publish and their nonces stay spent.
+//! provenance are held: they never publish, and every historic nonce is
+//! carried into the v2 one-use table so it stays spent.
 #![forbid(unsafe_code)]
 
 use super::release::LH02_SECCOMP_DIGEST;
@@ -44,7 +45,7 @@ const V2: &str = "
         asset_generation BLOB NOT NULL CHECK(length(asset_generation)=32),
         identities BLOB NOT NULL CHECK(length(identities)=32),
         seccomp_digest BLOB CHECK((key='lh03' AND seccomp_digest IS NULL)
-            OR (key='lh02' AND length(seccomp_digest)=32)),
+            OR (key='lh02' AND seccomp_digest IS NOT NULL AND length(seccomp_digest)=32)),
         observed_utc_ms INTEGER NOT NULL CHECK(observed_utc_ms>=0),
         expires_utc_ms INTEGER NOT NULL CHECK(expires_utc_ms>observed_utc_ms),
         observed_monotonic_ms INTEGER NOT NULL CHECK(observed_monotonic_ms>=0),
@@ -52,7 +53,7 @@ const V2: &str = "
     ) STRICT, WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS release_nonce_use_v2 (
         nonce BLOB PRIMARY KEY CHECK(length(nonce)=32 AND nonce<>zeroblob(32)),
-        purpose TEXT NOT NULL CHECK(purpose IN ('prepare','activate','revoke')),
+        purpose TEXT NOT NULL CHECK(purpose IN ('prepare','activate','revoke','legacy')),
         transaction_id BLOB NOT NULL CHECK(length(transaction_id)=16),
         activation_digest BLOB CHECK(activation_digest IS NULL OR length(activation_digest)=32),
         used_utc_ms INTEGER NOT NULL CHECK(used_utc_ms>=0)
@@ -99,16 +100,26 @@ pub(crate) fn migrate(tx: &Connection) -> Result<i64> {
     );
     if version < SCHEMA_VERSION {
         tx.execute_batch(V2)?;
-        let legacy: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='release_activations')",
-            [],
-            |r| r.get(0),
-        )?;
-        if legacy {
+        let legacy = |name: &str| -> Result<bool> {
+            Ok(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+                [name],
+                |r| r.get(0),
+            )?)
+        };
+        if legacy("release_activations")? {
             tx.execute(
                 "INSERT OR IGNORE INTO release_legacy_hold_v2(activation_digest, reason)
                  SELECT activation_digest, 'insufficient_provenance'
                  FROM release_activations WHERE status='active'",
+                [],
+            )?;
+        }
+        // Every pre-migration nonce stays permanently spent under the v2 one-use table.
+        if legacy("release_nonces")? {
+            tx.execute(
+                "INSERT OR IGNORE INTO release_nonce_use_v2(nonce,purpose,transaction_id,used_utc_ms)
+                 SELECT nonce,'legacy',transaction_id,used_at_utc_ms FROM release_nonces",
                 [],
             )?;
         }

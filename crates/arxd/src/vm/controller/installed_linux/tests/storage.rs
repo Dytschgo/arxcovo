@@ -1,5 +1,5 @@
-//! Single storage-aware clone admission: replay and refusals never select a storage scope, and
-//! the admission keeps the writer epoch held since before the VM gate.
+//! Single storage-aware clone admission: replay and refusals never touch the writer epoch or
+//! select a storage scope, and later creates keep a prepared allocation's writer epoch current.
 #![forbid(unsafe_code)]
 
 use super::*;
@@ -31,10 +31,11 @@ fn create_replay_and_refusals_never_select_scope() -> Result<()> {
 
     // Exact replay returns the prior receipt before any storage call.
     s.create_and_publish([0x31; 16], [0x41; 16], 1)?;
+    let epoch = writer_epoch(&s)?;
     let (req, storage) = s.new_req([0x31; 16], [0x41; 16], 1, 2001);
     let replay = c.installed_admit_create(sc, &req, &storage, || Ok(()))?;
     assert!(matches!(replay, Ok(InstalledCreateAdmission::Existing(..))));
-    assert_eq!(reserves(&storage), 0);
+    assert_eq!((reserves(&storage), writer_epoch(&s)?), (0, epoch));
 
     // Release-gate refusal at entry.
     let (req, storage) = s.new_req([0x32; 16], [0x42; 16], 2, 2002);
@@ -42,14 +43,14 @@ fn create_replay_and_refusals_never_select_scope() -> Result<()> {
         Err::<(), _>(Refusal::QualificationMissing)
     })?;
     assert!(matches!(refused, Err(Refusal::QualificationMissing)));
-    assert_eq!(reserves(&storage), 0);
+    assert_eq!((reserves(&storage), writer_epoch(&s)?), (0, epoch));
 
     // Capacity refusal: a template outside the scope.
     let (mut req, storage) = s.new_req([0x33; 16], [0x43; 16], 3, 2003);
     req.template_id = [0x77; 16];
     let refused = c.installed_admit_create(sc, &req, &storage, || Ok(()))?;
     assert!(matches!(refused, Err(Refusal::NotFound)));
-    assert_eq!(reserves(&storage), 0);
+    assert_eq!((reserves(&storage), writer_epoch(&s)?), (0, epoch));
 
     // Pending-full refusal.
     let before = operations(&s)?;
@@ -67,7 +68,7 @@ fn create_replay_and_refusals_never_select_scope() -> Result<()> {
     let (req, storage) = s.new_req([0x34; 16], [0x44; 16], 4, 2004);
     let refused = c.installed_admit_create(sc, &req, &storage, || Ok(()))?;
     assert!(matches!(refused, Err(Refusal::PendingFull)));
-    assert_eq!(reserves(&storage), 0);
+    assert_eq!((reserves(&storage), writer_epoch(&s)?), (0, epoch));
     c.store.transact(|db| {
         db.execute("DELETE FROM vm_operations WHERE principal='zed'", [])?;
         Ok(())
@@ -89,7 +90,7 @@ fn create_replay_and_refusals_never_select_scope() -> Result<()> {
     let (req, storage) = s.new_req([0x35; 16], [0x45; 16], 5, 2005);
     let refused = c.installed_admit_create(sc, &req, &storage, || Ok(()))?;
     assert!(matches!(refused, Err(Refusal::ReplayFull)));
-    assert_eq!(reserves(&storage), 0);
+    assert_eq!((reserves(&storage), writer_epoch(&s)?), (0, epoch));
     c.store.transact(|db| {
         db.execute("DELETE FROM vm_operations WHERE principal='zed'", [])?;
         Ok(())
@@ -100,32 +101,25 @@ fn create_replay_and_refusals_never_select_scope() -> Result<()> {
     c.fence_admission();
     let refused = c.installed_admit_create(sc, &req, &storage, || Ok(()))?;
     assert!(matches!(refused, Err(Refusal::Shutdown)));
-    assert_eq!(reserves(&storage), 0);
+    assert_eq!((reserves(&storage), writer_epoch(&s)?), (0, epoch));
     Ok(())
+}
+
+fn allocation_epoch(s: &Setup) -> Result<i64> {
+    s.ctrl.store.read_only(|db| {
+        Ok(db.query_row(
+            "SELECT writer_epoch FROM linux_test_allocation_v1 WHERE held_generation IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?)
+    })
 }
 
 #[test]
 fn admission_preserves_held_writer_epoch() -> Result<()> {
     let s = Setup::open()?;
     let (c, sc) = (&s.ctrl, &s.scope);
-    // A writer re-acquired after a storage admission was built makes that admission stale:
-    // it refuses and rolls back every row it would have written.
-    let (stale_req, stale_storage) = s.new_req([0x52; 16], [0x62; 16], 2, 2002);
     let (req, storage) = s.new_req([0x51; 16], [0x61; 16], 1, 2001);
-    let held = storage.held;
-    assert_eq!(
-        (held.epoch, writer_epoch(&s)?),
-        (stale_storage.held.epoch + 1, held.epoch)
-    );
-    let ops = operations(&s)?;
-    let refused = c.installed_admit_create(sc, &stale_req, &stale_storage, || Ok(()))?;
-    assert!(matches!(refused, Err(Refusal::CleanupUnconfirmed)));
-    assert_eq!((operations(&s)?, writer_epoch(&s)?), (ops, held.epoch));
-    assert!(matches!(
-        c.installed_get(sc, [0x52; 16])?,
-        Err(Refusal::NotFound)
-    ));
-
     let InstalledCreateAdmission::Fresh(plan) = c
         .installed_admit_create(sc, &req, &storage, || Ok(()))?
         .expect("fresh")
@@ -133,9 +127,9 @@ fn admission_preserves_held_writer_epoch() -> Result<()> {
         anyhow::bail!("fresh create");
     };
     assert_eq!(reserves(&storage), 1);
-    // No epoch bump inside admission; the allocation records the held epoch, NULL identity
-    // and an empty preparation row exactly like `plan_with_layout(Prepared)`.
-    assert_eq!(writer_epoch(&s)?, held.epoch);
+    // The allocation records the borrowed epoch, NULL identity and an empty preparation row
+    // exactly like `plan_with_layout(Prepared)`.
+    let held = writer_epoch(&s)?;
     let (epoch, identity_null, state, progress): (i64, bool, String, i64) =
         c.store.read_only(|db| {
             Ok(db.query_row(
@@ -149,7 +143,81 @@ fn admission_preserves_held_writer_epoch() -> Result<()> {
         })?;
     assert_eq!(
         (epoch, identity_null, state.as_str(), progress),
-        (held.epoch, true, "preparing", 0)
+        (held, true, "preparing", 0)
+    );
+
+    // A second create attempt (and an exact replay) keeps the prepared allocation current.
+    let ops = operations(&s)?;
+    let (second, storage) = s.new_req([0x52; 16], [0x62; 16], 2, 2002);
+    let refused = c.installed_admit_create(sc, &second, &storage, || Ok(()))?;
+    assert!(matches!(refused, Err(Refusal::Busy | Refusal::PendingFull)));
+    let replay = c.installed_admit_create(sc, &req, &storage, || Ok(()))?;
+    assert!(matches!(replay, Ok(InstalledCreateAdmission::Existing(..))));
+    assert_eq!((writer_epoch(&s)?, allocation_epoch(&s)?), (held, held));
+    assert_eq!(operations(&s)?, ops);
+    Ok(())
+}
+
+#[test]
+fn competing_writer_binding_is_refused_while_allocation_held() -> Result<()> {
+    let s = Setup::open()?;
+    let (c, sc) = (&s.ctrl, &s.scope);
+    // A published clone leaves no pending create (capacity admits the next) but holds its
+    // allocation, so each competitor reaches the writer borrow.
+    s.create_and_publish([0x91; 16], [0xa1; 16], 1)?;
+    let held_allocations = c.store.read_only(|db| {
+        count(
+            db,
+            "SELECT count(*) FROM linux_test_allocation_v1 WHERE held_generation IS NOT NULL",
+            [],
+        )
+    })?;
+    assert_eq!(held_allocations, 1);
+    let (held, ops) = (writer_epoch(&s)?, operations(&s)?);
+    let competitors = [
+        // Another binding on the same boot never takes over.
+        StorageWriterCustody {
+            binding: [0x54; 32],
+            ..FIXTURE_WRITER
+        },
+        // Nor does another binding on a new boot while the allocation is held.
+        StorageWriterCustody {
+            boot_id: [0x55; 16],
+            binding: [0x56; 32],
+            ..FIXTURE_WRITER
+        },
+    ];
+    for (n, writer) in competitors.into_iter().enumerate() {
+        let key = 2 + u8::try_from(n)?;
+        let other = s.request([0x92 + key; 16], 0xb0 + key);
+        let storage = fixture_storage(writer, [0xa2 + key; 16], key, 2002);
+        let refused = c.installed_admit_create(sc, &other, &storage, || Ok(()))?;
+        assert!(
+            matches!(refused, Err(Refusal::CleanupUnconfirmed)),
+            "{n}: {refused:?}"
+        );
+        assert_eq!(reserves(&storage), 1, "{n}");
+        // Rolled back: the epoch, the allocation and every admission row are unchanged.
+        assert_eq!(
+            (writer_epoch(&s)?, allocation_epoch(&s)?, operations(&s)?),
+            (held, held, ops),
+            "{n}"
+        );
+    }
+    let (journal, boot, binding): ([u8; 32], Id, [u8; 32]) = c.store.read_only(|db| {
+        Ok(db.query_row(
+            "SELECT journal, boot_id, binding FROM linux_test_writer_v1 WHERE singleton=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    })?;
+    assert_eq!(
+        (journal, boot, binding),
+        (
+            FIXTURE_WRITER.journal,
+            FIXTURE_WRITER.boot_id,
+            FIXTURE_WRITER.binding
+        )
     );
     Ok(())
 }
@@ -159,12 +227,6 @@ fn concurrent_create_one_allocation() -> Result<()> {
     let s = Setup::open()?;
     let (a, storage_a) = s.new_req([0x71; 16], [0x81; 16], 1, 2001);
     let (b, storage_b) = s.new_req([0x72; 16], [0x82; 16], 2, 2002);
-    // Both writer custodies were acquired before either admission; only the later one is
-    // current, so build both from the current epoch to race on the singleton allocation.
-    let storage_a = FixtureStorage {
-        held: storage_b.held,
-        ..storage_a
-    };
     let barrier = std::sync::Barrier::new(2);
     let run = |req: &InstalledCreateRequest, storage: &FixtureStorage| {
         barrier.wait();
@@ -193,5 +255,7 @@ fn concurrent_create_one_allocation() -> Result<()> {
         )
     })?;
     assert_eq!(allocations, 1);
+    // Both borrowed one epoch: the race never bumped it.
+    assert_eq!(writer_epoch(&s)?, 1);
     Ok(())
 }

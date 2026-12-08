@@ -88,7 +88,7 @@ struct State {
 
 struct Shared {
     epoch: u64,
-    clock: Box<dyn Fn() -> u64 + Send + Sync>,
+    clock: Box<dyn Fn() -> io::Result<u64> + Send + Sync>,
     state: Mutex<State>,
     drained: Condvar,
 }
@@ -98,10 +98,11 @@ struct Shared {
 pub(in crate::vm) struct PublicEffects(Arc<Shared>);
 
 impl PublicEffects {
-    /// `clock` returns `CLOCK_MONOTONIC` milliseconds in the service's paired domain.
+    /// `clock` returns `CLOCK_MONOTONIC` milliseconds in the service's paired domain; a clock
+    /// error refuses every accept and poll.
     pub(in crate::vm) fn new(
         epoch: u64,
-        clock: impl Fn() -> u64 + Send + Sync + 'static,
+        clock: impl Fn() -> io::Result<u64> + Send + Sync + 'static,
     ) -> Option<Self> {
         (epoch != 0).then(|| {
             Self(Arc::new(Shared {
@@ -130,7 +131,7 @@ impl PublicEffects {
         if state.revoked
             || rebinds
             || grant.epoch != self.0.epoch
-            || grant.deadline_ms <= (self.0.clock)()
+            || !(self.0.clock)().is_ok_and(|now| now < grant.deadline_ms)
         {
             return false;
         }
@@ -197,7 +198,7 @@ impl WriteFence for BoundFence {
     fn acquire(&self) -> io::Result<Box<dyn Send>> {
         let refused = || io::Error::new(io::ErrorKind::PermissionDenied, "public effect revoked");
         let mut state = self.effects.state();
-        let now = (self.effects.0.clock)();
+        let now = (self.effects.0.clock)().map_err(|_| refused())?;
         let granted = state.grants.iter().find(|(_, g)| {
             (g.boot, g.operation, g.kind) == (self.boot, self.operation, self.kind)
                 && now < g.deadline_ms

@@ -176,6 +176,9 @@ fn receipt_pair_is_atomic_and_enforces_seccomp_rules() {
         )
         .unwrap();
     assert!(lh03.is_none());
+    // The SQL CHECK itself refuses a NULL `lh02` policy digest (not only the Rust check).
+    let null_lh02 = "UPDATE release_receipt_v2 SET seccomp_digest=NULL WHERE key='lh02'";
+    assert!(db.execute(null_lh02, []).is_err());
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
@@ -314,6 +317,16 @@ fn historic_active_rows_fail_closed_and_keep_nonces() {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
     assert!(journal_activation(&tx, &intent(0x71, 0x15), NOW).is_err());
+    // A nonce spent before the migration is never fresh again.
+    let reuse = ActivationIntent {
+        nonce: [0x99; 32],
+        ..intent(0x72, 0x15)
+    };
+    assert_eq!(
+        journal_activation(&tx, &reuse, NOW).unwrap(),
+        Consumed::Replayed
+    );
+    assert_eq!(load_phase(&tx, [0x72; 32]).unwrap(), None);
     drop(tx);
     let legacy_nonce: i64 = db
         .query_row("SELECT count(*) FROM release_nonces", [], |r| r.get(0))

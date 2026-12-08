@@ -170,6 +170,24 @@ fn grant_reads_over_dedicated_verified_socket() {
     }
 }
 
+#[test]
+fn child_binding_requires_kvm_api_12() {
+    let attempt = [0x3c; 16];
+    for (api, accepted) in [(12_u32, true), (11, false), (0, false)] {
+        let svc = service(vec![reply(move |req| {
+            let mut p = child_payload([0x3d; 16]);
+            p[16..20].copy_from_slice(&api.to_le_bytes());
+            frame(req, p)
+        })]);
+        let binding = svc.authority.child_binding(attempt);
+        svc.finish();
+        assert_eq!(binding.is_ok(), accepted, "{api}");
+        if !accepted {
+            assert_eq!(binding.err(), Some(Refusal::Child), "{api}");
+        }
+    }
+}
+
 struct Spawned {
     child: Child,
     pid: u32,

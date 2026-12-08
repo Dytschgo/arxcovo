@@ -381,23 +381,17 @@ impl<'r, 'w, G: StorageEffects> InstalledReservation<'r, 'w, G> {
 }
 
 #[cfg(any(test, target_os = "linux"))]
-impl<G: StorageEffects> crate::store::vm::installed_linux::InstalledStorageAdmission
-    for InstalledReservation<'_, '_, G>
-{
-    fn held(&self) -> crate::store::vm::installed_linux::HeldWriterEpoch {
-        let epoch = self.writer.epoch();
-        crate::store::vm::installed_linux::HeldWriterEpoch {
-            journal: self.writer.enrollment.journal_binding(),
-            binding: epoch.binding,
-            epoch: epoch.number,
-        }
-    }
+use crate::store::vm::installed_linux::{
+    HeldWriterEpoch, InstalledStorageAdmission, StorageAllocation, StorageScopeCustody,
+};
 
+#[cfg(any(test, target_os = "linux"))]
+impl<G: StorageEffects> InstalledStorageAdmission for InstalledReservation<'_, '_, G> {
     fn reserve(
         &self,
         db: &Connection,
-        reserved: crate::store::vm::installed_linux::StorageAllocation,
-    ) -> Result<Result<crate::store::vm::installed_linux::StorageScopeCustody, Refusal>> {
+        reserved: StorageAllocation,
+    ) -> Result<Result<(HeldWriterEpoch, StorageScopeCustody), Refusal>> {
         let allocation = Allocation {
             operation: reserved.operation,
             generation: reserved.generation,
@@ -412,13 +406,20 @@ impl<G: StorageEffects> crate::store::vm::installed_linux::InstalledStorageAdmis
                 None => return Err(error),
             },
         };
-        Ok(Ok(crate::store::vm::installed_linux::StorageScopeCustody {
+        let epoch = self.writer.epoch();
+        let held = HeldWriterEpoch {
+            journal: self.writer.enrollment.journal_binding(),
+            binding: epoch.binding,
+            epoch: epoch.number,
+        };
+        let scope = StorageScopeCustody {
             id: scope.id,
             gid: scope.gid,
             anchor: scope.anchor,
             baseline_objects: i64::try_from(scope.baseline_objects)?,
             baseline_bytes: i64::try_from(scope.baseline_bytes)?,
-        }))
+        };
+        Ok(Ok((held, scope)))
     }
 }
 

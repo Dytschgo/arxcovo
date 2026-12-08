@@ -49,7 +49,7 @@ rustix = { version = "=1.1.6", features = ["fs", "process"] }
 tempfile = "=3.23.0"
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64", target_pointer_width = "64", any(target_env = "gnu", target_env = "musl")))'.dependencies]
-rustix = { version = "=1.1.6", features = ["event", "net"] }
+rustix = { version = "=1.1.6", features = ["event", "net", "time"] }
 
 [dev-dependencies]
 tower = { version = "=0.5.3", features = ["util"] }

@@ -2,11 +2,13 @@
 //!
 //! The closed slot owns only the stop flag and a `tokio::sync::Mutex`
 //! construction lock held from the `stopped` check through the spawn-free
-//! `open` to registration. The owned lock guard moves into the blocking open,
-//! so a cancelled caller cannot let a second open start, and the opened
-//! runtime is registered even if `stopped` flipped meanwhile: `drain_within`
-//! then drains it. At most one runtime exists per service lifetime; nothing
-//! is ever `stop_accepting`-and-dropped.
+//! `open`, registration and the post-registration `start_background` or
+//! `stop_accepting`. The owned lock guard moves into the blocking open, so a
+//! cancelled caller cannot skip the start or let a second open begin, and the
+//! opened runtime is registered even if `stopped` flipped meanwhile:
+//! `drain_within` then drains it, never before its background work started.
+//! At most one runtime exists per service lifetime; nothing is ever
+//! `stop_accepting`-and-dropped.
 #![forbid(unsafe_code)]
 
 use super::runtime::BoxFuture;
@@ -87,7 +89,7 @@ impl<R: SlotRuntime> LazySlot<R> {
             State::Empty => {}
         }
         let slot = self.clone();
-        let registered = tokio::task::spawn_blocking(move || {
+        let (registered, started) = tokio::task::spawn_blocking(move || {
             let _held = guard;
             let runtime = open()?;
             let mut state = slot.state();
@@ -95,15 +97,19 @@ impl<R: SlotRuntime> LazySlot<R> {
                 return Err(anyhow!("installed runtime slot already registered"));
             }
             *state = State::Open(runtime.clone());
-            Ok(runtime)
+            // Decided under the state lock: a later `stop` sees `Open` and stops it.
+            let started = !slot.stopped.load(Ordering::SeqCst);
+            drop(state);
+            // Still under the construction lock, which `drain_within` waits on.
+            if started {
+                runtime.start_background();
+            } else {
+                runtime.stop_accepting();
+            }
+            Ok((runtime, started))
         })
         .await??;
-        if self.stopped.load(Ordering::SeqCst) {
-            registered.stop_accepting();
-            return Ok(None);
-        }
-        registered.start_background();
-        Ok(Some(registered))
+        Ok((started && !self.stopped.load(Ordering::SeqCst)).then_some(registered))
     }
 
     /// Synchronous, lock-free-for-construction stop of a registered runtime.
@@ -139,6 +145,8 @@ mod tests {
 
     #[derive(Default)]
     struct Fake {
+        /// Blocks `start_background` between two barriers.
+        gate: Option<(Arc<Barrier>, Arc<Barrier>)>,
         background: AtomicUsize,
         stops: AtomicUsize,
         drains: AtomicUsize,
@@ -147,6 +155,10 @@ mod tests {
 
     impl SlotRuntime for Fake {
         fn start_background(self: &Arc<Self>) {
+            if let Some((entered, release)) = &self.gate {
+                entered.wait();
+                release.wait();
+            }
             self.background.fetch_add(1, Ordering::SeqCst);
             self.jobs.fetch_add(1, Ordering::SeqCst);
         }
@@ -274,8 +286,41 @@ mod tests {
             "aborted open still owns the lock"
         );
         assert!(Arc::ptr_eq(&runtime, &slot.current().unwrap()));
+        // The aborted caller's open still started background work exactly once.
+        assert_eq!(runtime.background.load(Ordering::SeqCst), 1);
         slot.drain_within(by()).await.unwrap();
         assert_eq!(runtime.drains.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.jobs.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drain_racing_post_registration_leaves_no_background() {
+        let slot = Arc::new(LazySlot::<Fake>::default());
+        let (entered, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let opened = Arc::new(Fake {
+            gate: Some((entered.clone(), release.clone())),
+            ..Fake::default()
+        });
+        let (caller, o) = (slot.clone(), opened.clone());
+        let task = tokio::spawn(async move { caller.get_or_open(move || Ok(o)).await });
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .unwrap();
+        // Registered and starting: a drain now stops it but must wait for the start.
+        let drainer = slot.clone();
+        let drain = tokio::spawn(async move { drainer.drain_within(by()).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(opened.drains.load(Ordering::SeqCst), 0);
+        assert!(slot.current().is_none());
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .unwrap();
+        drain.await.unwrap().unwrap();
+        assert!(task.await.unwrap().unwrap().is_none());
+        assert_eq!(opened.background.load(Ordering::SeqCst), 1);
+        assert_eq!(opened.drains.load(Ordering::SeqCst), 1);
+        assert_eq!(opened.jobs.load(Ordering::SeqCst), 0, "orphaned job");
+        assert_eq!(Arc::strong_count(&opened), 1, "no orphaned runtime");
     }
 
     #[tokio::test]

@@ -60,7 +60,11 @@ fn wire(id: u8, boot: &BootIdentity, kind: EffectKind, epoch: u64, deadline: u64
 fn effects() -> (PublicEffects, Arc<AtomicU64>) {
     let now = Arc::new(AtomicU64::new(T0));
     let clock = Arc::clone(&now);
-    let fx = PublicEffects::new(EPOCH, move || clock.load(Ordering::SeqCst)).unwrap();
+    let fx = PublicEffects::new(EPOCH, move || match clock.load(Ordering::SeqCst) {
+        u64::MAX => Err(io::Error::other("clock failed")),
+        now => Ok(now),
+    })
+    .unwrap();
     (fx, now)
 }
 
@@ -70,10 +74,11 @@ fn refused(fence: &Arc<dyn WriteFence>) -> bool {
         .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
 }
 
-/// Waits (bounded) until a revoke running elsewhere has closed the table.
-fn await_revoked(probe: &Arc<dyn WriteFence>) {
+/// Waits (bounded) until a revoke running elsewhere has closed the table. A lock-only read:
+/// probing a fence could take a real in-flight token and race its drop against the revoke.
+fn await_revoked(fx: &PublicEffects) {
     let started = Instant::now();
-    while !refused(probe) {
+    while !fx.state().revoked {
         assert!(
             started.elapsed() < PATIENCE,
             "revoke never closed the table"
@@ -161,7 +166,22 @@ fn grant_lease_expires_without_actor_contact() {
     no_digest[53..85].fill(0);
     forged.push(no_digest);
     assert!(forged.iter().all(|w| !fx.accept(w)));
-    assert!(PublicEffects::new(0, || T0).is_none());
+    assert!(PublicEffects::new(0, || Ok(T0)).is_none());
+}
+
+#[test]
+fn failed_clock_refuses_accept_and_every_poll() {
+    let (fx, now) = effects();
+    let b = boot(0x70);
+    let stop = fx.fence(&b, OP, EffectKind::Stop);
+    assert!(fx.accept(&wire(9, &b, EffectKind::Stop, EPOCH, T0 + 2_000)));
+    now.store(u64::MAX, Ordering::SeqCst);
+    // A clock error is never mapped to a value: the held grant and a new one both refuse.
+    assert!(refused(&stop));
+    assert!(!fx.accept(&wire(10, &b, EffectKind::Stop, EPOCH, T0 + 4_000)));
+    now.store(T0, Ordering::SeqCst);
+    drop(stop.acquire().unwrap());
+    assert_eq!(fx.state().inflight, 0);
 }
 
 #[test]
@@ -177,7 +197,7 @@ fn revoke_waits_for_inflight_actor_write() {
     let (tx, rx) = mpsc::channel();
     let revoker = fx.clone();
     let worker = thread::spawn(move || tx.send(revoker.revoke(EPOCH, PATIENCE)).unwrap());
-    await_revoked(&stop);
+    await_revoked(&fx);
     assert!(
         rx.recv_timeout(Duration::from_millis(200)).is_err(),
         "the ACK waits for in-flight to drain"
@@ -210,7 +230,7 @@ fn effect_after_close_is_reported_uncertain_and_charged() {
     let token = stop.acquire().unwrap();
     let revoker = fx.clone();
     let worker = thread::spawn(move || revoker.revoke(EPOCH, PATIENCE));
-    await_revoked(&start);
+    await_revoked(&fx);
     drop(token);
     let ack = worker.join().unwrap().unwrap();
     assert_eq!(

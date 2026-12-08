@@ -283,6 +283,8 @@ fn parse_stage<R: Resolver>(
         && prep.candidate_sha256 == Pin::of(candidate).sha256
         && release_record.public_preimage == observed
         && prep.public_preimage == observed
+        && prep.deadline_utc_ms > 0
+        && prep.deadline_monotonic_ms > 0
         && (prep.invocation.0, prep.boot.0) == (expected.invocation, expected.boot)
         && !(expected.consumed)(&prep.nonce.0);
     if !coherent {

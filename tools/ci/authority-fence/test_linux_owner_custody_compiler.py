@@ -10,6 +10,9 @@ MOD = "crate::vm::linux_test_admission::owner_custody"
 _SPEC = importlib.util.spec_from_file_location("linux_guest_fence_probes", Path(__file__).with_name("linux_guest_fence_probes.py"))
 P = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(P)
+_SPEC = importlib.util.spec_from_file_location("linux_f3_probes", Path(__file__).with_name("linux_f3_probes.py"))
+F3 = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(F3)
 ALLOWED_ENV = frozenset(
     "CARGO CARGO_CRATE_NAME CARGO_HOME CARGO_MANIFEST_DIR CARGO_MANIFEST_PATH "
     "CARGO_PKG_AUTHORS CARGO_PKG_DESCRIPTION CARGO_PKG_HOMEPAGE CARGO_PKG_LICENSE "
@@ -32,9 +35,9 @@ use std::{{os::unix::net::UnixStream, time::Instant}};
 use crate::vm::linux_test_admission::{{Binding, Refusal}};
 use {MOD}::{{AttemptKey, ChildClosureReceipt, ChildToken, EndpointObservationStage, InstalledIssuer, SpawnPolicy}};
 pub fn _use_issuer(
-    stream: &UnixStream, binding: &Binding, key: AttemptKey, token: ChildToken, _p: SpawnPolicy<'_>,
+    stream: &UnixStream, authority: &UnixStream, binding: &Binding, key: AttemptKey, token: ChildToken, _p: SpawnPolicy<'_>,
 ) -> Result<ChildClosureReceipt, Refusal> {{
-    let issuer = InstalledIssuer::open_installed(stream)?;
+    let issuer = InstalledIssuer::open_installed(stream, authority)?;
     let (_s, _c) = (issuer.scope()?, issuer.child(binding, key)?);
     let _ep = issuer.endpoints(binding, EndpointObservationStage::PreExec, key)?;
     let _ = issuer.connect_registered_endpoints(binding, token.attempt_key())?;
@@ -55,7 +58,7 @@ ADM = "crate::vm::linux_test_admission::native"
 IMPORT_LINUX = [
     ("native_mod_private", {"E0603"}, "native", f"use {MOD}::native as _N1;"),
     ("persisted_closure_private", {"E0603"}, "closure", f"use {ADM}::closure::Closure as _N2;"),
-] + P.IMPORT
+] + P.IMPORT + F3.IMPORT
 HEADER_PORTABLE = (
     "use crate::vm::linux_test_admission::{Binding, EndpointBinding};\n"
     f"use {MOD}::{{EndpointProof, InstalledOwnerScope, OwnerChildProof, ScopeIdentity}};\nstruct _Fake;\n"
@@ -74,7 +77,7 @@ TRAIT_AND_CALL_PORTABLE = [
     ("scope_tuple_field", {"E0616"}, "0", set(), "pub fn _m5(s: InstalledOwnerScope) { let _ = s.0; }"),
 ]
 TRAIT_AND_CALL_LINUX = [
-    ("open_installed_fabricated_scope", {"E0308"}, "id", set(), "pub fn _m6(id: ScopeIdentity) { let _ = InstalledIssuer::open_installed(id); }"),
+    ("open_installed_fabricated_scope", {"E0308"}, "id", set(), "pub fn _m6(id: ScopeIdentity, a: &std::os::unix::net::UnixStream) { let _ = InstalledIssuer::open_installed(id, a); }"),
     ("issuer_test_ctor_absent", {"E0599"}, "from_parts", set(), "pub fn _m7() { let _ = InstalledIssuer::from_parts; }"),
     ("receipt_ctor_private", {"E0624"}, "new", set(), "pub fn _m8() { let _ = ChildClosureReceipt::new; }"),
     ("receipt_test_ctor_absent", {"E0599"}, "fixture", set(), "pub fn _m9() { let _ = ChildClosureReceipt::fixture; }"),
@@ -203,6 +206,14 @@ class LinuxOwnerCustodyCompilerTests(unittest.TestCase):
         cls.probe_rs = scratch / "crates" / "arxd" / "src" / "vm" / "_custody_probe.rs"
         vm_mod = scratch / "crates" / "arxd" / "src" / "vm" / "mod.rs"
         vm_mod.write_text(vm_mod.read_text(encoding="utf-8") + "\nmod _custody_probe;\n", encoding="utf-8")
+        # F-3 probe sites share this scratch copy and capture (no second capture class).
+        cls.sites, cls.f3_probes = {"vm": "vm/_custody_probe.rs"}, {}
+        for key, (parent, probe) in (F3.SITES.items() if IS_LINUX_X64 else ()):
+            parent_file = scratch / "crates" / "arxd" / "src" / parent
+            parent_file.write_text(parent_file.read_text(encoding="utf-8") + "\nmod _f3_probe;\n", encoding="utf-8")
+            cls.f3_probes[key] = scratch / "crates" / "arxd" / "src" / probe
+            cls.f3_probes[key].write_text("", encoding="utf-8")
+            cls.sites[key] = probe
         cls.out_dir = scratch / "out"
         cls.out_dir.mkdir()
         wrapper_py = scratch / "capture.py"
@@ -231,41 +242,56 @@ class LinuxOwnerCustodyCompilerTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._tmp.cleanup()
 
-    def _compile_probe(self, source: str) -> tuple[int, list[dict]]:
+    def _compile_probe(self, source: str, f3: dict | None = None) -> tuple[int, list[dict]]:
         self.probe_rs.write_text(source, encoding="utf-8")
+        for key, path in self.f3_probes.items():
+            path.write_text((f3 or {}).get(key, ""), encoding="utf-8")
         proc = subprocess.run(self.rustc_cmd, cwd=ROOT, env=self.rustc_env, capture_output=True, text=True, check=False)
         return proc.returncode, _parse_errors(proc.stderr)
 
-    def _assert_negative_batch(self, header: str, cases: list[tuple]) -> None:
-        base_line = header.count("\n")
-        status, errs = self._compile_probe(header + "\n".join(c[-1] for c in cases) + "\n")
+    def _site(self, diag: dict) -> str | None:
+        files = {f.replace("\\", "/") for f in diag["files"]}
+        return next((k for k, rel in self.sites.items() if files and all(f.endswith(rel) for f in files)), None)
+
+    def _assert_negative_batch(self, header: str, cases: list[tuple], f3: dict | None = None) -> None:
+        f3 = (f3 or {}) if IS_LINUX_X64 else {}
+        batches = {"vm": (header, cases), **{k: ("", v) for k, v in f3.items()}}
+        status, errs = self._compile_probe(
+            header + "\n".join(c[-1] for c in cases) + "\n",
+            {k: "\n".join(c[-1] for c in v) + "\n" for k, v in f3.items()},
+        )
         self.assertNotEqual(status, 0, "negative batch unexpectedly compiled")
         self.assertTrue(errs, "negative batch failed without structured diagnostics")
         for d in errs:
-            self.assertTrue(bool(d["files"]) and all(f.endswith("_custody_probe.rs") for f in d["files"]), f"error outside probe: {d}")
+            self.assertIsNotNone(self._site(d), f"error outside probe: {d}")
         matched: set[int] = set()
-        for idx, case in enumerate(cases, start=1):
-            name, codes, expected_span = case[0], case[1], case[2]
-            extra = case[3] if len(case) == 5 else set()
-            line_no = base_line + idx
-            with self.subTest(case=name):
-                hits = [i for i, d in enumerate(errs) if d["code"] in codes and d["lines"] == {line_no} and expected_span in d["spans"]]
-                self.assertTrue(hits, f"{name} (line {line_no}): expected {codes} span {expected_span!r}, got {errs}")
-                matched.update(hits)
-                matched.update(i for i, d in enumerate(errs) if d["code"] in extra and d["lines"] == {line_no})
+        for site, (head, site_cases) in batches.items():
+            for idx, case in enumerate(site_cases, start=1):
+                name, codes, expected_span = case[0], case[1], case[2]
+                extra = case[3] if len(case) == 5 else set()
+                line_no = head.count("\n") + idx
+                ours = [(i, d) for i, d in enumerate(errs) if self._site(d) == site and d["lines"] == {line_no}]
+                with self.subTest(case=name):
+                    hits = [i for i, d in ours if d["code"] in codes and expected_span in d["spans"]]
+                    self.assertTrue(hits, f"{name} ({site}:{line_no}): expected {codes} span {expected_span!r}, got {errs}")
+                    matched.update(hits)
+                    matched.update(i for i, d in ours if d["code"] in extra)
         self.assertEqual([d for i, d in enumerate(errs) if i not in matched], [], "unexpected extra compiler errors")
 
     def test_positive_vm_sibling_uses_opaque_proofs(self) -> None:
-        self.assertEqual(self._compile_probe(POSITIVE_LINUX if IS_LINUX_X64 else POSITIVE_PORTABLE), (0, []))
+        if IS_LINUX_X64:
+            self.assertEqual(self._compile_probe(POSITIVE_LINUX, F3.POSITIVE), (0, []))
+        else:
+            self.assertEqual(self._compile_probe(POSITIVE_PORTABLE), (0, []))
 
     def test_negative_vm_sibling_cannot_import_private_witnesses_or_fixtures(self) -> None:
-        self._assert_negative_batch("", IMPORT_PORTABLE + (IMPORT_LINUX if IS_LINUX_X64 else []))
+        self._assert_negative_batch("", IMPORT_PORTABLE + (IMPORT_LINUX if IS_LINUX_X64 else []), F3.RESOLVE)
 
     def test_negative_vm_sibling_cannot_impl_witnesses_or_call_fabricated_issuers(self) -> None:
-        self._assert_negative_batch(HEADER_LINUX if IS_LINUX_X64 else HEADER_PORTABLE, TRAIT_AND_CALL_PORTABLE + (TRAIT_AND_CALL_LINUX if IS_LINUX_X64 else []))
+        self._assert_negative_batch(HEADER_LINUX if IS_LINUX_X64 else HEADER_PORTABLE, TRAIT_AND_CALL_PORTABLE + (TRAIT_AND_CALL_LINUX if IS_LINUX_X64 else []), F3.CALL)
 
     def test_negative_vm_sibling_cannot_construct_proof_or_issuer_structs(self) -> None:
-        self._assert_negative_batch(HEADER_LINUX if IS_LINUX_X64 else HEADER_PORTABLE, STRUCT_PORTABLE + (STRUCT_LINUX if IS_LINUX_X64 else []))
+        self._assert_negative_batch(HEADER_LINUX if IS_LINUX_X64 else HEADER_PORTABLE, STRUCT_PORTABLE + (STRUCT_LINUX if IS_LINUX_X64 else []), F3.STRUCT)
 
 
 if __name__ == "__main__":

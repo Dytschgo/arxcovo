@@ -170,7 +170,7 @@ fn stage_rejects_mixed_generation_and_reuse() {
     type Edit = fn(&str, &mut Value);
     let pair = ConfigFixture::new();
     let disabled = br#"{"enabled":false}"#;
-    let cases: [(&str, Option<&[u8]>, Edit); 10] = [
+    let cases: [(&str, Option<&[u8]>, Edit); 12] = [
         ("release deployment", None, |n, v| {
             if n == "release" {
                 v["deployment"] = hx(0xd9, 16).into();
@@ -216,6 +216,16 @@ fn stage_rejects_mixed_generation_and_reuse() {
                 v["nonce"] = hx(0x1c, 32).to_uppercase().into();
             }
         }),
+        ("zero utc deadline", None, |n, v| {
+            if n == "preparation" {
+                v["deadline_utc_ms"] = 0.into();
+            }
+        }),
+        ("negative monotonic deadline", None, |n, v| {
+            if n == "preparation" {
+                v["deadline_monotonic_ms"] = (-1).into();
+            }
+        }),
         ("unknown field", None, |n, v| {
             if n == "release" {
                 v["observed_clearance"] = true.into();
@@ -232,8 +242,11 @@ fn stage_rejects_mixed_generation_and_reuse() {
         stage(&pair, &set(public, edit));
         assert_eq!(read(&pair, &fresh).err(), Some(Error::Config), "{name}");
     }
-    fs::remove_file(pair.dir.join("linux-test-vm.json")).unwrap();
+}
 
+#[test]
+fn stage_rejects_reuse_swap_and_conflicting_public() {
+    let pair = ConfigFixture::new();
     // A swapped candidate, a conflicting or enabled public selection, and reuse all refuse.
     let mut files = set(None, |_, _| {});
     stage(&pair, &files);

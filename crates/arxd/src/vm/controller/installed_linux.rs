@@ -21,10 +21,10 @@ use crate::{
         vm::{
             self as store,
             installed_linux::{
-                self, BootIntent, EnrollmentInput, HeldWriterEpoch, InstalledScope,
-                InstalledStorageAdmission, OutboxKind, OutboxRecord, OutboxState,
-                PreparedCloneCustody, PublishCloneInput, RestartMediaProof, ScopedVmRecord,
-                StartReconciliationStatus, StorageAllocation, StorageWriterCustody, boot_intent,
+                self, BootIntent, EnrollmentInput, InstalledScope, InstalledStorageAdmission,
+                OutboxKind, OutboxRecord, OutboxState, PreparedCloneCustody, PublishCloneInput,
+                RestartMediaProof, ScopedVmRecord, StartReconciliationStatus, StorageAllocation,
+                boot_intent,
             },
             linux_committed::proof::CommittedClone,
             linux_test::{
@@ -412,37 +412,6 @@ impl<C: Clock> VmController<C> {
         })
     }
 
-    /// Typed-custody writer acquisition in its own transaction; never under the VM gate.
-    pub(crate) fn installed_acquire_writer(
-        &self,
-        writer: StorageWriterCustody,
-    ) -> Result<HeldWriterEpoch> {
-        ensure!(
-            writer.journal != [0; 32] && writer.boot_id != [0; 16] && writer.binding != [0; 32],
-            "invalid F-2a writer custody"
-        );
-        let epoch = self.store.transact(|db| {
-            Ok(db
-                .query_row(
-                    "INSERT INTO linux_test_writer_v1(singleton, journal, boot_id, binding, epoch)
-                     VALUES(1, ?1, ?2, ?3, 1)
-                     ON CONFLICT(singleton) DO UPDATE SET epoch=epoch+1,
-                        boot_id=excluded.boot_id, binding=excluded.binding
-                     WHERE journal=excluded.journal AND epoch<9223372036854775807
-                     RETURNING epoch",
-                    params![writer.journal, writer.boot_id, writer.binding],
-                    |r| r.get(0),
-                )
-                .optional()?)
-        })?;
-        let epoch = epoch.ok_or_else(|| anyhow::anyhow!("Linux TEST writer journal mismatch"))?;
-        Ok(HeldWriterEpoch {
-            journal: writer.journal,
-            binding: writer.binding,
-            epoch,
-        })
-    }
-
     /// Paired-clock failure hook: fence fresh admission without keeping the controller alive.
     pub(crate) fn installed_fence_hook(this: &Arc<Self>) -> Box<dyn Fn() + Send + Sync>
     where
@@ -452,9 +421,14 @@ impl<C: Clock> VmController<C> {
         Box::new(move || weak.upgrade().iter().for_each(|c| c.fence_admission()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn installed_admission_fenced(&self) -> bool {
+        self.admission_closed.load(Ordering::SeqCst)
+    }
+
     /// Admit an installed Linux TEST clone inside the write fence and single VM DB
     /// transaction, holding the caller's release-gate commit guard ACROSS `tx.commit()`.
-    /// `storage` (writer epoch held before the gate) reserves only after replay and capacity.
+    /// `storage` borrows the writer epoch and selects a scope only after replay and capacity.
     pub(crate) fn installed_admit_create<G>(
         &self,
         scope: &InstalledScope,
@@ -1281,7 +1255,7 @@ fn record_installed_create(
         disk_key: slots.disk.key,
         vars_key: slots.vars.key,
     };
-    let storage_scope = match storage.reserve(db, allocation)? {
+    let (held, storage_scope) = match storage.reserve(db, allocation)? {
         Ok(reserved) => reserved,
         Err(reason) => return Err(InstalledAuthAbort(reason).into()),
     };
@@ -1296,14 +1270,9 @@ fn record_installed_create(
         create_activity_id: operation.receipt.activity_id,
         expires_ms: expires,
     };
-    if let Err(reason) = installed_linux::bind_storage_allocation(
-        db,
-        scope,
-        &scoped,
-        slots,
-        storage.held(),
-        storage_scope,
-    )? {
+    if let Err(reason) =
+        installed_linux::bind_storage_allocation(db, scope, &scoped, slots, held, storage_scope)?
+    {
         return Err(InstalledAuthAbort(reason).into());
     }
     installed_linux::bind_vm(db, scope, scoped)?;

@@ -256,7 +256,7 @@ fn opaque_handles_are_session_scoped_and_foreign_refs_refuse() {
     assert_eq!(a.populated(&b_leaf, LeafOccupancy::ReapedChild), None);
     assert!(matches!(a.try_reap(&b_child), Wait::Error));
     a.close_channels(binding, Some(&b_child));
-    assert_eq!(a.inner.effects, ["clone", "close"]);
+    assert_eq!(a.inner.effects, ["clone"]);
     // The session's own handles reach the held objects.
     assert_eq!(a.identify(&child), Some(process(ATTEMPT)));
     assert!(matches!(a.issue_go(&child, binding, now), GoDelivery::Sent));
@@ -291,9 +291,11 @@ fn opaque_handles_are_session_scoped_and_foreign_refs_refuse() {
     assert!(a.release_holds(&scope(), &scope(), &plan(ATTEMPT), &mut held));
     assert!(held.is_none() && a.inner.released == Some(0xa5));
     let fresh = a.pin_assets(&plan(ATTEMPT)).unwrap();
+    // A foreign handle reports no release and never reaches the inner host (which would
+    // record its `None`).
     let mut foreign = Some(b_assets);
-    assert!(a.release_holds(&scope(), &scope(), &plan(ATTEMPT), &mut foreign));
-    assert!(foreign.is_none() && a.inner.released.is_none());
+    assert!(!a.release_holds(&scope(), &scope(), &plan(ATTEMPT), &mut foreign));
+    assert!(foreign.is_some() && a.inner.released == Some(0xa5));
     assert!(matches!(
         a.clone_gated(&leaf, &fresh, binding, now),
         Spawn::Child(_)

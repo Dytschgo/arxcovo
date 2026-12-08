@@ -179,8 +179,7 @@ fn validate(raw: RawSample, last: Option<&PairedSample>) -> io::Result<PairedSam
     })
 }
 
-/// The installed host clocks: UTC from `SystemTime`, monotonic from the
-/// kernel `CLOCK_MONOTONIC` domain.
+/// The installed host clocks: UTC from `SystemTime`, monotonic from kernel `CLOCK_MONOTONIC`.
 pub(crate) struct KernelClock;
 
 impl ClockSource for KernelClock {
@@ -188,50 +187,40 @@ impl ClockSource for KernelClock {
         kernel::domain()
     }
     fn read(&self) -> io::Result<RawSample> {
-        let first = Instant::now();
+        let instant = Instant::now();
+        let start = kernel::monotonic_ns()?;
         let utc = SystemTime::now().duration_since(UNIX_EPOCH);
-        let second = Instant::now();
-        let (start, end) = (kernel::monotonic_ns(first)?, kernel::monotonic_ns(second)?);
-        let bracket = second.duration_since(first);
-        if u128::from(end.checked_sub(start).ok_or(refused("monotonic decode"))?)
-            != bracket.as_nanos()
-        {
-            return Err(refused("monotonic decode mismatch"));
-        }
+        let end = kernel::monotonic_ns()?;
+        let bracket = Duration::from_nanos(end.checked_sub(start).ok_or(refused("monotonic"))?);
         let utc_ms = utc.map_err(|_| refused("utc before epoch"))?.as_millis();
         Ok(RawSample {
             utc_ms: u64::try_from(utc_ms).map_err(|_| refused("utc overflow"))?,
             monotonic_ms: start / 1_000_000,
-            instant: first,
+            instant,
             bracket,
         })
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
 mod kernel {
-    //! `Instant` is `CLOCK_MONOTONIC` on Linux; rustix lacks its `time` feature here, so the raw
-    //! value is decoded and cross-checked against `Instant` arithmetic on every read.
+    //! `CLOCK_MONOTONIC` through rustix (safe); the boot id and time namespace pin the domain.
     use super::{ClockDomain, refused};
-    use std::{fs, io, time::Instant};
+    use rustix::time::{ClockId, clock_gettime};
+    use std::{fs, io};
 
-    pub(super) fn monotonic_ns(at: Instant) -> io::Result<u64> {
-        let text = format!("{at:?}");
-        let field = |name: &str| -> io::Result<u64> {
-            let mut parts = text.split(name);
-            let (Some(_), Some(rest), None) = (parts.next(), parts.next(), parts.next()) else {
-                return Err(refused("monotonic decode"));
-            };
-            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            digits.parse().map_err(|_| refused("monotonic decode"))
-        };
-        let (secs, nanos) = (field("tv_sec: ")?, field("tv_nsec: ")?);
-        if nanos >= 1_000_000_000 {
-            return Err(refused("monotonic decode"));
-        }
-        secs.checked_mul(1_000_000_000)
-            .and_then(|ns| ns.checked_add(nanos))
-            .ok_or(refused("monotonic overflow"))
+    pub(super) fn monotonic_ns() -> io::Result<u64> {
+        let at = clock_gettime(ClockId::Monotonic);
+        let nanos = Some(at.tv_nsec).filter(|n| (0..1_000_000_000).contains(n));
+        nanos
+            .and_then(|nanos| at.tv_sec.checked_mul(1_000_000_000)?.checked_add(nanos))
+            .and_then(|ns| u64::try_from(ns).ok())
+            .ok_or(refused("monotonic range"))
     }
 
     pub(super) fn domain() -> io::Result<ClockDomain> {
@@ -253,22 +242,31 @@ mod kernel {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+)))]
 mod kernel {
-    //! Off Linux this module is test-only: a process-anchored count and a fixed domain.
+    //! Unsupported Linux targets refuse (no paired clock, TEST stays closed); off Linux this
+    //! module is test-only: a process-anchored count and a fixed domain.
     use super::{ClockDomain, refused};
     use std::{io, sync::LazyLock, time::Instant};
 
     static ANCHOR: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-    pub(super) fn monotonic_ns(at: Instant) -> io::Result<u64> {
-        let since = at
+    pub(super) fn monotonic_ns() -> io::Result<u64> {
+        let since = Instant::now()
             .checked_duration_since(*ANCHOR)
             .ok_or(refused("monotonic anchor"))?;
         u64::try_from(since.as_nanos()).map_err(|_| refused("monotonic overflow"))
     }
 
     pub(super) fn domain() -> io::Result<ClockDomain> {
+        if cfg!(target_os = "linux") {
+            return Err(refused("unsupported linux target"));
+        }
         LazyLock::force(&ANCHOR);
         Ok(ClockDomain {
             boot: [1; 16],
@@ -378,6 +376,9 @@ mod tests {
 
     #[test]
     fn kernel_clock_samples_are_bound_and_nondecreasing() {
+        if cfg!(all(target_os = "linux", not(target_arch = "x86_64"))) {
+            return assert!(PairedClock::kernel().is_err());
+        }
         let clock = PairedClock::kernel().unwrap();
         let first = clock.last_good();
         let second = clock.sample().unwrap();
@@ -388,7 +389,7 @@ mod tests {
     }
 
     /// §7.8 item 19: one `CLOCK_MONOTONIC` domain across a re-exec of this test (no shell).
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn monotonic_is_shared_across_reexec_helper() {
         const HELPER: &str = "ARX_F3A_CLOCK_REEXEC_HELPER";

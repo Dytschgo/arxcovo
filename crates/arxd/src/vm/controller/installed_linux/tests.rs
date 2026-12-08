@@ -24,7 +24,7 @@ use crate::{
     },
 };
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     sync::{
         Arc,
@@ -38,27 +38,116 @@ mod storage;
 
 const T0: i64 = 1_760_000_000_000;
 
-/// Typed-custody storage admission that counts every scope selection.
-pub(crate) struct FixtureStorage {
-    pub(crate) held: HeldWriterEpoch,
-    scope: StorageScopeCustody,
+/// Typed fixture custody for the single clone admission (tests only: the dormant native port
+/// has none and F-3b wires `InstalledReservation`). `reserve` counts, borrows the writer epoch
+/// inside the admission transaction (see [`borrow_writer_epoch`]), then selects the scope.
+pub(crate) struct TypedCustodyStorage<'a> {
+    writer: Box<dyn Fn() -> Result<StorageWriterCustody> + Send + Sync + 'a>,
+    allocate: Box<dyn Fn(Id) -> Result<StorageScopeCustody> + Send + Sync + 'a>,
     pub(crate) reserves: AtomicU32,
 }
 
-impl InstalledStorageAdmission for FixtureStorage {
-    fn held(&self) -> HeldWriterEpoch {
-        self.held
-    }
+pub(crate) type FixtureStorage = TypedCustodyStorage<'static>;
 
-    fn reserve(
-        &self,
-        _: &Connection,
-        _: StorageAllocation,
-    ) -> Result<Result<StorageScopeCustody, Refusal>> {
-        self.reserves.fetch_add(1, Ordering::SeqCst);
-        Ok(Ok(self.scope))
+impl<'a> TypedCustodyStorage<'a> {
+    pub(crate) fn new(
+        writer: impl Fn() -> Result<StorageWriterCustody> + Send + Sync + 'a,
+        allocate: impl Fn(Id) -> Result<StorageScopeCustody> + Send + Sync + 'a,
+    ) -> Self {
+        Self {
+            writer: Box::new(writer),
+            allocate: Box::new(allocate),
+            reserves: AtomicU32::new(0),
+        }
     }
 }
+
+impl InstalledStorageAdmission for TypedCustodyStorage<'_> {
+    fn reserve(
+        &self,
+        db: &Connection,
+        allocation: StorageAllocation,
+    ) -> Result<Result<(HeldWriterEpoch, StorageScopeCustody), Refusal>> {
+        self.reserves.fetch_add(1, Ordering::SeqCst);
+        let held = match borrow_writer_epoch(db, (self.writer)()?)? {
+            Ok(held) => held,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        Ok(Ok((held, (self.allocate)(allocation.vm)?)))
+    }
+}
+
+/// Borrow the typed writer epoch inside the admission transaction. The same journal, boot and
+/// binding reuse the current epoch unchanged; otherwise F-2a's `StorageWriter::acquire` rule
+/// (`linux_storage/writer.rs`) applies with no verified prior-boot recovery: a first writer
+/// inserts epoch 1, the same binding on a new boot or a new boot with no held allocation bumps
+/// it, and another binding on the same boot, or on a new boot while an allocation is held, is
+/// refused.
+pub(crate) fn borrow_writer_epoch(
+    db: &Connection,
+    writer: StorageWriterCustody,
+) -> Result<Result<HeldWriterEpoch, Refusal>> {
+    anyhow::ensure!(
+        writer.journal != [0; 32] && writer.boot_id != [0; 16] && writer.binding != [0; 32],
+        "invalid F-2a writer custody"
+    );
+    let ids = params![writer.journal, writer.boot_id, writer.binding];
+    let current = db
+        .query_row(
+            "SELECT epoch FROM linux_test_writer_v1
+             WHERE singleton=1 AND journal=?1 AND boot_id=?2 AND binding=?3",
+            ids,
+            |r| r.get(0),
+        )
+        .optional()?;
+    let epoch = match current {
+        Some(epoch) => Some(epoch),
+        None => db
+            .query_row(
+                "INSERT INTO linux_test_writer_v1 VALUES (1,?1,?2,?3,1)
+                 ON CONFLICT(singleton) DO UPDATE SET
+                    boot_id=excluded.boot_id,binding=excluded.binding,epoch=epoch+1
+                 WHERE journal=excluded.journal AND epoch<9223372036854775807
+                   AND (binding=excluded.binding OR (boot_id<>excluded.boot_id
+                     AND NOT EXISTS(SELECT 1 FROM linux_test_allocation_v1
+                                    WHERE held_generation IS NOT NULL)))
+                 RETURNING epoch",
+                ids,
+                |r| r.get(0),
+            )
+            .optional()?,
+    };
+    Ok(epoch
+        .map(|epoch| HeldWriterEpoch {
+            journal: writer.journal,
+            binding: writer.binding,
+            epoch,
+        })
+        .ok_or(Refusal::CleanupUnconfirmed))
+}
+
+pub(crate) const FIXTURE_WRITER: StorageWriterCustody = StorageWriterCustody {
+    journal: [0x51; 32],
+    boot_id: [0x52; 16],
+    binding: [0x53; 32],
+};
+
+pub(crate) fn fixture_storage(
+    writer: StorageWriterCustody,
+    claim: Id,
+    key: u8,
+    gid: u32,
+) -> FixtureStorage {
+    let scope = StorageScopeCustody {
+        id: claim,
+        gid,
+        anchor: [key; 16],
+        baseline_objects: 8,
+        baseline_bytes: 1024,
+    };
+    TypedCustodyStorage::new(move || Ok(writer), move |_| Ok(scope))
+}
+
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 
@@ -184,7 +273,7 @@ impl Setup {
         })
     }
 
-    /// Request plus typed-custody storage whose writer epoch is held before the VM gate.
+    /// Request plus typed-custody storage for the fixture writer.
     pub(crate) fn new_req(
         &self,
         vm: Id,
@@ -192,23 +281,10 @@ impl Setup {
         key: u8,
         gid: u32,
     ) -> (InstalledCreateRequest, FixtureStorage) {
-        let writer = StorageWriterCustody {
-            journal: [0x51; 32],
-            boot_id: [0x52; 16],
-            binding: [0x53; 32],
-        };
-        let storage = FixtureStorage {
-            held: self.ctrl.installed_acquire_writer(writer).expect("writer"),
-            scope: StorageScopeCustody {
-                id: claim,
-                gid,
-                anchor: [key; 16],
-                baseline_objects: 8,
-                baseline_bytes: 1024,
-            },
-            reserves: AtomicU32::new(0),
-        };
-        (self.request(vm, key), storage)
+        (
+            self.request(vm, key),
+            fixture_storage(FIXTURE_WRITER, claim, key, gid),
+        )
     }
 
     pub(crate) fn request(&self, vm: Id, key: u8) -> InstalledCreateRequest {

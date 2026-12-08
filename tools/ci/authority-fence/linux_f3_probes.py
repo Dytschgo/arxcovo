@@ -1,0 +1,105 @@
+"""F-3a seam compiler probes (data only; loaded by path by
+test_linux_owner_custody_compiler.py, never discovered as a test module).
+
+Linux x86_64 only. ``SITES`` maps a probe key to (parent module file, probe file) relative to
+``crates/arxd/src``; the harness appends ``mod _f3_probe;`` to each parent in its one scratch
+copy and reuses its one rustc capture, so each check runs from the narrowest scope that could
+legitimately see its parent. ``IMPORT`` joins the vm-scope import batch. ``RESOLVE``, ``CALL``
+and ``STRUCT`` join the import, call and struct batches per site (compiler phase order).
+Case tuples follow the harness format: (name, codes, span[, extra], source).
+
+F-3b preconditions, not probeable while their items are ``#[cfg(test)]`` in the library:
+``GrantRegistry::issue`` restricted (E0624) and ``EffectGrant`` token fields private (E0451).
+"""
+
+ADM = "crate::vm::linux_test_admission::native"
+
+SITES = {
+    "admission": ("vm/linux_test_admission/native.rs", "vm/linux_test_admission/native/_f3_probe.rs"),
+    "closure": ("vm/linux_test_admission/native/closure.rs", "vm/linux_test_admission/native/closure/_f3_probe.rs"),
+    "owner": ("vm/linux_test_admission/owner_custody.rs", "vm/linux_test_admission/owner_custody/_f3_probe.rs"),
+    "custody": (
+        "vm/linux_test_admission/owner_custody/native.rs",
+        "vm/linux_test_admission/owner_custody/native/_f3_probe.rs",
+    ),
+    "kvm": ("vm/linux_kvm_paused/native.rs", "vm/linux_kvm_paused/native/_f3_probe.rs"),
+    "live": ("vm/linux_test_live/native.rs", "vm/linux_test_live/native/_f3_probe.rs"),
+    "installed": ("service/linux_test_installed.rs", "service/linux_test_installed/_f3_probe.rs"),
+}
+UNIX = "std::os::unix::net::UnixStream"
+KVM = "crate::vm::linux_kvm_worker"
+
+# Positive controls: each owning scope reaches its seam, so the negatives are not vacuous.
+POSITIVE = {
+    "closure": (
+        "pub fn _p() { let _ = super::remote::seal_remote_same_boot; "
+        "let _ = super::remote::RemoteClosureReport::decode; }\n"
+    ),
+    "custody": f"pub fn _p(a: &{UNIX}, r: &{UNIX}) {{ let _ = super::installed::ServiceAuthority::connect(a, r); }}\n",
+    "kvm": (
+        f"pub(in crate::vm) fn _p<E: super::InstalledQualifier, H: {KVM}::SupervisorQualifierHost>(\n"
+        f"    h: H,\n) -> Result<super::installed::OpaqueHost<H>, {KVM}::Error> {{\n"
+        "    let _ = super::installed::open_installed::<E>;\n    super::installed::OpaqueHost::new(h)\n}\n"
+    ),
+    "live": (
+        "pub(in crate::vm) fn _p(e: &super::public_effect::PublicEffects) -> super::public_effect::PublicEffects {\n"
+        "    let _ = super::public_effect::EffectKind::Stop;\n    e.clone()\n}\n"
+    ),
+    "installed": (
+        "pub(super) fn _p() -> Option<Option<u64>> {\n"
+        "    super::grants::GrantRegistry::new(1).map(|g| { g.close(); g.take_revoke() })\n}\n"
+    ),
+}
+
+IMPORT = [
+    # Non-vacuous: `grants` is compiled into the Linux library (its close/revoke latch is live).
+    ("grants_mod_private", {"E0603"}, "grants",
+     "use crate::service::linux_test_installed::grants::GrantRegistry as _F1;"),
+    ("remote_report_unreachable", {"E0603"}, "closure",
+     f"use {ADM}::closure::remote::RemoteClosureReport as _F2;"),
+]
+
+RESOLVE = {
+    "admission": [
+        ("remote_mod_private", {"E0603"}, "remote", "use super::closure::remote as _B1;"),
+        ("deserialized_report_cannot_build_closed_evidence", {"E0603"}, "remote",
+         "pub fn _b2(b: &[u8]) { let _ = super::closure::remote::RemoteClosureReport::decode(b); }"),
+    ],
+    "owner": [
+        ("installed_custody_private", {"E0603"}, "installed", "use super::native::installed as _O1;"),
+    ],
+    "custody": [
+        ("authority_channel_private", {"E0603"}, "Channel", "use super::installed::Channel as _C1;"),
+    ],
+    "live": [
+        ("inflight_token_private", {"E0603"}, "InFlight", "use super::public_effect::InFlight as _E1;"),
+    ],
+}
+
+CALL = {
+    "custody": [
+        ("producer_test_roots_restricted", {"E0624"}, "with_roots", set(),
+         "pub fn _c2() { let _ = super::installed::ProcChildProducers::with_roots; }"),
+    ],
+    "live": [
+        ("grant_table_field_private", {"E0616"}, "0", set(),
+         "pub fn _e2(p: super::public_effect::PublicEffects) { let _ = p.0; }"),
+    ],
+}
+
+STRUCT = {
+    "kvm": [
+        ("opaque_handle_fields_private", {"E0451"}, "slot: 1", {"E0451"},
+         "pub fn _d1(r: super::installed::Ref) -> super::installed::Ref { super::installed::Ref { slot: 1, ..r } }"),
+    ],
+    "live": [
+        # `Shared` is a private type too; rustc adds a code-less same-line privacy error.
+        ("grant_table_ctor_private", {"E0451"}, "0", {None},
+         "pub fn _e3() -> super::public_effect::PublicEffects { super::public_effect::PublicEffects { 0: loop {} } }"),
+    ],
+    "installed": [
+        ("grant_registry_fields_private", {"E0451"}, "epoch: 1", {"E0451"},
+         "pub fn _i1(g: super::grants::GrantRegistry) -> super::grants::GrantRegistry "
+         "{ super::grants::GrantRegistry { epoch: 1, ..g } }"),
+    ],
+}

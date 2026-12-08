@@ -45,6 +45,8 @@ const KVM_VM_LINK: &str = "anon_inode:kvm-vm";
 const MAX_FDS: usize = 4_096;
 const TEXT_LIMIT: u64 = 4_096;
 const DIR_RO: OFlags = PROC_OPEN_RO.union(OFlags::DIRECTORY);
+/// The only KVM API version a child binding may attest (`child.rs` `REQUIRED_KVM_API`).
+const KVM_API: u32 = 12;
 
 /// Service-attested binding of one spawn attempt (from the protected guest journal).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,6 +121,7 @@ impl ServiceAuthority {
             workload_policy: p[28..60].try_into().map_err(deny)?,
         };
         let ok = binding.operation != [0; 16]
+            && binding.kvm_api == KVM_API
             && binding.policy_generation != 0
             && binding.workload_policy != [0; 32]
             && p[60..].iter().all(|b| *b == 0);
