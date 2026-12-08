@@ -1776,6 +1776,14 @@ impl<F: LinuxFence> ContainmentBackend for LinuxTest<F> {
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(in crate::vm) mod native;
+
 #[cfg(test)]
 pub(super) mod tests;
 

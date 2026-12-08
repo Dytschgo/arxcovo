@@ -1,0 +1,269 @@
+"""Sibling-scope compiler visibility controls for Linux owner custody."""
+
+import json, os, shutil, stat, subprocess, sys, tempfile, unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+IS_LINUX_X64 = sys.platform.startswith("linux") and os.uname().machine == "x86_64"
+REPARSE_FLAG = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+MOD = "crate::vm::linux_test_admission::owner_custody"
+ALLOWED_ENV = frozenset(
+    "CARGO CARGO_CRATE_NAME CARGO_HOME CARGO_MANIFEST_DIR CARGO_MANIFEST_PATH "
+    "CARGO_PKG_AUTHORS CARGO_PKG_DESCRIPTION CARGO_PKG_HOMEPAGE CARGO_PKG_LICENSE "
+    "CARGO_PKG_LICENSE_FILE CARGO_PKG_NAME CARGO_PKG_README CARGO_PKG_REPOSITORY "
+    "CARGO_PKG_RUST_VERSION CARGO_PKG_VERSION CARGO_PKG_VERSION_MAJOR "
+    "CARGO_PKG_VERSION_MINOR CARGO_PKG_VERSION_PATCH CARGO_PKG_VERSION_PRE "
+    "CARGO_PRIMARY_PACKAGE CARGO_TARGET_DIR CARGO_TARGET_TMPDIR COMSPEC DEBUG DYLD_LIBRARY_PATH "
+    "HOST LD_LIBRARY_PATH NUM_JOBS OPT_LEVEL OUT_DIR PATH PATHEXT PROGRAMFILES PROGRAMFILES(X86) "
+    "RUSTUP_HOME RUSTUP_TOOLCHAIN SYSTEMDRIVE SYSTEMROOT TARGET TEMP TMP TMPDIR WINDIR".split()
+)
+
+POSITIVE_PORTABLE = f"""
+use {MOD}::{{EndpointProof, InstalledOwnerScope, OwnerChildProof, ScopeIdentity}};
+pub fn _use_proofs(
+    scope: InstalledOwnerScope, child: OwnerChildProof, endpoints: EndpointProof,
+) -> (ScopeIdentity, OwnerChildProof, EndpointProof) {{ (scope.identity(), child, endpoints) }}
+"""
+POSITIVE_LINUX = POSITIVE_PORTABLE + f"""
+use std::{{os::unix::net::UnixStream, time::Instant}};
+use crate::vm::linux_test_admission::{{Binding, Refusal}};
+use {MOD}::{{AttemptKey, ChildClosureReceipt, ChildToken, EndpointObservationStage, InstalledIssuer, SpawnPolicy}};
+pub fn _use_issuer(
+    stream: &UnixStream, binding: &Binding, key: AttemptKey, token: ChildToken, _p: SpawnPolicy<'_>,
+) -> Result<ChildClosureReceipt, Refusal> {{
+    let issuer = InstalledIssuer::open_installed(stream)?;
+    let (_s, _c) = (issuer.scope()?, issuer.child(binding, key)?);
+    let _ep = issuer.endpoints(binding, EndpointObservationStage::PreExec, key)?;
+    let _ = issuer.connect_registered_endpoints(binding, token.attempt_key())?;
+    issuer.wait_and_retire(key, Instant::now())
+}}
+"""
+
+IMPORT_PORTABLE = [
+    ("scope_witness", {"E0603"}, "ScopeWitness", f"use {MOD}::ScopeWitness as _W1;"),
+    ("child_witness", {"E0603"}, "ChildWitness", f"use {MOD}::ChildWitness as _W2;"),
+    ("endpoint_witness", {"E0603"}, "EndpointWitness", f"use {MOD}::EndpointWitness as _W3;"),
+    ("child_evidence", {"E0603"}, "ChildEvidence", f"use {MOD}::ChildEvidence as _E1;"),
+    ("endpoint_evidence", {"E0603"}, "EndpointEvidence", f"use {MOD}::EndpointEvidence as _E2;"),
+    ("endpoint_stage", {"E0603"}, "EndpointStage", f"use {MOD}::EndpointStage as _E3;"),
+    ("fixtures_absent", {"E0432", "E0603"}, f"{MOD}::fixtures as _F1", f"use {MOD}::fixtures as _F1;"),
+]
+ADM = "crate::vm::linux_test_admission::native"
+IMPORT_LINUX = [
+    ("native_mod_private", {"E0603"}, "native", f"use {MOD}::native as _N1;"),
+    ("persisted_closure_private", {"E0603"}, "Closure", f"use {ADM}::Closure as _N2;"),
+]
+HEADER_PORTABLE = (
+    "use crate::vm::linux_test_admission::{Binding, EndpointBinding};\n"
+    f"use {MOD}::{{EndpointProof, InstalledOwnerScope, OwnerChildProof, ScopeIdentity}};\nstruct _Fake;\n"
+)
+HEADER_LINUX = HEADER_PORTABLE + (
+    f"use {MOD}::{{AttemptKey, ChildClosureReceipt, ChildToken, InstalledIssuer}};\nuse {ADM}::ClosureEvidence;\n"
+)
+TRAIT_AND_CALL_PORTABLE = [
+    ("impl_scope_witness", {"E0603"}, "ScopeWitness", {"E0046"}, f"impl {MOD}::ScopeWitness for _Fake {{}}"),
+    ("impl_child_witness", {"E0603"}, "ChildWitness", {"E0046", "E0277"}, f"impl {MOD}::ChildWitness for _Fake {{}}"),
+    ("impl_endpoint_witness", {"E0603"}, "EndpointWitness", {"E0046"}, f"impl {MOD}::EndpointWitness for _Fake {{}}"),
+    ("call_attest_fabricated", {"E0624"}, "attest", {"E0277"}, "pub fn _m1(id: ScopeIdentity) { let _ = InstalledOwnerScope::attest(&id); }"),
+    ("call_child_observe", {"E0624"}, "observe", {"E0277"}, "pub fn _m2(b: &Binding) { let _ = OwnerChildProof::observe(b, &()); }"),
+    ("call_endpoint_observe", {"E0624"}, "observe", {"E0277"}, "pub fn _m3(b: &Binding, e: EndpointBinding) { let _ = EndpointProof::observe(b, e, None::<&()>, &()); }"),
+    ("scope_tuple_ctor", {"E0423"}, "InstalledOwnerScope", set(), "pub fn _m4(id: ScopeIdentity) -> InstalledOwnerScope { InstalledOwnerScope(id) }"),
+    ("scope_tuple_field", {"E0616"}, "0", set(), "pub fn _m5(s: InstalledOwnerScope) { let _ = s.0; }"),
+]
+TRAIT_AND_CALL_LINUX = [
+    ("open_installed_fabricated_scope", {"E0308"}, "id", set(), "pub fn _m6(id: ScopeIdentity) { let _ = InstalledIssuer::open_installed(id); }"),
+    ("issuer_test_ctor_absent", {"E0599"}, "from_parts", set(), "pub fn _m7() { let _ = InstalledIssuer::from_parts; }"),
+    ("receipt_ctor_private", {"E0624"}, "new", set(), "pub fn _m8() { let _ = ChildClosureReceipt::new; }"),
+    ("receipt_test_ctor_absent", {"E0599"}, "fixture", set(), "pub fn _m9() { let _ = ChildClosureReceipt::fixture; }"),
+    # Tuple-privacy errors stop rustc before E0451, so they share this typeck-phase batch.
+    ("receipt_tuple_ctor", {"E0423"}, "ChildClosureReceipt", set(), "pub fn _s5(k: AttemptKey) -> ChildClosureReceipt { ChildClosureReceipt(k, [1; 16], loop {}, loop {}) }"),
+    ("receipt_tuple_field", {"E0616"}, "1", set(), "pub fn _s6(r: ChildClosureReceipt) -> [u8; 16] { r.1 }"),
+    ("closure_evidence_ctor", {"E0423"}, "ClosureEvidence", set(), "pub fn _s7() -> ClosureEvidence { ClosureEvidence(loop {}) }"),
+    ("closure_evidence_field", {"E0616"}, "0", set(), "pub fn _s8(e: ClosureEvidence) { let _ = e.0; }"),
+]
+STRUCT_PORTABLE = [
+    ("child_struct_ctor", {"E0451"}, "scope: loop {}", "pub fn _s1(c: OwnerChildProof) -> OwnerChildProof { OwnerChildProof { scope: loop {}, ..c } }"),
+    ("endpoint_struct_ctor", {"E0451"}, "scope: loop {}", "pub fn _s2(e: EndpointProof) -> EndpointProof { EndpointProof { scope: loop {}, ..e } }"),
+]
+STRUCT_LINUX = [
+    # Every issuer field has a private type; rustc adds a code-less same-line privacy error.
+    ("issuer_struct_private", {"E0451"}, "registry: loop {}", {None}, "pub fn _s3(i: InstalledIssuer) -> InstalledIssuer { InstalledIssuer { registry: loop {}, ..i } }"),
+    ("child_token_private", {"E0451"}, "identity: [0; 16]", "pub fn _s4(t: ChildToken) -> ChildToken { ChildToken { identity: [0; 16], ..t } }"),
+]
+WRAPPER_PY = f"""import json, os, subprocess, sys
+ALLOWED = {sorted(ALLOWED_ENV)!r}
+args = sys.argv[1:]
+for i in range(len(args) - 1):
+    if args[i] == "--crate-name" and args[i + 1] == "arxd" and "--crate-type" in args and "lib" in args and "--test" not in args:
+        env = {{k: os.environ[k] for k in ALLOWED if k in os.environ}}
+        with open(os.environ["ARX_CAPTURE_JSON"], "w", encoding="utf-8") as fh:
+            json.dump({{"argv": args, "env": env}}, fh)
+sys.exit(subprocess.call(args))
+"""
+
+
+def _reject_link(path: Path) -> None:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or (REPARSE_FLAG and (getattr(st, "st_file_attributes", 0) & REPARSE_FLAG)):
+        raise RuntimeError(f"refused symlink/reparse point in tracked tree: {path}")
+
+
+def _reject_ancestors(root: Path, rel: Path, checked: set[Path]) -> None:
+    cur = root
+    if cur not in checked:
+        _reject_link(cur)
+        checked.add(cur)
+    for part in rel.parts:
+        if part in ("", ".", ".."):
+            raise RuntimeError(f"refused unsafe tracked path: {rel}")
+        cur = cur / part
+        if cur not in checked:
+            _reject_link(cur)
+            checked.add(cur)
+
+
+def _copy_tracked(root: Path, dst: Path) -> None:
+    # Linux lib builds also `#[path]`-include crates/arxd/tests/support (C13 diagnostics).
+    specs = ["crates/arxd/src", "crates/arxd/tests/support", "packaging"]
+    proc = subprocess.run(["git", "ls-files", "-z", "--", *specs], cwd=root, capture_output=True, check=True)
+    checked: set[Path] = set()
+    for raw in proc.stdout.split(b"\0"):
+        if not raw:
+            continue
+        rel = Path(raw.decode("utf-8"))
+        if rel.is_absolute():
+            raise RuntimeError(f"refused absolute tracked path: {rel}")
+        _reject_ancestors(root, rel, checked)
+        src = root / rel
+        if not stat.S_ISREG(os.lstat(src).st_mode):
+            raise RuntimeError(f"refused non-regular tracked entry: {src}")
+        target = dst / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, target)
+
+
+def _span_excerpt(span: dict) -> str:
+    rows = span.get("text") or []
+    if len(rows) != 1:
+        return "\n".join(r.get("text", "") for r in rows)
+    cs = max(int(span.get("column_start", 1)) - 1, 0)
+    ce = max(int(span.get("column_end", cs + 1)) - 1, cs)
+    return rows[0].get("text", "")[cs:ce]
+
+
+def _parse_errors(stderr: str) -> list[dict]:
+    found = []
+    for line in stderr.splitlines():
+        if not line.strip():
+            continue
+        if not line.startswith("{"):
+            raise ValueError(f"non-JSON rustc output: {line[:120]!r}")
+        diag = json.loads(line)
+        if diag.get("$message_type", "diagnostic") != "diagnostic" or diag.get("level") != "error":
+            continue
+        if diag.get("message", "").startswith("aborting due to"):
+            continue
+        spans = [s for s in diag.get("spans", []) if s.get("is_primary")] or diag.get("spans", [])
+        found.append({
+            "code": (diag.get("code") or {}).get("code"),
+            "msg": diag.get("message", ""),
+            "files": [s.get("file_name", "") for s in spans],
+            "lines": {s.get("line_start") for s in spans if s.get("line_start")},
+            "spans": [_span_excerpt(s) for s in spans],
+        })
+    return found
+
+
+def _build_rustc_cmd(captured: list[str], lib_rs: Path, out_dir: Path) -> list[str]:
+    cmd, skip = [captured[0]], False
+    for arg in captured[1:]:
+        if skip:
+            skip = False
+            continue
+        if arg in ("--out-dir", "--error-format", "--json"):
+            skip = True
+            continue
+        if arg.startswith(("--emit=", "--error-format=", "--json=")):
+            continue
+        cmd.append(str(lib_rs) if arg.replace("\\", "/").endswith("crates/arxd/src/lib.rs") else arg)
+    cmd.extend(["--out-dir", str(out_dir), "--emit=metadata", "--error-format=json"])
+    return cmd
+
+
+class LinuxOwnerCustodyCompilerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory(prefix="arx-custody-probe-")
+        scratch = Path(cls._tmp.name)
+        _copy_tracked(ROOT, scratch)
+        cls.lib_rs = scratch / "crates" / "arxd" / "src" / "lib.rs"
+        cls.probe_rs = scratch / "crates" / "arxd" / "src" / "vm" / "_custody_probe.rs"
+        vm_mod = scratch / "crates" / "arxd" / "src" / "vm" / "mod.rs"
+        vm_mod.write_text(vm_mod.read_text(encoding="utf-8") + "\nmod _custody_probe;\n", encoding="utf-8")
+        cls.out_dir = scratch / "out"
+        cls.out_dir.mkdir()
+        wrapper_py = scratch / "capture.py"
+        wrapper_py.write_text(WRAPPER_PY, encoding="utf-8")
+        wrapper = scratch / ("capture.cmd" if os.name == "nt" else "capture.sh")
+        if os.name == "nt":
+            wrapper.write_text(f'@"{sys.executable}" -I -B "{wrapper_py}" %*\r\n', encoding="utf-8")
+        else:
+            wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I -B "{wrapper_py}" "$@"\n', encoding="utf-8")
+            wrapper.chmod(0o700)
+        capture_json = scratch / "captured.json"
+        env = {k: os.environ[k] for k in ALLOWED_ENV if k in os.environ}
+        env.update({"RUSTC_WORKSPACE_WRAPPER": str(wrapper), "ARX_CAPTURE_JSON": str(capture_json), "CARGO_INCREMENTAL": "0"})
+        proc = subprocess.run(
+            ["cargo", "rustc", "--locked", "--jobs", "1", "-p", "arxd", "--lib", "--", "--emit=metadata"],
+            cwd=ROOT, env=env, capture_output=True, text=True, check=False,
+        )
+        if proc.returncode != 0 or not capture_json.is_file():
+            raise RuntimeError(f"failed to capture arxd rustc invocation:\n{proc.stderr}")
+        data = json.loads(capture_json.read_text(encoding="utf-8"))
+        if set(data["env"]) - ALLOWED_ENV:
+            raise RuntimeError(f"unexpected non-allowlisted env keys: {set(data['env']) - ALLOWED_ENV}")
+        cls.rustc_cmd, cls.rustc_env = _build_rustc_cmd(data["argv"], cls.lib_rs, cls.out_dir), data["env"]
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    def _compile_probe(self, source: str) -> tuple[int, list[dict]]:
+        self.probe_rs.write_text(source, encoding="utf-8")
+        proc = subprocess.run(self.rustc_cmd, cwd=ROOT, env=self.rustc_env, capture_output=True, text=True, check=False)
+        return proc.returncode, _parse_errors(proc.stderr)
+
+    def _assert_negative_batch(self, header: str, cases: list[tuple]) -> None:
+        base_line = header.count("\n")
+        status, errs = self._compile_probe(header + "\n".join(c[-1] for c in cases) + "\n")
+        self.assertNotEqual(status, 0, "negative batch unexpectedly compiled")
+        self.assertTrue(errs, "negative batch failed without structured diagnostics")
+        for d in errs:
+            self.assertTrue(bool(d["files"]) and all(f.endswith("_custody_probe.rs") for f in d["files"]), f"error outside probe: {d}")
+        matched: set[int] = set()
+        for idx, case in enumerate(cases, start=1):
+            name, codes, expected_span = case[0], case[1], case[2]
+            extra = case[3] if len(case) == 5 else set()
+            line_no = base_line + idx
+            with self.subTest(case=name):
+                hits = [i for i, d in enumerate(errs) if d["code"] in codes and d["lines"] == {line_no} and expected_span in d["spans"]]
+                self.assertTrue(hits, f"{name} (line {line_no}): expected {codes} span {expected_span!r}, got {errs}")
+                matched.update(hits)
+                matched.update(i for i, d in enumerate(errs) if d["code"] in extra and d["lines"] == {line_no})
+        self.assertEqual([d for i, d in enumerate(errs) if i not in matched], [], "unexpected extra compiler errors")
+
+    def test_positive_vm_sibling_uses_opaque_proofs(self) -> None:
+        self.assertEqual(self._compile_probe(POSITIVE_LINUX if IS_LINUX_X64 else POSITIVE_PORTABLE), (0, []))
+
+    def test_negative_vm_sibling_cannot_import_private_witnesses_or_fixtures(self) -> None:
+        self._assert_negative_batch("", IMPORT_PORTABLE + (IMPORT_LINUX if IS_LINUX_X64 else []))
+
+    def test_negative_vm_sibling_cannot_impl_witnesses_or_call_fabricated_issuers(self) -> None:
+        self._assert_negative_batch(HEADER_LINUX if IS_LINUX_X64 else HEADER_PORTABLE, TRAIT_AND_CALL_PORTABLE + (TRAIT_AND_CALL_LINUX if IS_LINUX_X64 else []))
+
+    def test_negative_vm_sibling_cannot_construct_proof_or_issuer_structs(self) -> None:
+        self._assert_negative_batch(HEADER_LINUX if IS_LINUX_X64 else HEADER_PORTABLE, STRUCT_PORTABLE + (STRUCT_LINUX if IS_LINUX_X64 else []))
+
+
+if __name__ == "__main__":
+    unittest.main()

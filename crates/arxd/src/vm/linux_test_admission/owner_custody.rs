@@ -1,8 +1,9 @@
 //! Installing-owner provenance for the dormant Linux TEST admission path.
 //!
-//! Issuance is private to this module and its descendants. An installed
-//! issuer must live here and own the protected enrollment and kernel handles.
-//! Other VM modules can consume proofs. This slice registers no issuer.
+//! Issuance is private to this module and its descendants. The production
+//! native issuer lives in private `native` and owns the protected enrollment
+//! and kernel handles. Other VM modules can consume proofs. This slice keeps
+//! registration dormant.
 #![forbid(unsafe_code)]
 
 use super::{
@@ -264,3 +265,22 @@ impl EndpointProof {
 
 #[cfg(test)]
 pub(in crate::vm) mod fixtures;
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+mod native;
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(in crate::vm) use native::{
+    AttemptKey, ChildClosureReceipt, ChildToken, EndpointObservationStage, InstalledIssuer,
+    SpawnPolicy,
+};
