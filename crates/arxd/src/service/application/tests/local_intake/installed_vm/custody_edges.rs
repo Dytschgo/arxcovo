@@ -260,11 +260,11 @@ fn seed_settled_outbox_batch(
 #[tokio::test]
 async fn expiry_scheduler_does_not_mutate_other_enrollments_due_rows() {
     let dir = private_temp();
-    let vm_dir = dir.path().join("vm");
-    std::fs::create_dir_all(&vm_dir).unwrap();
+    // `private_temp()` is already owner-only; a fresh subdirectory would take the umask mode.
+    let vm_dir = dir.path();
     let effects = Arc::new(ControlledEffects::new(0x94));
     let clock = crate::service::linux_test_installed::runtime::InstalledClock(effects.clone());
-    let controller = VmController::open(&vm_dir, VmPolicy::default(), clock).unwrap();
+    let controller = VmController::open(vm_dir, VmPolicy::default(), clock).unwrap();
 
     let scope_a = controller
         .installed_ensure_enrollment(&EnrollmentInput {

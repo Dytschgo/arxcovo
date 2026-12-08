@@ -462,11 +462,11 @@ fn watchdog_terminates_deliberately_stalled_child() {
 #[tokio::test]
 async fn affirmative_boot_delivery_state_and_dormant_effects_fail_closed() {
     let dir = private_temp();
-    let vm_dir = dir.path().join("vm");
-    std::fs::create_dir_all(&vm_dir).unwrap();
+    // `private_temp()` is already owner-only; a fresh subdirectory would take the umask mode.
+    let vm_dir = dir.path();
     let effects = Arc::new(ControlledEffects::new(0xa6));
     let clock = crate::service::linux_test_installed::runtime::InstalledClock(effects.clone());
-    let controller = VmController::open(&vm_dir, VmPolicy::default(), clock).unwrap();
+    let controller = VmController::open(vm_dir, VmPolicy::default(), clock).unwrap();
     let scope = controller
         .installed_ensure_enrollment(&EnrollmentInput {
             principal: PRINCIPAL,

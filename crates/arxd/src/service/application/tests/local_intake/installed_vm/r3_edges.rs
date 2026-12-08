@@ -568,11 +568,11 @@ fn read_retry_high_water(vm_dir: &Path) -> i64 {
 #[tokio::test]
 async fn fail_closed_missing_allocation_and_fenced_operation_high_water() {
     let dir = private_temp();
-    let vm_dir = dir.path().join("vm");
-    std::fs::create_dir_all(&vm_dir).unwrap();
+    // `private_temp()` is already owner-only; a fresh subdirectory would take the umask mode.
+    let vm_dir = dir.path();
     let effects = Arc::new(ControlledEffects::new(0xb6));
     let clock = crate::service::linux_test_installed::runtime::InstalledClock(effects.clone());
-    let controller = VmController::open(&vm_dir, VmPolicy::default(), clock).unwrap();
+    let controller = VmController::open(vm_dir, VmPolicy::default(), clock).unwrap();
     let scope = controller
         .installed_ensure_enrollment(&EnrollmentInput {
             principal: PRINCIPAL,
@@ -592,8 +592,7 @@ async fn fail_closed_missing_allocation_and_fenced_operation_high_water() {
     let op_id = [0xc9u8; 16];
     let exp_op_id = [0xcau8; 16];
     let now_ms = i64::try_from(START_UTC_MS).unwrap();
-    let act_id =
-        seed_missing_alloc_and_expired_op(&vm_dir, &scope, vm_id, op_id, exp_op_id, now_ms);
+    let act_id = seed_missing_alloc_and_expired_op(vm_dir, &scope, vm_id, op_id, exp_op_id, now_ms);
 
     assert!(
         controller
@@ -616,7 +615,7 @@ async fn fail_closed_missing_allocation_and_fenced_operation_high_water() {
         "installed_complete_recovery must fail closed when prepared allocation is absent"
     );
 
-    let floor_before = read_retry_high_water(&vm_dir);
+    let floor_before = read_retry_high_water(vm_dir);
     assert!(floor_before < now_ms);
     let fenced = controller
         .installed_operation(&scope, exp_op_id, || -> std::result::Result<(), Refusal> {
@@ -625,7 +624,7 @@ async fn fail_closed_missing_allocation_and_fenced_operation_high_water() {
         .unwrap();
     assert_eq!(fenced, Err(Refusal::QualificationMissing));
     assert_eq!(
-        read_retry_high_water(&vm_dir),
+        read_retry_high_water(vm_dir),
         floor_before,
         "fenced vm_operation lookup must never mutate retry clock high-water mark"
     );
@@ -635,5 +634,5 @@ async fn fail_closed_missing_allocation_and_fenced_operation_high_water() {
         })
         .unwrap();
     assert_eq!(unfenced, Err(Refusal::NotFound));
-    assert_eq!(read_retry_high_water(&vm_dir), now_ms);
+    assert_eq!(read_retry_high_water(vm_dir), now_ms);
 }
