@@ -311,6 +311,8 @@ fn validate_for_rejects_residue_drift() {
     assert_eq!(late, DENY);
     let unchanged = ledger.read_attempt(&sample_reserve(0x13, &fx.auth).query, &fx.auth);
     assert_eq!(unchanged.unwrap().unwrap().phase, AttemptPhase::StopIntent);
+    // Fresh facts: the drift loop and the sleep above spent the earlier ones' window.
+    let (leaf, transports) = facts(&rec, Some(CHILD), 1);
     let closed = close(good, leaf, transports).unwrap();
     assert_eq!(closed.phase, AttemptPhase::Closed);
     let done = tr(

@@ -47,14 +47,10 @@ fn graceful_quiesce_never_signals_and_stays_unconfirmed_while_the_child_lives() 
     let rec = rig.record();
     assert_eq!(rec.phase, AttemptPhase::StopIntent);
     assert_eq!(rec.stop_route, Some(Route::Graceful));
-    // The child was never signalled: it is still unreaped and live.
+    // The child was never signalled: a bounded probe still finds it live.
     assert!(rig.with(|e| e.receipt.is_none()));
-    assert!(
-        rig.fx
-            .issuer
-            .wait_and_retire(rig.key, std::time::Instant::now())
-            .is_err()
-    );
+    let probe = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    assert!(rig.fx.issuer.wait_and_retire(rig.key, probe).is_err());
     kill(&rig);
 }
 
@@ -169,7 +165,7 @@ fn a_child_reaped_elsewhere_gives_no_receipt_and_keeps_the_charge() {
     let child = rig.born("30");
     rig.drains();
     set_leaf(&rig.leaf_dir(), &[]);
-    // Another reaper retires the original child first (ECHILD for us).
+    // Another reaper retires the original child first: no registered entry remains.
     kill(&rig);
     let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while rig.fx.issuer.wait_and_retire(rig.key, until).is_err() {

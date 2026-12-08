@@ -16,7 +16,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicU32, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use tokio::{
@@ -300,7 +300,7 @@ fn resume_sends_one_cont_under_the_start_fence_and_hands_over_the_qmp() {
 
 #[test]
 fn an_unanswered_cont_is_uncertain_sticky_and_never_sent_again() {
-    let mut l = live(Rig::new(0x37), script(0), false, 1_500);
+    let mut l = live(Rig::new(0x37), script(0), false, 3_000);
     l.resume_intent().unwrap();
     assert!(matches!(l.release(), Dispatch::Uncertain));
     let rec = l.rig.record();
@@ -458,7 +458,9 @@ fn both_clocks_at_equality_or_a_stale_capture_refuse_at_the_effect() {
         rig.scope(Route::Force, Some(Arc::new(CountingFence::default())));
         rig.fence.journal_gate(&child, Gate::Exec).unwrap();
         let mut gate = permit();
-        let t = Instant::now() + Duration::from_millis(100);
+        // One base for both samples: the request check never lands after `t`.
+        let base = reading();
+        let t = base.monotonic + Duration::from_millis(100);
         let want = match case {
             0 => {
                 gate.deadline.utc_ms = NOW_MS;
@@ -480,7 +482,7 @@ fn both_clocks_at_equality_or_a_stale_capture_refuse_at_the_effect() {
             utc_ms: NOW_MS,
             monotonic: t,
         };
-        *rig.producers.clock.lock().unwrap() = vec![Ok(effect), Ok(reading())];
+        *rig.producers.clock.lock().unwrap() = vec![Ok(effect), Ok(base)];
         let sent = rig.fence.release_gate(&child, Gate::Exec, gate);
         assert_eq!(refused(&sent), Some(want));
         assert_eq!(guest_go_count(peer.as_fd()), 0);

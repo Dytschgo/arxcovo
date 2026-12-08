@@ -42,11 +42,19 @@ pub(super) fn make_authority(epoch: i64, binding: [u8; 32]) -> LedgerAuthority {
     }
 }
 
+/// A nonzero id unique per `(base, salt)`: the salt lives in byte 0, so no
+/// `u8` sum can overflow (debug builds panic) or wrap to zero or alias.
+fn salted(base: u8, salt: u8) -> Id {
+    let mut id = [base; 16];
+    id[0] = salt;
+    id
+}
+
 pub(super) fn sample_reserve(salt: u8, auth: &LedgerAuthority) -> ReserveAttempt {
     let scope = auth.scope.identity();
-    let (vm_id, generation, claim) = ([0x20 + salt; 16], [0x30 + salt; 16], [0x40 + salt; 16]);
-    let (boot_id, operation, boot_nonce) =
-        ([0x50 + salt; 16], [0x60 + salt; 16], [0x70 + salt; 16]);
+    let id = |base| salted(base, salt);
+    let (vm_id, generation, claim) = (id(0x20), id(0x30), id(0x40));
+    let (boot_id, operation, boot_nonce) = (id(0x50), id(0x60), id(0x70));
     let query = ReplayQuery {
         installation: INSTALLATION,
         principal: PRINCIPAL.to_owned(),
@@ -79,13 +87,13 @@ pub(super) fn sample_reserve(salt: u8, auth: &LedgerAuthority) -> ReserveAttempt
                 operation,
                 activity: 42 + i64::from(salt),
                 boot: boot_id,
-                worker: [0x80 + salt; 16],
-                transport: [0x90 + salt; 16],
+                worker: id(0x80),
+                transport: id(0x90),
             },
         },
         leaf: FileIdentity {
             volume: 9,
-            file: [0xa0 + salt; 16],
+            file: id(0xa0),
         },
         charge: ResourceCharge {
             vcpus: 2,
@@ -95,8 +103,8 @@ pub(super) fn sample_reserve(salt: u8, auth: &LedgerAuthority) -> ReserveAttempt
             inodes: 4,
         },
         endpoints: EndpointBinding {
-            monitor: [0xb0 + salt; 16],
-            guest: [0xc0 + salt; 16],
+            monitor: id(0xb0),
+            guest: id(0xc0),
         },
     }
 }
@@ -119,7 +127,7 @@ pub(super) fn seed_origin(store: &VmStore, req: &mut ReserveAttempt, salt: u8) {
     // `s.anchor = vm.owner` admit no second scope; the singleton allocation is replaced.
     let scope_id = [0x31u8; 16];
     let tid = [0x99u8; 16];
-    let (disk_key, vars_key) = ([0x55 + salt; 16], [0x65 + salt; 16]);
+    let (disk_key, vars_key) = (salted(0x55, salt), salted(0x65, salt));
     let run_act = store
         .transact(|db| {
             db.execute(
@@ -156,13 +164,13 @@ pub(super) fn seed_origin(store: &VmStore, req: &mut ReserveAttempt, salt: u8) {
                 "INSERT INTO linux_test_clone_origin
                  (generation,activity_id,operation,principal,request_key,scope_id,template,golden,disk_key,vars_key,persistent,staging,images,disk_size,vars_size,disk_pin,vars_pin,seed_size,seed_pin)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,4096,1024,2048,1024,512,?11,?12,64,?13)",
-                params![vm.generation, prep_act, req.prep_operation, req.query.principal, [0x71 + salt; 16], scope_id, tid, [0x98u8; 16], disk_key, vars_key, [0x11u8; 32], [0x22u8; 32], [0x33u8; 32]],
+                params![vm.generation, prep_act, req.prep_operation, req.query.principal, salted(0x71, salt), scope_id, tid, [0x98u8; 16], disk_key, vars_key, [0x11u8; 32], [0x22u8; 32], [0x33u8; 32]],
             )?;
             let r_act = crate::store::vm::activity(db, &req.query.principal, vm.vm_id, Action::Start, NOW_MS)?;
             db.execute(
                 "INSERT INTO vm_operations (principal,request_key,operation_id,vm,action,activity_id,valid_through_ms,status,binding_kind,subject_id)
                  VALUES (?1,?2,?3,?4,3,?5,?6,0,'vm',?4)",
-                params![req.query.principal, [0x72 + salt; 16], req.run_epoch.request.operation, vm.vm_id, r_act, NOW_MS + 60_000],
+                params![req.query.principal, salted(0x72, salt), req.run_epoch.request.operation, vm.vm_id, r_act, NOW_MS + 60_000],
             )?;
             db.execute(
                 "INSERT OR REPLACE INTO linux_test_run_v1 (scope_id,epoch,operation,activity,boot,worker,transport,release_owner)
@@ -226,6 +234,20 @@ pub(super) fn to_running(birth: Id) -> Vec<T> {
         T::ResumeIntent,
         T::RunningConfirmed,
     ]
+}
+
+#[test]
+fn salted_fixture_ids_are_nonzero_and_distinct_for_every_salt() {
+    let bases = [
+        0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0x55, 0x65, 0x71, 0x72,
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for salt in 0..=u8::MAX {
+        for base in bases {
+            let id = salted(base, salt);
+            assert!(id != [0; 16] && seen.insert(id));
+        }
+    }
 }
 
 #[test]
