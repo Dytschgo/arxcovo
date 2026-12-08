@@ -23,9 +23,9 @@ use crate::{
         VmPolicy,
         linux_bootstrap::channel::guarded_tests::guest_go,
         linux_test_admission::{
-            Binding, BootSubject, Check, ClockReading, Disposition, FileIdentity, GuestAck,
-            Hierarchy, HostSample, Id, Idle, LinuxFence, Owner, Refusal, Result, Scope, ScopeRole,
-            Sharing, Stamp, StorageSample, TimePair, VerityRole,
+            AdmissionError, Binding, BootSubject, Check, ClockReading, Disposition, FileIdentity,
+            GuestAck, Hierarchy, HostSample, Id, Idle, LinuxFence, Owner, Refusal, Result, Scope,
+            ScopeRole, Sharing, Stamp, StorageSample, TimePair, VerityRole,
             native::{
                 AttemptRecord, AttemptTransition as T, CgroupRootCandidate, GuestJournal,
                 GuestMediaSource, GuestProducers, LedgerAuthority, LocalGuestJournal,
@@ -213,16 +213,27 @@ pub(in crate::vm) struct Rig {
     pub(in crate::vm) rev0: i64,
 }
 
+fn local(store: Arc<dyn VmStoreHandle>) -> Arc<dyn GuestJournal> {
+    Arc::new(LocalGuestJournal::new(store).unwrap())
+}
+
 impl Rig {
     pub(in crate::vm) fn new(salt: u8) -> Self {
-        Self::with_journal(salt, |store| {
-            Arc::new(LocalGuestJournal::new(store).unwrap())
-        })
+        Self::build(salt, local, true)
     }
 
     pub(in crate::vm) fn with_journal(
         salt: u8,
         journal: impl FnOnce(Arc<dyn VmStoreHandle>) -> Arc<dyn GuestJournal>,
+    ) -> Self {
+        Self::build(salt, journal, true)
+    }
+
+    /// The registered entry before any reservation (no record).
+    fn build(
+        salt: u8,
+        journal: impl FnOnce(Arc<dyn VmStoreHandle>) -> Arc<dyn GuestJournal>,
+        reserve: bool,
     ) -> Self {
         let (store_dir, cg, fx) = (private_temp(), tempfile::tempdir().unwrap(), fixture());
         fs::create_dir(cg.path().join("leaf")).unwrap();
@@ -248,7 +259,7 @@ impl Rig {
         req.endpoints = fx.issuer.derive_endpoints(&binding).unwrap();
         let handle: Arc<dyn VmStoreHandle> = store.clone();
         let journal = journal(handle);
-        let rec = journal.reserve(&req, &auth).unwrap();
+        let rec = reserve.then(|| journal.reserve(&req, &auth).unwrap());
         let clock = Mutex::new(Vec::new());
         let producers = Arc::new(Producers {
             binding: binding.clone(),
@@ -265,7 +276,7 @@ impl Rig {
         };
         let mut fence = NativeLinuxFence::open(parts.clone()).unwrap();
         let mut entry = GuestEntry::new(binding, req.query.clone(), req.endpoints, leaf);
-        entry.record = Some((rec.operation_id(), rec.revision));
+        entry.record = rec.as_ref().map(|r| (r.operation_id(), r.revision));
         let key = entry.key();
         fence.register(entry).unwrap();
         Self {
@@ -278,7 +289,7 @@ impl Rig {
             fence,
             key,
             auth,
-            rev0: rec.revision,
+            rev0: rec.map_or(0, |r| r.revision),
         }
     }
 
@@ -444,6 +455,41 @@ fn replay_finds_the_reserved_attempt_and_never_prepares_twice() {
     let mut foreign = NativeLinuxFence::open(parts).unwrap();
     let refused = foreign.prior_disposition(b.owner, &b.subject);
     assert_eq!(refused.err(), Some(Refusal::Binding));
+}
+
+#[test]
+fn two_contenders_for_the_last_slot_leave_exactly_one_durable_charge() {
+    let rig = Rig::build(0x07, local, false);
+    let b = rig.binding();
+    rig.scope(ReleaseRouteKind::Force, None);
+    let shared = Arc::clone(&rig.fence.shared);
+    let mut mine = NativeLinuxFence::attach(rig.parts.clone(), shared).unwrap();
+    mine.select(rig.key);
+    // A second custody (its own registry) holds the same attempt.
+    let mut rival = NativeLinuxFence::open(rig.parts.clone()).unwrap();
+    let leaf = GuestLeaf::fake(File::open(rig.cg.path()).unwrap(), "leaf").unwrap();
+    let (query, ends) = (rig.producers.req.query.clone(), rig.producers.req.endpoints);
+    rival
+        .register(GuestEntry::new(b.clone(), query, ends, leaf))
+        .unwrap();
+    rival.scope_request(rig.fence.request());
+    let gate = std::sync::Barrier::new(2);
+    let race = |mut fence: NativeLinuxFence| {
+        gate.wait();
+        fence.reserve(&b).is_ok()
+    };
+    let won = std::thread::scope(|s| {
+        let (a, c) = (s.spawn(|| race(mine)), s.spawn(|| race(rival)));
+        [a.join().unwrap(), c.join().unwrap()]
+    });
+    assert_eq!(won.iter().filter(|w| **w).count(), 1);
+    let charge = rig.parts.journal.active_charge(INSTALLATION, &rig.auth);
+    assert_eq!(charge.unwrap().unwrap().charge, rig.producers.req.charge);
+    // A different subject with a valid origin finds the slot taken.
+    let mut other = sample_reserve(0x08, &rig.auth);
+    seed_origin(&rig.store, &mut other, 0x08);
+    let busy = rig.parts.journal.reserve(&other, &rig.auth).err();
+    assert_eq!(busy, Some(AdmissionError::Refused(Refusal::Ledger)));
 }
 
 #[test]

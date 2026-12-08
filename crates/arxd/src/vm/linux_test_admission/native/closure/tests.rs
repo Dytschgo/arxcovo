@@ -251,6 +251,8 @@ fn reaped_seal_requires_leaf_observed_with_that_receipt() {
     );
 }
 
+type Drift<'a> = dyn Fn(&mut LeafEmptyEvidence, &mut TransportsRetired) + 'a;
+
 #[test]
 fn validate_for_rejects_residue_drift() {
     let fx = fixture();
@@ -280,7 +282,6 @@ fn validate_for_rejects_residue_drift() {
         assert_eq!(close(ev, l, t), DENY);
     }
     let (leaf, transports) = facts(&rec, Some(CHILD), 1);
-    type Drift<'a> = dyn Fn(&mut LeafEmptyEvidence, &mut TransportsRetired) + 'a;
     let drift: [&Drift<'_>; 7] = [
         &|l, _| l.observer = bad,
         &|l, _| l.boot = bad,

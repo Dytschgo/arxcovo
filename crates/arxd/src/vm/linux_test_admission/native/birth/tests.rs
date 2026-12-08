@@ -11,15 +11,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustix::process::getpid;
+use rustix::process::{PidfdFlags, getpid, pidfd_open};
 
+use super::super::{
+    AttemptPhase, AttemptTransition as T, ReleaseRouteKind as Route,
+    evidence::GuestLeaf,
+    fence::{Placement, tests::Rig},
+};
 use super::{
-    BirthPlan, GuestMedia, GuestPipes, LeafMembership, SpawnOutcome, classify_leaf, clone_staged,
-    owner_ids, prepare, wire_binding,
+    BirthPlan, GuestMedia, GuestPipes, LeafMembership, SpawnOutcome, UncertainSpawn, cgn,
+    classify_leaf, clone_staged, owner_ids, prepare, wire_binding,
 };
 use crate::vm::{
     linux_bootstrap::manifest::Layout,
-    linux_test_admission::{Refusal, owner_custody::AttemptKey, tests::make_binding},
+    linux_cgroup_controls::directory_key,
+    linux_cgroup_spawn::{Access, RemapEntry, RemapPlan, WaitOutcome},
+    linux_test_admission::{
+        LinuxFence, Refusal, StopProof, owner_custody::AttemptKey, tests::make_binding,
+    },
 };
 
 fn media(dir: &Path, golden: bool, alias: bool) -> GuestMedia {
@@ -163,4 +172,115 @@ fn leaf_classifier_is_bounded_and_never_reports_an_anomaly_as_empty() {
     ] {
         assert!(foreign(&dir, Some(42)));
     }
+}
+
+#[test]
+fn an_uncertain_spawn_is_published_before_return_and_keeps_its_charge() {
+    for with_pidfd in [false, true] {
+        let mut rig = Rig::new(0x51 + u8::from(with_pidfd));
+        rig.commit(vec![T::LeafConfigured, T::SpawnIntent]);
+        let dir = temp();
+        let prepared = staged(dir.path(), false, false).unwrap();
+        let launcher = File::open(dir.path().join("launcher")).unwrap();
+        let pidfd = with_pidfd.then(|| pidfd_open(getpid(), PidfdFlags::empty()).unwrap());
+        let uncertain = UncertainSpawn {
+            attempt: rig.key.spawn_attempt_id(),
+            reported_pid: -1,
+            pidfd,
+            error: io::Error::other("clone3 result unknown"),
+        };
+        rig.with(|e| e.placement = Placement::Uncertain(uncertain));
+        rig.scope(Route::Force, None);
+        let (request, b) = (rig.fence.request().unwrap(), rig.binding());
+        let born = rig.with(|e| {
+            let staged = prepared.staged;
+            rig.fence.finish_birth(e, staged, &b, &launcher, &request)
+        });
+        assert_eq!(born.err(), Some(Refusal::CleanupUnconfirmed));
+        // Published in the registry (with its drains) before the return.
+        let kept = |e: &mut super::GuestEntry| match &e.placement {
+            Placement::Uncertain(u) => u.pidfd.is_some() == with_pidfd && e.pipes.is_some(),
+            _ => false,
+        };
+        assert!(rig.with(kept));
+        let rec = rig.record();
+        assert!(rec.phase == AttemptPhase::BirthUncertain && rec.sticky_charge);
+        // Nothing can attribute it, so containment refuses and the charge stays.
+        let proof = rig.fence.quiesce(&b, None);
+        assert!(matches!(proof, StopProof::Unconfirmed));
+        assert!(rig.record().sticky_charge);
+    }
+}
+
+/// `sleep 30` as a prepared exec with explicit `/dev/null` stdio.
+fn sleep_exec() -> cgn::PreparedExec {
+    let bin = ["/bin/sleep", "/usr/bin/sleep"];
+    let bin = *bin.iter().find(|bin| Path::new(bin).exists()).unwrap();
+    let null = |w: bool| File::options().read(!w).write(w).open("/dev/null").unwrap();
+    let entry = |destination, access| RemapEntry {
+        destination,
+        access,
+    };
+    let entries = [
+        entry(0, Access::Read),
+        entry(1, Access::Write),
+        entry(2, Access::Write),
+    ];
+    let (exe, plan) = (File::open(bin).unwrap(), RemapPlan::new(&entries).unwrap());
+    let argv = vec![CString::new(bin).unwrap(), CString::new("30").unwrap()];
+    let (input, output) = (null(false), null(true));
+    let fds = [input.as_fd(), output.as_fd(), output.as_fd()];
+    cgn::PreparedExec::new(exe.as_fd(), argv, Vec::new(), &plan, &fds).unwrap()
+}
+
+/// Real `CLONE_INTO_CGROUP` birth into a delegated cgroup2 leaf
+/// (**unverified on real hardware** until run on a delegated host). Run with
+/// `--ignored` and `ARX_GUEST_TEST_DELEGATION=<writable delegated cgroup2
+/// directory>`. ENOSYS/EPERM are printed as explicit skips, never passes.
+#[test]
+#[ignore = "needs a delegated cgroup2 subtree in ARX_GUEST_TEST_DELEGATION"]
+fn delegated_guest_birth_in_real_cgroup2() {
+    let Some(root) = std::env::var_os("ARX_GUEST_TEST_DELEGATION") else {
+        eprintln!("SKIP delegated_guest_birth_in_real_cgroup2: ARX_GUEST_TEST_DELEGATION unset");
+        return;
+    };
+    let name = format!("arx-guest-{}", std::process::id());
+    let path = Path::new(&root).join(&name);
+    fs::create_dir(&path).unwrap();
+    let identity = directory_key(&File::open(&path).unwrap()).unwrap().0;
+    let mut leaf = GuestLeaf::open(File::open(&root).unwrap(), &name, identity).unwrap();
+    let placement = leaf.placement().unwrap();
+    let mut child = match cgn::spawn(&placement, &sleep_exec(), [0x5a; 16]) {
+        SpawnOutcome::Created(child) => child,
+        SpawnOutcome::NeverCreated { error, .. }
+            if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) =>
+        {
+            eprintln!("SKIP delegated_guest_birth_in_real_cgroup2: {error}");
+            let _ = fs::remove_dir(&path);
+            return;
+        }
+        _ => panic!("the delegated birth was neither created nor a recorded skip"),
+    };
+    let pid = u32::try_from(child.pid().as_raw_nonzero().get()).unwrap();
+    assert_eq!(leaf.classify(Some(pid)).unwrap(), LeafMembership::Original);
+    // `cgroup.kill` only while the original child is the sole member.
+    leaf.kill(pid).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    let outcome = loop {
+        match child.wait(until).unwrap() {
+            WaitOutcome::Pending if Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            outcome => break outcome,
+        }
+    };
+    assert!(matches!(outcome, WaitOutcome::Killed(_)));
+    while leaf.classify(None).unwrap() != LeafMembership::Empty {
+        assert!(
+            Instant::now() < until,
+            "the killed child left the leaf populated"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(leaf.remove() && !path.exists());
 }
