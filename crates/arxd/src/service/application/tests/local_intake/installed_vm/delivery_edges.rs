@@ -7,6 +7,7 @@ use super::receipt_edges::{qualify_and_activate, run_installed_session};
 use super::reopen_edges::Driver;
 use super::*;
 use crate::service::owner_cli::linux_test::Request as ControlRequest;
+use crate::store::vm::installed_linux::{OutboxKind, OutboxState};
 use crate::vm::{Action, Status};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -139,6 +140,99 @@ async fn late_loss_scenario(new_incarnation: bool) {
 async fn late_witness_loss_leaves_successor_dispatchable() {
     late_loss_scenario(false).await;
     late_loss_scenario(true).await;
+}
+
+/// The create operation reads `Succeeded` as soon as publication commits, before its worker
+/// enrolls the clone in the F-1 journal. A caller that starts the VM inside that window must
+/// complete the exact published enrollment first: one dispatch, one readiness, no false
+/// `Interrupted` or custody fence, and the resumed create worker settles nothing twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_inside_create_enroll_window_enrolls_once_and_dispatches() {
+    let dir = private_temp();
+    let fx = Arc::new(ControlledEffects::new(0xe5));
+    let d = Driver::open(dir.path(), fx.clone(), Some(0x87)).await;
+    let enroll_rows = || {
+        let rows = d
+            .runtime
+            .controller
+            .installed_pending_outbox(&d.runtime.scope);
+        let rows = rows.unwrap().into_iter();
+        rows.filter(|row| row.kind == OutboxKind::Enroll)
+            .map(|row| (row.operation_id, row.state))
+            .collect::<Vec<_>>()
+    };
+
+    // Park the create worker between the VM DB publication and `sessions.enroll`.
+    let (entered, resume) = fx.park("after_create_publish");
+    let reply = Driver::reply();
+    let created = d
+        .runtime
+        .admit_create(&d.binding, d.digest, (TEMPLATE_ID, d.key(1), 120), &reply)
+        .unwrap()
+        .unwrap();
+    assert!(reply.finalize());
+    recv(&entered);
+    let done = d.terminal(created.0).await;
+    assert_eq!(done.state, Status::Succeeded, "{done:?}");
+    let vm = done.vm.unwrap();
+    assert_eq!(enroll_rows(), [(created.0, OutboxState::Dispatched)]);
+    let owned = d
+        .runtime
+        .controller
+        .installed_owned_vm(&d.runtime.scope, vm)
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(d.runtime.sessions.observe_optional(owned), Ok(None)),
+        "the parked worker has not enrolled the clone yet"
+    );
+
+    // An immediate Start enrolls the published clone itself and dispatches exactly once.
+    let start = d.submit(Action::Start, vm, 2).unwrap();
+    let started = d.terminal(start).await;
+    assert_eq!(started.state, Status::Succeeded, "{started:?}");
+    assert!(d.runtime.live_ready(vm));
+    assert_eq!(fx.counters.starts.load(Ordering::SeqCst), 1);
+    assert!(
+        enroll_rows().is_empty(),
+        "the dispatch settled the Enroll row"
+    );
+
+    // The resumed worker re-enrolls idempotently and leaves the settled row alone.
+    let settled_jobs = || async {
+        for _ in 0..20 {
+            d.runtime.reap_finished_jobs();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        d.runtime.tracked_job_count()
+    };
+    let with_parked_worker = settled_jobs().await;
+    resume.send(()).unwrap();
+    for _ in 0..500 {
+        d.runtime.reap_finished_jobs();
+        if d.runtime.tracked_job_count() < with_parked_worker {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        settled_jobs().await < with_parked_worker,
+        "the create worker finished"
+    );
+    assert!(enroll_rows().is_empty());
+    assert!(d.runtime.release.pending_inverse().is_none());
+    assert!(
+        d.runtime
+            .check_live_release_for(&d.binding, Some(d.digest))
+            .is_ok(),
+        "no custody latch"
+    );
+
+    // Public submission stays open: a Stop of the same boot still dispatches and settles.
+    let stop = d.submit(Action::Stop, vm, 3).unwrap();
+    assert_eq!(d.terminal(stop).await.state, Status::Succeeded);
+    assert_eq!(fx.counters.starts.load(Ordering::SeqCst), 1);
+    d.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

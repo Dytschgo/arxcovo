@@ -73,11 +73,11 @@ impl Driver {
         ReplyLifecycle::new(CancellationToken::new())
     }
 
-    fn key(&self, nonce: u64) -> RequestId {
+    pub(super) fn key(&self, nonce: u64) -> RequestId {
         RequestId::parse(&self.fx.request_key(nonce)).unwrap()
     }
 
-    /// Create a clone and wait until it is published, enrolled and stopped.
+    /// Create a clone and wait until its create operation succeeds (published and stopped).
     pub(super) async fn create(&self, nonce: u64) -> Id {
         let reply = Self::reply();
         let created = self
@@ -192,9 +192,12 @@ fn child_dir() -> PathBuf {
 fn expect_cut(name: &str, dir: &Path) {
     let test = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
     let exit = run_bounded_child(&test, dir, &[(DIR_ENV, dir.as_os_str())], CUT_LIMIT);
+    let log = || std::fs::read_to_string(dir.join("child.log")).unwrap_or_default();
     assert!(
         matches!(exit, ChildExit::Exited(Some(CUT_EXIT))),
-        "{name}: {exit:?}"
+        "{name}: {exit:?}
+{}",
+        log()
     );
 }
 
