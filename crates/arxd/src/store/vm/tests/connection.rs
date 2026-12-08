@@ -255,3 +255,148 @@ fn substituted_sqlite_main_refuses_before_reconciliation() {
         );
     }
 }
+
+/// Child half of the POSIX lock probe. A lock owned by this process never
+/// conflicts with itself, so a separate process must ask for the conflict.
+#[cfg(unix)]
+#[test]
+fn fcntl_probe_child() {
+    use rustix::{
+        fs::{FlockOperation, fcntl_lock},
+        io::Errno,
+    };
+    let (Some(path), Some(out)) = (
+        std::env::var_os("ARX_FCNTL_PROBE"),
+        std::env::var_os("ARX_FCNTL_PROBE_OUT"),
+    ) else {
+        return;
+    };
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let state = match fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => "free",
+        Err(Errno::AGAIN | Errno::ACCESS) => "held",
+        Err(error) => panic!("unexpected fcntl probe error: {error}"),
+    };
+    fs::write(out, state).unwrap();
+}
+
+/// Report whether another process can take a whole-file POSIX write lock.
+#[cfg(unix)]
+fn fcntl_probe(path: &Path, out: &Path) -> String {
+    let _ = fs::remove_file(out);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "store::vm::tests::fcntl_probe_child",
+            "--test-threads=1",
+        ])
+        .env("ARX_FCNTL_PROBE", path)
+        .env("ARX_FCNTL_PROBE_OUT", out)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "fcntl probe child failed: {status}");
+    // A missing file means the filter matched no probe, never a pass.
+    fs::read_to_string(out).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn custody_verification_keeps_the_process_fcntl_lock() -> Result<()> {
+    use rustix::fs::{FlockOperation, fcntl_lock};
+    let dir = private_temp();
+    let probe_dir = tempfile::tempdir()?;
+    let out = probe_dir.path().join("probe");
+    let (_db, custody) = open_custody_sqlite(dir.path(), "release")?;
+    let path = dir.path().join("release.sqlite3");
+    let writer = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+    fcntl_lock(&writer, FlockOperation::NonBlockingLockExclusive)?;
+    assert_eq!(fcntl_probe(&path, &out), "held");
+
+    custody.verify(dir.path(), "release")?;
+    assert_eq!(fcntl_probe(&path, &out), "held");
+
+    // The probe sees a dropped lock: opening and closing any second
+    // descriptor for the inode releases every lock this process holds.
+    drop(fs::File::open(&path)?);
+    assert_eq!(fcntl_probe(&path, &out), "free");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn vm_store_custody_check_inside_a_transaction_keeps_sqlite_locks() -> Result<()> {
+    let dir = private_temp();
+    let probe_dir = tempfile::tempdir()?;
+    let out = probe_dir.path().join("probe");
+    let path = dir.path().join("activity.sqlite3");
+    let store = VmStore::open(dir.path(), NOW)?;
+    assert_eq!(fcntl_probe(&path, &out), "free");
+    store.transact(|_| {
+        // BEGIN IMMEDIATE holds SQLite's RESERVED lock on the main database file.
+        assert_eq!(fcntl_probe(&path, &out), "held");
+        store.verify_custody(dir.path())?;
+        assert_eq!(fcntl_probe(&path, &out), "held");
+        Ok(())
+    })?;
+    assert_eq!(fcntl_probe(&path, &out), "free");
+    Ok(())
+}
+
+#[test]
+fn custody_verification_refuses_a_hard_link() -> Result<()> {
+    let dir = private_temp();
+    let (_db, custody) = open_custody_sqlite(dir.path(), "release")?;
+    custody.verify(dir.path(), "release")?;
+    let path = dir.path().join("release.sqlite3");
+    let linked = fs::hard_link(&path, dir.path().join("release-link.sqlite3")).is_ok();
+    // Windows may refuse the link while custody is held; Unix must allow it.
+    assert!(linked || cfg!(windows));
+    if linked {
+        assert!(custody.verify(dir.path(), "release").is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn custody_verification_refuses_a_replaced_file() -> Result<()> {
+    let dir = private_temp();
+    let (_db, custody) = open_custody_sqlite(dir.path(), "release")?;
+    let path = dir.path().join("release.sqlite3");
+    let renamed = fs::rename(&path, dir.path().join("release-aside.sqlite3")).is_ok();
+    // Windows custody handles deny replacement outright.
+    assert!(renamed || cfg!(windows));
+    if !renamed {
+        return Ok(());
+    }
+    drop(open_custody_sqlite(dir.path(), "fresh")?);
+    fs::rename(dir.path().join("fresh.sqlite3"), &path)?;
+    assert!(custody.verify(dir.path(), "release").is_err());
+    Ok(())
+}
+
+#[test]
+fn custody_verification_refuses_a_symlink_to_the_held_file() -> Result<()> {
+    let dir = private_temp();
+    let (_db, custody) = open_custody_sqlite(dir.path(), "release")?;
+    for name in ["lock", "sqlite3"] {
+        let target = dir.path().join(format!("release.{name}"));
+        let link = dir.path().join(format!("alias.{name}"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link)?;
+        // Unprivileged Windows accounts cannot create symbolic links.
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+            return Ok(());
+        }
+    }
+    // The link resolves to the held inode, so only an unfollowed check refuses it.
+    assert!(custody.verify(dir.path(), "alias").is_err());
+    custody.verify(dir.path(), "release")?;
+    Ok(())
+}
