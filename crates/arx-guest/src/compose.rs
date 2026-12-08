@@ -1261,4 +1261,7 @@ pub mod routing {
             }
         }
     }
+
+    #[cfg(test)]
+    mod ingress_tests;
 }

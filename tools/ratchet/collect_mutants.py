@@ -41,6 +41,7 @@ COMPOSE_WIRE = "crates/arx-guest/src/compose/wire.rs"
 COMPOSE_ENGINE = "crates/arx-guest/src/compose/engine.rs"
 COMPOSE_SECRETS = "crates/arx-guest/src/compose/service/secrets.rs"
 COMPOSE_BACKUP = "crates/arx-guest/src/compose_backup.rs"
+COMPOSE_ROUTING = "crates/arx-guest/src/compose.rs"
 GUEST_PROTOCOL = "crates/arx-guest/src/protocol.rs"
 GUEST_SESSION = "crates/arx-guest/src/session.rs"
 GUEST_STATIC_ORIGIN = "crates/arx-guest/src/static_origin.rs"
@@ -832,6 +833,23 @@ SCOPES = {
                       r"98:50: replace \|\| with && in is_db_basename)$",
         "covers": "Guest SQLite backup database basename and volume slot names, 16 KiB chunk count and "
                   "length math, and real-directory, no-follow regular-file and disjoint-directory guards",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
+    "guest-compose-routing-ingress": {
+        "package": "arx-guest",
+        "files": [COMPOSE_ROUTING],
+        "tests": [],
+        "lib_tests": "compose::routing::ingress_tests::",
+        # Routing table construction, route validation and nginx rendering stay
+        # for a sibling scope; the Host, header and range models are test-only.
+        "include_re": mutation_labels(
+            COMPOSE_ROUTING,
+            "routing::is_exact_hostname|routing::in_zone|routing::share_enrolled_zone|"
+            "routing::is_service_name|routing::apply_nginx_config",
+        ),
+        "covers": "Compose ingress hostname, zone and service name rules, and atomic nginx stage, "
+                  "validate, activate, reload and rollback",
         "shards": 4,
         "platform": WINDOWS,
     },
