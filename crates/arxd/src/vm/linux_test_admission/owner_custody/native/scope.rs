@@ -255,8 +255,13 @@ fn file_id(st: &fs::Stat) -> FileIdentity {
         file,
     }
 }
-fn host_ns(procfs: &File) -> Result<(Id, Id)> {
-    let me = open_dir(procfs, "self")?;
+/// Reads this process's mount and user namespace identities.
+///
+/// `/proc/self` is a kernel symlink, so an `O_NOFOLLOW` open of it always
+/// fails with `ELOOP`; open the numeric `/proc/<tgid>` directory instead.
+pub(super) fn host_ns(procfs: &File) -> Result<(Id, Id)> {
+    let pid = rustix::process::getpid().as_raw_nonzero().get();
+    let me = open_dir(procfs, &pid.to_string())?;
     Ok((read_ns(&me, "ns/mnt")?, read_ns(&me, "ns/user")?))
 }
 fn inspect_dir(dir: &File, req_root: bool, rt_ids: Option<(u32, u32)>) -> Result<DirAnchor> {

@@ -305,6 +305,21 @@ fn fixture(use_cur: bool) -> Fx {
 }
 
 #[test]
+fn host_ns_opens_numeric_proc_dir_without_weakening_nofollow() {
+    let procfs = File::open("/proc").unwrap();
+    let ns = |n: &str| {
+        let st = rfs::stat(Path::new("/proc/self/ns").join(n)).unwrap();
+        u128::from(st.st_ino).to_le_bytes()
+    };
+    assert_eq!(sc::host_ns(&procfs), Ok((ns("mnt"), ns("user"))));
+    // `/proc/self` is a symlink: an `O_NOFOLLOW` directory open must keep refusing it.
+    let fl =
+        rfs::OFlags::RDONLY | rfs::OFlags::DIRECTORY | rfs::OFlags::NOFOLLOW | rfs::OFlags::CLOEXEC;
+    let self_open = rfs::openat(&procfs, "self", fl, rfs::Mode::empty());
+    assert_eq!(self_open.err(), Some(rustix::io::Errno::LOOP));
+}
+
+#[test]
 fn open_installed_refuses_untrusted_seed_and_kernel_scope_detects_revocation() {
     let (svc_peer, remote_peer) = UnixStream::pair().unwrap();
     let bad_open = InstalledIssuer::open_installed(&svc_peer);
