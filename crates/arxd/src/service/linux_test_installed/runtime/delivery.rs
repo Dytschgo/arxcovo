@@ -280,6 +280,7 @@ impl InstalledTestRuntime {
         };
         #[cfg(test)]
         self.effects.barrier("after_admission");
+        self.ensure_enrolled_for_dispatch(plan.owned_vm);
         let (kind, live_action) = if action == Action::Start {
             (OutboxKind::Start, LiveAction::Start)
         } else {
@@ -348,6 +349,40 @@ impl InstalledTestRuntime {
         }
         self.spawn_run_projector(run);
         Ok(Ok(plan.operation.id))
+    }
+
+    /// The create operation reads `Succeeded` once publication commits, before its worker has
+    /// enrolled the clone in F-1 and settled its `Enroll` row. A Start/Stop admitted inside that
+    /// window first completes the exact published enrollment and settles that row, so F-1 never
+    /// refuses a published clone as unknown and the boot-epoch guard never sees the clone's own
+    /// `Enroll` handoff as unresolved. Acts only when the held journal is readable and the publish
+    /// transaction already moved the clone's `Enroll` row to `Dispatched`: never for an
+    /// unpublished, foreign or unreadable VM. When the journal already holds the clone, the
+    /// worker's `installed_mark_enrolling` preceded that insert, so only the row remains.
+    fn ensure_enrolled_for_dispatch(&self, owned: OwnedTestVm) {
+        let Ok(observed) = self.sessions.observe_optional(owned) else {
+            return;
+        };
+        let Ok(rows) = self.controller.installed_pending_outbox(&self.scope) else {
+            return;
+        };
+        let Some(row) = rows.into_iter().find(|row| {
+            row.kind == OutboxKind::Enroll
+                && row.state == OutboxState::Dispatched
+                && RunKey::owned_of_row(row) == owned
+        }) else {
+            return;
+        };
+        let enrolled = observed.is_some()
+            || row
+                .expires_ms
+                .is_some_and(|expires_ms| self.enroll_owned(owned, expires_ms));
+        if enrolled {
+            // The create worker may settle the same row first; its exact-row edge then refuses.
+            let _ = self
+                .controller
+                .installed_mark_outbox(&self.scope, &row, OutboxState::Settled);
+        }
     }
 
     fn mark_dispatched(&self, operation: Id) -> Result<()> {

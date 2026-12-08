@@ -898,6 +898,50 @@ fn vm_and_live_counts(dir: &Path) -> (i64, i64, i64) {
     (vm_rows, live_vms, live_ops)
 }
 
+/// Poll `done` every 20 ms for at most 5 s, panicking with `what` on timeout. Effect counters
+/// move inside the effect, before the runtime commits the durable transition that follows it,
+/// so a test must wait here on the committed row rather than on the counter alone.
+async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let settled = tokio::time::timeout(Duration::from_secs(5), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(settled.is_ok(), "{what}");
+}
+
+fn read_only_db(path: &Path) -> rusqlite::Connection {
+    rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+}
+
+/// Whether the expiry reaper durably committed `vm_id`'s tombstone in `vm/activity.sqlite3`.
+fn vm_tombstone_committed(dir: &Path, vm_id: &str) -> bool {
+    let vm: Id = hex::decode(vm_id).unwrap().try_into().unwrap();
+    let db = read_only_db(&dir.join("linux-test/vm/activity.sqlite3"));
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM vm_tombstones WHERE id=?1 AND principal=?2)",
+        rusqlite::params![vm, PRINCIPAL],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Whether the internal inverse durably completed in `release.sqlite3`: no pending obligation
+/// remains and the inverted activation is `revoked`.
+fn release_inverse_committed(dir: &Path) -> bool {
+    let db = read_only_db(&dir.join("linux-test/release.sqlite3"));
+    let (pending, revoked): (i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM release_pending_inverse),
+                    (SELECT count(*) FROM release_activations WHERE status='revoked')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    pending == 0 && revoked >= 1
+}
+
 async fn assert_all_seven_closed_zero_audit(
     raw: &mut BufReader<impl AsyncRead + AsyncWrite + Unpin>,
     dir: &Path,

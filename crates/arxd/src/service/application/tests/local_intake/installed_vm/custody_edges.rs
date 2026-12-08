@@ -90,18 +90,17 @@ async fn passive_observer_drains_live_boot_and_revokes_without_public_traffic() 
 
         // Expire release on UTC clock and make ZERO public MCP calls!
         fx.advance_utc(10_000);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if fx.counters.stops.load(Ordering::SeqCst) >= 1
+        // The restore counter moves before the inverse commits `revoked`; a shutdown in between
+        // would leave the obligation pending, so wait for the durable completion as well.
+        wait_until(
+            "passive observer must drain active boot, restore preimage and durably revoke without public traffic",
+            || {
+                fx.counters.stops.load(Ordering::SeqCst) >= 1
                     && fx.counters.restores.load(Ordering::SeqCst) >= 1
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("passive observer must drain active boot and restore preimage without public traffic");
+                    && release_inverse_committed(&dir_path)
+            },
+        )
+        .await;
 
         // Roll UTC clock back: surface MUST remain closed because activation was durably revoked!
         fx.advance_utc(-100);
@@ -696,6 +695,7 @@ async fn startup_pre_recovery_projects_durable_f1_success_as_succeeded() {
 async fn stale_revoke_preserves_active_and_post_revoke_reaps_ttl_before_reactivation() {
     let dir = private_temp();
     let effects = Arc::new(ControlledEffects::new(0x98));
+    let dir_path = dir.path().to_path_buf();
 
     let code = run_installed_session(dir.path(), effects.clone(), |endpoint, fx, request| async move {
         assert_eq!(arxq_qualify(&endpoint).await, Outcome::Qualified);
@@ -717,16 +717,16 @@ async fn stale_revoke_preserves_active_and_post_revoke_reaps_ttl_before_reactiva
         let rev_a = fx.sign_revoke(digest_a, 0xf7);
         assert_eq!(send_arxq(&endpoint, 'a', &rev_a).await, Some(Outcome::Revoked));
         fx.advance(60_000);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if fx.counters.disposes.load(Ordering::SeqCst) >= 1 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("private TTL scheduler must still reap stopped expired VM after explicit revoke");
+        // The dispose counter moves before the reaper commits the tombstone, so wait for the
+        // durable `expired` transition too, all while still revoked and before reactivation.
+        wait_until(
+            "private TTL scheduler must still reap and tombstone stopped expired VM after explicit revoke",
+            || {
+                fx.counters.disposes.load(Ordering::SeqCst) >= 1
+                    && vm_tombstone_committed(&dir_path, &vm1_id)
+            },
+        )
+        .await;
 
         // Fresh authorized reactivation (activation B) establishes a fresh coherent admission epoch!
         let (act_b, _) = fx.sign_activate(0xf8, 600_000);

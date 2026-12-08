@@ -1221,6 +1221,8 @@ impl InstalledTestRuntime {
                     );
                     match published {
                         Ok(Ok((Status::Succeeded, committed))) => {
+                            #[cfg(test)]
+                            runtime.effects.barrier("after_create_publish");
                             runtime.enroll_published(&plan, &committed);
                             false
                         }
@@ -1258,16 +1260,26 @@ impl InstalledTestRuntime {
             generation: committed.slots.disk.generation,
             claim: committed.scope,
         };
-        let enrolled = self
-            .controller
-            .installed_mark_enrolling(committed.vm)
-            .is_ok()
-            && self.sessions.enroll(owned, plan.expires_ms).is_ok();
-        if enrolled && let Ok(Some(row)) = self.outbox_row(plan.operation.id) {
+        if !self.enroll_owned(owned, plan.expires_ms) {
+            return;
+        }
+        #[cfg(test)]
+        self.effects.barrier("after_create_enroll_before_settle");
+        if let Ok(Some(row)) = self.outbox_row(plan.operation.id) {
             let _ = self
                 .controller
                 .installed_mark_outbox(&self.scope, &row, OutboxState::Settled);
         }
+    }
+
+    /// Durably record the enrollment attempt in the VM DB, then enroll the published clone in
+    /// the held F-1 journal. Both steps are idempotent (monotonic state, exact-replay insert),
+    /// so the create worker and an early Start/Stop may race on the same published clone.
+    fn enroll_owned(&self, owned: OwnedTestVm, expires_ms: i64) -> bool {
+        self.controller
+            .installed_mark_enrolling(owned.vm_id)
+            .is_ok()
+            && self.sessions.enroll(owned, expires_ms).is_ok()
     }
 
     /// Scoped VM status with live F-1 readiness projection.
