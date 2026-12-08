@@ -35,9 +35,9 @@ impl Resolver for Lookups {
 pub(in crate::service) struct ConfigFixture {
     _root: tempfile::TempDir,
     pub(in crate::service) layout: Layout,
-    root: File,
-    parent: File,
-    dir: PathBuf,
+    pub(super) root: File,
+    pub(super) parent: File,
+    pub(super) dir: PathBuf,
 }
 
 impl ConfigFixture {
@@ -99,12 +99,12 @@ impl ConfigFixture {
     }
 }
 
-fn write(path: &Path, bytes: &[u8]) {
+pub(super) fn write(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-fn fixture_protection(file: &File) -> Result<(), Error> {
+pub(super) fn fixture_protection(file: &File) -> Result<(), Error> {
     // Use real mode and ACL checks with the fixture writer's credentials.
     let super::super::Protection::Unix { uid, gid, mode } = os::protection(file)? else {
         return Err(Error::Permissions);

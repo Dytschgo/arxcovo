@@ -210,6 +210,10 @@ impl Leaf {
     }
 }
 
+// The private stage set reader; F-3b composes it behind the qualify control exchange.
+#[cfg(test)]
+#[path = "linux_test_selection/stage.rs"]
+mod stage;
 #[cfg(test)]
 #[path = "linux_test_selection/tests.rs"]
 pub(super) mod tests;
