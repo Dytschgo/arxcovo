@@ -44,6 +44,7 @@ GUEST_PROTOCOL = "crates/arx-guest/src/protocol.rs"
 GUEST_SESSION = "crates/arx-guest/src/session.rs"
 GUEST_STATIC_ORIGIN = "crates/arx-guest/src/static_origin.rs"
 GUEST_FIXTURE_PROBE = "crates/arx-guest/src/fixture_probe.rs"
+GUEST_DOCKER_TRIAL = "crates/arx-guest/src/docker_trial.rs"
 VM_QEMU_ARGS = "crates/arxd/src/vm/qemu_args.rs"
 VAULT_FILES_PIN = {
     VAULT_FILES: "ec9aa41804c72f16cddbd16aaf98e5313dd3ef0c6de2340e4af38023f93fb01a",
@@ -792,6 +793,23 @@ SCOPES = {
         ),
         "covers": "Open-minimal fixture probe plans, attempt bindings, verb operands, "
                   "frame bounds, and verb-to-result matching",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
+    "guest-docker-trial": {
+        "package": "arx-guest",
+        "files": [GUEST_DOCKER_TRIAL],
+        "tests": [],
+        "lib_tests": "docker_trial::tests::",
+        "include_re": mutation_labels(
+            GUEST_DOCKER_TRIAL,
+            "package_digest|BootMode::value|Challenge::validate|Challenge::origin_name|Challenge::origin_health|"
+            "Challenge::compose_nonce|<impl Message for TrialRequest>::validate|"
+            "<impl Message for TrialResponse>::validate|Health::ready|secret_mount_matches|serve|compose_hello|"
+            "matches_compose_ack|compose_ack|capability_names",
+        ),
+        "covers": "Docker trial package digest, boot modes, challenge names, trial frame bounds, health "
+                  "readiness, secret tmpfs mountinfo, the detached and endpoint exchange, and the Compose hello",
         "shards": 4,
         "platform": WINDOWS,
     },

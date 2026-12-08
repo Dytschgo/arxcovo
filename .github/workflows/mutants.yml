@@ -68,6 +68,7 @@ on:
           - guest-compose-wire-decode
           - guest-static-origin
           - guest-fixture-probe
+          - guest-docker-trial
 permissions:
   contents: read
 concurrency:
