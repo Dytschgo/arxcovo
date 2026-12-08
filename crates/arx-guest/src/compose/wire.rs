@@ -1030,4 +1030,6 @@ pub(crate) fn is_compose_tag(tag: &str) -> bool {
 }
 
 #[cfg(test)]
+mod decode_tests;
+#[cfg(test)]
 mod tests;
