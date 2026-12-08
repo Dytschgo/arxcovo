@@ -1,7 +1,7 @@
 //! One fallible paired sampler `(utc_ms, CLOCK_MONOTONIC ms, Instant)` bound to the host boot
 //! and time namespace; both VM and release readings derive from one sample. A failure latches,
 //! runs the fence hook once and keeps the last good sample (never a sentinel). Grant deadlines
-//! cross processes as CLOCK_MONOTONIC milliseconds, never as `Instant`.
+//! cross processes as `CLOCK_MONOTONIC` milliseconds, never as `Instant`.
 #![forbid(unsafe_code)]
 
 use crate::{
@@ -180,7 +180,7 @@ fn validate(raw: RawSample, last: Option<&PairedSample>) -> io::Result<PairedSam
 }
 
 /// The installed host clocks: UTC from `SystemTime`, monotonic from the
-/// kernel CLOCK_MONOTONIC domain.
+/// kernel `CLOCK_MONOTONIC` domain.
 pub(crate) struct KernelClock;
 
 impl ClockSource for KernelClock {
@@ -210,7 +210,7 @@ impl ClockSource for KernelClock {
 
 #[cfg(target_os = "linux")]
 mod kernel {
-    //! `Instant` is CLOCK_MONOTONIC on Linux; rustix lacks its `time` feature here, so the raw
+    //! `Instant` is `CLOCK_MONOTONIC` on Linux; rustix lacks its `time` feature here, so the raw
     //! value is decoded and cross-checked against `Instant` arithmetic on every read.
     use super::{ClockDomain, refused};
     use std::{fs, io, time::Instant};
@@ -387,7 +387,7 @@ mod tests {
         assert!(KernelClock.read().unwrap().monotonic_ms >= second.release().monotonic_ms);
     }
 
-    /// §7.8 item 19: one CLOCK_MONOTONIC domain across a re-exec of this test (no shell).
+    /// §7.8 item 19: one `CLOCK_MONOTONIC` domain across a re-exec of this test (no shell).
     #[cfg(target_os = "linux")]
     #[test]
     fn monotonic_is_shared_across_reexec_helper() {

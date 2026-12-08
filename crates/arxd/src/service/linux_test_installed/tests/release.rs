@@ -46,7 +46,7 @@ fn prep(tag: u8) -> Preparation {
 
 fn receipt(tag: u8, seccomp: Option<[u8; 32]>) -> Receipt {
     Receipt {
-        receipt_id: [tag; 16],
+        id: [tag; 16],
         source_revision: source_revision(&"a".repeat(40)).unwrap(),
         elf_digest: [0x31; 32],
         invocation_id: [0x24; 16],

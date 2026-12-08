@@ -3,7 +3,7 @@
 //!
 //! Version 2 adds: one-use preparation consumption by insert-unique, paired
 //! `lh02`/`lh03` provenance rows bound to that preparation (original
-//! observed/expiry UTC and CLOCK_MONOTONIC times, domain-separated 32-byte
+//! observed/expiry UTC and `CLOCK_MONOTONIC` times, domain-separated 32-byte
 //! `source_revision`, NULL `seccomp_digest` enforced for `lh03`), a
 //! recoverable activation preimage/intent with distinct nonce uses, and
 //! durable inverse phases. Historic `active` rows with insufficient
@@ -216,7 +216,7 @@ pub(crate) fn consume_preparation(
 /// One producer receipt with its original event times.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Receipt {
-    pub(crate) receipt_id: [u8; 16],
+    pub(crate) id: [u8; 16],
     pub(crate) source_revision: [u8; 32],
     pub(crate) elf_digest: [u8; 32],
     pub(crate) invocation_id: [u8; 16],
@@ -239,7 +239,7 @@ pub(crate) fn record_receipt_pair(
     lh03: &Receipt,
 ) -> Result<()> {
     ensure!(
-        lh02.seccomp_digest == Some(LH02_SECCOMP_DIGEST) && lh02.receipt_id != lh03.receipt_id,
+        lh02.seccomp_digest == Some(LH02_SECCOMP_DIGEST) && lh02.id != lh03.id,
         "lh02 requires the pinned qualifier policy digest"
     );
     for (key, r) in [("lh02", lh02), ("lh03", lh03)] {
@@ -248,7 +248,7 @@ pub(crate) fn record_receipt_pair(
             params![
                 key,
                 preparation_nonce,
-                r.receipt_id,
+                r.id,
                 r.source_revision,
                 r.elf_digest,
                 r.invocation_id,

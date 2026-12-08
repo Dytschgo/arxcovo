@@ -88,7 +88,7 @@ pub(super) enum Preimage {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Host {
+struct HostRecord {
     version: u8,
     deployment: Hex<16>,
     host: Hex<16>,
@@ -262,7 +262,7 @@ fn parse_stage<R: Resolver>(
         Some(_) => return Err(Error::Config),
     };
     let candidate_enrollment = enrollment(candidate)?.ok_or(Error::Config)?;
-    let host_record: Host = strict(host)?;
+    let host_record: HostRecord = strict(host)?;
     let release_record: Release = strict(release)?;
     let prep: Preparation = strict(preparation)?;
     let approved = ArtifactPin {

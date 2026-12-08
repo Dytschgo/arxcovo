@@ -8,14 +8,14 @@ pub(crate) mod clock;
 pub(crate) mod control;
 #[cfg(test)] // F-3b wires the grant registry, release store and lazy slot.
 mod grants;
-#[cfg(test)]
-mod release_store;
-#[cfg(test)]
-mod slot;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod release;
+#[cfg(test)]
+mod release_store;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod runtime;
+#[cfg(test)]
+mod slot;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) use control::{InstalledControlEntry, LazyEffectsFactory, StagedPeerCheck};
 #[cfg(any(test, target_os = "linux"))]

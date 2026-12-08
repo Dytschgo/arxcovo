@@ -2,7 +2,7 @@
 //!
 //! The service registers an `EffectGrant` while its release guards are held
 //! and pushes the wire form to the owner actor or storage worker. Each grant
-//! carries a CLOCK_MONOTONIC deadline capped at `min(by, receipt expiry,
+//! carries a `CLOCK_MONOTONIC` deadline capped at `min(by, receipt expiry,
 //! now + LEASE_MS)`, so actor loss retires every grant within the lease with
 //! no revoke. Closing is lock-free: an atomic `closed` flag plus a pending
 //! `Revoke(epoch)`. The registry mutex is a leaf after `public_gate` and is
@@ -52,7 +52,7 @@ pub(crate) struct GrantRequest {
     pub(crate) operation: [u8; 16],
     pub(crate) kind: GrantKind,
     pub(crate) activation_digest: [u8; 32],
-    /// The caller's operation deadline, CLOCK_MONOTONIC ms.
+    /// The caller's operation deadline, `CLOCK_MONOTONIC` ms.
     pub(crate) by_mono_ms: u64,
     /// `min(lh02, lh03).expires_monotonic_ms`.
     pub(crate) receipts_expire_mono_ms: u64,

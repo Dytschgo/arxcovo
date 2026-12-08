@@ -110,15 +110,15 @@ fn admission_preserves_held_writer_epoch() -> Result<()> {
     let (c, sc) = (&s.ctrl, &s.scope);
     // A writer re-acquired after a storage admission was built makes that admission stale:
     // it refuses and rolls back every row it would have written.
-    let (stale_req, stale) = s.new_req([0x52; 16], [0x62; 16], 2, 2002);
+    let (stale_req, stale_storage) = s.new_req([0x52; 16], [0x62; 16], 2, 2002);
     let (req, storage) = s.new_req([0x51; 16], [0x61; 16], 1, 2001);
     let held = storage.held;
     assert_eq!(
         (held.epoch, writer_epoch(&s)?),
-        (stale.held.epoch + 1, held.epoch)
+        (stale_storage.held.epoch + 1, held.epoch)
     );
     let ops = operations(&s)?;
-    let refused = c.installed_admit_create(sc, &stale_req, &stale, || Ok(()))?;
+    let refused = c.installed_admit_create(sc, &stale_req, &stale_storage, || Ok(()))?;
     assert!(matches!(refused, Err(Refusal::CleanupUnconfirmed)));
     assert_eq!((operations(&s)?, writer_epoch(&s)?), (ops, held.epoch));
     assert!(matches!(

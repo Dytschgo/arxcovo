@@ -167,9 +167,9 @@ fn stage_reads_one_coherent_generation() {
 
 #[test]
 fn stage_rejects_mixed_generation_and_reuse() {
+    type Edit = fn(&str, &mut Value);
     let pair = ConfigFixture::new();
     let disabled = br#"{"enabled":false}"#;
-    type Edit = fn(&str, &mut Value);
     let cases: [(&str, Option<&[u8]>, Edit); 10] = [
         ("release deployment", None, |n, v| {
             if n == "release" {
@@ -263,7 +263,11 @@ fn stage_rejects_mixed_generation_and_reuse() {
         Some(Error::Config),
         "candidate swap"
     );
+}
 
+#[test]
+fn stage_wire_is_strict_bounded_and_complete() {
+    let pair = ConfigFixture::new();
     // Strict wire: duplicate keys, trailing data, and the 16,384-byte bound.
     let base = set(None, |_, _| {});
     stage(&pair, &base);

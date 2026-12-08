@@ -3,7 +3,7 @@
 //! The service registers an `EffectGrant` under its release guards and pushes the fixed wire
 //! form here. Each start or stop `WriteFence` bound from [`PublicEffects::fence`] checks, under
 //! the actor-local grant lock and for every possible write poll: not revoked, the exact boot,
-//! operation and kind, and CLOCK_MONOTONIC strictly below the grant deadline. A pass bumps an
+//! operation and kind, and `CLOCK_MONOTONIC` strictly below the grant deadline. A pass bumps an
 //! in-flight counter and returns a `Send` RAII token (never a std lock guard) whose drop
 //! releases it. `Revoke(epoch)` refuses every later poll, waits for in-flight to drain and
 //! reports each held grant as `Delivered`, or `Uncertain` when a write was in flight across the
@@ -98,7 +98,7 @@ struct Shared {
 pub(in crate::vm) struct PublicEffects(Arc<Shared>);
 
 impl PublicEffects {
-    /// `clock` returns CLOCK_MONOTONIC milliseconds in the service's paired domain.
+    /// `clock` returns `CLOCK_MONOTONIC` milliseconds in the service's paired domain.
     pub(in crate::vm) fn new(
         epoch: u64,
         clock: impl Fn() -> u64 + Send + Sync + 'static,

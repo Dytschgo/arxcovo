@@ -91,6 +91,12 @@ fn crash_after_admission_commit_resumes_at_begin_preparation() {
 
 #[test]
 fn revoke_between_authorize_and_rename_blocks_publication_and_keeps_charge() {
+    struct Token<'a>(&'a RefCell<Vec<&'static str>>);
+    impl Drop for Token<'_> {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push("release");
+        }
+    }
     let s = Setup::open().unwrap();
     let store = s.ctrl.compose_store();
     let workspace = Workspace::new();
@@ -101,12 +107,6 @@ fn revoke_between_authorize_and_rename_blocks_publication_and_keeps_charge() {
     let plan = admit(&s, &InstalledReservation::new(&writer, charge));
     let revoked = Cell::new(false);
     let log = RefCell::new(Vec::new());
-    struct Token<'a>(&'a RefCell<Vec<&'static str>>);
-    impl Drop for Token<'_> {
-        fn drop(&mut self) {
-            self.0.borrow_mut().push("release");
-        }
-    }
     let grant = || {
         if revoked.get() {
             anyhow::bail!("grant revoked");
