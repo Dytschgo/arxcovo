@@ -44,10 +44,10 @@ impl LeafEmptyEvidence {
         child: Option<(Id, Id)>,
         observed: Instant,
     ) -> Self {
-        let (boot, observer, issuer_epoch, attempt) = ids;
+        let (boot, actor, issuer_epoch, attempt) = ids;
         Self {
             boot,
-            observer,
+            observer: actor,
             issuer_epoch,
             writer_epoch,
             attempt,
@@ -113,7 +113,7 @@ pub(in super::super) fn mc(
     a: &LedgerAuthority,
 ) -> T {
     let sealed = ClosedAttemptEvidence::fixture_matching(ev, r, route, a.storage_writer.epoch);
-    T::MarkClosed(route, sealed)
+    T::MarkClosed(route, Box::new(sealed))
 }
 
 const DENY: Result<AttemptRecord> = Err(Refusal::CleanupUnconfirmed);
@@ -201,22 +201,22 @@ fn seal_requires_matching_residue_for_each_closure() {
     let (lr, trr) = facts(&rec, Some(CHILD), 1);
     let (ln, trn) = facts(&rec, None, 1);
     let same = ClosedAttemptEvidence::seal_same_boot;
-    assert!(same(Route::Force, reaped, lr.clone(), trr.clone()).is_ok());
-    assert!(same(Route::Force, never, ln.clone(), trn.clone()).is_ok());
+    assert!(same(Route::Force, reaped, &lr, &trr).is_ok());
+    assert!(same(Route::Force, never, &ln, &trn).is_ok());
     assert!(ClosedAttemptEvidence::seal_other_boot(Route::Recover, other, turnover).is_ok());
     let deny = Err(Refusal::CleanupUnconfirmed);
-    assert_eq!(same(Route::Recover, other, lr.clone(), trr.clone()), deny);
-    assert_eq!(same(Route::Force, reaped, ln.clone(), trn.clone()), deny);
-    assert_eq!(same(Route::Force, never, lr.clone(), trr.clone()), deny);
-    assert_eq!(same(Route::Force, never, ln.clone(), trr.clone()), deny);
+    assert_eq!(same(Route::Recover, other, &lr, &trr), deny);
+    assert_eq!(same(Route::Force, reaped, &ln, &trn), deny);
+    assert_eq!(same(Route::Force, never, &lr, &trr), deny);
+    assert_eq!(same(Route::Force, never, &ln, &trr), deny);
     let wrong = |ev| ClosedAttemptEvidence::seal_other_boot(Route::Recover, ev, turnover);
     assert!(wrong(reaped).is_err() && wrong(never).is_err());
     let mut stale = lr.clone();
     stale.observed = Instant::now().checked_sub(Duration::from_secs(3)).unwrap();
-    assert_eq!(same(Route::Force, reaped, stale, trr.clone()), deny);
+    assert_eq!(same(Route::Force, reaped, &stale, &trr), deny);
     let mut short = trr;
     short.drains = 1;
-    assert_eq!(same(Route::Force, reaped, lr, short), deny);
+    assert_eq!(same(Route::Force, reaped, &lr, &short), deny);
 }
 
 #[test]
@@ -236,7 +236,7 @@ fn reaped_seal_requires_leaf_observed_with_that_receipt() {
     other_attempt.attempt = [0xee; 16];
     cases.push((leaf.clone(), other_attempt));
     for (l, t) in cases {
-        let sealed = ClosedAttemptEvidence::seal_same_boot(Route::Force, reaped, l, t);
+        let sealed = ClosedAttemptEvidence::seal_same_boot(Route::Force, reaped, &l, &t);
         assert_eq!(sealed, Err(Refusal::CleanupUnconfirmed));
     }
     let pending = ChildClosureReceipt::fixture((
@@ -259,12 +259,12 @@ fn validate_for_rejects_residue_drift() {
     let lf = rec.host_actor_leaf;
     let bad = [0xee; 16];
     let close = |ev: ClosureEvidence, l: LeafEmptyEvidence, t: TransportsRetired| {
-        let sealed = ClosedAttemptEvidence::seal_same_boot(Route::Graceful, ev, l, t).unwrap();
+        let sealed = ClosedAttemptEvidence::seal_same_boot(Route::Graceful, ev, &l, &t).unwrap();
         tr(
             &ledger,
             &fx.auth,
             &rec,
-            T::MarkClosed(Route::Graceful, sealed),
+            T::MarkClosed(Route::Graceful, Box::new(sealed)),
         )
     };
     let good = ClosureEvidence::reaped(receipt(&rec, CHILD, lf)).unwrap();
@@ -280,7 +280,8 @@ fn validate_for_rejects_residue_drift() {
         assert_eq!(close(ev, l, t), DENY);
     }
     let (leaf, transports) = facts(&rec, Some(CHILD), 1);
-    let drift: [&dyn Fn(&mut LeafEmptyEvidence, &mut TransportsRetired); 7] = [
+    type Drift<'a> = dyn Fn(&mut LeafEmptyEvidence, &mut TransportsRetired) + 'a;
+    let drift: [&Drift<'_>; 7] = [
         &|l, _| l.observer = bad,
         &|l, _| l.boot = bad,
         &|l, _| l.leaf.volume += 1,
@@ -298,14 +299,13 @@ fn validate_for_rejects_residue_drift() {
     aging.observed = Instant::now()
         .checked_sub(Duration::from_millis(1900))
         .unwrap();
-    let sealed =
-        ClosedAttemptEvidence::seal_same_boot(Route::Graceful, good, aging, transports.clone());
+    let sealed = ClosedAttemptEvidence::seal_same_boot(Route::Graceful, good, &aging, &transports);
     std::thread::sleep(Duration::from_millis(250));
     let late = tr(
         &ledger,
         &fx.auth,
         &rec,
-        T::MarkClosed(Route::Graceful, sealed.unwrap()),
+        T::MarkClosed(Route::Graceful, Box::new(sealed.unwrap())),
     );
     assert_eq!(late, DENY);
     let unchanged = ledger.read_attempt(&sample_reserve(0x13, &fx.auth).query, &fx.auth);
@@ -398,7 +398,7 @@ fn portable_projection_reflects_only_the_sealed_facts() {
     let lf = rec.host_actor_leaf;
     let ev = ClosureEvidence::reaped(receipt(&rec, CHILD, lf)).unwrap();
     let (l, t) = facts(&rec, Some(CHILD), 1);
-    let sealed = ClosedAttemptEvidence::seal_same_boot(Route::Force, ev, l, t).unwrap();
+    let sealed = ClosedAttemptEvidence::seal_same_boot(Route::Force, ev, &l, &t).unwrap();
     let leaf = FileIdentity {
         volume: lf.2,
         file: lf.3,

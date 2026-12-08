@@ -13,11 +13,13 @@ use serde::{Deserialize, Serialize};
 
 use super::super::{
     ChildClosure, ClosedAttempt, EndpointBinding, Id, Refusal, Result,
-    owner_custody::{AttemptKey, ChildClosureReceipt, InstalledOwnerScope, ScopeIdentity},
+    owner_custody::{
+        AttemptKey, ChildClosureReceipt, EndpointRetirement, InstalledOwnerScope, ScopeIdentity,
+    },
 };
 use super::{
     AttemptPhase, AttemptRecord, FLAG_STOP_INTENT, ReleaseRouteKind as Route,
-    birth::{LeafMembership, classify_leaf},
+    birth::{GuestPipes, LeafMembership, classify_leaf},
 };
 use crate::vm::{linux_cgroup_spawn::WaitOutcome as Wait, paths::FileIdentity};
 
@@ -141,6 +143,30 @@ pub(in crate::vm) struct TransportsRetired {
     drains: u8,
 }
 
+impl TransportsRetired {
+    /// Both leases dropped and the issuer slot closed (after the reap), then
+    /// both drains joined by `until`. Without a lease only the slot counts.
+    pub(in crate::vm::linux_test_admission::native) fn observe(
+        key: AttemptKey,
+        leased: Option<&EndpointRetirement>,
+        slot_closed: bool,
+        pipes: Option<&mut GuestPipes>,
+        until: Instant,
+    ) -> Result<Self> {
+        if !slot_closed || leased.is_some_and(|r| !r.retired() || r.key() != key) {
+            return Err(DENY);
+        }
+        let drains = pipes.map_or(Ok(0), |p| p.join(until))?;
+        let endpoints = leased.map(EndpointRetirement::endpoints);
+        let attempt = key.spawn_attempt_id();
+        Ok(Self {
+            attempt,
+            endpoints,
+            drains,
+        })
+    }
+}
+
 /// The current scope attests a boot different from the record's original one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::vm) struct BootTurnover {
@@ -177,8 +203,8 @@ impl ClosedAttemptEvidence {
     pub(in crate::vm::linux_test_admission::native) fn seal_same_boot(
         route: Route,
         ev: ClosureEvidence,
-        leaf: LeafEmptyEvidence,
-        transports: TransportsRetired,
+        leaf: &LeafEmptyEvidence,
+        transports: &TransportsRetired,
     ) -> Result<Self> {
         let (attempt, endpoints, drains) = (leaf.attempt, transports.endpoints, transports.drains);
         let child_ok = match ev.0 {
@@ -270,10 +296,10 @@ impl ClosedAttemptEvidence {
         let (boot, actor, volume, file) = rec.host_actor_leaf;
         let cur = current.boot;
         let residue_ok = match (self.residue.same_boot(), self.bound) {
-            (Some((o, l, w, e, _)), Some(b)) => {
-                (o, l, w) == (actor, (volume, file), writer_epoch)
-                    && e.is_none_or(|e| e == rec.endpoints)
-                    && b == (rec.attempt_id(), cur, current.issuer_epoch)
+            (Some((observer, leaf, epoch, ends, _)), Some(bound)) => {
+                (observer, leaf, epoch) == (actor, (volume, file), writer_epoch)
+                    && ends.is_none_or(|ends| ends == rec.endpoints)
+                    && bound == (rec.attempt_id(), cur, current.issuer_epoch)
                     && boot == cur
                     && self.observed.elapsed() <= CLOSURE_FRESHNESS
             }
@@ -291,9 +317,11 @@ impl ClosedAttemptEvidence {
     }
 }
 
+type SameBoot = (Id, (u64, Id), i64, Option<(Id, Id)>, u8);
+
 impl Residue {
     /// Same-boot `(observer, leaf, writer_epoch, endpoints, drains)`.
-    fn same_boot(self) -> Option<(Id, (u64, Id), i64, Option<(Id, Id)>, u8)> {
+    fn same_boot(self) -> Option<SameBoot> {
         match self {
             Self::SameBoot {
                 observer,

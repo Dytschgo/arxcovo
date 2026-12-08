@@ -15,9 +15,24 @@ use crate::{
 
 mod birth;
 mod closure;
+mod evidence;
+mod fence;
+mod gates;
+mod journal;
 pub(in crate::vm) mod ledger;
+mod recovery;
 
-pub(in crate::vm) use closure::{ClosedAttemptEvidence, ClosureEvidence};
+#[cfg(test)]
+pub(in crate::vm) use birth::GuestMedia;
+pub(in crate::vm) use closure::{
+    BootTurnover, ClosedAttemptEvidence, ClosureEvidence, LeafEmptyEvidence, TransportsRetired,
+};
+pub(in crate::vm) use evidence::{
+    CgroupRootCandidate, GuestMediaSource, GuestProducers, UnavailableGuestProducers,
+};
+pub(in crate::vm) use fence::{FenceParts, GuestChild, NativeLinuxFence, RequestScope, Shared};
+pub(in crate::vm) use gates::MonitorSlot;
+pub(in crate::vm) use journal::{GuestJournal, LocalGuestJournal, VmStoreHandle};
 
 #[cfg(test)]
 mod tests;
@@ -198,7 +213,7 @@ pub(in crate::vm) enum AttemptTransition {
     RunningConfirmed,
     StopIntent(ReleaseRouteKind),
     RecordForeignMember(Vec<u8>),
-    MarkClosed(ReleaseRouteKind, ClosedAttemptEvidence),
+    MarkClosed(ReleaseRouteKind, Box<ClosedAttemptEvidence>),
     SettleRuntime(Disposition),
     Quarantine(Vec<u8>),
 }
@@ -351,43 +366,5 @@ pub(super) fn encode_action(action: Action) -> Result<u8> {
         Action::Start => Ok(3),
         Action::SealTemplate => Ok(8),
         _ => Err(Refusal::Binding),
-    }
-}
-
-pub(in crate::vm) struct NativeCustodySeam {
-    issuer: super::owner_custody::InstalledIssuer,
-}
-
-impl NativeCustodySeam {
-    pub(in crate::vm) fn open_installed(peer: &std::os::unix::net::UnixStream) -> Result<Self> {
-        Ok(Self {
-            issuer: super::owner_custody::InstalledIssuer::open_installed(peer)?,
-        })
-    }
-    pub(in crate::vm) fn register_child(
-        &self,
-        binding: &super::Binding,
-        child: crate::vm::linux_cgroup_spawn::native::Child,
-        policy: super::owner_custody::SpawnPolicy<'_>,
-    ) -> std::result::Result<
-        super::owner_custody::ChildToken,
-        (Refusal, crate::vm::linux_cgroup_spawn::native::Child),
-    > {
-        self.issuer.register_spawned_child(binding, child, policy)
-    }
-    pub(in crate::vm) fn observe_endpoints(
-        &self,
-        binding: &super::Binding,
-        stage: super::owner_custody::EndpointObservationStage,
-        key: super::owner_custody::AttemptKey,
-    ) -> Result<super::owner_custody::EndpointProof> {
-        self.issuer.endpoints(binding, stage, key)
-    }
-    pub(in crate::vm) fn wait_and_retire(
-        &self,
-        key: super::owner_custody::AttemptKey,
-        until: std::time::Instant,
-    ) -> Result<super::owner_custody::ChildClosureReceipt> {
-        self.issuer.wait_and_retire(key, until)
     }
 }
