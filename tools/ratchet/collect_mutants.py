@@ -43,6 +43,7 @@ COMPOSE_SECRETS = "crates/arx-guest/src/compose/service/secrets.rs"
 GUEST_PROTOCOL = "crates/arx-guest/src/protocol.rs"
 GUEST_SESSION = "crates/arx-guest/src/session.rs"
 GUEST_STATIC_ORIGIN = "crates/arx-guest/src/static_origin.rs"
+GUEST_FIXTURE_PROBE = "crates/arx-guest/src/fixture_probe.rs"
 VM_QEMU_ARGS = "crates/arxd/src/vm/qemu_args.rs"
 VAULT_FILES_PIN = {
     VAULT_FILES: "ec9aa41804c72f16cddbd16aaf98e5313dd3ef0c6de2340e4af38023f93fb01a",
@@ -775,6 +776,22 @@ SCOPES = {
         ),
         "covers": "Static origin provisioning: generation and nonce validation, certificate bounds, "
                   "the single-frame activation handshake, and TLS name and health body hex",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
+    "guest-fixture-probe": {
+        "package": "arx-guest",
+        "files": [GUEST_FIXTURE_PROBE],
+        "tests": [],
+        "lib_tests": "fixture_probe::tests::",
+        "include_re": mutation_labels(
+            GUEST_FIXTURE_PROBE,
+            "Plan::valid|Binding::valid|Attempt::validate|Probe::drift|Probe::valid|"
+            "<impl Message for Request>::validate|<impl Message for Reply>::validate|"
+            "read_frame|write_frame|Probe::matches",
+        ),
+        "covers": "Open-minimal fixture probe plans, attempt bindings, verb operands, "
+                  "frame bounds, and verb-to-result matching",
         "shards": 4,
         "platform": WINDOWS,
     },
