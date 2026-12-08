@@ -164,6 +164,12 @@ pub(crate) struct ReleaseReceipt {
     pub disposition: ReleaseDisposition,
 }
 
+impl ReleaseReceipt {
+    pub(crate) fn boot(self) -> BootIdentity {
+        self.evidence.boot()
+    }
+}
+
 /// A stopped, expired TEST generation selected for final artifact disposal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OfflineTestVm {
@@ -178,6 +184,10 @@ impl OfflineTestVm {
             vm,
             release: Some(release),
         }
+    }
+
+    pub(crate) fn unstarted(vm: OwnedTestVm) -> Self {
+        Self { vm, release: None }
     }
 
     pub(crate) fn vm(self) -> OwnedTestVm {
@@ -197,6 +207,10 @@ pub(crate) struct StorageRelease {
 }
 
 impl StorageRelease {
+    pub(crate) fn vm(self) -> OwnedTestVm {
+        self.vm
+    }
+
     pub(crate) fn verified(
         vm: OwnedTestVm,
         artifacts_gone: bool,
@@ -224,6 +238,18 @@ pub(crate) trait TestVmLiveBackend: Send + Sync + 'static {
         by: Instant,
     ) -> impl Future<Output = Option<LiveBoot>> + Send;
 
+    /// Public Start spends `fence` at the final launch transfer on every attempt. A backend
+    /// that cannot spend proof at delivery refuses before any side effect.
+    fn start_guarded(
+        &self,
+        boot: BootIdentity,
+        by: Instant,
+        fence: DeliveryGuard,
+    ) -> impl Future<Output = Guarded<Option<LiveBoot>>> + Send {
+        drop((boot, by, fence));
+        std::future::ready(Guarded::Refused)
+    }
+
     fn readiness(
         &self,
         challenge: &ReadinessChallenge,
@@ -235,6 +261,17 @@ pub(crate) trait TestVmLiveBackend: Send + Sync + 'static {
         boot: BootIdentity,
         by: Instant,
     ) -> impl Future<Output = GracefulStop> + Send;
+
+    /// Public graceful Stop spends `fence` at the final stop send; refuses by default.
+    fn graceful_stop_guarded(
+        &self,
+        boot: BootIdentity,
+        by: Instant,
+        fence: DeliveryGuard,
+    ) -> impl Future<Output = Guarded<GracefulStop>> + Send {
+        drop((boot, by, fence));
+        std::future::ready(Guarded::Refused)
+    }
 
     fn force_reap(
         &self,
@@ -370,6 +407,37 @@ enum JobKind {
     Draining,
 }
 
+/// Installed public release proof spent at the backend's final nonblocking transfer and
+/// held through the durable `GuestReady` commit. Each call reacquires the exact release,
+/// selection, custody, clocks, deadline, caller state and boot; refusal invokes nothing.
+pub(crate) trait DeliveryFence: Send + Sync {
+    /// Activation this fence was admitted under; tags the public session gate.
+    fn activation(&self) -> [u8; 32];
+    fn deliver(
+        &self,
+        boot: BootIdentity,
+        by: Instant,
+        transfer: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()>;
+    fn commit(&self, boot: BootIdentity, commit: &mut dyn FnMut() -> Result<()>) -> Result<()>;
+}
+
+pub(crate) type DeliveryGuard = Arc<dyn DeliveryFence>;
+
+/// Outcome of a guarded public transfer: refused before any effect, or delivered.
+pub(crate) enum Guarded<T> {
+    Refused,
+    Delivered(T),
+}
+
+/// Public Start/Stop admission, tagged by the activation that opened it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublicGate {
+    Unused,
+    Open([u8; 32]),
+    Fenced,
+}
+
 /// One controller under the installed supervisor's exclusive service custody.
 /// Its connection must be dedicated to this journal and held under protected
 /// state custody. This journal owns live intents only.
@@ -381,6 +449,7 @@ pub(crate) struct SessionController<B> {
     runtime: Handle,
     state: Mutex<State>,
     admission_closed: CancellationToken,
+    public_gate: Mutex<PublicGate>,
     shutdown_deadline: watch::Sender<Option<Instant>>,
     job_settled: Notify,
 }
@@ -413,6 +482,7 @@ impl<B: TestVmLiveBackend> SessionController<B> {
                 live: HashMap::new(),
             }),
             admission_closed: CancellationToken::new(),
+            public_gate: Mutex::new(PublicGate::Unused),
             shutdown_deadline: watch::Sender::new(None),
             job_settled: Notify::new(),
         }))
@@ -457,11 +527,40 @@ impl<B: TestVmLiveBackend> SessionController<B> {
         action: Action,
         now_ms: i64,
     ) -> Result<Receipt> {
-        self.ensure_admission_open()?;
+        self.submit_inner(vm, request, action, now_ms, |_, _| Ok(()), None)
+    }
+
+    /// Public submission under the installed fence: `before_commit(receipt, fresh)` runs inside
+    /// the controller lock and IMMEDIATE transaction, and its guard is held across `tx.commit()`
+    /// and worker registration. Replay passes `fresh == false`. The worker spends `fence` at
+    /// backend transfer and through `GuestReady` commit.
+    pub(crate) fn submit_guarded<G>(
+        self: &Arc<Self>,
+        vm: OwnedTestVm,
+        request: RequestId,
+        action: Action,
+        now_ms: i64,
+        before_commit: impl FnOnce(Receipt, bool) -> Result<G>,
+        fence: &DeliveryGuard,
+    ) -> Result<Receipt> {
+        self.submit_inner(vm, request, action, now_ms, before_commit, Some(fence))
+    }
+
+    fn submit_inner<G>(
+        self: &Arc<Self>,
+        vm: OwnedTestVm,
+        request: RequestId,
+        action: Action,
+        now_ms: i64,
+        before_commit: impl FnOnce(Receipt, bool) -> Result<G>,
+        fence: Option<&DeliveryGuard>,
+    ) -> Result<Receipt> {
+        let tag = fence.map(|f| f.activation());
+        self.ensure_public_open(tag)?;
         check_time(now_ms)?;
         let (receipt, work, job) = {
             let mut state = self.lock()?;
-            self.ensure_admission_open()?;
+            self.ensure_public_open(tag)?;
             let owned_boot = state.live.get(&vm.vm_id).map(|live| live.link.identity);
             let busy = state.jobs.contains_key(&vm.vm_id);
             let tx = state
@@ -470,10 +569,11 @@ impl<B: TestVmLiveBackend> SessionController<B> {
             let record = load_record(&tx, vm)?;
             if let Some((receipt, _)) = lookup(&tx, vm, request.key)? {
                 ensure!(receipt.action == action, SessionRefusal::Collision);
+                let _guard = before_commit(receipt, false)?;
                 return Ok(receipt);
             }
             ensure!(!busy, SessionRefusal::Busy);
-            let prepared = prepare(
+            let mut prepared = prepare(
                 vm,
                 request.key,
                 action,
@@ -481,13 +581,21 @@ impl<B: TestVmLiveBackend> SessionController<B> {
                 owned_boot,
                 record.expired(now_ms),
             )?;
+            match &mut prepared.work {
+                Work::Start { delivery_guard, .. } => *delivery_guard = fence.cloned(),
+                Work::Release(release) => release.delivery_guard = fence.cloned(),
+                _ => {}
+            }
             prepared.record(&tx)?;
-            self.ensure_admission_open()?;
+            self.ensure_public_open(tag)?;
+            let commit_guard = before_commit(prepared.receipt, true)?;
+            self.ensure_public_open(tag)?;
             tx.commit()?;
             if action == Action::Stop {
                 state.live.remove(&vm.vm_id);
             }
             let job = self.register(&mut state, vm, &prepared.work);
+            drop(commit_guard);
             (prepared.receipt, prepared.work, job)
         };
         self.spawn(job, work);
@@ -504,18 +612,58 @@ impl<B: TestVmLiveBackend> SessionController<B> {
         lookup(&state.db, vm, operation)
     }
 
+    /// Query an operation in `live.sqlite3`, distinguishing confirmed absence (`Ok(None)`)
+    /// from foreign-owner/generation/claim mismatch or DB read errors (`Err(_)`).
+    pub(crate) fn operation_optional(
+        &self,
+        vm: OwnedTestVm,
+        operation: Id,
+    ) -> Result<Option<(Receipt, Option<Completion>)>> {
+        let state = self.lock()?;
+        let present: bool = state.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM test_live_vms WHERE vm=?1)",
+            [vm.vm_id],
+            |row| row.get(0),
+        )?;
+        if !present {
+            return Ok(None);
+        }
+        load_record(&state.db, vm)?;
+        lookup(&state.db, vm, operation)
+    }
+
+    /// Observe an enrolled VM, distinguishing confirmed absence (`Ok(None)`) from
+    /// foreign-owner/generation/claim mismatches or database read errors (`Err(_)`).
+    pub(crate) fn observe_optional(&self, vm: OwnedTestVm) -> Result<Option<Observation>> {
+        let state = self.lock()?;
+        let present: bool = state.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM test_live_vms WHERE vm=?1)",
+            [vm.vm_id],
+            |row| row.get(0),
+        )?;
+        if !present {
+            return Ok(None);
+        }
+        let record = load_record(&state.db, vm)?;
+        Ok(Some(self.classify_observation(&state, vm, &record)))
+    }
+
     pub(crate) fn observe(&self, vm: OwnedTestVm) -> Result<Observation> {
         let state = self.lock()?;
         let record = load_record(&state.db, vm)?;
+        Ok(self.classify_observation(&state, vm, &record))
+    }
+
+    fn classify_observation(&self, state: &State, vm: OwnedTestVm, record: &Record) -> Observation {
         let phase = record.phase;
         let job = state.jobs.get(&vm.vm_id);
         if matches!(job, Some(JobKind::Recovering))
             && let Some((boot, _)) = phase.unreleased()
         {
-            return Ok(Observation::Quarantined(Some(boot)));
+            return Observation::Quarantined(Some(boot));
         }
         let busy = job.is_some();
-        Ok(match phase {
+        match phase {
             Phase::Stopped(Some(release)) if busy => Observation::Stopping(release.evidence.boot),
             Phase::Stopped(release) => Observation::Stopped(release),
             Phase::Starting(receipt) if busy && record.expiry_committed => {
@@ -537,7 +685,8 @@ impl<B: TestVmLiveBackend> SessionController<B> {
                         .is_ok_and(|changed| !changed);
                     let witness = (connected
                         && !record.expiry_committed
-                        && !self.admission_closed.is_cancelled())
+                        && !self.admission_closed.is_cancelled()
+                        && !self.public_fenced())
                     .then_some(live.witness);
                     Observation::Running(boot, witness)
                 }
@@ -547,7 +696,7 @@ impl<B: TestVmLiveBackend> SessionController<B> {
             Phase::Cleaning(_) => Observation::Quarantined(None),
             Phase::Cleaned(receipt) => Observation::Cleaned(receipt),
             _ => Observation::Quarantined(phase.unreleased().map(|(boot, _)| boot)),
-        })
+        }
     }
 
     /// Reconcile a stranded intent, or run one TTL teardown turn. The caller
@@ -610,6 +759,27 @@ impl<B: TestVmLiveBackend> SessionController<B> {
         Ok(())
     }
 
+    /// Legacy/private submissions (`None`) need only open admission; a public submission
+    /// needs the session gate open for its exact activation.
+    fn ensure_public_open(&self, tag: Option<[u8; 32]>) -> Result<()> {
+        self.ensure_admission_open()?;
+        let gate = *self
+            .public_gate
+            .lock()
+            .map_err(|_| SessionRefusal::Closed)?;
+        ensure!(
+            tag.is_none_or(|t| gate == PublicGate::Open(t)),
+            SessionRefusal::Closed
+        );
+        Ok(())
+    }
+
+    fn public_fenced(&self) -> bool {
+        self.public_gate
+            .lock()
+            .map_or(true, |gate| *gate == PublicGate::Fenced)
+    }
+
     /// Journal calls may wait for another holder or block in `SQLite`. Keep
     /// both waits off the runtime that enforces the shutdown deadline.
     fn journal_job<T: Send + 'static>(
@@ -653,7 +823,11 @@ impl<B: TestVmLiveBackend> SessionController<B> {
                 receipt,
                 challenge,
                 expiry,
-            } => self.start(receipt, &challenge, &expiry).await,
+                delivery_guard,
+            } => {
+                self.start(receipt, &challenge, &expiry, delivery_guard.as_ref())
+                    .await
+            }
             Work::Release(release) => self.release(release).await,
             Work::Dispose(offline) => self.dispose(offline).await,
             Work::Drain(boot) => {
@@ -669,21 +843,36 @@ impl<B: TestVmLiveBackend> SessionController<B> {
         receipt: Receipt,
         challenge: &ReadinessChallenge,
         expiry: &CancellationToken,
+        delivery_guard: Option<&DeliveryGuard>,
     ) -> Result<()> {
         let boot = receipt.boot;
         let by = Instant::now() + LAUNCH_BUDGET;
+        let launch = async {
+            match delivery_guard {
+                Some(fence) => match self.backend.start_guarded(boot, by, fence.clone()).await {
+                    Guarded::Delivered(link) => link,
+                    Guarded::Refused => None,
+                },
+                None => self.backend.start(boot, by).await,
+            }
+        };
         let launched = tokio::select! {
             biased;
             () = self.admission_closed.cancelled() => None,
             () = expiry.cancelled() => None,
-            result = bounded(by, || self.backend.start(boot, by)) => result.flatten(),
+            result = bounded(by, || launch) => result.flatten(),
         };
         let mut operation = Some(receipt.operation);
+        let ready_guard = delivery_guard.cloned();
         let release = match launched {
             Some(mut link) if link.identity == boot => {
                 let mut pending = self.ack(challenge, &mut link, expiry).await.map(|witness| {
                     self.journal_job(move |controller| {
-                        controller.commit_ready(receipt, Live { link, witness })
+                        controller.commit_ready(
+                            receipt,
+                            Live { link, witness },
+                            ready_guard.as_ref(),
+                        )
                     })
                 });
                 if let Some(write) = pending.as_mut() {
@@ -736,7 +925,12 @@ impl<B: TestVmLiveBackend> SessionController<B> {
         }
     }
 
-    fn commit_ready(&self, receipt: Receipt, live: Live) -> Result<()> {
+    fn commit_ready(
+        &self,
+        receipt: Receipt,
+        live: Live,
+        delivery_guard: Option<&DeliveryGuard>,
+    ) -> Result<()> {
         let mut state = self.lock()?;
         self.ensure_admission_open()?;
         ensure!(
@@ -763,21 +957,45 @@ impl<B: TestVmLiveBackend> SessionController<B> {
             Completion::GuestReady(live.witness),
         )?;
         self.ensure_admission_open()?;
-        tx.commit()?;
+        if let Some(fence) = delivery_guard {
+            let mut tx = Some(tx);
+            fence.commit(receipt.boot, &mut || {
+                self.ensure_admission_open()?;
+                let tx = tx
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("GuestReady committed"))?;
+                tx.commit()?;
+                Ok(())
+            })?;
+        } else {
+            tx.commit()?;
+        }
         state.live.insert(receipt.boot.vm.vm_id, live);
         Ok(())
     }
 
     async fn release(self: &Arc<Self>, work: ReleaseWork) -> Result<()> {
-        let released = match work.route {
-            ReleaseRoute::Owned => self.stop_boot(work.boot).await,
-            ReleaseRoute::Orphan => self.recover_boot(work.boot).await,
-        };
-        let completion = match work.route {
-            ReleaseRoute::Owned => {
-                released.map_or(Completion::UncertainCustody, Completion::Stopped)
+        let (released, completion) = match (work.route, &work.delivery_guard) {
+            (ReleaseRoute::Owned, Some(fence)) => {
+                // A refused public transfer still releases the boot, privately, and never
+                // reports `Stopped`; the public stop and the private reap have separate evidence.
+                let (released, delivered) = self.stop_boot_guarded(work.boot, fence).await;
+                let completion = match (delivered, released) {
+                    (true, Some(receipt)) => Completion::Stopped(receipt),
+                    (true, None) => Completion::UncertainCustody,
+                    (false, released) => Completion::Interrupted(released),
+                };
+                (released, completion)
             }
-            ReleaseRoute::Orphan => Completion::Interrupted(released),
+            (ReleaseRoute::Owned, None) => {
+                let released = self.stop_boot(work.boot).await;
+                let completion = released.map_or(Completion::UncertainCustody, Completion::Stopped);
+                (released, completion)
+            }
+            (ReleaseRoute::Orphan, _) => {
+                let released = self.recover_boot(work.boot).await;
+                (released, Completion::Interrupted(released))
+            }
         };
         self.settle_release(work.boot, work.operation, completion, released)
             .await
@@ -800,6 +1018,33 @@ impl<B: TestVmLiveBackend> SessionController<B> {
             .await
             .flatten()?;
         verified(boot, evidence, ReleaseDisposition::Forced)
+    }
+
+    async fn stop_boot_guarded(
+        &self,
+        boot: BootIdentity,
+        fence: &DeliveryGuard,
+    ) -> (Option<ReleaseReceipt>, bool) {
+        let graceful_by = Instant::now() + GRACEFUL_BUDGET;
+        let stop = self
+            .teardown_before(graceful_by, true, |by| {
+                self.backend.graceful_stop_guarded(boot, by, fence.clone())
+            })
+            .await;
+        let delivered = matches!(stop, Some(Guarded::Delivered(_)));
+        if let Some(Guarded::Delivered(GracefulStop::Released(evidence))) = stop
+            && let Some(receipt) = verified(boot, evidence, ReleaseDisposition::Graceful)
+        {
+            return (Some(receipt), true);
+        }
+        let reaped = self
+            .teardown_before(graceful_by + REAP_BUDGET, false, |by| {
+                self.backend.force_reap(boot, by)
+            })
+            .await
+            .flatten();
+        let receipt = reaped.and_then(|e| verified(boot, e, ReleaseDisposition::Forced));
+        (receipt, delivered)
     }
 
     async fn recover_boot(&self, boot: BootIdentity) -> Option<ReleaseReceipt> {
@@ -912,6 +1157,7 @@ enum Work {
         receipt: Receipt,
         challenge: ReadinessChallenge,
         expiry: CancellationToken,
+        delivery_guard: Option<DeliveryGuard>,
     },
     Release(ReleaseWork),
     Dispose(OfflineTestVm),
@@ -927,6 +1173,7 @@ struct ReleaseWork {
     boot: BootIdentity,
     operation: Option<Id>,
     route: ReleaseRoute,
+    delivery_guard: Option<DeliveryGuard>,
 }
 
 struct Prepared {
@@ -989,6 +1236,7 @@ fn prepare(
                 receipt,
                 challenge: ReadinessChallenge { boot, token },
                 expiry: CancellationToken::new(),
+                delivery_guard: None,
             };
             Ok(Prepared {
                 receipt,
@@ -1006,6 +1254,7 @@ fn prepare(
                 boot,
                 operation: Some(operation),
                 route: ReleaseRoute::Owned,
+                delivery_guard: None,
             });
             Ok(Prepared {
                 receipt,
@@ -1038,6 +1287,7 @@ fn reap_work(
             boot,
             operation: None,
             route: ReleaseRoute::Owned,
+            delivery_guard: None,
         })));
     }
     if let Some((boot, operation)) = phase.unreleased() {
@@ -1045,6 +1295,7 @@ fn reap_work(
             boot,
             operation,
             route: ReleaseRoute::Orphan,
+            delivery_guard: None,
         })));
     }
     match phase {

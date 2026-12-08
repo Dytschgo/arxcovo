@@ -125,6 +125,27 @@ impl Request {
         Self::decode(&read_frame(stream).await?)
     }
 
+    #[cfg(all(test, windows))]
+    pub(crate) async fn read_without_eof_for_windows_pipe(
+        stream: &mut (impl AsyncRead + Unpin),
+    ) -> Result<Self, Error> {
+        let bytes = tokio::time::timeout(TIMEOUT, async {
+            let length = stream.read_u32().await.map_err(|_| Error::Transport)? as usize;
+            if !(1..=LIMIT).contains(&length) {
+                return Err(Error::Invalid);
+            }
+            let mut bytes = vec![0; length];
+            stream
+                .read_exact(&mut bytes)
+                .await
+                .map_err(|_| Error::Transport)?;
+            Ok(bytes)
+        })
+        .await
+        .map_err(|_| Error::Transport)??;
+        Self::decode(&bytes)
+    }
+
     fn decode(bytes: &[u8]) -> Result<Self, Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]

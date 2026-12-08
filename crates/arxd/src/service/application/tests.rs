@@ -87,7 +87,11 @@ struct Injected {
     /// ADR 0086 PR 5: name an owner VM config the service must never open.
     owner_vm: bool,
     local_frames: FramePolicy,
-    installed_vm: Option<crate::mcp::vm::tests::InstalledEnrollment>,
+    linux_test_enrollment: Option<(u32, u32)>,
+    linux_test_peer: Option<(u32, u32)>,
+    linux_test_effects: Option<Arc<dyn InstalledTestEffects>>,
+    linux_test_lazy_effects: Option<Arc<dyn InstalledTestEffects>>,
+    linux_test_staged_peer: Option<(u32, u32, &'static str)>,
 }
 /// ADR 0086 profile inputs: a loopback address, a UI tree and private state.
 struct DashboardFixture {
@@ -111,8 +115,53 @@ impl Hooks for Injected {
     fn local_frame_policy(&self) -> FramePolicy {
         self.local_frames
     }
-    fn installed_test_vm(&self) -> Option<crate::mcp::vm::tests::InstalledEnrollment> {
-        self.installed_vm.clone()
+    fn load_linux_test(
+        &self,
+    ) -> Result<
+        (
+            Layout,
+            ServiceConfig,
+            Option<ValidatedLinuxTestVmEnrollment>,
+        ),
+        ExitCode,
+    > {
+        let (layout, config) = self.load()?;
+        let enrollment = self.linux_test_enrollment.map(|(uid, gid)| {
+            crate::service::linux_test_vm_enrollment::tests::active_for_peer(uid, gid)
+        });
+        Ok((layout, config, enrollment))
+    }
+    fn bind_linux_test(
+        &self,
+        layout: &Layout,
+        client: String,
+        selection: Arc<InstalledLinuxSelection>,
+    ) -> Result<Listener, ExitCode> {
+        let mut listener = self.bind(layout, client)?;
+        listener.attach_linux_test(selection, self.linux_test_peer);
+        Ok(listener)
+    }
+    fn linux_test_effects(
+        &self,
+        _: &Layout,
+        _: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
+    ) -> Option<Arc<dyn InstalledTestEffects>> {
+        self.linux_test_effects.clone()
+    }
+    fn linux_test_staged_peer(&self, layout: &Layout, config: &ServiceConfig) -> StagedPeerCheck {
+        match self.linux_test_staged_peer {
+            Some((u, g, p)) => {
+                Arc::new(move |uid, gid, principal| uid == u && gid == g && principal == p)
+            }
+            None => super::default_linux_test_staged_peer(layout, config),
+        }
+    }
+    fn linux_test_lazy_effects(&self, _: &Layout) -> LazyEffectsFactory {
+        let effects = self.linux_test_lazy_effects.clone();
+        Arc::new(move || effects.clone())
+    }
+    fn linux_test_state_root(&self, _: &Layout) -> PathBuf {
+        self.dir.clone()
     }
     fn load(&self) -> Result<(Layout, ServiceConfig), ExitCode> {
         use sha2::{Digest, Sha256};
@@ -130,7 +179,10 @@ impl Hooks for Injected {
         };
         v["agents"][0]["token_sha256"] =
             hex::encode(Sha256::digest("a".repeat(64).as_bytes())).into();
-        if self.installed_vm.is_some() {
+        if self.linux_test_effects.is_some()
+            || self.linux_test_lazy_effects.is_some()
+            || self.linux_test_staged_peer.is_some()
+        {
             v["agents"].as_array_mut().unwrap().push(serde_json::json!({
                 "principal":"second",
                 "token_sha256":hex::encode(Sha256::digest("b".repeat(64).as_bytes()))
@@ -269,7 +321,11 @@ fn injected(dir: &std::path::Path, failure: Option<&'static str>) -> Injected {
         linux_owner_hardware: None,
         owner_vm: false,
         local_frames: FramePolicy::Opaque,
-        installed_vm: None,
+        linux_test_enrollment: None,
+        linux_test_peer: None,
+        linux_test_effects: None,
+        linux_test_lazy_effects: None,
+        linux_test_staged_peer: None,
     }
 }
 /// Records readiness in the same ordered log as the hooks.

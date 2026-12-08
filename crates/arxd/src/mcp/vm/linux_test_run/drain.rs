@@ -1,4 +1,6 @@
-use super::{REAP_BUDGET, SessionController, SessionRefusal, TestVmLiveBackend, Work, bounded};
+use super::{
+    PublicGate, REAP_BUDGET, SessionController, SessionRefusal, TestVmLiveBackend, Work, bounded,
+};
 use anyhow::{Result, ensure};
 use std::{
     future::Future,
@@ -20,6 +22,62 @@ impl<B: TestVmLiveBackend> SessionController<B> {
     /// journal. Work that already entered the journal remains tracked.
     pub(crate) fn close_admission(&self) {
         self.admission_closed.cancel();
+    }
+
+    /// Fence public Start/Stop for exactly `activation`; a successor's gate is untouched.
+    /// Private TTL reaping (`reap` / `dispose`) stays available under exact custody.
+    pub(crate) fn fence_public_if(&self, activation: [u8; 32]) -> bool {
+        let Ok(mut gate) = self.public_gate.lock() else {
+            return false;
+        };
+        let hit = *gate == PublicGate::Open(activation);
+        if hit {
+            *gate = PublicGate::Fenced;
+        }
+        hit
+    }
+
+    /// Fence every public submission (unresolved custody); later activation must reopen.
+    pub(crate) fn fence_public(&self) {
+        if let Ok(mut gate) = self.public_gate.lock() {
+            *gate = PublicGate::Fenced;
+        }
+    }
+
+    /// Open the public gate for `activation` after authorized activation. Never overrides
+    /// permanent host shutdown (`admission_closed`).
+    pub(crate) fn reopen_public_epoch(&self, activation: [u8; 32]) -> bool {
+        let Ok(mut gate) = self.public_gate.lock() else {
+            return false;
+        };
+        if self.admission_closed.is_cancelled() {
+            return false;
+        }
+        *gate = PublicGate::Open(activation);
+        true
+    }
+
+    /// Whether the public gate is still open for `activation` or already fenced (not a successor).
+    pub(crate) fn public_gate_allows_inverse(&self, activation: [u8; 32]) -> bool {
+        self.public_gate.lock().is_ok_and(|gate| {
+            matches!(*gate, PublicGate::Fenced | PublicGate::Unused)
+                || *gate == PublicGate::Open(activation)
+        })
+    }
+
+    /// Quiesce public boots for `activation` within `deadline` WITHOUT closing admission, so
+    /// private TTL reaping stays active and a later authorized activation opens a fresh gate.
+    pub(crate) async fn quiesce_public_within(
+        self: &Arc<Self>,
+        activation: [u8; 32],
+        deadline: Instant,
+    ) -> Result<()> {
+        ensure!(
+            self.public_gate_allows_inverse(activation),
+            SessionRefusal::Closed
+        );
+        self.fence_public_if(activation);
+        self.drain(deadline).await
     }
 
     /// Publish the shutdown cutoff before cancelling starts. The fence takes

@@ -113,7 +113,7 @@ impl VmStore {
         Self::open_inner_with(dir, now, open_sqlite, |_, _| Ok(()))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn open_with_pre_recovery(
         dir: &Path,
         now: i64,
@@ -361,7 +361,7 @@ impl VmStore {
     /// Execute a `SQLite` IMMEDIATE transaction while holding the caller-supplied
     /// commit guard ACROSS `tx.commit()` so release revocation/expiry/selection turnover
     /// cannot interleave between the final authorization check and durable commit.
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn transact_guarded<T, G>(
         &self,
         run: impl FnOnce(&Transaction<'_>) -> Result<T>,
@@ -380,7 +380,7 @@ impl VmStore {
     }
 
     /// Re-verify held VM database and lock file identities against their on-disk directory.
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn verify_custody(&self, dir: &Path) -> Result<()> {
         verify_state_identity(&self.lock_hold, &dir.join("activity.lock"))?;
         verify_state_identity(&self.database_hold, &dir.join("activity.sqlite3"))?;
@@ -846,13 +846,13 @@ pub(crate) fn full(error: &anyhow::Error) -> bool {
 }
 
 /// Held custody handles pinning a private `SQLite` database and its lock file.
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) struct CustodyHandles {
     database: fs::File,
     lock: fs::File,
 }
 
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 impl CustodyHandles {
     /// Verify the held handles still refer to single-link regular private files with unchanged identity.
     pub(crate) fn verify(&self, dir: &Path, stem: &str) -> Result<()> {
@@ -865,7 +865,7 @@ impl CustodyHandles {
 /// Open a private `SQLite` database with the same held-handle custody guarantees as `VmStore`:
 /// single-link regular files, sidecar privacy checks propagating all non-`NotFound` errors,
 /// exclusive lock file, and pinned main-file identity verification before and after `SQLite` open.
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) fn open_custody_sqlite(dir: &Path, stem: &str) -> Result<(Connection, CustodyHandles)> {
     crate::config::checked_path(dir)?;
     crate::security::private(dir)?;

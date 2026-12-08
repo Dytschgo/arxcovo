@@ -87,10 +87,6 @@ impl VmInventory {
             ToolName::Get => {
                 let id = args.id("vm_id")?;
                 args.end()?;
-                #[cfg(test)]
-                if let Some(installed) = &gate.installed {
-                    return Ok(vm_row(&installed.status(self, id)?, gate, true));
-                }
                 let status = controller.get_status(&self.principal, id)??;
                 let row = vm_row(&status, gate, true);
                 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -100,10 +96,6 @@ impl VmInventory {
             ToolName::Operation => {
                 let id = args.id("operation_id")?;
                 args.end()?;
-                #[cfg(test)]
-                if let Some(installed) = &gate.installed {
-                    return Ok(operation_row(installed.operation(self, id)?));
-                }
                 Ok(operation_row(
                     controller.operation_status(&self.principal, id)??,
                 ))
@@ -138,34 +130,6 @@ impl VmInventory {
         Ok(value)
     }
 
-    #[cfg(test)]
-    fn installed_catalog(
-        &self,
-        installed: &super::tests::InstalledAdmission,
-        after: Option<(u8, Id)>,
-        capability: &Value,
-    ) -> Outcome<Value> {
-        if self.supervisor.controller.vault_test_template(
-            super::tests::RECIPE.0,
-            super::tests::RECIPE.1,
-            Guest::UbuntuX86_64,
-        )? != Some(installed.template)
-        {
-            return Err(STATE_UNAVAILABLE);
-        }
-        let sealed = crate::vm::CatalogEntry {
-            kind: 2,
-            id: installed.template,
-            recipe: Some(hex::encode(super::tests::RECIPE.0)),
-            guest: Some(Guest::UbuntuX86_64),
-        };
-        let mut entries = Vec::new();
-        if after.is_none_or(|cursor| cursor < (sealed.kind, sealed.id)) {
-            entries.push(catalog_row(&sealed, false)?);
-        }
-        Ok(json!({"arch":"x86_64","capability":capability,"entries":entries}))
-    }
-
     fn page(&self, gate: &Gate, tool: ToolName, mut args: Args) -> Outcome<Value> {
         let limit: u32 = args.optional("limit")?.unwrap_or(20);
         if !(1..=20).contains(&limit) {
@@ -178,12 +142,6 @@ impl VmInventory {
             .map(|value| self.decode_cursor(tool, value))
             .transpose()?;
         let mut capability = self.supervisor.capability(gate);
-        #[cfg(test)]
-        if tool == ToolName::Catalog
-            && let Some(installed) = &gate.installed
-        {
-            return self.installed_catalog(installed, after, &capability);
-        }
         let mut recipes = self.supervisor.recipes.map(|entry| entry.map(|(id, _)| id));
         let mut static_available = false;
         let mut static_blocked = false;
@@ -236,17 +194,8 @@ impl VmInventory {
                 .map(|row| ((0, row.id), static_row(&row, gate)))
                 .collect()
         } else {
-            #[cfg(test)]
-            let template = gate.installed.as_ref().map(|installed| installed.template);
-            #[cfg(not(test))]
-            let template = None;
             controller
-                .foreground_list(
-                    &self.principal,
-                    after.map(|(_, id)| id),
-                    limit + 1,
-                    template,
-                )??
+                .foreground_list(&self.principal, after.map(|(_, id)| id), limit + 1, None)??
                 .into_iter()
                 .map(|item| ((0, item.id), vm_row(&item, gate, false)))
                 .collect()
@@ -372,7 +321,7 @@ impl VmInventory {
 
 const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-fn encode_cursor(bytes: [u8; 51]) -> String {
+pub(super) fn encode_cursor(bytes: [u8; 51]) -> String {
     let mut output = String::with_capacity(68);
     for chunk in bytes.chunks_exact(3) {
         let [a, b, c] = [chunk[0], chunk[1], chunk[2]];
@@ -388,7 +337,7 @@ fn encode_cursor(bytes: [u8; 51]) -> String {
     output
 }
 
-fn decode_cursor(value: &str) -> Outcome<[u8; 51]> {
+pub(super) fn decode_cursor(value: &str) -> Outcome<[u8; 51]> {
     if value.len() != 68 {
         return Err(INVALID_CURSOR);
     }
@@ -438,7 +387,7 @@ fn static_row(row: &crate::store::vm::static_vm::StaticRow, gate: &Gate) -> Valu
             "vars_digest":hex::encode(row.provenance.vars_digest)}})
 }
 
-fn catalog_row(entry: &crate::vm::CatalogEntry, buildable: bool) -> Outcome<Value> {
+pub(super) fn catalog_row(entry: &crate::vm::CatalogEntry, buildable: bool) -> Outcome<Value> {
     let id = hex::encode(entry.id);
     Ok(
         match (
@@ -468,6 +417,34 @@ fn guest_wire(guest: Guest) -> &'static str {
         Guest::UbuntuX86_64 => "ubuntu",
         Guest::WindowsX86_64 => "windows",
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn vm_row_direct(status: &VmStatus, get: bool) -> Value {
+    let mut value =
+        json!({"vm_id":hex::encode(status.id),"state":status.state,"ready":status.ready});
+    if let Some(template) = status.template {
+        value["template_id"] = json!(hex::encode(template));
+    }
+    if let Some(guest) = status.guest {
+        value["guest"] = json!(guest_wire(guest));
+    }
+    if let Some(expires) = status.expires_at_ms {
+        value["expires_at_ms"] = json!(expires);
+    }
+    if let Some(expired) = status.expired_at_ms {
+        value["expired_at_ms"] = json!(expired);
+    }
+    if get {
+        value["snapshots"] = json!([]);
+        if let Some(activity) = status.cleanup_activity {
+            value["cleanup_activity_id"] = json!(activity);
+        }
+        if let Some(cleanup) = status.cleanup.and_then(cleanup_wire) {
+            value["cleanup"] = json!(cleanup);
+        }
+    }
+    value
 }
 
 fn vm_row(status: &VmStatus, gate: &Gate, get: bool) -> Value {
@@ -510,7 +487,7 @@ fn status_label(status: Status) -> &'static str {
     }
 }
 
-fn operation_row(operation: OperationStatus) -> Value {
+pub(super) fn operation_row(operation: OperationStatus) -> Value {
     let mut value = receipt(operation.id, operation.expires_at_ms);
     value["action"] = json!(operation.action);
     value["state"] = json!(status_label(operation.state));

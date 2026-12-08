@@ -7,9 +7,12 @@ use super::{
     owner_worker::{Drain, OWNER_WORKER_DRAIN, OwnerExecution, Settings, Supervisor},
     preflight::ExecutionUnavailable,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use super::{
-    linux_test_installed::InstalledLinuxSelection,
+    linux_test_installed::{
+        InstalledControlEntry, InstalledLinuxSelection, InstalledTestEffects, InstalledTestRuntime,
+        LazyEffectsFactory, NativeDormantEffects, StagedPeerCheck,
+    },
     linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
 };
 use crate::{
@@ -47,12 +50,8 @@ pub(crate) trait Hooks: Send + Sync + 'static {
     fn local_frame_policy(&self) -> FramePolicy {
         FramePolicy::Opaque
     }
-    #[cfg(test)]
-    fn installed_test_vm(&self) -> Option<crate::mcp::vm::tests::InstalledEnrollment> {
-        None
-    }
     fn load(&self) -> Result<(Layout, ServiceConfig), ExitCode>;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     fn load_linux_test(
         &self,
     ) -> Result<
@@ -69,7 +68,7 @@ pub(crate) trait Hooks: Send + Sync + 'static {
     fn layout(&self, layout: &Layout) -> Result<Vec<native::Observed>, ExitCode>;
     fn store(&self, layout: &Layout) -> Result<Activity, ExitCode>;
     fn bind(&self, layout: &Layout, client: String) -> Result<Listener, ExitCode>;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     fn bind_linux_test(
         &self,
         layout: &Layout,
@@ -77,6 +76,31 @@ pub(crate) trait Hooks: Send + Sync + 'static {
         _: Arc<InstalledLinuxSelection>,
     ) -> Result<Listener, ExitCode> {
         self.bind(layout, client)
+    }
+    #[cfg(any(target_os = "linux", test))]
+    fn linux_test_effects(
+        &self,
+        _: &Layout,
+        _: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
+    ) -> Option<Arc<dyn InstalledTestEffects>> {
+        None
+    }
+    /// Staged peer matcher for the lazy inactive-baseline `ARXQ` control route.
+    /// Defaults strictly fail-closed until a validated staged identity is supplied;
+    /// runs without opening any VM DBs, journals, or schedulers.
+    #[cfg(any(target_os = "linux", test))]
+    fn linux_test_staged_peer(&self, layout: &Layout, config: &ServiceConfig) -> StagedPeerCheck {
+        default_linux_test_staged_peer(layout, config)
+    }
+    /// Lazy effects factory for an authenticated `ARXQ` request arriving on an inactive baseline.
+    /// Returns `None` on dormant native Linux without creating any VM DBs or schedulers.
+    #[cfg(any(target_os = "linux", test))]
+    fn linux_test_lazy_effects(&self, _: &Layout) -> LazyEffectsFactory {
+        Arc::new(|| None)
+    }
+    #[cfg(any(target_os = "linux", test))]
+    fn linux_test_state_root(&self, layout: &Layout) -> PathBuf {
+        layout.state().to_path_buf()
     }
     fn preflight(&self, layout: &Layout, config: &ServiceConfig) -> ExecutionUnavailable;
     fn executor(&self, _: &Layout, _: &ServiceConfig) -> Arc<super::executor::Execution> {
@@ -109,6 +133,13 @@ pub(crate) trait Hooks: Send + Sync + 'static {
         None
     }
 }
+/// Production default staged peer matcher: strictly fail-closed when no validated
+/// staged enrollment exists, refusing `ARXQ` before `ACK`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn default_linux_test_staged_peer(_: &Layout, _: &ServiceConfig) -> StagedPeerCheck {
+    Arc::new(|_uid, _gid, _principal| false)
+}
+
 pub(crate) struct Native {
     #[cfg(windows)]
     session_changes: Arc<tokio::sync::Notify>,
@@ -175,6 +206,14 @@ impl Hooks for Native {
             None,
         )
         .map_err(|_| ExitCode::Endpoint)
+    }
+    #[cfg(any(target_os = "linux", test))]
+    fn linux_test_effects(
+        &self,
+        _: &Layout,
+        enrollment: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
+    ) -> Option<Arc<dyn InstalledTestEffects>> {
+        enrollment.map(|e| Arc::new(NativeDormantEffects::new(e)) as Arc<dyn InstalledTestEffects>)
     }
     fn dashboard(&self, layout: &Layout) -> Result<DashboardPaths, ExitCode> {
         let observed = native::observe_dashboard(layout).map_err(category)?;
@@ -286,14 +325,14 @@ pub(crate) struct ServiceApplication<H = Native> {
     owner_drain_unconfirmed: bool,
     #[cfg(target_os = "linux")]
     cluster: Option<super::cluster_runtime::Child>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     linux_test_selection: Arc<InstalledLinuxSelection>,
+    #[cfg(any(target_os = "linux", test))]
+    linux_test_control: Option<Arc<InstalledControlEntry>>,
     #[cfg(test)]
     discovery: Option<tokio::task::JoinHandle<Result<(), ExitCode>>>,
     #[cfg(test)]
     discovery_started: bool,
-    #[cfg(test)]
-    installed_test_vm: Option<Arc<crate::mcp::vm::Supervisor>>,
     stop: Shutdown,
     endpoint_failure: Shutdown,
 }
@@ -339,14 +378,14 @@ impl<H: Hooks> ServiceApplication<H> {
             owner_drain_unconfirmed: false,
             #[cfg(target_os = "linux")]
             cluster: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", test))]
             linux_test_selection: Arc::default(),
+            #[cfg(any(target_os = "linux", test))]
+            linux_test_control: None,
             #[cfg(test)]
             discovery: None,
             #[cfg(test)]
             discovery_started: false,
-            #[cfg(test)]
-            installed_test_vm: None,
             stop: Shutdown::default(),
             endpoint_failure: Shutdown::default(),
         }
@@ -408,16 +447,18 @@ impl<H: Hooks> ServiceApplication<H> {
 impl<H: Hooks> Application for ServiceApplication<H> {
     async fn load_config(&mut self) -> Result<(), ExitCode> {
         let hooks = self.hooks.clone();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", test))]
         let (layout, config) = {
             let (layout, config, enrollment) =
                 self.blocking.run(move || hooks.load_linux_test()).await?;
-            self.linux_test_selection
-                .replace(enrollment.map(Arc::new))
-                .map_err(|_| ExitCode::Config)?;
+            if layout.platform() == super::layout::Platform::Linux {
+                self.linux_test_selection
+                    .replace(enrollment.map(Arc::new))
+                    .map_err(|_| ExitCode::Config)?;
+            }
             (layout, config)
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", test)))]
         let (layout, config) = self.blocking.run(move || hooks.load()).await?;
         self.layout = Some(layout);
         self.config = Some(config);
@@ -441,14 +482,17 @@ impl<H: Hooks> Application for ServiceApplication<H> {
             .await?;
         let config = self.config.as_ref().ok_or(ExitCode::Config)?;
         #[cfg(any(test, target_os = "linux"))]
-        if layout.platform() == super::layout::Platform::Linux && config.owner_identity().is_some()
-        {
-            activity.dedicated = None;
-            activity.linux_owner_execution = Some(Arc::default());
-            self.activity = Some(Arc::new(activity));
-            return Ok(());
-        }
-        if config.owner_identity().is_some() {
+        let linux_owner = layout.platform() == super::layout::Platform::Linux
+            && config.owner_identity().is_some();
+        #[cfg(not(any(test, target_os = "linux")))]
+        let linux_owner = false;
+        if linux_owner {
+            #[cfg(any(test, target_os = "linux"))]
+            {
+                activity.dedicated = None;
+                activity.linux_owner_execution = Some(Arc::default());
+            }
+        } else if config.owner_identity().is_some() {
             let (_, memory_bytes, pids) = config.limits();
             activity.dedicated = None;
             activity.owner_execution = Some(OwnerExecution::new(Settings {
@@ -467,6 +511,41 @@ impl<H: Hooks> Application for ServiceApplication<H> {
             );
         }
         self.activity = Some(Arc::new(activity));
+        #[cfg(any(target_os = "linux", test))]
+        if layout.platform() == super::layout::Platform::Linux {
+            let enrollment = self.linux_test_selection.enrollment();
+            let state_root = self.hooks.linux_test_state_root(&layout);
+            let initial_runtime =
+                if let Some(effects) = self.hooks.linux_test_effects(&layout, enrollment) {
+                    let selection = self.linux_test_selection.clone();
+                    let open_root = state_root.clone();
+                    let handle = tokio::runtime::Handle::current();
+                    let runtime = self
+                        .blocking
+                        .run(move || {
+                            InstalledTestRuntime::open(&open_root, selection, effects, handle)
+                                .map_err(|_| ExitCode::Store)
+                        })
+                        .await?;
+                    Some(runtime)
+                } else {
+                    None
+                };
+            let staged_peer = self.hooks.linux_test_staged_peer(&layout, config);
+            let lazy_effects = self.hooks.linux_test_lazy_effects(&layout);
+            let entry = InstalledControlEntry::new(
+                self.linux_test_selection.clone(),
+                state_root,
+                initial_runtime.clone(),
+                staged_peer,
+                lazy_effects,
+            );
+            self.linux_test_control = Some(entry);
+            // Start background scheduler/observer ONLY AFTER ownership is registered on `self`.
+            if let Some(runtime) = initial_runtime {
+                runtime.start_background();
+            }
+        }
         Ok(())
     }
     async fn service_start(&mut self) -> Result<(), ExitCode> {
@@ -481,37 +560,23 @@ impl<H: Hooks> Application for ServiceApplication<H> {
             .ok_or(ExitCode::Config)?
             .client_identity()
             .to_owned();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", test))]
         let selection = self.linux_test_selection.clone();
         self.listener = Some(
             self.blocking
                 .run(move || {
-                    #[cfg(target_os = "linux")]
-                    let bound = hooks.bind_linux_test(&layout, client, selection);
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(any(target_os = "linux", test))]
+                    let bound = if layout.platform() == super::layout::Platform::Linux {
+                        hooks.bind_linux_test(&layout, client, selection)
+                    } else {
+                        hooks.bind(&layout, client)
+                    };
+                    #[cfg(not(any(target_os = "linux", test)))]
                     let bound = hooks.bind(&layout, client);
                     bound
                 })
                 .await?,
         );
-        #[cfg(test)]
-        if let Some(enrollment) = self.hooks.installed_test_vm() {
-            let layout = self.layout.as_ref().ok_or(ExitCode::Layout)?;
-            let config = self.config.as_ref().ok_or(ExitCode::Config)?;
-            let owner = config.owner_identity().ok_or(ExitCode::Config)?;
-            if layout.platform() != super::layout::Platform::Linux
-                || owner != config.client_identity()
-                || self.hooks.local_frame_policy() != FramePolicy::StrictTools
-            {
-                return Err(ExitCode::Config);
-            }
-            let owner = owner.to_owned();
-            self.installed_test_vm = Some(
-                self.blocking
-                    .run(move || enrollment.open(&owner).map_err(|_| ExitCode::Store))
-                    .await?,
-            );
-        }
         // Both endpoints are bound before the host reports readiness.
         if let Some(listen) = self
             .config
@@ -679,8 +744,8 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         let request_frames = self.hooks.local_frame_policy();
         #[cfg(not(test))]
         let request_frames = FramePolicy::Opaque;
-        #[cfg(test)]
-        let installed_test_vm = self.installed_test_vm.clone();
+        #[cfg(any(target_os = "linux", test))]
+        let linux_test_control = self.linux_test_control.clone();
         self.serving = Some(tokio::spawn(async move {
             listener
                 .run_service(
@@ -688,8 +753,8 @@ impl<H: Hooks> Application for ServiceApplication<H> {
                     activity,
                     stop,
                     request_frames,
-                    #[cfg(test)]
-                    installed_test_vm,
+                    #[cfg(any(target_os = "linux", test))]
+                    linux_test_control,
                 )
                 .await
                 .map_err(|_| ExitCode::Endpoint)
@@ -734,8 +799,13 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         returned.map_err(|_| ExitCode::Endpoint)?
     }
     fn stop_accepting(&mut self) -> Result<(), ExitCode> {
-        #[cfg(target_os = "linux")]
-        self.linux_test_selection.close();
+        #[cfg(any(target_os = "linux", test))]
+        {
+            self.linux_test_selection.close();
+            if let Some(control) = &self.linux_test_control {
+                control.stop_accepting();
+            }
+        }
         if let Some(e) = self.activity.as_ref().and_then(|a| a.dedicated.as_ref()) {
             e.shutdown();
         }
@@ -748,10 +818,6 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         }
         if let Some(worker) = &self.owner_worker {
             worker.stop();
-        }
-        #[cfg(test)]
-        if let Some(vm) = &self.installed_test_vm {
-            vm.fence();
         }
         #[cfg(any(test, target_os = "linux"))]
         if let Some(execution) = self
@@ -772,93 +838,114 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         Ok(())
     }
     async fn drain(&mut self) -> Result<(), ExitCode> {
-        let mut result = Ok(());
-        #[cfg(target_os = "linux")]
-        if let Some(cluster) = self.cluster.as_mut() {
-            result = cluster.quiesce().await;
-            self.stop.cancel();
-            self.listener.take();
-        }
-        if let Some(task) = self.serving.as_mut() {
-            let served = task.await.map_err(|_| ExitCode::Endpoint).and_then(|r| r);
-            result = result.and(served);
-        }
-        self.serving.take();
-        #[cfg(test)]
-        if let Some(vm) = self.installed_test_vm.take()
-            && Box::pin(crate::mcp::vm::tests::drain_installed_vm(&vm))
-                .await
-                .is_err()
-        {
-            self.owner_drain_unconfirmed = true;
-            result = result.and(Err(ExitCode::Store));
-        }
-        if let Some(task) = self.dashboard_serving.as_mut() {
-            let served = task.await.map_err(|_| ExitCode::Endpoint).and_then(|r| r);
-            result = result.and(served);
-        }
-        self.dashboard_serving.take();
-        // Send shutdown and wait within the bound; past it, abort and confirm
-        // that each worker's Job closed and its process exited. An
-        // unconfirmed release, or a hosted VM teardown the worker did not
-        // confirm clean (ADR 0086 PR 5), fails the drain and the stop audit.
-        if let Some(worker) = self.owner_worker.take() {
-            let unconfirmed = match worker.drain(OWNER_WORKER_DRAIN).await {
-                Drain::Clean | Drain::Forced => false,
-                Drain::VmUnconfirmed | Drain::Unconfirmed => true,
-            };
-            self.owner_drain_unconfirmed |= unconfirmed;
-            if unconfirmed && result.is_ok() {
-                result = Err(ExitCode::Store);
+        self.drain_within(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+            .await
+    }
+    async fn drain_within(&mut self, by: tokio::time::Instant) -> Result<(), ExitCode> {
+        #[cfg(any(target_os = "linux", test))]
+        let linux_control = self.linux_test_control.clone();
+        #[cfg(any(target_os = "linux", test))]
+        let linux_drain = Box::pin(async move {
+            if let Some(ctrl) = linux_control {
+                ctrl.drain_within(by).await
+            } else {
+                Ok(())
             }
-        }
-        if let Some(owner) = self
-            .activity
-            .as_ref()
-            .and_then(|a| a.owner_execution.as_ref())
-        {
-            owner.drain().await;
-        }
-        if let Some(e) = self.activity.as_ref().and_then(|a| a.dedicated.as_ref()) {
+        });
+
+        let drain_service = Box::pin(async {
+            let mut result = Ok(());
+            #[cfg(target_os = "linux")]
+            if let Some(cluster) = self.cluster.as_mut() {
+                result = cluster.quiesce().await;
+                self.stop.cancel();
+                self.listener.take();
+            }
+            if let Some(task) = self.serving.as_mut() {
+                let served = task.await.map_err(|_| ExitCode::Endpoint).and_then(|r| r);
+                result = result.and(served);
+            }
+            self.serving.take();
+            if let Some(task) = self.dashboard_serving.as_mut() {
+                let served = task.await.map_err(|_| ExitCode::Endpoint).and_then(|r| r);
+                result = result.and(served);
+            }
+            self.dashboard_serving.take();
+            // Send shutdown and wait within the bound; past it, abort and confirm
+            // that each worker's Job closed and its process exited. An
+            // unconfirmed release, or a hosted VM teardown the worker did not
+            // confirm clean (ADR 0086 PR 5), fails the drain and the stop audit.
+            if let Some(worker) = self.owner_worker.take() {
+                let unconfirmed = match worker.drain(OWNER_WORKER_DRAIN).await {
+                    Drain::Clean | Drain::Forced => false,
+                    Drain::VmUnconfirmed | Drain::Unconfirmed => true,
+                };
+                self.owner_drain_unconfirmed |= unconfirmed;
+                if unconfirmed && result.is_ok() {
+                    result = Err(ExitCode::Store);
+                }
+            }
+            if let Some(owner) = self
+                .activity
+                .as_ref()
+                .and_then(|a| a.owner_execution.as_ref())
+            {
+                owner.drain().await;
+            }
+            if let Some(e) = self.activity.as_ref().and_then(|a| a.dedicated.as_ref()) {
+                #[cfg(test)]
+                self.hooks.discovery_barrier("drain_execution");
+                let drained = e.drain().await.map_err(|_| ExitCode::Store);
+                if result.is_ok() {
+                    result = drained;
+                }
+            }
             #[cfg(test)]
-            self.hooks.discovery_barrier("drain_execution");
-            let drained = e.drain().await.map_err(|_| ExitCode::Store);
-            if result.is_ok() {
-                result = drained;
+            if let Some(task) = self.discovery.as_mut() {
+                self.hooks.discovery_barrier("drain_sequence");
+                let joined = task.await.map_err(|_| ExitCode::Store).and_then(|r| r);
+                if result.is_ok() {
+                    result = joined;
+                }
             }
-        }
-        #[cfg(test)]
-        if let Some(task) = self.discovery.as_mut() {
-            self.hooks.discovery_barrier("drain_sequence");
-            let joined = task.await.map_err(|_| ExitCode::Store).and_then(|r| r);
-            if result.is_ok() {
-                result = joined;
+            #[cfg(test)]
+            self.discovery.take();
+            #[cfg(test)]
+            self.hooks.discovery_barrier("drain_blocking");
+            self.blocking.drain().await;
+            #[cfg(any(test, target_os = "linux"))]
+            if let Some(execution) = self
+                .activity
+                .as_ref()
+                .and_then(|a| a.linux_owner_execution.as_ref())
+                && !execution.drain().await
+            {
+                self.owner_drain_unconfirmed = true;
+                result = result.and(Err(ExitCode::Store));
             }
-        }
-        #[cfg(test)]
-        self.discovery.take();
-        #[cfg(test)]
-        self.hooks.discovery_barrier("drain_blocking");
-        self.blocking.drain().await;
-        #[cfg(any(test, target_os = "linux"))]
-        if let Some(execution) = self
-            .activity
-            .as_ref()
-            .and_then(|a| a.linux_owner_execution.as_ref())
-            && !execution.drain().await
-        {
+            if let Some(activity) = self.activity.clone() {
+                let pending = self
+                    .blocking
+                    .run(move || activity.shutdown_pending().map_err(|_| ExitCode::Store))
+                    .await;
+                if result.is_ok() {
+                    result = pending;
+                }
+            }
+            result
+        });
+
+        #[cfg(any(target_os = "linux", test))]
+        let (mut result, linux_res) = tokio::join!(drain_service, linux_drain);
+        #[cfg(not(any(target_os = "linux", test)))]
+        let result = drain_service.await;
+
+        #[cfg(any(target_os = "linux", test))]
+        if linux_res.is_err() {
             self.owner_drain_unconfirmed = true;
             result = result.and(Err(ExitCode::Store));
         }
-        if let Some(activity) = self.activity.clone() {
-            let pending = self
-                .blocking
-                .run(move || activity.shutdown_pending().map_err(|_| ExitCode::Store))
-                .await;
-            if result.is_ok() {
-                result = pending;
-            }
-        }
+        let _ = by;
         result
     }
     async fn finish_after_drain(&mut self, drained: bool) -> Result<(), ExitCode> {
@@ -893,8 +980,10 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         self.dashboard_pins.clear();
         self.listener.take();
         self.activity.take();
-        #[cfg(test)]
-        self.installed_test_vm.take();
+        #[cfg(any(target_os = "linux", test))]
+        if let Some(control) = self.linux_test_control.take() {
+            control.stop_accepting();
+        }
         self.pins.clear();
         Ok(())
     }

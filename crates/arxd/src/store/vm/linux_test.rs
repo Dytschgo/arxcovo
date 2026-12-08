@@ -15,7 +15,7 @@ pub(crate) use boots::{
     BootEpoch, BootRequest, ReleaseOwner, ReleaseRoute, current_boot, record_boot, record_restart,
     require_released_boot,
 };
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) use boots::{current_boot_with_release, record_release, rollback_unstarted_boot};
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
@@ -23,7 +23,7 @@ pub(crate) use settlement::{
     designate_disposal, finish_prepared, pin_disposal_release, pin_flat_disposal, release_boot,
     require_disposal_release, settle_released,
 };
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) use settlement::{disposal_owner, settle_released_scoped};
 
 pub(super) const MIGRATE_V19: &str = "

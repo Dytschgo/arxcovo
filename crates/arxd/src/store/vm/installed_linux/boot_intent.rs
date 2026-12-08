@@ -30,10 +30,19 @@ pub(crate) struct BootIntent {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StartReconciliationStatus {
+    #[cfg(test)]
     ConfirmedNonDelivery,
-    AcceptedInFlight { intent: BootIntent },
-    Completed { status: Status },
-    Uncertain { intent: Option<BootIntent> },
+    #[cfg(test)]
+    AcceptedInFlight {
+        intent: BootIntent,
+    },
+    #[cfg(test)]
+    Completed {
+        status: Status,
+    },
+    Uncertain {
+        intent: Option<BootIntent>,
+    },
 }
 
 impl BootIntent {
@@ -292,6 +301,7 @@ pub(crate) fn reconcile_start_uncertain_in_tx(
     Ok(StartReconciliationStatus::Uncertain { intent })
 }
 
+#[cfg(test)]
 pub(crate) fn read_start_reconciliation(
     db: &Connection,
     scope: &InstalledScope,
