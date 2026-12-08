@@ -281,6 +281,15 @@ mod native;
     any(target_env = "gnu", target_env = "musl")
 ))]
 pub(in crate::vm) use native::{
-    AttemptKey, ChildClosureReceipt, ChildToken, EndpointObservationStage, InstalledIssuer,
-    SpawnPolicy,
+    AsyncLease, AttemptKey, ChildClosureReceipt, ChildToken, EndpointLeases,
+    EndpointObservationStage, EndpointRetirement, InstalledIssuer, LeasedStream, SpawnPolicy,
 };
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(in crate::vm) use native::transfer_tests;

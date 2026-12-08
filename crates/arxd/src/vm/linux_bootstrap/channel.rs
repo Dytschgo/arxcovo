@@ -4,7 +4,7 @@
 use super::{
     invalid,
     manifest::{Layout, MAX_RIGHTS},
-    wire::{Binding, FRAME_SIZE, Record, ready_policy},
+    wire::{Binding, FRAME_SIZE, Record, Role, ready_policy},
 };
 use crate::vm::linux_cgroup_spawn::native::Child;
 use rustix::{
@@ -296,6 +296,29 @@ impl<P: AsFd> SendGo<P> {
     }
 }
 
+/// Pre-transfer refusal vs possible delivery for one guest Go record.
+pub(in crate::vm) enum GuardedSend {
+    Refused(io::Error),
+    Delivered,
+    Uncertain(io::Error),
+}
+
+impl<P: AsFd> SendGo<P> {
+    /// Guest-only. `acquire` runs after the last queue, peer and wait checks,
+    /// immediately before each possible nonblocking `sendmsg`; its guard is
+    /// dropped after that syscall returns and before any wait.
+    pub(in crate::vm) fn send_go_guarded<G>(
+        self,
+        wait: &Wait<'_>,
+        acquire: impl FnMut() -> io::Result<G>,
+    ) -> GuardedSend {
+        if self.0.session.binding.role != Role::Guest {
+            return GuardedSend::Refused(invalid("guarded go is guest-only"));
+        }
+        self.0.send_guarded(wait, acquire)
+    }
+}
+
 pub(super) struct ChildChannel<'a>(Link<BorrowedFd<'a>, OwnedFd>);
 
 impl<'a> ChildChannel<'a> {
@@ -446,6 +469,49 @@ impl<Local: AsFd, Remote: AsFd> Link<Local, Remote> {
         }
     }
 
+    /// Like `send` for a rights-free Go record, but every failure before the
+    /// syscall is a refusal and every unexpected syscall result is uncertain.
+    fn send_guarded<G>(
+        &self,
+        wait: &Wait<'_>,
+        mut acquire: impl FnMut() -> io::Result<G>,
+    ) -> GuardedSend {
+        let frame = match Record::Go.encode(self.session.binding) {
+            Ok(frame) => frame,
+            Err(error) => return GuardedSend::Refused(error),
+        };
+        let mut control = [MaybeUninit::uninit(); CONTROL_SIZE];
+        let mut ancillary = SendAncillaryBuffer::new(&mut control);
+        loop {
+            let guard = wait
+                .check()
+                .and_then(|()| self.check_queue(false, wait))
+                .and_then(|()| self.peer.check(wait))
+                .and_then(|()| wait.check())
+                .and_then(|()| acquire());
+            let guard = match guard {
+                Ok(guard) => guard,
+                Err(error) => return GuardedSend::Refused(error),
+            };
+            let iov = [IoSlice::new(&frame)];
+            let sent = sendmsg(&self.fd, &iov, &mut ancillary, SendFlags::NOSIGNAL);
+            drop(guard);
+            match sent {
+                Ok(FRAME_SIZE) => return GuardedSend::Delivered,
+                Ok(_) => return GuardedSend::Uncertain(invalid("partial bootstrap record")),
+                // SOCK_SEQPACKET queues nothing on EAGAIN.
+                Err(Errno::AGAIN) => {
+                    if let Err(error) = wait.retry(self.fd.as_fd(), PollFlags::OUT) {
+                        return GuardedSend::Refused(error);
+                    }
+                }
+                Err(Errno::INTR) if !wait.immediate => {}
+                Err(Errno::INTR) => return GuardedSend::Refused(Errno::INTR.into()),
+                Err(error) => return GuardedSend::Uncertain(error.into()),
+            }
+        }
+    }
+
     fn try_ready(&self, wait: &Wait<'_>) -> io::Result<Poll<()>> {
         self.peer.check(wait)?;
         match packet(self.fd.as_fd()) {
@@ -584,5 +650,7 @@ fn packet(fd: BorrowedFd<'_>) -> rustix::io::Result<Packet> {
     Ok(packet)
 }
 
+#[cfg(test)]
+pub(in crate::vm) mod guarded_tests;
 #[cfg(test)]
 mod tests;

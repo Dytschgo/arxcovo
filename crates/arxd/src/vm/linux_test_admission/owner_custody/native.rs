@@ -2,7 +2,11 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::BTreeMap, fs::File, io::Read, os::unix::net::UnixStream, sync::Mutex,
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::Read,
+    os::unix::net::UnixStream,
+    sync::Mutex,
     time::Instant,
 };
 
@@ -19,9 +23,13 @@ mod endpoints;
 mod scope;
 #[cfg(test)]
 mod tests;
+mod transfer;
 
 pub(in crate::vm) use child::{AttemptKey, ChildClosureReceipt, ChildToken, SpawnPolicy};
 pub(in crate::vm) use endpoints::EndpointObservationStage;
+#[cfg(test)]
+pub(in crate::vm) use transfer::tests as transfer_tests;
+pub(in crate::vm) use transfer::{AsyncLease, EndpointLeases, EndpointRetirement, LeasedStream};
 
 use child::{
     ChildSnapshotSource, KernelChildSource, RegisteredChild, RegisteredChildWitness,
@@ -41,6 +49,7 @@ enum EndpointSlot {
 struct RegistryState {
     children: BTreeMap<AttemptKey, RegisteredChild>,
     endpoints: BTreeMap<AttemptKey, EndpointSlot>,
+    leases: BTreeSet<AttemptKey>,
 }
 
 /// Opaque installed issuer owning protected enrollment custody and the
@@ -66,6 +75,7 @@ impl InstalledIssuer {
             registry: Mutex::new(RegistryState {
                 children: BTreeMap::new(),
                 endpoints: BTreeMap::new(),
+                leases: BTreeSet::new(),
             }),
         })
     }
@@ -83,6 +93,7 @@ impl InstalledIssuer {
             registry: Mutex::new(RegistryState {
                 children: BTreeMap::new(),
                 endpoints: BTreeMap::new(),
+                leases: BTreeSet::new(),
             }),
         }
     }
