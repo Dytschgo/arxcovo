@@ -1,21 +1,37 @@
 //! Native Linux guest admission ledger types and future live fence boundary.
 #![forbid(unsafe_code)]
 
-use std::time::Instant;
-
 use serde::{Deserialize, Serialize};
 
 use super::{
     BootSubject, Disposition, EndpointBinding, Id, Owner, Refusal, Result,
-    owner_custody::{AttemptKey, ChildClosureReceipt, InstalledOwnerScope, ScopeIdentity},
+    owner_custody::{AttemptKey, InstalledOwnerScope, ScopeIdentity},
 };
 use crate::{
     mcp::vm::linux_test_run::BootIdentity,
     store::vm::linux_test::BootEpoch,
-    vm::{Action, linux_cgroup_spawn::WaitOutcome as Wait, paths::FileIdentity},
+    vm::{Action, paths::FileIdentity},
 };
 
+mod birth;
+mod closure;
+mod evidence;
+mod fence;
+mod gates;
+mod journal;
 pub(in crate::vm) mod ledger;
+mod recovery;
+
+pub(in crate::vm) use birth::GuestMedia;
+pub(in crate::vm) use closure::{
+    BootTurnover, ClosedAttemptEvidence, ClosureEvidence, LeafEmptyEvidence, TransportsRetired,
+};
+pub(in crate::vm) use evidence::{
+    CgroupRootCandidate, GuestMediaSource, GuestProducers, UnavailableGuestProducers,
+};
+pub(in crate::vm) use fence::{FenceParts, GuestChild, NativeLinuxFence, RequestScope, Shared};
+pub(in crate::vm) use gates::MonitorSlot;
+pub(in crate::vm) use journal::{GuestJournal, LocalGuestJournal, VmStoreHandle};
 
 #[cfg(test)]
 mod tests;
@@ -107,32 +123,6 @@ pub(in crate::vm) struct ActiveCapacityCharge {
     pub(in crate::vm) sticky_charge: bool,
 }
 
-/// Producer-sealed `MarkClosed` evidence: no visible field, serde or caller-fact
-/// constructor. `reaped` needs the issuer's sealed `ChildClosureReceipt`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::vm) struct ClosureEvidence(Closure);
-
-/// Persisted closure form; private, so siblings can neither name nor submit it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-enum Closure {
-    NeverPlaced,
-    Reaped(Id, Id, (Id, Id, u64, Id)),
-    OtherBoot(Id),
-}
-
-impl ClosureEvidence {
-    pub(in crate::vm) const NEVER_PLACED: Self = Self(Closure::NeverPlaced);
-    pub(in crate::vm) fn reaped(receipt: ChildClosureReceipt) -> Result<Self> {
-        let (key, child, origin, outcome) = receipt.parts();
-        matches!(outcome, Wait::Exited(_) | Wait::Killed(_) | Wait::Dumped(_))
-            .then_some(Self(Closure::Reaped(key.spawn_attempt_id(), child, origin)))
-            .ok_or(Refusal::CleanupUnconfirmed)
-    }
-    pub(in crate::vm) fn other_boot(current: &InstalledOwnerScope) -> Self {
-        Self(Closure::OtherBoot(current.identity().boot))
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::vm) struct ReplayQuery {
     pub(in crate::vm) installation: Id,
@@ -222,7 +212,7 @@ pub(in crate::vm) enum AttemptTransition {
     RunningConfirmed,
     StopIntent(ReleaseRouteKind),
     RecordForeignMember(Vec<u8>),
-    MarkClosed(ReleaseRouteKind, ClosureEvidence),
+    MarkClosed(ReleaseRouteKind, Box<ClosedAttemptEvidence>),
     SettleRuntime(Disposition),
     Quarantine(Vec<u8>),
 }
@@ -251,7 +241,9 @@ pub(in crate::vm) struct AttemptRecord {
     pub(in crate::vm) sticky_charge: bool,
     pub(in crate::vm) stop_route: Option<ReleaseRouteKind>,
     pub(in crate::vm) release_route: Option<ReleaseRouteKind>,
-    closure: Option<Closure>,
+    closure: Option<closure::Closure>,
+    #[serde(default)]
+    residue: Option<closure::Residue>,
     pub(in crate::vm) terminal_evidence: Option<Vec<u8>>,
 }
 
@@ -293,88 +285,6 @@ impl AttemptRecord {
                     )
         })
     }
-    fn attempt_id(&self) -> Id {
-        let (store, operation, _, phase, boot_nonce) = self.subject_meta;
-        let (vm, generation) = (self.boot.vm.vm_id, self.boot.vm.generation);
-        // The attempt key binds store, operation, VM, generation and nonce only.
-        let subject = BootSubject {
-            store,
-            operation,
-            action: Action::Start,
-            phase,
-            vm,
-            generation,
-            boot_nonce,
-        };
-        AttemptKey::from_subject(subject).spawn_attempt_id()
-    }
-    fn closure_compatible(&self, route: ReleaseRouteKind, c: Closure) -> bool {
-        match c {
-            // Durable non-acquisition: spawn intent is write-ahead, so no
-            // spawn/birth/release flag and no foreign member means no child.
-            Closure::NeverPlaced => {
-                self.child_birth.is_none()
-                    && self.flags & !FLAG_STOP_INTENT == 0
-                    && self.foreign_member_evidence.is_none()
-            }
-            Closure::Reaped(_, child, _) => self.child_birth == Some(child),
-            Closure::OtherBoot(boot) => {
-                route == ReleaseRouteKind::Recover && boot != self.host_actor_leaf.0
-            }
-        }
-    }
-    pub(super) fn reap_consistent(&self) -> bool {
-        matches!(
-            (self.closure, self.release_route),
-            (Some(c), Some(route)) if self.closure_compatible(route, c)
-        )
-    }
-    /// Same boot needs the original parent's exact receipt or durable non-acquisition;
-    /// foreign/quarantine evidence stays charged. Other boot: reconciled `Recover` only.
-    pub(super) fn validate_closure(
-        &self,
-        route: ReleaseRouteKind,
-        ev: ClosureEvidence,
-        reconciling: bool,
-        current: &ScopeIdentity,
-        sticky_foreign: bool,
-    ) -> Result<()> {
-        let same_boot = current.boot == self.host_actor_leaf.0;
-        let clean_history =
-            self.foreign_member_evidence.is_none() && self.terminal_evidence.is_none();
-        let evidence_ok = match ev.0 {
-            Closure::NeverPlaced => clean_history,
-            Closure::Reaped(attempt, _, origin) => {
-                same_boot
-                    && clean_history
-                    && origin == self.host_actor_leaf
-                    && attempt == self.attempt_id()
-            }
-            Closure::OtherBoot(boot) => reconciling && !same_boot && boot == current.boot,
-        };
-        let phase_ok = if reconciling {
-            !matches!(
-                self.phase,
-                AttemptPhase::Closed | AttemptPhase::SettledReleased | AttemptPhase::SettledDirty
-            )
-        } else {
-            self.phase == AttemptPhase::StopIntent && !self.sticky_charge
-        };
-        let route_ok = match route {
-            ReleaseRouteKind::Graceful => {
-                !reconciling
-                    && !sticky_foreign
-                    && self.stop_route == Some(ReleaseRouteKind::Graceful)
-            }
-            ReleaseRouteKind::Force | ReleaseRouteKind::Recover => {
-                self.stop_route != Some(ReleaseRouteKind::Graceful) || reconciling || sticky_foreign
-            }
-        };
-        (phase_ok && evidence_ok && route_ok && self.closure_compatible(route, ev.0))
-            .then_some(())
-            .ok_or(Refusal::CleanupUnconfirmed)
-    }
-
     pub(super) fn new_reserved(req: &ReserveAttempt, auth: &LedgerAuthority) -> Result<Self> {
         let (q, s, re) = (&req.query, auth.scope.identity(), req.run_epoch);
         let act = encode_action(q.subject.action)?;
@@ -418,8 +328,27 @@ impl AttemptRecord {
             stop_route: None,
             release_route: None,
             closure: None,
+            residue: None,
             terminal_evidence: None,
         })
+    }
+}
+
+impl AttemptRecord {
+    pub(super) fn attempt_id(&self) -> Id {
+        let (store, operation, _, phase, boot_nonce) = self.subject_meta;
+        let (vm, generation) = (self.boot.vm.vm_id, self.boot.vm.generation);
+        // The attempt key binds store, operation, VM, generation and nonce only.
+        let subject = BootSubject {
+            store,
+            operation,
+            action: Action::Start,
+            phase,
+            vm,
+            generation,
+            boot_nonce,
+        };
+        AttemptKey::from_subject(subject).spawn_attempt_id()
     }
 }
 
@@ -436,43 +365,5 @@ pub(super) fn encode_action(action: Action) -> Result<u8> {
         Action::Start => Ok(3),
         Action::SealTemplate => Ok(8),
         _ => Err(Refusal::Binding),
-    }
-}
-
-pub(in crate::vm) struct NativeCustodySeam {
-    issuer: super::owner_custody::InstalledIssuer,
-}
-
-impl NativeCustodySeam {
-    pub(in crate::vm) fn open_installed(peer: &std::os::unix::net::UnixStream) -> Result<Self> {
-        Ok(Self {
-            issuer: super::owner_custody::InstalledIssuer::open_installed(peer)?,
-        })
-    }
-    pub(in crate::vm) fn register_child(
-        &self,
-        binding: &super::Binding,
-        child: crate::vm::linux_cgroup_spawn::native::Child,
-        policy: super::owner_custody::SpawnPolicy<'_>,
-    ) -> std::result::Result<
-        super::owner_custody::ChildToken,
-        (Refusal, crate::vm::linux_cgroup_spawn::native::Child),
-    > {
-        self.issuer.register_spawned_child(binding, child, policy)
-    }
-    pub(in crate::vm) fn observe_endpoints(
-        &self,
-        binding: &super::Binding,
-        stage: super::owner_custody::EndpointObservationStage,
-        key: super::owner_custody::AttemptKey,
-    ) -> Result<super::owner_custody::EndpointProof> {
-        self.issuer.endpoints(binding, stage, key)
-    }
-    pub(in crate::vm) fn wait_and_retire(
-        &self,
-        key: super::owner_custody::AttemptKey,
-        until: Instant,
-    ) -> Result<super::owner_custody::ChildClosureReceipt> {
-        self.issuer.wait_and_retire(key, until)
     }
 }

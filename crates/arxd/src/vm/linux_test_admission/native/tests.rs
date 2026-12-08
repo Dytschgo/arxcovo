@@ -12,6 +12,8 @@ use super::super::{
 };
 use super::{
     ClosureEvidence, ResourceCharge, StorageWriterGrant,
+    birth::tests::salted,
+    closure::tests::mc,
     ledger::{
         AttemptPhase, AttemptRecord, AttemptTransition as T, FLAG_BIRTH_UNCERTAIN, GuestLedger,
         LedgerAuthority, ReleaseRouteKind as Route, ReplayQuery, ReserveAttempt,
@@ -27,13 +29,13 @@ use crate::{
     vm::{Action, Id, linux_cgroup_spawn::WaitOutcome, paths::FileIdentity},
 };
 
-const NOW_MS: i64 = 1_800_000_000_000;
-const INSTALLATION: Id = [0x11; 16];
+pub(super) const NOW_MS: i64 = 1_800_000_000_000;
+pub(super) const INSTALLATION: Id = [0x11; 16];
 const PRINCIPAL: &str = "owner-local";
-const WRITER_BINDING_1: [u8; 32] = [0xaa; 32];
-const WRITER_BINDING_2: [u8; 32] = [0xbb; 32];
+pub(super) const WRITER_BINDING_1: [u8; 32] = [0xaa; 32];
+pub(super) const WRITER_BINDING_2: [u8; 32] = [0xbb; 32];
 
-fn make_authority(epoch: i64, binding: [u8; 32]) -> LedgerAuthority {
+pub(super) fn make_authority(epoch: i64, binding: [u8; 32]) -> LedgerAuthority {
     let b = make_binding(Instant::now());
     LedgerAuthority {
         scope: b.owner_scope,
@@ -41,11 +43,11 @@ fn make_authority(epoch: i64, binding: [u8; 32]) -> LedgerAuthority {
     }
 }
 
-fn sample_reserve(salt: u8, auth: &LedgerAuthority) -> ReserveAttempt {
+pub(super) fn sample_reserve(salt: u8, auth: &LedgerAuthority) -> ReserveAttempt {
     let scope = auth.scope.identity();
-    let (vm_id, generation, claim) = ([0x20 + salt; 16], [0x30 + salt; 16], [0x40 + salt; 16]);
-    let (boot_id, operation, boot_nonce) =
-        ([0x50 + salt; 16], [0x60 + salt; 16], [0x70 + salt; 16]);
+    let id = |base| salted(base, salt);
+    let (vm_id, generation, claim) = (id(0x20), id(0x30), id(0x40));
+    let (boot_id, operation, boot_nonce) = (id(0x50), id(0x60), id(0x70));
     let query = ReplayQuery {
         installation: INSTALLATION,
         principal: PRINCIPAL.to_owned(),
@@ -78,13 +80,13 @@ fn sample_reserve(salt: u8, auth: &LedgerAuthority) -> ReserveAttempt {
                 operation,
                 activity: 42 + i64::from(salt),
                 boot: boot_id,
-                worker: [0x80 + salt; 16],
-                transport: [0x90 + salt; 16],
+                worker: id(0x80),
+                transport: id(0x90),
             },
         },
         leaf: FileIdentity {
             volume: 9,
-            file: [0xa0 + salt; 16],
+            file: id(0xa0),
         },
         charge: ResourceCharge {
             vcpus: 2,
@@ -94,13 +96,13 @@ fn sample_reserve(salt: u8, auth: &LedgerAuthority) -> ReserveAttempt {
             inodes: 4,
         },
         endpoints: EndpointBinding {
-            monitor: [0xb0 + salt; 16],
-            guest: [0xc0 + salt; 16],
+            monitor: id(0xb0),
+            guest: id(0xc0),
         },
     }
 }
 
-fn seed_writer(store: &VmStore, epoch: i64, binding: [u8; 32]) {
+pub(super) fn seed_writer(store: &VmStore, epoch: i64, binding: [u8; 32]) {
     store
         .transact(|db| {
             let q = "INSERT INTO linux_test_writer_v1 (singleton,journal,boot_id,binding,epoch)
@@ -112,13 +114,12 @@ fn seed_writer(store: &VmStore, epoch: i64, binding: [u8; 32]) {
         .unwrap();
 }
 
-fn seed_origin(store: &VmStore, req: &mut ReserveAttempt, salt: u8) {
+pub(super) fn seed_origin(store: &VmStore, req: &mut ReserveAttempt, salt: u8) {
     let vm = req.query.boot.vm;
     // One scope per (journal, enrolled anchor): UNIQUE (journal,anchor) and ORIGIN_SQL's
     // `s.anchor = vm.owner` admit no second scope; the singleton allocation is replaced.
-    let scope_id = [0x31u8; 16];
-    let tid = [0x99u8; 16];
-    let (disk_key, vars_key) = ([0x55 + salt; 16], [0x65 + salt; 16]);
+    let (scope_id, tid) = ([0x31u8; 16], [0x99u8; 16]);
+    let (disk_key, vars_key) = (salted(0x55, salt), salted(0x65, salt));
     let run_act = store
         .transact(|db| {
             db.execute(
@@ -155,13 +156,13 @@ fn seed_origin(store: &VmStore, req: &mut ReserveAttempt, salt: u8) {
                 "INSERT INTO linux_test_clone_origin
                  (generation,activity_id,operation,principal,request_key,scope_id,template,golden,disk_key,vars_key,persistent,staging,images,disk_size,vars_size,disk_pin,vars_pin,seed_size,seed_pin)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,4096,1024,2048,1024,512,?11,?12,64,?13)",
-                params![vm.generation, prep_act, req.prep_operation, req.query.principal, [0x71 + salt; 16], scope_id, tid, [0x98u8; 16], disk_key, vars_key, [0x11u8; 32], [0x22u8; 32], [0x33u8; 32]],
+                params![vm.generation, prep_act, req.prep_operation, req.query.principal, salted(0x71, salt), scope_id, tid, [0x98u8; 16], disk_key, vars_key, [0x11u8; 32], [0x22u8; 32], [0x33u8; 32]],
             )?;
             let r_act = crate::store::vm::activity(db, &req.query.principal, vm.vm_id, Action::Start, NOW_MS)?;
             db.execute(
                 "INSERT INTO vm_operations (principal,request_key,operation_id,vm,action,activity_id,valid_through_ms,status,binding_kind,subject_id)
                  VALUES (?1,?2,?3,?4,3,?5,?6,0,'vm',?4)",
-                params![req.query.principal, [0x72 + salt; 16], req.run_epoch.request.operation, vm.vm_id, r_act, NOW_MS + 60_000],
+                params![req.query.principal, salted(0x72, salt), req.run_epoch.request.operation, vm.vm_id, r_act, NOW_MS + 60_000],
             )?;
             db.execute(
                 "INSERT OR REPLACE INTO linux_test_run_v1 (scope_id,epoch,operation,activity,boot,worker,transport,release_owner)
@@ -182,11 +183,11 @@ fn reaped(s: BootSubject, child: Id, origin: Origin, out: WaitOutcome) -> Result
     ClosureEvidence::reaped(ChildClosureReceipt::fixture(parts))
 }
 
-fn recover(ev: ClosureEvidence) -> T {
-    T::MarkClosed(Route::Recover, ev)
+fn recover(ev: ClosureEvidence, r: &AttemptRecord, a: &LedgerAuthority) -> T {
+    mc(Route::Recover, ev, r, a)
 }
 
-fn other_boot(auth: &LedgerAuthority) -> LedgerAuthority {
+pub(super) fn other_boot(auth: &LedgerAuthority) -> LedgerAuthority {
     let mut id = auth.scope.identity();
     id.boot = [0x77; 16];
     let scope = attest_scope(&id, &id).unwrap();
@@ -201,7 +202,7 @@ fn rc(l: &GuestLedger<'_>, a: &LedgerAuthority, r: &AttemptRecord, t: T) -> Resu
     l.reconcile(INSTALLATION, r.operation_id(), r.revision, a, t)
 }
 
-fn drive(
+pub(super) fn drive(
     l: &GuestLedger<'_>,
     a: &LedgerAuthority,
     mut r: AttemptRecord,
@@ -213,7 +214,7 @@ fn drive(
     r
 }
 
-fn to_running(birth: Id) -> Vec<T> {
+pub(super) fn to_running(birth: Id) -> Vec<T> {
     vec![
         T::LeafConfigured,
         T::SpawnIntent,
@@ -321,7 +322,7 @@ fn advance_and_settle_lifecycle(
         }
         rec = tr(ledger, auth, &rec, step).unwrap();
     }
-    let np = T::MarkClosed(Route::Graceful, ClosureEvidence::NEVER_PLACED);
+    let np = mc(Route::Graceful, ClosureEvidence::NEVER_PLACED, &rec, auth);
     assert_eq!(tr(ledger, auth, &rec, np), DENY);
     let ev = reaped(
         subject,
@@ -330,7 +331,7 @@ fn advance_and_settle_lifecycle(
         WaitOutcome::Exited(0),
     )
     .unwrap();
-    rec = tr(ledger, auth, &rec, T::MarkClosed(Route::Graceful, ev)).unwrap();
+    rec = tr(ledger, auth, &rec, mc(Route::Graceful, ev, &rec, auth)).unwrap();
     rec = tr(ledger, auth, &rec, T::SettleRuntime(Disposition::Released)).unwrap();
     assert_eq!(
         (rec.phase, rec.disposition()),
@@ -417,13 +418,13 @@ fn foreign_uncertain_attempt_stays_charged_on_same_boot_until_different_boot_rec
     let lf = rec.host_actor_leaf;
     let exact = reaped(req.query.subject, [0xd3; 16], lf, WaitOutcome::Killed(9)).unwrap();
     assert_eq!(
-        rc(&ledger, &auth1, &rec, recover(exact)),
+        rc(&ledger, &auth1, &rec, recover(exact, &rec, &auth1)),
         Err(Refusal::Binding)
     );
     // Same boot: no receipt, non-acquisition or cold claim clears recorded foreign evidence.
     let same_boot = ClosureEvidence::other_boot(&auth2.scope);
     for ev in [exact, ClosureEvidence::NEVER_PLACED, same_boot] {
-        assert_eq!(rc(&ledger, &auth2, &rec, recover(ev)), DENY);
+        assert_eq!(rc(&ledger, &auth2, &rec, recover(ev, &rec, &auth2)), DENY);
     }
     let held = ledger.active_charge(INSTALLATION, &auth2).unwrap().unwrap();
     assert!(held.sticky_charge && held.phase == AttemptPhase::Quarantined);
@@ -433,10 +434,11 @@ fn foreign_uncertain_attempt_stays_charged_on_same_boot_until_different_boot_rec
     // Different boot: only the attested current boot, through reconciled Recover.
     let cold = other_boot(&auth2);
     let cold_ev = ClosureEvidence::other_boot(&cold.scope);
-    assert_eq!(rc(&ledger, &cold, &rec, recover(same_boot)), DENY);
-    let graceful = T::MarkClosed(Route::Graceful, cold_ev);
+    let got = rc(&ledger, &cold, &rec, recover(same_boot, &rec, &cold));
+    assert_eq!(got, DENY);
+    let graceful = mc(Route::Graceful, cold_ev, &rec, &cold);
     assert_eq!(rc(&ledger, &cold, &rec, graceful), DENY);
-    let rec = rc(&ledger, &cold, &rec, recover(cold_ev)).unwrap();
+    let rec = rc(&ledger, &cold, &rec, recover(cold_ev, &rec, &cold)).unwrap();
     let released = T::SettleRuntime(Disposition::Released);
     assert_eq!(rc(&ledger, &cold, &rec, released), DENY);
     let done = rc(&ledger, &cold, &rec, T::SettleRuntime(Disposition::Dirty)).unwrap();
@@ -482,7 +484,8 @@ fn same_boot_writer_turnover_needs_the_exact_original_parent_receipt_for_a_live_
         reaped(s, child, (lf.0, lf.1, lf.2, bad), ok),
     ];
     for ev in forged {
-        assert_eq!(rc(&ledger, &auth2, &rec, recover(ev.unwrap())), DENY);
+        let got = rc(&ledger, &auth2, &rec, recover(ev.unwrap(), &rec, &auth2));
+        assert_eq!(got, DENY);
     }
     let pending = reaped(s, child, lf, WaitOutcome::Pending);
     assert_eq!(pending, Err(Refusal::CleanupUnconfirmed));
@@ -497,7 +500,7 @@ fn same_boot_writer_turnover_needs_the_exact_original_parent_receipt_for_a_live_
             .is_some()
     );
     let ev = reaped(s, child, lf, WaitOutcome::Killed(9)).unwrap();
-    let closed = rc(&ledger, &auth2, &rec, recover(ev)).unwrap();
+    let closed = rc(&ledger, &auth2, &rec, recover(ev, &rec, &auth2)).unwrap();
     assert_eq!(
         (closed.phase, closed.sticky_charge),
         (AttemptPhase::Closed, false)
@@ -525,15 +528,15 @@ fn never_placed_requires_durable_non_acquisition_and_cold_claims_require_reconci
         let receipt = reaped(req.query.subject, [0xd8; 16], lf, WaitOutcome::Exited(0));
         for ev in [cold, receipt.unwrap()] {
             assert_eq!(
-                tr(&ledger, &auth, &rec, T::MarkClosed(Route::Force, ev)),
+                tr(&ledger, &auth, &rec, mc(Route::Force, ev, &rec, &auth)),
                 DENY
             );
         }
         // SpawnIntent is write-ahead: once durable, birth is unknown and stays charged.
-        let closed = tr(&ledger, &auth, &rec, T::MarkClosed(Route::Force, np));
+        let closed = tr(&ledger, &auth, &rec, mc(Route::Force, np, &rec, &auth));
         if spawned {
             assert_eq!(
-                (closed, rc(&ledger, &auth, &rec, recover(np))),
+                (closed, rc(&ledger, &auth, &rec, recover(np, &rec, &auth))),
                 (DENY, DENY)
             );
         } else {

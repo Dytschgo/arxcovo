@@ -1,12 +1,15 @@
 """Sibling-scope compiler visibility controls for Linux owner custody."""
 
-import json, os, shutil, stat, subprocess, sys, tempfile, unittest
+import importlib.util, json, os, shutil, stat, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 IS_LINUX_X64 = sys.platform.startswith("linux") and os.uname().machine == "x86_64"
 REPARSE_FLAG = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
 MOD = "crate::vm::linux_test_admission::owner_custody"
+_SPEC = importlib.util.spec_from_file_location("linux_guest_fence_probes", Path(__file__).with_name("linux_guest_fence_probes.py"))
+P = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(P)
 ALLOWED_ENV = frozenset(
     "CARGO CARGO_CRATE_NAME CARGO_HOME CARGO_MANIFEST_DIR CARGO_MANIFEST_PATH "
     "CARGO_PKG_AUTHORS CARGO_PKG_DESCRIPTION CARGO_PKG_HOMEPAGE CARGO_PKG_LICENSE "
@@ -37,7 +40,7 @@ pub fn _use_issuer(
     let _ = issuer.connect_registered_endpoints(binding, token.attempt_key())?;
     issuer.wait_and_retire(key, Instant::now())
 }}
-"""
+""" + P.POSITIVE
 
 IMPORT_PORTABLE = [
     ("scope_witness", {"E0603"}, "ScopeWitness", f"use {MOD}::ScopeWitness as _W1;"),
@@ -51,15 +54,15 @@ IMPORT_PORTABLE = [
 ADM = "crate::vm::linux_test_admission::native"
 IMPORT_LINUX = [
     ("native_mod_private", {"E0603"}, "native", f"use {MOD}::native as _N1;"),
-    ("persisted_closure_private", {"E0603"}, "Closure", f"use {ADM}::Closure as _N2;"),
-]
+    ("persisted_closure_private", {"E0603"}, "closure", f"use {ADM}::closure::Closure as _N2;"),
+] + P.IMPORT
 HEADER_PORTABLE = (
     "use crate::vm::linux_test_admission::{Binding, EndpointBinding};\n"
     f"use {MOD}::{{EndpointProof, InstalledOwnerScope, OwnerChildProof, ScopeIdentity}};\nstruct _Fake;\n"
 )
 HEADER_LINUX = HEADER_PORTABLE + (
     f"use {MOD}::{{AttemptKey, ChildClosureReceipt, ChildToken, InstalledIssuer}};\nuse {ADM}::ClosureEvidence;\n"
-)
+) + P.HEADER
 TRAIT_AND_CALL_PORTABLE = [
     ("impl_scope_witness", {"E0603"}, "ScopeWitness", {"E0046"}, f"impl {MOD}::ScopeWitness for _Fake {{}}"),
     ("impl_child_witness", {"E0603"}, "ChildWitness", {"E0046", "E0277"}, f"impl {MOD}::ChildWitness for _Fake {{}}"),
@@ -80,7 +83,7 @@ TRAIT_AND_CALL_LINUX = [
     ("receipt_tuple_field", {"E0616"}, "1", set(), "pub fn _s6(r: ChildClosureReceipt) -> [u8; 16] { r.1 }"),
     ("closure_evidence_ctor", {"E0423"}, "ClosureEvidence", set(), "pub fn _s7() -> ClosureEvidence { ClosureEvidence(loop {}) }"),
     ("closure_evidence_field", {"E0616"}, "0", set(), "pub fn _s8(e: ClosureEvidence) { let _ = e.0; }"),
-]
+] + P.CALL
 STRUCT_PORTABLE = [
     ("child_struct_ctor", {"E0451"}, "scope: loop {}", "pub fn _s1(c: OwnerChildProof) -> OwnerChildProof { OwnerChildProof { scope: loop {}, ..c } }"),
     ("endpoint_struct_ctor", {"E0451"}, "scope: loop {}", "pub fn _s2(e: EndpointProof) -> EndpointProof { EndpointProof { scope: loop {}, ..e } }"),
@@ -89,7 +92,7 @@ STRUCT_LINUX = [
     # Every issuer field has a private type; rustc adds a code-less same-line privacy error.
     ("issuer_struct_private", {"E0451"}, "registry: loop {}", {None}, "pub fn _s3(i: InstalledIssuer) -> InstalledIssuer { InstalledIssuer { registry: loop {}, ..i } }"),
     ("child_token_private", {"E0451"}, "identity: [0; 16]", "pub fn _s4(t: ChildToken) -> ChildToken { ChildToken { identity: [0; 16], ..t } }"),
-]
+] + P.STRUCT
 WRAPPER_PY = f"""import json, os, subprocess, sys
 ALLOWED = {sorted(ALLOWED_ENV)!r}
 args = sys.argv[1:]
