@@ -25,6 +25,8 @@ use crate::vm::{linux_cgroup_spawn::WaitOutcome as Wait, paths::FileIdentity};
 
 #[cfg(test)]
 pub(super) mod tests;
+// Service-side seal of an actor-observed closure; private until F-3b composes it.
+mod remote;
 
 /// Maximum age of a same-boot residue observation at its terminal commit.
 pub(super) const CLOSURE_FRESHNESS: Duration = Duration::from_secs(2);

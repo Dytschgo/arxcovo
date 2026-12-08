@@ -326,7 +326,11 @@ fn host_ns_opens_numeric_proc_dir_without_weakening_nofollow() {
 #[test]
 fn open_installed_refuses_untrusted_seed_and_kernel_scope_detects_revocation() {
     let (svc_peer, remote_peer) = UnixStream::pair().unwrap();
-    let bad_open = InstalledIssuer::open_installed(&svc_peer);
+    let (auth_peer, _auth_remote) = UnixStream::pair().unwrap();
+    // The request channel cannot double as the dedicated authority socket.
+    let shared = InstalledIssuer::open_installed(&svc_peer, &svc_peer);
+    assert_eq!(shared.err(), Some(Refusal::Binding));
+    let bad_open = InstalledIssuer::open_installed(&svc_peer, &auth_peer);
     assert_eq!(bad_open.err(), Some(Refusal::Binding));
     let temp = tempfile::tempdir().unwrap();
     let inst = temp.path().join("installed");
