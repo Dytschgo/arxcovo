@@ -64,6 +64,7 @@ on:
           - guest-compose-secrets-pure
           - guest-compose-wire-validate
           - guest-compose-engine-ps-mounts
+          - guest-compose-engine-invocations
 permissions:
   contents: read
 concurrency:

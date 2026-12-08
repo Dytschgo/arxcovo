@@ -730,6 +730,23 @@ SCOPES = {
         "shards": 4,
         "platform": WINDOWS,
     },
+    "guest-compose-engine-invocations": {
+        "package": "arx-guest",
+        "files": [COMPOSE_ENGINE],
+        "tests": [],
+        "lib_tests": "compose::engine::invocation_tests::",
+        "include_re": mutation_labels(
+            COMPOSE_ENGINE,
+            "global|compose_with_file|compose|image_inspect|image_pull|volume_list|volume_label|"
+            "volume_mountpoint|volume_create|compose_up|compose_recreate_file|compose_recreate|"
+            "compose_stop|compose_down|container_stop|container_rm|container_inspect_mounts|"
+            "network_list|network_rm|compose_ps",
+        ),
+        "covers": "Compose engine fixed Docker argv, project and revision paths, ownership labels, "
+                  "timeouts and capture flags for every invocation builder",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
 }
 # Reviewed attribute lines that compile an item out of the x86_64 Windows sweep.
 INACTIVE_GATES = {
