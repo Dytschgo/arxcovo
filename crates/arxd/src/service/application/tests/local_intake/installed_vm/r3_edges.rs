@@ -238,6 +238,13 @@ async fn local_custody_loss_while_active_latches_inverse_drains_boot_and_restore
             Some(Outcome::Refused),
             "unresolved local custody must continue blocking fresh activation"
         );
+        // The restore counter moves before the inverse commits `revoked`; cancelling in between
+        // would stop the confirmation, so let the durable completion land before shutdown.
+        wait_until(
+            "local custody inverse must durably revoke the active release before shutdown",
+            || release_inverse_committed(&dir_path),
+        )
+        .await;
         request.cancel();
     })
     .await;
@@ -399,13 +406,18 @@ async fn cross_journal_submit_failure_rolls_back_epoch_and_start_failed_releases
         .await;
         assert_eq!(s2["ok"], true, "{s2}");
 
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while fx.counters.restores.load(Ordering::SeqCst) < 1 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("observer must complete inverse after expiry");
+        // The restore counter moves before the inverse commits, and the failed submit settles
+        // its epoch rollback on its own task: wait for both durable transitions.
+        let rolled_back = (1, owner1);
+        wait_until(
+            "observer must durably complete inverse and roll back the unstarted epoch after expiry",
+            || {
+                fx.counters.restores.load(Ordering::SeqCst) >= 1
+                    && release_inverse_committed(&dir_path)
+                    && read_storage_boot_epoch(&dir_path) == rolled_back
+            },
+        )
+        .await;
         assert_eq!(
             read_storage_boot_epoch(&dir_path),
             (1, owner1),
