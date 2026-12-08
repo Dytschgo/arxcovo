@@ -10,7 +10,7 @@ use crate::vm::{
 use rustix::process::{PidfdFlags, WaitId, WaitIdOptions, getpid, pidfd_open, waitid};
 use std::{fs::OpenOptions, path::Path, sync::atomic::Ordering, thread};
 
-struct AbsentProvider;
+pub(super) struct AbsentProvider;
 
 impl ControlFence for AbsentProvider {
     type Permit<'a> = ();
