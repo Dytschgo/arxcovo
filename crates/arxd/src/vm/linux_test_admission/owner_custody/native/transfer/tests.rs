@@ -141,9 +141,9 @@ pub(in crate::vm) fn register(issuer: &InstalledIssuer, binding: &Binding, h: Op
     issuer.registry.lock().unwrap().children.insert(key, reg);
 }
 
-/// Installs a `Connected` slot whose pinned originals are one end of two
+/// Installs a `Connected` slot for `key` whose pinned originals are one end of two
 /// socket pairs; returns the QEMU-side peers. The pid is metadata only.
-fn connect(fx: &Fx) -> (UnixStream, UnixStream) {
+pub(in crate::vm) fn connect(fx: &Fx, key: AttemptKey) -> (UnixStream, UnixStream) {
     let ((qm, qp), (gm, gp)) = (UnixStream::pair().unwrap(), UnixStream::pair().unwrap());
     let pin = |stream, name| PinnedStream {
         stream,
@@ -153,7 +153,7 @@ fn connect(fx: &Fx) -> (UnixStream, UnixStream) {
         expected_full_path: PathBuf::from(name),
     };
     let conn = ConnectedEndpoints {
-        key: fx.key,
+        key,
         child_pid: 4300,
         child_identity: sc::birth_id(4300, 9009),
         runtime_identity: ident(1, 3),
@@ -163,7 +163,7 @@ fn connect(fx: &Fx) -> (UnixStream, UnixStream) {
     };
     let slot = EndpointSlot::Connected(Box::new(conn));
     let reg = &fx.issuer.registry;
-    reg.lock().unwrap().endpoints.insert(fx.key, slot);
+    reg.lock().unwrap().endpoints.insert(key, slot);
     for p in [&qp, &gp] {
         p.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
     }
@@ -197,7 +197,7 @@ fn lease_is_one_shot_and_requires_connected_live_child() {
     let slot = EndpointSlot::Connecting;
     issuer.registry.lock().unwrap().endpoints.insert(key, slot);
     assert_eq!(issuer.lease_endpoints(b, key).err(), net);
-    let _peers = connect(&fx);
+    let _peers = connect(&fx, fx.key);
     let mut other = fx.binding.subject;
     other.boot_nonce = [0x42; 16];
     let wrong = AttemptKey::from_subject(other);
@@ -220,7 +220,7 @@ fn lease_is_one_shot_and_requires_connected_live_child() {
 fn async_lease_drop_closes_io_fd_before_retirement() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let fx = fixture();
-    let (_qp, mut gp) = connect(&fx);
+    let (_qp, mut gp) = connect(&fx, fx.key);
     let (leases, retirement) = fx.issuer.lease_endpoints(&fx.binding, fx.key).unwrap();
     let mut guest = {
         let _ctx = rt.enter();
@@ -241,7 +241,7 @@ fn async_lease_drop_closes_io_fd_before_retirement() {
     assert!(now.map_or_else(|e| e == Errno::NOENT, |st| fid(&st) != held));
     // Converting outside a runtime fails but still closes and retires.
     let fx = fixture();
-    let _peers = connect(&fx);
+    let _peers = connect(&fx, fx.key);
     let (leases, retirement) = fx.issuer.lease_endpoints(&fx.binding, fx.key).unwrap();
     drop(leases.monitor);
     assert!(leases.guest.into_async().is_err() && retirement.retired());
@@ -250,7 +250,7 @@ fn async_lease_drop_closes_io_fd_before_retirement() {
 #[test]
 fn peer_sees_eof_only_after_lease_and_metadata_close() {
     let fx = fixture();
-    let (mut qp, mut gp) = connect(&fx);
+    let (mut qp, mut gp) = connect(&fx, fx.key);
     let (leases, retirement) = fx.issuer.lease_endpoints(&fx.binding, fx.key).unwrap();
     (&leases.monitor.stream).write_all(b"qmp").unwrap();
     let mut got = [0u8; 3];
@@ -269,7 +269,7 @@ fn endpoint_slot_closed_turns_true_only_after_wait_and_retire() {
     let fx = fixture();
     let child = spawn_sleep(fx.key.spawn_attempt_id(), "30");
     register(&fx.issuer, &fx.binding, Some(child));
-    let (mut qp, _gp) = connect(&fx);
+    let (mut qp, _gp) = connect(&fx, fx.key);
     drop(fx.issuer.lease_endpoints(&fx.binding, fx.key).unwrap());
     // A live child cannot be reaped, so the metadata slot persists.
     let early = fx.issuer.wait_and_retire(fx.key, Instant::now());

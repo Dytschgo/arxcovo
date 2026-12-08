@@ -93,6 +93,14 @@ pub(in crate::vm) fn guest_go() -> (SendGo<OwnedFd>, OwnedFd) {
     (sender, child)
 }
 
+/// Like `guest_go`, but the actor's write side is shut, so the single
+/// `sendmsg` fails after the guard (EPIPE): an uncertain delivery.
+pub(in crate::vm) fn guest_go_shut() -> (SendGo<OwnedFd>, OwnedFd) {
+    let (sender, child, observer) = go(Layout::Guest, GUEST);
+    shutdown(&observer, Shutdown::Write).unwrap();
+    (sender, child)
+}
+
 /// Verified guest Go records queued on `child`.
 pub(in crate::vm) fn guest_go_count(child: BorrowedFd<'_>) -> usize {
     received_go(child, 0, GUEST)

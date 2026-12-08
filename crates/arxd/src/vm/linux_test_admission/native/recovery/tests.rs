@@ -11,6 +11,7 @@ use std::sync::{
 use super::super::{
     ActiveCapacityCharge, AttemptPhase, AttemptRecord, AttemptTransition as T, GuestJournal,
     LedgerAuthority, LocalGuestJournal, ReleaseRouteKind as Route, ReplayQuery, ReserveAttempt,
+    VmStoreHandle,
     fence::{
         NativeLinuxFence,
         tests::{CHILD_PID, Rig, set_leaf},
@@ -18,6 +19,7 @@ use super::super::{
 };
 use crate::vm::linux_test_admission::{
     AdmissionError, ChildClosure, Disposition, Id, LinuxFence, Refusal, Result, StopProof,
+    owner_custody::transfer_tests::connect,
 };
 
 const DENY: Option<Refusal> = Some(Refusal::CleanupUnconfirmed);
@@ -136,6 +138,49 @@ fn population_between_quiesce_and_settle_records_a_foreign_member() {
     let rec = rig.record();
     assert_eq!(rec.phase, AttemptPhase::Closed);
     assert!(rig.with(|e| e.settled.is_none() && e.leaf.foreign().is_some()));
+    // No durable settlement, so the leaf is never removed.
+    assert!(rig.leaf_dir().is_dir());
+}
+
+#[test]
+fn unretired_leases_leave_the_reaped_attempt_unconfirmed_until_dropped() {
+    let mut rig = Rig::new(0x2a);
+    let child = rig.born("30");
+    rig.drains();
+    rig.scope(Route::Force, None);
+    let _peers = connect(&rig.fx, rig.key);
+    let leases = rig.fence.lease().unwrap();
+    set_leaf(&rig.leaf_dir(), &[]);
+    let proof = rig.fence.quiesce(&rig.binding(), Some(&child));
+    assert!(matches!(proof, StopProof::Unconfirmed));
+    // Reaped once and cached; the leased transports keep the charge.
+    assert!(rig.with(|e| e.receipt.is_some() && e.closed.is_none()));
+    assert_eq!(rig.record().phase, AttemptPhase::StopIntent);
+    drop(leases);
+    let proof = closed(rig.fence.quiesce(&rig.binding(), Some(&child)));
+    assert!(proof.forced && proof.workers_joined);
+}
+
+#[test]
+fn a_child_reaped_elsewhere_gives_no_receipt_and_keeps_the_charge() {
+    let mut rig = Rig::new(0x2b);
+    let child = rig.born("30");
+    rig.drains();
+    set_leaf(&rig.leaf_dir(), &[]);
+    // Another reaper retires the original child first (ECHILD for us).
+    kill(&rig);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rig.fx.issuer.wait_and_retire(rig.key, until).is_err() {
+        assert!(std::time::Instant::now() < until, "reap");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    rig.scope_ms(Route::Force, None, 200);
+    let proof = rig.fence.quiesce(&rig.binding(), Some(&child));
+    assert!(matches!(proof, StopProof::Unconfirmed));
+    assert!(rig.with(|e| e.receipt.is_none() && e.closed.is_none()));
+    let rec = rig.record();
+    assert_eq!(rec.phase, AttemptPhase::StopIntent);
+    assert!(rec.closure.is_none() && rec.residue.is_none());
 }
 
 #[test]
@@ -147,13 +192,36 @@ fn never_placed_attempt_closes_without_a_child() {
     assert_eq!(rig.record().phase, AttemptPhase::Closed);
 }
 
-/// Applies every write but loses the `MarkClosed` acknowledgement once.
-struct LostAck {
+/// Faults the first transition matching `hit`: `before` refuses it with
+/// nothing written; otherwise the write lands and only its ACK is lost.
+pub(in crate::vm) struct Faulty {
     inner: LocalGuestJournal,
-    lose: AtomicBool,
+    hit: fn(&T) -> bool,
+    before: bool,
+    armed: AtomicBool,
 }
 
-impl GuestJournal for LostAck {
+impl Faulty {
+    pub(in crate::vm) fn journal(
+        hit: fn(&T) -> bool,
+        before: bool,
+    ) -> impl FnOnce(Arc<dyn VmStoreHandle>) -> Arc<dyn GuestJournal> {
+        move |store| {
+            let (inner, armed) = (
+                LocalGuestJournal::new(store).unwrap(),
+                AtomicBool::new(true),
+            );
+            Arc::new(Self {
+                inner,
+                hit,
+                before,
+                armed,
+            })
+        }
+    }
+}
+
+impl GuestJournal for Faulty {
     fn authenticate_replay(
         &self,
         q: &ReplayQuery,
@@ -175,9 +243,12 @@ impl GuestJournal for LostAck {
         self.inner.reserve(r, a)
     }
     fn transition(&self, t: (Id, Id, i64), a: &LedgerAuthority, tr: T) -> Result<AttemptRecord> {
-        let mark = matches!(tr, T::MarkClosed(..));
+        let fault = (self.hit)(&tr) && self.armed.swap(false, Ordering::SeqCst);
+        if fault && self.before {
+            return Err(Refusal::Ledger);
+        }
         let rec = self.inner.transition(t, a, tr)?;
-        if mark && self.lose.swap(false, Ordering::SeqCst) {
+        if fault {
             return Err(Refusal::Ledger);
         }
         Ok(rec)
@@ -189,11 +260,8 @@ impl GuestJournal for LostAck {
 
 #[test]
 fn a_lost_mark_closed_ack_is_confirmed_only_by_the_durable_row() {
-    let mut rig = Rig::with_journal(0x28, |store| {
-        let inner = LocalGuestJournal::new(store).unwrap();
-        let lose = AtomicBool::new(true);
-        Arc::new(LostAck { inner, lose })
-    });
+    let lose = Faulty::journal(|t| matches!(t, T::MarkClosed(..)), false);
+    let mut rig = Rig::with_journal(0x28, lose);
     let child = rig.born("30");
     rig.drains();
     set_leaf(&rig.leaf_dir(), &[]);

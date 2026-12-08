@@ -15,7 +15,7 @@ use super::super::{
     owner_custody::{EndpointLeases, EndpointObservationStage as Stage},
 };
 use super::{
-    AttemptTransition, GuestChild, NativeLinuxFence, RequestScope,
+    AttemptPhase, AttemptTransition, GuestChild, NativeLinuxFence, RequestScope,
     fence::{GuestEntry, Placement},
 };
 use crate::vm::{
@@ -205,6 +205,16 @@ impl NativeLinuxFence {
         }
     }
 
+    /// The gate's write-ahead intent is the durable phase (re-read, so a
+    /// lost ACK still counts and a refused write never does).
+    fn intent_durable(&self, e: &mut GuestEntry, gate: Gate) -> bool {
+        let intent = match gate {
+            Gate::Exec => AttemptPhase::ExecIntent,
+            Gate::Resume => AttemptPhase::ResumeIntent,
+        };
+        self.reread(e).is_ok_and(|rec| rec.phase == intent)
+    }
+
     /// Final predicate at the effect: writer permit, one clock sample, the
     /// borrowed `ReleaseGate` check, the request cutoff and the leaf rebind.
     fn effect_guard(
@@ -224,6 +234,12 @@ impl NativeLinuxFence {
         if request.cancel.is_cancelled() || now.monotonic >= request.deadline {
             return Err(Refusal::Cancelled);
         }
+        // Actor/issuer/writer generation: the live authority still reads the row.
+        let auth = self.authority()?;
+        self.parts
+            .journal
+            .read_attempt(&e.query, &auth)?
+            .ok_or(Refusal::Ledger)?;
         e.leaf.rebind()?;
         if connected {
             self.parts
@@ -242,8 +258,11 @@ impl NativeLinuxFence {
         permit: &ReleaseGate,
         stored: &Cell<Option<super::super::ClockReading>>,
     ) -> std::result::Result<(), Option<Refusal>> {
-        if e.spent.0 {
+        if e.spent.0 || e.go.is_none() {
             return Err(Some(Refusal::Spent));
+        }
+        if !self.intent_durable(e, Gate::Exec) {
+            return Err(Some(Refusal::Ledger));
         }
         let go = e.go.take().ok_or(Some(Refusal::Spent))?;
         e.spent.0 = true;
@@ -273,6 +292,9 @@ impl NativeLinuxFence {
     ) -> std::result::Result<(), Option<Refusal>> {
         if e.spent.1 || e.paused.is_none() {
             return Err(Some(Refusal::Spent));
+        }
+        if !self.intent_durable(e, Gate::Resume) {
+            return Err(Some(Refusal::Ledger));
         }
         let mut slot = e.monitor.take().ok_or(Some(Refusal::Paused))?;
         e.spent.1 = true;
