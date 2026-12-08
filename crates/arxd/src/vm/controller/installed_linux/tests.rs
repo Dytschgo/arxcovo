@@ -5,8 +5,9 @@ use crate::{
     store::vm::{
         count,
         installed_linux::{
-            BootIntent, EnrollmentInput, InstalledScope, OutboxKind, OutboxRecord, OutboxState,
-            PreparationMember, PreparedCloneCustody, RestartMediaProof, StartReconciliationStatus,
+            BootIntent, EnrollmentInput, HeldWriterEpoch, InstalledScope,
+            InstalledStorageAdmission, OutboxKind, OutboxRecord, OutboxState, PreparationMember,
+            PreparedCloneCustody, RestartMediaProof, StartReconciliationStatus, StorageAllocation,
             StorageScopeCustody, StorageWriterCustody, boot_intent, load_vm_storage_meta,
         },
         linux_committed::proof::CommittedClone,
@@ -23,16 +24,41 @@ use crate::{
     },
 };
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicU32, Ordering},
     },
     time::Instant,
 };
 
+#[path = "tests/storage.rs"]
+mod storage;
+
 const T0: i64 = 1_760_000_000_000;
+
+/// Typed-custody storage admission that counts every scope selection.
+pub(crate) struct FixtureStorage {
+    pub(crate) held: HeldWriterEpoch,
+    scope: StorageScopeCustody,
+    pub(crate) reserves: AtomicU32,
+}
+
+impl InstalledStorageAdmission for FixtureStorage {
+    fn held(&self) -> HeldWriterEpoch {
+        self.held
+    }
+
+    fn reserve(
+        &self,
+        _: &Connection,
+        _: StorageAllocation,
+    ) -> Result<Result<StorageScopeCustody, Refusal>> {
+        self.reserves.fetch_add(1, Ordering::SeqCst);
+        Ok(Ok(self.scope))
+    }
+}
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 
@@ -158,35 +184,47 @@ impl Setup {
         })
     }
 
-    pub(crate) fn new_req(&self, vm: Id, claim: Id, key: u8, gid: u32) -> InstalledCreateRequest {
-        let (host, resources, disk) = test_host();
-        let request_id = RequestId {
-            key: [key; 16],
-            issued_at_ms: self.clock.ms(),
-        };
+    /// Request plus typed-custody storage whose writer epoch is held before the VM gate.
+    pub(crate) fn new_req(
+        &self,
+        vm: Id,
+        claim: Id,
+        key: u8,
+        gid: u32,
+    ) -> (InstalledCreateRequest, FixtureStorage) {
         let writer = StorageWriterCustody {
             journal: [0x51; 32],
             boot_id: [0x52; 16],
             binding: [0x53; 32],
         };
-        let storage_scope = StorageScopeCustody {
-            id: claim,
-            gid,
-            anchor: [key; 16],
-            baseline_objects: 8,
-            baseline_bytes: 1024,
+        let storage = FixtureStorage {
+            held: self.ctrl.installed_acquire_writer(writer).expect("writer"),
+            scope: StorageScopeCustody {
+                id: claim,
+                gid,
+                anchor: [key; 16],
+                baseline_objects: 8,
+                baseline_bytes: 1024,
+            },
+            reserves: AtomicU32::new(0),
         };
+        (self.request(vm, key), storage)
+    }
+
+    pub(crate) fn request(&self, vm: Id, key: u8) -> InstalledCreateRequest {
+        let (host, resources, disk) = test_host();
         InstalledCreateRequest {
             vm_id: vm,
-            request_id,
+            request_id: RequestId {
+                key: [key; 16],
+                issued_at_ms: self.clock.ms(),
+            },
             template_id: self.scope.template_id,
             ttl_seconds: 3600,
             disk,
             host,
             resources,
             golden: self.golden,
-            writer,
-            storage_scope,
         }
     }
 
@@ -207,8 +245,8 @@ impl Setup {
 
     fn create_and_publish(&self, vm_id: Id, claim_id: Id, key: u8) -> Result<InstalledCreatePlan> {
         let (c, sc) = (&self.ctrl, &self.scope);
-        let req = self.new_req(vm_id, claim_id, key, 2001);
-        let admit = || c.installed_admit_create(sc, &req, || Ok(()));
+        let (req, storage) = self.new_req(vm_id, claim_id, key, 2001);
+        let admit = || c.installed_admit_create(sc, &req, &storage, || Ok(()));
         let InstalledCreateAdmission::Fresh(plan) = admit()?.expect("admit") else {
             anyhow::bail!("fresh create");
         };
@@ -676,9 +714,9 @@ fn create_pruning_incomplete_prep_expiry_owner_and_retry_clock_rollback() -> Res
 
     // 4. Incomplete preparation preserves all 5 members, recovering=1, held_generation, CleanupUnconfirmed.
     let (vm2, claim2) = ([0x64; 16], [0x74; 16]);
-    let req2 = s.new_req(vm2, claim2, 23, 2002);
+    let (req2, storage2) = s.new_req(vm2, claim2, 23, 2002);
     let InstalledCreateAdmission::Fresh(plan2) = c
-        .installed_admit_create(sc, &req2, || Ok(()))?
+        .installed_admit_create(sc, &req2, &storage2, || Ok(()))?
         .expect("vm2")
     else {
         anyhow::bail!("fresh create");

@@ -3,7 +3,15 @@
 
 // Part 1 seam: production Linux builds gain the release gate once Part 2 composes it.
 #[cfg(any(test, target_os = "linux"))]
+pub(crate) mod clock;
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) mod control;
+#[cfg(test)] // F-3b wires the grant registry, release store and lazy slot.
+mod grants;
+#[cfg(test)]
+mod release_store;
+#[cfg(test)]
+mod slot;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod release;
 #[cfg(any(test, target_os = "linux"))]

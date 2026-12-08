@@ -351,5 +351,131 @@ impl<C: Clock> ReservedClone<'_, C> {
     }
 }
 
+/// Storage half of the installed single clone admission transaction. `reserve` re-checks the
+/// writer epoch held since before the VM gate and writes no durable row itself.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) struct InstalledReservation<'r, 'w, G> {
+    writer: &'r StorageWriter<'w, G>,
+    charge: u64,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl<'r, 'w, G: StorageEffects> InstalledReservation<'r, 'w, G> {
+    pub(super) fn new(writer: &'r StorageWriter<'w, G>, charge: u64) -> Self {
+        Self { writer, charge }
+    }
+
+    fn reserve_in(&self, db: &Connection, allocation: Allocation) -> Result<writer::ClaimScope> {
+        let epoch = self.writer.epoch();
+        self.writer.check_in(db, epoch)?;
+        let scope = self.writer.guard.select_scope(allocation)?;
+        self.writer.guard.check_scope(allocation, scope)?;
+        self.writer.guard.check_empty_plan(scope)?;
+        self.writer
+            .guard
+            .check_headroom(self.charge, CloneLayout::Prepared.objects())?;
+        self.writer.guard.bind_reservation(epoch, allocation)?;
+        self.writer.check_in(db, epoch)?;
+        Ok(scope)
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl<G: StorageEffects> crate::store::vm::installed_linux::InstalledStorageAdmission
+    for InstalledReservation<'_, '_, G>
+{
+    fn held(&self) -> crate::store::vm::installed_linux::HeldWriterEpoch {
+        let epoch = self.writer.epoch();
+        crate::store::vm::installed_linux::HeldWriterEpoch {
+            journal: self.writer.enrollment.journal_binding(),
+            binding: epoch.binding,
+            epoch: epoch.number,
+        }
+    }
+
+    fn reserve(
+        &self,
+        db: &Connection,
+        reserved: crate::store::vm::installed_linux::StorageAllocation,
+    ) -> Result<Result<crate::store::vm::installed_linux::StorageScopeCustody, Refusal>> {
+        let allocation = Allocation {
+            operation: reserved.operation,
+            generation: reserved.generation,
+            activity: reserved.activity,
+            vars: reserved.vars_key,
+            key: reserved.disk_key,
+        };
+        let scope = match self.reserve_in(db, allocation) {
+            Ok(scope) => scope,
+            Err(error) => match error.downcast_ref::<Denied>() {
+                Some(denied) => return Ok(Err(denied.0)),
+                None => return Err(error),
+            },
+        };
+        Ok(Ok(crate::store::vm::installed_linux::StorageScopeCustody {
+            id: scope.id,
+            gid: scope.gid,
+            anchor: scope.anchor,
+            baseline_objects: i64::try_from(scope.baseline_objects)?,
+            baseline_bytes: i64::try_from(scope.baseline_bytes)?,
+        }))
+    }
+}
+
+/// Re-open an installed reservation committed by the single admission transaction at its
+/// exact durable key and resume at `begin_preparation`, never planning it again. Only a row
+/// with no recorded member resumes (every member is journaled before its effect); anything
+/// else belongs to recovery. Each guarded edge holds a fresh grant token through its syscall.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn begin_admitted_preparation<'a, 'w, G: preparation::PreparedStorage, T>(
+    writer: &'a StorageWriter<'w, G>,
+    allocation: Allocation,
+    now: i64,
+    grant: impl Fn() -> Result<T> + 'a,
+) -> Result<preparation::PreparationSession<'a, 'w, G>> {
+    let epoch = writer.epoch();
+    let admitted = writer.store.read_only(|db| {
+        writer.check_in(db, epoch)?;
+        Ok(db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM linux_test_allocation_v1 a
+                   JOIN linux_test_scope_v1 s ON s.id=a.scope_id AND s.journal=?7
+                   JOIN linux_test_preparation_v1 p ON p.scope_id=a.scope_id AND p.progress=0
+                  WHERE a.singleton=1 AND a.operation=?1 AND a.generation=?2 AND a.activity_id=?3
+                    AND a.object_key=?4 AND a.vars_key=?5 AND a.writer_epoch<=?6
+                    AND a.state='preparing' AND a.identity IS NULL AND a.recovering=0
+                    AND a.held_generation=a.generation AND p.root IS NULL AND p.slot IS NULL
+                    AND p.seed IS NULL AND p.vars IS NULL AND p.disk IS NULL)",
+                params![
+                    allocation.operation,
+                    allocation.generation,
+                    allocation.activity,
+                    allocation.key,
+                    allocation.vars,
+                    epoch.number,
+                    writer.enrollment.journal_binding(),
+                ],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    })?;
+    ensure!(admitted, Denied(Refusal::CleanupUnconfirmed));
+    Ok(
+        preparation::PreparationSession::new(writer, allocation, now).with_authorizer(
+            move |_, edge| {
+                let token = grant().map_err(|_| Denied(Refusal::Shutdown))?;
+                writer.check_live()?;
+                let result = writer.store.transact(|db| {
+                    writer.check_in(db, epoch)?;
+                    edge(db)
+                });
+                drop(token);
+                result
+            },
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests;

@@ -11,6 +11,7 @@ pub(crate) use delivery::ReplyLifecycle;
 
 use super::{
     InstalledLinuxSelection, IntakeBinding, SelectedPeer, Selection,
+    clock::PairedClock,
     release::{
         InverseConfirmation, LiveReleaseProof, LiveWitnesses, PendingInverse, QualificationCommit,
         ReceiptRecord, ReleaseCommitGuard, ReleaseDenial, ReleaseGate, WitnessSample,
@@ -34,7 +35,7 @@ use crate::{
         CustodyHandles,
         installed_linux::{
             EnrollmentInput, InstalledScope, OutboxRecord, OutboxState, PreparedCloneCustody,
-            RestartMediaProof, StorageScopeCustody, StorageWriterCustody,
+            RestartMediaProof, StorageScopeCustody, StorageWriterCustody, TypedCustodyStorage,
         },
         linux_committed::proof::CommittedClone,
         linux_test::BootEpoch,
@@ -46,7 +47,7 @@ use crate::{
         Refusal, RequestId, Resources, Status, VmController, VmPolicy, VmStatus,
     },
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ring::hmac;
 use sha2::{Digest, Sha256};
 use std::{
@@ -58,7 +59,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tokio::time::Instant as TokioInstant;
 
@@ -201,10 +202,18 @@ pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
     fn host_observation(&self) -> (HostObservation, Resources);
     fn clone_disk_claim(&self) -> DiskClaim;
     fn live_backend(&self) -> Arc<dyn LiveBackendPort>;
-    /// Obtain the native F-2a writer custody binding (`journal`, `boot_id`, `binding`).
-    fn storage_writer_custody(&self) -> Result<StorageWriterCustody>;
-    /// Allocate a fresh native F-2a clone scope (`id`, unique quota `gid`, `anchor`, baselines).
-    fn allocate_storage_scope(&self, vm_id: Id) -> Result<StorageScopeCustody>;
+    /// Typed F-2a writer custody (`journal`, `boot_id`, `binding`) and per-clone scope; the
+    /// dormant native port has neither (F-3b supplies the native storage admission).
+    fn storage_writer_custody(&self) -> Result<StorageWriterCustody> {
+        anyhow::bail!("native Linux TEST storage writer custody unavailable")
+    }
+    fn allocate_storage_scope(&self, _: Id) -> Result<StorageScopeCustody> {
+        anyhow::bail!("native Linux TEST storage scope allocation unavailable")
+    }
+    /// Paired kernel sampler; `None` only for in-process fixtures with their own clock.
+    fn paired_clock(&self) -> Result<Option<&PairedClock>> {
+        Ok(None)
+    }
     fn prepare_clone(
         &self,
         plan: &InstalledCreatePlan,
@@ -258,15 +267,13 @@ impl Clock for InstalledClock {
 /// externally rehearsed and supplied; unverified on real hardware).
 pub(crate) struct NativeDormantEffects {
     enrollment: Arc<ValidatedLinuxTestVmEnrollment>,
-    started: Instant,
+    clock: Option<PairedClock>,
 }
 
 impl NativeDormantEffects {
     pub(crate) fn new(enrollment: Arc<ValidatedLinuxTestVmEnrollment>) -> Self {
-        Self {
-            enrollment,
-            started: Instant::now(),
-        }
+        let clock = PairedClock::kernel().ok();
+        Self { enrollment, clock }
     }
 }
 
@@ -303,21 +310,18 @@ impl LiveBackendPort for DormantLiveBackend {
 
 impl InstalledTestEffects for NativeDormantEffects {
     fn now(&self) -> (ReleaseClockReading, Instant) {
-        let now = Instant::now();
-        let utc_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| u64::try_from(d.as_millis()).ok())
-            .unwrap_or(0);
-        let monotonic_ms = u64::try_from(now.saturating_duration_since(self.started).as_millis())
-            .unwrap_or(u64::MAX);
-        (
-            ReleaseClockReading {
-                utc_ms,
-                monotonic_ms,
-            },
-            now,
-        )
+        // A failure latches and fences admission; without a clock the runtime never opens.
+        let sample = |c: &PairedClock| c.sample().unwrap_or_else(|_| c.last_good());
+        let clock = self.clock.as_ref().map(sample);
+        let max = ReleaseClockReading {
+            utc_ms: u64::MAX,
+            monotonic_ms: u64::MAX,
+        };
+        clock.map_or((max, Instant::now()), |s| (s.release(), s.vm().monotonic))
+    }
+
+    fn paired_clock(&self) -> Result<Option<&PairedClock>> {
+        self.clock.as_ref().map(Some).context("no paired clock")
     }
 
     fn witnesses(&self) -> LiveWitnesses {
@@ -392,14 +396,6 @@ impl InstalledTestEffects for NativeDormantEffects {
 
     fn live_backend(&self) -> Arc<dyn LiveBackendPort> {
         Arc::new(DormantLiveBackend)
-    }
-
-    fn storage_writer_custody(&self) -> Result<StorageWriterCustody> {
-        anyhow::bail!("native Linux TEST storage writer custody unavailable")
-    }
-
-    fn allocate_storage_scope(&self, _: Id) -> Result<StorageScopeCustody> {
-        anyhow::bail!("native Linux TEST storage scope allocation unavailable")
     }
 
     fn prepare_clone(
@@ -551,6 +547,9 @@ impl InstalledTestRuntime {
             InstalledClock(effects.clone()),
             |db, now| startup.reconcile(db, now),
         )?);
+        if let Some(clock) = effects.paired_clock()? {
+            clock.on_failure(VmController::installed_fence_hook(&controller));
+        }
         let pre_unresolved = startup.unresolved();
         let resume = Mutex::new(startup.take_resume());
         let host_id = controller.foreground_host_id()?;
@@ -1038,7 +1037,11 @@ impl InstalledTestRuntime {
     /// Run one internal TTL expiry sweep pass (callable directly by tests too).
     /// Private reaping stays possible even while the public release gate is closed/revoked.
     pub(crate) async fn reap_expired_once(&self) -> Result<()> {
-        if self.stopped.load(Ordering::SeqCst) {
+        let clock_failed = self
+            .effects
+            .paired_clock()?
+            .is_some_and(PairedClock::failed);
+        if self.stopped.load(Ordering::SeqCst) || clock_failed {
             return Ok(());
         }
         let now_ms = self.now_ms();
@@ -1144,12 +1147,14 @@ impl InstalledTestRuntime {
         (template_id, request_id, ttl_seconds): (Id, RequestId, u64),
         reply: &Arc<ReplyLifecycle>,
     ) -> Result<std::result::Result<(Id, Option<i64>), Refusal>> {
-        let Some(golden) = self.controller.installed_sealed_golden(&self.scope)? else {
+        let ctl = &self.controller;
+        let Some(golden) = ctl.installed_sealed_golden(&self.scope)? else {
             return Ok(Err(Refusal::NotFound));
         };
-        let writer = self.effects.storage_writer_custody()?;
+        let held = ctl.installed_acquire_writer(self.effects.storage_writer_custody()?)?;
+        let allocate = Box::new(|vm| self.effects.allocate_storage_scope(vm));
+        let storage = TypedCustodyStorage { held, allocate };
         let vm_id = nonzero_runtime_id()?;
-        let storage_scope = self.effects.allocate_storage_scope(vm_id)?;
         let (host, resources) = self.effects.host_observation();
         let req = InstalledCreateRequest {
             vm_id,
@@ -1160,14 +1165,9 @@ impl InstalledTestRuntime {
             host,
             resources,
             golden,
-            writer,
-            storage_scope,
         };
-        let admission = self
-            .controller
-            .installed_admit_create(&self.scope, &req, || {
-                self.hold_live_release_for(binding, admitted_digest, reply)
-            })?;
+        let gate = || self.hold_live_release_for(binding, admitted_digest, reply);
+        let admission = ctl.installed_admit_create(&self.scope, &req, &storage, gate)?;
         let plan = match admission {
             Err(reason) => return Ok(Err(reason)),
             Ok(InstalledCreateAdmission::Existing(op, lease_end)) => {
