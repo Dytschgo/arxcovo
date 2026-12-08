@@ -40,6 +40,7 @@ COMPOSE_MANIFEST = "crates/arx-guest/src/compose/manifest.rs"
 COMPOSE_WIRE = "crates/arx-guest/src/compose/wire.rs"
 COMPOSE_ENGINE = "crates/arx-guest/src/compose/engine.rs"
 COMPOSE_SECRETS = "crates/arx-guest/src/compose/service/secrets.rs"
+COMPOSE_BACKUP = "crates/arx-guest/src/compose_backup.rs"
 GUEST_PROTOCOL = "crates/arx-guest/src/protocol.rs"
 GUEST_SESSION = "crates/arx-guest/src/session.rs"
 GUEST_STATIC_ORIGIN = "crates/arx-guest/src/static_origin.rs"
@@ -810,6 +811,27 @@ SCOPES = {
         ),
         "covers": "Docker trial package digest, boot modes, challenge names, trial frame bounds, health "
                   "readiness, secret tmpfs mountinfo, the detached and endpoint exchange, and the Compose hello",
+        "shards": 4,
+        "platform": WINDOWS,
+    },
+    "guest-compose-backup-pure": {
+        "package": "arx-guest",
+        "files": [COMPOSE_BACKUP],
+        "tests": [],
+        "lib_tests": "compose_backup::pure_tests::",
+        "include_re": mutation_labels(COMPOSE_BACKUP, "is_db_basename|is_volume_slot|chunk_count|"
+                                      "expected_chunk_len|verify_real_dir|verify_regular_no_follow|"
+                                      "verify_disjoint_dirs"),
+        # Two equivalent mutants. In chunk_count, the size guard reduced to
+        # `== 0 && > MAX` is never true, yet the trailing `(1..=MAX_BACKUP_CHUNKS)`
+        # filter still returns None for 0 and every size above MAX_BACKUP_BYTES.
+        # In is_db_basename, the in-place token swap makes the separator guard
+        # `".." || ('/' && '\')`; ".." is still refused there, and the byte
+        # allowlist that follows refuses any '/' or '\' on its own.
+        "exclude_re": rf"^{re.escape(COMPOSE_BACKUP)}:(?:145:25: replace \|\| with && in chunk_count|"
+                      r"98:50: replace \|\| with && in is_db_basename)$",
+        "covers": "Guest SQLite backup database basename and volume slot names, 16 KiB chunk count and "
+                  "length math, and real-directory, no-follow regular-file and disjoint-directory guards",
         "shards": 4,
         "platform": WINDOWS,
     },
