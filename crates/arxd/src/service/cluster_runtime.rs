@@ -606,7 +606,7 @@ impl LifecycleFailure {
 }
 
 impl From<()> for LifecycleFailure {
-    fn from(_: ()) -> Self {
+    fn from((): ()) -> Self {
         Self::RefusedOrUnconfirmed
     }
 }
@@ -642,7 +642,7 @@ impl PrivateWorkBudget<'_> {
         }
         tokio::select! {
             biased;
-            _ = self.stop.cancelled() => None,
+            () = self.stop.cancelled() => None,
             guard = tokio::time::timeout_at(self.deadline, work.lock()) => {
                 guard.ok().filter(|_| self.open())
             }
@@ -932,7 +932,7 @@ impl Lifecycle {
                             let running = work.running.as_ref().unwrap();
                             let result = tokio::select! {
                                 biased;
-                                _ = stop.cancelled() => {
+                                () = stop.cancelled() => {
                                     record("join-attach", "closed");
                                     return Reply::Unknown.into();
                                 },
@@ -1049,7 +1049,7 @@ async fn hold(
         if let Some(running) = &work.running {
             tokio::select! {
                 biased;
-                _ = stop.cancelled() => return,
+                () = stop.cancelled() => return,
                 result = running.attached() => result,
             }
         } else {
@@ -1066,7 +1066,7 @@ async fn hold(
     loop {
         tokio::select! {
             biased;
-            _ = stop.cancelled() => {
+            () = stop.cancelled() => {
                 status.send_replace(Status::Closing);
                 return;
             }
@@ -1230,7 +1230,7 @@ pub(crate) fn validate_listener(
     listening: bool,
 ) -> anyhow::Result<()> {
     use std::os::fd::AsRawFd;
-    qualify_listener(listener.as_raw_fd(), Some(address), listening).map_err(|_| refusal())?;
+    qualify_listener(listener.as_raw_fd(), Some(address), listening).map_err(|()| refusal())?;
     if listener.local_addr().ok() != Some(address) {
         return Err(refusal());
     }
@@ -1515,7 +1515,7 @@ async fn run_lifecycle_owned(
     if let Some(parent) = &mut parent {
         result = tokio::select! {
             biased;
-            _ = stop.cancelled() => Ok(()),
+            () = stop.cancelled() => Ok(()),
             ready = lifecycle.ready() => {
                 if ready.is_ok() && !stop.is_cancelled() {
                     parent.writer.write_u8(READY).await.map_err(|_| ())
@@ -1528,9 +1528,9 @@ async fn run_lifecycle_owned(
     if result.is_ok() && !stop.is_cancelled() {
         result = tokio::select! {
             biased;
-            _ = stop.cancelled() => Ok(()),
-            _ = lifecycle.stopped_or_failed() => Err(()),
-            _ = async {
+            () = stop.cancelled() => Ok(()),
+            () = lifecycle.stopped_or_failed() => Err(()),
+            () = async {
                 match &mut build {
                     Some(build) => { let _ = build.tasks.join_next().await; build.failed = true; }
                     None => std::future::pending().await,
@@ -1676,7 +1676,7 @@ impl Child {
     ) -> Result<Self, super::ExitCode> {
         use super::ExitCode;
         let ordinary = Self::qualify_parent(launch, layout, service)?;
-        let startup = ordinary.encode().map_err(|_| ExitCode::Config)?;
+        let startup = ordinary.encode().map_err(|()| ExitCode::Config)?;
         let mut command =
             std::process::Command::new(std::env::current_exe().map_err(|_| ExitCode::Layout)?);
         command
