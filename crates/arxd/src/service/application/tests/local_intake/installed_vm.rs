@@ -77,6 +77,7 @@ fn hex32(byte: u8) -> NonzeroHex<32> {
 #[derive(Default)]
 struct LiveCounters {
     clones: AtomicU64,
+    qualifies: AtomicU64,
     starts: AtomicU64,
     stops: AtomicU64,
     disposes: AtomicU64,
@@ -662,6 +663,7 @@ impl InstalledTestEffects for ControlledEffects {
         witnesses: &LiveWitnesses,
         now: ReleaseClockReading,
     ) -> BoxFuture<'_, anyhow::Result<QualificationResult>> {
+        self.counters.qualifies.fetch_add(1, Ordering::SeqCst);
         let st = self.state.lock().unwrap();
         let fail = st.qualify_fail;
         let candidate = st.qualify_candidate.clone();

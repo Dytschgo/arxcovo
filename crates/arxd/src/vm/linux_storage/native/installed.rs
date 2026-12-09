@@ -24,6 +24,7 @@ use super::{
         metadata::{Maintenance, MetadataObservation, MetadataObserver},
         trim::{TrimAccess, TrimPolicy},
     },
+    resolve_directory,
 };
 use crate::{
     unix_ffi::{self, storage},
@@ -54,7 +55,7 @@ const SUPERBLOCK_BYTES: usize = 0x250;
 
 /// Why LH-03 stays closed. None of these can be converted into evidence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::vm::linux_storage) enum Closed {
+pub(crate) enum Closed {
     /// No qualified allocator producer is installed or it refused a permit.
     AllocatorUnavailable,
     /// The producer answered but its snapshot is torn, unexcluded or short.
@@ -67,7 +68,7 @@ pub(in crate::vm::linux_storage) enum Closed {
 
 /// The storage section of the host manifest, as pinned by the installer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::vm::linux_storage) struct StorageProfile {
+pub(crate) struct StorageProfile {
     pub(in crate::vm::linux_storage) enrollment: EnrollmentPin,
     pub(in crate::vm::linux_storage) scope: ClaimScope,
     pub(in crate::vm::linux_storage) limits: QuotaLimits,
@@ -445,6 +446,11 @@ pub(in crate::vm::linux_storage) fn parse_superblock(
         );
     Ok(Superblock { uuid, features })
 }
+
+mod roles;
+#[cfg(test)]
+pub(crate) use roles::live_pins;
+pub(crate) use roles::{HeldRoles, ProfilePins};
 
 #[cfg(test)]
 #[path = "installed/tests.rs"]

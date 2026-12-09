@@ -5,7 +5,8 @@
 //! kernel peer credentials and pins its digest at `ACK`, and only an explicit qualify calls
 //! [`open_staged_effects`], which refuses a stage exchanged after `ACK`. Composition then holds
 //! the enrolled workspace and binds the installed writer lease *before* any socket, record or
-//! grant exists. arxd ships no enrolled allocator-snapshot / read-only quota-observer producer
+//! grant exists, after its held storage role directories match the staged storage profile.
+//! arxd ships no enrolled allocator-snapshot / read-only quota-observer producer
 //! (an external, reviewed package artifact enrolled by the private installer), so today the
 //! storage lease refuses with `AllocatorUnavailable` and TEST stays closed, with no fallback.
 //!
@@ -25,7 +26,7 @@ use super::{
         witness::{self, DeploymentFacts, Phase, WitnessSources},
     },
     NativeInstalledEffects, ServiceComposition,
-    deployment::{InstalledStorage, StagedDeployment},
+    deployment::{InstalledStorage, StagedDeployment, profile_pins},
 };
 use crate::{
     mcp::vm::linux_test_run::BootIdentity,
@@ -117,8 +118,12 @@ pub(crate) fn open_native_effects(
 fn compose(layout: &Layout, stage: PrivateStage) -> Result<Arc<dyn InstalledTestEffects>> {
     let enrollment = Arc::clone(stage.candidate());
     let (test_root, _) = enrollment.paths();
-    // No enrolled storage producer set ships with arxd: the lease refuses here.
-    let storage = InstalledStorage::open(Path::new(test_root), None)
+    let pins = profile_pins(&stage)?;
+    let (outer, anchor, runtime) = stage.storage_roles();
+    // The staged roles are verified first; no enrolled storage producer set ships with arxd,
+    // so the lease then refuses here.
+    let roles = (Path::new(outer), anchor, runtime);
+    let storage = InstalledStorage::open(Path::new(test_root), (&pins, roles), None)
         .map_err(|closed| anyhow!("installed storage custody closed: {closed:?}"))?;
     let composition = storage.compose()?;
     let deployment = Arc::new(StagedDeployment::new(layout, stage, storage)?);

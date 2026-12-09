@@ -142,6 +142,15 @@ impl InstalledControlEntry {
         };
         self.open_runtime(effects).await
     }
+
+    /// The runtime a read-only recovery readback may consult: only one already registered.
+    /// A readback never composes effects, opens a runtime or creates TEST state.
+    fn readback_runtime(&self) -> Option<Arc<InstalledTestRuntime>> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.current_runtime()
+    }
 }
 
 /// Handle one private `ARXQ` control stream on the installed Linux socket.
@@ -175,19 +184,26 @@ pub(crate) async fn serve_control_stream<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(());
     };
     let verb = request.verb();
-    let outcome = match entry.get_or_open_runtime(pinned).await {
-        Ok(Some(runtime)) => match request {
-            Request::Readback { request } => match runtime.readback(&peer_binding, &request) {
+    let outcome = match request {
+        // Recovery readback is read-only: it is answered only by a runtime that is already
+        // open, never by lazily composing one from the stage pinned at `ACK`.
+        Request::Readback { request } => {
+            let data = entry
+                .readback_runtime()
+                .and_then(|runtime| runtime.readback(&peer_binding, &request));
+            match data {
                 Some(data) => {
                     let _ = Outcome::send_readback(data, &mut stream).await;
                     return Ok(());
                 }
                 None => Outcome::Refused,
-            },
-            request => runtime.execute_control(&peer_binding, request).await,
+            }
+        }
+        request => match entry.get_or_open_runtime(pinned).await {
+            Ok(Some(runtime)) => runtime.execute_control(&peer_binding, request).await,
+            Ok(None) => Outcome::Refused,
+            Err(_) => Outcome::Unconfirmed,
         },
-        Ok(None) => Outcome::Refused,
-        Err(_) => Outcome::Unconfirmed,
     };
     let _ = outcome.send(verb, &mut stream).await;
     Ok(())
@@ -247,6 +263,54 @@ mod tests {
         assert!(
             std::fs::read_dir(dir.path()).unwrap().next().is_none(),
             "no TEST state"
+        );
+    }
+
+    /// O1: a recovery readback from a staged peer with no open runtime refuses without
+    /// composing effects, opening the runtime or creating any TEST directory or database.
+    #[tokio::test]
+    async fn readback_without_open_runtime_refuses_and_never_lazily_opens() {
+        let composed = Arc::new(Mutex::new(0_u32));
+        let pin: StagePin = Arc::new(|_, _, _| Some([1; 32]));
+        let effects: StagedEffects = {
+            let composed = composed.clone();
+            Arc::new(move |_| {
+                *composed.lock().unwrap() += 1;
+                None
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let entry = InstalledControlEntry::new(
+            Arc::new(InstalledLinuxSelection::default()),
+            dir.path().join("linux-test"),
+            pin,
+            effects,
+        );
+        let payload = format!(
+            r#"{{"verb":"readback","payload":{{"purpose":"readback","version":1,"challenge":"{}","expires_utc_ms":1,"expires_monotonic_ms":1}},"signature":"{}"}}"#,
+            "11".repeat(32),
+            "22".repeat(64),
+        );
+        let (mut client, server) = tokio::io::duplex(4096);
+        let len = u32::try_from(payload.len()).unwrap().to_be_bytes();
+        client.write_all(&len).await.unwrap();
+        client.write_all(payload.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+        serve_control_stream(server, entry.clone(), Some((7, 7)), "owner")
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut client, &mut reply)
+            .await
+            .unwrap();
+        assert!(reply.starts_with(ACK), "the staged peer was acknowledged");
+        let body = String::from_utf8_lossy(&reply[ACK.len()..]);
+        assert!(body.contains(r#""outcome":"refused""#), "reply: {body}");
+        assert_eq!(*composed.lock().unwrap(), 0, "no lazy compose");
+        assert!(entry.current_runtime().is_none(), "no runtime opened");
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "no TEST directory or database"
         );
     }
 

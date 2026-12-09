@@ -18,7 +18,7 @@ use crate::unix_ffi::storage;
 
 pub(super) mod effects;
 pub(in crate::vm) mod guest;
-pub(super) mod installed;
+pub(crate) mod installed;
 pub(super) mod lease;
 pub(super) mod provisioning;
 pub(super) mod qualification;

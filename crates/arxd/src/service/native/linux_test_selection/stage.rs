@@ -17,6 +17,8 @@
 //! only an `ARXQ` peer that resolved kernel credentials reaches it (F-3f).
 #![forbid(unsafe_code)]
 
+#[path = "stage/profile.rs"]
+mod profile;
 #[cfg(test)]
 #[path = "stage/tests.rs"]
 mod tests;
@@ -39,6 +41,7 @@ use crate::{
     unix_ffi::flock,
     vm::{paths::ArtifactPin, qemu_distribution::EnrolledLinuxDistribution},
 };
+use profile::{HostPolicy, Storage, StorageProfile, Workload};
 
 const NAMES: [&CStr; 5] = [
     c"linux-test-candidate.json",
@@ -143,7 +146,7 @@ pub(super) struct Assets {
     pub(super) guest_closure: Hex<32>,
 }
 
-/// The sealed LH-04 golden: recipe, template, golden generation and media generation.
+/// The sealed LH-04 golden: recipe, template, golden and media generations, media digests.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Golden {
@@ -151,50 +154,8 @@ pub(super) struct Golden {
     pub(super) template: Hex<16>,
     pub(super) generation: Hex<16>,
     pub(super) media_generation: u64,
-}
-
-/// Provisioned quota limits and the predeclared bounded qualification probe charges.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Storage {
-    pub(super) quota_bytes: u64,
-    pub(super) quota_objects: u64,
-    pub(super) probe_bytes: u64,
-    pub(super) probe_objects: u64,
-}
-
-/// The recipe's guest resources and the checked per-clone image/metadata/staging maxima.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Workload {
-    pub(super) vcpus: u32,
-    pub(super) guest_ram_mib: u64,
-    pub(super) overhead_ram_mib: u64,
-    pub(super) image_bytes: u64,
-    pub(super) metadata_bytes: u64,
-    pub(super) staging_bytes: u64,
-}
-
-impl Workload {
-    fn coherent(&self, storage: Storage) -> bool {
-        let claim = self.image_bytes.checked_add(self.metadata_bytes);
-        (1..=64).contains(&self.vcpus)
-            && (256..=1 << 20).contains(&self.guest_ram_mib)
-            && (1..=1 << 16).contains(&self.overhead_ram_mib)
-            && self.image_bytes != 0
-            && claim
-                .and_then(|c| c.checked_add(self.staging_bytes))
-                .is_some_and(|c| c < storage.quota_bytes)
-    }
-}
-
-/// Digest references to bounded protected workload, network and hierarchy policies.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct HostPolicy {
-    pub(super) workload: Hex<32>,
-    pub(super) network: Hex<32>,
-    pub(super) hierarchy: Hex<32>,
+    pub(super) disk_sha256: Hex<32>,
+    pub(super) vars_sha256: Hex<32>,
 }
 
 #[derive(Deserialize)]
@@ -209,6 +170,7 @@ struct HostRecord {
     assets: Assets,
     golden: Golden,
     storage: Storage,
+    storage_profile: StorageProfile,
     workload: Workload,
     policy: HostPolicy,
 }
@@ -220,6 +182,7 @@ pub(super) struct HostPins {
     pub(super) assets: Assets,
     pub(super) golden: Golden,
     pub(super) storage: Storage,
+    pub(super) profile: StorageProfile,
     pub(super) workload: Workload,
     pub(super) policy: HostPolicy,
 }
@@ -243,17 +206,12 @@ impl HostRecord {
                 .iter()
                 .all(|pin| pin.length > 0)
             && self.golden.media_generation != 0
-            && [
-                st.quota_bytes,
-                st.quota_objects,
-                st.probe_bytes,
-                st.probe_objects,
-            ]
-            .iter()
-            .all(|v| *v != 0)
-            && st.probe_bytes < st.quota_bytes
-            && st.probe_objects < st.quota_objects
+            && self.golden.disk_sha256 != self.golden.vars_sha256
+            && st.coherent()
             && self.workload.coherent(st)
+            && self
+                .storage_profile
+                .coherent(st, ids.owner_gid, candidate.paths().0)
     }
 }
 
@@ -522,6 +480,7 @@ fn parse_stage<R: Resolver>(
             assets: host_record.assets,
             golden: host_record.golden,
             storage: host_record.storage,
+            profile: host_record.storage_profile,
             workload: host_record.workload,
             policy: host_record.policy,
         },
