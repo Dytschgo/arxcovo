@@ -22,7 +22,7 @@ use std::{
     },
 };
 use windows_sys::Win32::{
-    Foundation::HANDLE,
+    Foundation::{HANDLE, WIN32_ERROR},
     NetworkManagement::{
         IpHelper::{
             CancelMibChangeNotify2, ConvertInterfaceIndexToLuid, FreeMibTable, GetBestRoute,
@@ -34,7 +34,7 @@ use windows_sys::Win32::{
         },
         Ndis::{IfOperStatusUp, NET_LUID_LH},
     },
-    Networking::WinSock::{AF_INET, IpDadStatePreferred, SOCKADDR_INET},
+    Networking::WinSock::{ADDRESS_FAMILY, AF_INET, IpDadStatePreferred, SOCKADDR_INET},
 };
 
 const NETWORK: NativeRefusal = NativeRefusal::NetworkFenceUnverified;
@@ -62,6 +62,82 @@ impl WatchContext {
         let uplink = self.policy.uplink();
         interface.0 == uplink.interface_index || interface.1 == uplink.interface_luid
     }
+
+    /// Safe notification handler. A missing row cannot prove irrelevance, so
+    /// it retires the watch like any relevant change.
+    fn notify<R: WatchedRow>(&self, row: Option<&R>) {
+        if row.is_none_or(|row| row.relevant(self)) {
+            self.retire();
+        }
+    }
+}
+
+type ChangeCallback<R> = unsafe extern "system" fn(*const c_void, *const R, MIB_NOTIFICATION_TYPE);
+type RegisterChange<R> = unsafe extern "system" fn(
+    ADDRESS_FAMILY,
+    Option<ChangeCallback<R>>,
+    *const c_void,
+    bool,
+    *mut HANDLE,
+) -> WIN32_ERROR;
+
+/// A MIB row type delivered by one IP Helper change notification.
+///
+/// # Safety
+///
+/// `REGISTER` must be the `Notify*Change` registration whose callback
+/// receives rows of `Self` and the caller context passed at registration.
+unsafe trait WatchedRow: Sized {
+    const REGISTER: RegisterChange<Self>;
+
+    fn relevant(&self, context: &WatchContext) -> bool;
+}
+
+// SAFETY: NotifyRouteChange2 delivers MIB_IPFORWARD_ROW2 rows.
+unsafe impl WatchedRow for MIB_IPFORWARD_ROW2 {
+    const REGISTER: RegisterChange<Self> = NotifyRouteChange2;
+
+    fn relevant(&self, context: &WatchContext) -> bool {
+        route_relevant(&context.policy, self).unwrap_or(true)
+    }
+}
+
+// SAFETY: NotifyUnicastIpAddressChange delivers MIB_UNICASTIPADDRESS_ROW rows.
+unsafe impl WatchedRow for MIB_UNICASTIPADDRESS_ROW {
+    const REGISTER: RegisterChange<Self> = NotifyUnicastIpAddressChange;
+
+    fn relevant(&self, context: &WatchContext) -> bool {
+        address_relevant(&context.policy, self).unwrap_or(true)
+    }
+}
+
+// SAFETY: NotifyIpInterfaceChange delivers MIB_IPINTERFACE_ROW rows.
+unsafe impl WatchedRow for MIB_IPINTERFACE_ROW {
+    const REGISTER: RegisterChange<Self> = NotifyIpInterfaceChange;
+
+    fn relevant(&self, context: &WatchContext) -> bool {
+        let key = (self.InterfaceIndex, luid_value(self.InterfaceLuid));
+        context.policy.mode() == EgressMode::Open
+            || context.on_uplink(key)
+            || context
+                .interfaces
+                .get()
+                .is_none_or(|set| set.contains(&key))
+    }
+}
+
+/// The only callback handed to Windows. It dereferences the raw pointers once
+/// and forwards to the safe `WatchContext::notify` handler.
+unsafe extern "system" fn changed<R: WatchedRow>(
+    context: *const c_void,
+    row: *const R,
+    _: MIB_NOTIFICATION_TYPE,
+) {
+    // SAFETY: Registration passes the live WatchContext Arc pointer, which the
+    // Notification keeps alive until deregistration. Windows owns any non-null
+    // row for the duration of the callback.
+    let (context, row) = unsafe { (&*context.cast::<WatchContext>(), row.as_ref()) };
+    context.notify(row);
 }
 
 struct Notification {
@@ -70,12 +146,21 @@ struct Notification {
 }
 
 impl Notification {
-    fn arm(
-        context: &Arc<WatchContext>,
-        register: impl FnOnce(*const c_void, *mut HANDLE) -> u32,
-    ) -> Result<Self, NativeRefusal> {
+    fn arm<R: WatchedRow>(context: &Arc<WatchContext>) -> Result<Self, NativeRefusal> {
         let mut handle = null_mut();
-        if register(Arc::as_ptr(context).cast(), &raw mut handle) != 0 || handle.is_null() {
+        // SAFETY: The caller's Arc keeps the context alive during registration
+        // and the returned Notification retains it until deregistration. The
+        // callback is monomorphized for the row type this registration delivers.
+        let status = unsafe {
+            R::REGISTER(
+                AF_INET,
+                Some(changed::<R>),
+                Arc::as_ptr(context).cast(),
+                false,
+                &raw mut handle,
+            )
+        };
+        if status != 0 || handle.is_null() {
             return Err(NETWORK);
         }
         Ok(Self {
@@ -119,15 +204,9 @@ impl RouteWatch {
         });
         // Context belongs to the returned registrations and remains alive
         // during registration. The callbacks only mark it invalid.
-        let route = Notification::arm(&context, |context, handle| unsafe {
-            NotifyRouteChange2(AF_INET, Some(route_changed), context, false, handle)
-        })?;
-        let address = Notification::arm(&context, |context, handle| unsafe {
-            NotifyUnicastIpAddressChange(AF_INET, Some(address_changed), context, false, handle)
-        })?;
-        let interface = Notification::arm(&context, |context, handle| unsafe {
-            NotifyIpInterfaceChange(AF_INET, Some(interface_changed), context, false, handle)
-        })?;
+        let route = Notification::arm::<MIB_IPFORWARD_ROW2>(&context)?;
+        let address = Notification::arm::<MIB_UNICASTIPADDRESS_ROW>(&context)?;
+        let interface = Notification::arm::<MIB_IPINTERFACE_ROW>(&context)?;
         Ok(Self {
             _notifications: [route, address, interface],
             context,
@@ -214,98 +293,94 @@ fn sample_while_current<T>(
     observed
 }
 
-// SAFETY: context must be the live Arc pointer passed to registration.
-unsafe fn mark_changed(context: *const c_void, relevant: impl FnOnce(&WatchContext) -> bool) {
-    let context = unsafe { &*context.cast::<WatchContext>() };
-    if relevant(context) {
-        context.retire();
-    }
+/// How an IP Helper table loader is called: per address family or for all.
+enum Loader<T> {
+    Family(unsafe extern "system" fn(ADDRESS_FAMILY, *mut *mut T) -> WIN32_ERROR),
+    All(unsafe extern "system" fn(*mut *mut T) -> WIN32_ERROR),
 }
 
-unsafe extern "system" fn route_changed(
-    context: *const c_void,
-    row: *const MIB_IPFORWARD_ROW2,
-    _: MIB_NOTIFICATION_TYPE,
-) {
-    // Windows owns the row for the duration of the callback.
-    unsafe {
-        mark_changed(context, |context| {
-            row.as_ref()
-                .is_none_or(|row| route_relevant(&context.policy, row).unwrap_or(true))
-        });
-    }
+/// A variable-length IP Helper MIB table freed by `FreeMibTable`.
+///
+/// # Safety
+///
+/// `LOADER` must be the IP Helper function that allocates `Self`. A table it
+/// returns must hold an initialized `u32` count at `COUNT_OFFSET` followed by
+/// that many initialized `Row` entries starting at `ROWS_OFFSET`.
+unsafe trait MibTable: Sized {
+    type Row;
+    const COUNT_OFFSET: usize;
+    const ROWS_OFFSET: usize;
+    const LOADER: Loader<Self>;
 }
 
-unsafe extern "system" fn address_changed(
-    context: *const c_void,
-    row: *const MIB_UNICASTIPADDRESS_ROW,
-    _: MIB_NOTIFICATION_TYPE,
-) {
-    unsafe {
-        mark_changed(context, |context| {
-            row.as_ref()
-                .is_none_or(|row| address_relevant(&context.policy, row).unwrap_or(true))
-        });
-    }
+macro_rules! mib_table {
+    ($($table:ident => $row:ident, $loader:expr;)+) => {$(
+        // SAFETY: windows-sys generates the table layout from the Win32
+        // metadata, and the loader is the API documented to allocate it.
+        unsafe impl MibTable for $table {
+            type Row = $row;
+            const COUNT_OFFSET: usize = offset_of!($table, NumEntries);
+            const ROWS_OFFSET: usize = offset_of!($table, Table);
+            const LOADER: Loader<Self> = $loader;
+        }
+        const _: () = assert!(
+            <$table as MibTable>::COUNT_OFFSET % align_of::<u32>() == 0
+                && <$table as MibTable>::ROWS_OFFSET % align_of::<$row>() == 0
+                && align_of::<$table>() >= align_of::<$row>()
+        );
+    )+};
 }
 
-unsafe extern "system" fn interface_changed(
-    context: *const c_void,
-    row: *const MIB_IPINTERFACE_ROW,
-    _: MIB_NOTIFICATION_TYPE,
-) {
-    unsafe {
-        mark_changed(context, |context| {
-            row.as_ref().is_none_or(|row| {
-                let key = (row.InterfaceIndex, luid_value(row.InterfaceLuid));
-                context.policy.mode() == EgressMode::Open
-                    || context.on_uplink(key)
-                    || context
-                        .interfaces
-                        .get()
-                        .is_none_or(|set| set.contains(&key))
-            })
-        });
-    }
+mib_table! {
+    MIB_UNICASTIPADDRESS_TABLE => MIB_UNICASTIPADDRESS_ROW, Loader::Family(GetUnicastIpAddressTable);
+    MIB_IPFORWARD_TABLE2 => MIB_IPFORWARD_ROW2, Loader::Family(GetIpForwardTable2);
+    MIB_IPINTERFACE_TABLE => MIB_IPINTERFACE_ROW, Loader::Family(GetIpInterfaceTable);
+    MIB_IF_TABLE2 => MIB_IF_ROW2, Loader::All(GetIfTable2);
 }
 
-struct Table<T>(NonNull<T>);
+/// Invariant: points to a `T` table whose advertised count, if in range, is
+/// covered by initialized rows. Production tables come only from `read`.
+struct Table<T: MibTable>(NonNull<T>);
 
-impl<T> Table<T> {
-    // SAFETY: A successful load must transfer ownership of any non-null table
-    // it writes to the out pointer. The allocation must be freed by FreeMibTable.
-    unsafe fn read(load: impl FnOnce(*mut *mut T) -> u32) -> Result<Self, NativeRefusal> {
+impl<T: MibTable> Table<T> {
+    fn read() -> Result<Self, NativeRefusal> {
         let mut table = null_mut();
-        if load(&raw mut table) != 0 {
+        let out = &raw mut table;
+        // SAFETY: `out` points to live storage. MibTable binds T to its loader,
+        // which on success transfers ownership of the table to this owner.
+        let status = match T::LOADER {
+            Loader::Family(load) => unsafe { load(AF_INET, out) },
+            Loader::All(load) => unsafe { load(out) },
+        };
+        if status != 0 {
             return Err(NETWORK);
         }
         NonNull::new(table).map(Self).ok_or(NETWORK)
     }
 
-    // SAFETY: count_offset must locate the initialized, aligned u32 count.
-    // For an accepted count, rows_offset must locate that many initialized R
-    // entries at the correct alignment in the same immutable allocation.
-    // Their total size must fit in isize.
-    unsafe fn rows<R>(
-        &self,
-        count_offset: usize,
-        rows_offset: usize,
-    ) -> Result<&[R], NativeRefusal> {
+    fn rows(&self) -> Result<&[T::Row], NativeRefusal> {
         let base = self.0.as_ptr();
-        // Use the allocation's raw pointer throughout. The generated Win32
-        // struct represents only one row and the row array may start after padding.
+        // The offsets are aligned for any aligned table (checked at compile
+        // time), so an aligned base makes every read below aligned.
+        if !base.is_aligned() {
+            return Err(NETWORK);
+        }
+        // SAFETY: MibTable locates the initialized count and, for an accepted
+        // count, that many initialized rows in this immutable allocation, which
+        // the borrow of `self` keeps live. Use the allocation's raw pointer: the
+        // generated struct declares only one row. 4096 rows fit in isize.
         unsafe {
-            let len = base.byte_add(count_offset).cast::<u32>().read() as usize;
+            let len = base.byte_add(T::COUNT_OFFSET).cast::<u32>().read() as usize;
             if !(1..=MAX_TABLE_ROWS).contains(&len) {
                 return Err(NETWORK);
             }
-            let first = base.byte_add(rows_offset).cast::<R>();
+            let first = base.byte_add(T::ROWS_OFFSET).cast::<T::Row>();
             Ok(std::slice::from_raw_parts(first, len))
         }
     }
 }
 
-impl<T> Drop for Table<T> {
+impl<T: MibTable> Drop for Table<T> {
     fn drop(&mut self) {
         unsafe { FreeMibTable(self.0.as_ptr().cast()) };
     }
@@ -592,34 +667,17 @@ fn topology(
         }
     }
 
-    // Each IP Helper loader initializes its out pointer on success and
-    // transfers ownership of the returned table to its caller.
-    let addresses = unsafe { Table::read(|out| GetUnicastIpAddressTable(AF_INET, out)) }?;
-    let routes = unsafe { Table::read(|out| GetIpForwardTable2(AF_INET, out)) }?;
-    let interfaces = unsafe { Table::read(|out| GetIpInterfaceTable(AF_INET, out)) }?;
-    let links = unsafe { Table::read(|out| GetIfTable2(out)) }?;
-    // Each successful loader returns the named layout with NumEntries
-    // initialized rows. The owners stay live while the slices are borrowed.
-    let (addresses, routes, interfaces, links) = unsafe {
-        (
-            addresses.rows::<MIB_UNICASTIPADDRESS_ROW>(
-                offset_of!(MIB_UNICASTIPADDRESS_TABLE, NumEntries),
-                offset_of!(MIB_UNICASTIPADDRESS_TABLE, Table),
-            )?,
-            routes.rows::<MIB_IPFORWARD_ROW2>(
-                offset_of!(MIB_IPFORWARD_TABLE2, NumEntries),
-                offset_of!(MIB_IPFORWARD_TABLE2, Table),
-            )?,
-            interfaces.rows::<MIB_IPINTERFACE_ROW>(
-                offset_of!(MIB_IPINTERFACE_TABLE, NumEntries),
-                offset_of!(MIB_IPINTERFACE_TABLE, Table),
-            )?,
-            links.rows::<MIB_IF_ROW2>(
-                offset_of!(MIB_IF_TABLE2, NumEntries),
-                offset_of!(MIB_IF_TABLE2, Table),
-            )?,
-        )
-    };
+    // The owners stay live while the row slices are borrowed.
+    let addresses = Table::<MIB_UNICASTIPADDRESS_TABLE>::read()?;
+    let routes = Table::<MIB_IPFORWARD_TABLE2>::read()?;
+    let interfaces = Table::<MIB_IPINTERFACE_TABLE>::read()?;
+    let links = Table::<MIB_IF_TABLE2>::read()?;
+    let (addresses, routes, interfaces, links) = (
+        addresses.rows()?,
+        routes.rows()?,
+        interfaces.rows()?,
+        links.rows()?,
+    );
     let (relevant, mut address_projection, mut route_projection) =
         project_addresses_and_routes(policy, open, addresses, routes)?;
     let mut interface_projection: Vec<_> = interfaces
@@ -799,56 +857,121 @@ mod tests {
     use super::*;
     use std::mem::ManuallyDrop;
 
+    /// A route table with two rows, where Windows' struct declares only one.
+    #[repr(C)]
+    struct RouteFixture {
+        count: u32,
+        rows: [MIB_IPFORWARD_ROW2; 2],
+    }
+
+    impl RouteFixture {
+        fn new(count: u32) -> Self {
+            Self {
+                count,
+                rows: [7, 19].map(|index| MIB_IPFORWARD_ROW2 {
+                    InterfaceIndex: index,
+                    ..MIB_IPFORWARD_ROW2::default()
+                }),
+            }
+        }
+    }
+
+    /// Borrow a stack fixture as a table without ever passing it to `FreeMibTable`.
+    ///
+    /// # Safety
+    ///
+    /// `base` must outlive the table and be misaligned or point to a `T` count
+    /// whose in-range value is covered by initialized rows.
+    unsafe fn borrowed<T: MibTable>(base: NonNull<T>) -> ManuallyDrop<Table<T>> {
+        ManuallyDrop::new(Table(base))
+    }
+
+    #[test]
+    fn mib_table_layouts_bind_each_table_to_its_rows() {
+        assert_eq!(
+            <MIB_IPFORWARD_TABLE2 as MibTable>::COUNT_OFFSET,
+            offset_of!(RouteFixture, count)
+        );
+        assert_eq!(
+            <MIB_IPFORWARD_TABLE2 as MibTable>::ROWS_OFFSET,
+            offset_of!(RouteFixture, rows)
+        );
+        assert!(matches!(
+            <MIB_UNICASTIPADDRESS_TABLE as MibTable>::LOADER,
+            Loader::Family(_)
+        ));
+        assert!(matches!(
+            <MIB_IPFORWARD_TABLE2 as MibTable>::LOADER,
+            Loader::Family(_)
+        ));
+        assert!(matches!(
+            <MIB_IPINTERFACE_TABLE as MibTable>::LOADER,
+            Loader::Family(_)
+        ));
+        assert!(matches!(
+            <MIB_IF_TABLE2 as MibTable>::LOADER,
+            Loader::All(_)
+        ));
+    }
+
     #[test]
     fn mib_rows_include_entries_past_the_windows_placeholder() {
-        #[repr(C)]
-        struct Fixture {
-            count: u32,
-            rows: [MIB_IPFORWARD_ROW2; 2],
-        }
-
-        let count_offset = offset_of!(MIB_IPFORWARD_TABLE2, NumEntries);
-        let rows_offset = offset_of!(MIB_IPFORWARD_TABLE2, Table);
-        assert_eq!(count_offset, offset_of!(Fixture, count));
-        assert_eq!(rows_offset, offset_of!(Fixture, rows));
-        let fixture = Fixture {
-            count: 2,
-            rows: [7, 19].map(|index| MIB_IPFORWARD_ROW2 {
-                InterfaceIndex: index,
-                ..MIB_IPFORWARD_ROW2::default()
-            }),
-        };
-        // The fixture stays on the stack and must not be passed to FreeMibTable.
-        let table = ManuallyDrop::new(Table(
-            NonNull::from(&fixture).cast::<MIB_IPFORWARD_TABLE2>(),
-        ));
-        // SAFETY: The offsets describe this fixture's count and both rows.
-        let rows = unsafe { table.rows::<MIB_IPFORWARD_ROW2>(count_offset, rows_offset) }.unwrap();
+        let fixture = RouteFixture::new(2);
+        // SAFETY: The fixture has MIB_IPFORWARD_TABLE2's header layout and
+        // covers both advertised rows; it outlives the borrowed table.
+        let table = unsafe { borrowed(NonNull::from(&fixture).cast::<MIB_IPFORWARD_TABLE2>()) };
+        let rows = table.rows().unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].InterfaceIndex, 7);
         assert_eq!(rows[1].InterfaceIndex, 19);
     }
 
     #[test]
-    fn mib_rows_reject_empty_and_over_limit_tables() {
-        #[repr(C)]
-        struct Fixture {
-            count: u32,
-            rows: [u8; MAX_TABLE_ROWS + 1],
+    fn mib_rows_reject_empty_over_limit_and_misaligned_tables() {
+        let empty = RouteFixture::new(0);
+        let over = RouteFixture::new(u32::try_from(MAX_TABLE_ROWS).unwrap() + 1);
+        let misaligned = NonNull::new(NonNull::from(&empty).cast::<u8>().as_ptr().wrapping_add(1))
+            .unwrap()
+            .cast();
+        for base in [
+            NonNull::from(&empty).cast(),
+            NonNull::from(&over).cast(),
+            misaligned,
+        ] {
+            // SAFETY: Each base is misaligned or has an initialized count that
+            // is rejected before any row is read; the fixtures outlive it.
+            let table = unsafe { borrowed::<MIB_IPFORWARD_TABLE2>(base) };
+            assert_eq!(table.rows().err(), Some(NETWORK));
         }
+    }
 
-        for count in [0, u32::try_from(MAX_TABLE_ROWS).unwrap() + 1] {
-            let fixture = Fixture {
-                count,
-                rows: [0; MAX_TABLE_ROWS + 1],
-            };
-            let table = ManuallyDrop::new(Table(NonNull::from(&fixture)));
-            // SAFETY: Both fields are initialized and the fixture covers the
-            // full advertised length for either count.
-            let rows =
-                unsafe { table.rows::<u8>(offset_of!(Fixture, count), offset_of!(Fixture, rows)) };
-            assert_eq!(rows, Err(NETWORK));
-        }
+    #[test]
+    fn mib_tables_load_live_rows_read_only() {
+        let addresses = Table::<MIB_UNICASTIPADDRESS_TABLE>::read().unwrap();
+        let addresses = addresses.rows().unwrap();
+        assert!(
+            addresses
+                .iter()
+                .any(|row| ipv4(row.Address) == Ok(Ipv4Addr::LOCALHOST))
+        );
+        let routes = Table::<MIB_IPFORWARD_TABLE2>::read().unwrap();
+        assert!(
+            routes
+                .rows()
+                .unwrap()
+                .iter()
+                .all(|row| ipv4(row.DestinationPrefix.Prefix).is_ok())
+        );
+        let interfaces = Table::<MIB_IPINTERFACE_TABLE>::read().unwrap();
+        assert!(
+            interfaces
+                .rows()
+                .unwrap()
+                .iter()
+                .all(|row| row.Family == AF_INET)
+        );
+        let links = Table::<MIB_IF_TABLE2>::read().unwrap();
+        assert!(!links.rows().unwrap().is_empty());
     }
 
     fn policy() -> PublicEgressPolicy {
@@ -1051,68 +1174,176 @@ mod tests {
         assert!(!deny_covers_prefix(&policy, policy.uplink().source, 7));
     }
 
-    #[test]
-    fn relevant_notifications_include_enrolled_lans_and_alternate_defaults() {
-        use windows_sys::Win32::Networking::WinSock::SOCKADDR_IN;
-        let sockaddr = |octets| {
-            let mut addr = SOCKADDR_IN {
-                sin_family: AF_INET,
-                ..Default::default()
-            };
-            addr.sin_addr.S_un.S_addr = u32::from_ne_bytes(octets);
-            SOCKADDR_INET { Ipv4: addr }
-        };
-        let context = WatchContext {
-            policy: policy(),
+    fn watch_context(
+        policy: PublicEgressPolicy,
+        interfaces: OnceLock<BTreeSet<Interface>>,
+    ) -> WatchContext {
+        WatchContext {
+            policy,
             open: None,
             changed: AtomicBool::new(false),
             retired: Shutdown::default(),
-            interfaces: OnceLock::from(BTreeSet::from([(7, 8)])),
-        };
-        let pointer = (&raw const context).cast();
+            interfaces,
+        }
+    }
+
+    fn route_row(index: u32, destination: Ipv4Addr, prefix: u8) -> MIB_IPFORWARD_ROW2 {
         let mut route = MIB_IPFORWARD_ROW2 {
-            InterfaceIndex: 9,
+            InterfaceIndex: index,
             ..Default::default()
         };
-        route.DestinationPrefix.Prefix = sockaddr([192, 168, 50, 0]);
-        route.DestinationPrefix.PrefixLength = 24;
-        route.NextHop = sockaddr([0; 4]);
+        route.DestinationPrefix.Prefix = sockaddr_ipv4(destination);
+        route.DestinationPrefix.PrefixLength = prefix;
+        route.NextHop = sockaddr_ipv4(Ipv4Addr::UNSPECIFIED);
+        route
+    }
+
+    #[test]
+    fn relevant_notifications_include_enrolled_lans_and_alternate_defaults() {
+        let context = watch_context(policy(), OnceLock::from(BTreeSet::from([(7, 8)])));
+        let mut route = route_row(9, Ipv4Addr::new(192, 168, 50, 0), 24);
         let interface = MIB_IPINTERFACE_ROW {
             InterfaceIndex: 9,
             ..Default::default()
         };
-        unsafe {
-            route_changed(pointer, &raw const route, 0);
-            interface_changed(pointer, &raw const interface, 0);
-        }
+        context.notify(Some(&route));
+        context.notify(Some(&interface));
         assert!(!context.changed.load(Ordering::Acquire));
 
         for (destination, prefix) in [([0; 4], 0), ([192, 168, 2, 0], 24), ([11, 0, 0, 0], 24)] {
-            route.DestinationPrefix.Prefix = sockaddr(destination);
+            route.DestinationPrefix.Prefix = sockaddr_ipv4(destination.into());
             route.DestinationPrefix.PrefixLength = prefix;
-            unsafe { route_changed(pointer, &raw const route, 0) };
+            context.notify(Some(&route));
             assert!(context.changed.swap(false, Ordering::AcqRel));
         }
-        route.DestinationPrefix.Prefix = sockaddr([192, 168, 50, 0]);
+        route.DestinationPrefix.Prefix = sockaddr_ipv4(Ipv4Addr::new(192, 168, 50, 0));
         route.InterfaceIndex = 7;
-        unsafe { route_changed(pointer, &raw const route, 0) };
+        context.notify(Some(&route));
         assert!(context.changed.load(Ordering::Acquire));
     }
 
     #[test]
-    fn observation_failure_and_notifications_permanently_retire_the_sample() {
-        let context = WatchContext {
-            policy: policy(),
-            open: None,
-            changed: AtomicBool::new(false),
-            retired: Shutdown::default(),
-            interfaces: OnceLock::new(),
+    fn route_notifications_fail_closed_on_null_or_non_ipv4_rows() {
+        let context = watch_context(policy(), OnceLock::new());
+        context.notify::<MIB_IPFORWARD_ROW2>(None);
+        assert!(context.changed.swap(false, Ordering::AcqRel));
+        assert!(context.retired.is_cancelled());
+
+        let context = watch_context(policy(), OnceLock::new());
+        let mut route = route_row(9, Ipv4Addr::new(192, 168, 50, 0), 24);
+        route.NextHop = SOCKADDR_INET::default();
+        context.notify(Some(&route));
+        assert!(context.changed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn address_notifications_retire_only_for_relevant_or_unreadable_rows() {
+        let address = |index, ip, prefix| {
+            let mut row = MIB_UNICASTIPADDRESS_ROW {
+                InterfaceIndex: index,
+                OnLinkPrefixLength: prefix,
+                ..Default::default()
+            };
+            row.Address = sockaddr_ipv4(ip);
+            row
         };
+        let context = watch_context(policy(), OnceLock::new());
+        context.notify(Some(&address(9, Ipv4Addr::new(192, 168, 50, 4), 24)));
+        assert!(!context.changed.load(Ordering::Acquire));
+
+        for row in [
+            // Uplink by index, then by LUID, then a public and a site-denied address.
+            address(7, Ipv4Addr::new(192, 168, 50, 4), 24),
+            {
+                let mut row = address(9, Ipv4Addr::new(192, 168, 50, 4), 24);
+                row.InterfaceLuid.Value = 8;
+                row
+            },
+            address(9, Ipv4Addr::new(11, 0, 0, 4), 24),
+            address(9, Ipv4Addr::new(192, 168, 2, 4), 24),
+            MIB_UNICASTIPADDRESS_ROW::default(),
+        ] {
+            context.notify(Some(&row));
+            assert!(context.changed.swap(false, Ordering::AcqRel));
+        }
+        context.notify::<MIB_UNICASTIPADDRESS_ROW>(None);
+        assert!(context.changed.load(Ordering::Acquire));
+
+        let (open, _) = open_fixture();
+        let context = watch_context(open, OnceLock::new());
+        context.notify(Some(&address(9, Ipv4Addr::new(192, 168, 50, 4), 24)));
+        assert!(context.changed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn interface_notifications_track_uplink_enrolled_and_unpinned_interfaces() {
+        let row = |index, luid| {
+            let mut row = MIB_IPINTERFACE_ROW {
+                InterfaceIndex: index,
+                ..Default::default()
+            };
+            row.InterfaceLuid.Value = luid;
+            row
+        };
+        let context = watch_context(policy(), OnceLock::from(BTreeSet::from([(11, 12)])));
+        context.notify(Some(&row(9, 10)));
+        assert!(!context.changed.load(Ordering::Acquire));
+        for relevant in [row(7, 10), row(9, 8), row(11, 12)] {
+            context.notify(Some(&relevant));
+            assert!(context.changed.swap(false, Ordering::AcqRel));
+        }
+        context.notify::<MIB_IPINTERFACE_ROW>(None);
+        assert!(context.changed.load(Ordering::Acquire));
+
+        // Before the first sample pins interfaces, every change is relevant.
+        let context = watch_context(policy(), OnceLock::new());
+        context.notify(Some(&row(9, 10)));
+        assert!(context.changed.load(Ordering::Acquire));
+
+        let (open, _) = open_fixture();
+        let context = watch_context(open, OnceLock::from(BTreeSet::from([(11, 12)])));
+        context.notify(Some(&row(9, 10)));
+        assert!(context.changed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn change_callback_shim_forwards_rows_and_null_to_the_safe_handler() {
+        let context = watch_context(policy(), OnceLock::from(BTreeSet::from([(7, 8)])));
+        let irrelevant = route_row(9, Ipv4Addr::new(192, 168, 50, 0), 24);
+        let pointer = (&raw const context).cast();
+        // SAFETY: `pointer` is the live context, as at registration, and each
+        // row is null or borrowed for the call.
+        let fire = |row: *const MIB_IPFORWARD_ROW2| unsafe {
+            changed::<MIB_IPFORWARD_ROW2>(pointer, row, 0);
+        };
+        fire(&raw const irrelevant);
+        assert!(!context.changed.load(Ordering::Acquire));
+        fire(std::ptr::null());
+        assert!(context.changed.load(Ordering::Acquire));
+        assert!(context.retired.is_cancelled());
+    }
+
+    #[test]
+    fn notifications_arm_each_registration_and_release_the_context_on_cancel() {
+        let context = Arc::new(watch_context(policy(), OnceLock::new()));
+        let armed = [
+            Notification::arm::<MIB_IPFORWARD_ROW2>(&context).unwrap(),
+            Notification::arm::<MIB_UNICASTIPADDRESS_ROW>(&context).unwrap(),
+            Notification::arm::<MIB_IPINTERFACE_ROW>(&context).unwrap(),
+        ];
+        assert_eq!(Arc::strong_count(&context), 4);
+        drop(armed);
+        // A failed cancellation would deliberately leak its reference.
+        assert_eq!(Arc::strong_count(&context), 1);
+    }
+
+    #[test]
+    fn observation_failure_and_notifications_permanently_retire_the_sample() {
+        let context = watch_context(policy(), OnceLock::new());
         let changed = &context.changed;
         assert_eq!(sample_while_current(changed, || Ok(1)), Ok(1));
         let result = sample_while_current(changed, || {
-            // The observer owns the callback context for this exchange.
-            unsafe { route_changed((&raw const context).cast(), std::ptr::null(), 0) };
+            context.notify::<MIB_IPFORWARD_ROW2>(None);
             Ok(2)
         });
         assert_eq!(result, Err(NETWORK));
