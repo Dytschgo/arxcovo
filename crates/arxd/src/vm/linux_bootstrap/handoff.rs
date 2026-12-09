@@ -44,7 +44,15 @@ pub(in crate::vm) struct Observed {
     pub(in crate::vm) owner: (u32, u32),
 }
 
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
 const fn layout_code(layout: Layout) -> u8 {
     match layout {
         Layout::Qualifier => 1,
@@ -70,9 +78,42 @@ fn role_from(code: u8) -> io::Result<Role> {
     }
 }
 
+/// The staged argv and envp are exactly the reviewed role plan: the paused qualifier runs
+/// `qemu-system-x86_64` with `KVM_PAUSED_ARGS` and no environment. Guest role plans are not
+/// reviewed until their launcher lands, so every guest layout refuses here.
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
+pub(in crate::vm) fn reviewed(e: &Enrollment) -> bool {
+    let plan = std::iter::once("qemu-system-x86_64")
+        .chain(crate::vm::qemu_args::KVM_PAUSED_ARGS.iter().copied());
+    e.binding.role == Role::Qualifier
+        && e.manifest.layout() == Layout::Qualifier
+        && e.envp.is_empty()
+        && e.argv.len() == crate::vm::qemu_args::KVM_PAUSED_ARGS.len() + 1
+        && e.argv
+            .iter()
+            .zip(plan)
+            .all(|(a, b)| a.as_bytes() == b.as_bytes())
+}
+
 /// Encodes `enrollment` for staging. Used by the actor's provider, which stages it before
 /// `clone3` (and by tests); refuses anything decode would refuse.
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
 pub(in crate::vm) fn encode(enrollment: &Enrollment) -> io::Result<Vec<u8>> {
     let e = enrollment;
     let mut out = Vec::with_capacity(512);

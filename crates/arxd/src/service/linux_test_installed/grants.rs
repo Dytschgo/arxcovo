@@ -90,7 +90,6 @@ impl EffectGrant {
 }
 
 /// Actor-reported outcome of one effect that started under a grant.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EffectReport {
     Delivered,
@@ -99,16 +98,53 @@ pub(crate) enum EffectReport {
 
 /// The actor's ACK of `Revoke(epoch)`: in-flight reached zero, then these
 /// effects (started after its last renewal) were reported.
-#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RevokeAck {
     pub(crate) epoch: u64,
     pub(crate) effects: Vec<([u8; 16], EffectReport)>,
 }
 
+/// Largest number of effects one ACK may report (bounded by the actor protocol body).
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) const MAX_ACK_EFFECTS: usize = 128;
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+impl RevokeAck {
+    /// Strict wire form: epoch (8, LE), count (2, LE), then `count` × (grant id 16, report 1)
+    /// with report `1` Delivered and `2` Uncertain. Anything else, or trailing data, refuses.
+    pub(crate) fn decode(body: &[u8]) -> Option<Self> {
+        let epoch = u64::from_le_bytes(body.get(..8)?.try_into().ok()?);
+        let count = usize::from(u16::from_le_bytes(body.get(8..10)?.try_into().ok()?));
+        if count > MAX_ACK_EFFECTS || body.len() != 10 + count * 17 {
+            return None;
+        }
+        let effects = body[10..]
+            .chunks_exact(17)
+            .map(|e| {
+                let report = match e[16] {
+                    1 => EffectReport::Delivered,
+                    2 => EffectReport::Uncertain,
+                    _ => return None,
+                };
+                Some((e[..16].try_into().ok()?, report))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { epoch, effects })
+    }
+}
+
 /// Inverse disposition: `Revoked` only after a complete matching ACK with no
 /// uncertain effect; otherwise the charges stay retained.
-#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RevokeOutcome {
     Revoked,
@@ -119,7 +155,6 @@ pub(crate) enum RevokeOutcome {
 struct Inner {
     live: BTreeMap<[u8; 16], EffectGrant>,
     caps: BTreeMap<[u8; 16], u64>,
-    #[cfg(test)]
     charged: BTreeMap<[u8; 16], EffectReport>,
 }
 
@@ -263,9 +298,9 @@ impl GrantRegistry {
     }
 }
 
-#[cfg(test)]
 impl GrantRegistry {
     /// Heartbeat renewal: extends to `min(original cap, now + LEASE_MS)`.
+    #[cfg(test)]
     pub(crate) fn renew(&self, grant_id: [u8; 16], now_mono_ms: u64) -> Option<EffectGrant> {
         if self.closed.load(Ordering::SeqCst) {
             return None;

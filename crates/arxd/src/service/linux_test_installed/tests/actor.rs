@@ -295,7 +295,11 @@ mod native_tests {
         let me = rustix::process::geteuid().as_raw();
         let invocation = [7; 16];
         let (actor_end, mut service_end) = UnixStream::pair().unwrap();
-        let worker = std::thread::spawn(move || serve_on(actor_end, invocation, me));
+        let worker = std::thread::spawn(move || {
+            serve_on(actor_end, invocation, me, || {
+                anyhow::bail!("no authority channel")
+            })
+        });
         let mut pre = [0u8; PREAMBLE];
         pre[..16].fill(1);
         pre[16..32].fill(2);
@@ -308,7 +312,9 @@ mod native_tests {
         worker.join().unwrap().unwrap();
 
         let (actor_end, mut service_end) = UnixStream::pair().unwrap();
-        let refused = serve_on(actor_end, invocation, me.wrapping_add(1));
+        let refused = serve_on(actor_end, invocation, me.wrapping_add(1), || {
+            anyhow::bail!("no authority channel")
+        });
         assert!(refused.is_err());
         let mut rest = Vec::new();
         service_end

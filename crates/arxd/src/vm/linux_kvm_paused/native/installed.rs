@@ -9,27 +9,43 @@
 //! service-side release gate: [`OpaqueHost::qualified`] requires the same fresh attempt's
 //! durable `Qualified` terminal, an authenticated Ready carrying the pinned
 //! `QUALIFIER_POLICY_SHA256`, and the attributable reap of its paused child. Recovery or an
-//! earlier attempt cannot qualify. F-3b splits the proxy across the authenticated actor socket.
+//! earlier attempt cannot qualify. F-3d splits the proxy across the authenticated actor socket
+//! (`vm::linux_installed::qualifier`); [`ActorQualifier`] is the actor's protected provider.
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
 mod tests;
 
-use std::{collections::HashMap, fs::OpenOptions, task::Poll};
+use std::{
+    collections::HashMap,
+    fs::{File, OpenOptions},
+    sync::Arc,
+    task::Poll,
+};
 
 use rustix::fs::{self as rfs, Mode, OFlags};
 use tokio::{runtime::Handle as Runtime, time::Instant};
 
-use super::{InstalledQualifier, NativeQualifierHost};
+use super::{
+    AssetEnrollment, Birth, InstalledQualifier, NativeQualifierHost, Resources, WorkloadSample,
+};
 use crate::{
     service::Shutdown,
     vm::{
+        linux_bootstrap::{handoff, native::Enrollment},
+        linux_cgroup_controls::ControlFence,
+        linux_installed::BootstrapStager,
         linux_kvm_seccomp::QUALIFIER_POLICY_SHA256,
         linux_kvm_worker::{
             AttemptId, Disposition, Error, ExecIdentity, GoDelivery, Kill, LeafBinding,
             LeafCreation, LeafKey, LeafOccupancy, Limits, Plan, ProcessKey, ProcessState, Ready,
             Scope, Spawn, SupervisorQualifierHost, Token, Wait, WorkerBinding, WorkerPoll,
         },
+        linux_test_admission::{
+            Hierarchy, Refusal as AdmissionRefusal, Result as AdmissionResult,
+            owner_custody::{InstalledIssuer, InstalledOwnerScope},
+        },
+        qemu_args::KVM_PAUSED_ARGS,
     },
 };
 
@@ -59,6 +75,18 @@ pub(in crate::vm) fn open_installed<E: InstalledQualifier>(
 pub(in crate::vm) struct Ref {
     session: Token,
     slot: u64,
+}
+
+impl Ref {
+    /// Wire form for the service's remote handle; it names a slot and authorizes nothing.
+    pub(in crate::vm) fn wire(&self) -> (Token, u64) {
+        (self.session, self.slot)
+    }
+
+    /// A remote handle as sent back by the service; the host refuses another session's.
+    pub(in crate::vm) fn from_wire((session, slot): (Token, u64)) -> Self {
+        Self { session, slot }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -355,5 +383,76 @@ impl<H: SupervisorQualifierHost> SupervisorQualifierHost for OpaqueHost<H> {
 
     fn remove_if_same_empty(&mut self, scope: &Scope, name: &str, key: LeafKey) -> bool {
         self.inner.remove_if_same_empty(scope, name, key)
+    }
+}
+
+/// The actor's protected qualifier provider (F-3d). Owner scope and bootstrap staging are real;
+/// the writer permit, held asset anchors, resource reads, the installed watchdog and workload
+/// observation are named F-3e dependencies and refuse, so no qualification can run and nothing
+/// is spawned. It never sends guest Resume: the qualifier path stops at the paused child.
+pub(in crate::vm) struct ActorQualifier {
+    issuer: Arc<InstalledIssuer>,
+    stager: Arc<dyn BootstrapStager>,
+}
+
+impl ActorQualifier {
+    pub(in crate::vm) fn new(
+        issuer: Arc<InstalledIssuer>,
+        stager: Arc<dyn BootstrapStager>,
+    ) -> Self {
+        Self { issuer, stager }
+    }
+}
+
+impl ControlFence for ActorQualifier {
+    type Permit<'a> = ();
+    fn permit(&self) -> AdmissionResult<()> {
+        Err(AdmissionRefusal::GateClosed)
+    }
+}
+
+impl InstalledQualifier for ActorQualifier {
+    fn owner_scope(&self) -> Result<InstalledOwnerScope, Error> {
+        self.issuer.scope().map_err(|_| Error::Stale)
+    }
+    fn journal_scope(&self) -> Result<Scope, Error> {
+        Err(Error::Invalid)
+    }
+    fn resources(&self, _: &str, _: &Hierarchy, _: Option<&Birth>) -> Result<Resources, Error> {
+        Err(Error::Invalid)
+    }
+    fn assets(&self, _: &Plan) -> Result<AssetEnrollment<'_>, Error> {
+        Err(Error::Invalid)
+    }
+    /// Stages the one-use record for the child end's `SO_COOKIE` before `clone3`; the staged
+    /// argv must be exactly the reviewed paused-qualifier plan.
+    fn stage_bootstrap(&self, enrollment: Enrollment) -> Result<(), Error> {
+        if !handoff::reviewed(&enrollment) {
+            return Err(Error::Invalid);
+        }
+        let record = handoff::encode(&enrollment).map_err(|_| Error::Invalid)?;
+        self.stager
+            .stage(
+                enrollment.child_cookie,
+                &record,
+                &enrollment.argv,
+                KVM_PAUSED_ARGS,
+            )
+            .map_err(|_| Error::Invalid)
+    }
+    fn arm_watchdog(&self, _: WorkerBinding, _: &File, _: Instant) -> Result<(), Error> {
+        Err(Error::Invalid)
+    }
+    fn observe_workload(&self, _: &Birth) -> Result<Option<WorkloadSample>, Error> {
+        Err(Error::Invalid)
+    }
+    fn termination_isolated(&self, _: &Birth) -> bool {
+        false
+    }
+    fn reconcile_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
+        Err(Error::Invalid)
+    }
+    fn release_anchors(&self, _: &Scope, _: &Scope, _: &Plan) -> Result<(), Error> {
+        Err(Error::Invalid)
     }
 }

@@ -25,8 +25,10 @@ use crate::vm::{linux_cgroup_spawn::WaitOutcome as Wait, paths::FileIdentity};
 
 #[cfg(test)]
 pub(super) mod tests;
-// Service-side seal of an actor-observed closure; private until F-3b composes it.
+// Service-side seal of an actor-observed closure; private, and the F-3d guest journal route
+// composes only these re-exports (never the serializable report itself).
 mod remote;
+pub(in crate::vm) use remote::{ActorSession, ServiceWitness, closure_report, seal_closure_report};
 
 /// Maximum age of a same-boot residue observation at its terminal commit.
 pub(super) const CLOSURE_FRESHNESS: Duration = Duration::from_secs(2);

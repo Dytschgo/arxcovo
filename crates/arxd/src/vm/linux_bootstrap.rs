@@ -129,6 +129,13 @@ pub(super) mod native {
             owner,
         };
         let enrollment = super::handoff::decode(bytes, observed)?;
+        // Bind the staged argv to the reviewed role plan before any KVM or exec effect.
+        if !super::handoff::reviewed(&enrollment) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bootstrap handoff argv is not the reviewed role plan",
+            ));
+        }
         let cancelled = || false;
         let wait = Wait::new(std::time::Instant::now() + HANDOFF_BUDGET, &cancelled);
         run(enrollment, &wait)

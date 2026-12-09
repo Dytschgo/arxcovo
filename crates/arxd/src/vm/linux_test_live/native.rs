@@ -5,7 +5,7 @@
 //! tests constructs it until F-3 composes real producers.
 #![forbid(unsafe_code)]
 
-// Actor-side revocable public grants for the start/stop fences; F-3b composes them.
+// Actor-side revocable public grants for the start/stop fences; the F-3d actor composes them.
 mod public_effect;
 #[cfg(test)]
 mod tests;
@@ -27,6 +27,7 @@ use crate::{
         owner_custody::{AsyncLease, AttemptKey, LeasedStream},
     },
 };
+pub(in crate::vm) use public_effect::{EffectKind, EffectReport, PublicEffects};
 use transports::FencedStream;
 pub(in crate::vm) use transports::{StopFenceRegistry, WriteFence};
 

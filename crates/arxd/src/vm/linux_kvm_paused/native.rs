@@ -66,6 +66,7 @@ use crate::{
         qmp::ChannelError,
     },
 };
+pub(in crate::vm) use installed::{ActorQualifier, OpaqueHost, Ref, open_installed};
 pub(in crate::vm) use leaf::Resources;
 use leaf::{Gate, Leaf, Members};
 pub(in crate::vm) use process::Birth;

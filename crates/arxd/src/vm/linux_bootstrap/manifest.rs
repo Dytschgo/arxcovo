@@ -203,7 +203,6 @@ impl Manifest {
 
     /// Enrolled objects in recipe order, for staging the one-use handoff.
     #[cfg(all(
-        test,
         target_os = "linux",
         target_arch = "x86_64",
         target_pointer_width = "64",

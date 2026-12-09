@@ -151,6 +151,20 @@ impl Hooks for Native {
     fn executor(&self, layout: &Layout, config: &ServiceConfig) -> Arc<super::executor::Execution> {
         super::executor::Execution::configured(layout.clone(), config.clone())
     }
+    /// Native installed TEST effects; `None` (TEST closed) until every dependency composes.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    fn linux_test_effects(
+        &self,
+        layout: &Layout,
+        enrollment: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
+    ) -> Option<Arc<dyn InstalledTestEffects>> {
+        super::linux_test_installed::open_native_effects(layout, enrollment)
+    }
     fn load(&self) -> Result<(Layout, ServiceConfig), ExitCode> {
         native::require_service_identity().map_err(category)?;
         let layout = Layout::system().map_err(category)?;

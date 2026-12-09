@@ -76,13 +76,13 @@ struct Entry {
     closed: Option<Release>,
 }
 
-pub(super) struct LiveBackend<C> {
+pub(in crate::vm) struct LiveBackend<C> {
     custody: Worker<C>,
     entries: Mutex<HashMap<BootIdentity, Arc<AsyncMutex<Entry>>>>,
 }
 
 impl<C: Custody> LiveBackend<C> {
-    pub(super) fn new(custody: C) -> io::Result<Self> {
+    pub(in crate::vm) fn new(custody: C) -> io::Result<Self> {
         Ok(Self {
             custody: Worker::new(custody)?,
             entries: Mutex::default(),

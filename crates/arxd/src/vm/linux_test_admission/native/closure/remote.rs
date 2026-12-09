@@ -64,18 +64,14 @@ impl RemoteClosureReport {
 /// Service view of the authenticated actor session: the verified original actor invocation,
 /// its host boot, the next expected request sequence and the expected journal revision.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::vm::linux_test_admission::native) struct ActorSession {
+pub(in crate::vm) struct ActorSession {
     invocation: Id,
     boot: Id,
     next_sequence: u64,
 }
 
 impl ActorSession {
-    pub(in crate::vm::linux_test_admission::native) fn authenticated(
-        invocation: Id,
-        boot: Id,
-        next_sequence: u64,
-    ) -> Self {
+    pub(in crate::vm) fn authenticated(invocation: Id, boot: Id, next_sequence: u64) -> Self {
         Self {
             invocation,
             boot,
@@ -86,10 +82,10 @@ impl ActorSession {
 
 /// What the service holds when the report arrives: the original leaf directory it registered,
 /// the arrival time on the service clock, and for a reaped child a duplicate pidfd.
-pub(in crate::vm::linux_test_admission::native) struct ServiceWitness<'a> {
-    pub(in crate::vm::linux_test_admission::native) leaf_dir: BorrowedFd<'a>,
-    pub(in crate::vm::linux_test_admission::native) received: Instant,
-    pub(in crate::vm::linux_test_admission::native) pidfd: Option<BorrowedFd<'a>>,
+pub(in crate::vm) struct ServiceWitness<'a> {
+    pub(in crate::vm) leaf_dir: BorrowedFd<'a>,
+    pub(in crate::vm) received: Instant,
+    pub(in crate::vm) pidfd: Option<BorrowedFd<'a>>,
 }
 
 /// Seal a remote same-boot closure for `MarkClosed`. A replayed or reordered sequence, a stale
@@ -143,6 +139,68 @@ pub(in crate::vm::linux_test_admission::native) fn seal_remote_same_boot(
             observed,
         })
         .ok_or(DENY)
+}
+
+/// Service entry for a journaled report: decode within `REPORT_MAX`, require the transition's
+/// route, then [`seal_remote_same_boot`].
+pub(in crate::vm) fn seal_closure_report(
+    session: &mut ActorSession,
+    route: Route,
+    bytes: &[u8],
+    rec: &AttemptRecord,
+    current: &ScopeIdentity,
+    witness: &ServiceWitness<'_>,
+) -> Result<ClosedAttemptEvidence> {
+    let report = RemoteClosureReport::decode(bytes)?;
+    if report.route != route {
+        return Err(DENY);
+    }
+    seal_remote_same_boot(session, &report, rec, current, witness)
+}
+
+/// Actor side: the bounded report of a same-boot closure proof the actor sealed locally. The
+/// proof itself (and its observation `Instant`) never leaves the actor; other-boot closures
+/// are not reportable.
+pub(in crate::vm) fn closure_report(
+    ev: &ClosedAttemptEvidence,
+    invocation: Id,
+    sequence: u64,
+    revision: i64,
+) -> Result<Vec<u8>> {
+    let Residue::SameBoot {
+        observer,
+        leaf,
+        writer_epoch,
+        endpoints,
+        drains,
+    } = ev.residue
+    else {
+        return Err(DENY);
+    };
+    let (attempt, _, issuer_epoch) = ev.bound.ok_or(DENY)?;
+    let (child, origin) = match ev.closure {
+        Closure::Reaped(a, child, origin) if a == attempt => (Some(child), Some(origin)),
+        Closure::NeverPlaced => (None, None),
+        _ => return Err(DENY),
+    };
+    if observer != invocation {
+        return Err(DENY);
+    }
+    RemoteClosureReport {
+        route: ev.route,
+        attempt,
+        child,
+        origin,
+        leaf,
+        endpoints,
+        drains,
+        writer_epoch,
+        issuer_epoch,
+        invocation,
+        sequence,
+        revision,
+    }
+    .encode()
 }
 
 /// The service's own read of the held leaf: same identity, empty now, and taken after the

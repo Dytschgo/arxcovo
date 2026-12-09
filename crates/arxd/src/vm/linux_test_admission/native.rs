@@ -24,7 +24,8 @@ mod recovery;
 
 pub(in crate::vm) use birth::GuestMedia;
 pub(in crate::vm) use closure::{
-    BootTurnover, ClosedAttemptEvidence, ClosureEvidence, LeafEmptyEvidence, TransportsRetired,
+    ActorSession, BootTurnover, ClosedAttemptEvidence, ClosureEvidence, LeafEmptyEvidence,
+    ServiceWitness, TransportsRetired, closure_report, seal_closure_report,
 };
 pub(in crate::vm) use evidence::{
     CgroupRootCandidate, GuestMediaSource, GuestProducers, UnavailableGuestProducers,
@@ -133,7 +134,7 @@ pub(in crate::vm) struct ReplayQuery {
 }
 
 impl ReplayQuery {
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(in crate::vm) fn validate(&self) -> Result<()> {
         if self.principal.is_empty()
             || self.principal.len() > 256
             || !self.owner.eligible()
@@ -359,11 +360,21 @@ pub(super) fn nonzero(ids: &[Id]) -> Result<()> {
         .ok_or(Refusal::Binding)
 }
 
-pub(super) fn encode_action(action: Action) -> Result<u8> {
+pub(in crate::vm) fn encode_action(action: Action) -> Result<u8> {
     match action {
         Action::Clone => Ok(1),
         Action::Start => Ok(3),
         Action::SealTemplate => Ok(8),
+        _ => Err(Refusal::Binding),
+    }
+}
+
+/// Inverse of [`encode_action`] for a wire or persisted code; anything else refuses.
+pub(in crate::vm) fn decode_action(code: u8) -> Result<Action> {
+    match code {
+        1 => Ok(Action::Clone),
+        3 => Ok(Action::Start),
+        8 => Ok(Action::SealTemplate),
         _ => Err(Refusal::Binding),
     }
 }

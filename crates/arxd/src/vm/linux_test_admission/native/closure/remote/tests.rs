@@ -11,7 +11,10 @@ use std::{
 
 use rustix::process::{Pid, PidfdFlags, getpid, pidfd_open};
 
-use super::{ActorSession, REPORT_MAX, RemoteClosureReport, ServiceWitness, seal_remote_same_boot};
+use super::{
+    ActorSession, REPORT_MAX, RemoteClosureReport, ServiceWitness, closure_report,
+    seal_closure_report, seal_remote_same_boot,
+};
 use crate::{
     service::application::tests::private_temp,
     store::vm::VmStore,
@@ -261,4 +264,69 @@ fn remote_report_is_bounded_strict_data() {
     let mut trailing = bytes.clone();
     trailing.extend_from_slice(b"{}");
     assert_eq!(RemoteClosureReport::decode(&trailing), Err(DENY));
+}
+
+fn held<'a>(leaf: &'a File, received: Instant, pidfd: Option<&'a OwnedFd>) -> ServiceWitness<'a> {
+    ServiceWitness {
+        leaf_dir: leaf.as_fd(),
+        received,
+        pidfd: pidfd.map(AsFd::as_fd),
+    }
+}
+
+/// The journaled F-3d entry: the transition's route binds the report, the service's own leaf
+/// must be fresh and a reaped child needs a readable pidfd; a sealed proof re-reports as the
+/// same bounded data, never as itself.
+#[test]
+fn journaled_seal_requires_route_fresh_service_leaf_and_pidfd_death() {
+    let fx = fixture(0x52);
+    let mut session = fx.session();
+    let dead = dead_pidfd();
+    let identity = fx.auth.scope.identity();
+    let witness = |received, pidfd| held(&fx.leaf, received, pidfd);
+    let bytes = fx.report(&session).encode().unwrap();
+    let seal = |s: &mut ActorSession, route, w: &ServiceWitness<'_>| {
+        seal_closure_report(s, route, &bytes, &fx.rec, &identity, w)
+    };
+    let now = Instant::now;
+    assert_eq!(
+        seal(&mut session, Route::Graceful, &witness(now(), Some(&dead))),
+        Err(DENY)
+    );
+    assert_eq!(
+        seal(&mut session, Route::Force, &witness(now(), None)),
+        Err(DENY)
+    );
+    if let Some(stale) = Instant::now().checked_sub(Duration::from_secs(3)) {
+        assert_eq!(
+            seal(&mut session, Route::Force, &witness(stale, Some(&dead))),
+            Err(DENY)
+        );
+    }
+    let oversized = vec![b' '; REPORT_MAX + 1];
+    let w = witness(now(), Some(&dead));
+    assert_eq!(
+        seal_closure_report(
+            &mut session,
+            Route::Force,
+            &oversized,
+            &fx.rec,
+            &identity,
+            &w
+        ),
+        Err(DENY)
+    );
+    let sealed = seal(&mut session, Route::Force, &witness(now(), Some(&dead))).unwrap();
+    let (_, actor, ..) = fx.rec.host_actor_leaf;
+    let again = closure_report(&sealed, actor, 8, fx.rec.revision).unwrap();
+    let expect = RemoteClosureReport {
+        sequence: 8,
+        ..fx.report(&fx.session())
+    };
+    assert_eq!(RemoteClosureReport::decode(&again).unwrap(), expect);
+    assert_eq!(
+        closure_report(&sealed, BAD, 8, fx.rec.revision),
+        Err(DENY),
+        "another observer"
+    );
 }

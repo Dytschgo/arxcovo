@@ -156,7 +156,7 @@ fn encode_refuses_what_the_child_would_refuse() {
 /// pair, then decoded against exactly what that selector observed.
 #[test]
 fn staged_record_is_consumed_once_then_decodes_against_child_observations() {
-    use crate::service::linux_test_installed::bootstrap::native::consume;
+    use crate::service::linux_test_installed::bootstrap::native::consume_unrooted as consume;
     use rustix::{
         net::{AddressFamily, SocketFlags, SocketType, socketpair, sockopt},
         process::{getgid, getpid, getuid},
@@ -204,7 +204,7 @@ fn staged_record_is_consumed_once_then_decodes_against_child_observations() {
         .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes))
         .unwrap();
     let parent = u32::try_from(getpid().as_raw_nonzero().get()).unwrap();
-    let handoff = consume(child.as_fd(), &installed, false, parent, owner).unwrap();
+    let handoff = consume(child.as_fd(), &installed, parent, owner).unwrap();
     assert!(!leaf.exists(), "one use");
     let observed = Observed {
         cookie: handoff.cookie,
@@ -215,5 +215,40 @@ fn staged_record_is_consumed_once_then_decodes_against_child_observations() {
         &decode(&handoff.bytes, observed).unwrap(),
         &enrollment
     ));
-    assert!(consume(child.as_fd(), &installed, false, parent, owner).is_err());
+    assert!(consume(child.as_fd(), &installed, parent, owner).is_err());
+}
+
+#[test]
+fn only_the_reviewed_paused_qualifier_plan_is_staged() {
+    let plan = std::iter::once("qemu-system-x86_64")
+        .chain(crate::vm::qemu_args::KVM_PAUSED_ARGS.iter().copied())
+        .map(|a| CString::new(a).unwrap())
+        .collect::<Vec<_>>();
+    let reviewed_qualifier = Enrollment {
+        argv: plan.clone(),
+        ..qualifier()
+    };
+    assert!(reviewed(&reviewed_qualifier));
+    assert!(!reviewed(&qualifier()), "a shortened argv is not the plan");
+    let mut extra = plan.clone();
+    extra.push(c"-monitor".to_owned());
+    assert!(!reviewed(&Enrollment {
+        argv: extra,
+        ..qualifier()
+    }));
+    let env = vec![c"LD_PRELOAD=x".to_owned()];
+    assert!(!reviewed(&Enrollment {
+        argv: plan.clone(),
+        envp: env,
+        ..qualifier()
+    }));
+    for golden in [false, true] {
+        assert!(
+            !reviewed(&Enrollment {
+                argv: plan.clone(),
+                ..guest(golden)
+            }),
+            "guest plans unreviewed"
+        );
+    }
 }

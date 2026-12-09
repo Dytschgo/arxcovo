@@ -11,6 +11,11 @@ Case tuples follow the harness format: (name, codes, span[, extra], source).
 F-3b: ``GrantRegistry::issue`` and ``EffectGrant`` now compile into the Linux library (the
 production clone path issues through ``issue_held`` under the held release guard), so the
 private ``issue`` (E0624) and the private grant token fields (E0451) are non-vacuous here.
+
+F-3d: the live service-actor route compiles ``vm::linux_installed`` into the Linux library. Its
+guest journal server is built only through ``open_server`` (private ``new``), its paused
+qualification keeps ``JournalAuthority`` private to the service side, and the serializable remote
+closure report stays behind the private ``closure::remote`` module (only re-exports cross it).
 """
 
 ADM = "crate::vm::linux_test_admission::native"
@@ -26,6 +31,7 @@ SITES = {
     "kvm": ("vm/linux_kvm_paused/native.rs", "vm/linux_kvm_paused/native/_f3_probe.rs"),
     "live": ("vm/linux_test_live/native.rs", "vm/linux_test_live/native/_f3_probe.rs"),
     "installed": ("service/linux_test_installed.rs", "service/linux_test_installed/_f3_probe.rs"),
+    "route": ("vm/linux_installed.rs", "vm/linux_installed/_f3_probe.rs"),
 }
 UNIX = "std::os::unix::net::UnixStream"
 KVM = "crate::vm::linux_kvm_worker"
@@ -51,6 +57,7 @@ POSITIVE = {
         "    let _ = super::grants::GrantRegistry::issue_held;\n"
         "    super::grants::GrantRegistry::new(1).map(|g| { g.close(); g.take_revoke() })\n}\n"
     ),
+    "route": "pub(super) fn _p() { let _ = super::guest_journal_server; let _ = super::qualify_installed; }\n",
 }
 
 IMPORT = [
@@ -59,6 +66,8 @@ IMPORT = [
      "use crate::service::linux_test_installed::grants::GrantRegistry as _F1;"),
     ("remote_report_unreachable", {"E0603"}, "closure",
      f"use {ADM}::closure::remote::RemoteClosureReport as _F2;"),
+    ("route_journal_mod_private", {"E0603"}, "journal",
+     "use crate::vm::linux_installed::journal::GuestJournalServer as _F3;"),
 ]
 
 RESOLVE = {
@@ -76,6 +85,10 @@ RESOLVE = {
     "live": [
         ("inflight_token_private", {"E0603"}, "InFlight", "use super::public_effect::InFlight as _E1;"),
     ],
+    "route": [
+        ("installed_qualification_private", {"E0603"}, "InstalledQualification",
+         "use super::qualifier::InstalledQualification as _R1;"),
+    ],
 }
 
 CALL = {
@@ -90,6 +103,10 @@ CALL = {
     "installed": [
         ("grant_issue_restricted", {"E0624"}, "issue", set(),
          "pub fn _i2() { let _ = super::grants::GrantRegistry::issue; }"),
+    ],
+    "route": [
+        ("guest_journal_server_ctor_private", {"E0624"}, "new", set(),
+         "pub fn _r2() { let _ = super::journal::GuestJournalServer::new; }"),
     ],
 }
 

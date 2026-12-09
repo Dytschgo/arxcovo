@@ -1,0 +1,297 @@
+//! Installed Linux TEST actor route (F-3 §2, alignment §2): the service-side proxies and the
+//! actor-side request dispatcher over the authenticated private `SOCK_STREAM` session.
+//!
+//! The service owns the release, qualifier and guest journals; the manager-started owner actor
+//! owns the original children, their waits, leaves and QMP/guest streams. Only typed role
+//! messages cross: bounded JSON bodies interpreted per verb, opaque attempt-scoped handle slots
+//! for qualifier objects, wire grants, and closure **reports** that the service re-seals against
+//! its own observations. No owning proof, original wait, `Instant`, permit, DB handle or
+//! executable name is representable on the wire.
+//!
+//! [`ActorChannel`] is the actor's single reader of the session. While one service request is
+//! being served, the actor's journal proxy may send nested `Journal` requests on the same
+//! stream; outside a served request a nested request refuses without touching the stream.
+#![forbid(unsafe_code)]
+
+mod catalog;
+mod guest;
+mod journal;
+mod qualifier;
+
+pub(crate) use catalog::{CatalogBinding, GoldenCatalog};
+pub(crate) use guest::{ActorBackendProxy, UnissuedGrants};
+pub(crate) use journal::open_server as guest_journal_server;
+pub(crate) use qualifier::qualify_installed;
+
+use crate::{
+    service::linux_test_installed::{
+        clock::PairedClock,
+        protocol::{Frame, Scope, Session, Verb, read_frame, write_frame},
+    },
+    vm::{
+        linux_test_admission::owner_custody::InstalledIssuer,
+        linux_test_live::native::{EffectKind, EffectReport, PublicEffects},
+    },
+};
+use anyhow::{Result, bail, ensure};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use std::{
+    ffi::CString,
+    io,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+/// Deadline of one nested journal exchange and of the revoke drain wait.
+const NESTED: Duration = Duration::from_secs(5);
+const REVOKE_WAIT: Duration = Duration::from_secs(2);
+/// Idle poll slice of the actor's request loop (the stream lock is free between slices).
+const IDLE_POLL_MS: i64 = 250;
+
+/// Service-side request channel to the one authenticated actor session.
+pub(crate) trait ActorRpc: Send + Sync {
+    /// One request and its reply. Nested actor `Journal` requests that arrive before the
+    /// reply are answered by `journal`, or refused when it is `None`.
+    fn call(
+        &self,
+        verb: Verb,
+        scope: Scope,
+        body: Vec<u8>,
+        timeout: Duration,
+        journal: Option<&dyn JournalServer>,
+    ) -> Result<(Verb, Vec<u8>)>;
+    /// The original actor process is alive and the session has not failed.
+    fn alive(&self) -> bool;
+}
+
+/// Service side of nested actor journal requests; always answers with a bounded body.
+pub(crate) trait JournalServer: Send + Sync {
+    fn serve(&self, scope: &Scope, body: &[u8]) -> Vec<u8>;
+}
+
+/// Writes the one-use bootstrap handoff for a child end's `SO_COOKIE` (actor side).
+pub(crate) trait BootstrapStager: Send + Sync {
+    /// `role_argv` is the reviewed role plan's argv; the staged argv must equal it exactly.
+    fn stage(&self, cookie: u64, record: &[u8], argv: &[CString], role_argv: &[&str])
+    -> Result<()>;
+}
+
+/// The actor's own facts, gathered by the pre-Tokio entry before any session.
+pub(crate) struct ActorEnv {
+    pub(crate) invocation: [u8; 16],
+    pub(crate) installation: [u8; 16],
+    pub(crate) principal: String,
+    pub(crate) clock: Arc<PairedClock>,
+    pub(crate) stager: Arc<dyn BootstrapStager>,
+}
+
+struct Io {
+    stream: UnixStream,
+    session: Session,
+}
+
+/// The actor's end of the authenticated session: one reader, nested requests only while a
+/// service request is being served.
+#[derive(Clone)]
+pub(crate) struct ActorChannel {
+    io: Arc<Mutex<Io>>,
+    watch: Arc<OwnedFd>,
+    serving: Arc<AtomicBool>,
+    clock: Arc<PairedClock>,
+}
+
+impl ActorChannel {
+    pub(crate) fn new(
+        stream: UnixStream,
+        session: Session,
+        clock: Arc<PairedClock>,
+    ) -> Result<Self> {
+        let watch = Arc::new(OwnedFd::from(stream.try_clone()?));
+        Ok(Self {
+            io: Arc::new(Mutex::new(Io { stream, session })),
+            watch,
+            serving: Arc::default(),
+            clock,
+        })
+    }
+
+    fn io(&self) -> std::sync::MutexGuard<'_, Io> {
+        self.io.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn now(&self) -> Result<u64> {
+        Ok(self.clock.sample()?.release().monotonic_ms)
+    }
+
+    /// Blocks until the next service request arrives (`None` on a clean EOF). Readiness is
+    /// polled on a duplicate descriptor, so the stream lock is only taken to read the frame.
+    pub(crate) fn next_request(&self) -> Result<Option<Frame>> {
+        let slice = Timespec {
+            tv_sec: 0,
+            tv_nsec: IDLE_POLL_MS * 1_000_000,
+        };
+        loop {
+            let mut fds = [PollFd::from_borrowed_fd(self.watch.as_fd(), PollFlags::IN)];
+            if poll(&mut fds, Some(&slice))? == 0 {
+                continue;
+            }
+            let mut io = self.io();
+            let frame = match read_frame(&mut io.stream) {
+                Ok(frame) => frame,
+                Err(e) if is_eof(&e) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let now = self.now()?;
+            io.session.accept(&frame, now)?;
+            self.serving.store(true, Ordering::SeqCst);
+            return Ok(Some(frame));
+        }
+    }
+    /// Answers the request being served and ends nested-request eligibility.
+    pub(crate) fn reply(&self, request: &Frame, verb: Verb, body: Vec<u8>) -> Result<()> {
+        let mut io = self.io();
+        self.serving.store(false, Ordering::SeqCst);
+        let reply = io
+            .session
+            .next(verb, request.scope, request.deadline_mono_ms, body)?;
+        write_frame(&mut io.stream, &reply)
+    }
+
+    /// One nested `Journal` request while a service request is served.
+    pub(crate) fn journal(&self, scope: Scope, body: Vec<u8>) -> Result<Vec<u8>> {
+        ensure!(
+            self.serving.load(Ordering::SeqCst),
+            "journal outside a served request"
+        );
+        let mut io = self.io();
+        let now = self.now()?;
+        let deadline = now
+            .checked_add(u64::try_from(NESTED.as_millis())?)
+            .ok_or_else(|| anyhow::anyhow!("journal deadline overflow"))?;
+        let request = io.session.next(Verb::Journal, scope, deadline, body)?;
+        io.stream.set_read_timeout(Some(NESTED))?;
+        write_frame(&mut io.stream, &request)?;
+        let reply = read_frame(&mut io.stream);
+        io.stream.set_read_timeout(None)?;
+        let reply = reply?;
+        io.session.accept(&reply, self.now()?)?;
+        ensure!(reply.verb == Verb::JournalReply, "unexpected journal reply");
+        Ok(reply.body)
+    }
+}
+
+fn is_eof(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::UnexpectedEof)
+}
+
+/// Actor-side dispatcher: one per authenticated session.
+pub(crate) struct ActorDispatcher {
+    channel: ActorChannel,
+    effects: PublicEffects,
+    guest: guest::ActorGuest,
+    qualifier: qualifier::ActorQualifierBridge,
+}
+
+impl ActorDispatcher {
+    /// Opens the actor's issuer over the request and dedicated authority sockets, then the
+    /// guest custody and qualifier host. `epoch` is the service's grant epoch from `Enrolled`.
+    pub(crate) fn open(
+        channel: ActorChannel,
+        request: &UnixStream,
+        authority: &UnixStream,
+        env: &ActorEnv,
+        epoch: u64,
+        runtime: &tokio::runtime::Runtime,
+    ) -> Result<Self> {
+        let issuer = Arc::new(
+            InstalledIssuer::open_installed(request, authority)
+                .map_err(|r| anyhow::anyhow!("actor issuer refused: {r:?}"))?,
+        );
+        let clock = env.clock.clone();
+        let effects = PublicEffects::new(epoch, move || {
+            clock
+                .sample()
+                .map(|s| s.release().monotonic_ms)
+                .map_err(io::Error::other)
+        })
+        .ok_or_else(|| anyhow::anyhow!("grant epoch"))?;
+        let _guard = runtime.enter();
+        let guest = guest::ActorGuest::open(issuer.clone(), channel.clone(), env, effects.clone())?;
+        let qualifier = qualifier::ActorQualifierBridge::open(issuer, env, runtime.handle());
+        Ok(Self {
+            channel,
+            effects,
+            guest,
+            qualifier,
+        })
+    }
+
+    /// Serves requests until the service closes the session.
+    pub(crate) fn serve(mut self, runtime: &tokio::runtime::Runtime) -> Result<()> {
+        while let Some(frame) = self.channel.next_request()? {
+            let (verb, body) = self.handle(&frame, runtime);
+            self.channel.reply(&frame, verb, body)?;
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, frame: &Frame, runtime: &tokio::runtime::Runtime) -> (Verb, Vec<u8>) {
+        let outcome = match frame.verb {
+            Verb::Grant => self
+                .effects
+                .accept(&frame.body)
+                .then(|| (Verb::Status, vec![1])),
+            Verb::Revoke => revoke(&self.effects, &frame.body),
+            Verb::QualifierStep => self.qualifier.handle(&frame.body),
+            Verb::GuestStart
+            | Verb::GuestReady
+            | Verb::GuestStop
+            | Verb::GuestForce
+            | Verb::GuestRecover
+            | Verb::GuestDispose => self.guest.handle(frame, runtime),
+            _ => None,
+        };
+        outcome.unwrap_or((Verb::Refused, Vec::new()))
+    }
+}
+
+/// `Revoke(epoch)`: refuse later polls, drain in-flight writes, report each held grant.
+fn revoke(effects: &PublicEffects, body: &[u8]) -> Option<(Verb, Vec<u8>)> {
+    let epoch = u64::from_le_bytes(body.try_into().ok()?);
+    let reports = effects.revoke(epoch, REVOKE_WAIT)?;
+    Some((Verb::RevokeAck, encode_ack(epoch, &reports)?))
+}
+
+/// The strict ACK wire form the service's `RevokeAck::decode` accepts.
+fn encode_ack(epoch: u64, reports: &[([u8; 16], EffectReport)]) -> Option<Vec<u8>> {
+    let mut out = epoch.to_le_bytes().to_vec();
+    out.extend_from_slice(&u16::try_from(reports.len()).ok()?.to_le_bytes());
+    for (id, report) in reports {
+        out.extend_from_slice(id);
+        out.push(match report {
+            EffectReport::Delivered => 1,
+            EffectReport::Uncertain => 2,
+        });
+    }
+    Some(out)
+}
+
+/// Maps a wire grant kind byte onto the actor fence kind; anything else refuses.
+fn effect_kind(code: u8) -> Result<EffectKind> {
+    match code {
+        2 => Ok(EffectKind::Start),
+        3 => Ok(EffectKind::Stop),
+        _ => bail!("grant kind"),
+    }
+}
+
+#[cfg(test)]
+mod tests;
