@@ -146,7 +146,7 @@ fn valid_revoke_rounds() -> Result<()> {
         );
         assert_eq!(live.gate.revokes.queued(), 0);
         let done = cfm(live.digest, pre, true, clk().utc_ms + u64::from(round));
-        assert!(live.gate.confirm_inverse_complete(&live.sel, None, done)?);
+        assert!(live.gate.confirm_inverse_complete(&live.sel, None, &done)?);
     }
     Ok(())
 }
