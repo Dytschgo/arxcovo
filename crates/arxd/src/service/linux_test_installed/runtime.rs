@@ -14,7 +14,7 @@ pub(crate) use delivery::ReplyLifecycle;
 use super::{
     InstalledLinuxSelection, IntakeBinding, SelectedPeer, Selection,
     clock::PairedClock,
-    grants::GrantRegistry,
+    grants::{EffectGrant, GrantKind, GrantRegistry, GrantRequest},
     release::{
         InverseConfirmation, LiveReleaseProof, LiveWitnesses, PendingInverse, QualificationCommit,
         ReceiptRecord, ReleaseCommitGuard, ReleaseDenial, ReleaseGate, WitnessSample,
@@ -226,6 +226,18 @@ pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
         plan: &InstalledCreatePlan,
         authorize: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> BoxFuture<'_, std::result::Result<PreparedCloneCustody, CloneEffectFailure>>;
+    /// Grant-held preparation (alignment §4.6): `grants` issues one exact Clone grant per
+    /// guarded edge under the held release guard. Native storage holds each returned token
+    /// through that edge's syscall (`begin_admitted_preparation`); the default adapts a
+    /// boolean-only port by acquiring and checking a fresh grant at each edge.
+    fn prepare_clone_granted(
+        &self,
+        plan: &InstalledCreatePlan,
+        grants: Arc<CloneGrants>,
+    ) -> BoxFuture<'_, std::result::Result<PreparedCloneCustody, CloneEffectFailure>> {
+        let authorize = move || grants.acquire().is_some_and(|grant| grant.is_live());
+        self.prepare_clone(plan, Arc::new(authorize))
+    }
     fn qualify(
         &self,
         witnesses: &LiveWitnesses,
@@ -276,6 +288,63 @@ fn vm_now(effects: &dyn InstalledTestEffects) -> ClockReading {
     let (reading, monotonic) = effects.now();
     let utc_ms = i64::try_from(reading.utc_ms).unwrap_or(i64::MAX);
     ClockReading { utc_ms, monotonic }
+}
+
+/// Current `CLOCK_MONOTONIC` ms from the paired sample, or the fixture clock; `None` when the
+/// paired clock fails (no grant is issued or admitted without a live sample).
+fn mono_ms(effects: &dyn InstalledTestEffects) -> Option<u64> {
+    match effects.paired_clock() {
+        Some(clock) => clock.sample().ok().map(|s| s.release().monotonic_ms),
+        None => Some(effects.now().0.monotonic_ms),
+    }
+}
+
+/// Per-operation Clone grant source for one admitted create. Each `acquire` re-runs the full
+/// live release predicate, holds its guard while registering one exact grant, and drops it.
+pub(crate) struct CloneGrants {
+    runtime: Arc<InstalledTestRuntime>,
+    binding: IntakeBinding,
+    digest: [u8; 32],
+    reply: Arc<ReplyLifecycle>,
+    subject: (Id, Id),
+}
+
+/// One issued Clone grant; `is_live` is the final comparison immediately before an effect.
+pub(crate) struct CloneGrant {
+    registry: Arc<GrantRegistry>,
+    grant: EffectGrant,
+    effects: Arc<dyn InstalledTestEffects>,
+}
+
+impl CloneGrants {
+    pub(crate) fn acquire(&self) -> Option<CloneGrant> {
+        let rt = &self.runtime;
+        let held = rt
+            .hold_live_release_for(&self.binding, self.digest, &self.reply)
+            .ok()?;
+        let req = GrantRequest {
+            boot: self.subject.0,
+            operation: self.subject.1,
+            kind: GrantKind::Clone,
+            activation_digest: self.digest,
+            by_mono_ms: u64::MAX,
+            receipts_expire_mono_ms: u64::MAX,
+        };
+        let grant = rt.grants.issue_held(&held, req, mono_ms(&*rt.effects)?)?;
+        drop(held);
+        let (registry, effects) = (rt.grants.clone(), rt.effects.clone());
+        Some(CloneGrant {
+            registry,
+            grant,
+            effects,
+        })
+    }
+}
+
+impl CloneGrant {
+    pub(crate) fn is_live(&self) -> bool {
+        mono_ms(&*self.effects).is_some_and(|now| self.registry.admits(&self.grant, now))
+    }
 }
 
 /// Work key of one durable inverse obligation. A delayed callback carries it so the
@@ -470,6 +539,9 @@ impl InstalledTestRuntime {
                     () = stop.cancelled() => break,
                     _ = ticker.tick() => {
                         runtime.reap_finished_jobs();
+                        if let Some(now) = mono_ms(&*runtime.effects) {
+                            runtime.grants.expire(now);
+                        }
                         runtime.poll_release_health().await;
                         let _ = runtime.reap_expired_once().await;
                     }
@@ -646,6 +718,7 @@ impl InstalledTestRuntime {
     /// both locks; this path performs no session or selection write and only schedules the
     /// keyed inverse, which proves the obligation is still pending before any effect.
     fn on_witness_lost(self: &Arc<Self>, digest: [u8; 32], incarnation: u64) {
+        self.grants.retire_activation(digest);
         #[cfg(test)]
         self.effects.barrier("witness_lost");
         let pending = self
@@ -678,6 +751,8 @@ impl InstalledTestRuntime {
     /// Only the still-pending journal obligation for `key`, with no successor activation and a
     /// session gate that is still `key`'s or fenced, may fence, drain, restore and complete.
     async fn run_internal_inverse_locked(&self, key: InverseKey) -> bool {
+        // Held grants of the lost or revoked activation admit nothing from here on.
+        self.grants.retire_activation(key.digest);
         let still_pending = self
             .release
             .pending_inverse()
@@ -1064,18 +1139,14 @@ impl InstalledTestRuntime {
         let runtime = self.clone();
         let binding = binding.clone_for_dispatch();
         self.spawn_tracked(async move {
-            let auth_rt = runtime.clone();
-            let auth_binding = binding.clone_for_dispatch();
-            let auth_reply = reply.clone();
-            let authorize: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-                auth_rt
-                    .hold_live_release_for(&auth_binding, admitted_digest, &auth_reply)
-                    .is_ok()
+            let grants = Arc::new(CloneGrants {
+                runtime: runtime.clone(),
+                binding: binding.clone_for_dispatch(),
+                digest: admitted_digest,
+                reply: reply.clone(),
+                subject: (plan.owned_vm.vm_id, plan.operation.id),
             });
-            let outcome = runtime
-                .effects
-                .prepare_clone(&plan, authorize.clone())
-                .await;
+            let outcome = runtime.effects.prepare_clone_granted(&plan, grants).await;
             let failed = match outcome {
                 Ok(custody) => {
                     let published = runtime.controller.installed_publish_create_guarded(

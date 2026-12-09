@@ -3,22 +3,25 @@
 //! The service registers an `EffectGrant` while its release guards are held and pushes the
 //! wire form to the owner actor or storage worker. Each grant carries a `CLOCK_MONOTONIC`
 //! deadline capped at `min(by, receipt expiry, now + LEASE_MS)`, so actor loss retires every
-//! grant within the lease with no revoke. Closing is lock-free: an atomic `closed` flag plus a
-//! pending `Revoke(epoch)`. The registry mutex is a leaf after `public_gate` and is never held
-//! across an `.await` or an RPC. Effects the actor reports after its last renewal stay charged
-//! until accounted `Delivered`. The runtime holds the registry and its close/revoke latch now;
-//! the issue/renew/ACK surface compiles under test until F-3b composes the actor push.
+//! grant within the lease with no revoke. Closing is lock-free: one compare-exchange on
+//! `closed` queues `Revoke(epoch)` exactly once, however many closers race. The registry mutex
+//! is a leaf after `public_gate` and is never held across an `.await` or an RPC. Effects the
+//! actor reports after its last renewal stay charged until accounted `Delivered`. Issue is
+//! private: production reaches it only through `issue_held`, which takes the held
+//! `ReleaseCommitGuard` as its evidence; renew/ACK accounting compiles under test until the
+//! actor push is composed.
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(test)]
+use super::release::ReleaseCommitGuard;
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, PoisonError},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 /// Heartbeat lease (an unrenewed grant expires this long after issue) and the fixed wire form.
-#[cfg(test)]
 pub(crate) const LEASE_MS: u64 = 2_000;
 #[cfg(test)]
 pub(crate) const GRANT_WIRE: usize = 101;
@@ -26,17 +29,17 @@ pub(crate) const GRANT_WIRE: usize = 101;
 const MAGIC: &[u8; 4] = b"ARXG";
 
 /// The single physical operation a grant may authorize.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GrantKind {
     Clone = 1,
+    #[cfg(test)]
     Start = 2,
+    #[cfg(test)]
     Stop = 3,
 }
 
 /// One operation-scoped public effect grant. Fields are private: only
-/// `GrantRegistry::issue` inside `service::linux_test_installed` builds one.
-#[cfg(test)]
+/// `GrantRegistry::issue` (private to this module) builds one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct EffectGrant {
     grant_id: [u8; 16],
@@ -49,7 +52,6 @@ pub(crate) struct EffectGrant {
 }
 
 /// Inputs bound when the release guards are held at issue time.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GrantRequest {
     pub(crate) boot: [u8; 16],
@@ -62,14 +64,16 @@ pub(crate) struct GrantRequest {
     pub(crate) receipts_expire_mono_ms: u64,
 }
 
-#[cfg(test)]
 impl EffectGrant {
+    #[cfg(test)]
     pub(crate) fn grant_id(&self) -> [u8; 16] {
         self.grant_id
     }
+    #[cfg(test)]
     pub(crate) fn deadline_mono_ms(&self) -> u64 {
         self.deadline_mono_ms
     }
+    #[cfg(test)]
     /// The fixed-layout wire form pushed over the private actor protocol.
     pub(crate) fn wire(&self) -> [u8; GRANT_WIRE] {
         let mut out = [0; GRANT_WIRE];
@@ -111,11 +115,11 @@ pub(crate) enum RevokeOutcome {
     Unconfirmed { charged: Vec<[u8; 16]> },
 }
 
-#[cfg(test)]
 #[derive(Default)]
 struct Inner {
     live: BTreeMap<[u8; 16], EffectGrant>,
     caps: BTreeMap<[u8; 16], u64>,
+    #[cfg(test)]
     charged: BTreeMap<[u8; 16], EffectReport>,
 }
 
@@ -124,7 +128,6 @@ pub(crate) struct GrantRegistry {
     epoch: u64,
     closed: AtomicBool,
     revoke_pending: AtomicU64,
-    #[cfg(test)]
     inner: Mutex<Inner>,
 }
 
@@ -134,15 +137,21 @@ impl GrantRegistry {
             epoch,
             closed: AtomicBool::new(false),
             revoke_pending: AtomicU64::new(0),
-            #[cfg(test)]
             inner: Mutex::default(),
         })
     }
 
-    /// Lock-free close: no new grant issues and `Revoke(epoch)` is queued.
+    /// Lock-free close: no new grant issues and `Revoke(epoch)` is queued exactly once. Only
+    /// the closer that wins the compare-exchange queues it, so a clock latch racing shutdown
+    /// (or any repeated close) never duplicates or re-queues an already taken revoke.
     pub(crate) fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.revoke_pending.store(self.epoch, Ordering::SeqCst);
+        if self
+            .closed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.revoke_pending.store(self.epoch, Ordering::SeqCst);
+        }
     }
 
     /// Takes the queued `Revoke(epoch)` for the actor; only a closed registry has one.
@@ -152,15 +161,35 @@ impl GrantRegistry {
     }
 }
 
-#[cfg(test)]
 impl GrantRegistry {
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The only production issue path: the held release guard is the evidence that the live
+    /// predicate passed and stays held while the grant is registered. The guard's activation
+    /// digest overrides the request's, so a grant never names another activation.
+    pub(super) fn issue_held(
+        &self,
+        held: &ReleaseCommitGuard<'_>,
+        req: GrantRequest,
+        now_mono_ms: u64,
+    ) -> Option<EffectGrant> {
+        let activation_digest = held.proof.activation_digest;
+        let receipts_expire_mono_ms = held.receipts_expire_mono_ms(req.receipts_expire_mono_ms);
+        self.issue(
+            GrantRequest {
+                activation_digest,
+                receipts_expire_mono_ms,
+                ..req
+            },
+            now_mono_ms,
+        )
+    }
+
     /// Atomically registers a grant while the caller holds the release
     /// guards. Refuses once closed, at or past any cap, or on a zero id.
-    pub(super) fn issue(&self, req: GrantRequest, now_mono_ms: u64) -> Option<EffectGrant> {
+    fn issue(&self, req: GrantRequest, now_mono_ms: u64) -> Option<EffectGrant> {
         let cap = req.by_mono_ms.min(req.receipts_expire_mono_ms);
         let deadline = cap.min(now_mono_ms.checked_add(LEASE_MS)?);
         if self.closed.load(Ordering::SeqCst)
@@ -193,6 +222,49 @@ impl GrantRegistry {
         Some(grant)
     }
 
+    /// Service-side liveness of exactly this grant at `now`: the registered entry must name
+    /// the same boot, operation, kind, activation and epoch, and its (possibly renewed)
+    /// deadline must lie strictly after `now`. A forged or substituted grant admits nothing.
+    pub(crate) fn admits(&self, grant: &EffectGrant, now_mono_ms: u64) -> bool {
+        !self.closed.load(Ordering::SeqCst)
+            && grant.epoch == self.epoch
+            && self.inner().live.get(&grant.grant_id).is_some_and(|g| {
+                (g.boot, g.operation, g.kind, g.activation_digest, g.epoch)
+                    == (
+                        grant.boot,
+                        grant.operation,
+                        grant.kind,
+                        grant.activation_digest,
+                        grant.epoch,
+                    )
+                    && now_mono_ms < g.deadline_mono_ms
+            })
+    }
+
+    /// Retires every outstanding grant of one activation at its first loss or revoke, so a
+    /// held token from that epoch admits nothing even inside its lease.
+    pub(crate) fn retire_activation(&self, digest: [u8; 32]) -> usize {
+        let mut inner = self.inner();
+        let before = inner.live.len();
+        inner.live.retain(|_, g| g.activation_digest != digest);
+        let Inner { live, caps, .. } = &mut *inner;
+        caps.retain(|id, _| live.contains_key(id));
+        before - inner.live.len()
+    }
+
+    /// Drops lapsed grants; actor loss needs no revoke to retire them.
+    pub(crate) fn expire(&self, now_mono_ms: u64) -> usize {
+        let mut inner = self.inner();
+        let before = inner.live.len();
+        inner.live.retain(|_, g| now_mono_ms < g.deadline_mono_ms);
+        let Inner { live, caps, .. } = &mut *inner;
+        caps.retain(|id, _| live.contains_key(id));
+        before - inner.live.len()
+    }
+}
+
+#[cfg(test)]
+impl GrantRegistry {
     /// Heartbeat renewal: extends to `min(original cap, now + LEASE_MS)`.
     pub(crate) fn renew(&self, grant_id: [u8; 16], now_mono_ms: u64) -> Option<EffectGrant> {
         if self.closed.load(Ordering::SeqCst) {
@@ -206,26 +278,6 @@ impl GrantRegistry {
         }
         grant.deadline_mono_ms = cap.min(now_mono_ms.checked_add(LEASE_MS)?);
         Some(*grant)
-    }
-
-    /// Service-side liveness of a grant at `now`.
-    pub(crate) fn is_live(&self, grant_id: [u8; 16], now_mono_ms: u64) -> bool {
-        !self.closed.load(Ordering::SeqCst)
-            && self
-                .inner()
-                .live
-                .get(&grant_id)
-                .is_some_and(|g| now_mono_ms < g.deadline_mono_ms)
-    }
-
-    /// Drops lapsed grants; actor loss needs no revoke to retire them.
-    pub(crate) fn expire(&self, now_mono_ms: u64) -> usize {
-        let mut inner = self.inner();
-        let before = inner.live.len();
-        inner.live.retain(|_, g| now_mono_ms < g.deadline_mono_ms);
-        let live: Vec<_> = inner.live.keys().copied().collect();
-        inner.caps.retain(|id, _| live.contains(id));
-        before - inner.live.len()
     }
 
     /// Accounts the actor's ACK. Every reported effect is charged; only a matching-epoch ACK
@@ -269,152 +321,4 @@ impl GrantRegistry {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const NOW: u64 = 1_000_000;
-    fn request(kind: GrantKind) -> GrantRequest {
-        GrantRequest {
-            boot: [1; 16],
-            operation: [2; 16],
-            kind,
-            activation_digest: [3; 32],
-            by_mono_ms: NOW + 60_000,
-            receipts_expire_mono_ms: NOW + 600_000,
-        }
-    }
-
-    #[test]
-    fn issue_caps_deadline_at_lease_operation_and_receipt_expiry() {
-        let reg = GrantRegistry::new(7).unwrap();
-        let g = reg.issue(request(GrantKind::Start), NOW).unwrap();
-        assert_eq!(g.deadline_mono_ms(), NOW + LEASE_MS);
-        let mut short = request(GrantKind::Stop);
-        short.by_mono_ms = NOW + 500;
-        assert_eq!(reg.issue(short, NOW).unwrap().deadline_mono_ms(), NOW + 500);
-        short.receipts_expire_mono_ms = NOW + 100;
-        assert_eq!(reg.issue(short, NOW).unwrap().deadline_mono_ms(), NOW + 100);
-        short.receipts_expire_mono_ms = NOW;
-        assert!(reg.issue(short, NOW).is_none(), "equality is expired");
-        for bad in [
-            GrantRequest {
-                boot: [0; 16],
-                ..request(GrantKind::Clone)
-            },
-            GrantRequest {
-                operation: [0; 16],
-                ..request(GrantKind::Clone)
-            },
-            GrantRequest {
-                activation_digest: [0; 32],
-                ..request(GrantKind::Clone)
-            },
-        ] {
-            assert!(reg.issue(bad, NOW).is_none());
-        }
-        let wire = g.wire();
-        assert_eq!((&wire[..4], wire[52]), (&MAGIC[..], GrantKind::Start as u8));
-        assert_eq!(wire[4..20], g.grant_id());
-        assert_eq!(wire[93..101], (NOW + LEASE_MS).to_le_bytes());
-        assert!(GrantRegistry::new(0).is_none());
-    }
-
-    #[test]
-    fn grant_lease_expires_without_actor_contact() {
-        let reg = GrantRegistry::new(1).unwrap();
-        let g = reg.issue(request(GrantKind::Clone), NOW).unwrap();
-        assert!(reg.is_live(g.grant_id(), NOW + LEASE_MS - 1));
-        assert!(!reg.is_live(g.grant_id(), NOW + LEASE_MS));
-        // A heartbeat inside the lease extends it, never past the cap.
-        let renewed = reg.renew(g.grant_id(), NOW + 1_500).unwrap();
-        assert_eq!(renewed.deadline_mono_ms(), NOW + 1_500 + LEASE_MS);
-        // Silence: no renewal and no revoke still retires it.
-        assert_eq!(reg.expire(NOW + 1_499 + LEASE_MS), 0);
-        assert_eq!(reg.expire(NOW + 1_500 + LEASE_MS), 1);
-        assert!(reg.renew(g.grant_id(), NOW + 1_600).is_none());
-        assert!(!reg.is_live(g.grant_id(), NOW));
-        let mut capped = request(GrantKind::Stop);
-        capped.by_mono_ms = NOW + 2_500;
-        let c = reg.issue(capped, NOW).unwrap();
-        assert_eq!(
-            reg.renew(c.grant_id(), NOW + 1_900)
-                .unwrap()
-                .deadline_mono_ms(),
-            NOW + 2_500
-        );
-        assert!(reg.renew(c.grant_id(), NOW + 2_500).is_none());
-    }
-
-    #[test]
-    fn effect_after_close_is_reported_uncertain_and_charged() {
-        let reg = GrantRegistry::new(9).unwrap();
-        let a = reg.issue(request(GrantKind::Start), NOW).unwrap();
-        let b = reg.issue(request(GrantKind::Stop), NOW).unwrap();
-        reg.close();
-        assert!(reg.issue(request(GrantKind::Clone), NOW).is_none());
-        assert!(reg.renew(a.grant_id(), NOW + 10).is_none());
-        assert!(!reg.is_live(a.grant_id(), NOW + 10));
-        assert_eq!(reg.take_revoke(), Some(9));
-        assert_eq!(reg.take_revoke(), None);
-        // A possible write between service close and actor revoke stays charged.
-        let ack = RevokeAck {
-            epoch: 9,
-            effects: vec![
-                (a.grant_id(), EffectReport::Delivered),
-                (b.grant_id(), EffectReport::Uncertain),
-            ],
-        };
-        assert_eq!(
-            reg.accept_ack(&ack),
-            RevokeOutcome::Unconfirmed {
-                charged: vec![b.grant_id()]
-            }
-        );
-        // A later all-delivered ACK cannot erase the retained uncertain charge.
-        let only_a = RevokeAck {
-            epoch: 9,
-            effects: vec![(a.grant_id(), EffectReport::Delivered)],
-        };
-        assert!(matches!(
-            reg.accept_ack(&only_a),
-            RevokeOutcome::Unconfirmed { charged } if charged == vec![b.grant_id()]
-        ));
-    }
-
-    #[test]
-    fn revoked_only_after_matching_complete_ack() {
-        let reg = GrantRegistry::new(4).unwrap();
-        let a = reg.issue(request(GrantKind::Start), NOW).unwrap();
-        let ack = |epoch| RevokeAck {
-            epoch,
-            effects: vec![(a.grant_id(), EffectReport::Delivered)],
-        };
-        // Before close, or for another epoch, an ACK confirms nothing.
-        assert!(matches!(
-            reg.accept_ack(&ack(4)),
-            RevokeOutcome::Unconfirmed { .. }
-        ));
-        reg.close();
-        assert!(matches!(
-            reg.accept_ack(&ack(3)),
-            RevokeOutcome::Unconfirmed { .. }
-        ));
-        let forged = RevokeAck {
-            epoch: 4,
-            effects: vec![([0xee; 16], EffectReport::Delivered)],
-        };
-        assert!(matches!(
-            reg.accept_ack(&forged),
-            RevokeOutcome::Unconfirmed { charged } if charged == vec![[0xee; 16]]
-        ));
-        let fresh = GrantRegistry::new(4).unwrap();
-        let g = fresh.issue(request(GrantKind::Start), NOW).unwrap();
-        fresh.close();
-        let done = RevokeAck {
-            epoch: 4,
-            effects: vec![(g.grant_id(), EffectReport::Delivered)],
-        };
-        assert_eq!(fresh.accept_ack(&done), RevokeOutcome::Revoked);
-        assert!(!fresh.is_live(g.grant_id(), NOW));
-    }
-}
+mod tests;

@@ -12,7 +12,7 @@ mod grants;
 mod native;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod release;
-#[cfg(test)] // F-3b wires the release store and lazy slot.
+#[cfg(any(test, target_os = "linux"))]
 mod release_store;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod runtime;

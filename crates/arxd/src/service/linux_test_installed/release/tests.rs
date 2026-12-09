@@ -608,3 +608,59 @@ fn qualification_publication_is_durably_fail_closed_and_always_turns_over() -> R
     assert_eq!(cnt(&blk, q)?, 2);
     Ok(())
 }
+
+/// F-3a R2 handoff 2: the live gate spends activation and revoke nonces only in the v2
+/// one-use table, and a pre-migration nonce carried in as `legacy` stays spent.
+#[test]
+fn live_nonces_share_the_v2_one_use_table_with_legacy_uses() -> Result<()> {
+    let dir = private_temp();
+    let (k, pubkey) = kp(0x5B);
+    let pre = selection_preimage_digest(None);
+    let w = wit(pubkey, pre, 0x32);
+    let (r2, r3) = recs(&w, 0x45);
+    drop(ReleaseGate::open(dir.path())?);
+    // Simulate a pre-migration store holding a historic nonce 0x70.
+    let raw = raw_db(dir.path())?;
+    raw.execute(
+        "INSERT INTO release_nonces VALUES(?1,?2,1)",
+        params![[0x70u8; 32].as_slice(), [0x11u8; 16].as_slice()],
+    )?;
+    raw.execute_batch("DELETE FROM release_nonce_use_v2; PRAGMA user_version=1;")?;
+    drop(raw);
+    let sel = InstalledLinuxSelection::default();
+    sel.bind_client(&UID.to_string())?;
+    let gate = ReleaseGate::open(dir.path())?;
+    let inc = qok(&gate, &sel, 0, (&r2, &r3), &w)?;
+    let legacy = sign_rec(&k, &w, (&r2, &r3), 0x70, None);
+    assert_eq!(act(&gate, &sel, &legacy, inc, &w), Outcome::Refused);
+    let fresh = sign_rec(&k, &w, (&r2, &r3), 0x71, None);
+    let dig: [u8; 32] = Sha256::digest(fresh.payload()).into();
+    assert_eq!(act(&gate, &sel, &fresh, inc, &w), Outcome::Active);
+    let raw = raw_db(dir.path())?;
+    let uses = "SELECT purpose FROM release_nonce_use_v2 ORDER BY purpose";
+    let mut stmt = raw.prepare(uses)?;
+    let purposes: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(purposes, ["activate", "legacy"]);
+    assert_eq!(
+        cnt(&raw, "SELECT count(*) FROM release_nonces")?,
+        1,
+        "no legacy write"
+    );
+    // A revoke reusing the activation's nonce refuses and leaves the release active.
+    let reuse = sign_rec(&k, &w, (&r2, &r3), 0x71, Some(dig));
+    assert_eq!(rev(&gate, &sel, &reuse, &w).outcome, Outcome::Refused);
+    let revoke = sign_rec(&k, &w, (&r2, &r3), 0x72, Some(dig));
+    let first = rev(&gate, &sel, &revoke, &w);
+    assert_eq!(first.needs_inverse.map(|p| p.digest), Some(dig));
+    // The same signed revoke again is the same terminal transaction, not a refusal.
+    let again = rev(&gate, &sel, &revoke, &w);
+    assert_eq!(
+        (again.outcome, again.needs_inverse.map(|p| p.digest)),
+        (Outcome::Unconfirmed, Some(dig))
+    );
+    let revokes = "SELECT count(*) FROM release_nonce_use_v2 WHERE purpose='revoke'";
+    assert_eq!(cnt(&raw, revokes)?, 1);
+    Ok(())
+}

@@ -97,7 +97,7 @@ pub struct ClockReading {
     pub monotonic_ms: u64,
 }
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bindings {
     pub transaction_id: NonzeroHex<16>,

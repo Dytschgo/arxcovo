@@ -8,15 +8,24 @@
 //! recoverable activation preimage/intent with distinct nonce uses, and
 //! durable inverse phases. Historic `active` rows with insufficient
 //! provenance are held: they never publish, and every historic nonce is
-//! carried into the v2 one-use table so it stays spent.
+//! carried into the v2 one-use table so it stays spent. The live release gate migrates on open
+//! and spends every activation and revoke nonce here; the preparation, receipt-pair and phase
+//! journal compile under test until the staged qualification route consumes a preparation.
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
 use super::release::LH02_SECCOMP_DIGEST;
-use anyhow::{Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+#[cfg(test)]
+use anyhow::bail;
+use anyhow::{Result, ensure};
+#[cfg(test)]
+use rusqlite::OptionalExtension;
+use rusqlite::{Connection, params};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 pub(crate) const SCHEMA_VERSION: i64 = 2;
+#[cfg(test)]
 const SOURCE_DOMAIN: &[u8] = b"arxcovo.linux-test.source-revision.v1\0";
 
 const V2: &str = "
@@ -128,6 +137,7 @@ pub(crate) fn migrate(tx: &Connection) -> Result<i64> {
     Ok(SCHEMA_VERSION)
 }
 
+#[cfg(test)]
 /// Package-wide 32-byte `source_revision`: SHA-256 over a versioned domain
 /// and the full lowercase ASCII Git commit ID (SHA-1 or SHA-256 form).
 pub(crate) fn source_revision(commit: &str) -> Result<[u8; 32]> {
@@ -145,6 +155,7 @@ pub(crate) fn source_revision(commit: &str) -> Result<[u8; 32]> {
         .into())
 }
 
+#[cfg(test)]
 /// The fixed private preparation marker, as consumed.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Preparation {
@@ -166,7 +177,7 @@ pub(crate) enum Consumed {
     Replayed,
 }
 
-fn spend_nonce(
+pub(super) fn spend_nonce(
     tx: &Connection,
     nonce: [u8; 32],
     purpose: &str,
@@ -186,6 +197,7 @@ fn spend_nonce(
     })
 }
 
+#[cfg(test)]
 /// One-use consumption by insert-unique; a deadline at equality is expired.
 pub(crate) fn consume_preparation(
     tx: &Connection,
@@ -224,6 +236,7 @@ pub(crate) fn consume_preparation(
     Ok(Consumed::Fresh)
 }
 
+#[cfg(test)]
 /// One producer receipt with its original event times.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Receipt {
@@ -241,6 +254,7 @@ pub(crate) struct Receipt {
     pub(crate) expires: (i64, i64),
 }
 
+#[cfg(test)]
 /// Insert both receipts for one consumed preparation; the caller commits
 /// both-or-neither. `lh02` must carry the pinned qualifier policy digest.
 pub(crate) fn record_receipt_pair(
@@ -279,6 +293,7 @@ pub(crate) fn record_receipt_pair(
     Ok(())
 }
 
+#[cfg(test)]
 /// Exact inactive public preimage observed before activation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Preimage {
@@ -286,6 +301,7 @@ pub(crate) enum Preimage {
     Disabled([u8; 32]),
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ActivationIntent {
     pub(crate) activation_digest: [u8; 32],
@@ -299,6 +315,7 @@ pub(crate) struct ActivationIntent {
     pub(crate) receipts: ([u8; 16], [u8; 16]),
 }
 
+#[cfg(test)]
 /// Durable activation and inverse phases.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Phase {
@@ -311,6 +328,7 @@ pub(crate) enum Phase {
     Unconfirmed,
 }
 
+#[cfg(test)]
 impl Phase {
     const fn name(self) -> &'static str {
         match self {
@@ -351,6 +369,7 @@ impl Phase {
     }
 }
 
+#[cfg(test)]
 /// Journal the preimage/intent and spend the activation nonce atomically.
 /// Refuses a held historic digest, a second unsettled transaction and
 /// receipts not paired under this transaction's preparation.
@@ -416,6 +435,7 @@ pub(crate) fn journal_activation(
     Ok(Consumed::Fresh)
 }
 
+#[cfg(test)]
 /// Compare-and-set one durable phase transition.
 pub(crate) fn advance_phase(
     tx: &Connection,
@@ -432,6 +452,7 @@ pub(crate) fn advance_phase(
     )? == 1)
 }
 
+#[cfg(test)]
 pub(crate) fn load_phase(db: &Connection, digest: [u8; 32]) -> Result<Option<Phase>> {
     db.query_row(
         "SELECT phase FROM release_activation_intent_v2 WHERE activation_digest=?1",

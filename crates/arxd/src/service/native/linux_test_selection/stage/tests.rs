@@ -19,10 +19,14 @@ use super::{
         tests::{ConfigFixture, fixture_protection, write},
         verify_child,
     },
-    Error, Expected, NAMES, Preimage, Stage, parse_stage, read_set, read_stage,
+    AssetPin, Assets, Cutoffs, Error, Expected, Golden, HostPins, HostPolicy, Identities, NAMES,
+    Preimage, Role, Stage, Storage, parse_stage, read_set, read_stage,
 };
 use crate::{
-    service::{config::tests::FakeResolver, linux_test_vm_enrollment::tests::enabled},
+    service::{
+        config::tests::FakeResolver,
+        linux_test_vm_enrollment::tests::{GID, PRINCIPAL, UID, enabled},
+    },
     unix_ffi::{effective_uid, flock},
 };
 
@@ -32,6 +36,10 @@ const NONCE: [u8; 32] = [0x1c; 32];
 
 fn hx(byte: u8, len: usize) -> String {
     hex::encode(vec![byte; len])
+}
+
+fn asset(byte: u8) -> Value {
+    json!({"length": 4096, "sha256": hx(byte, 32), "verity_sha256": hx(byte + 1, 32)})
 }
 
 fn pin(bytes: &[u8]) -> Value {
@@ -58,13 +66,27 @@ fn set(public: Option<&[u8]>, edit: impl Fn(&str, &mut Value)) -> [Vec<u8>; 5] {
     let host = finish(
         "host",
         json!({"version": 1, "deployment": hx(0xd0, 16), "host": hx(0xd1, 16),
-            "enrollment_generation": 7, "distribution": pin(&distribution)}),
+            "enrollment_generation": 7, "distribution": pin(&distribution),
+            "identities": {"owner_uid": UID, "owner_gid": GID,
+                "actor_unit": "arxcovo-linux-test-actor.service", "service_unit": "arxd.service",
+                "roles": ["qualifier", "guest", "storage", "observer", "watchdog"]},
+            "assets": {"qemu": asset(0xa1), "seabios": asset(0xa3), "ovmf_code": asset(0xa5),
+                "bootstrap": asset(0xa7), "qualifier_closure": hx(0xa9, 32),
+                "guest_closure": hx(0xaa, 32)},
+            "golden": {"recipe": hx(0xb1, 32), "template": hx(0xb2, 16),
+                "generation": hx(0xb3, 16), "media_generation": 3},
+            "storage": {"quota_bytes": 1_u64 << 30, "quota_objects": 4096,
+                "probe_bytes": 1_u64 << 20, "probe_objects": 8},
+            "policy": {"workload": hx(0xc1, 32), "network": hx(0xc2, 32),
+                "hierarchy": hx(0xc3, 32)}}),
     );
     let release = finish(
         "release",
         json!({"version": 1, "transaction": hx(0xe0, 16), "deployment": hx(0xd0, 16),
-            "candidate": pin(&candidate), "host": pin(&host), "source_revision": hx(0xe1, 32),
-            "policy_fingerprint": hx(0xe2, 32), "recovery_key": hx(0xe3, 32),
+            "candidate": pin(&candidate), "host": pin(&host), "expected_elf": hx(0xe4, 32),
+            "source_revision": hx(0xe1, 32), "policy_fingerprint": hx(0xe2, 32),
+            "recovery_key": hx(0xe3, 32), "clock_domain": "clock_monotonic",
+            "cutoffs": {"qualify_ms": 60_000, "activate_ms": 15_000, "revoke_ms": 15_000},
             "public_preimage": preimage}),
     );
     let preparation = finish(
@@ -74,6 +96,7 @@ fn set(public: Option<&[u8]>, edit: impl Fn(&str, &mut Value)) -> [Vec<u8>; 5] {
             "candidate_sha256": hex::encode(Sha256::digest(&candidate)),
             "nonce": hex::encode(NONCE), "invocation": hex::encode(INVOCATION),
             "boot": hex::encode(BOOT), "public_preimage": preimage,
+            "enrolled_peer": {"uid": UID, "gid": GID, "principal": PRINCIPAL},
             "deadline_utc_ms": 1_000, "deadline_monotonic_ms": 2_000}),
     );
     [candidate, distribution, host, release, preparation]
@@ -130,6 +153,7 @@ fn stage_reads_one_coherent_generation() {
     assert_eq!(got.host, ([0xd1; 16], 7));
     assert_eq!(got.release, ([0xe1; 32], [0xe2; 32], [0xe3; 32]));
     assert_eq!(got.preimage, Preimage::Absent);
+    assert_pins(&got);
     let p = got.preparation;
     assert_eq!(
         (p.nonce, p.transaction_id, p.deployment_id),
@@ -170,7 +194,62 @@ fn stage_rejects_mixed_generation_and_reuse() {
     type Edit = fn(&str, &mut Value);
     let pair = ConfigFixture::new();
     let disabled = br#"{"enabled":false}"#;
-    let cases: [(&str, Option<&[u8]>, Edit); 12] = [
+    let cases: [(&str, Option<&[u8]>, Edit); 23] = [
+        ("root owner", None, |n, v| {
+            if n == "host" {
+                v["identities"]["owner_uid"] = 0.into();
+            }
+        }),
+        ("owner differs from candidate", None, |n, v| {
+            if n == "host" {
+                v["identities"]["owner_gid"] = (GID + 1).into();
+            }
+        }),
+        ("duplicate role", None, |n, v| {
+            if n == "host" {
+                v["identities"]["roles"][4] = "guest".into();
+            }
+        }),
+        ("missing role", None, |n, v| {
+            if n == "host" {
+                v["identities"]["roles"].as_array_mut().unwrap().pop();
+            }
+        }),
+        ("arbitrary role", None, |n, v| {
+            if n == "host" {
+                v["identities"]["roles"][0] = "shell".into();
+            }
+        }),
+        ("foreign actor unit", None, |n, v| {
+            if n == "host" {
+                v["identities"]["actor_unit"] = "owner-shell.service".into();
+            }
+        }),
+        ("zero asset length", None, |n, v| {
+            if n == "host" {
+                v["assets"]["seabios"]["length"] = 0.into();
+            }
+        }),
+        ("probe at quota", None, |n, v| {
+            if n == "host" {
+                v["storage"]["probe_objects"] = 4096.into();
+            }
+        }),
+        ("boottime clock domain", None, |n, v| {
+            if n == "release" {
+                v["clock_domain"] = "clock_boottime".into();
+            }
+        }),
+        ("qualify cutoff over budget", None, |n, v| {
+            if n == "release" {
+                v["cutoffs"]["qualify_ms"] = 60_001.into();
+            }
+        }),
+        ("foreign enrolled peer", None, |n, v| {
+            if n == "preparation" {
+                v["enrolled_peer"]["uid"] = (UID + 1).into();
+            }
+        }),
         ("release deployment", None, |n, v| {
             if n == "release" {
                 v["deployment"] = hx(0xd9, 16).into();
@@ -352,4 +431,95 @@ fn stage_leaves_fail_closed_and_startup_never_reads_them() {
         );
         assert_eq!(loaded, Err(Error::Layout), "{name}");
     }
+}
+
+/// Every pinned host, release and preparation field is carried into the stage.
+fn assert_pins(got: &Stage) {
+    let HostPins {
+        identities:
+            Identities {
+                owner_uid,
+                owner_gid,
+                actor_unit,
+                service_unit,
+                roles,
+            },
+        assets:
+            Assets {
+                qemu,
+                seabios,
+                ovmf_code,
+                bootstrap,
+                qualifier_closure,
+                guest_closure,
+            },
+        golden:
+            Golden {
+                recipe,
+                template,
+                generation,
+                media_generation,
+            },
+        storage:
+            Storage {
+                quota_bytes,
+                quota_objects,
+                probe_bytes,
+                probe_objects,
+            },
+        policy:
+            HostPolicy {
+                workload,
+                network,
+                hierarchy,
+            },
+    } = &got.host_pins;
+    assert_eq!((*owner_uid, *owner_gid), (UID, GID));
+    assert_eq!(actor_unit, "arxcovo-linux-test-actor.service");
+    assert_eq!(service_unit, "arxd.service");
+    assert_eq!(roles.len(), 5);
+    assert!(roles.contains(&Role::Watchdog));
+    for (pin, byte) in [
+        (qemu, 0xa1),
+        (seabios, 0xa3),
+        (ovmf_code, 0xa5),
+        (bootstrap, 0xa7),
+    ] {
+        let AssetPin {
+            length,
+            sha256,
+            verity_sha256,
+        } = pin;
+        assert_eq!(
+            (*length, sha256.0, verity_sha256.0),
+            (4096, [byte; 32], [byte + 1; 32])
+        );
+    }
+    assert_eq!(
+        (qualifier_closure.0, guest_closure.0),
+        ([0xa9; 32], [0xaa; 32])
+    );
+    assert_eq!(
+        (recipe.0, template.0, generation.0),
+        ([0xb1; 32], [0xb2; 16], [0xb3; 16])
+    );
+    assert_eq!(*media_generation, 3);
+    assert_eq!(
+        (*quota_bytes, *quota_objects, *probe_bytes, *probe_objects),
+        (1 << 30, 4096, 1 << 20, 8)
+    );
+    assert_eq!(
+        (workload.0, network.0, hierarchy.0),
+        ([0xc1; 32], [0xc2; 32], [0xc3; 32])
+    );
+    let Cutoffs {
+        qualify_ms,
+        activate_ms,
+        revoke_ms,
+    } = got.cutoffs;
+    assert_eq!(
+        (qualify_ms, activate_ms, revoke_ms),
+        (60_000, 15_000, 15_000)
+    );
+    assert_eq!(got.expected_elf, [0xe4; 32]);
 }
