@@ -3,24 +3,31 @@
 
 // Part 1 seam: production Linux builds gain the release gate once Part 2 composes it.
 #[cfg(any(test, target_os = "linux"))]
+pub(crate) mod actor;
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) mod bootstrap;
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) mod clock;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod control;
 #[cfg(any(test, target_os = "linux"))]
 mod grants;
-#[cfg(any(test, target_os = "linux"))]
+// Dormant effects port kept only as a test double since F-3b removed it from production.
+#[cfg(test)]
 mod native;
+#[cfg(any(test, target_os = "linux"))]
+mod protocol;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod release;
 #[cfg(any(test, target_os = "linux"))]
 mod release_store;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod runtime;
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 mod slot;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) use control::{InstalledControlEntry, LazyEffectsFactory, StagedPeerCheck};
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(test)]
 pub(crate) use native::NativeDormantEffects;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) use runtime::{InstalledTestEffects, InstalledTestRuntime};

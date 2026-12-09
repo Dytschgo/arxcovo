@@ -3,14 +3,14 @@
 
 use super::{
     InstalledLinuxSelection, InstalledTestEffects, InstalledTestRuntime,
-    runtime::ControlPeerBinding,
+    runtime::ControlPeerBinding, slot::LazySlot,
 };
 use crate::service::owner_cli::linux_test::{ACK, Outcome, Request};
 use anyhow::{Result, bail};
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -22,11 +22,13 @@ pub(crate) type LazyEffectsFactory =
 
 /// Service-owned zero-I/O control entry bridging eager active runtimes and the lazy
 /// inactive-baseline `ARXQ` route without opening VM DBs or schedulers on absent/disabled startup.
+/// Both paths go through one `LazySlot` (alignment §4.3): one construction lock, a spawn-free
+/// open, registration before background work, and drain of whatever was registered.
 pub(crate) struct InstalledControlEntry {
     selection: Arc<InstalledLinuxSelection>,
     state_root: PathBuf,
     stopped: AtomicBool,
-    runtime: Mutex<Option<Arc<InstalledTestRuntime>>>,
+    slot: Arc<LazySlot<InstalledTestRuntime>>,
     staged_peer: StagedPeerCheck,
     lazy_effects: LazyEffectsFactory,
 }
@@ -35,7 +37,6 @@ impl InstalledControlEntry {
     pub(crate) fn new(
         selection: Arc<InstalledLinuxSelection>,
         state_root: PathBuf,
-        initial_runtime: Option<Arc<InstalledTestRuntime>>,
         staged_peer: StagedPeerCheck,
         lazy_effects: LazyEffectsFactory,
     ) -> Arc<Self> {
@@ -43,42 +44,61 @@ impl InstalledControlEntry {
             selection,
             state_root,
             stopped: AtomicBool::new(false),
-            runtime: Mutex::new(initial_runtime),
+            slot: Arc::default(),
             staged_peer,
             lazy_effects,
         })
     }
 
     pub(crate) fn current_runtime(&self) -> Option<Arc<InstalledTestRuntime>> {
-        self.runtime.lock().ok().and_then(|slot| slot.clone())
+        self.slot.registered()
+    }
+
+    /// Opens the single runtime through the slot with `effects` (eagerly at startup or lazily
+    /// for `ARXQ`); background work starts only after registration. `Ok(None)` once shutdown
+    /// began.
+    pub(crate) async fn open_runtime(
+        self: &Arc<Self>,
+        effects: Arc<dyn InstalledTestEffects>,
+    ) -> Result<Option<Arc<InstalledTestRuntime>>> {
+        let state_root = self.state_root.clone();
+        let selection = self.selection.clone();
+        let handle = tokio::runtime::Handle::current();
+        self.slot
+            .get_or_open(move || {
+                InstalledTestRuntime::open(&state_root, selection, effects, handle)
+            })
+            .await
+    }
+
+    /// Closes TEST for this service lifetime without the service shutdown fence (alignment
+    /// §4.4): no runtime opens, `ARXQ` refuses before `ACK`, and the selection drops its
+    /// enrollment so listeners keep only the ordinary surface.
+    pub(crate) fn close_test(&self) -> Result<()> {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.slot.stop();
+        self.selection.replace(None)
     }
 
     /// Synchronous lock-free shutdown fence: never waits on VM/store mutexes.
     pub(crate) fn stop_accepting(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.selection.close();
-        if let Ok(slot) = self.runtime.try_lock()
-            && let Some(rt) = slot.as_ref()
-        {
-            rt.stop_accepting();
-        }
+        self.slot.stop();
     }
 
-    /// Drain whichever runtime was opened (eagerly at startup or lazily via `ARXQ`).
+    /// Drain whichever runtime was registered (eagerly at startup or lazily via `ARXQ`),
+    /// waiting out an in-flight open first.
     pub(crate) async fn drain_within(&self, by: tokio::time::Instant) -> Result<()> {
         self.stop_accepting();
-        let runtime = self.current_runtime();
-        if let Some(rt) = runtime {
-            rt.drain_within(by).await?;
-        }
-        Ok(())
+        self.slot.drain_within(by).await
     }
 
     fn authenticate_peer(&self, uid: u32, gid: u32, principal: &str) -> Option<ControlPeerBinding> {
         if self.stopped.load(Ordering::SeqCst) {
             return None;
         }
-        if let Some(rt) = self.current_runtime() {
+        if let Some(rt) = self.slot.current() {
             return rt.authenticate_control_peer(uid, gid, principal);
         }
         if !(self.staged_peer)(uid, gid, principal) {
@@ -96,38 +116,13 @@ impl InstalledControlEntry {
         if self.stopped.load(Ordering::SeqCst) {
             return Ok(None);
         }
-        if let Some(rt) = self.current_runtime() {
+        if let Some(rt) = self.slot.current() {
             return Ok(Some(rt));
         }
         let Some(effects) = (self.lazy_effects)() else {
             return Ok(None);
         };
-        let state_root = self.state_root.clone();
-        let selection = self.selection.clone();
-        let handle = tokio::runtime::Handle::current();
-        let opened = tokio::task::spawn_blocking(move || {
-            InstalledTestRuntime::open(&state_root, selection, effects, handle)
-        })
-        .await??;
-        let registered = {
-            let mut slot = self
-                .runtime
-                .lock()
-                .map_err(|_| anyhow::anyhow!("installed control entry unavailable"))?;
-            if self.stopped.load(Ordering::SeqCst) {
-                opened.stop_accepting();
-                return Ok(None);
-            }
-            if let Some(existing) = slot.as_ref() {
-                opened.stop_accepting();
-                existing.clone()
-            } else {
-                *slot = Some(opened.clone());
-                opened
-            }
-        };
-        registered.start_background();
-        Ok(Some(registered))
+        self.open_runtime(effects).await
     }
 }
 

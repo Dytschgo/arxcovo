@@ -1,5 +1,5 @@
-//! Production dormant native effects port: every hardware and Sentinel path stays closed
-//! until F-3b supplies it, but the paired kernel clock is real (unverified on real hardware).
+//! Dormant effects test double: every hardware and Sentinel path refuses while the paired
+//! kernel clock is real. F-3b removed it from production composition (TEST stays closed).
 #![forbid(unsafe_code)]
 
 use super::{

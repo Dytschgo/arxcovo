@@ -511,7 +511,8 @@ impl InstalledTestRuntime {
             resume,
         });
         if instance.reconcile_startup()? || pre_unresolved {
-            instance.latch_unresolved_and_fence();
+            // Spawn-free: a latched inverse is scheduled by `start_background` after registration.
+            instance.latch_unresolved();
         }
         Ok(instance)
     }
@@ -526,6 +527,9 @@ impl InstalledTestRuntime {
             return;
         }
         self.resume_dispatched_runs();
+        if let Some(pending) = self.release.pending_inverse() {
+            self.schedule_inverse(InverseKey::of(pending));
+        }
         let runtime = self.clone();
         let stop = self.shutdown.clone();
         let interval = self.effects.expiry_poll_interval();
@@ -608,14 +612,19 @@ impl InstalledTestRuntime {
     /// Unresolved custody fences every public submission; a latched active release becomes a
     /// keyed inverse obligation. Successor activation is refused while custody is unresolved.
     fn latch_unresolved_and_fence(self: &Arc<Self>) {
+        if let Some(pending) = self.latch_unresolved() {
+            self.schedule_inverse(InverseKey::of(pending));
+        }
+    }
+
+    /// Latches and fences without spawning; returns the inverse obligation it latched.
+    fn latch_unresolved(&self) -> Option<PendingInverse> {
         let (now, _) = self.effects.now();
         let pending = self
             .release
             .latch_unresolved_custody(&self.selection, now.utc_ms);
         self.sessions.fence_public();
-        if let Some(pending) = pending {
-            self.schedule_inverse(InverseKey::of(pending));
-        }
+        pending
     }
 
     /// Evaluate the full live release predicate for a public MCP request.

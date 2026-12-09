@@ -10,8 +10,8 @@ use super::{
 #[cfg(any(target_os = "linux", test))]
 use super::{
     linux_test_installed::{
-        InstalledControlEntry, InstalledLinuxSelection, InstalledTestEffects, InstalledTestRuntime,
-        LazyEffectsFactory, NativeDormantEffects, StagedPeerCheck,
+        InstalledControlEntry, InstalledLinuxSelection, InstalledTestEffects, LazyEffectsFactory,
+        StagedPeerCheck,
     },
     linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
 };
@@ -133,6 +133,9 @@ pub(crate) trait Hooks: Send + Sync + 'static {
         None
     }
 }
+/// The only audit category an enabled-selection TEST store failure records (alignment §4.4).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const LINUX_TEST_STORE: &str = "linux-test-store";
 /// Production default staged peer matcher: strictly fail-closed when no validated
 /// staged enrollment exists, refusing `ARXQ` before `ACK`.
 #[cfg(any(target_os = "linux", test))]
@@ -207,16 +210,8 @@ impl Hooks for Native {
         )
         .map_err(|_| ExitCode::Endpoint)
     }
-    #[cfg(any(target_os = "linux", test))]
-    fn linux_test_effects(
-        &self,
-        _: &Layout,
-        enrollment: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
-    ) -> Option<Arc<dyn InstalledTestEffects>> {
-        // No paired kernel clock keeps TEST closed rather than serving sentinel readings.
-        let effects = enrollment.and_then(|e| NativeDormantEffects::open(e).ok());
-        effects.map(|fx| Arc::new(fx) as Arc<dyn InstalledTestEffects>)
-    }
+    // Native hooks inherit `linux_test_effects -> None`: no dormant effects port is composed
+    // in production, so TEST stays closed until the installed actor route supplies effects.
     fn dashboard(&self, layout: &Layout) -> Result<DashboardPaths, ExitCode> {
         let observed = native::observe_dashboard(layout).map_err(category)?;
         Ok(DashboardPaths {
@@ -517,35 +512,23 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         if layout.platform() == super::layout::Platform::Linux {
             let enrollment = self.linux_test_selection.enrollment();
             let state_root = self.hooks.linux_test_state_root(&layout);
-            let initial_runtime =
-                if let Some(effects) = self.hooks.linux_test_effects(&layout, enrollment) {
-                    let selection = self.linux_test_selection.clone();
-                    let open_root = state_root.clone();
-                    let handle = tokio::runtime::Handle::current();
-                    let runtime = self
-                        .blocking
-                        .run(move || {
-                            InstalledTestRuntime::open(&open_root, selection, effects, handle)
-                                .map_err(|_| ExitCode::Store)
-                        })
-                        .await?;
-                    Some(runtime)
-                } else {
-                    None
-                };
             let staged_peer = self.hooks.linux_test_staged_peer(&layout, config);
             let lazy_effects = self.hooks.linux_test_lazy_effects(&layout);
             let entry = InstalledControlEntry::new(
                 self.linux_test_selection.clone(),
                 state_root,
-                initial_runtime.clone(),
                 staged_peer,
                 lazy_effects,
             );
-            self.linux_test_control = Some(entry);
-            // Start background scheduler/observer ONLY AFTER ownership is registered on `self`.
-            if let Some(runtime) = initial_runtime {
-                runtime.start_background();
+            // Registered on `self` before any open, so shutdown drains whatever opens.
+            self.linux_test_control = Some(entry.clone());
+            if let Some(effects) = self.hooks.linux_test_effects(&layout, enrollment)
+                && entry.open_runtime(effects).await.is_err()
+            {
+                // Alignment §4.4: an enabled-selection store failure closes TEST only; the
+                // ordinary service keeps its four tools and records the category alone.
+                entry.close_test().map_err(|_| ExitCode::Config)?;
+                eprintln!("arxd: {LINUX_TEST_STORE}");
             }
         }
         Ok(())

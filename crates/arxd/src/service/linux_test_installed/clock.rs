@@ -8,10 +8,12 @@ use crate::{
     service::owner_cli::linux_test::ClockReading as ReleaseClock,
     vm::{ClockReading as VmClock, MAX_UTC_MS},
 };
+#[cfg(test)]
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     io,
     sync::{Mutex, MutexGuard, PoisonError},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 /// Largest accepted UTC bracket and drift between monotonic and `Instant` deltas.
@@ -81,6 +83,7 @@ fn refused(why: &'static str) -> io::Error {
 
 impl PairedClock {
     /// The first sample must succeed; it pins the boot and time namespace.
+    #[cfg(test)]
     pub(crate) fn open(source: Box<dyn ClockSource>) -> io::Result<Self> {
         let domain = source.domain()?;
         let last = validate(source.read()?, None)?;
@@ -95,6 +98,9 @@ impl PairedClock {
         })
     }
 
+    /// No production caller since F-3b removed the dormant effects port; the actor route
+    /// composes it again.
+    #[cfg(test)]
     pub(crate) fn kernel() -> io::Result<Self> {
         Self::open(Box::new(KernelClock))
     }
@@ -180,8 +186,10 @@ fn validate(raw: RawSample, last: Option<&PairedSample>) -> io::Result<PairedSam
 }
 
 /// The installed host clocks: UTC from `SystemTime`, monotonic from kernel `CLOCK_MONOTONIC`.
+#[cfg(test)]
 pub(crate) struct KernelClock;
 
+#[cfg(test)]
 impl ClockSource for KernelClock {
     fn domain(&self) -> io::Result<ClockDomain> {
         kernel::domain()
@@ -202,6 +210,7 @@ impl ClockSource for KernelClock {
     }
 }
 
+#[cfg(test)]
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -242,6 +251,7 @@ mod kernel {
     }
 }
 
+#[cfg(test)]
 #[cfg(not(all(
     target_os = "linux",
     target_arch = "x86_64",
