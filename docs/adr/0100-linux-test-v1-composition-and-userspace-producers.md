@@ -596,29 +596,43 @@ Step 3c-2 adds compiler probes run from a VM sibling:
 
 Step 3c-2 also adds a census test to
 `tools/ci/authority-fence/test_linux_owner_custody.py`. It reads every tracked
-`.rs` file under `crates/arxd/src` and asserts all of the following:
+`.rs` file under `crates/arxd/src` and masks comments and literal contents
+before it matches anything, so only code is scanned:
 
-- In `vm/linux_test_admission/owner_custody.rs` and every file under
-  `vm/linux_test_admission/owner_custody/`, any `\battest\s*\(` token appears
-  only in three places:
-  - `owner_custody.rs`, where `attest` is defined and `attest_accepted` calls
-    `Self::attest`;
-  - `owner_custody/native.rs` (`InstalledIssuer::scope`);
-  - the `#[cfg(test)]` `owner_custody/fixtures.rs`.
+- Line comments, block comments, doc comments, strings, raw strings and char
+  or byte literals are blanked.
+- Offsets and newlines stay in place, so a hit reports its real source line.
+- The masking follows the existing authority and quarantine helper convention:
+  `_LEXEME` and `_mask_comments` in `tools/ci/test_guest_ps_quarantine.py:31-57`,
+  which has the same lexeme shape as `RUST_TOKEN` in
+  `tools/ci/check-tracked-rustfmt.py:31-39` ("so comments and literals stay
+  opaque").
+- The census keeps its own copy of that regex rather than importing a test
+  module.
+- A unit test proves that `attest(` inside a line comment, a doc comment, a
+  block comment, a string and a raw string produces no hit.
 
-  The pattern matches the `Self::attest(`, `InstalledOwnerScope::attest(` and
-  bare `attest(` forms.
-- Across the crate, `InstalledOwnerScope::attest` appears only in those same
-  files.
-- `impl InstalledOwnerScope` (with or without generics or a trait) appears
-  only in `owner_custody.rs`. No child module can then add a method that calls
-  `Self::attest`.
-- `InstalledOwnerScope(` tuple construction appears only in
-  `owner_custody.rs`.
-- `ScopeWitness for` appears only in `owner_custody/native/scope.rs`,
-  `owner_custody/service.rs` and `owner_custody/fixtures.rs`.
-- `attest_accepted(` appears only in `owner_custody.rs` (the definition) and
-  in `vm/linux_installed/journal.rs` (`ServiceLedger::attested`).
+On the masked code, the census asserts every pattern below. The expected hits
+are verified against `19df9f2f1`:
+
+| Scope | Pattern | Hits at `19df9f2f1` | Allowed after Step 3c-2 |
+|---|---|---|---|
+| `vm/linux_test_admission/owner_custody.rs` and every file under `vm/linux_test_admission/owner_custody/` | `\battest\s*\(` | `vm/linux_test_admission/owner_custody.rs:56` (definition), `vm/linux_test_admission/owner_custody/native.rs:103` (`InstalledIssuer::scope`), `vm/linux_test_admission/owner_custody/fixtures.rs:24, 54, 186, 201` (`#[cfg(test)]`) | The same, plus the one `Self::attest(` call inside `attest_accepted` in `vm/linux_test_admission/owner_custody.rs` |
+| crate | `\bInstalledOwnerScope\s*::\s*attest\s*\(` | `vm/linux_test_admission/owner_custody/native.rs:103`, `vm/linux_test_admission/owner_custody/fixtures.rs:24, 54, 186, 201` | Unchanged |
+| crate | `\bimpl\b[^{;]*\bInstalledOwnerScope\b[^{;]*\{` | `vm/linux_test_admission/owner_custody.rs:55` | Unchanged: `vm/linux_test_admission/owner_custody.rs` only |
+| crate | `\bInstalledOwnerScope\s*\(` | `vm/linux_test_admission/owner_custody.rs:53` (the tuple struct) | Unchanged: `vm/linux_test_admission/owner_custody.rs` only |
+| crate | `\bScopeWitness\s+for\b` | `vm/linux_test_admission/owner_custody/native/scope.rs:237`, `vm/linux_test_admission/owner_custody/fixtures.rs:10` | The same, plus `vm/linux_test_admission/owner_custody/service.rs` |
+| crate | `\battest_accepted\s*\(` | none | `vm/linux_test_admission/owner_custody.rs` (definition) and `vm/linux_installed/journal.rs` (`ServiceLedger::attested`) only |
+
+The first pattern has zero hits under `vm/linux_test_admission/owner_custody/native/`. Without masking,
+it would match the frozen doc comment at
+`vm/linux_test_admission/owner_custody/native/installed.rs:48` ("may attest
+(…"), which is why masking is required. `\battest\s*\(` and
+`InstalledOwnerScope\s*::\s*attest\s*\(` cannot match `attest_accepted(`,
+because `_` follows `attest`. Rows 1 and 2 together cover the
+`Self::attest(`, `InstalledOwnerScope::attest(` and bare `attest(` forms.
+Because `impl InstalledOwnerScope` is confined to `vm/linux_test_admission/owner_custody.rs`, no child
+module can add a method that calls `Self::attest`.
 
 Together with visibility, the census proves that no other construction path
 exists outside `owner_custody`.
@@ -717,15 +731,31 @@ Add one migration, `MIGRATE_V23`, to the existing private `VmStore`. Raise
 `version < 23` arm in `store/vm/connection.rs`. No other SQLite database is
 created.
 
-`SupervisorJournal`
-(`vm/linux_storage/native/lease.rs:274-281`) must rebuild every value it
-returns, with nothing lost:
+`SupervisorJournal` (`vm/linux_storage/native/lease.rs:274-281`) returns two
+kinds of value, and the store backs each kind differently:
 
-- `Grant { pin, facts, quota }` (`vm/linux_storage/native/lease.rs:265-269`);
-- `(LeasePin, GrantFacts)`;
-- `Released`;
-- `DisposalIntent`;
-- `PriorBoot`.
+- **Lease values**, fixed once `bind` has run: `Grant { pin, facts, quota }`
+  (`vm/linux_storage/native/lease.rs:265-269`) and `(LeasePin, GrantFacts)`.
+  These are stored in the new `linux_test_grant_v1`.
+- **Scope values**, which change over the life of a claim scope: `Released`,
+  `DisposalIntent` and `PriorBoot`. No lease column stores them. Each
+  readback is computed inside the caller's own `VmStore` transaction from rows
+  that existing transactions already write. The journal therefore always
+  agrees with the rows that the same transaction goes on to check or update.
+
+A set-once lease snapshot cannot represent the scope values, for two reasons:
+
+- `check_released` runs on every allocation observation, boot-file open and
+  preparation step (`vm/linux_storage/native/effects.rs:399`,
+  `vm/linux_storage/native/boot.rs:36`,
+  `vm/linux_storage/preparation/boot.rs:128`). `Released` starts as
+  `NeverLaunched`. It becomes unreadable while a worker may be live, becomes
+  `Reaped` once that worker closes, and repeats this for each restart
+  (`record_restart`, `store/vm/linux_test/boots.rs:62-71`).
+- Production code verifies a release owner before the store records the
+  release. `verify_release_owner` runs before `release_boot`
+  (`vm/linux_storage/preparation/ledger.rs:459-475`) and before
+  `pin_disposal_release` (`vm/linux_storage/preparation/ledger.rs:646-650`).
 
 `LeasePin` is `{ assignment, lease, generation }`, and `Assignment` is
 `{ enrollment: EnrollmentPin, allocation: Option<Allocation>, scope:
@@ -736,11 +766,9 @@ ClaimScope, limits: QuotaLimits }`
 CREATE TABLE linux_test_grant_v1 (
     lease BLOB PRIMARY KEY CHECK (length(lease)=16 AND lease<>zeroblob(16)),
     generation INTEGER NOT NULL CHECK (generation>0),
-    writer_epoch INTEGER NOT NULL CHECK (writer_epoch>0),
-    writer_binding BLOB NOT NULL CHECK (length(writer_binding)=32),
     -- Assignment.enrollment: EnrollmentPin, one column per field.
-    pin_binding BLOB NOT NULL CHECK (length(pin_binding)=32),
-    journal BLOB NOT NULL CHECK (length(journal)=32),
+    pin_binding BLOB NOT NULL CHECK (length(pin_binding)=32 AND pin_binding<>zeroblob(32)),
+    journal BLOB NOT NULL CHECK (length(journal)=32 AND journal<>zeroblob(32)),
     pin_issuer BLOB NOT NULL CHECK (length(pin_issuer)=16 AND pin_issuer<>zeroblob(16)),
     pin_invocation BLOB NOT NULL CHECK (length(pin_invocation)=16 AND pin_invocation<>zeroblob(16)),
     pin_boot BLOB NOT NULL CHECK (length(pin_boot)=16 AND pin_boot<>zeroblob(16)),
@@ -752,155 +780,229 @@ CREATE TABLE linux_test_grant_v1 (
     outer_major INTEGER NOT NULL CHECK (outer_major>=0),
     outer_minor INTEGER NOT NULL CHECK (outer_minor>=0),
     outer_inode INTEGER NOT NULL CHECK (outer_inode>0),
-    outer_fsid BLOB NOT NULL CHECK (length(outer_fsid)=16),
+    outer_fsid BLOB NOT NULL CHECK (length(outer_fsid)=16 AND outer_fsid<>zeroblob(16)),
     metadata_profile INTEGER NOT NULL CHECK (metadata_profile<>0),
     ext4_uuid BLOB NOT NULL CHECK (length(ext4_uuid)=16 AND ext4_uuid<>zeroblob(16)),
-    ws_incarnation BLOB NOT NULL CHECK (length(ws_incarnation)=16),
+    ws_incarnation BLOB NOT NULL CHECK (length(ws_incarnation)=16 AND ws_incarnation<>zeroblob(16)),
     pin_owner INTEGER NOT NULL CHECK (pin_owner BETWEEN 1000 AND 4294967294),
     pin_primary_gid INTEGER NOT NULL CHECK (pin_primary_gid BETWEEN 1 AND 4294967294),
     -- Assignment.scope: exact join to the existing scope row.
     scope_id BLOB NOT NULL REFERENCES linux_test_scope_v1(id),
     -- Assignment.allocation: Option<Allocation>, all NULL or all set.
-    alloc_operation BLOB CHECK (alloc_operation IS NULL OR length(alloc_operation)=16),
-    alloc_generation BLOB CHECK (alloc_generation IS NULL OR length(alloc_generation)=16),
+    alloc_operation BLOB CHECK (alloc_operation IS NULL OR (length(alloc_operation)=16 AND alloc_operation<>zeroblob(16))),
+    alloc_generation BLOB CHECK (alloc_generation IS NULL OR (length(alloc_generation)=16 AND alloc_generation<>zeroblob(16))),
     alloc_activity INTEGER CHECK (alloc_activity IS NULL OR alloc_activity>0),
-    alloc_vars BLOB CHECK (alloc_vars IS NULL OR length(alloc_vars)=16),
-    alloc_key BLOB CHECK (alloc_key IS NULL OR (length(alloc_key)=16 AND alloc_key<>alloc_vars)),
+    alloc_vars BLOB CHECK (alloc_vars IS NULL OR (length(alloc_vars)=16 AND alloc_vars<>zeroblob(16))),
+    alloc_key BLOB CHECK (alloc_key IS NULL OR (length(alloc_key)=16 AND alloc_key<>zeroblob(16) AND alloc_key<>alloc_vars)),
+    -- The WriterEpoch.number that bind() checked; NULL for a lease granted
+    -- with its allocation already set (it is never bound).
+    bound_writer_epoch INTEGER CHECK (bound_writer_epoch IS NULL OR bound_writer_epoch>0),
     -- Assignment.limits: QuotaLimits.
     limit_objects INTEGER NOT NULL CHECK (limit_objects>0),
     limit_bytes INTEGER NOT NULL CHECK (limit_bytes>0),
-    -- GrantFacts.
+    -- GrantFacts, matching GrantFacts::require (lease.rs:56-75).
     unlinked_bytes INTEGER NOT NULL CHECK (unlinked_bytes>=0),
     reserved_bytes INTEGER NOT NULL CHECK (reserved_bytes>=0),
     live_inodes INTEGER NOT NULL CHECK (live_inodes>0),
-    peak_live_objects INTEGER NOT NULL CHECK (peak_live_objects>=0),
-    peak_charged_bytes INTEGER NOT NULL CHECK (peak_charged_bytes>=0),
+    peak_live_objects INTEGER NOT NULL CHECK (peak_live_objects>0),
+    peak_charged_bytes INTEGER NOT NULL CHECK (peak_charged_bytes>0),
     legacy_mount_workspace INTEGER NOT NULL CHECK (legacy_mount_workspace>0),
-    legacy_mount_outer INTEGER NOT NULL CHECK (legacy_mount_outer>0),
+    legacy_mount_outer INTEGER NOT NULL CHECK (legacy_mount_outer>0 AND legacy_mount_outer<>legacy_mount_workspace),
     backing BLOB NOT NULL CHECK (length(backing)=16 AND backing<>zeroblob(16)),
-    -- Released.worker: NULL until released, then set once.
-    -- 1 NeverLaunched; 2 Reaped(BootEpoch { epoch, request: BootRequest }).
-    released_worker INTEGER CHECK (released_worker IS NULL OR released_worker IN (1,2)),
-    reaped_epoch INTEGER CHECK (reaped_epoch IS NULL OR reaped_epoch>0),
-    reaped_operation BLOB CHECK (reaped_operation IS NULL OR (length(reaped_operation)=16 AND reaped_operation<>zeroblob(16))),
-    reaped_activity INTEGER CHECK (reaped_activity IS NULL OR reaped_activity>0),
-    reaped_boot BLOB CHECK (reaped_boot IS NULL OR (length(reaped_boot)=16 AND reaped_boot<>zeroblob(16))),
-    reaped_worker BLOB CHECK (reaped_worker IS NULL OR (length(reaped_worker)=16 AND reaped_worker<>zeroblob(16))),
-    reaped_transport BLOB CHECK (reaped_transport IS NULL OR (length(reaped_transport)=16 AND reaped_transport<>zeroblob(16))),
-    -- Released.owner: ReleaseOwner { activity, route: ReleaseRoute, boot }.
-    released_owner_activity INTEGER CHECK (released_owner_activity IS NULL OR released_owner_activity>0),
-    released_owner_route INTEGER CHECK (released_owner_route IS NULL OR released_owner_route BETWEEN 1 AND 4),
-    released_owner_boot INTEGER CHECK (released_owner_boot IS NULL OR released_owner_boot IN (0,1)),
-    -- DisposalIntent { owner, object }: NULL until intended, then set once.
-    -- DisposalIntent::require accepts only route Staging (4) with boot None.
-    disposal_owner_activity INTEGER CHECK (disposal_owner_activity IS NULL OR disposal_owner_activity>0),
-    disposal_owner_route INTEGER CHECK (disposal_owner_route IS NULL OR disposal_owner_route=4),
-    disposal_object BLOB CHECK (disposal_object IS NULL OR (length(disposal_object)=16 AND disposal_object<>zeroblob(16))),
-    -- PriorBoot { boot, journal, ext4_uuid }.
-    prior_boot BLOB CHECK (prior_boot IS NULL OR (length(prior_boot)=16 AND prior_boot<>zeroblob(16))),
-    prior_journal BLOB CHECK (prior_journal IS NULL OR length(prior_journal)=32),
-    prior_ext4_uuid BLOB CHECK (prior_ext4_uuid IS NULL OR length(prior_ext4_uuid)=16),
     CHECK ((alloc_operation IS NULL) = (alloc_generation IS NULL)
        AND (alloc_operation IS NULL) = (alloc_activity IS NULL)
        AND (alloc_operation IS NULL) = (alloc_vars IS NULL)
        AND (alloc_operation IS NULL) = (alloc_key IS NULL)),
-    CHECK ((reaped_epoch IS NOT NULL) = (released_worker IS 2)
-       AND (reaped_epoch IS NULL) = (reaped_operation IS NULL)
-       AND (reaped_epoch IS NULL) = (reaped_activity IS NULL)
-       AND (reaped_epoch IS NULL) = (reaped_boot IS NULL)
-       AND (reaped_epoch IS NULL) = (reaped_worker IS NULL)
-       AND (reaped_epoch IS NULL) = (reaped_transport IS NULL)),
-    CHECK ((released_owner_activity IS NULL) = (released_owner_route IS NULL)
-       AND (released_owner_activity IS NULL) = (released_owner_boot IS NULL)),
-    CHECK (released_worker IS NOT NULL OR released_owner_activity IS NULL),
-    CHECK (released_owner_boot IS NOT 1 OR released_worker IS 2),
-    CHECK ((disposal_owner_activity IS NULL) = (disposal_owner_route IS NULL)
-       AND (disposal_owner_activity IS NULL) = (disposal_object IS NULL)),
-    CHECK ((prior_boot IS NULL) = (prior_journal IS NULL)
-       AND (prior_boot IS NULL) = (prior_ext4_uuid IS NULL)),
-    UNIQUE (journal, writer_epoch, generation)
+    CHECK (bound_writer_epoch IS NULL OR alloc_operation IS NOT NULL),
+    UNIQUE (journal, generation)
 ) STRICT, WITHOUT ROWID;
 ```
 
-`BootEpoch` and `BootRequest` (`store/vm/linux_test/boots.rs:8-20`) are stored
-inline in the `reaped_*` columns. `Released::require`
-(`vm/linux_storage/native/owner_authority/contract.rs:192-231`) requires
-`ReleaseOwner.boot` to equal the reaped boot when present, so one 0/1 column
-names it, and no second `BootEpoch` copy exists. `DisposalIntent::require`
-(`vm/linux_storage/native/owner_authority/contract.rs:242-257`) accepts only
-`ReleaseRoute::Staging` with no boot, so the disposal owner needs no boot
-columns. The journal refuses to write a `Released` or `DisposalIntent` that
-fails its `require`, so the stored form is lossless for every value the
-journal can return.
+**Integer conversion.** Rust `u64` values go into SQLite `INTEGER` (`i64`)
+through `i64::try_from(v)?`, and come back through `u64::try_from(i)?`. A
+value above `i64::MAX` refuses the write, and a negative stored value refuses
+the read. Both refusals are `Denied(Refusal::CleanupUnconfirmed)`. There are
+no `as` casts. This follows the existing store convention
+(`vm/linux_storage/clone.rs:419-420`, `store/vm/installed_linux.rs:352, 370`).
+The same rule applies to `u32` columns, through `i64::from` on write and
+`u32::try_from` on read.
 
-Every returned field has an exact source:
+**Lease values: sources and writers.**
 
-- **`LeasePin.lease` and `LeasePin.generation`**: `lease` and `generation`.
-- **`Assignment.enrollment`**: the `pin_*`, `ws_*`, `outer_*`, `journal`,
-  `metadata_profile`, `ext4_uuid` and `ws_incarnation` columns, one per
-  `EnrollmentPin` field
+- `LeasePin.lease` and `LeasePin.generation` come from `lease` and
+  `generation`.
+- `Assignment.enrollment` comes from the `pin_*`, `ws_*`, `outer_*`,
+  `journal`, `metadata_profile`, `ext4_uuid` and `ws_incarnation` columns, one
+  per `EnrollmentPin` field
   (`vm/linux_storage/native/owner_authority/contract.rs:31`).
-- **`Assignment.scope`**: `JOIN linux_test_scope_v1 s ON s.id = scope_id`, with
-  `id`, `gid`, `anchor`, `baseline_objects` and `baseline_bytes`. The join
-  also requires `s.journal = journal`.
-- **`Assignment.allocation`**: `alloc_*`. All NULL means `None`.
-- **`Assignment.limits`**: `limit_objects` and `limit_bytes`.
-- **`GrantFacts`** (`vm/linux_storage/native/lease.rs:39-53`):
-  `unlinked_bytes`, `reserved_bytes`, `live_inodes`,
-  `peak = ClaimAllocation { live_objects: peak_live_objects, charged_bytes:
+- `Assignment.scope` comes from `LEFT JOIN linux_test_scope_v1 s ON s.id =
+  scope_id`: `id`, `gid`, `anchor`, `baseline_objects` and `baseline_bytes`.
+  It also requires `s.journal = journal`. A missing scope row refuses.
+- `Assignment.allocation` comes from `alloc_*`. All NULL means `None`.
+- `Assignment.limits` comes from `limit_objects` and `limit_bytes`.
+- `GrantFacts` (`vm/linux_storage/native/lease.rs:39-53`) is
+  `unlinked_bytes`, `reserved_bytes`, `live_inodes`, `peak =
+  ClaimAllocation { live_objects: peak_live_objects, charged_bytes:
   peak_charged_bytes }`, `legacy_mounts = [legacy_mount_workspace,
   legacy_mount_outer]` and `backing`.
-- **`Released.pin`, `DisposalIntent.pin`, `PriorBoot.pin`**: the same
-  `LeasePin` rebuilt from this row.
-- **`Released.worker`** (`vm/linux_storage/native/owner_authority/contract.rs:179-182`):
-  `released_worker = 1` is `NeverLaunched`. `released_worker = 2` is
-  `Reaped(BootEpoch { epoch: reaped_epoch, request: BootRequest { operation:
-  reaped_operation, activity: reaped_activity, boot: reaped_boot, worker:
-  reaped_worker, transport: reaped_transport } })`.
-- **`Released.owner`**: `None` when `released_owner_activity` is NULL.
-  Otherwise it is `ReleaseOwner { activity, route, boot }`
-  (`store/vm/linux_test/boots.rs:31-35`):
-  - `route` (`ReleaseRoute`, `store/vm/linux_test/boots.rs:23-28`): 1 `Stop`,
-    2 `Recovery`, 3 `Expiry`, 4 `Staging`.
-  - `boot`: `released_owner_boot = 1` is the same `BootEpoch` as
-    `Released.worker`. `0` is `None`.
-- **`DisposalIntent`**
-  (`vm/linux_storage/native/owner_authority/contract.rs:235-239`): `owner` is
-  `ReleaseOwner { activity: disposal_owner_activity, route: Staging, boot:
-  None }`, and `object` is `ObjectIdentity(disposal_object)`.
-- **`PriorBoot`**
-  (`vm/linux_storage/native/owner_authority/contract.rs:261-266`):
-  `prior_boot`, `prior_journal` and `prior_ext4_uuid`.
 
-These snapshots are cross-checked against the authoritative existing rows
-whenever those rows still describe the same boot:
+Each lease value has one writer:
 
-- `JOIN linux_test_run_v1 r ON r.scope_id = scope_id`
-  (`store/vm/linux_test.rs:85-94`). When `r.epoch = reaped_epoch`,
-  `r.operation`, `r.activity`, `r.boot`, `r.worker` and `r.transport` must
-  equal the `reaped_*` columns, and `r.release_owner` must equal
-  `released_owner_activity`. This is a field-by-field extension of the
-  epoch-and-released check in `require_released_boot`
-  (`store/vm/linux_test/boots.rs:47-58`), which compares `current_boot` with
-  the prior `BootEpoch` and requires `release_owner > 0`.
-- The disposal owner must equal what `disposal_owner(db, operation, scope)`
-  (`store/vm/linux_test/settlement.rs:129`) returns while that disposal is
-  open.
+- **`grant(expected)`** is called by `SupervisorIssuer::hold`
+  (`vm/linux_storage/native/lease.rs:293-294`), which runs inside
+  `InstalledOwnerAuthority::lock`
+  (`vm/linux_storage/native/owner_authority.rs:197`) on every
+  `PinnedEnrollment` `WriterCustody::acquire`
+  (`vm/linux_storage/native/effects.rs:116-122`). That includes the acquire
+  inside `StorageWriter::acquire` (`vm/linux_storage/writer.rs:250`). In
+  one immediate transaction, `grant`:
+  1. checks `expected` against the B3 pins and the custody thread's live
+     measurement;
+  2. mints a fresh random nonzero `lease`;
+  3. sets `generation` to one more than the journal's current maximum
+     generation, or 1 if there is none;
+  4. inserts the row, with `alloc_*` copied from `expected.allocation` and
+     `bound_writer_epoch` NULL.
+- **`bind(lease, epoch, allocation)`** is called by `HeldGrant::bind`
+  (`vm/linux_storage/native/lease.rs:383-411`), from
+  `OwnerWriterFence::bind_reservation`
+  (`vm/linux_storage/native/owner_authority.rs:370`). In one immediate
+  transaction, `bind`:
+  1. requires `epoch.binding = pin_binding`, and requires `(epoch.binding,
+     epoch.number)` to equal `linux_test_writer_v1(binding, epoch)`;
+  2. runs `UPDATE … SET alloc_* = allocation, bound_writer_epoch =
+     epoch.number WHERE lease = ?1 AND alloc_operation IS NULL`, which must
+     change exactly one row. `lease` and `generation` stay unchanged, as
+     `HeldGrant::bind` requires.
+- **`current(lease)`** is a pure readback. It also requires `pin_binding` and
+  `journal` to equal the current `linux_test_writer_v1` row.
 
-A mismatch refuses with `Denied(Refusal::CleanupUnconfirmed)`. Once the run
-row moves to a later epoch, the immutable grant snapshot is the record for the
-earlier lease.
+Apart from that single `bind` update, rows are never rewritten. This ADR never
+deletes them.
 
-Write rules:
+**Scope values: readbacks and writers.** Each readback first loads the lease
+row and rebuilds its `LeasePin`. That pin is the returned `pin`, which
+`HeldGrant::readback` requires to equal the held pin
+(`vm/linux_storage/native/lease.rs:357`). `Released` and `DisposalIntent`
+also need `allocation = Some(a)` and refuse otherwise. With `scope =
+scope_id` and `op = a.operation`:
 
-- `SupervisorJournal::grant` and `bind` insert or advance a row in the same
-  immediate transaction that checks `linux_test_writer_v1`.
-- `current`, `released`, `disposal_intent` and `prior_boot` are pure readbacks
-  by `lease`, and each verifies `writer_binding` and `journal`. A missing or
-  incoherent row refuses with `Denied(Refusal::CleanupUnconfirmed)`.
-- The released, reaped, disposal and prior-boot column groups may move only
-  from all NULL to all set. They are never cleared or rewritten.
-- All values written survive reopening the store.
+`released(lease)` is computed in three steps:
+
+1. **Run row.** `current_boot_with_release(db, scope)`
+   (`store/vm/linux_test/boots.rs:132-158`) reads the run row through
+   `LEFT JOIN linux_test_run_v1 r ON r.scope_id = scope_id`, because the row
+   may not exist yet.
+2. **`worker`.**
+   - No run row: `WorkerRelease::NeverLaunched`.
+   - A run row with a closed attempt: `WorkerRelease::Reaped(BootEpoch from
+     r)`. The closed attempt is a `linux_test_guest_attempt_v1` row in phase
+     12 `Closed` or 13 `SettledReleased` whose decoded record has
+     `run_meta = (op, r.epoch, r.activity, r.worker, r.transport)`.
+
+     Its writer is the existing `ServiceLedger` application of
+     `AttemptTransition::MarkClosed`. The service seals that closure under
+     its own held leaf and pidfd witness
+     (`vm/linux_installed/journal.rs:388-410`) and applies it through
+     `GuestLedger` (`vm/linux_test_admission/native/ledger.rs:167`, on the
+     same `VmStore`, `:62`). At reservation, `ORIGIN_SQL`
+     (`vm/linux_test_admission/native/ledger.rs:44-60`, checked at `:226`)
+     bound that attempt to exactly this run row.
+   - Any other state refuses with `Denied(Refusal::CleanupUnconfirmed)`. That
+     includes a run row with no closed attempt, since the worker may be live,
+     and a set `release_owner` with no closed attempt.
+3. **`owner`.** The first matching rule applies:
+   1. `disposal_owner(db, op, scope)`
+      (`store/vm/linux_test/settlement.rs:129-161`). Its writer is
+      `designate_disposal` (`store/vm/linux_test/settlement.rs:163-200`).
+      Every caller runs `designate_disposal` before any check that passes
+      this owner: `vm/linux_storage/writer.rs:700`,
+      `vm/linux_storage/preparation/ledger.rs:624` and
+      `vm/linux_storage/native/qualification.rs:330`.
+   2. When `r.release_owner` is set: `ReleaseOwner { activity:
+      r.release_owner, route, boot: Some(run boot) }`. `route` comes from
+      that `activity` row's `action`: 4 is `Stop`, 10 is `Recovery`, 7 is
+      `Expiry`, and anything else refuses. Its writer is `record_release`
+      (`store/vm/linux_test/boots.rs:224-251`), called from `release_boot`
+      (`store/vm/linux_test/settlement.rs:62-126`) or `pin_disposal_release`
+      (`store/vm/linux_test/settlement.rs:229-253`). A `Staging` owner never
+      reaches `record_release`, because `pin_flat_disposal` requires
+      `boot = None`.
+   3. When the worker is `Reaped` and no release is recorded, the live
+      candidate that `release_boot` itself accepts. The VM is
+      `linux_test_allocation_v1.vm` for `(op, scope)`, and `boot` is
+      `Some(run boot)`.
+      - `Stop`: exactly one row matches the Stop predicate
+        (`store/vm/linux_test/settlement.rs:86-97`), and its `activity_id`
+        is the activity.
+      - `Recovery`: the row matches the Recovery predicate
+        (`store/vm/linux_test/settlement.rs:106-111`), and `v.cleanup_id` is
+        the activity.
+
+      `release_boot` re-checks the same predicates in the next transaction,
+      so a passing `verify_release_owner` is followed only by the matching
+      `record_release`.
+   4. Otherwise, `None`.
+
+   The result must pass `Released::require`.
+
+If a release is attempted before `MarkClosed` has committed, `released`
+refuses and the caller retries later. A live worker is never reported as
+reaped.
+
+`disposal_intent(lease)` is built from three facts:
+
+- **`owner`** is `disposal_owner(db, op, scope)`. It must be `Staging` with
+  `boot = None`, and its activity must equal
+  `linux_test_allocation_v1.flat_cleanup_owner`. Its writer is
+  `pin_flat_disposal` (`store/vm/linux_test/settlement.rs:203-226`), in the
+  first `dispose` transaction (`vm/linux_storage/writer.rs:686-703`).
+- **`object`** is `ObjectIdentity(a.identity)` for the allocation row with
+  `dispose_intent = 1`. Its writer is the second `dispose` transaction
+  (`vm/linux_storage/writer.rs:717-731`), which sets `dispose_intent = 1` only
+  after the live leaf identity equals the stored `identity`.
+- **The only consumer**, `guard.remove` → `verify_disposal`, runs in the third
+  transaction (`vm/linux_storage/writer.rs:744-748`).
+
+Any NULL or mismatch refuses.
+
+`prior_boot(lease)` reads `SELECT boot_id, journal FROM linux_test_writer_v1
+WHERE singleton = 1 AND journal = ?journal AND boot_id <> ?pin_boot`:
+
+- `boot` is `boot_id` and `journal` is `journal`.
+- `ext4_uuid` is the lease's `ext4_uuid`, after the custody thread re-reads
+  the held workspace's ext4 UUID and finds it equal.
+- **Writer:** the existing `StorageWriter::acquire` upsert
+  (`vm/linux_storage/writer.rs:266-285`) records each kernel boot's
+  `boot_id`.
+- **Readers:** the same `acquire` transaction, before that upsert
+  (`vm/linux_storage/writer.rs:256-265`), and
+  `StorageWriter::recover_previous_boot`
+  (`vm/linux_storage/writer.rs:203-238`).
+
+The honesty boundary: a different kernel boot ID shows that every process of
+the earlier boot has exited, including its workers and any helper that held
+write references. That is the only thing `PriorBoot` attests, and no further
+record is invented.
+
+**Production paths.** No readback is dead code:
+
+- `released`, `disposal_intent` and `prior_boot` are reached in production
+  from `HeldGrant` (`vm/linux_storage/native/lease.rs:413-429`), through the
+  `OwnerWriterFence` `verify_*` methods
+  (`vm/linux_storage/native/owner_authority.rs:457-499`).
+- Those methods are called by `NativeWriter`
+  (`vm/linux_storage/native/effects.rs:346, 379, 426, 517`).
+- Every writer named above is existing production code reached from the
+  installed composition: the store release and disposal transactions,
+  `ServiceLedger` `MarkClosed` after P3, and `StorageWriter::acquire`.
+
+Step 3c-3 adds only `linux_test_grant_v1`, `grant`/`bind`/`current`, and these
+read-only queries. Its tests cover:
+
+- every readback branch, including both refusals;
+- lossless reopen of every lease field;
+- the ordering cases where `verify_release_owner` precedes `record_release`.
 
 **`Grant.quota`.** `QuotaChannel { key, socket }`
 (`vm/linux_storage/native/lease.rs:259-263`) is never stored. On each
@@ -1023,8 +1125,8 @@ step must keep TEST fail-closed at the first unavailable dependency.
 | Step | Settled scope |
 |---|---|
 | 3c-1 | Stage v2 pins. `StageCustodyPins`, `HostStorageProducers` and `InstalledStorageCustody` with its custody thread. Retirement of `StorageProducers`, with the writer and endpoint identity sources. The placeholder actor slot. P0/P1/P2 sequencing with `bind_route`. Without 3e producers, P0 refuses with `AllocatorUnavailable`. |
-| 3c-2 | The `pub(crate)` `ActorSession` re-export and its accessors. `attest_accepted` and `owner_custody/service.rs`. `ServiceLedger::attested` and the non-test `ServiceLedger::new` in P3. `custody.qualifier()`. The new probes and census. Needs R1 plus a security review. |
-| 3c-3 | `MIGRATE_V23`: `linux_test_grant_v1`. Store-backed `SupervisorJournal`, `ProbeCustody` and `CleanupLedger` on the custody thread. `custody.settlement()` over `sweep::sweep`. Lossless reopen readback tests for every returned field. |
+| 3c-2 | The `pub(crate)` `ActorSession` re-export and its accessors. `attest_accepted` and `vm/linux_test_admission/owner_custody/service.rs`. `ServiceLedger::attested` and the non-test `ServiceLedger::new` in P3. `custody.qualifier()`. The new probes and census. Needs R1 plus a security review. |
+| 3c-3 | `MIGRATE_V23`: `linux_test_grant_v1`. Store-backed `SupervisorJournal` (lease rows plus read-only `released`, `disposal_intent` and `prior_boot` over existing rows), `ProbeCustody` and `CleanupLedger` on the custody thread. `custody.settlement()` over `sweep::sweep`. Tests for lossless lease reopen and every readback branch. |
 | 3d | `Produce`/`Media` verbs, `MAX_FDS = 6`, actor proxies replacing `NoMedia` and `UnavailableGuestProducers`, the service producer server. |
 | 3e | `StockAllocatorIssuer`, `StockGroupQuota` and `StockTrimPolicy` with the new `unix_ffi_storage` calls (`btrfs_balance_progress`, `quota_state`, `read_group_quota_limits`), plus the confined observer that serves the quota channel. Fixture tests for every refusal. |
 
