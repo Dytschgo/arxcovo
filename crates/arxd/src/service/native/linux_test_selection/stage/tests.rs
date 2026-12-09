@@ -47,7 +47,7 @@ fn pin(bytes: &[u8]) -> Value {
 }
 
 /// A coherent stage set against `public`; `edit` adjusts each record before it is pinned.
-fn set(public: Option<&[u8]>, edit: impl Fn(&str, &mut Value)) -> [Vec<u8>; 5] {
+pub(super) fn set(public: Option<&[u8]>, edit: impl Fn(&str, &mut Value)) -> [Vec<u8>; 5] {
     let candidate = serde_json::to_vec(&enabled()).unwrap();
     let distribution = serde_json::to_vec(&json!({
         "distribution": "qemu-11.1.4-1-arch-linux-x86_64",
@@ -74,9 +74,11 @@ fn set(public: Option<&[u8]>, edit: impl Fn(&str, &mut Value)) -> [Vec<u8>; 5] {
                 "bootstrap": asset(0xa7), "qualifier_closure": hx(0xa9, 32),
                 "guest_closure": hx(0xaa, 32)},
             "golden": {"recipe": hx(0xb1, 32), "template": hx(0xb2, 16),
-                "generation": hx(0xb3, 16), "media_generation": 3},
+                "generation": hx(0xb3, 16), "media_generation": 3,
+                "disk_sha256": hx(0xb4, 32), "vars_sha256": hx(0xb5, 32)},
             "storage": {"quota_bytes": 1_u64 << 30, "quota_objects": 4096,
                 "probe_bytes": 1_u64 << 20, "probe_objects": 8},
+            "storage_profile": super::profile::tests::profile_json(),
             "workload": {"vcpus": 2, "guest_ram_mib": 2048, "overhead_ram_mib": 256,
                 "image_bytes": 1_u64 << 28, "metadata_bytes": 1_u64 << 20, "staging_bytes": 0},
             "policy": {"workload": hx(0xc1, 32), "network": hx(0xc2, 32),
@@ -104,13 +106,13 @@ fn set(public: Option<&[u8]>, edit: impl Fn(&str, &mut Value)) -> [Vec<u8>; 5] {
     [candidate, distribution, host, release, preparation]
 }
 
-fn stage(pair: &ConfigFixture, files: &[Vec<u8>; 5]) {
+pub(super) fn stage(pair: &ConfigFixture, files: &[Vec<u8>; 5]) {
     for (name, bytes) in NAMES.iter().zip(files) {
         write(&pair.dir.join(name.to_str().unwrap()), bytes);
     }
 }
 
-fn read(
+pub(super) fn read(
     pair: &ConfigFixture,
     consumed: &dyn Fn(&[u8; 32]) -> bool,
 ) -> Result<Option<Stage>, Error> {
@@ -130,7 +132,7 @@ fn read(
     )
 }
 
-fn fresh(_: &[u8; 32]) -> bool {
+pub(super) fn fresh(_: &[u8; 32]) -> bool {
     false
 }
 
@@ -191,9 +193,9 @@ fn stage_reads_one_coherent_generation() {
     }
 }
 
-type Edit = fn(&str, &mut Value);
+pub(super) type Edit = fn(&str, &mut Value);
 
-fn reject_all(cases: &[(&str, Option<&[u8]>, Edit)]) {
+pub(super) fn reject_all(cases: &[(&str, Option<&[u8]>, Edit)]) {
     let pair = ConfigFixture::new();
     for &(name, public, edit) in cases {
         let path = pair.dir.join("linux-test-vm.json");
@@ -450,6 +452,23 @@ fn stage_leaves_fail_closed_and_startup_never_reads_them() {
     }
 }
 
+/// Every pinned golden field, including the sealed disk and VARS digests.
+fn assert_golden(golden: &Golden) {
+    let Golden {
+        recipe,
+        template,
+        generation,
+        media_generation,
+        disk_sha256,
+        vars_sha256,
+    } = golden;
+    assert_eq!(
+        (recipe.0, template.0, generation.0, *media_generation),
+        ([0xb1; 32], [0xb2; 16], [0xb3; 16], 3)
+    );
+    assert_eq!((disk_sha256.0, vars_sha256.0), ([0xb4; 32], [0xb5; 32]));
+}
+
 /// Every pinned host, release and preparation field is carried into the stage.
 fn assert_pins(got: &Stage) {
     let HostPins {
@@ -470,13 +489,7 @@ fn assert_pins(got: &Stage) {
                 qualifier_closure,
                 guest_closure,
             },
-        golden:
-            Golden {
-                recipe,
-                template,
-                generation,
-                media_generation,
-            },
+        golden,
         storage:
             Storage {
                 quota_bytes,
@@ -484,6 +497,7 @@ fn assert_pins(got: &Stage) {
                 probe_bytes,
                 probe_objects,
             },
+        profile: _,
         workload,
         policy:
             HostPolicy {
@@ -530,11 +544,7 @@ fn assert_pins(got: &Stage) {
         (qualifier_closure.0, guest_closure.0),
         ([0xa9; 32], [0xaa; 32])
     );
-    assert_eq!(
-        (recipe.0, template.0, generation.0),
-        ([0xb1; 32], [0xb2; 16], [0xb3; 16])
-    );
-    assert_eq!(*media_generation, 3);
+    assert_golden(golden);
     assert_eq!(
         (*quota_bytes, *quota_objects, *probe_bytes, *probe_objects),
         (1 << 30, 4096, 1 << 20, 8)

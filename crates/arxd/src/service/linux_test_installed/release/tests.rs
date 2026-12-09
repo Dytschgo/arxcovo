@@ -687,6 +687,31 @@ fn track(dir: &Path, r2: &ReceiptRecord, r3: &ReceiptRecord) -> Result<Connectio
     Ok(raw)
 }
 
+/// `(PRAGMA data_version, every row of every table)` read on `db`: a commit by any other
+/// connection changes the first, any content change the second.
+fn db_snapshot(db: &Connection) -> Result<(i64, Vec<String>)> {
+    let version = cnt(db, "PRAGMA data_version")?;
+    let mut tables =
+        db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")?;
+    let tables: Vec<String> = tables
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut rows = Vec::new();
+    for table in tables {
+        let mut stmt = db.prepare(&format!("SELECT * FROM \"{table}\""))?;
+        let width = stmt.column_count();
+        let mut query = stmt.query([])?;
+        while let Some(row) = query.next()? {
+            let cells = (0..width)
+                .map(|i| row.get_ref(i).map(|v| format!("{v:?}")))
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.push(format!("{table}:{}", cells.join("|")));
+        }
+    }
+    rows.sort();
+    Ok((version, rows))
+}
+
 fn readback_wire(k: &Ed25519KeyPair, challenge: u8, utc: u64, mono: u64) -> String {
     use crate::service::owner_cli::linux_test::ReadbackRequest;
     let payload = format!(
@@ -732,6 +757,11 @@ fn failed_published_phase_write_starts_the_inverse_and_is_unconfirmed() -> Resul
     let phase = release_store::load_phase(&raw, dig)?;
     assert_eq!(phase, Some(release_store::Phase::InversePending));
     assert!(sel.snapshot().enrollment.is_some(), "selection untouched");
+    assert_eq!(
+        sel.snapshot().public_release,
+        None,
+        "the publication was withdrawn"
+    );
     Ok(())
 }
 
@@ -761,7 +791,7 @@ fn recovery_readback_is_signed_challenge_bound_single_use_and_read_only() -> Res
 
     let inc = qok(&gate, &sel, 0, (&r2, &r3), &w)?;
     let raw = track(dir.path(), &r2, &r3)?;
-    let before = cnt(&raw, "SELECT total_changes()")?;
+    let before = db_snapshot(&raw)?;
     let request = req(&k, 0xC1, 30_000);
     let got = gate.readback(&request, &w, clk())?;
     assert_eq!(
@@ -796,7 +826,7 @@ fn recovery_readback_is_signed_challenge_bound_single_use_and_read_only() -> Res
         gate.readback(&req(&k, 0xC4, 60_001), &w, clk()).is_err(),
         "window too long"
     );
-    assert_eq!(cnt(&raw, "SELECT total_changes()")?, before);
+    assert_eq!(db_snapshot(&raw)?, before, "readback committed nothing");
 
     let rec = sign_rec(&k, &w, (&r2, &r3), 0x61, None);
     let dig: [u8; 32] = Sha256::digest(rec.payload()).into();

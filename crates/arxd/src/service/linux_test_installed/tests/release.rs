@@ -104,6 +104,45 @@ fn migration_is_versioned_idempotent_and_requires_settings() {
     assert!(verify_settings(&db).is_err());
 }
 
+/// N3: an existing `user_version=2` store without the v3 preimage table upgrades in place:
+/// the table appears, the version steps to 3, v2 rows survive and a re-open is idempotent.
+#[test]
+fn schema_v2_store_upgrades_cleanly_to_v3() {
+    let dir = private_temp();
+    let (mut db, _custody) = open(dir.path());
+    db.execute_batch(V2).unwrap();
+    db.execute_batch("PRAGMA user_version=2").unwrap();
+    reserve_preparation(&db, &prep(0x41), NOW, MONO).unwrap();
+    let has_v3 = |db: &Connection| -> bool {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                 WHERE type='table' AND name='release_public_preimage_v3')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert!(!has_v3(&db), "a v2 store has no v3 table");
+    for _ in 0..2 {
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        assert_eq!(migrate(&tx).unwrap(), 3);
+        tx.commit().unwrap();
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+        assert!(has_v3(&db));
+        let kept: i64 = db
+            .query_row("SELECT count(*) FROM release_preparation_v2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(kept, 1, "the v2 preparation survives the upgrade");
+    }
+}
+
 #[test]
 fn stage_preparation_is_one_use_by_insert_unique() {
     let dir = private_temp();

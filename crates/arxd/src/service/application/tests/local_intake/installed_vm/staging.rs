@@ -272,6 +272,11 @@ async fn concurrent_qualifies_are_serialized_and_spend_one_preparation() {
     outcomes.sort_by_key(|o| o.token());
     assert_eq!(outcomes, [Outcome::Qualified, Outcome::Refused]);
     assert_eq!(preparation_rows(dir.path()), (1, 2));
+    assert_eq!(
+        fx.counters.qualifies.load(Ordering::SeqCst),
+        1,
+        "the refused qualify never reached the producers"
+    );
     let peer = runtime
         .authenticate_control_peer(UID, GID, PRINCIPAL)
         .unwrap();
@@ -283,4 +288,38 @@ async fn concurrent_qualifies_are_serialized_and_spend_one_preparation() {
         Outcome::Refused,
         "the spent preparation never qualifies twice"
     );
+}
+
+/// N1: without a tracked preparation (`preparation() == None`) nothing is reserved, so the
+/// qualify permit alone serializes: the concurrent qualify refuses before the producers run,
+/// and a later qualify takes the released permit.
+#[tokio::test]
+async fn untracked_concurrent_qualifies_are_serialized_by_the_permit_alone() {
+    let dir = private_temp();
+    let fx = Arc::new(ControlledEffects::new(0xa6));
+    let (_selection, runtime) = super::drain_edges::open_direct(dir.path(), &fx);
+    let peer = runtime
+        .authenticate_control_peer(UID, GID, PRINCIPAL)
+        .unwrap();
+    let (first, second) = tokio::join!(
+        runtime.execute_control(&peer, ControlRequest::Qualify),
+        runtime.execute_control(&peer, ControlRequest::Qualify),
+    );
+    let mut outcomes = [first, second];
+    outcomes.sort_by_key(|o| o.token());
+    assert_eq!(outcomes, [Outcome::Qualified, Outcome::Refused]);
+    assert_eq!(fx.counters.qualifies.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        preparation_rows(dir.path()),
+        (0, 0),
+        "no preparation is reserved or receipted without a tracked one"
+    );
+    let peer = runtime
+        .authenticate_control_peer(UID, GID, PRINCIPAL)
+        .unwrap();
+    let later = runtime
+        .execute_control(&peer, ControlRequest::Qualify)
+        .await;
+    assert_eq!(later, Outcome::Qualified, "the permit was released");
+    assert_eq!(fx.counters.qualifies.load(Ordering::SeqCst), 2);
 }
