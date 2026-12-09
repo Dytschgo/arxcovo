@@ -395,7 +395,7 @@ mod tests {
         const HELPER: &str = "ARX_F3A_CLOCK_REEXEC_HELPER";
         let now = || KernelClock.read().unwrap().monotonic_ms;
         if std::env::var_os(HELPER).is_some() {
-            return println!("ARXMONO={}", now());
+            return println!("\nARXMONO={}", now());
         }
         let before = now();
         let out = std::process::Command::new(std::env::current_exe().unwrap())
