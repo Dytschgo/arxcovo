@@ -1,14 +1,16 @@
 //! Manager-started owner actor entry and the service-side owner enrollment record (F-3 §2,
 //! alignment §4.8).
 //!
-//! `arxd linux-test-actor` is selected before Tokio with exactly that argv. It refuses unless
+//! Any argv whose first argument is `linux-test-actor` is claimed before Tokio: exactly that
+//! argv runs the actor, and extra or altered arguments exit `EXIT_USAGE` (2). It refuses unless
 //! its own `/proc/thread-self/status` shows a non-root installing owner with four identical
 //! real/effective/saved/filesystem ids, no supplementary groups, `NoNewPrivs: 1` and every
 //! capability set empty, as the actor unit's `NoNewPrivileges=yes`, empty
 //! `SupplementaryGroups=`, `CapabilityBoundingSet=` and `AmbientCapabilities=` produce. An
 //! ordinary shell has `NoNewPrivs: 0`, so a CLI invocation exits before any socket, file or
 //! descriptor is touched. Passing the profile mints nothing either: the actor only connects to
-//! the service's private runtime socket and sends `Hello`; the service decides, from kernel
+//! the service's private runtime socket, refuses unless that socket's `SO_PEERCRED` uid is root
+//! (the installed service), and sends `Hello`; the service decides, from kernel
 //! peer facts (`SO_PEERCRED` pid/uid/gid, the process start time and the actor unit cgroup),
 //! whether to write `owner-enrollment.v1` and answer `Enrolled`. Until the service composes the
 //! actor route the socket does not exist and the actor exits unavailable.
@@ -304,10 +306,26 @@ pub(crate) mod native {
         }
     }
 
-    /// Connects, sends `Hello` bound to the service's preamble, and answers every service
-    /// request `Refused` until EOF: no actor effect is composed behind this route yet.
+    /// The installed service runs as root; its end of the actor socket must say so.
+    const SERVICE_UID: u32 = 0;
+
     fn serve(invocation: [u8; 16]) -> Result<()> {
-        let mut stream = UnixStream::connect(ACTOR_SOCKET)?;
+        serve_on(UnixStream::connect(ACTOR_SOCKET)?, invocation, SERVICE_UID)
+    }
+
+    /// Refuses unless the peer's `SO_PEERCRED` uid is `service_uid`, before reading or writing
+    /// a byte; then sends `Hello` bound to the service's preamble and answers every service
+    /// request `Refused` until EOF: no actor effect is composed behind this route yet.
+    pub(super) fn serve_on(
+        mut stream: UnixStream,
+        invocation: [u8; 16],
+        service_uid: u32,
+    ) -> Result<()> {
+        let peer = rustix::net::sockopt::socket_peercred(&stream)?;
+        ensure!(
+            peer.uid.as_raw() == service_uid,
+            "actor socket peer is not the installed service"
+        );
         stream.set_read_timeout(Some(IO_DEADLINE))?;
         stream.set_write_timeout(Some(IO_DEADLINE))?;
         let mut pre = [0; PREAMBLE];

@@ -100,6 +100,12 @@ pub(crate) fn verify_settings(db: &Connection) -> Result<()> {
 
 /// Migrate inside the caller's IMMEDIATE transaction. Unknown future
 /// versions refuse; historic active rows become held, never active.
+///
+/// The legacy carry-forward runs on every open, not only at the version
+/// step: a rollback to a pre-v2 binary keeps `user_version=2` but may still
+/// write `release_nonces`/`release_activations`, so each later open copies
+/// those rows again. `INSERT OR IGNORE` keeps it idempotent and never
+/// relabels an existing v2 nonce use or hold.
 pub(crate) fn migrate(tx: &Connection) -> Result<i64> {
     verify_settings(tx)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -109,32 +115,39 @@ pub(crate) fn migrate(tx: &Connection) -> Result<i64> {
     );
     if version < SCHEMA_VERSION {
         tx.execute_batch(V2)?;
-        let legacy = |name: &str| -> Result<bool> {
-            Ok(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
-                [name],
-                |r| r.get(0),
-            )?)
-        };
-        if legacy("release_activations")? {
-            tx.execute(
-                "INSERT OR IGNORE INTO release_legacy_hold_v2(activation_digest, reason)
-                 SELECT activation_digest, 'insufficient_provenance'
-                 FROM release_activations WHERE status='active'",
-                [],
-            )?;
-        }
-        // Every pre-migration nonce stays permanently spent under the v2 one-use table.
-        if legacy("release_nonces")? {
-            tx.execute(
-                "INSERT OR IGNORE INTO release_nonce_use_v2(nonce,purpose,transaction_id,used_utc_ms)
-                 SELECT nonce,'legacy',transaction_id,used_at_utc_ms FROM release_nonces",
-                [],
-            )?;
-        }
+    }
+    carry_legacy(tx)?;
+    if version < SCHEMA_VERSION {
         tx.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
     }
     Ok(SCHEMA_VERSION)
+}
+
+fn carry_legacy(tx: &Connection) -> Result<()> {
+    let legacy = |name: &str| -> Result<bool> {
+        Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+            [name],
+            |r| r.get(0),
+        )?)
+    };
+    if legacy("release_activations")? {
+        tx.execute(
+            "INSERT OR IGNORE INTO release_legacy_hold_v2(activation_digest, reason)
+             SELECT activation_digest, 'insufficient_provenance'
+             FROM release_activations WHERE status='active'",
+            [],
+        )?;
+    }
+    // Every pre-migration nonce stays permanently spent under the v2 one-use table.
+    if legacy("release_nonces")? {
+        tx.execute(
+            "INSERT OR IGNORE INTO release_nonce_use_v2(nonce,purpose,transaction_id,used_utc_ms)
+             SELECT nonce,'legacy',transaction_id,used_at_utc_ms FROM release_nonces",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

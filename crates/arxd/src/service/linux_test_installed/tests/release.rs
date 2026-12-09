@@ -339,6 +339,87 @@ fn historic_active_rows_fail_closed_and_keep_nonces() {
     );
 }
 
+/// F-3b N4: the legacy carry-forward is idempotent and repeats on every open, so nonces and
+/// active rows a rolled-back pre-v2 binary wrote after the version step are spent and held on
+/// the next open, without relabelling an existing v2 nonce use.
+#[test]
+fn legacy_rows_written_after_rollback_carry_forward_on_every_open() {
+    let dir = private_temp();
+    let (mut db, _custody) = open(dir.path());
+    db.execute_batch(
+        "CREATE TABLE release_activations (activation_digest BLOB PRIMARY KEY,
+             transaction_id BLOB, invocation_id BLOB, preimage_digest BLOB,
+             enrollment_generation INTEGER, status TEXT);
+         CREATE TABLE release_nonces (nonce BLOB PRIMARY KEY, transaction_id BLOB, used_at_utc_ms INTEGER);",
+    )
+    .unwrap();
+    let reopen = |db: &mut Connection| {
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        assert_eq!(migrate(&tx).unwrap(), SCHEMA_VERSION);
+        tx.commit().unwrap();
+    };
+    reopen(&mut db);
+    // A v2 use of a nonce the old binary later also records keeps its v2 purpose.
+    db.execute(
+        "INSERT INTO release_nonce_use_v2(nonce,purpose,transaction_id,used_utc_ms)
+         VALUES(?1,'activate',?2,5)",
+        params![[0x31u8; 32], [0x16u8; 16]],
+    )
+    .unwrap();
+    // Rollback: the pre-v2 binary writes legacy rows while user_version stays 2.
+    for nonce in [[0x31u8; 32], [0x32u8; 32]] {
+        db.execute(
+            "INSERT INTO release_nonces VALUES(?1, ?2, 9)",
+            params![nonce, [0x16u8; 16]],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "INSERT INTO release_activations VALUES(?1, ?2, ?2, ?1, 1, 'active')",
+        params![[0x73u8; 32], [0x16u8; 16]],
+    )
+    .unwrap();
+    for _ in 0..2 {
+        reopen(&mut db);
+    }
+    let purposes: Vec<(Vec<u8>, String)> = db
+        .prepare("SELECT nonce, purpose FROM release_nonce_use_v2 ORDER BY nonce")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        purposes,
+        vec![
+            (vec![0x31; 32], "activate".to_owned()),
+            (vec![0x32; 32], "legacy".to_owned()),
+        ]
+    );
+    let held: i64 = db
+        .query_row(
+            "SELECT count(*) FROM release_legacy_hold_v2 WHERE activation_digest=?1",
+            [[0x73u8; 32]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(held, 1, "rolled-back active row held exactly once");
+    qualified(&mut db, 0x16);
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let reuse = ActivationIntent {
+        nonce: [0x32; 32],
+        ..intent(0x74, 0x16)
+    };
+    assert_eq!(
+        journal_activation(&tx, &reuse, NOW).unwrap(),
+        Consumed::Replayed
+    );
+}
+
 #[test]
 fn source_revision_is_domain_separated_full_commit_digest() {
     let commit = "9e6cccb634d702cf0ef9b5ea2332cd9e81a0afd2";

@@ -6,14 +6,19 @@
 //! deadline, then at most `MAX_BODY` body bytes. Each side owns one `Session` per connection
 //! (one reader per protocol): it accepts only the exact binding it authenticated, strictly the
 //! next sequence, verbs of the opposite role, a live deadline and a bounded number of
-//! outstanding requests. Stale, reordered, replayed, role-confused, oversized or foreign
-//! frames refuse. No DB handle, proof constructor, private key, raw public input or
+//! outstanding requests. It also tracks its own outstanding request sequences: a reply is
+//! accepted only for the oldest request it sent, with that request's exact scope, so an
+//! unsolicited, duplicated or mis-scoped peer reply refuses. Stale, reordered, replayed,
+//! role-confused, oversized or foreign frames refuse. No DB handle, proof constructor, private key, raw public input or
 //! executable name is representable: bodies are opaque bounded bytes interpreted per verb by
 //! the receiving role, and a stream framing carries one 4-byte big-endian length.
 #![forbid(unsafe_code)]
 
 use anyhow::{Result, bail, ensure};
-use std::io::{Read, Write};
+use std::{
+    collections::VecDeque,
+    io::{Read, Write},
+};
 
 pub(crate) const MAGIC: &[u8; 4] = b"ARXA";
 pub(crate) const VERSION: u8 = 1;
@@ -201,6 +206,8 @@ pub(crate) struct Session {
     next_in: u64,
     next_out: u64,
     pending: usize,
+    /// Our own unanswered requests, oldest first: `(sequence, scope)`.
+    awaiting: VecDeque<(u64, Scope)>,
 }
 
 impl Session {
@@ -218,6 +225,7 @@ impl Session {
             next_in: 1,
             next_out: 1,
             pending: 0,
+            awaiting: VecDeque::with_capacity(MAX_PENDING),
         })
     }
 
@@ -231,16 +239,24 @@ impl Session {
     ) -> Result<Frame> {
         ensure!(verb.sender() == self.me, "actor session role confusion");
         ensure!(body.len() <= MAX_BODY, "actor frame body too large");
-        if verb.is_reply() {
-            self.pending = self
-                .pending
-                .checked_sub(1)
-                .ok_or_else(|| anyhow::anyhow!("actor reply without request"))?;
-        }
+        let reply = verb.is_reply();
+        ensure!(
+            if reply {
+                self.pending > 0
+            } else {
+                self.awaiting.len() < MAX_PENDING
+            },
+            "actor reply without request or own requests exceeded"
+        );
         let sequence = self.next_out;
         self.next_out = sequence
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("actor sequence exhausted"))?;
+        if reply {
+            self.pending -= 1;
+        } else {
+            self.awaiting.push_back((sequence, scope));
+        }
         Ok(Frame {
             verb,
             sequence,
@@ -262,7 +278,15 @@ impl Session {
             "actor frame stale or reordered"
         );
         ensure!(now_mono_ms < frame.deadline_mono_ms, "actor frame deadline");
-        if !frame.verb.is_reply() {
+        let reply = frame.verb.is_reply();
+        if reply {
+            ensure!(
+                self.awaiting
+                    .front()
+                    .is_some_and(|(_, scope)| *scope == frame.scope),
+                "actor reply unsolicited or for another request"
+            );
+        } else {
             ensure!(
                 self.pending < MAX_PENDING,
                 "actor pending requests exceeded"
@@ -272,7 +296,9 @@ impl Session {
             .sequence
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("actor sequence exhausted"))?;
-        if !frame.verb.is_reply() {
+        if reply {
+            self.awaiting.pop_front();
+        } else {
             self.pending += 1;
         }
         Ok(())

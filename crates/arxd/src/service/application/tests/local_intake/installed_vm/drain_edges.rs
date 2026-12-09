@@ -335,6 +335,8 @@ async fn enabled_selection_store_failure_closes_test_without_ordinary_regression
         std::fs::read(dir.path().join("linux-test")).unwrap(),
         b"not a directory"
     );
+    // F-3b N5: the degrade wrote exactly the one category line, nothing else.
+    assert_eq!(app.linux_test_diagnostics, ["arxd: linux-test-store"]);
     assert_eq!(
         crate::service::application::LINUX_TEST_STORE,
         "linux-test-store"
@@ -374,6 +376,7 @@ async fn pristine_absent_and_disabled_do_no_test_io() {
         .await;
         assert_eq!(code, ExitCode::Clean, "enrolled={enrolled}");
         assert!(app.linux_test_control.is_none());
+        assert!(app.linux_test_diagnostics.is_empty(), "no degrade line");
         assert!(!dir.path().join("linux-test").exists());
     }
 }
