@@ -958,11 +958,57 @@ test('UI requires Windows acceptance fixtures and every Node, browser and Electr
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $gitExecPath = git --exec-path
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $gitRoot = Split-Path (Split-Path (Split-Path $gitExecPath))
-          $openssl = (Get-Item -LiteralPath (Join-Path $gitRoot 'usr/bin/openssl.exe') -ErrorAction Stop).FullName
-          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ARX_OBSERVER_OPENSSL=$openssl"`,
+          $candidates = [System.Collections.Generic.List[string]]::new()
+          if ($env:ProgramFiles) { $candidates.Add((Join-Path $env:ProgramFiles 'OpenSSL/bin/openssl.exe')) }
+          Get-Command openssl -CommandType Application -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty Source | ForEach-Object { $candidates.Add($_) }
+          $gitExecPath = $null
+          if (Get-Command git -CommandType Application -ErrorAction SilentlyContinue) {
+            $gitExecPath = git --exec-path 2>$null
+            if ($LASTEXITCODE -ne 0) { $gitExecPath = $null }
+          }
+          if ($gitExecPath) {
+            $gitRoot = Split-Path (Split-Path (Split-Path $gitExecPath))
+            $candidates.Add((Join-Path $gitRoot 'mingw64/bin/openssl.exe'))
+            $candidates.Add((Join-Path $gitRoot 'usr/bin/openssl.exe'))
+          }
+          $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $checked = @()
+          $selected = $null
+          foreach ($candidate in $candidates) {
+            if (-not $candidate -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+            $full = (Get-Item -LiteralPath $candidate).FullName
+            if (-not $seen.Add($full)) { continue }
+            $version = '<no output>'
+            $exitCode = $null
+            try {
+              $output = & $full version 2>$null
+              $exitCode = $LASTEXITCODE
+              $first = @($output | Where-Object { $_ -ne $null })[0]
+              if ($first) { $version = ([string]$first).TrimEnd() }
+            } catch {
+              $version = "<failed: $($_.Exception.Message)>"
+            }
+            if ($exitCode -eq 0) {
+              $checked += "$full => $version"
+              if ($version -cmatch '^OpenSSL 3\\.') { $selected = $full; break }
+            } else {
+              $checked += "$full => exit $exitCode, $version"
+            }
+          }
+          if (-not $selected) {
+            Write-Host 'No OpenSSL 3 binary found for the G3 observer tests. Checked:'
+            $checked | ForEach-Object { Write-Host "  $_" }
+            if ($candidates.Count -eq 0) {
+              Write-Host '  (no OpenSSL candidate paths were found)'
+            } elseif (-not $checked) {
+              Write-Host "  (none of these exist: $($candidates -join '; '))"
+            }
+            exit 1
+          }
+          Write-Host "Selected OpenSSL for G3 observer tests: $selected ($version)"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ARX_OBSERVER_OPENSSL=$selected"
+          exit 0`,
     `name: Test the G3 observer receiver and mailbox relay
         if: runner.os == 'Windows'
         shell: pwsh
