@@ -3,15 +3,27 @@
 
 // Part 1 seam: production Linux builds gain the release gate once Part 2 composes it.
 #[cfg(any(test, target_os = "linux"))]
+pub(crate) mod clock;
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) mod control;
 #[cfg(any(test, target_os = "linux"))]
+mod grants;
+#[cfg(any(test, target_os = "linux"))]
+mod native;
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) mod release;
+#[cfg(test)] // F-3b wires the release store and lazy slot.
+mod release_store;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod runtime;
+#[cfg(test)]
+mod slot;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) use control::{InstalledControlEntry, LazyEffectsFactory, StagedPeerCheck};
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) use runtime::{InstalledTestEffects, InstalledTestRuntime, NativeDormantEffects};
+pub(crate) use native::NativeDormantEffects;
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) use runtime::{InstalledTestEffects, InstalledTestRuntime};
 
 use super::linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment;
 use std::sync::{

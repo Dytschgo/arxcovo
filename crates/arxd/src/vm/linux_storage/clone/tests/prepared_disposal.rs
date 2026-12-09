@@ -124,3 +124,6 @@ fn remove_fixture_member(
     })
     .unwrap();
 }
+
+#[path = "admission.rs"]
+mod admission;

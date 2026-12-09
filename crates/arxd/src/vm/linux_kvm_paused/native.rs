@@ -1,6 +1,8 @@
 //! Dormant native port for the journaled pause-only qualifier.
 #![forbid(unsafe_code)]
 
+// Installed actor factory and the service's opaque qualifier proxy; F-3b composes them.
+mod installed;
 mod leaf;
 mod process;
 #[cfg(test)]

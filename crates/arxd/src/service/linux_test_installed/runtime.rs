@@ -3,6 +3,8 @@
 //! and reply finalization, `drain` owns task joins, and `recovery` owns dual-journal reopen.
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod clock_fence;
 mod delivery;
 mod drain;
 mod recovery;
@@ -11,11 +13,15 @@ pub(crate) use delivery::ReplyLifecycle;
 
 use super::{
     InstalledLinuxSelection, IntakeBinding, SelectedPeer, Selection,
+    clock::PairedClock,
+    grants::GrantRegistry,
     release::{
         InverseConfirmation, LiveReleaseProof, LiveWitnesses, PendingInverse, QualificationCommit,
         ReceiptRecord, ReleaseCommitGuard, ReleaseDenial, ReleaseGate, WitnessSample,
     },
 };
+#[cfg(test)]
+use crate::store::vm::installed_linux::{StorageScopeCustody, StorageWriterCustody};
 use crate::{
     mcp::vm::linux_test_run::{
         BootIdentity, DeliveryGuard, GracefulStop, Guarded, LiveBoot,
@@ -34,7 +40,7 @@ use crate::{
         CustodyHandles,
         installed_linux::{
             EnrollmentInput, InstalledScope, OutboxRecord, OutboxState, PreparedCloneCustody,
-            RestartMediaProof, StorageScopeCustody, StorageWriterCustody,
+            RestartMediaProof,
         },
         linux_committed::proof::CommittedClone,
         linux_test::BootEpoch,
@@ -42,8 +48,8 @@ use crate::{
     },
     vm::{
         Clock, ClockReading, DiskClaim, FailureReason, HostObservation, Id,
-        InstalledCreateAdmission, InstalledCreatePlan, InstalledCreateRequest, OperationStatus,
-        Refusal, RequestId, Resources, Status, VmController, VmPolicy, VmStatus,
+        InstalledCreateAdmission, InstalledCreatePlan, InstalledCreateRequest, MAX_UTC_MS,
+        OperationStatus, Refusal, RequestId, Resources, Status, VmController, VmPolicy, VmStatus,
     },
 };
 use anyhow::{Result, ensure};
@@ -58,7 +64,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tokio::time::Instant as TokioInstant;
 
@@ -201,10 +207,20 @@ pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
     fn host_observation(&self) -> (HostObservation, Resources);
     fn clone_disk_claim(&self) -> DiskClaim;
     fn live_backend(&self) -> Arc<dyn LiveBackendPort>;
-    /// Obtain the native F-2a writer custody binding (`journal`, `boot_id`, `binding`).
-    fn storage_writer_custody(&self) -> Result<StorageWriterCustody>;
-    /// Allocate a fresh native F-2a clone scope (`id`, unique quota `gid`, `anchor`, baselines).
-    fn allocate_storage_scope(&self, vm_id: Id) -> Result<StorageScopeCustody>;
+    /// Typed fixture writer custody and per-clone scope (tests only; the dormant native port
+    /// has neither and F-3b wires the native storage admission).
+    #[cfg(test)]
+    fn storage_writer_custody(&self) -> Result<StorageWriterCustody> {
+        anyhow::bail!("native Linux TEST storage writer custody unavailable")
+    }
+    #[cfg(test)]
+    fn allocate_storage_scope(&self, _: Id) -> Result<StorageScopeCustody> {
+        anyhow::bail!("native Linux TEST storage scope allocation unavailable")
+    }
+    /// Paired kernel sampler; `None` only for in-process fixtures with their own clock.
+    fn paired_clock(&self) -> Option<&PairedClock> {
+        None
+    }
     fn prepare_clone(
         &self,
         plan: &InstalledCreatePlan,
@@ -246,194 +262,20 @@ pub(crate) struct InstalledClock(pub(crate) Arc<dyn InstalledTestEffects>);
 
 impl Clock for InstalledClock {
     fn now(&self) -> ClockReading {
-        let (reading, monotonic) = self.0.now();
-        ClockReading {
-            utc_ms: i64::try_from(reading.utc_ms).unwrap_or(-1),
-            monotonic,
-        }
+        vm_now(&*self.0)
     }
 }
 
-/// Production dormant native effects port (all hardware/Sentinel paths closed until
-/// externally rehearsed and supplied; unverified on real hardware).
-pub(crate) struct NativeDormantEffects {
-    enrollment: Arc<ValidatedLinuxTestVmEnrollment>,
-    started: Instant,
-}
-
-impl NativeDormantEffects {
-    pub(crate) fn new(enrollment: Arc<ValidatedLinuxTestVmEnrollment>) -> Self {
-        Self {
-            enrollment,
-            started: Instant::now(),
-        }
+/// The paired sample, or its last good value once a failure latched (never a sentinel). Only
+/// in-process fixtures lack a paired clock; their out-of-range reading stays outside
+/// `0..=MAX_UTC_MS`, which the controller's `utc` and the TTL sweep refuse.
+fn vm_now(effects: &dyn InstalledTestEffects) -> ClockReading {
+    if let Some(clock) = effects.paired_clock() {
+        return clock.sample().unwrap_or_else(|_| clock.last_good()).vm();
     }
-}
-
-struct DormantLiveBackend;
-
-impl LiveBackendPort for DormantLiveBackend {
-    fn start(&self, _: BootIdentity, _: TokioInstant) -> BoxFuture<'_, Option<LiveBoot>> {
-        Box::pin(async { None })
-    }
-    fn readiness<'a>(
-        &'a self,
-        _: &'a ReadinessChallenge,
-        _: TokioInstant,
-    ) -> BoxFuture<'a, Option<ReadinessWitness>> {
-        Box::pin(async { None })
-    }
-    fn graceful_stop(&self, _: BootIdentity, _: TokioInstant) -> BoxFuture<'_, GracefulStop> {
-        Box::pin(async { GracefulStop::NeedsReap })
-    }
-    fn force_reap(
-        &self,
-        _: BootIdentity,
-        _: TokioInstant,
-    ) -> BoxFuture<'_, Option<ReleaseEvidence>> {
-        Box::pin(async { None })
-    }
-    fn recover(&self, _: BootIdentity, _: TokioInstant) -> BoxFuture<'_, Option<ReleaseEvidence>> {
-        Box::pin(async { None })
-    }
-    fn dispose(&self, _: OfflineTestVm, _: TokioInstant) -> BoxFuture<'_, Option<StorageRelease>> {
-        Box::pin(async { None })
-    }
-}
-
-impl InstalledTestEffects for NativeDormantEffects {
-    fn now(&self) -> (ReleaseClockReading, Instant) {
-        let now = Instant::now();
-        let utc_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| u64::try_from(d.as_millis()).ok())
-            .unwrap_or(0);
-        let monotonic_ms = u64::try_from(now.saturating_duration_since(self.started).as_millis())
-            .unwrap_or(u64::MAX);
-        (
-            ReleaseClockReading {
-                utc_ms,
-                monotonic_ms,
-            },
-            now,
-        )
-    }
-
-    fn witnesses(&self) -> LiveWitnesses {
-        let zero16 = "00000000000000000000000000000001".parse().expect("hex16");
-        let zero32 = "0000000000000000000000000000000000000000000000000000000000000001"
-            .parse()
-            .expect("hex32");
-        LiveWitnesses {
-            transaction_id: zero16,
-            deployment_id: zero16,
-            candidate_digest: zero32,
-            policy_clearance_digest: zero32,
-            running_elf_digest: zero32,
-            source_revision: [0; 32],
-            host_boot_id: zero16,
-            service_invocation_id: zero16,
-            principal: self.enrollment.principal().to_owned(),
-            uid: self.enrollment.uid(),
-            gid: self.enrollment.primary_gid(),
-            enrollment_generation: 1,
-            golden_generation: [1; 16],
-            asset_generation: [0; 32],
-            cgroup_identity: [0; 32],
-            storage_mount_identity: [0; 32],
-            writer_identity: [0; 32],
-            endpoint_identity: [0; 32],
-            public_preimage_digest: [0; 32],
-            recovery_public_key: [0; 32],
-            custody_intact: false,
-        }
-    }
-
-    fn enrollment_binding(&self) -> (Id, Id, [u8; 32], u64) {
-        let (test_root, golden_path) = self.enrollment.paths();
-        let digest: [u8; 32] = Sha256::new()
-            .chain_update(b"arxcovo.linux.test.native.enrollment.v1\0")
-            .chain_update(self.enrollment.principal().as_bytes())
-            .chain_update(self.enrollment.uid().to_le_bytes())
-            .chain_update(self.enrollment.primary_gid().to_le_bytes())
-            .chain_update(test_root.as_bytes())
-            .chain_update(golden_path.as_bytes())
-            .finalize()
-            .into();
-        let template_id: Id = digest[..16].try_into().expect("16 bytes");
-        let golden_gen: Id = digest[16..].try_into().expect("16 bytes");
-        (template_id, golden_gen, digest, 1)
-    }
-
-    fn host_observation(&self) -> (HostObservation, Resources) {
-        (
-            HostObservation {
-                owner_idle: Some(false),
-                logical_cpus: None,
-                available_ram: None,
-                capacity: None,
-            },
-            Resources {
-                vcpus: 2,
-                guest_ram: 2 * 1024 * 1024 * 1024,
-                overhead_ram: 256 * 1024 * 1024,
-            },
-        )
-    }
-
-    fn clone_disk_claim(&self) -> DiskClaim {
-        DiskClaim {
-            images: 128,
-            metadata: 0,
-            staging: 0,
-        }
-    }
-
-    fn live_backend(&self) -> Arc<dyn LiveBackendPort> {
-        Arc::new(DormantLiveBackend)
-    }
-
-    fn storage_writer_custody(&self) -> Result<StorageWriterCustody> {
-        anyhow::bail!("native Linux TEST storage writer custody unavailable")
-    }
-
-    fn allocate_storage_scope(&self, _: Id) -> Result<StorageScopeCustody> {
-        anyhow::bail!("native Linux TEST storage scope allocation unavailable")
-    }
-
-    fn prepare_clone(
-        &self,
-        _: &InstalledCreatePlan,
-        _: Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> BoxFuture<'_, std::result::Result<PreparedCloneCustody, CloneEffectFailure>> {
-        Box::pin(async {
-            Err(CloneEffectFailure {
-                cleanup_confirmed: true,
-                cause: Some(FailureReason::CloneFailed),
-            })
-        })
-    }
-
-    fn qualify(
-        &self,
-        _: &LiveWitnesses,
-        _: ReleaseClockReading,
-    ) -> BoxFuture<'_, Result<QualificationResult>> {
-        Box::pin(async { anyhow::bail!("native Linux TEST qualification unavailable") })
-    }
-
-    fn restore_preimage(&self) -> Result<()> {
-        anyhow::bail!("native Linux TEST preimage restoration unavailable")
-    }
-
-    fn open_restart_media(&self, _: &CommittedClone) -> Result<(fs::File, fs::File)> {
-        anyhow::bail!("native Linux TEST restart media custody unavailable")
-    }
-
-    fn matches_candidate_paths(&self, test_root: &str, golden_path: &str) -> bool {
-        self.enrollment.paths() == (test_root, golden_path)
-    }
+    let (reading, monotonic) = effects.now();
+    let utc_ms = i64::try_from(reading.utc_ms).unwrap_or(i64::MAX);
+    ClockReading { utc_ms, monotonic }
 }
 
 /// Work key of one durable inverse obligation. A delayed callback carries it so the
@@ -472,6 +314,8 @@ pub(crate) struct InstalledTestRuntime {
     pub(crate) controller: Arc<VmController<InstalledClock>>,
     pub(crate) sessions: Arc<SessionController<DynLiveBackend>>,
     pub(crate) release: Arc<ReleaseGate>,
+    /// Service-side effect grants; closed with the release (F-3b issues and pushes them).
+    grants: Arc<GrantRegistry>,
     pub(crate) effects: Arc<dyn InstalledTestEffects>,
     pub(crate) host_id: Id,
     pub(crate) cursor_key: hmac::Key,
@@ -527,12 +371,17 @@ impl InstalledTestRuntime {
         effects: Arc<dyn InstalledTestEffects>,
         runtime_handle: tokio::runtime::Handle,
     ) -> Result<Arc<Self>> {
+        // A failed or latched paired clock refuses before any TEST directory or store exists.
+        if let Some(clock) = effects.paired_clock() {
+            clock.sample()?;
+        }
         let root: PathBuf = state_root.join("linux-test");
         let vm_dir = root.join("vm");
         ensure_private_dir(&root)?;
         ensure_private_dir(&vm_dir)?;
 
         let release = Arc::new(ReleaseGate::open(&root)?);
+        let grants = Arc::new(GrantRegistry::new(1).ok_or_else(|| anyhow::anyhow!("epoch"))?);
         // A journal created by this open cannot prove that an earlier submission is absent.
         let live_existed = root.join("live.sqlite3").try_exists()?;
         let (live_db, live_custody) = open_custody_sqlite(&root, "live")?;
@@ -551,6 +400,15 @@ impl InstalledTestRuntime {
             InstalledClock(effects.clone()),
             |db, now| startup.reconcile(db, now),
         )?);
+        if let Some(clock) = effects.paired_clock() {
+            let fence = VmController::installed_fence_hook(&controller);
+            let (release, grants) = (Arc::downgrade(&release), Arc::downgrade(&grants));
+            clock.on_failure(Box::new(move || {
+                fence();
+                release.upgrade().iter().for_each(|r| r.close_immediately());
+                grants.upgrade().iter().for_each(|g| g.close());
+            }));
+        }
         let pre_unresolved = startup.unresolved();
         let resume = Mutex::new(startup.take_resume());
         let host_id = controller.foreground_host_id()?;
@@ -568,6 +426,7 @@ impl InstalledTestRuntime {
             controller,
             sessions,
             release,
+            grants,
             effects,
             host_id,
             cursor_key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
@@ -620,7 +479,7 @@ impl InstalledTestRuntime {
     }
 
     fn now_ms(&self) -> i64 {
-        i64::try_from(self.effects.now().0.utc_ms).unwrap_or(0)
+        vm_now(&*self.effects).utc_ms
     }
 
     fn scope_matches_witnesses(&self, witnesses: &LiveWitnesses) -> bool {
@@ -1038,10 +897,14 @@ impl InstalledTestRuntime {
     /// Run one internal TTL expiry sweep pass (callable directly by tests too).
     /// Private reaping stays possible even while the public release gate is closed/revoked.
     pub(crate) async fn reap_expired_once(&self) -> Result<()> {
-        if self.stopped.load(Ordering::SeqCst) {
+        let clock_failed = self.effects.paired_clock().is_some_and(PairedClock::failed);
+        let now_ms = self.now_ms();
+        if self.stopped.load(Ordering::SeqCst)
+            || clock_failed
+            || !(0..=MAX_UTC_MS).contains(&now_ms)
+        {
             return Ok(());
         }
-        let now_ms = self.now_ms();
         let due = self
             .controller
             .installed_begin_expiry(&self.scope, now_ms)?;
@@ -1109,6 +972,7 @@ impl InstalledTestRuntime {
         self.stopped.store(true, Ordering::SeqCst);
         self.jobs.seal();
         self.release.close_immediately();
+        self.grants.close();
         self.selection.close();
         self.sessions.close_admission();
         self.shutdown.cancel();
@@ -1144,12 +1008,18 @@ impl InstalledTestRuntime {
         (template_id, request_id, ttl_seconds): (Id, RequestId, u64),
         reply: &Arc<ReplyLifecycle>,
     ) -> Result<std::result::Result<(Id, Option<i64>), Refusal>> {
-        let Some(golden) = self.controller.installed_sealed_golden(&self.scope)? else {
+        let ctl = &self.controller;
+        let Some(golden) = ctl.installed_sealed_golden(&self.scope)? else {
             return Ok(Err(Refusal::NotFound));
         };
-        let writer = self.effects.storage_writer_custody()?;
+        #[cfg(test)]
+        let storage = crate::vm::installed_linux_tests::TypedCustodyStorage::new(
+            || self.effects.storage_writer_custody(),
+            |vm| self.effects.allocate_storage_scope(vm),
+        );
+        #[cfg(not(test))]
+        let storage = crate::store::vm::installed_linux::NoStorageAdmission;
         let vm_id = nonzero_runtime_id()?;
-        let storage_scope = self.effects.allocate_storage_scope(vm_id)?;
         let (host, resources) = self.effects.host_observation();
         let req = InstalledCreateRequest {
             vm_id,
@@ -1160,14 +1030,9 @@ impl InstalledTestRuntime {
             host,
             resources,
             golden,
-            writer,
-            storage_scope,
         };
-        let admission = self
-            .controller
-            .installed_admit_create(&self.scope, &req, || {
-                self.hold_live_release_for(binding, admitted_digest, reply)
-            })?;
+        let gate = || self.hold_live_release_for(binding, admitted_digest, reply);
+        let admission = ctl.installed_admit_create(&self.scope, &req, &storage, gate)?;
         let plan = match admission {
             Err(reason) => return Ok(Err(reason)),
             Ok(InstalledCreateAdmission::Existing(op, lease_end)) => {

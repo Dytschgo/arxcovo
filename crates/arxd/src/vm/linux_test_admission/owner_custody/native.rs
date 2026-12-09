@@ -20,6 +20,7 @@ use crate::vm::linux_cgroup_spawn::{WaitOutcome, native::Child as SpawnedChild};
 
 mod child;
 mod endpoints;
+mod installed;
 mod scope;
 #[cfg(test)]
 mod tests;
@@ -31,10 +32,7 @@ pub(in crate::vm) use endpoints::EndpointObservationStage;
 pub(in crate::vm) use transfer::tests as transfer_tests;
 pub(in crate::vm) use transfer::{AsyncLease, EndpointLeases, EndpointRetirement, LeasedStream};
 
-use child::{
-    ChildSnapshotSource, KernelChildSource, RegisteredChild, RegisteredChildWitness,
-    UnavailableChildProducers,
-};
+use child::{ChildSnapshotSource, KernelChildSource, RegisteredChild, RegisteredChildWitness};
 use endpoints::{
     ConnectedEndpoints, EndpointObserver, GUEST_SOCKET_NAME, KernelEndpointObserver,
     NativeEndpointWitness, QMP_SOCKET_NAME, connect_pinned_stream, derive_endpoints,
@@ -62,15 +60,18 @@ pub(in crate::vm) struct InstalledIssuer {
 }
 
 impl InstalledIssuer {
-    pub(in crate::vm) fn open_installed(peer: &UnixStream) -> Result<Self> {
-        let scope_observer = KernelScopeObserver::open_installed(peer)?;
+    /// `authority_peer` is the dedicated service authority socket (one reader per protocol).
+    pub(in crate::vm) fn open_installed(
+        peer: &UnixStream,
+        authority_peer: &UnixStream,
+    ) -> Result<Self> {
+        let authority = installed::ServiceAuthority::connect(authority_peer, peer)?;
+        let scope_observer = KernelScopeObserver::open_installed(peer, authority.clone())?;
+        let producers = installed::ProcChildProducers::open(scope_observer.procfs()?, authority)?;
         let procfs = scope_observer.procfs()?;
         Ok(Self {
             scope_observer: Box::new(scope_observer),
-            child_source: Box::new(KernelChildSource::new(
-                procfs,
-                Box::new(UnavailableChildProducers),
-            )),
+            child_source: Box::new(KernelChildSource::new(procfs, Box::new(producers))),
             endpoint_observer: Box::new(KernelEndpointObserver),
             registry: Mutex::new(RegistryState {
                 children: BTreeMap::new(),

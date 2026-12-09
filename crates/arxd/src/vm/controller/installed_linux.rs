@@ -21,10 +21,10 @@ use crate::{
         vm::{
             self as store,
             installed_linux::{
-                self, BootIntent, EnrollmentInput, InstalledScope, OutboxKind, OutboxRecord,
-                OutboxState, PreparedCloneCustody, PublishCloneInput, RestartMediaProof,
-                ScopedVmRecord, StartReconciliationStatus, StorageScopeCustody,
-                StorageWriterCustody, boot_intent,
+                self, BootIntent, EnrollmentInput, InstalledScope, InstalledStorageAdmission,
+                OutboxKind, OutboxRecord, OutboxState, PreparedCloneCustody, PublishCloneInput,
+                RestartMediaProof, ScopedVmRecord, StartReconciliationStatus, StorageAllocation,
+                boot_intent,
             },
             linux_committed::proof::CommittedClone,
             linux_test::{
@@ -38,7 +38,10 @@ use crate::{
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
-use std::{path::Path, sync::atomic::Ordering};
+use std::{
+    path::Path,
+    sync::{Arc, atomic::Ordering},
+};
 
 /// Grouped request inputs for `installed_admit_create`.
 pub(crate) struct InstalledCreateRequest {
@@ -50,8 +53,6 @@ pub(crate) struct InstalledCreateRequest {
     pub(crate) host: HostObservation,
     pub(crate) resources: Resources,
     pub(crate) golden: (PairSlots, [ArtifactEvidence; 2]),
-    pub(crate) writer: StorageWriterCustody,
-    pub(crate) storage_scope: StorageScopeCustody,
 }
 
 /// Grouped request inputs for `installed_admit_start_stop`.
@@ -411,12 +412,28 @@ impl<C: Clock> VmController<C> {
         })
     }
 
+    /// Paired-clock failure hook: fence fresh admission without keeping the controller alive.
+    pub(crate) fn installed_fence_hook(this: &Arc<Self>) -> Box<dyn Fn() + Send + Sync>
+    where
+        C: Send + Sync + 'static,
+    {
+        let weak = Arc::downgrade(this);
+        Box::new(move || weak.upgrade().iter().for_each(|c| c.fence_admission()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn installed_admission_fenced(&self) -> bool {
+        self.admission_closed.load(Ordering::SeqCst)
+    }
+
     /// Admit an installed Linux TEST clone inside the write fence and single VM DB
     /// transaction, holding the caller's release-gate commit guard ACROSS `tx.commit()`.
+    /// `storage` borrows the writer epoch and selects a scope only after replay and capacity.
     pub(crate) fn installed_admit_create<G>(
         &self,
         scope: &InstalledScope,
         req: &InstalledCreateRequest,
+        storage: &dyn InstalledStorageAdmission,
         hold_commit: impl Fn() -> Result<G, Refusal>,
     ) -> Result<Result<InstalledCreateAdmission, Refusal>> {
         if self.admission_closed.load(Ordering::SeqCst) {
@@ -474,7 +491,7 @@ impl<C: Clock> VmController<C> {
                 if let Err(reason) = self.check_installed_create_capacity(db, scope, req)? {
                     return Ok(Err(reason));
                 }
-                record_installed_create(db, scope, req, seconds, subject, now)
+                record_installed_create(db, (scope, storage), req, seconds, subject, now)
             },
             || {
                 if self.admission_closed.load(Ordering::SeqCst) {
@@ -1193,14 +1210,13 @@ fn map_auth_abort<T>(error: anyhow::Error) -> Result<Result<T, Refusal>> {
 
 fn record_installed_create(
     db: &Connection,
-    scope: &InstalledScope,
+    (scope, storage): (&InstalledScope, &dyn InstalledStorageAdmission),
     req: &InstalledCreateRequest,
     seconds: u64,
     subject: Subject<'_>,
     now: i64,
 ) -> Result<Result<InstalledCreateAdmission, Refusal>> {
     let vm_id = req.vm_id;
-    let claim_scope = req.storage_scope.id;
     let request = Request {
         principal: &scope.principal,
         request_id: req.request_id,
@@ -1231,6 +1247,19 @@ fn record_installed_create(
     target.insert(db, &request, operation.receipt.activity_id, req.resources)?;
     let slots = store::plan_clone(db, vm_id)?;
     let generation = slots.disk.generation;
+    let allocation = StorageAllocation {
+        vm: vm_id,
+        operation: operation.id,
+        generation,
+        activity: operation.receipt.activity_id,
+        disk_key: slots.disk.key,
+        vars_key: slots.vars.key,
+    };
+    let (held, storage_scope) = match storage.reserve(db, allocation)? {
+        Ok(reserved) => reserved,
+        Err(reason) => return Err(InstalledAuthAbort(reason).into()),
+    };
+    let claim_scope = storage_scope.id;
     let scoped = ScopedVmRecord {
         vm_id,
         enrollment_id: scope.enrollment_id,
@@ -1241,14 +1270,9 @@ fn record_installed_create(
         create_activity_id: operation.receipt.activity_id,
         expires_ms: expires,
     };
-    if let Err(reason) = installed_linux::bind_storage_allocation(
-        db,
-        scope,
-        &scoped,
-        slots,
-        req.writer,
-        req.storage_scope,
-    )? {
+    if let Err(reason) =
+        installed_linux::bind_storage_allocation(db, scope, &scoped, slots, held, storage_scope)?
+    {
         return Err(InstalledAuthAbort(reason).into());
     }
     installed_linux::bind_vm(db, scope, scoped)?;

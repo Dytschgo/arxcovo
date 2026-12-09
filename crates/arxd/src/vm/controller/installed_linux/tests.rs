@@ -5,8 +5,9 @@ use crate::{
     store::vm::{
         count,
         installed_linux::{
-            BootIntent, EnrollmentInput, InstalledScope, OutboxKind, OutboxRecord, OutboxState,
-            PreparationMember, PreparedCloneCustody, RestartMediaProof, StartReconciliationStatus,
+            BootIntent, EnrollmentInput, HeldWriterEpoch, InstalledScope,
+            InstalledStorageAdmission, OutboxKind, OutboxRecord, OutboxState, PreparationMember,
+            PreparedCloneCustody, RestartMediaProof, StartReconciliationStatus, StorageAllocation,
             StorageScopeCustody, StorageWriterCustody, boot_intent, load_vm_storage_meta,
         },
         linux_committed::proof::CommittedClone,
@@ -23,16 +24,130 @@ use crate::{
     },
 };
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicU32, Ordering},
     },
     time::Instant,
 };
 
+#[path = "tests/storage.rs"]
+mod storage;
+
 const T0: i64 = 1_760_000_000_000;
+
+/// Typed fixture custody for the single clone admission (tests only: the dormant native port
+/// has none and F-3b wires `InstalledReservation`). `reserve` counts, borrows the writer epoch
+/// inside the admission transaction (see [`borrow_writer_epoch`]), then selects the scope.
+pub(crate) struct TypedCustodyStorage<'a> {
+    writer: Box<dyn Fn() -> Result<StorageWriterCustody> + Send + Sync + 'a>,
+    allocate: Box<dyn Fn(Id) -> Result<StorageScopeCustody> + Send + Sync + 'a>,
+    pub(crate) reserves: AtomicU32,
+}
+
+pub(crate) type FixtureStorage = TypedCustodyStorage<'static>;
+
+impl<'a> TypedCustodyStorage<'a> {
+    pub(crate) fn new(
+        writer: impl Fn() -> Result<StorageWriterCustody> + Send + Sync + 'a,
+        allocate: impl Fn(Id) -> Result<StorageScopeCustody> + Send + Sync + 'a,
+    ) -> Self {
+        Self {
+            writer: Box::new(writer),
+            allocate: Box::new(allocate),
+            reserves: AtomicU32::new(0),
+        }
+    }
+}
+
+impl InstalledStorageAdmission for TypedCustodyStorage<'_> {
+    fn reserve(
+        &self,
+        db: &Connection,
+        allocation: StorageAllocation,
+    ) -> Result<Result<(HeldWriterEpoch, StorageScopeCustody), Refusal>> {
+        self.reserves.fetch_add(1, Ordering::SeqCst);
+        let held = match borrow_writer_epoch(db, (self.writer)()?)? {
+            Ok(held) => held,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        Ok(Ok((held, (self.allocate)(allocation.vm)?)))
+    }
+}
+
+/// Borrow the typed writer epoch inside the admission transaction. The same journal, boot and
+/// binding reuse the current epoch unchanged; otherwise F-2a's `StorageWriter::acquire` rule
+/// (`linux_storage/writer.rs`) applies with no verified prior-boot recovery: a first writer
+/// inserts epoch 1, the same binding on a new boot or a new boot with no held allocation bumps
+/// it, and another binding on the same boot, or on a new boot while an allocation is held, is
+/// refused.
+pub(crate) fn borrow_writer_epoch(
+    db: &Connection,
+    writer: StorageWriterCustody,
+) -> Result<Result<HeldWriterEpoch, Refusal>> {
+    anyhow::ensure!(
+        writer.journal != [0; 32] && writer.boot_id != [0; 16] && writer.binding != [0; 32],
+        "invalid F-2a writer custody"
+    );
+    let ids = params![writer.journal, writer.boot_id, writer.binding];
+    let current = db
+        .query_row(
+            "SELECT epoch FROM linux_test_writer_v1
+             WHERE singleton=1 AND journal=?1 AND boot_id=?2 AND binding=?3",
+            ids,
+            |r| r.get(0),
+        )
+        .optional()?;
+    let epoch = match current {
+        Some(epoch) => Some(epoch),
+        None => db
+            .query_row(
+                "INSERT INTO linux_test_writer_v1 VALUES (1,?1,?2,?3,1)
+                 ON CONFLICT(singleton) DO UPDATE SET
+                    boot_id=excluded.boot_id,binding=excluded.binding,epoch=epoch+1
+                 WHERE journal=excluded.journal AND epoch<9223372036854775807
+                   AND (binding=excluded.binding OR (boot_id<>excluded.boot_id
+                     AND NOT EXISTS(SELECT 1 FROM linux_test_allocation_v1
+                                    WHERE held_generation IS NOT NULL)))
+                 RETURNING epoch",
+                ids,
+                |r| r.get(0),
+            )
+            .optional()?,
+    };
+    Ok(epoch
+        .map(|epoch| HeldWriterEpoch {
+            journal: writer.journal,
+            binding: writer.binding,
+            epoch,
+        })
+        .ok_or(Refusal::CleanupUnconfirmed))
+}
+
+pub(crate) const FIXTURE_WRITER: StorageWriterCustody = StorageWriterCustody {
+    journal: [0x51; 32],
+    boot_id: [0x52; 16],
+    binding: [0x53; 32],
+};
+
+pub(crate) fn fixture_storage(
+    writer: StorageWriterCustody,
+    claim: Id,
+    key: u8,
+    gid: u32,
+) -> FixtureStorage {
+    let scope = StorageScopeCustody {
+        id: claim,
+        gid,
+        anchor: [key; 16],
+        baseline_objects: 8,
+        baseline_bytes: 1024,
+    };
+    TypedCustodyStorage::new(move || Ok(writer), move |_| Ok(scope))
+}
+
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 
@@ -158,35 +273,34 @@ impl Setup {
         })
     }
 
-    pub(crate) fn new_req(&self, vm: Id, claim: Id, key: u8, gid: u32) -> InstalledCreateRequest {
+    /// Request plus typed-custody storage for the fixture writer.
+    pub(crate) fn new_req(
+        &self,
+        vm: Id,
+        claim: Id,
+        key: u8,
+        gid: u32,
+    ) -> (InstalledCreateRequest, FixtureStorage) {
+        (
+            self.request(vm, key),
+            fixture_storage(FIXTURE_WRITER, claim, key, gid),
+        )
+    }
+
+    pub(crate) fn request(&self, vm: Id, key: u8) -> InstalledCreateRequest {
         let (host, resources, disk) = test_host();
-        let request_id = RequestId {
-            key: [key; 16],
-            issued_at_ms: self.clock.ms(),
-        };
-        let writer = StorageWriterCustody {
-            journal: [0x51; 32],
-            boot_id: [0x52; 16],
-            binding: [0x53; 32],
-        };
-        let storage_scope = StorageScopeCustody {
-            id: claim,
-            gid,
-            anchor: [key; 16],
-            baseline_objects: 8,
-            baseline_bytes: 1024,
-        };
         InstalledCreateRequest {
             vm_id: vm,
-            request_id,
+            request_id: RequestId {
+                key: [key; 16],
+                issued_at_ms: self.clock.ms(),
+            },
             template_id: self.scope.template_id,
             ttl_seconds: 3600,
             disk,
             host,
             resources,
             golden: self.golden,
-            writer,
-            storage_scope,
         }
     }
 
@@ -207,8 +321,8 @@ impl Setup {
 
     fn create_and_publish(&self, vm_id: Id, claim_id: Id, key: u8) -> Result<InstalledCreatePlan> {
         let (c, sc) = (&self.ctrl, &self.scope);
-        let req = self.new_req(vm_id, claim_id, key, 2001);
-        let admit = || c.installed_admit_create(sc, &req, || Ok(()));
+        let (req, storage) = self.new_req(vm_id, claim_id, key, 2001);
+        let admit = || c.installed_admit_create(sc, &req, &storage, || Ok(()));
         let InstalledCreateAdmission::Fresh(plan) = admit()?.expect("admit") else {
             anyhow::bail!("fresh create");
         };
@@ -676,9 +790,9 @@ fn create_pruning_incomplete_prep_expiry_owner_and_retry_clock_rollback() -> Res
 
     // 4. Incomplete preparation preserves all 5 members, recovering=1, held_generation, CleanupUnconfirmed.
     let (vm2, claim2) = ([0x64; 16], [0x74; 16]);
-    let req2 = s.new_req(vm2, claim2, 23, 2002);
+    let (req2, storage2) = s.new_req(vm2, claim2, 23, 2002);
     let InstalledCreateAdmission::Fresh(plan2) = c
-        .installed_admit_create(sc, &req2, || Ok(()))?
+        .installed_admit_create(sc, &req2, &storage2, || Ok(()))?
         .expect("vm2")
     else {
         anyhow::bail!("fresh create");

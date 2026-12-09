@@ -1093,7 +1093,8 @@ mod scoped {
         decode_outbox_rows(raw)
     }
 
-    /// Typed native writer custody identity obtained from the F-2a storage port.
+    /// Typed writer custody identity (test fixtures; native custody is F-2a's `StorageWriter`).
+    #[cfg(test)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct StorageWriterCustody {
         pub(crate) journal: [u8; 32],
@@ -1194,71 +1195,93 @@ mod scoped {
         }
     }
 
-    /// Bind the F-2a storage custody chain (`linux_test_{writer,scope,allocation,preparation}_v1`)
-    /// using typed native writer and scope custody inside the admission transaction.
+    /// Writer epoch borrowed for one storage reservation; it must still be current at bind.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct HeldWriterEpoch {
+        pub(crate) journal: [u8; 32],
+        pub(crate) binding: [u8; 32],
+        pub(crate) epoch: i64,
+    }
+
+    /// Reserved clone identity handed to storage after `plan_clone` (F-2a `Allocation`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct StorageAllocation {
+        pub(crate) vm: Id,
+        pub(crate) operation: Id,
+        pub(crate) generation: Id,
+        pub(crate) activity: i64,
+        pub(crate) disk_key: Id,
+        pub(crate) vars_key: Id,
+    }
+
+    /// Storage side of the single clone admission transaction. `reserve` runs only after exact
+    /// replay, gate, capacity and fresh admission passed, so replays and refusals never touch
+    /// the writer epoch or select a scope; it writes no allocation row itself.
+    pub(crate) trait InstalledStorageAdmission {
+        fn reserve(
+            &self,
+            db: &Connection,
+            allocation: StorageAllocation,
+        ) -> Result<Result<(HeldWriterEpoch, StorageScopeCustody), Refusal>>;
+    }
+
+    /// The dormant native port has no storage admission: a fresh create fails at `reserve`,
+    /// after exact replay already returned (F-3b wires `InstalledReservation`).
+    #[cfg(not(test))]
+    pub(crate) struct NoStorageAdmission;
+
+    #[cfg(not(test))]
+    impl InstalledStorageAdmission for NoStorageAdmission {
+        fn reserve(
+            &self,
+            _: &Connection,
+            _: StorageAllocation,
+        ) -> Result<Result<(HeldWriterEpoch, StorageScopeCustody), Refusal>> {
+            anyhow::bail!("native Linux TEST storage admission unavailable")
+        }
+    }
+
+    /// Bind `linux_test_{scope,allocation,preparation}_v1` with `plan_with_layout(Prepared)` row
+    /// semantics inside the admission transaction; the held writer epoch must still be current.
     pub(crate) fn bind_storage_allocation(
         db: &Connection,
         scope: &InstalledScope,
         record: &ScopedVmRecord,
         slots: crate::vm::PairSlots,
-        writer: StorageWriterCustody,
+        held: HeldWriterEpoch,
         storage_scope: StorageScopeCustody,
     ) -> Result<Result<(), Refusal>> {
         ensure!(
-            writer.journal != [0; 32]
-                && writer.boot_id != [0; 16]
-                && writer.binding != [0; 32]
-                && storage_scope.id == record.claim_scope
+            storage_scope.id == record.claim_scope
                 && storage_scope.anchor != [0; 16]
                 && (1..=4_294_967_294).contains(&storage_scope.gid)
                 && storage_scope.baseline_objects > 0
                 && storage_scope.baseline_bytes >= 0,
-            "invalid F-2a writer or scope custody"
+            "invalid F-2a scope custody"
         );
-        let unsettled: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM linux_test_allocation_v1
+        let (current, unsettled): (bool, bool) = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM linux_test_writer_v1
+                           WHERE singleton=1 AND journal=?1 AND binding=?2 AND epoch=?3),
+                    EXISTS(SELECT 1 FROM linux_test_allocation_v1
                            WHERE state<>'settled' OR held_generation IS NOT NULL)",
-            [],
-            |r| r.get(0),
+            params![held.journal, held.binding, held.epoch],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        if unsettled {
+        if !current {
+            return Ok(Err(Refusal::CleanupUnconfirmed));
+        } else if unsettled {
             return Ok(Err(Refusal::Busy));
         }
         db.execute(
             "DELETE FROM linux_test_allocation_v1 WHERE singleton=1 AND state='settled' AND held_generation IS NULL",
             [],
         )?;
-        let existing_journal: Option<[u8; 32]> = db
-            .query_row(
-                "SELECT journal FROM linux_test_writer_v1 WHERE singleton=1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(prior_journal) = existing_journal {
-            ensure!(
-                prior_journal == writer.journal,
-                "Linux TEST writer journal binding mismatch"
-            );
-        }
-        db.execute(
-            "INSERT INTO linux_test_writer_v1(singleton, journal, boot_id, binding, epoch)
-             VALUES(1, ?1, ?2, ?3, 1)
-             ON CONFLICT(singleton) DO UPDATE SET epoch=epoch+1, boot_id=excluded.boot_id, binding=excluded.binding
-             WHERE journal=excluded.journal",
-            params![writer.journal, writer.boot_id, writer.binding],
-        )?;
-        let writer_epoch: i64 = db.query_row(
-            "SELECT epoch FROM linux_test_writer_v1 WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        )?;
         db.execute(
             "INSERT INTO linux_test_scope_v1(id, journal, gid, anchor, baseline_objects, baseline_bytes)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 storage_scope.id,
-                writer.journal,
+                held.journal,
                 storage_scope.gid,
                 storage_scope.anchor,
                 storage_scope.baseline_objects,
@@ -1269,7 +1292,7 @@ mod scoped {
             "INSERT INTO linux_test_allocation_v1(
                 singleton, operation, vm, activity_id, generation, object_key, vars_key,
                 scope_id, principal, recovering, dispose_intent, writer_epoch, identity, state, held_generation
-             ) VALUES(1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, ?9, ?10, 'preparing', ?4)",
+             ) VALUES(1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, ?9, NULL, 'preparing', ?4)",
             params![
                 record.create_operation,
                 record.vm_id,
@@ -1279,12 +1302,11 @@ mod scoped {
                 slots.vars.key,
                 record.claim_scope,
                 scope.principal,
-                writer_epoch,
-                record.vm_id,
+                held.epoch,
             ],
         )?;
         db.execute(
-            "INSERT INTO linux_test_preparation_v1(scope_id, progress) VALUES(?1, 0)",
+            "INSERT INTO linux_test_preparation_v1(scope_id) VALUES(?1)",
             [record.claim_scope],
         )?;
         Ok(Ok(()))
@@ -1474,19 +1496,24 @@ mod scoped {
     }
 }
 
+#[cfg(all(target_os = "linux", not(test)))]
+pub(crate) use scoped::NoStorageAdmission;
 #[cfg(test)]
 pub(crate) use scoped::PreparationMember;
+#[cfg(test)]
+pub(crate) use scoped::StorageWriterCustody;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) use scoped::{
-    EnrollmentInput, InstalledScope, OutboxKind, OutboxRecord, OutboxState, PreparedCloneCustody,
-    PublishCloneInput, RestartMediaProof, ScopedVmRecord, StorageScopeCustody,
-    StorageWriterCustody, advance_boot_delivery_state, bind_operation, bind_storage_allocation,
-    bind_vm, derive_boot_request, ensure_enrollment, has_prepared_allocation, insert_outbox,
-    list_live_scoped_vms, load_outbox_row, load_scoped_vm, load_vm_storage_meta, pending_outbox,
-    pending_run_outbox_for_pre_recovery, preserve_unconfirmed_preparation, prune_outbox,
-    publish_storage_clone, scoped_expiry_claims, scoped_fresh_admission, scoped_get, scoped_list,
-    scoped_operation, scoped_operation_expiry_needs_clock_advance, scoped_replay,
-    settle_failed_storage_allocation, transition_outbox, update_exact_row,
+    EnrollmentInput, HeldWriterEpoch, InstalledScope, InstalledStorageAdmission, OutboxKind,
+    OutboxRecord, OutboxState, PreparedCloneCustody, PublishCloneInput, RestartMediaProof,
+    ScopedVmRecord, StorageAllocation, StorageScopeCustody, advance_boot_delivery_state,
+    bind_operation, bind_storage_allocation, bind_vm, derive_boot_request, ensure_enrollment,
+    has_prepared_allocation, insert_outbox, list_live_scoped_vms, load_outbox_row, load_scoped_vm,
+    load_vm_storage_meta, pending_outbox, pending_run_outbox_for_pre_recovery,
+    preserve_unconfirmed_preparation, prune_outbox, publish_storage_clone, scoped_expiry_claims,
+    scoped_fresh_admission, scoped_get, scoped_list, scoped_operation,
+    scoped_operation_expiry_needs_clock_advance, scoped_replay, settle_failed_storage_allocation,
+    transition_outbox, update_exact_row,
 };
 
 #[cfg(test)]

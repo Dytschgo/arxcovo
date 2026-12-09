@@ -213,7 +213,9 @@ impl Hooks for Native {
         _: &Layout,
         enrollment: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
     ) -> Option<Arc<dyn InstalledTestEffects>> {
-        enrollment.map(|e| Arc::new(NativeDormantEffects::new(e)) as Arc<dyn InstalledTestEffects>)
+        // No paired kernel clock keeps TEST closed rather than serving sentinel readings.
+        let effects = enrollment.and_then(|e| NativeDormantEffects::open(e).ok());
+        effects.map(|fx| Arc::new(fx) as Arc<dyn InstalledTestEffects>)
     }
     fn dashboard(&self, layout: &Layout) -> Result<DashboardPaths, ExitCode> {
         let observed = native::observe_dashboard(layout).map_err(category)?;

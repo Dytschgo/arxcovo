@@ -489,6 +489,11 @@ impl ReleaseGate {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
     /// Synchronous lock-free shutdown/fatal-accept fence.
     pub(crate) fn close_immediately(&self) {
         self.closed.store(true, Ordering::SeqCst);

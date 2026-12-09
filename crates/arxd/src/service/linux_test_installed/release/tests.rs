@@ -418,8 +418,8 @@ fn qualification_lock_order() -> Result<()> {
     thread::scope(|scope| -> Result<()> {
         let (s, hold_a) = (&s, &hold_a);
         let admit = scope.spawn(move || {
-            let (req, calls) = (s.new_req(vm_a, [0xF1; 16], 1, 2001), Cell::new(false));
-            let res = s.ctrl.installed_admit_create(&s.scope, &req, || {
+            let ((req, storage), calls) = (s.new_req(vm_a, [0xF1; 16], 1, 2001), Cell::new(false));
+            let res = s.ctrl.installed_admit_create(&s.scope, &req, &storage, || {
                 let guard = hold_a()?;
                 assert_eq!(guard.enrollment().principal(), PRINCIPAL);
                 if calls.replace(true) {

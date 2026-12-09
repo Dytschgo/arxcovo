@@ -79,8 +79,11 @@ pub(super) struct KernelScopeObserver {
     runtime: (FileIdentity, u64, PathBuf, (u32, u32)),
 }
 impl KernelScopeObserver {
-    pub(super) fn open_installed(peer: &UnixStream) -> Result<Self> {
-        let a = Box::new(UnavailableAuthority);
+    pub(super) fn open_installed(
+        peer: &UnixStream,
+        authority: impl LiveAuthoritySource + 'static,
+    ) -> Result<Self> {
+        let a = Box::new(authority);
         Self::open_with(None, &INSTALLED_ROOT_COMPONENTS, peer, a, true)
     }
     #[cfg(test)]
