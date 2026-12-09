@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod revoke_priority;
+
 use super::{
     InverseConfirmation, LH02_SECCOMP_DIGEST, LiveWitnesses, QualificationCommit, ReceiptKey,
     ReceiptRecord, ReleaseDenial, ReleaseGate, RevokeResult, WitnessSample,

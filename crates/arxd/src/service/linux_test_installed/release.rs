@@ -26,6 +26,8 @@ use std::{
     time::Duration,
 };
 
+mod revoke_priority;
+
 /// Pinned LH-02 seccomp filter SHA-256 digest required for installed qualification.
 pub(crate) const LH02_SECCOMP_DIGEST: [u8; 32] = [
     0x6d, 0x6b, 0x71, 0xee, 0xce, 0xce, 0xfe, 0xd3, 0x4f, 0xfb, 0xa0, 0x92, 0xbc, 0x33, 0x3e, 0xf0,
@@ -262,6 +264,8 @@ pub(crate) struct ReleaseGate {
     unresolved_custody: AtomicBool,
     dir: PathBuf,
     custody: CustodyHandles,
+    /// Queued revokes take the gate ahead of any later live-release hold.
+    revokes: revoke_priority::RevokePriority,
     state: Mutex<GateState>,
     #[cfg(test)] // Signalled where qualification reaches the shared lock boundary.
     lock_arrivals: Mutex<Option<std::sync::mpsc::Sender<()>>>,
@@ -384,6 +388,7 @@ impl ReleaseGate {
             unresolved_custody: AtomicBool::new(false),
             dir: dir.to_path_buf(),
             custody,
+            revokes: revoke_priority::RevokePriority::default(),
             state: Mutex::new(GateState {
                 db,
                 lh02,
@@ -755,6 +760,7 @@ impl ReleaseGate {
             needs_inverse,
         };
         let refused = mk(Outcome::Refused, None);
+        let _turn = self.revokes.enter(&self.state);
         let Ok(mut state) = self.state.lock() else {
             return mk(Outcome::Unconfirmed, None);
         };
@@ -894,7 +900,8 @@ impl ReleaseGate {
         if self.closed.load(Ordering::SeqCst) || selection.is_closed() || !binding.is_strict() {
             return Err(ReleaseDenial::Closed);
         }
-        let Ok(mut state) = self.state.lock() else {
+        // A queued revoke runs first; every predicate below is re-evaluated after the wait.
+        let Ok(mut state) = self.state.lock().and_then(|s| self.revokes.yield_to(s)) else {
             return Err(ReleaseDenial::Closed);
         };
         let Ok(selection_guard) = selection.lock_writer() else {
