@@ -1,7 +1,8 @@
 use super::{LocalSid, VmToken, ptr_of, vm_acl, wide};
-use crate::win32::{equal_sid, succeeded};
+use crate::win32::{LocalSecurity, SidRef, equal_sid, succeeded};
 use std::{
     io,
+    marker::PhantomData,
     ptr::{null, null_mut},
     sync::{Mutex, MutexGuard},
 };
@@ -9,26 +10,31 @@ use std::{
 use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 #[cfg(test)]
 use windows_sys::Win32::System::StationsAndDesktops::{OpenDesktopW, OpenWindowStationW};
-use windows_sys::Win32::{
-    Foundation::{ERROR_SUCCESS, HANDLE, LocalFree},
-    Security::{
-        ACL, ACL_REVISION, AddAccessAllowedAce, AddAccessDeniedAce,
-        Authorization::{GetSecurityInfo, SE_WINDOW_OBJECT},
-        DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorControl, InitializeAcl,
-        InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-        SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
-        SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
-    },
-    Storage::FileSystem::READ_CONTROL,
-    System::{
-        StationsAndDesktops::{
-            CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW,
-            DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS,
-            GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, HDESK, HWINSTA,
-            SetProcessWindowStation, SetThreadDesktop, UOI_FLAGS, UOI_NAME, USEROBJECTFLAGS,
+use windows_sys::{
+    Win32::{
+        Foundation::{ERROR_SUCCESS, HANDLE},
+        Security::{
+            ACL, ACL_REVISION, AddAccessAllowedAce, AddAccessDeniedAce,
+            Authorization::{GetSecurityInfo, SE_WINDOW_OBJECT},
+            DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+            GetSecurityDescriptorOwner, InitializeAcl, InitializeSecurityDescriptor,
+            OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+            SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
+            SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
         },
-        Threading::GetCurrentThreadId,
+        Storage::FileSystem::READ_CONTROL,
+        System::{
+            StationsAndDesktops::{
+                CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW,
+                DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS,
+                GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, HDESK,
+                HWINSTA, SetProcessWindowStation, SetThreadDesktop, UOI_FLAGS, UOI_NAME,
+                USEROBJECTFLAGS,
+            },
+            Threading::GetCurrentThreadId,
+        },
     },
+    core::BOOL,
 };
 
 const VISIBLE: u32 = 1; // WSF_VISIBLE
@@ -91,12 +97,76 @@ fn lock_healthy(station: &Mutex<bool>) -> io::Result<MutexGuard<'_, bool>> {
     Ok(guard)
 }
 
-struct Station(HWINSTA);
+/// One kind of window-manager object: how its handle is closed and what is
+/// logged when Windows refuses the close.
+trait WindowObject {
+    const CLOSE: unsafe extern "system" fn(HANDLE) -> BOOL;
+    const RELEASE_FAILED: &'static str;
+}
+
+struct StationObject;
+
+impl WindowObject for StationObject {
+    // Windows refuses CloseWindowStation while the handle is still assigned
+    // as the process window station. After a terminal restore failure, the
+    // health fence blocks further launches and handle recovery happens on
+    // daemon process exit.
+    const CLOSE: unsafe extern "system" fn(HWINSTA) -> BOOL = CloseWindowStation;
+    const RELEASE_FAILED: &'static str = "failed to release VM launch window station; recovery requires daemon exit if still assigned";
+}
+
+struct DesktopObject;
+
+impl WindowObject for DesktopObject {
+    // Windows refuses CloseDesktop if any thread remains attached to it.
+    // create_desktop never attaches the new desktop to a thread; if a
+    // restore failure left a handle assigned, recovery happens on daemon exit.
+    const CLOSE: unsafe extern "system" fn(HDESK) -> BOOL = CloseDesktop;
+    const RELEASE_FAILED: &'static str =
+        "failed to release VM launch desktop; recovery requires daemon exit if still assigned";
+}
+
+/// A uniquely owned window station or desktop handle, closed once on drop.
+struct WindowHandle<K: WindowObject>(HANDLE, PhantomData<K>);
+
+type Station = WindowHandle<StationObject>;
+type Desktop = WindowHandle<DesktopObject>;
 
 // We own the process-local handle. Only the serialized operation below changes
-// the process association, and only the final owner closes the handle.
-unsafe impl Send for Station {}
-unsafe impl Sync for Station {}
+// the process association, no call attaches a launch worker to a held desktop,
+// and only the final owner closes the handle.
+unsafe impl<K: WindowObject> Send for WindowHandle<K> {}
+unsafe impl<K: WindowObject> Sync for WindowHandle<K> {}
+
+impl<K: WindowObject> WindowHandle<K> {
+    /// Takes a just-returned `K` handle. Null maps to `last_os_error`, so call
+    /// this before any other Win32 call can overwrite the thread's last error.
+    ///
+    /// # Safety
+    /// `raw` is null or a fresh handle of kind `K` that no other owner closes.
+    unsafe fn take(raw: HANDLE) -> io::Result<Self> {
+        if raw.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self(raw, PhantomData))
+        }
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl<K: WindowObject> Drop for WindowHandle<K> {
+    fn drop(&mut self) {
+        // SAFETY: `take` transferred this unique `K` handle, and it is closed
+        // only here, once.
+        if unsafe { (K::CLOSE)(self.0) } == 0 {
+            let error = io::Error::last_os_error();
+            tracing::error!(os_error = error.raw_os_error(), "{}", K::RELEASE_FAILED);
+        }
+    }
+}
 
 #[cfg(test)]
 impl Station {
@@ -104,49 +174,7 @@ impl Station {
         let name = wide(name);
         // SAFETY: `wide` NUL-terminates the name. A non-null result is an
         // owned handle, which Station closes when it drops.
-        let raw = unsafe { OpenWindowStationW(name.as_ptr(), 0, access) };
-        if raw.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self(raw))
-    }
-}
-
-impl Drop for Station {
-    fn drop(&mut self) {
-        // Windows refuses CloseWindowStation while the handle is still assigned
-        // as the process window station. After a terminal restore failure, the
-        // health fence blocks further launches and handle recovery happens on
-        // daemon process exit.
-        if unsafe { CloseWindowStation(self.0) } == 0 {
-            let error = io::Error::last_os_error();
-            tracing::error!(
-                os_error = error.raw_os_error(),
-                "failed to release VM launch window station; recovery requires daemon exit if still assigned"
-            );
-        }
-    }
-}
-
-struct Desktop(HDESK);
-
-// The held desktop is just a process-local handle. No call attaches a launch
-// worker to it, and only the final owner closes the handle.
-unsafe impl Send for Desktop {}
-unsafe impl Sync for Desktop {}
-
-impl Drop for Desktop {
-    fn drop(&mut self) {
-        // Windows refuses CloseDesktop if any thread remains attached to it.
-        // create_desktop never attaches the new desktop to a thread; if a
-        // restore failure left a handle assigned, recovery happens on daemon exit.
-        if unsafe { CloseDesktop(self.0) } == 0 {
-            let error = io::Error::last_os_error();
-            tracing::error!(
-                os_error = error.raw_os_error(),
-                "failed to release VM launch desktop; recovery requires daemon exit if still assigned"
-            );
-        }
+        unsafe { Self::take(OpenWindowStationW(name.as_ptr(), 0, access)) }
     }
 }
 
@@ -161,7 +189,7 @@ pub(super) struct LaunchDesktop {
 #[cfg(test)]
 impl LaunchDesktop {
     pub(super) fn closure_probe(&self) -> impl Fn() -> bool + use<> {
-        let Ok((station_name, _)) = station_identity(self.station.0) else {
+        let Ok((station_name, _)) = station_identity(self.station.raw()) else {
             panic!("fixture lost its station");
         };
         let path = self.path.clone();
@@ -181,23 +209,20 @@ impl LaunchDesktop {
             // same serialized station-switch guard used by create_desktop.
             let mut healthy = host_station().unwrap();
             let mut restore = Restore::switch(&mut healthy, station).unwrap();
-            let raw = unsafe { OpenDesktopW(name.as_ptr(), 0, 0, DESKTOP_READOBJECTS) };
-            let error = if raw.is_null() {
-                Some(io::Error::last_os_error())
-            } else {
-                None
-            };
+            // SAFETY: the name is NUL-terminated (it ends `path`), and a
+            // non-null result is a fresh desktop handle the guard closes.
+            let desktop =
+                unsafe { Desktop::take(OpenDesktopW(name.as_ptr(), 0, 0, DESKTOP_READOBJECTS)) };
             restore.apply(restore_original).unwrap();
-            if !raw.is_null() {
-                drop(Desktop(raw));
-                true
-            } else if error
-                .as_ref()
-                .is_some_and(|err| err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.cast_signed()))
-            {
-                false
-            } else {
-                panic!("unexpected desktop probe failure: {error:?}");
+            match desktop {
+                Ok(desktop) => {
+                    drop(desktop);
+                    true
+                }
+                Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.cast_signed()) => {
+                    false
+                }
+                Err(error) => panic!("unexpected desktop probe failure: {error:?}"),
             }
         }
     }
@@ -226,30 +251,11 @@ impl StationWitness {
 
     /// The owner and DACL as SDDL; the launcher must never change them.
     pub(super) fn security(&self) -> io::Result<String> {
-        use windows_sys::Win32::Security::Authorization::{
-            ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
-        };
-        let security = ObjectSecurity::read(self.0.0)?;
-        let mut text = null_mut();
-        let mut length = 0;
-        succeeded(unsafe {
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                security.descriptor,
-                SDDL_REVISION_1,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &raw mut text,
-                &raw mut length,
-            )
-        })?;
-        // The returned buffer holds `length` UTF-16 units including the NUL.
-        let units = unsafe { std::slice::from_raw_parts(text, length as usize) };
-        let rendered = String::from_utf16_lossy(units.strip_suffix(&[0]).unwrap_or(units));
-        unsafe { LocalFree(text.cast()) };
-        Ok(rendered)
+        HeldDescriptor::read(self.0.raw())?.sddl()
     }
 
     pub(super) fn identity(&self) -> io::Result<(String, u32)> {
-        station_identity(self.0.0)
+        station_identity(self.0.raw())
     }
 }
 
@@ -321,44 +327,177 @@ fn station_entries(token: &VmToken, owner_rights: &LocalSid) -> [vm_acl::Entry; 
     ]
 }
 
-fn build_descriptor(
-    owner: PSID,
-    entries: &[vm_acl::Entry],
-    acl_storage: &mut [usize; 128],
-    descriptor: &mut SECURITY_DESCRIPTOR,
-) -> io::Result<SECURITY_ATTRIBUTES> {
-    let acl = acl_storage.as_mut_ptr().cast::<ACL>();
-    // Windows copies the descriptor during creation. No existing object's
-    // security is modified by passing this descriptor to Create* APIs.
-    unsafe {
-        succeeded(InitializeAcl(
-            acl,
-            u32::try_from(size_of_val(acl_storage)).expect("ACL storage size fits in u32"),
-            ACL_REVISION,
-        ))?;
-        for entry in entries {
-            let append = if entry.deny {
-                AddAccessDeniedAce
-            } else {
-                AddAccessAllowedAce
-            };
-            succeeded(append(acl, ACL_REVISION, entry.mask, entry.sid))?;
+/// One heap allocation holding an absolute descriptor and the DACL it points at.
+struct DescriptorStorage {
+    descriptor: SECURITY_DESCRIPTOR,
+    acl: [usize; 128],
+}
+
+/// A first-create descriptor with a protected DACL. The storage is boxed, so
+/// the descriptor's DACL pointer stays valid when this value moves, and the
+/// owner SID the absolute descriptor records is borrowed for `'a`.
+struct LaunchDescriptor<'a> {
+    storage: Box<DescriptorStorage>,
+    _owner: SidRef<'a>,
+}
+
+impl<'a> LaunchDescriptor<'a> {
+    fn new(owner: SidRef<'a>, entries: &[vm_acl::Entry]) -> io::Result<Self> {
+        let mut storage = Box::new(DescriptorStorage {
+            descriptor: SECURITY_DESCRIPTOR::default(),
+            acl: [0; 128],
+        });
+        let acl_size =
+            u32::try_from(size_of_val(&storage.acl)).expect("ACL storage size fits in u32");
+        let acl = storage.acl.as_mut_ptr().cast::<ACL>();
+        let descriptor = ptr_of(&mut storage.descriptor);
+        // SAFETY: both pointers address the live boxed storage, which this
+        // value keeps at a fixed address. The ACE calls copy each entry SID
+        // into the ACL. The absolute descriptor records `owner`, which
+        // `_owner` keeps borrowed. Windows copies the descriptor during
+        // creation, so no existing object's security is modified by passing
+        // it to Create* APIs.
+        unsafe {
+            succeeded(InitializeAcl(acl, acl_size, ACL_REVISION))?;
+            for entry in entries {
+                let append = if entry.deny {
+                    AddAccessDeniedAce
+                } else {
+                    AddAccessAllowedAce
+                };
+                succeeded(append(acl, ACL_REVISION, entry.mask, entry.sid))?;
+            }
+            succeeded(InitializeSecurityDescriptor(descriptor, 1))?;
+            succeeded(SetSecurityDescriptorOwner(descriptor, owner.as_ptr(), 0))?;
+            succeeded(SetSecurityDescriptorDacl(descriptor, 1, acl, 0))?;
+            succeeded(SetSecurityDescriptorControl(
+                descriptor,
+                SE_DACL_PROTECTED,
+                SE_DACL_PROTECTED,
+            ))?;
         }
-        succeeded(InitializeSecurityDescriptor(ptr_of(descriptor), 1))?;
-        succeeded(SetSecurityDescriptorOwner(ptr_of(descriptor), owner, 0))?;
-        succeeded(SetSecurityDescriptorDacl(ptr_of(descriptor), 1, acl, 0))?;
-        succeeded(SetSecurityDescriptorControl(
-            ptr_of(descriptor),
-            SE_DACL_PROTECTED,
-            SE_DACL_PROTECTED,
-        ))?;
+        Ok(Self {
+            storage,
+            _owner: owner,
+        })
     }
-    Ok(SECURITY_ATTRIBUTES {
-        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
-            .expect("SECURITY_ATTRIBUTES size fits in u32"),
-        lpSecurityDescriptor: ptr_of(descriptor),
-        bInheritHandle: 0,
-    })
+
+    /// Non-inheritable attributes that borrow this descriptor for a Create* call.
+    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
+                .expect("SECURITY_ATTRIBUTES size fits in u32"),
+            lpSecurityDescriptor: self.as_descriptor(),
+            bInheritHandle: 0,
+        }
+    }
+}
+
+/// A security descriptor whose owner SID and DACL are views into storage the
+/// implementor keeps alive.
+///
+/// # Safety
+/// `as_descriptor` returns a valid security descriptor. It, the owner SID and
+/// the DACL it references stay valid and unchanged for as long as `self` is
+/// owned or shared-borrowed.
+unsafe trait Descriptor {
+    fn as_descriptor(&self) -> PSECURITY_DESCRIPTOR;
+}
+
+// SAFETY: `new` fully initializes the boxed descriptor and DACL, which no
+// shared method mutates, and `_owner` borrows the recorded owner SID.
+unsafe impl Descriptor for LaunchDescriptor<'_> {
+    fn as_descriptor(&self) -> PSECURITY_DESCRIPTOR {
+        std::ptr::from_ref(&self.storage.descriptor)
+            .cast_mut()
+            .cast()
+    }
+}
+
+/// A self-relative descriptor held in one `LocalAlloc` allocation.
+struct HeldDescriptor(LocalSecurity);
+
+impl HeldDescriptor {
+    fn read(handle: HANDLE) -> io::Result<Self> {
+        let mut descriptor = null_mut();
+        // SAFETY: the out pointer is a writable local. Success transfers one
+        // `LocalAlloc` descriptor, which `LocalSecurity` frees exactly once;
+        // failure allocates nothing.
+        let held = unsafe {
+            let status = GetSecurityInfo(
+                handle,
+                SE_WINDOW_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &raw mut descriptor,
+            );
+            if status != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(status.cast_signed()));
+            }
+            LocalSecurity::from_raw(descriptor)
+        };
+        if held.as_ptr().is_null() {
+            return Err(io::Error::other(
+                "incomplete window object security descriptor",
+            ));
+        }
+        Ok(Self(held))
+    }
+
+    #[cfg(test)]
+    fn parse(sddl: &str) -> io::Result<Self> {
+        LocalSecurity::parse(sddl).map(Self)
+    }
+
+    /// The owner and DACL as SDDL.
+    #[cfg(test)]
+    fn sddl(&self) -> io::Result<String> {
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        let mut text = null_mut();
+        let mut length = 0;
+        // SAFETY: `self` keeps the descriptor valid for the call, and the out
+        // pointers are writable locals. Success transfers one `LocalAlloc`
+        // string of `length` UTF-16 units including the NUL, copied here
+        // before `LocalSecurity` frees it.
+        let units = unsafe {
+            succeeded(ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                self.as_descriptor(),
+                SDDL_REVISION_1,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &raw mut text,
+                &raw mut length,
+            ))?;
+            let text = LocalSecurity::from_raw(text.cast());
+            if text.as_ptr().is_null() {
+                return Err(io::Error::other("empty security descriptor string"));
+            }
+            std::slice::from_raw_parts(text.as_ptr().cast::<u16>(), length as usize).to_vec()
+        };
+        Ok(String::from_utf16_lossy(
+            units.strip_suffix(&[0]).unwrap_or(&units),
+        ))
+    }
+}
+
+// SAFETY: `read` and `parse` only wrap self-relative descriptors, whose owner
+// SID and DACL live in the same allocation, and `LocalSecurity` frees it only
+// on drop.
+unsafe impl Descriptor for HeldDescriptor {
+    fn as_descriptor(&self) -> PSECURITY_DESCRIPTOR {
+        self.0.as_ptr()
+    }
+}
+
+// SAFETY: a shared borrow carries the referent's guarantee for its lifetime.
+unsafe impl<D: Descriptor> Descriptor for &D {
+    fn as_descriptor(&self) -> PSECURITY_DESCRIPTOR {
+        (**self).as_descriptor()
+    }
 }
 
 impl LaunchDesktop {
@@ -374,30 +513,16 @@ impl LaunchDesktop {
         // descriptor applies only when Windows creates the logon station on a
         // fresh session; an existing station's security is never modified.
         let station_acl_entries = station_entries(token, &owner_rights);
-        let mut station_acl_storage = [0usize; 128];
-        let mut station_sd = SECURITY_DESCRIPTOR::default();
-        let station_attrs = build_descriptor(
-            token.account.0,
-            &station_acl_entries,
-            &mut station_acl_storage,
-            &mut station_sd,
-        )?;
+        let station_descriptor = LaunchDescriptor::new(token.account.view(), &station_acl_entries)?;
 
         let desktop_acl_entries = desktop_entries(token, &owner_rights);
-        let mut desktop_acl_storage = [0usize; 128];
-        let mut desktop_sd = SECURITY_DESCRIPTOR::default();
-        let desktop_attrs = build_descriptor(
-            token.account.0,
-            &desktop_acl_entries,
-            &mut desktop_acl_storage,
-            &mut desktop_sd,
-        )?;
+        let desktop_descriptor = LaunchDescriptor::new(token.account.view(), &desktop_acl_entries)?;
 
-        let (station, station_name) = logon_station(token, &station_attrs)?;
-        let desktop = create_desktop(&station, &desktop_name, &desktop_attrs)?;
+        let (station, station_name) = logon_station(token, &station_descriptor.attributes())?;
+        let desktop = create_desktop(&station, &desktop_name, &desktop_descriptor.attributes())?;
         verify_desktop(
-            &ObjectSecurity::read(desktop.0)?,
-            token.account.0,
+            &ObjectSecurity::read(desktop.raw())?,
+            token.account.view(),
             &desktop_acl_entries,
         )?;
         Ok(Self {
@@ -416,19 +541,17 @@ fn logon_station(token: &VmToken, attrs: &SECURITY_ATTRIBUTES) -> io::Result<(St
     // the health lock still refuses every launch after a failed restore.
     let station = {
         let _healthy = host_station()?;
-        let handle = unsafe { CreateWindowStationW(null(), 0, STATION_OPEN_ACCESS, attrs) };
-        if handle.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        Station(handle)
+        // SAFETY: `attrs` borrows a live descriptor for the call. A non-null
+        // result is a fresh station handle that the guard closes.
+        unsafe { Station::take(CreateWindowStationW(null(), 0, STATION_OPEN_ACCESS, attrs))? }
     };
-    let (name, flags) = station_identity(station.0)?;
+    let (name, flags) = station_identity(station.raw())?;
     check_station(&name, flags, &expected)?;
-    let security = ObjectSecurity::read(station.0)?;
+    let security = ObjectSecurity::read(station.raw())?;
     let exact_owner = equal_sid(security.owner_sid(), token.account.view()) != 0;
     // Record the DACL shape without logging the logon LUID or any SID.
     tracing::debug!(
-        ace_count = unsafe { (*security.acl).AceCount },
+        ace_count = security.ace_count,
         protected = security.protected,
         owner_matches = exact_owner,
         "verified non-visible VM logon station and inspected its DACL"
@@ -481,20 +604,18 @@ fn create_desktop(
 ) -> io::Result<Desktop> {
     let mut healthy = host_station()?;
     let mut restore = Restore::switch(&mut healthy, station)?;
-    let raw = unsafe {
-        CreateDesktopW(
+    // SAFETY: `name` is NUL-terminated and `attributes` borrows a live
+    // descriptor for the call. A non-null result is a fresh desktop handle,
+    // never attached to a thread, that the guard closes.
+    let result = unsafe {
+        Desktop::take(CreateDesktopW(
             name.as_ptr(),
             null(),
             null(),
             0,
             DESKTOP_CREATE_ACCESS,
             attributes,
-        )
-    };
-    let result = if raw.is_null() {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(Desktop(raw))
+        ))
     };
     // If restore fails, `result` drops while still unattached to any thread
     // so the desktop handle closes cleanly, the health fence refuses further
@@ -530,7 +651,7 @@ impl<'a> Restore<'a> {
                 healthy,
                 pending: true,
             };
-            succeeded(SetProcessWindowStation(station.0))?;
+            succeeded(SetProcessWindowStation(station.raw()))?;
             Ok(restore)
         }
     }
@@ -568,78 +689,88 @@ fn restore_original(station: HWINSTA, desktop: HDESK) -> io::Result<()> {
     Ok(())
 }
 
-struct ObjectSecurity {
-    descriptor: PSECURITY_DESCRIPTOR,
+/// The owner, DACL and protection of a descriptor this value keeps alive.
+struct ObjectSecurity<D: Descriptor> {
+    _descriptor: D,
     owner: PSID,
-    acl: *mut ACL,
+    acl: *const ACL,
+    ace_count: u16,
     protected: bool,
 }
 
-impl ObjectSecurity {
-    fn owner_sid(&self) -> crate::win32::SidRef<'_> {
-        // SAFETY: `read` stores the owner SID from `GetSecurityInfo`, and it
-        // remains inside `self.descriptor` until this value drops.
-        unsafe { crate::win32::SidRef::from_raw(self.owner) }
-    }
-
+impl ObjectSecurity<HeldDescriptor> {
     fn read(handle: HANDLE) -> io::Result<Self> {
-        let mut security = Self {
-            descriptor: null_mut(),
-            owner: null_mut(),
-            acl: null_mut(),
-            protected: false,
-        };
-        let mut control = 0;
-        let mut revision = 0;
-        // SAFETY: The output pointers refer to writable locals. Successful
-        // GetSecurityInfo provides the descriptor and its borrowed SID and ACL.
-        // `security` owns the allocation through the control read and frees it
-        // on every exit.
-        unsafe {
-            let status = GetSecurityInfo(
-                handle,
-                SE_WINDOW_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &raw mut security.owner,
-                null_mut(),
-                &raw mut security.acl,
-                null_mut(),
-                &raw mut security.descriptor,
-            );
-            if status != ERROR_SUCCESS {
-                return Err(io::Error::from_raw_os_error(status.cast_signed()));
-            }
-            if security.owner.is_null() || security.acl.is_null() || security.descriptor.is_null() {
+        Self::new(HeldDescriptor::read(handle)?)
+    }
+}
+
+impl<D: Descriptor> ObjectSecurity<D> {
+    fn new(descriptor: D) -> io::Result<Self> {
+        let raw = descriptor.as_descriptor();
+        let mut owner = null_mut();
+        let mut acl = null_mut();
+        let (mut present, mut defaulted, mut control, mut revision) = (0, 0, 0, 0);
+        // SAFETY: `D: Descriptor` keeps `raw`, its owner SID and its DACL
+        // valid while `descriptor` lives, and `Self` keeps `descriptor`. The
+        // out pointers are writable locals, and the ACE count is read only
+        // after the DACL pointer is known to be non-null.
+        let ace_count = unsafe {
+            succeeded(GetSecurityDescriptorOwner(
+                raw,
+                &raw mut owner,
+                &raw mut defaulted,
+            ))?;
+            succeeded(GetSecurityDescriptorDacl(
+                raw,
+                &raw mut present,
+                &raw mut acl,
+                &raw mut defaulted,
+            ))?;
+            if owner.is_null() || acl.is_null() {
                 return Err(io::Error::other(
                     "incomplete window object security descriptor",
                 ));
             }
             succeeded(GetSecurityDescriptorControl(
-                security.descriptor,
+                raw,
                 &raw mut control,
                 &raw mut revision,
             ))?;
-        }
-        security.protected = control & SE_DACL_PROTECTED != 0;
-        Ok(security)
+            (*acl).AceCount
+        };
+        Ok(Self {
+            _descriptor: descriptor,
+            owner,
+            acl,
+            ace_count,
+            protected: control & SE_DACL_PROTECTED != 0,
+        })
+    }
+
+    fn owner_sid(&self) -> SidRef<'_> {
+        // SAFETY: `new` stores the descriptor's non-null owner SID, which
+        // `D: Descriptor` keeps valid until this value drops.
+        unsafe { SidRef::from_raw(self.owner) }
+    }
+
+    /// Whether the DACL holds exactly `entries`, in order. Each entry SID must
+    /// stay valid for the call.
+    fn dacl_matches(&self, entries: &[vm_acl::Entry]) -> bool {
+        // SAFETY: `new` stores the descriptor's non-null DACL, which
+        // `D: Descriptor` keeps valid until this value drops; the caller keeps
+        // the entry SIDs live for the call.
+        unsafe { vm_acl::matches(self.acl, entries) }
     }
 }
 
-impl Drop for ObjectSecurity {
-    fn drop(&mut self) {
-        unsafe { LocalFree(self.descriptor) };
-    }
-}
-
-fn verify_desktop(
-    security: &ObjectSecurity,
-    owner: PSID,
+fn verify_desktop<D: Descriptor>(
+    security: &ObjectSecurity<D>,
+    owner: SidRef<'_>,
     entries: &[vm_acl::Entry],
 ) -> io::Result<()> {
     if !security.protected
-        || unsafe {
-            EqualSid(security.owner, owner) == 0 || !vm_acl::matches(security.acl, entries)
-        }
+        || equal_sid(security.owner_sid(), owner) == 0
+        || !security.dacl_matches(entries)
     {
         return Err(io::Error::other("VM desktop security descriptor mismatch"));
     }
@@ -650,20 +781,69 @@ fn verify_desktop(
 mod tests {
     use super::*;
     use crate::win32::owned;
-    use crate::win32::{TokenUserBuffer, current_process_token, sid_wide};
+    use crate::win32::{TokenUserBuffer, create_event, current_process_token, sid_wide};
     use std::os::windows::io::{AsRawHandle, OwnedHandle};
     use windows_sys::Win32::{
+        Foundation::ERROR_ALLOTTED_SPACE_EXCEEDED,
         Security::{
-            AccessCheck, Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            DuplicateToken, GENERIC_MAPPING, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
-            PRIVILEGE_SET, SecurityImpersonation, SetSecurityDescriptorGroup, TOKEN_DUPLICATE,
-            TOKEN_QUERY,
+            AccessCheck, DuplicateToken, GENERIC_MAPPING, PRIVILEGE_SET, SecurityImpersonation,
+            SetSecurityDescriptorGroup, TOKEN_DUPLICATE, TOKEN_QUERY,
         },
         Storage::FileSystem::{
             DELETE, STANDARD_RIGHTS_EXECUTE, STANDARD_RIGHTS_READ, STANDARD_RIGHTS_WRITE,
             WRITE_DAC, WRITE_OWNER,
         },
     };
+
+    const EXACT_DESKTOP: &str = "O:S-1-5-21-1-2-3-1001D:P(D;;0x000f01ff;;;NU)(A;;0x00020083;;;S-1-5-21-1-2-3-1001)(A;;0x00020000;;;OW)(A;;0x000f01ff;;;SY)";
+
+    /// SIDs of the synthetic desktop ACL in `EXACT_DESKTOP`, in ACE order.
+    struct DesktopSids {
+        network: LocalSid,
+        me: LocalSid,
+        owner_rights: LocalSid,
+        system: LocalSid,
+    }
+
+    impl DesktopSids {
+        fn new() -> Self {
+            Self {
+                network: LocalSid::parse("S-1-5-2").unwrap(),
+                me: LocalSid::parse("S-1-5-21-1-2-3-1001").unwrap(),
+                owner_rights: LocalSid::parse(OWNER_RIGHTS_SID).unwrap(),
+                system: LocalSid::parse("S-1-5-18").unwrap(),
+            }
+        }
+
+        fn entries(&self) -> [vm_acl::Entry; 4] {
+            [
+                vm_acl::Entry {
+                    deny: true,
+                    sid: self.network.0,
+                    mask: DESKTOP_ALL,
+                },
+                vm_acl::Entry {
+                    deny: false,
+                    sid: self.me.0,
+                    mask: DESKTOP_STARTUP,
+                },
+                vm_acl::Entry {
+                    deny: false,
+                    sid: self.owner_rights.0,
+                    mask: READ_CONTROL,
+                },
+                vm_acl::Entry {
+                    deny: false,
+                    sid: self.system.0,
+                    mask: DESKTOP_ALL,
+                },
+            ]
+        }
+    }
+
+    fn parsed(sddl: &str) -> io::Result<ObjectSecurity<HeldDescriptor>> {
+        ObjectSecurity::new(HeldDescriptor::parse(sddl)?)
+    }
 
     #[test]
     fn visible_or_foreign_station_is_refused() {
@@ -687,35 +867,30 @@ mod tests {
     }
 
     #[test]
+    fn invalid_window_handles_are_refused() {
+        // GetSecurityInfo's nonzero status is surfaced as the OS error rather
+        // than the thread's last error, which may be stale.
+        for error in [
+            ObjectSecurity::read(null_mut()).err().unwrap(),
+            HeldDescriptor::read(null_mut()).err().unwrap(),
+        ] {
+            assert!(
+                error.raw_os_error().is_some_and(|code| code != 0),
+                "{error}"
+            );
+        }
+        // A kernel object that is not a window station has no station identity.
+        let event = create_event(true, false, false).unwrap();
+        assert!(station_identity(event.as_raw_handle()).is_err());
+        assert!(station_identity(null_mut()).is_err());
+    }
+
+    #[test]
     fn desktop_requires_the_exact_protected_acl() {
         assert_eq!(DESKTOP_STARTUP, 0x0002_0083);
-        let me = LocalSid::parse("S-1-5-21-1-2-3-1001").unwrap();
-        let owner_rights = LocalSid::parse(OWNER_RIGHTS_SID).unwrap();
-        let system = LocalSid::parse("S-1-5-18").unwrap();
-        let network = LocalSid::parse("S-1-5-2").unwrap();
-        let expected = [
-            vm_acl::Entry {
-                deny: true,
-                sid: network.0,
-                mask: DESKTOP_ALL,
-            },
-            vm_acl::Entry {
-                deny: false,
-                sid: me.0,
-                mask: DESKTOP_STARTUP,
-            },
-            vm_acl::Entry {
-                deny: false,
-                sid: owner_rights.0,
-                mask: READ_CONTROL,
-            },
-            vm_acl::Entry {
-                deny: false,
-                sid: system.0,
-                mask: DESKTOP_ALL,
-            },
-        ];
-        let exact = "O:S-1-5-21-1-2-3-1001D:P(D;;0x000f01ff;;;NU)(A;;0x00020083;;;S-1-5-21-1-2-3-1001)(A;;0x00020000;;;OW)(A;;0x000f01ff;;;SY)";
+        let sids = DesktopSids::new();
+        let expected = sids.entries();
+        let exact = EXACT_DESKTOP;
         for (sddl, accept) in [
             (exact.to_owned(), true),
             (exact.replace("D:P", "D:"), false),
@@ -728,47 +903,102 @@ mod tests {
             ),
             (exact.replace("O:S-1-5-21-1-2-3-1001", "O:SY"), false),
         ] {
-            let mut actual = ObjectSecurity {
-                descriptor: null_mut(),
-                owner: null_mut(),
-                acl: null_mut(),
-                protected: false,
-            };
-            let mut defaulted = 0;
-            let mut present = 0;
-            let mut control = 0;
-            let mut revision = 0;
-            unsafe {
-                succeeded(ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    wide(sddl).as_ptr(),
-                    1,
-                    &raw mut actual.descriptor,
-                    null_mut(),
-                ))
-                .unwrap();
-                succeeded(GetSecurityDescriptorOwner(
-                    actual.descriptor,
-                    &raw mut actual.owner,
-                    &raw mut defaulted,
-                ))
-                .unwrap();
-                succeeded(GetSecurityDescriptorDacl(
-                    actual.descriptor,
-                    &raw mut present,
-                    &raw mut actual.acl,
-                    &raw mut defaulted,
-                ))
-                .unwrap();
-                succeeded(GetSecurityDescriptorControl(
-                    actual.descriptor,
-                    &raw mut control,
-                    &raw mut revision,
-                ))
-                .unwrap();
-            }
-            actual.protected = control & SE_DACL_PROTECTED != 0;
-            assert_eq!(verify_desktop(&actual, me.0, &expected).is_ok(), accept);
+            let actual = parsed(&sddl).unwrap();
+            assert_eq!(
+                verify_desktop(&actual, sids.me.view(), &expected).is_ok(),
+                accept
+            );
         }
+    }
+
+    #[test]
+    fn object_security_reads_owner_protection_and_ace_count() {
+        let sids = DesktopSids::new();
+        let exact = parsed(EXACT_DESKTOP).unwrap();
+        assert!(exact.protected);
+        assert_eq!(exact.ace_count, 4);
+        assert_ne!(equal_sid(exact.owner_sid(), sids.me.view()), 0);
+        assert_eq!(equal_sid(exact.owner_sid(), sids.system.view()), 0);
+        assert!(exact.dacl_matches(&sids.entries()));
+        assert!(!exact.dacl_matches(&sids.entries()[..3]));
+
+        let inherited = parsed(&EXACT_DESKTOP.replace("D:P", "D:")).unwrap();
+        assert!(!inherited.protected);
+        assert!(inherited.dacl_matches(&sids.entries()));
+        let empty = parsed("O:SYD:P").unwrap();
+        assert!((empty.protected, empty.ace_count) == (true, 0));
+    }
+
+    #[test]
+    fn object_security_refuses_a_missing_owner_or_dacl() {
+        for sddl in ["D:P(A;;0x000f01ff;;;SY)", "O:SY", "O:SYD:NO_ACCESS_CONTROL"] {
+            let error = parsed(sddl).err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                "incomplete window object security descriptor",
+                "{sddl}"
+            );
+        }
+        assert!(HeldDescriptor::parse("O:not-a-sid").is_err());
+    }
+
+    #[test]
+    fn held_descriptor_renders_stable_sddl() {
+        let sids = DesktopSids::new();
+        let rendered = HeldDescriptor::parse(EXACT_DESKTOP)
+            .unwrap()
+            .sddl()
+            .unwrap();
+        assert!(
+            rendered.starts_with("O:S-1-5-21-1-2-3-1001D:P("),
+            "{rendered}"
+        );
+        let reparsed = HeldDescriptor::parse(&rendered).unwrap();
+        assert_eq!(reparsed.sddl().unwrap(), rendered);
+        let security = ObjectSecurity::new(reparsed).unwrap();
+        assert!(verify_desktop(&security, sids.me.view(), &sids.entries()).is_ok());
+    }
+
+    #[test]
+    fn launch_descriptor_keeps_its_acl_across_moves() {
+        let sids = DesktopSids::new();
+        let entries = sids.entries();
+        let built = LaunchDescriptor::new(sids.me.view(), &entries).unwrap();
+        let address = built.as_descriptor();
+        // Moving the owner must not move the boxed descriptor or its DACL.
+        let moved = Box::new(built);
+        let built = &*moved;
+        assert_eq!(built.as_descriptor(), address);
+        let attributes = built.attributes();
+        assert_eq!(attributes.lpSecurityDescriptor, address);
+        assert_eq!(attributes.bInheritHandle, 0);
+        assert_eq!(
+            usize::try_from(attributes.nLength).unwrap(),
+            size_of::<SECURITY_ATTRIBUTES>()
+        );
+        let security = ObjectSecurity::new(built).unwrap();
+        assert_eq!(usize::from(security.ace_count), entries.len());
+        assert!(verify_desktop(&security, sids.me.view(), &entries).is_ok());
+        assert!(verify_desktop(&security, sids.system.view(), &entries).is_err());
+    }
+
+    #[test]
+    fn launch_descriptor_refuses_an_acl_beyond_its_storage() {
+        let sids = DesktopSids::new();
+        let entries: Vec<_> = (0..40)
+            .map(|_| vm_acl::Entry {
+                deny: false,
+                sid: sids.me.0,
+                mask: READ_CONTROL,
+            })
+            .collect();
+        let error = LaunchDescriptor::new(sids.me.view(), &entries)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(ERROR_ALLOTTED_SPACE_EXCEEDED.cast_signed())
+        );
     }
 
     fn token_user_sid_string(token: &OwnedHandle) -> String {
@@ -776,47 +1006,9 @@ mod tests {
         String::from_utf16_lossy(&sid_wide(user.sid(), 256).unwrap())
     }
 
-    fn assert_station_descriptor_matches(
-        descriptor: PSECURITY_DESCRIPTOR,
-        owner_sid: PSID,
-        entries: &[vm_acl::Entry],
-    ) {
-        let mut owner = null_mut();
-        let mut acl = null_mut();
-        let mut present = 0;
-        let mut defaulted = 0;
-        let mut control = 0;
-        let mut revision = 0;
-        unsafe {
-            succeeded(GetSecurityDescriptorOwner(
-                descriptor,
-                &raw mut owner,
-                &raw mut defaulted,
-            ))
-            .unwrap();
-            succeeded(GetSecurityDescriptorDacl(
-                descriptor,
-                &raw mut present,
-                &raw mut acl,
-                &raw mut defaulted,
-            ))
-            .unwrap();
-            succeeded(GetSecurityDescriptorControl(
-                descriptor,
-                &raw mut control,
-                &raw mut revision,
-            ))
-            .unwrap();
-            assert_ne!(present, 0);
-            assert_ne!(control & SE_DACL_PROTECTED, 0);
-            assert_ne!(EqualSid(owner, owner_sid), 0);
-            assert!(vm_acl::matches(acl, entries));
-        }
-    }
-
     fn assert_station_access_check(
-        sd: &mut SECURITY_DESCRIPTOR,
-        owner_sid: PSID,
+        descriptor: &mut LaunchDescriptor<'_>,
+        owner_sid: SidRef<'_>,
         parent_primary: &OwnedHandle,
         token: &VmToken,
     ) {
@@ -824,9 +1016,10 @@ mod tests {
         const WINSTA_EXITWINDOWS: u32 = 0x0040;
         const WINSTA_READSCREEN: u32 = 0x0200;
 
+        let sd = ptr_of(&mut descriptor.storage.descriptor);
         unsafe {
             // AccessCheck requires a group SID on the descriptor.
-            succeeded(SetSecurityDescriptorGroup(ptr_of(sd), owner_sid, 0)).unwrap();
+            succeeded(SetSecurityDescriptorGroup(sd, owner_sid.as_ptr(), 0)).unwrap();
         }
         let duplicate_imp = |src: HANDLE| -> OwnedHandle {
             let mut imp = null_mut();
@@ -852,14 +1045,14 @@ mod tests {
             GenericExecute: STANDARD_RIGHTS_EXECUTE | WINSTA_ACCESSGLOBALATOMS | WINSTA_EXITWINDOWS,
             GenericAll: WINSTA_ALL,
         };
-        let mut allowed = |imp: &OwnedHandle, desired: u32| -> bool {
+        let allowed = |imp: &OwnedHandle, desired: u32| -> bool {
             let mut privileges = PRIVILEGE_SET::default();
             let mut priv_len = u32::try_from(size_of::<PRIVILEGE_SET>()).unwrap();
             let mut granted = 0;
             let mut status = 0;
             succeeded(unsafe {
                 AccessCheck(
-                    ptr_of(sd),
+                    sd,
                     imp.as_raw_handle(),
                     desired,
                     &raw const mapping,
@@ -951,17 +1144,20 @@ mod tests {
             ),
         };
 
-        let owner_sid = token.as_ref().map_or(account.0, |t| t.account.0);
-        let mut acl_storage = [0usize; 128];
-        let mut sd = SECURITY_DESCRIPTOR::default();
-        let attrs = build_descriptor(owner_sid, &entries, &mut acl_storage, &mut sd).unwrap();
-        assert_station_descriptor_matches(attrs.lpSecurityDescriptor, owner_sid, &entries);
+        let owner_sid = token.as_ref().map_or(account.view(), |t| t.account.view());
+        let mut descriptor = LaunchDescriptor::new(owner_sid, &entries).unwrap();
+        {
+            let built = ObjectSecurity::new(&descriptor).unwrap();
+            assert!(built.protected);
+            assert_ne!(equal_sid(built.owner_sid(), owner_sid), 0);
+            assert!(built.dacl_matches(&entries));
+        }
 
         // When running under the owner login, verify effective AccessCheck
         // against the production first-create station descriptor for both the
         // unrestricted launcher token and the restricted VM child token.
-        if let Some(token) = token {
-            assert_station_access_check(&mut sd, owner_sid, &parent_primary, &token);
+        if let Some(token) = &token {
+            assert_station_access_check(&mut descriptor, owner_sid, &parent_primary, token);
         }
     }
 
