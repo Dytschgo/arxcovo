@@ -18,7 +18,11 @@ use crate::unix_ffi::storage;
 
 pub(super) mod effects;
 pub(in crate::vm) mod guest;
+pub(super) mod installed;
+pub(super) mod lease;
 pub(super) mod provisioning;
+pub(super) mod qualification;
+pub(super) mod sweep;
 
 /// Pin an already-open directory for enrollment. Its identity is kept with
 /// the live descriptor, so a reused inode cannot satisfy the original pin.
