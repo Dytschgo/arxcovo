@@ -7,20 +7,20 @@ use super::{
     DACL_SECURITY_INFORMATION, Distribution, Duration, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
     EqualSid, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_EXECUTE,
     FILE_GENERIC_READ, File, FileIdentity, GENERIC_EXECUTE, GENERIC_READ, GetAce,
-    GetSystemWindowsDirectoryW, Instant, Invalidation, IsWellKnownSid, ListingError, LocalFree,
-    LocalPath, NativeRefusal, Node, OWNER_SECURITY_INFORMATION, PSID, PathPin, Read,
+    GetSystemWindowsDirectoryW, Instant, Invalidation, IsWellKnownSid, ListingError, LocalPath,
+    NativeRefusal, Node, OWNER_SECURITY_INFORMATION, PSID, PathPin, Read,
     WinBuiltinAdministratorsSid, WinLocalSystemSid, file_identity, file_identity_typed, io,
     listing_bounded, listing_bounded_with, null_mut, open_relative, read_bounded,
     verify_volume_root_typed, wide,
 };
 #[cfg(test)]
 use super::{
-    GetSecurityDescriptorDacl, LocalSecurity, LocalSid, OpenOptions,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, Path, assert_admission_closed,
-    canonical_sid, create_directory, current_user, local, open_directory, open_test_epoch,
-    succeeded, unused_drive_root, user_sid,
+    GetSecurityDescriptorDacl, LocalSid, OpenOptions, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, Path, assert_admission_closed, canonical_sid, create_directory,
+    current_user, local, open_directory, open_test_epoch, succeeded, unused_drive_root, user_sid,
 };
 use crate::vm::public_egress::{REVIEWED_EGRESS_BUILDS, ReviewedEgressBuild};
+use crate::win32::LocalSecurity;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -260,66 +260,137 @@ pub(super) fn protected_system_object(file: &File) -> bool {
 }
 
 fn protected_object(dir: &File, owner: Option<PSID>) -> bool {
-    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
-    let (mut actual_owner, mut dacl, mut descriptor) = (null_mut(), null_mut(), null_mut());
-    // The descriptor backs the returned SID and DACL until LocalFree.
-    let status = unsafe {
-        GetSecurityInfo(
-            dir.as_raw_handle(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &raw mut actual_owner,
-            null_mut(),
-            &raw mut dacl,
-            null_mut(),
-            &raw mut descriptor,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return false;
-    }
-    // GetSecurityInfo owns both values until LocalFree.
-    let protected = unsafe { protected_descriptor(actual_owner, dacl, owner) };
-    unsafe { LocalFree(descriptor) };
-    protected
+    ObjectSecurity::query(dir).is_some_and(|security| security.protected(owner))
 }
 
-/// All non-null pointers are backed by a live Windows security descriptor
-/// or by the enrolled account SID.
-unsafe fn protected_descriptor(actual_owner: PSID, dacl: *const ACL, owner: Option<PSID>) -> bool {
-    // Untrusted principals cannot change the DACL, delete children or add
-    // entries. The verified CurrentUser token and its child have no enabled
-    // administrators group. Same-account tampering is outside this boundary.
-    let trusted_writer = |sid| unsafe {
-        IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
-            || IsWellKnownSid(sid, WinLocalSystemSid) != 0
-    };
-    unsafe {
-        !dacl.is_null()
-            && !actual_owner.is_null()
-            && (owner.is_some_and(|owner| EqualSid(actual_owner, owner) != 0)
-                || trusted_writer(actual_owner))
-            && (*dacl).AceCount <= 64
-            && (0..u32::from((*dacl).AceCount)).all(|index| {
+/// Access a principal that is not a trusted writer may hold.
+const READ_ONLY_ACCESS: u32 =
+    FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ | GENERIC_EXECUTE;
+/// A larger DACL is refused before any entry is read.
+const MAX_DACL_ENTRIES: u16 = 64;
+
+/// The owner SID and DACL of one object. Both pointers lead into the
+/// `LocalAlloc` descriptor held here, which frees it exactly once on drop.
+struct ObjectSecurity {
+    owner: PSID,
+    dacl: *const ACL,
+    _descriptor: LocalSecurity,
+}
+
+impl ObjectSecurity {
+    fn query(file: &File) -> Option<Self> {
+        use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+        let (mut owner, mut dacl, mut descriptor) = (null_mut(), null_mut(), null_mut());
+        // SAFETY: the borrowed handle and every out pointer live through the
+        // call. A failed query allocates nothing. Success transfers one
+        // descriptor, owned at once, that backs the returned SID and DACL.
+        unsafe {
+            let status = GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &raw mut owner,
+                null_mut(),
+                &raw mut dacl,
+                null_mut(),
+                &raw mut descriptor,
+            );
+            if status != ERROR_SUCCESS {
+                return None;
+            }
+            Some(Self {
+                owner,
+                dacl: dacl.cast_const(),
+                _descriptor: LocalSecurity::from_raw(descriptor),
+            })
+        }
+    }
+
+    /// `owner` is the enrolled account SID, live for this call.
+    fn protected(&self, owner: Option<PSID>) -> bool {
+        self.policy(owner).is_some_and(|policy| policy.protected())
+    }
+
+    /// Reads the owner and every DACL entry while the descriptor is live.
+    /// A null owner or DACL, an oversized DACL or an unreadable entry is
+    /// `None`.
+    fn policy(&self, owner: Option<PSID>) -> Option<DaclPolicy> {
+        if self.dacl.is_null() || self.owner.is_null() {
+            return None;
+        }
+        // SAFETY: the owner SID and DACL point into `self`'s descriptor, which
+        // outlives this borrow, and an enrolled `owner` is a live account SID.
+        // GetAce checks each index against AceCount and returns an entry
+        // inside the DACL. Its header is read before the type-specific body.
+        unsafe {
+            let trusted_writer = |sid| {
+                IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                    || IsWellKnownSid(sid, WinLocalSystemSid) != 0
+            };
+            let owner_trusted = owner.is_some_and(|owner| EqualSid(self.owner, owner) != 0)
+                || trusted_writer(self.owner);
+            let count = (*self.dacl).AceCount;
+            if count > MAX_DACL_ENTRIES {
+                return None;
+            }
+            let mut entries = Vec::with_capacity(usize::from(count));
+            for index in 0..u32::from(count) {
                 let mut ace = null_mut();
-                if GetAce(dacl, index, &raw mut ace) == 0 {
-                    return false;
+                if GetAce(self.dacl, index, &raw mut ace) == 0 {
+                    return None;
                 }
-                let header = &*ace.cast::<ACE_HEADER>();
-                match u32::from(header.AceType) {
-                    ACCESS_DENIED_ACE_TYPE => true,
+                entries.push(match u32::from((*ace.cast::<ACE_HEADER>()).AceType) {
+                    ACCESS_DENIED_ACE_TYPE => DaclEntry::Denied,
                     ACCESS_ALLOWED_ACE_TYPE => {
                         let allow = &*ace.cast::<ACCESS_ALLOWED_ACE>();
                         let sid = std::ptr::addr_of!(allow.SidStart).cast_mut().cast();
-                        let readonly = FILE_GENERIC_READ
-                            | FILE_GENERIC_EXECUTE
-                            | GENERIC_READ
-                            | GENERIC_EXECUTE;
-                        allow.Mask & !readonly == 0 || trusted_writer(sid)
+                        DaclEntry::Allowed {
+                            mask: allow.Mask,
+                            trusted: trusted_writer(sid),
+                        }
                     }
-                    _ => false,
-                }
+                    _ => DaclEntry::Unsupported,
+                });
+            }
+            Some(DaclPolicy {
+                owner_trusted,
+                entries,
             })
+        }
+    }
+}
+
+/// One DACL entry, classified while its descriptor was live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DaclEntry {
+    Denied,
+    Allowed { mask: u32, trusted: bool },
+    Unsupported,
+}
+
+impl DaclEntry {
+    fn admitted(self) -> bool {
+        match self {
+            Self::Denied => true,
+            Self::Allowed { mask, trusted } => mask & !READ_ONLY_ACCESS == 0 || trusted,
+            Self::Unsupported => false,
+        }
+    }
+}
+
+/// Untrusted principals cannot change the DACL, delete children or add
+/// entries. The verified `CurrentUser` token and its child have no enabled
+/// administrators group. Same-account tampering is outside this boundary.
+#[derive(Debug)]
+struct DaclPolicy {
+    /// The owner is the enrolled account, Administrators or `LocalSystem`.
+    owner_trusted: bool,
+    entries: Vec<DaclEntry>,
+}
+
+impl DaclPolicy {
+    fn protected(&self) -> bool {
+        self.owner_trusted && self.entries.iter().copied().all(DaclEntry::admitted)
     }
 }
 
@@ -719,78 +790,75 @@ pub(super) mod tests {
         use super::*;
 
         pub(super) struct Sid {
+            raw: String,
             allocation: LocalSid,
         }
 
         impl Sid {
             pub(super) fn parse(text: &str) -> Self {
                 Self {
+                    raw: text.to_owned(),
                     allocation: canonical_sid(text).unwrap(),
                 }
             }
-        }
 
-        pub(super) struct Descriptor(PSECURITY_DESCRIPTOR);
-
-        impl Descriptor {
-            pub(super) fn from_sddl(sddl: &str) -> Self {
-                use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-                let mut descriptor = null_mut();
-                // SAFETY: The terminated SDDL and writable output live through the call.
-                succeeded(unsafe {
-                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                        wide(sddl).as_ptr(),
-                        1,
-                        &raw mut descriptor,
-                        null_mut(),
-                    )
-                })
-                .unwrap();
-                Self(descriptor)
+            pub(super) fn allocation_ptr(&self) -> PSID {
+                self.allocation.0
             }
 
-            pub(super) fn dacl(&self) -> *mut ACL {
-                let (mut present, mut defaulted, mut dacl) = (0, 0, null_mut());
-                // SAFETY: self owns the converted descriptor and all outputs are writable.
-                succeeded(unsafe {
-                    GetSecurityDescriptorDacl(
-                        self.0,
+            /// `dacl` owned by this SID, as `GetSecurityInfo` would report it.
+            pub(super) fn owning(&self, dacl: &str) -> ObjectSecurity {
+                ObjectSecurity::from_sddl(&format!("O:{}{dacl}", self.raw))
+            }
+        }
+
+        impl ObjectSecurity {
+            /// A converted descriptor stands in for the `GetSecurityInfo` one.
+            pub(super) fn from_sddl(sddl: &str) -> Self {
+                use windows_sys::Win32::Security::GetSecurityDescriptorOwner;
+                let descriptor = LocalSecurity::parse(sddl).unwrap();
+                let raw: PSECURITY_DESCRIPTOR = descriptor.as_ptr();
+                let (mut owner, mut dacl) = (null_mut(), null_mut());
+                let (mut present, mut defaulted) = (0, 0);
+                // SAFETY: `descriptor` owns the converted descriptor through both
+                // reads and every output is writable. The SID and DACL point into
+                // it and move with it into the result.
+                unsafe {
+                    succeeded(GetSecurityDescriptorOwner(
+                        raw,
+                        &raw mut owner,
+                        &raw mut defaulted,
+                    ))
+                    .unwrap();
+                    succeeded(GetSecurityDescriptorDacl(
+                        raw,
                         &raw mut present,
                         &raw mut dacl,
                         &raw mut defaulted,
-                    )
-                })
-                .unwrap();
-                dacl
-            }
-
-            pub(super) fn is_protected(&self, actual_owner: &Sid, enrolled_owner: &Sid) -> bool {
-                // SAFETY: Each Sid owns its canonical_sid allocation. A non-null DACL
-                // points into self's converted descriptor. All three borrows stay live.
-                unsafe {
-                    protected_descriptor(
-                        actual_owner.allocation.0,
-                        self.dacl(),
-                        Some(enrolled_owner.allocation.0),
-                    )
+                    ))
+                    .unwrap();
+                }
+                Self {
+                    owner,
+                    dacl: dacl.cast_const(),
+                    _descriptor: descriptor,
                 }
             }
-        }
 
-        impl Drop for Descriptor {
-            fn drop(&mut self) {
-                // SAFETY: from_sddl transferred this LocalAlloc allocation to self.
-                unsafe { LocalFree(self.0) };
+            pub(super) fn is_protected(&self, enrolled_owner: &Sid) -> bool {
+                self.protected(Some(enrolled_owner.allocation_ptr()))
             }
         }
     }
 
-    use acl_fixture::{Descriptor, Sid};
+    use acl_fixture::Sid;
 
     pub(in crate::vm::windows::qualification) fn set_dacl(path: &Path, sddl: &str) {
         use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
-        let descriptor = Descriptor::from_sddl(sddl);
+        let descriptor = ObjectSecurity::from_sddl(sddl);
         assert_eq!(
+            // SAFETY: the terminated path is live and the DACL points into
+            // `descriptor`, which outlives the call.
             unsafe {
                 SetNamedSecurityInfoW(
                     wide(path).as_ptr(),
@@ -798,7 +866,7 @@ pub(super) mod tests {
                     DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                     null_mut(),
                     null_mut(),
-                    descriptor.dacl(),
+                    descriptor.dacl,
                     null_mut(),
                 )
             },
@@ -811,19 +879,22 @@ pub(super) mod tests {
         let owner = Sid::parse("S-1-5-21-1-2-3-1001");
         let foreign = Sid::parse("S-1-5-21-1-2-3-1002");
         let system = Sid::parse("S-1-5-18");
-        let acl = Descriptor::from_sddl(READ_ONLY);
-        assert!(acl.is_protected(&owner, &owner));
-        assert!(acl.is_protected(&system, &owner));
-        assert!(!acl.is_protected(&foreign, &owner));
+        let admins = Sid::parse("S-1-5-32-544");
+        assert!(owner.owning(READ_ONLY).is_protected(&owner));
+        assert!(system.owning(READ_ONLY).is_protected(&owner));
+        assert!(admins.owning(READ_ONLY).is_protected(&owner));
+        assert!(!foreign.owning(READ_ONLY).is_protected(&owner));
+        // A system object has no enrolled owner to match.
+        assert!(system.owning(READ_ONLY).protected(None));
+        assert!(!owner.owning(READ_ONLY).protected(None));
     }
 
     #[test]
     fn directory_policy_refuses_unknown_ace_types() {
         let owner = Sid::parse("S-1-5-21-1-2-3-1001");
-        let acl = Descriptor::from_sddl(
-            "D:P(OD;;GW;a5140930-5512-42d8-aa70-7d472a726228;;WD)(A;;GRGX;;;WD)",
-        );
-        assert!(!acl.is_protected(&owner, &owner));
+        let acl =
+            owner.owning("D:P(OD;;GW;a5140930-5512-42d8-aa70-7d472a726228;;WD)(A;;GRGX;;;WD)");
+        assert!(!acl.is_protected(&owner));
     }
 
     #[test]
@@ -836,9 +907,99 @@ pub(super) mod tests {
             "D:P(D;;GW;;;WD)(A;;GRGW;;;WD)".to_owned(),
             "D:NO_ACCESS_CONTROL".to_owned(),
         ] {
-            let acl = Descriptor::from_sddl(&sddl);
-            assert!(!acl.is_protected(&owner, &owner), "{sddl}");
+            assert!(!owner.owning(&sddl).is_protected(&owner), "{sddl}");
         }
+    }
+
+    #[test]
+    fn directory_policy_reads_the_whole_bounded_dacl_and_needs_an_owner() {
+        let owner = Sid::parse("S-1-5-21-1-2-3-1001");
+        let dacl = |count| format!("D:P{}", "(A;;GRGX;;;WD)".repeat(count));
+        let full = owner.owning(&dacl(usize::from(MAX_DACL_ENTRIES)));
+        let policy = full.policy(Some(owner.allocation_ptr())).unwrap();
+        assert_eq!(policy.entries.len(), usize::from(MAX_DACL_ENTRIES));
+        assert!(policy.protected());
+        let oversized = owner.owning(&dacl(usize::from(MAX_DACL_ENTRIES) + 1));
+        assert!(oversized.policy(Some(owner.allocation_ptr())).is_none());
+        assert!(!oversized.is_protected(&owner));
+        // An empty protected DACL denies everyone, so it admits no writer.
+        assert!(owner.owning("D:P").is_protected(&owner));
+        // A descriptor without an owner is refused even with a read-only DACL.
+        let ownerless = ObjectSecurity::from_sddl(READ_ONLY);
+        assert!(ownerless.policy(Some(owner.allocation_ptr())).is_none());
+        assert!(!ownerless.is_protected(&owner));
+        // Writable trusted entries are classified as trusted, not refused.
+        let entries = owner
+            .owning("D:P(D;;GW;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;GA;;;WD)")
+            .policy(Some(owner.allocation_ptr()))
+            .unwrap()
+            .entries;
+        assert_eq!(entries[0], DaclEntry::Denied);
+        assert!(matches!(
+            entries[1..],
+            [
+                DaclEntry::Allowed { trusted: true, .. },
+                DaclEntry::Allowed { trusted: true, .. },
+                DaclEntry::Allowed { trusted: false, .. },
+            ]
+        ));
+    }
+
+    #[test]
+    fn dacl_entries_admit_denials_reads_and_trusted_writers_only() {
+        let write = windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
+        assert!(DaclEntry::Denied.admitted());
+        assert!(!DaclEntry::Unsupported.admitted());
+        for mask in [
+            0,
+            FILE_GENERIC_READ,
+            GENERIC_READ | GENERIC_EXECUTE,
+            READ_ONLY_ACCESS,
+        ] {
+            for trusted in [false, true] {
+                assert!(DaclEntry::Allowed { mask, trusted }.admitted(), "{mask:#x}");
+            }
+        }
+        for mask in [write, READ_ONLY_ACCESS | 0x4, u32::MAX] {
+            assert!(
+                !DaclEntry::Allowed {
+                    mask,
+                    trusted: false
+                }
+                .admitted(),
+                "{mask:#x}"
+            );
+            assert!(
+                DaclEntry::Allowed {
+                    mask,
+                    trusted: true
+                }
+                .admitted(),
+                "{mask:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn dacl_policy_requires_a_trusted_owner_and_every_entry() {
+        let read = DaclEntry::Allowed {
+            mask: READ_ONLY_ACCESS,
+            trusted: false,
+        };
+        let writer = DaclEntry::Allowed {
+            mask: u32::MAX,
+            trusted: false,
+        };
+        let policy = |owner_trusted, entries: &[DaclEntry]| DaclPolicy {
+            owner_trusted,
+            entries: entries.to_vec(),
+        };
+        assert!(policy(true, &[]).protected());
+        assert!(policy(true, &[DaclEntry::Denied, read]).protected());
+        assert!(!policy(false, &[]).protected());
+        assert!(!policy(false, &[read]).protected());
+        assert!(!policy(true, &[read, writer]).protected());
+        assert!(!policy(true, &[DaclEntry::Unsupported, read]).protected());
     }
 
     #[test]

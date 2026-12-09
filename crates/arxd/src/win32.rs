@@ -393,6 +393,16 @@ impl LocalSecurity {
         Ok(Self(sid))
     }
 
+    /// Takes ownership of an allocation a Win32 query returned, such as the
+    /// descriptor from `GetSecurityInfo`, so it is freed exactly once on drop.
+    ///
+    /// # Safety
+    /// `allocation` is null or a unique `LocalAlloc` pointer that no other
+    /// owner frees.
+    pub(crate) unsafe fn from_raw(allocation: *mut c_void) -> Self {
+        Self(allocation)
+    }
+
     pub(crate) fn as_ptr(&self) -> *mut c_void {
         self.0
     }
@@ -408,7 +418,8 @@ impl LocalSecurity {
 
 impl Drop for LocalSecurity {
     fn drop(&mut self) {
-        // SAFETY: the conversion transferred this unique LocalAlloc pointer.
+        // SAFETY: a conversion or `from_raw` transferred this unique LocalAlloc
+        // pointer, or null, for which `LocalFree` is a documented no-op.
         unsafe { LocalFree(self.0) };
     }
 }
