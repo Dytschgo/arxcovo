@@ -2,23 +2,27 @@
 //! one enrollment journal, operation, original generation and claim, and the
 //! designated cleanup owner. The sweep reads only the ledger rows for that
 //! operation, refuses any row outside the request, and never enumerates other
-//! VMs, static resources, backups or the qualification claim. Removal reuses
-//! the typed `StorageEffects`/`PreparedStorage` release path, and the
-//! tombstone commits only after usage is back at the claim's baseline.
+//! VMs, static resources, backups or the qualification claim. Disposal runs
+//! only through storage's typed release paths, `StorageWriter::recover` and
+//! the `PreparationSession` release fence, and the tombstone commits only
+//! after their canonical disposal receipt is durable.
 #![forbid(unsafe_code)]
 
 use crate::{
-    store::vm::linux_test::{ReleaseOwner, ReleaseRoute},
+    store::vm::linux_test::{self, ReleaseOwner, ReleaseRoute},
     vm::{
         Id, Refusal,
         linux_storage::{
             clone::writer::{
-                Allocation, ClaimAllocation, ClaimScope, CloneLayout, Denied, Presence,
+                Allocation, ClaimScope, CloneLayout, Denied, StorageWriter, load_claim, receipt,
             },
-            preparation::PreparedStorage,
+            preparation::{PreparationSession, PreparedStorage},
         },
+        template::linux_prepare::recovery::{InterruptedSlot, recover_interrupted},
     },
 };
+use anyhow::ensure;
+use std::path::Path;
 
 const UNCONFIRMED: Denied = Denied(Refusal::CleanupUnconfirmed);
 
@@ -86,7 +90,7 @@ pub(in crate::vm::linux_storage) trait CleanupLedger {
     fn candidates(&self, journal: [u8; 32], operation: Id) -> Result<Vec<Candidate>, Denied>;
 
     /// Commit the tombstone and cleanup activity for the exact target. Called
-    /// only after the claim's usage is verified back at its baseline.
+    /// only after the canonical disposal receipt for the claim is durable.
     fn commit(
         &self,
         target: &Candidate,
@@ -101,7 +105,7 @@ pub(in crate::vm::linux_storage) enum Outcome {
     Nothing,
     /// The tombstone was already committed by an earlier sweep.
     AlreadySettled,
-    /// Removed, verified at baseline, and committed with this activity.
+    /// Disposed through the canonical path and committed with this activity.
     Settled(i64),
 }
 
@@ -109,7 +113,8 @@ pub(in crate::vm::linux_storage) enum Outcome {
 pub(in crate::vm::linux_storage) enum Halt {
     /// Refused before any storage effect.
     Refused,
-    /// A storage effect may have run. The charge stays held, uncommitted.
+    /// The canonical release path ran and did not settle. The charge stays
+    /// held and no tombstone is committed.
     Retained,
 }
 
@@ -141,18 +146,25 @@ pub(in crate::vm::linux_storage) fn select(
     Ok(matched)
 }
 
-const ZERO: ClaimAllocation = ClaimAllocation {
-    live_objects: 0,
-    charged_bytes: 0,
-};
-
-/// Run one scoped sweep through the typed release path.
+/// Run one scoped sweep. The sweep removes nothing itself: a flat claim is
+/// disposed only by `StorageWriter::recover`, which checks the current
+/// epoch, the journaled object identity and the designated owner and
+/// journals durable disposal intent before its single native removal; a
+/// prepared claim only through its `PreparationSession` release fence and
+/// the checkpointed preparation recovery. The tombstone follows the
+/// canonical disposal receipt.
 pub(in crate::vm::linux_storage) fn sweep<G: PreparedStorage>(
     request: &CleanupRequest,
     ledger: &dyn CleanupLedger,
-    effects: &mut G,
+    writer: &mut StorageWriter<'_, G>,
+    preparation_root: &Path,
+    now: i64,
 ) -> Result<Outcome, Halt> {
     request.check().map_err(|_| Halt::Refused)?;
+    let journal = writer.enrollment.journal_binding();
+    if request.journal != journal {
+        return Err(Halt::Refused);
+    }
     let rows = ledger
         .candidates(request.journal, request.operation)
         .map_err(|_| Halt::Refused)?;
@@ -162,34 +174,19 @@ pub(in crate::vm::linux_storage) fn sweep<G: PreparedStorage>(
     if target.settled {
         return Ok(Outcome::AlreadySettled);
     }
-    let (allocation, scope, owner) = (target.allocation, target.scope, request.owner);
-    effects
-        .check_scope(allocation, scope)
-        .and_then(|()| effects.check_released(allocation, scope))
-        .map_err(|_| Halt::Refused)?;
-    match target.layout {
-        CloneLayout::Flat => dispose_flat(effects, allocation, scope, owner)?,
-        CloneLayout::Prepared => {
-            // The preparation session's own released fence removes members.
-            // The sweep only confirms the slot is gone and its parent synced.
-            effects
-                .verify_release_owner(allocation, scope, owner)
-                .map_err(|_| Halt::Refused)?;
-            effects
-                .sync_preparation_absence(allocation, scope)
-                .map_err(|_| Halt::Retained)?;
-        }
+    let allocation = target.allocation;
+    if !admit(writer, &target, request.owner).map_err(|_| Halt::Refused)? {
+        release(writer, target.layout, allocation, preparation_root, now)?;
     }
-    effects
-        .sync_parent(allocation, scope)
+    let settled = writer
+        .store
+        .read_only(|db| receipt(db, allocation, journal))
         .map_err(|_| Halt::Retained)?;
-    if effects.presence(allocation, scope).ok() != Some(Presence::Absent)
-        || effects.observe_allocation(allocation, scope).ok() != Some(ZERO)
-    {
+    if !settled {
         return Err(Halt::Retained);
     }
     let activity = ledger
-        .commit(&target, owner, request.trigger)
+        .commit(&target, request.owner, request.trigger)
         .map_err(|_| Halt::Retained)?;
     if activity <= 0 {
         return Err(Halt::Retained);
@@ -197,36 +194,72 @@ pub(in crate::vm::linux_storage) fn sweep<G: PreparedStorage>(
     Ok(Outcome::Settled(activity))
 }
 
-fn dispose_flat<G: PreparedStorage>(
-    effects: &mut G,
-    allocation: Allocation,
-    scope: ClaimScope,
+/// Check the selected row against the writer's own journal before any
+/// effect: the current writer epoch and live guard, the journaled claim,
+/// scope and layout, and the designated cleanup owner. Returns whether the
+/// canonical disposal receipt is already durable.
+fn admit<G: PreparedStorage>(
+    writer: &StorageWriter<'_, G>,
+    target: &Candidate,
     owner: ReleaseOwner,
-) -> Result<(), Halt> {
-    effects
-        .verify_disposal_owner(allocation, scope, owner)
-        .map_err(|_| Halt::Refused)?;
-    let usage = effects
-        .observe_allocation(allocation, scope)
-        .map_err(|_| Halt::Refused)?;
-    match effects
-        .presence(allocation, scope)
-        .map_err(|_| Halt::Refused)?
-    {
-        Presence::Owned(found, bytes)
-            if usage.live_objects == 1 && usage.charged_bytes == bytes =>
-        {
-            effects
-                .remove(allocation, scope, found, owner)
-                .map_err(|_| Halt::Retained)
+) -> anyhow::Result<bool> {
+    let (allocation, scope) = (target.allocation, target.scope);
+    let journal = writer.enrollment.journal_binding();
+    writer.store.read_only(|db| {
+        // A writer replaced by a later acquisition, or a superseded guard,
+        // stops here before any storage effect.
+        writer.check_in(db, writer.epoch())?;
+        if receipt(db, allocation, journal)? {
+            return Ok(true);
         }
-        Presence::Absent if usage == ZERO => Ok(()),
-        // A foreign name, a hidden charge or a mismatched count is never
-        // guessed away; the charge stays with its owning scope.
-        _ => Err(Halt::Refused),
+        let held = load_claim(db, allocation, journal)?;
+        let layout = match held.state.as_str() {
+            "pending" | "identified" | "linking" | "active" => CloneLayout::Flat,
+            "preparing" | "prepared" => CloneLayout::Prepared,
+            _ => return Err(UNCONFIRMED.into()),
+        };
+        ensure!(
+            held.scope == scope
+                && layout == target.layout
+                && linux_test::disposal_owner(db, allocation.operation, scope.id)? == Some(owner),
+            UNCONFIRMED
+        );
+        writer.guard.check_scope(allocation, scope)?;
+        writer.guard.check_released(allocation, scope)?;
+        Ok(false)
+    })
+}
+
+fn release<G: PreparedStorage>(
+    writer: &mut StorageWriter<'_, G>,
+    layout: CloneLayout,
+    allocation: Allocation,
+    preparation_root: &Path,
+    now: i64,
+) -> Result<(), Halt> {
+    match layout {
+        CloneLayout::Flat => writer.recover(allocation, now).map_err(|_| Halt::Retained),
+        CloneLayout::Prepared => {
+            // The fence pins the owner and journals each disposal step before
+            // the recovery unlinks that exact checkpointed member.
+            let session = PreparationSession::new(writer, allocation, now);
+            match recover_interrupted(preparation_root, session.key(), &session) {
+                InterruptedSlot::Cleared => Ok(()),
+                InterruptedSlot::Unattributed | InterruptedSlot::ChargedQuarantine => {
+                    Err(Halt::Retained)
+                }
+            }
+        }
     }
 }
 
+#[cfg(test)]
+#[path = "sweep/fixture.rs"]
+pub(in crate::vm::linux_storage) mod fixture;
+
+#[cfg(test)]
+#[path = "sweep/model.rs"]
+mod model;
 #[cfg(test)]
 #[path = "sweep/tests.rs"]
 mod tests;

@@ -1,541 +1,300 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::vm::Refusal;
-use std::{
-    cell::{Cell, RefCell},
-    collections::HashMap,
-    rc::Rc,
+use crate::vm::{
+    Refusal,
+    linux_storage::{
+        clone::writer::CloneLayout,
+        native::sweep::fixture::{DISK, Fixture, HEADROOM, Model, NOW, scope_of},
+    },
 };
+use std::cell::Cell;
 
 const DENIED: Denied = Denied(Refusal::CleanupUnconfirmed);
+const UID: u32 = 1000;
+const CHARGE: u64 = 8192;
 
-/// One claim in the typed-effects model.
-#[derive(Clone, Copy, Debug)]
-pub(in crate::vm::linux_storage) struct Claim {
-    pub(in crate::vm::linux_storage) allocation: Allocation,
-    pub(in crate::vm::linux_storage) named: Option<(ObjectIdentity, u64)>,
-    pub(in crate::vm::linux_storage) unlinked: u64,
-    /// A prepared slot directory still present in the claim.
-    pub(in crate::vm::linux_storage) slot: bool,
-    pub(in crate::vm::linux_storage) released: bool,
-    pub(in crate::vm::linux_storage) owner: Option<ReleaseOwner>,
+/// The supervisor journal's readback of the committed writer epoch.
+struct Supervisor<'m> {
+    model: &'m Model,
+    owner: Cell<u32>,
+    /// Keep answering with the first stamp observed: a stale readback.
+    frozen: Cell<bool>,
+    seen: Cell<Option<WriterStamp>>,
 }
 
-impl Claim {
-    pub(in crate::vm::linux_storage) fn empty(allocation: Allocation, owner: ReleaseOwner) -> Self {
+impl<'m> Supervisor<'m> {
+    fn new(model: &'m Model) -> Self {
         Self {
-            allocation,
-            named: None,
-            unlinked: 0,
-            slot: false,
-            released: true,
-            owner: Some(owner),
+            model,
+            owner: Cell::new(UID),
+            frozen: Cell::new(false),
+            seen: Cell::new(None),
         }
     }
 }
 
-pub(in crate::vm::linux_storage) struct Staged {
-    count: Rc<Cell<u64>>,
-    leak: bool,
-}
-
-impl Drop for Staged {
-    fn drop(&mut self) {
-        if !self.leak {
-            self.count.set(self.count.get() - 1);
-        }
-    }
-}
-
-/// A typed `StorageEffects` model: anonymous staged objects are charged
-/// until their descriptor closes, named objects until removed, and every
-/// call is recorded with the scope it touched.
-pub(in crate::vm::linux_storage) struct Disk {
-    pub(in crate::vm::linux_storage) claims: RefCell<HashMap<Id, Claim>>,
-    pub(in crate::vm::linux_storage) touched: RefCell<Vec<(&'static str, Id)>>,
-    pub(in crate::vm::linux_storage) failing: RefCell<Vec<&'static str>>,
-    /// Remaining `(bytes, objects)` headroom above the baseline.
-    pub(in crate::vm::linux_storage) headroom: Cell<(u64, u64)>,
-    pub(in crate::vm::linux_storage) enforce: Cell<bool>,
-    pub(in crate::vm::linux_storage) leak_staged: Cell<bool>,
-    pub(in crate::vm::linux_storage) keep_unlinked: Cell<bool>,
-    pub(in crate::vm::linux_storage) foreign_publish: Cell<bool>,
-    staged: Rc<Cell<u64>>,
-    next: Cell<u8>,
-}
-
-impl Disk {
-    pub(in crate::vm::linux_storage) fn new(headroom: (u64, u64)) -> Self {
-        Self {
-            claims: RefCell::new(HashMap::new()),
-            touched: RefCell::new(Vec::new()),
-            failing: RefCell::new(Vec::new()),
-            headroom: Cell::new(headroom),
-            enforce: Cell::new(true),
-            leak_staged: Cell::new(false),
-            keep_unlinked: Cell::new(false),
-            foreign_publish: Cell::new(false),
-            staged: Rc::new(Cell::new(0)),
-            next: Cell::new(1),
-        }
-    }
-
-    pub(in crate::vm::linux_storage) fn insert(&self, scope: ClaimScope, claim: Claim) {
-        self.claims.borrow_mut().insert(scope.id, claim);
-    }
-
-    pub(in crate::vm::linux_storage) fn claim(&self, scope: Id) -> Option<Claim> {
-        self.claims.borrow().get(&scope).copied()
-    }
-
-    pub(in crate::vm::linux_storage) fn scopes_touched(&self) -> Vec<Id> {
-        let mut scopes: Vec<Id> = self.touched.borrow().iter().map(|&(_, id)| id).collect();
-        scopes.sort_unstable();
-        scopes.dedup();
-        scopes
-    }
-
-    fn op(&self, name: &'static str, scope: Id) -> Result<(), Denied> {
-        self.touched.borrow_mut().push((name, scope));
-        if self.failing.borrow().contains(&name) {
-            return Err(DENIED);
-        }
-        Ok(())
-    }
-
-    pub(in crate::vm::linux_storage) fn with<T>(
-        &self,
-        name: &'static str,
-        allocation: Allocation,
-        scope: ClaimScope,
-        change: impl FnOnce(&mut Claim) -> Result<T, Denied>,
-    ) -> Result<T, Denied> {
-        self.op(name, scope.id)?;
-        let mut claims = self.claims.borrow_mut();
-        let claim = claims.get_mut(&scope.id).ok_or(DENIED)?;
-        if claim.allocation != allocation {
-            return Err(DENIED);
-        }
-        change(claim)
-    }
-}
-
-impl StorageEffects for Disk {
-    type Staged = Staged;
-
-    fn check(&self, _: [u8; 32]) -> Result<(), Denied> {
-        Ok(())
-    }
-
-    fn stage_empty(&mut self, scope: ClaimScope) -> Result<(Staged, ObjectIdentity), Denied> {
-        self.op("stage", scope.id)?;
-        if !self.claims.borrow().contains_key(&scope.id) {
-            return Err(DENIED);
-        }
-        self.staged.set(self.staged.get() + 1);
-        let id = self.next.get();
-        self.next
-            .set(id.checked_add(1).expect("a few staged objects per test"));
-        let staged = Staged {
-            count: Rc::clone(&self.staged),
-            leak: self.leak_staged.get(),
-        };
-        Ok((staged, ObjectIdentity([id; 16])))
-    }
-
-    fn publish(
-        &mut self,
-        allocation: Allocation,
-        scope: ClaimScope,
-        staged: Staged,
-        identity: ObjectIdentity,
-    ) -> Result<(), Denied> {
-        let foreign = self.foreign_publish.get();
-        self.with("publish", allocation, scope, |claim| {
-            if claim.named.is_some() {
-                return Err(DENIED);
-            }
-            let named = if foreign {
-                ObjectIdentity([0xee; 16])
-            } else {
-                identity
-            };
-            claim.named = Some((named, 0));
-            Ok(())
-        })?;
-        drop(staged);
-        Ok(())
-    }
-
-    fn write(
-        &mut self,
-        allocation: Allocation,
-        scope: ClaimScope,
-        identity: ObjectIdentity,
-        data: &[u8],
-    ) -> Result<(), Denied> {
-        let blocks = u64::try_from(data.len()).unwrap().div_ceil(4096) * 4096;
-        self.with("write", allocation, scope, |claim| match &mut claim.named {
-            Some((found, bytes)) if *found == identity => {
-                *bytes += blocks;
-                Ok(())
-            }
-            _ => Err(DENIED),
-        })
-    }
-
-    fn check_admission(&self) -> Result<(), Denied> {
-        Err(DENIED)
-    }
-
-    fn bind_reservation(&self, _: WriterEpoch, _: Allocation) -> Result<(), Denied> {
-        Err(DENIED)
-    }
-
-    fn check_headroom(&self, bytes: u64, objects: u64) -> Result<(), Denied> {
-        self.op("headroom", [0; 16])?;
-        let (free_bytes, free_objects) = self.headroom.get();
-        if self.enforce.get() && (bytes > free_bytes || objects > free_objects) {
-            return Err(DENIED);
-        }
-        Ok(())
-    }
-
-    fn check_empty_plan(&self, _: ClaimScope) -> Result<(), Denied> {
-        Err(DENIED)
-    }
-
-    fn select_scope(&self, _: Allocation) -> Result<ClaimScope, Denied> {
-        Err(DENIED)
-    }
-
-    fn check_scope(&self, allocation: Allocation, scope: ClaimScope) -> Result<(), Denied> {
-        self.with("scope", allocation, scope, |_| Ok(()))
-    }
-
-    fn check_released(&self, allocation: Allocation, scope: ClaimScope) -> Result<(), Denied> {
-        self.with("released", allocation, scope, |claim| {
-            claim.released.then_some(()).ok_or(DENIED)
-        })
-    }
-
-    fn presence(&self, allocation: Allocation, scope: ClaimScope) -> Result<Presence, Denied> {
-        self.with("presence", allocation, scope, |claim| {
-            Ok(claim
-                .named
-                .map_or(Presence::Absent, |(id, bytes)| Presence::Owned(id, bytes)))
-        })
-    }
-
-    fn observe_allocation(
-        &self,
-        allocation: Allocation,
-        scope: ClaimScope,
-    ) -> Result<ClaimAllocation, Denied> {
-        let staged = self.staged.get();
-        self.with("observe", allocation, scope, |claim| {
-            if !claim.released {
-                return Err(DENIED);
-            }
-            let named = claim.named.map_or(0, |(_, bytes)| bytes);
-            Ok(ClaimAllocation {
-                live_objects: staged + u64::from(claim.named.is_some()) + u64::from(claim.slot),
-                charged_bytes: named + claim.unlinked,
-            })
-        })
-    }
-
-    fn remove(
-        &mut self,
-        allocation: Allocation,
-        scope: ClaimScope,
-        expected: ObjectIdentity,
-        owner: ReleaseOwner,
-    ) -> Result<(), Denied> {
-        let keep = self.keep_unlinked.get();
-        self.with("remove", allocation, scope, |claim| match claim.named {
-            Some((found, bytes))
-                if found == expected && claim.released && claim.owner == Some(owner) =>
-            {
-                claim.named = None;
-                if keep {
-                    claim.unlinked += bytes;
-                }
-                Ok(())
-            }
-            _ => Err(DENIED),
-        })
-    }
-
-    fn verify_disposal_owner(
-        &self,
-        allocation: Allocation,
-        scope: ClaimScope,
-        owner: ReleaseOwner,
-    ) -> Result<(), Denied> {
-        self.with("disposal-owner", allocation, scope, |claim| {
-            (claim.owner == Some(owner)).then_some(()).ok_or(DENIED)
-        })
-    }
-
-    fn sync_parent(&self, allocation: Allocation, scope: ClaimScope) -> Result<(), Denied> {
-        self.with("sync", allocation, scope, |_| Ok(()))
-    }
-}
-
-const OWNER: ReleaseOwner = ReleaseOwner {
-    activity: 61,
-    route: ReleaseRoute::Staging,
-    boot: None,
-};
-
-fn plan() -> ProbePlan {
-    ProbePlan {
-        designated: [51; 16],
-        claim: Allocation {
-            operation: [52; 16],
-            generation: [53; 16],
-            activity: 54,
-            vars: [55; 16],
-            key: [56; 16],
-        },
-        scope: ClaimScope {
-            id: [51; 16],
-            gid: 1030,
-            anchor: [57; 16],
-            baseline_objects: 1,
-            baseline_bytes: 4096,
-        },
-        limits: QuotaLimits {
-            objects: 5,
-            bytes: 16_384,
-        },
-        owner: 1000,
-        prior_epoch: 3,
-        charge_bytes: 8192,
-        over_budget_bytes: 12_289,
-        cleanup: OWNER,
-    }
-}
-
-fn disk(plan: &ProbePlan) -> Disk {
-    let disk = Disk::new((12_288, 4));
-    disk.insert(plan.scope, Claim::empty(plan.claim, OWNER));
-    disk
-}
-
-struct Custody {
-    stamps: RefCell<Vec<WriterStamp>>,
-    cleanup: Cell<CleanupState>,
-}
-
-const STAMP: WriterStamp = WriterStamp {
-    owner: 1000,
-    epoch: WriterEpoch {
-        binding: [10; 32],
-        number: 4,
-    },
-    lease: [41; 16],
-};
-
-impl Custody {
-    fn steady() -> Self {
-        Self {
-            stamps: RefCell::new(Vec::new()),
-            cleanup: Cell::new(CleanupState::Settled(OWNER.activity)),
-        }
-    }
-}
-
-impl ProbeCustody for Custody {
-    /// Returns queued stamps first, then the steady stamp.
+impl ProbeCustody for Supervisor<'_> {
     fn stamp(&self) -> Result<WriterStamp, Denied> {
-        let mut queued = self.stamps.borrow_mut();
-        Ok(if queued.is_empty() {
-            STAMP
-        } else {
-            queued.remove(0)
-        })
-    }
-
-    fn cleanup(&self, owner: ReleaseOwner) -> Result<CleanupState, Denied> {
-        if owner != OWNER {
-            return Err(DENIED);
+        if self.frozen.get()
+            && let Some(seen) = self.seen.get()
+        {
+            return Ok(seen);
         }
-        Ok(self.cleanup.get())
+        let epoch = self.model.writer_epoch().ok_or(DENIED)?;
+        let stamp = WriterStamp {
+            owner: self.owner.get(),
+            epoch,
+            lease: [u8::try_from(epoch.number).unwrap(); 16],
+        };
+        self.seen.set(Some(stamp));
+        Ok(stamp)
     }
+}
+
+/// Reserve the designated qualification claim through the shared VM
+/// admission, then describe it as the host manifest would.
+fn reserved(f: &Fixture) -> ProbePlan {
+    let writer = f.writer();
+    let claim = f.reserve(&writer, CloneLayout::Flat).allocation();
+    let prior_epoch = writer.epoch().number;
+    drop(writer);
+    f.model.calls.borrow_mut().clear();
+    f.model.headroom_requests.borrow_mut().clear();
+    let scope = scope_of(claim);
+    ProbePlan {
+        designated: scope.id,
+        claim,
+        scope,
+        limits: QuotaLimits {
+            objects: scope.baseline_objects + HEADROOM.1,
+            bytes: scope.baseline_bytes + HEADROOM.0,
+        },
+        owner: UID,
+        prior_epoch,
+        claim_bytes: DISK.total().unwrap(),
+        charge_bytes: CHARGE,
+        over_budget_bytes: HEADROOM.0 + 4096,
+    }
+}
+
+fn probe(f: &Fixture, plan: &ProbePlan, supervisor: &Supervisor<'_>) -> Result<Lh03, ProbeFailure> {
+    let custody = &f.model;
+    let storage = ProbeStorage {
+        store: f.store(),
+        enrollment: &f.enrollment,
+        held: &f.workspace,
+        custody: &custody,
+    };
+    run(plan, &storage, supervisor, NOW)
+}
+
+fn ops(model: &Model) -> Vec<&'static str> {
+    model.calls.borrow().iter().map(|&(op, _)| op).collect()
+}
+
+/// Nothing staged, journaled or removed.
+fn nothing_allocated(f: &Fixture, plan: &ProbePlan) {
+    assert!(!ops(&f.model).contains(&"stage"));
+    assert_eq!(f.journal_row().0, 0);
+    assert!(f.model.named.get().is_none() && f.model.removals.borrow().is_empty());
+    assert!(!f.receipt(plan.claim));
+}
+
+/// The charge stays journaled and held; no receipt is issued.
+fn charge_retained(f: &Fixture, plan: &ProbePlan) {
+    assert_eq!(f.journal_row().0, 1);
+    assert!(!f.receipt(plan.claim));
 }
 
 #[test]
-fn a_clean_probe_issues_lh03_only_after_returning_to_the_baseline() {
-    let plan = plan();
-    let mut disk = disk(&plan);
-    let receipt = run(&plan, &mut disk, &Custody::steady()).unwrap();
+fn a_clean_probe_issues_lh03_only_after_recovering_the_reopened_claim() {
+    let f = Fixture::new();
+    let plan = reserved(&f);
+    let supervisor = Supervisor::new(&f.model);
+    let receipt = probe(&f, &plan, &supervisor).unwrap();
     assert_eq!(receipt.claim(), (plan.claim, plan.scope));
-    assert_eq!(receipt.writer(), STAMP);
-    assert_eq!(receipt.cleanup_activity(), OWNER.activity);
-    let (charged, refused) = receipt.charges();
-    assert_eq!(charged.live_objects, 1);
-    assert_eq!(charged.charged_bytes, 8192);
-    assert_eq!(refused, 12_289);
-    let claim = disk.claim(plan.scope.id).unwrap();
-    assert_eq!((claim.named, claim.unlinked), (None, 0));
-    // Only the designated claim and the scope-free headroom query.
-    assert_eq!(disk.scopes_touched(), vec![[0; 16], plan.scope.id]);
-    let ops: Vec<_> = disk.touched.borrow().iter().map(|&(op, _)| op).collect();
-    for (step, op) in ["stage", "publish", "write", "remove", "sync"]
-        .into_iter()
-        .enumerate()
-    {
-        assert!(ops.contains(&op), "missing step {step}: {op}");
-    }
-    // The refusal was a reservation request only: no write ever exceeded
-    // the predeclared bounded charge.
-    assert_eq!(ops.iter().filter(|&&op| op == "write").count(), 1);
+
+    // The interrupted writer was replaced by a strictly later epoch of the
+    // same binding, held by the installing owner.
+    let (opened, reopened) = receipt.writers();
+    assert_eq!(opened.number, plan.prior_epoch + 1);
+    assert_eq!(reopened.epoch.number, opened.number + 1);
+    assert_eq!(reopened.epoch.binding, opened.binding);
+    assert_eq!(reopened.owner, UID);
+
+    // The staged unlinked inode was charged while open, and the written
+    // delayed-allocation bytes were still charged after reopening.
+    let held = ClaimAllocation {
+        live_objects: 1,
+        charged_bytes: CHARGE,
+    };
+    let unlinked = ClaimAllocation {
+        live_objects: 1,
+        charged_bytes: 0,
+    };
+    assert_eq!(receipt.interrupted(), [unlinked, held]);
+    assert_eq!(receipt.charges(), (held, plan.over_budget_bytes));
+
+    // Disposal ran once, only after the journal named this owner and object.
+    let removals = f.model.removals.borrow();
+    assert_eq!(removals.len(), 1);
+    assert_eq!(removals[0].1.activity, receipt.cleanup_activity());
+    assert!(f.receipt(plan.claim));
+    assert_eq!(f.journal_row().0, 0);
+    assert!(f.model.named.get().is_none());
+    assert_eq!(f.model.unlinked.get(), 0);
+
+    // The oversized request was refused by the limit and again by the
+    // writer's reservation plan; only the bounded charge was ever written.
+    assert_eq!(
+        *f.model.headroom_requests.borrow(),
+        vec![
+            plan.claim_bytes,
+            plan.over_budget_bytes,
+            plan.over_budget_bytes,
+            plan.claim_bytes
+        ]
+    );
+    let calls = ops(&f.model);
+    assert_eq!(calls.iter().filter(|&&op| op == "write").count(), 1);
+    assert_eq!(calls.iter().filter(|&&op| op == "stage").count(), 1);
+    assert!(calls.contains(&"sync"));
+    assert_eq!(f.model.scopes_touched(), vec![[0; 16], plan.scope.id]);
 }
 
 #[test]
 fn malformed_or_undesignated_plans_are_refused_before_any_effect() {
-    let base = plan();
-    let mut designated_elsewhere = base;
-    designated_elsewhere.designated = [99; 16];
-    let mut unbounded = base;
-    unbounded.charge_bytes = MAX_PROBE_BYTES + 4096;
-    let mut unaligned = base;
-    unaligned.charge_bytes = 4095;
-    let mut admissible = base;
-    admissible.over_budget_bytes = 12_288;
-    let mut fill = base;
-    fill.over_budget_bytes = INNER_CEILING + 1;
-    let mut stop_owner = base;
-    stop_owner.cleanup.route = ReleaseRoute::Stop;
-    let mut no_owner = base;
-    no_owner.owner = 0;
-    for bad in [
-        designated_elsewhere,
-        unbounded,
-        unaligned,
-        admissible,
-        fill,
-        stop_owner,
-        no_owner,
-    ] {
-        let mut disk = disk(&base);
+    let f = Fixture::new();
+    let base = reserved(&f);
+    let headroom = HEADROOM.0;
+    let mut bad = Vec::new();
+    let changes: [fn(&mut ProbePlan); 6] = [
+        |plan| plan.designated = [99; 16],
+        |plan| plan.charge_bytes = MAX_PROBE_BYTES + 4096,
+        |plan| plan.charge_bytes = 4095,
+        |plan| plan.owner = 0,
+        |plan| plan.claim_bytes = CHARGE - 4096,
+        |plan| plan.over_budget_bytes = INNER_CEILING + 1,
+    ];
+    for change in changes {
+        let mut plan = base;
+        change(&mut plan);
+        bad.push(plan);
+    }
+    bad.push(ProbePlan {
+        over_budget_bytes: headroom,
+        ..base
+    });
+    bad.push(ProbePlan {
+        claim_bytes: headroom + 4096,
+        ..base
+    });
+    let before = f.model.writer_epoch();
+    let supervisor = Supervisor::new(&f.model);
+    for plan in bad {
         assert_eq!(
-            run(&bad, &mut disk, &Custody::steady()),
+            probe(&f, &plan, &supervisor),
             Err(ProbeFailure::Refused(Step::Plan))
         );
-        assert!(disk.touched.borrow().is_empty());
+        assert!(f.model.calls.borrow().is_empty());
+        assert_eq!(f.model.writer_epoch(), before);
     }
 }
 
 #[test]
-fn an_unenforced_limit_or_stale_writer_fails_without_any_allocation() {
-    let plan = plan();
-    let mut disk = disk(&plan);
-    disk.enforce.set(false);
+fn an_unenforced_limit_a_stale_journal_or_another_owner_allocates_nothing() {
+    let f = Fixture::new();
+    let plan = reserved(&f);
+    let supervisor = Supervisor::new(&f.model);
+    f.model.unenforced.set(true);
     assert_eq!(
-        run(&plan, &mut disk, &Custody::steady()),
+        probe(&f, &plan, &supervisor),
         Err(ProbeFailure::Refused(Step::OverBudget))
     );
-    assert!(!disk.touched.borrow().iter().any(|&(op, _)| op == "stage"));
+    nothing_allocated(&f, &plan);
+    f.model.unenforced.set(false);
 
-    let mut disk = self::disk(&plan);
-    let custody = Custody::steady();
-    custody.stamps.borrow_mut().push(WriterStamp {
-        epoch: WriterEpoch {
-            number: 2,
-            ..STAMP.epoch
-        },
-        ..STAMP
-    });
+    // The writer journal must advance past the last recorded epoch.
+    let current = f.model.writer_epoch().unwrap().number;
+    let rolled_back = ProbePlan {
+        prior_epoch: current + 1,
+        ..plan
+    };
     assert_eq!(
-        run(&plan, &mut disk, &custody),
+        probe(&f, &rolled_back, &supervisor),
         Err(ProbeFailure::Refused(Step::Writer))
     );
-    let custody = Custody::steady();
-    custody.stamps.borrow_mut().push(WriterStamp {
-        owner: 1001,
-        ..STAMP
-    });
+    supervisor.owner.set(UID + 1);
     assert_eq!(
-        run(&plan, &mut disk, &custody),
+        probe(&f, &plan, &supervisor),
         Err(ProbeFailure::Refused(Step::Writer))
     );
-    assert!(disk.touched.borrow().is_empty());
+    nothing_allocated(&f, &plan);
+
+    // The same reserved claim still qualifies once every check holds.
+    supervisor.owner.set(UID);
+    assert!(probe(&f, &plan, &supervisor).is_ok());
+    assert!(f.receipt(plan.claim));
+}
+
+#[test]
+fn a_reopened_writer_must_be_read_back_at_its_later_epoch() {
+    let f = Fixture::new();
+    let plan = reserved(&f);
+    let supervisor = Supervisor::new(&f.model);
+    supervisor.frozen.set(true);
+    assert_eq!(
+        probe(&f, &plan, &supervisor),
+        Err(ProbeFailure::Retained(Step::Reopen))
+    );
+    charge_retained(&f, &plan);
+    let named = f.model.named.get().unwrap();
+    assert_eq!(named.reserved, CHARGE);
+    assert!(f.model.removals.borrow().is_empty());
+
+    // The retained claim is still recoverable by a later attended writer.
+    let mut writer = f.writer();
+    writer.recover(plan.claim, NOW).unwrap();
+    assert!(f.receipt(plan.claim));
+    assert_eq!(f.model.removals.borrow().len(), 1);
 }
 
 #[test]
 fn ambiguous_cleanup_retains_the_charge_and_withholds_the_receipt() {
-    let plan = plan();
-    for state in [
-        CleanupState::Pending,
-        CleanupState::Unknown,
-        CleanupState::Settled(62),
-    ] {
-        let mut disk = disk(&plan);
-        let custody = Custody::steady();
-        custody.cleanup.set(state);
-        assert_eq!(
-            run(&plan, &mut disk, &custody),
-            Err(ProbeFailure::Retained(Step::Cleanup))
-        );
-    }
-
-    let mut disk = disk(&plan);
-    disk.keep_unlinked.set(true);
+    let f = Fixture::new();
+    let plan = reserved(&f);
+    let supervisor = Supervisor::new(&f.model);
+    // The leaf is unlinked, but a leaked descriptor keeps its bytes charged.
+    f.model.keep_unlinked.set(true);
     assert_eq!(
-        run(&plan, &mut disk, &Custody::steady()),
-        Err(ProbeFailure::Retained(Step::Baseline))
-    );
-    assert_eq!(disk.claim(plan.scope.id).unwrap().unlinked, 8192);
-
-    let mut disk = self::disk(&plan);
-    disk.failing.borrow_mut().push("sync");
-    assert_eq!(
-        run(&plan, &mut disk, &Custody::steady()),
+        probe(&f, &plan, &supervisor),
         Err(ProbeFailure::Retained(Step::Cleanup))
     );
-}
+    charge_retained(&f, &plan);
+    assert_eq!(f.model.unlinked.get(), CHARGE);
+    assert_eq!(f.journal_row(), (1, true, true));
 
-#[test]
-fn interrupted_staging_must_release_its_unlinked_charge_on_reopen() {
-    let plan = plan();
-    let mut disk = disk(&plan);
-    disk.leak_staged.set(true);
+    let f = Fixture::new();
+    let plan = reserved(&f);
+    let supervisor = Supervisor::new(&f.model);
+    f.model.failing.borrow_mut().push("sync");
     assert_eq!(
-        run(&plan, &mut disk, &Custody::steady()),
-        Err(ProbeFailure::Retained(Step::Reopen))
+        probe(&f, &plan, &supervisor),
+        Err(ProbeFailure::Retained(Step::Cleanup))
     );
-    assert!(!disk.touched.borrow().iter().any(|&(op, _)| op == "publish"));
-}
+    charge_retained(&f, &plan);
+    assert_eq!(f.model.removals.borrow().len(), 1);
 
-#[test]
-fn recovery_must_reopen_the_exact_same_object_and_writer() {
-    let plan = plan();
-    let mut disk = disk(&plan);
-    disk.foreign_publish.set(true);
+    // A different inode behind the published name is never disposed.
+    let f = Fixture::new();
+    let plan = reserved(&f);
+    let supervisor = Supervisor::new(&f.model);
+    f.model.substitute.set(true);
     assert_eq!(
-        run(&plan, &mut disk, &Custody::steady()),
-        Err(ProbeFailure::Retained(Step::Recovery))
+        probe(&f, &plan, &supervisor),
+        Err(ProbeFailure::Retained(Step::Staging))
     );
-    assert!(!disk.touched.borrow().iter().any(|&(op, _)| op == "remove"));
-
-    let mut disk = self::disk(&plan);
-    let custody = Custody::steady();
-    custody.stamps.borrow_mut().extend([
-        STAMP,
-        WriterStamp {
-            epoch: WriterEpoch {
-                number: 5,
-                ..STAMP.epoch
-            },
-            ..STAMP
-        },
-    ]);
-    assert_eq!(
-        run(&plan, &mut disk, &custody),
-        Err(ProbeFailure::Retained(Step::Writer))
-    );
+    charge_retained(&f, &plan);
+    assert!(f.model.removals.borrow().is_empty());
 }

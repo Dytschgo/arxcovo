@@ -200,7 +200,7 @@ pub(in crate::vm::linux_storage) struct StorageWriter<'a, G> {
 impl<'a, G: StorageEffects> StorageWriter<'a, G> {
     /// Resolve an old journal while holding fresh descriptor custody, then
     /// leave writer rebinding to ordinary acquisition after this commits.
-    pub(super) fn recover_previous_boot(
+    pub(in crate::vm::linux_storage) fn recover_previous_boot(
         store: &VmStore,
         enrollment: &Enrollment<'_>,
         held: &dyn EnrollmentEvidence,
@@ -237,7 +237,7 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
         )
     }
 
-    pub(super) fn acquire(
+    pub(in crate::vm::linux_storage) fn acquire(
         store: &'a VmStore,
         enrollment: &'a Enrollment<'a>,
         held: &'a dyn EnrollmentEvidence,
@@ -297,7 +297,7 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
         self.epoch
     }
 
-    pub(super) fn check(&self, epoch: WriterEpoch) -> Result<()> {
+    pub(in crate::vm::linux_storage) fn check(&self, epoch: WriterEpoch) -> Result<()> {
         self.store.read_only(|db| self.check_in(db, epoch))
     }
 
@@ -358,7 +358,7 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
         })
     }
 
-    pub(super) fn plan(
+    pub(in crate::vm::linux_storage) fn plan(
         &self,
         epoch: WriterEpoch,
         allocation: Allocation,
@@ -367,7 +367,7 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
         self.plan_with_layout(epoch, allocation, bytes, CloneLayout::Flat)
     }
 
-    pub(super) fn plan_preparation(
+    pub(in crate::vm::linux_storage) fn plan_preparation(
         &self,
         epoch: WriterEpoch,
         allocation: Allocation,
@@ -433,7 +433,7 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
         })
     }
 
-    pub(super) fn stage(
+    pub(in crate::vm::linux_storage) fn stage(
         &mut self,
         db: &Connection,
         epoch: WriterEpoch,
@@ -445,7 +445,7 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
         Ok(staged)
     }
 
-    pub(super) fn identify(
+    pub(in crate::vm::linux_storage) fn identify(
         &self,
         epoch: WriterEpoch,
         allocation: Allocation,
@@ -464,7 +464,7 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
 
     /// Mark the first edge that can attach a name. After this commit, absence
     /// alone cannot settle the charge even if the publication attempt fails.
-    pub(super) fn intend_publish(
+    pub(in crate::vm::linux_storage) fn intend_publish(
         &self,
         epoch: WriterEpoch,
         allocation: Allocation,
@@ -480,7 +480,7 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
         })
     }
 
-    pub(super) fn publish(
+    pub(in crate::vm::linux_storage) fn publish(
         &mut self,
         db: &Connection,
         epoch: WriterEpoch,
@@ -498,7 +498,7 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
         Ok(())
     }
 
-    pub(super) fn write(
+    pub(in crate::vm::linux_storage) fn write(
         &mut self,
         db: &Connection,
         epoch: WriterEpoch,
@@ -511,7 +511,11 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
         self.check_live()
     }
 
-    pub(super) fn recover(&mut self, allocation: Allocation, now: i64) -> Result<()> {
+    pub(in crate::vm::linux_storage) fn recover(
+        &mut self,
+        allocation: Allocation,
+        now: i64,
+    ) -> Result<()> {
         let Self {
             enrollment,
             held,
