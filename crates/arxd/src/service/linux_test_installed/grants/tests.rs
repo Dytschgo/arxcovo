@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 use super::*;
+use std::sync::Arc;
 
 const NOW: u64 = 1_000_000;
 fn request(kind: GrantKind) -> GrantRequest {

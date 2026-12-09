@@ -210,6 +210,69 @@ impl Leaf {
     }
 }
 
+/// The public selection seen through the held config parent: its `(dev, ino)` and either the
+/// proven absence of `linux-test-vm.json` or that single-link regular file.
+pub(in crate::service) struct PublicObservation {
+    pub(in crate::service) parent: (u64, u64),
+    pub(in crate::service) file: Option<PublicFile>,
+}
+
+/// One observed public file: leaf `(dev, ino)`, permission bits, owner and exact bytes.
+pub(in crate::service) struct PublicFile {
+    pub(in crate::service) leaf: (u64, u64),
+    pub(in crate::service) mode: u32,
+    pub(in crate::service) uid: u32,
+    pub(in crate::service) gid: u32,
+    pub(in crate::service) bytes: Vec<u8>,
+}
+
+/// Reads the public selection with the same checked reader as startup: the pinned config
+/// parent and every ancestor re-verified before and after, the publisher's shared lock, no
+/// symlink at any component (`O_NOFOLLOW` relative to the held parent), a single-link regular
+/// protected leaf whose identity, length and times do not change across the read.
+pub(in crate::service) fn read_public_selection(
+    layout: &Layout,
+) -> Result<PublicObservation, Error> {
+    let path = layout.config().parent().ok_or(Error::Layout)?;
+    let parent = checked(path, true, Policy::PrivateDirectory, false)?;
+    read_public_at(
+        &parent.file,
+        |file| protect(file, Policy::PrivateFile),
+        || verify_parent(path, &parent),
+    )
+}
+
+fn read_public_at(
+    parent: &File,
+    check_leaf: impl Fn(&File) -> Result<(), Error>,
+    verify_parent: impl Fn() -> Result<(), Error>,
+) -> Result<PublicObservation, Error> {
+    flock(parent.as_fd(), libc::LOCK_SH | libc::LOCK_NB).map_err(|_| Error::Layout)?;
+    verify_parent()?;
+    let held = stat(parent)?;
+    let file = match Leaf::open(parent, SELECTION)? {
+        Some(mut leaf) => {
+            let bytes = leaf.read(&check_leaf)?;
+            leaf.verify(parent, SELECTION, &check_leaf)?;
+            let st = leaf.initial;
+            Some(PublicFile {
+                leaf: (st.st_dev, st.st_ino),
+                mode: st.st_mode & 0o7777,
+                uid: st.st_uid,
+                gid: st.st_gid,
+                bytes,
+            })
+        }
+        None if named(parent, SELECTION)?.is_some() => return Err(Error::Layout),
+        None => None,
+    };
+    verify_parent()?;
+    Ok(PublicObservation {
+        parent: (held.st_dev, held.st_ino),
+        file,
+    })
+}
+
 // The private stage set reader, reached only from an `ARXQ` peer whose kernel credentials
 // resolved (F-3f); ordinary startup never calls it.
 #[path = "linux_test_selection/stage.rs"]
@@ -220,20 +283,21 @@ mod stage;
 pub(in crate::service) struct PrivateStage(stage::Stage);
 
 /// Reads the locked private stage set for this manager invocation and host boot; `None` when
-/// no private file exists. The one-use preparation is consumed later, durably, in the private
-/// release DB by insert-unique; mere presence here starts no work.
+/// no private file exists. The one-use preparation is spent durably in the private release DB
+/// by insert-unique before any qualifier birth; `consumed` reads that DB, so a spent
+/// preparation never stages again. Mere presence here starts no work.
 pub(in crate::service) fn read_private_stage(
     layout: &Layout,
     invocation: [u8; 16],
     boot: [u8; 16],
+    consumed: &dyn Fn(&[u8; 32]) -> bool,
 ) -> Result<Option<PrivateStage>, Error> {
-    let unconsumed = |_: &[u8; 32]| false;
     let expected = stage::Expected {
         layout,
         resolver: &NativeResolver,
         invocation,
         boot,
-        consumed: &unconsumed,
+        consumed,
     };
     Ok(stage::read_stage(&expected)?.map(PrivateStage))
 }

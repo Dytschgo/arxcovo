@@ -94,17 +94,3 @@ fn storage_without_enrolled_producers_stays_closed() {
         StorageClosed::Workspace
     );
 }
-
-#[test]
-fn public_observation_distinguishes_absence_and_bytes() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("linux-test-vm.json");
-    assert_eq!(observe_public(&path).unwrap(), None);
-    std::fs::write(&path, b"{}").unwrap();
-    assert_eq!(
-        observe_public(&path).unwrap(),
-        Some(Sha256::digest(b"{}").into())
-    );
-    std::fs::write(&path, vec![b' '; 16_385]).unwrap();
-    assert!(observe_public(&path).is_err());
-}

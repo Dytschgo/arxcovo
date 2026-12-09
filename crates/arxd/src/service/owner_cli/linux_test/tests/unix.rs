@@ -66,7 +66,7 @@ async fn control_client_refuses_non_root_server_before_sending_credentials() {
             server.read(&mut [0]).await.unwrap()
         }),
     );
-    assert_eq!(outcome, Outcome::Refused);
+    assert_eq!(outcome.0, Outcome::Refused);
     assert_eq!(observed.unwrap(), 0);
 }
 
@@ -96,7 +96,9 @@ async fn control_client_rejects_invalid_configuration_before_connecting() {
         ),
     ] {
         assert_eq!(
-            send_request(&client, installed_endpoint, Verb::Qualify, &request).await,
+            send_request(&client, installed_endpoint, Verb::Qualify, &request)
+                .await
+                .0,
             Outcome::Refused
         );
         assert_eq!(
@@ -122,7 +124,7 @@ async fn real_socket_exchanges_all_five_outcomes() {
             let request = Request::read(&mut server).await.unwrap();
             assert_eq!(request.verb(), verb);
             let signed_record = match request {
-                Request::Qualify => None,
+                Request::Qualify | Request::Readback { .. } => None,
                 Request::Activate { record } => Some((record, Purpose::Activate)),
                 Request::Revoke { record } => Some((record, Purpose::Revoke)),
             };
@@ -131,7 +133,7 @@ async fn real_socket_exchanges_all_five_outcomes() {
             }
             outcome.send(verb, &mut server).await.unwrap();
         });
-        assert_eq!(actual, outcome);
+        assert_eq!(actual.0, outcome);
     }
 }
 
@@ -146,7 +148,7 @@ async fn real_socket_never_sends_a_request_without_ack() {
         server.write_all(b"NO\n").await.unwrap();
         server.shutdown().await.unwrap();
     });
-    assert_eq!(outcome, Outcome::Refused);
+    assert_eq!(outcome.0, Outcome::Refused);
     client.shutdown().await.unwrap();
     assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
 }
@@ -165,5 +167,5 @@ async fn real_socket_disconnect_after_request_is_unconfirmed() {
             );
         }
     );
-    assert_eq!(outcome, Outcome::Unconfirmed);
+    assert_eq!(outcome.0, Outcome::Unconfirmed);
 }

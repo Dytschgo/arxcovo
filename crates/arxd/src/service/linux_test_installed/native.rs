@@ -25,7 +25,7 @@ use super::{
     grants::GrantRegistry,
     qualification,
     release::{LiveWitnesses, ReceiptKey},
-    release_store::Provenance,
+    release_store::{Preparation, PublicPreimage},
     runtime::{
         BoxFuture, CloneEffectFailure, InstalledClock, InstalledTestEffects, LiveBackendPort,
         QualificationResult,
@@ -93,7 +93,6 @@ pub(crate) struct NativeInstalledEffects {
     live: Arc<ActorBackendProxy>,
     qualifier_dir: PathBuf,
     qualifier: Mutex<Option<QualifierInputs>>,
-    provenance: Mutex<Option<Provenance>>,
 }
 
 impl NativeInstalledEffects {
@@ -137,7 +136,6 @@ impl NativeInstalledEffects {
             live,
             qualifier_dir: PathBuf::new(),
             qualifier: Mutex::new(None),
-            provenance: Mutex::new(None),
         })
     }
 
@@ -257,12 +255,14 @@ impl InstalledTestEffects for NativeInstalledEffects {
         Ok(())
     }
 
+    /// Physical clone preparation runs only through granted F-3e storage custody, which the
+    /// private stage does not yet pin (no storage profile or role descriptors): until it does,
+    /// every native clone refuses with nothing allocated.
     fn prepare_clone(
         &self,
         _: &InstalledCreatePlan,
         _: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> BoxFuture<'_, std::result::Result<PreparedCloneCustody, CloneEffectFailure>> {
-        // Physical clone preparation runs only through granted storage custody.
         Box::pin(async {
             Err(CloneEffectFailure {
                 cleanup_confirmed: true,
@@ -271,8 +271,17 @@ impl InstalledTestEffects for NativeInstalledEffects {
         })
     }
 
-    /// `lh02` through the actor, then the `lh03` storage probe, each receipt timed at its own
-    /// event; the witnesses are re-observed before the pair and its provenance are offered.
+    fn preparation(&self) -> Result<Option<Preparation>> {
+        self.deployment.preparation().map(Some)
+    }
+
+    fn public_preimage(&self) -> Result<Option<PublicPreimage>> {
+        self.deployment.public_preimage().map(Some)
+    }
+
+    /// `lh02` through the actor, then the `lh03` storage probe, each receipt timed once its own
+    /// event returned; the witnesses are re-observed before the pair and its provenance (the
+    /// preparation runtime reserved before this call) are returned together.
     fn qualify(
         &self,
         _: &LiveWitnesses,
@@ -292,19 +301,21 @@ impl InstalledTestEffects for NativeInstalledEffects {
                 u64::try_from(preparation.deadline_utc_ms)?,
                 u64::try_from(preparation.deadline_monotonic_ms)?,
             );
-            let lh02_at = self.clock.sample()?.release();
             let budget = self
                 .deployment
                 .qualify_budget()
                 .map_or(QUALIFY_BUDGET, |b| b.min(QUALIFY_BUDGET));
             let cutoff = tokio::time::Instant::now() + budget;
             let scope = super::protocol::Scope::default();
-            tokio::task::spawn_blocking(move || {
-                qualify_installed(&rpc, scope, &dir, cutoff, inputs)
-            })
-            .await??;
-            let lh03_at = self.clock.sample()?.release();
-            self.deployment.probe()?;
+            let lh02_event = async move {
+                tokio::task::spawn_blocking(move || {
+                    qualify_installed(&rpc, scope, &dir, cutoff, inputs)
+                })
+                .await?
+            };
+            let ((), lh02_at) = qualification::at_event(&self.clock, lh02_event).await?;
+            let lh03_event = async { self.deployment.probe() };
+            let ((), lh03_at) = qualification::at_event(&self.clock, lh03_event).await?;
             let after = self.acquire_bound(Phase::Qualification)?;
             ensure!(
                 qualification::unchanged(&before, &after),
@@ -325,23 +336,13 @@ impl InstalledTestEffects for NativeInstalledEffects {
                 qualification::receipt_id()?,
             )?;
             let provenance = qualification::provenance(preparation, &lh02, &lh03, &after)?;
-            *self
-                .provenance
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(provenance);
             Ok(QualificationResult {
                 candidate: Some(Arc::clone(&self.enrollment)),
                 lh02,
                 lh03,
+                provenance: Some(provenance),
             })
         })
-    }
-
-    fn take_provenance(&self) -> Option<Provenance> {
-        self.provenance
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
     }
 
     fn restore_preimage(&self) -> Result<()> {

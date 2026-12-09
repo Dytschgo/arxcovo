@@ -7,7 +7,11 @@
 //! authenticated private stage plus the installed storage lease (`native::StagedDeployment`).
 #![forbid(unsafe_code)]
 
-use super::{clock::PairedClock, release::LiveWitnesses, release_store::Preparation};
+use super::{
+    clock::PairedClock,
+    release::LiveWitnesses,
+    release_store::{Preparation, PublicPreimage},
+};
 use crate::{
     service::{
         linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment, owner_cli::linux_test::NonzeroHex,
@@ -63,6 +67,11 @@ pub(crate) trait DeploymentFacts: Send + Sync {
     /// The public selection is still exactly the staged inactive preimage.
     fn verify_preimage(&self) -> Result<()> {
         bail!("no staged public preimage to verify")
+    }
+    /// The exact inactive public preimage (absence, or the disabled file with its metadata and
+    /// parent/leaf identity) a tracked activation journals and its inverse must find unchanged.
+    fn public_preimage(&self) -> Result<PublicPreimage> {
+        bail!("no staged public preimage")
     }
     /// The pinned recipe resources and checked per-clone claim.
     fn workload(&self) -> Result<(Resources, DiskClaim)> {

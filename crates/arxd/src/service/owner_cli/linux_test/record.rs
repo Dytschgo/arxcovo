@@ -49,13 +49,19 @@ impl Purpose {
 }
 
 /// A fixed byte string encoded as exact-width lowercase hexadecimal.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NonzeroHex<const N: usize>([u8; N]);
 
 impl<const N: usize> NonzeroHex<N> {
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; N] {
         &self.0
+    }
+
+    /// The bytes as a field, or `None` for the all-zero value.
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; N]) -> Option<Self> {
+        bytes.iter().any(|byte| *byte != 0).then_some(Self(bytes))
     }
 }
 
@@ -224,7 +230,7 @@ impl SignedRecord {
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
         match Request::decode(bytes)? {
             Request::Activate { record } | Request::Revoke { record } => Ok(record),
-            Request::Qualify => Err(Error::Invalid),
+            Request::Qualify | Request::Readback { .. } => Err(Error::Invalid),
         }
     }
 

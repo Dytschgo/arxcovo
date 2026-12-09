@@ -5,9 +5,13 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::service::{
+    linux_test_installed::{Preparation, PublicPreimage},
+    owner_cli::linux_test::Request as ControlRequest,
+};
 
 /// Runs one service session with the staged-peer and lazy hooks set as given.
-async fn run_staged<F, Fut>(
+pub(super) async fn run_staged<F, Fut>(
     dir: &Path,
     staged: bool,
     lazy: Option<Arc<ControlledEffects>>,
@@ -162,4 +166,121 @@ async fn preconnected_control_and_mcp_clients_are_refused_after_turnover() {
     })
     .await;
     assert_eq!(code, ExitCode::Clean);
+}
+
+/// The staged one-use preparation for the witnesses' transaction, invocation and boot.
+pub(super) fn tracked_preparation(w: &LiveWitnesses) -> Preparation {
+    let far = |t: u64| i64::try_from(t + 86_400_000).unwrap();
+    Preparation {
+        nonce: [0x5c; 32],
+        transaction_id: *w.transaction_id.as_bytes(),
+        deployment_id: *w.deployment_id.as_bytes(),
+        release_digest: [0x5d; 32],
+        candidate_digest: *w.candidate_digest.as_bytes(),
+        invocation_id: *w.service_invocation_id.as_bytes(),
+        boot_id: *w.host_boot_id.as_bytes(),
+        deadline_utc_ms: far(START_UTC_MS),
+        deadline_monotonic_ms: far(START_MONO_MS),
+    }
+}
+
+/// The inactive public selection a tracked activation journals: proven absence.
+pub(super) fn absent_public() -> PublicPreimage {
+    PublicPreimage {
+        parent: [0x3a, 0x3b],
+        file: None,
+    }
+}
+
+impl ControlledEffects {
+    /// Qualify through the staged preparation with v2 provenance (see [`tracked_preparation`]).
+    pub(super) fn track(&self) {
+        self.state.lock().unwrap().tracked = true;
+    }
+}
+
+/// `(spent preparations, recorded receipts)` in the private release DB.
+pub(super) fn preparation_rows(dir: &Path) -> (i64, i64) {
+    let db = read_only_db(&dir.join("linux-test/release.sqlite3"));
+    db.query_row(
+        "SELECT (SELECT count(*) FROM release_preparation_v2),
+                (SELECT count(*) FROM release_receipt_v2)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
+/// P2: the preparation is spent durably before the producers run. A qualify that dies after
+/// the reservation (injected producer failure standing in for a crash) leaves it spent, and
+/// neither a retry in the same runtime nor a reopened runtime over the same journal can
+/// qualify through it again.
+#[tokio::test]
+async fn a_qualify_that_dies_after_reservation_can_never_replay_its_preparation() {
+    let dir = private_temp();
+    let fx = Arc::new(ControlledEffects::new(0xa4));
+    fx.track();
+    fx.state.lock().unwrap().qualify_fail = true;
+    let (_selection, runtime) = super::drain_edges::open_direct(dir.path(), &fx);
+    let peer = runtime
+        .authenticate_control_peer(UID, GID, PRINCIPAL)
+        .unwrap();
+    let died = runtime
+        .execute_control(&peer, ControlRequest::Qualify)
+        .await;
+    assert_eq!(died, Outcome::Refused);
+    assert_eq!(
+        preparation_rows(dir.path()),
+        (1, 0),
+        "spent before the producers"
+    );
+    fx.state.lock().unwrap().qualify_fail = false;
+    let retry = runtime
+        .execute_control(&peer, ControlRequest::Qualify)
+        .await;
+    assert_eq!(retry, Outcome::Refused, "same-runtime replay");
+    let by = TokioInstant::now() + Duration::from_secs(5);
+    runtime.drain_within(by).await.unwrap();
+    drop(runtime);
+    let (_selection, reopened) = super::drain_edges::open_direct(dir.path(), &fx);
+    let peer = reopened
+        .authenticate_control_peer(UID, GID, PRINCIPAL)
+        .unwrap();
+    let replay = reopened
+        .execute_control(&peer, ControlRequest::Qualify)
+        .await;
+    assert_eq!(replay, Outcome::Refused, "replay after reopen");
+    assert_eq!(preparation_rows(dir.path()), (1, 0), "never paired");
+}
+
+/// P2: qualifies are serialized: a second qualify while one holds the permit refuses without
+/// reserving anything, and exactly one pair is recorded under the one spent preparation.
+#[tokio::test]
+async fn concurrent_qualifies_are_serialized_and_spend_one_preparation() {
+    let dir = private_temp();
+    let fx = Arc::new(ControlledEffects::new(0xa5));
+    fx.track();
+    let (_selection, runtime) = super::drain_edges::open_direct(dir.path(), &fx);
+    let peer = runtime
+        .authenticate_control_peer(UID, GID, PRINCIPAL)
+        .unwrap();
+    let (first, second) = tokio::join!(
+        runtime.execute_control(&peer, ControlRequest::Qualify),
+        runtime.execute_control(&peer, ControlRequest::Qualify),
+    );
+    let mut outcomes = [first, second];
+    outcomes.sort_by_key(|o| o.token());
+    assert_eq!(outcomes, [Outcome::Qualified, Outcome::Refused]);
+    assert_eq!(preparation_rows(dir.path()), (1, 2));
+    let peer = runtime
+        .authenticate_control_peer(UID, GID, PRINCIPAL)
+        .unwrap();
+    let late = runtime
+        .execute_control(&peer, ControlRequest::Qualify)
+        .await;
+    assert_eq!(
+        late,
+        Outcome::Refused,
+        "the spent preparation never qualifies twice"
+    );
 }

@@ -17,7 +17,9 @@ mod linux_test_selection;
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use linux_test_selection::tests::ConfigFixture as LinuxTestConfigFixture;
 #[cfg(target_os = "linux")]
-pub(super) use linux_test_selection::{PrivateStage, read_installed_config, read_private_stage};
+pub(super) use linux_test_selection::{
+    PrivateStage, read_installed_config, read_private_stage, read_public_selection,
+};
 
 #[cfg(target_os = "macos")]
 #[path = "native_macos.rs"]

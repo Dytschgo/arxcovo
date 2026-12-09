@@ -11,11 +11,16 @@
 //! migration, in-process fixtures) only spends its nonce. Every step is a compare-and-set, so
 //! a replay after a crash is idempotent and a phase never moves backwards; the serialized
 //! inverse worker (`runtime::run_internal_inverse_locked`) drives the obligation.
+//!
+//! A tracked intent journals the exact inactive public preimage observed by the held-parent
+//! reader (absence, or the disabled file's bytes, SHA-256, mode, owner and parent/leaf
+//! identity) with its commitment; `restored` requires the live file to still be exactly that
+//! preimage, so a swapped, rewritten or foreign file keeps the obligation (`unconfirmed`).
 #![forbid(unsafe_code)]
 
 use super::{
-    release::{ActiveRelease, selection_preimage_digest},
-    release_store::{self, ActivationIntent, Consumed, Phase, Preimage},
+    release::ActiveRelease,
+    release_store::{self, ActivationIntent, Consumed, Phase, PublicPreimage},
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -54,6 +59,10 @@ pub(super) fn commit_intent(tx: &Connection, c: &ActiveRelease, now_utc_ms: i64)
         )?;
         return Ok(spent == Consumed::Fresh);
     };
+    // A tracked transaction must carry the exact inactive public preimage it observed.
+    let Some(public) = c.public.as_ref() else {
+        return Ok(false);
+    };
     if receipts != (*b.lh02_receipt_id.as_bytes(), *b.lh03_receipt_id.as_bytes()) {
         return Ok(false);
     }
@@ -61,12 +70,9 @@ pub(super) fn commit_intent(tx: &Connection, c: &ActiveRelease, now_utc_ms: i64)
         activation_digest: digest,
         transaction_id: transaction,
         nonce,
-        // The inactive selection preimage the inverse must restore exactly.
-        preimage: if c.preimage_digest == selection_preimage_digest(None) {
-            Preimage::Absent
-        } else {
-            Preimage::Disabled(c.preimage_digest)
-        },
+        // The inactive public file the inverse must find unchanged: absence or its exact bytes.
+        preimage: public.kind(),
+        // The effective closed selection binding the inverse restores.
         prior_binding_digest: c.preimage_digest,
         invocation_id: *b.service_invocation_id.as_bytes(),
         boot_id: *b.host_boot_id.as_bytes(),
@@ -76,6 +82,7 @@ pub(super) fn commit_intent(tx: &Connection, c: &ActiveRelease, now_utc_ms: i64)
     if release_store::journal_activation(tx, &intent, now_utc_ms)? == Consumed::Replayed {
         return Ok(false);
     }
+    release_store::journal_public_preimage(tx, digest, public)?;
     ensure!(
         release_store::advance_phase(tx, digest, Phase::Intent, Phase::Committed)?,
         "activation intent did not commit"
@@ -105,10 +112,22 @@ pub(super) fn pending(tx: &Connection, digest: [u8; 32]) -> Result<()> {
 }
 
 /// Verified drain and exact preimage restoration: `inverse_pending -> inverse_drained ->
-/// restored`, in the transaction that revokes the v1 row.
-pub(super) fn restored(tx: &Connection, digest: [u8; 32]) -> Result<()> {
+/// restored`, in the transaction that revokes the v1 row. A journaled public preimage must equal
+/// the `observed` live file exactly (absence, or the same bytes, mode, owner and parent/leaf
+/// identity); an unobserved, changed or foreign file refuses and keeps the obligation.
+pub(super) fn restored(
+    tx: &Connection,
+    digest: [u8; 32],
+    observed: Option<&PublicPreimage>,
+) -> Result<()> {
     if release_store::load_phase(tx, digest)? == Some(Phase::Restored) {
         return Ok(());
+    }
+    if let Some(journaled) = release_store::load_public_preimage(tx, digest)? {
+        ensure!(
+            observed == Some(&journaled),
+            "public selection is not the journaled inactive preimage"
+        );
     }
     advance(tx, digest, &[Phase::InversePending], Phase::InverseDrained)?;
     advance(tx, digest, &[Phase::InverseDrained], Phase::Restored)
@@ -192,8 +211,16 @@ pub(super) mod tests {
         hex::encode([b; N]).parse().unwrap()
     }
 
+    pub(in super::super) fn absent() -> PublicPreimage {
+        PublicPreimage {
+            parent: [7, 70],
+            file: None,
+        }
+    }
+
     pub(in super::super) fn release(n: u8, receipts: (u8, u8), nonce: u8) -> ActiveRelease {
         ActiveRelease {
+            public: Some(absent()),
             incarnation: 3,
             activation_digest: [n.wrapping_add(100); 32],
             preimage_digest: [12; 32],
@@ -225,7 +252,7 @@ pub(super) mod tests {
     #[test]
     fn qualified_activation_walks_every_phase_once_and_replays_idempotently() {
         let (_dir, db) = db();
-        release_store::record_provenance(&db, &provenance(1), 1_000, 500).unwrap();
+        release_store::reserve_and_record(&db, &provenance(1), 1_000, 500).unwrap();
         let c = release(1, (3, 4), 40);
         assert!(commit_intent(&db, &c, 1_100).unwrap());
         assert_eq!(phase(&db, &c), Some(Phase::Committed));
@@ -235,14 +262,14 @@ pub(super) mod tests {
         published(&db, &c).unwrap();
         assert_eq!(phase(&db, &c), Some(Phase::Published));
         // Restoration before the obligation is latched refuses: no skipped drain.
-        assert!(restored(&db, c.activation_digest).is_err());
+        assert!(restored(&db, c.activation_digest, Some(&absent())).is_err());
         pending(&db, c.activation_digest).unwrap();
         pending(&db, c.activation_digest).unwrap();
         assert_eq!(phase(&db, &c), Some(Phase::InversePending));
         // A pending inverse never publishes again.
         assert!(published(&db, &c).is_err());
-        restored(&db, c.activation_digest).unwrap();
-        restored(&db, c.activation_digest).unwrap();
+        restored(&db, c.activation_digest, Some(&absent())).unwrap();
+        restored(&db, c.activation_digest, Some(&absent())).unwrap();
         assert_eq!(phase(&db, &c), Some(Phase::Restored));
         assert!(
             pending(&db, c.activation_digest).is_err(),
@@ -253,7 +280,7 @@ pub(super) mod tests {
     #[test]
     fn activation_naming_other_receipts_or_rivalling_an_unsettled_one_refuses() {
         let (_dir, db) = db();
-        release_store::record_provenance(&db, &provenance(1), 1_000, 500).unwrap();
+        release_store::reserve_and_record(&db, &provenance(1), 1_000, 500).unwrap();
         assert!(!commit_intent(&db, &release(1, (3, 9), 41), 1_100).unwrap());
         assert!(commit_intent(&db, &release(1, (3, 4), 42), 1_100).unwrap());
         // A second transaction while the first is unsettled cannot journal.
@@ -271,7 +298,7 @@ pub(super) mod tests {
         assert_eq!(phase(&db, &c), None);
         published(&db, &c).unwrap();
         pending(&db, c.activation_digest).unwrap();
-        restored(&db, c.activation_digest).unwrap();
+        restored(&db, c.activation_digest, Some(&absent())).unwrap();
         assert_eq!(phase(&db, &c), None);
     }
 
@@ -279,18 +306,96 @@ pub(super) mod tests {
     fn requalification_needs_a_fresh_preparation_and_a_settled_release() {
         let (_dir, db) = db();
         let p = provenance(1);
-        release_store::record_provenance(&db, &p, 1_000, 500).unwrap();
+        release_store::reserve_and_record(&db, &p, 1_000, 500).unwrap();
         assert!(
-            release_store::record_provenance(&db, &p, 1_001, 501).is_err(),
+            release_store::reserve_and_record(&db, &p, 1_001, 501).is_err(),
             "one use"
         );
         let c = release(1, (3, 4), 45);
         assert!(commit_intent(&db, &c, 1_100).unwrap());
-        assert!(release_store::record_provenance(&db, &provenance(2), 1_200, 600).is_err());
+        assert!(release_store::reserve_and_record(&db, &provenance(2), 900, 450).is_err());
         pending(&db, c.activation_digest).unwrap();
-        restored(&db, c.activation_digest).unwrap();
-        release_store::record_provenance(&db, &provenance(2), 1_300, 700).unwrap();
+        restored(&db, c.activation_digest, Some(&absent())).unwrap();
+        release_store::reserve_and_record(&db, &provenance(2), 950, 470).unwrap();
         // Expired preparations refuse; the deadline at equality is expired.
-        assert!(release_store::record_provenance(&db, &provenance(3), 10_000, 700).is_err());
+        assert!(release_store::reserve_and_record(&db, &provenance(3), 10_000, 700).is_err());
+    }
+    /// P6: a disabled public file is journaled with its exact bytes, SHA-256, mode, owner and
+    /// parent/leaf identity; only that unchanged file lets the inverse reach `restored`.
+    #[test]
+    fn disabled_preimage_is_journaled_exactly_and_must_be_unchanged_to_restore() {
+        use sha2::{Digest, Sha256};
+        let (_dir, db) = db();
+        release_store::reserve_and_record(&db, &provenance(1), 1_000, 500).unwrap();
+        let bytes = br#"{"version":1,"enabled":false}"#.to_vec();
+        let file = release_store::DisabledFile {
+            sha256: Sha256::digest(&bytes).into(),
+            bytes,
+            mode: 0o100_600,
+            uid: 0,
+            gid: 0,
+            leaf: [7, 71],
+        };
+        let disabled = PublicPreimage {
+            parent: [7, 70],
+            file: Some(file.clone()),
+        };
+        let mut untracked = release(1, (3, 4), 46);
+        untracked.public = None;
+        assert!(
+            !commit_intent(&db, &untracked, 1_100).unwrap(),
+            "a tracked activation without an observed preimage refuses"
+        );
+        let mut c = release(1, (3, 4), 47);
+        c.public = Some(disabled.clone());
+        let d = c.activation_digest;
+        assert!(commit_intent(&db, &c, 1_100).unwrap());
+        assert_eq!(
+            release_store::load_public_preimage(&db, d).unwrap(),
+            Some(disabled.clone())
+        );
+        let (kind, sha): (String, [u8; 32]) = db
+            .query_row(
+                "SELECT preimage_kind, preimage_digest FROM release_activation_intent_v2
+                 WHERE activation_digest=?1",
+                [d],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((kind.as_str(), sha), ("disabled", file.sha256));
+        pending(&db, d).unwrap();
+        let with = |f: release_store::DisabledFile| PublicPreimage {
+            parent: [7, 70],
+            file: Some(f),
+        };
+        let mut rewritten = file.clone();
+        rewritten.bytes.push(b' ');
+        let mut swapped = file.clone();
+        swapped.leaf = [7, 72];
+        let mut chmod = file.clone();
+        chmod.mode = 0o100_644;
+        let moved = PublicPreimage {
+            parent: [7, 99],
+            file: Some(file),
+        };
+        for observed in [
+            None,
+            Some(absent()),
+            Some(with(rewritten)),
+            Some(with(swapped)),
+            Some(with(chmod)),
+            Some(moved),
+        ] {
+            assert!(restored(&db, d, observed.as_ref()).is_err());
+            assert_eq!(
+                release_store::load_phase(&db, d).unwrap(),
+                Some(Phase::InversePending)
+            );
+        }
+        restored(&db, d, Some(&disabled)).unwrap();
+        assert_eq!(
+            release_store::load_phase(&db, d).unwrap(),
+            Some(Phase::Restored)
+        );
     }
 }

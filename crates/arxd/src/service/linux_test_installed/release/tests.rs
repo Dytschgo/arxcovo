@@ -180,6 +180,7 @@ fn cfm(digest: [u8; 32], pre: [u8; 32], drain: bool, utc: u64) -> InverseConfirm
     InverseConfirmation {
         digest,
         observed_preimage_digest: pre,
+        observed_public: None,
         drain_confirmed: drain,
         restoration_confirmed: true,
         now_utc_ms: utc,
@@ -203,7 +204,13 @@ fn act(
     inc: u64,
     wit: &LiveWitnesses,
 ) -> Outcome {
-    gate.activate(sel, rec, inc, |_| (wit.clone(), clk(), true), |_| Ok(()))
+    gate.activate(
+        sel,
+        (rec, None),
+        inc,
+        |_| (wit.clone(), clk(), true),
+        |_| Ok(()),
+    )
 }
 fn rev(
     g: &ReleaseGate,
@@ -304,27 +311,27 @@ fn inverse_write_failure_reopens_pending_until_drain_and_readback() -> Result<()
 
     // Failed drain, wrong restoration target, wrong readback, and completion-commit failure
     // all keep pending A intact.
-    assert!(!g.confirm_inverse_complete(&fsel, None, cfm(dig_a, pre, false, NOW_UTC + 10))?);
+    assert!(!g.confirm_inverse_complete(&fsel, None, &cfm(dig_a, pre, false, NOW_UTC + 10))?);
     let wrong_target = Some(Arc::new(active_for_peer(UID, GID)));
     assert!(!g.confirm_inverse_complete(
         &fsel,
         wrong_target,
-        cfm(dig_a, pre, true, NOW_UTC + 11)
+        &cfm(dig_a, pre, true, NOW_UTC + 11)
     )?);
     let bad_p = cfm(dig_a, [0xBB; 32], true, NOW_UTC + 11);
-    assert!(!g.confirm_inverse_complete(&fsel, None, bad_p)?);
+    assert!(!g.confirm_inverse_complete(&fsel, None, &bad_p)?);
     let ok_c = cfm(dig_a, pre, true, NOW_UTC + 20);
     {
         let ldb = raw_db(dir.path())?;
         ldb.execute_batch("BEGIN IMMEDIATE;")?;
-        assert!(g.confirm_inverse_complete(&fsel, None, ok_c).is_err());
+        assert!(g.confirm_inverse_complete(&fsel, None, &ok_c).is_err());
         ldb.execute_batch("ROLLBACK;")?;
         assert!(g.pending_inverse().is_some());
     }
 
     // Confirmed drain + readback clears EXACTLY ONCE, completes duplicate revoke, permits fresh B.
-    assert!(g.confirm_inverse_complete(&fsel, None, ok_c)?);
-    assert!(!g.confirm_inverse_complete(&fsel, None, ok_c)? && g.pending_inverse().is_none());
+    assert!(g.confirm_inverse_complete(&fsel, None, &ok_c)?);
+    assert!(!g.confirm_inverse_complete(&fsel, None, &ok_c)? && g.pending_inverse().is_none());
     let done = rev(&g, &fsel, &rev_a, &w);
     assert_eq!((done.outcome, done.needs_inverse), (Outcome::Revoked, None));
 
@@ -452,7 +459,7 @@ fn qualification_lock_order() -> Result<()> {
     let revoke_a = sign_rec(&key, &wits, (&r2a, &r3a), 0xA2, Some(dig_a));
     let revoked = rev(&gate, &sel, &revoke_a, &wits);
     assert_eq!(revoked.outcome, Outcome::Unconfirmed);
-    assert!(gate.confirm_inverse_complete(&sel, None, cfm(dig_a, pre, true, NOW_UTC + 50))?);
+    assert!(gate.confirm_inverse_complete(&sel, None, &cfm(dig_a, pre, true, NOW_UTC + 50))?);
     let inc_b = qok(&gate, &sel, sel.snapshot().incarnation, (&r2b, &r3b), &wits)?;
     let act_b = sign_rec(&key, &wits, (&r2b, &r3b), 0xA3, None);
     let dig_b: [u8; 32] = Sha256::digest(act_b.payload()).into();
@@ -463,7 +470,7 @@ fn qualification_lock_order() -> Result<()> {
     assert_eq!(stale?, Err(Refusal::QualificationMissing));
     let cancel_b = sign_rec(&key, &wits, (&r2b, &r3b), 0xA4, Some(dig_b));
     let _ = rev(&gate, &sel, &cancel_b, &wits);
-    assert!(gate.confirm_inverse_complete(&sel, None, cfm(dig_b, pre, true, NOW_UTC + 60))?);
+    assert!(gate.confirm_inverse_complete(&sel, None, &cfm(dig_b, pre, true, NOW_UTC + 60))?);
     reverse_lock_order(
         &s,
         (&gate, &sel),
@@ -592,7 +599,7 @@ fn qualification_publication_is_durably_fail_closed_and_always_turns_over() -> R
         let g = ReleaseGate::open(dir.path())?;
         let pend = g.pending_inverse().map(|p| (p.digest, p.preimage_digest));
         assert_eq!(pend, Some(([0xAA; 32], pre)));
-        assert!(!g.confirm_inverse_complete(&sel, None, cfm([0xAA; 32], pre, true, NOW_UTC))?);
+        assert!(!g.confirm_inverse_complete(&sel, None, &cfm([0xAA; 32], pre, true, NOW_UTC))?);
     }
 
     // Multiple durable active rows on reopen MUST fail closed preserving original rows.
@@ -665,5 +672,146 @@ fn live_nonces_share_the_v2_one_use_table_with_legacy_uses() -> Result<()> {
     );
     let revokes = "SELECT count(*) FROM release_nonce_use_v2 WHERE purpose='revoke'";
     assert_eq!(cnt(&raw, revokes)?, 1);
+    Ok(())
+}
+
+/// Pairs the v1 receipts under a reserved v2 preparation for the witnesses' transaction, so the
+/// next activation is tracked (journaled intent, phase and public preimage).
+fn track(dir: &Path, r2: &ReceiptRecord, r3: &ReceiptRecord) -> Result<Connection> {
+    use super::super::{inverse::tests::provenance, release_store};
+    let raw = raw_db(dir)?;
+    let mut p = provenance(0x11);
+    p.lh02.id = *r2.receipt_id.as_bytes();
+    p.lh03.id = *r3.receipt_id.as_bytes();
+    release_store::reserve_and_record(&raw, &p, 1_000, 500)?;
+    Ok(raw)
+}
+
+fn readback_wire(k: &Ed25519KeyPair, challenge: u8, utc: u64, mono: u64) -> String {
+    use crate::service::owner_cli::linux_test::ReadbackRequest;
+    let payload = format!(
+        r#"{{"purpose":"readback","version":1,"challenge":"{}","expires_utc_ms":{utc},"expires_monotonic_ms":{mono}}}"#,
+        hex::encode([challenge; 32])
+    );
+    let sig = k.sign(&ReadbackRequest::signing_bytes(payload.as_bytes()).expect("bytes"));
+    format!(
+        r#"{{"verb":"readback","payload":{payload},"signature":"{}"}}"#,
+        hex::encode(sig.as_ref())
+    )
+}
+
+/// P5: a durable `published` phase that cannot be written after a possible commit withdraws
+/// the publication, latches the inverse (`inverse_pending`) and answers `unconfirmed`.
+#[test]
+fn failed_published_phase_write_starts_the_inverse_and_is_unconfirmed() -> Result<()> {
+    use super::super::{inverse::tests::absent, release_store};
+    let dir = private_temp();
+    let (k, pubkey) = kp(0x5A);
+    let w = wit(pubkey, selection_preimage_digest(None), 0x31);
+    let (r2, r3) = recs(&w, 0x41);
+    let sel = InstalledLinuxSelection::default();
+    sel.bind_client(&UID.to_string())?;
+    let gate = ReleaseGate::open(dir.path())?;
+    let inc = qok(&gate, &sel, 0, (&r2, &r3), &w)?;
+    let raw = track(dir.path(), &r2, &r3)?;
+    raw.execute_batch(
+        "CREATE TRIGGER fail_published BEFORE UPDATE OF phase ON release_activation_intent_v2
+         WHEN NEW.phase='published' BEGIN SELECT RAISE(ABORT,'injected'); END;",
+    )?;
+    let rec = sign_rec(&k, &w, (&r2, &r3), 0x61, None);
+    let dig: [u8; 32] = Sha256::digest(rec.payload()).into();
+    let out = gate.activate(
+        &sel,
+        (&rec, Some(absent())),
+        inc,
+        |_| (w.clone(), clk(), true),
+        |_| Ok(()),
+    );
+    assert_eq!(out, Outcome::Unconfirmed);
+    assert_eq!(gate.pending_inverse().map(|p| p.digest), Some(dig));
+    let phase = release_store::load_phase(&raw, dig)?;
+    assert_eq!(phase, Some(release_store::Phase::InversePending));
+    assert!(sel.snapshot().enrollment.is_some(), "selection untouched");
+    Ok(())
+}
+
+/// P7: the recovery owner's signed, challenge-bound readback answers the current transaction's
+/// receipt ids, expiries, candidate and phase once; a wrong key, a stale or over-long window and
+/// a replayed challenge refuse, and nothing is mutated.
+#[test]
+fn recovery_readback_is_signed_challenge_bound_single_use_and_read_only() -> Result<()> {
+    use super::super::inverse::tests::absent;
+    use crate::service::owner_cli::linux_test::{ReadbackPhase, ReadbackRequest};
+    let dir = private_temp();
+    let (k, pubkey) = kp(0x5A);
+    let w = wit(pubkey, selection_preimage_digest(None), 0x31);
+    let (r2, r3) = recs(&w, 0x41);
+    let sel = InstalledLinuxSelection::default();
+    sel.bind_client(&UID.to_string())?;
+    let gate = ReleaseGate::open(dir.path())?;
+    let req = |key: &Ed25519KeyPair, c: u8, ttl: u64| {
+        ReadbackRequest::parse(readback_wire(key, c, NOW_UTC + ttl, NOW_MONO + ttl).as_bytes())
+            .expect("readback envelope")
+    };
+    let none = gate.readback(&req(&k, 0xC0, 30_000), &w, clk())?;
+    assert_eq!(
+        (none.phase, none.transaction_id),
+        (ReadbackPhase::None, w.transaction_id)
+    );
+
+    let inc = qok(&gate, &sel, 0, (&r2, &r3), &w)?;
+    let raw = track(dir.path(), &r2, &r3)?;
+    let before = cnt(&raw, "SELECT total_changes()")?;
+    let request = req(&k, 0xC1, 30_000);
+    let got = gate.readback(&request, &w, clk())?;
+    assert_eq!(
+        got.challenge,
+        request.challenge(),
+        "reply echoes the challenge"
+    );
+    assert_eq!(got.phase, ReadbackPhase::Qualified);
+    assert_eq!(
+        (got.lh02_receipt_id, got.lh03_receipt_id),
+        (Some(r2.receipt_id), Some(r3.receipt_id))
+    );
+    assert_eq!(
+        (got.receipts_expire_utc_ms, got.receipts_expire_monotonic_ms),
+        (Some(2_000), Some(1_500))
+    );
+    assert_eq!(got.candidate_digest, Some(hx(4)));
+    assert!(
+        gate.readback(&request, &w, clk()).is_err(),
+        "replayed challenge"
+    );
+    let (stranger, _) = kp(0x5B);
+    assert!(
+        gate.readback(&req(&stranger, 0xC2, 30_000), &w, clk())
+            .is_err()
+    );
+    assert!(
+        gate.readback(&req(&k, 0xC3, 0), &w, clk()).is_err(),
+        "expiry at equality"
+    );
+    assert!(
+        gate.readback(&req(&k, 0xC4, 60_001), &w, clk()).is_err(),
+        "window too long"
+    );
+    assert_eq!(cnt(&raw, "SELECT total_changes()")?, before);
+
+    let rec = sign_rec(&k, &w, (&r2, &r3), 0x61, None);
+    let dig: [u8; 32] = Sha256::digest(rec.payload()).into();
+    let ok = gate.activate(
+        &sel,
+        (&rec, Some(absent())),
+        inc,
+        |_| (w.clone(), clk(), true),
+        |_| Ok(()),
+    );
+    assert_eq!(ok, Outcome::Active);
+    let live = gate.readback(&req(&k, 0xC5, 30_000), &w, clk())?;
+    assert_eq!(
+        (live.phase, live.activation_digest),
+        (ReadbackPhase::Published, NonzeroHex::from_bytes(dig))
+    );
     Ok(())
 }

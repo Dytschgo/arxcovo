@@ -83,6 +83,11 @@ pub(crate) use dormant::NativeDormantEffects;
 pub(crate) use native::{open_native_effects, open_staged_effects, stage_peer};
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) use runtime::{InstalledTestEffects, InstalledTestRuntime};
+#[cfg(test)]
+pub(crate) use {
+    qualification::provenance as qualification_provenance,
+    release_store::{Preparation, PublicPreimage},
+};
 
 use super::linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment;
 use std::sync::{

@@ -264,3 +264,50 @@ fn refuses_an_in_progress_owner_publication_before_reading() {
     flock(writer.as_fd(), libc::LOCK_EX | libc::LOCK_NB).unwrap();
     assert_eq!(pair.read().err(), Some(Error::Layout));
 }
+
+#[test]
+fn public_reader_pins_the_parent_and_never_follows_a_symlink_or_swapped_leaf() {
+    let pair = ConfigFixture::new();
+    let verify = || verify_child(&pair.root, &pair.parent, c"arxcovo");
+    let held = fstat(pair.parent.as_fd()).unwrap();
+    let absent = read_public_at(&pair.parent, fixture_protection, verify).unwrap();
+    assert_eq!(absent.parent, (held.st_dev, held.st_ino));
+    assert!(absent.file.is_none(), "absence is proven, not assumed");
+
+    pair.write_selection(b"{\"enabled\":false}");
+    let seen = read_public_at(&pair.parent, fixture_protection, verify)
+        .unwrap()
+        .file
+        .unwrap();
+    assert_eq!(seen.bytes, b"{\"enabled\":false}");
+    assert_eq!(
+        (seen.mode, seen.uid, seen.gid),
+        (
+            0o600,
+            crate::unix_ffi::effective_uid(),
+            crate::unix_ffi::effective_gid()
+        )
+    );
+
+    // A symlink at the leaf is refused even when it names identical bytes.
+    let path = pair.dir.join("linux-test-vm.json");
+    let target = pair.dir.join("elsewhere.json");
+    fs::rename(&path, &target).unwrap();
+    symlink(&target, &path).unwrap();
+    let linked = read_public_at(&pair.parent, fixture_protection, verify);
+    assert_eq!(linked.err(), Some(Error::Layout));
+
+    // Swapping the opened leaf for a symlink mid-read refuses at the post-read verification.
+    fs::remove_file(&path).unwrap();
+    write(&path, b"{\"enabled\":false}");
+    let swap = |file: &File| {
+        fixture_protection(file)?;
+        if fs::symlink_metadata(&path).unwrap().file_type().is_file() {
+            fs::rename(&path, path.with_extension("old")).unwrap();
+            symlink(&target, &path).unwrap();
+        }
+        Ok(())
+    };
+    let swapped = read_public_at(&pair.parent, swap, verify);
+    assert_eq!(swapped.err(), Some(Error::Layout));
+}

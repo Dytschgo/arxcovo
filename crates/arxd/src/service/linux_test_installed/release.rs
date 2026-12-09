@@ -1,10 +1,14 @@
 //! Service-owned release receipts (`release.sqlite3`), one-use nonces, and live release predicate.
 #![forbid(unsafe_code)]
 
+mod journal;
 #[cfg(test)]
 mod tests;
 
-use super::{InstalledLinuxSelection, IntakeBinding, SelectionSnapshot, SelectionWriteGuard};
+use super::{
+    InstalledLinuxSelection, IntakeBinding, SelectionSnapshot, SelectionWriteGuard,
+    release_store::PublicPreimage,
+};
 use crate::{
     service::{
         linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
@@ -15,6 +19,7 @@ use crate::{
     store::vm::{CustodyHandles, open_custody_sqlite},
 };
 use anyhow::{Result, bail, ensure};
+use journal::{revoke_bindings_match, spend_revoke_nonce};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::{
@@ -125,6 +130,8 @@ impl ReceiptRecord {
 }
 
 pub(super) struct ActiveRelease {
+    /// The exact inactive public preimage observed for this activation (`None`: untracked).
+    pub(super) public: Option<PublicPreimage>,
     pub(super) incarnation: u64,
     pub(super) activation_digest: [u8; 32],
     pub(super) preimage_digest: [u8; 32],
@@ -242,10 +249,12 @@ pub(crate) struct QualificationCommit {
 }
 
 /// Grouped inputs proving drain, private restoration, and preimage readback for inverse completion.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct InverseConfirmation {
     pub(crate) digest: [u8; 32],
     pub(crate) observed_preimage_digest: [u8; 32],
+    /// The live public file, re-observed through the held-parent reader after the drain.
+    pub(crate) observed_public: Option<PublicPreimage>,
     pub(crate) drain_confirmed: bool,
     pub(crate) restoration_confirmed: bool,
     pub(crate) now_utc_ms: u64,
@@ -257,6 +266,8 @@ struct GateState {
     lh03: Option<ReceiptRecord>,
     active: Option<ActiveRelease>,
     pending_inverse: Option<PendingInverse>,
+    /// Recovery readback challenges answered this lifetime, with their monotonic expiry.
+    readback_seen: Vec<([u8; 32], u64)>,
 }
 
 /// Release gate over held-custody `release.sqlite3`; always opens closed, never auto-activates.
@@ -397,6 +408,7 @@ impl ReleaseGate {
                 lh03,
                 active: None,
                 pending_inverse,
+                readback_seen: Vec::new(),
             }),
             #[cfg(test)]
             lock_arrivals: Mutex::new(None),
@@ -414,7 +426,7 @@ impl ReleaseGate {
         &self,
         selection: &InstalledLinuxSelection,
         preimage_enrollment: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
-        c: InverseConfirmation,
+        c: &InverseConfirmation,
     ) -> Result<bool> {
         if !c.drain_confirmed || !c.restoration_confirmed {
             return Ok(false);
@@ -465,7 +477,7 @@ impl ReleaseGate {
             deleted == 1,
             "durable pending inverse mismatch during completion"
         );
-        super::inverse::restored(&tx, p.digest)?;
+        super::inverse::restored(&tx, p.digest, c.observed_public.as_ref())?;
         record_journal(&tx, "revoke", "revoked", c.now_utc_ms)?;
         tx.commit()?;
         state.pending_inverse = None;
@@ -585,8 +597,7 @@ impl ReleaseGate {
         store_receipt(&tx, &commit.lh02)?;
         store_receipt(&tx, &commit.lh03)?;
         if let Some(p) = &commit.provenance {
-            let (utc, mono) = (q.now.utc_ms.try_into()?, q.now.monotonic_ms.try_into()?);
-            super::release_store::record_provenance(&tx, p, utc, mono)?;
+            super::release_store::record_provenance(&tx, p)?;
         }
         tx.execute(
             "INSERT OR REPLACE INTO release_qualification(singleton,state) VALUES(1,'publishing')",
@@ -655,7 +666,7 @@ impl ReleaseGate {
     pub(crate) fn activate(
         &self,
         selection: &InstalledLinuxSelection,
-        record: &SignedRecord,
+        (record, public): (&SignedRecord, Option<PublicPreimage>),
         selection_incarnation: u64,
         refresh: impl Fn(&SelectionSnapshot) -> (LiveWitnesses, ClockReading, bool),
         after_publish: impl FnOnce(u64) -> Result<()>,
@@ -699,6 +710,7 @@ impl ReleaseGate {
         };
         let activation_digest: [u8; 32] = Sha256::digest(record.payload()).into();
         let candidate = ActiveRelease {
+            public,
             incarnation: selection_incarnation,
             activation_digest,
             preimage_digest: witnesses.public_preimage_digest,
@@ -736,7 +748,10 @@ impl ReleaseGate {
                 .publish_release_locked(selection_incarnation)
                 .is_ok()
             && after_publish(selection_incarnation).is_ok();
-        if !published {
+        // A durable `published` phase that cannot be recorded after the commit is a possible
+        // commit: withdraw the publication, latch the inverse and answer `unconfirmed`.
+        let recorded = published && super::inverse::published(&state.db, &candidate).is_ok();
+        if !recorded {
             selection_guard.clear_release_locked(Some(selection_incarnation));
             let res = self.latch_inverse(
                 &mut state,
@@ -745,14 +760,11 @@ impl ReleaseGate {
                 "activate_rollback",
                 fresh_now.utc_ms,
             );
-            return if res.is_err() {
+            return if res.is_err() || published {
                 Outcome::Unconfirmed
             } else {
                 Outcome::Refused
             };
-        }
-        if super::inverse::published(&state.db, &candidate).is_err() {
-            self.unresolved_custody.store(true, Ordering::SeqCst);
         }
         state.active = Some(candidate);
         Outcome::Active
@@ -1087,38 +1099,6 @@ fn commit_activation(db: &mut Connection, c: &ActiveRelease, now: ClockReading) 
     Ok(true)
 }
 
-/// Spends a revoke's own nonce for its target; a same-target replay is the same terminal
-/// transaction, any other prior use refuses.
-fn spend_revoke_nonce(
-    db: &mut Connection,
-    bindings: &Bindings,
-    digest: [u8; 32],
-    now_utc_ms: u64,
-) -> Result<bool> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (nonce, tx_id) = (
-        *bindings.release_nonce.as_bytes(),
-        *bindings.transaction_id.as_bytes(),
-    );
-    let fresh = super::release_store::spend_nonce(
-        &tx,
-        nonce,
-        "revoke",
-        tx_id,
-        Some(digest),
-        i64::try_from(now_utc_ms)?,
-    )? == super::release_store::Consumed::Fresh;
-    let same: bool = fresh
-        || tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM release_nonce_use_v2 WHERE nonce=?1 AND purpose='revoke'
-               AND transaction_id=?2 AND activation_digest=?3)",
-            params![nonce.as_slice(), tx_id.as_slice(), digest.as_slice()],
-            |r| r.get(0),
-        )?;
-    tx.commit()?;
-    Ok(same)
-}
-
 fn latch_pending_inverse_tx(
     db: &mut Connection,
     pending: PendingInverse,
@@ -1175,17 +1155,6 @@ fn load_pending_inverse(db: &Connection) -> Result<Option<PendingInverse>> {
             },
         )
         .optional()?)
-}
-
-fn revoke_bindings_match(bindings: &Bindings, witnesses: &LiveWitnesses) -> bool {
-    bindings.transaction_id == witnesses.transaction_id
-        && bindings.deployment_id == witnesses.deployment_id
-        && bindings.service_invocation_id == witnesses.service_invocation_id
-        && bindings.host_boot_id == witnesses.host_boot_id
-        && bindings.running_elf_digest == witnesses.running_elf_digest
-        && bindings.principal == witnesses.principal
-        && bindings.uid == witnesses.uid
-        && bindings.gid == witnesses.gid
 }
 
 struct StoredActivationRow {

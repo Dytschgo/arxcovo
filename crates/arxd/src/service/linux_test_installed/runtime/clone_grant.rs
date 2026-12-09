@@ -1,0 +1,60 @@
+//! Per-operation Clone grants for one admitted create (alignment §4.6): each `acquire` re-runs
+//! the full live release predicate, registers one exact grant while that guard is held and
+//! drops the guard; the storage runner compares the grant again (`is_live`) immediately before
+//! each guarded syscall. Child of `runtime`, so it shares the runtime's private grant registry.
+#![forbid(unsafe_code)]
+
+use super::{
+    super::grants::{EffectGrant, GrantKind, GrantRegistry, GrantRequest},
+    InstalledTestEffects, InstalledTestRuntime, IntakeBinding, ReplyLifecycle, mono_ms,
+};
+use crate::vm::Id;
+use std::sync::Arc;
+
+/// Per-operation Clone grant source for one admitted create. Each `acquire` re-runs the full
+/// live release predicate, holds its guard while registering one exact grant, and drops it.
+pub(crate) struct CloneGrants {
+    pub(super) runtime: Arc<InstalledTestRuntime>,
+    pub(super) binding: IntakeBinding,
+    pub(super) digest: [u8; 32],
+    pub(super) reply: Arc<ReplyLifecycle>,
+    pub(super) subject: (Id, Id),
+}
+
+/// One issued Clone grant; `is_live` is the final comparison immediately before an effect.
+pub(crate) struct CloneGrant {
+    registry: Arc<GrantRegistry>,
+    grant: EffectGrant,
+    effects: Arc<dyn InstalledTestEffects>,
+}
+
+impl CloneGrants {
+    pub(crate) fn acquire(&self) -> Option<CloneGrant> {
+        let rt = &self.runtime;
+        let held = rt
+            .hold_live_release_for(&self.binding, self.digest, &self.reply)
+            .ok()?;
+        let req = GrantRequest {
+            boot: self.subject.0,
+            operation: self.subject.1,
+            kind: GrantKind::Clone,
+            activation_digest: self.digest,
+            by_mono_ms: u64::MAX,
+            receipts_expire_mono_ms: u64::MAX,
+        };
+        let grant = rt.grants.issue_held(&held, req, mono_ms(&*rt.effects)?)?;
+        drop(held);
+        let (registry, effects) = (rt.grants.clone(), rt.effects.clone());
+        Some(CloneGrant {
+            registry,
+            grant,
+            effects,
+        })
+    }
+}
+
+impl CloneGrant {
+    pub(crate) fn is_live(&self) -> bool {
+        mono_ms(&*self.effects).is_some_and(|now| self.registry.admits(&self.grant, now))
+    }
+}

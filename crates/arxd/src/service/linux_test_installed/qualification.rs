@@ -3,21 +3,34 @@
 //! An explicit qualify runs two producers in order: `lh02`, the paused-KVM qualifier through
 //! the actor session (`qualify_installed`, with the journal permit and asset plan of the storage
 //! custody), and `lh03`, the F-3e storage probe through the installed storage custody. Each
-//! receipt keeps the paired-clock reading taken at its own producer event (never the commit
-//! time), a fresh random nonzero id, and expires at the staged preparation's deadline. Before
-//! the pair is offered for the atomic commit the witnesses are re-observed: any identity that
-//! moved, or lost custody, refuses. The commit then spends the one-use preparation and records
-//! the pair under it ([`release_store::record_provenance`]); the sealed golden is bound through
-//! the catalog's `seal_template`/read-back path, never seeded.
+//! receipt keeps the paired-clock reading taken once its own producer event returned
+//! ([`at_event`]; never the pre-job start or the commit time), a fresh random nonzero id, and
+//! expires at the staged preparation's deadline. Before the pair is returned for the atomic
+//! commit the witnesses are re-observed: any identity that moved, or lost custody, refuses. The
+//! runtime spent the one-use preparation before either producer ran; the commit records the pair
+//! under it ([`super::release_store::record_provenance`]); the sealed golden is bound through the
+//! catalog's `seal_template`/read-back path, never seeded.
 #![forbid(unsafe_code)]
 
 use super::{
+    clock::PairedClock,
     release::{LH02_SECCOMP_DIGEST, LiveWitnesses, ReceiptKey, ReceiptRecord},
     release_store::{Preparation, Provenance, Receipt},
 };
 use crate::service::owner_cli::linux_test::{ClockReading, NonzeroHex};
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
+use std::future::Future;
+
+/// Runs one producer `event` to completion, then samples `clock`: a receipt is timed at its own
+/// producer event, after it returned, never at the pre-job start. A failed event has no time.
+pub(crate) async fn at_event<T>(
+    clock: &PairedClock,
+    event: impl Future<Output = Result<T>>,
+) -> Result<(T, ClockReading)> {
+    let value = event.await?;
+    Ok((value, clock.sample()?.release()))
+}
 
 /// A fresh random nonzero receipt id.
 pub(crate) fn receipt_id() -> Result<[u8; 16]> {
@@ -140,7 +153,10 @@ pub(crate) fn unchanged(before: &LiveWitnesses, after: &LiveWitnesses) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        super::clock::{ClockDomain, ClockSource, RawSample},
+        *,
+    };
 
     fn witnesses() -> LiveWitnesses {
         let h16 = |b: u8| hex::encode([b; 16]).parse().unwrap();
@@ -209,7 +225,7 @@ mod tests {
         assert_eq!(p.lh02.identities, p.lh03.identities);
         // Recorded durably under the preparation, in one transaction.
         let (_dir, db) = super::super::inverse::tests::db();
-        super::super::release_store::record_provenance(&db, &p, 50_500, 5_500).unwrap();
+        super::super::release_store::reserve_and_record(&db, &p, 49_500, 4_500).unwrap();
         // Born-expired, swapped or foreign preparations refuse.
         assert!(record(ReceiptKey::Lh03, &w, AT3, (50_400, 9_000), b).is_err());
         assert!(provenance(preparation(), &lh03, &lh02, &w).is_err());
@@ -228,5 +244,64 @@ mod tests {
         let mut lost = witnesses();
         lost.custody_intact = false;
         assert!(!unchanged(&before, &lost));
+    }
+    struct Scripted(std::sync::Arc<std::sync::Mutex<RawSample>>);
+    impl ClockSource for Scripted {
+        fn domain(&self) -> std::io::Result<ClockDomain> {
+            Ok(ClockDomain {
+                boot: [1; 16],
+                time_namespace: [2; 16],
+            })
+        }
+        fn read(&self) -> std::io::Result<RawSample> {
+            Ok(*self.0.lock().unwrap())
+        }
+    }
+
+    /// P4: each receipt is timed after its own producer event, never at the pre-job start.
+    #[tokio::test]
+    async fn receipts_are_timed_at_their_producer_events_not_the_job_start() {
+        use std::{sync::Arc, time::Duration};
+        let script = Arc::new(std::sync::Mutex::new(RawSample {
+            utc_ms: 1_800_000_000_000,
+            monotonic_ms: 50_000,
+            instant: std::time::Instant::now(),
+            bracket: Duration::from_micros(10),
+        }));
+        let advance = |ms: u64| {
+            let mut s = script.lock().unwrap();
+            s.utc_ms += ms;
+            s.monotonic_ms += ms;
+            s.instant += Duration::from_millis(ms);
+        };
+        let clock = PairedClock::open(Box::new(Scripted(script.clone()))).unwrap();
+        let start = clock.sample().unwrap().release();
+        let ((), lh02_at) = at_event(&clock, async {
+            advance(4_000);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let ((), lh03_at) = at_event(&clock, async {
+            advance(700);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            (lh02_at.utc_ms, lh02_at.monotonic_ms),
+            (start.utc_ms + 4_000, start.monotonic_ms + 4_000)
+        );
+        assert_eq!(lh03_at.monotonic_ms, lh02_at.monotonic_ms + 700);
+        let w = witnesses();
+        let lh02 = record(ReceiptKey::Lh02, &w, lh02_at, (u64::MAX, u64::MAX), [1; 16]).unwrap();
+        assert!(
+            lh02.observed_utc_ms > start.utc_ms && lh02.observed_monotonic_ms > start.monotonic_ms
+        );
+        let failed = at_event::<()>(&clock, async { Err(anyhow::anyhow!("producer refused")) });
+        assert!(
+            failed.await.is_err(),
+            "a failed event yields no receipt time"
+        );
     }
 }

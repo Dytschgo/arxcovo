@@ -22,7 +22,7 @@
 use super::{
     super::{
         release::selection_preimage_digest,
-        release_store::Preparation,
+        release_store::{DisabledFile, Preparation, PublicPreimage},
         witness::{
             DeploymentFacts, DeploymentRecord, host_boot_id, running_elf_digest, service_invocation,
         },
@@ -30,20 +30,23 @@ use super::{
     ServiceComposition,
 };
 use crate::{
-    service::{layout::Layout, native::PrivateStage},
+    service::{
+        layout::Layout,
+        native::{PrivateStage, read_public_selection},
+    },
     vm::{
         Capacity, DiskClaim, HostObservation, Id, Resources,
         linux_installed::{QualifierCustody, QualifierInputs, ServiceLedger, StorageSettlement},
     },
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use rustix::fs::{Mode, OFlags};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::Read,
     os::fd::{AsFd, OwnedFd},
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
 };
 
@@ -156,7 +159,7 @@ fn mount_identity(fd: &OwnedFd) -> Option<[u8; 32]> {
 pub(crate) struct StagedDeployment {
     stage: PrivateStage,
     storage: InstalledStorage,
-    public: PathBuf,
+    layout: Layout,
 }
 
 impl StagedDeployment {
@@ -165,11 +168,11 @@ impl StagedDeployment {
         stage: PrivateStage,
         storage: InstalledStorage,
     ) -> Result<Self> {
-        let parent = layout.config().parent().context("config parent")?;
+        layout.config().parent().context("config parent")?;
         Ok(Self {
             stage,
             storage,
-            public: parent.join("linux-test-vm.json"),
+            layout: layout.clone(),
         })
     }
 
@@ -250,20 +253,40 @@ fn parse_mem_available(text: &str) -> Option<u64> {
     kib.checked_mul(1024)
 }
 
-/// SHA-256 of the public selection file, or `None` for its proven absence (bounded read).
-fn observe_public(path: &Path) -> Result<Option<[u8; 32]>> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let mut bytes = Vec::new();
-    file.take(PUBLIC_MAX + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        u64::try_from(bytes.len())? <= PUBLIC_MAX,
-        "public selection bound"
-    );
-    Ok(Some(Sha256::digest(&bytes).into()))
+impl StagedDeployment {
+    /// The public selection through the held-parent checked reader (pinned parent, ancestors,
+    /// `O_NOFOLLOW`, single link, protection, unchanged identity/length/times), required to be
+    /// exactly the staged inactive preimage: absent, or the disabled bytes. A foreign file
+    /// refuses; the daemon never writes `/etc`.
+    fn observe_public(&self) -> Result<PublicPreimage> {
+        let seen = read_public_selection(&self.layout)
+            .map_err(|e| anyhow!("public selection refused the checked read: {e:?}"))?;
+        let file = match seen.file {
+            Some(f) => {
+                ensure!(
+                    u64::try_from(f.bytes.len())? <= PUBLIC_MAX,
+                    "public selection bound"
+                );
+                Some(DisabledFile {
+                    sha256: Sha256::digest(&f.bytes).into(),
+                    bytes: f.bytes,
+                    mode: f.mode,
+                    uid: f.uid,
+                    gid: f.gid,
+                    leaf: [f.leaf.0, f.leaf.1],
+                })
+            }
+            None => None,
+        };
+        ensure!(
+            file.as_ref().map(|f| f.sha256) == self.stage.preimage_sha256(),
+            "public selection differs from the staged preimage"
+        );
+        Ok(PublicPreimage {
+            parent: [seen.parent.0, seen.parent.1],
+            file,
+        })
+    }
 }
 
 impl DeploymentFacts for StagedDeployment {
@@ -298,15 +321,12 @@ impl DeploymentFacts for StagedDeployment {
         })
     }
 
-    /// The daemon never writes `/etc`: the public file must still be exactly the staged
-    /// inactive preimage (absent, or the disabled bytes); a foreign file refuses.
     fn verify_preimage(&self) -> Result<()> {
-        let observed = observe_public(&self.public)?;
-        ensure!(
-            observed == self.stage.preimage_sha256(),
-            "public selection differs from the staged preimage"
-        );
-        Ok(())
+        self.observe_public().map(drop)
+    }
+
+    fn public_preimage(&self) -> Result<PublicPreimage> {
+        self.observe_public()
     }
 
     fn workload(&self) -> Result<(Resources, DiskClaim)> {

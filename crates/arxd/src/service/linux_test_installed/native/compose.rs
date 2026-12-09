@@ -20,6 +20,7 @@ use super::{
         authority::{ActorRoute, KernelProbe, RouteConfig},
         clock::{KernelClock, PairedClock},
         grants::{self, GrantKind, GrantRegistry},
+        release_store,
         runtime::InstalledTestEffects,
         witness::{self, DeploymentFacts, Phase, WitnessSources},
     },
@@ -62,7 +63,11 @@ impl GrantIssuer for ArmedIssuer {
 fn current_stage(layout: &Layout) -> Option<PrivateStage> {
     let invocation = witness::service_invocation().ok()?;
     let boot = witness::host_boot_id().ok()?;
-    read_private_stage(layout, invocation, boot).ok().flatten()
+    let release = layout.state().join("linux-test");
+    let spent = |nonce: &[u8; 32]| release_store::preparation_spent(&release, nonce);
+    read_private_stage(layout, invocation, boot, &spent)
+        .ok()
+        .flatten()
 }
 
 fn same_peer(e: &ValidatedLinuxTestVmEnrollment, uid: u32, gid: u32, principal: &str) -> bool {

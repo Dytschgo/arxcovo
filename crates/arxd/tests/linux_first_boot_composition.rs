@@ -1,14 +1,19 @@
-//! F-3f first-boot composition, measured on the built `arxd` binary.
+//! F-3f checks on the built `arxd` binary. These are artifact checks, not journeys.
 //!
-//! The in-process journeys (pristine startup, staged qualify, activation, loss, revoke and the
-//! second boot) run against the real listener in the library tests
-//! (`service/application/tests/local_intake/installed_vm/{staging,delivery,recovery}.rs`).
-//! This file checks what only the shipped artifact can show: the native installed composition is
-//! linked into the measured binary on native Linux x86-64 (and absent elsewhere), and an
-//! unmanaged start, booted twice, refuses before any layout read and leaves no TEST state,
-//! actor socket or `/run/arxcovo/installed` tree behind. A real systemd manager, KVM, cgroup v2,
-//! the private `/etc/arxcovo` stage and the enrolled storage producers are **unverified on real
-//! hardware** here.
+//! The one genuine two-boot journey of the same clone (staging, qualify with v2 provenance,
+//! tracked activation, Boot 1 and Boot 2, charged cleanup, signed revoke, closed surface) runs
+//! against the real listener in the library tests
+//! (`service/application/tests/local_intake/installed_vm/delivery.rs`,
+//! `staged_two_boot_journey_of_one_clone_through_signed_revoke`), over fixture effects.
+//!
+//! This file checks only what the shipped artifact can show:
+//! - a linkage scan: the native installed composition's markers are present in the binary on
+//!   native Linux x86-64 and absent elsewhere. Linked is not exercised.
+//! - two unmanaged process starts (not VM boots) each refuse before any layout read and leave no
+//!   TEST state or `/run/arxcovo/installed` tree behind.
+//!
+//! Composition under a real systemd manager, KVM, cgroup v2, the private `/etc/arxcovo` stage,
+//! the enrolled storage producers and real VM boots are **unverified on real hardware**.
 #![forbid(unsafe_code)]
 
 use std::{path::Path, process::Stdio, time::Duration};
@@ -33,8 +38,9 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// Linkage scan only; native composition at runtime is **unverified on real hardware**.
 #[test]
-fn measured_binary_reaches_native_composition() {
+fn native_composition_markers_are_linked_only_into_the_native_linux_binary() {
     let path = Path::new(env!("CARGO_BIN_EXE_arxd"));
     let len = std::fs::metadata(path).unwrap().len();
     assert!(len > 0 && len < (1 << 30), "binary size {len}");
@@ -76,8 +82,9 @@ fn tree(dir: &Path) -> Vec<String> {
     names
 }
 
+/// Two refused process starts, not two VM boots; real boots are **unverified on real hardware**.
 #[tokio::test]
-async fn two_unmanaged_boots_refuse_before_layout_and_leave_no_test_state() {
+async fn two_unmanaged_process_starts_refuse_before_layout_and_leave_no_test_state() {
     #[cfg(unix)]
     if rustix::process::geteuid().is_root() {
         // The refusal under test is the unprivileged one; a root runner proves nothing here.

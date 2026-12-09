@@ -176,7 +176,16 @@ pub(crate) async fn serve_control_stream<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let verb = request.verb();
     let outcome = match entry.get_or_open_runtime(pinned).await {
-        Ok(Some(runtime)) => runtime.execute_control(&peer_binding, request).await,
+        Ok(Some(runtime)) => match request {
+            Request::Readback { request } => match runtime.readback(&peer_binding, &request) {
+                Some(data) => {
+                    let _ = Outcome::send_readback(data, &mut stream).await;
+                    return Ok(());
+                }
+                None => Outcome::Refused,
+            },
+            request => runtime.execute_control(&peer_binding, request).await,
+        },
         Ok(None) => Outcome::Refused,
         Err(_) => Outcome::Unconfirmed,
     };
