@@ -324,9 +324,12 @@ mod cluster_build_executor;
 #[cfg(target_os = "linux")]
 pub(crate) mod cluster_build;
 
-/// Private installed Linux TEST entries selected before any runtime starts: the exact
-/// `linux-test-actor` argv and the exact `--linux-test-bootstrap` child argv. Every other argv
-/// returns `None`, leaving ordinary dispatch (including `service status`) unchanged.
+/// Private installed Linux TEST entries selected before any runtime starts. Any argv whose
+/// first argument is `linux-test-actor` is claimed: exactly `["linux-test-actor"]` runs the
+/// actor and any other such argv (for example `["linux-test-actor", "--x"]`) returns
+/// `Some(2)`, the usage exit. The exact `["--linux-test-bootstrap"]` argv selects the
+/// bootstrap child. Every other argv returns `None`, leaving ordinary dispatch (including
+/// `service status`) unchanged.
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",

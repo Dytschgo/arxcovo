@@ -326,6 +326,9 @@ pub(crate) struct ServiceApplication<H = Native> {
     linux_test_selection: Arc<InstalledLinuxSelection>,
     #[cfg(any(target_os = "linux", test))]
     linux_test_control: Option<Arc<InstalledControlEntry>>,
+    /// Exact diagnostic lines this service wrote for a TEST-closed degrade (alignment §4.4).
+    #[cfg(any(target_os = "linux", test))]
+    linux_test_diagnostics: Vec<String>,
     #[cfg(test)]
     discovery: Option<tokio::task::JoinHandle<Result<(), ExitCode>>>,
     #[cfg(test)]
@@ -379,6 +382,8 @@ impl<H: Hooks> ServiceApplication<H> {
             linux_test_selection: Arc::default(),
             #[cfg(any(target_os = "linux", test))]
             linux_test_control: None,
+            #[cfg(any(target_os = "linux", test))]
+            linux_test_diagnostics: Vec::new(),
             #[cfg(test)]
             discovery: None,
             #[cfg(test)]
@@ -528,7 +533,9 @@ impl<H: Hooks> Application for ServiceApplication<H> {
                 // Alignment §4.4: an enabled-selection store failure closes TEST only; the
                 // ordinary service keeps its four tools and records the category alone.
                 entry.close_test().map_err(|_| ExitCode::Config)?;
-                eprintln!("arxd: {LINUX_TEST_STORE}");
+                let line = format!("arxd: {LINUX_TEST_STORE}");
+                eprintln!("{line}");
+                self.linux_test_diagnostics.push(line);
             }
         }
         Ok(())

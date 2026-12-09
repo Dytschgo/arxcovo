@@ -10,6 +10,8 @@ use crate::service::owner_cli::linux_test::Request as ControlRequest;
 use crate::store::vm::installed_linux::{OutboxKind, OutboxState};
 use crate::vm::{Action, Status};
 
+mod clone_grant;
+
 const WAIT: Duration = Duration::from_secs(5);
 
 async fn control(d: &Driver, bytes: &[u8]) -> Outcome {

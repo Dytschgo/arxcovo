@@ -28,6 +28,16 @@ mod linux_bootstrap;
     target_pointer_width = "64",
     any(target_env = "gnu", target_env = "musl")
 ))]
+pub(crate) use linux_bootstrap::{
+    handoff::{MAX_LEN as BOOTSTRAP_HANDOFF_MAX, file_name as bootstrap_handoff_name},
+    native::run_handoff as run_bootstrap_handoff,
+};
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
 mod linux_cgroup_controls;
 pub(crate) mod linux_cgroup_spawn;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

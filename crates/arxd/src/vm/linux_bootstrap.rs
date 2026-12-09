@@ -10,6 +10,13 @@
     any(target_env = "gnu", target_env = "musl")
 ))]
 pub(super) mod channel;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(super) mod handoff;
 pub(super) mod manifest;
 pub(super) mod wire;
 
@@ -102,6 +109,29 @@ pub(super) mod native {
         })?;
         wait.check()?;
         exec.exec()
+    }
+
+    /// Budget for the whole early handshake once the child has consumed its handoff.
+    const HANDOFF_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+
+    /// Decodes the consumed one-use handoff against what the selected bootstrap child observed
+    /// itself (fd 0's cookie, its parent actor's `SO_PEERCRED` pid and its own owner ids), then
+    /// runs the bootstrap. Returns only on refusal; success replaces the process image.
+    pub(crate) fn run_handoff(
+        bytes: &[u8],
+        cookie: u64,
+        actor: u32,
+        owner: (u32, u32),
+    ) -> io::Result<Infallible> {
+        let observed = super::handoff::Observed {
+            cookie,
+            actor,
+            owner,
+        };
+        let enrollment = super::handoff::decode(bytes, observed)?;
+        let cancelled = || false;
+        let wait = Wait::new(std::time::Instant::now() + HANDOFF_BUDGET, &cancelled);
+        run(enrollment, &wait)
     }
 
     pub(super) fn exchange(

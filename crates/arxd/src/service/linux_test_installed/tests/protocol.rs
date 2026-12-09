@@ -143,9 +143,21 @@ fn pending_requests_are_capped_and_retired_by_replies() {
             .unwrap();
         actor.accept(&request, NOW).unwrap();
     }
-    let over = service
-        .next(Verb::QualifierStep, scope(), NOW + 9, vec![])
-        .unwrap();
+    // The sender caps its own outstanding requests too; a peer that ignores that cap is
+    // refused by the receiver.
+    assert!(
+        service
+            .next(Verb::QualifierStep, scope(), NOW + 9, vec![])
+            .is_err()
+    );
+    let over = Frame {
+        verb: Verb::QualifierStep,
+        sequence: u64::try_from(MAX_PENDING).unwrap() + 1,
+        binding: binding(),
+        scope: scope(),
+        deadline_mono_ms: NOW + 9,
+        body: vec![],
+    };
     assert!(actor.accept(&over, NOW).is_err(), "pending cap");
     // Refusal leaves the session state untouched; one reply frees one slot.
     let reply = actor
@@ -153,4 +165,58 @@ fn pending_requests_are_capped_and_retired_by_replies() {
         .unwrap();
     service.accept(&reply, NOW).unwrap();
     actor.accept(&over, NOW).unwrap();
+}
+
+/// F-3b N2: a side only accepts a reply to its own oldest outstanding request, with that
+/// request's exact scope; unsolicited, duplicated and mis-scoped replies refuse unchanged.
+#[test]
+fn replies_must_answer_our_own_outstanding_requests() {
+    let (mut service, mut actor) = pair();
+    // A well-formed reply the service never asked for: the actor holds a pending slot from
+    // the service's earlier request, but that reply arrives before any service request.
+    let hello = actor
+        .next(Verb::Hello, Scope::default(), NOW + 5, vec![])
+        .unwrap();
+    service.accept(&hello, NOW).unwrap();
+    let unsolicited = Frame {
+        verb: Verb::Status,
+        sequence: 2,
+        binding: binding(),
+        scope: scope(),
+        deadline_mono_ms: NOW + 5,
+        body: vec![],
+    };
+    assert!(service.accept(&unsolicited, NOW).is_err(), "unsolicited");
+    assert!(service.awaiting.is_empty());
+    let request = service
+        .next(Verb::Challenge, Scope::default(), NOW + 5, vec![])
+        .and_then(|challenge| {
+            actor.accept(&challenge, NOW)?;
+            service.next(Verb::GuestStop, scope(), NOW + 5, vec![])
+        })
+        .unwrap();
+    assert_eq!(
+        service.awaiting.front().map(|(seq, _)| *seq),
+        Some(request.sequence)
+    );
+    actor.accept(&request, NOW).unwrap();
+    // A reply carrying another request's scope refuses and leaves the request outstanding.
+    let mut other = scope();
+    other.attempt += 1;
+    let wrong = actor.next(Verb::Status, other, NOW + 5, vec![]).unwrap();
+    assert!(service.accept(&wrong, NOW).is_err(), "mis-scoped");
+    assert_eq!(service.awaiting.len(), 1);
+    // The exact reply retires it; a duplicate of that reply is then unsolicited.
+    let exact = Frame {
+        sequence: wrong.sequence,
+        scope: scope(),
+        ..wrong.clone()
+    };
+    service.accept(&exact, NOW).unwrap();
+    assert!(service.awaiting.is_empty());
+    let duplicate = Frame {
+        sequence: exact.sequence + 1,
+        ..exact
+    };
+    assert!(service.accept(&duplicate, NOW).is_err(), "duplicate");
 }

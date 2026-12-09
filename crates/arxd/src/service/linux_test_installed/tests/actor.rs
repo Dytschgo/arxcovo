@@ -240,9 +240,11 @@ fn forged_actor_peer_mints_nothing() {
     any(target_env = "gnu", target_env = "musl")
 ))]
 mod native_tests {
-    use super::super::native::{entry, prepare_installed_root, publish_enrollment};
+    use super::super::native::{entry, prepare_installed_root, publish_enrollment, serve_on};
     use super::*;
+    use crate::service::linux_test_installed::protocol::{Verb, read_frame};
     use std::os::unix::fs::MetadataExt;
+    use std::{io::Read as _, io::Write as _, os::unix::net::UnixStream};
 
     #[test]
     fn cli_invocations_exit_before_any_effect() {
@@ -283,5 +285,35 @@ mod native_tests {
         let link = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(tmp.path(), link.path().join("installed")).unwrap();
         assert!(prepare_installed_root(link.path(), owner).is_err());
+    }
+
+    /// F-3b N8: the actor reads and writes nothing unless the service end of its socket has
+    /// the expected `SO_PEERCRED` uid (root in production; injected here so the check runs
+    /// unprivileged against a real kernel socket pair).
+    #[test]
+    fn actor_requires_the_service_peer_uid_before_any_byte() {
+        let me = rustix::process::geteuid().as_raw();
+        let invocation = [7; 16];
+        let (actor_end, mut service_end) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || serve_on(actor_end, invocation, me));
+        let mut pre = [0u8; PREAMBLE];
+        pre[..16].fill(1);
+        pre[16..32].fill(2);
+        pre[32..].fill(3);
+        service_end.write_all(&pre).unwrap();
+        let hello = read_frame(&mut service_end).unwrap();
+        assert_eq!((hello.verb, hello.sequence), (Verb::Hello, 1));
+        assert_eq!(hello.binding, binding_from_preamble(&pre, invocation));
+        drop(service_end);
+        worker.join().unwrap().unwrap();
+
+        let (actor_end, mut service_end) = UnixStream::pair().unwrap();
+        let refused = serve_on(actor_end, invocation, me.wrapping_add(1));
+        assert!(refused.is_err());
+        let mut rest = Vec::new();
+        service_end
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(service_end.read_to_end(&mut rest).unwrap(), 0, "no Hello");
     }
 }
