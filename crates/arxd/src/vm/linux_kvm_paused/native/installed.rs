@@ -9,11 +9,15 @@
 //! service-side release gate: [`OpaqueHost::qualified`] requires the same fresh attempt's
 //! durable `Qualified` terminal, an authenticated Ready carrying the pinned
 //! `QUALIFIER_POLICY_SHA256`, and the attributable reap of its paused child. Recovery or an
-//! earlier attempt cannot qualify. F-3b splits the proxy across the authenticated actor socket.
+//! earlier attempt cannot qualify. F-3d splits the proxy across the authenticated actor socket
+//! (`vm::linux_installed::qualifier`); [`ActorQualifier`] is the actor's protected provider.
 #![forbid(unsafe_code)]
 
+mod provider;
 #[cfg(test)]
 mod tests;
+
+pub(in crate::vm) use provider::ActorQualifier;
 
 use std::{collections::HashMap, fs::OpenOptions, task::Poll};
 
@@ -59,6 +63,18 @@ pub(in crate::vm) fn open_installed<E: InstalledQualifier>(
 pub(in crate::vm) struct Ref {
     session: Token,
     slot: u64,
+}
+
+impl Ref {
+    /// Wire form for the service's remote handle; it names a slot and authorizes nothing.
+    pub(in crate::vm) fn wire(&self) -> (Token, u64) {
+        (self.session, self.slot)
+    }
+
+    /// A remote handle as sent back by the service; the host refuses another session's.
+    pub(in crate::vm) fn from_wire((session, slot): (Token, u64)) -> Self {
+        Self { session, slot }
+    }
 }
 
 #[derive(Clone, Copy, Default)]

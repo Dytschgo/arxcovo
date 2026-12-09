@@ -13,22 +13,58 @@ pub(crate) mod control;
 #[cfg(any(test, target_os = "linux"))]
 mod grants;
 // Dormant effects port kept only as a test double since F-3b removed it from production.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+mod authority;
 #[cfg(test)]
+#[path = "linux_test_installed/tests/dormant.rs"]
+mod dormant;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
 mod native;
 #[cfg(any(test, target_os = "linux"))]
-mod protocol;
+pub(crate) mod protocol;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod release;
 #[cfg(any(test, target_os = "linux"))]
 mod release_store;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod runtime;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+mod session;
 #[cfg(any(test, target_os = "linux"))]
 mod slot;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+mod witness;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) use control::{InstalledControlEntry, LazyEffectsFactory, StagedPeerCheck};
 #[cfg(test)]
-pub(crate) use native::NativeDormantEffects;
+pub(crate) use dormant::NativeDormantEffects;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) use native::open_native_effects;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) use runtime::{InstalledTestEffects, InstalledTestRuntime};
 

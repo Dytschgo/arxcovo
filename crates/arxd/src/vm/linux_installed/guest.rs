@@ -1,0 +1,449 @@
+//! Guest route (alignment §4.6–§4.8): the service-side [`ActorBackendProxy`] behind
+//! `LiveBackendPort`, the actor-side [`ActorGuest`] (the sole non-test constructor of
+//! `NativeGuestCustody` and therefore of `NativeLinuxFence`), the actor's journal proxy and the
+//! service's journal server.
+//!
+//! Public Start and graceful Stop spend their `DeliveryGuard` on the service: the wire grant is
+//! registered inside `deliver` and pushed with the request afterwards; the actor accepts it into
+//! `PublicEffects` and binds the A1 start fence (or the stop fence) before any Go or `cont`.
+//! Without a bound fence the custody refuses Go and `cont`. Readiness is re-checked by the
+//! service against the challenge it issued. The journal proxy forwards typed calls; the service
+//! applies them with its **own** ledger authority and re-seals closure reports against its own
+//! leaf and pidfd observations (`seal_remote_same_boot`). No proof, wait, `Instant` or permit
+//! is ever encoded.
+//!
+//! The actor's replies are dispositions, never evidence: readiness returns the raw `HelloAck`
+//! frame, which the service verifies with its own challenge and its own ledger's running
+//! record; a release is minted only when the service's ledger holds the boot's record closed;
+//! storage settles only through the service's own storage custody. Guest link loss is polled
+//! over the control lane and drops the service-side readiness sender while the actor lives.
+#![forbid(unsafe_code)]
+
+mod actor;
+#[cfg(test)]
+#[path = "tests/guest.rs"]
+mod tests;
+
+pub(super) use actor::ActorGuest;
+#[cfg(test)]
+use actor::bind_fence;
+
+use super::{ActorRpc, JournalServer, LedgerView};
+use crate::{
+    mcp::vm::linux_test_run::{
+        BootIdentity, DeliveryGuard, GracefulStop, Guarded, LiveBoot, OfflineTestVm,
+        ReadinessChallenge, ReadinessWitness, ReleaseEvidence, StorageRelease,
+    },
+    service::linux_test_installed::{
+        clock::PairedClock,
+        protocol::{Scope, Verb},
+        runtime::{BoxFuture, LiveBackendPort},
+    },
+    vm::Id,
+};
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+use tokio::{sync::watch, time::Instant as TokioInstant};
+
+/// Extra allowance for the session round trip beyond the operation's own budget.
+const SLACK: Duration = Duration::from_secs(2);
+const LOSS_POLL: Duration = Duration::from_millis(250);
+/// Deadline of one guest-link poll on the control lane.
+const LINK_POLL: Duration = Duration::from_secs(2);
+/// Largest `HelloAck` frame the actor may relay for the service to verify.
+const READY_FRAME_MAX: usize = 1024;
+const KIND_START: u8 = 2;
+const KIND_STOP: u8 = 3;
+
+/// Service-side issuer of wire grants (`ARXG`, 101 bytes), registered under the release
+/// guards inside `DeliveryFence::deliver`. `None` refuses the transfer.
+pub(crate) trait GrantIssuer: Send + Sync {
+    fn issue(&self, boot: &BootIdentity, kind: u8, by_mono_ms: u64) -> Option<[u8; 101]>;
+}
+
+/// F-3d production issuer: guest grants are minted only under the runtime's release guards
+/// (F-3f), so every guarded Start and Stop refuses before any effect.
+pub(crate) struct UnissuedGrants;
+
+impl GrantIssuer for UnissuedGrants {
+    fn issue(&self, _: &BootIdentity, _: u8, _: u64) -> Option<[u8; 101]> {
+        None
+    }
+}
+
+/// The service's own storage custody for a disposed TEST generation: `(artifacts gone, claim
+/// settled)`, observed by the service, never reported by the actor.
+pub(crate) trait StorageSettlement: Send + Sync {
+    fn settled(&self, offline: &OfflineTestVm) -> (bool, bool);
+}
+
+/// F-3d production settlement: storage custody arrives with F-3e, so nothing settles and every
+/// claim stays charged for reconciliation.
+pub(crate) struct UnsettledStorage;
+
+impl StorageSettlement for UnsettledStorage {
+    fn settled(&self, _: &OfflineTestVm) -> (bool, bool) {
+        (false, false)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum GuestCall {
+    Start {
+        boot: BootIdentity,
+        grant: Vec<u8>,
+        budget_ms: u64,
+    },
+    Ready {
+        boot: BootIdentity,
+        token: Id,
+        budget_ms: u64,
+    },
+    Stop {
+        boot: BootIdentity,
+        grant: Vec<u8>,
+        budget_ms: u64,
+    },
+    Release {
+        boot: BootIdentity,
+        force: bool,
+        budget_ms: u64,
+    },
+    Dispose {
+        offline: OfflineTestVm,
+        budget_ms: u64,
+    },
+}
+
+impl GuestCall {
+    const fn verb(&self) -> Verb {
+        match self {
+            Self::Start { .. } => Verb::GuestStart,
+            Self::Ready { .. } => Verb::GuestReady,
+            Self::Stop { .. } => Verb::GuestStop,
+            Self::Release { force: true, .. } => Verb::GuestForce,
+            Self::Release { force: false, .. } => Verb::GuestRecover,
+            Self::Dispose { .. } => Verb::GuestDispose,
+        }
+    }
+}
+
+/// What the actor did, never a proof: the service mints every witness and evidence itself.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum GuestReply {
+    Started,
+    /// The hex `HelloAck` frame the guest answered the service's challenge with.
+    Ready(String),
+    /// The graceful stop released the boot (`false`: it needs a reap).
+    Stopped(bool),
+    Released,
+    Disposed,
+}
+
+fn scope_for(vm: Id, boot: Id) -> Scope {
+    Scope {
+        transaction: boot,
+        operation: vm,
+        attempt: 1,
+        writer_generation: 1,
+        expected_revision: 1,
+    }
+}
+
+fn budget(by: TokioInstant) -> u64 {
+    let left = by.saturating_duration_since(TokioInstant::now());
+    u64::try_from(left.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Service-side `LiveBackendPort` over the actor session. The one cached `Arc` is returned by
+/// `NativeInstalledEffects::live_backend`; it holds no actor-side object.
+pub(crate) struct ActorBackendProxy {
+    rpc: Arc<dyn ActorRpc>,
+    issuer: Arc<dyn GrantIssuer>,
+    journal: Arc<dyn JournalServer>,
+    ledger: Arc<dyn LedgerView>,
+    storage: Arc<dyn StorageSettlement>,
+    clock: Arc<PairedClock>,
+    live: Arc<Mutex<HashMap<BootIdentity, watch::Sender<()>>>>,
+}
+
+impl ActorBackendProxy {
+    /// `journal` and `ledger` are the service's own journal server and ledger view for this
+    /// session; `storage` is its storage custody.
+    pub(crate) fn new(
+        rpc: Arc<dyn ActorRpc>,
+        issuer: Arc<dyn GrantIssuer>,
+        (journal, ledger): (Arc<dyn JournalServer>, Arc<dyn LedgerView>),
+        storage: Arc<dyn StorageSettlement>,
+        clock: Arc<PairedClock>,
+    ) -> Self {
+        Self {
+            rpc,
+            issuer,
+            journal,
+            ledger,
+            storage,
+            clock,
+            live: Arc::default(),
+        }
+    }
+
+    /// Release evidence for `boot`, minted only from the service ledger's closed record.
+    fn released(&self, boot: BootIdentity) -> Option<ReleaseEvidence> {
+        let closed = self.ledger.closed(&boot);
+        let ev = ReleaseEvidence::verified(boot, closed, closed)?;
+        self.forget(&boot);
+        Some(ev)
+    }
+
+    async fn call(&self, call: GuestCall, scope: Scope, timeout: Duration) -> Option<GuestReply> {
+        let (rpc, journal) = (Arc::clone(&self.rpc), Arc::clone(&self.journal));
+        let body = serde_json::to_vec(&call).ok()?;
+        let verb = call.verb();
+        let joined = tokio::task::spawn_blocking(move || {
+            rpc.call(
+                verb,
+                scope,
+                body,
+                timeout.saturating_add(SLACK),
+                Some(&*journal),
+            )
+        });
+        let (reply, body) = joined.await.ok()?.ok()?;
+        (reply == Verb::Status).then_some(())?;
+        serde_json::from_slice(&body).ok()
+    }
+
+    /// Issues and registers the grant inside the guarded transfer; never holds guards across
+    /// the request.
+    fn grant(
+        &self,
+        fence: &DeliveryGuard,
+        boot: BootIdentity,
+        by: TokioInstant,
+        kind: u8,
+    ) -> Option<Vec<u8>> {
+        let now = self.clock.sample().ok()?.release().monotonic_ms;
+        let deadline_ms = now.checked_add(budget(by))?;
+        let mut issued = None;
+        let grants = &self.issuer;
+        fence
+            .deliver(boot, by, &mut || {
+                issued = Some(
+                    grants
+                        .issue(&boot, kind, deadline_ms)
+                        .context("grant refused")?,
+                );
+                Ok(())
+            })
+            .ok()?;
+        issued.map(|g| g.to_vec())
+    }
+
+    fn forget(&self, boot: &BootIdentity) {
+        self.live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(boot);
+    }
+
+    /// The service-side sender drops on actor loss, release, session failure, or loss of the
+    /// boot's guest link as the actor reports it over the control lane.
+    fn connect(&self, boot: BootIdentity) -> LiveBoot {
+        let (tx, rx) = watch::channel(());
+        let (rpc, live) = (Arc::clone(&self.rpc), Arc::clone(&self.live));
+        live.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(boot, tx);
+        let scope = scope_for(boot.vm.vm_id, boot.boot_id);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(LOSS_POLL).await;
+                let link = Arc::clone(&rpc);
+                let up = tokio::task::spawn_blocking(move || {
+                    let body = serde_json::to_vec(&boot).ok()?;
+                    link.control(Verb::Reconcile, scope, body, LINK_POLL).ok()
+                })
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|(verb, body)| verb == Verb::Observation && body == [1]);
+                let mut map = live.lock().unwrap_or_else(PoisonError::into_inner);
+                let closed = map.get(&boot).is_none_or(watch::Sender::is_closed);
+                if closed || !up || !rpc.alive() {
+                    map.remove(&boot);
+                    return;
+                }
+            }
+        });
+        LiveBoot {
+            identity: boot,
+            guest_connected: rx,
+        }
+    }
+
+    async fn release(
+        &self,
+        boot: BootIdentity,
+        force: bool,
+        by: TokioInstant,
+    ) -> Option<ReleaseEvidence> {
+        let budget_ms = budget(by);
+        let call = GuestCall::Release {
+            boot,
+            force,
+            budget_ms,
+        };
+        let reply = self
+            .call(
+                call,
+                scope_for(boot.vm.vm_id, boot.boot_id),
+                Duration::from_millis(budget_ms),
+            )
+            .await;
+        let GuestReply::Released = reply? else {
+            return None;
+        };
+        self.released(boot)
+    }
+}
+
+impl LiveBackendPort for ActorBackendProxy {
+    /// Unguarded Start is never a public transfer here.
+    fn start(&self, _: BootIdentity, _: TokioInstant) -> BoxFuture<'_, Option<LiveBoot>> {
+        Box::pin(async { None })
+    }
+
+    fn start_guarded(
+        &self,
+        boot: BootIdentity,
+        by: TokioInstant,
+        fence: DeliveryGuard,
+    ) -> BoxFuture<'_, Guarded<Option<LiveBoot>>> {
+        Box::pin(async move {
+            let Some(grant) = self.grant(&fence, boot, by, KIND_START) else {
+                return Guarded::Refused;
+            };
+            let budget_ms = budget(by);
+            let call = GuestCall::Start {
+                boot,
+                grant,
+                budget_ms,
+            };
+            let scope = scope_for(boot.vm.vm_id, boot.boot_id);
+            match self
+                .call(call, scope, Duration::from_millis(budget_ms))
+                .await
+            {
+                Some(GuestReply::Started) => Guarded::Delivered(Some(self.connect(boot))),
+                _ => Guarded::Delivered(None),
+            }
+        })
+    }
+
+    fn readiness<'a>(
+        &'a self,
+        challenge: &'a ReadinessChallenge,
+        by: TokioInstant,
+    ) -> BoxFuture<'a, Option<ReadinessWitness>> {
+        Box::pin(async move {
+            let (boot, token) = (challenge.boot(), challenge.token());
+            let budget_ms = budget(by);
+            let call = GuestCall::Ready {
+                boot,
+                token,
+                budget_ms,
+            };
+            let reply = self.call(
+                call,
+                scope_for(boot.vm.vm_id, boot.boot_id),
+                Duration::from_millis(budget_ms),
+            );
+            let GuestReply::Ready(frame) = reply.await? else {
+                return None;
+            };
+            (frame.len() <= 2 * READY_FRAME_MAX).then_some(())?;
+            let witness = challenge.verify(&hex::decode(frame).ok()?)?;
+            self.ledger.running(&boot).then_some(witness)
+        })
+    }
+
+    fn graceful_stop(&self, _: BootIdentity, _: TokioInstant) -> BoxFuture<'_, GracefulStop> {
+        Box::pin(async { GracefulStop::NeedsReap })
+    }
+
+    fn graceful_stop_guarded(
+        &self,
+        boot: BootIdentity,
+        by: TokioInstant,
+        fence: DeliveryGuard,
+    ) -> BoxFuture<'_, Guarded<GracefulStop>> {
+        Box::pin(async move {
+            let Some(grant) = self.grant(&fence, boot, by, KIND_STOP) else {
+                return Guarded::Refused;
+            };
+            let budget_ms = budget(by);
+            let call = GuestCall::Stop {
+                boot,
+                grant,
+                budget_ms,
+            };
+            let scope = scope_for(boot.vm.vm_id, boot.boot_id);
+            match self
+                .call(call, scope, Duration::from_millis(budget_ms))
+                .await
+            {
+                Some(GuestReply::Stopped(true)) => Guarded::Delivered(
+                    self.released(boot)
+                        .map_or(GracefulStop::NeedsReap, GracefulStop::Released),
+                ),
+                _ => Guarded::Delivered(GracefulStop::NeedsReap),
+            }
+        })
+    }
+
+    fn force_reap(
+        &self,
+        boot: BootIdentity,
+        by: TokioInstant,
+    ) -> BoxFuture<'_, Option<ReleaseEvidence>> {
+        Box::pin(self.release(boot, true, by))
+    }
+
+    fn recover(
+        &self,
+        boot: BootIdentity,
+        by: TokioInstant,
+    ) -> BoxFuture<'_, Option<ReleaseEvidence>> {
+        Box::pin(self.release(boot, false, by))
+    }
+
+    fn dispose(
+        &self,
+        offline: OfflineTestVm,
+        by: TokioInstant,
+    ) -> BoxFuture<'_, Option<StorageRelease>> {
+        Box::pin(async move {
+            let budget_ms = budget(by);
+            let vm = offline.vm();
+            let call = GuestCall::Dispose { offline, budget_ms };
+            let reply = self.call(
+                call,
+                scope_for(vm.vm_id, vm.claim),
+                Duration::from_millis(budget_ms),
+            );
+            let GuestReply::Disposed = reply.await? else {
+                return None;
+            };
+            let (gone, settled) = self.storage.settled(&offline);
+            StorageRelease::verified(vm, gone, settled)
+        })
+    }
+}

@@ -2,7 +2,7 @@
 //! copy of the installed layout (owner = the test user, so no root is required).
 #![forbid(unsafe_code)]
 
-use super::native::{Handoff, Refusal, consume};
+use super::native::{Handoff, Refusal, consume, consume_unrooted};
 use crate::vm::{BOOTSTRAP_HANDOFF_MAX, bootstrap_handoff_name};
 use rustix::{
     net::{AddressFamily, SocketFlags, SocketType, socketpair, sockopt},
@@ -81,13 +81,7 @@ impl Fixture {
         path
     }
     fn consume(&self) -> Result<Handoff, Refusal> {
-        consume(
-            self.child.as_fd(),
-            &self.installed,
-            false,
-            self.parent,
-            self.owner,
-        )
+        consume_unrooted(self.child.as_fd(), &self.installed, self.parent, self.owner)
     }
 }
 
@@ -114,9 +108,9 @@ fn wrong_cookie_owner_parent_or_channel_refuses_before_consuming() {
     assert!(foreign.exists());
     let leaf = fx.stage(fx.cookie, b"x", 0o400);
     let owner = (fx.owner.0.wrapping_add(1), fx.owner.1);
-    let peer = consume(fx.child.as_fd(), &fx.installed, false, fx.parent, owner);
+    let peer = consume_unrooted(fx.child.as_fd(), &fx.installed, fx.parent, owner);
     assert!(peer.is_err(), "another owner");
-    let parent = consume(fx.child.as_fd(), &fx.installed, false, 1, fx.owner);
+    let parent = consume_unrooted(fx.child.as_fd(), &fx.installed, 1, fx.owner);
     assert!(parent.is_err(), "not the parent actor");
     let (_, stream) = socketpair(
         AddressFamily::UNIX,
@@ -125,7 +119,7 @@ fn wrong_cookie_owner_parent_or_channel_refuses_before_consuming() {
         None,
     )
     .unwrap();
-    let usage = consume(stream.as_fd(), &fx.installed, false, fx.parent, fx.owner);
+    let usage = consume_unrooted(stream.as_fd(), &fx.installed, fx.parent, fx.owner);
     assert_eq!(usage.unwrap_err(), Refusal::Usage);
     assert!(leaf.exists(), "every refusal left the leaf in place");
     fx.consume().unwrap();
@@ -180,17 +174,16 @@ fn runtime_and_installed_identity_and_links_refuse() {
 
     let linked = fx.installed.with_file_name("linked-installed");
     std::os::unix::fs::symlink(&fx.installed, &linked).unwrap();
-    let via_link = consume(fx.child.as_fd(), &linked, false, fx.parent, fx.owner);
+    let via_link = consume_unrooted(fx.child.as_fd(), &linked, fx.parent, fx.owner);
     assert!(via_link.is_err(), "linked installed root");
     // The production policy additionally requires the root-owned 0755 installed root.
     if !getuid().is_root() {
-        let strict = consume(fx.child.as_fd(), &fx.installed, true, fx.parent, fx.owner);
+        let strict = consume(fx.child.as_fd(), &fx.installed, fx.parent, fx.owner);
         assert!(strict.is_err(), "user-owned installed root");
     }
-    let relative = consume(
+    let relative = consume_unrooted(
         fx.child.as_fd(),
         Path::new("installed"),
-        false,
         fx.parent,
         fx.owner,
     );

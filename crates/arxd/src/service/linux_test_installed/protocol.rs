@@ -23,7 +23,7 @@ use std::{
 pub(crate) const MAGIC: &[u8; 4] = b"ARXA";
 pub(crate) const VERSION: u8 = 1;
 pub(crate) const HEADER: usize = 146;
-pub(crate) const MAX_BODY: usize = 1024;
+pub(crate) const MAX_BODY: usize = 4096;
 pub(crate) const MAX_FRAME: usize = HEADER + MAX_BODY;
 /// Outstanding requests one side may have unanswered.
 pub(crate) const MAX_PENDING: usize = 8;
@@ -74,6 +74,9 @@ verbs! {
     ClosureReport = 20 => Actor,
     RevokeAck = 21 => Actor,
     Refused = 22 => Actor,
+    Journal = 23 => Actor,
+    JournalReply = 24 => Service,
+    GuestReady = 25 => Service,
 }
 
 impl Verb {
@@ -88,6 +91,7 @@ impl Verb {
                 | Self::ClosureReport
                 | Self::RevokeAck
                 | Self::Refused
+                | Self::JournalReply
         )
     }
 }

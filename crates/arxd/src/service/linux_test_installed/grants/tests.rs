@@ -52,6 +52,11 @@ fn issue_caps_deadline_at_lease_operation_and_receipt_expiry() {
 fn grant_lease_expires_without_actor_contact() {
     let reg = GrantRegistry::new(1).unwrap();
     let g = reg.issue(request(GrantKind::Clone), NOW).unwrap();
+    assert_eq!(
+        reg.live_ids(),
+        vec![g.grant_id()],
+        "the heartbeat renews it"
+    );
     assert!(reg.admits(&g, NOW + LEASE_MS - 1));
     assert!(!reg.admits(&g, NOW + LEASE_MS));
     // A heartbeat inside the lease extends it, never past the cap.
@@ -61,6 +66,10 @@ fn grant_lease_expires_without_actor_contact() {
     assert_eq!(reg.expire(NOW + 1_499 + LEASE_MS), 0);
     assert_eq!(reg.expire(NOW + 1_500 + LEASE_MS), 1);
     assert!(reg.renew(g.grant_id(), NOW + 1_600).is_none());
+    assert!(
+        reg.live_ids().is_empty(),
+        "a lapsed grant is never renewed again"
+    );
     assert!(!reg.admits(&g, NOW));
     let mut capped = request(GrantKind::Stop);
     capped.by_mono_ms = NOW + 2_500;

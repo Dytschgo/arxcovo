@@ -8,8 +8,8 @@
 //! is a leaf after `public_gate` and is never held across an `.await` or an RPC. Effects the
 //! actor reports after its last renewal stay charged until accounted `Delivered`. Issue is
 //! private: production reaches it only through `issue_held`, which takes the held
-//! `ReleaseCommitGuard` as its evidence; renew/ACK accounting compiles under test until the
-//! actor push is composed.
+//! `ReleaseCommitGuard` as its evidence. Heartbeat renewal is pushed over the actor session's
+//! control lane (`ActorSession::spawn_heartbeat`), never behind a long guest request.
 #![forbid(unsafe_code)]
 
 use super::release::ReleaseCommitGuard;
@@ -23,9 +23,7 @@ use std::{
 
 /// Heartbeat lease (an unrenewed grant expires this long after issue) and the fixed wire form.
 pub(crate) const LEASE_MS: u64 = 2_000;
-#[cfg(test)]
 pub(crate) const GRANT_WIRE: usize = 101;
-#[cfg(test)]
 const MAGIC: &[u8; 4] = b"ARXG";
 
 /// The single physical operation a grant may authorize.
@@ -73,7 +71,6 @@ impl EffectGrant {
     pub(crate) fn deadline_mono_ms(&self) -> u64 {
         self.deadline_mono_ms
     }
-    #[cfg(test)]
     /// The fixed-layout wire form pushed over the private actor protocol.
     pub(crate) fn wire(&self) -> [u8; GRANT_WIRE] {
         let mut out = [0; GRANT_WIRE];
@@ -90,7 +87,6 @@ impl EffectGrant {
 }
 
 /// Actor-reported outcome of one effect that started under a grant.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EffectReport {
     Delivered,
@@ -99,16 +95,53 @@ pub(crate) enum EffectReport {
 
 /// The actor's ACK of `Revoke(epoch)`: in-flight reached zero, then these
 /// effects (started after its last renewal) were reported.
-#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RevokeAck {
     pub(crate) epoch: u64,
     pub(crate) effects: Vec<([u8; 16], EffectReport)>,
 }
 
+/// Largest number of effects one ACK may report (bounded by the actor protocol body).
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) const MAX_ACK_EFFECTS: usize = 128;
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+impl RevokeAck {
+    /// Strict wire form: epoch (8, LE), count (2, LE), then `count` × (grant id 16, report 1)
+    /// with report `1` Delivered and `2` Uncertain. Anything else, or trailing data, refuses.
+    pub(crate) fn decode(body: &[u8]) -> Option<Self> {
+        let epoch = u64::from_le_bytes(body.get(..8)?.try_into().ok()?);
+        let count = usize::from(u16::from_le_bytes(body.get(8..10)?.try_into().ok()?));
+        if count > MAX_ACK_EFFECTS || body.len() != 10 + count * 17 {
+            return None;
+        }
+        let effects = body[10..]
+            .chunks_exact(17)
+            .map(|e| {
+                let report = match e[16] {
+                    1 => EffectReport::Delivered,
+                    2 => EffectReport::Uncertain,
+                    _ => return None,
+                };
+                Some((e[..16].try_into().ok()?, report))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { epoch, effects })
+    }
+}
+
 /// Inverse disposition: `Revoked` only after a complete matching ACK with no
 /// uncertain effect; otherwise the charges stay retained.
-#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RevokeOutcome {
     Revoked,
@@ -119,7 +152,6 @@ pub(crate) enum RevokeOutcome {
 struct Inner {
     live: BTreeMap<[u8; 16], EffectGrant>,
     caps: BTreeMap<[u8; 16], u64>,
-    #[cfg(test)]
     charged: BTreeMap<[u8; 16], EffectReport>,
 }
 
@@ -263,8 +295,18 @@ impl GrantRegistry {
     }
 }
 
-#[cfg(test)]
 impl GrantRegistry {
+    /// Registers a grant outside the release guards, for route tests only.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn issue_fixture(&self, req: GrantRequest, now_mono_ms: u64) -> Option<EffectGrant> {
+        self.issue(req, now_mono_ms)
+    }
+
+    /// The ids of every live grant, for the heartbeat.
+    pub(crate) fn live_ids(&self) -> Vec<[u8; 16]> {
+        self.inner().live.keys().copied().collect()
+    }
+
     /// Heartbeat renewal: extends to `min(original cap, now + LEASE_MS)`.
     pub(crate) fn renew(&self, grant_id: [u8; 16], now_mono_ms: u64) -> Option<EffectGrant> {
         if self.closed.load(Ordering::SeqCst) {

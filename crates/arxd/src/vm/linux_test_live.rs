@@ -76,13 +76,13 @@ struct Entry {
     closed: Option<Release>,
 }
 
-pub(super) struct LiveBackend<C> {
+pub(in crate::vm) struct LiveBackend<C> {
     custody: Worker<C>,
     entries: Mutex<HashMap<BootIdentity, Arc<AsyncMutex<Entry>>>>,
 }
 
 impl<C: Custody> LiveBackend<C> {
-    pub(super) fn new(custody: C) -> io::Result<Self> {
+    pub(in crate::vm) fn new(custody: C) -> io::Result<Self> {
         Ok(Self {
             custody: Worker::new(custody)?,
             entries: Mutex::default(),
@@ -96,6 +96,34 @@ impl<C: Custody> LiveBackend<C> {
         } else {
             entries.get(&boot).cloned()
         }
+    }
+
+    /// Readiness with the exact verified `HelloAck` frame, so a remote verifier re-checks the
+    /// frame against the challenge it issued instead of trusting a witness.
+    pub(in crate::vm) async fn readiness_frame(
+        &self,
+        challenge: &ReadinessChallenge,
+        by: Instant,
+    ) -> Option<(ReadinessWitness, Vec<u8>)> {
+        let owner = self.entry(challenge.boot(), false)?;
+        let mut entry = lock_before(&owner, by).await?;
+        let guest = entry.guest.as_mut()?;
+        let (frame, observed) = guest.exchange(challenge.request(), by).await?;
+        if let Some(witness) = challenge.verify(&frame)
+            && self
+                .custody
+                .call(by, move |custody, request| {
+                    custody.ready(witness, observed, request)
+                })
+                .await
+                == Some(true)
+            && guest.connected()
+            && Instant::now() < by
+        {
+            return Some((witness, frame));
+        }
+        guest.revoke();
+        None
     }
 
     async fn release(
@@ -186,25 +214,7 @@ impl<C: Custody> TestVmLiveBackend for LiveBackend<C> {
         challenge: &ReadinessChallenge,
         by: Instant,
     ) -> Option<ReadinessWitness> {
-        let owner = self.entry(challenge.boot(), false)?;
-        let mut entry = lock_before(&owner, by).await?;
-        let guest = entry.guest.as_mut()?;
-        let (frame, observed) = guest.exchange(challenge.request(), by).await?;
-        if let Some(witness) = challenge.verify(&frame)
-            && self
-                .custody
-                .call(by, move |custody, request| {
-                    custody.ready(witness, observed, request)
-                })
-                .await
-                == Some(true)
-            && guest.connected()
-            && Instant::now() < by
-        {
-            return Some(witness);
-        }
-        guest.revoke();
-        None
+        self.readiness_frame(challenge, by).await.map(|(w, _)| w)
     }
 
     async fn graceful_stop(&self, boot: BootIdentity, by: Instant) -> GracefulStop {

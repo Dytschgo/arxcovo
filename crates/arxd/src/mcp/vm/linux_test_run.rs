@@ -61,6 +61,29 @@ impl ReadinessChallenge {
         Self { boot, token }
     }
 
+    /// The installed service sends the issued token to its actor, which reads the boot's
+    /// frame; the service still checks the returned witness against this challenge.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    pub(crate) fn token(&self) -> Id {
+        self.token
+    }
+
+    /// The actor's copy of a service-issued challenge; it never mints a witness by itself.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    pub(crate) fn remote(boot: BootIdentity, token: Id) -> Self {
+        Self { boot, token }
+    }
+
     pub(crate) fn boot(&self) -> BootIdentity {
         self.boot
     }

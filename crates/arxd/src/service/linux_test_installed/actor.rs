@@ -24,9 +24,25 @@ use super::protocol::Binding;
 use anyhow::{Result, ensure};
 
 pub(crate) const ACTOR_ARG: &str = "linux-test-actor";
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
 pub(crate) const ENROLLMENT_FILE: &str = "owner-enrollment.v1";
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
 pub(crate) const ENROLLMENT_LEN: usize = 364;
 /// Exit codes of the actor entry: bad argv, definite refusal, service unavailable.
 pub(crate) const EXIT_USAGE: i32 = 2;
@@ -103,7 +119,15 @@ pub(crate) fn binding_from_preamble(pre: &[u8; PREAMBLE], invocation: [u8; 16]) 
 }
 
 /// One process invocation as the issuer observes it.
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RecordInvocation {
     pub(crate) id: [u8; 16],
@@ -113,7 +137,15 @@ pub(crate) struct RecordInvocation {
 }
 
 /// Every field of `owner-enrollment.v1`, in layout order.
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EnrollmentRecord {
     pub(crate) owner: (u32, u32),
@@ -132,7 +164,15 @@ pub(crate) struct EnrollmentRecord {
 }
 
 /// The issuer's process birth identity: pid then start ticks, little endian, zero padded.
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
 pub(crate) fn birth_id(pid: u32, start_ticks: u64) -> [u8; 16] {
     let mut id = [0; 16];
     id[..4].copy_from_slice(&pid.to_le_bytes());
@@ -140,7 +180,15 @@ pub(crate) fn birth_id(pid: u32, start_ticks: u64) -> [u8; 16] {
     id
 }
 
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
 impl EnrollmentRecord {
     pub(crate) fn encode(&self) -> Result<[u8; ENROLLMENT_LEN]> {
         let (s, a) = (self.service, self.actor);
@@ -189,7 +237,15 @@ impl EnrollmentRecord {
 }
 
 /// Kernel facts about a connected actor peer, as the service observes them.
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PeerFacts {
     pub(crate) pid: u32,
@@ -202,7 +258,15 @@ pub(crate) struct PeerFacts {
 
 /// The connected peer must be the installing owner, alive at its recorded start, inside the
 /// actor unit (or its delegated subgroup), and distinct from the service.
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
 pub(crate) fn verify_actor_peer(
     facts: &PeerFacts,
     owner: (u32, u32),
@@ -229,7 +293,15 @@ pub(crate) fn verify_actor_peer(
 }
 
 /// The single `0::<path>` line of a cgroup v2 `/proc/<pid>/cgroup`.
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
 pub(crate) fn parse_cgroup(text: &str) -> Result<String> {
     let mut lines = text.lines();
     let (Some(line), None) = (lines.next(), lines.next()) else {
@@ -257,11 +329,29 @@ pub(crate) mod native {
         ACTOR_ARG, EXIT_REFUSED, EXIT_UNAVAILABLE, EXIT_USAGE, PREAMBLE, STATUS_BOUND,
         binding_from_preamble, check_actor_status, parse_invocation,
     };
-    use crate::service::linux_test_installed::protocol::{
-        Role, Scope, Session, Verb, read_frame, write_frame,
+    use crate::{
+        service::linux_test_installed::{
+            authority::decode_enrolled,
+            clock::{KernelClock, PairedClock},
+            protocol::{Role, Scope, Session, Verb, read_frame, write_frame},
+        },
+        vm::{
+            BOOTSTRAP_HANDOFF_MAX, bootstrap_handoff_name,
+            linux_installed::{
+                ActorChannel, ActorDispatcher, ActorEnv, BootstrapStager, ControlLane,
+            },
+        },
     };
-    use anyhow::{Result, ensure};
-    use std::{ffi::OsString, fs::File, io::Read, os::unix::net::UnixStream, time::Duration};
+    use anyhow::{Context, Result, ensure};
+    use std::{
+        ffi::{CString, OsString},
+        fs::File,
+        io::Read,
+        os::unix::{fs::MetadataExt, net::UnixStream},
+        path::{Path, PathBuf},
+        sync::Arc,
+        time::Duration,
+    };
 
     pub(crate) const ACTOR_SOCKET: &str = "/run/arxcovo/installed/runtime/actor.sock";
     const IO_DEADLINE: Duration = Duration::from_secs(5);
@@ -276,14 +366,6 @@ pub(crate) mod native {
         file.take(STATUS_BOUND as u64 + 1)
             .read_to_string(&mut text)?;
         Ok(text)
-    }
-
-    fn mono_ms() -> Result<u64> {
-        let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-        let ms = u64::try_from(t.tv_sec)?
-            .checked_mul(1_000)
-            .and_then(|s| s.checked_add(u64::try_from(t.tv_nsec).ok()? / 1_000_000));
-        ms.ok_or_else(|| anyhow::anyhow!("monotonic clock overflow"))
     }
 
     /// Exact argv `["linux-test-actor"]`, selected before any runtime starts.
@@ -310,18 +392,27 @@ pub(crate) mod native {
     const SERVICE_UID: u32 = 0;
 
     fn serve(invocation: [u8; 16]) -> Result<()> {
-        serve_on(UnixStream::connect(ACTOR_SOCKET)?, invocation, SERVICE_UID)
+        serve_on(
+            UnixStream::connect(ACTOR_SOCKET)?,
+            invocation,
+            SERVICE_UID,
+            || Ok(UnixStream::connect(ACTOR_SOCKET)?),
+        )
     }
 
-    /// Refuses unless the peer's `SO_PEERCRED` uid is `service_uid`, before reading or writing
-    /// a byte; then sends `Hello` bound to the service's preamble and answers every service
-    /// request `Refused` until EOF: no actor effect is composed behind this route yet.
-    pub(super) fn serve_on(
-        mut stream: UnixStream,
+    /// The service's preamble, the actor session, and the `Enrolled` body of one connection.
+    type Enrollment = ([u8; PREAMBLE], Session, Vec<u8>);
+
+    /// One enrolled connection: refuses unless the peer's `SO_PEERCRED` uid is `service_uid`,
+    /// before reading or writing a byte; then sends `Hello` bound to the service's preamble and
+    /// reads `Enrolled`. `None` when the service closes before `Enrolled` (no effect).
+    fn handshake(
+        stream: &mut UnixStream,
         invocation: [u8; 16],
         service_uid: u32,
-    ) -> Result<()> {
-        let peer = rustix::net::sockopt::socket_peercred(&stream)?;
+        clock: &PairedClock,
+    ) -> Result<Option<Enrollment>> {
+        let peer = rustix::net::sockopt::socket_peercred(&*stream)?;
         ensure!(
             peer.uid.as_raw() == service_uid,
             "actor socket peer is not the installed service"
@@ -330,35 +421,130 @@ pub(crate) mod native {
         stream.set_write_timeout(Some(IO_DEADLINE))?;
         let mut pre = [0; PREAMBLE];
         stream.read_exact(&mut pre)?;
+        let now = || -> Result<u64> { Ok(clock.sample()?.release().monotonic_ms) };
         let mut session = Session::new(Role::Actor, binding_from_preamble(&pre, invocation))?;
-        let deadline = mono_ms()?
+        let deadline = now()?
             .checked_add(5_000)
             .ok_or_else(|| anyhow::anyhow!("hello deadline overflow"))?;
         let hello = session.next(Verb::Hello, Scope::default(), deadline, Vec::new())?;
-        write_frame(&mut stream, &hello)?;
+        write_frame(stream, &hello)?;
+        let Ok(enrolled) = read_frame(stream) else {
+            return Ok(None);
+        };
+        session.accept(&enrolled, now()?)?;
+        ensure!(
+            enrolled.verb == Verb::Enrolled,
+            "service did not enroll the actor"
+        );
         stream.set_read_timeout(None)?;
-        loop {
-            let Ok(frame) = read_frame(&mut stream) else {
-                return Ok(());
-            };
-            session.accept(&frame, mono_ms()?)?;
-            if frame.verb.sender() == Role::Service && frame.verb != Verb::Challenge {
-                let reply = session.next(
-                    Verb::Refused,
-                    frame.scope,
-                    frame.deadline_mono_ms,
-                    Vec::new(),
-                );
-                if let Ok(reply) = reply {
-                    write_frame(&mut stream, &reply)?;
-                }
-            }
-        }
+        Ok(Some((pre, session, enrolled.body)))
     }
 
+    /// Enrolls the request lane, then connects the dedicated authority channel and the control
+    /// lane (which must be enrolled for the same installation, boot and `Enrolled` body), opens
+    /// the issuer, guest custody and qualifier host, and serves service requests until EOF.
+    pub(super) fn serve_on(
+        mut stream: UnixStream,
+        invocation: [u8; 16],
+        service_uid: u32,
+        mut connect: impl FnMut() -> Result<UnixStream>,
+    ) -> Result<()> {
+        let clock = Arc::new(PairedClock::open(Box::new(KernelClock))?);
+        let Some((pre, session, enrolled)) =
+            handshake(&mut stream, invocation, service_uid, &clock)?
+        else {
+            return Ok(());
+        };
+        let (epoch, installation, principal) = decode_enrolled(&enrolled)?;
+        let authority = connect()?;
+        let mut control = connect()?;
+        let (lane_pre, lane, lane_enrolled) =
+            handshake(&mut control, invocation, service_uid, &clock)?
+                .context("control lane was not enrolled")?;
+        ensure!(
+            lane_pre[16..] == pre[16..] && lane_enrolled == enrolled,
+            "control lane enrolled a different session"
+        );
+        let owner = (
+            rustix::process::getuid().as_raw(),
+            rustix::process::getgid().as_raw(),
+        );
+        let env = ActorEnv {
+            invocation,
+            installation,
+            principal,
+            clock: Arc::clone(&clock),
+            stager: Arc::new(HandoffStager {
+                runtime: Path::new(ACTOR_SOCKET)
+                    .parent()
+                    .context("actor runtime")?
+                    .to_path_buf(),
+                owner,
+            }),
+        };
+        let request = stream.try_clone()?;
+        let control = ControlLane::new(control, lane, Arc::clone(&clock));
+        let channel = ActorChannel::new(stream, session, clock)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        ActorDispatcher::open(
+            channel, control, &request, &authority, &env, epoch, &runtime,
+        )?
+        .serve(&runtime)
+    }
+
+    /// Stages the one-use bootstrap record as `runtime/bootstrap-<cookie>.v1`: exclusive,
+    /// no-follow, mode 0400, synced with its directory. The argv must be exactly
+    /// `qemu-system-x86_64` followed by the reviewed role plan.
+    pub(crate) struct HandoffStager {
+        pub(crate) runtime: PathBuf,
+        pub(crate) owner: (u32, u32),
+    }
+
+    impl BootstrapStager for HandoffStager {
+        fn stage(
+            &self,
+            cookie: u64,
+            record: &[u8],
+            argv: &[CString],
+            role_argv: &[&str],
+        ) -> Result<()> {
+            use std::{io::Write, os::unix::fs::OpenOptionsExt};
+            let plan = std::iter::once("qemu-system-x86_64").chain(role_argv.iter().copied());
+            ensure!(
+                cookie != 0
+                    && !record.is_empty()
+                    && record.len() <= BOOTSTRAP_HANDOFF_MAX
+                    && argv.len() == role_argv.len() + 1
+                    && argv
+                        .iter()
+                        .zip(plan)
+                        .all(|(a, b)| a.as_bytes() == b.as_bytes()),
+                "staged handoff is not the reviewed role plan"
+            );
+            let dir = std::fs::symlink_metadata(&self.runtime)?;
+            ensure!(
+                dir.file_type().is_dir()
+                    && dir.mode() & 0o7777 == 0o700
+                    && (dir.uid(), dir.gid()) == self.owner,
+                "handoff runtime directory identity"
+            );
+            let path = self.runtime.join(bootstrap_handoff_name(cookie));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o400)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)?;
+            file.write_all(record)?;
+            file.sync_all()?;
+            File::open(&self.runtime)?.sync_all()?;
+            Ok(())
+        }
+    }
     /// Lays out `<base>/installed` (0755) and `installed/runtime` (0700), owned by root and
     /// the owner respectively when run as root; refuses a pre-existing link or wrong type.
-    #[cfg(test)]
     pub(crate) fn prepare_installed_root(
         base: &std::path::Path,
         owner: (u32, u32),
@@ -391,7 +577,6 @@ pub(crate) mod native {
     /// Publishes `owner-enrollment.v1` atomically: exclusive temporary, mode 0400, synced,
     /// renamed over the record, parent synced. The issuer requires root ownership when the
     /// service runs as root.
-    #[cfg(test)]
     pub(crate) fn publish_enrollment(
         root: &std::path::Path,
         record: &[u8; super::ENROLLMENT_LEN],

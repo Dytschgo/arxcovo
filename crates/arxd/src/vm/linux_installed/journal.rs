@@ -1,0 +1,562 @@
+//! Guest journal route (alignment §4.7): the actor's `GuestJournal` proxy and the service's
+//! journal server. Calls cross as typed data only; the service validates every query again and
+//! applies it with its **own** `LedgerAuthority`, ignoring the actor's. `MarkClosed` never
+//! crosses: the actor sends a bounded closure report, and the service seals it with
+//! `seal_remote_same_boot` against its own held leaf, its own pidfd and its own clock.
+//!
+//! Descriptor roles are decided here, by the receiver: `Reserve` carries exactly the attempt's
+//! leaf directory and `BirthRecorded` exactly the child's pidfd; every other call carries none.
+//! Both are verified against the service's own reservation and kernel view before the ledger is
+//! touched, and registered with the service's [`LeafRegistry`] only after the ledger accepts.
+#![forbid(unsafe_code)]
+
+mod wire;
+
+use super::{
+    ActorChannel, JournalServer,
+    kernel::{ActorCgroup, child_pidfd},
+    leaves::LeafRegistry,
+};
+use crate::{
+    mcp::vm::linux_test_run::BootIdentity,
+    service::linux_test_installed::protocol::Scope,
+    vm::{
+        Id,
+        linux_test_admission::{
+            AdmissionError, Disposition, Refusal, Result as AdmitResult,
+            native::{
+                ActiveCapacityCharge, ActorSession, AttemptPhase, AttemptRecord, AttemptTransition,
+                ClosedAttemptEvidence, GuestJournal, LedgerAuthority, ReleaseRouteKind,
+                ReplayQuery, ReserveAttempt, ServiceWitness, closure_report, seal_closure_report,
+            },
+        },
+    },
+};
+use std::{
+    collections::HashMap,
+    fs::File,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    sync::{Arc, Mutex, PoisonError},
+    time::Instant,
+};
+#[cfg(test)]
+use wire::WireQuery;
+use wire::{
+    JournalCall, JournalReply, WireTransition, disposition, disposition_code, query, reserve,
+    wire_query, wire_reserve,
+};
+
+/// Most boots whose last validated query the service remembers per session.
+const REMEMBERED_MAX: usize = 64;
+
+/// Actor-side `GuestJournal`: each call is a nested request on the served session. The last
+/// query names the record a later closure report belongs to. With the held cgroup hierarchy,
+/// `Reserve` carries the reserved leaf found by identity and `BirthRecorded` the child pidfd.
+pub(super) struct ActorJournalProxy {
+    channel: ActorChannel,
+    invocation: Id,
+    cgroup: Option<Arc<ActorCgroup>>,
+    sequence: Mutex<u64>,
+    last_query: Mutex<Option<ReplayQuery>>,
+    leaves: Mutex<HashMap<(Id, Id), File>>,
+}
+
+impl ActorJournalProxy {
+    pub(super) fn new(
+        channel: ActorChannel,
+        invocation: Id,
+        cgroup: Option<Arc<ActorCgroup>>,
+    ) -> Self {
+        Self {
+            channel,
+            invocation,
+            cgroup,
+            sequence: Mutex::new(0),
+            last_query: Mutex::new(None),
+            leaves: Mutex::default(),
+        }
+    }
+
+    fn send(&self, call: &JournalCall, fds: &[BorrowedFd<'_>]) -> AdmitResult<JournalReply> {
+        let body = serde_json::to_vec(call).map_err(|_| Refusal::GateClosed)?;
+        let scope = Scope {
+            transaction: self.invocation,
+            operation: self.invocation,
+            attempt: 1,
+            writer_generation: 1,
+            expected_revision: 1,
+        };
+        let reply = self
+            .channel
+            .journal(scope, body, fds)
+            .map_err(|_| Refusal::GateClosed)?;
+        serde_json::from_slice(&reply).map_err(|_| Refusal::GateClosed)
+    }
+
+    fn remember(&self, q: &ReplayQuery) {
+        *self
+            .last_query
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(q.clone());
+    }
+
+    /// Turns a closure proof into its bounded report; the proof never leaves the actor.
+    fn closed(
+        &self,
+        revision: i64,
+        route: ReleaseRouteKind,
+        ev: &ClosedAttemptEvidence,
+    ) -> AdmitResult<WireTransition> {
+        let q = self
+            .last_query
+            .lock()
+            .map_err(|_| Refusal::Hierarchy)?
+            .clone()
+            .ok_or(Refusal::CleanupUnconfirmed)?;
+        let mut seq = self.sequence.lock().map_err(|_| Refusal::Hierarchy)?;
+        let report = closure_report(ev, self.invocation, *seq, revision)?;
+        *seq = seq.checked_add(1).ok_or(Refusal::Hierarchy)?;
+        Ok(WireTransition::Closed(
+            route,
+            Box::new(wire_query(&q)?),
+            report,
+        ))
+    }
+
+    /// The child pidfd for `BirthRecorded(child)`: the single member of the reserved leaf,
+    /// observed by the actor as its own child with exactly that birth id.
+    fn birth_pidfd(&self, key: (Id, Id), child: Id) -> AdmitResult<OwnedFd> {
+        let leaves = self.leaves.lock().map_err(|_| Refusal::Hierarchy)?;
+        let leaf = leaves.get(&key).ok_or(Refusal::Child)?;
+        let (born, pidfd) = child_pidfd(leaf).map_err(|_| Refusal::Child)?;
+        (born == child).then_some(pidfd).ok_or(Refusal::Child)
+    }
+
+    fn transit(
+        &self,
+        target: (Id, Id, i64),
+        reconcile: bool,
+        tr: AttemptTransition,
+    ) -> AdmitResult<AttemptRecord> {
+        let mut pidfd = None;
+        let closing = matches!(tr, AttemptTransition::MarkClosed(..));
+        let tr = match tr {
+            AttemptTransition::LeafConfigured => WireTransition::LeafConfigured,
+            AttemptTransition::SpawnIntent => WireTransition::SpawnIntent,
+            AttemptTransition::BirthRecorded(id) => {
+                pidfd = Some(self.birth_pidfd((target.0, target.1), id)?);
+                WireTransition::BirthRecorded(id)
+            }
+            AttemptTransition::BirthUncertain(id) => WireTransition::BirthUncertain(id),
+            AttemptTransition::Ready => WireTransition::Ready,
+            AttemptTransition::ExecIntent => WireTransition::ExecIntent,
+            AttemptTransition::GoConfirmed => WireTransition::GoConfirmed,
+            AttemptTransition::PausedObserved => WireTransition::PausedObserved,
+            AttemptTransition::ResumeIntent => WireTransition::ResumeIntent,
+            AttemptTransition::RunningConfirmed => WireTransition::RunningConfirmed,
+            AttemptTransition::StopIntent(r) => WireTransition::StopIntent(r),
+            AttemptTransition::RecordForeignMember(b) => WireTransition::RecordForeignMember(b),
+            AttemptTransition::SettleRuntime(d) => {
+                WireTransition::SettleRuntime(disposition_code(d))
+            }
+            AttemptTransition::Quarantine(b) => WireTransition::Quarantine(b),
+            AttemptTransition::MarkClosed(route, ev) => self.closed(target.2, route, &ev)?,
+        };
+        let fds: Vec<BorrowedFd<'_>> = pidfd.iter().map(AsFd::as_fd).collect();
+        let call = JournalCall::Transition {
+            target,
+            reconcile,
+            tr,
+        };
+        match self.send(&call, &fds)? {
+            JournalReply::Record(Some(rec)) => {
+                if closing && let Ok(mut leaves) = self.leaves.lock() {
+                    leaves.remove(&(target.0, target.1));
+                }
+                Ok(*rec)
+            }
+            _ => Err(Refusal::Ledger),
+        }
+    }
+}
+
+impl GuestJournal for ActorJournalProxy {
+    fn authenticate_replay(
+        &self,
+        q: &ReplayQuery,
+        _: &LedgerAuthority,
+    ) -> AdmitResult<Option<Disposition>> {
+        self.remember(q);
+        match self.send(&JournalCall::Replay(wire_query(q)?), &[])? {
+            JournalReply::Disposition(d) => d.map(disposition).transpose(),
+            _ => Err(Refusal::Ledger),
+        }
+    }
+    fn read_attempt(
+        &self,
+        q: &ReplayQuery,
+        _: &LedgerAuthority,
+    ) -> AdmitResult<Option<AttemptRecord>> {
+        self.remember(q);
+        match self.send(&JournalCall::Read(wire_query(q)?), &[])? {
+            JournalReply::Record(rec) => Ok(rec.map(|r| *r)),
+            _ => Err(Refusal::Ledger),
+        }
+    }
+    fn active_charge(
+        &self,
+        inst: Id,
+        _: &LedgerAuthority,
+    ) -> AdmitResult<Option<ActiveCapacityCharge>> {
+        match self.send(&JournalCall::Charge(inst), &[])? {
+            JournalReply::Charge(c) => {
+                Ok(
+                    c.map(|(charge, phase, sticky_charge)| ActiveCapacityCharge {
+                        charge,
+                        phase,
+                        sticky_charge,
+                    }),
+                )
+            }
+            _ => Err(Refusal::Ledger),
+        }
+    }
+    /// The reserved leaf travels with the reservation; without the held hierarchy (or with no
+    /// leaf of exactly that identity) nothing is sent and the service refuses.
+    fn reserve(
+        &self,
+        req: &ReserveAttempt,
+        _: &LedgerAuthority,
+    ) -> Result<AttemptRecord, AdmissionError> {
+        self.remember(&req.query);
+        let leaf = self
+            .cgroup
+            .as_ref()
+            .and_then(|c| c.find_leaf((req.leaf.volume, req.leaf.file)).ok());
+        let fds: Vec<BorrowedFd<'_>> = leaf.iter().map(AsFd::as_fd).collect();
+        let call = JournalCall::Reserve(Box::new(wire_reserve(req)?));
+        let reply = self.send(&call, &fds)?;
+        match reply {
+            JournalReply::Record(Some(rec)) => {
+                if let Some(leaf) = leaf {
+                    self.leaves
+                        .lock()
+                        .map_err(|_| Refusal::Hierarchy)?
+                        .insert((rec.installation, rec.operation_id()), leaf);
+                }
+                Ok(*rec)
+            }
+            JournalReply::Replayed(code) => Err(AdmissionError::Replay(disposition(code)?)),
+            _ => Err(AdmissionError::Refused(Refusal::Ledger)),
+        }
+    }
+    fn transition(
+        &self,
+        target: (Id, Id, i64),
+        _: &LedgerAuthority,
+        tr: AttemptTransition,
+    ) -> AdmitResult<AttemptRecord> {
+        self.transit(target, false, tr)
+    }
+    fn reconcile(
+        &self,
+        target: (Id, Id, i64),
+        _: &LedgerAuthority,
+        tr: AttemptTransition,
+    ) -> AdmitResult<AttemptRecord> {
+        self.transit(target, true, tr)
+    }
+}
+
+/// The service's guest ledger and its own ledger authority (F-3e composes it from the installed
+/// storage writer custody; without it the journal server refuses every call).
+pub(crate) struct ServiceLedger {
+    journal: Arc<dyn GuestJournal>,
+    auth: Box<LedgerAuthority>,
+}
+
+impl ServiceLedger {
+    /// The installed storage writer custody (F-3e) is the production producer of the journal
+    /// and authority; until it lands only tests compose a ledger.
+    #[cfg(test)]
+    pub(in crate::vm) fn new(journal: Arc<dyn GuestJournal>, auth: Box<LedgerAuthority>) -> Self {
+        Self { journal, auth }
+    }
+}
+
+/// The service ledger's own view of one boot's attempt record (never the actor's word).
+pub(crate) trait LedgerView: Send + Sync {
+    /// The record is durably closed (or settled released) for exactly this boot.
+    fn closed(&self, boot: &BootIdentity) -> bool;
+    /// The record is confirmed running for exactly this boot.
+    fn running(&self, boot: &BootIdentity) -> bool;
+}
+
+/// Service-side journal server for one authenticated actor session.
+pub(crate) struct GuestJournalServer {
+    ledger: ServiceLedger,
+    leaves: Arc<LeafRegistry>,
+    session: Mutex<ActorSession>,
+    queries: Mutex<HashMap<BootIdentity, ReplayQuery>>,
+}
+
+/// The exact descriptor role a call may carry: one leaf with `Reserve`, one pidfd with
+/// `BirthRecorded`, none with anything else.
+fn roles_match(call: &JournalCall, fds: usize) -> bool {
+    let expected = match call {
+        JournalCall::Reserve(_)
+        | JournalCall::Transition {
+            tr: WireTransition::BirthRecorded(_),
+            ..
+        } => 1,
+        _ => 0,
+    };
+    fds == expected
+}
+
+impl GuestJournalServer {
+    /// `invocation` is the verified original actor invocation and `boot` the host boot.
+    fn new(ledger: ServiceLedger, leaves: Arc<LeafRegistry>, invocation: Id, boot: Id) -> Self {
+        Self {
+            ledger,
+            leaves,
+            session: Mutex::new(ActorSession::authenticated(invocation, boot, 0)),
+            queries: Mutex::default(),
+        }
+    }
+
+    /// Remembers a validated query so the service can read its own record for that boot. A
+    /// full table first forgets every boot the service ledger no longer holds live (no record,
+    /// closed or settled), so a long actor session never runs out of slots; a closed boot stays
+    /// readable for its release until its slot is needed. A ledger read error keeps the entry.
+    fn remember(&self, q: &ReplayQuery) {
+        let mut queries = self.queries.lock().unwrap_or_else(PoisonError::into_inner);
+        if queries.len() >= REMEMBERED_MAX && !queries.contains_key(&q.boot) {
+            queries.retain(|boot, kept| {
+                !matches!(
+                    self.read_phase(kept, boot),
+                    Ok(None
+                        | Some(
+                            AttemptPhase::Closed
+                                | AttemptPhase::SettledReleased
+                                | AttemptPhase::SettledDirty
+                        ))
+                )
+            });
+        }
+        if queries.len() < REMEMBERED_MAX || queries.contains_key(&q.boot) {
+            queries.insert(q.boot, q.clone());
+        }
+    }
+
+    /// The phase of the service ledger's own record for exactly `boot` under `q`.
+    fn read_phase(
+        &self,
+        q: &ReplayQuery,
+        boot: &BootIdentity,
+    ) -> AdmitResult<Option<AttemptPhase>> {
+        let rec = self.ledger.journal.read_attempt(q, &self.ledger.auth)?;
+        Ok(rec.filter(|r| r.boot == *boot).map(|r| r.phase))
+    }
+
+    fn phase(&self, boot: &BootIdentity) -> Option<AttemptPhase> {
+        let q = self
+            .queries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(boot)
+            .cloned()?;
+        self.read_phase(&q, boot).ok().flatten()
+    }
+
+    fn transition(&self, received: Instant, tr: WireTransition) -> AdmitResult<AttemptTransition> {
+        Ok(match tr {
+            WireTransition::LeafConfigured => AttemptTransition::LeafConfigured,
+            WireTransition::SpawnIntent => AttemptTransition::SpawnIntent,
+            WireTransition::BirthRecorded(id) => AttemptTransition::BirthRecorded(id),
+            WireTransition::BirthUncertain(id) => AttemptTransition::BirthUncertain(id),
+            WireTransition::Ready => AttemptTransition::Ready,
+            WireTransition::ExecIntent => AttemptTransition::ExecIntent,
+            WireTransition::GoConfirmed => AttemptTransition::GoConfirmed,
+            WireTransition::PausedObserved => AttemptTransition::PausedObserved,
+            WireTransition::ResumeIntent => AttemptTransition::ResumeIntent,
+            WireTransition::RunningConfirmed => AttemptTransition::RunningConfirmed,
+            WireTransition::StopIntent(r) => AttemptTransition::StopIntent(r),
+            WireTransition::RecordForeignMember(b) => AttemptTransition::RecordForeignMember(b),
+            WireTransition::SettleRuntime(d) => AttemptTransition::SettleRuntime(disposition(d)?),
+            WireTransition::Quarantine(b) => AttemptTransition::Quarantine(b),
+            WireTransition::Closed(route, q, report) => {
+                let q = query(*q)?;
+                self.remember(&q);
+                let rec = self
+                    .ledger
+                    .journal
+                    .read_attempt(&q, &self.ledger.auth)?
+                    .ok_or(Refusal::CleanupUnconfirmed)?;
+                let (leaf, pidfd) = self
+                    .leaves
+                    .witness(&rec)
+                    .ok_or(Refusal::CleanupUnconfirmed)?;
+                let witness = ServiceWitness {
+                    leaf_dir: leaf.as_fd(),
+                    received,
+                    pidfd: pidfd.as_ref().map(AsFd::as_fd),
+                };
+                let mut session = self.session.lock().map_err(|_| Refusal::Hierarchy)?;
+                let current = self.ledger.auth.scope.identity();
+                let ev =
+                    seal_closure_report(&mut session, route, &report, &rec, &current, &witness)?;
+                AttemptTransition::MarkClosed(route, Box::new(ev))
+            }
+        })
+    }
+
+    /// Validates, checks the reserved leaf, applies with the service's own authority and only
+    /// then registers the leaf.
+    fn reserve(&self, r: wire::WireReserve, leaf: OwnedFd) -> AdmitResult<JournalReply> {
+        let (j, a) = (&self.ledger.journal, &*self.ledger.auth);
+        let r = reserve(r)?;
+        self.remember(&r.query);
+        if !self.leaves.leaf_matches(&leaf, r.leaf) {
+            return Err(Refusal::Hierarchy);
+        }
+        match j.reserve(&r, a) {
+            Ok(rec) => {
+                let key = (rec.installation, rec.operation_id());
+                if !self.leaves.register_leaf(key, r.leaf, leaf) {
+                    return Err(Refusal::Hierarchy);
+                }
+                Ok(JournalReply::Record(Some(Box::new(rec))))
+            }
+            Err(AdmissionError::Replay(d)) => Ok(JournalReply::Replayed(disposition_code(d))),
+            Err(AdmissionError::Refused(r)) => Err(r),
+        }
+    }
+
+    fn transit(
+        &self,
+        received: Instant,
+        (target, reconcile, tr): ((Id, Id, i64), bool, WireTransition),
+        pidfd: Option<OwnedFd>,
+    ) -> AdmitResult<JournalReply> {
+        let (j, a) = (&self.ledger.journal, &*self.ledger.auth);
+        let key = (target.0, target.1);
+        let birth = match &tr {
+            WireTransition::BirthRecorded(child) => Some(*child),
+            _ => None,
+        };
+        let closing = matches!(tr, WireTransition::Closed(..));
+        if let (Some(child), Some(fd)) = (birth, &pidfd)
+            && !self.leaves.pidfd_matches(key, child, fd)
+        {
+            return Err(Refusal::Child);
+        }
+        let tr = self.transition(received, tr)?;
+        let rec = if reconcile {
+            j.reconcile(target, a, tr)
+        } else {
+            j.transition(target, a, tr)
+        }?;
+        if let Some(fd) = pidfd
+            && !self.leaves.register_pidfd(key, fd)
+        {
+            return Err(Refusal::Child);
+        }
+        if closing {
+            self.leaves.forget(key);
+        }
+        Ok(JournalReply::Record(Some(Box::new(rec))))
+    }
+
+    fn apply(&self, received: Instant, call: JournalCall, mut fds: Vec<OwnedFd>) -> JournalReply {
+        if !roles_match(&call, fds.len()) {
+            return JournalReply::Refused;
+        }
+        let (j, a) = (&self.ledger.journal, &*self.ledger.auth);
+        let outcome = match call {
+            JournalCall::Replay(q) => query(q)
+                .inspect(|q| self.remember(q))
+                .and_then(|q| j.authenticate_replay(&q, a))
+                .map(|d| JournalReply::Disposition(d.map(disposition_code))),
+            JournalCall::Read(q) => query(q)
+                .inspect(|q| self.remember(q))
+                .and_then(|q| j.read_attempt(&q, a))
+                .map(|r| JournalReply::Record(r.map(Box::new))),
+            JournalCall::Charge(inst) => j
+                .active_charge(inst, a)
+                .map(|c| JournalReply::Charge(c.map(|c| (c.charge, c.phase, c.sticky_charge)))),
+            JournalCall::Reserve(r) => fds
+                .pop()
+                .ok_or(Refusal::Hierarchy)
+                .and_then(|leaf| self.reserve(*r, leaf)),
+            JournalCall::Transition {
+                target,
+                reconcile,
+                tr,
+            } => self.transit(received, (target, reconcile, tr), fds.pop()),
+        };
+        outcome.unwrap_or(JournalReply::Refused)
+    }
+}
+
+impl JournalServer for GuestJournalServer {
+    fn serve(&self, _: &Scope, body: &[u8], fds: Vec<OwnedFd>) -> Vec<u8> {
+        let received = Instant::now();
+        let reply = serde_json::from_slice(body).map_or(JournalReply::Refused, |call| {
+            self.apply(received, call, fds)
+        });
+        serde_json::to_vec(&reply).unwrap_or_default()
+    }
+}
+
+impl LedgerView for GuestJournalServer {
+    fn closed(&self, boot: &BootIdentity) -> bool {
+        matches!(
+            self.phase(boot),
+            Some(AttemptPhase::Closed | AttemptPhase::SettledReleased)
+        )
+    }
+    fn running(&self, boot: &BootIdentity) -> bool {
+        self.phase(boot) == Some(AttemptPhase::RunningConfirmed)
+    }
+}
+
+/// Answers every nested journal request `Refused` and confirms nothing (no service ledger
+/// authority is held).
+struct RefusedJournal;
+
+impl JournalServer for RefusedJournal {
+    fn serve(&self, _: &Scope, _: &[u8], _: Vec<OwnedFd>) -> Vec<u8> {
+        serde_json::to_vec(&JournalReply::Refused).unwrap_or_default()
+    }
+}
+
+impl LedgerView for RefusedJournal {
+    fn closed(&self, _: &BootIdentity) -> bool {
+        false
+    }
+    fn running(&self, _: &BootIdentity) -> bool {
+        false
+    }
+}
+
+/// The journal server and ledger view for one authenticated actor session over the service's
+/// own ledger, or refusing ones when the service holds no ledger authority.
+pub(crate) fn open_server(
+    invocation: Id,
+    boot: Id,
+    ledger: Option<ServiceLedger>,
+    leaves: Arc<LeafRegistry>,
+) -> (Arc<dyn JournalServer>, Arc<dyn LedgerView>) {
+    match ledger {
+        Some(ledger) => {
+            let server = Arc::new(GuestJournalServer::new(ledger, leaves, invocation, boot));
+            (server.clone(), server)
+        }
+        None => (Arc::new(RefusedJournal), Arc::new(RefusedJournal)),
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/journal.rs"]
+mod tests;

@@ -95,7 +95,7 @@ pub(crate) mod native {
             return Some(EXIT_REFUSED);
         };
         let installed = Path::new(INSTALLED_ROOT);
-        let handoff = match consume(stdin.as_fd(), installed, true, parent, owner) {
+        let handoff = match consume(stdin.as_fd(), installed, parent, owner) {
             Ok(handoff) => handoff,
             Err(Refusal::Usage) => return Some(EXIT_USAGE),
             Err(Refusal::Refused(_)) => return Some(EXIT_REFUSED),
@@ -122,9 +122,28 @@ pub(crate) mod native {
     }
 
     /// Verifies the channel, the peer and the protected leaf, then consumes the leaf once.
-    /// `root_owned` requires the root-owned installed ancestry of production; tests root the
-    /// same layout under a private directory owned by the test user.
+    /// Production always requires the root-owned installed ancestry.
     pub(crate) fn consume(
+        fd: BorrowedFd<'_>,
+        installed: &Path,
+        parent: u32,
+        owner: (u32, u32),
+    ) -> Result<Handoff, Refusal> {
+        consume_in(fd, installed, true, parent, owner)
+    }
+
+    /// Tests root the same layout under a private directory owned by the test user.
+    #[cfg(test)]
+    pub(crate) fn consume_unrooted(
+        fd: BorrowedFd<'_>,
+        installed: &Path,
+        parent: u32,
+        owner: (u32, u32),
+    ) -> Result<Handoff, Refusal> {
+        consume_in(fd, installed, false, parent, owner)
+    }
+
+    fn consume_in(
         fd: BorrowedFd<'_>,
         installed: &Path,
         root_owned: bool,
