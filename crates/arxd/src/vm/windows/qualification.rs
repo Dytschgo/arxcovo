@@ -62,14 +62,18 @@ use super::*;
 use crate::vm::qualification_record::{
     AggregateBackingCap, DISK_CEILING, OUTER_FLOOR, RAM_RESERVE,
 };
+use crate::win32::ListingError;
 use ram_policy::VolumePin;
 use serde::{Deserialize, Serialize};
 use std::{io::Read, os::windows::io::AsHandle, time::Instant};
 use windows_sys::{
     Wdk::System::SystemServices::RtlGetVersion,
-    Win32::System::{
-        LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
-        SystemServices::VER_NT_WORKSTATION,
+    Win32::{
+        Foundation::{FARPROC, HMODULE},
+        System::{
+            LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+            SystemServices::VER_NT_WORKSTATION,
+        },
     },
 };
 
@@ -1383,9 +1387,14 @@ pub(crate) fn require_held_private_protected(file: &File) -> io::Result<()> {
     }
 }
 
+/// The SID pointer of `TokenUser` data, which begins with a `TOKEN_USER`
+/// whose SID points into the same buffer; null for an empty buffer. Reading
+/// the aligned first word needs no `unsafe`; dereferencing stays with callers.
 fn user_sid(data: &[usize]) -> PSID {
-    // TokenUser data begins with a TOKEN_USER that points into the buffer.
-    unsafe { (*data.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    const _: () = assert!(std::mem::offset_of!(TOKEN_USER, User.Sid) == 0);
+    data.first().map_or(null_mut(), |&sid| {
+        std::ptr::with_exposed_provenance_mut(sid)
+    })
 }
 
 fn local(raw: &str) -> Result<LocalPath, NativeRefusal> {
@@ -1448,95 +1457,83 @@ fn platform() -> Result<u32, NativeRefusal> {
 
 /// The update build revision, which build numbers alone omit.
 fn windows_revision() -> Result<u32, NativeRefusal> {
-    use windows_sys::Win32::System::Registry::{
-        HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW,
-    };
-    let mut value = 0u32;
-    let mut size = u32::try_from(size_of_val(&value)).expect("size fits in u32");
-    // A typed DWORD read of one fixed value into a fixed buffer.
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion").as_ptr(),
-            wide("UBR").as_ptr(),
-            RRF_RT_REG_DWORD,
-            null_mut(),
-            ptr_of(&mut value),
-            &raw mut size,
-        )
-    };
-    if status != ERROR_SUCCESS || size != 4 {
-        return Err(NativeRefusal::UnsupportedPlatform);
-    }
-    Ok(value)
+    // A typed four-byte DWORD read of one fixed value.
+    crate::win32::hklm_dword(
+        &wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+        &wide("UBR"),
+    )
+    .map_err(|_| NativeRefusal::UnsupportedPlatform)
 }
 
 /// The installation's stable `MachineGuid`, for the local invalidation key.
 fn machine_guid() -> Result<[u8; 16], NativeRefusal> {
-    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
-    let reason = NativeRefusal::UnsupportedPlatform;
-    let mut value = [0u16; 40];
-    let mut size = u32::try_from(size_of_val(&value)).expect("size fits in u32");
-    // A typed, terminated string read of one fixed value into a fixed buffer.
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            wide(r"SOFTWARE\Microsoft\Cryptography").as_ptr(),
-            wide("MachineGuid").as_ptr(),
-            RRF_RT_REG_SZ,
-            null_mut(),
-            value.as_mut_ptr().cast(),
-            &raw mut size,
-        )
-    };
-    // Thirty-six UTF-16 units and the terminator.
-    if status != ERROR_SUCCESS || size != 74 {
-        return Err(reason);
-    }
-    String::from_utf16(&value[..36])
+    let key = wide(r"SOFTWARE\Microsoft\Cryptography");
+    // A typed, terminated string read into forty units: exactly thirty-six
+    // UTF-16 units before the terminator.
+    crate::win32::hklm_string(&key, &wide("MachineGuid"), 40)
         .ok()
+        .filter(|units| units.len() == 36)
+        .and_then(|units| String::from_utf16(&units).ok())
         .and_then(|text| parse_guid(&text))
-        .ok_or(reason)
+        .ok_or(NativeRefusal::UnsupportedPlatform)
+}
+
+/// One reference to a System32 DLL, released exactly once on drop.
+struct ModuleHandle(HMODULE);
+
+impl ModuleHandle {
+    fn system32(name: &str) -> Option<Self> {
+        // The terminated name is searched for only in System32.
+        let module = unsafe {
+            LoadLibraryExW(
+                wide(name).as_ptr(),
+                null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        (!module.is_null()).then_some(Self(module))
+    }
+
+    /// An export; callers use it only while `self` keeps the DLL loaded.
+    fn export(&self, name: &core::ffi::CStr) -> FARPROC {
+        // The module is loaded and the name is terminated.
+        unsafe { GetProcAddress(self.0, name.as_ptr().cast()) }
+    }
+}
+
+impl Drop for ModuleHandle {
+    fn drop(&mut self) {
+        // This owner holds the only reference it took, and releases it once.
+        unsafe { FreeLibrary(self.0) };
+    }
 }
 
 fn hypervisor_present() -> Result<bool, NativeRefusal> {
+    type GetCapability =
+        unsafe extern "system" fn(i32, *mut core::ffi::c_void, u32, *mut u32) -> i32;
     let reason = NativeRefusal::WhpxUnverified;
     // Avoid adding a daemon load-time dependency on this optional platform DLL.
-    let lib = unsafe {
-        LoadLibraryExW(
-            wide("WinHvPlatform.dll").as_ptr(),
-            null_mut(),
-            LOAD_LIBRARY_SEARCH_SYSTEM32,
+    let module = ModuleHandle::system32("WinHvPlatform.dll").ok_or(reason)?;
+    let entry = module.export(c"WHvGetCapability").ok_or(reason)?;
+    // The export has exactly this documented signature.
+    let query: GetCapability = unsafe { std::mem::transmute(entry) };
+    let mut value = 0u64;
+    let mut written = 0;
+    // WHvCapabilityCodeHypervisorPresent is code zero and returns a BOOL.
+    // `module` keeps the DLL loaded through this call.
+    let status = unsafe {
+        query(
+            0,
+            ptr_of(&mut value),
+            u32::try_from(size_of_val(&value)).expect("size fits in u32"),
+            &raw mut written,
         )
     };
-    if lib.is_null() {
-        return Err(reason);
+    match (status, written, value) {
+        (0, 4, 0) => Ok(false),
+        (0, 4, 1) => Ok(true),
+        _ => Err(reason),
     }
-    // The function pointer is used only before this DLL reference is released.
-    let entry = unsafe { GetProcAddress(lib, c"WHvGetCapability".as_ptr().cast()) };
-    let result = entry.ok_or(reason).and_then(|entry| {
-        type GetCapability =
-            unsafe extern "system" fn(i32, *mut core::ffi::c_void, u32, *mut u32) -> i32;
-        let query: GetCapability = unsafe { std::mem::transmute(entry) };
-        let mut value = 0u64;
-        let mut written = 0;
-        // WHvCapabilityCodeHypervisorPresent is code zero and returns a BOOL.
-        let status = unsafe {
-            query(
-                0,
-                ptr_of(&mut value),
-                u32::try_from(size_of_val(&value)).expect("size fits in u32"),
-                &raw mut written,
-            )
-        };
-        match (status, written, value) {
-            (0, 4, 0) => Ok(false),
-            (0, 4, 1) => Ok(true),
-            _ => Err(reason),
-        }
-    });
-    unsafe { FreeLibrary(lib) };
-    result
 }
 
 /// One read-only WTS sample of the token's session.
@@ -1746,10 +1743,8 @@ fn console_evidence(
         && now_identity.authentication.LowPart == luid.LowPart
         && now_identity.authentication.HighPart == luid.HighPart
         && equal_sid(now_identity.logon_sid(), token.identity.logon_sid()) != 0;
-    let mut time = FILETIME::default();
-    unsafe { GetSystemTimeAsFileTime(&raw mut time) };
-    let now =
-        ((u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)).cast_signed();
+    // WTS times are FILETIME ticks; an unrepresentable clock closes.
+    let now = crate::win32::filetime_ticks(std::time::SystemTime::now()).ok_or(reason)?;
     Ok(ConsoleEvidence {
         token_session: session,
         active_console: active_console_session_id(),
@@ -1782,25 +1777,6 @@ fn listing(dir: &File) -> io::Result<Vec<(String, u32)>> {
     listing_bounded(dir, 4096, None)
 }
 
-enum ListingError {
-    /// Directory contains more entries than the qualified bound allows.
-    LimitExceeded,
-    /// Enumeration hit its wall-clock deadline before finishing.
-    TimedOut,
-    /// OS / Win32 I/O or malformed directory-record failure.
-    Io(io::Error),
-}
-
-impl ListingError {
-    fn into_io(self) -> io::Error {
-        match self {
-            Self::LimitExceeded => io::Error::other("directory entry limit exceeded"),
-            Self::TimedOut => io::ErrorKind::TimedOut.into(),
-            Self::Io(error) => error,
-        }
-    }
-}
-
 fn listing_bounded(
     dir: &File,
     max_entries: usize,
@@ -1824,10 +1800,6 @@ fn listing_bounded_with(
     now: &mut impl FnMut() -> Instant,
 ) -> Result<Vec<(String, u32)>, ListingError> {
     let mut buffer = vec![0u64; 8192];
-    let capacity = buffer.len() * size_of::<u64>();
-    let capacity_u32 = u32::try_from(capacity).expect("buffer fits in u32");
-    let header = size_of::<FILE_FULL_DIR_INFO>();
-    let name_offset = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
     let mut found = Vec::new();
     let mut class = FileFullDirectoryRestartInfo;
     loop {
@@ -1835,77 +1807,21 @@ fn listing_bounded_with(
             return Err(ListingError::TimedOut);
         }
         // The aligned buffer receives a chain of variable-length records.
-        let ok = unsafe {
-            GetFileInformationByHandleEx(
-                dir.as_raw_handle(),
-                class,
-                buffer.as_mut_ptr().cast(),
-                capacity_u32,
-            )
-        };
-        let os_error = (ok == 0).then(io::Error::last_os_error);
+        let result = crate::win32::full_directory_info(dir.as_handle(), class, &mut buffer);
         // Check the deadline after capturing the Win32 status so `now()`
         // cannot clobber `GetLastError` and a read that crosses the cutoff
         // cannot resolve as a terminal inventory result.
         if deadline.is_some_and(|until| now() >= until) {
             return Err(ListingError::TimedOut);
         }
-        if let Some(error) = os_error {
+        if let Err(error) = result {
             if error.raw_os_error() == Some(ERROR_NO_MORE_FILES.cast_signed()) {
                 return Ok(found);
             }
             return Err(ListingError::Io(error));
         }
         class = FileFullDirectoryInfo;
-        let mut offset = 0;
-        loop {
-            if offset + header > capacity {
-                return Err(ListingError::Io(io::Error::other(
-                    "directory record out of bounds",
-                )));
-            }
-            // The record starts inside the buffer at an 8-byte boundary.
-            let entry = unsafe {
-                &*buffer
-                    .as_ptr()
-                    .add(offset / size_of::<u64>())
-                    .cast::<FILE_FULL_DIR_INFO>()
-            };
-            let length = entry.FileNameLength as usize;
-            if offset + name_offset + length > capacity || !length.is_multiple_of(2) {
-                return Err(ListingError::Io(io::Error::other(
-                    "directory name out of bounds",
-                )));
-            }
-            // The name lies inside the buffer, as checked above.
-            let units = unsafe {
-                std::slice::from_raw_parts(
-                    buffer
-                        .as_ptr()
-                        .cast::<u16>()
-                        .add(usize::midpoint(offset, name_offset)),
-                    length / 2,
-                )
-            };
-            let name = String::from_utf16(units)
-                .map_err(|error| ListingError::Io(io::Error::other(error)))?;
-            if name != "." && name != ".." {
-                if found.len() == max_entries {
-                    return Err(ListingError::LimitExceeded);
-                }
-                found.push((name, entry.FileAttributes));
-            }
-            if entry.NextEntryOffset == 0 {
-                break;
-            }
-            let next = entry.NextEntryOffset as usize;
-            if next < name_offset + length || !next.is_multiple_of(8) {
-                return Err(ListingError::Io(io::Error::other(
-                    "invalid directory record offset",
-                )));
-            }
-            offset += next;
-        }
+        crate::win32::full_directory_entries(&buffer, max_entries, &mut found)?;
     }
 }
 

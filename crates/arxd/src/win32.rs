@@ -14,12 +14,14 @@ use std::{
     },
     path::Path,
     ptr::{from_mut, from_ref, null, null_mut},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_INVALID_NAME, ERROR_INVALID_SID, GetHandleInformation, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE, LocalFree, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER, ERROR_INVALID_SID, GetHandleInformation,
+        GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, SetLastError, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     },
     Security::{
         Authorization::{
@@ -32,9 +34,10 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_TAG_INFO,
-        FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_ID_INFO,
-        FILE_STANDARD_INFO, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo,
-        FileDispositionInfoEx, FileIdInfo, FileStandardInfo, GetDriveTypeW,
+        FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FULL_DIR_INFO,
+        FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_STANDARD_INFO, FileAttributeTagInfo,
+        FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileFullDirectoryInfo,
+        FileFullDirectoryRestartInfo, FileIdInfo, FileStandardInfo, GetDriveTypeW,
         GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
         SetFileInformationByHandle,
     },
@@ -812,6 +815,8 @@ enum FileInfoQuery<'a> {
     Id(&'a mut FILE_ID_INFO),
     Standard(&'a mut FILE_STANDARD_INFO),
     AttributeTag(&'a mut FILE_ATTRIBUTE_TAG_INFO),
+    /// A chain of variable-length `FILE_FULL_DIR_INFO` records.
+    FullDirectory(&'a mut [u64], FILE_INFO_BY_HANDLE_CLASS),
 }
 
 fn query_file_info(handle: BorrowedHandle<'_>, query: FileInfoQuery<'_>) -> io::Result<()> {
@@ -823,6 +828,9 @@ fn query_file_info(handle: BorrowedHandle<'_>, query: FileInfoQuery<'_>) -> io::
         FileInfoQuery::Id(info) => (FileIdInfo, buffer(info)),
         FileInfoQuery::Standard(info) => (FileStandardInfo, buffer(info)),
         FileInfoQuery::AttributeTag(info) => (FileAttributeTagInfo, buffer(info)),
+        FileInfoQuery::FullDirectory(records, class) => {
+            (class, (records.as_mut_ptr().cast(), size_of_val(records)))
+        }
     };
     let size = u32::try_from(size).map_err(io::Error::other)?;
     // SAFETY: each class is paired above with its writable Win32 buffer.
@@ -854,6 +862,117 @@ pub(crate) fn file_attribute_tag(
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
     query_file_info(handle, FileInfoQuery::AttributeTag(&mut info))?;
     Ok(info)
+}
+
+/// One batch of `FILE_FULL_DIR_INFO` records of a borrowed directory handle,
+/// written into the 8-byte aligned `records`. `class` is
+/// `FileFullDirectoryRestartInfo`, which rewinds the scan, or
+/// `FileFullDirectoryInfo`; any other class does not call Win32. The end of
+/// the directory is `ERROR_NO_MORE_FILES` as `raw_os_error`, captured before
+/// any other Win32 call.
+pub(crate) fn full_directory_info(
+    handle: BorrowedHandle<'_>,
+    class: FILE_INFO_BY_HANDLE_CLASS,
+    records: &mut [u64],
+) -> io::Result<()> {
+    if class != FileFullDirectoryRestartInfo && class != FileFullDirectoryInfo {
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(ERROR_INVALID_PARAMETER).expect("error code fits in i32"),
+        ));
+    }
+    query_file_info(handle, FileInfoQuery::FullDirectory(records, class))
+}
+
+/// Why a bounded directory listing stopped.
+pub(crate) enum ListingError {
+    /// Directory contains more entries than the qualified bound allows.
+    LimitExceeded,
+    /// Enumeration hit its wall-clock deadline before finishing.
+    TimedOut,
+    /// OS / Win32 I/O or malformed directory-record failure.
+    Io(io::Error),
+}
+
+impl ListingError {
+    pub(crate) fn into_io(self) -> io::Error {
+        match self {
+            Self::LimitExceeded => io::Error::other("directory entry limit exceeded"),
+            Self::TimedOut => io::ErrorKind::TimedOut.into(),
+            Self::Io(error) => error,
+        }
+    }
+}
+
+/// Append each name and attribute set of one `full_directory_info` batch to
+/// `found`, skipping `.` and `..`. Fields are read from a bounds-checked byte
+/// copy: a record or name outside `records`, an odd name length, a next
+/// offset that is unaligned or inside its record, or invalid UTF-16 is an
+/// error, and an entry past `max_entries` is `LimitExceeded`.
+pub(crate) fn full_directory_entries(
+    records: &[u64],
+    max_entries: usize,
+    found: &mut Vec<(String, u32)>,
+) -> Result<(), ListingError> {
+    use std::mem::offset_of;
+    let malformed = |what: &'static str| ListingError::Io(io::Error::other(what));
+    let bytes: Vec<u8> = records.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    let header = size_of::<FILE_FULL_DIR_INFO>();
+    let name_offset = offset_of!(FILE_FULL_DIR_INFO, FileName);
+    let field = |at: usize| {
+        u32::from_ne_bytes(
+            *bytes[at..]
+                .first_chunk()
+                .expect("field inside the record header"),
+        )
+    };
+    let mut offset = 0;
+    loop {
+        if offset + header > bytes.len() {
+            return Err(malformed("directory record out of bounds"));
+        }
+        let length = field(offset + offset_of!(FILE_FULL_DIR_INFO, FileNameLength)) as usize;
+        let start = offset + name_offset;
+        if start + length > bytes.len() || !length.is_multiple_of(2) {
+            return Err(malformed("directory name out of bounds"));
+        }
+        let units: Vec<u16> = bytes[start..start + length]
+            .chunks_exact(2)
+            .map(|unit| u16::from_ne_bytes([unit[0], unit[1]]))
+            .collect();
+        let name = String::from_utf16(&units)
+            .map_err(|error| ListingError::Io(io::Error::other(error)))?;
+        if name != "." && name != ".." {
+            if found.len() == max_entries {
+                return Err(ListingError::LimitExceeded);
+            }
+            let attributes = field(offset + offset_of!(FILE_FULL_DIR_INFO, FileAttributes));
+            found.push((name, attributes));
+        }
+        let next = field(offset + offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset)) as usize;
+        if next == 0 {
+            return Ok(());
+        }
+        if next < name_offset + length || !next.is_multiple_of(8) {
+            return Err(malformed("invalid directory record offset"));
+        }
+        offset += next;
+    }
+}
+
+/// Windows `FILETIME` ticks (100 ns since 1601-01-01 UTC), the clock
+/// `GetSystemTimeAsFileTime` and WTS report. `None` before 1601 or past
+/// `i64::MAX` ticks.
+#[must_use]
+pub(crate) fn filetime_ticks(time: SystemTime) -> Option<i64> {
+    const UNIX_EPOCH_TICKS: i128 = 116_444_736_000_000_000;
+    let ticks = match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => UNIX_EPOCH_TICKS + i128::try_from(after.as_nanos() / 100).ok()?,
+        // Round toward 1601 so a sub-tick remainder never moves a time later.
+        Err(before) => {
+            UNIX_EPOCH_TICKS - i128::try_from(before.duration().as_nanos().div_ceil(100)).ok()?
+        }
+    };
+    i64::try_from(ticks).ok().filter(|&ticks| ticks >= 0)
 }
 
 /// GUID-form final path, without the terminator. `max_units` is the caller's
@@ -938,30 +1057,42 @@ pub(crate) fn volume_name_for_mount(root: &[u16], max_units: usize) -> io::Resul
     Ok(output)
 }
 
-/// `RegGetValueW` of one `HKLM` `REG_DWORD`. `subkey` and `name` must already
-/// be NUL-terminated. A failing registry status is returned as `raw_os_error`
-/// without a following Win32 call.
-#[must_use = "the dword or the registry status"]
-pub(crate) fn hklm_dword(subkey: &[u16], name: &[u16]) -> io::Result<u32> {
+/// One typed registry out-buffer.
+enum RegistryValue<'a> {
+    Dword(&'a mut u32),
+    /// A `REG_SZ` buffer, including room for its terminator.
+    Units(&'a mut [u16]),
+}
+
+/// `RegGetValueW` of one typed `HKLM` value; the byte size it wrote.
+/// `subkey` and `name` must already be NUL-terminated. A failing registry
+/// status is returned as `raw_os_error` without a following Win32 call.
+fn hklm_value(subkey: &[u16], name: &[u16], value: RegistryValue<'_>) -> io::Result<usize> {
     use windows_sys::Win32::System::Registry::{
-        HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW,
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
     };
     if subkey.last() != Some(&0) || name.last() != Some(&0) {
         return Err(io::Error::from_raw_os_error(
             i32::try_from(ERROR_INVALID_NAME).expect("error code fits in i32"),
         ));
     }
-    let mut value = 0u32;
-    let mut size = u32::try_from(size_of_val(&value)).expect("size fits in u32");
-    // SAFETY: both names are NUL-terminated. `value` is a live DWORD out-buffer.
+    let (kind, address, capacity) = match value {
+        RegistryValue::Dword(value) => (RRF_RT_REG_DWORD, from_mut(value).cast(), size_of::<u32>()),
+        RegistryValue::Units(units) => {
+            (RRF_RT_REG_SZ, units.as_mut_ptr().cast(), size_of_val(units))
+        }
+    };
+    let mut size = u32::try_from(capacity).map_err(io::Error::other)?;
+    // SAFETY: both names are NUL-terminated. Each type restriction is paired
+    // above with its live out-buffer and that buffer's byte capacity.
     let status = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
             subkey.as_ptr(),
             name.as_ptr(),
-            RRF_RT_REG_DWORD,
+            kind,
             null_mut(),
-            (&raw mut value).cast(),
+            address,
             &raw mut size,
         )
     };
@@ -970,10 +1101,38 @@ pub(crate) fn hklm_dword(subkey: &[u16], name: &[u16]) -> io::Result<u32> {
             i32::try_from(status).unwrap_or(i32::MAX),
         ));
     }
-    if size != 4 {
+    Ok(size as usize)
+}
+
+/// `RegGetValueW` of one `HKLM` `REG_DWORD`. `subkey` and `name` must already
+/// be NUL-terminated. A failing registry status is returned as `raw_os_error`
+/// without a following Win32 call.
+#[must_use = "the dword or the registry status"]
+pub(crate) fn hklm_dword(subkey: &[u16], name: &[u16]) -> io::Result<u32> {
+    let mut value = 0u32;
+    if hklm_value(subkey, name, RegistryValue::Dword(&mut value))? != 4 {
         return Err(io::Error::other("registry dword"));
     }
     Ok(value)
+}
+
+/// `RegGetValueW` of one `HKLM` `REG_SZ` into a buffer of `max_units` UTF-16
+/// units including the terminator, returned without the terminator. A value
+/// that does not fit is the registry's `ERROR_MORE_DATA`, never truncated.
+#[must_use = "the string or the registry status"]
+pub(crate) fn hklm_string(subkey: &[u16], name: &[u16], max_units: usize) -> io::Result<Vec<u16>> {
+    if !(1..=32_768).contains(&max_units) {
+        return Err(io::Error::other("registry string buffer"));
+    }
+    let mut units = vec![0u16; max_units];
+    let size = hklm_value(subkey, name, RegistryValue::Units(&mut units))?;
+    // A `REG_SZ` read is terminated, and its size counts the terminator.
+    let length = size / 2;
+    if size % 2 != 0 || length == 0 || length > max_units || units[length - 1] != 0 {
+        return Err(io::Error::other("registry string"));
+    }
+    units.truncate(length - 1);
+    Ok(units)
 }
 
 /// Server process id of a named-pipe handle the caller keeps open.
@@ -1462,5 +1621,218 @@ mod tests {
             drop(file);
             assert!(!path.try_exists().unwrap());
         }
+    }
+
+    #[test]
+    fn filetime_ticks_match_the_1601_epoch_and_refuse_out_of_range_times() {
+        use std::time::Duration;
+        const EPOCH: i64 = 116_444_736_000_000_000;
+        assert_eq!(filetime_ticks(UNIX_EPOCH), Some(EPOCH));
+        let later = UNIX_EPOCH + Duration::new(1, 100);
+        assert_eq!(filetime_ticks(later), Some(EPOCH + 10_000_001));
+        // A sub-tick remainder never moves a time past its tick.
+        let sub_tick = UNIX_EPOCH + Duration::from_nanos(199);
+        assert_eq!(filetime_ticks(sub_tick), Some(EPOCH + 1));
+        let earlier = UNIX_EPOCH - Duration::from_secs(1);
+        assert_eq!(filetime_ticks(earlier), Some(EPOCH - 10_000_000));
+        let one_tick = UNIX_EPOCH - Duration::from_nanos(100);
+        assert_eq!(filetime_ticks(one_tick), Some(EPOCH - 1));
+        // 1601-01-01 is 134,774 days, or 3,234,576 hours, before 1970.
+        let origin = UNIX_EPOCH - Duration::from_hours(3_234_576);
+        assert_eq!(filetime_ticks(origin), Some(0));
+        let before = origin.checked_sub(Duration::from_nanos(100));
+        assert!(before.is_none_or(|time| filetime_ticks(time).is_none()));
+        let ticks = (i64::MAX - EPOCH).cast_unsigned();
+        let nanos = u32::try_from(ticks % 10_000_000).unwrap() * 100;
+        let last = Duration::new(ticks / 10_000_000, nanos);
+        if let Some(max) = UNIX_EPOCH.checked_add(last) {
+            assert_eq!(filetime_ticks(max), Some(i64::MAX));
+            if let Some(past) = max.checked_add(Duration::from_nanos(100)) {
+                assert_eq!(filetime_ticks(past), None);
+            }
+        }
+        let now = filetime_ticks(SystemTime::now()).unwrap();
+        // After 2020-01-01 and before 2200-01-01.
+        assert!((132_223_104_000_000_000..189_028_224_000_000_000).contains(&now));
+    }
+
+    const NAME_AT: usize = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+
+    fn put(bytes: &mut [u8], at: usize, value: u32) {
+        bytes[at..at + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+
+    /// Well-formed `FILE_FULL_DIR_INFO` records at 8-byte aligned offsets.
+    fn chain(entries: &[(&str, u32)]) -> Vec<u8> {
+        use std::mem::offset_of;
+        let (mut bytes, mut last) = (Vec::new(), 0);
+        for &(name, attributes) in entries {
+            let units: Vec<u16> = name.encode_utf16().collect();
+            let start = bytes.len();
+            let size = size_of::<FILE_FULL_DIR_INFO>().max(NAME_AT + 2 * units.len());
+            bytes.resize(start + size.next_multiple_of(8), 0);
+            put(
+                &mut bytes,
+                start + offset_of!(FILE_FULL_DIR_INFO, FileAttributes),
+                attributes,
+            );
+            let length = u32::try_from(2 * units.len()).unwrap();
+            put(
+                &mut bytes,
+                start + offset_of!(FILE_FULL_DIR_INFO, FileNameLength),
+                length,
+            );
+            for (index, unit) in units.iter().enumerate() {
+                let at = start + NAME_AT + 2 * index;
+                bytes[at..at + 2].copy_from_slice(&unit.to_ne_bytes());
+            }
+            if start > 0 {
+                put(&mut bytes, last, u32::try_from(start - last).unwrap());
+            }
+            last = start;
+        }
+        bytes
+    }
+
+    fn words(bytes: &[u8]) -> Vec<u64> {
+        let word = |chunk: &[u8]| {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            u64::from_ne_bytes(word)
+        };
+        bytes.chunks(8).map(word).collect()
+    }
+
+    fn entries(bytes: &[u8], max: usize) -> Result<Vec<(String, u32)>, ListingError> {
+        let mut found = Vec::new();
+        full_directory_entries(&words(bytes), max, &mut found).map(|()| found)
+    }
+
+    fn malformed(result: Result<Vec<(String, u32)>, ListingError>) -> String {
+        match result {
+            Err(ListingError::Io(error)) => error.to_string(),
+            _ => panic!("expected a malformed-record error"),
+        }
+    }
+
+    #[test]
+    fn full_directory_entries_skip_dots_and_keep_names_and_attributes() {
+        let bytes = chain(&[(".", 16), ("..", 16), ("a", 32), ("日本.txt", 128)]);
+        let found = entries(&bytes, 2).ok().unwrap();
+        assert_eq!(found, [("a".to_owned(), 32), ("日本.txt".to_owned(), 128)]);
+        // Dots never count toward the bound; one entry past it is refused.
+        assert!(entries(&chain(&[(".", 16), ("..", 16)]), 0).is_ok_and(|f| f.is_empty()));
+        let past_bound = entries(&bytes, 1);
+        assert!(matches!(past_bound, Err(ListingError::LimitExceeded)));
+        // A later batch continues the same bound.
+        let mut found = vec![("earlier".to_owned(), 0)];
+        let result = full_directory_entries(&words(&chain(&[("b", 0)])), 1, &mut found);
+        assert!(matches!(result, Err(ListingError::LimitExceeded)));
+        assert_eq!(found.len(), 1);
+        let timed_out = ListingError::TimedOut.into_io().kind();
+        assert_eq!(timed_out, io::ErrorKind::TimedOut);
+        let limit = ListingError::LimitExceeded.into_io().to_string();
+        assert_eq!(limit, "directory entry limit exceeded");
+    }
+
+    #[test]
+    fn full_directory_entries_refuse_records_outside_the_batch() {
+        use std::mem::offset_of;
+        let length = offset_of!(FILE_FULL_DIR_INFO, FileNameLength);
+        let good = chain(&[("a", 0), ("b", 0)]);
+        assert_eq!(malformed(entries(&[], 1)), "directory record out of bounds");
+        let short = &good[..size_of::<FILE_FULL_DIR_INFO>() - 8];
+        let short = malformed(entries(short, 1));
+        assert_eq!(short, "directory record out of bounds");
+        for (at, value, message) in [
+            (length, 3, "directory name out of bounds"),
+            (length, 4096, "directory name out of bounds"),
+            (0, 76, "invalid directory record offset"),
+            (0, 8, "invalid directory record offset"),
+            (0, 4096, "directory record out of bounds"),
+        ] {
+            let mut bytes = good.clone();
+            put(&mut bytes, at, value);
+            assert_eq!(malformed(entries(&bytes, 4)), message, "{at} = {value}");
+        }
+        // A lone surrogate is not a name.
+        let mut bytes = chain(&[("ab", 0)]);
+        bytes[NAME_AT..NAME_AT + 2].copy_from_slice(&0xD800u16.to_ne_bytes());
+        assert!(malformed(entries(&bytes, 1)).contains("surrogate"));
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(Some(0)).collect()
+    }
+
+    #[test]
+    fn hklm_string_reads_a_terminated_value_and_refuses_misfits() {
+        let crypto = wide(r"SOFTWARE\Microsoft\Cryptography");
+        let version = wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+        let guid = hklm_string(&crypto, &wide("MachineGuid"), 40).unwrap();
+        assert_eq!(guid.len(), 36);
+        assert!(!guid.contains(&0));
+        // Too small for the value and its terminator: never truncated.
+        let short = hklm_string(&crypto, &wide("MachineGuid"), 36).unwrap_err();
+        assert_eq!(short.raw_os_error(), Some(234));
+        // A DWORD is not a string, and a string is not a DWORD.
+        let major = wide("CurrentMajorVersionNumber");
+        assert!(hklm_string(&version, &major, 40).is_err());
+        assert!(hklm_dword(&version, &major).is_ok_and(|major| major >= 10));
+        assert!(hklm_dword(&version, &wide("CurrentBuild")).is_err());
+        let missing = hklm_string(&crypto, &wide("arx-no-such-value"), 40).unwrap_err();
+        assert_eq!(missing.raw_os_error(), Some(2));
+        // Bad buffers and unterminated names never call Win32.
+        for cap in [0, 32_769] {
+            let error = hklm_string(&crypto, &wide("MachineGuid"), cap).unwrap_err();
+            assert!(error.raw_os_error().is_none());
+        }
+        let unterminated = &crypto[..crypto.len() - 1];
+        let error = hklm_string(unterminated, &wide("MachineGuid"), 40).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(123));
+        let error = hklm_dword(&version, &[u16::from(b'X')]).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(123));
+    }
+
+    #[test]
+    fn full_directory_info_ends_with_no_more_files_and_restarts() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::{
+            Foundation::ERROR_NO_MORE_FILES, Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("leaf"), b"x").unwrap();
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir.path())
+            .unwrap();
+        let mut records = vec![0u64; 1024];
+        let mut batches = 0;
+        let end = loop {
+            let class = if batches == 0 {
+                FileFullDirectoryRestartInfo
+            } else {
+                FileFullDirectoryInfo
+            };
+            match full_directory_info(handle.as_handle(), class, &mut records) {
+                Ok(()) => batches += 1,
+                Err(error) => break error,
+            }
+            assert!(batches < 8, "a three-entry directory ends quickly");
+        };
+        assert!(batches >= 1);
+        assert_eq!(end.raw_os_error(), Some(ERROR_NO_MORE_FILES.cast_signed()));
+        // A restart rewinds the exhausted scan; its one batch parses to the leaf.
+        let restart = FileFullDirectoryRestartInfo;
+        full_directory_info(handle.as_handle(), restart, &mut records).unwrap();
+        let mut found = Vec::new();
+        assert!(full_directory_entries(&records, 1, &mut found).is_ok());
+        assert!(matches!(found.as_slice(), [(name, _)] if name == "leaf"));
+        let leaf = std::fs::File::open(dir.path().join("leaf")).unwrap();
+        assert!(full_directory_info(leaf.as_handle(), restart, &mut records).is_err());
+        // A fixed-size class is refused before Win32 can write into the records.
+        let error = full_directory_info(handle.as_handle(), FileIdInfo, &mut records).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(87));
     }
 }
