@@ -257,3 +257,123 @@ async fn panic_reaped_by_a_later_spawn_fails_the_drain() {
     })
     .await;
 }
+
+/// Runs the service with `hooks`, then `client` once ready; returns the exit code and the app.
+async fn run_service<F, Fut>(
+    hooks: super::super::super::Injected,
+    client: F,
+) -> (ExitCode, ServiceApplication<super::super::super::Injected>)
+where
+    F: FnOnce(Endpoint, Shutdown) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let endpoint = hooks.endpoint.clone();
+    let mut app = ServiceApplication::new(hooks);
+    let request = Shutdown::default();
+    let ready = Arc::new(Notify::new());
+    let mut reporter = Report {
+        ready: ready.clone(),
+        running: false,
+    };
+    let client = {
+        let request = request.clone();
+        async move {
+            ready.notified().await;
+            client(endpoint, request).await;
+        }
+    };
+    let (code, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(Host::run(&mut app, request.clone(), &mut reporter), client)
+    })
+    .await
+    .unwrap();
+    (code, app)
+}
+
+/// Alignment §4.4 (coordinator decision): an enabled selection whose TEST store cannot open
+/// closes TEST only. The ordinary service starts, serves its four tools and audits normally,
+/// the seven VM tools stay closed with zero activity, and `ARXQ` refuses before `ACK`.
+#[tokio::test]
+async fn enabled_selection_store_failure_closes_test_without_ordinary_regression() {
+    let dir = private_temp();
+    // A regular file where the TEST state directory belongs makes the runtime open fail.
+    std::fs::write(dir.path().join("linux-test"), b"not a directory").unwrap();
+    let effects = Arc::new(ControlledEffects::new(0x44));
+    let mut hooks = injected(dir.path(), None);
+    hooks.linux_owner = true;
+    hooks.linux_test_peer = Some((UID, GID));
+    hooks.linux_test_enrollment = Some((UID, GID));
+    hooks.linux_test_effects = Some(effects);
+    let dir_path = dir.path().to_path_buf();
+    let (code, app) = run_service(hooks, |endpoint, request| async move {
+        let mut conn = connect(&endpoint).await;
+        assert_all_seven_closed_zero_audit(&mut conn, &dir_path).await;
+        let before = service_agent_activity_count(&dir_path);
+        let hosts = exchange(&mut conn, call("list_hosts", &json!({}))).await;
+        assert!(hosts["result"].is_object(), "{hosts}");
+        assert_eq!(service_agent_activity_count(&dir_path), before + 1);
+        assert_eq!(
+            send_arxq(&endpoint, 'a', br#"{"verb":"qualify"}"#).await,
+            None
+        );
+        let mut fresh = connect(&endpoint).await;
+        assert_all_seven_closed_zero_audit(&mut fresh, &dir_path).await;
+        request.cancel();
+    })
+    .await;
+    assert_eq!(code, ExitCode::Clean);
+    // Shutdown keeps the enrollment; only the §4.4 TEST close drops it.
+    assert!(
+        app.linux_test_selection.enrollment().is_none(),
+        "TEST closed"
+    );
+    assert!(
+        app.linux_test_control.is_none(),
+        "control entry released at shutdown"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("linux-test")).unwrap(),
+        b"not a directory"
+    );
+    assert_eq!(
+        crate::service::application::LINUX_TEST_STORE,
+        "linux-test-store"
+    );
+}
+
+/// F-3 §5: absent and disabled-public startups (no enrollment; or an enrollment with no
+/// composed effects, the native production composition) do no TEST I/O: no `linux-test/`
+/// state, no installed runtime directory, the closed four-tool surface and `ARXQ` refused
+/// before `ACK`.
+#[tokio::test]
+async fn pristine_absent_and_disabled_do_no_test_io() {
+    for enrolled in [false, true] {
+        let dir = private_temp();
+        let mut hooks = injected(dir.path(), None);
+        hooks.linux_owner = true;
+        hooks.linux_test_peer = Some((UID, GID));
+        if enrolled {
+            hooks.linux_test_enrollment = Some((UID, GID));
+        }
+        let dir_path = dir.path().to_path_buf();
+        let (code, app) = run_service(hooks, |endpoint, request| async move {
+            let mut conn = connect(&endpoint).await;
+            assert_all_seven_closed_zero_audit(&mut conn, &dir_path).await;
+            assert_eq!(
+                send_arxq(&endpoint, 'a', br#"{"verb":"qualify"}"#).await,
+                None
+            );
+            for absent in ["linux-test", "installed", "run"] {
+                assert!(
+                    !dir_path.join(absent).exists(),
+                    "{absent} enrolled={enrolled}"
+                );
+            }
+            request.cancel();
+        })
+        .await;
+        assert_eq!(code, ExitCode::Clean, "enrolled={enrolled}");
+        assert!(app.linux_test_control.is_none());
+        assert!(!dir.path().join("linux-test").exists());
+    }
+}

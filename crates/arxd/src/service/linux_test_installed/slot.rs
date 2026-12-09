@@ -75,6 +75,14 @@ impl<R: SlotRuntime> LazySlot<R> {
         }
     }
 
+    /// The registered runtime, even after stop (readers re-check its own fence).
+    pub(crate) fn registered(&self) -> Option<Arc<R>> {
+        match &*self.state() {
+            State::Open(r) => Some(r.clone()),
+            State::Empty | State::Spent => None,
+        }
+    }
+
     /// Opens the single runtime once under the construction lock. `open` must
     /// spawn nothing; background work starts only after registration.
     pub(crate) async fn get_or_open<F>(self: &Arc<Self>, open: F) -> Result<Option<Arc<R>>>

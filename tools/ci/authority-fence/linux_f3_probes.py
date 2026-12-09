@@ -8,8 +8,9 @@ legitimately see its parent. ``IMPORT`` joins the vm-scope import batch. ``RESOL
 and ``STRUCT`` join the import, call and struct batches per site (compiler phase order).
 Case tuples follow the harness format: (name, codes, span[, extra], source).
 
-F-3b preconditions, not probeable while their items are ``#[cfg(test)]`` in the library:
-``GrantRegistry::issue`` restricted (E0624) and ``EffectGrant`` token fields private (E0451).
+F-3b: ``GrantRegistry::issue`` and ``EffectGrant`` now compile into the Linux library (the
+production clone path issues through ``issue_held`` under the held release guard), so the
+private ``issue`` (E0624) and the private grant token fields (E0451) are non-vacuous here.
 """
 
 ADM = "crate::vm::linux_test_admission::native"
@@ -47,6 +48,7 @@ POSITIVE = {
     ),
     "installed": (
         "pub(super) fn _p() -> Option<Option<u64>> {\n"
+        "    let _ = super::grants::GrantRegistry::issue_held;\n"
         "    super::grants::GrantRegistry::new(1).map(|g| { g.close(); g.take_revoke() })\n}\n"
     ),
 }
@@ -85,6 +87,10 @@ CALL = {
         ("grant_table_field_private", {"E0616"}, "0", set(),
          "pub fn _e2(p: super::public_effect::PublicEffects) { let _ = p.0; }"),
     ],
+    "installed": [
+        ("grant_issue_restricted", {"E0624"}, "issue", set(),
+         "pub fn _i2() { let _ = super::grants::GrantRegistry::issue; }"),
+    ],
 }
 
 STRUCT = {
@@ -101,5 +107,8 @@ STRUCT = {
         ("grant_registry_fields_private", {"E0451"}, "epoch: 1", {"E0451"},
          "pub fn _i1(g: super::grants::GrantRegistry) -> super::grants::GrantRegistry "
          "{ super::grants::GrantRegistry { epoch: 1, ..g } }"),
+        ("effect_grant_fields_private", {"E0451"}, "grant_id: [1; 16]", {"E0451"},
+         "pub fn _i3(g: super::grants::EffectGrant) -> super::grants::EffectGrant "
+         "{ super::grants::EffectGrant { grant_id: [1; 16], ..g } }"),
     ],
 }

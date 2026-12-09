@@ -1,0 +1,142 @@
+# Installed Linux TEST stage manifest schema (private package source)
+
+Status: **schema, not a staged set.** The protected private U installer writes
+the real files; the daemon never writes `/etc`. The reader and its strict
+validation are `service/native/linux_test_selection/stage.rs`. It is
+test-gated until the installed route composes it. Every row is **unverified on
+real hardware**.
+
+## Stage set
+
+Five fixed siblings of `arxd.json` make up the stage set:
+
+- `linux-test-candidate.json`
+- `linux-test-distribution.json`
+- `linux-test-host.json`
+- `linux-test-release.json`
+- `linux-test-preparation.json`
+
+They are read as one coherent generation under the same pinned parent and
+shared publisher lock as the inventory and the public selection.
+
+Each leaf must be:
+
+- root-owned, a regular single-link file, mode `0600`;
+- at most 16,384 bytes. The reader reads one extra byte to detect overflow, and
+  verifies the file again after parsing.
+
+The JSON is strict: unknown fields, duplicate keys and trailing data refuse.
+Hashes are lowercase, nonzero hex. A `Pin` is `{length, sha256}`.
+
+Each file binds the next by length and digest. A partial set refuses, and an
+absent set is "no stage". Ordinary startup never reads the stage set.
+
+The private U installer publishes the set under the same parent's exclusive
+writer lock, using this order:
+
+1. private temporaries;
+2. rights check;
+3. sync;
+4. checked renames;
+5. parent sync;
+6. readback;
+7. the preparation, published last.
+
+### `linux-test-release.json`
+
+| Field | Rule |
+| --- | --- |
+| `version` | `1` |
+| `transaction`, `deployment` | 16-byte ids |
+| `candidate`, `host` | `Pin` of those files |
+| `expected_elf` | SHA-256 of the measured non-test `arxd` ELF |
+| `source_revision`, `policy_fingerprint`, `recovery_key` | 32-byte hex; `recovery_key` is the Ed25519 public key |
+| `clock_domain` | `"clock_monotonic"` only |
+| `cutoffs.qualify_ms` | `1..=60000` |
+| `cutoffs.activate_ms` | `1..=15000` |
+| `cutoffs.revoke_ms` | `1..=15000` |
+| `public_preimage` | `"absent"` or `{"disabled": Pin}` |
+
+### `linux-test-preparation.json`
+
+| Field | Rule |
+| --- | --- |
+| `version`, `purpose` | `1`, `"prepare"` |
+| `transaction`, `deployment` | equal the release's |
+| `release` | `Pin` of the release file |
+| `candidate_sha256` | the candidate file digest |
+| `nonce` | 32 bytes; one use, insert-unique in `release.sqlite3` |
+| `invocation`, `boot` | the current manager invocation and boot |
+| `enrolled_peer` | `{uid, gid, principal}`; must equal the candidate's non-root owner and principal |
+| `public_preimage` | equals the release's |
+| `deadline_utc_ms`, `deadline_monotonic_ms` | the staging deadline |
+
+### `linux-test-host.json`
+
+| Field | Rule |
+| --- | --- |
+| `version`, `deployment`, `host`, `enrollment_generation` | `1`, ids, nonzero generation |
+| `distribution` | `Pin` of the distribution file |
+| `identities.owner_uid`, `identities.owner_gid` | nonzero; equal the candidate's |
+| `identities.actor_unit` | `"arxcovo-linux-test-actor.service"` |
+| `identities.service_unit` | `"arxd.service"` |
+| `identities.roles` | exactly `qualifier, guest, storage, observer, watchdog`, each once |
+| `assets.{qemu,seabios,ovmf_code,bootstrap}` | `{length > 0, sha256, verity_sha256}` |
+| `assets.{qualifier_closure,guest_closure}` | 32-byte hex |
+| `golden.recipe` | 32-byte hex |
+| `golden.template`, `golden.generation` | 16-byte ids |
+| `golden.media_generation` | nonzero |
+| `storage.{quota,probe}_{bytes,objects}` | nonzero; each probe below its quota |
+| `policy.{workload,network,hierarchy}` | 32-byte hex |
+
+The candidate and distribution files keep their existing enrollment schemas.
+
+## Owner enrollment record (`owner-enrollment.v1`, 364 bytes, little endian)
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 8 | magic `ARXENRL1` |
+| 8 | 4 | version `1` |
+| 12 | 4 | owner uid |
+| 16 | 4 | owner primary gid |
+| 20 | 16 | peer id |
+| 36 | 16 | session id |
+| 52 | 16 | enrollment id |
+| 68 | 16 | issuer epoch |
+| 84 | 56 | service invocation: id[16], birth id[16], image volume u64, image file[16] |
+| 140 | 56 | actor invocation: same layout |
+| 196 | 16 | boot id |
+| 212 | 16 | pid namespace |
+| 228 | 16 | user namespace |
+| 244 | 16 | cgroup namespace |
+| 260 | 16 | mount namespace |
+| 276 | 8 | policy generation |
+| 284 | 32 | workload policy digest |
+| 316 | 16 | writer epoch |
+| 332 | 8 | service pid u32, then actor pid u32 |
+| 340 | 16 | service start ticks u64, then actor start ticks u64 |
+| 356 | 8 | service ids u32 ×2 |
+
+Birth id is the pid (u32 LE) followed by the start ticks (u64 LE), padded with
+zeros to 16 bytes.
+
+The issuer refuses the record if any of the following holds:
+
+- either pid is 0, or the two pids are equal;
+- either start time is 0;
+- a birth id does not match its pid and start time;
+- the file is not root-owned when the issuer requires root;
+- the mode is not `0400`/`0440`;
+- the link count is not 1;
+- the length is not exactly 364.
+
+## Placeholders the protected package fills
+
+| Placeholder | Source |
+| --- | --- |
+| `@ARXD_ELF_SHA256@` | the measured non-test Linux x86-64 `arxd` ELF |
+| `@OWNER_UID@` / `@OWNER_GID@` | the installing owner (ADR 0094) |
+| asset/golden/policy hashes | the reviewed private release inputs |
+
+No placeholder may be satisfied by a test fixture, environment override or
+synthetic value.

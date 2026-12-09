@@ -185,11 +185,17 @@ pub(crate) struct ReleaseCommitGuard<'a> {
     _gate_guard: MutexGuard<'a, GateState>,
     pub(crate) proof: LiveReleaseProof,
     enrollment: Arc<ValidatedLinuxTestVmEnrollment>,
+    /// `min(lh02, lh03, activation).expires_monotonic_ms` under the held gate.
+    expires_mono_ms: u64,
 }
 
 impl ReleaseCommitGuard<'_> {
     pub(crate) fn enrollment(&self) -> &Arc<ValidatedLinuxTestVmEnrollment> {
         &self.enrollment
+    }
+    /// The held release's monotonic expiry capped at `cap`.
+    pub(crate) fn receipts_expire_mono_ms(&self, cap: u64) -> u64 {
+        self.expires_mono_ms.min(cap)
     }
 }
 
@@ -364,6 +370,8 @@ impl ReleaseGate {
         )?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(RELEASE_SCHEMA)?;
+        // v2: every nonce (historic ones carried as 'legacy') lives in one authoritative table.
+        super::release_store::migrate(&tx)?;
         discard_unpublished_receipts(&tx)?;
         let pending_inverse = reconcile_startup_inverse(&tx)?;
         tx.commit()?;
@@ -683,7 +691,7 @@ impl ReleaseGate {
             activation_digest,
             preimage_digest: witnesses.public_preimage_digest,
             enrollment_generation: witnesses.enrollment_generation,
-            bindings: clone_bindings(bindings),
+            bindings: bindings.clone(),
         };
         if !candidate.matches_live(selection_incarnation, &witnesses, lh02, lh03, now) {
             let _ = record_journal(&state.db, "activate", "refused", now.utc_ms);
@@ -780,6 +788,16 @@ impl ReleaseGate {
         {
             let _ = record_journal(&state.db, "revoke", "refused", now.utc_ms);
             return refused;
+        }
+        // A nonce used for anything else refuses; an unrecordable use still fences (closing
+        // only removes authority) and latches custody like any failed release write.
+        match spend_revoke_nonce(&mut state.db, bindings, digest, now.utc_ms) {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = record_journal(&state.db, "revoke", "refused", now.utc_ms);
+                return refused;
+            }
+            Err(_) => self.unresolved_custody.store(true, Ordering::SeqCst),
         }
         if stored.status == "revoked" {
             return match state.pending_inverse.filter(|p| p.digest == digest) {
@@ -913,11 +931,20 @@ impl ReleaseGate {
             incarnation: active.incarnation,
             activation_digest: active.activation_digest,
         };
+        let expires_mono_ms = state
+            .lh02
+            .as_ref()
+            .zip(state.lh03.as_ref())
+            .map_or(0, |(a, b)| {
+                let receipts = a.expires_monotonic_ms.min(b.expires_monotonic_ms);
+                receipts.min(active.bindings.expires_monotonic_ms)
+            });
         Ok(ReleaseCommitGuard {
             _selection_guard: selection_guard,
             _gate_guard: state,
             proof,
             enrollment,
+            expires_mono_ms,
         })
     }
 
@@ -1016,27 +1043,25 @@ fn commit_activation(db: &mut Connection, c: &ActiveRelease, now: ClockReading) 
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let blocked: bool = has_unsettled_durable_release(&tx)?
         || tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM release_nonces WHERE nonce=?1)
-                 OR EXISTS(SELECT 1 FROM release_activations WHERE activation_digest=?2)",
-            params![
-                c.bindings.release_nonce.as_bytes().as_slice(),
-                c.activation_digest.as_slice()
-            ],
+            "SELECT EXISTS(SELECT 1 FROM release_activations WHERE activation_digest=?1)",
+            [c.activation_digest.as_slice()],
             |r| r.get(0),
         )?;
-    if blocked {
-        record_journal(&tx, "activate", "refused", now.utc_ms)?;
-        tx.commit()?;
+    // Spent in the v2 one-use table with the commitment; any legacy or v2 prior use refuses.
+    let spent = !blocked
+        && super::release_store::spend_nonce(
+            &tx,
+            *c.bindings.release_nonce.as_bytes(),
+            "activate",
+            *c.bindings.transaction_id.as_bytes(),
+            Some(c.activation_digest),
+            i64::try_from(now.utc_ms)?,
+        )? == super::release_store::Consumed::Fresh;
+    if !spent {
+        drop(tx);
+        record_journal(db, "activate", "refused", now.utc_ms)?;
         return Ok(false);
     }
-    tx.execute(
-        "INSERT INTO release_nonces(nonce,transaction_id,used_at_utc_ms) VALUES(?1,?2,?3)",
-        params![
-            c.bindings.release_nonce.as_bytes().as_slice(),
-            c.bindings.transaction_id.as_bytes().as_slice(),
-            i64::try_from(now.utc_ms)?,
-        ],
-    )?;
     tx.execute(
         "INSERT INTO release_activations(activation_digest,transaction_id,invocation_id,preimage_digest,enrollment_generation,status)
          VALUES(?1,?2,?3,?4,?5,'active')",
@@ -1051,6 +1076,38 @@ fn commit_activation(db: &mut Connection, c: &ActiveRelease, now: ClockReading) 
     record_journal(&tx, "activate", "active", now.utc_ms)?;
     tx.commit()?;
     Ok(true)
+}
+
+/// Spends a revoke's own nonce for its target; a same-target replay is the same terminal
+/// transaction, any other prior use refuses.
+fn spend_revoke_nonce(
+    db: &mut Connection,
+    bindings: &Bindings,
+    digest: [u8; 32],
+    now_utc_ms: u64,
+) -> Result<bool> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (nonce, tx_id) = (
+        *bindings.release_nonce.as_bytes(),
+        *bindings.transaction_id.as_bytes(),
+    );
+    let fresh = super::release_store::spend_nonce(
+        &tx,
+        nonce,
+        "revoke",
+        tx_id,
+        Some(digest),
+        i64::try_from(now_utc_ms)?,
+    )? == super::release_store::Consumed::Fresh;
+    let same: bool = fresh
+        || tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM release_nonce_use_v2 WHERE nonce=?1 AND purpose='revoke'
+               AND transaction_id=?2 AND activation_digest=?3)",
+            params![nonce.as_slice(), tx_id.as_slice(), digest.as_slice()],
+            |r| r.get(0),
+        )?;
+    tx.commit()?;
+    Ok(same)
 }
 
 fn latch_pending_inverse_tx(
@@ -1146,26 +1203,6 @@ fn lookup_activation_row(
         },
     )
     .optional()
-}
-
-fn clone_bindings(src: &Bindings) -> Bindings {
-    Bindings {
-        transaction_id: src.transaction_id,
-        deployment_id: src.deployment_id,
-        candidate_digest: src.candidate_digest,
-        policy_clearance_digest: src.policy_clearance_digest,
-        running_elf_digest: src.running_elf_digest,
-        host_boot_id: src.host_boot_id,
-        service_invocation_id: src.service_invocation_id,
-        principal: src.principal.clone(),
-        uid: src.uid,
-        gid: src.gid,
-        lh02_receipt_id: src.lh02_receipt_id,
-        lh03_receipt_id: src.lh03_receipt_id,
-        expires_utc_ms: src.expires_utc_ms,
-        expires_monotonic_ms: src.expires_monotonic_ms,
-        release_nonce: src.release_nonce,
-    }
 }
 
 fn store_receipt(db: &Connection, r: &ReceiptRecord) -> Result<()> {

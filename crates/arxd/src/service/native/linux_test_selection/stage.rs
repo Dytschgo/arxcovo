@@ -7,7 +7,11 @@
 //! after parsing. Schemas are strict: unknown fields, duplicate keys and trailing data refuse.
 //! Every file binds the next by length and digest, the release and preparation pin the exact
 //! inactive public preimage (absent, or disabled bytes), the preparation names the current
-//! manager invocation and boot, and a consumed nonce never stages again. A partial set refuses;
+//! manager invocation and boot, and a consumed nonce never stages again. The host record pins
+//! owner/actor/service/role identities, assets (length, full and verity digests), exec
+//! closures, the sealed golden, storage limits and probe charges and policy digests; the
+//! release pins the expected ELF, the monotonic clock domain and phase cutoffs; the
+//! preparation names its enrolled peer. A partial set refuses;
 //! an absent set is `None`. Ordinary startup never calls this reader, so absent and disabled
 //! startup do no stage I/O. F-3b composes it behind the private qualify control exchange.
 #![forbid(unsafe_code)]
@@ -46,7 +50,7 @@ const VERSION: u8 = 1;
 
 /// A lowercase, exact-length, nonzero hex identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Hex<const N: usize>([u8; N]);
+pub(super) struct Hex<const N: usize>(pub(super) [u8; N]);
 
 impl<'de, const N: usize> Deserialize<'de> for Hex<N> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -86,6 +90,87 @@ pub(super) enum Preimage {
     Disabled(Pin),
 }
 
+/// One pinned protected asset: exact length, full SHA-256 and fs-verity digest.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AssetPin {
+    pub(super) length: u64,
+    pub(super) sha256: Hex<32>,
+    pub(super) verity_sha256: Hex<32>,
+}
+
+/// Enumerated roles; no arbitrary command, caller path or unclassified descriptor is accepted.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Role {
+    Qualifier,
+    Guest,
+    Storage,
+    Observer,
+    Watchdog,
+}
+const ROLES: [Role; 5] = [
+    Role::Qualifier,
+    Role::Guest,
+    Role::Storage,
+    Role::Observer,
+    Role::Watchdog,
+];
+const ACTOR_UNIT: &str = "arxcovo-linux-test-actor.service";
+const SERVICE_UNIT: &str = "arxd.service";
+
+/// Host owner, actor and service identities with the exact role set.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Identities {
+    pub(super) owner_uid: u32,
+    pub(super) owner_gid: u32,
+    pub(super) actor_unit: String,
+    pub(super) service_unit: String,
+    pub(super) roles: Vec<Role>,
+}
+
+/// Pinned qualifier, guest and bootstrap assets plus both exec closures.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Assets {
+    pub(super) qemu: AssetPin,
+    pub(super) seabios: AssetPin,
+    pub(super) ovmf_code: AssetPin,
+    pub(super) bootstrap: AssetPin,
+    pub(super) qualifier_closure: Hex<32>,
+    pub(super) guest_closure: Hex<32>,
+}
+
+/// The sealed LH-04 golden: recipe, template, golden generation and media generation.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Golden {
+    pub(super) recipe: Hex<32>,
+    pub(super) template: Hex<16>,
+    pub(super) generation: Hex<16>,
+    pub(super) media_generation: u64,
+}
+
+/// Provisioned quota limits and the predeclared bounded qualification probe charges.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Storage {
+    pub(super) quota_bytes: u64,
+    pub(super) quota_objects: u64,
+    pub(super) probe_bytes: u64,
+    pub(super) probe_objects: u64,
+}
+
+/// Digest references to bounded protected workload, network and hierarchy policies.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HostPolicy {
+    pub(super) workload: Hex<32>,
+    pub(super) network: Hex<32>,
+    pub(super) hierarchy: Hex<32>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HostRecord {
@@ -94,7 +179,75 @@ struct HostRecord {
     host: Hex<16>,
     enrollment_generation: u64,
     distribution: Pin,
+    identities: Identities,
+    assets: Assets,
+    golden: Golden,
+    storage: Storage,
+    policy: HostPolicy,
 }
+
+/// The expected host profile; observed proofs still come from the held objects.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct HostPins {
+    pub(super) identities: Identities,
+    pub(super) assets: Assets,
+    pub(super) golden: Golden,
+    pub(super) storage: Storage,
+    pub(super) policy: HostPolicy,
+}
+
+impl HostRecord {
+    fn coherent(&self, candidate: &ValidatedLinuxTestVmEnrollment) -> bool {
+        let ids = &self.identities;
+        let mut roles = ids.roles.clone();
+        roles.sort_unstable();
+        roles.dedup();
+        let a = self.assets;
+        let st = self.storage;
+        ids.owner_uid != 0
+            && ids.owner_gid != 0
+            && (ids.owner_uid, ids.owner_gid) == (candidate.uid(), candidate.primary_gid())
+            && ids.actor_unit == ACTOR_UNIT
+            && ids.service_unit == SERVICE_UNIT
+            && roles.len() == ids.roles.len()
+            && roles == ROLES
+            && [a.qemu, a.seabios, a.ovmf_code, a.bootstrap]
+                .iter()
+                .all(|pin| pin.length > 0)
+            && self.golden.media_generation != 0
+            && [
+                st.quota_bytes,
+                st.quota_objects,
+                st.probe_bytes,
+                st.probe_objects,
+            ]
+            .iter()
+            .all(|v| *v != 0)
+            && st.probe_bytes < st.quota_bytes
+            && st.probe_objects < st.quota_objects
+    }
+}
+
+/// The approved clock domain for every deadline and receipt time.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ClockDomain {
+    ClockMonotonic,
+}
+
+/// Approved per-phase cutoffs (milliseconds) within the CLI's fixed control budgets.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Cutoffs {
+    #[serde(rename = "qualify_ms")]
+    pub(super) qualify: u64,
+    #[serde(rename = "activate_ms")]
+    pub(super) activate: u64,
+    #[serde(rename = "revoke_ms")]
+    pub(super) revoke: u64,
+}
+const QUALIFY_BUDGET_MS: u64 = 60_000;
+const CONTROL_BUDGET_MS: u64 = 15_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,10 +257,32 @@ struct Release {
     deployment: Hex<16>,
     candidate: Pin,
     host: Pin,
+    expected_elf: Hex<32>,
     source_revision: Hex<32>,
     policy_fingerprint: Hex<32>,
     recovery_key: Hex<32>,
+    clock_domain: ClockDomain,
+    cutoffs: Cutoffs,
     public_preimage: Preimage,
+}
+
+impl Release {
+    fn coherent(&self) -> bool {
+        let c = self.cutoffs;
+        matches!(self.clock_domain, ClockDomain::ClockMonotonic)
+            && (1..=QUALIFY_BUDGET_MS).contains(&c.qualify)
+            && (1..=CONTROL_BUDGET_MS).contains(&c.activate)
+            && (1..=CONTROL_BUDGET_MS).contains(&c.revoke)
+    }
+}
+
+/// The enrolled peer the private stager named for this preparation.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnrolledPeer {
+    uid: u32,
+    gid: u32,
+    principal: String,
 }
 
 #[derive(Deserialize)]
@@ -128,6 +303,7 @@ struct Preparation {
     nonce: Hex<32>,
     invocation: Hex<16>,
     boot: Hex<16>,
+    enrolled_peer: EnrolledPeer,
     public_preimage: Preimage,
     deadline_utc_ms: i64,
     deadline_monotonic_ms: i64,
@@ -151,8 +327,13 @@ pub(super) struct Stage {
     pub(super) distribution: EnrolledLinuxDistribution,
     /// Stable host identity and enrollment generation.
     pub(super) host: ([u8; 16], u64),
+    /// Owner/actor/service/role identities, assets, golden, storage and policy pins.
+    pub(super) host_pins: HostPins,
     /// Expected source revision, policy fingerprint and recovery Ed25519 public key.
     pub(super) release: ([u8; 32], [u8; 32], [u8; 32]),
+    /// Expected running ELF digest and the approved monotonic phase cutoffs.
+    pub(super) expected_elf: [u8; 32],
+    pub(super) cutoffs: Cutoffs,
     pub(super) preimage: Preimage,
     pub(super) preparation: StagedPreparation,
     /// Digest over all five file pins, pinned on the control exchange at ACK.
@@ -274,6 +455,13 @@ fn parse_stage<R: Resolver>(
     let coherent = [host_record.version, release_record.version, prep.version] == [VERSION; 3]
         && matches!(prep.purpose, Purpose::Prepare)
         && host_record.enrollment_generation != 0
+        && host_record.coherent(&candidate_enrollment)
+        && release_record.coherent()
+        && candidate_enrollment.matches_peer(
+            prep.enrolled_peer.uid,
+            prep.enrolled_peer.gid,
+            &prep.enrolled_peer.principal,
+        )
         && release_record.deployment == host_record.deployment
         && prep.deployment == host_record.deployment
         && prep.transaction == release_record.transaction
@@ -300,6 +488,15 @@ fn parse_stage<R: Resolver>(
         candidate: candidate_enrollment,
         distribution: enrolled,
         host: (host_record.host.0, host_record.enrollment_generation),
+        host_pins: HostPins {
+            identities: host_record.identities,
+            assets: host_record.assets,
+            golden: host_record.golden,
+            storage: host_record.storage,
+            policy: host_record.policy,
+        },
+        expected_elf: release_record.expected_elf.0,
+        cutoffs: release_record.cutoffs,
         release: (
             release_record.source_revision.0,
             release_record.policy_fingerprint.0,

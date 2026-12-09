@@ -11,7 +11,7 @@ use crate::{
 use std::{
     io,
     sync::{Mutex, MutexGuard, PoisonError},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 /// Largest accepted UTC bracket and drift between monotonic and `Instant` deltas.
@@ -81,6 +81,7 @@ fn refused(why: &'static str) -> io::Error {
 
 impl PairedClock {
     /// The first sample must succeed; it pins the boot and time namespace.
+    #[cfg(test)]
     pub(crate) fn open(source: Box<dyn ClockSource>) -> io::Result<Self> {
         let domain = source.domain()?;
         let last = validate(source.read()?, None)?;
@@ -93,10 +94,6 @@ impl PairedClock {
             }),
             hook: Mutex::new(None),
         })
-    }
-
-    pub(crate) fn kernel() -> io::Result<Self> {
-        Self::open(Box::new(KernelClock))
     }
 
     /// Installs the fence hook; an already latched failure runs it at once. The hook slot is
@@ -180,8 +177,10 @@ fn validate(raw: RawSample, last: Option<&PairedSample>) -> io::Result<PairedSam
 }
 
 /// The installed host clocks: UTC from `SystemTime`, monotonic from kernel `CLOCK_MONOTONIC`.
+#[cfg(test)]
 pub(crate) struct KernelClock;
 
+#[cfg(test)]
 impl ClockSource for KernelClock {
     fn domain(&self) -> io::Result<ClockDomain> {
         kernel::domain()
@@ -189,7 +188,7 @@ impl ClockSource for KernelClock {
     fn read(&self) -> io::Result<RawSample> {
         let instant = Instant::now();
         let start = kernel::monotonic_ns()?;
-        let utc = SystemTime::now().duration_since(UNIX_EPOCH);
+        let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let end = kernel::monotonic_ns()?;
         let bracket = Duration::from_nanos(end.checked_sub(start).ok_or(refused("monotonic"))?);
         let utc_ms = utc.map_err(|_| refused("utc before epoch"))?.as_millis();
@@ -202,6 +201,7 @@ impl ClockSource for KernelClock {
     }
 }
 
+#[cfg(test)]
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -242,6 +242,7 @@ mod kernel {
     }
 }
 
+#[cfg(test)]
 #[cfg(not(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -278,10 +279,8 @@ mod kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     type Script = Arc<Mutex<(ClockDomain, RawSample)>>;
     struct Fake(Script);
@@ -377,9 +376,9 @@ mod tests {
     #[test]
     fn kernel_clock_samples_are_bound_and_nondecreasing() {
         if cfg!(all(target_os = "linux", not(target_arch = "x86_64"))) {
-            return assert!(PairedClock::kernel().is_err());
+            return assert!(PairedClock::open(Box::new(KernelClock)).is_err());
         }
-        let clock = PairedClock::kernel().unwrap();
+        let clock = PairedClock::open(Box::new(KernelClock)).unwrap();
         let first = clock.last_good();
         let second = clock.sample().unwrap();
         assert!(second.release().monotonic_ms >= first.release().monotonic_ms);

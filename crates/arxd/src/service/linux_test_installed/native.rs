@@ -1,9 +1,9 @@
-//! Production dormant native effects port: every hardware and Sentinel path stays closed
-//! until F-3b supplies it, but the paired kernel clock is real (unverified on real hardware).
+//! Dormant effects test double: every hardware and Sentinel path refuses while the paired
+//! kernel clock is real. F-3b removed it from production composition (TEST stays closed).
 #![forbid(unsafe_code)]
 
 use super::{
-    clock::PairedClock,
+    clock::{KernelClock, PairedClock},
     release::LiveWitnesses,
     runtime::{
         BoxFuture, CloneEffectFailure, InstalledTestEffects, LiveBackendPort, QualificationResult,
@@ -37,7 +37,7 @@ impl NativeDormantEffects {
     /// Fails without a paired kernel clock, so the factory keeps TEST closed instead of
     /// serving sentinel readings.
     pub(crate) fn open(enrollment: Arc<ValidatedLinuxTestVmEnrollment>) -> Result<Self> {
-        let clock = PairedClock::kernel()?;
+        let clock = PairedClock::open(Box::new(KernelClock))?;
         Ok(Self { enrollment, clock })
     }
 

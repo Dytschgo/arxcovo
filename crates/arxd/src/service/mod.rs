@@ -324,6 +324,27 @@ mod cluster_build_executor;
 #[cfg(target_os = "linux")]
 pub(crate) mod cluster_build;
 
+/// Private installed Linux TEST entries selected before any runtime starts: the exact
+/// `linux-test-actor` argv and the exact `--linux-test-bootstrap` child argv. Every other argv
+/// returns `None`, leaving ordinary dispatch (including `service status`) unchanged.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[must_use]
+#[doc(hidden)]
+pub fn linux_test_private_entry(args: &[std::ffi::OsString]) -> Option<i32> {
+    if args
+        .first()
+        .is_some_and(|arg| arg == linux_test_installed::actor::ACTOR_ARG)
+    {
+        return Some(linux_test_installed::actor::native::entry(args));
+    }
+    linux_test_installed::bootstrap::native::entry(args)
+}
+
 #[cfg(target_os = "linux")]
 #[must_use]
 #[doc(hidden)]

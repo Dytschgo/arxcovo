@@ -1,0 +1,287 @@
+#![forbid(unsafe_code)]
+
+use super::*;
+
+fn status(overrides: &[(&str, &str)]) -> String {
+    let mut fields = vec![
+        ("Name", "arxd"),
+        ("Uid", "1000\t1000\t1000\t1000"),
+        ("Gid", "1000\t1000\t1000\t1000"),
+        ("Groups", ""),
+        ("NoNewPrivs", "1"),
+        ("CapInh", "0000000000000000"),
+        ("CapPrm", "0000000000000000"),
+        ("CapEff", "0000000000000000"),
+        ("CapBnd", "0000000000000000"),
+        ("CapAmb", "0000000000000000"),
+    ];
+    for (key, value) in overrides {
+        match fields.iter_mut().find(|(k, _)| k == key) {
+            Some(field) => field.1 = value,
+            None => fields.push((key, value)),
+        }
+    }
+    let mut text = String::new();
+    for (key, value) in fields.iter().filter(|(_, v)| *v != "<absent>") {
+        for part in [*key, ":\t", *value, "\n"] {
+            text.push_str(part);
+        }
+    }
+    text
+}
+
+#[test]
+fn actor_entry_pins_unit_argv_record_name_and_distinct_exits() {
+    // The actor unit's `ExecStart=` and the issuer's record name are fixed strings.
+    assert_eq!(ACTOR_ARG, "linux-test-actor");
+    assert_eq!(ENROLLMENT_FILE, "owner-enrollment.v1");
+    let codes = [EXIT_USAGE, EXIT_REFUSED, EXIT_UNAVAILABLE];
+    assert!(codes.iter().all(|c| *c > 1));
+    assert!(codes[0] != codes[1] && codes[1] != codes[2] && codes[0] != codes[2]);
+}
+
+#[test]
+fn actor_status_accepts_only_the_unit_profile_of_a_non_root_owner() {
+    assert_eq!(check_actor_status(&status(&[])).unwrap(), (1000, 1000));
+    for (key, value) in [
+        ("Uid", "0\t0\t0\t0"),
+        ("Uid", "1000\t0\t1000\t1000"),
+        ("Uid", "1000\t1000\t1000"),
+        ("Gid", "1000\t1000\t1000\t27"),
+        ("Gid", "0\t0\t0\t0"),
+        ("Groups", "27"),
+        ("NoNewPrivs", "0"),
+        ("NoNewPrivs", "<absent>"),
+        ("CapEff", "0000000000000400"),
+        ("CapPrm", "0000000000000001"),
+        ("CapBnd", "000001ffffffffff"),
+        ("CapAmb", "0000000000002000"),
+        ("CapInh", "00"),
+    ] {
+        assert!(
+            check_actor_status(&status(&[(key, value)])).is_err(),
+            "{key}={value}"
+        );
+    }
+    let duplicated = format!("{}NoNewPrivs:\t1\n", status(&[]));
+    assert!(check_actor_status(&duplicated).is_err());
+    assert!(check_actor_status(status(&[]).trim_end()).is_err());
+    let huge = format!("{}{}\n", status(&[]), "x".repeat(STATUS_BOUND));
+    assert!(check_actor_status(&huge).is_err());
+}
+
+#[test]
+fn invocation_and_preamble_bind_the_session_exactly() {
+    let text = "0123456789abcdef0123456789abcdef";
+    let id = parse_invocation(text).unwrap();
+    assert_eq!(hex::encode(id), text);
+    for bad in [
+        "",
+        "0123456789ABCDEF0123456789ABCDEF",
+        "0123456789abcdef0123456789abcde",
+        "0123456789abcdef0123456789abcdef0",
+        "00000000000000000000000000000000",
+        "0123456789abcdef-123456789abcdef",
+    ] {
+        assert!(parse_invocation(bad).is_err(), "{bad:?}");
+    }
+    let mut pre = [0; PREAMBLE];
+    pre[..16].fill(1);
+    pre[16..32].fill(2);
+    pre[32..].fill(3);
+    let binding = binding_from_preamble(&pre, id);
+    assert_eq!(
+        (binding.challenge, binding.installation, binding.boot),
+        ([1; 16], [2; 16], [3; 16])
+    );
+    assert_eq!(binding.invocation, id);
+}
+
+fn record() -> EnrollmentRecord {
+    let inv = |seed: u8, pid, start_ticks| RecordInvocation {
+        id: [seed; 16],
+        pid,
+        start_ticks,
+        image: (u64::from(seed) << 8, [seed + 1; 16]),
+    };
+    EnrollmentRecord {
+        owner: (1000, 1001),
+        peer: [0x11; 16],
+        session: [0x12; 16],
+        enrollment: [0x13; 16],
+        issuer_epoch: [0x14; 16],
+        service: inv(0x20, 400, 9_000),
+        actor: inv(0x30, 401, 9_100),
+        namespaces: [[0x41; 16], [0x42; 16], [0x43; 16], [0x44; 16], [0x45; 16]],
+        policy_generation: 7,
+        workload_policy: [0x50; 32],
+        writer_epoch: [0x60; 16],
+        service_ids: (0, 0),
+    }
+}
+
+#[test]
+fn enrollment_record_matches_the_issuer_layout_byte_for_byte() {
+    let b = record().encode().unwrap();
+    assert_eq!(b.len(), ENROLLMENT_LEN);
+    assert_eq!(&b[..8], b"ARXENRL1");
+    let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    assert_eq!((u32_at(8), u32_at(12), u32_at(16)), (1, 1000, 1001));
+    for (i, seed) in [0x11, 0x12, 0x13, 0x14].into_iter().enumerate() {
+        assert_eq!(b[20 + 16 * i..36 + 16 * i], [seed; 16]);
+    }
+    // Service invocation at 84, actor at 140: id, birth id, image volume, image file.
+    for (at, seed, pid, start) in [(84, 0x20, 400, 9_000), (140, 0x30, 401, 9_100)] {
+        assert_eq!(b[at..at + 16], [seed; 16]);
+        assert_eq!(b[at + 16..at + 32], birth_id(pid, start));
+        assert_eq!(u64_at(at + 32), u64::from(seed) << 8);
+        assert_eq!(b[at + 40..at + 56], [seed + 1; 16]);
+    }
+    for (i, seed) in (0x41..=0x45).enumerate() {
+        assert_eq!(b[196 + 16 * i..212 + 16 * i], [seed; 16]);
+    }
+    assert_eq!(u64_at(276), 7);
+    assert_eq!(b[284..316], [0x50; 32]);
+    assert_eq!(b[316..332], [0x60; 16]);
+    assert_eq!((u32_at(332), u32_at(336)), (400, 401));
+    assert_eq!((u64_at(340), u64_at(348)), (9_000, 9_100));
+    assert_eq!((u32_at(356), u32_at(360)), (0, 0));
+    assert_eq!(birth_id(400, 9_000)[..4], 400u32.to_le_bytes());
+    assert_eq!(birth_id(400, 9_000)[12..], [0; 4]);
+}
+
+#[test]
+fn enrollment_record_refuses_root_dead_or_aliased_processes() {
+    let cases: [fn(&mut EnrollmentRecord); 6] = [
+        |r| r.owner.0 = 0,
+        |r| r.owner.1 = 0,
+        |r| r.service.pid = 0,
+        |r| r.actor.start_ticks = 0,
+        |r| r.actor.pid = r.service.pid,
+        |r| r.service.start_ticks = 0,
+    ];
+    for mutate in cases {
+        let mut r = record();
+        mutate(&mut r);
+        assert!(r.encode().is_err());
+    }
+}
+
+#[test]
+fn forged_actor_peer_mints_nothing() {
+    let unit = "/system.slice/arxcovo-linux-test-actor.service";
+    let good = PeerFacts {
+        pid: 401,
+        uid: 1000,
+        gid: 1001,
+        start_ticks: 9_100,
+        cgroup: unit.to_owned(),
+    };
+    verify_actor_peer(&good, (1000, 1001), unit, 400).unwrap();
+    let nested = PeerFacts {
+        cgroup: format!("{unit}/actor"),
+        ..good.clone()
+    };
+    verify_actor_peer(&nested, (1000, 1001), unit, 400).unwrap();
+    let forged: [PeerFacts; 7] = [
+        PeerFacts {
+            uid: 0,
+            ..good.clone()
+        },
+        PeerFacts {
+            gid: 27,
+            ..good.clone()
+        },
+        PeerFacts {
+            pid: 400,
+            ..good.clone()
+        },
+        PeerFacts {
+            start_ticks: 0,
+            ..good.clone()
+        },
+        PeerFacts {
+            cgroup: "/user.slice/user-1000.slice/session-3.scope".into(),
+            ..good.clone()
+        },
+        PeerFacts {
+            cgroup: format!("{unit}x"),
+            ..good.clone()
+        },
+        PeerFacts {
+            cgroup: format!("{unit}/../../user.slice"),
+            ..good.clone()
+        },
+    ];
+    for facts in &forged {
+        assert!(
+            verify_actor_peer(facts, (1000, 1001), unit, 400).is_err(),
+            "{facts:?}"
+        );
+    }
+    assert!(verify_actor_peer(&good, (1000, 1001), "/system.slice/arxd.scope", 400).is_err());
+    assert_eq!(parse_cgroup(&format!("0::{unit}\n")).unwrap(), unit);
+    for bad in [
+        "",
+        "1:name=systemd:/x\n0::/a.service\n",
+        "0::relative\n",
+        "0::/a/../b\n",
+        "1:cpu:/a\n",
+    ] {
+        assert!(parse_cgroup(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+mod native_tests {
+    use super::super::native::{entry, prepare_installed_root, publish_enrollment};
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn cli_invocations_exit_before_any_effect() {
+        let os = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        assert_eq!(entry(&os(&[])), EXIT_USAGE);
+        assert_eq!(entry(&os(&["linux-test-actor", "--x"])), EXIT_USAGE);
+        assert_eq!(entry(&os(&["linux-test-actor "])), EXIT_USAGE);
+        // The test process lacks NoNewPrivs (or runs as root), so the exact argv refuses too.
+        assert_eq!(entry(&os(&["linux-test-actor"])), EXIT_REFUSED);
+    }
+
+    #[test]
+    fn installed_root_layout_and_atomic_record_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = (
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        );
+        let root = prepare_installed_root(tmp.path(), owner).unwrap();
+        let mode = |p: &std::path::Path| std::fs::symlink_metadata(p).unwrap().mode() & 0o7777;
+        assert_eq!(mode(&root), 0o755);
+        assert_eq!(mode(&root.join("runtime")), 0o700);
+        assert_eq!(prepare_installed_root(tmp.path(), owner).unwrap(), root);
+        let first = record().encode().unwrap();
+        publish_enrollment(&root, &first).unwrap();
+        let mut second = record();
+        second.policy_generation = 8;
+        let second = second.encode().unwrap();
+        publish_enrollment(&root, &second).unwrap();
+        let path = root.join(ENROLLMENT_FILE);
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(
+            (meta.mode() & 0o7777, meta.nlink(), meta.len()),
+            (0o400, 1, 364)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), second);
+        assert!(!root.join(".owner-enrollment.v1.tmp").exists());
+        let link = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(tmp.path(), link.path().join("installed")).unwrap();
+        assert!(prepare_installed_root(link.path(), owner).is_err());
+    }
+}

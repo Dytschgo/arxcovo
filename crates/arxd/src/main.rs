@@ -33,6 +33,15 @@ fn main() {
         }
         return;
     }
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    if let Some(code) = arxd::service::linux_test_private_entry(&args) {
+        std::process::exit(code);
+    }
     #[cfg(target_os = "linux")]
     if let Some(code) = arxd::service::cluster_broker_entry(&args) {
         std::process::exit(code);
