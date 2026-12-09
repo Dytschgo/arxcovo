@@ -58,6 +58,7 @@ pub use paused::{
 pub use schema::{RECORD_COLLECTOR, RECORD_CONTRACT};
 pub use sink::{DiagnosticFile, Entry, SinkError};
 
+use super::token::LogonSessionData;
 use super::*;
 use crate::vm::qualification_record::{
     AggregateBackingCap, DISK_CEILING, OUTER_FLOOR, RAM_RESERVE,
@@ -1675,37 +1676,20 @@ fn wts_sample(session: u32) -> Option<(WtsSample, Option<WtsAccount>)> {
     ))
 }
 
-/// A counted LSA string; anything malformed reads as empty, which closes.
-fn lsa_text(text: &LSA_UNICODE_STRING) -> String {
-    if text.Buffer.is_null() || !text.Length.is_multiple_of(2) || text.Length > text.MaximumLength {
-        return String::new();
-    }
-    // The LSA record owns this counted buffer until it is released.
-    let units = unsafe { std::slice::from_raw_parts(text.Buffer, usize::from(text.Length / 2)) };
-    String::from_utf16(units).unwrap_or_default()
-}
-
-fn lsa_logon(luid: &LUID, owner: SidRef<'_>) -> Option<LsaLogon> {
-    let mut data = null_mut();
-    // The LSA allocates the record; it is released below.
-    if unsafe { LsaGetLogonSessionData(luid, &raw mut data) } < 0 || data.is_null() {
-        return None;
-    }
-    // A successful call returned one complete record. Its SID is valid until
-    // the buffer is freed below.
-    let logon = unsafe {
-        let record = &*data;
-        LsaLogon {
-            logon_type: record.LogonType,
-            session: record.Session,
-            logon_time: record.LogonTime,
-            owner: !record.Sid.is_null() && equal_sid(SidRef::from_raw(record.Sid), owner) != 0,
-            user: lsa_text(&record.UserName),
-            domain: lsa_text(&record.LogonDomain),
-        }
-    };
-    unsafe { LsaFreeReturnBuffer(data.cast()) };
-    Some(logon)
+/// The LSA record of `luid`, read through the shared owner. Its names are
+/// the record's own counted strings; anything malformed reads as empty,
+/// which closes.
+fn lsa_logon(luid: LUID, owner: SidRef<'_>) -> Option<LsaLogon> {
+    let (status, data) = LogonSessionData::query(&luid);
+    let record = data.view().filter(|_| status >= 0)?;
+    Some(LsaLogon {
+        logon_type: record.logon_type,
+        session: record.session,
+        logon_time: record.logon_time,
+        owner: !record.sid.is_null() && equal_sid(record.sid, owner) != 0,
+        user: record.user(),
+        domain: record.domain(),
+    })
 }
 
 fn console_evidence(
@@ -1716,7 +1700,7 @@ fn console_evidence(
     require_unimpersonated().map_err(|_| reason)?;
     let session = token.identity.session;
     let luid = token.identity.authentication;
-    let lsa_first = lsa_logon(&luid, token.account.view()).ok_or(reason)?;
+    let lsa_first = lsa_logon(luid, token.account.view()).ok_or(reason)?;
     let (first, account) = wts_sample(session).ok_or(reason)?;
     // Bracket the session-local query with independent WTS observations.
     let local_input = if first.input == 0
@@ -1729,7 +1713,7 @@ fn console_evidence(
         None
     };
     let (second, account_again) = wts_sample(session).ok_or(reason)?;
-    let lsa_second = lsa_logon(&luid, token.account.view()).ok_or(reason)?;
+    let lsa_second = lsa_logon(luid, token.account.view()).ok_or(reason)?;
     let actual = current_process_token(TOKEN_QUERY).map_err(|_| reason)?;
     let now_identity = inspect_token_identity(
         &actual,
