@@ -86,32 +86,49 @@ is `Some` only on supported Linux targets.
 
 - `hold(pin)` checks `directory_identity(outer)` and
   `storage::btrfs_identity(outer).fsid` against the pinned `AllocatorPin`. It
-  then opens the directory `/sys/fs/btrfs/<fsid>/allocation/` relative to a
-  held sysfs root with `O_NOFOLLOW`, and requires `SYSFS_MAGIC`. Any mismatch
-  is `UNKNOWN`.
-- `status()` issues *new* `storage::btrfs_balance_progress(outer)`
-  (`BTRFS_IOC_BALANCE_PROGRESS`) on the held outer descriptor:
-  - `ENOTCONN` maps to `Balance::Idle`.
-  - A successful reply maps to `Balance::Active`, or to `Balance::Paused`
-    when `BTRFS_BALANCE_STATE_RUNNING` is clear.
-  - Any other errno maps to `Balance::Unknown`, including `EPERM`.
+  then opens the directory `/sys/fs/btrfs/<fsid>/` relative to a held sysfs
+  root, with `<fsid>` formatted as the lowercase hyphenated UUID that the
+  kernel uses for that directory name. It opens `allocation/` beneath it. Both
+  opens use `O_DIRECTORY | O_NOFOLLOW`, both must report `SYSFS_MAGIC`, and
+  the permit holds both descriptors. Any mismatch is `UNKNOWN`.
+- `status()` calls *new* `storage::btrfs_exclusive_operation(fsid_dir)` (owner
+  decision R1-B, 2026-12-10). It reads the unprivileged, read-only
+  `exclusive_operation` attribute through the held `<fsid>` descriptor. It
+  needs no capability, no privileged helper and no
+  `BTRFS_IOC_BALANCE_PROGRESS` call:
+  - The open is `openat(fsid_dir, "exclusive_operation", O_RDONLY |
+    O_NOFOLLOW | O_CLOEXEC)`. `fstat` must report a regular file and
+    `fstatfs` must report `SYSFS_MAGIC`.
+  - One bounded read takes at most 64 bytes. A read that fills the bound is
+    oversized. Exactly one trailing `\n` is stripped, and nothing else is
+    trimmed.
+  - Exact `none` maps to `Balance::Idle`. Exact `balance` maps to
+    `Balance::Active`, and exact `balance paused` maps to `Balance::Paused`.
+  - Every other value maps to `Balance::Unknown`. That includes
+    `device add`, `device remove`, `device replace`, `resize`,
+    `swap activate`, `unknown`, empty or non-UTF-8 text. A missing,
+    unreadable, oversized or symlink-swapped file, or any errno, is also
+    `Balance::Unknown`.
+  - On kernels without the `balance paused` value, a paused balance reads
+    `none`. Step 3e therefore pins *new* `MIN_EXCLOP_KERNEL` to the first
+    mainline release that reports `balance paused`. `status()` returns
+    `Balance::Unknown` when `uname` reports an older or unparsable release.
   - `InstalledMetadataFence::check` already refuses anything except
     `(pin, Balance::Idle)`
     (`vm/linux_storage/native/owner_authority/metadata.rs:91`).
 - `coherent_sample()` builds a bracketed estimate:
-  1. Call `status()` and require `Idle`.
+  1. Call `status()` and require `Idle`: `exclusive_operation` reads `none`.
   2. Read the sysfs counters (pass A).
   3. Call the existing `storage::btrfs_spaces(outer)`
      (`BTRFS_IOC_SPACE_INFO`).
   4. Read the sysfs counters again (pass B).
-  5. Call `status()` again and require `Idle`.
+  5. Call `status()` again and require `Idle`: `exclusive_operation` still
+     reads `none`.
 
-  The sysfs counters are read through the held `allocation/` descriptor:
-  - Under `/sys/fs/btrfs/<fsid>/allocation/metadata/`: `total_bytes`,
-    `bytes_used`, `bytes_reserved`, `bytes_pinned`, `bytes_readonly`,
-    `bytes_zone_unusable` and `bytes_may_use`.
-  - Directly under `/sys/fs/btrfs/<fsid>/allocation/`: `global_rsv_size` and
-    `global_rsv_reserved`.
+  The sysfs counters are read through the held `allocation/` descriptor,
+  under `/sys/fs/btrfs/<fsid>/allocation/metadata/`: `total_bytes`,
+  `bytes_used`, `bytes_reserved`, `bytes_pinned`, `bytes_readonly`,
+  `bytes_zone_unusable` and `bytes_may_use`.
 
   The sample passes only when all of these hold:
   - One metadata `BtrfsSpaceInfo` entry carries exactly the pinned profile
@@ -120,9 +137,32 @@ is `Some` only on supported Linux targets.
   - Pass A and pass B report the same total.
   - The bracket is within `fresh_observation`.
 
-  Each counter takes the larger value from the two passes. `used` takes the
-  larger of the ioctl and sysfs values. `global_target` and `global_funded`
-  come from `global_rsv_size` and `global_rsv_reserved`.
+  Field sources for `MetadataObservation`
+  (`vm/linux_storage/native/provisioning/metadata.rs:52-67`):
+  - `total` is the metadata entry's `BTRFS_IOC_SPACE_INFO` `total_bytes`.
+  - `global_target` is the global-reserve entry's `BTRFS_IOC_SPACE_INFO`
+    `total_bytes`. `global_funded` is that entry's `total_bytes - used_bytes`,
+    because the kernel reports the reserve's unfunded part as `used_bytes`.
+    `topology()` reads the same entry, so `require_floor`'s equality checks
+    compare like with like.
+  - `used` is the larger of the metadata entry's `BTRFS_IOC_SPACE_INFO`
+    `used_bytes` and sysfs `bytes_used` from both passes.
+  - `reserved`, `pinned`, `read_only`, `zone_unusable` and `may_use` are the
+    larger of the two passes of `bytes_reserved`, `bytes_pinned`,
+    `bytes_readonly`, `bytes_zone_unusable` and `bytes_may_use`.
+    `BTRFS_IOC_SPACE_INFO` does not report these counters.
+
+  Space accounting stays on `BTRFS_IOC_SPACE_INFO` plus the bounded safety
+  margin below. The sysfs counters are only conservative upper-bound inputs
+  for values that ioctl lacks. They can raise a booked amount but never lower
+  or replace a `BTRFS_IOC_SPACE_INFO` value, and nothing treats them as a
+  coherent snapshot. The `exclusive_operation` read is scoped to
+  exclusive-operation state only and supplies no space value. ADR 0096
+  rejected sysfs for space reads only ("Independent sysfs reads lack the
+  required coherence."). That rejection does not cover exclusive-operation
+  state. A balance that starts and finishes wholly inside the bracket is not
+  seen; the equal-total checks, the freshness bound and the margin cover that
+  residual.
 - `ungranted_demand` is the margin, because the kernel does not expose
   ungranted tickets. The margin is
   `max(staged metadata_margin_bytes, MIN_METADATA_MARGIN = 256 MiB, 2 × global_target)`,
@@ -140,14 +180,17 @@ is `Some` only on supported Linux targets.
   `MetadataObserver` and `StorageFactory::open`. On this producer, "Excluded"
   means "observed idle across the bracket", not "prevented by the kernel".
 
-**Known risk R1.** Mainline Linux allows `BTRFS_IOC_BALANCE_PROGRESS` only with
-`CAP_SYS_ADMIN`. An issuer running as the non-root installing owner gets
-`EPERM`, which maps to `Balance::Unknown`, so TEST stays closed. This ADR does
-not grant capabilities. It also does not substitute the unprivileged
-`/sys/fs/btrfs/<fsid>/exclusive_operation` attribute. If Sentinel shows
-`EPERM`, the owner decides between a reviewed capability-bearing helper (Path A)
-and a further amendment that accepts `exclusive_operation` as the balance
-source.
+**Risk R1: resolved by owner decision R1-B (2026-12-10).** Mainline Linux
+allows `BTRFS_IOC_BALANCE_PROGRESS` only with `CAP_SYS_ADMIN`, so an issuer
+running as the non-root installing owner would get `EPERM` and TEST would
+never open. Under R1-B the issuer reads the unprivileged, read-only
+`/sys/fs/btrfs/<fsid>/exclusive_operation` attribute instead, as specified in
+`status()` above. It must read exactly `none` both before and after the
+`BTRFS_IOC_SPACE_INFO` and sysfs counter reads. No `CAP_SYS_ADMIN`, no
+privileged root helper, no Path A operation and no `BTRFS_IOC_BALANCE_PROGRESS`
+call is added. The attribute's value set, `MIN_EXCLOP_KERNEL` and every other
+Linux kernel, sysfs, ioctl and quota path in this ADR stay **unverified on
+real hardware** until Sentinel executes them.
 
 ### Ext4 `EnforcedGroupQuota`
 
@@ -367,10 +410,18 @@ thread.
   sibling field.
 - At most one session exists at a time. Every request names the assignment it
   needs:
-  - If a `linux_test_allocation_v1` row exists, the assignment is that row's
-    scope and allocation.
+  - An allocation is *held* when its `linux_test_allocation_v1` row matches
+    `state <> 'settled' OR held_generation IS NOT NULL`. That is the
+    predicate `bind_storage_allocation` already uses to refuse a new
+    allocation as `Busy` (`store/vm/installed_linux.rs:1265-1266, 1273`).
+  - If a held row exists, the assignment is that row's scope and allocation.
   - Otherwise it is the request's scope with `allocation = None`: a VM claim
     scope for create, or `designated_probe.scope` for the LH-03 probe.
+  - A row with `state = 'settled' AND held_generation IS NULL`, left after a
+    VM's disposal, is not held and never selects an assignment. VM 2's create
+    gets its own claim scope with `allocation = None`. `bind_storage_allocation`
+    deletes the settled row in the same admission transaction that binds the
+    new allocation (`store/vm/installed_linux.rs:1275-1278`).
 - A request reuses the current session when it is still valid and has the
   same assignment. Reservation binds the allocation into the same lease in
   place (`HeldGrant::bind`, `vm/linux_storage/native/lease.rs:383-411`), so
@@ -412,12 +463,15 @@ thread.
 
 1. Opens the guest ledger table.
 2. If `linux_test_writer_v1` names an earlier kernel boot and a held
-   allocation exists, resolves it first with
+   allocation exists (the held-row predicate above), resolves it first with
    `StorageWriter::recover_previous_boot`
    (`vm/linux_storage/writer.rs:203-238`).
-3. Opens the bootstrap session for the assignment chosen above. This works
-   even when no VM scope exists yet, because the designated probe scope is
-   always staged.
+3. Opens the bootstrap session with the same rule: the held row's scope and
+   allocation if a held row exists, otherwise `designated_probe.scope` with
+   `allocation = None`. A settled row with `held_generation IS NULL` counts as
+   no held allocation, so a restart after a VM's disposal bootstraps on the
+   probe scope. This works even when no VM scope exists yet, because the
+   designated probe scope is always staged.
 4. Records `writer_identity`, `writer_epoch_id` and the P1 epoch, and
    publishes the grant to the cell.
 
@@ -748,18 +802,36 @@ before it matches anything, so only code is scanned:
 - Line comments, block comments, doc comments, strings, raw strings and char
   or byte literals are blanked.
 - Offsets and newlines stay in place, so a hit reports its real source line.
-- The masking reuses the existing quarantine helper convention: `_LEXEME`
-  and `_mask_comments` in `tools/ci/test_guest_ps_quarantine.py:31-57`.
-- `_LEXEME` is simpler than the `RUST_TOKEN` lexer in
-  `tools/ci/check-tracked-rustfmt.py:31-39`. It ends a block comment at the
-  first `*/`, so it does not track nesting, and it does not recognize `cr`
-  raw strings. Each gap can only leave extra text visible as code, which can
-  add a hit but never hide one. Any unexpected hit fails the census, so these
-  gaps fail closed.
-- The census keeps its own copy of that regex rather than importing a test
-  module.
-- A unit test proves that `attest(` inside a line comment, a doc comment, a
-  block comment, a string and a raw string produces no hit.
+- The masker is a dedicated Rust comment and literal scanner. It does not
+  reuse the `_LEXEME` regex in `tools/ci/test_guest_ps_quarantine.py:31-38`.
+  That regex ends a block comment at the first `*/` and does not recognize
+  `c`/`cr` strings, so it can mask real code: after `/* a /* b */ " */` or
+  `cr"a\";`, a real `attest(x);` call on the next line is blanked.
+- The masker follows the scanning loop of `rust_tokens` in
+  `tools/ci/check-tracked-rustfmt.py:251-294`, with `RUST_TOKEN` and
+  `BLOCK_DELIMITER` at `:32-40`. It blanks text instead of emitting tokens:
+  - Block comments, including doc block comments, nest. Each `/*` adds one
+    level and each `*/` removes one. The comment ends only at depth zero.
+  - Raw strings take the prefixes `r`, `br` and `cr` with any number of `#`.
+    A raw string ends only at `"` followed by the same number of `#`, and
+    backslashes inside it are literal.
+  - Quoted strings take the prefixes none, `b` and `c`, and honor backslash
+    escapes.
+  - Char and byte literals are blanked. Lifetimes and raw identifiers
+    (`r#name`) stay code.
+- The masker fails closed: the census fails instead of scanning a file that
+  contains an unterminated block comment, quoted string or raw string, a
+  string prefix outside that set, or text the scanner cannot classify.
+  `RUST_TOKEN` alone would read an unclosed `"` as punctuation, so the
+  masker adds that refusal. A real `attest(` call is therefore either visible
+  as code or the census fails.
+- The census keeps its own copy of the scanner rather than importing
+  `check-tracked-rustfmt.py` or a test module.
+- Unit tests prove that `attest(` inside a line comment, a doc comment, a
+  nested block comment, a string, a raw string, a `c` string and a `cr` raw
+  string produces no hit. They also prove that a real `attest(x);` call on
+  the line after `/* a /* b */ " */` or after `cr"a\";` produces a hit, and
+  that each unterminated or unsupported form fails the census.
 
 On the masked code, the census asserts every pattern below. The expected hits
 are verified against `19df9f2f1`:
@@ -1292,13 +1364,17 @@ Every frame keeps the 146-byte header: the session challenge, installation,
 host boot, invocation, strict sequence, transaction, operation, attempt,
 writer generation, expected journal revision and `CLOCK_MONOTONIC` deadline.
 It also keeps `MAX_BODY = 4096` and `MAX_PENDING = 8`. `Produce` and `Media`
-frames carry `writer_generation = 1`, like every existing actor frame
-(`vm/linux_installed/guest.rs:159`, `vm/linux_installed/journal.rs:86`).
-Writer exclusivity is enforced on the service side by `check_epoch` and
-`verify_current_authority`, not by this header field. The service refuses a
-request whose `writer_generation` is not 1, whose `expected_revision` differs
-from its attempt record, or whose deadline has passed. A value that does not fit in one body refuses. There is no
-continuation verb.
+frames always carry `writer_generation = 1` and `expected_revision = 1`, like
+every existing actor frame (`vm/linux_installed/guest.rs:159-160`,
+`vm/linux_installed/journal.rs:86-87`). Neither header field is a concurrency
+guard. Writer exclusivity is enforced on the service side by `check_epoch` and
+`verify_current_authority`, and record freshness by the service ledger's own
+revision checks on the attempt record
+(`vm/linux_test_admission/native/ledger.rs:294, 325`). A `Produce` frame sent
+before reserve or after `AttemptTransition::LeafConfigured` therefore carries
+the same header values as any other. The service refuses a request whose `writer_generation` or
+`expected_revision` is not 1, or whose deadline has passed. A value that does
+not fit in one body refuses. There is no continuation verb.
 
 **Binding digest.** The binding digest is SHA-256 over the canonical encoding
 of `Binding` (`vm/linux_test_admission.rs:1125-1139`). In that encoding,
@@ -1379,10 +1455,11 @@ step must keep TEST fail-closed at the first unavailable dependency.
 | 3c-2 | The `pub(crate)` `ActorSession` re-export and its accessors. `attest_accepted` and `vm/linux_test_admission/owner_custody/service.rs`. `ServiceLedger::attested`, `ServiceLedger::with_grants` and `WriterGrantCell` in P3. `custody.qualifier()`. The new probes and census. Needs R1 plus a security review. |
 | 3c-3 | `MIGRATE_V23`: `linux_test_grant_v1`. `StorageTx` and the signature map. Store-backed `SupervisorJournal` (lease rows plus read-only `released`, `disposal_intent` and `prior_boot` over existing rows), `ProbeCustody` and `CleanupLedger` on the custody thread. `custody.settlement()` over `sweep::sweep`. Tests for lossless lease reopen and every readback branch. |
 | 3d | `Produce`/`Media` verbs, `MAX_FDS = 6`, actor proxies replacing `NoMedia` and `UnavailableGuestProducers`, the service producer server. |
-| 3e | `StockAllocatorIssuer`, `StockGroupQuota` and `StockTrimPolicy` with the new `unix_ffi_storage` calls (`btrfs_balance_progress`, `quota_state`, `read_group_quota_limits`), plus the confined observer that serves the quota channel. Fixture tests for every refusal. |
+| 3e | `StockAllocatorIssuer`, `StockGroupQuota` and `StockTrimPolicy` with the new `unix_ffi_storage` calls (`btrfs_exclusive_operation`, `quota_state`, `read_group_quota_limits`), plus the confined observer that serves the quota channel. Fixture tests for every refusal. |
 
 Hosted CI can verify parsing, ordering, refusal mapping, the schema, framing
 and fences only. Every Linux ioctl, quota, mount, trim-timer, socket and KVM
 path, and the first VM boot, stay **unverified on real hardware** until
-Sentinel runs them under the owner's authorization. Risk R1 must be settled
-before Sentinel can open TEST.
+Sentinel runs them under the owner's authorization. Risk R1 is resolved by
+owner decision R1-B. Sentinel must still confirm the `exclusive_operation`
+values and `MIN_EXCLOP_KERNEL` before TEST opens.

@@ -5,9 +5,13 @@ Amended for v1 by [ADR 0100](0100-linux-test-v1-composition-and-userspace-produc
 
 > **Amendment (ADR 0100, 2026-12-09).** For v1 on stock Arch Linux, the
 > locked, coherent Btrfs metadata observation described below is replaced by
-> a conservative userspace estimate plus a headroom margin. It is built from
-> `BTRFS_IOC_SPACE_INFO`, bracketed sysfs counters and
-> `BTRFS_IOC_BALANCE_PROGRESS`. Active, paused or unknown balance fails
+> a conservative userspace estimate plus a headroom margin. Space accounting
+> stays on `BTRFS_IOC_SPACE_INFO`, with bracketed sysfs counters only as
+> conservative upper bounds for counters that ioctl lacks. Balance state comes
+> from the unprivileged `/sys/fs/btrfs/<fsid>/exclusive_operation`, which must
+> read exactly `none` before and after (owner decision R1-B, 2026-12-10). The
+> rejection of independent sysfs reads below applies to space reads only. Any
+> other exclusive operation, and active, paused or unknown balance, fails
 > closed. The ext4 group-quota observer uses `quotactl` enforcement checks,
 > and trim exclusion uses a pinned mount unit plus systemd timer state.
 > Storage custody binds after the private `VmStore` opens and before any actor
