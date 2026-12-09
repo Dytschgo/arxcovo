@@ -33,9 +33,8 @@ use windows_sys::Win32::{
             LsaEnumerateAccountRights, LsaFreeMemory, LsaOpenPolicy, LsaRemoveAccountRights,
             POLICY_CREATE_ACCOUNT, POLICY_LOOKUP_NAMES,
         },
-        CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, IsValidSid,
-        LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION,
-        TOKEN_PRIVILEGES, TOKEN_QUERY, TokenElevation, WinBuiltinAdministratorsSid,
+        CheckTokenMembership, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_PRIVILEGES, TOKEN_QUERY, TokenElevation,
     },
     Storage::FileSystem::{
         CREATE_NEW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -56,7 +55,10 @@ fn digest(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
 }
 pub(super) use crate::win32::LocalSecurity as Local;
-use crate::win32::{current_process_token, drive_type, file_information, last_error};
+use crate::win32::{
+    SidRef, current_process_token, drive_type, file_information, last_error, sid_bytes, sid_wide,
+    token_data,
+};
 
 pub(super) fn descriptor(text: &str) -> Result<Local, Failure> {
     Local::parse(text).map_err(|_| Failure::Io)
@@ -673,22 +675,33 @@ impl ProtectedFiles {
 /// `FileNameLength` excludes the terminator, but the Win32 wrapper reads
 /// `FileName` up to a NUL, so the zeroed terminator lies inside the declared
 /// size and allocation.
+///
+/// The header and name are written as native-endian bytes at their field
+/// offsets and then packed into `usize` words, so the buffer is aligned for
+/// the header without any typed write. A null `RootDirectory` is the zeroed
+/// pointer field.
 fn rename_info(target: &Path, flags: u32) -> (Vec<usize>, usize) {
+    const WORD: usize = std::mem::size_of::<usize>();
     let name: Vec<u16> = target.as_os_str().encode_wide().collect();
     let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let size = offset + (name.len() + 1) * 2;
-    let mut buf = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
-    let base = buf.as_mut_ptr();
-    let info = base.cast::<FILE_RENAME_INFO>();
     let file_name_len = u32::try_from(name.len() * 2).expect("rename target fits in u32");
-    // SAFETY: the allocation aligns the header and holds the full name and its
-    // terminator. The name destination is derived from the entire allocation.
-    unsafe {
-        (*info).Anonymous.Flags = flags;
-        (*info).RootDirectory = null_mut();
-        (*info).FileNameLength = file_name_len;
-        std::ptr::copy_nonoverlapping(name.as_ptr(), base.byte_add(offset).cast(), name.len());
+    let mut bytes = vec![0u8; size.next_multiple_of(WORD)];
+    // `Flags` shares the union at the start of the header.
+    bytes[std::mem::offset_of!(FILE_RENAME_INFO, Anonymous)..][..4]
+        .copy_from_slice(&flags.to_ne_bytes());
+    bytes[std::mem::offset_of!(FILE_RENAME_INFO, FileNameLength)..][..4]
+        .copy_from_slice(&file_name_len.to_ne_bytes());
+    for (pair, unit) in bytes[offset..].as_chunks_mut::<2>().0.iter_mut().zip(&name) {
+        *pair = unit.to_ne_bytes();
     }
+    let buf = bytes
+        .as_chunks::<WORD>()
+        .0
+        .iter()
+        .copied()
+        .map(usize::from_ne_bytes)
+        .collect();
     (buf, size)
 }
 impl OwnerStore for WindowsOwnerStore {
@@ -738,40 +751,37 @@ impl OwnerStore for WindowsOwnerStore {
     }
 }
 
+/// `BUILTIN\Administrators` (`S-1-5-32-544`): revision 1, two sub-authorities,
+/// NT authority 5, then `SECURITY_BUILTIN_DOMAIN_RID` (32) and
+/// `DOMAIN_ALIAS_RID_ADMINS` (544).
+const ADMINISTRATORS: [u32; 4] = [
+    u32::from_ne_bytes([1, 2, 0, 0]),
+    u32::from_ne_bytes([0, 0, 0, 5]),
+    32,
+    544,
+];
+
+/// `TOKEN_ELEVATION.TokenIsElevated`, the native-endian `DWORD` at the start
+/// of a `TokenElevation` buffer. A buffer too short to hold it is not elevated.
+fn token_is_elevated(data: &[usize]) -> bool {
+    data.first()
+        .and_then(|word| word.to_ne_bytes().first_chunk::<4>().copied())
+        .is_some_and(|flag| u32::from_ne_bytes(flag) != 0)
+}
+
 fn owner_required() -> Result<(), Error> {
     let token = current_process_token(TOKEN_QUERY).map_err(|_| Error::OwnerRequired)?;
-    let mut elevation = TOKEN_ELEVATION::default();
-    let elevation_size =
-        u32::try_from(std::mem::size_of_val(&elevation)).expect("size fits in u32");
-    let mut returned = 0;
-    let mut sid = [0u32; 17];
-    let mut sid_size = u32::try_from(std::mem::size_of_val(&sid)).expect("size fits in u32");
+    let elevated = token_data(&token, TokenElevation).is_ok_and(|data| token_is_elevated(&data));
+    drop(token);
+    let admins = SidRef::from_words(&ADMINISTRATORS).ok_or(Error::OwnerRequired)?;
     let mut enabled = 0;
-    // SAFETY: the token is live for the query, and the declared buffer sizes
-    // match the writable storage. Membership is checked only after SID creation
-    // succeeds. A null token preserves the effective-token membership check.
-    unsafe {
-        let ok = GetTokenInformation(
-            token.as_raw_handle(),
-            TokenElevation,
-            (&raw mut elevation).cast(),
-            elevation_size,
-            &raw mut returned,
-        );
-        drop(token);
-        if ok == 0
-            || elevation.TokenIsElevated == 0
-            || CreateWellKnownSid(
-                WinBuiltinAdministratorsSid,
-                null_mut(),
-                sid.as_mut_ptr().cast(),
-                &raw mut sid_size,
-            ) == 0
-            || CheckTokenMembership(null_mut(), sid.as_mut_ptr().cast(), &raw mut enabled) == 0
-            || enabled == 0
-        {
-            return Err(Error::OwnerRequired);
-        }
+    // SAFETY: the SID view borrows the constant and `enabled` is a live out
+    // `BOOL`. A null token preserves the effective-token membership check.
+    if !elevated
+        || unsafe { CheckTokenMembership(null_mut(), admins.as_ptr(), &raw mut enabled) } == 0
+        || enabled == 0
+    {
+        return Err(Error::OwnerRequired);
     }
     Ok(())
 }
@@ -834,7 +844,39 @@ impl Drop for LsaMemory {
         }
     }
 }
-fn sid(value: &str) -> Result<Local, Failure> {
+/// An ordinary account SID, `S-1-5-21-a-b-c-d`, in its binary layout:
+/// revision 1, five sub-authorities, NT authority 5, then 21 and the four
+/// validated parts. Constructed only by [`sid`].
+struct AccountSid([u32; 7]);
+
+impl AccountSid {
+    /// The bounded view of the owned words. [`sid`] admitted these exact words
+    /// through `SidRef::from_words` and `IsValidSid`, so this is never null.
+    fn view(&self) -> SidRef<'_> {
+        SidRef::from_words(&self.0).unwrap_or_else(SidRef::null)
+    }
+}
+
+/// The binary words of a canonical `S-1-5-21-a-b-c-d` string; `None` for
+/// any other shape or a part beyond `u32`.
+fn account_words(value: &str) -> Option<[u32; 7]> {
+    let mut words = [
+        u32::from_ne_bytes([1, 5, 0, 0]),
+        u32::from_ne_bytes([0, 0, 0, 5]),
+        21,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let mut parts = value.strip_prefix("S-1-5-21-")?.split('-');
+    for word in &mut words[3..] {
+        *word = parts.next()?.parse().ok()?;
+    }
+    parts.next().is_none().then_some(words)
+}
+
+fn sid(value: &str) -> Result<AccountSid, Failure> {
     // Reuse the engine's canonical ordinary-SID validation without exposing data.
     if value.len() > 52 {
         return Err(Failure::InvalidPlan);
@@ -842,8 +884,14 @@ fn sid(value: &str) -> Result<Local, Failure> {
     let record = serde_json::json!({"version":1,"sid":value,"state":"none"});
     OwnerRecord::decode(&serde_json::to_vec(&record).map_err(|_| Failure::InvalidPlan)?)
         .map_err(|_| Failure::InvalidPlan)?;
-    let s = Local::sid(value).map_err(|_| Failure::InvalidPlan)?;
-    if unsafe { IsValidSid(s.as_ptr()) } == 0 {
+    let s = AccountSid(account_words(value).ok_or(Failure::InvalidPlan)?);
+    // Windows must accept the SID and render it back to exactly the validated
+    // text, so the LSA sees the account the record names.
+    let view = SidRef::from_words(&s.0).ok_or(Failure::InvalidPlan)?;
+    if sid_bytes(view).is_none()
+        || sid_wide(view, 64).map_err(|_| Failure::InvalidPlan)?
+            != value.encode_utf16().collect::<Vec<_>>()
+    {
         return Err(Failure::InvalidPlan);
     }
     Ok(s)
@@ -893,22 +941,30 @@ unsafe fn observed(status: i32, p: *const LSA_UNICODE_STRING, count: u32) -> Res
         std::slice::from_raw_parts(p, count as usize)
             .iter()
             .try_fold(false, |present, entry| {
-                if entry.Length > 128
-                    || !entry.Length.is_multiple_of(2)
-                    || entry.MaximumLength < entry.Length
-                    || !entry.MaximumLength.is_multiple_of(2)
-                    || (entry.Length > 0 && entry.Buffer.is_null())
-                {
-                    return Err(Failure::Io);
-                }
-                let name = if entry.Length == 0 {
+                let units = right_units(entry)?;
+                let name = if units == 0 {
                     &[]
                 } else {
-                    std::slice::from_raw_parts(entry.Buffer, usize::from(entry.Length / 2))
+                    std::slice::from_raw_parts(entry.Buffer, units)
                 };
                 Ok(present || name.iter().copied().eq("SeBatchLogonRight".encode_utf16()))
             })
     }
+}
+
+/// The UTF-16 unit count of one enumerated right, checked before its buffer
+/// is read: at most 64 units, even byte lengths within an even capacity, and
+/// a non-null buffer whenever the name is nonempty.
+fn right_units(entry: &LSA_UNICODE_STRING) -> Result<usize, Failure> {
+    if entry.Length > 128
+        || !entry.Length.is_multiple_of(2)
+        || entry.MaximumLength < entry.Length
+        || !entry.MaximumLength.is_multiple_of(2)
+        || (entry.Length > 0 && entry.Buffer.is_null())
+    {
+        return Err(Failure::Io);
+    }
+    Ok(usize::from(entry.Length / 2))
 }
 
 impl BatchRight for WindowsBatchRight {
@@ -921,7 +977,8 @@ impl BatchRight for WindowsBatchRight {
         // A successful call supplies the array and count, and the guard keeps
         // the array allocated through the read.
         unsafe {
-            let status = LsaEnumerateAccountRights(p.0, s.as_ptr(), &raw mut names, &raw mut count);
+            let status =
+                LsaEnumerateAccountRights(p.0, s.view().as_ptr(), &raw mut names, &raw mut count);
             let _memory = LsaMemory(names.cast());
             observed(status, names, count)
         }
@@ -942,11 +999,12 @@ fn mutate(value: &str, add: bool) -> Result<(), Failure> {
         MaximumLength: u16::try_from(name.len() * 2).map_err(|_| Failure::Io)?,
         Buffer: name.as_mut_ptr(),
     };
+    let account = s.view().as_ptr();
     let status = unsafe {
         if add {
-            LsaAddAccountRights(p.0, s.as_ptr(), &raw const right, 1)
+            LsaAddAccountRights(p.0, account, &raw const right, 1)
         } else {
-            LsaRemoveAccountRights(p.0, s.as_ptr(), false, &raw const right, 1)
+            LsaRemoveAccountRights(p.0, account, false, &raw const right, 1)
         }
     };
     mutation_status(status)
@@ -980,5 +1038,121 @@ impl ConfigureSession for WindowsOwnerSession {
     }
     fn configure(&mut self, req: &Configure) -> Result<(), Failure> {
         WindowsOwnerSession::configure(self, req)
+    }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+    use crate::win32::is_well_known_sid;
+    use windows_sys::Win32::Security::WinBuiltinAdministratorsSid;
+
+    fn text(view: SidRef<'_>) -> String {
+        String::from_utf16(&sid_wide(view, 64).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn administrators_words_are_the_builtin_alias() {
+        let view = SidRef::from_words(&ADMINISTRATORS).unwrap();
+        assert!(is_well_known_sid(view, WinBuiltinAdministratorsSid));
+        assert_eq!(text(view), "S-1-5-32-544");
+        assert_eq!(sid_bytes(view).map(<[u8]>::len), Some(16));
+    }
+
+    #[test]
+    fn token_elevation_reads_only_the_leading_dword() {
+        let word = |bytes: [u8; 4]| {
+            let mut all = [0u8; size_of::<usize>()];
+            all[..4].copy_from_slice(&bytes);
+            usize::from_ne_bytes(all)
+        };
+        assert!(!token_is_elevated(&[]));
+        assert!(!token_is_elevated(&[0]));
+        assert!(token_is_elevated(&[word(1u32.to_ne_bytes())]));
+        assert!(token_is_elevated(&[word(0x8000_0000u32.to_ne_bytes())]));
+        // Padding after the DWORD and later words grant nothing.
+        let mut padded = [0u8; size_of::<usize>()];
+        padded[size_of::<usize>() - 1] = 1;
+        let padded = usize::from_ne_bytes(padded);
+        assert_eq!(token_is_elevated(&[padded, 1]), size_of::<usize>() == 4);
+        // The live process token decodes either way without a typed read.
+        let token = current_process_token(TOKEN_QUERY).unwrap();
+        let data = token_data(&token, TokenElevation).unwrap();
+        assert_eq!(token_is_elevated(&data), data[0] != 0);
+    }
+
+    #[test]
+    fn account_sid_round_trips_through_windows() {
+        for value in [
+            "S-1-5-21-1-2-3-4",
+            "S-1-5-21-0-0-0-0",
+            "S-1-5-21-4294967295-4294967295-4294967295-4294967295",
+        ] {
+            let s = sid(value).unwrap();
+            assert_eq!(text(s.view()), value);
+            assert_eq!(sid_bytes(s.view()).map(<[u8]>::len), Some(28));
+        }
+        assert_eq!(
+            account_words("S-1-5-21-1-2-3-500"),
+            Some([
+                u32::from_ne_bytes([1, 5, 0, 0]),
+                u32::from_ne_bytes([0, 0, 0, 5]),
+                21,
+                1,
+                2,
+                3,
+                500
+            ])
+        );
+    }
+
+    #[test]
+    fn account_sid_refuses_every_other_shape() {
+        for value in [
+            "",
+            "S-1-5-18",
+            "S-1-5-32-544",
+            "S-1-5-21-1-2-3",
+            "S-1-5-21-1-2-3-4-5",
+            "S-1-5-21-01-2-3-4",
+            "S-1-5-21-1-2-3-x",
+            "S-1-5-21-1-2-3-",
+            "S-1-5-21-4294967296-1-2-3",
+            "s-1-5-21-1-2-3-4",
+            "S-1-5-21-1-2-3-4 ",
+            "S-1-5-21-+1-2-3-4",
+        ] {
+            assert!(matches!(sid(value), Err(Failure::InvalidPlan)), "{value:?}");
+        }
+        for value in [
+            "S-1-5-21-1-2-3",
+            "S-1-5-21-1-2-3-4-5",
+            "S-1-5-21-1-2-3-4294967296",
+        ] {
+            assert_eq!(account_words(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn right_units_bounds_each_counted_name_before_any_read() {
+        let mut storage = [0u16; 65];
+        let entry = |length: u16, maximum: u16, buffer: *mut u16| LSA_UNICODE_STRING {
+            Length: length,
+            MaximumLength: maximum,
+            Buffer: buffer,
+        };
+        let live = storage.as_mut_ptr();
+        assert_eq!(right_units(&entry(0, 0, null_mut())), Ok(0));
+        assert_eq!(right_units(&entry(34, 36, live)), Ok(17));
+        assert_eq!(right_units(&entry(128, 130, live)), Ok(64));
+        for (name, bad) in [
+            ("over 64 units", entry(130, 130, live)),
+            ("odd length", entry(3, 4, live)),
+            ("capacity below length", entry(4, 2, live)),
+            ("odd capacity", entry(4, 5, live)),
+            ("nonempty null buffer", entry(2, 2, null_mut())),
+        ] {
+            assert_eq!(right_units(&bad), Err(Failure::Io), "{name}");
+        }
     }
 }

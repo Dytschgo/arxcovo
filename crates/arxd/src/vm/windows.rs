@@ -101,7 +101,7 @@ use windows_sys::Win32::{
     },
     System::RemoteDesktop::{
         ProcessIdToSessionId, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
-        WTSActive, WTSClientProtocolType, WTSDisconnected, WTSQuerySessionInformationW,
+        WTSActive, WTSClientProtocolType, WTSDisconnected,
     },
     System::SystemInformation::{
         GetSystemWindowsDirectoryW, GetTickCount64, IMAGE_FILE_MACHINE_AMD64,
@@ -162,8 +162,8 @@ use token::{
     Identity, captured_groups, inspect_token_identity_typed, token_entries, verify_groups_typed,
 };
 use token::{
-    LocalSid, TokenCheckError, TokenMode, VmToken, WtsBuffer, inspect_token_identity,
-    require_unimpersonated, wts_session, wts_text,
+    LocalSid, TokenCheckError, TokenMode, VmToken, inspect_token_identity, require_unimpersonated,
+    wts_session, wts_text,
 };
 
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {

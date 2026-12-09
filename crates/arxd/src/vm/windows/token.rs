@@ -822,7 +822,9 @@ impl VmToken {
     }
 }
 
-pub(super) struct WtsBuffer<T>(pub(super) *mut T);
+/// The raw WTS allocation behind [`WtsMemory`]. Private: callers outside this
+/// module read WTS data only through `WtsMemory`'s bounded bytes.
+struct WtsBuffer<T>(*mut T);
 
 impl<T> Drop for WtsBuffer<T> {
     fn drop(&mut self) {
