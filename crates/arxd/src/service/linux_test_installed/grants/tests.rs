@@ -156,7 +156,9 @@ fn close_queues_revoke_exactly_once_under_racing_closers() {
             std::thread::spawn(move || reg.close())
         })
         .collect();
-    closers.into_iter().for_each(|c| c.join().unwrap());
+    for closer in closers {
+        closer.join().unwrap();
+    }
     assert_eq!(reg.take_revoke(), Some(5));
     // A later close (clock latch after shutdown) never re-queues the taken revoke.
     reg.close();

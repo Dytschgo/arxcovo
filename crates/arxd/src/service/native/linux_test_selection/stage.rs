@@ -239,9 +239,12 @@ pub(super) enum ClockDomain {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Cutoffs {
-    pub(super) qualify_ms: u64,
-    pub(super) activate_ms: u64,
-    pub(super) revoke_ms: u64,
+    #[serde(rename = "qualify_ms")]
+    pub(super) qualify: u64,
+    #[serde(rename = "activate_ms")]
+    pub(super) activate: u64,
+    #[serde(rename = "revoke_ms")]
+    pub(super) revoke: u64,
 }
 const QUALIFY_BUDGET_MS: u64 = 60_000;
 const CONTROL_BUDGET_MS: u64 = 15_000;
@@ -267,9 +270,9 @@ impl Release {
     fn coherent(&self) -> bool {
         let c = self.cutoffs;
         matches!(self.clock_domain, ClockDomain::ClockMonotonic)
-            && (1..=QUALIFY_BUDGET_MS).contains(&c.qualify_ms)
-            && (1..=CONTROL_BUDGET_MS).contains(&c.activate_ms)
-            && (1..=CONTROL_BUDGET_MS).contains(&c.revoke_ms)
+            && (1..=QUALIFY_BUDGET_MS).contains(&c.qualify)
+            && (1..=CONTROL_BUDGET_MS).contains(&c.activate)
+            && (1..=CONTROL_BUDGET_MS).contains(&c.revoke)
     }
 }
 

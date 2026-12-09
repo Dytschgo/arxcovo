@@ -21,11 +21,13 @@ fn status(overrides: &[(&str, &str)]) -> String {
             None => fields.push((key, value)),
         }
     }
-    fields
-        .iter()
-        .filter(|(_, v)| *v != "<absent>")
-        .map(|(k, v)| format!("{k}:\t{v}\n"))
-        .collect()
+    let mut text = String::new();
+    for (key, value) in fields.iter().filter(|(_, v)| *v != "<absent>") {
+        for part in [*key, ":\t", *value, "\n"] {
+            text.push_str(part);
+        }
+    }
+    text
 }
 
 #[test]

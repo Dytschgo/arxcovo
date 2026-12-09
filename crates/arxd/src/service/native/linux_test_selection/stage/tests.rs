@@ -513,13 +513,10 @@ fn assert_pins(got: &Stage) {
         ([0xc1; 32], [0xc2; 32], [0xc3; 32])
     );
     let Cutoffs {
-        qualify_ms,
-        activate_ms,
-        revoke_ms,
+        qualify,
+        activate,
+        revoke,
     } = got.cutoffs;
-    assert_eq!(
-        (qualify_ms, activate_ms, revoke_ms),
-        (60_000, 15_000, 15_000)
-    );
+    assert_eq!((qualify, activate, revoke), (60_000, 15_000, 15_000));
     assert_eq!(got.expected_elf, [0xe4; 32]);
 }
