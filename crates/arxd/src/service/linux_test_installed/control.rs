@@ -19,6 +19,13 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 pub(crate) type StagedPeerCheck = Arc<dyn Fn(u32, u32, &str) -> bool + Send + Sync>;
 pub(crate) type LazyEffectsFactory =
     Arc<dyn Fn() -> Option<Arc<dyn InstalledTestEffects>> + Send + Sync>;
+/// Staged peer check after kernel credentials: the authenticated stage digest pinned at `ACK`,
+/// or `None` to refuse before `ACK`.
+pub(crate) type StagePin = Arc<dyn Fn(u32, u32, &str) -> Option<[u8; 32]> + Send + Sync>;
+/// Lazy effects for an explicit request from a staged peer, composed only from the stage whose
+/// digest was pinned at `ACK` (a stage exchanged after `ACK` refuses).
+pub(crate) type StagedEffects =
+    Arc<dyn Fn([u8; 32]) -> Option<Arc<dyn InstalledTestEffects>> + Send + Sync>;
 
 /// Service-owned zero-I/O control entry bridging eager active runtimes and the lazy
 /// inactive-baseline `ARXQ` route without opening VM DBs or schedulers on absent/disabled startup.
@@ -29,16 +36,16 @@ pub(crate) struct InstalledControlEntry {
     state_root: PathBuf,
     stopped: AtomicBool,
     slot: Arc<LazySlot<InstalledTestRuntime>>,
-    staged_peer: StagedPeerCheck,
-    lazy_effects: LazyEffectsFactory,
+    staged_peer: StagePin,
+    lazy_effects: StagedEffects,
 }
 
 impl InstalledControlEntry {
     pub(crate) fn new(
         selection: Arc<InstalledLinuxSelection>,
         state_root: PathBuf,
-        staged_peer: StagedPeerCheck,
-        lazy_effects: LazyEffectsFactory,
+        staged_peer: StagePin,
+        lazy_effects: StagedEffects,
     ) -> Arc<Self> {
         Arc::new(Self {
             selection,
@@ -94,32 +101,43 @@ impl InstalledControlEntry {
         self.slot.drain_within(by).await
     }
 
-    fn authenticate_peer(&self, uid: u32, gid: u32, principal: &str) -> Option<ControlPeerBinding> {
+    /// The peer binding, plus the stage digest pinned at `ACK` when no runtime is open yet.
+    fn authenticate_peer(
+        &self,
+        uid: u32,
+        gid: u32,
+        principal: &str,
+    ) -> Option<(ControlPeerBinding, Option<[u8; 32]>)> {
         if self.stopped.load(Ordering::SeqCst) {
             return None;
         }
         if let Some(rt) = self.slot.current() {
-            return rt.authenticate_control_peer(uid, gid, principal);
+            return rt
+                .authenticate_control_peer(uid, gid, principal)
+                .map(|binding| (binding, None));
         }
-        if !(self.staged_peer)(uid, gid, principal) {
-            return None;
-        }
-        Some(ControlPeerBinding {
+        let pinned = (self.staged_peer)(uid, gid, principal)?;
+        let binding = ControlPeerBinding {
             uid,
             gid,
             principal: principal.to_owned(),
             incarnation: self.selection.snapshot().incarnation,
-        })
+        };
+        Some((binding, Some(pinned)))
     }
 
-    async fn get_or_open_runtime(self: &Arc<Self>) -> Result<Option<Arc<InstalledTestRuntime>>> {
+    async fn get_or_open_runtime(
+        self: &Arc<Self>,
+        pinned: Option<[u8; 32]>,
+    ) -> Result<Option<Arc<InstalledTestRuntime>>> {
         if self.stopped.load(Ordering::SeqCst) {
             return Ok(None);
         }
         if let Some(rt) = self.slot.current() {
             return Ok(Some(rt));
         }
-        let Some(effects) = (self.lazy_effects)() else {
+        // A peer authenticated against a runtime that has since closed holds no stage pin.
+        let Some(effects) = pinned.and_then(|digest| (self.lazy_effects)(digest)) else {
             return Ok(None);
         };
         self.open_runtime(effects).await
@@ -141,7 +159,7 @@ pub(crate) async fn serve_control_stream<S: AsyncRead + AsyncWrite + Unpin>(
     let Some((uid, gid)) = peer else {
         bail!("linux-test-control-peer-missing");
     };
-    let Some(peer_binding) = entry.authenticate_peer(uid, gid, principal) else {
+    let Some((peer_binding, pinned)) = entry.authenticate_peer(uid, gid, principal) else {
         bail!("linux-test-control-peer-rejected");
     };
     tokio::time::timeout(crate::local::AUTH_TIMEOUT, stream.write_all(ACK))
@@ -157,7 +175,7 @@ pub(crate) async fn serve_control_stream<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(());
     };
     let verb = request.verb();
-    let outcome = match entry.get_or_open_runtime().await {
+    let outcome = match entry.get_or_open_runtime(pinned).await {
         Ok(Some(runtime)) => runtime.execute_control(&peer_binding, request).await,
         Ok(None) => Outcome::Refused,
         Err(_) => Outcome::Unconfirmed,
@@ -174,6 +192,54 @@ pub(crate) fn refuse_unconfigured_control() -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// The stage pinned at `ACK` is the only one a lazy open composes from: a stage exchanged
+    /// between `ACK` and the request, or a peer the stage does not name, opens nothing.
+    #[tokio::test]
+    async fn lazy_open_composes_only_from_the_stage_pinned_at_ack() {
+        let current = Arc::new(Mutex::new([1_u8; 32]));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let pin: StagePin = {
+            let current = current.clone();
+            Arc::new(move |uid, _, _| (uid == 7).then(|| *current.lock().unwrap()))
+        };
+        let effects: StagedEffects = {
+            let (current, seen) = (current.clone(), seen.clone());
+            Arc::new(move |pinned| {
+                seen.lock().unwrap().push(pinned);
+                // A real factory re-reads the stage and refuses a different digest.
+                (pinned == *current.lock().unwrap()).then_some(())?;
+                None
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let entry = InstalledControlEntry::new(
+            Arc::new(InstalledLinuxSelection::default()),
+            dir.path().to_path_buf(),
+            pin,
+            effects,
+        );
+        assert!(
+            entry.authenticate_peer(8, 7, "owner").is_none(),
+            "unnamed peer"
+        );
+        let (_, pinned) = entry.authenticate_peer(7, 7, "owner").unwrap();
+        assert_eq!(pinned, Some([1; 32]));
+        *current.lock().unwrap() = [2; 32];
+        assert!(entry.get_or_open_runtime(pinned).await.unwrap().is_none());
+        assert!(entry.get_or_open_runtime(None).await.unwrap().is_none());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [[1; 32]],
+            "an unpinned request never composes"
+        );
+        assert!(entry.current_runtime().is_none());
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "no TEST state"
+        );
+    }
 
     #[tokio::test]
     async fn arxq_request_read_accepts_clean_eof_and_rejects_trailing_bytes() {

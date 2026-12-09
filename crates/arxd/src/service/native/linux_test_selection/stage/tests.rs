@@ -20,7 +20,7 @@ use super::{
         verify_child,
     },
     AssetPin, Assets, Cutoffs, Error, Expected, Golden, HostPins, HostPolicy, Identities, NAMES,
-    Preimage, Role, Stage, Storage, parse_stage, read_set, read_stage,
+    Preimage, Role, Stage, Storage, Workload, parse_stage, read_set, read_stage,
 };
 use crate::{
     service::{
@@ -77,6 +77,8 @@ fn set(public: Option<&[u8]>, edit: impl Fn(&str, &mut Value)) -> [Vec<u8>; 5] {
                 "generation": hx(0xb3, 16), "media_generation": 3},
             "storage": {"quota_bytes": 1_u64 << 30, "quota_objects": 4096,
                 "probe_bytes": 1_u64 << 20, "probe_objects": 8},
+            "workload": {"vcpus": 2, "guest_ram_mib": 2048, "overhead_ram_mib": 256,
+                "image_bytes": 1_u64 << 28, "metadata_bytes": 1_u64 << 20, "staging_bytes": 0},
             "policy": {"workload": hx(0xc1, 32), "network": hx(0xc2, 32),
                 "hierarchy": hx(0xc3, 32)}}),
     );
@@ -189,12 +191,25 @@ fn stage_reads_one_coherent_generation() {
     }
 }
 
-#[test]
-fn stage_rejects_mixed_generation_and_reuse() {
-    type Edit = fn(&str, &mut Value);
+type Edit = fn(&str, &mut Value);
+
+fn reject_all(cases: &[(&str, Option<&[u8]>, Edit)]) {
     let pair = ConfigFixture::new();
-    let disabled = br#"{"enabled":false}"#;
-    let cases: [(&str, Option<&[u8]>, Edit); 23] = [
+    for &(name, public, edit) in cases {
+        let path = pair.dir.join("linux-test-vm.json");
+        match public {
+            Some(bytes) => pair.write_selection(bytes),
+            None if path.exists() => fs::remove_file(&path).unwrap(),
+            None => {}
+        }
+        stage(&pair, &set(public, edit));
+        assert_eq!(read(&pair, &fresh).err(), Some(Error::Config), "{name}");
+    }
+}
+
+#[test]
+fn stage_rejects_mixed_host_pins() {
+    reject_all(&[
         ("root owner", None, |n, v| {
             if n == "host" {
                 v["identities"]["owner_uid"] = 0.into();
@@ -235,6 +250,18 @@ fn stage_rejects_mixed_generation_and_reuse() {
                 v["storage"]["probe_objects"] = 4096.into();
             }
         }),
+        ("zero workload vcpus", None, |n, v| {
+            if n == "host" {
+                v["workload"]["vcpus"] = 0.into();
+            }
+        }),
+    ]);
+}
+
+#[test]
+fn stage_rejects_mixed_generation_and_reuse() {
+    let disabled: &[u8] = br#"{"enabled":false}"#;
+    reject_all(&[
         ("boottime clock domain", None, |n, v| {
             if n == "release" {
                 v["clock_domain"] = "clock_boottime".into();
@@ -310,17 +337,7 @@ fn stage_rejects_mixed_generation_and_reuse() {
                 v["observed_clearance"] = true.into();
             }
         }),
-    ];
-    for (name, public, edit) in cases {
-        let path = pair.dir.join("linux-test-vm.json");
-        match public {
-            Some(bytes) => pair.write_selection(bytes),
-            None if path.exists() => fs::remove_file(&path).unwrap(),
-            None => {}
-        }
-        stage(&pair, &set(public, edit));
-        assert_eq!(read(&pair, &fresh).err(), Some(Error::Config), "{name}");
-    }
+    ]);
 }
 
 #[test]
@@ -467,13 +484,27 @@ fn assert_pins(got: &Stage) {
                 probe_bytes,
                 probe_objects,
             },
+        workload,
         policy:
             HostPolicy {
-                workload,
+                workload: workload_policy,
                 network,
                 hierarchy,
             },
     } = &got.host_pins;
+    let Workload {
+        vcpus,
+        guest_ram_mib,
+        overhead_ram_mib,
+        image_bytes,
+        metadata_bytes,
+        staging_bytes,
+    } = *workload;
+    assert_eq!((vcpus, guest_ram_mib, overhead_ram_mib), (2, 2048, 256));
+    assert_eq!(
+        (image_bytes, metadata_bytes, staging_bytes),
+        (1 << 28, 1 << 20, 0)
+    );
     assert_eq!((*owner_uid, *owner_gid), (UID, GID));
     assert_eq!(actor_unit, "arxcovo-linux-test-actor.service");
     assert_eq!(service_unit, "arxd.service");
@@ -509,7 +540,7 @@ fn assert_pins(got: &Stage) {
         (1 << 30, 4096, 1 << 20, 8)
     );
     assert_eq!(
-        (workload.0, network.0, hierarchy.0),
+        (workload_policy.0, network.0, hierarchy.0),
         ([0xc1; 32], [0xc2; 32], [0xc3; 32])
     );
     let Cutoffs {

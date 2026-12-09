@@ -231,3 +231,45 @@ fn a_retried_qualification_opens_a_fresh_journal_permit_each_time() {
         assert_eq!(opened.load(Ordering::SeqCst), attempt);
     }
 }
+
+/// Producer custody whose permit opens (counted) and whose plan is malformed.
+struct Custody(AtomicUsize, bool);
+
+impl QualifierCustody for Custody {
+    fn journal_permit(&self, _: &Path) -> anyhow::Result<()> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        anyhow::ensure!(self.1, "writer lease lost");
+        Ok(())
+    }
+    fn plan(&self) -> anyhow::Result<Vec<u8>> {
+        Ok(b"{\"not\":\"a plan\"}".to_vec())
+    }
+}
+
+#[test]
+fn producer_custody_permit_is_consulted_per_attempt_and_bad_plans_refuse() {
+    let rpc: Arc<dyn ActorRpc> = Arc::new(SilentActor);
+    let cutoff = tokio::time::Instant::now() + Duration::from_secs(1);
+    let dir = tempfile::tempdir().unwrap();
+    for granted in [false, true] {
+        let custody = Arc::new(Custody(AtomicUsize::new(0), granted));
+        let inputs = QualifierInputs::from_custody(custody.clone());
+        for attempt in 1..=2 {
+            let run = Some(inputs.clone());
+            let err = qualify_installed(&rpc, Scope::default(), dir.path(), cutoff, run)
+                .unwrap_err()
+                .to_string();
+            // A lost lease refuses at the permit; a granted one still refuses the bad plan
+            // (or the absent actor) without any effect.
+            assert!(err.starts_with("installed qualification refused"), "{err}");
+            if !granted {
+                assert_eq!(err, "installed qualification refused: Invalid");
+            }
+            assert_eq!(
+                custody.0.load(Ordering::SeqCst),
+                attempt,
+                "granted={granted}"
+            );
+        }
+    }
+}

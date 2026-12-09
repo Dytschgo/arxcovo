@@ -207,6 +207,16 @@ pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
     fn host_observation(&self) -> (HostObservation, Resources);
     fn clone_disk_claim(&self) -> DiskClaim;
     fn live_backend(&self) -> Arc<dyn LiveBackendPort>;
+    /// The actor session's grant registry (its epoch is the one the actor's fence accepts);
+    /// `None` for in-process fixtures, which get a local registry.
+    fn grant_registry(&self) -> Option<Arc<GrantRegistry>> {
+        None
+    }
+    /// The v2 provenance (consumed preparation and receipt pair) of the qualification just
+    /// returned by `qualify`; fixtures without a staged preparation have none.
+    fn take_provenance(&self) -> Option<super::release_store::Provenance> {
+        None
+    }
     /// Typed fixture writer custody and per-clone scope (tests only; the dormant native port
     /// has neither and F-3b wires the native storage admission).
     #[cfg(test)]
@@ -264,6 +274,11 @@ pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
     /// Optional deterministic seed hook called only in tests after VM store opens.
     #[cfg(test)]
     fn on_store_open(&self, _controller: &VmController<InstalledClock>, _scope: &InstalledScope) {}
+    /// Binds the sealed golden from the opened private VM ledger (native effects read it back
+    /// against the staged pins, or publish it through `seal_template`); fixtures bind nothing.
+    fn bind_store(&self, _: &VmController<InstalledClock>, _: &InstalledScope) -> Result<()> {
+        Ok(())
+    }
     /// Deterministic test barrier inside real runtime, worker and handler paths.
     #[cfg(test)]
     fn barrier(&self, _point: &'static str) {}
@@ -450,7 +465,10 @@ impl InstalledTestRuntime {
         ensure_private_dir(&vm_dir)?;
 
         let release = Arc::new(ReleaseGate::open(&root)?);
-        let grants = Arc::new(GrantRegistry::new(1).ok_or_else(|| anyhow::anyhow!("epoch"))?);
+        let grants = match effects.grant_registry() {
+            Some(session) => session,
+            None => Arc::new(GrantRegistry::new(1).ok_or_else(|| anyhow::anyhow!("epoch"))?),
+        };
         // A journal created by this open cannot prove that an earlier submission is absent.
         let live_existed = root.join("live.sqlite3").try_exists()?;
         let (live_db, live_custody) = open_custody_sqlite(&root, "live")?;
@@ -485,6 +503,7 @@ impl InstalledTestRuntime {
 
         #[cfg(test)]
         effects.on_store_open(&controller, &scope);
+        effects.bind_store(&controller, &scope)?;
 
         let mut secret = [0u8; 32];
         getrandom::fill(&mut secret).map_err(|_| anyhow::anyhow!("cursor key unavailable"))?;
@@ -958,6 +977,7 @@ impl InstalledTestRuntime {
             candidate: qual.candidate,
             lh02: qual.lh02,
             lh03: qual.lh03,
+            provenance: self.effects.take_provenance(),
         };
         let sample = |snap: &Selection| {
             let mut s = self.sample_live(snap);

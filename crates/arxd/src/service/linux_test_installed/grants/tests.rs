@@ -199,3 +199,53 @@ fn retire_activation_revokes_held_tokens_of_that_epoch_only() {
     assert_eq!(reg.retire_activation([3; 32]), 1);
     assert!(!reg.admits(&a, NOW) && reg.admits(&b, NOW));
 }
+
+#[test]
+fn armed_mint_issues_one_guest_grant_only_inside_its_transfer() {
+    assert_eq!(GrantKind::guest(2), Some(GrantKind::Start));
+    assert_eq!(GrantKind::guest(3), Some(GrantKind::Stop));
+    assert_eq!(
+        GrantKind::guest(1),
+        None,
+        "clone grants never cross to the actor"
+    );
+    // Outside an armed transfer nothing issues.
+    assert!(issue_armed([4; 16], GrantKind::Start, NOW + 60_000).is_none());
+    let reg = Arc::new(GrantRegistry::new(9).unwrap());
+    let mint = Mint {
+        registry: Arc::clone(&reg),
+        activation_digest: [3; 32],
+        receipts_expire_mono_ms: NOW + 600_000,
+        now_mono_ms: NOW,
+    };
+    {
+        ARMED.with(|slot| *slot.borrow_mut() = Some(mint));
+        let _disarm = Disarm;
+        let g = issue_armed([4; 16], GrantKind::Start, NOW + 60_000).unwrap();
+        assert!(reg.admits(&g, NOW));
+        assert_eq!(g.deadline_mono_ms(), NOW + LEASE_MS);
+        // The mint is spent once.
+        assert!(issue_armed([4; 16], GrantKind::Stop, NOW + 60_000).is_none());
+        let other = Mint {
+            registry: Arc::clone(&reg),
+            activation_digest: [3; 32],
+            receipts_expire_mono_ms: NOW + 600_000,
+            now_mono_ms: NOW,
+        };
+        ARMED.with(|slot| *slot.borrow_mut() = Some(other));
+    }
+    // Disarm cleared the unspent mint at the end of the transfer.
+    assert!(issue_armed([4; 16], GrantKind::Stop, NOW + 60_000).is_none());
+    // A closed registry refuses even an armed mint.
+    reg.close();
+    ARMED.with(|slot| {
+        *slot.borrow_mut() = Some(Mint {
+            registry: Arc::clone(&reg),
+            activation_digest: [3; 32],
+            receipts_expire_mono_ms: NOW + 600_000,
+            now_mono_ms: NOW,
+        });
+    });
+    let _disarm = Disarm;
+    assert!(issue_armed([4; 16], GrantKind::Start, NOW + 60_000).is_none());
+}

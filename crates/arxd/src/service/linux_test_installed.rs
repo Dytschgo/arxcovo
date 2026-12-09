@@ -23,6 +23,8 @@ mod authority;
 #[cfg(test)]
 #[path = "linux_test_installed/tests/dormant.rs"]
 mod dormant;
+#[cfg(any(test, target_os = "linux"))]
+mod inverse;
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -32,6 +34,18 @@ mod dormant;
 mod native;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod protocol;
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
+mod qualification;
+#[cfg(any(test, target_os = "linux"))]
+mod reconcile;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod release;
 #[cfg(any(test, target_os = "linux"))]
@@ -55,7 +69,9 @@ mod slot;
 ))]
 mod witness;
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) use control::{InstalledControlEntry, LazyEffectsFactory, StagedPeerCheck};
+pub(crate) use control::{
+    InstalledControlEntry, LazyEffectsFactory, StagePin, StagedEffects, StagedPeerCheck,
+};
 #[cfg(test)]
 pub(crate) use dormant::NativeDormantEffects;
 #[cfg(all(
@@ -64,7 +80,7 @@ pub(crate) use dormant::NativeDormantEffects;
     target_pointer_width = "64",
     any(target_env = "gnu", target_env = "musl")
 ))]
-pub(crate) use native::open_native_effects;
+pub(crate) use native::{open_native_effects, open_staged_effects, stage_peer};
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) use runtime::{InstalledTestEffects, InstalledTestRuntime};
 

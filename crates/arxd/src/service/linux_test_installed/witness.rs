@@ -3,23 +3,23 @@
 //! fallible: an unavailable or zero value is an error, never a `-1`/`0` stand-in. The paired
 //! clock must sample in every phase. Release and qualification additionally require the actor
 //! session to be alive, the storage writer custody and the public preimage digest; deployment,
-//! writer and preimage facts come from [`DeploymentFacts`], whose production source lands with
-//! the storage and deployment slices, so acquisition (and thus the native effects) refuses.
+//! writer and preimage facts come from [`DeploymentFacts`], whose production source is the
+//! authenticated private stage plus the installed storage lease (`native::StagedDeployment`).
 #![forbid(unsafe_code)]
 
-use super::{clock::PairedClock, release::LiveWitnesses};
+use super::{clock::PairedClock, release::LiveWitnesses, release_store::Preparation};
 use crate::{
     service::{
         linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment, owner_cli::linux_test::NonzeroHex,
     },
-    store::vm::installed_linux::InstalledScope,
-    vm::linux_installed::{
-        ActorRpc, CatalogBinding, GoldenCatalog, GoldenPublication, GoldenPublisher,
+    vm::{
+        DiskClaim, HostObservation, Id, Resources,
+        linux_installed::{ActorRpc, GoldenPublication},
     },
 };
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::Read, sync::Arc};
+use std::{fs::File, io::Read};
 
 const ELF_MAX: u64 = 1 << 30;
 const TEXT_MAX: u64 = 4_096;
@@ -55,24 +55,55 @@ pub(crate) struct DeploymentRecord {
 
 pub(crate) trait DeploymentFacts: Send + Sync {
     fn current(&self) -> Result<DeploymentRecord>;
-    /// The sealed golden catalog, the enrolled scope and its distribution recipe.
-    fn catalog(&self) -> Result<(Arc<dyn GoldenCatalog>, InstalledScope, String)>;
     /// A verified golden to publish through the controller's `seal_template` before binding,
     /// or `None` to bind an already sealed row only.
-    fn publication(&self) -> Result<Option<(Arc<dyn GoldenPublisher>, GoldenPublication)>> {
+    fn publication(&self) -> Result<Option<GoldenPublication>> {
         Ok(None)
+    }
+    /// The public selection is still exactly the staged inactive preimage.
+    fn verify_preimage(&self) -> Result<()> {
+        bail!("no staged public preimage to verify")
+    }
+    /// The pinned recipe resources and checked per-clone claim.
+    fn workload(&self) -> Result<(Resources, DiskClaim)> {
+        bail!("no staged workload pins")
+    }
+    /// Live host observation minus the owner reserve; unknown readings stay `None`.
+    fn host_observation(&self) -> HostObservation {
+        HostObservation {
+            owner_idle: None,
+            logical_cpus: None,
+            available_ram: None,
+            capacity: None,
+        }
+    }
+    /// The staged one-use preparation the qualification commit consumes.
+    fn preparation(&self) -> Result<Preparation> {
+        bail!("no staged preparation")
+    }
+    /// The approved qualify cutoff; `None` keeps the route's fixed budget.
+    fn qualify_budget(&self) -> Option<std::time::Duration> {
+        None
+    }
+    /// The F-3e `lh03` storage probe through the installed storage custody.
+    fn probe(&self) -> Result<()> {
+        bail!("no installed storage custody to probe")
+    }
+    /// Staged golden `(template id, generation, recipe id, enrollment binding digest)`; the
+    /// sealed catalog row is read back against it once the private VM ledger opens.
+    fn golden(&self) -> Result<(Id, Id, String, [u8; 32])> {
+        bail!("no staged golden pins")
     }
 }
 
-/// The F-3d production source: no deployment or storage writer custody is composed yet.
+/// Uncomposed deployment double for tests: every acquisition refuses.
+#[cfg(test)]
 pub(crate) struct Unwired;
 
+#[cfg(test)]
 impl DeploymentFacts for Unwired {
     fn current(&self) -> Result<DeploymentRecord> {
         bail!("installed deployment and storage writer custody are not composed (F-3e)")
-    }
-    fn catalog(&self) -> Result<(Arc<dyn GoldenCatalog>, InstalledScope, String)> {
-        bail!("installed golden catalog scope is not composed (F-3e)")
     }
 }
 
@@ -131,7 +162,8 @@ pub(crate) struct WitnessSources<'a> {
     pub(crate) clock: &'a PairedClock,
     pub(crate) actor: &'a dyn ActorRpc,
     pub(crate) enrollment: &'a ValidatedLinuxTestVmEnrollment,
-    pub(crate) catalog: &'a CatalogBinding,
+    /// The bound sealed golden generation (read back, or the staged pin before binding).
+    pub(crate) golden_generation: [u8; 16],
     pub(crate) deployment: &'a dyn DeploymentFacts,
 }
 
@@ -164,7 +196,7 @@ pub(crate) fn acquire(phase: Phase, s: &WitnessSources<'_>) -> Result<LiveWitnes
         uid: s.enrollment.uid(),
         gid: s.enrollment.primary_gid(),
         enrollment_generation: d.enrollment_generation,
-        golden_generation: s.catalog.pins().golden_generation,
+        golden_generation: s.golden_generation,
         asset_generation: d.asset_generation,
         cgroup_identity: cgroup_identity()?,
         storage_mount_identity: d.storage_mount_identity,

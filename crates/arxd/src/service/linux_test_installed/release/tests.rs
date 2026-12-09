@@ -193,6 +193,7 @@ fn qcom(expected: u64, r2: &ReceiptRecord, r3: &ReceiptRecord) -> QualificationC
         candidate,
         lh02: r2.clone(),
         lh03: r3.clone(),
+        provenance: None,
     }
 }
 fn act(

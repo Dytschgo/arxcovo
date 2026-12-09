@@ -414,21 +414,30 @@ impl QualifierInputs {
         }))
     }
 
-    /// F-3d production inputs: the service's qualifier journal permit is the installed storage
-    /// writer's (F-3e) and the plan comes from the held asset anchors (F-3e); both refuse, so
-    /// no attempt opens and nothing is spawned.
-    pub(crate) fn uncomposed() -> Self {
-        Self::new(|| UncomposedPermit, || Err(Error::Invalid))
+    /// Live inputs from the producers' custody; any producer refusal is `Invalid`.
+    pub(crate) fn from_custody(custody: Arc<dyn QualifierCustody>) -> Self {
+        let permit = Arc::clone(&custody);
+        let plan = move || serde_json::from_slice(&custody.plan().ok()?).ok();
+        Self::new(
+            move || CustodyPermit(Arc::clone(&permit)),
+            move || plan().ok_or(Error::Invalid),
+        )
     }
 }
 
-/// The service's qualifier journal permit before the storage writer custody is composed.
-struct UncomposedPermit;
+/// The enrolled storage producers' qualifier custody: the installed writer's journal permit
+/// and the paused-qualifier plan read from the held asset anchors (a JSON `Plan`).
+pub(crate) trait QualifierCustody: Send + Sync {
+    fn journal_permit(&self, directory: &Path) -> anyhow::Result<()>;
+    fn plan(&self) -> anyhow::Result<Vec<u8>>;
+}
+/// The writer permit, checked by the producers' custody on every journal open.
+struct CustodyPermit(Arc<dyn QualifierCustody>);
 
-impl JournalAuthority for UncomposedPermit {
+impl JournalAuthority for CustodyPermit {
     type Permit<'a> = ();
-    fn journal_permit(&self, _: &Path) -> Result<(), Error> {
-        Err(Error::Invalid)
+    fn journal_permit(&self, directory: &Path) -> Result<(), Error> {
+        self.0.journal_permit(directory).map_err(|_| Error::Invalid)
     }
 }
 

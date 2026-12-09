@@ -124,12 +124,12 @@ impl ReceiptRecord {
     }
 }
 
-struct ActiveRelease {
-    incarnation: u64,
-    activation_digest: [u8; 32],
-    preimage_digest: [u8; 32],
-    enrollment_generation: u64,
-    bindings: Bindings,
+pub(super) struct ActiveRelease {
+    pub(super) incarnation: u64,
+    pub(super) activation_digest: [u8; 32],
+    pub(super) preimage_digest: [u8; 32],
+    pub(super) enrollment_generation: u64,
+    pub(super) bindings: Bindings,
 }
 
 impl ActiveRelease {
@@ -238,6 +238,7 @@ pub(crate) struct QualificationCommit {
     pub(crate) candidate: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
     pub(crate) lh02: ReceiptRecord,
     pub(crate) lh03: ReceiptRecord,
+    pub(crate) provenance: Option<super::release_store::Provenance>,
 }
 
 /// Grouped inputs proving drain, private restoration, and preimage readback for inverse completion.
@@ -376,6 +377,7 @@ impl ReleaseGate {
         tx.execute_batch(RELEASE_SCHEMA)?;
         // v2: every nonce (historic ones carried as 'legacy') lives in one authoritative table.
         super::release_store::migrate(&tx)?;
+        super::reconcile::startup(&tx)?;
         discard_unpublished_receipts(&tx)?;
         let pending_inverse = reconcile_startup_inverse(&tx)?;
         tx.commit()?;
@@ -463,6 +465,7 @@ impl ReleaseGate {
             deleted == 1,
             "durable pending inverse mismatch during completion"
         );
+        super::inverse::restored(&tx, p.digest)?;
         record_journal(&tx, "revoke", "revoked", c.now_utc_ms)?;
         tx.commit()?;
         state.pending_inverse = None;
@@ -581,6 +584,10 @@ impl ReleaseGate {
         );
         store_receipt(&tx, &commit.lh02)?;
         store_receipt(&tx, &commit.lh03)?;
+        if let Some(p) = &commit.provenance {
+            let (utc, mono) = (q.now.utc_ms.try_into()?, q.now.monotonic_ms.try_into()?);
+            super::release_store::record_provenance(&tx, p, utc, mono)?;
+        }
         tx.execute(
             "INSERT OR REPLACE INTO release_qualification(singleton,state) VALUES(1,'publishing')",
             [],
@@ -743,6 +750,9 @@ impl ReleaseGate {
             } else {
                 Outcome::Refused
             };
+        }
+        if super::inverse::published(&state.db, &candidate).is_err() {
+            self.unresolved_custody.store(true, Ordering::SeqCst);
         }
         state.active = Some(candidate);
         Outcome::Active
@@ -1054,16 +1064,8 @@ fn commit_activation(db: &mut Connection, c: &ActiveRelease, now: ClockReading) 
             [c.activation_digest.as_slice()],
             |r| r.get(0),
         )?;
-    // Spent in the v2 one-use table with the commitment; any legacy or v2 prior use refuses.
-    let spent = !blocked
-        && super::release_store::spend_nonce(
-            &tx,
-            *c.bindings.release_nonce.as_bytes(),
-            "activate",
-            *c.bindings.transaction_id.as_bytes(),
-            Some(c.activation_digest),
-            i64::try_from(now.utc_ms)?,
-        )? == super::release_store::Consumed::Fresh;
+    // Spent in the v2 one-use table with the commitment and journaled `committed`.
+    let spent = !blocked && super::inverse::commit_intent(&tx, c, i64::try_from(now.utc_ms)?)?;
     if !spent {
         drop(tx);
         record_journal(db, "activate", "refused", now.utc_ms)?;
@@ -1151,6 +1153,7 @@ fn latch_pending_inverse_tx(
             i64::try_from(now_utc_ms)?,
         ],
     )?;
+    super::inverse::pending(&tx, pending.digest)?;
     record_journal(&tx, verb, "unconfirmed", now_utc_ms)?;
     tx.commit()?;
     Ok(())

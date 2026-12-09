@@ -45,12 +45,15 @@ use std::{
 use tokio::{sync::watch, time::Instant as TokioInstant};
 
 mod custody_edges;
+mod delivery;
 mod delivery_edges;
 mod drain_edges;
 mod r2_edges;
 mod r3_edges;
 mod receipt_edges;
+mod recovery;
 mod reopen_edges;
+mod staging;
 
 /// Exit status of a child process that reached its configured crash cut.
 const CUT_EXIT: i32 = 42;

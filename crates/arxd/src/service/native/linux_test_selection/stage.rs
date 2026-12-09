@@ -11,16 +11,17 @@
 //! owner/actor/service/role identities, assets (length, full and verity digests), exec
 //! closures, the sealed golden, storage limits and probe charges and policy digests; the
 //! release pins the expected ELF, the monotonic clock domain and phase cutoffs; the
-//! preparation names its enrolled peer. A partial set refuses;
-//! an absent set is `None`. Ordinary startup never calls this reader, so absent and disabled
-//! startup do no stage I/O. F-3b composes it behind the private qualify control exchange.
+//! preparation names its enrolled peer; the workload block pins the recipe's guest resources
+//! and checked image/metadata/staging maxima. A partial set refuses; an absent set is `None`.
+//! Ordinary startup never calls this reader, so absent and disabled startup do no stage I/O;
+//! only an `ARXQ` peer that resolved kernel credentials reaches it (F-3f).
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
 #[path = "stage/tests.rs"]
 mod tests;
 
-use std::{ffi::CStr, fs::File, os::fd::AsFd};
+use std::{ffi::CStr, fs::File, os::fd::AsFd, sync::Arc};
 
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -70,7 +71,7 @@ impl<'de, const N: usize> Deserialize<'de> for Hex<N> {
 #[serde(deny_unknown_fields)]
 pub(super) struct Pin {
     length: u64,
-    sha256: Hex<32>,
+    pub(super) sha256: Hex<32>,
 }
 
 impl Pin {
@@ -162,6 +163,31 @@ pub(super) struct Storage {
     pub(super) probe_objects: u64,
 }
 
+/// The recipe's guest resources and the checked per-clone image/metadata/staging maxima.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Workload {
+    pub(super) vcpus: u32,
+    pub(super) guest_ram_mib: u64,
+    pub(super) overhead_ram_mib: u64,
+    pub(super) image_bytes: u64,
+    pub(super) metadata_bytes: u64,
+    pub(super) staging_bytes: u64,
+}
+
+impl Workload {
+    fn coherent(&self, storage: Storage) -> bool {
+        let claim = self.image_bytes.checked_add(self.metadata_bytes);
+        (1..=64).contains(&self.vcpus)
+            && (256..=1 << 20).contains(&self.guest_ram_mib)
+            && (1..=1 << 16).contains(&self.overhead_ram_mib)
+            && self.image_bytes != 0
+            && claim
+                .and_then(|c| c.checked_add(self.staging_bytes))
+                .is_some_and(|c| c < storage.quota_bytes)
+    }
+}
+
 /// Digest references to bounded protected workload, network and hierarchy policies.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -183,6 +209,7 @@ struct HostRecord {
     assets: Assets,
     golden: Golden,
     storage: Storage,
+    workload: Workload,
     policy: HostPolicy,
 }
 
@@ -193,6 +220,7 @@ pub(super) struct HostPins {
     pub(super) assets: Assets,
     pub(super) golden: Golden,
     pub(super) storage: Storage,
+    pub(super) workload: Workload,
     pub(super) policy: HostPolicy,
 }
 
@@ -225,6 +253,7 @@ impl HostRecord {
             .all(|v| *v != 0)
             && st.probe_bytes < st.quota_bytes
             && st.probe_objects < st.quota_objects
+            && self.workload.coherent(st)
     }
 }
 
@@ -323,7 +352,7 @@ pub(super) struct StagedPreparation {
 
 /// One authenticated, immutable stage generation.
 pub(super) struct Stage {
-    pub(super) candidate: ValidatedLinuxTestVmEnrollment,
+    pub(super) candidate: Arc<ValidatedLinuxTestVmEnrollment>,
     pub(super) distribution: EnrolledLinuxDistribution,
     /// Stable host identity and enrollment generation.
     pub(super) host: ([u8; 16], u64),
@@ -485,7 +514,7 @@ fn parse_stage<R: Resolver>(
         digest.update(pin.sha256.0);
     }
     Ok(Stage {
-        candidate: candidate_enrollment,
+        candidate: Arc::new(candidate_enrollment),
         distribution: enrolled,
         host: (host_record.host.0, host_record.enrollment_generation),
         host_pins: HostPins {
@@ -493,6 +522,7 @@ fn parse_stage<R: Resolver>(
             assets: host_record.assets,
             golden: host_record.golden,
             storage: host_record.storage,
+            workload: host_record.workload,
             policy: host_record.policy,
         },
         expected_elf: release_record.expected_elf.0,

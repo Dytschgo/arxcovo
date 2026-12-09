@@ -10,13 +10,19 @@
 //! private: production reaches it only through `issue_held`, which takes the held
 //! `ReleaseCommitGuard` as its evidence. Heartbeat renewal is pushed over the actor session's
 //! control lane (`ActorSession::spawn_heartbeat`), never behind a long guest request.
+//!
+//! Guest Start/Stop grants are minted by the actor proxy inside `DeliveryFence::deliver`. The
+//! installed delivery fence arms one [`Mint`] from its held guard for exactly the duration of
+//! that synchronous transfer on that thread ([`armed`]); [`issue_armed`] spends it once. Outside
+//! an armed transfer nothing can issue, so no grant ever exists without the held guards.
 #![forbid(unsafe_code)]
 
 use super::release::ReleaseCommitGuard;
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     sync::{
-        Mutex, PoisonError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -30,10 +36,76 @@ const MAGIC: &[u8; 4] = b"ARXG";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GrantKind {
     Clone = 1,
-    #[cfg(test)]
     Start = 2,
-    #[cfg(test)]
     Stop = 3,
+}
+
+impl GrantKind {
+    /// The wire kind byte of a guest grant; only Start and Stop cross to the actor.
+    pub(crate) fn guest(code: u8) -> Option<Self> {
+        match code {
+            2 => Some(Self::Start),
+            3 => Some(Self::Stop),
+            _ => None,
+        }
+    }
+}
+
+/// One-shot issuing capability derived from a held release guard (see [`armed`]).
+struct Mint {
+    registry: Arc<GrantRegistry>,
+    activation_digest: [u8; 32],
+    receipts_expire_mono_ms: u64,
+    now_mono_ms: u64,
+}
+
+thread_local! {
+    static ARMED: RefCell<Option<Mint>> = const { RefCell::new(None) };
+}
+
+/// Disarms on every exit, including unwinding, so a mint never outlives its transfer.
+struct Disarm;
+
+impl Drop for Disarm {
+    fn drop(&mut self) {
+        ARMED.with(|slot| slot.borrow_mut().take());
+    }
+}
+
+/// Runs `transfer` with one grant mint armed from `held` on this thread. The guard stays
+/// borrowed (and therefore held) for the whole call.
+pub(super) fn armed<R>(
+    held: &ReleaseCommitGuard<'_>,
+    registry: &Arc<GrantRegistry>,
+    now_mono_ms: u64,
+    transfer: impl FnOnce() -> R,
+) -> R {
+    let mint = Mint {
+        registry: Arc::clone(registry),
+        activation_digest: held.proof.activation_digest,
+        receipts_expire_mono_ms: held.receipts_expire_mono_ms(u64::MAX),
+        now_mono_ms,
+    };
+    ARMED.with(|slot| *slot.borrow_mut() = Some(mint));
+    let _disarm = Disarm;
+    transfer()
+}
+
+/// Spends the armed mint of the current transfer for one guest grant bound to `boot` (also
+/// its operation), or refuses when no transfer is armed on this thread.
+pub(crate) fn issue_armed(boot: [u8; 16], kind: GrantKind, by_mono_ms: u64) -> Option<EffectGrant> {
+    let mint = ARMED.with(|slot| slot.borrow_mut().take())?;
+    mint.registry.issue(
+        GrantRequest {
+            boot,
+            operation: boot,
+            kind,
+            activation_digest: mint.activation_digest,
+            by_mono_ms,
+            receipts_expire_mono_ms: mint.receipts_expire_mono_ms,
+        },
+        mint.now_mono_ms,
+    )
 }
 
 /// One operation-scoped public effect grant. Fields are private: only

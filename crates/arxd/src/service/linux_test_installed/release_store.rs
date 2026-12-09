@@ -8,19 +8,15 @@
 //! recoverable activation preimage/intent with distinct nonce uses, and
 //! durable inverse phases. Historic `active` rows with insufficient
 //! provenance are held: they never publish, and every historic nonce is
-//! carried into the v2 one-use table so it stays spent. The live release gate migrates on open
-//! and spends every activation and revoke nonce here; the preparation, receipt-pair and phase
-//! journal compile under test until the staged qualification route consumes a preparation.
+//! carried into the v2 one-use table so it stays spent. The live release gate migrates on open,
+//! records each staged qualification's provenance ([`record_provenance`]) in the qualification
+//! commit, and journals every activation's intent and inverse phases (`inverse.rs`), which the
+//! startup reconciler (`reconcile.rs`) reads back default-closed.
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
 use super::release::LH02_SECCOMP_DIGEST;
-#[cfg(test)]
-use anyhow::bail;
-use anyhow::{Result, ensure};
-#[cfg(test)]
-use rusqlite::OptionalExtension;
-use rusqlite::{Connection, params};
+use anyhow::{Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
 #[cfg(test)]
 use sha2::{Digest, Sha256};
 
@@ -168,7 +164,6 @@ pub(crate) fn source_revision(commit: &str) -> Result<[u8; 32]> {
         .into())
 }
 
-#[cfg(test)]
 /// The fixed private preparation marker, as consumed.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Preparation {
@@ -210,7 +205,6 @@ pub(super) fn spend_nonce(
     })
 }
 
-#[cfg(test)]
 /// One-use consumption by insert-unique; a deadline at equality is expired.
 pub(crate) fn consume_preparation(
     tx: &Connection,
@@ -249,7 +243,6 @@ pub(crate) fn consume_preparation(
     Ok(Consumed::Fresh)
 }
 
-#[cfg(test)]
 /// One producer receipt with its original event times.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Receipt {
@@ -267,7 +260,6 @@ pub(crate) struct Receipt {
     pub(crate) expires: (i64, i64),
 }
 
-#[cfg(test)]
 /// Insert both receipts for one consumed preparation; the caller commits
 /// both-or-neither. `lh02` must carry the pinned qualifier policy digest.
 pub(crate) fn record_receipt_pair(
@@ -306,7 +298,6 @@ pub(crate) fn record_receipt_pair(
     Ok(())
 }
 
-#[cfg(test)]
 /// Exact inactive public preimage observed before activation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Preimage {
@@ -314,7 +305,6 @@ pub(crate) enum Preimage {
     Disabled([u8; 32]),
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ActivationIntent {
     pub(crate) activation_digest: [u8; 32],
@@ -328,7 +318,6 @@ pub(crate) struct ActivationIntent {
     pub(crate) receipts: ([u8; 16], [u8; 16]),
 }
 
-#[cfg(test)]
 /// Durable activation and inverse phases.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Phase {
@@ -341,9 +330,8 @@ pub(crate) enum Phase {
     Unconfirmed,
 }
 
-#[cfg(test)]
 impl Phase {
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Intent => "intent",
             Self::Committed => "committed",
@@ -382,7 +370,6 @@ impl Phase {
     }
 }
 
-#[cfg(test)]
 /// Journal the preimage/intent and spend the activation nonce atomically.
 /// Refuses a held historic digest, a second unsettled transaction and
 /// receipts not paired under this transaction's preparation.
@@ -448,7 +435,6 @@ pub(crate) fn journal_activation(
     Ok(Consumed::Fresh)
 }
 
-#[cfg(test)]
 /// Compare-and-set one durable phase transition.
 pub(crate) fn advance_phase(
     tx: &Connection,
@@ -465,7 +451,6 @@ pub(crate) fn advance_phase(
     )? == 1)
 }
 
-#[cfg(test)]
 pub(crate) fn load_phase(db: &Connection, digest: [u8; 32]) -> Result<Option<Phase>> {
     db.query_row(
         "SELECT phase FROM release_activation_intent_v2 WHERE activation_digest=?1",
@@ -475,6 +460,41 @@ pub(crate) fn load_phase(db: &Connection, digest: [u8; 32]) -> Result<Option<Pha
     .optional()?
     .map(|p| Phase::parse(&p))
     .transpose()
+}
+
+/// The v2 provenance of one staged qualification: its consumed preparation and receipt pair.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Provenance {
+    pub(crate) preparation: Preparation,
+    pub(crate) lh02: Receipt,
+    pub(crate) lh03: Receipt,
+}
+
+/// In the qualification commit's transaction: spends the one-use preparation (a replay or an
+/// expired preparation refuses), retires the settled previous pair, and pairs both receipts
+/// under the preparation. An unsettled activation intent refuses re-qualification.
+pub(crate) fn record_provenance(
+    tx: &Connection,
+    p: &Provenance,
+    now_utc_ms: i64,
+    now_monotonic_ms: i64,
+) -> Result<()> {
+    let unsettled: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM release_activation_intent_v2 WHERE phase<>'restored')",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(!unsettled, "an activation intent is unsettled");
+    let fresh = consume_preparation(tx, &p.preparation, now_utc_ms, now_monotonic_ms)?;
+    ensure!(fresh == Consumed::Fresh, "preparation already consumed");
+    // Settled intents keep their spent nonces in `release_nonce_use_v2`; only their receipt
+    // references go, so the single current pair can be replaced.
+    tx.execute(
+        "DELETE FROM release_activation_intent_v2 WHERE phase='restored'",
+        [],
+    )?;
+    tx.execute("DELETE FROM release_receipt_v2", [])?;
+    record_receipt_pair(tx, p.preparation.nonce, &p.lh02, &p.lh03)
 }
 
 #[cfg(test)]
