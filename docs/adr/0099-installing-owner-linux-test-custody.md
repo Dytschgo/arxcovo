@@ -11,7 +11,9 @@ Amended by [ADR 0100](0100-linux-test-v1-composition-and-userspace-producers.md)
 > `owner_custody.rs`. It uses only the service's own immutable
 > `owner-enrollment.v1` and a live `SO_PEERCRED` check on the accepted actor
 > socket. It runs after `route.accept()` and before any qualify, create or
-> guest-birth request is served. `owner_custody/native/*` stays unchanged, and
+> guest-birth request is served. Its only caller is the `pub(crate)`
+> `ServiceLedger::attested`, and the scope never leaves `crate::vm`.
+> `owner_custody/native/*` stays unchanged, and
 > the authority-fence probes and census are extended. The service–actor route
 > gains bounded `Produce` and `Media` verbs for guest producers and media.
 > See ADR 0100 Decisions 2–4.
