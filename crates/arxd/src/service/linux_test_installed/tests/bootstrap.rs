@@ -2,15 +2,19 @@
 //! copy of the installed layout (owner = the test user, so no root is required).
 #![forbid(unsafe_code)]
 
-use super::*;
+use super::native::{Handoff, Refusal, consume};
+use crate::vm::{BOOTSTRAP_HANDOFF_MAX, bootstrap_handoff_name};
 use rustix::{
     net::{AddressFamily, SocketFlags, SocketType, socketpair, sockopt},
-    process::getpid,
+    process::{getgid, getpid, getuid},
 };
 use std::{
     io::Write as _,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-    path::PathBuf,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    },
+    path::{Path, PathBuf},
 };
 
 struct Fixture {

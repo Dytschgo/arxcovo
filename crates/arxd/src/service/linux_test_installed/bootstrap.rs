@@ -226,11 +226,17 @@ pub(crate) mod native {
         }
         Ok(bytes)
     }
-
-    #[cfg(test)]
-    #[path = "../../tests/bootstrap.rs"]
-    mod tests;
 }
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[path = "tests/bootstrap.rs"]
+mod native_tests;
 
 #[cfg(test)]
 mod tests {
