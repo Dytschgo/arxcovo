@@ -4,7 +4,10 @@ use super::{Stdio, ptr_of, wide};
 use crate::{
     security::vm_acl,
     vm::{runtime::NativeRefusal, selection_epoch::Invalidation},
-    win32::{SidRef, current_process_token, equal_sid, last_error, owned, succeeded, token_data},
+    win32::{
+        LocalSecurity, SidRef, TokenUserBuffer, active_console_session_id, current_process_token,
+        equal_sid, is_well_known_sid, last_error, owned, sid_bytes, succeeded, token_data,
+    },
 };
 use std::{
     io,
@@ -12,21 +15,21 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_NO_TOKEN, FILETIME, LUID, LocalFree},
+    Foundation::{ERROR_NO_TOKEN, FILETIME, LUID},
     Security::{
         ACL, ACL_REVISION, AddAccessAllowedAce, AddAccessDeniedAce,
-        Authentication::Identity::{LsaFreeReturnBuffer, LsaGetLogonSessionData},
-        Authorization::ConvertStringSidToSidW,
-        CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, EqualSid, GetLengthSid, InitializeAcl,
-        InitializeSecurityDescriptor, IsTokenRestricted, IsValidSid, IsWellKnownSid,
-        LUID_AND_ATTRIBUTES, LookupAccountNameW, LookupPrivilegeNameW, PSID, SE_PRIVILEGE_ENABLED,
-        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SID_AND_ATTRIBUTES, SetSecurityDescriptorDacl,
-        SetTokenInformation, SidTypeUser, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
-        TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_ELEVATION_TYPE, TOKEN_GROUPS,
-        TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER,
-        TokenDefaultDacl, TokenElevation, TokenElevationType, TokenElevationTypeDefault,
-        TokenElevationTypeLimited, TokenGroups, TokenIntegrityLevel, TokenLogonSid, TokenPrimary,
-        TokenPrivileges, TokenRestrictedSids, TokenSessionId, TokenStatistics, TokenUser,
+        Authentication::Identity::{
+            LsaFreeReturnBuffer, LsaGetLogonSessionData, SECURITY_LOGON_SESSION_DATA,
+        },
+        CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, EqualSid, InitializeAcl,
+        InitializeSecurityDescriptor, IsTokenRestricted, LUID_AND_ATTRIBUTES, LookupAccountNameW,
+        LookupPrivilegeNameW, PSID, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+        SID_AND_ATTRIBUTES, SetSecurityDescriptorDacl, SetTokenInformation, SidTypeUser,
+        TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE,
+        TOKEN_ELEVATION_TYPE, TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_STATISTICS,
+        TOKEN_TYPE, TokenDefaultDacl, TokenElevation, TokenElevationType,
+        TokenElevationTypeDefault, TokenElevationTypeLimited, TokenGroups, TokenLogonSid,
+        TokenPrimary, TokenPrivileges, TokenRestrictedSids, TokenSessionId, TokenStatistics,
         WRITE_RESTRICTED, WinBuiltinAdministratorsSid, WinBuiltinHyperVAdminsSid,
         WinLocalSystemSid, WinMediumLabelSid,
     },
@@ -37,15 +40,17 @@ use windows_sys::Win32::{
     System::{
         RemoteDesktop::{
             WTS_SESSIONSTATE_UNLOCK, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory,
-            WTSGetActiveConsoleSessionId, WTSINFOEX_LEVEL1_W, WTSINFOEXW, WTSListen,
-            WTSQuerySessionInformationW, WTSSessionInfoEx,
+            WTSINFOEX_LEVEL1_W, WTSINFOEXW, WTSListen, WTSQuerySessionInformationW,
+            WTSSessionInfoEx,
         },
         SystemInformation::{ComputerNameNetBIOS, GetComputerNameExW, GetSystemTimeAsFileTime},
         Threading::{GetCurrentThread, OpenThreadToken},
     },
 };
 
-pub(super) struct LocalSid(pub(super) PSID);
+/// A parsed SID. `.0` is the address of the `ConvertStringSidToSidW`
+/// allocation that the private `LocalSecurity` owns and frees once on drop.
+pub(super) struct LocalSid(pub(super) PSID, LocalSecurity);
 
 // A LocalAlloc SID has no thread affinity. This owner exposes the retained
 // address only to read-only SID operations and frees it on exclusive drop.
@@ -54,25 +59,14 @@ unsafe impl Sync for LocalSid {}
 
 impl LocalSid {
     pub(super) fn parse(text: &str) -> io::Result<Self> {
-        let mut sid = null_mut();
-        // The returned SID is owned by the caller and uses LocalFree.
-        succeeded(unsafe { ConvertStringSidToSidW(wide(text).as_ptr(), &raw mut sid) })?;
-        Ok(Self(sid))
+        let owner = LocalSecurity::sid(text)?;
+        Ok(Self(owner.as_ptr().cast(), owner))
     }
-}
 
-impl LocalSid {
     pub(super) fn view(&self) -> SidRef<'_> {
-        // SAFETY: this value owns the `ConvertStringSidToSidW` allocation
-        // until drop.
-        unsafe { SidRef::from_raw(self.0) }
-    }
-}
-
-impl Drop for LocalSid {
-    fn drop(&mut self) {
-        // ConvertStringSidToSidW allocated this SID.
-        unsafe { LocalFree(self.0) };
+        // SAFETY: `self.1` owns the `ConvertStringSidToSidW` allocation at
+        // `self.1.as_ptr()` until drop, and the view borrows `self`.
+        unsafe { SidRef::from_raw(self.1.as_ptr().cast()) }
     }
 }
 
@@ -83,17 +77,18 @@ pub(super) struct Identity {
 }
 
 impl Identity {
+    /// The single `TokenLogonSid` group SID. A buffer without a group, which
+    /// construction refuses, yields a null view that equals no SID.
     pub(super) fn logon_sid(&self) -> SidRef<'_> {
-        // SAFETY: constructed only after verifying TokenLogonSid returned one
-        // group, and `self.logon` owns that buffer.
-        unsafe {
-            let sid = (*self.logon.as_ptr().cast::<TOKEN_GROUPS>()).Groups[0].Sid;
-            SidRef::from_raw(sid)
-        }
+        token_entries(&self.logon)
+            .ok()
+            .and_then(<[SID_AND_ATTRIBUTES]>::first)
+            .map_or_else(SidRef::null, entry_sid)
     }
 
     pub(super) fn same_logon(&self, other: &Self) -> bool {
-        // Both SIDs remain backed by the token query allocations.
+        // Both SIDs remain backed by the token query allocations. A null view
+        // equals nothing.
         let same_sid = equal_sid(self.logon_sid(), other.logon_sid()) != 0;
         same_sid
             && self.session == other.session
@@ -130,14 +125,10 @@ impl TokenMode {
             | SE_GROUP_LOGON_ID)
             .cast_unsigned();
         entries.iter().all(|entry| {
-            // These group SIDs come from the bounded token information query.
-            let (admin, hyperv, system) = unsafe {
-                (
-                    IsWellKnownSid(entry.Sid, WinBuiltinAdministratorsSid) != 0,
-                    IsWellKnownSid(entry.Sid, WinBuiltinHyperVAdminsSid) != 0,
-                    IsWellKnownSid(entry.Sid, WinLocalSystemSid) != 0,
-                )
-            };
+            let sid = entry_sid(entry);
+            let admin = is_well_known_sid(sid, WinBuiltinAdministratorsSid);
+            let hyperv = is_well_known_sid(sid, WinBuiltinHyperVAdminsSid);
+            let system = is_well_known_sid(sid, WinLocalSystemSid);
             !system
                 && (self == Self::Dedicated || entry.Attributes & !allowed == 0)
                 && (!(admin || hyperv)
@@ -171,20 +162,28 @@ pub(super) fn token_entries(groups: &[usize]) -> io::Result<&[SID_AND_ATTRIBUTES
     }
 }
 
+/// The SID of one group entry, borrowed no longer than the entry.
+///
+/// Every `SID_AND_ATTRIBUTES` this module's group checks read comes from
+/// [`token_entries`] over a live token-information buffer, whose SIDs lie
+/// inside that same buffer, or from a test fixture whose `LocalSid` owners
+/// outlive the slice. This is the one place that trust is stated.
+fn entry_sid(entry: &SID_AND_ATTRIBUTES) -> SidRef<'_> {
+    // SAFETY: as documented above, the entry's SID stays valid while the
+    // entry is borrowed. A null SID stays a null view, which every
+    // `crate::win32` SID helper refuses without calling Win32.
+    unsafe { SidRef::from_raw(entry.Sid) }
+}
+
 /// An owned copy of every group SID and its exact attribute mask.
 pub(super) fn captured_groups(entries: &[SID_AND_ATTRIBUTES]) -> io::Result<Vec<(Vec<u8>, u32)>> {
     entries
         .iter()
         .map(|entry| {
             // Each SID is checked for validity before its length is trusted.
-            unsafe {
-                if IsValidSid(entry.Sid) == 0 {
-                    return Err(io::Error::other("invalid token group SID"));
-                }
-                let len = GetLengthSid(entry.Sid) as usize;
-                let bytes = std::slice::from_raw_parts(entry.Sid.cast::<u8>(), len).to_vec();
-                Ok((bytes, entry.Attributes))
-            }
+            let bytes = sid_bytes(entry_sid(entry))
+                .ok_or_else(|| io::Error::other("invalid token group SID"))?;
+            Ok((bytes.to_vec(), entry.Attributes))
         })
         .collect()
 }
@@ -292,8 +291,8 @@ pub(super) fn inspect_token_identity_typed(
     mode: TokenMode,
     require_active_console: bool,
 ) -> Result<Identity, TokenCheckError> {
-    let user = token_data(token, TokenUser).map_err(TokenCheckError::Io)?;
-    let integrity = token_data(token, TokenIntegrityLevel).map_err(TokenCheckError::Io)?;
+    let user = TokenUserBuffer::query(token).map_err(TokenCheckError::Io)?;
+    let integrity = TokenUserBuffer::query_integrity(token).map_err(TokenCheckError::Io)?;
     let elevation = token_data(token, TokenElevation).map_err(TokenCheckError::Io)?;
     let elevation_kind = token_data(token, TokenElevationType).map_err(TokenCheckError::Io)?;
     let session = u32::try_from(token_data(token, TokenSessionId).map_err(TokenCheckError::Io)?[0])
@@ -307,7 +306,7 @@ pub(super) fn inspect_token_identity_typed(
         // in the write restriction list, as supplied to CreateRestrictedToken.
         let entries = token_entries(&restrictions).map_err(TokenCheckError::Io)?;
         let exact = match entries {
-            [entry] => (unsafe { EqualSid(entry.Sid, account.0) }) != 0,
+            [entry] => equal_sid(entry_sid(entry), account.view()) != 0,
             _ => false,
         };
         if !exact {
@@ -316,58 +315,117 @@ pub(super) fn inspect_token_identity_typed(
             ));
         }
     }
-    // These are the documented layouts of the respective token information
-    // classes, and each kernel-returned SID stays within its backing buffer.
+    // Each SID view stays within the query buffer that returned it.
+    let actual_user = user.sid();
+    let stats = token_statistics(&stats).map_err(TokenCheckError::Io)?;
+    let entries = token_entries(&groups).map_err(TokenCheckError::Io)?;
+    if is_well_known_sid(actual_user, WinLocalSystemSid)
+        || equal_sid(actual_user, account.view()) == 0
+        || !is_well_known_sid(integrity.sid(), WinMediumLabelSid)
+        || elevation[0] != 0
+        || !i32::try_from(elevation_kind[0])
+            .ok()
+            .is_some_and(|kind| mode.accepts_elevation(kind))
+        || session == 0
+        || stats.token_type != TokenPrimary
+        || token_restricted(token) != restricted
+        || token_entries(&logon).map_err(TokenCheckError::Io)?.len() != 1
+        || !mode.accepts_groups(entries)
+    {
+        return Err(TokenCheckError::Mismatch("unqualified VM token"));
+    }
+    if !interactive_logon(&stats.authentication, actual_user, session)
+        .map_err(TokenCheckError::Io)?
+    {
+        return Err(TokenCheckError::Mismatch("unqualified VM logon"));
+    }
+    verify_privileges_typed(token, restricted && mode == TokenMode::CurrentUser)?;
+    if require_active_console
+        && mode == TokenMode::CurrentUser
+        && active_console_session_id() != session
+    {
+        return Err(TokenCheckError::ConsoleInactive);
+    }
+    Ok(Identity {
+        logon,
+        authentication: stats.authentication,
+        session,
+    })
+}
+
+/// `IsTokenRestricted`: whether the token carries a restricting SID list.
+fn token_restricted(token: &OwnedHandle) -> bool {
+    // SAFETY: the token handle is borrowed for the call and not retained.
+    unsafe { IsTokenRestricted(token.as_raw_handle()) != 0 }
+}
+
+/// The `TOKEN_STATISTICS` fields the VM policy reads.
+#[derive(Clone, Copy)]
+pub(super) struct TokenStats {
+    pub(super) authentication: LUID,
+    pub(super) token_type: TOKEN_TYPE,
+}
+
+/// Four native-endian bytes at `offset` of an aligned token query buffer.
+fn ne_u32(data: &[usize], offset: usize) -> Option<u32> {
+    let mut bytes = data
+        .iter()
+        .copied()
+        .flat_map(usize::to_ne_bytes)
+        .skip(offset);
+    Some(u32::from_ne_bytes([
+        bytes.next()?,
+        bytes.next()?,
+        bytes.next()?,
+        bytes.next()?,
+    ]))
+}
+
+/// Decode `TokenStatistics` query bytes without a typed dereference. A buffer
+/// shorter than one `TOKEN_STATISTICS` is refused.
+pub(super) fn token_statistics(data: &[usize]) -> io::Result<TokenStats> {
+    use std::mem::offset_of;
+    if size_of_val(data) < size_of::<TOKEN_STATISTICS>() {
+        return Err(io::Error::other("invalid token statistics buffer"));
+    }
+    let field = |offset| ne_u32(data, offset).expect("validated TOKEN_STATISTICS length");
+    Ok(TokenStats {
+        authentication: LUID {
+            LowPart: field(offset_of!(TOKEN_STATISTICS, AuthenticationId.LowPart)),
+            HighPart: field(offset_of!(TOKEN_STATISTICS, AuthenticationId.HighPart)).cast_signed(),
+        },
+        token_type: field(offset_of!(TOKEN_STATISTICS, TokenType)).cast_signed(),
+    })
+}
+
+/// One `LsaGetLogonSessionData` record, released exactly once on drop.
+struct LogonSessionData(*mut SECURITY_LOGON_SESSION_DATA);
+
+impl Drop for LogonSessionData {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: the LSA allocated this record, and only this owner frees it.
+            unsafe { LsaFreeReturnBuffer(self.0.cast()) };
+        }
+    }
+}
+
+/// Whether the logon session `luid` is an interactive logon of `user` in
+/// `session`. An LSA failure or empty result is an error, not a mismatch.
+fn interactive_logon(luid: &LUID, user: SidRef<'_>, session: u32) -> io::Result<bool> {
+    let mut record = LogonSessionData(null_mut());
+    // SAFETY: the LUID and out pointer live through the call, and the guard
+    // releases any returned record. A successful call returned one complete
+    // record whose SID stays valid until the guard drops after this block.
     unsafe {
-        let actual_user = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-        let integrity = (*integrity.as_ptr().cast::<TOKEN_MANDATORY_LABEL>())
-            .Label
-            .Sid;
-        let stats = &*stats.as_ptr().cast::<TOKEN_STATISTICS>();
-        let entries = token_entries(&groups).map_err(TokenCheckError::Io)?;
-        if IsWellKnownSid(actual_user, WinLocalSystemSid) != 0
-            || EqualSid(actual_user, account.0) == 0
-            || IsWellKnownSid(integrity, WinMediumLabelSid) == 0
-            || elevation[0] != 0
-            || !i32::try_from(elevation_kind[0])
-                .ok()
-                .is_some_and(|kind| mode.accepts_elevation(kind))
-            || session == 0
-            || stats.TokenType != TokenPrimary
-            || (IsTokenRestricted(token.as_raw_handle()) != 0) != restricted
-            || token_entries(&logon).map_err(TokenCheckError::Io)?.len() != 1
-            || !mode.accepts_groups(entries)
-        {
-            return Err(TokenCheckError::Mismatch("unqualified VM token"));
+        if LsaGetLogonSessionData(luid, &raw mut record.0) != 0 || record.0.is_null() {
+            return Err(io::Error::other("unavailable logon session"));
         }
-        let mut data = null_mut();
-        if LsaGetLogonSessionData(&raw const stats.AuthenticationId, &raw mut data) != 0
-            || data.is_null()
-        {
-            return Err(TokenCheckError::Io(io::Error::other(
-                "unavailable logon session",
-            )));
-        }
-        let local = !(*data).Sid.is_null()
-            && EqualSid((*data).Sid, actual_user) != 0
-            && (*data).Session == session
-            && (*data).LogonType == 2; // SECURITY_LOGON_TYPE::Interactive
-        LsaFreeReturnBuffer(data.cast());
-        if !local {
-            return Err(TokenCheckError::Mismatch("unqualified VM logon"));
-        }
-        verify_privileges_typed(token, restricted && mode == TokenMode::CurrentUser)?;
-        if require_active_console
-            && mode == TokenMode::CurrentUser
-            && WTSGetActiveConsoleSessionId() != session
-        {
-            return Err(TokenCheckError::ConsoleInactive);
-        }
-        Ok(Identity {
-            logon,
-            authentication: stats.AuthenticationId,
-            session,
-        })
+        let data = &*record.0;
+        Ok(!data.Sid.is_null()
+            && equal_sid(SidRef::from_raw(data.Sid), user) != 0
+            && data.Session == session
+            && data.LogonType == 2) // SECURITY_LOGON_TYPE::Interactive
     }
 }
 
@@ -483,8 +541,7 @@ impl VmToken {
         let logon = token_data(&token, TokenLogonSid).unwrap();
         assert_eq!(token_entries(&logon).unwrap().len(), 1);
         let stats = token_data(&token, TokenStatistics).unwrap();
-        let authentication =
-            unsafe { (*stats.as_ptr().cast::<TOKEN_STATISTICS>()).AuthenticationId };
+        let authentication = token_statistics(&stats).unwrap().authentication;
         let session = u32::try_from(token_data(&token, TokenSessionId).unwrap()[0]).unwrap();
         Self {
             token,
@@ -551,14 +608,9 @@ impl VmToken {
         }
         let mut hash = Sha256::new();
         hash.update(b"arx-vm-execution-profile-v1/current_user");
-        for sid in [self.account.0, self.identity.logon_sid().as_ptr()] {
+        for sid in [self.account.view(), self.identity.logon_sid()] {
             // Both SIDs are retained by the validated token snapshot.
-            let sid = unsafe {
-                if IsValidSid(sid) == 0 {
-                    return Err(io::Error::other("invalid profile SID"));
-                }
-                std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize)
-            };
+            let sid = sid_bytes(sid).ok_or_else(|| io::Error::other("invalid profile SID"))?;
             let sid_len =
                 u8::try_from(sid.len()).map_err(|_| io::Error::other("invalid profile SID"))?;
             hash.update([sid_len]);
@@ -718,13 +770,15 @@ pub(super) fn wts_session(id: u32) -> Option<WTSINFOEX_LEVEL1_W> {
     if ok == 0 || buffer.0.is_null() || (size as usize) < size_of::<WTSINFOEXW>() {
         return None;
     }
-    // The API returns WTSINFOEXW bytes and the level identifies the active union member.
-    let raw = unsafe { buffer.0.cast::<WTSINFOEXW>().read_unaligned() };
-    if raw.Level != 1 {
-        return None;
-    }
-    // Level 1 selects precisely this union member.
-    Some(unsafe { raw.Data.WTSInfoExLevel1 })
+    // SAFETY: the API returned at least one WTSINFOEXW of bytes in this
+    // allocation. Every union member is plain integer data, so its bytes read
+    // as the level-1 member are initialized; they are kept only when `Level`
+    // names that member.
+    let (level, info) = unsafe {
+        let raw = buffer.0.cast::<WTSINFOEXW>().read_unaligned();
+        (raw.Level, raw.Data.WTSInfoExLevel1)
+    };
+    (level == 1).then_some(info)
 }
 
 pub(super) fn wts_owner_idle(owner: &LocalSid) -> Result<bool, NativeRefusal> {
@@ -900,6 +954,133 @@ mod tests {
             entries,
             [(5, -1, SE_PRIVILEGE_ENABLED), (9, 3, 0x8000_0000)]
         );
+    }
+
+    #[test]
+    fn local_sid_owns_its_allocation_and_refuses_bad_text() {
+        let system = LocalSid::parse("S-1-5-18").unwrap();
+        let again = LocalSid::parse("S-1-5-18").unwrap();
+        let users = LocalSid::parse("S-1-5-32-545").unwrap();
+        assert_eq!(system.0, system.view().as_ptr());
+        assert_ne!(system.0, again.0);
+        assert_ne!(equal_sid(system.view(), again.view()), 0);
+        assert_eq!(equal_sid(system.view(), users.view()), 0);
+        assert!(is_well_known_sid(system.view(), WinLocalSystemSid));
+        assert!(LocalSid::parse("not-a-sid").is_err());
+        assert!(LocalSid::parse("").is_err());
+        // Each owner frees only its own allocation.
+        drop(system);
+        assert_eq!(sid_bytes(again.view()).map(<[u8]>::len), Some(12));
+    }
+
+    #[test]
+    fn token_statistics_decode_fields_and_refuse_short_buffers() {
+        use std::mem::offset_of;
+        let mut fields = vec![0u32; size_of::<TOKEN_STATISTICS>() / size_of::<u32>()];
+        fields[offset_of!(TOKEN_STATISTICS, AuthenticationId.LowPart) / 4] = 0x3e7;
+        fields[offset_of!(TOKEN_STATISTICS, AuthenticationId.HighPart) / 4] = u32::MAX;
+        fields[offset_of!(TOKEN_STATISTICS, TokenType) / 4] = 2;
+        let stats = token_statistics(&privilege_words(&fields)).unwrap();
+        assert_eq!(stats.authentication.LowPart, 0x3e7);
+        assert_eq!(stats.authentication.HighPart, -1);
+        assert_eq!(stats.token_type, 2);
+        let short = privilege_words(&fields[..fields.len() - 2]);
+        assert!(token_statistics(&short).is_err());
+        assert!(token_statistics(&[]).is_err());
+        assert_eq!(ne_u32(&[usize::MAX], size_of::<usize>() - 3), None);
+        assert_eq!(
+            ne_u32(&[usize::MAX], size_of::<usize>() - 4),
+            Some(u32::MAX)
+        );
+
+        let token = current_process_token(TOKEN_QUERY).unwrap();
+        let live = token_statistics(&token_data(&token, TokenStatistics).unwrap()).unwrap();
+        assert_eq!(live.token_type, TokenPrimary);
+        assert!(live.authentication.LowPart != 0 || live.authentication.HighPart != 0);
+        assert!(!token_restricted(&token));
+    }
+
+    #[test]
+    fn captured_groups_copy_valid_sids_and_refuse_null_or_invalid_ones() {
+        let users = LocalSid::parse("S-1-5-32-545").unwrap();
+        let valid = SID_AND_ATTRIBUTES {
+            Sid: users.0,
+            Attributes: 7,
+        };
+        let captured = captured_groups(&[valid]).unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].1, 7);
+        assert_eq!(Some(captured[0].0.as_slice()), sid_bytes(users.view()));
+        let null = SID_AND_ATTRIBUTES {
+            Sid: null_mut(),
+            Attributes: 0,
+        };
+        assert!(captured_groups(&[valid, null]).is_err());
+        // Revision 0 is not a SID, so its length is never trusted.
+        let mut zeroed = [0usize; 4];
+        let invalid = SID_AND_ATTRIBUTES {
+            Sid: zeroed.as_mut_ptr().cast(),
+            Attributes: 0,
+        };
+        assert!(captured_groups(&[invalid]).is_err());
+        // The shared well-known check still refuses a SYSTEM group outright.
+        let system = LocalSid::parse("S-1-5-18").unwrap();
+        let system_group = SID_AND_ATTRIBUTES {
+            Sid: system.0,
+            Attributes: 7,
+        };
+        for mode in [TokenMode::Dedicated, TokenMode::CurrentUser] {
+            assert!(mode.accepts_groups(&[valid]));
+            assert!(!mode.accepts_groups(&[valid, system_group]));
+        }
+    }
+
+    #[test]
+    fn malformed_logon_buffers_view_no_sid_and_never_match() {
+        let token = current_process_token(TOKEN_QUERY).unwrap();
+        let logon = token_data(&token, TokenLogonSid).unwrap();
+        let identity = |logon: Vec<usize>| Identity {
+            logon,
+            authentication: LUID::default(),
+            session: 1,
+        };
+        let live = identity(logon);
+        assert!(!live.logon_sid().is_null());
+        assert!(live.same_logon(&identity(live.logon.clone())));
+        for malformed in [Vec::new(), vec![0]] {
+            let broken = identity(malformed);
+            assert!(broken.logon_sid().is_null());
+            assert!(!broken.same_logon(&live));
+            assert!(!live.same_logon(&broken));
+            assert!(!broken.same_logon(&identity(Vec::new())));
+        }
+    }
+
+    #[test]
+    fn logon_session_query_refuses_unknown_sessions_and_other_users() {
+        let unknown = interactive_logon(&LUID::default(), SidRef::null(), 1).unwrap_err();
+        assert_eq!(unknown.to_string(), "unavailable logon session");
+        let token = current_process_token(TOKEN_QUERY).unwrap();
+        let stats = token_statistics(&token_data(&token, TokenStatistics).unwrap()).unwrap();
+        let session = u32::try_from(token_data(&token, TokenSessionId).unwrap()[0]).unwrap();
+        let stranger = LocalSid::parse("S-1-5-21-1-2-3-1001").unwrap();
+        assert!(!interactive_logon(&stats.authentication, stranger.view(), session).unwrap());
+        assert!(!interactive_logon(&stats.authentication, SidRef::null(), session).unwrap());
+        let user = TokenUserBuffer::query(&token).unwrap();
+        assert!(!interactive_logon(&stats.authentication, user.sid(), u32::MAX).unwrap());
+    }
+
+    #[test]
+    fn wts_session_reads_the_level_one_record_of_a_live_session_only() {
+        let token = current_process_token(TOKEN_QUERY).unwrap();
+        let session = u32::try_from(token_data(&token, TokenSessionId).unwrap()[0]).unwrap();
+        let info = wts_session(session).expect("own WTS session");
+        assert_eq!(info.SessionId, session);
+        // `u32::MAX` is `WTS_CURRENT_SESSION`, which names the same session.
+        let current = wts_session(u32::MAX).expect("current WTS session");
+        assert_eq!(current.SessionId, session);
+        assert_eq!(current.UserName, info.UserName);
+        assert!(wts_session(0x7fff_fff0).is_none());
     }
 
     #[test]
