@@ -391,22 +391,25 @@ impl<J: JournalAuthority> InstalledQualification<J> {
 }
 
 type Qualify =
-    Box<dyn FnOnce(&Arc<dyn ActorRpc>, WireScope, &Path, Instant) -> Result<(), Error> + Send>;
+    Arc<dyn Fn(&Arc<dyn ActorRpc>, WireScope, &Path, Instant) -> Result<(), Error> + Send + Sync>;
 
 /// The service's qualifier inputs: its own journal permit (whose protected writer is the
 /// installed storage writer) and the paused-qualifier plan from the held asset anchors. Both
-/// are composed by the caller (F-3e); the route never invents either.
+/// are composed by the caller (F-3e); the route never invents either. Cloning shares them, so
+/// a retried qualification starts over with a fresh permit and plan.
+#[derive(Clone)]
 pub(crate) struct QualifierInputs(Qualify);
 
 impl QualifierInputs {
-    /// `plan` is read only after the journal opens, at qualification time.
-    pub(in crate::vm) fn new<J, P>(journal: J, plan: P) -> Self
+    /// Each attempt opens `journal()` afresh and reads `plan()` only after the journal opens.
+    pub(in crate::vm) fn new<J, F, P>(journal: F, plan: P) -> Self
     where
-        J: JournalAuthority + Send + 'static,
-        P: FnOnce() -> Result<Plan, Error> + Send + 'static,
+        J: JournalAuthority + 'static,
+        F: Fn() -> J + Send + Sync + 'static,
+        P: Fn() -> Result<Plan, Error> + Send + Sync + 'static,
     {
-        Self(Box::new(move |rpc, scope, directory, cutoff| {
-            let mut run = InstalledQualification::open(rpc, scope, journal, directory, 1)?;
+        Self(Arc::new(move |rpc, scope, directory, cutoff| {
+            let mut run = InstalledQualification::open(rpc, scope, journal(), directory, 1)?;
             run.qualify(plan()?, cutoff)
         }))
     }
@@ -415,7 +418,7 @@ impl QualifierInputs {
     /// writer's (F-3e) and the plan comes from the held asset anchors (F-3e); both refuse, so
     /// no attempt opens and nothing is spawned.
     pub(crate) fn uncomposed() -> Self {
-        Self::new(UncomposedPermit, || Err(Error::Invalid))
+        Self::new(|| UncomposedPermit, || Err(Error::Invalid))
     }
 }
 

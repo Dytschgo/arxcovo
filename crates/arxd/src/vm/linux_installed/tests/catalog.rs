@@ -1,11 +1,13 @@
 //! Sealed golden readback: absent, empty, mismatched or aliased rows refuse; nothing is seeded.
+//! Publication goes through `seal_template` and binds only an identical read-back row.
 #![forbid(unsafe_code)]
 
 use super::*;
 use crate::vm::{
-    ArtifactSlot,
+    ArtifactSlot, DiskClaim,
     paths::{ArtifactPin, FileIdentity},
 };
+use std::cell::Cell;
 
 struct Rows {
     recipe: Option<String>,
@@ -136,4 +138,134 @@ fn absent_empty_or_mismatched_catalog_rows_refuse() {
         ..scope()
     };
     assert!(CatalogBinding::read_back(&rows(), &unscoped, "ubuntu-web").is_err());
+}
+
+/// A controller stand-in: counts `seal_template` calls, answers each with `answer`, and reads
+/// back `rows` afterwards.
+struct Publisher {
+    rows: Rows,
+    answer: std::result::Result<(), Refusal>,
+    seals: Cell<u32>,
+}
+
+impl GoldenCatalog for Publisher {
+    fn template(&self, scope: &InstalledScope) -> Result<Option<String>> {
+        self.rows.template(scope)
+    }
+    fn sealed(&self, scope: &InstalledScope) -> Result<Option<(PairSlots, [ArtifactEvidence; 2])>> {
+        self.rows.sealed(scope)
+    }
+}
+
+impl GoldenPublisher for Publisher {
+    fn seal(
+        &self,
+        _: &SealedTemplate,
+        _: HostObservation,
+        _: Resources,
+    ) -> Result<std::result::Result<(), Refusal>> {
+        self.seals.set(self.seals.get() + 1);
+        Ok(self.answer)
+    }
+}
+
+fn publisher(answer: std::result::Result<(), Refusal>) -> Publisher {
+    Publisher {
+        rows: rows(),
+        answer,
+        seals: Cell::new(0),
+    }
+}
+
+/// The enrolled Ubuntu template whose digests are exactly the sealed rows' pins.
+fn golden() -> GoldenPublication {
+    GoldenPublication {
+        template: SealedTemplate {
+            id: [3; 16],
+            guest: Guest::UbuntuX86_64,
+            recipe_digest: [1; 32],
+            disk_digest: [8; 32],
+            vars_digest: [11; 32],
+            disk: DiskClaim::default(),
+        },
+        host: HostObservation {
+            owner_idle: Some(true),
+            logical_cpus: Some(8),
+            available_ram: Some(16 << 30),
+            capacity: None,
+        },
+        resources: Resources {
+            vcpus: 2,
+            guest_ram: 2 << 30,
+            overhead_ram: 256 << 20,
+        },
+    }
+}
+
+#[test]
+fn publication_seals_once_and_binds_the_identical_read_back_row() {
+    let p = publisher(Ok(()));
+    let bound = CatalogBinding::publish(&p, &scope(), "ubuntu-web", &golden()).unwrap();
+    assert_eq!(p.seals.get(), 1);
+    assert_eq!(
+        bound,
+        CatalogBinding::read_back(&rows(), &scope(), "ubuntu-web").unwrap()
+    );
+    // An identical row already sealed answers `Busy`, which is accepted on the same read-back.
+    let busy = publisher(Err(Refusal::Busy));
+    let again = CatalogBinding::publish(&busy, &scope(), "ubuntu-web", &golden()).unwrap();
+    assert_eq!((busy.seals.get(), again), (1, bound));
+}
+
+#[test]
+fn another_template_or_guest_refuses_before_any_seal() {
+    let mut other_id = golden();
+    other_id.template.id = [13; 16];
+    let mut windows = golden();
+    windows.template.guest = Guest::WindowsX86_64;
+    for g in [other_id, windows] {
+        let p = publisher(Ok(()));
+        assert!(CatalogBinding::publish(&p, &scope(), "ubuntu-web", &g).is_err());
+        assert_eq!(p.seals.get(), 0, "nothing was sealed");
+    }
+}
+
+#[test]
+fn refused_publication_or_a_differing_read_back_binds_nothing() {
+    for refusal in [Refusal::Invalid, Refusal::Disk, Refusal::OwnerActive] {
+        let p = publisher(Err(refusal));
+        assert!(CatalogBinding::publish(&p, &scope(), "ubuntu-web", &golden()).is_err());
+        assert_eq!(p.seals.get(), 1);
+    }
+    let mut disk = golden();
+    disk.template.disk_digest = [12; 32];
+    let mut vars = golden();
+    vars.template.vars_digest = [12; 32];
+    for g in [disk, vars] {
+        let p = publisher(Ok(()));
+        assert!(
+            CatalogBinding::publish(&p, &scope(), "ubuntu-web", &g).is_err(),
+            "read-back digests differ from the published template"
+        );
+        assert_eq!(p.seals.get(), 1);
+    }
+    let missing = Publisher {
+        rows: Rows {
+            sealed: None,
+            ..rows()
+        },
+        ..publisher(Ok(()))
+    };
+    assert!(CatalogBinding::publish(&missing, &scope(), "ubuntu-web", &golden()).is_err());
+    let busy_other = Publisher {
+        rows: Rows {
+            recipe: Some("ubuntu-compose".to_owned()),
+            ..rows()
+        },
+        ..publisher(Err(Refusal::Busy))
+    };
+    assert!(
+        CatalogBinding::publish(&busy_other, &scope(), "ubuntu-web", &golden()).is_err(),
+        "a busy row with another recipe is not the published golden"
+    );
 }

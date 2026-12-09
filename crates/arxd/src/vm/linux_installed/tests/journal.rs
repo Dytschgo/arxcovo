@@ -1,22 +1,36 @@
 //! Guest journal wire: every query the actor sends is rebuilt and re-validated by the service,
 //! descriptor roles are decided by the service, and the service's own ledger (never the
 //! actor's wire) decides whether an attempt is running or closed. A forged closure report
-//! settles no release and clears no charge.
+//! settles no release and clears no charge; a valid one is sealed by the service and mints
+//! release evidence, for as many sequential boots as one actor session serves.
 #![forbid(unsafe_code)]
 
 use super::*;
 use crate::{
-    mcp::vm::linux_test_run::OwnedTestVm,
-    service::application::tests::private_temp,
+    mcp::vm::linux_test_run::{OwnedTestVm, ReleaseEvidence},
+    service::{
+        application::tests::private_temp,
+        linux_test_installed::{
+            clock::{KernelClock, PairedClock},
+            protocol::Verb,
+            runtime::LiveBackendPort,
+        },
+    },
     store::vm::VmStore,
     vm::{
-        linux_installed::kernel::{birth_id, read_at, stat_fields},
-        linux_test_admission::native::{
-            LocalGuestJournal,
-            tests::{
-                INSTALLATION, NOW_MS, WRITER_BINDING_1, make_authority, sample_reserve,
-                seed_origin, seed_writer, to_running,
+        linux_installed::{
+            ActorBackendProxy, ActorRpc, UnissuedGrants, UnsettledStorage,
+            kernel::{birth_id, read_at, stat_fields},
+        },
+        linux_test_admission::{
+            native::{
+                LocalGuestJournal,
+                tests::{
+                    INSTALLATION, NOW_MS, WRITER_BINDING_1, make_authority, sample_reserve,
+                    seed_origin, seed_writer, to_running,
+                },
             },
+            owner_custody::AttemptKey,
         },
         paths::FileIdentity,
     },
@@ -25,8 +39,11 @@ use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use std::{
     fs,
     os::fd::OwnedFd,
+    path::Path,
     process::{Child, Command},
+    time::Duration,
 };
+use tokio::time::Instant as TokioInstant;
 
 fn wire() -> WireQuery {
     let boot = BootIdentity {
@@ -105,12 +122,34 @@ impl Drop for Sleeper {
     }
 }
 
+/// The stand-in leaf's cgroup files: no member, no descendant, not populated.
+fn empty_leaf(dir: &Path) {
+    fs::write(dir.join("cgroup.procs"), b"").unwrap();
+    fs::write(dir.join("cgroup.stat"), "nr_descendants 0\n").unwrap();
+    fs::write(dir.join("cgroup.events"), "populated 0\n").unwrap();
+}
+
+/// A seeded reservation for `salt` whose reserved leaf is the stand-in leaf directory.
+fn origin(store: &VmStore, auth: &LedgerAuthority, leaf: &Path, salt: u8) -> ReserveAttempt {
+    let st = rustix::fs::stat(leaf).unwrap();
+    let mut req = sample_reserve(salt, auth);
+    req.leaf = FileIdentity {
+        volume: st.st_dev,
+        file: u128::from(st.st_ino).to_le_bytes(),
+    };
+    seed_origin(store, &mut req, salt);
+    req
+}
+
 /// The service journal server over a real guest ledger, with a stand-in leaf directory on the
-/// test filesystem (the registry is told that filesystem instead of cgroup2).
+/// test filesystem (the registry is told that filesystem instead of cgroup2). The server's
+/// session is the records' original actor invocation on their host boot.
 struct Fx {
     _state: tempfile::TempDir,
     leaf_dir: tempfile::TempDir,
-    server: GuestJournalServer,
+    store: Arc<VmStore>,
+    auth: LedgerAuthority,
+    server: Arc<GuestJournalServer>,
     req: ReserveAttempt,
 }
 
@@ -121,28 +160,30 @@ impl Fx {
         seed_writer(&store, 1, WRITER_BINDING_1);
         let auth = make_authority(1, WRITER_BINDING_1);
         let leaf_dir = private_temp();
-        fs::write(leaf_dir.path().join("cgroup.procs"), b"").unwrap();
-        let st = rustix::fs::stat(leaf_dir.path()).unwrap();
-        let mut req = sample_reserve(salt, &auth);
-        req.leaf = FileIdentity {
-            volume: st.st_dev,
-            file: u128::from(st.st_ino).to_le_bytes(),
-        };
-        seed_origin(&store, &mut req, salt);
+        empty_leaf(leaf_dir.path());
+        let req = origin(&store, &auth, leaf_dir.path(), salt);
         let filesystem = rustix::fs::statfs(leaf_dir.path()).unwrap().f_type;
         let leaves = Arc::new(LeafRegistry::with_filesystem(
             std::process::id(),
             filesystem,
         ));
-        let journal = Arc::new(LocalGuestJournal::new(store).unwrap());
+        let journal = Arc::new(LocalGuestJournal::new(store.clone()).unwrap());
+        let id = auth.scope.identity();
         let ledger = ServiceLedger::new(journal, Box::new(auth));
-        let server = GuestJournalServer::new(ledger, leaves, [0x21; 16], [0x22; 16]);
+        let server = GuestJournalServer::new(ledger, leaves, id.actor.id, id.boot);
         Self {
             _state: state,
             leaf_dir,
-            server,
+            store,
+            auth,
+            server: Arc::new(server),
             req,
         }
+    }
+
+    /// The next sequential boot's seeded reservation in the same store and session.
+    fn next(&self, salt: u8) -> ReserveAttempt {
+        origin(&self.store, &self.auth, self.leaf_dir.path(), salt)
     }
 
     fn leaf(&self) -> OwnedFd {
@@ -155,7 +196,11 @@ impl Fx {
     }
 
     fn reserve(&self, fds: Vec<OwnedFd>) -> JournalReply {
-        let call = JournalCall::Reserve(Box::new(wire_reserve(&self.req).unwrap()));
+        self.reserve_for(&self.req, fds)
+    }
+
+    fn reserve_for(&self, req: &ReserveAttempt, fds: Vec<OwnedFd>) -> JournalReply {
+        let call = JournalCall::Reserve(Box::new(wire_reserve(req).unwrap()));
         self.serve(&call, fds)
     }
 
@@ -279,4 +324,207 @@ fn descriptor_roles_and_the_service_ledger_decide_birth_running_and_closure() {
     );
     assert!(fx.charged(), "the charge is still held");
     drop(child);
+}
+
+/// The actor's `Released` disposition for every guest call: never evidence on its own.
+struct ReleasedRpc;
+
+impl ActorRpc for ReleasedRpc {
+    fn call(
+        &self,
+        _: Verb,
+        _: Scope,
+        _: Vec<u8>,
+        _: Duration,
+        _: Option<&dyn JournalServer>,
+    ) -> anyhow::Result<(Verb, Vec<u8>)> {
+        Ok((Verb::Status, b"\"Released\"".to_vec()))
+    }
+    fn control(
+        &self,
+        _: Verb,
+        _: Scope,
+        _: Vec<u8>,
+        _: Duration,
+    ) -> anyhow::Result<(Verb, Vec<u8>)> {
+        anyhow::bail!("no control lane in this fixture")
+    }
+    fn alive(&self) -> bool {
+        true
+    }
+}
+
+/// The service-side backend over this fixture's journal server as its own ledger view.
+fn proxy(fx: &Fx) -> ActorBackendProxy {
+    let clock = Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap());
+    let server = Arc::clone(&fx.server);
+    ActorBackendProxy::new(
+        Arc::new(ReleasedRpc),
+        Arc::new(UnissuedGrants),
+        (server.clone(), server),
+        Arc::new(UnsettledStorage),
+        clock,
+    )
+}
+
+fn force_reap(
+    rt: &tokio::runtime::Runtime,
+    p: &ActorBackendProxy,
+    boot: BootIdentity,
+) -> Option<ReleaseEvidence> {
+    rt.block_on(p.force_reap(boot, TokioInstant::now() + Duration::from_secs(5)))
+}
+
+fn birth_of(pid: u32) -> Id {
+    let proc_dir = fs::File::open(format!("/proc/{pid}")).unwrap();
+    let (_, start) = stat_fields(&read_at(&proc_dir, "stat").unwrap()).unwrap();
+    birth_id(pid, start)
+}
+
+/// Reserves `reservation` and drives its record to a force stop intent, with a live child of this
+/// process born into the stand-in leaf and the service confirming it running on the way.
+fn run_to_stop(fx: &Fx, reservation: &ReserveAttempt) -> (AttemptRecord, Sleeper, Id) {
+    let mut rec = record(fx.reserve_for(reservation, vec![fx.leaf()]));
+    let child = Sleeper(Command::new("sleep").arg("30").spawn().unwrap());
+    let pid = child.0.id();
+    let birth = birth_of(pid);
+    fs::write(fx.leaf_dir.path().join("cgroup.procs"), format!("{pid}\n")).unwrap();
+    for tr in to_running(birth) {
+        let born = matches!(tr, AttemptTransition::BirthRecorded(_));
+        let fds = if born {
+            vec![pidfd(&child.0)]
+        } else {
+            Vec::new()
+        };
+        rec = record(fx.step(&rec, wire_tr(tr), fds));
+    }
+    assert!(
+        fx.server.running(&reservation.query.boot),
+        "running in the service ledger"
+    );
+    let stop = WireTransition::StopIntent(ReleaseRouteKind::Force);
+    (record(fx.step(&rec, stop, Vec::new())), child, birth)
+}
+
+/// The actor's report for the record `at`, exactly as `closure_report` encodes a same-boot reap.
+fn report(
+    fx: &Fx,
+    reservation: &ReserveAttempt,
+    at: &AttemptRecord,
+    child: Id,
+    sequence: u64,
+) -> Vec<u8> {
+    let (_, actor, volume, file) = at.host_actor_leaf;
+    serde_json::to_vec(&serde_json::json!({
+        "route": ReleaseRouteKind::Force,
+        "attempt": AttemptKey::from_subject(reservation.query.subject).spawn_attempt_id(),
+        "child": Some(child),
+        "origin": Some(at.host_actor_leaf),
+        "leaf": (volume, file),
+        "endpoints": Some(at.endpoints),
+        "drains": 2,
+        "writer_epoch": fx.auth.storage_writer.epoch,
+        "issuer_epoch": fx.auth.scope.identity().issuer_epoch,
+        "invocation": actor,
+        "sequence": sequence,
+        "revision": at.revision,
+    }))
+    .unwrap()
+}
+
+/// Kills and reaps the child (its registered pidfd turns readable), empties the leaf and sends
+/// the closure report at `sequence`.
+fn close(
+    fx: &Fx,
+    reservation: &ReserveAttempt,
+    stop: &AttemptRecord,
+    run: (Sleeper, Id),
+    sequence: u64,
+) -> JournalReply {
+    let (child, birth) = run;
+    drop(child);
+    empty_leaf(fx.leaf_dir.path());
+    let q = Box::new(wire_query(&reservation.query).unwrap());
+    let bytes = report(fx, reservation, stop, birth, sequence);
+    fx.step(
+        stop,
+        WireTransition::Closed(ReleaseRouteKind::Force, q, bytes),
+        Vec::new(),
+    )
+}
+
+#[test]
+fn a_valid_closure_report_is_sealed_by_the_service_and_mints_release_evidence() {
+    let (fx, rt) = (Fx::new(0x62), runtime());
+    let (p, boot) = (proxy(&fx), fx.req.query.boot);
+    let (stop, child, birth) = run_to_stop(&fx, &fx.req);
+    assert!(
+        force_reap(&rt, &p, boot).is_none(),
+        "an open record mints no release"
+    );
+    let rec = record(close(&fx, &fx.req, &stop, (child, birth), 0));
+    assert_eq!(
+        (rec.phase, rec.sticky_charge),
+        (AttemptPhase::Closed, false)
+    );
+    assert_eq!(rec.revision, stop.revision + 1);
+    assert!(fx.server.closed(&boot) && !fx.server.running(&boot));
+    assert!(
+        fx.server.leaves.witness(&rec).is_none(),
+        "leaf and pidfd forgotten"
+    );
+    // The same report replayed (or re-sequenced) finds no held leaf and seals nothing.
+    let q = Box::new(wire_query(&fx.req.query).unwrap());
+    for (target, seq) in [(&stop, 0), (&rec, 1)] {
+        let replay = report(&fx, &fx.req, target, birth, seq);
+        let tr = WireTransition::Closed(ReleaseRouteKind::Force, q.clone(), replay);
+        assert!(matches!(
+            fx.step(target, tr, Vec::new()),
+            JournalReply::Refused
+        ));
+    }
+    let ev = force_reap(&rt, &p, boot).expect("release evidence from the sealed record");
+    assert_eq!(ev.boot(), boot);
+    assert!(fx.charged(), "a closed record holds its slot until settled");
+    let dirty = WireTransition::SettleRuntime(disposition_code(Disposition::Dirty));
+    record(fx.step(&rec, dirty, Vec::new()));
+    assert!(!fx.charged(), "settled: the charge is cleared");
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn one_actor_session_serves_more_sequential_boots_than_it_remembers() {
+    let fx = Fx::new(1);
+    let (p, rt) = (proxy(&fx), runtime());
+    let total = u8::try_from(REMEMBERED_MAX + 6).unwrap();
+    for salt in 1..=total {
+        let reservation = if salt == 1 {
+            fx.req.clone()
+        } else {
+            fx.next(salt)
+        };
+        let boot = reservation.query.boot;
+        let (stop, child, birth) = run_to_stop(&fx, &reservation);
+        let sequence = u64::from(salt - 1);
+        let rec = record(close(&fx, &reservation, &stop, (child, birth), sequence));
+        assert!(
+            fx.server.closed(&boot),
+            "boot {salt} closed in the service ledger"
+        );
+        let ev = force_reap(&rt, &p, boot);
+        assert_eq!(
+            ev.map(ReleaseEvidence::boot),
+            Some(boot),
+            "boot {salt} released"
+        );
+        let dirty = WireTransition::SettleRuntime(disposition_code(Disposition::Dirty));
+        record(fx.step(&rec, dirty, Vec::new()));
+    }
+    assert!(!fx.charged());
 }

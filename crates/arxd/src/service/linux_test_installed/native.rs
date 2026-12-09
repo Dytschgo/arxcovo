@@ -340,7 +340,7 @@ impl InstalledTestEffects for NativeInstalledEffects {
             .qualifier
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take();
+            .clone();
         Box::pin(async move {
             checked?;
             let cutoff = tokio::time::Instant::now() + QUALIFY_BUDGET;

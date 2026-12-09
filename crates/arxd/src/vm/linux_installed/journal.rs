@@ -325,12 +325,38 @@ impl GuestJournalServer {
         }
     }
 
-    /// Remembers a validated query so the service can read its own record for that boot.
+    /// Remembers a validated query so the service can read its own record for that boot. A
+    /// full table first forgets every boot the service ledger no longer holds live (no record,
+    /// closed or settled), so a long actor session never runs out of slots; a closed boot stays
+    /// readable for its release until its slot is needed. A ledger read error keeps the entry.
     fn remember(&self, q: &ReplayQuery) {
         let mut queries = self.queries.lock().unwrap_or_else(PoisonError::into_inner);
+        if queries.len() >= REMEMBERED_MAX && !queries.contains_key(&q.boot) {
+            queries.retain(|boot, kept| {
+                !matches!(
+                    self.read_phase(kept, boot),
+                    Ok(None
+                        | Some(
+                            AttemptPhase::Closed
+                                | AttemptPhase::SettledReleased
+                                | AttemptPhase::SettledDirty
+                        ))
+                )
+            });
+        }
         if queries.len() < REMEMBERED_MAX || queries.contains_key(&q.boot) {
             queries.insert(q.boot, q.clone());
         }
+    }
+
+    /// The phase of the service ledger's own record for exactly `boot` under `q`.
+    fn read_phase(
+        &self,
+        q: &ReplayQuery,
+        boot: &BootIdentity,
+    ) -> AdmitResult<Option<AttemptPhase>> {
+        let rec = self.ledger.journal.read_attempt(q, &self.ledger.auth)?;
+        Ok(rec.filter(|r| r.boot == *boot).map(|r| r.phase))
     }
 
     fn phase(&self, boot: &BootIdentity) -> Option<AttemptPhase> {
@@ -340,12 +366,7 @@ impl GuestJournalServer {
             .unwrap_or_else(PoisonError::into_inner)
             .get(boot)
             .cloned()?;
-        let rec = self
-            .ledger
-            .journal
-            .read_attempt(&q, &self.ledger.auth)
-            .ok()??;
-        (rec.boot == *boot).then_some(rec.phase)
+        self.read_phase(&q, boot).ok().flatten()
     }
 
     fn transition(&self, received: Instant, tr: WireTransition) -> AdmitResult<AttemptTransition> {

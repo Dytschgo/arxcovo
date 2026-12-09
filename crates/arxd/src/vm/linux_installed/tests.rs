@@ -7,8 +7,9 @@ use crate::service::linux_test_installed::{
     clock::KernelClock,
     protocol::{Binding, Role},
 };
+use crate::vm::linux_kvm_worker::{Error as WorkerError, JournalAuthority};
 use lane::{control_reply, link_up};
-use std::io::Read;
+use std::{io::Read, path::Path, sync::atomic::AtomicUsize};
 
 #[test]
 fn revoke_ack_wire_is_strict_little_endian() {
@@ -166,4 +167,67 @@ fn frames_carry_at_most_their_attached_descriptors_and_never_unseen_ones() {
     drop(a);
     let eof = recv_frame(&mut b).unwrap_err();
     assert!(is_eof(&eof));
+}
+
+/// A qualifier journal permit that always refuses.
+struct RefusedPermit;
+
+impl JournalAuthority for RefusedPermit {
+    type Permit<'a> = ();
+    fn journal_permit(&self, _: &Path) -> Result<(), WorkerError> {
+        Err(WorkerError::Invalid)
+    }
+}
+
+/// An actor session that answers nothing; a refused journal permit never reaches it.
+struct SilentActor;
+
+impl ActorRpc for SilentActor {
+    fn call(
+        &self,
+        _: Verb,
+        _: Scope,
+        _: Vec<u8>,
+        _: Duration,
+        _: Option<&dyn JournalServer>,
+    ) -> anyhow::Result<(Verb, Vec<u8>)> {
+        anyhow::bail!("no actor")
+    }
+    fn control(
+        &self,
+        _: Verb,
+        _: Scope,
+        _: Vec<u8>,
+        _: Duration,
+    ) -> anyhow::Result<(Verb, Vec<u8>)> {
+        anyhow::bail!("no actor")
+    }
+    fn alive(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_retried_qualification_opens_a_fresh_journal_permit_each_time() {
+    let opened = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&opened);
+    let inputs = QualifierInputs::new(
+        move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            RefusedPermit
+        },
+        || Err(WorkerError::Invalid),
+    );
+    let rpc: Arc<dyn ActorRpc> = Arc::new(SilentActor);
+    let cutoff = tokio::time::Instant::now() + Duration::from_secs(1);
+    for attempt in 1..=2 {
+        let retry = Some(inputs.clone());
+        let err = qualify_installed(&rpc, Scope::default(), Path::new("/"), cutoff, retry);
+        let err = err.unwrap_err().to_string();
+        assert_eq!(
+            err, "installed qualification refused: Invalid",
+            "attempt {attempt}"
+        );
+        assert_eq!(opened.load(Ordering::SeqCst), attempt);
+    }
 }
