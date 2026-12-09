@@ -322,4 +322,89 @@ mod native_tests {
             .unwrap();
         assert_eq!(service_end.read_to_end(&mut rest).unwrap(), 0, "no Hello");
     }
+
+    /// The service side of one enrolled connection: preamble, the actor's `Hello`, `Enrolled`.
+    fn enroll(service_end: &mut UnixStream, pre: [u8; PREAMBLE], body: &[u8]) {
+        use crate::service::linux_test_installed::protocol::{Role, Session, write_frame};
+        service_end.write_all(&pre).unwrap();
+        let hello = read_frame(service_end).unwrap();
+        assert_eq!(hello.verb, Verb::Hello);
+        let mut session =
+            Session::new(Role::Service, binding_from_preamble(&pre, [7; 16])).unwrap();
+        session
+            .accept(&hello, hello.deadline_mono_ms.saturating_sub(1))
+            .unwrap();
+        let enrolled = session
+            .next(
+                Verb::Enrolled,
+                hello.scope,
+                hello.deadline_mono_ms,
+                body.to_vec(),
+            )
+            .unwrap();
+        write_frame(service_end, &enrolled).unwrap();
+    }
+
+    fn preamble(challenge: u8) -> [u8; PREAMBLE] {
+        let mut pre = [0u8; PREAMBLE];
+        pre[..16].fill(challenge);
+        pre[16..32].fill(2);
+        pre[32..].fill(3);
+        pre
+    }
+
+    /// After `Enrolled` the actor connects its authority channel and then its control lane,
+    /// which must be enrolled into the same session (same installation, boot and `Enrolled`
+    /// body); a control lane enrolled otherwise, or never enrolled, refuses before any custody.
+    #[test]
+    fn the_actor_requires_its_control_lane_in_the_same_enrolled_session() {
+        let me = rustix::process::geteuid().as_raw();
+        let mut body = 9u64.to_le_bytes().to_vec();
+        body.extend_from_slice(&[2; 16]);
+        body.extend_from_slice(b"owner");
+        for (lane_pre, lane_body, expect) in [
+            (preamble(5), b"other".to_vec(), "different session"),
+            (preamble(5), Vec::new(), "not enrolled"),
+            (
+                {
+                    let mut p = preamble(5);
+                    p[32..].fill(4);
+                    p
+                },
+                body.clone(),
+                "different session",
+            ),
+        ] {
+            let (actor_end, mut service_end) = UnixStream::pair().unwrap();
+            let (authority, mut authority_far) = UnixStream::pair().unwrap();
+            let (control, mut control_far) = UnixStream::pair().unwrap();
+            let mut lanes = vec![control, authority];
+            let worker = std::thread::spawn(move || {
+                serve_on(actor_end, [7; 16], me, move || {
+                    lanes
+                        .pop()
+                        .ok_or_else(|| anyhow::anyhow!("a third connection"))
+                })
+            });
+            enroll(&mut service_end, preamble(1), &body);
+            if lane_body.is_empty() {
+                control_far.write_all(&lane_pre).unwrap();
+                let _ = read_frame(&mut control_far).unwrap();
+                drop(control_far);
+            } else {
+                enroll(&mut control_far, lane_pre, &lane_body);
+            }
+            let err = worker.join().unwrap().unwrap_err();
+            assert!(err.to_string().contains(expect), "{expect}: {err:#}");
+            let mut byte = [0; 1];
+            authority_far
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            assert_eq!(
+                authority_far.read(&mut byte).unwrap(),
+                0,
+                "no issuer was opened"
+            );
+        }
+    }
 }

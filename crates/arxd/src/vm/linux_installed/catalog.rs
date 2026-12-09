@@ -2,13 +2,17 @@
 //! reads the real sealed Ubuntu golden through `installed_catalog_template` and
 //! `installed_sealed_golden`: an absent, empty, unsealed or differently pinned row refuses.
 //! Nothing here seeds, publishes or fabricates a row, and the binding digest is computed over
-//! the sealed pins and identities only, never over a path. Golden publication itself belongs
-//! to the controller and is a named dependency of this slice.
+//! the sealed pins and identities only, never over a path. Publication goes only through the
+//! controller's `seal_template` ([`GoldenPublisher`]) and is accepted only when the sealed row
+//! reads back with exactly the published template, guest and artifact digests.
 #![forbid(unsafe_code)]
 
 use crate::{
     store::vm::installed_linux::InstalledScope,
-    vm::{ArtifactEvidence, Clock, Id, PairSlots, VmController},
+    vm::{
+        ArtifactEvidence, Clock, Guest, HostObservation, Id, PairSlots, Refusal, Resources,
+        SealedTemplate, VmController,
+    },
 };
 use anyhow::{Result, bail, ensure};
 use sha2::{Digest, Sha256};
@@ -29,6 +33,34 @@ impl<C: Clock> GoldenCatalog for VmController<C> {
     fn sealed(&self, scope: &InstalledScope) -> Result<Option<(PairSlots, [ArtifactEvidence; 2])>> {
         self.installed_sealed_golden(scope)
     }
+}
+
+/// Golden publication through the controller's own `seal_template` admission.
+pub(crate) trait GoldenPublisher: GoldenCatalog {
+    fn seal(
+        &self,
+        template: &SealedTemplate,
+        host: HostObservation,
+        resources: Resources,
+    ) -> Result<std::result::Result<(), Refusal>>;
+}
+
+impl<C: Clock> GoldenPublisher for VmController<C> {
+    fn seal(
+        &self,
+        template: &SealedTemplate,
+        host: HostObservation,
+        resources: Resources,
+    ) -> Result<std::result::Result<(), Refusal>> {
+        self.seal_template(template, host, resources)
+    }
+}
+
+/// One verified golden ready to publish: the template row and the controller's admission facts.
+pub(crate) struct GoldenPublication {
+    pub(crate) template: SealedTemplate,
+    pub(crate) host: HostObservation,
+    pub(crate) resources: Resources,
 }
 
 /// The sealed golden's pins as read back from the catalog.
@@ -101,6 +133,33 @@ impl CatalogBinding {
         };
         let digest = digest(&pins);
         Ok(Self { pins, digest })
+    }
+
+    /// Publishes the verified Ubuntu golden for `scope` through `seal_template` (an existing
+    /// identical row is `Busy` and accepted), then binds it only if the read-back row carries
+    /// exactly the published disk and vars digests.
+    pub(crate) fn publish(
+        publisher: &dyn GoldenPublisher,
+        scope: &InstalledScope,
+        recipe: &str,
+        golden: &GoldenPublication,
+    ) -> Result<Self> {
+        let t = &golden.template;
+        ensure!(
+            t.id == scope.template_id && t.guest == Guest::UbuntuX86_64,
+            "published golden is not the enrolled Ubuntu template"
+        );
+        match publisher.seal(t, golden.host, golden.resources)? {
+            Ok(()) | Err(Refusal::Busy) => {}
+            Err(refusal) => bail!("golden publication refused: {refusal:?}"),
+        }
+        let bound = Self::read_back(publisher, scope, recipe)?;
+        ensure!(
+            bound.pins.disk.pin.sha256 == t.disk_digest
+                && bound.pins.vars.pin.sha256 == t.vars_digest,
+            "sealed golden differs from the published template"
+        );
+        Ok(bound)
     }
 
     pub(crate) fn pins(&self) -> &GoldenPins {

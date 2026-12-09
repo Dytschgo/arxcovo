@@ -28,14 +28,15 @@ pub(in crate::vm) use closure::{
     ServiceWitness, TransportsRetired, closure_report, seal_closure_report,
 };
 pub(in crate::vm) use evidence::{
-    CgroupRootCandidate, GuestMediaSource, GuestProducers, UnavailableGuestProducers,
+    CgroupRootCandidate, ChildProbe, GuestMediaSource, GuestProducers, GuestWatchdog,
+    UnavailableGuestProducers,
 };
 pub(in crate::vm) use fence::{FenceParts, GuestChild, NativeLinuxFence, RequestScope, Shared};
 pub(in crate::vm) use gates::MonitorSlot;
 pub(in crate::vm) use journal::{GuestJournal, LocalGuestJournal, VmStoreHandle};
 
 #[cfg(test)]
-mod tests;
+pub(in crate::vm) mod tests;
 
 pub(in crate::vm) const FLAG_BIRTH_UNCERTAIN: u32 = 1 << 0;
 pub(in crate::vm) const FLAG_EXEC_INTENT: u32 = 1 << 1;

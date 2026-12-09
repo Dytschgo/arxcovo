@@ -98,6 +98,34 @@ impl<C: Custody> LiveBackend<C> {
         }
     }
 
+    /// Readiness with the exact verified `HelloAck` frame, so a remote verifier re-checks the
+    /// frame against the challenge it issued instead of trusting a witness.
+    pub(in crate::vm) async fn readiness_frame(
+        &self,
+        challenge: &ReadinessChallenge,
+        by: Instant,
+    ) -> Option<(ReadinessWitness, Vec<u8>)> {
+        let owner = self.entry(challenge.boot(), false)?;
+        let mut entry = lock_before(&owner, by).await?;
+        let guest = entry.guest.as_mut()?;
+        let (frame, observed) = guest.exchange(challenge.request(), by).await?;
+        if let Some(witness) = challenge.verify(&frame)
+            && self
+                .custody
+                .call(by, move |custody, request| {
+                    custody.ready(witness, observed, request)
+                })
+                .await
+                == Some(true)
+            && guest.connected()
+            && Instant::now() < by
+        {
+            return Some((witness, frame));
+        }
+        guest.revoke();
+        None
+    }
+
     async fn release(
         &self,
         boot: BootIdentity,
@@ -186,25 +214,7 @@ impl<C: Custody> TestVmLiveBackend for LiveBackend<C> {
         challenge: &ReadinessChallenge,
         by: Instant,
     ) -> Option<ReadinessWitness> {
-        let owner = self.entry(challenge.boot(), false)?;
-        let mut entry = lock_before(&owner, by).await?;
-        let guest = entry.guest.as_mut()?;
-        let (frame, observed) = guest.exchange(challenge.request(), by).await?;
-        if let Some(witness) = challenge.verify(&frame)
-            && self
-                .custody
-                .call(by, move |custody, request| {
-                    custody.ready(witness, observed, request)
-                })
-                .await
-                == Some(true)
-            && guest.connected()
-            && Instant::now() < by
-        {
-            return Some(witness);
-        }
-        guest.revoke();
-        None
+        self.readiness_frame(challenge, by).await.map(|(w, _)| w)
     }
 
     async fn graceful_stop(&self, boot: BootIdentity, by: Instant) -> GracefulStop {

@@ -11,45 +11,40 @@
 //! applies them with its **own** ledger authority and re-seals closure reports against its own
 //! leaf and pidfd observations (`seal_remote_same_boot`). No proof, wait, `Instant` or permit
 //! is ever encoded.
+//!
+//! The actor's replies are dispositions, never evidence: readiness returns the raw `HelloAck`
+//! frame, which the service verifies with its own challenge and its own ledger's running
+//! record; a release is minted only when the service's ledger holds the boot's record closed;
+//! storage settles only through the service's own storage custody. Guest link loss is polled
+//! over the control lane and drops the service-side readiness sender while the actor lives.
 #![forbid(unsafe_code)]
 
+mod actor;
 #[cfg(test)]
 #[path = "tests/guest.rs"]
 mod tests;
 
-use super::{ActorChannel, ActorEnv, ActorRpc, JournalServer, effect_kind};
+pub(super) use actor::ActorGuest;
+#[cfg(test)]
+use actor::bind_fence;
+
+use super::{ActorRpc, JournalServer, LedgerView};
 use crate::{
     mcp::vm::linux_test_run::{
         BootIdentity, DeliveryGuard, GracefulStop, Guarded, LiveBoot, OfflineTestVm,
-        ReadinessChallenge, ReadinessWitness, ReleaseEvidence, StorageRelease, TestVmLiveBackend,
+        ReadinessChallenge, ReadinessWitness, ReleaseEvidence, StorageRelease,
     },
     service::linux_test_installed::{
         clock::PairedClock,
-        protocol::{Frame, Scope, Verb},
+        protocol::{Scope, Verb},
         runtime::{BoxFuture, LiveBackendPort},
     },
-    vm::{
-        Id,
-        linux_test_admission::{
-            Binding, HeldImmutable, Refusal, Result as AdmitResult, VerityRole,
-            native::{FenceParts, GuestMedia, GuestMediaSource, UnavailableGuestProducers},
-            owner_custody::InstalledIssuer,
-        },
-        linux_test_live::{
-            LiveBackend,
-            native::{
-                EffectKind, NativeGuestCustody, PublicEffects, StopFenceRegistry, WriteFence,
-            },
-        },
-    },
+    vm::Id,
 };
-use anyhow::{Context, Result};
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    ffi::CString,
-    fs::File,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -58,6 +53,10 @@ use tokio::{sync::watch, time::Instant as TokioInstant};
 /// Extra allowance for the session round trip beyond the operation's own budget.
 const SLACK: Duration = Duration::from_secs(2);
 const LOSS_POLL: Duration = Duration::from_millis(250);
+/// Deadline of one guest-link poll on the control lane.
+const LINK_POLL: Duration = Duration::from_secs(2);
+/// Largest `HelloAck` frame the actor may relay for the service to verify.
+const READY_FRAME_MAX: usize = 1024;
 const KIND_START: u8 = 2;
 const KIND_STOP: u8 = 3;
 
@@ -74,6 +73,22 @@ pub(crate) struct UnissuedGrants;
 impl GrantIssuer for UnissuedGrants {
     fn issue(&self, _: &BootIdentity, _: u8, _: u64) -> Option<[u8; 101]> {
         None
+    }
+}
+
+/// The service's own storage custody for a disposed TEST generation: `(artifacts gone, claim
+/// settled)`, observed by the service, never reported by the actor.
+pub(crate) trait StorageSettlement: Send + Sync {
+    fn settled(&self, offline: &OfflineTestVm) -> (bool, bool);
+}
+
+/// F-3d production settlement: storage custody arrives with F-3e, so nothing settles and every
+/// claim stays charged for reconciliation.
+pub(crate) struct UnsettledStorage;
+
+impl StorageSettlement for UnsettledStorage {
+    fn settled(&self, _: &OfflineTestVm) -> (bool, bool) {
+        (false, false)
     }
 }
 
@@ -119,14 +134,17 @@ impl GuestCall {
     }
 }
 
+/// What the actor did, never a proof: the service mints every witness and evidence itself.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum GuestReply {
     Started,
-    Ready(ReadinessWitness),
-    Stopped(Option<ReleaseEvidence>),
-    Released(ReleaseEvidence),
-    Disposed(StorageRelease),
+    /// The hex `HelloAck` frame the guest answered the service's challenge with.
+    Ready(String),
+    /// The graceful stop released the boot (`false`: it needs a reap).
+    Stopped(bool),
+    Released,
+    Disposed,
 }
 
 fn scope_for(vm: Id, boot: Id) -> Scope {
@@ -150,24 +168,39 @@ pub(crate) struct ActorBackendProxy {
     rpc: Arc<dyn ActorRpc>,
     issuer: Arc<dyn GrantIssuer>,
     journal: Arc<dyn JournalServer>,
+    ledger: Arc<dyn LedgerView>,
+    storage: Arc<dyn StorageSettlement>,
     clock: Arc<PairedClock>,
     live: Arc<Mutex<HashMap<BootIdentity, watch::Sender<()>>>>,
 }
 
 impl ActorBackendProxy {
+    /// `journal` and `ledger` are the service's own journal server and ledger view for this
+    /// session; `storage` is its storage custody.
     pub(crate) fn new(
         rpc: Arc<dyn ActorRpc>,
         issuer: Arc<dyn GrantIssuer>,
-        journal: Arc<dyn JournalServer>,
+        (journal, ledger): (Arc<dyn JournalServer>, Arc<dyn LedgerView>),
+        storage: Arc<dyn StorageSettlement>,
         clock: Arc<PairedClock>,
     ) -> Self {
         Self {
             rpc,
             issuer,
             journal,
+            ledger,
+            storage,
             clock,
             live: Arc::default(),
         }
+    }
+
+    /// Release evidence for `boot`, minted only from the service ledger's closed record.
+    fn released(&self, boot: BootIdentity) -> Option<ReleaseEvidence> {
+        let closed = self.ledger.closed(&boot);
+        let ev = ReleaseEvidence::verified(boot, closed, closed)?;
+        self.forget(&boot);
+        Some(ev)
     }
 
     async fn call(&self, call: GuestCall, scope: Scope, timeout: Duration) -> Option<GuestReply> {
@@ -221,19 +254,30 @@ impl ActorBackendProxy {
             .remove(boot);
     }
 
-    /// The service-side sender drops on actor loss, release or disconnect of the session.
+    /// The service-side sender drops on actor loss, release, session failure, or loss of the
+    /// boot's guest link as the actor reports it over the control lane.
     fn connect(&self, boot: BootIdentity) -> LiveBoot {
         let (tx, rx) = watch::channel(());
         let (rpc, live) = (Arc::clone(&self.rpc), Arc::clone(&self.live));
         live.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(boot, tx);
+        let scope = scope_for(boot.vm.vm_id, boot.boot_id);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(LOSS_POLL).await;
+                let link = Arc::clone(&rpc);
+                let up = tokio::task::spawn_blocking(move || {
+                    let body = serde_json::to_vec(&boot).ok()?;
+                    link.control(Verb::Reconcile, scope, body, LINK_POLL).ok()
+                })
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|(verb, body)| verb == Verb::Observation && body == [1]);
                 let mut map = live.lock().unwrap_or_else(PoisonError::into_inner);
                 let closed = map.get(&boot).is_none_or(watch::Sender::is_closed);
-                if closed || !rpc.alive() {
+                if closed || !up || !rpc.alive() {
                     map.remove(&boot);
                     return;
                 }
@@ -264,11 +308,10 @@ impl ActorBackendProxy {
                 Duration::from_millis(budget_ms),
             )
             .await;
-        let GuestReply::Released(ev) = reply? else {
+        let GuestReply::Released = reply? else {
             return None;
         };
-        (ev.boot() == boot).then(|| self.forget(&boot))?;
-        Some(ev)
+        self.released(boot)
     }
 }
 
@@ -323,11 +366,12 @@ impl LiveBackendPort for ActorBackendProxy {
                 scope_for(boot.vm.vm_id, boot.boot_id),
                 Duration::from_millis(budget_ms),
             );
-            let GuestReply::Ready(w) = reply.await? else {
+            let GuestReply::Ready(frame) = reply.await? else {
                 return None;
             };
-            let digest: [u8; 32] = Sha256::digest(token).into();
-            (w.boot() == boot && w.challenge_digest() == digest).then_some(w)
+            (frame.len() <= 2 * READY_FRAME_MAX).then_some(())?;
+            let witness = challenge.verify(&hex::decode(frame).ok()?)?;
+            self.ledger.running(&boot).then_some(witness)
         })
     }
 
@@ -356,10 +400,10 @@ impl LiveBackendPort for ActorBackendProxy {
                 .call(call, scope, Duration::from_millis(budget_ms))
                 .await
             {
-                Some(GuestReply::Stopped(Some(ev))) if ev.boot() == boot => {
-                    self.forget(&boot);
-                    Guarded::Delivered(GracefulStop::Released(ev))
-                }
+                Some(GuestReply::Stopped(true)) => Guarded::Delivered(
+                    self.released(boot)
+                        .map_or(GracefulStop::NeedsReap, GracefulStop::Released),
+                ),
                 _ => Guarded::Delivered(GracefulStop::NeedsReap),
             }
         })
@@ -395,156 +439,11 @@ impl LiveBackendPort for ActorBackendProxy {
                 scope_for(vm.vm_id, vm.claim),
                 Duration::from_millis(budget_ms),
             );
-            let GuestReply::Disposed(release) = reply.await? else {
+            let GuestReply::Disposed = reply.await? else {
                 return None;
             };
-            (release.vm() == vm).then_some(release)
+            let (gone, settled) = self.storage.settled(&offline);
+            StorageRelease::verified(vm, gone, settled)
         })
-    }
-}
-
-/// Fails every media request: verity media and the enrolled launcher arrive with F-3e.
-struct NoMedia;
-
-impl GuestMediaSource for NoMedia {
-    fn held_immutable(&self, _: &Binding, _: VerityRole) -> AdmitResult<(HeldImmutable, File)> {
-        Err(Refusal::GateClosed)
-    }
-    fn birth_media(&self, _: &Binding) -> AdmitResult<GuestMedia> {
-        Err(Refusal::GateClosed)
-    }
-    fn launcher(&self, _: &Binding) -> AdmitResult<(File, Vec<CString>)> {
-        Err(Refusal::GateClosed)
-    }
-    fn dispose(&self, _: &OfflineTestVm) -> AdmitResult<bool> {
-        Err(Refusal::GateClosed)
-    }
-}
-
-/// The actor fence for a pushed wire grant: only a grant of exactly `kind` whose boot and
-/// operation are this boot is accepted into `PublicEffects`; anything else is refused before
-/// acceptance, so no fence is bound and the custody refuses every Go `sendmsg` and `cont`.
-fn bind_fence(
-    effects: &PublicEffects,
-    boot: &BootIdentity,
-    grant: &[u8],
-    kind: EffectKind,
-) -> Option<Arc<dyn WriteFence>> {
-    let (granted_boot, operation): (Id, Id) = (
-        grant.get(20..36)?.try_into().ok()?,
-        grant.get(36..52)?.try_into().ok()?,
-    );
-    let matches = effect_kind(*grant.get(52)?).ok()? == kind
-        && granted_boot == boot.boot_id
-        && operation == boot.boot_id;
-    (matches && effects.accept(grant)).then(|| effects.fence(boot, operation, kind))
-}
-
-/// Actor side: the one guest custody of this actor session.
-pub(super) struct ActorGuest {
-    backend: LiveBackend<NativeGuestCustody>,
-    fences: StopFenceRegistry,
-    effects: PublicEffects,
-    boots: HashMap<BootIdentity, watch::Receiver<()>>,
-}
-
-impl ActorGuest {
-    /// Must run inside the Tokio runtime that drives QMP for this custody.
-    pub(super) fn open(
-        issuer: Arc<InstalledIssuer>,
-        channel: ActorChannel,
-        env: &ActorEnv,
-        effects: PublicEffects,
-    ) -> Result<Self> {
-        let journal = Arc::new(super::journal::ActorJournalProxy::new(
-            channel,
-            env.invocation,
-        ));
-        let parts = FenceParts {
-            issuer,
-            journal,
-            producers: Arc::new(UnavailableGuestProducers),
-            installation: env.installation,
-            principal: env.principal.clone(),
-        };
-        let (custody, fences) = NativeGuestCustody::open(parts, Arc::new(NoMedia))
-            .map_err(|r| anyhow::anyhow!("guest custody refused: {r:?}"))?;
-        Ok(Self {
-            backend: LiveBackend::new(custody)?,
-            fences,
-            effects,
-            boots: HashMap::new(),
-        })
-    }
-
-    pub(super) fn handle(
-        &mut self,
-        frame: &Frame,
-        runtime: &tokio::runtime::Runtime,
-    ) -> Option<(Verb, Vec<u8>)> {
-        let call: GuestCall = serde_json::from_slice(&frame.body).ok()?;
-        (call.verb() == frame.verb).then_some(())?;
-        let reply = runtime.block_on(self.dispatch(call))?;
-        Some((Verb::Status, serde_json::to_vec(&reply).ok()?))
-    }
-
-    async fn dispatch(&mut self, call: GuestCall) -> Option<GuestReply> {
-        let by = |ms: u64| TokioInstant::now() + Duration::from_millis(ms);
-        match call {
-            GuestCall::Start {
-                boot,
-                grant,
-                budget_ms,
-            } => {
-                let fence = bind_fence(&self.effects, &boot, &grant, EffectKind::Start)?;
-                self.fences.bind_start(boot, fence).ok()?;
-                let live = self.backend.start(boot, by(budget_ms)).await?;
-                (live.identity == boot).then_some(())?;
-                self.boots.insert(boot, live.guest_connected);
-                Some(GuestReply::Started)
-            }
-            GuestCall::Ready {
-                boot,
-                token,
-                budget_ms,
-            } => {
-                let challenge = ReadinessChallenge::remote(boot, token);
-                self.backend
-                    .readiness(&challenge, by(budget_ms))
-                    .await
-                    .map(GuestReply::Ready)
-            }
-            GuestCall::Stop {
-                boot,
-                grant,
-                budget_ms,
-            } => {
-                let fence = bind_fence(&self.effects, &boot, &grant, EffectKind::Stop)?;
-                self.fences.bind(boot, fence).ok()?;
-                let stopped = match self.backend.graceful_stop(boot, by(budget_ms)).await {
-                    GracefulStop::Released(ev) => Some(ev),
-                    GracefulStop::NeedsReap => None,
-                };
-                Some(GuestReply::Stopped(stopped))
-            }
-            GuestCall::Release {
-                boot,
-                force,
-                budget_ms,
-            } => {
-                let ev = if force {
-                    self.backend.force_reap(boot, by(budget_ms)).await
-                } else {
-                    self.backend.recover(boot, by(budget_ms)).await
-                }?;
-                self.boots.remove(&boot);
-                Some(GuestReply::Released(ev))
-            }
-            GuestCall::Dispose { offline, budget_ms } => self
-                .backend
-                .dispose(offline, by(budget_ms))
-                .await
-                .map(GuestReply::Disposed),
-        }
     }
 }

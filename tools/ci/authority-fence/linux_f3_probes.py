@@ -16,6 +16,9 @@ F-3d: the live service-actor route compiles ``vm::linux_installed`` into the Lin
 guest journal server is built only through ``open_server`` (private ``new``), its paused
 qualification keeps ``JournalAuthority`` private to the service side, and the serializable remote
 closure report stays behind the private ``closure::remote`` module (only re-exports cross it).
+The same-boot remote seal is reachable only through the vm-scoped ``seal_closure_report``
+re-export: neither the route (through the private ``closure`` module) nor the service (outside
+``crate::vm``) can name ``seal_remote_same_boot`` or the seal itself.
 """
 
 ADM = "crate::vm::linux_test_admission::native"
@@ -88,6 +91,12 @@ RESOLVE = {
     "route": [
         ("installed_qualification_private", {"E0603"}, "InstalledQualification",
          "use super::qualifier::InstalledQualification as _R1;"),
+        ("route_cannot_reach_same_boot_seal", {"E0603"}, "closure",
+         f"pub fn _r4() {{ let _ = {ADM}::closure::remote::seal_remote_same_boot; }}"),
+    ],
+    "installed": [
+        ("service_cannot_reach_remote_seal", {"E0603"}, "native",
+         f"use {ADM}::seal_closure_report as _N1;"),
     ],
 }
 

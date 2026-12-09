@@ -8,7 +8,7 @@ use crate::{
     store::vm::installed_linux::InstalledScope,
     vm::{
         ArtifactEvidence, ArtifactSlot, PairSlots,
-        linux_installed::{GoldenCatalog, guest_journal_server},
+        linux_installed::{GoldenCatalog, LeafRegistry, guest_journal_server},
         paths::{ArtifactPin, FileIdentity},
     },
 };
@@ -94,10 +94,12 @@ fn first() -> LiveWitnesses {
 fn native_effects_live_backend_is_singleton() {
     let clock = Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap());
     let rpc: Arc<dyn ActorRpc> = Arc::new(Actor(true));
+    let leaves = Arc::new(LeafRegistry::new(4_242));
     let live = Arc::new(ActorBackendProxy::new(
         Arc::clone(&rpc),
         Arc::new(UnissuedGrants),
-        guest_journal_server([1; 16], [2; 16]),
+        guest_journal_server([1; 16], [2; 16], None, leaves),
+        Arc::new(UnsettledStorage),
         Arc::clone(&clock),
     ));
     let enrollment = Arc::new(active_for_peer(1_000, 1_000));

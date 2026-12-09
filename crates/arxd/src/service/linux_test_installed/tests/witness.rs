@@ -25,6 +25,9 @@ impl ActorRpc for Actor {
     ) -> Result<(Verb, Vec<u8>)> {
         bail!("no actor in this test")
     }
+    fn control(&self, _: Verb, _: Scope, _: Vec<u8>, _: Duration) -> Result<(Verb, Vec<u8>)> {
+        bail!("no actor in this test")
+    }
     fn alive(&self) -> bool {
         self.0
     }

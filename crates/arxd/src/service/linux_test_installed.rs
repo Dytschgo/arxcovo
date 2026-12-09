@@ -38,6 +38,13 @@ pub(crate) mod release;
 mod release_store;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod runtime;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+mod session;
 #[cfg(any(test, target_os = "linux"))]
 mod slot;
 #[cfg(all(

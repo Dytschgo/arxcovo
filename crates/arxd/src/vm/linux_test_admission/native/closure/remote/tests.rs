@@ -284,27 +284,39 @@ fn journaled_seal_requires_route_fresh_service_leaf_and_pidfd_death() {
     let dead = dead_pidfd();
     let identity = fx.auth.scope.identity();
     let witness = |received, pidfd| held(&fx.leaf, received, pidfd);
-    let bytes = fx.report(&session).encode().unwrap();
+    // Every case encodes a fresh report for the session's current sequence, so each refusal
+    // below is for its own reason and never for a replayed sequence.
     let seal = |s: &mut ActorSession, route, w: &ServiceWitness<'_>| {
+        let bytes = fx.report(s).encode().unwrap();
         seal_closure_report(s, route, &bytes, &fx.rec, &identity, w)
     };
     let now = Instant::now;
+    // A route mismatch refuses before the session check and consumes no sequence.
     assert_eq!(
         seal(&mut session, Route::Graceful, &witness(now(), Some(&dead))),
         Err(DENY)
     );
+    assert_eq!(session.next_sequence, 7);
+    // A reaped child without a pidfd passes the session check (consuming 7), then refuses.
     assert_eq!(
         seal(&mut session, Route::Force, &witness(now(), None)),
         Err(DENY)
     );
+    assert_eq!(session.next_sequence, 8);
     if let Some(stale) = Instant::now().checked_sub(Duration::from_secs(3)) {
+        // Fresh sequence 8: authenticates, then refuses on the stale service observation.
         assert_eq!(
             seal(&mut session, Route::Force, &witness(stale, Some(&dead))),
             Err(DENY)
         );
+        assert_eq!(
+            session.next_sequence, 9,
+            "refused for staleness, not replay"
+        );
     }
     let oversized = vec![b' '; REPORT_MAX + 1];
     let w = witness(now(), Some(&dead));
+    let before = session.next_sequence;
     assert_eq!(
         seal_closure_report(
             &mut session,
@@ -316,7 +328,9 @@ fn journaled_seal_requires_route_fresh_service_leaf_and_pidfd_death() {
         ),
         Err(DENY)
     );
+    assert_eq!(session.next_sequence, before);
     let sealed = seal(&mut session, Route::Force, &witness(now(), Some(&dead))).unwrap();
+    assert_eq!(session.next_sequence, before + 1);
     let (_, actor, ..) = fx.rec.host_actor_leaf;
     let again = closure_report(&sealed, actor, 8, fx.rec.revision).unwrap();
     let expect = RemoteClosureReport {

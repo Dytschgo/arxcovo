@@ -8,22 +8,32 @@
 //! its own observations. No owning proof, original wait, `Instant`, permit, DB handle or
 //! executable name is representable on the wire.
 //!
-//! [`ActorChannel`] is the actor's single reader of the session. While one service request is
-//! being served, the actor's journal proxy may send nested `Journal` requests on the same
-//! stream; outside a served request a nested request refuses without touching the stream.
+//! [`ActorChannel`] is the actor's single reader of the request lane. While one service request
+//! is being served, the actor's journal proxy may send nested `Journal` requests (with the
+//! descriptor role that exact call needs) on the same stream; outside a served request a nested
+//! request refuses without touching the stream. Grants, `Revoke` and guest-link polls use the
+//! separate control lane ([`ControlLane`]) so they never wait behind a guest operation.
 #![forbid(unsafe_code)]
 
 mod catalog;
 mod guest;
 mod journal;
+mod kernel;
+mod lane;
+mod leaves;
+mod producers;
 mod qualifier;
 
-pub(crate) use catalog::{CatalogBinding, GoldenCatalog};
-pub(crate) use guest::{ActorBackendProxy, UnissuedGrants};
-pub(crate) use journal::open_server as guest_journal_server;
-pub(crate) use qualifier::qualify_installed;
+pub(crate) use catalog::{CatalogBinding, GoldenCatalog, GoldenPublication, GoldenPublisher};
+pub(crate) use guest::{ActorBackendProxy, StorageSettlement, UnissuedGrants, UnsettledStorage};
+pub(crate) use journal::{LedgerView, ServiceLedger, open_server as guest_journal_server};
+pub(in crate::vm) use kernel::{ActorCgroup, read_at, status_field};
+pub(crate) use lane::{ControlLane, recv_frame};
+pub(crate) use leaves::LeafRegistry;
+pub(crate) use qualifier::{QualifierInputs, qualify_installed};
 
 use crate::{
+    mcp::vm::linux_test_run::BootIdentity,
     service::linux_test_installed::{
         clock::PairedClock,
         protocol::{Frame, Scope, Session, Verb, read_frame, write_frame},
@@ -36,10 +46,11 @@ use crate::{
 use anyhow::{Result, bail, ensure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
+    collections::HashMap,
     ffi::CString,
     io,
     os::{
-        fd::{AsFd, OwnedFd},
+        fd::{AsFd, BorrowedFd, OwnedFd},
         unix::net::UnixStream,
     },
     sync::{
@@ -48,6 +59,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::watch;
 
 /// Deadline of one nested journal exchange and of the revoke drain wait.
 const NESTED: Duration = Duration::from_secs(5);
@@ -67,14 +79,28 @@ pub(crate) trait ActorRpc: Send + Sync {
         timeout: Duration,
         journal: Option<&dyn JournalServer>,
     ) -> Result<(Verb, Vec<u8>)>;
+    /// One request and its reply on the control lane (`Grant`, `Revoke`, `Reconcile`), which
+    /// never waits behind an in-flight `call`.
+    fn control(
+        &self,
+        verb: Verb,
+        scope: Scope,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<(Verb, Vec<u8>)>;
     /// The original actor process is alive and the session has not failed.
     fn alive(&self) -> bool;
 }
 
-/// Service side of nested actor journal requests; always answers with a bounded body.
+/// Service side of nested actor journal requests; always answers with a bounded body. `fds`
+/// are the descriptors that arrived with the request; the server decides whether that exact
+/// call may carry them and refuses otherwise.
 pub(crate) trait JournalServer: Send + Sync {
-    fn serve(&self, scope: &Scope, body: &[u8]) -> Vec<u8>;
+    fn serve(&self, scope: &Scope, body: &[u8], fds: Vec<OwnedFd>) -> Vec<u8>;
 }
+
+/// Actor-side guest link state per boot: the receiver of the backend's monitored guest stream.
+pub(super) type GuestLinks = Arc<Mutex<HashMap<BootIdentity, watch::Receiver<()>>>>;
 
 /// Writes the one-use bootstrap handoff for a child end's `SO_COOKIE` (actor side).
 pub(crate) trait BootstrapStager: Send + Sync {
@@ -164,8 +190,13 @@ impl ActorChannel {
         write_frame(&mut io.stream, &reply)
     }
 
-    /// One nested `Journal` request while a service request is served.
-    pub(crate) fn journal(&self, scope: Scope, body: Vec<u8>) -> Result<Vec<u8>> {
+    /// One nested `Journal` request while a service request is served; `fds` ride on it.
+    pub(crate) fn journal(
+        &self,
+        scope: Scope,
+        body: Vec<u8>,
+        fds: &[BorrowedFd<'_>],
+    ) -> Result<Vec<u8>> {
         ensure!(
             self.serving.load(Ordering::SeqCst),
             "journal outside a served request"
@@ -177,12 +208,15 @@ impl ActorChannel {
             .ok_or_else(|| anyhow::anyhow!("journal deadline overflow"))?;
         let request = io.session.next(Verb::Journal, scope, deadline, body)?;
         io.stream.set_read_timeout(Some(NESTED))?;
-        write_frame(&mut io.stream, &request)?;
-        let reply = read_frame(&mut io.stream);
+        lane::send_frame(&io.stream, &request, fds)?;
+        let reply = recv_frame(&mut io.stream);
         io.stream.set_read_timeout(None)?;
-        let reply = reply?;
+        let (reply, carried) = reply?;
         io.session.accept(&reply, self.now()?)?;
-        ensure!(reply.verb == Verb::JournalReply, "unexpected journal reply");
+        ensure!(
+            reply.verb == Verb::JournalReply && carried.is_empty(),
+            "unexpected journal reply"
+        );
         Ok(reply.body)
     }
 }
@@ -195,16 +229,17 @@ fn is_eof(e: &anyhow::Error) -> bool {
 /// Actor-side dispatcher: one per authenticated session.
 pub(crate) struct ActorDispatcher {
     channel: ActorChannel,
-    effects: PublicEffects,
     guest: guest::ActorGuest,
     qualifier: qualifier::ActorQualifierBridge,
 }
 
 impl ActorDispatcher {
     /// Opens the actor's issuer over the request and dedicated authority sockets, then the
-    /// guest custody and qualifier host. `epoch` is the service's grant epoch from `Enrolled`.
+    /// guest custody and qualifier host, and starts the control lane's own reader thread.
+    /// `epoch` is the service's grant epoch from `Enrolled`.
     pub(crate) fn open(
         channel: ActorChannel,
+        control: ControlLane,
         request: &UnixStream,
         authority: &UnixStream,
         env: &ActorEnv,
@@ -223,12 +258,22 @@ impl ActorDispatcher {
                 .map_err(io::Error::other)
         })
         .ok_or_else(|| anyhow::anyhow!("grant epoch"))?;
+        let cgroup = ActorCgroup::open().ok().map(Arc::new);
+        let links = GuestLinks::default();
         let _guard = runtime.enter();
-        let guest = guest::ActorGuest::open(issuer.clone(), channel.clone(), env, effects.clone())?;
-        let qualifier = qualifier::ActorQualifierBridge::open(issuer, env, runtime.handle());
+        let guest = guest::ActorGuest::open(
+            issuer.clone(),
+            channel.clone(),
+            env,
+            (effects.clone(), Arc::clone(&links), cgroup.clone()),
+        )?;
+        let qualifier =
+            qualifier::ActorQualifierBridge::open(issuer, env, runtime.handle(), cgroup);
+        std::thread::Builder::new()
+            .name("arx-actor-control".into())
+            .spawn(move || control.serve(&effects, &links))?;
         Ok(Self {
             channel,
-            effects,
             guest,
             qualifier,
         })
@@ -245,11 +290,6 @@ impl ActorDispatcher {
 
     fn handle(&mut self, frame: &Frame, runtime: &tokio::runtime::Runtime) -> (Verb, Vec<u8>) {
         let outcome = match frame.verb {
-            Verb::Grant => self
-                .effects
-                .accept(&frame.body)
-                .then(|| (Verb::Status, vec![1])),
-            Verb::Revoke => revoke(&self.effects, &frame.body),
             Verb::QualifierStep => self.qualifier.handle(&frame.body),
             Verb::GuestStart
             | Verb::GuestReady

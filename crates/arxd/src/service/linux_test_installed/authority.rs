@@ -6,7 +6,11 @@
 //! invocation, so a `Hello` from any other invocation (a forged actor or a CLI process) fails
 //! `Session::accept` and nothing is minted: no enrollment record, no epoch, no grant. Only then
 //! is `owner-enrollment.v1` (0400, 364 bytes) written atomically and `Enrolled` sent. The second
-//! connection from the same live process becomes the dedicated `ARXAUTH1` authority channel.
+//! connection from the same live process becomes the dedicated `ARXAUTH1` authority channel and
+//! the third the control lane (its own preamble challenge, `Hello` and the same `Enrolled` body),
+//! which carries grant renewal, revoke and guest-link polls beside long guest requests. Every
+//! accept is bounded: a peer that never connects (or a same-UID process that connects first and
+//! fails verification) costs at most the deadline and mints nothing.
 #![forbid(unsafe_code)]
 
 use super::{
@@ -16,10 +20,9 @@ use super::{
         parse_cgroup, parse_invocation, verify_actor_peer,
     },
     clock::PairedClock,
-    grants::{GrantRegistry, RevokeAck, RevokeOutcome},
-    protocol::{Frame, Role, Scope, Session, Verb, read_frame, write_frame},
+    protocol::{Frame, Role, Session, Verb, read_frame, write_frame},
+    session::{ActorSession, Lane},
 };
-use crate::vm::linux_installed::{ActorRpc, JournalServer};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -37,14 +40,13 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
-const IO_DEADLINE: Duration = Duration::from_secs(5);
+pub(crate) const IO_DEADLINE: Duration = Duration::from_secs(5);
+/// How long the service waits for the manager-started actor's first connection.
+const ACCEPT_DEADLINE: Duration = Duration::from_secs(30);
 const PROC_TEXT: u64 = 64 * 1024;
 const AUTH_MAGIC: &[u8; 8] = b"ARXAUTH1";
 const AUTH_REQUEST: usize = 33;
@@ -191,6 +193,7 @@ impl ActorRoute {
             Err(e) => return Err(e.into()),
         }
         let listener = UnixListener::bind(&path)?;
+        listener.set_nonblocking(true)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         if rustix::process::geteuid().is_root() {
             std::os::unix::fs::chown(&path, Some(cfg.owner.0), Some(cfg.owner.1))?;
@@ -208,8 +211,33 @@ impl ActorRoute {
         Ok(self.clock.sample()?.release().monotonic_ms)
     }
 
-    fn accept_verified(&self) -> Result<(UnixStream, Observed)> {
-        let (stream, _) = self.listener.accept()?;
+    /// The next connection within `within`, verified in the kernel before any byte is read.
+    fn accept_verified(&self, within: Duration) -> Result<(UnixStream, Observed)> {
+        let deadline = Instant::now() + within;
+        let stream = loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    ensure!(!left.is_zero(), "actor accept deadline");
+                    let slice = Timespec {
+                        tv_sec: i64::try_from(left.as_secs())?,
+                        tv_nsec: i64::from(left.subsec_nanos()),
+                    };
+                    let mut fds = [PollFd::from_borrowed_fd(
+                        self.listener.as_fd(),
+                        PollFlags::IN,
+                    )];
+                    match poll(&mut fds, Some(&slice)) {
+                        Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                        Err(e) => return Err(std::io::Error::from(e).into()),
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(IO_DEADLINE))?;
         stream.set_write_timeout(Some(IO_DEADLINE))?;
         let seen = self.probe.observe(&stream)?;
@@ -222,23 +250,39 @@ impl ActorRoute {
         Ok((stream, seen))
     }
 
-    /// Authenticates one actor and enrolls it. Any refusal leaves no record and mints nothing.
-    pub(crate) fn accept(&self) -> Result<ActorSession> {
-        let (mut stream, seen) = self.accept_verified()?;
-        let challenge = random16()?;
+    /// A further connection of the same enrolled process (same pid, start time and invocation).
+    fn accept_same(&self, seen: &Observed, what: &str) -> Result<UnixStream> {
+        let (stream, again) = self.accept_verified(IO_DEADLINE)?;
+        ensure!(
+            (again.facts.pid, again.facts.start_ticks, again.invocation)
+                == (seen.facts.pid, seen.facts.start_ticks, seen.invocation),
+            "{what} from another process"
+        );
+        Ok(stream)
+    }
+
+    /// Writes a fresh preamble and accepts exactly the kernel-observed invocation's `Hello`.
+    fn greet(&self, stream: &mut UnixStream, invocation: [u8; 16]) -> Result<(Session, Frame)> {
         let mut pre = [0; PREAMBLE];
-        pre[..16].copy_from_slice(&challenge);
+        pre[..16].copy_from_slice(&random16()?);
         pre[16..32].copy_from_slice(&self.cfg.installation);
         pre[32..].copy_from_slice(&self.cfg.boot);
         stream.write_all(&pre)?;
-        let mut session =
-            Session::new(Role::Service, binding_from_preamble(&pre, seen.invocation))?;
-        let hello = read_frame(&mut stream)?;
+        let mut session = Session::new(Role::Service, binding_from_preamble(&pre, invocation))?;
+        let hello = read_frame(stream)?;
         session.accept(&hello, self.now()?)?;
         ensure!(
             hello.verb == Verb::Hello && hello.body.is_empty(),
             "actor did not say Hello"
         );
+        Ok((session, hello))
+    }
+
+    /// Authenticates one actor and enrolls it. Any refusal before the record leaves no record
+    /// and mints nothing; a refusal after it leaves no session (the record names no live one).
+    pub(crate) fn accept(&self) -> Result<ActorSession> {
+        let (mut stream, seen) = self.accept_verified(ACCEPT_DEADLINE)?;
+        let (mut session, hello) = self.greet(&mut stream, seen.invocation)?;
         let record = EnrollmentRecord {
             owner: self.cfg.owner,
             peer: random16()?,
@@ -270,24 +314,27 @@ impl ActorRoute {
         let mut body = epoch.to_le_bytes().to_vec();
         body.extend_from_slice(&self.cfg.installation);
         body.extend_from_slice(self.cfg.principal.as_bytes());
-        let enrolled = session.next(Verb::Enrolled, hello.scope, hello.deadline_mono_ms, body)?;
+        let enrolled = session.next(
+            Verb::Enrolled,
+            hello.scope,
+            hello.deadline_mono_ms,
+            body.clone(),
+        )?;
         write_frame(&mut stream, &enrolled)?;
-        let (authority, again) = self.accept_verified()?;
-        ensure!(
-            (again.facts.pid, again.facts.start_ticks, again.invocation)
-                == (seen.facts.pid, seen.facts.start_ticks, seen.invocation),
-            "authority channel from another process"
-        );
+        let authority = self.accept_same(&seen, "authority channel")?;
         spawn_authority(authority, grant_payload(&record))?;
+        let mut control = self.accept_same(&seen, "control lane")?;
+        let (mut lane, hello) = self.greet(&mut control, seen.invocation)?;
+        let again = lane.next(Verb::Enrolled, hello.scope, hello.deadline_mono_ms, body)?;
+        write_frame(&mut control, &again)?;
         stream.set_read_timeout(None)?;
-        Ok(ActorSession {
-            io: Mutex::new((stream, session)),
-            pidfd: seen.pidfd,
-            failed: AtomicBool::new(false),
-            clock: Arc::clone(&self.clock),
-            epoch,
-            invocation: seen.invocation,
-        })
+        Ok(ActorSession::assemble(
+            Lane::new(stream, session),
+            Lane::new(control, lane),
+            seen.pidfd,
+            Arc::clone(&self.clock),
+            (epoch, seen.invocation, seen.facts.pid),
+        ))
     }
 }
 
@@ -312,9 +359,9 @@ fn grant_payload(r: &EnrollmentRecord) -> [u8; AUTH_PAYLOAD] {
     p
 }
 
-/// Serves `ARXAUTH1` on the dedicated authority channel. Child bindings come from the service's
-/// guest journal producers (F-3e); until then every child verb (2) closes the channel and the
-/// actor refuses the child.
+/// Serves `ARXAUTH1` on the dedicated authority channel. Child bindings need the service's guest
+/// ledger attempt bindings, which F-3f composes (declared in its scope); until then every child
+/// verb (2) closes the channel and the actor refuses the child.
 fn spawn_authority(mut stream: UnixStream, grant: [u8; AUTH_PAYLOAD]) -> Result<()> {
     stream.set_read_timeout(None)?;
     std::thread::Builder::new()
@@ -338,111 +385,6 @@ fn spawn_authority(mut stream: UnixStream, grant: [u8; AUTH_PAYLOAD]) -> Result<
             }
         })?;
     Ok(())
-}
-
-/// The service end of one enrolled actor session.
-pub(crate) struct ActorSession {
-    io: Mutex<(UnixStream, Session)>,
-    pidfd: OwnedFd,
-    failed: AtomicBool,
-    clock: Arc<PairedClock>,
-    epoch: u64,
-    invocation: [u8; 16],
-}
-
-impl ActorSession {
-    pub(crate) fn epoch(&self) -> u64 {
-        self.epoch
-    }
-
-    pub(crate) fn invocation(&self) -> [u8; 16] {
-        self.invocation
-    }
-
-    fn exchange(
-        &self,
-        verb: Verb,
-        scope: Scope,
-        body: Vec<u8>,
-        timeout: Duration,
-        journal: Option<&dyn JournalServer>,
-    ) -> Result<Frame> {
-        ensure!(self.alive(), "actor session lost");
-        let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
-        let (stream, session) = &mut *io;
-        let now = self.clock.sample()?.release().monotonic_ms;
-        let deadline = now
-            .checked_add(u64::try_from(timeout.as_millis())?)
-            .context("deadline")?;
-        write_frame(stream, &session.next(verb, scope, deadline, body)?)?;
-        stream.set_read_timeout(Some(timeout))?;
-        loop {
-            let frame = read_frame(stream)?;
-            session.accept(&frame, self.clock.sample()?.release().monotonic_ms)?;
-            if frame.verb != Verb::Journal {
-                return Ok(frame);
-            }
-            let answer = journal.map_or_else(Vec::new, |j| j.serve(&frame.scope, &frame.body));
-            let reply = session.next(
-                Verb::JournalReply,
-                frame.scope,
-                frame.deadline_mono_ms,
-                answer,
-            )?;
-            write_frame(stream, &reply)?;
-        }
-    }
-
-    /// `Revoke(epoch)` and accounting of the actor's ACK; no ACK leaves the charges unconfirmed.
-    pub(crate) fn revoke(&self, registry: &GrantRegistry) -> RevokeOutcome {
-        registry.close();
-        let ack = self
-            .call(
-                Verb::Revoke,
-                Scope::default(),
-                self.epoch.to_le_bytes().to_vec(),
-                IO_DEADLINE,
-                None,
-            )
-            .ok()
-            .filter(|(verb, _)| *verb == Verb::RevokeAck)
-            .and_then(|(_, body)| RevokeAck::decode(&body))
-            .filter(|ack| ack.epoch == self.epoch);
-        match ack {
-            Some(ack) => registry.accept_ack(&ack),
-            None => registry.accept_ack(&RevokeAck {
-                epoch: 0,
-                effects: Vec::new(),
-            }),
-        }
-    }
-}
-
-impl ActorRpc for ActorSession {
-    fn call(
-        &self,
-        verb: Verb,
-        scope: Scope,
-        body: Vec<u8>,
-        timeout: Duration,
-        journal: Option<&dyn JournalServer>,
-    ) -> Result<(Verb, Vec<u8>)> {
-        match self.exchange(verb, scope, body, timeout, journal) {
-            Ok(frame) => Ok((frame.verb, frame.body)),
-            Err(e) => {
-                self.failed.store(true, Ordering::SeqCst);
-                Err(e)
-            }
-        }
-    }
-
-    fn alive(&self) -> bool {
-        if self.failed.load(Ordering::SeqCst) {
-            return false;
-        }
-        let mut fds = [PollFd::from_borrowed_fd(self.pidfd.as_fd(), PollFlags::IN)];
-        poll(&mut fds, Some(&Timespec::default())).is_ok_and(|n| n == 0)
-    }
 }
 
 /// The actor's view of `Enrolled`: grant epoch, installation and principal.

@@ -2,14 +2,16 @@
 //! actor session. `open` acquires everything fallibly, in an order whose first unavailable
 //! dependency refuses before any socket, record or grant exists; in F-3d the deployment and
 //! storage writer custody are not composed, so the hook returns `None` and TEST stays closed in
-//! production (F-3f opens it). `live_backend` returns the one cached `Arc` of the actor proxy;
+//! production (F-3f opens it). The service ledger, storage settlement and qualifier inputs are
+//! constructor parameters ([`ServiceComposition`]); the leaf registry is per session, keyed to
+//! the kernel-observed actor pid; grants are renewed by a heartbeat on the control lane. `live_backend` returns the one cached `Arc` of the actor proxy;
 //! witnesses are re-acquired per call and fall back only to the last good acquired set with
 //! `custody_intact` cleared, never to a sentinel. Every Linux/KVM/cgroup2/pidfd/`SO_PEERCRED`/QMP
 //! path behind it is **unverified on real hardware**.
 #![forbid(unsafe_code)]
 
 use super::{
-    authority::{ActorRoute, ActorSession, KernelProbe, RouteConfig},
+    authority::{ActorRoute, KernelProbe, RouteConfig},
     clock::{KernelClock, PairedClock},
     grants::GrantRegistry,
     protocol::Scope,
@@ -17,6 +19,7 @@ use super::{
     runtime::{
         BoxFuture, CloneEffectFailure, InstalledTestEffects, LiveBackendPort, QualificationResult,
     },
+    session::ActorSession,
     witness::{self, DeploymentFacts, Phase, Unwired, WitnessSources},
 };
 use crate::{
@@ -28,8 +31,9 @@ use crate::{
     vm::{
         DiskClaim, FailureReason, HostObservation, Id, InstalledCreatePlan, Resources,
         linux_installed::{
-            ActorBackendProxy, ActorRpc, CatalogBinding, UnissuedGrants, guest_journal_server,
-            qualify_installed,
+            ActorBackendProxy, ActorRpc, CatalogBinding, LeafRegistry, QualifierInputs,
+            ServiceLedger, StorageSettlement, UnissuedGrants, UnsettledStorage,
+            guest_journal_server, qualify_installed,
         },
     },
 };
@@ -38,21 +42,52 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 const RUN_BASE: &str = "/run/arxcovo";
 const QUALIFY_BUDGET: Duration = Duration::from_mins(2);
 
+/// The service-owned custody the route is composed with: its guest ledger and ledger authority,
+/// its storage settlement and its qualifier journal permit and plan.
+pub(crate) struct ServiceComposition {
+    pub(crate) ledger: Option<ServiceLedger>,
+    pub(crate) storage: Arc<dyn StorageSettlement>,
+    pub(crate) qualifier: Option<QualifierInputs>,
+}
+
+impl ServiceComposition {
+    /// F-3d production: no ledger, no storage settlement, no qualifier inputs (F-3e).
+    pub(crate) fn uncomposed() -> Self {
+        Self {
+            ledger: None,
+            storage: Arc::new(UnsettledStorage),
+            qualifier: Some(QualifierInputs::uncomposed()),
+        }
+    }
+}
+
 /// The production hook: `None` (TEST closed) unless every native dependency is available.
 pub(crate) fn open_native_effects(
     layout: &Layout,
     enrollment: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
 ) -> Option<Arc<dyn InstalledTestEffects>> {
-    let effects = NativeInstalledEffects::open(layout, enrollment?, Arc::new(Unwired)).ok()?;
+    let effects = NativeInstalledEffects::open(
+        layout,
+        enrollment?,
+        Arc::new(Unwired),
+        ServiceComposition::uncomposed(),
+    )
+    .ok()?;
     Some(Arc::new(effects))
 }
+
+/// The enrolled session, its grant registry and the heartbeat's stop flag.
+type SessionParts = (Arc<ActorSession>, Arc<GrantRegistry>, Arc<AtomicBool>);
 
 fn ns_identity(name: &str) -> Result<[u8; 16]> {
     let meta = fs::metadata(format!("/proc/self/ns/{name}"))?;
@@ -76,12 +111,13 @@ pub(crate) struct NativeInstalledEffects {
     enrollment: Arc<ValidatedLinuxTestVmEnrollment>,
     clock: Arc<PairedClock>,
     rpc: Arc<dyn ActorRpc>,
-    session: Option<(Arc<ActorSession>, GrantRegistry)>,
+    session: Option<SessionParts>,
     catalog: CatalogBinding,
     deployment: Arc<dyn DeploymentFacts>,
     last_good: Mutex<LiveWitnesses>,
     live: Arc<ActorBackendProxy>,
     qualifier_dir: PathBuf,
+    qualifier: Mutex<Option<QualifierInputs>>,
 }
 
 impl NativeInstalledEffects {
@@ -89,11 +125,17 @@ impl NativeInstalledEffects {
         layout: &Layout,
         enrollment: Arc<ValidatedLinuxTestVmEnrollment>,
         deployment: Arc<dyn DeploymentFacts>,
+        composition: ServiceComposition,
     ) -> Result<Self> {
         let clock = Arc::new(PairedClock::open(Box::new(KernelClock))?);
         let d = deployment.current()?;
         let (catalog, scope, recipe) = deployment.catalog()?;
-        let catalog = CatalogBinding::read_back(&*catalog, &scope, &recipe)?;
+        let catalog = match deployment.publication()? {
+            Some((publisher, golden)) => {
+                CatalogBinding::publish(&*publisher, &scope, &recipe, &golden)?
+            }
+            None => CatalogBinding::read_back(&*catalog, &scope, &recipe)?,
+        };
         let boot = witness::host_boot_id()?;
         let cfg = RouteConfig {
             owner: (enrollment.uid(), enrollment.primary_gid()),
@@ -119,13 +161,15 @@ impl NativeInstalledEffects {
         let probe = Arc::new(KernelProbe);
         let route = ActorRoute::bind(Path::new(RUN_BASE), cfg, probe, Arc::clone(&clock))?;
         let session = Arc::new(route.accept()?);
-        let grants = GrantRegistry::new(session.epoch()).context("grant epoch")?;
+        let grants = Arc::new(GrantRegistry::new(session.epoch()).context("grant epoch")?);
         let rpc: Arc<dyn ActorRpc> = session.clone();
-        let journal = guest_journal_server(session.invocation(), boot);
+        let leaves = Arc::new(LeafRegistry::new(session.actor_pid()));
+        let journal = guest_journal_server(session.invocation(), boot, composition.ledger, leaves);
         let live = Arc::new(ActorBackendProxy::new(
             Arc::clone(&rpc),
             Arc::new(UnissuedGrants),
             journal,
+            composition.storage,
             Arc::clone(&clock),
         ));
         let first = witness::acquire(
@@ -138,10 +182,13 @@ impl NativeInstalledEffects {
                 deployment: &*deployment,
             },
         )?;
+        let stop = Arc::new(AtomicBool::new(false));
+        session.spawn_heartbeat(Arc::clone(&grants), Arc::clone(&stop))?;
         let mut effects =
             Self::with_parts(enrollment, clock, rpc, catalog, deployment, live, first);
-        effects.session = Some((session, grants));
+        effects.session = Some((session, grants, stop));
         effects.qualifier_dir = layout.state().join("linux-test-qualifier");
+        effects.qualifier = Mutex::new(composition.qualifier);
         Ok(effects)
     }
 
@@ -165,6 +212,7 @@ impl NativeInstalledEffects {
             last_good: Mutex::new(first),
             live,
             qualifier_dir: PathBuf::new(),
+            qualifier: Mutex::new(None),
         }
     }
 
@@ -183,9 +231,11 @@ impl NativeInstalledEffects {
 }
 
 impl Drop for NativeInstalledEffects {
-    /// Retirement: close the registry, revoke the actor epoch and account its ACK.
+    /// Retirement: stop the heartbeat, close the registry, revoke the actor epoch and account
+    /// its ACK.
     fn drop(&mut self) {
-        if let Some((session, grants)) = &self.session {
+        if let Some((session, grants, stop)) = &self.session {
+            stop.store(true, Ordering::SeqCst);
             let _ = session.revoke(grants);
         }
     }
@@ -286,12 +336,19 @@ impl InstalledTestEffects for NativeInstalledEffects {
     ) -> BoxFuture<'_, Result<QualificationResult>> {
         let (rpc, dir) = (Arc::clone(&self.rpc), self.qualifier_dir.clone());
         let checked = self.acquire(Phase::Qualification);
+        let inputs = self
+            .qualifier
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         Box::pin(async move {
             checked?;
             let cutoff = tokio::time::Instant::now() + QUALIFY_BUDGET;
             let scope = Scope::default();
-            tokio::task::spawn_blocking(move || qualify_installed(&rpc, scope, &dir, cutoff))
-                .await??;
+            tokio::task::spawn_blocking(move || {
+                qualify_installed(&rpc, scope, &dir, cutoff, inputs)
+            })
+            .await??;
             anyhow::bail!("installed qualification receipts are recorded by the release slice")
         })
     }

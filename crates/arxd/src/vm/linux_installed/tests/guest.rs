@@ -1,12 +1,17 @@
-//! Guest route: actor fence binding and the service proxy's own checks.
+//! Guest route: actor fence binding and the service proxy's own checks. The actor's replies
+//! are dispositions: forged or unconfirmed wire data mints no witness, release or storage
+//! settlement, and a lost guest link drops readiness while the actor stays alive.
 #![forbid(unsafe_code)]
 
 use super::*;
 use crate::{
     mcp::vm::linux_test_run::{DeliveryFence, OwnedTestVm},
     service::linux_test_installed::clock::KernelClock,
+    vm::linux_test_live::native::{EffectKind, PublicEffects},
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use anyhow::Result;
+use arx_guest::protocol::{PROTOCOL_VERSION, Response, ScriptExecution, write_frame};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 fn boot() -> BootIdentity {
     BootIdentity {
@@ -61,6 +66,8 @@ fn start_fence_unbound_refuses_go_and_cont() {
 struct ScriptedRpc {
     calls: AtomicUsize,
     reply: Mutex<Option<(Verb, Vec<u8>)>>,
+    link_up: AtomicBool,
+    polls: AtomicUsize,
 }
 
 impl ActorRpc for ScriptedRpc {
@@ -79,6 +86,16 @@ impl ActorRpc for ScriptedRpc {
             .take()
             .context("no scripted reply")
     }
+    fn control(&self, verb: Verb, _: Scope, body: Vec<u8>, _: Duration) -> Result<(Verb, Vec<u8>)> {
+        assert_eq!(verb, Verb::Reconcile);
+        let polled: BootIdentity = serde_json::from_slice(&body)?;
+        assert_eq!(polled, boot());
+        self.polls.fetch_add(1, Ordering::SeqCst);
+        Ok((
+            Verb::Observation,
+            vec![u8::from(self.link_up.load(Ordering::SeqCst))],
+        ))
+    }
     fn alive(&self) -> bool {
         true
     }
@@ -87,8 +104,23 @@ impl ActorRpc for ScriptedRpc {
 struct NoJournal;
 
 impl JournalServer for NoJournal {
-    fn serve(&self, _: &Scope, _: &[u8]) -> Vec<u8> {
+    fn serve(&self, _: &Scope, _: &[u8], _: Vec<std::os::fd::OwnedFd>) -> Vec<u8> {
         Vec::new()
+    }
+}
+
+/// The service ledger's own view, scripted.
+struct Ledger {
+    closed: bool,
+    running: bool,
+}
+
+impl LedgerView for Ledger {
+    fn closed(&self, b: &BootIdentity) -> bool {
+        self.closed && *b == boot()
+    }
+    fn running(&self, b: &BootIdentity) -> bool {
+        self.running && *b == boot()
     }
 }
 
@@ -111,20 +143,28 @@ impl DeliveryFence for PassFence {
     }
 }
 
-fn proxy(reply: Option<(Verb, Vec<u8>)>) -> (ActorBackendProxy, Arc<ScriptedRpc>) {
+fn proxy(reply: Option<(Verb, Vec<u8>)>, ledger: Ledger) -> (ActorBackendProxy, Arc<ScriptedRpc>) {
     let rpc = Arc::new(ScriptedRpc {
         calls: AtomicUsize::new(0),
         reply: Mutex::new(reply),
+        link_up: AtomicBool::new(true),
+        polls: AtomicUsize::new(0),
     });
     let clock = Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap());
     let proxy = ActorBackendProxy::new(
         rpc.clone(),
         Arc::new(UnissuedGrants),
-        Arc::new(NoJournal),
+        (Arc::new(NoJournal), Arc::new(ledger)),
+        Arc::new(UnsettledStorage),
         clock,
     );
     (proxy, rpc)
 }
+
+const OPEN: Ledger = Ledger {
+    closed: false,
+    running: false,
+};
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -133,46 +173,133 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
+fn status(reply: &GuestReply) -> (Verb, Vec<u8>) {
+    (Verb::Status, serde_json::to_vec(reply).unwrap())
+}
+
 #[test]
 fn guarded_start_without_an_issued_grant_refuses_before_any_request() {
-    let (proxy, rpc) = proxy(Some((Verb::Status, b"\"Started\"".to_vec())));
+    let (p, rpc) = proxy(Some(status(&GuestReply::Started)), OPEN);
     let fence: DeliveryGuard = Arc::new(PassFence);
     let by = TokioInstant::now() + Duration::from_secs(5);
     let rt = runtime();
-    let started = rt.block_on(proxy.start_guarded(boot(), by, fence));
+    let started = rt.block_on(p.start_guarded(boot(), by, fence));
     assert!(matches!(started, Guarded::Refused));
     assert!(
-        rt.block_on(proxy.start(boot(), by)).is_none(),
+        rt.block_on(p.start(boot(), by)).is_none(),
         "unguarded Start never transfers"
     );
     assert_eq!(rpc.calls.load(Ordering::SeqCst), 0);
 }
 
-#[test]
-fn readiness_witness_must_match_the_issued_challenge() {
-    let token = [0x42; 16];
-    let witness = |b: BootIdentity, digest: [u8; 32]| -> Vec<u8> {
-        let w: ReadinessWitness =
-            serde_json::from_value(serde_json::json!({"boot": b, "challenge_digest": digest}))
-                .unwrap();
-        serde_json::to_vec(&GuestReply::Ready(w)).unwrap()
+/// The `HelloAck` a guest answers `token` with.
+fn hello_ack(token: Id) -> String {
+    let mut frame = Vec::new();
+    let ack = Response::HelloAck {
+        challenge: hex::encode(token),
+        version: PROTOCOL_VERSION,
+        script_execution: ScriptExecution::Available,
     };
-    let good: [u8; 32] = Sha256::digest(token).into();
-    let mut other = boot();
-    other.boot_id = [9; 16];
+    write_frame(&mut frame, &ack).unwrap();
+    hex::encode(frame)
+}
+
+#[test]
+fn readiness_is_verified_against_the_service_challenge_and_its_running_record() {
+    let token = [0x42; 16];
+    let challenge = ReadinessChallenge::fixture(boot(), token);
+    let running = || Ledger {
+        closed: false,
+        running: true,
+    };
     let rt = runtime();
     let by = TokioInstant::now() + Duration::from_secs(5);
-    let challenge = ReadinessChallenge::fixture(boot(), token);
-    for (body, ok) in [
-        (witness(boot(), good), true),
-        (witness(boot(), [1; 32]), false),
-        (witness(other, good), false),
-    ] {
-        let (proxy, _) = proxy(Some((Verb::Status, body)));
-        assert_eq!(rt.block_on(proxy.readiness(&challenge, by)).is_some(), ok);
-    }
-    let (proxy, _) = proxy(Some((Verb::Refused, Vec::new())));
-    assert!(rt.block_on(proxy.readiness(&challenge, by)).is_none());
+    let ready = |frame: String, ledger: Ledger| {
+        let (p, _) = proxy(Some(status(&GuestReply::Ready(frame))), ledger);
+        rt.block_on(p.readiness(&challenge, by))
+    };
+    let witness = ready(hello_ack(token), running()).expect("verified frame and running record");
+    assert_eq!(witness.boot(), boot());
+    assert!(
+        ready(hello_ack(token), OPEN).is_none(),
+        "ledger not running"
+    );
+    assert!(
+        ready(hello_ack([0x43; 16]), running()).is_none(),
+        "another challenge"
+    );
+    assert!(ready("zz".to_owned(), running()).is_none(), "not hex");
+    let oversized = format!("{}{}", hello_ack(token), "00".repeat(READY_FRAME_MAX));
+    assert!(ready(oversized, running()).is_none(), "oversized frame");
+    // A witness the actor minted itself is no longer even representable on the wire.
+    let forged = serde_json::to_vec(&serde_json::json!({
+        "Ready": {"boot": boot(), "challenge_digest": vec![0_u8; 32]}
+    }))
+    .unwrap();
+    let (p, _) = proxy(Some((Verb::Status, forged)), running());
+    assert!(rt.block_on(p.readiness(&challenge, by)).is_none());
+    let (p, _) = proxy(Some((Verb::Refused, Vec::new())), running());
+    assert!(rt.block_on(p.readiness(&challenge, by)).is_none());
+}
+
+#[test]
+fn forged_or_unconfirmed_dispositions_settle_no_release_and_clear_no_charge() {
+    let rt = runtime();
+    let by = TokioInstant::now() + Duration::from_secs(5);
+    // The actor claims release, but the service ledger holds no closed record.
+    let (p, _) = proxy(Some(status(&GuestReply::Released)), OPEN);
+    assert!(rt.block_on(p.force_reap(boot(), by)).is_none());
+    let (p, _) = proxy(Some(status(&GuestReply::Released)), OPEN);
+    assert!(rt.block_on(p.recover(boot(), by)).is_none());
+    // Evidence serialized by the actor is refused outright, even with a closed record.
+    let closed = || Ledger {
+        closed: true,
+        running: false,
+    };
+    let forged = serde_json::to_vec(&serde_json::json!({"Released": {"boot": boot()}})).unwrap();
+    let (p, _) = proxy(Some((Verb::Status, forged)), closed());
+    assert!(rt.block_on(p.force_reap(boot(), by)).is_none());
+    // Disposal settles only through the service's own storage custody, never the actor's word.
+    let offline = OfflineTestVm::unstarted(boot().vm);
+    let (p, _) = proxy(Some(status(&GuestReply::Disposed)), closed());
+    assert!(rt.block_on(p.dispose(offline, by)).is_none());
+    let forged = serde_json::to_vec(&serde_json::json!({"Disposed": {"vm": boot().vm}})).unwrap();
+    let (p, _) = proxy(Some((Verb::Status, forged)), closed());
+    assert!(rt.block_on(p.dispose(offline, by)).is_none());
+    // Only the service ledger's closed record for exactly this boot mints release evidence.
+    let (p, _) = proxy(Some(status(&GuestReply::Released)), closed());
+    let ev = rt
+        .block_on(p.force_reap(boot(), by))
+        .expect("ledger closed");
+    assert_eq!(ev.boot(), boot());
+    let mut other = boot();
+    other.boot_id = [9; 16];
+    let (p, _) = proxy(Some(status(&GuestReply::Released)), closed());
+    assert!(rt.block_on(p.recover(other, by)).is_none(), "another boot");
+}
+
+#[test]
+fn a_lost_guest_link_drops_readiness_while_the_actor_stays_alive() {
+    let rt = runtime();
+    let (p, rpc) = proxy(None, OPEN);
+    rt.block_on(async {
+        let mut live = p.connect(boot());
+        let still =
+            tokio::time::timeout(Duration::from_millis(800), live.guest_connected.changed());
+        assert!(still.await.is_err(), "connected while the link is up");
+        assert!(
+            rpc.polls.load(Ordering::SeqCst) >= 1,
+            "the link is polled on the control lane"
+        );
+        rpc.link_up.store(false, Ordering::SeqCst);
+        let lost = tokio::time::timeout(Duration::from_secs(5), live.guest_connected.changed());
+        assert!(
+            lost.await.expect("propagated promptly").is_err(),
+            "sender dropped"
+        );
+    });
+    assert!(rpc.alive(), "the actor never died");
+    assert!(p.live.lock().unwrap().is_empty());
 }
 
 #[test]

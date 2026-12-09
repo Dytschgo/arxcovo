@@ -29,13 +29,13 @@ use crate::{
     vm::{Action, Id, linux_cgroup_spawn::WaitOutcome, paths::FileIdentity},
 };
 
-pub(super) const NOW_MS: i64 = 1_800_000_000_000;
-pub(super) const INSTALLATION: Id = [0x11; 16];
+pub(in crate::vm) const NOW_MS: i64 = 1_800_000_000_000;
+pub(in crate::vm) const INSTALLATION: Id = [0x11; 16];
 const PRINCIPAL: &str = "owner-local";
-pub(super) const WRITER_BINDING_1: [u8; 32] = [0xaa; 32];
+pub(in crate::vm) const WRITER_BINDING_1: [u8; 32] = [0xaa; 32];
 pub(super) const WRITER_BINDING_2: [u8; 32] = [0xbb; 32];
 
-pub(super) fn make_authority(epoch: i64, binding: [u8; 32]) -> LedgerAuthority {
+pub(in crate::vm) fn make_authority(epoch: i64, binding: [u8; 32]) -> LedgerAuthority {
     let b = make_binding(Instant::now());
     LedgerAuthority {
         scope: b.owner_scope,
@@ -43,7 +43,7 @@ pub(super) fn make_authority(epoch: i64, binding: [u8; 32]) -> LedgerAuthority {
     }
 }
 
-pub(super) fn sample_reserve(salt: u8, auth: &LedgerAuthority) -> ReserveAttempt {
+pub(in crate::vm) fn sample_reserve(salt: u8, auth: &LedgerAuthority) -> ReserveAttempt {
     let scope = auth.scope.identity();
     let id = |base| salted(base, salt);
     let (vm_id, generation, claim) = (id(0x20), id(0x30), id(0x40));
@@ -102,7 +102,7 @@ pub(super) fn sample_reserve(salt: u8, auth: &LedgerAuthority) -> ReserveAttempt
     }
 }
 
-pub(super) fn seed_writer(store: &VmStore, epoch: i64, binding: [u8; 32]) {
+pub(in crate::vm) fn seed_writer(store: &VmStore, epoch: i64, binding: [u8; 32]) {
     store
         .transact(|db| {
             let q = "INSERT INTO linux_test_writer_v1 (singleton,journal,boot_id,binding,epoch)
@@ -114,7 +114,7 @@ pub(super) fn seed_writer(store: &VmStore, epoch: i64, binding: [u8; 32]) {
         .unwrap();
 }
 
-pub(super) fn seed_origin(store: &VmStore, req: &mut ReserveAttempt, salt: u8) {
+pub(in crate::vm) fn seed_origin(store: &VmStore, req: &mut ReserveAttempt, salt: u8) {
     let vm = req.query.boot.vm;
     // One scope per (journal, enrolled anchor): UNIQUE (journal,anchor) and ORIGIN_SQL's
     // `s.anchor = vm.owner` admit no second scope; the singleton allocation is replaced.
@@ -214,7 +214,7 @@ pub(super) fn drive(
     r
 }
 
-pub(super) fn to_running(birth: Id) -> Vec<T> {
+pub(in crate::vm) fn to_running(birth: Id) -> Vec<T> {
     vec![
         T::LeafConfigured,
         T::SpawnIntent,

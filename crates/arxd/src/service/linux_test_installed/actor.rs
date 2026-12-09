@@ -337,7 +337,9 @@ pub(crate) mod native {
         },
         vm::{
             BOOTSTRAP_HANDOFF_MAX, bootstrap_handoff_name,
-            linux_installed::{ActorChannel, ActorDispatcher, ActorEnv, BootstrapStager},
+            linux_installed::{
+                ActorChannel, ActorDispatcher, ActorEnv, BootstrapStager, ControlLane,
+            },
         },
     };
     use anyhow::{Context, Result, ensure};
@@ -398,18 +400,19 @@ pub(crate) mod native {
         )
     }
 
-    /// Refuses unless the peer's `SO_PEERCRED` uid is `service_uid`, before reading or writing
-    /// a byte; then sends `Hello` bound to the service's preamble. A service that closes before
-    /// `Enrolled` ends the actor cleanly with no effect. After `Enrolled` the actor connects the
-    /// dedicated authority channel, opens its issuer, guest custody and qualifier host, and
-    /// serves service requests until EOF.
-    pub(super) fn serve_on(
-        mut stream: UnixStream,
+    /// The service's preamble, the actor session, and the `Enrolled` body of one connection.
+    type Enrollment = ([u8; PREAMBLE], Session, Vec<u8>);
+
+    /// One enrolled connection: refuses unless the peer's `SO_PEERCRED` uid is `service_uid`,
+    /// before reading or writing a byte; then sends `Hello` bound to the service's preamble and
+    /// reads `Enrolled`. `None` when the service closes before `Enrolled` (no effect).
+    fn handshake(
+        stream: &mut UnixStream,
         invocation: [u8; 16],
         service_uid: u32,
-        authority: impl FnOnce() -> Result<UnixStream>,
-    ) -> Result<()> {
-        let peer = rustix::net::sockopt::socket_peercred(&stream)?;
+        clock: &PairedClock,
+    ) -> Result<Option<Enrollment>> {
+        let peer = rustix::net::sockopt::socket_peercred(&*stream)?;
         ensure!(
             peer.uid.as_raw() == service_uid,
             "actor socket peer is not the installed service"
@@ -418,24 +421,50 @@ pub(crate) mod native {
         stream.set_write_timeout(Some(IO_DEADLINE))?;
         let mut pre = [0; PREAMBLE];
         stream.read_exact(&mut pre)?;
-        let clock = Arc::new(PairedClock::open(Box::new(KernelClock))?);
         let now = || -> Result<u64> { Ok(clock.sample()?.release().monotonic_ms) };
         let mut session = Session::new(Role::Actor, binding_from_preamble(&pre, invocation))?;
         let deadline = now()?
             .checked_add(5_000)
             .ok_or_else(|| anyhow::anyhow!("hello deadline overflow"))?;
         let hello = session.next(Verb::Hello, Scope::default(), deadline, Vec::new())?;
-        write_frame(&mut stream, &hello)?;
-        let Ok(enrolled) = read_frame(&mut stream) else {
-            return Ok(());
+        write_frame(stream, &hello)?;
+        let Ok(enrolled) = read_frame(stream) else {
+            return Ok(None);
         };
         session.accept(&enrolled, now()?)?;
         ensure!(
             enrolled.verb == Verb::Enrolled,
             "service did not enroll the actor"
         );
-        let (epoch, installation, principal) = decode_enrolled(&enrolled.body)?;
-        let authority = authority()?;
+        stream.set_read_timeout(None)?;
+        Ok(Some((pre, session, enrolled.body)))
+    }
+
+    /// Enrolls the request lane, then connects the dedicated authority channel and the control
+    /// lane (which must be enrolled for the same installation, boot and `Enrolled` body), opens
+    /// the issuer, guest custody and qualifier host, and serves service requests until EOF.
+    pub(super) fn serve_on(
+        mut stream: UnixStream,
+        invocation: [u8; 16],
+        service_uid: u32,
+        mut connect: impl FnMut() -> Result<UnixStream>,
+    ) -> Result<()> {
+        let clock = Arc::new(PairedClock::open(Box::new(KernelClock))?);
+        let Some((pre, session, enrolled)) =
+            handshake(&mut stream, invocation, service_uid, &clock)?
+        else {
+            return Ok(());
+        };
+        let (epoch, installation, principal) = decode_enrolled(&enrolled)?;
+        let authority = connect()?;
+        let mut control = connect()?;
+        let (lane_pre, lane, lane_enrolled) =
+            handshake(&mut control, invocation, service_uid, &clock)?
+                .context("control lane was not enrolled")?;
+        ensure!(
+            lane_pre[16..] == pre[16..] && lane_enrolled == enrolled,
+            "control lane enrolled a different session"
+        );
         let owner = (
             rustix::process::getuid().as_raw(),
             rustix::process::getgid().as_raw(),
@@ -453,13 +482,16 @@ pub(crate) mod native {
                 owner,
             }),
         };
-        stream.set_read_timeout(None)?;
         let request = stream.try_clone()?;
+        let control = ControlLane::new(control, lane, Arc::clone(&clock));
         let channel = ActorChannel::new(stream, session, clock)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        ActorDispatcher::open(channel, &request, &authority, &env, epoch, &runtime)?.serve(&runtime)
+        ActorDispatcher::open(
+            channel, control, &request, &authority, &env, epoch, &runtime,
+        )?
+        .serve(&runtime)
     }
 
     /// Stages the one-use bootstrap record as `runtime/bootstrap-<cookie>.v1`: exclusive,

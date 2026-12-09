@@ -8,7 +8,7 @@
 //! answer (unknown, lost, not ready, or foreign membership).
 #![forbid(unsafe_code)]
 
-use super::{ActorEnv, ActorRpc, NESTED};
+use super::{ActorEnv, ActorRpc, NESTED, kernel::ActorCgroup};
 use crate::{
     service::linux_test_installed::protocol::{Scope as WireScope, Verb},
     vm::{
@@ -347,17 +347,6 @@ impl SupervisorQualifierHost for RemoteQualifierHost {
     }
 }
 
-/// The service's qualifier journal permit. Its protected writer is the installed storage
-/// writer (F-3e), so in F-3d every permit refuses and no attempt opens.
-struct ServiceJournalAuthority;
-
-impl JournalAuthority for ServiceJournalAuthority {
-    type Permit<'a> = ();
-    fn journal_permit(&self, _: &Path) -> Result<(), Error> {
-        Err(Error::Invalid)
-    }
-}
-
 /// One installed qualification: the service-side supervisor plus the actor's release gate.
 struct InstalledQualification<J: JournalAuthority> {
     supervisor: Supervisor<RemoteQualifierHost, J>,
@@ -401,24 +390,59 @@ impl<J: JournalAuthority> InstalledQualification<J> {
     }
 }
 
-/// The paused-qualifier plan from the held asset anchors (F-3e); until then it refuses.
-fn installed_plan() -> Result<Plan, Error> {
-    Err(Error::Invalid)
+type Qualify =
+    Box<dyn FnOnce(&Arc<dyn ActorRpc>, WireScope, &Path, Instant) -> Result<(), Error> + Send>;
+
+/// The service's qualifier inputs: its own journal permit (whose protected writer is the
+/// installed storage writer) and the paused-qualifier plan from the held asset anchors. Both
+/// are composed by the caller (F-3e); the route never invents either.
+pub(crate) struct QualifierInputs(Qualify);
+
+impl QualifierInputs {
+    /// `plan` is read only after the journal opens, at qualification time.
+    pub(in crate::vm) fn new<J, P>(journal: J, plan: P) -> Self
+    where
+        J: JournalAuthority + Send + 'static,
+        P: FnOnce() -> Result<Plan, Error> + Send + 'static,
+    {
+        Self(Box::new(move |rpc, scope, directory, cutoff| {
+            let mut run = InstalledQualification::open(rpc, scope, journal, directory, 1)?;
+            run.qualify(plan()?, cutoff)
+        }))
+    }
+
+    /// F-3d production inputs: the service's qualifier journal permit is the installed storage
+    /// writer's (F-3e) and the plan comes from the held asset anchors (F-3e); both refuse, so
+    /// no attempt opens and nothing is spawned.
+    pub(crate) fn uncomposed() -> Self {
+        Self::new(UncomposedPermit, || Err(Error::Invalid))
+    }
 }
 
-/// Runs one installed qualification over the actor session, or refuses. In F-3d the service
-/// journal permit and the asset plan are unavailable, so nothing is journaled or spawned.
+/// The service's qualifier journal permit before the storage writer custody is composed.
+struct UncomposedPermit;
+
+impl JournalAuthority for UncomposedPermit {
+    type Permit<'a> = ();
+    fn journal_permit(&self, _: &Path) -> Result<(), Error> {
+        Err(Error::Invalid)
+    }
+}
+
+/// Runs one installed qualification over the actor session, or refuses. Without composed
+/// inputs nothing is journaled or spawned.
 pub(crate) fn qualify_installed(
     rpc: &Arc<dyn ActorRpc>,
     scope: WireScope,
     directory: &Path,
     cutoff: Instant,
+    inputs: Option<QualifierInputs>,
 ) -> anyhow::Result<()> {
     let refused = |e: Error| anyhow::anyhow!("installed qualification refused: {e:?}");
-    let mut run = InstalledQualification::open(rpc, scope, ServiceJournalAuthority, directory, 1)
-        .map_err(refused)?;
-    run.qualify(installed_plan().map_err(refused)?, cutoff)
-        .map_err(refused)
+    let QualifierInputs(run) = inputs.ok_or_else(|| {
+        anyhow::anyhow!("installed qualification refused: no journal permit or asset plan")
+    })?;
+    run(rpc, scope, directory, cutoff).map_err(refused)
 }
 
 type ActorHost =
@@ -435,8 +459,9 @@ impl ActorQualifierBridge {
         issuer: Arc<InstalledIssuer>,
         env: &ActorEnv,
         runtime: &tokio::runtime::Handle,
+        cgroup: Option<Arc<ActorCgroup>>,
     ) -> Self {
-        let provider = ActorQualifier::new(issuer, Arc::clone(&env.stager));
+        let provider = ActorQualifier::new(issuer, Arc::clone(&env.stager), cgroup);
         let host = open_installed(provider, runtime.clone())
             .and_then(OpaqueHost::new)
             .ok();

@@ -13,7 +13,9 @@ use crate::{
         linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment, owner_cli::linux_test::NonzeroHex,
     },
     store::vm::installed_linux::InstalledScope,
-    vm::linux_installed::{ActorRpc, CatalogBinding, GoldenCatalog},
+    vm::linux_installed::{
+        ActorRpc, CatalogBinding, GoldenCatalog, GoldenPublication, GoldenPublisher,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
@@ -55,6 +57,11 @@ pub(crate) trait DeploymentFacts: Send + Sync {
     fn current(&self) -> Result<DeploymentRecord>;
     /// The sealed golden catalog, the enrolled scope and its distribution recipe.
     fn catalog(&self) -> Result<(Arc<dyn GoldenCatalog>, InstalledScope, String)>;
+    /// A verified golden to publish through the controller's `seal_template` before binding,
+    /// or `None` to bind an already sealed row only.
+    fn publication(&self) -> Result<Option<(Arc<dyn GoldenPublisher>, GoldenPublication)>> {
+        Ok(None)
+    }
 }
 
 /// The F-3d production source: no deployment or storage writer custody is composed yet.

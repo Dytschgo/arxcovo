@@ -1,0 +1,185 @@
+//! The service session's two lanes: a lease renewal and a `Revoke` complete promptly on the
+//! control lane while a guest Start holds the request lane, and a transport failure on either
+//! lane ends the session.
+#![forbid(unsafe_code)]
+
+use super::*;
+use crate::service::linux_test_installed::{
+    clock::KernelClock,
+    grants::{EffectGrant, GrantKind, GrantRequest},
+    protocol::{Binding, Role},
+};
+use rustix::process::{PidfdFlags, getpid, pidfd_open};
+use std::{
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+const EPOCH: u64 = 7;
+/// Generous bound for a control-lane round trip on a loaded CI runner; the in-flight Start is
+/// held for far longer than this.
+const PROMPT: Duration = Duration::from_secs(2);
+const HELD: Duration = Duration::from_secs(10);
+
+fn binding(challenge: u8) -> Binding {
+    Binding {
+        challenge: [challenge; 16],
+        installation: [2; 16],
+        boot: [3; 16],
+        invocation: [4; 16],
+    }
+}
+
+struct Actor {
+    stream: UnixStream,
+    session: Session,
+}
+
+impl Actor {
+    fn read(&mut self, clock: &PairedClock) -> Frame {
+        let frame = read_frame(&mut self.stream).unwrap();
+        let now = clock.sample().unwrap().release().monotonic_ms;
+        self.session.accept(&frame, now).unwrap();
+        frame
+    }
+
+    fn reply(&mut self, to: &Frame, verb: Verb, body: Vec<u8>) {
+        let reply = self
+            .session
+            .next(verb, to.scope, to.deadline_mono_ms, body)
+            .unwrap();
+        write_frame(&mut self.stream, &reply).unwrap();
+    }
+}
+
+/// The service session plus the actor ends of its request and control lanes.
+fn session(clock: &Arc<PairedClock>) -> (Arc<ActorSession>, Actor, Actor) {
+    let (service_request, actor_request) = UnixStream::pair().unwrap();
+    let (service_control, actor_control) = UnixStream::pair().unwrap();
+    let lane = |stream, challenge| {
+        Lane::new(
+            stream,
+            Session::new(Role::Service, binding(challenge)).unwrap(),
+        )
+    };
+    let actor = |stream, challenge| Actor {
+        stream,
+        session: Session::new(Role::Actor, binding(challenge)).unwrap(),
+    };
+    let pidfd = pidfd_open(getpid(), PidfdFlags::empty()).unwrap();
+    let session = ActorSession::assemble(
+        lane(service_request, 1),
+        lane(service_control, 9),
+        pidfd,
+        Arc::clone(clock),
+        (EPOCH, [4; 16], std::process::id()),
+    );
+    (
+        Arc::new(session),
+        actor(actor_request, 1),
+        actor(actor_control, 9),
+    )
+}
+
+fn grant(registry: &GrantRegistry, clock: &PairedClock) -> EffectGrant {
+    let now = clock.sample().unwrap().release().monotonic_ms;
+    let req = GrantRequest {
+        boot: [5; 16],
+        operation: [5; 16],
+        kind: GrantKind::Start,
+        activation_digest: [6; 32],
+        by_mono_ms: now + 60_000,
+        receipts_expire_mono_ms: now + 600_000,
+    };
+    registry.issue_fixture(req, now).unwrap()
+}
+
+#[test]
+fn renewal_and_revoke_complete_while_a_start_is_in_flight() {
+    let clock = Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap());
+    let (session, mut request, mut control) = session(&clock);
+    let registry = GrantRegistry::new(EPOCH).unwrap();
+    let issued = grant(&registry, &clock);
+
+    let (started, held) = (mpsc::channel(), mpsc::channel::<()>());
+    let request_clock = Arc::clone(&clock);
+    let actor_request = thread::spawn(move || {
+        let start = request.read(&request_clock);
+        assert_eq!(start.verb, Verb::GuestStart);
+        started.0.send(()).unwrap();
+        // The Start stays in flight until the test has finished its control-lane traffic.
+        held.1.recv_timeout(HELD).unwrap();
+        request.reply(&start, Verb::Status, b"\"Started\"".to_vec());
+    });
+    let control_clock = Arc::clone(&clock);
+    let id = issued.grant_id();
+    let actor_control = thread::spawn(move || {
+        let renewal = control.read(&control_clock);
+        assert_eq!(renewal.verb, Verb::Grant);
+        assert_eq!(renewal.body.len(), 101);
+        assert_eq!(
+            &renewal.body[4..20],
+            &id[..],
+            "the renewal names the held grant"
+        );
+        control.reply(&renewal, Verb::Status, vec![1]);
+        let revoke = control.read(&control_clock);
+        assert_eq!(revoke.verb, Verb::Revoke);
+        assert_eq!(revoke.body, EPOCH.to_le_bytes());
+        let mut ack = EPOCH.to_le_bytes().to_vec();
+        ack.extend_from_slice(&1u16.to_le_bytes());
+        ack.extend_from_slice(&id);
+        ack.push(1);
+        control.reply(&revoke, Verb::RevokeAck, ack);
+    });
+
+    let caller = Arc::clone(&session);
+    let start = thread::spawn(move || {
+        caller.call(Verb::GuestStart, Scope::default(), Vec::new(), HELD, None)
+    });
+    started.1.recv_timeout(HELD).unwrap();
+
+    let t = Instant::now();
+    session.renew(&registry, issued.grant_id()).unwrap();
+    assert!(t.elapsed() < PROMPT, "renewal waited behind the Start");
+    let t = Instant::now();
+    assert_eq!(session.revoke(&registry), RevokeOutcome::Revoked);
+    assert!(t.elapsed() < PROMPT, "revoke waited behind the Start");
+    assert!(!start.is_finished(), "the Start is still in flight");
+    actor_control.join().unwrap();
+
+    held.0.send(()).unwrap();
+    let (verb, body) = start.join().unwrap().unwrap();
+    assert_eq!((verb, body), (Verb::Status, b"\"Started\"".to_vec()));
+    actor_request.join().unwrap();
+    assert!(session.alive());
+}
+
+#[test]
+fn a_dropped_control_lane_fails_the_whole_session() {
+    let clock = Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap());
+    let (session, _request, control) = session(&clock);
+    drop(control);
+    let refused = session.control(Verb::Grant, Scope::default(), vec![0; 101], PROMPT);
+    assert!(refused.is_err());
+    assert!(!session.alive(), "a lane failure ends the session");
+    let later = session.call(Verb::GuestStart, Scope::default(), Vec::new(), PROMPT, None);
+    assert!(later.is_err(), "no request is sent on a failed session");
+}
+
+#[test]
+fn a_renewal_refused_by_the_actor_is_an_error() {
+    let clock = Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap());
+    let (session, _request, mut control) = session(&clock);
+    let registry = GrantRegistry::new(EPOCH).unwrap();
+    let issued = grant(&registry, &clock);
+    let control_clock = Arc::clone(&clock);
+    let actor = thread::spawn(move || {
+        let renewal = control.read(&control_clock);
+        control.reply(&renewal, Verb::Refused, Vec::new());
+    });
+    assert!(session.renew(&registry, issued.grant_id()).is_err());
+    actor.join().unwrap();
+    assert!(session.alive(), "a refusal is not a transport failure");
+}
