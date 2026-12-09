@@ -313,7 +313,9 @@ pub(crate) mod native {
         let mut pre = [0; PREAMBLE];
         stream.read_exact(&mut pre)?;
         let mut session = Session::new(Role::Actor, binding_from_preamble(&pre, invocation))?;
-        let deadline = mono_ms()? + 5_000;
+        let deadline = mono_ms()?
+            .checked_add(5_000)
+            .ok_or_else(|| anyhow::anyhow!("hello deadline overflow"))?;
         let hello = session.next(Verb::Hello, Scope::default(), deadline, Vec::new())?;
         write_frame(&mut stream, &hello)?;
         stream.set_read_timeout(None)?;

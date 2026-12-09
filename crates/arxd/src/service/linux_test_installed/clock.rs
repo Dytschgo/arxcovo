@@ -8,8 +8,6 @@ use crate::{
     service::owner_cli::linux_test::ClockReading as ReleaseClock,
     vm::{ClockReading as VmClock, MAX_UTC_MS},
 };
-#[cfg(test)]
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     io,
     sync::{Mutex, MutexGuard, PoisonError},
@@ -96,13 +94,6 @@ impl PairedClock {
             }),
             hook: Mutex::new(None),
         })
-    }
-
-    /// No production caller since F-3b removed the dormant effects port; the actor route
-    /// composes it again.
-    #[cfg(test)]
-    pub(crate) fn kernel() -> io::Result<Self> {
-        Self::open(Box::new(KernelClock))
     }
 
     /// Installs the fence hook; an already latched failure runs it at once. The hook slot is
@@ -197,7 +188,7 @@ impl ClockSource for KernelClock {
     fn read(&self) -> io::Result<RawSample> {
         let instant = Instant::now();
         let start = kernel::monotonic_ns()?;
-        let utc = SystemTime::now().duration_since(UNIX_EPOCH);
+        let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let end = kernel::monotonic_ns()?;
         let bracket = Duration::from_nanos(end.checked_sub(start).ok_or(refused("monotonic"))?);
         let utc_ms = utc.map_err(|_| refused("utc before epoch"))?.as_millis();
@@ -288,10 +279,8 @@ mod kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     type Script = Arc<Mutex<(ClockDomain, RawSample)>>;
     struct Fake(Script);
@@ -387,9 +376,9 @@ mod tests {
     #[test]
     fn kernel_clock_samples_are_bound_and_nondecreasing() {
         if cfg!(all(target_os = "linux", not(target_arch = "x86_64"))) {
-            return assert!(PairedClock::kernel().is_err());
+            return assert!(PairedClock::open(Box::new(KernelClock)).is_err());
         }
-        let clock = PairedClock::kernel().unwrap();
+        let clock = PairedClock::open(Box::new(KernelClock)).unwrap();
         let first = clock.last_good();
         let second = clock.sample().unwrap();
         assert!(second.release().monotonic_ms >= first.release().monotonic_ms);

@@ -17,8 +17,9 @@ place of the placeholder and installs the unit through the private U installer
 The service selects these entries before any Tokio runtime starts, and only for
 an exact argv:
 
-- `["linux-test-actor"]` selects the actor. Extra arguments, other spellings or
-  an `exec-child`/`tool-probe` prefix fall through to ordinary dispatch.
+- `["linux-test-actor"]` selects the actor. Extra arguments after it exit `2`
+  (usage). Other spellings or an `exec-child`/`tool-probe` prefix fall through
+  to ordinary dispatch.
 - `["--linux-test-bootstrap"]` selects the bootstrap child. fd 0 must be a
   `SOCK_SEQPACKET` socket, and the child consumes a one-use enrollment staged in
   protected installed state bound to fd 0's cookie.
