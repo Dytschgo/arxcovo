@@ -1,10 +1,10 @@
 //! Corroborated console input for qualification and foreground admission.
 
+use super::super::token::WtsMemory;
 use super::{
     ConsoleEvidence, Duration, GetCurrentProcessId, IDLE_TICKS, Instant, LIVE_TICKS, NativeRefusal,
-    ProcessIdToSessionId, VmToken, WTS_CURRENT_SESSION, WTSClientProtocolType,
-    WTSQuerySessionInformationW, WtsBuffer, WtsSample, active_console_session_id, boot,
-    console_evidence, console_source, null_mut,
+    ProcessIdToSessionId, VmToken, WTS_CURRENT_SESSION, WTSClientProtocolType, WtsSample,
+    active_console_session_id, boot, console_evidence, console_source,
 };
 use std::{
     sync::{Arc, Mutex, mpsc},
@@ -88,21 +88,9 @@ pub(super) fn local_sample(owner_session: u32) -> Option<LocalSample> {
     {
         return None;
     }
-    let mut protocol = WtsBuffer(null_mut());
-    let mut size = 0;
     // Read protocol from the calling session, whose input this API returns.
-    if unsafe {
-        WTSQuerySessionInformationW(
-            null_mut(),
-            WTS_CURRENT_SESSION,
-            WTSClientProtocolType,
-            &raw mut protocol.0,
-            &raw mut size,
-        )
-    } == 0
-        || protocol.0.is_null()
-        || size as usize != size_of::<u16>()
-        || unsafe { protocol.0.cast::<u16>().read_unaligned() } != 0
+    if !WtsMemory::query(WTS_CURRENT_SESSION, WTSClientProtocolType)
+        .is_some_and(|protocol| console_protocol(protocol.bytes()))
     {
         return None;
     }
@@ -123,6 +111,13 @@ pub(super) fn local_sample(owner_session: u32) -> Option<LocalSample> {
         after: boot::uptime(),
         tick: input.dwTime,
     })
+}
+
+/// Whether `WTSClientProtocolType` bytes are exactly one native-endian
+/// `USHORT` naming the console (`0`), not ICA (`1`) or RDP (`2`). Any other
+/// reported length is refused.
+fn console_protocol(bytes: &[u8]) -> bool {
+    matches!(bytes, &[low, high] if u16::from_ne_bytes([low, high]) == 0)
 }
 
 #[derive(Default)]
@@ -335,6 +330,28 @@ mod tests {
             logon: evidence.wts[0].logon,
             history: Mutex::default(),
         }
+    }
+
+    #[test]
+    fn console_protocol_admits_only_one_console_ushort() {
+        assert!(console_protocol(&0u16.to_ne_bytes()));
+        for protocol in [1u16, 2, 0x0100, u16::MAX] {
+            assert!(!console_protocol(&protocol.to_ne_bytes()), "{protocol}");
+        }
+        // The reported length must be exactly one USHORT; a zero prefix of a
+        // longer buffer, a truncated buffer or no buffer are all refused.
+        for bytes in [&[][..], &[0], &[0, 0, 0], &[0, 0, 0, 0]] {
+            assert!(!console_protocol(bytes), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn live_calling_session_protocol_is_one_ushort() {
+        // The calling session, console or remote, reports exactly one USHORT
+        // through the owning query that `local_sample` reads.
+        let protocol = WtsMemory::query(WTS_CURRENT_SESSION, WTSClientProtocolType)
+            .expect("own WTS client protocol");
+        assert_eq!(protocol.bytes().len(), size_of::<u16>());
     }
 
     #[test]
