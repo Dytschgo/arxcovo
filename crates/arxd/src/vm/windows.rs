@@ -78,9 +78,9 @@ use windows_sys::Win32::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_SUCCESS, FILETIME, FreeLibrary,
-        GENERIC_EXECUTE, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LUID,
-        LocalFree, NTSTATUS, RtlNtStatusToDosError, WAIT_TIMEOUT,
+        ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_SUCCESS, FreeLibrary, GENERIC_EXECUTE,
+        GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LUID, LocalFree, NTSTATUS,
+        RtlNtStatusToDosError, WAIT_TIMEOUT,
     },
     Security::Authentication::Identity::{
         LSA_UNICODE_STRING, LsaFreeReturnBuffer, LsaGetLogonSessionData,
@@ -92,11 +92,10 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FULL_DIR_INFO, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetDiskFreeSpaceExW,
-        GetFileInformationByHandleEx, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
-        SYNCHRONIZE,
+        FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileFullDirectoryInfo,
+        FileFullDirectoryRestartInfo, GetDiskFreeSpaceExW, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+        OPEN_EXISTING, SYNCHRONIZE,
     },
     System::IO::IO_STATUS_BLOCK,
     System::JobObjects::{
@@ -108,8 +107,8 @@ use windows_sys::Win32::{
         WTSActive, WTSClientProtocolType, WTSDisconnected, WTSQuerySessionInformationW,
     },
     System::SystemInformation::{
-        GetSystemTimeAsFileTime, GetSystemWindowsDirectoryW, GetTickCount64,
-        IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_UNKNOWN, OSVERSIONINFOEXW,
+        GetSystemWindowsDirectoryW, GetTickCount64, IMAGE_FILE_MACHINE_AMD64,
+        IMAGE_FILE_MACHINE_UNKNOWN, OSVERSIONINFOEXW,
     },
     System::Threading::{
         GetActiveProcessorGroupCount, GetCurrentProcess, GetCurrentProcessId,
