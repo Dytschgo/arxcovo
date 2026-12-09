@@ -256,11 +256,11 @@ is re-exported from `vm/linux_storage/native/installed.rs` beside the existing
   |---|---|---|
   | `qualify(workspace: OwnedFd, roles: HeldRoles, pins: StageCustodyPins, producers: Option<HostStorageProducers>) -> Result<Self, Closed>` | `pub(crate)` | P0 |
   | `bind_store(&self, store: Arc<VmStore>) -> Result<()>` | `pub(crate)` | P1, at most once |
-  | `writer_identity(&self) -> Option<[u8; 32]>`, `writer_epoch_id(&self) -> Option<Id>` | `pub(crate)` | `None` before P1 |
+  | `writer_identity(&self) -> Option<[u8; 32]>`, `writer_epoch_id(&self) -> Option<Id>` | `pub(crate)` | `None` before P1, then fixed for the custody incarnation |
   | `endpoint_identity(&self) -> Result<[u8; 32]>` | `pub(crate)` | from P0 |
   | `settlement(&self) -> Arc<dyn StorageSettlement>`, `qualifier(&self) -> Arc<dyn QualifierCustody>` | `pub(crate)` | refuse before P1 |
   | `probe`, `prepare_clone`, `open_restart_media` | `pub(crate)` | refuse before P1 |
-  | `writer_grant(&self) -> Result<StorageWriterGrant>` | `pub(in crate::vm)` | P3 only |
+  | `writer_grants(&self) -> Result<Arc<WriterGrantCell>>` | `pub(in crate::vm)` | P3 only. The cell always holds the current writer session's `StorageWriterGrant` |
 
   `Closed` is the existing `pub(crate)` enum
   (`vm/linux_storage/native/installed.rs:58`). `producers = None` maps to
@@ -289,45 +289,190 @@ It does four things, in order:
 
 1. Calls `InstalledOwnerScope::attest_accepted(session)` (`pub(in crate::vm)`,
    Decision 3).
-2. Calls `custody.writer_grant()`.
-3. Builds `LedgerAuthority { scope, storage_writer }`.
-4. Returns `ServiceLedger::new(Arc::new(LocalGuestJournal::new(store)?),
-   Box::new(auth))`.
+2. Calls `custody.writer_grants()`.
+3. Calls a *new* `pub(in crate::vm)` constructor,
+   `ServiceLedger::with_grants(journal, scope, grants)`, with `journal =
+   Arc::new(LocalGuestJournal::new(store)?)`.
+4. Returns that ledger.
+
+`ServiceLedger` changes as follows:
+
+- Its `auth: Box<LedgerAuthority>` field
+  (`vm/linux_installed/journal.rs:273-276`) is replaced by `scope:
+  InstalledOwnerScope` and `grants: Arc<WriterGrantCell>`.
+- A private `auth(&self) -> LedgerAuthority` builds `LedgerAuthority { scope,
+  storage_writer: grants.current() }` on every call. It replaces the six
+  `self.ledger.auth` uses (`vm/linux_installed/journal.rs:358, 394, 406, 417,
+  442, 475`).
+- The ledger's writer epoch therefore follows a writer turnover (described
+  below) without the ledger being rebuilt.
+- `ServiceLedger::new` (`vm/linux_installed/journal.rs:281-284`) stays
+  `#[cfg(test)]` and wraps a fixed cell.
+
+`WriterGrantCell` (*new*, `pub(in crate::vm)`) is a `Mutex<StorageWriterGrant>`
+that only the custody thread writes.
 
 `LocalGuestJournal::new` takes `Arc<dyn VmStoreHandle>`, which `VmStore`
-implements (`vm/linux_test_admission/native/journal.rs:128`). `ServiceLedger::new`
-stays `pub(in crate::vm)` and loses only its `#[cfg(test)]`. The service never
-names `InstalledOwnerScope`, `LedgerAuthority` or `StorageWriterGrant`.
+implements (`vm/linux_test_admission/native/journal.rs:128`). The service
+never names `InstalledOwnerScope`, `LedgerAuthority`, `StorageWriterGrant` or
+`WriterGrantCell`.
 
-### Lifetimes: one custody thread, no self-referential structs
+### Writer sessions on the custody thread
 
-`StorageWriter<'a, G>`, `Enrollment<'a>`, `PinnedEnrollment<'a>`,
-`KernelVolume<'a>` and `StorageFactory<'a>` all borrow. `StorageWriter::acquire`
-also advances `linux_test_writer_v1.epoch`
-(`vm/linux_storage/writer.rs:269`). That rules out acquiring a writer per
-operation, because each acquire would invalidate the `LedgerAuthority` epoch
-that `verify_current_authority` checks, and it would change `writer_identity`
-under stored witnesses.
+These facts at `19df9f2f1` constrain the design:
 
-The rule:
+- **One writer serves one assignment.** `StorageWriter<'a, G>` holds exactly
+  one guard (`vm/linux_storage/writer.rs:191-198`). `NativeWriter` holds one
+  fence, which `InstalledOwnerAuthority::lock` builds for that authority's
+  single `Assignment` (`vm/linux_storage/native/owner_authority.rs:194-222`).
+- **One allocation exists at a time.** `linux_test_allocation_v1` is a
+  singleton (`store/vm/linux_test.rs:47-49`), so at most one TEST allocation,
+  and therefore at most one VM assignment, exists at once. The store
+  serializes TEST VMs; this ADR does not add concurrency.
+- **Every acquire advances the epoch.** Each `StorageWriter::acquire` advances
+  `linux_test_writer_v1.epoch` (`vm/linux_storage/writer.rs:266-272`), and
+  `check_epoch` (`vm/linux_storage/writer.rs:566-574`) then refuses every
+  older writer.
+- **The ledger needs the current epoch.** Every ledger operation requires the
+  `LedgerAuthority` writer epoch to equal the stored epoch
+  (`verify_current_authority`,
+  `vm/linux_test_admission/native/ledger.rs:185-205`). Ordinary
+  (non-reconciling) attempt transitions also require the attempt's stored
+  `storage_writer_epoch` to equal it
+  (`vm/linux_test_admission/native/ledger.rs:306-307`). Reconciling ones
+  accept a newer epoch (`:300-303`).
+- **Receipts need a stable identity.** `writer_epoch_digest` hashes the whole
+  `WriterEpoch`, including its number
+  (`vm/linux_storage/native/guest.rs:198-205`). Qualification receipts compare
+  `writer_identity` for equality
+  (`service/linux_test_installed/release.rs:107-129`).
 
-- `InstalledStorageCustody` owns everything it needs: the
-  `Arc<VmStore>` (after P1), every held descriptor as `OwnedFd` (workspace,
-  `HeldRoles`, golden directory, state directory, both backing images, loop
-  device, quota view, sysfs `allocation/`), the owned pin values (paths as
-  `PathBuf`, flags as `Vec<u8>`) and `HostStorageProducers`.
+Unrestricted per-operation acquires would therefore break live attempts and
+receipts. The writer rule is gated per-assignment sessions on one custody
+thread.
+
+**Owned state and sessions.**
+
+- `InstalledStorageCustody` owns `Arc<VmStore>` (after P1), `HeldRoles`,
+  `StageCustodyPins`, `HostStorageProducers`, every held descriptor as
+  `OwnedFd`, and the owned pin values. At P1, `bind_store` moves them into
+  one dedicated custody thread (*new*), where they live in the thread's outer
+  stack frame until shutdown.
 - At P0, `qualify` builds `PinnedRoles<'_>`, `StorageFactory<'_>` and the
   `require_view` check on its own stack and drops them before returning.
-- At P1, `bind_store` moves the owned state into one dedicated storage custody
-  thread (*new*). On that thread's stack, it builds `Enrollment<'_>`,
-  `PinnedEnrollment<'_>`, `KernelVolume<'_>`, the store-backed journals and
-  exactly one `StorageWriter<'_>` through `StorageWriter::acquire`. It keeps
-  them until shutdown.
-- `settlement`, `qualifier`, `probe`, `prepare_clone`, `open_restart_media` and
-  `writer_grant` are bounded synchronous requests to that thread, each with a
-  deadline. If the thread exits or the writer is invalidated, every later
-  request refuses, and TEST closes through the existing fence.
-- No struct holds a borrow of a sibling field.
+- A *writer session* is an inner scope on the custody thread that borrows the
+  owned state: `Enrollment<'_>`, `PinnedEnrollment<'_>`, `KernelVolume<'_>`,
+  `InstalledOwnerAuthority<'_>` for one `Assignment`,
+  `SupervisorIssuer<'_>`, and one `StorageWriter<'_>`. No struct borrows a
+  sibling field.
+- At most one session exists at a time. Every request names the assignment it
+  needs:
+  - If a `linux_test_allocation_v1` row exists, the assignment is that row's
+    scope and allocation.
+  - Otherwise it is the request's scope with `allocation = None`: a VM claim
+    scope for create, or `designated_probe.scope` for the LH-03 probe.
+- A request reuses the current session when it is still valid and has the
+  same assignment. Reservation binds the allocation into the same lease in
+  place (`HeldGrant::bind`, `vm/linux_storage/native/lease.rs:383-411`), so
+  one session covers a whole VM lifecycle.
+- Any other request needs a *turnover*: the current session is dropped and a
+  new one is opened.
+- `settlement`, `qualifier`, `probe`, `prepare_clone`, `open_restart_media`
+  and the grant cell are bounded synchronous requests to the custody thread,
+  each with a deadline. If the thread exits, every request refuses and TEST
+  closes through the existing fence.
+
+**Turnover gate.**
+
+- **Condition.** A turnover, apart from the P1 bootstrap below, is allowed
+  only when no guest attempt is open: no `linux_test_guest_attempt_v1` row has
+  `active_slot IS NOT NULL`. That covers phases 0–12 and 15, per the `CHECK`
+  at `vm/linux_test_admission/native/ledger.rs:38-39`.
+- **Atomicity.** The gate runs in the same immediate transaction as the epoch
+  upsert, through a *new* `StorageWriter::acquire_gated(store, enrollment,
+  held, custody, gate)`. The existing `acquire` delegates to it with a no-op
+  gate, so its callers and tests are unchanged.
+- **Table setup.** The custody thread creates the guest ledger table first
+  with `GuestLedger::open_private`
+  (`vm/linux_test_admission/native/ledger.rs:63-72`), whose `CREATE TABLE IF
+  NOT EXISTS` is idempotent.
+- **Closed gate.** The request refuses with
+  `Denied(Refusal::CleanupUnconfirmed)` and may be retried.
+- **Racing reserves.** A reserve that races a turnover cannot create an
+  attempt under the old epoch. `reserve` runs `verify_current_authority`,
+  which fails once the epoch has moved.
+- **Publishing.** After a turnover, and before it serves any request on the
+  new session, the custody thread writes the new `StorageWriterGrant {
+  binding, epoch }` into the `WriterGrantCell`.
+- **LH-03 probe.** The probe's own acquire (`ProbeStorage::acquire`,
+  `vm/linux_storage/native/qualification.rs:105-108`) is a turnover under this
+  rule and uses `acquire_gated`.
+
+**P1 bootstrap session.** After the store binds, the custody thread:
+
+1. Opens the guest ledger table.
+2. If `linux_test_writer_v1` names an earlier kernel boot and a held
+   allocation exists, resolves it first with
+   `StorageWriter::recover_previous_boot`
+   (`vm/linux_storage/writer.rs:203-238`).
+3. Opens the bootstrap session for the assignment chosen above. This works
+   even when no VM scope exists yet, because the designated probe scope is
+   always staged.
+4. Records `writer_identity`, `writer_epoch_id` and the P1 epoch, and
+   publishes the grant to the cell.
+
+The bootstrap session then stays the current session until the rule above
+replaces it.
+
+The bootstrap is not gated. A new service invocation has no live actor
+session, so any attempt left open can continue only by reconciliation, and
+reconciliation accepts the newer epoch
+(`vm/linux_test_admission/native/ledger.rs:300-303`). Cold recovery
+(`vm/linux_test_admission/native/recovery.rs:216-255`) settles such attempts
+`Dirty`.
+
+**Stable identities across turnovers.**
+
+- **`writer_identity`.** It is
+  `GuestStorage::from_writer(&w).writer_epoch_digest()` of the bootstrap
+  session's writer, fixed at P1 for the custody incarnation (the service
+  process lifetime). A turnover never recomputes it.
+- **`writer_epoch_id`.** It is the first 16 bytes of `writer_identity`. It is
+  carried by `RouteConfig`, by the enrollment record, and therefore by every
+  `ScopeIdentity.writer_epoch` in the session, unchanged across turnovers. The
+  ledger compares `rec.scope == cur` for ordinary transitions
+  (`vm/linux_test_admission/native/ledger.rs:306`).
+- **Drift check.** On every call, `DeploymentFacts::current()` re-checks that
+  the `linux_test_writer_v1` row still has the P1 `journal`, `binding` and
+  `boot_id`, and an `epoch` of at least the P1 epoch. Any drift refuses. A
+  same-boot re-acquire keeps the binding, because the upsert requires
+  `binding = excluded.binding` on the same boot
+  (`vm/linux_storage/writer.rs:270-271`).
+- **Honesty boundary.** `writer_identity` names the writer binding that this
+  service invocation established at P1 on this kernel boot. It does not name
+  an epoch number. `check_epoch` and `verify_current_authority` enforce that
+  only one writer is live at a time; `writer_identity` does not.
+
+**Invalidation and retry.**
+
+- Failures latch: `HeldGrant::guarded` marks a lease failed on any error
+  (`vm/linux_storage/native/lease.rs:335-345`), and `OwnerWriterFence` and
+  `StorageWriter` latch `invalidated` the same way
+  (`vm/linux_storage/writer.rs:314-326`). Such a failure now ends only the
+  current session. The next request finds the session invalid and runs a
+  turnover, subject to the gate.
+- Example: `released()` refuses because `MarkClosed` has not committed.
+  1. Only that request fails closed, and the session is invalidated.
+  2. The attempt is still open, so the gate stays closed.
+  3. `MarkClosed` and `SettleRuntime` need only the ledger, whose authority
+     still matches the unchanged stored epoch.
+  4. Once the attempt reaches phase 13 or 14, its `active_slot` is NULL and
+     the gate opens.
+  5. A retried request gets a fresh session and lease.
+
+  This never closes TEST for the rest of the service's life.
+- To avoid that churn, the service starts a storage release only after it has
+  read the attempt in phase 12, 13 or 14.
 
 ### Phases
 
@@ -367,7 +512,7 @@ of their outputs gets a named replacement:
 | Old source | Replacement |
 |---|---|
 | `writer_lease().0`, which feeds `DeploymentRecord::writer_epoch` | `custody.writer_epoch_id()`: the first 16 bytes of `writer_identity`. |
-| `writer_lease().1`, which feeds `DeploymentRecord::writer_identity` | `custody.writer_identity()`: the existing `GuestStorage::writer_epoch_digest` (`vm/linux_storage/native/guest.rs:198`) of `GuestStorage::from_writer` (`:189`) over the single P1 writer. It is fixed for the writer's lifetime. |
+| `writer_lease().1`, which feeds `DeploymentRecord::writer_identity` | `custody.writer_identity()`: the existing `GuestStorage::writer_epoch_digest` (`vm/linux_storage/native/guest.rs:198`) of `GuestStorage::from_writer` (`:189`) over the P1 bootstrap session's writer. It is fixed for the custody incarnation and survives writer turnovers. |
 | `writer_lease().2`, which feeds `DeploymentRecord::endpoint_identity` | `custody.endpoint_identity()`: SHA-256 of `b"arxcovo/linux-test/storage-endpoint/v1\0"`, followed by the held quota view's `DirectoryIdentity` (mount, major, minor, inode, little-endian), the workspace incarnation and the ext4 UUID. It is computed after `require_view` passes at P0 and recomputed from the held view descriptor on every `DeploymentFacts::current()`. Drift refuses. |
 | `ledger()` | `ServiceLedger::attested` in P3. |
 | `settlement()` | `custody.settlement()` (below). |
@@ -387,7 +532,8 @@ so no stored witness ever carries the pre-P1 zero.
 `custody.settlement()` implements `StorageSettlement`
 (`vm/linux_installed/guest.rs:83`). `settled(offline)` builds the
 `CleanupRequest` for the offline generation's disposal operation and the
-enrollment journal. The custody thread runs `sweep::sweep(&request,
+enrollment journal. The custody thread reuses or opens the writer session for
+that disposal's assignment, then runs `sweep::sweep(&request,
 &store_cleanup_ledger, &mut writer, preparation_root, now)`
 (`vm/linux_storage/native/sweep.rs:156`). The result maps as follows:
 
@@ -400,8 +546,8 @@ enrollment journal. The custody thread runs `sweep::sweep(&request,
 (`vm/linux_installed/qualifier.rs:430`):
 
 - `journal_permit(directory)` succeeds only when `directory` is the service's
-  held `linux-test-qualifier` directory and the P1 writer still passes
-  `StorageWriter::check` for its epoch.
+  held `linux-test-qualifier` directory and the current writer session still
+  passes `StorageWriter::check` for its epoch.
 - `plan()` serializes a `linux_kvm_worker::Plan`
   (`vm/linux_kvm_worker.rs:173`). Its `qemu` and `bios` come from
   `assets.qemu` and `assets.seabios`, held under `guest.asset_anchor` (B3), and
@@ -424,9 +570,9 @@ opens the store once through `VmController::open_with_pre_recovery`.
   `custody.bind_store(controller.share_native_store())`, which starts the
   custody thread described above. That thread builds `PinnedEnrollment`,
   `Enrollment` and `KernelVolume` from the B3 pins and the held `state`,
-  `backing` and `loop_device` descriptors. It runs `StorageWriter::acquire`
-  once and binds the store-backed `SupervisorJournal`, `ProbeCustody` and
-  `CleanupLedger` (Step 3c-3).
+  `backing` and `loop_device` descriptors. It opens the P1 bootstrap writer
+  session, records `writer_identity`, and binds the store-backed
+  `SupervisorJournal`, `ProbeCustody` and `CleanupLedger` (Step 3c-3).
 - `service/linux_test_installed/runtime.rs:432-445` currently reads
   `grant_registry()`, `live_backend()` and `witnesses()` before the store
   opens. During P1:
@@ -602,11 +748,14 @@ before it matches anything, so only code is scanned:
 - Line comments, block comments, doc comments, strings, raw strings and char
   or byte literals are blanked.
 - Offsets and newlines stay in place, so a hit reports its real source line.
-- The masking follows the existing authority and quarantine helper convention:
-  `_LEXEME` and `_mask_comments` in `tools/ci/test_guest_ps_quarantine.py:31-57`,
-  which has the same lexeme shape as `RUST_TOKEN` in
-  `tools/ci/check-tracked-rustfmt.py:31-39` ("so comments and literals stay
-  opaque").
+- The masking reuses the existing quarantine helper convention: `_LEXEME`
+  and `_mask_comments` in `tools/ci/test_guest_ps_quarantine.py:31-57`.
+- `_LEXEME` is simpler than the `RUST_TOKEN` lexer in
+  `tools/ci/check-tracked-rustfmt.py:31-39`. It ends a block comment at the
+  first `*/`, so it does not track nesting, and it does not recognize `cr`
+  raw strings. Each gap can only leave extra text visible as code, which can
+  add a hit but never hide one. Any unexpected hit fails the census, so these
+  gaps fail closed.
 - The census keeps its own copy of that regex rather than importing a test
   module.
 - A unit test proves that `attest(` inside a line comment, a doc comment, a
@@ -827,6 +976,78 @@ no `as` casts. This follows the existing store convention
 The same rule applies to `u32` columns, through `i64::from` on write and
 `u32::try_from` on read.
 
+**Transaction passing.** The problem:
+
+- `VmStore::transact` and `VmStore::read_only` each lock the store's single
+  connection mutex (`store/vm/connection.rs:338-359`), which is not
+  reentrant.
+- Store-backed journal calls happen outside any transaction:
+  `WriterCustody::acquire` → `InstalledOwnerAuthority::lock` →
+  `SupervisorIssuer::hold` (`vm/linux_storage/writer.rs:250`,
+  `vm/linux_storage/native/owner_authority.rs:196-198`).
+- They also happen inside one. Examples:
+  - `vm/linux_storage/writer.rs:251-252`;
+  - `vm/linux_storage/clone.rs:368-378`, where `bind_reservation` writes the
+    lease inside `reserve_in`;
+  - `vm/linux_storage/preparation/ledger.rs:455-475`;
+  - `vm/linux_storage/writer.rs:686-748`;
+  - `StorageWriter::check` inside `read_only`
+    (`vm/linux_storage/writer.rs:300-302`).
+- A journal that called `transact` or `read_only` from inside would deadlock
+  on that mutex. A second connection would not see the caller's uncommitted
+  rows.
+
+The mechanism is safe Rust only: no `unsafe`, no thread-local connection and
+no second connection.
+
+- A *new* `pub(in crate::vm::linux_storage) struct StorageTx<'c>(Option<&'c
+  Connection>)`, which is `Clone + Copy`, has two constructors:
+  `StorageTx::open()` (`None`) and `StorageTx::within(db: &'c Connection)`
+  (`Some`). `Transaction` derefs to `Connection`, so every existing closure
+  can pass `within(db)`.
+- Every method in the map below gains a leading `tx: StorageTx<'_>`
+  parameter. Callers pass `StorageTx::within(db)` inside a `store.transact` or
+  `store.read_only` closure, and `StorageTx::open()` everywhere else.
+- **`within`:** the store-backed journal runs its SQL on the borrowed
+  connection, so it joins the caller's transaction and sees its uncommitted
+  rows.
+- **`open`:** the journal opens its own short `store.read_only` for reads, or
+  `store.transact` for `grant` and `bind`. It never locks the store while it
+  holds a `within` borrow, so it cannot deadlock.
+- `HeldGrant` passes the `tx` it received straight to the journal.
+
+Signature map. These are all the trait methods that reach `SupervisorJournal`
+at `19df9f2f1`. Every `NativeFence` method other than `workspace_lock`
+reaches `HeldGrant::check` through `held`, `check_live`, `checked_sample` or
+`quota` (`vm/linux_storage/native/owner_authority.rs:226-334, 361-499`). Every
+`NativeWriter` storage method reaches a fence method
+(`vm/linux_storage/native/effects.rs:264-539`,
+`vm/linux_storage/native/boot.rs:29-87, 89-161`).
+
+| Trait | Methods that gain `tx` | Unchanged |
+|---|---|---|
+| `SupervisorJournal` (`vm/linux_storage/native/lease.rs:274-281`) | `grant`, `current`, `bind`, `released`, `disposal_intent`, `prior_boot` | none |
+| `InstalledWriterLease` (`vm/linux_storage/native/owner_authority.rs:59-85`) | `check`, `bind`, `released`, `disposal_intent`, `prior_boot` | `observer` (no journal access) |
+| `NativeFence` (`vm/linux_storage/native/effects.rs:46-93`) | `check`, `bind_reservation`, `require_usage`, `check_admission`, `check_headroom`, `check_boot_runtime`, `select_scope`, `check_assignment`, `anchor`, `verify_released`, `verify_prepared_release`, `verify_disposal`, `verify_prior_boot`, `quota` | `workspace_lock` |
+| `StorageEffects` (`vm/linux_storage/writer.rs:97-174`) | `check`, `stage_empty`, `publish`, `write`, `verify_previous_boot_recovery` (defaulted), `check_admission`, `bind_reservation`, `check_headroom`, `check_empty_plan`, `select_scope`, `check_scope`, `check_released`, `presence`, `observe_allocation`, `remove`, `verify_disposal_owner`, `sync_parent` | none |
+| `PreparedStorage` (`vm/linux_storage/preparation/ledger.rs:34-79`) | `inspect_prepared`, `check_preparation_usage`, `verify_prepared_artifact`, `verify_release_owner`, `sync_preparation_absence` | none |
+| `BootStorage` (`vm/linux_storage/preparation/boot.rs:28-48`) | `open_boot_files`, `open_restart_backing` | none |
+| `WriterCustody::acquire`, `NativeAuthority::lock`, `InstalledWriterIssuer::hold` | none | They run only outside transactions (`vm/linux_storage/writer.rs:215, 250`; `vm/linux_storage/native/qualification.rs:107`) and use `StorageTx::open()` internally |
+
+The impls that change are all under `vm/linux_storage/`:
+
+- `native/effects.rs:113, 264, 447`;
+- `native/boot.rs:29`;
+- `native/lease.rs:292, 370`;
+- `native/owner_authority.rs:194, 361`;
+- the test impls in `clone/tests.rs:347, 368, 544`,
+  `clone/tests/installed.rs:271, 408, 424`, `clone/tests/launch.rs:26`,
+  `native/installed/tests.rs:29, 60`, `native/installed/roles/tests.rs:24`,
+  `native/lease/tests.rs:263`, `native/owner_authority/descriptors.rs:79`,
+  `native/sweep/fixture.rs:199` and `native/sweep/model.rs:226, 280`.
+
+No file under `vm/linux_test_admission/owner_custody/` changes.
+
 **Lease values: sources and writers.**
 
 - `LeasePin.lease` and `LeasePin.generation` come from `lease` and
@@ -896,9 +1117,30 @@ scope_id` and `op = a.operation`:
 2. **`worker`.**
    - No run row: `WorkerRelease::NeverLaunched`.
    - A run row with a closed attempt: `WorkerRelease::Reaped(BootEpoch from
-     r)`. The closed attempt is a `linux_test_guest_attempt_v1` row in phase
-     12 `Closed` or 13 `SettledReleased` whose decoded record has
-     `run_meta = (op, r.epoch, r.activity, r.worker, r.transport)`.
+     r)`. The closed attempt is a `linux_test_guest_attempt_v1` row with
+     `operation_id = r.operation`, `boot_id = r.boot` and phase 12 `Closed`,
+     13 `SettledReleased` or 14 `SettledDirty`. Its decoded record must have
+     `run_meta = (op, r.epoch, r.activity, r.worker, r.transport)` and a
+     closure.
+
+     The two column equalities are exact, because reservation already
+     requires `run_epoch.request.operation = query.subject.operation`, which
+     is stored as `operation_id`, and `run_epoch.request.boot =
+     query.boot.boot_id`, which is stored as `boot_id`
+     (`vm/linux_test_admission/native.rs:187-188`;
+     `vm/linux_test_admission/native/ledger.rs:237-247`).
+
+     All three phases carry the closure:
+     - `MarkClosed` sets it on entering phase 12
+       (`vm/linux_test_admission/native/ledger.rs:451-455`).
+     - Phases 13 and 14 are reachable only from `Closed` with
+       `closure.is_some()` (`settle_runtime`,
+       `vm/linux_test_admission/native/ledger.rs:463-481`).
+     - Phase 14 is how cold recovery ends
+       (`vm/linux_test_admission/native/recovery.rs:216-255`), and how
+       `abort()` can end (`vm/linux_test_admission.rs:1627-1631`).
+
+     Phase 15 `Quarantined` and every phase before 12 refuse.
 
      Its writer is the existing `ServiceLedger` application of
      `AttemptTransition::MarkClosed`. The service seals that closure under
@@ -926,8 +1168,13 @@ scope_id` and `op = a.operation`:
       (`store/vm/linux_test/boots.rs:224-251`), called from `release_boot`
       (`store/vm/linux_test/settlement.rs:62-126`) or `pin_disposal_release`
       (`store/vm/linux_test/settlement.rs:229-253`). A `Staging` owner never
-      reaches `record_release`, because `pin_flat_disposal` requires
-      `boot = None`.
+      reaches `record_release`, for two reasons. `pin_disposal_release`
+      records a release only when `owner.boot` is set
+      (`store/vm/linux_test/settlement.rs:239-243`). A run row, and so a
+      boot, exists only once the allocation is `'prepared'`
+      (`store/vm/linux_test/boots.rs:96`), and a prepared allocation's
+      disposal owner is `Expiry`, never `Staging`
+      (`store/vm/linux_test/settlement.rs:154-158`).
    3. When the worker is `Reaped` and no release is recorded, the live
       candidate that `release_boot` itself accepts. The VM is
       `linux_test_allocation_v1.vm` for `(op, scope)`, and `boot` is
@@ -947,8 +1194,9 @@ scope_id` and `op = a.operation`:
    The result must pass `Released::require`.
 
 If a release is attempted before `MarkClosed` has committed, `released`
-refuses and the caller retries later. A live worker is never reported as
-reaped.
+refuses. That fails only the current writer session, and a later retry gets a
+fresh session (see "Invalidation and retry"). A live worker is never reported
+as reaped.
 
 `disposal_intent(lease)` is built from three facts:
 
@@ -1043,10 +1291,13 @@ Protocol additions in `service/linux_test_installed/protocol.rs`:
 Every frame keeps the 146-byte header: the session challenge, installation,
 host boot, invocation, strict sequence, transaction, operation, attempt,
 writer generation, expected journal revision and `CLOCK_MONOTONIC` deadline.
-It also keeps `MAX_BODY = 4096` and `MAX_PENDING = 8`. The service refuses a
-request whose `writer_generation` differs from the P1 epoch number, whose
-`expected_revision` differs from its attempt record, or whose deadline has
-passed. A value that does not fit in one body refuses. There is no
+It also keeps `MAX_BODY = 4096` and `MAX_PENDING = 8`. `Produce` and `Media`
+frames carry `writer_generation = 1`, like every existing actor frame
+(`vm/linux_installed/guest.rs:159`, `vm/linux_installed/journal.rs:86`).
+Writer exclusivity is enforced on the service side by `check_epoch` and
+`verify_current_authority`, not by this header field. The service refuses a
+request whose `writer_generation` is not 1, whose `expected_revision` differs
+from its attempt record, or whose deadline has passed. A value that does not fit in one body refuses. There is no
 continuation verb.
 
 **Binding digest.** The binding digest is SHA-256 over the canonical encoding
@@ -1124,9 +1375,9 @@ step must keep TEST fail-closed at the first unavailable dependency.
 
 | Step | Settled scope |
 |---|---|
-| 3c-1 | Stage v2 pins. `StageCustodyPins`, `HostStorageProducers` and `InstalledStorageCustody` with its custody thread. Retirement of `StorageProducers`, with the writer and endpoint identity sources. The placeholder actor slot. P0/P1/P2 sequencing with `bind_route`. Without 3e producers, P0 refuses with `AllocatorUnavailable`. |
-| 3c-2 | The `pub(crate)` `ActorSession` re-export and its accessors. `attest_accepted` and `vm/linux_test_admission/owner_custody/service.rs`. `ServiceLedger::attested` and the non-test `ServiceLedger::new` in P3. `custody.qualifier()`. The new probes and census. Needs R1 plus a security review. |
-| 3c-3 | `MIGRATE_V23`: `linux_test_grant_v1`. Store-backed `SupervisorJournal` (lease rows plus read-only `released`, `disposal_intent` and `prior_boot` over existing rows), `ProbeCustody` and `CleanupLedger` on the custody thread. `custody.settlement()` over `sweep::sweep`. Tests for lossless lease reopen and every readback branch. |
+| 3c-1 | Stage v2 pins. `StageCustodyPins`, `HostStorageProducers` and `InstalledStorageCustody` with its custody thread, gated writer sessions and `StorageWriter::acquire_gated`. Retirement of `StorageProducers`, with the stable writer and endpoint identity sources. The placeholder actor slot. P0/P1/P2 sequencing with `bind_route`. Without 3e producers, P0 refuses with `AllocatorUnavailable`. |
+| 3c-2 | The `pub(crate)` `ActorSession` re-export and its accessors. `attest_accepted` and `vm/linux_test_admission/owner_custody/service.rs`. `ServiceLedger::attested`, `ServiceLedger::with_grants` and `WriterGrantCell` in P3. `custody.qualifier()`. The new probes and census. Needs R1 plus a security review. |
+| 3c-3 | `MIGRATE_V23`: `linux_test_grant_v1`. `StorageTx` and the signature map. Store-backed `SupervisorJournal` (lease rows plus read-only `released`, `disposal_intent` and `prior_boot` over existing rows), `ProbeCustody` and `CleanupLedger` on the custody thread. `custody.settlement()` over `sweep::sweep`. Tests for lossless lease reopen and every readback branch. |
 | 3d | `Produce`/`Media` verbs, `MAX_FDS = 6`, actor proxies replacing `NoMedia` and `UnavailableGuestProducers`, the service producer server. |
 | 3e | `StockAllocatorIssuer`, `StockGroupQuota` and `StockTrimPolicy` with the new `unix_ffi_storage` calls (`btrfs_balance_progress`, `quota_state`, `read_group_quota_limits`), plus the confined observer that serves the quota channel. Fixture tests for every refusal. |
 
