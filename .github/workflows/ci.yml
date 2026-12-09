@@ -473,20 +473,30 @@ jobs:
             $full = (Get-Item -LiteralPath $candidate).FullName
             if (-not $seen.Add($full)) { continue }
             $version = '<no output>'
+            $exitCode = $null
             try {
               $output = & $full version 2>$null
+              $exitCode = $LASTEXITCODE
               $first = @($output | Where-Object { $_ -ne $null })[0]
-              if ($first) { $version = ([string]$first).Trim() }
+              if ($first) { $version = ([string]$first).TrimEnd() }
             } catch {
               $version = "<failed: $($_.Exception.Message)>"
             }
-            $checked += "$full => $version"
-            if ($version -cmatch '^OpenSSL 3\.') { $selected = $full; break }
+            if ($exitCode -eq 0) {
+              $checked += "$full => $version"
+              if ($version -cmatch '^OpenSSL 3\.') { $selected = $full; break }
+            } else {
+              $checked += "$full => exit $exitCode, $version"
+            }
           }
           if (-not $selected) {
             Write-Host 'No OpenSSL 3 binary found for the G3 observer tests. Checked:'
             $checked | ForEach-Object { Write-Host "  $_" }
-            if (-not $checked) { Write-Host "  (none of these exist: $($candidates -join '; '))" }
+            if ($candidates.Count -eq 0) {
+              Write-Host '  (no OpenSSL candidate paths were found)'
+            } elseif (-not $checked) {
+              Write-Host "  (none of these exist: $($candidates -join '; '))"
+            }
             exit 1
           }
           Write-Host "Selected OpenSSL for G3 observer tests: $selected ($version)"
