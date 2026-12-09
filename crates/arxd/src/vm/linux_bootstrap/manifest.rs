@@ -201,6 +201,18 @@ impl Manifest {
         self.layout
     }
 
+    /// Enrolled objects in recipe order, for staging the one-use handoff.
+    #[cfg(all(
+        test,
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    pub(super) fn objects(&self) -> &[ObjectId] {
+        &self.objects
+    }
+
     pub(super) fn verify(&self, objects: &[Observation]) -> io::Result<()> {
         if objects.len() != self.layout.count() {
             return Err(invalid("bootstrap descriptor count"));
