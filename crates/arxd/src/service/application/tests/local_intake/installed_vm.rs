@@ -6,7 +6,7 @@ use crate::{
     },
     service::{
         linux_test_installed::{
-            InstalledTestEffects,
+            InstalledTestEffects, Preparation, PublicPreimage, qualification_provenance,
             release::{LH02_SECCOMP_DIGEST, LiveWitnesses, ReceiptKey, ReceiptRecord},
             runtime::{BoxFuture, CloneEffectFailure, LiveBackendPort, QualificationResult},
         },
@@ -45,12 +45,15 @@ use std::{
 use tokio::{sync::watch, time::Instant as TokioInstant};
 
 mod custody_edges;
+mod delivery;
 mod delivery_edges;
 mod drain_edges;
 mod r2_edges;
 mod r3_edges;
 mod receipt_edges;
+mod recovery;
 mod reopen_edges;
+mod staging;
 
 /// Exit status of a child process that reached its configured crash cut.
 const CUT_EXIT: i32 = 42;
@@ -304,6 +307,9 @@ struct ControlledState {
     qualify_fail: bool,
     restore_fail: bool,
     enrollment_binding_salt: u8,
+    /// Qualify through a staged one-use preparation with v2 provenance and an absent public
+    /// preimage (`staging::tracked_preparation`).
+    tracked: bool,
 }
 
 #[derive(Clone)]
@@ -359,6 +365,7 @@ impl ControlledEffects {
                 qualify_fail: false,
                 restore_fail: false,
                 enrollment_binding_salt: 1,
+                tracked: false,
             })),
             counters: Arc::new(LiveCounters {
                 writable_media_version: AtomicU64::new(1),
@@ -661,6 +668,9 @@ impl InstalledTestEffects for ControlledEffects {
         let lh02_id = st.lh02_id;
         let lh03_id = st.lh03_id;
         let ttl = st.receipt_ttl_ms;
+        let prep = st
+            .tracked
+            .then(|| staging::tracked_preparation(&st.witnesses));
         let w = witnesses.clone();
         Box::pin(async move {
             anyhow::ensure!(!fail, "injected qualification refusal");
@@ -684,12 +694,32 @@ impl InstalledTestEffects for ControlledEffects {
                 observed_monotonic_ms: now.monotonic_ms,
                 expires_monotonic_ms: now.monotonic_ms + ttl,
             };
+            let (lh02, lh03) = (
+                make(ReceiptKey::Lh02, lh02_id, Some(LH02_SECCOMP_DIGEST)),
+                make(ReceiptKey::Lh03, lh03_id, None),
+            );
+            let provenance = prep
+                .map(|p| qualification_provenance(p, &lh02, &lh03, &w))
+                .transpose()?;
             Ok(QualificationResult {
                 candidate,
-                lh02: make(ReceiptKey::Lh02, lh02_id, Some(LH02_SECCOMP_DIGEST)),
-                lh03: make(ReceiptKey::Lh03, lh03_id, None),
+                lh02,
+                lh03,
+                provenance,
             })
         })
+    }
+
+    fn preparation(&self) -> anyhow::Result<Option<Preparation>> {
+        let st = self.state.lock().unwrap();
+        Ok(st
+            .tracked
+            .then(|| staging::tracked_preparation(&st.witnesses)))
+    }
+
+    fn public_preimage(&self) -> anyhow::Result<Option<PublicPreimage>> {
+        let tracked = self.state.lock().unwrap().tracked;
+        Ok(tracked.then(staging::absent_public))
     }
 
     fn restore_preimage(&self) -> anyhow::Result<()> {

@@ -5,16 +5,20 @@
 
 #[cfg(test)]
 mod clock_fence;
+mod clone_grant;
 mod delivery;
 mod drain;
 mod recovery;
 
+#[cfg(test)]
+pub(crate) use clone_grant::CloneGrant;
+pub(crate) use clone_grant::CloneGrants;
 pub(crate) use delivery::ReplyLifecycle;
 
 use super::{
     InstalledLinuxSelection, IntakeBinding, SelectedPeer, Selection,
     clock::PairedClock,
-    grants::{EffectGrant, GrantKind, GrantRegistry, GrantRequest},
+    grants::GrantRegistry,
     release::{
         InverseConfirmation, LiveReleaseProof, LiveWitnesses, PendingInverse, QualificationCommit,
         ReceiptRecord, ReleaseCommitGuard, ReleaseDenial, ReleaseGate, WitnessSample,
@@ -33,7 +37,7 @@ use crate::{
         linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
         owner_cli::linux_test::{
             ClockReading as ReleaseClockReading, Outcome as ControlOutcome, QUALIFY_CUTOFF,
-            RECOVERY_ALLOWANCE, Request as ControlRequest,
+            RECOVERY_ALLOWANCE, Readback, ReadbackRequest, Request as ControlRequest,
         },
     },
     store::vm::{
@@ -192,11 +196,13 @@ impl TestVmLiveBackend for DynLiveBackend {
     }
 }
 
-/// Output of a private qualification job.
+/// Output of a private qualification job. Its v2 provenance (the reserved preparation and the
+/// receipt pair) travels with the receipts of the same attempt, never through shared state.
 pub(crate) struct QualificationResult {
     pub(crate) candidate: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
     pub(crate) lh02: ReceiptRecord,
     pub(crate) lh03: ReceiptRecord,
+    pub(crate) provenance: Option<super::release_store::Provenance>,
 }
 
 /// Typed port separating installed dispatch/lifecycle from F-2a native OS effects.
@@ -207,6 +213,20 @@ pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
     fn host_observation(&self) -> (HostObservation, Resources);
     fn clone_disk_claim(&self) -> DiskClaim;
     fn live_backend(&self) -> Arc<dyn LiveBackendPort>;
+    /// The actor session's grant registry (its epoch is the one the actor's fence accepts);
+    /// `None` for in-process fixtures, which get a local registry.
+    fn grant_registry(&self) -> Option<Arc<GrantRegistry>> {
+        None
+    }
+    /// The staged one-use preparation the next qualify reserves durably before any qualifier
+    /// birth or probe; fixtures without a staged preparation have none.
+    fn preparation(&self) -> Result<Option<super::release_store::Preparation>> {
+        Ok(None)
+    }
+    /// The live public selection file through the held-parent reader; `None`: untracked fixture.
+    fn public_preimage(&self) -> Result<Option<super::release_store::PublicPreimage>> {
+        Ok(None)
+    }
     /// Typed fixture writer custody and per-clone scope (tests only; the dormant native port
     /// has neither and F-3b wires the native storage admission).
     #[cfg(test)]
@@ -264,6 +284,11 @@ pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
     /// Optional deterministic seed hook called only in tests after VM store opens.
     #[cfg(test)]
     fn on_store_open(&self, _controller: &VmController<InstalledClock>, _scope: &InstalledScope) {}
+    /// Binds the sealed golden from the opened private VM ledger (native effects read it back
+    /// against the staged pins, or publish it through `seal_template`); fixtures bind nothing.
+    fn bind_store(&self, _: &VmController<InstalledClock>, _: &InstalledScope) -> Result<()> {
+        Ok(())
+    }
     /// Deterministic test barrier inside real runtime, worker and handler paths.
     #[cfg(test)]
     fn barrier(&self, _point: &'static str) {}
@@ -296,54 +321,6 @@ fn mono_ms(effects: &dyn InstalledTestEffects) -> Option<u64> {
     match effects.paired_clock() {
         Some(clock) => clock.sample().ok().map(|s| s.release().monotonic_ms),
         None => Some(effects.now().0.monotonic_ms),
-    }
-}
-
-/// Per-operation Clone grant source for one admitted create. Each `acquire` re-runs the full
-/// live release predicate, holds its guard while registering one exact grant, and drops it.
-pub(crate) struct CloneGrants {
-    runtime: Arc<InstalledTestRuntime>,
-    binding: IntakeBinding,
-    digest: [u8; 32],
-    reply: Arc<ReplyLifecycle>,
-    subject: (Id, Id),
-}
-
-/// One issued Clone grant; `is_live` is the final comparison immediately before an effect.
-pub(crate) struct CloneGrant {
-    registry: Arc<GrantRegistry>,
-    grant: EffectGrant,
-    effects: Arc<dyn InstalledTestEffects>,
-}
-
-impl CloneGrants {
-    pub(crate) fn acquire(&self) -> Option<CloneGrant> {
-        let rt = &self.runtime;
-        let held = rt
-            .hold_live_release_for(&self.binding, self.digest, &self.reply)
-            .ok()?;
-        let req = GrantRequest {
-            boot: self.subject.0,
-            operation: self.subject.1,
-            kind: GrantKind::Clone,
-            activation_digest: self.digest,
-            by_mono_ms: u64::MAX,
-            receipts_expire_mono_ms: u64::MAX,
-        };
-        let grant = rt.grants.issue_held(&held, req, mono_ms(&*rt.effects)?)?;
-        drop(held);
-        let (registry, effects) = (rt.grants.clone(), rt.effects.clone());
-        Some(CloneGrant {
-            registry,
-            grant,
-            effects,
-        })
-    }
-}
-
-impl CloneGrant {
-    pub(crate) fn is_live(&self) -> bool {
-        mono_ms(&*self.effects).is_some_and(|now| self.registry.admits(&self.grant, now))
     }
 }
 
@@ -396,6 +373,8 @@ pub(crate) struct InstalledTestRuntime {
     background_started: AtomicBool,
     jobs: drain::Jobs,
     inverse_lock: tokio::sync::Mutex<()>,
+    /// One qualify at a time: held from the durable preparation reservation through the commit.
+    qualify_serial: Arc<tokio::sync::Mutex<()>>,
     preimage_enrollment: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
     resume: Mutex<Vec<delivery::RunKey>>,
 }
@@ -450,7 +429,10 @@ impl InstalledTestRuntime {
         ensure_private_dir(&vm_dir)?;
 
         let release = Arc::new(ReleaseGate::open(&root)?);
-        let grants = Arc::new(GrantRegistry::new(1).ok_or_else(|| anyhow::anyhow!("epoch"))?);
+        let grants = match effects.grant_registry() {
+            Some(session) => session,
+            None => Arc::new(GrantRegistry::new(1).ok_or_else(|| anyhow::anyhow!("epoch"))?),
+        };
         // A journal created by this open cannot prove that an earlier submission is absent.
         let live_existed = root.join("live.sqlite3").try_exists()?;
         let (live_db, live_custody) = open_custody_sqlite(&root, "live")?;
@@ -485,6 +467,7 @@ impl InstalledTestRuntime {
 
         #[cfg(test)]
         effects.on_store_open(&controller, &scope);
+        effects.bind_store(&controller, &scope)?;
 
         let mut secret = [0u8; 32];
         getrandom::fill(&mut secret).map_err(|_| anyhow::anyhow!("cursor key unavailable"))?;
@@ -507,6 +490,7 @@ impl InstalledTestRuntime {
             background_started: AtomicBool::new(false),
             jobs: drain::Jobs::new(runtime_handle),
             inverse_lock: tokio::sync::Mutex::new(()),
+            qualify_serial: Arc::default(),
             preimage_enrollment,
             resume,
         });
@@ -785,6 +769,7 @@ impl InstalledTestRuntime {
         let confirmation = InverseConfirmation {
             digest: key.digest,
             observed_preimage_digest: fresh_w.public_preimage_digest,
+            observed_public: self.effects.public_preimage().ok().flatten(),
             drain_confirmed: drained,
             restoration_confirmed: restored && !self.stopped.load(Ordering::SeqCst),
             now_utc_ms: fresh_now.utc_ms,
@@ -793,7 +778,7 @@ impl InstalledTestRuntime {
             .confirm_inverse_complete(
                 &self.selection,
                 self.preimage_enrollment.clone(),
-                confirmation,
+                &confirmation,
             )
             .unwrap_or(false)
     }
@@ -826,6 +811,22 @@ impl InstalledTestRuntime {
         })
     }
 
+    /// Recovery-owner readback of the current transaction for the authenticated peer.
+    pub(crate) fn readback(
+        &self,
+        peer: &ControlPeerBinding,
+        request: &ReadbackRequest,
+    ) -> Option<Readback> {
+        if self.stopped.load(Ordering::SeqCst)
+            || (peer.uid, peer.gid) != (self.scope.uid, self.scope.gid)
+            || peer.principal != self.scope.principal
+        {
+            return None;
+        }
+        let (witnesses, now, _) = self.live_witnesses_with_custody();
+        self.release.readback(request, &witnesses, now).ok()
+    }
+
     /// Execute one private `ARXQ` control verb (`Qualify`, `Activate`, `Revoke`) bound to the
     /// exact authenticated `ControlPeerBinding` captured before ACK.
     pub(crate) async fn execute_control(
@@ -842,6 +843,8 @@ impl InstalledTestRuntime {
         }
         match request {
             ControlRequest::Qualify => self.run_qualify(peer).await,
+            // Answered by `readback`; it never reaches the verb executor.
+            ControlRequest::Readback { .. } => ControlOutcome::Refused,
             ControlRequest::Activate { record } => {
                 // Serialize activation against any running or pending inverse, Revoke or Qualify.
                 let _lifecycle = self.inverse_lock.lock().await;
@@ -855,9 +858,12 @@ impl InstalledTestRuntime {
                 }
                 let digest: [u8; 32] = Sha256::digest(record.payload()).into();
                 let sessions = self.sessions.clone();
+                let Ok(public) = self.effects.public_preimage() else {
+                    return ControlOutcome::Refused;
+                };
                 self.release.activate(
                     &self.selection,
-                    &record,
+                    (&record, public),
                     snap.incarnation,
                     |_| self.live_witnesses_with_custody(),
                     |_| {
@@ -907,11 +913,23 @@ impl InstalledTestRuntime {
         if self.selection.snapshot().incarnation != peer.incarnation {
             return ControlOutcome::Refused;
         }
+        // A concurrent qualify refuses; the permit spans reservation, both producers and commit.
+        let Ok(serial) = Arc::clone(&self.qualify_serial).try_lock_owned() else {
+            return ControlOutcome::Refused;
+        };
         let (witnesses, now, _) = self.live_witnesses_with_custody();
+        // The one-use preparation is spent durably before any qualifier birth or probe, so a
+        // crash, timeout or lost reply afterwards can never qualify through it again.
+        match self.effects.preparation() {
+            Ok(Some(p)) if self.release.reserve_preparation(&p, now).is_ok() => {}
+            Ok(None) => {}
+            _ => return ControlOutcome::Refused,
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let runtime = self.clone();
         let peer = peer.clone();
         let spawned = self.spawn_tracked(async move {
+            let _serial = serial;
             let outcome =
                 tokio::time::timeout(QUALIFY_CUTOFF, runtime.effects.qualify(&witnesses, now))
                     .await;
@@ -958,6 +976,7 @@ impl InstalledTestRuntime {
             candidate: qual.candidate,
             lh02: qual.lh02,
             lh03: qual.lh03,
+            provenance: qual.provenance,
         };
         let sample = |snap: &Selection| {
             let mut s = self.sample_live(snap);

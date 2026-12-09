@@ -460,7 +460,7 @@ async fn qualification_waits_for_delayed_durable_success() {
             tokio::time::sleep(delay).await;
             expected.send(verb, &mut server).await.unwrap();
         });
-        assert_eq!(outcome, expected);
+        assert_eq!(outcome, (expected, None));
         assert_eq!(start.elapsed(), delay);
     }
 }
@@ -514,7 +514,7 @@ async fn silent_authenticated_peer_expires_at_protected_completion_cutoff_withou
                 server.read(&mut [0]).await.unwrap()
             }
         );
-        assert_eq!(outcome, Ok(Outcome::Unconfirmed));
+        assert_eq!(outcome, Ok((Outcome::Unconfirmed, None)));
         assert_eq!(start.elapsed(), expected_cutoff);
         assert_eq!(trailing_bytes, 0);
     }
@@ -525,6 +525,7 @@ async fn stalled_reply_is_unconfirmed_five_seconds_after_reply_starts() {
     let request = Request::Qualify.encode().unwrap();
     let reply = encode_frame(&Reply {
         outcome: Outcome::Qualified,
+        readback: None,
     })
     .unwrap();
     let delay = TIMEOUT + Duration::from_secs(1);
@@ -554,7 +555,7 @@ async fn stalled_reply_is_unconfirmed_five_seconds_after_reply_starts() {
                 done.notified().await;
             }
         );
-        assert_eq!(outcome, Ok(Outcome::Unconfirmed));
+        assert_eq!(outcome, Ok((Outcome::Unconfirmed, None)));
         assert_eq!(start.elapsed(), delay + TIMEOUT);
     }
 
@@ -588,9 +589,10 @@ async fn stalled_reply_is_unconfirmed_five_seconds_after_reply_starts() {
             done.notified().await;
         }
     );
-    assert_eq!(outcome, Ok(Outcome::Unconfirmed));
+    assert_eq!(outcome, Ok((Outcome::Unconfirmed, None)));
     assert_eq!(start.elapsed(), delay + TIMEOUT);
 }
 
+mod readback;
 #[cfg(target_os = "linux")]
 mod unix;

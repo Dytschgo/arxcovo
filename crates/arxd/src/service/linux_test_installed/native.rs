@@ -1,55 +1,69 @@
-//! Native installed TEST effects (F-3d): the service-side composition over one authenticated
-//! actor session. `open` acquires everything fallibly, in an order whose first unavailable
-//! dependency refuses before any socket, record or grant exists; in F-3d the deployment and
-//! storage writer custody are not composed, so the hook returns `None` and TEST stays closed in
-//! production (F-3f opens it). The service ledger, storage settlement and qualifier inputs are
-//! constructor parameters ([`ServiceComposition`]); the leaf registry is per session, keyed to
-//! the kernel-observed actor pid; grants are renewed by a heartbeat on the control lane. `live_backend` returns the one cached `Arc` of the actor proxy;
+//! Native installed TEST effects: the service-side composition over one authenticated actor
+//! session. `open` acquires everything fallibly, in an order whose first unavailable
+//! dependency refuses before any socket, record or grant exists. Production composes only from
+//! the authenticated private stage ([`compose`]): its deployment facts, workload pins and the
+//! installed storage lease, whose absent external producers close TEST. The service ledger,
+//! storage settlement and qualifier inputs come from that storage custody
+//! ([`ServiceComposition`]); the leaf registry is per session, keyed to the kernel-observed
+//! actor pid; guest grants are minted only from the held release guards (`grants::armed`) and
+//! renewed by a heartbeat on the control lane. `live_backend` returns the one cached `Arc` of the
+//! actor proxy; the sealed golden binds once the private VM ledger opens (`bind_store`);
 //! witnesses are re-acquired per call and fall back only to the last good acquired set with
 //! `custody_intact` cleared, never to a sentinel. Every Linux/KVM/cgroup2/pidfd/`SO_PEERCRED`/QMP
 //! path behind it is **unverified on real hardware**.
 #![forbid(unsafe_code)]
 
+mod compose;
+mod deployment;
+
+pub(crate) use compose::{open_native_effects, open_staged_effects, stage_peer};
+
+#[cfg(test)]
+use super::{clock::KernelClock, witness::Unwired};
 use super::{
-    authority::{ActorRoute, KernelProbe, RouteConfig},
-    clock::{KernelClock, PairedClock},
+    clock::PairedClock,
     grants::GrantRegistry,
-    protocol::Scope,
-    release::LiveWitnesses,
+    qualification,
+    release::{LiveWitnesses, ReceiptKey},
+    release_store::{Preparation, PublicPreimage},
     runtime::{
-        BoxFuture, CloneEffectFailure, InstalledTestEffects, LiveBackendPort, QualificationResult,
+        BoxFuture, CloneEffectFailure, InstalledClock, InstalledTestEffects, LiveBackendPort,
+        QualificationResult,
     },
     session::ActorSession,
-    witness::{self, DeploymentFacts, Phase, Unwired, WitnessSources},
+    witness::{self, DeploymentFacts, Phase, WitnessSources},
 };
+#[cfg(test)]
+use crate::vm::linux_installed::{UnissuedGrants, UnsettledStorage};
 use crate::{
     service::{
-        layout::Layout, linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
+        linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
         owner_cli::linux_test::ClockReading as ReleaseClockReading,
     },
-    store::vm::{installed_linux::PreparedCloneCustody, linux_committed::proof::CommittedClone},
+    store::vm::{
+        installed_linux::{InstalledScope, PreparedCloneCustody},
+        linux_committed::proof::CommittedClone,
+    },
     vm::{
         DiskClaim, FailureReason, HostObservation, Id, InstalledCreatePlan, Resources,
+        VmController,
         linux_installed::{
-            ActorBackendProxy, ActorRpc, CatalogBinding, LeafRegistry, QualifierInputs,
-            ServiceLedger, StorageSettlement, UnissuedGrants, UnsettledStorage,
-            guest_journal_server, qualify_installed,
+            ActorBackendProxy, ActorRpc, CatalogBinding, QualifierInputs, ServiceLedger,
+            StorageSettlement, qualify_installed,
         },
     },
 };
-use anyhow::{Context, Result};
+use anyhow::{Result, ensure};
 use std::{
     fs,
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 
-const RUN_BASE: &str = "/run/arxcovo";
 const QUALIFY_BUDGET: Duration = Duration::from_mins(2);
 
 /// The service-owned custody the route is composed with: its guest ledger and ledger authority,
@@ -60,60 +74,21 @@ pub(crate) struct ServiceComposition {
     pub(crate) qualifier: Option<QualifierInputs>,
 }
 
-impl ServiceComposition {
-    /// F-3d production: no ledger, no storage settlement, no qualifier inputs (F-3e).
-    pub(crate) fn uncomposed() -> Self {
-        Self {
-            ledger: None,
-            storage: Arc::new(UnsettledStorage),
-            qualifier: Some(QualifierInputs::uncomposed()),
-        }
-    }
-}
-
-/// The production hook: `None` (TEST closed) unless every native dependency is available.
-pub(crate) fn open_native_effects(
-    layout: &Layout,
-    enrollment: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
-) -> Option<Arc<dyn InstalledTestEffects>> {
-    let effects = NativeInstalledEffects::open(
-        layout,
-        enrollment?,
-        Arc::new(Unwired),
-        ServiceComposition::uncomposed(),
-    )
-    .ok()?;
-    Some(Arc::new(effects))
-}
-
 /// The enrolled session, its grant registry and the heartbeat's stop flag.
 type SessionParts = (Arc<ActorSession>, Arc<GrantRegistry>, Arc<AtomicBool>);
 
-fn ns_identity(name: &str) -> Result<[u8; 16]> {
-    let meta = fs::metadata(format!("/proc/self/ns/{name}"))?;
-    Ok(u128::from(meta.ino()).to_le_bytes())
-}
-
-/// The service's own invocation record for `owner-enrollment.v1`.
-fn service_record(invocation: [u8; 16]) -> Result<super::actor::RecordInvocation> {
-    let pid = std::process::id();
-    let stat = String::from_utf8(fs::read(format!("/proc/{pid}/stat"))?)?;
-    let exe = fs::metadata("/proc/self/exe")?;
-    Ok(super::actor::RecordInvocation {
-        id: invocation,
-        pid,
-        start_ticks: super::authority::start_ticks(&stat)?,
-        image: (exe.dev(), u128::from(exe.ino()).to_le_bytes()),
-    })
-}
+/// The sealed golden the enrollment binds: `(template id, generation, recipe id, digest)`.
+type GoldenPins = (Id, Id, String, [u8; 32]);
 
 pub(crate) struct NativeInstalledEffects {
     enrollment: Arc<ValidatedLinuxTestVmEnrollment>,
     clock: Arc<PairedClock>,
     rpc: Arc<dyn ActorRpc>,
     session: Option<SessionParts>,
-    catalog: CatalogBinding,
+    golden: GoldenPins,
+    catalog: OnceLock<CatalogBinding>,
     deployment: Arc<dyn DeploymentFacts>,
+    workload: (Resources, DiskClaim),
     last_good: Mutex<LiveWitnesses>,
     live: Arc<ActorBackendProxy>,
     qualifier_dir: PathBuf,
@@ -121,99 +96,47 @@ pub(crate) struct NativeInstalledEffects {
 }
 
 impl NativeInstalledEffects {
-    fn open(
-        layout: &Layout,
-        enrollment: Arc<ValidatedLinuxTestVmEnrollment>,
-        deployment: Arc<dyn DeploymentFacts>,
-        composition: ServiceComposition,
-    ) -> Result<Self> {
-        let clock = Arc::new(PairedClock::open(Box::new(KernelClock))?);
-        let d = deployment.current()?;
-        let (catalog, scope, recipe) = deployment.catalog()?;
-        let catalog = match deployment.publication()? {
-            Some((publisher, golden)) => {
-                CatalogBinding::publish(&*publisher, &scope, &recipe, &golden)?
-            }
-            None => CatalogBinding::read_back(&*catalog, &scope, &recipe)?,
-        };
-        let boot = witness::host_boot_id()?;
-        let cfg = RouteConfig {
-            owner: (enrollment.uid(), enrollment.primary_gid()),
-            unit_cgroup: d.actor_unit.clone(),
-            installation: scope.enrollment_id,
-            boot,
-            principal: enrollment.principal().to_owned(),
-            service: service_record(witness::service_invocation()?)?,
-            namespaces: [
-                ns_identity("pid")?,
-                ns_identity("user")?,
-                ns_identity("cgroup")?,
-                ns_identity("mnt")?,
-            ],
-            writer_epoch: d.writer_epoch,
-            policy_generation: d.policy_generation,
-            workload_policy: d.workload_policy,
-            service_ids: (
-                rustix::process::getuid().as_raw(),
-                rustix::process::getgid().as_raw(),
-            ),
-        };
-        let probe = Arc::new(KernelProbe);
-        let route = ActorRoute::bind(Path::new(RUN_BASE), cfg, probe, Arc::clone(&clock))?;
-        let session = Arc::new(route.accept()?);
-        let grants = Arc::new(GrantRegistry::new(session.epoch()).context("grant epoch")?);
-        let rpc: Arc<dyn ActorRpc> = session.clone();
-        let leaves = Arc::new(LeafRegistry::new(session.actor_pid()));
-        let journal = guest_journal_server(session.invocation(), boot, composition.ledger, leaves);
-        let live = Arc::new(ActorBackendProxy::new(
-            Arc::clone(&rpc),
-            Arc::new(UnissuedGrants),
-            journal,
-            composition.storage,
-            Arc::clone(&clock),
-        ));
-        let first = witness::acquire(
-            Phase::Admission,
-            &WitnessSources {
-                clock: &clock,
-                actor: &*rpc,
-                enrollment: &enrollment,
-                catalog: &catalog,
-                deployment: &*deployment,
-            },
-        )?;
-        let stop = Arc::new(AtomicBool::new(false));
-        session.spawn_heartbeat(Arc::clone(&grants), Arc::clone(&stop))?;
-        let mut effects =
-            Self::with_parts(enrollment, clock, rpc, catalog, deployment, live, first);
-        effects.session = Some((session, grants, stop));
-        effects.qualifier_dir = layout.state().join("linux-test-qualifier");
-        effects.qualifier = Mutex::new(composition.qualifier);
-        Ok(effects)
-    }
-
-    /// Composes the effects from acquired parts and the first acquired witness set.
+    /// Composes the effects from acquired parts and the first acquired witness set. A bound
+    /// `catalog` fixes the golden pins; otherwise the deployment's staged pins stand until
+    /// `bind_store` reads the sealed row back against them.
     fn with_parts(
-        enrollment: Arc<ValidatedLinuxTestVmEnrollment>,
-        clock: Arc<PairedClock>,
-        rpc: Arc<dyn ActorRpc>,
-        catalog: CatalogBinding,
+        (enrollment, clock, rpc): (
+            Arc<ValidatedLinuxTestVmEnrollment>,
+            Arc<PairedClock>,
+            Arc<dyn ActorRpc>,
+        ),
+        catalog: Option<CatalogBinding>,
         deployment: Arc<dyn DeploymentFacts>,
         live: Arc<ActorBackendProxy>,
         first: LiveWitnesses,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let golden = match &catalog {
+            Some(c) => {
+                let pins = c.pins();
+                let recipe = pins.recipe_id.clone();
+                (pins.template_id, pins.golden_generation, recipe, c.digest())
+            }
+            None => deployment.golden()?,
+        };
+        let workload = deployment.workload()?;
+        let bound = OnceLock::new();
+        if let Some(c) = catalog {
+            let _ = bound.set(c);
+        }
+        Ok(Self {
             enrollment,
             clock,
             rpc,
             session: None,
-            catalog,
+            golden,
+            catalog: bound,
             deployment,
+            workload,
             last_good: Mutex::new(first),
             live,
             qualifier_dir: PathBuf::new(),
             qualifier: Mutex::new(None),
-        }
+        })
     }
 
     fn acquire(&self, phase: Phase) -> Result<LiveWitnesses> {
@@ -223,10 +146,16 @@ impl NativeInstalledEffects {
                 clock: &self.clock,
                 actor: &*self.rpc,
                 enrollment: &self.enrollment,
-                catalog: &self.catalog,
+                golden_generation: self.golden.1,
                 deployment: &*self.deployment,
             },
         )
+    }
+
+    /// Release and qualification witnesses also require the sealed golden read back.
+    fn acquire_bound(&self, phase: Phase) -> Result<LiveWitnesses> {
+        ensure!(self.catalog.get().is_some(), "sealed golden not bound");
+        self.acquire(phase)
     }
 }
 
@@ -260,7 +189,7 @@ impl InstalledTestEffects for NativeInstalledEffects {
             .last_good
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        match self.acquire(Phase::Release) {
+        match self.acquire_bound(Phase::Release) {
             Ok(fresh) => {
                 *cached = fresh.clone();
                 fresh
@@ -273,49 +202,62 @@ impl InstalledTestEffects for NativeInstalledEffects {
     }
 
     fn enrollment_binding(&self) -> (Id, Id, [u8; 32], u64) {
-        let pins = self.catalog.pins();
         let generation = self
             .last_good
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .enrollment_generation;
-        (
-            pins.template_id,
-            pins.golden_generation,
-            self.catalog.digest(),
-            generation,
-        )
+        (self.golden.0, self.golden.1, self.golden.3, generation)
     }
 
     fn host_observation(&self) -> (HostObservation, Resources) {
-        // Owner idleness and capacity are observed by the host slice; unknown refuses.
-        (
-            HostObservation {
-                owner_idle: Some(false),
-                logical_cpus: None,
-                available_ram: None,
-                capacity: None,
-            },
-            Resources {
-                vcpus: 2,
-                guest_ram: 2 * 1024 * 1024 * 1024,
-                overhead_ram: 256 * 1024 * 1024,
-            },
-        )
+        (self.deployment.host_observation(), self.workload.0)
     }
 
     fn clone_disk_claim(&self) -> DiskClaim {
-        DiskClaim {
-            images: 128,
-            metadata: 0,
-            staging: 0,
-        }
+        self.workload.1
     }
 
     fn live_backend(&self) -> Arc<dyn LiveBackendPort> {
         self.live.clone()
     }
 
+    fn grant_registry(&self) -> Option<Arc<GrantRegistry>> {
+        self.session.as_ref().map(|(_, grants, _)| grants.clone())
+    }
+
+    /// Reads the sealed golden back from the private VM ledger against the staged pins, through
+    /// `seal_template` publication when the deployment supplies a verified golden.
+    fn bind_store(
+        &self,
+        controller: &VmController<InstalledClock>,
+        scope: &InstalledScope,
+    ) -> Result<()> {
+        let (template, generation, recipe, _) = &self.golden;
+        ensure!(
+            (scope.template_id, scope.golden_generation) == (*template, *generation),
+            "enrolled scope differs from the staged golden"
+        );
+        let binding = match self.deployment.publication()? {
+            Some(golden) => CatalogBinding::publish(controller, scope, recipe, &golden)?,
+            None => CatalogBinding::read_back(controller, scope, recipe)?,
+        };
+        let pins = binding.pins();
+        ensure!(
+            (pins.template_id, pins.golden_generation) == (*template, *generation),
+            "sealed golden differs from the staged pins"
+        );
+        if let Some(bound) = self.catalog.get() {
+            ensure!(bound == &binding, "sealed golden changed");
+            return Ok(());
+        }
+        let _ = self.catalog.set(binding);
+        Ok(())
+    }
+
+    /// Physical clone preparation runs only through granted F-3e storage custody, which the
+    /// private stage does not yet pin (no storage profile or role descriptors): until it does,
+    /// every native clone refuses with nothing allocated.
     fn prepare_clone(
         &self,
         _: &InstalledCreatePlan,
@@ -329,36 +271,86 @@ impl InstalledTestEffects for NativeInstalledEffects {
         })
     }
 
+    fn preparation(&self) -> Result<Option<Preparation>> {
+        self.deployment.preparation().map(Some)
+    }
+
+    fn public_preimage(&self) -> Result<Option<PublicPreimage>> {
+        self.deployment.public_preimage().map(Some)
+    }
+
+    /// `lh02` through the actor, then the `lh03` storage probe, each receipt timed once its own
+    /// event returned; the witnesses are re-observed before the pair and its provenance (the
+    /// preparation runtime reserved before this call) are returned together.
     fn qualify(
         &self,
         _: &LiveWitnesses,
         _: ReleaseClockReading,
     ) -> BoxFuture<'_, Result<QualificationResult>> {
         let (rpc, dir) = (Arc::clone(&self.rpc), self.qualifier_dir.clone());
-        let checked = self.acquire(Phase::Qualification);
+        let checked = self.acquire_bound(Phase::Qualification);
         let inputs = self
             .qualifier
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         Box::pin(async move {
-            checked?;
-            let cutoff = tokio::time::Instant::now() + QUALIFY_BUDGET;
-            let scope = Scope::default();
-            tokio::task::spawn_blocking(move || {
-                qualify_installed(&rpc, scope, &dir, cutoff, inputs)
+            let before = checked?;
+            let preparation = self.deployment.preparation()?;
+            let expires = (
+                u64::try_from(preparation.deadline_utc_ms)?,
+                u64::try_from(preparation.deadline_monotonic_ms)?,
+            );
+            let budget = self
+                .deployment
+                .qualify_budget()
+                .map_or(QUALIFY_BUDGET, |b| b.min(QUALIFY_BUDGET));
+            let cutoff = tokio::time::Instant::now() + budget;
+            let scope = super::protocol::Scope::default();
+            let lh02_event = async move {
+                tokio::task::spawn_blocking(move || {
+                    qualify_installed(&rpc, scope, &dir, cutoff, inputs)
+                })
+                .await?
+            };
+            let ((), lh02_at) = qualification::at_event(&self.clock, lh02_event).await?;
+            let lh03_event = async { self.deployment.probe() };
+            let ((), lh03_at) = qualification::at_event(&self.clock, lh03_event).await?;
+            let after = self.acquire_bound(Phase::Qualification)?;
+            ensure!(
+                qualification::unchanged(&before, &after),
+                "qualification witnesses moved"
+            );
+            let lh02 = qualification::record(
+                ReceiptKey::Lh02,
+                &after,
+                lh02_at,
+                expires,
+                qualification::receipt_id()?,
+            )?;
+            let lh03 = qualification::record(
+                ReceiptKey::Lh03,
+                &after,
+                lh03_at,
+                expires,
+                qualification::receipt_id()?,
+            )?;
+            let provenance = qualification::provenance(preparation, &lh02, &lh03, &after)?;
+            Ok(QualificationResult {
+                candidate: Some(Arc::clone(&self.enrollment)),
+                lh02,
+                lh03,
+                provenance: Some(provenance),
             })
-            .await??;
-            anyhow::bail!("installed qualification receipts are recorded by the release slice")
         })
     }
 
     fn restore_preimage(&self) -> Result<()> {
-        anyhow::bail!("native Linux TEST preimage restoration unavailable")
+        self.deployment.verify_preimage()
     }
 
     fn open_restart_media(&self, _: &CommittedClone) -> Result<(fs::File, fs::File)> {
-        anyhow::bail!("native Linux TEST restart media custody unavailable")
+        anyhow::bail!("restart media reopen runs only through granted storage custody")
     }
 
     fn matches_candidate_paths(&self, test_root: &str, golden_path: &str) -> bool {

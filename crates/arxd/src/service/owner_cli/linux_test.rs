@@ -1,7 +1,9 @@
 //! Private ARXQ client and shared Linux TEST control framing.
 #![forbid(unsafe_code)]
 
+mod readback;
 mod record;
+pub use readback::{Readback, ReadbackPhase, ReadbackRequest};
 pub use record::{Bindings, ClockReading, NonzeroHex, Purpose, ReleaseRecord, SignedRecord};
 
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -33,6 +35,7 @@ pub enum Verb {
     Qualify,
     Activate,
     Revoke,
+    Readback,
 }
 
 impl<'de> Deserialize<'de> for Verb {
@@ -51,7 +54,7 @@ impl Verb {
     pub const fn completion_timeout(self) -> Duration {
         match self {
             Self::Qualify => QUALIFY_COMPLETION_TIMEOUT,
-            Self::Activate | Self::Revoke => RECOVERY_ALLOWANCE,
+            Self::Activate | Self::Revoke | Self::Readback => RECOVERY_ALLOWANCE,
         }
     }
 
@@ -70,6 +73,7 @@ impl Verb {
             "qualify" => Some(Self::Qualify),
             "activate" => Some(Self::Activate),
             "revoke" => Some(Self::Revoke),
+            "readback" => Some(Self::Readback),
             _ => None,
         }
     }
@@ -104,6 +108,7 @@ pub enum Request {
     Qualify,
     Activate { record: SignedRecord },
     Revoke { record: SignedRecord },
+    Readback { request: ReadbackRequest },
 }
 
 impl Request {
@@ -113,6 +118,7 @@ impl Request {
             Self::Qualify => Verb::Qualify,
             Self::Activate { .. } => Verb::Activate,
             Self::Revoke { .. } => Verb::Revoke,
+            Self::Readback { .. } => Verb::Readback,
         }
     }
 
@@ -168,6 +174,9 @@ impl Request {
                     _ => Err(Error::Invalid),
                 }
             }
+            (Verb::Readback, Some(payload), Some(signature)) => Ok(Self::Readback {
+                request: ReadbackRequest::new(payload, signature)?,
+            }),
             _ => Err(Error::Invalid),
         }
     }
@@ -187,6 +196,7 @@ impl Request {
             Self::Activate { record } | Self::Revoke { record } => {
                 (Some(record.raw_payload()), Some(record.signature()))
             }
+            Self::Readback { request } => (Some(request.raw_payload()), Some(request.signature())),
         };
         encode_frame(&WireRequest {
             verb: self.verb(),
@@ -208,6 +218,7 @@ pub enum Outcome {
     Qualified,
     Active,
     Revoked,
+    Read,
     Refused,
     Unconfirmed,
 }
@@ -218,6 +229,7 @@ impl<'de> Deserialize<'de> for Outcome {
             "qualified" => Ok(Self::Qualified),
             "active" => Ok(Self::Active),
             "revoked" => Ok(Self::Revoked),
+            "read" => Ok(Self::Read),
             "refused" => Ok(Self::Refused),
             "unconfirmed" => Ok(Self::Unconfirmed),
             _ => Err(de::Error::custom("invalid control outcome")),
@@ -233,6 +245,7 @@ impl Outcome {
                 | (Verb::Qualify, Self::Qualified)
                 | (Verb::Activate, Self::Active)
                 | (Verb::Revoke, Self::Revoked)
+                | (Verb::Readback, Self::Read)
         )
     }
 
@@ -242,6 +255,7 @@ impl Outcome {
             Self::Qualified => "qualified",
             Self::Active => "active",
             Self::Revoked => "revoked",
+            Self::Read => "read",
             Self::Refused => "refused",
             Self::Unconfirmed => "unconfirmed",
         }
@@ -249,7 +263,7 @@ impl Outcome {
 
     fn exit_code(self) -> i32 {
         match self {
-            Self::Qualified | Self::Active | Self::Revoked => 0,
+            Self::Qualified | Self::Active | Self::Revoked | Self::Read => 0,
             Self::Refused => 6,
             Self::Unconfirmed => 8,
         }
@@ -259,19 +273,42 @@ impl Outcome {
     ///
     /// # Errors
     ///
-    /// Refuses a mismatched outcome or a failed or timed-out write.
+    /// Refuses a mismatched outcome, `read` without its data, or a failed or timed-out write.
     pub async fn send(
         self,
         verb: Verb,
         stream: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), Error> {
-        if !self.matches(verb) {
+        if !self.matches(verb) || self == Self::Read {
             return Err(Error::Invalid);
         }
-        write_frame(stream, &encode_frame(&Reply { outcome: self })?).await
+        let reply = Reply {
+            outcome: self,
+            readback: None,
+        };
+        write_frame(stream, &encode_frame(&reply)?).await
     }
 
-    async fn read(verb: Verb, stream: &mut (impl AsyncRead + Unpin)) -> Result<Self, Error> {
+    /// Send one `read` reply carrying `readback` and shut down the write half.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a failed or timed-out write.
+    pub async fn send_readback(
+        readback: Readback,
+        stream: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<(), Error> {
+        let reply = Reply {
+            outcome: Self::Read,
+            readback: Some(readback),
+        };
+        write_frame(stream, &encode_frame(&reply)?).await
+    }
+
+    async fn read(
+        verb: Verb,
+        stream: &mut (impl AsyncRead + Unpin),
+    ) -> Result<(Self, Option<Readback>), Error> {
         // Bound the pre-reply wait by the verb's protected completion cutoff
         // (manifest cutoff plus recovery allowance for qualification, recovery
         // allowance for activation/revocation). Once the first reply byte
@@ -284,10 +321,11 @@ impl Outcome {
             .map_err(|_| Error::Transport)?;
         let mut frame = AsyncReadExt::chain(first.as_slice(), stream);
         let reply: Reply = parse_object(&read_frame(&mut frame).await?)?;
-        if !reply.outcome.matches(verb) {
+        if !reply.outcome.matches(verb) || (reply.outcome == Self::Read) != reply.readback.is_some()
+        {
             return Err(Error::Invalid);
         }
-        Ok(reply.outcome)
+        Ok((reply.outcome, reply.readback))
     }
 }
 
@@ -295,6 +333,12 @@ impl Outcome {
 #[serde(deny_unknown_fields)]
 struct Reply {
     outcome: Outcome,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    readback: Option<Readback>,
 }
 
 fn lowercase_hex(bytes: &[u8]) -> bool {
@@ -386,15 +430,19 @@ async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), frame: &[u8]) -> Re
     .map_err(|_| Error::Transport)
 }
 
+/// One reply: the outcome and, for `read`, its readback data.
+#[cfg(any(target_os = "linux", test))]
+type Answer = (Outcome, Option<Readback>);
+
 #[cfg(any(target_os = "linux", test))]
 async fn exchange(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     credential: &str,
     verb: Verb,
     frame: &[u8],
-) -> Outcome {
+) -> Answer {
     let Ok(preamble) = preamble(credential) else {
-        return Outcome::Refused;
+        return (Outcome::Refused, None);
     };
     let mut ack = [0; ACK.len()];
     let authenticated = tokio::time::timeout(TIMEOUT, async {
@@ -405,15 +453,27 @@ async fn exchange(
     .is_ok_and(|result| result.is_ok())
         && &ack == ACK;
     if !authenticated {
-        return Outcome::Refused;
+        return (Outcome::Refused, None);
     }
     // A write can fail after delivery. Never retry an ambiguous request here.
     if write_frame(stream, frame).await.is_err() {
-        return Outcome::Unconfirmed;
+        return (Outcome::Unconfirmed, None);
     }
     Outcome::read(verb, stream)
         .await
-        .unwrap_or(Outcome::Unconfirmed)
+        .unwrap_or((Outcome::Unconfirmed, None))
+}
+
+/// A `read` reply counts only when it echoes the request's own challenge.
+#[cfg(any(target_os = "linux", test))]
+fn bind_answer(request: &Request, (outcome, readback): Answer) -> Answer {
+    match (request, readback) {
+        (Request::Readback { request }, Some(data)) if data.challenge == request.challenge() => {
+            (outcome, Some(data))
+        }
+        (_, None) => (outcome, None),
+        _ => (Outcome::Unconfirmed, None),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -422,45 +482,47 @@ async fn send_request(
     installed_endpoint: &std::path::Path,
     verb: Verb,
     frame: &[u8],
-) -> Outcome {
+) -> Answer {
     let Ok(Ok((mut stream, credential))) =
         tokio::time::timeout(TIMEOUT, client.connect_linux_test(installed_endpoint)).await
     else {
-        return Outcome::Refused;
+        return (Outcome::Refused, None);
     };
     exchange(&mut stream, credential, verb, frame).await
 }
 
 #[cfg(target_os = "linux")]
-fn run_request(verb: Verb) -> Outcome {
+fn run_request(verb: Verb) -> Answer {
     use crate::local::ClientConfig;
     use rustix::process::{geteuid, getuid};
 
+    let refused = (Outcome::Refused, None);
     if getuid().is_root() || geteuid().is_root() {
-        return Outcome::Refused;
+        return refused;
     }
     let Ok(request) = verb.request(std::io::stdin().lock()) else {
-        return Outcome::Refused;
+        return refused;
     };
     let Ok(frame) = request.encode() else {
-        return Outcome::Refused;
+        return refused;
     };
     let Ok(cwd) = std::env::current_dir() else {
-        return Outcome::Refused;
+        return refused;
     };
     let Ok(client) = ClientConfig::load(&cwd.join("client.json")) else {
-        return Outcome::Refused;
+        return refused;
     };
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     else {
-        return Outcome::Refused;
+        return refused;
     };
     let Ok(layout) = crate::service::layout::Layout::system() else {
-        return Outcome::Refused;
+        return refused;
     };
-    runtime.block_on(send_request(&client, layout.endpoint(), verb, &frame))
+    let answer = runtime.block_on(send_request(&client, layout.endpoint(), verb, &frame));
+    bind_answer(&request, answer)
 }
 
 #[cfg(target_os = "linux")]
@@ -468,13 +530,16 @@ pub(super) fn run(args: &[OsString]) -> i32 {
     use std::io::Write as _;
 
     let Some(verb) = Verb::parse(args) else {
-        eprintln!("arxd: usage: arxd service linux-test qualify|activate|revoke");
+        eprintln!("arxd: usage: arxd service linux-test qualify|activate|revoke|readback");
         return 2;
     };
-    let outcome = run_request(verb);
-    if writeln!(std::io::stdout().lock(), "{}", outcome.token()).is_err()
-        && outcome.exit_code() == 0
-    {
+    let (outcome, readback) = run_request(verb);
+    let mut stdout = std::io::stdout().lock();
+    let mut printed = writeln!(stdout, "{}", outcome.token()).is_ok();
+    if let Some(data) = readback {
+        printed &= serde_json::to_writer(&mut stdout, &data).is_ok() && writeln!(stdout).is_ok();
+    }
+    if !printed && outcome.exit_code() == 0 {
         return Outcome::Unconfirmed.exit_code();
     }
     outcome.exit_code()

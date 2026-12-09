@@ -24,13 +24,17 @@ mod leaves;
 mod producers;
 mod qualifier;
 
-pub(crate) use catalog::{CatalogBinding, GoldenCatalog, GoldenPublication, GoldenPublisher};
-pub(crate) use guest::{ActorBackendProxy, StorageSettlement, UnissuedGrants, UnsettledStorage};
+#[cfg(test)]
+pub(crate) use catalog::GoldenCatalog;
+pub(crate) use catalog::{CatalogBinding, GoldenPublication};
+pub(crate) use guest::{ActorBackendProxy, GrantIssuer, StorageSettlement};
+#[cfg(test)]
+pub(crate) use guest::{UnissuedGrants, UnsettledStorage};
 pub(crate) use journal::{LedgerView, ServiceLedger, open_server as guest_journal_server};
 pub(in crate::vm) use kernel::{ActorCgroup, read_at, status_field};
 pub(crate) use lane::{ControlLane, recv_frame};
 pub(crate) use leaves::LeafRegistry;
-pub(crate) use qualifier::{QualifierInputs, qualify_installed};
+pub(crate) use qualifier::{QualifierCustody, QualifierInputs, qualify_installed};
 
 use crate::{
     mcp::vm::linux_test_run::BootIdentity,

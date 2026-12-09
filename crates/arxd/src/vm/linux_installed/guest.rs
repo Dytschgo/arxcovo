@@ -66,10 +66,12 @@ pub(crate) trait GrantIssuer: Send + Sync {
     fn issue(&self, boot: &BootIdentity, kind: u8, by_mono_ms: u64) -> Option<[u8; 101]>;
 }
 
-/// F-3d production issuer: guest grants are minted only under the runtime's release guards
-/// (F-3f), so every guarded Start and Stop refuses before any effect.
+/// Refusing issuer for route tests: every guarded Start and Stop refuses before any effect.
+/// Production mints through the service's armed delivery mint (`grants::issue_armed`).
+#[cfg(test)]
 pub(crate) struct UnissuedGrants;
 
+#[cfg(test)]
 impl GrantIssuer for UnissuedGrants {
     fn issue(&self, _: &BootIdentity, _: u8, _: u64) -> Option<[u8; 101]> {
         None
@@ -82,10 +84,12 @@ pub(crate) trait StorageSettlement: Send + Sync {
     fn settled(&self, offline: &OfflineTestVm) -> (bool, bool);
 }
 
-/// F-3d production settlement: storage custody arrives with F-3e, so nothing settles and every
-/// claim stays charged for reconciliation.
+/// Settlement double for route tests: nothing settles and every claim stays charged.
+/// Production settles only through the composed installed storage custody.
+#[cfg(test)]
 pub(crate) struct UnsettledStorage;
 
+#[cfg(test)]
 impl StorageSettlement for UnsettledStorage {
     fn settled(&self, _: &OfflineTestVm) -> (bool, bool) {
         (false, false)

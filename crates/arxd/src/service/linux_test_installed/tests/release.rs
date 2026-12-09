@@ -96,7 +96,8 @@ fn migration_is_versioned_idempotent_and_requires_settings() {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
     assert_eq!(migrate(&tx).unwrap(), SCHEMA_VERSION);
-    tx.execute_batch("PRAGMA user_version=3").unwrap();
+    tx.execute_batch(&format!("PRAGMA user_version={}", SCHEMA_VERSION + 1))
+        .unwrap();
     assert!(migrate(&tx).is_err(), "unknown future version refuses");
     drop(tx);
     db.execute_batch("PRAGMA synchronous=NORMAL").unwrap();
@@ -136,6 +137,47 @@ fn stage_preparation_is_one_use_by_insert_unique() {
     assert_eq!(
         consume_preparation(&tx, &prep(0x11), NOW, MONO).unwrap(),
         Consumed::Replayed
+    );
+}
+
+/// P2: the stage reader's one-use check reads the reservation durably (read-only, never
+/// creating the DB): pristine is unspent, a reserved preparation stays spent after the
+/// service closes, and an unreadable DB counts as spent.
+#[test]
+fn stage_reader_sees_a_reserved_preparation_as_spent_across_close() {
+    let dir = private_temp();
+    let nonce = [0x31; 32];
+    assert!(!preparation_spent(dir.path(), &nonce), "pristine");
+    assert!(
+        !dir.path().join("release.sqlite3").exists(),
+        "nothing created"
+    );
+    let (mut db, custody) = migrated(dir.path());
+    assert!(!preparation_spent(dir.path(), &nonce));
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    reserve_preparation(&tx, &prep(0x31), NOW, MONO).unwrap();
+    tx.commit().unwrap();
+    assert!(preparation_spent(dir.path(), &nonce));
+    assert!(!preparation_spent(dir.path(), &[0x32; 32]));
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    assert!(
+        reserve_preparation(&tx, &prep(0x31), NOW, MONO).is_err(),
+        "one use"
+    );
+    drop(tx);
+    drop((db, custody));
+    assert!(
+        preparation_spent(dir.path(), &nonce),
+        "still spent after close"
+    );
+    std::fs::write(dir.path().join("release.sqlite3"), b"not a database").unwrap();
+    assert!(
+        preparation_spent(dir.path(), &[0x33; 32]),
+        "unreadable counts as spent"
     );
 }
 

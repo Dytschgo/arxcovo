@@ -11,7 +11,7 @@ use super::{
 use super::{
     linux_test_installed::{
         InstalledControlEntry, InstalledLinuxSelection, InstalledTestEffects, LazyEffectsFactory,
-        StagedPeerCheck,
+        StagePin, StagedEffects, StagedPeerCheck,
     },
     linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
 };
@@ -98,6 +98,21 @@ pub(crate) trait Hooks: Send + Sync + 'static {
     fn linux_test_lazy_effects(&self, _: &Layout) -> LazyEffectsFactory {
         Arc::new(|| None)
     }
+    /// The stage digest pinned at `ACK` for a staged peer. The default adapts the boolean
+    /// matcher with one fixed pin (fixtures have no private stage); native hooks read the
+    /// authenticated stage after kernel credentials.
+    #[cfg(any(target_os = "linux", test))]
+    fn linux_test_stage_pin(&self, layout: &Layout, config: &ServiceConfig) -> StagePin {
+        let check = self.linux_test_staged_peer(layout, config);
+        Arc::new(move |uid, gid, principal| check(uid, gid, principal).then_some([0; 32]))
+    }
+    /// Staged effects composed only from the stage pinned at `ACK`; the default adapts the
+    /// lazy fixture factory.
+    #[cfg(any(target_os = "linux", test))]
+    fn linux_test_staged_effects(&self, layout: &Layout) -> StagedEffects {
+        let lazy = self.linux_test_lazy_effects(layout);
+        Arc::new(move |_| lazy())
+    }
     #[cfg(any(target_os = "linux", test))]
     fn linux_test_state_root(&self, layout: &Layout) -> PathBuf {
         layout.state().to_path_buf()
@@ -164,6 +179,30 @@ impl Hooks for Native {
         enrollment: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
     ) -> Option<Arc<dyn InstalledTestEffects>> {
         super::linux_test_installed::open_native_effects(layout, enrollment)
+    }
+    /// The authenticated private stage, read only after kernel peer credentials (spec §2).
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    fn linux_test_stage_pin(&self, layout: &Layout, _: &ServiceConfig) -> StagePin {
+        let layout = layout.clone();
+        Arc::new(move |uid, gid, principal| {
+            super::linux_test_installed::stage_peer(&layout, uid, gid, principal)
+        })
+    }
+    /// Explicit staged qualify composes only from the stage pinned at `ACK`.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    fn linux_test_staged_effects(&self, layout: &Layout) -> StagedEffects {
+        let layout = layout.clone();
+        Arc::new(move |pinned| super::linux_test_installed::open_staged_effects(&layout, pinned))
     }
     fn load(&self) -> Result<(Layout, ServiceConfig), ExitCode> {
         native::require_service_identity().map_err(category)?;
@@ -531,8 +570,8 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         if layout.platform() == super::layout::Platform::Linux {
             let enrollment = self.linux_test_selection.enrollment();
             let state_root = self.hooks.linux_test_state_root(&layout);
-            let staged_peer = self.hooks.linux_test_staged_peer(&layout, config);
-            let lazy_effects = self.hooks.linux_test_lazy_effects(&layout);
+            let staged_peer = self.hooks.linux_test_stage_pin(&layout, config);
+            let lazy_effects = self.hooks.linux_test_staged_effects(&layout);
             let entry = InstalledControlEntry::new(
                 self.linux_test_selection.clone(),
                 state_root,

@@ -210,10 +210,205 @@ impl Leaf {
     }
 }
 
-// The private stage set reader; F-3b composes it behind the qualify control exchange.
-#[cfg(test)]
+/// The public selection seen through the held config parent: its `(dev, ino)` and either the
+/// proven absence of `linux-test-vm.json` or that single-link regular file.
+pub(in crate::service) struct PublicObservation {
+    pub(in crate::service) parent: (u64, u64),
+    pub(in crate::service) file: Option<PublicFile>,
+}
+
+/// One observed public file: leaf `(dev, ino)`, permission bits, owner and exact bytes.
+pub(in crate::service) struct PublicFile {
+    pub(in crate::service) leaf: (u64, u64),
+    pub(in crate::service) mode: u32,
+    pub(in crate::service) uid: u32,
+    pub(in crate::service) gid: u32,
+    pub(in crate::service) bytes: Vec<u8>,
+}
+
+/// Reads the public selection with the same checked reader as startup: the pinned config
+/// parent and every ancestor re-verified before and after, the publisher's shared lock, no
+/// symlink at any component (`O_NOFOLLOW` relative to the held parent), a single-link regular
+/// protected leaf whose identity, length and times do not change across the read.
+pub(in crate::service) fn read_public_selection(
+    layout: &Layout,
+) -> Result<PublicObservation, Error> {
+    let path = layout.config().parent().ok_or(Error::Layout)?;
+    let parent = checked(path, true, Policy::PrivateDirectory, false)?;
+    read_public_at(
+        &parent.file,
+        |file| protect(file, Policy::PrivateFile),
+        || verify_parent(path, &parent),
+    )
+}
+
+fn read_public_at(
+    parent: &File,
+    check_leaf: impl Fn(&File) -> Result<(), Error>,
+    verify_parent: impl Fn() -> Result<(), Error>,
+) -> Result<PublicObservation, Error> {
+    flock(parent.as_fd(), libc::LOCK_SH | libc::LOCK_NB).map_err(|_| Error::Layout)?;
+    verify_parent()?;
+    let held = stat(parent)?;
+    let file = match Leaf::open(parent, SELECTION)? {
+        Some(mut leaf) => {
+            let bytes = leaf.read(&check_leaf)?;
+            leaf.verify(parent, SELECTION, &check_leaf)?;
+            let st = leaf.initial;
+            Some(PublicFile {
+                leaf: (st.st_dev, st.st_ino),
+                mode: st.st_mode & 0o7777,
+                uid: st.st_uid,
+                gid: st.st_gid,
+                bytes,
+            })
+        }
+        None if named(parent, SELECTION)?.is_some() => return Err(Error::Layout),
+        None => None,
+    };
+    verify_parent()?;
+    Ok(PublicObservation {
+        parent: (held.st_dev, held.st_ino),
+        file,
+    })
+}
+
+// The private stage set reader, reached only from an `ARXQ` peer whose kernel credentials
+// resolved (F-3f); ordinary startup never calls it.
 #[path = "linux_test_selection/stage.rs"]
 mod stage;
+
+/// One authenticated, immutable private stage generation. The service pins its digest on the
+/// control exchange at `ACK` and composes the installed effects from these pins only.
+pub(in crate::service) struct PrivateStage(stage::Stage);
+
+/// Reads the locked private stage set for this manager invocation and host boot; `None` when
+/// no private file exists. The one-use preparation is spent durably in the private release DB
+/// by insert-unique before any qualifier birth; `consumed` reads that DB, so a spent
+/// preparation never stages again. Mere presence here starts no work.
+pub(in crate::service) fn read_private_stage(
+    layout: &Layout,
+    invocation: [u8; 16],
+    boot: [u8; 16],
+    consumed: &dyn Fn(&[u8; 32]) -> bool,
+) -> Result<Option<PrivateStage>, Error> {
+    let expected = stage::Expected {
+        layout,
+        resolver: &NativeResolver,
+        invocation,
+        boot,
+        consumed,
+    };
+    Ok(stage::read_stage(&expected)?.map(PrivateStage))
+}
+
+/// `(nonce, transaction, deployment, release digest, candidate digest, deadline UTC ms,
+/// deadline CLOCK_MONOTONIC ms)` of the one-use preparation marker.
+pub(in crate::service) type PreparationPins =
+    ([u8; 32], [u8; 16], [u8; 16], [u8; 32], [u8; 32], i64, i64);
+
+impl PrivateStage {
+    pub(in crate::service) fn digest(&self) -> [u8; 32] {
+        self.0.digest
+    }
+    /// The validated candidate enrollment; the strict selection shares exactly this `Arc`.
+    pub(in crate::service) fn candidate(&self) -> &std::sync::Arc<ValidatedLinuxTestVmEnrollment> {
+        &self.0.candidate
+    }
+    /// The one-use preparation marker ([`PreparationPins`]).
+    pub(in crate::service) fn preparation(&self) -> PreparationPins {
+        let p = self.0.preparation;
+        let deadlines = (p.deadline_utc_ms, p.deadline_monotonic_ms);
+        let ids = (p.nonce, p.transaction_id, p.deployment_id);
+        (
+            ids.0,
+            ids.1,
+            ids.2,
+            p.release_digest,
+            p.candidate_digest,
+            deadlines.0,
+            deadlines.1,
+        )
+    }
+    /// SHA-256 of the exact inactive public file, or `None` for its proven absence.
+    pub(in crate::service) fn preimage_sha256(&self) -> Option<[u8; 32]> {
+        match self.0.preimage {
+            stage::Preimage::Absent => None,
+            stage::Preimage::Disabled(pin) => Some(pin.sha256.0),
+        }
+    }
+    /// Expected source revision, policy fingerprint, recovery key and running ELF digest.
+    pub(in crate::service) fn release(&self) -> ([u8; 32], [u8; 32], [u8; 32], [u8; 32]) {
+        let (source, policy, key) = self.0.release;
+        (source, policy, key, self.0.expected_elf)
+    }
+    /// Stable host id and enrollment generation.
+    pub(in crate::service) fn host(&self) -> ([u8; 16], u64) {
+        self.0.host
+    }
+    pub(in crate::service) fn actor_unit(&self) -> &str {
+        &self.0.host_pins.identities.actor_unit
+    }
+    /// Domain-separated digest over every pinned asset (length, full and verity digests), both
+    /// exec closures and the enrolled QEMU distribution: the asset generation receipts bind.
+    pub(in crate::service) fn asset_generation(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let a = self.0.host_pins.assets;
+        let mut h = Sha256::new_with_prefix(b"arxcovo/linux-test/asset-generation/v1\0");
+        for pin in [a.qemu, a.seabios, a.ovmf_code, a.bootstrap] {
+            h.update(pin.length.to_le_bytes());
+            h.update(pin.sha256.0);
+            h.update(pin.verity_sha256.0);
+        }
+        h.update(a.qualifier_closure.0);
+        h.update(a.guest_closure.0);
+        let d = self.0.distribution.pin();
+        for part in [
+            d.distribution,
+            d.package,
+            d.package_release,
+            d.machine,
+            d.accelerator,
+        ] {
+            h.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_le_bytes());
+            h.update(part.as_bytes());
+        }
+        d.qmp_version.iter().for_each(|v| h.update(v.to_le_bytes()));
+        h.finalize().into()
+    }
+    /// `(recipe digest, template id, golden generation, media generation)`.
+    pub(in crate::service) fn golden(&self) -> ([u8; 32], [u8; 16], [u8; 16], u64) {
+        let g = self.0.host_pins.golden;
+        (g.recipe.0, g.template.0, g.generation.0, g.media_generation)
+    }
+    /// `(quota bytes, quota objects, probe bytes, probe objects)`.
+    pub(in crate::service) fn storage(&self) -> (u64, u64, u64, u64) {
+        let s = self.0.host_pins.storage;
+        (
+            s.quota_bytes,
+            s.quota_objects,
+            s.probe_bytes,
+            s.probe_objects,
+        )
+    }
+    /// `(vcpus, guest RAM bytes, overhead RAM bytes, image, metadata, staging bytes)`.
+    pub(in crate::service) fn workload(&self) -> (u32, u64, u64, u64, u64, u64) {
+        let w = self.0.host_pins.workload;
+        let mib = |v: u64| v.saturating_mul(1 << 20);
+        let ram = (mib(w.guest_ram_mib), mib(w.overhead_ram_mib));
+        let disk = (w.image_bytes, w.metadata_bytes, w.staging_bytes);
+        (w.vcpus, ram.0, ram.1, disk.0, disk.1, disk.2)
+    }
+    /// `(workload, network, hierarchy)` policy digests.
+    pub(in crate::service) fn policy(&self) -> ([u8; 32], [u8; 32], [u8; 32]) {
+        let p = self.0.host_pins.policy;
+        (p.workload.0, p.network.0, p.hierarchy.0)
+    }
+    /// The approved qualify cutoff in `CLOCK_MONOTONIC` milliseconds.
+    pub(in crate::service) fn qualify_cutoff_ms(&self) -> u64 {
+        self.0.cutoffs.qualify
+    }
+}
 #[cfg(test)]
 #[path = "linux_test_selection/tests.rs"]
 pub(super) mod tests;

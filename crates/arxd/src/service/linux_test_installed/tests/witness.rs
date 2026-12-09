@@ -56,9 +56,6 @@ impl DeploymentFacts for Facts {
             workload_policy: [12; 32],
         })
     }
-    fn catalog(&self) -> Result<(Arc<dyn GoldenCatalog>, InstalledScope, String)> {
-        bail!("no catalog in this test")
-    }
 }
 
 #[test]
@@ -72,7 +69,7 @@ fn phase_checks_refuse_dead_actor_missing_writer_and_unwired_custody() {
             clock: &clock,
             actor: &actor,
             enrollment: &enrollment,
-            catalog: &catalog,
+            golden_generation: catalog.pins().golden_generation,
             deployment,
         };
         acquire(phase, &sources)

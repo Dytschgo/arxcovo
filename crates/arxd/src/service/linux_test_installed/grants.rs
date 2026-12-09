@@ -10,9 +10,20 @@
 //! private: production reaches it only through `issue_held`, which takes the held
 //! `ReleaseCommitGuard` as its evidence. Heartbeat renewal is pushed over the actor session's
 //! control lane (`ActorSession::spawn_heartbeat`), never behind a long guest request.
+//!
+//! Guest Start/Stop grants are minted by the actor proxy inside `DeliveryFence::deliver`. The
+//! installed delivery fence arms one mint from its held guard for exactly the duration of that
+//! synchronous transfer on that thread ([`armed`]); [`issue_armed`] spends it once. Outside an
+//! armed transfer nothing can issue, so no grant ever exists without the held guards.
 #![forbid(unsafe_code)]
 
+mod armed;
+#[cfg(test)]
+use armed::{ARMED, Disarm, Mint};
+
 use super::release::ReleaseCommitGuard;
+pub(super) use armed::armed;
+pub(crate) use armed::issue_armed;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -30,10 +41,19 @@ const MAGIC: &[u8; 4] = b"ARXG";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GrantKind {
     Clone = 1,
-    #[cfg(test)]
     Start = 2,
-    #[cfg(test)]
     Stop = 3,
+}
+
+impl GrantKind {
+    /// The wire kind byte of a guest grant; only Start and Stop cross to the actor.
+    pub(crate) fn guest(code: u8) -> Option<Self> {
+        match code {
+            2 => Some(Self::Start),
+            3 => Some(Self::Stop),
+            _ => None,
+        }
+    }
 }
 
 /// One operation-scoped public effect grant. Fields are private: only

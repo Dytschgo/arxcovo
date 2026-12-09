@@ -131,7 +131,9 @@ impl InstalledDeliveryFence {
             in_time() && !runtime.stopped.load(Ordering::SeqCst) && self.reply.admits_transfer(),
             "delivery fenced"
         );
-        let result = effect();
+        let now = super::mono_ms(&*runtime.effects).ok_or_else(|| anyhow!("paired clock"))?;
+        // One operation-scoped grant may be minted from the held guards during the transfer.
+        let result = super::super::grants::armed(&release, &runtime.grants, now, effect);
         drop(release);
         result
     }

@@ -90,8 +90,35 @@ fn first() -> LiveWitnesses {
     }
 }
 
-#[test]
-fn native_effects_live_backend_is_singleton() {
+/// Staged workload and golden pins with unwired deployment custody.
+struct Pinned;
+
+impl DeploymentFacts for Pinned {
+    fn current(&self) -> Result<witness::DeploymentRecord> {
+        anyhow::bail!("deployment custody is not composed in this test")
+    }
+    fn workload(&self) -> Result<(Resources, DiskClaim)> {
+        let resources = Resources {
+            vcpus: 3,
+            guest_ram: 3 << 30,
+            overhead_ram: 300 << 20,
+        };
+        let claim = DiskClaim {
+            images: 1 << 28,
+            metadata: 1 << 20,
+            staging: 0,
+        };
+        Ok((resources, claim))
+    }
+    fn golden(&self) -> Result<GoldenPins> {
+        Ok(([3; 16], [4; 16], "ubuntu-web".to_owned(), [9; 32]))
+    }
+}
+
+fn effects(
+    catalog: Option<CatalogBinding>,
+    deployment: Arc<dyn DeploymentFacts>,
+) -> Result<NativeInstalledEffects> {
     let clock = Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap());
     let rpc: Arc<dyn ActorRpc> = Arc::new(Actor(true));
     let leaves = Arc::new(LeafRegistry::new(4_242));
@@ -103,15 +130,33 @@ fn native_effects_live_backend_is_singleton() {
         Arc::clone(&clock),
     ));
     let enrollment = Arc::new(active_for_peer(1_000, 1_000));
-    let effects = NativeInstalledEffects::with_parts(
-        enrollment,
-        clock,
-        rpc,
-        binding(),
-        Arc::new(Unwired),
-        live,
-        first(),
-    );
+    NativeInstalledEffects::with_parts((enrollment, clock, rpc), catalog, deployment, live, first())
+}
+
+#[test]
+fn workload_and_golden_come_from_the_stage_pins_never_constants() {
+    // Without workload pins nothing composes.
+    assert!(effects(Some(binding()), Arc::new(Unwired)).is_err());
+    let staged = effects(None, Arc::new(Pinned)).unwrap();
+    let (host, resources) = staged.host_observation();
+    assert_eq!((resources.vcpus, resources.guest_ram), (3, 3 << 30));
+    assert!(host.owner_idle.is_none() && host.capacity.is_none());
+    assert_eq!(staged.clone_disk_claim().images, 1 << 28);
+    // Before the sealed golden binds, the staged pins stand and release witnesses refuse.
+    let (template, golden, digest, _) = staged.enrollment_binding();
+    assert_eq!((template, golden, digest), ([3; 16], [4; 16], [9; 32]));
+    let Err(refused) = staged.acquire_bound(Phase::Release) else {
+        panic!("release witnesses before the golden binds");
+    };
+    assert!(refused.to_string().contains("sealed golden not bound"));
+    assert!(!staged.witnesses().custody_intact);
+    assert!(staged.grant_registry().is_none(), "no session, no registry");
+    assert!(staged.restore_preimage().is_err());
+}
+
+#[test]
+fn native_effects_live_backend_is_singleton() {
+    let effects = effects(Some(binding()), Arc::new(Pinned)).unwrap();
     let (a, b) = (effects.live_backend(), effects.live_backend());
     assert!(
         std::ptr::addr_eq(Arc::as_ptr(&a), Arc::as_ptr(&b)),
