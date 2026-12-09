@@ -18,16 +18,17 @@ use std::{
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_INVALID_NAME, GetHandleInformation, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-        LocalFree, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_INVALID_NAME, ERROR_INVALID_SID, GetHandleInformation, GetLastError, HANDLE,
+        INVALID_HANDLE_VALUE, LocalFree, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::{
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
             ConvertStringSidToSidW,
         },
-        EqualSid, GetTokenInformation, PSID, SECURITY_ATTRIBUTES, TOKEN_ACCESS_MASK,
-        TOKEN_INFORMATION_CLASS, TOKEN_USER,
+        EqualSid, GetLengthSid, GetTokenInformation, IsValidSid, IsWellKnownSid, PSID,
+        SECURITY_ATTRIBUTES, TOKEN_ACCESS_MASK, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
+        TOKEN_USER, WELL_KNOWN_SID_TYPE,
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_TAG_INFO,
@@ -151,6 +152,15 @@ pub(crate) struct SidRef<'a> {
 }
 
 impl SidRef<'_> {
+    /// A view of no SID. Every helper here refuses it, and `EqualSid` does too.
+    #[must_use]
+    pub(crate) const fn null() -> Self {
+        Self {
+            sid: null_mut(),
+            _lifetime: PhantomData,
+        }
+    }
+
     /// # Safety
     /// `sid` is null or points at a SID that remains valid for `'a`.
     pub(crate) unsafe fn from_raw(sid: PSID) -> Self {
@@ -171,13 +181,32 @@ impl SidRef<'_> {
     }
 }
 
-/// The current token's `TokenUser` buffer. The SID pointer stays inside this
+// `TOKEN_MANDATORY_LABEL` is laid out exactly like `TOKEN_USER`: one
+// `SID_AND_ATTRIBUTES` whose SID pointer is at the same offset.
+const _: () = assert!(
+    size_of::<TOKEN_MANDATORY_LABEL>() == size_of::<TOKEN_USER>()
+        && std::mem::offset_of!(TOKEN_MANDATORY_LABEL, Label.Sid)
+            == std::mem::offset_of!(TOKEN_USER, User.Sid)
+);
+
+/// A token's `TokenUser` or `TokenIntegrityLevel` buffer. Both classes start
+/// with one `SID_AND_ATTRIBUTES`, and its SID pointer stays inside this
 /// allocation.
 pub(crate) struct TokenUserBuffer(Vec<usize>);
 
 impl TokenUserBuffer {
     pub(crate) fn query(token: &OwnedHandle) -> io::Result<Self> {
-        let data = token_data(token, windows_sys::Win32::Security::TokenUser)?;
+        Self::query_class(token, windows_sys::Win32::Security::TokenUser)
+    }
+
+    /// The token's mandatory integrity label, read as its `TOKEN_MANDATORY_LABEL`.
+    pub(crate) fn query_integrity(token: &OwnedHandle) -> io::Result<Self> {
+        Self::query_class(token, windows_sys::Win32::Security::TokenIntegrityLevel)
+    }
+
+    /// Only the two classes above, whose layouts the assertion above pins.
+    fn query_class(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Self> {
+        let data = token_data(token, class)?;
         if size_of_val(data.as_slice()) < size_of::<TOKEN_USER>() {
             return Err(io::Error::other("unavailable token information"));
         }
@@ -186,9 +215,11 @@ impl TokenUserBuffer {
 
     #[must_use]
     pub(crate) fn sid(&self) -> SidRef<'_> {
-        // SAFETY: `query` only returns a buffer `GetTokenInformation` filled
-        // for `TokenUser`, and that buffer is at least one `TOKEN_USER`. The
-        // SID it records lives in this allocation until `self` is dropped.
+        // SAFETY: `query_class` only returns a buffer `GetTokenInformation`
+        // filled for `TokenUser` or `TokenIntegrityLevel`, and that buffer is
+        // at least one `TOKEN_USER`, whose SID pointer is at the same offset as
+        // in `TOKEN_MANDATORY_LABEL`. The SID it records lives in this
+        // allocation until `self` is dropped.
         unsafe {
             let sid = self
                 .0
@@ -208,20 +239,58 @@ impl TokenUserBuffer {
 }
 
 /// `EqualSid`'s `BOOL`. `FALSE` means the SIDs differ or one is not a valid SID.
-/// `GetLastError` is left as this call set it.
+/// `GetLastError` is left as this call set it. A null view is `FALSE` without
+/// calling Win32, because `EqualSid` dereferences both pointers.
 #[must_use]
 pub(crate) fn equal_sid(left: SidRef<'_>, right: SidRef<'_>) -> i32 {
-    // SAFETY: each `SidRef` borrows a SID for this call. `EqualSid` does not
-    // retain either pointer. Null is rejected by the API.
+    if left.is_null() || right.is_null() {
+        return 0;
+    }
+    // SAFETY: each non-null `SidRef` borrows a SID for this call. `EqualSid`
+    // does not retain either pointer.
     unsafe { EqualSid(left.as_ptr(), right.as_ptr()) }
 }
 
-/// UTF-16 units of `ConvertSidToStringSidW`, without the terminator.
+/// `IsWellKnownSid`. A null view is never a well-known SID and does not call
+/// Win32.
+#[must_use]
+pub(crate) fn is_well_known_sid(sid: SidRef<'_>, kind: WELL_KNOWN_SID_TYPE) -> bool {
+    // SAFETY: the non-null `SidRef` borrows a SID for this call. The API does
+    // not retain the pointer.
+    !sid.is_null() && unsafe { IsWellKnownSid(sid.as_ptr(), kind) } != 0
+}
+
+/// The bytes of a valid SID, borrowed for the view's lifetime. `None` is a null
+/// view or one `IsValidSid` rejects; its length is never trusted before that.
+#[must_use]
+pub(crate) fn sid_bytes(sid: SidRef<'_>) -> Option<&[u8]> {
+    if sid.is_null() {
+        return None;
+    }
+    // SAFETY: the `SidRef` borrows a SID allocation for `'_`. `IsValidSid`
+    // checks its revision and sub-authority count, so `GetLengthSid` then
+    // reports a length inside that allocation.
+    unsafe {
+        if IsValidSid(sid.as_ptr()) == 0 {
+            return None;
+        }
+        let len = GetLengthSid(sid.as_ptr()) as usize;
+        Some(std::slice::from_raw_parts(sid.as_ptr().cast::<u8>(), len))
+    }
+}
+
+/// UTF-16 units of `ConvertSidToStringSidW`, without the terminator. A null
+/// view is `ERROR_INVALID_SID` without calling Win32.
 /// Failure of the conversion is `last_os_error` and leaves `GetLastError` in
 /// that error. No NUL inside `max_units` is an error. The `LocalAlloc` buffer
 /// is freed before this returns.
 #[must_use = "the converted SID text or the conversion error"]
 pub(crate) fn sid_wide(sid: SidRef<'_>, max_units: usize) -> io::Result<Vec<u16>> {
+    if sid.is_null() {
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(ERROR_INVALID_SID).expect("error code fits in i32"),
+        ));
+    }
     let sid = sid.as_ptr();
     let mut text = null_mut();
     // SAFETY: `sid` is borrowed for the call. Success transfers one `LocalAlloc`
@@ -1103,6 +1172,49 @@ mod tests {
         assert_eq!(String::from_utf16(&wide).unwrap(), "S-1-5-18");
         assert_ne!(equal_sid(owned_sid(&sid), owned_sid(&other)), 0);
         assert_eq!(equal_sid(owned_sid(&sid), owned_sid(&local)), 0);
+    }
+
+    #[test]
+    fn well_known_sid_and_sid_bytes_read_only_valid_sids() {
+        use windows_sys::Win32::Security::{
+            WinBuiltinAdministratorsSid, WinLocalSystemSid, WinMediumLabelSid,
+        };
+        let system = LocalSecurity::sid("S-1-5-18").unwrap();
+        let admins = LocalSecurity::sid("S-1-5-32-544").unwrap();
+        assert!(is_well_known_sid(owned_sid(&system), WinLocalSystemSid));
+        assert!(!is_well_known_sid(
+            owned_sid(&system),
+            WinBuiltinAdministratorsSid
+        ));
+        assert!(is_well_known_sid(
+            owned_sid(&admins),
+            WinBuiltinAdministratorsSid
+        ));
+        // Revision 1, one sub-authority, NT authority (5), RID 18.
+        assert_eq!(
+            sid_bytes(owned_sid(&system)),
+            Some([1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0].as_slice())
+        );
+        assert_eq!(sid_bytes(owned_sid(&admins)).map(<[u8]>::len), Some(16));
+        // A null view is refused without calling Win32.
+        let empty = LocalSecurity(null_mut());
+        assert!(!is_well_known_sid(owned_sid(&empty), WinLocalSystemSid));
+        assert!(sid_bytes(owned_sid(&empty)).is_none());
+        assert!(SidRef::null().is_null());
+        assert_eq!(equal_sid(SidRef::null(), owned_sid(&system)), 0);
+        assert_eq!(equal_sid(owned_sid(&system), SidRef::null()), 0);
+        assert_eq!(equal_sid(SidRef::null(), SidRef::null()), 0);
+        let error = sid_wide(SidRef::null(), 184).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(1337));
+        // The integrity class reads its label SID through the same buffer.
+        let token = current_process_token(TOKEN_QUERY).unwrap();
+        let label = TokenUserBuffer::query_integrity(&token).unwrap();
+        let text = String::from_utf16(&sid_wide(label.sid(), 184).unwrap()).unwrap();
+        assert!(text.starts_with("S-1-16-"), "{text}");
+        assert!(!is_well_known_sid(label.sid(), WinLocalSystemSid));
+        let user = TokenUserBuffer::query(&token).unwrap();
+        assert!(!is_well_known_sid(user.sid(), WinMediumLabelSid));
+        assert!(sid_bytes(user.sid()).is_some_and(|bytes| bytes[0] == 1));
     }
 
     #[test]
