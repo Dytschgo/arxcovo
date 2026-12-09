@@ -70,6 +70,7 @@ on:
           - guest-fixture-probe
           - guest-docker-trial
           - guest-compose-backup-pure
+          - guest-compose-routing-ingress
 permissions:
   contents: read
 concurrency:
