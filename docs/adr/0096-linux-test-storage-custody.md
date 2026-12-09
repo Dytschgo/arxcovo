@@ -1,6 +1,18 @@
 # 0096 Linux TEST storage custody
 
 Status: Proposed for LH-03 review under [ADR 0092](0092-linux-test-vm-hosts.md).
+Amended for v1 by [ADR 0100](0100-linux-test-v1-composition-and-userspace-producers.md).
+
+> **Amendment (ADR 0100, 2026-12-09).** For v1 on stock Arch Linux, the
+> locked, coherent Btrfs metadata observation described below is replaced by
+> a conservative userspace estimate plus a headroom margin. It is built from
+> `BTRFS_IOC_SPACE_INFO`, bracketed sysfs counters and
+> `BTRFS_IOC_BALANCE_PROGRESS`. Active, paused or unknown balance fails
+> closed. The ext4 group-quota observer uses `quotactl` enforcement checks,
+> and trim exclusion uses a pinned mount unit plus systemd timer state.
+> Storage custody binds after the private `VmStore` opens and before any actor
+> socket exists. Admission arithmetic and every fail-closed refusal are
+> unchanged. See ADR 0100 Decisions 1, 2 and 4.
 
 ## Storage identity and admission
 
