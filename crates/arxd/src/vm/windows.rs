@@ -82,9 +82,6 @@ use windows_sys::Win32::{
         GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LUID, LocalFree, NTSTATUS,
         RtlNtStatusToDosError, WAIT_TIMEOUT,
     },
-    Security::Authentication::Identity::{
-        LSA_UNICODE_STRING, LsaFreeReturnBuffer, LsaGetLogonSessionData,
-    },
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
         IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
