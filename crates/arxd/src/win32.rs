@@ -611,15 +611,24 @@ impl Drop for Attributes {
     }
 }
 
-/// One `GetExtendedTcpTable` listener snapshot (`TCP_TABLE_OWNER_PID_LISTENER`)
-/// for `family` (`AF_INET` 2 or `AF_INET6` 23), as rows of `row_words` 32-bit
-/// words without the leading count. Table churn between the sizing call and
-/// the read, an oversize table or a short read is an error, never a partial
-/// table.
+/// One `GetExtendedTcpTable` listener snapshot (`TCP_TABLE_OWNER_PID_LISTENER`).
+/// See [`tcp_table`].
 pub(crate) fn tcp_listener_table(family: u32, row_words: usize) -> io::Result<Vec<u32>> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::TCP_TABLE_OWNER_PID_LISTENER;
+    tcp_table(family, TCP_TABLE_OWNER_PID_LISTENER, row_words)
+}
+
+/// One `GetExtendedTcpTable` snapshot of `class` for `family` (`AF_INET` 2 or
+/// `AF_INET6` 23), as rows of `row_words` 32-bit words without the leading
+/// count. Table churn between the sizing call and the read, an oversize table
+/// or a short read is an error, never a partial table.
+pub(crate) fn tcp_table(
+    family: u32,
+    class: windows_sys::Win32::NetworkManagement::IpHelper::TCP_TABLE_CLASS,
+    row_words: usize,
+) -> io::Result<Vec<u32>> {
     use windows_sys::Win32::{
-        Foundation::ERROR_INSUFFICIENT_BUFFER,
-        NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER},
+        Foundation::ERROR_INSUFFICIENT_BUFFER, NetworkManagement::IpHelper::GetExtendedTcpTable,
     };
     let query = |buffer: &mut [u32], bytes: &mut u32| {
         let address = if buffer.is_empty() {
@@ -630,9 +639,9 @@ pub(crate) fn tcp_listener_table(family: u32, row_words: usize) -> io::Result<Ve
         };
         // SAFETY: null requests the required byte count. Otherwise the aligned
         // buffer holds at least the supplied byte count and lives through the call.
-        unsafe { GetExtendedTcpTable(address, bytes, 0, family, TCP_TABLE_OWNER_PID_LISTENER, 0) }
+        unsafe { GetExtendedTcpTable(address, bytes, 0, family, class, 0) }
     };
-    let refused = || io::Error::new(io::ErrorKind::InvalidData, "listener table unavailable");
+    let refused = || io::Error::new(io::ErrorKind::InvalidData, "TCP table unavailable");
     let mut bytes = 0;
     if query(&mut [], &mut bytes) != ERROR_INSUFFICIENT_BUFFER
         || !(4..=1024 * 1024).contains(&bytes)
