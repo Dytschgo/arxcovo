@@ -181,6 +181,27 @@ impl SidRef<'_> {
     }
 }
 
+impl<'a> SidRef<'a> {
+    /// A read-only view of the SID at the start of `words`, such as a buffer
+    /// `LookupAccountNameW` filled. `None` unless the header says revision 1
+    /// (`SID_REVISION`) with at most 15 (`SID_MAX_SUB_AUTHORITIES`)
+    /// sub-authorities, and the 8-byte header plus every declared
+    /// sub-authority lies inside `words`. Every reader here therefore stays
+    /// inside the borrowed buffer, so no `unsafe` caller promise is needed.
+    #[must_use]
+    pub(crate) fn from_words(words: &'a [u32]) -> Option<Self> {
+        let [revision, count, ..] = words.first()?.to_ne_bytes();
+        let count = usize::from(count);
+        if revision != 1 || count > 15 || 8 + 4 * count > size_of_val(words) {
+            return None;
+        }
+        Some(Self {
+            sid: words.as_ptr().cast_mut().cast(),
+            _lifetime: PhantomData,
+        })
+    }
+}
+
 // `TOKEN_MANDATORY_LABEL` is laid out exactly like `TOKEN_USER`: one
 // `SID_AND_ATTRIBUTES` whose SID pointer is at the same offset.
 const _: () = assert!(
@@ -294,7 +315,7 @@ pub(crate) fn sid_wide(sid: SidRef<'_>, max_units: usize) -> io::Result<Vec<u16>
     let sid = sid.as_ptr();
     let mut text = null_mut();
     // SAFETY: `sid` is borrowed for the call. Success transfers one `LocalAlloc`
-    // string, copied below and freed by `LocalAlloc`'s drop before return.
+    // string, copied below and freed by `LocalSecurity`'s drop before return.
     // A failed conversion allocates nothing. `GetLastError` is read only on
     // that failure, before any later Win32 call.
     let copied = unsafe {
@@ -304,7 +325,7 @@ pub(crate) fn sid_wide(sid: SidRef<'_>, max_units: usize) -> io::Result<Vec<u16>
         if text.is_null() {
             return Err(io::Error::other("sid string"));
         }
-        let owned = LocalAlloc(text.cast());
+        let owned = LocalSecurity(text.cast());
         let wide = owned.as_ptr().cast::<u16>();
         let mut len = 0;
         while len < max_units && *wide.add(len) != 0 {
@@ -419,23 +440,9 @@ pub(crate) fn kill_on_close_job() -> io::Result<OwnedHandle> {
     }
 }
 
-/// Owns one `LocalAlloc` pointer. `Drop` calls `LocalFree`. Null is a no-op.
-struct LocalAlloc(*mut c_void);
-
-impl LocalAlloc {
-    fn as_ptr(&self) -> *mut c_void {
-        self.0
-    }
-}
-
-impl Drop for LocalAlloc {
-    fn drop(&mut self) {
-        // SAFETY: null, or the unique `LocalAlloc` pointer transferred by a
-        // Win32 conversion. `LocalFree(null)` is a documented no-op.
-        unsafe { LocalFree(self.0) };
-    }
-}
-
+/// Owns one `LocalAlloc` pointer: a converted descriptor or SID, a descriptor
+/// a Win32 query returned, or converted SID text. `Drop` calls `LocalFree`
+/// exactly once. Null is a no-op.
 pub(crate) struct LocalSecurity(*mut core::ffi::c_void);
 
 impl LocalSecurity {
@@ -1215,6 +1222,64 @@ mod tests {
         let user = TokenUserBuffer::query(&token).unwrap();
         assert!(!is_well_known_sid(user.sid(), WinMediumLabelSid));
         assert!(sid_bytes(user.sid()).is_some_and(|bytes| bytes[0] == 1));
+    }
+
+    /// SID bytes packed into the `u32` words `LookupAccountNameW` fills.
+    fn sid_words(bytes: &[u8]) -> Vec<u32> {
+        bytes
+            .chunks(4)
+            .map(|chunk| {
+                let mut word = [0; 4];
+                word[..chunk.len()].copy_from_slice(chunk);
+                u32::from_ne_bytes(word)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sid_words_view_only_a_complete_revision_one_sid() {
+        // Revision 1, one sub-authority, NT authority (5), RID 18.
+        let system = sid_words(&[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]);
+        let view = SidRef::from_words(&system).unwrap();
+        assert_eq!(
+            sid_bytes(view),
+            Some([1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0].as_slice())
+        );
+        assert_eq!(
+            String::from_utf16(&sid_wide(view, 184).unwrap()).unwrap(),
+            "S-1-5-18"
+        );
+        let converted = LocalSecurity::sid("S-1-5-18").unwrap();
+        assert_ne!(equal_sid(view, owned_sid(&converted)), 0);
+        // A larger lookup buffer is fine: only the declared length is read.
+        let mut padded = system.clone();
+        padded.extend([u32::MAX; 14]);
+        assert_eq!(
+            sid_bytes(SidRef::from_words(&padded).unwrap()).map(<[u8]>::len),
+            Some(12)
+        );
+        // Fifteen sub-authorities is the 68-byte maximum and fits exactly.
+        let mut largest = vec![1, 15, 0, 0, 0, 0, 0, 5];
+        largest.extend([0xff; 60]);
+        assert_eq!(
+            sid_bytes(SidRef::from_words(&sid_words(&largest)).unwrap()).map(<[u8]>::len),
+            Some(68)
+        );
+        // Empty, header-only, wrong revision, too many sub-authorities, and a
+        // declared sub-authority past the buffer are all refused.
+        assert!(SidRef::from_words(&[]).is_none());
+        assert!(SidRef::from_words(&sid_words(&[1, 0, 0, 0])).is_none());
+        assert!(SidRef::from_words(&sid_words(&[2, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0])).is_none());
+        let mut sixteen = vec![1, 16, 0, 0, 0, 0, 0, 5];
+        sixteen.extend([0; 64]);
+        assert!(SidRef::from_words(&sid_words(&sixteen)).is_none());
+        assert!(SidRef::from_words(&sid_words(&[1, 2, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0])).is_none());
+        // Revision 1 with zero sub-authorities is an 8-byte SID.
+        let bare = sid_words(&[1, 0, 0, 0, 0, 0, 0, 5]);
+        assert_eq!(
+            sid_bytes(SidRef::from_words(&bare).unwrap()).map(<[u8]>::len),
+            Some(8)
+        );
     }
 
     #[test]
