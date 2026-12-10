@@ -885,25 +885,88 @@ impl Stage {
 impl Observation {
     #[must_use]
     pub fn validates(&self, stage: Stage, origin: Origin) -> bool {
-        use Observation as O;
-        match (stage, self) {
-            (stage, O::DockerTestBaseline { test_seal }) => {
-                origin == Origin::Native && stage.docker_inherits_test() && *test_seal != [0; 32]
+        match self {
+            Self::DockerTestBaseline { test_seal } => {
+                return origin == Origin::Native
+                    && stage.docker_inherits_test()
+                    && *test_seal != [0; 32];
             }
-            (
-                Stage::Distribution,
-                O::DockerDistribution {
-                    manifest,
-                    executable,
-                    receipt,
-                    loaded_artifacts,
-                },
-            ) => {
+            Self::FixtureEffect { stage: witnessed } => {
+                return origin == Origin::Fixture
+                    && *witnessed == stage
+                    && matches!(stage.kind(), StageKind::Store | StageKind::Effect);
+            }
+            _ => {}
+        }
+        match stage {
+            Stage::Distribution => self.validates_distribution(origin),
+            Stage::DockerRecipe | Stage::PublicIpv4Network | Stage::InstalledGuestEndpoint => {
+                self.validates_docker(stage, origin)
+            }
+            Stage::Inputs
+            | Stage::HostBaseline
+            | Stage::CustodyJobCapacityBaseline
+            | Stage::ActivityReservesBaseline
+            | Stage::WhpxCapability => self.validates_preflight(stage),
+            Stage::FirstGuestExecution
+            | Stage::QmpChannel
+            | Stage::RestrictedTestNetwork
+            | Stage::DisposableStore
+            | Stage::SuspendedChild
+            | Stage::QemuPrelaunchPause
+            | Stage::HeldBundleInventory => self.validates_paused(stage, origin),
+            Stage::SupervisorLossRelease | Stage::CapacityTrials | Stage::ReserveActivityTrials => {
+                self.validates_trials(stage, origin)
+            }
+            Stage::UbuntuRecipe
+            | Stage::WindowsRecipe
+            | Stage::UbuntuInstalledEndpoint
+            | Stage::WindowsInstalledEndpoint => self.validates_test_recipe(stage, origin),
+            Stage::Cleanup => {
+                matches!(self, Self::Cleanup { released, charge_retained, late, .. }
+                    if *released && !*charge_retained && !*late)
+            }
+            // Older RestrictedNetworkLive diagnostics and unmatched pairs fail closed.
+            _ => false,
+        }
+    }
+
+    fn validates_distribution(&self, origin: Origin) -> bool {
+        use Observation as O;
+        match self {
+            O::DockerDistribution {
+                manifest,
+                executable,
+                receipt,
+                loaded_artifacts,
+            } => {
                 origin == Origin::Native
                     && [manifest, executable, receipt, loaded_artifacts]
                         .iter()
                         .all(|hash| **hash != [0; 32])
             }
+            O::Distribution {
+                receipt,
+                receipt_bytes,
+                manifest,
+                manifest_bytes,
+                payload_files,
+                payload_bytes,
+            } => {
+                *receipt == crate::vm::public_egress::STOCK_RECEIPT_1113_SHA256
+                    && *receipt_bytes == STOCK_RECEIPT_BYTES
+                    && *manifest == stock_manifest()
+                    && *manifest_bytes == STOCK_MANIFEST_BYTES
+                    && *payload_files == STOCK_PAYLOAD_FILES
+                    && *payload_bytes > 0
+            }
+            _ => false,
+        }
+    }
+
+    fn validates_docker(&self, stage: Stage, origin: Origin) -> bool {
+        use Observation as O;
+        match (stage, self) {
             (
                 Stage::DockerRecipe,
                 O::DockerRecipeVerified {
@@ -963,6 +1026,13 @@ impl Observation {
                     && *pinned_origin_tls
                     && *clean_stop
             }
+            _ => false,
+        }
+    }
+
+    fn validates_preflight(&self, stage: Stage) -> bool {
+        use Observation as O;
+        match (stage, self) {
             (
                 Stage::Inputs,
                 O::InputPins {
@@ -980,24 +1050,6 @@ impl Observation {
                     && *evidence_claimed
             }
             (Stage::HostBaseline, O::Host { windows_build, .. }) => *windows_build >= 22_000,
-            (
-                Stage::Distribution,
-                O::Distribution {
-                    receipt,
-                    receipt_bytes,
-                    manifest,
-                    manifest_bytes,
-                    payload_files,
-                    payload_bytes,
-                },
-            ) => {
-                *receipt == crate::vm::public_egress::STOCK_RECEIPT_1113_SHA256
-                    && *receipt_bytes == STOCK_RECEIPT_BYTES
-                    && *manifest == stock_manifest()
-                    && *manifest_bytes == STOCK_MANIFEST_BYTES
-                    && *payload_files == STOCK_PAYLOAD_FILES
-                    && *payload_bytes > 0
-            }
             (
                 Stage::CustodyJobCapacityBaseline,
                 O::Capacity {
@@ -1049,6 +1101,14 @@ impl Observation {
                     && available_ram_bytes >= owner_ram_reserve_bytes
                     && *owner_cpu_reserve == active_cpus.div_ceil(2)
             }
+            (Stage::WhpxCapability, O::Whpx { present }) => *present,
+            _ => false,
+        }
+    }
+
+    fn validates_paused(&self, stage: Stage, origin: Origin) -> bool {
+        use Observation as O;
+        match (stage, self) {
             (
                 Stage::FirstGuestExecution,
                 O::FirmwareSec {
@@ -1102,6 +1162,20 @@ impl Observation {
                     && *clean_guest_shutdown
                     && *seed_charge_released
             }
+            (Stage::DisposableStore, O::PausedStore { validated }) => {
+                origin == Origin::Native && *validated
+            }
+            (
+                Stage::SuspendedChild | Stage::QemuPrelaunchPause | Stage::HeldBundleInventory,
+                O::PausedTrial { verified },
+            ) => origin == Origin::Native && *verified,
+            _ => false,
+        }
+    }
+
+    fn validates_trials(&self, stage: Stage, origin: Origin) -> bool {
+        use Observation as O;
+        match (stage, self) {
             (
                 Stage::SupervisorLossRelease,
                 O::SupervisorLoss {
@@ -1171,7 +1245,13 @@ impl Observation {
                         .all(|pair| pair[0] < pair[1])
                     && console_transitions_ms[4] <= MAX_TRIAL_MS
             }
-            (Stage::WhpxCapability, O::Whpx { present }) => *present,
+            _ => false,
+        }
+    }
+
+    fn validates_test_recipe(&self, stage: Stage, origin: Origin) -> bool {
+        use Observation as O;
+        match (stage, self) {
             (
                 Stage::UbuntuRecipe,
                 O::UbuntuRecipeVerified {
@@ -1242,28 +1322,6 @@ impl Observation {
                     && *script_contained
                     && *clean_stop
             }
-            (Stage::DisposableStore, O::PausedStore { validated }) => {
-                origin == Origin::Native && *validated
-            }
-            (
-                Stage::SuspendedChild | Stage::QemuPrelaunchPause | Stage::HeldBundleInventory,
-                O::PausedTrial { verified },
-            ) => origin == Origin::Native && *verified,
-            (
-                Stage::Cleanup,
-                O::Cleanup {
-                    released,
-                    charge_retained,
-                    late,
-                    ..
-                },
-            ) => *released && !*charge_retained && !*late,
-            (_, O::FixtureEffect { stage: witnessed }) => {
-                origin == Origin::Fixture
-                    && *witnessed == stage
-                    && matches!(stage.kind(), StageKind::Store | StageKind::Effect)
-            }
-            // Older RestrictedNetworkLive diagnostics and unmatched pairs fail closed.
             _ => false,
         }
     }

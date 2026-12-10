@@ -201,7 +201,41 @@ struct FakeSlot;
 
 struct FakeOpens;
 
+struct FakeRelease {
+    stop: Stop,
+    reopen: bool,
+    late_reopen: bool,
+    charge_retained: bool,
+}
+
+impl Default for FakeRelease {
+    fn default() -> Self {
+        Self {
+            stop: Stop::Confirmed,
+            reopen: true,
+            late_reopen: false,
+            charge_retained: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct FakeQmp {
+    query_accelerator: bool,
+    cancel_on_resume: bool,
+    capture_refusal: bool,
+}
+
+#[derive(Default)]
+struct FakeNetwork {
+    report: Cell<Option<WitnessReport>>,
+    post_controls_ok: bool,
+}
+
 struct Fake {
+    network: FakeNetwork,
+    qmp: FakeQmp,
+    release: FakeRelease,
     cancel: Shutdown,
     steps: RefCell<Vec<Step>>,
     written: Rc<RefCell<Vec<u8>>>,
@@ -216,18 +250,11 @@ struct Fake {
     qualifier_in_job: bool,
     child_live: Cell<bool>,
     live_calls: Cell<usize>,
-    stop: Stop,
-    reopen: bool,
-    late_reopen: bool,
     late_write_at: Option<usize>,
-    query_accelerator: bool,
-    capture_refusal: bool,
     pre_stop_exit: Option<u32>,
     child_exit_at: Option<PausedLivenessGate>,
     queued_write_lag: Option<Duration>,
     pre_resume_lag: Option<Duration>,
-    cancel_on_resume: bool,
-    charge_retained: bool,
     stall_at: Option<Step>,
     slow_at: Option<Step>,
     proof_workspace_at: Option<Step>,
@@ -244,13 +271,14 @@ struct Fake {
     stop_done: Cell<Option<StopProtocol>>,
     clean_exit: bool,
     completed_phases: Cell<PausedCompleted>,
-    network_report: Cell<Option<WitnessReport>>,
-    network_post_controls_ok: bool,
 }
 
 impl Default for Fake {
     fn default() -> Self {
         Self {
+            network: FakeNetwork::default(),
+            qmp: FakeQmp::default(),
+            release: FakeRelease::default(),
             cancel: Shutdown::default(),
             steps: RefCell::default(),
             written: Rc::default(),
@@ -265,18 +293,11 @@ impl Default for Fake {
             qualifier_in_job: false,
             child_live: Cell::default(),
             live_calls: Cell::default(),
-            stop: Stop::Confirmed,
-            reopen: true,
-            late_reopen: false,
             late_write_at: None,
-            query_accelerator: false,
-            capture_refusal: false,
             pre_stop_exit: None,
             child_exit_at: None,
             queued_write_lag: None,
             pre_resume_lag: None,
-            cancel_on_resume: false,
-            charge_retained: false,
             stall_at: None,
             slow_at: None,
             proof_workspace_at: None,
@@ -293,8 +314,6 @@ impl Default for Fake {
             stop_done: Cell::default(),
             clean_exit: false,
             completed_phases: Cell::default(),
-            network_report: Cell::default(),
-            network_post_controls_ok: false,
         }
     }
 }
@@ -434,8 +453,8 @@ impl Host for Fake {
 
     fn claim(&mut self, _: &Live, _: JobEnvelope) -> Result<FakeSlot, NativeRefusal> {
         self.step(Step::Claim)?;
-        assert!(!self.charge_retained);
-        self.charge_retained = true;
+        assert!(!self.release.charge_retained);
+        self.release.charge_retained = true;
         Ok(FakeSlot)
     }
 
@@ -450,7 +469,7 @@ impl Host for Fake {
         plan: &PausedPlan<'_>,
         _: &FakeOpens,
     ) -> Result<(), Failure> {
-        assert!(self.charge_retained);
+        assert!(self.release.charge_retained);
         assert_eq!(plan.image.as_str(), r"X:\fixture\qemu-system-x86_64.exe");
         if matches!(plan.purpose, LaunchPurpose::Paused) {
             assert_eq!(
@@ -543,7 +562,7 @@ impl Host for Fake {
         async move {
             self.step(Step::Resume)?;
             self.checkpoint(Step::Resume).await;
-            if self.cancel_on_resume {
+            if self.qmp.cancel_on_resume {
                 self.cancel.cancel();
             }
             Ok(())
@@ -563,7 +582,7 @@ impl Host for Fake {
     ) -> Result<(), Failure> {
         self.step(Step::VerifyWhpx)?;
         self.checkpoint(Step::VerifyWhpx).await;
-        if !self.query_accelerator {
+        if !self.qmp.query_accelerator {
             return Ok(());
         }
         // The held child exits after its prelaunch status, or after the
@@ -616,12 +635,12 @@ impl Host for Fake {
     }
 
     fn record_network_report(&self, _: &FakeSlot, report: WitnessReport) {
-        self.network_report.set(Some(report));
+        self.network.report.set(Some(report));
     }
 
     async fn network_post_controls(&self, _: &NetworkBoot<'_>) -> bool {
-        assert!(self.network_report.get().is_some());
-        self.network_post_controls_ok
+        assert!(self.network.report.get().is_some());
+        self.network.post_controls_ok
     }
 
     fn completed_stop_protocol(&self, _: &FakeSlot) -> Option<StopProtocol> {
@@ -639,7 +658,7 @@ impl Host for Fake {
 
     fn refusal_snapshot(&self, _: &FakeSlot) -> Option<PausedSnapshot> {
         assert!(!self.steps().contains(&Step::Stop));
-        self.capture_refusal.then(|| PausedSnapshot {
+        self.qmp.capture_refusal.then(|| PausedSnapshot {
             child: self.pre_stop_exit.map_or(PausedChildState::Live, |status| {
                 PausedChildState::Exited {
                     status: Some(status),
@@ -661,20 +680,20 @@ impl Host for Fake {
     async fn observe_stop(&mut self, _: &FakeSlot, deadline: Tick) -> StopEvidence {
         assert!(self.steps().ends_with(&[Step::Stop]));
         self.checkpoint(Step::Stop).await;
-        if matches!(self.stop, Stop::Late) {
+        if matches!(self.release.stop, Stop::Late) {
             tokio::time::sleep_until(deadline).await;
         }
-        if !matches!(self.stop, Stop::ChildAlive | Stop::Late) {
+        if !matches!(self.release.stop, Stop::ChildAlive | Stop::Late) {
             self.child_live.set(false);
         }
         StopEvidence {
             guest_shutdown: self.stop_done.get() == Some(StopProtocol::QmpPowerdown),
             clean_process_exit: self.clean_exit,
-            process_exited: !matches!(self.stop, Stop::ChildAlive),
+            process_exited: !matches!(self.release.stop, Stop::ChildAlive),
             // Supervisor loss can provide a signaled wait-only process
             // handle. It cannot alone establish the whole Job was empty.
-            job_empty: !matches!(self.stop, Stop::SupervisorLost),
-            workers_joined: !matches!(self.stop, Stop::WorkerAlive),
+            job_empty: !matches!(self.release.stop, Stop::SupervisorLost),
+            workers_joined: !matches!(self.release.stop, Stop::WorkerAlive),
             ..StopEvidence::default()
         }
     }
@@ -682,15 +701,15 @@ impl Host for Fake {
     async fn reopen(&mut self, _: &FakeSlot, deadline: Tick) -> bool {
         self.steps.borrow_mut().push(Step::Reopen);
         self.checkpoint(Step::Reopen).await;
-        if self.late_reopen {
+        if self.release.late_reopen {
             tokio::time::sleep_until(deadline).await;
         }
-        self.reopen
+        self.release.reopen
     }
 
     fn settle(&mut self, _: FakeSlot, disposition: StopDisposition) -> StopDisposition {
         self.steps.borrow_mut().push(Step::Settle);
-        self.charge_retained = disposition == StopDisposition::ChargedQuarantine;
+        self.release.charge_retained = disposition == StopDisposition::ChargedQuarantine;
         disposition
     }
 }
@@ -714,7 +733,10 @@ async fn peer_remote_error_text_never_reaches_the_serialized_record() {
     drop(peer);
     let mut host = Fake {
         reader_override: RefCell::new(Some(Box::new(client))),
-        capture_refusal: true,
+        qmp: FakeQmp {
+            capture_refusal: true,
+            ..FakeQmp::default()
+        },
         ..Fake::default()
     };
     let result = Box::pin(host.run()).await;
@@ -784,7 +806,10 @@ async fn supervisor_loss_collector_requires_the_independent_observations() {
                  {{\"return\":{{}},\"id\":4}}\n\
                  {{\"return\":{{\"running\":true,\"status\":\"running\"}},\"id\":5}}\n"
             )),
-            reopen,
+            release: FakeRelease {
+                reopen,
+                ..FakeRelease::default()
+            },
             ..Fake::default()
         };
         let result = Box::pin(collect_supervisor_loss(
@@ -809,7 +834,7 @@ async fn supervisor_loss_collector_requires_the_independent_observations() {
         assert_eq!(result.refusal, None);
         assert_eq!(result.child_exited, exited);
         assert_eq!(result.job_empty_notified, empty);
-        assert_eq!(host.charge_retained, !reopen);
+        assert_eq!(host.release.charge_retained, !reopen);
     }
 }
 
@@ -840,7 +865,10 @@ async fn controlled_fault_collector_requires_its_exact_refusal_and_verified_reop
         let mut host = Fake {
             fault_refusal_override: wrong_refusal,
             suppress_fault_denial: suppress_denial,
-            reopen,
+            release: FakeRelease {
+                reopen,
+                ..FakeRelease::default()
+            },
             ..Fake::default()
         };
         let sampled = Cell::new(false);
@@ -859,7 +887,7 @@ async fn controlled_fault_collector_requires_its_exact_refusal_and_verified_reop
         let accepted = wrong_refusal.is_none() && reopen && !suppress_denial;
         assert_eq!(observation, accepted.then_some(sample));
         assert_eq!(sampled.get(), accepted);
-        assert_eq!(host.charge_retained, !reopen);
+        assert_eq!(host.release.charge_retained, !reopen);
         if let Some(reason) = wrong_refusal {
             assert_eq!(result.paused, Err(Failure::Refused(reason)));
             assert_eq!(result.release, StopDisposition::DirtyRelease);
@@ -888,7 +916,10 @@ async fn assert_network_nonce_report_and_powerdown(
                  {{\"event\":\"SHUTDOWN\",\"data\":{{\"guest\":true,\"reason\":\"guest-shutdown\"}}}}\n"
             )),
             channel_override: RefCell::new(Some(Box::new(ch_read))),
-            network_post_controls_ok: post_ok,
+            network: FakeNetwork {
+                post_controls_ok: post_ok,
+                ..FakeNetwork::default()
+            },
             clean_exit: true,
             ..Fake::default()
         };
@@ -910,7 +941,7 @@ async fn assert_network_nonce_report_and_powerdown(
                 ch_write.write_all(frame.as_bytes()).await.unwrap();
             }
         );
-        let report = host.network_report.get().unwrap();
+        let report = host.network.report.get().unwrap();
         assert_eq!(report.validated_attempts, 8);
         assert!(report.gateway_reachable);
         let written = host.written.borrow();
@@ -1025,7 +1056,7 @@ async fn network_purpose_verifies_zero_hostfwd_channel_and_clean_powerdown_path(
         host.opened_channels.borrow().as_slice(),
         [console.basename()]
     );
-    assert_eq!(host.network_report.get(), None);
+    assert_eq!(host.network.report.get(), None);
 
     assert_network_nonce_report_and_powerdown(&source, &seed, &code, &vars, &console, nonce).await;
 }

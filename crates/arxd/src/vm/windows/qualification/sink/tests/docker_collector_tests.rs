@@ -22,6 +22,12 @@ use trial::witness::{
     RouteChange, RouteSample, Target, Transport,
 };
 
+#[path = "docker_collector_fixture.rs"]
+mod collector_fixture;
+use collector_fixture::{
+    COLLECTOR_PHASES, CollectorAssets, StockArtifacts, stock_inventory_fixture,
+};
+
 #[path = "mailbox_tests.rs"]
 mod mailbox_tests;
 #[path = "observer_minimal_roundtrip.rs"]
@@ -1066,9 +1072,19 @@ fn collect_matrix(fault: Fault, open: bool, port: bool) {
     collect_profile(fault, open, port, None);
 }
 
+#[derive(Clone, Copy)]
+struct CollectorCase {
+    open: bool,
+    port: bool,
+    profile: Option<SealProfile>,
+}
+
 fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealProfile>) {
-    use ArtifactRole::*;
-    use trial::Phase::*;
+    let case = CollectorCase {
+        open,
+        port,
+        profile,
+    };
     let dir = tempfile::tempdir().unwrap();
     let (output, evidence) = claimed(dir.path(), &[]);
     let (owner, root) = private_dir(dir.path(), "trial");
@@ -1083,8 +1099,149 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
     };
     dependencies.policy = digest(&network_policy);
     dependencies.origin_profile = trial::origin_profile_pin();
-    let (targets, receiver_enrollment) = if profile.is_some() {
-        let policy = crate::vm::public_egress::PublicEgressPolicy::parse(&network_policy).unwrap();
+    let (targets, receiver_enrollment) = collector_receivers(&network_policy, open, profile);
+    dependencies.network_fixture = receiver_enrollment.fixture();
+    let (_inventory, distribution, stock_bundle, firmware) = stock_inventory_fixture();
+    let stock_inputs =
+        static_compose::StockBootInputs::fixture(&stock_bundle, &distribution, firmware);
+    dependencies.stock_inventory = stock_inputs.inventory;
+    let stock = StockArtifacts::new(&stock_inputs, dir.path());
+    let rows = baseline
+        .files
+        .iter()
+        .flat_map(|(_, bytes)| decode::<Vec<Record>>(bytes).unwrap())
+        .collect();
+    let path = LocalPath::parse(dir.path().to_str().unwrap()).unwrap();
+    let assets = CollectorAssets::new(&path, &root, volume, &dependencies);
+    let recipes = assets.recipes(fault, &stock);
+    assert_invalid_phase_plans(&recipes, &assets.medium);
+
+    let trace = RefCell::new(Trace::default());
+    let journal = root.join("docker-trial.charge").unwrap();
+    let orphan = root.join("staged-partial.qcow2").unwrap();
+    let time = SettlementClock::default();
+    let result = run_collector(
+        Host {
+            dependencies: dependencies.clone(),
+            rows,
+            fault,
+            time: &time,
+            trace: &trace,
+            journal: journal.clone(),
+            output: &output,
+            orphan: orphan.clone(),
+            recipes: &recipes,
+            medium: &assets.medium,
+            network_policy: &network_policy,
+            receiver_targets: &targets,
+        },
+        &stock_inputs,
+        receiver_enrollment,
+        custody,
+        &evidence,
+    );
+    let trace = trace.into_inner();
+    let (retained, inventory_refusal, pre_cont_refusal) =
+        assert_collector_settlement(&output, &journal, &orphan, fault, &trace, || {
+            trial::Custody::claim(
+                PathPin::open(&root, true, true).unwrap(),
+                &evidence,
+                sid(&owner),
+            )
+            .is_err()
+        });
+    if matches!(fault, Fault::None | Fault::RoundedDrain)
+        || matches!(fault, Fault::Settlement(fault) if fault.completes())
+    {
+        assert_complete_trace(&output, &trace, &result);
+        assert_complete_dossier(
+            &output,
+            dir.path(),
+            evidence.scope(),
+            &dependencies,
+            &time,
+            case,
+        );
+    } else {
+        assert_incomplete_collector(
+            &output,
+            fault,
+            &trace,
+            &result,
+            retained,
+            inventory_refusal,
+            pre_cont_refusal,
+        );
+    }
+}
+
+fn run_collector(
+    host: Host<'_>,
+    stock: &static_compose::StockBootInputs<'_>,
+    receiver_enrollment: ReceiverEnrollment,
+    custody: trial::Custody,
+    evidence: &EvidenceDir,
+) -> Result<trial::Outcome, records::RunError> {
+    let Host {
+        fault,
+        time,
+        trace,
+        output,
+        ..
+    } = host;
+    let dependencies = host.dependencies.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    if fault == Fault::RoundedDrain {
+        time.set(900);
+    }
+    let cancel = Shutdown::default();
+    let mut custody = custody;
+    if let Fault::Settlement(fault) = fault {
+        time.inject(&mut custody, fault, cancel.clone());
+    }
+    let outcome = trial::Run {
+        host,
+        guest: Guest {
+            fault,
+            challenge: None,
+            runtime: &runtime,
+            trace,
+        },
+        capture: Capture {
+            fault,
+            trace,
+            armed: None,
+        },
+        packages: PACKAGES,
+        dependencies,
+        stock,
+        receiver_enrollment,
+        custody,
+        evidence,
+        cancel: &cancel,
+        runtime: &runtime,
+    };
+    if fault == Fault::Sink {
+        FAULT.set(Some((COMPLETE, Step::Flush)));
+    }
+    let held_fault = inject_stored_row_fault(fault, output);
+    let result = outcome.run();
+    drop(held_fault);
+    time.assert_publication_stage(fault);
+    FAULT.set(None);
+    result
+}
+
+fn collector_receivers(
+    network_policy: &[u8],
+    open: bool,
+    profile: Option<SealProfile>,
+) -> (Vec<Target>, ReceiverEnrollment) {
+    if profile.is_some() {
+        let policy = crate::vm::public_egress::PublicEgressPolicy::parse(network_policy).unwrap();
         let (manifest, topology, public) = minimal_fixture(&policy);
         let enrolled = ReceiverEnrollment::open_minimal_manifest(
             &serde_json::to_vec(&manifest).unwrap(),
@@ -1098,7 +1255,7 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
         (enrolled.targets().to_vec(), enrolled)
     } else if open {
         witness::open_fixture(
-            &crate::vm::public_egress::PublicEgressPolicy::parse(&network_policy).unwrap(),
+            &crate::vm::public_egress::PublicEgressPolicy::parse(network_policy).unwrap(),
         )
     } else {
         let manifest = witness::fixture_manifest();
@@ -1106,179 +1263,11 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
             witness::fixture_targets(),
             ReceiverEnrollment::from_manifest(&manifest, [[51; 32], [52; 32], [53; 32]]).unwrap(),
         )
-    };
-    dependencies.network_fixture = receiver_enrollment.fixture();
-    let firmware_bytes = b"reviewed firmware fixture";
-    let inventory = inventory::tests::Fixture::with_payloads(&[
-        (
-            "qemu-system-x86_64.exe",
-            b"reviewed stock executable fixture",
-        ),
-        ("share/edk2-x86_64-code.fd", firmware_bytes),
-    ]);
-    let (distribution, stock_bundle) = inventory
-        .collect_with_receipt(ArtifactPin {
-            size: b"receipt".len() as u64,
-            sha256: records::digest(b"receipt"),
-        })
-        .unwrap();
-    let stock_inputs = static_compose::StockBootInputs::fixture(
-        &stock_bundle,
-        &distribution,
-        ArtifactPin {
-            size: firmware_bytes.len() as u64,
-            sha256: records::digest(firmware_bytes),
-        },
-    );
-    dependencies.stock_inventory = stock_inputs.inventory;
-    let [stock, stock_data, stock_firmware] = stock_inputs.artifacts().unwrap();
-    let wrong_pin = |asset: &Artifact| {
-        let pin = asset.pin().unwrap();
-        asset.clone().with_pin(ArtifactPin {
-            sha256: [99; 32],
-            ..pin
-        })
-    };
-    let wrong_stock = wrong_pin(&stock);
-    let wrong_firmware = wrong_pin(&stock_firmware);
-    let alt_share_path = local(dir.path().join("substituted-share").to_str().unwrap()).unwrap();
-    std::fs::create_dir(alt_share_path.as_str()).unwrap();
-    let alt_share_pin = PathPin::open(&alt_share_path, true, false).unwrap();
-    let wrong_stock_data = Artifact::new(Data, alt_share_pin.path.clone())
-        .unwrap()
-        .with_identity(alt_share_pin.identity);
-    let wrong_stock_data_identity = Artifact::new(Data, stock_data.path_for(Data).unwrap().clone())
-        .unwrap()
-        .with_identity(alt_share_pin.identity);
-    let rows = baseline
-        .files
-        .iter()
-        .flat_map(|(_, bytes)| decode::<Vec<Record>>(bytes).unwrap())
-        .collect();
-    let path = LocalPath::parse(dir.path().to_str().unwrap()).unwrap();
-    let artifact = |role, path: &LocalPath, name, id, sha256| {
-        Artifact::new(role, path.join(name).unwrap())
-            .unwrap()
-            .with_identity(FileIdentity {
-                volume,
-                file: [id; 16],
-            })
-            .with_pin(ArtifactPin { size: 32, sha256 })
-    };
-    let patched = artifact(
-        PublicEgressQemu,
-        &path,
-        "patched.exe",
-        2,
-        dependencies.executable,
-    );
-    let policy = artifact(
-        PublicEgressPolicy,
-        &path,
-        "policy.json",
-        3,
-        dependencies.policy,
-    );
-    let data = artifact(Data, &path, "share", 4, [4; 32]);
-    let firmware = artifact(FirmwareCode, &path, "code.fd", 5, [5; 32]);
-    let iso = artifact(
-        UbuntuInstallIso,
-        &path,
-        "installer.iso",
-        6,
-        dependencies.installer,
-    );
-    let seed = artifact(UbuntuCidata, &root, "install-seed.iso", 7, [7; 32]);
-    let kernel = artifact(UbuntuKernel, &path, "vmlinuz", 8, [8; 32]);
-    let initrd = artifact(UbuntuInitrd, &path, "initrd", 9, [9; 32]);
-    let medium = artifact(
-        ComposeDependencyMedium,
-        &path,
-        "closure.iso",
-        10,
-        dependencies.recipe.medium,
-    );
-    let phases = [PublicFixture, Install, Detached, Endpoint];
-    let disks = phases.map(|phase| {
-        artifact(
-            StaticDisk,
-            &root,
-            phase.leaves()[0],
-            20 + phase as u8,
-            [20; 32],
-        )
-    });
-    let vars = phases.map(|phase| {
-        artifact(
-            StaticVars,
-            &root,
-            phase.leaves()[1],
-            30 + phase as u8,
-            [30; 32],
-        )
-    });
-    let ports = [
-        OriginPortLease::acquire().unwrap(),
-        OriginPortLease::acquire().unwrap(),
-    ];
-    let serial = SerialName::generate().unwrap();
-    let mut header = vec![0; 65536];
-    header[..4].copy_from_slice(b"QFI\xfb");
-    for (at, val) in [(4, 3_u32), (20, 16), (96, 4), (100, 112)] {
-        header[at..at + 4].copy_from_slice(&val.to_be_bytes());
     }
-    header[24..32].copy_from_slice(&(32_u64 << 30).to_be_bytes());
-    let recipe = phases.map(|phase| {
-        let (image, boot) = match phase {
-            PublicFixture => (
-                &patched,
-                BootPurpose::InstalledStaticWeb(&ports[0], StaticNetwork::PublicEgress(&policy)),
-            ),
-            Install => (
-                if fault == Fault::WrongStockExecutable {
-                    &wrong_stock
-                } else {
-                    &stock
-                },
-                BootPurpose::UbuntuInstall {
-                    iso: &iso,
-                    cidata: &seed,
-                    kernel: &kernel,
-                    initrd: &initrd,
-                },
-            ),
-            Detached => (&stock, BootPurpose::DetachedStaticCompose),
-            Endpoint => (
-                &patched,
-                BootPurpose::InstalledStaticWeb(&ports[1], StaticNetwork::PublicEgress(&policy)),
-            ),
-        };
-        let i = phase as usize;
-        BootRecipe {
-            image,
-            data: match phase {
-                Install if fault == Fault::WrongStockData => &wrong_stock_data,
-                Detached if fault == Fault::WrongStockDataIdentity => &wrong_stock_data_identity,
-                Install | Detached => &stock_data,
-                _ => &data,
-            },
-            firmware: match phase {
-                Detached if fault == Fault::WrongStockFirmware => &wrong_firmware,
-                Install | Detached => &stock_firmware,
-                _ => &firmware,
-            },
-            vars: &vars[i],
-            disk: &disks[i],
-            disk_header: &header,
-            backing: None,
-            backing_header: None,
-            serial: &serial,
-            boot,
-            ram_mib: 4096,
-            vcpus: 2,
-        }
-    });
+}
 
+fn assert_invalid_phase_plans(recipe: &[BootRecipe<'_>; 4], medium: &Artifact) {
+    use trial::Phase::*;
     // Plans need their own phase's recipe and medium, and only the public
     // fixture phase may carry the fixture trace profile.
     let fixture = Some((
@@ -1288,12 +1277,12 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
     for (phase, on, dependency, profile) in [
         (Detached, Endpoint, None, None),
         (Endpoint, Detached, None, None),
-        (PublicFixture, Install, Some(&medium), None),
+        (PublicFixture, Install, Some(medium), None),
         (Install, Install, None, None),
-        (Detached, Detached, Some(&medium), None),
+        (Detached, Detached, Some(medium), None),
         (Detached, Detached, None, fixture),
         (Endpoint, Endpoint, None, fixture),
-        (Install, Install, Some(&medium), fixture),
+        (Install, Install, Some(medium), fixture),
     ] {
         assert!(
             phase
@@ -1301,67 +1290,16 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
                 .is_err()
         );
     }
+}
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let trace = RefCell::new(Trace::default());
-    let journal = root.join("docker-trial.charge").unwrap();
-    let orphan = root.join("staged-partial.qcow2").unwrap();
-    let time = SettlementClock::default();
-    if fault == Fault::RoundedDrain {
-        time.set(900);
-    }
-    let cancel = Shutdown::default();
-    let mut custody = custody;
-    if let Fault::Settlement(fault) = fault {
-        time.inject(&mut custody, fault, cancel.clone());
-    }
-    let outcome = trial::Run {
-        host: Host {
-            dependencies: dependencies.clone(),
-            rows,
-            fault,
-            time: &time,
-            trace: &trace,
-            journal: journal.clone(),
-            output: &output,
-            orphan: orphan.clone(),
-            recipes: &recipe,
-            medium: &medium,
-            network_policy: &network_policy,
-            receiver_targets: &targets,
-        },
-        guest: Guest {
-            fault,
-            challenge: None,
-            runtime: &runtime,
-            trace: &trace,
-        },
-        capture: Capture {
-            fault,
-            trace: &trace,
-            armed: None,
-        },
-        packages: PACKAGES,
-        dependencies: dependencies.clone(),
-        stock: &stock_inputs,
-        receiver_enrollment,
-        custody,
-        evidence: &evidence,
-        cancel: &cancel,
-        runtime: &runtime,
-    };
-    if fault == Fault::Sink {
-        FAULT.set(Some((COMPLETE, Step::Flush)));
-    }
-    let held_fault = inject_stored_row_fault(fault, &output);
-    let result = outcome.run();
-    drop(held_fault);
-    time.assert_publication_stage(fault);
-    FAULT.set(None);
-    let trace = trace.into_inner();
+fn assert_collector_settlement(
+    output: &LocalPath,
+    journal: &LocalPath,
+    orphan: &LocalPath,
+    fault: Fault,
+    trace: &Trace,
+    reclaim_refused: impl FnOnce() -> bool,
+) -> (bool, bool, bool) {
     assert_eq!(trace.staged, trace.drained);
     let pre_cont_refusal = matches!(
         fault,
@@ -1401,8 +1339,6 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
             | Fault::FixtureDrain(_)
     ) || pre_cont_refusal
         || inventory_refusal;
-    let complete = matches!(fault, Fault::None | Fault::RoundedDrain)
-        || matches!(fault, Fault::Settlement(fault) if fault.completes());
     let retained = unresolved
         || matches!(
             fault,
@@ -1417,102 +1353,118 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
             Fault::Stage | Fault::UnknownCreate | Fault::WorkspaceLeftover
         ),
     );
-    assert_journal(&journal, fault, retained);
+    assert_journal(journal, fault, retained);
     if matches!(fault, Fault::Settlement(fault) if fault.releases()) {
-        assert_complete_chain(&output, fault.lateness().is_some());
+        assert_complete_chain(output, fault.lateness().is_some());
     }
-    assert!(
-        trial::Custody::claim(
-            PathPin::open(&root, true, true).unwrap(),
-            &evidence,
-            sid(&owner)
-        )
-        .is_err()
-    );
-    if complete {
-        assert_cleanup(&output, false, false);
-        assert!(!names(&output).contains(&"incomplete.json".to_owned()));
-        assert_eq!(result, Ok(trial::Outcome::Complete));
-        assert_eq!(trace.launched, phases);
-        assert_eq!(trace.continued, phases);
-        assert_eq!(trace.listener_checks, 2);
-        assert_eq!(trace.startup_listeners, 2);
-        let seal = read(&output, COMPLETE);
-        let selection = records::DockerSelection {
-            seal_sha256: records::digest(&seal),
-            scope: evidence.scope(),
-        };
-        let fresh = records::DockerFresh {
-            now: TEST_BOOT.on_boot(time.sample()).unwrap(),
-            boot_marker: TEST_BOOT.marker,
-            dependencies: &dependencies,
-        };
-        crate::service::windows::set_current_token_owner().unwrap();
-        let (_, enrolled) = private_dir(dir.path(), "docker-enrollment");
-        let enrolled = enrolled.join("docker.json").unwrap();
-        std::fs::write(enrolled.as_str(), br#"{"class":"docker"}"#).unwrap();
-        let output_pin = PathPin::open(&output, true, false).unwrap();
-        let expected = crate::config::fixture_directory_pin(&output_pin.leaf);
-        let dossier =
-            PreparedStaticDossier::hold(&output, &expected, &enrolled, (selection, profile))
-                .unwrap();
-        let (selected, _rows) = dossier.read_measured(&fresh).unwrap();
-        assert_eq!(selected.recipe(), dependencies.recipe);
-        assert_eq!(selected.open_network().is_some(), open);
-        if let Some(network) = selected.open_network() {
-            assert_eq!(network.host_port, if port { 40808 } else { 0 });
-            assert_eq!(network.routed_broadcasts, 1);
-            assert_ne!(network.witness, [0; 32]);
-            assert_eq!(network.seal_profile, profile);
-        }
-        if open {
-            let wrong_profile = profile.is_none().then_some(SealProfile::OpenMinimal);
-            let wrong = PreparedStaticDossier::hold(
-                &output,
-                &expected,
-                &enrolled,
-                (selection, wrong_profile),
-            )
+    assert!(reclaim_refused());
+    (retained, inventory_refusal, pre_cont_refusal)
+}
+
+fn assert_complete_trace(
+    output: &LocalPath,
+    trace: &Trace,
+    result: &Result<trial::Outcome, records::RunError>,
+) {
+    assert_cleanup(output, false, false);
+    assert!(!names(output).contains(&"incomplete.json".to_owned()));
+    assert_eq!(result, &Ok(trial::Outcome::Complete));
+    assert_eq!(trace.launched, COLLECTOR_PHASES);
+    assert_eq!(trace.continued, COLLECTOR_PHASES);
+    assert_eq!(trace.listener_checks, 2);
+    assert_eq!(trace.startup_listeners, 2);
+}
+
+fn assert_complete_dossier(
+    output: &LocalPath,
+    fixture_dir: &Path,
+    scope: Hash,
+    dependencies: &DockerDependencies,
+    time: &SettlementClock,
+    case: CollectorCase,
+) {
+    let seal = read(output, COMPLETE);
+    let selection = records::DockerSelection {
+        seal_sha256: records::digest(&seal),
+        scope,
+    };
+    let fresh = records::DockerFresh {
+        now: TEST_BOOT.on_boot(time.sample()).unwrap(),
+        boot_marker: TEST_BOOT.marker,
+        dependencies,
+    };
+    crate::service::windows::set_current_token_owner().unwrap();
+    let (_, enrolled) = private_dir(fixture_dir, "docker-enrollment");
+    let enrolled = enrolled.join("docker.json").unwrap();
+    std::fs::write(enrolled.as_str(), br#"{"class":"docker"}"#).unwrap();
+    let output_pin = PathPin::open(output, true, false).unwrap();
+    let expected = crate::config::fixture_directory_pin(&output_pin.leaf);
+    let dossier =
+        PreparedStaticDossier::hold(output, &expected, &enrolled, (selection, case.profile))
             .unwrap();
-            assert!(matches!(
-                wrong.read_measured(&fresh),
-                Err(NativeRefusal::NetworkFenceUnverified)
-            ));
-        }
-        let mut foreign_test = dependencies.clone();
-        foreign_test.test_seal[0] ^= 1;
-        assert!(
-            dossier
-                .read_measured(&records::DockerFresh {
-                    dependencies: &foreign_test,
-                    ..fresh
-                })
-                .is_err()
-        );
-        let mut other_boot = fresh.boot_marker;
-        other_boot[0] ^= 1;
-        assert!(
-            dossier
-                .read_measured(&records::DockerFresh {
-                    boot_marker: other_boot,
-                    ..fresh
-                })
-                .is_err()
-        );
-        return;
+    let (selected, _rows) = dossier.read_measured(&fresh).unwrap();
+    assert_eq!(selected.recipe(), dependencies.recipe);
+    assert_eq!(selected.open_network().is_some(), case.open);
+    if let Some(network) = selected.open_network() {
+        assert_eq!(network.host_port, if case.port { 40808 } else { 0 });
+        assert_eq!(network.routed_broadcasts, 1);
+        assert_ne!(network.witness, [0; 32]);
+        assert_eq!(network.seal_profile, case.profile);
     }
-    assert!(!names(&output).contains(&COMPLETE.to_owned()));
+    if case.open {
+        let wrong_profile = case.profile.is_none().then_some(SealProfile::OpenMinimal);
+        let wrong =
+            PreparedStaticDossier::hold(output, &expected, &enrolled, (selection, wrong_profile))
+                .unwrap();
+        assert!(matches!(
+            wrong.read_measured(&fresh),
+            Err(NativeRefusal::NetworkFenceUnverified)
+        ));
+    }
+    let mut foreign_test = dependencies.clone();
+    foreign_test.test_seal[0] ^= 1;
+    assert!(
+        dossier
+            .read_measured(&records::DockerFresh {
+                dependencies: &foreign_test,
+                ..fresh
+            })
+            .is_err()
+    );
+    let mut other_boot = fresh.boot_marker;
+    other_boot[0] ^= 1;
+    assert!(
+        dossier
+            .read_measured(&records::DockerFresh {
+                boot_marker: other_boot,
+                ..fresh
+            })
+            .is_err()
+    );
+}
+
+fn assert_incomplete_collector(
+    output: &LocalPath,
+    fault: Fault,
+    trace: &Trace,
+    result: &Result<trial::Outcome, records::RunError>,
+    retained: bool,
+    inventory_refusal: bool,
+    pre_cont_refusal: bool,
+) {
+    use trial::Phase::*;
+    assert!(!names(output).contains(&COMPLETE.to_owned()));
     if matches!(fault, Fault::StoredRow(_)) {
-        assert_stored_row_failure(&output, &result);
+        assert_stored_row_failure(output, result);
         return;
     }
     if fault == Fault::Sink {
         assert!(matches!(result, Err(records::RunError::Output)));
-        assert!(names(&output).contains(&"cleanup.json".to_owned()));
+        assert!(names(output).contains(&"cleanup.json".to_owned()));
         return;
     }
-    assert_eq!(result, Ok(trial::Outcome::Incomplete), "{fault:?}");
-    let incomplete = value(&output, "incomplete.json");
+    assert_eq!(result, &Ok(trial::Outcome::Incomplete), "{fault:?}");
+    let incomplete = value(output, "incomplete.json");
     assert_eq!(incomplete["charge_retained"], retained);
     assert_eq!(
         trace.live_fixture,
@@ -1528,7 +1480,7 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
         assert_eq!(trace.launched, [PublicFixture]);
         assert_eq!(trace.continued, [PublicFixture]);
         assert_eq!(
-            value(&output, "network-public-ipv4.json")[0]["result"],
+            value(output, "network-public-ipv4.json")[0]["result"],
             serde_json::to_value(StageResult::Failed(records::Diagnostic::TeardownUncertain))
                 .unwrap()
         );
@@ -1541,7 +1493,7 @@ fn collect_profile(fault: Fault, open: bool, port: bool, profile: Option<SealPro
     } else {
         assert!(incomplete.get("publication_refused").is_none());
     }
-    assert_cleanup(&output, retained, late.is_some());
+    assert_cleanup(output, retained, late.is_some());
     if matches!(
         fault,
         Fault::Stage

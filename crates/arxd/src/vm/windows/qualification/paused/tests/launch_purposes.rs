@@ -144,7 +144,10 @@ async fn launch_purpose_derives_exact_channel_prelaunch_quiet_and_stop_verb() {
         replies: Some(qmp_replies),
         channel_override: RefCell::new(Some(Box::new(q_read))),
         clean_exit: true,
-        reopen: false,
+        release: FakeRelease {
+            reopen: false,
+            ..FakeRelease::default()
+        },
         ..Fake::default()
     };
     let (q_res, ()) = tokio::join!(
@@ -165,7 +168,7 @@ async fn launch_purpose_derives_exact_channel_prelaunch_quiet_and_stop_verb() {
     );
     assert_eq!(q_res.paused, Ok(()));
     assert_eq!(q_res.release, StopDisposition::ChargedQuarantine);
-    assert!(bad_reopen_fw.charge_retained);
+    assert!(bad_reopen_fw.release.charge_retained);
 }
 
 #[tokio::test(start_paused = true)]
@@ -223,7 +226,10 @@ async fn controlled_faults_traverse_live_poll_refusal_to_stop_and_quarantine_on_
 
     // An uncertain reopen after fault refusal MUST retain the charge (ChargedQuarantine).
     let mut bad_reopen = Fake {
-        reopen: false,
+        release: FakeRelease {
+            reopen: false,
+            ..FakeRelease::default()
+        },
         ..Fake::default()
     };
     let q = Box::pin(bad_reopen.run_purpose(
@@ -239,5 +245,5 @@ async fn controlled_faults_traverse_live_poll_refusal_to_stop_and_quarantine_on_
             snapshot: None,
         }
     );
-    assert!(bad_reopen.charge_retained);
+    assert!(bad_reopen.release.charge_retained);
 }

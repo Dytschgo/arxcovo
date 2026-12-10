@@ -17,7 +17,7 @@ async fn inherited_job_refusal_is_projected_before_claim_or_create() {
     ));
     assert_eq!(host.steps(), [Step::ProveContract]);
     assert!(!host.child_live.get());
-    assert!(!host.charge_retained);
+    assert!(!host.release.charge_retained);
     assert_eq!(result.release, StopDisposition::DirtyRelease);
 }
 
@@ -52,12 +52,15 @@ async fn ram_at_the_envelope_admits_and_one_byte_less_refuses_before_resume() {
             assert!(steps.ends_with(&[Step::Stop, Step::Reopen, Step::Settle]));
         }
         assert!(!short.child_live.get());
-        assert!(!short.charge_retained);
+        assert!(!short.release.charge_retained);
     }
 
     let mut uncertain = Fake {
         live_override: Some((2, |sample| sample.available_ram_bytes = REQUIRED_RAM - 1)),
-        stop: Stop::ChildAlive,
+        release: FakeRelease {
+            stop: Stop::ChildAlive,
+            ..FakeRelease::default()
+        },
         ..Fake::default()
     };
     let result = Box::pin(uncertain.run()).await;
@@ -72,7 +75,7 @@ async fn ram_at_the_envelope_admits_and_one_byte_less_refuses_before_resume() {
             .ends_with(&[Step::Create, Step::Stop, Step::Settle])
     );
     assert!(uncertain.child_live.get());
-    assert!(uncertain.charge_retained);
+    assert!(uncertain.release.charge_retained);
 }
 
 #[test]
