@@ -1,15 +1,17 @@
 # 0100 Linux TEST v1 composition and stock-Arch userspace producers
 
 Status: Accepted by the owner for v1 on 2026-12-09 (Option B plus seams
-B1–B3). Amends [ADR 0096](0096-linux-test-storage-custody.md) and
+B1–B3). The owner's 2026-12-10 amendment selects the manager-confined
+per-scope writer helper (Decision 2) and role-specific trim evidence (Decision 1).
+Amends [ADR 0096](0096-linux-test-storage-custody.md) and
 [ADR 0099](0099-installing-owner-linux-test-custody.md). ADR 0099 stays
 Proposed until Step 4. Implementation is pending Steps 3c-1, 3c-2, 3c-3, 3d
 and 3e. Every Linux ioctl, quota, mount, timer, socket and KVM path named here
 is **unverified on real hardware** until Sentinel exercises it.
 
-Symbol and line references are to `main` at `19df9f2f1`. Every source path is
-relative to `crates/arxd/src` unless it starts with `tools/` or `docs/`. Names marked *new* do not exist yet. The step that introduces them
-owns their final spelling. They must keep the visibility, inputs and refusals
+Source locations refer to `b9ad859d0`. Historical census counts below retain
+their original revision. Rust paths are relative to `crates/arxd/src`.
+Names marked *new* are introduced by the step that owns their final spelling. They must keep the visibility, inputs and refusals
 given here.
 
 ## Context
@@ -209,10 +211,22 @@ passes:
    - The per-mount options include `ro`.
    - The filesystem type is `ext4`.
    - `major:minor` is the enrolled workspace device.
-   - The super options include `grpquota` and exclude `noquota`.
-   - The mount is not the writer's mount (`separate_view`).
+   - The row matches the pinned read-only directory and mountpoint, with
+     `grpquota` in the super options, effective `nodiscard`, and neither
+     `noquota` nor `discard` in either option list.
+   - Its mount ID differs from the writer's (`separate_view`).
    - The incarnation is `pin.assignment.enrollment.workspace_incarnation`
      (already checked in `GroupQuotaObserver::check`).
+
+   When both views are visible in the same mount namespace, Step 3e changes
+   `mounts::ext4_mount` (`vm/linux_storage/native/provisioning/mounts.rs:104-131`)
+   to accept exactly that enrolled quota view alongside the qualified writer
+   mount. Match each held descriptor to its stage-pinned unique mount identity,
+   then use its legacy mount ID for the mountinfo join. Require the same
+   major:minor and workspace inode, distinct pinned mounts, and the enrolled
+   flags and path for each. Every unexpected alias, duplicate row, conflicting
+   ID or unqualified view refuses. Apply this rule in provisioning and trim.
+
 2. **Enforcement.** *New* `storage::quota_state(ext4)`:
    - `quotactl_fd(Q_GETINFO, GRPQUOTA)` succeeds.
    - `quotactl_fd(Q_XGETQSTATV)` reports both `FS_QUOTA_GDQ_ACCT` and
@@ -244,28 +258,49 @@ pass the existing `require_exclusion`
 
 - `workspace` is the held workspace identity, and `revision` is the staged
   `authority_revision`.
-- `configured_nodiscard` is true only when the staged mount unit's file
-  matches its pinned SHA-256 and its `Options=` contains `nodiscard` and not
-  `discard`. The live mountinfo row (`mounts::ext4_mount`,
-  `vm/linux_storage/native/provisioning/mounts.rs:104`) must also show no
-  `discard`.
-- `scheduled` is `TrimAccess::Excluded` only when a read-only systemd manager
-  query (`LoadState`, `UnitFileState`, `ActiveState`) reports both
-  `fstrim.timer` and `fstrim.service` as `masked`. A unit that is `not-found`
-  also qualifies, as does one that is `disabled` and `inactive`.
-- `explicit` is `TrimAccess::Excluded` only when both of these hold:
-  - Every workload, actor, service and storage-worker thread has an empty
-    capability set (`FITRIM` requires `CAP_SYS_ADMIN`), as ADR 0099 already
-    verifies.
-  - No enabled unit's `ExecStart` invokes `fstrim`.
-- Any query failure or other state is `Unqualified`.
+- `configured_nodiscard` requires a SHA-256 match on the pinned mount unit,
+  literal `nodiscard` in its `Options=` and effective `nodiscard` on the
+  enrolled live mount. Reject `discard` in the unit or either mountinfo
+  option list. Ext4 may omit the default `nodiscard` from mountinfo, so
+  absence of `discard` qualifies only together with the pinned configuration.
+- For `scheduled = TrimAccess::Excluded`, read the system manager's
+  `LoadState`, `UnitFileState` and `ActiveState` for both
+  `fstrim.timer` and `fstrim.service`. Each must be masked, not-found, or
+  disabled **and** inactive. Reject an active trim job even if it was masked
+  after starting. Enumerate enabled timers, including runtime enablement, and
+  resolve each actual trigger (including its default service), aliases,
+  effective `ExecStart` commands and drop-ins. Refuse any activation of or command
+  referencing `fstrim`, or trim/discard targeting the TEST mount. An opaque
+  timer-activated wrapper, unresolved target or ambiguous command refuses.
+- For `explicit = TrimAccess::Excluded`, check enabled units for explicit
+  invocations of `fstrim` or trim/discard directed at the enrolled mount.
+  Ordinary non-timer services such as `sshd.service` and
+  `systemd-networkd.service` pass this check when their configuration shows
+  neither. Arbitrary internal behavior of root-administered non-timer
+  services is outside the control plane under ADR 0099.
+- Explicit exclusion also requires the following live thread profiles.
+  Enumerate every process in the enrolled role units and workload cgroups,
+  then every thread in each process. Bind roles to authenticated process
+  and unit identities. Recheck identities, profiles and the complete roster
+  across the observation, including writer helpers and quota observers.
 
-Root remains host administration outside the control plane, as in ADR 0099.
+  | Verified role | Required live status on every thread |
+  |---|---|
+  | Root `arxd` supervisor | `NoNewPrivs = 1`, `CapBnd == 0xc1` (`CAP_CHOWN + CAP_SETGID + CAP_SETUID`), `CapEff` and `CapPrm` each a subset of `0xc1`, `CapInh == CapAmb == 0` |
+  | Actor, guest, writer helper, quota observer | `NoNewPrivs = 1` and `CapEff == CapPrm == CapInh == CapAmb == CapBnd == 0`, plus each role's identity and group checks |
+
+`StockTrimPolicy` never performs `FITRIM`. Ext4 requires `CAP_SYS_ADMIN`
+for that ioctl, which both profiles exclude. Mount options establish the
+automatic-discard condition, systemd establishes the scheduling condition,
+and verified credentials exclude an explicit ioctl by any Arxcovo role.
+Any query failure, missing or unknown subject, changing roster, or mismatch
+makes the evidence `Unqualified`. [Ext4 ioctl check](https://github.com/torvalds/linux/blob/v6.18/fs/ext4/ioctl.c#L1661-L1667).
 
 ## Decision 2 (B1): composition order, store before route and ledger after accept
 
-This replaces the single-phase `compose()`. The F-3 spec §2 invariant ("acquire
-storage before any socket, record or grant exists") holds in its strict form.
+P0 qualifies storage before any custody channel exists. P1 binds the store
+and authenticates the private writer helper before P2 opens the **actor**
+socket, publishes its enrollment or issues an actor grant.
 Alignment §4.11 also holds: there is exactly one `VmStore` open, inside
 `VmController::open_with_pre_recovery`. No path calls a second
 `VmStore::open`. The store is shared afterwards only through the existing
@@ -361,7 +396,7 @@ implements (`vm/linux_test_admission/native/journal.rs:128`). The service
 never names `InstalledOwnerScope`, `LedgerAuthority`, `StorageWriterGrant` or
 `WriterGrantCell`.
 
-### Writer sessions on the custody thread
+### Option B: service-owned writer session and manager-confined per-scope helper
 
 These facts at `19df9f2f1` constrain the design:
 
@@ -404,11 +439,14 @@ thread.
   stack frame until shutdown.
 - At P0, `qualify` builds `PinnedRoles<'_>`, `StorageFactory<'_>` and the
   `require_view` check on its own stack and drops them before returning.
-- A *writer session* is an inner scope on the custody thread that borrows the
-  owned state: `Enrollment<'_>`, `PinnedEnrollment<'_>`, `KernelVolume<'_>`,
-  `InstalledOwnerAuthority<'_>` for one `Assignment`,
-  `SupervisorIssuer<'_>`, and one `StorageWriter<'_>`. No struct borrows a
-  sibling field.
+- A *writer session* belongs to the custody thread in the root supervisor.
+  Only `arxd` owns the SQLite connection and `VmStore` mutex. Custody selects
+  the assignment, controls the session gate, and owns the writer epoch, active
+  lease and writes to `linux_test_writer_v1` and `linux_test_grant_v1`.
+  The service's `StorageWriter` dispatches credential-sensitive filesystem
+  operations to one manager-confined installing-owner writer helper for that
+  scope. The helper runs the native writer fence at the point of effect.
+  The separate quota observer serves the active lease on its read-only view.
 - At most one session exists at a time. Every request names the assignment it
   needs:
   - An allocation is *held* when its `linux_test_allocation_v1` row matches
@@ -427,12 +465,66 @@ thread.
   same assignment. Reservation binds the allocation into the same lease in
   place (`HeldGrant::bind`, `vm/linux_storage/native/lease.rs:383-411`), so
   one session covers a whole VM lifecycle.
-- Any other request needs a *turnover*: the current session is dropped and a
-  new one is opened.
-- `settlement`, `qualifier`, `probe`, `prepare_clone`, `open_restart_media`
-  and the grant cell are bounded synchronous requests to the custody thread,
-  each with a deadline. If the thread exits, every request refuses and TEST
-  closes through the existing fence.
+- A different assignment or an invalid session requires the gated turnover below.
+- `settlement`, `qualifier`, `probe`, `prepare_clone` and `open_restart_media`
+  use bounded custody requests with deadlines outside store transactions.
+  Ledger callers read the published grant cell locally. If the custody thread
+  exits, every request refuses and TEST closes through the existing fence.
+
+**P1 helper channel (Step 3c-1).** The system manager provisions a private
+rendezvous for the selected scope. The attested helper itself connects to
+the supervisor's listening Unix `SOCK_SEQPACKET` endpoint after assuming its
+final credentials. The P2 actor socket and the lease-bound ARXQ quota
+datagram pair have separate endpoints and protocols.
+
+1. Authenticate both ends against protected manager enrollment. Match
+   `SO_PEERCRED` PID, UID and primary GID to the enrolled peer. Pin the
+   original live pidfd, bracket the check with matching process start ticks,
+   and verify the exact cgroup unit, manager `INVOCATION_ID` and executable
+   device/inode against the held enrolled executable. The writer must have
+   the installing owner's non-root UID and primary GID in all four slots,
+   exactly one supplementary group `[active_scope_gid]`, NNP set and all
+   five capability fields zero. Compare the manager-provisioned held anchor
+   to the named anchor under the held workspace and to the selected scope's
+   mount, device, inode, incarnation, root ownership, GID and mode 02770.
+   Recheck peer liveness and the pinned identities before authorizing work.
+   The unchanged F-3e checks run inside the helper
+   (`vm/linux_storage/native/owner_authority.rs:537-565`,
+   `vm/linux_storage/native/provisioning.rs:334-365`).
+2. Only read-only enrollment checks may precede activation of the committed
+   epoch and lease. Use one packet per request or reply, a fixed-size
+   versioned header, at most 4096 body bytes, one outstanding request and a
+   monotonic deadline. Require kernel sender credentials on each packet to
+   match the attested peer and recheck the original pidfd. Bind
+   both directions of each effect exchange to the service and helper
+   invocations, scope ID/GID, anchor identity, writer epoch, lease/generation,
+   operation and strictly increasing sequence. The supervisor alone initiates
+   effects. Each request names one allowlisted native storage operation. The
+   helper returns exactly one matching result or refusal before the deadline.
+   Reject replay, unknown verbs, truncation, trailing bytes, extra descriptors
+   and late or mismatched replies. Close all unexpected descriptors.
+3. Send only typed, bounded inputs for the selected operation. Manager
+   enrollment supplies the held role directories. For a write, one sealed,
+   length- and identity-checked read-only input fd may supply immutable data.
+   Every other request carries zero fds. A media-open reply carries one fd
+   per leaf in the service-selected media manifest (at most six).
+   Only the active clone's disk and VARS may be writable. Check the exact fd
+   count, role, access mode and identity against the service's manifest.
+   Other operations return zero fds. Neither peer accepts caller paths,
+   arbitrary opens, directories, sockets, DB handles, `VmStore`, its mutex,
+   `InstalledOwnerScope`, `LedgerAuthority` or private keys on this channel.
+   The observer receives its ARXQ material separately.
+4. **No IPC under the store mutex.** Keep the session pinned across a
+   short service-side authorization transaction, the unlocked helper exchange
+   and a short conditional completion transaction. Commit the applicable
+   reservation or effect intent before dispatch. Bind the intent and result
+   to the same assignment, lease, epoch and object. Recheck current authority,
+   durable preconditions and live fence evidence before committing completion.
+   Keep the existing write exclusion through commit. A transaction or commit
+   guard may only use already-held, locally checkable evidence and the
+   caller's borrowed connection. It must never send, wait for a helper, or
+   synchronously call custody to reopen `VmStore`. Helpers cannot call back
+   into the store. A missing reply or failed recheck retains the charge.
 
 **Turnover gate.**
 
@@ -453,6 +545,19 @@ thread.
 - **Racing reserves.** A reserve that races a turnover cannot create an
   attempt under the old epoch. `reserve` runs `verify_current_authority`,
   which fails once the epoch has moved.
+- **Drain before replacement.** A service-side admission gate serializes
+  turnover with effect dispatch and guest reservation. Acquire this gate
+  before any store lock. Check the open-attempt predicate before disturbing
+  a healthy session. With new admission barred and the store lock released,
+  finish or fence the outstanding request, close the outgoing endpoints and
+  fence the lease. Verify the original helper has exited by pidfd, its unit
+  has drained, and every writable descriptor (including transferred media
+  duplicates) has a confirmed release. Retire the outgoing observer. Only
+  then admit the successor helper, recheck the gate atomically with the epoch
+  advance, and publish the new session. On restart apply the same exclusion
+  to survivors before bootstrap. A stale invocation, epoch, lease, scope or
+  anchor refuses. If death, FD drainage or effect completion is ambiguous,
+  retain the charge for reconciliation and keep the successor closed.
 - **Publishing.** After a turnover, and before it serves any request on the
   new session, the custody thread writes the new `StorageWriterGrant {
   binding, epoch }` into the `WriterGrantCell`.
@@ -479,12 +584,40 @@ thread.
 The bootstrap session then stays the current session until the rule above
 replaces it.
 
-The bootstrap is not gated. A new service invocation has no live actor
+The bootstrap alone may advance the epoch with a prior attempt still open,
+after predecessor writers are fenced. A new service invocation has no live actor
 session, so any attempt left open can continue only by reconciliation, and
 reconciliation accepts the newer epoch
 (`vm/linux_test_admission/native/ledger.rs:300-303`). Cold recovery
 (`vm/linux_test_admission/native/recovery.rs:216-255`) settles such attempts
 `Dirty`.
+
+**Sentinel packaging and live acceptance.** Retain
+`packaging/linux/arxd.service` and
+`packaging/linux/50-arxcovo-standard-rights.conf` for the root supervisor
+under [ADR 0091](0091-linux-owner-account-service-profile.md). The system
+manager generates private units for the per-scope writer and read-only
+quota observer from protected enrollment. Each uses the numeric installing
+owner `User=` and primary `Group=`, `SupplementaryGroups=<scope_gid>`,
+`NoNewPrivileges=yes`, empty `CapabilityBoundingSet=` and empty
+`AmbientCapabilities=`. Only the writer receives the writable scope anchor. The observer gets the enrolled read-only view and its own ARXQ endpoint.
+Confine the observer against alternate writable views. The actor has its
+separate empty-group profile.
+
+Dylan performs every Sentinel-side setup or change, including NSS groups,
+unit generation/installation and activation, through Path A only. Agents
+never apply these changes. Before enabling TEST, check the installing
+login's actual NSS memberships. systemd appends `SupplementaryGroups=` to
+the account's group database memberships (including `/etc/group`).
+An empty directive clears previous unit assignments only.
+[systemd.exec(5)](https://man7.org/linux/man-pages/man5/systemd.exec.5.html).
+
+Verify live `Groups:` on **every thread** at setup, acceptance and role
+admission. Writer and observer must each have exactly `[active_scope_gid]`,
+actor and guest must have an empty list, and the supervisor must match its
+protected unit roster. Refuse any stray group, including one inherited from
+NSS. Check the corresponding UID/GID slots, NNP and five capability fields
+under Decision 1. A unit file or account lookup alone cannot qualify a role.
 
 **Stable identities across turnovers.**
 
@@ -497,8 +630,9 @@ reconciliation accepts the newer epoch
   `ScopeIdentity.writer_epoch` in the session, unchanged across turnovers. The
   ledger compares `rec.scope == cur` for ordinary transitions
   (`vm/linux_test_admission/native/ledger.rs:306`).
-- **Drift check.** On every call, `DeploymentFacts::current()` re-checks that
-  the `linux_test_writer_v1` row still has the P1 `journal`, `binding` and
+- **Drift check.** On every call, `DeploymentFacts::current()` re-checks
+  (using the caller's connection if the store is already locked) that the
+  `linux_test_writer_v1` row still has the P1 `journal`, `binding` and
   `boot_id`, and an `epoch` of at least the P1 epoch. Any drift refuses. A
   same-boot re-acquire keeps the binding, because the upsert requires
   `binding = excluded.binding` on the same boot
@@ -525,7 +659,8 @@ reconciliation accepts the newer epoch
      the gate opens.
   5. A retried request gets a fresh session and lease.
 
-  This never closes TEST for the rest of the service's life.
+  This ordering lets a confirmed release retry after the gate opens. An
+  ambiguous effect remains held for reconciliation under the drainage rule.
 - To avoid that churn, the service starts a storage release only after it has
   read the attempt in phase 12, 13 or 14.
 
@@ -609,7 +744,7 @@ that disposal's assignment, then runs `sweep::sweep(&request,
   its `charge` and `limits` come from `designated_probe` and the workload.
   `attempt`, `claim` and `challenge` are minted fresh on each call.
 
-**P1, store and storage custody (still no socket).**
+**P1, store and storage custody (private helper channel, no actor socket).**
 `InstalledTestRuntime::open` (`service/linux_test_installed/runtime.rs:416`)
 opens the store once through `VmController::open_with_pre_recovery`.
 
@@ -625,8 +760,9 @@ opens the store once through `VmController::open_with_pre_recovery`.
   `custody.bind_store(controller.share_native_store())`, which starts the
   custody thread described above. That thread builds `PinnedEnrollment`,
   `Enrollment` and `KernelVolume` from the B3 pins and the held `state`,
-  `backing` and `loop_device` descriptors. It opens the P1 bootstrap writer
-  session, records `writer_identity`, and binds the store-backed
+  `backing` and `loop_device` descriptors. It selects the bootstrap assignment,
+  authenticates that scope's helper and opens the bootstrap writer session.
+  It records `writer_identity` and binds the store-backed
   `SupervisorJournal`, `ProbeCustody` and `CleanupLedger` (Step 3c-3).
 - `service/linux_test_installed/runtime.rs:432-445` currently reads
   `grant_registry()`, `live_backend()` and `witnesses()` before the store
@@ -872,8 +1008,10 @@ exists outside `owner_custody`.
 
 **Review.** B2 lands alone in Step 3c-2, as a one-concern PR. It needs both the
 standard independent R1 review and a dedicated, security-focused independent
-Claude `claude-opus-5-5` high review. The two reviews run in separate threads,
-and neither reviewer may be the builder.
+Codex `gpt-6.2-astra` high review at normal speed. The same double-review
+gate applies to Step 3c-1's helper and IPC code, a new authority surface.
+For each step the standard R1 uses Codex `gpt-6.2-sol` high. Both reviewers
+work independently in separate threads from each other and the builder.
 
 ## Decision 4 (B3): stage pins, `GrantFacts` persistence and the Step 3d wire contract
 
@@ -914,7 +1052,8 @@ existing 16,384-byte leaf bound. Identifiers are nonzero `Hex<N>`. Paths are
 - `state_dir: { path: canonical_absolute, directory: Directory }`. This is the
   `KernelVolume.state` descriptor.
 - `quota_view: { path: canonical_absolute, directory: Directory }`. This is the
-  read-only view, and it must satisfy `separate_view`.
+  enrolled read-only view. Join this pinned directory and the writer mount
+  as specified in Decision 1 and require `separate_view`.
 - `designated_probe: { scope: ClaimScope, claim_bytes: u64, charge_bytes: u64,
   over_budget_bytes: u64 }`.
   - `ProbePlan.designated = scope.id`, `limits` comes from `storage`, and
@@ -929,6 +1068,13 @@ existing 16,384-byte leaf bound. Identifiers are nonzero `Hex<N>`. Paths are
 - `metadata_margin_bytes: u64`. It is at least 64 MiB and is the staged term
   of the Option B margin.
 - `trim: { mount_unit: component, unit_sha256: Hex<32> }`.
+
+Private manager enrollment binds each allowed (role, scope) to the unit,
+executable identity, owner IDs, scope GID and held anchor or quota-view
+identity. At launch the manager binds the actual invocation and process
+identity to that enrollment. Resolve only the assignment selected by
+custody. Neither the stage nor an actor request can nominate a live peer by
+PID alone or supply a helper endpoint.
 
 `Golden` (`service/native/linux_test_selection/stage.rs:150-152`) gains
 `disk_length` and `vars_length` (both nonzero), so
@@ -1098,7 +1244,14 @@ no second connection.
 - **`open`:** the journal opens its own short `store.read_only` for reads, or
   `store.transact` for `grant` and `bind`. It never locks the store while it
   holds a `within` borrow, so it cannot deadlock.
-- `HeldGrant` passes the `tx` it received straight to the journal.
+- `HeldGrant` passes the `tx` it received straight to the journal. Only
+  in-process SQL uses `StorageTx`. Split every helper-backed call site into
+  Decision 2's authorization, unlocked exchange and conditional completion.
+  This applies equally to evidence collection, ARXQ setup/reads, and
+  `transact_guarded` (`store/vm/connection.rs:365-379`). No transaction or
+  commit guard waits on the custody thread or IPC. Use its existing connection
+  for epoch/readback checks. Acquire any blocking session gate before the
+  store mutex and retain the local commit guard across the actual commit.
 
 Signature map. These are all the trait methods that reach `SupervisorJournal`
 at `19df9f2f1`. Every `NativeFence` method other than `workspace_lock`
@@ -1118,7 +1271,7 @@ reaches `HeldGrant::check` through `held`, `check_live`, `checked_sample` or
 | `BootStorage` (`vm/linux_storage/preparation/boot.rs:28-48`) | `open_boot_files`, `open_restart_backing` | none |
 | `WriterCustody::acquire`, `NativeAuthority::lock`, `InstalledWriterIssuer::hold` | none | They run only outside transactions (`vm/linux_storage/writer.rs:215, 250`; `vm/linux_storage/native/qualification.rs:107`) and use `StorageTx::open()` internally |
 
-The impls that change are all under `vm/linux_storage/`:
+The base implementations affected by this signature map are under `vm/linux_storage/`:
 
 - `native/effects.rs:113, 264, 447`;
 - `native/boot.rs:29`;
@@ -1153,19 +1306,22 @@ No file under `vm/linux_test_admission/owner_custody/` changes.
 
 Each lease value has one writer:
 
-- **`grant(expected)`** is called by `SupervisorIssuer::hold`
-  (`vm/linux_storage/native/lease.rs:293-294`), which runs inside
-  `InstalledOwnerAuthority::lock`
-  (`vm/linux_storage/native/owner_authority.rs:197`) on every
-  `PinnedEnrollment` `WriterCustody::acquire`
-  (`vm/linux_storage/native/effects.rs:116-122`). That includes the acquire
-  inside `StorageWriter::acquire` (`vm/linux_storage/writer.rs:250`). In
-  one immediate transaction, `grant`:
-  1. checks `expected` against the B3 pins and the custody thread's live
-     measurement;
-  2. mints a fresh random nonzero `lease`;
-  3. sets `generation` to one more than the journal's current maximum
-     generation, or 1 if there is none;
+- **`grant(expected)`.** The base call chain is
+  `StorageWriter::acquire` → `WriterCustody::acquire` →
+  `InstalledOwnerAuthority::lock` → `SupervisorIssuer::hold` →
+  `grant` (`vm/linux_storage/writer.rs:250`,
+  `vm/linux_storage/native/effects.rs:116-122`,
+  `vm/linux_storage/native/owner_authority.rs:196-198`,
+  `vm/linux_storage/native/lease.rs:293-294`). On the split path the custody
+  thread owns the journal end of this chain. Before taking the write lock
+  it mints a fresh nonzero random lease ID and prepares the candidate
+  generation and observer channel. Obtain the required read-only enrollment
+  measurements and observer checks outside the transaction.
+  In one immediate transaction, `grant`:
+  1. checks `expected` against the stage pins and fresh measurements;
+  2. requires the prepared pin to match the selected assignment and lease;
+  3. requires the candidate generation to equal one more than the current
+     journal maximum (1 for an empty journal);
   4. inserts the row, with `alloc_*` copied from `expected.allocation` and
      `bound_writer_epoch` NULL.
 - **`bind(lease, epoch, allocation)`** is called by `HeldGrant::bind`
@@ -1293,8 +1449,15 @@ as reaped.
   `dispose_intent = 1`. Its writer is the second `dispose` transaction
   (`vm/linux_storage/writer.rs:717-731`), which sets `dispose_intent = 1` only
   after the live leaf identity equals the stored `identity`.
-- **The only consumer**, `guard.remove` → `verify_disposal`, runs in the third
-  transaction (`vm/linux_storage/writer.rs:744-748`).
+- At the base, `guard.remove` → `verify_disposal` runs inside the third
+  transaction (`vm/linux_storage/writer.rs:744-748`). For the helper path,
+  custody verifies the committed intent, release owner and exact object
+  in that transaction, then releases the mutex before dispatching removal
+  and parent sync. With the session still fenced, obtain fresh absence and
+  independent quota evidence outside the mutex. Recheck the same intent,
+  owner, object, lease and epoch in the settlement transaction. Only confirmed
+  absence and zero residual charge allow settlement. A lost reply retains
+  the charge until reconciliation verifies the durable outcome.
 
 Any NULL or mismatch refuses.
 
@@ -1329,8 +1492,8 @@ record is invented.
   installed composition: the store release and disposal transactions,
   `ServiceLedger` `MarkClosed` after P3, and `StorageWriter::acquire`.
 
-Step 3c-3 adds only `linux_test_grant_v1`, `grant`/`bind`/`current`, and these
-read-only queries. Its tests cover:
+Step 3c-3 adds `linux_test_grant_v1`, `grant`/`bind`/`current` and these
+read-only queries under the transaction rule above. Its tests cover:
 
 - every readback branch, including both refusals;
 - lossless reopen of every lease field;
@@ -1338,22 +1501,26 @@ read-only queries. Its tests cover:
 
 **`Grant.quota`.** `QuotaChannel { key, socket }`
 (`vm/linux_storage/native/lease.rs:259-263`) is never stored. On each
-`grant()` and `bind()`, the custody thread:
+lease grant or bind, custody prepares the following outside the store mutex:
 
 1. Creates a fresh unnamed pair with `UnixDatagram::pair()`, the same
    primitive as `QuotaDatagram::pair`
    (`vm/linux_storage/native/owner_authority/quota/linux.rs:120`).
 2. Draws a fresh 32-byte key from `getrandom`.
 3. Puts one end and the key in `Grant.quota`.
-4. Hands the other end and the same key to `QuotaEndpoint::open(&pin, &key,
-   quota_view, &StockGroupQuota, observer_end)`
+4. Provisions the confined observer separately with the other end, key and
+   exact lease pin for `QuotaEndpoint::open(&pin, &key, quota_view,
+   &StockGroupQuota, observer_end)`
    (`vm/linux_storage/native/installed.rs:264`). That call runs the existing
    `require_view` check and `GroupQuotaObserver::new` over the held read-only
    ext4 view.
 
 The observer end is served only by the confined observer role, which holds the
-claim-group grant (Step 3e). Until Step 3e supplies `StockGroupQuota` and that
-observer, `grant()` and `bind()` refuse before writing a row.
+claim-group grant (Step 3e). Match the prepared channel's pin to the final
+leased assignment inside the grant/bind transaction and activate it only on
+commit. On conflict or rollback discard the prepared channel. Until Step 3e
+supplies the producer and observer, `grant()` and `bind()` refuse before
+writing a row.
 
 ### Step 3d actor wire contract (`GuestMediaSource` and `GuestProducers`)
 
@@ -1463,11 +1630,16 @@ step must keep TEST fail-closed at the first unavailable dependency.
 
 | Step | Settled scope |
 |---|---|
-| 3c-1 | Stage v2 pins. `StageCustodyPins`, `HostStorageProducers` and `InstalledStorageCustody` with its custody thread, gated writer sessions and `StorageWriter::acquire_gated`. Retirement of `StorageProducers`, with the stable writer and endpoint identity sources. The placeholder actor slot. P0/P1/P2 sequencing with `bind_route`. Without 3e producers, P0 refuses with `AllocatorUnavailable`. |
+| 3c-1 | Stage v2 pins, `StageCustodyPins`, `HostStorageProducers` and `InstalledStorageCustody`. Retire `StorageProducers`. Exercise P0 qualification (missing 3e producers → `AllocatorUnavailable`), P1 probe → VM, held-VM restart, same-scope reuse, stable identities, placeholder actor and P2 `bind_route` ordering. Refuse wrong peer/anchor/GID and stale frames. Test `acquire_gated` (including phase 15), confirmed FD drainage and charge retention on lost replies. Exercise a guarded commit concurrently with helper work and verify no store re-entry. Requires independent Sol R1 **and separate Astra security review** of the helper/IPC surface. |
 | 3c-2 | The `pub(crate)` `ActorSession` re-export and its accessors. `attest_accepted` and `vm/linux_test_admission/owner_custody/service.rs`. `ServiceLedger::attested`, `ServiceLedger::with_grants` and `WriterGrantCell` in P3. `custody.qualifier()`. The new probes and census. Needs R1 plus a security review. |
 | 3c-3 | `MIGRATE_V23`: `linux_test_grant_v1`. `StorageTx` and the signature map. Store-backed `SupervisorJournal` (lease rows plus read-only `released`, `disposal_intent` and `prior_boot` over existing rows), `ProbeCustody` and `CleanupLedger` on the custody thread. `custody.settlement()` over `sweep::sweep`. Tests for lossless lease reopen and every readback branch. |
 | 3d | `Produce`/`Media` verbs, `MAX_FDS = 6`, actor proxies replacing `NoMedia` and `UnavailableGuestProducers`, the service producer server. |
-| 3e | `StockAllocatorIssuer`, `StockGroupQuota` and `StockTrimPolicy` with the new `unix_ffi_storage` calls (`btrfs_exclusive_operation`, `quota_state`, `read_group_quota_limits`), plus the confined observer that serves the quota channel. Fixture tests for every refusal, including a bind-mounted `exclusive_operation` leaf on another sysfs mount that would read `none`: expect `Balance::Unknown`. |
+| 3e | Wire `StockAllocatorIssuer`, `StockGroupQuota`, `StockTrimPolicy`, the confined serving observer and `unix_ffi_storage` calls (`btrfs_exclusive_operation`, `quota_state`, `read_group_quota_limits`). Through production entry points, accept both pinned mount views and ordinary non-timer services. Refuse a third alias, wrong peer/group/capability field, changed thread roster, active trim, opaque timer targets and failed queries. A bind-mounted `exclusive_operation` leaf on another sysfs mount that reads `none` must yield `Balance::Unknown`. |
+
+Sentinel acceptance requires Path A evidence of the complete live role and
+thread roster, exact groups and capabilities, and the enrolled mount and timer
+checks. Exercise probe → VM turnover and held-VM restart. Verify each created
+file's owning GID and independent per-GID quota deltas on the observer view.
 
 Hosted CI can verify parsing, ordering, refusal mapping, the schema, framing
 and fences only. Every Linux ioctl, quota, mount, trim-timer, socket and KVM
