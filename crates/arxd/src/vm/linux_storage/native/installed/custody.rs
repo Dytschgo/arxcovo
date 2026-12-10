@@ -3,6 +3,7 @@
 
 mod anchor;
 mod descriptors;
+mod helper;
 mod pins;
 mod session;
 #[cfg(test)]
@@ -17,21 +18,18 @@ pub(crate) use pins::{
 
 use self::{
     descriptors::{Held, ObservedRoles},
-    session::{Request, WriterBinding, serve},
+    session::{WriterBinding, serve},
 };
 use super::{
-    AllocatorIssuer, Closed, EnforcedGroupQuota, HeldRoles, StorageFactory, TrimPolicy,
+    AllocatorIssuer, Closed, EnforcedGroupQuota, ProfilePins, StorageFactory, TrimPolicy,
     UNCONFIRMED, require_view,
 };
 use crate::{store::vm::VmStore, vm::Id};
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use rusqlite::Connection;
 use std::{
     os::fd::{AsFd, OwnedFd},
-    sync::{
-        Arc, Mutex, OnceLock, Weak,
-        mpsc::{self, Receiver, SyncSender},
-    },
+    sync::{Arc, Mutex, OnceLock, Weak, mpsc},
     time::{Duration, Instant},
 };
 
@@ -45,8 +43,15 @@ pub(crate) struct HostStorageProducers {
     trim: Box<dyn TrimPolicy + Send>,
 }
 
+/// Owned roles delivered by protected manager activation. The caller cannot
+/// substitute a path for any of these descriptors.
+pub(crate) struct ManagerStorageRoles {
+    descriptors: Vec<OwnedFd>,
+    writer_manager: Box<dyn helper::WriterManager>,
+}
+
 impl HostStorageProducers {
-    pub(crate) const fn stock() -> Option<Self> {
+    pub(crate) const fn stock() -> Option<(ManagerStorageRoles, Self)> {
         None
     }
 }
@@ -61,19 +66,19 @@ pub(crate) struct InstalledStorageCustody {
 struct Bound {
     writer: WriterBinding,
     store: Arc<VmStore>,
-    requests: SyncSender<Request>,
 }
 
 impl InstalledStorageCustody {
     /// P0: qualify the allocator and read-only quota view without a store or route.
     pub(crate) fn qualify(
-        workspace: OwnedFd,
-        roles: HeldRoles,
+        profile: &ProfilePins,
+        names: (&str, Option<&str>),
         pins: StageCustodyPins,
-        producers: Option<HostStorageProducers>,
+        activation: Option<(ManagerStorageRoles, HostStorageProducers)>,
     ) -> Result<Self, Closed> {
-        let producers = producers.ok_or(Closed::AllocatorUnavailable)?;
-        let held = Held::open(workspace, roles, pins, producers)?;
+        let (roles, producers) = activation.ok_or(Closed::AllocatorUnavailable)?;
+        let held = Held::open(profile, names, roles, pins, producers)?;
+        held.qualify_volume()?;
         let factory = StorageFactory::open(
             held.descriptors.roles.profile(),
             held.descriptors
@@ -109,21 +114,21 @@ impl InstalledStorageCustody {
             .map_err(|_| UNCONFIRMED)?
             .take()
             .ok_or(UNCONFIRMED)?;
-        let (send, requests) = mpsc::sync_channel(1);
         let (ready, startup) = mpsc::sync_channel(1);
         let by = Instant::now() + TIMEOUT;
         let worker_store = Arc::clone(&store);
         std::thread::Builder::new()
             .name("arx-storage-custody".into())
             .spawn(move || {
-                serve(&held, &worker_store, requests, ready, by);
+                serve(&held, &worker_store, &ready, by);
             })?;
-        let binding = receive(&startup, by)?;
+        let binding = startup
+            .recv_timeout(by.saturating_duration_since(Instant::now()))
+            .map_err(|_| UNCONFIRMED)??;
         self.bound
             .set(Bound {
                 writer: binding,
                 store,
-                requests: send,
             })
             .map_err(|_| UNCONFIRMED)?;
         Ok(())
@@ -164,29 +169,8 @@ impl InstalledStorageCustody {
         Ok((sample.mount, sample.endpoint, sample.free))
     }
 
-    pub(crate) fn probe(&self, bytes: u64, objects: u64) -> Result<()> {
-        let bound = self.bound.get().ok_or(UNCONFIRMED)?;
-        request(&bound.requests, |by, reply| Request::Probe {
-            by,
-            reply,
-            bytes,
-            objects,
-        })
+    pub(crate) fn probe(&self, _bytes: u64, _objects: u64) -> Result<()> {
+        self.bound.get().ok_or(UNCONFIRMED)?;
+        Err(anyhow!("storage probe custody unavailable"))
     }
-}
-
-fn request<T>(
-    thread: &SyncSender<Request>,
-    make: impl FnOnce(Instant, SyncSender<Result<T>>) -> Request,
-) -> Result<T> {
-    let by = Instant::now() + TIMEOUT;
-    let (reply, result) = mpsc::sync_channel(1);
-    thread.try_send(make(by, reply)).map_err(|_| UNCONFIRMED)?;
-    receive(&result, by)
-}
-
-fn receive<T>(result: &Receiver<Result<T>>, by: Instant) -> Result<T> {
-    result
-        .recv_timeout(by.saturating_duration_since(Instant::now()))
-        .map_err(|_| UNCONFIRMED)?
 }

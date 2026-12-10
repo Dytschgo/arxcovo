@@ -17,37 +17,31 @@ use crate::{
         Capacity, DiskClaim, Guest, HostObservation, Id, Resources, SealedTemplate,
         linux_installed::GoldenPublication,
         linux_storage::native::installed::{
-            Closed, HeldRoles, HostStorageProducers, InstalledStorageCustody, ProfilePins,
-            StageCustodyPins,
+            Closed, HostStorageProducers, InstalledStorageCustody, ProfilePins, StageCustodyPins,
         },
     },
 };
 use anyhow::{Context, Result, anyhow, ensure};
-use rustix::fs::{Mode, OFlags};
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::Read, os::fd::AsFd};
+use std::{fs::File, io::Read};
 
 /// Owner RAM reserve kept outside every TEST admission.
 const OWNER_RESERVE_RAM: u64 = 16 << 30;
 const MEMINFO_MAX: u64 = 64 << 10;
 const PUBLIC_MAX: u64 = 16_384;
 
-/// Holds the workspace roles before asking the storage facade to qualify the producer set.
+/// P0 qualifies manager-held descriptors. Missing stock producers close TEST
+/// before the supervisor attempts to use storage.
 pub(super) fn qualify_storage(
     (profile, pins): (&ProfilePins, StageCustodyPins),
     (anchor, runtime): (&str, Option<&str>),
-    producers: Option<HostStorageProducers>,
 ) -> Result<InstalledStorageCustody, Closed> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let workspace =
-        rustix::fs::open(&pins.workspace_path, flags, Mode::empty()).map_err(|_| Closed::Roles)?;
-    let roles = HeldRoles::hold(
-        workspace.as_fd(),
+    InstalledStorageCustody::qualify(
         profile,
-        &pins.outer_path,
         (anchor, runtime),
-    )?;
-    InstalledStorageCustody::qualify(workspace, roles, pins, producers)
+        pins,
+        HostStorageProducers::stock(),
+    )
 }
 
 /// The F-3e profile values for `stage`, bound to this service invocation and host boot.

@@ -2,9 +2,9 @@
 //! (F-3f). Identities are compared with the profile before any producer is consulted.
 #![forbid(unsafe_code)]
 
-use super::{
-    Closed, PinnedRoles, StorageProfile, directory_identity, one_component, resolve_directory,
-};
+use super::{Closed, PinnedRoles, StorageProfile, directory_identity, one_component};
+#[cfg(test)]
+use crate::vm::linux_storage::native::resolve_directory;
 use crate::{
     unix_ffi,
     vm::{
@@ -19,7 +19,6 @@ use crate::{
 use std::{
     ffi::{CStr, CString},
     os::fd::{AsFd, BorrowedFd, OwnedFd},
-    path::Path,
 };
 
 impl StorageProfile {
@@ -105,11 +104,69 @@ pub(crate) struct HeldRoles {
 }
 
 impl HeldRoles {
+    /// Import installer-pinned roles without searching the owner's workspace.
+    pub(super) fn from_manager(
+        workspace: BorrowedFd<'_>,
+        pins: &ProfilePins,
+        outer: OwnedFd,
+        (name, anchor): (&str, OwnedFd),
+        runtime: Option<(&str, OwnedFd)>,
+    ) -> Result<Self, Closed> {
+        let named = |(name, fd): (&str, OwnedFd)| {
+            let name = CString::new(name).map_err(|_| Closed::Roles)?;
+            if !one_component(&name) {
+                return Err(Closed::Roles);
+            }
+            Ok((name, fd))
+        };
+        let held = Self {
+            profile: StorageProfile::from_pins(pins)?,
+            outer,
+            anchor: named((name, anchor))?,
+            runtime: runtime.map(named).transpose()?,
+        };
+        held.check_descriptors(workspace)?;
+        Ok(held)
+    }
+
+    pub(super) fn check_descriptors(&self, workspace: BorrowedFd<'_>) -> Result<(), Closed> {
+        let expected = self.profile.enrollment;
+        let inspect = |fd| {
+            let flags = unix_ffi::status_flags(fd).map_err(|_| Closed::Roles)?;
+            if flags & (libc::O_PATH | libc::O_ACCMODE) != libc::O_RDONLY {
+                return Err(Closed::Roles);
+            }
+            directory_identity(fd).map_err(|_| Closed::Roles)
+        };
+        if inspect(workspace)? != expected.workspace
+            || inspect(self.outer.as_fd())? != expected.outer
+        {
+            return Err(Closed::Roles);
+        }
+        let anchor = inspect(self.anchor.1.as_fd())?;
+        let in_workspace = |role: DirectoryIdentity| {
+            role.mount == expected.workspace.mount
+                && role.device == expected.workspace.device
+                && role.inode != expected.workspace.inode
+        };
+        if !in_workspace(anchor) {
+            return Err(Closed::Roles);
+        }
+        if let Some((name, fd)) = &self.runtime {
+            let runtime = inspect(fd.as_fd())?;
+            if name == &self.anchor.0 || runtime == anchor || !in_workspace(runtime) {
+                return Err(Closed::Roles);
+            }
+        }
+        Ok(())
+    }
+
     /// Holds and verifies the roles under `workspace`; any mismatch is [`Closed::Roles`].
+    #[cfg(test)]
     pub(crate) fn hold(
         workspace: BorrowedFd<'_>,
         pins: &ProfilePins,
-        outer: &Path,
+        outer: &std::path::Path,
         (anchor, runtime): (&str, Option<&str>),
     ) -> Result<Self, Closed> {
         let profile = StorageProfile::from_pins(pins)?;
@@ -175,6 +232,7 @@ impl HeldRoles {
 }
 
 /// One installer-selected directory component under `parent`, held without following links.
+#[cfg(test)]
 fn hold_child(parent: BorrowedFd<'_>, name: &str) -> Result<(CString, OwnedFd), Closed> {
     let name = CString::new(name).map_err(|_| Closed::Roles)?;
     let fd = open_child(parent, &name)?;

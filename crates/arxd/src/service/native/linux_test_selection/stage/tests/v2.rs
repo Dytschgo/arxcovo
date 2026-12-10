@@ -90,6 +90,12 @@ fn stage_v2_refuses_missing_invalid_and_unknown_pins() {
         ("/golden", "disk_length", Some(json!((96_u64 << 30) + 1))),
         ("/golden", "vars_length", Some(json!((96_u64 << 30) + 1))),
         ("/custody", "quota_view", None),
+        ("/custody", "helper_pid", Some(json!(1234))),
+        (
+            "/custody",
+            "helper_endpoint",
+            Some(json!("/run/arxcovo/writer.sock")),
+        ),
         ("/custody", "authority_revision", Some(json!(hx(0, 16)))),
         ("/custody/hard_bound", "filesystem", Some(json!("xfs"))),
         (

@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::vm::linux_storage::native::sweep::fixture::Fixture;
+use crate::vm::linux_storage::{clone::writer::StorageWriter, native::sweep::fixture::Fixture};
 
 #[test]
 fn gated_acquire_preserves_epoch_for_every_open_phase_including_quarantine() {
@@ -103,30 +103,11 @@ fn settled_allocation_stops_selecting_its_assignment() {
 }
 
 #[test]
-fn probe_bootstrap_reuses_its_session_and_turnover_selects_the_vm_anchor() {
-    use crate::{
-        service::application::tests::private_temp,
-        vm::linux_storage::{
-            clone::writer::CloneLayout, native::installed::custody::anchor::find_anchor,
-        },
-    };
-    use rustix::fs::fstat;
-    use std::{
-        fs::{self, File},
-        os::fd::AsFd,
-    };
+fn bootstrap_selects_the_probe_then_the_held_vm_with_its_distinct_anchor() {
+    use crate::vm::linux_storage::clone::writer::CloneLayout;
 
     let f = Fixture::new();
     let journal = f.enrollment.journal_binding();
-    let dir = private_temp();
-    fs::create_dir(dir.path().join("probe")).unwrap();
-    fs::create_dir(dir.path().join("vm")).unwrap();
-    let workspace = File::open(dir.path()).unwrap();
-    let inode = |name| {
-        fstat(File::open(dir.path().join(name)).unwrap())
-            .unwrap()
-            .st_ino
-    };
     let probe = ClaimScope {
         id: [1; 16],
         gid: 2999,
@@ -143,25 +124,7 @@ fn probe_bootstrap_reuses_its_session_and_turnover_selects_the_vm_anchor() {
     let bootstrap = target();
     assert_eq!(bootstrap.scope, probe);
     assert!(bootstrap.allocation.is_none());
-    let hold = |scope: ClaimScope, vm_scope: ClaimScope| {
-        // The fixture supplies the group/identity facts, with real no-follow descriptor opens.
-        let (expected, gid) = if scope.anchor == probe.anchor {
-            ("probe", probe.gid)
-        } else {
-            ("vm", vm_scope.gid)
-        };
-        assert_eq!(scope.gid, gid);
-        find_anchor(
-            workspace.as_fd(),
-            |_| Ok(true),
-            |fd| Ok(fstat(fd).unwrap().st_ino == inode(expected)),
-        )
-        .unwrap()
-        .0
-    };
-    assert_eq!(hold(bootstrap.scope, probe).as_bytes(), b"probe");
-    assert!(bootstrap.reusable_for(target(), || Ok(())));
-    assert!(!bootstrap.reusable_for(target(), || Err(UNCONFIRMED.into())));
+    assert!(bootstrap == target());
 
     let writer = f.writer();
     let allocation = f.reserve(&writer, CloneLayout::Flat).allocation();
@@ -169,6 +132,93 @@ fn probe_bootstrap_reuses_its_session_and_turnover_selects_the_vm_anchor() {
     assert_eq!(vm.allocation, Some(allocation));
     assert_ne!(vm.scope.gid, probe.gid);
     assert_ne!(vm.scope.anchor, probe.anchor);
-    assert!(!bootstrap.reusable_for(vm, || panic!("different scope cannot reuse a writer")));
-    assert_eq!(hold(vm.scope, vm.scope).as_bytes(), b"vm");
+    assert!(bootstrap != vm);
+}
+
+#[test]
+fn guarded_commit_can_finish_while_helper_qualification_is_outstanding() {
+    use std::{sync::mpsc, time::Duration};
+
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let journal = fixture.enrollment.journal_binding();
+    let probe = ClaimScope {
+        id: [1; 16],
+        gid: 2999,
+        anchor: [2; 16],
+        baseline_objects: 1,
+        baseline_bytes: 4096,
+    };
+    let (entered, ready) = mpsc::channel();
+    let (completed, release) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    std::thread::scope(|scope| {
+        let work = scope.spawn(move || {
+            with_startup_target(store, journal, probe, |target| {
+                assert!(target.allocation.is_none());
+                entered.send(())?;
+                release.recv_timeout(timeout)?;
+                Ok(())
+            })
+        });
+        ready.recv_timeout(timeout).unwrap();
+        store
+            .transact_guarded(
+                |_| Ok(()),
+                |db| {
+                    assert!(held_target(db, journal)?.is_none());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        completed.send(()).unwrap();
+        work.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn failed_qualification_preserves_the_predecessor_epoch_and_held_allocation() {
+    use crate::vm::linux_storage::clone::writer::CloneLayout;
+
+    let fixture = Fixture::new();
+    let writer = fixture.writer();
+    let epoch = writer.epoch();
+    let allocation = fixture.reserve(&writer, CloneLayout::Flat).allocation();
+    let store = fixture.store();
+    let journal = fixture.enrollment.journal_binding();
+    let previous_boot = [91; 16];
+    store
+        .transact(|db| {
+            db.execute(
+                "UPDATE linux_test_writer_v1 SET boot_id=?1",
+                [previous_boot],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let held = store
+        .read_only(|db| held_target(db, journal))
+        .unwrap()
+        .unwrap();
+    assert!(
+        with_startup_target(store, journal, held.scope, |selected| -> Result<()> {
+            assert_eq!(selected.allocation, Some(allocation));
+            Err(UNCONFIRMED.into())
+        })
+        .is_err()
+    );
+    store
+        .read_only(|db| {
+            assert!(held_target(db, journal)?.is_some_and(|selected| selected == held));
+            assert_eq!(
+                db.query_row(
+                    "SELECT boot_id,epoch FROM linux_test_writer_v1 WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?,
+                (previous_boot, epoch.number),
+            );
+            Ok(())
+        })
+        .unwrap();
 }

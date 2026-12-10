@@ -22,11 +22,8 @@ use crate::{
         linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
         native::{PrivateStage, read_private_stage},
     },
-    vm::{
-        linux_installed::{
-            ActorBackendProxy, ActorRpc, GrantIssuer, LeafRegistry, guest_journal_server,
-        },
-        linux_storage::native::installed::HostStorageProducers,
+    vm::linux_installed::{
+        ActorBackendProxy, ActorRpc, GrantIssuer, LeafRegistry, guest_journal_server,
     },
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -109,12 +106,8 @@ fn compose(layout: &Layout, stage: PrivateStage) -> Result<Arc<dyn InstalledTest
     let enrollment = Arc::clone(stage.candidate());
     let pins = profile_pins(&stage)?;
     let (_, anchor, runtime) = stage.storage_roles();
-    let storage = qualify_storage(
-        (&pins, stage.custody_pins()),
-        (anchor, runtime),
-        HostStorageProducers::stock(),
-    )
-    .map_err(|closed| anyhow!("installed storage custody closed: {closed:?}"))?;
+    let storage = qualify_storage((&pins, stage.custody_pins()), (anchor, runtime))
+        .map_err(|closed| anyhow!("installed storage custody closed: {closed:?}"))?;
     let deployment = Arc::new(StagedDeployment::new(layout, stage, storage)?);
     let effects = NativeInstalledEffects::open(layout, enrollment, deployment)?;
     Ok(Arc::new(effects))

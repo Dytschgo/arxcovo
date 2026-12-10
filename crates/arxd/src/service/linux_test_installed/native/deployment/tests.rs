@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::vm::linux_storage::native::installed::live_pins;
-use std::path::Path;
+use std::{os::fd::AsFd, path::Path};
 
 const WANT: Resources = Resources {
     vcpus: 2,
@@ -47,37 +47,28 @@ fn mem_available_parse_is_strict() {
     }
 }
 
-/// `work/claim` under a world-writable root (so the workspace path is unprotected for every
-/// test uid) with profile pins taken from the live workspace and `/` as the outer directory.
+/// An owner-private workspace with profile pins from held descriptors.
 fn staged() -> (tempfile::TempDir, std::path::PathBuf, ProfilePins) {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
     let work = root.path().join("work");
     std::fs::create_dir_all(work.join("claim")).unwrap();
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700)).unwrap();
     let held = File::open(&work).unwrap();
     let pins = live_pins(held.as_fd(), File::open("/").unwrap().as_fd()).unwrap();
     (root, work, pins)
 }
 
 #[test]
-fn storage_without_stock_producers_stays_closed_after_the_role_check() {
+fn storage_without_stock_producers_refuses_without_searching_the_workspace() {
     let (_root, work, pins) = staged();
     let facade = |profile, anchor| {
         use crate::vm::linux_storage::native::installed::test_custody_pins;
         let custody = test_custody_pins(work.clone(), Path::new("/").to_owned());
-        qualify_storage(
-            (profile, custody),
-            (anchor, None),
-            HostStorageProducers::stock(),
-        )
-        .map(|_| ())
+        qualify_storage((profile, custody), (anchor, None)).map(|_| ())
     };
     assert_eq!(facade(&pins, "claim"), Err(Closed::AllocatorUnavailable));
-    assert_eq!(facade(&pins, "missing"), Err(Closed::Roles));
-    let mut drifted = pins;
-    drifted.workspace.2 += 1;
-    assert_eq!(facade(&drifted, "claim"), Err(Closed::Roles));
+    assert_eq!(facade(&pins, "missing"), Err(Closed::AllocatorUnavailable));
 }
 
 #[test]

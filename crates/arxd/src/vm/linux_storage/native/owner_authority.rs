@@ -534,7 +534,7 @@ fn check_directory(fd: BorrowedFd<'_>, uid: u32, gid: u32, mode: u32) -> Result<
     )
 }
 
-pub(in crate::vm::linux_storage) fn check_claim_group(gid: u32) -> Result<(), Denied> {
+fn check_claim_group(gid: u32) -> Result<(), Denied> {
     // A bounded per-thread procfs read. This worker receives exactly one
     // supplemental group. The installed permit separately proves the domain
     // prevents the guest or an unrelated actor from obtaining that grant.

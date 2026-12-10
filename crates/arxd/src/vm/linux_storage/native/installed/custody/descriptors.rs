@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    HostStorageProducers, StageCustodyPins,
+    HostStorageProducers, ManagerStorageRoles, StageCustodyPins,
+    anchor::anchor_matches,
+    helper::WriterManager,
     pins::{BackingPins, DirectoryPins},
     session::Observation,
 };
@@ -16,14 +18,17 @@ use crate::{
         native::{
             HeldFilesystem, PinnedDirectory, directory_identity,
             effects::file_identity,
-            installed::{Closed, HeldRoles, KernelVolume, UNCONFIRMED, require_view},
+            installed::{Closed, HeldRoles, KernelVolume, ProfilePins, UNCONFIRMED, require_view},
+            lease::VolumeProbe,
             provisioning::BackingImage,
-            resolve_directory,
         },
     },
 };
 use anyhow::{Result, ensure};
-use rustix::fs::{self, FileType, Mode, OFlags};
+use rustix::{
+    fs::{self, FileType, OFlags},
+    io::{FdFlags, fcntl_setfd},
+};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,
@@ -44,46 +49,139 @@ pub(super) struct Held {
     pub(super) descriptors: Arc<ObservedRoles>,
     pub(super) pins: StageCustodyPins,
     pub(super) producers: HostStorageProducers,
+    pub(super) writer_manager: Box<dyn WriterManager>,
     pub(super) golden: OwnedFd,
     backing: [(CString, OwnedFd); 2],
     state: OwnedFd,
     loop_device: OwnedFd,
 }
 
+struct ManagerDescriptors {
+    workspace: OwnedFd,
+    outer: OwnedFd,
+    anchor: OwnedFd,
+    golden: OwnedFd,
+    backing: [OwnedFd; 2],
+    state: OwnedFd,
+    loop_device: OwnedFd,
+    view: OwnedFd,
+    runtime: Option<OwnedFd>,
+}
+
+impl ManagerDescriptors {
+    /// The optional runtime descriptor follows the nine required roles.
+    fn import(mut descriptors: Vec<OwnedFd>, has_runtime: bool) -> Result<Self, Closed> {
+        let runtime = if has_runtime {
+            Some(descriptors.pop().ok_or(Closed::Roles)?)
+        } else {
+            None
+        };
+        let [
+            workspace,
+            outer,
+            anchor,
+            golden,
+            workspace_image,
+            golden_image,
+            state,
+            loop_device,
+            view,
+        ] = descriptors.try_into().map_err(|_| Closed::Roles)?;
+        Ok(Self {
+            workspace,
+            outer,
+            anchor,
+            golden,
+            backing: [workspace_image, golden_image],
+            state,
+            loop_device,
+            view,
+            runtime,
+        })
+    }
+}
+
 impl Held {
     pub(super) fn open(
-        workspace: OwnedFd,
-        roles: HeldRoles,
+        profile: &ProfilePins,
+        (anchor_name, runtime_name): (&str, Option<&str>),
+        roles: ManagerStorageRoles,
         pins: StageCustodyPins,
         producers: HostStorageProducers,
     ) -> Result<Self, Closed> {
-        let outer = roles.pinned(workspace.as_fd()).outer;
+        let ManagerStorageRoles {
+            descriptors,
+            writer_manager,
+        } = roles;
+        let ManagerDescriptors {
+            workspace,
+            outer,
+            anchor,
+            runtime,
+            golden,
+            backing: [workspace_image, golden_image],
+            state,
+            loop_device,
+            view,
+        } = ManagerDescriptors::import(descriptors, runtime_name.is_some())?;
+        for fd in [
+            &workspace,
+            &outer,
+            &anchor,
+            &golden,
+            &workspace_image,
+            &golden_image,
+            &state,
+            &loop_device,
+            &view,
+        ]
+        .into_iter()
+        .chain(runtime.iter())
+        {
+            fcntl_setfd(fd, FdFlags::CLOEXEC).map_err(|_| Closed::Roles)?;
+        }
+        let roles = HeldRoles::from_manager(
+            workspace.as_fd(),
+            profile,
+            outer,
+            (anchor_name, anchor),
+            runtime_name.zip(runtime),
+        )?;
+        let pinned = roles.pinned(workspace.as_fd());
+        let workspace_stat = fs::fstat(&workspace).map_err(|_| Closed::Roles)?;
+        if (workspace_stat.st_uid, workspace_stat.st_gid) != profile.owner
+            || workspace_stat.st_mode & 0o7777 != 0o700
+        {
+            return Err(Closed::Roles);
+        }
+        let mount = roles.profile().enrollment.outer.mount;
+        if !anchor_matches(pinned.anchor, profile.workspace.0, roles.profile().scope)
+            .map_err(|_| Closed::Roles)?
+        {
+            return Err(Closed::Roles);
+        }
         let backing = [
-            hold_backing(
-                outer,
-                &pins.backing[0],
-                roles.profile().enrollment.outer.mount,
-            )?,
-            hold_backing(
-                outer,
-                &pins.backing[1],
-                roles.profile().enrollment.outer.mount,
-            )?,
+            check_backing(workspace_image, &pins.backing[0], mount)?,
+            check_backing(golden_image, &pins.backing[1], mount)?,
         ];
-        let loop_device = hold_loop(&pins, backing[0].1.as_fd())?;
+        check_loop(loop_device.as_fd(), &pins, backing[0].1.as_fd())?;
+        check_directory(golden.as_fd(), &pins.golden_dir)?;
+        check_directory(state.as_fd(), &pins.state_dir)?;
+        check_directory(view.as_fd(), &pins.quota_view)?;
         Ok(Self {
             descriptors: Arc::new(ObservedRoles {
                 workspace,
                 roles,
-                view: hold_directory(&pins.quota_view)?,
+                view,
                 view_identity: directory(&pins.quota_view),
             }),
-            golden: hold_directory(&pins.golden_dir)?,
-            state: hold_directory(&pins.state_dir)?,
+            golden,
+            state,
             backing,
             loop_device,
             pins,
             producers,
+            writer_manager,
         })
     }
 
@@ -136,6 +234,22 @@ impl Held {
         Ok(enrollment)
     }
 
+    pub(super) fn qualify_volume(&self) -> Result<(), Closed> {
+        let enrollment = self.descriptors.roles.profile().enrollment;
+        let observed = self.volume().observe().map_err(|_| Closed::Roles)?;
+        if observed.workspace != enrollment.workspace
+            || observed.outer != enrollment.outer
+            || observed.ext4_uuid != enrollment.ext4_uuid
+            || observed.outer_fsid != enrollment.outer_fsid
+            || observed.backing_bytes != self.pins.hard_bound_bytes
+            || storage::filesystem_type(self.descriptors.workspace.as_fd()).ok()
+                != Some(libc::EXT4_SUPER_MAGIC)
+        {
+            return Err(Closed::Roles);
+        }
+        Ok(())
+    }
+
     pub(super) fn filesystem(&self, scope: FilesystemScope) -> Result<HeldFilesystem<'_>> {
         let inspect = |fd| PinnedDirectory::inspect(fd).map_err(|_| UNCONFIRMED);
         Ok(HeldFilesystem::new(
@@ -174,6 +288,7 @@ impl Held {
             backing: self.backing[0].1.as_fd(),
             loop_device: self.loop_device.as_fd(),
             trim: &*self.producers.trim,
+            trim_revision: self.pins.authority_revision,
         }
     }
 }
@@ -182,7 +297,7 @@ impl ObservedRoles {
     pub(super) fn observe(&self) -> Result<Observation> {
         let workspace = &self.workspace;
         self.roles
-            .recheck(workspace.as_fd())
+            .check_descriptors(workspace.as_fd())
             .map_err(|_| UNCONFIRMED)?;
         let enrollment = &self.roles.profile().enrollment;
         require_view(self.view.as_fd(), enrollment)?;
@@ -215,25 +330,28 @@ fn directory(pin: &DirectoryPins) -> DirectoryIdentity {
     }
 }
 
-fn hold_directory(pin: &DirectoryPins) -> Result<OwnedFd, Closed> {
-    let fd = resolve_directory(&pin.path, true).map_err(|_| Closed::Roles)?;
-    if directory_identity(fd.as_fd()).ok() != Some(directory(pin)) {
+fn require_read_only(fd: BorrowedFd<'_>) -> Result<(), Closed> {
+    let access = fs::fcntl_getfl(fd).map_err(|_| Closed::Roles)?;
+    if access.intersects(OFlags::PATH | OFlags::ACCMODE) {
         return Err(Closed::Roles);
     }
-    Ok(fd)
+    Ok(())
 }
 
-fn hold_backing(
-    outer: BorrowedFd<'_>,
-    pin: &BackingPins,
-    mount: u64,
-) -> Result<(CString, OwnedFd), Closed> {
+fn check_directory(fd: BorrowedFd<'_>, pin: &DirectoryPins) -> Result<(), Closed> {
+    require_read_only(fd)?;
+    if directory_identity(fd).ok() != Some(directory(pin)) {
+        return Err(Closed::Roles);
+    }
+    Ok(())
+}
+
+fn check_backing(fd: OwnedFd, pin: &BackingPins, mount: u64) -> Result<(CString, OwnedFd), Closed> {
     let leaf = CString::new(pin.leaf.as_str()).map_err(|_| Closed::Profile)?;
     if !super::super::one_component(&leaf) {
         return Err(Closed::Profile);
     }
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let fd = fs::openat(outer, &leaf, flags, Mode::empty()).map_err(|_| Closed::Roles)?;
+    require_read_only(fd.as_fd())?;
     let st = fs::fstat(&fd).map_err(|_| Closed::Roles)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
         || st.st_ino != pin.inode
@@ -245,24 +363,25 @@ fn hold_backing(
     Ok((leaf, fd))
 }
 
-fn hold_loop(pins: &StageCustodyPins, backing: BorrowedFd<'_>) -> Result<OwnedFd, Closed> {
-    let dev = resolve_directory(Path::new("/dev"), true).map_err(|_| Closed::Roles)?;
+fn check_loop(
+    fd: BorrowedFd<'_>,
+    pins: &StageCustodyPins,
+    backing: BorrowedFd<'_>,
+) -> Result<(), Closed> {
     if pins.loop_path.parent() != Some(Path::new("/dev")) {
         return Err(Closed::Profile);
     }
-    let leaf = pins.loop_path.file_name().ok_or(Closed::Profile)?;
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let fd = fs::openat(&dev, leaf, flags, Mode::empty()).map_err(|_| Closed::Roles)?;
-    let st = fs::fstat(&fd).map_err(|_| Closed::Roles)?;
+    require_read_only(fd)?;
+    let st = fs::fstat(fd).map_err(|_| Closed::Roles)?;
     let image = fs::fstat(backing).map_err(|_| Closed::Roles)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::BlockDevice
         || (fs::major(st.st_rdev), fs::minor(st.st_rdev)) != pins.loop_device
-        || !storage::loop_backing(fd.as_fd())
+        || !storage::loop_backing(fd)
             .is_ok_and(|kernel| (kernel.device, kernel.inode) == (image.st_dev, image.st_ino))
     {
         return Err(Closed::Roles);
     }
-    Ok(fd)
+    Ok(())
 }
 
 fn endpoint(view: DirectoryIdentity, incarnation: [u8; 16], uuid: [u8; 16]) -> [u8; 32] {
@@ -280,6 +399,34 @@ fn endpoint(view: DirectoryIdentity, incarnation: [u8; 16], uuid: [u8; 16]) -> [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manager_manifest_checks_exact_role_count_before_using_any_descriptor() {
+        let root = fs::open("/", OFlags::RDONLY | OFlags::DIRECTORY, fs::Mode::empty()).unwrap();
+        let descriptors = |count| {
+            (0..count)
+                .map(|_| root.as_fd().try_clone_to_owned().unwrap())
+                .collect()
+        };
+        assert!(
+            ManagerDescriptors::import(descriptors(9), false)
+                .unwrap()
+                .runtime
+                .is_none()
+        );
+        assert!(
+            ManagerDescriptors::import(descriptors(10), true)
+                .unwrap()
+                .runtime
+                .is_some()
+        );
+        for (count, runtime) in [(8, false), (9, true), (10, false), (11, true)] {
+            assert!(matches!(
+                ManagerDescriptors::import(descriptors(count), runtime),
+                Err(Closed::Roles)
+            ));
+        }
+    }
 
     #[test]
     fn endpoint_digest_binds_the_view_incarnation_and_ext4_uuid() {
