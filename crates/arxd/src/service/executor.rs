@@ -589,7 +589,9 @@ impl Execution {
                 Some(t) => serde_json::from_value(json!(t)).unwrap(),
                 None => crate::store::Program::Path,
             });
-            metadata.argc = Some(r.args.len() as u16);
+            // Retain the low 16 bits for refused requests as well as validated ones.
+            let [low, high, ..] = r.args.len().to_le_bytes();
+            metadata.argc = Some(u16::from_le_bytes([low, high]));
         }
         let result = activity
             .finish_typed(id, outcome, &metadata)

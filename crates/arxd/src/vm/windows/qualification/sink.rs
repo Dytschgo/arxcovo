@@ -223,6 +223,7 @@ pub struct Entry<'a, St, R> {
     pub result: &'a R,
 }
 
+#[cfg(test)]
 /// The two steps between creating a temporary entry and renaming it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Step {
@@ -244,23 +245,20 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
 fn fault(name: &str, step: Step) -> io::Result<()> {
-    #[cfg(test)]
     if EXIT
         .with(Cell::get)
         .is_some_and(|(at, when)| at == name && when == step)
     {
         std::process::exit(3);
     }
-    #[cfg(test)]
     if FAULT
         .with(Cell::get)
         .is_some_and(|(at, when)| at == name && when == step)
     {
         return Err(io::Error::other("injected commit fault"));
     }
-    #[cfg(not(test))]
-    let _ = (name, step);
     Ok(())
 }
 
@@ -772,11 +770,13 @@ fn finish_commit(
     if writer.write(bytes)? != bytes.len() {
         return Err(io::Error::other("short evidence write"));
     }
+    #[cfg(test)]
     fault(name, Step::Write)?;
     // The final entry is an ordinary file; only the temporary was hidden.
     // Zero timestamps leave the times unchanged.
     crate::win32::set_normal_attributes(file.as_handle())?;
     file.sync_all()?;
+    #[cfg(test)]
     fault(name, Step::Flush)?;
     final_check()?;
     rename_within(file, dir, name)

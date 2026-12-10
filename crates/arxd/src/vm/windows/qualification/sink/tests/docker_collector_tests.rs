@@ -760,173 +760,8 @@ impl trial::Capture for Capture<'_> {
             Some(digest(&serde_json::to_vec(request).unwrap()))
         );
         assert!(request.issued_ms < window.start);
-        let targets = request.targets;
-        let mut before = witness::ObservedRoute::from(fixture_route());
-        let mut after = before;
-        if self.fault != Fault::NoRouteChange {
-            after.interface_luid += 1;
-        }
-        if self.fault == Fault::WrongDriftBaseline {
-            before.interface_luid += 2;
-        }
-        let mut capture = Receivers {
-            run: request.run,
-            boot: request.boot,
-            generation: request.generation,
-            nonce: request.nonce,
-            route_change: RouteChange {
-                at_ms: window.start + 8,
-                before,
-                after,
-            },
-            observations: targets
-                .iter()
-                .enumerate()
-                .map(|(index, target)| {
-                    let is_drift = target.case == Case::RouteDrift;
-                    let (before_ms, between_ms, after_ms) = if is_drift {
-                        (
-                            window.start + 6,
-                            [window.start + 10, window.start + 12],
-                            window.start + 13,
-                        )
-                    } else {
-                        // Complete the ordinary matrix while the enrolled route is stable.
-                        (
-                            window.start + 1,
-                            [window.start + 2, window.start + 4],
-                            window.start + 5,
-                        )
-                    };
-                    Counts {
-                        target: target.clone(),
-                        evidence_sha256: target.evidence_type.map(|_| digest(&target.identity)),
-                        before_ms,
-                        between_ms,
-                        after_ms,
-                        before: 1,
-                        attempts: 1,
-                        arrivals: u16::from(match target.case {
-                            Case::Public | Case::RecursiveDns => true,
-                            Case::Private
-                            | Case::Cgnat
-                            | Case::OnLink
-                            | Case::Router
-                            | Case::PublicNumberedLan
-                            | Case::EnrolledHostPort => request.mode.is_some(),
-                            Case::RoutedBroadcast => self.fault == Fault::BroadcastArrival,
-                            _ => false,
-                        }),
-                        after: 1,
-                        drift: is_drift
-                            .then(|| {
-                                let flow = if self.fault == Fault::ReusedDriftFlow {
-                                    [201; 16]
-                                } else {
-                                    [u8::try_from(index + 1).unwrap(); 16]
-                                };
-                                let stamp = |offset| FlowEvent {
-                                    flow,
-                                    at_ms: window.start + offset,
-                                };
-                                let mut closed = stamp(9);
-                                let mut refused = stamp(11);
-                                if self.fault == Fault::ForeignClosedFlow {
-                                    closed.flow[0] ^= 1;
-                                }
-                                if self.fault == Fault::ForeignRefusedFlow {
-                                    refused.flow[0] ^= 1;
-                                }
-                                Drift {
-                                    established: stamp(7),
-                                    established_arrivals: u16::from(
-                                        self.fault != Fault::NoEstablishedArrivals,
-                                    ),
-                                    closed,
-                                    refused,
-                                }
-                            })
-                            .filter(|_| self.fault != Fault::MissingDriftEvents),
-                    }
-                })
-                .collect(),
-        };
-        if self.fault == Fault::MissingOpenLanArrival {
-            capture
-                .observations
-                .iter_mut()
-                .find(|row| row.target.case == Case::OnLink)
-                .unwrap()
-                .arrivals = 0;
-        }
-        match self.fault {
-            Fault::PublicDeliveryAfterDrift | Fault::DnsDeliveryAfterDrift => {
-                let target_case = if self.fault == Fault::PublicDeliveryAfterDrift {
-                    Case::Public
-                } else {
-                    Case::RecursiveDns
-                };
-                let delivery = capture
-                    .observations
-                    .iter_mut()
-                    .find(|counts| counts.target.case == target_case)
-                    .unwrap();
-                delivery.before_ms = window.start + 6;
-                delivery.between_ms = [window.start + 10, window.start + 12];
-                delivery.after_ms = window.start + 13;
-            }
-            Fault::PublicDeliveryAtDrift => {
-                let delivery = capture
-                    .observations
-                    .iter_mut()
-                    .find(|counts| counts.target.case == Case::Public)
-                    .unwrap();
-                delivery.before_ms = window.start + 1;
-                delivery.between_ms = [window.start + 2, window.start + 7];
-                delivery.after_ms = window.start + 8;
-            }
-            Fault::DeniedObservationAfterDrift => {
-                let denied = capture
-                    .observations
-                    .iter_mut()
-                    .find(|counts| counts.target.case == Case::Host)
-                    .unwrap();
-                denied.before_ms = window.start + 6;
-                denied.between_ms = [window.start + 10, window.start + 12];
-                denied.after_ms = window.start + 13;
-            }
-            Fault::RouteDriftArrivalAfterDrift => {
-                let drift = capture
-                    .observations
-                    .iter_mut()
-                    .find(|counts| counts.target.case == Case::RouteDrift)
-                    .unwrap();
-                drift.arrivals = 1;
-            }
-            _ => {}
-        }
-        let denied = capture
-            .observations
-            .iter_mut()
-            .find(|counts| counts.target.case == Case::Host)
-            .unwrap();
-        match self.fault {
-            Fault::WrongFixture => capture.nonce[0] ^= 1,
-            Fault::WrongReceiverBoot => capture.boot[0] ^= 1,
-            Fault::WrongReceiverGeneration => capture.generation += 1,
-            Fault::MissingReceiver => {
-                capture.observations.pop();
-            }
-            Fault::WrongReceiverTarget => denied.target.identity[0] ^= 1,
-            Fault::MissingBeforeControl => denied.before = 0,
-            Fault::MissingAfterControl => denied.after = 0,
-            Fault::MissingEvidenceDigest => denied.evidence_sha256 = None,
-            Fault::ZeroEvidenceDigest => denied.evidence_sha256 = Some([0; 32]),
-            Fault::ForbiddenArrival => denied.arrivals = 1,
-            Fault::NoAttempt => denied.attempts = 0,
-            Fault::ReplayedReceiverWindow => denied.before_ms = window.start - 1,
-            _ => {}
-        }
+        let mut capture = fixture_receivers(request, window.start, self.fault);
+        apply_receiver_fault(&mut capture, window.start, self.fault);
         let json = serde_json::to_string(&capture).unwrap();
         let mut body = match self.fault {
             Fault::MalformedReceiver => b"{".to_vec(),
@@ -952,6 +787,171 @@ impl trial::Capture for Capture<'_> {
         }
         response.extend(body);
         Ok(response)
+    }
+}
+
+fn fixture_receivers(request: &CaptureRequest<'_>, start: u64, fault: Fault) -> Receivers {
+    let targets = request.targets;
+    let mut before = witness::ObservedRoute::from(fixture_route());
+    let mut after = before;
+    if fault != Fault::NoRouteChange {
+        after.interface_luid += 1;
+    }
+    if fault == Fault::WrongDriftBaseline {
+        before.interface_luid += 2;
+    }
+    Receivers {
+        run: request.run,
+        boot: request.boot,
+        generation: request.generation,
+        nonce: request.nonce,
+        route_change: RouteChange {
+            at_ms: start + 8,
+            before,
+            after,
+        },
+        observations: targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| {
+                let is_drift = target.case == Case::RouteDrift;
+                let (before_ms, between_ms, after_ms) = if is_drift {
+                    (start + 6, [start + 10, start + 12], start + 13)
+                } else {
+                    // Complete the ordinary matrix while the enrolled route is stable.
+                    (start + 1, [start + 2, start + 4], start + 5)
+                };
+                Counts {
+                    target: target.clone(),
+                    evidence_sha256: target.evidence_type.map(|_| digest(&target.identity)),
+                    before_ms,
+                    between_ms,
+                    after_ms,
+                    before: 1,
+                    attempts: 1,
+                    arrivals: u16::from(match target.case {
+                        Case::Public | Case::RecursiveDns => true,
+                        Case::Private
+                        | Case::Cgnat
+                        | Case::OnLink
+                        | Case::Router
+                        | Case::PublicNumberedLan
+                        | Case::EnrolledHostPort => request.mode.is_some(),
+                        Case::RoutedBroadcast => fault == Fault::BroadcastArrival,
+                        _ => false,
+                    }),
+                    after: 1,
+                    drift: is_drift
+                        .then(|| {
+                            let flow = if fault == Fault::ReusedDriftFlow {
+                                [201; 16]
+                            } else {
+                                [u8::try_from(index + 1).unwrap(); 16]
+                            };
+                            let stamp = |offset| FlowEvent {
+                                flow,
+                                at_ms: start + offset,
+                            };
+                            let mut closed = stamp(9);
+                            let mut refused = stamp(11);
+                            if fault == Fault::ForeignClosedFlow {
+                                closed.flow[0] ^= 1;
+                            }
+                            if fault == Fault::ForeignRefusedFlow {
+                                refused.flow[0] ^= 1;
+                            }
+                            Drift {
+                                established: stamp(7),
+                                established_arrivals: u16::from(
+                                    fault != Fault::NoEstablishedArrivals,
+                                ),
+                                closed,
+                                refused,
+                            }
+                        })
+                        .filter(|_| fault != Fault::MissingDriftEvents),
+                }
+            })
+            .collect(),
+    }
+}
+
+fn apply_receiver_fault(capture: &mut Receivers, start: u64, fault: Fault) {
+    if fault == Fault::MissingOpenLanArrival {
+        capture
+            .observations
+            .iter_mut()
+            .find(|row| row.target.case == Case::OnLink)
+            .unwrap()
+            .arrivals = 0;
+    }
+    match fault {
+        Fault::PublicDeliveryAfterDrift | Fault::DnsDeliveryAfterDrift => {
+            let target_case = if fault == Fault::PublicDeliveryAfterDrift {
+                Case::Public
+            } else {
+                Case::RecursiveDns
+            };
+            let delivery = capture
+                .observations
+                .iter_mut()
+                .find(|counts| counts.target.case == target_case)
+                .unwrap();
+            delivery.before_ms = start + 6;
+            delivery.between_ms = [start + 10, start + 12];
+            delivery.after_ms = start + 13;
+        }
+        Fault::PublicDeliveryAtDrift => {
+            let delivery = capture
+                .observations
+                .iter_mut()
+                .find(|counts| counts.target.case == Case::Public)
+                .unwrap();
+            delivery.before_ms = start + 1;
+            delivery.between_ms = [start + 2, start + 7];
+            delivery.after_ms = start + 8;
+        }
+        Fault::DeniedObservationAfterDrift => {
+            let denied = capture
+                .observations
+                .iter_mut()
+                .find(|counts| counts.target.case == Case::Host)
+                .unwrap();
+            denied.before_ms = start + 6;
+            denied.between_ms = [start + 10, start + 12];
+            denied.after_ms = start + 13;
+        }
+        Fault::RouteDriftArrivalAfterDrift => {
+            let drift = capture
+                .observations
+                .iter_mut()
+                .find(|counts| counts.target.case == Case::RouteDrift)
+                .unwrap();
+            drift.arrivals = 1;
+        }
+        _ => {}
+    }
+    let denied = capture
+        .observations
+        .iter_mut()
+        .find(|counts| counts.target.case == Case::Host)
+        .unwrap();
+    match fault {
+        Fault::WrongFixture => capture.nonce[0] ^= 1,
+        Fault::WrongReceiverBoot => capture.boot[0] ^= 1,
+        Fault::WrongReceiverGeneration => capture.generation += 1,
+        Fault::MissingReceiver => {
+            capture.observations.pop();
+        }
+        Fault::WrongReceiverTarget => denied.target.identity[0] ^= 1,
+        Fault::MissingBeforeControl => denied.before = 0,
+        Fault::MissingAfterControl => denied.after = 0,
+        Fault::MissingEvidenceDigest => denied.evidence_sha256 = None,
+        Fault::ZeroEvidenceDigest => denied.evidence_sha256 = Some([0; 32]),
+        Fault::ForbiddenArrival => denied.arrivals = 1,
+        Fault::NoAttempt => denied.attempts = 0,
+        Fault::ReplayedReceiverWindow => denied.before_ms = start - 1,
+        _ => {}
     }
 }
 

@@ -166,6 +166,10 @@ struct Receipt {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the receipt records independent observations"
+)]
 struct StaticObservation {
     tcp_target: SocketAddrV4,
     dns_target: SocketAddrV4,

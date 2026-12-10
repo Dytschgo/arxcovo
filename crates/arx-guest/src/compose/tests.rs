@@ -393,27 +393,25 @@ impl Docker {
         let tokens: Vec<&str> = argv.iter().map(String::as_str).collect();
         assert_eq!(&tokens[..2], ["--config", DOCKER_CONFIG]);
         match &tokens[2..] {
-            [
-                "image",
-                "inspect",
-                "--format",
-                "{{.Os}}/{{.Architecture}}",
-                image,
-            ] => {
+            ["image", options @ ..] => self.exec_image(options),
+            ["volume", options @ ..] => self.exec_volume(options),
+            ["network", options @ ..] => self.exec_network(options),
+            ["container", options @ ..] => self.exec_container(options),
+            ["compose", options @ ..] => self.exec_compose(options),
+            other => panic!("unexpected docker argv {other:?}"),
+        }
+    }
+
+    fn exec_image(&mut self, args: &[&str]) -> RunResult {
+        match args {
+            ["inspect", "--format", "{{.Os}}/{{.Architecture}}", image] => {
                 if self.images.contains(*image) {
                     exited(0, format!("{}\n", self.arch.unwrap_or("linux/amd64")))
                 } else {
                     exited(1, self.noise())
                 }
             }
-            [
-                "image",
-                "pull",
-                "--platform",
-                "linux/amd64",
-                "--quiet",
-                image,
-            ] => {
+            ["pull", "--platform", "linux/amd64", "--quiet", image] => {
                 if self.pull_fails {
                     exited(1, self.noise())
                 } else {
@@ -421,7 +419,13 @@ impl Docker {
                     exited(0, self.noise())
                 }
             }
-            ["volume", "ls", "--format", "json"] => {
+            other => panic!("unexpected docker image arguments {other:?}"),
+        }
+    }
+
+    fn exec_volume(&mut self, args: &[&str]) -> RunResult {
+        match args {
+            ["ls", "--format", "json"] => {
                 let extra = self.output_canary.as_deref();
                 let mut lines = String::new();
                 for (name, token) in &self.volumes {
@@ -441,36 +445,34 @@ impl Docker {
                 }
                 exited(0, lines)
             }
-            ["volume", "inspect", "--format", "{{.Mountpoint}}", name] => {
+            ["inspect", "--format", "{{.Mountpoint}}", name] => {
                 if self.volumes.contains_key(*name) {
                     exited(0, format!("/var/lib/docker/volumes/{name}/_data\n"))
                 } else {
                     exited(1, self.noise())
                 }
             }
-            ["volume", "inspect", "--format", format, name] => {
+            ["inspect", "--format", format, name] => {
                 assert_eq!(*format, "{{index .Labels \"org.arxcovo.volume\"}}");
                 match self.volumes.get(*name) {
                     Some(label) => exited(0, format!("{label}\n")),
                     None => exited(1, self.noise()),
                 }
             }
-            [
-                "volume",
-                "create",
-                "--driver",
-                "local",
-                "--label",
-                label,
-                name,
-            ] => {
+            ["create", "--driver", "local", "--label", label, name] => {
                 let token = label.strip_prefix("org.arxcovo.volume=").unwrap();
                 self.volumes
                     .entry((*name).to_owned())
                     .or_insert_with(|| token.to_owned());
                 exited(0, self.noise())
             }
-            ["network", "ls", "--no-trunc", "--format", "json"] => {
+            other => panic!("unexpected docker volume arguments {other:?}"),
+        }
+    }
+
+    fn exec_network(&mut self, args: &[&str]) -> RunResult {
+        match args {
+            ["ls", "--no-trunc", "--format", "json"] => {
                 let extra = self.output_canary.as_deref();
                 let mut lines = String::new();
                 for net in self.networks.values() {
@@ -490,20 +492,20 @@ impl Docker {
                 }
                 exited(0, lines)
             }
-            ["network", "rm", id] => {
+            ["rm", id] => {
                 if self.networks.remove(*id).is_some() {
                     exited(0, self.noise())
                 } else {
                     exited(1, self.noise())
                 }
             }
-            [
-                "container",
-                "inspect",
-                "--format",
-                "{{.Id}}\n{{json .Mounts}}",
-                id,
-            ] => {
+            other => panic!("unexpected docker network arguments {other:?}"),
+        }
+    }
+
+    fn exec_container(&mut self, args: &[&str]) -> RunResult {
+        match args {
+            ["inspect", "--format", "{{.Id}}\n{{json .Mounts}}", id] => {
                 let extra = self.output_canary.as_deref();
                 let found = self
                     .containers
@@ -535,7 +537,7 @@ impl Docker {
                     None => exited(1, self.noise()),
                 }
             }
-            ["container", "stop", id] => {
+            ["stop", id] => {
                 let mut found = false;
                 for list in self.containers.values_mut() {
                     for container in list {
@@ -551,7 +553,7 @@ impl Docker {
                     exited(1, self.noise())
                 }
             }
-            ["container", "rm", id] => {
+            ["rm", id] => {
                 let mut removed = false;
                 for list in self.containers.values_mut() {
                     if let Some(pos) = list.iter().position(|c| c.id == *id) {
@@ -569,8 +571,13 @@ impl Docker {
                     exited(1, self.noise())
                 }
             }
+            other => panic!("unexpected docker container arguments {other:?}"),
+        }
+    }
+
+    fn exec_compose(&mut self, args: &[&str]) -> RunResult {
+        match args {
             [
-                "compose",
                 "--ansi",
                 "never",
                 "--project-name",
@@ -610,51 +617,16 @@ impl Docker {
                         targets @ ..,
                     ] => {
                         let subset = self.recreate_subset_once.take();
-                        let mounts_by_svc = self.mounts_for_file(&project, revision, file);
-                        let new_ids: Vec<(String, String)> = targets
+                        let services = targets
                             .iter()
                             .filter(|s| subset.as_ref().is_none_or(|sub| sub.contains(**s)))
-                            .map(|service| ((*service).to_owned(), self.fresh_id()))
-                            .collect();
-                        self.ensure_project_network(&project);
-                        let list = self.containers.entry(project).or_default();
-                        for (service, id) in new_ids {
-                            let mounts = mounts_by_svc.get(&service).cloned().unwrap_or_default();
-                            list.retain(|container| container.service != service);
-                            list.push(Container {
-                                id,
-                                service,
-                                state: "running",
-                                revision,
-                                mounts,
-                            });
-                        }
-                        exited(0, self.noise())
+                            .map(|service| (*service).to_owned());
+                        self.up(project, revision, file, services)
                     }
                     ["up", "--detach", "--no-build", "--pull", "never"] => {
                         assert!(is_compose_yaml, "normal up must use compose.yaml");
                         let services = self.declared_services(&project, revision);
-                        let mounts_by_svc = self.mounts_for_file(&project, revision, file);
-                        let new_ids: Vec<(String, String)> = services
-                            .into_iter()
-                            .map(|service| (service, self.fresh_id()))
-                            .collect();
-                        self.ensure_project_network(&project);
-                        // Real Docker Compose `up` without `--remove-orphans`
-                        // replaces declared services and leaves retired ones.
-                        let list = self.containers.entry(project).or_default();
-                        for (service, id) in new_ids {
-                            let mounts = mounts_by_svc.get(&service).cloned().unwrap_or_default();
-                            list.retain(|container| container.service != service);
-                            list.push(Container {
-                                id,
-                                service,
-                                state: "running",
-                                revision,
-                                mounts,
-                            });
-                        }
-                        exited(0, self.noise())
+                        self.up(project, revision, file, services)
                     }
                     ["stop"] => {
                         let services = self.declared_services(&project, revision);
@@ -683,32 +655,64 @@ impl Docker {
                         }
                         exited(0, self.noise())
                     }
-                    ["ps", "--all", "--format", "json"] => {
-                        let extra = self.output_canary.as_deref();
-                        let mut lines = String::new();
-                        for container in self.containers.get(&project).into_iter().flatten() {
-                            let mut obj = json!({
-                                "ID": container.id,
-                                "Service": container.service,
-                                "State": container.state,
-                                "Health": "",
-                                "Labels": format!(
-                                    "org.arxcovo.project={project},org.arxcovo.revision={}",
-                                    container.revision
-                                ),
-                            });
-                            if let Some(canary) = extra {
-                                obj["Status"] = json!(canary);
-                            }
-                            let _ = std::fmt::Write::write_fmt(&mut lines, format_args!("{obj}\n"));
-                        }
-                        exited(0, lines)
-                    }
-                    other => panic!("unexpected compose arguments {other:?}"),
+                    ["ps", "--all", "--format", "json"] => self.compose_ps(&project),
+                    other => panic!("unexpected compose subcommand {other:?}"),
                 }
             }
-            other => panic!("unexpected docker argv {other:?}"),
+            other => panic!("unexpected docker compose arguments {other:?}"),
         }
+    }
+
+    fn compose_ps(&self, project: &str) -> RunResult {
+        let extra = self.output_canary.as_deref();
+        let mut lines = String::new();
+        for container in self.containers.get(project).into_iter().flatten() {
+            let mut obj = json!({
+                "ID": container.id,
+                "Service": container.service,
+                "State": container.state,
+                "Health": "",
+                "Labels": format!(
+                    "org.arxcovo.project={project},org.arxcovo.revision={}",
+                    container.revision
+                ),
+            });
+            if let Some(canary) = extra {
+                obj["Status"] = json!(canary);
+            }
+            let _ = std::fmt::Write::write_fmt(&mut lines, format_args!("{obj}\n"));
+        }
+        exited(0, lines)
+    }
+
+    fn up(
+        &mut self,
+        project: String,
+        revision: u64,
+        file: &str,
+        services: impl IntoIterator<Item = String>,
+    ) -> RunResult {
+        let mounts_by_svc = self.mounts_for_file(&project, revision, file);
+        let new_ids: Vec<(String, String)> = services
+            .into_iter()
+            .map(|service| (service, self.fresh_id()))
+            .collect();
+        self.ensure_project_network(&project);
+        // Real Docker Compose `up` without `--remove-orphans`
+        // replaces declared services and leaves retired ones.
+        let list = self.containers.entry(project).or_default();
+        for (service, id) in new_ids {
+            let mounts = mounts_by_svc.get(&service).cloned().unwrap_or_default();
+            list.retain(|container| container.service != service);
+            list.push(Container {
+                id,
+                service,
+                state: "running",
+                revision,
+                mounts,
+            });
+        }
+        exited(0, self.noise())
     }
 }
 
