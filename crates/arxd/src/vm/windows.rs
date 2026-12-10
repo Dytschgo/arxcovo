@@ -57,11 +57,11 @@ use windows_sys::Win32::{
         ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_SHARING_VIOLATION, GENERIC_WRITE,
     },
     Security::{
-        ACL_REVISION, GetSecurityDescriptorDacl, InitializeAcl,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-        SID_AND_ATTRIBUTES, TOKEN_OWNER, TOKEN_STATISTICS, TokenElevationTypeDefault,
-        TokenElevationTypeFull, TokenElevationTypeLimited, TokenGroups, TokenLogonSid, TokenOwner,
-        TokenSessionId, TokenStatistics,
+        ACL_REVISION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, TOKEN_OWNER,
+        TOKEN_STATISTICS, TokenElevationTypeDefault, TokenElevationTypeFull,
+        TokenElevationTypeLimited, TokenGroups, TokenLogonSid, TokenOwner, TokenSessionId,
+        TokenStatistics,
     },
     Storage::FileSystem::{
         CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
@@ -271,28 +271,28 @@ fn dns_node_within_bounds(
     })
 }
 
+#[repr(C)]
+struct IpAddrString {
+    next: *const IpAddrString,
+    ip_address: [u8; 16],
+    ip_mask: [u8; 16],
+    context: u32,
+}
+
+#[repr(C)]
+struct FixedInfoHeader {
+    host_name: [u8; 132],
+    domain_name: [u8; 132],
+    current_dns_server: *const IpAddrString,
+    dns_server_list: IpAddrString,
+}
+
 /// Read the host's configured IPv4 DNS resolvers via `iphlpapi.dll`
 /// `GetNetworkParams`, matching libslirp's Windows resolver source for `10.0.2.3`.
 fn host_dns_servers() -> io::Result<Vec<std::net::IpAddr>> {
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     };
-
-    #[repr(C)]
-    struct IpAddrString {
-        next: *const IpAddrString,
-        ip_address: [u8; 16],
-        ip_mask: [u8; 16],
-        context: u32,
-    }
-
-    #[repr(C)]
-    struct FixedInfoHeader {
-        host_name: [u8; 132],
-        domain_name: [u8; 132],
-        current_dns_server: *const IpAddrString,
-        dns_server_list: IpAddrString,
-    }
 
     type GetNetworkParamsFn = unsafe extern "system" fn(*mut u8, *mut u32) -> u32;
     const MAX_BUF: usize = 64 * 1024;
@@ -316,7 +316,12 @@ fn host_dns_servers() -> io::Result<Vec<std::net::IpAddr>> {
             u32::try_from(size_of::<FixedInfoHeader>()).expect("FixedInfoHeader size fits in u32");
         let mut valid_len = size as usize;
         let mut buf = vec![0u64; valid_len.div_ceil(size_of::<u64>())];
-        let mut status = unsafe { query(buf.as_mut_ptr().cast(), &raw mut size) };
+        let query_buffer = |buffer: &mut [u64], size: &mut u32| {
+            // SAFETY: both calls size the aligned buffer for the byte count
+            // supplied, and the out count is a writable u32.
+            unsafe { query(buffer.as_mut_ptr().cast(), size) }
+        };
+        let mut status = query_buffer(&mut buf, &mut size);
         if status == ERROR_BUFFER_OVERFLOW {
             let needed = size as usize;
             if needed < size_of::<FixedInfoHeader>() || needed > MAX_BUF {
@@ -324,7 +329,7 @@ fn host_dns_servers() -> io::Result<Vec<std::net::IpAddr>> {
             }
             valid_len = needed;
             buf.resize(needed.div_ceil(size_of::<u64>()), 0);
-            status = unsafe { query(buf.as_mut_ptr().cast(), &raw mut size) };
+            status = query_buffer(&mut buf, &mut size);
         }
         let backing_len = size_of_val(buf.as_slice());
         if status != ERROR_SUCCESS
@@ -333,42 +338,54 @@ fn host_dns_servers() -> io::Result<Vec<std::net::IpAddr>> {
         {
             return Err(io::Error::from_raw_os_error(status.cast_signed()));
         }
-        let base = buf.as_ptr() as usize;
-        let mut out = Vec::new();
-        let header = unsafe { &*buf.as_ptr().cast::<FixedInfoHeader>() };
-        let mut current: *const IpAddrString = &raw const header.dns_server_list;
-        for _ in 0..32 {
-            if current.is_null() {
-                break;
-            }
-            let addr = current as usize;
-            if !dns_node_within_bounds(
-                addr,
-                base,
-                valid_len,
-                size_of::<IpAddrString>(),
-                align_of::<IpAddrString>(),
-            ) {
-                return Err(io::Error::other("DNS resolver node out of bounds"));
-            }
-            let node = unsafe { &*current };
-            let len = node
-                .ip_address
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(node.ip_address.len());
-            if let Ok(text) = std::str::from_utf8(&node.ip_address[..len])
-                && let Ok(ip) = text.trim().parse::<std::net::Ipv4Addr>()
-                && !ip.is_unspecified()
-            {
-                out.push(std::net::IpAddr::V4(ip));
-            }
-            current = node.next;
-        }
-        Ok(out)
+        dns_resolvers(&buf, valid_len)
     })();
     unsafe { FreeLibrary(lib) };
     result
+}
+
+/// Decode the chain within the validated byte length from `GetNetworkParams`.
+fn dns_resolvers(buf: &[u64], valid_len: usize) -> io::Result<Vec<std::net::IpAddr>> {
+    use std::mem::offset_of;
+
+    let base = buf.as_ptr() as usize;
+    let mut current = base + offset_of!(FixedInfoHeader, dns_server_list);
+    let byte = |offset: usize| {
+        let width = size_of::<u64>();
+        buf[offset / width].to_ne_bytes()[offset % width]
+    };
+    let mut out = Vec::new();
+    for _ in 0..32 {
+        if current == 0 {
+            break;
+        }
+        if !dns_node_within_bounds(
+            current,
+            base,
+            valid_len,
+            size_of::<IpAddrString>(),
+            align_of::<IpAddrString>(),
+        ) {
+            return Err(io::Error::other("DNS resolver node out of bounds"));
+        }
+        let offset = current - base;
+        let address: [u8; 16] =
+            std::array::from_fn(|i| byte(offset + offset_of!(IpAddrString, ip_address) + i));
+        let len = address
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(address.len());
+        if let Ok(text) = std::str::from_utf8(&address[..len])
+            && let Ok(ip) = text.trim().parse::<std::net::Ipv4Addr>()
+            && !ip.is_unspecified()
+        {
+            out.push(std::net::IpAddr::V4(ip));
+        }
+        current = usize::from_ne_bytes(std::array::from_fn(|i| {
+            byte(offset + offset_of!(IpAddrString, next) + i)
+        }));
+    }
+    Ok(out)
 }
 
 /// The checked stock inventory and protected, empty startup namespace.
@@ -1874,3 +1891,39 @@ mod tests;
 pub(super) use tests::fixture_junction;
 #[cfg(test)]
 use tests::{assert_admission_closed, open_test_epoch, unused_drive_root};
+
+#[test]
+fn dns_resolver_chain_reads_only_complete_aligned_records() {
+    use std::{mem::offset_of, net::Ipv4Addr};
+
+    let first = offset_of!(FixedInfoHeader, dns_server_list);
+    let second = first + size_of::<IpAddrString>();
+    let length = second + size_of::<IpAddrString>();
+    let mut buffer = vec![0u64; length.div_ceil(size_of::<u64>())];
+    let second_address = buffer.as_ptr() as usize + second;
+    let mut put = |offset: usize, data: &[u8]| {
+        let width = size_of::<u64>();
+        for (i, &byte) in data.iter().enumerate() {
+            let at = offset + i;
+            let word = &mut buffer[at / width];
+            let mut bytes = word.to_ne_bytes();
+            bytes[at % width] = byte;
+            *word = u64::from_ne_bytes(bytes);
+        }
+    };
+    put(
+        first + offset_of!(IpAddrString, next),
+        &second_address.to_ne_bytes(),
+    );
+    put(first + offset_of!(IpAddrString, ip_address), b"0.0.0.0");
+    put(
+        second + offset_of!(IpAddrString, ip_address),
+        b" 192.0.2.53 ",
+    );
+    assert_eq!(
+        dns_resolvers(&buffer, length).unwrap(),
+        [std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53))]
+    );
+    let error = dns_resolvers(&buffer, length - 1).unwrap_err();
+    assert_eq!(error.to_string(), "DNS resolver node out of bounds");
+}
