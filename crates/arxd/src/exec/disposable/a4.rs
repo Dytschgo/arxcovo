@@ -1,9 +1,9 @@
 //! Native operations have only one caller: the ignored A4 fixture below.
-// The pinned helper image uses the x86-64 Linux ABI.
+// The pinned helper uses x86-64 Linux, and libc exposes execveat on GNU.
 #![cfg(all(
     target_arch = "x86_64",
     target_pointer_width = "64",
-    any(target_env = "gnu", target_env = "musl")
+    target_env = "gnu"
 ))]
 
 use super::*;
@@ -169,21 +169,67 @@ impl Child<'_> {
 fn has_single_task(tasks: &OwnedFd, pid: &CStr) -> bool {
     let mut buf = [MaybeUninit::uninit(); 4096];
     let mut entries = RawDir::new(tasks, &mut buf);
+    single_task_in_first_batch(|| {
+        let entry = match entries.next()? {
+            Ok(entry) => match entry.file_name().to_bytes() {
+                b"." | b".." => TaskEntry::Dot,
+                name if name == pid.to_bytes() => TaskEntry::Expected,
+                _ => TaskEntry::Invalid,
+            },
+            Err(_) => TaskEntry::Invalid,
+        };
+        Some((entry, entries.is_buffer_empty()))
+    })
+}
+
+#[derive(Clone, Copy)]
+enum TaskEntry {
+    Dot,
+    Expected,
+    Invalid,
+}
+
+fn single_task_in_first_batch(mut next: impl FnMut() -> Option<(TaskEntry, bool)>) -> bool {
     let mut found = false;
     loop {
-        let Some(Ok(entry)) = entries.next() else {
+        let Some((entry, batch_end)) = next() else {
             return false;
         };
-        match entry.file_name().to_bytes() {
-            b"." | b".." => {}
-            name if name == pid.to_bytes() && !found => found = true,
+        match entry {
+            TaskEntry::Dot => {}
+            TaskEntry::Expected if !found => found = true,
             _ => return false,
         }
         // Require the task in the first batch and confirm EOF with one refill.
-        if entries.is_buffer_empty() {
-            return found && entries.next().is_none();
+        if batch_end {
+            return found && next().is_none();
         }
     }
+}
+
+#[test]
+fn task_inventory_requires_one_expected_task_and_eof_after_first_batch() {
+    use TaskEntry::{Dot, Expected, Invalid};
+
+    let check = |entries: &[(TaskEntry, bool)]| {
+        let mut entries = entries.iter().copied();
+        single_task_in_first_batch(|| entries.next())
+    };
+    assert!(check(&[(Dot, false), (Dot, false), (Expected, true)]));
+    assert!(!check(&[(Dot, true)]), "missing task");
+    assert!(!check(&[(Expected, false), (Invalid, true)]), "extra task");
+    assert!(
+        !check(&[(Expected, false), (Expected, true)]),
+        "duplicate task"
+    );
+    assert!(
+        !check(&[(Dot, true), (Expected, true)]),
+        "expected task first appears in the second batch"
+    );
+    assert!(
+        !check(&[(Expected, true), (Dot, true)]),
+        "even a dot entry in a second batch prevents acceptance"
+    );
 }
 
 impl a4::ChildOps for Child<'_> {
