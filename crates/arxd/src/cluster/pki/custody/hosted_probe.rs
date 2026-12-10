@@ -434,7 +434,7 @@ fn hosted_custody_probe() {
             }
             let context = pack(
                 member.context,
-                ca.as_ref().map_or([0; 32], |c| c.spki_digest().unwrap()),
+                ca.as_ref().map_or([0; 32], ClusterCa::spki_digest),
             );
             let files: Vec<_> = [
                 "/wrap/seal-key",

@@ -15,7 +15,10 @@ pub(crate) use assets::{
 pub use password::set_password;
 pub use transport::Listener;
 
-use self::{password::Verifier, session::Sessions};
+use self::{
+    password::Verifier,
+    session::{CsrfCheck, Sessions},
+};
 use crate::{
     store::Activity,
     vm::{Clock, ClockReading},
@@ -379,7 +382,7 @@ async fn route(state: Dashboard, request: Request) -> Result<Response, ApiError>
         state.sessions.authenticate(
             key,
             state.clock.now(),
-            Some(one(request.headers(), "x-arx-csrf")),
+            CsrfCheck::Required(one(request.headers(), "x-arx-csrf")),
             false,
         )?;
         if method == Method::POST {
@@ -396,7 +399,7 @@ async fn route(state: Dashboard, request: Request) -> Result<Response, ApiError>
         state.sessions.authenticate(
             key,
             state.clock.now(),
-            Some(one(request.headers(), "x-arx-csrf")),
+            CsrfCheck::Required(one(request.headers(), "x-arx-csrf")),
             true,
         )?;
         // Clear the browser cookie with the same name and attributes that
@@ -415,9 +418,10 @@ async fn route(state: Dashboard, request: Request) -> Result<Response, ApiError>
             let id = id.to_owned();
             return streams::upgrade(state.clone(), request, key, id).await;
         }
-        let session = state
-            .sessions
-            .authenticate(key, state.clock.now(), None, false)?;
+        let session =
+            state
+                .sessions
+                .authenticate(key, state.clock.now(), CsrfCheck::Skip, false)?;
         if path == "/api/v1/session" {
             return json_response(session);
         }

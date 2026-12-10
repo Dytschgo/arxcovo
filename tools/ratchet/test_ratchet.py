@@ -1227,7 +1227,7 @@ class MutationTests(unittest.TestCase):
             with self.subTest(excluded=name):
                 self.assertTrue(pattern.search(name))
         for name in (f"{path}:118:5: replace private -> Result<()> with Ok(())",
-                     f"{path}:178:35: replace == with != in private",
+                     f"{path}:187:40: replace == with != in private",
                      f"{path}:61:1: replace a with b",
                      "crates/arxd/src/security/tests.rs:6:5: replace a with b"):
             with self.subTest(kept=name):

@@ -5,7 +5,7 @@ fn output_fits_sdk_double_json_worst_cases() {
     for byte in [b'"', b'\\', b'\n', 0, 255] {
         let o = || {
             output_value(
-                CapturedOutput {
+                &CapturedOutput {
                     head: vec![byte; 4096],
                     tail: vec![byte; 4096],
                     dropped_bytes: 0,

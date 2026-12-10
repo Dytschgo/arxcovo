@@ -106,7 +106,8 @@ pub(crate) fn lease(now: i64, seconds: Option<u64>) -> Result<i64, Refusal> {
     if !(60..=30 * 24 * 60 * 60).contains(&seconds) {
         return Err(Refusal::Invalid);
     }
-    now.checked_add(seconds as i64 * 1000)
+    let seconds = i64::try_from(seconds).map_err(|_| Refusal::Invalid)?;
+    now.checked_add(seconds * 1000)
         .filter(|end| *end <= MAX_UTC_MS)
         .ok_or(Refusal::Invalid)
 }

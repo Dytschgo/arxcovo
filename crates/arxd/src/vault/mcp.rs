@@ -166,7 +166,7 @@ pub(crate) fn invoke(
         return vault.mutate(owner, action, parse_write(action, args), now, test_refusal);
     }
     match name {
-        "vault_list" => vault.page(owner, read::List::Scripts, parse(args)?),
+        "vault_list" => vault.page(owner, &read::List::Scripts, parse(args)?),
         "vault_get" => {
             let args: Get = parse(args)?;
             vault.get(owner, parse_id(&args.version_id)?, args.include_content)
@@ -176,12 +176,12 @@ pub(crate) fn invoke(
                 .remove("script_id")
                 .and_then(|v| v.as_str().map(parse_id))
                 .ok_or(Refusal::Invalid)??;
-            vault.page(owner, read::List::Versions(id), parse(args)?)
+            vault.page(owner, &read::List::Versions(id), parse(args)?)
         }
         "list_activity"
             if args.remove("source").as_ref().and_then(Value::as_str) == Some("vault") =>
         {
-            vault.page(owner, read::List::Audit, parse(args)?)
+            vault.page(owner, &read::List::Audit, parse(args)?)
         }
         "template_tools" if args.is_empty() => Ok(json!({"entries":[
             {

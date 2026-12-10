@@ -177,7 +177,7 @@ fn production_ca_member_reload_sign_and_verify() {
         install: [9; 16],
         cluster: [1; 16],
         root: ca.fingerprint(),
-        spki: ca.spki_digest().unwrap(),
+        spki: ca.spki_digest(),
     };
     let sealed = codec::seal(
         &[4; 32],
@@ -224,7 +224,7 @@ fn authenticated_key_certificate_mismatch_and_bad_der() {
         install: [9; 16],
         cluster: [1; 16],
         root: a.fingerprint(),
-        spki: a.spki_digest().unwrap(),
+        spki: a.spki_digest(),
     };
     let p = codec::Secret(codec::payload(Kind::Ca, &kb, a.cert_der()).unwrap());
     let sealed = codec::seal(&[4; 32], ctx, &p.0).unwrap();
@@ -267,7 +267,7 @@ fn authenticated_key_certificate_mismatch_and_bad_der() {
 fn clocks_and_full_ca_interval_boundaries() {
     let (ca, key) = ClusterCa::generate(NOW).unwrap();
     let root = ca.fingerprint();
-    let spki = ca.spki_digest().unwrap();
+    let spki = ca.spki_digest();
     // nb=880, na=31537000, leaf nb=floor(now/1000)-60.
     for (ms, fits) in [
         (939_000, false),
@@ -390,7 +390,7 @@ mod files {
             install: codec::installation(&fs::read(a.join("install-context")).unwrap()).unwrap(),
             cluster: [1; 16],
             root: ca.fingerprint(),
-            spki: ca.spki_digest().unwrap(),
+            spki: ca.spki_digest(),
         };
         let (member, _) = owner
             .create_member([1; 16], ca.fingerprint(), false)

@@ -128,7 +128,7 @@ fn windows_identity(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<(u
     ensure!(
         unsafe {
             GetFileType(handle) == FILE_TYPE_DISK
-                && GetFileInformationByHandle(handle, &mut info) != 0
+                && GetFileInformationByHandle(handle, &raw mut info) != 0
         } && info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0
             && info.nNumberOfLinks == 1,
         "single-link vault file required"

@@ -49,7 +49,7 @@ GUEST_FIXTURE_PROBE = "crates/arx-guest/src/fixture_probe.rs"
 GUEST_DOCKER_TRIAL = "crates/arx-guest/src/docker_trial.rs"
 VM_QEMU_ARGS = "crates/arxd/src/vm/qemu_args.rs"
 VAULT_FILES_PIN = {
-    VAULT_FILES: "ec9aa41804c72f16cddbd16aaf98e5313dd3ef0c6de2340e4af38023f93fb01a",
+    VAULT_FILES: "53b3fc543559504cfb21682b83f7add78b1b452ddfb66bc7aff15e69fe2f9052",
 }
 
 
@@ -178,7 +178,7 @@ SCOPES = {
         # The two `cfg(unix)` items (the Unix `private` and `private_metadata`)
         # build unchanged on the x86_64 Windows sweep. Same pin discipline as
         # public-egress: per-item bytes plus the whole file.
-        "file_sha256": "d1da8288784feb8a299b5d004a240f3e961f25f249fbc40702e1b1a022ae37f9",
+        "file_sha256": "3aa1764687f10bc7e30575b233c612611a8acdedfcc88397637bf30912b7664d",
         "inactive_items": [
             {"lines": [4, 7], "excludes": [6],
              "sha256": "0d0e0a770281f009ac7a339c9915dc1b55208e7186b4a86c93f0894936961a4b"},

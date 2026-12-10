@@ -1286,7 +1286,7 @@ mod linux {
                     install: s.installation,
                     cluster,
                     root: ca.fingerprint(),
-                    spki: ca.spki_digest()?,
+                    spki: ca.spki_digest(),
                 };
                 let payload = codec::Secret(codec::payload(Kind::Ca, &key.0, ca.cert_der())?);
                 let bytes = codec::seal(&s.key, ctx, &payload.0)?;

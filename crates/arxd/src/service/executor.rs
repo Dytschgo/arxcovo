@@ -35,6 +35,7 @@ fn output() -> usize {
     4096
 }
 impl Request {
+    #[must_use]
     pub fn validate(&self) -> bool {
         let target = match (&self.tool, &self.executable) {
             (Some(t), None) => crate::development::TOOLS.contains(&t.as_str()),
@@ -87,16 +88,17 @@ pub(crate) fn windows_component_safe(part: &str) -> bool {
         .unwrap_or("")
         .trim_end_matches(' ')
         .to_ascii_uppercase();
-    let port = base
+    let device_number = base
         .strip_prefix("COM")
         .or_else(|| base.strip_prefix("LPT"));
     !part.ends_with([' ', '.'])
         && !["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&base.as_str())
         && !matches!(
-            port,
+            device_number,
             Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
         )
 }
+#[must_use]
 pub fn schema() -> Value {
     json!({"type":"object","oneOf":[{"required":["tool"]},{"required":["executable"]}],"properties":{"tool":{"type":"string","enum":crate::development::TOOLS},"executable":{"type":"string","maxLength":4096},"args":{"type":"array","maxItems":128,"items":{"type":"string","maxLength":8192}},"cwd":{"type":"string","maxLength":4096},"timeout_s":{"type":"integer","minimum":1,"maximum":3600},"output_bytes":{"type":"integer","minimum":2,"maximum":8192}},"additionalProperties":false})
 }
@@ -104,17 +106,21 @@ pub fn schema() -> Value {
 /// cleanup and return a terminal report; drain joins every dispatch worker.
 /// Recheck request cancellation and shutdown immediately before actual spawn;
 /// cancellation before spawn must start no child.
-/// ADR0017: creation means the primitive call, never exec. NotInvoked means
-/// no call; ProvenNone requires a directly distinguishable result and a cited
+/// ADR 0017 defines creation as the primitive call. `NotInvoked` means
+/// no call. `ProvenNone` requires a directly distinguishable result and a cited
 /// normative no-child guarantee (no current adapter qualifies). A child handle,
-/// PID or child-side signal means Created; all other post-call failures mean
-/// Unknown, including Unix Command::spawn Err and Windows CreateProcess* FALSE.
+/// PID or child-side signal means `Created`. All other post-call failures mean
+/// `Unknown`, including a Unix `Command::spawn` error or a Windows
+/// `CreateProcess`-family call returning `FALSE`.
 /// Honor no cancellation between that call and the end of the bounded identity
 /// read. Protected identifiers must never leave Evidence or enter logs/caches.
-/// CapturedOutput must contain only bytes from the observed child's own pipes.
+/// `CapturedOutput` must contain only bytes from the observed child's own pipes.
 /// Only a full pin-matched child may release either stream; missing or mismatched
 /// identity withholds both captures unread, independently of cleanup or outcome.
 pub trait Executor: Send + Sync + 'static {
+    /// # Errors
+    ///
+    /// Returns the backend's reason when dedicated execution is unavailable.
     fn preflight(&self) -> Result<(), Unavailable>;
     #[cfg(target_os = "linux")]
     fn requires_broker_drain(&self) -> bool {
@@ -348,6 +354,12 @@ impl Execution {
         self.backend.preflight()?;
         self.pin.as_ref().map(|_| ()).map_err(|r| *r)
     }
+    /// Returns cached capability status without a privileged probe.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cached reason mutex is poisoned and the executor is
+    /// neither quarantined nor stopping.
     pub fn capability(&self) -> Value {
         // Cached status only: list_hosts must not perform privileged probes.
         let reason = if self.quarantined.load(Ordering::Acquire) {
@@ -374,6 +386,17 @@ impl Execution {
             self.workers.lock().unwrap().len(),
         )
     }
+    /// Stops admission and waits for the dispatch workers to finish.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Reason::CleanupUnconfirmed` when required Linux broker cleanup
+    /// cannot be confirmed, or `Reason::ExecutionFailed` when a worker join or
+    /// terminal audit write failed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the worker-set mutex is poisoned.
     pub async fn drain(&self) -> Result<(), Reason> {
         self.shutdown();
         let mut workers = std::mem::take(&mut *self.workers.lock().unwrap());
@@ -555,7 +578,62 @@ impl Execution {
         activity: &Activity,
         id: i64,
     ) -> Result<Value, Failure> {
-        let (outcome, mut metadata, mut value, refusal, quarantine) = match report {
+        let (outcome, mut metadata, mut value, refusal, quarantine) =
+            self.report_values(report, request);
+        metadata.identity_mode = Some(IdentityMode::DedicatedAccount);
+        if quarantine {
+            self.quarantined.store(true, Ordering::Release);
+        }
+        if let Some(r) = request {
+            metadata.program = Some(match &r.tool {
+                Some(t) => serde_json::from_value(json!(t)).unwrap(),
+                None => crate::store::Program::Path,
+            });
+            metadata.argc = Some(r.args.len() as u16);
+        }
+        let result = activity
+            .finish_typed(id, outcome, &metadata)
+            .map_err(|_| Failure {
+                reason: Reason::StorageFailed,
+                execution_reason: None,
+            })
+            .and_then(|()| {
+                if let Some(r) = refusal {
+                    return Err(Failure {
+                        reason: r.stored_reason(),
+                        execution_reason: Some(r),
+                    });
+                }
+                value["activity_id"] = json!(id);
+                value["outcome"] = json!(outcome.as_str());
+                value["reason"] = json!(metadata.reason);
+                value["exit_code"] = json!(metadata.exit_code);
+                value["rights"] = json!(metadata.rights);
+                value["tree_boundary"] = json!(metadata.tree_boundary);
+                value["cleanup_confirmed"] = json!(metadata.cleanup_confirmed);
+                value["observed_identity"] = if metadata.observed_kind.is_some() {
+                    json!({"kind":metadata.observed_kind,"id":metadata.observed_id,"gid":metadata.observed_gid,"integrity_rid":metadata.integrity_rid,"elevation":metadata.elevation,"observation_point":metadata.observation_point})
+                } else {
+                    Value::Null
+                };
+                value["metadata"] = serde_json::to_value(metadata).unwrap();
+                Ok(value)
+            });
+        if result
+            .as_ref()
+            .is_err_and(|e| e.reason == Reason::StorageFailed)
+        {
+            self.audit_failed.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    fn report_values(
+        &self,
+        report: Report,
+        request: Option<&Request>,
+    ) -> (Outcome, Metadata, Value, Option<Unavailable>, bool) {
+        match report {
             Report::Unavailable(r) => (
                 Outcome::Refused,
                 Metadata {
@@ -625,7 +703,7 @@ impl Execution {
                     assess(self.pin.as_ref().expect("preflight pin"), evidence, None);
                 let value = match metadata.identity_matches_pin {
                     Some(true) => {
-                        json!({"stdout":output_value(stdout, request.map_or(4096, |r| r.output_bytes)),"stderr":output_value(stderr, request.map_or(4096, |r| r.output_bytes))})
+                        json!({"stdout":output_value(&stdout, request.map_or(4096, |r| r.output_bytes)),"stderr":output_value(&stderr, request.map_or(4096, |r| r.output_bytes))})
                     }
                     Some(false) | None => json!({
                         "stdout":{"head":"","tail":"","dropped_bytes":null},
@@ -647,56 +725,10 @@ impl Execution {
                 None,
                 !cleanup,
             ),
-        };
-        metadata.identity_mode = Some(IdentityMode::DedicatedAccount);
-        if quarantine {
-            self.quarantined.store(true, Ordering::Release);
         }
-        if let Some(r) = request {
-            metadata.program = Some(match &r.tool {
-                Some(t) => serde_json::from_value(json!(t)).unwrap(),
-                None => crate::store::Program::Path,
-            });
-            metadata.argc = Some(r.args.len() as u16);
-        }
-        let result = activity
-            .finish_typed(id, outcome, &metadata)
-            .map_err(|_| Failure {
-                reason: Reason::StorageFailed,
-                execution_reason: None,
-            })
-            .and_then(|()| {
-                if let Some(r) = refusal {
-                    return Err(Failure {
-                        reason: r.stored_reason(),
-                        execution_reason: Some(r),
-                    });
-                }
-                value["activity_id"] = json!(id);
-                value["outcome"] = json!(outcome.as_str());
-                value["reason"] = json!(metadata.reason);
-                value["exit_code"] = json!(metadata.exit_code);
-                value["rights"] = json!(metadata.rights);
-                value["tree_boundary"] = json!(metadata.tree_boundary);
-                value["cleanup_confirmed"] = json!(metadata.cleanup_confirmed);
-                value["observed_identity"] = if metadata.observed_kind.is_some() {
-                    json!({"kind":metadata.observed_kind,"id":metadata.observed_id,"gid":metadata.observed_gid,"integrity_rid":metadata.integrity_rid,"elevation":metadata.elevation,"observation_point":metadata.observation_point})
-                } else {
-                    Value::Null
-                };
-                value["metadata"] = serde_json::to_value(metadata).unwrap();
-                Ok(value)
-            });
-        if result
-            .as_ref()
-            .is_err_and(|e| e.reason == Reason::StorageFailed)
-        {
-            self.audit_failed.store(true, Ordering::Release);
-        }
-        result
     }
 }
-fn output_value(o: CapturedOutput, budget: usize) -> Value {
+fn output_value(o: &CapturedOutput, budget: usize) -> Value {
     // Shared total of 8192 raw bytes per stream; max 3x inner, 4x double
     // JSON escaping. Bound below that further for two streams plus metadata.
     fn text(bytes: &[u8]) -> String {
@@ -877,66 +909,7 @@ fn assess(
         ) => false,
     };
     if point_valid {
-        match (pin.platform, evidence.observation) {
-            (
-                Platform::Windows,
-                Some(Observation::Windows {
-                    sid,
-                    integrity_rid,
-                    elevated,
-                    elevation_type,
-                    administrators,
-                }),
-            ) if crate::store::observed_id_valid(ObservedKind::WindowsSid, &sid) => {
-                let class = match (pin.rights, elevation_type, administrators) {
-                    (Rights::Standard, ElevationType::Default, GroupState::Absent) => {
-                        integrity_rid == 8192 && !elevated
-                    }
-                    (Rights::Admin, ElevationType::Full, GroupState::Enabled) => {
-                        integrity_rid == 12288 && elevated
-                    }
-                    (
-                        Rights::Standard,
-                        ElevationType::Full | ElevationType::Limited,
-                        GroupState::Absent,
-                    )
-                    | (
-                        Rights::Standard,
-                        ElevationType::Default | ElevationType::Full | ElevationType::Limited,
-                        GroupState::DenyOnly | GroupState::Enabled | GroupState::PresentOther,
-                    )
-                    | (
-                        Rights::Admin,
-                        ElevationType::Default | ElevationType::Limited,
-                        GroupState::Enabled,
-                    )
-                    | (
-                        Rights::Admin,
-                        ElevationType::Default | ElevationType::Full | ElevationType::Limited,
-                        GroupState::Absent | GroupState::DenyOnly | GroupState::PresentOther,
-                    ) => false,
-                };
-                m.identity_matches_pin = Some(sid == pin.identity && class);
-                m.observed_kind = Some(ObservedKind::WindowsSid);
-                m.observed_id = (sid == pin.identity).then_some(sid);
-                m.integrity_rid = Some(integrity_rid);
-                m.elevation = Some(elevated);
-                m.observation_point = evidence.point;
-            }
-            (Platform::Linux | Platform::Macos, Some(Observation::Unix { uid, gid })) => {
-                let id = uid.to_string();
-                m.identity_matches_pin = Some(id == pin.identity && Some(gid) == pin.gid);
-                m.observed_kind = Some(ObservedKind::UnixUid);
-                m.observed_id = (id == pin.identity).then_some(id);
-                m.observed_gid = (Some(gid) == pin.gid).then_some(gid);
-                m.observation_point = evidence.point;
-            }
-            (
-                Platform::Windows,
-                Some(Observation::Windows { .. } | Observation::Unix { .. }) | None,
-            )
-            | (Platform::Linux | Platform::Macos, Some(Observation::Windows { .. }) | None) => {}
-        }
+        record_observation(pin, evidence.point, evidence.observation, &mut m);
     }
     let boundary_valid = match (pin.platform, evidence.tree_boundary) {
         (Platform::Windows, Some(TreeBoundary::WindowsJob))
@@ -991,6 +964,75 @@ fn assess(
     };
     (outcome, m, quarantine)
 }
+
+fn record_observation(
+    pin: &Pin,
+    point: Option<ObservationPoint>,
+    observation: Option<Observation>,
+    m: &mut Metadata,
+) {
+    match (pin.platform, observation) {
+        (
+            Platform::Windows,
+            Some(Observation::Windows {
+                sid,
+                integrity_rid,
+                elevated,
+                elevation_type,
+                administrators,
+            }),
+        ) if crate::store::observed_id_valid(ObservedKind::WindowsSid, &sid) => {
+            let class = match (pin.rights, elevation_type, administrators) {
+                (Rights::Standard, ElevationType::Default, GroupState::Absent) => {
+                    integrity_rid == 8192 && !elevated
+                }
+                (Rights::Admin, ElevationType::Full, GroupState::Enabled) => {
+                    integrity_rid == 12288 && elevated
+                }
+                (
+                    Rights::Standard,
+                    ElevationType::Full | ElevationType::Limited,
+                    GroupState::Absent,
+                )
+                | (
+                    Rights::Standard,
+                    ElevationType::Default | ElevationType::Full | ElevationType::Limited,
+                    GroupState::DenyOnly | GroupState::Enabled | GroupState::PresentOther,
+                )
+                | (
+                    Rights::Admin,
+                    ElevationType::Default | ElevationType::Limited,
+                    GroupState::Enabled,
+                )
+                | (
+                    Rights::Admin,
+                    ElevationType::Default | ElevationType::Full | ElevationType::Limited,
+                    GroupState::Absent | GroupState::DenyOnly | GroupState::PresentOther,
+                ) => false,
+            };
+            m.identity_matches_pin = Some(sid == pin.identity && class);
+            m.observed_kind = Some(ObservedKind::WindowsSid);
+            m.observed_id = (sid == pin.identity).then_some(sid);
+            m.integrity_rid = Some(integrity_rid);
+            m.elevation = Some(elevated);
+            m.observation_point = point;
+        }
+        (Platform::Linux | Platform::Macos, Some(Observation::Unix { uid, gid })) => {
+            let id = uid.to_string();
+            m.identity_matches_pin = Some(id == pin.identity && Some(gid) == pin.gid);
+            m.observed_kind = Some(ObservedKind::UnixUid);
+            m.observed_id = (id == pin.identity).then_some(id);
+            m.observed_gid = (Some(gid) == pin.gid).then_some(gid);
+            m.observation_point = point;
+        }
+        (
+            Platform::Windows,
+            Some(Observation::Windows { .. } | Observation::Unix { .. }) | None,
+        )
+        | (Platform::Linux | Platform::Macos, Some(Observation::Windows { .. }) | None) => {}
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests;
 
