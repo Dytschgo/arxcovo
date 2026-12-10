@@ -112,8 +112,8 @@ use super::{
 #[cfg(test)]
 use crate::win32::last_error;
 use crate::win32::{
-    Attributes, SidRef, create_file, current_process, current_process_token, is_well_known_sid,
-    owned, process_token, sid_bytes, terminate_job,
+    SidRef, create_file, current_process, current_process_token, is_well_known_sid, owned,
+    process_token, sid_bytes, terminate_job,
 };
 #[cfg(test)]
 use std::mem::zeroed;
@@ -160,9 +160,11 @@ use windows_sys::Win32::{
         SystemServices::SE_GROUP_USE_FOR_DENY_ONLY,
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-            EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
-            TerminateProcess, WaitForSingleObject,
+            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
+            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread,
+            STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+            WaitForSingleObject,
         },
     },
 };
@@ -284,33 +286,28 @@ impl TokenInfo {
         }
         let word = self.words.get(offset / size_of::<usize>())?.to_ne_bytes();
         let start = offset % size_of::<usize>();
-        Some(u32::from_ne_bytes(
-            word.get(start..start + 4)?.try_into().ok()?,
-        ))
+        let bytes = word.get(start..start + 4)?.try_into().ok()?;
+        Some(u32::from_ne_bytes(bytes))
     }
 
-    fn sid<'a>(
-        &self,
-        pointer_offset: usize,
-        words: &'a mut [u32; SID_WORDS],
-    ) -> Option<SidRef<'a>> {
-        if !pointer_offset.is_multiple_of(size_of::<usize>())
-            || pointer_offset.checked_add(size_of::<usize>())? > self.bytes
+    fn sid<'a>(&self, field: usize, out: &'a mut [u32; SID_WORDS]) -> Option<SidRef<'a>> {
+        if !field.is_multiple_of(size_of::<usize>())
+            || field.checked_add(size_of::<usize>())? > self.bytes
         {
             return None;
         }
-        let address = *self.words.get(pointer_offset / size_of::<usize>())?;
+        let address = *self.words.get(field / size_of::<usize>())?;
         let offset = address.checked_sub(self.words.as_ptr().addr())?;
         if offset >= self.bytes || !offset.is_multiple_of(size_of::<u32>()) {
             return None;
         }
         // Win32 stores absolute SID addresses in the token buffer. Copy only
         // whole DWORDs inside the reported extent (at most 68 bytes per SID).
-        let count = ((self.bytes - offset) / size_of::<u32>()).min(words.len());
-        for (index, word) in words[..count].iter_mut().enumerate() {
+        let count = ((self.bytes - offset) / size_of::<u32>()).min(out.len());
+        for (index, word) in out[..count].iter_mut().enumerate() {
             *word = self.dword(offset + index * size_of::<u32>())?;
         }
-        SidRef::from_words(&words[..count])
+        SidRef::from_words(&out[..count])
     }
 }
 
@@ -329,22 +326,23 @@ fn execution_failed(error: &std::io::Error) -> Reason {
 }
 
 fn facts(process: HANDLE) -> std::result::Result<Facts, Reason> {
+    use Reason::PreflightFailed;
     stage!(diag::operation(diag::Op::TokenOpen));
     let token = process_token(process, TOKEN_QUERY).map_err(|error| execution_failed(&error))?;
     let u = info(&token, TokenUser, size_of::<TOKEN_USER>())?;
     let mut user_words = [0; SID_WORDS];
     let user_sid = u
         .sid(offset_of!(TOKEN_USER, User.Sid), &mut user_words)
-        .ok_or(Reason::PreflightFailed)?;
-    let user = sid_bytes(user_sid).ok_or(Reason::PreflightFailed)?.to_vec();
+        .ok_or(PreflightFailed)?;
+    let user = sid_bytes(user_sid).ok_or(PreflightFailed)?.to_vec();
     let e = info(&token, TokenElevation, size_of::<TOKEN_ELEVATION>())?;
     let elevated = e
         .dword(offset_of!(TOKEN_ELEVATION, TokenIsElevated))
-        .ok_or(Reason::PreflightFailed)?
+        .ok_or(PreflightFailed)?
         != 0;
     let session = info(&token, TokenSessionId, size_of::<u32>())?
         .dword(0)
-        .ok_or(Reason::PreflightFailed)?;
+        .ok_or(PreflightFailed)?;
     let i = info(
         &token,
         TokenIntegrityLevel,
@@ -356,19 +354,19 @@ fn facts(process: HANDLE) -> std::result::Result<Facts, Reason> {
             offset_of!(TOKEN_MANDATORY_LABEL, Label.Sid),
             &mut integrity_words,
         )
-        .ok_or(Reason::PreflightFailed)?;
-    let integrity_bytes = sid_bytes(integrity_sid).ok_or(Reason::PreflightFailed)?;
+        .ok_or(PreflightFailed)?;
+    let integrity_bytes = sid_bytes(integrity_sid).ok_or(PreflightFailed)?;
     // An eight-byte SID header alone contains no integrity RID.
     let integrity = integrity_bytes
         .get(8..)
         .and_then(|authorities| authorities.last_chunk::<4>())
         .copied()
         .map(u32::from_le_bytes)
-        .ok_or(Reason::PreflightFailed)?;
+        .ok_or(PreflightFailed)?;
     let g = info(&token, TokenGroups, TOKEN_GROUPS_OFFSET)?;
     let count = g
         .dword(offset_of!(TOKEN_GROUPS, GroupCount))
-        .ok_or(Reason::PreflightFailed)?;
+        .ok_or(PreflightFailed)?;
     let count = token_group_count(g.bytes, count)?;
     let mut admin = false;
     let mut service_logon = false;
@@ -377,13 +375,13 @@ fn facts(process: HANDLE) -> std::result::Result<Facts, Reason> {
         let mut words = [0; SID_WORDS];
         let group = g
             .sid(offset + offset_of!(SID_AND_ATTRIBUTES, Sid), &mut words)
-            .ok_or(Reason::PreflightFailed)?;
+            .ok_or(PreflightFailed)?;
         if is_well_known_sid(group, WinServiceSid) {
             service_logon = true;
         }
         let attributes = g
             .dword(offset + offset_of!(SID_AND_ATTRIBUTES, Attributes))
-            .ok_or(Reason::PreflightFailed)?;
+            .ok_or(PreflightFailed)?;
         if is_well_known_sid(group, WinBuiltinAdministratorsSid)
             && attributes & SE_GROUP_USE_FOR_DENY_ONLY.cast_unsigned() == 0
         {
@@ -710,6 +708,27 @@ pub(super) fn run(
         }
     })
 }
+struct AttributeCleanup<F: FnMut()>(F);
+impl<F: FnMut()> Drop for AttributeCleanup<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+fn staged_attributes(
+    mut initialize: impl FnMut(LPPROC_THREAD_ATTRIBUTE_LIST, &mut usize) -> i32,
+) -> std::result::Result<Vec<usize>, Reason> {
+    stage!(diag::Stage::AttrSize);
+    let mut size = 0;
+    initialize(null_mut(), &mut size);
+    if !(1..=65_536).contains(&size) {
+        diagnostic!(diagnostic_failure(false, None));
+        return Err(Reason::ExecutionFailed);
+    }
+    let mut storage = vec![0; size.div_ceil(size_of::<usize>())];
+    stage!(diag::Stage::AttrInit);
+    ok(initialize(storage.as_mut_ptr().cast(), &mut size))?;
+    Ok(storage)
+}
 #[expect(
     clippy::too_many_lines,
     reason = "The suspended process lifecycle keeps its native operations in one unsafe scope"
@@ -772,39 +791,32 @@ fn run_inner(
     )
     .map_err(|error| execution_failed(&error))?;
     let handles = [nul.as_raw_handle(), out_w.0, err_w.0];
-    stage!(diag::Stage::AttrSize);
-    let attributes = Attributes::new(1);
-    // The shared helper sizes and initializes the private buffer in one call.
-    // A sizing rejection is a Rust error; Win32 failures belong to AttrInit.
-    if attributes
-        .as_ref()
-        .is_err_and(|error| error.raw_os_error().is_none())
-    {
-        diagnostic!(diagnostic_failure(false, None));
-        return Err(Reason::ExecutionFailed);
-    }
-    stage!(diag::Stage::AttrInit);
-    let mut attributes = attributes.map_err(|error| execution_failed(&error))?;
-    stage!(diag::Stage::AttrUpdate);
-    attributes
-        .insert(PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, &handles)
-        .map_err(|error| execution_failed(&error))?;
     unsafe {
+        let mut storage =
+            staged_attributes(|list, size| InitializeProcThreadAttributeList(list, 1, 0, size))?;
+        let list = storage.as_mut_ptr().cast();
+        // The guard deletes the initialized list before its storage drops.
+        let _cleanup = AttributeCleanup(|| DeleteProcThreadAttributeList(list));
+        stage!(diag::Stage::AttrUpdate);
+        ok(UpdateProcThreadAttribute(
+            list,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            handles.as_ptr().cast(),
+            size_of_val(&handles),
+            null_mut(),
+            null(),
+        ))?;
         // The list is sealed; fixture duplicates cannot enter child inheritance.
         #[cfg(test)]
         let mut replay_writers = native_replay::retain_if_active(&out_w, &err_w)?;
-        let startup = STARTUPINFOEXW {
-            StartupInfo: STARTUPINFOW {
-                cb: u32::try_from(size_of::<STARTUPINFOEXW>())
-                    .expect("value fits the integer cast"),
-                dwFlags: STARTF_USESTDHANDLES,
-                hStdInput: nul.as_raw_handle(),
-                hStdOutput: out_w.0,
-                hStdError: err_w.0,
-                ..STARTUPINFOW::default()
-            },
-            lpAttributeList: attributes.pointer(),
-        };
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb = u32::try_from(size_of_val(&startup)).expect("startup size fits");
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = nul.as_raw_handle();
+        startup.StartupInfo.hStdOutput = out_w.0;
+        startup.StartupInfo.hStdError = err_w.0;
+        startup.lpAttributeList = list;
         let mut pi = PROCESS_INFORMATION::default();
         let env = environment(settings);
         stage!(diag::Stage::CreateProcess);
@@ -1138,6 +1150,24 @@ pub(crate) mod tests {
         assert_eq!(
             token_group_count(TOKEN_GROUPS_OFFSET + 1025 * entry, 1025).unwrap_err(),
             Reason::PreflightFailed
+        );
+    }
+    #[test]
+    fn injected_attr_init_skips_native_initialization_after_sizing() {
+        let mut probes = 0;
+        let (result, observed) = diag::observe(|| {
+            diag::arm(diag::Stage::AttrInit, 55);
+            let _invocation = diag::Invocation::enter();
+            staged_attributes(|list, size| {
+                assert!(list.is_null());
+                probes += 1;
+                *size = 64;
+                0
+            })
+        });
+        assert_eq!(
+            (result, probes, observed.consumed),
+            (Err(Reason::ExecutionFailed), 1, 1)
         );
     }
     #[test]
