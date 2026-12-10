@@ -48,6 +48,9 @@ libc = "=0.2.191"
 rustix = { version = "=1.1.6", features = ["fs", "process"] }
 tempfile = "=3.23.0"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "=1.1.6", features = ["termios"] }
+
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64", target_pointer_width = "64", any(target_env = "gnu", target_env = "musl")))'.dependencies]
 rustix = { version = "=1.1.6", features = ["event", "net", "time"] }
 
@@ -60,7 +63,7 @@ tempfile = "=3.23.0"
 rand = "=0.9.2"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = "=1.1.6", features = ["net", "pipe", "termios"] }
+rustix = { version = "=1.1.6", features = ["net", "pipe", "termios", "thread"] }
 
 [target.'cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))'.dev-dependencies]
 cc = "=1.11.1"

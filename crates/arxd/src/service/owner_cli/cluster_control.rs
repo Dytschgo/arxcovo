@@ -1,5 +1,9 @@
 //! Explicit owner client. No standard stream is used for transfer.
 use crate::service::cluster_owner::{self, Failure, Paste, Reply, Request};
+use rustix::{
+    process,
+    termios::{self, QueueSelector},
+};
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
@@ -182,14 +186,16 @@ impl Terminal {
     }
 
     fn foreground(&self) -> io::Result<()> {
-        let fd = self.0.as_raw_fd();
-        let mut session = 0;
-        // SAFETY: fd is owned and TIOCGSID writes one pid_t to valid storage.
-        if unsafe {
-            libc::ioctl(fd, libc::TIOCGSID, &mut session) == 0
-                && session == libc::getsid(0)
-                && libc::tcgetpgrp(fd) == libc::getpgrp()
-        } {
+        let file = self.0.get_ref();
+        if termios::tcgetsid(file).is_ok_and(|session| process::getsid(None) == Ok(session))
+            && termios::tcgetpgrp(file).is_ok_and(|group| {
+                // Rustix assumes this syscall succeeds. A policy can deny it;
+                // libc's -1 then fails to match the terminal's positive group.
+                // SAFETY: getpgrp takes no arguments and returns a pid_t.
+                let current_group = unsafe { libc::getpgrp() };
+                group.as_raw_pid() == current_group
+            })
+        {
             Ok(())
         } else {
             Err(io::ErrorKind::PermissionDenied.into())
@@ -220,8 +226,7 @@ impl Terminal {
     }
 
     async fn discard_suffix(&self) {
-        let fd = self.0.as_raw_fd();
-        let _ = without_sigttou(|| flush_input(fd));
+        let _ = without_sigttou(|| flush_input(self.0.get_ref()));
         let until = Instant::now() + DISCARD_WINDOW;
         #[cfg(test)]
         tests::observe_suffix_drain();
@@ -301,31 +306,25 @@ impl Drop for InputChunk {
     }
 }
 
-struct NoEcho {
-    fd: libc::c_int,
+struct NoEcho<'a> {
+    file: &'a File,
     original: libc::termios,
     active: bool,
 }
 
-impl NoEcho {
-    fn enter(tty: &Terminal) -> Result<Self, ControlError> {
+impl<'a> NoEcho<'a> {
+    fn enter(tty: &'a Terminal) -> Result<Self, ControlError> {
         tty.foreground().map_err(|_| ControlError::Refused)?;
-        let fd = tty.0.as_raw_fd();
-        let original = terminal_mode(fd).map_err(|_| ControlError::Refused)?;
-        let mut input = original;
-        // SAFETY: input is valid initialized storage.
-        unsafe { libc::cfmakeraw(&mut input) };
-        input.c_lflag &= !libc::EXTPROC;
-        input.c_iflag |= libc::ICRNL;
-        input.c_cc[libc::VMIN] = 1;
-        input.c_cc[libc::VTIME] = 0;
+        let file = tty.0.get_ref();
+        let original = read_terminal_mode(file).map_err(|_| ControlError::Refused)?;
+        let input = paste_input_mode(original);
 
         let guard = Self {
-            fd,
+            file,
             original,
             active: true,
         };
-        if set_mode(fd, &input, false).is_err() {
+        if set_mode(file, &input, false).is_err() {
             guard.restore()?;
             return Err(ControlError::Refused);
         }
@@ -334,24 +333,54 @@ impl NoEcho {
 
     fn restore(mut self) -> Result<(), ControlError> {
         self.active = false;
-        set_mode(self.fd, &self.original, true).map_err(|_| ControlError::TerminalRestore)
+        set_mode(self.file, &self.original, true).map_err(|_| ControlError::TerminalRestore)
     }
 }
 
-impl Drop for NoEcho {
+impl Drop for NoEcho<'_> {
     fn drop(&mut self) {
-        if self.active && set_mode(self.fd, &self.original, true).is_err() {
+        if self.active && set_mode(self.file, &self.original, true).is_err() {
             eprintln!("arxd: cluster-control-terminal-restore-failed");
         }
     }
 }
 
-fn terminal_mode(fd: libc::c_int) -> io::Result<libc::termios> {
+fn paste_input_mode(mut mode: libc::termios) -> libc::termios {
+    // Linux glibc and musl cfmakeraw masks with the paste overrides folded in:
+    // translate CR to NL, disable EXTPROC, and read one byte without a timer.
+    mode.c_iflag &= !(libc::IGNBRK
+        | libc::BRKINT
+        | libc::PARMRK
+        | libc::ISTRIP
+        | libc::INLCR
+        | libc::IGNCR
+        | libc::IXON);
+    mode.c_iflag |= libc::ICRNL;
+    mode.c_oflag &= !libc::OPOST;
+    mode.c_lflag &=
+        !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG | libc::IEXTEN | libc::EXTPROC);
+    mode.c_cflag = (mode.c_cflag & !(libc::CSIZE | libc::PARENB)) | libc::CS8;
+    mode.c_cc[libc::VMIN] = 1;
+    mode.c_cc[libc::VTIME] = 0;
+    mode
+}
+
+// Preserve the host libc ioctl behavior for reads, writes and restoration.
+// A policy may permit TCGETS/TCSETS while denying TCGETS2/TCSETS2 with EPERM.
+// Rustix 1.1.6's Linux raw backend does not fall back on that error.
+fn read_terminal_mode(file: &File) -> io::Result<libc::termios> {
     let mut mode = std::mem::MaybeUninit::uninit();
-    // SAFETY: tcgetattr initializes the supplied termios on success.
-    tty_result(unsafe { libc::tcgetattr(fd, mode.as_mut_ptr()) })?;
-    // SAFETY: the successful tcgetattr initialized mode.
+    // SAFETY: The file owns a live descriptor and tcgetattr writes into mode.
+    let status = unsafe { libc::tcgetattr(file.as_raw_fd(), mode.as_mut_ptr()) };
+    tty_result(status)?;
+    // SAFETY: The successful tcgetattr initialized mode.
     Ok(unsafe { mode.assume_init() })
+}
+
+fn write_terminal_mode(file: &File, mode: &libc::termios) -> io::Result<()> {
+    // SAFETY: The file owns a live descriptor and mode is initialized.
+    let status = unsafe { libc::tcsetattr(file.as_raw_fd(), libc::TCSANOW, mode) };
+    tty_result(status)
 }
 
 fn verify_mode(actual: &libc::termios, expected: &libc::termios) -> io::Result<()> {
@@ -361,35 +390,37 @@ fn verify_mode(actual: &libc::termios, expected: &libc::termios) -> io::Result<(
         && actual.c_lflag == expected.c_lflag
         && actual.c_line == expected.c_line
         && actual.c_cc == expected.c_cc;
-    // SAFETY: both termios arguments are initialized and remain borrowed.
-    let speeds_match = unsafe {
-        libc::cfgetispeed(actual) == libc::cfgetispeed(expected)
-            && libc::cfgetospeed(actual) == libc::cfgetospeed(expected)
+    // SAFETY: Both termios values are initialized and stay borrowed.
+    let (actual_input, expected_input, actual_output, expected_output) = unsafe {
+        (
+            libc::cfgetispeed(actual),
+            libc::cfgetispeed(expected),
+            libc::cfgetospeed(actual),
+            libc::cfgetospeed(expected),
+        )
     };
-    if matches && speeds_match {
+    if matches && actual_input == expected_input && actual_output == expected_output {
         Ok(())
     } else {
         Err(io::ErrorKind::PermissionDenied.into())
     }
 }
 
-fn flush_input(fd: libc::c_int) -> io::Result<()> {
-    // SAFETY: fd is borrowed from the still-live terminal. Only input is discarded.
-    tty_result(unsafe { libc::tcflush(fd, libc::TCIFLUSH) })
+fn flush_input(file: &File) -> io::Result<()> {
+    termios::tcflush(file, QueueSelector::IFlush).map_err(Into::into)
 }
 
-fn set_mode(fd: libc::c_int, mode: &libc::termios, restoring: bool) -> io::Result<()> {
+fn set_mode(file: &File, mode: &libc::termios, restoring: bool) -> io::Result<()> {
     without_sigttou(|| {
-        let discarded = flush_input(fd);
+        let discarded = flush_input(file);
         if !restoring && discarded.is_err() {
             return discarded;
         }
 
         // Attempt restoration even when discard fails. Read back even after an
         // unsuccessful change, since a driver can apply only part of a request.
-        // SAFETY: fd belongs to the still-live terminal and mode is initialized.
-        let changed = tty_result(unsafe { libc::tcsetattr(fd, libc::TCSANOW, mode) });
-        let verified = terminal_mode(fd).and_then(|actual| {
+        let changed = write_terminal_mode(file, mode);
+        let verified = read_terminal_mode(file).and_then(|actual| {
             #[cfg(test)]
             let actual = tests::transition_readback(actual, restoring);
             verify_mode(&actual, mode)

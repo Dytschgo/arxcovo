@@ -1,8 +1,9 @@
 use super::*;
+use rustix::process::{Pid, Signal as ProcessSignal};
 use sha2::{Digest, Sha256};
 use std::{
     os::{
-        fd::{AsFd, FromRawFd},
+        fd::{AsFd, AsRawFd, FromRawFd},
         unix::{
             fs::{MetadataExt, PermissionsExt},
             net::UnixListener,
@@ -84,14 +85,7 @@ fn valid_paste() -> Paste {
 }
 
 fn mode(file: &File) -> libc::termios {
-    let mut mode = std::mem::MaybeUninit::uninit();
-    // SAFETY: the descriptor is owned; tcgetattr writes one termios.
-    assert_eq!(
-        unsafe { libc::tcgetattr(file.as_raw_fd(), mode.as_mut_ptr()) },
-        0
-    );
-    // SAFETY: tcgetattr succeeded.
-    unsafe { mode.assume_init() }
+    read_terminal_mode(file).unwrap()
 }
 
 fn noecho(file: &File) -> bool {
@@ -240,40 +234,30 @@ fn run_pty(case: &str, target: Option<(&Path, u32)>) {
             "paste suffix remained queued after restoration"
         );
     }
-    let restored = mode(&slave);
-    assert_eq!(restored.c_iflag, original.c_iflag);
-    assert_eq!(restored.c_oflag, original.c_oflag);
-    assert_eq!(restored.c_cflag, original.c_cflag);
-    assert_eq!(restored.c_lflag, original.c_lflag);
-    assert_eq!(restored.c_cc, original.c_cc);
+    verify_mode(&mode(&slave), &original).expect("original terminal mode restored");
 }
 
 fn open_pty(case: &str) -> (File, File) {
     let mut master = -1;
     let mut slave = -1;
-    // SAFETY: openpty returns two fresh descriptors; optional outputs are omitted.
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &raw mut master,
-                &raw mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-            )
-        },
-        0
-    );
-    // SAFETY: successful openpty transferred these distinct descriptors to us.
+    // SAFETY: openpty writes the descriptors to valid storage and the
+    // optional outputs are omitted.
+    let status = unsafe {
+        libc::openpty(
+            &raw mut master,
+            &raw mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(status, 0);
+    // SAFETY: Successful openpty returned two distinct owned descriptors.
     let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
     if case == "valid-cr" {
         let mut inherited = mode(&slave);
         inherited.c_lflag |= libc::EXTPROC;
-        // SAFETY: the owned slave descriptor and initialized termios are live.
-        assert_eq!(
-            unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &raw const inherited) },
-            0
-        );
+        write_terminal_mode(&slave, &inherited).unwrap();
         assert_ne!(mode(&slave).c_lflag & libc::EXTPROC, 0);
     }
     (master, slave)
@@ -340,10 +324,7 @@ fn send_pty_case(
                 send_input(master, b"\n", deadline, child);
             }
             "signal" => {
-                assert_eq!(
-                    crate::unix_ffi::kill_pid(i32::try_from(child.id()).unwrap(), libc::SIGTERM),
-                    0
-                );
+                process::kill_process(Pid::from_child(child), ProcessSignal::TERM).unwrap();
             }
             _ => unreachable!(),
         }
@@ -416,26 +397,89 @@ fn await_suffix_drain(child: &mut std::process::Child, deadline: Instant) {
 }
 
 #[test]
+fn owner_terminal_mode_keeps_libc_ioctl_compatibility() {
+    // An ioctl policy can allow TCGETS/TCSETS and return EPERM for the *2 forms.
+    // Keep libc calls on both the entry and restore paths.
+    let controller = include_str!("../cluster_control.rs");
+    assert!(controller.contains("libc::tcgetattr("));
+    assert!(controller.contains("libc::tcsetattr(file.as_raw_fd(), libc::TCSANOW, mode)"));
+    assert_eq!(controller.matches("read_terminal_mode(file)").count(), 2);
+    assert!(controller.contains("write_terminal_mode(file, mode)"));
+    assert!(!controller.contains("termios::tcgetattr("));
+    assert!(!controller.contains("termios::tcsetattr("));
+}
+
+#[test]
+fn owner_terminal_refuses_when_process_group_lookup_fails() {
+    // A policy can let both PTY ioctls succeed but deny getpgrp with EPERM.
+    // Keep libc's signed result through the comparison so -1 means refusal.
+    let controller = include_str!("../cluster_control.rs");
+    let (_, foreground) = controller.split_once("fn foreground(&self)").unwrap();
+    let (foreground, _) = foreground.split_once("\n    }").unwrap();
+    let code = foreground
+        .lines()
+        .map(|line| line.split("//").next().unwrap().trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(code.contains(
+        "let current_group = unsafe { libc::getpgrp() }; group.as_raw_pid() == current_group"
+    ));
+    assert!(code.contains("Err(io::ErrorKind::PermissionDenied.into())"));
+    assert!(!code.contains("process::getpgrp("));
+}
+
+#[test]
+fn owner_paste_mode_matches_linux_cfmakeraw_with_paste_overrides() {
+    let (_master, slave) = open_pty("mode");
+    let mut original = mode(&slave);
+    original.c_iflag = !0;
+    original.c_oflag = !0;
+    original.c_lflag = !0;
+    original.c_cflag = !libc::CSIZE | libc::CS7;
+    original.c_cc[libc::VMIN] = 7;
+    original.c_cc[libc::VTIME] = 9;
+
+    let mut expected = original;
+    expected.c_iflag = !(libc::IGNBRK
+        | libc::BRKINT
+        | libc::PARMRK
+        | libc::ISTRIP
+        | libc::INLCR
+        | libc::IGNCR
+        | libc::IXON);
+    expected.c_oflag = !libc::OPOST;
+    expected.c_lflag =
+        !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG | libc::IEXTEN | libc::EXTPROC);
+    expected.c_cflag = !(libc::CSIZE | libc::PARENB) | libc::CS8;
+    expected.c_cc[libc::VMIN] = 1;
+    expected.c_cc[libc::VTIME] = 0;
+    verify_mode(&paste_input_mode(original), &expected).unwrap();
+
+    // The raw conversion must enable CR-to-NL even if it was originally off.
+    original.c_iflag &= !libc::ICRNL;
+    verify_mode(&paste_input_mode(original), &expected).unwrap();
+}
+
+#[test]
 fn owner_terminal_mode_verification_rejects_partial_kernel_update() {
-    // SAFETY: the Linux termios fields are integer flags and byte arrays.
-    let mut intended: libc::termios = unsafe { std::mem::zeroed() };
-    intended.c_iflag = libc::ICRNL;
-    intended.c_cc[libc::VMIN] = 1;
+    let (_master, slave) = open_pty("mode");
+    let intended = paste_input_mode(mode(&slave));
     verify_mode(&intended, &intended).unwrap();
 
-    let changes: [fn(&mut libc::termios); 12] = [
-        |m| m.c_lflag |= libc::ECHO,
-        |m| m.c_lflag |= libc::ECHONL,
-        |m| m.c_lflag |= libc::ICANON,
-        |m| m.c_lflag |= libc::ISIG,
-        |m| m.c_lflag |= libc::IEXTEN,
+    let changes: [fn(&mut libc::termios); 13] = [
+        |m| m.c_lflag ^= libc::ECHO,
+        |m| m.c_lflag ^= libc::ECHONL,
+        |m| m.c_lflag ^= libc::ICANON,
+        |m| m.c_lflag ^= libc::ISIG,
+        |m| m.c_lflag ^= libc::IEXTEN,
         |m| m.c_iflag ^= libc::ICRNL,
-        |m| m.c_iflag |= libc::ISTRIP,
-        |m| m.c_oflag |= libc::OPOST,
-        |m| m.c_cflag |= libc::PARENB,
-        |m| m.c_line = 1,
-        |m| m.c_cc[libc::VMIN] = 0,
-        |m| m.c_cc[libc::VTIME] = 1,
+        |m| m.c_iflag ^= libc::ISTRIP,
+        |m| m.c_oflag ^= libc::OPOST,
+        |m| m.c_cflag ^= libc::PARENB,
+        |m| m.c_line ^= 1,
+        |m| m.c_cc[libc::VMIN] ^= 1,
+        |m| m.c_cc[libc::VTIME] ^= 1,
+        |m| m.c_cc[libc::VINTR] ^= 1,
     ];
     for change in changes {
         let mut effective = intended;

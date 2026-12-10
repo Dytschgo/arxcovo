@@ -9,7 +9,7 @@ use std::{
 };
 
 fn ordinary() -> bool {
-    if unsafe { libc::geteuid() } == 0 {
+    if crate::unix_ffi::effective_uid() == 0 {
         eprintln!("E4_SKIP_ROOT");
         false
     } else {
@@ -28,7 +28,7 @@ fn fixture() -> (tempfile::TempDir, Settings) {
     }
     let settings = Settings {
         anchor: CString::new(root.path().as_os_str().as_bytes()).unwrap(),
-        owner: unsafe { libc::geteuid() },
+        owner: crate::unix_ffi::effective_uid(),
         // The copied debug test binary can take time to start under CI load.
         deadline: Duration::from_secs(5),
         argv: [
@@ -95,9 +95,9 @@ fn e4_helper() {
     match mode[0] {
         b'3' => std::process::exit(3),
         b'S' => std::thread::sleep(Duration::from_secs(10)),
-        b'K' => unsafe {
-            libc::kill(libc::getpid(), libc::SIGKILL);
-        },
+        b'K' => {
+            let _ = process::kill_process(process::getpid(), Signal::KILL);
+        }
         _ => (),
     }
 }
@@ -273,20 +273,14 @@ fn s8_outcomes_and_reap() {
             std::fs::read(root.path().join((mode as char).to_string())).unwrap(),
             b"1"
         );
-        let pid: i32 = std::fs::read_to_string(root.path().join("pid"))
-            .unwrap()
-            .parse()
-            .unwrap();
+        let pid = std::fs::read_to_string(root.path().join("pid")).unwrap();
+        let pid = Pid::from_raw(pid.parse().unwrap()).unwrap();
         assert_eq!(
-            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
-            -1,
+            process::waitpid(Some(pid), WaitOptions::NOHANG).unwrap_err(),
+            Errno::CHILD,
             "child reaped"
         );
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ECHILD)
-        );
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "child gone");
+        assert!(process::test_kill_process(pid).is_err(), "child gone");
     }
     let (root, settings) = fixture();
     assert_eq!(call(&settings), "absent");
@@ -428,7 +422,7 @@ fn e4_path_helper() {
     };
     let settings = Settings {
         anchor: CString::new(root.as_os_str().as_bytes()).unwrap(),
-        owner: unsafe { libc::geteuid() },
+        owner: crate::unix_ffi::effective_uid(),
         ..Settings::default()
     };
     assert_eq!(call(&settings), "absent");
@@ -509,10 +503,9 @@ fn s11_nnp_observed_in_child() {
     if !ordinary() {
         return;
     }
-    let inherited = unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) };
-    assert!(matches!(inherited, 0 | 1), "kernel NNP precondition");
+    let inherited = rustix::thread::no_new_privs().expect("kernel NNP precondition");
     for enabled in [false, true] {
-        if !enabled && inherited == 1 {
+        if !enabled && inherited {
             eprintln!("E4_SKIP_INHERITED_NNP");
             continue;
         }
@@ -526,14 +519,9 @@ fn s11_nnp_observed_in_child() {
             .env_clear()
             .env("E4_NNP", if enabled { "true" } else { "false" });
         if enabled {
+            // SAFETY: the post-fork closure only sets NNP with prctl and maps errno.
             unsafe {
-                command.pre_exec(|| {
-                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 {
-                        Ok(())
-                    } else {
-                        Err(std::io::Error::last_os_error())
-                    }
-                });
+                command.pre_exec(|| rustix::thread::set_no_new_privs(true).map_err(Into::into));
             }
         }
         let output = command.output().unwrap();
@@ -562,13 +550,15 @@ fn s9_final_object_owner_check() {
 #[test]
 #[ignore = "installed sudo through actual Runner only; no native grant; unselected"]
 fn e4_sudo_nnp_reentry() {
-    assert_ne!(unsafe { libc::getuid() }, 0);
+    assert_ne!(crate::unix_ffi::real_uid(), 0);
     assert_eq!(nnp(), Some(true));
     assert_eq!(run(&Settings::default(), || {}), "exit_nonzero");
     let o = OBSERVATION.with(|slot| slot.get());
-    assert!(observation_accepts(o, unsafe { libc::getuid() }, unsafe {
-        libc::getgid()
-    }));
+    assert!(observation_accepts(
+        o,
+        crate::unix_ffi::real_uid(),
+        crate::unix_ffi::real_gid(),
+    ));
     println!("ARX_A7_A11_REENTRY_OK");
 }
 
