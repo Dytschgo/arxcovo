@@ -125,7 +125,7 @@ impl NativeInstalledEffects {
         })
     }
 
-    fn acquire(&self, phase: Phase) -> Result<LiveWitnesses> {
+    fn acquire(&self, phase: Phase, db: Option<&rusqlite::Connection>) -> Result<LiveWitnesses> {
         witness::acquire(
             phase,
             &WitnessSources {
@@ -135,17 +135,22 @@ impl NativeInstalledEffects {
                 golden_generation: self.golden.1,
                 deployment: &*self.deployment,
             },
+            db,
         )
     }
 
     /// Release and qualification witnesses also require the sealed golden read back.
-    fn acquire_bound(&self, phase: Phase) -> Result<LiveWitnesses> {
+    fn acquire_bound(
+        &self,
+        phase: Phase,
+        db: Option<&rusqlite::Connection>,
+    ) -> Result<LiveWitnesses> {
         ensure!(self.catalog.get().is_some(), "sealed golden not bound");
         ensure!(
             self.live.custody_bound(),
             "guest ledger or storage settlement unavailable"
         );
-        self.acquire(phase)
+        self.acquire(phase, db)
     }
 }
 
@@ -175,11 +180,20 @@ impl InstalledTestEffects for NativeInstalledEffects {
     }
 
     fn witnesses(&self) -> LiveWitnesses {
+        self.witnesses_in(None)
+    }
+
+    fn uses_writer_snapshot(&self) -> bool {
+        self.route.is_some()
+    }
+
+    fn witnesses_in(&self, db: Option<&rusqlite::Connection>) -> LiveWitnesses {
+        let observed = self.acquire_bound(Phase::Release, db);
         let mut cached = self
             .last_good
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        match self.acquire_bound(Phase::Release) {
+        match observed {
             Ok(fresh) => {
                 *cached = fresh.clone();
                 fresh
@@ -188,6 +202,20 @@ impl InstalledTestEffects for NativeInstalledEffects {
                 custody_intact: false,
                 ..cached.clone()
             },
+        }
+    }
+
+    fn revocation_witnesses(&self) -> LiveWitnesses {
+        // Revocation authenticates the pinned invocation to remove authority
+        // even while a VM transaction holds the writer store. It checks no
+        // writer liveness and announces priority before taking the release lock.
+        LiveWitnesses {
+            custody_intact: false,
+            ..self
+                .last_good
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         }
     }
 
@@ -297,7 +325,7 @@ impl InstalledTestEffects for NativeInstalledEffects {
         _: ReleaseClockReading,
     ) -> BoxFuture<'_, Result<QualificationResult>> {
         let (rpc, dir) = (Arc::clone(&self.rpc), self.qualifier_dir.clone());
-        let checked = self.acquire_bound(Phase::Qualification);
+        let checked = self.acquire_bound(Phase::Qualification, None);
         let inputs = self
             .qualifier
             .lock()
@@ -326,7 +354,7 @@ impl InstalledTestEffects for NativeInstalledEffects {
             let ((), lh02_at) = qualification::at_event(&self.clock, lh02_event).await?;
             let lh03_event = async { self.deployment.probe() };
             let ((), lh03_at) = qualification::at_event(&self.clock, lh03_event).await?;
-            let after = self.acquire_bound(Phase::Qualification)?;
+            let after = self.acquire_bound(Phase::Qualification, None)?;
             ensure!(
                 qualification::unchanged(&before, &after),
                 "qualification witnesses moved"

@@ -32,7 +32,7 @@ impl CloneGrants {
     pub(crate) fn acquire(&self) -> Option<CloneGrant> {
         let rt = &self.runtime;
         let held = rt
-            .hold_live_release_for(&self.binding, self.digest, &self.reply)
+            .hold_live_release_for(&self.binding, self.digest, &self.reply, None)
             .ok()?;
         let req = GrantRequest {
             boot: self.subject.0,

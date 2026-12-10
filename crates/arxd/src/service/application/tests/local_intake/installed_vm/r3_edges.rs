@@ -630,7 +630,7 @@ async fn fail_closed_missing_allocation_and_fenced_operation_high_water() {
     let floor_before = read_retry_high_water(vm_dir);
     assert!(floor_before < now_ms);
     let fenced = controller
-        .installed_operation(&scope, exp_op_id, || -> std::result::Result<(), Refusal> {
+        .installed_operation(&scope, exp_op_id, |_| -> std::result::Result<(), Refusal> {
             Err(Refusal::QualificationMissing)
         })
         .unwrap();
@@ -641,7 +641,7 @@ async fn fail_closed_missing_allocation_and_fenced_operation_high_water() {
         "fenced vm_operation lookup must never mutate retry clock high-water mark"
     );
     let unfenced = controller
-        .installed_operation(&scope, exp_op_id, || -> std::result::Result<(), Refusal> {
+        .installed_operation(&scope, exp_op_id, |_| -> std::result::Result<(), Refusal> {
             Ok(())
         })
         .unwrap();

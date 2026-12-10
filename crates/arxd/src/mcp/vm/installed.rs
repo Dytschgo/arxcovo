@@ -370,8 +370,8 @@ fn record_refusal(
     if let Some(code) = refusal_from_wire(fault.0) {
         match runtime
             .controller
-            .installed_refusal(&runtime.scope, action, vm_id, code, || {
-                runtime.hold_live_release_for(binding, admitted_digest, reply)
+            .installed_refusal(&runtime.scope, action, vm_id, code, |db| {
+                runtime.hold_live_release_for(binding, admitted_digest, reply, Some(db))
             }) {
             Ok(Err(crate::vm::Refusal::QualificationMissing)) => return Err(closed_tool_error()),
             Ok(Err(crate::vm::Refusal::Shutdown)) => return Ok(Err(super::SHUTDOWN)),

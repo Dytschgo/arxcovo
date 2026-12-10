@@ -30,14 +30,20 @@ use std::{
     num::NonZeroU64,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::Path,
+    sync::Arc,
 };
 
-pub(super) struct Held {
+pub(super) struct ObservedRoles {
     pub(super) workspace: OwnedFd,
     pub(super) roles: HeldRoles,
+    pub(super) view: OwnedFd,
+    view_identity: DirectoryIdentity,
+}
+
+pub(super) struct Held {
+    pub(super) descriptors: Arc<ObservedRoles>,
     pub(super) pins: StageCustodyPins,
     pub(super) producers: HostStorageProducers,
-    pub(super) view: OwnedFd,
     pub(super) golden: OwnedFd,
     backing: [(CString, OwnedFd); 2],
     state: OwnedFd,
@@ -66,9 +72,12 @@ impl Held {
         ];
         let loop_device = hold_loop(&pins, backing[0].1.as_fd())?;
         Ok(Self {
-            workspace,
-            roles,
-            view: hold_directory(&pins.quota_view)?,
+            descriptors: Arc::new(ObservedRoles {
+                workspace,
+                roles,
+                view: hold_directory(&pins.quota_view)?,
+                view_identity: directory(&pins.quota_view),
+            }),
             golden: hold_directory(&pins.golden_dir)?,
             state: hold_directory(&pins.state_dir)?,
             backing,
@@ -78,34 +87,8 @@ impl Held {
         })
     }
 
-    pub(super) fn observe(&self) -> Result<Observation> {
-        let workspace = &self.workspace;
-        self.roles
-            .recheck(workspace.as_fd())
-            .map_err(|_| UNCONFIRMED)?;
-        let enrollment = &self.roles.profile().enrollment;
-        require_view(self.view.as_fd(), enrollment)?;
-        let view = directory_identity(self.view.as_fd()).map_err(|_| UNCONFIRMED)?;
-        ensure!(view == directory(&self.pins.quota_view), UNCONFIRMED);
-        let st = fs::fstat(workspace)?;
-        let mount = Sha256::new_with_prefix(b"arxcovo/linux-test/workspace-mount/v1\0")
-            .chain_update(st.st_dev.to_le_bytes())
-            .chain_update(st.st_ino.to_le_bytes())
-            .chain_update(fs::fstatfs(workspace)?.f_type.to_le_bytes())
-            .finalize()
-            .into();
-        let free = fs::fstatvfs(workspace)
-            .ok()
-            .and_then(|v| v.f_bavail.checked_mul(v.f_frsize));
-        Ok(Observation {
-            mount,
-            free,
-            endpoint: endpoint(view, enrollment.workspace_incarnation, enrollment.ext4_uuid),
-        })
-    }
-
     pub(super) fn enrollment(&self) -> Result<Enrollment<'_>> {
-        let bits = &self.roles.profile().enrollment;
+        let bits = &self.descriptors.roles.profile().enrollment;
         let pins = &self.pins;
         let nonzero = |n| NonZeroU64::new(n).ok_or(UNCONFIRMED);
         let enrollment = Enrollment {
@@ -133,7 +116,7 @@ impl Held {
                 outer: bits.outer,
                 filesystem: FilesystemType::Ext4,
                 workspace_uuid: bits.ext4_uuid,
-                outer_metadata_floor: nonzero(self.roles.profile().metadata_floor)?,
+                outer_metadata_floor: nonzero(self.descriptors.roles.profile().metadata_floor)?,
                 bytes: pins.hard_bound_bytes,
             },
             golden: directory(&pins.golden_dir),
@@ -156,8 +139,13 @@ impl Held {
     pub(super) fn filesystem(&self, scope: FilesystemScope) -> Result<HeldFilesystem<'_>> {
         let inspect = |fd| PinnedDirectory::inspect(fd).map_err(|_| UNCONFIRMED);
         Ok(HeldFilesystem::new(
-            inspect(self.workspace.as_fd())?,
-            inspect(self.roles.pinned(self.workspace.as_fd()).outer)?,
+            inspect(self.descriptors.workspace.as_fd())?,
+            inspect(
+                self.descriptors
+                    .roles
+                    .pinned(self.descriptors.workspace.as_fd())
+                    .outer,
+            )?,
             scope.filesystem_bytes,
             scope.workspace_inode_floor,
         ))
@@ -176,13 +164,45 @@ impl Held {
 
     pub(super) fn volume(&self) -> KernelVolume<'_> {
         KernelVolume {
-            workspace: self.workspace.as_fd(),
-            outer: self.roles.pinned(self.workspace.as_fd()).outer,
+            workspace: self.descriptors.workspace.as_fd(),
+            outer: self
+                .descriptors
+                .roles
+                .pinned(self.descriptors.workspace.as_fd())
+                .outer,
             state: self.state.as_fd(),
             backing: self.backing[0].1.as_fd(),
             loop_device: self.loop_device.as_fd(),
             trim: &*self.producers.trim,
         }
+    }
+}
+
+impl ObservedRoles {
+    pub(super) fn observe(&self) -> Result<Observation> {
+        let workspace = &self.workspace;
+        self.roles
+            .recheck(workspace.as_fd())
+            .map_err(|_| UNCONFIRMED)?;
+        let enrollment = &self.roles.profile().enrollment;
+        require_view(self.view.as_fd(), enrollment)?;
+        let view = directory_identity(self.view.as_fd()).map_err(|_| UNCONFIRMED)?;
+        ensure!(view == self.view_identity, UNCONFIRMED);
+        let st = fs::fstat(workspace)?;
+        let mount = Sha256::new_with_prefix(b"arxcovo/linux-test/workspace-mount/v1\0")
+            .chain_update(st.st_dev.to_le_bytes())
+            .chain_update(st.st_ino.to_le_bytes())
+            .chain_update(fs::fstatfs(workspace)?.f_type.to_le_bytes())
+            .finalize()
+            .into();
+        let free = fs::fstatvfs(workspace)
+            .ok()
+            .and_then(|v| v.f_bavail.checked_mul(v.f_frsize));
+        Ok(Observation {
+            mount,
+            free,
+            endpoint: endpoint(view, enrollment.workspace_incarnation, enrollment.ext4_uuid),
+        })
     }
 }
 

@@ -299,7 +299,7 @@ impl<C: Clock> VmController<C> {
         &self,
         scope: &InstalledScope,
         operation_id: Id,
-        hold_commit: impl FnOnce() -> Result<G, Refusal>,
+        hold_commit: impl FnOnce(&Connection) -> Result<G, Refusal>,
     ) -> Result<Result<OperationStatus, Refusal>> {
         if validate_principal(&scope.principal).is_err() {
             return Ok(Err(Refusal::NotFound));
@@ -328,7 +328,7 @@ impl<C: Clock> VmController<C> {
                         store::retry_time(db, now)?;
                         Ok(Ok(()))
                     },
-                    || hold_commit().map_err(|reason| InstalledAuthAbort(reason).into()),
+                    |db| hold_commit(db).map_err(|reason| InstalledAuthAbort(reason).into()),
                 )
                 .or_else(map_auth_abort)?
             {
@@ -434,7 +434,7 @@ impl<C: Clock> VmController<C> {
         scope: &InstalledScope,
         req: &InstalledCreateRequest,
         storage: &dyn InstalledStorageAdmission,
-        hold_commit: impl Fn() -> Result<G, Refusal>,
+        hold_commit: impl Fn(&Connection) -> Result<G, Refusal>,
     ) -> Result<Result<InstalledCreateAdmission, Refusal>> {
         if self.admission_closed.load(Ordering::SeqCst) {
             return Ok(Err(Refusal::Shutdown));
@@ -454,7 +454,7 @@ impl<C: Clock> VmController<C> {
             .map_err(|_| anyhow::anyhow!("VM gate unavailable"))?;
         map_full(self.store.transact_guarded(
             |db| {
-                let entry_guard = match hold_commit() {
+                let entry_guard = match hold_commit(db) {
                     Ok(guard) => guard,
                     Err(reason) => return Ok(Err(reason)),
                 };
@@ -470,7 +470,7 @@ impl<C: Clock> VmController<C> {
                     now,
                 )? {
                     Ok(Some(prior)) => {
-                        let _replay_guard = match hold_commit() {
+                        let _replay_guard = match hold_commit(db) {
                             Ok(guard) => guard,
                             Err(reason) => return Ok(Err(reason)),
                         };
@@ -493,11 +493,11 @@ impl<C: Clock> VmController<C> {
                 }
                 record_installed_create(db, (scope, storage), req, seconds, subject, now)
             },
-            || {
+            |db| {
                 if self.admission_closed.load(Ordering::SeqCst) {
                     return Err(InstalledAuthAbort(Refusal::Shutdown).into());
                 }
-                hold_commit().map_err(|reason| InstalledAuthAbort(reason).into())
+                hold_commit(db).map_err(|reason| InstalledAuthAbort(reason).into())
             },
         ))
         .or_else(map_auth_abort)
@@ -558,7 +558,7 @@ impl<C: Clock> VmController<C> {
         scope: &InstalledScope,
         plan: &InstalledCreatePlan,
         custody: &PreparedCloneCustody,
-        hold_commit: impl FnOnce() -> Result<G, Refusal>,
+        hold_commit: impl FnOnce(&Connection) -> Result<G, Refusal>,
     ) -> Result<Result<(Status, CommittedClone), Refusal>> {
         self.store
             .transact_guarded(
@@ -582,7 +582,7 @@ impl<C: Clock> VmController<C> {
                     installed_linux::transition_outbox(db, &row, OutboxState::Dispatched, false)?;
                     Ok(Ok((Status::Succeeded, committed)))
                 },
-                || hold_commit().map_err(|reason| InstalledAuthAbort(reason).into()),
+                |db| hold_commit(db).map_err(|reason| InstalledAuthAbort(reason).into()),
             )
             .or_else(map_auth_abort)
     }
@@ -659,7 +659,7 @@ impl<C: Clock> VmController<C> {
         &self,
         scope: &InstalledScope,
         req: &InstalledRunRequest,
-        hold_commit: impl Fn() -> Result<G, Refusal>,
+        hold_commit: impl Fn(&Connection) -> Result<G, Refusal>,
     ) -> Result<Result<InstalledRunAdmission, Refusal>> {
         ensure!(
             matches!(req.action, Action::Start | Action::Stop),
@@ -677,7 +677,7 @@ impl<C: Clock> VmController<C> {
             .map_err(|_| anyhow::anyhow!("VM gate unavailable"))?;
         map_full(self.store.transact_guarded(
             |db| {
-                let entry_guard = match hold_commit() {
+                let entry_guard = match hold_commit(db) {
                     Ok(guard) => guard,
                     Err(reason) => return Ok(Err(reason)),
                 };
@@ -693,7 +693,7 @@ impl<C: Clock> VmController<C> {
                     now,
                 )? {
                     Ok(Some(prior)) => {
-                        let _replay_guard = match hold_commit() {
+                        let _replay_guard = match hold_commit(db) {
                             Ok(guard) => guard,
                             Err(reason) => return Ok(Err(reason)),
                         };
@@ -747,11 +747,11 @@ impl<C: Clock> VmController<C> {
                 };
                 record_installed_run(db, scope, &scoped_vm, req, &binding, now)
             },
-            || {
+            |db| {
                 if self.admission_closed.load(Ordering::SeqCst) {
                     return Err(InstalledAuthAbort(Refusal::Shutdown).into());
                 }
-                hold_commit().map_err(|reason| InstalledAuthAbort(reason).into())
+                hold_commit(db).map_err(|reason| InstalledAuthAbort(reason).into())
             },
         ))
         .or_else(map_auth_abort)
@@ -768,7 +768,7 @@ impl<C: Clock> VmController<C> {
         plan: &InstalledRunPlan,
         boot_id: Id,
         checkpoint_restart: impl FnOnce(&CommittedClone, BootEpoch) -> Result<RestartMediaProof>,
-        hold_commit: impl FnOnce() -> Result<G, Refusal>,
+        hold_commit: impl FnOnce(&Connection) -> Result<G, Refusal>,
     ) -> Result<Result<BootIntent, Refusal>> {
         if self.admission_closed.load(Ordering::SeqCst) {
             return Ok(Err(Refusal::Shutdown));
@@ -779,11 +779,11 @@ impl<C: Clock> VmController<C> {
                 let now = utc(self.clock.now())?;
                 record_boot_epoch_in_tx(db, scope, plan, boot_id, now, checkpoint_restart)
             },
-            || {
+            |db| {
                 if self.admission_closed.load(Ordering::SeqCst) {
                     return Err(InstalledAuthAbort(Refusal::Shutdown).into());
                 }
-                hold_commit().map_err(|reason| InstalledAuthAbort(reason).into())
+                hold_commit(db).map_err(|reason| InstalledAuthAbort(reason).into())
             },
         ))
         .or_else(map_auth_abort)?;
@@ -1084,7 +1084,7 @@ impl<C: Clock> VmController<C> {
         action: i64,
         vm_id: Option<Id>,
         reason: Refusal,
-        hold_commit: impl FnOnce() -> Result<G, Refusal>,
+        hold_commit: impl FnOnce(&Connection) -> Result<G, Refusal>,
     ) -> Result<Result<(), Refusal>> {
         map_full(self.store.transact_guarded(
             |db| {
@@ -1099,7 +1099,7 @@ impl<C: Clock> VmController<C> {
                 store::refusal_for(db, &scope.principal, scoped_vm, action, now, reason)?;
                 Ok(Ok(()))
             },
-            || hold_commit().map_err(|r| InstalledAuthAbort(r).into()),
+            |db| hold_commit(db).map_err(|r| InstalledAuthAbort(r).into()),
         ))
         .or_else(map_auth_abort)
     }

@@ -1,7 +1,10 @@
 //! One assignment and one writer at a time. The VM store owns the turnover gate.
 #![forbid(unsafe_code)]
 
-use super::descriptors::Held;
+use super::{
+    anchor::{anchor_matches, hold_scope_anchor},
+    descriptors::Held,
+};
 use crate::{
     store::vm::VmStore,
     vm::{
@@ -15,7 +18,7 @@ use crate::{
                 effects::{
                     NativeWriter,
                     owner_authority::{
-                        InstalledWriterIssuer, InstalledWriterLease,
+                        InstalledWriterIssuer, InstalledWriterLease, check_claim_group,
                         contract::{Assignment, DisposalIntent, LeasePin, PriorBoot, Released},
                     },
                 },
@@ -43,10 +46,6 @@ pub(super) struct Observation {
 }
 
 pub(super) enum Request {
-    Observe {
-        by: Instant,
-        reply: SyncSender<Result<Observation>>,
-    },
     Probe {
         by: Instant,
         reply: SyncSender<Result<()>>,
@@ -58,17 +57,19 @@ pub(super) enum Request {
 #[derive(Clone, Copy)]
 pub(super) struct WriterBinding {
     pub(super) identity: [u8; 32],
-    epoch: WriterEpoch,
+    pub(super) epoch: WriterEpoch,
+    pub(super) journal: [u8; 32],
+    pub(super) boot: [u8; 16],
 }
 
 impl WriterBinding {
-    fn check(self, db: &Connection, enrollment: &Enrollment<'_>) -> Result<()> {
+    pub(super) fn check(self, db: &Connection) -> Result<()> {
         let valid = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM linux_test_writer_v1 WHERE singleton=1
              AND journal=?1 AND boot_id=?2 AND binding=?3 AND epoch>=?4)",
             params![
-                enrollment.journal_binding(),
-                enrollment.boot,
+                self.journal,
+                self.boot,
                 self.epoch.binding,
                 self.epoch.number
             ],
@@ -83,6 +84,19 @@ impl WriterBinding {
 struct Target {
     scope: ClaimScope,
     allocation: Option<Allocation>,
+}
+
+impl Target {
+    fn read(db: &Connection, journal: [u8; 32], probe: ClaimScope) -> Result<Self> {
+        Ok(held_target(db, journal)?.unwrap_or(Self {
+            scope: probe,
+            allocation: None,
+        }))
+    }
+
+    fn reusable_for(self, current: Self, check: impl FnOnce() -> Result<()>) -> bool {
+        self == current && check().is_ok()
+    }
 }
 
 struct Probe {
@@ -130,21 +144,23 @@ impl Worker<'_> {
             let initial = WriterBinding {
                 identity: GuestStorage::from_writer(writer, anchor).writer_epoch_digest(),
                 epoch: writer.epoch(),
+                journal: self.enrollment.journal_binding(),
+                boot: self.enrollment.boot,
             };
             ready.send(Ok(initial))?;
-            Ok((initial, self.session(first, writer, initial)))
+            Ok((initial, self.session(first, writer)))
         })?;
         while let Some(pending) = next {
             next = match self.target().and_then(|target| {
                 self.with_writer(target, Some(binding), pending.by, |writer| {
                     self.refuse_probe(&pending, target, writer);
-                    Ok(self.session(target, writer, binding))
+                    Ok(self.session(target, writer))
                 })
             }) {
                 Ok(next) => next,
                 Err(error) => {
                     let _ = pending.reply.send(Err(error));
-                    self.next_probe(binding)
+                    self.next_probe()
                 }
             };
         }
@@ -155,11 +171,11 @@ impl Worker<'_> {
         &self,
         target: Target,
         writer: &StorageWriter<'_, NativeWriter<'_>>,
-        binding: WriterBinding,
     ) -> Option<Probe> {
-        while let Some(request) = self.next_probe(binding) {
-            if !self.target().is_ok_and(|current| current == target)
-                || writer.check(writer.epoch()).is_err()
+        while let Some(request) = self.next_probe() {
+            if !self
+                .target()
+                .is_ok_and(|current| target.reusable_for(current, || writer.check(writer.epoch())))
             {
                 return Some(request);
             }
@@ -188,34 +204,22 @@ impl Worker<'_> {
         let _ = request.reply.send(result);
     }
 
-    fn next_probe(&self, binding: WriterBinding) -> Option<Probe> {
-        for request in &self.requests {
-            match request {
-                Request::Observe { by, reply } => {
-                    let result = (|| {
-                        ensure!(Instant::now() < by, UNCONFIRMED);
-                        self.store
-                            .read_only(|db| binding.check(db, &self.enrollment))?;
-                        self.held.observe()
-                    })();
-                    let _ = reply.send(result);
-                }
-                Request::Probe {
-                    by,
-                    reply,
-                    bytes,
-                    objects,
-                } => {
-                    if Instant::now() < by
-                        && bytes == self.held.pins.designated_probe.charge_bytes
-                        && objects > 0
-                        && objects < self.held.roles.profile().limits.objects
-                    {
-                        return Some(Probe { by, reply });
-                    }
-                    let _ = reply.send(Err(UNCONFIRMED.into()));
-                }
+    fn next_probe(&self) -> Option<Probe> {
+        for Request::Probe {
+            by,
+            reply,
+            bytes,
+            objects,
+        } in &self.requests
+        {
+            if Instant::now() < by
+                && bytes == self.held.pins.designated_probe.charge_bytes
+                && objects > 0
+                && objects < self.held.descriptors.roles.profile().limits.objects
+            {
+                return Some(Probe { by, reply });
             }
+            let _ = reply.send(Err(UNCONFIRMED.into()));
         }
         None
     }
@@ -237,12 +241,7 @@ impl Worker<'_> {
     }
 
     fn target_in(&self, db: &Connection) -> Result<Target> {
-        Ok(
-            held_target(db, self.enrollment.journal_binding())?.unwrap_or(Target {
-                scope: self.probe_scope(),
-                allocation: None,
-            }),
-        )
+        Target::read(db, self.enrollment.journal_binding(), self.probe_scope())
     }
 
     fn with_writer<T>(
@@ -264,7 +263,7 @@ impl Worker<'_> {
                         UNCONFIRMED
                     );
                     if let Some(stable) = stable {
-                        stable.check(db, &self.enrollment)?;
+                        stable.check(db)?;
                         no_open_attempt(db)?;
                     }
                     Ok(())
@@ -281,9 +280,25 @@ impl Worker<'_> {
     ) -> Result<T> {
         let held = self.held;
         let enrollment = &self.enrollment;
-        let mut profile = *held.roles.profile();
+        let mut profile = *held.descriptors.roles.profile();
+        let workspace = held.descriptors.workspace.as_fd();
+        let mut roles = held.descriptors.roles.pinned(workspace);
+        let mount = profile.enrollment.workspace.mount;
+        let scoped_anchor;
+        if target.scope == profile.scope {
+            ensure!(
+                anchor_matches(roles.anchor, mount, target.scope)?,
+                UNCONFIRMED
+            );
+        } else {
+            scoped_anchor = hold_scope_anchor(workspace, mount, target.scope)?;
+            roles.anchor_name = &scoped_anchor.0;
+            roles.anchor = scoped_anchor.1.as_fd();
+        }
         profile.scope = target.scope;
-        let roles = held.roles.pinned(held.workspace.as_fd());
+        // Consume only the protected group grant already installed for this worker.
+        // The kernel attestation is repeated by the writer on every use.
+        check_claim_group(target.scope.gid)?;
         let volume = held.volume();
         let issuer = SupervisorIssuer {
             journal: &UnboundJournal,

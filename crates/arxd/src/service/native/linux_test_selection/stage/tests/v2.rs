@@ -66,6 +66,13 @@ fn stage_v2_refuses_each_old_record_and_the_complete_v1_set() {
                 if old == name || old == "all" {
                     record["version"] = 1.into();
                 }
+                if old == "all" && name == "host" {
+                    record.as_object_mut().unwrap().remove("guest");
+                    record.as_object_mut().unwrap().remove("custody");
+                    let golden = record["golden"].as_object_mut().unwrap();
+                    golden.remove("disk_length");
+                    golden.remove("vars_length");
+                }
             }),
         );
         assert_eq!(read(&pair, &fresh).err(), Some(Error::Config), "{old}");
@@ -80,6 +87,8 @@ fn stage_v2_refuses_missing_invalid_and_unknown_pins() {
         ("", "guest", None),
         ("/golden", "disk_length", None),
         ("/golden", "vars_length", Some(json!(0))),
+        ("/golden", "disk_length", Some(json!((96_u64 << 30) + 1))),
+        ("/golden", "vars_length", Some(json!((96_u64 << 30) + 1))),
         ("/custody", "quota_view", None),
         ("/custody", "authority_revision", Some(json!(hx(0, 16)))),
         ("/custody/hard_bound", "filesystem", Some(json!("xfs"))),
@@ -118,13 +127,22 @@ fn stage_v2_refuses_missing_invalid_and_unknown_pins() {
             "over_budget_bytes",
             Some(json!(4096)),
         ),
-        ("/custody", "metadata_margin_bytes", Some(json!(1))),
+        (
+            "/custody",
+            "metadata_margin_bytes",
+            Some(json!((64_u64 << 20) - 1)),
+        ),
         (
             "/custody/trim",
             "mount_unit",
             Some(json!("../../trim.mount")),
         ),
         ("/guest", "asset_anchor", None),
+        ("/guest", "leaves", None),
+        ("/guest/leaves", "qemu", None),
+        ("/guest/leaves", "seabios", None),
+        ("/guest/leaves", "ovmf_code", None),
+        ("/guest/leaves", "bootstrap", None),
         ("/guest/leaves", "qemu", Some(json!("bin/qemu"))),
         ("/guest", "launcher_argv", Some(json!(vec!["x"; 17]))),
         ("/guest", "launcher_argv", Some(json!(["bad\0argument"]))),

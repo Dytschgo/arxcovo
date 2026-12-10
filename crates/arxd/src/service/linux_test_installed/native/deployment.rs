@@ -151,9 +151,9 @@ impl StagedDeployment {
         let quota = self.stage.storage().0;
         let free = self
             .storage
-            .workspace_observation()
+            .observation(None)
             .ok()
-            .and_then(|(_, free)| free);
+            .and_then(|(_, _, free)| free);
         observe(resources, cpus, ram, free, quota)
     }
 }
@@ -237,7 +237,7 @@ impl StagedDeployment {
 }
 
 impl DeploymentFacts for StagedDeployment {
-    fn current(&self) -> Result<DeploymentRecord> {
+    fn current(&self, db: Option<&rusqlite::Connection>) -> Result<DeploymentRecord> {
         let (source, policy, recovery, elf) = self.stage.release();
         ensure!(
             running_elf_digest()? == elf,
@@ -246,8 +246,7 @@ impl DeploymentFacts for StagedDeployment {
         self.verify_preimage()?;
         let (_, transaction_id, deployment_id, _, candidate_digest, _, _) =
             self.stage.preparation();
-        let (storage_mount_identity, _) = self.storage.workspace_observation()?;
-        let endpoint_identity = self.storage.endpoint_identity()?;
+        let (storage_mount_identity, endpoint_identity, _) = self.storage.observation(db)?;
         let writer_identity = self.storage.writer_identity().unwrap_or_default();
         let writer_epoch = self.storage.writer_epoch_id().unwrap_or_default();
         let (_, generation) = self.stage.host();

@@ -216,8 +216,8 @@ impl HostPins {
                 .iter()
                 .all(|pin| pin.length > 0)
             && self.golden.media_generation != 0
-            && self.golden.disk_length > 0
-            && self.golden.vars_length > 0
+            && (1..=self.custody.hard_bound.bytes).contains(&self.golden.disk_length)
+            && (1..=self.custody.hard_bound.bytes).contains(&self.golden.vars_length)
             && self.golden.disk_sha256 != self.golden.vars_sha256
             && self.custody.coherent(&self.profile, st, ids.owner_gid)
             && self.guest.coherent()

@@ -1,6 +1,7 @@
 //! Service facade for installed storage. Writer sessions stay on one custody thread.
 #![forbid(unsafe_code)]
 
+mod anchor;
 mod descriptors;
 mod pins;
 mod session;
@@ -15,8 +16,8 @@ pub(crate) use pins::{
 };
 
 use self::{
-    descriptors::Held,
-    session::{Observation, Request, WriterBinding, serve},
+    descriptors::{Held, ObservedRoles},
+    session::{Request, WriterBinding, serve},
 };
 use super::{
     AllocatorIssuer, Closed, EnforcedGroupQuota, HeldRoles, StorageFactory, TrimPolicy,
@@ -24,10 +25,11 @@ use super::{
 };
 use crate::{store::vm::VmStore, vm::Id};
 use anyhow::Result;
+use rusqlite::Connection;
 use std::{
     os::fd::{AsFd, OwnedFd},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
         mpsc::{self, Receiver, SyncSender},
     },
     time::{Duration, Instant},
@@ -51,8 +53,15 @@ impl HostStorageProducers {
 
 pub(crate) struct InstalledStorageCustody {
     pending: Mutex<Option<Held>>,
-    bound: OnceLock<(WriterBinding, SyncSender<Request>)>,
+    bound: OnceLock<Bound>,
+    descriptors: Weak<ObservedRoles>,
     endpoint: [u8; 32],
+}
+
+struct Bound {
+    writer: WriterBinding,
+    store: Arc<VmStore>,
+    requests: SyncSender<Request>,
 }
 
 impl InstalledStorageCustody {
@@ -66,16 +75,26 @@ impl InstalledStorageCustody {
         let producers = producers.ok_or(Closed::AllocatorUnavailable)?;
         let held = Held::open(workspace, roles, pins, producers)?;
         let factory = StorageFactory::open(
-            held.roles.profile(),
-            held.roles.pinned(held.workspace.as_fd()),
+            held.descriptors.roles.profile(),
+            held.descriptors
+                .roles
+                .pinned(held.descriptors.workspace.as_fd()),
             &session::UnboundIssuer,
             Some(&*held.producers.allocator),
         )?;
         factory.qualify_allocator()?;
-        require_view(held.view.as_fd(), &held.roles.profile().enrollment)
-            .map_err(|_| Closed::Roles)?;
-        let endpoint = held.observe().map_err(|_| Closed::Roles)?.endpoint;
+        require_view(
+            held.descriptors.view.as_fd(),
+            &held.descriptors.roles.profile().enrollment,
+        )
+        .map_err(|_| Closed::Roles)?;
+        let endpoint = held
+            .descriptors
+            .observe()
+            .map_err(|_| Closed::Roles)?
+            .endpoint;
         Ok(Self {
+            descriptors: Arc::downgrade(&held.descriptors),
             pending: Mutex::new(Some(held)),
             bound: OnceLock::new(),
             endpoint,
@@ -93,18 +112,25 @@ impl InstalledStorageCustody {
         let (send, requests) = mpsc::sync_channel(1);
         let (ready, startup) = mpsc::sync_channel(1);
         let by = Instant::now() + TIMEOUT;
+        let worker_store = Arc::clone(&store);
         std::thread::Builder::new()
             .name("arx-storage-custody".into())
             .spawn(move || {
-                serve(&held, &store, requests, ready, by);
+                serve(&held, &worker_store, requests, ready, by);
             })?;
         let binding = receive(&startup, by)?;
-        self.bound.set((binding, send)).map_err(|_| UNCONFIRMED)?;
+        self.bound
+            .set(Bound {
+                writer: binding,
+                store,
+                requests: send,
+            })
+            .map_err(|_| UNCONFIRMED)?;
         Ok(())
     }
 
     pub(crate) fn writer_identity(&self) -> Option<[u8; 32]> {
-        self.bound.get().map(|(binding, _)| binding.identity)
+        self.bound.get().map(|bound| bound.writer.identity)
     }
 
     pub(crate) fn writer_epoch_id(&self) -> Option<Id> {
@@ -115,34 +141,32 @@ impl InstalledStorageCustody {
         })
     }
 
-    pub(crate) fn endpoint_identity(&self) -> Result<[u8; 32]> {
-        let endpoint = self.observe()?.endpoint;
-        if endpoint != self.endpoint {
+    /// Read one descriptor sample and verify the writer using the caller's snapshot.
+    /// Descriptors live with the worker, but this read never queues behind a writer request.
+    pub(crate) fn observation(
+        &self,
+        db: Option<&Connection>,
+    ) -> Result<([u8; 32], [u8; 32], Option<u64>)> {
+        let by = Instant::now() + TIMEOUT;
+        if let Some(bound) = self.bound.get() {
+            if let Some(db) = db {
+                bound.writer.check(db)?;
+            } else {
+                bound.store.read_only(|db| bound.writer.check(db))?;
+            }
+        } else if self.pending.lock().map_err(|_| UNCONFIRMED)?.is_none() {
             return Err(UNCONFIRMED.into());
         }
-        Ok(endpoint)
-    }
-
-    pub(crate) fn workspace_observation(&self) -> Result<([u8; 32], Option<u64>)> {
-        let observed = self.observe()?;
-        Ok((observed.mount, observed.free))
-    }
-
-    fn observe(&self) -> Result<Observation> {
-        if let Some((_, thread)) = self.bound.get() {
-            return request(thread, |by, reply| Request::Observe { by, reply });
+        let sample = self.descriptors.upgrade().ok_or(UNCONFIRMED)?.observe()?;
+        if sample.endpoint != self.endpoint || Instant::now() >= by {
+            return Err(UNCONFIRMED.into());
         }
-        self.pending
-            .lock()
-            .map_err(|_| UNCONFIRMED)?
-            .as_ref()
-            .ok_or(UNCONFIRMED)?
-            .observe()
+        Ok((sample.mount, sample.endpoint, sample.free))
     }
 
     pub(crate) fn probe(&self, bytes: u64, objects: u64) -> Result<()> {
-        let (_, thread) = self.bound.get().ok_or(UNCONFIRMED)?;
-        request(thread, |by, reply| Request::Probe {
+        let bound = self.bound.get().ok_or(UNCONFIRMED)?;
+        request(&bound.requests, |by, reply| Request::Probe {
             by,
             reply,
             bytes,

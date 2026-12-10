@@ -365,7 +365,7 @@ impl VmStore {
     pub(crate) fn transact_guarded<T, G>(
         &self,
         run: impl FnOnce(&Transaction<'_>) -> Result<T>,
-        commit_guard: impl FnOnce() -> Result<G>,
+        commit_guard: impl FnOnce(&Connection) -> Result<G>,
     ) -> Result<T> {
         let mut db = self
             .db
@@ -373,7 +373,7 @@ impl VmStore {
             .map_err(|_| anyhow::anyhow!("VM state unavailable"))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = run(&tx)?;
-        let guard = commit_guard()?;
+        let guard = commit_guard(&tx)?;
         tx.commit()?;
         drop(guard);
         Ok(result)

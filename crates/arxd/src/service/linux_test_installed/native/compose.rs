@@ -163,6 +163,7 @@ impl NativeInstalledEffects {
                 golden_generation,
                 deployment: &*deployment,
             },
+            None,
         )?;
         let live = Arc::new(ActorBackendProxy::pre_route(
             Arc::clone(&rpc),
@@ -179,7 +180,7 @@ impl NativeInstalledEffects {
 
 impl StagedRoute {
     pub(super) fn accept(&self, effects: &NativeInstalledEffects) -> Result<SessionParts> {
-        let d = self.deployment.current()?;
+        let d = self.deployment.current(None)?;
         ensure!(
             d.writer_epoch != [0; 16],
             "storage writer must bind before the actor route"

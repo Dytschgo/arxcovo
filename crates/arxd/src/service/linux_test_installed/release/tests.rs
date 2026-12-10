@@ -429,15 +429,17 @@ fn qualification_lock_order() -> Result<()> {
         let (s, hold_a) = (&s, &hold_a);
         let admit = scope.spawn(move || {
             let ((req, storage), calls) = (s.new_req(vm_a, [0xF1; 16], 1, 2001), Cell::new(false));
-            let res = s.ctrl.installed_admit_create(&s.scope, &req, &storage, || {
-                let guard = hold_a()?;
-                assert_eq!(guard.enrollment().principal(), PRINCIPAL);
-                if calls.replace(true) {
-                    let _ = held_tx.send(());
-                    let _ = go_rx.recv_timeout(Duration::from_secs(10));
-                }
-                Ok(guard)
-            });
+            let res = s
+                .ctrl
+                .installed_admit_create(&s.scope, &req, &storage, |_| {
+                    let guard = hold_a()?;
+                    assert_eq!(guard.enrollment().principal(), PRINCIPAL);
+                    if calls.replace(true) {
+                        let _ = held_tx.send(());
+                        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+                    }
+                    Ok(guard)
+                });
             res.map(|r| matches!(r, Ok(InstalledCreateAdmission::Fresh(_))))
         });
         held_rx.recv_timeout(T5)?;
@@ -466,7 +468,7 @@ fn qualification_lock_order() -> Result<()> {
     assert_eq!(act(&gate, &sel, &act_b, inc_b, &wits), Outcome::Active);
     let stale = s
         .ctrl
-        .installed_refusal(&s.scope, 1, Some(vm_a), Refusal::Busy, hold_a);
+        .installed_refusal(&s.scope, 1, Some(vm_a), Refusal::Busy, |_| hold_a());
     assert_eq!(stale?, Err(Refusal::QualificationMissing));
     let cancel_b = sign_rec(&key, &wits, (&r2b, &r3b), 0xA4, Some(dig_b));
     let _ = rev(&gate, &sel, &cancel_b, &wits);
@@ -508,7 +510,7 @@ fn reverse_lock_order(
         assert!(sel.try_lock_writer().is_none());
         let admit = scope.spawn(|| {
             s.ctrl
-                .installed_refusal(&s.scope, 2, Some(vm_a), Refusal::Busy, || {
+                .installed_refusal(&s.scope, 2, Some(vm_a), Refusal::Busy, |_| {
                     let _ = a_tx.send(());
                     hold_a()
                 })
