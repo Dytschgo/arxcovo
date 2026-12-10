@@ -352,7 +352,7 @@ fn reopen_enrolled_outer(
     let reopened = reopen_outer(outer, expected)?;
     let stat = fs::fstat(&reopened)?;
     ensure!(
-        outer_access(stat.st_uid, stat.st_gid, stat.st_mode, primary_gid),
+        outer_access(reopened.as_fd(), &stat, primary_gid),
         UNCONFIRMED
     );
     Ok(reopened)

@@ -57,12 +57,19 @@ pub(in crate::vm::linux_storage) struct OuterEnrollment<'a> {
 
 #[cfg(target_os = "linux")]
 pub(in crate::vm::linux_storage) fn outer_access(
-    uid: u32,
-    gid: u32,
-    mode: u32,
+    directory: std::os::fd::BorrowedFd<'_>,
+    stat: &rustix::fs::Stat,
     primary_gid: u32,
 ) -> bool {
-    uid == 0 && primary_gid != 0 && gid == primary_gid && mode & 0o7777 == 0o750
+    stat.st_uid == 0
+        && primary_gid != 0
+        && stat.st_gid == primary_gid
+        && stat.st_mode & 0o7777 == 0o750
+        && [c"system.posix_acl_access", c"system.posix_acl_default"]
+            .into_iter()
+            .all(|name| {
+                rustix::fs::fgetxattr_query(directory, name) == Err(rustix::io::Errno::NODATA)
+            })
 }
 
 pub(in crate::vm::linux_storage) struct Enrollment<'a> {

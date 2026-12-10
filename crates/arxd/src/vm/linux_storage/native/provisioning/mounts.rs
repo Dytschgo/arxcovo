@@ -6,7 +6,10 @@ use crate::{
     vm::linux_storage::clone::enrollment::outer_access,
 };
 use std::{
-    os::{fd::BorrowedFd, unix::ffi::OsStrExt},
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::ffi::OsStrExt,
+    },
     path::Path,
 };
 
@@ -211,12 +214,6 @@ fn verify_outer_layout(
     fd: BorrowedFd<'_>,
     enrolled: OuterEnrollment<'_>,
 ) -> Result<(), NativeRefusal> {
-    let stat = rustix::fs::fstat(fd).map_err(|_| UNKNOWN)?;
-    if !outer_access(stat.st_uid, stat.st_gid, stat.st_mode, enrolled.primary_gid)
-        || enrolled.image_names[0] == enrolled.image_names[1]
-    {
-        return Err(UNKNOWN);
-    }
     let directory = rustix::fs::openat(
         fd,
         c".",
@@ -227,6 +224,12 @@ fn verify_outer_layout(
         rustix::fs::Mode::empty(),
     )
     .map_err(|_| UNKNOWN)?;
+    let stat = rustix::fs::fstat(&directory).map_err(|_| UNKNOWN)?;
+    if !outer_access(directory.as_fd(), &stat, enrolled.primary_gid)
+        || enrolled.image_names[0] == enrolled.image_names[1]
+    {
+        return Err(UNKNOWN);
+    }
     require_image_names(directory, enrolled.image_names)
 }
 

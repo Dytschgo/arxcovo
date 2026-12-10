@@ -31,11 +31,59 @@ fn outer_role_accepts_only_the_pinned_nonreadable_directory() {
 
 #[test]
 fn enrolled_outer_requires_root_primary_group_and_exact_mode() {
-    assert!(outer_access(0, 101, 0o040_750, 101));
-    assert!(!outer_access(0, 102, 0o040_750, 101));
-    assert!(!outer_access(0, 101, 0o040_711, 101));
-    assert!(!outer_access(0, 101, 0o040_755, 101));
-    assert!(!outer_access(100, 101, 0o040_750, 101));
+    let temp = tempfile::tempdir().unwrap();
+    let directory = File::open(temp.path()).unwrap();
+    let check = |uid, gid, mode| {
+        let mut stat = fs::fstat(&directory).unwrap();
+        (stat.st_uid, stat.st_gid, stat.st_mode) = (uid, gid, mode);
+        outer_access(directory.as_fd(), &stat, 101)
+    };
+    assert!(check(0, 101, 0o040_750));
+    assert!(!check(0, 102, 0o040_750));
+    assert!(!check(0, 101, 0o040_711));
+    assert!(!check(0, 101, 0o040_755));
+    assert!(!check(100, 101, 0o040_750));
+}
+
+#[test]
+fn outer_rejects_named_access_and_inherited_acls_at_mode_0750() {
+    // Linux POSIX ACL xattr v2. The r-x mask preserves mode 0750.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perms, id) in [
+        (1u16, 7u16, u32::MAX),
+        (2, 5, 4242),
+        (4, 5, u32::MAX),
+        (16, 5, u32::MAX),
+        (32, 0, u32::MAX),
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perms.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+
+    for name in [c"system.posix_acl_access", c"system.posix_acl_default"] {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = File::open(temp.path()).unwrap();
+        let root_owned = rustix::process::geteuid().is_root();
+        if root_owned {
+            std::os::unix::fs::chown(temp.path(), None, Some(101)).unwrap();
+        }
+        directory
+            .set_permissions(std::fs::Permissions::from_mode(0o750))
+            .unwrap();
+        let check = || {
+            let mut stat = fs::fstat(&directory).unwrap();
+            assert_eq!(stat.st_mode & 0o7777, 0o750);
+            // Unprivileged runners still exercise the real mode and ACL xattrs.
+            if !root_owned {
+                (stat.st_uid, stat.st_gid) = (0, 101);
+            }
+            outer_access(directory.as_fd(), &stat, 101)
+        };
+        assert!(check());
+        fs::fsetxattr(&directory, name, &acl, fs::XattrFlags::empty()).unwrap();
+        assert!(!check());
+    }
 }
 
 const DAC_FIXTURE: &str = "ARX_WRITER_OUTER_DAC_FIXTURE";

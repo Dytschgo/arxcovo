@@ -98,7 +98,8 @@ Provision the enrolled outer Btrfs directory with root as owner, the installing
 owner’s primary group as group, and mode `0750`. Its only entries are the two
 enrolled backing images. Root owns both files. Set the workspace image to
 `0600` and the golden image to `0400`. The helper uses its primary group to
-reopen the pinned directory for reading.
+reopen the pinned directory for reading. The outer directory must have no extended
+access ACL or default POSIX ACL. The Linux host setup package must verify both are absent.
 
 The candidate and distribution files keep their existing enrollment schemas.
 
