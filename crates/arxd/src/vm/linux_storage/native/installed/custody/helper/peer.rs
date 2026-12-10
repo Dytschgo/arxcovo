@@ -134,6 +134,26 @@ impl LivePeer {
     pub(super) fn wait_exited(&self, by: std::time::Instant) -> Result<()> {
         super::wire::wait(&self.pidfd, PollFlags::IN, by)
     }
+
+    /// Wait between requests without expiring an otherwise valid session.
+    /// The original peer's pidfd also wakes the wait if its socket survives.
+    pub(super) fn wait_for_request(&self, socket: &impl AsFd) -> Result<()> {
+        let mut fds = [
+            PollFd::new(socket, PollFlags::IN),
+            PollFd::new(&self.pidfd, PollFlags::IN),
+        ];
+        loop {
+            match poll(&mut fds, None) {
+                Ok(_)
+                    if fds[1].revents().is_empty() && fds[0].revents().contains(PollFlags::IN) =>
+                {
+                    return Ok(());
+                }
+                Err(rustix::io::Errno::INTR) => {}
+                _ => return Err(UNCONFIRMED.into()),
+            }
+        }
+    }
 }
 
 fn require_task_roster(
@@ -360,6 +380,35 @@ mod tests {
         };
         let owner = (getuid().as_raw(), getgid().as_raw());
         assert!(LivePeer::authenticate(&server, &enrollment, owner, Some(1600)).is_err());
+    }
+
+    #[test]
+    fn idle_request_wait_refuses_a_dead_peer_even_when_the_socket_survives() {
+        use rustix::{
+            net::{AddressFamily, SocketFlags, SocketType, socketpair},
+            process::{Pid, getgid, getuid},
+        };
+        let (_held, waiting) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let mut child = std::process::Command::new("/usr/bin/sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+        let peer = LivePeer::pin(UCred {
+            pid,
+            uid: getuid(),
+            gid: getgid(),
+        })
+        .unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(peer.wait_for_request(&waiting).is_err());
     }
 
     #[test]

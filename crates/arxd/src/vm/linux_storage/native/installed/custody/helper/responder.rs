@@ -51,7 +51,6 @@ const ENTRY: &str = "linux-test-writer-manager";
 const MANIFEST_PARENT: &str = "/run/arxcovo";
 const MANIFEST: &str = "writer-manager.v1.json";
 const COMMAND: Duration = Duration::from_secs(5);
-const IDLE: Duration = Duration::from_hours(24);
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -215,8 +214,8 @@ impl Broker<'_> {
     fn serve(&mut self, socket: &impl AsFd, supervisor: &LivePeer) -> Result<()> {
         let mut next = 1u64;
         loop {
-            let limit = Instant::now() + IDLE;
-            wire::wait(socket, PollFlags::IN, limit)?;
+            supervisor.wait_for_request(socket)?;
+            let limit = Instant::now() + COMMAND;
             let mut byte = [0; 1];
             if recv(socket, &mut byte, RecvFlags::DONTWAIT | RecvFlags::PEEK)?.0 == 0 {
                 return Ok(());

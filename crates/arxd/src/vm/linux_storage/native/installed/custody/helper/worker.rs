@@ -23,7 +23,6 @@ use crate::vm::{
 };
 use anyhow::{Result, ensure};
 use rustix::{
-    event::PollFlags,
     fs::{self, Mode, OFlags},
     net::{AddressFamily, RecvFlags, SocketFlags, SocketType, connect, recv, socket_with, sockopt},
 };
@@ -186,8 +185,8 @@ pub(super) fn serve_frames(
     wire::send_packet(socket, &context.ready()?, startup_deadline)?;
     let mut sequence = Sequence::qualified();
     loop {
-        let by = Instant::now() + Duration::from_hours(24);
-        wire::wait(socket, PollFlags::IN, by)?;
+        service.wait_for_request(socket)?;
+        let by = Instant::now() + STARTUP;
         let mut byte = [0; 1];
         let (count, _) = recv(socket, &mut byte, RecvFlags::PEEK | RecvFlags::DONTWAIT)?;
         if count == 0 {
