@@ -16,15 +16,14 @@ fn text(b: &mut Buffer, o: usize, v: &[u16]) {
     }
 }
 #[test]
-fn configuration_queries_return_the_native_error_for_an_invalid_handle() {
-    use windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE;
-
-    for level in [None, Some(Level::Delayed)] {
-        assert!(matches!(
-            Buffer::new().query(null_mut(), level),
-            Err(Fault::Win32(ERROR_INVALID_HANDLE))
-        ));
-    }
+fn configuration_query_requires_a_borrowed_service_handle() {
+    // Compile-time check of the safe boundary without opening any service.
+    type Query = for<'buffer> fn(
+        &'buffer mut Buffer,
+        &ServiceHandle,
+        Option<Level>,
+    ) -> Result<View<'buffer>, Fault>;
+    let _: Query = Buffer::query;
 }
 #[test]
 fn bounded_strings_and_multis() {

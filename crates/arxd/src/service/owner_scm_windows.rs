@@ -10,6 +10,7 @@ use super::owner_scm::{
     START_PENDING, STOP_PENDING, STOPPED, TYPE,
 };
 use crate::win32::last_error;
+use service_handle::ServiceHandle;
 use std::{
     mem::{offset_of, size_of},
     ptr::{null, null_mut},
@@ -41,9 +42,31 @@ impl Drop for Handle {
         }
     }
 }
+
+mod service_handle {
+    use super::{Handle, SC_HANDLE};
+
+    pub(super) struct ServiceHandle {
+        owned: Handle,
+    }
+
+    impl ServiceHandle {
+        /// # Safety
+        /// `raw` must be a fresh, non-null service handle whose ownership is
+        /// transferred here for one `CloseServiceHandle` call.
+        pub(super) unsafe fn from_raw(raw: SC_HANDLE) -> Self {
+            Self { owned: Handle(raw) }
+        }
+
+        pub(super) fn as_raw(&self) -> SC_HANDLE {
+            self.owned.0
+        }
+    }
+}
+
 pub(super) struct NativeScm {
     manager: Option<Handle>,
-    service: Option<Handle>,
+    service: Option<ServiceHandle>,
 }
 impl NativeScm {
     pub(super) fn new() -> Self {
@@ -52,8 +75,8 @@ impl NativeScm {
             service: None,
         }
     }
-    fn service(&self) -> SC_HANDLE {
-        self.service.as_ref().expect("opened service").0
+    fn service(&self) -> &ServiceHandle {
+        self.service.as_ref().expect("opened service")
     }
 }
 fn wide(s: &str) -> Vec<u16> {
@@ -87,21 +110,28 @@ impl Buffer {
     }
     fn query(
         &mut self,
-        service: SC_HANDLE,
+        service: &ServiceHandle,
         config_level: Option<Level>,
     ) -> Result<View<'_>, Fault> {
         let config_level = config_level.map(level);
         let capacity = u32::try_from(self.0.len()).expect("buffer length fits in u32");
         let address = self.0.as_mut_ptr();
         let mut needed = 0;
-        // SAFETY: the SCM handle is opaque. Both calls receive the aligned,
-        // writable buffer and its exact capacity, plus a live size output.
+        // SAFETY: the borrowed ServiceHandle keeps the service open through
+        // the synchronous query. Both calls receive the aligned, writable
+        // buffer and its exact capacity, plus a live size output.
         let result = unsafe {
             match config_level {
-                Some(level) => {
-                    QueryServiceConfig2W(service, level, address, capacity, &raw mut needed)
+                Some(level) => QueryServiceConfig2W(
+                    service.as_raw(),
+                    level,
+                    address,
+                    capacity,
+                    &raw mut needed,
+                ),
+                None => {
+                    QueryServiceConfigW(service.as_raw(), address.cast(), capacity, &raw mut needed)
                 }
-                None => QueryServiceConfigW(service, address.cast(), capacity, &raw mut needed),
             }
         };
         success(result).map_err(|error| Fault::Win32(error.0))?;
@@ -297,7 +327,8 @@ impl ScmCalls for NativeScm {
                 }
                 return Err(Win32(e));
             }
-            self.service = Some(Handle(s));
+            // SAFETY: OpenServiceW transferred a new non-null service handle.
+            self.service = Some(ServiceHandle::from_raw(s));
             Ok(true)
         }
     }
@@ -323,7 +354,8 @@ impl ScmCalls for NativeScm {
             if s.is_null() {
                 return Err(Win32(GetLastError()));
             }
-            self.service = Some(Handle(s));
+            // SAFETY: CreateServiceW transferred a new non-null service handle.
+            self.service = Some(ServiceHandle::from_raw(s));
             Ok(())
         }
     }
@@ -340,7 +372,7 @@ impl ScmCalls for NativeScm {
         // for this synchronous query.
         unsafe {
             success(QueryServiceStatusEx(
-                self.service(),
+                self.service().as_raw(),
                 SC_STATUS_PROCESS_INFO,
                 (&raw mut s).cast(),
                 u32::try_from(size_of::<SERVICE_STATUS_PROCESS>()).expect("size fits in u32"),
@@ -354,7 +386,7 @@ impl ScmCalls for NativeScm {
     fn set_start(&mut self, b: Boot) -> Result<(), Win32> {
         unsafe {
             success(ChangeServiceConfigW(
-                self.service(),
+                self.service().as_raw(),
                 SERVICE_NO_CHANGE,
                 match b {
                     Boot::Auto => SERVICE_AUTO_START,
@@ -374,7 +406,7 @@ impl ScmCalls for NativeScm {
     fn set_config2(&mut self, config: &Config2) -> Result<(), Win32> {
         // All pointed-to payloads live through this single synchronous call.
         unsafe {
-            let service = self.service();
+            let service = self.service().as_raw();
             let info_level = level(config.level());
             match config {
                 Config2::Delayed(value) => {
@@ -467,16 +499,16 @@ impl ScmCalls for NativeScm {
         }
     }
     fn start(&mut self) -> Result<(), Win32> {
-        unsafe { success(StartServiceW(self.service(), 0, null())) }
+        unsafe { success(StartServiceW(self.service().as_raw(), 0, null())) }
     }
     fn control_stop(&mut self) -> Result<(), Win32> {
-        let service = self.service();
+        let service = self.service().as_raw();
         let mut status = SERVICE_STATUS::default();
         // SAFETY: the service stays open and status is writable for the call.
         success(unsafe { ControlService(service, SERVICE_CONTROL_STOP, &raw mut status) })
     }
     fn delete(&mut self) -> Result<(), Win32> {
-        unsafe { success(DeleteService(self.service())) }
+        unsafe { success(DeleteService(self.service().as_raw())) }
     }
 }
 #[cfg(test)]
