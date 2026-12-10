@@ -158,6 +158,45 @@ fn pending_recovery_only_syncs_absence_and_settles_after_confirmation() {
 }
 
 #[test]
+fn pending_recovery_runs_over_the_same_qualified_helper_channel_as_normal_effects() {
+    use super::super::helper::fixture;
+    use std::time::Duration;
+
+    let f = Fixture::new();
+    let writer = f.writer();
+    let allocation = f.reserve(&writer, CloneLayout::Flat).allocation();
+    let prior = predecessor(&f, allocation);
+    let store = f.store();
+    let active = prior.activate(store, &FlatJournal).unwrap();
+    let (mut link, helper) = fixture::pair(prior.scope, active);
+    let by = Instant::now() + Duration::from_secs(3);
+    std::thread::scope(|threads| {
+        let server = threads.spawn(move || {
+            helper.serve(by, |request, fds, _| {
+                assert!(fds.is_empty());
+                assert!(request.owner.is_some());
+                store.transact_guarded(|_| Ok(()), |db| prior.check(db))?;
+                match request.effect {
+                    Effect::InspectFlat => Ok(Reply::Flat {
+                        object: None,
+                        live_objects: 0,
+                        charged_bytes: 0,
+                        named_bytes: 0,
+                    }),
+                    Effect::SyncFlatAbsence => Ok(Reply::Complete),
+                    _ => panic!("unexpected recovery effect"),
+                }
+            })
+        });
+        fixture::connect(&link, active, by).unwrap();
+        run(store, &FlatJournal, &prior, active, &mut link, by).unwrap();
+        drop(link);
+        server.join().unwrap().unwrap();
+    });
+    assert!(f.receipt(allocation));
+}
+
+#[test]
 fn linking_removal_has_durable_intent_and_a_lost_reply_retains_the_charge() {
     let fixture = Fixture::new();
     let writer = fixture.writer();

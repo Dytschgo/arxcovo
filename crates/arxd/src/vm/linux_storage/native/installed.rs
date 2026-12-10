@@ -456,11 +456,11 @@ pub(in crate::vm::linux_storage) mod custody;
 pub(in crate::vm::linux_storage) use custody::no_open_attempt;
 mod roles;
 
-pub(crate) use custody::writer_entry;
 pub(crate) use custody::{
     BackingPins, DirectoryPins, HostStorageProducers, InstalledStorageCustody, OuterPins,
     ProbePins, StageCustodyPins, TrimPins,
 };
+pub(crate) use custody::{manager_entry, writer_entry};
 use roles::HeldRoles;
 pub(crate) use roles::ProfilePins;
 #[cfg(test)]

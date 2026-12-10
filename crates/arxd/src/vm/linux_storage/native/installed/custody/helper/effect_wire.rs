@@ -6,7 +6,7 @@ use crate::{
     store::vm::linux_test::ReleaseOwner,
     vm::{
         Id,
-        linux_preparation::Checkpoint,
+        linux_preparation::{Checkpoint, PreparationLeaf},
         linux_storage::{
             clone::writer::Allocation,
             native::{installed::UNCONFIRMED, lease::GrantFacts},
@@ -81,6 +81,14 @@ pub(in crate::vm::linux_storage) enum Effect {
         step: PreparedStep,
     },
     SyncPreparedAbsence,
+    InspectPreparationRoot,
+    CreatePreparedSlot,
+    CreatePreparedLeaf {
+        role: PreparationLeaf,
+        length: u64,
+        sha256: [u8; 32],
+    },
+    FinishPrepared,
 }
 
 impl Effect {
@@ -94,20 +102,35 @@ impl Effect {
             Self::SyncFlatAbsence => 6,
             Self::RemovePrepared { .. } => 7,
             Self::SyncPreparedAbsence => 8,
+            Self::InspectPreparationRoot => 9,
+            Self::CreatePreparedSlot => 10,
+            Self::CreatePreparedLeaf { .. } => 11,
+            Self::FinishPrepared => 12,
         }
+    }
+
+    pub(super) fn takes_input(&self) -> bool {
+        matches!(
+            self,
+            Self::WriteFlat { .. } | Self::CreatePreparedLeaf { .. }
+        )
     }
 
     pub(in crate::vm::linux_storage) fn check(&self, activation: Activation) -> Result<()> {
         let recovery = matches!(
             self,
-            Self::RemoveFlat { .. }
+            Self::InspectFlat
+                | Self::RemoveFlat { .. }
                 | Self::SyncFlatAbsence
                 | Self::RemovePrepared { .. }
                 | Self::SyncPreparedAbsence
         );
-        let inspect = matches!(self, Self::InspectFlat);
         ensure!(
-            inspect || recovery == activation.previous_boot.is_some(),
+            if activation.previous_boot.is_some() {
+                recovery
+            } else {
+                !matches!(self, Self::SyncFlatAbsence)
+            },
             UNCONFIRMED
         );
         match self {
@@ -124,6 +147,9 @@ impl Effect {
                     UNCONFIRMED
                 );
             }
+            Self::CreatePreparedLeaf { length, sha256, .. } => {
+                ensure!(*length > 0 && *sha256 != [0; 32], UNCONFIRMED);
+            }
             _ => {}
         }
         Ok(())
@@ -139,9 +165,31 @@ impl Effect {
                 | Self::RemoveFlat { .. }
                 | Self::SyncFlatAbsence
                 | Self::RemovePrepared { .. }
-                | Self::SyncPreparedAbsence,
+                | Self::SyncPreparedAbsence
+                | Self::FinishPrepared,
                 Reply::Complete,
             ) => true,
+            (
+                Self::InspectPreparationRoot,
+                Reply::Member {
+                    checkpoint: Checkpoint::Root(_),
+                    incarnation,
+                },
+            )
+            | (
+                Self::CreatePreparedSlot,
+                Reply::Member {
+                    checkpoint: Checkpoint::Slot(_),
+                    incarnation,
+                },
+            ) => *incarnation != [0; 16],
+            (
+                Self::CreatePreparedLeaf { role, .. },
+                Reply::Member {
+                    checkpoint: Checkpoint::Leaf(actual, _),
+                    incarnation,
+                },
+            ) => role == actual && *incarnation != [0; 16],
             _ => false,
         }
     }
@@ -172,6 +220,10 @@ pub(in crate::vm::linux_storage) enum Reply {
     Complete,
     Staged {
         object: Id,
+    },
+    Member {
+        checkpoint: Checkpoint,
+        incarnation: Id,
     },
     Flat {
         object: Option<Id>,
@@ -209,6 +261,29 @@ pub(super) struct Record<T> {
 }
 
 impl Context<'_> {
+    pub(super) fn ready(self) -> Result<[u8; HEADER]> {
+        let mut record = self.header(true, 1, 2, 0, 0)?;
+        record[..8].copy_from_slice(b"ARXWRDY1");
+        Ok(record)
+    }
+
+    pub(super) fn await_ready(
+        self,
+        socket: &impl AsFd,
+        peer: &LivePeer,
+        by: Instant,
+    ) -> Result<()> {
+        wire::wait(socket, PollFlags::IN, by)?;
+        peer.check()?;
+        let mut record = [0; HEADER];
+        let (length, _) = wire::packet(socket, peer.credentials, &mut record, 0)?;
+        ensure!(
+            length == HEADER && record == self.ready()? && Instant::now() < by,
+            UNCONFIRMED
+        );
+        peer.check()
+    }
+
     fn header(
         self,
         reply: bool,
@@ -219,7 +294,7 @@ impl Context<'_> {
     ) -> Result<[u8; HEADER]> {
         self.activation.validate()?;
         ensure!(
-            sequence > 1 && (1..=8).contains(&operation) && len <= wire::MAX_BODY,
+            sequence > 1 && (1..=12).contains(&operation) && len <= wire::MAX_BODY,
             UNCONFIRMED
         );
         let mut head = [0; HEADER];

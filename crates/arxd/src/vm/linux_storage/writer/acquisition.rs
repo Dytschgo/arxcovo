@@ -65,7 +65,7 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
             .map_err(|_| Denied(Refusal::DiskCeilingUnverified))?;
         let binding = enrollment.binding();
         let guard = custody.acquire(enrollment.bound.workspace, binding)?;
-        let number: i64 = store.transact(|db| {
+        let epoch = store.transact(|db| {
             guard.check(binding)?;
             enrollment
                 .check_binding(held)
@@ -80,8 +80,32 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
                 .optional()?;
             let verified_recovery =
                 prior_boot.is_some_and(|boot| guard.verify_previous_boot_recovery(boot).is_ok());
-            gate(db)?;
-            db.query_row(
+            WriterEpoch::advance_gated_in(db, enrollment, verified_recovery, gate)
+        })?;
+        Ok(Self {
+            enrollment,
+            held,
+            store,
+            guard,
+            epoch,
+            invalidated: Cell::new(false),
+        })
+    }
+}
+
+impl WriterEpoch {
+    /// The existing epoch upsert. Custody takes its gate and commits the
+    /// accompanying lease on the same connection before sending helper IPC.
+    pub(in crate::vm::linux_storage) fn advance_gated_in(
+        db: &Connection,
+        enrollment: &Enrollment<'_>,
+        verified_recovery: bool,
+        gate: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<Self> {
+        gate(db)?;
+        let binding = enrollment.binding();
+        let number = db
+            .query_row(
                 "INSERT INTO linux_test_writer_v1 VALUES (1,?1,?2,?3,1)
                  ON CONFLICT(singleton) DO UPDATE SET
                     boot_id=excluded.boot_id,binding=excluded.binding,epoch=epoch+1
@@ -99,15 +123,7 @@ impl<'a, G: StorageEffects> StorageWriter<'a, G> {
                 |row| row.get(0),
             )
             .optional()?
-            .ok_or_else(|| Denied(Refusal::CleanupUnconfirmed).into())
-        })?;
-        Ok(Self {
-            enrollment,
-            held,
-            store,
-            guard,
-            epoch: WriterEpoch { binding, number },
-            invalidated: Cell::new(false),
-        })
+            .ok_or(Denied(Refusal::CleanupUnconfirmed))?;
+        Ok(Self { binding, number })
     }
 }

@@ -19,30 +19,30 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     cell::Cell,
     os::fd::{AsFd, OwnedFd},
+    sync::Arc,
     time::Instant,
 };
 
 use super::super::session::Target;
 
-const MAX_RIGHTS: usize = 12;
-
 /// Kernel-pinned, root-owned provisioning channel supplied at service activation.
 /// A manager reply never substitutes for the writer's own socket credentials.
 pub(in crate::vm::linux_storage) struct ManagerPort {
     socket: OwnedFd,
-    peer: peer::LivePeer,
+    peer: Arc<peer::LivePeer>,
     invocation: Id,
     failed: Cell<bool>,
+    sequence: Cell<u64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PeerRecord {
-    pid: i32,
-    start_ticks: u64,
-    invocation: Id,
-    observed_invocation: Id,
-    cgroup: String,
+    pub(super) pid: i32,
+    pub(super) start_ticks: u64,
+    pub(super) invocation: Id,
+    pub(super) observed_invocation: Id,
+    pub(super) cgroup: String,
 }
 
 impl PeerRecord {
@@ -62,7 +62,7 @@ impl PeerRecord {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ScopeRecord {
     id: Id,
@@ -98,7 +98,7 @@ impl From<ClaimScope> for ScopeRecord {
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
-enum Request {
+pub(super) enum Request {
     Activate {
         challenge: Id,
         supervisor: Id,
@@ -111,28 +111,42 @@ enum Request {
         helper: Id,
         scope: Id,
     },
+    Bind {
+        supervisor: Id,
+        helper: Id,
+        scope: Id,
+        activation: Activation,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Launch {
-    challenge: Id,
-    supervisor: Id,
-    scope: ScopeRecord,
-    helper: PeerRecord,
-    predecessor_fenced: bool,
+pub(super) struct Launch {
+    pub(super) challenge: Id,
+    pub(super) supervisor: Id,
+    pub(super) scope: ScopeRecord,
+    pub(super) helper: PeerRecord,
+    pub(super) predecessor_fenced: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Drain {
-    challenge: Id,
-    supervisor: Id,
-    helper: Id,
-    scope: Id,
-    lease_revoked: bool,
-    writer_references_closed: bool,
-    observer_drained: bool,
+pub(super) struct Drain {
+    pub(super) challenge: Id,
+    pub(super) supervisor: Id,
+    pub(super) helper: Id,
+    pub(super) scope: Id,
+    pub(super) lease_revoked: bool,
+    pub(super) writer_references_closed: bool,
+    pub(super) observer_drained: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Control<T> {
+    pub(super) sequence: u64,
+    pub(super) deadline: u64,
+    pub(super) message: T,
 }
 
 pub(super) fn root_peer(socket: &impl AsFd) -> Result<peer::LivePeer> {
@@ -167,7 +181,7 @@ pub(super) fn receive_record<T: DeserializeOwned>(
     max_rights: usize,
     by: Instant,
 ) -> Result<(T, Vec<OwnedFd>)> {
-    ensure!(max_rights <= MAX_RIGHTS, UNCONFIRMED);
+    ensure!(max_rights <= wire::MAX_RIGHTS, UNCONFIRMED);
     wire::wait(socket, PollFlags::IN, by)?;
     peer.check()?;
     let mut data = [0; wire::MAX_BODY];
@@ -189,15 +203,33 @@ pub(super) fn address(challenge: Id) -> Result<SocketAddrUnix> {
     Ok(SocketAddrUnix::new_abstract_name(name.as_bytes())?)
 }
 
+pub(super) fn bootstrap_address(scope: Id) -> Result<SocketAddrUnix> {
+    ensure!(scope != [0; 16], UNCONFIRMED);
+    let name = format!("arxcovo-test-writer-bootstrap-{}", hex::encode(scope));
+    Ok(SocketAddrUnix::new_abstract_name(name.as_bytes())?)
+}
+
+pub(super) fn send_record<T: Serialize>(
+    socket: &impl AsFd,
+    record: &T,
+    fds: &[std::os::fd::BorrowedFd<'_>],
+    by: Instant,
+) -> Result<()> {
+    let data = serde_json::to_vec(record)?;
+    ensure!(data.len() <= wire::MAX_BODY, UNCONFIRMED);
+    wire::send_rights(socket, &data, fds, by)
+}
+
 impl ManagerPort {
     pub(in crate::vm::linux_storage) fn new(socket: OwnedFd, invocation: Id) -> Result<Self> {
         ensure!(invocation != [0; 16], UNCONFIRMED);
         let peer = root_peer(&socket)?;
         Ok(Self {
             socket,
-            peer,
+            peer: Arc::new(peer),
             invocation,
             failed: Cell::new(false),
+            sequence: Cell::new(0),
         })
     }
 
@@ -208,16 +240,54 @@ impl ManagerPort {
     ) -> Result<(T, [OwnedFd; N])> {
         ensure!(!self.failed.get(), UNCONFIRMED);
         let result = (|| {
-            let bytes = serde_json::to_vec(request)?;
-            ensure!(bytes.len() <= wire::MAX_BODY, UNCONFIRMED);
+            let sequence = self.sequence.get().checked_add(1).ok_or(UNCONFIRMED)?;
+            self.sequence.set(sequence);
+            let deadline = super::effect_wire::deadline(by)?;
             self.peer.check()?;
-            wire::send_packet(&self.socket, &bytes, by)?;
-            receive(&self.socket, &self.peer, by)
+            send_record(
+                &self.socket,
+                &Control {
+                    sequence,
+                    deadline,
+                    message: request,
+                },
+                &[],
+                by,
+            )?;
+            let (reply, fds): (Control<T>, _) = receive(&self.socket, &self.peer, by)?;
+            ensure!(
+                reply.sequence == sequence && reply.deadline == deadline,
+                UNCONFIRMED
+            );
+            Ok((reply.message, fds))
         })();
         if result.is_err() {
             self.failed.set(true);
         }
         result
+    }
+
+    pub(super) fn bind(
+        &self,
+        scope: Id,
+        helper: Id,
+        activation: Activation,
+        by: Instant,
+    ) -> Result<()> {
+        activation.validate()?;
+        ensure!(activation.previous_boot.is_none(), UNCONFIRMED);
+        let request = Request::Bind {
+            supervisor: self.invocation,
+            helper,
+            scope,
+            activation,
+        };
+        let (reply, []): (super::resource::Ticket, _) = self.call(&request, by)?;
+        ensure!(
+            reply.matches(self.invocation, helper, scope, activation),
+            UNCONFIRMED
+        );
+        Ok(())
     }
 }
 
@@ -262,6 +332,7 @@ impl WriterManager for ManagerPort {
             listener,
             cgroup,
             peer: reply.helper.bind([exe, live_exe])?,
+            manager: Arc::clone(&self.peer),
         })
     }
 
@@ -287,7 +358,7 @@ impl WriterManager for ManagerPort {
     }
 }
 
-fn challenge() -> Result<Id> {
+pub(super) fn challenge() -> Result<Id> {
     let mut challenge = [0; 16];
     getrandom::fill(&mut challenge).map_err(|_| UNCONFIRMED)?;
     ensure!(challenge != [0; 16], UNCONFIRMED);

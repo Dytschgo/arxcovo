@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    HostStorageProducers, ManagerStorageRoles, StageCustodyPins,
+    HostStorageProducers, StageCustodyPins,
     anchor::anchor_matches,
     pins::{BackingPins, DirectoryPins},
     session::Observation,
@@ -48,7 +48,6 @@ pub(super) struct Held {
     pub(super) descriptors: Arc<ObservedRoles>,
     pub(super) pins: StageCustodyPins,
     pub(super) producers: HostStorageProducers,
-    pub(super) writer_manager: OwnedFd,
     pub(super) golden: OwnedFd,
     backing: [(CString, OwnedFd); 2],
     state: OwnedFd,
@@ -104,14 +103,10 @@ impl Held {
     pub(super) fn open(
         profile: &ProfilePins,
         (anchor_name, runtime_name): (&str, Option<&str>),
-        roles: ManagerStorageRoles,
+        descriptors: Vec<OwnedFd>,
         pins: StageCustodyPins,
         producers: HostStorageProducers,
     ) -> Result<Self, Closed> {
-        let ManagerStorageRoles {
-            descriptors,
-            writer_manager,
-        } = roles;
         let ManagerDescriptors {
             workspace,
             outer,
@@ -136,7 +131,6 @@ impl Held {
         ]
         .into_iter()
         .chain(runtime.iter())
-        .chain(std::iter::once(&writer_manager))
         {
             fcntl_setfd(fd, FdFlags::CLOEXEC).map_err(|_| Closed::Roles)?;
         }
@@ -181,7 +175,6 @@ impl Held {
             loop_device,
             pins,
             producers,
-            writer_manager,
         })
     }
 

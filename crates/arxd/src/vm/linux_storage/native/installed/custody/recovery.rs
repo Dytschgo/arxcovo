@@ -13,7 +13,7 @@ use crate::{
     vm::{
         Id,
         linux_storage::{
-            clone::writer::{Allocation, ClaimScope, load_claim, receipt},
+            clone::writer::{Allocation, ClaimScope, WriterEpoch, load_claim, receipt},
             native::installed::UNCONFIRMED,
             preparation::PreparationPhase,
         },
@@ -21,11 +21,52 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::time::Instant;
+use std::{os::fd::OwnedFd, time::Instant};
+
+/// Each work item is authorized and confirmed against the current lease.
+/// The adapter may commit a checkpoint for one operation before asking for
+/// its successor. It never receives the helper port or the store mutex.
+pub(in crate::vm::linux_storage) trait EffectJournal {
+    fn authorize(
+        &mut self,
+        db: &Connection,
+        activation: Activation,
+    ) -> Result<(Work, Option<OwnedFd>)>;
+    fn confirm(&mut self, db: &Connection, activation: Activation, reply: &Reply) -> Result<()>;
+}
+
+pub(in crate::vm::linux_storage) type Dispatch<'a> =
+    dyn FnMut(&mut dyn EffectJournal) -> Result<Reply> + 'a;
 
 /// The protected `SQLite` adapter is supplied by Step 3c-3. All callbacks run
 /// on the borrowed connection. They return owned readbacks for dispatch.
 pub(in crate::vm::linux_storage) trait RecoveryJournal: Send {
+    fn plan_probe(
+        &self,
+        _db: &Connection,
+        _scope: ClaimScope,
+        _bytes: u64,
+        _objects: u64,
+    ) -> Result<Allocation> {
+        Err(UNCONFIRMED.into())
+    }
+
+    fn probe(&self, _claim: Allocation, _effect: &mut Dispatch<'_>) -> Result<()> {
+        Err(UNCONFIRMED.into())
+    }
+
+    /// Record the committed lease alongside the epoch, including an
+    /// unallocated probe scope. This callback does not call the manager.
+    fn open_writer(
+        &self,
+        _db: &Connection,
+        _epoch: WriterEpoch,
+        _scope: ClaimScope,
+        _allocation: Option<Allocation>,
+    ) -> Result<Activation> {
+        Err(UNCONFIRMED.into())
+    }
+
     fn open(&self, db: &Connection, prior: &Recovery) -> Result<Activation>;
 
     /// Commit the exact intent/checkpoint before returning. For a prepared

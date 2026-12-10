@@ -72,7 +72,8 @@ impl StorageProfile {
 /// The plain storage profile values of the private stage (F-3f): directory identities are
 /// `(unique mount id, (major, minor), inode)`, the scope is `(id, gid, anchor, baseline
 /// objects, baseline bytes)` and the limits `(objects, bytes)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ProfilePins {
     pub(crate) binding: [u8; 32],
     pub(crate) journal: [u8; 32],

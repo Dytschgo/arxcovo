@@ -444,6 +444,8 @@ impl StorageEffects for NativeWriter<'_> {
     }
 }
 
+pub(in crate::vm::linux_storage) mod prepare_create;
+
 impl PreparedStorage for NativeWriter<'_> {
     fn inspect_prepared(
         &self,

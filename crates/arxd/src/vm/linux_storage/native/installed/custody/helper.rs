@@ -2,12 +2,17 @@
 #![forbid(unsafe_code)]
 
 pub(in crate::vm::linux_storage) mod effect_wire;
+#[cfg(test)]
+pub(super) mod fixture;
 mod local_journal;
 pub(super) mod manager;
 mod operations;
 mod peer;
+mod resource;
+mod responder;
 mod wire;
 mod worker;
+pub(crate) use responder::manager_entry;
 pub(crate) use worker::writer_entry;
 
 use super::{anchor::anchor_matches, session::Target};
@@ -20,7 +25,8 @@ use crate::vm::{
     },
 };
 use anyhow::{Result, ensure};
-use effect_wire::{Activation, Context, Effect, Record, Reply, Sequence, Work};
+use effect_wire::{Activation, Context, Record, Reply, Sequence, Work};
+use manager::ManagerPort;
 use peer::LivePeer;
 use rustix::{
     fs::{self, Mode, OFlags, fcntl_getfl},
@@ -31,6 +37,7 @@ use std::{
     fs::File,
     io::Read,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
+    sync::Arc,
     time::Instant,
 };
 
@@ -56,6 +63,7 @@ pub(super) struct WriterOffer {
     pub(super) listener: OwnedFd,
     pub(super) cgroup: OwnedFd,
     pub(super) peer: PeerEnrollment,
+    manager: Arc<LivePeer>,
 }
 
 pub(super) struct PeerEnrollment {
@@ -83,6 +91,7 @@ pub(super) fn qualify(
         listener,
         cgroup,
         peer: enrollment,
+        manager,
     } = offer;
     ensure!(scope == target.scope, UNCONFIRMED);
     let anchor_identity = directory_identity(anchor.as_fd()).map_err(|_| UNCONFIRMED)?;
@@ -117,9 +126,11 @@ pub(super) fn qualify(
         anchor: anchor_identity,
     };
     wire::exchange(&socket, &peer, &request, by)?;
+    manager.check()?;
     Ok(WriterLink {
         socket,
-        peer,
+        peer: Arc::new(peer),
+        manager,
         cgroup,
         request,
         sequence: Sequence::qualified(),
@@ -129,17 +140,61 @@ pub(super) fn qualify(
 
 pub(super) struct WriterLink {
     socket: OwnedFd,
-    peer: LivePeer,
+    peer: Arc<LivePeer>,
+    manager: Arc<LivePeer>,
     cgroup: OwnedFd,
     request: wire::Qualification,
     sequence: Sequence,
     failed: bool,
 }
 
+pub(super) struct WriterHealth {
+    peer: Arc<LivePeer>,
+    manager: Arc<LivePeer>,
+}
+
+impl WriterHealth {
+    pub(super) fn check(&self) -> Result<()> {
+        self.peer.check()?;
+        self.manager.check()
+    }
+}
+
 impl WriterLink {
+    pub(super) fn health(&self) -> WriterHealth {
+        WriterHealth {
+            peer: Arc::clone(&self.peer),
+            manager: Arc::clone(&self.manager),
+        }
+    }
+
+    pub(super) fn fence(&mut self) {
+        self.failed = true;
+    }
+
+    pub(super) fn activate(
+        &self,
+        manager: &ManagerPort,
+        active: Activation,
+        by: Instant,
+    ) -> Result<()> {
+        self.check()?;
+        manager.bind(self.request.scope.id, self.request.helper, active, by)?;
+        self.await_ready(active, by)
+    }
+
+    pub(super) fn await_ready(&self, active: Activation, by: Instant) -> Result<()> {
+        Context {
+            qualification: &self.request,
+            activation: active,
+        }
+        .await_ready(&self.socket, &self.peer, by)
+    }
+
     pub(super) fn check(&self) -> Result<()> {
         ensure!(!self.failed, UNCONFIRMED);
-        self.peer.check()
+        self.peer.check()?;
+        self.manager.check()
     }
 
     pub(super) fn perform(
@@ -152,10 +207,7 @@ impl WriterLink {
         self.check()?;
         let result = (|| {
             work.effect.check(active)?;
-            ensure!(
-                input.is_some() == matches!(work.effect, Effect::WriteFlat { .. }),
-                UNCONFIRMED
-            );
+            ensure!(input.is_some() == work.effect.takes_input(), UNCONFIRMED);
             let context = Context {
                 qualification: &self.request,
                 activation: active,
@@ -178,6 +230,7 @@ impl WriterLink {
                     && record.body.effect.accepts(&reply.body),
                 UNCONFIRMED
             );
+            self.check()?;
             Ok(reply.body)
         })();
         self.failed |= result.is_err();
@@ -213,7 +266,22 @@ fn require_cgroup(fd: &OwnedFd, name: &str) -> Result<()> {
 
 fn require_empty(cgroup: &OwnedFd) -> Result<()> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let file = File::from(fs::openat(cgroup, c"cgroup.events", flags, Mode::empty())?);
+    ensure!(
+        fs::fstatfs(cgroup)?.f_type == libc::CGROUP2_SUPER_MAGIC,
+        UNCONFIRMED
+    );
+    let file = match fs::openat(cgroup, c"cgroup.events", flags, Mode::empty()) {
+        Ok(file) => File::from(file),
+        // A cgroup directory retained by our original descriptor can only
+        // be removed after the kernel has drained it. A disappearing events
+        // file alone is not proof.
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NODEV)
+            if fs::fstat(cgroup)?.st_nlink == 0 =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
     ensure!(
         fs::fstatfs(&file)?.f_type == libc::CGROUP2_SUPER_MAGIC,
         UNCONFIRMED

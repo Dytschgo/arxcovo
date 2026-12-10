@@ -22,6 +22,13 @@ const HEADROOM_PAGES: u64 = 64;
 
 pub(crate) struct VmStore {
     pub(super) db: Mutex<Connection>,
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    storage_admission: Mutex<()>,
     #[cfg_attr(
         not(all(windows, target_arch = "x86_64")),
         allow(dead_code, reason = "holds the opened database")
@@ -185,6 +192,13 @@ impl VmStore {
         }
         Ok(Self {
             db: Mutex::new(db),
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                target_pointer_width = "64",
+                any(target_env = "gnu", target_env = "musl")
+            ))]
+            storage_admission: Mutex::new(()),
             database_hold: database,
             lock_hold: lock,
         })
@@ -225,9 +239,30 @@ impl VmStore {
         }
         Ok(Self {
             db: Mutex::new(db),
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                target_pointer_width = "64",
+                any(target_env = "gnu", target_env = "musl")
+            ))]
+            storage_admission: Mutex::new(()),
             database_hold: database,
             lock_hold: lock,
         })
+    }
+
+    /// Acquire before taking the database lock. Storage can drain a writer
+    /// with admission barred and the database still available.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    pub(crate) fn storage_admission(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.storage_admission
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("installed storage admission unavailable"))
     }
 
     fn open_locked(

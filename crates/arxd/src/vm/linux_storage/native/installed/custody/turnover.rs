@@ -20,6 +20,16 @@ impl<T> Default for SessionSlot<T> {
 }
 
 impl<T> SessionSlot<T> {
+    pub(super) fn validate(&self, check: impl FnOnce(&T) -> Result<()>) -> Result<()> {
+        ensure!(!self.uncertain, UNCONFIRMED);
+        check(&self.current.as_ref().ok_or(UNCONFIRMED)?.1)
+    }
+
+    pub(super) fn current_mut(&mut self) -> Result<&mut T> {
+        ensure!(!self.uncertain, UNCONFIRMED);
+        Ok(&mut self.current.as_mut().ok_or(UNCONFIRMED)?.1)
+    }
+
     /// Hold this mutable session exclusion before taking any store lock.
     /// The lease publisher must repeat the open-attempt check in its atomic
     /// epoch transaction. The first activation is restart reconciliation.

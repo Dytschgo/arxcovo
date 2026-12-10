@@ -447,7 +447,7 @@ fn media_inc(file: &File, mnt: u64) -> Result<Id> {
         .finalize();
     h[..16].try_into().map_err(cu)
 }
-fn epoch_digest(ep: WriterEpoch) -> [u8; 32] {
+pub(in crate::vm::linux_storage) fn epoch_digest(ep: WriterEpoch) -> [u8; 32] {
     let d = Sha256::new().chain_update(b"arxcovo.linux.guest.writer_epoch.v1");
     d.chain_update(ep.binding)
         .chain_update(ep.number.to_le_bytes())

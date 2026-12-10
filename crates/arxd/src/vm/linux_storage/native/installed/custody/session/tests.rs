@@ -4,6 +4,8 @@
 use super::*;
 use crate::vm::linux_storage::{clone::writer::StorageWriter, native::sweep::fixture::Fixture};
 
+mod composed;
+
 #[test]
 fn gated_acquire_preserves_epoch_for_every_open_phase_including_quarantine() {
     let f = Fixture::new();
@@ -56,11 +58,16 @@ fn gated_acquire_preserves_epoch_for_every_open_phase_including_quarantine() {
 
     let stable = WriterBinding {
         identity: [9; 32],
-        epoch: prior,
+        epoch: next,
         journal: f.enrollment.journal_binding(),
         boot: f.enrollment.boot,
     };
     store.read_only(|db| stable.check(db)).unwrap();
+    let superseded = WriterBinding {
+        epoch: prior,
+        ..stable
+    };
+    assert!(store.read_only(|db| superseded.check(db)).is_err());
     store
         .transact(|db| {
             db.execute("UPDATE linux_test_writer_v1 SET boot_id=?1", [[2u8; 16]])?;

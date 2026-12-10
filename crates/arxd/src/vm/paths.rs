@@ -220,7 +220,8 @@ pub struct FileIdentity {
     pub file: [u8; 16],
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactPin {
     pub size: u64,
     pub sha256: [u8; 32],

@@ -25,7 +25,8 @@ use std::{
 const TAG: [u8; 8] = *b"ARXWRT01";
 const HEADER: usize = 160;
 pub(super) const MAX_BODY: usize = 4096;
-const CONTROL: usize = rustix::cmsg_space!(ScmCredentials(1), ScmRights(12));
+pub(super) const MAX_RIGHTS: usize = 16;
+const CONTROL: usize = rustix::cmsg_space!(ScmCredentials(1), ScmRights(MAX_RIGHTS));
 const QUALIFY: u8 = 1;
 const REQUEST: u8 = 1;
 const REPLY: u8 = 2;
@@ -170,14 +171,23 @@ pub(super) fn send_with_fd(
     fd: Option<BorrowedFd<'_>>,
     by: Instant,
 ) -> Result<()> {
-    let Some(fd) = fd else {
+    send_rights(socket, body, fd.as_slice(), by)
+}
+
+pub(super) fn send_rights(
+    socket: &impl AsFd,
+    body: &[u8],
+    fds: &[BorrowedFd<'_>],
+    by: Instant,
+) -> Result<()> {
+    if fds.is_empty() {
         return send_packet(socket, body, by);
-    };
-    let fds = [fd];
-    let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    }
+    ensure!(fds.len() <= MAX_RIGHTS, UNCONFIRMED);
+    let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_RIGHTS))];
     let mut ancillary = SendAncillaryBuffer::new(&mut storage);
     ensure!(
-        ancillary.push(SendAncillaryMessage::ScmRights(&fds)),
+        ancillary.push(SendAncillaryMessage::ScmRights(fds)),
         UNCONFIRMED
     );
     wait(socket, PollFlags::OUT, by)?;

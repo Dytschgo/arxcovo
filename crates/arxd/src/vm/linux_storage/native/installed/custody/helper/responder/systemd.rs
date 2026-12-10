@@ -1,0 +1,199 @@
+//! Bound systemd jobs and inspect their original kernel process identities.
+#![forbid(unsafe_code)]
+
+use super::super::{
+    manager::PeerRecord,
+    peer::{self, LivePeer},
+    require_cgroup,
+};
+use crate::{
+    service::owner_unix::{WriterManagerJob, writer_manager_systemctl},
+    vm::{
+        Id,
+        linux_storage::native::{installed::UNCONFIRMED, resolve_directory},
+    },
+};
+use anyhow::{Result, ensure};
+use rustix::{
+    fs::{self, FileType, Mode, OFlags},
+    process::Pid,
+};
+use std::{fs::File, os::fd::OwnedFd, path::Path, time::Instant};
+
+const EXECUTABLE: &str = "/usr/local/libexec/arxcovo/arxd";
+pub(super) const SERVICE_UNIT: &str = "arxd.service";
+
+pub(super) fn installed_executable() -> Result<OwnedFd> {
+    let parent = resolve_directory(Path::new("/usr/local/libexec/arxcovo"), true)
+        .map_err(|_| UNCONFIRMED)?;
+    let meta = fs::fstat(&parent)?;
+    ensure!(meta.st_uid == 0 && meta.st_mode & 0o022 == 0, UNCONFIRMED);
+    let exe = fs::openat(
+        &parent,
+        c"arxd",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?;
+    let here = fs::stat("/proc/self/exe")?;
+    let pinned = fs::fstat(&exe)?;
+    ensure!(
+        same_image(&here, &pinned) && std::env::current_exe()? == Path::new(EXECUTABLE),
+        UNCONFIRMED
+    );
+    Ok(exe)
+}
+
+fn same_image(a: &fs::Stat, b: &fs::Stat) -> bool {
+    (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+        && FileType::from_raw_mode(b.st_mode) == FileType::RegularFile
+        && b.st_uid == 0
+        && b.st_mode & 0o6022 == 0
+}
+
+pub(super) struct Unit {
+    active: String,
+    pub(super) pid: Option<Pid>,
+    pub(super) invocation: Id,
+    cgroup: String,
+}
+
+impl Unit {
+    pub(super) fn inactive(&self) -> bool {
+        self.active == "inactive" && self.pid.is_none() && self.cgroup.is_empty()
+    }
+
+    pub(super) fn open_cgroup(&self) -> Result<OwnedFd> {
+        ensure!(peer::valid_unit(&self.cgroup), UNCONFIRMED);
+        let path = format!("/sys/fs/cgroup{}", self.cgroup);
+        let fd = resolve_directory(Path::new(&path), true).map_err(|_| UNCONFIRMED)?;
+        require_cgroup(&fd, &self.cgroup)?;
+        Ok(fd)
+    }
+
+    pub(super) fn process(
+        &self,
+        peer: &LivePeer,
+        exe: &OwnedFd,
+        writer: Option<((u32, u32), u32)>,
+    ) -> Result<(PeerRecord, OwnedFd)> {
+        ensure!(
+            self.active == "active"
+                && self.pid == Some(peer.credentials.pid)
+                && self.invocation != [0; 16]
+                && peer::valid_unit(&self.cgroup),
+            UNCONFIRMED
+        );
+        let base = format!("/proc/{}", peer.credentials.pid.as_raw_nonzero());
+        let before = peer::start_ticks(&base)?;
+        let image: OwnedFd = File::open(format!("{base}/exe"))?.into();
+        let process = PeerRecord {
+            pid: peer.credentials.pid.as_raw_nonzero().get(),
+            start_ticks: before,
+            invocation: self.invocation,
+            observed_invocation: peer::read_invocation(File::open(format!("{base}/environ"))?)?,
+            cgroup: self.cgroup.clone(),
+        };
+        ensure!(
+            process.observed_invocation == self.invocation
+                && same_image(&fs::fstat(&image)?, &fs::fstat(exe)?)
+                && before == peer::start_ticks(&base)?,
+            UNCONFIRMED
+        );
+        peer.validate_record(&process, writer)?;
+        Ok((process, image))
+    }
+}
+
+pub(super) fn unit(name: &str, by: Instant) -> Result<Unit> {
+    let output = writer_manager_systemctl(WriterManagerJob::Observe, name, by)?;
+    parse_unit(&output, name)
+}
+
+fn parse_unit(bytes: &[u8], name: &str) -> Result<Unit> {
+    let text = std::str::from_utf8(bytes)?;
+    let field = |key: &str| {
+        let mut values = text
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .filter_map(|(found, value)| (found == key).then_some(value));
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
+    };
+    ensure!(
+        field("Id") == Some(name)
+            && field("LoadState") == Some("loaded")
+            && field("KillMode") == Some("control-group")
+            && (name == SERVICE_UNIT || field("Restart") == Some("no")),
+        UNCONFIRMED
+    );
+    let pid: i32 = field("MainPID").ok_or(UNCONFIRMED)?.parse()?;
+    let cgroup = field("ControlGroup").ok_or(UNCONFIRMED)?.to_owned();
+    let active = field("ActiveState").ok_or(UNCONFIRMED)?.to_owned();
+    let mut invocation = [0; 16];
+    let inv = field("InvocationID").ok_or(UNCONFIRMED)?;
+    if !inv.is_empty() {
+        hex::decode_to_slice(inv, &mut invocation)?;
+    }
+    ensure!(
+        pid >= 0
+            && (cgroup.is_empty()
+                || (peer::valid_unit(&cgroup)
+                    && Path::new(&cgroup)
+                        .file_name()
+                        .is_some_and(|unit| unit == name))),
+        UNCONFIRMED
+    );
+    Ok(Unit {
+        active,
+        pid: Pid::from_raw(pid),
+        invocation,
+        cgroup,
+    })
+}
+
+pub(super) fn stop(name: &str, by: Instant) -> Result<()> {
+    writer_manager_systemctl(WriterManagerJob::Stop, name, by)?;
+    let stopped = unit(name, by)?;
+    ensure!(
+        stopped.active == "inactive" && stopped.pid.is_none(),
+        UNCONFIRMED
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NAME: &str = "arxcovo-linux-test-writer-28327.service";
+    const LIVE: &str = concat!(
+        "Id=arxcovo-linux-test-writer-28327.service\n",
+        "LoadState=loaded\nActiveState=active\nMainPID=338\n",
+        "ControlGroup=/system.slice/arxcovo-linux-test-writer-28327.service\n",
+        "InvocationID=76dd95ad62794242a12a8cf3ba65cd11\n",
+        "KillMode=control-group\nRestart=no\n"
+    );
+
+    #[test]
+    fn systemd_launch_rejects_substituted_unit_and_unfenced_restarts() {
+        let unit = parse_unit(LIVE.as_bytes(), NAME).unwrap();
+        assert_eq!(unit.pid, Pid::from_raw(338));
+        assert_ne!(unit.invocation, [0; 16]);
+        assert!(!unit.inactive());
+        for (from, to) in [
+            ("Id=arxcovo", "Id=forged"),
+            ("LoadState=loaded", "LoadState=not-found"),
+            ("MainPID=338", "MainPID=-1"),
+            ("KillMode=control-group", "KillMode=process"),
+            ("Restart=no", "Restart=always"),
+            (
+                "ControlGroup=/system.slice/arxcovo",
+                "ControlGroup=/system.slice/other",
+            ),
+            ("InvocationID=76", "InvocationID=zz"),
+        ] {
+            assert!(parse_unit(LIVE.replace(from, to).as_bytes(), NAME).is_err());
+        }
+        assert!(parse_unit(format!("{LIVE}MainPID=338\n").as_bytes(), NAME).is_err());
+    }
+}

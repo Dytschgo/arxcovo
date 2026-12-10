@@ -132,6 +132,10 @@ impl<'a> GuestLedger<'a> {
         auth: &LedgerAuthority,
     ) -> std::result::Result<AttemptRecord, AdmissionError> {
         req.validate(auth).map_err(AdmissionError::Refused)?;
+        let _admission = self
+            .0
+            .storage_admission()
+            .map_err(|_| AdmissionError::Refused(Refusal::CleanupUnconfirmed))?;
         self.0
             .transact(|db| run_reserve(db, req, auth))
             .map_err(|_| AdmissionError::Refused(Refusal::Ledger))?

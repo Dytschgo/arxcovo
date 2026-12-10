@@ -12,17 +12,21 @@ use crate::vm::{
             ClaimScope, ObjectIdentity, Presence, StorageEffects, WriterCustody, WriterEpoch,
         },
         native::{
-            effects::NativeWriter, effects::owner_authority::contract::LeasePin,
-            installed::UNCONFIRMED, lease::GrantFacts, provisioning::PinnedEnrollment,
+            effects::{
+                NativeWriter, owner_authority::contract::LeasePin, prepare_create::Preparation,
+            },
+            installed::UNCONFIRMED,
+            lease::GrantFacts,
+            provisioning::PinnedEnrollment,
             qualification::MAX_PROBE_BYTES,
         },
-        preparation::PreparedStorage,
+        preparation::{PreparationPhase, PreparedStorage},
     },
 };
 use anyhow::{Result, ensure};
 use rustix::fs::{self, FileType, OFlags, SealFlags};
 use sha2::{Digest, Sha256};
-use std::{fs::File, os::fd::OwnedFd, os::unix::fs::FileExt};
+use std::{fs::File, os::fd::OwnedFd, os::unix::fs::FileExt, time::Instant};
 
 pub(super) struct NativeSession<'a> {
     writer: NativeWriter<'a>,
@@ -81,6 +85,7 @@ impl<'a> NativeSession<'a> {
         scope: ClaimScope,
         work: Work,
         mut descriptors: Vec<OwnedFd>,
+        by: Instant,
     ) -> Result<Reply> {
         work.effect.check(active)?;
         ensure!(
@@ -89,8 +94,7 @@ impl<'a> NativeSession<'a> {
                 && self.pin.assignment.scope == scope
                 && self.pin.assignment.allocation == Some(work.allocation)
                 && self.facts == work.grant
-                && descriptors.len()
-                    == usize::from(matches!(work.effect, Effect::WriteFlat { .. })),
+                && descriptors.len() == usize::from(work.effect.takes_input()),
             UNCONFIRMED
         );
         self.writer.check(self.epoch.binding)?;
@@ -98,27 +102,18 @@ impl<'a> NativeSession<'a> {
         if let Some(previous_boot) = active.previous_boot {
             self.writer.verify_previous_boot_recovery(previous_boot)?;
         }
-        if matches!(
-            work.effect,
-            Effect::StageFlat | Effect::PublishFlat { .. } | Effect::WriteFlat { .. }
-        ) {
-            ensure!(work.owner.is_none() && work.prepared.is_none(), UNCONFIRMED);
-        } else {
-            ensure!(
-                work.owner.is_some()
-                    && work.prepared.is_some()
-                        == matches!(work.effect, Effect::RemovePrepared { .. }),
-                UNCONFIRMED
-            );
-        }
         match work.effect {
             Effect::StageFlat => {
-                ensure!(self.staged.is_none(), UNCONFIRMED);
+                ensure!(
+                    self.staged.is_none() && work.owner.is_none() && work.prepared.is_none(),
+                    UNCONFIRMED
+                );
                 let (file, identity) = self.writer.stage_empty(scope)?;
                 self.staged = Some((file, identity));
                 Ok(Reply::Staged { object: identity.0 })
             }
             Effect::PublishFlat { object } => {
+                ensure!(work.owner.is_none() && work.prepared.is_none(), UNCONFIRMED);
                 let (file, identity) = self.staged.take().ok_or(UNCONFIRMED)?;
                 ensure!(identity.0 == object, UNCONFIRMED);
                 self.writer
@@ -130,19 +125,89 @@ impl<'a> NativeSession<'a> {
                 length,
                 sha256,
             } => {
-                ensure!(self.staged.is_none(), UNCONFIRMED);
+                ensure!(
+                    self.staged.is_none() && work.owner.is_none() && work.prepared.is_none(),
+                    UNCONFIRMED
+                );
                 let fd = descriptors.pop().ok_or(UNCONFIRMED)?;
                 let bytes = read_input(fd, length, sha256)?;
                 self.writer
                     .write(work.allocation, scope, ObjectIdentity(object), &bytes)?;
                 Ok(Reply::Complete)
             }
-            _ => self.recover(scope, work),
+            Effect::InspectPreparationRoot
+            | Effect::CreatePreparedSlot
+            | Effect::CreatePreparedLeaf { .. }
+            | Effect::FinishPrepared => self.prepare(scope, work, descriptors.pop(), by),
+            _ => self.dispose(scope, work),
         }
     }
 
-    fn recover(&mut self, scope: ClaimScope, work: Work) -> Result<Reply> {
-        ensure!(self.staged.is_none(), UNCONFIRMED);
+    fn prepare(
+        &self,
+        scope: ClaimScope,
+        work: Work,
+        input: Option<OwnedFd>,
+        by: Instant,
+    ) -> Result<Reply> {
+        ensure!(self.staged.is_none() && work.owner.is_none(), UNCONFIRMED);
+        let preparation = Preparation {
+            writer: &self.writer,
+            allocation: work.allocation,
+            scope,
+        };
+        if work.effect == Effect::InspectPreparationRoot {
+            ensure!(work.prepared.is_none(), UNCONFIRMED);
+            let (checkpoint, incarnation) = preparation.root()?;
+            return Ok(Reply::Member {
+                checkpoint,
+                incarnation,
+            });
+        }
+        let readback = work.prepared.ok_or(UNCONFIRMED)?;
+        ensure!(
+            matches!(readback.phase, PreparationPhase::InProgress)
+                && readback
+                    .members
+                    .last()
+                    .is_some_and(|item| item.0 == readback.target),
+            UNCONFIRMED
+        );
+        let (checkpoint, incarnation) = match work.effect {
+            Effect::CreatePreparedSlot => {
+                let [root] = readback.members.as_slice() else {
+                    return Err(UNCONFIRMED.into());
+                };
+                preparation.create_slot(*root)?
+            }
+            Effect::CreatePreparedLeaf {
+                role,
+                length,
+                sha256,
+            } => {
+                ensure!(length <= self.facts.peak.charged_bytes, UNCONFIRMED);
+                let file = sealed_input(input.ok_or(UNCONFIRMED)?, length)?;
+                check_digest(&file, length, sha256, by)?;
+                preparation.create_leaf(&readback.members, role, &file, length, by)?
+            }
+            Effect::FinishPrepared => {
+                preparation.finish(&readback.members)?;
+                return Ok(Reply::Complete);
+            }
+            _ => return Err(UNCONFIRMED.into()),
+        };
+        Ok(Reply::Member {
+            checkpoint,
+            incarnation,
+        })
+    }
+
+    fn dispose(&mut self, scope: ClaimScope, work: Work) -> Result<Reply> {
+        ensure!(
+            self.staged.is_none()
+                && work.prepared.is_some() == matches!(work.effect, Effect::RemovePrepared { .. }),
+            UNCONFIRMED
+        );
         let allocation = work.allocation;
         let owner = work.owner.ok_or(UNCONFIRMED)?;
         self.writer
@@ -230,6 +295,15 @@ impl<'a> NativeSession<'a> {
 
 fn read_input(fd: OwnedFd, length: u64, digest: [u8; 32]) -> Result<Vec<u8>> {
     ensure!((1..=MAX_PROBE_BYTES).contains(&length), UNCONFIRMED);
+    let file = sealed_input(fd, length)?;
+    let mut bytes = vec![0; usize::try_from(length)?];
+    file.read_exact_at(&mut bytes, 0)?;
+    let actual: [u8; 32] = Sha256::digest(&bytes).into();
+    ensure!(actual == digest, UNCONFIRMED);
+    Ok(bytes)
+}
+
+fn sealed_input(fd: OwnedFd, length: u64) -> Result<File> {
     let stat = fs::fstat(&fd)?;
     let flags = fs::fcntl_getfl(&fd)?;
     let immutable = SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL;
@@ -240,9 +314,21 @@ fn read_input(fd: OwnedFd, length: u64, digest: [u8; 32]) -> Result<Vec<u8>> {
             && fs::fcntl_get_seals(&fd)?.contains(immutable),
         UNCONFIRMED
     );
-    let mut bytes = vec![0; usize::try_from(length)?];
-    File::from(fd).read_exact_at(&mut bytes, 0)?;
-    let actual: [u8; 32] = Sha256::digest(&bytes).into();
-    ensure!(actual == digest, UNCONFIRMED);
-    Ok(bytes)
+    Ok(File::from(fd))
+}
+
+fn check_digest(file: &File, length: u64, expected: [u8; 32], by: Instant) -> Result<()> {
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 65_536];
+    let mut offset = 0;
+    while offset < length {
+        ensure!(Instant::now() < by, UNCONFIRMED);
+        let count = usize::try_from((length - offset).min(65_536))?;
+        file.read_exact_at(&mut buffer[..count], offset)?;
+        hash.update(&buffer[..count]);
+        offset += u64::try_from(count)?;
+    }
+    let actual: [u8; 32] = hash.finalize().into();
+    ensure!(actual == expected && Instant::now() < by, UNCONFIRMED);
+    Ok(())
 }

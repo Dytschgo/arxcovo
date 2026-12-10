@@ -341,7 +341,8 @@ pub(crate) mod cluster_build;
 #[must_use]
 #[doc(hidden)]
 pub fn linux_test_private_entry(args: &[std::ffi::OsString]) -> Option<i32> {
-    if let Some(status) = crate::vm::linux_storage::native::installed::writer_entry(args) {
+    use crate::vm::linux_storage::native::installed::{manager_entry, writer_entry};
+    if let Some(status) = manager_entry(args).or_else(|| writer_entry(args)) {
         return Some(status);
     }
     if args

@@ -20,14 +20,14 @@ pub(crate) use pins::{
 
 use self::{
     descriptors::{Held, ObservedRoles},
-    session::{WriterBinding, serve},
+    session::{ProbeCall, PublishedWriter, serve},
 };
 use super::{
     AllocatorIssuer, Closed, EnforcedGroupQuota, ProfilePins, StorageFactory, TrimPolicy,
     UNCONFIRMED, require_view,
 };
 use crate::{store::vm::VmStore, vm::Id};
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use rusqlite::Connection;
 use std::{
     os::fd::{AsFd, OwnedFd},
@@ -52,25 +52,32 @@ pub(crate) struct ManagerStorageRoles {
     pub(crate) writer_manager: OwnedFd,
 }
 
-pub(crate) use helper::writer_entry;
+pub(crate) use helper::{manager_entry, writer_entry};
 pub(in crate::vm::linux_storage) use recovery::RecoveryJournal;
 
 impl HostStorageProducers {
     pub(crate) const fn stock() -> Option<(ManagerStorageRoles, Self)> {
         None
     }
+
+    /// Step 3e installs the helper-local allocator and trim observation
+    /// providers. This entry has no supervisor or manager socket.
+    pub(super) const fn stock_writer() -> Option<Self> {
+        None
+    }
 }
 
 pub(crate) struct InstalledStorageCustody {
-    pending: Mutex<Option<Held>>,
+    pending: Mutex<Option<(Held, OwnedFd)>>,
     bound: OnceLock<Bound>,
     descriptors: Weak<ObservedRoles>,
     endpoint: [u8; 32],
 }
 
 struct Bound {
-    writer: WriterBinding,
+    writer: PublishedWriter,
     store: Arc<VmStore>,
+    requests: mpsc::SyncSender<ProbeCall>,
 }
 
 impl InstalledStorageCustody {
@@ -82,7 +89,9 @@ impl InstalledStorageCustody {
         activation: Option<(ManagerStorageRoles, HostStorageProducers)>,
     ) -> Result<Self, Closed> {
         let (roles, producers) = activation.ok_or(Closed::AllocatorUnavailable)?;
-        let held = Held::open(profile, names, roles, pins, producers)?;
+        rustix::io::fcntl_setfd(&roles.writer_manager, rustix::io::FdFlags::CLOEXEC)
+            .map_err(|_| Closed::Roles)?;
+        let held = Held::open(profile, names, roles.descriptors, pins, producers)?;
         held.qualify_volume()?;
         let factory = StorageFactory::open(
             held.descriptors.roles.profile(),
@@ -105,7 +114,7 @@ impl InstalledStorageCustody {
             .endpoint;
         Ok(Self {
             descriptors: Arc::downgrade(&held.descriptors),
-            pending: Mutex::new(Some(held)),
+            pending: Mutex::new(Some((held, roles.writer_manager))),
             bound: OnceLock::new(),
             endpoint,
         })
@@ -121,34 +130,50 @@ impl InstalledStorageCustody {
         store: Arc<VmStore>,
         journal: Option<Box<dyn RecoveryJournal>>,
     ) -> Result<()> {
-        let held = self
+        let (held, manager) = self
             .pending
             .lock()
             .map_err(|_| UNCONFIRMED)?
             .take()
             .ok_or(UNCONFIRMED)?;
         let (ready, startup) = mpsc::sync_channel(1);
+        let (requests, queue) = mpsc::sync_channel(1);
+        let writer = PublishedWriter::default();
+        let worker_writer = writer.clone();
         let by = Instant::now() + TIMEOUT;
         let worker_store = Arc::clone(&store);
         std::thread::Builder::new()
             .name("arx-storage-custody".into())
             .spawn(move || {
-                serve(&held, &worker_store, journal.as_deref(), &ready, by);
+                serve(
+                    &held,
+                    manager,
+                    &worker_store,
+                    journal.as_deref(),
+                    (&ready, &queue, &worker_writer),
+                    by,
+                );
             })?;
-        let binding = startup
+        startup
             .recv_timeout(by.saturating_duration_since(Instant::now()))
             .map_err(|_| UNCONFIRMED)??;
         self.bound
             .set(Bound {
-                writer: binding,
+                writer,
                 store,
+                requests,
             })
             .map_err(|_| UNCONFIRMED)?;
         Ok(())
     }
 
     pub(crate) fn writer_identity(&self) -> Option<[u8; 32]> {
-        self.bound.get().map(|bound| bound.writer.identity)
+        self.bound
+            .get()?
+            .writer
+            .get()
+            .ok()
+            .map(|binding| binding.identity)
     }
 
     pub(crate) fn writer_epoch_id(&self) -> Option<Id> {
@@ -167,10 +192,11 @@ impl InstalledStorageCustody {
     ) -> Result<([u8; 32], [u8; 32], Option<u64>)> {
         let by = Instant::now() + TIMEOUT;
         if let Some(bound) = self.bound.get() {
+            let binding = bound.writer.get()?;
             if let Some(db) = db {
-                bound.writer.check(db)?;
+                binding.check(db)?;
             } else {
-                bound.store.read_only(|db| bound.writer.check(db))?;
+                bound.store.read_only(|db| binding.check(db))?;
             }
         } else if self.pending.lock().map_err(|_| UNCONFIRMED)?.is_none() {
             return Err(UNCONFIRMED.into());
@@ -182,8 +208,21 @@ impl InstalledStorageCustody {
         Ok((sample.mount, sample.endpoint, sample.free))
     }
 
-    pub(crate) fn probe(&self, _bytes: u64, _objects: u64) -> Result<()> {
-        self.bound.get().ok_or(UNCONFIRMED)?;
-        Err(anyhow!("storage probe custody unavailable"))
+    pub(crate) fn probe(&self, bytes: u64, objects: u64) -> Result<()> {
+        let bound = self.bound.get().ok_or(UNCONFIRMED)?;
+        let (done, reply) = mpsc::sync_channel(1);
+        let by = Instant::now() + TIMEOUT;
+        bound
+            .requests
+            .try_send(ProbeCall {
+                bytes,
+                objects,
+                by,
+                done,
+            })
+            .map_err(|_| UNCONFIRMED)?;
+        reply
+            .recv_timeout(by.saturating_duration_since(Instant::now()))
+            .map_err(|_| UNCONFIRMED)?
     }
 }

@@ -49,6 +49,29 @@ impl Drop for FrameUse<'_> {
 }
 
 impl LocalJournal {
+    pub(super) fn begin_activation(
+        &self,
+        active: Activation,
+        by: Instant,
+    ) -> Result<FrameUse<'_>, Denied> {
+        if self.readback.get().is_some()
+            || self.last_sequence.get() != 1
+            || self.quota.borrow().is_none()
+            || Instant::now() >= by
+            || active.epoch != self.epoch.number
+            || (active.lease, active.generation) != (self.pin.lease, self.pin.generation)
+        {
+            return Err(UNCONFIRMED);
+        }
+        self.readback.set(Some(Readback {
+            owner: None,
+            unlink: None,
+            prior: active.previous_boot,
+            by,
+        }));
+        Ok(FrameUse(self))
+    }
+
     pub(super) const fn new(
         pin: &LeasePin,
         facts: GrantFacts,

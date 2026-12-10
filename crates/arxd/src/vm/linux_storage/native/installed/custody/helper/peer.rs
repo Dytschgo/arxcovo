@@ -1,7 +1,7 @@
 //! Kernel observation of a manager-enrolled writer peer.
 #![forbid(unsafe_code)]
 
-use super::PeerEnrollment;
+use super::{PeerEnrollment, manager::PeerRecord};
 use crate::vm::linux_storage::native::{installed::UNCONFIRMED, provisioning::kernel_text};
 use anyhow::{Result, ensure};
 use rustix::{
@@ -42,6 +42,25 @@ fn credential_ids(credentials: UCred, owner: (u32, u32)) -> bool {
 }
 
 impl LivePeer {
+    pub(super) fn validate_record(
+        &self,
+        record: &PeerRecord,
+        writer: Option<((u32, u32), u32)>,
+    ) -> Result<()> {
+        let (owner, scope) = writer.map_or(((0, 0), None), |(owner, gid)| (owner, Some(gid)));
+        ensure!(
+            record.pid == self.credentials.pid.as_raw_nonzero().get()
+                && credential_ids(self.credentials, owner)
+                && valid_unit(&record.cgroup),
+            UNCONFIRMED
+        );
+        let base = format!("/proc/{}", record.pid);
+        self.check()?;
+        require_task_roster(&base, &format!("0::{}\n", record.cgroup), owner, scope)?;
+        ensure!(start_ticks(&base)? == record.start_ticks, UNCONFIRMED);
+        self.check()
+    }
+
     pub(super) fn authenticate(
         socket: &impl AsFd,
         pins: &PeerEnrollment,
@@ -80,18 +99,7 @@ impl LivePeer {
                 && enrolled.st_mode & 0o6022 == 0,
             UNCONFIRMED
         );
-        let threads = thread_ids(&base)?;
-        for thread in &threads {
-            let path = format!("{base}/task/{thread}");
-            let status = proc_text(&format!("{path}/status"))?;
-            ensure!(
-                scope_gid.map_or_else(
-                    || supervisor_credentials(&status),
-                    |gid| writer_credentials(&status, owner, gid),
-                ) && proc_text(&format!("{path}/cgroup"))? == cgroup,
-                UNCONFIRMED
-            );
-        }
+        require_task_roster(&base, &cgroup, owner, scope_gid)?;
         let expected = Binding {
             start_ticks: pins.start_ticks,
             cgroup: &cgroup,
@@ -104,10 +112,7 @@ impl LivePeer {
             invocation: seen_invocation,
             image: (actual.st_dev, actual.st_ino),
         };
-        ensure!(
-            thread_ids(&base)? == threads && expected == observed,
-            UNCONFIRMED
-        );
+        ensure!(expected == observed, UNCONFIRMED);
         live.check()?;
         Ok(live)
     }
@@ -131,7 +136,29 @@ impl LivePeer {
     }
 }
 
-fn valid_unit(path: &str) -> bool {
+fn require_task_roster(
+    base: &str,
+    cgroup: &str,
+    owner: (u32, u32),
+    scope_gid: Option<u32>,
+) -> Result<()> {
+    let threads = thread_ids(base)?;
+    for thread in &threads {
+        let path = format!("{base}/task/{thread}");
+        let status = proc_text(&format!("{path}/status"))?;
+        ensure!(
+            scope_gid.map_or_else(
+                || supervisor_credentials(&status),
+                |gid| writer_credentials(&status, owner, gid),
+            ) && proc_text(&format!("{path}/cgroup"))? == cgroup,
+            UNCONFIRMED
+        );
+    }
+    ensure!(thread_ids(base)? == threads, UNCONFIRMED);
+    Ok(())
+}
+
+pub(super) fn valid_unit(path: &str) -> bool {
     let Some(path) = path.strip_prefix('/') else {
         return false;
     };
@@ -149,7 +176,7 @@ fn proc_text(path: &str) -> Result<String> {
     kernel_text(path, libc::PROC_SUPER_MAGIC, PROC_MAX).map_err(|_| UNCONFIRMED.into())
 }
 
-fn start_ticks(base: &str) -> Result<u64> {
+pub(super) fn start_ticks(base: &str) -> Result<u64> {
     proc_text(&format!("{base}/stat"))?
         .rsplit_once(')')
         .and_then(|(_, fields)| fields.split_ascii_whitespace().nth(19))
@@ -157,7 +184,7 @@ fn start_ticks(base: &str) -> Result<u64> {
         .ok_or_else(|| UNCONFIRMED.into())
 }
 
-fn read_invocation(file: File) -> Result<[u8; 16]> {
+pub(super) fn read_invocation(file: File) -> Result<[u8; 16]> {
     ensure!(
         fstatfs(file.as_fd())?.f_type == libc::PROC_SUPER_MAGIC,
         UNCONFIRMED

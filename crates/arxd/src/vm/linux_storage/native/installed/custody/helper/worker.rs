@@ -7,6 +7,7 @@ use super::{
     manager::{self, PeerRecord, ScopeRecord},
     operations::{NativeSession, NativeStart},
     peer::{LivePeer, current_writer},
+    resource::{self, Ticket},
     wire,
 };
 use crate::vm::{
@@ -24,10 +25,9 @@ use anyhow::{Result, ensure};
 use rustix::{
     event::PollFlags,
     fs::{self, Mode, OFlags},
-    io::{FdFlags, fcntl_setfd},
     net::{AddressFamily, RecvFlags, SocketFlags, SocketType, connect, recv, socket_with, sockopt},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::{CString, OsString},
     os::fd::{AsFd, OwnedFd},
@@ -37,19 +37,19 @@ use std::{
 const ENTRY: &str = "linux-test-writer-helper";
 const STARTUP: Duration = Duration::from_secs(5);
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Bootstrap {
-    version: u8,
-    challenge: Id,
-    helper: Id,
-    owner: (u32, u32),
-    scope: ScopeRecord,
-    supervisor: PeerRecord,
-    workspace: (u64, (u32, u32), u64),
-    anchor: String,
-    runtime: Option<String>,
-    activation: Option<Activation>,
+pub(super) struct Bootstrap {
+    pub(super) version: u8,
+    pub(super) challenge: Id,
+    pub(super) helper: Id,
+    pub(super) owner: (u32, u32),
+    pub(super) scope: ScopeRecord,
+    pub(super) supervisor: PeerRecord,
+    pub(super) workspace: (u64, (u32, u32), u64),
+    pub(super) anchor: String,
+    pub(super) runtime: Option<String>,
+    pub(super) activation: Option<Activation>,
 }
 
 pub(crate) fn writer_entry(args: &[OsString]) -> Option<i32> {
@@ -66,10 +66,17 @@ pub(crate) fn writer_entry(args: &[OsString]) -> Option<i32> {
 fn run() -> Result<()> {
     // This precedes even the manager enrollment socket.
     let (owner, scope_gid) = current_writer()?;
-    let startup = std::io::stdin();
-    let startup = startup.as_fd();
+    let mut selected = [0; 16];
+    hex::decode_to_slice(std::env::var("ARXCOVO_WRITER_SCOPE")?, &mut selected)?;
+    let startup = socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )?;
+    sockopt::set_socket_passcred(&startup, true)?;
+    connect(&startup, &manager::bootstrap_address(selected)?)?;
     let manager = manager::root_peer(&startup)?;
-    fcntl_setfd(startup, FdFlags::CLOEXEC)?;
     let by = Instant::now() + STARTUP;
     let (boot, mut fds): (Bootstrap, _) = manager::receive_record(&startup, &manager, 5, by)?;
     let scope: ClaimScope = boot.scope.into();
@@ -77,6 +84,7 @@ fn run() -> Result<()> {
     ensure!(
         boot.version == 1
             && owner == boot.owner
+            && scope.id == selected
             && scope_gid == scope.gid
             && boot.helper != [0; 16]
             && invocation == hex::encode(boot.helper),
@@ -118,42 +126,67 @@ fn run() -> Result<()> {
         ensure!(roles.check()? == anchor, UNCONFIRMED);
         Ok(())
     })?;
-    if let Some(activation) = boot.activation {
-        // Step 3e supplies the live local volume, allocator and ARXQ
-        // producers needed to open a NativeSession inside this process.
-        return serve_effects(
-            &socket,
-            &service,
-            &roles,
-            Context {
-                qualification: &qualification,
-                activation,
-            },
-            None,
-        );
-    }
-    // Stay alive through the supervisor's final pidfd check. Until a
-    // committed lease is activated this connection can only be closed.
-    wire::wait(&socket, PollFlags::IN, by)?;
-    let mut byte = [0; 1];
-    let (count, _) = recv(&socket, &mut byte, RecvFlags::DONTWAIT)?;
-    ensure!(count == 0, UNCONFIRMED);
-    Ok(())
+    let (ticket, fds): (Ticket, _) = manager::receive_record(&startup, &manager, 13, by)?;
+    ensure!(
+        boot.activation
+            .map_or(ticket.activation.previous_boot.is_none(), |expected| ticket
+                .activation
+                == expected),
+        UNCONFIRMED
+    );
+    resource::serve(
+        ticket,
+        fds,
+        &socket,
+        &service,
+        &roles,
+        Context {
+            qualification: &qualification,
+            activation: ticket.activation,
+        },
+        by,
+    )
 }
 
-fn serve_effects(
+pub(super) fn serve_effects(
     socket: &OwnedFd,
     service: &LivePeer,
     roles: &NamedRoles,
     context: Context<'_>,
-    mut provisioned: Option<NativeStart<'_>>,
+    provisioned: &NativeStart<'_>,
+    startup_deadline: Instant,
 ) -> Result<()> {
     context.activation.validate()?;
-    let journal = provisioned.as_ref().map(|input| input.journal);
-    let mut native = None;
+    let journal = provisioned.journal;
+    let mut native = {
+        let _frame = journal.begin_activation(context.activation, startup_deadline)?;
+        NativeSession::open(provisioned, context.activation, roles.scope)?
+    };
+    serve_frames(
+        socket,
+        service,
+        context,
+        startup_deadline,
+        |request, fds, by| {
+            ensure!(roles.check()? == context.qualification.anchor, UNCONFIRMED);
+            let _frame = journal.begin(context.activation, request.sequence, &request.body, by)?;
+            native.perform(context.activation, roles.scope, request.body, fds, by)
+        },
+    )
+}
+
+pub(super) fn serve_frames(
+    socket: &OwnedFd,
+    service: &LivePeer,
+    context: Context<'_>,
+    startup_deadline: Instant,
+    mut perform: impl FnMut(Record<Work>, Vec<OwnedFd>, Instant) -> Result<Reply>,
+) -> Result<()> {
+    service.check()?;
+    wire::send_packet(socket, &context.ready()?, startup_deadline)?;
     let mut sequence = Sequence::qualified();
     loop {
-        let by = Instant::now() + STARTUP;
+        let by = Instant::now() + Duration::from_hours(24);
         wire::wait(socket, PollFlags::IN, by)?;
         let mut byte = [0; 1];
         let (count, _) = recv(socket, &mut byte, RecvFlags::PEEK | RecvFlags::DONTWAIT)?;
@@ -164,36 +197,18 @@ fn serve_effects(
             context.receive(socket, service, false, sequence.next()?, by)?;
         let op_by = Instant::now() + effect_wire::remaining(request.deadline)?;
         ensure!(
-            request.operation == request.body.effect.opcode(),
+            request.operation == request.body.effect.opcode()
+                && fds.len() == usize::from(request.body.effect.takes_input()),
             UNCONFIRMED
         );
         request.body.effect.check(context.activation)?;
-        ensure!(roles.check()? == context.qualification.anchor, UNCONFIRMED);
-        let result = (|| -> Result<Reply> {
-            let _frame = journal.ok_or(UNCONFIRMED)?.begin(
-                context.activation,
-                request.sequence,
-                &request.body,
-                op_by,
-            )?;
-            if let Some(input) = provisioned.take() {
-                native = Some(NativeSession::open(
-                    &input,
-                    context.activation,
-                    roles.scope,
-                )?);
-            }
-            native.as_mut().ok_or(UNCONFIRMED)?.perform(
-                context.activation,
-                roles.scope,
-                request.body,
-                fds,
-            )
-        })();
+        let (sequence, operation, deadline) =
+            (request.sequence, request.operation, request.deadline);
+        let result = perform(request, fds, op_by);
         let reply = Record {
-            sequence: request.sequence,
-            operation: request.operation,
-            deadline: request.deadline,
+            sequence,
+            operation,
+            deadline,
             body: result.unwrap_or(Reply::Refused),
         };
         service.check()?;
@@ -239,16 +254,26 @@ impl Named {
     }
 }
 
-struct NamedRoles {
+pub(super) struct NamedRoles {
     owner: (u32, u32),
     workspace: OwnedFd,
     workspace_pin: DirectoryIdentity,
     anchor: Named,
     runtime: Option<Named>,
-    scope: ClaimScope,
+    pub(super) scope: ClaimScope,
 }
 
 impl NamedRoles {
+    pub(super) fn names(&self) -> Result<(&str, Option<&str>)> {
+        Ok((
+            self.anchor.name.to_str()?,
+            self.runtime
+                .as_ref()
+                .map(|dir| dir.name.to_str())
+                .transpose()?,
+        ))
+    }
+
     fn check(&self) -> Result<DirectoryIdentity> {
         let workspace = pinned_directory(&self.workspace)?;
         ensure!(workspace == self.workspace_pin, UNCONFIRMED);

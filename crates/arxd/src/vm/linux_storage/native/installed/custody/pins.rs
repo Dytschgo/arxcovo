@@ -4,6 +4,8 @@
 use crate::vm::{Id, paths::ArtifactPin};
 use std::path::PathBuf;
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StageCustodyPins {
     pub(crate) workspace_path: PathBuf,
     pub(crate) outer_path: PathBuf,
@@ -25,6 +27,8 @@ pub(crate) struct StageCustodyPins {
     pub(crate) trim: TrimPins,
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct OuterPins {
     pub(crate) tree: u64,
     pub(crate) uuid: Id,
@@ -36,11 +40,15 @@ pub(crate) struct OuterPins {
     pub(crate) pending_metadata: u64,
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DirectoryPins {
     pub(crate) path: PathBuf,
     pub(crate) identity: (u64, (u32, u32), u64),
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct BackingPins {
     pub(crate) leaf: String,
     pub(crate) inode: u64,
@@ -48,6 +56,8 @@ pub(crate) struct BackingPins {
     pub(crate) incarnation: Id,
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ProbePins {
     pub(crate) scope: (Id, u32, Id, u64, u64),
     pub(crate) claim_bytes: u64,
@@ -55,6 +65,8 @@ pub(crate) struct ProbePins {
     pub(crate) over_budget_bytes: u64,
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct TrimPins {
     pub(crate) mount_unit: String,
     pub(crate) unit_sha256: [u8; 32],
