@@ -226,6 +226,12 @@ fn dedicated_mode_still_refuses_a_shared_owner_and_supervisor() {
 #[test]
 fn restricted_child_groups_must_match_the_captured_parent_masks() {
     use windows_sys::Win32::System::SystemServices::*;
+
+    // Win32 requires DWORD alignment for ACL buffers.
+    #[repr(C, align(4))]
+    struct AlignedAcl(ACL);
+    const _: () = assert!(align_of::<AlignedAcl>() >= align_of::<u32>());
+
     let users = LocalSid::parse("S-1-5-32-545").unwrap();
     let interactive = LocalSid::parse("S-1-5-4").unwrap();
     let other = LocalSid::parse("S-1-5-11").unwrap();
@@ -288,25 +294,25 @@ fn restricted_child_groups_must_match_the_captured_parent_masks() {
     // A malformed ACL whose AceCount exceeds its AclSize makes Win32 GetAce
     // fail cleanly with an OS error, which must propagate as Err (I/O /
     // Indeterminate) rather than Ok(false) (Mismatch / Confirmed).
-    let mut malformed = ACL {
+    let mut malformed = AlignedAcl(ACL {
         AclRevision: u8::try_from(ACL_REVISION).unwrap(),
         Sbz1: 0,
         AclSize: u16::try_from(size_of::<ACL>()).unwrap(),
         AceCount: 0,
         Sbz2: 0,
-    };
+    });
     assert_ne!(
         unsafe {
             InitializeAcl(
-                &raw mut malformed,
+                &raw mut malformed.0,
                 u32::try_from(size_of::<ACL>()).unwrap(),
                 ACL_REVISION,
             )
         },
         0
     );
-    malformed.AceCount = 1;
-    let ace_err = unsafe { vm_acl::matches_typed(&raw const malformed, &expected_acl) }
+    malformed.0.AceCount = 1;
+    let ace_err = unsafe { vm_acl::matches_typed(&raw const malformed.0, &expected_acl) }
         .expect_err("GetAce must fail when AceCount exceeds AclSize");
     assert_eq!(
         TokenCheckError::Io(ace_err).into_invalidation(),
