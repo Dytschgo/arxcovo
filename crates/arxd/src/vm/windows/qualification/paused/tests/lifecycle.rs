@@ -39,7 +39,7 @@ async fn exact_recipe_and_qmp_pause_require_custody_and_settle() {
     );
     assert_eq!(host.written.borrow().as_slice(),
         b"{\"execute\":\"qmp_capabilities\",\"id\":1}\r\n{\"execute\":\"query-status\",\"id\":2}\r\n");
-    assert!(!host.charge_retained);
+    assert!(!host.release.charge_retained);
 }
 
 #[tokio::test]
@@ -56,7 +56,7 @@ async fn missing_contract_and_claim_refuse_before_create() {
             _ => vec![Step::ProveContract, Step::Claim],
         };
         assert_eq!(host.steps(), expected);
-        assert!(!host.charge_retained);
+        assert!(!host.release.charge_retained);
     }
 }
 
@@ -77,7 +77,7 @@ async fn failed_creation_assignment_or_resume_stops_without_qmp() {
         );
         assert_eq!(host.steps().contains(&Step::Resume), step == Step::Resume);
         assert!(host.written.borrow().is_empty());
-        assert!(!host.charge_retained);
+        assert!(!host.release.charge_retained);
     }
 }
 
@@ -136,7 +136,10 @@ async fn cancellation_before_claim_and_after_resume_suppresses_qmp() {
     assert!(cancelled.steps().is_empty());
 
     let mut after_resume = Fake {
-        cancel_on_resume: true,
+        qmp: FakeQmp {
+            cancel_on_resume: true,
+            ..FakeQmp::default()
+        },
         ..Fake::default()
     };
     assert_eq!(
@@ -160,7 +163,10 @@ async fn missing_or_late_release_proof_keeps_the_slot_charged() {
         Stop::Late,
     ] {
         let mut host = Fake {
-            stop,
+            release: FakeRelease {
+                stop,
+                ..FakeRelease::default()
+            },
             ..Fake::default()
         };
         assert_eq!(
@@ -168,12 +174,15 @@ async fn missing_or_late_release_proof_keeps_the_slot_charged() {
             StopDisposition::ChargedQuarantine
         );
         assert!(!host.steps().contains(&Step::Reopen));
-        assert!(host.charge_retained);
+        assert!(host.release.charge_retained);
     }
     for (reopen, late_reopen) in [(false, false), (true, true)] {
         let mut host = Fake {
-            reopen,
-            late_reopen,
+            release: FakeRelease {
+                reopen,
+                late_reopen,
+                ..FakeRelease::default()
+            },
             ..Fake::default()
         };
         assert_eq!(
@@ -181,7 +190,7 @@ async fn missing_or_late_release_proof_keeps_the_slot_charged() {
             StopDisposition::ChargedQuarantine
         );
         assert!(host.steps().contains(&Step::Reopen));
-        assert!(host.charge_retained);
+        assert!(host.release.charge_retained);
     }
 }
 
@@ -219,7 +228,7 @@ async fn timely_settlement_releases_the_charge_after_live_deadlines() {
             host.steps()
                 .ends_with(&[Step::Stop, Step::Reopen, Step::Settle])
         );
-        assert!(!host.charge_retained);
+        assert!(!host.release.charge_retained);
         assert_eq!(host.live_calls.get(), 9);
     }
 }
@@ -259,7 +268,7 @@ async fn dropping_pending_trial_stops_and_quarantines_every_charged_phase() {
         } else {
             assert!(before_settle.ends_with(&[last_before_stop, Step::Stop]));
         }
-        assert!(host.charge_retained, "{stall_at:?}");
+        assert!(host.release.charge_retained, "{stall_at:?}");
     }
 }
 
@@ -287,6 +296,6 @@ async fn cancellation_during_a_pending_claim_or_proof_settles_release() {
             host.steps()
                 .ends_with(&[step, Step::Stop, Step::Reopen, Step::Settle])
         );
-        assert!(!host.charge_retained);
+        assert!(!host.release.charge_retained);
     }
 }

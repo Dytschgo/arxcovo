@@ -145,8 +145,11 @@ async fn acknowledgement_cannot_cure_late_stdio_write() {
         let mut host = Fake {
             reader_override: RefCell::new(Some(Box::new(client))),
             late_write_at: Some(write),
-            query_accelerator: true,
-            capture_refusal: true,
+            qmp: FakeQmp {
+                query_accelerator: true,
+                capture_refusal: true,
+                ..FakeQmp::default()
+            },
             pre_stop_exit: (write == 3).then_some(42),
             ..Fake::default()
         };
@@ -201,8 +204,11 @@ async fn child_exit_at_either_accelerator_liveness_gate_names_the_gate_and_snaps
         drop(peer);
         let mut host = Fake {
             reader_override: RefCell::new(Some(Box::new(client))),
-            query_accelerator: true,
-            capture_refusal: true,
+            qmp: FakeQmp {
+                query_accelerator: true,
+                capture_refusal: true,
+                ..FakeQmp::default()
+            },
             pre_stop_exit: Some(3_221_225_477),
             child_exit_at: Some(gate),
             ..Fake::default()
@@ -283,7 +289,10 @@ async fn paused_accelerator_report_preserves_schema_and_payload_refusals() {
         drop(peer);
         let mut host = Fake {
             reader_override: RefCell::new(Some(Box::new(client))),
-            query_accelerator: true,
+            qmp: FakeQmp {
+                query_accelerator: true,
+                ..FakeQmp::default()
+            },
             ..Fake::default()
         };
         let result = Box::pin(host.run()).await;

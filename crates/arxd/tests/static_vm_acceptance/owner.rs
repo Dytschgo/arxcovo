@@ -527,73 +527,9 @@ async fn catalog(client: &Client, plan: &StaticPlan) -> Result<(Vec<Value>, Stri
 }
 
 async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Value]) -> Result<()> {
+    let vm = verify_enrolled_vm(accept, plan, entries).await?;
+    let (origin, ca_der, first_start_op) = start_static_vm(accept, plan, &vm).await?;
     let vm_hex = &plan.static_vm.vm_id;
-    let enrolled = rpc(accept.client, "static_vm_get", json!({"vm_id":vm_hex})).await?;
-    let static_vm_id = id(&enrolled, "vm_id")?;
-    let template = &enrolled["provenance"]["template_id"];
-    check(
-        enrolled["vm_id"] == *vm_hex
-            && enrolled["state"] == "stopped"
-            && enrolled["kind"] == "static"
-            && enrolled["name"] == plan.static_vm.name
-            && enrolled["provenance"]["recipe_digest"] == plan.static_vm.recipe_sha256
-            && opaque(template, 32).is_some()
-            && entries.iter().any(|entry| {
-                entry["state"] == "sealed"
-                    && entry["template_id"] == *template
-                    && entry["recipe_id"] == plan.static_vm.recipe_id
-            }),
-        "enrolled_static_vm",
-    )?;
-    let vm_ledger = accept.ledger.read(|ledger| {
-        ledger.require_release(
-            static_vm_id,
-            &plan.compose.primary.project_id,
-            &plan.compose.primary.release_id,
-        )?;
-        ledger.require_release(
-            static_vm_id,
-            &plan.compose.secondary.project_id,
-            &plan.compose.secondary.release_id,
-        )?;
-        ledger.static_vm(static_vm_id, &plan.static_vm.name, accept.principal)
-    })?;
-    let gen_hex = hex::encode(vm_ledger.generation);
-    check(gen_hex == plan.static_vm.generation, "enrolled_generation")?;
-    accept.evidence.record(
-        "enrolled_vm_verified",
-        &json!({"persistent_charge":vm_ledger.persistent_charge}),
-    );
-
-    // 3. Start static VM and verify static origin witness + public-egress policy pin.
-    let (started, _, _) = accept
-        .vm_op("vm_start", "start", 3, json!({"vm_id": vm_hex}), VM_WORK)
-        .await?;
-    succeeded(&started)?;
-    let first_start_op = hex::encode(id(&started, "operation_id")?);
-    let static_status = rpc(accept.client, "static_vm_get", json!({"vm_id": vm_hex})).await?;
-    check(
-        static_status["vm_id"] == *vm_hex
-            && static_status["provenance"]["template_id"] == *template
-            && static_status["provenance"]["recipe_digest"] == plan.static_vm.recipe_sha256,
-        "static_provenance",
-    )?;
-    check(
-        static_status["state"] == "running"
-            && static_status["ready"] == true
-            && static_status["web_health"] == "healthy"
-            && static_status["kind"] == "static",
-        "static_vm_running",
-    )?;
-    let origin = static_origin_witness(
-        &static_status,
-        vm_hex,
-        &gen_hex,
-        &first_start_op,
-        &plan.public_egress.policy_sha256,
-    )?;
-    let ca_der = read_origin_ca_der(&origin, &plan.origin_ca_path)?;
-
     // 4. Verify public publishing stays OFF by default (ADR 0058 / ADR 0064).
     if plan.witness_dir.is_none() {
         let pub_attempt = rpc_raw(
@@ -636,12 +572,130 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
         return tunnel::journey(accept, plan, vm_hex, directory, &origin, &ca_der).await;
     }
 
-    // 6. Verify direct TLS origin serves both configured names, rejects unknown Host,
-    //    serves exact HTTP 206/416/If-Range byte ranges, and ingests a SQLite event.
+    verify_two_hosts(accept, plan, &origin, &ca_der).await?;
+    verify_media_ranges(accept, plan, &origin, &ca_der).await?;
+    let event = record_sqlite_event(plan, &origin, &ca_der).await?;
+    let backup = verify_protected_backup(accept, plan, &vm).await?;
+    verify_restart(accept, plan, &vm, &first_start_op, &event).await?;
+    verify_offline_restore(accept, plan, &backup, &event)?;
+    // 12. Stop static VM cleanly and correlate activity receipts.
+    let (final_stop, _, _) = accept
+        .vm_op("vm_stop", "stop", 4, json!({"vm_id": vm_hex}), VM_WORK)
+        .await?;
+    succeeded(&final_stop)?;
+    accept.ledger.read(Ledger::publication_empty)?;
+    accept.correlate().await
+}
+
+struct EnrolledVm {
+    id: Id,
+    template: Value,
+    generation: String,
+    ledger: ledger::StaticVmLedger,
+}
+
+async fn verify_enrolled_vm(
+    accept: &mut Acceptance<'_>,
+    plan: &StaticPlan,
+    entries: &[Value],
+) -> Result<EnrolledVm> {
+    let vm_hex = &plan.static_vm.vm_id;
+    let enrolled = rpc(accept.client, "static_vm_get", json!({"vm_id":vm_hex})).await?;
+    let static_vm_id = id(&enrolled, "vm_id")?;
+    let template = &enrolled["provenance"]["template_id"];
+    check(
+        enrolled["vm_id"] == *vm_hex
+            && enrolled["state"] == "stopped"
+            && enrolled["kind"] == "static"
+            && enrolled["name"] == plan.static_vm.name
+            && enrolled["provenance"]["recipe_digest"] == plan.static_vm.recipe_sha256
+            && opaque(template, 32).is_some()
+            && entries.iter().any(|entry| {
+                entry["state"] == "sealed"
+                    && entry["template_id"] == *template
+                    && entry["recipe_id"] == plan.static_vm.recipe_id
+            }),
+        "enrolled_static_vm",
+    )?;
+    let vm_ledger = accept.ledger.read(|ledger| {
+        ledger.require_release(
+            static_vm_id,
+            &plan.compose.primary.project_id,
+            &plan.compose.primary.release_id,
+        )?;
+        ledger.require_release(
+            static_vm_id,
+            &plan.compose.secondary.project_id,
+            &plan.compose.secondary.release_id,
+        )?;
+        ledger.static_vm(static_vm_id, &plan.static_vm.name, accept.principal)
+    })?;
+    let generation = hex::encode(vm_ledger.generation);
+    check(
+        generation == plan.static_vm.generation,
+        "enrolled_generation",
+    )?;
+    accept.evidence.record(
+        "enrolled_vm_verified",
+        &json!({"persistent_charge":vm_ledger.persistent_charge}),
+    );
+
+    Ok(EnrolledVm {
+        id: static_vm_id,
+        template: template.clone(),
+        generation,
+        ledger: vm_ledger,
+    })
+}
+
+async fn start_static_vm(
+    accept: &mut Acceptance<'_>,
+    plan: &StaticPlan,
+    vm: &EnrolledVm,
+) -> Result<(StaticOriginWitness, Vec<u8>, String)> {
+    let vm_hex = &plan.static_vm.vm_id;
+    // 3. Start static VM and verify static origin witness + public-egress policy pin.
+    let (started, _, _) = accept
+        .vm_op("vm_start", "start", 3, json!({"vm_id": vm_hex}), VM_WORK)
+        .await?;
+    succeeded(&started)?;
+    let first_start_op = hex::encode(id(&started, "operation_id")?);
+    let static_status = rpc(accept.client, "static_vm_get", json!({"vm_id": vm_hex})).await?;
+    check(
+        static_status["vm_id"] == *vm_hex
+            && static_status["provenance"]["template_id"] == vm.template
+            && static_status["provenance"]["recipe_digest"] == plan.static_vm.recipe_sha256,
+        "static_provenance",
+    )?;
+    check(
+        static_status["state"] == "running"
+            && static_status["ready"] == true
+            && static_status["web_health"] == "healthy"
+            && static_status["kind"] == "static",
+        "static_vm_running",
+    )?;
+    let origin = static_origin_witness(
+        &static_status,
+        vm_hex,
+        &vm.generation,
+        &first_start_op,
+        &plan.public_egress.policy_sha256,
+    )?;
+    let ca_der = read_origin_ca_der(&origin, &plan.origin_ca_path)?;
+
+    Ok((origin, ca_der, first_start_op))
+}
+
+async fn verify_two_hosts(
+    accept: &mut Acceptance<'_>,
+    plan: &StaticPlan,
+    origin: &StaticOriginWitness,
+    ca_der: &[u8],
+) -> Result<()> {
     let primary_resp = https_origin_request(
         origin.origin_port,
         &origin.origin_server_name,
-        &ca_der,
+        ca_der,
         "GET",
         &plan.compose.primary.marker_path,
         &plan.compose.primary.hostname,
@@ -652,7 +706,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
     let secondary_resp = https_origin_request(
         origin.origin_port,
         &origin.origin_server_name,
-        &ca_der,
+        ca_der,
         "GET",
         &plan.compose.secondary.marker_path,
         &plan.compose.secondary.hostname,
@@ -663,7 +717,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
     let unknown_resp = https_origin_request(
         origin.origin_port,
         &origin.origin_server_name,
-        &ca_der,
+        ca_der,
         "GET",
         &plan.compose.primary.marker_path,
         "unknown-host.invalid",
@@ -688,10 +742,19 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
         }),
     );
 
+    Ok(())
+}
+
+async fn verify_media_ranges(
+    accept: &mut Acceptance<'_>,
+    plan: &StaticPlan,
+    origin: &StaticOriginWitness,
+    ca_der: &[u8],
+) -> Result<()> {
     let full_media = https_origin_request(
         origin.origin_port,
         &origin.origin_server_name,
-        &ca_der,
+        ca_der,
         "GET",
         &plan.compose.primary.media_path,
         &plan.compose.primary.hostname,
@@ -706,7 +769,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
     let partial_media = https_origin_request(
         origin.origin_port,
         &origin.origin_server_name,
-        &ca_der,
+        ca_der,
         "GET",
         &plan.compose.primary.media_path,
         &plan.compose.primary.hostname,
@@ -728,7 +791,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
     let unsatisfiable_media = https_origin_request(
         origin.origin_port,
         &origin.origin_server_name,
-        &ca_der,
+        ca_der,
         "GET",
         &plan.compose.primary.media_path,
         &plan.compose.primary.hostname,
@@ -741,7 +804,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
         let hit = https_origin_request(
             origin.origin_port,
             &origin.origin_server_name,
-            &ca_der,
+            ca_der,
             "GET",
             &plan.compose.primary.media_path,
             &plan.compose.primary.hostname,
@@ -752,7 +815,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
         let miss = https_origin_request(
             origin.origin_port,
             &origin.origin_server_name,
-            &ca_der,
+            ca_der,
             "GET",
             &plan.compose.primary.media_path,
             &plan.compose.primary.hostname,
@@ -781,11 +844,24 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
         }),
     );
 
+    Ok(())
+}
+
+struct SqliteEvent {
+    nonce: String,
+    authorization: String,
+}
+
+async fn record_sqlite_event(
+    plan: &StaticPlan,
+    origin: &StaticOriginWitness,
+    ca_der: &[u8],
+) -> Result<SqliteEvent> {
     // Unauthenticated admin access must be refused; write a fresh synthetic SQLite event.
     let unauth_admin = https_origin_request(
         origin.origin_port,
         &origin.origin_server_name,
-        &ca_der,
+        ca_der,
         "GET",
         &plan.compose.primary.admin_auth_path,
         &plan.compose.primary.hostname,
@@ -804,7 +880,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
     let event_post = https_origin_request(
         origin.origin_port,
         &origin.origin_server_name,
-        &ca_der,
+        ca_der,
         "POST",
         &plan.compose.primary.event_post_path,
         &plan.compose.primary.hostname,
@@ -818,15 +894,12 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
     )?;
     let admin_secret = read_admin_bearer(plan.compose.primary.admin_password_file.as_deref())?;
     let auth_header = admin_secret.as_deref().map(|s| format!("Bearer {s}"));
-    check(auth_header.is_some(), "admin_credential_required")?;
-    let query_headers: Vec<(&str, &str)> = auth_header
-        .as_deref()
-        .map(|h| vec![("Authorization", h)])
-        .unwrap_or_default();
+    let auth_header = auth_header.ok_or(Failure::Check("admin_credential_required"))?;
+    let query_headers = [("Authorization", auth_header.as_str())];
     let authenticated_admin = https_origin_request(
         origin.origin_port,
         &origin.origin_server_name,
-        &ca_der,
+        ca_der,
         "GET",
         &plan.compose.primary.admin_auth_path,
         &plan.compose.primary.hostname,
@@ -838,7 +911,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
     let before_restart = https_origin_request(
         origin.origin_port,
         &origin.origin_server_name,
-        &ca_der,
+        ca_der,
         "GET",
         &plan.compose.primary.event_query_path,
         &plan.compose.primary.hostname,
@@ -853,13 +926,31 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
         "event_visible_before_restart",
     )?;
 
+    Ok(SqliteEvent {
+        nonce: event_nonce,
+        authorization: auth_header,
+    })
+}
+
+struct VerifiedBackup {
+    size: u64,
+    sha: String,
+    ledger: ledger::SettledBackupLedger,
+}
+
+async fn verify_protected_backup(
+    accept: &mut Acceptance<'_>,
+    plan: &StaticPlan,
+    vm: &EnrolledVm,
+) -> Result<VerifiedBackup> {
+    let vm_hex = &plan.static_vm.vm_id;
     // 7. Create a protected host SQLite backup and verify ledger & physical custody.
     let (backup_id, backup_size, backup_sha) = accept
         .create_backup(vm_hex, &plan.compose.primary.project_id)
         .await?;
     let settled_backup = accept.ledger.read(|ledger| {
         ledger.compose_backup(
-            static_vm_id,
+            vm.id,
             &plan.compose.primary.project_id,
             backup_id,
             backup_size,
@@ -870,22 +961,21 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
 
     // 8. Verify agent delete refusal fence (static VM, volumes, backups, host exec)
     //    and confirm all protected artifacts survive untouched.
-    let volumes = accept.ledger.read(|ledger| {
-        ledger.compose_volumes_intact(static_vm_id, &plan.compose.primary.project_id)
-    })?;
+    let volumes = accept
+        .ledger
+        .read(|ledger| ledger.compose_volumes_intact(vm.id, &plan.compose.primary.project_id))?;
     accept.verify_delete_refusals(vm_hex, backup_id).await?;
     accept.ledger.read(|ledger| {
         check(
-            ledger.static_vm(static_vm_id, &plan.static_vm.name, accept.principal)? == vm_ledger,
+            ledger.static_vm(vm.id, &plan.static_vm.name, accept.principal)? == vm.ledger,
             "static_vm_changed",
         )?;
         check(
-            ledger.compose_volumes_intact(static_vm_id, &plan.compose.primary.project_id)?
-                == volumes,
+            ledger.compose_volumes_intact(vm.id, &plan.compose.primary.project_id)? == volumes,
             "volume_count_changed",
         )?;
         ledger.compose_backup(
-            static_vm_id,
+            vm.id,
             &plan.compose.primary.project_id,
             backup_id,
             backup_size,
@@ -895,6 +985,21 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
         Ok(())
     })?;
 
+    Ok(VerifiedBackup {
+        size: backup_size,
+        sha: backup_sha,
+        ledger: settled_backup,
+    })
+}
+
+async fn verify_restart(
+    accept: &mut Acceptance<'_>,
+    plan: &StaticPlan,
+    vm: &EnrolledVm,
+    first_start_op: &str,
+    event: &SqliteEvent,
+) -> Result<()> {
+    let vm_hex = &plan.static_vm.vm_id;
     // 10. Restart static VM and verify SQLite event survives restart.
     let (stopped, _, _) = accept
         .vm_op("vm_stop", "stop", 4, json!({"vm_id": vm_hex}), VM_WORK)
@@ -910,7 +1015,7 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
     let after_origin = static_origin_witness(
         &after_status,
         vm_hex,
-        &gen_hex,
+        &vm.generation,
         &second_start_op,
         &plan.public_egress.policy_sha256,
     )?;
@@ -922,14 +1027,14 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
         "GET",
         &plan.compose.primary.event_query_path,
         &plan.compose.primary.hostname,
-        &query_headers,
+        &[("Authorization", event.authorization.as_str())],
         None,
     )
     .await?;
     check(
         after_restart.status == 200
             && std::str::from_utf8(&after_restart.body)
-                .is_ok_and(|body| body.contains(&event_nonce)),
+                .is_ok_and(|body| body.contains(&event.nonce)),
         "sqlite_event_survived_restart",
     )?;
     accept.evidence.record(
@@ -937,30 +1042,33 @@ async fn journey(accept: &mut Acceptance<'_>, plan: &StaticPlan, entries: &[Valu
         &json!({"survived_restart": true, "fresh_boot": true}),
     );
 
+    Ok(())
+}
+
+fn verify_offline_restore(
+    accept: &mut Acceptance<'_>,
+    plan: &StaticPlan,
+    backup: &VerifiedBackup,
+    event: &SqliteEvent,
+) -> Result<()> {
     // 11. Offline restore of the settled host backup into a disposable target
     //     directory, verifying the exact synthetic SQLite event and preserving
     //     the settled backup untouched.
     let run_restore_dir = plan.restore_dir.join(&accept.evidence.run_id);
     safe(fs::create_dir(&run_restore_dir), "restore_run_dir")?;
     let restore_evidence = verify_backup_restore_event(
-        &settled_backup.settled_path,
-        &backup_sha,
-        backup_size,
+        &backup.ledger.settled_path,
+        &backup.sha,
+        backup.size,
         &run_restore_dir,
         &plan.compose.primary.sqlite_table_query,
-        &event_nonce,
+        &event.nonce,
     )?;
     accept
         .evidence
         .record("offline_backup_restore_verified", &restore_evidence);
 
-    // 12. Stop static VM cleanly and correlate activity receipts.
-    let (final_stop, _, _) = accept
-        .vm_op("vm_stop", "stop", 4, json!({"vm_id": vm_hex}), VM_WORK)
-        .await?;
-    succeeded(&final_stop)?;
-    accept.ledger.read(Ledger::publication_empty)?;
-    accept.correlate().await
+    Ok(())
 }
 
 struct Console;

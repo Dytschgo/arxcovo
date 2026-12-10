@@ -14,7 +14,7 @@ async fn stalled_peer_is_bounded_and_pressure_is_sampled_while_waiting() {
         }))
     );
     assert!(stalled.live_calls.get() > 5);
-    assert!(!stalled.charge_retained);
+    assert!(!stalled.release.charge_retained);
 
     let mut pressured = Fake {
         replies: None,
@@ -83,7 +83,7 @@ async fn live_pressure_and_freshness_gate_creation_resume_and_prelaunch() {
         Err(ram_refusal(ReserveStep::Monitoring, RAM_RESERVE))
     );
     assert!(!after_prelaunch.steps().contains(&Step::VerifyOpens));
-    assert!(!after_prelaunch.charge_retained);
+    assert!(!after_prelaunch.release.charge_retained);
 }
 
 #[tokio::test(start_paused = true)]
