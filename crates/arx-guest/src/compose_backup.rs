@@ -199,6 +199,10 @@ fn verify_real_dir(dir: &Path) -> Result<(), BackupHelperError> {
 /// symlinked temp roots (such as `/var` -> `/private/var` on macOS) do not
 /// trigger `SQLITE_CANTOPEN_SYMLINK`, while the leaf itself and its `-wal`/
 /// `-shm`/`-journal` companions remain subject to `SQLITE_OPEN_NOFOLLOW`.
+#[cfg_attr(
+    not(unix),
+    allow(clippy::unnecessary_wraps, reason = "the Unix path checks can fail")
+)]
 fn sqlite_nofollow_path(path: &Path) -> Result<PathBuf, BackupHelperError> {
     #[cfg(unix)]
     {

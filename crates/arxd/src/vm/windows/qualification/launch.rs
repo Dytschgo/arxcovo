@@ -153,6 +153,7 @@ impl<'a> WorkspaceCustody<'a> {
     }
 }
 
+/// Authorizes one checked launch attempt for this run and generation.
 struct QualifierPlanPermit {
     run: [u8; 16],
     generation: u64,
@@ -160,7 +161,7 @@ struct QualifierPlanPermit {
 
 impl QualifierPlanPermit {
     fn check(
-        &self,
+        self,
         run: [u8; 16],
         generation: u64,
         kind: PlanKind,
@@ -214,6 +215,23 @@ impl QualifiedWorkspace {
             },
         ))
     }
+
+    fn clean(self, expected: &[(&str, FileIdentity)]) -> Result<(), NativeRefusal> {
+        let reason = NativeRefusal::DiskCeilingUnverified;
+        for &(name, id) in expected {
+            sink::discard_owned(&self.root.leaf, name, id).map_err(|_| reason)?;
+        }
+        if !listing_bounded(
+            &self.root.leaf,
+            16,
+            Some(Instant::now() + Duration::from_secs(2)),
+        )
+        .is_ok_and(|rows| rows.is_empty())
+        {
+            return Err(reason);
+        }
+        sink::discard(&self.charge).map_err(|_| reason)
+    }
 }
 
 /// Only the held full-TEST baseline supplies this projection in production.
@@ -239,7 +257,7 @@ impl<'a> HeldRecipeScope<'a> {
 
 impl<'a> QualifierLaunch<'a> {
     fn hold<T>(
-        permit: &QualifierPlanPermit,
+        permit: QualifierPlanPermit,
         baseline: &HeldRecipeScope<'a>,
         inputs: LaunchInputs<'a, 'a>,
         at_create: impl FnOnce(LaunchInputs<'a, 'a>) -> Result<T, NativeRefusal>,
@@ -273,7 +291,7 @@ impl<'a> QualifierLaunch<'a> {
         refresh: impl FnOnce() -> Result<std::time::Instant, NativeRefusal>,
     ) -> Result<(Self, PipeOutput, PipeInput), NativeRefusal> {
         Self::hold(
-            &permit,
+            permit,
             &HeldRecipeScope::from_baseline(baseline),
             inputs,
             |inputs| {
@@ -880,26 +898,6 @@ fn open_material(
     Ok(pin)
 }
 
-fn cleaned_workspace(
-    workspace: QualifiedWorkspace,
-    expected: &[(&str, FileIdentity)],
-) -> Result<(), NativeRefusal> {
-    let reason = NativeRefusal::DiskCeilingUnverified;
-    for &(name, id) in expected {
-        sink::discard_owned(&workspace.root.leaf, name, id).map_err(|_| reason)?;
-    }
-    if !listing_bounded(
-        &workspace.root.leaf,
-        16,
-        Some(Instant::now() + Duration::from_secs(2)),
-    )
-    .is_ok_and(|rows| rows.is_empty())
-    {
-        return Err(reason);
-    }
-    sink::discard(&workspace.charge).map_err(|_| reason)
-}
-
 async fn verify_ubuntu_installed_overlay(
     commands: &RecipeCommands<'_>,
     workspace: &QualifiedWorkspace,
@@ -1132,16 +1130,13 @@ pub(super) async fn run_ubuntu(
     )
     .await?;
     drop((golden, golden_vars));
-    cleaned_workspace(
-        workspace,
-        &[
-            ("ubuntu.qcow2", disk_id),
-            ("ubuntu-vars.fd", vars_id),
-            ("ubuntu-cidata.iso", seed_id),
-            ("ubuntu-verify.qcow2", overlay_id),
-            ("ubuntu-verify-vars.fd", verify_vars_id),
-        ],
-    )?;
+    workspace.clean(&[
+        ("ubuntu.qcow2", disk_id),
+        ("ubuntu-vars.fd", vars_id),
+        ("ubuntu-cidata.iso", seed_id),
+        ("ubuntu-verify.qcow2", overlay_id),
+        ("ubuntu-verify-vars.fd", verify_vars_id),
+    ])?;
     Ok(RecipeProbe {
         recipe: Observation::UbuntuRecipeVerified {
             recipe: identity,

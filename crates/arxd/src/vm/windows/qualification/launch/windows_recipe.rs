@@ -1,8 +1,7 @@
 use super::{
     ArtifactRole, Baseline, BootFiles, Duration, GIB, NativeRefusal, QualifiedWorkspace,
-    RecipeCommands, RecipeProbe, Shutdown, WitnessTargets, bound_pin, cleaned_workspace,
-    hash_at_rest, held_bytes, host_dns_servers, load_stock_firmware_assets, network, open_material,
-    sink,
+    RecipeCommands, RecipeProbe, Shutdown, WitnessTargets, bound_pin, hash_at_rest, held_bytes,
+    host_dns_servers, load_stock_firmware_assets, network, open_material, sink,
 };
 use crate::vm::windows::{ArtifactPin, FileIdentity, LocalPath, PathPin};
 use std::cell::Cell;
@@ -486,14 +485,11 @@ pub(in super::super) async fn run_windows(
     )
     .await?;
     drop((golden, golden_vars));
-    cleaned_workspace(
-        workspace,
-        &[
-            ("windows.qcow2", disk_id),
-            ("setup-vars.fd", vars_id),
-            ("windows-answer.iso", seed_id),
-        ],
-    )?;
+    workspace.clean(&[
+        ("windows.qcow2", disk_id),
+        ("setup-vars.fd", vars_id),
+        ("windows-answer.iso", seed_id),
+    ])?;
     Ok(RecipeProbe {
         recipe: Observation::WindowsRecipeVerified {
             recipe: identity,

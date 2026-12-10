@@ -52,21 +52,21 @@ INVENTORY = [
     '183:21: replace == with != in verify_real_dir',
     '189:37: replace || with && in verify_real_dir',
     '189:40: delete ! in verify_real_dir',
-    '221:5: replace verify_regular_no_follow -> Result<Option<u64>, BackupHelperError> with Ok(None)',
-    '221:5: replace verify_regular_no_follow -> Result<Option<u64>, BackupHelperError> with Ok(Some(0))',
-    '221:5: replace verify_regular_no_follow -> Result<Option<u64>, BackupHelperError> with Ok(Some(1))',
-    '223:45: replace || with && in verify_regular_no_follow',
-    '223:48: delete ! in verify_regular_no_follow',
-    '228:19: replace match guard e.kind() == io::ErrorKind::NotFound && !required with false in verify_regular_no_follow',
-    '228:19: replace match guard e.kind() == io::ErrorKind::NotFound && !required with true in verify_regular_no_follow',
-    '228:28: replace == with != in verify_regular_no_follow',
-    '228:55: replace && with || in verify_regular_no_follow',
-    '228:58: delete ! in verify_regular_no_follow',
-    '229:19: replace match guard e.kind() == io::ErrorKind::NotFound with false in verify_regular_no_follow',
-    '229:19: replace match guard e.kind() == io::ErrorKind::NotFound with true in verify_regular_no_follow',
-    '229:28: replace == with != in verify_regular_no_follow',
-    '236:5: replace verify_disjoint_dirs -> Result<(), BackupHelperError> with Ok(())',
-    '238:28: replace || with && in verify_disjoint_dirs',
+    '225:5: replace verify_regular_no_follow -> Result<Option<u64>, BackupHelperError> with Ok(None)',
+    '225:5: replace verify_regular_no_follow -> Result<Option<u64>, BackupHelperError> with Ok(Some(0))',
+    '225:5: replace verify_regular_no_follow -> Result<Option<u64>, BackupHelperError> with Ok(Some(1))',
+    '227:45: replace || with && in verify_regular_no_follow',
+    '227:48: delete ! in verify_regular_no_follow',
+    '232:19: replace match guard e.kind() == io::ErrorKind::NotFound && !required with false in verify_regular_no_follow',
+    '232:19: replace match guard e.kind() == io::ErrorKind::NotFound && !required with true in verify_regular_no_follow',
+    '232:28: replace == with != in verify_regular_no_follow',
+    '232:55: replace && with || in verify_regular_no_follow',
+    '232:58: delete ! in verify_regular_no_follow',
+    '233:19: replace match guard e.kind() == io::ErrorKind::NotFound with false in verify_regular_no_follow',
+    '233:19: replace match guard e.kind() == io::ErrorKind::NotFound with true in verify_regular_no_follow',
+    '233:28: replace == with != in verify_regular_no_follow',
+    '240:5: replace verify_disjoint_dirs -> Result<(), BackupHelperError> with Ok(())',
+    '242:28: replace || with && in verify_disjoint_dirs',
 ]
 # Equivalent mutants: no input distinguishes them from the original (see SCOPES).
 EQUIVALENT = [
@@ -79,31 +79,31 @@ OUTSIDE = [
     "23:42: replace * with +",
     "130:5: replace verify_pinned_sqlite -> Result<(), BackupHelperError> with Ok(())",
     "166:5: replace is_symlink_or_reparse -> bool with true",
-    "203:5: replace sqlite_nofollow_path -> Result<PathBuf, BackupHelperError> with Ok(Default::default())",
-    "245:5: replace create_exclusive_private -> Result<File, BackupHelperError> with Ok(Default::default())",
-    "262:5: replace remove_sqlite_artifacts with ()",
-    "278:5: replace verify_sqlite_quick_check -> Result<(), BackupHelperError> with Ok(())",
-    "305:5: replace verify_portable_sqlite_file -> Result<StagedBackupMeta, BackupHelperError> with "
+    "207:5: replace sqlite_nofollow_path -> Result<PathBuf, BackupHelperError> with Ok(Default::default())",
+    "249:5: replace create_exclusive_private -> Result<File, BackupHelperError> with Ok(Default::default())",
+    "266:5: replace remove_sqlite_artifacts with ()",
+    "282:5: replace verify_sqlite_quick_check -> Result<(), BackupHelperError> with Ok(())",
+    "309:5: replace verify_portable_sqlite_file -> Result<StagedBackupMeta, BackupHelperError> with "
     "Ok(Default::default())",
-    "381:5: replace open_readonly_no_follow -> Result<File, BackupHelperError> with Ok(Default::default())",
-    "417:5: replace run_sqlite_backup_loop -> Result<(), BackupHelperError> with Ok(())",
-    "464:5: replace copy_and_verify_sqlite_online -> Result<StagedBackupMeta, BackupHelperError> with "
+    "385:5: replace open_readonly_no_follow -> Result<File, BackupHelperError> with Ok(Default::default())",
+    "421:5: replace run_sqlite_backup_loop -> Result<(), BackupHelperError> with Ok(())",
+    "468:5: replace copy_and_verify_sqlite_online -> Result<StagedBackupMeta, BackupHelperError> with "
     "Ok(Default::default())",
-    "534:5: replace backup_sqlite_online -> Result<StagedBackupMeta, BackupHelperError> with "
+    "538:5: replace backup_sqlite_online -> Result<StagedBackupMeta, BackupHelperError> with "
     "Ok(Default::default())",
-    "589:5: replace restore_sqlite_offline -> Result<BackupRestoreReport, BackupHelperError> with "
+    "593:5: replace restore_sqlite_offline -> Result<BackupRestoreReport, BackupHelperError> with "
     "Ok(Default::default())",
-    "614:5: replace restore_sqlite_offline_with -> Result<BackupRestoreReport, BackupHelperError> with "
+    "618:5: replace restore_sqlite_offline_with -> Result<BackupRestoreReport, BackupHelperError> with "
     "Ok(Default::default())",
-    "741:9: replace BackupHelperError::wire_code -> &'static str with \"\"",
-    "755:9: replace BackupHelperError::from_wire_code -> Self with Default::default()",
-    "783:5: replace verify_dir_file_no_follow_fstatat -> Result<(), BackupHelperError> with Ok(())",
-    "811:5: replace stat_at_no_follow -> io::Result<libc::stat> with Ok(Default::default())",
-    "834:5: replace staging_file_exceeds_limit -> bool with true",
-    "859:5: replace fd_is_open -> bool with true",
-    "864:5: replace run_linux_backup_helper_main -> std::process::ExitCode with Default::default()",
-    "895:5: replace run_linux_backup_helper_inner -> Result<(), BackupHelperError> with Ok(())",
-    "1200:9: replace == with != in tests::is_db_basename",
+    "745:9: replace BackupHelperError::wire_code -> &'static str with \"\"",
+    "759:9: replace BackupHelperError::from_wire_code -> Self with Default::default()",
+    "787:5: replace verify_dir_file_no_follow_fstatat -> Result<(), BackupHelperError> with Ok(())",
+    "815:5: replace stat_at_no_follow -> io::Result<libc::stat> with Ok(Default::default())",
+    "838:5: replace staging_file_exceeds_limit -> bool with true",
+    "863:5: replace fd_is_open -> bool with true",
+    "868:5: replace run_linux_backup_helper_main -> std::process::ExitCode with Default::default()",
+    "899:5: replace run_linux_backup_helper_inner -> Result<(), BackupHelperError> with Ok(())",
+    "1204:9: replace == with != in tests::is_db_basename",
 ]
 
 

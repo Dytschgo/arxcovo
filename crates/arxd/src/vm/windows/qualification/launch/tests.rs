@@ -421,7 +421,7 @@ fn recipe_launch_hold_binds_permit_run_generation_and_baseline_before_create() {
         permit.run = permit_run;
         permit.generation = permit_generation;
         let outcome = QualifierLaunch::hold(
-            &permit,
+            permit,
             &HeldRecipeScope {
                 full_test,
                 run: baseline_run,
@@ -501,11 +501,31 @@ fn inspect_requires_held_workspace_and_both_verified_inputs() {
 }
 
 #[test]
+fn checked_launch_consumes_a_non_clonable_permit() {
+    type Refresh = fn() -> Result<Instant, NativeRefusal>;
+    type Prepare<'a> = fn(
+        QualifierPlanPermit,
+        &'a Baseline,
+        LaunchInputs<'a, 'a>,
+        Refresh,
+    )
+        -> Result<(QualifierLaunch<'a>, PipeOutput, PipeInput), NativeRefusal>;
+
+    // Adding Clone (including with Copy) would make this trait selection ambiguous.
+    trait AmbiguousIfClone<Marker> {
+        fn assert() {}
+    }
+    impl<T> AmbiguousIfClone<()> for T {}
+    impl<T: Clone> AmbiguousIfClone<u8> for T {}
+
+    let _: Prepare<'_> = QualifierLaunch::prepare;
+    let _ = <QualifierPlanPermit as AmbiguousIfClone<_>>::assert;
+}
+
+#[test]
 fn qualifier_plan_kind_is_restricted_even_without_a_lease() {
-    let permit = QualifierPlanPermit {
-        run: [1; 16],
-        generation: 1,
-    };
+    let run = [1; 16];
+    let permit = || QualifierPlanPermit { run, generation: 1 };
     for kind in [
         PlanKind::InspectWritable,
         PlanKind::Mutate,
@@ -513,32 +533,27 @@ fn qualifier_plan_kind_is_restricted_even_without_a_lease() {
         PlanKind::PublicEgressBoot,
     ] {
         assert_eq!(
-            permit.check(permit.run, 1, kind, false),
+            permit().check(run, 1, kind, false),
             Err(NativeRefusal::QualificationMissing)
         );
     }
-    assert_eq!(
-        permit.check(permit.run, 1, PlanKind::Inspect, false),
-        Ok(())
-    );
+    assert_eq!(permit().check(run, 1, PlanKind::Inspect, false), Ok(()));
 }
 
 #[test]
 fn qualifier_refuses_an_offline_lease_even_for_allowed_plan_kinds() {
-    let permit = QualifierPlanPermit {
-        run: [1; 16],
-        generation: 1,
-    };
+    let run = [1; 16];
+    let permit = || QualifierPlanPermit { run, generation: 1 };
     assert_eq!(
-        permit.check(permit.run, 1, PlanKind::Boot, true),
+        permit().check(run, 1, PlanKind::Boot, true),
         Err(NativeRefusal::QualificationMissing)
     );
     assert_eq!(
-        permit.check(permit.run, 2, PlanKind::Boot, false),
+        permit().check(run, 2, PlanKind::Boot, false),
         Err(NativeRefusal::QualificationMissing)
     );
     assert_eq!(
-        permit.check([2; 16], 1, PlanKind::Boot, false),
+        permit().check([2; 16], 1, PlanKind::Boot, false),
         Err(NativeRefusal::QualificationMissing)
     );
 }

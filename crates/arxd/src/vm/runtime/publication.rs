@@ -1205,6 +1205,13 @@ impl Publication {
         })
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(
+            clippy::unused_self,
+            reason = "the test transport belongs to this publication"
+        )
+    )]
     pub(crate) fn prepare(
         &self,
         profile: &Arc<Profile>,

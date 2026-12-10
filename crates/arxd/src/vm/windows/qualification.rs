@@ -59,7 +59,50 @@ pub use schema::{RECORD_COLLECTOR, RECORD_CONTRACT};
 pub use sink::{DiagnosticFile, Entry, SinkError};
 
 use super::token::LogonSessionData;
-use super::*;
+use super::{
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ArtifactPin, ArtifactRole, AsRawHandle, Assignment,
+    BootFailure, BootIo, BootOutcome, ChannelError, CheckedLaunchCore, Child, CommandPlan,
+    CustodyCheckError, DACL_SECURITY_INFORMATION, DELETE, Dispatch, DispatchGate, Duration,
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_SUCCESS, EqualSid, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_CREATE, FILE_GENERIC_EXECUTE,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+    FILE_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT, FRESHNESS, File, FileFullDirectoryInfo,
+    FileFullDirectoryRestartInfo, FileIdentity, FileIdentityError, FreeLibrary, GENERIC_EXECUTE,
+    GENERIC_READ, GetAce, GetActiveProcessorGroupCount, GetCurrentProcess, GetCurrentProcessId,
+    GetProcessAffinityMask, GetSystemWindowsDirectoryW, GetTickCount64, GuestChannel, HANDLE,
+    HANDLE_FLAG_INHERIT, HeldWriters, HoldRefusal, IMAGE_FILE_MACHINE_AMD64,
+    IMAGE_FILE_MACHINE_UNKNOWN, INVALID_HANDLE_VALUE, IO_STATUS_BLOCK,
+    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, InstallerFailure, InstallerFailureReason, InstallerStage,
+    Invalidation, IsProcessInJob, IsWellKnownSid, IsWow64Process2,
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, Job, JobObjectAssociateCompletionPortInformation, LUID,
+    Launch, LaunchCreation, LaunchInputs, LocalFree, LocalPath, LocalSid, MAX_SETUP_VARS_BYTES,
+    NTSTATUS, NativeRefusal, Node, OPEN_EXISTING, OSVERSIONINFOEXW, OWNER_SECURITY_INFORMATION,
+    OwnedHandle, PSID, PartialChild, Path, PathPin, PipeInput, PipeOutput, PipeQmp, PlanKind,
+    ProcessIdToSessionId, Qmp, RtlNtStatusToDosError, SYNCHRONIZE, SerialGuest, SerialName,
+    SetInformationJobObject, Shutdown, SidRef, SpawnStage, Stdio, StopDisposition, StopEvidence,
+    TOKEN_QUERY, TOKEN_USER, TokenCheckError, TokenMode, TokenUser, VmToken, WAIT_TIMEOUT,
+    WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSActive,
+    WTSClientProtocolType, WTSDisconnected, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    WorkerSet, active_console_session_id, allocated_under, connect_serial, create_suspended,
+    current_process, current_process_id, current_process_token, desktop, drive_type, equal_sid,
+    file_identity, file_identity_typed, fresh_observation, handle_flags, host_dns_servers,
+    host_resources, inspect_token_identity, io, measured_host_memory, measured_host_resources,
+    monitor_running, null, null_mut, offline_read, open_directory, open_relative,
+    open_relative_delete, owned, probe_relative, process_exit_code, prove_serial_peer, ptr_of,
+    qualification, require_unimpersonated, sid_wide, start_stdio, succeeded, token_data,
+    verify_child_policy, verify_image, verify_ntfs, verify_volume_root_typed, wait, wide,
+    wts_session, wts_text,
+};
+#[cfg(test)]
+use super::{
+    CREATE_NEW, CreateDirectoryW, CreateEventW, ERROR_SHARING_VIOLATION, FILE_ATTRIBUTE_NORMAL,
+    GetSecurityDescriptorDacl, LocalSecurity, OpenOptions, OsStr,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, StockLaunch,
+    TOKEN_OWNER, TokenOwner, TokenUserBuffer, Worker, assert_admission_closed, at,
+    attach_checked_child, create_directory, finish_release_held, helper_release_deadline,
+    open_test_epoch, unused_drive_root,
+};
 use crate::vm::qualification_record::{
     AggregateBackingCap, DISK_CEILING, OUTER_FLOOR, RAM_RESERVE,
 };

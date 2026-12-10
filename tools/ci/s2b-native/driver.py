@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 
-PINS = {'crates/arxd/src/exec/cgroup.rs': '9649e88fa2b31d68ec8b1c73442d5eed94ed5f582396f0a9c9d023a02a64b4c2', 'crates/arxd/src/exec/mod.rs': 'd1f7446c97982f665398f81a31c0eb74129d046e6d76eba037588052b0a74d6e', 'crates/arxd/src/service/executor.rs': '83daddcb10ede0bb199764b35114b98030002c30714f03c0721d3befc1af1dab', 'crates/arxd/src/service/unix_bridge/tests.rs': '59c64719a835c7f3ba92a97b15e48c788c12a94de246cdfd42368890d72f9bf7', 'crates/arxd/src/service/unix_bridge/tests/e6.rs': 'ae5d571533b0407b6fa8504b676da9d4608f42ad8619760abb161e6c68b3aec1', 'crates/arxd/src/service/unix_bridge/tests/s2b.rs': 'a5dfde4904bf5d45b66f5ae3719883d2d61a66e17e74bc7c4f1055f90bbd1f7b', 'crates/arxd/src/service/unix_bridge.rs': '605679304d6006ee45d22e04b3870b9bbc5fe0b4910e94e7250313ef3ff273de'}
+PINS = {'crates/arxd/src/exec/cgroup.rs': '9649e88fa2b31d68ec8b1c73442d5eed94ed5f582396f0a9c9d023a02a64b4c2', 'crates/arxd/src/exec/mod.rs': 'd1f7446c97982f665398f81a31c0eb74129d046e6d76eba037588052b0a74d6e', 'crates/arxd/src/service/executor.rs': '8d6a8b6746f9ce28d56fbb81e73a0a93cdec39a6983e05840b22c921d7abd462', 'crates/arxd/src/service/unix_bridge/tests.rs': '59c64719a835c7f3ba92a97b15e48c788c12a94de246cdfd42368890d72f9bf7', 'crates/arxd/src/service/unix_bridge/tests/e6.rs': 'ae5d571533b0407b6fa8504b676da9d4608f42ad8619760abb161e6c68b3aec1', 'crates/arxd/src/service/unix_bridge/tests/s2b.rs': 'a5dfde4904bf5d45b66f5ae3719883d2d61a66e17e74bc7c4f1055f90bbd1f7b', 'crates/arxd/src/service/unix_bridge.rs': '605679304d6006ee45d22e04b3870b9bbc5fe0b4910e94e7250313ef3ff273de'}
 TARGETS = tuple(PINS)
 MANIFEST = "tools/ci/s2b-native/mutations.jsonl"
 MANIFEST_SHA = '28f05948ca4aace6944fbe8c77676e8f702575042cf77d9c9c176096ac5b0f94'

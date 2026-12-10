@@ -842,6 +842,13 @@ impl Publication {
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(
+            clippy::unused_self,
+            reason = "the test transport belongs to this publication"
+        )
+    )]
     fn cleanup_dns(&self, intent: &Intent) -> Option<Dns> {
         #[cfg(test)]
         if let Some(fake) = self.fake.lock().unwrap().as_ref() {
