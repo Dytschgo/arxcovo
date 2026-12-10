@@ -1,10 +1,17 @@
 //! Explicit owner client. No standard stream is used for transfer.
 use crate::service::cluster_owner::{self, Failure, Paste, Reply, Request};
+use rustix::{
+    process,
+    termios::{
+        self, InputModes, LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex,
+        SpecialCodes, Termios,
+    },
+};
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -182,14 +189,10 @@ impl Terminal {
     }
 
     fn foreground(&self) -> io::Result<()> {
-        let fd = self.0.as_raw_fd();
-        let mut session = 0;
-        // SAFETY: fd is owned and TIOCGSID writes one pid_t to valid storage.
-        if unsafe {
-            libc::ioctl(fd, libc::TIOCGSID, &mut session) == 0
-                && session == libc::getsid(0)
-                && libc::tcgetpgrp(fd) == libc::getpgrp()
-        } {
+        let file = self.0.get_ref();
+        if termios::tcgetsid(file).is_ok_and(|session| process::getsid(None) == Ok(session))
+            && termios::tcgetpgrp(file).is_ok_and(|group| group == process::getpgrp())
+        {
             Ok(())
         } else {
             Err(io::ErrorKind::PermissionDenied.into())
@@ -220,8 +223,7 @@ impl Terminal {
     }
 
     async fn discard_suffix(&self) {
-        let fd = self.0.as_raw_fd();
-        let _ = without_sigttou(|| flush_input(fd));
+        let _ = without_sigttou(|| flush_input(self.0.get_ref()));
         let until = Instant::now() + DISCARD_WINDOW;
         #[cfg(test)]
         tests::observe_suffix_drain();
@@ -301,31 +303,25 @@ impl Drop for InputChunk {
     }
 }
 
-struct NoEcho {
-    fd: libc::c_int,
-    original: libc::termios,
+struct NoEcho<'a> {
+    file: &'a File,
+    original: Termios,
     active: bool,
 }
 
-impl NoEcho {
-    fn enter(tty: &Terminal) -> Result<Self, ControlError> {
+impl<'a> NoEcho<'a> {
+    fn enter(tty: &'a Terminal) -> Result<Self, ControlError> {
         tty.foreground().map_err(|_| ControlError::Refused)?;
-        let fd = tty.0.as_raw_fd();
-        let original = terminal_mode(fd).map_err(|_| ControlError::Refused)?;
-        let mut input = original;
-        // SAFETY: input is valid initialized storage.
-        unsafe { libc::cfmakeraw(&mut input) };
-        input.c_lflag &= !libc::EXTPROC;
-        input.c_iflag |= libc::ICRNL;
-        input.c_cc[libc::VMIN] = 1;
-        input.c_cc[libc::VTIME] = 0;
+        let file = tty.0.get_ref();
+        let original = termios::tcgetattr(file).map_err(|_| ControlError::Refused)?;
+        let input = paste_input_mode(original.clone());
 
         let guard = Self {
-            fd,
+            file,
             original,
             active: true,
         };
-        if set_mode(fd, &input, false).is_err() {
+        if set_mode(file, &input, false).is_err() {
             guard.restore()?;
             return Err(ControlError::Refused);
         }
@@ -334,66 +330,79 @@ impl NoEcho {
 
     fn restore(mut self) -> Result<(), ControlError> {
         self.active = false;
-        set_mode(self.fd, &self.original, true).map_err(|_| ControlError::TerminalRestore)
+        set_mode(self.file, &self.original, true).map_err(|_| ControlError::TerminalRestore)
     }
 }
 
-impl Drop for NoEcho {
+impl Drop for NoEcho<'_> {
     fn drop(&mut self) {
-        if self.active && set_mode(self.fd, &self.original, true).is_err() {
+        if self.active && set_mode(self.file, &self.original, true).is_err() {
             eprintln!("arxd: cluster-control-terminal-restore-failed");
         }
     }
 }
 
-fn terminal_mode(fd: libc::c_int) -> io::Result<libc::termios> {
-    let mut mode = std::mem::MaybeUninit::uninit();
-    // SAFETY: tcgetattr initializes the supplied termios on success.
-    tty_result(unsafe { libc::tcgetattr(fd, mode.as_mut_ptr()) })?;
-    // SAFETY: the successful tcgetattr initialized mode.
-    Ok(unsafe { mode.assume_init() })
+fn paste_input_mode(mut mode: Termios) -> Termios {
+    // Rustix 1.1.6 uses the glibc cfmakeraw masks on Linux's raw backend and
+    // delegates to the platform cfmakeraw on its libc backend, including macOS.
+    // Apply the owner paste overrides after that platform-specific transformation.
+    mode.make_raw();
+    mode.local_modes.remove(LocalModes::EXTPROC);
+    mode.input_modes.insert(InputModes::ICRNL);
+    mode.special_codes[SpecialCodeIndex::VMIN] = 1;
+    mode.special_codes[SpecialCodeIndex::VTIME] = 0;
+    mode
 }
 
-fn verify_mode(actual: &libc::termios, expected: &libc::termios) -> io::Result<()> {
-    let matches = actual.c_iflag == expected.c_iflag
-        && actual.c_oflag == expected.c_oflag
-        && actual.c_cflag == expected.c_cflag
-        && actual.c_lflag == expected.c_lflag
-        && actual.c_line == expected.c_line
-        && actual.c_cc == expected.c_cc;
-    // SAFETY: both termios arguments are initialized and remain borrowed.
-    let speeds_match = unsafe {
-        libc::cfgetispeed(actual) == libc::cfgetispeed(expected)
-            && libc::cfgetospeed(actual) == libc::cfgetospeed(expected)
-    };
-    if matches && speeds_match {
+fn special_code_bytes(codes: &SpecialCodes) -> &[u8] {
+    // Rustix 1.1.6 exposes only named indices. Verify the unnamed slots too.
+    // SAFETY: SpecialCodes is transparent over an initialized array of bytes.
+    // The returned slice has that array's full size and shares its lifetime.
+    unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::from_ref(codes).cast(),
+            std::mem::size_of_val(codes),
+        )
+    }
+}
+
+fn verify_mode(actual: &Termios, expected: &Termios) -> io::Result<()> {
+    let matches = actual.input_modes == expected.input_modes
+        && actual.output_modes == expected.output_modes
+        && actual.control_modes == expected.control_modes
+        && actual.local_modes == expected.local_modes
+        && actual.line_discipline == expected.line_discipline
+        && special_code_bytes(&actual.special_codes) == special_code_bytes(&expected.special_codes)
+        && actual.input_speed() == expected.input_speed()
+        && actual.output_speed() == expected.output_speed();
+    if matches {
         Ok(())
     } else {
         Err(io::ErrorKind::PermissionDenied.into())
     }
 }
 
-fn flush_input(fd: libc::c_int) -> io::Result<()> {
-    // SAFETY: fd is borrowed from the still-live terminal. Only input is discarded.
-    tty_result(unsafe { libc::tcflush(fd, libc::TCIFLUSH) })
+fn flush_input(file: &File) -> io::Result<()> {
+    termios::tcflush(file, QueueSelector::IFlush).map_err(Into::into)
 }
 
-fn set_mode(fd: libc::c_int, mode: &libc::termios, restoring: bool) -> io::Result<()> {
+fn set_mode(file: &File, mode: &Termios, restoring: bool) -> io::Result<()> {
     without_sigttou(|| {
-        let discarded = flush_input(fd);
+        let discarded = flush_input(file);
         if !restoring && discarded.is_err() {
             return discarded;
         }
 
         // Attempt restoration even when discard fails. Read back even after an
         // unsuccessful change, since a driver can apply only part of a request.
-        // SAFETY: fd belongs to the still-live terminal and mode is initialized.
-        let changed = tty_result(unsafe { libc::tcsetattr(fd, libc::TCSANOW, mode) });
-        let verified = terminal_mode(fd).and_then(|actual| {
-            #[cfg(test)]
-            let actual = tests::transition_readback(actual, restoring);
-            verify_mode(&actual, mode)
-        });
+        let changed = termios::tcsetattr(file, OptionalActions::Now, mode).map_err(io::Error::from);
+        let verified = termios::tcgetattr(file)
+            .map_err(io::Error::from)
+            .and_then(|actual| {
+                #[cfg(test)]
+                let actual = tests::transition_readback(actual, restoring);
+                verify_mode(&actual, mode)
+            });
         changed.and(verified).and(discarded)
     })
 }

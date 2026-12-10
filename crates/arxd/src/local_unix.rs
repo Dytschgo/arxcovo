@@ -79,7 +79,10 @@ impl Listener {
         std::fs::set_permissions(&endpoint.address, std::fs::Permissions::from_mode(0o600))?;
         if service {
             let name = std::ffi::CString::new(endpoint.address.as_str())?;
-            if unsafe { libc::chown(name.as_ptr(), listener.uid, 0) } != 0 {
+            let owner =
+                (listener.uid != u32::MAX).then(|| rustix::process::Uid::from_raw(listener.uid));
+            if rustix::fs::chown(name.as_c_str(), owner, Some(rustix::process::Gid::ROOT)).is_err()
+            {
                 bail!("endpoint ownership unavailable");
             }
             listener.owner = listener.uid;
@@ -222,14 +225,10 @@ pub(super) mod delegated {
         [c"system.posix_acl_access", c"system.posix_acl_default"]
             .into_iter()
             .all(|name| {
-                let result = unsafe {
-                    libc::getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0)
-                };
-                result == -1
-                    && matches!(
-                        std::io::Error::last_os_error().raw_os_error(),
-                        Some(libc::ENODATA | libc::EOPNOTSUPP)
-                    )
+                matches!(
+                    rustix::fs::getxattr_query(path.as_c_str(), name),
+                    Err(rustix::io::Errno::NODATA | rustix::io::Errno::OPNOTSUPP)
+                )
             })
     }
 
