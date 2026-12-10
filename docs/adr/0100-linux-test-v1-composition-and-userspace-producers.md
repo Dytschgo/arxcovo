@@ -805,9 +805,8 @@ before it matches anything, so only code is scanned:
 - Offsets and newlines stay in place, so a hit reports its real source line.
 - The masker is a dedicated Rust comment and literal scanner. It does not
   reuse the `_LEXEME` regex in `tools/ci/test_guest_ps_quarantine.py:31-38`.
-  That regex ends a block comment at the first `*/` and does not recognize
-  `c`/`cr` strings, so it can mask real code: after `/* a /* b */ " */` or
-  `cr"a\";`, a real `attest(x);` call on the next line is blanked.
+  The census needs Rust token boundaries to distinguish a call in executable
+  code from identical text inside a comment or literal.
 - The masker follows the scanning loop of `rust_tokens` in
   `tools/ci/check-tracked-rustfmt.py:251-294`, with `RUST_TOKEN` and
   `BLOCK_DELIMITER` at `:32-40`. It blanks text instead of emitting tokens:
@@ -830,9 +829,21 @@ before it matches anything, so only code is scanned:
   `check-tracked-rustfmt.py` or a test module.
 - Unit tests prove that `attest(` inside a line comment, a doc comment, a
   nested block comment, a string, a raw string, a `c` string and a `cr` raw
-  string produces no hit. They also prove that a real `attest(x);` call on
-  the line after `/* a /* b */ " */` or after `cr"a\";` produces a hit, and
-  that each unterminated or unsupported form fails the census.
+  string produces no hit. In each fixture below, the census must find exactly
+  one call, `attest(x);` on line 2. Each unterminated or unsupported form
+  must fail the census.
+
+  ```rust
+  /* a /* b */ " */
+  attest(x);
+  let _ = "";
+  ```
+
+  ```rust
+  let _ = cr"a\";
+  attest(x);
+  let _ = "";
+  ```
 
 On the masked code, the census asserts every pattern below. The expected hits
 are verified against `19df9f2f1`:
