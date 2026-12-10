@@ -1165,6 +1165,11 @@ const CONTROL_FD: std::os::fd::RawFd = 3;
 const PEER_FD: std::os::fd::RawFd = 3;
 const ENROLLMENT_FD: std::os::fd::RawFd = 4;
 
+fn descriptor_is_open(fd: std::os::fd::RawFd) -> bool {
+    // SAFETY: F_GETFD only queries a scalar descriptor, which may be closed.
+    unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 }
+}
+
 fn listener_option(fd: std::os::fd::RawFd, name: libc::c_int) -> Option<libc::c_int> {
     let mut value = 0;
     let mut len = std::mem::size_of_val(&value) as libc::socklen_t;
@@ -1211,16 +1216,11 @@ fn qualify_listener(
 
 fn unconnected(fd: std::os::fd::RawFd) -> bool {
     // A non-listening connected TCP socket cannot serve as a reservation.
-    let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut peer = std::mem::MaybeUninit::<libc::sockaddr_storage>::uninit();
     let mut len = std::mem::size_of_val(&peer) as libc::socklen_t;
     // SAFETY: peer and len are writable, correctly sized output storage.
-    let rc = unsafe {
-        libc::getpeername(
-            fd,
-            (&mut peer as *mut libc::sockaddr_storage).cast(),
-            &mut len,
-        )
-    };
+    // The address itself is never read.
+    let rc = unsafe { libc::getpeername(fd, peer.as_mut_ptr().cast(), &raw mut len) };
     rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOTCONN)
 }
 
@@ -1250,7 +1250,8 @@ pub(crate) fn listen_inherited(listener: &std::net::TcpListener) -> std::io::Res
 }
 
 fn inherited_listeners(intent: Intent) -> Result<InheritedListeners, ()> {
-    use std::os::fd::FromRawFd;
+    use rustix::io::{FdFlags, fcntl_setfd};
+    use std::os::fd::{BorrowedFd, FromRawFd};
     let listening = intent != Intent::Join;
     // Before starting any worker threads, check the exec-time FD whitelist.
     // read_dir transiently owns its own scan descriptor. That descriptor is
@@ -1269,24 +1270,27 @@ fn inherited_listeners(intent: Intent) -> Result<InheritedListeners, ()> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     if descriptors.len() >= 10
-        || descriptors.iter().any(|&fd| {
-            // SAFETY: fcntl only queries the scalar descriptor.
-            fd > ENROLLMENT_FD && unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0
-        })
+        || descriptors
+            .iter()
+            .any(|&fd| fd > ENROLLMENT_FD && descriptor_is_open(fd))
     {
         return Err(());
     }
     for fd in [PEER_FD, ENROLLMENT_FD] {
         qualify_listener(fd, None, listening)?;
-        // SAFETY: qualification proved a live TCP descriptor passed to this process.
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-            return Err(());
-        }
+        // SAFETY: qualification proved this inherited descriptor is open, and
+        // it stays open while the single-threaded startup code borrows it.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+        fcntl_setfd(fd, FdFlags::CLOEXEC).map_err(|_| ())?;
     }
-    // SAFETY: exec passed distinct owned descriptors at the two fixed positions.
+    let [peer, enrollment] = [PEER_FD, ENROLLMENT_FD].map(|fd| {
+        // SAFETY: exec passed these distinct descriptors to this process, and
+        // both were validated before taking ownership.
+        unsafe { std::net::TcpListener::from_raw_fd(fd) }
+    });
     Ok(InheritedListeners {
-        peer: Some(unsafe { std::net::TcpListener::from_raw_fd(PEER_FD) }),
-        enrollment: Some(unsafe { std::net::TcpListener::from_raw_fd(ENROLLMENT_FD) }),
+        peer: Some(peer),
+        enrollment: Some(enrollment),
         listening,
     })
 }
@@ -1300,26 +1304,21 @@ const CLOSE_NOW: u8 = b'C';
 const CLOSED: u8 = b'X';
 
 fn worker_control() -> Result<tokio::net::UnixStream, ()> {
-    use std::os::fd::FromRawFd;
-    // SAFETY: validation below checks the fixed inherited descriptor and
-    // credentials before adopting ownership. Identity queries take no user pointers.
-    let valid = unsafe {
-        libc::fcntl(CONTROL_FD, libc::F_GETFD) >= 0 && crate::unix_ffi::effective_uid() != 0
+    use rustix::{
+        io::{FdFlags, fcntl_setfd},
+        process::{Pid, getppid},
     };
-    if !valid {
+    use std::os::fd::FromRawFd;
+    if !descriptor_is_open(CONTROL_FD) || crate::unix_ffi::effective_uid() == 0 {
         return Err(());
     }
     // SAFETY: the worker exclusively owns the inherited descriptor.
     let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(CONTROL_FD) };
-    // SAFETY: FD_CLOEXEC applies to the already validated descriptor.
-    if unsafe { libc::fcntl(CONTROL_FD, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-        return Err(());
-    }
+    fcntl_setfd(&socket, FdFlags::CLOEXEC).map_err(|_| ())?;
     socket.set_nonblocking(true).map_err(|_| ())?;
     let stream = tokio::net::UnixStream::from_std(socket).map_err(|_| ())?;
     let peer = stream.peer_cred().map_err(|_| ())?;
-    // SAFETY: getppid takes no arguments.
-    if peer.uid() != 0 || peer.pid() != Some(unsafe { libc::getppid() }) {
+    if peer.uid() != 0 || peer.pid() != Some(Pid::as_raw(getppid())) {
         return Err(());
     }
     Ok(stream)
