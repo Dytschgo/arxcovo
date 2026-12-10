@@ -123,18 +123,28 @@ async fn login_authenticate_and_logout_smoke() {
 
     let key = cookie_key(&token).expect("valid cookie token");
     let authed = expect_ok(
-        sessions.authenticate(Some(key), clock.now(), Some(Some(&view.csrf_token)), false),
+        sessions.authenticate(
+            Some(key),
+            clock.now(),
+            CsrfCheck::Required(Some(&view.csrf_token)),
+            false,
+        ),
         "authenticate succeeds",
     );
     assert_eq!(authed.user.name, "owner");
     assert_eq!(authed.csrf_token, view.csrf_token);
 
     expect_ok(
-        sessions.authenticate(Some(key), clock.now(), Some(Some(&view.csrf_token)), true),
+        sessions.authenticate(
+            Some(key),
+            clock.now(),
+            CsrfCheck::Required(Some(&view.csrf_token)),
+            true,
+        ),
         "logout revokes session",
     );
     let after_logout = expect_err(
-        &sessions.authenticate(Some(key), clock.now(), None, false),
+        &sessions.authenticate(Some(key), clock.now(), CsrfCheck::Skip, false),
         "revoked session must fail",
     );
     assert_eq!(after_logout.status, StatusCode::UNAUTHORIZED);
@@ -602,7 +612,7 @@ async fn login_enforces_max_sessions_cap_and_rotation() {
     );
     assert_eq!(
         expect_err(
-            &sessions.authenticate(Some(rotating), clock.now(), None, false),
+            &sessions.authenticate(Some(rotating), clock.now(), CsrfCheck::Skip, false),
             "rotated-out session is revoked",
         )
         .status,
@@ -610,7 +620,7 @@ async fn login_enforces_max_sessions_cap_and_rotation() {
     );
     assert!(stream.closing());
     expect_ok(
-        sessions.authenticate(Some(rotated_key), clock.now(), None, false),
+        sessions.authenticate(Some(rotated_key), clock.now(), CsrfCheck::Skip, false),
         "new rotated session is active",
     );
 }
@@ -665,7 +675,7 @@ async fn login_expires_stale_sessions_and_guards_generation_overflow() {
     );
     assert_eq!(gen_err.status, StatusCode::SERVICE_UNAVAILABLE);
     expect_ok(
-        sessions.authenticate(Some(fresh_key), clock.now(), None, false),
+        sessions.authenticate(Some(fresh_key), clock.now(), CsrfCheck::Skip, false),
         "failed rotation preserves old session",
     );
 }
@@ -700,13 +710,13 @@ async fn session_remaining_idle_absolute_expiry_and_view_bounds() {
     for _ in 0..15 {
         clock.advance(Duration::from_hours(11));
         expect_ok(
-            sessions.authenticate(Some(key), clock.now(), None, false),
+            sessions.authenticate(Some(key), clock.now(), CsrfCheck::Skip, false),
             "session stays live under 11h cadence",
         );
     }
     // 15 * 11h = 165h elapsed -> only 3h remain until ABSOLUTE (168h), less than IDLE (12h).
     let clamped = expect_ok(
-        sessions.authenticate(Some(key), clock.now(), None, false),
+        sessions.authenticate(Some(key), clock.now(), CsrfCheck::Skip, false),
         "clamped view succeeds",
     );
     let expected_abs = instant_string(
@@ -722,7 +732,7 @@ async fn session_remaining_idle_absolute_expiry_and_view_bounds() {
         utc_ms: i64::MAX,
     };
     let overflow = expect_err(
-        &sessions.authenticate(Some(key), overflow_clock, None, false),
+        &sessions.authenticate(Some(key), overflow_clock, CsrfCheck::Skip, false),
         "unrepresentable utc_ms fails view formatting",
     );
     assert_eq!(overflow.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -730,7 +740,7 @@ async fn session_remaining_idle_absolute_expiry_and_view_bounds() {
     // Advancing the final 3h hits absolute expiry.
     clock.advance(Duration::from_hours(3));
     let expired = expect_err(
-        &sessions.authenticate(Some(key), clock.now(), None, false),
+        &sessions.authenticate(Some(key), clock.now(), CsrfCheck::Skip, false),
         "absolute expiry revokes session",
     );
     assert_eq!(expired.status, StatusCode::UNAUTHORIZED);
@@ -744,7 +754,7 @@ async fn authenticate_enforces_key_and_csrf_fences() {
 
     assert_eq!(
         expect_err(
-            &sessions.authenticate(None, clock.now(), None, false),
+            &sessions.authenticate(None, clock.now(), CsrfCheck::Skip, false),
             "missing key returns unauthorized",
         )
         .status,
@@ -752,7 +762,7 @@ async fn authenticate_enforces_key_and_csrf_fences() {
     );
     assert_eq!(
         expect_err(
-            &sessions.authenticate(Some([0x11_u8; 32]), clock.now(), None, false),
+            &sessions.authenticate(Some([0x11_u8; 32]), clock.now(), CsrfCheck::Skip, false),
             "unknown key returns unauthorized",
         )
         .status,
@@ -777,7 +787,7 @@ async fn authenticate_enforces_key_and_csrf_fences() {
 
     assert_eq!(
         expect_err(
-            &sessions.authenticate(Some(key), t0, Some(None), false),
+            &sessions.authenticate(Some(key), t0, CsrfCheck::Required(None), false),
             "missing CSRF header refused",
         )
         .status,
@@ -785,14 +795,24 @@ async fn authenticate_enforces_key_and_csrf_fences() {
     );
     assert_eq!(
         expect_err(
-            &sessions.authenticate(Some(key), t0, Some(Some("wrong-csrf")), false),
+            &sessions.authenticate(
+                Some(key),
+                t0,
+                CsrfCheck::Required(Some("wrong-csrf")),
+                false
+            ),
             "wrong CSRF token refused",
         )
         .status,
         StatusCode::FORBIDDEN
     );
     expect_ok(
-        sessions.authenticate(Some(key), t0, Some(Some(&view.csrf_token)), false),
+        sessions.authenticate(
+            Some(key),
+            t0,
+            CsrfCheck::Required(Some(&view.csrf_token)),
+            false,
+        ),
         "matching CSRF token accepted",
     );
 }
@@ -829,7 +849,12 @@ async fn authenticate_enforces_monotonic_renewal_stream_wake_and_revocation() {
 
     // Authenticate at now == touched: NOT renewed, so stream is NOT woken.
     expect_ok(
-        sessions.authenticate(Some(key), t0, Some(Some(&view.csrf_token)), false),
+        sessions.authenticate(
+            Some(key),
+            t0,
+            CsrfCheck::Required(Some(&view.csrf_token)),
+            false,
+        ),
         "same-timestamp auth succeeds",
     );
     assert!(
@@ -841,7 +866,7 @@ async fn authenticate_enforces_monotonic_renewal_stream_wake_and_revocation() {
     clock.advance(Duration::from_secs(30));
     let t1 = clock.now();
     expect_ok(
-        sessions.authenticate(Some(key), t1, None, false),
+        sessions.authenticate(Some(key), t1, CsrfCheck::Skip, false),
         "later-timestamp auth renews session",
     );
     assert!(
@@ -852,7 +877,7 @@ async fn authenticate_enforces_monotonic_renewal_stream_wake_and_revocation() {
 
     // Authenticate at now < touched (older reading): NOT renewed, stream NOT woken, touched preserved.
     expect_ok(
-        sessions.authenticate(Some(key), t0, None, false),
+        sessions.authenticate(Some(key), t0, CsrfCheck::Skip, false),
         "older reading stays valid without regressing touched",
     );
     assert!(
@@ -873,7 +898,12 @@ async fn authenticate_enforces_monotonic_renewal_stream_wake_and_revocation() {
 
     // Authenticate with revoke=true removes session and closes its stream with Close::SESSION.
     expect_ok(
-        sessions.authenticate(Some(key), t1, Some(Some(&view.csrf_token)), true),
+        sessions.authenticate(
+            Some(key),
+            t1,
+            CsrfCheck::Required(Some(&view.csrf_token)),
+            true,
+        ),
         "revocation succeeds",
     );
     assert!(stream.closing());
@@ -883,7 +913,7 @@ async fn authenticate_enforces_monotonic_renewal_stream_wake_and_revocation() {
     ));
     assert_eq!(
         expect_err(
-            &sessions.authenticate(Some(key), t1, None, false),
+            &sessions.authenticate(Some(key), t1, CsrfCheck::Skip, false),
             "revoked session fails subsequent auth",
         )
         .status,

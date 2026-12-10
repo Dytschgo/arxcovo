@@ -152,24 +152,7 @@ pub(crate) fn decode(r: &mut Reader<'_>) -> Result<EnrollmentState, StoreError> 
         return Err(StoreError::Corrupt);
     }
     let founded = r.flag()?;
-    let count = r.bytes(1)?[0] as usize;
-    if count > MAX_MEMBERS {
-        return Err(StoreError::Corrupt);
-    }
-    let mut members = BTreeMap::new();
-    let mut last = None;
-    for _ in 0..count {
-        let node = NodeId::new(r.u64()?).ok_or(StoreError::Corrupt)?;
-        let key = KeyDigest(r.array()?);
-        if node >= next_node_id
-            || last.is_some_and(|n| n >= node)
-            || members.values().any(|k| *k == key)
-        {
-            return Err(StoreError::Corrupt);
-        }
-        last = Some(node);
-        members.insert(node, key);
-    }
+    let members = decode_members(r, next_node_id)?;
     if (founded && members.is_empty())
         || (!founded && (!members.is_empty() || !records.is_empty()))
         || records
@@ -187,6 +170,31 @@ pub(crate) fn decode(r: &mut Reader<'_>) -> Result<EnrollmentState, StoreError> 
         committed_ms,
         records,
     })
+}
+
+fn decode_members(
+    r: &mut Reader<'_>,
+    next_node_id: NodeId,
+) -> Result<BTreeMap<NodeId, KeyDigest>, StoreError> {
+    let count = usize::from(r.bytes(1)?[0]);
+    if count > MAX_MEMBERS {
+        return Err(StoreError::Corrupt);
+    }
+    let mut members = BTreeMap::new();
+    let mut last = None;
+    for _ in 0..count {
+        let node = NodeId::new(r.u64()?).ok_or(StoreError::Corrupt)?;
+        let key = KeyDigest(r.array()?);
+        if node >= next_node_id
+            || last.is_some_and(|n| n >= node)
+            || members.values().any(|k| *k == key)
+        {
+            return Err(StoreError::Corrupt);
+        }
+        last = Some(node);
+        members.insert(node, key);
+    }
+    Ok(members)
 }
 
 /// Persist only reduced verifiers. Times are validated by core apply, never this codec.

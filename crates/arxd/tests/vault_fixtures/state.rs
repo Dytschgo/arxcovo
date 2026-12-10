@@ -138,7 +138,7 @@ fn vault_failed_replacement_keeps_predecessor_active_and_redacts_audit() {
     let page = vault
         .page(
             OWNER,
-            read::List::Audit,
+            &read::List::Audit,
             serde_json::from_value(json!({})).unwrap(),
         )
         .unwrap();
@@ -228,7 +228,7 @@ fn vault_replay_lock_recovery_and_clock_rollback() {
     assert_eq!(
         vault.page(
             "other",
-            read::List::Versions(subject),
+            &read::List::Versions(subject),
             serde_json::from_value(json!({})).unwrap()
         ),
         Err(Refusal::NotFound)

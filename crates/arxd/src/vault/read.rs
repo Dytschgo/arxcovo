@@ -60,7 +60,7 @@ impl List {
 }
 
 impl Vault {
-    pub(super) fn page(&self, owner: &str, list: List, page: Page) -> Reply {
+    pub(super) fn page(&self, owner: &str, list: &List, page: Page) -> Reply {
         if !(1..=20).contains(&page.limit) {
             return Err(Refusal::Invalid);
         }

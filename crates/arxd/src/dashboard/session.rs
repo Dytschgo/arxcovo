@@ -113,6 +113,12 @@ impl Failures {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CsrfCheck<'a> {
+    Skip,
+    Required(Option<&'a str>),
+}
+
 impl Sessions {
     pub(super) fn new() -> Self {
         Self {
@@ -201,13 +207,13 @@ impl Sessions {
         &self,
         key: Option<Key>,
         now: ClockReading,
-        csrf: Option<Option<&str>>,
+        csrf: CsrfCheck<'_>,
         revoke: bool,
     ) -> Result<SessionView, ApiError> {
         let key = key.ok_or(ApiError::UNAUTHORIZED)?;
         let mut data = self.active.lock().map_err(|_| ApiError::UNAVAILABLE)?;
         let session = data.live(key, now.monotonic)?;
-        if let Some(token) = csrf
+        if let CsrfCheck::Required(token) = csrf
             && !token
                 .is_some_and(|value| bool::from(value.as_bytes().ct_eq(session.csrf.as_bytes())))
         {

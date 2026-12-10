@@ -50,8 +50,8 @@ impl ClusterCa {
         )?;
         Ok((ca, private))
     }
-    pub(super) fn spki_digest(&self) -> Result<[u8; 32], super::custody::Error> {
-        Ok(fingerprint_of(&self.issuer.key().subject_public_key_info()))
+    pub(super) fn spki_digest(&self) -> [u8; 32] {
+        fingerprint_of(&self.issuer.key().subject_public_key_info())
     }
     pub(super) fn load(
         key: &[u8],

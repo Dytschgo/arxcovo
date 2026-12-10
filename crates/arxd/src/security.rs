@@ -89,9 +89,10 @@ pub(crate) mod vm_acl {
             if dacl.is_null() || usize::from((*dacl).AceCount) != expected.len() {
                 return Ok(false);
             }
-            for (index, entry) in expected.iter().enumerate() {
+            // The matching ACE count bounds every index to a u16, which widens to u32.
+            for (index, entry) in (0..(*dacl).AceCount).zip(expected) {
                 let mut ace = ptr::null_mut();
-                if GetAce(dacl, index as u32, &raw mut ace) == 0 {
+                if GetAce(dacl, u32::from(index), &raw mut ace) == 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 let header = &*ace.cast::<ACE_HEADER>();

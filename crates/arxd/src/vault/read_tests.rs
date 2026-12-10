@@ -107,7 +107,7 @@ fn page_rejects_out_of_range_limits_and_unknown_fields() {
         assert_eq!(
             vault.page(
                 OWNER,
-                read::List::Scripts,
+                &read::List::Scripts,
                 page_spec(json!({"limit": invalid_limit})),
             ),
             Err(Refusal::Invalid),
@@ -144,7 +144,7 @@ fn page_scripts_enforces_default_limit_exact_boundary_and_full_traversal() {
 
     // Exactly 20 scripts under default limit (20): returns 20 and omits next_cursor.
     let exact = vault
-        .page(OWNER, read::List::Scripts, page_spec(json!({})))
+        .page(OWNER, &read::List::Scripts, page_spec(json!({})))
         .unwrap();
     assert_eq!(exact["entries"].as_array().unwrap().len(), 20);
     assert!(exact.get("next_cursor").is_none());
@@ -161,14 +161,14 @@ fn page_scripts_enforces_default_limit_exact_boundary_and_full_traversal() {
     script_ids.push((script_21, "script-21".to_owned()));
 
     let first_page = vault
-        .page(OWNER, read::List::Scripts, page_spec(json!({})))
+        .page(OWNER, &read::List::Scripts, page_spec(json!({})))
         .unwrap();
     assert_eq!(first_page["entries"].as_array().unwrap().len(), 20);
     assert_eq!(first_page["entries"][0]["os"], "windows");
     let second_page = vault
         .page(
             OWNER,
-            read::List::Scripts,
+            &read::List::Scripts,
             page_spec(json!({"cursor": next_cursor(&first_page)})),
         )
         .unwrap();
@@ -186,7 +186,7 @@ fn page_scripts_enforces_default_limit_exact_boundary_and_full_traversal() {
             |token| json!({"limit": 3, "cursor": token}),
         );
         let reply = vault
-            .page(OWNER, read::List::Scripts, page_spec(req))
+            .page(OWNER, &read::List::Scripts, page_spec(req))
             .unwrap();
         let entries = reply["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 3);
@@ -243,7 +243,7 @@ fn page_versions_enforces_owner_scope_exact_boundary_and_fields() {
     let exact = vault
         .page(
             OWNER,
-            read::List::Versions(script_id),
+            &read::List::Versions(script_id),
             page_spec(json!({"limit": 3})),
         )
         .unwrap();
@@ -281,7 +281,7 @@ fn page_versions_enforces_owner_scope_exact_boundary_and_fields() {
         (OWNER, [0xAB; 16]),
     ] {
         assert_eq!(
-            vault.page(owner, read::List::Versions(target), page_spec(json!({}))),
+            vault.page(owner, &read::List::Versions(target), page_spec(json!({}))),
             Err(Refusal::NotFound)
         );
     }
@@ -289,7 +289,7 @@ fn page_versions_enforces_owner_scope_exact_boundary_and_fields() {
     let page1 = vault
         .page(
             OWNER,
-            read::List::Versions(script_id),
+            &read::List::Versions(script_id),
             page_spec(json!({"limit": 2})),
         )
         .unwrap();
@@ -297,7 +297,7 @@ fn page_versions_enforces_owner_scope_exact_boundary_and_fields() {
     let page2 = vault
         .page(
             OWNER,
-            read::List::Versions(script_id),
+            &read::List::Versions(script_id),
             page_spec(json!({"limit": 2, "cursor": next_cursor(&page1)})),
         )
         .unwrap();
@@ -320,7 +320,7 @@ fn page_audit_enforces_owner_scope_exact_boundary_and_fields() {
     add_version(&vault, OTHER_OWNER, 1, ScriptOs::Ubuntu, "other", "exit 0");
 
     let all_audit = vault
-        .page(OWNER, read::List::Audit, page_spec(json!({})))
+        .page(OWNER, &read::List::Audit, page_spec(json!({})))
         .unwrap();
     assert!(all_audit.get("entries").is_none());
     let activities = all_audit["activities"].as_array().unwrap();
@@ -340,7 +340,7 @@ fn page_audit_enforces_owner_scope_exact_boundary_and_fields() {
     let exact = vault
         .page(
             OWNER,
-            read::List::Audit,
+            &read::List::Audit,
             page_spec(json!({"limit": audit_count})),
         )
         .unwrap();
@@ -353,7 +353,7 @@ fn page_audit_enforces_owner_scope_exact_boundary_and_fields() {
     let other_audit = vault
         .page(
             OTHER_OWNER,
-            read::List::Audit,
+            &read::List::Audit,
             page_spec(json!({"limit": 1})),
         )
         .unwrap();
@@ -371,14 +371,14 @@ fn cursors_reject_cross_list_and_cross_script_replay() {
 
     let scripts_cursor = next_cursor(
         &vault
-            .page(OWNER, read::List::Scripts, page_spec(json!({"limit": 1})))
+            .page(OWNER, &read::List::Scripts, page_spec(json!({"limit": 1})))
             .unwrap(),
     );
     let alpha_cursor = next_cursor(
         &vault
             .page(
                 OWNER,
-                read::List::Versions(alpha_script),
+                &read::List::Versions(alpha_script),
                 page_spec(json!({"limit": 1})),
             )
             .unwrap(),
@@ -387,14 +387,14 @@ fn cursors_reject_cross_list_and_cross_script_replay() {
         &vault
             .page(
                 OWNER,
-                read::List::Versions(beta_script),
+                &read::List::Versions(beta_script),
                 page_spec(json!({"limit": 1})),
             )
             .unwrap(),
     );
     let audit_cursor = next_cursor(
         &vault
-            .page(OWNER, read::List::Audit, page_spec(json!({"limit": 1})))
+            .page(OWNER, &read::List::Audit, page_spec(json!({"limit": 1})))
             .unwrap(),
     );
 
@@ -408,7 +408,7 @@ fn cursors_reject_cross_list_and_cross_script_replay() {
             vault
                 .page(
                     OWNER,
-                    list,
+                    &list,
                     page_spec(json!({"limit": 1, "cursor": cursor}))
                 )
                 .is_ok()
@@ -448,7 +448,7 @@ fn cursors_reject_cross_list_and_cross_script_replay() {
         assert_eq!(
             vault.page(
                 OWNER,
-                list,
+                &list,
                 page_spec(json!({"limit": 1, "cursor": cursor}))
             ),
             Err(Refusal::InvalidCursor),
@@ -485,19 +485,19 @@ fn cursors_reject_cross_owner_and_cross_vault_replay() {
 
     let scripts_cursor = next_cursor(
         &vault
-            .page(OWNER, read::List::Scripts, page_spec(json!({"limit": 1})))
+            .page(OWNER, &read::List::Scripts, page_spec(json!({"limit": 1})))
             .unwrap(),
     );
     let audit_cursor = next_cursor(
         &vault
-            .page(OWNER, read::List::Audit, page_spec(json!({"limit": 1})))
+            .page(OWNER, &read::List::Audit, page_spec(json!({"limit": 1})))
             .unwrap(),
     );
 
     assert_eq!(
         vault.page(
             OTHER_OWNER,
-            read::List::Scripts,
+            &read::List::Scripts,
             page_spec(json!({"limit": 1, "cursor": scripts_cursor})),
         ),
         Err(Refusal::InvalidCursor)
@@ -505,7 +505,7 @@ fn cursors_reject_cross_owner_and_cross_vault_replay() {
     assert_eq!(
         vault.page(
             OTHER_OWNER,
-            read::List::Audit,
+            &read::List::Audit,
             page_spec(json!({"limit": 1, "cursor": audit_cursor})),
         ),
         Err(Refusal::InvalidCursor)
@@ -513,7 +513,7 @@ fn cursors_reject_cross_owner_and_cross_vault_replay() {
     assert_eq!(
         other_vault.page(
             OWNER,
-            read::List::Scripts,
+            &read::List::Scripts,
             page_spec(json!({"limit": 1, "cursor": scripts_cursor})),
         ),
         Err(Refusal::InvalidCursor)
@@ -536,7 +536,7 @@ fn cursors_reject_uppercase_hex_malformed_lengths_tampered_mac_and_bad_version()
 
     let valid = next_cursor(
         &vault
-            .page(OWNER, read::List::Scripts, page_spec(json!({"limit": 1})))
+            .page(OWNER, &read::List::Scripts, page_spec(json!({"limit": 1})))
             .unwrap(),
     );
     assert_eq!(valid.len(), 82);
@@ -597,7 +597,7 @@ fn cursors_reject_uppercase_hex_malformed_lengths_tampered_mac_and_bad_version()
         assert_eq!(
             vault.page(
                 OWNER,
-                read::List::Scripts,
+                &read::List::Scripts,
                 page_spec(json!({"limit": 1, "cursor": bad_cursor})),
             ),
             Err(Refusal::InvalidCursor),
