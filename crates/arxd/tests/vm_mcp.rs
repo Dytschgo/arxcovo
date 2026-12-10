@@ -81,7 +81,7 @@ fn assert_private(path: &Path, directory: bool) {
         );
         assert_eq!(
             metadata.uid(),
-            unsafe { libc::geteuid() },
+            rustix::process::geteuid().as_raw(),
             "fixture owner UID: {}",
             path.display()
         );
@@ -103,7 +103,7 @@ fn private_temp() -> (tempfile::TempDir, String, String) {
     let temp = tempfile::tempdir_in(root).unwrap();
     std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_private(temp.path(), true);
-    let uid = unsafe { libc::geteuid() };
+    let uid = rustix::process::geteuid().as_raw();
     (temp, uid.to_string(), (uid ^ 1).to_string())
 }
 

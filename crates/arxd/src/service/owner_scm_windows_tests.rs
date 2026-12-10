@@ -16,6 +16,17 @@ fn text(b: &mut Buffer, o: usize, v: &[u16]) {
     }
 }
 #[test]
+fn configuration_queries_return_the_native_error_for_an_invalid_handle() {
+    use windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE;
+
+    for level in [None, Some(Level::Delayed)] {
+        assert!(matches!(
+            Buffer::new().query(null_mut(), level),
+            Err(Fault::Win32(ERROR_INVALID_HANDLE))
+        ));
+    }
+}
+#[test]
 fn bounded_strings_and_multis() {
     let mut b = Buffer::new();
     let base = b.0.as_ptr() as usize;

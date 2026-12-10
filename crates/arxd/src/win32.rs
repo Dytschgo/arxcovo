@@ -39,11 +39,11 @@ use windows_sys::Win32::{
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_TAG_INFO,
         FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FULL_DIR_INFO,
-        FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_STANDARD_INFO, FileAttributeTagInfo,
-        FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileFullDirectoryInfo,
-        FileFullDirectoryRestartInfo, FileIdInfo, FileStandardInfo, GetDriveTypeW,
-        GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
-        SetFileInformationByHandle,
+        FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_RENAME_INFO, FILE_STANDARD_INFO,
+        FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
+        FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdInfo, FileRenameInfoEx,
+        FileStandardInfo, GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        GetFileType, SetFileInformationByHandle,
     },
     System::{
         JobObjects::{
@@ -1241,6 +1241,7 @@ enum FileInfoUpdate<'a> {
     Disposition(&'a FILE_DISPOSITION_INFO),
     DispositionEx(&'a FILE_DISPOSITION_INFO_EX),
     Basic(&'a FILE_BASIC_INFO),
+    RenameEx(&'a RenameInfo),
 }
 
 fn update_file_info(handle: BorrowedHandle<'_>, update: FileInfoUpdate<'_>) -> io::Result<()> {
@@ -1252,11 +1253,66 @@ fn update_file_info(handle: BorrowedHandle<'_>, update: FileInfoUpdate<'_>) -> i
         FileInfoUpdate::Disposition(info) => (FileDispositionInfo, buffer(info)),
         FileInfoUpdate::DispositionEx(info) => (FileDispositionInfoEx, buffer(info)),
         FileInfoUpdate::Basic(info) => (FileBasicInfo, buffer(info)),
+        FileInfoUpdate::RenameEx(info) => (
+            FileRenameInfoEx,
+            (info.words.as_ptr().cast(), info.size as usize),
+        ),
     };
     let size = u32::try_from(size).map_err(io::Error::other)?;
     // SAFETY: each class is paired above with its Win32 input buffer.
-    // The buffer and borrowed handle live through the call.
+    // The buffer and borrowed handle live through the call. RenameInfo owns
+    // aligned storage with a terminated filename wholly inside its byte count.
     succeeded(unsafe { SetFileInformationByHandle(handle.as_raw_handle(), class, address, size) })
+}
+
+/// Aligned `FILE_RENAME_INFO` storage for a full target path and a null root.
+pub(crate) struct RenameInfo {
+    words: Vec<usize>,
+    size: u32,
+}
+
+impl RenameInfo {
+    pub(crate) fn new(target: &Path, flags: u32) -> io::Result<Self> {
+        const WORD: usize = size_of::<usize>();
+        let name: Vec<u16> = target.as_os_str().encode_wide().collect();
+        if name.contains(&0) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let size = offset + (name.len() + 1) * 2;
+        let file_name_len = u32::try_from(name.len() * 2).map_err(io::Error::other)?;
+        let declared_size = u32::try_from(size).map_err(io::Error::other)?;
+        // FileNameLength excludes the NUL. Win32 also reads the NUL, so the
+        // declared size includes it. The zeroed header leaves RootDirectory null.
+        let mut bytes = vec![0u8; size.next_multiple_of(WORD)];
+        bytes[std::mem::offset_of!(FILE_RENAME_INFO, Anonymous)..][..4]
+            .copy_from_slice(&flags.to_ne_bytes());
+        bytes[std::mem::offset_of!(FILE_RENAME_INFO, FileNameLength)..][..4]
+            .copy_from_slice(&file_name_len.to_ne_bytes());
+        for (pair, unit) in bytes[offset..].as_chunks_mut::<2>().0.iter_mut().zip(&name) {
+            *pair = unit.to_ne_bytes();
+        }
+        let words = bytes
+            .as_chunks::<WORD>()
+            .0
+            .iter()
+            .copied()
+            .map(usize::from_ne_bytes)
+            .collect();
+        Ok(Self {
+            words,
+            size: declared_size,
+        })
+    }
+
+    pub(crate) fn apply(&self, handle: BorrowedHandle<'_>) -> io::Result<()> {
+        update_file_info(handle, FileInfoUpdate::RenameEx(self))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffer(&self) -> (&[usize], usize) {
+        (&self.words, self.size as usize)
+    }
 }
 
 /// Classic `FileDispositionInfo` delete-on-close mark.

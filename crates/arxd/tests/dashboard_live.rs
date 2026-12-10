@@ -80,7 +80,7 @@ fn is_private(path: &Path) -> bool {
     {
         use std::os::unix::fs::MetadataExt;
         std::fs::symlink_metadata(path).is_ok_and(|m| {
-            m.is_dir() && m.mode() & 0o077 == 0 && m.uid() == unsafe { libc::geteuid() }
+            m.is_dir() && m.mode() & 0o077 == 0 && m.uid() == rustix::process::geteuid().as_raw()
         })
     }
     #[cfg(windows)]
@@ -364,7 +364,7 @@ fn trusted_parent(path: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
         std::fs::symlink_metadata(path).is_ok_and(|m| {
             m.is_dir()
-                && (m.uid() == unsafe { libc::geteuid() } || m.uid() == 0)
+                && (m.uid() == rustix::process::geteuid().as_raw() || m.uid() == 0)
                 && (m.mode() & 0o022 == 0 || m.mode() & 0o1000 != 0)
         })
     }

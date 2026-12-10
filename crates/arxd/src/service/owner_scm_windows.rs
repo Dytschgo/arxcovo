@@ -28,7 +28,7 @@ use windows_sys::Win32::{
         SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG,
         SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE, SERVICE_PRESHUTDOWN_INFO,
         SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_REQUIRED_PRIVILEGES_INFOW,
-        SERVICE_SID_INFO, SERVICE_START, SERVICE_STATUS_PROCESS, SERVICE_STOP,
+        SERVICE_SID_INFO, SERVICE_START, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP,
         SERVICE_WIN32_OWN_PROCESS, StartServiceW,
     },
 };
@@ -84,6 +84,30 @@ struct Buffer([u8; 8192]);
 impl Buffer {
     fn new() -> Self {
         Self([0; 8192])
+    }
+    fn query(
+        &mut self,
+        service: SC_HANDLE,
+        config_level: Option<Level>,
+    ) -> Result<View<'_>, Fault> {
+        let config_level = config_level.map(level);
+        let capacity = u32::try_from(self.0.len()).expect("buffer length fits in u32");
+        let address = self.0.as_mut_ptr();
+        let mut needed = 0;
+        // SAFETY: the SCM handle is opaque. Both calls receive the aligned,
+        // writable buffer and its exact capacity, plus a live size output.
+        let result = unsafe {
+            match config_level {
+                Some(level) => {
+                    QueryServiceConfig2W(service, level, address, capacity, &raw mut needed)
+                }
+                None => QueryServiceConfigW(service, address.cast(), capacity, &raw mut needed),
+            }
+        };
+        success(result).map_err(|error| Fault::Win32(error.0))?;
+        // The view borrows this buffer in place, preserving the addresses
+        // Win32 wrote for fields that point back into it.
+        Ok(self.view())
     }
     fn view(&self) -> View<'_> {
         View {
@@ -304,33 +328,10 @@ impl ScmCalls for NativeScm {
         }
     }
     fn config(&mut self) -> Result<BaseConfig, Fault> {
-        let mut b = Buffer::new();
-        let mut needed = 0;
-        unsafe {
-            success(QueryServiceConfigW(
-                self.service(),
-                b.0.as_mut_ptr().cast(),
-                8192,
-                &raw mut needed,
-            ))
-            .map_err(|e| Fault::Win32(e.0))?;
-        }
-        b.view().base_config()
+        Buffer::new().query(self.service(), None)?.base_config()
     }
     fn config2(&mut self, l: Level) -> Result<Config2, Fault> {
-        let mut b = Buffer::new();
-        let mut needed = 0;
-        unsafe {
-            success(QueryServiceConfig2W(
-                self.service(),
-                level(l),
-                b.0.as_mut_ptr(),
-                8192,
-                &raw mut needed,
-            ))
-            .map_err(|e| Fault::Win32(e.0))?;
-        }
-        b.view().config2(l)
+        Buffer::new().query(self.service(), Some(l))?.config2(l)
     }
     fn state(&mut self) -> Result<Snapshot, Fault> {
         let mut s = SERVICE_STATUS_PROCESS::default();
@@ -469,14 +470,10 @@ impl ScmCalls for NativeScm {
         unsafe { success(StartServiceW(self.service(), 0, null())) }
     }
     fn control_stop(&mut self) -> Result<(), Win32> {
-        let mut s = unsafe { std::mem::zeroed() };
-        unsafe {
-            success(ControlService(
-                self.service(),
-                SERVICE_CONTROL_STOP,
-                &raw mut s,
-            ))
-        }
+        let service = self.service();
+        let mut status = SERVICE_STATUS::default();
+        // SAFETY: the service stays open and status is writable for the call.
+        success(unsafe { ControlService(service, SERVICE_CONTROL_STOP, &raw mut status) })
     }
     fn delete(&mut self) -> Result<(), Win32> {
         unsafe { success(DeleteService(self.service())) }
