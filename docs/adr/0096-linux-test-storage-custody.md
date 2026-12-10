@@ -1,6 +1,26 @@
 # 0096 Linux TEST storage custody
 
 Status: Proposed for LH-03 review under [ADR 0092](0092-linux-test-vm-hosts.md).
+Amended for v1 by [ADR 0100](0100-linux-test-v1-composition-and-userspace-producers.md).
+
+> **Amendment (ADR 0100, 2026-12-09).** For v1 on stock Arch Linux, the
+> locked, coherent Btrfs metadata observation described below is replaced by
+> a conservative userspace estimate plus a headroom margin. Only
+> `BTRFS_IOC_SPACE_INFO` supplies metadata `total` and `used` (the metadata
+> entry's `total_bytes` and `used_bytes`) and the global reserve (the reserve
+> entry's `total_bytes` target and `total_bytes - used_bytes` funded amount).
+> Each sysfs pass reads only `bytes_reserved`, `bytes_pinned`, `bytes_readonly`,
+> `bytes_zone_unusable` and `bytes_may_use`. Use the larger reading for each
+> counter across the two passes. Balance state comes
+> from the unprivileged `/sys/fs/btrfs/<fsid>/exclusive_operation`, which must
+> read exactly `none` before and after (owner decision R1-B, 2026-12-10). The
+> rejection of independent sysfs reads below applies to space reads only. Any
+> other exclusive operation, and active, paused or unknown balance, fails
+> closed. The ext4 group-quota observer uses `quotactl` enforcement checks,
+> and trim exclusion uses a pinned mount unit plus systemd timer state.
+> Storage custody binds after the private `VmStore` opens and before any actor
+> socket exists. Admission arithmetic and every fail-closed refusal are
+> unchanged. See ADR 0100 Decisions 1, 2 and 4.
 
 ## Storage identity and admission
 
