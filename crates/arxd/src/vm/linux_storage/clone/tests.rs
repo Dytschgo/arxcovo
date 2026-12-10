@@ -167,6 +167,8 @@ impl Workspace<'_> {
                 golden: Path::new("/golden"),
             },
             outer: OuterEnrollment {
+                primary_gid: 1000,
+                image_names: [b"workspace.img", b"golden.img"],
                 fsid: [21; 16],
                 tree: 256,
                 uuid: [22; 16],

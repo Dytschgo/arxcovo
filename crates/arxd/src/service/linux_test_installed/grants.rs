@@ -3,8 +3,8 @@
 //! The service registers an `EffectGrant` while its release guards are held and pushes the
 //! wire form to the owner actor or storage worker. Each grant carries a `CLOCK_MONOTONIC`
 //! deadline capped at `min(by, receipt expiry, now + LEASE_MS)`, so actor loss retires every
-//! grant within the lease with no revoke. Closing is lock-free: one compare-exchange on
-//! `closed` queues `Revoke(epoch)` exactly once, however many closers race. The registry mutex
+//! grant within the lease with no revoke. Shutdown immediately seals admission. An already
+//! guarded `SQLite` commit finishes before its revoke becomes deliverable. The registry mutex
 //! is a leaf after `public_gate` and is never held across an `.await` or an RPC. Effects the
 //! actor reports after its last renewal stay charged until accounted `Delivered`. Issue is
 //! private: production reaches it only through `issue_held`, which takes the held
@@ -28,7 +28,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
 };
 
@@ -187,11 +187,28 @@ struct Inner {
     charged: BTreeMap<[u8; 16], EffectReport>,
 }
 
+const CLOSING: u8 = 1;
+const TAKEN: u8 = 2;
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+mod checkpoint;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) use checkpoint::CheckpointGuard;
+
 /// Service-side registry of outstanding grants for one release epoch.
 pub(crate) struct GrantRegistry {
     epoch: u64,
-    closed: AtomicBool,
-    revoke_pending: AtomicU64,
+    state: AtomicU8,
     inner: Mutex<Inner>,
 }
 
@@ -199,29 +216,37 @@ impl GrantRegistry {
     pub(crate) fn new(epoch: u64) -> Option<Self> {
         (epoch != 0).then(|| Self {
             epoch,
-            closed: AtomicBool::new(false),
-            revoke_pending: AtomicU64::new(0),
+            state: AtomicU8::new(0),
             inner: Mutex::default(),
         })
     }
 
-    /// Lock-free close: no new grant issues and `Revoke(epoch)` is queued exactly once. Only
-    /// the closer that wins the compare-exchange queues it, so a clock latch racing shutdown
-    /// (or any repeated close) never duplicates or re-queues an already taken revoke.
-    pub(crate) fn close(&self) {
-        if self
-            .closed
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            self.revoke_pending.store(self.epoch, Ordering::SeqCst);
-        }
+    /// Shutdown/clock failure must seal new work even while a checkpoint is committing.
+    pub(crate) fn request_close(&self) {
+        self.state.fetch_or(CLOSING, Ordering::SeqCst);
     }
 
-    /// Takes the queued `Revoke(epoch)` for the actor; only a closed registry has one.
+    /// A synchronous revoke waits for a previously admitted commit. This leaf lock
+    /// never enters the VM store, calls a clock callback or performs IPC.
+    pub(crate) fn close(&self) {
+        self.request_close();
+        drop(self.inner());
+    }
+
+    fn closing(&self) -> bool {
+        self.state.load(Ordering::SeqCst) & CLOSING != 0
+    }
+
+    pub(super) fn revoke_taken(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == (CLOSING | TAKEN)
+    }
+
+    /// Deliver once, after the last admitted checkpoint has released its commit guard.
     pub(crate) fn take_revoke(&self) -> Option<u64> {
-        let epoch = self.revoke_pending.swap(0, Ordering::SeqCst);
-        (self.closed.load(Ordering::SeqCst) && epoch != 0).then_some(epoch)
+        self.state
+            .compare_exchange(CLOSING, CLOSING | TAKEN, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| self.epoch)
     }
 }
 
@@ -256,7 +281,7 @@ impl GrantRegistry {
     fn issue(&self, req: GrantRequest, now_mono_ms: u64) -> Option<EffectGrant> {
         let cap = req.by_mono_ms.min(req.receipts_expire_mono_ms);
         let deadline = cap.min(now_mono_ms.checked_add(LEASE_MS)?);
-        if self.closed.load(Ordering::SeqCst)
+        if self.closing()
             || deadline <= now_mono_ms
             || req.boot == [0; 16]
             || req.operation == [0; 16]
@@ -278,7 +303,7 @@ impl GrantRegistry {
         };
         let mut inner = self.inner();
         // Recheck under the leaf lock; a close racing past it still fails closed in `accept_ack`.
-        if self.closed.load(Ordering::SeqCst) {
+        if self.closing() {
             return None;
         }
         inner.live.insert(grant_id, grant);
@@ -290,20 +315,7 @@ impl GrantRegistry {
     /// the same boot, operation, kind, activation and epoch, and its (possibly renewed)
     /// deadline must lie strictly after `now`. A forged or substituted grant admits nothing.
     pub(crate) fn admits(&self, grant: &EffectGrant, now_mono_ms: u64) -> bool {
-        !self.closed.load(Ordering::SeqCst) && self.matches(&self.inner(), grant, now_mono_ms)
-    }
-
-    #[cfg(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_pointer_width = "64",
-        any(target_env = "gnu", target_env = "musl")
-    ))]
-    pub(super) fn admits_clone_edge(&self, grant: &EffectGrant, now_mono_ms: u64) -> bool {
-        now_mono_ms < grant.deadline_mono_ms
-            && self.inner.try_lock().is_ok_and(|inner| {
-                self.matches(&inner, grant, now_mono_ms) && !self.closed.load(Ordering::SeqCst)
-            })
+        !self.closing() && self.matches(&self.inner(), grant, now_mono_ms)
     }
 
     fn matches(&self, inner: &Inner, grant: &EffectGrant, now_mono_ms: u64) -> bool {
@@ -357,7 +369,7 @@ impl GrantRegistry {
 
     /// Heartbeat renewal: extends to `min(original cap, now + LEASE_MS)`.
     pub(crate) fn renew(&self, grant_id: [u8; 16], now_mono_ms: u64) -> Option<EffectGrant> {
-        if self.closed.load(Ordering::SeqCst) {
+        if self.closing() {
             return None;
         }
         let mut inner = self.inner();
@@ -375,7 +387,7 @@ impl GrantRegistry {
     /// registry as `Revoked`. Uncertain or unknown effects stay charged.
     pub(crate) fn accept_ack(&self, ack: &RevokeAck) -> RevokeOutcome {
         let mut inner = self.inner();
-        let mut certain = self.closed.load(Ordering::SeqCst) && ack.epoch == self.epoch;
+        let mut certain = self.closing() && ack.epoch == self.epoch;
         for (id, report) in &ack.effects {
             let known = inner.live.contains_key(id) || inner.charged.contains_key(id);
             certain &= known && *report == EffectReport::Delivered;

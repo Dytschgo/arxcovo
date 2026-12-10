@@ -161,7 +161,44 @@ fn probe_to_vm_turnover_and_same_boot_restart_keep_the_exact_held_assignment() {
     );
 }
 
+#[test]
+fn revoked_queued_prepare_preserves_probe_writer_epoch_and_manager_events() {
+    let f = Fixture::new();
+    let prior = f.writer();
+    let allocation = f.reserve(&prior, CloneLayout::Prepared).allocation();
+    let store = f.store();
+    hide_held(store);
+    let published = PublishedWriter::default();
+    let manager = Manager::default();
+    let mut service = custody(&f, &manager, &published);
+    run_queue(&mut service, &JOURNAL, |requests| {
+        let initial = published.get().unwrap();
+        restore_held(store);
+        let error = queue_preparation(requests, store, allocation, true);
+        assert_eq!(error.to_string(), UNCONFIRMED.to_string());
+        assert_eq!(published.get().unwrap().identity, initial.identity);
+        store.read_only(|db| initial.check(db)).unwrap();
+    });
+    assert_eq!(
+        *manager.events.borrow(),
+        [Event::Start(PROBE.id, None, false), Event::Drain]
+    );
+}
+
 fn request_preparation(requests: &mpsc::SyncSender<Call>, store: &VmStore, allocation: Allocation) {
+    let error = queue_preparation(requests, store, allocation, false);
+    assert_eq!(
+        error.to_string(),
+        "fixture stopped after the verified root checkpoint"
+    );
+}
+
+fn queue_preparation(
+    requests: &mpsc::SyncSender<Call>,
+    store: &VmStore,
+    allocation: Allocation,
+    revoked: bool,
+) -> anyhow::Error {
     let operation = allocation.operation;
     let generation = allocation.generation;
     let vm_id = store
@@ -206,22 +243,22 @@ fn request_preparation(requests: &mpsc::SyncSender<Call>, store: &VmStore, alloc
         },
         expires_ms: i64::MAX,
     };
+    let grants: CloneGrantSource = if revoked {
+        let (grant, registry) = CloneGrant::fixture(vm_id, operation);
+        registry.close();
+        let queued = Mutex::new(Some(grant));
+        Arc::new(move || queued.lock().unwrap().take())
+    } else {
+        Arc::new(move || Some(CloneGrant::fixture(vm_id, operation).0))
+    };
     let (done, reply) = tokio::sync::oneshot::channel();
     requests
         .send(Call {
             by: deadline(),
-            request: Request::Prepare(
-                Box::new(plan),
-                Arc::new(move || Some(CloneGrant::fixture(vm_id, operation).0)),
-                done,
-            ),
+            request: Request::Prepare(Box::new(plan), grants, done),
         })
         .unwrap();
-    let refusal = reply.blocking_recv().unwrap().unwrap_err();
-    assert_eq!(
-        refusal.to_string(),
-        "fixture stopped after the verified root checkpoint"
-    );
+    reply.blocking_recv().unwrap().unwrap_err()
 }
 
 fn refuse_restart(requests: &mpsc::SyncSender<Call>) {

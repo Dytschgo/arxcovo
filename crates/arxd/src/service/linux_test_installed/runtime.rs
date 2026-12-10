@@ -28,7 +28,7 @@ pub(crate) use clone_grant::CloneGrants;
     target_pointer_width = "64",
     any(target_env = "gnu", target_env = "musl")
 ))]
-pub(crate) use clone_grant::edge::CloneGrantEdge;
+pub(crate) use clone_grant::edge::{CheckpointGuard, CloneGrantEdge};
 pub(crate) use delivery::ReplyLifecycle;
 
 use super::{
@@ -867,11 +867,13 @@ impl InstalledTestRuntime {
             }
             ControlRequest::Revoke { record } => {
                 let _lifecycle = self.inverse_lock.lock().await;
-                let res = self.release.revoke(&self.selection, &record, |snap| {
-                    let witnesses = self.effects.revocation_witnesses();
-                    let (now, _) = self.effects.now();
-                    (witnesses, now, snap.incarnation == peer.incarnation)
-                });
+                let res = self
+                    .release
+                    .revoke(&self.selection, &record, &self.grants, |snap| {
+                        let witnesses = self.effects.revocation_witnesses();
+                        let (now, _) = self.effects.now();
+                        (witnesses, now, snap.incarnation == peer.incarnation)
+                    });
                 match res.needs_inverse {
                     Some(pending) => {
                         if self
@@ -1068,7 +1070,7 @@ impl InstalledTestRuntime {
         self.stopped.store(true, Ordering::SeqCst);
         self.jobs.seal();
         self.release.close_immediately();
-        self.grants.close();
+        self.grants.request_close();
         self.selection.close();
         self.sessions.close_admission();
         self.shutdown.cancel();

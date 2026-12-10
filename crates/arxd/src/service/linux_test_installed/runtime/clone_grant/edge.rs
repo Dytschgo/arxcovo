@@ -1,6 +1,7 @@
 //! Local evidence for one bounded native preparation edge.
 #![forbid(unsafe_code)]
 
+pub(crate) use super::super::super::grants::CheckpointGuard;
 use super::CloneGrant;
 use crate::vm::Id;
 use rustix::time::{ClockId, clock_gettime};
@@ -60,12 +61,15 @@ impl CloneGrantEdge<'_> {
     }
 
     pub(crate) fn is_live(&self) -> bool {
-        Instant::now() < self.by
-            && monotonic_ms().is_some_and(|now| {
-                self.grant
-                    .registry
-                    .admits_clone_edge(&self.grant.grant, now)
-            })
+        self.hold().is_some()
+    }
+
+    pub(crate) fn hold(&self) -> Option<CheckpointGuard<'_>> {
+        let guard = self
+            .grant
+            .registry
+            .hold_clone_edge(&self.grant.grant, monotonic_ms()?)?;
+        (Instant::now() < self.by).then_some(guard)
     }
 }
 

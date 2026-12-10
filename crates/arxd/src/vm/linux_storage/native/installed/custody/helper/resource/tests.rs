@@ -29,13 +29,22 @@ fn outer_role_accepts_only_the_pinned_nonreadable_directory() {
     assert!(!path_only_outer(&backing, pinned).unwrap());
 }
 
+#[test]
+fn enrolled_outer_requires_root_primary_group_and_exact_mode() {
+    assert!(outer_access(0, 101, 0o040_750, 101));
+    assert!(!outer_access(0, 102, 0o040_750, 101));
+    assert!(!outer_access(0, 101, 0o040_711, 101));
+    assert!(!outer_access(0, 101, 0o040_755, 101));
+    assert!(!outer_access(100, 101, 0o040_750, 101));
+}
+
 const DAC_FIXTURE: &str = "ARX_WRITER_OUTER_DAC_FIXTURE";
 
 #[test]
 fn outer_reopen_obeys_installing_owner_dac() {
     if let Some(root) = std::env::var_os(DAC_FIXTURE) {
         assert!(!rustix::process::geteuid().is_root());
-        check_outer_layout(std::path::Path::new(&root));
+        check_outer_layout(std::path::Path::new(&root), true);
         return;
     }
     let temp = crate::service::application::tests::private_temp();
@@ -43,11 +52,18 @@ fn outer_reopen_obeys_installing_owner_dac() {
     let is_root = rustix::process::geteuid().is_root();
     std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
     for (leaf, mode) in [
-        ("readable", 0o755),
+        ("readable", 0o750),
+        ("wrong-group", if is_root { 0o750 } else { 0o000 }),
         ("search-only", if is_root { 0o711 } else { 0o111 }),
     ] {
         let path = root.join(leaf);
         std::fs::create_dir(&path).unwrap();
+        if is_root && leaf == "readable" {
+            std::os::unix::fs::chown(&path, None, Some(65_534)).unwrap();
+        }
+        if is_root && leaf == "wrong-group" {
+            std::os::unix::fs::chown(&path, None, Some(65_533)).unwrap();
+        }
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
     if is_root {
@@ -67,12 +83,16 @@ fn outer_reopen_obeys_installing_owner_dac() {
             "{child:?}"
         );
     } else {
-        check_outer_layout(root);
+        check_outer_layout(root, false);
     }
 }
 
-fn check_outer_layout(root: &std::path::Path) {
-    for (leaf, readable) in [("readable", true), ("search-only", false)] {
+fn check_outer_layout(root: &std::path::Path, root_owned: bool) {
+    for (leaf, readable) in [
+        ("readable", true),
+        ("search-only", false),
+        ("wrong-group", false),
+    ] {
         let path = fs::open(
             root.join(leaf),
             OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -81,7 +101,11 @@ fn check_outer_layout(root: &std::path::Path) {
         .unwrap();
         let pin = directory_identity(path.as_fd()).unwrap();
         assert!(path_only_outer(&path, pin).unwrap());
-        let result = reopen_outer(&path, pin);
+        let result = if root_owned {
+            reopen_enrolled_outer(&path, pin, rustix::process::getgid().as_raw())
+        } else {
+            reopen_outer(&path, pin)
+        };
         if readable {
             assert_eq!(directory_identity(result.unwrap().as_fd()).unwrap(), pin);
         } else {

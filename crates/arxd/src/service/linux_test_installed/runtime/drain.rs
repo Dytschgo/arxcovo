@@ -230,9 +230,10 @@ impl InstalledTestRuntime {
                 session.and(jobs)
             })
             .await;
-            // No actor or storage worker is connected and no grant was issued, so the queued
-            // `Revoke(epoch)` settles with nothing to account (F-3b delivers it to the actor).
+            // A checkpoint admitted before stop_accepting can still be committing.
+            // Leave drain retryable until its revoke can actually be delivered.
             let _revoke = self.grants.take_revoke();
+            anyhow::ensure!(self.grants.revoke_taken(), UNCONFIRMED);
             joined.unwrap_or_else(|_| Err(anyhow!(UNCONFIRMED)))
         }
     }

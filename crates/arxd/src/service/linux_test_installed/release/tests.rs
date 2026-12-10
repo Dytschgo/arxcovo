@@ -218,7 +218,9 @@ fn rev(
     r: &SignedRecord,
     w: &LiveWitnesses,
 ) -> RevokeResult {
-    g.revoke(s, r, |_| (w.clone(), clk(), true))
+    g.revoke(s, r, &super::GrantRegistry::new(1).unwrap(), |_| {
+        (w.clone(), clk(), true)
+    })
 }
 fn cnt(db: &Connection, sql: &str) -> Result<i64> {
     Ok(db.query_row(sql, [], |r| r.get(0))?)

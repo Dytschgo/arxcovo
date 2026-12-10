@@ -2,11 +2,9 @@
 
 use super::*;
 use crate::{
-    store::vm::linux_test::{
-        designate_disposal, pin_disposal_release, require_disposal_release, settle_released,
-    },
+    store::vm::linux_test::{require_disposal_release, settle_released},
     vm::linux_storage::{
-        clone::writer::{REFUSED, receipt},
+        clone::writer::{REFUSED, load_claim, receipt},
         native::{
             installed::custody::{
                 helper::effect_wire::{Activation, Effect, PreparedStep, Reply, Work},
@@ -15,7 +13,7 @@ use crate::{
             },
             lease::GrantFacts,
         },
-        preparation::{PreparationPhase, recovery_fixture_readback},
+        preparation::{ClaimTransactions, PreparationPhase, claim_released},
     },
 };
 use anyhow::ensure;
@@ -160,6 +158,15 @@ fn stage(case: &Case<'_>, phase: PreparationPhase) -> (Allocation, i64, PathBuf,
     )
 }
 
+// P1 already owns the transaction. Re-entering the store here would deadlock.
+struct JournalTransaction<'a>(&'a Connection);
+
+impl ClaimTransactions for JournalTransaction<'_> {
+    fn transact<T>(&self, run: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        run(self.0)
+    }
+}
+
 struct Journal {
     phase: PreparationPhase,
     now: i64,
@@ -191,21 +198,42 @@ impl RecoveryJournal for Journal {
         &self,
         db: &Connection,
         prior: &Recovery,
-        _: Activation,
+        active: Activation,
         request: RecoveryEffect,
     ) -> Result<Work> {
         let operation = prior.allocation.operation;
         let scope = prior.scope;
-        let owner = designate_disposal(db, operation, scope.id, self.now)?.ok_or(REFUSED)?;
-        pin_disposal_release(db, operation, scope.id, owner)?;
-        db.execute(
-            "UPDATE linux_test_allocation_v1 SET recovering=1 WHERE operation=?1",
-            [operation],
-        )?;
+        let CleanupClaim::Released(claim) = claim_released(
+            &JournalTransaction(db),
+            prior.allocation,
+            prior.journal,
+            self.now,
+            |db, selected| {
+                ensure!(active == activation(prior.epoch, Some(prior.boot)), REFUSED);
+                prior.check(db)?;
+                let held = load_claim(db, prior.allocation, prior.journal)?;
+                ensure!(held.scope == scope, REFUSED);
+                if let Some((selected_scope, owner)) = selected {
+                    // Neither fixture has launched a guest. The native helper also checks
+                    // this exact owner's worker-release evidence before each removal.
+                    ensure!(
+                        selected_scope == scope
+                            && owner.boot.is_none()
+                            && disposal_owner(db, operation, scope.id)? == Some(owner),
+                        REFUSED
+                    );
+                }
+                Ok(held)
+            },
+        )?
+        else {
+            return Err(REFUSED.into());
+        };
+        let owner = claim.owner;
         let (effect, prepared) = match request {
             RecoveryEffect::RemovePrepared(step) => {
                 let (watermark, checkpoint) = disposal_step(step);
-                let prepared = recovery_fixture_readback(db, scope, checkpoint, self.phase)?;
+                let prepared = claim.readback(checkpoint)?;
                 ensure!(
                     db.execute(
                         "UPDATE linux_test_preparation_v1 SET progress=?2

@@ -94,6 +94,12 @@ writer lock, using this order:
 | `custody`, `guest` | required v2 objects defined in [ADR 0100's private-stage pins](../../../docs/adr/0100-linux-test-v1-composition-and-userspace-producers.md#private-stage-pins-step-3c-1) |
 | `policy.{workload,network,hierarchy}` | 32-byte hex |
 
+Provision the enrolled outer Btrfs directory with root as owner, the installing
+owner’s primary group as group, and mode `0750`. Its only entries are the two
+enrolled backing images. Root owns both files. Set the workspace image to
+`0600` and the golden image to `0400`. The helper uses its primary group to
+reopen the pinned directory for reading.
+
 The candidate and distribution files keep their existing enrollment schemas.
 
 ## Owner enrollment record (`owner-enrollment.v1`, 364 bytes, little endian)

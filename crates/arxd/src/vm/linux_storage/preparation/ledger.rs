@@ -22,6 +22,18 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+#[path = "release_claim.rs"]
+mod release_claim;
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(in crate::vm::linux_storage) use release_claim::{ClaimTransactions, claim_released};
+
 pub(super) const CLAIM_INODES: u64 = 4;
 
 #[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
@@ -206,33 +218,33 @@ impl RecordedPreparation {
     target_pointer_width = "64",
     any(target_env = "gnu", target_env = "musl")
 ))]
-pub(in crate::vm::linux_storage) fn recovery_fixture_readback(
-    db: &Connection,
-    scope: ClaimScope,
-    step: DisposalProgress,
-    phase: PreparationPhase,
-) -> Result<
-    crate::vm::linux_storage::native::installed::custody::helper::effect_wire::PreparedReadback,
-> {
-    use crate::vm::linux_storage::native::installed::custody::helper::effect_wire::PreparedReadback;
+impl release_claim::ClaimedPreparation {
+    pub(in crate::vm::linux_storage) fn readback(
+        &self,
+        step: DisposalProgress,
+    ) -> Result<
+        crate::vm::linux_storage::native::installed::custody::helper::effect_wire::PreparedReadback,
+    > {
+        use crate::vm::linux_storage::native::installed::custody::helper::effect_wire::PreparedReadback;
 
-    let record = RecordedPreparation::load(db, scope)?;
-    ensure!(record.progress <= step, REFUSED);
-    let members: Vec<_> = record
-        .checkpoints()
-        .filter(|(checkpoint, _)| disposal_step(*checkpoint).is_none_or(|found| found >= step))
-        .map(|(checkpoint, member)| (checkpoint, member.incarnation))
-        .collect();
-    let target = members
-        .iter()
-        .map(|&(checkpoint, _)| checkpoint)
-        .find(|&checkpoint| disposal_step(checkpoint) == Some(step))
-        .ok_or(REFUSED)?;
-    Ok(PreparedReadback {
-        phase,
-        target,
-        members,
-    })
+        let record = &self.stored;
+        ensure!(record.progress <= step, REFUSED);
+        let members: Vec<_> = record
+            .checkpoints()
+            .filter(|(checkpoint, _)| disposal_step(*checkpoint).is_none_or(|found| found >= step))
+            .map(|(checkpoint, member)| (checkpoint, member.incarnation))
+            .collect();
+        let target = members
+            .iter()
+            .map(|&(checkpoint, _)| checkpoint)
+            .find(|&checkpoint| disposal_step(checkpoint) == Some(step))
+            .ok_or(REFUSED)?;
+        Ok(PreparedReadback {
+            phase: self.phase,
+            target,
+            members,
+        })
+    }
 }
 
 pub(super) fn remaining_inodes(
@@ -642,60 +654,37 @@ impl<'s, 'w, G: PreparedStorage> PreparationCleanup for PreparationSession<'s, '
         if key != self.key() || self.checked_out.get() || self.executing.get() {
             return Ok(CleanupClaim::Refused);
         }
-        let selected = self
-            .writer
-            .store
-            .transact(|db| {
-                if receipt(
-                    db,
-                    self.allocation,
-                    self.writer.enrollment.journal_binding(),
-                )? {
-                    return Ok(CleanupClaim::Settled(key));
-                }
+        let claimed = release_claim::claim_released(
+            self.writer.store,
+            self.allocation,
+            self.writer.enrollment.journal_binding(),
+            self.now,
+            |db, selected| {
                 let claim = self.claim(db)?;
-                self.writer
-                    .guard
-                    .check_released(self.allocation, claim.scope)?;
-                let Some(owner) = linux_test::designate_disposal(
-                    db,
-                    self.allocation.operation,
-                    claim.scope.id,
-                    self.now,
-                )?
-                else {
-                    return Ok(CleanupClaim::Refused);
-                };
-                Ok(CleanupClaim::Released((claim.scope, owner)))
-            })
-            .map_err(|_| refused())?;
-        let (scope, owner) = match selected {
+                if let Some((scope, owner)) = selected {
+                    ensure!(scope == claim.scope, REFUSED);
+                    self.writer
+                        .guard
+                        .verify_release_owner(self.allocation, scope, owner)?;
+                } else {
+                    self.writer
+                        .guard
+                        .check_released(self.allocation, claim.scope)?;
+                }
+                Ok(claim)
+            },
+        )
+        .map_err(|_| refused())?;
+        let release_claim::ClaimedPreparation {
+            scope,
+            owner,
+            stored,
+            phase,
+        } = match claimed {
             CleanupClaim::Refused => return Ok(CleanupClaim::Refused),
             CleanupClaim::Settled(key) => return Ok(CleanupClaim::Settled(key)),
             CleanupClaim::Released(claim) => claim,
         };
-        let (stored, phase) = self
-            .writer
-            .store
-            .transact(|db| {
-                let claim = self.claim(db)?;
-                ensure!(claim.scope == scope, REFUSED);
-                self.writer
-                    .guard
-                    .verify_release_owner(self.allocation, scope, owner)?;
-                linux_test::pin_disposal_release(db, self.allocation.operation, scope.id, owner)?;
-                db.execute(
-                    "UPDATE linux_test_allocation_v1 SET recovering=1 WHERE operation=?1",
-                    [self.allocation.operation],
-                )?;
-                let phase = if claim.state == "prepared" {
-                    PreparationPhase::Complete
-                } else {
-                    PreparationPhase::InProgress
-                };
-                Ok((RecordedPreparation::load(db, scope)?, phase))
-            })
-            .map_err(|_| refused())?;
         let Some((root, slot)) = stored.root.zip(stored.slot) else {
             self.writer
                 .store

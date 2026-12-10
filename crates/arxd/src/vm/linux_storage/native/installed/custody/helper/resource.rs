@@ -15,7 +15,10 @@ use super::{
 use crate::vm::{
     Id,
     linux_storage::{
-        clone::writer::{Allocation, ClaimScope, Denied, WriterEpoch},
+        clone::{
+            enrollment::outer_access,
+            writer::{Allocation, ClaimScope, Denied, WriterEpoch},
+        },
         native::{
             directory_identity,
             effects::owner_authority::contract::{Assignment, LeasePin},
@@ -341,6 +344,20 @@ fn reopen_outer(
     Ok(reopened)
 }
 
+fn reopen_enrolled_outer(
+    outer: &OwnedFd,
+    expected: crate::vm::linux_storage::DirectoryIdentity,
+    primary_gid: u32,
+) -> Result<OwnedFd> {
+    let reopened = reopen_outer(outer, expected)?;
+    let stat = fs::fstat(&reopened)?;
+    ensure!(
+        outer_access(stat.st_uid, stat.st_gid, stat.st_mode, primary_gid),
+        UNCONFIRMED
+    );
+    Ok(reopened)
+}
+
 #[derive(Serialize)]
 #[serde(deny_unknown_fields)]
 struct Observe {
@@ -435,18 +452,18 @@ pub(super) fn serve(
         current_writer()? == (local.profile.owner, roles.scope.gid),
         UNCONFIRMED
     );
-    let outer = reopen_outer(&outer, profile.enrollment.outer)?;
+    let enrollment = profile.enrollment;
+    let outer = reopen_enrolled_outer(&outer, enrollment.outer, enrollment.primary_gid)?;
     let pinned = roles.pinned(outer.as_fd());
     ensure!(
-        directory_identity(pinned.workspace).map_err(|_| UNCONFIRMED)?
-            == profile.enrollment.workspace
+        directory_identity(pinned.workspace).map_err(|_| UNCONFIRMED)? == enrollment.workspace
             && directory_identity(pinned.anchor).map_err(|_| UNCONFIRMED)?
                 == context.qualification.anchor,
         UNCONFIRMED
     );
     let pin = LeasePin {
         assignment: Assignment {
-            enrollment: profile.enrollment,
+            enrollment,
             allocation: local.allocation,
             scope: profile.scope,
             limits: profile.limits,
@@ -456,7 +473,7 @@ pub(super) fn serve(
     };
     let epoch = WriterEpoch {
         number: context.activation.epoch,
-        binding: profile.enrollment.binding,
+        binding: enrollment.binding,
     };
     let journal = LocalJournal::new(&pin, local.facts, epoch, quota);
     let volume = ScopedVolume {

@@ -7,7 +7,7 @@ mod tests;
 
 use super::{
     InstalledLinuxSelection, IntakeBinding, SelectionSnapshot, SelectionWriteGuard,
-    release_store::PublicPreimage,
+    grants::GrantRegistry, release_store::PublicPreimage,
 };
 use crate::{
     service::{
@@ -775,6 +775,7 @@ impl ReleaseGate {
         &self,
         selection: &InstalledLinuxSelection,
         record: &SignedRecord,
+        grants: &GrantRegistry,
         sample: impl FnOnce(&SelectionSnapshot) -> (LiveWitnesses, ClockReading, bool),
     ) -> RevokeResult {
         let mk = |outcome, needs_inverse| RevokeResult {
@@ -842,6 +843,9 @@ impl ReleaseGate {
             let _ = record_journal(&state.db, "revoke", "refused", now.utc_ms);
             return refused;
         }
+        // Release state -> selection -> grant registry. Commit takes VM store ->
+        // registry only. Retire before withdrawing the public selection.
+        grants.retire_activation(digest);
         let fenced_incarnation = state
             .active
             .take()

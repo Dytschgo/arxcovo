@@ -202,7 +202,7 @@ impl Recovery {
         }))
     }
 
-    pub(super) fn check(&self, db: &Connection) -> Result<()> {
+    pub(in crate::vm::linux_storage) fn check(&self, db: &Connection) -> Result<()> {
         ensure!(
             writer(db, self.journal)? == (self.boot, self.binding, self.epoch),
             UNCONFIRMED

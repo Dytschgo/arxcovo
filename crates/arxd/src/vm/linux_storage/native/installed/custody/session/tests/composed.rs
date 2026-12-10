@@ -215,6 +215,47 @@ fn claim(session: &Session) -> [u8; 16] {
 }
 
 #[test]
+fn shutdown_at_the_final_guard_delivers_revoke_after_checkpoint_commit() {
+    let f = Fixture::new();
+    let (session, _, vm) = setup(&f);
+    let by = Instant::now() + Duration::from_secs(3);
+    let (grant, registry) = CloneGrant::fixture(vm, claim(&session));
+    let edge = grant.edge(vm, claim(&session), by).unwrap();
+    let checkpoint = |db: &rusqlite::Transaction<'_>| -> Result<()> {
+        db.execute(
+            "UPDATE preparation_checkpoint SET confirmed=confirmed+1",
+            [],
+        )?;
+        Ok(())
+    };
+    f.store()
+        .transact_guarded(checkpoint, |_| {
+            let guard = hold_authority(Some(&edge), by)?;
+            registry.request_close();
+            assert_eq!(registry.take_revoke(), None);
+            Ok(guard)
+        })
+        .unwrap();
+    assert_eq!(registry.take_revoke(), Some(1));
+    assert!(
+        f.store()
+            .transact_guarded(checkpoint, |_| hold_authority(Some(&edge), by))
+            .is_err()
+    );
+    let count: i64 = f
+        .store()
+        .read_only(|db| {
+            Ok(
+                db.query_row("SELECT confirmed FROM preparation_checkpoint", [], |row| {
+                    row.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
 fn revoking_the_exact_grant_during_helper_work_rolls_back_the_checkpoint() {
     let f = Fixture::new();
     let (session, mut journal, vm) = setup(&f);

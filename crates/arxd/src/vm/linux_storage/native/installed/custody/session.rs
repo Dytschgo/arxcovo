@@ -8,6 +8,7 @@ use super::{
     turnover::SessionSlot,
 };
 use crate::{
+    service::linux_test_installed::runtime::{CheckpointGuard, CloneGrantEdge},
     store::vm::VmStore,
     vm::{
         linux_storage::{
@@ -85,6 +86,13 @@ impl PublishedWriter {
 
     fn set(&self, binding: Option<(WriterBinding, WriterHealth)>) -> Result<()> {
         *self.0.current.lock().map_err(|_| UNCONFIRMED)? = binding;
+        Ok(())
+    }
+
+    fn withdraw(&self, grant: Option<&CloneGrantEdge<'_>>, by: Instant) -> Result<()> {
+        let mut current = self.0.current.lock().map_err(|_| UNCONFIRMED)?;
+        let _authority = hold_authority(grant, by)?;
+        *current = None;
         Ok(())
     }
 
@@ -295,7 +303,7 @@ impl Custody<'_> {
             outcome.and(drained)?;
         }
         with_startup_target(self.store, journal, probe, |target| {
-            self.activate(target, port, Selection::Bootstrap, by)
+            self.activate(target, port, Selection::Bootstrap, by, None)
         })
     }
 
@@ -305,6 +313,7 @@ impl Custody<'_> {
         port: Option<&dyn RecoveryJournal>,
         selection: Selection,
         by: Instant,
+        grant: Option<&CloneGrantEdge<'_>>,
     ) -> Result<Session> {
         ensure!(Instant::now() < by, UNCONFIRMED);
         let journal = self.enrollment.journal_binding();
@@ -318,24 +327,27 @@ impl Custody<'_> {
             || manager.start(target, None, by),
         )?;
         let port = port.ok_or(UNCONFIRMED)?;
-        let (epoch, activation) = self.store.transact(|db| {
-            link.check()?;
-            selection.check(db, journal, probe, target)?;
-            ensure!(Instant::now() < by, UNCONFIRMED);
-            let epoch = WriterEpoch::advance_gated_in(db, self.enrollment, false, |db| {
-                if !matches!(selection, Selection::Bootstrap) {
-                    no_open_attempt(db)?;
-                }
-                Ok(())
-            })?;
-            let active = port.open_writer(db, epoch, target.scope, target.allocation)?;
-            active.validate()?;
-            ensure!(
-                active.epoch == epoch.number && active.previous_boot.is_none(),
-                UNCONFIRMED
-            );
-            Ok((epoch, active))
-        })?;
+        let (epoch, activation) = self.store.transact_guarded(
+            |db| {
+                link.check()?;
+                selection.check(db, journal, probe, target)?;
+                ensure!(Instant::now() < by, UNCONFIRMED);
+                let epoch = WriterEpoch::advance_gated_in(db, self.enrollment, false, |db| {
+                    if !matches!(selection, Selection::Bootstrap) {
+                        no_open_attempt(db)?;
+                    }
+                    Ok(())
+                })?;
+                let active = port.open_writer(db, epoch, target.scope, target.allocation)?;
+                active.validate()?;
+                ensure!(
+                    active.epoch == epoch.number && active.previous_boot.is_none(),
+                    UNCONFIRMED
+                );
+                Ok((epoch, active))
+            },
+            |_| hold_authority(grant, by),
+        )?;
         manager.bind(link, activation, by)?;
         let binding = WriterBinding {
             identity: epoch_digest(epoch),
@@ -350,6 +362,16 @@ impl Custody<'_> {
             activation,
         })
     }
+}
+
+fn hold_authority<'a>(
+    grant: Option<&'a CloneGrantEdge<'_>>,
+    by: Instant,
+) -> Result<Option<CheckpointGuard<'a>>> {
+    ensure!(Instant::now() < by, UNCONFIRMED);
+    grant
+        .map(|edge| edge.hold().ok_or_else(|| UNCONFIRMED.into()))
+        .transpose()
 }
 
 fn with_startup_target<T>(

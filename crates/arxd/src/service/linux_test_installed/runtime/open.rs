@@ -66,7 +66,7 @@ impl InstalledTestRuntime {
             clock.on_failure(Box::new(move || {
                 fence();
                 release.upgrade().iter().for_each(|r| r.close_immediately());
-                grants.upgrade().iter().for_each(|g| g.close());
+                grants.upgrade().iter().for_each(|g| g.request_close());
             }));
             clock.sample()?;
         }

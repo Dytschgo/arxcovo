@@ -19,7 +19,7 @@ use crate::{
             Directory, HeldDirectories, HeldFilesystem, PinnedDirectory, directory_identity,
             effects::file_identity,
             installed::{Closed, HeldRoles, KernelVolume, ProfilePins, UNCONFIRMED, require_view},
-            lease::VolumeProbe,
+            lease::{Features, VolumeProbe},
             provisioning::{BackingImage, PinnedEnrollment},
         },
     },
@@ -190,6 +190,8 @@ impl Held {
                 golden: &pins.golden_dir.path,
             },
             outer: OuterEnrollment {
+                primary_gid: bits.primary_gid,
+                image_names: [self.image(0).leaf.to_bytes(), self.image(1).leaf.to_bytes()],
                 fsid: bits.outer_fsid,
                 tree: pins.outer.tree,
                 uuid: pins.outer.uuid,
@@ -232,8 +234,7 @@ impl Held {
         let enrollment = self.descriptors.roles.profile().enrollment;
         let observed = self.volume().observe().map_err(|_| Closed::Roles)?;
         let profile = self.enrollment().map_err(|_| Closed::Profile)?;
-        if observed.workspace != enrollment.workspace
-            || observed.outer != enrollment.outer
+        if observed.outer != enrollment.outer
             || observed.ext4_uuid != enrollment.ext4_uuid
             || observed.outer_fsid != enrollment.outer_fsid
             || observed.backing_bytes != self.pins.hard_bound_bytes
@@ -242,8 +243,14 @@ impl Held {
             || storage::filesystem_type(self.descriptors.workspace.as_fd()).ok()
                 != Some(libc::EXT4_SUPER_MAGIC)
             || storage::filesystem_type(self.golden.as_fd()).ok() != Some(libc::EXT4_SUPER_MAGIC)
-            || !fs::fstatvfs(&self.golden)
-                .is_ok_and(|vfs| vfs.f_flag.contains(fs::StatVfsMountFlags::RDONLY))
+            || !fs::fstatvfs(&self.golden).is_ok_and(|vfs| {
+                qualified_mounts(
+                    observed.workspace,
+                    enrollment.workspace,
+                    observed.features,
+                    vfs.f_flag,
+                )
+            })
         {
             return Err(Closed::Roles);
         }
@@ -364,6 +371,22 @@ fn check_directory(fd: BorrowedFd<'_>, pin: &DirectoryPins) -> Result<(), Closed
     Ok(())
 }
 
+fn qualified_mounts(
+    observed: DirectoryIdentity,
+    enrolled: DirectoryIdentity,
+    workspace: Features,
+    golden: fs::StatVfsMountFlags,
+) -> bool {
+    use fs::StatVfsMountFlags as Flags;
+    observed == enrolled
+        && workspace.contains(
+            Features::NODEV
+                .with(Features::NOSUID)
+                .with(Features::NOEXEC),
+        )
+        && golden.contains(Flags::RDONLY | Flags::NODEV | Flags::NOSUID | Flags::NOEXEC)
+}
+
 fn check_backing(fd: OwnedFd, pin: &BackingPins, mount: u64) -> Result<(CString, OwnedFd), Closed> {
     let leaf = CString::new(pin.leaf.as_str()).map_err(|_| Closed::Profile)?;
     if !super::super::one_component(&leaf) {
@@ -443,6 +466,31 @@ mod tests {
                 ManagerDescriptors::import(descriptors(count), runtime),
                 Err(Closed::Roles)
             ));
+        }
+    }
+
+    #[test]
+    fn pinned_mounts_refuse_a_missing_required_flag() {
+        use fs::StatVfsMountFlags as Flags;
+        let golden = Flags::RDONLY | Flags::NODEV | Flags::NOSUID | Flags::NOEXEC;
+        let pin = DirectoryIdentity {
+            mount: 11,
+            device: (7, 2),
+            inode: 2,
+        };
+        let accepts = |features, view| qualified_mounts(pin, pin, features, view);
+        assert!(accepts(Features::REQUIRED, golden));
+        assert!(!qualified_mounts(
+            DirectoryIdentity { mount: 12, ..pin },
+            pin,
+            Features::REQUIRED,
+            golden
+        ));
+        for bit in [Features::NODEV, Features::NOSUID, Features::NOEXEC] {
+            assert!(!accepts(Features::REQUIRED.without(bit), golden));
+        }
+        for bit in [Flags::RDONLY, Flags::NODEV, Flags::NOSUID, Flags::NOEXEC] {
+            assert!(!accepts(Features::REQUIRED, golden - bit));
         }
     }
 

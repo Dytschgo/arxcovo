@@ -5,7 +5,10 @@ use super::super::{
     helper::{WriterLink, effect_wire::Reply},
     recovery::{EffectJournal, RecoveryJournal},
 };
-use super::{Custody, Selection, Session, Target, WriterBinding, held_target, no_open_attempt};
+use super::{
+    Custody, Selection, Session, Target, WriterBinding, held_target, hold_authority,
+    no_open_attempt,
+};
 use crate::{
     service::linux_test_installed::runtime::{CloneGrant, CloneGrantEdge},
     store::vm::{VmStore, installed_linux::PreparedCloneCustody},
@@ -182,8 +185,32 @@ impl Custody<'_> {
         })?;
         let result = (|| {
             if session.target != target {
-                self.published.set(None)?;
-                *session = self.activate(target, Some(port), selection, by)?;
+                let grant;
+                let edge = match purpose {
+                    Purpose::Probe => None,
+                    Purpose::Prepare {
+                        grants,
+                        vm,
+                        operation,
+                    } => {
+                        grant = grants().ok_or(UNCONFIRMED)?;
+                        Some(grant.edge(vm, operation, by).ok_or(UNCONFIRMED)?)
+                    }
+                };
+                let by = edge.as_ref().map_or(by, CloneGrantEdge::deadline);
+                self.published.withdraw(edge.as_ref(), by)?;
+                match self.activate(target, Some(port), selection, by, edge.as_ref()) {
+                    Ok(next) => *session = next,
+                    Err(error) => {
+                        // The incumbent has been withdrawn. A successor whose lease never
+                        // committed or bound cannot serve requests for the old session.
+                        self.slot.retire(|link| {
+                            self.manager
+                                .drain(link, Instant::now() + super::super::TIMEOUT)
+                        })?;
+                        return Err(error);
+                    }
+                }
             }
             let link = self.slot.current_mut()?;
             run(&mut |effects| match purpose {
@@ -256,8 +283,7 @@ pub(super) fn dispatch(
         |db| {
             session.binding.check(db)?;
             link.check()?;
-            ensure!(Instant::now() < by, UNCONFIRMED);
-            check_grant()
+            hold_authority(grant, by)
         },
     );
     if confirmed.is_err() {

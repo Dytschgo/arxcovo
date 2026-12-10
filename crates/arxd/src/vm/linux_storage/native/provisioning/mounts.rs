@@ -1,7 +1,10 @@
 //! Join the held FD to the caller's mount namespace using its legacy mount ID.
 
 use super::{DirectoryIdentity, NativeRefusal, OuterEnrollment, UNKNOWN, directory_identity};
-use crate::unix_ffi::storage::{self, BtrfsIdentity};
+use crate::{
+    unix_ffi::storage::{self, BtrfsIdentity},
+    vm::linux_storage::clone::enrollment::outer_access,
+};
 use std::{
     os::{fd::BorrowedFd, unix::ffi::OsStrExt},
     path::Path,
@@ -191,6 +194,7 @@ pub(super) fn verify_outer_identity(
     if storage::filesystem_type(fd).map_err(|_| UNKNOWN)? != libc::BTRFS_SUPER_MAGIC {
         return Err(UNKNOWN);
     }
+    verify_outer_layout(fd, enrolled)?;
     check_outer_identity(
         expected,
         directory_identity(fd)?,
@@ -201,6 +205,51 @@ pub(super) fn verify_outer_identity(
         return Err(UNKNOWN);
     }
     Ok(())
+}
+
+fn verify_outer_layout(
+    fd: BorrowedFd<'_>,
+    enrolled: OuterEnrollment<'_>,
+) -> Result<(), NativeRefusal> {
+    let stat = rustix::fs::fstat(fd).map_err(|_| UNKNOWN)?;
+    if !outer_access(stat.st_uid, stat.st_gid, stat.st_mode, enrolled.primary_gid)
+        || enrolled.image_names[0] == enrolled.image_names[1]
+    {
+        return Err(UNKNOWN);
+    }
+    let directory = rustix::fs::openat(
+        fd,
+        c".",
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| UNKNOWN)?;
+    require_image_names(directory, enrolled.image_names)
+}
+
+fn require_image_names(
+    directory: std::os::fd::OwnedFd,
+    image_names: [&[u8]; 2],
+) -> Result<(), NativeRefusal> {
+    let mut seen = [false; 2];
+    for entry in rustix::fs::Dir::new(directory).map_err(|_| UNKNOWN)? {
+        let entry = entry.map_err(|_| UNKNOWN)?;
+        let name = entry.file_name().to_bytes();
+        if matches!(name, b"." | b"..") {
+            continue;
+        }
+        let index = image_names
+            .iter()
+            .position(|&image| image == name)
+            .ok_or(UNKNOWN)?;
+        if std::mem::replace(&mut seen[index], true) {
+            return Err(UNKNOWN);
+        }
+    }
+    (seen == [true; 2]).then_some(()).ok_or(UNKNOWN)
 }
 
 fn check_outer_identity(
@@ -226,6 +275,8 @@ mod tests {
 
     fn enrollment() -> OuterEnrollment<'static> {
         OuterEnrollment {
+            primary_gid: 1000,
+            image_names: [b"workspace.img", b"golden.img"],
             fsid: [1; 16],
             uuid: [2; 16],
             tree: 300,
@@ -294,6 +345,20 @@ mod tests {
             ..enrolled
         };
         assert!(btrfs_mount(row, 98, wrong_flags, nested).is_err());
+    }
+
+    #[test]
+    fn outer_has_exactly_the_two_enrolled_image_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let names = [b"workspace.img".as_slice(), b"golden.img"];
+        let checked =
+            || require_image_names(std::fs::File::open(temp.path()).unwrap().into(), names);
+        std::fs::File::create(temp.path().join("workspace.img")).unwrap();
+        assert!(checked().is_err());
+        std::fs::File::create(temp.path().join("golden.img")).unwrap();
+        assert!(checked().is_ok());
+        std::fs::File::create(temp.path().join("other")).unwrap();
+        assert!(checked().is_err());
     }
 
     #[test]

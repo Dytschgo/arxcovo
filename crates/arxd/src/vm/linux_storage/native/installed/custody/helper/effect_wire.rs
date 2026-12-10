@@ -390,9 +390,14 @@ impl Context<'_> {
 }
 
 pub(super) fn deadline(by: Instant) -> Result<u64> {
-    let remaining = by.saturating_duration_since(Instant::now()).as_millis();
+    // Sample the wire clock first. Time spent between samples shortens the lease.
+    encode_deadline(by, monotonic_ms()?, Instant::now())
+}
+
+fn encode_deadline(by: Instant, wire_now: u64, sampled: Instant) -> Result<u64> {
+    let remaining = by.saturating_duration_since(sampled).as_millis();
     ensure!((1..=5_000).contains(&remaining), UNCONFIRMED);
-    Ok(monotonic_ms()?
+    Ok(wire_now
         .checked_add(remaining.try_into()?)
         .ok_or(UNCONFIRMED)?)
 }
@@ -416,6 +421,16 @@ fn monotonic_ms() -> Result<u64> {
 mod tests {
     use super::*;
     use crate::vm::linux_storage::{DirectoryIdentity, clone::writer::ClaimScope};
+
+    #[test]
+    fn delayed_deadline_sample_cannot_extend_the_wire_lease() {
+        let start = Instant::now();
+        let by = start + Duration::from_millis(100);
+        let encode = |delay| encode_deadline(by, 1000, start + Duration::from_millis(delay));
+        assert_eq!(encode(0).unwrap(), 1100);
+        assert_eq!(encode(60).unwrap(), 1040);
+        assert!(encode(100).is_err());
+    }
 
     #[test]
     fn insists_on_epoch_lease_generation_assignment_sequence_and_deadline() {
