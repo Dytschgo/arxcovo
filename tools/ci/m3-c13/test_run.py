@@ -336,18 +336,18 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(
             RUN.MINT_QUARANTINE,
             "C13 first phase=join category=assertion "
-            "at=m3_activation_linux.rs:1351 message=mint-refused",
+            "at=m3_activation_linux.rs:1337 message=mint-refused",
         )
         self.assertEqual(RUN.MINT_OWNER_QUARANTINE, "C13 owner node=a action=mint exit=8")
         self.assertEqual(
             RUN.PROMOTION_QUARANTINE,
             "C13 first phase=promotion-transfer category=assertion "
-            "at=m3_activation_linux.rs:759 message=process-exited",
+            "at=m3_activation_linux.rs:757 message=process-exited",
         )
         self.assertEqual(
             RUN.JOIN_QUARANTINE,
             "C13 first phase=join category=assertion "
-            "at=m3_activation_linux.rs:1353 message=join-refused",
+            "at=m3_activation_linux.rs:1339 message=join-refused",
         )
         self.assertEqual(
             sorted(RUN.QUARANTINE_NAMES),
@@ -572,7 +572,7 @@ class LauncherTests(unittest.TestCase):
             b"running 1 test\n"
             b"test c13 ... FAILED\n"
             b"\n"
-            b"thread 'c13' panicked at m3_activation_linux.rs:1351:9:\n"
+            b"thread 'c13' panicked at m3_activation_linux.rs:1337:9:\n"
             b"C13 real owner Mint refused\n"
             b"note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
             b"test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n"
@@ -747,7 +747,7 @@ class LauncherTests(unittest.TestCase):
         other_category = RUN.JOIN_QUARANTINE.replace("category=assertion", "category=spawn")
         other_category_lines, _ = self.evidence(other_category, due_cleanup, owner("c"))
         other_at = RUN.JOIN_QUARANTINE.replace(
-            "m3_activation_linux.rs:1353", "m3_activation_linux.rs:1368")
+            "m3_activation_linux.rs:1339", "m3_activation_linux.rs:1368")
         other_at_lines, _ = self.evidence(other_at, due_cleanup, owner("c"))
         other_message = RUN.JOIN_QUARANTINE.replace("message=join-refused", "message=mint-refused")
         other_message_lines, _ = self.evidence(other_message, due_cleanup, owner("c"))
@@ -798,7 +798,7 @@ class LauncherTests(unittest.TestCase):
         harness = (
             b"running 1 test\n"
             b"test c13 ... FAILED\n"
-            b"thread 'c13' panicked at m3_activation_linux.rs:1353:9:\n"
+            b"thread 'c13' panicked at m3_activation_linux.rs:1339:9:\n"
             b"note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
         )
         framed = (owner("c") + "\n" + due_cleanup + "\n" + RUN.JOIN_QUARANTINE + "\n").encode("ascii")

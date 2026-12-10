@@ -21,8 +21,13 @@ use std::{
 use rustix::{
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
     io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd},
+    net::listen,
+    pipe::{PipeFlags, fcntl_getpipe_size, pipe_with},
     process::{Pid, Signal, geteuid, kill_process},
+    termios::{LocalModes, tcgetattr},
 };
+
+use zeroize::Zeroize;
 
 const OWNER: u32 = 21901;
 const DAEMON: u32 = 21902;
@@ -143,14 +148,11 @@ struct DiagnosticPipe {
 
 impl DiagnosticPipe {
     fn new() -> io::Result<Self> {
-        let mut fds = [-1; 2];
-        // SAFETY: pipe2 writes both descriptors on success.
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: these newly owned descriptors are distinct.
-        let [read, write] = fds.map(|fd| unsafe { File::from_raw_fd(fd) });
-        Ok(Self { read, write })
+        let (read, write) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC)?;
+        Ok(Self {
+            read: File::from(read),
+            write: File::from(write),
+        })
     }
 
     fn configure_daemon(pipe: Option<&Self>, command: &mut Command, fixture: &'static str) {
@@ -268,12 +270,9 @@ fn diagnostic_pipe_does_not_capture_campaign_stdout() {
     for full in [false, true] {
         let mut pipe = DiagnosticPipe::new().unwrap();
         if full {
-            // SAFETY: fcntl queries the capacity of the owned pipe.
-            let capacity = unsafe { libc::fcntl(pipe.write.as_raw_fd(), libc::F_GETPIPE_SZ) };
+            let capacity = fcntl_getpipe_size(&pipe.write).unwrap();
             assert!(capacity > 0);
-            pipe.write
-                .write_all(&vec![b'x'; capacity as usize])
-                .unwrap();
+            pipe.write.write_all(&vec![b'x'; capacity]).unwrap();
         }
         let (read, mut write) = io::pipe().unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
@@ -427,10 +426,7 @@ fn c13_cleanup_reports_helper_reaped_during_cleanup() {
 struct Secret(Vec<u8>);
 impl Drop for Secret {
     fn drop(&mut self) {
-        for byte in &mut self.0 {
-            // SAFETY: the byte is exclusively borrowed for this write.
-            unsafe { std::ptr::write_volatile(byte, 0) };
-        }
+        self.0.as_mut_slice().zeroize();
     }
 }
 
@@ -448,6 +444,12 @@ fn transition(uid: u32) -> io::Result<()> {
     }
 }
 
+fn configure_identity(command: &mut Command, uid: u32) {
+    // SAFETY: the child callback captures only the UID and performs the fixed
+    // credential transition before exec.
+    unsafe { command.pre_exec(move || transition(uid)) };
+}
+
 type SocketPair = [tokio::net::TcpSocket; 2];
 
 fn reserve(address: std::net::SocketAddr) -> io::Result<tokio::net::TcpSocket> {
@@ -461,9 +463,8 @@ fn reserve(address: std::net::SocketAddr) -> io::Result<tokio::net::TcpSocket> {
 }
 
 fn handoff_descriptor(socket: tokio::net::TcpSocket, listening: bool) -> io::Result<OwnedFd> {
-    // SAFETY: listen operates on the owned TCP descriptor.
-    if listening && unsafe { libc::listen(socket.as_raw_fd(), 128) } != 0 {
-        return Err(io::Error::last_os_error());
+    if listening {
+        listen(&socket, 128)?;
     }
     // Duplicate above the handoff slots so either dup2 order is safe at exec.
     Ok(fcntl_dupfd_cloexec(socket.as_fd(), 6)?)
@@ -730,10 +731,7 @@ except OSError:
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        // SAFETY: only the fixed UID/GID transition runs before exec.
-        unsafe {
-            command.pre_exec(|| transition(OWNER));
-        }
+        configure_identity(&mut command, OWNER);
         helpers.spawn(&mut command);
         let (mut process, status) = helpers.finish();
         if !status.success() {
@@ -898,13 +896,7 @@ fn owner_command(
     let deadline = phase_end();
     if let Some(paste) = input {
         loop {
-            let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
-            // SAFETY: the master is owned and tcgetattr writes term on success.
-            let set = unsafe {
-                libc::tcgetattr(master.as_raw_fd(), term.as_mut_ptr()) == 0
-                    && term.assume_init().c_lflag & libc::ECHO == 0
-            };
-            if set {
+            if tcgetattr(&master).is_ok_and(|term| !term.local_modes.contains(LocalModes::ECHO)) {
                 break;
             }
             assert!(
@@ -1058,10 +1050,7 @@ fn publish_final(
         .stdout(Stdio::inherit())
         .stderr(Stdio::null());
     configure_publication_handoff(&mut command, read, diagnostics, node.fixture);
-    // SAFETY: the transition uses only syscalls after the descriptor handoff.
-    unsafe {
-        command.pre_exec(|| transition(DAEMON));
-    }
+    configure_identity(&mut command, DAEMON);
     helpers.spawn(&mut command);
     drop(command);
     nonblocking(&write).unwrap_or_else(|_| refuse("pipe-io"));
@@ -1254,10 +1243,7 @@ except OSError:
         .args(["-I", "-B", "-c", PROBE, operation])
         .arg(path)
         .env_clear();
-    // SAFETY: only the fixed fixture identity transition runs before exec.
-    unsafe {
-        command.pre_exec(move || transition(uid));
-    }
+    configure_identity(&mut command, uid);
     helpers.spawn(&mut command);
     assert_eq!(helpers.finish().1.code(), Some(if allowed { 0 } else { 2 }));
 }

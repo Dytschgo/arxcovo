@@ -1,7 +1,7 @@
 use std::ffi::CStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::thread;
@@ -17,6 +17,11 @@ use arx_guest::compose_backup::{
     MAX_BACKUP_BYTES, StagedBackupMeta, is_db_basename, verify_dir_file_no_follow_fstatat,
     verify_pinned_sqlite, verify_portable_sqlite_file,
 };
+
+use rustix::fs::{
+    AtFlags, Mode, OFlags, RenameFlags, fsync, mkdirat, openat, renameat, renameat_with, unlinkat,
+};
+use rustix::io::{Errno, fcntl_dupfd_cloexec};
 
 use super::{POLL_INTERVAL, bounded_read, effective_uid, filesystem_stat, invalid, numeric_kill};
 
@@ -959,14 +964,7 @@ impl ComposeStore for LinuxComposeStore {
 }
 
 fn dup_above_cloexec(fd: BorrowedFd<'_>, min_fd: libc::c_int) -> io::Result<OwnedFd> {
-    // SAFETY: fd is a live descriptor and F_DUPFD_CLOEXEC returns a fresh fd >= min_fd.
-    unsafe {
-        let dup = libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, min_fd);
-        if dup < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(OwnedFd::from_raw_fd(dup))
-    }
+    Ok(fcntl_dupfd_cloexec(fd, min_fd)?)
 }
 
 fn unlink_staging_artifacts(dir: BorrowedFd<'_>, leaf_name: &str) {
@@ -979,12 +977,7 @@ fn unlink_staging_artifacts(dir: BorrowedFd<'_>, leaf_name: &str) {
 
 // Callers pass a fixed basename or one validated by component().
 fn unlink_file_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
-    // SAFETY: dir stays open and name is a live, NUL-terminated string.
-    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    Ok(unlinkat(dir, name, AtFlags::empty())?)
 }
 
 // Both names are fixed basenames or have been validated by component().
@@ -994,36 +987,21 @@ fn rename_in_directory(
     destination: &CStr,
     no_replace: bool,
 ) -> io::Result<()> {
-    // Zero flags give renameat semantics, including replacement.
-    let flags = if no_replace {
-        libc::RENAME_NOREPLACE
+    if no_replace {
+        Ok(renameat_with(
+            dir,
+            source,
+            dir,
+            destination,
+            RenameFlags::NOREPLACE,
+        )?)
     } else {
-        0
-    };
-    // SAFETY: dir stays open and both names are live, NUL-terminated strings.
-    if unsafe {
-        libc::renameat2(
-            dir.as_raw_fd(),
-            source.as_ptr(),
-            dir.as_raw_fd(),
-            destination.as_ptr(),
-            flags,
-        )
-    } == 0
-    {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+        Ok(renameat(dir, source, dir, destination)?)
     }
 }
 
 fn sync_directory(dir: BorrowedFd<'_>) -> io::Result<()> {
-    // SAFETY: dir stays open until fsync returns.
-    if unsafe { libc::fsync(dir.as_raw_fd()) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    Ok(fsync(dir)?)
 }
 
 pub(super) fn component(name: &str) -> io::Result<std::ffi::CString> {
@@ -1040,20 +1018,14 @@ pub(super) fn open_at(
     mode: libc::mode_t,
 ) -> io::Result<OwnedFd> {
     let name = component(name)?;
-    // SAFETY: dir stays open, name is NUL-terminated, and a successful openat
-    // returns a fresh descriptor owned by the caller.
-    unsafe {
-        let fd = libc::openat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            libc::c_uint::from(mode),
-        );
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(OwnedFd::from_raw_fd(fd))
-    }
+    let flags =
+        OFlags::from_bits_retain(flags.cast_unsigned()) | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    Ok(openat(
+        dir,
+        name.as_c_str(),
+        flags,
+        Mode::from_bits_retain(mode),
+    )?)
 }
 
 /// Opens an absolute path one component at a time from `/`. Every directory
@@ -1092,12 +1064,9 @@ pub(super) fn private_subdir(
 ) -> io::Result<OwnedFd> {
     if create {
         let cname = component(name)?;
-        // SAFETY: parent is a live descriptor and cname a NUL-terminated component.
-        if unsafe { libc::mkdirat(parent.as_raw_fd(), cname.as_ptr(), 0o700) } != 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::AlreadyExists {
-                return Err(error);
-            }
+        match mkdirat(parent, cname.as_c_str(), Mode::RWXU) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
         }
     }
     let dir = open_at(parent, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
@@ -1162,7 +1131,7 @@ pub(super) fn replace_at(
 }
 
 pub(super) fn is_tmpfs(dir: BorrowedFd<'_>) -> io::Result<bool> {
-    Ok(filesystem_stat(dir)?.f_type == libc::TMPFS_MAGIC)
+    Ok(i128::from(filesystem_stat(dir)?.f_type) == i128::from(libc::TMPFS_MAGIC))
 }
 
 #[cfg(test)]

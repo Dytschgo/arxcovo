@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, PipeReader, PipeWriter, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 #[cfg(test)]
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
@@ -13,6 +13,14 @@ use std::time::{Duration, Instant};
 
 use arx_guest::compose::{self, CommandRunner, ComposeService, Invocation, RunResult};
 use arx_guest::{MAX_SCRIPT, ScriptExecution, ScriptExecutor, ScriptOutcome, serve_with_compose};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{OFlags, StatFs, fcntl_getfl, fcntl_setfl, fstatfs};
+use rustix::io::Errno;
+use rustix::pipe::fcntl_getpipe_size;
+use rustix::process::{
+    Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, geteuid, kill_current_process_group,
+    kill_process, kill_process_group, pidfd_open, pidfd_send_signal, waitid,
+};
 
 mod compose_runtime;
 mod docker_trial;
@@ -100,39 +108,9 @@ fn open_port() -> io::Result<File> {
     Ok(port)
 }
 
-#[derive(Clone, Copy)]
-enum FcntlInt {
-    GetStatusFlags,
-    SetStatusFlags(libc::c_int),
-    GetPipeCapacity,
-}
-
-fn fcntl_int(fd: BorrowedFd<'_>, request: FcntlInt) -> io::Result<libc::c_int> {
-    let (command, argument) = match request {
-        FcntlInt::GetStatusFlags => (libc::F_GETFL, None),
-        FcntlInt::SetStatusFlags(flags) => (libc::F_SETFL, Some(flags)),
-        FcntlInt::GetPipeCapacity => (libc::F_GETPIPE_SZ, None),
-    };
-    // SAFETY: the borrowed descriptor stays open. The enum selects the
-    // command and its variadic ABI together: no argument for either getter,
-    // and a promoted C int for F_SETFL.
-    let result = unsafe {
-        match argument {
-            Some(value) => libc::fcntl(fd.as_raw_fd(), command, value),
-            None => libc::fcntl(fd.as_raw_fd(), command),
-        }
-    };
-    if result == -1 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(result)
-    }
-}
-
 fn set_blocking(fd: BorrowedFd<'_>) -> io::Result<()> {
-    let flags = fcntl_int(fd, FcntlInt::GetStatusFlags)?;
-    fcntl_int(fd, FcntlInt::SetStatusFlags(flags & !libc::O_NONBLOCK))?;
-    Ok(())
+    let flags = fcntl_getfl(fd)?;
+    Ok(fcntl_setfl(fd, flags - OFlags::NONBLOCK)?)
 }
 
 fn verify_port_name(device: libc::dev_t) -> io::Result<()> {
@@ -495,7 +473,9 @@ fn verify_group(path: &Path, owner: u32) -> io::Result<()> {
         .open(path)?;
     let metadata = dir.metadata()?;
     let kind = filesystem_stat(dir.as_fd())?.f_type;
-    if kind != libc::CGROUP2_SUPER_MAGIC || metadata.uid() != owner || metadata.mode() & 0o022 != 0
+    if i128::from(kind) != i128::from(libc::CGROUP2_SUPER_MAGIC)
+        || metadata.uid() != owner
+        || metadata.mode() & 0o022 != 0
     {
         return Err(invalid());
     }
@@ -616,7 +596,7 @@ struct StallWatchdog {
 #[cfg(test)]
 impl StallWatchdog {
     fn expire_after_ready(&self, deadline: Instant) -> io::Result<bool> {
-        wait_readable(self.ready.as_raw_fd(), deadline)?;
+        wait_readable(&self.ready, deadline)?;
         let mut receipt = [0; 5];
         (&self.ready).read_exact(&mut receipt)?;
         let [a, b, c, d, inherited] = receipt;
@@ -633,9 +613,8 @@ impl PreparedScript {
             return Err(invalid());
         }
         let (input, mut writer) = io::pipe()?;
-        let capacity =
-            fcntl_int(writer.as_fd(), FcntlInt::GetPipeCapacity).map_err(|_| invalid())?;
-        if !usize::try_from(capacity).is_ok_and(|capacity| capacity >= script.len()) {
+        let capacity = fcntl_getpipe_size(&writer).map_err(|_| invalid())?;
+        if capacity < script.len() {
             return Err(invalid());
         }
         // The private pipe has room for the entire script before a reader runs.
@@ -866,7 +845,7 @@ impl ScriptChild {
         if let Some(error) = self.pidfd_error.take() {
             return Err(error);
         }
-        wait_readable(self.exec_reader.as_raw_fd(), deadline)?;
+        wait_readable(&self.exec_reader, deadline)?;
         // A pipe that becomes readable as the deadline expires is still a
         // timeout. Exec closes the writer; that close is not a successful wait
         // once the budget is spent.
@@ -887,27 +866,30 @@ impl ScriptChild {
 
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         if self.status.is_none() {
-            self.status = self.wait_status(0)?;
+            self.status = self.wait_status(WaitIdOptions::empty())?;
         }
         Ok(self.status)
     }
 
-    fn wait_status(&self, flags: libc::c_int) -> io::Result<Option<ExitStatus>> {
+    fn wait_status(&self, flags: WaitIdOptions) -> io::Result<Option<ExitStatus>> {
         if let Some(pidfd) = &self.pidfd {
-            match wait_child(libc::P_PIDFD, pidfd.as_raw_fd() as libc::id_t, flags) {
+            match wait_child(&WaitId::PidFd(pidfd.as_fd()), flags) {
                 // Linux 5.3 introduced pidfd_open before P_PIDFD wait.
                 Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {}
                 result => return result,
             }
         }
         // The sole waiter owns the numeric PID until it reaps the child.
-        wait_child(libc::P_PID, self.pid as libc::id_t, flags)
+        wait_child(
+            &WaitId::Pid(Pid::from_raw(self.pid).ok_or_else(invalid)?),
+            flags,
+        )
     }
 
     fn kill(&self) -> io::Result<()> {
         // WNOWAIT proves child ownership before the numeric group signal,
         // without giving up the PID. This service has no competing waiter.
-        if self.status.is_some() || self.wait_status(libc::WNOWAIT)?.is_some() {
+        if self.status.is_some() || self.wait_status(WaitIdOptions::NOWAIT)?.is_some() {
             return Ok(());
         }
         let group = numeric_kill(-self.pid);
@@ -920,86 +902,60 @@ impl ScriptChild {
 }
 
 fn open_pidfd(pid: libc::pid_t) -> io::Result<Option<OwnedFd>> {
-    // SAFETY: the caller has just forked this waitable child. A successful
-    // pidfd_open fd is fresh, close-on-exec, and owned by the caller.
-    unsafe {
-        let fd = libc::syscall(
-            libc::SYS_pidfd_open,
-            libc::c_long::from(pid),
-            0 as libc::c_ulong,
-        );
-        if fd >= 0 {
-            return Ok(Some(OwnedFd::from_raw_fd(fd as RawFd)));
-        }
+    let pid = Pid::from_raw(pid).ok_or_else(invalid)?;
+    match pidfd_open(pid, PidfdFlags::empty()) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::NOSYS) => Ok(None),
+        Err(error) => Err(error.into()),
     }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::ENOSYS) {
-        return Ok(None);
-    }
-    Err(error)
 }
 
-fn wait_child(
-    kind: libc::idtype_t,
-    id: libc::id_t,
-    flags: libc::c_int,
-) -> io::Result<Option<ExitStatus>> {
+fn wait_child(id: &WaitId<'_>, flags: WaitIdOptions) -> io::Result<Option<ExitStatus>> {
     loop {
-        // SAFETY: siginfo is valid writable storage. waitid with WNOHANG
-        // reports si_pid zero when there is no exit. A successful WEXITED
-        // report with a nonzero PID contains SIGCHLD status information.
-        unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            if libc::waitid(
-                kind,
-                id,
-                &raw mut info,
-                libc::WEXITED | libc::WNOHANG | flags,
-            ) == 0
-            {
-                if info.si_pid() == 0 {
-                    return Ok(None);
-                }
-                let status = info.si_status();
-                let raw = match info.si_code {
-                    libc::CLD_EXITED => status << 8,
-                    libc::CLD_KILLED => status,
-                    libc::CLD_DUMPED => status | 0x80,
-                    _ => return Err(invalid()),
+        match waitid(
+            id.clone(),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | flags,
+        ) {
+            Ok(None) => return Ok(None),
+            Ok(Some(status)) => {
+                let raw = if let Some(code) = status.exit_status() {
+                    code << 8
+                } else if let Some(signal) = status.terminating_signal() {
+                    if status.dumped() {
+                        signal | 0x80
+                    } else {
+                        signal
+                    }
+                } else {
+                    return Err(invalid());
                 };
                 return Ok(Some(ExitStatus::from_raw(raw)));
             }
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
+            Err(Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
         }
     }
 }
 
-fn wait_readable(fd: RawFd, deadline: Instant) -> io::Result<()> {
-    let mut poll = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
+fn wait_readable(fd: &impl AsFd, deadline: Instant) -> io::Result<()> {
+    let mut fds = [PollFd::new(fd, PollFlags::IN)];
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        let ms = (remaining.as_millis() + 1).min(i32::MAX as u128) as i32;
-        // SAFETY: poll is a single initialized descriptor record.
-        match unsafe { libc::poll(&mut poll, 1, ms) } {
-            -1 => {
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted {
-                    return Err(error);
-                }
-            }
-            0 => {}
-            _ if poll.revents & (libc::POLLIN | libc::POLLHUP) != 0 => return Ok(()),
-            _ => return Err(invalid()),
+        let ms = i32::try_from(remaining.as_millis() + 1)
+            .unwrap_or(i32::MAX)
+            .cast_unsigned();
+        let timeout = Timespec {
+            tv_sec: i64::from(ms / 1000),
+            tv_nsec: ((ms % 1000) * 1_000_000).into(),
+        };
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) | Err(Errno::INTR) => {}
+            Ok(_) if fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP) => return Ok(()),
+            Ok(_) => return Err(invalid()),
+            Err(error) => return Err(error.into()),
         }
     }
 }
@@ -1066,29 +1022,25 @@ enum KillTarget<'fd> {
 }
 
 fn send_sigkill(target: KillTarget<'_>) -> io::Result<()> {
-    // SAFETY: numeric targets are scalar PIDs or process groups whose
-    // ownership the caller verified. The borrowed descriptor stays open
-    // during the syscall, and null siginfo asks the kernel to supply it.
-    let result = unsafe {
-        match target {
-            KillTarget::Numeric(pid) => libc::c_long::from(libc::kill(pid, libc::SIGKILL)),
-            KillTarget::PidFd(pidfd) => libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                libc::c_long::from(pidfd.as_raw_fd()),
-                libc::c_long::from(libc::SIGKILL),
-                std::ptr::null::<libc::siginfo_t>(),
-                0 as libc::c_ulong,
-            ),
+    let result = match target {
+        KillTarget::Numeric(0) => kill_current_process_group(Signal::KILL),
+        KillTarget::Numeric(pid) => {
+            let Some(magnitude) = pid.checked_abs() else {
+                return Ok(()); // Linux returns ESRCH for this unrepresentable group ID.
+            };
+            let id = Pid::from_raw(magnitude).ok_or_else(invalid)?;
+            if pid < 0 {
+                kill_process_group(id, Signal::KILL)
+            } else {
+                kill_process(id, Signal::KILL)
+            }
         }
+        KillTarget::PidFd(pidfd) => pidfd_send_signal(pidfd, Signal::KILL),
     };
-    if result == 0 {
-        return Ok(());
+    match result {
+        Ok(()) | Err(Errno::SRCH) => Ok(()),
+        Err(error) => Err(error.into()),
     }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::ESRCH) {
-        return Ok(());
-    }
-    Err(error)
 }
 
 fn pause_until(deadline: Instant) -> io::Result<()> {
@@ -1101,19 +1053,11 @@ fn pause_until(deadline: Instant) -> io::Result<()> {
 }
 
 fn effective_uid() -> u32 {
-    // SAFETY: geteuid takes no arguments and has no failure mode.
-    unsafe { libc::geteuid() }
+    geteuid().as_raw()
 }
 
-fn filesystem_stat(fd: BorrowedFd<'_>) -> io::Result<libc::statfs> {
-    let mut stat = std::mem::MaybeUninit::uninit();
-    // SAFETY: fd stays open, and fstatfs initializes stat on success.
-    unsafe {
-        if libc::fstatfs(fd.as_raw_fd(), stat.as_mut_ptr()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(stat.assume_init())
-    }
+fn filesystem_stat(fd: BorrowedFd<'_>) -> io::Result<StatFs> {
+    Ok(fstatfs(fd)?)
 }
 
 fn bounded_read(reader: impl Read, limit: u64) -> io::Result<String> {
@@ -1139,28 +1083,20 @@ mod ffi_tests {
             .append(true)
             .custom_flags(libc::O_NONBLOCK)
             .open("/dev/null")?;
-        let flags = fcntl_int(file.as_fd(), FcntlInt::GetStatusFlags)?;
-        let expected = libc::O_APPEND | libc::O_NONBLOCK;
-        assert_eq!(flags & expected, expected);
+        let flags = fcntl_getfl(&file)?;
+        let expected = OFlags::APPEND | OFlags::NONBLOCK;
+        assert!(flags.contains(expected));
         set_blocking(file.as_fd())?;
-        assert_eq!(
-            fcntl_int(file.as_fd(), FcntlInt::GetStatusFlags)?,
-            flags & !libc::O_NONBLOCK
-        );
+        assert_eq!(fcntl_getfl(&file)?, flags - OFlags::NONBLOCK);
         Ok(())
     }
 
     #[test]
     fn pipe_capacity_is_positive_and_reports_non_pipe_errors() -> io::Result<()> {
         let (_reader, writer) = io::pipe()?;
-        assert!(fcntl_int(writer.as_fd(), FcntlInt::GetPipeCapacity)? > 0);
+        assert!(fcntl_getpipe_size(&writer)? > 0);
         let file = File::open("/dev/null")?;
-        assert_eq!(
-            fcntl_int(file.as_fd(), FcntlInt::GetPipeCapacity)
-                .unwrap_err()
-                .raw_os_error(),
-            Some(libc::EBADF)
-        );
+        assert_eq!(fcntl_getpipe_size(&file), Err(Errno::BADF));
         Ok(())
     }
 
