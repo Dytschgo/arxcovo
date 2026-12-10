@@ -621,6 +621,14 @@ pub(crate) struct Attributes {
 
 impl Attributes {
     pub(crate) fn new(count: u32) -> io::Result<Self> {
+        Self::new_with_init_hook(count, |_| Ok(()))
+    }
+
+    /// Runs the hook with the zeroed storage after sizing and before initialization.
+    pub(crate) fn new_with_init_hook(
+        count: u32,
+        before_init: impl FnOnce(&[usize]) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let initialize = |storage: &mut [usize], bytes: &mut usize| {
             let list = if storage.is_empty() {
                 null_mut()
@@ -638,6 +646,7 @@ impl Attributes {
             return Err(io::Error::other("invalid attribute list size"));
         }
         let mut storage = vec![0; bytes.div_ceil(size_of::<usize>())];
+        before_init(&storage)?;
         succeeded(initialize(&mut storage, &mut bytes))?;
         Ok(Self {
             storage,

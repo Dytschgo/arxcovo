@@ -112,8 +112,8 @@ use super::{
 #[cfg(test)]
 use crate::win32::last_error;
 use crate::win32::{
-    SidRef, create_file, current_process, current_process_token, is_well_known_sid, owned,
-    process_token, sid_bytes, terminate_job,
+    Attributes, SidRef, create_file, current_process, current_process_token, is_well_known_sid,
+    owned, process_token, sid_bytes, terminate_job,
 };
 #[cfg(test)]
 use std::mem::zeroed;
@@ -160,11 +160,9 @@ use windows_sys::Win32::{
         SystemServices::SE_GROUP_USE_FOR_DENY_ONLY,
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread,
-            STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-            WaitForSingleObject,
+            EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+            TerminateProcess, WaitForSingleObject,
         },
     },
 };
@@ -708,26 +706,38 @@ pub(super) fn run(
         }
     })
 }
-struct AttributeCleanup<F: FnMut()>(F);
-impl<F: FnMut()> Drop for AttributeCleanup<F> {
-    fn drop(&mut self) {
-        (self.0)();
+#[cfg(test)]
+fn before_attribute_init() -> std::io::Result<()> {
+    let stage = diag::Stage::AttrInit;
+    if let Some(error) = diag::stage(stage)
+        && diag::capture_injected(stage, error)
+    {
+        return Err(std::io::Error::from_raw_os_error(error.cast_signed()));
     }
+    Ok(())
 }
-fn staged_attributes(
-    mut initialize: impl FnMut(LPPROC_THREAD_ATTRIBUTE_LIST, &mut usize) -> i32,
-) -> std::result::Result<Vec<usize>, Reason> {
+
+fn launch_attributes(handles: &[HANDLE]) -> Result<Attributes, Reason> {
     stage!(diag::Stage::AttrSize);
-    let mut size = 0;
-    initialize(null_mut(), &mut size);
-    if !(1..=65_536).contains(&size) {
-        diagnostic!(diagnostic_failure(false, None));
-        return Err(Reason::ExecutionFailed);
-    }
-    let mut storage = vec![0; size.div_ceil(size_of::<usize>())];
-    stage!(diag::Stage::AttrInit);
-    ok(initialize(storage.as_mut_ptr().cast(), &mut size))?;
-    Ok(storage)
+    #[cfg(test)]
+    let result = Attributes::new_with_init_hook(1, |_| before_attribute_init());
+    #[cfg(not(test))]
+    let result = Attributes::new(1);
+    // The size check returns a Rust error. Initialization and injected failures
+    // carry a Win32 status.
+    let mut attributes = result.map_err(|error| {
+        if error.raw_os_error().is_none() {
+            diagnostic!(diagnostic_failure(false, None));
+            Reason::ExecutionFailed
+        } else {
+            execution_failed(&error)
+        }
+    })?;
+    stage!(diag::Stage::AttrUpdate);
+    attributes
+        .insert(PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, handles)
+        .map_err(|error| execution_failed(&error))?;
+    Ok(attributes)
 }
 #[expect(
     clippy::too_many_lines,
@@ -791,22 +801,8 @@ fn run_inner(
     )
     .map_err(|error| execution_failed(&error))?;
     let handles = [nul.as_raw_handle(), out_w.0, err_w.0];
+    let mut attributes = launch_attributes(&handles)?;
     unsafe {
-        let mut storage =
-            staged_attributes(|list, size| InitializeProcThreadAttributeList(list, 1, 0, size))?;
-        let list = storage.as_mut_ptr().cast();
-        // The guard deletes the initialized list before its storage drops.
-        let _cleanup = AttributeCleanup(|| DeleteProcThreadAttributeList(list));
-        stage!(diag::Stage::AttrUpdate);
-        ok(UpdateProcThreadAttribute(
-            list,
-            0,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-            handles.as_ptr().cast(),
-            size_of_val(&handles),
-            null_mut(),
-            null(),
-        ))?;
         // The list is sealed; fixture duplicates cannot enter child inheritance.
         #[cfg(test)]
         let mut replay_writers = native_replay::retain_if_active(&out_w, &err_w)?;
@@ -816,7 +812,7 @@ fn run_inner(
         startup.StartupInfo.hStdInput = nul.as_raw_handle();
         startup.StartupInfo.hStdOutput = out_w.0;
         startup.StartupInfo.hStdError = err_w.0;
-        startup.lpAttributeList = list;
+        startup.lpAttributeList = attributes.pointer();
         let mut pi = PROCESS_INFORMATION::default();
         let env = environment(settings);
         stage!(diag::Stage::CreateProcess);
@@ -1154,21 +1150,20 @@ pub(crate) mod tests {
     }
     #[test]
     fn injected_attr_init_skips_native_initialization_after_sizing() {
-        let mut probes = 0;
-        let (result, observed) = diag::observe(|| {
+        let (error, observed) = diag::observe(|| {
             diag::arm(diag::Stage::AttrInit, 55);
             let _invocation = diag::Invocation::enter();
-            staged_attributes(|list, size| {
-                assert!(list.is_null());
-                probes += 1;
-                *size = 64;
-                0
+            Attributes::new_with_init_hook(1, |storage| {
+                assert!(!storage.is_empty());
+                assert!(storage.iter().all(|&word| word == 0));
+                before_attribute_init()
             })
+            .err()
+            .and_then(|error| error.raw_os_error())
         });
-        assert_eq!(
-            (result, probes, observed.consumed),
-            (Err(Reason::ExecutionFailed), 1, 1)
-        );
+        assert_eq!(error, Some(55));
+        assert_eq!(observed.consumed, 1);
+        assert_eq!(observed.record.unwrap().stage, Some(diag::Stage::AttrInit));
     }
     #[test]
     fn token_dword_reads_only_aligned_reported_bytes() {
