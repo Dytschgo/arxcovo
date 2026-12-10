@@ -370,24 +370,39 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(len(calls), 4)
 
     def test_failed_build_restores_sources_without_running_tests(self):
-        calls = []
-        def runner(cmd, root, seconds, limit=d.LIMIT):
-            if cmd[0] == "git":
-                return 0, "".join(f"100644 {'c'*40} 0\t{p}\0" for p in (*d.TARGETS, d.MANIFEST)), 0.01
-            calls.append(cmd)
-            self.assertIn("--no-run", cmd)
-            if "--test" in cmd:
-                self.target.write_bytes(b"synthetic damage")
-                raise d.GuardError("deadline")
-            return 0, "", 0.01
-        output = io.StringIO()
-        with patch.object(d, "PINS", {p: d.sha(self.original) for p in d.TARGETS}), \
-                patch.object(d, "load_mutations", return_value=[self.row]), \
-                contextlib.redirect_stdout(output), self.assertRaisesRegex(d.GuardError, "deadline"):
-            d.execute(self.root, runner)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(self.target.read_bytes(), self.original)
-        self.assertEqual(json.loads(output.getvalue().splitlines()[-1])["label"], "restored_sources")
+        for reason in ("deadline", "build_failed"):
+            with self.subTest(reason=reason):
+                calls = []
+                before = d.fingerprint(self.root)
+
+                def runner(cmd, root, seconds, limit=d.LIMIT):
+                    if cmd[0] == "git":
+                        return 0, "".join(f"100644 {'c'*40} 0\t{p}\0" for p in (*d.TARGETS, d.MANIFEST)), 0.01
+                    calls.append(cmd)
+                    self.assertIn("--no-run", cmd)
+                    if "--test" in cmd:
+                        self.target.write_bytes(b"synthetic damage")
+                        if reason == "deadline":
+                            raise d.GuardError("deadline")
+                        return 101, "error: compiler failed", 0.01
+                    return 0, "", 0.01
+
+                output = io.StringIO()
+                with patch.object(d, "PINS", {p: d.sha(self.original) for p in d.TARGETS}), \
+                        patch.object(d, "load_mutations", return_value=[self.row]), \
+                        patch.object(d, "fingerprint", wraps=d.fingerprint) as fingerprint, \
+                        contextlib.redirect_stdout(output):
+                    with self.assertRaisesRegex(d.GuardError, f"^{reason}$"):
+                        d.execute(self.root, runner)
+                self.assertEqual(calls, [
+                    d.command(build_only=True), d.command(binary="unix_shim", build_only=True),
+                ])
+                self.assertEqual(fingerprint.call_count, 2)
+                for target, original in self.originals.items():
+                    self.assertEqual((self.root / target).read_bytes(), original)
+                self.assertEqual(json.loads(output.getvalue().splitlines()[-1]), {
+                    "label": "restored_sources", "status": "restored", "sha256": before,
+                })
 
 
 if __name__ == "__main__":
