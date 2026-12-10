@@ -91,6 +91,18 @@ impl EffectGrant {
     pub(crate) fn deadline_mono_ms(&self) -> u64 {
         self.deadline_mono_ms
     }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    pub(super) fn clone_deadline(self, vm: [u8; 16], operation: [u8; 16]) -> Option<u64> {
+        // Clone grants use the wire's boot field for the VM, before any guest boot exists.
+        (self.kind == GrantKind::Clone && self.boot == vm && self.operation == operation)
+            .then_some(self.deadline_mono_ms)
+    }
     /// The fixed-layout wire form pushed over the private actor protocol.
     pub(crate) fn wire(&self) -> [u8; GRANT_WIRE] {
         let mut out = [0; GRANT_WIRE];
@@ -278,9 +290,25 @@ impl GrantRegistry {
     /// the same boot, operation, kind, activation and epoch, and its (possibly renewed)
     /// deadline must lie strictly after `now`. A forged or substituted grant admits nothing.
     pub(crate) fn admits(&self, grant: &EffectGrant, now_mono_ms: u64) -> bool {
-        !self.closed.load(Ordering::SeqCst)
-            && grant.epoch == self.epoch
-            && self.inner().live.get(&grant.grant_id).is_some_and(|g| {
+        !self.closed.load(Ordering::SeqCst) && self.matches(&self.inner(), grant, now_mono_ms)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    pub(super) fn admits_clone_edge(&self, grant: &EffectGrant, now_mono_ms: u64) -> bool {
+        now_mono_ms < grant.deadline_mono_ms
+            && self.inner.try_lock().is_ok_and(|inner| {
+                self.matches(&inner, grant, now_mono_ms) && !self.closed.load(Ordering::SeqCst)
+            })
+    }
+
+    fn matches(&self, inner: &Inner, grant: &EffectGrant, now_mono_ms: u64) -> bool {
+        grant.epoch == self.epoch
+            && inner.live.get(&grant.grant_id).is_some_and(|g| {
                 (g.boot, g.operation, g.kind, g.activation_digest, g.epoch)
                     == (
                         grant.boot,

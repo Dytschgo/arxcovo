@@ -89,10 +89,19 @@ pub(in crate::vm::linux_storage) enum Effect {
         sha256: [u8; 32],
     },
     FinishPrepared,
-    InspectRestart,
 }
 
 impl Effect {
+    pub(in crate::vm::linux_storage) fn is_preparation(&self) -> bool {
+        matches!(
+            self,
+            Self::InspectPreparationRoot
+                | Self::CreatePreparedSlot
+                | Self::CreatePreparedLeaf { .. }
+                | Self::FinishPrepared
+        )
+    }
+
     pub(in crate::vm::linux_storage) fn opcode(&self) -> u8 {
         match self {
             Self::StageFlat => 1,
@@ -107,7 +116,6 @@ impl Effect {
             Self::CreatePreparedSlot => 10,
             Self::CreatePreparedLeaf { .. } => 11,
             Self::FinishPrepared => 12,
-            Self::InspectRestart => 13,
         }
     }
 
@@ -168,8 +176,7 @@ impl Effect {
                 | Self::SyncFlatAbsence
                 | Self::RemovePrepared { .. }
                 | Self::SyncPreparedAbsence
-                | Self::FinishPrepared
-                | Self::InspectRestart,
+                | Self::FinishPrepared,
                 Reply::Complete,
             ) => true,
             (

@@ -3,7 +3,7 @@
 
 pub(in crate::vm::linux_storage) mod effect_wire;
 #[cfg(test)]
-pub(super) mod fixture;
+pub(in crate::vm::linux_storage) mod fixture;
 mod local_journal;
 pub(super) mod manager;
 mod operations;
@@ -252,6 +252,17 @@ impl WriterLink {
         input: Option<OwnedFd>,
         by: Instant,
     ) -> Result<Reply> {
+        self.perform_guarded(active, work, input, by, || Ok(()))
+    }
+
+    pub(super) fn perform_guarded(
+        &mut self,
+        active: Activation,
+        work: Work,
+        input: Option<OwnedFd>,
+        by: Instant,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<Reply> {
         self.check()?;
         let result = (|| {
             work.effect.check(active)?;
@@ -277,6 +288,7 @@ impl WriterLink {
                 &context.encode(&record, false)?,
                 input.as_ref().map(|checked| checked.0.as_fd()),
                 by,
+                authorize,
             )?;
             let (reply, _): (Record<Reply>, _) =
                 context.receive(&self.socket, &self.peer, true, sequence, by)?;

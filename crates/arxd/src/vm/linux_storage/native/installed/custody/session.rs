@@ -48,7 +48,7 @@ use super::recovery::EffectJournal;
 use helper::effect_wire::Reply;
 #[cfg(test)]
 use requests::dispatch;
-pub(super) use requests::{Authorization, Call, Request};
+pub(super) use requests::{Call, CloneGrantSource, Request};
 #[cfg(test)]
 use std::time::Duration;
 
@@ -248,7 +248,9 @@ impl Selection {
                 }) == target
             }
             Self::PlannedProbe => {
-                expected.is_none() && target.scope == probe && target.allocation.is_some()
+                expected.is_none_or(|held| held == target)
+                    && target.scope == probe
+                    && target.allocation.is_some()
             }
             Self::Held => expected == Some(target),
         };
@@ -422,3 +424,6 @@ impl InstalledWriterIssuer for UnboundIssuer {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(in crate::vm::linux_storage) use tests::p1::run_interrupted_recovery;

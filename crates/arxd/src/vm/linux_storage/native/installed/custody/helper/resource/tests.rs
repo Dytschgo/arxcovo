@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::vm::linux_storage::clone::writer::ClaimAllocation;
+use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 
 #[test]
 fn outer_role_accepts_only_the_pinned_nonreadable_directory() {
@@ -13,14 +14,83 @@ fn outer_role_accepts_only_the_pinned_nonreadable_directory() {
     let path = open(temp.path(), OFlags::PATH);
     assert!(path_only_outer(&path, pinned).unwrap());
     assert!(!path_only_outer(&read, pinned).unwrap());
+    let reopened = reopen_outer(&path, pinned).unwrap();
+    assert_eq!(directory_identity(reopened.as_fd()).unwrap(), pinned);
+    assert!(!fs::fcntl_getfl(&reopened).unwrap().contains(OFlags::PATH));
     assert_eq!(
         rustix::io::read(&path, &mut [0; 1]),
         Err(rustix::io::Errno::BADF)
     );
     let other = crate::service::application::tests::private_temp();
-    assert!(!path_only_outer(&open(other.path(), OFlags::PATH), pinned).unwrap());
+    let other = open(other.path(), OFlags::PATH);
+    assert!(!path_only_outer(&other, pinned).unwrap());
+    assert!(reopen_outer(&other, pinned).is_err());
     let backing = File::open("/dev/null").unwrap().into();
     assert!(!path_only_outer(&backing, pinned).unwrap());
+}
+
+const DAC_FIXTURE: &str = "ARX_WRITER_OUTER_DAC_FIXTURE";
+
+#[test]
+fn outer_reopen_obeys_installing_owner_dac() {
+    if let Some(root) = std::env::var_os(DAC_FIXTURE) {
+        assert!(!rustix::process::geteuid().is_root());
+        check_outer_layout(std::path::Path::new(&root));
+        return;
+    }
+    let temp = crate::service::application::tests::private_temp();
+    let root = temp.path();
+    let is_root = rustix::process::geteuid().is_root();
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (leaf, mode) in [
+        ("readable", 0o755),
+        ("search-only", if is_root { 0o711 } else { 0o111 }),
+    ] {
+        let path = root.join(leaf);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    if is_root {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(module_path!(), "::outer_reopen_obeys_installing_owner_dac")
+                    .trim_start_matches("arxd::"),
+            ])
+            .env(DAC_FIXTURE, root)
+            .gid(65_534)
+            .uid(65_534)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+            "{child:?}"
+        );
+    } else {
+        check_outer_layout(root);
+    }
+}
+
+fn check_outer_layout(root: &std::path::Path) {
+    for (leaf, readable) in [("readable", true), ("search-only", false)] {
+        let path = fs::open(
+            root.join(leaf),
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            fs::Mode::empty(),
+        )
+        .unwrap();
+        let pin = directory_identity(path.as_fd()).unwrap();
+        assert!(path_only_outer(&path, pin).unwrap());
+        let result = reopen_outer(&path, pin);
+        if readable {
+            assert_eq!(directory_identity(result.unwrap().as_fd()).unwrap(), pin);
+        } else {
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<rustix::io::Errno>(),
+                Some(&rustix::io::Errno::ACCESS)
+            );
+        }
+    }
 }
 
 #[test]

@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::{
+    mcp::vm::linux_test_run::OwnedTestVm,
+    service::linux_test_installed::runtime::CloneGrant,
+    vm::{ArtifactSlot, DiskClaim, InstalledCreatePlan, OperationRef, PairSlots, Receipt, Status},
+};
 
 #[test]
 fn empty_ledger_probe_retains_the_p1_identity_while_advancing_the_writer() {
@@ -35,7 +40,7 @@ fn empty_ledger_probe_retains_the_p1_identity_while_advancing_the_writer() {
             assert_ne!(successor.identity, first.identity);
         });
         service
-            .run(Some(&Journal), &ready, &queue, deadline())
+            .run(Some(&JOURNAL), &ready, &queue, deadline())
             .unwrap();
         requester.join().unwrap();
     });
@@ -66,7 +71,7 @@ fn missing_manager_provisioner_preserves_the_predecessor_epoch() {
     let published = PublishedWriter::default();
     assert!(
         custody(&f, &manager, &published)
-            .bootstrap(Some(&Journal), deadline())
+            .bootstrap(Some(&JOURNAL), deadline())
             .is_err()
     );
     let epoch = f
@@ -87,7 +92,7 @@ fn missing_manager_provisioner_preserves_the_predecessor_epoch() {
 fn probe_to_vm_turnover_and_same_boot_restart_keep_the_exact_held_assignment() {
     let f = Fixture::new();
     let prior = f.writer();
-    let allocation = f.reserve(&prior, CloneLayout::Flat).allocation();
+    let allocation = f.reserve(&prior, CloneLayout::Prepared).allocation();
     let journal = f.enrollment.journal_binding();
     let vm = f
         .store()
@@ -97,11 +102,12 @@ fn probe_to_vm_turnover_and_same_boot_restart_keep_the_exact_held_assignment() {
     assert_eq!(vm.allocation, Some(allocation));
     assert_ne!(vm.scope.gid, PROBE.gid);
     assert_ne!(vm.scope.anchor, PROBE.anchor);
+    hide_held(f.store());
     f.store()
         .transact(|db| {
             db.execute_batch(
-                "CREATE TEMP TABLE p1_held AS SELECT * FROM linux_test_allocation_v1;
-            DELETE FROM linux_test_allocation_v1;",
+                "CREATE TEMP TABLE p1_prepares (observed INTEGER NOT NULL);
+             INSERT INTO p1_prepares VALUES (0);",
             )?;
             Ok(())
         })
@@ -109,43 +115,39 @@ fn probe_to_vm_turnover_and_same_boot_restart_keep_the_exact_held_assignment() {
     let manager = Manager::default();
     let published = PublishedWriter::default();
     let mut service = custody(&f, &manager, &published);
-    let mut session = service.bootstrap(Some(&Journal), deadline()).unwrap();
-    assert!(session.target.allocation.is_none() && session.target.scope == PROBE);
-    published.publish_bootstrap(session.binding).unwrap();
-    let initial = session.binding;
-
-    f.store()
-        .transact(|db| {
-            db.execute_batch("INSERT INTO linux_test_allocation_v1 SELECT * FROM p1_held;")?;
-            Ok(())
-        })
-        .unwrap();
-    service
-        .on_assignment(
-            &Journal,
-            &mut session,
-            vm,
-            Selection::Held,
-            deadline(),
-            |_| Ok(()),
-        )
-        .unwrap();
-    assert!(session.target == vm);
-    assert_eq!(session.binding.epoch.number, initial.epoch.number + 1);
-    assert_eq!(published.bootstrap_identity(), Some(initial.identity));
-    service
-        .slot
-        .retire(|link| manager.drain(link, deadline()))
-        .unwrap();
+    let store = f.store();
+    let initial_epoch = prior.epoch().number + 1;
+    run_queue(&mut service, &JOURNAL, |requests| {
+        let initial = published.get().unwrap();
+        assert_eq!(initial.epoch.number, initial_epoch);
+        assert_eq!(published.bootstrap_identity(), Some(initial.identity));
+        restore_held(store);
+        request_preparation(requests, store, allocation);
+        refuse_restart(requests);
+        assert_eq!(published.get().unwrap().epoch.number, initial_epoch + 1);
+        assert_eq!(published.bootstrap_identity(), Some(initial.identity));
+    });
 
     let next_publication = PublishedWriter::default();
     let mut successor = custody(&f, &manager, &next_publication);
-    let reopened = successor.bootstrap(Some(&Journal), deadline()).unwrap();
-    assert!(reopened.target == vm);
-    assert_eq!(
-        reopened.binding.epoch.number,
-        session.binding.epoch.number + 1
-    );
+    run_queue(&mut successor, &JOURNAL, |requests| {
+        let reopened = next_publication.get().unwrap();
+        assert_eq!(reopened.epoch.number, initial_epoch + 2);
+        assert_eq!(
+            next_publication.bootstrap_identity(),
+            Some(reopened.identity)
+        );
+        request_preparation(requests, store, allocation);
+        assert_eq!(next_publication.get().unwrap().identity, reopened.identity);
+        let observed = store
+            .read_only(|db| {
+                Ok(db.query_row("SELECT observed FROM p1_prepares", [], |row| {
+                    row.get::<_, i64>(0)
+                })?)
+            })
+            .unwrap();
+        assert_eq!(observed, 2);
+    });
     assert_eq!(
         *manager.events.borrow(),
         [
@@ -154,12 +156,191 @@ fn probe_to_vm_turnover_and_same_boot_restart_keep_the_exact_held_assignment() {
             Event::Start(vm.scope.id, Some(allocation), false),
             Event::Drain,
             Event::Start(vm.scope.id, Some(allocation), false),
+            Event::Drain,
         ]
     );
-    successor
-        .slot
-        .retire(|link| manager.drain(link, deadline()))
+}
+
+fn request_preparation(requests: &mpsc::SyncSender<Call>, store: &VmStore, allocation: Allocation) {
+    let operation = allocation.operation;
+    let generation = allocation.generation;
+    let vm_id = store
+        .read_only(|db| {
+            Ok(
+                db.query_row("SELECT vm FROM linux_test_allocation_v1", [], |row| {
+                    row.get(0)
+                })?,
+            )
+        })
         .unwrap();
+    let plan = InstalledCreatePlan {
+        owned_vm: OwnedTestVm {
+            owner: [1; 16],
+            vm_id,
+            generation,
+            claim: operation,
+        },
+        operation: OperationRef {
+            id: operation,
+            receipt: Receipt {
+                activity_id: allocation.activity,
+                status: Status::Pending,
+            },
+        },
+        slots: PairSlots {
+            disk: ArtifactSlot {
+                generation,
+                role: "disk",
+                key: allocation.key,
+            },
+            vars: ArtifactSlot {
+                generation,
+                role: "vars",
+                key: allocation.vars,
+            },
+        },
+        disk: DiskClaim {
+            images: 16_384,
+            staging: 0,
+            metadata: 0,
+        },
+        expires_ms: i64::MAX,
+    };
+    let (done, reply) = tokio::sync::oneshot::channel();
+    requests
+        .send(Call {
+            by: deadline(),
+            request: Request::Prepare(
+                Box::new(plan),
+                Arc::new(move || Some(CloneGrant::fixture(vm_id, operation).0)),
+                done,
+            ),
+        })
+        .unwrap();
+    let refusal = reply.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        "fixture stopped after the verified root checkpoint"
+    );
+}
+
+fn refuse_restart(requests: &mpsc::SyncSender<Call>) {
+    let (done, reply) = mpsc::sync_channel(1);
+    requests
+        .send(Call {
+            by: deadline(),
+            request: Request::Restart(done),
+        })
+        .unwrap();
+    assert!(reply.recv_timeout(Duration::from_secs(4)).unwrap().is_err());
+}
+
+fn hide_held(store: &VmStore) {
+    store
+        .transact(|db| {
+            db.execute_batch(
+                "CREATE TEMP TABLE p1_held AS SELECT * FROM linux_test_allocation_v1;
+             DELETE FROM linux_test_allocation_v1;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn restore_held(store: &VmStore) {
+    store
+        .transact(|db| {
+            db.execute_batch("INSERT INTO linux_test_allocation_v1 SELECT * FROM p1_held;")?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn run_queue(
+    service: &mut Custody<'_>,
+    journal: &dyn RecoveryJournal,
+    request: impl FnOnce(&mpsc::SyncSender<Call>) + Send,
+) {
+    let (ready, started) = mpsc::sync_channel::<Result<()>>(1);
+    let (sender, queue) = mpsc::sync_channel::<Call>(1);
+    std::thread::scope(|threads| {
+        let requester = threads.spawn(move || {
+            started
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap()
+                .unwrap();
+            request(&sender);
+        });
+        service
+            .run(Some(journal), &ready, &queue, deadline())
+            .unwrap();
+        requester.join().unwrap();
+    });
+    service
+        .slot
+        .retire(|link| service.manager.drain(link, deadline()))
+        .unwrap();
+}
+
+#[test]
+fn held_probe_plan_reopens_only_the_exact_claim() {
+    for matches in [true, false] {
+        let f = Fixture::new();
+        let prior = f.writer();
+        let allocation = f.reserve(&prior, CloneLayout::Flat).allocation();
+        let held = f
+            .store()
+            .read_only(|db| held_target(db, f.enrollment.journal_binding()))
+            .unwrap()
+            .unwrap();
+        let planned = if matches {
+            allocation
+        } else {
+            Allocation {
+                key: [98; 16],
+                ..allocation
+            }
+        };
+        let journal = Journal {
+            planned: Some(planned),
+        };
+        hide_held(f.store());
+        let manager = Manager::default();
+        let published = PublishedWriter::default();
+        let mut service = custody(&f, &manager, &published);
+        service.probe = held.scope;
+        let store = f.store();
+        run_queue(&mut service, &journal, |requests| {
+            let before = published.get().unwrap();
+            restore_held(store);
+            let (done, reply) = mpsc::sync_channel(1);
+            requests
+                .send(Call {
+                    by: deadline(),
+                    request: Request::Probe(4096, 1, done),
+                })
+                .unwrap();
+            assert_eq!(
+                reply.recv_timeout(Duration::from_secs(4)).unwrap().is_ok(),
+                matches
+            );
+            assert_eq!(
+                published.get().unwrap().epoch.number,
+                before.epoch.number + i64::from(matches)
+            );
+        });
+        let events = manager.events.borrow();
+        if matches {
+            assert!(matches!(events.as_slice(), [
+                Event::Start(_, None, false), Event::Drain, Event::Start(_, Some(found), false), Event::Drain,
+            ] if *found == allocation));
+        } else {
+            assert!(matches!(
+                events.as_slice(),
+                [Event::Start(_, None, false), Event::Drain]
+            ));
+        }
+    }
 }
 
 #[test]
@@ -203,7 +384,7 @@ fn prior_boot_matrix_drains_each_recovery_before_advancing_to_normal_p1() {
         };
         let published = PublishedWriter::default();
         let mut service = custody(&f, &manager, &published);
-        let session = service.bootstrap(Some(&Journal), deadline()).unwrap();
+        let session = service.bootstrap(Some(&JOURNAL), deadline()).unwrap();
         assert!(session.target.allocation.is_none() && session.target.scope == PROBE);
         assert_eq!(session.binding.epoch.number, prior.epoch().number + 1);
         assert!(f.receipt(claim));

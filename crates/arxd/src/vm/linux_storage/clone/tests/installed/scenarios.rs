@@ -8,6 +8,9 @@ use crate::vm::{
     template::linux_prepare::{PinnedAsset, PreparedArtifact, tests::stage_fixture_seed},
 };
 
+#[path = "scenarios/interrupted_p1.rs"]
+mod interrupted_p1;
+
 #[test]
 fn checkpointed_unlink_refuses_substitution_and_replays_after_a_lost_reply() {
     use crate::vm::{

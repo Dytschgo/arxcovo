@@ -19,8 +19,8 @@ use super::{
     release::{LiveWitnesses, ReceiptKey},
     release_store::{Preparation, PublicPreimage},
     runtime::{
-        BoxFuture, CloneEffectFailure, InstalledClock, InstalledTestEffects, LiveBackendPort,
-        QualificationResult,
+        BoxFuture, CloneEffectFailure, CloneGrants, InstalledClock, InstalledTestEffects,
+        LiveBackendPort, QualificationResult,
     },
     session::ActorSession,
     witness::{self, DeploymentFacts, Phase, WitnessSources},
@@ -297,8 +297,21 @@ impl InstalledTestEffects for NativeInstalledEffects {
     /// Native clone effects require the store-backed storage grant and attested guest ledger.
     fn prepare_clone(
         &self,
+        _: &InstalledCreatePlan,
+        _: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> BoxFuture<'_, std::result::Result<PreparedCloneCustody, CloneEffectFailure>> {
+        Box::pin(async {
+            Err(CloneEffectFailure {
+                cleanup_confirmed: true,
+                cause: Some(FailureReason::CloneFailed),
+            })
+        })
+    }
+
+    fn prepare_clone_granted(
+        &self,
         plan: &InstalledCreatePlan,
-        authorize: Arc<dyn Fn() -> bool + Send + Sync>,
+        grants: Arc<CloneGrants>,
     ) -> BoxFuture<'_, std::result::Result<PreparedCloneCustody, CloneEffectFailure>> {
         let plan = plan.clone();
         Box::pin(async move {
@@ -309,7 +322,7 @@ impl InstalledTestEffects for NativeInstalledEffects {
             route
                 .deployment
                 .custody()
-                .prepare_clone(plan, authorize)
+                .prepare_clone(plan, Arc::new(move || grants.acquire()))
                 .await
                 .map_err(|_| CloneEffectFailure {
                     cleanup_confirmed: false,
@@ -397,12 +410,12 @@ impl InstalledTestEffects for NativeInstalledEffects {
         self.deployment.verify_preimage()
     }
 
-    fn open_restart_media(&self, clone: &CommittedClone) -> Result<(fs::File, fs::File)> {
+    fn open_restart_media(&self, _: &CommittedClone) -> Result<(fs::File, fs::File)> {
         let route = self
             .route
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("storage custody unavailable"))?;
-        route.deployment.custody().open_restart_media(clone)
+        route.deployment.custody().open_restart_media()
     }
 
     fn matches_candidate_paths(&self, test_root: &str, golden_path: &str) -> bool {

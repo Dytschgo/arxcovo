@@ -9,9 +9,7 @@ use super::{
     session::Target,
 };
 use crate::{
-    store::vm::{
-        VmStore, installed_linux::PreparedCloneCustody, linux_committed::proof::CommittedClone,
-    },
+    store::vm::{VmStore, installed_linux::PreparedCloneCustody},
     vm::{
         Id, InstalledCreatePlan,
         linux_storage::{
@@ -24,7 +22,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::{fs::File, os::fd::OwnedFd, time::Instant};
+use std::{os::fd::OwnedFd, time::Instant};
 
 /// Each work item is authorized and confirmed against the current lease.
 /// The adapter may commit a checkpoint for one operation before asking for
@@ -63,15 +61,6 @@ pub(in crate::vm::linux_storage) trait RecoveryJournal: Send {
         _plan: &InstalledCreatePlan,
         _effect: &mut Dispatch<'_>,
     ) -> Result<PreparedCloneCustody> {
-        Err(UNCONFIRMED.into())
-    }
-
-    fn restart_media(
-        &self,
-        _clone: &CommittedClone,
-        _effect: &mut Dispatch<'_>,
-    ) -> Result<(File, File)> {
-        // Writable media transport binds in Step 3d.
         Err(UNCONFIRMED.into())
     }
 

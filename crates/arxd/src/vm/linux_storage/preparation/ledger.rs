@@ -199,6 +199,42 @@ impl RecordedPreparation {
     }
 }
 
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(in crate::vm::linux_storage) fn recovery_fixture_readback(
+    db: &Connection,
+    scope: ClaimScope,
+    step: DisposalProgress,
+    phase: PreparationPhase,
+) -> Result<
+    crate::vm::linux_storage::native::installed::custody::helper::effect_wire::PreparedReadback,
+> {
+    use crate::vm::linux_storage::native::installed::custody::helper::effect_wire::PreparedReadback;
+
+    let record = RecordedPreparation::load(db, scope)?;
+    ensure!(record.progress <= step, REFUSED);
+    let members: Vec<_> = record
+        .checkpoints()
+        .filter(|(checkpoint, _)| disposal_step(*checkpoint).is_none_or(|found| found >= step))
+        .map(|(checkpoint, member)| (checkpoint, member.incarnation))
+        .collect();
+    let target = members
+        .iter()
+        .map(|&(checkpoint, _)| checkpoint)
+        .find(|&checkpoint| disposal_step(checkpoint) == Some(step))
+        .ok_or(REFUSED)?;
+    Ok(PreparedReadback {
+        phase,
+        target,
+        members,
+    })
+}
+
 pub(super) fn remaining_inodes(
     db: &Connection,
     writer: &StorageWriter<'_, impl PreparedStorage>,

@@ -56,6 +56,7 @@ struct Fixture {
     prior_boot: Cell<Id>,
     stopped: Cell<Option<ReleaseOwner>>,
     bound_epoch: Cell<Option<WriterEpoch>>,
+    held_lease: Cell<Option<LeasePin>>,
     inode_edges: RefCell<Vec<(u64, u64)>>,
 }
 
@@ -87,6 +88,7 @@ impl Fixture {
             prior_boot: Cell::new(BOOT_A),
             stopped: Cell::new(None),
             bound_epoch: Cell::new(None),
+            held_lease: Cell::new(None),
             inode_edges: RefCell::new(Vec::new()),
         }
     }
@@ -412,6 +414,7 @@ impl InstalledWriterIssuer for Fixture {
             lease: [41; 16],
             generation: 42,
         };
+        self.held_lease.set(Some(pin));
         Ok(Box::new(Lease {
             fixture: self,
             pin: Cell::new(pin),

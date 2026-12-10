@@ -6,10 +6,18 @@
 
 use super::{
     super::grants::{EffectGrant, GrantKind, GrantRegistry, GrantRequest},
-    InstalledTestEffects, InstalledTestRuntime, IntakeBinding, ReplyLifecycle, mono_ms,
+    InstalledTestRuntime, IntakeBinding, ReplyLifecycle, mono_ms,
 };
 use crate::vm::Id;
 use std::sync::Arc;
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(super) mod edge;
 
 /// Per-operation Clone grant source for one admitted create. Each `acquire` re-runs the full
 /// live release predicate, holds its guard while registering one exact grant, and drops it.
@@ -25,7 +33,7 @@ pub(crate) struct CloneGrants {
 pub(crate) struct CloneGrant {
     registry: Arc<GrantRegistry>,
     grant: EffectGrant,
-    effects: Arc<dyn InstalledTestEffects>,
+    now: Box<dyn Fn() -> Option<u64> + Send + Sync>,
 }
 
 impl CloneGrants {
@@ -48,13 +56,13 @@ impl CloneGrants {
         Some(CloneGrant {
             registry,
             grant,
-            effects,
+            now: Box::new(move || mono_ms(&*effects)),
         })
     }
 }
 
 impl CloneGrant {
     pub(crate) fn is_live(&self) -> bool {
-        mono_ms(&*self.effects).is_some_and(|now| self.registry.admits(&self.grant, now))
+        (self.now)().is_some_and(|now| self.registry.admits(&self.grant, now))
     }
 }

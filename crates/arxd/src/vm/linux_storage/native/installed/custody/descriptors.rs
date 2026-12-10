@@ -12,11 +12,11 @@ use crate::{
     vm::linux_storage::{
         DirectoryIdentity, FilesystemScope,
         clone::enrollment::{
-            Enrollment, EnrollmentEvidence, EnrollmentPaths, FilesystemType, HardBound,
+            Enrollment, EnrollmentPaths, FilesystemType, HardBound, LiveProvisioning,
             OuterEnrollment,
         },
         native::{
-            HeldFilesystem, PinnedDirectory, directory_identity,
+            Directory, HeldDirectories, HeldFilesystem, PinnedDirectory, directory_identity,
             effects::file_identity,
             installed::{Closed, HeldRoles, KernelVolume, ProfilePins, UNCONFIRMED, require_view},
             lease::VolumeProbe,
@@ -228,20 +228,25 @@ impl Held {
         Ok(enrollment)
     }
 
-    pub(super) fn qualify_volume(&self) -> Result<(), Closed> {
+    pub(super) fn qualify_volume(&self, provisioned: &LiveProvisioning) -> Result<(), Closed> {
         let enrollment = self.descriptors.roles.profile().enrollment;
         let observed = self.volume().observe().map_err(|_| Closed::Roles)?;
+        let profile = self.enrollment().map_err(|_| Closed::Profile)?;
         if observed.workspace != enrollment.workspace
             || observed.outer != enrollment.outer
             || observed.ext4_uuid != enrollment.ext4_uuid
             || observed.outer_fsid != enrollment.outer_fsid
             || observed.backing_bytes != self.pins.hard_bound_bytes
+            || provisioned.boot != profile.boot
+            || provisioned.hard_bound != Some(profile.bound)
             || storage::filesystem_type(self.descriptors.workspace.as_fd()).ok()
                 != Some(libc::EXT4_SUPER_MAGIC)
+            || storage::filesystem_type(self.golden.as_fd()).ok() != Some(libc::EXT4_SUPER_MAGIC)
+            || !fs::fstatvfs(&self.golden)
+                .is_ok_and(|vfs| vfs.f_flag.contains(fs::StatVfsMountFlags::RDONLY))
         {
             return Err(Closed::Roles);
         }
-        let profile = self.enrollment().map_err(|_| Closed::Profile)?;
         let enrolled = PinnedEnrollment {
             enrollment: &profile,
             filesystem: self.filesystem(profile.scope).map_err(|_| Closed::Roles)?,
@@ -252,8 +257,12 @@ impl Held {
             metadata: None,
             trim_policy: Some(self.producers.trim.as_ref()),
         };
-        let actual = enrolled.provisioning().map_err(|_| Closed::Roles)?;
-        if actual.boot != profile.boot || actual.hard_bound != Some(profile.bound) {
+        if !enrolled.outer_is_btrfs().map_err(|_| Closed::Roles)?
+            || enrolled
+                .identity(Directory::Outer)
+                .map_err(|_| Closed::Roles)?
+                != profile.bound.outer
+        {
             return Err(Closed::Roles);
         }
         Ok(())

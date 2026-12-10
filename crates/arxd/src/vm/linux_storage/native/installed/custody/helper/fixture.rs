@@ -12,7 +12,7 @@ use anyhow::Result;
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair, sockopt};
 use std::{fs::File, os::fd::OwnedFd, sync::Arc, time::Instant};
 
-pub(in super::super) struct Writer {
+pub(in crate::vm::linux_storage) struct Writer {
     socket: OwnedFd,
     client: LivePeer,
     qualification: wire::Qualification,
@@ -70,6 +70,14 @@ impl Writer {
         by: Instant,
         mut effect: impl FnMut(Work, Vec<OwnedFd>, Instant) -> Result<Reply>,
     ) -> Result<()> {
+        self.serve_interruptible(by, |work, fds, until| effect(work, fds, until).map(Some))
+    }
+
+    fn serve_interruptible(
+        self,
+        by: Instant,
+        mut effect: impl FnMut(Work, Vec<OwnedFd>, Instant) -> Result<Option<Reply>>,
+    ) -> Result<()> {
         wire::respond(&self.socket, &self.client, &self.qualification, by, || {
             Ok(())
         })?;
@@ -81,8 +89,63 @@ impl Writer {
                 activation: self.active,
             },
             by,
-            |record, fds, by| effect(record.body, fds, by),
+            |record, fds, by| {
+                if let Some(reply) = effect(record.body, fds, by)? {
+                    return Ok(reply);
+                }
+                rustix::net::shutdown(&self.socket, rustix::net::Shutdown::Both)?;
+                Err(crate::vm::linux_storage::native::installed::UNCONFIRMED.into())
+            },
         )
+    }
+
+    pub(in crate::vm::linux_storage) fn serve_native_recovery(
+        self,
+        writer: crate::vm::linux_storage::native::effects::NativeWriter<'_>,
+        pin: &crate::vm::linux_storage::native::effects::owner_authority::contract::LeasePin,
+        facts: crate::vm::linux_storage::native::lease::GrantFacts,
+        by: Instant,
+        lose_seed_reply: Option<bool>,
+    ) -> Result<()> {
+        use super::effect_wire::{Effect, PreparedStep};
+        use crate::vm::linux_storage::clone::writer::WriterEpoch;
+
+        let active = self.active;
+        let scope = self.qualification.scope;
+        let mut session = super::operations::NativeSession::fixture(
+            writer,
+            pin,
+            facts,
+            WriterEpoch {
+                number: active.epoch,
+                binding: pin.assignment.enrollment.binding,
+            },
+        );
+        let mut disconnected = false;
+        let outcome = self.serve_interruptible(by, |work, fds, until| {
+            let lose = (work.effect
+                == Effect::RemovePrepared {
+                    step: PreparedStep::Seed,
+                })
+            .then_some(lose_seed_reply)
+            .flatten();
+            if lose == Some(false) {
+                disconnected = true;
+                return Ok(None);
+            }
+            let reply = session.perform(active, scope, work, fds, until)?;
+            if lose == Some(true) {
+                disconnected = true;
+                return Ok(None);
+            }
+            Ok(Some(reply))
+        });
+        if lose_seed_reply.is_some() {
+            assert!(disconnected && outcome.is_err());
+            Ok(())
+        } else {
+            outcome
+        }
     }
 }
 
@@ -110,7 +173,9 @@ mod tests {
         clone::writer::ClaimAllocation,
         native::lease::{GrantFacts, tests::ALLOCATION},
     };
-    use std::time::Duration;
+    use rustix::fs::{self, MemfdFlags, SealFlags};
+    use sha2::{Digest, Sha256};
+    use std::{io::Write, os::fd::AsRawFd, time::Duration};
 
     #[test]
     fn invalid_input_carries_neither_a_packet_nor_rights() {
@@ -127,12 +192,11 @@ mod tests {
             generation: 1,
             previous_boot: None,
         };
-        let (mut link, helper) = pair(scope, active);
-        let work = Work {
+        let work = || Work {
             effect: Effect::WriteFlat {
                 object: [8; 16],
                 length: 4,
-                sha256: [9; 32],
+                sha256: Sha256::digest(b"data").into(),
             },
             allocation: ALLOCATION,
             grant: GrantFacts {
@@ -149,24 +213,38 @@ mod tests {
             owner: None,
             prepared: None,
         };
-        let substitute = File::open("/dev/null").unwrap().into();
-        assert!(
-            link.perform(
-                active,
-                work,
-                Some(substitute),
-                Instant::now() + Duration::from_secs(2)
-            )
-            .is_err()
-        );
-        assert_eq!(
-            rustix::net::recv(
-                &helper.socket,
-                &mut [0; 1],
-                rustix::net::RecvFlags::DONTWAIT
-            ),
-            Err(rustix::io::Errno::AGAIN)
-        );
+        let immutable = SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL;
+        let input = |contents: &[u8], seals| {
+            let fd = fs::memfd_create(c"fixture", MemfdFlags::ALLOW_SEALING).unwrap();
+            let mut file = File::from(fd);
+            file.write_all(contents).unwrap();
+            fs::fcntl_add_seals(&file, seals).unwrap();
+            File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap()
+        };
+        for substitute in [
+            File::open("/dev/null").unwrap(),
+            input(b"data", immutable - SealFlags::GROW),
+            input(b"data suffix", immutable),
+        ] {
+            let (mut link, helper) = pair(scope, active);
+            assert!(
+                link.perform(
+                    active,
+                    work(),
+                    Some(substitute.into()),
+                    Instant::now() + Duration::from_secs(2)
+                )
+                .is_err()
+            );
+            assert_eq!(
+                rustix::net::recv(
+                    &helper.socket,
+                    &mut [0; 1],
+                    rustix::net::RecvFlags::DONTWAIT
+                ),
+                Err(rustix::io::Errno::AGAIN)
+            );
+        }
     }
 
     const OUTSIDER: &str = "ARX_WRITER_FIXTURE_OUTSIDER";

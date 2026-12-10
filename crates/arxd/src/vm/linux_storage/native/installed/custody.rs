@@ -12,6 +12,8 @@ mod tests;
 mod turnover;
 pub(in crate::vm::linux_storage) use session::no_open_attempt;
 #[cfg(test)]
+pub(in crate::vm::linux_storage) use session::run_interrupted_recovery;
+#[cfg(test)]
 pub(crate) use tests::test_custody_pins;
 
 pub(crate) use pins::{
@@ -20,17 +22,15 @@ pub(crate) use pins::{
 
 use self::{
     descriptors::{Held, ObservedRoles},
-    session::{Authorization, Call, PublishedWriter, Request, serve},
+    session::{Call, CloneGrantSource, PublishedWriter, Request, serve},
 };
 use super::{
     AllocatorIssuer, Closed, EnforcedGroupQuota, ProfilePins, StorageFactory, TrimPolicy,
     UNCONFIRMED, require_view,
 };
 use crate::{
-    store::vm::{
-        VmStore, installed_linux::PreparedCloneCustody, linux_committed::proof::CommittedClone,
-    },
-    vm::{Id, InstalledCreatePlan},
+    store::vm::{VmStore, installed_linux::PreparedCloneCustody},
+    vm::{Id, InstalledCreatePlan, linux_storage::clone::enrollment::LiveProvisioning},
 };
 use anyhow::Result;
 use rusqlite::Connection;
@@ -56,6 +56,8 @@ pub(crate) struct HostStorageProducers {
 pub(crate) struct ManagerStorageRoles {
     pub(crate) descriptors: Vec<OwnedFd>,
     pub(crate) writer_manager: OwnedFd,
+    /// Census and hard bound attested by the protected volume provisioner.
+    pub(in crate::vm::linux_storage) provisioning: LiveProvisioning,
 }
 
 pub(crate) use helper::{manager_entry, writer_entry};
@@ -98,7 +100,7 @@ impl InstalledStorageCustody {
         rustix::io::fcntl_setfd(&roles.writer_manager, rustix::io::FdFlags::CLOEXEC)
             .map_err(|_| Closed::Roles)?;
         let held = Held::open(profile, names, roles.descriptors, pins, producers)?;
-        held.qualify_volume()?;
+        held.qualify_volume(&roles.provisioning)?;
         let factory = StorageFactory::open(
             held.descriptors.roles.profile(),
             held.descriptors
@@ -216,18 +218,18 @@ impl InstalledStorageCustody {
     pub(crate) async fn prepare_clone(
         &self,
         plan: InstalledCreatePlan,
-        authorize: Authorization,
+        grants: CloneGrantSource,
     ) -> Result<PreparedCloneCustody> {
         let (done, reply) = tokio::sync::oneshot::channel();
-        let by = self.submit(Request::Prepare(Box::new(plan), authorize, done))?;
+        let by = self.submit(Request::Prepare(Box::new(plan), grants, done))?;
         tokio::time::timeout_at(by.into(), reply)
             .await
             .map_err(|_| UNCONFIRMED)?
             .map_err(|_| UNCONFIRMED)?
     }
 
-    pub(crate) fn open_restart_media(&self, clone: &CommittedClone) -> Result<(File, File)> {
-        self.request(|done| Request::Restart(Box::new(clone.clone()), done))
+    pub(crate) fn open_restart_media(&self) -> Result<(File, File)> {
+        self.request(Request::Restart).map(|never| match never {})
     }
 
     fn request<T>(

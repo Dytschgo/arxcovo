@@ -170,8 +170,9 @@ pub(super) fn send_with_fd(
     body: &[u8],
     fd: Option<BorrowedFd<'_>>,
     by: Instant,
+    authorize: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    send_rights(socket, body, fd.as_slice(), by)
+    send_rights_guarded(socket, body, fd.as_slice(), by, authorize)
 }
 
 pub(super) fn send_rights(
@@ -180,8 +181,22 @@ pub(super) fn send_rights(
     fds: &[BorrowedFd<'_>],
     by: Instant,
 ) -> Result<()> {
+    send_rights_guarded(socket, body, fds, by, || Ok(()))
+}
+
+fn send_rights_guarded(
+    socket: &impl AsFd,
+    body: &[u8],
+    fds: &[BorrowedFd<'_>],
+    by: Instant,
+    authorize: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    wait(socket, PollFlags::OUT, by)?;
     if fds.is_empty() {
-        return send_packet(socket, body, by);
+        authorize()?;
+        let sent = send(socket, body, SendFlags::NOSIGNAL | SendFlags::DONTWAIT)?;
+        ensure!(sent == body.len() && Instant::now() < by, UNCONFIRMED);
+        return Ok(());
     }
     ensure!(fds.len() <= MAX_RIGHTS, UNCONFIRMED);
     let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_RIGHTS))];
@@ -190,7 +205,7 @@ pub(super) fn send_rights(
         ancillary.push(SendAncillaryMessage::ScmRights(fds)),
         UNCONFIRMED
     );
-    wait(socket, PollFlags::OUT, by)?;
+    authorize()?;
     let sent = sendmsg(
         socket,
         &[IoSlice::new(body)],

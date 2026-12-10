@@ -2,24 +2,18 @@
 #![forbid(unsafe_code)]
 
 use super::super::{
-    helper::{
-        WriterLink,
-        effect_wire::{Activation, Effect, Reply, Work},
-    },
+    helper::{WriterLink, effect_wire::Reply},
     recovery::{EffectJournal, RecoveryJournal},
 };
 use super::{Custody, Selection, Session, Target, WriterBinding, held_target, no_open_attempt};
 use crate::{
-    store::vm::{
-        VmStore, installed_linux::PreparedCloneCustody, linux_committed::proof::CommittedClone,
-    },
-    vm::{Id, InstalledCreatePlan, PairSlots, linux_storage::native::installed::UNCONFIRMED},
+    service::linux_test_installed::runtime::{CloneGrant, CloneGrantEdge},
+    store::vm::{VmStore, installed_linux::PreparedCloneCustody},
+    vm::{Id, InstalledCreatePlan, linux_storage::native::installed::UNCONFIRMED},
 };
 use anyhow::{Result, ensure};
-use rusqlite::Connection;
 use std::{
-    fs::File,
-    os::fd::OwnedFd,
+    convert::Infallible,
     sync::{
         Arc,
         mpsc::{Receiver, RecvTimeoutError, SyncSender},
@@ -27,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(in super::super) type Authorization = Arc<dyn Fn() -> bool + Send + Sync>;
+pub(in super::super) type CloneGrantSource = Arc<dyn Fn() -> Option<CloneGrant> + Send + Sync>;
 
 pub(in super::super) struct Call {
     pub(in super::super) by: Instant,
@@ -38,10 +32,20 @@ pub(in super::super) enum Request {
     Probe(u64, u64, SyncSender<Result<()>>),
     Prepare(
         Box<InstalledCreatePlan>,
-        Authorization,
+        CloneGrantSource,
         tokio::sync::oneshot::Sender<Result<PreparedCloneCustody>>,
     ),
-    Restart(Box<CommittedClone>, SyncSender<Result<(File, File)>>),
+    Restart(SyncSender<Result<Infallible>>),
+}
+
+#[derive(Clone, Copy)]
+enum Purpose<'a> {
+    Probe,
+    Prepare {
+        grants: &'a CloneGrantSource,
+        vm: Id,
+        operation: Id,
+    },
 }
 
 impl Custody<'_> {
@@ -68,51 +72,27 @@ impl Custody<'_> {
                             call.by,
                         ));
                     }
-                    Request::Prepare(plan, authorize, done) => {
+                    Request::Prepare(plan, grants, done) => {
                         let result = (|| {
-                            ensure!(authorize(), UNCONFIRMED);
-                            let target =
-                                self.vm_target(session.binding, plan.operation.id, plan.slots)?;
+                            let target = self.vm_target(session.binding, &plan)?;
                             self.on_assignment(
                                 journal,
                                 &mut session,
                                 target,
-                                Selection::Held,
-                                call.by,
-                                |dispatch| {
-                                    journal.prepare(&plan, &mut |edge| {
-                                        ensure!(authorize(), UNCONFIRMED);
-                                        dispatch(edge)
-                                    })
+                                Purpose::Prepare {
+                                    grants: &grants,
+                                    vm: plan.owned_vm.vm_id,
+                                    operation: plan.operation.id,
                                 },
+                                call.by,
+                                |dispatch| journal.prepare(&plan, dispatch),
                             )
                         })();
                         let _ = done.send(result);
                     }
-                    Request::Restart(clone, done) => {
-                        let result = (|| {
-                            let target =
-                                self.vm_target(session.binding, clone.operation, clone.slots)?;
-                            ensure!(target.scope.id == clone.scope, UNCONFIRMED);
-                            self.on_assignment(
-                                journal,
-                                &mut session,
-                                target,
-                                Selection::Held,
-                                call.by,
-                                |dispatch| {
-                                    let mut inspected = false;
-                                    let media = journal.restart_media(&clone, &mut |edge| {
-                                        let reply = dispatch(&mut RestartInspection(edge))?;
-                                        inspected = true;
-                                        Ok(reply)
-                                    })?;
-                                    ensure!(inspected, UNCONFIRMED);
-                                    Ok(media)
-                                },
-                            )
-                        })();
-                        let _ = done.try_send(result);
+                    Request::Restart(done) => {
+                        // Step 3d owns authenticated restart-media FD transfer and drainage.
+                        let _ = done.try_send(Err(UNCONFIRMED.into()));
                     }
                 },
                 Err(RecvTimeoutError::Timeout) => {}
@@ -122,13 +102,20 @@ impl Custody<'_> {
         }
     }
 
-    fn vm_target(&self, binding: WriterBinding, operation: Id, slots: PairSlots) -> Result<Target> {
+    fn vm_target(&self, binding: WriterBinding, plan: &InstalledCreatePlan) -> Result<Target> {
         self.store.read_only(|db| {
             binding.check(db)?;
             let target = held_target(db, binding.journal)?.ok_or(UNCONFIRMED)?;
             let claim = target.allocation.ok_or(UNCONFIRMED)?;
+            let vm: Id = db.query_row(
+                "SELECT vm FROM linux_test_allocation_v1 WHERE operation=?1",
+                [claim.operation],
+                |row| row.get(0),
+            )?;
+            let slots = plan.slots;
             ensure!(
-                claim.operation == operation
+                vm == plan.owned_vm.vm_id
+                    && claim.operation == plan.operation.id
                     && claim.generation == slots.disk.generation
                     && claim.generation == slots.vars.generation
                     && claim.key == slots.disk.key
@@ -165,25 +152,24 @@ impl Custody<'_> {
             scope,
             allocation: Some(plan.claim),
         };
-        self.on_assignment(
-            port,
-            session,
-            target,
-            Selection::PlannedProbe,
-            by,
-            |dispatch| port.probe(&plan, dispatch),
-        )
+        self.on_assignment(port, session, target, Purpose::Probe, by, |dispatch| {
+            port.probe(&plan, dispatch)
+        })
     }
 
-    pub(super) fn on_assignment<T>(
+    fn on_assignment<T>(
         &mut self,
         port: &dyn RecoveryJournal,
         session: &mut Session,
         target: Target,
-        selection: Selection,
+        purpose: Purpose<'_>,
         by: Instant,
         run: impl FnOnce(&mut super::super::recovery::Dispatch<'_>) -> Result<T>,
     ) -> Result<T> {
+        let selection = match purpose {
+            Purpose::Probe => Selection::PlannedProbe,
+            Purpose::Prepare { .. } => Selection::Held,
+        };
         let _admission = self.store.storage_admission()?;
         self.store.read_only(|db| {
             session.binding.check(db)?;
@@ -200,7 +186,25 @@ impl Custody<'_> {
                 *session = self.activate(target, Some(port), selection, by)?;
             }
             let link = self.slot.current_mut()?;
-            run(&mut |effects| dispatch(self.store, session, link, effects, by))
+            run(&mut |effects| match purpose {
+                Purpose::Probe => dispatch(self.store, session, link, effects, by, None),
+                Purpose::Prepare {
+                    grants,
+                    vm,
+                    operation,
+                } => {
+                    let grant = grants().ok_or(UNCONFIRMED)?;
+                    let edge = grant.edge(vm, operation, by).ok_or(UNCONFIRMED)?;
+                    dispatch(
+                        self.store,
+                        session,
+                        link,
+                        effects,
+                        edge.deadline(),
+                        Some(&edge),
+                    )
+                }
+            })
         })();
         if result.is_err() && self.slot.validate(WriterLink::check).is_err() {
             self.published.set(None)?;
@@ -219,20 +223,27 @@ pub(super) fn dispatch(
     link: &mut WriterLink,
     journal: &mut dyn EffectJournal,
     by: Instant,
+    grant: Option<&CloneGrantEdge<'_>>,
 ) -> Result<Reply> {
+    let check_grant = || {
+        ensure!(grant.is_none_or(CloneGrantEdge::is_live), UNCONFIRMED);
+        Ok(())
+    };
     let (work, input) = store.transact(|db| {
         session.binding.check(db)?;
         link.check()?;
+        check_grant()?;
         ensure!(Instant::now() < by, UNCONFIRMED);
         let (work, input) = journal.authorize(db, session.activation)?;
         ensure!(
-            session.target.allocation == Some(work.allocation)
+            work.effect.is_preparation() == grant.is_some()
+                && session.target.allocation == Some(work.allocation)
                 && held_target(db, session.binding.journal)? == Some(session.target),
             UNCONFIRMED
         );
         Ok((work, input))
     })?;
-    let reply = link.perform(session.activation, work, input, by)?;
+    let reply = link.perform_guarded(session.activation, work, input, by, check_grant)?;
     let confirmed = store.transact_guarded(
         |db| {
             session.binding.check(db)?;
@@ -246,7 +257,7 @@ pub(super) fn dispatch(
             session.binding.check(db)?;
             link.check()?;
             ensure!(Instant::now() < by, UNCONFIRMED);
-            Ok(())
+            check_grant()
         },
     );
     if confirmed.is_err() {
@@ -254,25 +265,4 @@ pub(super) fn dispatch(
     }
     confirmed?;
     Ok(reply)
-}
-
-struct RestartInspection<'a>(&'a mut dyn EffectJournal);
-
-impl EffectJournal for RestartInspection<'_> {
-    fn authorize(
-        &mut self,
-        db: &Connection,
-        active: Activation,
-    ) -> Result<(Work, Option<OwnedFd>)> {
-        let (work, fd) = self.0.authorize(db, active)?;
-        ensure!(
-            work.effect == Effect::InspectRestart && fd.is_none(),
-            UNCONFIRMED
-        );
-        Ok((work, fd))
-    }
-
-    fn confirm(&mut self, db: &Connection, active: Activation, reply: &Reply) -> Result<()> {
-        self.0.confirm(db, active, reply)
-    }
 }

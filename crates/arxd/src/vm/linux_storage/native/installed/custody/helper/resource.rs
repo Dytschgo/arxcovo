@@ -8,8 +8,8 @@ use super::{
     local_journal::LocalJournal,
     manager,
     operations::NativeStart,
-    operations::validate_sealed,
-    peer::LivePeer,
+    operations::immutable_size,
+    peer::{LivePeer, current_writer},
     worker::{NamedRoles, serve_effects},
 };
 use crate::vm::{
@@ -324,6 +324,23 @@ fn path_only_outer(
         && directory_identity(fd.as_fd()).map_err(|_| UNCONFIRMED)? == expected)
 }
 
+fn reopen_outer(
+    outer: &OwnedFd,
+    expected: crate::vm::linux_storage::DirectoryIdentity,
+) -> Result<OwnedFd> {
+    let reopened = fs::openat(
+        outer,
+        c".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        fs::Mode::empty(),
+    )?;
+    ensure!(
+        directory_identity(reopened.as_fd()).map_err(|_| UNCONFIRMED)? == expected,
+        UNCONFIRMED
+    );
+    Ok(reopened)
+}
+
 #[derive(Serialize)]
 #[serde(deny_unknown_fields)]
 struct Observe {
@@ -414,6 +431,11 @@ pub(super) fn serve(
     };
     let producers = HostStorageProducers::stock_writer().ok_or(UNCONFIRMED)?;
     let profile = StorageProfile::from_pins(&local.profile).map_err(|_| UNCONFIRMED)?;
+    ensure!(
+        current_writer()? == (local.profile.owner, roles.scope.gid),
+        UNCONFIRMED
+    );
+    let outer = reopen_outer(&outer, profile.enrollment.outer)?;
     let pinned = roles.pinned(outer.as_fd());
     ensure!(
         directory_identity(pinned.workspace).map_err(|_| UNCONFIRMED)?
@@ -478,9 +500,8 @@ pub(super) fn serve(
 }
 
 fn sealed_bytes(fd: &OwnedFd, maximum: usize) -> Result<Vec<u8>> {
-    let size: usize = fs::fstat(fd)?.st_size.try_into()?;
+    let size: usize = immutable_size(fd)?.try_into()?;
     ensure!((1..=maximum).contains(&size), UNCONFIRMED);
-    validate_sealed(fd, size.try_into()?)?;
     let mut bytes = vec![0; size];
     File::from(fd.try_clone()?).read_exact_at(&mut bytes, 0)?;
     Ok(bytes)

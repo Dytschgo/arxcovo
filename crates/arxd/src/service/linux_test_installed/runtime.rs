@@ -11,9 +11,24 @@ mod drain;
 mod open;
 mod recovery;
 
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
 pub(crate) use clone_grant::CloneGrant;
 pub(crate) use clone_grant::CloneGrants;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) use clone_grant::edge::CloneGrantEdge;
 pub(crate) use delivery::ReplyLifecycle;
 
 use super::{
@@ -258,9 +273,8 @@ pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
         authorize: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> BoxFuture<'_, std::result::Result<PreparedCloneCustody, CloneEffectFailure>>;
     /// Grant-held preparation (alignment ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§4.6): `grants` issues one exact Clone grant per
-    /// guarded edge under the held release guard. Native storage holds each returned token
-    /// through that edge's syscall (`begin_admitted_preparation`); the default adapts a
-    /// boolean-only port by acquiring and checking a fresh grant at each edge.
+    /// guarded edge under the held release guard. Native custody checks the exact token
+    /// before transmission and before committing the checkpoint.
     fn prepare_clone_granted(
         &self,
         plan: &InstalledCreatePlan,

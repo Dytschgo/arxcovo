@@ -5,7 +5,7 @@ use super::*;
 use crate::vm::linux_storage::{clone::writer::StorageWriter, native::sweep::fixture::Fixture};
 
 mod composed;
-mod p1;
+pub(super) mod p1;
 
 #[test]
 fn gated_acquire_preserves_epoch_for_every_open_phase_including_quarantine() {

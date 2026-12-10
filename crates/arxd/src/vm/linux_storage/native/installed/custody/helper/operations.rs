@@ -45,6 +45,22 @@ pub(super) struct NativeStart<'a> {
 }
 
 impl<'a> NativeSession<'a> {
+    #[cfg(test)]
+    pub(super) fn fixture(
+        writer: NativeWriter<'a>,
+        pin: &LeasePin,
+        facts: GrantFacts,
+        epoch: WriterEpoch,
+    ) -> Self {
+        Self {
+            writer,
+            pin: *pin,
+            facts,
+            epoch,
+            staged: None,
+        }
+    }
+
     pub(super) fn open(
         input: &NativeStart<'a>,
         active: Activation,
@@ -142,8 +158,7 @@ impl<'a> NativeSession<'a> {
             Effect::InspectPreparationRoot
             | Effect::CreatePreparedSlot
             | Effect::CreatePreparedLeaf { .. }
-            | Effect::FinishPrepared
-            | Effect::InspectRestart => self.prepare(scope, work, descriptors.pop(), by),
+            | Effect::FinishPrepared => self.prepare(scope, work, descriptors.pop(), by),
             _ => self.dispose(scope, work),
         }
     }
@@ -171,19 +186,11 @@ impl<'a> NativeSession<'a> {
         }
         let readback = work.prepared.ok_or(UNCONFIRMED)?;
         ensure!(
-            matches!(
-                (readback.phase, &work.effect),
-                (PreparationPhase::Complete, Effect::InspectRestart)
-                    | (
-                        PreparationPhase::InProgress,
-                        Effect::CreatePreparedSlot
-                            | Effect::CreatePreparedLeaf { .. }
-                            | Effect::FinishPrepared
-                    )
-            ) && readback
-                .members
-                .last()
-                .is_some_and(|item| item.0 == readback.target),
+            matches!(readback.phase, PreparationPhase::InProgress)
+                && readback
+                    .members
+                    .last()
+                    .is_some_and(|item| item.0 == readback.target),
             UNCONFIRMED
         );
         let (checkpoint, incarnation) = match work.effect {
@@ -203,7 +210,7 @@ impl<'a> NativeSession<'a> {
                 check_digest(&file, length, sha256, by)?;
                 preparation.create_leaf(&readback.members, role, &file, length, by)?
             }
-            Effect::FinishPrepared | Effect::InspectRestart => {
+            Effect::FinishPrepared => {
                 preparation.finish(&readback.members)?;
                 return Ok(Reply::Complete);
             }
@@ -322,17 +329,21 @@ fn sealed_input(fd: OwnedFd, length: u64) -> Result<File> {
 }
 
 pub(super) fn validate_sealed(fd: &impl std::os::fd::AsFd, length: u64) -> Result<()> {
+    ensure!(immutable_size(fd)? == length, UNCONFIRMED);
+    Ok(())
+}
+
+pub(super) fn immutable_size(fd: &impl std::os::fd::AsFd) -> Result<u64> {
+    let immutable = SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL;
+    ensure!(fs::fcntl_get_seals(fd)?.contains(immutable), UNCONFIRMED);
     let stat = fs::fstat(fd)?;
     let flags = fs::fcntl_getfl(fd)?;
-    let immutable = SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL;
     ensure!(
         FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
-            && !flags.intersects(OFlags::PATH | OFlags::ACCMODE)
-            && u64::try_from(stat.st_size)? == length
-            && fs::fcntl_get_seals(fd)?.contains(immutable),
+            && !flags.intersects(OFlags::PATH | OFlags::ACCMODE),
         UNCONFIRMED
     );
-    Ok(())
+    Ok(u64::try_from(stat.st_size)?)
 }
 
 pub(super) fn check_digest(
