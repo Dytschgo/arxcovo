@@ -1,10 +1,15 @@
 //! Descriptor-bound Linux observation; fixed payload-free outcomes only.
+use rustix::{
+    fs::{self, AtFlags, Mode, OFlags, Stat},
+    io::{self, Errno},
+    process::{self, Pid, Signal, WaitOptions, WaitStatus},
+};
 #[cfg(test)]
 use std::ffi::CString;
 use std::{
     ffi::CStr,
     io::Read,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
     time::{Duration, Instant},
 };
 const ANCHOR: &CStr = c"/";
@@ -21,69 +26,63 @@ const DEADLINE: Duration = Duration::from_secs(5);
 const NULL: &CStr = c"/dev/null";
 const CWD: &CStr = c"/";
 
-#[cfg_attr(not(test), derive(Default))]
 struct Settings {
     #[cfg(test)]
     anchor: CString,
-    #[cfg(test)]
+    #[cfg(not(test))]
+    anchor: &'static CStr,
     owner: u32,
-    #[cfg(test)]
     deadline: Duration,
     #[cfg(test)]
     argv: Vec<CString>,
+    #[cfg(not(test))]
+    argv: &'static [&'static CStr],
     #[cfg(test)]
     env: Vec<CString>,
+    #[cfg(not(test))]
+    env: &'static [&'static CStr],
 }
 impl Settings {
     fn anchor(&self) -> &CStr {
         #[cfg(test)]
         return &self.anchor;
         #[cfg(not(test))]
-        ANCHOR
+        self.anchor
     }
     fn owner(&self) -> u32 {
-        #[cfg(test)]
-        return self.owner;
-        #[cfg(not(test))]
-        OWNER
+        self.owner
     }
     fn deadline(&self) -> Duration {
-        #[cfg(test)]
-        return self.deadline;
-        #[cfg(not(test))]
-        DEADLINE
+        self.deadline
     }
     fn argv(&self) -> Vec<*const libc::c_char> {
-        #[cfg(test)]
         let mut values: Vec<_> = self.argv.iter().map(|s| s.as_ptr()).collect();
-        #[cfg(not(test))]
-        let mut values: Vec<_> = ARGV.iter().map(|s| s.as_ptr()).collect();
         values.push(std::ptr::null());
         values
     }
     fn env(&self) -> Vec<*const libc::c_char> {
-        #[cfg(test)]
         let mut values: Vec<_> = self.env.iter().map(|s| s.as_ptr()).collect();
-        #[cfg(not(test))]
-        let mut values: Vec<_> = ENV.iter().map(|s| s.as_ptr()).collect();
         values.push(std::ptr::null());
         values
     }
 }
-#[cfg(test)]
 impl Default for Settings {
     fn default() -> Self {
         Self {
             #[cfg(test)]
             anchor: ANCHOR.into(),
-            #[cfg(test)]
+            #[cfg(not(test))]
+            anchor: ANCHOR,
             owner: OWNER,
-            #[cfg(test)]
             deadline: DEADLINE,
             #[cfg(test)]
             argv: ARGV.iter().map(|s| CString::from(*s)).collect(),
+            #[cfg(not(test))]
+            argv: ARGV,
             #[cfg(test)]
             env: ENV.iter().map(|s| CString::from(*s)).collect(),
+            #[cfg(not(test))]
+            env: ENV,
         }
     }
 }
@@ -146,7 +145,10 @@ fn observe(update: impl FnOnce(&mut Observation)) {
 // Test-only payload-free attribution, separate from identity-bearing Observation.
 #[cfg(test)]
 mod attribution {
-    use std::time::{Duration, Instant};
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(super) enum Site {
@@ -258,7 +260,7 @@ mod attribution {
         pub wait: Wait,
     }
     std::thread_local! {
-        pub(super) static ATTRIBUTION: std::cell::Cell<Attribution> = Default::default();
+        pub(super) static ATTRIBUTION: Cell<Attribution> = Cell::default();
     }
     pub(super) fn attribute(update: impl FnOnce(&mut Attribution)) {
         ATTRIBUTION.with(|slot| {
@@ -300,83 +302,69 @@ mod attribution {
 #[cfg(test)]
 use attribution::{ATTRIBUTION, Attribution, Site, Timing, attribute};
 
-fn fd(raw: i32) -> Result<OwnedFd, &'static str> {
+fn fd(result: io::Result<OwnedFd>) -> Result<OwnedFd, &'static str> {
+    let value = result.map_err(fd_error)?;
     // Keep every prepared descriptor outside stdio even if the caller closed it.
-    if (0..3).contains(&raw) {
-        let next = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 3) };
-        unsafe {
-            libc::close(raw);
-        }
-        return fd(next);
-    }
-    if raw >= 0 {
-        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    if value.as_raw_fd() < 3 {
+        io::fcntl_dupfd_cloexec(value, 3).map_err(fd_error)
     } else {
-        Err(match std::io::Error::last_os_error().raw_os_error() {
-            Some(libc::ENOENT) => "absent",
-            Some(libc::ELOOP | libc::ENOTDIR) => "untrusted",
-            _ => "unknown",
-        })
+        Ok(value)
     }
 }
-fn stat(fd: &OwnedFd) -> Result<libc::stat, &'static str> {
-    let mut value = std::mem::MaybeUninit::uninit();
-    if unsafe { libc::fstat(fd.as_raw_fd(), value.as_mut_ptr()) } != 0 {
-        return Err("unknown");
+fn fd_error(error: Errno) -> &'static str {
+    match error {
+        Errno::NOENT => "absent",
+        Errno::LOOP | Errno::NOTDIR => "untrusted",
+        _ => "unknown",
     }
-    Ok(unsafe { value.assume_init() })
 }
-fn trusted(value: &libc::stat, kind: libc::mode_t, owner: u32) -> bool {
+fn stat(fd: &OwnedFd) -> Result<Stat, &'static str> {
+    fs::fstat(fd).map_err(|_| "unknown")
+}
+fn trusted(value: &Stat, kind: libc::mode_t, owner: u32) -> bool {
     value.st_mode & libc::S_IFMT == kind && value.st_uid == owner && value.st_mode & 0o022 == 0
 }
-fn directory(parent: i32, name: &CStr, owner: u32) -> Result<OwnedFd, &'static str> {
-    let value = fd(unsafe {
-        libc::openat(
-            parent,
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    })?;
+fn open_directory(parent: impl AsFd, name: &CStr, owner: u32) -> Result<OwnedFd, &'static str> {
+    let value = fd(fs::openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ))?;
     if !trusted(&stat(&value)?, libc::S_IFDIR, owner) {
         return Err("untrusted");
     }
     Ok(value)
 }
+#[cfg(test)]
+fn directory(parent: i32, name: &CStr, owner: u32) -> Result<OwnedFd, &'static str> {
+    // The out-of-line fixtures pass the traditional cwd sentinel.
+    assert_eq!(parent, libc::AT_FDCWD);
+    open_directory(fs::CWD, name, owner)
+}
 fn candidate(root: &OwnedFd, parts: &[&CStr], owner: u32) -> Result<OwnedFd, &'static str> {
     // Reopen relative to the validated anchor, never resolve its pathname again.
-    let mut parent = directory(root.as_raw_fd(), c".", owner)?;
+    let mut parent = open_directory(root, c".", owner)?;
     for part in &parts[..parts.len() - 1] {
-        parent = directory(parent.as_raw_fd(), part, owner)?;
+        parent = open_directory(&parent, part, owner)?;
     }
-    let value = fd(unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            c"sudo".as_ptr(),
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    })?;
+    let value = fd(fs::openat(
+        &parent,
+        c"sudo",
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ))?;
     if !trusted(&stat(&value)?, libc::S_IFREG, owner) {
         return Err("untrusted");
     }
     Ok(value)
 }
 fn alias(root: &OwnedFd, owner: u32) -> Result<bool, &'static str> {
-    let mut value = std::mem::MaybeUninit::<libc::stat>::uninit();
-    if unsafe {
-        libc::fstatat(
-            root.as_raw_fd(),
-            c"bin".as_ptr(),
-            value.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } != 0
-    {
-        return match std::io::Error::last_os_error().raw_os_error() {
-            Some(libc::ENOENT) => Ok(false),
-            _ => Err("unknown"),
-        };
-    }
-    let value = unsafe { value.assume_init() };
+    let value = match fs::statat(root, c"bin", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(value) => value,
+        Err(Errno::NOENT) => return Ok(false),
+        Err(_) => return Err("unknown"),
+    };
     if value.st_mode & libc::S_IFMT != libc::S_IFLNK {
         return Ok(false);
     }
@@ -384,18 +372,8 @@ fn alias(root: &OwnedFd, owner: u32) -> Result<bool, &'static str> {
         return Err("untrusted");
     }
     let mut bytes = [0u8; 16];
-    let size = unsafe {
-        libc::readlinkat(
-            root.as_raw_fd(),
-            c"bin".as_ptr(),
-            bytes.as_mut_ptr().cast(),
-            bytes.len(),
-        )
-    };
-    if size < 0 {
-        return Err("unknown");
-    }
-    if ALIASES.contains(&&bytes[..size as usize]) {
+    let size = fs::readlinkat_raw(root, c"bin", &mut bytes[..]).map_err(|_| "unknown")?;
+    if ALIASES.contains(&&bytes[..size]) {
         Ok(true)
     } else {
         Err("untrusted")
@@ -407,11 +385,11 @@ fn run(settings: &Settings, #[cfg(test)] hook: impl FnOnce()) -> &'static str {
         slot.set(Attribution {
             deadline_ms: attribution::ms(settings.deadline()),
             ..Attribution::default()
-        })
+        });
     });
     #[cfg(test)]
     attribute(|a| a.site = Site::Anchor);
-    let root = match directory(libc::AT_FDCWD, settings.anchor(), settings.owner()) {
+    let root = match open_directory(fs::CWD, settings.anchor(), settings.owner()) {
         Ok(root) => root,
         Err("untrusted") => return "untrusted",
         Err(_) => return "unknown",
@@ -420,14 +398,14 @@ fn run(settings: &Settings, #[cfg(test)] hook: impl FnOnce()) -> &'static str {
     attribute(|a| a.site = Site::None);
     // Anchor trust failure is distinct from open failure.
     classify_and_execute(
-        root,
+        &root,
         settings,
         #[cfg(test)]
         hook,
     )
 }
 fn classify_and_execute(
-    root: OwnedFd,
+    root: &OwnedFd,
     settings: &Settings,
     #[cfg(test)] hook: impl FnOnce(),
 ) -> &'static str {
@@ -438,7 +416,7 @@ fn classify_and_execute(
     let mut unknown = false;
     for (index, parts) in CANDIDATES.iter().enumerate() {
         let result = if index == 2 {
-            match alias(&root, settings.owner()) {
+            match alias(root, settings.owner()) {
                 Ok(true) => {
                     #[cfg(test)]
                     observe(|o| o.alias_skipped = true);
@@ -447,12 +425,12 @@ fn classify_and_execute(
                 Ok(false) => {
                     #[cfg(test)]
                     observe(|o| o.c3_opened = true);
-                    candidate(&root, parts, settings.owner())
+                    candidate(root, parts, settings.owner())
                 }
                 Err(reason) => Err(reason),
             }
         } else {
-            candidate(&root, parts, settings.owner())
+            candidate(root, parts, settings.owner())
         };
         match result {
             Ok(value) => {
@@ -486,54 +464,56 @@ fn classify_and_execute(
     };
     #[cfg(test)]
     hook();
-    execute(chosen, settings)
+    execute(&chosen, settings)
 }
 
 // Own-child guard never signals a reaped/reusable PID.
 struct Child {
-    pid: libc::pid_t,
+    pid: Pid,
     reaped: bool,
 }
 impl Drop for Child {
     fn drop(&mut self) {
         if !self.reaped {
-            unsafe {
-                libc::kill(self.pid, libc::SIGKILL);
-            }
-            loop {
-                if unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), 0) } >= 0 {
-                    break;
-                }
-                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    break;
-                }
-            }
+            let _ = process::kill_process(self.pid, Signal::KILL);
+            while matches!(
+                process::waitpid(Some(self.pid), WaitOptions::empty()),
+                Err(Errno::INTR)
+            ) {}
         }
     }
 }
-fn execute(executable: OwnedFd, settings: &Settings) -> &'static str {
+fn execute(executable: &OwnedFd, settings: &Settings) -> &'static str {
     #[cfg(test)]
     let mut timing = Timing::new();
     let argv = settings.argv();
     let env = settings.env();
-    let Ok(null) = fd(unsafe { libc::open(NULL.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) }) else {
+    let Ok(null) = fd(fs::open(
+        NULL,
+        OFlags::RDWR | OFlags::CLOEXEC,
+        Mode::empty(),
+    )) else {
         #[cfg(test)]
         attribute(|a| a.site = Site::Null);
         return "unknown";
     };
-    let Ok(cwd) = directory(libc::AT_FDCWD, CWD, OWNER) else {
+    let Ok(cwd) = open_directory(fs::CWD, CWD, OWNER) else {
         #[cfg(test)]
         attribute(|a| a.site = Site::Cwd);
         return "unknown";
     };
+    // The enabled Rustix features lack pipe support. Set both flags at creation.
     let mut pipe = [-1; 2];
+    // SAFETY: pipe2 writes at most two descriptors to this two-element array.
     if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
         #[cfg(test)]
         attribute(|a| a.site = Site::Pipe);
         return "unknown";
     }
-    let read_result = fd(pipe[0]);
-    let write_result = fd(pipe[1]);
+    // SAFETY: successful pipe2 returned a fresh, owned read descriptor.
+    let read_result = fd(Ok(unsafe { OwnedFd::from_raw_fd(pipe[0]) }));
+    // SAFETY: successful pipe2 returned a distinct, owned write descriptor.
+    let write_result = fd(Ok(unsafe { OwnedFd::from_raw_fd(pipe[1]) }));
     let (Ok(read), Ok(write)) = (read_result, write_result) else {
         #[cfg(test)]
         attribute(|a| a.site = Site::Fdwrap);
@@ -541,14 +521,13 @@ fn execute(executable: OwnedFd, settings: &Settings) -> &'static str {
     };
     #[cfg(test)]
     observe(|o| {
-        let flags = unsafe { libc::fcntl(executable.as_raw_fd(), libc::F_GETFL) };
-        o.path = flags >= 0 && flags & libc::O_PATH != 0;
-        let flags = unsafe { libc::fcntl(executable.as_raw_fd(), libc::F_GETFD) };
-        o.cloexec = flags >= 0 && flags & libc::FD_CLOEXEC != 0;
-        o.regular = stat(&executable).is_ok_and(|s| trusted(&s, libc::S_IFREG, settings.owner()));
-        o.same_inode = stat(&executable).is_ok_and(|s| s.st_dev == o.dev && s.st_ino == o.ino);
-        o.uid = unsafe { libc::getuid() };
-        o.gid = unsafe { libc::getgid() };
+        o.path = fs::fcntl_getfl(executable).is_ok_and(|flags| flags.contains(OFlags::PATH));
+        o.cloexec =
+            io::fcntl_getfd(executable).is_ok_and(|flags| flags.contains(io::FdFlags::CLOEXEC));
+        o.regular = stat(executable).is_ok_and(|s| trusted(&s, libc::S_IFREG, settings.owner()));
+        o.same_inode = stat(executable).is_ok_and(|s| s.st_dev == o.dev && s.st_ino == o.ino);
+        o.uid = process::getuid().as_raw();
+        o.gid = process::getgid().as_raw();
     });
     let pid = unsafe { libc::fork() };
     #[cfg(test)]
@@ -582,113 +561,106 @@ fn execute(executable: OwnedFd, settings: &Settings) -> &'static str {
             libc::_exit(127);
         }
     }
-    let mut child = Child { pid, reaped: false };
+    let Some(pid) = Pid::from_raw(pid) else {
+        unreachable!("the child branch exits without returning");
+    };
+    let child = Child { pid, reaped: false };
     drop(write);
-    let deadline = Instant::now() + settings.deadline();
+    wait_for_child(child, &read, settings.deadline())
+}
+
+fn wait_for_child(mut child: Child, read: &OwnedFd, timeout: Duration) -> &'static str {
+    let deadline = Instant::now() + timeout;
     loop {
         if Instant::now() >= deadline {
             #[cfg(test)]
             attribute(|a| a.site = Site::Deadline);
             return "unknown";
         }
-        let mut status = 0;
         #[cfg(test)]
         attribute(|a| a.polls = a.polls.saturating_add(1));
-        let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        let result = process::waitpid(Some(child.pid), WaitOptions::NOHANG);
         #[cfg(test)]
-        {
-            let errno = std::io::Error::last_os_error().raw_os_error();
-            attribute(|a| {
-                a.wait = if result == pid {
-                    attribution::Wait::Reaped
-                } else if result == 0 {
-                    attribution::Wait::Pending
-                } else {
-                    match errno {
-                        Some(libc::EINTR) => attribution::Wait::Interrupted,
-                        Some(libc::ECHILD) => attribution::Wait::Echild,
-                        _ => attribution::Wait::Other,
-                    }
-                }
-            });
-        }
-        if result == pid {
-            child.reaped = true;
-            #[cfg(test)]
-            attribute(|a| {
-                a.status = if libc::WIFEXITED(status) {
-                    attribution::Status::Exited
-                } else if libc::WIFSIGNALED(status) {
-                    if libc::WTERMSIG(status) == libc::SIGKILL {
-                        attribution::Status::SignaledKill
-                    } else {
-                        attribution::Status::SignaledOther
-                    }
-                } else {
-                    attribution::Status::Other
-                }
-            });
-            let mut error = [0u8; 1];
-            let count = unsafe { libc::read(read.as_raw_fd(), error.as_mut_ptr().cast(), 1) };
-            #[cfg(test)]
-            {
-                let errno = std::io::Error::last_os_error().raw_os_error();
-                attribute(|a| {
-                    a.read = match count {
-                        0 => attribution::Read::Eof,
-                        1 => attribution::Read::Byte,
-                        _ if errno == Some(libc::EAGAIN) => attribution::Read::Eagain,
-                        _ => attribution::Read::Other,
-                    }
-                });
+        attribute(|a| {
+            a.wait = match result {
+                Ok(Some(_)) => attribution::Wait::Reaped,
+                Ok(None) => attribution::Wait::Pending,
+                Err(Errno::INTR) => attribution::Wait::Interrupted,
+                Err(Errno::CHILD) => attribution::Wait::Echild,
+                Err(_) => attribution::Wait::Other,
+            };
+        });
+        match result {
+            Ok(Some((_, status))) => {
+                child.reaped = true;
+                return child_outcome(read, status);
             }
-            if count != 0 || !libc::WIFEXITED(status) {
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(Errno::INTR) => (),
+            Err(error) => {
                 #[cfg(test)]
-                attribute(|a| a.site = Site::ReapedBad);
+                attribute(|a| a.site = Site::WaitErr);
+                if error == Errno::CHILD {
+                    child.reaped = true;
+                }
                 return "unknown";
             }
-            #[cfg(test)]
-            observe(|o| {
-                o.exec_eof = true;
-                o.nonzero = libc::WEXITSTATUS(status) != 0;
-            });
-            return if libc::WEXITSTATUS(status) == 0 {
-                "exit_zero"
-            } else {
-                "exit_nonzero"
-            };
         }
-        if result < 0 {
-            #[cfg(test)]
-            attribute(|a| {
-                if a.wait != attribution::Wait::Interrupted {
-                    a.site = Site::WaitErr;
+    }
+}
+
+fn child_outcome(read: &OwnedFd, status: WaitStatus) -> &'static str {
+    let exit_status = status.exit_status();
+    #[cfg(test)]
+    attribute(|a| {
+        a.status = if exit_status.is_some() {
+            attribution::Status::Exited
+        } else {
+            match status.terminating_signal() {
+                Some(signal) if signal == Signal::KILL.as_raw() => {
+                    attribution::Status::SignaledKill
                 }
-            });
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
+                Some(_) => attribution::Status::SignaledOther,
+                None => attribution::Status::Other,
             }
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
-                child.reaped = true;
-            }
-            return "unknown";
-        }
-        std::thread::sleep(Duration::from_millis(5));
+        };
+    });
+    let mut error = [0u8; 1];
+    let count = io::read(read, &mut error);
+    #[cfg(test)]
+    attribute(|a| {
+        a.read = match count {
+            Ok(0) => attribution::Read::Eof,
+            Ok(1) => attribution::Read::Byte,
+            Err(Errno::AGAIN) => attribution::Read::Eagain,
+            _ => attribution::Read::Other,
+        };
+    });
+    let (Ok(0), Some(exit_code)) = (count, exit_status) else {
+        #[cfg(test)]
+        attribute(|a| a.site = Site::ReapedBad);
+        return "unknown";
+    };
+    #[cfg(test)]
+    observe(|o| {
+        o.exec_eof = true;
+        o.nonzero = exit_code != 0;
+    });
+    if exit_code == 0 {
+        "exit_zero"
+    } else {
+        "exit_nonzero"
     }
 }
 
 pub(super) fn nnp() -> Option<bool> {
-    let value = fd(unsafe {
-        libc::open(
-            c"/proc/self/status".as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    })
+    let value = fd(fs::open(
+        c"/proc/self/status",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ))
     .ok()?;
-    let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    if unsafe { libc::fstatfs(value.as_raw_fd(), fs.as_mut_ptr()) } != 0
-        || unsafe { fs.assume_init() }.f_type != 0x9fa0
-    {
+    if fs::fstatfs(&value).ok()?.f_type != fs::PROC_SUPER_MAGIC {
         return None;
     }
     let mut bytes = Vec::new();
