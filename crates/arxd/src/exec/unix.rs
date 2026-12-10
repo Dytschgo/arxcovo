@@ -20,7 +20,7 @@ use std::{
     time::Instant,
 };
 #[cfg(target_os = "linux")]
-use std::{fs::File, io::Write, os::fd::FromRawFd};
+use std::{fs::File, io::Write};
 
 fn errno() -> std::io::Error {
     std::io::Error::last_os_error()
@@ -660,27 +660,26 @@ impl Drop for ChildGuard {
 
 // Keep privileged syscall operations here; no root workspace File::open calls.
 #[cfg(target_os = "linux")]
-pub(super) fn control(fd: i32, name: &std::ffi::CStr, write: bool) -> std::io::Result<File> {
-    let fd = unsafe {
-        libc::openat(
-            fd,
-            name.as_ptr(),
-            (if write {
-                libc::O_WRONLY
-            } else {
-                libc::O_RDONLY
-            }) | libc::O_NOFOLLOW
-                | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        Err(errno())
+pub(super) fn control(
+    fd: BorrowedFd<'_>,
+    name: &std::ffi::CStr,
+    write: bool,
+) -> std::io::Result<File> {
+    let access = if write {
+        OFlags::WRONLY
     } else {
-        Ok(unsafe { File::from_raw_fd(fd) })
-    }
+        OFlags::RDONLY
+    };
+    let owned = fs::openat(
+        fd,
+        name,
+        access | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(File::from(owned))
 }
 #[cfg(target_os = "linux")]
-pub(super) fn put(fd: i32, name: &std::ffi::CStr, value: &[u8]) -> std::io::Result<()> {
+pub(super) fn put(fd: BorrowedFd<'_>, name: &std::ffi::CStr, value: &[u8]) -> std::io::Result<()> {
     control(fd, name, true)?.write_all(value)
 }
 pub(super) fn trusted_root(path: &Path) -> std::io::Result<OwnedFd> {
