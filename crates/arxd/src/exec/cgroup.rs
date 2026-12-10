@@ -4,11 +4,15 @@ use super::{
     ExecError, OwnerConfig,
     unix::{control, put, trusted_root},
 };
+use rustix::{
+    fs::{self, AtFlags, Mode, OFlags},
+    io::Errno,
+};
 use std::{
-    ffi::CString,
+    ffi::{CStr, CString},
     fs::File,
-    io::Read,
-    os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+    io::{self, Read},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -24,20 +28,18 @@ pub(super) struct Group {
     removed: std::cell::Cell<bool>,
     residue: Arc<AtomicBool>,
 }
-// Keep this helper syscall-free after unlinkat: the failed-openat caller
-// deliberately reads errno after cleanup, preserving the legacy error.
-fn release_leaf(parent: i32, name: &std::ffi::CStr, residue: &AtomicBool) {
-    if unsafe { libc::unlinkat(parent, name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+fn release_leaf(parent: impl AsFd, name: &CStr, residue: &AtomicBool) -> rustix::io::Result<()> {
+    fs::unlinkat(parent, name, AtFlags::REMOVEDIR).inspect_err(|_| {
         residue.store(true, Ordering::Release);
-    }
+    })
 }
-fn text(fd: i32, name: &std::ffi::CStr) -> std::io::Result<String> {
+fn text(fd: BorrowedFd<'_>, name: &CStr) -> io::Result<String> {
     let mut s = String::new();
     control(fd, name, false)?
         .take(4097)
         .read_to_string(&mut s)?;
     if s.len() > 4096 {
-        return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
+        return Err(io::Error::from(Errno::FBIG));
     }
     Ok(s)
 }
@@ -60,26 +62,18 @@ impl Group {
             Some(dir) => dir.try_clone_to_owned()?,
             None => trusted_root(path)?,
         };
-        let fd = parent.as_raw_fd();
-        let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
-        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        if unsafe { libc::fstatfs(fd, fs.as_mut_ptr()) } != 0
-            || unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let fs = unsafe { fs.assume_init() };
-        let st = unsafe { st.assume_init() };
-        if fs.f_type != 0x63677270 || st.st_uid != 0 || st.st_mode & 0o022 != 0 {
+        let statfs = fs::fstatfs(&parent).map_err(io::Error::from)?;
+        let st = fs::fstat(&parent).map_err(io::Error::from)?;
+        if statfs.f_type != 0x6367_7270 || st.st_uid != 0 || st.st_mode & 0o022 != 0 {
             return Err(ExecError::Unavailable(
                 "cgroup parent must be protected root-owned cgroup2",
             ));
         }
-        let controllers = text(fd, c"cgroup.subtree_control")?;
+        let controllers = text(parent.as_fd(), c"cgroup.subtree_control")?;
         if !["pids", "memory"]
             .iter()
             .all(|c| controllers.split_whitespace().any(|x| x == *c))
-            || !text(fd, c"cgroup.procs")?.trim().is_empty()
+            || !text(parent.as_fd(), c"cgroup.procs")?.trim().is_empty()
         {
             return Err(ExecError::Unavailable(
                 "empty delegated subtree with pids+memory required",
@@ -92,29 +86,32 @@ impl Group {
         )) else {
             unreachable!("numeric name")
         };
-        if unsafe { libc::mkdirat(fd, name.as_ptr(), 0o700) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let raw = unsafe {
-            libc::openat(
-                fd,
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
+        fs::mkdirat(&parent, name.as_c_str(), Mode::from_raw_mode(0o700))
+            .map_err(io::Error::from)?;
+        let dir = match fs::openat(
+            &parent,
+            name.as_c_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(dir) => dir,
+            Err(error) => {
+                // As before, a failed cleanup takes precedence over the open error.
+                let error = release_leaf(&parent, &name, &residue)
+                    .err()
+                    .unwrap_or(error);
+                return Err(io::Error::from(error).into());
+            }
         };
-        if raw < 0 {
-            release_leaf(fd, &name, &residue);
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let dir = unsafe { OwnedFd::from_raw_fd(raw) };
-        let setup = || -> std::io::Result<File> {
-            put(raw, c"pids.max", c.pids.to_string().as_bytes())?;
-            put(raw, c"memory.max", c.memory_bytes.to_string().as_bytes())?;
+        let setup = || -> io::Result<File> {
+            let fd = dir.as_fd();
+            put(fd, c"pids.max", c.pids.to_string().as_bytes())?;
+            put(fd, c"memory.max", c.memory_bytes.to_string().as_bytes())?;
             // Prevent swap from escaping the configured resident-memory quota.
-            put(raw, c"memory.swap.max", b"0")?;
+            put(fd, c"memory.swap.max", b"0")?;
             // Verify the required kill interface exists before any process starts.
-            let _ = control(raw, c"cgroup.kill", true)?;
-            control(raw, c"cgroup.procs", true)
+            let _ = control(fd, c"cgroup.kill", true)?;
+            control(fd, c"cgroup.procs", true)
         };
         match setup() {
             Ok(procs) => Ok(Self {
@@ -126,7 +123,7 @@ impl Group {
                 residue,
             }),
             Err(e) => {
-                release_leaf(fd, &name, &residue);
+                let _ = release_leaf(&parent, &name, &residue);
                 Err(e.into())
             }
         }
@@ -135,20 +132,17 @@ impl Group {
         if self.removed.get() {
             return true;
         }
-        if put(self.dir.as_raw_fd(), c"cgroup.kill", b"1").is_err() {
+        let fd = self.dir.as_fd();
+        if put(fd, c"cgroup.kill", b"1").is_err() {
             return false;
         }
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            match text(self.dir.as_raw_fd(), c"cgroup.events") {
+            match text(fd, c"cgroup.events") {
                 Ok(s) if s.lines().any(|l| l == "populated 0") => {
-                    let removed = unsafe {
-                        libc::unlinkat(
-                            self.parent.as_raw_fd(),
-                            self.name.as_ptr(),
-                            libc::AT_REMOVEDIR,
-                        )
-                    } == 0;
+                    let removed =
+                        fs::unlinkat(&self.parent, self.name.as_c_str(), AtFlags::REMOVEDIR)
+                            .is_ok();
                     self.removed.set(removed);
                     return removed;
                 }
@@ -194,26 +188,24 @@ mod tests {
     }
 
     #[test]
-    fn release_leaf_tracks_failed_unlink_without_reset_or_errno_change() {
+    fn release_leaf_returns_cleanup_error_and_keeps_residue_monotone() {
         let base = tempfile::tempdir().unwrap();
         let parent = File::open(base.path()).unwrap();
         let flag = AtomicBool::new(false);
         std::fs::create_dir(base.path().join("empty")).unwrap();
-        release_leaf(parent.as_raw_fd(), c"empty", &flag);
+        release_leaf(&parent, c"empty", &flag).unwrap();
         assert!(!base.path().join("empty").exists());
         assert!(!flag.load(Ordering::Acquire));
 
         std::fs::create_dir(base.path().join("full")).unwrap();
         std::fs::write(base.path().join("full/owned-file"), b"").unwrap();
-        release_leaf(parent.as_raw_fd(), c"full", &flag);
-        let error = std::io::Error::last_os_error().raw_os_error();
-        assert_eq!(error, Some(libc::ENOTEMPTY));
+        assert_eq!(release_leaf(&parent, c"full", &flag), Err(Errno::NOTEMPTY));
         assert!(flag.load(Ordering::Acquire));
         assert!(base.path().join("full/owned-file").exists());
 
         // A later confirmed removal cannot clear earlier uncertainty.
         std::fs::create_dir(base.path().join("later")).unwrap();
-        release_leaf(parent.as_raw_fd(), c"later", &flag);
+        release_leaf(&parent, c"later", &flag).unwrap();
         assert!(!base.path().join("later").exists());
         assert!(flag.load(Ordering::Acquire));
     }

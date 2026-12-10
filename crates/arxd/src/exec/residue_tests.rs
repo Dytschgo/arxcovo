@@ -93,7 +93,7 @@ fn linux_owner_group_validates_held_parent_after_path_substitution() {
 }
 
 #[test]
-fn cleanup_source_pins_release_sites_and_legacy_errno_order() {
+fn cleanup_source_pins_release_sites_and_error_precedence() {
     // A portable source guard, not evidence of Linux syscall behavior.
     let source = include_str!("cgroup.rs")
         .split("#[cfg(test)]")
@@ -127,17 +127,24 @@ fn cleanup_source_pins_release_sites_and_legacy_errno_order() {
             .count(),
         1
     );
-    assert_eq!(source.matches("libc::unlinkat(").count(), 2);
-    assert_eq!(helper.matches("libc::unlinkat(").count(), 1);
-    assert_eq!(kill.matches("libc::unlinkat(").count(), 1);
-    assert!(!create.contains("libc::unlinkat("));
+    assert_eq!(source.matches("fs::unlinkat(").count(), 2);
+    assert_eq!(helper.matches("fs::unlinkat(").count(), 1);
+    assert_eq!(kill.matches("fs::unlinkat(").count(), 1);
+    assert_eq!(source.matches("AtFlags::REMOVEDIR").count(), 2);
+    assert!(!create.contains("fs::unlinkat("));
     assert_eq!(
-        create.matches("release_leaf(fd, &name, &residue);").count(),
+        create_compact
+            .matches("release_leaf(&parent,&name,&residue)")
+            .count(),
         2
     );
-    assert!(create.contains("if raw < 0 {\n            release_leaf(fd, &name, &residue);\n            return Err(std::io::Error::last_os_error().into());"));
-    assert!(create.contains("Err(e) => {\n                release_leaf(fd, &name, &residue);\n                Err(e.into())"));
-    assert_eq!(helper.matches("libc::").count(), 2); // unlinkat + AT_REMOVEDIR
+    assert!(create_compact.contains(concat!(
+        "leterror=release_leaf(&parent,&name,&residue).err().unwrap_or(error);",
+        "returnErr(io::Error::from(error).into());"
+    )));
+    assert!(
+        create_compact.contains("Err(e)=>{let_=release_leaf(&parent,&name,&residue);Err(e.into())")
+    );
     assert!(helper.contains("residue.store(true, Ordering::Release)"));
     assert!(source.contains(
         "if !self.kill_and_confirm() {\n            self.residue.store(true, Ordering::Release);"
