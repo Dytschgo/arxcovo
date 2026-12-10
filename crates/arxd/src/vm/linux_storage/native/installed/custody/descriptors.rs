@@ -4,7 +4,6 @@
 use super::{
     HostStorageProducers, ManagerStorageRoles, StageCustodyPins,
     anchor::anchor_matches,
-    helper::WriterManager,
     pins::{BackingPins, DirectoryPins},
     session::Observation,
 };
@@ -49,7 +48,7 @@ pub(super) struct Held {
     pub(super) descriptors: Arc<ObservedRoles>,
     pub(super) pins: StageCustodyPins,
     pub(super) producers: HostStorageProducers,
-    pub(super) writer_manager: Box<dyn WriterManager>,
+    pub(super) writer_manager: OwnedFd,
     pub(super) golden: OwnedFd,
     backing: [(CString, OwnedFd); 2],
     state: OwnedFd,
@@ -137,6 +136,7 @@ impl Held {
         ]
         .into_iter()
         .chain(runtime.iter())
+        .chain(std::iter::once(&writer_manager))
         {
             fcntl_setfd(fd, FdFlags::CLOEXEC).map_err(|_| Closed::Roles)?;
         }

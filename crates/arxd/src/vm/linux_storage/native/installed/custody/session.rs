@@ -1,7 +1,12 @@
 //! One assignment and one writer at a time. The VM store owns the turnover gate.
 #![forbid(unsafe_code)]
 
-use super::{descriptors::Held, helper};
+use super::{
+    descriptors::Held,
+    helper,
+    recovery::{self, Recovery, RecoveryJournal},
+    turnover::SessionSlot,
+};
 use crate::{
     store::vm::VmStore,
     vm::{
@@ -21,6 +26,7 @@ use crate::{
     },
 };
 use anyhow::{Result, ensure};
+use helper::{WriterManager, manager::ManagerPort};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{sync::mpsc::SyncSender, time::Instant};
 
@@ -74,13 +80,14 @@ impl Target {
 pub(super) fn serve(
     held: &Held,
     store: &VmStore,
+    journal: Option<&dyn RecoveryJournal>,
     ready: &SyncSender<Result<WriterBinding>>,
     by: Instant,
 ) {
     let result = GuestLedger::open_private(store)
         .map_err(|_| UNCONFIRMED.into())
         .and_then(|_| held.enrollment())
-        .and_then(|enrollment| bootstrap(held, store, &enrollment, by));
+        .and_then(|enrollment| bootstrap(held, store, &enrollment, journal, by));
     let _ = ready.try_send(result);
 }
 
@@ -88,6 +95,7 @@ fn bootstrap(
     held: &Held,
     store: &VmStore,
     enrollment: &Enrollment<'_>,
+    recovery_journal: Option<&dyn RecoveryJournal>,
     by: Instant,
 ) -> Result<WriterBinding> {
     let (id, gid, anchor, baseline_objects, baseline_bytes) = held.pins.designated_probe.scope;
@@ -100,16 +108,44 @@ fn bootstrap(
     };
     let profile = held.descriptors.roles.profile();
     let pins = profile.enrollment;
-    with_startup_target(store, enrollment.journal_binding(), probe, |target| {
-        ensure!(Instant::now() < by, UNCONFIRMED);
+    let manager = ManagerPort::new(held.writer_manager.try_clone()?, pins.invocation)?;
+    let journal = enrollment.journal_binding();
+    let (first, prior) = store.read_only(|db| {
+        let target = Target::read(db, journal, probe)?;
+        Ok((
+            target,
+            Recovery::read(db, journal, enrollment.boot, target)?,
+        ))
+    })?;
+    let mut slot = SessionSlot::default();
+    let start = |target, active| {
         helper::qualify(
-            held.writer_manager.rendezvous(target, by)?,
+            manager.rendezvous(target, active, by)?,
             target,
             pins.workspace,
             (pins.owner, pins.primary_gid),
             pins.invocation,
             by,
         )
+    };
+    let drain = |link: helper::WriterLink| link.drain(&manager, by);
+    if let Some(prior) = prior {
+        let port = recovery_journal.ok_or(UNCONFIRMED)?;
+        let active = prior.activate(store, port)?;
+        let link = slot.select(store, first, helper::WriterLink::check, drain, || {
+            start(first, Some(active))
+        })?;
+        let recovered = recovery::run(store, port, &prior, active, link, by);
+        let drained = slot.retire(drain);
+        recovered?;
+        drained?;
+    }
+    with_startup_target(store, enrollment.journal_binding(), probe, |target| {
+        ensure!(Instant::now() < by, UNCONFIRMED);
+        slot.select(store, target, helper::WriterLink::check, drain, || {
+            start(target, None)
+        })?;
+        slot.retire(drain)
     })?;
 
     // The private journal supplying committed lease, release and recovery

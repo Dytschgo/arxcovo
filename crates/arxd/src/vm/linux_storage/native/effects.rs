@@ -539,6 +539,81 @@ impl PreparedStorage for NativeWriter<'_> {
 }
 
 impl NativeWriter<'_> {
+    /// Consume a durable disposal checkpoint supplied by custody. The caller
+    /// holds the release and writer fence throughout this effect.
+    pub(in crate::vm::linux_storage) fn remove_checkpoint(
+        &self,
+        allocation: Allocation,
+        scope: ClaimScope,
+        target: Checkpoint,
+        members: &[(Checkpoint, Id)],
+        phase: PreparationPhase,
+    ) -> Result<(), Denied> {
+        if !(2..=5).contains(&members.len())
+            || !members.iter().any(|(checkpoint, _)| *checkpoint == target)
+            || !matches!(members[0].0, Checkpoint::Root(_))
+            || !matches!(members[1].0, Checkpoint::Slot(_))
+        {
+            return Err(UNCONFIRMED);
+        }
+        self.check_preparation_usage(allocation, scope, members, phase)?;
+        let anchor = self.checked_anchor(scope)?;
+        let slot = open_prepared_slot(anchor, allocation)?;
+        let mut declared = [false; 3];
+        for (checkpoint, _) in &members[2..] {
+            let Checkpoint::Leaf(role, _) = *checkpoint else {
+                return Err(UNCONFIRMED);
+            };
+            let at = match role {
+                PreparationLeaf::Seed => 0,
+                PreparationLeaf::Vars => 1,
+                PreparationLeaf::Disk => 2,
+            };
+            if std::mem::replace(&mut declared[at], true) {
+                return Err(UNCONFIRMED);
+            }
+        }
+        let mut present = [false; 3];
+        for entry in rustix::fs::Dir::read_from(&slot)
+            .map_err(|_| UNCONFIRMED)?
+            .take(6)
+        {
+            let entry = entry.map_err(|_| UNCONFIRMED)?;
+            let at = match entry.file_name() {
+                name if name == c"." || name == c".." => continue,
+                name if name == c"cidata.iso" => 0,
+                name if name == c"vars.fd" => 1,
+                name if name == c"disk.qcow2" => 2,
+                _ => return Err(UNCONFIRMED),
+            };
+            if std::mem::replace(&mut present[at], true) {
+                return Err(UNCONFIRMED);
+            }
+        }
+        if declared != present {
+            return Err(UNCONFIRMED);
+        }
+        match target {
+            Checkpoint::Leaf(role, _) => {
+                unix_ffi::unlinkat(slot.as_fd(), prepared_leaf_name(role), 0)
+                    .map_err(|_| UNCONFIRMED)?;
+                slot.sync_all().map_err(|_| UNCONFIRMED)
+            }
+            Checkpoint::Slot(_) if !present.contains(&true) => {
+                slot.sync_all().map_err(|_| UNCONFIRMED)?;
+                unix_ffi::unlinkat(
+                    anchor,
+                    &prepared_slot_name(allocation.generation),
+                    libc::AT_REMOVEDIR,
+                )
+                .map_err(|_| UNCONFIRMED)?;
+                drop(slot);
+                self.sync_preparation_absence(allocation, scope)
+            }
+            _ => Err(UNCONFIRMED),
+        }
+    }
+
     fn prepared_member(
         &self,
         allocation: Allocation,
@@ -637,14 +712,21 @@ fn open_prepared_leaf(
     role: PreparationLeaf,
 ) -> Result<File, Denied> {
     let slot = open_prepared_slot(anchor, allocation)?;
-    let name = match role {
+    unix_ffi::openat(
+        slot.as_fd(),
+        prepared_leaf_name(role),
+        OPEN_LEAF | libc::O_RDONLY,
+    )
+    .map(File::from)
+    .map_err(|_| UNCONFIRMED)
+}
+
+fn prepared_leaf_name(role: PreparationLeaf) -> &'static CStr {
+    match role {
         PreparationLeaf::Seed => c"cidata.iso",
         PreparationLeaf::Vars => c"vars.fd",
         PreparationLeaf::Disk => c"disk.qcow2",
-    };
-    unix_ffi::openat(slot.as_fd(), name, OPEN_LEAF | libc::O_RDONLY)
-        .map(File::from)
-        .map_err(|_| UNCONFIRMED)
+    }
 }
 
 pub(in crate::vm::linux_storage) fn leaf_name(key: Id, role: &str) -> CString {

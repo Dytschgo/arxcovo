@@ -37,7 +37,8 @@ pub(in crate::vm::linux_storage) struct WriterEpoch {
     pub(in crate::vm::linux_storage) number: i64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::vm::linux_storage) struct Allocation {
     pub(in crate::vm::linux_storage) operation: Id,
     pub(in crate::vm::linux_storage) generation: Id,
@@ -56,7 +57,8 @@ pub(in crate::vm::linux_storage) struct ClaimScope {
     pub(in crate::vm::linux_storage) baseline_bytes: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::vm::linux_storage) struct ClaimAllocation {
     pub(in crate::vm::linux_storage) live_objects: u64,
     pub(in crate::vm::linux_storage) charged_bytes: u64,
@@ -514,10 +516,10 @@ fn record_scope(db: &Connection, journal: Binding, scope: ClaimScope) -> Result<
 pub(in crate::vm::linux_storage) struct HeldClaim {
     pub(in crate::vm::linux_storage) scope: ClaimScope,
     pub(in crate::vm::linux_storage) state: String,
-    identity: Option<ObjectIdentity>,
+    pub(in crate::vm::linux_storage) identity: Option<ObjectIdentity>,
     pub(in crate::vm::linux_storage) epoch: i64,
     pub(in crate::vm::linux_storage) recovering: bool,
-    intent: bool,
+    pub(in crate::vm::linux_storage) intent: bool,
 }
 
 pub(in crate::vm::linux_storage) fn load_claim(

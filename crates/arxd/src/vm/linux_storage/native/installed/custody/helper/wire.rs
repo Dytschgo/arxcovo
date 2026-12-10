@@ -11,16 +11,21 @@ use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
     net::{
-        RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendFlags, UCred,
-        recvmsg, send,
+        RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
+        SendAncillaryMessage, SendFlags, UCred, recvmsg, send, sendmsg,
     },
 };
-use std::{io::IoSliceMut, mem::MaybeUninit, os::fd::AsFd, time::Instant};
+use std::{
+    io::{IoSlice, IoSliceMut},
+    mem::MaybeUninit,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    time::Instant,
+};
 
 const TAG: [u8; 8] = *b"ARXWRT01";
 const HEADER: usize = 160;
-const MAX_BODY: usize = 4096;
-const CONTROL: usize = rustix::cmsg_space!(ScmCredentials(1), ScmRights(6));
+pub(super) const MAX_BODY: usize = 4096;
+const CONTROL: usize = rustix::cmsg_space!(ScmCredentials(1), ScmRights(12));
 const QUALIFY: u8 = 1;
 const REQUEST: u8 = 1;
 const REPLY: u8 = 2;
@@ -33,6 +38,12 @@ pub(super) struct Qualification {
 }
 
 impl Qualification {
+    pub(super) fn identity_header(&self) -> [u8; 116] {
+        let mut identity = [0; 116];
+        identity.copy_from_slice(&self.frame(REQUEST)[..116]);
+        identity
+    }
+
     fn frame(&self, direction: u8) -> [u8; HEADER] {
         let mut bytes = [0; HEADER];
         bytes[..8].copy_from_slice(&TAG);
@@ -96,27 +107,39 @@ pub(super) fn exchange(
 }
 
 fn receive(socket: &impl AsFd, peer: UCred, expected: &[u8; HEADER]) -> Result<()> {
-    let mut frame = [0; HEADER + MAX_BODY];
+    let mut frame = [0; HEADER];
+    let (length, _) = packet(socket, peer, &mut frame, 0)?;
+    ensure!(length == HEADER && frame == *expected, UNCONFIRMED);
+    Ok(())
+}
+
+pub(super) fn packet(
+    socket: &impl AsFd,
+    peer: UCred,
+    body: &mut [u8],
+    fd_limit: usize,
+) -> Result<(usize, Vec<OwnedFd>)> {
     let mut storage = [MaybeUninit::uninit(); CONTROL];
     let mut ancillary = RecvAncillaryBuffer::new(&mut storage);
     let result = recvmsg(
         socket,
-        &mut [IoSliceMut::new(&mut frame)],
+        &mut [IoSliceMut::new(body)],
         &mut ancillary,
         RecvFlags::CMSG_CLOEXEC | RecvFlags::DONTWAIT,
     )?;
     let mut sender = None;
     let mut valid = true;
+    let mut descriptors = Vec::new();
+    let mut saw_rights = false;
     for item in ancillary.drain() {
         match item {
             RecvAncillaryMessage::ScmCredentials(cred) => {
                 valid &= sender.replace(cred).is_none();
             }
             RecvAncillaryMessage::ScmRights(rights) => {
-                for fd in rights {
-                    drop(fd);
-                }
-                valid = false;
+                valid &= !saw_rights;
+                saw_rights = true;
+                descriptors.extend(rights);
             }
             _ => valid = false,
         }
@@ -127,21 +150,74 @@ fn receive(socket: &impl AsFd, peer: UCred, expected: &[u8; HEADER]) -> Result<(
             && !result
                 .flags
                 .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC)
-            && result.bytes == HEADER
-            && frame[..HEADER] == *expected,
+            && result.bytes > 0
+            && descriptors.len() <= fd_limit,
         UNCONFIRMED
     );
+    Ok((result.bytes, descriptors))
+}
+
+pub(super) fn send_packet(socket: &impl AsFd, body: &[u8], by: Instant) -> Result<()> {
+    wait(socket, PollFlags::OUT, by)?;
+    let sent = send(socket, body, SendFlags::NOSIGNAL | SendFlags::DONTWAIT)?;
+    ensure!(sent == body.len() && Instant::now() < by, UNCONFIRMED);
+    Ok(())
+}
+
+pub(super) fn send_with_fd(
+    socket: &impl AsFd,
+    body: &[u8],
+    fd: Option<BorrowedFd<'_>>,
+    by: Instant,
+) -> Result<()> {
+    let Some(fd) = fd else {
+        return send_packet(socket, body, by);
+    };
+    let fds = [fd];
+    let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut ancillary = SendAncillaryBuffer::new(&mut storage);
+    ensure!(
+        ancillary.push(SendAncillaryMessage::ScmRights(&fds)),
+        UNCONFIRMED
+    );
+    wait(socket, PollFlags::OUT, by)?;
+    let sent = sendmsg(
+        socket,
+        &[IoSlice::new(body)],
+        &mut ancillary,
+        SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+    )?;
+    ensure!(sent == body.len() && Instant::now() < by, UNCONFIRMED);
+    Ok(())
+}
+
+pub(super) fn respond(
+    socket: &impl AsFd,
+    supervisor: &LivePeer,
+    qualification: &Qualification,
+    by: Instant,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    wait(socket, PollFlags::IN, by)?;
+    supervisor.check()?;
+    let mut received = [0; HEADER];
+    let (len, _) = packet(socket, supervisor.credentials, &mut received, 0)?;
+    let mut request = qualification.frame(REQUEST);
+    let mut reply = qualification.frame(REPLY);
+    ensure!(len == HEADER && received[144..] != [0; 16], UNCONFIRMED);
+    request[144..].copy_from_slice(&received[144..]);
+    reply[144..].copy_from_slice(&received[144..]);
+    ensure!(received == request, UNCONFIRMED);
+    check()?;
+    supervisor.check()?;
+    send_packet(socket, &reply, by)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustix::net::{
-        AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SocketFlags, SocketType, sendmsg,
-        socketpair, sockopt,
-    };
-    use std::io::IoSlice;
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair, sockopt};
 
     fn qualification() -> Qualification {
         Qualification {

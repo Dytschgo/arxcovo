@@ -24,7 +24,7 @@ use std::{
 
 pub(super) const CLAIM_INODES: u64 = 4;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
 pub(in crate::vm::linux_storage) enum PreparationPhase {
     Create,
     InProgress,

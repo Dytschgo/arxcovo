@@ -19,26 +19,42 @@ use std::{
 const PROC_MAX: u64 = 64 * 1024;
 const THREAD_MAX: usize = 64;
 
+pub(super) struct ProcessImage {
+    pub(super) executable: OwnedFd,
+    pub(super) invocation: [u8; 16],
+}
+
 pub(super) struct LivePeer {
     pub(super) credentials: UCred,
     pidfd: OwnedFd,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Binding<'a> {
+    start_ticks: u64,
+    cgroup: &'a str,
+    invocation: [u8; 16],
+    image: (u64, u64),
+}
+
+fn credential_ids(credentials: UCred, owner: (u32, u32)) -> bool {
+    (credentials.uid.as_raw(), credentials.gid.as_raw()) == owner
+}
+
 impl LivePeer {
     pub(super) fn authenticate(
-        socket: &OwnedFd,
+        socket: &impl AsFd,
         pins: &PeerEnrollment,
         owner: (u32, u32),
-        scope_gid: u32,
+        scope_gid: Option<u32>,
     ) -> Result<Self> {
         let credentials = sockopt::socket_peercred(socket)?;
         ensure!(
             credentials.pid == pins.pid
-                && (credentials.uid.as_raw(), credentials.gid.as_raw()) == owner
-                && owner.0 != 0
-                && owner.1 != 0
-                && scope_gid != 0
-                && scope_gid != owner.1
+                && credential_ids(credentials, owner)
+                && scope_gid.map_or(owner == (0, 0), |gid| {
+                    owner.0 != 0 && owner.1 != 0 && gid != 0 && gid != owner.1
+                })
                 && pins.start_ticks != 0
                 && pins.invocation != [0; 16]
                 && valid_unit(&pins.cgroup),
@@ -46,23 +62,22 @@ impl LivePeer {
         );
         let base = format!("/proc/{}", pins.pid.as_raw_nonzero());
         ensure!(start_ticks(&base)? == pins.start_ticks, UNCONFIRMED);
-        let pidfd = pidfd_open(pins.pid, PidfdFlags::NONBLOCK)?;
-        let live = Self { credentials, pidfd };
-        live.check()?;
+        let live = Self::pin(credentials)?;
         ensure!(start_ticks(&base)? == pins.start_ticks, UNCONFIRMED);
         let cgroup = format!("0::{}\n", pins.cgroup);
-        ensure!(
-            proc_text(&format!("{base}/cgroup"))? == cgroup
-                && invocation(&base)? == pins.invocation,
-            UNCONFIRMED
-        );
-        let actual = fs::stat(format!("{base}/exe"))?;
+        let observed_cgroup = proc_text(&format!("{base}/cgroup"))?;
+        let (actual, seen_invocation) = match &pins.process {
+            Some(image) => (fstat(&image.executable)?, image.invocation),
+            None => (
+                fs::stat(format!("{base}/exe"))?,
+                read_invocation(File::open(format!("{base}/environ"))?)?,
+            ),
+        };
         let enrolled = fstat(&pins.executable)?;
         ensure!(
             FileType::from_raw_mode(enrolled.st_mode) == FileType::RegularFile
                 && enrolled.st_uid == 0
-                && enrolled.st_mode & 0o6022 == 0
-                && (actual.st_dev, actual.st_ino) == (enrolled.st_dev, enrolled.st_ino),
+                && enrolled.st_mode & 0o6022 == 0,
             UNCONFIRMED
         );
         let threads = thread_ids(&base)?;
@@ -70,15 +85,36 @@ impl LivePeer {
             let path = format!("{base}/task/{thread}");
             let status = proc_text(&format!("{path}/status"))?;
             ensure!(
-                writer_credentials(&status, owner, scope_gid)
-                    && proc_text(&format!("{path}/cgroup"))? == cgroup,
+                scope_gid.map_or_else(
+                    || supervisor_credentials(&status),
+                    |gid| writer_credentials(&status, owner, gid),
+                ) && proc_text(&format!("{path}/cgroup"))? == cgroup,
                 UNCONFIRMED
             );
         }
+        let expected = Binding {
+            start_ticks: pins.start_ticks,
+            cgroup: &cgroup,
+            invocation: pins.invocation,
+            image: (enrolled.st_dev, enrolled.st_ino),
+        };
+        let observed = Binding {
+            start_ticks: start_ticks(&base)?,
+            cgroup: &observed_cgroup,
+            invocation: seen_invocation,
+            image: (actual.st_dev, actual.st_ino),
+        };
         ensure!(
-            thread_ids(&base)? == threads && start_ticks(&base)? == pins.start_ticks,
+            thread_ids(&base)? == threads && expected == observed,
             UNCONFIRMED
         );
+        live.check()?;
+        Ok(live)
+    }
+
+    pub(super) fn pin(credentials: UCred) -> Result<Self> {
+        let pidfd = pidfd_open(credentials.pid, PidfdFlags::NONBLOCK)?;
+        let live = Self { credentials, pidfd };
         live.check()?;
         Ok(live)
     }
@@ -88,6 +124,10 @@ impl LivePeer {
         let mut fd = [PollFd::new(&self.pidfd, PollFlags::IN)];
         ensure!(poll(&mut fd, Some(&Timespec::default()))? == 0, UNCONFIRMED);
         Ok(())
+    }
+
+    pub(super) fn wait_exited(&self, by: std::time::Instant) -> Result<()> {
+        super::wire::wait(&self.pidfd, PollFlags::IN, by)
     }
 }
 
@@ -117,8 +157,7 @@ fn start_ticks(base: &str) -> Result<u64> {
         .ok_or_else(|| UNCONFIRMED.into())
 }
 
-fn invocation(base: &str) -> Result<[u8; 16]> {
-    let file = File::open(format!("{base}/environ"))?;
+fn read_invocation(file: File) -> Result<[u8; 16]> {
     ensure!(
         fstatfs(file.as_fd())?.f_type == libc::PROC_SUPER_MAGIC,
         UNCONFIRMED
@@ -141,6 +180,41 @@ fn invocation(base: &str) -> Result<[u8; 16]> {
     let mut id = [0; 16];
     hex::decode_to_slice(value, &mut id)?;
     Ok(id)
+}
+
+pub(super) fn current_writer() -> Result<((u32, u32), u32)> {
+    let status = proc_text("/proc/thread-self/status")?;
+    let owner = (
+        rustix::process::getuid().as_raw(),
+        rustix::process::getgid().as_raw(),
+    );
+    let gid = exactly(&status, "Groups:")
+        .and_then(|value| value.parse().ok())
+        .ok_or(UNCONFIRMED)?;
+    ensure!(
+        owner.0 != 0
+            && owner.1 != 0
+            && gid != 0
+            && gid != owner.1
+            && writer_credentials(&status, owner, gid),
+        UNCONFIRMED
+    );
+    Ok((owner, gid))
+}
+
+fn supervisor_credentials(status: &str) -> bool {
+    exact_ids(status, "Uid:", 0)
+        && exact_ids(status, "Gid:", 0)
+        && exactly(status, "NoNewPrivs:") == Some("1")
+        && exactly(status, "CapBnd:") == Some("00000000000000c1")
+        && ["CapInh:", "CapAmb:"]
+            .into_iter()
+            .all(|cap| exactly(status, cap) == Some("0000000000000000"))
+        && ["CapEff:", "CapPrm:"].into_iter().all(|cap| {
+            exactly(status, cap)
+                .and_then(|bits| u64::from_str_radix(bits, 16).ok())
+                .is_some_and(|bits| bits & !0xc1 == 0)
+        })
 }
 
 fn thread_ids(base: &str) -> Result<Vec<u32>> {
@@ -166,16 +240,8 @@ fn exactly<'a>(text: &'a str, field: &str) -> Option<&'a str> {
 }
 
 fn writer_credentials(text: &str, owner: (u32, u32), scope_gid: u32) -> bool {
-    let ids = |field, expected| {
-        exactly(text, field).is_some_and(|value| {
-            value
-                .split_ascii_whitespace()
-                .map(|id| id.parse::<u32>().ok())
-                .eq([Some(expected); 4])
-        })
-    };
-    ids("Uid:", owner.0)
-        && ids("Gid:", owner.1)
+    exact_ids(text, "Uid:", owner.0)
+        && exact_ids(text, "Gid:", owner.1)
         && exactly(text, "Groups:").and_then(|group| group.parse().ok()) == Some(scope_gid)
         && exactly(text, "NoNewPrivs:") == Some("1")
         && ["CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"]
@@ -183,9 +249,61 @@ fn writer_credentials(text: &str, owner: (u32, u32), scope_gid: u32) -> bool {
             .all(|cap| exactly(text, cap) == Some("0000000000000000"))
 }
 
+fn exact_ids(text: &str, field: &str, expected: u32) -> bool {
+    exactly(text, field).is_some_and(|value| {
+        value
+            .split_ascii_whitespace()
+            .map(|id| id.parse::<u32>().ok())
+            .eq([Some(expected); 4])
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uid_gid_and_each_launch_binding_field_must_match() {
+        use rustix::process::{Gid, Pid, Uid};
+        let cred = UCred {
+            pid: Pid::INIT,
+            uid: Uid::from_raw(1000),
+            gid: Gid::from_raw(1001),
+        };
+        assert!(credential_ids(cred, (1000, 1001)));
+        assert!(!credential_ids(cred, (1001, 1001)));
+        assert!(!credential_ids(cred, (1000, 1002)));
+        let enrolled = Binding {
+            start_ticks: 42,
+            cgroup: "0::/system.slice/writer.service\n",
+            invocation: [3; 16],
+            image: (1, 2),
+        };
+        for forged in [
+            Binding {
+                start_ticks: 43,
+                ..enrolled
+            },
+            Binding {
+                cgroup: "0::/system.slice/other.service\n",
+                ..enrolled
+            },
+            Binding {
+                invocation: [4; 16],
+                ..enrolled
+            },
+            Binding {
+                image: (2, 2),
+                ..enrolled
+            },
+            Binding {
+                image: (1, 3),
+                ..enrolled
+            },
+        ] {
+            assert!(enrolled != forged);
+        }
+    }
 
     #[test]
     fn a_socket_from_the_wrong_process_cannot_use_an_enrolled_pid() {
@@ -211,9 +329,10 @@ mod tests {
             invocation: [7; 16],
             cgroup: "/system.slice/test-writer.service".into(),
             executable: File::open("/proc/self/exe").unwrap().into(),
+            process: None,
         };
         let owner = (getuid().as_raw(), getgid().as_raw());
-        assert!(LivePeer::authenticate(&server, &enrollment, owner, 1600).is_err());
+        assert!(LivePeer::authenticate(&server, &enrollment, owner, Some(1600)).is_err());
     }
 
     #[test]

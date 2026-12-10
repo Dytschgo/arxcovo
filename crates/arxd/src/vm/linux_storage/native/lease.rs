@@ -36,7 +36,8 @@ pub(in crate::vm::linux_storage) const INODE_RESERVE: u64 = 4_096;
 /// Facts the supervisor journals with each grant and must reproduce on
 /// every revalidation. The assignment separately carries the baseline,
 /// ext4 UUID, outer FSID and unique mount IDs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::vm::linux_storage) struct GrantFacts {
     /// Bytes still charged to unlinked but open inodes at grant time.
     pub(in crate::vm::linux_storage) unlinked_bytes: u64,

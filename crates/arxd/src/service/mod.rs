@@ -327,7 +327,9 @@ pub(crate) mod cluster_build;
 /// Private installed Linux TEST entries selected before any runtime starts. Any argv whose
 /// first argument is `linux-test-actor` is claimed: exactly `["linux-test-actor"]` runs the
 /// actor and any other such argv (for example `["linux-test-actor", "--x"]`) returns
-/// `Some(2)`, the usage exit. The exact `["--linux-test-bootstrap"]` argv selects the
+/// `Some(2)`, the usage exit. The manager-confined writer helper claims
+/// `["linux-test-writer-helper"]` and requires protected activation.
+/// The exact `["--linux-test-bootstrap"]` argv selects the
 /// bootstrap child. Every other argv returns `None`, leaving ordinary dispatch (including
 /// `service status`) unchanged.
 #[cfg(all(
@@ -339,6 +341,9 @@ pub(crate) mod cluster_build;
 #[must_use]
 #[doc(hidden)]
 pub fn linux_test_private_entry(args: &[std::ffi::OsString]) -> Option<i32> {
+    if let Some(status) = crate::vm::linux_storage::native::installed::writer_entry(args) {
+        return Some(status);
+    }
     if args
         .first()
         .is_some_and(|arg| arg == linux_test_installed::actor::ACTOR_ARG)

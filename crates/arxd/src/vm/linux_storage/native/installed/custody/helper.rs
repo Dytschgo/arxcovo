@@ -1,8 +1,14 @@
 //! The supervisor end of the manager's private writer rendezvous.
 #![forbid(unsafe_code)]
 
+pub(in crate::vm::linux_storage) mod effect_wire;
+mod local_journal;
+pub(super) mod manager;
+mod operations;
 mod peer;
 mod wire;
+mod worker;
+pub(crate) use worker::writer_entry;
 
 use super::{anchor::anchor_matches, session::Target};
 use crate::vm::{
@@ -14,14 +20,17 @@ use crate::vm::{
     },
 };
 use anyhow::{Result, ensure};
+use effect_wire::{Activation, Context, Effect, Record, Reply, Sequence, Work};
 use peer::LivePeer;
 use rustix::{
-    fs::{OFlags, fcntl_getfl},
+    fs::{self, Mode, OFlags, fcntl_getfl},
     net::{AddressFamily, SocketFlags, SocketType, accept_with, sockopt},
     process::Pid,
 };
 use std::{
-    os::fd::{AsFd, OwnedFd},
+    fs::File,
+    io::Read,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     time::Instant,
 };
 
@@ -30,7 +39,13 @@ use std::{
 pub(super) trait WriterManager: Send {
     /// Return the pinned rendezvous for the selected scope. Earlier
     /// invocations with unsettled writer custody must remain fenced.
-    fn rendezvous(&self, target: Target, by: Instant) -> Result<WriterOffer>;
+    fn rendezvous(
+        &self,
+        target: Target,
+        recovery: Option<Activation>,
+        by: Instant,
+    ) -> Result<WriterOffer>;
+    fn deactivate(&self, scope: Id, helper: Id, by: Instant) -> Result<()>;
 }
 
 /// All the values in an offer come from manager enrollment or its live launch
@@ -39,6 +54,7 @@ pub(super) struct WriterOffer {
     pub(super) scope: ClaimScope,
     pub(super) anchor: OwnedFd,
     pub(super) listener: OwnedFd,
+    pub(super) cgroup: OwnedFd,
     pub(super) peer: PeerEnrollment,
 }
 
@@ -48,6 +64,9 @@ pub(super) struct PeerEnrollment {
     pub(super) invocation: Id,
     pub(super) cgroup: String,
     pub(super) executable: OwnedFd,
+    /// Kernel process observations opened by the enrolled manager. This
+    /// lets the two confined peers attest across their distinct UIDs.
+    process: Option<peer::ProcessImage>,
 }
 
 pub(super) fn qualify(
@@ -57,11 +76,12 @@ pub(super) fn qualify(
     owner: (u32, u32),
     invocation: Id,
     by: Instant,
-) -> Result<()> {
+) -> Result<WriterLink> {
     let WriterOffer {
         scope,
         anchor,
         listener,
+        cgroup,
         peer: enrollment,
     } = offer;
     ensure!(scope == target.scope, UNCONFIRMED);
@@ -88,12 +108,144 @@ pub(super) fn qualify(
     wire::wait(listener, rustix::event::PollFlags::IN, by)?;
     let socket = accept_with(listener, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK)?;
     sockopt::set_socket_passcred(&socket, true)?;
-    let peer = LivePeer::authenticate(&socket, &enrollment, owner, scope.gid)?;
+    let peer = LivePeer::authenticate(&socket, &enrollment, owner, Some(scope.gid))?;
+    require_cgroup(&cgroup, &enrollment.cgroup)?;
     let request = wire::Qualification {
         supervisor: invocation,
         helper: enrollment.invocation,
         scope,
         anchor: anchor_identity,
     };
-    wire::exchange(&socket, &peer, &request, by)
+    wire::exchange(&socket, &peer, &request, by)?;
+    Ok(WriterLink {
+        socket,
+        peer,
+        cgroup,
+        request,
+        sequence: Sequence::qualified(),
+        failed: false,
+    })
+}
+
+pub(super) struct WriterLink {
+    socket: OwnedFd,
+    peer: LivePeer,
+    cgroup: OwnedFd,
+    request: wire::Qualification,
+    sequence: Sequence,
+    failed: bool,
+}
+
+impl WriterLink {
+    pub(super) fn check(&self) -> Result<()> {
+        ensure!(!self.failed, UNCONFIRMED);
+        self.peer.check()
+    }
+
+    pub(super) fn perform(
+        &mut self,
+        active: Activation,
+        work: Work,
+        input: Option<BorrowedFd<'_>>,
+        by: Instant,
+    ) -> Result<Reply> {
+        self.check()?;
+        let result = (|| {
+            work.effect.check(active)?;
+            ensure!(
+                input.is_some() == matches!(work.effect, Effect::WriteFlat { .. }),
+                UNCONFIRMED
+            );
+            let context = Context {
+                qualification: &self.request,
+                activation: active,
+            };
+            let sequence = self.sequence.next()?;
+            let deadline = effect_wire::deadline(by)?;
+            let operation = work.effect.opcode();
+            let record = Record {
+                operation,
+                deadline,
+                sequence,
+                body: work,
+            };
+            wire::send_with_fd(&self.socket, &context.encode(&record, false)?, input, by)?;
+            let (reply, _): (Record<Reply>, _) =
+                context.receive(&self.socket, &self.peer, true, sequence, by)?;
+            ensure!(
+                reply.operation == operation
+                    && reply.deadline == deadline
+                    && record.body.effect.accepts(&reply.body),
+                UNCONFIRMED
+            );
+            Ok(reply.body)
+        })();
+        self.failed |= result.is_err();
+        result
+    }
+
+    pub(super) fn drain(self, manager: &dyn WriterManager, by: Instant) -> Result<()> {
+        let Self {
+            socket,
+            peer,
+            cgroup,
+            request,
+            ..
+        } = self;
+        drop(socket);
+        manager.deactivate(request.scope.id, request.helper, by)?;
+        peer.wait_exited(by)?;
+        require_empty(&cgroup)
+    }
+}
+
+fn require_cgroup(fd: &OwnedFd, name: &str) -> Result<()> {
+    let held = fs::fstat(fd)?;
+    let named = fs::stat(format!("/sys/fs/cgroup{name}"))?;
+    ensure!(
+        fs::fstatfs(fd)?.f_type == libc::CGROUP2_SUPER_MAGIC
+            && fs::FileType::from_raw_mode(held.st_mode) == fs::FileType::Directory
+            && (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino),
+        UNCONFIRMED
+    );
+    Ok(())
+}
+
+fn require_empty(cgroup: &OwnedFd) -> Result<()> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let file = File::from(fs::openat(cgroup, c"cgroup.events", flags, Mode::empty())?);
+    ensure!(
+        fs::fstatfs(&file)?.f_type == libc::CGROUP2_SUPER_MAGIC,
+        UNCONFIRMED
+    );
+    let mut text = String::new();
+    file.take(257).read_to_string(&mut text)?;
+    ensure!(text.len() <= 256 && empty_cgroup(&text), UNCONFIRMED);
+    Ok(())
+}
+
+fn empty_cgroup(text: &str) -> bool {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("populated "))
+        .eq(["0"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_requires_one_explicit_empty_cgroup_observation() {
+        assert!(empty_cgroup("populated 0\nfrozen 0\n"));
+        for sample in [
+            "",
+            "frozen 0\n",
+            "populated 1\n",
+            "populated 0\npopulated 1\n",
+            "populated 0\npopulated 0\n",
+            "populated 0 \n",
+        ] {
+            assert!(!empty_cgroup(sample), "{sample:?}");
+        }
+    }
 }

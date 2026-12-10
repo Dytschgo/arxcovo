@@ -3,11 +3,13 @@
 
 mod anchor;
 mod descriptors;
-mod helper;
+pub(in crate::vm::linux_storage) mod helper;
 mod pins;
+pub(in crate::vm::linux_storage) mod recovery;
 mod session;
 #[cfg(test)]
 mod tests;
+mod turnover;
 pub(in crate::vm::linux_storage) use session::no_open_attempt;
 #[cfg(test)]
 pub(crate) use tests::test_custody_pins;
@@ -46,9 +48,12 @@ pub(crate) struct HostStorageProducers {
 /// Owned roles delivered by protected manager activation. The caller cannot
 /// substitute a path for any of these descriptors.
 pub(crate) struct ManagerStorageRoles {
-    descriptors: Vec<OwnedFd>,
-    writer_manager: Box<dyn helper::WriterManager>,
+    pub(crate) descriptors: Vec<OwnedFd>,
+    pub(crate) writer_manager: OwnedFd,
 }
+
+pub(crate) use helper::writer_entry;
+pub(in crate::vm::linux_storage) use recovery::RecoveryJournal;
 
 impl HostStorageProducers {
     pub(crate) const fn stock() -> Option<(ManagerStorageRoles, Self)> {
@@ -108,6 +113,14 @@ impl InstalledStorageCustody {
 
     /// P1: use the shared store. A failed bind consumes this custody incarnation.
     pub(crate) fn bind_store(&self, store: Arc<VmStore>) -> Result<()> {
+        self.bind_store_with_recovery(store, None)
+    }
+
+    pub(in crate::vm::linux_storage) fn bind_store_with_recovery(
+        &self,
+        store: Arc<VmStore>,
+        journal: Option<Box<dyn RecoveryJournal>>,
+    ) -> Result<()> {
         let held = self
             .pending
             .lock()
@@ -120,7 +133,7 @@ impl InstalledStorageCustody {
         std::thread::Builder::new()
             .name("arx-storage-custody".into())
             .spawn(move || {
-                serve(&held, &worker_store, &ready, by);
+                serve(&held, &worker_store, journal.as_deref(), &ready, by);
             })?;
         let binding = startup
             .recv_timeout(by.saturating_duration_since(Instant::now()))

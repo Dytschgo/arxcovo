@@ -4,7 +4,8 @@ use crate::vm::Id;
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct BootRequest {
     pub(crate) operation: Id,
     pub(crate) activity: i64,
@@ -13,13 +14,14 @@ pub(crate) struct BootRequest {
     pub(crate) transport: Id,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct BootEpoch {
     pub(crate) epoch: i64,
     pub(crate) request: BootRequest,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ReleaseRoute {
     Stop,
     Recovery,
@@ -27,7 +29,8 @@ pub(crate) enum ReleaseRoute {
     Staging,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ReleaseOwner {
     pub(crate) activity: i64,
     pub(crate) route: ReleaseRoute,

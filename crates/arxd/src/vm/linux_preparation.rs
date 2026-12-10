@@ -23,8 +23,8 @@ impl PreparationKey {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(test, derive(serde::Deserialize, serde::Serialize))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::vm) struct ObjectIdentity {
     pub volume: u64,
     pub file: Id,
@@ -33,15 +33,16 @@ pub(in crate::vm) struct ObjectIdentity {
     pub created: SystemTime,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-#[cfg_attr(test, derive(serde::Deserialize, serde::Serialize))]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize,
+)]
 pub(in crate::vm) enum PreparationLeaf {
     Seed,
     Vars,
     Disk,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(in crate::vm) enum Checkpoint {
     Root(ObjectIdentity),
     Slot(ObjectIdentity),
