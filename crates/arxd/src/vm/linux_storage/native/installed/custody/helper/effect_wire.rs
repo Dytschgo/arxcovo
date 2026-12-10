@@ -403,18 +403,27 @@ fn encode_deadline(by: Instant, wire_now: u64, sampled: Instant) -> Result<u64> 
 }
 
 pub(super) fn remaining(deadline: u64) -> Result<Duration> {
-    let ms = deadline.checked_sub(monotonic_ms()?).ok_or(UNCONFIRMED)?;
+    remaining_at(deadline, monotonic()?)
+}
+
+fn remaining_at(deadline: u64, elapsed: Duration) -> Result<Duration> {
+    // The receiver charges every started millisecond against the wire deadline.
+    let elapsed_ms = u64::try_from(elapsed.as_nanos().div_ceil(1_000_000))?;
+    let ms = deadline.checked_sub(elapsed_ms).ok_or(UNCONFIRMED)?;
     ensure!((1..=5_000).contains(&ms), UNCONFIRMED);
     Ok(Duration::from_millis(ms))
 }
 
 fn monotonic_ms() -> Result<u64> {
+    Ok(monotonic()?.as_millis().try_into()?)
+}
+
+fn monotonic() -> Result<Duration> {
     let now = clock_gettime(ClockId::Monotonic);
-    let secs: u64 = now.tv_sec.try_into()?;
-    let nanos: u64 = now.tv_nsec.try_into()?;
-    secs.checked_mul(1_000)
-        .and_then(|ms| ms.checked_add(nanos / 1_000_000))
-        .ok_or_else(|| UNCONFIRMED.into())
+    Ok(Duration::new(
+        now.tv_sec.try_into()?,
+        now.tv_nsec.try_into()?,
+    ))
 }
 
 #[cfg(test)]
@@ -430,6 +439,28 @@ mod tests {
         assert_eq!(encode(0).unwrap(), 1100);
         assert_eq!(encode(60).unwrap(), 1040);
         assert!(encode(100).is_err());
+    }
+
+    #[test]
+    fn rebuilt_deadline_charges_partial_milliseconds_and_checks_limits() {
+        let ms = Duration::from_millis;
+        let ns = Duration::from_nanos;
+        for (elapsed, left) in [
+            (Duration::ZERO, 5),
+            (ns(1), 4),
+            (ns(999_999), 4),
+            (ms(1), 4),
+            (ms(1) + ns(1), 3),
+        ] {
+            assert_eq!(remaining_at(5, elapsed).unwrap(), ms(left));
+        }
+        assert_eq!(remaining_at(5_000, Duration::ZERO).unwrap(), ms(5_000));
+        assert!(remaining_at(5_001, Duration::ZERO).is_err());
+        assert!(remaining_at(0, Duration::ZERO).is_err());
+        assert!(remaining_at(5, ms(4) + ns(1)).is_err());
+        assert_eq!(remaining_at(u64::MAX, ms(u64::MAX - 1)).unwrap(), ms(1));
+        assert!(remaining_at(u64::MAX, ms(u64::MAX) + ns(1)).is_err());
+        assert!(remaining_at(u64::MAX, Duration::MAX).is_err());
     }
 
     #[test]
