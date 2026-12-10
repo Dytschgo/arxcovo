@@ -1150,6 +1150,7 @@ pub(crate) mod tests {
     }
     #[test]
     fn injected_attr_init_skips_native_initialization_after_sizing() {
+        let [sizing_before, initialization_before] = Attributes::native_init_counts();
         let (error, observed) = diag::observe(|| {
             diag::arm(diag::Stage::AttrInit, 55);
             let _invocation = diag::Invocation::enter();
@@ -1161,9 +1162,25 @@ pub(crate) mod tests {
             .err()
             .and_then(|error| error.raw_os_error())
         });
+        let [sizing_after, initialization_after] = Attributes::native_init_counts();
+        assert_eq!(sizing_after - sizing_before, 1, "native sizing calls");
+        assert_eq!(
+            initialization_after - initialization_before,
+            0,
+            "native initialization calls after the injected failure"
+        );
         assert_eq!(error, Some(55));
         assert_eq!(observed.consumed, 1);
         assert_eq!(observed.record.unwrap().stage, Some(diag::Stage::AttrInit));
+
+        let _attributes = Attributes::new(1).unwrap();
+        let [sizing_success, initialization_success] = Attributes::native_init_counts();
+        assert_eq!(sizing_success - sizing_after, 1, "native sizing calls");
+        assert_eq!(
+            initialization_success - initialization_after,
+            1,
+            "native initialization calls after a successful hook"
+        );
     }
     #[test]
     fn token_dword_reads_only_aligned_reported_bytes() {
