@@ -1,40 +1,39 @@
 //! Execution-profile identity, restricted VM token derivation, and WTS owner activity checks.
 
 use super::{Stdio, wide};
+use crate::win32::launch_acl::{self, Ace, Destination};
 use crate::{
     security::vm_acl,
     vm::{runtime::NativeRefusal, selection_epoch::Invalidation},
     win32::{
-        LocalSecurity, SidRef, TokenUserBuffer, active_console_session_id, current_process_token,
-        equal_sid, filetime_ticks, is_well_known_sid, last_error, owned, sid_bytes, sid_wide,
-        succeeded, token_data,
+        LocalSecurity, OwnedSid, SidRef, TokenUserBuffer, active_console_session_id,
+        current_process_token, equal_sid, filetime_ticks, is_well_known_sid, last_error, owned,
+        sid_bytes, sid_wide, succeeded, token_data,
     },
 };
 use std::{
     io,
     mem::offset_of,
-    os::windows::io::{AsRawHandle, OwnedHandle},
+    os::windows::io::{AsHandle, AsRawHandle, OwnedHandle},
     ptr::{null, null_mut},
     time::SystemTime,
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_NO_TOKEN, LUID, NTSTATUS},
     Security::{
-        ACL, ACL_REVISION, AddAccessAllowedAce, AddAccessDeniedAce,
         Authentication::Identity::{
             LSA_UNICODE_STRING, LsaFreeReturnBuffer, LsaGetLogonSessionData,
             SECURITY_LOGON_SESSION_DATA,
         },
-        CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, InitializeAcl, LUID_AND_ATTRIBUTES,
-        LookupAccountNameW, LookupPrivilegeNameW, PSID, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES,
-        SID_AND_ATTRIBUTES, SetTokenInformation, SidTypeUser, TOKEN_ADJUST_DEFAULT,
-        TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_ELEVATION_TYPE,
-        TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_TYPE,
-        TokenDefaultDacl, TokenElevation, TokenElevationType, TokenElevationTypeDefault,
-        TokenElevationTypeLimited, TokenGroups, TokenLogonSid, TokenPrimary, TokenPrivileges,
-        TokenRestrictedSids, TokenSessionId, TokenStatistics, WRITE_RESTRICTED,
-        WinBuiltinAdministratorsSid, WinBuiltinHyperVAdminsSid, WinLocalSystemSid,
-        WinMediumLabelSid,
+        CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, LUID_AND_ATTRIBUTES, LookupAccountNameW,
+        LookupPrivilegeNameW, PSID, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
+        SidTypeUser, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL,
+        TOKEN_DUPLICATE, TOKEN_ELEVATION_TYPE, TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        TOKEN_STATISTICS, TOKEN_TYPE, TokenDefaultDacl, TokenElevation, TokenElevationType,
+        TokenElevationTypeDefault, TokenElevationTypeLimited, TokenGroups, TokenLogonSid,
+        TokenPrimary, TokenPrivileges, TokenRestrictedSids, TokenSessionId, TokenStatistics,
+        WRITE_RESTRICTED, WinBuiltinAdministratorsSid, WinBuiltinHyperVAdminsSid,
+        WinLocalSystemSid, WinMediumLabelSid,
     },
     Storage::FileSystem::{
         FILE_ALL_ACCESS, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, READ_CONTROL,
@@ -52,8 +51,8 @@ use windows_sys::Win32::{
 };
 
 /// A parsed SID. `.0` is the address of the `ConvertStringSidToSidW`
-/// allocation that the private `LocalSecurity` owns and frees once on drop.
-pub(super) struct LocalSid(pub(super) PSID, LocalSecurity);
+/// allocation that the private `OwnedSid` owns and frees once on drop.
+pub(super) struct LocalSid(pub(super) PSID, OwnedSid);
 
 // A LocalAlloc SID has no thread affinity. This owner exposes the retained
 // address only to read-only SID operations and frees it on exclusive drop.
@@ -62,14 +61,12 @@ unsafe impl Sync for LocalSid {}
 
 impl LocalSid {
     pub(super) fn parse(text: &str) -> io::Result<Self> {
-        let owner = LocalSecurity::sid(text)?;
-        Ok(Self(owner.as_ptr().cast(), owner))
+        let owner = OwnedSid::parse(text)?;
+        Ok(Self(owner.view().as_ptr(), owner))
     }
 
     pub(super) fn view(&self) -> SidRef<'_> {
-        // SAFETY: `self.1` owns the `ConvertStringSidToSidW` allocation at
-        // `self.1.as_ptr()` until drop, and the view borrows `self`.
-        unsafe { SidRef::from_raw(self.1.as_ptr().cast()) }
+        self.1.view()
     }
 }
 
@@ -738,56 +735,40 @@ impl VmToken {
     }
 
     pub(super) fn entries(&self) -> [vm_acl::Entry; 4] {
+        self.acl_entries().map(Ace::raw)
+    }
+
+    fn acl_entries(&self) -> [Ace<'_>; 4] {
         [
-            vm_acl::Entry {
+            Ace {
                 deny: true,
-                sid: self.network.0,
+                sid: self.network.view(),
                 mask: FILE_ALL_ACCESS,
             },
-            vm_acl::Entry {
+            Ace {
                 deny: false,
-                sid: self.account.0,
+                sid: self.account.view(),
                 mask: FILE_ALL_ACCESS,
             },
-            vm_acl::Entry {
+            Ace {
                 deny: false,
-                sid: self.identity.logon_sid().as_ptr(),
+                sid: self.identity.logon_sid(),
                 mask: PIPE_CLIENT,
             },
-            vm_acl::Entry {
+            Ace {
                 deny: false,
-                sid: self.system.0,
+                sid: self.system.view(),
                 mask: FILE_ALL_ACCESS,
             },
         ]
     }
 
     pub(super) fn install_default_acl(&self) -> io::Result<()> {
-        let mut acl_storage = [0usize; 128];
-        let acl = acl_storage.as_mut_ptr().cast::<ACL>();
-        // Each ACE references a SID owned by self; Windows copies it into the ACL.
-        unsafe {
-            succeeded(InitializeAcl(
-                acl,
-                u32::try_from(size_of_val(&acl_storage)).expect("ACL storage size fits in u32"),
-                ACL_REVISION,
-            ))?;
-            for entry in self.entries() {
-                let append = if entry.deny {
-                    AddAccessDeniedAce
-                } else {
-                    AddAccessAllowedAce
-                };
-                succeeded(append(acl, ACL_REVISION, entry.mask, entry.sid))?;
-            }
-            let info = TOKEN_DEFAULT_DACL { DefaultDacl: acl };
-            succeeded(SetTokenInformation(
-                self.token.as_raw_handle(),
-                TokenDefaultDacl,
-                std::ptr::from_ref(&info).cast(),
-                u32::try_from(size_of_val(&info)).expect("TOKEN_DEFAULT_DACL size fits in u32"),
-            ))
-        }
+        launch_acl::install(
+            &mut [0; 128],
+            &self.acl_entries(),
+            Destination::Token(self.token.as_handle()),
+        )
     }
 
     pub(super) fn verify(&self, token: &OwnedHandle) -> io::Result<()> {

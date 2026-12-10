@@ -3,6 +3,10 @@
 //! handles from the moment they exist and states the invariant it relies on.
 #![cfg(windows)]
 pub(crate) use std::process::id as current_process_id;
+
+#[cfg(target_arch = "x86_64")]
+#[path = "win32/launch_acl.rs"]
+pub(crate) mod launch_acl;
 use std::{
     ffi::c_void,
     fs::File,
@@ -428,18 +432,63 @@ pub(crate) fn active_console_session_id() -> u32 {
 pub(crate) fn kill_on_close_job() -> io::Result<OwnedHandle> {
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    let size = u32::try_from(size_of_val(&limits)).map_err(io::Error::other)?;
-    // The new handle is owned at once, and the limit structure of this class
-    // outlives the call that reads it.
-    unsafe {
-        let job = owned(CreateJobObjectW(null(), null()))?;
-        succeeded(SetInformationJobObject(
-            job.as_raw_handle(),
+    let job = unnamed_job()?;
+    set_job_limits(job.as_handle(), JobLimits::Extended(&limits))?;
+    Ok(job)
+}
+
+/// An unnamed Job with default, non-inheritable handle attributes.
+pub(crate) fn unnamed_job() -> io::Result<OwnedHandle> {
+    // SAFETY: null requests default attributes and no name. A successful
+    // call transfers a fresh handle to the returned owner.
+    unsafe { owned(CreateJobObjectW(null(), null())) }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum JobLimits<'a> {
+    Extended(&'a JOBOBJECT_EXTENDED_LIMIT_INFORMATION),
+    #[cfg(target_arch = "x86_64")]
+    Cpu(&'a windows_sys::Win32::System::JobObjects::JOBOBJECT_CPU_RATE_CONTROL_INFORMATION),
+}
+
+pub(crate) fn set_job_limits(job: BorrowedHandle<'_>, limits: JobLimits<'_>) -> io::Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    use windows_sys::Win32::System::JobObjects::JobObjectCpuRateControlInformation;
+
+    let (class, address, size) = match limits {
+        JobLimits::Extended(info) => (
             JobObjectExtendedLimitInformation,
-            (&raw const limits).cast(),
-            size,
-        ))?;
-        Ok(job)
+            from_ref(info).cast(),
+            size_of_val(info),
+        ),
+        #[cfg(target_arch = "x86_64")]
+        JobLimits::Cpu(info) => (
+            JobObjectCpuRateControlInformation,
+            from_ref(info).cast(),
+            size_of_val(info),
+        ),
+    };
+    let size = u32::try_from(size).map_err(io::Error::other)?;
+    // SAFETY: each enum variant supplies the structure Win32 expects for
+    // that class and keeps it borrowed through the call.
+    succeeded(unsafe { SetInformationJobObject(job.as_raw_handle(), class, address, size) })
+}
+
+/// Owns a parsed SID and lends SID views for the life of the allocation.
+#[cfg(any(test, target_arch = "x86_64"))]
+pub(crate) struct OwnedSid(LocalSecurity);
+
+#[cfg(any(test, target_arch = "x86_64"))]
+impl OwnedSid {
+    pub(crate) fn parse(text: &str) -> io::Result<Self> {
+        LocalSecurity::sid(text).map(Self)
+    }
+
+    pub(crate) fn view(&self) -> SidRef<'_> {
+        SidRef {
+            sid: self.0.as_ptr(),
+            _lifetime: PhantomData,
+        }
     }
 }
 
@@ -1319,11 +1368,6 @@ mod tests {
     use std::os::windows::io::{AsHandle, BorrowedHandle};
     use windows_sys::Win32::Security::TOKEN_QUERY;
 
-    // Tests pass only `LocalSecurity::sid` allocations, owned until drop.
-    fn owned_sid(security: &LocalSecurity) -> SidRef<'_> {
-        unsafe { SidRef::from_raw(security.as_ptr().cast()) }
-    }
-
     #[test]
     fn listener_rows_obey_the_reported_byte_length_and_count() {
         let data = [2, 10, 11, 20, 21, 99];
@@ -1356,14 +1400,30 @@ mod tests {
     }
 
     #[test]
+    fn unnamed_jobs_accept_limits_without_making_the_handle_inheritable() {
+        use windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT;
+
+        let job = unnamed_job().unwrap();
+        assert_eq!(
+            handle_flags(job.as_handle()).unwrap() & HANDLE_FLAG_INHERIT,
+            0
+        );
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        set_job_limits(job.as_handle(), JobLimits::Extended(&limits)).unwrap();
+        let file = tempfile::tempfile().unwrap();
+        assert!(set_job_limits(file.as_handle(), JobLimits::Extended(&limits)).is_err());
+    }
+
+    #[test]
     fn system_sid_round_trips_and_compares() {
-        let sid = LocalSecurity::sid("S-1-5-18").unwrap();
-        let other = LocalSecurity::sid("S-1-5-18").unwrap();
-        let local = LocalSecurity::sid("S-1-5-19").unwrap();
-        let wide = sid_wide(owned_sid(&sid), 184).unwrap();
+        let sid = OwnedSid::parse("S-1-5-18").unwrap();
+        let other = OwnedSid::parse("S-1-5-18").unwrap();
+        let local = OwnedSid::parse("S-1-5-19").unwrap();
+        let wide = sid_wide(sid.view(), 184).unwrap();
         assert_eq!(String::from_utf16(&wide).unwrap(), "S-1-5-18");
-        assert_ne!(equal_sid(owned_sid(&sid), owned_sid(&other)), 0);
-        assert_eq!(equal_sid(owned_sid(&sid), owned_sid(&local)), 0);
+        assert_ne!(equal_sid(sid.view(), other.view()), 0);
+        assert_eq!(equal_sid(sid.view(), local.view()), 0);
     }
 
     #[test]
@@ -1371,30 +1431,30 @@ mod tests {
         use windows_sys::Win32::Security::{
             WinBuiltinAdministratorsSid, WinLocalSystemSid, WinMediumLabelSid,
         };
-        let system = LocalSecurity::sid("S-1-5-18").unwrap();
-        let admins = LocalSecurity::sid("S-1-5-32-544").unwrap();
-        assert!(is_well_known_sid(owned_sid(&system), WinLocalSystemSid));
+        let system = OwnedSid::parse("S-1-5-18").unwrap();
+        let admins = OwnedSid::parse("S-1-5-32-544").unwrap();
+        assert!(is_well_known_sid(system.view(), WinLocalSystemSid));
         assert!(!is_well_known_sid(
-            owned_sid(&system),
+            system.view(),
             WinBuiltinAdministratorsSid
         ));
         assert!(is_well_known_sid(
-            owned_sid(&admins),
+            admins.view(),
             WinBuiltinAdministratorsSid
         ));
         // Revision 1, one sub-authority, NT authority (5), RID 18.
         assert_eq!(
-            sid_bytes(owned_sid(&system)),
+            sid_bytes(system.view()),
             Some([1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0].as_slice())
         );
-        assert_eq!(sid_bytes(owned_sid(&admins)).map(<[u8]>::len), Some(16));
+        assert_eq!(sid_bytes(admins.view()).map(<[u8]>::len), Some(16));
         // A null view is refused without calling Win32.
-        let empty = LocalSecurity(null_mut());
-        assert!(!is_well_known_sid(owned_sid(&empty), WinLocalSystemSid));
-        assert!(sid_bytes(owned_sid(&empty)).is_none());
+        let empty = OwnedSid(LocalSecurity(null_mut()));
+        assert!(!is_well_known_sid(empty.view(), WinLocalSystemSid));
+        assert!(sid_bytes(empty.view()).is_none());
         assert!(SidRef::null().is_null());
-        assert_eq!(equal_sid(SidRef::null(), owned_sid(&system)), 0);
-        assert_eq!(equal_sid(owned_sid(&system), SidRef::null()), 0);
+        assert_eq!(equal_sid(SidRef::null(), system.view()), 0);
+        assert_eq!(equal_sid(system.view(), SidRef::null()), 0);
         assert_eq!(equal_sid(SidRef::null(), SidRef::null()), 0);
         let error = sid_wide(SidRef::null(), 184).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(1337));
@@ -1434,8 +1494,8 @@ mod tests {
             String::from_utf16(&sid_wide(view, 184).unwrap()).unwrap(),
             "S-1-5-18"
         );
-        let converted = LocalSecurity::sid("S-1-5-18").unwrap();
-        assert_ne!(equal_sid(view, owned_sid(&converted)), 0);
+        let converted = OwnedSid::parse("S-1-5-18").unwrap();
+        assert_ne!(equal_sid(view, converted.view()), 0);
         // A larger lookup buffer is fine: only the declared length is read.
         let mut padded = system.clone();
         padded.extend([u32::MAX; 14]);
@@ -1495,8 +1555,8 @@ mod tests {
 
     #[test]
     fn capped_sid_without_a_terminator_is_rejected() {
-        let sid = LocalSecurity::sid("S-1-5-18").unwrap();
-        let error = sid_wide(owned_sid(&sid), 0).unwrap_err();
+        let sid = OwnedSid::parse("S-1-5-18").unwrap();
+        let error = sid_wide(sid.view(), 0).unwrap_err();
         assert!(error.raw_os_error().is_none());
     }
 

@@ -10,8 +10,9 @@ use crate::{
         runtime::{NativeRefusal, fresh_observation},
     },
     win32::{
-        Attributes, handle_flags, owned, process_exit_code, process_signaled as wait,
-        resume_thread, succeeded,
+        Attributes, JobLimits, handle_flags, named_pipe_server_process_id, owned,
+        process_exit_code, process_signaled as wait, resume_thread, set_job_limits, succeeded,
+        unnamed_job,
     },
 };
 use std::{
@@ -24,7 +25,7 @@ use std::{
 #[cfg(test)]
 use windows_sys::Win32::{Foundation::HANDLE, System::Threading::CreateProcessW};
 use windows_sys::Win32::{
-    Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT},
+    Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
     Security::{PSID, SECURITY_ATTRIBUTES},
     Storage::FileSystem::{
         FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, OPEN_EXISTING,
@@ -32,23 +33,22 @@ use windows_sys::Win32::{
     },
     System::{
         JobObjects::{
-            CreateJobObjectW, IsProcessInJob, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
+            IsProcessInJob, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
             JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
             JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_LIMIT_INFORMATION,
             JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECTINFOCLASS,
             JobObjectBasicAccountingInformation, JobObjectCpuRateControlInformation,
-            JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+            JobObjectExtendedLimitInformation, QueryInformationJobObject,
         },
-        Pipes::{CreatePipe, GetNamedPipeServerProcessId},
+        Pipes::CreatePipe,
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
             DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT, GetProcessId,
             PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
             PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
-            WaitForSingleObject,
         },
     },
 };
@@ -89,7 +89,7 @@ impl Job {
             return Err(io::Error::other("invalid Job limits"));
         }
         // An unnamed Job with default non-inheritable handle attributes.
-        let job = Self(unsafe { owned(CreateJobObjectW(null(), null())) }?);
+        let job = Self(unnamed_job()?);
         let extended = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
             BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
                 LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -105,14 +105,14 @@ impl Job {
             JobMemoryLimit: memory_limit,
             ..Default::default()
         };
-        job.set(JobObjectExtendedLimitInformation, &extended)?;
+        set_job_limits(job.0.as_handle(), JobLimits::Extended(&extended))?;
         if let Some(rate) = cpu_rate {
             let cpu = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
                 ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE
                     | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
                 Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 { CpuRate: rate },
             };
-            job.set(JobObjectCpuRateControlInformation, &cpu)?;
+            set_job_limits(job.0.as_handle(), JobLimits::Cpu(&cpu))?;
         }
         job.verify_limits(memory_limit, cpu_rate, processes)?;
         Ok(job)
@@ -161,18 +161,6 @@ impl Job {
             return Err(io::Error::other("Job containment flags unavailable"));
         }
         Ok(())
-    }
-
-    pub(super) fn set<T>(&self, class: JOBOBJECTINFOCLASS, info: &T) -> io::Result<()> {
-        // Callers supply the structure belonging to the information class.
-        succeeded(unsafe {
-            SetInformationJobObject(
-                self.0.as_raw_handle(),
-                class,
-                std::ptr::from_ref(info).cast(),
-                u32::try_from(size_of::<T>()).map_err(io::Error::other)?,
-            )
-        })
     }
 
     pub(super) fn query<T>(&self, class: JOBOBJECTINFOCLASS, info: &mut T) -> io::Result<()> {
@@ -277,21 +265,18 @@ impl Child {
     pub(super) fn verify_live(&self) -> io::Result<u32> {
         let mut member = 0;
         // Both handles are held from creation and cannot alias a reused PID.
-        unsafe {
+        let pid = unsafe {
             succeeded(IsProcessInJob(
                 self.process.as_raw_handle(),
                 self.job.0.as_raw_handle(),
                 &raw mut member,
             ))?;
-            let pid = GetProcessId(self.process.as_raw_handle());
-            if member == 0
-                || pid == 0
-                || WaitForSingleObject(self.process.as_raw_handle(), 0) != WAIT_TIMEOUT
-            {
-                return Err(io::Error::other("owned child is not live in its Job"));
-            }
-            Ok(pid)
+            GetProcessId(self.process.as_raw_handle())
+        };
+        if member == 0 || pid == 0 || !matches!(wait(&self.process, 0), Ok(false)) {
+            return Err(io::Error::other("owned child is not live in its Job"));
         }
+        Ok(pid)
     }
 
     pub(super) fn resume(&mut self) -> io::Result<()> {
@@ -749,20 +734,17 @@ pub(super) async fn connect_serial(
 }
 
 pub(super) fn prove_serial_peer(
-    handle: &impl AsRawHandle,
+    handle: &impl AsHandle,
     child: &Child,
     owner: PSID,
     acl: &[vm_acl::Entry],
 ) -> Result<(), NativeRefusal> {
     let reason = NativeRefusal::GuestEndpointUnverified;
     let expected = child.verify_live().map_err(|_| reason)?;
-    let mut pid = 0;
     // The descriptor and server identity are both queried on this exact handle.
-    let verified = unsafe {
-        GetNamedPipeServerProcessId(handle.as_raw_handle(), &raw mut pid) != 0
-            && pid == expected
-            && vm_acl::exact(handle, owner, acl)
-    };
+    let handle = handle.as_handle();
+    let verified = named_pipe_server_process_id(handle).is_ok_and(|pid| pid == expected)
+        && unsafe { vm_acl::exact(&handle, owner, acl) };
     if !verified || child.verify_live().map_err(|_| reason)? != expected {
         return Err(reason);
     }

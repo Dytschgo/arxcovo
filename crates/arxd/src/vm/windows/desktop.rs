@@ -1,5 +1,9 @@
 use super::{LocalSid, VmToken, ptr_of, vm_acl, wide};
-use crate::win32::{LocalSecurity, SidRef, equal_sid, succeeded};
+use crate::win32::{
+    LocalSecurity, SidRef, equal_sid,
+    launch_acl::{self, Ace, Descriptor, Destination, InspectedDescriptor, Inspection},
+    succeeded,
+};
 use std::{
     io,
     marker::PhantomData,
@@ -14,13 +18,9 @@ use windows_sys::{
     Win32::{
         Foundation::{ERROR_SUCCESS, HANDLE},
         Security::{
-            ACL, ACL_REVISION, AddAccessAllowedAce, AddAccessDeniedAce,
             Authorization::{GetSecurityInfo, SE_WINDOW_OBJECT},
-            DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
-            GetSecurityDescriptorOwner, InitializeAcl, InitializeSecurityDescriptor,
-            OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-            SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
-            SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
         },
         Storage::FileSystem::READ_CONTROL,
         System::{
@@ -268,60 +268,60 @@ fn expected_station_name(token: &VmToken) -> String {
     )
 }
 
-fn desktop_entries(token: &VmToken, owner_rights: &LocalSid) -> [vm_acl::Entry; 4] {
+fn desktop_entries<'a>(token: &'a VmToken, owner_rights: &'a LocalSid) -> [Ace<'a>; 4] {
     [
-        vm_acl::Entry {
+        Ace {
             deny: true,
-            sid: token.network.0,
+            sid: token.network.view(),
             mask: DESKTOP_ALL,
         },
-        vm_acl::Entry {
+        Ace {
             deny: false,
-            sid: token.account.0,
+            sid: token.account.view(),
             mask: DESKTOP_STARTUP,
         },
         // Cap implicit owner rights to READ_CONTROL so ownership by the
         // account SID cannot be used to obtain WRITE_DAC on launch desktops.
-        vm_acl::Entry {
+        Ace {
             deny: false,
-            sid: owner_rights.0,
+            sid: owner_rights.view(),
             mask: READ_CONTROL,
         },
-        vm_acl::Entry {
+        Ace {
             deny: false,
-            sid: token.system.0,
+            sid: token.system.view(),
             mask: DESKTOP_ALL,
         },
     ]
 }
 
-fn station_entries(token: &VmToken, owner_rights: &LocalSid) -> [vm_acl::Entry; 5] {
+fn station_entries<'a>(token: &'a VmToken, owner_rights: &'a LocalSid) -> [Ace<'a>; 5] {
     [
-        vm_acl::Entry {
+        Ace {
             deny: true,
-            sid: token.network.0,
+            sid: token.network.view(),
             mask: WINSTA_ALL,
         },
-        vm_acl::Entry {
+        Ace {
             deny: false,
-            sid: token.account.0,
+            sid: token.account.view(),
             mask: STATION_ACCOUNT,
         },
         // Cap implicit owner rights to READ_CONTROL on first creation so
         // ownership cannot be used to rewrite the station's DACL.
-        vm_acl::Entry {
+        Ace {
             deny: false,
-            sid: owner_rights.0,
+            sid: owner_rights.view(),
             mask: READ_CONTROL,
         },
-        vm_acl::Entry {
+        Ace {
             deny: false,
-            sid: token.identity.logon_sid().as_ptr(),
+            sid: token.identity.logon_sid(),
             mask: STATION_LOGON,
         },
-        vm_acl::Entry {
+        Ace {
             deny: false,
-            sid: token.system.0,
+            sid: token.system.view(),
             mask: WINSTA_ALL,
         },
     ]
@@ -342,40 +342,19 @@ struct LaunchDescriptor<'a> {
 }
 
 impl<'a> LaunchDescriptor<'a> {
-    fn new(owner: SidRef<'a>, entries: &[vm_acl::Entry]) -> io::Result<Self> {
+    fn new(owner: SidRef<'a>, entries: &[Ace<'_>]) -> io::Result<Self> {
         let mut storage = Box::new(DescriptorStorage {
             descriptor: SECURITY_DESCRIPTOR::default(),
             acl: [0; 128],
         });
-        let acl_size =
-            u32::try_from(size_of_val(&storage.acl)).expect("ACL storage size fits in u32");
-        let acl = storage.acl.as_mut_ptr().cast::<ACL>();
-        let descriptor = ptr_of(&mut storage.descriptor);
-        // SAFETY: both pointers address the live boxed storage, which this
-        // value keeps at a fixed address. The ACE calls copy each entry SID
-        // into the ACL. The absolute descriptor records `owner`, which
-        // `_owner` keeps borrowed. Windows copies the descriptor during
-        // creation, so no existing object's security is modified by passing
-        // it to Create* APIs.
-        unsafe {
-            succeeded(InitializeAcl(acl, acl_size, ACL_REVISION))?;
-            for entry in entries {
-                let append = if entry.deny {
-                    AddAccessDeniedAce
-                } else {
-                    AddAccessAllowedAce
-                };
-                succeeded(append(acl, ACL_REVISION, entry.mask, entry.sid))?;
-            }
-            succeeded(InitializeSecurityDescriptor(descriptor, 1))?;
-            succeeded(SetSecurityDescriptorOwner(descriptor, owner.as_ptr(), 0))?;
-            succeeded(SetSecurityDescriptorDacl(descriptor, 1, acl, 0))?;
-            succeeded(SetSecurityDescriptorControl(
-                descriptor,
-                SE_DACL_PROTECTED,
-                SE_DACL_PROTECTED,
-            ))?;
-        }
+        launch_acl::install(
+            &mut storage.acl,
+            entries,
+            Destination::Window {
+                descriptor: &mut storage.descriptor,
+                owner,
+            },
+        )?;
         Ok(Self {
             storage,
             _owner: owner,
@@ -391,17 +370,6 @@ impl<'a> LaunchDescriptor<'a> {
             bInheritHandle: 0,
         }
     }
-}
-
-/// A security descriptor whose owner SID and DACL are views into storage the
-/// implementor keeps alive.
-///
-/// # Safety
-/// `as_descriptor` returns a valid security descriptor. It, the owner SID and
-/// the DACL it references stay valid and unchanged for as long as `self` is
-/// owned or shared-borrowed.
-unsafe trait Descriptor {
-    fn as_descriptor(&self) -> PSECURITY_DESCRIPTOR;
 }
 
 // SAFETY: `new` fully initializes the boxed descriptor and DACL, which no
@@ -493,13 +461,6 @@ unsafe impl Descriptor for HeldDescriptor {
     }
 }
 
-// SAFETY: a shared borrow carries the referent's guarantee for its lifetime.
-unsafe impl<D: Descriptor> Descriptor for &D {
-    fn as_descriptor(&self) -> PSECURITY_DESCRIPTOR {
-        (**self).as_descriptor()
-    }
-}
-
 impl LaunchDesktop {
     pub(super) fn new(token: &VmToken) -> io::Result<Self> {
         let mut random = [0; 16];
@@ -523,7 +484,7 @@ impl LaunchDesktop {
         verify_desktop(
             &ObjectSecurity::read(desktop.raw())?,
             token.account.view(),
-            &desktop_acl_entries,
+            &desktop_acl_entries.map(Ace::raw),
         )?;
         Ok(Self {
             path: wide(format!(r"{station_name}\{name}")),
@@ -689,14 +650,7 @@ fn restore_original(station: HWINSTA, desktop: HDESK) -> io::Result<()> {
     Ok(())
 }
 
-/// The owner, DACL and protection of a descriptor this value keeps alive.
-struct ObjectSecurity<D: Descriptor> {
-    _descriptor: D,
-    owner: PSID,
-    acl: *const ACL,
-    ace_count: u16,
-    protected: bool,
-}
+type ObjectSecurity<D> = InspectedDescriptor<D>;
 
 impl ObjectSecurity<HeldDescriptor> {
     fn read(handle: HANDLE) -> io::Result<Self> {
@@ -706,51 +660,7 @@ impl ObjectSecurity<HeldDescriptor> {
 
 impl<D: Descriptor> ObjectSecurity<D> {
     fn new(descriptor: D) -> io::Result<Self> {
-        let raw = descriptor.as_descriptor();
-        let mut owner = null_mut();
-        let mut acl = null_mut();
-        let (mut present, mut defaulted, mut control, mut revision) = (0, 0, 0, 0);
-        // SAFETY: `D: Descriptor` keeps `raw`, its owner SID and its DACL
-        // valid while `descriptor` lives, and `Self` keeps `descriptor`. The
-        // out pointers are writable locals, and the ACE count is read only
-        // after the DACL pointer is known to be non-null.
-        let ace_count = unsafe {
-            succeeded(GetSecurityDescriptorOwner(
-                raw,
-                &raw mut owner,
-                &raw mut defaulted,
-            ))?;
-            succeeded(GetSecurityDescriptorDacl(
-                raw,
-                &raw mut present,
-                &raw mut acl,
-                &raw mut defaulted,
-            ))?;
-            if owner.is_null() || acl.is_null() {
-                return Err(io::Error::other(
-                    "incomplete window object security descriptor",
-                ));
-            }
-            succeeded(GetSecurityDescriptorControl(
-                raw,
-                &raw mut control,
-                &raw mut revision,
-            ))?;
-            (*acl).AceCount
-        };
-        Ok(Self {
-            _descriptor: descriptor,
-            owner,
-            acl,
-            ace_count,
-            protected: control & SE_DACL_PROTECTED != 0,
-        })
-    }
-
-    fn owner_sid(&self) -> SidRef<'_> {
-        // SAFETY: `new` stores the descriptor's non-null owner SID, which
-        // `D: Descriptor` keeps valid until this value drops.
-        unsafe { SidRef::from_raw(self.owner) }
+        Self::inspect(descriptor, Inspection::Window)
     }
 
     /// Whether the DACL holds exactly `entries`, in order. Each entry SID must
@@ -759,7 +669,7 @@ impl<D: Descriptor> ObjectSecurity<D> {
         // SAFETY: `new` stores the descriptor's non-null DACL, which
         // `D: Descriptor` keeps valid until this value drops; the caller keeps
         // the entry SIDs live for the call.
-        unsafe { vm_acl::matches(self.acl, entries) }
+        unsafe { vm_acl::matches(self.dacl(), entries) }
     }
 }
 
@@ -815,26 +725,26 @@ mod tests {
             }
         }
 
-        fn entries(&self) -> [vm_acl::Entry; 4] {
+        fn entries(&self) -> [Ace<'_>; 4] {
             [
-                vm_acl::Entry {
+                Ace {
                     deny: true,
-                    sid: self.network.0,
+                    sid: self.network.view(),
                     mask: DESKTOP_ALL,
                 },
-                vm_acl::Entry {
+                Ace {
                     deny: false,
-                    sid: self.me.0,
+                    sid: self.me.view(),
                     mask: DESKTOP_STARTUP,
                 },
-                vm_acl::Entry {
+                Ace {
                     deny: false,
-                    sid: self.owner_rights.0,
+                    sid: self.owner_rights.view(),
                     mask: READ_CONTROL,
                 },
-                vm_acl::Entry {
+                Ace {
                     deny: false,
-                    sid: self.system.0,
+                    sid: self.system.view(),
                     mask: DESKTOP_ALL,
                 },
             ]
@@ -889,7 +799,7 @@ mod tests {
     fn desktop_requires_the_exact_protected_acl() {
         assert_eq!(DESKTOP_STARTUP, 0x0002_0083);
         let sids = DesktopSids::new();
-        let expected = sids.entries();
+        let expected = sids.entries().map(Ace::raw);
         let exact = EXACT_DESKTOP;
         for (sddl, accept) in [
             (exact.to_owned(), true),
@@ -919,12 +829,12 @@ mod tests {
         assert_eq!(exact.ace_count, 4);
         assert_ne!(equal_sid(exact.owner_sid(), sids.me.view()), 0);
         assert_eq!(equal_sid(exact.owner_sid(), sids.system.view()), 0);
-        assert!(exact.dacl_matches(&sids.entries()));
-        assert!(!exact.dacl_matches(&sids.entries()[..3]));
+        assert!(exact.dacl_matches(&sids.entries().map(Ace::raw)));
+        assert!(!exact.dacl_matches(&sids.entries().map(Ace::raw)[..3]));
 
         let inherited = parsed(&EXACT_DESKTOP.replace("D:P", "D:")).unwrap();
         assert!(!inherited.protected);
-        assert!(inherited.dacl_matches(&sids.entries()));
+        assert!(inherited.dacl_matches(&sids.entries().map(Ace::raw)));
         let empty = parsed("O:SYD:P").unwrap();
         assert!((empty.protected, empty.ace_count) == (true, 0));
     }
@@ -956,7 +866,7 @@ mod tests {
         let reparsed = HeldDescriptor::parse(&rendered).unwrap();
         assert_eq!(reparsed.sddl().unwrap(), rendered);
         let security = ObjectSecurity::new(reparsed).unwrap();
-        assert!(verify_desktop(&security, sids.me.view(), &sids.entries()).is_ok());
+        assert!(verify_desktop(&security, sids.me.view(), &sids.entries().map(Ace::raw)).is_ok());
     }
 
     #[test]
@@ -978,17 +888,17 @@ mod tests {
         );
         let security = ObjectSecurity::new(built).unwrap();
         assert_eq!(usize::from(security.ace_count), entries.len());
-        assert!(verify_desktop(&security, sids.me.view(), &entries).is_ok());
-        assert!(verify_desktop(&security, sids.system.view(), &entries).is_err());
+        assert!(verify_desktop(&security, sids.me.view(), &entries.map(Ace::raw)).is_ok());
+        assert!(verify_desktop(&security, sids.system.view(), &entries.map(Ace::raw)).is_err());
     }
 
     #[test]
     fn launch_descriptor_refuses_an_acl_beyond_its_storage() {
         let sids = DesktopSids::new();
         let entries: Vec<_> = (0..40)
-            .map(|_| vm_acl::Entry {
+            .map(|_| Ace {
                 deny: false,
-                sid: sids.me.0,
+                sid: sids.me.view(),
                 mask: READ_CONTROL,
             })
             .collect();
@@ -1107,41 +1017,37 @@ mod tests {
         let system = LocalSid::parse("S-1-5-18").unwrap();
         let synthetic_logon = LocalSid::parse("S-1-5-5-0-42").unwrap();
 
-        let (entries, token) = match VmToken::derive_current_user(LocalSid::parse(&sid).unwrap()) {
-            Ok(token) => {
-                let entries = station_entries(&token, &owner_rights);
-                (entries, Some(token))
-            }
-            Err(_) => (
-                [
-                    vm_acl::Entry {
-                        deny: true,
-                        sid: network.0,
-                        mask: WINSTA_ALL,
-                    },
-                    vm_acl::Entry {
-                        deny: false,
-                        sid: account.0,
-                        mask: STATION_ACCOUNT,
-                    },
-                    vm_acl::Entry {
-                        deny: false,
-                        sid: owner_rights.0,
-                        mask: READ_CONTROL,
-                    },
-                    vm_acl::Entry {
-                        deny: false,
-                        sid: synthetic_logon.0,
-                        mask: STATION_LOGON,
-                    },
-                    vm_acl::Entry {
-                        deny: false,
-                        sid: system.0,
-                        mask: WINSTA_ALL,
-                    },
-                ],
-                None,
-            ),
+        let token = VmToken::derive_current_user(LocalSid::parse(&sid).unwrap()).ok();
+        let entries = if let Some(token) = &token {
+            station_entries(token, &owner_rights)
+        } else {
+            [
+                Ace {
+                    deny: true,
+                    sid: network.view(),
+                    mask: WINSTA_ALL,
+                },
+                Ace {
+                    deny: false,
+                    sid: account.view(),
+                    mask: STATION_ACCOUNT,
+                },
+                Ace {
+                    deny: false,
+                    sid: owner_rights.view(),
+                    mask: READ_CONTROL,
+                },
+                Ace {
+                    deny: false,
+                    sid: synthetic_logon.view(),
+                    mask: STATION_LOGON,
+                },
+                Ace {
+                    deny: false,
+                    sid: system.view(),
+                    mask: WINSTA_ALL,
+                },
+            ]
         };
 
         let owner_sid = token.as_ref().map_or(account.view(), |t| t.account.view());
@@ -1150,7 +1056,7 @@ mod tests {
             let built = ObjectSecurity::new(&descriptor).unwrap();
             assert!(built.protected);
             assert_ne!(equal_sid(built.owner_sid(), owner_sid), 0);
-            assert!(built.dacl_matches(&entries));
+            assert!(built.dacl_matches(&entries.map(Ace::raw)));
         }
 
         // When running under the owner login, verify effective AccessCheck

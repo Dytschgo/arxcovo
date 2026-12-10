@@ -11,19 +11,24 @@ impl Descriptor {
     }
 
     fn dacl(&self) -> *const ACL {
-        let (mut present, mut defaulted, mut dacl) = (0, 0, null_mut());
-        // The ACL view remains backed by this descriptor allocation.
-        succeeded(unsafe {
-            GetSecurityDescriptorDacl(
-                self.1.as_ptr(),
-                &raw mut present,
-                &raw mut dacl,
-                &raw mut defaulted,
-            )
-        })
-        .unwrap();
-        dacl
+        use crate::win32::launch_acl::{InspectedDescriptor, Inspection};
+        InspectedDescriptor::inspect(self, Inspection::Dacl)
+            .unwrap()
+            .dacl()
     }
+}
+
+// SAFETY: parse retains the descriptor and all its views in a single allocation.
+unsafe impl crate::win32::launch_acl::Descriptor for Descriptor {
+    fn as_descriptor(&self) -> PSECURITY_DESCRIPTOR {
+        self.1.as_ptr()
+    }
+}
+
+#[test]
+fn dacl_only_inspection_accepts_a_descriptor_without_an_owner() {
+    let descriptor = Descriptor::parse("D:(A;;FA;;;SY)");
+    assert!(!descriptor.dacl().is_null());
 }
 
 /// The current `TokenUser` allocation and its SDDL string form.
@@ -294,24 +299,13 @@ fn restricted_child_groups_must_match_the_captured_parent_masks() {
     // A malformed ACL whose AceCount exceeds its AclSize makes Win32 GetAce
     // fail cleanly with an OS error, which must propagate as Err (I/O /
     // Indeterminate) rather than Ok(false) (Mismatch / Confirmed).
-    let mut malformed = AlignedAcl(ACL {
+    let malformed = AlignedAcl(ACL {
         AclRevision: u8::try_from(ACL_REVISION).unwrap(),
         Sbz1: 0,
         AclSize: u16::try_from(size_of::<ACL>()).unwrap(),
-        AceCount: 0,
+        AceCount: 1,
         Sbz2: 0,
     });
-    assert_ne!(
-        unsafe {
-            InitializeAcl(
-                &raw mut malformed.0,
-                u32::try_from(size_of::<ACL>()).unwrap(),
-                ACL_REVISION,
-            )
-        },
-        0
-    );
-    malformed.0.AceCount = 1;
     let ace_err = unsafe { vm_acl::matches_typed(&raw const malformed.0, &expected_acl) }
         .expect_err("GetAce must fail when AceCount exceeds AclSize");
     assert_eq!(
