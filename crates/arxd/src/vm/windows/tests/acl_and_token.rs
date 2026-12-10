@@ -1,68 +1,56 @@
-struct Descriptor(PSECURITY_DESCRIPTOR);
+use crate::{vm::windows::token::token_statistics, win32::create_file};
+
+// The named-pipe fixture in lifecycle_and_resume.rs uses the raw field while
+// the LocalSecurity owner keeps the same allocation alive.
+struct Descriptor(PSECURITY_DESCRIPTOR, LocalSecurity);
 
 impl Descriptor {
     fn parse(sddl: &str) -> Self {
-        let mut raw = null_mut();
-        // The SDDL string is NUL-terminated and the result uses LocalFree.
-        succeeded(unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide(sddl).as_ptr(),
-                1,
-                &raw mut raw,
-                null_mut(),
-            )
-        })
-        .unwrap();
-        Self(raw)
+        let descriptor = LocalSecurity::parse(sddl).unwrap();
+        Self(descriptor.as_ptr(), descriptor)
     }
 
     fn dacl(&self) -> *const ACL {
         let (mut present, mut defaulted, mut dacl) = (0, 0, null_mut());
         // The ACL view remains backed by this descriptor allocation.
         succeeded(unsafe {
-            GetSecurityDescriptorDacl(self.0, &raw mut present, &raw mut dacl, &raw mut defaulted)
+            GetSecurityDescriptorDacl(
+                self.1.as_ptr(),
+                &raw mut present,
+                &raw mut dacl,
+                &raw mut defaulted,
+            )
         })
         .unwrap();
         dacl
     }
 }
 
-impl Drop for Descriptor {
-    fn drop(&mut self) {
-        // Allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
-        unsafe { LocalFree(self.0) };
-    }
-}
-
 /// The current `TokenUser` allocation and its SDDL string form.
 pub(super) fn current_user() -> (Vec<usize>, String) {
-    // The pseudo-handle needs no close; the token handle is owned.
-    let token = current_process_token(TOKEN_QUERY).unwrap();
-    let user = TokenUserBuffer::query(&token).unwrap();
-    // The SID stays inside `data` for the caller; only the rendered string is copied.
-    let string = String::from_utf16(&sid_wide(user.sid(), 256).unwrap()).unwrap();
+    let (user, string) = current_user_buffer();
     (user.into_vec(), string)
 }
 
+fn current_user_buffer() -> (TokenUserBuffer, String) {
+    // The pseudo-handle needs no close; the token handle is owned.
+    let token = current_process_token(TOKEN_QUERY).unwrap();
+    let user = TokenUserBuffer::query(&token).unwrap();
+    let string = String::from_utf16(&sid_wide(user.sid(), 256).unwrap()).unwrap();
+    (user, string)
+}
+
 fn create_with(path: &str, sddl: &str) -> File {
-    let descriptor = Descriptor::parse(sddl);
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap(),
-        lpSecurityDescriptor: descriptor.0,
-        bInheritHandle: 0,
-    };
-    // The descriptor outlives this synchronous exclusive creation.
-    let handle = unsafe {
-        owned(CreateFileW(
-            wide(path).as_ptr(),
-            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-            0,
-            &raw const attributes,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            null_mut(),
-        ))
-    }
+    let descriptor = LocalSecurity::parse(sddl).unwrap();
+    let handle = create_file(
+        &wide(path),
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        0,
+        Some(&descriptor),
+        false,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL,
+    )
     .unwrap();
     File::from(handle)
 }
@@ -70,9 +58,8 @@ fn create_with(path: &str, sddl: &str) -> File {
 #[test]
 fn vm_acl_requires_the_exact_owner_and_ordered_explicit_dacl() {
     let (_dir, root) = fixture_root();
-    let (user_data, user) = current_user();
-    // `user_data` backs this SID for the rest of the test.
-    let me = unsafe { (*user_data.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    let (user_data, user) = current_user_buffer();
+    let me = user_data.sid().as_ptr();
     let network = LocalSid::parse("S-1-5-2").unwrap();
     let system = LocalSid::parse("S-1-5-18").unwrap();
     let entry = |deny, sid, mask| vm_acl::Entry { deny, sid, mask };
@@ -239,6 +226,12 @@ fn dedicated_mode_still_refuses_a_shared_owner_and_supervisor() {
 #[test]
 fn restricted_child_groups_must_match_the_captured_parent_masks() {
     use windows_sys::Win32::System::SystemServices::*;
+
+    // Win32 requires DWORD alignment for ACL buffers.
+    #[repr(C, align(4))]
+    struct AlignedAcl(ACL);
+    const _: () = assert!(align_of::<AlignedAcl>() >= align_of::<u32>());
+
     let users = LocalSid::parse("S-1-5-32-545").unwrap();
     let interactive = LocalSid::parse("S-1-5-4").unwrap();
     let other = LocalSid::parse("S-1-5-11").unwrap();
@@ -301,25 +294,25 @@ fn restricted_child_groups_must_match_the_captured_parent_masks() {
     // A malformed ACL whose AceCount exceeds its AclSize makes Win32 GetAce
     // fail cleanly with an OS error, which must propagate as Err (I/O /
     // Indeterminate) rather than Ok(false) (Mismatch / Confirmed).
-    let mut malformed = ACL {
+    let mut malformed = AlignedAcl(ACL {
         AclRevision: u8::try_from(ACL_REVISION).unwrap(),
         Sbz1: 0,
         AclSize: u16::try_from(size_of::<ACL>()).unwrap(),
         AceCount: 0,
         Sbz2: 0,
-    };
+    });
     assert_ne!(
         unsafe {
             InitializeAcl(
-                &raw mut malformed,
+                &raw mut malformed.0,
                 u32::try_from(size_of::<ACL>()).unwrap(),
                 ACL_REVISION,
             )
         },
         0
     );
-    malformed.AceCount = 1;
-    let ace_err = unsafe { vm_acl::matches_typed(&raw const malformed, &expected_acl) }
+    malformed.0.AceCount = 1;
+    let ace_err = unsafe { vm_acl::matches_typed(&raw const malformed.0, &expected_acl) }
         .expect_err("GetAce must fail when AceCount exceeds AclSize");
     assert_eq!(
         TokenCheckError::Io(ace_err).into_invalidation(),
@@ -462,7 +455,8 @@ fn verify_current_profile_confirms_mismatch_keeps_io_indeterminate_and_latches_r
     // Construct a real VmToken snapshot from the current process token so
     // this test runs identically on interactive and CI Windows sessions.
     let stats_buf = token_data(&parent, TokenStatistics).unwrap();
-    let auth = unsafe { (*stats_buf.as_ptr().cast::<TOKEN_STATISTICS>()).AuthenticationId };
+    assert!(size_of_val(stats_buf.as_slice()) >= size_of::<TOKEN_STATISTICS>());
+    let auth = token_statistics(&stats_buf).unwrap().authentication;
     let session = u32::try_from(token_data(&parent, TokenSessionId).unwrap()[0]).unwrap();
     let logon = token_data(&parent, TokenLogonSid).unwrap();
     let groups_buf = token_data(&parent, TokenGroups).unwrap();
