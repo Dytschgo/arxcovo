@@ -87,15 +87,15 @@ PUBLICATION = re.compile(r"C13 publication node=4 term=\d+ leader=\d+ index=\d+"
 # diagnostic category, or owner action stays red.
 MINT_QUARANTINE = (
     "C13 first phase=join category=assertion "
-    "at=m3_activation_linux.rs:1351 message=mint-refused"
+    "at=m3_activation_linux.rs:1337 message=mint-refused"
 )
 PROMOTION_QUARANTINE = (
     "C13 first phase=promotion-transfer category=assertion "
-    "at=m3_activation_linux.rs:759 message=process-exited"
+    "at=m3_activation_linux.rs:757 message=process-exited"
 )
 JOIN_QUARANTINE = (
     "C13 first phase=join category=assertion "
-    "at=m3_activation_linux.rs:1353 message=join-refused"
+    "at=m3_activation_linux.rs:1339 message=join-refused"
 )
 MINT_OWNER_QUARANTINE = "C13 owner node=a action=mint exit=8"
 JOIN_OWNER = re.compile(r"C13 owner node=([abcd]) action=join exit=8")

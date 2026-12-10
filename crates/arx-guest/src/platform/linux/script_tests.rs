@@ -1,4 +1,5 @@
 mod tests {
+    use std::os::fd::FromRawFd;
     use std::os::unix::fs::{DirBuilderExt, FileExt};
     use std::os::unix::process::CommandExt;
     use std::process::Command;
@@ -6,6 +7,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use arx_guest::{Request, Response, ScriptStatus, read_frame, write_frame};
+    use rustix::process::{WaitOptions, getpgid, getsid, waitpid};
 
     use super::*;
 
@@ -31,17 +33,13 @@ mod tests {
                 .unwrap();
             assert!(child.wait_exec(deadline).unwrap());
             let observed = observe_until(
-                || child.wait_status(libc::WNOWAIT),
+                || child.wait_status(WaitIdOptions::NOWAIT),
                 || pause_until(deadline),
             )
             .unwrap();
             assert_eq!(observed.outcome(), ScriptOutcome::Exited { exit_code: 7 });
             if let Some(pidfd) = &child.pidfd {
-                match wait_child(
-                    libc::P_PIDFD,
-                    pidfd.as_raw_fd() as libc::id_t,
-                    libc::WNOWAIT,
-                ) {
+                match wait_child(&WaitId::PidFd(pidfd.as_fd()), WaitIdOptions::NOWAIT) {
                     Ok(status) => {
                         assert_eq!(status.and_then(|status| status.code()), Some(7));
                         eprintln!("pidfd wait fixture exercised");
@@ -56,7 +54,10 @@ mod tests {
                 Some(7)
             );
             assert_eq!(
-                child.wait_status(libc::WNOWAIT).unwrap_err().raw_os_error(),
+                child
+                    .wait_status(WaitIdOptions::NOWAIT)
+                    .unwrap_err()
+                    .raw_os_error(),
                 Some(libc::ECHILD)
             );
             return;
@@ -151,11 +152,16 @@ mod tests {
         );
         drop(output);
         let descendant = read_pid(&mut pipe);
-        // SAFETY: getpgid reads kernel state and has no pointer parameters.
-        assert_eq!(unsafe { libc::getpgid(descendant) }, child.pid);
+        assert_eq!(
+            getpgid(Pid::from_raw(descendant)).unwrap().as_raw_pid(),
+            child.pid
+        );
         assert_blocked_until_release(&mut pipe, &mut gate);
         // The second read is still blocked, so the descendant is still in the group.
-        assert_eq!(unsafe { libc::getpgid(descendant) }, child.pid);
+        assert_eq!(
+            getpgid(Pid::from_raw(descendant)).unwrap().as_raw_pid(),
+            child.pid
+        );
         // The descendant is held on the gate, so this deadline is already due
         // and observe classifies it without sleeping.
         assert!(matches!(
@@ -169,14 +175,9 @@ mod tests {
             child.try_wait().unwrap().unwrap().signal(),
             Some(libc::SIGKILL)
         );
-        // SAFETY: a null status pointer discards the result. WNOHANG bounds the call.
         assert_eq!(
-            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
-            -1
-        );
-        assert_eq!(
-            io::Error::last_os_error().raw_os_error(),
-            Some(libc::ECHILD)
+            waitpid(Pid::from_raw(pid), WaitOptions::NOHANG).unwrap_err(),
+            Errno::CHILD
         );
         ready(&pipe);
         assert_eq!(
@@ -260,17 +261,15 @@ mod tests {
             .get()
             .expect("child did not acknowledge the stall");
         assert!(pid > 0);
-        wait_readable(peer.as_raw_fd(), Instant::now() + TEST_HANG_GUARD).unwrap();
+        wait_readable(&peer, Instant::now() + TEST_HANG_GUARD).unwrap();
         expect_hello(&mut peer, ScriptExecution::Available);
-        let release = wait_readable(peer.as_raw_fd(), Instant::now() + TEST_HANG_GUARD)
+        let release = wait_readable(&peer, Instant::now() + TEST_HANG_GUARD)
             .and_then(|()| peer.read(&mut [0]));
 
-        // SAFETY: pid came directly from the forked fixture child. WNOHANG
-        // checks whether the runner already reaped it without blocking.
-        let waited = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
-        let reaped =
-            waited == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD);
-        if waited == 0 {
+        // NOHANG checks whether the runner already reaped the child without blocking.
+        let waited = waitpid(Pid::from_raw(pid), WaitOptions::NOHANG);
+        let reaped = matches!(waited, Err(Errno::CHILD));
+        if matches!(waited, Ok(None)) {
             // Keep the mutation witness from leaving its blocked child behind.
             let mut child = ScriptChild::new(pid, stall.ready);
             child.kill().unwrap();
@@ -327,11 +326,8 @@ mod tests {
             .unwrap()
             .fork(&ReapOwner::verify().unwrap(), ChildSetup::default())
             .unwrap();
-        wait_readable(
-            child.exec_reader.as_raw_fd(),
-            Instant::now() + TEST_HANG_GUARD,
-        )
-        .expect("hang guard expired before the exec pipe was readable");
+        wait_readable(&child.exec_reader, Instant::now() + TEST_HANG_GUARD)
+            .expect("hang guard expired before the exec pipe was readable");
         let deadline = Instant::now() + Duration::from_secs(60);
         child.exec_now = Some(deadline);
         let error = child.wait_exec(deadline).unwrap_err();
@@ -444,10 +440,15 @@ mod tests {
         );
         drop(output);
         let descendant = read_pid(&mut pipe);
-        // SAFETY: getsid reads kernel state and has no pointer parameters.
-        assert_eq!(unsafe { libc::getsid(descendant) }, descendant);
+        assert_eq!(
+            getsid(Pid::from_raw(descendant)).unwrap().as_raw_pid(),
+            descendant
+        );
         assert_blocked_until_release(&mut pipe, &mut gate);
-        assert_eq!(unsafe { libc::getsid(descendant) }, descendant);
+        assert_eq!(
+            getsid(Pid::from_raw(descendant)).unwrap().as_raw_pid(),
+            descendant
+        );
         assert_eq!(
             observe(&mut child, Instant::now() + TEST_HANG_GUARD)
                 .unwrap()
@@ -639,8 +640,7 @@ mod tests {
         let mut line = Vec::new();
         let deadline = Instant::now() + TEST_HANG_GUARD;
         loop {
-            wait_readable(pipe.as_raw_fd(), deadline)
-                .expect("hang guard expired before the fixture line");
+            wait_readable(pipe, deadline).expect("hang guard expired before the fixture line");
             let mut byte = [0];
             assert_eq!(
                 pipe.read(&mut byte).unwrap(),
@@ -659,20 +659,16 @@ mod tests {
     /// The descendant must stay blocked until this test writes a line. A shell
     /// that rejected the redirection prints `failed` and never prints `held`.
     fn assert_blocked_until_release(output: &mut PipeReader, gate: &mut HeldGate) {
-        let mut poll = libc::pollfd {
-            fd: output.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let mut fds = [PollFd::new(output, PollFlags::IN)];
         let ready = loop {
-            // SAFETY: one initialized pollfd. A zero timeout does not sleep.
-            match unsafe { libc::poll(&mut poll, 1, 0) } {
-                -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
-                ready => break ready,
+            match poll(&mut fds, Some(&Timespec::default())) {
+                Err(Errno::INTR) => {}
+                result => break result,
             }
         };
         assert_eq!(
-            ready, 0,
+            ready,
+            Ok(0),
             "descendant wrote or closed stdout before the gate was released"
         );
         gate.release_line();
@@ -683,8 +679,8 @@ mod tests {
         );
     }
 
-    fn ready(pipe: &impl AsRawFd) {
-        wait_readable(pipe.as_raw_fd(), Instant::now() + TEST_HANG_GUARD).unwrap();
+    fn ready(pipe: &impl AsFd) {
+        wait_readable(pipe, Instant::now() + TEST_HANG_GUARD).unwrap();
     }
 
     /// Read end inherited above the descriptors dash can redirect. The child
