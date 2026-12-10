@@ -609,6 +609,11 @@ pub(crate) fn socket_option(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static ATTRIBUTE_INIT_COUNTS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
 /// Owns a proc-thread attribute list and every value it references. Values
 /// are copied into boxed slices whose heap addresses never move. `Drop`
 /// destroys the list in its body, and Rust drops the fields, including the
@@ -621,13 +626,27 @@ pub(crate) struct Attributes {
 
 impl Attributes {
     pub(crate) fn new(count: u32) -> io::Result<Self> {
+        Self::new_with_init_hook(count, |_| Ok(()))
+    }
+
+    /// Runs the hook with the zeroed storage after sizing and before initialization.
+    pub(crate) fn new_with_init_hook(
+        count: u32,
+        before_init: impl FnOnce(&[usize]) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let initialize = |storage: &mut [usize], bytes: &mut usize| {
-            let list = if storage.is_empty() {
+            let list: LPPROC_THREAD_ATTRIBUTE_LIST = if storage.is_empty() {
                 null_mut()
             } else {
                 assert!(size_of_val(storage) >= *bytes);
                 storage.as_mut_ptr().cast()
             };
+            #[cfg(test)]
+            ATTRIBUTE_INIT_COUNTS.with(|counts| {
+                let mut updated = counts.get();
+                updated[usize::from(!list.is_null())] += 1;
+                counts.set(updated);
+            });
             // SAFETY: null requests the size. For initialization, the aligned
             // storage is large enough and lives through list destruction.
             unsafe { InitializeProcThreadAttributeList(list, count, 0, bytes) }
@@ -638,11 +657,18 @@ impl Attributes {
             return Err(io::Error::other("invalid attribute list size"));
         }
         let mut storage = vec![0; bytes.div_ceil(size_of::<usize>())];
+        before_init(&storage)?;
         succeeded(initialize(&mut storage, &mut bytes))?;
         Ok(Self {
             storage,
             values: Vec::with_capacity(count as usize),
         })
+    }
+
+    /// Native sizing and initialization call counts on this thread.
+    #[cfg(test)]
+    pub(crate) fn native_init_counts() -> [usize; 2] {
+        ATTRIBUTE_INIT_COUNTS.get()
     }
 
     pub(crate) fn pointer(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
