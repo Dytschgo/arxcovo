@@ -90,14 +90,19 @@ is `Some` only on supported Linux targets.
   root, with `<fsid>` formatted as the lowercase hyphenated UUID that the
   kernel uses for that directory name. It opens `allocation/` beneath it. Both
   opens use `O_DIRECTORY | O_NOFOLLOW`, both must report `SYSFS_MAGIC`, and
-  the permit holds both descriptors. Any mismatch is `UNKNOWN`.
+  the permit holds both descriptors. Use `openat2` with `RESOLVE_NO_XDEV`
+  for every relative open from the held sysfs root through `<fsid>/` and
+  from there through each directory and leaf used by the permit. A mount
+  crossing (including a bind mount) or a failed open refuses the observation.
+  Any mismatch is `UNKNOWN`.
 - `status()` calls *new* `storage::btrfs_exclusive_operation(fsid_dir)` (owner
   decision R1-B, 2026-12-10). It reads the unprivileged, read-only
   `exclusive_operation` attribute through the held `<fsid>` descriptor. It
   needs no capability, no privileged helper and no
   `BTRFS_IOC_BALANCE_PROGRESS` call:
-  - The open is `openat(fsid_dir, "exclusive_operation", O_RDONLY |
-    O_NOFOLLOW | O_CLOEXEC)`. `fstat` must report a regular file and
+  - Open `exclusive_operation` relative to `fsid_dir` with `openat2`,
+    `RESOLVE_NO_XDEV` and `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`. A mount
+    crossing returns `Balance::Unknown`. `fstat` must report a regular file and
     `fstatfs` must report `SYSFS_MAGIC`.
   - One bounded read takes at most 64 bytes. A read that fills the bound is
     oversized. Exactly one trailing `\n` is stripped, and nothing else is
@@ -125,16 +130,14 @@ is `Some` only on supported Linux targets.
   5. Call `status()` again and require `Idle`: `exclusive_operation` still
      reads `none`.
 
-  The sysfs counters are read through the held `allocation/` descriptor,
-  under `/sys/fs/btrfs/<fsid>/allocation/metadata/`: `total_bytes`,
-  `bytes_used`, `bytes_reserved`, `bytes_pinned`, `bytes_readonly`,
-  `bytes_zone_unusable` and `bytes_may_use`.
+  Each sysfs pass reads only `bytes_reserved`, `bytes_pinned`,
+  `bytes_readonly`, `bytes_zone_unusable` and `bytes_may_use`. Open
+  `metadata/` relative to the held `allocation/` descriptor and each counter
+  relative to `metadata/`, enforcing `RESOLVE_NO_XDEV` throughout.
 
   The sample passes only when all of these hold:
   - One metadata `BtrfsSpaceInfo` entry carries exactly the pinned profile
     bits (`topology()`, `vm/linux_storage/native/provisioning/metadata.rs:69`).
-  - Its `total_bytes` equals sysfs `metadata/total_bytes` in both passes.
-  - Pass A and pass B report the same total.
   - The bracket is within `fresh_observation`.
 
   Field sources for `MetadataObservation`
@@ -145,8 +148,7 @@ is `Some` only on supported Linux targets.
     because the kernel reports the reserve's unfunded part as `used_bytes`.
     `topology()` reads the same entry, so `require_floor`'s equality checks
     compare like with like.
-  - `used` is the larger of the metadata entry's `BTRFS_IOC_SPACE_INFO`
-    `used_bytes` and sysfs `bytes_used` from both passes.
+  - `used` is the metadata entry's `BTRFS_IOC_SPACE_INFO` `used_bytes`.
   - `reserved`, `pinned`, `read_only`, `zone_unusable` and `may_use` are the
     larger of the two passes of `bytes_reserved`, `bytes_pinned`,
     `bytes_readonly`, `bytes_zone_unusable` and `bytes_may_use`.
@@ -160,9 +162,8 @@ is `Some` only on supported Linux targets.
   exclusive-operation state only and supplies no space value. ADR 0096
   rejected sysfs for space reads only ("Independent sysfs reads lack the
   required coherence."). That rejection does not cover exclusive-operation
-  state. A balance that starts and finishes wholly inside the bracket is not
-  seen; the equal-total checks, the freshness bound and the margin cover that
-  residual.
+  state. A balance that starts and finishes wholly inside the bracket can go
+  unseen. The freshness bound and the margin account for that residual risk.
 - `ungranted_demand` is the margin, because the kernel does not expose
   ungranted tickets. The margin is
   `max(staged metadata_margin_bytes, MIN_METADATA_MARGIN = 256 MiB, 2 × global_target)`,
@@ -1455,7 +1456,7 @@ step must keep TEST fail-closed at the first unavailable dependency.
 | 3c-2 | The `pub(crate)` `ActorSession` re-export and its accessors. `attest_accepted` and `vm/linux_test_admission/owner_custody/service.rs`. `ServiceLedger::attested`, `ServiceLedger::with_grants` and `WriterGrantCell` in P3. `custody.qualifier()`. The new probes and census. Needs R1 plus a security review. |
 | 3c-3 | `MIGRATE_V23`: `linux_test_grant_v1`. `StorageTx` and the signature map. Store-backed `SupervisorJournal` (lease rows plus read-only `released`, `disposal_intent` and `prior_boot` over existing rows), `ProbeCustody` and `CleanupLedger` on the custody thread. `custody.settlement()` over `sweep::sweep`. Tests for lossless lease reopen and every readback branch. |
 | 3d | `Produce`/`Media` verbs, `MAX_FDS = 6`, actor proxies replacing `NoMedia` and `UnavailableGuestProducers`, the service producer server. |
-| 3e | `StockAllocatorIssuer`, `StockGroupQuota` and `StockTrimPolicy` with the new `unix_ffi_storage` calls (`btrfs_exclusive_operation`, `quota_state`, `read_group_quota_limits`), plus the confined observer that serves the quota channel. Fixture tests for every refusal. |
+| 3e | `StockAllocatorIssuer`, `StockGroupQuota` and `StockTrimPolicy` with the new `unix_ffi_storage` calls (`btrfs_exclusive_operation`, `quota_state`, `read_group_quota_limits`), plus the confined observer that serves the quota channel. Fixture tests for every refusal, including a bind-mounted `exclusive_operation` leaf on another sysfs mount that would read `none`: expect `Balance::Unknown`. |
 
 Hosted CI can verify parsing, ordering, refusal mapping, the schema, framing
 and fences only. Every Linux ioctl, quota, mount, trim-timer, socket and KVM

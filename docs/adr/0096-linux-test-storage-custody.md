@@ -5,9 +5,13 @@ Amended for v1 by [ADR 0100](0100-linux-test-v1-composition-and-userspace-produc
 
 > **Amendment (ADR 0100, 2026-12-09).** For v1 on stock Arch Linux, the
 > locked, coherent Btrfs metadata observation described below is replaced by
-> a conservative userspace estimate plus a headroom margin. Space accounting
-> stays on `BTRFS_IOC_SPACE_INFO`, with bracketed sysfs counters only as
-> conservative upper bounds for counters that ioctl lacks. Balance state comes
+> a conservative userspace estimate plus a headroom margin. Only
+> `BTRFS_IOC_SPACE_INFO` supplies metadata `total` and `used` (the metadata
+> entry's `total_bytes` and `used_bytes`) and the global reserve (the reserve
+> entry's `total_bytes` target and `total_bytes - used_bytes` funded amount).
+> Each sysfs pass reads only `bytes_reserved`, `bytes_pinned`, `bytes_readonly`,
+> `bytes_zone_unusable` and `bytes_may_use`. Use the larger reading for each
+> counter across the two passes. Balance state comes
 > from the unprivileged `/sys/fs/btrfs/<fsid>/exclusive_operation`, which must
 > read exactly `none` before and after (owner decision R1-B, 2026-12-10). The
 > rejection of independent sysfs reads below applies to space reads only. Any
