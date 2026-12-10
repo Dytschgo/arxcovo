@@ -12,10 +12,10 @@ import sys
 import threading
 import time
 
-PINS = {'crates/arxd/src/unix_shim_rights_linux.rs': '34ab007813993cb2cdfd1f86a4e4e3112e0e13bc46551a14f9a851f888cd0cc2', 'crates/arxd/src/unix_shim.rs': 'ca5332e6f28533023cdf0a721af9d5a2cbc63694ef9fb6c457a2fe45099bbf59', 'crates/arxd/src/unix_shim_rights.rs': '17310f10a8035d2a732c7b2e87a3be4dae1d4caabdee8dade8c6cea8a7017928', 'crates/arxd/src/unix_shim_rights_linux_tests.rs': '03f7053df58955b03c33a5174d2ee96ab620baa04104e0fdbeb4e2b491216fd2', 'crates/arxd/tests/unix_shim.rs': '20d0f61736d7d57c973ad19a9b027fa7d38bd05e45857c3dcee199570d905b7a'}
+PINS = {'crates/arxd/src/unix_shim_rights_linux.rs': 'd6e3f4fdc93f51df483736b0b461906fc0f87e17125f1f3c592a49f639e9b5af', 'crates/arxd/src/unix_shim.rs': 'ca5332e6f28533023cdf0a721af9d5a2cbc63694ef9fb6c457a2fe45099bbf59', 'crates/arxd/src/unix_shim_rights.rs': '17310f10a8035d2a732c7b2e87a3be4dae1d4caabdee8dade8c6cea8a7017928', 'crates/arxd/src/unix_shim_rights_linux_tests.rs': '03f7053df58955b03c33a5174d2ee96ab620baa04104e0fdbeb4e2b491216fd2', 'crates/arxd/tests/unix_shim.rs': '20d0f61736d7d57c973ad19a9b027fa7d38bd05e45857c3dcee199570d905b7a'}
 TARGETS = tuple(PINS)
 MANIFEST = "tools/ci/e4-native/mutations.jsonl"
-MANIFEST_SHA = '6461e043931cde6e8f32eabcfd839d1ad0ecc0e36510b9f59b4660330c796e29'
+MANIFEST_SHA = '979aeb2c04d666683f0fd1e4b0c2123877621cbcf1daaacf7c6de6ec222acdd5'
 PREFIX = 'unix_shim::rights::linux::tests::'
 NAMES = ('s8_outcomes_and_reap', 's9_all_candidates_before_exec', 's9b_exact_alias', 's9c_bound_object_survives_file_and_directory_swap', 's10_path_is_irrelevant', 's12_production_constants', 's11_nnp_parser', 's11_nnp_observed_in_child', 's9_final_object_owner_check')
 TESTS = tuple(PREFIX + name for name in NAMES)
