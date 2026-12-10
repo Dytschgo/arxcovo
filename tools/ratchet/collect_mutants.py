@@ -21,7 +21,7 @@ BACKUP = "crates/arxd/src/vm/compose_backup.rs"
 OWNER = "crates/arxd/src/vm/compose_backup_owner.rs"
 CHECKED_CLOCK = "crates/arxd/src/cluster/consensus/checked_clock.rs"
 BACKUP_PINS = {
-    BACKUP: "accfd198c42a99c2677cce5d2cc2c25d8871c442d05a6a5eb485ac3cbe6f554c",
+    BACKUP: "88eacb49f285ddd741f0f9e5878c737f3e397a1e8b16d0250caeac0c26cd617a",
     OWNER: "a470fd23f8f8731017d73398c26844341bf8b4572db01aff964de6256da69374",
 }
 VAULT_FILES = "crates/arxd/src/vault/files.rs"
@@ -76,11 +76,11 @@ def backup_scope(platform, shards):
                             "<impl StagingWriter for LocalStagingWriter>::finish_and_publish|verify_held_staging|"
                             "<impl StagingWriter for LocalStagingWriter>::abort_and_cleanup"),
             mutation_labels(BACKUP, "directory_handle", (571, 581, 582)),
-            mutation_labels(BACKUP, "is_reparse", range(987, 1000)),
-            mutation_labels(BACKUP, "BackupNamespace::link", range(627, 630)),
-            mutation_labels(BACKUP, "open_exclusive_private|open_readonly_no_reparse", range(1024, 1080)),
-            mutation_labels(BACKUP, "remove_verified", range(1087, 1123)),
-            mutation_labels(BACKUP, "file_identity", range(1252, 1274)),
+            mutation_labels(BACKUP, "is_reparse", range(983, 996)),
+            mutation_labels(BACKUP, "BackupNamespace::link", range(623, 626)),
+            mutation_labels(BACKUP, "open_exclusive_private|open_readonly_no_reparse", range(1017, 1073)),
+            mutation_labels(BACKUP, "remove_verified", range(1080, 1106)),
+            mutation_labels(BACKUP, "file_identity", range(1219, 1228)),
             mutation_labels(OWNER, "OwnerRetirementProof::backup_id|parse|backup_retire_cli|"
                             "require_authority|confirm|retire|now_ms"),
             mutation_labels(OWNER, "run", (91,)),
@@ -90,17 +90,17 @@ def backup_scope(platform, shards):
     else:
         filters = [
             mutation_labels(BACKUP, "directory_handle", (587,)),
-            mutation_labels(BACKUP, "BackupNamespace::link|leaf_name", range(599, 625)),
-            mutation_labels(BACKUP, "open_exclusive_private", range(1006, 1023)),
-            mutation_labels(BACKUP, "remove_verified", range(1125, 1226)),
-            mutation_labels(BACKUP, "file_identity", range(1232, 1247)),
+            mutation_labels(BACKUP, "BackupNamespace::link|leaf_name", range(599, 621)),
+            mutation_labels(BACKUP, "open_exclusive_private", range(1002, 1016)),
+            mutation_labels(BACKUP, "remove_verified", range(1108, 1193)),
+            mutation_labels(BACKUP, "file_identity", range(1199, 1214)),
             mutation_labels(OWNER, "pinned_leaf|open_leaf|open_at|absent|absent::missing",
                             (*range(278, 284), *range(290, 311), *range(321, 356))),
         ]
     # Exercise the ledger namespace decision, enrolled metadata byte cap,
     # and final capacity gate independently on both hosts.
     filters.extend([
-        mutation_labels(BACKUP, "BackupHost::drive", (1475, 1517)),
+        mutation_labels(BACKUP, "BackupHost::drive", (1429, 1471)),
         mutation_labels(BACKUP, "BackupIntent::rejects_extent", (177,)),
     ])
     return {

@@ -605,22 +605,18 @@ fn leaf_name(path: &Path) -> std::io::Result<std::ffi::CString> {
 impl BackupNamespace {
     #[cfg(unix)]
     fn link(&self, staging: &Path, settled: &Path) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
+        use rustix::fs::{AtFlags, linkat};
+
         let source = leaf_name(staging)?;
         let destination = leaf_name(settled)?;
-        if unsafe {
-            libc::linkat(
-                self.staging.as_raw_fd(),
-                source.as_ptr(),
-                self.settled.as_raw_fd(),
-                destination.as_ptr(),
-                0,
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
+        linkat(
+            &self.staging,
+            source.as_c_str(),
+            &self.settled,
+            destination.as_c_str(),
+            AtFlags::empty(),
+        )
+        .map_err(std::io::Error::from)
     }
 
     #[cfg(windows)]
@@ -1004,20 +1000,17 @@ fn is_reparse(meta: &fs::Metadata) -> bool {
 )]
 #[cfg(unix)]
 fn open_exclusive_private(dir: &File, path: &Path) -> Result<File> {
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use rustix::fs::{Mode, OFlags, openat};
+
     let name = leaf_name(path)?;
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_int,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
+    let fd = openat(
+        dir,
+        name.as_c_str(),
+        OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(std::io::Error::from)?;
+    Ok(File::from(fd))
 }
 
 #[cfg(windows)]
@@ -1090,10 +1083,9 @@ fn remove_verified(
     expected: HostFileWitness,
     after_verify: impl FnOnce(),
 ) -> Result<bool> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use std::os::windows::{fs::OpenOptionsExt, io::AsHandle};
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ, FileDispositionInfo, SetFileInformationByHandle,
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
     };
     let file = match OpenOptions::new()
         .access_mode(DELETE | FILE_READ_ATTRIBUTES)
@@ -1109,16 +1101,7 @@ fn remove_verified(
         return Ok(false);
     }
     after_verify();
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-    let size = u32::try_from(size_of_val(&disposition)).expect("FILE_DISPOSITION_INFO fits in u32");
-    Ok(unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileDispositionInfo,
-            (&raw const disposition).cast(),
-            size,
-        ) != 0
-    })
+    Ok(crate::win32::mark_delete(file.as_handle()).is_ok())
 }
 
 #[cfg(unix)]
@@ -1128,86 +1111,70 @@ fn remove_verified(
     expected: HostFileWitness,
     after_verify: impl FnOnce(),
 ) -> Result<bool> {
-    use std::ffi::CString;
-    use std::os::unix::{
-        ffi::OsStrExt,
-        io::{AsRawFd, FromRawFd},
-    };
+    use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags, flock, linkat, mkdirat, openat};
+    use rustix::fs::{renameat, unlinkat};
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+
     let name = CString::new(
         path.file_name()
             .ok_or_else(|| anyhow::anyhow!("missing leaf"))?
             .as_bytes(),
     )?;
-    let directory = dir.as_raw_fd();
-    let open = |name: &CString| -> std::io::Result<File> {
-        let fd = unsafe {
-            libc::openat(
-                directory,
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(unsafe { File::from_raw_fd(fd) })
+    let open = |directory: &File, name: &CStr| {
+        openat(
+            directory,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(std::io::Error::from)
     };
     // A deterministic private directory preserves custody across a crash between
     // rename and unlink. Reconciliation inspects that slot even if the source is absent.
     let private = CString::new(format!(".cleanup-{}", name.to_str()?))?;
-    if unsafe { libc::mkdirat(directory, private.as_ptr(), 0o700) } != 0
-        && std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists
+    if let Err(error) = mkdirat(dir, private.as_c_str(), Mode::RWXU)
+        && std::io::Error::from(error).kind() != std::io::ErrorKind::AlreadyExists
     {
         return Ok(false);
     }
-    let quarantine = open(&private)?;
-    if unsafe { libc::flock(quarantine.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    let quarantine = open(dir, &private)?;
+    if flock(&quarantine, FlockOperation::NonBlockingLockExclusive).is_err() {
         return Ok(false);
     }
     ensure!(quarantine.metadata()?.is_dir(), "invalid cleanup directory");
-    let q = quarantine.as_raw_fd();
     let inspect = || -> Result<Option<File>> {
-        let fd = unsafe {
-            libc::openat(
-                q,
-                c"leaf".as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-            )
-        };
-        if fd >= 0 {
-            return Ok(Some(unsafe { File::from_raw_fd(fd) }));
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::NotFound {
-            Ok(None)
-        } else {
-            Err(error.into())
+        match open(&quarantine, c"leaf") {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
         }
     };
     let remove_isolated = |file: File| -> Result<bool> {
         Ok(file.metadata()?.is_file()
             && file_identity(&file)? == expected.identity
-            && unsafe { libc::unlinkat(q, c"leaf".as_ptr(), 0) } == 0)
+            && unlinkat(&quarantine, c"leaf", AtFlags::empty()).is_ok())
     };
     if let Some(previous) = inspect()?
         && !remove_isolated(previous)?
     {
         return Ok(false);
     }
-    match open(&name) {
+    match open(dir, &name) {
         Ok(file) => {
             if !file.metadata()?.is_file() || file_identity(&file)? != expected.identity {
                 return Ok(false);
             }
             after_verify();
-            if unsafe { libc::renameat(directory, name.as_ptr(), q, c"leaf".as_ptr()) } != 0 {
+            if renameat(dir, name.as_c_str(), &quarantine, c"leaf").is_err() {
                 return Ok(false);
             }
             if !remove_isolated(inspect()?.ok_or_else(|| anyhow::anyhow!("cleanup slot missing"))?)?
             {
                 // Preserve the replacement and its original name where possible.
-                if unsafe { libc::linkat(q, c"leaf".as_ptr(), directory, name.as_ptr(), 0) } == 0 {
-                    unsafe { libc::unlinkat(q, c"leaf".as_ptr(), 0) };
+                if linkat(&quarantine, c"leaf", dir, name.as_c_str(), AtFlags::empty()).is_ok() {
+                    let _ = unlinkat(&quarantine, c"leaf", AtFlags::empty());
                 }
                 return Ok(false);
             }
@@ -1217,7 +1184,7 @@ fn remove_verified(
     }
     quarantine.sync_all()?;
     ensure!(
-        unsafe { libc::unlinkat(directory, private.as_ptr(), libc::AT_REMOVEDIR) } == 0,
+        unlinkat(dir, private.as_c_str(), AtFlags::REMOVEDIR).is_ok(),
         "cleanup directory retained"
     );
     dir.sync_all()?;
@@ -1250,23 +1217,10 @@ fn file_identity(file: &File) -> Result<FileIdentity> {
 )]
 #[cfg(windows)]
 fn file_identity(file: &File) -> Result<FileIdentity> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
-    };
-    let mut info = FILE_ID_INFO::default();
-    let size = u32::try_from(size_of_val(&info)).expect("FILE_ID_INFO fits in u32");
-    ensure!(
-        unsafe {
-            GetFileInformationByHandleEx(
-                file.as_raw_handle(),
-                FileIdInfo,
-                (&raw mut info).cast(),
-                size,
-            )
-        } != 0,
-        "backup identity unavailable"
-    );
+    use std::os::windows::io::AsHandle;
+
+    let info = crate::win32::file_id(file.as_handle())
+        .map_err(|_| anyhow::anyhow!("backup identity unavailable"))?;
     Ok(FileIdentity {
         volume: info.VolumeSerialNumber,
         file: info.FileId.Identifier,
@@ -1645,3 +1599,43 @@ impl BackupHost {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod unix_errno_tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_staging_open_preserves_collision_errno() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = directory_handle(root.path())?;
+        let leaf = Path::new("staging.part");
+        let file = open_exclusive_private(&dir, leaf)?;
+
+        let error = open_exclusive_private(&dir, leaf).unwrap_err();
+        let error = error.downcast::<std::io::Error>()?;
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
+        drop(file);
+        Ok(())
+    }
+
+    #[test]
+    fn backup_link_preserves_collision_errno_and_destination() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let staging = root.path().join("staging");
+        let settled = root.path().join("settled");
+        fs::create_dir(&staging)?;
+        fs::create_dir(&settled)?;
+        let source = staging.join("staging.part");
+        let destination = settled.join("settled.sqlite3");
+        fs::write(&source, b"staging")?;
+        fs::write(&destination, b"settled")?;
+        let namespace = BackupNamespace::open(root.path(), &staging, &settled)?;
+
+        let error = namespace.link(&source, &destination).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
+        assert_eq!(fs::read(destination)?, b"settled");
+        Ok(())
+    }
+}
