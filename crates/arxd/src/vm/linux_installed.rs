@@ -27,10 +27,10 @@ mod qualifier;
 #[cfg(test)]
 pub(crate) use catalog::GoldenCatalog;
 pub(crate) use catalog::{CatalogBinding, GoldenPublication};
-pub(crate) use guest::{ActorBackendProxy, GrantIssuer, StorageSettlement};
+pub(crate) use guest::{ActorBackendProxy, GrantIssuer};
 #[cfg(test)]
 pub(crate) use guest::{UnissuedGrants, UnsettledStorage};
-pub(crate) use journal::{LedgerView, ServiceLedger, open_server as guest_journal_server};
+pub(crate) use journal::{LedgerView, open_server as guest_journal_server};
 pub(in crate::vm) use kernel::{ActorCgroup, read_at, status_field};
 pub(crate) use lane::{ControlLane, recv_frame};
 pub(crate) use leaves::LeafRegistry;

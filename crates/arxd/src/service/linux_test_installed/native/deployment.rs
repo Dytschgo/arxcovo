@@ -1,41 +1,12 @@
-//! Stage-driven deployment facts (F-3f; spec §1 "Fixed inputs and authority", §2 storage row).
-//!
-//! Every fact comes from the authenticated private stage the control exchange pinned at `ACK`,
-//! or from a live observation of an object that stage names: transaction, deployment,
-//! candidate digest, policy fingerprint, source revision, recovery key, enrollment and asset
-//! generations, the actor unit and the workload policy from the stage; the running ELF, the
-//! public preimage and the workspace mount identity observed live on every acquisition; the
-//! writer epoch and writer/endpoint identities from the installed storage writer lease.
-//!
-//! Before any producer is consulted, [`InstalledStorage::open`] holds the enrolled workspace and
-//! the stage's pinned storage role directories (outer filesystem, claim anchor, runtime) and
-//! compares each live identity with the staged storage profile, which F-3e checks as a
-//! `StorageProfile`; any mismatch is [`StorageClosed::Profile`]. The writer lease is issued only
-//! through F-3e's `StorageFactory`, which needs two external host producers: a coherent Btrfs
-//! allocator snapshot under balance exclusion and the enrolled read-only ext4 quota observer.
-//! Neither ships inside arxd; each is a reviewed package artifact enrolled by the private
-//! installer. Without them [`InstalledStorage::open`] refuses with
-//! [`StorageClosed::AllocatorUnavailable`] and TEST stays closed. There is no fallback
-//! observer, no default identity and no sentinel.
-//!
-//! The sealed golden is published through the controller's `seal_template` with the stage's
-//! pinned template, recipe and disk/VARS digests ([`StagedDeployment`]'s `publication`), and
-//! binds only when the sealed LH-04 build reads back with exactly those digests.
-//!
-//! Host observation and the clone claim come from the stage workload pins and live
-//! `/proc/meminfo`, the schedulable CPU set and the workspace filesystem, minus the owner
-//! reserve (16 GiB and half the CPUs stay with the owner).
+//! Stage-driven deployment facts and live observations of held storage.
 #![forbid(unsafe_code)]
 
-use super::{
-    super::{
-        release::selection_preimage_digest,
-        release_store::{DisabledFile, Preparation, PublicPreimage},
-        witness::{
-            DeploymentFacts, DeploymentRecord, host_boot_id, running_elf_digest, service_invocation,
-        },
+use super::super::{
+    release::selection_preimage_digest,
+    release_store::{DisabledFile, Preparation, PublicPreimage},
+    witness::{
+        DeploymentFacts, DeploymentRecord, host_boot_id, running_elf_digest, service_invocation,
     },
-    ServiceComposition,
 };
 use crate::{
     service::{
@@ -44,125 +15,39 @@ use crate::{
     },
     vm::{
         Capacity, DiskClaim, Guest, HostObservation, Id, Resources, SealedTemplate,
-        linux_installed::{
-            GoldenPublication, QualifierCustody, QualifierInputs, ServiceLedger, StorageSettlement,
+        linux_installed::GoldenPublication,
+        linux_storage::native::installed::{
+            Closed, HeldRoles, HostStorageProducers, InstalledStorageCustody, ProfilePins,
+            StageCustodyPins,
         },
-        linux_storage::native::installed::{HeldRoles, ProfilePins},
     },
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use rustix::fs::{Mode, OFlags};
 use sha2::{Digest, Sha256};
-use std::{
-    fs::File,
-    io::Read,
-    os::fd::{AsFd, OwnedFd},
-    path::Path,
-    sync::Arc,
-};
+use std::{fs::File, io::Read, os::fd::AsFd};
 
 /// Owner RAM reserve kept outside every TEST admission.
 const OWNER_RESERVE_RAM: u64 = 16 << 30;
 const MEMINFO_MAX: u64 = 64 << 10;
 const PUBLIC_MAX: u64 = 16_384;
 
-/// Why the installed storage writer custody is closed. None converts into evidence.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StorageClosed {
-    /// The enrolled workspace cannot be held as a local directory.
-    Workspace,
-    /// The staged storage profile is incoherent or a held role directory differs from it.
-    Profile,
-    /// No qualified allocator-snapshot / quota-observer producer is enrolled (F-3e).
-    AllocatorUnavailable,
-    /// An enrolled producer answered with identities that do not bind this workspace.
-    Incoherent,
-}
-
-/// The enrolled external storage producers (allocator snapshot, read-only quota observer and
-/// supervisor writer journal) as one authenticated set. arxd ships no implementation.
-pub(crate) trait StorageProducers: Send + Sync {
-    /// `(writer epoch, writer identity, endpoint identity)` of the lease bound to the held
-    /// workspace whose identity is `mount`.
-    fn writer_lease(&self, mount: [u8; 32]) -> Result<([u8; 16], [u8; 32], [u8; 32])>;
-    /// The guest ledger with its ledger authority over the private VM store, under the lease.
-    fn ledger(&self) -> Result<ServiceLedger>;
-    /// The service's own storage settlement for disposed TEST generations.
-    fn settlement(&self) -> Result<Arc<dyn StorageSettlement>>;
-    /// The installed writer's qualifier journal permit and the held asset-anchor plan.
-    fn qualifier(&self) -> Result<Arc<dyn QualifierCustody>>;
-    /// The F-3e `lh03` probe of at most `bytes` and `objects` under the lease.
-    fn probe(&self, bytes: u64, objects: u64) -> Result<()>;
-}
-
-/// The staged storage roles: `(outer absolute path, anchor name, runtime name)`.
-pub(crate) type StagedRoles<'a> = (&'a Path, &'a str, Option<&'a str>);
-
-/// The held workspace, its verified role directories and the identities of its writer lease.
-pub(crate) struct InstalledStorage {
-    workspace: OwnedFd,
-    roles: HeldRoles,
-    mount: [u8; 32],
-    lease: ([u8; 16], [u8; 32], [u8; 32]),
-    producers: Arc<dyn StorageProducers>,
-}
-
-impl InstalledStorage {
-    /// Holds the enrolled workspace, verifies the staged role directories against `profile`,
-    /// and only then binds its writer lease through `producers`.
-    pub(crate) fn open(
-        workspace: &Path,
-        (profile, (outer, anchor, runtime)): (&ProfilePins, StagedRoles<'_>),
-        producers: Option<Arc<dyn StorageProducers>>,
-    ) -> std::result::Result<Self, StorageClosed> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = rustix::fs::open(workspace, flags, Mode::empty())
-            .map_err(|_| StorageClosed::Workspace)?;
-        let mount = mount_identity(&fd).ok_or(StorageClosed::Workspace)?;
-        let roles = HeldRoles::hold(fd.as_fd(), profile, outer, (anchor, runtime))
-            .map_err(|_| StorageClosed::Profile)?;
-        let producers = producers.ok_or(StorageClosed::AllocatorUnavailable)?;
-        let lease = producers
-            .writer_lease(mount)
-            .map_err(|_| StorageClosed::Incoherent)?;
-        if lease.0 == [0; 16] || lease.1 == [0; 32] || lease.2 == [0; 32] {
-            return Err(StorageClosed::Incoherent);
-        }
-        Ok(Self {
-            workspace: fd,
-            roles,
-            mount,
-            lease,
-            producers,
-        })
-    }
-
-    /// The storage-backed custody for the service composition: its ledger, settlement and the
-    /// live qualifier inputs over the producers' writer permit and plan.
-    pub(crate) fn compose(&self) -> Result<ServiceComposition> {
-        self.live_mount()?;
-        let p = &self.producers;
-        Ok(ServiceComposition {
-            ledger: Some(p.ledger()?),
-            storage: p.settlement()?,
-            qualifier: Some(QualifierInputs::from_custody(p.qualifier()?)),
-        })
-    }
-
-    fn probe(&self, bytes: u64, objects: u64) -> Result<()> {
-        self.live_mount()?;
-        self.producers.probe(bytes, objects)
-    }
-
-    /// Re-observes the held workspace and its role directories; drift refuses.
-    fn live_mount(&self) -> Result<[u8; 32]> {
-        let now = mount_identity(&self.workspace).context("workspace identity")?;
-        ensure!(now == self.mount, "workspace identity drifted");
-        self.roles
-            .recheck(self.workspace.as_fd())
-            .map_err(|closed| anyhow!("storage roles drifted: {closed:?}"))?;
-        Ok(now)
-    }
+/// Holds the workspace roles before asking the storage facade to qualify the producer set.
+pub(super) fn qualify_storage(
+    (profile, pins): (&ProfilePins, StageCustodyPins),
+    (anchor, runtime): (&str, Option<&str>),
+    producers: Option<HostStorageProducers>,
+) -> Result<InstalledStorageCustody, Closed> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let workspace =
+        rustix::fs::open(&pins.workspace_path, flags, Mode::empty()).map_err(|_| Closed::Roles)?;
+    let roles = HeldRoles::hold(
+        workspace.as_fd(),
+        profile,
+        &pins.outer_path,
+        (anchor, runtime),
+    )?;
+    InstalledStorageCustody::qualify(workspace, roles, pins, producers)
 }
 
 /// The F-3e profile values for `stage`, bound to this service invocation and host boot.
@@ -211,25 +96,10 @@ fn sealed_golden(
     }
 }
 
-/// Domain-separated identity of the held directory and its filesystem.
-fn mount_identity(fd: &OwnedFd) -> Option<[u8; 32]> {
-    let st = rustix::fs::fstat(fd).ok()?;
-    let fs = rustix::fs::fstatfs(fd).ok()?;
-    let is_dir = rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Directory;
-    is_dir.then(|| {
-        Sha256::new_with_prefix(b"arxcovo/linux-test/workspace-mount/v1\0")
-            .chain_update(st.st_dev.to_le_bytes())
-            .chain_update(st.st_ino.to_le_bytes())
-            .chain_update(fs.f_type.to_le_bytes())
-            .finalize()
-            .into()
-    })
-}
-
 /// Deployment facts of one authenticated stage generation and its held storage.
 pub(crate) struct StagedDeployment {
     stage: PrivateStage,
-    storage: InstalledStorage,
+    storage: InstalledStorageCustody,
     layout: Layout,
 }
 
@@ -237,7 +107,7 @@ impl StagedDeployment {
     pub(crate) fn new(
         layout: &Layout,
         stage: PrivateStage,
-        storage: InstalledStorage,
+        storage: InstalledStorageCustody,
     ) -> Result<Self> {
         layout.config().parent().context("config parent")?;
         Ok(Self {
@@ -245,6 +115,10 @@ impl StagedDeployment {
             storage,
             layout: layout.clone(),
         })
+    }
+
+    pub(super) fn custody(&self) -> &InstalledStorageCustody {
+        &self.storage
     }
 
     pub(crate) fn stage(&self) -> &PrivateStage {
@@ -275,9 +149,11 @@ impl StagedDeployment {
             .and_then(|n| u32::try_from(n.get()).ok());
         let ram = mem_available().ok();
         let quota = self.stage.storage().0;
-        let free = rustix::fs::fstatvfs(self.storage.workspace.as_fd())
+        let free = self
+            .storage
+            .workspace_observation()
             .ok()
-            .and_then(|v| v.f_bavail.checked_mul(v.f_frsize));
+            .and_then(|(_, free)| free);
         observe(resources, cpus, ram, free, quota)
     }
 }
@@ -370,7 +246,10 @@ impl DeploymentFacts for StagedDeployment {
         self.verify_preimage()?;
         let (_, transaction_id, deployment_id, _, candidate_digest, _, _) =
             self.stage.preparation();
-        let (writer_epoch, writer_identity, endpoint_identity) = self.storage.lease;
+        let (storage_mount_identity, _) = self.storage.workspace_observation()?;
+        let endpoint_identity = self.storage.endpoint_identity()?;
+        let writer_identity = self.storage.writer_identity().unwrap_or_default();
+        let writer_epoch = self.storage.writer_epoch_id().unwrap_or_default();
         let (_, generation) = self.stage.host();
         Ok(DeploymentRecord {
             transaction_id,
@@ -380,7 +259,7 @@ impl DeploymentFacts for StagedDeployment {
             source_revision: source,
             enrollment_generation: generation,
             asset_generation: self.stage.asset_generation(),
-            storage_mount_identity: self.storage.live_mount()?,
+            storage_mount_identity,
             writer_identity,
             endpoint_identity,
             public_preimage_digest: selection_preimage_digest(None),
@@ -441,7 +320,15 @@ impl DeploymentFacts for StagedDeployment {
         let (recipe, template, _, _) = self.stage.golden();
         let (resources, claim) = self.workload();
         Ok(Some(GoldenPublication {
-            template: sealed_golden(template, recipe, self.stage.golden_media(), claim),
+            template: sealed_golden(
+                template,
+                recipe,
+                {
+                    let [disk, vars] = self.stage.golden_media();
+                    (disk.sha256, vars.sha256)
+                },
+                claim,
+            ),
             host: self.host_observation(),
             resources,
         }))

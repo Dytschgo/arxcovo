@@ -11,7 +11,10 @@
 //! receipt.
 #![forbid(unsafe_code)]
 
-use super::effects::owner_authority::contract::{INNER_CEILING, QuotaLimits};
+use super::{
+    effects::owner_authority::contract::{INNER_CEILING, QuotaLimits},
+    installed::no_open_attempt,
+};
 use crate::{
     store::vm::{
         VmStore,
@@ -104,7 +107,14 @@ pub(in crate::vm::linux_storage) struct ProbeStorage<'a, C> {
 
 impl<'a, C: WriterCustody> ProbeStorage<'a, C> {
     fn acquire(&self) -> Option<StorageWriter<'a, C::Guard>> {
-        StorageWriter::acquire(self.store, self.enrollment, self.held, self.custody).ok()
+        StorageWriter::acquire_gated(
+            self.store,
+            self.enrollment,
+            self.held,
+            self.custody,
+            no_open_attempt,
+        )
+        .ok()
     }
 }
 

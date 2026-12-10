@@ -190,6 +190,10 @@ impl<'a> StorageFactory<'a> {
         Ok(headroom)
     }
 
+    pub(in crate::vm::linux_storage) fn metadata_observer(&self) -> &InstalledMetadataObserver<'_> {
+        &self.observer
+    }
+
     /// Construct the authority for admission (`None`) or one exact reserved
     /// allocation. Every call rebuilds the borrowed roles from pinned inputs.
     pub(in crate::vm::linux_storage) fn authority(
@@ -447,10 +451,17 @@ pub(in crate::vm::linux_storage) fn parse_superblock(
     Ok(Superblock { uuid, features })
 }
 
+mod custody;
+pub(in crate::vm::linux_storage) use custody::no_open_attempt;
 mod roles;
-#[cfg(test)]
-pub(crate) use roles::live_pins;
+
+pub(crate) use custody::{
+    BackingPins, DirectoryPins, HostStorageProducers, InstalledStorageCustody, OuterPins,
+    ProbePins, StageCustodyPins, TrimPins,
+};
 pub(crate) use roles::{HeldRoles, ProfilePins};
+#[cfg(test)]
+pub(crate) use {custody::test_custody_pins, roles::live_pins};
 
 #[cfg(test)]
 #[path = "installed/tests.rs"]

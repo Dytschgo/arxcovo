@@ -171,9 +171,8 @@ fn budget(by: TokioInstant) -> u64 {
 pub(crate) struct ActorBackendProxy {
     rpc: Arc<dyn ActorRpc>,
     issuer: Arc<dyn GrantIssuer>,
-    journal: Arc<dyn JournalServer>,
-    ledger: Arc<dyn LedgerView>,
-    storage: Arc<dyn StorageSettlement>,
+    journal: std::sync::OnceLock<(Arc<dyn JournalServer>, Arc<dyn LedgerView>)>,
+    storage: Option<Arc<dyn StorageSettlement>>,
     clock: Arc<PairedClock>,
     live: Arc<Mutex<HashMap<BootIdentity, watch::Sender<()>>>>,
 }
@@ -181,34 +180,62 @@ pub(crate) struct ActorBackendProxy {
 impl ActorBackendProxy {
     /// `journal` and `ledger` are the service's own journal server and ledger view for this
     /// session; `storage` is its storage custody.
+    #[cfg(test)]
     pub(crate) fn new(
         rpc: Arc<dyn ActorRpc>,
         issuer: Arc<dyn GrantIssuer>,
-        (journal, ledger): (Arc<dyn JournalServer>, Arc<dyn LedgerView>),
+        journal: (Arc<dyn JournalServer>, Arc<dyn LedgerView>),
         storage: Arc<dyn StorageSettlement>,
+        clock: Arc<PairedClock>,
+    ) -> Self {
+        Self {
+            journal: journal.into(),
+            storage: Some(storage),
+            ..Self::pre_route(rpc, issuer, clock)
+        }
+    }
+
+    /// P0 proxy. Guest work stays closed until the service installs a ledger.
+    pub(crate) fn pre_route(
+        rpc: Arc<dyn ActorRpc>,
+        issuer: Arc<dyn GrantIssuer>,
         clock: Arc<PairedClock>,
     ) -> Self {
         Self {
             rpc,
             issuer,
-            journal,
-            ledger,
-            storage,
+            journal: std::sync::OnceLock::new(),
+            storage: None,
             clock,
             live: Arc::default(),
         }
     }
 
+    pub(crate) fn bind_route_journal(
+        &self,
+        journal: (Arc<dyn JournalServer>, Arc<dyn LedgerView>),
+    ) -> anyhow::Result<()> {
+        self.journal
+            .set(journal)
+            .map_err(|_| anyhow::anyhow!("route journal already bound"))
+    }
+
+    pub(crate) fn custody_bound(&self) -> bool {
+        self.journal.get().is_some() && self.storage.is_some()
+    }
+
     /// Release evidence for `boot`, minted only from the service ledger's closed record.
     fn released(&self, boot: BootIdentity) -> Option<ReleaseEvidence> {
-        let closed = self.ledger.closed(&boot);
+        let closed = self.journal.get()?.1.closed(&boot);
         let ev = ReleaseEvidence::verified(boot, closed, closed)?;
         self.forget(&boot);
         Some(ev)
     }
 
     async fn call(&self, call: GuestCall, scope: Scope, timeout: Duration) -> Option<GuestReply> {
-        let (rpc, journal) = (Arc::clone(&self.rpc), Arc::clone(&self.journal));
+        self.storage.as_ref()?;
+        let rpc = Arc::clone(&self.rpc);
+        let journal = Arc::clone(&self.journal.get()?.0);
         let body = serde_json::to_vec(&call).ok()?;
         let verb = call.verb();
         let joined = tokio::task::spawn_blocking(move || {
@@ -234,6 +261,8 @@ impl ActorBackendProxy {
         by: TokioInstant,
         kind: u8,
     ) -> Option<Vec<u8>> {
+        self.storage.as_ref()?;
+        self.journal.get()?;
         let now = self.clock.sample().ok()?.release().monotonic_ms;
         let deadline_ms = now.checked_add(budget(by))?;
         let mut issued = None;
@@ -375,7 +404,7 @@ impl LiveBackendPort for ActorBackendProxy {
             };
             (frame.len() <= 2 * READY_FRAME_MAX).then_some(())?;
             let witness = challenge.verify(&hex::decode(frame).ok()?)?;
-            self.ledger.running(&boot).then_some(witness)
+            self.journal.get()?.1.running(&boot).then_some(witness)
         })
     }
 
@@ -446,7 +475,10 @@ impl LiveBackendPort for ActorBackendProxy {
             let GuestReply::Disposed = reply.await? else {
                 return None;
             };
-            let (gone, settled) = self.storage.settled(&offline);
+            let (gone, settled) = self
+                .storage
+                .as_ref()
+                .map_or((false, false), |s| s.settled(&offline));
             StorageRelease::verified(vm, gone, settled)
         })
     }

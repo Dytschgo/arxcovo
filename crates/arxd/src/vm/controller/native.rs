@@ -13,10 +13,7 @@ use crate::store::{
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) enum OwnedStop {
@@ -79,10 +76,6 @@ impl<C: Clock> VmController<C> {
                     && Self::bound_native_workspace(db, generation).is_ok()
             }))
         })
-    }
-
-    pub(crate) fn share_native_store(&self) -> Arc<VmStore> {
-        self.store.clone()
     }
 
     /// Read-only replay lookup for occupied-slot or already-known replay

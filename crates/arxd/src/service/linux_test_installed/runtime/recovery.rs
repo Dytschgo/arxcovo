@@ -228,9 +228,10 @@ fn owned_of(record: &ScopedVmRecord) -> OwnedTestVm {
 impl InstalledTestRuntime {
     /// Post-open reconciliation of Enroll/Expire rows, still-unresolved runs and live VM rows.
     /// Returns whether any custody stays unresolved; spawns nothing.
-    pub(super) fn reconcile_startup(&self) -> Result<bool> {
+    pub(super) fn reconcile_startup(&self) -> Result<(bool, Vec<OwnedTestVm>)> {
         let now_ms = self.now_ms();
         let mut unresolved = false;
+        let mut reap = Vec::new();
         let resumed: Vec<_> = self
             .resume
             .lock()
@@ -245,14 +246,14 @@ impl InstalledTestRuntime {
                 OutboxKind::Start | OutboxKind::Stop if resumed.contains(&entry.operation_id) => {}
                 OutboxKind::Start | OutboxKind::Stop | OutboxKind::Expire => {
                     unresolved = true;
-                    let _ = self.sessions.reap(owned, now_ms);
+                    reap.push(owned);
                 }
             }
         }
         for record in self.controller.installed_live_vms(&self.scope)? {
-            unresolved |= self.reconcile_live_vm_row(&record, now_ms)?;
+            unresolved |= self.reconcile_live_vm_row(&record, now_ms, &mut reap)?;
         }
-        Ok(unresolved)
+        Ok((unresolved, reap))
     }
 
     /// Re-enroll a published clone whose Enroll intent survived a crash; `false` if unresolved.
@@ -280,7 +281,12 @@ impl InstalledTestRuntime {
         Ok(false)
     }
 
-    fn reconcile_live_vm_row(&self, record: &ScopedVmRecord, now_ms: i64) -> Result<bool> {
+    fn reconcile_live_vm_row(
+        &self,
+        record: &ScopedVmRecord,
+        now_ms: i64,
+        reap: &mut Vec<OwnedTestVm>,
+    ) -> Result<bool> {
         let owned = owned_of(record);
         match self.sessions.observe_optional(owned) {
             Ok(Some(LiveObservation::Stopped(release))) => {
@@ -297,7 +303,7 @@ impl InstalledTestRuntime {
                 | LiveObservation::Starting(_)
                 | LiveObservation::Stopping(_),
             )) => {
-                let _ = self.sessions.reap(owned, now_ms);
+                reap.push(owned);
                 Ok(true)
             }
             Ok(Some(LiveObservation::Cleaned(receipt)))

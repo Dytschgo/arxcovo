@@ -8,6 +8,7 @@ mod clock_fence;
 mod clone_grant;
 mod delivery;
 mod drain;
+mod open;
 mod recovery;
 
 #[cfg(test)]
@@ -48,12 +49,12 @@ use crate::{
         },
         linux_committed::proof::CommittedClone,
         linux_test::BootEpoch,
-        new_id, open_custody_sqlite,
+        new_id,
     },
     vm::{
         Clock, ClockReading, DiskClaim, FailureReason, HostObservation, Id,
         InstalledCreateAdmission, InstalledCreatePlan, InstalledCreateRequest, MAX_UTC_MS,
-        OperationStatus, Refusal, RequestId, Resources, Status, VmController, VmPolicy, VmStatus,
+        OperationStatus, Refusal, RequestId, Resources, Status, VmController, VmStatus,
     },
 };
 use anyhow::{Result, ensure};
@@ -246,7 +247,7 @@ pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
         plan: &InstalledCreatePlan,
         authorize: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> BoxFuture<'_, std::result::Result<PreparedCloneCustody, CloneEffectFailure>>;
-    /// Grant-held preparation (alignment §4.6): `grants` issues one exact Clone grant per
+    /// Grant-held preparation (alignment Ã‚Â§4.6): `grants` issues one exact Clone grant per
     /// guarded edge under the held release guard. Native storage holds each returned token
     /// through that edge's syscall (`begin_admitted_preparation`); the default adapts a
     /// boolean-only port by acquiring and checking a fresh grant at each edge.
@@ -289,6 +290,16 @@ pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
     fn bind_store(&self, _: &VmController<InstalledClock>, _: &InstalledScope) -> Result<()> {
         Ok(())
     }
+    /// Whether the runtime can qualify or recover live work. Fixture backends are ready on open.
+    fn custody_ready(&self) -> bool {
+        true
+    }
+
+    /// P2: binds the actor route after the existing VM store and storage writer are bound.
+    fn bind_route(&self, _: &VmController<InstalledClock>, _: &InstalledScope) -> Result<()> {
+        Ok(())
+    }
+
     /// Deterministic test barrier inside real runtime, worker and handler paths.
     #[cfg(test)]
     fn barrier(&self, _point: &'static str) {}
@@ -377,6 +388,7 @@ pub(crate) struct InstalledTestRuntime {
     qualify_serial: Arc<tokio::sync::Mutex<()>>,
     preimage_enrollment: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
     resume: Mutex<Vec<delivery::RunKey>>,
+    startup_reaps: Mutex<Vec<OwnedTestVm>>,
 }
 
 fn ensure_private_dir(path: &Path) -> Result<()> {
@@ -410,105 +422,23 @@ fn enrollment_input(
 }
 
 impl InstalledTestRuntime {
-    /// Open the installed Linux TEST runtime under `<state_root>/linux-test/`. Reconciles any
-    /// durable Start boot intent against the held live journal BEFORE generic VM recovery.
-    /// Spawns nothing until `start_background` runs AFTER ownership is registered.
-    pub(crate) fn open(
-        state_root: &Path,
-        selection: Arc<InstalledLinuxSelection>,
-        effects: Arc<dyn InstalledTestEffects>,
-        runtime_handle: tokio::runtime::Handle,
-    ) -> Result<Arc<Self>> {
-        // A failed or latched paired clock refuses before any TEST directory or store exists.
-        if let Some(clock) = effects.paired_clock() {
-            clock.sample()?;
-        }
-        let root: PathBuf = state_root.join("linux-test");
-        let vm_dir = root.join("vm");
-        ensure_private_dir(&root)?;
-        ensure_private_dir(&vm_dir)?;
-
-        let release = Arc::new(ReleaseGate::open(&root)?);
-        let grants = match effects.grant_registry() {
-            Some(session) => session,
-            None => Arc::new(GrantRegistry::new(1).ok_or_else(|| anyhow::anyhow!("epoch"))?),
-        };
-        // A journal created by this open cannot prove that an earlier submission is absent.
-        let live_existed = root.join("live.sqlite3").try_exists()?;
-        let (live_db, live_custody) = open_custody_sqlite(&root, "live")?;
-        let sessions = SessionController::open(
-            DynLiveBackend(effects.live_backend()),
-            runtime_handle.clone(),
-            live_db,
-        )?;
-        let witnesses = effects.witnesses();
-        let binding = effects.enrollment_binding();
-        let input = enrollment_input(&witnesses, binding);
-        let startup = recovery::StartupReconciler::new(&sessions, live_existed, &input);
-        let controller = Arc::new(VmController::open_with_pre_recovery(
-            &vm_dir,
-            VmPolicy::default(),
-            InstalledClock(effects.clone()),
-            |db, now| startup.reconcile(db, now),
-        )?);
-        if let Some(clock) = effects.paired_clock() {
-            let fence = VmController::installed_fence_hook(&controller);
-            let (release, grants) = (Arc::downgrade(&release), Arc::downgrade(&grants));
-            clock.on_failure(Box::new(move || {
-                fence();
-                release.upgrade().iter().for_each(|r| r.close_immediately());
-                grants.upgrade().iter().for_each(|g| g.close());
-            }));
-        }
-        let pre_unresolved = startup.unresolved();
-        let resume = Mutex::new(startup.take_resume());
-        let host_id = controller.foreground_host_id()?;
-        let scope = controller.installed_ensure_enrollment(&input)?;
-
-        #[cfg(test)]
-        effects.on_store_open(&controller, &scope);
-        effects.bind_store(&controller, &scope)?;
-
-        let mut secret = [0u8; 32];
-        getrandom::fill(&mut secret).map_err(|_| anyhow::anyhow!("cursor key unavailable"))?;
-        let preimage_enrollment = selection.snapshot().enrollment;
-        let instance = Arc::new(Self {
-            selection,
-            scope,
-            controller,
-            sessions,
-            release,
-            grants,
-            effects,
-            host_id,
-            cursor_key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
-            root,
-            vm_dir,
-            live_custody,
-            shutdown: Shutdown::default(),
-            stopped: AtomicBool::new(false),
-            background_started: AtomicBool::new(false),
-            jobs: drain::Jobs::new(runtime_handle),
-            inverse_lock: tokio::sync::Mutex::new(()),
-            qualify_serial: Arc::default(),
-            preimage_enrollment,
-            resume,
-        });
-        if instance.reconcile_startup()? || pre_unresolved {
-            // Spawn-free: a latched inverse is scheduled by `start_background` after registration.
-            instance.latch_unresolved();
-        }
-        Ok(instance)
-    }
-
     /// Start the dedicated internal TTL expiry scheduler, the passive witness/expiry observer
     /// and projection of already dispatched runs. Must run ONLY AFTER the caller has
     /// registered `Arc<Self>` so cancelled startup can never leak an orphan background task.
     pub(crate) fn start_background(self: &Arc<Self>) {
         if self.stopped.load(Ordering::SeqCst)
+            || !self.effects.custody_ready()
             || self.background_started.swap(true, Ordering::SeqCst)
         {
             return;
+        }
+        let reap = self
+            .startup_reaps
+            .lock()
+            .map(|mut reap| std::mem::take(&mut *reap))
+            .unwrap_or_default();
+        for vm in reap {
+            let _ = self.sessions.reap(vm, self.now_ms());
         }
         self.resume_dispatched_runs();
         if let Some(pending) = self.release.pending_inverse() {
@@ -910,7 +840,9 @@ impl InstalledTestRuntime {
     }
 
     async fn run_qualify(self: &Arc<Self>, peer: &ControlPeerBinding) -> ControlOutcome {
-        if self.selection.snapshot().incarnation != peer.incarnation {
+        if !self.effects.custody_ready()
+            || self.selection.snapshot().incarnation != peer.incarnation
+        {
             return ControlOutcome::Refused;
         }
         // A concurrent qualify refuses; the permit spans reservation, both producers and commit.

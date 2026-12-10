@@ -1,19 +1,11 @@
-//! Native installed TEST effects: the service-side composition over one authenticated actor
-//! session. `open` acquires everything fallibly, in an order whose first unavailable
-//! dependency refuses before any socket, record or grant exists. Production composes only from
-//! the authenticated private stage ([`compose`]): its deployment facts, workload pins and the
-//! installed storage lease, whose absent external producers close TEST. The service ledger,
-//! storage settlement and qualifier inputs come from that storage custody
-//! ([`ServiceComposition`]); the leaf registry is per session, keyed to the kernel-observed
-//! actor pid; guest grants are minted only from the held release guards (`grants::armed`) and
-//! renewed by a heartbeat on the control lane. `live_backend` returns the one cached `Arc` of the
-//! actor proxy; the sealed golden binds once the private VM ledger opens (`bind_store`);
-//! witnesses are re-acquired per call and fall back only to the last good acquired set with
-//! `custody_intact` cleared, never to a sentinel. Every Linux/KVM/cgroup2/pidfd/`SO_PEERCRED`/QMP
-//! path behind it is **unverified on real hardware**.
+//! Service-side effects for the staged TEST composition. P0 acquires the
+//! admission witness, P1 binds the catalog and writer, and P2 accepts the actor.
+//! Linux runtime paths are **unverified on real hardware**.
 #![forbid(unsafe_code)]
 
+mod actor_slot;
 mod compose;
+use compose::StagedRoute;
 mod deployment;
 
 pub(crate) use compose::{open_native_effects, open_staged_effects, stage_peer};
@@ -48,8 +40,8 @@ use crate::{
         DiskClaim, FailureReason, HostObservation, Id, InstalledCreatePlan, Resources,
         VmController,
         linux_installed::{
-            ActorBackendProxy, ActorRpc, CatalogBinding, QualifierInputs, ServiceLedger,
-            StorageSettlement, qualify_installed,
+            ActorBackendProxy, ActorRpc, CatalogBinding, QualifierCustody, QualifierInputs,
+            qualify_installed,
         },
     },
 };
@@ -66,14 +58,6 @@ use std::{
 
 const QUALIFY_BUDGET: Duration = Duration::from_mins(2);
 
-/// The service-owned custody the route is composed with: its guest ledger and ledger authority,
-/// its storage settlement and its qualifier journal permit and plan.
-pub(crate) struct ServiceComposition {
-    pub(crate) ledger: Option<ServiceLedger>,
-    pub(crate) storage: Arc<dyn StorageSettlement>,
-    pub(crate) qualifier: Option<QualifierInputs>,
-}
-
 /// The enrolled session, its grant registry and the heartbeat's stop flag.
 type SessionParts = (Arc<ActorSession>, Arc<GrantRegistry>, Arc<AtomicBool>);
 
@@ -84,7 +68,8 @@ pub(crate) struct NativeInstalledEffects {
     enrollment: Arc<ValidatedLinuxTestVmEnrollment>,
     clock: Arc<PairedClock>,
     rpc: Arc<dyn ActorRpc>,
-    session: Option<SessionParts>,
+    session: OnceLock<SessionParts>,
+    route: Option<StagedRoute>,
     golden: GoldenPins,
     catalog: OnceLock<CatalogBinding>,
     deployment: Arc<dyn DeploymentFacts>,
@@ -92,7 +77,7 @@ pub(crate) struct NativeInstalledEffects {
     last_good: Mutex<LiveWitnesses>,
     live: Arc<ActorBackendProxy>,
     qualifier_dir: PathBuf,
-    qualifier: Mutex<Option<QualifierInputs>>,
+    qualifier: Mutex<Option<Arc<dyn QualifierCustody>>>,
 }
 
 impl NativeInstalledEffects {
@@ -127,7 +112,8 @@ impl NativeInstalledEffects {
             enrollment,
             clock,
             rpc,
-            session: None,
+            session: OnceLock::new(),
+            route: None,
             golden,
             catalog: bound,
             deployment,
@@ -155,6 +141,10 @@ impl NativeInstalledEffects {
     /// Release and qualification witnesses also require the sealed golden read back.
     fn acquire_bound(&self, phase: Phase) -> Result<LiveWitnesses> {
         ensure!(self.catalog.get().is_some(), "sealed golden not bound");
+        ensure!(
+            self.live.custody_bound(),
+            "guest ledger or storage settlement unavailable"
+        );
         self.acquire(phase)
     }
 }
@@ -163,7 +153,7 @@ impl Drop for NativeInstalledEffects {
     /// Retirement: stop the heartbeat, close the registry, revoke the actor epoch and account
     /// its ACK.
     fn drop(&mut self) {
-        if let Some((session, grants, stop)) = &self.session {
+        if let Some((session, grants, stop)) = self.session.get() {
             stop.store(true, Ordering::SeqCst);
             let _ = session.revoke(grants);
         }
@@ -223,7 +213,7 @@ impl InstalledTestEffects for NativeInstalledEffects {
     }
 
     fn grant_registry(&self) -> Option<Arc<GrantRegistry>> {
-        self.session.as_ref().map(|(_, grants, _)| grants.clone())
+        self.session.get().map(|(_, grants, _)| grants.clone())
     }
 
     /// Reads the sealed golden back from the private VM ledger against the staged pins, through
@@ -249,15 +239,34 @@ impl InstalledTestEffects for NativeInstalledEffects {
         );
         if let Some(bound) = self.catalog.get() {
             ensure!(bound == &binding, "sealed golden changed");
-            return Ok(());
+        } else {
+            let _ = self.catalog.set(binding);
         }
-        let _ = self.catalog.set(binding);
+        if let Some(route) = &self.route {
+            route
+                .deployment
+                .custody()
+                .bind_store(controller.share_native_store())?;
+        }
         Ok(())
     }
 
-    /// Physical clone preparation runs only through granted F-3e storage custody, which the
-    /// private stage does not yet pin (no storage profile or role descriptors): until it does,
-    /// every native clone refuses with nothing allocated.
+    fn custody_ready(&self) -> bool {
+        self.live.custody_bound()
+    }
+
+    fn bind_route(&self, _: &VmController<InstalledClock>, _: &InstalledScope) -> Result<()> {
+        if let Some(route) = &self.route {
+            let parts = route.accept(self)?;
+            // Refuse guest work until P3 supplies the ledger and qualifier inputs.
+            self.session
+                .set(parts)
+                .map_err(|_| anyhow::anyhow!("actor route already bound"))?;
+        }
+        Ok(())
+    }
+
+    /// Native clone effects require the store-backed storage grant and attested guest ledger.
     fn prepare_clone(
         &self,
         _: &InstalledCreatePlan,
@@ -293,7 +302,8 @@ impl InstalledTestEffects for NativeInstalledEffects {
             .qualifier
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+            .clone()
+            .map(QualifierInputs::from_custody);
         Box::pin(async move {
             let before = checked?;
             let preparation = self.deployment.preparation()?;

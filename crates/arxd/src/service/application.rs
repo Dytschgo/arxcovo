@@ -580,8 +580,11 @@ impl<H: Hooks> Application for ServiceApplication<H> {
             );
             // Registered on `self` before any open, so shutdown drains whatever opens.
             self.linux_test_control = Some(entry.clone());
-            if let Some(effects) = self.hooks.linux_test_effects(&layout, enrollment)
-                && entry.open_runtime(effects).await.is_err()
+            let (hooks, layout) = (self.hooks.clone(), layout.clone());
+            if entry
+                .open_runtime(move || hooks.linux_test_effects(&layout, enrollment))
+                .await
+                .is_err()
             {
                 // Alignment §4.4: an enabled-selection store failure closes TEST only; the
                 // ordinary service keeps its four tools and records the category alone.

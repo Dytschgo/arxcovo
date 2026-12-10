@@ -1,19 +1,5 @@
-//! Production composition of the native installed TEST effects (F-3f; spec §2).
-//!
-//! The only production source is the authenticated private stage for this manager invocation
-//! and host boot. Its presence starts no work: [`stage_peer`] reads it read-only after the
-//! kernel peer credentials and pins its digest at `ACK`, and only an explicit qualify calls
-//! [`open_staged_effects`], which refuses a stage exchanged after `ACK`. Composition then holds
-//! the enrolled workspace and binds the installed writer lease *before* any socket, record or
-//! grant exists, after its held storage role directories match the staged storage profile.
-//! arxd ships no enrolled allocator-snapshot / read-only quota-observer producer
-//! (an external, reviewed package artifact enrolled by the private installer), so today the
-//! storage lease refuses with `AllocatorUnavailable` and TEST stays closed, with no fallback.
-//!
-//! Past storage, the actor route binds under `/run/arxcovo/installed`, the session's own grant
-//! registry backs the release (its epoch is the one the actor's fence accepts) and guest Start
-//! and Stop grants are minted only by [`ArmedIssuer`] inside a guarded delivery. Every
-//! Linux/KVM/cgroup2/pidfd/`SO_PEERCRED` path here is **unverified on real hardware**.
+//! Staged TEST composition. P0 qualifies storage, P1 binds its writer, and P2
+//! accepts the authenticated actor. Linux paths are **unverified on real hardware**.
 #![forbid(unsafe_code)]
 
 use super::{
@@ -25,8 +11,9 @@ use super::{
         runtime::InstalledTestEffects,
         witness::{self, DeploymentFacts, Phase, WitnessSources},
     },
-    NativeInstalledEffects, ServiceComposition,
-    deployment::{InstalledStorage, StagedDeployment, profile_pins},
+    NativeInstalledEffects, SessionParts,
+    actor_slot::ActorSlot,
+    deployment::{StagedDeployment, profile_pins, qualify_storage},
 };
 use crate::{
     mcp::vm::linux_test_run::BootIdentity,
@@ -35,16 +22,19 @@ use crate::{
         linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
         native::{PrivateStage, read_private_stage},
     },
-    vm::linux_installed::{
-        ActorBackendProxy, ActorRpc, GrantIssuer, LeafRegistry, guest_journal_server,
+    vm::{
+        linux_installed::{
+            ActorBackendProxy, ActorRpc, GrantIssuer, LeafRegistry, guest_journal_server,
+        },
+        linux_storage::native::installed::HostStorageProducers,
     },
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::Path,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, atomic::AtomicBool},
 };
 
 const RUN_BASE: &str = "/run/arxcovo";
@@ -117,17 +107,16 @@ pub(crate) fn open_native_effects(
 
 fn compose(layout: &Layout, stage: PrivateStage) -> Result<Arc<dyn InstalledTestEffects>> {
     let enrollment = Arc::clone(stage.candidate());
-    let (test_root, _) = enrollment.paths();
     let pins = profile_pins(&stage)?;
-    let (outer, anchor, runtime) = stage.storage_roles();
-    // The staged roles are verified first; no enrolled storage producer set ships with arxd,
-    // so the lease then refuses here.
-    let roles = (Path::new(outer), anchor, runtime);
-    let storage = InstalledStorage::open(Path::new(test_root), (&pins, roles), None)
-        .map_err(|closed| anyhow!("installed storage custody closed: {closed:?}"))?;
-    let composition = storage.compose()?;
+    let (_, anchor, runtime) = stage.storage_roles();
+    let storage = qualify_storage(
+        (&pins, stage.custody_pins()),
+        (anchor, runtime),
+        HostStorageProducers::stock(),
+    )
+    .map_err(|closed| anyhow!("installed storage custody closed: {closed:?}"))?;
     let deployment = Arc::new(StagedDeployment::new(layout, stage, storage)?);
-    let effects = NativeInstalledEffects::open(layout, enrollment, deployment, composition)?;
+    let effects = NativeInstalledEffects::open(layout, enrollment, deployment)?;
     Ok(Arc::new(effects))
 }
 
@@ -149,23 +138,59 @@ fn service_record(invocation: [u8; 16]) -> Result<super::super::actor::RecordInv
     })
 }
 
+/// The stage deployment and actor slot shared by P0, P1 and P2.
+pub(super) struct StagedRoute {
+    pub(super) deployment: Arc<StagedDeployment>,
+    slot: Arc<ActorSlot>,
+}
+
 impl NativeInstalledEffects {
-    /// Acquires the route over the composed storage custody, in an order whose first
-    /// unavailable dependency refuses before the next exists.
     fn open(
         layout: &Layout,
         enrollment: Arc<ValidatedLinuxTestVmEnrollment>,
         deployment: Arc<StagedDeployment>,
-        composition: ServiceComposition,
     ) -> Result<Self> {
         let clock = Arc::new(PairedClock::open(Box::new(KernelClock))?);
-        let d = deployment.current()?;
-        let (installation, _) = deployment.stage().host();
+        let slot = Arc::new(ActorSlot::default());
+        let rpc: Arc<dyn ActorRpc> = slot.clone();
         let golden_generation = deployment.golden()?.1;
+        let first = witness::acquire(
+            Phase::Admission,
+            &WitnessSources {
+                clock: &clock,
+                actor: &*rpc,
+                enrollment: &enrollment,
+                golden_generation,
+                deployment: &*deployment,
+            },
+        )?;
+        let live = Arc::new(ActorBackendProxy::pre_route(
+            Arc::clone(&rpc),
+            Arc::new(ArmedIssuer),
+            Arc::clone(&clock),
+        ));
+        let facts: Arc<dyn DeploymentFacts> = deployment.clone();
+        let mut effects = Self::with_parts((enrollment, clock, rpc), None, facts, live, first)?;
+        effects.route = Some(StagedRoute { deployment, slot });
+        effects.qualifier_dir = layout.state().join("linux-test-qualifier");
+        Ok(effects)
+    }
+}
+
+impl StagedRoute {
+    pub(super) fn accept(&self, effects: &NativeInstalledEffects) -> Result<SessionParts> {
+        let d = self.deployment.current()?;
+        ensure!(
+            d.writer_epoch != [0; 16],
+            "storage writer must bind before the actor route"
+        );
+        ensure!(effects.session.get().is_none(), "actor route already bound");
+        let enrollment = &effects.enrollment;
+        let (installation, _) = self.deployment.stage().host();
         let boot = witness::host_boot_id()?;
         let cfg = RouteConfig {
             owner: (enrollment.uid(), enrollment.primary_gid()),
-            unit_cgroup: d.actor_unit.clone(),
+            unit_cgroup: d.actor_unit,
             installation,
             boot,
             principal: enrollment.principal().to_owned(),
@@ -188,38 +213,21 @@ impl NativeInstalledEffects {
             Path::new(RUN_BASE),
             cfg,
             Arc::new(KernelProbe),
-            Arc::clone(&clock),
+            Arc::clone(&effects.clock),
         )?;
         let session = Arc::new(route.accept()?);
+        self.slot.bind(session.clone())?;
         let grants = Arc::new(GrantRegistry::new(session.epoch()).context("grant epoch")?);
-        let rpc: Arc<dyn ActorRpc> = session.clone();
-        let leaves = Arc::new(LeafRegistry::new(session.actor_pid()));
-        let journal = guest_journal_server(session.invocation(), boot, composition.ledger, leaves);
-        let live = Arc::new(ActorBackendProxy::new(
-            Arc::clone(&rpc),
-            Arc::new(ArmedIssuer),
-            journal,
-            composition.storage,
-            Arc::clone(&clock),
-        ));
-        let first = witness::acquire(
-            Phase::Admission,
-            &WitnessSources {
-                clock: &clock,
-                actor: &*rpc,
-                enrollment: &enrollment,
-                golden_generation,
-                deployment: &*deployment,
-            },
-        )?;
-        let deployment: Arc<dyn DeploymentFacts> = deployment;
-        let mut effects =
-            Self::with_parts((enrollment, clock, rpc), None, deployment, live, first)?;
         let stop = Arc::new(AtomicBool::new(false));
+        // Step 3c-2 supplies the attested ledger. This server refuses every nested request.
+        let leaves = Arc::new(LeafRegistry::new(session.actor_pid()));
+        effects.live.bind_route_journal(guest_journal_server(
+            session.invocation(),
+            boot,
+            None,
+            leaves,
+        ))?;
         session.spawn_heartbeat(Arc::clone(&grants), Arc::clone(&stop))?;
-        effects.session = Some((session, grants, stop));
-        effects.qualifier_dir = layout.state().join("linux-test-qualifier");
-        effects.qualifier = Mutex::new(composition.qualifier);
-        Ok(effects)
+        Ok((session, grants, stop))
     }
 }

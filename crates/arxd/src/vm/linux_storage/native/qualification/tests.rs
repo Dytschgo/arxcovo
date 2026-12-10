@@ -79,6 +79,7 @@ fn reserved(f: &Fixture) -> ProbePlan {
 }
 
 fn probe(f: &Fixture, plan: &ProbePlan, supervisor: &Supervisor<'_>) -> Result<Lh03, ProbeFailure> {
+    crate::vm::linux_test_admission::native::ledger::GuestLedger::open_private(f.store()).unwrap();
     let custody = &f.model;
     let storage = ProbeStorage {
         store: f.store(),
