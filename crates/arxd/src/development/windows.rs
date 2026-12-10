@@ -111,16 +111,21 @@ use super::{
 };
 #[cfg(test)]
 use crate::win32::last_error;
-use crate::win32::{current_process, current_process_token, owned};
+use crate::win32::{
+    Attributes, SidRef, create_file, current_process, current_process_token, is_well_known_sid,
+    owned, process_token, sid_bytes, terminate_job,
+};
 #[cfg(test)]
 use std::mem::zeroed;
 use std::{
     ffi::c_void,
+    fs::File,
+    io::Read,
     mem::{offset_of, size_of},
     os::windows::{
         ffi::OsStrExt,
         fs::OpenOptionsExt,
-        io::{AsRawHandle, OwnedHandle},
+        io::{AsHandle, AsRawHandle, OwnedHandle},
     },
     ptr::{null, null_mut},
     time::{Duration, Instant},
@@ -128,18 +133,18 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, ERROR_BROKEN_PIPE, GENERIC_READ, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
-        INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::{
-        GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
-        IsWellKnownSid, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_GROUPS,
-        TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenElevation,
-        TokenGroups, TokenIntegrityLevel, TokenSessionId, TokenUser, WinBuiltinAdministratorsSid,
-        WinLocalServiceSid, WinLocalSystemSid, WinNetworkServiceSid, WinServiceSid,
+        GetTokenInformation, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES,
+        TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+        TOKEN_USER, TokenElevation, TokenGroups, TokenIntegrityLevel, TokenSessionId, TokenUser,
+        WinBuiltinAdministratorsSid, WinLocalServiceSid, WinLocalSystemSid, WinNetworkServiceSid,
+        WinServiceSid,
     },
     Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     },
     System::{
         JobObjects::{
@@ -149,15 +154,15 @@ use windows_sys::Win32::{
             JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_BASIC_UI_RESTRICTIONS,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
             JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
-            QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+            QueryInformationJobObject, SetInformationJobObject,
         },
         Pipes::{CreatePipe, PeekNamedPipe},
+        SystemServices::SE_GROUP_USE_FOR_DENY_ONLY,
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-            InitializeProcThreadAttributeList, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
-            TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+            TerminateProcess, WaitForSingleObject,
         },
     },
 };
@@ -165,7 +170,8 @@ use windows_sys::Win32::{
 use windows_sys::Win32::{
     Foundation::{
         CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED,
-        ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED, GetHandleInformation, LocalFree, WAIT_FAILED,
+        ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED, GetHandleInformation, INVALID_HANDLE_VALUE,
+        LocalFree, WAIT_FAILED,
     },
     Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_PIPE, GetFileType, SYNCHRONIZE, WriteFile},
     System::{
@@ -257,6 +263,7 @@ fn info(
 }
 
 const TOKEN_GROUPS_OFFSET: usize = offset_of!(TOKEN_GROUPS, Groups);
+const SID_WORDS: usize = SECURITY_MAX_SID_SIZE as usize / size_of::<u32>();
 
 fn token_group_count(bytes: usize, count: u32) -> std::result::Result<usize, Reason> {
     let available = bytes
@@ -268,80 +275,132 @@ fn token_group_count(bytes: usize, count: u32) -> std::result::Result<usize, Rea
     }
     Ok(count)
 }
-fn facts(process: HANDLE) -> std::result::Result<Facts, Reason> {
-    // SAFETY: OpenProcessToken transfers ownership on success. Each info
-    // query bounds the returned data and keeps its backing allocation alive
-    // for the lifetime of the SID pointers and group records read below.
-    unsafe {
-        let mut token = null_mut();
-        stage!(diag::operation(diag::Op::TokenOpen));
-        ok(OpenProcessToken(process, TOKEN_QUERY, &raw mut token))?;
-        let token = owned(token).map_err(|_| Reason::ExecutionFailed)?;
-        let u = info(&token, TokenUser, size_of::<TOKEN_USER>())?;
-        let user_sid = (*u.words.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-        if IsValidSid(user_sid) == 0 {
-            return Err(Reason::PreflightFailed);
+impl TokenInfo {
+    fn dword(&self, offset: usize) -> Option<u32> {
+        if !offset.is_multiple_of(size_of::<u32>())
+            || offset.checked_add(size_of::<u32>())? > self.bytes
+        {
+            return None;
         }
-        let user_len = GetLengthSid(user_sid);
-        if user_len > 68 {
-            return Err(Reason::PreflightFailed);
-        }
-        let user = std::slice::from_raw_parts(user_sid.cast::<u8>(), user_len as usize).to_vec();
-        let e = info(&token, TokenElevation, size_of::<TOKEN_ELEVATION>())?;
-        let elevated = (*e.words.as_ptr().cast::<TOKEN_ELEVATION>()).TokenIsElevated != 0;
-        let session = info(&token, TokenSessionId, size_of::<u32>())?;
-        let session = *session.words.as_ptr().cast::<u32>();
-        let i = info(
-            &token,
-            TokenIntegrityLevel,
-            size_of::<TOKEN_MANDATORY_LABEL>(),
-        )?;
-        let sid = (*i.words.as_ptr().cast::<TOKEN_MANDATORY_LABEL>())
-            .Label
-            .Sid;
-        if IsValidSid(sid) == 0 {
-            return Err(Reason::PreflightFailed);
-        }
-        let count = *GetSidSubAuthorityCount(sid);
-        if count == 0 {
-            return Err(Reason::PreflightFailed);
-        }
-        let integrity = *GetSidSubAuthority(sid, u32::from(count - 1));
-        let g = info(&token, TokenGroups, TOKEN_GROUPS_OFFSET)?;
-        let base = g.words.as_ptr();
-        let count = base
-            .byte_add(offset_of!(TOKEN_GROUPS, GroupCount))
-            .cast::<u32>()
-            .read();
-        let count = token_group_count(g.bytes, count)?;
-        // Walk the variable-length array from the original allocation pointer.
-        let entries = base
-            .byte_add(TOKEN_GROUPS_OFFSET)
-            .cast::<SID_AND_ATTRIBUTES>();
-        let mut admin = false;
-        let mut service_logon = false;
-        for group in std::slice::from_raw_parts(entries, count) {
-            if IsWellKnownSid(group.Sid, WinServiceSid) != 0 {
-                service_logon = true;
-            }
-            if IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid) != 0
-                && group.Attributes&0x10 /* SE_GROUP_USE_FOR_DENY_ONLY */==0
-            {
-                admin = true;
-            }
-        }
-        let service = [WinLocalSystemSid, WinLocalServiceSid, WinNetworkServiceSid]
-            .iter()
-            .any(|kind| IsWellKnownSid(user_sid, *kind) != 0);
-        Ok(Facts {
-            user,
-            service,
-            service_logon,
-            session,
-            integrity,
-            privileges: TokenPrivileges { elevated, admin },
-        })
+        let word = self.words.get(offset / size_of::<usize>())?.to_ne_bytes();
+        let start = offset % size_of::<usize>();
+        Some(u32::from_ne_bytes(
+            word.get(start..start + 4)?.try_into().ok()?,
+        ))
     }
+
+    fn sid<'a>(
+        &self,
+        pointer_offset: usize,
+        words: &'a mut [u32; SID_WORDS],
+    ) -> Option<SidRef<'a>> {
+        if !pointer_offset.is_multiple_of(size_of::<usize>())
+            || pointer_offset.checked_add(size_of::<usize>())? > self.bytes
+        {
+            return None;
+        }
+        let address = *self.words.get(pointer_offset / size_of::<usize>())?;
+        let offset = address.checked_sub(self.words.as_ptr().addr())?;
+        if offset >= self.bytes || !offset.is_multiple_of(size_of::<u32>()) {
+            return None;
+        }
+        // Win32 stores absolute SID addresses in the token buffer. Copy only
+        // whole DWORDs inside the reported extent (at most 68 bytes per SID).
+        let count = ((self.bytes - offset) / size_of::<u32>()).min(words.len());
+        for (index, word) in words[..count].iter_mut().enumerate() {
+            *word = self.dword(offset + index * size_of::<u32>())?;
+        }
+        SidRef::from_words(&words[..count])
+    }
+}
+
+fn execution_failed(error: &std::io::Error) -> Reason {
+    diagnostic!(diag::failure(
+        || error
+            .raw_os_error()
+            .map_or_else(last_error, i32::cast_unsigned),
+        true,
+        None,
+        diagnostic_snapshot,
+    ));
+    #[cfg(not(test))]
+    let _ = error;
+    Reason::ExecutionFailed
+}
+
+fn facts(process: HANDLE) -> std::result::Result<Facts, Reason> {
+    stage!(diag::operation(diag::Op::TokenOpen));
+    let token = process_token(process, TOKEN_QUERY).map_err(|error| execution_failed(&error))?;
+    let u = info(&token, TokenUser, size_of::<TOKEN_USER>())?;
+    let mut user_words = [0; SID_WORDS];
+    let user_sid = u
+        .sid(offset_of!(TOKEN_USER, User.Sid), &mut user_words)
+        .ok_or(Reason::PreflightFailed)?;
+    let user = sid_bytes(user_sid).ok_or(Reason::PreflightFailed)?.to_vec();
+    let e = info(&token, TokenElevation, size_of::<TOKEN_ELEVATION>())?;
+    let elevated = e
+        .dword(offset_of!(TOKEN_ELEVATION, TokenIsElevated))
+        .ok_or(Reason::PreflightFailed)?
+        != 0;
+    let session = info(&token, TokenSessionId, size_of::<u32>())?
+        .dword(0)
+        .ok_or(Reason::PreflightFailed)?;
+    let i = info(
+        &token,
+        TokenIntegrityLevel,
+        size_of::<TOKEN_MANDATORY_LABEL>(),
+    )?;
+    let mut integrity_words = [0; SID_WORDS];
+    let integrity_sid = i
+        .sid(
+            offset_of!(TOKEN_MANDATORY_LABEL, Label.Sid),
+            &mut integrity_words,
+        )
+        .ok_or(Reason::PreflightFailed)?;
+    let integrity_bytes = sid_bytes(integrity_sid).ok_or(Reason::PreflightFailed)?;
+    // An eight-byte SID header alone contains no integrity RID.
+    let integrity = integrity_bytes
+        .get(8..)
+        .and_then(|authorities| authorities.last_chunk::<4>())
+        .copied()
+        .map(u32::from_le_bytes)
+        .ok_or(Reason::PreflightFailed)?;
+    let g = info(&token, TokenGroups, TOKEN_GROUPS_OFFSET)?;
+    let count = g
+        .dword(offset_of!(TOKEN_GROUPS, GroupCount))
+        .ok_or(Reason::PreflightFailed)?;
+    let count = token_group_count(g.bytes, count)?;
+    let mut admin = false;
+    let mut service_logon = false;
+    for entry in 0..count {
+        let offset = TOKEN_GROUPS_OFFSET + entry * size_of::<SID_AND_ATTRIBUTES>();
+        let mut words = [0; SID_WORDS];
+        let group = g
+            .sid(offset + offset_of!(SID_AND_ATTRIBUTES, Sid), &mut words)
+            .ok_or(Reason::PreflightFailed)?;
+        if is_well_known_sid(group, WinServiceSid) {
+            service_logon = true;
+        }
+        let attributes = g
+            .dword(offset + offset_of!(SID_AND_ATTRIBUTES, Attributes))
+            .ok_or(Reason::PreflightFailed)?;
+        if is_well_known_sid(group, WinBuiltinAdministratorsSid)
+            && attributes & SE_GROUP_USE_FOR_DENY_ONLY.cast_unsigned() == 0
+        {
+            admin = true;
+        }
+    }
+    let service = [WinLocalSystemSid, WinLocalServiceSid, WinNetworkServiceSid]
+        .into_iter()
+        .any(|kind| is_well_known_sid(user_sid, kind));
+    Ok(Facts {
+        user,
+        service,
+        service_logon,
+        session,
+        integrity,
+        privileges: TokenPrivileges { elevated, admin },
+    })
 }
 pub(super) fn preflight() -> std::result::Result<(), Reason> {
     diagnostic!(diag::role(diag::Role::Daemon));
@@ -415,12 +474,11 @@ fn resolve(
     }
     Err(Reason::Unavailable)
 }
-struct Job(Handle);
+// Native replay reads the raw value by field; the OwnedHandle owns it.
+struct Job((HANDLE, OwnedHandle));
 impl Drop for Job {
     fn drop(&mut self) {
-        unsafe {
-            TerminateJobObject(self.0.0, 1);
-        }
+        let _ = terminate_job(self.0.1.as_handle(), 1);
     }
 }
 impl Job {
@@ -432,7 +490,7 @@ impl Job {
                 diagnostic!(diagnostic_failure(true, None));
                 return Err(Reason::ExecutionFailed);
             }
-            let job = Self(Handle(h));
+            let job = Self((h, owned(h).map_err(|_| Reason::ExecutionFailed)?));
             diagnostic!(diag::handles(0, h as usize));
             let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
                 BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
@@ -468,7 +526,7 @@ impl Job {
     }
     fn stop(&self) -> bool {
         unsafe {
-            if TerminateJobObject(self.0.0, 1) == 0 {
+            if terminate_job(self.0.1.as_handle(), 1).is_err() {
                 return false;
             }
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -503,27 +561,21 @@ fn inheritable_attributes() -> SECURITY_ATTRIBUTES {
         bInheritHandle: 1,
     }
 }
-fn pipe() -> std::result::Result<(Handle, Handle), Reason> {
+fn pipe() -> std::result::Result<(File, Handle), Reason> {
     unsafe {
         let sa = inheritable_attributes();
         let (mut r, mut w) = (null_mut(), null_mut());
         stage!(diag::operation(diag::Op::PipeCreate));
         ok(CreatePipe(&raw mut r, &raw mut w, &raw const sa, 0))?;
-        let r = Handle(r);
         let w = Handle(w);
+        let r = File::from(owned(r).map_err(|_| Reason::ExecutionFailed)?);
         stage!(diag::operation(diag::Op::PipeNoinherit));
-        ok(SetHandleInformation(r.0, HANDLE_FLAG_INHERIT, 0))?;
+        ok(SetHandleInformation(
+            r.as_raw_handle(),
+            HANDLE_FLAG_INHERIT,
+            0,
+        ))?;
         Ok((r, w))
-    }
-}
-struct Attributes {
-    buf: Vec<usize>,
-}
-impl Drop for Attributes {
-    fn drop(&mut self) {
-        unsafe {
-            DeleteProcThreadAttributeList(self.buf.as_mut_ptr().cast());
-        }
     }
 }
 /// Raw bytes kept past the requested limit so a path crossing the cut is still
@@ -540,7 +592,37 @@ impl Captured {
     }
 }
 /// Returns true once the stream has produced more than `limit` bytes.
+fn drain_stream(
+    mut pipe: &File,
+    c: &mut Captured,
+    limit: usize,
+) -> std::result::Result<bool, Reason> {
+    drain_with_peek(pipe.as_raw_handle(), c, limit, |b, available| {
+        pipe.read(&mut b[..available as usize])
+            .map(|n| u32::try_from(n).expect("pipe reads at most 4096 bytes"))
+            .map_err(|error| {
+                error
+                    .raw_os_error()
+                    .expect("Windows File::read returns an OS error")
+                    .cast_unsigned()
+            })
+    })
+}
+
+// The kernel-peek replay passes a null handle to exercise the real OS error.
+#[cfg(test)]
 fn drain(h: HANDLE, c: &mut Captured, limit: usize) -> std::result::Result<bool, Reason> {
+    drain_with_peek(h, c, limit, |_, _| {
+        unreachable!("null handle fails at peek")
+    })
+}
+
+fn drain_with_peek(
+    h: HANDLE,
+    c: &mut Captured,
+    limit: usize,
+    read: impl FnOnce(&mut [u8], u32) -> Result<u32, u32>,
+) -> std::result::Result<bool, Reason> {
     drain_io(
         c,
         limit,
@@ -556,17 +638,12 @@ fn drain(h: HANDLE, c: &mut Captured, limit: usize) -> std::result::Result<bool,
                 Ok(available)
             }
         },
-        |b, available| unsafe {
-            let mut n = 0;
+        |b, available| {
             #[cfg(test)]
             if let Some(error) = diag::stage(diag::operation(diag::Op::Read)) {
                 return Err(error);
             }
-            if ReadFile(h, b.as_mut_ptr(), available, &raw mut n, null_mut()) == 0 {
-                Err(GetLastError())
-            } else {
-                Ok(n)
-            }
+            read(b, available)
         },
         |error| {
             diagnostic!(diag::failure(|| error, true, None, diagnostic_snapshot));
@@ -683,49 +760,36 @@ fn run_inner(
     diagnostic!(diag::role(diag::Role::Err));
     let (err_r, err_w) = pipe()?;
     let job = Job::new(&settings.limits)?;
+    stage!(diag::Stage::NulOpen);
+    let nul = create_file(
+        &wide(std::ffi::OsStr::new("NUL")),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        None,
+        true,
+        OPEN_EXISTING,
+        0,
+    )
+    .map_err(|error| execution_failed(&error))?;
+    let handles = [nul.as_raw_handle(), out_w.0, err_w.0];
+    stage!(diag::Stage::AttrSize);
+    let attributes = Attributes::new(1);
+    // The shared helper sizes and initializes the private buffer in one call.
+    // A sizing rejection is a Rust error; Win32 failures belong to AttrInit.
+    if attributes
+        .as_ref()
+        .is_err_and(|error| error.raw_os_error().is_none())
+    {
+        diagnostic!(diagnostic_failure(false, None));
+        return Err(Reason::ExecutionFailed);
+    }
+    stage!(diag::Stage::AttrInit);
+    let mut attributes = attributes.map_err(|error| execution_failed(&error))?;
+    stage!(diag::Stage::AttrUpdate);
+    attributes
+        .insert(PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, &handles)
+        .map_err(|error| execution_failed(&error))?;
     unsafe {
-        let sa = inheritable_attributes();
-        stage!(diag::Stage::NulOpen);
-        let nul = Handle(CreateFileW(
-            wide(std::ffi::OsStr::new("NUL")).as_ptr(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &raw const sa,
-            OPEN_EXISTING,
-            0,
-            null_mut(),
-        ));
-        if nul.0 == INVALID_HANDLE_VALUE {
-            diagnostic!(diagnostic_failure(true, None));
-            return Err(Reason::ExecutionFailed);
-        }
-        let mut handles = [nul.0, out_w.0, err_w.0];
-        let mut size = 0;
-        stage!(diag::Stage::AttrSize);
-        InitializeProcThreadAttributeList(null_mut(), 1, 0, &raw mut size);
-        if size == 0 || size > 65536 {
-            diagnostic!(diagnostic_failure(false, None));
-            return Err(Reason::ExecutionFailed);
-        }
-        let mut buf = vec![0usize; size.div_ceil(size_of::<usize>())];
-        stage!(diag::Stage::AttrInit);
-        ok(InitializeProcThreadAttributeList(
-            buf.as_mut_ptr().cast(),
-            1,
-            0,
-            &raw mut size,
-        ))?;
-        let mut attributes = Attributes { buf };
-        stage!(diag::Stage::AttrUpdate);
-        ok(UpdateProcThreadAttribute(
-            attributes.buf.as_mut_ptr().cast(),
-            0,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-            handles.as_mut_ptr().cast(),
-            size_of_val(&handles),
-            null_mut(),
-            null(),
-        ))?;
         // The list is sealed; fixture duplicates cannot enter child inheritance.
         #[cfg(test)]
         let mut replay_writers = native_replay::retain_if_active(&out_w, &err_w)?;
@@ -734,12 +798,12 @@ fn run_inner(
                 cb: u32::try_from(size_of::<STARTUPINFOEXW>())
                     .expect("value fits the integer cast"),
                 dwFlags: STARTF_USESTDHANDLES,
-                hStdInput: nul.0,
+                hStdInput: nul.as_raw_handle(),
                 hStdOutput: out_w.0,
                 hStdError: err_w.0,
                 ..STARTUPINFOW::default()
             },
-            lpAttributeList: attributes.buf.as_mut_ptr().cast(),
+            lpAttributeList: attributes.pointer(),
         };
         let mut pi = PROCESS_INFORMATION::default();
         let env = environment(settings);
@@ -828,13 +892,13 @@ fn run_inner(
                     stdout.total,
                     stderr.total,
                     None,
-                    drain(out_r.0, &mut stdout, r.output_bytes)
+                    drain_stream(&out_r, &mut stdout, r.output_bytes)
                 )? || drain_at!(
                     LoopErr,
                     stdout.total,
                     stderr.total,
                     None,
-                    drain(err_r.0, &mut stderr, r.output_bytes)
+                    drain_stream(&err_r, &mut stderr, r.output_bytes)
                 )? {
                     reason = StopReason::OutputLimit;
                     break;
@@ -882,13 +946,13 @@ fn run_inner(
                     stdout.total,
                     stderr.total,
                     Some(pass),
-                    drain(out_r.0, &mut stdout, r.output_bytes)
+                    drain_stream(&out_r, &mut stdout, r.output_bytes)
                 )? | drain_at!(
                     FinalErr,
                     stdout.total,
                     stderr.total,
                     Some(pass),
-                    drain(err_r.0, &mut stderr, r.output_bytes)
+                    drain_stream(&err_r, &mut stderr, r.output_bytes)
                 )?;
                 if overflow && reason == StopReason::Exited {
                     reason = StopReason::OutputLimit;
@@ -1076,6 +1140,49 @@ pub(crate) mod tests {
             Reason::PreflightFailed
         );
     }
+    #[test]
+    fn token_dword_reads_only_aligned_reported_bytes() {
+        let mut data = TokenInfo {
+            words: vec![usize::MAX; 2],
+            bytes: 7,
+        };
+        assert_eq!(data.dword(0), Some(u32::MAX));
+        assert_eq!(data.dword(1), None);
+        assert_eq!(data.dword(4), None);
+        data.bytes += 1;
+        assert_eq!(data.dword(4), Some(u32::MAX));
+    }
+
+    #[test]
+    fn token_sid_decode_requires_a_complete_sid_in_the_reported_buffer() {
+        let pointer_size = size_of::<usize>();
+        let mut data = TokenInfo {
+            words: vec![0; (pointer_size + 12).div_ceil(pointer_size)],
+            bytes: pointer_size + 12,
+        };
+        let sid = [1, 1, 0, 0, 0, 0, 0, 16, 0, 32, 0, 0];
+        for (word, chunk) in data.words[1..].iter_mut().zip(sid.chunks(pointer_size)) {
+            let mut bytes = [0; size_of::<usize>()];
+            bytes[..chunk.len()].copy_from_slice(chunk);
+            *word = usize::from_ne_bytes(bytes);
+        }
+        let base = data.words.as_ptr().addr();
+        data.words[0] = base + pointer_size;
+        let mut words = [0; SID_WORDS];
+        assert_eq!(
+            sid_bytes(data.sid(0, &mut words).unwrap()),
+            Some(sid.as_slice())
+        );
+
+        // A padded allocation can still have too few reported bytes for the RID.
+        data.bytes -= 1;
+        assert!(data.sid(0, &mut words).is_none());
+        data.words[0] = base + data.bytes;
+        assert!(data.sid(0, &mut words).is_none());
+        data.words[0] = base - 1;
+        assert!(data.sid(0, &mut words).is_none());
+    }
+
     #[test]
     fn token_policy_refuses_every_unsafe_fact() {
         let mut f = Facts {
