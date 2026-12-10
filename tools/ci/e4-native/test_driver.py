@@ -179,6 +179,8 @@ class HarnessTests(unittest.TestCase):
             self.assertGreater(seconds, 0)
             if cmd[0] == "git":
                 return 0, "".join(f"100644 {'a'*40} 0\t{p}\0" for p in (*d.TARGETS, d.MANIFEST)), 0.01
+            if "--no-run" in cmd:
+                return 0, "", 0.01
             calls.append(cmd)
             if len(calls) == 4 and not blocked:
                 self.assertIn(b"MUTANT", self.target.read_bytes())
@@ -212,7 +214,7 @@ class HarnessTests(unittest.TestCase):
     def test_known_fixture_gap_never_runs_mutant_or_claims_kill(self):
         result, rows = self.exercise(None, blocked=True)
         self.assertEqual(result, 1)
-        self.assertEqual(rows[3]["status"], "blocked")
+        self.assertEqual(rows[-5]["status"], "blocked")
         self.assertFalse(any(r["status"] == "killed" for r in rows))
 
     def test_tracking_source_pin_and_fingerprint(self):
@@ -252,6 +254,8 @@ class HarnessTests(unittest.TestCase):
             self.assertGreater(seconds, 0)
             if cmd[0] == "git":
                 return 0, "".join(f"100644 {'b'*40} 0\t{p}\0" for p in (*d.TARGETS, d.MANIFEST)), 0.01
+            if "--no-run" in cmd:
+                return 0, "", 0.01
             native_calls.append(cmd)
             if 4 <= len(native_calls) <= 13:
                 self.assertIn(b"MUTANT", self.target.read_bytes())
@@ -275,22 +279,26 @@ class HarnessTests(unittest.TestCase):
     def test_all_eleven_kills_require_final_restored_baselines(self):
         rows = [{**self.row, "mutation": f"S8_synthetic_{n}"} for n in range(10)]
         rows.append({**self.row, "mutation": "S11_nnp_true", "blocker": None})
-        budgets = []
+        calls = []
         elapsed = 0
-        durations = iter([159, 1, 42] + [42] * 10 + [36, 36, 1, 15])
+        durations = iter([225, 42, 1, 1, 5] + [35] * 10 + [36, 36, 1, 15])
 
         def runner(cmd, root, seconds, limit=d.LIMIT):
             nonlocal elapsed
             if cmd[0] == "git":
                 return 0, "".join(f"100644 {'b'*40} 0\t{p}\0" for p in (*d.TARGETS, d.MANIFEST)), 0.01
-            budgets.append(seconds)
+            calls.append((cmd, seconds))
             duration = next(durations)
+            self.assertLess(duration, seconds)
             elapsed += duration
-            if 4 <= len(budgets) <= 14:
+            if 6 <= len(calls) <= 16:
+                self.assertNotIn("--no-run", cmd)
                 self.assertIn(b"MUTANT", self.target.read_bytes())
                 return 100, status("FAIL", d.TESTS[0]) + "error: test run failed\n", duration
             for target in d.TARGETS:
                 self.assertEqual((self.root / target).read_bytes(), self.original)
+            if "--no-run" in cmd:
+                return 0, "", duration
             selection = cmd[cmd.index("-E") + 1]
             if selection == f"test(={d.S6})":
                 return 0, status("PASS", d.S6, "unix_shim"), duration
@@ -305,8 +313,17 @@ class HarnessTests(unittest.TestCase):
         evidence = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual(sum(r["status"] == "killed" for r in evidence), 11)
         self.assertEqual(sum(r["status"] == "blocked" for r in evidence), 0)
-        # The final mutant starts at 622s, leaving 48s before the 110s reserve.
-        self.assertEqual(budgets, [180, 15, 60] + [75] * 10 + [48, 75, 15, 20])
+        self.assertEqual([cmd for cmd, _ in calls[:2]], [
+            ["cargo", "nextest", "run", "--locked", "-p", "arxd", "--lib", "--no-run", "--color", "never"],
+            ["cargo", "nextest", "run", "--locked", "-p", "arxd", "--test", "unix_shim",
+             "--no-run", "--color", "never"],
+        ])
+        self.assertEqual([cmd for cmd, _ in calls[2:5]], [
+            d.command(), d.command(d.L8), d.command(d.S6, "unix_shim"),
+        ])
+        # The final mutant starts at 624s, leaving 46s before the 110s reserve.
+        self.assertEqual([seconds for _, seconds in calls],
+                         [300, 90, 75, 15, 20] + [75] * 10 + [46, 75, 15, 20])
 
     def test_workflow_is_separate_read_only_plain_pr_with_fixed_actions(self):
         root = Path(__file__).absolute().parents[3]
@@ -333,6 +350,8 @@ class HarnessTests(unittest.TestCase):
         def runner(cmd, root, seconds, limit=d.LIMIT):
             if cmd[0] == "git":
                 return 0, "".join(f"100644 {'c'*40} 0\t{p}\0" for p in (*d.TARGETS, d.MANIFEST)), 0.01
+            if "--no-run" in cmd:
+                return 0, "", 0.01
             calls.append(cmd)
             if len(calls) == 1:
                 (self.root / d.TARGETS[1]).write_bytes(b"synthetic damage")
@@ -349,6 +368,26 @@ class HarnessTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(d.GuardError, "baseline_failed"):
             d.execute(self.root, runner)
         self.assertEqual(len(calls), 4)
+
+    def test_failed_build_restores_sources_without_running_tests(self):
+        calls = []
+        def runner(cmd, root, seconds, limit=d.LIMIT):
+            if cmd[0] == "git":
+                return 0, "".join(f"100644 {'c'*40} 0\t{p}\0" for p in (*d.TARGETS, d.MANIFEST)), 0.01
+            calls.append(cmd)
+            self.assertIn("--no-run", cmd)
+            if "--test" in cmd:
+                self.target.write_bytes(b"synthetic damage")
+                raise d.GuardError("deadline")
+            return 0, "", 0.01
+        output = io.StringIO()
+        with patch.object(d, "PINS", {p: d.sha(self.original) for p in d.TARGETS}), \
+                patch.object(d, "load_mutations", return_value=[self.row]), \
+                contextlib.redirect_stdout(output), self.assertRaisesRegex(d.GuardError, "deadline"):
+            d.execute(self.root, runner)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.target.read_bytes(), self.original)
+        self.assertEqual(json.loads(output.getvalue().splitlines()[-1])["label"], "restored_sources")
 
 
 if __name__ == "__main__":

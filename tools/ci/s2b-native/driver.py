@@ -20,6 +20,11 @@ WORKFLOW = ".github/workflows/s2b-native-evidence.yml"
 WORKFLOW_SHA = '3097257cbc463e1b85a4845fc529f3df8af5c0db768db00d1b3a259aa81ad418'
 TEST = "service::unix_bridge::tests::s2b::s2b_real_group_unwinds_before_bridge_returns"
 LIMIT = 2 * 1024 * 1024
+# Hosted cold library builds hit 210s. Keep compile time inside the 480s harness.
+FIRST_BUILD_SECONDS = 300
+BASELINE_SECONDS = 90
+
+
 class GuardError(Exception):
     """Fixed failure category; exception details are never evidence."""
 
@@ -163,8 +168,11 @@ def mutated(root, originals, row):
             raise GuardError("restore_failed")
 
 
-def command():
-    return ["cargo", "nextest", "run", "--locked", "-p", "arxd", "--lib", "-E", "test(=" + TEST + ")", "--success-output", "immediate", "--failure-output", "immediate", "--no-fail-fast", "--color", "never", "--status-level", "pass", "--final-status-level", "none", "--retries", "0", "--no-tests", "fail"]
+def command(*, build_only=False):
+    args = ["cargo", "nextest", "run", "--locked", "-p", "arxd", "--lib"]
+    if build_only:
+        return [*args, "--no-run", "--color", "never"]
+    return [*args, "-E", "test(=" + TEST + ")", "--success-output", "immediate", "--failure-output", "immediate", "--no-fail-fast", "--color", "never", "--status-level", "pass", "--final-status-level", "none", "--retries", "0", "--no-tests", "fail"]
 
 
 def fingerprint(root):
@@ -203,14 +211,22 @@ def execute(root, runner=run_bounded):
     for row in rows:
         apply(originals[row["target"]], row)
     before = fingerprint(root)
-    def baseline(label, first=False):
-        code, text, elapsed = run(command(), 210 if first else 90)
+    def baseline(label):
+        if fingerprint(root) != before:
+            raise GuardError("source_changed")
+        code, text, elapsed = run(command(), BASELINE_SECONDS)
         if classify(code, text) != "survived" or fingerprint(root) != before:
             raise GuardError("baseline_failed")
         emit(label, "passed", seconds=elapsed, source_sha256=before)
+    built = False
     complete = False
     try:
-        baseline("baseline_before", True)
+        code, _, elapsed = run(command(build_only=True), FIRST_BUILD_SECONDS)
+        if code != 0:
+            raise GuardError("build_failed")
+        emit("build_before_arxd", "built", seconds=elapsed)
+        built = True
+        baseline("baseline_before")
         for row in rows:
             with mutated(root, originals, row):
                 code, text, elapsed = run(command(), 85, 95)
@@ -227,7 +243,8 @@ def execute(root, runner=run_bounded):
         if fingerprint(root) != before:
             raise GuardError("restore_failed")
         emit("restored_sources", "restored", sha256=before)
-        baseline("baseline_after")
+        if built:
+            baseline("baseline_after")
     return 0 if complete else 1
 
 def main():

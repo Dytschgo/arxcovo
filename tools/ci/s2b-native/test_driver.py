@@ -123,13 +123,18 @@ class HarnessTests(unittest.TestCase):
 
     def test_whole_run_restores_and_requires_after_baseline(self):
         row = dict(mutation="synthetic", target=d.TARGETS[0], old="unique original", new="mutated")
+        rows = [row, {**row, "mutation": "synthetic_second"}]
         for p in (d.MANIFEST, d.WORKFLOW):
             path = self.root/p
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"fixed")
-        for middle in ("killed", "survived", "compile", "timeout"):
+        for middle in ("killed", "survived", "compile", "timeout", "build_failed", "build_timeout"):
             calls = []
+            elapsed = 0
+            build_error = {"build_failed": "build_failed", "build_timeout": "deadline"}.get(middle)
+
             def runner(cmd, root, seconds, limit=d.LIMIT):
+                nonlocal elapsed
                 self.assertGreater(seconds,0)
                 if cmd[:2] == ["git", "ls-files"]:
                     return 0, ''.join('100644 '+ 'a'*40+' 0\t'+p+'\0' for p in (*d.TARGETS,d.MANIFEST,d.WORKFLOW)),0
@@ -137,8 +142,19 @@ class HarnessTests(unittest.TestCase):
                     return 0,"",0
                 if cmd[:2] == ["git", "rev-parse"]:
                     return 0, ('a'*40 if cmd[-1]=='HEAD' else str(root))+'\n',0
-                calls.append(cmd)
-                if len(calls)==2:
+                calls.append((cmd, seconds))
+                if "--no-run" in cmd:
+                    self.assertEqual(self.target.read_bytes(), self.original)
+                    if build_error:
+                        self.target.write_bytes(b"synthetic damage")
+                        if middle == "build_timeout":
+                            raise d.GuardError("deadline")
+                        return 101, "error: compiler failed", 0
+                    # A cold build can exceed the old 210-second baseline cap.
+                    self.assertGreater(seconds, 230)
+                    elapsed += 230
+                    return 0, "", 230
+                if len(calls) == 3 or (len(calls) == 4 and middle == "killed"):
                     self.assertEqual(self.target.read_bytes(),b'mutated')
                     if middle=='timeout':
                         raise d.GuardError('deadline')
@@ -147,17 +163,37 @@ class HarnessTests(unittest.TestCase):
                     if middle=='compile':
                         return 101,'error[E0308]: mismatch',0
                     if middle=='killed':
-                        return 100,'FAIL [ 0.1s] arxd '+d.TEST+'\nerror: test run failed\n',0
+                        duration = 80 if len(calls) == 3 else 70
+                        self.assertLess(duration, seconds)
+                        elapsed += duration
+                        return 100,'FAIL [ 0.1s] arxd '+d.TEST+'\nerror: test run failed\n',duration
                 self.assertEqual(self.target.read_bytes(),self.original)
                 return 0,'PASS [ 0.1s] arxd '+d.TEST+'\n',0
-            with patch.object(d,'PINS',{p:d.sha(self.original) for p in d.TARGETS}), patch.object(d,'WORKFLOW_SHA',d.sha(b'fixed')), patch.object(d,'load_mutations',return_value=[row]), contextlib.redirect_stdout(io.StringIO()):
-                if middle=='timeout':
-                    with self.assertRaisesRegex(d.GuardError,'deadline'):
+            output = io.StringIO()
+            with self.subTest(middle=middle), \
+                    patch.object(d, "PINS", {p: d.sha(self.original) for p in d.TARGETS}), \
+                    patch.object(d, "WORKFLOW_SHA", d.sha(b"fixed")), \
+                    patch.object(d, "load_mutations", return_value=rows), \
+                    patch.object(d.time, "monotonic", side_effect=lambda: elapsed), \
+                    contextlib.redirect_stdout(output):
+                if build_error or middle == "timeout":
+                    with self.assertRaisesRegex(d.GuardError, build_error or "deadline"):
                         d.execute(self.root,runner)
                 else:
                     self.assertEqual(d.execute(self.root,runner),0 if middle=='killed' else 1)
-            self.assertEqual(self.target.read_bytes(),self.original)
-            self.assertEqual(len(calls),3)
+                self.assertEqual(self.target.read_bytes(), self.original)
+                self.assertEqual(calls[0], (
+                    ["cargo", "nextest", "run", "--locked", "-p", "arxd", "--lib",
+                     "--no-run", "--color", "never"], 300,
+                ))
+                if build_error:
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(json.loads(output.getvalue().splitlines()[-1])["label"], "restored_sources")
+                else:
+                    # The build and first mutant use 310s of the shared 480s.
+                    # The second mutant has 75s after the 95s reserve.
+                    budgets = [90, 85, 75, 90] if middle == "killed" else [90, 85, 90]
+                    self.assertEqual(calls[1:], [(d.command(), seconds) for seconds in budgets])
 
 if __name__ == '__main__':
     unittest.main()
