@@ -1,11 +1,13 @@
 #[cfg(target_os = "linux")]
 use super::super::config::AccountKind;
 use super::*;
+#[cfg(target_os = "macos")]
+use std::os::fd::AsRawFd;
 use std::{
     ffi::CString,
     fs::OpenOptions,
     os::{
-        fd::{AsFd, AsRawFd},
+        fd::AsFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
 };
@@ -29,13 +31,7 @@ fn traversal_directory_options() -> OpenOptions {
 }
 
 pub(in crate::service) fn local(file: &File) -> Result<(), Error> {
-    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: the borrowed file stays open and stat is a writable output buffer.
-    if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
-        return Err(Error::Layout);
-    }
-    // SAFETY: fstatfs returned success and initialized stat.
-    let stat = unsafe { stat.assume_init() };
+    let stat = rustix::fs::fstatfs(file).map_err(|_| Error::Layout)?;
     #[cfg(target_os = "linux")]
     let ok = matches!(
         stat.f_type as u64,
@@ -50,17 +46,8 @@ pub fn protection(file: &File) -> Result<Protection, Error> {
     // interpreting a private mode as sufficient evidence.
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: the file stays open, the name is NUL-terminated, and the
-        // null buffer with size zero asks only for the attribute length.
-        let n = unsafe {
-            libc::fgetxattr(
-                file.as_raw_fd(),
-                c"system.posix_acl_access".as_ptr(),
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if n >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENODATA) {
+        let acl_len = rustix::fs::fgetxattr_query(file, c"system.posix_acl_access");
+        if acl_len != Err(rustix::io::Errno::NODATA) {
             return Err(Error::Permissions);
         }
     }
@@ -476,10 +463,8 @@ mod tests {
         }
         let status = crate::unix_ffi::status_flags(root.as_fd()).unwrap();
         assert_eq!(status & libc::O_ACCMODE, libc::O_RDONLY);
-        // SAFETY: root owns the open descriptor and F_GETFD takes no third argument.
-        let flags = unsafe { libc::fcntl(root.as_raw_fd(), libc::F_GETFD) };
-        assert_ne!(flags, -1);
-        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        let flags = rustix::io::fcntl_getfd(&root).unwrap();
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
 
         let fixture = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
@@ -528,6 +513,7 @@ mod tests {
             crate::unix_ffi::effective_uid(),
             crate::unix_ffi::effective_gid(),
         );
+        // Keep the fixture's single bounded read. Rustix queries the count before reading.
         let mut groups = [0 as libc::gid_t; 1024];
         // SAFETY: groups is writable and the count is its capacity in elements.
         let count = unsafe { libc::getgroups(groups.len() as i32, groups.as_mut_ptr()) };
