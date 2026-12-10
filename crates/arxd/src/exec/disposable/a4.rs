@@ -1,4 +1,11 @@
 //! Native operations have only one caller: the ignored A4 fixture below.
+// The pinned helper uses x86-64 Linux, and libc exposes execveat on GNU.
+#![cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_env = "gnu"
+))]
+
 use super::*;
 use a4::ChildOps;
 use hierarchy::{
@@ -6,12 +13,19 @@ use hierarchy::{
     linux::{Dir, LinuxFs},
     setup::{CgroupFs, PROC_MAGIC},
 };
-use rustix::fs::{CWD, Mode, OFlags, PROC_SUPER_MAGIC, fstatfs, openat};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    fs::{CWD, Mode, OFlags, PROC_SUPER_MAGIC, RawDir, fcntl_setfl, fstatfs, openat},
+    io::{Errno, FdFlags, fcntl_setfd},
+    process::{Pid, Signal, WaitOptions, WaitStatus, kill_process, waitpid},
+    time::{ClockId, DynamicClockId, clock_gettime_dynamic},
+};
 use std::{
     ffi::{CStr, CString},
     io::Read,
+    mem::MaybeUninit,
     os::{
-        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, OwnedFd},
         unix::fs::MetadataExt,
     },
 };
@@ -63,11 +77,7 @@ fn helper() -> Option<OwnedFd> {
     Some(file.into()) // execveat ignores the checked descriptor's read offset
 }
 fn now() -> Option<u64> {
-    let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, ts.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    let ts = unsafe { ts.assume_init() };
+    let ts = clock_gettime_dynamic(DynamicClockId::Known(ClockId::Monotonic)).ok()?;
     let seconds = u64::try_from(ts.tv_sec).ok()?;
     let nanos = u64::try_from(ts.tv_nsec).ok()?;
     if nanos >= 1_000_000_000 {
@@ -76,14 +86,14 @@ fn now() -> Option<u64> {
     seconds.checked_mul(1_000_000_000)?.checked_add(nanos)
 }
 fn pipe() -> Option<(OwnedFd, OwnedFd)> {
-    let mut p = [-1; 2];
-    if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-        return None;
-    }
-    Some(unsafe { (OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1])) })
+    // std creates both ends close-on-exec. Set nonblocking before handing them off.
+    let (read, write) = std::io::pipe().ok()?;
+    fcntl_setfl(&read, OFlags::NONBLOCK).ok()?;
+    fcntl_setfl(&write, OFlags::NONBLOCK).ok()?;
+    Some((read.into(), write.into()))
 }
 struct Child<'a> {
-    pid: i32,
+    pid: Pid,
     reaped: bool,
     deadline: u64,
     last: u64,
@@ -93,7 +103,7 @@ struct Child<'a> {
 }
 impl Child<'_> {
     fn cleanup_failed_acceptance(&mut self) -> bool {
-        if self.reaped || crate::unix_ffi::kill_pid(self.pid, libc::SIGKILL) != 0 {
+        if self.reaped || kill_process(self.pid, Signal::KILL).is_err() {
             return false;
         }
         self.killed() && self.reaped
@@ -105,24 +115,21 @@ impl Child<'_> {
         self.last = n;
         Some(remaining)
     }
-    fn wait(&mut self) -> Option<i32> {
+    fn wait(&mut self) -> Option<WaitStatus> {
         loop {
             self.remaining_ns()?;
-            let mut status = 0;
-            let rc = unsafe { libc::waitpid(self.pid, &raw mut status, libc::WNOHANG) };
-            if rc == self.pid {
-                self.reaped = true;
-                self.remaining_ns()?;
-                return Some(status);
-            }
-            if rc < 0 {
-                let e = std::io::Error::last_os_error().raw_os_error();
-                if e == Some(libc::ECHILD) {
+            match waitpid(Some(self.pid), WaitOptions::NOHANG) {
+                Ok(Some((_, status))) => {
                     self.reaped = true;
+                    self.remaining_ns()?;
+                    return Some(status);
                 }
-                if e != Some(libc::EINTR) {
+                Ok(None) | Err(Errno::INTR) => {}
+                Err(Errno::CHILD) => {
+                    self.reaped = true;
                     return None;
                 }
+                Err(_) => return None,
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -132,44 +139,108 @@ impl Child<'_> {
             let Some(ns) = self.remaining_ns() else {
                 return false;
             };
-            let mut p = libc::pollfd {
-                fd: read.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
+            let mut fds = [PollFd::new(read, PollFlags::IN)];
             let timeout_ms = i32::try_from(ns.div_ceil(1_000_000)).unwrap_or(i32::MAX);
-            let rc = unsafe { libc::poll(&raw mut p, 1, timeout_ms) };
-            if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
+            let timeout = Timespec {
+                tv_sec: i64::from(timeout_ms / 1_000),
+                tv_nsec: i64::from(timeout_ms % 1_000) * 1_000_000,
+            };
+            match poll(&mut fds, Some(&timeout)) {
+                Err(Errno::INTR) => continue,
+                Ok(1) => {}
+                _ => return false,
             }
-            if rc != 1
-                || p.revents & libc::POLLIN == 0
-                || p.revents & !(libc::POLLIN | libc::POLLHUP) != 0
+            let events = fds[0].revents();
+            if !events.contains(PollFlags::IN)
+                || !(events - (PollFlags::IN | PollFlags::HUP)).is_empty()
             {
                 return false;
             }
             let mut byte = [0];
             match rustix::io::read(read, &mut byte) {
-                Err(rustix::io::Errno::INTR) => {}
+                Err(Errno::INTR) => {}
                 Ok(1) => return byte == [b'R'] && self.remaining_ns().is_some(),
                 _ => return false,
             }
         }
     }
 }
+
+fn has_single_task(tasks: &OwnedFd, pid: &CStr) -> bool {
+    let mut buf = [MaybeUninit::uninit(); 4096];
+    let mut entries = RawDir::new(tasks, &mut buf);
+    single_task_in_first_batch(|| {
+        let entry = match entries.next()? {
+            Ok(entry) => match entry.file_name().to_bytes() {
+                b"." | b".." => TaskEntry::Dot,
+                name if name == pid.to_bytes() => TaskEntry::Expected,
+                _ => TaskEntry::Invalid,
+            },
+            Err(_) => TaskEntry::Invalid,
+        };
+        Some((entry, entries.is_buffer_empty()))
+    })
+}
+
+#[derive(Clone, Copy)]
+enum TaskEntry {
+    Dot,
+    Expected,
+    Invalid,
+}
+
+fn single_task_in_first_batch(mut next: impl FnMut() -> Option<(TaskEntry, bool)>) -> bool {
+    let mut found = false;
+    loop {
+        let Some((entry, batch_end)) = next() else {
+            return false;
+        };
+        match entry {
+            TaskEntry::Dot => {}
+            TaskEntry::Expected if !found => found = true,
+            _ => return false,
+        }
+        // Require the task in the first batch and confirm EOF with one refill.
+        if batch_end {
+            return found && next().is_none();
+        }
+    }
+}
+
+#[test]
+fn task_inventory_requires_one_expected_task_and_eof_after_first_batch() {
+    use TaskEntry::{Dot, Expected, Invalid};
+
+    let check = |entries: &[(TaskEntry, bool)]| {
+        let mut entries = entries.iter().copied();
+        single_task_in_first_batch(|| entries.next())
+    };
+    assert!(check(&[(Dot, false), (Dot, false), (Expected, true)]));
+    assert!(!check(&[(Dot, true)]), "missing task");
+    assert!(!check(&[(Expected, false), (Invalid, true)]), "extra task");
+    assert!(
+        !check(&[(Expected, false), (Expected, true)]),
+        "duplicate task"
+    );
+    assert!(
+        !check(&[(Dot, true), (Expected, true)]),
+        "expected task first appears in the second batch"
+    );
+    assert!(
+        !check(&[(Expected, true), (Dot, true)]),
+        "even a dot entry in a second batch prevents acceptance"
+    );
+}
+
 impl a4::ChildOps for Child<'_> {
     fn live(&mut self) -> bool {
-        let mut status = 0;
-        let rc = unsafe { libc::waitpid(self.pid, &raw mut status, libc::WNOHANG) };
-        if rc == self.pid {
-            self.reaped = true;
-            return false;
-        }
-        if rc != 0 {
-            if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+        match waitpid(Some(self.pid), WaitOptions::NOHANG) {
+            Ok(None) => {}
+            Ok(Some(_)) | Err(Errno::CHILD) => {
                 self.reaped = true; // never signal an identity we no longer own
+                return false;
             }
-            return false;
+            Err(_) => return false,
         }
         // Numeric, no-follow procfs descriptor: bounded task inventory and
         // actual kernel membership, never a task-count fixture assignment.
@@ -179,40 +250,17 @@ impl a4::ChildOps for Child<'_> {
         if !fstatfs(&proc).is_ok_and(|stat| stat.f_type == PROC_SUPER_MAGIC) {
             return false;
         }
-        let pid = CString::new(self.pid.to_string()).unwrap();
+        let pid = CString::new(self.pid.as_raw_pid().to_string()).unwrap();
         let Some(own) = open(&proc, &pid, true) else {
             return false;
         };
         let Some(tasks) = open(&own, c"task", true) else {
             return false;
         };
-        // getdents64 is bounded to one small buffer; require just dots + PID.
-        let mut buf = [0u8; 4096];
-        let n = unsafe {
-            libc::syscall(
-                libc::SYS_getdents64,
-                tasks.as_raw_fd(),
-                buf.as_mut_ptr(),
-                buf.len(),
-            )
-        };
-        let Ok(n) = usize::try_from(n) else {
-            return false;
-        };
-        if n == 0
-            || !a4::single_task(&buf[..n], pid.as_bytes())
-            || unsafe {
-                libc::syscall(
-                    libc::SYS_getdents64,
-                    tasks.as_raw_fd(),
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                )
-            } != 0
-        {
+        if !has_single_task(&tasks, &pid) {
             return false;
         }
-        let pid = u32::try_from(self.pid).expect("A4 child PID is positive");
+        let pid = u32::try_from(self.pid.as_raw_pid()).expect("A4 child PID is positive");
         self.fs
             .read(self.leaf, "cgroup.procs", 4096)
             .ok()
@@ -229,29 +277,25 @@ impl a4::ChildOps for Child<'_> {
                 return false;
             }
             match rustix::io::write(&self.release, b"G") {
-                Err(rustix::io::Errno::INTR) => {}
+                Err(Errno::INTR) => {}
                 result => return result == Ok(1),
             }
         }
     }
     fn killed(&mut self) -> bool {
         self.wait()
-            .is_some_and(|s| libc::WIFSIGNALED(s) && libc::WTERMSIG(s) == libc::SIGKILL)
+            .is_some_and(|status| status.terminating_signal() == Some(Signal::KILL.as_raw()))
     }
 }
 impl Drop for Child<'_> {
     fn drop(&mut self) {
         // Failure-only owned-child cleanup. A successful killed() already reaped.
         if !self.reaped {
-            crate::unix_ffi::kill_pid(self.pid, libc::SIGKILL);
-            loop {
-                if unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), 0) } >= 0 {
-                    break;
-                }
-                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    break;
-                }
-            }
+            let _ = kill_process(self.pid, Signal::KILL);
+            while matches!(
+                waitpid(Some(self.pid), WaitOptions::empty()),
+                Err(Errno::INTR)
+            ) {}
         }
     }
 }
@@ -311,22 +355,19 @@ impl Case {
 
 fn rejection_marker() -> bool {
     let bytes = b"ARX_A4_OMITTED_S7_REJECTED\n";
+    let stdout = std::io::stdout();
     let mut offset = 0;
     for _ in 0..64 {
-        let rc = unsafe {
-            libc::write(
-                libc::STDOUT_FILENO,
-                bytes[offset..].as_ptr().cast(),
-                bytes.len() - offset,
-            )
-        };
-        if rc > 0 {
-            offset += usize::try_from(rc).expect("A4 write returned a positive byte count");
-            if offset == bytes.len() {
-                return true;
+        match rustix::io::write(&stdout, &bytes[offset..]) {
+            Ok(0) => return false,
+            Ok(written) => {
+                offset += written;
+                if offset == bytes.len() {
+                    return true;
+                }
             }
-        } else if rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            return false;
+            Err(Errno::INTR) => {}
+            Err(_) => return false,
         }
     }
     false
@@ -417,7 +458,7 @@ fn fixture(case: Case) {
     assert_parent_fds_cloexec();
     for fd in [&ready, &release] {
         assert!(fd.as_raw_fd() > 2);
-        assert!(crate::unix_ffi::set_fd_flags(fd.as_fd(), 0).is_ok());
+        assert!(fcntl_setfd(fd, FdFlags::empty()).is_ok());
     }
     let pid = unsafe { libc::fork() };
     if pid == 0 {
@@ -445,7 +486,7 @@ fn fixture(case: Case) {
     }
     // Construct the guard before any parent assertion that could unwind.
     let mut child = (pid > 0).then(|| Child {
-        pid,
+        pid: Pid::from_raw(pid).expect("A4 child PID is positive"),
         reaped: false,
         deadline,
         last: start,
@@ -454,7 +495,7 @@ fn fixture(case: Case) {
         leaf: &leaf,
     });
     for fd in [&ready, &release] {
-        assert!(crate::unix_ffi::set_fd_flags(fd.as_fd(), libc::FD_CLOEXEC).is_ok());
+        assert!(fcntl_setfd(fd, FdFlags::CLOEXEC).is_ok());
     }
     drop((ready, release));
     let child = child.as_mut().expect("A4 fork failed");
