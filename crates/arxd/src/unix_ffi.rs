@@ -1,14 +1,15 @@
 //! Audited POSIX helpers for calls that were duplicated across `arxd`.
 //!
 //! These wrappers borrow Rust-owned descriptors and C strings. They use
-//! `rustix` for directory-relative creation, opening, removal, and `fsync`.
-//! The remaining `unsafe` blocks call libc or initialize successful outputs.
-//! Identity, `umask`, and `kill` wrappers do not allocate, so they stay
-//! async-signal-safe. Wrappers that return `io::Result` build `io::Error`
-//! only on failure.
+//! `rustix` for process identity, `umask`, and typed descriptor operations.
+//! The identity and `umask` calls reach libc or a direct syscall without
+//! allocation. The raw libc `kill` call also stays async-signal-safe.
 #![cfg(unix)]
 
-use rustix::fs::{self, AtFlags, Mode, OFlags};
+use rustix::{
+    fs::{self, AtFlags, FlockOperation, Mode, OFlags},
+    process,
+};
 use std::{
     ffi::CStr,
     io,
@@ -28,47 +29,41 @@ pub(crate) mod storage;
 /// Effective user id of the calling process. `geteuid` cannot fail.
 #[must_use]
 pub(crate) fn effective_uid() -> libc::uid_t {
-    // SAFETY: `geteuid` reads the calling process and takes no pointers.
-    unsafe { libc::geteuid() }
+    process::geteuid().as_raw()
 }
 
 /// Effective group id of the calling process. `getegid` cannot fail.
 #[must_use]
 pub(crate) fn effective_gid() -> libc::gid_t {
-    // SAFETY: `getegid` reads the calling process and takes no pointers.
-    unsafe { libc::getegid() }
+    process::getegid().as_raw()
 }
 
 /// Real user id of the calling process. `getuid` cannot fail.
 #[must_use]
 pub(crate) fn real_uid() -> libc::uid_t {
-    // SAFETY: `getuid` reads the calling process and takes no pointers.
-    unsafe { libc::getuid() }
+    process::getuid().as_raw()
 }
 
 /// Real group id of the calling process. `getgid` cannot fail.
 #[must_use]
 pub(crate) fn real_gid() -> libc::gid_t {
-    // SAFETY: `getgid` reads the calling process and takes no pointers.
-    unsafe { libc::getgid() }
+    process::getgid().as_raw()
 }
 
 /// Process id of the caller. `getpid` cannot fail.
 #[cfg(test)]
 #[must_use]
 pub(crate) fn process_id() -> libc::pid_t {
-    // SAFETY: `getpid` reads the calling process and takes no pointers.
-    unsafe { libc::getpid() }
+    process::getpid().as_raw_pid()
 }
 
 /// Sets the process file mode creation mask and returns the previous mask.
 pub(crate) fn umask(mask: libc::mode_t) -> libc::mode_t {
-    // SAFETY: `umask` takes the mode by value and cannot fail.
-    unsafe { libc::umask(mask) }
+    process::umask(Mode::from_bits_retain(mask)).bits()
 }
 
-/// Sends `signal` to `pid`. The raw return is `0` or `-1`, and `errno` is left
-/// unchanged for the caller. Signal `0` checks existence and does not deliver.
+/// Sends `signal` to `pid`. Returns `0` on success or `-1` on failure with
+/// libc's `errno` available to the caller. Signal `0` checks without delivering.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn kill_pid(pid: libc::pid_t, signal: libc::c_int) -> libc::c_int {
     // SAFETY: `kill` takes a process id and a signal number by value.
@@ -81,6 +76,7 @@ pub(crate) fn kill_pid(pid: libc::pid_t, signal: libc::c_int) -> libc::c_int {
 ///
 /// Returns the last OS error when `fstat` does not report success.
 pub(crate) fn fstat(fd: BorrowedFd<'_>) -> io::Result<libc::stat> {
+    // Rustix uses a distinct Linux Stat type and normalizes timestamps on Apple.
     let mut stat = MaybeUninit::<libc::stat>::zeroed();
     // SAFETY: `fd` stays borrowed for the call, and `stat` is writable storage.
     let rc = unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) };
@@ -111,9 +107,17 @@ pub(crate) fn fstatat(
 ///
 /// Returns the last OS error when `fchmod` does not report success.
 pub(crate) fn fchmod(fd: BorrowedFd<'_>, mode: libc::mode_t) -> io::Result<()> {
-    // SAFETY: `fd` is borrowed for the call and `mode` is passed by value.
-    let rc = unsafe { libc::fchmod(fd.as_raw_fd(), mode) };
-    status(rc)
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    {
+        // Preserve musl's libc fallback for O_PATH descriptors.
+        // SAFETY: `fd` is borrowed for the call and `mode` is passed by value.
+        let rc = unsafe { libc::fchmod(fd.as_raw_fd(), mode) };
+        status(rc)
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "musl")))]
+    {
+        fs::fchmod(fd, Mode::from_bits_retain(mode)).map_err(Into::into)
+    }
 }
 
 /// `fchown` on a borrowed descriptor.
@@ -122,9 +126,20 @@ pub(crate) fn fchmod(fd: BorrowedFd<'_>, mode: libc::mode_t) -> io::Result<()> {
 ///
 /// Returns the last OS error when `fchown` does not report success.
 pub(crate) fn fchown(fd: BorrowedFd<'_>, uid: libc::uid_t, gid: libc::gid_t) -> io::Result<()> {
-    // SAFETY: `fd` is borrowed for the call. The ids are passed by value.
-    let rc = unsafe { libc::fchown(fd.as_raw_fd(), uid, gid) };
-    status(rc)
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    {
+        // Preserve musl's libc fallback for O_PATH descriptors.
+        // SAFETY: `fd` is borrowed for the call. The ids are passed by value.
+        let rc = unsafe { libc::fchown(fd.as_raw_fd(), uid, gid) };
+        status(rc)
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "musl")))]
+    {
+        // POSIX uses (uid_t)-1 and (gid_t)-1 to leave each id unchanged.
+        let owner = (uid != libc::uid_t::MAX).then(|| process::Uid::from_raw(uid));
+        let group = (gid != libc::gid_t::MAX).then(|| process::Gid::from_raw(gid));
+        fs::fchown(fd, owner, group).map_err(Into::into)
+    }
 }
 
 /// `fsync` on a borrowed descriptor.
@@ -142,9 +157,25 @@ pub(crate) fn fsync(fd: BorrowedFd<'_>) -> io::Result<()> {
 ///
 /// Returns the last OS error when `flock` does not report success.
 pub(crate) fn flock(fd: BorrowedFd<'_>, operation: libc::c_int) -> io::Result<()> {
-    // SAFETY: `fd` is borrowed for the call. The operation is passed by value.
-    let rc = unsafe { libc::flock(fd.as_raw_fd(), operation) };
-    status(rc)
+    const SHARED_NONBLOCKING: libc::c_int = libc::LOCK_SH | libc::LOCK_NB;
+    const EXCLUSIVE_NONBLOCKING: libc::c_int = libc::LOCK_EX | libc::LOCK_NB;
+    const UNLOCK_NONBLOCKING: libc::c_int = libc::LOCK_UN | libc::LOCK_NB;
+
+    let operation = match operation {
+        libc::LOCK_SH => FlockOperation::LockShared,
+        libc::LOCK_EX => FlockOperation::LockExclusive,
+        libc::LOCK_UN => FlockOperation::Unlock,
+        SHARED_NONBLOCKING => FlockOperation::NonBlockingLockShared,
+        EXCLUSIVE_NONBLOCKING => FlockOperation::NonBlockingLockExclusive,
+        UNLOCK_NONBLOCKING => FlockOperation::NonBlockingUnlock,
+        _ => {
+            // Let the kernel handle operations outside the enum, such as Linux LOCK_MAND.
+            // SAFETY: `fd` is borrowed for the call. The operation is passed by value.
+            let rc = unsafe { libc::flock(fd.as_raw_fd(), operation) };
+            return status(rc);
+        }
+    };
+    fs::flock(fd, operation).map_err(Into::into)
 }
 
 /// `fcntl` `F_GETFL` status flags.
@@ -153,9 +184,9 @@ pub(crate) fn flock(fd: BorrowedFd<'_>, operation: libc::c_int) -> io::Result<()
 ///
 /// Returns the last OS error when `fcntl` returns `-1`.
 pub(crate) fn status_flags(fd: BorrowedFd<'_>) -> io::Result<libc::c_int> {
-    // SAFETY: `fd` is borrowed. `F_GETFL` only reads the status flags.
-    let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-    fcntl_result(rc)
+    fs::fcntl_getfl(fd)
+        .map(|flags| flags.bits().cast_signed())
+        .map_err(Into::into)
 }
 
 /// `fcntl` `F_SETFL`, replacing the status flags with `flags`.
@@ -164,9 +195,21 @@ pub(crate) fn status_flags(fd: BorrowedFd<'_>) -> io::Result<libc::c_int> {
 ///
 /// Returns the last OS error when `fcntl` returns `-1`.
 pub(crate) fn set_status_flags(fd: BorrowedFd<'_>, flags: libc::c_int) -> io::Result<()> {
-    // SAFETY: `fd` is borrowed. `F_SETFL` takes the new flags by value.
-    let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags) };
-    fcntl_result(rc).map(|_| ())
+    #[cfg(target_os = "linux")]
+    {
+        // Rustix's Linux raw backend adds O_LARGEFILE before the kernel sees the flags.
+        // SAFETY: `fd` is borrowed. `F_SETFL` takes the new flags by value.
+        let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags) };
+        if rc == -1 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        fs::fcntl_setfl(fd, OFlags::from_bits_retain(flags.cast_unsigned())).map_err(Into::into)
+    }
 }
 
 /// `fcntl` `F_SETFD` descriptor flags, such as `FD_CLOEXEC` or `0`.
@@ -176,9 +219,9 @@ pub(crate) fn set_status_flags(fd: BorrowedFd<'_>, flags: libc::c_int) -> io::Re
 /// Returns the last OS error when `fcntl` returns `-1`.
 #[cfg(test)]
 pub(crate) fn set_fd_flags(fd: BorrowedFd<'_>, flags: libc::c_int) -> io::Result<()> {
-    // SAFETY: `fd` is borrowed. `F_SETFD` takes the new flags by value.
-    let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags) };
-    fcntl_result(rc).map(|_| ())
+    use rustix::io::{FdFlags, fcntl_setfd};
+
+    fcntl_setfd(fd, FdFlags::from_bits_retain(flags.cast_unsigned())).map_err(Into::into)
 }
 
 /// Opens `path` relative to `dir` without a creation mode.
@@ -247,14 +290,6 @@ fn status(rc: libc::c_int) -> io::Result<()> {
     }
 }
 
-fn fcntl_result(rc: libc::c_int) -> io::Result<libc::c_int> {
-    if rc == -1 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(rc)
-    }
-}
-
 fn initialized(rc: libc::c_int, stat: MaybeUninit<libc::stat>) -> io::Result<libc::stat> {
     if rc == 0 {
         // SAFETY: the preceding fstat or fstatat returned success and wrote the complete stat.
@@ -302,7 +337,9 @@ mod tests {
             0o600,
         )
         .unwrap();
-        fchown(file.as_fd(), effective_uid(), effective_gid()).unwrap();
+        fchown(file.as_fd(), effective_uid(), libc::gid_t::MAX).unwrap();
+        fchown(file.as_fd(), libc::uid_t::MAX, effective_gid()).unwrap();
+        fchown(file.as_fd(), libc::uid_t::MAX, libc::gid_t::MAX).unwrap();
         let info = fstat(file.as_fd()).unwrap();
         assert_eq!(info.st_uid, effective_uid());
         assert_eq!(info.st_gid, effective_gid());
@@ -313,13 +350,29 @@ mod tests {
         assert_eq!(i64::from(process_id()), i64::from(std::process::id()));
     }
 
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    #[test]
+    fn musl_fchmod_and_fchown_accept_path_only_descriptors() {
+        let (dir, parent) = scratch();
+        let file = File::create(dir.path().join("path-only")).unwrap();
+        let path_only =
+            openat(parent.as_fd(), c"path-only", libc::O_PATH | libc::O_CLOEXEC).unwrap();
+
+        fchmod(path_only.as_fd(), 0o640).unwrap();
+        fchown(path_only.as_fd(), effective_uid(), effective_gid()).unwrap();
+        let info = fstat(file.as_fd()).unwrap();
+        assert_eq!(info.st_mode & 0o777, 0o640);
+        assert_eq!(info.st_uid, effective_uid());
+        assert_eq!(info.st_gid, effective_gid());
+    }
+
     #[test]
     fn umask_round_trip_restores_the_previous_mask() {
         if std::env::var_os("ARX_UNIX_FFI_UMASK_CHILD").is_some() {
             let inherited = umask(0o077);
             let _ = umask(inherited);
             let alternate = inherited ^ 0o007;
-            let seen = umask(alternate);
+            let seen = umask(alternate | libc::S_IFREG);
             assert_eq!(seen, inherited);
             assert_ne!(alternate, inherited);
             let restored = umask(inherited);
@@ -387,10 +440,16 @@ mod tests {
 
         let status = status_flags(file.as_fd()).unwrap();
         set_status_flags(file.as_fd(), status | libc::O_NONBLOCK).unwrap();
-        assert_ne!(status_flags(file.as_fd()).unwrap() & libc::O_NONBLOCK, 0);
-        set_fd_flags(file.as_fd(), libc::FD_CLOEXEC).unwrap();
+        assert_eq!(
+            status_flags(file.as_fd()).unwrap(),
+            status | libc::O_NONBLOCK
+        );
+        set_status_flags(file.as_fd(), status).unwrap();
+        assert_eq!(status_flags(file.as_fd()).unwrap(), status);
         set_fd_flags(file.as_fd(), 0).unwrap();
+        assert!(!fcntl_getfd(&file).unwrap().contains(FdFlags::CLOEXEC));
         set_fd_flags(file.as_fd(), libc::FD_CLOEXEC).unwrap();
+        assert!(fcntl_getfd(&file).unwrap().contains(FdFlags::CLOEXEC));
 
         drop(file);
         unlinkat(parent.as_fd(), c"leaf", 0).unwrap();
@@ -398,6 +457,37 @@ mod tests {
         assert_eq!(missing.raw_os_error(), Some(libc::ENOENT));
         drop(nested);
         unlinkat(parent.as_fd(), c"nested", libc::AT_REMOVEDIR).unwrap();
+    }
+
+    #[test]
+    fn flock_preserves_contention_and_nonblocking_unlock() {
+        let (dir, _parent) = scratch();
+        let path = dir.path().join("lock");
+        let held = File::create(&path).unwrap();
+        let other = File::open(&path).unwrap();
+
+        flock(held.as_fd(), libc::LOCK_EX).unwrap();
+        let error = flock(other.as_fd(), libc::LOCK_SH | libc::LOCK_NB).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EWOULDBLOCK));
+        flock(held.as_fd(), libc::LOCK_UN | libc::LOCK_NB).unwrap();
+        flock(other.as_fd(), libc::LOCK_SH | libc::LOCK_NB).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn flock_preserves_the_kernel_error_for_an_invalid_operation() {
+        let (dir, _parent) = scratch();
+        let file = File::create(dir.path().join("lock")).unwrap();
+        #[cfg(target_os = "linux")]
+        let expected = libc::EINVAL;
+        #[cfg(target_os = "macos")]
+        let expected = libc::EBADF;
+        assert_eq!(
+            flock(file.as_fd(), libc::LOCK_NB)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(expected)
+        );
     }
 
     #[test]
