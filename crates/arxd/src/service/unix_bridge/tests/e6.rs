@@ -139,7 +139,7 @@ fn domain(
     + 'static,
 ) -> AdmissionDomain {
     let mut v = fixture();
-    v["limits"]["memory_bytes"] = json!(16777216);
+    v["limits"]["memory_bytes"] = json!(16_777_216);
     v["limits"]["max_concurrent_runs"] = json!(limit);
     let c = parse(v, &FakeResolver::default()).unwrap();
     AdmissionDomain::new(
@@ -272,33 +272,39 @@ async fn t14_t17_rights_tools_and_private_bytes() {
         "exit_nonzero",
     ] {
         let calls = Arc::new(AtomicUsize::new(0));
-        let d = domain(
+        let domain = domain(
             ready(),
             Arc::new(AtomicBool::new(false)),
             calls.clone(),
             1,
             move |_, _, _| Ok(probe(sudo)),
         );
-        let e = d.handle();
+        let executor = domain.handle();
         let dir = private_temp();
-        let a = activity(&dir);
-        let out = call(&e, &a, true).await.ok().unwrap();
+        let store = activity(&dir);
+        let out = call(&executor, &store, true).await.ok().unwrap();
         assert!(
             out["tools"]
                 .as_array()
                 .is_some_and(|t| t.len() == TOOLS.len()),
             "row N tools"
         );
-        row(&a, "succeeded", None, None);
+        row(&store, "succeeded", None, None);
         if ["exit_zero", "untrusted", "unknown"].contains(&sudo) {
-            refused(call(&e, &a, false).await, Unavailable::RightsMismatch);
-            row(&a, "refused", Some("preflight_failed"), None);
+            refused(
+                call(&executor, &store, false).await,
+                Unavailable::RightsMismatch,
+            );
+            row(&store, "refused", Some("preflight_failed"), None);
             assert!(calls.load(Ordering::Acquire) == 1, "rights latch");
         } else {
-            assert!(call(&e, &a, false).await.is_ok(), "rights allowed");
+            assert!(
+                call(&executor, &store, false).await.is_ok(),
+                "rights allowed"
+            );
             assert!(calls.load(Ordering::Acquire) == 2, "second call");
         }
-        let rows = serde_json::to_string(&list(&a)).unwrap();
+        let rows = serde_json::to_string(&list(&store)).unwrap();
         for text in [out.to_string(), rows] {
             assert!(
                 !text.contains("no_new_privs")
@@ -307,17 +313,17 @@ async fn t14_t17_rights_tools_and_private_bytes() {
                 "private rights withheld"
             );
         }
-        e.drain().await.unwrap();
-        drop(a);
-        drop(e);
-        drop(d);
+        executor.drain().await.unwrap();
+        drop(store);
+        drop(executor);
+        drop(domain);
         for entry in std::fs::read_dir(dir.path()).unwrap() {
-            let p = entry.unwrap().path();
-            if p.is_file() {
-                let b = std::fs::read(p).unwrap();
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let bytes = std::fs::read(path).unwrap();
                 for marker in [b"no_new_privs".as_slice(), b"sudo", b"{\"rights\""] {
                     assert!(
-                        !b.windows(marker.len()).any(|w| w == marker),
+                        !bytes.windows(marker.len()).any(|w| w == marker),
                         "private database bytes"
                     );
                 }
