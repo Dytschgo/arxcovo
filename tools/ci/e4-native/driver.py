@@ -22,8 +22,10 @@ TESTS = tuple(PREFIX + name for name in NAMES)
 S6 = "s6_probe_bounded_order_root_cwd_and_deadline"
 L8 = "exec::hierarchy::linux::tests::l8_unprivileged_hardening_zero_changes"
 LIMIT = 2 * 1024 * 1024
-# Leave one minute of the 14-minute workflow timeout for setup and teardown.
-HARNESS_SECONDS = 13 * 60
+# Allow 250s for cold builds, 12s for initial baselines, 470s for mutations,
+# and 110s for the restored baseline, plus 58s of variance.
+# Leave one minute of the 16-minute workflow timeout for setup and teardown.
+HARNESS_SECONDS = 15 * 60
 # Hosted cold library builds hit 180s, and the first S6 run took 46.889s.
 FIRST_LIBRARY_BUILD_SECONDS = 300
 FIRST_S6_BUILD_SECONDS = 90

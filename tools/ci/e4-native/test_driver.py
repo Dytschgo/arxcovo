@@ -279,51 +279,66 @@ class HarnessTests(unittest.TestCase):
     def test_all_eleven_kills_require_final_restored_baselines(self):
         rows = [{**self.row, "mutation": f"S8_synthetic_{n}"} for n in range(10)]
         rows.append({**self.row, "mutation": "S11_nnp_true", "blocker": None})
-        calls = []
-        elapsed = 0
-        durations = iter([225, 42, 1, 1, 5] + [35] * 10 + [36, 36, 1, 15])
 
-        def runner(cmd, root, seconds, limit=d.LIMIT):
-            nonlocal elapsed
-            if cmd[0] == "git":
-                return 0, "".join(f"100644 {'b'*40} 0\t{p}\0" for p in (*d.TARGETS, d.MANIFEST)), 0.01
-            calls.append((cmd, seconds))
-            duration = next(durations)
-            self.assertLess(duration, seconds)
-            elapsed += duration
-            if 6 <= len(calls) <= 16:
-                self.assertNotIn("--no-run", cmd)
-                self.assertIn(b"MUTANT", self.target.read_bytes())
-                return 100, status("FAIL", d.TESTS[0]) + "error: test run failed\n", duration
-            for target in d.TARGETS:
-                self.assertEqual((self.root / target).read_bytes(), self.original)
-            if "--no-run" in cmd:
-                return 0, "", duration
-            selection = cmd[cmd.index("-E") + 1]
-            if selection == f"test(={d.S6})":
-                return 0, status("PASS", d.S6, "unix_shim"), duration
-            names = (d.L8,) if selection == f"test(={d.L8})" else d.TESTS
-            return 0, "".join(status("PASS", n) for n in names), duration
-        output = io.StringIO()
-        with patch.object(d, "PINS", {p: d.sha(self.original) for p in d.TARGETS}), \
-                patch.object(d, "load_mutations", return_value=rows), \
-                patch.object(d.time, "monotonic", side_effect=lambda: elapsed), \
-                contextlib.redirect_stdout(output):
-            self.assertEqual(d.execute(self.root, runner), 0)
-        evidence = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual(sum(r["status"] == "killed" for r in evidence), 11)
-        self.assertEqual(sum(r["status"] == "blocked" for r in evidence), 0)
-        self.assertEqual([cmd for cmd, _ in calls[:2]], [
-            ["cargo", "nextest", "run", "--locked", "-p", "arxd", "--lib", "--no-run", "--color", "never"],
-            ["cargo", "nextest", "run", "--locked", "-p", "arxd", "--test", "unix_shim",
-             "--no-run", "--color", "never"],
-        ])
-        self.assertEqual([cmd for cmd, _ in calls[2:5]], [
-            d.command(), d.command(d.L8), d.command(d.S6, "unix_shim"),
-        ])
-        # The final mutant starts at 624s, leaving 46s before the 110s reserve.
-        self.assertEqual([seconds for _, seconds in calls],
-                         [300, 90, 75, 15, 20] + [75] * 10 + [46, 75, 15, 20])
+        def exercise(mutation_durations):
+            calls = []
+            elapsed = 0
+            durations = iter([196, 53, 4, 1, 5, *mutation_durations, 35, 31, 1, 16])
+
+            def runner(cmd, root, seconds, limit=d.LIMIT):
+                nonlocal elapsed
+                if cmd[0] == "git":
+                    return 0, "".join(f"100644 {'b'*40} 0\t{p}\0" for p in (*d.TARGETS, d.MANIFEST)), 0.01
+                calls.append((cmd, seconds))
+                duration = next(durations)
+                if duration >= seconds:
+                    elapsed += max(seconds, 0)
+                    raise d.GuardError("deadline")
+                elapsed += duration
+                if 6 <= len(calls) <= 16:
+                    self.assertNotIn("--no-run", cmd)
+                    self.assertIn(b"MUTANT", self.target.read_bytes())
+                    return 100, status("FAIL", d.TESTS[0]) + "error: test run failed\n", duration
+                for target in d.TARGETS:
+                    self.assertEqual((self.root / target).read_bytes(), self.original)
+                if "--no-run" in cmd:
+                    return 0, "", duration
+                selection = cmd[cmd.index("-E") + 1]
+                if selection == f"test(={d.S6})":
+                    return 0, status("PASS", d.S6, "unix_shim"), duration
+                names = (d.L8,) if selection == f"test(={d.L8})" else d.TESTS
+                return 0, "".join(status("PASS", n) for n in names), duration
+
+            output = io.StringIO()
+            with patch.object(d, "PINS", {p: d.sha(self.original) for p in d.TARGETS}), \
+                    patch.object(d, "load_mutations", return_value=rows), \
+                    patch.object(d.time, "monotonic", side_effect=lambda: elapsed), \
+                    contextlib.redirect_stdout(output):
+                result = d.execute(self.root, runner)
+            evidence = [json.loads(line) for line in output.getvalue().splitlines()]
+            self.assertEqual(result, 0, [row for row in evidence if row["status"] == "failed_closed"])
+            self.assertEqual(sum(r["status"] == "killed" for r in evidence), 11)
+            self.assertEqual(sum(r["status"] == "blocked" for r in evidence), 0)
+            self.assertEqual([cmd for cmd, _ in calls[:2]], [
+                ["cargo", "nextest", "run", "--locked", "-p", "arxd", "--lib", "--no-run", "--color", "never"],
+                ["cargo", "nextest", "run", "--locked", "-p", "arxd", "--test", "unix_shim",
+                 "--no-run", "--color", "never"],
+            ])
+            self.assertEqual([cmd for cmd, _ in calls[2:5]], [
+                d.command(), d.command(d.L8), d.command(d.S6, "unix_shim"),
+            ])
+            self.assertEqual([cmd for cmd, _ in calls[-3:]], [cmd for cmd, _ in calls[2:5]])
+            return [seconds for _, seconds in calls]
+
+        # Rounded timings from hosted job 149586454556, with the final kill
+        # duration from the preceding pass. The 780s total gave that kill 21s.
+        hosted = [43, 44, 34, 28, 40, 40, 52, 51, 42, 16]
+        self.assertEqual(exercise(hosted),
+                         [300, 90, 75, 15, 20] + [75] * 11 + [75, 15, 20])
+        # Adding 10s to each completed mutation puts the last two starts at
+        # 723s and 749s. Both are capped by the 110s final-baseline reserve.
+        self.assertEqual(exercise([duration + 10 for duration in hosted]),
+                         [300, 90, 75, 15, 20] + [75] * 9 + [67, 41, 75, 15, 20])
 
     def test_workflow_is_separate_read_only_plain_pr_with_fixed_actions(self):
         root = Path(__file__).absolute().parents[3]
@@ -331,7 +346,9 @@ class HarnessTests(unittest.TestCase):
         reference = (root / ".github/workflows/e3-native-evidence.yml").read_text()
         self.assertEqual(__import__("re").findall(r"uses: (.+)", workflow),
                          __import__("re").findall(r"uses: (.+)", reference))
-        for fragment in ("  pull_request:\n", "  contents: read\n", "timeout-minutes: 14",
+        self.assertIn("    timeout-minutes: 16\n", workflow)
+        self.assertEqual(d.HARNESS_SECONDS, 16 * 60 - 60)
+        for fragment in ("  pull_request:\n", "  contents: read\n",
                          "CARGO_PROFILE_DEV_DEBUG: '0'", "CARGO_INCREMENTAL: '1'",
                          "cargo-nextest@0.9.151", "persist-credentials: false",
                          "docs/evidence/linux-rights-probe-e4-native.md"):
