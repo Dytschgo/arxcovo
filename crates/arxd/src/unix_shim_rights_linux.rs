@@ -26,63 +26,69 @@ const DEADLINE: Duration = Duration::from_secs(5);
 const NULL: &CStr = c"/dev/null";
 const CWD: &CStr = c"/";
 
+#[cfg_attr(not(test), derive(Default))]
 struct Settings {
     #[cfg(test)]
     anchor: CString,
-    #[cfg(not(test))]
-    anchor: &'static CStr,
+    #[cfg(test)]
     owner: u32,
+    #[cfg(test)]
     deadline: Duration,
     #[cfg(test)]
     argv: Vec<CString>,
-    #[cfg(not(test))]
-    argv: &'static [&'static CStr],
     #[cfg(test)]
     env: Vec<CString>,
-    #[cfg(not(test))]
-    env: &'static [&'static CStr],
 }
 impl Settings {
     fn anchor(&self) -> &CStr {
         #[cfg(test)]
         return &self.anchor;
         #[cfg(not(test))]
-        self.anchor
+        ANCHOR
     }
     fn owner(&self) -> u32 {
-        self.owner
+        #[cfg(test)]
+        return self.owner;
+        #[cfg(not(test))]
+        OWNER
     }
     fn deadline(&self) -> Duration {
-        self.deadline
+        #[cfg(test)]
+        return self.deadline;
+        #[cfg(not(test))]
+        DEADLINE
     }
     fn argv(&self) -> Vec<*const libc::c_char> {
+        #[cfg(test)]
         let mut values: Vec<_> = self.argv.iter().map(|s| s.as_ptr()).collect();
+        #[cfg(not(test))]
+        let mut values: Vec<_> = ARGV.iter().map(|s| s.as_ptr()).collect();
         values.push(std::ptr::null());
         values
     }
     fn env(&self) -> Vec<*const libc::c_char> {
+        #[cfg(test)]
         let mut values: Vec<_> = self.env.iter().map(|s| s.as_ptr()).collect();
+        #[cfg(not(test))]
+        let mut values: Vec<_> = ENV.iter().map(|s| s.as_ptr()).collect();
         values.push(std::ptr::null());
         values
     }
 }
+#[cfg(test)]
 impl Default for Settings {
     fn default() -> Self {
         Self {
             #[cfg(test)]
             anchor: ANCHOR.into(),
-            #[cfg(not(test))]
-            anchor: ANCHOR,
+            #[cfg(test)]
             owner: OWNER,
+            #[cfg(test)]
             deadline: DEADLINE,
             #[cfg(test)]
             argv: ARGV.iter().map(|s| CString::from(*s)).collect(),
-            #[cfg(not(test))]
-            argv: ARGV,
             #[cfg(test)]
             env: ENV.iter().map(|s| CString::from(*s)).collect(),
-            #[cfg(not(test))]
-            env: ENV,
         }
     }
 }
@@ -339,7 +345,9 @@ fn open_directory(parent: impl AsFd, name: &CStr, owner: u32) -> Result<OwnedFd,
 #[cfg(test)]
 fn directory(parent: i32, name: &CStr, owner: u32) -> Result<OwnedFd, &'static str> {
     // The out-of-line fixtures pass the traditional cwd sentinel.
-    assert_eq!(parent, libc::AT_FDCWD);
+    if parent != libc::AT_FDCWD {
+        return Err("unknown");
+    }
     open_directory(fs::CWD, name, owner)
 }
 fn candidate(root: &OwnedFd, parts: &[&CStr], owner: u32) -> Result<OwnedFd, &'static str> {
@@ -562,7 +570,7 @@ fn execute(executable: &OwnedFd, settings: &Settings) -> &'static str {
         }
     }
     let Some(pid) = Pid::from_raw(pid) else {
-        unreachable!("the child branch exits without returning");
+        return "unknown";
     };
     let child = Child { pid, reaped: false };
     drop(write);

@@ -740,7 +740,7 @@ fn s12_e4_portable_production_pins() {
         "#[cfg(not(test))] let mut values: Vec<_> = ENV.iter().map(|s| s.as_ptr()).collect();",
         "#[cfg(test)] hook: impl FnOnce()",
         "#[cfg(test)] hook();",
-        "libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC",
+        "OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC",
     ] {
         let pin = tokens(snippet);
         assert!(t.windows(pin.len()).any(|w| w == pin), "E4 production pin");
