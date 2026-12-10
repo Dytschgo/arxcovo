@@ -76,7 +76,11 @@ pub(crate) fn kill_pid(pid: libc::pid_t, signal: libc::c_int) -> libc::c_int {
 ///
 /// Returns the last OS error when `fstat` does not report success.
 pub(crate) fn fstat(fd: BorrowedFd<'_>) -> io::Result<libc::stat> {
-    stat_at(fd, None)
+    // Rustix uses a distinct Linux Stat type and normalizes timestamps on Apple.
+    let mut stat = MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `fd` stays borrowed for the call, and `stat` is writable storage.
+    let rc = unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) };
+    initialized(rc, stat)
 }
 
 /// `fstatat` relative to a borrowed directory descriptor.
@@ -90,24 +94,11 @@ pub(crate) fn fstatat(
     path: &CStr,
     flags: libc::c_int,
 ) -> io::Result<libc::stat> {
-    stat_at(dir, Some((path, flags)))
-}
-
-fn stat_at(fd: BorrowedFd<'_>, relative: Option<(&CStr, libc::c_int)>) -> io::Result<libc::stat> {
-    // Preserve the libc stat ABI. Rustix uses a distinct Stat on Linux and Apple.
     let mut stat = MaybeUninit::<libc::stat>::zeroed();
-    // SAFETY: The borrowed descriptor, optional C string and writable storage
-    // stay live until the syscall returns. Success initializes stat.
-    unsafe {
-        let rc = match relative {
-            Some((path, flags)) => {
-                libc::fstatat(fd.as_raw_fd(), path.as_ptr(), stat.as_mut_ptr(), flags)
-            }
-            None => libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()),
-        };
-        status(rc)?;
-        Ok(stat.assume_init())
-    }
+    // SAFETY: `dir` is borrowed, `path` is a NUL-terminated string, and `stat`
+    // is writable storage that outlives the call.
+    let rc = unsafe { libc::fstatat(dir.as_raw_fd(), path.as_ptr(), stat.as_mut_ptr(), flags) };
+    initialized(rc, stat)
 }
 
 /// `fchmod` on a borrowed descriptor.
@@ -294,6 +285,15 @@ pub(crate) fn mkdirat(dir: BorrowedFd<'_>, path: &CStr, mode: libc::mode_t) -> i
 fn status(rc: libc::c_int) -> io::Result<()> {
     if rc == 0 {
         Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn initialized(rc: libc::c_int, stat: MaybeUninit<libc::stat>) -> io::Result<libc::stat> {
+    if rc == 0 {
+        // SAFETY: the preceding fstat or fstatat returned success and wrote the complete stat.
+        Ok(unsafe { stat.assume_init() })
     } else {
         Err(io::Error::last_os_error())
     }

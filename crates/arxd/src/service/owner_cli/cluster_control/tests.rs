@@ -1,8 +1,5 @@
 use super::*;
-use rustix::{
-    process::{Pid, Signal as ProcessSignal},
-    termios::{ControlModes, OutputModes},
-};
+use rustix::process::{Pid, Signal as ProcessSignal};
 use sha2::{Digest, Sha256};
 use std::{
     os::{
@@ -87,14 +84,12 @@ fn valid_paste() -> Paste {
     Paste::copy(format!("arxje1-{}", hex::encode(body)).as_bytes()).unwrap()
 }
 
-fn mode(file: &File) -> Termios {
-    termios::tcgetattr(file).unwrap()
+fn mode(file: &File) -> libc::termios {
+    read_terminal_mode(file).unwrap()
 }
 
 fn noecho(file: &File) -> bool {
-    !mode(file)
-        .local_modes
-        .intersects(LocalModes::ECHO | LocalModes::ICANON)
+    mode(file).c_lflag & (libc::ECHO | libc::ICANON) == 0
 }
 
 fn child_case(case: &str) {
@@ -245,26 +240,25 @@ fn run_pty(case: &str, target: Option<(&Path, u32)>) {
 fn open_pty(case: &str) -> (File, File) {
     let mut master = -1;
     let mut slave = -1;
-    // SAFETY: openpty writes two fresh descriptors to valid storage on success.
-    // The Files take distinct descriptors, and optional outputs are omitted.
-    let (master, slave) = unsafe {
-        assert_eq!(
-            libc::openpty(
-                &raw mut master,
-                &raw mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-            ),
-            0
-        );
-        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    // SAFETY: openpty writes the descriptors to valid storage and the
+    // optional outputs are omitted.
+    let status = unsafe {
+        libc::openpty(
+            &raw mut master,
+            &raw mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
     };
+    assert_eq!(status, 0);
+    // SAFETY: Successful openpty returned two distinct owned descriptors.
+    let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
     if case == "valid-cr" {
         let mut inherited = mode(&slave);
-        inherited.local_modes.insert(LocalModes::EXTPROC);
-        termios::tcsetattr(&slave, OptionalActions::Now, &inherited).unwrap();
-        assert!(mode(&slave).local_modes.contains(LocalModes::EXTPROC));
+        inherited.c_lflag |= libc::EXTPROC;
+        write_terminal_mode(&slave, &inherited).unwrap();
+        assert_ne!(mode(&slave).c_lflag & libc::EXTPROC, 0);
     }
     (master, slave)
 }
@@ -374,12 +368,12 @@ pub(super) fn observe_suffix_drain() {
     }
 }
 
-pub(super) fn transition_readback(mut effective: Termios, restoring: bool) -> Termios {
+pub(super) fn transition_readback(mut effective: libc::termios, restoring: bool) -> libc::termios {
     let case = std::env::var(CHILD);
     if (!restoring && case.as_deref() == Ok("partial-entry"))
         || (restoring && case.as_deref() == Ok("partial-restore"))
     {
-        effective.local_modes.toggle(LocalModes::ECHO);
+        effective.c_lflag ^= libc::ECHO;
     }
     effective
 }
@@ -403,44 +397,48 @@ fn await_suffix_drain(child: &mut std::process::Child, deadline: Instant) {
 }
 
 #[test]
+fn owner_terminal_mode_keeps_libc_ioctl_compatibility() {
+    // An ioctl policy can allow TCGETS/TCSETS and return EPERM for the *2 forms.
+    // Keep libc calls on both the entry and restore paths.
+    let controller = include_str!("../cluster_control.rs");
+    assert!(controller.contains("libc::tcgetattr("));
+    assert!(controller.contains("libc::tcsetattr(file.as_raw_fd(), libc::TCSANOW, mode)"));
+    assert_eq!(controller.matches("read_terminal_mode(file)").count(), 2);
+    assert!(controller.contains("write_terminal_mode(file, mode)"));
+    assert!(!controller.contains("termios::tcgetattr("));
+    assert!(!controller.contains("termios::tcsetattr("));
+}
+
+#[test]
 fn owner_paste_mode_matches_linux_cfmakeraw_with_paste_overrides() {
     let (_master, slave) = open_pty("mode");
     let mut original = mode(&slave);
-    original.input_modes = InputModes::from_bits_retain(!0);
-    original.output_modes = OutputModes::from_bits_retain(!0);
-    original.local_modes = LocalModes::from_bits_retain(!0);
-    original.control_modes = ControlModes::from_bits_retain(!libc::CSIZE | libc::CS7);
-    original.special_codes[SpecialCodeIndex::VMIN] = 7;
-    original.special_codes[SpecialCodeIndex::VTIME] = 9;
+    original.c_iflag = !0;
+    original.c_oflag = !0;
+    original.c_lflag = !0;
+    original.c_cflag = !libc::CSIZE | libc::CS7;
+    original.c_cc[libc::VMIN] = 7;
+    original.c_cc[libc::VTIME] = 9;
 
-    let mut expected = original.clone();
-    expected.input_modes = InputModes::from_bits_retain(
-        !(libc::IGNBRK
-            | libc::BRKINT
-            | libc::PARMRK
-            | libc::ISTRIP
-            | libc::INLCR
-            | libc::IGNCR
-            | libc::IXON),
-    );
-    expected.output_modes = OutputModes::from_bits_retain(!libc::OPOST);
-    expected.local_modes = LocalModes::from_bits_retain(
-        !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG | libc::IEXTEN | libc::EXTPROC),
-    );
-    expected.control_modes =
-        ControlModes::from_bits_retain(!(libc::CSIZE | libc::PARENB) | libc::CS8);
-    expected.special_codes[SpecialCodeIndex::VMIN] = 1;
-    expected.special_codes[SpecialCodeIndex::VTIME] = 0;
+    let mut expected = original;
+    expected.c_iflag = !(libc::IGNBRK
+        | libc::BRKINT
+        | libc::PARMRK
+        | libc::ISTRIP
+        | libc::INLCR
+        | libc::IGNCR
+        | libc::IXON);
+    expected.c_oflag = !libc::OPOST;
+    expected.c_lflag =
+        !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG | libc::IEXTEN | libc::EXTPROC);
+    expected.c_cflag = !(libc::CSIZE | libc::PARENB) | libc::CS8;
+    expected.c_cc[libc::VMIN] = 1;
+    expected.c_cc[libc::VTIME] = 0;
     verify_mode(&paste_input_mode(original), &expected).unwrap();
 
     // The raw conversion must enable CR-to-NL even if it was originally off.
-    let mut no_cr = expected;
-    no_cr.input_modes.remove(InputModes::ICRNL);
-    assert!(
-        paste_input_mode(no_cr)
-            .input_modes
-            .contains(InputModes::ICRNL)
-    );
+    original.c_iflag &= !libc::ICRNL;
+    verify_mode(&paste_input_mode(original), &expected).unwrap();
 }
 
 #[test]
@@ -449,23 +447,23 @@ fn owner_terminal_mode_verification_rejects_partial_kernel_update() {
     let intended = paste_input_mode(mode(&slave));
     verify_mode(&intended, &intended).unwrap();
 
-    let changes: [fn(&mut Termios); 13] = [
-        |m| m.local_modes.toggle(LocalModes::ECHO),
-        |m| m.local_modes.toggle(LocalModes::ECHONL),
-        |m| m.local_modes.toggle(LocalModes::ICANON),
-        |m| m.local_modes.toggle(LocalModes::ISIG),
-        |m| m.local_modes.toggle(LocalModes::IEXTEN),
-        |m| m.input_modes.toggle(InputModes::ICRNL),
-        |m| m.input_modes.toggle(InputModes::ISTRIP),
-        |m| m.output_modes.toggle(OutputModes::OPOST),
-        |m| m.control_modes.toggle(ControlModes::PARENB),
-        |m| m.line_discipline ^= 1,
-        |m| m.special_codes[SpecialCodeIndex::VMIN] ^= 1,
-        |m| m.special_codes[SpecialCodeIndex::VTIME] ^= 1,
-        |m| m.special_codes[SpecialCodeIndex::VINTR] ^= 1,
+    let changes: [fn(&mut libc::termios); 13] = [
+        |m| m.c_lflag ^= libc::ECHO,
+        |m| m.c_lflag ^= libc::ECHONL,
+        |m| m.c_lflag ^= libc::ICANON,
+        |m| m.c_lflag ^= libc::ISIG,
+        |m| m.c_lflag ^= libc::IEXTEN,
+        |m| m.c_iflag ^= libc::ICRNL,
+        |m| m.c_iflag ^= libc::ISTRIP,
+        |m| m.c_oflag ^= libc::OPOST,
+        |m| m.c_cflag ^= libc::PARENB,
+        |m| m.c_line ^= 1,
+        |m| m.c_cc[libc::VMIN] ^= 1,
+        |m| m.c_cc[libc::VTIME] ^= 1,
+        |m| m.c_cc[libc::VINTR] ^= 1,
     ];
     for change in changes {
-        let mut effective = intended.clone();
+        let mut effective = intended;
         change(&mut effective);
         // The same check rejects a denied raw transition or partial restore.
         assert_eq!(

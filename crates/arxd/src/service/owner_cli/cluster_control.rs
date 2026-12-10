@@ -2,16 +2,13 @@
 use crate::service::cluster_owner::{self, Failure, Paste, Reply, Request};
 use rustix::{
     process,
-    termios::{
-        self, InputModes, LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex,
-        SpecialCodes, Termios,
-    },
+    termios::{self, QueueSelector},
 };
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -305,7 +302,7 @@ impl Drop for InputChunk {
 
 struct NoEcho<'a> {
     file: &'a File,
-    original: Termios,
+    original: libc::termios,
     active: bool,
 }
 
@@ -313,8 +310,8 @@ impl<'a> NoEcho<'a> {
     fn enter(tty: &'a Terminal) -> Result<Self, ControlError> {
         tty.foreground().map_err(|_| ControlError::Refused)?;
         let file = tty.0.get_ref();
-        let original = termios::tcgetattr(file).map_err(|_| ControlError::Refused)?;
-        let input = paste_input_mode(original.clone());
+        let original = read_terminal_mode(file).map_err(|_| ControlError::Refused)?;
+        let input = paste_input_mode(original);
 
         let guard = Self {
             file,
@@ -342,40 +339,57 @@ impl Drop for NoEcho<'_> {
     }
 }
 
-fn paste_input_mode(mut mode: Termios) -> Termios {
-    // Rustix 1.1.6 uses the glibc cfmakeraw masks on Linux's raw backend and
-    // delegates to the platform cfmakeraw on its libc backend, including macOS.
-    // Apply the owner paste overrides after that platform-specific transformation.
-    mode.make_raw();
-    mode.local_modes.remove(LocalModes::EXTPROC);
-    mode.input_modes.insert(InputModes::ICRNL);
-    mode.special_codes[SpecialCodeIndex::VMIN] = 1;
-    mode.special_codes[SpecialCodeIndex::VTIME] = 0;
+fn paste_input_mode(mut mode: libc::termios) -> libc::termios {
+    // Linux glibc and musl cfmakeraw masks with the paste overrides folded in:
+    // translate CR to NL, disable EXTPROC, and read one byte without a timer.
+    mode.c_iflag &= !(libc::IGNBRK
+        | libc::BRKINT
+        | libc::PARMRK
+        | libc::ISTRIP
+        | libc::INLCR
+        | libc::IGNCR
+        | libc::IXON);
+    mode.c_iflag |= libc::ICRNL;
+    mode.c_oflag &= !libc::OPOST;
+    mode.c_lflag &=
+        !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG | libc::IEXTEN | libc::EXTPROC);
+    mode.c_cflag = (mode.c_cflag & !(libc::CSIZE | libc::PARENB)) | libc::CS8;
+    mode.c_cc[libc::VMIN] = 1;
+    mode.c_cc[libc::VTIME] = 0;
     mode
 }
 
-fn special_code_bytes(codes: &SpecialCodes) -> &[u8] {
-    // Rustix 1.1.6 exposes only named indices. Verify the unnamed slots too.
-    // SAFETY: SpecialCodes is transparent over an initialized array of bytes.
-    // The returned slice has that array's full size and shares its lifetime.
-    unsafe {
-        std::slice::from_raw_parts(
-            std::ptr::from_ref(codes).cast(),
-            std::mem::size_of_val(codes),
-        )
-    }
+// Preserve the host libc ioctl behavior for reads, writes and restoration.
+// A policy may permit TCGETS/TCSETS while denying TCGETS2/TCSETS2 with EPERM.
+// Rustix 1.1.6's Linux raw backend does not fall back on that error.
+fn read_terminal_mode(file: &File) -> io::Result<libc::termios> {
+    let mut mode = std::mem::MaybeUninit::uninit();
+    // SAFETY: The file owns a live descriptor and tcgetattr writes into mode.
+    let status = unsafe { libc::tcgetattr(file.as_raw_fd(), mode.as_mut_ptr()) };
+    tty_result(status)?;
+    // SAFETY: The successful tcgetattr initialized mode.
+    Ok(unsafe { mode.assume_init() })
 }
 
-fn verify_mode(actual: &Termios, expected: &Termios) -> io::Result<()> {
-    let matches = actual.input_modes == expected.input_modes
-        && actual.output_modes == expected.output_modes
-        && actual.control_modes == expected.control_modes
-        && actual.local_modes == expected.local_modes
-        && actual.line_discipline == expected.line_discipline
-        && special_code_bytes(&actual.special_codes) == special_code_bytes(&expected.special_codes)
-        && actual.input_speed() == expected.input_speed()
-        && actual.output_speed() == expected.output_speed();
-    if matches {
+fn write_terminal_mode(file: &File, mode: &libc::termios) -> io::Result<()> {
+    // SAFETY: The file owns a live descriptor and mode is initialized.
+    let status = unsafe { libc::tcsetattr(file.as_raw_fd(), libc::TCSANOW, mode) };
+    tty_result(status)
+}
+
+fn verify_mode(actual: &libc::termios, expected: &libc::termios) -> io::Result<()> {
+    let matches = actual.c_iflag == expected.c_iflag
+        && actual.c_oflag == expected.c_oflag
+        && actual.c_cflag == expected.c_cflag
+        && actual.c_lflag == expected.c_lflag
+        && actual.c_line == expected.c_line
+        && actual.c_cc == expected.c_cc;
+    // SAFETY: Both termios values are initialized and stay borrowed.
+    let speeds_match = unsafe {
+        libc::cfgetispeed(actual) == libc::cfgetispeed(expected)
+            && libc::cfgetospeed(actual) == libc::cfgetospeed(expected)
+    };
+    if matches && speeds_match {
         Ok(())
     } else {
         Err(io::ErrorKind::PermissionDenied.into())
@@ -386,7 +400,7 @@ fn flush_input(file: &File) -> io::Result<()> {
     termios::tcflush(file, QueueSelector::IFlush).map_err(Into::into)
 }
 
-fn set_mode(file: &File, mode: &Termios, restoring: bool) -> io::Result<()> {
+fn set_mode(file: &File, mode: &libc::termios, restoring: bool) -> io::Result<()> {
     without_sigttou(|| {
         let discarded = flush_input(file);
         if !restoring && discarded.is_err() {
@@ -395,14 +409,12 @@ fn set_mode(file: &File, mode: &Termios, restoring: bool) -> io::Result<()> {
 
         // Attempt restoration even when discard fails. Read back even after an
         // unsuccessful change, since a driver can apply only part of a request.
-        let changed = termios::tcsetattr(file, OptionalActions::Now, mode).map_err(io::Error::from);
-        let verified = termios::tcgetattr(file)
-            .map_err(io::Error::from)
-            .and_then(|actual| {
-                #[cfg(test)]
-                let actual = tests::transition_readback(actual, restoring);
-                verify_mode(&actual, mode)
-            });
+        let changed = write_terminal_mode(file, mode);
+        let verified = read_terminal_mode(file).and_then(|actual| {
+            #[cfg(test)]
+            let actual = tests::transition_readback(actual, restoring);
+            verify_mode(&actual, mode)
+        });
         changed.and(verified).and(discarded)
     })
 }
