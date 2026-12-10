@@ -39,8 +39,8 @@ use windows_sys::Win32::{
     Storage::FileSystem::{
         CREATE_NEW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_READ_ATTRIBUTES,
-        FILE_READ_DATA, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FileRenameInfoEx, OPEN_EXISTING, READ_CONTROL, SetFileInformationByHandle,
+        FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        READ_CONTROL,
     },
 };
 
@@ -56,8 +56,8 @@ fn digest(b: &[u8]) -> [u8; 32] {
 }
 pub(super) use crate::win32::LocalSecurity as Local;
 use crate::win32::{
-    SidRef, current_process_token, drive_type, file_information, last_error, sid_bytes, sid_wide,
-    token_data,
+    RenameInfo, SidRef, current_process_token, drive_type, file_information, last_error, sid_bytes,
+    sid_wide, token_data,
 };
 
 pub(super) fn descriptor(text: &str) -> Result<Local, Failure> {
@@ -629,22 +629,9 @@ impl ProtectedFiles {
             } else {
                 0
             };
-            let (mut buf, size) = rename_info(&s.target, flags);
-            let size_u32 = u32::try_from(size).map_err(|_| Failure::Io)?;
+            let rename = RenameInfo::new(&s.target, flags).map_err(|_| Failure::Io)?;
             rename_attempted = true;
-            // SAFETY: the open file and the aligned rename buffer remain live,
-            // and the declared size includes the terminated name.
-            if unsafe {
-                SetFileInformationByHandle(
-                    s.file.as_raw_handle(),
-                    FileRenameInfoEx,
-                    buf.as_mut_ptr().cast(),
-                    size_u32,
-                )
-            } == 0
-            {
-                return Err(Failure::Io);
-            }
+            rename.apply(s.file.as_handle()).map_err(|_| Failure::Io)?;
             // Once rename starts every error has unknown publication outcome.
             (|| {
                 let mut published = raw_open(
@@ -669,40 +656,6 @@ impl ProtectedFiles {
         }
         result
     }
-}
-/// `FILE_RENAME_INFO` for a full target path with a null root: a zeroed, fully
-/// initialised buffer and the byte size declared to `SetFileInformationByHandle`.
-/// `FileNameLength` excludes the terminator, but the Win32 wrapper reads
-/// `FileName` up to a NUL, so the zeroed terminator lies inside the declared
-/// size and allocation.
-///
-/// The header and name are written as native-endian bytes at their field
-/// offsets and then packed into `usize` words, so the buffer is aligned for
-/// the header without any typed write. A null `RootDirectory` is the zeroed
-/// pointer field.
-fn rename_info(target: &Path, flags: u32) -> (Vec<usize>, usize) {
-    const WORD: usize = std::mem::size_of::<usize>();
-    let name: Vec<u16> = target.as_os_str().encode_wide().collect();
-    let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
-    let size = offset + (name.len() + 1) * 2;
-    let file_name_len = u32::try_from(name.len() * 2).expect("rename target fits in u32");
-    let mut bytes = vec![0u8; size.next_multiple_of(WORD)];
-    // `Flags` shares the union at the start of the header.
-    bytes[std::mem::offset_of!(FILE_RENAME_INFO, Anonymous)..][..4]
-        .copy_from_slice(&flags.to_ne_bytes());
-    bytes[std::mem::offset_of!(FILE_RENAME_INFO, FileNameLength)..][..4]
-        .copy_from_slice(&file_name_len.to_ne_bytes());
-    for (pair, unit) in bytes[offset..].as_chunks_mut::<2>().0.iter_mut().zip(&name) {
-        *pair = unit.to_ne_bytes();
-    }
-    let buf = bytes
-        .as_chunks::<WORD>()
-        .0
-        .iter()
-        .copied()
-        .map(usize::from_ne_bytes)
-        .collect();
-    (buf, size)
 }
 impl OwnerStore for WindowsOwnerStore {
     fn record(&mut self) -> Result<Option<(OwnerRecord, [u8; 32])>, Failure> {

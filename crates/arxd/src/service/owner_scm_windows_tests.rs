@@ -16,6 +16,16 @@ fn text(b: &mut Buffer, o: usize, v: &[u16]) {
     }
 }
 #[test]
+fn configuration_query_requires_a_borrowed_service_handle() {
+    // Compile-time check of the safe boundary without opening any service.
+    type Query = for<'buffer> fn(
+        &'buffer mut Buffer,
+        &ServiceHandle,
+        Option<Level>,
+    ) -> Result<View<'buffer>, Fault>;
+    let _: Query = Buffer::query;
+}
+#[test]
 fn bounded_strings_and_multis() {
     let mut b = Buffer::new();
     let base = b.0.as_ptr() as usize;

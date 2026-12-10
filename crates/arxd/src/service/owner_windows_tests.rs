@@ -6,7 +6,7 @@ use windows_sys::Win32::{
         GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION,
         PROTECTED_DACL_SECURITY_INFORMATION, UNPROTECTED_DACL_SECURITY_INFORMATION,
     },
-    Storage::FileSystem::FILE_ALL_ACCESS,
+    Storage::FileSystem::{FILE_ALL_ACCESS, FILE_RENAME_INFO},
 };
 static FIXTURES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 // A directory rename opens its target parent for write. Concurrent native
@@ -44,40 +44,8 @@ fn fixture_in(leaf: &str) -> (Fixture, ProtectionPolicy) {
 fn prepare(dir: &Path) -> ProtectionPolicy {
     std::fs::create_dir(dir).unwrap();
     let who = crate::local::current_identity().unwrap();
-    let policy = ProtectionPolicy::FixtureOwner(who.clone());
-    let sd = descriptor(&format!("O:{who}D:P(A;OICI;FA;;;{who})")).unwrap();
-    unsafe {
-        let (mut owner, mut acl) = (null_mut(), null_mut());
-        let (mut present, mut defaulted) = (0, 0);
-        assert_ne!(
-            GetSecurityDescriptorOwner(sd.as_ptr(), &raw mut owner, &raw mut defaulted),
-            0
-        );
-        assert_ne!(
-            GetSecurityDescriptorDacl(
-                sd.as_ptr(),
-                &raw mut present,
-                &raw mut acl,
-                &raw mut defaulted
-            ),
-            0
-        );
-        let mut path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-        assert_eq!(
-            SetNamedSecurityInfoW(
-                path.as_mut_ptr(),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION
-                    | DACL_SECURITY_INFORMATION
-                    | PROTECTED_DACL_SECURITY_INFORMATION,
-                owner,
-                null_mut(),
-                acl,
-                null_mut()
-            ),
-            0
-        );
-    }
+    set_fixture_acl(dir, &who, FixtureAcl::Protected);
+    let policy = ProtectionPolicy::FixtureOwner(who);
     let sd = descriptor(&policy.creation_descriptor()).unwrap();
     drop(
         raw_open(
@@ -91,6 +59,84 @@ fn prepare(dir: &Path) -> ProtectionPolicy {
     );
     policy
 }
+
+#[derive(Clone, Copy)]
+enum FixtureAcl {
+    Protected,
+    Unprotected,
+}
+
+fn set_fixture_acl(path: &Path, who: &str, mode: FixtureAcl) {
+    let (sddl, flags) = match mode {
+        FixtureAcl::Protected => (
+            format!("O:{who}D:P(A;OICI;FA;;;{who})"),
+            OWNER_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        ),
+        FixtureAcl::Unprotected => (
+            format!("O:{who}D:(A;;FA;;;{who})"),
+            UNPROTECTED_DACL_SECURITY_INFORMATION,
+        ),
+    };
+    let sd = descriptor(&sddl).unwrap();
+    let mut name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut owner = null_mut();
+    let mut acl = null_mut();
+    let (mut present, mut defaulted) = (0, 0);
+    let set_owner = flags & OWNER_SECURITY_INFORMATION != 0;
+    let flags = flags | DACL_SECURITY_INFORMATION;
+    // SAFETY: the owned descriptor keeps its owner and ACL alive, the name
+    // is terminated, and every out pointer refers to a writable local.
+    let result = unsafe {
+        let owner_ok = !set_owner
+            || GetSecurityDescriptorOwner(sd.as_ptr(), &raw mut owner, &raw mut defaulted) != 0;
+        let acl_ok = owner_ok
+            && GetSecurityDescriptorDacl(
+                sd.as_ptr(),
+                &raw mut present,
+                &raw mut acl,
+                &raw mut defaulted,
+            ) != 0;
+        acl_ok.then(|| {
+            SetNamedSecurityInfoW(
+                name.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                flags,
+                owner,
+                null_mut(),
+                acl,
+                null_mut(),
+            )
+        })
+    };
+    assert_eq!(result, Some(0));
+}
+
+#[test]
+fn fixture_acl_can_remove_protection_without_changing_the_owner() {
+    let (fixture, _) = fixture();
+    let who = crate::local::current_identity().unwrap();
+    let observe = || {
+        let dir = raw_open(
+            fixture.path(),
+            READ_CONTROL,
+            FILE_SHARE_READ,
+            OPEN_EXISTING,
+            None,
+        )
+        .unwrap();
+        native::windows_protection(&dir).unwrap()
+    };
+    assert!(matches!(
+        observe(),
+        layout::Protection::Windows { owner, protected: true, dacl_present: true, .. } if owner == who
+    ));
+    set_fixture_acl(fixture.path(), &who, FixtureAcl::Unprotected);
+    assert!(matches!(
+        observe(),
+        layout::Protection::Windows { owner, protected: false, dacl_present: true, .. } if owner == who
+    ));
+}
+
 fn session(root: &Path, policy: ProtectionPolicy) -> Result<WindowsOwnerStore, Failure> {
     let mut pins = pin_private_dirs([root], &policy, |_| Ok(())).map_err(|e| match e {
         OpenError::Store(f) => f,
@@ -189,14 +235,21 @@ fn rename_info_terminates_name_inside_declared_size() {
         let name: Vec<u16> = path.as_os_str().encode_wide().collect();
         residues.push(name.len() % 4);
         for flags in [0, RENAME_REPLACE_IF_EXISTS | RENAME_POSIX_SEMANTICS] {
-            let (buf, size) = rename_info(&path, flags);
-            let allocated = buf.len() * std::mem::size_of::<usize>();
-            // SAFETY: the whole zeroed Vec allocation, viewed as bytes.
-            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), allocated) };
-            let info = unsafe { &*buf.as_ptr().cast::<FILE_RENAME_INFO>() };
-            assert_eq!(unsafe { info.Anonymous.Flags }, flags);
-            assert!(info.RootDirectory.is_null());
-            assert_eq!(info.FileNameLength as usize, name.len() * 2);
+            let info = RenameInfo::new(&path, flags).unwrap();
+            let (buf, size) = info.buffer();
+            let bytes: Vec<u8> = buf.iter().flat_map(|word| word.to_ne_bytes()).collect();
+            let allocated = bytes.len();
+            let read_dword = |offset| u32::from_ne_bytes(bytes[offset..][..4].try_into().unwrap());
+            assert_eq!(
+                read_dword(std::mem::offset_of!(FILE_RENAME_INFO, Anonymous)),
+                flags
+            );
+            let root = std::mem::offset_of!(FILE_RENAME_INFO, RootDirectory);
+            assert_eq!(bytes[root..][..size_of::<usize>()], 0usize.to_ne_bytes());
+            assert_eq!(
+                read_dword(std::mem::offset_of!(FILE_RENAME_INFO, FileNameLength)) as usize,
+                name.len() * 2
+            );
             let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
             let end = offset + name.len() * 2;
             let text: Vec<u16> = bytes[offset..end]
@@ -216,6 +269,16 @@ fn rename_info_terminates_name_inside_declared_size() {
     residues.sort_unstable();
     assert_eq!(residues, [0, 1, 2, 3]);
 }
+
+#[test]
+fn rename_info_rejects_an_embedded_nul() {
+    let path = Path::new("D:\\a\\name\0suffix");
+    assert!(matches!(
+        RenameInfo::new(path, 0),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput
+    ));
+}
+
 /// Production create and exact-hash replace for every target-length residue.
 /// Before the terminator fix, residue 2 left no zero after the name inside
 /// the allocation; both hosted N1/N2 targets had that layout.
@@ -1192,35 +1255,8 @@ fn s1_installer_source_fences() {
 // clears protection on one fixed owned-temp object to construct that refusal.
 pub(in crate::service) fn unprotect_install_fixture(temp: &tempfile::TempDir) {
     let path = temp.path().join("Arxcovo");
-    let mut name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let who = crate::local::current_identity().unwrap();
-    let sd = descriptor(&format!("O:{who}D:(A;;FA;;;{who})")).unwrap();
-    let (mut acl, mut present, mut defaulted) = (null_mut(), 0, 0);
-    assert_ne!(
-        unsafe {
-            GetSecurityDescriptorDacl(
-                sd.as_ptr(),
-                &raw mut present,
-                &raw mut acl,
-                &raw mut defaulted,
-            )
-        },
-        0
-    );
-    assert_eq!(
-        unsafe {
-            SetNamedSecurityInfoW(
-                name.as_mut_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                acl,
-                null_mut(),
-            )
-        },
-        0
-    );
+    set_fixture_acl(&path, &who, FixtureAcl::Unprotected);
 }
 
 #[test]
