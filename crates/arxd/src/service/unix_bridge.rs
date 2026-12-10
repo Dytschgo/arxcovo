@@ -286,15 +286,11 @@ impl UnixBridge {
             Err(error) => failure(error),
             Ok(result) => {
                 #[cfg(test)]
-                if self.seam == 1 {
-                    panic!("ARX-T10-MAPPING-PANIC");
-                }
+                assert!(self.seam != 1, "ARX-T10-MAPPING-PANIC");
                 let evidence = evidence(&result);
                 if request.is_none() {
                     #[cfg(test)]
-                    if self.seam == 2 {
-                        panic!("ARX-T10-DISCOVERY-PANIC");
-                    }
+                    assert!(self.seam != 2, "ARX-T10-DISCOVERY-PANIC");
                     let tools = match parse_tools(&result) {
                         Some((tools, fact)) => {
                             if classify_rights(Rights::Standard, Hardening::Standard, fact).is_err()
@@ -615,7 +611,9 @@ impl StartupDomain {
         let domain = AdmissionDomain::new(
             layout,
             config,
-            location.as_ref().map(|location| location.runs()),
+            location
+                .as_ref()
+                .map(exec::hierarchy::parse::Location::runs),
             |owner| {
                 let runner = factory(owner);
                 constructed.set(runner.is_ok());
@@ -636,13 +634,13 @@ impl StartupDomain {
                     }
                     match setup(&location, &stop) {
                         exec::hierarchy::setup::SetupOutcome::Ready(_) if !stop.is_cancelled() => {
-                            state.set_ready()
+                            state.set_ready();
                         }
                         exec::hierarchy::setup::SetupOutcome::Ready(_) => {
-                            state.fail(Cause::Stopped)
+                            state.fail(Cause::Stopped);
                         }
                         exec::hierarchy::setup::SetupOutcome::Unavailable(f) => {
-                            state.fail(f.into())
+                            state.fail(f.into());
                         }
                     }
                     state.check().is_ok()

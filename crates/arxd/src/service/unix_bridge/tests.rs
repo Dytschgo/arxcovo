@@ -35,7 +35,7 @@ fn ready() -> Readiness {
 }
 fn config() -> ServiceConfig {
     let mut v = fixture();
-    v["limits"]["memory_bytes"] = json!(16777216);
+    v["limits"]["memory_bytes"] = json!(16_777_216);
     v["workspace"] = json!("/synthetic-nonexistent-workspace");
     parse(v, &FakeResolver::default()).unwrap()
 }
@@ -142,7 +142,7 @@ fn t1_derivation_factory_once_and_refusals() {
     assert_eq!(d.environment, *c.environment());
     assert_eq!(d.cgroup_parent, Some("/fake/runs".into()));
     assert!(!d.admin);
-    assert_eq!((d.memory_bytes, d.pids), (16777216, 32));
+    assert_eq!((d.memory_bytes, d.pids), (16_777_216, 32));
     for platform in [Platform::Macos, Platform::Windows] {
         assert!(matches!(
             derive(&Layout::for_test(platform), &c, "/x".into()),
@@ -156,7 +156,7 @@ fn t1_derivation_factory_once_and_refusals() {
         ("gid", Value::Null),
     ] {
         let mut v = fixture();
-        v["limits"]["memory_bytes"] = json!(16777216);
+        v["limits"]["memory_bytes"] = json!(16_777_216);
         v["build_account"][key] = value;
         let c = ServiceConfig::parse_inventory(
             &serde_json::to_vec(&v).unwrap(),
@@ -171,11 +171,11 @@ fn t1_derivation_factory_once_and_refusals() {
     }
     for (field, value) in [
         ("memory_bytes", json!(1024)),
-        ("memory_bytes", json!(68719476737u64)),
+        ("memory_bytes", json!(68_719_476_737_u64)),
         ("pids", json!(1025)),
     ] {
         let mut v = fixture();
-        v["limits"]["memory_bytes"] = json!(16777216);
+        v["limits"]["memory_bytes"] = json!(16_777_216);
         v["limits"][field] = value;
         assert!(matches!(
             derive(
@@ -244,7 +244,7 @@ fn t3_exact_specs() {
     let s = spec(&binary, Some(&r));
     assert_eq!(s.executable, binary);
     assert!(s.cwd.as_os_str().is_empty());
-    assert_eq!(s.timeout, Duration::from_secs(60));
+    assert_eq!(s.timeout, Duration::from_mins(1));
     assert_eq!(s.output_bytes, 4096);
     let mut expected = vec![
         "exec-child".to_string(),
@@ -264,7 +264,7 @@ fn t3_exact_specs() {
     let s = spec(&binary, None);
     assert_eq!(s.arguments, ["tool-probe"]);
     assert!(s.cwd.as_os_str().is_empty());
-    assert_eq!((s.timeout, s.output_bytes), (Duration::from_secs(60), 4096));
+    assert_eq!((s.timeout, s.output_bytes), (Duration::from_mins(1), 4096));
 }
 #[tokio::test]
 async fn t4_phase_matrix_and_panic_finish() {
@@ -318,9 +318,7 @@ async fn t4_phase_matrix_and_panic_finish() {
     }
     for seam in 0..3 {
         let mut b = bridge(move |_, _, _| {
-            if seam == 0 {
-                panic!("ARX-T10-FIXED-PANIC");
-            }
+            assert!(seam != 0, "ARX-T10-FIXED-PANIC");
             Ok(result())
         });
         b.seam = seam;
@@ -339,31 +337,28 @@ async fn t5_result_mapping_and_output_release() {
                     1 => r.exit_code = Some(7),
                     2 => {
                         r.outcome = exec::Outcome::TimedOut;
-                        r.exit_code = Some(0)
+                        r.exit_code = Some(0);
                     }
                     3 => r.tree_cleanup_confirmed = false,
                     4 => r.exit_code = None,
                     5 => {
-                        r.identity.uid = 3141592653;
-                        r.identity.gid = 3141592653
+                        r.identity.uid = 3_141_592_653;
+                        r.identity.gid = 3_141_592_653;
                     }
                     6 => r.tree_boundary = exec::TreeBoundary::MacProcessGroupBestEffort,
                     7 => r.outcome = exec::Outcome::Shutdown,
                     _ => {}
-                };
+                }
                 Ok(r)
             }),
             Some(request()),
         )
         .await;
         let reason = match case {
-            0 => Value::Null,
-            1 => Value::Null,
-            2 => Value::Null,
+            0 | 1 | 2 | 7 => Value::Null,
             3 | 6 => json!("cleanup_unconfirmed"),
             4 => json!("execution_failed"),
             5 => json!("identity_mismatch"),
-            7 => Value::Null,
             _ => unreachable!(),
         };
         assert_eq!(v["reason"], reason, "case {case}");
@@ -389,100 +384,97 @@ fn table() -> Vec<u8> {
         .collect::<String>()
         .add_rights()
 }
+fn discovery_result(case: u8) -> exec::RunResult {
+    let mut result = result();
+    let mut bytes = table();
+    match case {
+        17 => {
+            bytes = String::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .take(TOOLS.len())
+                .map(|l| l.to_owned() + "\n")
+                .collect::<String>()
+                .into_bytes();
+        }
+        18 => {
+            bytes.extend_from_slice(b"{\"rights\":{\"no_new_privs\":true,\"sudo\":\"absent\"}}\n");
+        }
+        1 => result.stdout.dropped_bytes = 1,
+        2 => bytes.reverse(),
+        3 => bytes.extend_from_slice(b"{}\n"),
+        4 => bytes = vec![],
+        5 => {
+            bytes = String::from_utf8(bytes)
+                .unwrap()
+                .replace("synthetic 1", "/private/path")
+                .into_bytes();
+        }
+        6 => result.exit_code = Some(2),
+        7 => result.identity.uid = 3_141_592_653,
+        8 => {
+            bytes = String::from_utf8(bytes)
+                .unwrap()
+                .replace(",\"version\":\"synthetic 1\"", "")
+                .into_bytes();
+        }
+        9 => {
+            bytes = String::from_utf8(bytes)
+                .unwrap()
+                .replace("\"synthetic 1\"", "\"\"")
+                .into_bytes();
+        }
+        12 => {
+            let text = String::from_utf8(bytes).unwrap();
+            let mut rows: Vec<_> = text.lines().collect();
+            rows.swap(0, 1);
+            bytes = (rows.join("\n") + "\n").into_bytes();
+        }
+        13 => {
+            let text = String::from_utf8(bytes).unwrap();
+            let rows: Vec<_> = text.lines().skip(1).collect();
+            bytes = (rows.join("\n") + "\n").into_bytes();
+        }
+        14 => {
+            bytes = String::from_utf8(bytes)
+                .unwrap()
+                .replace('{', "{\"extra\":true,")
+                .into_bytes();
+        }
+        15 => {
+            bytes = String::from_utf8(bytes)
+                .unwrap()
+                .replace("\"found\":true", "\"found\":false")
+                .into_bytes();
+        }
+        16 => {
+            bytes = String::from_utf8(bytes)
+                .unwrap()
+                .replace("\"found\":true", "\"found\":true,\"found\":true")
+                .into_bytes();
+        }
+        10 => bytes.push(255),
+        11 => {
+            result.outcome = exec::Outcome::TimedOut;
+            result.exit_code = Some(0);
+        }
+        _ => {}
+    }
+    result.stdout.head = bytes;
+    result.stdout.tail.clear();
+    if case != 1 {
+        result.stdout.dropped_bytes = 0;
+    }
+    result
+}
 #[tokio::test]
 async fn t6_discovery_exact_table() {
     for case in 0..19 {
-        let (v, _) = dispatch(
-            bridge(move |_, _, _| {
-                let mut r = result();
-                let mut bytes = table();
-                match case {
-                    17 => {
-                        bytes = String::from_utf8(bytes)
-                            .unwrap()
-                            .lines()
-                            .take(TOOLS.len())
-                            .map(|l| l.to_owned() + "\n")
-                            .collect::<String>()
-                            .into_bytes();
-                    }
-                    18 => bytes.extend_from_slice(
-                        b"{\"rights\":{\"no_new_privs\":true,\"sudo\":\"absent\"}}\n",
-                    ),
-                    1 => r.stdout.dropped_bytes = 1,
-                    2 => bytes.reverse(),
-                    3 => bytes.extend_from_slice(b"{}\n"),
-                    4 => bytes = vec![],
-                    5 => {
-                        bytes = String::from_utf8(bytes)
-                            .unwrap()
-                            .replace("synthetic 1", "/private/path")
-                            .into_bytes()
-                    }
-                    6 => r.exit_code = Some(2),
-                    7 => r.identity.uid = 3141592653,
-                    8 => {
-                        bytes = String::from_utf8(bytes)
-                            .unwrap()
-                            .replace(",\"version\":\"synthetic 1\"", "")
-                            .into_bytes()
-                    }
-                    9 => {
-                        bytes = String::from_utf8(bytes)
-                            .unwrap()
-                            .replace("\"synthetic 1\"", "\"\"")
-                            .into_bytes()
-                    }
-                    12 => {
-                        let text = String::from_utf8(bytes).unwrap();
-                        let mut rows: Vec<_> = text.lines().collect();
-                        rows.swap(0, 1);
-                        bytes = (rows.join("\n") + "\n").into_bytes();
-                    }
-                    13 => {
-                        let text = String::from_utf8(bytes).unwrap();
-                        let rows: Vec<_> = text.lines().skip(1).collect();
-                        bytes = (rows.join("\n") + "\n").into_bytes();
-                    }
-                    14 => {
-                        bytes = String::from_utf8(bytes)
-                            .unwrap()
-                            .replace("{", "{\"extra\":true,")
-                            .into_bytes()
-                    }
-                    15 => {
-                        bytes = String::from_utf8(bytes)
-                            .unwrap()
-                            .replace("\"found\":true", "\"found\":false")
-                            .into_bytes()
-                    }
-                    16 => {
-                        bytes = String::from_utf8(bytes)
-                            .unwrap()
-                            .replace("\"found\":true", "\"found\":true,\"found\":true")
-                            .into_bytes()
-                    }
-                    10 => bytes.push(255),
-                    11 => {
-                        r.outcome = exec::Outcome::TimedOut;
-                        r.exit_code = Some(0)
-                    }
-                    _ => {}
-                };
-                r.stdout.head = bytes;
-                r.stdout.tail.clear();
-                if case != 1 {
-                    r.stdout.dropped_bytes = 0;
-                }
-                Ok(r)
-            }),
-            None,
-        )
-        .await;
+        let (v, _) = dispatch(bridge(move |_, _, _| Ok(discovery_result(case))), None).await;
         if case == 0 {
             assert_eq!(v["tools"].as_array().unwrap().len(), TOOLS.len());
         } else {
-            assert!(v["tools"].as_array().is_none_or(|a| a.is_empty()));
+            assert!(v["tools"].as_array().is_none_or(Vec::is_empty));
             assert_eq!(
                 v["reason"],
                 if case == 7 {
@@ -498,25 +490,28 @@ async fn t6_discovery_exact_table() {
 async fn t7_caller_tokens_and_drop_independent() {
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = calls.clone();
-    let e = execution(bridge(move |_, c, h| {
+    let executor = execution(bridge(move |_, caller, shutdown| {
         seen.fetch_add(1, Ordering::SeqCst);
         let until = std::time::Instant::now() + Duration::from_secs(3);
-        while !c.is_cancelled() && !h.is_cancelled() && std::time::Instant::now() < until {
+        while !caller.is_cancelled()
+            && !shutdown.is_cancelled()
+            && std::time::Instant::now() < until
+        {
             std::thread::yield_now();
         }
-        assert!(c.is_cancelled() || h.is_cancelled());
-        let mut r = result();
-        r.outcome = if h.is_cancelled() {
+        assert!(caller.is_cancelled() || shutdown.is_cancelled());
+        let mut result = result();
+        result.outcome = if shutdown.is_cancelled() {
             exec::Outcome::Shutdown
         } else {
             exec::Outcome::Cancelled
         };
-        Ok(r)
+        Ok(result)
     }));
     let dir = private_temp();
-    let a = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
-    let id = a.start_dedicated("alpha", "run_command").unwrap();
-    let future = e.dispatch(Some(request()), a.clone(), id);
+    let activity = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
+    let id = activity.start_dedicated("alpha", "run_command").unwrap();
+    let future = executor.dispatch(Some(request()), activity.clone(), id);
     tokio::time::timeout(Duration::from_secs(3), async {
         while calls.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
@@ -524,27 +519,27 @@ async fn t7_caller_tokens_and_drop_independent() {
     })
     .await
     .unwrap();
-    e.drain().await.unwrap();
+    executor.drain().await.unwrap();
     assert_eq!(
         future.await.ok().unwrap()["metadata"]["stop_reason"],
         "shutdown"
     );
-    let e = execution(bridge(|_, _, _| Ok(result())));
-    drop(e.clone());
-    assert_ne!(e.capability()["reason"], "stopping");
-    let c = Cancellation::default();
-    let h = Cancellation::default();
-    let b = bridge(|_, c, _| {
-        assert!(c.is_cancelled());
+    let executor = execution(bridge(|_, _, _| Ok(result())));
+    drop(executor.clone());
+    assert_ne!(executor.capability()["reason"], "stopping");
+    let caller = Cancellation::default();
+    let shutdown = Cancellation::default();
+    let bridge = bridge(|_, caller, _| {
+        assert!(caller.is_cancelled());
         Err(exec::RunError::NotStarted(exec::NotStarted::Cancelled))
     });
-    c.cancel();
+    caller.cancel();
     assert!(matches!(
-        b.run(Some(&request()), &c, &h),
+        bridge.run(Some(&request()), &caller, &shutdown),
         Report::CancelledBeforeSpawn
     ));
-    drop(b);
-    assert!(!h.is_cancelled());
+    drop(bridge);
+    assert!(!shutdown.is_cancelled());
 }
 #[test]
 fn t9_production_selection_stays_inert_source() {
@@ -665,6 +660,10 @@ async fn t8_private_inputs_all_phases() {
     t8_private_inputs_all_phases_inner().await;
 }
 async fn t8_private_inputs_all_phases_inner() {
+    assert_private_inputs_withheld_on_failure().await;
+    assert_output_requires_matching_identity().await;
+}
+async fn assert_private_inputs_withheld_on_failure() {
     use exec::{NotStarted as N, RunError as E};
     for error in [
         E::NotStarted(N::Invalid),
@@ -680,23 +679,23 @@ async fn t8_private_inputs_all_phases_inner() {
         E::SpawnFailed,
         E::AfterSpawn,
     ] {
-        let mut v = fixture();
-        v["limits"]["memory_bytes"] = json!(16777216);
-        v["build_account"]["name"] = json!(MARKER);
-        v["workspace"] = json!(format!("/synthetic/{MARKER}"));
-        v["environment"]["PATH"] = json!(format!("/synthetic/{MARKER}"));
+        let mut fixture = fixture();
+        fixture["limits"]["memory_bytes"] = json!(16_777_216);
+        fixture["build_account"]["name"] = json!(MARKER);
+        fixture["workspace"] = json!(format!("/synthetic/{MARKER}"));
+        fixture["environment"]["PATH"] = json!(format!("/synthetic/{MARKER}"));
         let layout = Layout::for_test(Platform::Linux);
-        let c = ServiceConfig::parse_inventory(
-            &serde_json::to_vec(&v).unwrap(),
+        let config = ServiceConfig::parse_inventory(
+            &serde_json::to_vec(&fixture).unwrap(),
             &layout,
             &FakeResolver::default(),
         )
         .unwrap();
         let marker_seen = Arc::new(AtomicUsize::new(0));
         let port_seen = marker_seen.clone();
-        let b = UnixBridge::new(
+        let bridge = UnixBridge::new(
             &layout,
-            &c,
+            &config,
             Some(PathBuf::from(format!("/synthetic/{MARKER}/runs"))),
             |owner| {
                 assert_eq!(owner.account, MARKER);
@@ -710,9 +709,9 @@ async fn t8_private_inputs_all_phases_inner() {
                         .unwrap()
                         .contains(MARKER)
                 );
-                Ok(Box::new(FakePort(Box::new(move |s, _, _| {
+                Ok(Box::new(FakePort(Box::new(move |spec, _, _| {
                     port_seen.store(
-                        usize::from(s.arguments.iter().any(|v| v.contains(MARKER))),
+                        usize::from(spec.arguments.iter().any(|arg| arg.contains(MARKER))),
                         Ordering::SeqCst,
                     );
                     Err(error)
@@ -722,72 +721,83 @@ async fn t8_private_inputs_all_phases_inner() {
             ready(),
         );
         let dir = private_temp();
-        let a = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
-        let e = execution(b);
-        let id = a.start_dedicated("alpha", "run_command").unwrap();
-        let out = e.dispatch(Some(request()), a.clone(), id).await;
+        let activity = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
+        let executor = execution(bridge);
+        let id = activity.start_dedicated("alpha", "run_command").unwrap();
+        let out = executor
+            .dispatch(Some(request()), activity.clone(), id)
+            .await;
         assert_eq!(
             marker_seen.load(Ordering::SeqCst),
             1,
             "port marker observed"
         );
-        if let Ok(v) = out {
-            assert!(!v.to_string().contains(MARKER));
+        if let Ok(response) = out {
+            assert!(!response.to_string().contains(MARKER));
         } else {
-            let f = out.err().unwrap();
-            assert!(!f.reason.as_str().contains(MARKER));
+            let failure = out.err().unwrap();
+            assert!(!failure.reason.as_str().contains(MARKER));
         }
-        assert!(!serde_json::to_string(&list(&a)).unwrap().contains(MARKER));
-        e.drain().await.unwrap();
-        drop(e);
-        drop(a);
+        assert!(
+            !serde_json::to_string(&list(&activity))
+                .unwrap()
+                .contains(MARKER)
+        );
+        executor.drain().await.unwrap();
+        drop(executor);
+        drop(activity);
         for entry in std::fs::read_dir(dir.path()).unwrap() {
-            let p = entry.unwrap().path();
-            if p.is_file() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
                 assert!(
-                    !std::fs::read(p)
+                    !std::fs::read(path)
                         .unwrap()
                         .windows(MARKER.len())
-                        .any(|v| v == MARKER.as_bytes())
+                        .any(|window| window == MARKER.as_bytes())
                 );
             }
         }
     }
+}
+async fn assert_output_requires_matching_identity() {
     for matched in [false, true] {
-        let mut v = fixture();
-        v["limits"]["memory_bytes"] = json!(16777216);
-        v["build_account"]["identity"] = json!("3141592653");
-        v["build_account"]["gid"] = json!(3141592653u32);
-        let c = ServiceConfig::parse_inventory(
-            &serde_json::to_vec(&v).unwrap(),
+        let mut fixture = fixture();
+        fixture["limits"]["memory_bytes"] = json!(16_777_216);
+        fixture["build_account"]["identity"] = json!("3141592653");
+        fixture["build_account"]["gid"] = json!(3_141_592_653_u32);
+        let config = ServiceConfig::parse_inventory(
+            &serde_json::to_vec(&fixture).unwrap(),
             &Layout::for_test(Platform::Linux),
             &FakeResolver::default(),
         )
         .unwrap();
-        let b = bridge(move |_, _, _| {
-            let mut r = result();
-            r.identity.uid = 3141592653;
-            r.identity.gid = 3141592653;
-            Ok(r)
+        let bridge = bridge(move |_, _, _| {
+            let mut result = result();
+            result.identity.uid = 3_141_592_653;
+            result.identity.gid = 3_141_592_653;
+            Ok(result)
         });
-        let e = if matched {
-            Execution::unix_bridge_for_test(Arc::new(b), &c)
+        let executor = if matched {
+            Execution::unix_bridge_for_test(Arc::new(bridge), &config)
         } else {
-            execution(b)
+            execution(bridge)
         };
         let dir = private_temp();
-        let a = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
-        let id = a.start_dedicated("alpha", "run_command").unwrap();
-        let v = e
-            .dispatch(Some(request()), a.clone(), id)
+        let activity = Arc::new(Activity::open_service_fixture(dir.path()).unwrap());
+        let id = activity.start_dedicated("alpha", "run_command").unwrap();
+        let response = executor
+            .dispatch(Some(request()), activity.clone(), id)
             .await
             .ok()
             .unwrap();
-        assert_eq!(v["stdout"]["head"], if matched { MARKER } else { "" });
+        assert_eq!(
+            response["stdout"]["head"],
+            if matched { MARKER } else { "" }
+        );
         if !matched {
-            assert!(!v.to_string().contains("3141592653"));
+            assert!(!response.to_string().contains("3141592653"));
         }
-        e.drain().await.unwrap();
+        executor.drain().await.unwrap();
     }
 }
 #[test]
@@ -871,7 +881,7 @@ fn t1_preflight_order_stored_refusal_and_readiness() {
     assert_eq!(b.preflight(), Err(Unavailable::AccountIdentityChanged));
     let mut v = fixture();
     v["rights"] = json!("admin");
-    v["limits"]["memory_bytes"] = json!(16777216);
+    v["limits"]["memory_bytes"] = json!(16_777_216);
     let c = parse(
         v,
         &FakeResolver {

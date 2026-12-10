@@ -536,10 +536,14 @@ fn inventory() -> Vec<(&'static str, String, String)> {
 #[test]
 fn p_scan_checked_nonempty_inventory() {
     let expected = vec![
-        ("bridge", "panic".into(), "\"ARX-T10-MAPPING-PANIC\"".into()),
         (
             "bridge",
-            "panic".into(),
+            "assert".into(),
+            "\"ARX-T10-MAPPING-PANIC\"".into(),
+        ),
+        (
+            "bridge",
+            "assert".into(),
             "\"ARX-T10-DISCOVERY-PANIC\"".into(),
         ),
         ("cgroup", "unreachable".into(), "\"numeric name\"".into()),

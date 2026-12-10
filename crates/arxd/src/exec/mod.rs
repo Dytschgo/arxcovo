@@ -175,6 +175,12 @@ pub struct Runner {
     residue: Arc<AtomicBool>,
 }
 impl Runner {
+    /// Validate the owner-supplied configuration and create a runner.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the owner configuration violates account, path,
+    /// environment, or resource policy.
     pub fn new(config: OwnerConfig) -> Result<Self, ExecError> {
         validate_config(&config)?;
         Ok(Self {
@@ -185,18 +191,32 @@ impl Runner {
     }
     /// Integration must signal this token during daemon shutdown and join run threads.
     /// Every active run polls it; callers must not forcibly abort their run threads.
+    #[must_use]
     pub fn shutdown_handle(&self) -> Cancellation {
         self.shutdown.clone()
     }
     /// Monotone cleanup uncertainty for this runner's admission domain.
+    #[must_use]
     pub fn cleanup_residue(&self) -> bool {
         self.residue.load(Ordering::Acquire)
     }
+    /// Execute a request under this runner's owner policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request is invalid, the execution backend
+    /// refuses it or is unavailable, or an operating system operation fails.
     pub fn run(&self, spec: &RunSpec, cancellation: &Cancellation) -> Result<RunResult, ExecError> {
         validate_spec(spec)?;
         self.run_core(spec, cancellation, None)
             .map_err(|f| f.legacy)
     }
+    /// Execute a request and classify failures by their execution phase.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RunError`] for a refusal before launch, a spawn failure,
+    /// or a failure after spawning the child.
     pub fn run_phased(
         &self,
         spec: &RunSpec,
@@ -323,7 +343,7 @@ fn validate_spec(s: &RunSpec) -> Result<(), ExecError> {
         return Err(ExecError::Invalid("argv bounds"));
     }
     if s.timeout < Duration::from_millis(10)
-        || s.timeout > Duration::from_secs(3600)
+        || s.timeout > Duration::from_hours(1)
         || !(2..=1024 * 1024).contains(&s.output_bytes)
     {
         return Err(ExecError::Invalid("timeout/output bounds"));
