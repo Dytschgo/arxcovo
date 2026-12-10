@@ -393,6 +393,11 @@ impl Setup {
             Ok(f)
         };
         let checkpoint = |c: &CommittedClone, mut prior: BootEpoch| {
+            assert_eq!(
+                self.ctrl
+                    .installed_verify_stop_boot(c.vm, prior.request.boot)?,
+                prior
+            );
             let vars = media("vars", vars.unwrap_or(c.pair[1].pin.size))?;
             prior.epoch += shift;
             RestartMediaProof::hold(c, prior, media("disk", MIB)?, vars)

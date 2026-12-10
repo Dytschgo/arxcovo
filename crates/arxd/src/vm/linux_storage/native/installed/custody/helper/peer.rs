@@ -51,7 +51,7 @@ impl LivePeer {
         ensure!(
             record.pid == self.credentials.pid.as_raw_nonzero().get()
                 && credential_ids(self.credentials, owner)
-                && valid_unit(&record.cgroup),
+                && valid_peer_cgroup(&record.cgroup, scope.is_none()),
             UNCONFIRMED
         );
         let base = format!("/proc/{}", record.pid);
@@ -76,7 +76,7 @@ impl LivePeer {
                 })
                 && pins.start_ticks != 0
                 && pins.invocation != [0; 16]
-                && valid_unit(&pins.cgroup),
+                && valid_peer_cgroup(&pins.cgroup, scope_gid.is_none()),
             UNCONFIRMED
         );
         let base = format!("/proc/{}", pins.pid.as_raw_nonzero());
@@ -190,6 +190,15 @@ pub(super) fn valid_unit(path: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"-_.@".contains(&byte))
         })
+}
+
+fn valid_peer_cgroup(path: &str, supervisor: bool) -> bool {
+    if supervisor {
+        path.strip_suffix("/arxd.service/supervisor").is_some()
+            && path.strip_suffix("/supervisor").is_some_and(valid_unit)
+    } else {
+        valid_unit(path)
+    }
 }
 
 fn proc_text(path: &str) -> Result<String> {

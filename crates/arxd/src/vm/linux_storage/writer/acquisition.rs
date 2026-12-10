@@ -1,7 +1,11 @@
 //! Writer acquisition and epoch turnover in the private VM store.
 #![forbid(unsafe_code)]
 
-use super::*;
+use super::{
+    Allocation, Cell, Connection, Denied, Enrollment, EnrollmentEvidence, Id, OptionalExtension,
+    REFUSED, Refusal, Result, StorageEffects, StorageWriter, VmStore, WriterCustody, WriterEpoch,
+    dispose, params,
+};
 
 impl<'a, G: StorageEffects> StorageWriter<'a, G> {
     /// Resolve an old journal while holding fresh descriptor custody, then

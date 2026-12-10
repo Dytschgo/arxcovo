@@ -124,6 +124,10 @@ impl LocalJournal {
             .filter(|frame| lease == self.pin.lease && Instant::now() < frame.by)
             .ok_or(UNCONFIRMED)
     }
+
+    pub(super) fn deadline(&self) -> Result<Instant, Denied> {
+        Ok(self.frame(self.pin.lease)?.by)
+    }
 }
 
 impl SupervisorJournal for LocalJournal {

@@ -1,4 +1,4 @@
-//! Storage facade fixtures exercise SQLite and the admission fences without hardware.
+//! Storage facade fixtures exercise `SQLite` and the admission fences without hardware.
 #![forbid(unsafe_code)]
 
 use super::*;

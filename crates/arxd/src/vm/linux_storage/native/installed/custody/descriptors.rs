@@ -12,14 +12,15 @@ use crate::{
     vm::linux_storage::{
         DirectoryIdentity, FilesystemScope,
         clone::enrollment::{
-            Enrollment, EnrollmentPaths, FilesystemType, HardBound, OuterEnrollment,
+            Enrollment, EnrollmentEvidence, EnrollmentPaths, FilesystemType, HardBound,
+            OuterEnrollment,
         },
         native::{
             HeldFilesystem, PinnedDirectory, directory_identity,
             effects::file_identity,
             installed::{Closed, HeldRoles, KernelVolume, ProfilePins, UNCONFIRMED, require_view},
             lease::VolumeProbe,
-            provisioning::BackingImage,
+            provisioning::{BackingImage, PinnedEnrollment},
         },
     },
 };
@@ -48,7 +49,7 @@ pub(super) struct Held {
     pub(super) descriptors: Arc<ObservedRoles>,
     pub(super) pins: StageCustodyPins,
     pub(super) producers: HostStorageProducers,
-    pub(super) golden: OwnedFd,
+    golden: OwnedFd,
     backing: [(CString, OwnedFd); 2],
     state: OwnedFd,
     loop_device: OwnedFd,
@@ -238,6 +239,21 @@ impl Held {
             || storage::filesystem_type(self.descriptors.workspace.as_fd()).ok()
                 != Some(libc::EXT4_SUPER_MAGIC)
         {
+            return Err(Closed::Roles);
+        }
+        let profile = self.enrollment().map_err(|_| Closed::Profile)?;
+        let enrolled = PinnedEnrollment {
+            enrollment: &profile,
+            filesystem: self.filesystem(profile.scope).map_err(|_| Closed::Roles)?,
+            golden: PinnedDirectory::inspect(self.golden.as_fd()).map_err(|_| Closed::Roles)?,
+            workspace_image: self.image(0),
+            golden_image: self.image(1),
+            authority: None,
+            metadata: None,
+            trim_policy: Some(self.producers.trim.as_ref()),
+        };
+        let actual = enrolled.provisioning().map_err(|_| Closed::Roles)?;
+        if actual.boot != profile.boot || actual.hard_bound != Some(profile.bound) {
             return Err(Closed::Roles);
         }
         Ok(())

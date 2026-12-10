@@ -9,19 +9,22 @@ use super::{
     session::Target,
 };
 use crate::{
-    store::vm::VmStore,
+    store::vm::{
+        VmStore, installed_linux::PreparedCloneCustody, linux_committed::proof::CommittedClone,
+    },
     vm::{
-        Id,
+        Id, InstalledCreatePlan,
         linux_storage::{
             clone::writer::{Allocation, ClaimScope, WriterEpoch, load_claim, receipt},
             native::installed::UNCONFIRMED,
+            native::qualification::ProbePlan,
             preparation::PreparationPhase,
         },
     },
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::{os::fd::OwnedFd, time::Instant};
+use std::{fs::File, os::fd::OwnedFd, time::Instant};
 
 /// Each work item is authorized and confirmed against the current lease.
 /// The adapter may commit a checkpoint for one operation before asking for
@@ -47,11 +50,28 @@ pub(in crate::vm::linux_storage) trait RecoveryJournal: Send {
         _scope: ClaimScope,
         _bytes: u64,
         _objects: u64,
-    ) -> Result<Allocation> {
+    ) -> Result<ProbePlan> {
         Err(UNCONFIRMED.into())
     }
 
-    fn probe(&self, _claim: Allocation, _effect: &mut Dispatch<'_>) -> Result<()> {
+    fn probe(&self, _plan: &ProbePlan, _effect: &mut Dispatch<'_>) -> Result<()> {
+        Err(UNCONFIRMED.into())
+    }
+
+    fn prepare(
+        &self,
+        _plan: &InstalledCreatePlan,
+        _effect: &mut Dispatch<'_>,
+    ) -> Result<PreparedCloneCustody> {
+        Err(UNCONFIRMED.into())
+    }
+
+    fn restart_media(
+        &self,
+        _clone: &CommittedClone,
+        _effect: &mut Dispatch<'_>,
+    ) -> Result<(File, File)> {
+        // Writable media transport binds in Step 3d.
         Err(UNCONFIRMED.into())
     }
 
@@ -275,9 +295,23 @@ pub(super) fn run(
     link: &mut WriterLink,
     by: Instant,
 ) -> Result<()> {
-    recover_with(store, journal, prior, active, |work| {
-        link.perform(active, work, None, by)
-    })
+    let health = link.health();
+    let outcome = recover_with(
+        store,
+        journal,
+        prior,
+        active,
+        |work| link.perform(active, work, None, by),
+        || {
+            health.check()?;
+            ensure!(Instant::now() < by, UNCONFIRMED);
+            Ok(())
+        },
+    );
+    if outcome.is_err() {
+        link.fence();
+    }
+    outcome
 }
 
 fn recover_with(
@@ -286,6 +320,7 @@ fn recover_with(
     prior: &Recovery,
     active: Activation,
     mut exchange: impl FnMut(Work) -> Result<Reply>,
+    fence: impl Fn() -> Result<()>,
 ) -> Result<()> {
     let mut step = |effect: RecoveryEffect| -> Result<Reply> {
         let work = store.transact(|db| {
@@ -331,23 +366,32 @@ fn recover_with(
             ),
             UNCONFIRMED
         );
-        store.transact(|db| {
-            prior.check(db)?;
-            journal.confirm(db, prior, active, effect, &reply)?;
-            ensure!(
-                writer(db, prior.journal)? == (prior.boot, prior.binding, prior.epoch),
-                UNCONFIRMED
-            );
-            let settled = receipt(db, prior.allocation, prior.journal)?;
-            let terminal = matches!(
-                effect,
-                RecoveryEffect::RemoveFlat(_)
-                    | RecoveryEffect::SyncFlat
-                    | RecoveryEffect::SyncPrepared
-            );
-            ensure!(settled == terminal, UNCONFIRMED);
-            Ok(())
-        })?;
+        store.transact_guarded(
+            |db| {
+                prior.check(db)?;
+                journal.confirm(db, prior, active, effect, &reply)?;
+                ensure!(
+                    writer(db, prior.journal)? == (prior.boot, prior.binding, prior.epoch),
+                    UNCONFIRMED
+                );
+                let settled = receipt(db, prior.allocation, prior.journal)?;
+                let terminal = matches!(
+                    effect,
+                    RecoveryEffect::RemoveFlat(_)
+                        | RecoveryEffect::SyncFlat
+                        | RecoveryEffect::SyncPrepared
+                );
+                ensure!(settled == terminal, UNCONFIRMED);
+                Ok(())
+            },
+            |db| {
+                ensure!(
+                    writer(db, prior.journal)? == (prior.boot, prior.binding, prior.epoch),
+                    UNCONFIRMED
+                );
+                fence()
+            },
+        )?;
         Ok(reply)
     };
     if prior.layout.prepared() {

@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    anchor_matches, effect_wire,
+    accept_enrolled, anchor_matches, effect_wire,
     manager::{self, Control, Drain, Launch, PeerRecord, Request, ScopeRecord},
     peer::LivePeer,
     require_empty,
@@ -18,6 +18,7 @@ use crate::{
             clone::writer::ClaimScope,
             native::{
                 directory_identity,
+                effects::file_identity,
                 installed::{UNCONFIRMED, one_component},
                 resolve_directory,
             },
@@ -29,8 +30,7 @@ use rustix::{
     event::PollFlags,
     fs::{self, FileType, FlockOperation, Mode, OFlags},
     net::{
-        AddressFamily, RecvFlags, SocketFlags, SocketType, accept_with, bind, listen, recv,
-        socket_with, sockopt,
+        AddressFamily, RecvFlags, SocketFlags, SocketType, bind, listen, recv, socket_with, sockopt,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -51,10 +51,6 @@ const ENTRY: &str = "linux-test-writer-manager";
 const MANIFEST_PARENT: &str = "/run/arxcovo";
 const MANIFEST: &str = "writer-manager.v1.json";
 const COMMAND: Duration = Duration::from_secs(5);
-const DIRECTORY: OFlags = OFlags::RDONLY
-    .union(OFlags::DIRECTORY)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::CLOEXEC);
 
 /// This manifest is generated and installed by the owner alongside the
 /// private units. Neither custody nor the installing-owner helper edits it.
@@ -74,7 +70,7 @@ struct EnrolledScope {
     claim: ScopeRecord,
     unit: String,
     anchor: String,
-    runtime: Option<String>,
+    runtime: Option<super::worker::RuntimePin>,
 }
 
 impl EnrolledScope {
@@ -97,23 +93,52 @@ impl EnrolledScope {
                 && self
                     .runtime
                     .as_ref()
-                    .is_none_or(|name| name != &self.anchor && component(name)),
+                    .is_none_or(|runtime| runtime.name != self.anchor
+                        && component(&runtime.name)
+                        && runtime.incarnation != [0; 16]),
             UNCONFIRMED
         );
         Ok(scope)
     }
 
-    fn descriptors(&self, workspace: &OwnedFd, mount: u64) -> Result<(OwnedFd, Option<OwnedFd>)> {
-        let anchor = fs::openat(workspace, self.anchor.as_str(), DIRECTORY, Mode::empty())?;
+    fn descriptors(
+        &self,
+        resource: &ResourcePort<'_>,
+        supervisor: Id,
+        workspace: (u64, (u32, u32), u64),
+        owner: (u32, u32),
+        by: Instant,
+    ) -> Result<(OwnedFd, Option<OwnedFd>)> {
+        let (anchor, runtime) = resource.scope_roles(
+            supervisor,
+            ClaimScope::from(self.claim).id,
+            self.runtime.is_some(),
+            by,
+        )?;
+        let identity = super::worker::pinned_directory(&anchor)?;
         ensure!(
-            anchor_matches(anchor.as_fd(), mount, self.claim.into())?,
+            identity.mount == workspace.0
+                && identity.device == workspace.1
+                && identity.inode != workspace.2
+                && anchor_matches(anchor.as_fd(), workspace.0, self.claim.into())?,
             UNCONFIRMED
         );
-        let runtime = self
-            .runtime
-            .as_ref()
-            .map(|name| fs::openat(workspace, name.as_str(), DIRECTORY, Mode::empty()))
-            .transpose()?;
+        if let (Some(pin), Some(fd)) = (&self.runtime, &runtime) {
+            let live = super::worker::pinned_directory(fd)?;
+            ensure!(
+                (live.mount, live.device, live.inode) == pin.identity
+                    && live.mount == workspace.0
+                    && live.device == workspace.1
+                    && live.inode != workspace.2
+                    && live != identity
+                    && file_identity(fd.as_fd(), workspace.0)
+                        .map_err(|_| UNCONFIRMED)?
+                        .0
+                        == pin.incarnation,
+                UNCONFIRMED
+            );
+            super::worker::require_private(fd, owner)?;
+        }
         Ok((anchor, runtime))
     }
 }
@@ -136,18 +161,15 @@ fn run() -> Result<()> {
     rustix::io::fcntl_setfd(control, rustix::io::FdFlags::CLOEXEC)?;
     let provisioning = std::io::stdout();
     let provisioning = provisioning.as_fd();
-    let resource = if sockopt::socket_type(provisioning) == Ok(SocketType::SEQPACKET) {
-        rustix::io::fcntl_setfd(provisioning, rustix::io::FdFlags::CLOEXEC)?;
-        Some(ResourcePort::from_activation(provisioning)?)
-    } else {
-        None
-    };
+    rustix::io::fcntl_setfd(provisioning, rustix::io::FdFlags::CLOEXEC)?;
+    let resource = ResourcePort::from_activation(provisioning)?;
     let supervisor = manager::root_peer(&control)?;
     let (manifest, _exclusive) = manifest()?;
     let executable = installed_executable()?;
     let service = unit(SERVICE_UNIT, Instant::now() + COMMAND)?;
     let (supervisor_record, supervisor_image) = service.process(&supervisor, &executable, None)?;
     let workspace = resolve_directory(&manifest.workspace, true).map_err(|_| UNCONFIRMED)?;
+    super::worker::require_private(&workspace, manifest.owner)?;
     let live = directory_identity(workspace.as_fd()).map_err(|_| UNCONFIRMED)?;
     ensure!(
         (live.mount, live.device, live.inode) == manifest.workspace_pin,
@@ -171,9 +193,7 @@ fn run() -> Result<()> {
             require_empty(&cgroup)?;
         }
     }
-    if let Some(port) = &resource {
-        port.reconcile(supervisor_record.invocation, Instant::now() + COMMAND)?;
-    }
+    resource.reconcile(supervisor_record.invocation, Instant::now() + COMMAND)?;
     let mut broker = Broker {
         manifest,
         executable,
@@ -197,7 +217,7 @@ struct Broker<'a> {
     supervisor_image: OwnedFd,
     active: Option<Active>,
     starting: Option<String>,
-    resource: Option<ResourcePort<'a>>,
+    resource: ResourcePort<'a>,
 }
 
 struct Active {
@@ -240,6 +260,10 @@ impl Broker<'_> {
                     recovery,
                 } => {
                     ensure!(supervisor == self.supervisor.invocation, UNCONFIRMED);
+                    if let Some(activation) = recovery {
+                        activation.validate()?;
+                        ensure!(activation.previous_boot.is_some(), UNCONFIRMED);
+                    }
                     let (launch, descriptors) =
                         self.start(challenge, scope.into(), recovery, by)?;
                     respond(
@@ -312,10 +336,6 @@ impl Broker<'_> {
             self.active.is_none() && self.starting.is_none() && challenge != [0; 16],
             UNCONFIRMED
         );
-        if let Some(activation) = activation {
-            activation.validate()?;
-            ensure!(activation.previous_boot.is_some(), UNCONFIRMED);
-        }
         let owner = self.manifest.owner;
         let enrolled = self
             .manifest
@@ -323,8 +343,13 @@ impl Broker<'_> {
             .iter()
             .find(|role| ClaimScope::from(role.claim) == scope)
             .ok_or(UNCONFIRMED)?;
-        let (anchor, runtime) =
-            enrolled.descriptors(&self.workspace, self.manifest.workspace_pin.0)?;
+        let (anchor, runtime) = enrolled.descriptors(
+            &self.resource,
+            self.supervisor.invocation,
+            self.manifest.workspace_pin,
+            owner,
+            by,
+        )?;
         ensure!(unit(&enrolled.unit, by)?.inactive(), UNCONFIRMED);
         let listener = socket_with(
             AddressFamily::UNIX,
@@ -333,15 +358,18 @@ impl Broker<'_> {
             None,
         )?;
         bind(&listener, &manager::bootstrap_address(scope.id)?)?;
-        listen(&listener, 1)?;
+        listen(&listener, 8)?;
         self.starting = Some(enrolled.unit.clone());
         writer_manager_systemctl(WriterManagerJob::Start, &enrolled.unit, by)?;
-        wire::wait(&listener, PollFlags::IN, by)?;
-        let startup = accept_with(&listener, SocketFlags::NONBLOCK | SocketFlags::CLOEXEC)?;
-        let process = LivePeer::pin(sockopt::socket_peercred(&startup)?)?;
         let running = unit(&enrolled.unit, by)?;
-        let (boot, live_exe) =
-            running.process(&process, &self.executable, Some((owner, scope.gid)))?;
+        let (startup, (process, boot, live_exe)) = accept_enrolled(&listener, by, |socket| {
+            let credentials = sockopt::socket_peercred(socket)?;
+            ensure!(running.pid == Some(credentials.pid), UNCONFIRMED);
+            let process = LivePeer::pin(credentials)?;
+            let (boot, image) =
+                running.process(&process, &self.executable, Some((owner, scope.gid)))?;
+            Ok((process, boot, image))
+        })?;
         let cgroup = running.open_cgroup()?;
         let record = Bootstrap {
             version: 1,
@@ -406,7 +434,6 @@ impl Broker<'_> {
 
     fn provision(&mut self, ticket: Ticket, by: Instant) -> Result<()> {
         ticket.activation.validate()?;
-        let caps = self.resource.as_ref().ok_or(UNCONFIRMED)?;
         let active = self.active.as_mut().ok_or(UNCONFIRMED)?;
         ensure!(
             active.ticket.is_none()
@@ -416,9 +443,8 @@ impl Broker<'_> {
         );
         active.peer.check()?;
         active.ticket = Some(ticket);
-        let descriptors = caps.provision(ticket, by)?;
-        let send = descriptors.iter().map(AsFd::as_fd).collect::<Vec<_>>();
-        manager::send_record(&active.provisioning, &ticket, &send, by)?;
+        let descriptors = self.resource.provision(ticket, active.scope, by)?;
+        manager::send_record(&active.provisioning, &ticket, &descriptors.rights(), by)?;
         active.peer.check()
     }
 
@@ -439,10 +465,7 @@ impl Broker<'_> {
         active.peer.wait_exited(by)?;
         require_empty(&active.cgroup)?;
         if let Some(ticket) = active.ticket {
-            self.resource
-                .as_ref()
-                .ok_or(UNCONFIRMED)?
-                .revoke(ticket, by)?;
+            self.resource.revoke(ticket, by)?;
         }
         self.active = None;
         Ok(())

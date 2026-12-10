@@ -20,16 +20,22 @@ pub(crate) use pins::{
 
 use self::{
     descriptors::{Held, ObservedRoles},
-    session::{ProbeCall, PublishedWriter, serve},
+    session::{Authorization, Call, PublishedWriter, Request, serve},
 };
 use super::{
     AllocatorIssuer, Closed, EnforcedGroupQuota, ProfilePins, StorageFactory, TrimPolicy,
     UNCONFIRMED, require_view,
 };
-use crate::{store::vm::VmStore, vm::Id};
+use crate::{
+    store::vm::{
+        VmStore, installed_linux::PreparedCloneCustody, linux_committed::proof::CommittedClone,
+    },
+    vm::{Id, InstalledCreatePlan},
+};
 use anyhow::Result;
 use rusqlite::Connection;
 use std::{
+    fs::File,
     os::fd::{AsFd, OwnedFd},
     sync::{Arc, Mutex, OnceLock, Weak, mpsc},
     time::{Duration, Instant},
@@ -77,7 +83,7 @@ pub(crate) struct InstalledStorageCustody {
 struct Bound {
     writer: PublishedWriter,
     store: Arc<VmStore>,
-    requests: mpsc::SyncSender<ProbeCall>,
+    requests: mpsc::SyncSender<Call>,
 }
 
 impl InstalledStorageCustody {
@@ -168,12 +174,7 @@ impl InstalledStorageCustody {
     }
 
     pub(crate) fn writer_identity(&self) -> Option<[u8; 32]> {
-        self.bound
-            .get()?
-            .writer
-            .get()
-            .ok()
-            .map(|binding| binding.identity)
+        self.bound.get()?.writer.bootstrap_identity()
     }
 
     pub(crate) fn writer_epoch_id(&self) -> Option<Id> {
@@ -209,20 +210,44 @@ impl InstalledStorageCustody {
     }
 
     pub(crate) fn probe(&self, bytes: u64, objects: u64) -> Result<()> {
-        let bound = self.bound.get().ok_or(UNCONFIRMED)?;
+        self.request(|done| Request::Probe(bytes, objects, done))
+    }
+
+    pub(crate) async fn prepare_clone(
+        &self,
+        plan: InstalledCreatePlan,
+        authorize: Authorization,
+    ) -> Result<PreparedCloneCustody> {
+        let (done, reply) = tokio::sync::oneshot::channel();
+        let by = self.submit(Request::Prepare(Box::new(plan), authorize, done))?;
+        tokio::time::timeout_at(by.into(), reply)
+            .await
+            .map_err(|_| UNCONFIRMED)?
+            .map_err(|_| UNCONFIRMED)?
+    }
+
+    pub(crate) fn open_restart_media(&self, clone: &CommittedClone) -> Result<(File, File)> {
+        self.request(|done| Request::Restart(Box::new(clone.clone()), done))
+    }
+
+    fn request<T>(
+        &self,
+        request: impl FnOnce(mpsc::SyncSender<Result<T>>) -> Request,
+    ) -> Result<T> {
         let (done, reply) = mpsc::sync_channel(1);
-        let by = Instant::now() + TIMEOUT;
-        bound
-            .requests
-            .try_send(ProbeCall {
-                bytes,
-                objects,
-                by,
-                done,
-            })
-            .map_err(|_| UNCONFIRMED)?;
+        let by = self.submit(request(done))?;
         reply
             .recv_timeout(by.saturating_duration_since(Instant::now()))
             .map_err(|_| UNCONFIRMED)?
+    }
+
+    fn submit(&self, request: Request) -> Result<Instant> {
+        let bound = self.bound.get().ok_or(UNCONFIRMED)?;
+        let by = Instant::now() + TIMEOUT;
+        bound
+            .requests
+            .try_send(Call { by, request })
+            .map_err(|_| UNCONFIRMED)?;
+        Ok(by)
     }
 }

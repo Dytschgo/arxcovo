@@ -8,16 +8,14 @@ use super::{
 use crate::vm::{
     linux_preparation::{Checkpoint, PreparationLeaf},
     linux_storage::{
-        clone::writer::{
-            ClaimScope, ObjectIdentity, Presence, StorageEffects, WriterCustody, WriterEpoch,
-        },
+        clone::writer::{ClaimScope, ObjectIdentity, Presence, StorageEffects, WriterEpoch},
         native::{
             effects::{
-                NativeWriter, owner_authority::contract::LeasePin, prepare_create::Preparation,
+                NativeAuthority, NativeWriter, owner_authority::contract::LeasePin,
+                prepare_create::Preparation,
             },
             installed::UNCONFIRMED,
             lease::GrantFacts,
-            provisioning::PinnedEnrollment,
             qualification::MAX_PROBE_BYTES,
         },
         preparation::{PreparationPhase, PreparedStorage},
@@ -39,7 +37,7 @@ pub(super) struct NativeSession<'a> {
 /// Protected helper-local producers construct this after receiving their
 /// volume and quota descriptors. This value never travels over the wire.
 pub(super) struct NativeStart<'a> {
-    pub(super) enrollment: &'a PinnedEnrollment<'a>,
+    pub(super) authority: &'a dyn NativeAuthority,
     pub(super) journal: &'a LocalJournal,
     pub(super) pin: LeasePin,
     pub(super) facts: GrantFacts,
@@ -53,7 +51,7 @@ impl<'a> NativeSession<'a> {
         scope: ClaimScope,
     ) -> Result<Self> {
         let NativeStart {
-            enrollment,
+            authority,
             pin,
             facts,
             epoch,
@@ -66,7 +64,13 @@ impl<'a> NativeSession<'a> {
                 && pin.assignment.enrollment.binding == epoch.binding,
             UNCONFIRMED
         );
-        let writer = enrollment.acquire(pin.assignment.enrollment.workspace, epoch.binding)?;
+        let enrollment = pin.assignment.enrollment;
+        let writer = NativeWriter::from_fence(
+            authority.lock()?,
+            enrollment.workspace,
+            epoch.binding,
+            enrollment.ext4_uuid,
+        )?;
         if let Some(previous) = active.previous_boot {
             writer.verify_previous_boot_recovery(previous)?;
         }
@@ -138,7 +142,8 @@ impl<'a> NativeSession<'a> {
             Effect::InspectPreparationRoot
             | Effect::CreatePreparedSlot
             | Effect::CreatePreparedLeaf { .. }
-            | Effect::FinishPrepared => self.prepare(scope, work, descriptors.pop(), by),
+            | Effect::FinishPrepared
+            | Effect::InspectRestart => self.prepare(scope, work, descriptors.pop(), by),
             _ => self.dispose(scope, work),
         }
     }
@@ -166,11 +171,19 @@ impl<'a> NativeSession<'a> {
         }
         let readback = work.prepared.ok_or(UNCONFIRMED)?;
         ensure!(
-            matches!(readback.phase, PreparationPhase::InProgress)
-                && readback
-                    .members
-                    .last()
-                    .is_some_and(|item| item.0 == readback.target),
+            matches!(
+                (readback.phase, &work.effect),
+                (PreparationPhase::Complete, Effect::InspectRestart)
+                    | (
+                        PreparationPhase::InProgress,
+                        Effect::CreatePreparedSlot
+                            | Effect::CreatePreparedLeaf { .. }
+                            | Effect::FinishPrepared
+                    )
+            ) && readback
+                .members
+                .last()
+                .is_some_and(|item| item.0 == readback.target),
             UNCONFIRMED
         );
         let (checkpoint, incarnation) = match work.effect {
@@ -190,7 +203,7 @@ impl<'a> NativeSession<'a> {
                 check_digest(&file, length, sha256, by)?;
                 preparation.create_leaf(&readback.members, role, &file, length, by)?
             }
-            Effect::FinishPrepared => {
+            Effect::FinishPrepared | Effect::InspectRestart => {
                 preparation.finish(&readback.members)?;
                 return Ok(Reply::Complete);
             }
@@ -304,20 +317,30 @@ fn read_input(fd: OwnedFd, length: u64, digest: [u8; 32]) -> Result<Vec<u8>> {
 }
 
 fn sealed_input(fd: OwnedFd, length: u64) -> Result<File> {
-    let stat = fs::fstat(&fd)?;
-    let flags = fs::fcntl_getfl(&fd)?;
+    validate_sealed(&fd, length)?;
+    Ok(File::from(fd))
+}
+
+pub(super) fn validate_sealed(fd: &impl std::os::fd::AsFd, length: u64) -> Result<()> {
+    let stat = fs::fstat(fd)?;
+    let flags = fs::fcntl_getfl(fd)?;
     let immutable = SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL;
     ensure!(
         FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
             && !flags.intersects(OFlags::PATH | OFlags::ACCMODE)
             && u64::try_from(stat.st_size)? == length
-            && fs::fcntl_get_seals(&fd)?.contains(immutable),
+            && fs::fcntl_get_seals(fd)?.contains(immutable),
         UNCONFIRMED
     );
-    Ok(File::from(fd))
+    Ok(())
 }
 
-fn check_digest(file: &File, length: u64, expected: [u8; 32], by: Instant) -> Result<()> {
+pub(super) fn check_digest(
+    file: &File,
+    length: u64,
+    expected: [u8; 32],
+    by: Instant,
+) -> Result<()> {
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 65_536];
     let mut offset = 0;

@@ -170,7 +170,7 @@ impl<'a> StorageFactory<'a> {
     pub(in crate::vm::linux_storage) fn qualify_allocator(&self) -> Result<u64, Closed> {
         let enrollment = self.profile.enrollment;
         let fence = self
-            .observer
+            .metadata_observer()
             .exclude_balance(
                 self.roles.outer,
                 enrollment.outer_fsid,

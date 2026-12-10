@@ -58,7 +58,7 @@ pub(in crate::vm::linux_storage) struct ProbePlan {
 }
 
 impl ProbePlan {
-    fn check(&self) -> Result<(), Step> {
+    pub(in crate::vm::linux_storage) fn check(&self) -> Result<(), Step> {
         let (scope, limits, claim) = (self.scope, self.limits, self.claim);
         let headroom = limits.bytes.checked_sub(scope.baseline_bytes);
         let objects = limits.objects.checked_sub(scope.baseline_objects);

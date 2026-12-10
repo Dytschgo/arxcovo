@@ -60,6 +60,11 @@ pub(in super::super) fn pair(scope: ClaimScope, active: Activation) -> (WriterLi
 }
 
 impl Writer {
+    pub(in super::super) fn with_activation(mut self, active: Activation) -> Self {
+        self.active = active;
+        self
+    }
+
     pub(in super::super) fn serve(
         self,
         by: Instant,
@@ -82,8 +87,19 @@ impl Writer {
 }
 
 pub(in super::super) fn connect(link: &WriterLink, active: Activation, by: Instant) -> Result<()> {
-    wire::exchange(&link.socket, &link.peer, &link.request, by)?;
+    qualify(link, by)?;
     link.await_ready(active, by)
+}
+
+pub(in super::super) fn qualify(link: &WriterLink, by: Instant) -> Result<()> {
+    wire::exchange(&link.socket, &link.peer, &link.request, by)
+}
+
+pub(in super::super) fn require_provisioner() -> Result<()> {
+    use std::os::fd::AsFd;
+    let absent = File::open("/dev/null")?;
+    super::resource::ResourcePort::from_activation(absent.as_fd())?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -95,6 +111,121 @@ mod tests {
         native::lease::{GrantFacts, tests::ALLOCATION},
     };
     use std::time::Duration;
+
+    #[test]
+    fn invalid_input_carries_neither_a_packet_nor_rights() {
+        let scope = ClaimScope {
+            id: [3; 16],
+            gid: 1002,
+            anchor: [4; 16],
+            baseline_objects: 1,
+            baseline_bytes: 4096,
+        };
+        let active = Activation {
+            epoch: 2,
+            lease: [5; 16],
+            generation: 1,
+            previous_boot: None,
+        };
+        let (mut link, helper) = pair(scope, active);
+        let work = Work {
+            effect: Effect::WriteFlat {
+                object: [8; 16],
+                length: 4,
+                sha256: [9; 32],
+            },
+            allocation: ALLOCATION,
+            grant: GrantFacts {
+                unlinked_bytes: 0,
+                reserved_bytes: 0,
+                live_inodes: 1,
+                peak: ClaimAllocation {
+                    live_objects: 4,
+                    charged_bytes: 8192,
+                },
+                legacy_mounts: [1, 2],
+                backing: [6; 16],
+            },
+            owner: None,
+            prepared: None,
+        };
+        let substitute = File::open("/dev/null").unwrap().into();
+        assert!(
+            link.perform(
+                active,
+                work,
+                Some(substitute),
+                Instant::now() + Duration::from_secs(2)
+            )
+            .is_err()
+        );
+        assert_eq!(
+            rustix::net::recv(
+                &helper.socket,
+                &mut [0; 1],
+                rustix::net::RecvFlags::DONTWAIT
+            ),
+            Err(rustix::io::Errno::AGAIN)
+        );
+    }
+
+    const OUTSIDER: &str = "ARX_WRITER_FIXTURE_OUTSIDER";
+
+    #[test]
+    fn outsider_connects() {
+        let Some(name) = std::env::var_os(OUTSIDER) else {
+            return;
+        };
+        let socket = rustix::net::socket(AddressFamily::UNIX, SocketType::SEQPACKET, None).unwrap();
+        let address =
+            rustix::net::SocketAddrUnix::new_abstract_name(name.as_encoded_bytes()).unwrap();
+        rustix::net::connect(&socket, &address).unwrap();
+    }
+
+    #[test]
+    fn unrelated_first_connection_does_not_spend_the_rendezvous() {
+        let name = format!(
+            "arx-fixture-{}",
+            hex::encode(super::super::manager::challenge().unwrap())
+        );
+        let address = rustix::net::SocketAddrUnix::new_abstract_name(name.as_bytes()).unwrap();
+        let listener = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::net::bind(&listener, &address).unwrap();
+        rustix::net::listen(&listener, 2).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(module_path!(), "::outsider_connects").trim_start_matches("arxd::"),
+            ])
+            .env(OUTSIDER, name)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success() && String::from_utf8_lossy(&status.stdout).contains("1 passed")
+        );
+        let member = rustix::net::socket(AddressFamily::UNIX, SocketType::SEQPACKET, None).unwrap();
+        rustix::net::connect(&member, &address).unwrap();
+        let attempts = std::cell::Cell::new(0);
+        let (_, peer) = super::super::accept_enrolled(
+            &listener,
+            Instant::now() + Duration::from_secs(2),
+            |fd| {
+                attempts.set(attempts.get() + 1);
+                let observed = sockopt::socket_peercred(fd)?;
+                anyhow::ensure!(observed.pid == rustix::process::getpid());
+                LivePeer::pin(observed)
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(peer.credentials.pid, rustix::process::getpid());
+    }
 
     #[test]
     fn independent_helper_loop_rejects_stale_or_oversized_frames_and_extra_fds() {

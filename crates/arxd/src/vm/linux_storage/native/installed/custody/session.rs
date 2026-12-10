@@ -4,7 +4,7 @@
 use super::{
     descriptors::Held,
     helper,
-    recovery::{self, EffectJournal, Recovery, RecoveryJournal},
+    recovery::{self, Recovery, RecoveryJournal},
     turnover::SessionSlot,
 };
 use crate::{
@@ -29,19 +29,28 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use helper::{
-    WriterHealth, WriterLink, WriterManager,
-    effect_wire::{Activation, Reply},
-    manager::ManagerPort,
+    WriterHealth, WriterLink, WriterManager, effect_wire::Activation, manager::ManagerPort,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
-    os::fd::{AsFd, OwnedFd},
+    os::fd::OwnedFd,
     sync::{
-        Arc, Mutex,
-        mpsc::{Receiver, RecvTimeoutError, SyncSender},
+        Arc, Mutex, OnceLock,
+        mpsc::{Receiver, SyncSender},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
+
+mod requests;
+#[cfg(test)]
+use super::recovery::EffectJournal;
+#[cfg(test)]
+use helper::effect_wire::Reply;
+#[cfg(test)]
+use requests::dispatch;
+pub(super) use requests::{Authorization, Call, Request};
+#[cfg(test)]
+use std::time::Duration;
 
 pub(super) struct Observation {
     pub(super) mount: [u8; 32],
@@ -58,27 +67,37 @@ pub(super) struct WriterBinding {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct PublishedWriter(Arc<Mutex<Option<(WriterBinding, WriterHealth)>>>);
+pub(super) struct PublishedWriter(Arc<WriterPublication>);
+
+#[derive(Default)]
+struct WriterPublication {
+    current: Mutex<Option<(WriterBinding, WriterHealth)>>,
+    bootstrap: OnceLock<[u8; 32]>,
+}
 
 impl PublishedWriter {
     pub(super) fn get(&self) -> Result<WriterBinding> {
-        let state = self.0.lock().map_err(|_| UNCONFIRMED)?;
+        let state = self.0.current.lock().map_err(|_| UNCONFIRMED)?;
         let (binding, peer) = state.as_ref().ok_or(UNCONFIRMED)?;
         peer.check()?;
         Ok(*binding)
     }
 
     fn set(&self, binding: Option<(WriterBinding, WriterHealth)>) -> Result<()> {
-        *self.0.lock().map_err(|_| UNCONFIRMED)? = binding;
+        *self.0.current.lock().map_err(|_| UNCONFIRMED)? = binding;
         Ok(())
     }
-}
 
-pub(super) struct ProbeCall {
-    pub(super) bytes: u64,
-    pub(super) objects: u64,
-    pub(super) by: Instant,
-    pub(super) done: SyncSender<Result<()>>,
+    fn publish_bootstrap(&self, binding: WriterBinding) -> Result<()> {
+        self.0
+            .bootstrap
+            .set(binding.identity)
+            .map_err(|_| UNCONFIRMED.into())
+    }
+
+    pub(super) fn bootstrap_identity(&self) -> Option<[u8; 32]> {
+        self.0.bootstrap.get().copied()
+    }
 }
 
 impl WriterBinding {
@@ -119,11 +138,7 @@ pub(super) fn serve(
     manager: OwnedFd,
     store: &VmStore,
     journal: Option<&dyn RecoveryJournal>,
-    (ready, queue, published): (
-        &SyncSender<Result<()>>,
-        &Receiver<ProbeCall>,
-        &PublishedWriter,
-    ),
+    (ready, queue, published): (&SyncSender<Result<()>>, &Receiver<Call>, &PublishedWriter),
     by: Instant,
 ) {
     let result = GuestLedger::open_private(store)
@@ -134,11 +149,24 @@ pub(super) fn serve(
                 manager,
                 held.descriptors.roles.profile().enrollment.invocation,
             )?;
+            let host = ManagerSession {
+                port: &manager,
+                pins: held.descriptors.roles.profile().enrollment,
+            };
+            let (id, gid, anchor, baseline_objects, baseline_bytes) =
+                held.pins.designated_probe.scope;
             let mut custody = Custody {
                 store,
-                held,
+                probe: ClaimScope {
+                    id,
+                    gid,
+                    anchor,
+                    baseline_objects,
+                    baseline_bytes,
+                },
+                owner: host.pins.owner,
                 enrollment: &enrollment,
-                manager: &manager,
+                manager: &host,
                 slot: SessionSlot::default(),
                 published,
             };
@@ -146,7 +174,7 @@ pub(super) fn serve(
             let cleared = published.set(None);
             let drained = custody
                 .slot
-                .retire(|link| link.drain(&manager, Instant::now() + super::TIMEOUT));
+                .retire(|link| host.drain(link, Instant::now() + super::TIMEOUT));
             outcome.and(cleared).and(drained)
         });
     if let Err(error) = result {
@@ -155,12 +183,78 @@ pub(super) fn serve(
 }
 
 struct Custody<'a> {
-    held: &'a Held,
+    probe: ClaimScope,
+    owner: u32,
     store: &'a VmStore,
     enrollment: &'a Enrollment<'a>,
-    manager: &'a ManagerPort,
+    manager: &'a dyn SessionManager,
     slot: SessionSlot<WriterLink>,
     published: &'a PublishedWriter,
+}
+
+trait SessionManager {
+    fn start(&self, target: Target, active: Option<Activation>, by: Instant) -> Result<WriterLink>;
+    fn bind(&self, link: &WriterLink, active: Activation, by: Instant) -> Result<()>;
+    fn drain(&self, link: WriterLink, by: Instant) -> Result<()>;
+}
+
+struct ManagerSession<'a> {
+    port: &'a ManagerPort,
+    pins: EnrollmentPin,
+}
+
+impl SessionManager for ManagerSession<'_> {
+    fn start(&self, target: Target, active: Option<Activation>, by: Instant) -> Result<WriterLink> {
+        helper::qualify(
+            self.port.rendezvous(target, active, by)?,
+            target,
+            self.pins.workspace,
+            (self.pins.owner, self.pins.primary_gid),
+            self.pins.invocation,
+            by,
+        )
+    }
+
+    fn bind(&self, link: &WriterLink, active: Activation, by: Instant) -> Result<()> {
+        link.activate(self.port, active, by)
+    }
+
+    fn drain(&self, link: WriterLink, by: Instant) -> Result<()> {
+        link.drain(self.port, by)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Selection {
+    Bootstrap,
+    PlannedProbe,
+    Held,
+}
+
+impl Selection {
+    fn check(
+        self,
+        db: &Connection,
+        journal: [u8; 32],
+        probe: ClaimScope,
+        target: Target,
+    ) -> Result<()> {
+        let expected = held_target(db, journal)?;
+        let matches = match self {
+            Self::Bootstrap => {
+                expected.unwrap_or(Target {
+                    scope: probe,
+                    allocation: None,
+                }) == target
+            }
+            Self::PlannedProbe => {
+                expected.is_none() && target.scope == probe && target.allocation.is_some()
+            }
+            Self::Held => expected == Some(target),
+        };
+        ensure!(matches, UNCONFIRMED);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -171,44 +265,9 @@ struct Session {
 }
 
 impl Custody<'_> {
-    fn run(
-        &mut self,
-        journal: Option<&dyn RecoveryJournal>,
-        ready: &SyncSender<Result<()>>,
-        queue: &Receiver<ProbeCall>,
-        by: Instant,
-    ) -> Result<()> {
-        let mut session = self.bootstrap(journal, by)?;
-        let journal = journal.ok_or(UNCONFIRMED)?;
-        ready.try_send(Ok(())).map_err(|_| UNCONFIRMED)?;
-        loop {
-            match queue.recv_timeout(Duration::from_millis(100)) {
-                Ok(call) => {
-                    let result = self.probe(journal, &mut session, &call);
-                    let _ = call.done.try_send(result);
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Ok(()),
-            }
-            self.slot.validate(WriterLink::check)?;
-        }
-    }
-
-    fn probe_scope(&self) -> ClaimScope {
-        let (id, gid, anchor, baseline_objects, baseline_bytes) =
-            self.held.pins.designated_probe.scope;
-        ClaimScope {
-            id,
-            gid,
-            anchor,
-            baseline_objects,
-            baseline_bytes,
-        }
-    }
-
     fn bootstrap(&mut self, port: Option<&dyn RecoveryJournal>, by: Instant) -> Result<Session> {
         let _admission = self.store.storage_admission()?;
-        let probe = self.probe_scope();
+        let probe = self.probe;
         let journal = self.enrollment.journal_binding();
         let (first, prior) = self.store.read_only(|db| {
             let target = Target::read(db, journal, probe)?;
@@ -218,15 +277,14 @@ impl Custody<'_> {
             ))
         })?;
         let manager = self.manager;
-        let pins = self.held.descriptors.roles.profile().enrollment;
-        let drain = |link: WriterLink| link.drain(manager, by);
+        let drain = |link: WriterLink| manager.drain(link, by);
         if let Some(prior) = prior {
             let port = port.ok_or(UNCONFIRMED)?;
             let active = prior.activate(self.store, port)?;
             let link = self
                 .slot
                 .select(self.store, first, WriterLink::check, drain, || {
-                    start(manager, pins, first, Some(active), by)
+                    manager.start(first, Some(active), by)
                 })?;
             let outcome = link
                 .await_ready(active, by)
@@ -235,7 +293,7 @@ impl Custody<'_> {
             outcome.and(drained)?;
         }
         with_startup_target(self.store, journal, probe, |target| {
-            self.activate(target, port, false, by)
+            self.activate(target, port, Selection::Bootstrap, by)
         })
     }
 
@@ -243,28 +301,27 @@ impl Custody<'_> {
         &mut self,
         target: Target,
         port: Option<&dyn RecoveryJournal>,
-        turnover: bool,
+        selection: Selection,
         by: Instant,
     ) -> Result<Session> {
         ensure!(Instant::now() < by, UNCONFIRMED);
         let journal = self.enrollment.journal_binding();
-        let probe = self.probe_scope();
-        let pins = self.held.descriptors.roles.profile().enrollment;
+        let probe = self.probe;
         let manager = self.manager;
         let link = self.slot.select(
             self.store,
             target,
             WriterLink::check,
-            |link| link.drain(manager, by),
-            || start(manager, pins, target, None, by),
+            |link| manager.drain(link, by),
+            || manager.start(target, None, by),
         )?;
         let port = port.ok_or(UNCONFIRMED)?;
         let (epoch, activation) = self.store.transact(|db| {
             link.check()?;
-            ensure!(Target::read(db, journal, probe)? == target, UNCONFIRMED);
+            selection.check(db, journal, probe, target)?;
             ensure!(Instant::now() < by, UNCONFIRMED);
             let epoch = WriterEpoch::advance_gated_in(db, self.enrollment, false, |db| {
-                if turnover {
+                if !matches!(selection, Selection::Bootstrap) {
                     no_open_attempt(db)?;
                 }
                 Ok(())
@@ -277,7 +334,7 @@ impl Custody<'_> {
             );
             Ok((epoch, active))
         })?;
-        link.activate(manager, activation, by)?;
+        manager.bind(link, activation, by)?;
         let binding = WriterBinding {
             identity: epoch_digest(epoch),
             epoch,
@@ -291,110 +348,6 @@ impl Custody<'_> {
             activation,
         })
     }
-
-    fn probe(
-        &mut self,
-        port: &dyn RecoveryJournal,
-        session: &mut Session,
-        call: &ProbeCall,
-    ) -> Result<()> {
-        let _admission = self.store.storage_admission()?;
-        let scope = self.probe_scope();
-        let allocation = self.store.transact(|db| {
-            session.binding.check(db)?;
-            no_open_attempt(db)?;
-            ensure!(Instant::now() < call.by, UNCONFIRMED);
-            port.plan_probe(db, scope, call.bytes, call.objects)
-        })?;
-        let desired = Target {
-            scope,
-            allocation: Some(allocation),
-        };
-        let result = (|| {
-            if session.target != desired {
-                self.published.set(None)?;
-                *session = self.activate(desired, Some(port), true, call.by)?;
-            }
-            let link = self.slot.current_mut()?;
-            port.probe(allocation, &mut |effects| {
-                dispatch(self.store, session, link, effects, call.by)
-            })
-        })();
-        if result.is_err() {
-            self.published.set(None)?;
-            self.slot
-                .retire(|link| link.drain(self.manager, Instant::now() + super::TIMEOUT))?;
-        }
-        result
-    }
-}
-
-fn start(
-    manager: &ManagerPort,
-    pins: EnrollmentPin,
-    target: Target,
-    activation: Option<Activation>,
-    by: Instant,
-) -> Result<WriterLink> {
-    helper::qualify(
-        manager.rendezvous(target, activation, by)?,
-        target,
-        pins.workspace,
-        (pins.owner, pins.primary_gid),
-        pins.invocation,
-        by,
-    )
-}
-
-fn dispatch(
-    store: &VmStore,
-    session: &Session,
-    link: &mut WriterLink,
-    journal: &mut dyn EffectJournal,
-    by: Instant,
-) -> Result<Reply> {
-    let (work, input) = store.transact(|db| {
-        session.binding.check(db)?;
-        link.check()?;
-        ensure!(Instant::now() < by, UNCONFIRMED);
-        ensure!(
-            held_target(db, session.binding.journal)? == Some(session.target),
-            UNCONFIRMED
-        );
-        let (work, input) = journal.authorize(db, session.activation)?;
-        ensure!(
-            session.target.allocation == Some(work.allocation),
-            UNCONFIRMED
-        );
-        Ok((work, input))
-    })?;
-    let reply = link.perform(
-        session.activation,
-        work,
-        input.as_ref().map(AsFd::as_fd),
-        by,
-    )?;
-    let confirmed = store.transact_guarded(
-        |db| {
-            session.binding.check(db)?;
-            ensure!(
-                held_target(db, session.binding.journal)? == Some(session.target),
-                UNCONFIRMED
-            );
-            journal.confirm(db, session.activation, &reply)
-        },
-        |db| {
-            session.binding.check(db)?;
-            link.check()?;
-            ensure!(Instant::now() < by, UNCONFIRMED);
-            Ok(())
-        },
-    );
-    if confirmed.is_err() {
-        link.fence();
-    }
-    confirmed?;
-    Ok(reply)
 }
 
 fn with_startup_target<T>(

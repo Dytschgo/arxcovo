@@ -89,6 +89,7 @@ pub(in crate::vm::linux_storage) enum Effect {
         sha256: [u8; 32],
     },
     FinishPrepared,
+    InspectRestart,
 }
 
 impl Effect {
@@ -106,6 +107,7 @@ impl Effect {
             Self::CreatePreparedSlot => 10,
             Self::CreatePreparedLeaf { .. } => 11,
             Self::FinishPrepared => 12,
+            Self::InspectRestart => 13,
         }
     }
 
@@ -166,7 +168,8 @@ impl Effect {
                 | Self::SyncFlatAbsence
                 | Self::RemovePrepared { .. }
                 | Self::SyncPreparedAbsence
-                | Self::FinishPrepared,
+                | Self::FinishPrepared
+                | Self::InspectRestart,
                 Reply::Complete,
             ) => true,
             (
@@ -294,7 +297,7 @@ impl Context<'_> {
     ) -> Result<[u8; HEADER]> {
         self.activation.validate()?;
         ensure!(
-            sequence > 1 && (1..=12).contains(&operation) && len <= wire::MAX_BODY,
+            sequence > 1 && (1..=13).contains(&operation) && len <= wire::MAX_BODY,
             UNCONFIRMED
         );
         let mut head = [0; HEADER];

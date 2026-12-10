@@ -99,7 +99,7 @@ fn peak_fits(assignment: &Assignment, peak: ClaimAllocation) -> bool {
 
 /// Kernel properties of the enrolled volume, as a closed set of bits so
 /// no single unobserved property can default to success.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(in crate::vm::linux_storage) struct Features(u16);
 
 impl Features {
@@ -141,7 +141,8 @@ impl Features {
 }
 
 /// One live observation of the enrolled volume.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::vm::linux_storage) struct VolumeFacts {
     pub(in crate::vm::linux_storage) workspace: DirectoryIdentity,
     pub(in crate::vm::linux_storage) outer: DirectoryIdentity,

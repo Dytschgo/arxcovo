@@ -39,11 +39,18 @@ impl Preparation<'_, '_> {
         let name = prepared_slot_name(self.allocation.generation);
         fs::mkdirat(anchor, &name, Mode::from_raw_mode(0o2700))?;
         let slot = open_prepared_slot(anchor, self.allocation)?;
-        fs::fchmod(&slot, Mode::from_raw_mode(0o2700))?;
+        let created = self.checkpoint(&slot, Checkpoint::Slot)?;
+        self.writer.require_prepared_file(
+            &slot,
+            self.scope,
+            created,
+            PreparationPhase::InProgress,
+        )?;
+        super::require_named(anchor, &name, &slot)?;
+        self.check(&[root, created], PreparationPhase::InProgress)?;
+        check_names(&slot, 0)?;
         slot.sync_all()?;
         fs::fsync(anchor)?;
-        let created = self.checkpoint(&slot, Checkpoint::Slot)?;
-        self.check(&[root, created], PreparationPhase::InProgress)?;
         Ok(created)
     }
 

@@ -127,24 +127,31 @@ fn pending_recovery_only_syncs_absence_and_settles_after_confirmation() {
     let store = fixture.store();
     let active = prior.activate(store, &FlatJournal).unwrap();
     let mut syncs = 0;
-    recover_with(store, &FlatJournal, &prior, active, |work| {
-        store.transact_guarded(|_| Ok(()), |db| prior.check(db))?;
-        assert!(!fixture.receipt(allocation));
-        match work.effect {
-            Effect::InspectFlat => Ok(Reply::Flat {
-                object: None,
-                live_objects: 0,
-                charged_bytes: 0,
-                named_bytes: 0,
-            }),
-            Effect::SyncFlatAbsence => {
-                assert_eq!(fixture.journal_row(), (1, true, false));
-                syncs += 1;
-                Ok(Reply::Complete)
+    recover_with(
+        store,
+        &FlatJournal,
+        &prior,
+        active,
+        |work| {
+            store.transact_guarded(|_| Ok(()), |db| prior.check(db))?;
+            assert!(!fixture.receipt(allocation));
+            match work.effect {
+                Effect::InspectFlat => Ok(Reply::Flat {
+                    object: None,
+                    live_objects: 0,
+                    charged_bytes: 0,
+                    named_bytes: 0,
+                }),
+                Effect::SyncFlatAbsence => {
+                    assert_eq!(fixture.journal_row(), (1, true, false));
+                    syncs += 1;
+                    Ok(Reply::Complete)
+                }
+                _ => panic!("an absent pending claim cannot create or unlink"),
             }
-            _ => panic!("an absent pending claim cannot create or unlink"),
-        }
-    })
+        },
+        || Ok(()),
+    )
     .unwrap();
     assert_eq!(syncs, 1);
     assert!(fixture.receipt(allocation));
@@ -155,6 +162,70 @@ fn pending_recovery_only_syncs_absence_and_settles_after_confirmation() {
             .2,
         prior.epoch
     );
+}
+
+#[test]
+fn timely_recovery_reply_cannot_settle_after_waiting_past_the_fence_deadline() {
+    use std::{sync::mpsc, time::Duration};
+
+    let f = Fixture::new();
+    let writer = f.writer();
+    let allocation = f.reserve(&writer, CloneLayout::Flat).allocation();
+    let prior = predecessor(&f, allocation);
+    let store = f.store();
+    let active = prior.activate(store, &FlatJournal).unwrap();
+    let (occupy, requested) = mpsc::channel::<Instant>();
+    let (entered, locked) = mpsc::channel();
+    let by = std::cell::Cell::new(None);
+    std::thread::scope(|threads| {
+        let busy = threads.spawn(move || {
+            let deadline = requested.recv().unwrap();
+            store
+                .transact(|_| {
+                    entered.send(())?;
+                    std::thread::sleep(
+                        deadline.saturating_duration_since(Instant::now())
+                            + Duration::from_millis(50),
+                    );
+                    Ok(())
+                })
+                .unwrap();
+        });
+        let outcome = recover_with(
+            store,
+            &FlatJournal,
+            &prior,
+            active,
+            |work| match work.effect {
+                Effect::InspectFlat => Ok(Reply::Flat {
+                    object: None,
+                    live_objects: 0,
+                    charged_bytes: 0,
+                    named_bytes: 0,
+                }),
+                Effect::SyncFlatAbsence => {
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    by.set(Some(deadline));
+                    occupy.send(deadline)?;
+                    locked.recv_timeout(Duration::from_millis(400))?;
+                    assert!(Instant::now() < deadline);
+                    Ok(Reply::Complete)
+                }
+                _ => panic!("unexpected effect"),
+            },
+            || {
+                ensure!(
+                    by.get().is_none_or(|deadline| Instant::now() < deadline),
+                    UNCONFIRMED
+                );
+                Ok(())
+            },
+        );
+        assert!(outcome.is_err());
+        busy.join().unwrap();
+    });
+    assert!(!f.receipt(allocation));
+    assert_eq!(f.journal_row().0, 1);
 }
 
 #[test]
@@ -214,8 +285,12 @@ fn linking_removal_has_durable_intent_and_a_lost_reply_retains_the_charge() {
         .unwrap();
     let prior = predecessor(&fixture, allocation);
     let active = prior.activate(store, &FlatJournal).unwrap();
-    let result = recover_with(store, &FlatJournal, &prior, active, |work| {
-        match work.effect {
+    let result = recover_with(
+        store,
+        &FlatJournal,
+        &prior,
+        active,
+        |work| match work.effect {
             Effect::InspectFlat => Ok(Reply::Flat {
                 object: Some(identity),
                 live_objects: 1,
@@ -228,8 +303,9 @@ fn linking_removal_has_durable_intent_and_a_lost_reply_retains_the_charge() {
                 Err(UNCONFIRMED.into())
             }
             _ => panic!("unexpected recovery operation"),
-        }
-    });
+        },
+        || Ok(()),
+    );
     assert!(result.is_err());
     assert_eq!(fixture.journal_row(), (1, true, true));
     assert!(!fixture.receipt(allocation));
@@ -368,20 +444,27 @@ fn preparing_and_prepared_keep_clone_progress_durable_across_lost_replies() {
         assert_eq!(prior.layout, layout);
         let active = prior.activate(store, &CloneJournal).unwrap();
         for step in [PreparedStep::Seed, PreparedStep::Vars] {
-            let result = recover_with(store, &CloneJournal, &prior, active, |request| {
-                assert_eq!(request.effect, Effect::RemovePrepared { step });
-                let readback = request.prepared.unwrap();
-                assert!(matches!(
-                    (readback.phase, layout),
-                    (PreparationPhase::InProgress, Layout::Preparing)
-                        | (PreparationPhase::Complete, Layout::Prepared)
-                ));
-                assert_eq!(
-                    store.read_only(|db| CloneJournal.next_prepared(db, &prior, active))?,
-                    RecoveryEffect::RemovePrepared(PreparedStep::Vars)
-                );
-                Err(UNCONFIRMED.into())
-            });
+            let result = recover_with(
+                store,
+                &CloneJournal,
+                &prior,
+                active,
+                |request| {
+                    assert_eq!(request.effect, Effect::RemovePrepared { step });
+                    let readback = request.prepared.unwrap();
+                    assert!(matches!(
+                        (readback.phase, layout),
+                        (PreparationPhase::InProgress, Layout::Preparing)
+                            | (PreparationPhase::Complete, Layout::Prepared)
+                    ));
+                    assert_eq!(
+                        store.read_only(|db| CloneJournal.next_prepared(db, &prior, active))?,
+                        RecoveryEffect::RemovePrepared(PreparedStep::Vars)
+                    );
+                    Err(UNCONFIRMED.into())
+                },
+                || Ok(()),
+            );
             assert!(result.is_err());
             assert_eq!(fixture.journal_row().0, 1);
             assert!(!fixture.receipt(allocation));

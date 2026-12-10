@@ -126,6 +126,22 @@ impl<'a> WriterCustody for PinnedEnrollment<'a> {
         if self.enrollment.binding() != binding || self.enrollment.bound.workspace != workspace {
             return Err(UNCONFIRMED);
         }
+        NativeWriter::from_fence(
+            fence,
+            workspace,
+            binding,
+            self.enrollment.bound.workspace_uuid,
+        )
+    }
+}
+
+impl<'a> NativeWriter<'a> {
+    pub(in crate::vm::linux_storage) fn from_fence(
+        fence: Box<dyn NativeFence + 'a>,
+        workspace: DirectoryIdentity,
+        binding: [u8; 32],
+        ext4_uuid: Id,
+    ) -> Result<Self, Denied> {
         let owner = owner_credentials().map_err(|_| UNCONFIRMED)?;
         let proc_fds = File::open("/proc/thread-self/fd").map_err(|_| UNCONFIRMED)?;
         if storage::filesystem_type(proc_fds.as_fd()).map_err(|_| UNCONFIRMED)?
@@ -138,7 +154,7 @@ impl<'a> WriterCustody for PinnedEnrollment<'a> {
             workspace,
             binding,
             owner,
-            ext4_uuid: self.enrollment.bound.workspace_uuid,
+            ext4_uuid,
             fence,
             #[cfg(test)]
             fixture: false,
@@ -558,62 +574,101 @@ impl NativeWriter<'_> {
         {
             return Err(UNCONFIRMED);
         }
-        self.check_preparation_usage(allocation, scope, members, phase)?;
+        self.check_scope(allocation, scope)?;
         let anchor = self.checked_anchor(scope)?;
-        let slot = open_prepared_slot(anchor, allocation)?;
+        let slot_name = prepared_slot_name(allocation.generation);
+        let root = File::from(anchor.try_clone_to_owned().map_err(|_| UNCONFIRMED)?);
+        self.require_prepared_file(&root, scope, members[0], phase)?;
+        let Some(slot) = open_checkpointed(anchor, &slot_name, true)? else {
+            if target != members[1].0 || members.len() != 2 {
+                return Err(UNCONFIRMED);
+            }
+            self.fence.require_usage(scope, 0, 0)?;
+            return self.sync_preparation_absence(allocation, scope);
+        };
+        let slot_bytes = self.require_prepared_file(&slot, scope, members[1], phase)?;
+        let mut bytes = slot_bytes;
+        let mut live = 1;
         let mut declared = [false; 3];
-        for (checkpoint, _) in &members[2..] {
-            let Checkpoint::Leaf(role, _) = *checkpoint else {
+        let mut leaves = [false; 3];
+        let mut removal = None;
+        for &member in &members[2..] {
+            let Checkpoint::Leaf(role, _) = member.0 else {
                 return Err(UNCONFIRMED);
             };
-            let at = match role {
-                PreparationLeaf::Seed => 0,
-                PreparationLeaf::Vars => 1,
-                PreparationLeaf::Disk => 2,
-            };
-            if std::mem::replace(&mut declared[at], true) {
+            let index = role as usize;
+            if std::mem::replace(&mut declared[index], true) {
                 return Err(UNCONFIRMED);
             }
-        }
-        let mut present = [false; 3];
-        for entry in rustix::fs::Dir::read_from(&slot)
-            .map_err(|_| UNCONFIRMED)?
-            .take(6)
-        {
-            let entry = entry.map_err(|_| UNCONFIRMED)?;
-            let at = match entry.file_name() {
-                name if name == c"." || name == c".." => continue,
-                name if name == c"cidata.iso" => 0,
-                name if name == c"vars.fd" => 1,
-                name if name == c"disk.qcow2" => 2,
-                _ => return Err(UNCONFIRMED),
+            let Some(file) = open_checkpointed(slot.as_fd(), prepared_leaf_name(role), false)?
+            else {
+                if member.0 != target {
+                    return Err(UNCONFIRMED);
+                }
+                continue;
             };
-            if std::mem::replace(&mut present[at], true) {
-                return Err(UNCONFIRMED);
+            leaves[index] = true;
+            let charged = self.require_prepared_file(&file, scope, member, phase)?;
+            bytes = bytes.checked_add(charged).ok_or(UNCONFIRMED)?;
+            live += 1;
+            if member.0 == target {
+                removal = Some((file, charged));
             }
         }
-        if declared != present {
-            return Err(UNCONFIRMED);
-        }
+        require_checkpoint_names(&slot, leaves)?;
+        self.fence.require_usage(scope, live, bytes)?;
+        // The live writer fence owns workspace exclusion and the scope's
+        // only writer. Revalidate names against the descriptors held across
+        // accounting before making any directory-entry change.
+        self.check_scope(allocation, scope)?;
+        require_named(anchor, &slot_name, &slot)?;
         match target {
             Checkpoint::Leaf(role, _) => {
-                unix_ffi::unlinkat(slot.as_fd(), prepared_leaf_name(role), 0)
-                    .map_err(|_| UNCONFIRMED)?;
-                slot.sync_all().map_err(|_| UNCONFIRMED)
-            }
-            Checkpoint::Slot(_) if !present.contains(&true) => {
+                let name = prepared_leaf_name(role);
+                if let Some((file, charged)) = removal {
+                    require_named(slot.as_fd(), name, &file)?;
+                    unix_ffi::unlinkat(slot.as_fd(), name, 0).map_err(|_| UNCONFIRMED)?;
+                    drop(file);
+                    live -= 1;
+                    bytes = bytes.checked_sub(charged).ok_or(UNCONFIRMED)?;
+                }
                 slot.sync_all().map_err(|_| UNCONFIRMED)?;
-                unix_ffi::unlinkat(
-                    anchor,
-                    &prepared_slot_name(allocation.generation),
-                    libc::AT_REMOVEDIR,
-                )
-                .map_err(|_| UNCONFIRMED)?;
+                if open_checkpointed(slot.as_fd(), name, false)?.is_some() {
+                    return Err(UNCONFIRMED);
+                }
+                let current_slot_bytes =
+                    self.require_prepared_file(&slot, scope, members[1], phase)?;
+                let bytes = bytes
+                    .checked_sub(slot_bytes)
+                    .and_then(|value| value.checked_add(current_slot_bytes))
+                    .ok_or(UNCONFIRMED)?;
+                self.fence.require_usage(scope, live, bytes)
+            }
+            Checkpoint::Slot(_) if live == 1 => {
+                slot.sync_all().map_err(|_| UNCONFIRMED)?;
+                require_named(anchor, &slot_name, &slot)?;
+                unix_ffi::unlinkat(anchor, &slot_name, libc::AT_REMOVEDIR)
+                    .map_err(|_| UNCONFIRMED)?;
                 drop(slot);
-                self.sync_preparation_absence(allocation, scope)
+                self.sync_preparation_absence(allocation, scope)?;
+                self.fence.require_usage(scope, 0, 0)
             }
             _ => Err(UNCONFIRMED),
         }
+    }
+
+    fn require_prepared_file(
+        &self,
+        file: &File,
+        scope: ClaimScope,
+        (checkpoint, identity): (Checkpoint, Id),
+        phase: PreparationPhase,
+    ) -> Result<u64, Denied> {
+        let (actual, charged) = self.prepared_file(file, scope, checkpoint, phase)?;
+        if actual != identity {
+            return Err(UNCONFIRMED);
+        }
+        Ok(charged)
     }
 
     fn prepared_member(
@@ -625,18 +680,26 @@ impl NativeWriter<'_> {
     ) -> Result<(Id, u64), Denied> {
         self.check_scope(allocation, scope)?;
         let anchor = self.checked_anchor(scope)?;
-        let (file, directory, expected) = match checkpoint {
-            Checkpoint::Root(expected) => (
-                File::from(anchor.try_clone_to_owned().map_err(|_| UNCONFIRMED)?),
-                true,
-                expected,
-            ),
-            Checkpoint::Slot(expected) => (open_prepared_slot(anchor, allocation)?, true, expected),
-            Checkpoint::Leaf(role, expected) => (
-                open_prepared_leaf(anchor, allocation, role)?,
-                false,
-                expected,
-            ),
+        let file = match checkpoint {
+            Checkpoint::Root(_) => {
+                File::from(anchor.try_clone_to_owned().map_err(|_| UNCONFIRMED)?)
+            }
+            Checkpoint::Slot(_) => open_prepared_slot(anchor, allocation)?,
+            Checkpoint::Leaf(role, _) => open_prepared_leaf(anchor, allocation, role)?,
+        };
+        self.prepared_file(&file, scope, checkpoint, phase)
+    }
+
+    fn prepared_file(
+        &self,
+        file: &File,
+        scope: ClaimScope,
+        checkpoint: Checkpoint,
+        phase: PreparationPhase,
+    ) -> Result<(Id, u64), Denied> {
+        let (directory, expected) = match checkpoint {
+            Checkpoint::Root(id) | Checkpoint::Slot(id) => (true, id),
+            Checkpoint::Leaf(_, id) => (false, id),
         };
         let fd = file.as_fd();
         let stat = unix_ffi::fstat(fd).map_err(|_| UNCONFIRMED)?;
@@ -658,8 +721,55 @@ impl NativeWriter<'_> {
             return Err(UNCONFIRMED);
         }
         check_birth(fd, expected)?;
-        Ok((self.incarnation(fd)?.0, charged_bytes(&file)?))
+        Ok((self.incarnation(fd)?.0, charged_bytes(file)?))
     }
+}
+
+fn open_checkpointed(
+    parent: BorrowedFd<'_>,
+    name: &CStr,
+    directory: bool,
+) -> Result<Option<File>, Denied> {
+    let flags = OPEN_LEAF | libc::O_RDONLY | if directory { libc::O_DIRECTORY } else { 0 };
+    match unix_ffi::openat(parent, name, flags) {
+        Ok(fd) => Ok(Some(File::from(fd))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(UNCONFIRMED),
+    }
+}
+
+fn require_named(parent: BorrowedFd<'_>, name: &CStr, file: &File) -> Result<(), Denied> {
+    let named = rustix::fs::statat(parent, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|_| UNCONFIRMED)?;
+    let held = rustix::fs::fstat(file).map_err(|_| UNCONFIRMED)?;
+    if (named.st_dev, named.st_ino) != (held.st_dev, held.st_ino) || held.st_nlink == 0 {
+        return Err(UNCONFIRMED);
+    }
+    Ok(())
+}
+
+fn require_checkpoint_names(slot: &File, expected: [bool; 3]) -> Result<(), Denied> {
+    let mut seen = [false; 3];
+    for item in rustix::fs::Dir::read_from(slot)
+        .map_err(|_| UNCONFIRMED)?
+        .take(6)
+    {
+        let item = item.map_err(|_| UNCONFIRMED)?;
+        let index = match item.file_name() {
+            name if name == c"." || name == c".." => continue,
+            name if name == c"cidata.iso" => 0,
+            name if name == c"vars.fd" => 1,
+            name if name == c"disk.qcow2" => 2,
+            _ => return Err(UNCONFIRMED),
+        };
+        if std::mem::replace(&mut seen[index], true) {
+            return Err(UNCONFIRMED);
+        }
+    }
+    if seen != expected {
+        return Err(UNCONFIRMED);
+    }
+    Ok(())
 }
 
 fn charged_bytes(file: &File) -> Result<u64, Denied> {

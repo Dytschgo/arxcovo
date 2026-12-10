@@ -297,14 +297,24 @@ impl InstalledTestEffects for NativeInstalledEffects {
     /// Native clone effects require the store-backed storage grant and attested guest ledger.
     fn prepare_clone(
         &self,
-        _: &InstalledCreatePlan,
-        _: Arc<dyn Fn() -> bool + Send + Sync>,
+        plan: &InstalledCreatePlan,
+        authorize: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> BoxFuture<'_, std::result::Result<PreparedCloneCustody, CloneEffectFailure>> {
-        Box::pin(async {
-            Err(CloneEffectFailure {
+        let plan = plan.clone();
+        Box::pin(async move {
+            let route = self.route.as_ref().ok_or(CloneEffectFailure {
                 cleanup_confirmed: true,
                 cause: Some(FailureReason::CloneFailed),
-            })
+            })?;
+            route
+                .deployment
+                .custody()
+                .prepare_clone(plan, authorize)
+                .await
+                .map_err(|_| CloneEffectFailure {
+                    cleanup_confirmed: false,
+                    cause: Some(FailureReason::CloneFailed),
+                })
         })
     }
 
@@ -387,8 +397,12 @@ impl InstalledTestEffects for NativeInstalledEffects {
         self.deployment.verify_preimage()
     }
 
-    fn open_restart_media(&self, _: &CommittedClone) -> Result<(fs::File, fs::File)> {
-        anyhow::bail!("restart media reopen runs only through granted storage custody")
+    fn open_restart_media(&self, clone: &CommittedClone) -> Result<(fs::File, fs::File)> {
+        let route = self
+            .route
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("storage custody unavailable"))?;
+        route.deployment.custody().open_restart_media(clone)
     }
 
     fn matches_candidate_paths(&self, test_root: &str, golden_path: &str) -> bool {

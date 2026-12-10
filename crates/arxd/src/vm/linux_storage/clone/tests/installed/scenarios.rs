@@ -8,6 +8,72 @@ use crate::vm::{
     template::linux_prepare::{PinnedAsset, PreparedArtifact, tests::stage_fixture_seed},
 };
 
+#[test]
+fn checkpointed_unlink_refuses_substitution_and_replays_after_a_lost_reply() {
+    use crate::vm::{
+        linux_preparation::PreparationLeaf,
+        linux_storage::{
+            native::effects::prepare_create::Preparation, preparation::PreparationPhase,
+        },
+    };
+
+    for phase in [PreparationPhase::InProgress, PreparationPhase::Complete] {
+        run_case(|case| {
+            let backend = case.fixture.custody(&case.enrollment, None);
+            let writer =
+                StorageWriter::acquire(case.store(), &case.enrollment, case.fixture, &&backend)
+                    .unwrap();
+            let clone = case.fresh(&writer, CloneLayout::Prepared);
+            let allocation = clone.allocation();
+            let scope = writer.guard.select_scope(allocation).unwrap();
+            let prepare = Preparation {
+                writer: &writer.guard,
+                allocation,
+                scope,
+            };
+            let root = prepare.root().unwrap();
+            let slot = prepare.create_slot(root).unwrap();
+            let input = case.fixture.data.path().join("seed-input");
+            fs::write(&input, b"seed").unwrap();
+            let seed = prepare
+                .create_leaf(
+                    &[root, slot],
+                    PreparationLeaf::Seed,
+                    &File::open(input).unwrap(),
+                    4,
+                    Instant::now() + std::time::Duration::from_secs(3),
+                )
+                .unwrap();
+            let path = case
+                .fixture
+                .anchor()
+                .join(format!("prepare-{}", hex::encode(allocation.generation)));
+            let leaf = path.join("cidata.iso");
+            let staged = case.fixture.data.path().join("saved-original");
+            fs::rename(&leaf, &staged).unwrap();
+            fs::write(&leaf, b"replacement").unwrap();
+            fs::set_permissions(&leaf, fs::Permissions::from_mode(0o400)).unwrap();
+            let members = [root, slot, seed];
+            let remove = || {
+                writer
+                    .guard
+                    .remove_checkpoint(allocation, scope, seed.0, &members, phase)
+            };
+            assert!(remove().is_err());
+            assert_eq!(fs::read(&leaf).unwrap(), b"replacement");
+
+            // The first retry sees the original still present. The next
+            // retry sees its absence after the same durable checkpoint.
+            fs::remove_file(&leaf).unwrap();
+            fs::rename(staged, &leaf).unwrap();
+            remove().unwrap();
+            assert!(!leaf.exists());
+            remove().unwrap();
+            assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        });
+    }
+}
+
 const CHARGE: DiskClaim = DiskClaim {
     images: 32 * MIB,
     ..DISK

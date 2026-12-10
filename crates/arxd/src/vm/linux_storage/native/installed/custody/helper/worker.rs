@@ -47,8 +47,16 @@ pub(super) struct Bootstrap {
     pub(super) supervisor: PeerRecord,
     pub(super) workspace: (u64, (u32, u32), u64),
     pub(super) anchor: String,
-    pub(super) runtime: Option<String>,
+    pub(super) runtime: Option<RuntimePin>,
     pub(super) activation: Option<Activation>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RuntimePin {
+    pub(super) name: String,
+    pub(super) identity: (u64, (u32, u32), u64),
+    pub(super) incarnation: Id,
 }
 
 pub(crate) fn writer_entry(args: &[OsString]) -> Option<i32> {
@@ -90,7 +98,20 @@ fn run() -> Result<()> {
         UNCONFIRMED
     );
     let runtime = match boot.runtime {
-        Some(name) => Some(Named::new(&name, fds.pop().ok_or(UNCONFIRMED)?)?),
+        Some(pin) => {
+            let fd = fds.pop().ok_or(UNCONFIRMED)?;
+            ensure!(
+                pinned_directory(&fd)? == directory(pin.identity)
+                    && crate::vm::linux_storage::native::effects::file_identity(
+                        fd.as_fd(),
+                        pin.identity.0
+                    )
+                    .map_err(|_| UNCONFIRMED)?
+                    .0 == pin.incarnation,
+                UNCONFIRMED
+            );
+            Some(Named::new(&pin.name, fd)?)
+        }
         None => None,
     };
     let [workspace, anchor, executable, live_exe]: [OwnedFd; 4] =
@@ -125,7 +146,8 @@ fn run() -> Result<()> {
         ensure!(roles.check()? == anchor, UNCONFIRMED);
         Ok(())
     })?;
-    let (ticket, fds): (Ticket, _) = manager::receive_record(&startup, &manager, 13, by)?;
+    let (ticket, fds): (Ticket, _) =
+        manager::receive_record(&startup, &manager, resource::ROLE_COUNT, by)?;
     ensure!(
         boot.activation
             .map_or(ticket.activation.previous_boot.is_none(), |expected| ticket
@@ -263,14 +285,20 @@ pub(super) struct NamedRoles {
 }
 
 impl NamedRoles {
-    pub(super) fn names(&self) -> Result<(&str, Option<&str>)> {
-        Ok((
-            self.anchor.name.to_str()?,
-            self.runtime
+    pub(super) fn pinned<'a>(
+        &'a self,
+        outer: std::os::fd::BorrowedFd<'a>,
+    ) -> crate::vm::linux_storage::native::installed::PinnedRoles<'a> {
+        crate::vm::linux_storage::native::installed::PinnedRoles {
+            workspace: self.workspace.as_fd(),
+            anchor_name: &self.anchor.name,
+            anchor: self.anchor.fd.as_fd(),
+            runtime: self
+                .runtime
                 .as_ref()
-                .map(|dir| dir.name.to_str())
-                .transpose()?,
-        ))
+                .map(|named| (named.name.as_c_str(), named.fd.as_fd())),
+            outer,
+        }
     }
 
     fn check(&self) -> Result<DirectoryIdentity> {
@@ -294,7 +322,7 @@ impl NamedRoles {
     }
 }
 
-fn pinned_directory(fd: &OwnedFd) -> Result<DirectoryIdentity> {
+pub(super) fn pinned_directory(fd: &OwnedFd) -> Result<DirectoryIdentity> {
     let flags = fs::fcntl_getfl(fd)?;
     ensure!(
         !flags.intersects(OFlags::PATH | OFlags::ACCMODE),
@@ -303,7 +331,7 @@ fn pinned_directory(fd: &OwnedFd) -> Result<DirectoryIdentity> {
     directory_identity(fd.as_fd()).map_err(|_| UNCONFIRMED.into())
 }
 
-fn require_private(fd: &OwnedFd, owner: (u32, u32)) -> Result<()> {
+pub(super) fn require_private(fd: &OwnedFd, owner: (u32, u32)) -> Result<()> {
     let stat = fs::fstat(fd)?;
     ensure!(
         (stat.st_uid, stat.st_gid) == owner && stat.st_mode & 0o7777 == 0o700,

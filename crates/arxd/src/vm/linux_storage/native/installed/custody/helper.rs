@@ -25,7 +25,7 @@ use crate::vm::{
     },
 };
 use anyhow::{Result, ensure};
-use effect_wire::{Activation, Context, Record, Reply, Sequence, Work};
+use effect_wire::{Activation, Context, Effect, Record, Reply, Sequence, Work};
 use manager::ManagerPort;
 use peer::LivePeer;
 use rustix::{
@@ -36,7 +36,7 @@ use rustix::{
 use std::{
     fs::File,
     io::Read,
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    os::fd::{AsFd, OwnedFd},
     sync::Arc,
     time::Instant,
 };
@@ -114,10 +114,10 @@ pub(super) fn qualify(
     // Enable credential delivery on the listener so packets queued during
     // accept cannot arrive without sender credentials.
     sockopt::set_socket_passcred(listener, true)?;
-    wire::wait(listener, rustix::event::PollFlags::IN, by)?;
-    let socket = accept_with(listener, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK)?;
-    sockopt::set_socket_passcred(&socket, true)?;
-    let peer = LivePeer::authenticate(&socket, &enrollment, owner, Some(scope.gid))?;
+    let (socket, peer) = accept_enrolled(listener, by, |socket| {
+        sockopt::set_socket_passcred(socket, true)?;
+        LivePeer::authenticate(socket, &enrollment, owner, Some(scope.gid))
+    })?;
     require_cgroup(&cgroup, &enrollment.cgroup)?;
     let request = wire::Qualification {
         supervisor: invocation,
@@ -138,6 +138,27 @@ pub(super) fn qualify(
     })
 }
 
+fn accept_enrolled<T>(
+    listener: &OwnedFd,
+    by: Instant,
+    authenticate: impl Fn(&OwnedFd) -> Result<T>,
+) -> Result<(OwnedFd, T)> {
+    loop {
+        wire::wait(listener, rustix::event::PollFlags::IN, by)?;
+        let socket = match accept_with(listener, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK) {
+            Ok(socket) => socket,
+            Err(
+                rustix::io::Errno::AGAIN | rustix::io::Errno::INTR | rustix::io::Errno::CONNABORTED,
+            ) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if let Ok(peer) = authenticate(&socket) {
+            ensure!(Instant::now() < by, UNCONFIRMED);
+            return Ok((socket, peer));
+        }
+    }
+}
+
 pub(super) struct WriterLink {
     socket: OwnedFd,
     peer: Arc<LivePeer>,
@@ -151,6 +172,33 @@ pub(super) struct WriterLink {
 pub(super) struct WriterHealth {
     peer: Arc<LivePeer>,
     manager: Arc<LivePeer>,
+}
+
+/// A sealed, read-only file checked against the exact effect before transmission.
+struct CheckedInput(File);
+
+impl CheckedInput {
+    fn for_work(fd: OwnedFd, work: &Work, by: Instant) -> Result<Self> {
+        let (length, digest) = match work.effect {
+            Effect::WriteFlat { length, sha256, .. } => {
+                ensure!(
+                    length <= crate::vm::linux_storage::native::qualification::MAX_PROBE_BYTES,
+                    UNCONFIRMED
+                );
+                (length, sha256)
+            }
+            Effect::CreatePreparedLeaf { length, sha256, .. } => (length, sha256),
+            _ => return Err(UNCONFIRMED.into()),
+        };
+        ensure!(
+            length > 0 && length <= work.grant.peak.charged_bytes,
+            UNCONFIRMED
+        );
+        operations::validate_sealed(&fd, length)?;
+        let file = File::from(fd);
+        operations::check_digest(&file, length, digest, by)?;
+        Ok(Self(file))
+    }
 }
 
 impl WriterHealth {
@@ -201,13 +249,16 @@ impl WriterLink {
         &mut self,
         active: Activation,
         work: Work,
-        input: Option<BorrowedFd<'_>>,
+        input: Option<OwnedFd>,
         by: Instant,
     ) -> Result<Reply> {
         self.check()?;
         let result = (|| {
             work.effect.check(active)?;
             ensure!(input.is_some() == work.effect.takes_input(), UNCONFIRMED);
+            let input = input
+                .map(|fd| CheckedInput::for_work(fd, &work, by))
+                .transpose()?;
             let context = Context {
                 qualification: &self.request,
                 activation: active,
@@ -221,7 +272,12 @@ impl WriterLink {
                 sequence,
                 body: work,
             };
-            wire::send_with_fd(&self.socket, &context.encode(&record, false)?, input, by)?;
+            wire::send_with_fd(
+                &self.socket,
+                &context.encode(&record, false)?,
+                input.as_ref().map(|checked| checked.0.as_fd()),
+                by,
+            )?;
             let (reply, _): (Record<Reply>, _) =
                 context.receive(&self.socket, &self.peer, true, sequence, by)?;
             ensure!(

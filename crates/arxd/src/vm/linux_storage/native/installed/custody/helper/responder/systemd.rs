@@ -55,9 +55,23 @@ pub(super) struct Unit {
     pub(super) pid: Option<Pid>,
     pub(super) invocation: Id,
     cgroup: String,
+    supervisor: bool,
 }
 
 impl Unit {
+    fn process_cgroup(&self) -> Result<String> {
+        ensure!(
+            peer::valid_unit(&self.cgroup)
+                && (self.active == "active" || self.supervisor && self.active == "activating"),
+            UNCONFIRMED
+        );
+        if self.supervisor {
+            Ok(format!("{}/supervisor", self.cgroup))
+        } else {
+            Ok(self.cgroup.clone())
+        }
+    }
+
     pub(super) fn inactive(&self) -> bool {
         self.active == "inactive" && self.pid.is_none() && self.cgroup.is_empty()
     }
@@ -76,11 +90,11 @@ impl Unit {
         exe: &OwnedFd,
         writer: Option<((u32, u32), u32)>,
     ) -> Result<(PeerRecord, OwnedFd)> {
+        let cgroup = self.process_cgroup()?;
         ensure!(
-            self.active == "active"
+            self.supervisor == writer.is_none()
                 && self.pid == Some(peer.credentials.pid)
-                && self.invocation != [0; 16]
-                && peer::valid_unit(&self.cgroup),
+                && self.invocation != [0; 16],
             UNCONFIRMED
         );
         let base = format!("/proc/{}", peer.credentials.pid.as_raw_nonzero());
@@ -91,7 +105,7 @@ impl Unit {
             start_ticks: before,
             invocation: self.invocation,
             observed_invocation: peer::read_invocation(File::open(format!("{base}/environ"))?)?,
-            cgroup: self.cgroup.clone(),
+            cgroup,
         };
         ensure!(
             process.observed_invocation == self.invocation
@@ -119,11 +133,16 @@ fn parse_unit(bytes: &[u8], name: &str) -> Result<Unit> {
         let value = values.next()?;
         values.next().is_none().then_some(value)
     };
+    let supervisor = name == SERVICE_UNIT;
     ensure!(
         field("Id") == Some(name)
             && field("LoadState") == Some("loaded")
-            && field("KillMode") == Some("control-group")
-            && (name == SERVICE_UNIT || field("Restart") == Some("no")),
+            && if supervisor {
+                field("KillMode") == Some("mixed")
+                    && field("DelegateSubgroup") == Some("supervisor")
+            } else {
+                field("KillMode") == Some("control-group") && field("Restart") == Some("no")
+            },
         UNCONFIRMED
     );
     let pid: i32 = field("MainPID").ok_or(UNCONFIRMED)?.parse()?;
@@ -148,6 +167,7 @@ fn parse_unit(bytes: &[u8], name: &str) -> Result<Unit> {
         pid: Pid::from_raw(pid),
         invocation,
         cgroup,
+        supervisor,
     })
 }
 
@@ -173,6 +193,29 @@ mod tests {
         "InvocationID=76dd95ad62794242a12a8cf3ba65cd11\n",
         "KillMode=control-group\nRestart=no\n"
     );
+
+    #[test]
+    fn packaged_supervisor_is_eligible_before_and_after_ready() {
+        for state in ["activating", "active"] {
+            let snapshot = format!(
+                "Id=arxd.service\nLoadState=loaded\nActiveState={state}\nMainPID=338\n\
+                 ControlGroup=/system.slice/arxd.service\nInvocationID=76dd95ad62794242a12a8cf3ba65cd11\n\
+                 KillMode=mixed\nDelegateSubgroup=supervisor\n"
+            );
+            let service = parse_unit(snapshot.as_bytes(), SERVICE_UNIT).unwrap();
+            assert_eq!(
+                service.process_cgroup().unwrap(),
+                "/system.slice/arxd.service/supervisor"
+            );
+            assert!(
+                parse_unit(
+                    snapshot.replace("=supervisor", "=other").as_bytes(),
+                    SERVICE_UNIT
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn systemd_launch_rejects_substituted_unit_and_unfenced_restarts() {

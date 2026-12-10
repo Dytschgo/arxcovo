@@ -149,14 +149,14 @@ pub(super) struct DesignatedProbe {
 
 impl DesignatedProbe {
     fn coherent(self, storage: Storage, vm: ClaimScope, owner_gid: u32) -> bool {
-        let (id, gid, anchor, objects, bytes) = self.scope.values();
-        let (vm_id, vm_gid, vm_anchor, _, _) = vm.values();
+        let (id, probe_group, anchor, objects, bytes) = self.scope.values();
+        let (vm_id, vm_group, vm_anchor, _, _) = vm.values();
         let charge = self.charge_bytes;
         let headroom = storage.quota_bytes.checked_sub(bytes);
-        gid != 0
-            && gid != u32::MAX
-            && gid != owner_gid
-            && gid != vm_gid
+        probe_group != 0
+            && probe_group != u32::MAX
+            && probe_group != owner_gid
+            && probe_group != vm_group
             && id != vm_id
             && anchor != vm_anchor
             && objects > 0

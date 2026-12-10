@@ -17,7 +17,7 @@ use crate::{
     },
 };
 use std::{
-    ffi::{CStr, CString},
+    ffi::CString,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
@@ -191,6 +191,7 @@ impl HeldRoles {
 
     /// Re-observes the workspace and outer identities, and re-resolves the anchor and runtime
     /// names: each must still be the held directory on the workspace mount. Drift refuses.
+    #[cfg(test)]
     pub(crate) fn recheck(&self, workspace: BorrowedFd<'_>) -> Result<(), Closed> {
         let enrollment = self.profile.enrollment;
         let same = |fd: BorrowedFd<'_>, pinned: DirectoryIdentity| {
@@ -240,7 +241,8 @@ fn hold_child(parent: BorrowedFd<'_>, name: &str) -> Result<(CString, OwnedFd), 
     Ok((name, fd))
 }
 
-fn open_child(parent: BorrowedFd<'_>, name: &CStr) -> Result<OwnedFd, Closed> {
+#[cfg(test)]
+fn open_child(parent: BorrowedFd<'_>, name: &std::ffi::CStr) -> Result<OwnedFd, Closed> {
     if !one_component(name) {
         return Err(Closed::Roles);
     }

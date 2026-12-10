@@ -103,8 +103,7 @@ pub(crate) fn writer_manager_systemctl(
     unit: &str,
     by: std::time::Instant,
 ) -> Result<Vec<u8>, Error> {
-    const FIELDS: &str =
-        "--property=Id,LoadState,ActiveState,MainPID,ControlGroup,InvocationID,KillMode,Restart";
+    const FIELDS: &str = "--property=Id,LoadState,ActiveState,MainPID,ControlGroup,InvocationID,KillMode,Restart,DelegateSubgroup";
     let writer = unit
         .strip_prefix("arxcovo-linux-test-writer-")
         .and_then(|name| name.strip_suffix(".service"))
