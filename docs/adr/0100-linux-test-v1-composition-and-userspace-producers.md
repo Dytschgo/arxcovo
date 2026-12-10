@@ -462,8 +462,10 @@ thread.
     predicate `bind_storage_allocation` already uses to refuse a new
     allocation as `Busy` (`store/vm/installed_linux.rs:1265-1266, 1273`).
   - If a held row exists, the assignment is that row's scope and allocation.
-  - Otherwise it is the request's scope with `allocation = None`: a VM claim
-    scope for create, or `designated_probe.scope` for the LH-03 probe.
+  - With no held allocation, P1 bootstrap selects `designated_probe.scope`
+    with `allocation = None`. Installed create starts on its VM claim scope
+    with `allocation = None`. LH-03's own gated acquire selects the validated
+    plan's designated scope with `assignment.allocation = Some(plan.claim)`.
   - A row with `state = 'settled' AND held_generation IS NULL`, left after a
     VM's disposal, is not held and never selects an assignment. VM 2's create
     gets its own claim scope with `allocation = None`. `bind_storage_allocation`
@@ -581,9 +583,19 @@ datagram pair have separate endpoints and protocols.
 - **Publishing.** After a turnover, and before it serves any request on the
   new session, the custody thread writes the new `StorageWriterGrant {
   binding, epoch }` into the `WriterGrantCell`.
-- **LH-03 probe.** The probe's own acquire (`ProbeStorage::acquire`,
-  `vm/linux_storage/native/qualification.rs:105-108`) is a turnover under this
-  rule and uses `acquire_gated`.
+- **LH-03 probe.** After `plan.check()`, supply the already-minted
+  `ProbePlan.claim` to `ProbeStorage::acquire` and use `acquire_gated`
+  (`vm/linux_storage/native/qualification.rs:105-108, 188-199`). Even on the
+  bootstrap scope this requires turnover. The new lease, helper and quota observer
+  pin `(plan.scope, Some(plan.claim))` before `qualification::admissible`
+  calls `check_scope(plan.claim, plan.scope)`. The native fence requires
+  that exact allocation and scope (`vm/linux_storage/native/effects.rs:372-375`,
+  `vm/linux_storage/native/owner_authority/contract.rs:148-152`).
+  Persist the new grant's `alloc_*` fields at acquisition. Neither acquire
+  nor the over-budget refusal inserts a scope or allocation row. The first
+  successful in-budget `writer.plan` records the scope and allocation
+  (`vm/linux_storage/writer.rs:391-406`). After interruption, reacquire
+  under the gate only if the held row matches that same claim and scope.
 
 **P1 bootstrap session.** After the store binds, the custody thread:
 
@@ -1191,7 +1203,8 @@ existing 16,384-byte leaf bound. Identifiers are nonzero `Hex<N>`. Paths are
   - `prior_epoch` is read from `linux_test_writer_v1`, never staged.
   - `claim: Allocation` is minted per run from the reserved preparation
     operation and its store activity, with fresh distinct nonzero
-    `key`/`vars`.
+    `key`/`vars`. Mint it before the probe's own acquire and use that same
+    tuple through readback, planning and reacquisition.
   - `charge_bytes == storage.probe_bytes`. It is a multiple of 4096 and at
     most `MAX_PROBE_BYTES`.
   - The scope gid differs from both the owner gid and the VM claim gid.
@@ -1588,8 +1601,15 @@ Step 3c-3 adds `linux_test_grant_v1`, `grant`/`bind`/`current` and these
 read-only queries under the transaction rule above. Its tests cover:
 
 - every readback branch, including both refusals;
-- the first probe grant on an empty store, lossless reopen of every scope and
-  lease field, and the unchanged zero/zero LH-03 baseline before planning;
+- an empty-store P1 bootstrap with an unbound grant, followed by LH-03's
+  own gated grant for `Some(plan.claim)`. Verify lossless reopen of both
+  grants. Run `admissible` through the production native writer fence.
+  Require that the exact claim passes `check_scope`, usage above baseline is zero,
+  the leaf is absent and the in-budget headroom check passes. Both the
+  over-budget headroom check and the oversized `writer.plan` must refuse.
+  Assert zero rows in both `linux_test_scope_v1` and
+  `linux_test_allocation_v1` after probe acquisition and again after those
+  refusals (`vm/linux_storage/native/qualification.rs:249-271`);
 - the ordering cases where `verify_release_owner` precedes `record_release`.
 
 **ARXQ setup and installed create.** Each pin gets a fresh unnamed
@@ -1602,10 +1622,12 @@ client, the observer serves `QuotaEndpoint::open` on its held read-only view
 Refuse a wrong role, pin, fd count or acknowledgment. No endpoint, key or
 round-trip enters a store transaction.
 
-For the **initial admission grant**, custody already knows the staged scope
-and `allocation = None`. It may prepare that pair and obtain both readiness
-acks outside the lock before committing the grant. Discard the candidate
-on rollback. Grant setup neither binds an allocation nor creates a scope row.
+For the **unbound bootstrap or VM admission grant**, custody already knows
+the staged scope and `allocation = None`. It may prepare the pair and obtain
+both acknowledgments outside the lock before committing the grant. Discard
+the candidate on rollback. On the probe's own acquire, provision a fresh pair for the
+claim-pinned lease under Decision 2. This grant starts with its allocation
+set and needs no later `bind` update. Neither grant creates a scope row.
 
 For **installed create**, keep the session gate across these two guarded
 state transitions and the intervening work. The bound allocation does not
@@ -1762,7 +1784,7 @@ step must keep TEST fail-closed at the first unavailable dependency.
 |---|---|
 | 3c-1 | Stage v2 pins, `StageCustodyPins`, `HostStorageProducers` and `InstalledStorageCustody`. Retire `StorageProducers`. Exercise descriptor-only P0 on the owner-0700 workspace (missing 3e producers → `AllocatorUnavailable`), P1 probe → VM, same-boot held-VM restart, all prior-boot recovery fixtures below, same-scope reuse, stable identities, placeholder actor and P2 `bind_route` ordering. Refuse wrong peer/anchor/GID and stale frames. Test `acquire_gated` (including phase 15), confirmed FD drainage and charge retention on lost replies. Exercise a guarded commit concurrently with helper work and verify no store re-entry. Requires independent Sol R1 **and separate Astra security review** of the helper/IPC surface. |
 | 3c-2 | The `pub(crate)` `ActorSession` re-export and its accessors. `attest_accepted` and `vm/linux_test_admission/owner_custody/service.rs`. `ServiceLedger::attested`, `ServiceLedger::with_grants` and `WriterGrantCell` in P3. `custody.qualifier()`. The new probes and census. Reject a missing or mismatched P1 epoch before ledger construction. Needs R1 plus a security review. |
-| 3c-3 | `MIGRATE_V23`: `linux_test_grant_v1`. `StorageTx` and the signature map. Store-backed `SupervisorJournal` (lease rows plus read-only `released`, `disposal_intent` and `prior_boot` over existing rows), `ProbeCustody` and `CleanupLedger` on the custody thread. `custody.settlement()` over `sweep::sweep`. Test empty-store first-grant reopen with the zero/zero probe baseline, every readback branch, Tx 1 rollback, post-reservation bind/ack failure and guarded Tx 2 refusal retaining the preparation charge. |
+| 3c-3 | `MIGRATE_V23`: `linux_test_grant_v1`. `StorageTx` and the signature map. Store-backed `SupervisorJournal` (lease rows plus read-only `released`, `disposal_intent` and `prior_boot` over existing rows), `ProbeCustody` and `CleanupLedger` on the custody thread. `custody.settlement()` over `sweep::sweep`. Test unbound bootstrap → claim-pinned LH-03 acquisition, native `admissible` readback and both over-budget refusals with empty scope and allocation tables, every readback branch, Tx 1 rollback, post-reservation bind/ack failure and guarded Tx 2 refusal retaining the preparation charge. |
 | 3d | `Produce`/`Media` verbs, `MAX_FDS = 6`, actor proxies replacing `NoMedia` and `UnavailableGuestProducers`, the service producer server. |
 | 3e | Wire `StockAllocatorIssuer`, `StockGroupQuota`, `StockTrimPolicy`, the confined serving observer and `unix_ffi_storage` calls (`btrfs_exclusive_operation`, `quota_state`, `read_group_quota_limits`). Through production entry points, accept both pinned mount views and ordinary non-timer services. Refuse a third alias, wrong peer/group/capability field, changed thread roster, active trim, opaque targets of enabled, disabled-but-started or pending transient timers, and failed queries. A bind-mounted `exclusive_operation` leaf on another sysfs mount that reads `none` must yield `Balance::Unknown`. |
 
