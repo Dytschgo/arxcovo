@@ -54,7 +54,7 @@ rustix = { version = "=1.1.6", features = ["termios"] }
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64", target_pointer_width = "64", any(target_env = "gnu", target_env = "musl")))'.dependencies]
 rustix = { version = "=1.1.6", features = ["event", "net", "time"] }
 
-[target.'cfg(all(target_os = "linux", target_arch = "x86_64", target_pointer_width = "64", any(target_env = "gnu", target_env = "musl")))'.dev-dependencies]
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = "=1.1.6", features = ["thread"] }
 
 [dev-dependencies]

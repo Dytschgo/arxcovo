@@ -188,7 +188,13 @@ impl Terminal {
     fn foreground(&self) -> io::Result<()> {
         let file = self.0.get_ref();
         if termios::tcgetsid(file).is_ok_and(|session| process::getsid(None) == Ok(session))
-            && termios::tcgetpgrp(file).is_ok_and(|group| group == process::getpgrp())
+            && termios::tcgetpgrp(file).is_ok_and(|group| {
+                // Rustix assumes this syscall succeeds. A policy can deny it;
+                // libc's -1 then fails to match the terminal's positive group.
+                // SAFETY: getpgrp takes no arguments and returns a pid_t.
+                let current_group = unsafe { libc::getpgrp() };
+                group.as_raw_pid() == current_group
+            })
         {
             Ok(())
         } else {
@@ -385,11 +391,15 @@ fn verify_mode(actual: &libc::termios, expected: &libc::termios) -> io::Result<(
         && actual.c_line == expected.c_line
         && actual.c_cc == expected.c_cc;
     // SAFETY: Both termios values are initialized and stay borrowed.
-    let speeds_match = unsafe {
-        libc::cfgetispeed(actual) == libc::cfgetispeed(expected)
-            && libc::cfgetospeed(actual) == libc::cfgetospeed(expected)
+    let (actual_input, expected_input, actual_output, expected_output) = unsafe {
+        (
+            libc::cfgetispeed(actual),
+            libc::cfgetispeed(expected),
+            libc::cfgetospeed(actual),
+            libc::cfgetospeed(expected),
+        )
     };
-    if matches && speeds_match {
+    if matches && actual_input == expected_input && actual_output == expected_output {
         Ok(())
     } else {
         Err(io::ErrorKind::PermissionDenied.into())

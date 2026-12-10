@@ -410,6 +410,25 @@ fn owner_terminal_mode_keeps_libc_ioctl_compatibility() {
 }
 
 #[test]
+fn owner_terminal_refuses_when_process_group_lookup_fails() {
+    // A policy can let both PTY ioctls succeed but deny getpgrp with EPERM.
+    // Keep libc's signed result through the comparison so -1 means refusal.
+    let controller = include_str!("../cluster_control.rs");
+    let (_, foreground) = controller.split_once("fn foreground(&self)").unwrap();
+    let (foreground, _) = foreground.split_once("\n    }").unwrap();
+    let code = foreground
+        .lines()
+        .map(|line| line.split("//").next().unwrap().trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(code.contains(
+        "let current_group = unsafe { libc::getpgrp() }; group.as_raw_pid() == current_group"
+    ));
+    assert!(code.contains("Err(io::ErrorKind::PermissionDenied.into())"));
+    assert!(!code.contains("process::getpgrp("));
+}
+
+#[test]
 fn owner_paste_mode_matches_linux_cfmakeraw_with_paste_overrides() {
     let (_master, slave) = open_pty("mode");
     let mut original = mode(&slave);
