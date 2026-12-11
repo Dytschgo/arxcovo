@@ -986,9 +986,9 @@ No `ScopeIdentity`, field value or path crosses the call.
 The caller supplies no trust. `ServiceScopeProbe`'s `ScopeWitness` methods work
 as follows.
 
-`enrollment()` re-reads `owner-enrollment.v1` through `installed_root()`. [Amended by ADR 0101](0101-limited-root-service-handshake.md). The
+`enrollment()` re-reads `owner-enrollment.v1` through `installed_root()`. The
 file must be a regular, single-link, mode-0400 file of exactly 364 bytes,
-owned by the service UID, and opened with `O_NOFOLLOW`. Its bytes must equal
+owned by the service UID, and opened with `O_NOFOLLOW`. [Amended by ADR 0101 (record mode and ACL)](0101-limited-root-service-handshake.md#a-enrollment-publication-and-b2). Its bytes must equal
 `enrollment_record()`. It decodes with the same field mapping the actor issuer
 uses in `observe_live_scope`
 (`vm/linux_test_admission/owner_custody/native/scope.rs:175`):
@@ -1802,8 +1802,8 @@ checks. Exercise probe → VM turnover and held-VM restart. Verify each created
 file's owning GID and independent per-GID quota deltas on the observer view.
 
 Hosted CI can verify parsing, ordering, refusal mapping, the schema, framing
-and fences only. Every Linux ioctl, quota, mount, trim-timer, socket and KVM
+and fences only. [Amended by ADR 0101 (hosted handshake coverage)](0101-limited-root-service-handshake.md#acceptance). Every Linux ioctl, quota, mount, trim-timer, socket and KVM
 path, and the first VM boot, stay **unverified on real hardware** until
 Sentinel runs them under the owner's authorization. Risk R1 is resolved by
 owner decision R1-B. Sentinel must still confirm the `exclusive_operation`
-values and `MIN_EXCLOP_KERNEL` before TEST opens. [Amended by ADR 0101](0101-limited-root-service-handshake.md).
+values and `MIN_EXCLOP_KERNEL` before TEST opens.
