@@ -1,8 +1,11 @@
 # 0101 Limited-root service and installing-owner handshake
 
-Status: The owner accepted D2 Option 1 on 2026-12-11. The enrollment and socket decisions
-below stand. Clause (c) is parked for the two decisions identified below. No implementation
-handoff for (c) or installed acceptance until those decisions and their gates are satisfied.
+Status: Accepted by the owner on 2026-12-11. D2 Option 1 retains the limited-root service.
+On the same date the owner approved A (actor-side use-time validity) and B1 (the root
+actor launch attestor), rejected B2 (relaxed namespace equality), and declined any further
+unfreeze. This rejection concerns launch alternative B2. The P3 service witness also
+called B2 remains required. Installed qualification still requires the hosted tests and
+namespace placement described below.
 
 ## Decision
 
@@ -10,9 +13,10 @@ For standalone Linux TEST,
 **the installing owner's own user runs all workloads; only the arxd service runs as limited root; no extra accounts.**
 The confined supervisor owns the release database, ledger and enrollment. The actor, QEMU,
 writer and quota observer run with the installing owner's verified credentials. The manager's
-existing fixed credential transition ends before a role qualifies. Keep the supervisor's
-UID/GID 0, NNP and capability ceiling `0xc1` (CHOWN, SETGID, SETUID). Keep NNP, all five
-capability sets empty and the existing exact group rules on every workload thread.
+fixed launch transition, including the B1 actor attestor, ends before a role qualifies.
+Keep the supervisor's UID/GID 0, NNP and capability ceiling `0xc1` (CHOWN, SETGID, SETUID).
+Keep NNP, all five capability sets empty and the existing exact group rules on every
+workload thread.
 
 Step 3c-2 stopped because the actor must open a root-owned `0400` record by name. Two other
 failures occur on the same route. The supervisor lacks directory access to bind inside the
@@ -184,191 +188,188 @@ A live pidfd survives exec, and socket credentials describe connection time. Nei
 the current image, its continuity, namespaces, final per-thread rights or manager invocation.
 [systemd manager API](https://www.freedesktop.org/software/systemd/man/258/org.freedesktop.systemd1.html)
 
-### Which launch can the system manager actually witness?
+### B1. Witness the final actor exec
 
-For the supervisor, PID 1 runs the enrolled `arxd service run` directly. Resolve the unit by
-the socket-derived pidfd and match the manager's original main task and invocation. Verify
-the effective unit, immutable executable, loader and protected ancestry. The manager's exec
-handoff covers this one program. The actor has **two** image transitions. ADR 0100:706–739
-directs PID 1 to exec `setpriv`. After dropping credentials, `setpriv` calls `execvp` on
-the arxd pathname. Its success does not deliver PID 1 a held final image, an authenticated
-post-exec channel or namespace descriptors. The original pidfd spans both images. A perf
-event armed later by a process claiming to be arxd cannot establish which image first entered.
-[systemd exec handoff](https://github.com/systemd/systemd/blob/v258/src/core/exec-invoke.c#L6365-L6392)
-and [setpriv final exec](https://github.com/util-linux/util-linux/blob/v2.41.2/sys-utils/setpriv.c#L1155-L1166)
+On 2026-12-11 the owner approved a small, single-purpose root **actor launch attestor** in
+the generated actor unit. The system manager starts the enrolled attestor ELF directly.
+The attestor runs only during the credential transition and replaces itself with the actor.
+Its pidfd therefore identifies the actor unit's original main task across that one expected
+exec. The supervisor keeps its existing direct `arxd service run` entry. The writer manager
+continues to handle storage-role start/stop and fd transfer. It has no role in launch
+attestation, session revocation or validation of an authority reply.
 
-There is a second independent obstacle. The service's `PrivateTmp=yes`, `ProtectHome=yes` and
-`ProtectSystem=full` create its own filesystem namespace. The actor is another system-unit
-invocation. `JoinsNamespaceOf=` can share temporary directories but cannot give those units
-the same kernel mount namespace. `scope.rs:183–185` compares the actual PID, user, cgroup
-and mount namespace identities for equality. Neither the two current units nor copying their
-sandbox directives establishes that equality. There is **no approved producer/topology
-for (c) on this baseline**. See the owner choices below.
+1. **Supervisor entry.** PID 1 supplies the protected direct launch, unit, main task and
+   invocation. Before processing application input, the verified supervisor pins its own
+   executable, boot, start time and four namespace objects, arms its original exec monitor
+   (below) and binds a private registration socket in root-controlled ancestry. Use a
+   distinct root-only `SOCK_SEQPACKET` listener with per-message credentials. Pin that
+   listener and the original entry evidence to this activation before ordinary readiness.
+   Closing or replacing either retires the invocation's registration. Ordinary readiness
+   can now release the actor start job without waiting for registration, P1 or P2. Launch
+   registration alone grants no TEST authority.
+2. **Authenticate before the drop.** The attestor takes its role, fixed argv, numeric
+   owner IDs, deployment, current unit revisions and image digests only from protected
+   installation and system-manager state. Over the registration socket both ends check
+   connect-time credentials and original socket-bound pidfds. Resolve each handle through
+   the system manager and compare its live main task, boot, invocation, exact direct
+   ExecStart and effective unit including drop-ins. The supervisor expects the fixed root
+   launcher at this step. The launcher expects the direct limited-root supervisor. Use a
+   fresh challenge in both directions. Each side pins the other's accepted registration
+   and compares the actual self-executable handle from the trusted entry to its own
+   independently enrolled release identity. Reject an unknown sender, extra fd, type
+   mismatch, untrusted loader, writable image or changed unit. No caller chooses a
+   descriptor, command, owner, path or target role.
+3. **Compare the namespaces before exec.** The two trusted entries open their own kernel
+   namespace handles for PID, user, cgroup and mount. Exchange only the specified handles
+   on the authenticated registration channel. Compare namespace type and nsfs device/inode
+   for each pair while both handles are held. Check each role's own required cgroup
+   placement separately. A mismatch ends the launch before credentials are dropped.
+   Retain the pins and bind the comparison to the two original main tasks and invocations.
+4. **Execute the checked file.** The attestor opens the fixed arxd ELF relative to
+   protected directory handles, without symlink traversal. Verify regular type, ownership,
+   permissions, absence of set-ID bits and file capabilities, enrolled filesystem identity
+   and release digest. Require immutable content through exec (including the trusted
+   loader and libraries), and recheck the named release against the held object before
+   use. Authenticate this exact fd and the fixed actor argv to the supervisor. Clear
+   supplementary groups, set all UID/GID slots to the enrolled owner, clear all five
+   capability sets and enforce NNP. Close unrelated fds. Execute the **same held fd** with
+   `execveat(AT_EMPTY_PATH)` and the fixed `linux-test-actor` entry. Any error exits.
+   The launcher's attestation covers its exclusive choice of final executable. It neither
+   looks up arxd by path again after the drop nor accepts work as root.
+5. **Prove entry after the drop.** Allow only this invocation's registration endpoint to
+   survive this single exec in addition to the role's documented ordinary fds. At verified,
+   single-threaded actor entry restore close-on-exec before application input or fork.
+   Return the outstanding launch challenge with a fresh kernel sender credential message,
+   actual self-image and namespace handles and the original exec monitor. The supervisor
+   requires the **same live main task** as the root launcher, now sending as the enrolled
+   UID/GID, the same held ELF, the current protected release still naming that inode,
+   all four matching namespace objects and exact final rights.
+   Connect-time root credentials on this inherited channel cannot certify the final sender.
+   The actor authenticates the continuing supervisor and the two original registrations
+   before opening P2. Pin both entry records on this channel. An exec error, missing
+   post-exec response, duplicate registration or unexpected descriptor retires the attempt.
+   Neither the actor's assertion of its own image nor PID 1's exec of the launcher
+   suffices alone. [Linux descriptor-based exec](https://man7.org/linux/man-pages/man2/execveat.2.html)
+
+**Continuity through use.** Bind the launch transcript to a single non-renewable generation
+for the pair. P2 joins each new lane's socket-derived peer pidfd to the original task for
+that role. At publication, B2, issuer return and each consuming decision, check original
+pidfds, generation, cutoff, named release identities, protected unit revisions and live
+manager invocations. Recheck
+each role's thread roster, four UID/GID slots, groups, NNP and five capability sets against
+the protected profile using trusted in-role observations of self. Bind those observations to
+the original registered task and exec monitor. Compare the pinned namespace objects to
+current membership and require enforced continuity for every role thread through use.
+The installed role policy must prevent unobserved movement (including a move away and back)
+or synchronously retire the generation before changed membership can authorize work.
+A namespace fd alone remains valid after a task leaves it.
+
+Qualify a per-task, non-inheriting perf `remove_on_exec` event armed in each verified final
+entry before input or fork. Pin the original event on the authenticated channel. Removal,
+hangup, error, lost custody or death permanently invalidates the generation. Test same-image
+exec and exec by a secondary thread that kills the monitored thread while the process
+pidfd stays live. A permitted child exec must leave its parent's monitor live. Denied perf
+or a monitor whose invalidation cannot be ordered before use closes TEST. The event covers
+subsequent exec only. [Linux perf event attributes](https://man7.org/linux/man-pages/man2/perf_event_open.2.html)
+
+**Flag for owner — stock unit placement.** The supervisor's `PrivateTmp=yes`,
+`ProtectHome=yes` and `ProtectSystem=full` create a per-invocation filesystem namespace.
+The separate actor unit has no established placement in that same mount namespace.
+`JoinsNamespaceOf=` can share temporary directories without sharing the namespace object.
+B1 authorizes checking the four identities. B2, relaxing equality, was rejected. Refuse
+the mismatch on the actual generated units. If positive hosted qualification requires a
+placement change beyond this launcher, stop and return that dependency to the owner.
 [systemd mount namespaces](https://www.freedesktop.org/software/systemd/man/258/systemd.exec.html#PrivateMounts=)
 
-### Bindings on each lane
+### A. Check authority at receipt and use
 
-| Lane | Binding checked by the receiver |
+| Traffic | Receiver contract |
 | --- | --- |
-| Request and control | Each has its own challenge and ordered session. `Frame` carries verb/role, installation, boot, invocation, sequence, request scope and absolute monotonic deadline (`service/linux_test_installed/protocol.rs:99–125`). Check the lane's original peer and generation, expected sequence and cutoff at dispatch. Require kernel sender identity on data-bearing reads or verified exclusive endpoint custody. |
-| Dedicated `ARXAUTH1` | One ordered stream, one mutex, one outstanding exchange. The 33-byte request carries verb, random 16-byte challenge and 16-byte argument (zero for grant, attempt for child). The fixed 177-byte reply carries magic, verb, echoed challenge and 152-byte payload. The receiver checks size, trailing bytes and that this distinct stream and the request stream still have matching connection-time credentials and no hangup. There is **no** wire sequence, lane ID, authority generation, absolute deadline or per-read sender check. The two-second socket timeouts bound individual blocking I/O. |
-| Proposed manager evidence | Separate, private per-role channels. Bind the challenge and bounded result to the two original main-task handles, boot, unit revisions, invocations, immutable evidence generation and absolute monotonic cutoff. A manager loss or revocation permanently spends that generation and fences all lanes. Neither ARXAUTH1 payload nor a writer-manager grant is manager evidence. |
+| Request/control `Frame` | Each lane checks its challenge, expected verb/role, installation, boot, invocation, ordered sequence, request scope and absolute monotonic deadline at dispatch (`service/linux_test_installed/protocol.rs:99–125`). Match the sender to the original lane and live generation. Authenticate the initial peer before accepting any preamble. |
+| Launch registration and validity evidence | The separate private channel authenticates each sender, challenge, role, bounded fd manifest, boot, original main-task handles, unit revisions, invocations, generation and cutoff. It supplies the independent evidence used on all three P2 lanes. |
+| Dedicated `ARXAUTH1`, **both** verbs | One outstanding exchange on its own ordered stream. Request is exactly 33 bytes (verb, fresh 16-byte challenge, 16-byte argument). Reply is exactly 177 bytes (magic, verb, echoed challenge, 152-byte payload). Verb 1 requires the zero argument for a grant. Verb 2 binds a child request to its attempt. Session, sequence ordering, generation and deadline are enforced locally. No wire change. |
 
-For grant **and** child, the service must associate the authority socket with the original
-accepted session. Use `SO_PASSCRED` and credential-aware `recvmsg` on the service receiver
-before the actor sends authority data. Require every contributing span to have the pinned
-sender PID/UID/GID and bracket it with the live original process handle. On both verbs,
-check the current generation and verb/argument, and check again before queuing a reply.
-No control fd may enter a child fd manifest or escape via descriptor passing. Use
-close-on-exec and close inherited duplicates in children before workload code executes.
-Test a transferred endpoint in both directions with the original peer still alive. Checking
-`SO_PEERCRED` on a transferred descriptor still returns the original connection's credentials.
+At connect, `Channel` pins the original distinct request and authority sockets, their same
+live service peer and the pair's registration generation. Both authority receivers enable
+`SO_PASSCRED` before application traffic. Use credential-aware `recvmsg` for **every**
+contributing data span and compare kernel sender PID/UID/GID with the original live handle
+and final role. Reject missing, truncated, additional or ambiguous ancillary data, received
+rights, trailing bytes or a swapped endpoint. The service checks the accepted session,
+generation, cutoff and verb/argument on receipt and again before queuing either reply.
+Keep authority and evidence endpoints out of child manifests, close inherited duplicates
+before child code and retain close-on-exec. The P2 lanes use the credentials of the
+post-transition roles. Only launch registration crosses the authorized launcher exec.
 
-Those service checks cannot withdraw bytes already queued for the actor. The grant path can
-bracket `current_grant()` and check at the return of `observe_live_scope`. For the child
-path, `native.rs:149–160` accepts scope **before** invoking the child witness.
-`native/installed.rs:261–269` subsequently decodes the child binding into independent
-evidence. A paused actor can resume there after expiry or revocation with both peers alive.
-There is no approved receiver-side check at this boundary. Production currently refuses the
-child verb; keep that refusal. Do not claim the grant-only case qualifies the whole lane.
-[Linux socket timeout semantics](https://man7.org/linux/man-pages/man7/socket.7.html)
+The supervisor is the sole issuer of the pair's generation. Give the actor a **read-only**
+view of its revocation state through the authenticated registration (for example, a sealed,
+fixed-size shared object with a single retained supervisor write mapping and future writes
+sealed). Publish revocation synchronously, latch it permanently, and retire on manager,
+channel or monitor loss. A new activation gets new pins and a different generation.
+A queued message or a cached positive registration cannot report current validity.
 
-Once (c) has an approved implementation, P2 must use these facts for publication.
-The accepted session retains a private read-only
-reference to the manager evidence alongside its pinned descriptors. At P3 B2 obtains a fresh
-observation through that reference and compares it with the accepted session, decoded record
-and service's own live facts. The actor independently makes the reverse comparison on each
-`InstalledIssuer::scope` read. Both retain ADR 0100's epoch, installation/principal, policy
-and equality checks. Grant fields echoed from the record have one origin. The record, grant
-reply, peer environment and caller-supplied descriptors cannot supply independent process
-evidence. Keep the fixed `ARXAUTH1` wire, existing child proof and its dedicated stream. Carry
-manager evidence separately. Neither verifier reads cross-UID procfs entries for this proof.
-Preserve Yama and the installed confinement. No `CAP_SYS_PTRACE`, actor/workload ptrace grant
-or DAC bypass is authorized.
+1. At entry to `ServiceAuthority::exchange` capture the original generation, verb, argument
+   and one absolute monotonic cutoff **before** waiting for the mutex. Use the earlier of
+   the enclosing operation cutoff and the exchange limit. Charge mutex wait, partial sends,
+   reads and final checks to that cutoff. On timeout, desynchronization or failed validation,
+   retire the channel. Under its mutex verify both original peers before writing. After
+   the last byte, check framing, challenge, sender, pidfds, exec monitors, revocation state
+   and the original cutoff **before returning any payload**, for verb 1 and verb 2 alike.
+2. For a grant, revalidate the same observation at the return from `observe_live_scope`.
+   For a child, `InstalledIssuer::child` captures the operation guard before reading scope,
+   binds it to the issuer and attempt, and retains it across the registry lookup and
+   `OwnerChildProof::observe`. Treat the frozen child producer's result as provisional.
+   Revalidate that original guard **after** the complete proof is built and before returning
+   it. Both nested exchanges inherit the enclosing cutoff. Never refresh a generation or
+   deadline to make an old reply usable.
+3. At the existing non-frozen consumers (`native/gates.rs:137–161`,
+   `native/evidence.rs:419–452`), carry the original operation binding to the guarded
+   decision. The supervisor owns the generation's commit gate. Under that gate compare the
+   expected generation and attempt, cutoff, current kernel pins and manager facts, then
+   commit the authorized transition. Revocation closes the gate to new uses and publishes
+   invalidity before acknowledging withdrawal. Keep the gate out of waits for wire
+   replies and provisional child observations so revocation can win during either.
+   Actor-side proof return samples the original read-only validity state. A later
+   consuming decision must obtain its own commit on that same original binding. A revocation ordered first must prevent the effect even if both peers are
+   alive and all bytes arrived earlier. A check followed by an unguarded effect fails
+   qualification. Keep the production child verb closed until its journal-backed producer
+   is available.
+
+P2 retains the published enrollment pin, bytes and independent registration in the accepted
+session. At P3 B2 reopens the name, validates the ACL, compares the record, grant and P1
+epoch, and obtains fresh independent evidence through the session. The actor makes the
+reverse comparison at each installed scope read. Preserve installation, principal,
+policy, birth and namespace equality. Neither verifier reads cross-UID procfs. Keep Yama
+and the supervisor ceiling. No `CAP_SYS_PTRACE`, DAC bypass or actor/workload ptrace grant.
 
 ## Exact exception to the freeze
 
-All line ranges below refer to base `1f1289745be9060d2bfbfe4ccf9d79963344b4ab`,
-**before any code edit**. These are the only editable locations in the frozen actor surface
-and directly coupled parent. They apply solely to consuming (c). The path prefix is
-`crates/arxd/src/vm/linux_test_admission/owner_custody/`.
+The following table is the **complete** owner-approved exception, pinned before any code
+edit to base `1f1289745be9060d2bfbfe4ccf9d79963344b4ab`. Paths are relative to
+`crates/arxd/src/vm/linux_test_admission/owner_custody/`. The original rows cover only
+actor-side peer observation. On 2026-12-11 the owner added the four A rows solely for
+use-time validity of authority replies.
 
-| File | Item and permitted base lines | Purpose |
-| --- | --- | --- |
-| `native/scope.rs` | `KernelScopeObserver::pidfds` field, 78 | Retain original peer and self handles and the private manager evidence source. |
-| `native/scope.rs` | `KernelScopeObserver::open_installed`, 82–88 | Select the protected production evidence source. |
-| `native/scope.rs` | `KernelScopeObserver::open_for_test`, 96 only | Adapt the existing test-only call to the constructor. |
-| `native/scope.rs` | `KernelScopeObserver::open_with`, 98–104, 124–125, 132–145 | Wire the evidence source and socket-bound handle into the observer. Preserve the named enrollment, ancestry, runtime and distinct-process checks. |
-| `native/scope.rs` | `<KernelScopeObserver as ScopeObserver>::observe_live_scope`, 175–212 | Use fresh attestor evidence for the foreign peer, keep the local observations and all identity/grant comparisons, and recheck at return. |
-| `native.rs` | `InstalledIssuer::open_installed`, 68–69 only | Wire the request and authority peer checks and protected source into the observer. Keep the issuer API and child producers. |
+| File | Field or function | Base lines | Permitted change |
+| --- | --- | --- | --- |
+| `native/scope.rs` | `KernelScopeObserver::pidfds` | 78 | Hold original process handles and the protected evidence source. |
+| `native/scope.rs` | `KernelScopeObserver::open_installed` | 82–88 | Select the installed evidence source. |
+| `native/scope.rs` | `KernelScopeObserver::open_for_test` | 96 only | Adapt the test-only constructor call. |
+| `native/scope.rs` | `KernelScopeObserver::open_with` | 98–104, 124–125, 132–145 | Wire the protected source and socket-bound handle. Preserve enrollment, ancestry, runtime and distinct-process checks. |
+| `native/scope.rs` | `<KernelScopeObserver as ScopeObserver>::observe_live_scope` | 175–212 | Observe the peer, preserve self observations and identity comparisons, and recheck the grant at return. |
+| `native.rs` | `InstalledIssuer::open_installed` | 68–69 | Connect the two peers and wire their protected evidence into the observer. |
+| `native/installed.rs` | `Channel` | 60–63 | A. Hold the original endpoints, generation and validity source. |
+| `native/installed.rs` | `ServiceAuthority::connect` | 72–85 | A. Bind that source to the distinct sockets and start kernel sender checks. |
+| `native/installed.rs` | `ServiceAuthority::exchange` | 87–110 | A. Enforce sender, original cutoff and use-time validity on both replies. |
+| `native.rs` | `InstalledIssuer::child` | 149–160 | A. Bracket the full child witness and check the same guard at return. |
 
-Keep source imports qualified within those hunks if needed. The production path may call the
-existing `observe_proc` only for self. The existing same-UID test fixture may still exercise
-local procfs. Neither the test-only constructor nor a caller-selected evidence provider is
-reachable on the installed route.
-
-Everything else under `**/owner_custody/native/**` stays byte-identical, including tests,
-`scope.rs::read_enrollment_at`, the runtime walk, `installed.rs`, child, endpoint and transfer
-code. The rest of `native.rs` and both
-`crates/arxd/src/vm/linux_storage/native/owner_authority.rs` and
-`crates/arxd/src/vm/linux_storage/native/provisioning.rs` stay byte-identical. The new B2
-witness and the service-side P2 observer are outside this frozen surface. Implement transport
-and manager queries outside it. Keep the existing authority-fence probes strict, the masked
-census and its exact allowed constructors/callers.
-
-The listed exception suffices to change how scope is observed. It stops before the child
-reply is consumed. The enrollment reader and the authority probes need no exception.
-
-## Owner decision required
-
-**Clause (c) is parked.** The approved observer lines cannot deliver the complete handshake.
-There is no Sol implementation handoff for (c). The following are alternatives for the
-owner, outside the approved work. Neither a new root operation nor a source exception is
-implied by listing one.
-
-### 1. Final exec and common namespaces (S1, P1)
-
-Keep the current launcher and separate sandbox setup and leave TEST closed, or authorize a
-change to the private **launch contract** in ADR 0100:689–695, 697–739. The latter would
-need a fixed role-launch attestor operated by the **system manager at launch**, outside
-both workload processes. It would change the actor's exact `ExecStart=!…setpriv…` clause.
-It would also change how the two unit invocations enter the sandbox. This is a deployment
-and trusted-code decision even if it needs zero additional frozen Rust lines.
-
-For that alternative the minimum contract for review is:
-
-1. The manager establishes the supervisor's protected filesystem view once and retains its
-   actual namespace descriptors. It places the two main tasks in the same four pinned
-   namespaces before their final credential transitions, with their distinct protected
-   units, cgroups and role-specific delegation intact. At launch and use compare actual
-   namespace object type, device and inode. Never enlarge the actor's cgroup authority or
-   relax the supervisor's filesystem sandbox to obtain a match. This requires manager-side
-   launch integration; stock `setpriv` and `JoinsNamespaceOf=` cannot implement it.
-2. For each fixed role the manager retains the original launch pidfd and creates a separate
-   private registration channel before exec. Bind its dispatch to the immutable enrolled
-   unit, invocation, main task, subgroup, argv and boot. In the prepared context the
-   manager's trusted launch path must select and execute the held, verified final ELF by
-   descriptor. For the actor it must perform the existing group/ID transitions and capability
-   drop **before** executing that fd. Require the exec-success handoff and a fresh post-exec
-   registration from that exact live task over its original channel before input. Verify the
-   kernel sender against the launch handle; credentials on an inherited socketpair alone
-   can name its creator. Reject death, launcher failure, unexpected inherited fds, wrong
-   image/loader or role, and a registration from another task. Later join the actual three
-   P2 peer pidfds to these independent registrations. The writer manager's start/stop and
-   descriptor-transfer protocol does not supply or consume this evidence.
-3. Capture the actual post-transition thread roster, four UID/GID slots, groups, NNP and all
-   five capability sets. Pin the shared namespace objects and a policy that prevents role
-   threads changing membership after enrollment or invalidates the result before use. A
-   held namespace descriptor keeps an object alive even after a task leaves it. Require a
-   generation guard covering the consuming operation and an absolute cutoff. Withdrawal
-   must preclude new use and serialize with already-authorized effects. Never let a cached
-   sample authorize a subsequent operation.
-4. For exec continuity, qualify the proposed non-inheriting per-task perf
-   `remove_on_exec` event under each role's shipped rights. Arm in verified single-threaded
-   final-role entry before input, with custody of the original event bound to the initial
-   registration. Refuse on removal, task exit, hangup, error, denial, loss of the manager or
-   an unverifiable event source. Invalidation must latch through use for main-thread exec,
-   same-image exec and secondary-thread exec that kills the monitored thread while the
-   process pidfd stays live. Show that a legitimate child can still exec. The event cannot
-   establish initial image, namespace continuity or live credentials.
-   [Linux perf event attributes](https://man7.org/linux/man-pages/man2/perf_event_open.2.html)
-
-This option adds trusted manager integration and qualification work. If it requires a
-modified PID 1 or a new host profile, that changes the stock-Arch target and needs an
-explicit owner decision before proceeding. If that integration,
-synchronous invalidation, or namespace equality requires wider rights, leave (c) parked and
-return the specific dependency to the owner. Keep Yama, the existing capability ceilings and
-the four namespace comparisons. No actor, workload or supervisor ptrace grant.
-
-### 2. Actor authority receiver (S2, P3)
-
-Keep the approved freeze and leave the installed authority path closed, or review the
-following **proposed additional** locations at the same base. The retained-wire option
-changes local validation for both verbs. It grants no new proof constructor.
-
-| Additional file under `crates/arxd/src/vm/linux_test_admission/owner_custody/` | Function or field and base lines | Why this location |
-| --- | --- | --- |
-| `native/installed.rs` | `Channel`, 60–63; `ServiceAuthority::connect`, 72–85 | Pin the authenticated evidence source and generation to the two original, distinct endpoints. Initialize kernel sender checks before authority traffic. |
-| `native/installed.rs` | `ServiceAuthority::exchange`, 87–110 | For either verb take one monotonic cutoff before waiting for the mutex. Bind verb, argument and challenge to this session and generation locally. Use remaining time for every wait, receive with kernel sender credentials for every contributing span, and verify the same live sender, generation and absolute cutoff **after** the complete reply, before returning payload. Reject extra or truncated ancillary data, rights and ambiguous framing. |
-| `native.rs` | `InstalledIssuer::child`, 149–160 | Bracket the complete child witness with the same still-live session and a single original cutoff. Revalidate after the provisional proof is built and before returning it. Bind success to the original non-renewable session; a fresh scope or new deadline cannot revive the old observation. |
-
-The common receiver is the smallest shared check for queued **grant and child** replies.
-The child return is a separate boundary: `ProcChildProducers::observe_independent` and the
-remaining child checks run after `exchange` has returned. The proposed child bracket
-covers them without editing `native/installed.rs:239–269` or `native/child.rs`. Preserve
-the scope observer's grant-return check as well. At the non-frozen consumers
-(`linux_test_admission/native/gates.rs:137–161` and `native/evidence.rs:419–452`), bind
-proof use to the original operation deadline and live generation through the guarded
-decision. A returned proof is no permission for a later effect after invalidation.
-A successful wire challenge, socket timeout, sender recheck or server disconnect alone
-cannot provide this property. The new attestor and these guards would both need proof
-before implementation acceptance.
-
-This option keeps the 33-byte request and 177-byte reply. If binding to the original
-generation or enforcing exclusive custody requires a wire change, another frozen line or a
-new host privilege, stop again. A versioned authority protocol would require a separate
-owner decision, coordinated readers/writers and tests for incompatible versions. Adding a
-generation field alone still leaves the receiver responsible for checking it at use.
+**Stop rule.** No further widening. Every other frozen line stays byte-identical, including
+`native/installed.rs:239–269`, the enrollment reader, runtime walk, child/endpoint/transfer
+code, tests, the rest of `native.rs` and `**/owner_custody/native/**`, and
+`crates/arxd/src/vm/linux_storage/native/{owner_authority,provisioning}.rs`. Keep the
+authority-fence probes, masked caller census and allowed constructors strict. Keep the
+test-only constructor unreachable in production. Put supporting implementation outside the
+freeze. If a listed check needs another frozen line, a wire change, wider privilege or
+any launch change beyond B1, stop and return the dependency to the owner.
 
 ## Prior decisions
 
@@ -379,11 +380,13 @@ Ranges use the same base as the unfreeze list.
 | [0091](0091-linux-owner-account-service-profile.md) 7, 21–24 | Clarifies the limited-root supervisor's private TEST listener and enrolled-UID read grant. The owner account and supervisor ceiling remain authoritative. |
 | [0094](0094-installing-owner-execution-accounts.md) 45–52, 57–63 | Makes the separate Linux service identity explicit and specifies the single readable enrollment record. The service retains protected operational state and authenticated client access. |
 | [0099](0099-installing-owner-linux-test-custody.md) 8–19, 50–59 | Extends the two witnesses' peer evidence and replaces the blanket observer freeze only as listed. Preserves the manager launch, child proof and every role credential check. Its Proposed status continues. |
+| [0100](0100-linux-test-v1-composition-and-userspace-producers.md) 689–739 | B1 supersedes only the actor's path-based `setpriv` launch. The fixed root attestor executes the verified arxd fd after the same credential drop. |
 | [0100](0100-linux-test-v1-composition-and-userspace-producers.md) 916–922, 958–963, 969–999 | Replaces the P2 listener/observation and publication rules, the blanket freeze, and B2's record-plus-socket-only construction and `0400` check. Add the published inode pin and protected evidence to the accepted session. Keep `ActorSession` as B2's only input. |
 | [0100](0100-linux-test-v1-composition-and-userspace-producers.md) 1020–1057, 1804–1807 | Replaces cross-UID observation and specifies repeated independent live evidence. Extends hosted execution to the real handshake and its refusals. Hardware qualification remains separate. |
 
-ADR 0100 lines 286–300, 450–457 and 689–748 still govern rights, root database custody, role
-transitions and owner-only Sentinel setup. Lines 1059–1065 and 1126–1156 still govern probes,
+ADR 0100 lines 286–300 and 450–457 still govern rights and root database custody.
+Within 689–748 retain the supervisor, storage-role launches, owner-only Sentinel setup
+and every role's final credential and placement checks. Lines 1059–1065 and 1126–1156 still govern probes,
 census and independent B2 reviews.
 
 ## Acceptance
@@ -421,11 +424,13 @@ Use two builds in separate boots of that image:
   environment variable or request that selects it. Pin the tested artifact in the fixture's
   private generated manifest and keep ordinary startup, staged open, P2/P3 and the
   production actor entry identical between builds.
-- Launch through PID 1. Require the real listener, publisher, all three sockets, manager
-  attestor, actor issuer, `attest_accepted` and `ServiceLedger::attested` to run. A stub
+- Launch through PID 1. Require the real listener, publisher, all three P2 sockets, the B1
+  launch attestor and its private registration channel, actor issuer, `attest_accepted` and `ServiceLedger::attested` to run. A stub
   for `InstalledTestEffects::bind_route`, the entire runtime or the attestor invalidates
-  this test. While (c) is parked, record the missing positive path as blocked. For queued
-  child-reply negatives, a protocol test may delay a scripted reply over a real socket.
+  this test. A refusal on namespace placement is a negative result; the positive installed
+  journey remains blocked until it passes through those same generated units. For queued
+  child-reply negatives, use the real actor receiver and validity source. A protocol
+  fixture may delay a challenge-correct child reply on a real socket.
   Record it separately from the installed case, which needs a real journal-backed child
   verb. Until that exists, assert the current service refuses child and leave the positive
   installed child case pending. After Step 3e repeat the journey with shipping producers.
@@ -434,7 +439,9 @@ Use two builds in separate boots of that image:
 | --- | --- |
 | Enabled startup, staged open, service crash | Start the actual generated units from an empty runtime. Verify ordinary READY, P1, then listener/three authenticated lanes, actor named re-read and P3 B2 before TEST opens. Separately start disabled, wait with no listener, then trigger one authenticated staged open after READY. Race opens and check single registration. Crash the service with a verified leftover; require PID 1 to restart it and start a fresh actor despite `Restart=no`. Old grants refuse. No manual actor start, readiness timeout or mock accept counts. |
 | Listener ownership on restart | Retain the published pins and an expected crash leftover; only that leaf may be removed. Replace it with a different socket having the same basename, IDs, mode and full ACL; require refusal and the substitute's inode to survive. Exercise a live predecessor, lost/incomplete store, crash before registration and a concurrent start. Check the original parent remains pinned through unlink. |
-| Queued authority reply | For each of grant and child, hold the actor after the real service queues a challenge-correct reply. Revoke the generation with both peers live, then resume. Repeat with only the absolute cutoff expired, including a reply delivered in fragments. Require refusal at receive and no scope, child proof, paused state or committed effect from that reply. Also revoke after receipt but before the consuming decision. |
+| B1 launcher refusal and final entry | Exercise the fixed manager launch with the enrolled ELF. Reject a wrong digest, a different inode substituted between open and exec, a writable image, untrusted loader, failed credential drop and failed fd-exec. A successful exec with a missing or wrong-task final registration must also refuse. Verify that the final sender is the original main task with owner rights and that the verified executable is the one entered. No failing case may enroll. |
+| Four-namespace comparison | At launch substitute each namespace handle in turn, including a different mount namespace with identical paths. Require refusal before actor exec. Repeat with a stale registration, swapped challenge or unrelated sender before P2. An authentic launch that meets all four comparisons proceeds to the separate P2 checks. |
+| Queued authority reply | For each of grant and child, hold the actual receiver after the sender queues a challenge-correct reply (use the child fixture above until its installed producer exists). Revoke the generation with both peers live, then resume. Repeat with only the absolute cutoff expired, including a reply delivered in fragments. Require refusal at receive and no scope, child proof, paused state or committed effect from that reply. Also revoke after receipt but before grant return, during the provisional child witness, and between proof return and the consuming decision. Each must refuse. Include mutex wait in the cutoff and reject a wrong sender on a later fragment in both directions. |
 | Exec and namespace continuity | After enrollment, attempt a namespace transition for an enrolled role thread. Verify kernel denial with membership unchanged, or demonstrate an actual transition permanently invalidates authority before use. Separately exec the same and different image from the original and a secondary thread. Deny perf in a negative case and require closure. Positively exercise the enrolled actor forking its legitimate child, the child's permitted bootstrap/QEMU exec, and a fresh successful actor witness afterward. Verify the child receives no authority socket or registration handle. |
 | Enrollment access | Under `0077`, verify all five ACL entries by fd and stat `0440`. U reads and cannot write or replace. A different UID with the same primary GID cannot read. Same UID, wrong process may read but cannot enroll, get a grant or use the ledger. |
 | ACL shape and publication failure | Refuse bare `0440`, `0400`, wrong/missing named UID, extra named reader or group (even masked), nonempty group/other, wrong mask, owner or group. Exercise unsupported ACLs, readback failure and failed file/parent sync. Verify no usable session. |

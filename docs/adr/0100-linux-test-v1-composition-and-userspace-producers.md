@@ -703,7 +703,17 @@ Resetting the directive alone cannot enforce a singleton.
 [systemd group setup](https://github.com/systemd/systemd/blob/v258/src/core/exec-invoke.c#L849-L901)
 and [getgrouplist(3)](https://man7.org/linux/man-pages/man3/getgrouplist.3.html).
 
-Use this credential stanza in the private system units. The placeholders
+**Actor launch.** [Amended by ADR 0101](0101-limited-root-service-handshake.md#b1-witness-the-final-actor-exec).
+Generate the enrolled numeric `User=` and `Group=`, NNP, empty ambient set and exactly
+`CAP_SETUID CAP_SETGID CAP_SETPCAP`. Keep the actor's delegated cgroup and subgroup. Its fixed
+command is `ExecStart=!/usr/local/libexec/arxcovo/arxd-actor-launch-attestor`.
+This single-purpose root launcher checks the supervisor registration and all four
+namespace identities, holds the verified arxd ELF, clears all supplementary groups,
+drops to the enrolled IDs with all five capability sets empty, and executes that fd
+with the fixed `linux-test-actor` entry. Require the same main task to register from
+the verified final image with owner credentials before P2. Failure keeps TEST closed.
+
+Use this credential stanza in the private writer and quota-observer units. The placeholders
 stand for protected generator substitutions. No shell or request supplies
 arguments. Generate a fresh unit with this exact capability ceiling.
 
@@ -719,8 +729,7 @@ ExecStart=!/usr/bin/setpriv --reuid=@OWNER_UID@ --regid=@OWNER_GID@ @GROUP_OPTIO
 
 For writer and observer, render `@GROUP_OPTION@` as one
 `--groups=<active_scope_gid>` argument. Their new private entries are
-`linux-test-writer-helper` and `linux-test-quota-observer`, respectively. For `linux-test-actor` render `--clear-groups`. Keep the
-actor's existing cgroup delegation and subgroup. The observer gets only the
+`linux-test-writer-helper` and `linux-test-quota-observer`, respectively. The observer gets only the
 enrolled read-only view, fenced from other writable views. Only the writer
 gets the writable anchor.
 
