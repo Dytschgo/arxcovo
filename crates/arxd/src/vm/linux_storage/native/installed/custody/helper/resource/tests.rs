@@ -197,6 +197,7 @@ fn vm_bundle_serializes_one_scope_and_refuses_a_probe_manifest() {
                 lease: [12; 16],
                 generation: 1,
                 previous_boot: None,
+                cleanup: None,
             },
         },
         profile,

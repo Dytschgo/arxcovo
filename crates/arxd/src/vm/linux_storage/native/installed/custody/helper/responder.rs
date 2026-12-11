@@ -3,7 +3,10 @@
 
 use super::{
     accept_enrolled, anchor_matches, effect_wire,
-    manager::{self, Control, Drain, Launch, PeerRecord, Request, ScopeRecord},
+    manager::{
+        self, Control, Drain, FenceProof, Launch, LaunchReply, PeerRecord, Request, ScopeRecord,
+        Sweep,
+    },
     peer::LivePeer,
     require_empty,
     resource::{ResourcePort, Ticket},
@@ -45,7 +48,7 @@ use std::{
 };
 
 mod systemd;
-use systemd::{SERVICE_UNIT, installed_executable, stop, unit};
+use systemd::{SERVICE_UNIT, installed_executable, request_stop, stop, unit};
 
 const ENTRY: &str = "linux-test-writer-manager";
 const MANIFEST_PARENT: &str = "/run/arxcovo";
@@ -164,7 +167,7 @@ fn run() -> Result<()> {
     rustix::io::fcntl_setfd(provisioning, rustix::io::FdFlags::CLOEXEC)?;
     let resource = ResourcePort::from_activation(provisioning)?;
     let supervisor = manager::root_peer(&control)?;
-    let (manifest, _exclusive) = manifest()?;
+    let (manifest, exclusive) = manifest()?;
     let executable = installed_executable()?;
     let service = unit(SERVICE_UNIT, Instant::now() + COMMAND)?;
     let (supervisor_record, supervisor_image) = service.process(&supervisor, &executable, None)?;
@@ -175,33 +178,16 @@ fn run() -> Result<()> {
         (live.mount, live.device, live.inode) == manifest.workspace_pin,
         UNCONFIRMED
     );
-    // A restarted responder never awards a fresh writer on the assumption
-    // that an earlier invocation has exited.
-    for enrolled in &manifest.scopes {
-        let by = Instant::now() + COMMAND;
-        let seen = unit(&enrolled.unit, by)?;
-        if !seen.inactive() {
-            let process = seen
-                .pid
-                .map(|pid| rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::NONBLOCK))
-                .transpose()?;
-            let cgroup = seen.open_cgroup()?;
-            stop(&enrolled.unit, by)?;
-            if let Some(pidfd) = process {
-                wire::wait(&pidfd, PollFlags::IN, by)?;
-            }
-            require_empty(&cgroup)?;
-        }
-    }
-    resource.reconcile(supervisor_record.invocation, Instant::now() + COMMAND)?;
     let mut broker = Broker {
         manifest,
+        exclusive,
         executable,
         workspace,
         supervisor: supervisor_record,
         supervisor_image,
         active: None,
         starting: None,
+        swept: false,
         resource,
     };
     let result = broker.serve(&control, &supervisor);
@@ -211,12 +197,14 @@ fn run() -> Result<()> {
 
 struct Broker<'a> {
     manifest: Manifest,
+    exclusive: File,
     executable: OwnedFd,
     workspace: OwnedFd,
     supervisor: PeerRecord,
     supervisor_image: OwnedFd,
     active: Option<Active>,
     starting: Option<String>,
+    swept: bool,
     resource: ResourcePort<'a>,
 }
 
@@ -229,6 +217,8 @@ struct Active {
     provisioning: OwnedFd,
     ticket: Option<Ticket>,
     prepared: Option<super::resource::ScopedResources>,
+    predecessor: Option<crate::store::vm::linux_test::qualification::WriterPin>,
+    challenge: Id,
 }
 
 impl Broker<'_> {
@@ -259,21 +249,40 @@ impl Broker<'_> {
                     supervisor,
                     scope,
                     recovery,
+                    sweep,
                 } => {
                     ensure!(supervisor == self.supervisor.invocation, UNCONFIRMED);
                     if let Some(activation) = recovery {
                         activation.validate()?;
-                        ensure!(activation.previous_boot.is_some(), UNCONFIRMED);
+                        ensure!(
+                            activation.previous_boot.is_some() && activation.cleanup.is_none(),
+                            UNCONFIRMED
+                        );
                     }
-                    let (launch, descriptors) =
-                        self.start(challenge, scope.into(), recovery, by)?;
-                    respond(
-                        socket,
-                        reply_to,
-                        launch,
-                        &descriptors.each_ref().map(AsFd::as_fd),
-                        by,
-                    )?;
+                    let scope = scope.into();
+                    match self.start(challenge, scope, recovery, sweep, by) {
+                        Ok((launch, descriptors)) => respond(
+                            socket,
+                            reply_to,
+                            LaunchReply::Started {
+                                launch: Box::new(launch),
+                            },
+                            &descriptors.each_ref().map(AsFd::as_fd),
+                            by,
+                        )?,
+                        Err(_) if self.starting.is_none() => respond(
+                            socket,
+                            reply_to,
+                            LaunchReply::NotSubmitted {
+                                challenge,
+                                supervisor,
+                                scope: scope.id,
+                            },
+                            &[],
+                            by,
+                        )?,
+                        Err(error) => return Err(error),
+                    }
                 }
                 Request::Deactivate {
                     challenge,
@@ -344,6 +353,7 @@ impl Broker<'_> {
         challenge: Id,
         scope: ClaimScope,
         activation: Option<effect_wire::Activation>,
+        sweep: Option<Sweep>,
         by: Instant,
     ) -> Result<(Launch, [OwnedFd; 4])> {
         ensure!(
@@ -357,6 +367,15 @@ impl Broker<'_> {
             .iter()
             .find(|role| ClaimScope::from(role.claim) == scope)
             .ok_or(UNCONFIRMED)?;
+        let authenticated = sweep.and_then(|sweep| {
+            sweep
+                .last_started
+                .or(sweep.predecessor.map(|pin| pin.helper))
+        });
+        if !self.swept || sweep.is_some_and(|sweep| sweep.predecessor.is_some()) {
+            self.sweep(scope.id, authenticated, by)?;
+            self.swept = true;
+        }
         let (anchor, runtime) = enrolled.descriptors(
             &self.resource,
             self.supervisor.invocation,
@@ -364,7 +383,12 @@ impl Broker<'_> {
             owner,
             by,
         )?;
-        ensure!(unit(&enrolled.unit, by)?.inactive(), UNCONFIRMED);
+        let before = unit(&enrolled.unit, by)?;
+        ensure!(
+            before.inactive()
+                || authenticated.is_some_and(|invocation| before.failed_drained(invocation)),
+            UNCONFIRMED
+        );
         let listener = socket_with(
             AddressFamily::UNIX,
             SocketType::SEQPACKET,
@@ -374,7 +398,7 @@ impl Broker<'_> {
         bind(&listener, &manager::bootstrap_address(scope.id)?)?;
         listen(&listener, 8)?;
         self.starting = Some(enrolled.unit.clone());
-        writer_manager_systemctl(WriterManagerJob::Start, &enrolled.unit, by)?;
+        writer_manager_systemctl(WriterManagerJob::Start(&self.exclusive), &enrolled.unit, by)?;
         let running = unit(&enrolled.unit, by)?;
         let (startup, (process, boot, live_exe)) = accept_enrolled(&listener, by, |socket| {
             let credentials = sockopt::socket_peercred(socket)?;
@@ -396,6 +420,7 @@ impl Broker<'_> {
             anchor: enrolled.anchor.clone(),
             runtime: enrolled.runtime.clone(),
             activation,
+            predecessor: sweep.and_then(|sweep| sweep.predecessor),
         };
         let inputs = [
             self.workspace.as_fd(),
@@ -422,8 +447,18 @@ impl Broker<'_> {
             provisioning: startup,
             ticket: None,
             prepared: None,
+            predecessor: record.predecessor,
+            challenge,
         });
         self.starting = None;
+        let fence = sweep
+            .and_then(|sweep| sweep.predecessor)
+            .map(|predecessor| FenceProof {
+                predecessor,
+                challenge,
+                supervisor: self.supervisor.invocation,
+                helper: boot.invocation,
+            });
         Ok((
             Launch {
                 challenge,
@@ -431,9 +466,23 @@ impl Broker<'_> {
                 scope: scope.into(),
                 helper: boot,
                 predecessor_fenced: true,
+                fence,
             },
             descriptors,
         ))
+    }
+
+    fn sweep(&self, scope: Id, authenticated: Option<Id>, by: Instant) -> Result<()> {
+        // The manifest lock covers all enrolled units, the resource reconciliation,
+        // and the successor launch. Each unit must have one fresh empty Job field.
+        for enrolled in &self.manifest.scopes {
+            let name = &enrolled.unit;
+            let expected = (ClaimScope::from(enrolled.claim).id == scope)
+                .then_some(authenticated)
+                .flatten();
+            drain_enrolled(name, expected, by)?;
+        }
+        self.resource.reconcile(self.supervisor.invocation, by)
     }
 
     fn prepare(
@@ -447,7 +496,16 @@ impl Broker<'_> {
         ensure!(
             active.ticket.is_none()
                 && active.scope.id == ticket.scope
-                && active.boot.invocation == ticket.helper,
+                && active.boot.invocation == ticket.helper
+                && active.predecessor
+                    == ticket.activation.cleanup.map(|cleanup| cleanup.predecessor)
+                && ticket.activation.cleanup.is_none_or(|cleanup| {
+                    cleanup.challenge == active.challenge
+                        && cleanup.supervisor == ticket.supervisor
+                        && cleanup.scope == active.scope.id
+                        && cleanup.anchor == active.scope.anchor
+                        && Some(cleanup.allocation) == allocation
+                }),
             UNCONFIRMED
         );
         active.peer.check()?;
@@ -504,6 +562,70 @@ impl Broker<'_> {
         }
         Ok(())
     }
+}
+
+fn drain_enrolled(name: &str, expected: Option<Id>, by: Instant) -> Result<()> {
+    let (failed, held) = loop {
+        let seen = unit(name, by)?;
+        if seen.inactive() {
+            return Ok(());
+        }
+        if seen.job.is_some()
+            || !seen.supported_drain_state()
+            || (!seen.has_cgroup() && (!seen.failed() || seen.pid.is_some()))
+        {
+            wait_sweep(by)?;
+            continue;
+        }
+        if seen.failed() {
+            ensure!(
+                expected == Some(seen.invocation) && seen.invocation != [0; 16],
+                UNCONFIRMED
+            );
+        }
+        if !seen.has_cgroup() {
+            break (seen.failed(), None);
+        }
+        let Ok(cgroup) = seen.open_cgroup() else {
+            // A disappearing cgroup needs a new complete readback. No stop
+            // runs until the unit observation and held descriptors agree.
+            wait_sweep(by)?;
+            continue;
+        };
+        let process = seen
+            .pid
+            .map(|pid| rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::NONBLOCK))
+            .transpose();
+        match process {
+            Ok(process) => break (seen.failed(), Some((cgroup, process))),
+            Err(rustix::io::Errno::SRCH) => wait_sweep(by)?,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    request_stop(name, by)?;
+    if let Some((cgroup, process)) = held {
+        if let Some(pidfd) = process {
+            wire::wait(&pidfd, PollFlags::IN, by)?;
+        }
+        require_empty(&cgroup)?;
+    }
+    let now = unit(name, by)?;
+    ensure!(
+        if failed {
+            expected.is_some_and(|invocation| now.failed_drained(invocation))
+        } else {
+            now.inactive()
+        },
+        UNCONFIRMED
+    );
+    Ok(())
+}
+
+fn wait_sweep(by: Instant) -> Result<()> {
+    let remaining = by.saturating_duration_since(Instant::now());
+    ensure!(remaining >= Duration::from_millis(15), UNCONFIRMED);
+    std::thread::sleep(Duration::from_millis(10));
+    Ok(())
 }
 
 fn respond(

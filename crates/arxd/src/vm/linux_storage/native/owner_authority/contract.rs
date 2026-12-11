@@ -53,7 +53,7 @@ pub(in crate::vm::linux_storage) struct QuotaLimits {
 }
 
 impl QuotaLimits {
-    pub(super) fn check_headroom(
+    pub(in crate::vm::linux_storage) fn check_headroom(
         self,
         scope: ClaimScope,
         bytes: u64,

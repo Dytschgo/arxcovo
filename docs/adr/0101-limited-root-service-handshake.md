@@ -16,7 +16,7 @@ The confined supervisor owns the release database, ledger and enrollment. The ac
 writer and quota observer run with the installing owner's verified credentials. The
 fixed launch transition, including the B1 actor attestor, ends before a role qualifies.
 Keep the supervisor's UID/GID 0 and NNP. S1 sets its exact capability ceiling to
-`0x1c1` (CHOWN, SETGID, SETUID, SETPCAP).
+`0x1c1` (CHOWN, SETGID, SETUID, SETPCAP) [in D2-2](#owner-decision-2026-12-11-d2-sequencing-option-a).
 Keep NNP, all five capability sets empty and the existing exact group rules on every
 workload thread.
 
@@ -134,6 +134,21 @@ explicitly give `HandoffStager` the pinned owner runtime. Deriving the handoff d
 the listener's parent would put it in the service directory. Update the corresponding service
 bind and restart setup (`authority.rs:188–200`, `actor.rs:548–574`). Authenticate every
 accepted connection under (c), including the dedicated authority and control connections.
+
+### Ordinary endpoint lifetime
+
+Under [unit ABI option A](#owner-decision-2026-12-11-unit-abi-option-a), the manager
+confines crash cleanup to the ordinary endpoint `/run/arxcovo/arxd.sock`. After a
+crash or SIGKILL the successor must reach ordinary READY even with TEST closed.
+[ADR 0009](0009-service-lifecycle-and-dedicated-execution.md#lifecycle-contract)
+still fixes the public path and forbids `arxd` from reclaiming an occupied name.
+
+Listing two runtime directories in one unit gives both the same preservation
+policy. Removing their common parent `/run/arxcovo` risks deleting the private
+subtree. Preserve `/run/arxcovo/installed` across restarts. A disputed TEST leaf
+must retain its identity. Only the [installation-lock procedure](#ownership-of-both-listener-names)
+may remove a verified private leaf after comparison, with parent sync before
+pin retirement.
 
 ### Ordering service readiness and TEST admission
 
@@ -289,8 +304,8 @@ activation only. Reject that value as the actor ID. Keep enrollment and ARXAUTH1
 ### B1. Witness the final actor exec
 
 The small root B1 attestor replaces itself with the owner-role actor. PID 1 directly
-starts only the enrolled `arxd service run`. The writer manager neither produces nor
-consumes launch evidence.
+starts only the enrolled `arxd` with the [versioned Linux service command](#owner-decision-2026-12-11-unit-abi-option-a).
+The writer manager neither produces nor consumes launch evidence.
 
 1. Before application input the verified supervisor pins its own executable, boot,
    start time and namespace handles, installs the namespace policy below and arms its
@@ -341,6 +356,54 @@ NNP, the filesystem sandbox and the existing purposes of bits 0, 6 and 7. The **
 permitted use** of bit 8 is the fixed B1 launcher's irreversible reduction of the
 actor's capabilities before handover. The actor enters and runs with all five sets empty.
 
+##### Owner decision 2026-12-11 (D2 sequencing, option A)
+
+S1 remains the approved end state. The owner chose sequencing option A and rejected
+sequencing options B, C and D.
+
+**D2-1.** Ship the installed standard service with CapBnd exactly `0xc1`
+(CHOWN, SETGID, SETUID) and stock TEST closed. Bit 8 (CAP_SETPCAP) is absent.
+Require that exact bound at service entry, on every TID in the live census, and
+in R4 setup, cleanup and installed owner readiness. The separately launched build
+broker keeps its own exact `0xc1` bound in both releases. The final actor keeps
+all five sets at zero. Before any worker thread starts, refuse a mixed installation
+or a standard-service bound that differs from the installed release's exact mask.
+Test upgrade and rollback between D2-1 and D2-2, including interruption followed
+by restart in each direction.
+
+**Before any D2-2 build.** This amendment moves the open problem to D2-2. No
+mechanism defined today can pin the loader and libraries of a dynamic glibc
+`arxd` before exec. Return a short options memo to the owner covering a static
+PIE, an immutable release tree, or another way to provide that pin. D2-2
+implementation must wait for the owner to choose the mechanism.
+
+**D2-2.** Switch the installed standard service to exactly `0x1c1` only in the
+release that delivers all three controls together: the pre-start pin of the
+ordinary entry closure (loader, interpreter, libraries and initialization code,
+loader configuration and environment allowlist), validation of the initial
+securebits, and the inherited NNP seccomp filter specified under
+[Privileged interval and independent evidence](#privileged-interval-and-independent-evidence).
+TEST stays closed until B1 and all D2-3 checks pass.
+
+##### Owner decision 2026-12-11 (unit ABI, option A)
+
+Version the actual [Linux `ExecStart`](0009-service-lifecycle-and-dedicated-execution.md#linux-systemd-unit-constant-packaginglinuxarxdservice).
+The [reserved service router](0018-owner-cli-wiring.md#decisions) in D2-1 accepts
+only `service run --unit-abi=d2-1` for service entry. It refuses bare `service run`
+and any other unit ABI before creating any worker thread. A match still requires
+all live credential checks. Bump the tag with each later unit ABI, including the
+D2-2 switch to `0x1c1`, and require the same exact match.
+
+The legacy and D2-1 standard units both use `0xc1`. The D2-1 binary rejects the
+legacy unit's bare command. Conversely, the pre-D2-1 binary at `f57df46b` routes
+the tagged command to the owner parser, which exits 2 synchronously before Tokio
+(under `crates/arxd/src/` see `main.rs:59–83,165–174` and
+`service/owner_cli.rs:176–183,393–412`). An additional fixture against the old argv
+parser is added where feasible; the production-entry matrix in the acceptance rows is
+unconditional. Both mixed pairs must refuse before
+workers on every start, including restart after an interrupted upgrade or rollback.
+The manager also owns [ordinary endpoint cleanup](#ordinary-endpoint-lifetime).
+
 ##### First ordinary thread and READY
 
 Before the Tokio builder in `service/unix.rs:94–105`, the original manager main TID
@@ -356,7 +419,7 @@ The main thread starts exactly one ordinary bootstrap thread at a fixed audited 
 Linux copies its creator's credentials: E8 is clear, and this new TID transiently has
 P8 in a launch-eligible activation. Hold admission and READY closed. The first thread
 performs only its irreversible self-drop of E8/P8 and full two-word readback, including
-NNP=1, B=`0x1c1`, I=A=0. It acknowledges its pinned TID, activation and result over
+NNP=1, B=`0x1c1` ([D2-1: exactly `0xc1`](#owner-decision-2026-12-11-d2-sequencing-option-a)), I=A=0. It acknowledges its pinned TID, activation and result over
 a one-use in-process barrier. Confirm the stable two-TID roster and each thread's
 status before releasing it. Until that release it cannot clone, call user/application
 code, register a listener or notify readiness. On timeout, error or surprise TID, fail
@@ -394,7 +457,7 @@ complete live thread census by the same stable revision and verify main-task ide
 Unknown, in-transition, changed or lost evidence refuses. When eligible, P outside
 `0xc1` is allowed only on that original TID, within `0x1c1`. Once closed, P must
 be within `0xc1` on **every** TID, including main. In either observable state B is
-exactly `0x1c1`, E is within `0xc1`, I=A=0 and NNP=1. Keep ordinary READY independent
+exactly `0x1c1` ([D2-1: exactly `0xc1`](#owner-decision-2026-12-11-d2-sequencing-option-a)), E is within `0xc1`, I=A=0 and NNP=1. Keep ordinary READY independent
 of TEST staging; only the initial ordinary credential barrier gates ordinary startup.
 
 ##### B1 lifetime and kernel limit
@@ -494,10 +557,10 @@ effective or permitted bits. Never accept either mask indiscriminately at a shar
 
 | Predicate or observation | Required disposition |
 | --- | --- |
-| Packaged standard service | `packaging/linux/50-arxcovo-standard-rights.conf:3`, `scripts/test-service-artifacts.py:236` and `exec/hierarchy/parse.rs:466–475` must agree on the four names and exact ABI value `0x1c1`. The installed check documented at `docs/host-onboarding.md:690,766–767` must verify the new line. |
-| Standard-service hardening (R4) | `exec/hierarchy/parse.rs:175–202` requires one exact NNP line and one exact CapBnd line. For the installed service change the latter from `00000000000000c1` to `00000000000001c1`. Setup (`exec/hierarchy/setup.rs:230`), cleanup (`exec/hierarchy/a5.rs:40`) and installed owner readiness (`service/owner_linux/backend.rs:122`) must use this role's expected mask. Preserve the existing strict parser refusals and rights classification. Update service fixtures at `exec/hierarchy/parse.rs:421–475,673–676`, `exec/hierarchy/fake.rs:136,1274`, `service/unix_bridge/tests/a6.rs:42` and hosted checks at `exec/disposable.rs:517–552`. |
-| Storage helper authenticating the supervisor | `vm/linux_storage/native/installed/custody/helper/peer.rs:59,102,159–178,261–273` checks each live thread. Exact CapBnd becomes `0x1c1`, Inh/Amb remain zero and NNP remains one. Eff stays within `0xc1` on all supervisor threads. Bracket the census with stable activation eligibility. Only an eligible pinned main TID may have Prm within `0x1c1`; closed requires Prm within `0xc1` even on main. All other TIDs require Prm within `0xc1`. Reject any other bit or role. |
-| Trim, P0 and installed launch attestation | ADR 0100 Decision 1's full thread census, P2 launch registration, issuer and P3 B2 use the **same** role-specific profiles. P0's supervisor bound becomes `0x1c1`; DAC bypass and SYS_ADMIN remain absent. A live transitional B1 is unqualified for trim or workload admission. Step 3e's `StockTrimPolicy` must apply the updated supervisor rule and the all-zero workload rule. `vm/linux_storage/native/provisioning/trim.rs:9–11,28–42` currently accepts revision/workspace-bound exclusion evidence; it has no literal capability mask to replace. |
+| Packaged standard service | `packaging/linux/50-arxcovo-standard-rights.conf:3`, `scripts/test-service-artifacts.py:236` and `exec/hierarchy/parse.rs:466–475` must agree on the four names and exact ABI value `0x1c1` [in D2-2](#owner-decision-2026-12-11-d2-sequencing-option-a). The installed check documented at `docs/host-onboarding.md:690,766–767` must verify the new line. |
+| Standard-service hardening (R4) | `exec/hierarchy/parse.rs:175–202` requires one exact NNP line and one exact CapBnd line. [In D2-2](#owner-decision-2026-12-11-d2-sequencing-option-a), for the installed service change the latter from `00000000000000c1` to `00000000000001c1`. Setup (`exec/hierarchy/setup.rs:230`), cleanup (`exec/hierarchy/a5.rs:40`) and installed owner readiness (`service/owner_linux/backend.rs:122`) must use this role's expected mask. Preserve the existing strict parser refusals and rights classification. Update service fixtures at `exec/hierarchy/parse.rs:421–475,673–676`, `exec/hierarchy/fake.rs:136,1274`, `service/unix_bridge/tests/a6.rs:42` and hosted checks at `exec/disposable.rs:517–552`. |
+| Storage helper authenticating the supervisor | `vm/linux_storage/native/installed/custody/helper/peer.rs:59,102,159–178,261–273` checks each live thread. Exact CapBnd becomes `0x1c1` [in D2-2](#owner-decision-2026-12-11-d2-sequencing-option-a), Inh/Amb remain zero and NNP remains one. Eff stays within `0xc1` on all supervisor threads. Bracket the census with stable activation eligibility. Only an eligible pinned main TID may have Prm within `0x1c1`; closed requires Prm within `0xc1` even on main. All other TIDs require Prm within `0xc1`. Reject any other bit or role. |
+| Trim, P0 and installed launch attestation | ADR 0100 Decision 1's full thread census, P2 launch registration, issuer and P3 B2 use the **same** role-specific profiles. P0's supervisor bound becomes `0x1c1` [in D2-2](#owner-decision-2026-12-11-d2-sequencing-option-a); DAC bypass and SYS_ADMIN remain absent. A live transitional B1 is unqualified for trim or workload admission. Step 3e's `StockTrimPolicy` must apply the updated supervisor rule and the all-zero workload rule. `vm/linux_storage/native/provisioning/trim.rs:9–11,28–42` currently accepts revision/workspace-bound exclusion evidence; it has no literal capability mask to replace. |
 | Actor, bootstrap, guest and QEMU | Actor `service/linux_test_installed/actor.rs:54–92,376` and bootstrap `vm/linux_bootstrap.rs:90,246–268` keep **CapBnd exactly zero**, as well as Inh/Prm/Eff/Amb zero. For child evidence `vm/linux_test_admission/owner_custody/native/child.rs:376,466–490` and the paused KVM observer `vm/linux_kvm_paused/native/process.rs:264–275,290–319` feed `vm/linux_test_admission/owner_custody.rs:123–130,189`, which still requires five zero masks. The former actor template's empty bound (`packaging/linux/test-private/actors.md:49`) is the final-role expectation under M1. |
 | Writer and quota observer | Each final storage role retains NNP and five zero sets, including exact CapBnd zero. The separate storage-role transition ceiling in ADR 0100 remains `0x1c0`. Writer checks at `vm/linux_storage/native/installed/custody/helper/peer.rs:241–258,298–306` retain five zero masks. Frozen `vm/linux_storage/native/owner_authority.rs:537–565` requires Inh/Bnd zero and one claim group; `vm/linux_storage/native/provisioning.rs:354–366` checks the complementary Eff/Prm/Amb zeros. |
 | Separate cluster-build broker and its CI roles | Keep broker CapBnd exactly `0xc1` (193) and its existing child bounds. Where hierarchy code is shared, choose the expected profile from the trusted entry for the installed service or the separately launched broker. The broker has no B1 launch. Under `tools/ci/m3-containers/` retain `executor-probe.py:64,227,331`, `delegated-build-probe.py:383,1028`, `bootstrap.c:49,195–203,559,690,899`, `isolation.py:821,856–864,993,1007,1385–1391` and the exact broker fixtures in `fixture.py:30`, `pins.json:55`, `test_executor_probe.py:64` and `test_isolation.py:160–168`. They attest that broker or its isolated roles. |
@@ -518,7 +581,7 @@ Fixture and caller inventory at the reviewed head:
   Exercise new negative cases outside the freeze.
 - Ordinary runner `exec/unix.rs:388–421,713–733` clears KEEP_CAPS and ambient and
   checks both words of E/P/I are zero. The installed cluster worker at
-  `service/cluster_runtime.rs:1635–1654` inherits B=`0x1c1` from a stripped ordinary
+  `service/cluster_runtime.rs:1635–1654` inherits B=`0x1c1` (from D2-2; `0xc1` in D2-1) from a stripped ordinary
   context. The separate build broker's child inherits B=`0xc1`. Neither receives usable
   P8. Hosted PKI custody `cluster/pki/custody/hosted_probe.rs:92–116` checks E/P/I/A
   zero and asserts no exact bound.
@@ -716,10 +779,21 @@ systemd environment, the shipped umask, real ACLs, distinct credentials and prod
 observer paths. Capture assertions and refusal results. Cross-compilation, test discovery,
 skipped privileged cases and same-UID mocks cannot pass this gate.
 
-**Hosted boundary before Step 3e.** Use a GitHub-hosted Ubuntu 24.04 x64 **larger
-runner, 16 vCPU / 64 GB**, with QEMU system emulation. Provisioning that runner class
-and permitting this repository to use its configured label is an infrastructure dependency.
-Stock `ubuntu-24.04` is too small. Pin the Arch guest to **8 vCPU and 32 GiB RAM**
+**Owner decision 2026-12-11 (option C).** The larger runner below is not provisioned or
+approved. No workflow may use or require a paid or larger runner, and no required check may
+depend on one. Every acceptance row that needs the hosted Arch guest described below is
+**unverified — deferred to Linux hardware qualification (owner 2026-12-11, option C)**.
+Those rows run later in the same pinned guest configuration and two-build matrix on the
+Sentinel Linux host, alongside the real-KVM rows. They are not acceptance evidence before then. A paid runner (option A) and
+a manual run on the owner's Windows PC (option B) were not approved. The ordinary Linux
+tests still execute in the stock GitHub-hosted `rust (ubuntu-latest)` CI job (runner `ubuntu-24.04`) before review.
+
+**Hosted boundary before Step 3e.** *Superseded for the execution host by the owner's
+option C above.* The rows below no longer run on a GitHub-hosted larger runner, and its
+provisioning is no longer a dependency. The guest, build and capacity requirements below
+stay binding for the deferred Linux hardware qualification on Sentinel. The originally
+specified host was a GitHub-hosted Ubuntu 24.04 x64 larger runner (16 vCPU / 64 GB) with
+QEMU system emulation; stock `ubuntu-24.04` is too small for this guest. Pin the Arch guest to **8 vCPU and 32 GiB RAM**
 (`-smp 8 -m 32G`), Linux 6.18 and systemd v258 as PID 1. Set the staged fixture demand
 to 2 vCPU, 2 GiB guest RAM and 1 GiB overhead. In the Arch guest record actual
 `available_parallelism` and `MemAvailable`; assert the real deployment check sees
@@ -812,9 +886,9 @@ case. Record it pending until both dependencies exist. Installed behavior remain
 | M1 stage and role ID | Drive the strict five-file reader through P0/P1, P2 registration and P3 with version 3 and the exact leaf. Refuse a retired actor-unit field, wrong or nested leaf, mixed versions, sibling task, or the inherited manager invocation offered as the actor role ID. |
 | Cold start and successor preparation | Start the generated unit from an empty runtime. READY precedes the selection check. Exercise the eager enabled check and its inactive-preimage refusal. With a valid inactive stage, use authenticated lazy open and require P1, B1, three lanes, issuer-ready and P3. Crash and restart with predecessor stage only. Ordinary READY succeeds, old grants refuse and TEST stays closed. Restage for the successor and repeat the positive journey with a distinct child. Repeat with a current-invocation spent nonce and a mismatched digest at ACK. Both refuse. |
 | Actor readiness | Pause the actor after control `Enrolled` and independently make its anchored named read or grant comparison refuse. Even if service B2 has passed, no TEST publication, dispatch or guest effect. Test stale, duplicate and wrong-sender issuer-ready acknowledgments and the bounded timeout. |
-| Listener ownership on stop and restart | Complete a clean stop/start with both names removed, parent syncs complete and no retained slots needed. Crash with both names live and recover from both verified pin sets. For each name in turn substitute a foreign same-shape inode, lose its pins or crash before registration. Keep the disputed leaf and TEST closed while ordinary READY succeeds. Test an old B1 manifest against the successor. |
+| Listener ownership on stop and restart | Complete a clean stop/start with both names removed, parent syncs complete and no retained slots needed. Crash with both names live and recover from both verified pin sets. For each private name in turn, send SIGKILL with the ordinary socket bound and the private leaf disputed (foreign same-shape inode, lost pins or bind before registration). On the same restart require ordinary READY, TEST closed and the disputed leaf unchanged (same device and inode). Test an old B1 manifest against the successor. |
 | B1 launcher and final entry | At the real M1 boundary verify the service bound `0x1c1`, the child's transition to `0x1c0` and then five zero sets before and after fd-exec. Refuse missing SETPCAP, an extra bit or failed drop. Reject wrong/replaced/writable ELF, wrong loader, bad groups/IDs, failed fd-exec and missing or wrong-task post-exec registration. |
-| S1 capability predicates | Check stable rosters at startup, staged open, trim, enrollment and restart. Refuse the old `0xc1` service bound, any superset, bit 8 effective on a serving thread, or permitted on a request worker. Exercise a request worker's inability to enable the bit. Refuse even an otherwise empty actor, guest or storage-role profile with only bit 8 in CapBnd. Verify the separate build broker still accepts its exact old mask and rejects the service mask. |
+| S1 capability predicates | Check stable rosters at startup, staged open, trim, enrollment and restart. Require exactly `0xc1` for the installed service in D2-1 and exactly `0x1c1` in D2-2. Exercise production entry with matched and crossed binary/unit pairs for legacy ↔ D2-1 (same mask, different unit ABI) and D2-1 ↔ D2-2. Test upgrade and rollback, including restart after interruption in each direction. Require runtime entry for valid matches and refusal before any worker starts for a mixed pair or wrong bound. Refuse any superset of the release mask, bit 8 effective on a serving thread, or permitted on a request worker. Exercise a request worker's inability to enable the bit. Refuse even an otherwise empty actor, guest or storage-role profile with only bit 8 in CapBnd. Verify the separate build broker still accepts its exact old mask and rejects the D2-2 service mask. |
 | Four-namespace comparison | Compare the supervisor and B1 child before drop and assert **four actual equal pairs**, distinct pinned cgroups, one manager unit/invocation and distinct registered role IDs. Test different mount objects with identical paths, substitute each namespace handle and try a sibling in the right leaf. Each refuses. |
 | Queued authority reply | For each of grant and child, hold the actual receiver after the sender queues a challenge-correct reply (use the protocol fixture above for verb 2 until its installed producer exists). Revoke the generation with both peers live, then resume. Repeat with only the absolute cutoff expired, including a reply delivered in fragments. Require refusal at receive and no scope, child proof, paused state or committed effect from that reply. Also revoke after receipt but before grant return and require refusal. Include mutex wait in the cutoff and reject a wrong sender on a later fragment in both directions. |
 | Production child acceptance — revocation | Run two cuts through `InstalledIssuer::child` on the real-KVM production path above once its journal-backed child producer exists. First, revoke during `OwnerChildProof::observe` after its last successful binding exchange. Let observation finish successfully and require the issuer’s original guard to reject the completed provisional proof before return. In a separate run let the issuer return the real proof, then revoke before the consuming decision. Require the consumer to reject the original operation binding before publishing paused state. Neither run may authorize a guest effect. A transport-only refusal or a pre-observed child cannot establish that the guard survives observation. |

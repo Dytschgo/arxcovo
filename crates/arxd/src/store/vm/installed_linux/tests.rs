@@ -133,29 +133,37 @@ fn boot_intent_codec_round_trips_and_rejects_malformed_inputs() -> Result<()> {
     Ok(())
 }
 
+fn assert_v22_tables_strict_without_rowid(db: &Connection) -> Result<()> {
+    for table in [
+        "installed_linux_enrollments",
+        "installed_linux_vms",
+        "installed_linux_tombstones",
+        "installed_linux_operations",
+        "installed_linux_outbox",
+    ] {
+        let ddl: String = db.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1",
+            [table],
+            |r| r.get(0),
+        )?;
+        assert!(
+            ddl.contains("STRICT, WITHOUT ROWID"),
+            "{table} must be STRICT WITHOUT ROWID"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn v22_schema_strict_without_rowid_indexes_and_check_constraints() -> Result<()> {
     let dir = private_temp();
     let store = VmStore::open(dir.path(), NOW)?;
     store.transact(|db| {
-        assert_eq!(count(db, "PRAGMA user_version", [])?, 23);
-        for table in [
-            "installed_linux_enrollments",
-            "installed_linux_vms",
-            "installed_linux_tombstones",
-            "installed_linux_operations",
-            "installed_linux_outbox",
-        ] {
-            let ddl: String = db.query_row(
-                "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1",
-                [table],
-                |r| r.get(0),
-            )?;
-            assert!(
-                ddl.contains("STRICT, WITHOUT ROWID"),
-                "{table} must be STRICT WITHOUT ROWID"
-            );
-        }
+        assert_eq!(
+            count(db, "PRAGMA user_version", [])?,
+            i64::from(crate::store::vm::VM_SCHEMA_VERSION)
+        );
+        assert_v22_tables_strict_without_rowid(db)?;
         let scope = ensure_enrollment(
             db,
             &EnrollmentInput {
@@ -266,7 +274,10 @@ fn assert_bad_v22_rejected_without_recovery(
     }
     assert!(VmStore::open(dir.path(), NOW).is_err());
     let db = open_raw(&dir.path().join("activity.sqlite3"))?;
-    assert_eq!(count(&db, "PRAGMA user_version", [])?, 23);
+    assert_eq!(
+        count(&db, "PRAGMA user_version", [])?,
+        i64::from(crate::store::vm::VM_SCHEMA_VERSION)
+    );
     let status: i64 = db.query_row(
         "SELECT status FROM activity WHERE id=?1",
         [pending_act],

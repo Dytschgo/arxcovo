@@ -60,6 +60,7 @@ impl SessionManager for SweepManager<'_> {
                 lease: [1; 16],
                 generation: 1,
                 previous_boot: None,
+                cleanup: None,
             },
         );
         assert!(self.pending.replace(Some(writer)).is_none());

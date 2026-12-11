@@ -3,7 +3,7 @@
 
 use super::{
     WriterLink,
-    effect_wire::{Activation, Context, Reply, Sequence, Work},
+    effect_wire::{Activation, Context, Record, Reply, Sequence, Work},
     peer::LivePeer,
     wire, worker,
 };
@@ -20,6 +20,15 @@ pub(in crate::vm::linux_storage) struct Writer {
 }
 
 pub(in super::super) fn pair(scope: ClaimScope, active: Activation) -> (WriterLink, Writer) {
+    pair_for(scope, active, [1; 16], [2; 16])
+}
+
+pub(in super::super) fn pair_for(
+    scope: ClaimScope,
+    active: Activation,
+    supervisor: crate::vm::Id,
+    invocation: crate::vm::Id,
+) -> (WriterLink, Writer) {
     let (socket, helper) = socketpair(
         AddressFamily::UNIX,
         SocketType::SEQPACKET,
@@ -32,8 +41,8 @@ pub(in super::super) fn pair(scope: ClaimScope, active: Activation) -> (WriterLi
         LivePeer::pin(sockopt::socket_peercred(fd).unwrap()).unwrap()
     };
     let request = || wire::Qualification {
-        supervisor: [1; 16],
-        helper: [2; 16],
+        supervisor,
+        helper: invocation,
         scope,
         anchor: DirectoryIdentity {
             mount: 1,
@@ -78,6 +87,20 @@ impl Writer {
         by: Instant,
         mut effect: impl FnMut(Work, Vec<OwnedFd>, Instant) -> Result<Option<Reply>>,
     ) -> Result<()> {
+        self.serve_records(by, |record, fds, by| {
+            if let Some(reply) = effect(record.body, fds, by)? {
+                return Ok(reply);
+            }
+            rustix::net::shutdown(&self.socket, rustix::net::Shutdown::Both)?;
+            Err(crate::vm::linux_storage::native::installed::UNCONFIRMED.into())
+        })
+    }
+
+    fn serve_records(
+        &self,
+        by: Instant,
+        effect: impl FnMut(Record<Work>, Vec<OwnedFd>, Instant) -> Result<Reply>,
+    ) -> Result<()> {
         wire::respond(&self.socket, &self.client, &self.qualification, by, || {
             Ok(())
         })?;
@@ -89,13 +112,7 @@ impl Writer {
                 activation: self.active,
             },
             by,
-            |record, fds, by| {
-                if let Some(reply) = effect(record.body, fds, by)? {
-                    return Ok(reply);
-                }
-                rustix::net::shutdown(&self.socket, rustix::net::Shutdown::Both)?;
-                Err(crate::vm::linux_storage::native::installed::UNCONFIRMED.into())
-            },
+            effect,
         )
     }
 
@@ -167,15 +184,31 @@ pub(in super::super) fn require_provisioner() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::effect_wire::{self, Effect, Record};
+    use super::super::effect_wire::{self, CleanupAuthority, Effect, PreparedStep};
     use super::*;
-    use crate::vm::linux_storage::{
-        clone::writer::ClaimAllocation,
-        native::lease::{GrantFacts, tests::ALLOCATION},
+    use crate::{
+        store::vm::linux_test::{ReleaseOwner, ReleaseRoute, qualification::WriterPin},
+        vm::{
+            Id,
+            linux_preparation::PreparationLeaf,
+            linux_storage::{
+                clone::writer::{ClaimAllocation, Denied},
+                native::{
+                    installed::UNCONFIRMED,
+                    lease::{GrantFacts, tests::ALLOCATION},
+                },
+            },
+        },
     };
+    use anyhow::Context as _;
     use rustix::fs::{self, MemfdFlags, SealFlags};
     use sha2::{Digest, Sha256};
-    use std::{io::Write, os::fd::AsRawFd, time::Duration};
+    use std::{
+        io::Write,
+        os::fd::{AsFd, AsRawFd},
+        sync::mpsc,
+        time::Duration,
+    };
 
     #[test]
     fn invalid_input_carries_neither_a_packet_nor_rights() {
@@ -191,6 +224,7 @@ mod tests {
             lease: [5; 16],
             generation: 1,
             previous_boot: None,
+            cleanup: None,
         };
         let work = || Work {
             effect: Effect::WriteFlat {
@@ -319,6 +353,7 @@ mod tests {
             lease: [5; 16],
             generation: 1,
             previous_boot: None,
+            cleanup: None,
         };
         for fault in ["stale-epoch", "stale-sequence", "too-large", "extra-fds"] {
             let (link, writer) = pair(scope, active);
@@ -368,12 +403,318 @@ mod tests {
                 let descriptor = File::open("/dev/null").unwrap();
                 let mut fds = Vec::new();
                 if fault == "extra-fds" {
-                    use std::os::fd::AsFd;
                     fds.extend([descriptor.as_fd(), descriptor.as_fd()]);
                 }
                 wire::send_rights(&link.socket, &data, &fds, by).unwrap();
                 assert!(server.join().unwrap().is_err());
             });
         }
+    }
+
+    const CLEANUP_SCOPE: ClaimScope = ClaimScope {
+        id: [3; 16],
+        gid: 1002,
+        anchor: [4; 16],
+        baseline_objects: 1,
+        baseline_bytes: 4096,
+    };
+
+    fn cleanup_activation(supervisor: Id, deadline: u64) -> Activation {
+        let cleanup = CleanupAuthority {
+            preparation: [8; 16],
+            journal: [9; 32],
+            allocation: ALLOCATION,
+            scope: CLEANUP_SCOPE.id,
+            anchor: CLEANUP_SCOPE.anchor,
+            challenge: [10; 16],
+            supervisor,
+            deadline,
+            owner: ReleaseOwner {
+                activity: 11,
+                route: ReleaseRoute::Staging,
+                boot: None,
+            },
+            predecessor: WriterPin {
+                helper: [12; 16],
+                boot: [13; 16],
+                binding: [14; 32],
+                epoch: 2,
+                lease: [15; 16],
+                generation: 1,
+            },
+        };
+        Activation {
+            epoch: 2,
+            lease: [16; 16],
+            generation: 2,
+            previous_boot: None,
+            cleanup: Some(cleanup),
+        }
+    }
+
+    fn cleanup_work(active: Activation, effect: Effect) -> Work {
+        Work {
+            effect,
+            allocation: ALLOCATION,
+            owner: Some(active.cleanup.unwrap().owner),
+            prepared: None,
+            grant: GrantFacts {
+                unlinked_bytes: 0,
+                reserved_bytes: 0,
+                live_inodes: 1,
+                peak: ClaimAllocation {
+                    live_objects: 4,
+                    charged_bytes: 8192,
+                },
+                legacy_mounts: [1, 2],
+                backing: [6; 16],
+            },
+        }
+    }
+
+    #[test]
+    fn cleanup_ready_requires_the_enrolled_supervisor() -> Result<()> {
+        for supervisor in [[13; 16], [1; 16]] {
+            let by = Instant::now() + Duration::from_secs(4);
+            let active = cleanup_activation([13; 16], effect_wire::deadline(by)?);
+            std::thread::scope(|threads| -> Result<()> {
+                let (link, writer) = pair_for(CLEANUP_SCOPE, active, supervisor, [2; 16]);
+                let child = threads.spawn(move || {
+                    writer.serve(by, |_, _, _| panic!("READY must dispatch no work"))
+                });
+                qualify(&link, by)?;
+                let ready = link.await_ready(active, by);
+                drop(link);
+                let served = child.join().unwrap();
+                let matches = supervisor == [13; 16];
+                assert_eq!(ready.is_ok(), matches, "READY for {supervisor:?}");
+                assert_eq!(served.is_ok(), matches, "worker for {supervisor:?}");
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn send_cleanup_request(
+        request: impl FnOnce(Activation) -> Activation,
+        effect: Effect,
+        sequence: u64,
+    ) -> Result<()> {
+        let by = Instant::now() + Duration::from_secs(4);
+        let deadline = effect_wire::deadline(by)?;
+        let active = cleanup_activation([1; 16], deadline);
+        std::thread::scope(|threads| {
+            // Drop the socket within this scope even if preparation or send fails.
+            let (link, writer) = pair(CLEANUP_SCOPE, active);
+            let (finished, done) = mpsc::channel();
+            let child = threads.spawn(move || {
+                let refusal = writer.serve(by, |_, _, _| {
+                    panic!("refused cleanup work crossed the native dispatch boundary");
+                });
+                let _ = finished.send(refusal);
+            });
+            connect(&link, active, by).context("cleanup READY")?;
+            let context = Context {
+                qualification: &link.request,
+                activation: request(active),
+            };
+            let needs_input = effect.takes_input();
+            let record = Record {
+                operation: effect.opcode(),
+                sequence,
+                deadline,
+                body: cleanup_work(active, effect),
+            };
+            let packet = context
+                .encode(&record, false)
+                .context("encode cleanup request")?;
+            let input = File::open("/dev/null")?;
+            let fds = [input.as_fd()];
+            wire::send_rights(
+                &link.socket,
+                &packet,
+                if needs_input { &fds } else { &[] },
+                by,
+            )?;
+            let refused = done.recv_timeout(by.saturating_duration_since(Instant::now()));
+            drop(link);
+            child.join().unwrap();
+            let error = refused
+                .context("worker did not refuse the sent cleanup request")?
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<Denied>().map(|denied| &denied.0),
+                Some(&UNCONFIRMED.0)
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn cleanup_encode_failure_after_ready_drains_worker() {
+        let (finished, done) = mpsc::channel();
+        let test = std::thread::spawn(move || {
+            // Sequence 1 fails encoding after READY, before the request is sent.
+            finished
+                .send(send_cleanup_request(
+                    |active| active,
+                    Effect::SyncFlatAbsence,
+                    1,
+                ))
+                .unwrap();
+        });
+        let result = done
+            .recv_timeout(Duration::from_secs(6))
+            .expect("cleanup worker did not drain");
+        test.join().unwrap();
+        assert_eq!(result.unwrap_err().to_string(), "encode cleanup request");
+    }
+
+    #[test]
+    fn cleanup_lease_refuses_ordinary_verbs_and_stale_authority_in_worker_loop() -> Result<()> {
+        for effect in [
+            Effect::StageFlat,
+            Effect::PublishFlat { object: [21; 16] },
+            Effect::WriteFlat {
+                object: [21; 16],
+                length: 1,
+                sha256: [22; 32],
+            },
+            Effect::InspectPreparationRoot,
+            Effect::CreatePreparedSlot,
+            Effect::CreatePreparedLeaf {
+                role: PreparationLeaf::Disk,
+                length: 1,
+                sha256: [23; 32],
+            },
+            Effect::FinishPrepared,
+            Effect::RemovePrepared {
+                step: PreparedStep::Disk,
+            },
+            Effect::SyncPreparedAbsence,
+        ] {
+            send_cleanup_request(|active| active, effect, 2)?;
+        }
+        let stale: [fn(Activation) -> Activation; 5] = [
+            |active| Activation {
+                lease: [24; 16],
+                ..active
+            },
+            |active| Activation {
+                generation: active.generation + 1,
+                ..active
+            },
+            |active| {
+                let mut cleanup = active.cleanup.unwrap();
+                cleanup.predecessor.helper = [25; 16];
+                Activation {
+                    cleanup: Some(cleanup),
+                    ..active
+                }
+            },
+            |active| {
+                let mut cleanup = active.cleanup.unwrap();
+                cleanup.challenge = [26; 16];
+                Activation {
+                    cleanup: Some(cleanup),
+                    ..active
+                }
+            },
+            |active| Activation {
+                cleanup: None,
+                ..active
+            },
+        ];
+        for change in stale {
+            send_cleanup_request(change, Effect::SyncFlatAbsence, 2)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_frame_uses_the_earlier_cutoff() -> Result<()> {
+        use rustix::time::{ClockId, clock_gettime};
+
+        for (cleanup_ms, caller_ms) in [(2_500, 4_500), (4_500, 2_500)] {
+            let start = Instant::now();
+            let by = start + Duration::from_millis(caller_ms);
+            let pinned = effect_wire::deadline(start + Duration::from_millis(cleanup_ms))?;
+            let active = cleanup_activation([1; 16], pinned);
+            std::thread::scope(|threads| -> Result<()> {
+                let (mut link, writer) = pair(CLEANUP_SCOPE, active);
+                let child = threads.spawn(move || -> Result<Vec<u64>> {
+                    let mut deadlines = Vec::new();
+                    writer.serve_records(by, |record, fds, _| {
+                        assert_eq!(record.body.effect, Effect::SyncFlatAbsence);
+                        assert!(fds.is_empty());
+                        deadlines.push(record.deadline);
+                        Ok(Reply::Complete)
+                    })?;
+                    Ok(deadlines)
+                });
+                connect(&link, active, by)?;
+                // Sample in reverse order to bound the caller's rounded wire deadline.
+                let remaining = by.saturating_duration_since(Instant::now());
+                let now = clock_gettime(ClockId::Monotonic);
+                let caller_ceiling = u64::try_from(now.tv_sec)? * 1_000
+                    + u64::try_from(now.tv_nsec)? / 1_000_000
+                    + u64::try_from(remaining.as_millis())?
+                    + 1;
+                let outcome = link.perform(
+                    active,
+                    cleanup_work(active, Effect::SyncFlatAbsence),
+                    None,
+                    by,
+                );
+                drop(link);
+                let deadlines = child.join().unwrap()?;
+                assert_eq!(outcome?, Reply::Complete);
+                let [sent] = deadlines.as_slice() else {
+                    panic!("expected one dispatched cleanup frame, saw {deadlines:?}");
+                };
+                if cleanup_ms < caller_ms {
+                    assert_eq!(*sent, pinned);
+                } else {
+                    assert!(*sent <= caller_ceiling && caller_ceiling < pinned);
+                }
+                Ok(())
+            })?;
+        }
+        assert_expired_cleanup_cutoff_cannot_send()
+    }
+
+    fn assert_expired_cleanup_cutoff_cannot_send() -> Result<()> {
+        let by = Instant::now() + Duration::from_secs(4);
+        let active = cleanup_activation([1; 16], effect_wire::deadline(by)?);
+        std::thread::scope(|threads| -> Result<()> {
+            let (mut link, writer) = pair(CLEANUP_SCOPE, active);
+            let child = threads.spawn(move || {
+                writer.serve(by, |_, _, _| panic!("expired cleanup work was dispatched"))
+            });
+            connect(&link, active, by)?;
+            let expired = cleanup_activation([1; 16], 0);
+            let mut authorized = false;
+            let result = link.perform_guarded(
+                expired,
+                cleanup_work(expired, Effect::SyncFlatAbsence),
+                None,
+                by,
+                || {
+                    authorized = true;
+                    Ok(())
+                },
+            );
+            drop(link);
+            child.join().unwrap()?;
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .downcast_ref::<Denied>()
+                    .map(|denied| &denied.0),
+                Some(&UNCONFIRMED.0)
+            );
+            assert!(!authorized);
+            Ok(())
+        })
     }
 }

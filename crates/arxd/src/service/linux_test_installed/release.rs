@@ -2,6 +2,14 @@
 #![forbid(unsafe_code)]
 
 mod journal;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) use journal::QualificationGuard;
+pub(crate) use journal::QualificationRun;
 #[cfg(test)]
 mod tests;
 

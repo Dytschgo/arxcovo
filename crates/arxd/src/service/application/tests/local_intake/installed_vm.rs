@@ -7,7 +7,9 @@ use crate::{
     service::{
         linux_test_installed::{
             InstalledTestEffects, Preparation, PublicPreimage, qualification_provenance,
-            release::{LH02_SECCOMP_DIGEST, LiveWitnesses, ReceiptKey, ReceiptRecord},
+            release::{
+                LH02_SECCOMP_DIGEST, LiveWitnesses, QualificationRun, ReceiptKey, ReceiptRecord,
+            },
             runtime::{BoxFuture, CloneEffectFailure, LiveBackendPort, QualificationResult},
         },
         linux_test_vm_enrollment::tests::{GID, PRINCIPAL, UID, active_for_peer},
@@ -314,6 +316,7 @@ struct ControlledState {
     /// Qualify through a staged one-use preparation with v2 provenance and an absent public
     /// preimage (`staging::tracked_preparation`).
     tracked: bool,
+    qualification_stage: Option<[u8; 32]>,
 }
 
 #[derive(Clone)]
@@ -371,6 +374,7 @@ impl ControlledEffects {
                 restore_fail: false,
                 enrollment_binding_salt: 1,
                 tracked: false,
+                qualification_stage: None,
             })),
             counters: Arc::new(LiveCounters {
                 writable_media_version: AtomicU64::new(1),
@@ -745,6 +749,32 @@ impl InstalledTestEffects for ControlledEffects {
         Ok(st
             .tracked
             .then(|| staging::tracked_preparation(&st.witnesses)))
+    }
+
+    fn qualification_stage(&self) -> Option<[u8; 32]> {
+        self.state.lock().unwrap().qualification_stage
+    }
+
+    fn qualify_with_run(
+        &self,
+        witnesses: &LiveWitnesses,
+        now: ReleaseClockReading,
+        run: Option<QualificationRun>,
+    ) -> BoxFuture<'_, anyhow::Result<QualificationResult>> {
+        let witnesses = witnesses.clone();
+        Box::pin(async move {
+            match (self.preparation()?, run) {
+                (Some(preparation), Some(run)) => {
+                    let stage = self
+                        .qualification_stage()
+                        .ok_or_else(|| anyhow::anyhow!("qualification stage unavailable"))?;
+                    run.check(preparation, stage, now)?;
+                }
+                (None, None) => {}
+                _ => anyhow::bail!("qualification preparation and run must agree"),
+            }
+            self.qualify(&witnesses, now).await
+        })
     }
 
     fn public_preimage(&self) -> anyhow::Result<Option<PublicPreimage>> {

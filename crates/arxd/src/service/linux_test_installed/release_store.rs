@@ -196,7 +196,7 @@ pub(crate) fn source_revision(commit: &str) -> Result<[u8; 32]> {
 }
 
 /// The fixed private preparation marker, as consumed.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Preparation {
     pub(crate) nonce: [u8; 32],
     pub(crate) transaction_id: [u8; 16],

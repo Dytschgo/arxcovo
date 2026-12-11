@@ -33,13 +33,14 @@ use super::{
 };
 use crate::{
     mcp::vm::linux_test_run::OfflineTestVm,
-    service::linux_test_installed::clock::PairedClock,
+    service::linux_test_installed::{clock::PairedClock, release::QualificationRun},
     store::vm::{
         VmStore,
         installed_linux::{InstalledScope, PreparedCloneCustody},
     },
     vm::{
-        Id, InstalledCreatePlan, linux_installed::StorageSettlement,
+        HostObservation, Id, InstalledCreatePlan, Resources,
+        linux_installed::{CatalogBinding, StorageSettlement},
         linux_storage::clone::enrollment::LiveProvisioning,
     },
 };
@@ -53,6 +54,14 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+struct QualificationRequest {
+    run: QualificationRun,
+    host: HostObservation,
+    resources: Resources,
+    golden: CatalogBinding,
+    recipe: [u8; 32],
+}
 
 /// Host observations only. Store, writer and scope authority stay in custody.
 pub(crate) struct HostStorageProducers {
@@ -222,8 +231,26 @@ impl InstalledStorageCustody {
         Arc::new(Settlement(Arc::downgrade(self)))
     }
 
-    pub(crate) fn probe(&self, bytes: u64, objects: u64) -> Result<()> {
-        self.request(|done| Request::Probe(bytes, objects, done))
+    pub(crate) fn qualify_probe(
+        &self,
+        run: QualificationRun,
+        host: HostObservation,
+        resources: Resources,
+        golden: CatalogBinding,
+        recipe: [u8; 32],
+    ) -> Result<()> {
+        self.request(|done| {
+            Request::Qualify(
+                Box::new(QualificationRequest {
+                    run,
+                    host,
+                    resources,
+                    golden,
+                    recipe,
+                }),
+                done,
+            )
+        })
     }
 
     pub(crate) async fn prepare_clone(

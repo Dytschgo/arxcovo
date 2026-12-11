@@ -210,6 +210,9 @@ impl CleanupLedger for StoreCleanup<'_> {
     fn candidates(&self, journal: [u8; 32], operation: Id) -> Result<Vec<Candidate>, Denied> {
         self.store
             .read_only(|db| {
+                if crate::store::vm::linux_test::qualification::private_operation(db, operation)? {
+                    return Ok(Vec::new());
+                }
                 let item = self
                     .lookup(db, journal)?
                     .map(|(candidate, _)| candidate)
@@ -229,6 +232,13 @@ impl CleanupLedger for StoreCleanup<'_> {
         // together. Confirm all three instead of minting a second cleanup.
         self.store
             .read_only(|db| {
+                ensure!(
+                    !crate::store::vm::linux_test::qualification::private_operation(
+                        db,
+                        target.allocation.operation,
+                    )?,
+                    UNCONFIRMED
+                );
                 let (saved, terminal_owner) =
                     self.lookup(db, target.journal)?.ok_or(UNCONFIRMED)?;
                 ensure!(
@@ -415,6 +425,7 @@ mod tests {
             lease: grant.pin.lease,
             generation: 1,
             previous_boot: None,
+            cleanup: None,
         };
         let epoch = WriterEpoch {
             binding,

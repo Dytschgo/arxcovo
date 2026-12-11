@@ -302,11 +302,6 @@ impl DeploymentFacts for StagedDeployment {
         ))
     }
 
-    fn probe(&self) -> Result<()> {
-        let (_, _, bytes, objects) = self.stage.storage();
-        self.storage.probe(bytes, objects)
-    }
-
     /// The staged sealed Ubuntu golden, published through `seal_template` and bound only when
     /// the sealed build reads back with exactly these disk and VARS digests.
     fn publication(&self) -> Result<Option<GoldenPublication>> {

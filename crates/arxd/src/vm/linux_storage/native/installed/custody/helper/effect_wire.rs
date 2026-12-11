@@ -20,12 +20,13 @@ use rustix::{
     time::{ClockId, clock_gettime},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use std::{
     os::fd::{AsFd, OwnedFd},
     time::{Duration, Instant},
 };
 
-const HEADER: usize = 176;
+const HEADER: usize = 208;
 const TAG: &[u8; 8] = b"ARXWFX01";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -35,6 +36,23 @@ pub(in crate::vm::linux_storage) struct Activation {
     pub(in crate::vm::linux_storage) lease: Id,
     pub(in crate::vm::linux_storage) generation: u64,
     pub(in crate::vm::linux_storage) previous_boot: Option<Id>,
+    pub(in crate::vm::linux_storage) cleanup: Option<CleanupAuthority>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::vm::linux_storage) struct CleanupAuthority {
+    pub(in crate::vm::linux_storage) preparation: Id,
+    pub(in crate::vm::linux_storage) predecessor:
+        crate::store::vm::linux_test::qualification::WriterPin,
+    pub(in crate::vm::linux_storage) journal: [u8; 32],
+    pub(in crate::vm::linux_storage) allocation: Allocation,
+    pub(in crate::vm::linux_storage) scope: Id,
+    pub(in crate::vm::linux_storage) anchor: Id,
+    pub(in crate::vm::linux_storage) challenge: Id,
+    pub(in crate::vm::linux_storage) supervisor: Id,
+    pub(in crate::vm::linux_storage) deadline: u64,
+    pub(in crate::vm::linux_storage) owner: ReleaseOwner,
 }
 
 impl Activation {
@@ -46,6 +64,32 @@ impl Activation {
                 && self.previous_boot != Some([0; 16]),
             UNCONFIRMED
         );
+        if let Some(cleanup) = self.cleanup {
+            ensure!(
+                self.previous_boot.is_none()
+                    && self.epoch == cleanup.predecessor.epoch
+                    && self.lease != cleanup.predecessor.lease
+                    && self.generation > cleanup.predecessor.generation
+                    && cleanup.predecessor.helper != [0; 16]
+                    && cleanup.predecessor.boot != [0; 16]
+                    && cleanup.predecessor.binding != [0; 32]
+                    && cleanup.predecessor.lease != [0; 16]
+                    && cleanup.journal != [0; 32]
+                    && ![
+                        cleanup.preparation,
+                        cleanup.scope,
+                        cleanup.anchor,
+                        cleanup.challenge,
+                        cleanup.supervisor
+                    ]
+                    .contains(&[0; 16])
+                    && cleanup.owner.route == crate::store::vm::linux_test::ReleaseRoute::Staging
+                    && cleanup.owner.activity > 0
+                    && cleanup.owner.boot.is_none()
+                    && cleanup.deadline > monotonic_ms()?,
+                UNCONFIRMED
+            );
+        }
         Ok(())
     }
 }
@@ -73,6 +117,9 @@ pub(in crate::vm::linux_storage) enum Effect {
         sha256: [u8; 32],
     },
     InspectFlat,
+    InspectProbe {
+        check: ProbeCheck,
+    },
     RemoveFlat {
         object: Id,
     },
@@ -91,6 +138,22 @@ pub(in crate::vm::linux_storage) enum Effect {
     FinishPrepared,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(in crate::vm::linux_storage) enum ProbeCheck {
+    Admission { bytes: u64, objects: u64 },
+    Baseline { bytes: u64, oversized: u64 },
+    Observation,
+}
+
+pub(in crate::vm::linux_storage) const UNASSIGNED: Allocation = Allocation {
+    operation: [0; 16],
+    generation: [0; 16],
+    activity: 0,
+    vars: [0; 16],
+    key: [0; 16],
+};
+
 impl Effect {
     pub(in crate::vm::linux_storage) fn is_preparation(&self) -> bool {
         matches!(
@@ -107,7 +170,7 @@ impl Effect {
             Self::StageFlat => 1,
             Self::PublishFlat { .. } => 2,
             Self::WriteFlat { .. } => 3,
-            Self::InspectFlat => 4,
+            Self::InspectFlat | Self::InspectProbe { .. } => 4,
             Self::RemoveFlat { .. } => 5,
             Self::SyncFlatAbsence => 6,
             Self::RemovePrepared { .. } => 7,
@@ -136,7 +199,12 @@ impl Effect {
                 | Self::SyncPreparedAbsence
         );
         ensure!(
-            if activation.previous_boot.is_some() {
+            if activation.cleanup.is_some() {
+                matches!(
+                    self,
+                    Self::InspectFlat | Self::RemoveFlat { .. } | Self::SyncFlatAbsence
+                )
+            } else if activation.previous_boot.is_some() {
                 recovery
             } else {
                 !matches!(self, Self::SyncFlatAbsence)
@@ -169,6 +237,13 @@ impl Effect {
         match (self, reply) {
             (Self::StageFlat, Reply::Staged { object }) => *object != [0; 16],
             (Self::InspectFlat, Reply::Flat { object, .. }) => *object != Some([0; 16]),
+            (
+                Self::InspectProbe {
+                    check: ProbeCheck::Admission { .. },
+                },
+                Reply::Complete,
+            ) => true,
+            (Self::InspectProbe { .. }, Reply::Flat { object, .. }) => *object != Some([0; 16]),
             (
                 Self::PublishFlat { .. }
                 | Self::WriteFlat { .. }
@@ -221,6 +296,23 @@ pub(in crate::vm::linux_storage) struct Work {
     pub(in crate::vm::linux_storage) grant: GrantFacts,
     pub(in crate::vm::linux_storage) owner: Option<ReleaseOwner>,
     pub(in crate::vm::linux_storage) prepared: Option<PreparedReadback>,
+}
+
+impl Work {
+    pub(super) fn assignment(&self) -> Result<Option<Allocation>> {
+        if matches!(
+            self.effect,
+            Effect::InspectProbe {
+                check: ProbeCheck::Admission { .. }
+            }
+        ) {
+            ensure!(self.allocation == UNASSIGNED, UNCONFIRMED);
+            Ok(None)
+        } else {
+            ensure!(self.allocation != UNASSIGNED, UNCONFIRMED);
+            Ok(Some(self.allocation))
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -321,6 +413,16 @@ impl Context<'_> {
         if let Some(previous) = self.activation.previous_boot {
             head[156..172].copy_from_slice(&previous);
         }
+        if let Some(cleanup) = self.activation.cleanup {
+            ensure!(
+                cleanup.scope == self.qualification.scope.id
+                    && cleanup.supervisor == self.qualification.supervisor
+                    && cleanup.predecessor.helper != self.qualification.helper
+                    && (deadline == 0 || deadline <= cleanup.deadline),
+                UNCONFIRMED
+            );
+            head[176..208].copy_from_slice(&Sha256::digest(serde_json::to_vec(&cleanup)?));
+        }
         Ok(head)
     }
 
@@ -389,7 +491,7 @@ impl Context<'_> {
     }
 }
 
-pub(super) fn deadline(by: Instant) -> Result<u64> {
+pub(in super::super) fn deadline(by: Instant) -> Result<u64> {
     // Sample the wire clock first. Time spent between samples shortens the lease.
     encode_deadline(by, monotonic_ms()?, Instant::now())
 }
@@ -439,6 +541,13 @@ mod tests {
         assert_eq!(encode(0).unwrap(), 1100);
         assert_eq!(encode(60).unwrap(), 1040);
         assert!(encode(100).is_err());
+
+        let by = start + Duration::from_micros(1_500_600);
+        let encode = |wire_now, sample| {
+            encode_deadline(by, wire_now, start + Duration::from_micros(sample)).unwrap()
+        };
+        assert_eq!(encode(1000, 1_000_800), 1499);
+        assert_eq!(encode(1001, 1_001_200), 1500);
     }
 
     #[test]
@@ -486,6 +595,7 @@ mod tests {
             lease: [7; 16],
             generation: 8,
             previous_boot: Some([9; 16]),
+            cleanup: None,
         };
         let context = Context {
             qualification: &qualification,

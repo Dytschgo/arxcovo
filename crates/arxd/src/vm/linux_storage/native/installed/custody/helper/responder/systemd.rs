@@ -55,6 +55,7 @@ pub(super) struct Unit {
     pub(super) pid: Option<Pid>,
     pub(super) invocation: Id,
     cgroup: String,
+    pub(super) job: Option<u32>,
     supervisor: bool,
 }
 
@@ -73,7 +74,30 @@ impl Unit {
     }
 
     pub(super) fn inactive(&self) -> bool {
-        self.active == "inactive" && self.pid.is_none() && self.cgroup.is_empty()
+        self.active == "inactive" && self.drained()
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.active == "failed"
+    }
+
+    pub(super) fn failed_drained(&self, authenticated: Id) -> bool {
+        self.failed()
+            && self.drained()
+            && authenticated != [0; 16]
+            && self.invocation == authenticated
+    }
+
+    fn drained(&self) -> bool {
+        self.pid.is_none() && self.cgroup.is_empty() && self.job.is_none()
+    }
+
+    pub(super) fn has_cgroup(&self) -> bool {
+        !self.cgroup.is_empty()
+    }
+
+    pub(super) fn supported_drain_state(&self) -> bool {
+        matches!(self.active.as_str(), "active" | "failed" | "inactive")
     }
 
     pub(super) fn open_cgroup(&self) -> Result<OwnedFd> {
@@ -148,6 +172,14 @@ fn parse_unit(bytes: &[u8], name: &str) -> Result<Unit> {
     let pid: i32 = field("MainPID").ok_or(UNCONFIRMED)?.parse()?;
     let cgroup = field("ControlGroup").ok_or(UNCONFIRMED)?.to_owned();
     let active = field("ActiveState").ok_or(UNCONFIRMED)?.to_owned();
+    let job = match field("Job").ok_or(UNCONFIRMED)? {
+        "" => None,
+        value => {
+            let id = value.parse()?;
+            ensure!(id > 0, UNCONFIRMED);
+            Some(id)
+        }
+    };
     let mut invocation = [0; 16];
     let inv = field("InvocationID").ok_or(UNCONFIRMED)?;
     if !inv.is_empty() {
@@ -167,17 +199,23 @@ fn parse_unit(bytes: &[u8], name: &str) -> Result<Unit> {
         pid: Pid::from_raw(pid),
         invocation,
         cgroup,
+        job,
         supervisor,
     })
 }
 
 pub(super) fn stop(name: &str, by: Instant) -> Result<()> {
-    writer_manager_systemctl(WriterManagerJob::Stop, name, by)?;
+    request_stop(name, by)?;
     let stopped = unit(name, by)?;
     ensure!(
         stopped.active == "inactive" && stopped.pid.is_none(),
         UNCONFIRMED
     );
+    Ok(())
+}
+
+pub(super) fn request_stop(name: &str, by: Instant) -> Result<()> {
+    writer_manager_systemctl(WriterManagerJob::Stop, name, by)?;
     Ok(())
 }
 
@@ -191,7 +229,7 @@ mod tests {
         "LoadState=loaded\nActiveState=active\nMainPID=338\n",
         "ControlGroup=/system.slice/arxcovo-linux-test-writer-28327.service\n",
         "InvocationID=76dd95ad62794242a12a8cf3ba65cd11\n",
-        "KillMode=control-group\nRestart=no\n"
+        "KillMode=control-group\nRestart=no\nJob=\n"
     );
 
     #[test]
@@ -200,7 +238,7 @@ mod tests {
             let snapshot = format!(
                 "Id=arxd.service\nLoadState=loaded\nActiveState={state}\nMainPID=338\n\
                  ControlGroup=/system.slice/arxd.service\nInvocationID=76dd95ad62794242a12a8cf3ba65cd11\n\
-                 KillMode=mixed\nDelegateSubgroup=supervisor\n"
+                 KillMode=mixed\nDelegateSubgroup=supervisor\nJob=\n"
             );
             let service = parse_unit(snapshot.as_bytes(), SERVICE_UNIT).unwrap();
             assert_eq!(
@@ -238,5 +276,40 @@ mod tests {
             assert!(parse_unit(LIVE.replace(from, to).as_bytes(), NAME).is_err());
         }
         assert!(parse_unit(format!("{LIVE}MainPID=338\n").as_bytes(), NAME).is_err());
+    }
+
+    #[test]
+    fn failed_writer_needs_the_exact_drained_readback_and_authenticated_invocation() {
+        let failed = LIVE
+            .replace("ActiveState=active", "ActiveState=failed")
+            .replace("MainPID=338", "MainPID=0")
+            .replace(
+                "ControlGroup=/system.slice/arxcovo-linux-test-writer-28327.service",
+                "ControlGroup=",
+            );
+        let invocation: Id = hex::decode("76dd95ad62794242a12a8cf3ba65cd11")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let readback = parse_unit(failed.as_bytes(), NAME).unwrap();
+        assert!(readback.failed_drained(invocation));
+        assert!(!readback.failed_drained([8; 16]));
+        for (from, to) in [
+            ("Job=\n", "Job=91\n"),
+            ("Job=\n", ""),
+            ("Job=\n", "Job=\nJob=\n"),
+            ("MainPID=0", "MainPID=338"),
+            (
+                "ControlGroup=\n",
+                "ControlGroup=/system.slice/arxcovo-linux-test-writer-28327.service\n",
+            ),
+            ("Restart=no", "Restart=always"),
+            ("ActiveState=failed", "ActiveState=activating"),
+        ] {
+            assert!(
+                !parse_unit(failed.replace(from, to).as_bytes(), NAME)
+                    .is_ok_and(|unit| unit.failed_drained(invocation))
+            );
+        }
     }
 }

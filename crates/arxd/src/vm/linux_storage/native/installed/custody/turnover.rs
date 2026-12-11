@@ -34,6 +34,14 @@ impl<T> SessionSlot<T> {
         Ok(&mut self.current.as_mut().ok_or(UNCONFIRMED)?.1)
     }
 
+    pub(super) fn current(&self) -> Result<&T> {
+        ensure!(!self.uncertain, UNCONFIRMED);
+        self.current
+            .as_ref()
+            .map(|(_, link)| link)
+            .ok_or_else(|| UNCONFIRMED.into())
+    }
+
     /// Hold this mutable session exclusion before taking any store lock.
     /// The lease publisher must repeat the open-attempt check in its atomic
     /// epoch transaction. The first activation is restart reconciliation.

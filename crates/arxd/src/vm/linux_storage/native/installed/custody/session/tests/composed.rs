@@ -91,6 +91,7 @@ fn setup(f: &Fixture) -> (Session, CheckpointJournal, [u8; 16]) {
         lease: [7; 16],
         generation: 1,
         previous_boot: None,
+        cleanup: None,
     };
     let work = Work {
         effect: Effect::InspectPreparationRoot,

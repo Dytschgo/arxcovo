@@ -89,6 +89,7 @@ pub(super) fn readback(
     tx: &Connection,
     challenge: NonzeroHex<32>,
     transaction: NonzeroHex<16>,
+    published: bool,
 ) -> Result<Readback> {
     let mut reply = Readback {
         challenge,
@@ -119,6 +120,9 @@ pub(super) fn readback(
     reply.candidate_digest = NonzeroHex::from_bytes(candidate);
     reply.service_invocation_id = NonzeroHex::from_bytes(invocation);
     reply.host_boot_id = NonzeroHex::from_bytes(boot);
+    if !published {
+        return Ok(reply);
+    }
     let mut stmt = tx.prepare(
         "SELECT key,receipt_id,expires_utc_ms,expires_monotonic_ms FROM release_receipt_v2
          WHERE preparation_nonce=?1 ORDER BY key LIMIT 3",

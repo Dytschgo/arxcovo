@@ -46,6 +46,92 @@ fn clk() -> ClockReading {
         monotonic_ms: NOW_MONO,
     }
 }
+
+#[test]
+fn qualification_capability_expires_with_either_clock_and_cannot_reload_a_spend() -> Result<()> {
+    use crate::service::linux_test_installed::release_store::Preparation;
+    let dir = private_temp();
+    let gate = Arc::new(ReleaseGate::open(dir.path())?);
+    let selection = Arc::new(InstalledLinuxSelection::default());
+    let inc = selection.snapshot().incarnation;
+    let p = Preparation {
+        nonce: [1; 32],
+        transaction_id: [2; 16],
+        deployment_id: [3; 16],
+        release_digest: [4; 32],
+        candidate_digest: [5; 32],
+        invocation_id: [6; 16],
+        boot_id: [7; 16],
+        deadline_utc_ms: i64::try_from(EXP_UTC)?,
+        deadline_monotonic_ms: i64::try_from(EXP_MONO)?,
+    };
+    let stage = [8; 32];
+    let run = gate.reserve_preparation(&selection, p, stage, inc, clk())?;
+    let live = run.lifetime();
+    drop(run.hold(clk())?);
+    assert!(
+        gate.reserve_preparation(&selection, p, stage, inc, clk())
+            .is_err()
+    );
+    assert!(run.check(p, [9; 32], clk()).is_err());
+    for substituted in [
+        Preparation {
+            nonce: [10; 32],
+            ..p
+        },
+        Preparation {
+            transaction_id: [10; 16],
+            ..p
+        },
+        Preparation {
+            deployment_id: [10; 16],
+            ..p
+        },
+        Preparation {
+            release_digest: [10; 32],
+            ..p
+        },
+        Preparation {
+            candidate_digest: [10; 32],
+            ..p
+        },
+        Preparation {
+            invocation_id: [10; 16],
+            ..p
+        },
+        Preparation {
+            boot_id: [10; 16],
+            ..p
+        },
+    ] {
+        assert!(run.check(substituted, stage, clk()).is_err());
+    }
+    assert!(
+        run.hold(ClockReading {
+            utc_ms: EXP_UTC,
+            ..clk()
+        })
+        .is_err()
+    );
+    assert!(
+        run.hold(ClockReading {
+            monotonic_ms: EXP_MONO,
+            ..clk()
+        })
+        .is_err()
+    );
+    drop(live);
+    assert!(run.hold(clk()).is_err());
+    drop(run);
+    drop(gate);
+    let reopened = Arc::new(ReleaseGate::open(dir.path())?);
+    assert!(
+        reopened
+            .reserve_preparation(&selection, p, stage, inc, clk())
+            .is_err()
+    );
+    Ok(())
+}
 fn smp(w: &LiveWitnesses) -> WitnessSample {
     WitnessSample {
         witnesses: w.clone(),
@@ -793,6 +879,14 @@ fn recovery_readback_is_signed_challenge_bound_single_use_and_read_only() -> Res
 
     let inc = qok(&gate, &sel, 0, (&r2, &r3), &w)?;
     let raw = track(dir.path(), &r2, &r3)?;
+    raw.execute("UPDATE release_qualification SET state='publishing'", [])?;
+    let interrupted = gate.readback(&req(&k, 0xBF, 30_000), &w, clk())?;
+    assert_eq!(interrupted.phase, ReadbackPhase::Reserved);
+    assert_eq!(
+        (interrupted.lh02_receipt_id, interrupted.lh03_receipt_id),
+        (None, None)
+    );
+    raw.execute("UPDATE release_qualification SET state='published'", [])?;
     let before = db_snapshot(&raw)?;
     let request = req(&k, 0xC1, 30_000);
     let got = gate.readback(&request, &w, clk())?;
