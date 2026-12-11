@@ -1,4 +1,52 @@
-# Docs Batch 48 — exact main `3d393637` (2026-12-11)
+# Docs Batch 49 — exact main `f57df46b` (2026-12-11)
+
+This docs-only batch records merged PRs [#874](https://github.com/Dytschgo/arxcovo/pull/874) (`1f128974`), [#875](https://github.com/Dytschgo/arxcovo/pull/875) (`01a9bb72`), [#876](https://github.com/Dytschgo/arxcovo/pull/876) (`cbb3abc8`), [#878](https://github.com/Dytschgo/arxcovo/pull/878) (`2dfc461b`) and [#877](https://github.com/Dytschgo/arxcovo/pull/877) (`f57df46b`), in exact main merge order. Latest merged PR is [#877](https://github.com/Dytschgo/arxcovo/pull/877) (`f57df46b1ea3e718d2d2b0022401859b81ae8f6b`).
+
+| PR / change | Scope and outcome | Builder / independent review |
+| --- | --- | --- |
+| [#874](https://github.com/Dytschgo/arxcovo/pull/874) `1f128974` | Docs Batch 48 merged. | Docs coordinator; separate delta PASS. |
+| [#876](https://github.com/Dytschgo/arxcovo/pull/876) `cbb3abc8` | D1 ADR 0100 amendment: private preparation-keyed LH-03 qualification reservation and minimal same-scope reuse refusal. Same-scope requalification is a ROADMAP v1 limitation. The three-fix limit was reached; ADRs are excluded from the standing exception. Owner chose one fresh Astra author limited to two findings. Final independent delta PASS; two category-(b) notes were unchanged generic readback/turnover wording. | Codex `gpt-6.2-astra` high, default author for the scoped final amendment / separate independent delta PASS (final independent review). |
+| [#875](https://github.com/Dytschgo/arxcovo/pull/875) `01a9bb72` | Step 3c-3 scoped implementation: V23 grant table; `StorageTx`/`SupervisorJournal` with fixture-only bind; readbacks; `ProbeCustody::stamp`; and offline clone settlement. Production LH-03 reservation and installed-create Tx 1/2 remain deferred. R1 found three exact defects: the V23 fixture constant remained 22; disposal selected Slot before leaves and could not resume a leaf; and a lost sweep reply ended the custody worker before an in-process retry. The one standing-exception attempt for this Step 3c-3 slice failed at `settlement.rs:227` (`E0277`, `Refusal` not `StdError`); no chaining followed. Owner-approved Option A was one narrow two-line fixture continuation (`settlement.rs:200`, `:227`), whose delta passed. Hosted run [48803716753](https://github.com/Dytschgo/arxcovo/actions/runs/48803716753): Ubuntu Nextest 3,548 passed, 0 failed, 43 skipped; Windows lib shards 1,498 + 1,458; macOS 2,863 passed, 10 skipped. The local Windows lib run was blocked three times by the 16 GiB RAM guard, so hosted Windows CI is the lib evidence. Production Linux behavior **unverified on real hardware**. | Codex `gpt-6.2-sol` high, default builder; independent Sol R1 found 3 exact defects; standing-exception attempt failed; owner-approved fixture continuation; separate delta PASS. Hosted run counts were recorded in the coordinator evidence log. |
+| [#878](https://github.com/Dytschgo/arxcovo/pull/878) `2dfc461b` | ADR 0100 clarification: fenced predecessor; V24 invocation and grant-lease pin; `Job=` readback; flock inheritance; submitter/job/unit state table; and R1 failed-unit readback. After fixes 1–3, the third delta failed on the failed-unit `systemctl stop` no-op. The owner then approved R1. The fresh scoped author’s R1 update passed the independent delta, including the 80-state table. Systemd runtime paths **unverified on real hardware**. | Codex `gpt-6.2-astra` high, default scoped author / separate Codex `gpt-6.2-sol` high, default delta4 PASS (independent 80-state delta review). |
+| [#877](https://github.com/Dytschgo/arxcovo/pull/877) `f57df46b` | ADR 0101 limited-root service handshake (D2). Owner approved the installing owner’s account for all workloads, with only `arxd.service` as limited root and no extra host accounts; root ACL enrollment `0440`, an owner-connectable socket in a root-owned directory, and `SO_PEERCRED`/pidfd/systemd peer facts. Fixes 1–3 closed the six blockers. Astra security sec4 passed; Sol sol4 identified two acceptance gaps. Owner-approved Q1 allowed one scoped fresh author for those two gaps, followed by final Astra security and Sol delta PASS reviews. The scoped unfreeze, B1 root launch attestor, M1 actor placement and S1 `CAP_SETPCAP` were approved; B2 and the rejected options remain rejected. Final independent Astra security review and Sol delta both PASS. Hosted Arch guest acceptance remains **unverified — pending owner runner decision**; installed behavior **unverified on real hardware**. | Codex `gpt-6.2-astra` high, default author / separate independent Astra security PASS (separate security review) and Codex `gpt-6.2-sol` high, default delta PASS (separate delta review). |
+
+### Owner decisions recorded (2026-12-11)
+
+- **Step 0 cross-UID sudo CI job: NO.**
+- **D1 / ADR 0100:** approve Option A, a private preparation-keyed LH-03 qualification reservation plus minimal scope-reuse refusal. Same-scope requalification is a ROADMAP v1 limitation.
+- **#875:** approve Option A, one narrow two-line fixture continuation. The standing-exception attempt was used once on #875 and failed; its outcome is recorded above. No chained attempt.
+- **#876:** approve one fresh Astra author limited to two findings; ADR changes remain outside the standing exception.
+- **D2 / ADR 0101:** approve Option 1: the installing owner’s own user runs all workloads; only `arxd.service` runs as limited root; no extra accounts. This covers root ACL enrollment `0440`, the socket in a root-owned owner-connectable directory, and `SO_PEERCRED`/pidfd/systemd peer facts. Option 2 (owner-UID service) was rejected and recorded in ROADMAP.
+- **ADR 0101 narrow unfreeze (A):** approve the exact exception below, with use-time validity check only:
+
+  | File | Field or function | Base lines | Permitted change |
+  | --- | --- | --- | --- |
+  | `native/scope.rs` | `KernelScopeObserver::pidfds` | 78 | Hold original process handles and the protected evidence source. |
+  | `native/scope.rs` | `KernelScopeObserver::open_installed` | 82–88 | Select the installed evidence source. |
+  | `native/scope.rs` | `KernelScopeObserver::open_for_test` | 96 only | Adapt the test-only constructor call. |
+  | `native/scope.rs` | `KernelScopeObserver::open_with` | 98–104, 124–125, 132–145 | Wire the protected source and socket-bound handle. Preserve enrollment, ancestry, runtime and distinct-process checks. |
+  | `native/scope.rs` | `<KernelScopeObserver as ScopeObserver>::observe_live_scope` | 175–212 | Observe the peer, preserve self observations and identity comparisons, and recheck the grant at return. |
+  | `native.rs` | `InstalledIssuer::open_installed` | 68–69 | Connect the two peers and wire their protected evidence into the observer. |
+  | `native/installed.rs` | `Channel` | 60–63 | A. Hold the original endpoints, generation and validity source. |
+  | `native/installed.rs` | `ServiceAuthority::connect` | 72–85 | A. Bind that source to the distinct sockets and start kernel sender checks. |
+  | `native/installed.rs` | `ServiceAuthority::exchange` | 87–110 | A. Enforce sender, original cutoff and use-time validity on both replies. |
+  | `native.rs` | `InstalledIssuer::child` | 149–160 | A. Bracket the full child witness and check the same guard at return. |
+
+- **B1:** approve a small root launch attestor. B2 was not approved.
+- **M1:** approve the actor running inside `arxd.service`’s unit sub-cgroup as the owner; keep the sandbox and add no capabilities. M2, M3 and M4 were rejected.
+- **S1:** approve adding `CAP_SETPCAP` to the service bounding set (`0x1c1`) solely to empty the actor’s capability sets. S2 and S3 were rejected.
+- **#878 R1:** approve treating failed + `MainPID=0` + empty cgroup + empty Job (lock held, Restart off) as inactive. R2 (`reset-failed`) and R3 (reboot-only) were rejected.
+- **#877 Q1:** approve one scoped fresh author for the two acceptance gaps; no chaining.
+
+### Linux First-Boot status and constraints
+
+The Linux path is ADR 0100 3c-1 → 3c-2 ∥ 3c-3 → 3d → 3e → Step 4 → 5 → 6 → Sentinel LH-07/08. D1’s builder resumed on main for the LH-03 reservation, with a draft PR first. D2’s builder started D2-1 (service profile and listener). Each is a separate Codex `gpt-6.2-sol` high builder at default speed. No milestone acceptance is claimed. Sentinel is untouched. Linux runtime is **unverified on real hardware**.
+
+ADR 0101’s hosted pre-Step-3e Arch-guest acceptance assumes a 16-vCPU / 64 GB GitHub larger runner. It is **not provisioned and not owner-approved**; nothing uses or requires it. Owner options remain pending: (A) paid runner, (B) manual run on owner hardware, or (C) leave unverified until hardware. The affected rows are **unverified — pending owner runner decision**.
+
+Main CI run `48806229079` was cancelled because the macOS runner never started; a rerun of the failed jobs went green. The #875 hosted Windows CI above supplies its lib evidence after three local runs were blocked by the RAM guard.
+
+## Docs Batch 48 — exact main `3d393637` (2026-12-11)
 
 This docs-only batch records merged PR [#872](https://github.com/Dytschgo/arxcovo/pull/872) (`bd64e1954d50d713a4b352bc9560aceb566bd1b8`), the Step 3c-1 Option B decision and merged Step 3c-1 PR [#873](https://github.com/Dytschgo/arxcovo/pull/873) (`3d3936374ce63aec24cbf0548f21ddd3bc406ebb`). Latest merged PR is [#873](https://github.com/Dytschgo/arxcovo/pull/873).
 
