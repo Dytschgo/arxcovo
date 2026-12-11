@@ -594,6 +594,11 @@ fn real_grant_acquisition_holds_admission_and_leaves_store_available_to_both_pee
             health: service.slot.current_mut()?.health(),
         };
         assert_eq!(active.stamp()?.lease, session.activation.lease);
+        store.transact(|db| {
+            db.execute("UPDATE linux_test_writer_v1 SET epoch=epoch+1", [])?;
+            Ok(())
+        })?;
+        assert!(active.stamp().is_err());
         service.slot.retire(|link| manager.drain(link, deadline()))
     })
 }

@@ -16,7 +16,7 @@ use crate::{
         linux_test_admission::{
             Disposition,
             native::{
-                ledger::GuestLedger,
+                ledger::{AttemptPhase, AttemptTransition, GuestLedger},
                 tests::{
                     WRITER_BINDING_1, close_unlaunched, make_authority, sample_reserve,
                     seed_origin, seed_writer,
@@ -106,6 +106,18 @@ fn flat_intent_requires_the_designated_owner_and_committed_identified_object() -
     candidate.facts.live_inodes = held.scope.baseline_objects;
     let lease = candidate.pin.lease;
     journal.grant(StorageTx::open(), &a, candidate)?;
+    let mut foreign = a;
+    foreign.scope.baseline_bytes += 1;
+    foreign.limits.bytes += 1;
+    let other = candidate_for_other_lease(foreign, 55, 2);
+    let other = GrantCandidate {
+        pin: LeasePin {
+            assignment: foreign,
+            ..other.pin
+        },
+        ..other
+    };
+    assert!(journal.grant(StorageTx::open(), &foreign, other).is_err());
     let initial = journal.released(StorageTx::open(), lease)?;
     assert!(matches!(initial.worker, WorkerRelease::NeverLaunched));
     assert!(initial.owner.is_none());
@@ -159,9 +171,15 @@ fn candidate_for_other_lease(base: Assignment, lease: u8, generation: u64) -> Gr
 
 #[test]
 fn run_release_requires_exact_closed_attempt_and_obeys_owner_order() -> Result<()> {
-    for terminal in [None, Some(Disposition::Released), Some(Disposition::Dirty)] {
+    let now = crate::vm::linux_test_admission::native::tests::NOW_MS + 1_000;
+    for terminal in [
+        None,
+        Some(Disposition::Released),
+        Some(Disposition::Dirty),
+        Some(Disposition::Quarantined),
+    ] {
         let dir = private_temp();
-        let store = VmStore::open(dir.path(), NOW)?;
+        let store = VmStore::open(dir.path(), now)?;
         let guest = GuestLedger::open_private(&store).unwrap();
         let auth = make_authority(1, WRITER_BINDING_1);
         seed_writer(&store, 1, WRITER_BINDING_1);
@@ -191,38 +209,79 @@ fn run_release_requires_exact_closed_attempt_and_obeys_owner_order() -> Result<(
         assert!(journal.released(StorageTx::open(), lease).is_err());
         let attempt = guest.reserve(&req, &auth).unwrap();
         assert!(journal.released(StorageTx::open(), lease).is_err());
+        let rollback = store.transact(|db| -> Result<()> {
+            let recovery = activity(db, "arxd", vm, Action::Recover, now)?;
+            linux_test::record_release(db, a.scope.id, boot, recovery)?;
+            assert!(journal.released(StorageTx::within(db), lease).is_err());
+            Err(UNCONFIRMED.into())
+        });
+        assert!(rollback.unwrap_err().downcast_ref::<Denied>().is_some());
+        if terminal == Some(Disposition::Quarantined) {
+            let q = guest
+                .transition(
+                    attempt.installation,
+                    attempt.operation_id(),
+                    attempt.revision,
+                    &auth,
+                    AttemptTransition::Quarantine(vec![1]),
+                )
+                .unwrap();
+            assert_eq!(q.phase, AttemptPhase::Quarantined);
+            assert!(journal.released(StorageTx::open(), lease).is_err());
+            continue;
+        }
         close_unlaunched(&guest, &auth, attempt, terminal);
         // A closed attempt proves the worker state. It still needs an owner.
         assert!(journal.released(StorageTx::open(), lease).is_err());
         let read = || journal.released(StorageTx::open(), lease);
         store.transact(|db| {
             let tx = StorageTx::within(db);
-            let recovery = activity(db, principal, vm, Action::Recover, NOW)?;
+            let recovery = activity(db, "arxd", vm, Action::Recover, now)?;
             db.execute("UPDATE vm_instances SET state=3,cleanup_id=?1 WHERE id=?2", params![recovery, vm])?;
             let expected = ReleaseOwner { activity: recovery, route: ReleaseRoute::Recovery, boot: Some(boot) };
             assert_eq!(journal.released(tx, lease)?.owner, Some(expected));
+            linux_test::record_release(db, a.scope.id, boot, recovery)?;
+            db.execute("UPDATE vm_instances SET state=1,cleanup_id=NULL WHERE id=?1", [vm])?;
+            assert_eq!(journal.released(tx, lease)?.owner, Some(expected));
+            // Reset the recorded-owner fixture to exercise the independent Stop path.
+            db.execute("UPDATE linux_test_run_v1 SET release_owner=NULL WHERE scope_id=?1", [a.scope.id])?;
+            // The pending Start must finish before the VM can own a Stop.
+            crate::store::vm::finish(db, boot.request.activity, crate::vm::Status::Succeeded, now, None)?;
+            db.execute("UPDATE vm_operations SET status=1 WHERE activity_id=?1", [boot.request.activity])?;
             db.execute("UPDATE vm_instances SET state=2,cleanup_id=NULL WHERE id=?1", [vm])?;
-            let stop = activity(db, principal, vm, Action::Stop, NOW)?;
+            let stop = activity(db, principal, vm, Action::Stop, now)?;
             db.execute(
                 "INSERT INTO vm_operations (principal,request_key,operation_id,vm,action,activity_id,valid_through_ms,status,binding_kind,subject_id)
                  VALUES (?1,?2,?3,?4,4,?5,?6,0,'vm',?4)",
-                params![principal, [57_u8;16], [58_u8;16], vm, stop, NOW + 1000],
+                params![principal, [57_u8;16], [58_u8;16], vm, stop, now + 1_000],
             )?;
+            assert!(activity(db, principal, vm, Action::Stop, now).is_err());
             let expected = ReleaseOwner { activity: stop, route: ReleaseRoute::Stop, boot: Some(boot) };
             assert_eq!(journal.released(tx, lease)?.owner, Some(expected));
             linux_test::record_release(db, a.scope.id, boot, stop)?;
+            crate::store::vm::finish(db, stop, crate::vm::Status::Succeeded, now, Some(true))?;
             db.execute("UPDATE vm_operations SET status=1 WHERE activity_id=?1", [stop])?;
             let visible = journal.released(tx, lease)?;
             assert!(matches!(visible.worker, WorkerRelease::Reaped(found) if found == boot));
             assert_eq!(visible.owner, Some(expected));
 
-            let expiry = activity(db, principal, vm, Action::Expire, NOW)?;
+            let expiry = activity(db, "arxd", vm, Action::Expire, now)?;
             db.execute(
                 "UPDATE vm_instances SET state=4,cleanup_route='lease',cleanup_id=?1 WHERE id=?2",
                 params![expiry, vm],
             )?;
             let expiry_owner = ReleaseOwner { activity: expiry, route: ReleaseRoute::Expiry, boot: Some(boot) };
             assert_eq!(journal.released(tx, lease)?.owner, Some(expiry_owner));
+            // Exercise the durable owner action independently of live designation.
+            db.execute("UPDATE linux_test_run_v1 SET release_owner=?1 WHERE scope_id=?2",
+                params![expiry, a.scope.id])?;
+            db.execute("UPDATE vm_instances SET state=1,cleanup_route=NULL,cleanup_id=NULL WHERE id=?1", [vm])?;
+            assert_eq!(journal.released(tx, lease)?.owner, Some(expiry_owner));
+            db.execute("UPDATE linux_test_run_v1 SET release_owner=?1 WHERE scope_id=?2",
+                params![boot.request.activity, a.scope.id])?;
+            assert!(journal.released(tx, lease).is_err());
+            db.execute("UPDATE linux_test_run_v1 SET release_owner=?1 WHERE scope_id=?2",
+                params![expiry, a.scope.id])?;
 
             // A new run cannot borrow the predecessor's closure, even if a
             // release owner is somehow present on the replacement row.

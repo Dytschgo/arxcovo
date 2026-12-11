@@ -102,6 +102,17 @@ fn unbound_and_preassigned_grants_round_trip_with_empty_claim_tables() -> Result
         assert_eq!(records[0].facts, first.facts);
         assert_eq!(records[1].pin, next.pin);
         assert_eq!(records[1].facts, next.facts);
+        store.transact(|db| {
+            for sql in [
+                "UPDATE linux_test_grant_v1 SET generation=1 WHERE generation=2",
+                "UPDATE linux_test_grant_v1 SET alloc_vars=NULL WHERE generation=2",
+                "UPDATE linux_test_grant_v1 SET bound_writer_epoch=1 WHERE generation=1",
+                "UPDATE linux_test_grant_v1 SET scope_gid=pin_primary_gid",
+            ] {
+                assert!(db.execute(sql, []).is_err(), "{sql}");
+            }
+            Ok(())
+        })?;
     }
     let store = VmStore::open(dir.path(), NOW)?;
     let journal = SupervisorJournal(&store);
@@ -188,16 +199,21 @@ fn grant_refuses_out_of_range_values_and_rejects_corrupt_integer_readback() -> R
     // The DDL requires a nonzero metadata profile. A negative nonzero integer
     // still cannot decode as its Rust u64 representation.
     store.transact(|db| {
-        db.execute("UPDATE linux_test_grant_v1 SET metadata_profile=-1", [])?;
+        for sql in [
+            "UPDATE linux_test_grant_v1 SET metadata_profile=-1",
+            "UPDATE linux_test_grant_v1 SET metadata_profile=32,ws_major=4294967296",
+        ] {
+            db.execute(sql, [])?;
+            assert_eq!(
+                journal
+                    .current(StorageTx::within(db), candidate.pin.lease)
+                    .unwrap_err()
+                    .0,
+                UNCONFIRMED.0
+            );
+        }
         Ok(())
     })?;
-    assert_eq!(
-        journal
-            .current(StorageTx::open(), candidate.pin.lease)
-            .unwrap_err()
-            .0,
-        UNCONFIRMED.0
-    );
     Ok(())
 }
 
