@@ -666,21 +666,34 @@ is the installing-owner writer helper selected for its latest **committed normal
 writer epoch**. The writer row identifies the journal, boot, binding and epoch.
 V23's `pin_invocation` identifies the service, which may span multiple helpers
 (`store/vm/linux_test.rs:38-44,140-148`, `service/linux_test_installed/native/deployment.rs:47-57`
-at `14f37634a`). At each claim-pinned normal acquire, copy the helper's systemd
-invocation from the authenticated writer link into that reservation's V24 mapping
-with its boot, writer binding and epoch, in the **same transaction** as the epoch
-and grant. Bind delivery and acknowledgment come later. Cleanup leaves that
-normal-writer tuple intact across retries. See `turnover.rs:40-60`,
+at `14f37634a`). At each claim-pinned normal acquire, record the authenticated
+helper's systemd invocation, boot, writer binding and epoch in V24. In that
+same epoch-and-grant transaction, copy the exact normal grant's lease ID and
+generation from the inserted grant. Bind delivery and acknowledgment come
+later. Cleanup preserves the entire normal-writer pin across retries.
+See `journal.rs:97-120`, `turnover.rs:40-60`,
 `session.rs:405-452`, `helper/responder.rs:377-394` and `helper.rs:118-137`
 under `vm/linux_storage/native/installed/custody/` at `14f37634a`.
 
-On same-boot reopen, custody joins that tuple to the committed writer row,
-grant and held claim under admission exclusion. Before the first cleanup
-activation, the manager must have swept **all enrolled writer units** under
-its exclusive manifest lock and reconciled prior leases, observers and writable
-references. For each unit verify inactivity with both PID and cgroup absent, or
-stop it, wait on any pinned pidfd and verify the cgroup empty. On the existing
-authenticated activation reply, return the fenced tuple for the requested
+On same-boot reopen, under admission exclusion, custody checks the committed
+writer row and held claim, looks up the grant by its pinned lease ID, and
+requires its journal, generation and assignment to match. V23 makes both
+`lease` and `(journal, generation)` unique. A claim-pinned grant can have a
+NULL `bound_writer_epoch` (`store/vm/linux_test.rs:140-148,169-177,195`).
+Custody sends the checked tuple in the bounded cleanup activation request.
+
+Before cleanup activation the manager sweeps **all enrolled writer units**
+under its exclusive manifest lock. Add the unit's `Job` property to the
+existing fixed, read-only `systemctl show` observation. Require an explicit
+no-job readback in the same unit observation that establishes inactivity,
+with both PID and cgroup absent. A queued or running job, a missing field or
+an ambiguous readback refuses drainage. Retry after the job resolves. If a
+writer ran, apply the existing stop, pidfd and cgroup drain to any survivor
+and recheck unit and job state. Reconcile prior leases, observers and writable
+references before returning proof. See `service/owner_unix.rs:101-124` and
+`helper/responder/systemd.rs:75-84,121-150,174-181`. [systemd unit job state](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.systemd1.html#The%20Unit%20Interface)
+
+On the existing authenticated activation reply, return the fenced tuple for the requested
 enrolled scope, bound to this launch challenge and current service and cleanup
 helper invocations. This attests that the sweep covered the recorded helper's
 unit, even if the helper had already exited or never received its bind. It
@@ -688,9 +701,10 @@ requires continuous exclusion from sweep through cleanup launch, with no
 intervening launch. Custody checks the reply against the durable tuple and
 the newly attested link. A bare `predecessor_fenced` flag, a missing durable join
 or incomplete reconciliation cannot activate cleanup. The existing mechanisms
-are `helper/responder.rs:165-196,549`, `helper/responder/systemd.rs:75-84,137-145`,
-`helper/resource.rs:170-191` and `helper/manager.rs:134-139,234-236,246-272,355-370`
-at the same custody path and revision.
+are `helper/responder.rs:165-196,207-209,549,572`, `helper/resource.rs:170-191`
+and `helper/manager.rs:105-109,134-139,234-236,246-272,349-370` at the same
+custody path and revision. The resource peer must confirm actual closure of
+transferred writable references. That producer path is **unverified on real hardware**.
 
 For each held row, P1 confirms predecessor fencing and descriptor drainage,
 then verifies release and designates or recovers the exact Staging owner. It
@@ -702,7 +716,8 @@ missing step or verify the existing pin, without replacing the owner
 The authenticated same-boot cleanup lease authorizes only the verbs below.
 Pin the manager's launch proof, the preparation's private reservation, full
 held allocation, scope, anchor, journal, predecessor helper invocation, boot,
-writer binding and epoch, cleanup lease ID and epoch, and pinned release owner
+writer binding and epoch, normal grant lease ID and generation, cleanup lease
+ID and epoch, and pinned release owner
 in the cleanup lease. Bind each dispatch and confirmation to that lease.
 Recheck the tuple and durable state under admission exclusion
 before dispatch, release the store lock for helper work, and recheck before
@@ -1461,7 +1476,10 @@ the verified preparation pins, enrollment journal and designated scope to
 one pending VM, template Clone operation, store-assigned activity, exact
 unsnapshotted `claim_bytes` charge, inactive non-static generation and two
 planned artifacts with fresh, distinct, nonzero disk and VARS keys. The
-mapping joins the preparation ID to the operation ID. From the first commit,
+mapping joins the preparation ID to the operation ID. Each claim-pinned
+normal acquire atomically sets the predecessor pin defined in Decision 2,
+including the V23 normal grant's `lease` and `generation`. Keep these
+values when a later cleanup grant is issued. From the first commit,
 exclude these rows from public create, start, list and replay, generic worker
 dispatch, Enroll, outbox, clone publication, expiry, ordinary sweep and
 generic recovery. Public installed create still requires an active release.
@@ -2040,6 +2058,11 @@ Step 3c-3 also requires these checks for the 2026-12-11 amendment:
   exercise the still-present and already-unlinked branches. Confirm the
   latter only syncs the parent. Require fresh absence and independent zero
   usage before settlement and exactly one discharge across repeated reopen.
+- **Queued writer start.** Crash after systemd accepts B's start and before B
+  has a PID or cgroup. While the job is pending, require refusal of the sweep
+  proof and zero cleanup activations. After it resolves, cover both cancellation
+  and a started B. Require fresh no-job, unit-drain and resource evidence in
+  both cases before cleanup of A/E.
 - **P1 refusals and reopening.** Test every refusal in the table, including
   absent `active` without intent. A missing V24 writer pin, a bare fence
   flag or an incomplete resource reconciliation must refuse activation before
@@ -2058,7 +2081,11 @@ Step 3c-3 also requires these checks for the 2026-12-11 amendment:
   the real helper wire gate. Require refusal of each request with zero
   filesystem effects, zero settlements and no normal grant publication.
 - **Stale cleanup authority.** Keep the held allocation and eligible crash
-  row fixed. At dispatch, try a superseded lease, an expired lease, a wrong
+  row and committed writer fixed. At activation, substitute the lease ID of
+  a second V23 grant for the same claim in the stored pin, leaving its pinned
+  generation fixed. Separately return a correctly framed manager reply naming
+  the wrong predecessor. Each must refuse before cleanup activation or dispatch.
+  At dispatch, try a superseded lease, an expired lease, a wrong
   writer or cleanup epoch, and a request from the fenced predecessor. Holding
   both epochs fixed, substitute only the predecessor invocation (A for B in
   the same service lifetime, then the V23 service invocation), or replay an
