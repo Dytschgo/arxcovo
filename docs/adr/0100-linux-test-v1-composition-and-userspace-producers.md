@@ -14,6 +14,17 @@ their original revision. Rust paths are relative to `crates/arxd/src`.
 Names marked *new* are introduced by the step that owns their final spelling. They must keep the visibility, inputs and refusals
 given here.
 
+## Amendment (2026-12-11): private LH-03 reservation
+
+> **Owner decision.** The owner approved Option A for Step 3c-3. Before
+> activation, the qualifying service job may reserve one template Clone for
+> the sole purpose of LH-03. Decision 4 defines its authority and V24
+> mapping. Decision 2 defines who may clean it up. A used designated scope
+> that cannot meet the original baseline refuses before charging. Successful
+> [same-scope requalification](../ROADMAP.md#known-issues--later-release) is deferred.
+> This amendment requires no changes to `vm/linux_storage/native/owner_authority.rs`,
+> `vm/linux_storage/native/provisioning.rs` or any `**/owner_custody/native/**` file.
+
 ## Context
 
 The Step 3c builder found four blockers. Nothing was committed.
@@ -583,7 +594,9 @@ datagram pair have separate endpoints and protocols.
 - **Publishing.** After a turnover, and before it serves any request on the
   new session, the custody thread writes the new `StorageWriterGrant {
   binding, epoch }` into the `WriterGrantCell`.
-- **LH-03 probe.** After `plan.check()`, supply the already-minted
+- **LH-03 probe.** Build the plan from the committed private reservation
+  in Decision 4. Recheck that exact reservation at gated acquire and plan.
+  After `plan.check()`, supply the already-minted
   `ProbePlan.claim` to `ProbeStorage::acquire` and use `acquire_gated`
   (`vm/linux_storage/native/qualification.rs:105-108, 188-199`). Even on the
   bootstrap scope this requires turnover. The new lease, helper and quota observer
@@ -594,8 +607,36 @@ datagram pair have separate endpoints and protocols.
   Persist the new grant's `alloc_*` fields at acquisition. Neither acquire
   nor the over-budget refusal inserts a scope or allocation row. The first
   successful in-budget `writer.plan` records the scope and allocation
-  (`vm/linux_storage/writer.rs:391-406`). After interruption, reacquire
-  under the gate only if the held row matches that same claim and scope.
+  (`vm/linux_storage/writer.rs:391-406`) and marks the reservation as having
+  entered storage in that transaction. Only the original live probe may
+  reacquire after its deliberate interruption, on the same held claim and scope.
+
+**LH-03 recovery (2026-12-11 amendment).** After migration, identify private
+reservations before VmStore pre-recovery or generic recovery can quarantine
+planned artifacts, interrupt activities or change VM state. Exclude them
+from those transitions on every open. A spent preparation cannot reopen the
+run. Fence the job and lease and drain outstanding work before cleanup.
+
+- **Before the first plan commits**, cancel in one VmStore transaction only
+  on proof of the pre-plan phase, the exact outstanding rows and charge, and
+  absence of a matching held allocation, committed storage intent or physical
+  effect authorization. Terminalize the operation and activity, retire only
+  their planned metadata, discharge that liability once and record a
+  never-materialized cancellation. This authorizes no unlink or receipt.
+- **From the first plan commit until settlement**, verify the matching held allocation and
+  use the designated Staging owner for flat writer recovery of that claim,
+  scope and journal. Use ordinary flat recovery on the same boot and the P1
+  prior-boot branch below across boots. Fence surviving descriptors, verify
+  identity and pin removal intent where required, or use the permitted absence branch. Require
+  parent sync, fresh absence, independent zero bytes and zero live objects
+  above baseline, the canonical disposal receipt and a successful cleanup activity.
+- **After settlement**, if terminal acknowledgment was lost, verify the existing receipt and
+  activity and complete the terminal record with zero additional storage effects.
+
+P1 may use a fresh authenticated compatible stage for cleanup after it
+rechecks the old journal and anchor. Until required custody and evidence are
+available, retain the charge and keep TEST closed. A restart only reconciles
+old work. It never reruns either producer or fabricates an LH receipt.
 
 **P1 bootstrap session.** After the store binds, the custody thread:
 
@@ -871,6 +912,16 @@ that disposal's assignment, then runs `sweep::sweep(&request,
 - `Outcome::Nothing`, `Halt::Refused` and `Halt::Retained` all return
   `(false, false)`. The charge stays held, and an unconfirmed result is never
   reported as settled.
+
+Under the 2026-12-11 amendment, `CleanupLedger` derives resource purpose
+from durable provenance. The ordinary sweep accepts only an offline TEST
+clone, with a bounded exact candidate, layout, owner and durable terminal
+state. Commit its tombstone, activity and trigger only against the matching
+receipt. A Qualification-purpose Clone is excluded even on replay. Its
+private terminal record links the preparation, exact tuple, scope and
+journal to the disposition, cleanup activity, route and trigger. Materialized
+storage requires the canonical receipt reference. A never-materialized
+cancellation cannot satisfy a receipt lookup. Neither disposition certifies LH-03.
 
 `custody.qualifier()` implements `QualifierCustody`
 (`vm/linux_installed/qualifier.rs:430`):
@@ -1201,16 +1252,44 @@ existing 16,384-byte leaf bound. Identifiers are nonzero `Hex<N>`. Paths are
   - `ProbePlan.designated = scope.id`, `limits` comes from `storage`, and
     `owner = identities.owner_uid`.
   - `prior_epoch` is read from `linux_test_writer_v1`, never staged.
-  - `claim: Allocation` is minted per run from the reserved preparation
-    operation and its store activity, with fresh distinct nonzero
-    `key`/`vars`. Mint it before the probe's own acquire and use that same
-    tuple through readback, planning and reacquisition.
+  - `claim: Allocation` comes from this run's private reservation below.
+    Use that same tuple through readback, planning and reacquisition.
   - `charge_bytes == storage.probe_bytes`. It is a multiple of 4096 and at
     most `MAX_PROBE_BYTES`.
   - The scope gid differs from both the owner gid and the VM claim gid.
 - `metadata_margin_bytes: u64`. It is at least 64 MiB and is the staged term
   of the Option B margin.
 - `trim: { mount_unit: component, unit_sha256: Hex<32> }`.
+
+**LH-03 admission (2026-12-11 amendment).** The two stores commit separately:
+
+1. The serialized qualify job spends the preparation in the release DB before
+   either producer. Only its confirmed commit yields a service-private,
+   single-run capability bound to the authenticated stage and pins, preparation
+   transaction ID, live invocation and boot, selection incarnation and both
+   deadlines. Neither the ID, stage nor a spent-row readback confers it. A
+   lost spend acknowledgment leaves any committed spend final. A fresh run
+   needs a fresh preparation. An LH-02 failure incurs no VM charge.
+2. After LH-02 succeeds and before probe acquire, custody takes session and
+   admission exclusion before any store lock. Refuse before charging if the
+   staged scope cannot meet this run's baseline, including an existing scope
+   ID or a conflicting GID or anchor in the same journal. Preserve
+   historical scope and receipt evidence. Recheck the capability and local
+   witnesses through commit. An active release, owed inverse, closed fence,
+   competing reservation, held allocation or blocking guest attempt refuses.
+   Apply ordinary sealed-golden, accounting, capacity and owner-reserve checks
+   to the staged scope, fixed claim bytes and bounded object count. In one
+   immediate VmStore transaction commit the V24 mapping and its backing
+   Clone rows. It creates zero scope rows and zero allocation rows and leaves the
+   bootstrap grant unbound. The private charge counts toward ordinary capacity.
+   Never wait for VmStore with the release DB locked or call a helper or
+   observer inside a store transaction.
+
+Only the same still-authorized live job may resolve a lost VM commit
+acknowledgment by reading its one exact tuple. Extra rows or conflicting
+pins refuse. Only that job, after observing both producers and rechecking
+current witnesses, may publish the LH receipt pair. Resolve a lost final
+reply from the release DB publication record.
 
 Private manager enrollment binds each allowed (role, scope) to the unit,
 executable identity, owner IDs, scope GID and held anchor or quota-view
@@ -1248,10 +1327,24 @@ qualifier-only. The seed, disk and VARS are per-clone storage objects
 
 ### `GrantFacts` tables (Step 3c-3)
 
-Add one migration, `MIGRATE_V23`, to the existing private `VmStore`. Raise
+For the grant table alone, apply `MIGRATE_V23` to the private `VmStore`. Raise
 `VM_SCHEMA_VERSION` (`store/vm.rs:82`) from 22 to 23 and add a
 `version < 23` arm in `store/vm/connection.rs`. No other SQLite database is
 created.
+
+**V24 private reservation mapping (2026-12-11 amendment).** The next migration,
+`MIGRATE_V24`, advances the VM schema from 23 to 24 and preserves grants
+and existing VM data. Key the durable Qualification purpose and phase by
+unique preparation transaction ID. Bind
+the verified preparation pins, enrollment journal and designated scope to
+one pending VM, template Clone operation, store-assigned activity, exact
+unsnapshotted `claim_bytes` charge, inactive non-static generation and two
+planned artifacts with fresh, distinct, nonzero disk and VARS keys. The
+mapping joins the preparation ID to the operation ID. From the first commit,
+exclude these rows from public create, start, list and replay, generic worker
+dispatch, Enroll, outbox, clone publication, expiry, ordinary sweep and
+generic recovery. Public installed create still requires an active release.
+Retain the private disposition and settlement evidence specified in Decision 2.
 
 `SupervisorJournal` (`vm/linux_storage/native/lease.rs:274-281`) returns two
 kinds of value, and the store backs each kind differently:
@@ -1785,8 +1878,31 @@ step must keep TEST fail-closed at the first unavailable dependency.
 | 3c-1 | Stage v2 pins, `StageCustodyPins`, `HostStorageProducers` and `InstalledStorageCustody`. Retire `StorageProducers`. Exercise descriptor-only P0 on the owner-0700 workspace (missing 3e producers → `AllocatorUnavailable`), P1 probe → VM, same-boot held-VM restart, all prior-boot recovery fixtures below, same-scope reuse, stable identities, placeholder actor and P2 `bind_route` ordering. Refuse wrong peer/anchor/GID and stale frames. Test `acquire_gated` (including phase 15), confirmed FD drainage and charge retention on lost replies. Exercise a guarded commit concurrently with helper work and verify no store re-entry. Requires independent Sol R1 **and separate Astra security review** of the helper/IPC surface. |
 | 3c-2 | The `pub(crate)` `ActorSession` re-export and its accessors. `attest_accepted` and `vm/linux_test_admission/owner_custody/service.rs`. `ServiceLedger::attested`, `ServiceLedger::with_grants` and `WriterGrantCell` in P3. `custody.qualifier()`. The new probes and census. Reject a missing or mismatched P1 epoch before ledger construction. Needs R1 plus a security review. |
 | 3c-3 | `MIGRATE_V23`: `linux_test_grant_v1`. `StorageTx` and the signature map. Store-backed `SupervisorJournal` (lease rows plus read-only `released`, `disposal_intent` and `prior_boot` over existing rows), `ProbeCustody` and `CleanupLedger` on the custody thread. `custody.settlement()` over `sweep::sweep`. Test unbound bootstrap → claim-pinned LH-03 acquisition, native `admissible` readback and both over-budget refusals with empty scope and allocation tables, every readback branch, Tx 1 rollback, post-reservation bind/ack failure and guarded Tx 2 refusal retaining the preparation charge. |
+| 3c-3 (LH-03 reservation) | Apply V24 after V23. Run the normal-entry, crash, isolation and scope-reuse checks below. |
 | 3d | `Produce`/`Media` verbs, `MAX_FDS = 6`, actor proxies replacing `NoMedia` and `UnavailableGuestProducers`, the service producer server. |
 | 3e | Wire `StockAllocatorIssuer`, `StockGroupQuota`, `StockTrimPolicy`, the confined serving observer and `unix_ffi_storage` calls (`btrfs_exclusive_operation`, `quota_state`, `read_group_quota_limits`). Through production entry points, accept both pinned mount views and ordinary non-timer services. Refuse a third alias, wrong peer/group/capability field, changed thread roster, active trim, opaque targets of enabled, disabled-but-started or pending transient timers, and failed queries. A bind-mounted `exclusive_operation` leaf on another sysfs mount that reads `none` must yield `Balance::Unknown`. |
+
+Step 3c-3 also requires these checks for the 2026-12-11 amendment:
+
+- **Normal entry.** Qualify through the authenticated installed entry with no
+  active release or seeded VM rows. Assert one reservation and charge, zero
+  scope/allocation rows through both over-budget refusals, same-claim
+  reacquisition after the first plan, restored usage baseline, successful
+  Staging cleanup activity, canonical disposal receipt and both LH receipts.
+- **Crash cuts.** Interrupt immediately before and after the release spend,
+  VM reservation commit, first plan commit, helper dispatch, canonical receipt
+  commit and final publication. Exercise lost acknowledgments and a real
+  store close/open on fresh and migrated stores. Verify the spent-only,
+  never-materialized, flat cleanup and terminal replay outcomes above,
+  including missing compatible custody. Each charge is discharged at most
+  once. Reopen neither repeats qualification nor supplies missing receipts.
+- **Isolation.** Exercise duplicates and collisions, wrong scope or keys,
+  concurrent revocation or activation, and timeout with a delayed worker.
+  Check every excluded consumer in the V24 clause, including generic
+  recovery on reopen, against the private rows. Ambiguity retains the charge.
+- **Scope reuse.** After successful cleanup, a fresh preparation on the same
+  historical scope refuses before VM admission. Assert no new reservation
+  or charge and verify the original scope, disposition and receipt still match.
 
 Step 3c-1 requires prior-boot fixtures through P1 before normal bootstrap:
 
