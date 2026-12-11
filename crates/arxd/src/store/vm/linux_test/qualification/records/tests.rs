@@ -328,15 +328,24 @@ fn settled_qualification_keeps_joined_evidence_through_pruning_and_reopen() -> R
         let owner = designate_disposal(db, record.operation, SCOPE.id, 2_000)?.unwrap();
         pin_flat_disposal(db, record.operation, SCOPE.id, owner)?;
         pin_cleanup(db, record, owner.activity, true)?;
-        // Saturate the audit window with linked receipts before finish has a
-        // chance to prune the private activity inside canonical settlement.
-        db.execute_batch(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<140)
+        // Exactly fill the audit window with linked receipts. That puts both
+        // unlinked qualification activities outside it when the pin is absent.
+        let last_order = vm::count(
+            db,
+            "SELECT coalesce(max(terminal_order),0) FROM activity",
+            [],
+        )?;
+        db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
             INSERT INTO activity(principal,vm,action,started_ms,actor,status,finished_ms,
                                  terminal_order,cleanup_confirmed,vm_owner)
-            SELECT 'arxd',randomblob(16),10,1,'daemon',1,1,i+100,1,'alice' FROM n;
-            INSERT INTO vm_tombstones(id,principal,activity_id,expired_at_ms)
-            SELECT vm,'alice',id,200000000 FROM activity WHERE terminal_order BETWEEN 101 AND 240;",
+            SELECT 'arxd',randomblob(16),7,1,'daemon',1,1,i+?2,1,'alice' FROM n",
+            params![vm::ledger::MAX_RECEIPTS, last_order],
+        )?;
+        db.execute(
+            "INSERT INTO vm_tombstones(id,principal,activity_id,expired_at_ms)
+             SELECT vm,'alice',id,200000000 FROM activity WHERE terminal_order>?1",
+            [last_order],
         )?;
         settle_released(db, record.operation, owner, 3_000)?;
         Ok(owner.activity)
