@@ -93,6 +93,9 @@ fn probe_to_vm_turnover_and_same_boot_restart_keep_the_exact_held_assignment() {
     let f = Fixture::new();
     let prior = f.writer();
     let allocation = f.reserve(&prior, CloneLayout::Prepared).allocation();
+    prior
+        .plan_preparation(prior.epoch(), allocation, DISK.total().unwrap())
+        .unwrap();
     let journal = f.enrollment.journal_binding();
     let vm = f
         .store()
@@ -166,6 +169,9 @@ fn revoked_queued_prepare_preserves_probe_writer_epoch_and_manager_events() {
     let f = Fixture::new();
     let prior = f.writer();
     let allocation = f.reserve(&prior, CloneLayout::Prepared).allocation();
+    prior
+        .plan_preparation(prior.epoch(), allocation, DISK.total().unwrap())
+        .unwrap();
     let store = f.store();
     hide_held(store);
     let published = PublishedWriter::default();
@@ -325,6 +331,9 @@ fn held_probe_plan_reopens_only_the_exact_claim() {
         let f = Fixture::new();
         let prior = f.writer();
         let allocation = f.reserve(&prior, CloneLayout::Flat).allocation();
+        prior
+            .plan(prior.epoch(), allocation, DISK.total().unwrap())
+            .unwrap();
         let held = f
             .store()
             .read_only(|db| held_target(db, f.enrollment.journal_binding()))
@@ -390,16 +399,18 @@ fn prior_boot_matrix_drains_each_recovery_before_advancing_to_normal_p1() {
     ] {
         let f = Fixture::new();
         let prior = f.writer();
-        let claim = f
-            .reserve(
-                &prior,
-                if matches!(layout, Layout::Preparing | Layout::Prepared) {
-                    CloneLayout::Prepared
-                } else {
-                    CloneLayout::Flat
-                },
-            )
-            .allocation();
+        let clone_layout = if matches!(layout, Layout::Preparing | Layout::Prepared) {
+            CloneLayout::Prepared
+        } else {
+            CloneLayout::Flat
+        };
+        let claim = f.reserve(&prior, clone_layout).allocation();
+        let bytes = DISK.total().unwrap();
+        match clone_layout {
+            CloneLayout::Flat => prior.plan(prior.epoch(), claim, bytes),
+            CloneLayout::Prepared => prior.plan_preparation(prior.epoch(), claim, bytes),
+        }
+        .unwrap();
         f.store()
             .transact(|db| {
                 db.execute("UPDATE linux_test_writer_v1 SET boot_id=?1", [[99_u8; 16]])?;

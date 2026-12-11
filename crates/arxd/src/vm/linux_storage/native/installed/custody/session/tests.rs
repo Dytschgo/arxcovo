@@ -2,7 +2,10 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::vm::linux_storage::{clone::writer::StorageWriter, native::sweep::fixture::Fixture};
+use crate::vm::linux_storage::{
+    clone::writer::StorageWriter,
+    native::sweep::fixture::{DISK, Fixture},
+};
 
 mod composed;
 pub(super) mod p1;
@@ -86,6 +89,9 @@ fn settled_allocation_stops_selecting_its_assignment() {
     let writer = f.writer();
     let journal = f.enrollment.journal_binding();
     let allocation = f.reserve(&writer, CloneLayout::Flat).allocation();
+    writer
+        .plan(writer.epoch(), allocation, DISK.total().unwrap())
+        .unwrap();
     let target = f
         .store()
         .read_only(|db| held_target(db, journal))
@@ -136,6 +142,9 @@ fn bootstrap_selects_the_probe_then_the_held_vm_with_its_distinct_anchor() {
 
     let writer = f.writer();
     let allocation = f.reserve(&writer, CloneLayout::Flat).allocation();
+    writer
+        .plan(writer.epoch(), allocation, DISK.total().unwrap())
+        .unwrap();
     let vm = target();
     assert_eq!(vm.allocation, Some(allocation));
     assert_ne!(vm.scope.gid, probe.gid);
@@ -192,6 +201,9 @@ fn failed_qualification_preserves_the_predecessor_epoch_and_held_allocation() {
     let writer = fixture.writer();
     let epoch = writer.epoch();
     let allocation = fixture.reserve(&writer, CloneLayout::Flat).allocation();
+    writer
+        .plan(writer.epoch(), allocation, DISK.total().unwrap())
+        .unwrap();
     let store = fixture.store();
     let journal = fixture.enrollment.journal_binding();
     let previous_boot = [91; 16];

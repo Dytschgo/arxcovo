@@ -13,7 +13,7 @@ use crate::{
         clone::writer::{ClaimAllocation, CloneLayout},
         native::{
             lease::GrantFacts,
-            sweep::fixture::{Fixture, NOW},
+            sweep::fixture::{DISK, Fixture, NOW},
         },
     },
 };
@@ -123,6 +123,9 @@ fn pending_recovery_only_syncs_absence_and_settles_after_confirmation() {
     let fixture = Fixture::new();
     let writer = fixture.writer();
     let allocation = fixture.reserve(&writer, CloneLayout::Flat).allocation();
+    writer
+        .plan(writer.epoch(), allocation, DISK.total().unwrap())
+        .unwrap();
     let prior = predecessor(&fixture, allocation);
     let store = fixture.store();
     let active = prior.activate(store, &FlatJournal).unwrap();
@@ -171,6 +174,9 @@ fn timely_recovery_reply_cannot_settle_after_waiting_past_the_fence_deadline() {
     let f = Fixture::new();
     let writer = f.writer();
     let allocation = f.reserve(&writer, CloneLayout::Flat).allocation();
+    writer
+        .plan(writer.epoch(), allocation, DISK.total().unwrap())
+        .unwrap();
     let prior = predecessor(&f, allocation);
     let store = f.store();
     let active = prior.activate(store, &FlatJournal).unwrap();
@@ -236,6 +242,9 @@ fn pending_recovery_runs_over_the_same_qualified_helper_channel_as_normal_effect
     let f = Fixture::new();
     let writer = f.writer();
     let allocation = f.reserve(&writer, CloneLayout::Flat).allocation();
+    writer
+        .plan(writer.epoch(), allocation, DISK.total().unwrap())
+        .unwrap();
     let prior = predecessor(&f, allocation);
     let store = f.store();
     let active = prior.activate(store, &FlatJournal).unwrap();
@@ -272,6 +281,9 @@ fn linking_removal_has_durable_intent_and_a_lost_reply_retains_the_charge() {
     let fixture = Fixture::new();
     let writer = fixture.writer();
     let allocation = fixture.reserve(&writer, CloneLayout::Flat).allocation();
+    writer
+        .plan(writer.epoch(), allocation, DISK.total().unwrap())
+        .unwrap();
     let identity = [45; 16];
     let store = fixture.store();
     store
@@ -316,6 +328,9 @@ fn absence_with_a_foreign_object_or_residual_usage_refuses() {
     let fixture = Fixture::new();
     let writer = fixture.writer();
     let allocation = fixture.reserve(&writer, CloneLayout::Flat).allocation();
+    writer
+        .plan(writer.epoch(), allocation, DISK.total().unwrap())
+        .unwrap();
     let prior = predecessor(&fixture, allocation);
     for (object, live_objects, charged_bytes) in
         [(Some([7; 16]), 1, 0), (None, 0, 4096), (None, 1, 0)]
@@ -431,6 +446,9 @@ fn preparing_and_prepared_keep_clone_progress_durable_across_lost_replies() {
         let fixture = Fixture::new();
         let writer = fixture.writer();
         let allocation = fixture.reserve(&writer, CloneLayout::Prepared).allocation();
+        writer
+            .plan_preparation(writer.epoch(), allocation, DISK.total().unwrap())
+            .unwrap();
         let store = fixture.store();
         if layout == Layout::Prepared {
             store

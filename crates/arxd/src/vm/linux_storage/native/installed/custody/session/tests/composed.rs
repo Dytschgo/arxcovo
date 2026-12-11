@@ -65,6 +65,9 @@ fn setup(f: &Fixture) -> (Session, CheckpointJournal, [u8; 16]) {
     let writer = f.writer();
     let claim = f.reserve(&writer, CloneLayout::Prepared).allocation();
     let epoch = writer.epoch();
+    writer
+        .plan_preparation(epoch, claim, DISK.total().unwrap())
+        .unwrap();
     let journal = f.enrollment.journal_binding();
     let (target, vm) = f
         .store()
