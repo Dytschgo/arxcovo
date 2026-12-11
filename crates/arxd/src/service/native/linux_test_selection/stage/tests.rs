@@ -22,7 +22,7 @@ use super::{
         tests::{ConfigFixture, fixture_protection, write},
         verify_child,
     },
-    Error, Expected, NAMES, Preimage, Stage, parse_stage, read_set, read_stage,
+    Error, Expected, NAMES, Preimage, Stage, VERSION, parse_stage, read_set, read_stage,
 };
 use crate::{
     service::{
@@ -67,7 +67,7 @@ pub(super) fn set(public: Option<&[u8]>, edit: impl Fn(&str, &mut Value)) -> [Ve
     };
     let host = finish(
         "host",
-        json!({"version": 2, "deployment": hx(0xd0, 16), "host": hx(0xd1, 16),
+        json!({"version": VERSION, "deployment": hx(0xd0, 16), "host": hx(0xd1, 16),
             "enrollment_generation": 7, "distribution": pin(&distribution),
             "identities": {"owner_uid": UID, "owner_gid": GID,
                 "actor_unit": "arxcovo-linux-test-actor.service", "service_unit": "arxd.service",
@@ -90,7 +90,7 @@ pub(super) fn set(public: Option<&[u8]>, edit: impl Fn(&str, &mut Value)) -> [Ve
     );
     let release = finish(
         "release",
-        json!({"version": 2, "transaction": hx(0xe0, 16), "deployment": hx(0xd0, 16),
+        json!({"version": VERSION, "transaction": hx(0xe0, 16), "deployment": hx(0xd0, 16),
             "candidate": pin(&candidate), "host": pin(&host), "expected_elf": hx(0xe4, 32),
             "source_revision": hx(0xe1, 32), "policy_fingerprint": hx(0xe2, 32),
             "recovery_key": hx(0xe3, 32), "clock_domain": "clock_monotonic",
@@ -99,7 +99,7 @@ pub(super) fn set(public: Option<&[u8]>, edit: impl Fn(&str, &mut Value)) -> [Ve
     );
     let preparation = finish(
         "preparation",
-        json!({"version": 2, "purpose": "prepare", "transaction": hx(0xe0, 16),
+        json!({"version": VERSION, "purpose": "prepare", "transaction": hx(0xe0, 16),
             "deployment": hx(0xd0, 16), "release": pin(&release),
             "candidate_sha256": hex::encode(Sha256::digest(&candidate)),
             "nonce": hex::encode(NONCE), "invocation": hex::encode(INVOCATION),
@@ -315,7 +315,12 @@ fn stage_rejects_mixed_generation_and_reuse() {
         }),
         ("unsupported version", None, |n, v| {
             if n == "host" {
-                v["version"] = 2.into();
+                v["version"] = (u64::from(VERSION) + 1).into();
+            }
+        }),
+        ("version-1 host record", None, |n, v| {
+            if n == "host" {
+                v["version"] = 1.into();
             }
         }),
         ("zero nonce", None, |n, v| {
@@ -387,7 +392,7 @@ fn stage_wire_is_strict_bounded_and_complete() {
     let base = set(None, |_, _| {});
     stage(&pair, &base);
     let prep = pair.dir.join("linux-test-preparation.json");
-    let mut duplicate = br#"{"version":2,"#.to_vec();
+    let mut duplicate = format!(r#"{{"version":{VERSION},"#).into_bytes();
     duplicate.extend_from_slice(&base[4][1..]);
     let mut trailing = base[4].clone();
     trailing.extend_from_slice(b"null");
