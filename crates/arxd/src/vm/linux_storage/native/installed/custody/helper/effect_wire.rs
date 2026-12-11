@@ -491,7 +491,7 @@ impl Context<'_> {
     }
 }
 
-pub(super) fn deadline(by: Instant) -> Result<u64> {
+pub(in super::super) fn deadline(by: Instant) -> Result<u64> {
     // Sample the wire clock first. Time spent between samples shortens the lease.
     encode_deadline(by, monotonic_ms()?, Instant::now())
 }

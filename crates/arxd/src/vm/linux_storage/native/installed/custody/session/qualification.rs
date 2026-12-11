@@ -172,7 +172,7 @@ impl Custody<'_> {
     /// Reopen only the private disposition. There is no live producer capability
     /// on this path, and no normal writer grant is published until it returns.
     pub(super) fn reconcile_qualification(&mut self, by: Instant) -> Result<()> {
-        let Some(record) = self.store.read_only(ledger::outstanding)? else {
+        let Some(record) = self.store.read_only(|db| ledger::outstanding(db))? else {
             return Ok(());
         };
         let (installed, clock) = self.installed.ok_or(UNCONFIRMED)?;

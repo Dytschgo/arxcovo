@@ -182,7 +182,7 @@ fn live_qualification_creates_one_private_claim_then_reacquires_and_settles_it()
     let fixture = Fixture::new();
     let store = setup.ctrl.share_native_store();
     let clock = PairedClock::open(Box::new(KernelClock))?;
-    GuestLedger::open_private(&store)?;
+    GuestLedger::open_private(&store).map_err(|refusal| anyhow::anyhow!("{refusal:?}"))?;
     let mut assignment = assignment();
     let scope = assignment.scope;
     assignment.enrollment.binding = fixture.enrollment.binding();
@@ -241,15 +241,10 @@ fn live_qualification_creates_one_private_claim_then_reacquires_and_settles_it()
         deadline_utc_ms: i64::try_from(now.utc_ms + 20_000)?,
         deadline_monotonic_ms: i64::try_from(now.monotonic_ms + 20_000)?,
     };
-    let run = gate.reserve_preparation(
-        &selection,
-        p,
-        [66; 32],
-        selection.snapshot().incarnation,
-        now,
-    )?;
+    let intake = selection.read().authenticate(None, "")?;
+    let run = gate.reserve_preparation(&selection, p, [66; 32], intake.incarnation(), now)?;
     let _lifetime = run.lifetime();
-    let charge = store.read_only(crate::store::vm::disk_bytes)?;
+    let charge = store.read_only(|db| crate::store::vm::disk_bytes(db))?;
     let golden = CatalogBinding::read_back(&setup.ctrl, &setup.scope, "ubuntu-test")?;
     custody.qualify_probe(
         &mut session,
@@ -429,7 +424,7 @@ fn reopened_private_flat_claims_use_only_the_recovery_verb_before_normal_bootstr
         })?;
         drop(pristine);
         let store = Arc::new(VmStore::open(dir.path(), now + 1)?);
-        GuestLedger::open_private(&store)?;
+        GuestLedger::open_private(&store).map_err(|refusal| anyhow::anyhow!("{refusal:?}"))?;
         let clock = PairedClock::open(Box::new(KernelClock))?;
         let manager = ProbeManager {
             assignment: a, pins: ProbePins { scope: (scope.id, scope.gid, scope.anchor, scope.baseline_objects, scope.baseline_bytes),

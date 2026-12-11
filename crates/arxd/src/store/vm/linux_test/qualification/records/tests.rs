@@ -1,4 +1,5 @@
 use super::*;
+use crate::service::application::tests::private_temp;
 use crate::store::vm::{VmStore, disk_bytes, operation_status, vm_status_rows};
 
 const NOW: i64 = 1_000;
@@ -59,7 +60,7 @@ fn reserve_at(store: &VmStore, id: u8, scope: QualificationScope) -> Result<Rese
 
 #[test]
 fn qualification_charge_is_private_and_preplan_rows_survive_reopen() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = private_temp();
     let store = VmStore::open(dir.path(), NOW)?;
     seed(&store)?;
     let record = reserve_at(&store, 42, SCOPE)?;
@@ -127,7 +128,7 @@ fn qualification_charge_is_private_and_preplan_rows_survive_reopen() -> Result<(
 
 #[test]
 fn historical_scope_and_both_independent_aliases_refuse_before_charge() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = private_temp();
     let store = VmStore::open(dir.path(), NOW)?;
     seed(&store)?;
     store.transact(|db| {
@@ -165,7 +166,7 @@ fn historical_scope_and_both_independent_aliases_refuse_before_charge() -> Resul
 
 #[test]
 fn pending_start_refuses_resubmission_and_cancellation_on_the_same_boot() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = private_temp();
     let store = VmStore::open(dir.path(), NOW)?;
     seed(&store)?;
     let record = reserve_at(&store, 44, SCOPE)?;
@@ -206,7 +207,7 @@ fn pending_start_refuses_resubmission_and_cancellation_on_the_same_boot() -> Res
 
 #[test]
 fn v24_migrates_existing_v23_grants_and_retains_start_outcomes_across_reopen() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = private_temp();
     let store = VmStore::open(dir.path(), NOW)?;
     seed(&store)?;
     store.transact(|db| {
@@ -287,7 +288,7 @@ fn v24_migrates_existing_v23_grants_and_retains_start_outcomes_across_reopen() -
 #[test]
 fn settled_qualification_keeps_joined_evidence_through_pruning_and_reopen() -> Result<()> {
     use crate::store::vm::linux_test::{designate_disposal, pin_flat_disposal, settle_released};
-    let dir = tempfile::tempdir()?;
+    let dir = private_temp();
     let store = VmStore::open(dir.path(), NOW)?;
     seed(&store)?;
     let mut record = reserve_at(&store, 46, SCOPE)?;
