@@ -517,9 +517,18 @@ datagram pair have separate endpoints and protocols.
    The unchanged F-3e checks run inside the helper
    (`vm/linux_storage/native/owner_authority.rs:537-565`,
    `vm/linux_storage/native/provisioning.rs:334-365`).
-2. Read-only qualification may precede activation. Mutation requires either
-   the committed normal epoch and lease or the narrow prior-boot recovery
-   activation below. Use one packet per request or reply, a fixed-size
+2. Read-only qualification may precede activation. Mutation requires the
+   committed normal epoch and lease, the narrow prior-boot recovery activation,
+   or the authenticated same-boot cleanup lease in the P1 crash table below.
+   For same-boot cleanup, the manager requires confirmed predecessor fencing
+   and descriptor drainage before activation. Bind each dispatch and
+   confirmation to the private reservation, full held allocation, scope,
+   anchor, journal, fenced predecessor invocation, boot, writer binding and
+   epoch, current cleanup lease and epoch, and pinned release owner. While
+   normal dispatch stays closed, the helper permits only read-only
+   `InspectFlat` to resolve the leaf state and, under the crash table's
+   predicates, `SyncFlatAbsence` or `RemoveFlat(object)`.
+   Use one packet per request or reply, a fixed-size
    versioned header, at most 4096 body bytes, one outstanding request and a
    monotonic deadline. Require kernel sender credentials on each packet to
    match the attested peer and recheck the original pidfd. Bind
@@ -2002,6 +2011,17 @@ Step 3c-3 also requires these checks for the 2026-12-11 amendment:
   and TEST admission proceed only after durable terminal disposition and
   retirement of any drained cleanup lease. Count zero producer calls and
   zero newly supplied LH receipts throughout restart.
+- **Ordinary verbs under a cleanup lease.** Activate a valid claim-pinned
+  same-boot cleanup lease through the installed manager. Send otherwise valid
+  `StageFlat`, `PublishFlat`, `WriteFlat` and each preparation verb through
+  the real helper wire gate. Require refusal of each request with zero
+  filesystem effects, zero settlements and no normal grant publication.
+- **Stale cleanup authority.** Keep the held allocation and eligible crash
+  row fixed. At dispatch, try a superseded lease, an expired lease, a wrong
+  writer or cleanup epoch, and a request from the fenced predecessor, one
+  at a time. The real helper wire gate must refuse the row's cleanup effect
+  with zero filesystem effects. Repeat each case at confirmation after a
+  valid dispatch. Refuse settlement, retain the charge and keep TEST closed.
 - **Admission authority.** Try to reserve with only a transaction ID, stage
   contents or a spent-nonce readback. With a genuine capability, vary the
   stage pins, preparation pins, invocation, boot and selection incarnation
