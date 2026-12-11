@@ -114,10 +114,10 @@ impl Driver {
 
     pub(super) fn status(&self, op: Id) -> OperationStatus {
         let scope = &self.runtime.scope;
-        let read = self
-            .runtime
-            .controller
-            .installed_operation(scope, op, || Ok::<(), Refusal>(()));
+        let read =
+            self.runtime
+                .controller
+                .installed_operation(scope, op, |_| Ok::<(), Refusal>(()));
         read.unwrap().unwrap()
     }
 

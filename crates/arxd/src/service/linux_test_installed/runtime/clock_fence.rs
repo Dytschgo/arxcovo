@@ -93,7 +93,7 @@ async fn latched_clock_fences_admission_closes_release_and_revokes_grants() {
     let runtime = open(dir.path(), clock).unwrap();
     assert!(!runtime.controller.installed_admission_fenced());
     assert!(!runtime.release.is_closed());
-    assert_eq!(runtime.grants.take_revoke(), None);
+    assert_eq!(runtime.release.grants.take_revoke(), None);
     let before = runtime.now_ms();
 
     turn_over_boot(&script);
@@ -102,12 +102,57 @@ async fn latched_clock_fences_admission_closes_release_and_revokes_grants() {
     let (reading, _) = runtime.effects.now();
     assert!(runtime.controller.installed_admission_fenced());
     assert!(runtime.release.is_closed());
-    assert_eq!(runtime.grants.take_revoke(), Some(1));
-    assert_eq!(runtime.grants.take_revoke(), None, "revoke is taken once");
+    assert_eq!(runtime.release.grants.take_revoke(), Some(1));
+    assert_eq!(
+        runtime.release.grants.take_revoke(),
+        None,
+        "revoke is taken once"
+    );
     // The last good sample stands in; never a sentinel and never the post-failure reading.
     assert_eq!(i64::try_from(reading.utc_ms).unwrap(), before);
     assert_eq!(runtime.now_ms(), before);
     // The TTL sweep skips while latched instead of expiring against a frozen clock.
     runtime.reap_expired_once().await.unwrap();
     assert!(runtime.controller.installed_admission_fenced());
+}
+
+#[tokio::test]
+async fn clock_failure_waits_for_admitted_checkpoint_before_closing_release() {
+    use crate::service::linux_test_installed::grants::{GrantKind, GrantRequest};
+    let dir = private_temp();
+    let (clock, script) = scripted();
+    let runtime = open(dir.path(), clock).unwrap();
+    let grants = &runtime.release.grants;
+    let grant = grants
+        .issue_fixture(
+            GrantRequest {
+                boot: [1; 16],
+                operation: [2; 16],
+                kind: GrantKind::Clone,
+                activation_digest: [3; 32],
+                by_mono_ms: 1000,
+                receipts_expire_mono_ms: 1000,
+            },
+            1,
+        )
+        .unwrap();
+    std::thread::scope(|threads| {
+        let guard = grants.hold_clone_edge(&grant, 1).unwrap();
+        turn_over_boot(&script);
+        let failure = threads.spawn(|| runtime.effects.now());
+        let by = Instant::now() + Duration::from_secs(5);
+        while !grants.closing() {
+            assert!(
+                Instant::now() < by,
+                "clock failure did not reach grant closure"
+            );
+            std::thread::yield_now();
+        }
+        assert!(runtime.controller.installed_admission_fenced());
+        assert!(!runtime.release.is_closed());
+        drop(guard);
+        failure.join().unwrap();
+    });
+    assert!(runtime.release.is_closed());
+    assert!(grants.hold_clone_edge(&grant, 1).is_none());
 }

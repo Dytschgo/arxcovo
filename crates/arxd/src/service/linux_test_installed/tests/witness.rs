@@ -36,7 +36,7 @@ impl ActorRpc for Actor {
 pub(crate) struct Facts(pub(crate) [u8; 32]);
 
 impl DeploymentFacts for Facts {
-    fn current(&self) -> Result<DeploymentRecord> {
+    fn current(&self, _: Option<&rusqlite::Connection>) -> Result<DeploymentRecord> {
         Ok(DeploymentRecord {
             transaction_id: [1; 16],
             deployment_id: [2; 16],
@@ -72,7 +72,7 @@ fn phase_checks_refuse_dead_actor_missing_writer_and_unwired_custody() {
             golden_generation: catalog.pins().golden_generation,
             deployment,
         };
-        acquire(phase, &sources)
+        acquire(phase, &sources, None)
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default()

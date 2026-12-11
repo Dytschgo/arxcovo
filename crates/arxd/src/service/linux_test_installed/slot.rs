@@ -1,7 +1,7 @@
 //! Service-lifetime lazy runtime slot (alignment §4.3, F-3 §1).
 //!
 //! The closed slot owns only the stop flag and a `tokio::sync::Mutex`
-//! construction lock held from the `stopped` check through the spawn-free
+//! construction lock held from the `stopped` check through
 //! `open`, registration and the post-registration `start_background` or
 //! `stop_accepting`. The owned lock guard moves into the blocking open, so a
 //! cancelled caller cannot skip the start or let a second open begin, and the
@@ -83,11 +83,11 @@ impl<R: SlotRuntime> LazySlot<R> {
         }
     }
 
-    /// Opens the single runtime once under the construction lock. `open` must
-    /// spawn nothing; background work starts only after registration.
+    /// Opens the single runtime once under the construction lock. Startup custody belongs
+    /// to the runtime. Runtime jobs start only after registration.
     pub(crate) async fn get_or_open<F>(self: &Arc<Self>, open: F) -> Result<Option<Arc<R>>>
     where
-        F: FnOnce() -> Result<Arc<R>> + Send + 'static,
+        F: FnOnce() -> Result<Option<Arc<R>>> + Send + 'static,
     {
         let guard = self.construction.clone().lock_owned().await;
         match &*self.state() {
@@ -97,9 +97,11 @@ impl<R: SlotRuntime> LazySlot<R> {
             State::Empty => {}
         }
         let slot = self.clone();
-        let (registered, started) = tokio::task::spawn_blocking(move || {
+        let opened = tokio::task::spawn_blocking(move || {
             let _held = guard;
-            let runtime = open()?;
+            let Some(runtime) = open()? else {
+                return Ok(None);
+            };
             let mut state = slot.state();
             if !matches!(*state, State::Empty) {
                 return Err(anyhow!("installed runtime slot already registered"));
@@ -114,17 +116,19 @@ impl<R: SlotRuntime> LazySlot<R> {
             } else {
                 runtime.stop_accepting();
             }
-            Ok((runtime, started))
+            Ok(Some((runtime, started)))
         })
         .await??;
-        Ok((started && !self.stopped.load(Ordering::SeqCst)).then_some(registered))
+        Ok(opened.and_then(|(runtime, started)| {
+            (started && !self.stopped.load(Ordering::SeqCst)).then_some(runtime)
+        }))
     }
 
     /// Synchronous, lock-free-for-construction stop of a registered runtime.
     pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        if let State::Open(r) = &*self.state() {
-            r.stop_accepting();
+        if let Some(runtime) = self.registered() {
+            runtime.stop_accepting();
         }
     }
 
@@ -199,7 +203,7 @@ mod tests {
                 .get_or_open(move || {
                     e.wait();
                     r.wait();
-                    Ok(o)
+                    Ok(Some(o))
                 })
                 .await
         });
@@ -219,7 +223,9 @@ mod tests {
         assert_eq!(opened.drains.load(Ordering::SeqCst), 1);
         assert_eq!(opened.jobs.load(Ordering::SeqCst), 0);
         assert_eq!(Arc::strong_count(&opened), 1, "no orphaned runtime");
-        let again = slot.get_or_open(|| Ok(Arc::new(Fake::default()))).await;
+        let again = slot
+            .get_or_open(|| Ok(Some(Arc::new(Fake::default()))))
+            .await;
         assert!(again.unwrap().is_none(), "one runtime per service lifetime");
     }
 
@@ -234,7 +240,7 @@ mod tests {
                 slot.get_or_open(move || {
                     opens.fetch_add(1, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(20));
-                    Ok(Arc::new(Fake::default()))
+                    Ok(Some(Arc::new(Fake::default())))
                 })
                 .await
             }));
@@ -264,7 +270,7 @@ mod tests {
                     o.fetch_add(1, Ordering::SeqCst);
                     e.wait();
                     r.wait();
-                    Ok(Arc::new(Fake::default()))
+                    Ok(Some(Arc::new(Fake::default())))
                 })
                 .await
             })
@@ -279,7 +285,7 @@ mod tests {
             tokio::spawn(async move {
                 slot.get_or_open(move || {
                     o2.fetch_add(1, Ordering::SeqCst);
-                    Ok(Arc::new(Fake::default()))
+                    Ok(Some(Arc::new(Fake::default())))
                 })
                 .await
             })
@@ -310,7 +316,7 @@ mod tests {
             ..Fake::default()
         });
         let (caller, o) = (slot.clone(), opened.clone());
-        let task = tokio::spawn(async move { caller.get_or_open(move || Ok(o)).await });
+        let task = tokio::spawn(async move { caller.get_or_open(move || Ok(Some(o))).await });
         tokio::task::spawn_blocking(move || entered.wait())
             .await
             .unwrap();

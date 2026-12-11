@@ -94,7 +94,7 @@ fn first() -> LiveWitnesses {
 struct Pinned;
 
 impl DeploymentFacts for Pinned {
-    fn current(&self) -> Result<witness::DeploymentRecord> {
+    fn current(&self, _: Option<&rusqlite::Connection>) -> Result<witness::DeploymentRecord> {
         anyhow::bail!("deployment custody is not composed in this test")
     }
     fn workload(&self) -> Result<(Resources, DiskClaim)> {
@@ -145,7 +145,7 @@ fn workload_and_golden_come_from_the_stage_pins_never_constants() {
     // Before the sealed golden binds, the staged pins stand and release witnesses refuse.
     let (template, golden, digest, _) = staged.enrollment_binding();
     assert_eq!((template, golden, digest), ([3; 16], [4; 16], [9; 32]));
-    let Err(refused) = staged.acquire_bound(Phase::Release) else {
+    let Err(refused) = staged.acquire_bound(Phase::Release, None) else {
         panic!("release witnesses before the golden binds");
     };
     assert!(refused.to_string().contains("sealed golden not bound"));

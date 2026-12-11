@@ -78,6 +78,52 @@ pub fn provision_state() -> Result<(), Error> {
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[derive(Clone, Copy)]
+pub(crate) enum WriterManagerJob {
+    Observe,
+    Start,
+    Stop,
+}
+
+/// Execute a bounded job on an enrolled TEST writer unit.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) fn writer_manager_systemctl(
+    job: WriterManagerJob,
+    unit: &str,
+    by: std::time::Instant,
+) -> Result<Vec<u8>, Error> {
+    const FIELDS: &str = "--property=Id,LoadState,ActiveState,MainPID,ControlGroup,InvocationID,KillMode,Restart,DelegateSubgroup";
+    let writer = unit
+        .strip_prefix("arxcovo-linux-test-writer-")
+        .and_then(|name| name.strip_suffix(".service"))
+        .is_some_and(|scope| {
+            scope.len() == 32
+                && scope
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        });
+    if !(writer || (matches!(job, WriterManagerJob::Observe) && unit == "arxd.service")) {
+        return Err(Error::Manager);
+    }
+    let args: &[&str] = match job {
+        WriterManagerJob::Observe => &["--system", "show", FIELDS, "--", unit],
+        WriterManagerJob::Start => &["--system", "start", "--", unit],
+        WriterManagerJob::Stop => &["--system", "stop", "--", unit],
+    };
+    imp::writer_manager_systemctl(args, by)
+}
+
 #[cfg(any(unix, test))]
 fn artifact(l: &Layout, path: &Path, bytes: &[u8]) -> bool {
     match l.platform() {
@@ -789,6 +835,24 @@ mod imp {
             bounded(program, args, None, Duration::from_secs(35)).map(|_| ())
         }
     }
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    pub(super) fn writer_manager_systemctl(args: &[&str], by: Instant) -> Result<Vec<u8>, Error> {
+        let binary = "/usr/bin/systemctl";
+        Manager::new()?
+            .fs
+            .verify(Path::new(binary), Policy::BinaryIntegrity, true)?;
+        let remaining = by.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::Manager);
+        }
+        bounded(binary, args, Some(4096), remaining)
+    }
+
     // Nonblocking pipe reads keep timeout/reaping independent of inherited pipe
     // handles. Retained output is capped, and no child output escapes this module.
     fn bounded(

@@ -2,11 +2,14 @@
 //! holder (or anyone else) re-acquires the gate, and every exit of a revoke wakes waiters.
 #![forbid(unsafe_code)]
 
+mod withdrawal;
+
 use super::super::{
     LiveReleaseProof, LiveWitnesses, ReceiptRecord, ReleaseDenial, ReleaseGate,
     selection_preimage_digest,
 };
 use super::{T5, act, bounded, cfm, clk, kp, qok, recs, rev, sign_rec, smp, wit};
+use crate::service::linux_test_installed::grants::{EffectGrant, GrantKind, GrantRequest};
 use crate::service::{
     application::tests::private_temp,
     linux_test_installed::{InstalledLinuxSelection, IntakeBinding},
@@ -55,6 +58,28 @@ impl Live {
         })
     }
 
+    fn clone_grant(&self) -> Result<EffectGrant> {
+        let held = self
+            .gate
+            .check_and_hold_live(&self.sel, &self.bind, Some(self.digest), |_| smp(&self.w))
+            .map_err(|error| anyhow!("{error:?}"))?;
+        self.gate
+            .grants
+            .issue_held(
+                &held,
+                GrantRequest {
+                    boot: [1; 16],
+                    operation: [2; 16],
+                    kind: GrantKind::Clone,
+                    activation_digest: self.digest,
+                    by_mono_ms: u64::MAX,
+                    receipts_expire_mono_ms: u64::MAX,
+                },
+                super::NOW_MONO,
+            )
+            .ok_or_else(|| anyhow!("clone grant refused"))
+    }
+
     fn sign(&self, nonce: u8, revoke: Option<[u8; 32]>) -> SignedRecord {
         let (r2, r3) = &self.receipts;
         sign_rec(&self.key, &self.w, (r2, r3), nonce, revoke)
@@ -100,6 +125,25 @@ fn await_queued(gate: &ReleaseGate, n: usize) -> Result<()> {
         thread::yield_now();
     }
     thread::sleep(Duration::from_millis(5));
+    Ok(())
+}
+
+#[test]
+fn signed_revoke_retires_the_clone_grant_before_returning_the_inverse() -> Result<()> {
+    let dir = private_temp();
+    let live = Live::open(dir.path(), 0x68)?;
+    let grant = live.clone_grant()?;
+    let registry = &live.gate.grants;
+    let now = super::NOW_MONO;
+    let revoke = live.sign(2, Some(live.digest));
+    let result = live
+        .gate
+        .revoke(&live.sel, &revoke, |_| (live.w.clone(), clk(), true));
+    assert_eq!(
+        result.needs_inverse.map(|inverse| inverse.digest),
+        Some(live.digest)
+    );
+    assert!(!registry.admits(&grant, now));
     Ok(())
 }
 

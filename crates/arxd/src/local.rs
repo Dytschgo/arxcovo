@@ -693,6 +693,29 @@ pub(crate) async fn run_delegated(
     .await
 }
 
+#[cfg(test)]
+pub(crate) async fn run_fixture_fatal_accept(
+    listener: Listener,
+    config: Arc<crate::config::Config>,
+    selection: Arc<InstalledLinuxSelection>,
+    control: Arc<InstalledControlEntry>,
+) -> Result<()> {
+    let trip = Arc::new(tokio::sync::Notify::new());
+    trip.notify_one();
+    run_listener_with(
+        TripAcceptor::new(listener, trip),
+        config,
+        None,
+        crate::service::Shutdown::default(),
+        ConnectionProfile {
+            linux_test_vm: Some(selection),
+            linux_test_control: Some(control),
+            ..ConnectionProfile::default()
+        },
+    )
+    .await
+}
+
 async fn run_listener_with(
     mut listener: impl Acceptor,
     config: Arc<crate::config::Config>,
@@ -716,12 +739,10 @@ async fn run_listener_with(
                             failed.cancel();
                         }
                         #[cfg(any(target_os = "linux", test))]
-                        if let Some(selection) = &profile.linux_test_vm {
-                            selection.close();
-                        }
-                        #[cfg(any(target_os = "linux", test))]
                         if let Some(control) = &profile.linux_test_control {
                             control.stop_accepting();
+                        } else if let Some(selection) = &profile.linux_test_vm {
+                            selection.close();
                         }
                         if let Some(vm) = &profile.vm {
                             // Lock-free, so a stuck gate cannot hold the

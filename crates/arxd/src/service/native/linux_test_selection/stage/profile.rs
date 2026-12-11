@@ -90,7 +90,11 @@ pub(in super::super) struct Directory {
 }
 
 impl Directory {
-    fn identity(self) -> (u64, (u32, u32), u64) {
+    pub(super) fn valid(self) -> bool {
+        self.mount != 0 && self.inode != 0
+    }
+
+    pub(super) fn identity(self) -> (u64, (u32, u32), u64) {
         (
             self.mount,
             (self.device_major, self.device_minor),
@@ -110,6 +114,18 @@ pub(in super::super) struct ClaimScope {
     baseline_bytes: u64,
 }
 
+impl ClaimScope {
+    pub(super) fn values(self) -> ([u8; 16], u32, [u8; 16], u64, u64) {
+        (
+            self.id.0,
+            self.gid,
+            self.anchor.0,
+            self.baseline_objects,
+            self.baseline_bytes,
+        )
+    }
+}
+
 /// Installer-selected role directories; no request ever supplies one.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -126,28 +142,28 @@ pub(in super::super) struct StorageProfile {
     binding: Hex<32>,
     journal: Hex<32>,
     issuer: Hex<16>,
-    workspace: Directory,
+    pub(super) workspace: Directory,
     outer: Directory,
     outer_fsid: Hex<16>,
     metadata_profile: u64,
     ext4_uuid: Hex<16>,
     workspace_incarnation: Hex<16>,
-    scope: ClaimScope,
+    pub(super) scope: ClaimScope,
     obligated_bytes: u64,
     metadata_floor: u64,
     roles: Roles,
 }
 
 /// One normal path component: nonempty, bounded, no separator, NUL, `.` or `..`.
-fn component(name: &str) -> bool {
+pub(super) fn component(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
-        && !name.contains(['/', '\0'])
+        && !name.contains(['/', '\\', '\0'])
         && !matches!(name, "." | "..")
 }
 
 /// A canonical absolute path of normal components below `/`.
-fn canonical_absolute(path: &str) -> bool {
+pub(super) fn canonical_absolute(path: &str) -> bool {
     path.len() <= PATH_MAX
         && path
             .strip_prefix('/')
@@ -155,13 +171,16 @@ fn canonical_absolute(path: &str) -> bool {
 }
 
 impl StorageProfile {
+    pub(super) fn outer_path(&self) -> &str {
+        &self.roles.outer
+    }
+
     /// Coherence with the storage limits, the owner's primary group and the enrolled
     /// workspace path; the live identities are compared later with the held objects.
     pub(super) fn coherent(&self, storage: Storage, owner_gid: u32, workspace: &str) -> bool {
         let (ws, outer, scope, roles) = (self.workspace, self.outer, self.scope, &self.roles);
-        let directory = |d: Directory| d.mount != 0 && d.inode != 0;
-        directory(ws)
-            && directory(outer)
+        ws.valid()
+            && outer.valid()
             && ws != outer
             && self.metadata_profile != 0
             && self.metadata_floor != 0
@@ -215,13 +234,7 @@ impl Stage {
             metadata_profile: p.metadata_profile,
             ext4_uuid: p.ext4_uuid.0,
             workspace_incarnation: p.workspace_incarnation.0,
-            scope: (
-                s.id.0,
-                s.gid,
-                s.anchor.0,
-                s.baseline_objects,
-                s.baseline_bytes,
-            ),
+            scope: s.values(),
             obligated_bytes: p.obligated_bytes,
             metadata_floor: p.metadata_floor,
         }
@@ -240,10 +253,19 @@ impl PrivateStage {
         (&r.outer, &r.anchor, r.runtime.as_deref())
     }
 
-    /// `(disk SHA-256, VARS SHA-256)` of the sealed golden media.
-    pub(in crate::service) fn golden_media(&self) -> ([u8; 32], [u8; 32]) {
+    /// Exact disk and VARS pins of the sealed golden media.
+    pub(in crate::service) fn golden_media(&self) -> [crate::vm::paths::ArtifactPin; 2] {
         let g = self.0.host_pins.golden;
-        (g.disk_sha256.0, g.vars_sha256.0)
+        [
+            crate::vm::paths::ArtifactPin {
+                size: g.disk_length,
+                sha256: g.disk_sha256.0,
+            },
+            crate::vm::paths::ArtifactPin {
+                size: g.vars_length,
+                sha256: g.vars_sha256.0,
+            },
+        ]
     }
 }
 

@@ -55,7 +55,10 @@ fn stage_carries_the_storage_profile_roles_and_golden_media() {
         got.storage_roles(),
         ("/srv/outer", "claims", Some("runtime"))
     );
-    assert_eq!(got.golden_media(), ([0xb4; 32], [0xb5; 32]));
+    assert_eq!(
+        got.golden_media().map(|pin| pin.sha256),
+        [[0xb4; 32], [0xb5; 32]]
+    );
 
     // The runtime directory is optional; its absence is carried, never defaulted.
     stage(

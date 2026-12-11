@@ -124,7 +124,7 @@ impl InstalledDeliveryFence {
             "request cancelled before reply"
         );
         let release = runtime
-            .hold_release(&self.binding, self.digest)
+            .hold_release(&self.binding, self.digest, None)
             .map_err(|_| anyhow!("public release lost before delivery"))?;
         // Last checks immediately before the transfer, with the release guards held.
         ensure!(
@@ -133,7 +133,7 @@ impl InstalledDeliveryFence {
         );
         let now = super::mono_ms(&*runtime.effects).ok_or_else(|| anyhow!("paired clock"))?;
         // One operation-scoped grant may be minted from the held guards during the transfer.
-        let result = super::super::grants::armed(&release, &runtime.grants, now, effect);
+        let result = super::super::grants::armed(&release, &runtime.release.grants, now, effect);
         drop(release);
         result
     }
@@ -272,8 +272,8 @@ impl InstalledTestRuntime {
         };
         let admission = self
             .controller
-            .installed_admit_start_stop(&self.scope, &req, || {
-                self.hold_live_release_for(binding, admitted_digest, reply)
+            .installed_admit_start_stop(&self.scope, &req, |db| {
+                self.hold_live_release_for(binding, admitted_digest, reply, Some(db))
             })?;
         let plan = match admission {
             Err(reason) => return Ok(Err(reason)),
@@ -319,7 +319,14 @@ impl InstalledTestRuntime {
                             &plan,
                             receipt.boot.boot_id,
                             |committed, prior| self.checkpoint_restart(committed, prior),
-                            || self.hold_live_release_for(binding, admitted_digest, reply),
+                            |db| {
+                                self.hold_live_release_for(
+                                    binding,
+                                    admitted_digest,
+                                    reply,
+                                    Some(db),
+                                )
+                            },
                         )?
                         .map_err(|reason| anyhow!("boot epoch refused: {reason:?}"))?;
                     #[cfg(test)]
@@ -328,7 +335,7 @@ impl InstalledTestRuntime {
                     self.controller
                         .installed_verify_stop_boot(plan.owned_vm.vm_id, receipt.boot.boot_id)?;
                 }
-                self.hold_live_release_for(binding, admitted_digest, reply)
+                self.hold_live_release_for(binding, admitted_digest, reply, None)
                     .map_err(|_| anyhow!("release lost before F-1 journal commit"))
             },
             &guard,

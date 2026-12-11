@@ -7,7 +7,7 @@ mod tests;
 
 use super::{
     InstalledLinuxSelection, IntakeBinding, SelectionSnapshot, SelectionWriteGuard,
-    release_store::PublicPreimage,
+    grants::GrantRegistry, release_store::PublicPreimage,
 };
 use crate::{
     service::{
@@ -272,6 +272,7 @@ struct GateState {
 
 /// Release gate over held-custody `release.sqlite3`; always opens closed, never auto-activates.
 pub(crate) struct ReleaseGate {
+    pub(super) grants: Arc<GrantRegistry>,
     closed: AtomicBool,
     unresolved_custody: AtomicBool,
     dir: PathBuf,
@@ -361,6 +362,27 @@ impl ReleaseGate {
             || self.unresolved_custody.load(Ordering::SeqCst)
     }
 
+    // Unresolved custody is sticky for the lifetime of the gate. Seal new grants
+    // and wait for the registry's commit guard before publishing the failed predicate.
+    fn fence_unresolved_custody(&self) {
+        self.grants.close();
+        self.unresolved_custody.store(true, Ordering::SeqCst);
+    }
+
+    // Called under release state, then the selection writer (if available).
+    // The registry is a leaf. Its guard cannot call back into release state.
+    fn withdraw_activation(
+        &self,
+        selection: Option<&SelectionWriteGuard<'_>>,
+        digest: [u8; 32],
+        incarnation: Option<u64>,
+    ) {
+        self.grants.retire_activation(digest);
+        if let Some(guard) = selection {
+            guard.clear_release_locked(incarnation);
+        }
+    }
+
     fn fail_active_witness(
         &self,
         state: &mut GateState,
@@ -368,9 +390,11 @@ impl ReleaseGate {
         active: &ActiveRelease,
         utc_ms: u64,
     ) -> PendingInverse {
-        if let Some(guard) = selection_guard {
-            guard.clear_release_locked(Some(active.incarnation));
-        }
+        self.withdraw_activation(
+            selection_guard,
+            active.activation_digest,
+            Some(active.incarnation),
+        );
         let pending = active.to_pending();
         let _ = self.latch_inverse(state, pending, "witness_loss", "witness_loss", utc_ms);
         pending
@@ -397,6 +421,7 @@ impl ReleaseGate {
             load_receipt(&db, ReceiptKey::Lh03)?,
         );
         Ok(Self {
+            grants: Arc::new(GrantRegistry::new(1).expect("nonzero fallback epoch")),
             closed: AtomicBool::new(false),
             unresolved_custody: AtomicBool::new(false),
             dir: dir.to_path_buf(),
@@ -489,7 +514,7 @@ impl ReleaseGate {
         selection: &InstalledLinuxSelection,
         now_utc_ms: u64,
     ) -> Option<PendingInverse> {
-        self.unresolved_custody.store(true, Ordering::SeqCst);
+        self.fence_unresolved_custody();
         let Ok(mut state) = self.state.lock() else {
             return None;
         };
@@ -522,11 +547,26 @@ impl ReleaseGate {
         self.closed.load(Ordering::SeqCst)
     }
 
-    /// Synchronous lock-free shutdown/fatal-accept fence.
+    /// Fence release admission while preserving the activation's withdrawal identity.
     pub(crate) fn close_immediately(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        if let Ok(mut state) = self.state.try_lock() {
-            state.active = None;
+    }
+
+    /// The clock hook has sealed and drained checkpoints. Withdraw here when both locks
+    /// are available. A sample taken inside either lock leaves the active key for the
+    /// current witness check or the passive observer to withdraw and schedule its inverse.
+    pub(super) fn close_after_clock_failure(
+        &self,
+        selection: Option<&InstalledLinuxSelection>,
+        now_utc_ms: u64,
+    ) {
+        self.close_immediately();
+        if let Ok(mut state) = self.state.try_lock()
+            && let Some(selection_guard) =
+                selection.and_then(InstalledLinuxSelection::try_lock_writer)
+            && let Some(active) = state.active.take()
+        {
+            self.fail_active_witness(&mut state, Some(&selection_guard), &active, now_utc_ms);
         }
     }
 
@@ -568,7 +608,7 @@ impl ReleaseGate {
         );
         let q = sample(&snap);
         if !q.local_custody_ok {
-            self.unresolved_custody.store(true, Ordering::SeqCst);
+            self.fence_unresolved_custody();
         }
         ensure!(
             q.local_custody_ok
@@ -628,7 +668,7 @@ impl ReleaseGate {
                 selection_guard.clear_release_locked(None);
                 (state.active, state.lh02, state.lh03) = (None, None, None);
                 if invalidate_durable_receipts(&mut state.db, q.now.utc_ms).is_err() {
-                    self.unresolved_custody.store(true, Ordering::SeqCst);
+                    self.fence_unresolved_custody();
                 }
                 Err(error)
             }
@@ -648,14 +688,14 @@ impl ReleaseGate {
                 || existing.invocation_id != pending.invocation_id
                 || existing.preimage_digest != pending.preimage_digest)
         {
-            self.unresolved_custody.store(true, Ordering::SeqCst);
+            self.fence_unresolved_custody();
             bail!("cannot overwrite distinct pending inverse digest or preimage");
         }
         state.pending_inverse = Some(pending);
         if let Err(error) =
             latch_pending_inverse_tx(&mut state.db, pending, verb, reason, now_utc_ms)
         {
-            self.unresolved_custody.store(true, Ordering::SeqCst);
+            self.fence_unresolved_custody();
             return Err(error);
         }
         Ok(())
@@ -683,7 +723,7 @@ impl ReleaseGate {
         let snap = selection_guard.snapshot();
         let (witnesses, now, local_custody_ok) = refresh(&snap);
         if !local_custody_ok {
-            self.unresolved_custody.store(true, Ordering::SeqCst);
+            self.fence_unresolved_custody();
         }
         if self.is_fenced(selection)
             || snap.stopped
@@ -729,7 +769,7 @@ impl ReleaseGate {
         let fresh_snap = selection_guard.snapshot();
         let (fresh_w, fresh_now, fresh_custody_ok) = refresh(&fresh_snap);
         if !fresh_custody_ok {
-            self.unresolved_custody.store(true, Ordering::SeqCst);
+            self.fence_unresolved_custody();
         }
         let live_ok = !self.is_fenced(selection)
             && fresh_custody_ok
@@ -804,7 +844,7 @@ impl ReleaseGate {
         }
         let digest = *activation_digest.as_bytes();
         let Ok(stored) = lookup_activation_row(&state.db, digest) else {
-            self.unresolved_custody.store(true, Ordering::SeqCst);
+            self.fence_unresolved_custody();
             return mk(Outcome::Unconfirmed, None);
         };
         let Some(stored) = stored else {
@@ -825,7 +865,7 @@ impl ReleaseGate {
                 let _ = record_journal(&state.db, "revoke", "refused", now.utc_ms);
                 return refused;
             }
-            Err(_) => self.unresolved_custody.store(true, Ordering::SeqCst),
+            Err(_) => self.fence_unresolved_custody(),
         }
         if stored.status == "revoked" {
             return match state.pending_inverse.filter(|p| p.digest == digest) {
@@ -847,7 +887,7 @@ impl ReleaseGate {
             .take()
             .filter(|a| a.activation_digest == digest)
             .map(|a| a.incarnation);
-        selection_guard.clear_release_locked(fenced_incarnation);
+        self.withdraw_activation(Some(&selection_guard), digest, fenced_incarnation);
         let pending = PendingInverse {
             digest,
             invocation_id: stored.invocation_id,
@@ -891,17 +931,17 @@ impl ReleaseGate {
         sample: impl FnOnce(&SelectionSnapshot) -> WitnessSample,
     ) -> Option<PendingInverse> {
         let Ok(mut state) = self.state.lock() else {
-            self.unresolved_custody.store(true, Ordering::SeqCst);
+            self.fence_unresolved_custody();
             return None;
         };
         let Ok(selection_guard) = selection.lock_writer() else {
-            self.unresolved_custody.store(true, Ordering::SeqCst);
+            self.fence_unresolved_custody();
             return None;
         };
         let snap = selection_guard.snapshot();
         let s = sample(&snap);
         if !s.local_custody_ok {
-            self.unresolved_custody.store(true, Ordering::SeqCst);
+            self.fence_unresolved_custody();
         }
         let active = state.active.as_ref()?;
         if self.is_active_healthy(selection, &state, active, &snap, &s) {
@@ -932,7 +972,7 @@ impl ReleaseGate {
         let snap = selection_guard.snapshot();
         let s = sample(&snap);
         if !s.local_custody_ok {
-            self.unresolved_custody.store(true, Ordering::SeqCst);
+            self.fence_unresolved_custody();
         }
         if state.pending_inverse.is_some() {
             return Err(ReleaseDenial::Closed);

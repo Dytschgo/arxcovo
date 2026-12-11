@@ -58,7 +58,7 @@ pub(crate) struct DeploymentRecord {
 }
 
 pub(crate) trait DeploymentFacts: Send + Sync {
-    fn current(&self) -> Result<DeploymentRecord>;
+    fn current(&self, db: Option<&rusqlite::Connection>) -> Result<DeploymentRecord>;
     /// A verified golden to publish through the controller's `seal_template` before binding,
     /// or `None` to bind an already sealed row only.
     fn publication(&self) -> Result<Option<GoldenPublication>> {
@@ -111,7 +111,7 @@ pub(crate) struct Unwired;
 
 #[cfg(test)]
 impl DeploymentFacts for Unwired {
-    fn current(&self) -> Result<DeploymentRecord> {
+    fn current(&self, _: Option<&rusqlite::Connection>) -> Result<DeploymentRecord> {
         bail!("installed deployment and storage writer custody are not composed (F-3e)")
     }
 }
@@ -178,13 +178,17 @@ pub(crate) struct WitnessSources<'a> {
 
 /// Acquires a full witness set for `phase`, or refuses. `custody_intact` is true only when
 /// every live check of the phase passed.
-pub(crate) fn acquire(phase: Phase, s: &WitnessSources<'_>) -> Result<LiveWitnesses> {
+pub(crate) fn acquire(
+    phase: Phase,
+    s: &WitnessSources<'_>,
+    db: Option<&rusqlite::Connection>,
+) -> Result<LiveWitnesses> {
     s.clock.sample().context("paired clock")?;
     let live = s.actor.alive();
     if phase != Phase::Admission {
         ensure!(live, "actor session is not alive");
     }
-    let d = s.deployment.current()?;
+    let d = s.deployment.current(db)?;
     if phase != Phase::Admission {
         ensure!(
             d.writer_identity != [0; 32] && d.public_preimage_digest != [0; 32],

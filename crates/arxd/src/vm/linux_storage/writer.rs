@@ -1,6 +1,7 @@
 //! Durable writer epochs for one disposable Linux TEST allocation. The shared
 //! VM store owns the full charge. The Linux journal holds the claim and exact
 //! generation until the descriptor backend proves release.
+#![forbid(unsafe_code)]
 
 use super::{
     super::DirectoryIdentity,
@@ -36,7 +37,8 @@ pub(in crate::vm::linux_storage) struct WriterEpoch {
     pub(in crate::vm::linux_storage) number: i64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::vm::linux_storage) struct Allocation {
     pub(in crate::vm::linux_storage) operation: Id,
     pub(in crate::vm::linux_storage) generation: Id,
@@ -55,7 +57,8 @@ pub(in crate::vm::linux_storage) struct ClaimScope {
     pub(in crate::vm::linux_storage) baseline_bytes: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::vm::linux_storage) struct ClaimAllocation {
     pub(in crate::vm::linux_storage) live_objects: u64,
     pub(in crate::vm::linux_storage) charged_bytes: u64,
@@ -197,102 +200,10 @@ pub(in crate::vm::linux_storage) struct StorageWriter<'a, G> {
     invalidated: Cell<bool>,
 }
 
-impl<'a, G: StorageEffects> StorageWriter<'a, G> {
-    /// Resolve an old journal while holding fresh descriptor custody, then
-    /// leave writer rebinding to ordinary acquisition after this commits.
-    pub(in crate::vm::linux_storage) fn recover_previous_boot(
-        store: &VmStore,
-        enrollment: &Enrollment<'_>,
-        held: &dyn EnrollmentEvidence,
-        custody: &impl WriterCustody<Guard = G>,
-        allocation: Allocation,
-        now: i64,
-    ) -> Result<()> {
-        enrollment
-            .check_binding(held)
-            .map_err(|_| Denied(Refusal::DiskCeilingUnverified))?;
-        let binding = enrollment.binding();
-        let mut guard = custody.acquire(enrollment.bound.workspace, binding)?;
-        let check = |db: &Connection, guard: &G| {
-            enrollment.check_binding(held).map_err(|_| REFUSED)?;
-            let predecessor: Id = db
-                .query_row(
-                    "SELECT boot_id FROM linux_test_writer_v1
-                 WHERE singleton=1 AND journal=?1 AND boot_id<>?2",
-                    params![enrollment.journal_binding(), enrollment.boot],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .ok_or(REFUSED)?;
-            guard.verify_previous_boot_recovery(predecessor)?;
-            Ok(())
-        };
-        dispose(
-            store,
-            &mut guard,
-            allocation,
-            enrollment.journal_binding(),
-            now,
-            check,
-        )
-    }
+#[path = "writer/acquisition.rs"]
+mod acquisition;
 
-    pub(in crate::vm::linux_storage) fn acquire(
-        store: &'a VmStore,
-        enrollment: &'a Enrollment<'a>,
-        held: &'a dyn EnrollmentEvidence,
-        custody: &impl WriterCustody<Guard = G>,
-    ) -> Result<Self> {
-        enrollment
-            .check_binding(held)
-            .map_err(|_| Denied(Refusal::DiskCeilingUnverified))?;
-        let binding = enrollment.binding();
-        let guard = custody.acquire(enrollment.bound.workspace, binding)?;
-        let number: i64 = store.transact(|db| {
-            guard.check(binding)?;
-            enrollment
-                .check_binding(held)
-                .map_err(|_| Denied(Refusal::DiskCeilingUnverified))?;
-            let prior_boot = db
-                .query_row(
-                    "SELECT boot_id FROM linux_test_writer_v1
-                     WHERE singleton=1 AND journal=?1 AND boot_id<>?2",
-                    params![enrollment.journal_binding(), enrollment.boot],
-                    |row| row.get::<_, Id>(0),
-                )
-                .optional()?;
-            let verified_recovery =
-                prior_boot.is_some_and(|boot| guard.verify_previous_boot_recovery(boot).is_ok());
-            db.query_row(
-                "INSERT INTO linux_test_writer_v1 VALUES (1,?1,?2,?3,1)
-                 ON CONFLICT(singleton) DO UPDATE SET
-                    boot_id=excluded.boot_id,binding=excluded.binding,epoch=epoch+1
-                 WHERE journal=excluded.journal AND epoch<9223372036854775807
-                   AND (binding=excluded.binding OR (boot_id<>excluded.boot_id
-                     AND (?4 OR NOT EXISTS(SELECT 1 FROM linux_test_allocation_v1
-                                            WHERE held_generation IS NOT NULL))))
-                 RETURNING epoch",
-                params![
-                    enrollment.journal_binding(),
-                    enrollment.boot,
-                    binding,
-                    verified_recovery
-                ],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| Denied(Refusal::CleanupUnconfirmed).into())
-        })?;
-        Ok(Self {
-            enrollment,
-            held,
-            store,
-            guard,
-            epoch: WriterEpoch { binding, number },
-            invalidated: Cell::new(false),
-        })
-    }
-
+impl<G: StorageEffects> StorageWriter<'_, G> {
     pub(in crate::vm::linux_storage) fn epoch(&self) -> WriterEpoch {
         self.epoch
     }
@@ -605,10 +516,10 @@ fn record_scope(db: &Connection, journal: Binding, scope: ClaimScope) -> Result<
 pub(in crate::vm::linux_storage) struct HeldClaim {
     pub(in crate::vm::linux_storage) scope: ClaimScope,
     pub(in crate::vm::linux_storage) state: String,
-    identity: Option<ObjectIdentity>,
+    pub(in crate::vm::linux_storage) identity: Option<ObjectIdentity>,
     pub(in crate::vm::linux_storage) epoch: i64,
     pub(in crate::vm::linux_storage) recovering: bool,
-    intent: bool,
+    pub(in crate::vm::linux_storage) intent: bool,
 }
 
 pub(in crate::vm::linux_storage) fn load_claim(

@@ -31,7 +31,7 @@ fn fake() -> (PairedClock, Script, Arc<AtomicUsize>) {
     let clock = PairedClock::open(Box::new(Fake(script.clone()))).unwrap();
     let fired = Arc::new(AtomicUsize::new(0));
     let hook_fired = fired.clone();
-    clock.on_failure(Box::new(move || {
+    clock.on_failure(Box::new(move |_| {
         hook_fired.fetch_add(1, Ordering::SeqCst);
     }));
     (clock, script, fired)
@@ -88,7 +88,7 @@ fn regression_boot_and_namespace_turnover_latch_and_refuse() {
         assert_eq!(fired.load(Ordering::SeqCst), 1, "{name}");
         let late = Arc::new(AtomicUsize::new(0));
         let late_hook = late.clone();
-        clock.on_failure(Box::new(move || {
+        clock.on_failure(Box::new(move |_| {
             late_hook.fetch_add(1, Ordering::SeqCst);
         }));
         assert_eq!(late.load(Ordering::SeqCst), 1, "{name}");

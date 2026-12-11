@@ -322,13 +322,13 @@ impl Setup {
     fn create_and_publish(&self, vm_id: Id, claim_id: Id, key: u8) -> Result<InstalledCreatePlan> {
         let (c, sc) = (&self.ctrl, &self.scope);
         let (req, storage) = self.new_req(vm_id, claim_id, key, 2001);
-        let admit = || c.installed_admit_create(sc, &req, &storage, || Ok(()));
+        let admit = || c.installed_admit_create(sc, &req, &storage, |_| Ok(()));
         let InstalledCreateAdmission::Fresh(plan) = admit()?.expect("admit") else {
             anyhow::bail!("fresh create");
         };
         let cust = prepared_custody(key.wrapping_add(10));
         let (st, _) = c
-            .installed_publish_create_guarded(sc, &plan, &cust, || Ok(()))?
+            .installed_publish_create_guarded(sc, &plan, &cust, |_| Ok(()))?
             .expect("pub");
         assert_eq!(st, Status::Succeeded);
         let InstalledCreateAdmission::Existing(op, lease) = admit()?.expect("replay") else {
@@ -361,7 +361,7 @@ impl Setup {
 
     fn admit_run(&self, action: Action, vm_id: Id, key: u8) -> Result<InstalledRunPlan> {
         let (c, sc, req) = (&self.ctrl, &self.scope, self.run_req(action, vm_id, key));
-        let admit = || c.installed_admit_start_stop(sc, &req, || Ok(()));
+        let admit = || c.installed_admit_start_stop(sc, &req, |_| Ok(()));
         let InstalledRunAdmission::Fresh(plan) = admit()?.expect("admit") else {
             anyhow::bail!("fresh run");
         };
@@ -374,7 +374,7 @@ impl Setup {
 
     fn rec_first(&self, plan: &InstalledRunPlan, boot: Id) -> Result<BootIntent> {
         let (c, sc, no_restart) = (&self.ctrl, &self.scope, |_: &_, _| anyhow::bail!("r"));
-        let r = c.installed_record_boot_epoch(sc, plan, boot, no_restart, || Ok(()))?;
+        let r = c.installed_record_boot_epoch(sc, plan, boot, no_restart, |_| Ok(()))?;
         Ok(r.expect("intent"))
     }
 
@@ -393,12 +393,17 @@ impl Setup {
             Ok(f)
         };
         let checkpoint = |c: &CommittedClone, mut prior: BootEpoch| {
+            assert_eq!(
+                self.ctrl
+                    .installed_verify_stop_boot(c.vm, prior.request.boot)?,
+                prior
+            );
             let vars = media("vars", vars.unwrap_or(c.pair[1].pin.size))?;
             prior.epoch += shift;
             RestartMediaProof::hold(c, prior, media("disk", MIB)?, vars)
         };
         let (c, sc) = (&self.ctrl, &self.scope);
-        let res = c.installed_record_boot_epoch(sc, plan, boot, checkpoint, || Ok(()))?;
+        let res = c.installed_record_boot_epoch(sc, plan, boot, checkpoint, |_| Ok(()))?;
         Ok(res.expect("restart"))
     }
 
@@ -456,7 +461,7 @@ fn verify_first_start_undo(s: &mut Setup, vm_id: Id, claim_id: Id) -> Result<()>
     assert_eq!(s.rec_first(&start1, boot1)?, intent1);
     let fail = |sc: &InstalledScope, b: Id| {
         s.ctrl
-            .installed_record_boot_epoch(sc, &start1, b, |_, _| anyhow::bail!("x"), || Ok(()))
+            .installed_record_boot_epoch(sc, &start1, b, |_, _| anyhow::bail!("x"), |_| Ok(()))
     };
     assert!(fail(&s.scope, [0xB2; 16]).is_err());
     let foreign = s.foreign()?;
@@ -657,7 +662,7 @@ fn verify_restart_undo_and_live_stop(
     let stop_req = s.run_req(Action::Stop, vm_id, 99);
     let fenced = s
         .ctrl
-        .installed_admit_start_stop(&s.scope, &stop_req, || Ok(()))?;
+        .installed_admit_start_stop(&s.scope, &stop_req, |_| Ok(()))?;
     assert!(matches!(fenced, Err(Refusal::Shutdown)));
     Ok(())
 }
@@ -712,7 +717,7 @@ fn uncertain_retention_corrupt_payload_and_headroom_failure() -> Result<()> {
         &start2,
         [0xC2; 16],
         |_, _| anyhow::bail!("x"),
-        || Ok(()),
+        |_| Ok(()),
     )?;
     assert_eq!(
         (hr, s.boot_row(claim_id)?),
@@ -742,13 +747,13 @@ fn create_pruning_incomplete_prep_expiry_owner_and_retry_clock_rollback() -> Res
             .read_only(|db| Ok(db.query_row(hw_sql, [], |r| r.get(0))?))
     };
     let before: i64 = high_water()?;
-    let r_miss = c.installed_operation(sc, created.operation.id, || {
+    let r_miss = c.installed_operation(sc, created.operation.id, |_| {
         Err::<(), Refusal>(Refusal::QualificationMissing)
     })?;
     let missing = (Err(Refusal::QualificationMissing), before);
     assert_eq!((r_miss, high_water()?), missing);
     assert_eq!(
-        c.installed_operation(sc, created.operation.id, || Ok(()))?,
+        c.installed_operation(sc, created.operation.id, |_| Ok(()))?,
         Err(Refusal::NotFound)
     );
     let meta = c.store.read_only(|db| load_vm_storage_meta(db, vm_id))?;
@@ -792,7 +797,7 @@ fn create_pruning_incomplete_prep_expiry_owner_and_retry_clock_rollback() -> Res
     let (vm2, claim2) = ([0x64; 16], [0x74; 16]);
     let (req2, storage2) = s.new_req(vm2, claim2, 23, 2002);
     let InstalledCreateAdmission::Fresh(plan2) = c
-        .installed_admit_create(sc, &req2, &storage2, || Ok(()))?
+        .installed_admit_create(sc, &req2, &storage2, |_| Ok(()))?
         .expect("vm2")
     else {
         anyhow::bail!("fresh create");

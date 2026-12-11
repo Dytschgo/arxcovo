@@ -52,6 +52,22 @@ pub(crate) use native::{ClonePublication, OwnedStop, SealedGolden};
 use sweep::SweepSchedule;
 pub(crate) use sweep::{VaultSweepPriority, VaultTestCleanup};
 
+#[cfg(any(
+    all(windows, target_arch = "x86_64"),
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ),
+))]
+impl<C> VmController<C> {
+    /// Shares the store the controller opened, without opening a second connection.
+    pub(crate) fn share_native_store(&self) -> Arc<VmStore> {
+        self.store.clone()
+    }
+}
+
 /// Only a fresh admission yields a worker handle. A status lookup has no
 /// dispatch authority. Deadlines are process-local and never persisted.
 /// Every field is private to the controller: no other code can mint a

@@ -54,6 +54,8 @@ mod receipt_edges;
 mod recovery;
 mod reopen_edges;
 mod staging;
+mod withdrawal_order;
+mod writer_snapshot;
 
 /// Exit status of a child process that reached its configured crash cut.
 const CUT_EXIT: i32 = 42;
@@ -82,6 +84,7 @@ struct LiveCounters {
     stops: AtomicU64,
     disposes: AtomicU64,
     restores: AtomicU64,
+    require_writer_snapshot: AtomicBool,
     restart_re_attestations: AtomicU64,
     writable_media_version: AtomicU64,
     fail_release: AtomicBool,
@@ -322,6 +325,7 @@ struct ControlledEffects {
     _media_tmp: Arc<tempfile::TempDir>,
     next_scope_gid: Arc<AtomicU32>,
     seed_template: bool,
+    paired_clock: Option<Arc<crate::service::linux_test_installed::clock::PairedClock>>,
 }
 
 impl ControlledEffects {
@@ -377,6 +381,7 @@ impl ControlledEffects {
             _media_tmp: Arc::new(media_tmp),
             next_scope_gid: Arc::new(AtomicU32::new(100)),
             seed_template: true,
+            paired_clock: None,
         }
     }
 
@@ -481,6 +486,10 @@ impl ControlledEffects {
 }
 
 impl InstalledTestEffects for ControlledEffects {
+    fn paired_clock(&self) -> Option<&crate::service::linux_test_installed::clock::PairedClock> {
+        self.paired_clock.as_deref()
+    }
+
     fn now(&self) -> (ReleaseClockReading, std::time::Instant) {
         let st = self.state.lock().unwrap();
         (
@@ -494,6 +503,25 @@ impl InstalledTestEffects for ControlledEffects {
 
     fn witnesses(&self) -> LiveWitnesses {
         self.state.lock().unwrap().witnesses.clone()
+    }
+
+    fn uses_writer_snapshot(&self) -> bool {
+        self.counters.require_writer_snapshot.load(Ordering::SeqCst)
+    }
+
+    fn witnesses_in(&self, db: Option<&rusqlite::Connection>) -> LiveWitnesses {
+        let mut witnesses = self.witnesses();
+        if self.uses_writer_snapshot() {
+            witnesses.custody_intact &= db.is_some_and(|db| {
+                db.query_row(
+                    "SELECT epoch FROM linux_test_writer_v1 WHERE singleton=1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .is_ok_and(|epoch| epoch == 7)
+            });
+        }
+        witnesses
     }
 
     fn enrollment_binding(&self) -> (Id, Id, [u8; 32], u64) {

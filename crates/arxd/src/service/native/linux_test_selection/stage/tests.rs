@@ -2,6 +2,9 @@
 //! one-use preparation and fail-closed leaves. Startup never reads it.
 #![forbid(unsafe_code)]
 
+#[path = "tests/v2.rs"]
+mod v2;
+
 use std::{
     fs::{self, File},
     os::{
@@ -19,8 +22,7 @@ use super::{
         tests::{ConfigFixture, fixture_protection, write},
         verify_child,
     },
-    AssetPin, Assets, Cutoffs, Error, Expected, Golden, HostPins, HostPolicy, Identities, NAMES,
-    Preimage, Role, Stage, Storage, Workload, parse_stage, read_set, read_stage,
+    Error, Expected, NAMES, Preimage, Stage, VERSION, parse_stage, read_set, read_stage,
 };
 use crate::{
     service::{
@@ -65,7 +67,7 @@ pub(super) fn set(public: Option<&[u8]>, edit: impl Fn(&str, &mut Value)) -> [Ve
     };
     let host = finish(
         "host",
-        json!({"version": 1, "deployment": hx(0xd0, 16), "host": hx(0xd1, 16),
+        json!({"version": VERSION, "deployment": hx(0xd0, 16), "host": hx(0xd1, 16),
             "enrollment_generation": 7, "distribution": pin(&distribution),
             "identities": {"owner_uid": UID, "owner_gid": GID,
                 "actor_unit": "arxcovo-linux-test-actor.service", "service_unit": "arxd.service",
@@ -75,10 +77,12 @@ pub(super) fn set(public: Option<&[u8]>, edit: impl Fn(&str, &mut Value)) -> [Ve
                 "guest_closure": hx(0xaa, 32)},
             "golden": {"recipe": hx(0xb1, 32), "template": hx(0xb2, 16),
                 "generation": hx(0xb3, 16), "media_generation": 3,
+                "disk_length": 8192, "vars_length": 4096,
                 "disk_sha256": hx(0xb4, 32), "vars_sha256": hx(0xb5, 32)},
             "storage": {"quota_bytes": 1_u64 << 30, "quota_objects": 4096,
                 "probe_bytes": 1_u64 << 20, "probe_objects": 8},
             "storage_profile": super::profile::tests::profile_json(),
+            "custody": v2::custody(), "guest": v2::guest(),
             "workload": {"vcpus": 2, "guest_ram_mib": 2048, "overhead_ram_mib": 256,
                 "image_bytes": 1_u64 << 28, "metadata_bytes": 1_u64 << 20, "staging_bytes": 0},
             "policy": {"workload": hx(0xc1, 32), "network": hx(0xc2, 32),
@@ -86,7 +90,7 @@ pub(super) fn set(public: Option<&[u8]>, edit: impl Fn(&str, &mut Value)) -> [Ve
     );
     let release = finish(
         "release",
-        json!({"version": 1, "transaction": hx(0xe0, 16), "deployment": hx(0xd0, 16),
+        json!({"version": VERSION, "transaction": hx(0xe0, 16), "deployment": hx(0xd0, 16),
             "candidate": pin(&candidate), "host": pin(&host), "expected_elf": hx(0xe4, 32),
             "source_revision": hx(0xe1, 32), "policy_fingerprint": hx(0xe2, 32),
             "recovery_key": hx(0xe3, 32), "clock_domain": "clock_monotonic",
@@ -95,7 +99,7 @@ pub(super) fn set(public: Option<&[u8]>, edit: impl Fn(&str, &mut Value)) -> [Ve
     );
     let preparation = finish(
         "preparation",
-        json!({"version": 1, "purpose": "prepare", "transaction": hx(0xe0, 16),
+        json!({"version": VERSION, "purpose": "prepare", "transaction": hx(0xe0, 16),
             "deployment": hx(0xd0, 16), "release": pin(&release),
             "candidate_sha256": hex::encode(Sha256::digest(&candidate)),
             "nonce": hex::encode(NONCE), "invocation": hex::encode(INVOCATION),
@@ -157,7 +161,7 @@ fn stage_reads_one_coherent_generation() {
     assert_eq!(got.host, ([0xd1; 16], 7));
     assert_eq!(got.release, ([0xe1; 32], [0xe2; 32], [0xe3; 32]));
     assert_eq!(got.preimage, Preimage::Absent);
-    assert_pins(&got);
+    v2::assert_pins(&got);
     let p = got.preparation;
     assert_eq!(
         (p.nonce, p.transaction_id, p.deployment_id),
@@ -311,7 +315,12 @@ fn stage_rejects_mixed_generation_and_reuse() {
         }),
         ("unsupported version", None, |n, v| {
             if n == "host" {
-                v["version"] = 2.into();
+                v["version"] = (u64::from(VERSION) + 1).into();
+            }
+        }),
+        ("version-1 host record", None, |n, v| {
+            if n == "host" {
+                v["version"] = 1.into();
             }
         }),
         ("zero nonce", None, |n, v| {
@@ -383,7 +392,7 @@ fn stage_wire_is_strict_bounded_and_complete() {
     let base = set(None, |_, _| {});
     stage(&pair, &base);
     let prep = pair.dir.join("linux-test-preparation.json");
-    let mut duplicate = br#"{"version":1,"#.to_vec();
+    let mut duplicate = format!(r#"{{"version":{VERSION},"#).into_bytes();
     duplicate.extend_from_slice(&base[4][1..]);
     let mut trailing = base[4].clone();
     trailing.extend_from_slice(b"null");
@@ -450,114 +459,4 @@ fn stage_leaves_fail_closed_and_startup_never_reads_them() {
         );
         assert_eq!(loaded, Err(Error::Layout), "{name}");
     }
-}
-
-/// Every pinned golden field, including the sealed disk and VARS digests.
-fn assert_golden(golden: &Golden) {
-    let Golden {
-        recipe,
-        template,
-        generation,
-        media_generation,
-        disk_sha256,
-        vars_sha256,
-    } = golden;
-    assert_eq!(
-        (recipe.0, template.0, generation.0, *media_generation),
-        ([0xb1; 32], [0xb2; 16], [0xb3; 16], 3)
-    );
-    assert_eq!((disk_sha256.0, vars_sha256.0), ([0xb4; 32], [0xb5; 32]));
-}
-
-/// Every pinned host, release and preparation field is carried into the stage.
-fn assert_pins(got: &Stage) {
-    let HostPins {
-        identities:
-            Identities {
-                owner_uid,
-                owner_gid,
-                actor_unit,
-                service_unit,
-                roles,
-            },
-        assets:
-            Assets {
-                qemu,
-                seabios,
-                ovmf_code,
-                bootstrap,
-                qualifier_closure,
-                guest_closure,
-            },
-        golden,
-        storage:
-            Storage {
-                quota_bytes,
-                quota_objects,
-                probe_bytes,
-                probe_objects,
-            },
-        profile: _,
-        workload,
-        policy:
-            HostPolicy {
-                workload: workload_policy,
-                network,
-                hierarchy,
-            },
-    } = &got.host_pins;
-    let Workload {
-        vcpus,
-        guest_ram_mib,
-        overhead_ram_mib,
-        image_bytes,
-        metadata_bytes,
-        staging_bytes,
-    } = *workload;
-    assert_eq!((vcpus, guest_ram_mib, overhead_ram_mib), (2, 2048, 256));
-    assert_eq!(
-        (image_bytes, metadata_bytes, staging_bytes),
-        (1 << 28, 1 << 20, 0)
-    );
-    assert_eq!((*owner_uid, *owner_gid), (UID, GID));
-    assert_eq!(actor_unit, "arxcovo-linux-test-actor.service");
-    assert_eq!(service_unit, "arxd.service");
-    assert_eq!(roles.len(), 5);
-    assert!(roles.contains(&Role::Watchdog));
-    for (pin, byte) in [
-        (qemu, 0xa1),
-        (seabios, 0xa3),
-        (ovmf_code, 0xa5),
-        (bootstrap, 0xa7),
-    ] {
-        let AssetPin {
-            length,
-            sha256,
-            verity_sha256,
-        } = pin;
-        assert_eq!(
-            (*length, sha256.0, verity_sha256.0),
-            (4096, [byte; 32], [byte + 1; 32])
-        );
-    }
-    assert_eq!(
-        (qualifier_closure.0, guest_closure.0),
-        ([0xa9; 32], [0xaa; 32])
-    );
-    assert_golden(golden);
-    assert_eq!(
-        (*quota_bytes, *quota_objects, *probe_bytes, *probe_objects),
-        (1 << 30, 4096, 1 << 20, 8)
-    );
-    assert_eq!(
-        (workload_policy.0, network.0, hierarchy.0),
-        ([0xc1; 32], [0xc2; 32], [0xc3; 32])
-    );
-    let Cutoffs {
-        qualify,
-        activate,
-        revoke,
-    } = got.cutoffs;
-    assert_eq!((qualify, activate, revoke), (60_000, 15_000, 15_000));
-    assert_eq!(got.expected_elf, [0xe4; 32]);
 }

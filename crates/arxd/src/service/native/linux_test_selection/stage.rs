@@ -17,6 +17,10 @@
 //! only an `ARXQ` peer that resolved kernel credentials reaches it (F-3f).
 #![forbid(unsafe_code)]
 
+#[path = "stage/custody.rs"]
+mod custody;
+#[path = "stage/guest.rs"]
+mod guest;
 #[path = "stage/profile.rs"]
 mod profile;
 #[cfg(test)]
@@ -50,7 +54,7 @@ const NAMES: [&CStr; 5] = [
     c"linux-test-release.json",
     c"linux-test-preparation.json",
 ];
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 /// A lowercase, exact-length, nonzero hex identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -154,6 +158,8 @@ pub(super) struct Golden {
     pub(super) template: Hex<16>,
     pub(super) generation: Hex<16>,
     pub(super) media_generation: u64,
+    pub(super) disk_length: u64,
+    pub(super) vars_length: u64,
     pub(super) disk_sha256: Hex<32>,
     pub(super) vars_sha256: Hex<32>,
 }
@@ -171,6 +177,8 @@ struct HostRecord {
     golden: Golden,
     storage: Storage,
     storage_profile: StorageProfile,
+    custody: custody::Custody,
+    guest: guest::Guest,
     workload: Workload,
     policy: HostPolicy,
 }
@@ -183,11 +191,13 @@ pub(super) struct HostPins {
     pub(super) golden: Golden,
     pub(super) storage: Storage,
     pub(super) profile: StorageProfile,
+    custody: custody::Custody,
+    guest: guest::Guest,
     pub(super) workload: Workload,
     pub(super) policy: HostPolicy,
 }
 
-impl HostRecord {
+impl HostPins {
     fn coherent(&self, candidate: &ValidatedLinuxTestVmEnrollment) -> bool {
         let ids = &self.identities;
         let mut roles = ids.roles.clone();
@@ -206,11 +216,15 @@ impl HostRecord {
                 .iter()
                 .all(|pin| pin.length > 0)
             && self.golden.media_generation != 0
+            && (1..=self.custody.hard_bound.bytes).contains(&self.golden.disk_length)
+            && (1..=self.custody.hard_bound.bytes).contains(&self.golden.vars_length)
             && self.golden.disk_sha256 != self.golden.vars_sha256
+            && self.custody.coherent(&self.profile, st, ids.owner_gid)
+            && self.guest.coherent()
             && st.coherent()
             && self.workload.coherent(st)
             && self
-                .storage_profile
+                .profile
                 .coherent(st, ids.owner_gid, candidate.paths().0)
     }
 }
@@ -439,10 +453,21 @@ fn parse_stage<R: Resolver>(
     };
     let enrolled = EnrolledLinuxDistribution::from_receipt(Some(approved), distribution)
         .ok_or(Error::Config)?;
+    let host_pins = HostPins {
+        identities: host_record.identities,
+        assets: host_record.assets,
+        golden: host_record.golden,
+        storage: host_record.storage,
+        profile: host_record.storage_profile,
+        custody: host_record.custody,
+        guest: host_record.guest,
+        workload: host_record.workload,
+        policy: host_record.policy,
+    };
     let coherent = [host_record.version, release_record.version, prep.version] == [VERSION; 3]
         && matches!(prep.purpose, Purpose::Prepare)
         && host_record.enrollment_generation != 0
-        && host_record.coherent(&candidate_enrollment)
+        && host_pins.coherent(&candidate_enrollment)
         && release_record.coherent()
         && candidate_enrollment.matches_peer(
             prep.enrolled_peer.uid,
@@ -475,15 +500,7 @@ fn parse_stage<R: Resolver>(
         candidate: Arc::new(candidate_enrollment),
         distribution: enrolled,
         host: (host_record.host.0, host_record.enrollment_generation),
-        host_pins: HostPins {
-            identities: host_record.identities,
-            assets: host_record.assets,
-            golden: host_record.golden,
-            storage: host_record.storage,
-            profile: host_record.storage_profile,
-            workload: host_record.workload,
-            policy: host_record.policy,
-        },
+        host_pins,
         expected_elf: release_record.expected_elf.0,
         cutoffs: release_record.cutoffs,
         release: (

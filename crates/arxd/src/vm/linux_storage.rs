@@ -32,7 +32,8 @@ pub(crate) mod native;
 
 const UNKNOWN: NativeRefusal = NativeRefusal::DiskCeilingUnverified;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DirectoryIdentity {
     mount: u64,
     device: (u32, u32),

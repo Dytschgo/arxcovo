@@ -61,19 +61,22 @@ impl InstalledControlEntry {
         self.slot.registered()
     }
 
-    /// Opens the single runtime through the slot with `effects` (eagerly at startup or lazily
-    /// for `ARXQ`); background work starts only after registration. `Ok(None)` once shutdown
-    /// began.
+    /// Composes P0 and opens P1/P2 under the same slot lock, at startup or for `ARXQ`.
+    /// Runtime jobs start only after registration.
     pub(crate) async fn open_runtime(
         self: &Arc<Self>,
-        effects: Arc<dyn InstalledTestEffects>,
+        compose: impl FnOnce() -> Option<Arc<dyn InstalledTestEffects>> + Send + 'static,
     ) -> Result<Option<Arc<InstalledTestRuntime>>> {
         let state_root = self.state_root.clone();
         let selection = self.selection.clone();
         let handle = tokio::runtime::Handle::current();
         self.slot
             .get_or_open(move || {
-                InstalledTestRuntime::open(&state_root, selection, effects, handle)
+                compose()
+                    .map(|effects| {
+                        InstalledTestRuntime::open(&state_root, selection, effects, handle)
+                    })
+                    .transpose()
             })
             .await
     }
@@ -87,11 +90,12 @@ impl InstalledControlEntry {
         self.selection.replace(None)
     }
 
-    /// Synchronous lock-free shutdown fence: never waits on VM/store mutexes.
+    /// Stop the registered runtime before closing the selection. When there is no
+    /// runtime, the slot's stop flag prevents an in-flight open from admitting work.
     pub(crate) fn stop_accepting(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        self.selection.close();
         self.slot.stop();
+        self.selection.close();
     }
 
     /// Drain whichever runtime was registered (eagerly at startup or lazily via `ARXQ`),
@@ -137,10 +141,9 @@ impl InstalledControlEntry {
             return Ok(Some(rt));
         }
         // A peer authenticated against a runtime that has since closed holds no stage pin.
-        let Some(effects) = pinned.and_then(|digest| (self.lazy_effects)(digest)) else {
-            return Ok(None);
-        };
-        self.open_runtime(effects).await
+        let compose = self.lazy_effects.clone();
+        self.open_runtime(move || pinned.and_then(|digest| compose(digest)))
+            .await
     }
 
     /// The runtime a read-only recovery readback may consult: only one already registered.

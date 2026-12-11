@@ -1,0 +1,255 @@
+//! Service facade for installed storage. Writer sessions stay on one custody thread.
+#![forbid(unsafe_code)]
+
+mod anchor;
+mod descriptors;
+pub(in crate::vm::linux_storage) mod helper;
+mod pins;
+pub(in crate::vm::linux_storage) mod recovery;
+mod session;
+#[cfg(test)]
+mod tests;
+mod turnover;
+pub(in crate::vm::linux_storage) use session::no_open_attempt;
+#[cfg(test)]
+pub(in crate::vm::linux_storage) use session::run_interrupted_recovery;
+#[cfg(test)]
+pub(crate) use tests::test_custody_pins;
+
+pub(crate) use pins::{
+    BackingPins, DirectoryPins, OuterPins, ProbePins, StageCustodyPins, TrimPins,
+};
+
+use self::{
+    descriptors::{Held, ObservedRoles},
+    session::{Call, CloneGrantSource, PublishedWriter, Request, serve},
+};
+use super::{
+    AllocatorIssuer, Closed, EnforcedGroupQuota, ProfilePins, StorageFactory, TrimPolicy,
+    UNCONFIRMED, require_view,
+};
+use crate::{
+    store::vm::{VmStore, installed_linux::PreparedCloneCustody},
+    vm::{Id, InstalledCreatePlan, linux_storage::clone::enrollment::LiveProvisioning},
+};
+use anyhow::Result;
+use rusqlite::Connection;
+use std::{
+    fs::File,
+    os::fd::{AsFd, OwnedFd},
+    sync::{Arc, Mutex, OnceLock, Weak, mpsc},
+    time::{Duration, Instant},
+};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Host observations only. Store, writer and scope authority stay in custody.
+pub(crate) struct HostStorageProducers {
+    allocator: Box<dyn AllocatorIssuer + Send>,
+    // Held for the confined quota transport in Step 3e.
+    _group_quota: Box<dyn EnforcedGroupQuota + Send>,
+    trim: Box<dyn TrimPolicy + Send>,
+}
+
+/// Owned roles delivered by protected manager activation. The caller cannot
+/// substitute a path for any of these descriptors.
+pub(crate) struct ManagerStorageRoles {
+    pub(crate) descriptors: Vec<OwnedFd>,
+    pub(crate) writer_manager: OwnedFd,
+    /// Census and hard bound attested by the protected volume provisioner.
+    pub(in crate::vm::linux_storage) provisioning: LiveProvisioning,
+}
+
+pub(crate) use helper::{manager_entry, writer_entry};
+pub(in crate::vm::linux_storage) use recovery::RecoveryJournal;
+
+impl HostStorageProducers {
+    pub(crate) const fn stock() -> Option<(ManagerStorageRoles, Self)> {
+        None
+    }
+
+    /// Step 3e installs the helper-local allocator and trim observation
+    /// providers. This entry has no supervisor or manager socket.
+    pub(super) const fn stock_writer() -> Option<Self> {
+        None
+    }
+}
+
+pub(crate) struct InstalledStorageCustody {
+    pending: Mutex<Option<(Held, OwnedFd)>>,
+    bound: OnceLock<Bound>,
+    descriptors: Weak<ObservedRoles>,
+    endpoint: [u8; 32],
+}
+
+struct Bound {
+    writer: PublishedWriter,
+    store: Arc<VmStore>,
+    requests: mpsc::SyncSender<Call>,
+}
+
+impl InstalledStorageCustody {
+    /// P0: qualify the allocator and read-only quota view without a store or route.
+    pub(crate) fn qualify(
+        profile: &ProfilePins,
+        names: (&str, Option<&str>),
+        pins: StageCustodyPins,
+        activation: Option<(ManagerStorageRoles, HostStorageProducers)>,
+    ) -> Result<Self, Closed> {
+        let (roles, producers) = activation.ok_or(Closed::AllocatorUnavailable)?;
+        rustix::io::fcntl_setfd(&roles.writer_manager, rustix::io::FdFlags::CLOEXEC)
+            .map_err(|_| Closed::Roles)?;
+        let held = Held::open(profile, names, roles.descriptors, pins, producers)?;
+        held.qualify_volume(&roles.provisioning)?;
+        let factory = StorageFactory::open(
+            held.descriptors.roles.profile(),
+            held.descriptors
+                .roles
+                .pinned(held.descriptors.workspace.as_fd()),
+            &session::UnboundIssuer,
+            Some(&*held.producers.allocator),
+        )?;
+        factory.qualify_allocator()?;
+        require_view(
+            held.descriptors.view.as_fd(),
+            &held.descriptors.roles.profile().enrollment,
+        )
+        .map_err(|_| Closed::Roles)?;
+        let endpoint = held
+            .descriptors
+            .observe()
+            .map_err(|_| Closed::Roles)?
+            .endpoint;
+        Ok(Self {
+            descriptors: Arc::downgrade(&held.descriptors),
+            pending: Mutex::new(Some((held, roles.writer_manager))),
+            bound: OnceLock::new(),
+            endpoint,
+        })
+    }
+
+    /// P1: use the shared store. A failed bind consumes this custody incarnation.
+    pub(crate) fn bind_store(&self, store: Arc<VmStore>) -> Result<()> {
+        self.bind_store_with_recovery(store, None)
+    }
+
+    pub(in crate::vm::linux_storage) fn bind_store_with_recovery(
+        &self,
+        store: Arc<VmStore>,
+        journal: Option<Box<dyn RecoveryJournal>>,
+    ) -> Result<()> {
+        let (held, manager) = self
+            .pending
+            .lock()
+            .map_err(|_| UNCONFIRMED)?
+            .take()
+            .ok_or(UNCONFIRMED)?;
+        let (ready, startup) = mpsc::sync_channel(1);
+        let (requests, queue) = mpsc::sync_channel(1);
+        let writer = PublishedWriter::default();
+        let worker_writer = writer.clone();
+        let by = Instant::now() + TIMEOUT;
+        let worker_store = Arc::clone(&store);
+        std::thread::Builder::new()
+            .name("arx-storage-custody".into())
+            .spawn(move || {
+                serve(
+                    &held,
+                    manager,
+                    &worker_store,
+                    journal.as_deref(),
+                    (&ready, &queue, &worker_writer),
+                    by,
+                );
+            })?;
+        startup
+            .recv_timeout(by.saturating_duration_since(Instant::now()))
+            .map_err(|_| UNCONFIRMED)??;
+        self.bound
+            .set(Bound {
+                writer,
+                store,
+                requests,
+            })
+            .map_err(|_| UNCONFIRMED)?;
+        Ok(())
+    }
+
+    pub(crate) fn writer_identity(&self) -> Option<[u8; 32]> {
+        self.bound.get()?.writer.bootstrap_identity()
+    }
+
+    pub(crate) fn writer_epoch_id(&self) -> Option<Id> {
+        self.writer_identity().map(|digest| {
+            let mut id = [0; 16];
+            id.copy_from_slice(&digest[..16]);
+            id
+        })
+    }
+
+    /// Read one descriptor sample and verify the writer using the caller's snapshot.
+    /// Descriptors live with the worker, but this read never queues behind a writer request.
+    pub(crate) fn observation(
+        &self,
+        db: Option<&Connection>,
+    ) -> Result<([u8; 32], [u8; 32], Option<u64>)> {
+        let by = Instant::now() + TIMEOUT;
+        if let Some(bound) = self.bound.get() {
+            let binding = bound.writer.get()?;
+            if let Some(db) = db {
+                binding.check(db)?;
+            } else {
+                bound.store.read_only(|db| binding.check(db))?;
+            }
+        } else if self.pending.lock().map_err(|_| UNCONFIRMED)?.is_none() {
+            return Err(UNCONFIRMED.into());
+        }
+        let sample = self.descriptors.upgrade().ok_or(UNCONFIRMED)?.observe()?;
+        if sample.endpoint != self.endpoint || Instant::now() >= by {
+            return Err(UNCONFIRMED.into());
+        }
+        Ok((sample.mount, sample.endpoint, sample.free))
+    }
+
+    pub(crate) fn probe(&self, bytes: u64, objects: u64) -> Result<()> {
+        self.request(|done| Request::Probe(bytes, objects, done))
+    }
+
+    pub(crate) async fn prepare_clone(
+        &self,
+        plan: InstalledCreatePlan,
+        grants: CloneGrantSource,
+    ) -> Result<PreparedCloneCustody> {
+        let (done, reply) = tokio::sync::oneshot::channel();
+        let by = self.submit(Request::Prepare(Box::new(plan), grants, done))?;
+        tokio::time::timeout_at(by.into(), reply)
+            .await
+            .map_err(|_| UNCONFIRMED)?
+            .map_err(|_| UNCONFIRMED)?
+    }
+
+    pub(crate) fn open_restart_media(&self) -> Result<(File, File)> {
+        self.request(Request::Restart).map(|never| match never {})
+    }
+
+    fn request<T>(
+        &self,
+        request: impl FnOnce(mpsc::SyncSender<Result<T>>) -> Request,
+    ) -> Result<T> {
+        let (done, reply) = mpsc::sync_channel(1);
+        let by = self.submit(request(done))?;
+        reply
+            .recv_timeout(by.saturating_duration_since(Instant::now()))
+            .map_err(|_| UNCONFIRMED)?
+    }
+
+    fn submit(&self, request: Request) -> Result<Instant> {
+        let bound = self.bound.get().ok_or(UNCONFIRMED)?;
+        let by = Instant::now() + TIMEOUT;
+        bound
+            .requests
+            .try_send(Call { by, request })
+            .map_err(|_| UNCONFIRMED)?;
+        Ok(by)
+    }
+}

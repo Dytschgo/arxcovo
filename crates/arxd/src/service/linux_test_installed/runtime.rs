@@ -8,11 +8,27 @@ mod clock_fence;
 mod clone_grant;
 mod delivery;
 mod drain;
+mod open;
 mod recovery;
 
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
 pub(crate) use clone_grant::CloneGrant;
 pub(crate) use clone_grant::CloneGrants;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) use clone_grant::edge::{CheckpointGuard, CloneGrantEdge};
 pub(crate) use delivery::ReplyLifecycle;
 
 use super::{
@@ -48,16 +64,17 @@ use crate::{
         },
         linux_committed::proof::CommittedClone,
         linux_test::BootEpoch,
-        new_id, open_custody_sqlite,
+        new_id,
     },
     vm::{
         Clock, ClockReading, DiskClaim, FailureReason, HostObservation, Id,
         InstalledCreateAdmission, InstalledCreatePlan, InstalledCreateRequest, MAX_UTC_MS,
-        OperationStatus, Refusal, RequestId, Resources, Status, VmController, VmPolicy, VmStatus,
+        OperationStatus, Refusal, RequestId, Resources, Status, VmController, VmStatus,
     },
 };
 use anyhow::{Result, ensure};
 use ring::hmac;
+use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -209,6 +226,15 @@ pub(crate) struct QualificationResult {
 pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
     fn now(&self) -> (ReleaseClockReading, Instant);
     fn witnesses(&self) -> LiveWitnesses;
+    fn uses_writer_snapshot(&self) -> bool {
+        false
+    }
+    fn witnesses_in(&self, _: Option<&Connection>) -> LiveWitnesses {
+        self.witnesses()
+    }
+    fn revocation_witnesses(&self) -> LiveWitnesses {
+        self.witnesses()
+    }
     fn enrollment_binding(&self) -> (Id, Id, [u8; 32], u64);
     fn host_observation(&self) -> (HostObservation, Resources);
     fn clone_disk_claim(&self) -> DiskClaim;
@@ -246,10 +272,9 @@ pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
         plan: &InstalledCreatePlan,
         authorize: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> BoxFuture<'_, std::result::Result<PreparedCloneCustody, CloneEffectFailure>>;
-    /// Grant-held preparation (alignment §4.6): `grants` issues one exact Clone grant per
-    /// guarded edge under the held release guard. Native storage holds each returned token
-    /// through that edge's syscall (`begin_admitted_preparation`); the default adapts a
-    /// boolean-only port by acquiring and checking a fresh grant at each edge.
+    /// Grant-held preparation (alignment ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§4.6): `grants` issues one exact Clone grant per
+    /// guarded edge under the held release guard. Native custody checks the exact token
+    /// before transmission and before committing the checkpoint.
     fn prepare_clone_granted(
         &self,
         plan: &InstalledCreatePlan,
@@ -289,6 +314,16 @@ pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
     fn bind_store(&self, _: &VmController<InstalledClock>, _: &InstalledScope) -> Result<()> {
         Ok(())
     }
+    /// Whether the runtime can qualify or recover live work. Fixture backends are ready on open.
+    fn custody_ready(&self) -> bool {
+        true
+    }
+
+    /// P2: binds the actor route after the existing VM store and storage writer are bound.
+    fn bind_route(&self, _: &VmController<InstalledClock>, _: &InstalledScope) -> Result<()> {
+        Ok(())
+    }
+
     /// Deterministic test barrier inside real runtime, worker and handler paths.
     #[cfg(test)]
     fn barrier(&self, _point: &'static str) {}
@@ -361,7 +396,6 @@ pub(crate) struct InstalledTestRuntime {
     pub(crate) sessions: Arc<SessionController<DynLiveBackend>>,
     pub(crate) release: Arc<ReleaseGate>,
     /// Service-side effect grants; closed with the release (F-3b issues and pushes them).
-    grants: Arc<GrantRegistry>,
     pub(crate) effects: Arc<dyn InstalledTestEffects>,
     pub(crate) host_id: Id,
     pub(crate) cursor_key: hmac::Key,
@@ -377,6 +411,7 @@ pub(crate) struct InstalledTestRuntime {
     qualify_serial: Arc<tokio::sync::Mutex<()>>,
     preimage_enrollment: Option<Arc<ValidatedLinuxTestVmEnrollment>>,
     resume: Mutex<Vec<delivery::RunKey>>,
+    startup_reaps: Mutex<Vec<OwnedTestVm>>,
 }
 
 fn ensure_private_dir(path: &Path) -> Result<()> {
@@ -410,105 +445,23 @@ fn enrollment_input(
 }
 
 impl InstalledTestRuntime {
-    /// Open the installed Linux TEST runtime under `<state_root>/linux-test/`. Reconciles any
-    /// durable Start boot intent against the held live journal BEFORE generic VM recovery.
-    /// Spawns nothing until `start_background` runs AFTER ownership is registered.
-    pub(crate) fn open(
-        state_root: &Path,
-        selection: Arc<InstalledLinuxSelection>,
-        effects: Arc<dyn InstalledTestEffects>,
-        runtime_handle: tokio::runtime::Handle,
-    ) -> Result<Arc<Self>> {
-        // A failed or latched paired clock refuses before any TEST directory or store exists.
-        if let Some(clock) = effects.paired_clock() {
-            clock.sample()?;
-        }
-        let root: PathBuf = state_root.join("linux-test");
-        let vm_dir = root.join("vm");
-        ensure_private_dir(&root)?;
-        ensure_private_dir(&vm_dir)?;
-
-        let release = Arc::new(ReleaseGate::open(&root)?);
-        let grants = match effects.grant_registry() {
-            Some(session) => session,
-            None => Arc::new(GrantRegistry::new(1).ok_or_else(|| anyhow::anyhow!("epoch"))?),
-        };
-        // A journal created by this open cannot prove that an earlier submission is absent.
-        let live_existed = root.join("live.sqlite3").try_exists()?;
-        let (live_db, live_custody) = open_custody_sqlite(&root, "live")?;
-        let sessions = SessionController::open(
-            DynLiveBackend(effects.live_backend()),
-            runtime_handle.clone(),
-            live_db,
-        )?;
-        let witnesses = effects.witnesses();
-        let binding = effects.enrollment_binding();
-        let input = enrollment_input(&witnesses, binding);
-        let startup = recovery::StartupReconciler::new(&sessions, live_existed, &input);
-        let controller = Arc::new(VmController::open_with_pre_recovery(
-            &vm_dir,
-            VmPolicy::default(),
-            InstalledClock(effects.clone()),
-            |db, now| startup.reconcile(db, now),
-        )?);
-        if let Some(clock) = effects.paired_clock() {
-            let fence = VmController::installed_fence_hook(&controller);
-            let (release, grants) = (Arc::downgrade(&release), Arc::downgrade(&grants));
-            clock.on_failure(Box::new(move || {
-                fence();
-                release.upgrade().iter().for_each(|r| r.close_immediately());
-                grants.upgrade().iter().for_each(|g| g.close());
-            }));
-        }
-        let pre_unresolved = startup.unresolved();
-        let resume = Mutex::new(startup.take_resume());
-        let host_id = controller.foreground_host_id()?;
-        let scope = controller.installed_ensure_enrollment(&input)?;
-
-        #[cfg(test)]
-        effects.on_store_open(&controller, &scope);
-        effects.bind_store(&controller, &scope)?;
-
-        let mut secret = [0u8; 32];
-        getrandom::fill(&mut secret).map_err(|_| anyhow::anyhow!("cursor key unavailable"))?;
-        let preimage_enrollment = selection.snapshot().enrollment;
-        let instance = Arc::new(Self {
-            selection,
-            scope,
-            controller,
-            sessions,
-            release,
-            grants,
-            effects,
-            host_id,
-            cursor_key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
-            root,
-            vm_dir,
-            live_custody,
-            shutdown: Shutdown::default(),
-            stopped: AtomicBool::new(false),
-            background_started: AtomicBool::new(false),
-            jobs: drain::Jobs::new(runtime_handle),
-            inverse_lock: tokio::sync::Mutex::new(()),
-            qualify_serial: Arc::default(),
-            preimage_enrollment,
-            resume,
-        });
-        if instance.reconcile_startup()? || pre_unresolved {
-            // Spawn-free: a latched inverse is scheduled by `start_background` after registration.
-            instance.latch_unresolved();
-        }
-        Ok(instance)
-    }
-
     /// Start the dedicated internal TTL expiry scheduler, the passive witness/expiry observer
     /// and projection of already dispatched runs. Must run ONLY AFTER the caller has
     /// registered `Arc<Self>` so cancelled startup can never leak an orphan background task.
     pub(crate) fn start_background(self: &Arc<Self>) {
         if self.stopped.load(Ordering::SeqCst)
+            || !self.effects.custody_ready()
             || self.background_started.swap(true, Ordering::SeqCst)
         {
             return;
+        }
+        let reap = self
+            .startup_reaps
+            .lock()
+            .map(|mut reap| std::mem::take(&mut *reap))
+            .unwrap_or_default();
+        for vm in reap {
+            let _ = self.sessions.reap(vm, self.now_ms());
         }
         self.resume_dispatched_runs();
         if let Some(pending) = self.release.pending_inverse() {
@@ -528,7 +481,7 @@ impl InstalledTestRuntime {
                     _ = ticker.tick() => {
                         runtime.reap_finished_jobs();
                         if let Some(now) = mono_ms(&*runtime.effects) {
-                            runtime.grants.expire(now);
+                            runtime.release.grants.expire(now);
                         }
                         runtime.poll_release_health().await;
                         let _ = runtime.reap_expired_once().await;
@@ -566,8 +519,11 @@ impl InstalledTestRuntime {
                 .is_ok()
     }
 
-    fn live_witnesses_with_custody(&self) -> (LiveWitnesses, ReleaseClockReading, bool) {
-        let mut witnesses = self.effects.witnesses();
+    fn live_witnesses_with_custody(
+        &self,
+        db: Option<&Connection>,
+    ) -> (LiveWitnesses, ReleaseClockReading, bool) {
+        let mut witnesses = self.effects.witnesses_in(db);
         let (now, _) = self.effects.now();
         let local_ok = self.verify_local_custody();
         if !local_ok {
@@ -578,8 +534,8 @@ impl InstalledTestRuntime {
 
     /// Witnesses, clocks, scope and custody, sampled INSIDE `ReleaseGate.state` and the
     /// selection writer against the snapshot taken under them.
-    fn sample_live(&self, snap: &Selection) -> WitnessSample {
-        let (witnesses, now, local_custody_ok) = self.live_witnesses_with_custody();
+    fn sample_live(&self, snap: &Selection, db: Option<&Connection>) -> WitnessSample {
+        let (witnesses, now, local_custody_ok) = self.live_witnesses_with_custody(db);
         let scope_ok = self.scope_matches_witnesses(&witnesses)
             && snap
                 .enrollment
@@ -590,6 +546,23 @@ impl InstalledTestRuntime {
             now,
             scope_ok,
             local_custody_ok,
+        }
+    }
+
+    // Take the VM connection before the release locks. A guarded commit already
+    // holds it and supplies that same connection, including its uncommitted rows.
+    fn with_witness_connection<T>(
+        &self,
+        db: Option<&Connection>,
+        run: impl FnOnce(Option<&Connection>) -> T,
+    ) -> Result<T> {
+        match db {
+            Some(db) => Ok(run(Some(db))),
+            None if self.effects.uses_writer_snapshot() => self
+                .controller
+                .compose_store()
+                .read_only(|db| Ok(run(Some(db)))),
+            None => Ok(run(None)),
         }
     }
 
@@ -629,10 +602,13 @@ impl InstalledTestRuntime {
             return Err(ReleaseDenial::Closed);
         }
         let result = self
-            .release
-            .check_live(&self.selection, binding, expected_digest, |snap| {
-                self.sample_live(snap)
-            });
+            .with_witness_connection(None, |db| {
+                self.release
+                    .check_live(&self.selection, binding, expected_digest, |snap| {
+                        self.sample_live(snap, db)
+                    })
+            })
+            .map_err(|_| ReleaseDenial::Closed)?;
         if let Err(ReleaseDenial::WitnessLost(digest, incarnation)) = result {
             self.on_witness_lost(digest, incarnation);
         }
@@ -647,11 +623,12 @@ impl InstalledTestRuntime {
         binding: &IntakeBinding,
         expected_digest: [u8; 32],
         reply: &ReplyLifecycle,
+        db: Option<&Connection>,
     ) -> std::result::Result<ReleaseCommitGuard<'_>, Refusal> {
         if reply.cancelled_before_reply() {
             return Err(Refusal::Shutdown);
         }
-        let guard = self.hold_release(binding, expected_digest)?;
+        let guard = self.hold_release(binding, expected_digest, db)?;
         if reply.cancelled_before_reply() {
             return Err(Refusal::Shutdown);
         }
@@ -664,16 +641,21 @@ impl InstalledTestRuntime {
         self: &Arc<Self>,
         binding: &IntakeBinding,
         expected_digest: [u8; 32],
+        db: Option<&Connection>,
     ) -> std::result::Result<ReleaseCommitGuard<'_>, Refusal> {
         if self.stopped.load(Ordering::SeqCst) {
             return Err(Refusal::Shutdown);
         }
-        let held = self.release.check_and_hold_live(
-            &self.selection,
-            binding,
-            Some(expected_digest),
-            |snap| self.sample_live(snap),
-        );
+        let held = self
+            .with_witness_connection(db, |db| {
+                self.release.check_and_hold_live(
+                    &self.selection,
+                    binding,
+                    Some(expected_digest),
+                    |snap| self.sample_live(snap, db),
+                )
+            })
+            .map_err(|_| Refusal::StateUnavailable)?;
         match held {
             Ok(guard) if self.stopped.load(Ordering::SeqCst) => {
                 drop(guard);
@@ -700,8 +682,12 @@ impl InstalledTestRuntime {
             return;
         }
         let lost = self
-            .release
-            .observe_active_health(&self.selection, |snap| self.sample_live(snap));
+            .with_witness_connection(None, |db| {
+                self.release
+                    .observe_active_health(&self.selection, |snap| self.sample_live(snap, db))
+            })
+            .ok()
+            .flatten();
         if let Some(pending) = lost.or_else(|| self.release.pending_inverse()) {
             let _ = self.run_internal_inverse(InverseKey::of(pending)).await;
         }
@@ -711,7 +697,6 @@ impl InstalledTestRuntime {
     /// both locks; this path performs no session or selection write and only schedules the
     /// keyed inverse, which proves the obligation is still pending before any effect.
     fn on_witness_lost(self: &Arc<Self>, digest: [u8; 32], incarnation: u64) {
-        self.grants.retire_activation(digest);
         #[cfg(test)]
         self.effects.barrier("witness_lost");
         let pending = self
@@ -744,8 +729,6 @@ impl InstalledTestRuntime {
     /// Only the still-pending journal obligation for `key`, with no successor activation and a
     /// session gate that is still `key`'s or fenced, may fence, drain, restore and complete.
     async fn run_internal_inverse_locked(&self, key: InverseKey) -> bool {
-        // Held grants of the lost or revoked activation admit nothing from here on.
-        self.grants.retire_activation(key.digest);
         let still_pending = self
             .release
             .pending_inverse()
@@ -765,7 +748,7 @@ impl InstalledTestRuntime {
             .await
             .is_ok();
         let restored = drained && self.effects.restore_preimage().is_ok();
-        let (fresh_w, fresh_now, _) = self.live_witnesses_with_custody();
+        let (fresh_w, fresh_now, _) = self.live_witnesses_with_custody(None);
         let confirmation = InverseConfirmation {
             digest: key.digest,
             observed_preimage_digest: fresh_w.public_preimage_digest,
@@ -823,7 +806,7 @@ impl InstalledTestRuntime {
         {
             return None;
         }
-        let (witnesses, now, _) = self.live_witnesses_with_custody();
+        let (witnesses, now, _) = self.live_witnesses_with_custody(None);
         self.release.readback(request, &witnesses, now).ok()
     }
 
@@ -861,24 +844,28 @@ impl InstalledTestRuntime {
                 let Ok(public) = self.effects.public_preimage() else {
                     return ControlOutcome::Refused;
                 };
-                self.release.activate(
-                    &self.selection,
-                    (&record, public),
-                    snap.incarnation,
-                    |_| self.live_witnesses_with_custody(),
-                    |_| {
-                        ensure!(
-                            sessions.reopen_public_epoch(digest),
-                            "session controller closed during activation"
-                        );
-                        Ok(())
-                    },
-                )
+                self.with_witness_connection(None, |db| {
+                    self.release.activate(
+                        &self.selection,
+                        (&record, public),
+                        snap.incarnation,
+                        |_| self.live_witnesses_with_custody(db),
+                        |_| {
+                            ensure!(
+                                sessions.reopen_public_epoch(digest),
+                                "session controller closed during activation"
+                            );
+                            Ok(())
+                        },
+                    )
+                })
+                .unwrap_or(ControlOutcome::Unconfirmed)
             }
             ControlRequest::Revoke { record } => {
                 let _lifecycle = self.inverse_lock.lock().await;
                 let res = self.release.revoke(&self.selection, &record, |snap| {
-                    let (witnesses, now, _) = self.live_witnesses_with_custody();
+                    let witnesses = self.effects.revocation_witnesses();
+                    let (now, _) = self.effects.now();
                     (witnesses, now, snap.incarnation == peer.incarnation)
                 });
                 match res.needs_inverse {
@@ -910,14 +897,16 @@ impl InstalledTestRuntime {
     }
 
     async fn run_qualify(self: &Arc<Self>, peer: &ControlPeerBinding) -> ControlOutcome {
-        if self.selection.snapshot().incarnation != peer.incarnation {
+        if !self.effects.custody_ready()
+            || self.selection.snapshot().incarnation != peer.incarnation
+        {
             return ControlOutcome::Refused;
         }
         // A concurrent qualify refuses; the permit spans reservation, both producers and commit.
         let Ok(serial) = Arc::clone(&self.qualify_serial).try_lock_owned() else {
             return ControlOutcome::Refused;
         };
-        let (witnesses, now, _) = self.live_witnesses_with_custody();
+        let (witnesses, now, _) = self.live_witnesses_with_custody(None);
         // The one-use preparation is spent durably before any qualifier birth or probe, so a
         // crash, timeout or lost reply afterwards can never qualify through it again.
         match self.effects.preparation() {
@@ -978,22 +967,22 @@ impl InstalledTestRuntime {
             lh03: qual.lh03,
             provenance: qual.provenance,
         };
-        let sample = |snap: &Selection| {
-            let mut s = self.sample_live(snap);
-            let target = candidate.as_deref().or(snap.enrollment.as_deref());
-            s.scope_ok = self.scope_matches_witnesses(&s.witnesses)
-                && target.is_some_and(|e| {
-                    e.matches_peer(peer.uid, peer.gid, &peer.principal)
-                        && self.enrollment_in_scope(e)
-                });
-            s
-        };
-        match self
-            .release
-            .commit_qualification(&self.selection, commit, sample, |_| Ok(()))
-        {
-            Ok(_) => ControlOutcome::Qualified,
-            Err(_) => ControlOutcome::Refused,
+        match self.with_witness_connection(None, |db| {
+            let sample = |snap: &Selection| {
+                let mut s = self.sample_live(snap, db);
+                let target = candidate.as_deref().or(snap.enrollment.as_deref());
+                s.scope_ok = self.scope_matches_witnesses(&s.witnesses)
+                    && target.is_some_and(|e| {
+                        e.matches_peer(peer.uid, peer.gid, &peer.principal)
+                            && self.enrollment_in_scope(e)
+                    });
+                s
+            };
+            self.release
+                .commit_qualification(&self.selection, commit, sample, |_| Ok(()))
+        }) {
+            Ok(Ok(_)) => ControlOutcome::Qualified,
+            _ => ControlOutcome::Refused,
         }
     }
 
@@ -1069,17 +1058,18 @@ impl InstalledTestRuntime {
         )
     }
 
-    /// Synchronously invalidate public release and close admission completely lock-free.
-    /// Never waits on `VmController.gate` or `VmStore.db` mutexes.
+    /// Seal new checkpoints immediately and leave the public selection visible until
+    /// an already-admitted final guard has finished. The wait takes only the registry leaf.
     pub(crate) fn stop_accepting(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        self.release.grants.request_close();
         self.jobs.seal();
         self.release.close_immediately();
-        self.grants.close();
-        self.selection.close();
         self.sessions.close_admission();
-        self.shutdown.cancel();
         self.controller.fence_admission();
+        self.release.grants.wait_for_checkpoints();
+        self.selection.close();
+        self.shutdown.cancel();
     }
 
     /// Exact current outbox row for `operation` in this scope, if still unsettled.
@@ -1134,7 +1124,8 @@ impl InstalledTestRuntime {
             resources,
             golden,
         };
-        let gate = || self.hold_live_release_for(binding, admitted_digest, reply);
+        let gate =
+            |db: &Connection| self.hold_live_release_for(binding, admitted_digest, reply, Some(db));
         let admission = ctl.installed_admit_create(&self.scope, &req, &storage, gate)?;
         let plan = match admission {
             Err(reason) => return Ok(Err(reason)),
@@ -1181,7 +1172,14 @@ impl InstalledTestRuntime {
                         &runtime.scope,
                         &plan,
                         &custody,
-                        || runtime.hold_live_release_for(&binding, admitted_digest, &reply),
+                        |db| {
+                            runtime.hold_live_release_for(
+                                &binding,
+                                admitted_digest,
+                                &reply,
+                                Some(db),
+                            )
+                        },
                     );
                     match published {
                         Ok(Ok((Status::Succeeded, committed))) => {
@@ -1283,8 +1281,8 @@ impl InstalledTestRuntime {
         reply: &ReplyLifecycle,
     ) -> Result<std::result::Result<OperationStatus, Refusal>> {
         self.controller
-            .installed_operation(&self.scope, operation_id, || {
-                self.hold_live_release_for(binding, admitted_digest, reply)
+            .installed_operation(&self.scope, operation_id, |db| {
+                self.hold_live_release_for(binding, admitted_digest, reply, Some(db))
             })
     }
 }

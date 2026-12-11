@@ -25,7 +25,7 @@ pub(in crate::vm::linux_storage) struct TrimEvidence {
     pub(in crate::vm::linux_storage) explicit: TrimAccess,
 }
 
-pub(super) fn require_exclusion(
+pub(in crate::vm::linux_storage) fn require_exclusion(
     evidence: Option<TrimEvidence>,
     workspace: DirectoryIdentity,
     revision: Id,

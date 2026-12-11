@@ -33,13 +33,13 @@ fn create_replay_and_refusals_never_select_scope() -> Result<()> {
     s.create_and_publish([0x31; 16], [0x41; 16], 1)?;
     let epoch = writer_epoch(&s)?;
     let (req, storage) = s.new_req([0x31; 16], [0x41; 16], 1, 2001);
-    let replay = c.installed_admit_create(sc, &req, &storage, || Ok(()))?;
+    let replay = c.installed_admit_create(sc, &req, &storage, |_| Ok(()))?;
     assert!(matches!(replay, Ok(InstalledCreateAdmission::Existing(..))));
     assert_eq!((reserves(&storage), writer_epoch(&s)?), (0, epoch));
 
     // Release-gate refusal at entry.
     let (req, storage) = s.new_req([0x32; 16], [0x42; 16], 2, 2002);
-    let refused = c.installed_admit_create(sc, &req, &storage, || {
+    let refused = c.installed_admit_create(sc, &req, &storage, |_| {
         Err::<(), _>(Refusal::QualificationMissing)
     })?;
     assert!(matches!(refused, Err(Refusal::QualificationMissing)));
@@ -48,7 +48,7 @@ fn create_replay_and_refusals_never_select_scope() -> Result<()> {
     // Capacity refusal: a template outside the scope.
     let (mut req, storage) = s.new_req([0x33; 16], [0x43; 16], 3, 2003);
     req.template_id = [0x77; 16];
-    let refused = c.installed_admit_create(sc, &req, &storage, || Ok(()))?;
+    let refused = c.installed_admit_create(sc, &req, &storage, |_| Ok(()))?;
     assert!(matches!(refused, Err(Refusal::NotFound)));
     assert_eq!((reserves(&storage), writer_epoch(&s)?), (0, epoch));
 
@@ -66,7 +66,7 @@ fn create_replay_and_refusals_never_select_scope() -> Result<()> {
         Ok(())
     })?;
     let (req, storage) = s.new_req([0x34; 16], [0x44; 16], 4, 2004);
-    let refused = c.installed_admit_create(sc, &req, &storage, || Ok(()))?;
+    let refused = c.installed_admit_create(sc, &req, &storage, |_| Ok(()))?;
     assert!(matches!(refused, Err(Refusal::PendingFull)));
     assert_eq!((reserves(&storage), writer_epoch(&s)?), (0, epoch));
     c.store.transact(|db| {
@@ -88,7 +88,7 @@ fn create_replay_and_refusals_never_select_scope() -> Result<()> {
         Ok(())
     })?;
     let (req, storage) = s.new_req([0x35; 16], [0x45; 16], 5, 2005);
-    let refused = c.installed_admit_create(sc, &req, &storage, || Ok(()))?;
+    let refused = c.installed_admit_create(sc, &req, &storage, |_| Ok(()))?;
     assert!(matches!(refused, Err(Refusal::ReplayFull)));
     assert_eq!((reserves(&storage), writer_epoch(&s)?), (0, epoch));
     c.store.transact(|db| {
@@ -99,7 +99,7 @@ fn create_replay_and_refusals_never_select_scope() -> Result<()> {
     // Closed admission (shutdown fence).
     let (req, storage) = s.new_req([0x36; 16], [0x46; 16], 6, 2006);
     c.fence_admission();
-    let refused = c.installed_admit_create(sc, &req, &storage, || Ok(()))?;
+    let refused = c.installed_admit_create(sc, &req, &storage, |_| Ok(()))?;
     assert!(matches!(refused, Err(Refusal::Shutdown)));
     assert_eq!((reserves(&storage), writer_epoch(&s)?), (0, epoch));
     Ok(())
@@ -121,7 +121,7 @@ fn admission_preserves_held_writer_epoch() -> Result<()> {
     let (c, sc) = (&s.ctrl, &s.scope);
     let (req, storage) = s.new_req([0x51; 16], [0x61; 16], 1, 2001);
     let InstalledCreateAdmission::Fresh(plan) = c
-        .installed_admit_create(sc, &req, &storage, || Ok(()))?
+        .installed_admit_create(sc, &req, &storage, |_| Ok(()))?
         .expect("fresh")
     else {
         anyhow::bail!("fresh create");
@@ -149,9 +149,9 @@ fn admission_preserves_held_writer_epoch() -> Result<()> {
     // A second create attempt (and an exact replay) keeps the prepared allocation current.
     let ops = operations(&s)?;
     let (second, storage) = s.new_req([0x52; 16], [0x62; 16], 2, 2002);
-    let refused = c.installed_admit_create(sc, &second, &storage, || Ok(()))?;
+    let refused = c.installed_admit_create(sc, &second, &storage, |_| Ok(()))?;
     assert!(matches!(refused, Err(Refusal::Busy | Refusal::PendingFull)));
-    let replay = c.installed_admit_create(sc, &req, &storage, || Ok(()))?;
+    let replay = c.installed_admit_create(sc, &req, &storage, |_| Ok(()))?;
     assert!(matches!(replay, Ok(InstalledCreateAdmission::Existing(..))));
     assert_eq!((writer_epoch(&s)?, allocation_epoch(&s)?), (held, held));
     assert_eq!(operations(&s)?, ops);
@@ -191,7 +191,7 @@ fn competing_writer_binding_is_refused_while_allocation_held() -> Result<()> {
         let key = 2 + u8::try_from(n)?;
         let other = s.request([0x92 + key; 16], 0xb0 + key);
         let storage = fixture_storage(writer, [0xa2 + key; 16], key, 2002);
-        let refused = c.installed_admit_create(sc, &other, &storage, || Ok(()))?;
+        let refused = c.installed_admit_create(sc, &other, &storage, |_| Ok(()))?;
         assert!(
             matches!(refused, Err(Refusal::CleanupUnconfirmed)),
             "{n}: {refused:?}"
@@ -231,7 +231,7 @@ fn concurrent_create_one_allocation() -> Result<()> {
     let run = |req: &InstalledCreateRequest, storage: &FixtureStorage| {
         barrier.wait();
         s.ctrl
-            .installed_admit_create(&s.scope, req, storage, || Ok(()))
+            .installed_admit_create(&s.scope, req, storage, |_| Ok(()))
             .map(|r| r.map(|admission| matches!(admission, InstalledCreateAdmission::Fresh(_))))
     };
     let (ra, rb) = std::thread::scope(|scope| {

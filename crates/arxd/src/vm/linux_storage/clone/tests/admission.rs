@@ -13,7 +13,7 @@ fn admit(s: &Setup, storage: &dyn InstalledStorageAdmission) -> InstalledCreateP
     let req = s.request([0x91; 16], 9);
     let admission = s
         .ctrl
-        .installed_admit_create(&s.scope, &req, storage, || Ok(()))
+        .installed_admit_create(&s.scope, &req, storage, |_| Ok(()))
         .unwrap()
         .unwrap();
     let InstalledCreateAdmission::Fresh(plan) = admission else {

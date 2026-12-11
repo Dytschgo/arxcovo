@@ -299,7 +299,7 @@ impl<C: Clock> VmController<C> {
         &self,
         scope: &InstalledScope,
         operation_id: Id,
-        hold_commit: impl FnOnce() -> Result<G, Refusal>,
+        hold_commit: impl FnOnce(&Connection) -> Result<G, Refusal>,
     ) -> Result<Result<OperationStatus, Refusal>> {
         if validate_principal(&scope.principal).is_err() {
             return Ok(Err(Refusal::NotFound));
@@ -328,7 +328,7 @@ impl<C: Clock> VmController<C> {
                         store::retry_time(db, now)?;
                         Ok(Ok(()))
                     },
-                    || hold_commit().map_err(|reason| InstalledAuthAbort(reason).into()),
+                    |db| hold_commit(db).map_err(|reason| InstalledAuthAbort(reason).into()),
                 )
                 .or_else(map_auth_abort)?
             {
@@ -434,7 +434,7 @@ impl<C: Clock> VmController<C> {
         scope: &InstalledScope,
         req: &InstalledCreateRequest,
         storage: &dyn InstalledStorageAdmission,
-        hold_commit: impl Fn() -> Result<G, Refusal>,
+        hold_commit: impl Fn(&Connection) -> Result<G, Refusal>,
     ) -> Result<Result<InstalledCreateAdmission, Refusal>> {
         if self.admission_closed.load(Ordering::SeqCst) {
             return Ok(Err(Refusal::Shutdown));
@@ -454,7 +454,7 @@ impl<C: Clock> VmController<C> {
             .map_err(|_| anyhow::anyhow!("VM gate unavailable"))?;
         map_full(self.store.transact_guarded(
             |db| {
-                let entry_guard = match hold_commit() {
+                let entry_guard = match hold_commit(db) {
                     Ok(guard) => guard,
                     Err(reason) => return Ok(Err(reason)),
                 };
@@ -470,7 +470,7 @@ impl<C: Clock> VmController<C> {
                     now,
                 )? {
                     Ok(Some(prior)) => {
-                        let _replay_guard = match hold_commit() {
+                        let _replay_guard = match hold_commit(db) {
                             Ok(guard) => guard,
                             Err(reason) => return Ok(Err(reason)),
                         };
@@ -493,11 +493,11 @@ impl<C: Clock> VmController<C> {
                 }
                 record_installed_create(db, (scope, storage), req, seconds, subject, now)
             },
-            || {
+            |db| {
                 if self.admission_closed.load(Ordering::SeqCst) {
                     return Err(InstalledAuthAbort(Refusal::Shutdown).into());
                 }
-                hold_commit().map_err(|reason| InstalledAuthAbort(reason).into())
+                hold_commit(db).map_err(|reason| InstalledAuthAbort(reason).into())
             },
         ))
         .or_else(map_auth_abort)
@@ -558,7 +558,7 @@ impl<C: Clock> VmController<C> {
         scope: &InstalledScope,
         plan: &InstalledCreatePlan,
         custody: &PreparedCloneCustody,
-        hold_commit: impl FnOnce() -> Result<G, Refusal>,
+        hold_commit: impl FnOnce(&Connection) -> Result<G, Refusal>,
     ) -> Result<Result<(Status, CommittedClone), Refusal>> {
         self.store
             .transact_guarded(
@@ -582,7 +582,7 @@ impl<C: Clock> VmController<C> {
                     installed_linux::transition_outbox(db, &row, OutboxState::Dispatched, false)?;
                     Ok(Ok((Status::Succeeded, committed)))
                 },
-                || hold_commit().map_err(|reason| InstalledAuthAbort(reason).into()),
+                |db| hold_commit(db).map_err(|reason| InstalledAuthAbort(reason).into()),
             )
             .or_else(map_auth_abort)
     }
@@ -659,7 +659,7 @@ impl<C: Clock> VmController<C> {
         &self,
         scope: &InstalledScope,
         req: &InstalledRunRequest,
-        hold_commit: impl Fn() -> Result<G, Refusal>,
+        hold_commit: impl Fn(&Connection) -> Result<G, Refusal>,
     ) -> Result<Result<InstalledRunAdmission, Refusal>> {
         ensure!(
             matches!(req.action, Action::Start | Action::Stop),
@@ -677,7 +677,7 @@ impl<C: Clock> VmController<C> {
             .map_err(|_| anyhow::anyhow!("VM gate unavailable"))?;
         map_full(self.store.transact_guarded(
             |db| {
-                let entry_guard = match hold_commit() {
+                let entry_guard = match hold_commit(db) {
                     Ok(guard) => guard,
                     Err(reason) => return Ok(Err(reason)),
                 };
@@ -693,7 +693,7 @@ impl<C: Clock> VmController<C> {
                     now,
                 )? {
                     Ok(Some(prior)) => {
-                        let _replay_guard = match hold_commit() {
+                        let _replay_guard = match hold_commit(db) {
                             Ok(guard) => guard,
                             Err(reason) => return Ok(Err(reason)),
                         };
@@ -747,11 +747,11 @@ impl<C: Clock> VmController<C> {
                 };
                 record_installed_run(db, scope, &scoped_vm, req, &binding, now)
             },
-            || {
+            |db| {
                 if self.admission_closed.load(Ordering::SeqCst) {
                     return Err(InstalledAuthAbort(Refusal::Shutdown).into());
                 }
-                hold_commit().map_err(|reason| InstalledAuthAbort(reason).into())
+                hold_commit(db).map_err(|reason| InstalledAuthAbort(reason).into())
             },
         ))
         .or_else(map_auth_abort)
@@ -768,22 +768,46 @@ impl<C: Clock> VmController<C> {
         plan: &InstalledRunPlan,
         boot_id: Id,
         checkpoint_restart: impl FnOnce(&CommittedClone, BootEpoch) -> Result<RestartMediaProof>,
-        hold_commit: impl FnOnce() -> Result<G, Refusal>,
+        hold_commit: impl FnOnce(&Connection) -> Result<G, Refusal>,
     ) -> Result<Result<BootIntent, Refusal>> {
         if self.admission_closed.load(Ordering::SeqCst) {
             return Ok(Err(Refusal::Shutdown));
         }
         ensure!(boot_id != [0; 16], "boot identity must be nonzero");
+        // Read the exact restart tuple, then reopen media while the store
+        // is unlocked. The transaction below checks the same tuple again.
+        let restart = self.store.read_only(|db| {
+            let (vm, _, existing) = boot_source(db, scope, plan)?;
+            if existing.is_some() {
+                return Ok(None);
+            }
+            current_boot_with_release(db, vm.claim_scope)?
+                .map(|(prior, owner)| {
+                    ensure!(owner.is_some(), "previous boot epoch unreleased");
+                    let now = utc(self.clock.now())?;
+                    let committed = boot_clone(db, scope, &vm, now)?;
+                    require_released_boot(db, vm.claim_scope, prior)?;
+                    committed.restart_charge(db, prior, now)?;
+                    Ok((committed, prior))
+                })
+                .transpose()
+        })?;
+        let checkpoint = restart
+            .map(|(committed, prior)| {
+                let proof = checkpoint_restart(&committed, prior)?;
+                Ok::<_, anyhow::Error>((committed, prior, proof))
+            })
+            .transpose()?;
         let outcome = map_full(self.store.transact_guarded(
             |db| {
                 let now = utc(self.clock.now())?;
-                record_boot_epoch_in_tx(db, scope, plan, boot_id, now, checkpoint_restart)
+                record_boot_epoch_in_tx(db, scope, plan, boot_id, now, checkpoint)
             },
-            || {
+            |db| {
                 if self.admission_closed.load(Ordering::SeqCst) {
                     return Err(InstalledAuthAbort(Refusal::Shutdown).into());
                 }
-                hold_commit().map_err(|reason| InstalledAuthAbort(reason).into())
+                hold_commit(db).map_err(|reason| InstalledAuthAbort(reason).into())
             },
         ))
         .or_else(map_auth_abort)?;
@@ -1084,7 +1108,7 @@ impl<C: Clock> VmController<C> {
         action: i64,
         vm_id: Option<Id>,
         reason: Refusal,
-        hold_commit: impl FnOnce() -> Result<G, Refusal>,
+        hold_commit: impl FnOnce(&Connection) -> Result<G, Refusal>,
     ) -> Result<Result<(), Refusal>> {
         map_full(self.store.transact_guarded(
             |db| {
@@ -1099,7 +1123,7 @@ impl<C: Clock> VmController<C> {
                 store::refusal_for(db, &scope.principal, scoped_vm, action, now, reason)?;
                 Ok(Ok(()))
             },
-            || hold_commit().map_err(|r| InstalledAuthAbort(r).into()),
+            |db| hold_commit(db).map_err(|r| InstalledAuthAbort(r).into()),
         ))
         .or_else(map_auth_abort)
     }
@@ -1363,14 +1387,11 @@ fn record_installed_run(
     })))
 }
 
-fn record_boot_epoch_in_tx(
+fn boot_source(
     db: &Connection,
     scope: &InstalledScope,
     plan: &InstalledRunPlan,
-    boot_id: Id,
-    now: i64,
-    checkpoint_restart: impl FnOnce(&CommittedClone, BootEpoch) -> Result<RestartMediaProof>,
-) -> Result<Result<(BootIntent, Option<RestartMediaProof>), Refusal>> {
+) -> Result<(ScopedVmRecord, OutboxRecord, Option<BootIntent>)> {
     let vm = installed_linux::load_scoped_vm(db, scope, plan.owned_vm.vm_id)?
         .ok_or_else(|| anyhow::anyhow!("installed VM missing for scope"))?;
     ensure!(
@@ -1391,6 +1412,36 @@ fn record_boot_epoch_in_tx(
             && !boot_intent::has_other_unresolved_handoff(db, vm.claim_scope, plan.operation.id)?,
         "Start outbox row identity, state, or handoff conflict"
     );
+    Ok((vm, outbox, existing))
+}
+
+fn boot_clone(
+    db: &Connection,
+    scope: &InstalledScope,
+    vm: &ScopedVmRecord,
+    now: i64,
+) -> Result<CommittedClone> {
+    crate::vm::linux_storage::verify_recorded_preparation(db, vm.claim_scope)?;
+    CommittedClone::read(
+        db,
+        &scope.principal,
+        vm.vm_id,
+        vm.generation,
+        vm.create_operation,
+        now,
+    )?
+    .ok_or_else(|| anyhow::anyhow!("CommittedClone proof unavailable for boot"))
+}
+
+fn record_boot_epoch_in_tx(
+    db: &Connection,
+    scope: &InstalledScope,
+    plan: &InstalledRunPlan,
+    boot_id: Id,
+    now: i64,
+    checkpoint: Option<(CommittedClone, BootEpoch, RestartMediaProof)>,
+) -> Result<Result<(BootIntent, Option<RestartMediaProof>), Refusal>> {
+    let (vm, outbox, existing) = boot_source(db, scope, plan)?;
     let req = installed_linux::derive_boot_request(
         plan.operation.id,
         plan.operation.receipt.activity_id,
@@ -1404,29 +1455,22 @@ fn record_boot_epoch_in_tx(
         );
         return Ok(Ok((intent, None)));
     }
-    crate::vm::linux_storage::verify_recorded_preparation(db, vm.claim_scope)?;
-    let committed = CommittedClone::read(
-        db,
-        &scope.principal,
-        plan.owned_vm.vm_id,
-        vm.generation,
-        vm.create_operation,
-        now,
-    )?
-    .ok_or_else(|| anyhow::anyhow!("CommittedClone proof unavailable for boot"))?;
+    let committed = boot_clone(db, scope, &vm, now)?;
     let (intent, held_proof) =
         if let Some((prior, rel)) = current_boot_with_release(db, vm.claim_scope)? {
             let owner = rel.ok_or_else(|| anyhow::anyhow!("previous boot epoch unreleased"))?;
             require_released_boot(db, vm.claim_scope, prior)?;
             let _ = committed.restart_charge(db, prior, now)?;
-            let proof = checkpoint_restart(&committed, prior)?;
+            let (observed, prior_seen, proof) =
+                checkpoint.ok_or_else(|| anyhow::anyhow!("restart media checkpoint is missing"))?;
             ensure!(
-                proof.proves(vm.claim_scope, prior),
+                observed == committed && prior_seen == prior && proof.proves(vm.claim_scope, prior),
                 "restart media checkpoint proof does not match the released epoch"
             );
             let next = record_restart(db, vm.create_operation, vm.claim_scope, prior, req)?;
             (BootIntent::restart(next, prior, owner)?, Some(proof))
         } else {
+            ensure!(checkpoint.is_none(), "restart source changed before commit");
             let _ = committed.boot_charge(db, now)?;
             let first = record_boot(db, vm.create_operation, vm.claim_scope, req)?;
             (BootIntent::first(first)?, None)

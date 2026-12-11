@@ -92,8 +92,7 @@ fn checked_backing<'fd>(
     if flags & (libc::O_ACCMODE | libc::O_PATH) != libc::O_RDONLY
         || stat.st_mode & libc::S_IFMT != libc::S_IFREG
         || (from_name.st_dev, from_name.st_ino) != (stat.st_dev, stat.st_ino)
-        || stat.st_mode & 0o022 != 0
-        || (immutable && stat.st_mode & 0o222 != 0)
+        || stat.st_mode & 0o7777 != if immutable { 0o400 } else { 0o600 }
         || stat.st_uid != 0
         || stat.st_dev != outer_stat.st_dev
         || stat.st_nlink != 1

@@ -2,9 +2,8 @@
 
 Status: **schema, not a staged set.** The protected private U installer writes
 the real files; the daemon never writes `/etc`. The reader and its strict
-validation are `service/native/linux_test_selection/stage.rs`. It is
-test-gated until the installed route composes it. Every row is **unverified on
-real hardware**.
+validation are `service/native/linux_test_selection/stage.rs`. Every row is
+**unverified on real hardware**.
 
 ## Stage set
 
@@ -29,7 +28,9 @@ The JSON is strict: unknown fields, duplicate keys and trailing data refuse.
 Hashes are lowercase, nonzero hex. A `Pin` is `{length, sha256}`.
 
 Each file binds the next by length and digest. A partial set refuses, and an
-absent set is "no stage". Ordinary startup never reads the stage set.
+absent set is "no stage". Startup with an inactive selection reads no private
+stage. The host, release and preparation records all require version 2. A
+version-1 set must be staged again by the installer.
 
 The private U installer publishes the set under the same parent's exclusive
 writer lock, using this order:
@@ -46,7 +47,7 @@ writer lock, using this order:
 
 | Field | Rule |
 | --- | --- |
-| `version` | `1` |
+| `version` | `2` |
 | `transaction`, `deployment` | 16-byte ids |
 | `candidate`, `host` | `Pin` of those files |
 | `expected_elf` | SHA-256 of the measured non-test `arxd` ELF |
@@ -61,7 +62,7 @@ writer lock, using this order:
 
 | Field | Rule |
 | --- | --- |
-| `version`, `purpose` | `1`, `"prepare"` |
+| `version`, `purpose` | `2`, `"prepare"` |
 | `transaction`, `deployment` | equal the release's |
 | `release` | `Pin` of the release file |
 | `candidate_sha256` | the candidate file digest |
@@ -75,7 +76,7 @@ writer lock, using this order:
 
 | Field | Rule |
 | --- | --- |
-| `version`, `deployment`, `host`, `enrollment_generation` | `1`, ids, nonzero generation |
+| `version`, `deployment`, `host`, `enrollment_generation` | `2`, ids, nonzero generation |
 | `distribution` | `Pin` of the distribution file |
 | `identities.owner_uid`, `identities.owner_gid` | nonzero; equal the candidate's |
 | `identities.actor_unit` | `"arxcovo-linux-test-actor.service"` |
@@ -86,8 +87,19 @@ writer lock, using this order:
 | `golden.recipe` | 32-byte hex |
 | `golden.template`, `golden.generation` | 16-byte ids |
 | `golden.media_generation` | nonzero |
+| `golden.disk_length`, `golden.vars_length` | exact nonzero lengths in bytes |
+| `golden.disk_sha256`, `golden.vars_sha256` | distinct 32-byte digests |
 | `storage.{quota,probe}_{bytes,objects}` | nonzero; each probe below its quota |
+| `storage_profile`, `workload` | the staged role, quota and workload pins in the stage profile schema |
+| `custody`, `guest` | required v2 objects defined in [ADR 0100's private-stage pins](../../../docs/adr/0100-linux-test-v1-composition-and-userspace-producers.md#private-stage-pins-step-3c-1) |
 | `policy.{workload,network,hierarchy}` | 32-byte hex |
+
+Provision the enrolled outer Btrfs directory with root as owner, the installing
+owner’s primary group as group, and mode `0750`. Its only entries are the two
+enrolled backing images. Root owns both files. Set the workspace image to
+`0600` and the golden image to `0400`. The helper uses its primary group to
+reopen the pinned directory for reading. The outer directory must have no extended
+access ACL or default POSIX ACL. The Linux host setup package must verify both are absent.
 
 The candidate and distribution files keep their existing enrollment schemas.
 

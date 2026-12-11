@@ -1,0 +1,387 @@
+//! The supervisor end of the manager's private writer rendezvous.
+#![forbid(unsafe_code)]
+
+pub(in crate::vm::linux_storage) mod effect_wire;
+#[cfg(test)]
+pub(in crate::vm::linux_storage) mod fixture;
+mod local_journal;
+pub(super) mod manager;
+mod operations;
+mod peer;
+mod resource;
+mod responder;
+mod wire;
+mod worker;
+pub(crate) use responder::manager_entry;
+pub(crate) use worker::writer_entry;
+
+use super::{anchor::anchor_matches, session::Target};
+use crate::vm::{
+    Id,
+    linux_storage::{
+        DirectoryIdentity,
+        clone::writer::ClaimScope,
+        native::{directory_identity, installed::UNCONFIRMED},
+    },
+};
+use anyhow::{Result, ensure};
+use effect_wire::{Activation, Context, Effect, Record, Reply, Sequence, Work};
+use manager::ManagerPort;
+use peer::LivePeer;
+use rustix::{
+    fs::{self, Mode, OFlags, fcntl_getfl},
+    net::{AddressFamily, SocketFlags, SocketType, accept_with, sockopt},
+    process::Pid,
+};
+use std::{
+    fs::File,
+    io::Read,
+    os::fd::{AsFd, OwnedFd},
+    sync::Arc,
+    time::Instant,
+};
+
+/// The protected manager activates only the assignment named by custody.
+/// The supervisor treats successful qualification as read-only evidence.
+pub(super) trait WriterManager: Send {
+    /// Return the pinned rendezvous for the selected scope. Earlier
+    /// invocations with unsettled writer custody must remain fenced.
+    fn rendezvous(
+        &self,
+        target: Target,
+        recovery: Option<Activation>,
+        by: Instant,
+    ) -> Result<WriterOffer>;
+    fn deactivate(&self, scope: Id, helper: Id, by: Instant) -> Result<()>;
+}
+
+/// All the values in an offer come from manager enrollment or its live launch
+/// record. In particular, no actor request supplies a PID, socket or anchor.
+pub(super) struct WriterOffer {
+    pub(super) scope: ClaimScope,
+    pub(super) anchor: OwnedFd,
+    pub(super) listener: OwnedFd,
+    pub(super) cgroup: OwnedFd,
+    pub(super) peer: PeerEnrollment,
+    manager: Arc<LivePeer>,
+}
+
+pub(super) struct PeerEnrollment {
+    pub(super) pid: Pid,
+    pub(super) start_ticks: u64,
+    pub(super) invocation: Id,
+    pub(super) cgroup: String,
+    pub(super) executable: OwnedFd,
+    /// Kernel process observations opened by the enrolled manager. This
+    /// lets the two confined peers attest across their distinct UIDs.
+    process: Option<peer::ProcessImage>,
+}
+
+pub(super) fn qualify(
+    offer: WriterOffer,
+    target: Target,
+    workspace: DirectoryIdentity,
+    owner: (u32, u32),
+    invocation: Id,
+    by: Instant,
+) -> Result<WriterLink> {
+    let WriterOffer {
+        scope,
+        anchor,
+        listener,
+        cgroup,
+        peer: enrollment,
+        manager,
+    } = offer;
+    ensure!(scope == target.scope, UNCONFIRMED);
+    let anchor_identity = directory_identity(anchor.as_fd()).map_err(|_| UNCONFIRMED)?;
+    ensure!(
+        anchor_identity.mount == workspace.mount
+            && anchor_identity.device == workspace.device
+            && anchor_identity.inode != workspace.inode
+            && !fcntl_getfl(&anchor)?.intersects(OFlags::PATH | OFlags::ACCMODE)
+            && anchor_matches(anchor.as_fd(), workspace.mount, scope)?,
+        UNCONFIRMED
+    );
+    let listener = &listener;
+    ensure!(
+        sockopt::socket_type(listener)? == SocketType::SEQPACKET
+            && sockopt::socket_domain(listener)? == AddressFamily::UNIX
+            && sockopt::socket_acceptconn(listener)?
+            && fcntl_getfl(listener)?.contains(OFlags::NONBLOCK),
+        UNCONFIRMED
+    );
+    // Enable credential delivery on the listener so packets queued during
+    // accept cannot arrive without sender credentials.
+    sockopt::set_socket_passcred(listener, true)?;
+    let (socket, peer) = accept_enrolled(listener, by, |socket| {
+        sockopt::set_socket_passcred(socket, true)?;
+        LivePeer::authenticate(socket, &enrollment, owner, Some(scope.gid))
+    })?;
+    require_cgroup(&cgroup, &enrollment.cgroup)?;
+    let request = wire::Qualification {
+        supervisor: invocation,
+        helper: enrollment.invocation,
+        scope,
+        anchor: anchor_identity,
+    };
+    wire::exchange(&socket, &peer, &request, by)?;
+    manager.check()?;
+    Ok(WriterLink {
+        socket,
+        peer: Arc::new(peer),
+        manager,
+        cgroup,
+        request,
+        sequence: Sequence::qualified(),
+        failed: false,
+    })
+}
+
+fn accept_enrolled<T>(
+    listener: &OwnedFd,
+    by: Instant,
+    authenticate: impl Fn(&OwnedFd) -> Result<T>,
+) -> Result<(OwnedFd, T)> {
+    loop {
+        wire::wait(listener, rustix::event::PollFlags::IN, by)?;
+        let socket = match accept_with(listener, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK) {
+            Ok(socket) => socket,
+            Err(
+                rustix::io::Errno::AGAIN | rustix::io::Errno::INTR | rustix::io::Errno::CONNABORTED,
+            ) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if let Ok(peer) = authenticate(&socket) {
+            ensure!(Instant::now() < by, UNCONFIRMED);
+            return Ok((socket, peer));
+        }
+    }
+}
+
+pub(super) struct WriterLink {
+    socket: OwnedFd,
+    peer: Arc<LivePeer>,
+    manager: Arc<LivePeer>,
+    cgroup: OwnedFd,
+    request: wire::Qualification,
+    sequence: Sequence,
+    failed: bool,
+}
+
+pub(super) struct WriterHealth {
+    peer: Arc<LivePeer>,
+    manager: Arc<LivePeer>,
+}
+
+/// A sealed, read-only file checked against the exact effect before transmission.
+struct CheckedInput(File);
+
+impl CheckedInput {
+    fn for_work(fd: OwnedFd, work: &Work, by: Instant) -> Result<Self> {
+        let (length, digest) = match work.effect {
+            Effect::WriteFlat { length, sha256, .. } => {
+                ensure!(
+                    length <= crate::vm::linux_storage::native::qualification::MAX_PROBE_BYTES,
+                    UNCONFIRMED
+                );
+                (length, sha256)
+            }
+            Effect::CreatePreparedLeaf { length, sha256, .. } => (length, sha256),
+            _ => return Err(UNCONFIRMED.into()),
+        };
+        ensure!(
+            length > 0 && length <= work.grant.peak.charged_bytes,
+            UNCONFIRMED
+        );
+        operations::validate_sealed(&fd, length)?;
+        let file = File::from(fd);
+        operations::check_digest(&file, length, digest, by)?;
+        Ok(Self(file))
+    }
+}
+
+impl WriterHealth {
+    pub(super) fn check(&self) -> Result<()> {
+        self.peer.check()?;
+        self.manager.check()
+    }
+}
+
+impl WriterLink {
+    pub(super) fn health(&self) -> WriterHealth {
+        WriterHealth {
+            peer: Arc::clone(&self.peer),
+            manager: Arc::clone(&self.manager),
+        }
+    }
+
+    pub(super) fn fence(&mut self) {
+        self.failed = true;
+    }
+
+    pub(super) fn activate(
+        &self,
+        manager: &ManagerPort,
+        active: Activation,
+        by: Instant,
+    ) -> Result<()> {
+        self.check()?;
+        manager.bind(self.request.scope.id, self.request.helper, active, by)?;
+        self.await_ready(active, by)
+    }
+
+    pub(super) fn await_ready(&self, active: Activation, by: Instant) -> Result<()> {
+        Context {
+            qualification: &self.request,
+            activation: active,
+        }
+        .await_ready(&self.socket, &self.peer, by)
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        ensure!(!self.failed, UNCONFIRMED);
+        self.peer.check()?;
+        self.manager.check()
+    }
+
+    pub(super) fn perform(
+        &mut self,
+        active: Activation,
+        work: Work,
+        input: Option<OwnedFd>,
+        by: Instant,
+    ) -> Result<Reply> {
+        self.perform_guarded(active, work, input, by, || Ok(()))
+    }
+
+    pub(super) fn perform_guarded(
+        &mut self,
+        active: Activation,
+        work: Work,
+        input: Option<OwnedFd>,
+        by: Instant,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<Reply> {
+        self.check()?;
+        let result = (|| {
+            work.effect.check(active)?;
+            ensure!(input.is_some() == work.effect.takes_input(), UNCONFIRMED);
+            let input = input
+                .map(|fd| CheckedInput::for_work(fd, &work, by))
+                .transpose()?;
+            let context = Context {
+                qualification: &self.request,
+                activation: active,
+            };
+            let sequence = self.sequence.next()?;
+            let deadline = effect_wire::deadline(by)?;
+            let operation = work.effect.opcode();
+            let record = Record {
+                operation,
+                deadline,
+                sequence,
+                body: work,
+            };
+            wire::send_with_fd(
+                &self.socket,
+                &context.encode(&record, false)?,
+                input.as_ref().map(|checked| checked.0.as_fd()),
+                by,
+                authorize,
+            )?;
+            let (reply, _): (Record<Reply>, _) =
+                context.receive(&self.socket, &self.peer, true, sequence, by)?;
+            ensure!(
+                reply.operation == operation
+                    && reply.deadline == deadline
+                    && record.body.effect.accepts(&reply.body),
+                UNCONFIRMED
+            );
+            self.check()?;
+            Ok(reply.body)
+        })();
+        self.failed |= result.is_err();
+        result
+    }
+
+    pub(super) fn drain(self, manager: &dyn WriterManager, by: Instant) -> Result<()> {
+        let Self {
+            socket,
+            peer,
+            cgroup,
+            request,
+            ..
+        } = self;
+        drop(socket);
+        manager.deactivate(request.scope.id, request.helper, by)?;
+        peer.wait_exited(by)?;
+        require_empty(&cgroup)
+    }
+}
+
+fn require_cgroup(fd: &OwnedFd, name: &str) -> Result<()> {
+    let held = fs::fstat(fd)?;
+    let named = fs::stat(format!("/sys/fs/cgroup{name}"))?;
+    ensure!(
+        fs::fstatfs(fd)?.f_type == libc::CGROUP2_SUPER_MAGIC
+            && fs::FileType::from_raw_mode(held.st_mode) == fs::FileType::Directory
+            && (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino),
+        UNCONFIRMED
+    );
+    Ok(())
+}
+
+fn require_empty(cgroup: &OwnedFd) -> Result<()> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    ensure!(
+        fs::fstatfs(cgroup)?.f_type == libc::CGROUP2_SUPER_MAGIC,
+        UNCONFIRMED
+    );
+    let file = match fs::openat(cgroup, c"cgroup.events", flags, Mode::empty()) {
+        Ok(file) => File::from(file),
+        // A cgroup directory retained by our original descriptor can only
+        // be removed after the kernel has drained it. A disappearing events
+        // file alone is not proof.
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NODEV)
+            if fs::fstat(cgroup)?.st_nlink == 0 =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        fs::fstatfs(&file)?.f_type == libc::CGROUP2_SUPER_MAGIC,
+        UNCONFIRMED
+    );
+    let mut text = String::new();
+    file.take(257).read_to_string(&mut text)?;
+    ensure!(text.len() <= 256 && empty_cgroup(&text), UNCONFIRMED);
+    Ok(())
+}
+
+fn empty_cgroup(text: &str) -> bool {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("populated "))
+        .eq(["0"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_requires_one_explicit_empty_cgroup_observation() {
+        assert!(empty_cgroup("populated 0\nfrozen 0\n"));
+        for sample in [
+            "",
+            "frozen 0\n",
+            "populated 1\n",
+            "populated 0\npopulated 1\n",
+            "populated 0\npopulated 0\n",
+            "populated 0 \n",
+        ] {
+            assert!(!empty_cgroup(sample), "{sample:?}");
+        }
+    }
+}

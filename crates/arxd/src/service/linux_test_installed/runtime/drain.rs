@@ -230,9 +230,10 @@ impl InstalledTestRuntime {
                 session.and(jobs)
             })
             .await;
-            // No actor or storage worker is connected and no grant was issued, so the queued
-            // `Revoke(epoch)` settles with nothing to account (F-3b delivers it to the actor).
-            let _revoke = self.grants.take_revoke();
+            // The shutdown fence waited out the final guard. Either this call or a
+            // concurrent drain can now take the one revoke.
+            let _revoke = self.release.grants.take_revoke();
+            anyhow::ensure!(self.release.grants.revoke_taken(), UNCONFIRMED);
             joined.unwrap_or_else(|_| Err(anyhow!(UNCONFIRMED)))
         }
     }

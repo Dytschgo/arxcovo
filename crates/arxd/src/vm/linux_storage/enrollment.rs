@@ -41,6 +41,8 @@ pub(in crate::vm::linux_storage) struct EnrollmentPaths<'a> {
 /// Obtained independently by protected provisioning before inspecting a candidate.
 #[derive(Clone, Copy)]
 pub(in crate::vm::linux_storage) struct OuterEnrollment<'a> {
+    pub(in crate::vm::linux_storage) primary_gid: u32,
+    pub(in crate::vm::linux_storage) image_names: [&'a [u8]; 2],
     pub(in crate::vm::linux_storage) fsid: Id,
     pub(in crate::vm::linux_storage) tree: u64,
     pub(in crate::vm::linux_storage) uuid: Id,
@@ -51,6 +53,23 @@ pub(in crate::vm::linux_storage) struct OuterEnrollment<'a> {
     pub(in crate::vm::linux_storage) super_flags: &'a [u8],
     pub(in crate::vm::linux_storage) metadata_profile: u64,
     pub(in crate::vm::linux_storage) pending_metadata: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::vm::linux_storage) fn outer_access(
+    directory: std::os::fd::BorrowedFd<'_>,
+    stat: &rustix::fs::Stat,
+    primary_gid: u32,
+) -> bool {
+    stat.st_uid == 0
+        && primary_gid != 0
+        && stat.st_gid == primary_gid
+        && stat.st_mode & 0o7777 == 0o750
+        && [c"system.posix_acl_access", c"system.posix_acl_default"]
+            .into_iter()
+            .all(|name| {
+                rustix::fs::fgetxattr_query(directory, name) == Err(rustix::io::Errno::NODATA)
+            })
 }
 
 pub(in crate::vm::linux_storage) struct Enrollment<'a> {
@@ -137,6 +156,11 @@ impl Enrollment<'_> {
             || !absolute_root(paths.workspace)
             || !absolute_root(paths.outer)
             || !valid_golden_root(paths.golden)
+            || self.outer.primary_gid == 0
+            || self.outer.image_names[0] == self.outer.image_names[1]
+            || self.outer.image_names.iter().any(|name| {
+                name.is_empty() || name.contains(&b'/') || matches!(*name, b"." | b"..")
+            })
             || self.outer.fsid == [0; 16]
             || self.outer.uuid == [0; 16]
             || self.outer.incarnation == [0; 16]

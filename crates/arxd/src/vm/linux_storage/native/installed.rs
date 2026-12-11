@@ -22,9 +22,8 @@ use super::{
     lease::{Features, VolumeFacts, VolumeProbe},
     provisioning::{
         metadata::{Maintenance, MetadataObservation, MetadataObserver},
-        trim::{TrimAccess, TrimPolicy},
+        trim::{TrimAccess, TrimPolicy, require_exclusion},
     },
-    resolve_directory,
 };
 use crate::{
     unix_ffi::{self, storage},
@@ -171,7 +170,7 @@ impl<'a> StorageFactory<'a> {
     pub(in crate::vm::linux_storage) fn qualify_allocator(&self) -> Result<u64, Closed> {
         let enrollment = self.profile.enrollment;
         let fence = self
-            .observer
+            .metadata_observer()
             .exclude_balance(
                 self.roles.outer,
                 enrollment.outer_fsid,
@@ -188,6 +187,10 @@ impl<'a> StorageFactory<'a> {
             return Err(Closed::AllocatorIncoherent);
         }
         Ok(headroom)
+    }
+
+    pub(in crate::vm::linux_storage) fn metadata_observer(&self) -> &InstalledMetadataObserver<'_> {
+        &self.observer
     }
 
     /// Construct the authority for admission (`None`) or one exact reserved
@@ -324,6 +327,7 @@ pub(in crate::vm::linux_storage) struct KernelVolume<'a> {
     /// The held loop block device for the workspace.
     pub(in crate::vm::linux_storage) loop_device: BorrowedFd<'a>,
     pub(in crate::vm::linux_storage) trim: &'a dyn TrimPolicy,
+    pub(in crate::vm::linux_storage) trim_revision: Id,
 }
 
 impl VolumeProbe for KernelVolume<'_> {
@@ -335,6 +339,7 @@ impl VolumeProbe for KernelVolume<'_> {
         let kernel = storage::loop_backing(self.loop_device).map_err(|_| UNCONFIRMED)?;
         let superblock = read_superblock(self.backing)?;
         let trim = self.trim.observe(self.workspace).map_err(|_| UNCONFIRMED)?;
+        require_exclusion(Some(trim), workspace, self.trim_revision).map_err(|_| UNCONFIRMED)?;
         let mount = storage::statvfs(self.workspace).map_err(|_| UNCONFIRMED)?;
         let inner = filesystem_counters(self.workspace)
             .and_then(|counters| counters.space(false))
@@ -447,10 +452,19 @@ pub(in crate::vm::linux_storage) fn parse_superblock(
     Ok(Superblock { uuid, features })
 }
 
+pub(in crate::vm::linux_storage) mod custody;
+pub(in crate::vm::linux_storage) use custody::no_open_attempt;
 mod roles;
+
+pub(crate) use custody::{
+    BackingPins, DirectoryPins, HostStorageProducers, InstalledStorageCustody, OuterPins,
+    ProbePins, StageCustodyPins, TrimPins,
+};
+pub(crate) use custody::{manager_entry, writer_entry};
+use roles::HeldRoles;
+pub(crate) use roles::ProfilePins;
 #[cfg(test)]
-pub(crate) use roles::live_pins;
-pub(crate) use roles::{HeldRoles, ProfilePins};
+pub(crate) use {custody::test_custody_pins, roles::live_pins};
 
 #[cfg(test)]
 #[path = "installed/tests.rs"]

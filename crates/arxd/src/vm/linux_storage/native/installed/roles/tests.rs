@@ -5,7 +5,7 @@ use super::*;
 use crate::vm::linux_storage::native::effects::owner_authority::{
     InstalledWriterLease, contract::Assignment,
 };
-use std::{cell::Cell, fs, os::unix::fs::PermissionsExt};
+use std::{cell::Cell, fs, os::unix::fs::PermissionsExt, path::Path};
 
 /// `(case, pins, outer path, (anchor, runtime), expected refusal)`.
 type Case<'a> = (
@@ -66,6 +66,34 @@ fn tree() -> Tree {
         outer: fs::File::open("/").unwrap(),
         root,
     }
+}
+
+#[test]
+fn manager_descriptor_check_never_resolves_workspace_roles() {
+    let tree = tree();
+    fs::set_permissions(tree.path("work"), fs::Permissions::from_mode(0o700)).unwrap();
+    let pins = tree.pins();
+    let anchor = fs::File::open(tree.path("work/claim")).unwrap();
+    fs::rename(tree.path("work/claim"), tree.path("work/moved")).unwrap();
+    let import = |pins| {
+        HeldRoles::from_manager(
+            tree.workspace.as_fd(),
+            pins,
+            tree.outer.as_fd().try_clone_to_owned().unwrap(),
+            ("claim", anchor.as_fd().try_clone_to_owned().unwrap()),
+            None,
+        )
+    };
+    let roles = import(&pins).unwrap();
+    assert_eq!(roles.check_descriptors(tree.workspace.as_fd()), Ok(()));
+    assert_eq!(roles.recheck(tree.workspace.as_fd()), Err(Closed::Roles));
+    assert!(matches!(
+        import(&ProfilePins {
+            workspace: (pins.workspace.0, pins.workspace.1, pins.workspace.2 + 1),
+            ..pins
+        }),
+        Err(Closed::Roles)
+    ));
 }
 
 #[test]
