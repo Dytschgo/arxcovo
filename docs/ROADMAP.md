@@ -18,6 +18,8 @@ Native read-only `arxd service preflight` is post-v1. It reuses `arxd`'s native 
 
 ## Known issues / later release
 
+- **Step 3c-1 fix 7 code-comment follow-ups (category b):** `crates/arxd/src/service/linux_test_installed.rs:354` attributes the admitted-checkpoint shutdown exception to ADR 0100 lines 539–549, while the explicit exception comes from the owner's instruction and the composed test; align the citation. `crates/arxd/src/service/linux_test_installed/runtime.rs:398–399` leaves the grant-description field comment attached to `effects` after the registry move. Source: the independent Sol review of fix 7 (2026-12-11).
+
 Non-blocking issues triaged under the owner's 2026-11-23 rule (ADR 0056). Each keeps its evidence.
 
 - **Deferred Windows owner-store ACL fixture failures (owner decision, 2026-12-10).** During the Step 3c-1 R4 review, the full Windows `arxd` library run had 2,912 passed, 20 failed and 46 ignored. All 186 tests in the affected Linux custody groups passed. Nineteen of the failures are Windows owner-store tests that fail in their shared fixture before reaching owner-store code: `SetNamedSecurityInfoW` returns Win32 error 5 while setting the owner and a protected DACL in the D: temporary directory under the review login (`crates/arxd/src/service/owner_windows_tests.rs:66`). The fixture and owner-store sources match the base. The twentieth is the already-tracked junction handle-count flake (see that entry). Owner-deferred as (b) items. Evidence: [Step 3c-1 R4 review finding 4](D:/Temp/arx-slice-f3f-step3c1-r4-sol/review.md).
