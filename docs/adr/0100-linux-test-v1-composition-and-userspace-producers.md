@@ -821,7 +821,7 @@ installs the private generated units, applies any group or unit changes, and
 performs Sentinel setup and acceptance through Path A. The supervisor keeps
 its standard-rights ceiling.
 
-For each writer, quota observer and actor unit, the protected generator
+For each storage unit and the in-service actor launch, the protected generator
 renders the numeric enrolled UID/GID, one fixed role entry and, for the two
 storage roles, the selected numeric scope GID. Plain `SupplementaryGroups=`
 extends NSS memberships. systemd's group lookup can include the primary GID
@@ -830,15 +830,22 @@ Resetting the directive alone cannot enforce a singleton.
 [systemd group setup](https://github.com/systemd/systemd/blob/v258/src/core/exec-invoke.c#L849-L901)
 and [getgrouplist(3)](https://man7.org/linux/man-pages/man3/getgrouplist.3.html).
 
-**Actor launch.** [Amended by ADR 0101](0101-limited-root-service-handshake.md#b1-witness-the-final-actor-exec).
-Generate the enrolled numeric `User=` and `Group=`, NNP, empty ambient set and exactly
-`CAP_SETUID CAP_SETGID CAP_SETPCAP`. Keep the actor's delegated cgroup and subgroup. Its fixed
-command is `ExecStart=!/usr/local/libexec/arxcovo/arxd-actor-launch-attestor`.
-This single-purpose root launcher checks the supervisor registration and all four
-namespace identities, holds the verified arxd ELF, clears all supplementary groups,
-drops to the enrolled IDs with all five capability sets empty, and executes that fd
-with the fixed `linux-test-actor` entry. Require the same main task to register from
-the verified final image with owner credentials before P2. Failure keeps TEST closed.
+**Actor launch and placement (M1, owner 2026-12-11).** The private profile runs the
+fixed B1 attestor as a child of the supervisor inside `arxd.service`. It inherits the
+service sandbox and all four namespaces, with a pinned actor sub-cgroup separate from
+the supervisor. Authenticate the actor by the child pidfd, protected launch registration
+and subgroup under the common manager invocation. Use its distinct registered launch
+ID for the actor role. Retire the separate actor unit from the private template.
+[Amended by ADR 0101](0101-limited-root-service-handshake.md#m1-placement-and-role-identities).
+
+**Launcher ceiling.** The standalone B1 launch specified SETUID, SETGID and SETPCAP.
+The M1 parent has `0xc1`, which excludes SETPCAP. An ordinary child inherits that
+bounding set. Refuse launch before fd-exec and return the conflict to the owner.
+The required transition clears supplementary groups, sets owner GIDs, empties the
+bounding set with SETPCAP effective, sets owner UIDs, and clears the remaining sets.
+Require NNP, all five sets empty and exact owner credentials before executing the
+held verified arxd fd and again at final entry. Keep the supervisor ceiling and sandbox.
+[Amended by ADR 0101](0101-limited-root-service-handshake.md#b1-witness-the-final-actor-exec).
 
 Use this credential stanza in the private writer and quota-observer units. The placeholders
 stand for protected generator substitutions. No shell or request supplies
