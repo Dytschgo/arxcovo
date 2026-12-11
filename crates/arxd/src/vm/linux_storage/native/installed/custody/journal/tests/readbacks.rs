@@ -1,0 +1,237 @@
+use super::*;
+use crate::{
+    store::vm::{
+        activity,
+        linux_test::{self, ReleaseOwner, ReleaseRoute},
+    },
+    vm::{
+        Action,
+        linux_storage::{
+            clone::writer::{CloneLayout, ObjectIdentity},
+            native::{
+                effects::owner_authority::contract::WorkerRelease,
+                sweep::fixture::{DISK, Fixture},
+            },
+        },
+        linux_test_admission::{
+            Disposition,
+            native::{
+                ledger::GuestLedger,
+                tests::{
+                    WRITER_BINDING_1, close_unlaunched, make_authority, sample_reserve,
+                    seed_origin, seed_writer,
+                },
+            },
+        },
+    },
+};
+
+#[test]
+fn prior_boot_needs_exact_journal_other_boot_and_fresh_matching_uuid() -> Result<()> {
+    let dir = private_temp();
+    let store = VmStore::open(dir.path(), NOW)?;
+    let journal = SupervisorJournal(&store);
+    let fresh = assignment();
+    let old = Assignment {
+        enrollment: EnrollmentPin {
+            boot: [63; 16],
+            binding: [71; 32],
+            ..fresh.enrollment
+        },
+        ..fresh
+    };
+    let candidate = candidate(fresh, 51, 1);
+    journal.grant(StorageTx::open(), &fresh, candidate)?;
+    let lease = candidate.pin.lease;
+    let read = || journal.prior_boot(StorageTx::open(), lease, fresh.enrollment.ext4_uuid);
+    assert!(read().is_err());
+    store.transact(|db| insert_writer(db, &old, 3))?;
+    let record = read()?;
+    assert_eq!(record.boot, old.enrollment.boot);
+    assert_eq!(record.journal, fresh.enrollment.journal);
+    assert_eq!(record.pin, candidate.pin);
+    assert!(
+        journal
+            .prior_boot(StorageTx::open(), lease, [61; 16])
+            .is_err()
+    );
+    store.transact(|db| {
+        db.execute(
+            "UPDATE linux_test_writer_v1 SET boot_id=?1",
+            [fresh.enrollment.boot],
+        )?;
+        assert!(
+            journal
+                .prior_boot(StorageTx::within(db), lease, fresh.enrollment.ext4_uuid)
+                .is_err()
+        );
+        db.execute(
+            "UPDATE linux_test_writer_v1 SET boot_id=?1,journal=?2",
+            params![old.enrollment.boot, [27_u8; 32]],
+        )?;
+        assert!(
+            journal
+                .prior_boot(StorageTx::within(db), lease, fresh.enrollment.ext4_uuid)
+                .is_err()
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn flat_intent_requires_the_designated_owner_and_committed_identified_object() -> Result<()> {
+    let f = Fixture::new();
+    let writer = f.writer();
+    let allocation = f.reserve(&writer, CloneLayout::Flat).allocation();
+    writer.plan(writer.epoch(), allocation, DISK.total().unwrap())?;
+    let store = f.store();
+    let journal = SupervisorJournal(store);
+    let binding = f.enrollment.journal_binding();
+    let held = store.read_only(|db| load_claim(db, allocation, binding))?;
+    let base = assignment();
+    let a = Assignment {
+        allocation: Some(allocation),
+        scope: held.scope,
+        enrollment: EnrollmentPin {
+            journal: binding,
+            ..base.enrollment
+        },
+        limits: QuotaLimits {
+            objects: held.scope.baseline_objects + 4,
+            bytes: held.scope.baseline_bytes + 12_288,
+        },
+    };
+    let mut candidate = candidate(a, 51, 1);
+    candidate.facts.live_inodes = held.scope.baseline_objects;
+    let lease = candidate.pin.lease;
+    journal.grant(StorageTx::open(), &a, candidate)?;
+    let initial = journal.released(StorageTx::open(), lease)?;
+    assert!(matches!(initial.worker, WorkerRelease::NeverLaunched));
+    assert!(initial.owner.is_none());
+    assert!(journal.disposal_intent(StorageTx::open(), lease).is_err());
+
+    let object = ObjectIdentity([73; 16]);
+    writer.identify(writer.epoch(), allocation, object)?;
+    writer.intend_publish(writer.epoch(), allocation, object)?;
+    store.transact(|db| {
+        let tx = StorageTx::within(db);
+        let owner =
+            linux_test::designate_disposal(db, allocation.operation, a.scope.id, NOW)?.unwrap();
+        assert_eq!(owner.route, ReleaseRoute::Staging);
+        assert_eq!(journal.released(tx, lease)?.owner, Some(owner));
+        assert!(journal.disposal_intent(tx, lease).is_err());
+        linux_test::pin_flat_disposal(db, allocation.operation, a.scope.id, owner)?;
+        assert!(journal.disposal_intent(tx, lease).is_err());
+        db.execute("UPDATE linux_test_allocation_v1 SET dispose_intent=1", [])?;
+        let intent = journal.disposal_intent(tx, lease)?;
+        assert_eq!(intent.object, object);
+        assert_eq!(intent.owner, owner);
+        assert_eq!(intent.pin, candidate.pin);
+        db.execute(
+            "UPDATE linux_test_allocation_v1 SET flat_cleanup_owner=flat_cleanup_owner+1",
+            [],
+        )?;
+        assert!(journal.disposal_intent(tx, lease).is_err());
+        Ok(())
+    })?;
+
+    let unbound = candidate_for_other_lease(a, 52, 2);
+    let id = unbound.pin.lease;
+    journal.grant(StorageTx::open(), &unbound.pin.assignment, unbound)?;
+    assert!(journal.released(StorageTx::open(), id).is_err());
+    assert!(journal.disposal_intent(StorageTx::open(), id).is_err());
+    Ok(())
+}
+
+fn candidate_for_other_lease(base: Assignment, lease: u8, generation: u64) -> GrantCandidate {
+    let mut candidate = candidate(
+        Assignment {
+            allocation: None,
+            ..base
+        },
+        lease,
+        generation,
+    );
+    candidate.facts.live_inodes = base.scope.baseline_objects;
+    candidate
+}
+
+#[test]
+fn run_release_requires_exact_closed_attempt_and_obeys_owner_order() -> Result<()> {
+    for terminal in [None, Some(Disposition::Released), Some(Disposition::Dirty)] {
+        let dir = private_temp();
+        let store = VmStore::open(dir.path(), NOW)?;
+        let guest = GuestLedger::open_private(&store).unwrap();
+        let auth = make_authority(1, WRITER_BINDING_1);
+        seed_writer(&store, 1, WRITER_BINDING_1);
+        let mut req = sample_reserve(7, &auth);
+        seed_origin(&store, &mut req, 7);
+        let vm = req.query.boot.vm.vm_id;
+        let principal = req.query.principal.as_str();
+        let boot = req.run_epoch;
+        let binding = [0x11; 32];
+        let a = store.read_only(|db| {
+            let allocation = db.query_row(
+                "SELECT operation,generation,activity_id,vars_key,object_key FROM linux_test_allocation_v1",
+                [],
+                |r| Ok(Allocation { operation: r.get(0)?, generation: r.get(1)?,
+                                    activity: r.get(2)?, vars: r.get(3)?, key: r.get(4)? }),
+            )?;
+            let held = load_claim(db, allocation, binding)?;
+            let mut a = assignment();
+            a.enrollment.journal = binding;
+            a.allocation = Some(allocation);
+            a.scope = held.scope;
+            Ok(a)
+        })?;
+        let journal = SupervisorJournal(&store);
+        let lease = [51; 16];
+        journal.grant(StorageTx::open(), &a, candidate(a, lease[0], 1))?;
+        assert!(journal.released(StorageTx::open(), lease).is_err());
+        let attempt = guest.reserve(&req, &auth).unwrap();
+        assert!(journal.released(StorageTx::open(), lease).is_err());
+        close_unlaunched(&guest, &auth, attempt, terminal);
+        // A closed attempt proves the worker state. It still needs an owner.
+        assert!(journal.released(StorageTx::open(), lease).is_err());
+        let read = || journal.released(StorageTx::open(), lease);
+        store.transact(|db| {
+            let tx = StorageTx::within(db);
+            let recovery = activity(db, principal, vm, Action::Recover, NOW)?;
+            db.execute("UPDATE vm_instances SET state=3,cleanup_id=?1 WHERE id=?2", params![recovery, vm])?;
+            let expected = ReleaseOwner { activity: recovery, route: ReleaseRoute::Recovery, boot: Some(boot) };
+            assert_eq!(journal.released(tx, lease)?.owner, Some(expected));
+            db.execute("UPDATE vm_instances SET state=2,cleanup_id=NULL WHERE id=?1", [vm])?;
+            let stop = activity(db, principal, vm, Action::Stop, NOW)?;
+            db.execute(
+                "INSERT INTO vm_operations (principal,request_key,operation_id,vm,action,activity_id,valid_through_ms,status,binding_kind,subject_id)
+                 VALUES (?1,?2,?3,?4,4,?5,?6,0,'vm',?4)",
+                params![principal, [57_u8;16], [58_u8;16], vm, stop, NOW + 1000],
+            )?;
+            let expected = ReleaseOwner { activity: stop, route: ReleaseRoute::Stop, boot: Some(boot) };
+            assert_eq!(journal.released(tx, lease)?.owner, Some(expected));
+            linux_test::record_release(db, a.scope.id, boot, stop)?;
+            db.execute("UPDATE vm_operations SET status=1 WHERE activity_id=?1", [stop])?;
+            let visible = journal.released(tx, lease)?;
+            assert!(matches!(visible.worker, WorkerRelease::Reaped(found) if found == boot));
+            assert_eq!(visible.owner, Some(expected));
+
+            let expiry = activity(db, principal, vm, Action::Expire, NOW)?;
+            db.execute(
+                "UPDATE vm_instances SET state=4,cleanup_route='lease',cleanup_id=?1 WHERE id=?2",
+                params![expiry, vm],
+            )?;
+            let expiry_owner = ReleaseOwner { activity: expiry, route: ReleaseRoute::Expiry, boot: Some(boot) };
+            assert_eq!(journal.released(tx, lease)?.owner, Some(expiry_owner));
+
+            // A new run cannot borrow the predecessor's closure, even if a
+            // release owner is somehow present on the replacement row.
+            db.execute("UPDATE linux_test_run_v1 SET worker=?1 WHERE scope_id=?2",
+                params![[92_u8;16], a.scope.id])?;
+            assert!(journal.released(tx, lease).is_err());
+            Ok(())
+        })?;
+        assert!(read().is_err());
+    }
+    Ok(())
+}

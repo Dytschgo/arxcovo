@@ -26,6 +26,14 @@ pub(crate) use settlement::{
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) use settlement::{disposal_owner, settle_released_scoped};
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) use settlement::live_release_owner;
+
 pub(super) const MIGRATE_V19: &str = "
     CREATE TABLE linux_test_writer_v1 (
         singleton INTEGER PRIMARY KEY CHECK (singleton=1),

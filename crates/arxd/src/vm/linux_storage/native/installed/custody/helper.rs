@@ -9,6 +9,7 @@ pub(super) mod manager;
 mod operations;
 mod peer;
 mod resource;
+pub(super) use resource::Prepared;
 mod responder;
 mod wire;
 mod worker;
@@ -218,6 +219,23 @@ impl WriterLink {
 
     pub(super) fn fence(&mut self) {
         self.failed = true;
+    }
+
+    pub(super) fn prepare(
+        &self,
+        manager: &ManagerPort,
+        active: Activation,
+        allocation: Option<crate::vm::linux_storage::clone::writer::Allocation>,
+        by: Instant,
+    ) -> Result<Prepared> {
+        self.check()?;
+        manager.prepare(
+            self.request.scope.id,
+            self.request.helper,
+            active,
+            allocation,
+            by,
+        )
     }
 
     pub(super) fn activate(

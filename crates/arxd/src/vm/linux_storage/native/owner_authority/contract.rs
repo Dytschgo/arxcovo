@@ -97,7 +97,7 @@ pub(in crate::vm::linux_storage) struct Assignment {
 }
 
 impl Assignment {
-    pub(super) fn new(
+    pub(in crate::vm::linux_storage) fn new(
         enrollment: EnrollmentPin,
         allocation: Option<Allocation>,
         scope: ClaimScope,
@@ -189,7 +189,7 @@ pub(in crate::vm::linux_storage) struct Released {
 }
 
 impl Released {
-    pub(super) fn require(
+    pub(in crate::vm::linux_storage) fn require(
         &self,
         pin: &LeasePin,
         expected: Option<ReleaseOwner>,
@@ -239,7 +239,7 @@ pub(in crate::vm::linux_storage) struct DisposalIntent {
 }
 
 impl DisposalIntent {
-    pub(super) fn require(
+    pub(in crate::vm::linux_storage) fn require(
         &self,
         pin: &LeasePin,
         object: ObjectIdentity,
@@ -266,7 +266,11 @@ pub(in crate::vm::linux_storage) struct PriorBoot {
 }
 
 impl PriorBoot {
-    pub(super) fn require(&self, pin: &LeasePin, predecessor: Id) -> Result<(), Denied> {
+    pub(in crate::vm::linux_storage) fn require(
+        &self,
+        pin: &LeasePin,
+        predecessor: Id,
+    ) -> Result<(), Denied> {
         let enrollment = pin.assignment.enrollment;
         if &self.pin != pin
             || self.boot != predecessor

@@ -4,9 +4,12 @@
 mod anchor;
 mod descriptors;
 pub(in crate::vm::linux_storage) mod helper;
+mod journal;
 mod pins;
 pub(in crate::vm::linux_storage) mod recovery;
 mod session;
+mod settlement;
+mod store_recovery;
 #[cfg(test)]
 mod tests;
 mod turnover;
@@ -29,8 +32,16 @@ use super::{
     UNCONFIRMED, require_view,
 };
 use crate::{
-    store::vm::{VmStore, installed_linux::PreparedCloneCustody},
-    vm::{Id, InstalledCreatePlan, linux_storage::clone::enrollment::LiveProvisioning},
+    mcp::vm::linux_test_run::OfflineTestVm,
+    service::linux_test_installed::clock::PairedClock,
+    store::vm::{
+        VmStore,
+        installed_linux::{InstalledScope, PreparedCloneCustody},
+    },
+    vm::{
+        Id, InstalledCreatePlan, linux_installed::StorageSettlement,
+        linux_storage::clone::enrollment::LiveProvisioning,
+    },
 };
 use anyhow::Result;
 use rusqlite::Connection;
@@ -61,7 +72,6 @@ pub(crate) struct ManagerStorageRoles {
 }
 
 pub(crate) use helper::{manager_entry, writer_entry};
-pub(in crate::vm::linux_storage) use recovery::RecoveryJournal;
 
 impl HostStorageProducers {
     pub(crate) const fn stock() -> Option<(ManagerStorageRoles, Self)> {
@@ -129,14 +139,11 @@ impl InstalledStorageCustody {
     }
 
     /// P1: use the shared store. A failed bind consumes this custody incarnation.
-    pub(crate) fn bind_store(&self, store: Arc<VmStore>) -> Result<()> {
-        self.bind_store_with_recovery(store, None)
-    }
-
-    pub(in crate::vm::linux_storage) fn bind_store_with_recovery(
+    pub(crate) fn bind_store(
         &self,
         store: Arc<VmStore>,
-        journal: Option<Box<dyn RecoveryJournal>>,
+        scope: InstalledScope,
+        clock: Arc<PairedClock>,
     ) -> Result<()> {
         let (held, manager) = self
             .pending
@@ -157,7 +164,7 @@ impl InstalledStorageCustody {
                     &held,
                     manager,
                     &worker_store,
-                    journal.as_deref(),
+                    (&scope, &clock),
                     (&ready, &queue, &worker_writer),
                     by,
                 );
@@ -211,6 +218,10 @@ impl InstalledStorageCustody {
         Ok((sample.mount, sample.endpoint, sample.free))
     }
 
+    pub(crate) fn settlement(self: &Arc<Self>) -> Arc<dyn StorageSettlement> {
+        Arc::new(Settlement(Arc::downgrade(self)))
+    }
+
     pub(crate) fn probe(&self, bytes: u64, objects: u64) -> Result<()> {
         self.request(|done| Request::Probe(bytes, objects, done))
     }
@@ -251,5 +262,16 @@ impl InstalledStorageCustody {
             .try_send(Call { by, request })
             .map_err(|_| UNCONFIRMED)?;
         Ok(by)
+    }
+}
+
+struct Settlement(Weak<InstalledStorageCustody>);
+
+impl StorageSettlement for Settlement {
+    fn settled(&self, offline: &OfflineTestVm) -> (bool, bool) {
+        self.0
+            .upgrade()
+            .and_then(|custody| custody.request(|done| Request::Settle(*offline, done)).ok())
+            .unwrap_or((false, false))
     }
 }

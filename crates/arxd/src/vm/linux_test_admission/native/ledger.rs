@@ -513,6 +513,43 @@ fn lookup_exact(db: &Connection, q: &ReplayQuery) -> Result<Option<AttemptRecord
     })
 }
 
+/// Read the closed attempt for an exact recorded run, using the same decoder
+/// as the guest ledger. Ambiguous rows and all open phases refuse.
+pub(in crate::vm) fn closed_run(
+    db: &Connection,
+    preparation: Id,
+    boot: crate::store::vm::linux_test::BootEpoch,
+) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    let request = boot.request;
+    let sql = format!("{SELECT_SQL} WHERE operation_id=?1 AND boot_id=?2 LIMIT 2");
+    let mut statement = db.prepare(&sql)?;
+    let mut rows = statement.query(params![request.operation, request.boot])?;
+    let reason = anyhow::anyhow!("Linux TEST worker closure unconfirmed");
+    let row = rows.next()?.ok_or(reason)?;
+    let record =
+        decode_row(row)?.map_err(|_| anyhow::anyhow!("invalid Linux TEST attempt record"))?;
+    ensure!(
+        rows.next()?.is_none()
+            && matches!(
+                record.phase,
+                AttemptPhase::Closed | AttemptPhase::SettledReleased | AttemptPhase::SettledDirty
+            )
+            && record.closure.is_some()
+            && record.reap_consistent()
+            && record.run_meta
+                == (
+                    preparation,
+                    boot.epoch,
+                    request.activity,
+                    request.worker,
+                    request.transport
+                ),
+        "Linux TEST worker closure unconfirmed"
+    );
+    Ok(())
+}
+
 fn load_op(db: &Connection, inst: Id, op: Id) -> rusqlite::Result<Option<AttemptRecord>> {
     let sql = format!("{SELECT_SQL} WHERE installation=?1 AND operation_id=?2");
     db.query_row(&sql, params![inst, op], decode_row)

@@ -4,12 +4,14 @@
 use super::super::{
     helper::{WriterLink, effect_wire::Reply},
     recovery::{EffectJournal, RecoveryJournal},
+    settlement,
 };
 use super::{
     Custody, Selection, Session, Target, WriterBinding, held_target, hold_authority,
     no_open_attempt,
 };
 use crate::{
+    mcp::vm::linux_test_run::OfflineTestVm,
     service::linux_test_installed::runtime::{CloneGrant, CloneGrantEdge},
     store::vm::{VmStore, installed_linux::PreparedCloneCustody},
     vm::{Id, InstalledCreatePlan, linux_storage::native::installed::UNCONFIRMED},
@@ -39,6 +41,7 @@ pub(in super::super) enum Request {
         tokio::sync::oneshot::Sender<Result<PreparedCloneCustody>>,
     ),
     Restart(SyncSender<Result<Infallible>>),
+    Settle(OfflineTestVm, SyncSender<Result<(bool, bool)>>),
 }
 
 #[derive(Clone, Copy)]
@@ -61,22 +64,20 @@ impl Custody<'_> {
     ) -> Result<()> {
         let mut session = self.bootstrap(journal, by)?;
         self.published.publish_bootstrap(session.binding)?;
-        let journal = journal.ok_or(UNCONFIRMED)?;
         ready.try_send(Ok(())).map_err(|_| UNCONFIRMED)?;
         loop {
             match queue.recv_timeout(Duration::from_millis(100)) {
                 Ok(call) => match call.request {
                     Request::Probe(bytes, objects, done) => {
-                        let _ = done.try_send(self.probe(
-                            journal,
-                            &mut session,
-                            bytes,
-                            objects,
-                            call.by,
-                        ));
+                        // The production LH-03 reservation is deferred.
+                        let result = journal.ok_or_else(|| UNCONFIRMED.into()).and_then(|port| {
+                            self.probe(port, &mut session, bytes, objects, call.by)
+                        });
+                        let _ = done.try_send(result);
                     }
                     Request::Prepare(plan, grants, done) => {
                         let result = (|| {
+                            let journal = journal.ok_or(UNCONFIRMED)?;
                             let target = self.vm_target(session.binding, &plan)?;
                             self.on_assignment(
                                 journal,
@@ -93,6 +94,9 @@ impl Custody<'_> {
                         })();
                         let _ = done.send(result);
                     }
+                    Request::Settle(offline, done) => {
+                        let _ = done.try_send(self.settle(&mut session, offline, call.by));
+                    }
                     Request::Restart(done) => {
                         // Step 3d owns authenticated restart-media FD transfer and drainage.
                         let _ = done.try_send(Err(UNCONFIRMED.into()));
@@ -103,6 +107,46 @@ impl Custody<'_> {
             }
             self.slot.validate(WriterLink::check)?;
         }
+    }
+
+    fn settle(
+        &mut self,
+        session: &mut Session,
+        offline: OfflineTestVm,
+        by: Instant,
+    ) -> Result<(bool, bool)> {
+        let (scope, clock) = self.installed.ok_or(UNCONFIRMED)?;
+        let now = clock.sample()?.vm().utc_ms;
+        let _admission = self.store.storage_admission()?;
+        let journal = session.binding.journal;
+        if let Some(target) = settlement::target(self.store, scope, offline, journal)?
+            && session.target != target
+        {
+            self.store.read_only(|db| {
+                session.binding.check(db)?;
+                Selection::Held.check(db, journal, self.probe, target)?;
+                no_open_attempt(db)
+            })?;
+            self.published.withdraw(None, by)?;
+            match self.activate(target, None, Selection::Held, by, None) {
+                Ok(next) => *session = next,
+                Err(error) => {
+                    self.slot.retire(|link| {
+                        self.manager
+                            .drain(link, Instant::now() + super::super::TIMEOUT)
+                    })?;
+                    return Err(error);
+                }
+            }
+        }
+        settlement::settle(
+            self.store,
+            session,
+            self.slot.current_mut()?,
+            scope,
+            offline,
+            (now, by),
+        )
     }
 
     fn vm_target(&self, binding: WriterBinding, plan: &InstalledCreatePlan) -> Result<Target> {

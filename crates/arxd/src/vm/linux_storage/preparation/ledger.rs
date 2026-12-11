@@ -26,7 +26,6 @@ use std::{
 mod release_claim;
 
 #[cfg(all(
-    test,
     target_os = "linux",
     target_arch = "x86_64",
     target_pointer_width = "64",
@@ -212,7 +211,6 @@ impl RecordedPreparation {
 }
 
 #[cfg(all(
-    test,
     target_os = "linux",
     target_arch = "x86_64",
     target_pointer_width = "64",
@@ -836,6 +834,55 @@ impl<G: PreparedStorage> ReleasedPreparation for ReleasedFence<'_, '_, '_, G> {
             .transact(|db| self.session.settle_empty(db, self.scope, self.owner))
             .map_err(|_| refused())
     }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(in crate::vm::linux_storage) fn next_disposal_checkpoint(
+    db: &Connection,
+    scope: ClaimScope,
+    acknowledged: Option<u8>,
+) -> Result<Option<DisposalProgress>> {
+    let record = RecordedPreparation::load(db, scope)?;
+    let progress = encode_progress(record.progress);
+    if let Some(acknowledged) = acknowledged {
+        ensure!(acknowledged == progress, REFUSED);
+    }
+    let checkpoint = record
+        .checkpoints()
+        .filter_map(|(checkpoint, _)| disposal_step(checkpoint))
+        .find(|step| {
+            let code = encode_progress(*step);
+            code >= progress && acknowledged.is_none_or(|previous| code > previous)
+        });
+    // A durable watermark names the exact checkpoint authorized before an
+    // interrupted exchange. It cannot jump a missing or unknown member.
+    if progress > 0 && acknowledged.is_none() {
+        ensure!(
+            checkpoint.is_some_and(|step| encode_progress(step) == progress),
+            REFUSED
+        );
+    }
+    Ok(checkpoint)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(in crate::vm::linux_storage) fn disposal_progress(
+    db: &Connection,
+    scope: ClaimScope,
+) -> Result<u8> {
+    Ok(encode_progress(
+        RecordedPreparation::load(db, scope)?.progress,
+    ))
 }
 
 fn disposal_step(checkpoint: Checkpoint) -> Option<DisposalProgress> {

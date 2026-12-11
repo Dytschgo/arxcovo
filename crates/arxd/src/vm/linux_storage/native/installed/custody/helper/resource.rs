@@ -47,7 +47,7 @@ use std::{
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Ticket {
+pub(in super::super) struct Ticket {
     pub(super) supervisor: Id,
     pub(super) helper: Id,
     pub(super) scope: Id,
@@ -55,7 +55,7 @@ pub(super) struct Ticket {
 }
 
 impl Ticket {
-    pub(super) fn matches(
+    pub(in super::super) fn matches(
         self,
         supervisor: Id,
         helper: Id,
@@ -80,6 +80,7 @@ enum ResourceCommand {
     },
     Provision {
         ticket: Ticket,
+        allocation: Option<Allocation>,
     },
     ScopeRoles {
         supervisor: Id,
@@ -136,12 +137,13 @@ impl<'a> ResourcePort<'a> {
         &self,
         ticket: Ticket,
         scope: ClaimScope,
+        allocation: Option<Allocation>,
         by: Instant,
     ) -> Result<ScopedResources> {
         self.peer.check()?;
         manager::send_record(
             &self.socket,
-            &ResourceCommand::Provision { ticket },
+            &ResourceCommand::Provision { ticket, allocation },
             &[],
             by,
         )?;
@@ -149,6 +151,7 @@ impl<'a> ResourcePort<'a> {
             manager::receive(&self.socket, &self.peer, by)?;
         ensure!(actual == ticket, UNCONFIRMED);
         let bundle = ScopedResources::check(ticket, scope, descriptors)?;
+        ensure!(bundle.local.allocation == allocation, UNCONFIRMED);
         ensure!(
             (
                 bundle.observer.credentials.pid,
@@ -263,7 +266,25 @@ fn fd_identity(fd: &impl AsFd) -> Result<(u64, u64)> {
     Ok((stat.st_dev, stat.st_ino))
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in super::super) struct Prepared {
+    pub(in super::super) ticket: Ticket,
+    pub(in super::super) profile: ProfilePins,
+    pub(in super::super) allocation: Option<Allocation>,
+    pub(in super::super) facts: GrantFacts,
+}
+
 impl ScopedResources {
+    pub(super) fn prepared(&self) -> Prepared {
+        Prepared {
+            ticket: self.local.ticket,
+            profile: self.local.profile,
+            allocation: self.local.allocation,
+            facts: self.local.facts,
+        }
+    }
+
     fn check(ticket: Ticket, scope: ClaimScope, fds: [OwnedFd; ROLE_COUNT]) -> Result<Self> {
         let [outer, volume, quota, key, manifest] = fds;
         let local: ScopedProfile = serde_json::from_slice(&sealed_bytes(&manifest, 16_384)?)?;

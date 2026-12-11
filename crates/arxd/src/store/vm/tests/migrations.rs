@@ -1631,7 +1631,10 @@ fn v21_upgrade_is_idempotent_without_inventing_scope_and_keeps_v6_isolated() -> 
     for _ in 0..3 {
         let store = VmStore::open(dir.path(), NOW)?;
         store.transact(|db| {
-            assert_eq!(count(db, "PRAGMA user_version", [])?, i64::from(VM_SCHEMA_VERSION));
+            assert_eq!(
+                count(db, "PRAGMA user_version", [])?,
+                i64::from(VM_SCHEMA_VERSION)
+            );
             assert_eq!(
                 count(
                     db,
@@ -1711,15 +1714,31 @@ fn v23_upgrades_v22_and_reopens_with_existing_writer_history() -> Result<()> {
     for _ in 0..2 {
         let store = VmStore::open(dir.path(), NOW)?;
         store.read_only(|db| {
-            assert_eq!(count(db, "PRAGMA user_version", [])?, i64::from(VM_SCHEMA_VERSION));
-            assert_eq!(count(db, "SELECT COUNT(*) FROM linux_test_grant_v1", [])?, 0);
-            assert_eq!(count(db, "SELECT COUNT(*) FROM pragma_foreign_key_check", [])?, 0);
-            assert_eq!(count(db, "SELECT COUNT(*) FROM pragma_table_list
-                WHERE name='linux_test_grant_v1' AND strict=1 AND wr=1", [])?, 1);
+            assert_eq!(
+                count(db, "PRAGMA user_version", [])?,
+                i64::from(VM_SCHEMA_VERSION)
+            );
+            assert_eq!(
+                count(db, "SELECT COUNT(*) FROM linux_test_grant_v1", [])?,
+                0
+            );
+            assert_eq!(
+                count(db, "SELECT COUNT(*) FROM pragma_foreign_key_check", [])?,
+                0
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT COUNT(*) FROM pragma_table_list
+                WHERE name='linux_test_grant_v1' AND strict=1 AND wr=1",
+                    []
+                )?,
+                1
+            );
             let actual = db.query_row(
                 "SELECT journal,boot_id,binding,epoch FROM linux_test_writer_v1",
                 [],
-                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
             assert_eq!(writer, actual);
             Ok(())
@@ -1744,10 +1763,24 @@ fn v23_failure_rolls_back_the_earlier_migration_in_the_same_upgrade() -> Result<
     assert!(VmStore::open(dir.path(), NOW).is_err());
     let db = open_sqlite(&dir.path().join("activity.sqlite3"))?;
     assert_eq!(count(&db, "PRAGMA user_version", [])?, 21);
-    assert_eq!(count(&db, "SELECT COUNT(*) FROM sqlite_schema
-        WHERE name='installed_linux_enrollments'", [])?, 0);
-    assert_eq!(count(&db, "SELECT COUNT(*) FROM pragma_table_info('linux_test_grant_v1')
-        WHERE name='unexpected'", [])?, 1);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM sqlite_schema
+        WHERE name='installed_linux_enrollments'",
+            []
+        )?,
+        0
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM pragma_table_info('linux_test_grant_v1')
+        WHERE name='unexpected'",
+            []
+        )?,
+        1
+    );
     db.execute_batch(linux_test::DROP_V23)?;
     drop(db);
     VmStore::open(dir.path(), NOW)?;
