@@ -396,7 +396,6 @@ pub(crate) struct InstalledTestRuntime {
     pub(crate) sessions: Arc<SessionController<DynLiveBackend>>,
     pub(crate) release: Arc<ReleaseGate>,
     /// Service-side effect grants; closed with the release (F-3b issues and pushes them).
-    grants: Arc<GrantRegistry>,
     pub(crate) effects: Arc<dyn InstalledTestEffects>,
     pub(crate) host_id: Id,
     pub(crate) cursor_key: hmac::Key,
@@ -482,7 +481,7 @@ impl InstalledTestRuntime {
                     _ = ticker.tick() => {
                         runtime.reap_finished_jobs();
                         if let Some(now) = mono_ms(&*runtime.effects) {
-                            runtime.grants.expire(now);
+                            runtime.release.grants.expire(now);
                         }
                         runtime.poll_release_health().await;
                         let _ = runtime.reap_expired_once().await;
@@ -698,7 +697,6 @@ impl InstalledTestRuntime {
     /// both locks; this path performs no session or selection write and only schedules the
     /// keyed inverse, which proves the obligation is still pending before any effect.
     fn on_witness_lost(self: &Arc<Self>, digest: [u8; 32], incarnation: u64) {
-        self.grants.retire_activation(digest);
         #[cfg(test)]
         self.effects.barrier("witness_lost");
         let pending = self
@@ -731,8 +729,6 @@ impl InstalledTestRuntime {
     /// Only the still-pending journal obligation for `key`, with no successor activation and a
     /// session gate that is still `key`'s or fenced, may fence, drain, restore and complete.
     async fn run_internal_inverse_locked(&self, key: InverseKey) -> bool {
-        // Held grants of the lost or revoked activation admit nothing from here on.
-        self.grants.retire_activation(key.digest);
         let still_pending = self
             .release
             .pending_inverse()
@@ -867,13 +863,11 @@ impl InstalledTestRuntime {
             }
             ControlRequest::Revoke { record } => {
                 let _lifecycle = self.inverse_lock.lock().await;
-                let res = self
-                    .release
-                    .revoke(&self.selection, &record, &self.grants, |snap| {
-                        let witnesses = self.effects.revocation_witnesses();
-                        let (now, _) = self.effects.now();
-                        (witnesses, now, snap.incarnation == peer.incarnation)
-                    });
+                let res = self.release.revoke(&self.selection, &record, |snap| {
+                    let witnesses = self.effects.revocation_witnesses();
+                    let (now, _) = self.effects.now();
+                    (witnesses, now, snap.incarnation == peer.incarnation)
+                });
                 match res.needs_inverse {
                     Some(pending) => {
                         if self
@@ -1070,7 +1064,7 @@ impl InstalledTestRuntime {
         self.stopped.store(true, Ordering::SeqCst);
         self.jobs.seal();
         self.release.close_immediately();
-        self.grants.request_close();
+        self.release.grants.request_close();
         self.selection.close();
         self.sessions.close_admission();
         self.shutdown.cancel();

@@ -2,10 +2,9 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    Arc, AtomicBool, DynLiveBackend, GrantRegistry, InstalledClock, InstalledLinuxSelection,
-    InstalledTestEffects, InstalledTestRuntime, Mutex, Path, PathBuf, ReleaseGate, Result,
-    SessionController, Shutdown, VmController, drain, enrollment_input, ensure_private_dir, hmac,
-    recovery,
+    Arc, AtomicBool, DynLiveBackend, InstalledClock, InstalledLinuxSelection, InstalledTestEffects,
+    InstalledTestRuntime, Mutex, Path, PathBuf, ReleaseGate, Result, SessionController, Shutdown,
+    VmController, drain, enrollment_input, ensure_private_dir, hmac, recovery,
 };
 use crate::{store::vm::open_custody_sqlite, vm::VmPolicy};
 
@@ -28,7 +27,7 @@ impl InstalledTestRuntime {
         ensure_private_dir(&root)?;
         ensure_private_dir(&vm_dir)?;
 
-        let release = Arc::new(ReleaseGate::open(&root)?);
+        let mut release = ReleaseGate::open(&root)?;
         // A journal created by this open cannot prove that an earlier submission is absent.
         let live_existed = root.join("live.sqlite3").try_exists()?;
         let (live_db, live_custody) = open_custody_sqlite(&root, "live")?;
@@ -56,17 +55,24 @@ impl InstalledTestRuntime {
         effects.on_store_open(&controller, &scope);
         effects.bind_store(&controller, &scope)?;
         effects.bind_route(&controller, &scope)?;
-        let grants = match effects.grant_registry() {
-            Some(session) => session,
-            None => Arc::new(GrantRegistry::new(1).ok_or_else(|| anyhow::anyhow!("epoch"))?),
-        };
+        if let Some(grants) = effects.grant_registry() {
+            release.grants = grants;
+        }
+        let release = Arc::new(release);
         if let Some(clock) = effects.paired_clock() {
             let fence = VmController::installed_fence_hook(&controller);
-            let (release, grants) = (Arc::downgrade(&release), Arc::downgrade(&grants));
+            let grants = Arc::downgrade(&release.grants);
+            let release = Arc::downgrade(&release);
             clock.on_failure(Box::new(move || {
+                // Sampling can already hold release state and the selection writer.
+                // Only the registry leaf may block here. Its guard uses no paired clock.
+                if let Some(grants) = grants.upgrade() {
+                    grants.close();
+                }
                 fence();
-                release.upgrade().iter().for_each(|r| r.close_immediately());
-                grants.upgrade().iter().for_each(|g| g.request_close());
+                if let Some(release) = release.upgrade() {
+                    release.close_immediately();
+                }
             }));
             clock.sample()?;
         }
@@ -80,7 +86,6 @@ impl InstalledTestRuntime {
             controller,
             sessions,
             release,
-            grants,
             effects,
             host_id,
             cursor_key: hmac::Key::new(hmac::HMAC_SHA256, &secret),

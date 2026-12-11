@@ -190,11 +190,14 @@ struct Inner {
 const CLOSING: u8 = 1;
 const TAKEN: u8 = 2;
 
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_pointer_width = "64",
-    any(target_env = "gnu", target_env = "musl")
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
 ))]
 mod checkpoint;
 #[cfg(all(
@@ -233,7 +236,7 @@ impl GrantRegistry {
         drop(self.inner());
     }
 
-    fn closing(&self) -> bool {
+    pub(super) fn closing(&self) -> bool {
         self.state.load(Ordering::SeqCst) & CLOSING != 0
     }
 
@@ -357,7 +360,7 @@ impl GrantRegistry {
 
 impl GrantRegistry {
     /// Registers a grant outside the release guards, for route tests only.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(crate) fn issue_fixture(&self, req: GrantRequest, now_mono_ms: u64) -> Option<EffectGrant> {
         self.issue(req, now_mono_ms)
     }

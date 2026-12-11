@@ -50,9 +50,12 @@ impl CloneGrants {
             by_mono_ms: u64::MAX,
             receipts_expire_mono_ms: u64::MAX,
         };
-        let grant = rt.grants.issue_held(&held, req, mono_ms(&*rt.effects)?)?;
+        let grant = rt
+            .release
+            .grants
+            .issue_held(&held, req, mono_ms(&*rt.effects)?)?;
         drop(held);
-        let (registry, effects) = (rt.grants.clone(), rt.effects.clone());
+        let (registry, effects) = (rt.release.grants.clone(), rt.effects.clone());
         Some(CloneGrant {
             registry,
             grant,

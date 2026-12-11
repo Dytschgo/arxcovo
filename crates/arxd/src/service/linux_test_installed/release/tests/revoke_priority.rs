@@ -2,11 +2,14 @@
 //! holder (or anyone else) re-acquires the gate, and every exit of a revoke wakes waiters.
 #![forbid(unsafe_code)]
 
+mod withdrawal;
+
 use super::super::{
     LiveReleaseProof, LiveWitnesses, ReceiptRecord, ReleaseDenial, ReleaseGate,
     selection_preimage_digest,
 };
 use super::{T5, act, bounded, cfm, clk, kp, qok, recs, rev, sign_rec, smp, wit};
+use crate::service::linux_test_installed::grants::{EffectGrant, GrantKind, GrantRequest};
 use crate::service::{
     application::tests::private_temp,
     linux_test_installed::{InstalledLinuxSelection, IntakeBinding},
@@ -53,6 +56,28 @@ impl Live {
             bind,
             digest,
         })
+    }
+
+    fn clone_grant(&self) -> Result<EffectGrant> {
+        let held = self
+            .gate
+            .check_and_hold_live(&self.sel, &self.bind, Some(self.digest), |_| smp(&self.w))
+            .map_err(|error| anyhow!("{error:?}"))?;
+        self.gate
+            .grants
+            .issue_held(
+                &held,
+                GrantRequest {
+                    boot: [1; 16],
+                    operation: [2; 16],
+                    kind: GrantKind::Clone,
+                    activation_digest: self.digest,
+                    by_mono_ms: u64::MAX,
+                    receipts_expire_mono_ms: u64::MAX,
+                },
+                super::NOW_MONO,
+            )
+            .ok_or_else(|| anyhow!("clone grant refused"))
     }
 
     fn sign(&self, nonce: u8, revoke: Option<[u8; 32]>) -> SignedRecord {
@@ -105,35 +130,15 @@ fn await_queued(gate: &ReleaseGate, n: usize) -> Result<()> {
 
 #[test]
 fn signed_revoke_retires_the_clone_grant_before_returning_the_inverse() -> Result<()> {
-    use crate::service::linux_test_installed::grants::{GrantKind, GrantRegistry, GrantRequest};
     let dir = private_temp();
     let live = Live::open(dir.path(), 0x68)?;
-    let registry = GrantRegistry::new(1).unwrap();
-    let held = live
-        .gate
-        .check_and_hold_live(&live.sel, &live.bind, Some(live.digest), |_| smp(&live.w))
-        .map_err(|error| anyhow!("{error:?}"))?;
+    let grant = live.clone_grant()?;
+    let registry = &live.gate.grants;
     let now = super::NOW_MONO;
-    let grant = registry
-        .issue_held(
-            &held,
-            GrantRequest {
-                boot: [1; 16],
-                operation: [2; 16],
-                kind: GrantKind::Clone,
-                activation_digest: live.digest,
-                by_mono_ms: u64::MAX,
-                receipts_expire_mono_ms: u64::MAX,
-            },
-            now,
-        )
-        .unwrap();
-    drop(held);
-    assert!(registry.admits(&grant, now));
     let revoke = live.sign(2, Some(live.digest));
-    let result = live.gate.revoke(&live.sel, &revoke, &registry, |_| {
-        (live.w.clone(), clk(), true)
-    });
+    let result = live
+        .gate
+        .revoke(&live.sel, &revoke, |_| (live.w.clone(), clk(), true));
     assert_eq!(
         result.needs_inverse.map(|inverse| inverse.digest),
         Some(live.digest)
@@ -248,12 +253,8 @@ fn panicking_revoke() -> Result<()> {
     let held = held.map_err(|e| anyhow!("{e:?}"))?;
     let (unwound, waiter, after) = thread::scope(|scope| -> Result<_> {
         let revoking = scope.spawn(|| {
-            live.gate.revoke(
-                &live.sel,
-                &revoke,
-                &super::super::GrantRegistry::new(1).unwrap(),
-                |_| panic!("revoke sample unwinds"),
-            )
+            live.gate
+                .revoke(&live.sel, &revoke, |_| panic!("revoke sample unwinds"))
         });
         await_queued(&live.gate, 1)?;
         let waiter = scope.spawn(|| live.hold_proof());

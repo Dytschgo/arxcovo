@@ -133,7 +133,7 @@ impl InstalledDeliveryFence {
         );
         let now = super::mono_ms(&*runtime.effects).ok_or_else(|| anyhow!("paired clock"))?;
         // One operation-scoped grant may be minted from the held guards during the transfer.
-        let result = super::super::grants::armed(&release, &runtime.grants, now, effect);
+        let result = super::super::grants::armed(&release, &runtime.release.grants, now, effect);
         drop(release);
         result
     }

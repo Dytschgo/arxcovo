@@ -232,8 +232,8 @@ impl InstalledTestRuntime {
             .await;
             // A checkpoint admitted before stop_accepting can still be committing.
             // Leave drain retryable until its revoke can actually be delivered.
-            let _revoke = self.grants.take_revoke();
-            anyhow::ensure!(self.grants.revoke_taken(), UNCONFIRMED);
+            let _revoke = self.release.grants.take_revoke();
+            anyhow::ensure!(self.release.grants.revoke_taken(), UNCONFIRMED);
             joined.unwrap_or_else(|_| Err(anyhow!(UNCONFIRMED)))
         }
     }

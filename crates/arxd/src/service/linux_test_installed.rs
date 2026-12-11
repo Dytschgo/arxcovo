@@ -105,13 +105,21 @@ pub(crate) struct InstalledLinuxSelection {
     closed: AtomicBool,
     writer: Mutex<()>,
     tx: watch::Sender<Selection>,
+    #[cfg(test)]
+    after_withdrawal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Default for InstalledLinuxSelection {
     fn default() -> Self {
         let (closed, writer) = (AtomicBool::new(false), Mutex::new(()));
         let tx = watch::channel(Selection::default()).0;
-        Self { closed, writer, tx }
+        Self {
+            closed,
+            writer,
+            tx,
+            #[cfg(test)]
+            after_withdrawal: Mutex::default(),
+        }
     }
 }
 
@@ -297,6 +305,12 @@ impl SelectionWriteGuard<'_> {
             let hit = expected.is_none_or(|e| s.public_release == Some(e));
             hit && s.public_release.take().is_some()
         });
+        #[cfg(test)]
+        if self.snapshot().public_release.is_none()
+            && let Some(notify) = self.sel.after_withdrawal.lock().unwrap().take()
+        {
+            notify();
+        }
     }
     /// Restore `pre` closed: same `Arc` keeps its incarnation, anything else turns over.
     pub(crate) fn restore_preimage_closed_locked(
@@ -337,6 +351,9 @@ impl InstalledLinuxSelection {
         self.lock_writer()?.replace_locked(None, e).map(drop)
     }
     /// Publish the terminal state before contending for `writer`, then serialize it again.
+    /// ADR 0100 lines 539–549 allow one checkpoint already holding the final guard to
+    /// commit after shutdown hides the release. See
+    /// `shutdown_at_the_final_guard_delivers_revoke_after_checkpoint_commit`.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         let stop = |s: &mut Selection| {
