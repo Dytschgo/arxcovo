@@ -368,7 +368,7 @@ ordinary entry closure (loader, interpreter, libraries and initialization code,
 loader configuration and environment allowlist), validation of the initial
 securebits, and the inherited NNP seccomp filter specified under
 [Privileged interval and independent evidence](#privileged-interval-and-independent-evidence).
-TEST stays closed until B1 and the D2-3 use-time checks pass.
+TEST stays closed until B1 and all D2-3 checks pass.
 
 ##### First ordinary thread and READY
 
@@ -547,7 +547,7 @@ Fixture and caller inventory at the reviewed head:
   Exercise new negative cases outside the freeze.
 - Ordinary runner `exec/unix.rs:388–421,713–733` clears KEEP_CAPS and ambient and
   checks both words of E/P/I are zero. The installed cluster worker at
-  `service/cluster_runtime.rs:1635–1654` inherits B=`0x1c1` from a stripped ordinary
+  `service/cluster_runtime.rs:1635–1654` inherits B=`0x1c1` (from D2-2; `0xc1` in D2-1) from a stripped ordinary
   context. The separate build broker's child inherits B=`0xc1`. Neither receives usable
   P8. Hosted PKI custody `cluster/pki/custody/hosted_probe.rs:92–116` checks E/P/I/A
   zero and asserts no exact bound.
