@@ -222,7 +222,7 @@ fn verify_ancestry(path: &Path, held: &[File]) -> Result<()> {
 }
 
 pub(super) struct OwnerRuntime {
-    installed_path: PathBuf,
+    installed_path: Option<PathBuf>,
     installed: Vec<File>,
     directory: File,
     owner: (u32, u32),
@@ -236,6 +236,25 @@ impl OwnerRuntime {
         );
         let installed_path = path.parent().context("owner runtime parent")?.to_path_buf();
         let installed = root_ancestry(&installed_path)?;
+        Self::pin(Some(installed_path), installed, owner)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(path: &Path, owner: (u32, u32)) -> Result<Self> {
+        ensure!(
+            path.file_name().is_some_and(|leaf| leaf == "runtime"),
+            "owner runtime name"
+        );
+        let parent = path.parent().context("owner runtime parent")?;
+        let installed = vec![fs::open(parent, DIR | NO_FOLLOW, Mode::empty())?.into()];
+        Self::pin(None, installed, owner)
+    }
+
+    fn pin(
+        installed_path: Option<PathBuf>,
+        installed: Vec<File>,
+        owner: (u32, u32),
+    ) -> Result<Self> {
         let directory = open(
             installed.last().context("owner runtime parent")?,
             "runtime",
@@ -252,7 +271,9 @@ impl OwnerRuntime {
     }
 
     fn verify(&self) -> Result<()> {
-        verify_ancestry(&self.installed_path, &self.installed)?;
+        if let Some(path) = &self.installed_path {
+            verify_ancestry(path, &self.installed)?;
+        }
         let parent = self.installed.last().context("owner runtime parent")?;
         same_name(parent, "runtime", &self.directory)?;
         require_type(&self.directory, FileType::Directory, self.owner, 0o700)?;
@@ -291,6 +312,8 @@ pub(super) struct ListenerCustody {
     owner: u32,
     origin_mode: Option<u32>,
     base_path: Option<PathBuf>,
+    #[cfg(test)]
+    check_fixture_umask: bool,
     // Drop the lock after the held pathname and directory descriptions.
     _lock: File,
 }
@@ -318,10 +341,14 @@ impl ListenerCustody {
     #[cfg(test)]
     pub(super) fn fixture(base: &Path, owner: (u32, u32)) -> Result<Self> {
         let directory: File = fs::open(base, DIR | NO_FOLLOW, Mode::empty())?.into();
+        let ids = (
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        );
         Self::open(
             || Ok(vec![directory.try_clone()?]),
             &directory,
-            owner,
+            ids,
             owner,
             None,
         )
@@ -371,7 +398,8 @@ impl ListenerCustody {
         require_type(&installed, FileType::Directory, ids, 0o755)?;
         require_ungranted_dir(&installed)?;
         let runtime = open(&installed, "runtime", PIN)?;
-        require_type(&runtime, FileType::Directory, owner, 0o700)?;
+        let runtime_ids = if base_path.is_some() { owner } else { ids };
+        require_type(&runtime, FileType::Directory, runtime_ids, 0o700)?;
         same_name(&installed, "runtime", &runtime)?;
 
         let created = match fs::mkdirat(&installed, "service", Mode::RWXU) {
@@ -399,6 +427,8 @@ impl ListenerCustody {
             owner: owner.0,
             origin_mode: None,
             base_path: base_path.map(Path::to_path_buf),
+            #[cfg(test)]
+            check_fixture_umask: false,
         })
     }
 
@@ -423,10 +453,10 @@ impl ListenerCustody {
         same_name(&self.parent, SOCKET, &pin)?;
         // A 0077 umask leaves traversal closed until the final socket ACL is applied.
         let mode = fs::fstat(&pin)?.st_mode & 0o7777;
-        ensure!(
-            mode & 0o077 == 0 || self.base_path.is_none(),
-            "listener bound without private umask"
-        );
+        let private = mode & 0o077 == 0;
+        #[cfg(test)]
+        let private = private || (self.base_path.is_none() && !self.check_fixture_umask);
+        ensure!(private, "listener bound without private umask");
         require_type(&pin, FileType::Socket, self.ids, mode)?;
         self.leaf = Some(pin);
         self.origin_mode = Some(mode);
@@ -538,7 +568,10 @@ fn verify_record(file: &File, bytes: &[u8; ENROLLMENT_LEN]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{os::unix::net::UnixStream, path::Path};
+    use std::{
+        os::unix::{fs::MetadataExt, net::UnixStream},
+        path::Path,
+    };
 
     fn with_custody(base: &Path) -> ListenerCustody {
         let ids = (
@@ -569,6 +602,88 @@ mod tests {
         assert!(!path.exists());
         drop(custody);
         assert!(with_custody(base.path()).bind().is_ok());
+    }
+
+    #[test]
+    fn distinct_enrolled_uid_has_exact_kernel_acls_with_packaged_umask() {
+        const HELPER: &str = "ARX_TEST_LISTENER_ACL_SUBPROCESS";
+        if std::env::var_os(HELPER).is_none() {
+            // umask is process-wide, so set it only in this single-test process.
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::distinct_enrolled_uid_has_exact_kernel_acls_with_packaged_umask"
+                    )
+                    .split_once("::")
+                    .unwrap()
+                    .1,
+                    "--nocapture",
+                ])
+                .env(HELPER, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        }
+        crate::unix_ffi::umask(0o077);
+        let base = tempfile::tempdir().unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let gid = rustix::process::getegid().as_raw();
+        let enrolled_uid = if uid == 16001 { 16002 } else { 16001 };
+        let mut custody = ListenerCustody::fixture(base.path(), (enrolled_uid, gid)).unwrap();
+        custody.check_fixture_umask = true;
+        let listener = custody.bind().unwrap();
+        custody.publish(&[0x27; ENROLLMENT_LEN]).unwrap();
+        let installed = base.path().join("installed");
+        let service = installed.join("service");
+        for (path, mode, owner_permissions, enrolled_permissions) in [
+            (service.clone(), 0o710, 7, 1),
+            (service.join("actor.sock"), 0o620, 6, 2),
+            (installed.join("owner-enrollment.v1"), 0o440, 4, 4),
+        ] {
+            let stat = std::fs::symlink_metadata(&path).unwrap();
+            assert_eq!(
+                (stat.uid(), stat.gid(), stat.mode() & 0o7777),
+                (uid, gid, mode)
+            );
+            let mut raw = [0_u8; 64];
+            let len = fs::getxattr(&path, c"system.posix_acl_access", &mut raw[..]).unwrap();
+            assert_eq!(len, 44);
+            assert_eq!(u32::from_le_bytes(raw[..4].try_into().unwrap()), 2);
+            let entries: Vec<_> = raw[4..len]
+                .chunks_exact(8)
+                .map(|entry| {
+                    (
+                        u16::from_le_bytes(entry[..2].try_into().unwrap()),
+                        u16::from_le_bytes(entry[2..4].try_into().unwrap()),
+                        u32::from_le_bytes(entry[4..].try_into().unwrap()),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                entries,
+                [
+                    (1, owner_permissions, u32::MAX),
+                    (2, enrolled_permissions, enrolled_uid),
+                    (4, 0, u32::MAX),
+                    (16, enrolled_permissions, u32::MAX),
+                    (32, 0, u32::MAX),
+                ]
+            );
+        }
+        assert_eq!(
+            fs::getxattr_query(service, c"system.posix_acl_default"),
+            Err(Errno::NODATA)
+        );
+        drop(listener);
+        custody.retire_leaf().unwrap();
     }
 
     #[test]

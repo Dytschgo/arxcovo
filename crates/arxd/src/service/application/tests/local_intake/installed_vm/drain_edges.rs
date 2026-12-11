@@ -398,6 +398,7 @@ async fn ordinary_tools_serve_while_post_ready_test_selection_is_blocked() {
                 .unwrap()
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap();
+            None
         }
     }));
     let path = dir.path().to_path_buf();
@@ -413,5 +414,119 @@ async fn ordinary_tools_serve_while_post_ready_test_selection_is_blocked() {
         request.cancel();
     })
     .await;
+    assert_eq!(code, ExitCode::Clean);
+}
+
+#[cfg(target_os = "linux")]
+async fn staged_peer_receives_ack(endpoint: &Endpoint) -> bool {
+    let mut stream = local::fixture_connect(endpoint.clone()).await;
+    stream
+        .write_all(format!("ARXQ {}\n", "a".repeat(64)).as_bytes())
+        .await
+        .unwrap();
+    let mut ack = [0_u8; 3];
+    stream.read_exact(&mut ack).await.is_ok() && &ack == ACK
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn failing_post_ready_enabled_open_closes_test_and_keeps_ordinary_tools() {
+    let dir = private_temp();
+    let path = dir.path().to_path_buf();
+    std::fs::write(path.join("linux-test"), b"not a directory").unwrap();
+    let mut hooks = injected(&path, None);
+    hooks.linux_owner = true;
+    hooks.linux_test_peer = Some((UID, GID));
+    hooks.linux_test_staged_peer = Some((UID, GID, PRINCIPAL));
+    hooks.linux_test_effects = Some(Arc::new(ControlledEffects::new(0x45)));
+    let read = Arc::new(Notify::new());
+    let (release, blocked) = mpsc::sync_channel(1);
+    let blocked = Mutex::new(blocked);
+    hooks.deferred_test_read = Some(Arc::new({
+        let read = read.clone();
+        move || {
+            read.notify_one();
+            blocked
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Some(active_for_peer(UID, GID))
+        }
+    }));
+    let (code, _) = run_service(hooks, |endpoint, stop| async move {
+        tokio::time::timeout(Duration::from_secs(3), read.notified())
+            .await
+            .unwrap();
+        assert!(
+            staged_peer_receives_ack(&endpoint).await,
+            "control peer starts staged"
+        );
+        let mut ordinary = connect(&endpoint).await;
+        assert!(
+            exchange(&mut ordinary, call("list_hosts", &json!({}))).await["result"].is_object()
+        );
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while staged_peer_receives_ack(&endpoint).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("post-READY open failure must close TEST");
+        assert_all_seven_closed_zero_audit(&mut ordinary, &path).await;
+        assert!(
+            exchange(&mut ordinary, call("list_hosts", &json!({}))).await["result"].is_object()
+        );
+        stop.cancel();
+    })
+    .await;
+    assert_eq!(code, ExitCode::Clean);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn clean_stop_joins_a_blocked_post_ready_test_construction() {
+    let dir = private_temp();
+    let mut hooks = injected(dir.path(), None);
+    hooks.linux_owner = true;
+    let entered = Arc::new(Notify::new());
+    let (release, blocked) = mpsc::sync_channel(1);
+    let blocked = Mutex::new(blocked);
+    let retired = Arc::new(AtomicBool::new(false));
+    hooks.deferred_test_read = Some(Arc::new({
+        let entered = entered.clone();
+        let retired = retired.clone();
+        move || {
+            entered.notify_one();
+            blocked
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            retired.store(true, Ordering::SeqCst);
+            None
+        }
+    }));
+    let (cancelled, cancellation) = oneshot::channel();
+    let mut service = Box::pin(run_service(hooks, |_, stop| async move {
+        entered.notified().await;
+        stop.cancel();
+        cancelled.send(()).unwrap();
+    }));
+    tokio::select! {
+        result = &mut service => panic!("service stopped during construction: {:?}", result.0),
+        result = cancellation => result.unwrap(),
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut service)
+            .await
+            .is_err(),
+        "clean stop cannot return while TEST construction is blocked"
+    );
+    assert!(!retired.load(Ordering::SeqCst));
+    release.send(()).unwrap();
+    let (code, _) = service.await;
+    assert!(retired.load(Ordering::SeqCst));
     assert_eq!(code, ExitCode::Clean);
 }

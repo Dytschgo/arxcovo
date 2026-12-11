@@ -6,7 +6,9 @@ host-specific unit from this template. It pins the measured `arxd` ELF hash in
 place of the placeholder and installs the unit through the private U installer
 (`stage-manifest.md`). The public package never ships this unit.
 
-## Process topology
+## Historical process topology
+
+This table describes the former separate actor unit.
 
 | Process | Started by | Identity | Entry |
 | --- | --- | --- | --- |

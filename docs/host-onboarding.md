@@ -687,7 +687,7 @@ sets `DelegateSubgroup=supervisor`, which needs systemd 254 or newer
 `packaging/linux/50-arxcovo-standard-rights.conf`, installed at
 `/etc/systemd/system/arxd.service.d/50-arxcovo-standard-rights.conf`. ADR 0080
 keeps that capability set for the installed cluster worker:
-`CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_SETPCAP`.
+`CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN`.
 
 `arxd` does not parse `systemctl --version`. Its manager query is
 `systemctl show --property=LoadState,ActiveState,FragmentPath,DropInPaths arxd.service`
@@ -764,7 +764,7 @@ path prints `arxd: service-layout` (exit 7) before the manager query.
 **Capability line, after install.**
 
 - Command: `grep -F 'CapabilityBoundingSet=' /etc/systemd/system/arxd.service.d/50-arxcovo-standard-rights.conf`
-- Expected: `CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_SETPCAP`
+- Expected: `CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN`
 - If wrong: the opened drop-in bytes differ from `owner_plan::DROPIN`, so
   the owner command prints `arxd: service-foreign-registration` (exit 1).
   A missing drop-in file is the absent-file case above, not this byte check.
@@ -1293,7 +1293,7 @@ modes to make the client connect.
   requires removing the retained config after uninstall; see [Profile and identity
   changes](service-install.md#profile-and-identity-changes). A fresh Mac install
   does not create a build account.
-- Before replacing the binary with one whose unit or plist differs, run
+- Before replacing the binary with one whose unit, drop-in, or plist differs, run
   `service uninstall` with the **old** binary, then `service install` and
   `service start` with the new one; otherwise install refuses with
   `service-foreign-registration`.

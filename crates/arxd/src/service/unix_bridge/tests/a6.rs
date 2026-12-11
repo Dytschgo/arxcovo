@@ -39,7 +39,7 @@ impl CgroupFs for Fs {
         self.touch("proc", "", "status");
         Ok(ProcFile {
             magic: PROC_MAGIC,
-            bytes: b"NoNewPrivs:\t1\nCapBnd:\t00000000000001c1\n".to_vec(),
+            bytes: b"NoNewPrivs:\t1\nCapBnd:\t00000000000000c1\n".to_vec(),
         })
     }
     fn identity(&self) -> FsResult<(u32, u32)> {

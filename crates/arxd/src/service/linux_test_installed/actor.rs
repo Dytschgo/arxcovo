@@ -349,13 +349,12 @@ pub(crate) mod native {
         fs::File,
         io::Read,
         os::unix::net::UnixStream,
-        path::Path,
+        path::{Path, PathBuf},
         sync::Arc,
         time::Duration,
     };
 
-    pub(crate) const ACTOR_SOCKET: &str = "/run/arxcovo/installed/service/actor.sock";
-    pub(super) const OWNER_RUNTIME: &str = "/run/arxcovo/installed/runtime";
+    const INSTALLED: &str = "/run/arxcovo/installed";
     const IO_DEADLINE: Duration = Duration::from_secs(5);
 
     fn own_status() -> Result<String> {
@@ -393,13 +392,21 @@ pub(crate) mod native {
     /// The installed service runs as root; its end of the actor socket must say so.
     const SERVICE_UID: u32 = 0;
 
+    fn actor_paths(installed: &Path) -> (PathBuf, PathBuf) {
+        (
+            installed.join("service/actor.sock"),
+            installed.join("runtime"),
+        )
+    }
+
     fn serve(invocation: [u8; 16]) -> Result<()> {
+        let (socket, owner_runtime) = actor_paths(Path::new(INSTALLED));
         serve_on(
-            UnixStream::connect(ACTOR_SOCKET)?,
+            UnixStream::connect(&socket)?,
             invocation,
             SERVICE_UID,
-            Path::new(OWNER_RUNTIME),
-            || Ok(UnixStream::connect(ACTOR_SOCKET)?),
+            &owner_runtime,
+            || Ok(UnixStream::connect(&socket)?),
         )
     }
 
@@ -524,6 +531,35 @@ pub(crate) mod native {
             self.runtime
                 .publish_handoff(&bootstrap_handoff_name(cookie), record)
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn bootstrap_handoff_routes_to_owner_runtime_separate_from_service_socket() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::tempdir().unwrap();
+        let installed = base.path().join("installed");
+        let service = installed.join("service");
+        let runtime = installed.join("runtime");
+        std::fs::create_dir_all(&service).unwrap();
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (socket_path, handoff_path) = actor_paths(&installed);
+        assert_eq!(socket_path, service.join("actor.sock"));
+        let _listener = std::os::unix::net::UnixListener::bind(socket_path).unwrap();
+        let owner = (
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        );
+        let stager = HandoffStager {
+            runtime: OwnerRuntime::fixture(&handoff_path, owner).unwrap(),
+        };
+        let argv = [c"qemu-system-x86_64".to_owned(), c"-S".to_owned()];
+        stager.stage(7, b"handoff", &argv, &["-S"]).unwrap();
+        let leaf = bootstrap_handoff_name(7);
+        assert_eq!(std::fs::read(runtime.join(&leaf)).unwrap(), b"handoff");
+        assert!(!service.join(leaf).exists());
     }
 }
 

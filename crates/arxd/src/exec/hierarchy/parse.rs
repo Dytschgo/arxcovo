@@ -180,8 +180,9 @@ pub(crate) enum R4Profile {
 }
 impl R4Profile {
     const fn cap_bnd_line(self) -> &'static str {
+        const INSTALLED: &str = "CapBnd:\t00000000000000c1";
         match self {
-            Self::InstalledService => "CapBnd:\t00000000000001c1",
+            Self::InstalledService => INSTALLED,
             #[cfg(any(target_os = "linux", test))]
             Self::BuildBroker => "CapBnd:\t00000000000000c1",
         }
@@ -439,38 +440,36 @@ mod tests {
     }
     #[test]
     fn p6_exact_hardening() {
-        let good = "NoNewPrivs:\t1\nCapBnd:\t00000000000001c1\n";
-        assert_eq!(installed_hardening(good.as_bytes()), Hardening::Standard);
-        assert_eq!(
-            hardening(good.as_bytes(), R4Profile::BuildBroker),
-            Hardening::None
-        );
-        let broker = good.replace("01c1", "00c1");
-        assert_eq!(
-            hardening(broker.as_bytes(), R4Profile::BuildBroker),
-            Hardening::Standard
-        );
-        assert_eq!(installed_hardening(broker.as_bytes()), Hardening::None);
+        let good = "NoNewPrivs:\t1\nCapBnd:\t00000000000000c1\n";
         assert_eq!(
             installed_hardening(format!("Name:\tarxd\n{good}").as_bytes()),
             Hardening::Standard
         );
         for s in [
-            good.replace("01c1", "01c0"),
-            good.replace("01c1", "00c1"),
-            good.replace("01c1", "03c1"),
-            good.replace("01c1", "01C1"),
+            good.replace("00c1", "00c0"),
+            good.replace("00c1", "01c1"),
+            good.replace("00c1", "03c1"),
+            good.replace("00c1", "00C1"),
             good.replace("Privs:\t1", "Privs:\t0"),
             good.replace("Privs:\t1", "Privs:\t10"),
-            good.replace("01c1", "01c1x"),
+            good.replace("00c1", "00c1x"),
             format!("{good}NoNewPrivs:\t1\n"),
-            format!("{good}CapBnd:\t00000000000001c1\n"),
+            format!("{good}CapBnd:\t00000000000000c1\n"),
             "NoNewPrivs:\t1\n".into(),
-            "CapBnd:\t00000000000001c1\n".into(),
+            "CapBnd:\t00000000000000c1\n".into(),
             good.replace('\n', "\r\n"),
         ] {
             assert_eq!(installed_hardening(s.as_bytes()), Hardening::None);
+            assert_eq!(
+                hardening(s.as_bytes(), R4Profile::BuildBroker),
+                Hardening::None
+            );
         }
+        assert_eq!(installed_hardening(good.as_bytes()), Hardening::Standard);
+        assert_eq!(
+            hardening(good.as_bytes(), R4Profile::BuildBroker),
+            Hardening::Standard
+        );
         assert_eq!(installed_hardening(&[b'a'; 8193]), Hardening::None);
         assert_eq!(installed_hardening(&[255]), Hardening::None);
     }
@@ -478,19 +477,19 @@ mod tests {
     fn a3_packaged_profile_status_fixtures() {
         // Synthetic proc-status data, not observations from a host. R4 uses
         // only NNP and the bounding set; effective/permitted sets prove nothing.
-        let standard = b"Name:\tarxd\nUid:\t0\t0\t0\t0\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t00000000000001c1\nNoNewPrivs:\t1\nSeccomp:\t2\n";
+        let standard = b"Name:\tarxd\nUid:\t0\t0\t0\t0\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t00000000000000c1\nNoNewPrivs:\t1\nSeccomp:\t2\n";
         assert_eq!(installed_hardening(standard), Hardening::Standard);
         let standard = std::str::from_utf8(standard).unwrap();
         for without_profile in [
             standard.replace("NoNewPrivs:\t1", "NoNewPrivs:\t0"),
-            standard.replace("CapBnd:\t00000000000001c1", "CapBnd:\t000001ffffffffff"),
+            standard.replace("CapBnd:\t00000000000000c1", "CapBnd:\t000001ffffffffff"),
             standard
                 .replace("NoNewPrivs:\t1", "NoNewPrivs:\t0")
-                .replace("CapBnd:\t00000000000001c1", "CapBnd:\t000001ffffffffff"),
+                .replace("CapBnd:\t00000000000000c1", "CapBnd:\t000001ffffffffff"),
             // Matching effective/permitted sets cannot rescue a wrong bound.
             standard
-                .replace("0000000000000000", "00000000000001c1")
-                .replace("CapBnd:\t00000000000001c1", "CapBnd:\t00000000000001c0"),
+                .replace("0000000000000000", "00000000000000c1")
+                .replace("CapBnd:\t00000000000000c1", "CapBnd:\t00000000000000c0"),
         ] {
             assert_eq!(
                 installed_hardening(without_profile.as_bytes()),
@@ -501,10 +500,12 @@ mod tests {
         let profile =
             include_str!("../../../../../packaging/linux/50-arxcovo-standard-rights.conf");
         assert!(profile.lines().any(|line| line == "NoNewPrivileges=yes"));
-        assert!(profile.lines().any(|line| {
-            line == "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_SETPCAP"
-        }));
-        assert_eq!((1_u64 << 8) | (1 << 7) | (1 << 6) | 1, 0x1c1);
+        assert!(
+            profile
+                .lines()
+                .any(|line| { line == "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN" })
+        );
+        assert_eq!((1_u64 << 7) | (1 << 6) | 1, 0xc1);
     }
     #[test]
     fn p7_strict_rights_json() {
@@ -702,7 +703,7 @@ mod tests {
         let ids = "1\n".repeat(2048);
         assert_eq!(pids(&ids).unwrap().len(), 2048);
         assert_eq!(pids(&format!("{ids}1")), None);
-        let profile = "NoNewPrivs:\t1\nCapBnd:\t00000000000001c1\n";
+        let profile = "NoNewPrivs:\t1\nCapBnd:\t00000000000000c1\n";
         let profile = format!("{profile}{}", "x".repeat(8192 - profile.len()));
         assert_eq!(installed_hardening(profile.as_bytes()), Hardening::Standard);
         assert_eq!(

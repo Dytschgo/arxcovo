@@ -99,7 +99,7 @@ pub fn run() -> ExitCode {
     crate::unix_ffi::umask(0o077);
     #[cfg(target_os = "linux")]
     {
-        use super::{config::Rights, layout::Layout, native};
+        use super::{layout::Layout, native};
         if native::require_service_identity().is_err() {
             return ExitCode::Permissions;
         }
@@ -110,10 +110,7 @@ pub fn run() -> ExitCode {
             Ok(rights) => rights,
             Err(error) => return super::application::category(error),
         };
-        match rights {
-            Rights::Standard => bootstrap::run(),
-            Rights::Admin => run_ordinary(Rights::Admin),
-        }
+        bootstrap::run(rights)
     }
     #[cfg(not(target_os = "linux"))]
     run_ordinary()

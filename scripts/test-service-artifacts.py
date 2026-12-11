@@ -233,8 +233,14 @@ class Artifacts(unittest.TestCase):
         dropin.optionxform = str
         dropin.read_string((LINUX.parent / "50-arxcovo-standard-rights.conf").read_text(encoding="utf-8"))
         self.assertEqual(dict(dropin["Service"]), {
-            "NoNewPrivileges": "yes", "CapabilityBoundingSet": "CAP_SETUID CAP_SETGID CAP_CHOWN CAP_SETPCAP",
+            "NoNewPrivileges": "yes", "CapabilityBoundingSet": "CAP_SETUID CAP_SETGID CAP_CHOWN",
             "ProtectSystem": "full", "ProtectHome": "yes", "PrivateTmp": "yes"})
+
+    def test_systemd_preserves_listener_ancestry_on_stop(self):
+        service = read_unit()["Service"]
+        self.assertEqual(service["RuntimeDirectory"], "arxcovo")
+        self.assertEqual(service["RuntimeDirectoryPreserve"], "yes")
+        self.assertEqual(service["UMask"], "0077")
 
     def test_plist(self):
         value = plistlib.loads(PLIST.read_bytes())

@@ -72,6 +72,9 @@ pub(crate) fn private_temp() -> tempfile::TempDir {
     }
     dir
 }
+#[cfg(target_os = "linux")]
+type DeferredTestSelection = dyn Fn() -> Option<ValidatedLinuxTestVmEnrollment> + Send + Sync;
+
 struct Injected {
     dir: PathBuf,
     endpoint: crate::local::Endpoint,
@@ -89,7 +92,7 @@ struct Injected {
     local_frames: FramePolicy,
     linux_test_enrollment: Option<(u32, u32)>,
     #[cfg(target_os = "linux")]
-    deferred_test_read: Option<Arc<dyn Fn() + Send + Sync>>,
+    deferred_test_read: Option<Arc<DeferredTestSelection>>,
     linux_test_peer: Option<(u32, u32)>,
     linux_test_effects: Option<Arc<dyn InstalledTestEffects>>,
     linux_test_lazy_effects: Option<Arc<dyn InstalledTestEffects>>,
@@ -139,8 +142,7 @@ impl Hooks for Injected {
         _: &Layout,
         _: &ServiceConfig,
     ) -> Option<Result<Option<ValidatedLinuxTestVmEnrollment>, ExitCode>> {
-        self.deferred_test_read.as_ref()?();
-        Some(Ok(None))
+        Some(Ok(self.deferred_test_read.as_ref()?()))
     }
     fn bind_linux_test(
         &self,

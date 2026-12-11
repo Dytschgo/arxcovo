@@ -9,8 +9,9 @@ use rustix::{
     io::Errno,
     process::{Pid, PidfdFlags, getpid, pidfd_open},
     thread::{
-        CapabilitySet, CapabilitySets, capabilities, capability_is_in_ambient_set,
-        capability_is_in_bounding_set, gettid, no_new_privs, set_capabilities,
+        CapabilitySet, CapabilitySets, capabilities, capabilities_secure_bits,
+        capability_is_in_ambient_set, capability_is_in_bounding_set, gettid, no_new_privs,
+        set_capabilities,
     },
 };
 use std::{
@@ -21,30 +22,81 @@ use std::{
 };
 
 pub(crate) const ORDINARY_MASK: u64 = 0xc1;
-pub(crate) const SERVICE_MASK: u64 = 0x1c1;
+const SERVICE_MASK: u64 = ORDINARY_MASK;
+const LAUNCH_BOUND: u64 = SERVICE_MASK | CapabilitySet::SETPCAP.bits();
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Stock service has no B1 launcher. Close its SETPCAP slot before cloning.
-pub(super) fn run() -> ExitCode {
-    handoff(|| run_ordinary(Rights::Standard)).unwrap_or(ExitCode::Layout)
+#[derive(Clone, Copy)]
+struct LiveProfile {
+    sets: CapabilitySets,
+    bounding: u64,
+    ambient: u64,
+    no_new_privileges: bool,
+    securebits: u32,
 }
 
-fn handoff(ordinary: impl FnOnce() -> ExitCode + Send + 'static) -> Result<ExitCode> {
+/// Select from the kernel profile and require the protected inventory to agree.
+pub(super) fn run(inventory: Rights) -> ExitCode {
+    let Ok(live) = read_profile() else {
+        return ExitCode::Layout;
+    };
+    dispatch_checked(inventory, live, SERVICE_MASK, |rights| match rights {
+        Rights::Standard => {
+            handoff(live.bounding, || run_ordinary(Rights::Standard)).unwrap_or(ExitCode::Layout)
+        }
+        Rights::Admin => run_ordinary(Rights::Admin),
+    })
+}
+
+fn dispatch_checked(
+    inventory: Rights,
+    live: LiveProfile,
+    installed_bound: u64,
+    enter: impl FnOnce(Rights) -> ExitCode,
+) -> ExitCode {
+    let actual = if live.no_new_privileges {
+        if standard_capabilities(live, installed_bound).is_err() {
+            return ExitCode::Layout;
+        }
+        Rights::Standard
+    } else if live.securebits == 0
+        && live.bounding != SERVICE_MASK
+        && live.bounding != LAUNCH_BOUND
+        && live.sets.permitted.bits() & !live.bounding == 0
+        && live.sets.permitted.contains(live.sets.effective)
+    {
+        Rights::Admin
+    } else {
+        return ExitCode::Layout;
+    };
+    if actual == inventory {
+        enter(actual)
+    } else {
+        ExitCode::Config
+    }
+}
+
+fn handoff(bound: u64, ordinary: impl FnOnce() -> ExitCode + Send + 'static) -> Result<ExitCode> {
     let by = Instant::now() + TIMEOUT;
     let main = gettid();
     ensure!(
-        main == getpid() && roster(2)? == [main],
-        "initial service roster"
+        main == getpid(),
+        "service entry is not the original main thread"
     );
     let _main = pidfd_open(main, PidfdFlags::NONBLOCK)?;
-    let inherited = current()?;
+    prepare_main(
+        main,
+        bound,
+        || roster(2),
+        read_profile,
+        |expected| Ok(set_capabilities(None, expected)?),
+    )?;
     let initial = status(main)?;
-    let groups = exactly(&initial, "Groups:").context("missing service supplementary groups")?;
     ensure!(
-        inherited.permitted.contains(CapabilitySet::SETPCAP),
-        "missing service SETPCAP"
+        supervisor_status(&initial),
+        "main thread service credentials"
     );
-    strip_setpcap(inherited)?;
+    let groups = exactly(&initial, "Groups:").context("missing service supplementary groups")?;
 
     let (ack, checked) = sync_channel(1);
     let (release, admitted) = sync_channel(1);
@@ -52,30 +104,19 @@ fn handoff(ordinary: impl FnOnce() -> ExitCode + Send + 'static) -> Result<ExitC
         .name("arxd-ordinary".into())
         .spawn(move || {
             first_ordinary(
-                ack,
-                admitted,
+                &ack,
+                &admitted,
                 || {
-                    strip_setpcap(current()?)?;
+                    strip_setpcap(bound, read_profile, |expected| {
+                        Ok(set_capabilities(None, expected)?)
+                    })?;
                     Ok(gettid())
                 },
                 ordinary,
             )
         })?;
     let first = checked.recv_timeout(by.saturating_duration_since(Instant::now()))??;
-    let mut expected = [main, first];
-    expected.sort_unstable_by_key(|tid| tid.as_raw_pid());
-    let before = roster(2)?;
-    ensure!(
-        first != main && before == expected,
-        "ordinary service roster"
-    );
-    for tid in expected {
-        let status = status(tid)?;
-        ensure!(
-            supervisor_status(&status) && exactly(&status, "Groups:") == Some(groups),
-            "ordinary service credentials"
-        );
-    }
+    let before = verified_handoff_roster(main, first, || roster(2), status, groups)?;
     ensure!(
         roster(2)? == before && Instant::now() < by,
         "ordinary handoff expired or changed"
@@ -86,9 +127,33 @@ fn handoff(ordinary: impl FnOnce() -> ExitCode + Send + 'static) -> Result<ExitC
         .map_err(|_| anyhow::anyhow!("ordinary service thread failed"))
 }
 
+fn verified_handoff_roster(
+    main: Pid,
+    first: Pid,
+    observe: impl FnOnce() -> Result<Vec<Pid>>,
+    read_status: impl Fn(Pid) -> Result<String>,
+    groups: &str,
+) -> Result<Vec<Pid>> {
+    let mut expected = [main, first];
+    expected.sort_unstable_by_key(|tid| tid.as_raw_pid());
+    let before = observe()?;
+    ensure!(
+        first != main && before == expected,
+        "ordinary service roster"
+    );
+    for tid in expected {
+        let status = read_status(tid)?;
+        ensure!(
+            supervisor_status(&status) && exactly(&status, "Groups:") == Some(groups),
+            "ordinary service credentials"
+        );
+    }
+    Ok(before)
+}
+
 fn first_ordinary(
-    ack: SyncSender<Result<Pid>>,
-    admitted: Receiver<()>,
+    ack: &SyncSender<Result<Pid>>,
+    admitted: &Receiver<()>,
     drop_and_verify: impl FnOnce() -> Result<Pid>,
     ordinary: impl FnOnce() -> ExitCode,
 ) -> ExitCode {
@@ -199,7 +264,7 @@ fn status(tid: Pid) -> Result<String> {
     Ok(text)
 }
 
-fn current() -> Result<CapabilitySets> {
+fn read_profile() -> Result<LiveProfile> {
     let sets = capabilities(None)?;
     let mut bounding = 0;
     let mut ambient = 0;
@@ -224,23 +289,53 @@ fn current() -> Result<CapabilitySets> {
         bounding |= if bound { mask } else { 0 };
         ambient |= if amb { mask } else { 0 };
     }
-    ensure!(
-        no_new_privs()?
-            && bounding == SERVICE_MASK
-            && ambient == 0
-            && sets.inheritable.is_empty()
-            && sets.permitted.bits() & !SERVICE_MASK == 0
-            && sets.permitted.contains(sets.effective),
-        "standard service capability profile"
-    );
-    Ok(sets)
+    Ok(LiveProfile {
+        sets,
+        bounding,
+        ambient,
+        no_new_privileges: no_new_privs()?,
+        securebits: capabilities_secure_bits()?.bits(),
+    })
 }
 
-fn strip_setpcap(mut expected: CapabilitySets) -> Result<()> {
+fn standard_capabilities(live: LiveProfile, bound: u64) -> Result<CapabilitySets> {
+    ensure!(
+        live.no_new_privileges
+            && live.securebits == 0
+            && live.bounding == bound
+            && live.ambient == 0
+            && live.sets.inheritable.is_empty()
+            && live.sets.permitted.bits() & !bound == 0
+            && live.sets.permitted.contains(live.sets.effective),
+        "standard service capability profile"
+    );
+    Ok(live.sets)
+}
+
+fn prepare_main(
+    main: Pid,
+    bound: u64,
+    observe_roster: impl FnOnce() -> Result<Vec<Pid>>,
+    observe_profile: impl FnMut() -> Result<LiveProfile>,
+    set: impl FnOnce(CapabilitySets) -> Result<()>,
+) -> Result<()> {
+    ensure!(observe_roster()? == [main], "initial service roster");
+    strip_setpcap(bound, observe_profile, set)
+}
+
+fn strip_setpcap(
+    bound: u64,
+    mut observe: impl FnMut() -> Result<LiveProfile>,
+    set: impl FnOnce(CapabilitySets) -> Result<()>,
+) -> Result<()> {
+    let mut expected = standard_capabilities(observe()?, bound)?;
     expected.effective.remove(CapabilitySet::SETPCAP);
     expected.permitted.remove(CapabilitySet::SETPCAP);
-    set_capabilities(None, expected)?;
-    ensure!(current()? == expected, "service SETPCAP drop readback");
+    set(expected)?;
+    ensure!(
+        standard_capabilities(observe()?, bound)? == expected,
+        "service SETPCAP drop readback"
+    );
     Ok(())
 }
 
@@ -251,7 +346,7 @@ pub(crate) fn supervisor_status(status: &str) -> bool {
         ("Gid:", "0\t0\t0\t0"),
         ("NoNewPrivs:", "1"),
         ("CapInh:", "0000000000000000"),
-        ("CapBnd:", "00000000000001c1"),
+        ("CapBnd:", "00000000000000c1"),
         ("CapAmb:", "0000000000000000"),
     ];
     if !fields
@@ -287,6 +382,8 @@ fn exactly<'a>(status: &'a str, field: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
 
+    const CLOSED_STATUS: &str = "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t\nNoNewPrivs:\t1\nCapInh:\t0000000000000000\nCapAmb:\t0000000000000000\nCapBnd:\t00000000000000c1\nCapPrm:\t00000000000000c1\nCapEff:\t0000000000000041\n";
+
     #[test]
     fn ordinary_work_waits_for_drop_and_explicit_main_thread_release() {
         let (start_drop, wait_to_drop) = sync_channel(1);
@@ -295,8 +392,8 @@ mod tests {
         let (called, ordinary) = sync_channel(1);
         let worker = std::thread::spawn(move || {
             first_ordinary(
-                ack,
-                admitted,
+                &ack,
+                &admitted,
                 || {
                     wait_to_drop.recv_timeout(TIMEOUT)?;
                     Ok(gettid())
@@ -324,8 +421,8 @@ mod tests {
         let (release, admitted) = sync_channel(1);
         release.send(()).unwrap();
         let status = first_ordinary(
-            ack,
-            admitted,
+            &ack,
+            &admitted,
             || anyhow::bail!("synthetic credential readback failure"),
             || panic!("ordinary entry ran after failed drop"),
         );
@@ -333,16 +430,169 @@ mod tests {
         assert_eq!(status, ExitCode::Layout);
     }
 
+    fn live_standard(bound: u64) -> LiveProfile {
+        let installed = CapabilitySet::from_bits_retain(bound);
+        LiveProfile {
+            sets: CapabilitySets {
+                effective: installed,
+                permitted: installed,
+                inheritable: CapabilitySet::empty(),
+            },
+            bounding: bound,
+            ambient: 0,
+            no_new_privileges: true,
+            securebits: 0,
+        }
+    }
+
+    #[test]
+    fn admin_inventory_cannot_enter_a_live_standard_runtime() {
+        let live = live_standard(SERVICE_MASK);
+        assert_eq!(
+            dispatch_checked(Rights::Admin, live, SERVICE_MASK, |_| panic!(
+                "runtime entered"
+            )),
+            ExitCode::Config
+        );
+        assert_eq!(
+            dispatch_checked(Rights::Standard, live, SERVICE_MASK, |rights| {
+                assert_eq!(rights, Rights::Standard);
+                ExitCode::Clean
+            }),
+            ExitCode::Clean
+        );
+    }
+
+    #[test]
+    fn mixed_profile_refuses_both_upgrade_directions_and_interrupted_restart() {
+        for (from, to) in [(SERVICE_MASK, LAUNCH_BOUND), (LAUNCH_BOUND, SERVICE_MASK)] {
+            // A new unit may be loaded before the binary is replaced, or the
+            // binary may be replaced before systemd reloads the unit.
+            for (binary, unit) in [(from, to), (to, from)] {
+                for _restart in 0..2 {
+                    for inventory in [Rights::Standard, Rights::Admin] {
+                        assert_eq!(
+                            dispatch_checked(inventory, live_standard(unit), binary, |_| {
+                                panic!("runtime entered during mixed installation")
+                            }),
+                            ExitCode::Layout
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                dispatch_checked(Rights::Standard, live_standard(to), to, |_| ExitCode::Clean),
+                ExitCode::Clean
+            );
+        }
+    }
+
+    #[test]
+    fn nonzero_securebits_refuse_both_entries_and_standard_readback() {
+        // SECBIT_NO_SETUID_FIXUP disables the normal UID transitions.
+        let mut live = live_standard(SERVICE_MASK);
+        live.securebits = 1 << 2;
+        assert!(standard_capabilities(live, SERVICE_MASK).is_err());
+        assert_eq!(
+            dispatch_checked(Rights::Standard, live, SERVICE_MASK, |_| panic!(
+                "runtime entered"
+            )),
+            ExitCode::Layout
+        );
+        live.no_new_privileges = false;
+        live.bounding = u64::MAX;
+        assert_eq!(
+            dispatch_checked(Rights::Admin, live, SERVICE_MASK, |_| panic!(
+                "runtime entered"
+            )),
+            ExitCode::Layout
+        );
+        live.securebits = 0;
+        assert_eq!(
+            dispatch_checked(Rights::Admin, live, SERVICE_MASK, |_| ExitCode::Clean),
+            ExitCode::Clean
+        );
+    }
+
+    #[test]
+    fn main_preparation_removes_p8_and_rechecks_both_words_before_clone() {
+        use std::cell::Cell;
+
+        let observed = Cell::new(live_standard(LAUNCH_BOUND));
+        let main = Pid::from_raw(17).unwrap();
+        let roster = || Ok(vec![main]);
+        let read = || Ok(observed.get());
+        let set = |sets| {
+            observed.set(LiveProfile {
+                sets,
+                ..observed.get()
+            });
+            Ok(())
+        };
+        prepare_main(main, LAUNCH_BOUND, roster, read, set).unwrap();
+        let ordinary = CapabilitySet::from_bits_retain(ORDINARY_MASK);
+        assert_eq!(observed.get().sets.effective, ordinary);
+        assert_eq!(observed.get().sets.permitted, ordinary);
+
+        observed.set(live_standard(LAUNCH_BOUND));
+        // A rejected or lost write cannot release the first worker.
+        assert!(prepare_main(main, LAUNCH_BOUND, roster, read, |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn surprise_thread_refuses_main_preparation_before_credential_write() {
+        let main = Pid::from_raw(17).unwrap();
+        let surprise = Pid::from_raw(19).unwrap();
+        assert!(
+            prepare_main(
+                main,
+                SERVICE_MASK,
+                || Ok(vec![main, surprise]),
+                || Ok(live_standard(SERVICE_MASK)),
+                |_| panic!("changed credentials with an unexpected thread"),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn handoff_refuses_a_substituted_tid_after_the_first_clone() {
+        let main = Pid::from_raw(17).unwrap();
+        let first = Pid::from_raw(19).unwrap();
+        let foreign = Pid::from_raw(21).unwrap();
+        assert_eq!(
+            verified_handoff_roster(
+                main,
+                first,
+                || Ok(vec![main, first]),
+                |_| Ok(CLOSED_STATUS.into()),
+                "",
+            )
+            .unwrap(),
+            [main, first]
+        );
+        assert!(
+            verified_handoff_roster(
+                main,
+                first,
+                || Ok(vec![main, foreign]),
+                |_| Ok(CLOSED_STATUS.into()),
+                "",
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn closed_service_refuses_permitted_setpcap_and_other_bounds() {
-        let status = "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nNoNewPrivs:\t1\nCapInh:\t0000000000000000\nCapAmb:\t0000000000000000\nCapBnd:\t00000000000001c1\nCapPrm:\t00000000000000c1\nCapEff:\t0000000000000041\n";
+        let status = CLOSED_STATUS;
         assert!(supervisor_status(status));
         for wrong in [
             status.replace("CapPrm:\t00000000000000c1", "CapPrm:\t00000000000001c1"),
             status.replace("CapEff:\t0000000000000041", "CapEff:\t0000000000000141"),
-            status.replace("01c1", "00c1"),
-            status.replace("01c1", "03c1"),
-            status.replace("01c1", "00000001000001c1"),
+            status.replace("CapBnd:\t00000000000000c1", "CapBnd:\t00000000000001c1"),
+            status.replace("CapBnd:\t00000000000000c1", "CapBnd:\t00000000000000c0"),
+            status.replace("CapBnd:\t00000000000000c1", "CapBnd:\t00000001000000c1"),
             format!("{status}CapAmb:\t0000000000000000\n"),
         ] {
             assert!(!supervisor_status(&wrong));

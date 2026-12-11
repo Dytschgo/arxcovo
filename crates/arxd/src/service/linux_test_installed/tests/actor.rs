@@ -241,7 +241,7 @@ fn forged_actor_peer_mints_nothing() {
     any(target_env = "gnu", target_env = "musl")
 ))]
 mod native_tests {
-    use super::super::native::{OWNER_RUNTIME, entry, serve_on};
+    use super::super::native::{entry, serve_on};
     use super::*;
     use crate::service::linux_test_installed::protocol::{Verb, read_frame};
     use std::{io::Read as _, io::Write as _, os::unix::net::UnixStream};
@@ -269,7 +269,7 @@ mod native_tests {
                 actor_end,
                 invocation,
                 me,
-                std::path::Path::new(OWNER_RUNTIME),
+                std::path::Path::new("/unused-runtime"),
                 || anyhow::bail!("no authority channel"),
             )
         });
@@ -289,7 +289,7 @@ mod native_tests {
             actor_end,
             invocation,
             me.wrapping_add(1),
-            std::path::Path::new(OWNER_RUNTIME),
+            std::path::Path::new("/unused-runtime"),
             || anyhow::bail!("no authority channel"),
         );
         assert!(refused.is_err());
@@ -361,7 +361,7 @@ mod native_tests {
                     actor_end,
                     [7; 16],
                     me,
-                    std::path::Path::new(OWNER_RUNTIME),
+                    std::path::Path::new("/unused-runtime"),
                     move || {
                         lanes
                             .pop()

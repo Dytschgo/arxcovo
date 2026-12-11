@@ -133,7 +133,7 @@ impl Fake {
             hook: None,
             status: ProcFile {
                 magic: PROC_MAGIC,
-                bytes: b"NoNewPrivs:\t1\nCapBnd:\t00000000000001c1\n".to_vec(),
+                bytes: b"NoNewPrivs:\t1\nCapBnd:\t00000000000000c1\n".to_vec(),
             },
             cgroup: ProcFile {
                 magic: PROC_MAGIC,
@@ -1271,7 +1271,7 @@ fn a1a2_refusals_never_release_acceptance() {
                 3 => m.nodes[2].procs = vec![43],
                 4 => m.cgroup.bytes = b"0::/arx-ci-1.service/control".to_vec(),
                 5 => m.identity = (1, 1),
-                _ => m.status.bytes = b"NoNewPrivs: 0\nCapBnd: 00000000000001c1\n".to_vec(),
+                _ => m.status.bytes = b"NoNewPrivs: 0\nCapBnd: 00000000000000c1\n".to_vec(),
             }
         }
         assert!(!prepare_a1a2(
