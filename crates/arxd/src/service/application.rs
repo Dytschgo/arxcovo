@@ -467,6 +467,46 @@ impl<H: Hooks> ServiceApplication<H> {
             endpoint_failure: Shutdown::default(),
         }
     }
+    #[cfg(target_os = "linux")]
+    fn start_eager_linux_test(&mut self) {
+        if let (Some(entry), Some(layout), Some(config)) = (
+            self.linux_test_control.clone(),
+            self.layout.clone(),
+            self.config.clone(),
+        ) {
+            let hooks = self.hooks.clone();
+            let selection = self.linux_test_selection.clone();
+            self.linux_test_eager = Some(tokio::spawn(async move {
+                let result = entry
+                    .open_checked_runtime(move || {
+                        let Some(result) = hooks.deferred_linux_test_selection(&layout, &config)
+                        else {
+                            return Ok(None);
+                        };
+                        let enrollment = match result {
+                            Ok(Some(enrollment)) => Arc::new(enrollment),
+                            Ok(None) => return Ok(None),
+                            Err(_) => {
+                                // Keep the authorized lazy route independent of eager selection.
+                                eprintln!("arxd: {LINUX_TEST_STORE}");
+                                return Ok(None);
+                            }
+                        };
+                        let effects = hooks.linux_test_effects(&layout, Some(enrollment.clone()));
+                        if effects.is_some() {
+                            selection.replace(Some(enrollment))?;
+                        }
+                        Ok(effects)
+                    })
+                    .await;
+                if result.is_err() {
+                    let _ = entry.close_test();
+                    eprintln!("arxd: {LINUX_TEST_STORE}");
+                }
+            }));
+        }
+    }
+
     #[cfg(any(target_os = "linux", test))]
     async fn drain_linux_test(
         control: Option<Arc<InstalledControlEntry>>,
@@ -729,43 +769,6 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         Some(self.endpoint_failure.clone())
     }
     fn start_discovery(&mut self) {
-        #[cfg(target_os = "linux")]
-        if let (Some(entry), Some(layout), Some(config)) = (
-            self.linux_test_control.clone(),
-            self.layout.clone(),
-            self.config.clone(),
-        ) {
-            let hooks = self.hooks.clone();
-            let selection = self.linux_test_selection.clone();
-            self.linux_test_eager = Some(tokio::spawn(async move {
-                let result = entry
-                    .open_checked_runtime(move || {
-                        let Some(result) = hooks.deferred_linux_test_selection(&layout, &config)
-                        else {
-                            return Ok(None);
-                        };
-                        let enrollment = match result {
-                            Ok(Some(enrollment)) => Arc::new(enrollment),
-                            Ok(None) => return Ok(None),
-                            Err(_) => {
-                                // Keep the authorized lazy route independent of eager selection.
-                                eprintln!("arxd: {LINUX_TEST_STORE}");
-                                return Ok(None);
-                            }
-                        };
-                        let effects = hooks.linux_test_effects(&layout, Some(enrollment.clone()));
-                        if effects.is_some() {
-                            selection.replace(Some(enrollment))?;
-                        }
-                        Ok(effects)
-                    })
-                    .await;
-                if result.is_err() {
-                    let _ = entry.close_test();
-                    eprintln!("arxd: {LINUX_TEST_STORE}");
-                }
-            }));
-        }
         // No build-account backend: never probe the privileged service's PATH.
         #[cfg(test)]
         {
@@ -830,6 +833,8 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         }
     }
     async fn serve(&mut self) -> Result<(), ExitCode> {
+        #[cfg(target_os = "linux")]
+        self.start_eager_linux_test();
         let config = self.config.as_ref().ok_or(ExitCode::Config)?;
         let transport = Arc::new(crate::config::Config {
             execution: None,
