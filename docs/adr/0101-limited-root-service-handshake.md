@@ -119,8 +119,8 @@ from P0 storage activation. [systemd descriptor store](https://systemd.io/FILE_D
   probe with that listener's socket type must return `ECONNREFUSED`. Check the held parent against the anchored live
   directory, validate mounts in their own namespaces, and compare the no-follow named
   object with the **held** pathname inode and its exact metadata. Hold lock and pins
-  through `unlinkat` and parent sync, then retire the slots. Bind and register fresh
-  listeners for the new invocation. Never reuse a listening connection.
+  through `unlinkat` and parent sync, then retire the slots. Bind fresh listeners only after the successor independently
+  passes its stage and P1 checks. Never reuse a listening connection.
 - **Ambiguous leaf.** A foreign same-shape socket, a live listener, an incomplete slot
   set, a surviving name after pin loss or a crash between bind and registration stays
   in place. An empty name with a complete retired predecessor can be reconciled only
@@ -161,10 +161,42 @@ accepted connection under (c), including the dedicated authority and control con
    when this acknowledgment **and** P3 B2, ledger and qualifier binding all succeed.
    A paused actor, timeout, bad record, lost ack or failed P3 retires provisional state.
 5. A service stop or crash fences the whole activation including its actor subtree.
-   On restart use fresh registration, actor launch, P2 session and issuer-ready ack after
-   predecessor drainage. There is no independent actor unit to restart. An ambiguous
-   cleanup or failed launch leaves ordinary tools available with TEST closed.
+   After predecessor drainage a successor needs its own preparation before it can launch
+   B1, enroll new lanes or accept issuer-ready. There is no independent actor unit to
+   restart. Ordinary tools can become ready with TEST closed.
    [systemd service readiness](https://www.freedesktop.org/software/systemd/man/258/systemd.service.html#Type=)
+
+#### Restart requires a successor-bound stage
+
+Ordinary READY waits only for ordinary startup and its credential handoff. It never waits
+for cleanup evidence, a stage, restaging, P0, or actor launch. An enabled selection can
+schedule a post-READY check; it cannot authorize it. Both eager and staged paths call
+`current_stage` (`native/compose.rs:50–102`). The strict reader requires the actual
+inactive public preimage (absent or exact disabled bytes), current boot **and successor
+manager invocation**, and an unspent nonce (`linux_test_selection/stage.rs:438–489`).
+A predecessor stage, an enabled preimage or a spent nonce leaves TEST closed before P0.
+Do not rewrite an enabled selection, reset a spend, or copy the predecessor's preparation.
+
+For positive recovery use **explicit re-staging**. With an authorized inactive selection,
+the existing protected private U installer reads the successor's manager invocation and
+boot. It publishes the complete coherent stage with fresh transaction and nonce, correct
+owner/principal, current inactive preimage, matching release/candidate/host digests and
+fresh UTC and monotonic deadlines. Under the protected parent lock it syncs and verifies
+the files and publishes the preparation last. The daemon cannot mint that preparation.
+If a predecessor release remains publicly enabled, its existing authorized withdrawal
+and recovery to a verified inactive preimage must finish first. An unavailable recovery
+keeps TEST closed. The positive restart fixture can crash after the predecessor's
+staged handshake while the selection is still inactive.
+
+After READY, submit the authenticated staged qualify to that **same successor**.
+`stage_peer` pins the new digest at ACK. `open_staged_effects` rereads it under the
+construction slot and compares it before P0. Preserve the release DB's insert-unique
+spend and the single-run authority of its confirmed commit at ADR 0100's LH-03 gate.
+A spent-row readback cannot revive a run. Re-staging reopens neither a spent B1 slot
+nor an earlier activation. On a successor still eligible for its first launch, require
+P1, actual M1 birth/registration, issuer-ready and P3. Public selection or dispatch
+also requires its existing release gates. Socket cleanup can remove a verified old
+leaf without granting permission for any of these steps.
 
 ## (c) Authenticate the process in both directions
 
@@ -217,6 +249,42 @@ spawn pidfd, start time and pinned actor subgroup. Deliver it in protected regis
 and verify it again after final exec. Use that registered role ID consistently in Hello,
 grant, enrollment and both witnesses. The shared systemd `INVOCATION_ID` authenticates
 neither the actor child nor this role ID. Preserve the frozen unequal-ID check and wire.
+
+#### Private stage and verified actor role
+
+For M1 the private U generator publishes host, release and preparation **version 3**
+together. Amend the private packaging contract in `packaging/linux/test-private/stage-manifest.md:31–44,61–94`.
+In the host identity object keep `owner_uid`, `owner_gid`, the five exact roles and one
+`service_unit: "arxd.service"`. Remove `actor_unit`. Require `actor_leaf: "actor/process"`,
+two fixed components beneath the manager's unit cgroup. Its sibling supervisor leaf is
+`supervisor`. Require `assets.b1_attestor` (the existing AssetPin shape) and
+`assets.launch_closure` (Hex<32> over the measured service/B1/actor images,
+interpreters, ordered dependencies, fixed argv and environment policy). Release still pins the actual arxd ELF. Never persist a
+future pidfd, TID, inode guessed from another boot, or actor launch ID as stage authority.
+
+Change the generator, `stage.rs:57,127–139,200–229,447–498` and
+`HostPins::coherent` together. Require the three versions to match, the exact unit,
+exact relative leaf and complete closure pins. Retain strict deserialization, identity,
+role, hash-chain and preimage checks. Refuse legacy/mixed sets, duplicate or unknown
+fields, aliases, absolute paths, parent components, a different leaf and the retired
+actor unit. The installer must restage. Preserve candidate/distribution formats.
+
+Carry that typed tuple through `PrivateStage` (`linux_test_selection.rs:349`),
+`DeploymentRecord` (`linux_test_installed/witness.rs:54`), `native/deployment.rs:260`
+and `native/compose.rs:187`. During launch resolve the unit's protected manager
+`ControlGroup` against the pinned cgroup2 root, then pin the exact actor leaf, without
+following links. Replace the string `RouteConfig.unit_cgroup` and the old
+`verify_actor_peer` unit-prefix check (`authority.rs:146,244–247`, `actor.rs:270–291`)
+with equality to that held leaf **and** the registered original child pidfd, birth and
+launch ID. Match measured membership and held filesystem identity. An arbitrary
+descendant or a unit name passed as an absolute cgroup path cannot qualify.
+
+Replace the actor entry's `INVOCATION_ID` lookup at `actor.rs:379–385`. After the
+final owner-credentialed challenge response, the verified supervisor confirms the
+fresh actor role ID on the private registration connection, bound to the original task,
+leaf, manager invocation, challenge and image. The actor authenticates that confirmation
+before using it in the first P2 Hello. The manager environment may identify the service
+activation only. Reject that value as the actor ID. Keep enrollment and ARXAUTH1 framing.
 
 ### B1. Witness the final actor exec
 
@@ -273,18 +341,68 @@ NNP, the filesystem sandbox and the existing purposes of bits 0, 6 and 7. The **
 permitted use** of bit 8 is the fixed B1 launcher's irreversible reduction of the
 actor's capabilities before handover. The actor enters and runs with all five sets empty.
 
-- **Supervisor lifetime.** At trusted single-threaded service entry clear bit 8 from
-  effective before servicing any input. Its presence in the bounding set lasts for the
-  service activation. Only the authenticated main thread that spawns B1 may retain it
-  in permitted, and only while that activation can still launch B1 (including a staged
-  open after READY). Discard it from permitted when launch is permanently closed. Start
-  ordinary workers from a context that has already cleared it from permitted and
-  effective. Keep inheritable and ambient empty everywhere. The supervisor never
-  exercises SETPCAP. Requests, storage, enrollment, trim and unrelated child launches
-  cannot raise it, borrow the launch thread or select an executable, capability or fd.
-- **B1 lifetime.** Only this fixed, single-threaded child inherits the launch thread's
-  permitted bit. At entry verify the inherited service bound `0x1c1` and activate
-  SETPCAP from that child's permitted set for bounding-set drops only. As the first
+##### First ordinary thread and READY
+
+Before the Tokio builder in `service/unix.rs:94–105`, the original manager main TID
+verifies the initial single-thread roster, pins its identity and clears effective bit 8
+(E8). Verify both words of effective, permitted, inheritable, bounding and ambient.
+Use capability ABI v3 `capget` for both E/P/I words, and kernel bounding/ambient
+queries for every supported bit. Reject nonzero high words and missing fields.
+If this protected activation can never launch B1, clear permitted bit 8 (P8) and
+verify permanent closure now. Otherwise the main TID retains P8 for its fixed launch
+slot. It never constructs a runtime, runs application callbacks or serves requests.
+
+The main thread starts exactly one ordinary bootstrap thread at a fixed audited entry.
+Linux copies its creator's credentials: E8 is clear, and this new TID transiently has
+P8 in a launch-eligible activation. Hold admission and READY closed. The first thread
+performs only its irreversible self-drop of E8/P8 and full two-word readback, including
+NNP=1, B=`0x1c1`, I=A=0. It acknowledges its pinned TID, activation and result over
+a one-use in-process barrier. Confirm the stable two-TID roster and each thread's
+status before releasing it. Until that release it cannot clone, call user/application
+code, register a listener or notify readiness. On timeout, error or surprise TID, fail
+ordinary startup and exit. The stripped thread now constructs Tokio, drives
+`run_application` and owns every ordinary, blocking, storage and authority worker and
+non-B1 child launch. Their creators have already lost P8. Only the original main TID
+handles the fixed B1 launch or close transition. These threads share one trusted
+address space; the handoff constrains thread creation and entry points.
+
+##### Activation-bound launch eligibility
+
+The protected main-thread controller owns one B1 launch slot per manager activation.
+Bind its state to boot, unit revision, invocation and original main-task pidfd/start.
+Only a launch-capable private deployment may be **eligible**. It may wait after READY
+for an authorized staged open. A service that cannot launch starts **closed**. A
+missing predecessor stage alone does not consume the successor's slot. Serialize the
+eager request, staged request, cancellation, stop and permanent closure on this slot.
+
+After the bootstrap barrier, only the eligible main TID may have P8; E8 is clear.
+Atomically claim the one launch
+and block competing admissions. Once the fixed child has inherited its credentials,
+or the launch fails terminally, cancel/stop wins, or launch becomes permanently
+unavailable, enter **closing** under the same exclusion. Issue no second launch. On
+the original main TID clear P8, read back both words of E/P/I plus B/A and verify the
+live roster. **Only then publish closed.** A pending child may finish its independently
+checked transition; no parent retry is possible. A failed readback or lost controller
+leaves the activation unqualified. A permanently closed slot never reopens on restage.
+
+Publish an activation-bound, monotonically versioned eligibility snapshot from that
+controller. Give observers a read-only view (a pinned anonymous status object with
+the controller's sole writable mapping) through authenticated role setup, available
+to P0/storage before P2 and joined to the same source at launch registration. This
+adds no ARXAUTH1 field. For P0, helper/trim, P2, issuer and service B2, bracket the
+complete live thread census by the same stable revision and verify main-task identity.
+Unknown, in-transition, changed or lost evidence refuses. When eligible, P outside
+`0xc1` is allowed only on that original TID, within `0x1c1`. Once closed, P must
+be within `0xc1` on **every** TID, including main. In either observable state B is
+exactly `0x1c1`, E is within `0xc1`, I=A=0 and NNP=1. Keep ordinary READY independent
+of TEST staging; only the initial ordinary credential barrier gates ordinary startup.
+
+##### B1 lifetime and kernel limit
+
+- After the ordinary bootstrap handoff, B1 is the only child allowed to inherit P8.
+  At first root exec the kernel may already make P8 effective in the ELF interpreter,
+  even though E8 was cleared on the parent. Verify the inherited bound `0x1c1` and
+  use effective SETPCAP solely for the approved drops. As the first
   step toward zero, drop CHOWN from the child's bound and clear it from permitted and
   effective before registration traffic. The transition ceiling is now exactly
   `0x1c0` (SETGID, SETUID, SETPCAP). Clear ambient and inheritable and verify both zero.
@@ -301,6 +419,72 @@ actor's capabilities before handover. The actor enters and runs with all five se
   authority inside the four named bits throughout the transition. [Linux capabilities](https://man7.org/linux/man-pages/man7/capabilities.7.html)
   and [kernel no-new-privileges rules](https://docs.kernel.org/userspace-api/no_new_privs.html)
 
+##### Privileged interval and independent evidence
+
+The trusted interval begins at PID 1's exec of the supervisor, including its loader
+before Rust entry, and covers both bootstrap TIDs, the fixed child before exec, the
+**first root exec** of B1 (interpreter, dependency loading, constructors and entry),
+and the final held-fd exec into the verified zero-set actor. Pin both ELF identities
+(arxd and B1), contents, interpreters, complete library/initialization closures,
+protected ancestry and loader configuration against the enrolled release. Use fixed
+argv and an explicit environment allowlist at each exec. PID 1 supplies the validated
+service activation variables. B1 and the actor receive a constructed minimal environment;
+exclude loader injection/search variables, inherited tunables and caller-supplied
+environment, paths, preloads or executable fds. Pin the ordinary service entry closure
+in the protected installed unit/release before PID 1 starts it. Later compare the
+stage's launch-closure pin to that installed pin. Ordinary startup does not depend
+on a preparation. A different loader or unapproved environment invalidates the profile.
+
+The release must have an independently reviewed, bounded credential-changing path
+through those exact images. For each call bind the role and original task, exact
+syscall and arguments, order, result, pre/post IDs, groups, securebits and both words
+of each capability mask. Permit only the following transitions:
+
+1. Supervisor entry clears E8; the fixed ordinary bootstrap clears E8/P8. The main
+   thread may clone that bootstrap once and B1 at most once, then clear P8 as specified
+   above. No supervisor branch exercises SETPCAP. Already-closed startup drops P8
+   before cloning the ordinary bootstrap.
+2. The child inherits the pinned state. Account explicitly for the kernel's UID-0
+   effective-set fixup on the first exec. B1 drops CHOWN from B and clears it from
+   E/P, verifies the transition bound, and clears I/A. It clears groups, sets the
+   four owner GIDs, drops each remaining bounding bit, sets the owner UIDs and clears
+   residual E/P/I/A. Specify self-only capability ABI v3 calls with both words read
+   back, zero upper word and zero inheritable throughout. Bound/ambient queries, NNP=1
+   and idempotent clears may be used. There is no permitted securebits or KEEP_CAPS
+   mutation during this interval, inheritable addition, ambient raise, different
+   credential target or extra privileged fork. Only the two pinned child execs qualify.
+   Preserve normal UID fixups. Check all five sets before and after the final exec.
+
+In the verified supervisor bootstrap install an inherited NNP seccomp rule denying
+`PR_SET_SECUREBITS`, enabling `PR_SET_KEEPCAPS` and `PR_CAP_AMBIENT_RAISE`, across
+all supported syscall ABIs. Cover the first B1 interpreter as well as the final image.
+Keep the ordinary runner's existing KEEP_CAPS clear after its stripped handoff.
+Classic seccomp cannot inspect the capset user buffer. Validate that call by audited
+immutable code and the independent kernel-argument check below.
+
+Qualify the pinned release independently of its self-report. Audit all reachable
+credential-changing call sites, syscall arguments and loader paths for these fixed
+entries, including errors and conditional branches; reject an unaccounted call path.
+In hosted CI use an observer **outside the guest** in the QEMU system emulator with
+the pinned kernel's symbols. Start before PID 1 launches the service. Follow task births
+and both child execs, recording the credential arguments actually copied by the kernel
+(including both capset words), syscall results, credential commits and exec fixups.
+Compare the ordered records per original TID and image against the approved transitions.
+Mark trace loss, unknown ABI, unexpected call, unverified branch or extra thread as a
+qualification failure. This observer requires no product tracing capability or actor
+ptrace. At deployment admit only the qualified image, closure, environment and policy
+digests; runtime still independently checks live registrations, closure state and the
+final owner profile. A CI build's trace qualifies only its measured artifacts.
+[QEMU system-emulation instrumentation](https://www.qemu.org/docs/master/devel/tcg-plugins.html)
+
+In separate negative runs insert a securebits mutation, legacy KEEP_CAPS operation,
+transient inheritable addition and ambient raise in the privileged path. The independent
+checker must reject the prohibited sequence even if the fixture clears all five sets
+before the final exec. Also change the interpreter or inject an environment key and
+require rejection. A final capget snapshot or a launcher-written event log alone cannot
+pass this test. [Linux root exec and NNP handling](https://github.com/torvalds/linux/blob/v6.18/security/commoncap.c)
+and [Linux securebits semantics](https://man7.org/linux/man-pages/man7/capabilities.7.html)
+
 #### Strict mask predicates
 
 Source lines below refer to the pre-S1 head `577f25b6`. Rust paths are relative to
@@ -312,11 +496,37 @@ effective or permitted bits. Never accept either mask indiscriminately at a shar
 | --- | --- |
 | Packaged standard service | `packaging/linux/50-arxcovo-standard-rights.conf:3`, `scripts/test-service-artifacts.py:236` and `exec/hierarchy/parse.rs:466–475` must agree on the four names and exact ABI value `0x1c1`. The installed check documented at `docs/host-onboarding.md:690,766–767` must verify the new line. |
 | Standard-service hardening (R4) | `exec/hierarchy/parse.rs:175–202` requires one exact NNP line and one exact CapBnd line. For the installed service change the latter from `00000000000000c1` to `00000000000001c1`. Setup (`exec/hierarchy/setup.rs:230`), cleanup (`exec/hierarchy/a5.rs:40`) and installed owner readiness (`service/owner_linux/backend.rs:122`) must use this role's expected mask. Preserve the existing strict parser refusals and rights classification. Update service fixtures at `exec/hierarchy/parse.rs:421–475,673–676`, `exec/hierarchy/fake.rs:136,1274`, `service/unix_bridge/tests/a6.rs:42` and hosted checks at `exec/disposable.rs:517–552`. |
-| Storage helper authenticating the supervisor | `vm/linux_storage/native/installed/custody/helper/peer.rs:59,102,159–178,261–273` checks each live thread. Exact CapBnd becomes `0x1c1`, Inh/Amb remain zero and NNP remains one. Eff stays within `0xc1` on all supervisor threads. Prm may be within `0x1c1` only on the pinned manager main TID, and stays within `0xc1` everywhere else. Match that TID against the original service identity. Reject any other bit or role. |
+| Storage helper authenticating the supervisor | `vm/linux_storage/native/installed/custody/helper/peer.rs:59,102,159–178,261–273` checks each live thread. Exact CapBnd becomes `0x1c1`, Inh/Amb remain zero and NNP remains one. Eff stays within `0xc1` on all supervisor threads. Bracket the census with stable activation eligibility. Only an eligible pinned main TID may have Prm within `0x1c1`; closed requires Prm within `0xc1` even on main. All other TIDs require Prm within `0xc1`. Reject any other bit or role. |
 | Trim, P0 and installed launch attestation | ADR 0100 Decision 1's full thread census, P2 launch registration, issuer and P3 B2 use the **same** role-specific profiles. P0's supervisor bound becomes `0x1c1`; DAC bypass and SYS_ADMIN remain absent. A live transitional B1 is unqualified for trim or workload admission. Step 3e's `StockTrimPolicy` must apply the updated supervisor rule and the all-zero workload rule. `vm/linux_storage/native/provisioning/trim.rs:9–11,28–42` currently accepts revision/workspace-bound exclusion evidence; it has no literal capability mask to replace. |
 | Actor, bootstrap, guest and QEMU | Actor `service/linux_test_installed/actor.rs:54–92,376` and bootstrap `vm/linux_bootstrap.rs:90,246–268` keep **CapBnd exactly zero**, as well as Inh/Prm/Eff/Amb zero. For child evidence `vm/linux_test_admission/owner_custody/native/child.rs:376,466–490` and the paused KVM observer `vm/linux_kvm_paused/native/process.rs:264–275,290–319` feed `vm/linux_test_admission/owner_custody.rs:123–130,189`, which still requires five zero masks. The former actor template's empty bound (`packaging/linux/test-private/actors.md:49`) is the final-role expectation under M1. |
 | Writer and quota observer | Each final storage role retains NNP and five zero sets, including exact CapBnd zero. The separate storage-role transition ceiling in ADR 0100 remains `0x1c0`. Writer checks at `vm/linux_storage/native/installed/custody/helper/peer.rs:241–258,298–306` retain five zero masks. Frozen `vm/linux_storage/native/owner_authority.rs:537–565` requires Inh/Bnd zero and one claim group; `vm/linux_storage/native/provisioning.rs:354–366` checks the complementary Eff/Prm/Amb zeros. |
 | Separate cluster-build broker and its CI roles | Keep broker CapBnd exactly `0xc1` (193) and its existing child bounds. Where hierarchy code is shared, choose the expected profile from the trusted entry for the installed service or the separately launched broker. The broker has no B1 launch. Under `tools/ci/m3-containers/` retain `executor-probe.py:64,227,331`, `delegated-build-probe.py:383,1028`, `bootstrap.c:49,195–203,559,690,899`, `isolation.py:821,856–864,993,1007,1385–1391` and the exact broker fixtures in `fixture.py:30`, `pins.json:55`, `test_executor_probe.py:64` and `test_isolation.py:160–168`. They attest that broker or its isolated roles. |
+
+Fixture and caller inventory at the reviewed head:
+
+- Select the installed R4 profile in the L8 skip guard and setup
+  (`exec/hierarchy/linux.rs:747–768`). Reverse the old installed negative at
+  `parse.rs:430`; the broker entry at `service/unix_bridge.rs:83` keeps its
+  exact three-bit rule even when its transient unit is named `arxd.service`.
+  `tools/unix-exec-validation/{driver.py:1896–1897,test_driver.py:745–762}` use package bytes.
+- Retain the actor checks in `service/linux_test_installed/tests/actor.rs:12–16,55–59`,
+  bootstrap checks in `vm/linux_bootstrap.rs:310–341`, paused KVM checks in
+  `vm/linux_kvm_paused/native/process.rs:327–339` and the writer negatives in
+  `vm/linux_storage/native/installed/custody/helper/peer.rs:426–442`. Under
+  `vm/linux_test_admission/owner_custody/`, `fixtures.rs:90,159`,
+  `native/tests.rs:210,455,491` and `native/transfer/tests/fixture.rs:69` stay frozen.
+  Exercise new negative cases outside the freeze.
+- Ordinary runner `exec/unix.rs:388–421,713–733` clears KEEP_CAPS and ambient and
+  checks both words of E/P/I are zero. The installed cluster worker at
+  `service/cluster_runtime.rs:1635–1654` inherits B=`0x1c1` from a stripped ordinary
+  context. The separate build broker's child inherits B=`0xc1`. Neither receives usable
+  P8. Hosted PKI custody `cluster/pki/custody/hosted_probe.rs:92–116` checks E/P/I/A
+  zero and asserts no exact bound.
+- ADRs 0048 and 0052 retain the separate broker contract. In the M3 fixture inventory
+  above include `executor-probe.py:397,591`, `delegated-build-probe.py:383–384,1028–1029`,
+  `bootstrap.c:164–184,195–205,228–234,499,761,808,812,895–899` and
+  `test_isolation.py:40`. Their nested roles, context-specific bounds and readbacks
+  do not qualify a TEST actor.
 
 #### Continuity through use
 
@@ -485,6 +695,7 @@ Ranges use the same base as the unfreeze list.
 
 | ADR and base lines | Effect of this amendment |
 | --- | --- |
+| ADRs 0009 (263–275), 0020 (534–542) and 0080 (installed parent, 3–5, 31–46) | Apply the S1 installed standard mask. Keep the separate broker and child profiles in the strict mask inventory. |
 | [0091](0091-linux-owner-account-service-profile.md) 7, 21–24 | Retains the owner account, specifies the private TEST listener and enrolled-UID read grant, and changes the standard service bound to `0x1c1` for S1. |
 | [0094](0094-installing-owner-execution-accounts.md) 45–52, 57–63 | Makes the separate Linux service identity explicit and specifies the single readable enrollment record. The service retains protected operational state and authenticated client access. |
 | [0099](0099-installing-owner-linux-test-custody.md) 8–19, 50–59 | Extends the two witnesses' peer evidence and replaces the blanket observer freeze only as listed. M1 refines the manager launch to the service and its attested actor child. Preserve child proof and all role credential checks. Its Proposed status continues. |
@@ -545,25 +756,68 @@ Use two builds in separate boots of that image:
   launch attestor and its private registration channel, actor issuer, `attest_accepted` and `ServiceLedger::attested` to run. A stub
   for `InstalledTestEffects::bind_route`, the entire runtime or the attestor invalidates
   this test. Assert M1 namespace equality and the S1 credential transition independently.
-  A launcher with test-only privilege cannot qualify the installed journey. For queued
-  child-reply negatives, use the real actor receiver and validity source. A protocol
-  fixture may delay a challenge-correct child reply on a real socket.
-  Record it separately from the installed case, which needs a real journal-backed child
-  verb. Until that exists, assert the current service refuses child and leave the positive
-  installed child case pending. After Step 3e repeat the journey with shipping producers.
+  A launcher with test-only privilege cannot qualify the installed journey. Complete
+  this generated-unit P1/P2/P3 and issuer-ready test independently of the fixture cases.
+
+#### Pre-Step-3e continuity and local writes
+
+1. **One child, two held execs.** In the CI-only build the enrolled actor performs one
+   bounded spawn in its real delegated cgroup using `CLONE_INTO_CGROUP | CLONE_PIDFD`.
+   Retain the original child pidfd across both execs. Use the KVM-free bootstrap and
+   fd-inventory ELF from `vm/linux_bootstrap/tests/hosted.rs:48–74,164–191,331–400`
+   and the held-image boundary in `vm/linux_bootstrap.rs:157–195`. Reuse the ELF and
+   fd checks; replace the hosted unit test's pidfd-only spawn with the real delegated
+   birth. Pin both fixture images in the CI manifest. Bind the one-use bootstrap socket,
+   cookie, setup/ready/GO and actual kernel senders to the original parent and child.
+   Bound each exchange and reap by the original pidfd. Verify final image and fd inventory:
+   no authority or registration fd in the child. Check the parent's original exec monitor
+   remains live and obtain a fresh successful actor scope/grant and service B2 observation
+   after child exec. Repeat with wrong sender and lost monitor; require refusal.
+2. **Queued replies.** Use a bounded, challenge-correct service responder and actor-side
+   protocol fixture on real sockets for verbs 1 and 2. Run the same credential-aware
+   exchange and use-time validator as production under A, with original generation and
+   earliest cutoff. The non-frozen transport helper used by `ServiceAuthority::exchange`
+   can be exercised directly. A fixture child reply is protocol evidence only. The
+   installed child producer requires a real KVM VM fd **before** requesting that binding
+   (`native/installed.rs:239–269`). Never bypass it or mint an installed child proof.
+3. **Actual local writes.** Seed the CI-only attempt/intent in the real disposable
+   journal using the `Rig`, `ready` and resume-intent fixture in
+   `vm/linux_test_admission/native/gates/tests.rs`. Supply its fixed pre-observed child
+   and endpoint inputs in this component test only. Use the real GO socket/counting
+   receiver, leased endpoint pair and `MonitorSlot` with the scripted QMP `stand_in`.
+   Carry the tested reply's operation context, actual generation lock and cutoff into
+   `release_gate_inner`, `effect_guard`, GO send and QMP write/flush callbacks. Pause
+   after durable intent and the affirmative reply, before the first local write. Count
+   received bytes as well as complete GO/`cont` commands. Verify zero bytes when
+   revocation or expiry wins, at most one positive command, and uncertain/spent on
+   possible delivery, including supervisor loss and revocation between polls. A mocked
+   guard cannot pass. These fixtures neither produce installed paused/KVM evidence nor
+   replace the generated P1/P2/P3 journey. Compile them out of shipping builds.
+
+**Production child acceptance.** Keep the shipping P0 refusal and the installed
+child-verb refusal while their real producers are missing. Separately run the full
+generated-unit journey with shipping P0/P1, owner-context /dev/kvm reporting API 12,
+the journal-backed per-attempt child binding, actual QEMU paused/KVM evidence, GO
+and QMP `cont`. Require real KVM access on a qualified Linux host or verified nested
+KVM exposed to the guest. Software emulation and a scripted endpoint cannot meet this
+case. Record it pending until both dependencies exist. Installed behavior remains
+**unverified on real hardware**.
 
 | Case | Required result |
 | --- | --- |
-| Enabled startup, staged open, service crash | Start the real private service with empty runtime. Verify ordinary READY, P1, B1 launch in the same unit, three authenticated P2 lanes, issuer-ready and P3 before TEST publication. Start disabled, verify no listener, then race authenticated staged and eager opens. Crash the service and verify the old actor drains, the new invocation launches a distinct child and old grants refuse. |
+| Ordinary bootstrap | For eager startup and lazy open, pause the first ordinary TID before its drop/readback. Require no Tokio runtime, worker clone, callback, input or READY. Resume and verify the first serving and later worker profiles and the eligible main TID. Timeout or a bootstrap retaining P8 fails startup. |
+| Launch eligibility | Test never-eligible startup, eligible staged wait, claim racing close, terminal spawn failure and successful birth. After closure, a correct main TID with B=0x1c1, E within 0xc1 and only P8 in excess must refuse at the role observers. With P8 removed on every TID and the same B, require success. Refuse changed revisions and a second launch. |
+| Credential history | Trace the legitimate sequence from service exec, both bootstrap TIDs and the first root ELF loader through the final actor. Reject forbidden calls or arguments even when the final masks match. Qualify the exact measured image/environment. An incomplete independent trace fails. |
+| M1 stage and role ID | Drive the strict five-file reader through P0/P1, P2 registration and P3 with version 3 and the exact leaf. Refuse a retired actor-unit field, wrong or nested leaf, mixed versions, sibling task, or the inherited manager invocation offered as the actor role ID. |
+| Cold start and successor preparation | Start the generated unit from an empty runtime. READY precedes the selection check. Exercise the eager enabled check and its inactive-preimage refusal. With a valid inactive stage, use authenticated lazy open and require P1, B1, three lanes, issuer-ready and P3. Crash and restart with predecessor stage only. Ordinary READY succeeds, old grants refuse and TEST stays closed. Restage for the successor and repeat the positive journey with a distinct child. Repeat with a current-invocation spent nonce and a mismatched digest at ACK. Both refuse. |
 | Actor readiness | Pause the actor after control `Enrolled` and independently make its anchored named read or grant comparison refuse. Even if service B2 has passed, no TEST publication, dispatch or guest effect. Test stale, duplicate and wrong-sender issuer-ready acknowledgments and the bounded timeout. |
 | Listener ownership on stop and restart | Complete a clean stop/start with both names removed, parent syncs complete and no retained slots needed. Crash with both names live and recover from both verified pin sets. For each name in turn substitute a foreign same-shape inode, lose its pins or crash before registration. Keep the disputed leaf and TEST closed while ordinary READY succeeds. Test an old B1 manifest against the successor. |
 | B1 launcher and final entry | At the real M1 boundary verify the service bound `0x1c1`, the child's transition to `0x1c0` and then five zero sets before and after fd-exec. Refuse missing SETPCAP, an extra bit or failed drop. Reject wrong/replaced/writable ELF, wrong loader, bad groups/IDs, failed fd-exec and missing or wrong-task post-exec registration. |
 | S1 capability predicates | Check stable rosters at startup, staged open, trim, enrollment and restart. Refuse the old `0xc1` service bound, any superset, bit 8 effective on a serving thread, or permitted on a request worker. Exercise a request worker's inability to enable the bit. Refuse even an otherwise empty actor, guest or storage-role profile with only bit 8 in CapBnd. Verify the separate build broker still accepts its exact old mask and rejects the service mask. |
 | Four-namespace comparison | Compare the supervisor and B1 child before drop and assert **four actual equal pairs**, distinct pinned cgroups, one manager unit/invocation and distinct registered role IDs. Test different mount objects with identical paths, substitute each namespace handle and try a sibling in the right leaf. Each refuses. |
-
-| Queued authority reply | For each of grant and child, hold the actual receiver after the sender queues a challenge-correct reply (use the child fixture above until its installed producer exists). Revoke the generation with both peers live, then resume. Repeat with only the absolute cutoff expired, including a reply delivered in fragments. Require refusal at receive and no scope, child proof, paused state or committed effect from that reply. Also revoke after receipt but before grant return, during the provisional child witness, and between proof return and the consuming decision. Each must refuse. Include mutex wait in the cutoff and reject a wrong sender on a later fragment in both directions. |
+| Queued authority reply | For each of grant and child, hold the actual receiver after the sender queues a challenge-correct reply (use the protocol fixture above for verb 2 until its installed producer exists). Revoke the generation with both peers live, then resume. Repeat with only the absolute cutoff expired, including a reply delivered in fragments. Require refusal at receive and no scope, child proof, paused state or committed effect from that reply. Also revoke after receipt but before grant return, during the provisional child witness, and between proof return and the consuming decision. Each must refuse. Include mutex wait in the cutoff and reject a wrong sender on a later fragment in both directions. |
 | Revocation at the local effect | Pause after remote journal intent/affirmative reply and before the first GO send or QMP write. Complete revocation, resume and assert zero bytes and no new paused state. Let a later endpoint sample succeed after the original child cutoff. Both writes must still refuse. Interrupt between QMP polls, kill the supervisor before admission and during an admitted poll, and lose the commit acknowledgment. Verify confirmed, refused and uncertain/spent outcomes and no replay. |
-| Exec and namespace continuity | In both roles test denied setns, unshare and namespace-changing thread creation through clone and clone3 (including a user namespace); check actual namespace pairs before and after. Verify a separate process cannot use the role's registration. Separately exec the same and different image from the original and a secondary thread. Deny perf in a negative case and require closure. Positively exercise the enrolled actor forking its legitimate child, the child's permitted bootstrap/QEMU exec, and a fresh successful actor witness afterward. Verify the child receives no authority socket or registration handle. |
+| Exec and namespace continuity | In both roles test denied setns, unshare and namespace-changing thread creation through clone and clone3 (including a user namespace); check actual namespace pairs before and after. Verify a separate process cannot use the role's registration. Separately exec the same and different image from the original and a secondary thread. Deny perf in a negative case and require closure. Positively exercise the enrolled actor forking its legitimate child, the child's permitted held fixture exec (production QEMU is a separate case), and a fresh successful actor witness afterward. Verify the child receives no authority socket or registration handle. |
 | Enrollment access | Under `0077`, verify all five ACL entries by fd and stat `0440`. U reads and cannot write or replace. A different UID with the same primary GID cannot read. Same UID, wrong process may read but cannot enroll, get a grant or use the ledger. |
 | ACL shape and publication failure | Refuse bare `0440`, `0400`, wrong/missing named UID, extra named reader or group (even masked), nonempty group/other, wrong mask, owner or group. Exercise unsupported ACLs, readback failure and failed file/parent sync. Verify no usable session. |
 | Record substitution | Refuse symlink, extra link, wrong size, mount, changed bytes and replacement by a new inode with identical bytes. Keep the old fd open across rename. The actor's continuing named check and B2 must each detect stale identity. |

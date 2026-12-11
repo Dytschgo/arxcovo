@@ -542,6 +542,10 @@ R4 does not establish the effective or permitted sets or that cgroup writes
 succeed; Stage F keeps those checks. The value is rendered in `list_hosts`
 only at Stage G; until then `capability()` keeps `null`.
 
+For R4, select the exact mask by trusted entry. S1 changes the installed service to
+`00000000000001c1`; the separate broker retains `00000000000000c1`.
+[Amended by ADR 0101](0101-limited-root-service-handshake.md#strict-mask-predicates).
+
 **R5 line.** `tool-probe` appends exactly one line after the `TOOLS` lines:
 `{"rights":{"no_new_privs":<true|false|null>,"sudo":"absent"|"untrusted"|"exit_nonzero"|"exit_zero"|"unknown"}}`
 (≤ 96 bytes; total output stays below 4,096).

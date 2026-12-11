@@ -302,7 +302,7 @@ pass the existing `require_exclusion`
 
   | Verified role | Required live status on every thread |
   |---|---|
-  | Root `arxd` supervisor | `NoNewPrivs = 1`, `CapBnd == 0x1c1` (CHOWN, SETGID, SETUID, SETPCAP), `CapInh == CapAmb == 0`. At observation, `CapEff` is a subset of `0xc1` on every thread. Only the pinned main thread that launches B1 may retain bit 8 in `CapPrm` (subset of `0x1c1`). All other threads require `CapPrm` within `0xc1`. [Amended by ADR 0101](0101-limited-root-service-handshake.md#strict-mask-predicates). |
+  | Root `arxd` supervisor | `NoNewPrivs = 1`, `CapBnd == 0x1c1` (CHOWN, SETGID, SETUID, SETPCAP), `CapInh == CapAmb == 0`. At observation, `CapEff` is a subset of `0xc1` on every thread. Only the original main TID in a verified stable **eligible** activation may retain bit 8 in `CapPrm` (subset of `0x1c1`). After permanent closure **all** threads require `CapPrm` within `0xc1`, including main. Bracket the census with the same authenticated slot revision. Closing, changing or missing evidence refuses. [Amended by ADR 0101](0101-limited-root-service-handshake.md#strict-mask-predicates). |
   | Actor, guest, writer helper, quota observer | `NoNewPrivs = 1` and `CapEff == CapPrm == CapInh == CapAmb == CapBnd == 0`, plus each role's identity and group checks |
 
 `StockTrimPolicy` never performs `FITRIM`. Ext4 requires `CAP_SYS_ADMIN`
@@ -1071,8 +1071,11 @@ runs right after `bind_store`, before the runtime is constructed or
 registered. It builds `RouteConfig` with `writer_epoch =
 custody.writer_epoch_id()`. It then calls `ActorRoute::bind` and
 `route.accept()`, which verify `SO_PEERCRED`, the pidfd, the start ticks, the
-cgroup and `INVOCATION_ID`, then publish `owner-enrollment.v1` and send
-`Enrolled`. Next it sets the actor slot, then creates
+exact pinned M1 cgroup leaf and authenticated post-exec actor launch ID, then
+publish `owner-enrollment.v1` and send provisional `Enrolled`. TEST publication
+also requires the actor's issuer-ready acknowledgment and service P3.
+[Amended by ADR 0101](0101-limited-root-service-handshake.md#ordering-service-readiness-and-test-admission).
+The service sets the actor slot, then creates
 `GrantRegistry::new(session.epoch())` and the heartbeat. The runtime takes its
 grant registry and the clock-failure hook
 (`service/linux_test_installed/runtime.rs:454-461`) only after `bind_route`
@@ -1181,13 +1184,12 @@ The service-side witness proves less than the actor side:
 
 `observe_invocations()` samples the live processes:
 
-- **Actor.** `rustix::net::sockopt::socket_peercred(peer_fd())` must give pid, uid and gid equal to
-  the record's actor pid and owner. The original accept-time `pidfd()` must
-  be live, and the actor's start ticks are read from `/proc/<pid>/stat` before
-  and after that liveness check. `/proc/<pid>/status` must show all four UIDs
-  equal and all four GIDs equal, through `check_actor_status`
-  (`service/linux_test_installed/actor.rs:54`). The `INVOCATION_ID` must equal
-  the record, and so must the executable identity.
+- **Actor.** Require socket credentials matching the recorded actor pid and owner.
+  Match the original accept-time pidfd to the live B1 spawn pidfd. Use authenticated
+  post-exec registration and live role observations for start ticks, the four UID/GID
+  slots, actor launch ID, exact leaf and held image. Recheck the original handles and
+  compare the role ID and image to the record. The manager invocation names the service.
+  [Amended by ADR 0101](0101-limited-root-service-handshake.md#private-stage-and-verified-actor-role).
 - **Service.** The live service must match the record: its own pid, start
   ticks, `/proc/self/exe` identity and `witness::service_invocation()`, plus
   `getuid`/`getgid` equal to the record's `service_ids`.
@@ -1314,7 +1316,10 @@ work independently in separate threads from each other and the builder.
 
 The stage `VERSION` (`service/native/linux_test_selection/stage.rs:53`) rises
 from 1 to 2 for the host, release and preparation records together. A
-version-1 set refuses, and the installer stages again. All new objects use
+version-1 set refuses, and the installer stages again. M1 subsequently requires all
+three records at version 3, with the shared unit, exact actor leaf and launch assets.
+The installer must restage a v2 set. [Amended by ADR 0101](0101-limited-root-service-handshake.md#private-stage-and-verified-actor-role).
+All new objects use
 `deny_unknown_fields` and have no defaults. Each file stays within the
 existing 16,384-byte leaf bound. Identifiers are nonzero `Hex<N>`. Paths are
 `canonical_absolute` or single `component`
