@@ -17,6 +17,7 @@ fn v14_upgrades_without_inventing_a_namespace_for_legacy_partials() -> Result<()
         )?
         .unwrap();
         compose::settle_backup_failed(db, &intent, "interrupted", true, false, NOW)?;
+        db.execute_batch(crate::store::vm::linux_test::DROP_V23)?;
         db.execute_batch(crate::store::vm::installed_linux::DROP_V22)?;
         db.execute_batch(crate::store::vm::linux_committed::DROP_V20)?;
         db.execute_batch(crate::store::vm::linux_test::DROP_V19)?;
@@ -1595,7 +1596,7 @@ fn v14_rollback_retry_retention_cap_retire_and_bounded_failed_rows() -> Result<(
 }
 
 #[test]
-fn v21_upgrades_to_v22_idempotently_without_inventing_scope_and_keeps_v6_isolated() -> Result<()> {
+fn v21_upgrade_is_idempotent_without_inventing_scope_and_keeps_v6_isolated() -> Result<()> {
     let dir = private_temp();
     let store = VmStore::open(dir.path(), NOW)?;
     let (vm_id, before_instances, before_ops) = store.transact(|db| {
@@ -1621,15 +1622,16 @@ fn v21_upgrades_to_v22_idempotently_without_inventing_scope_and_keeps_v6_isolate
 
     // Downgrade to populated v21.
     let db = open_sqlite(&dir.path().join("activity.sqlite3"))?;
+    db.execute_batch(crate::store::vm::linux_test::DROP_V23)?;
     db.execute_batch(crate::store::vm::installed_linux::DROP_V22)?;
     db.pragma_update(None, "user_version", 21)?;
     drop(db);
 
-    // Upgrade v21 -> v22 and reopen v22 -> v22 twice.
+    // Upgrade v21 and reopen at the current schema twice.
     for _ in 0..3 {
         let store = VmStore::open(dir.path(), NOW)?;
         store.transact(|db| {
-            assert_eq!(count(db, "PRAGMA user_version", [])?, 22);
+            assert_eq!(count(db, "PRAGMA user_version", [])?, i64::from(VM_SCHEMA_VERSION));
             assert_eq!(
                 count(
                     db,
@@ -1664,6 +1666,7 @@ fn v21_upgrades_to_v22_idempotently_without_inventing_scope_and_keeps_v6_isolate
     let store = VmStore::open(corrupt_dir.path(), NOW)?;
     drop(store);
     let db = open_sqlite(&corrupt_dir.path().join("activity.sqlite3"))?;
+    db.execute_batch(crate::store::vm::linux_test::DROP_V23)?;
     db.execute_batch(crate::store::vm::installed_linux::DROP_V22)?;
     db.execute_batch("CREATE TABLE installed_linux_vms(bad INTEGER);")?;
     db.pragma_update(None, "user_version", 21)?;
@@ -1686,5 +1689,67 @@ fn v21_upgrades_to_v22_idempotently_without_inventing_scope_and_keeps_v6_isolate
         )?,
         0
     );
+    Ok(())
+}
+
+#[test]
+fn v23_upgrades_v22_and_reopens_with_existing_writer_history() -> Result<()> {
+    let dir = private_temp();
+    let writer = ([1_u8; 32], [2_u8; 16], [3_u8; 32], 17_i64);
+    let store = VmStore::open(dir.path(), NOW)?;
+    store.transact(|db| {
+        db.execute_batch(linux_test::DROP_V23)?;
+        db.pragma_update(None, "user_version", 22)?;
+        db.execute(
+            "INSERT INTO linux_test_writer_v1 VALUES(1,?1,?2,?3,?4)",
+            params![writer.0, writer.1, writer.2, writer.3],
+        )?;
+        Ok(())
+    })?;
+    drop(store);
+
+    for _ in 0..2 {
+        let store = VmStore::open(dir.path(), NOW)?;
+        store.read_only(|db| {
+            assert_eq!(count(db, "PRAGMA user_version", [])?, i64::from(VM_SCHEMA_VERSION));
+            assert_eq!(count(db, "SELECT COUNT(*) FROM linux_test_grant_v1", [])?, 0);
+            assert_eq!(count(db, "SELECT COUNT(*) FROM pragma_foreign_key_check", [])?, 0);
+            assert_eq!(count(db, "SELECT COUNT(*) FROM pragma_table_list
+                WHERE name='linux_test_grant_v1' AND strict=1 AND wr=1", [])?, 1);
+            let actual = db.query_row(
+                "SELECT journal,boot_id,binding,epoch FROM linux_test_writer_v1",
+                [],
+                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+            )?;
+            assert_eq!(writer, actual);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn v23_failure_rolls_back_the_earlier_migration_in_the_same_upgrade() -> Result<()> {
+    let dir = private_temp();
+    let store = VmStore::open(dir.path(), NOW)?;
+    store.transact(|db| {
+        db.execute_batch(linux_test::DROP_V23)?;
+        db.execute_batch(installed_linux::DROP_V22)?;
+        db.execute_batch("CREATE TABLE linux_test_grant_v1 (unexpected INTEGER);")?;
+        db.pragma_update(None, "user_version", 21)?;
+        Ok(())
+    })?;
+    drop(store);
+
+    assert!(VmStore::open(dir.path(), NOW).is_err());
+    let db = open_sqlite(&dir.path().join("activity.sqlite3"))?;
+    assert_eq!(count(&db, "PRAGMA user_version", [])?, 21);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM sqlite_schema
+        WHERE name='installed_linux_enrollments'", [])?, 0);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM pragma_table_info('linux_test_grant_v1')
+        WHERE name='unexpected'", [])?, 1);
+    db.execute_batch(linux_test::DROP_V23)?;
+    drop(db);
+    VmStore::open(dir.path(), NOW)?;
     Ok(())
 }
