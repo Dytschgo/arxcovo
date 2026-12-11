@@ -156,6 +156,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --workspace --all-targets --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test authority fence tooling and compiler controls
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:TMP = Join-Path $env:RUNNER_TEMP 'arx-authority-fence'
+          $env:TEMP = $env:TMP
+          New-Item -ItemType Directory -Force -Path $env:TMP | Out-Null
+          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $HOME '.cargo' }
+          if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target' }
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B -m unittest discover -s tools/ci/authority-fence -p 'test_*.py'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Read-only macOS stock-directory observations
         if: runner.os == 'macOS'
         shell: pwsh
@@ -356,8 +369,6 @@ jobs:
         shell: pwsh
         run: |
           python -I -B scripts/check-bound-sqlite.py --check-loader-env
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -I -B -m unittest discover -s tools/ci/authority-fence -p 'test_*.py'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I -B tools/ci/authority-fence/check.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
