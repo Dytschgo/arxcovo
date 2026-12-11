@@ -731,7 +731,12 @@ A service restart or manual change to the unit state cannot clear the record.
 refusal yields no proof, activation or storage effect. Keep TEST closed and
 the charge held. With a resolved submission, retry transient observations
 within the existing deadlines. Persistent uncertainty takes the owner route
-above. Sweep every enrolled unit under the same manifest lock.
+above. Sweep every enrolled unit under the same manifest lock. For a failed
+writer with a committed authenticated V24 start outcome, count the unit as
+drained-inactive only when one fresh fixed `show` readback contains exactly
+one of each required field and reports `ActiveState=failed`, `MainPID=0`,
+empty `ControlGroup=`, explicitly empty `Job=` and `Restart=no`. Verify
+the enrolled identity and InvocationID as usual.
 
 | State at sweep | Required evidence and action | Outcome |
 |---|---|---|
@@ -739,8 +744,8 @@ above. Sweep every enrolled unit under the same manifest lock.
 | Submitter gone, V24 still pending after success, nonzero exit, kill, timeout or unknown status | Read the pending challenge. Even an empty job and an inactive or failed unit cannot attribute an outcome to it. | Refuse on this boot, including after a queued job finishes or is cancelled. Use owner recovery once the issuing call has ended. |
 | No submission, recorded pre-spawn refusal, or exited successfully with recorded `started` | Verify the V24 state for this exact attempt and acquire the lock. | Continue to job and unit checks. |
 | Job queued or running, any unit state | Add `Job` to the existing fixed `show` fields. Require exactly one explicitly empty `Job=` before admitting drainage. | Refuse while pending. Re-read after completion or cancellation. A missing, duplicate or ambiguous field refuses. |
-| No job, unit active, failed or inactive with a cgroup | Pin the validated enrolled cgroup and any reported MainPID by pidfd. Use the allowlisted `stop`, wait for any pinned process to exit, prove the held cgroup empty or removed, and re-read. | Continue only on the final inactive observation below. A lookup race requires a fresh observation. |
-| No job, unit failed, no PID, cgroup already removed | Verify explicit `failed`, zero MainPID and empty ControlGroup for the enrolled unit. Issue its bounded `stop` without opening an absent cgroup, then re-read. | Continue only if the final inactive observation succeeds. A failed stop or persistent failed state refuses. |
+| No job, unit active, failed or inactive with a cgroup | Pin the validated enrolled cgroup and any reported MainPID by pidfd. Use the allowlisted `stop`, wait for any pinned process to exit, prove the held cgroup empty or removed, and re-read. | For a failed unit, require the exact drained-inactive readback above. For an active or inactive unit, require the final inactive observation below. A lookup race requires a fresh observation. |
+| No job, unit failed, no PID, cgroup already removed | Issue the enrolled unit's bounded `stop` without opening an absent cgroup, then re-read. | Decide drainage solely from the fresh drained-inactive readback above. Any other readback on either failed-unit path keeps cleanup closed. Persistent refusal takes the owner route. |
 | No job, unit inactive, no PID or cgroup | Verify `inactive`, zero MainPID, empty ControlGroup and empty Job together. | Once every unit passes, require fresh authenticated resource reconciliation of leases, observers and writable references before issuing proof. |
 | Active without a cgroup, a PID without a validated cgroup, transitional, unknown or inconsistent state | No drain proof. Re-observe within the deadline. | Refuse unless a complete supported observation and drain follow. |
 
@@ -811,7 +816,7 @@ keeps TEST closed. All usage below is above the staged baseline.
 | `identified` after identity commit, before publication intent (`writer.rs:359-376`, `qualification.rs:307-313`) | Recorded identity, leaf absent. Anonymous usage falls to zero after drainage. | `InspectFlat` → `SyncFlatAbsence` on proven absence and zero usage. The recorded identity survives this cut. | Settle, then reopen. |
 | `linking` after publication intent, before the `active` commit (`writer.rs:378-410`) | Absent before link, or one matching named object if link succeeded before acknowledgment or DB commit. | `InspectFlat` → `SyncFlatAbsence` if absent and zero. If present and matched, commit removal intent, then `RemoveFlat(object)`. | Settle, then reopen. |
 | `active` before, during or after write (`writer.rs:394-423`, `qualification.rs:204-228,313-321`) | One matching named object, empty, partially written or fully charged. An absent leaf without removal intent is unexplained. | `InspectFlat` → `RemoveFlat(object)` only on matching identity and accounting with committed intent. Absent without intent refuses even at zero usage. | Settle the verified removal, then reopen. Otherwise retain charge and keep TEST closed. |
-| `active` at A/E. Crash at B's pending commit, spawn, submission, job completion or launch-outcome commit. | The held leaf is unchanged. The submitter, job and unit can be in any state in the start and unit sweep table above. | Apply every gate in that table. A pending B with its issuer gone requires owner recovery even if B exited. With a finished outcome and confirmed drainage, apply the A/E turnover row. | Retain the charge on refusal. Across a verified boot change use prior-boot recovery. |
+| `active` at A/E. Crash at B's pending commit, spawn, submission, job completion or launch-outcome commit. | The held leaf is unchanged. The submitter, job and unit can be in any state in the start and unit sweep table above. | Apply every gate in that table. A pending B with its issuer gone requires owner recovery even if B exited. If B exits nonzero after its authenticated start outcome commits, apply the failed-unit sweep. With a finished outcome and confirmed drainage, apply the A/E turnover row. | Retain the charge on refusal. Across a verified boot change use prior-boot recovery. |
 | `active` during deliberate turnover from helper A at E to B at E+1 | Same leaf and usage as the `active` row. B may survive or have exited. | Before E+1 commits, require the sweep proof for A/E, including drainage of any uncommitted B. From commit onward require B/E+1, even before bind delivery or after a lost acknowledgment. Then apply the `active` row. | Same settlement and refusal rules as `active`. |
 | Any held flat state during owner designation, after `recovering=1`, or after inspection but before effect authorization (`writer.rs:597-630`, `settlement.rs:163-226`) | The underlying allocation state and leaf still determine eligibility. Inspection alone changes neither. | Complete or recheck the owner pin and repeat `InspectFlat`. Apply only the branch for the observed state above. | Keep the charge and TEST closed until that branch settles. |
 | `linking` or `active`, removal intent committed, before unlink or between unlink, parent fsync, confirmation and receipt commit (`writer.rs:631-671`) | Matching leaf still present with one accounted object, or absent after unlink with zero usage. | Reinspect with `InspectFlat`. Present and matched → `RemoveFlat(object)` under the existing exact intent. Absent and zero → `SyncFlatAbsence`, including for `active`. | Settle once, then reopen. An absent leaf never authorizes another unlink. |
@@ -2140,11 +2145,18 @@ Step 3c-3 also requires these checks for the 2026-12-11 amendment:
 - **Resolved start, unit drainage.** With a recorded successful launch, cover
   queued, running and completed jobs, and reject missing or duplicate `Job`.
   Exercise active, failed and inactive units with and without a cgroup, a
-  stray PID, a disappearing cgroup and a transitional readback. For failed
-  with no PID or cgroup, verify only the enrolled `stop` and fresh `show`
-  readbacks are used to establish inactivity. Test both verified inactivity
-  and a persistently failed unit. Only verified drainage of every unit and
-  fresh resource reconciliation permit cleanup. On persistent refusal verify
+  stray PID, a disappearing cgroup and a transitional readback. Commit the
+  authenticated V24 start outcome, then make the writer exit nonzero and let
+  its cgroup be pruned. Under the manifest lock, issue the enrolled `stop`.
+  Return `ActiveState=failed`, `MainPID=0`, empty `ControlGroup=`, explicitly
+  empty `Job=` and `Restart=no` together on the fresh `show`. Require cleanup
+  on this boot once every unit passes, the resource peer confirms drainage,
+  and custody verifies the proof and cleanup-lease binding. Repeat with the
+  failed writer's cgroup still present at sweep entry and require proof that
+  the held cgroup emptied or was removed before the same readback. Vary one
+  final field at a time: a non-empty Job, nonzero MainPID, non-empty ControlGroup,
+  Restart other than `no`, another ActiveState, or a missing or duplicate
+  required field must each keep cleanup closed. On persistent refusal verify
   the owner route, intact charge and zero same-boot storage effects.
 - **P1 refusals and reopening.** Test every refusal in the table, including
   absent `active` without intent. A missing V24 writer pin, a bare fence
