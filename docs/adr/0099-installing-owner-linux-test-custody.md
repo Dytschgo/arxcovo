@@ -16,7 +16,7 @@ Amended by [ADR 0100](0100-linux-test-v1-composition-and-userspace-producers.md)
 > `owner_custody/native/*` stays unchanged, and
 > the authority-fence probes and census are extended. The service–actor route
 > gains bounded `Produce` and `Media` verbs for guest producers and media.
-> See ADR 0100 Decisions 2–4.
+> See ADR 0100 Decisions 2–4. [Amended by ADR 0101](0101-limited-root-service-handshake.md).
 
 ## Installed identity and trust
 
@@ -56,7 +56,7 @@ have `NoNewPrivs` set and use fair scheduling. Independently verify each of
 workload thread. The confined service inherits a nonempty bounding set and
 lacks the rights to empty it. Start the separate actor with an empty
 bounding set, zero ambient and supplementary rights and NNP from birth.
-The installing login must be able to open KVM in that context.
+The installing login must be able to open KVM in that context. [Amended by ADR 0101](0101-limited-root-service-handshake.md).
 
 An installed workload policy must stay effective across bootstrap and QEMU
 execs and worker threads. It prevents credential changes, elevation, scheduler

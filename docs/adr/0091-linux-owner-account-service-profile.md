@@ -4,7 +4,7 @@
 
 Status: Accepted. Owner decision 2026-12-03: Linux hosts, starting with `sentinel`, configure standalone `arxd` with the owner's existing non-root main login. No extra local service user is created. `arxcovo` is not created.
 
-The unit `packaging/linux/arxd.service` still starts `arxd service run` as root. It sets no `User=`, so the supervisor is UID 0. `require_service_identity()` accepts that process only when the effective user and group are both 0. The drop-in `packaging/linux/50-arxcovo-standard-rights.conf` confines it: `NoNewPrivileges=yes` (`PR_SET_NO_NEW_PRIVS`), `CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN`, `ProtectSystem=full`, `ProtectHome=yes`, and `PrivateTmp=yes`.
+The unit `packaging/linux/arxd.service` still starts `arxd service run` as root. It sets no `User=`, so the supervisor is UID 0. `require_service_identity()` accepts that process only when the effective user and group are both 0. The required profile for `packaging/linux/50-arxcovo-standard-rights.conf` includes `NoNewPrivileges=yes` (`PR_SET_NO_NEW_PRIVS`), `CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_SETPCAP`, `ProtectSystem=full`, `ProtectHome=yes`, and `PrivateTmp=yes`. The owner approved SETPCAP solely for the fixed B1 actor credential drop on 2026-12-11. [Amended by ADR 0101](0101-limited-root-service-handshake.md#s1-capability-custody-for-the-b1-launch).
 
 Refines [ADR 0009](0009-service-lifecycle-and-dedicated-execution.md) for one Linux profile. The Windows owner profile stays [ADR 0086](0086-windows-service-dashboard-and-owner-worker.md).
 
@@ -20,7 +20,7 @@ The owner does not want a separate build user on these hosts. The main login is 
 
 - `owner.identity` is the owner's numeric UID, written as a decimal string. It is at least 1000, it is not `0`, and it is not `u32::MAX`. `identity_valid` and `service_identity` still apply. The primary group is present, is not `0`, and is not `u32::MAX`.
 - `arxd service configure --owner-account <user>` resolves that login through the existing account resolver and stores it as `owner.identity`. The client may be that same account. On Linux, `sudo arxd service configure` runs as root, so configure does not compare a caller token. The resolver must report a local user: UID at least 1000, a primary group other than root or `u32::MAX`, a real shell (not empty, `nologin`, or `false`), and the same user in the protected local passwd file and in NSS.
-- The supervisor process stays root, under the unit and drop-in above. The owner's main login replaces a separate `arxcovo` build user as the configured owner, the client, and the future execution identity.
+- The supervisor process stays root, under the unit and drop-in above. The owner's main login replaces a separate `arxcovo` build user as the configured owner, the client, and the future execution identity. [Amended by ADR 0101](0101-limited-root-service-handshake.md).
 - Membership in `wheel` or `sudo` is allowed on that login. This profile does not refuse `administrative: true`. The drop-in is the boundary: `arxd` and any child cannot invoke `sudo` or gain root through setuid.
 - `rights` is `standard`. `granted_batch_right` is false. `cluster` is absent. `owner.vm_config` and `dashboard` stay Windows-only and are refused on Linux.
 - macOS still refuses the owner profile.
