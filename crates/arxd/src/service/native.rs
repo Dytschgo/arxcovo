@@ -14,6 +14,8 @@ mod os;
 #[cfg(target_os = "linux")]
 #[path = "native/linux_test_selection.rs"]
 mod linux_test_selection;
+#[cfg(target_os = "linux")]
+pub(crate) mod ordinary;
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use linux_test_selection::tests::ConfigFixture as LinuxTestConfigFixture;
 #[cfg(target_os = "linux")]

@@ -97,10 +97,14 @@ Record this result as **actor route not composed**, not as a pass.
 1. Stop and disable the actor unit.
 2. Remove it through the private U installer's attributable restore.
 3. Run `systemctl daemon-reload`.
-4. Read back:
-   - the unit is absent;
-   - `/run/arxcovo/installed` is absent after a service restart;
-   - the public files are unchanged.
+4. Verify the following after restart.
+
+   - The actor unit is absent.
+   - The D2-1 unit uses `service run --unit-abi=d2-1` and ordinary READY
+     returns with TEST closed.
+   - The manager preserves `/run/arxcovo/installed` if present, and any
+     disputed private socket retains its device and inode.
+   - The public files are unchanged.
 
 ## Unverified on real hardware (all steps)
 

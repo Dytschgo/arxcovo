@@ -39,6 +39,8 @@ fn service_address(value: &str) -> Result<bool> {
 }
 pub struct Listener {
     socket: UnixListener,
+    #[cfg(target_os = "linux")]
+    _activation: Option<std::fs::File>,
     path: PathBuf,
     dev: u64,
     ino: u64,
@@ -66,10 +68,35 @@ impl Listener {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+        #[cfg(target_os = "linux")]
+        let (socket, activation) = if service {
+            let (socket, pin) = crate::service::native::ordinary::publish()?;
+            (socket, Some(pin))
+        } else {
+            (UnixListener::bind(&endpoint.address)?, None)
+        };
+        #[cfg(not(target_os = "linux"))]
         let socket = UnixListener::bind(&endpoint.address)?;
+        Self::finish_bind(
+            endpoint,
+            service,
+            socket,
+            #[cfg(target_os = "linux")]
+            activation,
+        )
+    }
+
+    fn finish_bind(
+        endpoint: &Endpoint,
+        service: bool,
+        socket: UnixListener,
+        #[cfg(target_os = "linux")] activation: Option<std::fs::File>,
+    ) -> Result<Self> {
         let m = std::fs::symlink_metadata(&endpoint.address)?;
         let mut listener = Self {
             socket,
+            #[cfg(target_os = "linux")]
+            _activation: activation,
             path: endpoint.address.clone().into(),
             dev: m.dev(),
             ino: m.ino(),
@@ -90,6 +117,24 @@ impl Listener {
         Ok(listener)
     }
 }
+#[cfg(all(test, target_os = "linux"))]
+impl super::Listener {
+    pub(crate) fn activation_fixture(endpoint: &Endpoint, invocation: &str) -> Result<Self> {
+        let path = Path::new(&endpoint.address);
+        assert_eq!(path.file_name().unwrap(), "arxd.sock");
+        let parent = std::fs::File::open(path.parent().unwrap())?;
+        let (socket, pin) = crate::service::native::ordinary::publish_in(&parent, invocation)?;
+        Ok(Self {
+            // Fixture owner already owns the socket. No privileged chown.
+            inner: Listener::finish_bind(endpoint, false, socket, Some(pin))?,
+            pins: Vec::new(),
+            endpoint_failure: None,
+            linux_test_vm: None,
+            fixture_peer: None,
+        })
+    }
+}
+
 impl super::Acceptor for Listener {
     type Stream = UnixStream;
     async fn accept(&mut self) -> Result<Option<UnixStream>> {

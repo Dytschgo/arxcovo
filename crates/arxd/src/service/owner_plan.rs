@@ -1039,7 +1039,15 @@ mod tests {
                 .filter(|(k, _)| *k == "ExecStart")
                 .map(|(_, v)| *v)
                 .collect::<Vec<_>>(),
-            ["/usr/local/libexec/arxcovo/arxd service run"]
+            ["/usr/local/libexec/arxcovo/arxd service run --unit-abi=d2-1"]
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|(k, _)| *k == "ExecStopPost")
+                .map(|(_, v)| *v)
+                .collect::<Vec<_>>(),
+            ["/usr/local/libexec/arxcovo/arxd service stop-cleanup --unit-abi=d2-1"]
         );
         let dropin = std::str::from_utf8(DROPIN).unwrap();
         assert!(dropin.lines().any(|l| l == "NoNewPrivileges=yes"));

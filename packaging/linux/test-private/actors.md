@@ -12,7 +12,7 @@ This table describes the former separate actor unit.
 
 | Process | Started by | Identity | Entry |
 | --- | --- | --- | --- |
-| `arxd service run` | systemd `arxd.service` | root service | ordinary service |
+| `arxd service run --unit-abi=d2-1` | systemd `arxd.service` | root service | ordinary service |
 | `arxd linux-test-actor` | systemd `arxcovo-linux-test-actor.service` | installing owner (non-root) | `service::linux_test_private_entry` |
 | `arxd --linux-test-bootstrap` | the actor's qualifier/guest provider, by `execveat` of the held bootstrap asset | installing owner | `service::linux_test_private_entry` |
 

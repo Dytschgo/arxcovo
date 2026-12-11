@@ -6,7 +6,8 @@ StartLimitBurst=5
 [Service]
 Type=notify
 NotifyAccess=main
-ExecStart=/usr/local/libexec/arxcovo/arxd service run
+ExecStart=/usr/local/libexec/arxcovo/arxd service run --unit-abi=d2-1
+ExecStopPost=/usr/local/libexec/arxcovo/arxd service stop-cleanup --unit-abi=d2-1
 Restart=on-failure
 RestartSec=5s
 RestartPreventExitStatus=2 3 4 5 7 10

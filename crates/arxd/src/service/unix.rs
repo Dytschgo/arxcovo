@@ -110,7 +110,7 @@ pub fn run() -> ExitCode {
             Ok(rights) => rights,
             Err(error) => return super::application::category(error),
         };
-        bootstrap::run(rights)
+        bootstrap::run(rights, bootstrap::Kernel)
     }
     #[cfg(not(target_os = "linux"))]
     run_ordinary()

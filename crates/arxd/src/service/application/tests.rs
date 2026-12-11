@@ -77,6 +77,8 @@ type DeferredTestSelection = dyn Fn() -> Option<ValidatedLinuxTestVmEnrollment> 
 
 struct Injected {
     dir: PathBuf,
+    #[cfg(target_os = "linux")]
+    invocation: Option<&'static str>,
     endpoint: crate::local::Endpoint,
     events: Arc<Mutex<Vec<&'static str>>>,
     failure: Option<&'static str>,
@@ -248,6 +250,11 @@ impl Hooks for Injected {
         if self.linux_owner && self.linux_owner_hardware.is_none() && client != "1000" {
             return Err(ExitCode::Endpoint);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(invocation) = self.invocation {
+            return Listener::activation_fixture(&self.endpoint, invocation)
+                .map_err(|_| ExitCode::Endpoint);
+        }
         Listener::bind(&self.endpoint).map_err(|_| ExitCode::Endpoint)
     }
     fn linux_owner_backend(
@@ -324,6 +331,8 @@ fn injected(dir: &std::path::Path, failure: Option<&'static str>) -> Injected {
     };
     Injected {
         dir: dir.into(),
+        #[cfg(target_os = "linux")]
+        invocation: None,
         endpoint,
         events: std::sync::Arc::default(),
         failure,
@@ -569,7 +578,7 @@ async fn dashboard_profile_is_ready_only_with_both_endpoints_and_drains_on_stop(
 
 #[tokio::test]
 async fn owner_profile_preserves_read_views_and_audits_specific_execution_refusals() {
-    owner_profile_case(false).await;
+    Box::pin(owner_profile_case(false)).await;
 }
 
 /// ADR 0086 PR 5: with an owner VM config the service lists the forwarded VM
@@ -578,7 +587,7 @@ async fn owner_profile_preserves_read_views_and_audits_specific_execution_refusa
 /// activity stay served. No VM refusal adds a service activity row.
 #[tokio::test]
 async fn owner_profile_forwards_vm_tools_and_views_with_specific_refusals() {
-    owner_profile_case(true).await;
+    Box::pin(owner_profile_case(true)).await;
 }
 
 async fn owner_profile_case(vm: bool) {

@@ -27,7 +27,7 @@ const LAUNCH_BOUND: u64 = SERVICE_MASK | CapabilitySet::SETPCAP.bits();
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
-struct LiveProfile {
+pub(super) struct LiveProfile {
     sets: CapabilitySets,
     bounding: u64,
     ambient: u64,
@@ -35,16 +35,67 @@ struct LiveProfile {
     securebits: u32,
 }
 
+/// Only the kernel observations, credential writes and runtime boundary are
+/// replaceable by tests. Both paths use the same dispatch, clone and release.
+pub(super) trait Entry: Clone + Send + 'static {
+    type MainPin;
+    const BOUND: u64;
+    fn pin_main(&self) -> Result<(Pid, Self::MainPin)>;
+    fn profile(&self) -> Result<LiveProfile>;
+    fn set(&self, expected: CapabilitySets) -> Result<()>;
+    fn roster(&self) -> Result<Vec<Pid>>;
+    fn status(&self, tid: Pid) -> Result<String>;
+    fn release(&self, channel: &SyncSender<()>) -> Result<()> {
+        Ok(channel.send(())?)
+    }
+    fn enter(&self, rights: Rights) -> ExitCode;
+}
+
+#[derive(Clone)]
+pub(super) struct Kernel;
+
+impl Entry for Kernel {
+    type MainPin = std::os::fd::OwnedFd;
+    const BOUND: u64 = SERVICE_MASK;
+
+    fn pin_main(&self) -> Result<(Pid, Self::MainPin)> {
+        let main = gettid();
+        ensure!(
+            main == getpid(),
+            "service entry is not the original main thread"
+        );
+        Ok((main, pidfd_open(main, PidfdFlags::NONBLOCK)?))
+    }
+
+    fn profile(&self) -> Result<LiveProfile> {
+        read_profile()
+    }
+
+    fn set(&self, expected: CapabilitySets) -> Result<()> {
+        Ok(set_capabilities(None, expected)?)
+    }
+
+    fn roster(&self) -> Result<Vec<Pid>> {
+        roster(2)
+    }
+
+    fn status(&self, tid: Pid) -> Result<String> {
+        status(tid)
+    }
+
+    fn enter(&self, rights: Rights) -> ExitCode {
+        run_ordinary(rights)
+    }
+}
+
 /// Select from the kernel profile and require the protected inventory to agree.
-pub(super) fn run(inventory: Rights) -> ExitCode {
-    let Ok(live) = read_profile() else {
+pub(super) fn run<E: Entry>(inventory: Rights, entry: E) -> ExitCode {
+    let Ok(live) = entry.profile() else {
         return ExitCode::Layout;
     };
-    dispatch_checked(inventory, live, SERVICE_MASK, |rights| match rights {
-        Rights::Standard => {
-            handoff(live.bounding, || run_ordinary(Rights::Standard)).unwrap_or(ExitCode::Layout)
-        }
-        Rights::Admin => run_ordinary(Rights::Admin),
+    dispatch_checked(inventory, live, E::BOUND, |rights| match rights {
+        Rights::Standard => handoff(live.bounding, entry).unwrap_or(ExitCode::Layout),
+        Rights::Admin => entry.enter(Rights::Admin),
     })
 }
 
@@ -76,30 +127,26 @@ fn dispatch_checked(
     }
 }
 
-fn handoff(bound: u64, ordinary: impl FnOnce() -> ExitCode + Send + 'static) -> Result<ExitCode> {
+fn handoff(bound: u64, entry: impl Entry) -> Result<ExitCode> {
     let by = Instant::now() + TIMEOUT;
-    let main = gettid();
-    ensure!(
-        main == getpid(),
-        "service entry is not the original main thread"
-    );
-    let _main = pidfd_open(main, PidfdFlags::NONBLOCK)?;
+    let (main, _main) = entry.pin_main()?;
     prepare_main(
         main,
         bound,
-        || roster(2),
-        read_profile,
-        |expected| Ok(set_capabilities(None, expected)?),
+        || entry.roster(),
+        || entry.profile(),
+        |expected| entry.set(expected),
     )?;
-    let initial = status(main)?;
+    let initial = entry.status(main)?;
     ensure!(
-        supervisor_status(&initial),
+        serving_status(&initial, bound),
         "main thread service credentials"
     );
     let groups = exactly(&initial, "Groups:").context("missing service supplementary groups")?;
 
     let (ack, checked) = sync_channel(1);
     let (release, admitted) = sync_channel(1);
+    let worker = entry.clone();
     let thread = std::thread::Builder::new()
         .name("arxd-ordinary".into())
         .spawn(move || {
@@ -107,21 +154,26 @@ fn handoff(bound: u64, ordinary: impl FnOnce() -> ExitCode + Send + 'static) -> 
                 &ack,
                 &admitted,
                 || {
-                    strip_setpcap(bound, read_profile, |expected| {
-                        Ok(set_capabilities(None, expected)?)
-                    })?;
+                    strip_setpcap(bound, || worker.profile(), |expected| worker.set(expected))?;
                     Ok(gettid())
                 },
-                ordinary,
+                || worker.enter(Rights::Standard),
             )
         })?;
     let first = checked.recv_timeout(by.saturating_duration_since(Instant::now()))??;
-    let before = verified_handoff_roster(main, first, || roster(2), status, groups)?;
+    let before = verified_handoff_roster(
+        main,
+        first,
+        || entry.roster(),
+        |tid| entry.status(tid),
+        groups,
+        bound,
+    )?;
     ensure!(
-        roster(2)? == before && Instant::now() < by,
+        entry.roster()? == before && Instant::now() < by,
         "ordinary handoff expired or changed"
     );
-    release.send(())?;
+    entry.release(&release)?;
     thread
         .join()
         .map_err(|_| anyhow::anyhow!("ordinary service thread failed"))
@@ -133,6 +185,7 @@ fn verified_handoff_roster(
     observe: impl FnOnce() -> Result<Vec<Pid>>,
     read_status: impl Fn(Pid) -> Result<String>,
     groups: &str,
+    bound: u64,
 ) -> Result<Vec<Pid>> {
     let mut expected = [main, first];
     expected.sort_unstable_by_key(|tid| tid.as_raw_pid());
@@ -144,7 +197,7 @@ fn verified_handoff_roster(
     for tid in expected {
         let status = read_status(tid)?;
         ensure!(
-            supervisor_status(&status) && exactly(&status, "Groups:") == Some(groups),
+            serving_status(&status, bound) && exactly(&status, "Groups:") == Some(groups),
             "ordinary service credentials"
         );
     }
@@ -341,12 +394,15 @@ fn strip_setpcap(
 
 /// Closed activation profile. An ordinary or closed main TID has lost P8.
 pub(crate) fn supervisor_status(status: &str) -> bool {
+    serving_status(status, SERVICE_MASK)
+}
+
+fn serving_status(status: &str, bound: u64) -> bool {
     let fields = [
         ("Uid:", "0\t0\t0\t0"),
         ("Gid:", "0\t0\t0\t0"),
         ("NoNewPrivs:", "1"),
         ("CapInh:", "0000000000000000"),
-        ("CapBnd:", "00000000000000c1"),
         ("CapAmb:", "0000000000000000"),
     ];
     if !fields
@@ -364,6 +420,9 @@ pub(crate) fn supervisor_status(status: &str) -> bool {
         .then(|| u64::from_str_radix(raw, 16).ok())
         .flatten()
     };
+    if mask("CapBnd:") != Some(bound) {
+        return false;
+    }
     match (mask("CapPrm:"), mask("CapEff:")) {
         (Some(permitted), Some(effective)) => {
             permitted & !ORDINARY_MASK == 0 && effective & !permitted == 0
@@ -463,29 +522,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mixed_profile_refuses_both_upgrade_directions_and_interrupted_restart() {
-        for (from, to) in [(SERVICE_MASK, LAUNCH_BOUND), (LAUNCH_BOUND, SERVICE_MASK)] {
-            // A new unit may be loaded before the binary is replaced, or the
-            // binary may be replaced before systemd reloads the unit.
-            for (binary, unit) in [(from, to), (to, from)] {
-                for _restart in 0..2 {
-                    for inventory in [Rights::Standard, Rights::Admin] {
-                        assert_eq!(
-                            dispatch_checked(inventory, live_standard(unit), binary, |_| {
-                                panic!("runtime entered during mixed installation")
-                            }),
-                            ExitCode::Layout
-                        );
-                    }
-                }
-            }
-            assert_eq!(
-                dispatch_checked(Rights::Standard, live_standard(to), to, |_| ExitCode::Clean),
-                ExitCode::Clean
-            );
-        }
-    }
+    mod restart;
 
     #[test]
     fn nonzero_securebits_refuse_both_entries_and_standard_readback() {
@@ -567,6 +604,7 @@ mod tests {
                 || Ok(vec![main, first]),
                 |_| Ok(CLOSED_STATUS.into()),
                 "",
+                SERVICE_MASK,
             )
             .unwrap(),
             [main, first]
@@ -578,6 +616,7 @@ mod tests {
                 || Ok(vec![main, foreign]),
                 |_| Ok(CLOSED_STATUS.into()),
                 "",
+                SERVICE_MASK,
             )
             .is_err()
         );

@@ -384,6 +384,47 @@ fn dispatch(
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) const UNIT_ABI: Option<&str> = Some("--unit-abi=d2-1");
+#[cfg(not(target_os = "linux"))]
+const UNIT_ABI: Option<&str> = None;
+
+/// The entire reserved service prefix is synchronous, including ABI rejection.
+#[must_use]
+pub fn service_entry(args: &[OsString]) -> i32 {
+    route_service(args, UNIT_ABI, super::run)
+}
+
+pub(super) fn route_service(
+    args: &[OsString],
+    abi: Option<&str>,
+    run: impl FnOnce() -> super::ExitCode,
+) -> i32 {
+    #[cfg(target_os = "linux")]
+    if let ([prefix, verb, tag], Some(expected)) = (args, abi)
+        && prefix == "service"
+        && verb == "stop-cleanup"
+        && tag == expected
+    {
+        return super::native::ordinary::stop_cleanup() as i32;
+    }
+    let matched = match (args, abi) {
+        ([prefix, verb], None) => prefix == "service" && verb == "run",
+        ([prefix, verb, tag], Some(expected)) => {
+            prefix == "service" && verb == "run" && tag == expected
+        }
+        _ => false,
+    };
+    if !matched {
+        return main(args);
+    }
+    let code = run();
+    if code != super::ExitCode::Clean {
+        eprintln!("arxd: {}", code.category());
+    }
+    code as i32
+}
+
 /// Called only for reserved prefixes, before the foreground Tokio runtime.
 ///
 /// # Panics
