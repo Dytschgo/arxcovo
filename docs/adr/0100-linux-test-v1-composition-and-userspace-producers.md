@@ -923,7 +923,7 @@ cgroup and `INVOCATION_ID`, then publish `owner-enrollment.v1` and send
 `GrantRegistry::new(session.epoch())` and the heartbeat. The runtime takes its
 grant registry and the clock-failure hook
 (`service/linux_test_installed/runtime.rs:454-461`) only after `bind_route`
-returns.
+returns. [Amended by ADR 0101](0101-limited-root-service-handshake.md).
 
 **P3, ledger (before any service).** Still inside `bind_route`, immediately
 after `accept()`:
@@ -960,7 +960,7 @@ Its body is `Self::attest(&service::ServiceScopeProbe::new(session)?)`.
 `vm/linux_test_admission/owner_custody/service.rs`. It is the only new
 `ScopeWitness` implementation, and it contains no `attest(` call and no
 `impl InstalledOwnerScope`. `vm/linux_test_admission/owner_custody/native/*`
-stays unchanged. The only caller of `attest_accepted` is `ServiceLedger::attested`.
+stays unchanged. The only caller of `attest_accepted` is `ServiceLedger::attested`. [Amended by ADR 0101](0101-limited-root-service-handshake.md).
 
 `ActorSession` (`service/linux_test_installed/session.rs:52`) is the only
 input. Only `ActorRoute::accept` builds one (`assemble` is `pub(super)`). The
@@ -973,7 +973,7 @@ session gains these *new* `pub(crate)` read-only borrow accessors:
 - `installed_root()`: an installed-root directory descriptor that
   `ActorRoute::bind` opens (*new*; today the route keeps only `root: PathBuf`).
 - `enrollment_record()`: the exact `[u8; ENROLLMENT_LEN]` bytes that
-  `publish_enrollment` wrote.
+  `publish_enrollment` wrote. [Amended by ADR 0101](0101-limited-root-service-handshake.md).
 - `enrolled()`: the installation and principal sent in `Enrolled`.
 
 No `ScopeIdentity`, field value or path crosses the call.
@@ -981,12 +981,12 @@ No `ScopeIdentity`, field value or path crosses the call.
 **Construction rule.** `InstalledOwnerScope` is built only from:
 
 - (a) the service's own immutable `owner-enrollment.v1`;
-- (b) a live kernel `SO_PEERCRED` check on the accepted actor socket.
+- (b) a live kernel `SO_PEERCRED` check on the accepted actor socket. [Amended by ADR 0101](0101-limited-root-service-handshake.md).
 
 The caller supplies no trust. `ServiceScopeProbe`'s `ScopeWitness` methods work
 as follows.
 
-`enrollment()` re-reads `owner-enrollment.v1` through `installed_root()`. The
+`enrollment()` re-reads `owner-enrollment.v1` through `installed_root()`. [Amended by ADR 0101](0101-limited-root-service-handshake.md). The
 file must be a regular, single-link, mode-0400 file of exactly 364 bytes,
 owned by the service UID, and opened with `O_NOFOLLOW`. Its bytes must equal
 `enrollment_record()`. It decodes with the same field mapping the actor issuer
@@ -1049,7 +1049,7 @@ another installation or principal.
 After building the identity, the probe re-runs `socket_peercred(peer_fd())`
 and the liveness check on the same original accept-time `pidfd()`. It never
 opens a fresh pidfd, because a fresh one could name a recycled pid. Any change
-between the two samples is `Refusal::Binding`.
+between the two samples is `Refusal::Binding`. [Amended by ADR 0101](0101-limited-root-service-handshake.md).
 
 `attest` already requires `expected == observed && expected.valid()`. That
 rejects zero IDs, equal service and actor invocations or processes, a zero
@@ -1806,4 +1806,4 @@ and fences only. Every Linux ioctl, quota, mount, trim-timer, socket and KVM
 path, and the first VM boot, stay **unverified on real hardware** until
 Sentinel runs them under the owner's authorization. Risk R1 is resolved by
 owner decision R1-B. Sentinel must still confirm the `exclusive_operation`
-values and `MIN_EXCLOP_KERNEL` before TEST opens.
+values and `MIN_EXCLOP_KERNEL` before TEST opens. [Amended by ADR 0101](0101-limited-root-service-handshake.md).

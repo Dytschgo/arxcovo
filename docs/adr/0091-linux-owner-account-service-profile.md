@@ -20,7 +20,7 @@ The owner does not want a separate build user on these hosts. The main login is 
 
 - `owner.identity` is the owner's numeric UID, written as a decimal string. It is at least 1000, it is not `0`, and it is not `u32::MAX`. `identity_valid` and `service_identity` still apply. The primary group is present, is not `0`, and is not `u32::MAX`.
 - `arxd service configure --owner-account <user>` resolves that login through the existing account resolver and stores it as `owner.identity`. The client may be that same account. On Linux, `sudo arxd service configure` runs as root, so configure does not compare a caller token. The resolver must report a local user: UID at least 1000, a primary group other than root or `u32::MAX`, a real shell (not empty, `nologin`, or `false`), and the same user in the protected local passwd file and in NSS.
-- The supervisor process stays root, under the unit and drop-in above. The owner's main login replaces a separate `arxcovo` build user as the configured owner, the client, and the future execution identity.
+- The supervisor process stays root, under the unit and drop-in above. The owner's main login replaces a separate `arxcovo` build user as the configured owner, the client, and the future execution identity. [Amended by ADR 0101](0101-limited-root-service-handshake.md).
 - Membership in `wheel` or `sudo` is allowed on that login. This profile does not refuse `administrative: true`. The drop-in is the boundary: `arxd` and any child cannot invoke `sudo` or gain root through setuid.
 - `rights` is `standard`. `granted_batch_right` is false. `cluster` is absent. `owner.vm_config` and `dashboard` stay Windows-only and are refused on Linux.
 - macOS still refuses the owner profile.

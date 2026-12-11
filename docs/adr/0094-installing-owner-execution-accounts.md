@@ -49,7 +49,7 @@ An owner who changes profiles follows the existing reconfiguration procedure.
   workspace, execution rights and process-tree containment through the installed
   route. The owner may belong to `wheel` or `sudo`. Qualification must show
   `NoNewPrivileges` effective in the actual installed child and confirm that
-  workload-side `sudo` and set-ID programs cannot elevate.
+  workload-side `sudo` and set-ID programs cannot elevate. [Amended by ADR 0101](0101-limited-root-service-handshake.md).
 - macOS owner execution requires its own implementation and containment review.
   This decision changes the account requirement for that work. It establishes
   no macOS executor availability.
@@ -60,7 +60,7 @@ consequence of this choice. The installed service keeps state and credentials
 in their existing protected locations, authenticates the local client, bounds
 requests and output, verifies execution identity, and confirms cleanup. A
 missing or mismatched owner, forbidden token or unconfirmed confinement leaves
-execution unavailable. A service identity cannot substitute for the owner.
+execution unavailable. A service identity cannot substitute for the owner. [Amended by ADR 0101](0101-limited-root-service-handshake.md).
 
 Root and elevated workload refusals stay in force. Install and other privileged
 maintenance follow the existing owner procedures. Sentinel continues to use
