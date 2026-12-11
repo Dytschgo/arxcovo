@@ -73,7 +73,7 @@ impl Writer {
         self.serve_interruptible(by, |work, fds, until| effect(work, fds, until).map(Some))
     }
 
-    fn serve_interruptible(
+    pub(in super::super) fn serve_interruptible(
         self,
         by: Instant,
         mut effect: impl FnMut(Work, Vec<OwnedFd>, Instant) -> Result<Option<Reply>>,

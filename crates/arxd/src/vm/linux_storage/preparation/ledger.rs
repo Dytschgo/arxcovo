@@ -855,10 +855,11 @@ pub(in crate::vm::linux_storage) fn next_disposal_checkpoint(
     let checkpoint = record
         .checkpoints()
         .filter_map(|(checkpoint, _)| disposal_step(checkpoint))
-        .find(|step| {
+        .filter(|step| {
             let code = encode_progress(*step);
             code >= progress && acknowledged.is_none_or(|previous| code > previous)
-        });
+        })
+        .min_by_key(|step| encode_progress(*step));
     // A durable watermark names the exact checkpoint authorized before an
     // interrupted exchange. It cannot jump a missing or unknown member.
     if progress > 0 && acknowledged.is_none() {

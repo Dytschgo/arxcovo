@@ -95,7 +95,12 @@ impl Custody<'_> {
                         let _ = done.send(result);
                     }
                     Request::Settle(offline, done) => {
-                        let _ = done.try_send(self.settle(&mut session, offline, call.by));
+                        let result = self.settle(&mut session, offline, call.by);
+                        // The sweep may report retention after fencing its writer. Drain
+                        // after settle has released the store and admission guards.
+                        let retired = self.retire_failed_writer();
+                        let _ = done.try_send(result);
+                        retired?;
                     }
                     Request::Restart(done) => {
                         // Step 3d owns authenticated restart-media FD transfer and drainage.
@@ -105,8 +110,21 @@ impl Custody<'_> {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
-            self.slot.validate(WriterLink::check)?;
+            if !self.slot.is_vacant() {
+                self.slot.validate(WriterLink::check)?;
+            }
         }
+    }
+
+    fn retire_failed_writer(&mut self) -> Result<()> {
+        if !self.slot.is_vacant() && self.slot.validate(WriterLink::check).is_err() {
+            self.published.set(None)?;
+            self.slot.retire(|link| {
+                self.manager
+                    .drain(link, Instant::now() + super::super::TIMEOUT)
+            })?;
+        }
+        Ok(())
     }
 
     fn settle(
@@ -120,7 +138,7 @@ impl Custody<'_> {
         let _admission = self.store.storage_admission()?;
         let journal = session.binding.journal;
         if let Some(target) = settlement::target(self.store, scope, offline, journal)?
-            && session.target != target
+            && (session.target != target || self.slot.is_vacant())
         {
             self.store.read_only(|db| {
                 session.binding.check(db)?;
@@ -218,17 +236,18 @@ impl Custody<'_> {
             Purpose::Prepare { .. } => Selection::Held,
         };
         let _admission = self.store.storage_admission()?;
+        let needs_activation = session.target != target || self.slot.is_vacant();
         self.store.read_only(|db| {
             session.binding.check(db)?;
             ensure!(Instant::now() < by, UNCONFIRMED);
             selection.check(db, session.binding.journal, self.probe, target)?;
-            if session.target != target || matches!(selection, Selection::PlannedProbe) {
+            if needs_activation || matches!(selection, Selection::PlannedProbe) {
                 no_open_attempt(db)?;
             }
             Ok(())
         })?;
         let result = (|| {
-            if session.target != target {
+            if needs_activation {
                 let grant;
                 let edge = match purpose {
                     Purpose::Probe => None,
@@ -277,12 +296,8 @@ impl Custody<'_> {
                 }
             })
         })();
-        if result.is_err() && self.slot.validate(WriterLink::check).is_err() {
-            self.published.set(None)?;
-            self.slot.retire(|link| {
-                self.manager
-                    .drain(link, Instant::now() + super::super::TIMEOUT)
-            })?;
+        if result.is_err() {
+            self.retire_failed_writer()?;
         }
         result
     }

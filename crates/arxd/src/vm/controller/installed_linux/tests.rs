@@ -325,8 +325,19 @@ impl Setup {
         claim_id: Id,
         key: u8,
     ) -> Result<InstalledCreatePlan> {
+        self.create_and_publish_with_writer(vm_id, claim_id, key, FIXTURE_WRITER)
+    }
+
+    pub(in crate::vm) fn create_and_publish_with_writer(
+        &self,
+        vm_id: Id,
+        claim_id: Id,
+        key: u8,
+        writer: StorageWriterCustody,
+    ) -> Result<InstalledCreatePlan> {
         let (c, sc) = (&self.ctrl, &self.scope);
-        let (req, storage) = self.new_req(vm_id, claim_id, key, 2001);
+        let req = self.request(vm_id, key);
+        let storage = fixture_storage(writer, claim_id, key, 2001);
         let admit = || c.installed_admit_create(sc, &req, &storage, |_| Ok(()));
         let InstalledCreateAdmission::Fresh(plan) = admit()?.expect("admit") else {
             anyhow::bail!("fresh create");
