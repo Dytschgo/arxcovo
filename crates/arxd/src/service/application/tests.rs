@@ -88,6 +88,8 @@ struct Injected {
     owner_vm: bool,
     local_frames: FramePolicy,
     linux_test_enrollment: Option<(u32, u32)>,
+    #[cfg(target_os = "linux")]
+    deferred_test_read: Option<Arc<dyn Fn() + Send + Sync>>,
     linux_test_peer: Option<(u32, u32)>,
     linux_test_effects: Option<Arc<dyn InstalledTestEffects>>,
     linux_test_lazy_effects: Option<Arc<dyn InstalledTestEffects>>,
@@ -130,6 +132,15 @@ impl Hooks for Injected {
             crate::service::linux_test_vm_enrollment::tests::active_for_peer(uid, gid)
         });
         Ok((layout, config, enrollment))
+    }
+    #[cfg(target_os = "linux")]
+    fn deferred_linux_test_selection(
+        &self,
+        _: &Layout,
+        _: &ServiceConfig,
+    ) -> Option<Result<Option<ValidatedLinuxTestVmEnrollment>, ExitCode>> {
+        self.deferred_test_read.as_ref()?();
+        Some(Ok(None))
     }
     fn bind_linux_test(
         &self,
@@ -322,6 +333,8 @@ fn injected(dir: &std::path::Path, failure: Option<&'static str>) -> Injected {
         owner_vm: false,
         local_frames: FramePolicy::Opaque,
         linux_test_enrollment: None,
+        #[cfg(target_os = "linux")]
+        deferred_test_read: None,
         linux_test_peer: None,
         linux_test_effects: None,
         linux_test_lazy_effects: None,

@@ -234,7 +234,14 @@ impl InstalledTestRuntime {
             // concurrent drain can now take the one revoke.
             let _revoke = self.release.grants.take_revoke();
             anyhow::ensure!(self.release.grants.revoke_taken(), UNCONFIRMED);
-            joined.unwrap_or_else(|_| Err(anyhow!(UNCONFIRMED)))
+            joined.unwrap_or_else(|_| Err(anyhow!(UNCONFIRMED)))?;
+            let effects = self.effects.clone();
+            timeout_at(
+                by,
+                tokio::task::spawn_blocking(move || effects.retire_route()),
+            )
+            .await
+            .map_err(|_| anyhow!(UNCONFIRMED))??
         }
     }
 }

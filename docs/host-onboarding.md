@@ -687,7 +687,7 @@ sets `DelegateSubgroup=supervisor`, which needs systemd 254 or newer
 `packaging/linux/50-arxcovo-standard-rights.conf`, installed at
 `/etc/systemd/system/arxd.service.d/50-arxcovo-standard-rights.conf`. ADR 0080
 keeps that capability set for the installed cluster worker:
-`CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN`.
+`CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_SETPCAP`.
 
 `arxd` does not parse `systemctl --version`. Its manager query is
 `systemctl show --property=LoadState,ActiveState,FragmentPath,DropInPaths arxd.service`
@@ -764,7 +764,7 @@ path prints `arxd: service-layout` (exit 7) before the manager query.
 **Capability line, after install.**
 
 - Command: `grep -F 'CapabilityBoundingSet=' /etc/systemd/system/arxd.service.d/50-arxcovo-standard-rights.conf`
-- Expected: `CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN`
+- Expected: `CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_SETPCAP`
 - If wrong: the opened drop-in bytes differ from `owner_plan::DROPIN`, so
   the owner command prints `arxd: service-foreign-registration` (exit 1).
   A missing drop-in file is the absent-file case above, not this byte check.

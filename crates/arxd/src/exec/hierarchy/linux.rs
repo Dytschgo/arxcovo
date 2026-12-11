@@ -750,7 +750,9 @@ mod tests {
         }
         let fs = LinuxFs::system();
         let status = fs.proc_status().unwrap();
-        if parse::hardening(&status.bytes) == parse::Hardening::Standard {
+        if parse::hardening(&status.bytes, parse::R4Profile::InstalledService)
+            == parse::Hardening::Standard
+        {
             eprintln!("SKIP L8: unexpected Standard hardening");
             return;
         }

@@ -112,7 +112,12 @@ impl InstalledTestEffects for NativeDormantEffects {
         self.record_phase("store")
     }
 
-    fn bind_route(&self, _: &VmController<InstalledClock>, _: &InstalledScope) -> Result<()> {
+    fn bind_route(
+        &self,
+        _: &VmController<InstalledClock>,
+        _: &InstalledScope,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
         self.record_phase("route")
     }
 

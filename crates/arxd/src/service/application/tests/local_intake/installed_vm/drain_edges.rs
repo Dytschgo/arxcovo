@@ -380,3 +380,38 @@ async fn pristine_absent_and_disabled_do_no_test_io() {
         assert!(!dir.path().join("linux-test").exists());
     }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ordinary_tools_serve_while_post_ready_test_selection_is_blocked() {
+    let dir = private_temp();
+    let mut hooks = injected(dir.path(), None);
+    hooks.linux_owner = true;
+    let entered = Arc::new(Notify::new());
+    let (release, wait) = std::sync::mpsc::sync_channel(1);
+    let wait = std::sync::Mutex::new(wait);
+    hooks.deferred_test_read = Some(Arc::new({
+        let entered = entered.clone();
+        move || {
+            entered.notify_one();
+            wait.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }
+    }));
+    let path = dir.path().to_path_buf();
+    let (code, _) = run_service(hooks, move |endpoint, request| async move {
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
+            .await
+            .unwrap();
+        let mut conn = connect(&endpoint).await;
+        let hosts = exchange(&mut conn, call("list_hosts", &json!({}))).await;
+        assert!(hosts["result"].is_object(), "{hosts}");
+        assert!(!path.join("linux-test").exists());
+        release.send(()).unwrap();
+        request.cancel();
+    })
+    .await;
+    assert_eq!(code, ExitCode::Clean);
+}

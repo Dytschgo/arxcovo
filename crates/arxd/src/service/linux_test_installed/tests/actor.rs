@@ -55,6 +55,7 @@ fn actor_status_accepts_only_the_unit_profile_of_a_non_root_owner() {
         ("CapEff", "0000000000000400"),
         ("CapPrm", "0000000000000001"),
         ("CapBnd", "000001ffffffffff"),
+        ("CapBnd", "0000000000000100"),
         ("CapAmb", "0000000000002000"),
         ("CapInh", "00"),
     ] {
@@ -240,10 +241,9 @@ fn forged_actor_peer_mints_nothing() {
     any(target_env = "gnu", target_env = "musl")
 ))]
 mod native_tests {
-    use super::super::native::{entry, prepare_installed_root, publish_enrollment, serve_on};
+    use super::super::native::{OWNER_RUNTIME, entry, serve_on};
     use super::*;
     use crate::service::linux_test_installed::protocol::{Verb, read_frame};
-    use std::os::unix::fs::MetadataExt;
     use std::{io::Read as _, io::Write as _, os::unix::net::UnixStream};
 
     #[test]
@@ -256,37 +256,6 @@ mod native_tests {
         assert_eq!(entry(&os(&["linux-test-actor"])), EXIT_REFUSED);
     }
 
-    #[test]
-    fn installed_root_layout_and_atomic_record_publication() {
-        let tmp = tempfile::tempdir().unwrap();
-        let owner = (
-            rustix::process::geteuid().as_raw(),
-            rustix::process::getegid().as_raw(),
-        );
-        let root = prepare_installed_root(tmp.path(), owner).unwrap();
-        let mode = |p: &std::path::Path| std::fs::symlink_metadata(p).unwrap().mode() & 0o7777;
-        assert_eq!(mode(&root), 0o755);
-        assert_eq!(mode(&root.join("runtime")), 0o700);
-        assert_eq!(prepare_installed_root(tmp.path(), owner).unwrap(), root);
-        let first = record().encode().unwrap();
-        publish_enrollment(&root, &first).unwrap();
-        let mut second = record();
-        second.policy_generation = 8;
-        let second = second.encode().unwrap();
-        publish_enrollment(&root, &second).unwrap();
-        let path = root.join(ENROLLMENT_FILE);
-        let meta = std::fs::symlink_metadata(&path).unwrap();
-        assert_eq!(
-            (meta.mode() & 0o7777, meta.nlink(), meta.len()),
-            (0o400, 1, 364)
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), second);
-        assert!(!root.join(".owner-enrollment.v1.tmp").exists());
-        let link = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(tmp.path(), link.path().join("installed")).unwrap();
-        assert!(prepare_installed_root(link.path(), owner).is_err());
-    }
-
     /// F-3b N8: the actor reads and writes nothing unless the service end of its socket has
     /// the expected `SO_PEERCRED` uid (root in production; injected here so the check runs
     /// unprivileged against a real kernel socket pair).
@@ -296,9 +265,13 @@ mod native_tests {
         let invocation = [7; 16];
         let (actor_end, mut service_end) = UnixStream::pair().unwrap();
         let worker = std::thread::spawn(move || {
-            serve_on(actor_end, invocation, me, || {
-                anyhow::bail!("no authority channel")
-            })
+            serve_on(
+                actor_end,
+                invocation,
+                me,
+                std::path::Path::new(OWNER_RUNTIME),
+                || anyhow::bail!("no authority channel"),
+            )
         });
         let mut pre = [0u8; PREAMBLE];
         pre[..16].fill(1);
@@ -312,9 +285,13 @@ mod native_tests {
         worker.join().unwrap().unwrap();
 
         let (actor_end, mut service_end) = UnixStream::pair().unwrap();
-        let refused = serve_on(actor_end, invocation, me.wrapping_add(1), || {
-            anyhow::bail!("no authority channel")
-        });
+        let refused = serve_on(
+            actor_end,
+            invocation,
+            me.wrapping_add(1),
+            std::path::Path::new(OWNER_RUNTIME),
+            || anyhow::bail!("no authority channel"),
+        );
         assert!(refused.is_err());
         let mut rest = Vec::new();
         service_end
@@ -380,11 +357,17 @@ mod native_tests {
             let (control, mut control_far) = UnixStream::pair().unwrap();
             let mut lanes = vec![control, authority];
             let worker = std::thread::spawn(move || {
-                serve_on(actor_end, [7; 16], me, move || {
-                    lanes
-                        .pop()
-                        .ok_or_else(|| anyhow::anyhow!("a third connection"))
-                })
+                serve_on(
+                    actor_end,
+                    [7; 16],
+                    me,
+                    std::path::Path::new(OWNER_RUNTIME),
+                    move || {
+                        lanes
+                            .pop()
+                            .ok_or_else(|| anyhow::anyhow!("a third connection"))
+                    },
+                )
             });
             enroll(&mut service_end, preamble(1), &body);
             if lane_body.is_empty() {

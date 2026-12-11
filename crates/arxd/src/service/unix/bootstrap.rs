@@ -1,0 +1,334 @@
+//! The standard service creates its ordinary runtime from a stripped thread.
+#![forbid(unsafe_code)]
+
+use super::{ExitCode, run_ordinary};
+use crate::service::config::Rights;
+use anyhow::{Context, Result, ensure};
+use rustix::{
+    fs::{PROC_SUPER_MAGIC, fstatfs},
+    io::Errno,
+    process::{Pid, PidfdFlags, getpid, pidfd_open},
+    thread::{
+        CapabilitySet, CapabilitySets, capabilities, capability_is_in_ambient_set,
+        capability_is_in_bounding_set, gettid, no_new_privs, set_capabilities,
+    },
+};
+use std::{
+    fs::{File, read_dir},
+    io::Read,
+    sync::mpsc::{Receiver, SyncSender, sync_channel},
+    time::{Duration, Instant},
+};
+
+pub(crate) const ORDINARY_MASK: u64 = 0xc1;
+pub(crate) const SERVICE_MASK: u64 = 0x1c1;
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Stock service has no B1 launcher. Close its SETPCAP slot before cloning.
+pub(super) fn run() -> ExitCode {
+    handoff(|| run_ordinary(Rights::Standard)).unwrap_or(ExitCode::Layout)
+}
+
+fn handoff(ordinary: impl FnOnce() -> ExitCode + Send + 'static) -> Result<ExitCode> {
+    let by = Instant::now() + TIMEOUT;
+    let main = gettid();
+    ensure!(
+        main == getpid() && roster(2)? == [main],
+        "initial service roster"
+    );
+    let _main = pidfd_open(main, PidfdFlags::NONBLOCK)?;
+    let inherited = current()?;
+    let initial = status(main)?;
+    let groups = exactly(&initial, "Groups:").context("missing service supplementary groups")?;
+    ensure!(
+        inherited.permitted.contains(CapabilitySet::SETPCAP),
+        "missing service SETPCAP"
+    );
+    strip_setpcap(inherited)?;
+
+    let (ack, checked) = sync_channel(1);
+    let (release, admitted) = sync_channel(1);
+    let thread = std::thread::Builder::new()
+        .name("arxd-ordinary".into())
+        .spawn(move || {
+            first_ordinary(
+                ack,
+                admitted,
+                || {
+                    strip_setpcap(current()?)?;
+                    Ok(gettid())
+                },
+                ordinary,
+            )
+        })?;
+    let first = checked.recv_timeout(by.saturating_duration_since(Instant::now()))??;
+    let mut expected = [main, first];
+    expected.sort_unstable();
+    let before = roster(2)?;
+    ensure!(
+        first != main && before == expected,
+        "ordinary service roster"
+    );
+    for tid in expected {
+        let status = status(tid)?;
+        ensure!(
+            supervisor_status(&status) && exactly(&status, "Groups:") == Some(groups),
+            "ordinary service credentials"
+        );
+    }
+    ensure!(
+        roster(2)? == before && Instant::now() < by,
+        "ordinary handoff expired or changed"
+    );
+    release.send(())?;
+    thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("ordinary service thread failed"))
+}
+
+fn first_ordinary(
+    ack: SyncSender<Result<Pid>>,
+    admitted: Receiver<()>,
+    drop_and_verify: impl FnOnce() -> Result<Pid>,
+    ordinary: impl FnOnce() -> ExitCode,
+) -> ExitCode {
+    let result = drop_and_verify();
+    let ready = result.is_ok();
+    if ack.send(result).is_ok() && ready && admitted.recv_timeout(TIMEOUT).is_ok() {
+        ordinary()
+    } else {
+        ExitCode::Layout
+    }
+}
+
+fn roster(limit: usize) -> Result<Vec<Pid>> {
+    let mut tids = Vec::new();
+    let directory = File::open("/proc/self/task")?;
+    ensure!(
+        fstatfs(&directory)?.f_type == PROC_SUPER_MAGIC,
+        "service task roster procfs"
+    );
+    for entry in read_dir(format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(&directory)
+    ))?
+    .take(limit + 1)
+    {
+        let tid = entry?
+            .file_name()
+            .to_str()
+            .context("service thread ID")?
+            .parse::<i32>()?;
+        tids.push(Pid::from_raw(tid).context("service thread ID")?);
+    }
+    ensure!(
+        !tids.is_empty() && tids.len() <= limit,
+        "service thread roster bound"
+    );
+    tids.sort_unstable();
+    Ok(tids)
+}
+
+/// Stock activation closes the launch slot before ordinary startup.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the stock service activation has no actor launch slot")]
+pub(crate) struct LaunchClosed;
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) fn require_actor_launch() -> std::result::Result<(), LaunchClosed> {
+    Err(LaunchClosed)
+}
+
+/// P0 is restricted to the closed stock activation until a verified B1 producer exists.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) fn verify_closed_roster() -> Result<()> {
+    let tids = roster(64)?;
+    ensure!(tids.contains(&getpid()), "missing service main thread");
+    let main = status(getpid())?;
+    let group = exactly(&main, "Groups:").context("missing service supplementary groups")?;
+    for &tid in &tids {
+        let thread = status(tid)?;
+        ensure!(
+            supervisor_status(&thread) && exactly(&thread, "Groups:") == Some(group),
+            "closed service profile"
+        );
+    }
+    ensure!(roster(64)? == tids, "service thread roster changed");
+    Ok(())
+}
+
+fn status(tid: Pid) -> Result<String> {
+    let status = File::open(format!("/proc/self/task/{tid}/status"))?;
+    ensure!(
+        fstatfs(&status)?.f_type == PROC_SUPER_MAGIC,
+        "service status procfs"
+    );
+    let mut text = String::new();
+    status.take(8193).read_to_string(&mut text)?;
+    ensure!(text.len() <= 8192, "service status bound");
+    Ok(text)
+}
+
+fn current() -> Result<CapabilitySets> {
+    let sets = capabilities(None)?;
+    let mut bounding = 0;
+    let mut ambient = 0;
+    let mut ended = false;
+    for bit in 0..64 {
+        let mask = 1_u64 << bit;
+        let cap = CapabilitySet::from_bits_retain(mask);
+        let (bound, amb) = match (
+            capability_is_in_bounding_set(cap),
+            capability_is_in_ambient_set(cap),
+        ) {
+            (Ok(bound), Ok(amb)) => {
+                ensure!(!ended, "noncontiguous capability space");
+                (bound, amb)
+            }
+            (Err(Errno::INVAL), Err(Errno::INVAL)) if bit > 8 => {
+                ended = true;
+                (false, false)
+            }
+            _ => anyhow::bail!("incomplete kernel capability readback"),
+        };
+        bounding |= if bound { mask } else { 0 };
+        ambient |= if amb { mask } else { 0 };
+    }
+    ensure!(
+        no_new_privs()?
+            && bounding == SERVICE_MASK
+            && ambient == 0
+            && sets.inheritable.is_empty()
+            && sets.permitted.bits() & !SERVICE_MASK == 0
+            && sets.permitted.contains(sets.effective),
+        "standard service capability profile"
+    );
+    Ok(sets)
+}
+
+fn strip_setpcap(mut expected: CapabilitySets) -> Result<()> {
+    expected.effective.remove(CapabilitySet::SETPCAP);
+    expected.permitted.remove(CapabilitySet::SETPCAP);
+    set_capabilities(None, expected)?;
+    ensure!(current()? == expected, "service SETPCAP drop readback");
+    Ok(())
+}
+
+/// Closed activation profile. An ordinary or closed main TID has lost P8.
+pub(crate) fn supervisor_status(status: &str) -> bool {
+    let fields = [
+        ("Uid:", "0\t0\t0\t0"),
+        ("Gid:", "0\t0\t0\t0"),
+        ("NoNewPrivs:", "1"),
+        ("CapInh:", "0000000000000000"),
+        ("CapBnd:", "00000000000001c1"),
+        ("CapAmb:", "0000000000000000"),
+    ];
+    if !fields
+        .into_iter()
+        .all(|(name, expected)| exactly(status, name) == Some(expected))
+    {
+        return false;
+    }
+    let mask = |name| {
+        let raw = exactly(status, name)?;
+        (raw.len() == 16
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        .then(|| u64::from_str_radix(raw, 16).ok())
+        .flatten()
+    };
+    match (mask("CapPrm:"), mask("CapEff:")) {
+        (Some(permitted), Some(effective)) => {
+            permitted & !ORDINARY_MASK == 0 && effective & !permitted == 0
+        }
+        _ => false,
+    }
+}
+
+fn exactly<'a>(status: &'a str, field: &str) -> Option<&'a str> {
+    let mut fields = status.lines().filter_map(|line| line.strip_prefix(field));
+    let value = fields.next()?.trim();
+    fields.next().is_none().then_some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_work_waits_for_drop_and_explicit_main_thread_release() {
+        let (start_drop, wait_to_drop) = sync_channel(1);
+        let (ack, checked) = sync_channel(1);
+        let (release, admitted) = sync_channel(1);
+        let (called, ordinary) = sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            first_ordinary(
+                ack,
+                admitted,
+                || {
+                    wait_to_drop.recv_timeout(TIMEOUT)?;
+                    Ok(gettid())
+                },
+                || {
+                    called.send(()).unwrap();
+                    ExitCode::Clean
+                },
+            )
+        });
+
+        assert!(checked.try_recv().is_err());
+        assert!(ordinary.try_recv().is_err());
+        start_drop.send(()).unwrap();
+        assert_ne!(checked.recv_timeout(TIMEOUT).unwrap().unwrap(), gettid());
+        assert!(ordinary.try_recv().is_err());
+        release.send(()).unwrap();
+        ordinary.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(worker.join().unwrap(), ExitCode::Clean);
+    }
+
+    #[test]
+    fn failed_credential_readback_runs_no_ordinary_work() {
+        let (ack, checked) = sync_channel(1);
+        let (release, admitted) = sync_channel(1);
+        release.send(()).unwrap();
+        let status = first_ordinary(
+            ack,
+            admitted,
+            || anyhow::bail!("synthetic credential readback failure"),
+            || panic!("ordinary entry ran after failed drop"),
+        );
+        assert!(checked.recv_timeout(TIMEOUT).unwrap().is_err());
+        assert_eq!(status, ExitCode::Layout);
+    }
+
+    #[test]
+    fn closed_service_refuses_permitted_setpcap_and_other_bounds() {
+        let status = "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nNoNewPrivs:\t1\nCapInh:\t0000000000000000\nCapAmb:\t0000000000000000\nCapBnd:\t00000000000001c1\nCapPrm:\t00000000000000c1\nCapEff:\t0000000000000041\n";
+        assert!(supervisor_status(status));
+        for wrong in [
+            status.replace("CapPrm:\t00000000000000c1", "CapPrm:\t00000000000001c1"),
+            status.replace("CapEff:\t0000000000000041", "CapEff:\t0000000000000141"),
+            status.replace("01c1", "00c1"),
+            status.replace("01c1", "03c1"),
+            status.replace("01c1", "00000001000001c1"),
+            format!("{status}CapAmb:\t0000000000000000\n"),
+        ] {
+            assert!(!supervisor_status(&wrong));
+        }
+    }
+}

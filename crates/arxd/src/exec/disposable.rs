@@ -532,7 +532,10 @@ fn assert_a3_hardening(expected: hierarchy::parse::Hardening) {
     assert!(hierarchy::locate(&membership.bytes).is_some());
     let status = fs.proc_status().unwrap();
     assert_eq!(status.magic, hierarchy::setup::PROC_MAGIC);
-    assert_eq!(hierarchy::parse::hardening(&status.bytes), expected);
+    assert_eq!(
+        hierarchy::parse::hardening(&status.bytes, hierarchy::parse::R4Profile::InstalledService),
+        expected
+    );
 }
 
 #[test]

@@ -233,7 +233,7 @@ class Artifacts(unittest.TestCase):
         dropin.optionxform = str
         dropin.read_string((LINUX.parent / "50-arxcovo-standard-rights.conf").read_text(encoding="utf-8"))
         self.assertEqual(dict(dropin["Service"]), {
-            "NoNewPrivileges": "yes", "CapabilityBoundingSet": "CAP_SETUID CAP_SETGID CAP_CHOWN",
+            "NoNewPrivileges": "yes", "CapabilityBoundingSet": "CAP_SETUID CAP_SETGID CAP_CHOWN CAP_SETPCAP",
             "ProtectSystem": "full", "ProtectHome": "yes", "PrivateTmp": "yes"})
 
     def test_plist(self):

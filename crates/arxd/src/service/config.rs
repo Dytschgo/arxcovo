@@ -238,6 +238,13 @@ fn validate_platform_rights(platform: Platform, rights: Rights) -> Result<(), Er
     Ok(())
 }
 impl ServiceConfig {
+    #[cfg(target_os = "linux")]
+    pub(super) fn read_service_rights(bytes: &[u8]) -> Result<Rights, Error> {
+        serde_json::from_slice::<Wire>(bytes)
+            .map(|wire| wire.rights)
+            .map_err(|_| Error::Config)
+    }
+
     /// # Errors
     ///
     /// Returns [`Error::Config`], [`Error::Rights`], [`Error::Identity`], [`Error::AccountMissing`], or [`Error::Workspace`] when the request or [`Self::parse`] is refused.

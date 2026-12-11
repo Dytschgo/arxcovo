@@ -85,6 +85,15 @@ pub(crate) trait Hooks: Send + Sync + 'static {
     ) -> Option<Arc<dyn InstalledTestEffects>> {
         None
     }
+    /// Read native eager TEST selection only after ordinary readiness.
+    #[cfg(target_os = "linux")]
+    fn deferred_linux_test_selection(
+        &self,
+        _: &Layout,
+        _: &ServiceConfig,
+    ) -> Option<Result<Option<ValidatedLinuxTestVmEnrollment>, ExitCode>> {
+        None
+    }
     /// Staged peer matcher for the lazy inactive-baseline `ARXQ` control route.
     /// Defaults strictly fail-closed until a validated staged identity is supplied;
     /// runs without opening any VM DBs, journals, or schedulers.
@@ -159,6 +168,8 @@ pub(crate) fn default_linux_test_staged_peer(_: &Layout, _: &ServiceConfig) -> S
 }
 
 pub(crate) struct Native {
+    #[cfg(target_os = "linux")]
+    entry_rights: super::config::Rights,
     #[cfg(windows)]
     session_changes: Arc<tokio::sync::Notify>,
 }
@@ -208,23 +219,27 @@ impl Hooks for Native {
         native::require_service_identity().map_err(category)?;
         let layout = Layout::system().map_err(category)?;
         let config = native::read_config(&layout).map_err(category)?;
+        #[cfg(target_os = "linux")]
+        if self.entry_rights != config.rights() {
+            return Err(ExitCode::Config);
+        }
         Ok((layout, config))
     }
     #[cfg(target_os = "linux")]
-    fn load_linux_test(
+    fn deferred_linux_test_selection(
         &self,
-    ) -> Result<
-        (
-            Layout,
-            ServiceConfig,
-            Option<ValidatedLinuxTestVmEnrollment>,
-        ),
-        ExitCode,
-    > {
-        native::require_service_identity().map_err(category)?;
-        let layout = Layout::system().map_err(category)?;
-        let (config, enrollment) = native::read_installed_config(&layout).map_err(category)?;
-        Ok((layout, config, enrollment))
+        layout: &Layout,
+        loaded: &ServiceConfig,
+    ) -> Option<Result<Option<ValidatedLinuxTestVmEnrollment>, ExitCode>> {
+        Some((|| {
+            let (config, enrollment) = native::read_installed_config(layout).map_err(category)?;
+            let serialize =
+                |c: &ServiceConfig| c.serialized(c.granted_batch_right()).map_err(category);
+            if serialize(&config)? != serialize(loaded)? {
+                return Err(ExitCode::Config);
+            }
+            Ok(enrollment)
+        })())
     }
     fn layout(&self, layout: &Layout) -> Result<Vec<native::Observed>, ExitCode> {
         if std::env::current_exe().map_err(|_| ExitCode::Layout)? != layout.binary() {
@@ -307,7 +322,7 @@ fn store_category(error: &anyhow::Error) -> ExitCode {
         _ => ExitCode::Store,
     }
 }
-fn category(error: Error) -> ExitCode {
+pub(super) fn category(error: Error) -> ExitCode {
     match error {
         Error::Config
         | Error::Identity
@@ -379,6 +394,8 @@ pub(crate) struct ServiceApplication<H = Native> {
     linux_test_selection: Arc<InstalledLinuxSelection>,
     #[cfg(any(target_os = "linux", test))]
     linux_test_control: Option<Arc<InstalledControlEntry>>,
+    #[cfg(target_os = "linux")]
+    linux_test_eager: Option<tokio::task::JoinHandle<()>>,
     /// Exact diagnostic lines this service wrote for a TEST-closed degrade (alignment §4.4).
     #[cfg(any(target_os = "linux", test))]
     linux_test_diagnostics: Vec<String>,
@@ -391,8 +408,11 @@ pub(crate) struct ServiceApplication<H = Native> {
 }
 impl ServiceApplication<Native> {
     #[cfg(unix)]
-    pub(crate) fn native() -> Self {
-        Self::new(Native {})
+    pub(crate) fn native(#[cfg(target_os = "linux")] entry_rights: super::config::Rights) -> Self {
+        Self::new(Native {
+            #[cfg(target_os = "linux")]
+            entry_rights,
+        })
     }
 
     #[cfg(windows)]
@@ -435,7 +455,9 @@ impl<H: Hooks> ServiceApplication<H> {
             linux_test_selection: Arc::default(),
             #[cfg(any(target_os = "linux", test))]
             linux_test_control: None,
-            #[cfg(any(target_os = "linux", test))]
+            #[cfg(target_os = "linux")]
+            linux_test_eager: None,
+            #[cfg(test)]
             linux_test_diagnostics: Vec::new(),
             #[cfg(test)]
             discovery: None,
@@ -568,7 +590,6 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         self.activity = Some(Arc::new(activity));
         #[cfg(any(target_os = "linux", test))]
         if layout.platform() == super::layout::Platform::Linux {
-            let enrollment = self.linux_test_selection.enrollment();
             let state_root = self.hooks.linux_test_state_root(&layout);
             let staged_peer = self.hooks.linux_test_stage_pin(&layout, config);
             let lazy_effects = self.hooks.linux_test_staged_effects(&layout);
@@ -580,11 +601,15 @@ impl<H: Hooks> Application for ServiceApplication<H> {
             );
             // Registered on `self` before any open, so shutdown drains whatever opens.
             self.linux_test_control = Some(entry.clone());
+            // Some component fixtures seed an already observed enrollment.
+            #[cfg(test)]
             let (hooks, layout) = (self.hooks.clone(), layout.clone());
-            if entry
-                .open_runtime(move || hooks.linux_test_effects(&layout, enrollment))
-                .await
-                .is_err()
+            #[cfg(test)]
+            if let Some(enrollment) = self.linux_test_selection.enrollment()
+                && entry
+                    .open_runtime(move || hooks.linux_test_effects(&layout, Some(enrollment)))
+                    .await
+                    .is_err()
             {
                 // Alignment §4.4: an enabled-selection store failure closes TEST only; the
                 // ordinary service keeps its four tools and records the category alone.
@@ -685,6 +710,43 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         Some(self.endpoint_failure.clone())
     }
     fn start_discovery(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let (Some(entry), Some(layout), Some(config)) = (
+            self.linux_test_control.clone(),
+            self.layout.clone(),
+            self.config.clone(),
+        ) {
+            let hooks = self.hooks.clone();
+            let selection = self.linux_test_selection.clone();
+            self.linux_test_eager = Some(tokio::spawn(async move {
+                let result = entry
+                    .open_checked_runtime(move || {
+                        let Some(result) = hooks.deferred_linux_test_selection(&layout, &config)
+                        else {
+                            return Ok(None);
+                        };
+                        let enrollment = match result {
+                            Ok(Some(enrollment)) => Arc::new(enrollment),
+                            Ok(None) => return Ok(None),
+                            Err(_) => {
+                                // Keep the authorized lazy route independent of eager selection.
+                                eprintln!("arxd: {LINUX_TEST_STORE}");
+                                return Ok(None);
+                            }
+                        };
+                        let effects = hooks.linux_test_effects(&layout, Some(enrollment.clone()));
+                        if effects.is_some() {
+                            selection.replace(Some(enrollment))?;
+                        }
+                        Ok(effects)
+                    })
+                    .await;
+                if result.is_err() {
+                    let _ = entry.close_test();
+                    eprintln!("arxd: {LINUX_TEST_STORE}");
+                }
+            }));
+        }
         // No build-account backend: never probe the privileged service's PATH.
         #[cfg(test)]
         {
@@ -893,8 +955,16 @@ impl<H: Hooks> Application for ServiceApplication<H> {
     async fn drain_within(&mut self, by: tokio::time::Instant) -> Result<(), ExitCode> {
         #[cfg(any(target_os = "linux", test))]
         let linux_control = self.linux_test_control.clone();
+        #[cfg(target_os = "linux")]
+        let linux_test_eager = self.linux_test_eager.take();
         #[cfg(any(target_os = "linux", test))]
         let linux_drain = Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            if let Some(task) = linux_test_eager {
+                // Abort the waiter, then let the construction slot drain any blocking open.
+                task.abort();
+                let _ = task.await;
+            }
             if let Some(ctrl) = linux_control {
                 ctrl.drain_within(by).await
             } else {
@@ -1029,6 +1099,10 @@ impl<H: Hooks> Application for ServiceApplication<H> {
         self.dashboard_pins.clear();
         self.listener.take();
         self.activity.take();
+        #[cfg(target_os = "linux")]
+        if let Some(task) = self.linux_test_eager.take() {
+            task.abort();
+        }
         #[cfg(any(target_os = "linux", test))]
         if let Some(control) = self.linux_test_control.take() {
             control.stop_accepting();

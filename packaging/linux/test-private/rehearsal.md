@@ -72,11 +72,12 @@ Record this result as **actor route not composed**, not as a pass.
 ## 4. Enrollment record (after composition only)
 
 1. Check `stat -c '%U %a %h %s' /run/arxcovo/installed/owner-enrollment.v1`.
-   - Expected: `root 400 1 364`.
-2. Decode the record with the issuer and compare every field with:
-   - live `/proc` facts for both processes;
-   - the namespace inodes;
-   - the boot id.
+   - Expected: `root 440 1 364`.
+2. Read back the exact access ACL from the held inode. Verify root ownership,
+   a single named reader for the enrolled UID, a read-only mask and zero group
+   and other entries.
+3. Decode the record with the issuer. Compare its fields with the independently
+   registered role identities, namespace handles, boot and P1 writer epoch.
 
 ## 5. Store failure degrade (§4.4)
 

@@ -1,0 +1,625 @@
+//! Descriptor-bound filesystem custody for the installed TEST listener and enrollment.
+#![forbid(unsafe_code)]
+
+use super::actor::{ENROLLMENT_FILE, ENROLLMENT_LEN};
+use anyhow::{Context, Result, ensure};
+use rustix::{
+    fs::{self, AtFlags, FileType, FlockOperation, Mode, OFlags, StatxFlags, XattrFlags},
+    io::Errno,
+};
+use std::{
+    ffi::CStr,
+    fs::File,
+    io::Write,
+    os::{fd::AsRawFd, unix::net::UnixListener},
+    path::{Component, Path, PathBuf},
+};
+
+const ACCESS: &CStr = c"system.posix_acl_access";
+const DEFAULT: &CStr = c"system.posix_acl_default";
+const SOCKET: &str = "actor.sock";
+const DIR: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY);
+const PIN: OFlags = OFlags::PATH;
+const NO_FOLLOW: OFlags = OFlags::NOFOLLOW.union(OFlags::CLOEXEC);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Identity {
+    mount: u64,
+    device: (u32, u32),
+    inode: u64,
+}
+
+fn identity(file: &File) -> Result<Identity> {
+    let stat = fs::statx(
+        file,
+        "",
+        AtFlags::EMPTY_PATH,
+        StatxFlags::INO | StatxFlags::MNT_ID,
+    )?;
+    let mask = StatxFlags::from_bits_retain(stat.stx_mask);
+    ensure!(
+        mask.contains(StatxFlags::INO | StatxFlags::MNT_ID)
+            && stat.stx_mnt_id != 0
+            && stat.stx_ino != 0,
+        "missing inode or mount identity"
+    );
+    Ok(Identity {
+        mount: stat.stx_mnt_id,
+        device: (stat.stx_dev_major, stat.stx_dev_minor),
+        inode: stat.stx_ino,
+    })
+}
+
+fn same_name(parent: &File, name: &str, held: &File) -> Result<()> {
+    let named = open(parent, name, PIN)?;
+    let held_id = identity(held)?;
+    ensure!(
+        identity(&named)? == held_id && identity(parent)?.mount == held_id.mount,
+        "listener or enrollment name changed"
+    );
+    Ok(())
+}
+
+fn open(parent: &File, name: &str, flags: OFlags) -> Result<File> {
+    Ok(fs::openat(parent, name, flags | NO_FOLLOW, Mode::empty())?.into())
+}
+
+fn proc_name(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+fn require_type(file: &File, kind: FileType, ids: (u32, u32), mode: u32) -> Result<()> {
+    let info = fs::fstat(file)?;
+    ensure!(
+        FileType::from_raw_mode(info.st_mode) == kind
+            && (info.st_uid, info.st_gid) == ids
+            && info.st_mode & 0o7777 == mode
+            && (kind == FileType::Directory || info.st_nlink == 1),
+        "unexpected protected filesystem metadata"
+    );
+    Ok(())
+}
+
+fn require_absent(
+    probe: impl FnOnce() -> Result<usize, Errno>,
+    reason: &'static str,
+) -> Result<()> {
+    ensure!(probe() == Err(Errno::NODATA), reason);
+    Ok(())
+}
+
+fn require_ungranted_dir(file: &File) -> Result<()> {
+    for name in [ACCESS, DEFAULT] {
+        require_absent(|| fs::fgetxattr_query(file, name), "protected ancestry ACL")?;
+    }
+    Ok(())
+}
+
+fn require_root_ancestor(file: &File) -> Result<()> {
+    let info = fs::fstat(file)?;
+    ensure!(
+        FileType::from_raw_mode(info.st_mode) == FileType::Directory
+            && (info.st_uid, info.st_gid) == (0, 0)
+            && info.st_mode & 0o022 == 0,
+        "listener ancestry is not root controlled"
+    );
+    require_ungranted_dir(file)
+}
+
+fn root_ancestry(path: &Path) -> Result<Vec<File>> {
+    ensure!(path.is_absolute(), "protected path is not absolute");
+    let root: File = fs::open("/", DIR | NO_FOLLOW, Mode::empty())?.into();
+    require_root_ancestor(&root)?;
+    let mut chain = vec![root];
+    for part in path.components().skip(1) {
+        let Component::Normal(part) = part else {
+            anyhow::bail!("invalid protected directory component");
+        };
+        let current = fs::openat(
+            chain.last().context("missing filesystem root")?,
+            part,
+            DIR | NO_FOLLOW,
+            Mode::empty(),
+        )?
+        .into();
+        require_root_ancestor(&current)?;
+        chain.push(current);
+    }
+    Ok(chain)
+}
+
+#[derive(Clone, Copy)]
+enum Acl {
+    Record,
+    Directory,
+    Socket,
+}
+
+impl Acl {
+    fn entries(self, owner: u32) -> [u8; 44] {
+        let (user, named): (u16, u16) = match self {
+            Self::Record => (4, 4),
+            Self::Directory => (7, 1),
+            Self::Socket => (6, 2),
+        };
+        let mut bytes = [0; 44];
+        bytes[..4].copy_from_slice(&2_u32.to_le_bytes());
+        let undefined = u32::MAX;
+        for (dst, (tag, perm, id)) in bytes[4..].chunks_exact_mut(8).zip([
+            (0x01_u16, user, undefined),
+            (0x02, named, owner),
+            (0x04, 0, undefined),
+            (0x10, named, undefined),
+            (0x20, 0, undefined),
+        ]) {
+            dst[..2].copy_from_slice(&tag.to_le_bytes());
+            dst[2..4].copy_from_slice(&perm.to_le_bytes());
+            dst[4..].copy_from_slice(&id.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn mode(self) -> u32 {
+        match self {
+            Self::Record => 0o440,
+            Self::Directory => 0o710,
+            Self::Socket => 0o620,
+        }
+    }
+
+    fn verify(self, file: &File, ids: (u32, u32), owner: u32) -> Result<()> {
+        let kind = match self {
+            Self::Record => FileType::RegularFile,
+            Self::Directory => FileType::Directory,
+            Self::Socket => FileType::Socket,
+        };
+        require_type(file, kind, ids, self.mode())?;
+        let mut buf = [0; 45];
+        let read = if matches!(self, Self::Socket) {
+            // Linux fgetxattr rejects O_PATH. The procfs link addresses the held
+            // socket inode, including across a rename of the public name.
+            fs::getxattr(proc_name(file), ACCESS, &mut buf[..])?
+        } else {
+            fs::fgetxattr(file, ACCESS, &mut buf[..])?
+        };
+        ensure!(
+            buf.get(..read) == Some(&self.entries(owner)[..]),
+            "protected ACL shape"
+        );
+        if matches!(self, Self::Directory) {
+            require_absent(
+                || fs::fgetxattr_query(file, DEFAULT),
+                "listener default ACL",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn apply(self, file: &File, ids: (u32, u32), owner: u32) -> Result<()> {
+        let bytes = self.entries(owner);
+        if matches!(self, Self::Socket) {
+            fs::setxattr(proc_name(file), ACCESS, &bytes, XattrFlags::empty())?;
+        } else {
+            fs::fsetxattr(file, ACCESS, &bytes, XattrFlags::empty())?;
+        }
+        self.verify(file, ids, owner)
+    }
+}
+
+fn verify_ancestry(path: &Path, held: &[File]) -> Result<()> {
+    let named = root_ancestry(path)?;
+    ensure!(
+        held.len() == named.len(),
+        "filesystem ancestry length changed"
+    );
+    for (held, named) in held.iter().zip(&named) {
+        ensure!(
+            identity(held)? == identity(named)?,
+            "filesystem ancestry changed"
+        );
+    }
+    Ok(())
+}
+
+pub(super) struct OwnerRuntime {
+    installed_path: PathBuf,
+    installed: Vec<File>,
+    directory: File,
+    owner: (u32, u32),
+}
+
+impl OwnerRuntime {
+    pub(super) fn open(path: &Path, owner: (u32, u32)) -> Result<Self> {
+        ensure!(
+            path.file_name().is_some_and(|leaf| leaf == "runtime"),
+            "owner runtime name"
+        );
+        let installed_path = path.parent().context("owner runtime parent")?.to_path_buf();
+        let installed = root_ancestry(&installed_path)?;
+        let directory = open(
+            installed.last().context("owner runtime parent")?,
+            "runtime",
+            DIR,
+        )?;
+        let pin = Self {
+            installed_path,
+            installed,
+            directory,
+            owner,
+        };
+        pin.verify()?;
+        Ok(pin)
+    }
+
+    fn verify(&self) -> Result<()> {
+        verify_ancestry(&self.installed_path, &self.installed)?;
+        let parent = self.installed.last().context("owner runtime parent")?;
+        same_name(parent, "runtime", &self.directory)?;
+        require_type(&self.directory, FileType::Directory, self.owner, 0o700)?;
+        require_ungranted_dir(&self.directory)
+    }
+
+    pub(super) fn publish_handoff(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.verify()?;
+        let mut file: File = fs::openat(
+            &self.directory,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | NO_FOLLOW,
+            Mode::RUSR,
+        )?
+        .into();
+        require_type(&file, FileType::RegularFile, self.owner, 0o400)?;
+        same_name(&self.directory, name, &file)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        self.directory.sync_all()?;
+        self.verify()
+    }
+}
+
+pub(super) struct PublishedEnrollment {
+    pin: File,
+    bytes: [u8; ENROLLMENT_LEN],
+}
+
+pub(super) struct ListenerCustody {
+    ancestry: Vec<File>,
+    installed: File,
+    parent: File,
+    leaf: Option<File>,
+    ids: (u32, u32),
+    owner: u32,
+    origin_mode: Option<u32>,
+    base_path: Option<PathBuf>,
+    // Drop the lock after the held pathname and directory descriptions.
+    _lock: File,
+}
+
+impl ListenerCustody {
+    pub(super) fn installed(base: &Path, state: &Path, owner: (u32, u32)) -> Result<Self> {
+        ensure!(
+            owner.0 != 0 && owner.0 != u32::MAX && owner.1 != 0,
+            "listener owner"
+        );
+        let lock_chain = root_ancestry(state)?;
+        let custody = Self::open(
+            || root_ancestry(base),
+            lock_chain
+                .last()
+                .context("missing installation state directory")?,
+            (0, 0),
+            owner,
+            Some(base),
+        )?;
+        verify_ancestry(state, &lock_chain)?;
+        Ok(custody)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(base: &Path, owner: (u32, u32)) -> Result<Self> {
+        let directory: File = fs::open(base, DIR | NO_FOLLOW, Mode::empty())?.into();
+        Self::open(
+            || Ok(vec![directory.try_clone()?]),
+            &directory,
+            owner,
+            owner,
+            None,
+        )
+    }
+
+    fn open(
+        open_ancestry: impl FnOnce() -> Result<Vec<File>>,
+        state: &File,
+        ids: (u32, u32),
+        owner: (u32, u32),
+        base_path: Option<&Path>,
+    ) -> Result<Self> {
+        let lock: File = fs::openat(
+            state,
+            "actor-listeners.lock",
+            OFlags::RDWR | OFlags::CREATE | OFlags::NONBLOCK | NO_FOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )?
+        .into();
+        require_type(&lock, FileType::RegularFile, ids, 0o600)?;
+        require_absent(
+            || fs::fgetxattr_query(&lock, ACCESS),
+            "installation lock ACL",
+        )?;
+        fs::flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
+        same_name(state, "actor-listeners.lock", &lock)?;
+
+        let ancestry = open_ancestry()?;
+        let base = ancestry.last().context("missing installed listener base")?;
+        // The private manager provisions the owner runtime before the service starts.
+        // The fixture has no manager and prepares its private temporary directory here.
+        let installed = if base_path.is_none() {
+            match fs::mkdirat(base, "installed", Mode::RWXU) {
+                Ok(()) => {
+                    let dir = open(base, "installed", DIR)?;
+                    fs::fchmod(&dir, Mode::from_raw_mode(0o755))?;
+                    fs::mkdirat(&dir, "runtime", Mode::RWXU)?;
+                    dir
+                }
+                Err(Errno::EXIST) => open(base, "installed", DIR)?,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            open(base, "installed", DIR)?
+        };
+        same_name(base, "installed", &installed)?;
+        require_type(&installed, FileType::Directory, ids, 0o755)?;
+        require_ungranted_dir(&installed)?;
+        let runtime = open(&installed, "runtime", PIN)?;
+        require_type(&runtime, FileType::Directory, owner, 0o700)?;
+        same_name(&installed, "runtime", &runtime)?;
+
+        let created = match fs::mkdirat(&installed, "service", Mode::RWXU) {
+            Ok(()) => true,
+            Err(Errno::EXIST) => false,
+            Err(error) => return Err(error.into()),
+        };
+        let parent = open(&installed, "service", DIR)?;
+        same_name(&installed, "service", &parent)?;
+        if created {
+            require_type(&parent, FileType::Directory, ids, 0o700)?;
+            require_ungranted_dir(&parent)?;
+            Acl::Directory.apply(&parent, ids, owner.0)?;
+            parent.sync_all()?;
+            installed.sync_all()?;
+        }
+        Acl::Directory.verify(&parent, ids, owner.0)?;
+        Ok(Self {
+            _lock: lock,
+            ancestry,
+            installed,
+            parent,
+            leaf: None,
+            ids,
+            owner: owner.0,
+            origin_mode: None,
+            base_path: base_path.map(Path::to_path_buf),
+        })
+    }
+
+    fn verify_parent(&self) -> Result<()> {
+        if let Some(path) = &self.base_path {
+            verify_ancestry(path, &self.ancestry)?;
+        }
+        let base = self.ancestry.last().context("missing listener ancestry")?;
+        same_name(base, "installed", &self.installed)?;
+        require_type(&self.installed, FileType::Directory, self.ids, 0o755)?;
+        require_ungranted_dir(&self.installed)?;
+        same_name(&self.installed, "service", &self.parent)?;
+        Acl::Directory.verify(&self.parent, self.ids, self.owner)
+    }
+
+    pub(super) fn bind(&mut self) -> Result<UnixListener> {
+        self.verify_parent()?;
+        ensure!(self.leaf.is_none(), "listener already bound");
+        // bind fails on every preexisting leaf, including a same-shape stale socket.
+        let listener = UnixListener::bind(proc_name(&self.parent).join(SOCKET))?;
+        let pin = open(&self.parent, SOCKET, PIN)?;
+        same_name(&self.parent, SOCKET, &pin)?;
+        // A 0077 umask leaves traversal closed until the final socket ACL is applied.
+        let mode = fs::fstat(&pin)?.st_mode & 0o7777;
+        ensure!(
+            mode & 0o077 == 0 || self.base_path.is_none(),
+            "listener bound without private umask"
+        );
+        require_type(&pin, FileType::Socket, self.ids, mode)?;
+        self.leaf = Some(pin);
+        self.origin_mode = Some(mode);
+        let pin = self.leaf.as_ref().context("missing new listener pin")?;
+        Acl::Socket.apply(pin, self.ids, self.owner)?;
+        self.origin_mode = None;
+        same_name(&self.parent, SOCKET, pin)?;
+        self.parent.sync_all()?;
+        listener.set_nonblocking(true)?;
+        Ok(listener)
+    }
+
+    /// The caller closes its listening description before cleanup.
+    pub(super) fn retire_leaf(&mut self) -> Result<()> {
+        let Some(pin) = self.leaf.as_ref() else {
+            return Ok(());
+        };
+        self.verify_parent()?;
+        same_name(&self.parent, SOCKET, pin)?;
+        if Acl::Socket.verify(pin, self.ids, self.owner).is_err() {
+            let mode = self.origin_mode.context("listener ACL changed")?;
+            require_type(pin, FileType::Socket, self.ids, mode)?;
+            require_absent(
+                || fs::getxattr_query(proc_name(pin), ACCESS),
+                "unpublished listener ACL changed",
+            )?;
+        }
+        fs::unlinkat(&self.parent, SOCKET, AtFlags::empty())?;
+        self.parent.sync_all()?;
+        self.leaf.take();
+        Ok(())
+    }
+
+    pub(super) fn publish(&self, bytes: &[u8; ENROLLMENT_LEN]) -> Result<PublishedEnrollment> {
+        self.verify_parent()?;
+        let mut random = [0_u8; 16];
+        getrandom::fill(&mut random).map_err(|_| anyhow::anyhow!("record nonce unavailable"))?;
+        let name = format!(".owner-enrollment.{}.tmp", hex::encode(random));
+        let mut writable: File = fs::openat(
+            &self.installed,
+            name.as_str(),
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | NO_FOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )?
+        .into();
+        let result = (|| {
+            require_type(&writable, FileType::RegularFile, self.ids, 0o600)?;
+            writable.write_all(bytes)?;
+            Acl::Record.apply(&writable, self.ids, self.owner)?;
+            verify_record(&writable, bytes)?;
+            writable.sync_all()?;
+            same_name(&self.installed, &name, &writable)?;
+            fs::renameat(
+                &self.installed,
+                name.as_str(),
+                &self.installed,
+                ENROLLMENT_FILE,
+            )?;
+            self.installed.sync_all()?;
+            same_name(&self.installed, ENROLLMENT_FILE, &writable)?;
+            let pin = open(
+                &self.installed,
+                ENROLLMENT_FILE,
+                OFlags::RDONLY | OFlags::NONBLOCK,
+            )?;
+            ensure!(
+                identity(&pin)? == identity(&writable)?,
+                "published record changed"
+            );
+            let published = PublishedEnrollment { pin, bytes: *bytes };
+            self.verify_enrollment(&published)?;
+            Ok(published)
+        })();
+        if result.is_err() && same_name(&self.installed, &name, &writable).is_ok() {
+            let _ = fs::unlinkat(&self.installed, name.as_str(), AtFlags::empty());
+        }
+        result
+    }
+
+    pub(super) fn verify_enrollment(&self, enrollment: &PublishedEnrollment) -> Result<()> {
+        self.verify_parent()?;
+        let named = open(
+            &self.installed,
+            ENROLLMENT_FILE,
+            OFlags::RDONLY | OFlags::NONBLOCK,
+        )?;
+        same_name(&self.installed, ENROLLMENT_FILE, &named)?;
+        ensure!(
+            identity(&named)? == identity(&enrollment.pin)?,
+            "enrollment inode substitution"
+        );
+        Acl::Record.verify(&named, self.ids, self.owner)?;
+        verify_record(&named, &enrollment.bytes)
+    }
+}
+
+fn verify_record(file: &File, bytes: &[u8; ENROLLMENT_LEN]) -> Result<()> {
+    ensure!(
+        fs::fstat(file)?.st_size == ENROLLMENT_LEN as i64,
+        "invalid record size"
+    );
+    let mut observed = [0; ENROLLMENT_LEN];
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(&mut observed, 0)?;
+    ensure!(observed == *bytes, "invalid record bytes");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::net::UnixStream, path::Path};
+
+    fn with_custody(base: &Path) -> ListenerCustody {
+        let ids = (
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        );
+        ListenerCustody::fixture(base, ids).unwrap()
+    }
+
+    #[test]
+    fn exact_acl_and_atomic_publication_distinguish_equal_bytes() {
+        let base = tempfile::tempdir().unwrap();
+        let mut custody = with_custody(base.path());
+        let listener = custody.bind().unwrap();
+        let path = base.path().join("installed/service/actor.sock");
+        let stream = UnixStream::connect(&path).unwrap();
+        drop(stream);
+        assert!(ListenerCustody::fixture(base.path(), (custody.owner, custody.ids.1)).is_err());
+        let record = [0xaa; ENROLLMENT_LEN];
+        let first = custody.publish(&record).unwrap();
+        let second = custody.publish(&record).unwrap();
+        assert!(custody.verify_enrollment(&first).is_err());
+        custody.verify_enrollment(&second).unwrap();
+        let named = base.path().join("installed").join(ENROLLMENT_FILE);
+        assert_eq!(std::fs::read(named).unwrap(), record);
+        drop(listener);
+        custody.retire_leaf().unwrap();
+        assert!(!path.exists());
+        drop(custody);
+        assert!(with_custody(base.path()).bind().is_ok());
+    }
+
+    #[test]
+    fn refuse_same_shape_socket_substitution_and_leave_the_foreign_inode() {
+        let base = tempfile::tempdir().unwrap();
+        let mut custody = with_custody(base.path());
+        let listener = custody.bind().unwrap();
+        let path = base.path().join("installed/service/actor.sock");
+        std::fs::rename(&path, path.with_file_name("old")).unwrap();
+        let foreign = UnixListener::bind(&path).unwrap();
+        let pin = open(&custody.parent, SOCKET, PIN).unwrap();
+        Acl::Socket.apply(&pin, custody.ids, custody.owner).unwrap();
+        drop(listener);
+        assert!(custody.retire_leaf().is_err());
+        assert!(path.exists());
+        drop(custody);
+        assert!(with_custody(base.path()).bind().is_err());
+        drop(foreign);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn refuse_bare_mode_wrong_qualifier_and_default_acl() {
+        let base = tempfile::tempdir().unwrap();
+        let mut custody = with_custody(base.path());
+        let listener = custody.bind().unwrap();
+        let record = [7; ENROLLMENT_LEN];
+        let published = custody.publish(&record).unwrap();
+        fs::fremovexattr(&published.pin, ACCESS).unwrap();
+        fs::fchmod(&published.pin, Mode::from_raw_mode(0o440)).unwrap();
+        assert!(custody.verify_enrollment(&published).is_err());
+        let expected = Acl::Record.entries(custody.owner);
+        let mut extra_group = expected.to_vec();
+        let mut group_entry = [0; 8];
+        group_entry[..2].copy_from_slice(&0x08_u16.to_le_bytes());
+        group_entry[4..].copy_from_slice(&custody.ids.1.wrapping_add(1).to_le_bytes());
+        extra_group.splice(28..28, group_entry);
+        fs::fsetxattr(&published.pin, ACCESS, &extra_group, XattrFlags::empty()).unwrap();
+        assert!(custody.verify_enrollment(&published).is_err());
+        let wrong = Acl::Record.entries(custody.owner.wrapping_add(1));
+        fs::fsetxattr(&published.pin, ACCESS, &wrong, XattrFlags::empty()).unwrap();
+        assert!(custody.verify_enrollment(&published).is_err());
+        fs::fsetxattr(
+            &custody.parent,
+            DEFAULT,
+            &Acl::Directory.entries(custody.owner),
+            XattrFlags::empty(),
+        )
+        .unwrap();
+        assert!(custody.publish(&record).is_err());
+        drop(listener);
+        assert!(custody.retire_leaf().is_err());
+    }
+}

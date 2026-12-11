@@ -21,6 +21,7 @@ use crate::{
         layout::Layout,
         linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
         native::{PrivateStage, read_private_stage},
+        unix::bootstrap::require_actor_launch,
     },
     vm::linux_installed::{
         ActorBackendProxy, ActorRpc, GrantIssuer, LeafRegistry, guest_journal_server,
@@ -104,6 +105,7 @@ pub(crate) fn open_native_effects(
 
 fn compose(layout: &Layout, stage: PrivateStage) -> Result<Arc<dyn InstalledTestEffects>> {
     let enrollment = Arc::clone(stage.candidate());
+    crate::service::unix::bootstrap::verify_closed_roster()?;
     let pins = profile_pins(&stage)?;
     let (_, anchor, runtime) = stage.storage_roles();
     let storage = qualify_storage((&pins, stage.custody_pins()), (anchor, runtime))
@@ -172,7 +174,12 @@ impl NativeInstalledEffects {
 }
 
 impl StagedRoute {
-    pub(super) fn accept(&self, effects: &NativeInstalledEffects) -> Result<SessionParts> {
+    pub(super) fn accept(
+        &self,
+        effects: &NativeInstalledEffects,
+        opening_stop: &AtomicBool,
+    ) -> Result<(SessionParts, ActorRoute)> {
+        require_actor_launch()?;
         let d = self.deployment.current(None)?;
         ensure!(
             d.writer_epoch != [0; 16],
@@ -203,13 +210,26 @@ impl StagedRoute {
                 rustix::process::getgid().as_raw(),
             ),
         };
-        let route = ActorRoute::bind(
+        let state = effects
+            .qualifier_dir
+            .parent()
+            .context("installation state directory")?;
+        let mut route = ActorRoute::bind(
             Path::new(RUN_BASE),
+            state,
             cfg,
             Arc::new(KernelProbe),
             Arc::clone(&effects.clock),
         )?;
-        let session = Arc::new(route.accept()?);
+        let session = match route.accept(opening_stop) {
+            Ok(session) => Arc::new(session),
+            Err(error) => {
+                route
+                    .retire()
+                    .context("listener cleanup incomplete after actor refusal")?;
+                return Err(error);
+            }
+        };
         self.slot.bind(session.clone())?;
         let grants = Arc::new(GrantRegistry::new(session.epoch()).context("grant epoch")?);
         let stop = Arc::new(AtomicBool::new(false));
@@ -222,6 +242,17 @@ impl StagedRoute {
             leaves,
         ))?;
         session.spawn_heartbeat(Arc::clone(&grants), Arc::clone(&stop))?;
-        Ok((session, grants, stop))
+        Ok(((session, grants, stop), route))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::require_actor_launch;
+    use crate::service::unix::bootstrap::LaunchClosed;
+
+    #[test]
+    fn stock_activation_refuses_an_actor_launch_with_a_typed_reason() {
+        assert_eq!(require_actor_launch(), Err(LaunchClosed));
     }
 }

@@ -8,6 +8,9 @@ use std::{
 };
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod bootstrap;
+
 pub struct Signals {
     term: Signal,
     int: Signal,
@@ -94,6 +97,29 @@ impl Reporter for Notify {
 pub fn run() -> ExitCode {
     // Service-only process: ensure no temporary socket/journal is exposed.
     crate::unix_ffi::umask(0o077);
+    #[cfg(target_os = "linux")]
+    {
+        use super::{config::Rights, layout::Layout, native};
+        if native::require_service_identity().is_err() {
+            return ExitCode::Permissions;
+        }
+        let Ok(layout) = Layout::system() else {
+            return ExitCode::Layout;
+        };
+        let rights = match native::read_service_rights(&layout) {
+            Ok(rights) => rights,
+            Err(error) => return super::application::category(error),
+        };
+        match rights {
+            Rights::Standard => bootstrap::run(),
+            Rights::Admin => run_ordinary(Rights::Admin),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    run_ordinary()
+}
+
+fn run_ordinary(#[cfg(target_os = "linux")] rights: super::config::Rights) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -101,9 +127,11 @@ pub fn run() -> ExitCode {
         Ok(runtime) => runtime,
         Err(_) => return ExitCode::Layout,
     };
-    let code = runtime.block_on(run_application(
-        &mut super::application::ServiceApplication::native(),
-    ));
+    let mut app = super::application::ServiceApplication::native(
+        #[cfg(target_os = "linux")]
+        rights,
+    );
+    let code = runtime.block_on(run_application(&mut app));
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
     code
 }

@@ -320,7 +320,17 @@ pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
     }
 
     /// P2: binds the actor route after the existing VM store and storage writer are bound.
-    fn bind_route(&self, _: &VmController<InstalledClock>, _: &InstalledScope) -> Result<()> {
+    fn bind_route(
+        &self,
+        _: &VmController<InstalledClock>,
+        _: &InstalledScope,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Release listener custody after admission and workload drainage.
+    fn retire_route(&self) -> Result<()> {
         Ok(())
     }
 

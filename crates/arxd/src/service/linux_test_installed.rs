@@ -23,6 +23,13 @@ mod authority;
 #[cfg(test)]
 #[path = "linux_test_installed/tests/dormant.rs"]
 mod dormant;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+mod filesystem;
 #[cfg(any(test, target_os = "linux"))]
 mod inverse;
 #[cfg(all(
