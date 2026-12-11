@@ -138,7 +138,7 @@ async fn step3c1_runtime_shutdown_drains_an_already_held_checkpoint_before_closi
             Ok(())
         })
         .unwrap();
-    let (held, ready) = mpsc::channel();
+    let (acquired, ready) = mpsc::channel();
     std::thread::scope(|threads| {
         let stopping_runtime = runtime.clone();
         let stopper = threads.spawn(move || {
@@ -148,7 +148,7 @@ async fn step3c1_runtime_shutdown_drains_an_already_held_checkpoint_before_closi
         store
             .transact_guarded(prepare, |_| {
                 let guard = hold()?;
-                held.send(()).unwrap();
+                acquired.send(()).unwrap();
                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
                 while !grant.fixture_checkpoint_admission_sealed() {
                     assert!(
