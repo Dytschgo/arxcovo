@@ -1,3 +1,19 @@
+# Docs Batch 48 — exact base `bd64e195` (2026-12-11)
+
+This docs-only batch records merged PR [#872](https://github.com/Dytschgo/arxcovo/pull/872) (`bd64e1954d50d713a4b352bc9560aceb566bd1b8`), the Step 3c-1 Option B decision and current PR #873 state. Latest merged PR is [#872](https://github.com/Dytschgo/arxcovo/pull/872). GitHub showed #873 OPEN, not draft, and unmerged when checked.
+
+| PR / change | Scope and outcome | Builder / independent review |
+| --- | --- | --- |
+| [#872](https://github.com/Dytschgo/arxcovo/pull/872) `bd64e195` | Docs Batch 47 merged. | Docs coordinator; R1 Sol BLOCK findings fixed in `a6039af2`, delta BLOCK wording fixed in `5510a877`. |
+| Step 3c-1 fix 8, commit `432abaa55` | Owner chose Option A revised on 2026-12-11. Shutdown sealing and clock-failure withdrawal paths were fixed; four regressions changed red → green. Sol review PASS. Independent Astra review BLOCKed on A1 and A2, with B1 recorded as category (b). | Codex `gpt-6.2-sol` high, default (`47178470`) / separate-thread Sol PASS (`69afb5dc`); separate-thread Astra BLOCK (`4b78229e`). |
+| Step 3c-1 owner decision and [#873](https://github.com/Dytschgo/arxcovo/pull/873) | Owner chose Option B on 2026-12-11, accepted A1, A2 and B1 as known issues, directed merge of #873 and unblocked the path forward. #873 was OPEN, not draft, unmerged at the time checked. The accepted issues require re-assessment in the ADR 0100 Step 5 whole-path review. | Owner decision relayed via babysitter; GitHub PR state checked directly. |
+| Dropped Ubuntu mirror repair experiment | Three repair attempts were dropped after independent Astra reviews BLOCKed them. One 51.87-minute main incident is run `48533571778`; ROADMAP records the four final blockers. | Codex `gpt-6.2-sol-high` / independent Codex `gpt-6.2-astra-high`; attempts `3b71abbb2`, `3cd5cce81`, `1909804c2`. |
+| Windows owner-store fixture diagnosis | Fix 8 reproduced 19 `SetNamedSecurityInfoW` error 5 failures without inherited owner FullControl on task TMP (2,923/19), while the full Windows `arxd --lib` run passed 2,942/0 with the inheritable ACE. Recorded as a scratch ACL artifact; see `docs/dev-scratch.md`. | Fix 8 builder report and independent reviews. |
+
+Step 3c-2 and 3c-3 are unblocked by the Option B decision and proceed in parallel, followed by 3d → 3e (including the granted `inspection.rs:392` fix) → Step 4 → 5 → 6. This batch records the owner decision; it does not claim milestone acceptance. Linux runtime behavior and `composed.rs:218` are **unverified on real hardware**. Sentinel is untouched.
+
+`metrics/experiments.jsonl` appends one lane C row for the dropped Ubuntu mirror repair (`main_red_minutes_incident`, 51.87 minutes before, no after measurement). ROADMAP records A1, A2, B1, the Ubuntu mirror refusal and the Windows scratch ACL finding.
+
 ## Docs Batch 47 — exact main `bf6cee25` (2026-12-11)
 
 This docs-only batch records merged PRs #869–#871. Latest merged PR is [#871](https://github.com/Dytschgo/arxcovo/pull/871) (`bf6cee255aafa9c44f4617eba9167dc9a56882a5`).
@@ -53,7 +69,7 @@ This docs-only batch records the six merged Ratchet PRs since Docs Batch 44 (#85
 - **P2:** `crates/arxd/src/vm/linux_storage/native/installed/custody/helper/effect_wire.rs:406` floors elapsed milliseconds, allowing the reconstructed helper deadline to extend almost 1 ms beyond the wire deadline.
 - **P2:** `crates/arxd/src/vm/linux_storage/native/provisioning/mounts.rs:215` accepts mode 0750 despite an extended ACL granting effective directory access to an unrelated UID (or denying the installing owner).
 
-Per the owner's no-chaining rule, the slice stays parked and the options memo (A recommended, B, C) went to the owner via the babysitter. Steps 3c-2/3c-3 are blocked. Step 3d (`7f5917e2`) and 3e (`0bc7fd9c`) are prepared but not merged. The 0750 outer-directory layout decision is already recorded in Batch 44 and is unchanged. Sentinel is untouched. Linux/Sentinel runtime paths remain **unverified on real hardware**.
+Per the owner's no-chaining rule, the slice was parked pending the options memo. The owner chose Option B on 2026-12-11, accepting A1, A2 and B1 as known issues and unblocking Steps 3c-2 and 3c-3 to proceed in parallel. Step 3d (`7f5917e2`) and 3e (`0bc7fd9c`) were prepared but not merged at that decision point. The 0750 outer-directory layout decision is unchanged. Sentinel is untouched. Linux/Sentinel runtime paths remain **unverified on real hardware**.
 
 **In flight:** Ratchet P Batch 3 aims to reduce pedantic warnings 25 → about 12. Codex `gpt-6.2-sol` high builder; independent separate-thread Codex `gpt-6.2-sol` high R1 BLOCK because `QualifierLaunch::prepare` at `crates/arxd/src/vm/windows/qualification/launch.rs:287` borrows the single-use launch permit, losing compile-time single-use enforcement. Fix request 1 was sent to the builder; its counter is 1 failed fix.
 
