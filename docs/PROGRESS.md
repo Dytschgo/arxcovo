@@ -1,3 +1,33 @@
+## Docs Batch 50 — exact main `444dafdc` (2026-12-11)
+
+This docs-only batch records the merges since Batch 49 in main order: [#882](https://github.com/Dytschgo/arxcovo/pull/882), [#883](https://github.com/Dytschgo/arxcovo/pull/883), [#881](https://github.com/Dytschgo/arxcovo/pull/881), and [#884](https://github.com/Dytschgo/arxcovo/pull/884). Batch 49 itself is [#879](https://github.com/Dytschgo/arxcovo/pull/879). Latest merged PR is [#884](https://github.com/Dytschgo/arxcovo/pull/884) (`444dafdc22cc4b23781baf4bd621e58a0c808e53`).
+
+| PR / task | Scope and evidence | Provider / model / effort / outcome |
+| --- | --- | --- |
+| [#879](https://github.com/Dytschgo/arxcovo/pull/879) | Batch 49 recorded the #874–#878 merges and owner decisions. Merged at `4b4ba581`. | Docs builder Codex / `gpt-6-luna` / medium / default; separate Sol review / `gpt-6.2-sol` / high / default; delta PASS; merged |
+| [#882](https://github.com/Dytschgo/arxcovo/pull/882) | Runner option C: no paid runner; hosted Arch guest rows are deferred to Sentinel and labeled “unverified — deferred to Linux hardware qualification (owner 2026-12-11, option C).” Merged at `c9228c72`. | Coordinator docs / no delegated builder; separate Sol review / `gpt-6.2-sol` / high / default; R1 correction and delta PASS; merged |
+| [#883](https://github.com/Dytschgo/arxcovo/pull/883) | ADR 0101 D2-1 ships with 0xc1 sequencing under owner option A. D2-2 is gated on sending the pre-exec pin mechanism back to the owner in an options memo before any build. Merged at `c208f9b7`; hosted macOS runner capacity canceled three automatic attempts, and a manual fourth attempt passed. | ADR builder Codex / `gpt-6.2-astra` / high / default; separate review outcome and model not specified in the evidence log; merged |
+| [#881](https://github.com/Dytschgo/arxcovo/pull/881) | D1 private LH-03 reservation V24. Builder attempts 1–3 failed on fixtures, a hard-coded schema version, and the supervisor/hang/deadline cases. A fresh Sol diagnosis found three exact defects, including a product 1 ms cleanup-cutoff overrun. The one standing-exception fix passed stage 1 review and the full hosted Linux suite (3,564/3,564; 43 known skips); lint-only follow-up passed review. Update-branch commit `8942e844` carried the identical patch. Merged at `9c07c51c`. | Builder and fresh diagnosis/standing-exception fixer Codex / `gpt-6.2-sol` / high / default; separate Sol two-stage review / `gpt-6.2-sol` / high / default PASS; Sol lint fixer/reviewer / high / default PASS; merged |
+| [#884](https://github.com/Dytschgo/arxcovo/pull/884) | ADR 0009/0018/0091/0101 unit ABI and ordinary endpoint lifetime, owner option A. Merged at `444dafdc`. C11 `retained_joiners_promote_and_reconcile` failed once with “gated RPC caller refused” (run [48878313305](https://github.com/Dytschgo/arxcovo/actions/runs/48878313305), job `150313094470`, `promotion_campaign.rs:696`) and passed on rerun. | ADR builder and review/delta Codex / `gpt-6.3-astra` / high / default PASS; merged |
+
+### D2-1 #880 — PARKED; awaiting owner
+
+The D2-1 builder's first three attempts were: attempt 1 fixed compile and fixture failures, then Linux CI found a source-pin regression; attempt 2 moved TEST scheduling out of `start_discovery`, and the full Linux suite passed; attempt 3 completed the 0xc1 implementation and required CI passed. Review then parked the slice on exact security and coverage defects. The owner selected option A for 0xc1 sequencing, with the D2-2 pre-exec pin memo gate, and option A for unit ABI / ordinary endpoint lifetime using Astra 6.3. The authorized follow-up `a91a40fa` passed required CI, including Linux 3,587/3,587 (43 known skips), but review found four exact defects: two test-coverage gaps and two security defects (publication before mode/owner, and stop-cleanup without a live-bound check). One Astra 6.3 security pass returned INCOMPLETE because it supplied an evidence inventory only; a fresh Astra 6.2 reviewer then completed the security review. Together with the separate Sol review, the four defects left #880 parked and escalated to the owner. No further fix is authorized in this record.
+
+The E3 native-evidence harness repeatedly reached its 480 s deadline at `tools/ci/e3-native/driver.py:236` on non-required checks: #880 runs [48842080454](https://github.com/Dytschgo/arxcovo/actions/runs/48842080454), [48858953615](https://github.com/Dytschgo/arxcovo/actions/runs/48858953615), and [48883216110](https://github.com/Dytschgo/arxcovo/actions/runs/48883216110). See ROADMAP.
+
+For #880, the first builder was Codex `gpt-6.2-sol` high, default. The owner-authorized one-time fix used Codex `gpt-6.3-astra` high, default. Separate Sol `gpt-6.2-sol` high review found two coverage gaps; Astra `gpt-6.3-astra` high security review was INCOMPLETE (inventory only), then a fresh Astra `gpt-6.2-astra` high security review found two security defects. All delegates in this window used `serviceTier: default`.
+
+### Owner decisions and coordinator evidence
+
+- **2026-12-11, runner option C:** no paid runner. Hosted Arch rows are deferred to Sentinel, with the specified unverified label; #882 records the decision.
+- **2026-12-11, #880 option A:** sequence D2-1 at 0xc1. Before any D2-2 build, the pre-exec pin mechanism must return to the owner as an options memo.
+- **2026-12-11, #880 option A:** unit ABI and ordinary endpoint lifetime, using Astra 6.3 for the amendment and one fresh builder. The subsequent reviewed fix is parked at the owner decision gate.
+- The earlier R1/Q1/S1 decisions remain recorded in their prior evidence and are not repeated here.
+- Draft pushes proceeded without local cross-target checks while free RAM was below 20 GiB; hosted CI supplied the cross-target evidence. Diagnostics were obtained through the Mutants dispatch. This is the coordinator's RAM-gate ruling for this window.
+
+Current blockers: #880 awaits the owner; D2-2 awaits the owner's pre-exec pin memo gate; LH-07 waits on D2-1. Linux hardware qualification is “unverified — deferred to Linux hardware qualification (owner 2026-12-11, option C).” Runtime paths remain **unverified on real hardware**.
+
 # Docs Batch 49 — exact main `f57df46b` (2026-12-11)
 
 This docs-only batch records merged PRs [#874](https://github.com/Dytschgo/arxcovo/pull/874) (`1f128974`), [#876](https://github.com/Dytschgo/arxcovo/pull/876) (`cbb3abc8`), [#875](https://github.com/Dytschgo/arxcovo/pull/875) (`01a9bb72`), [#878](https://github.com/Dytschgo/arxcovo/pull/878) (`2dfc461b`) and [#877](https://github.com/Dytschgo/arxcovo/pull/877) (`f57df46b`), in exact main merge order. Latest merged PR is [#877](https://github.com/Dytschgo/arxcovo/pull/877) (`f57df46b1ea3e718d2d2b0022401859b81ae8f6b`).
