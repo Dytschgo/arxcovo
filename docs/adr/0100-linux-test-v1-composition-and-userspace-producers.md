@@ -607,7 +607,7 @@ datagram pair have separate endpoints and protocols.
   Persist the new grant's `alloc_*` fields at acquisition. Neither acquire
   nor the over-budget refusal inserts a scope or allocation row. The first
   successful in-budget `writer.plan` records the scope and allocation
-  (`vm/linux_storage/writer.rs:290-344`) and marks the reservation as having
+  (`vm/linux_storage/writer.rs:290-344` at `1f1289745`) and marks the reservation as having
   entered storage in that transaction. Only the original live probe may
   reacquire after its deliberate interruption, on the same held claim and scope.
 
@@ -658,6 +658,28 @@ old work. It never reruns either producer or fabricates an LH receipt.
    case drain the cleanup session, retire its lease and verify the durable
    terminal record before step 3. At that point this reservation ceases to
    block TEST. Normal bootstrap and the remaining TEST gates still apply.
+
+   **Same-boot sync after the first LH-03 plan.** For a held Qualification
+   claim still `pending` with NULL object identity and `dispose_intent = 0`,
+   custody may authorize `SyncFlatAbsence` on the authenticated cleanup-only
+   lease. Bind the authorization to the fenced predecessor's invocation,
+   boot, writer binding and epoch, the current cleanup lease and epoch, and
+   the exact reservation, held allocation, scope, anchor and journal. Confirm
+   descriptor drainage, release, the designated Staging owner, an absent
+   leaf and independent zero bytes and zero live objects above baseline.
+   Recheck the held tuple under admission exclusion before dispatch.
+
+   The installed helper's wire gate must match this distinct same-boot
+   authorization to the request and active lease for this verb alone.
+   Ordinary same-boot writers still refuse it. Cross-boot requests still
+   require the existing prior-boot proof. The gate and its refusal test are
+   in `vm/linux_storage/native/installed/custody/helper/effect_wire.rs:129-145,523-531`
+   at `1f1289745`. Under its native fence the helper verifies the owner and
+   exact leaf absence, fsyncs only the parent, then verifies absence again
+   (`operations.rs:225-262` beside `effect_wire.rs` at the same revision).
+   Require the matching confirmation and fresh independent zero usage before
+   settlement. Missing or mismatched evidence keeps TEST closed.
+
 2. If the stored boot differs and an allocation is held, keep normal dispatch
    closed. Pin its journal, predecessor writer binding/epoch and boot ID,
    exact allocation (including generation), scope and held anchor. Authenticate
@@ -1919,12 +1941,17 @@ Step 3c-3 also requires these checks for the 2026-12-11 amendment:
   operation pruning past the retry window, then reopen. Verify the receipt
   still joins to its operation and scope, the successful activity survives,
   and the exact terminal record commits without another effect or discharge.
-- **P1 cleanup on reopen.** Close and open after the first plan on the same
-  boot and across boots. Initially withhold a compatible authenticated stage,
-  then supply it. Assert no normal grant or TEST admission during refusal,
-  flat cleanup or a pending terminal write. Verify cleanup of the exact
-  claim, a durable terminal record and lease drainage. With all other gates
-  satisfied, assert normal bootstrap and TEST admission then proceed. Count
+- **P1 cleanup on reopen.** Close immediately after the first plan commits,
+  before helper dispatch. Reopen on the same boot and across boots. Initially
+  withhold a compatible authenticated stage, then supply it. Assert no
+  normal grant or TEST admission during refusal,
+  flat cleanup or a pending terminal write. Exercise the real installed helper
+  wire gate. On the same boot, an ordinary activation, a substituted claim
+  or a missing held claim must refuse the sync with zero effects. For the
+  exact authorized claim assert parent fsync only, fresh absence and fresh
+  independent zero usage before settlement. Verify the durable terminal
+  record and retirement of the drained cleanup lease precede normal grant
+  publication. With all other gates satisfied, TEST admission then proceeds. Count
   zero producer calls and zero newly supplied LH receipts during recovery.
 - **Admission authority.** Try to reserve with only a transaction ID, stage
   contents or a spent-nonce readback. With a genuine capability, vary the
