@@ -271,10 +271,13 @@ impl InstalledTestEffects for NativeInstalledEffects {
             let _ = self.catalog.set(binding);
         }
         if let Some(route) = &self.route {
-            route
-                .deployment
-                .custody()
-                .bind_store(controller.share_native_store())?;
+            let custody = route.deployment.custody();
+            custody.bind_store(
+                controller.share_native_store(),
+                scope.clone(),
+                self.clock.clone(),
+            )?;
+            self.live.bind_storage(custody.settlement())?;
         }
         Ok(())
     }

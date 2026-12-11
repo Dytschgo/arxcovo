@@ -4,13 +4,19 @@
 use super::{
     descriptors::Held,
     helper,
+    journal::{GrantCandidate, StorageTx, SupervisorJournal},
     recovery::{self, Recovery, RecoveryJournal},
+    store_recovery::StoreRecovery,
     turnover::SessionSlot,
 };
 use crate::{
-    service::linux_test_installed::runtime::{CheckpointGuard, CloneGrantEdge},
-    store::vm::VmStore,
+    service::linux_test_installed::{
+        clock::PairedClock,
+        runtime::{CheckpointGuard, CloneGrantEdge},
+    },
+    store::vm::{VmStore, installed_linux::InstalledScope, new_id},
     vm::{
+        Id,
         linux_storage::{
             clone::{
                 enrollment::Enrollment,
@@ -19,10 +25,12 @@ use crate::{
             native::{
                 effects::owner_authority::{
                     InstalledWriterIssuer, InstalledWriterLease,
-                    contract::{Assignment, EnrollmentPin},
+                    contract::{Assignment, LeasePin},
                 },
                 guest::epoch_digest,
-                installed::UNCONFIRMED,
+                installed::{StorageProfile, UNCONFIRMED},
+                lease::VolumeProbe,
+                qualification::{ProbeCustody, WriterStamp},
             },
         },
         linux_test_admission::native::ledger::GuestLedger,
@@ -145,7 +153,7 @@ pub(super) fn serve(
     held: &Held,
     manager: OwnedFd,
     store: &VmStore,
-    journal: Option<&dyn RecoveryJournal>,
+    installed: (&InstalledScope, &PairedClock),
     (ready, queue, published): (&SyncSender<Result<()>>, &Receiver<Call>, &PublishedWriter),
     by: Instant,
 ) {
@@ -159,7 +167,7 @@ pub(super) fn serve(
             )?;
             let host = ManagerSession {
                 port: &manager,
-                pins: held.descriptors.roles.profile().enrollment,
+                held,
             };
             let (id, gid, anchor, baseline_objects, baseline_bytes) =
                 held.pins.designated_probe.scope;
@@ -172,13 +180,14 @@ pub(super) fn serve(
                     baseline_objects,
                     baseline_bytes,
                 },
-                owner: host.pins.owner,
+                owner: held.descriptors.roles.profile().enrollment.owner,
                 enrollment: &enrollment,
                 manager: &host,
                 slot: SessionSlot::default(),
                 published,
+                installed: Some(installed),
             };
-            let outcome = custody.run(journal, ready, queue, by);
+            let outcome = custody.run(None, ready, queue, by);
             let cleared = published.set(None);
             let drained = custody
                 .slot
@@ -198,29 +207,78 @@ struct Custody<'a> {
     manager: &'a dyn SessionManager,
     slot: SessionSlot<WriterLink>,
     published: &'a PublishedWriter,
+    installed: Option<(&'a InstalledScope, &'a PairedClock)>,
 }
 
 trait SessionManager {
     fn start(&self, target: Target, active: Option<Activation>, by: Instant) -> Result<WriterLink>;
+    fn prepare(
+        &self,
+        _: &WriterLink,
+        _: Target,
+        _: Activation,
+        _: Instant,
+    ) -> Result<Option<GrantCandidate>> {
+        Ok(None)
+    }
     fn bind(&self, link: &WriterLink, active: Activation, by: Instant) -> Result<()>;
     fn drain(&self, link: WriterLink, by: Instant) -> Result<()>;
 }
 
 struct ManagerSession<'a> {
     port: &'a ManagerPort,
-    pins: EnrollmentPin,
+    held: &'a Held,
 }
 
 impl SessionManager for ManagerSession<'_> {
     fn start(&self, target: Target, active: Option<Activation>, by: Instant) -> Result<WriterLink> {
+        let pins = self.held.descriptors.roles.profile().enrollment;
         helper::qualify(
             self.port.rendezvous(target, active, by)?,
             target,
-            self.pins.workspace,
-            (self.pins.owner, self.pins.primary_gid),
-            self.pins.invocation,
+            pins.workspace,
+            (pins.owner, pins.primary_gid),
+            pins.invocation,
             by,
         )
+    }
+
+    fn prepare(
+        &self,
+        link: &WriterLink,
+        target: Target,
+        activation: Activation,
+        by: Instant,
+    ) -> Result<Option<GrantCandidate>> {
+        let data = link.prepare(self.port, activation, target.allocation, by)?;
+        let expected = self.held.descriptors.roles.profile();
+        let selected = StorageProfile::from_pins(&data.profile).map_err(|_| UNCONFIRMED)?;
+        ensure!(
+            selected.enrollment == expected.enrollment
+                && selected.limits == expected.limits
+                && selected.scope == target.scope
+                && data.allocation == target.allocation,
+            UNCONFIRMED
+        );
+        let volume = self.held.volume().observe()?;
+        ensure!(
+            volume.backing == self.held.pins.backing[0].incarnation,
+            UNCONFIRMED
+        );
+        Ok(Some(GrantCandidate {
+            pin: LeasePin {
+                assignment: Assignment {
+                    enrollment: expected.enrollment,
+                    allocation: target.allocation,
+                    scope: target.scope,
+                    limits: expected.limits,
+                },
+                lease: activation.lease,
+                generation: activation.generation,
+            },
+            facts: data.facts,
+            volume,
+        }))
     }
 
     fn bind(&self, link: &WriterLink, active: Activation, by: Instant) -> Result<()> {
@@ -268,10 +326,10 @@ impl Selection {
 }
 
 #[derive(Clone, Copy)]
-struct Session {
-    target: Target,
-    binding: WriterBinding,
-    activation: Activation,
+pub(super) struct Session {
+    pub(super) target: Target,
+    pub(super) binding: WriterBinding,
+    pub(super) activation: Activation,
 }
 
 impl Custody<'_> {
@@ -289,16 +347,41 @@ impl Custody<'_> {
         let manager = self.manager;
         let drain = |link: WriterLink| manager.drain(link, by);
         if let Some(prior) = prior {
-            let port = port.ok_or(UNCONFIRMED)?;
-            let active = prior.activate(self.store, port)?;
-            let link = self
-                .slot
-                .select(self.store, first, WriterLink::check, drain, || {
-                    manager.start(first, Some(active), by)
-                })?;
-            let outcome = link
-                .await_ready(active, by)
-                .and_then(|()| recovery::run(self.store, port, &prior, active, link, by));
+            let outcome = if let Some(port) = port {
+                let active = prior.activate(self.store, port)?;
+                let link = self
+                    .slot
+                    .select(self.store, first, WriterLink::check, drain, || {
+                        manager.start(first, Some(active), by)
+                    })?;
+                link.await_ready(active, by)
+                    .and_then(|()| recovery::run(self.store, port, &prior, active, link, by))
+            } else {
+                let (scope, clock) = self.installed.ok_or(UNCONFIRMED)?;
+                let now = clock.sample()?.vm().utc_ms;
+                let leases = SupervisorJournal(self.store);
+                let active = planned_activation(
+                    self.store,
+                    &leases,
+                    journal,
+                    Some((prior.epoch, prior.boot)),
+                )?;
+                let link = self
+                    .slot
+                    .select(self.store, first, WriterLink::check, drain, || {
+                        manager.start(first, Some(active), by)
+                    })?;
+                let candidate = manager
+                    .prepare(link, first, active, by)?
+                    .ok_or(UNCONFIRMED)?;
+                let port =
+                    StoreRecovery::new(self.store, scope, now, Some((active, candidate)), None);
+                let durable = prior.activate(self.store, &port)?;
+                ensure!(active == durable, UNCONFIRMED);
+                manager
+                    .bind(link, active, by)
+                    .and_then(|()| recovery::run(self.store, &port, &prior, active, link, by))
+            };
             let drained = self.slot.retire(drain);
             outcome.and(drained)?;
         }
@@ -326,7 +409,9 @@ impl Custody<'_> {
             |link| manager.drain(link, by),
             || manager.start(target, None, by),
         )?;
-        let port = port.ok_or(UNCONFIRMED)?;
+        let leases = SupervisorJournal(self.store);
+        let planned = planned_activation(self.store, &leases, journal, None)?;
+        let candidate = manager.prepare(link, target, planned, by)?;
         let (epoch, activation) = self.store.transact_guarded(
             |db| {
                 link.check()?;
@@ -338,7 +423,23 @@ impl Custody<'_> {
                     }
                     Ok(())
                 })?;
-                let active = port.open_writer(db, epoch, target.scope, target.allocation)?;
+                let active = if let Some(candidate) = candidate {
+                    ensure!(
+                        planned.epoch == epoch.number
+                            && candidate.pin.assignment.enrollment.binding == epoch.binding
+                            && candidate.pin.assignment.enrollment.journal == journal,
+                        UNCONFIRMED
+                    );
+                    leases.grant(StorageTx::within(db), &candidate.pin.assignment, candidate)?;
+                    planned
+                } else {
+                    port.ok_or(UNCONFIRMED)?.open_writer(
+                        db,
+                        epoch,
+                        target.scope,
+                        target.allocation,
+                    )?
+                };
                 active.validate()?;
                 ensure!(
                     active.epoch == epoch.number && active.previous_boot.is_none(),
@@ -355,13 +456,99 @@ impl Custody<'_> {
             journal,
             boot: self.enrollment.boot,
         };
-        self.published.set(Some((binding, link.health())))?;
-        Ok(Session {
+        let session = Session {
             target,
             binding,
             activation,
-        })
+        };
+        if candidate.is_some() {
+            let witness = ActiveProbe {
+                store: self.store,
+                session: &session,
+                health: link.health(),
+            };
+            witness.stamp()?;
+        }
+        self.published.set(Some((binding, link.health())))?;
+        Ok(session)
     }
+}
+
+fn planned_activation(
+    store: &VmStore,
+    leases: &SupervisorJournal<'_>,
+    journal: [u8; 32],
+    prior: Option<(i64, Id)>,
+) -> Result<Activation> {
+    let (epoch, previous_boot) = if let Some((epoch, boot)) = prior {
+        (epoch, Some(boot))
+    } else {
+        let saved = store.read_only(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT epoch FROM linux_test_writer_v1 WHERE singleton=1",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .unwrap_or(0))
+        })?;
+        (saved.checked_add(1).ok_or(UNCONFIRMED)?, None)
+    };
+    Ok(Activation {
+        epoch,
+        previous_boot,
+        lease: new_id()?,
+        generation: leases.next_generation(StorageTx::open(), journal)?,
+    })
+}
+
+struct ActiveProbe<'a> {
+    store: &'a VmStore,
+    session: &'a Session,
+    health: WriterHealth,
+}
+
+impl ProbeCustody for ActiveProbe<'_> {
+    fn stamp(&self) -> Result<WriterStamp, Denied> {
+        let session = self.session;
+        let leases = SupervisorJournal(self.store);
+        self.health.check().map_err(|_| UNCONFIRMED)?;
+        self.store
+            .read_only(|db| {
+                let record = active_grant(&leases, db, session)?;
+                Ok(WriterStamp {
+                    owner: record.pin.assignment.enrollment.owner,
+                    epoch: session.binding.epoch,
+                    lease: session.activation.lease,
+                })
+            })
+            .map_err(|_| UNCONFIRMED)
+    }
+}
+
+pub(super) fn active_grant(
+    leases: &SupervisorJournal<'_>,
+    db: &Connection,
+    session: &Session,
+) -> Result<super::journal::GrantRecord> {
+    session.binding.check(db)?;
+    let record = leases.current(StorageTx::within(db), session.activation.lease)?;
+    let pin = record.pin;
+    let binding = session.binding;
+    ensure!(
+        pin.assignment.enrollment.binding == binding.epoch.binding
+            && pin.assignment.enrollment.journal == binding.journal
+            && pin.assignment.enrollment.boot == binding.boot
+            && pin.assignment.scope == session.target.scope
+            && pin.assignment.allocation == session.target.allocation
+            && pin.generation == session.activation.generation
+            && record
+                .bound_writer_epoch
+                .is_none_or(|epoch| epoch == binding.epoch.number),
+        UNCONFIRMED
+    );
+    Ok(record)
 }
 
 fn hold_authority<'a>(

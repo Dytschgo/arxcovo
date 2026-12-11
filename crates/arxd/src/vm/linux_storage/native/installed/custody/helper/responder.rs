@@ -228,6 +228,7 @@ struct Active {
     cgroup: OwnedFd,
     provisioning: OwnedFd,
     ticket: Option<Ticket>,
+    prepared: Option<super::resource::ScopedResources>,
 }
 
 impl Broker<'_> {
@@ -301,24 +302,37 @@ impl Broker<'_> {
                     };
                     respond(socket, reply_to, reply, &[], by)?;
                 }
-                Request::Bind {
+                Request::Prepare {
                     supervisor,
                     helper,
                     scope,
                     activation,
+                    allocation,
                 } => {
-                    ensure!(
-                        supervisor == self.supervisor.invocation
-                            && activation.previous_boot.is_none(),
-                        UNCONFIRMED
-                    );
+                    ensure!(supervisor == self.supervisor.invocation, UNCONFIRMED);
                     let ticket = Ticket {
                         supervisor,
                         helper,
                         scope,
                         activation,
                     };
-                    self.provision(ticket, by)?;
+                    let prepared = self.prepare(ticket, allocation, by)?;
+                    respond(socket, reply_to, prepared, &[], by)?;
+                }
+                Request::Bind {
+                    supervisor,
+                    helper,
+                    scope,
+                    activation,
+                } => {
+                    ensure!(supervisor == self.supervisor.invocation, UNCONFIRMED);
+                    let ticket = Ticket {
+                        supervisor,
+                        helper,
+                        scope,
+                        activation,
+                    };
+                    self.bind(ticket, by)?;
                     respond(socket, reply_to, ticket, &[], by)?;
                 }
             }
@@ -407,19 +421,9 @@ impl Broker<'_> {
             cgroup,
             provisioning: startup,
             ticket: None,
+            prepared: None,
         });
         self.starting = None;
-        if let Some(activation) = activation {
-            self.provision(
-                Ticket {
-                    supervisor: self.supervisor.invocation,
-                    helper: boot.invocation,
-                    scope: scope.id,
-                    activation,
-                },
-                by,
-            )?;
-        }
         Ok((
             Launch {
                 challenge,
@@ -432,7 +436,12 @@ impl Broker<'_> {
         ))
     }
 
-    fn provision(&mut self, ticket: Ticket, by: Instant) -> Result<()> {
+    fn prepare(
+        &mut self,
+        ticket: Ticket,
+        allocation: Option<crate::vm::linux_storage::clone::writer::Allocation>,
+        by: Instant,
+    ) -> Result<super::resource::Prepared> {
         ticket.activation.validate()?;
         let active = self.active.as_mut().ok_or(UNCONFIRMED)?;
         ensure!(
@@ -443,13 +452,27 @@ impl Broker<'_> {
         );
         active.peer.check()?;
         active.ticket = Some(ticket);
-        let descriptors = self.resource.provision(ticket, active.scope, by)?;
+        let descriptors = self
+            .resource
+            .provision(ticket, active.scope, allocation, by)?;
+        let prepared = descriptors.prepared();
+        active.prepared = Some(descriptors);
+        Ok(prepared)
+    }
+
+    fn bind(&mut self, ticket: Ticket, by: Instant) -> Result<()> {
+        let active = self.active.as_mut().ok_or(UNCONFIRMED)?;
+        ensure!(active.ticket == Some(ticket), UNCONFIRMED);
+        let descriptors = active.prepared.take().ok_or(UNCONFIRMED)?;
+        active.peer.check()?;
         manager::send_record(&active.provisioning, &ticket, &descriptors.rights(), by)?;
         active.peer.check()
     }
 
     fn drain(&mut self, by: Instant) -> Result<()> {
-        let active = self.active.as_ref().ok_or(UNCONFIRMED)?;
+        let active = self.active.as_mut().ok_or(UNCONFIRMED)?;
+        // A refused transaction may leave an unconsumed setup bundle.
+        drop(active.prepared.take());
         // This protocol grants no writable media reference to the supervisor.
         // The installed KillMode and the kernel cgroup proof cover helper-local FDs.
         let current = unit(&active.unit, by)?;

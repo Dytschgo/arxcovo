@@ -27,7 +27,7 @@ mod qualifier;
 #[cfg(test)]
 pub(crate) use catalog::GoldenCatalog;
 pub(crate) use catalog::{CatalogBinding, GoldenPublication};
-pub(crate) use guest::{ActorBackendProxy, GrantIssuer};
+pub(crate) use guest::{ActorBackendProxy, GrantIssuer, StorageSettlement};
 #[cfg(test)]
 pub(crate) use guest::{UnissuedGrants, UnsettledStorage};
 pub(crate) use journal::{LedgerView, open_server as guest_journal_server};

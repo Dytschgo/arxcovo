@@ -100,6 +100,9 @@ fn apply_migrations(tx: &rusqlite::Transaction<'_>, version: u32) -> Result<()> 
     if version < 22 {
         tx.execute_batch(installed_linux::MIGRATE_V22)?;
     }
+    if version < 23 {
+        tx.execute_batch(linux_test::MIGRATE_V23)?;
+    }
     Ok(())
 }
 

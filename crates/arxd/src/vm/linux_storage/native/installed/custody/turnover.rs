@@ -20,6 +20,10 @@ impl<T> Default for SessionSlot<T> {
 }
 
 impl<T> SessionSlot<T> {
+    pub(super) fn is_vacant(&self) -> bool {
+        self.current.is_none() && !self.uncertain
+    }
+
     pub(super) fn validate(&self, check: impl FnOnce(&T) -> Result<()>) -> Result<()> {
         ensure!(!self.uncertain, UNCONFIRMED);
         check(&self.current.as_ref().ok_or(UNCONFIRMED)?.1)
