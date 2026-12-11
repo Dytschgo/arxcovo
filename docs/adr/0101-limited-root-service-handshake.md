@@ -716,6 +716,15 @@ systemd environment, the shipped umask, real ACLs, distinct credentials and prod
 observer paths. Capture assertions and refusal results. Cross-compilation, test discovery,
 skipped privileged cases and same-UID mocks cannot pass this gate.
 
+**Owner decision 2026-12-11 (option C).** The larger runner below is not provisioned or
+approved. No workflow may use or require a paid or larger runner, and no required check may
+depend on one. Every acceptance row that needs the hosted Arch guest described below is
+**unverified — deferred to Linux hardware qualification (owner 2026-12-11, option C)**.
+Those rows run later in the same pinned guest configuration on the real Linux host, alongside
+the real-KVM rows. They are not acceptance evidence before then. A paid runner (option A) and
+a manual run on the owner's Windows PC (option B) were not approved. The ordinary Linux
+tests still execute on stock `ubuntu-latest` CI before review.
+
 **Hosted boundary before Step 3e.** Use a GitHub-hosted Ubuntu 24.04 x64 **larger
 runner, 16 vCPU / 64 GB**, with QEMU system emulation. Provisioning that runner class
 and permitting this repository to use its configured label is an infrastructure dependency.
