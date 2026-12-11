@@ -158,12 +158,12 @@ pub(super) fn start_tracked(
         .map_or(StartOutcome::NotSubmitted, |(link, _)| {
             StartOutcome::Started(link.invocation())
         });
-    if let Err(error) = store.transact(|db| ledger::resolve_start(db, start, outcome)) {
-        if !store.read_only(|db| {
+    if let Err(error) = store.transact(|db| ledger::resolve_start(db, start, outcome))
+        && !store.read_only(|db| {
             Ok(ledger::start_attempt(db, start.preparation)? == Some((start, outcome)))
-        })? {
-            return Err(error);
-        }
+        })?
+    {
+        return Err(error);
     }
     launched.ok_or_else(|| UNCONFIRMED.into())
 }
