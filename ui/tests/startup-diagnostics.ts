@@ -1,11 +1,18 @@
 import type { Page } from '@playwright/test';
 
-// Report categories and counts only: titles, URLs, console text and errors may contain secrets.
+// Report categories, timings and counts only. Titles, URLs, console text and errors may contain secrets.
 export async function startupFailureDiagnostics(page: Page, elapsedMs: number) {
   const oneOf = (value: unknown, allowed: readonly string[]) =>
     typeof value === 'string' && allowed.includes(value) ? value : 'other';
+  const eventTime = (value: unknown) =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : null;
   const snapshot: {
-    state: null | { readyState: string; url: string; title: string; navigation: null | { type: string; domContentLoaded: boolean; load: boolean } };
+    state: null | {
+      readyState: string;
+      url: string;
+      title: string;
+      navigation: null | { type: string; domContentLoadedMs: number | null; loadMs: number | null };
+    };
     consoleCount: number | null;
     pageErrorCount: number | null;
   } = { state: null, consoleCount: null, pageErrorCount: null };
@@ -21,8 +28,8 @@ export async function startupFailureDiagnostics(page: Page, elapsedMs: number) {
           title: document.title === 'Sign in · Arxcovo' ? 'expected' : document.title === 'Arxcovo' ? 'initial' : 'other',
           navigation: navigation ? {
             type: navigation.type,
-            domContentLoaded: navigation.domContentLoadedEventEnd > 0,
-            load: navigation.loadEventEnd > 0,
+            domContentLoadedMs: navigation.domContentLoadedEventEnd,
+            loadMs: navigation.loadEventEnd,
           } : null,
         };
       });
@@ -32,8 +39,8 @@ export async function startupFailureDiagnostics(page: Page, elapsedMs: number) {
         title: oneOf(state.title, ['expected', 'initial', 'other']),
         navigation: state.navigation ? {
           type: oneOf(state.navigation.type, ['navigate', 'reload', 'back_forward', 'prerender']),
-          domContentLoaded: state.navigation.domContentLoaded === true,
-          load: state.navigation.load === true,
+          domContentLoadedMs: eventTime(state.navigation.domContentLoadedMs),
+          loadMs: eventTime(state.navigation.loadMs),
         } : null,
       };
     }),

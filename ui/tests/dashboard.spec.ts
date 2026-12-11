@@ -24,17 +24,25 @@ test.use({ viewport: { width: 1280, height: 800 } });
 const overflowX = (page: Page) => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
 
 test('login: demo banner, wrong password, keyboard sign-in', async ({ page }) => {
+  const navigationStarted = performance.now();
   await page.goto('/');
-  const titleStarted = performance.now();
+  let phaseStarted = performance.now();
+  const navigationMs = Math.round(phaseStarted - navigationStarted);
+  let phase = 'form';
+  const password = page.getByLabel('Password');
   try {
+    // The first sign-in render can lag behind load on hosted runners (#559, #865).
+    await expect(password).toBeVisible({ timeout: 10_000 });
+    phase = 'title';
+    phaseStarted = performance.now();
     await expect(page).toHaveTitle('Sign in · Arxcovo');
   } catch (error) {
-    const diagnostic = await startupFailureDiagnostics(page, performance.now() - titleStarted);
-    console.error('Sign-in title diagnostics:', JSON.stringify(diagnostic));
+    const diagnostic = await startupFailureDiagnostics(page, performance.now() - phaseStarted);
+    console.error('Sign-in title diagnostics:', JSON.stringify({ phase, navigationMs, ...diagnostic }));
     throw error;
   }
   await expect(page.getByRole('note', { name: 'Demo data' })).toBeVisible();
-  await expect(page.getByLabel('Password')).toBeFocused();
+  await expect(password).toBeFocused();
   await shot(page, '01-login');
   await page.keyboard.type('wrong');
   await page.keyboard.press('Enter');
