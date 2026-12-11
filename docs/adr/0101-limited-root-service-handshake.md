@@ -723,7 +723,7 @@ depend on one. Every acceptance row that needs the hosted Arch guest described b
 Those rows run later in the same pinned guest configuration and two-build matrix on the
 Sentinel Linux host, alongside the real-KVM rows. They are not acceptance evidence before then. A paid runner (option A) and
 a manual run on the owner's Windows PC (option B) were not approved. The ordinary Linux
-tests still execute on stock `ubuntu-latest` CI before review.
+tests still execute in the stock GitHub-hosted `rust (ubuntu-latest)` CI job (runner `ubuntu-24.04`) before review.
 
 **Hosted boundary before Step 3e.** *Superseded for the execution host by the owner's
 option C above.* The rows below no longer run on a GitHub-hosted larger runner, and its
