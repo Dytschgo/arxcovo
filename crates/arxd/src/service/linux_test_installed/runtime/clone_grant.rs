@@ -37,6 +37,21 @@ pub(crate) struct CloneGrant {
 }
 
 impl CloneGrants {
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        runtime: Arc<InstalledTestRuntime>,
+        binding: IntakeBinding,
+        digest: [u8; 32],
+    ) -> Self {
+        Self {
+            runtime,
+            binding,
+            digest,
+            reply: ReplyLifecycle::new(tokio_util::sync::CancellationToken::new()),
+            subject: ([0xa1; 16], [0xa2; 16]),
+        }
+    }
+
     pub(crate) fn acquire(&self) -> Option<CloneGrant> {
         let rt = &self.runtime;
         let held = rt
@@ -65,6 +80,19 @@ impl CloneGrants {
 }
 
 impl CloneGrant {
+    #[cfg(test)]
+    pub(crate) fn hold_fixture_checkpoint(
+        &self,
+        now: u64,
+    ) -> Option<super::super::grants::CheckpointGuard<'_>> {
+        self.registry.hold_clone_edge(&self.grant, now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_checkpoint_admission_sealed(&self) -> bool {
+        self.registry.closing()
+    }
+
     pub(crate) fn is_live(&self) -> bool {
         (self.now)().is_some_and(|now| self.registry.admits(&self.grant, now))
     }

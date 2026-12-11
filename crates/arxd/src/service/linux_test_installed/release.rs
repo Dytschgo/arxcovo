@@ -547,11 +547,26 @@ impl ReleaseGate {
         self.closed.load(Ordering::SeqCst)
     }
 
-    /// Synchronous lock-free shutdown/fatal-accept fence.
+    /// Fence release admission while preserving the activation's withdrawal identity.
     pub(crate) fn close_immediately(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        if let Ok(mut state) = self.state.try_lock() {
-            state.active = None;
+    }
+
+    /// The clock hook has sealed and drained checkpoints. Withdraw here when both locks
+    /// are available. A sample taken inside either lock leaves the active key for the
+    /// current witness check or the passive observer to withdraw and schedule its inverse.
+    pub(super) fn close_after_clock_failure(
+        &self,
+        selection: Option<&InstalledLinuxSelection>,
+        now_utc_ms: u64,
+    ) {
+        self.close_immediately();
+        if let Ok(mut state) = self.state.try_lock()
+            && let Some(selection_guard) =
+                selection.and_then(InstalledLinuxSelection::try_lock_writer)
+            && let Some(active) = state.active.take()
+        {
+            self.fail_active_witness(&mut state, Some(&selection_guard), &active, now_utc_ms);
         }
     }
 

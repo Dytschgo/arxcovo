@@ -63,15 +63,19 @@ impl InstalledTestRuntime {
             let fence = VmController::installed_fence_hook(&controller);
             let grants = Arc::downgrade(&release.grants);
             let release = Arc::downgrade(&release);
-            clock.on_failure(Box::new(move || {
+            let selection = Arc::downgrade(&selection);
+            clock.on_failure(Box::new(move |last_good| {
                 fence();
-                // Sampling can already hold release state and the selection writer.
-                // Only the registry leaf may block here. Its guard uses no paired clock.
+                // Drain the registry leaf before trying release state and the selection
+                // writer, either of which this sample may already hold.
                 if let Some(grants) = grants.upgrade() {
                     grants.close();
                 }
                 if let Some(release) = release.upgrade() {
-                    release.close_immediately();
+                    release.close_after_clock_failure(
+                        selection.upgrade().as_deref(),
+                        last_good.release().utc_ms,
+                    );
                 }
             }));
             clock.sample()?;

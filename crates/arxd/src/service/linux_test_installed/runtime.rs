@@ -1058,17 +1058,18 @@ impl InstalledTestRuntime {
         )
     }
 
-    /// Synchronously invalidate public release and close admission completely lock-free.
-    /// Never waits on `VmController.gate` or `VmStore.db` mutexes.
+    /// Seal new checkpoints immediately and leave the public selection visible until
+    /// an already-admitted final guard has finished. The wait takes only the registry leaf.
     pub(crate) fn stop_accepting(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        self.release.grants.request_close();
         self.jobs.seal();
         self.release.close_immediately();
-        self.release.grants.request_close();
-        self.selection.close();
         self.sessions.close_admission();
-        self.shutdown.cancel();
         self.controller.fence_admission();
+        self.release.grants.wait_for_checkpoints();
+        self.selection.close();
+        self.shutdown.cancel();
     }
 
     /// Exact current outbox row for `operation` in this scope, if still unsettled.

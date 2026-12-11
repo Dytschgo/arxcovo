@@ -849,9 +849,10 @@ impl<H: Hooks> Application for ServiceApplication<H> {
     fn stop_accepting(&mut self) -> Result<(), ExitCode> {
         #[cfg(any(target_os = "linux", test))]
         {
-            self.linux_test_selection.close();
             if let Some(control) = &self.linux_test_control {
                 control.stop_accepting();
+            } else {
+                self.linux_test_selection.close();
             }
         }
         if let Some(e) = self.activity.as_ref().and_then(|a| a.dedicated.as_ref()) {

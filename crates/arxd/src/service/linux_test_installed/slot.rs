@@ -127,8 +127,8 @@ impl<R: SlotRuntime> LazySlot<R> {
     /// Synchronous, lock-free-for-construction stop of a registered runtime.
     pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        if let State::Open(r) = &*self.state() {
-            r.stop_accepting();
+        if let Some(runtime) = self.registered() {
+            runtime.stop_accepting();
         }
     }
 

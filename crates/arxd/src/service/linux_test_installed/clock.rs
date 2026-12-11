@@ -60,7 +60,7 @@ impl PairedSample {
     }
 }
 
-type Hook = Box<dyn Fn() + Send + Sync>;
+type Hook = Box<dyn Fn(PairedSample) + Send + Sync>;
 
 struct State {
     last: PairedSample,
@@ -108,9 +108,13 @@ impl PairedClock {
     /// held while reading the latch, so a concurrent failure can never miss the hook.
     pub(crate) fn on_failure(&self, hook: Hook) {
         let mut slot = lock(&self.hook);
-        if self.failed() {
+        let failed_sample = {
+            let state = lock(&self.state);
+            state.failed.then_some(state.last)
+        };
+        if let Some(last_good) = failed_sample {
             drop(slot);
-            hook();
+            hook(last_good);
         } else {
             *slot = Some(hook);
         }
@@ -134,10 +138,11 @@ impl PairedClock {
             }
             Err(error) => {
                 state.failed = true;
+                let last_good = state.last;
                 drop(state);
                 let hook = lock(&self.hook).take();
                 if let Some(hook) = hook {
-                    hook();
+                    hook(last_good);
                 }
                 Err(error)
             }

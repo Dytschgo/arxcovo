@@ -226,7 +226,7 @@ impl SelectionView<'_> {
         !self.stopped() && self.0.matches(b)
     }
     #[cfg(test)]
-    fn permits_public(&self, b: &IntakeBinding) -> bool {
+    pub(crate) fn permits_public(&self, b: &IntakeBinding) -> bool {
         b.is_strict() && self.0.public_release == Some(b.incarnation) && self.matches(b)
     }
 }
@@ -306,10 +306,8 @@ impl SelectionWriteGuard<'_> {
             hit && s.public_release.take().is_some()
         });
         #[cfg(test)]
-        if self.snapshot().public_release.is_none()
-            && let Some(notify) = self.sel.after_withdrawal.lock().unwrap().take()
-        {
-            notify();
+        if self.snapshot().public_release.is_none() {
+            self.sel.notify_withdrawal();
         }
     }
     /// Restore `pre` closed: same `Arc` keeps its incarnation, anything else turns over.
@@ -331,6 +329,17 @@ impl InstalledLinuxSelection {
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
+    #[cfg(test)]
+    pub(crate) fn on_withdrawal(&self, observe: impl FnOnce() + Send + 'static) {
+        *self.after_withdrawal.lock().unwrap() = Some(Box::new(observe));
+    }
+    #[cfg(test)]
+    fn notify_withdrawal(&self) {
+        let observe = self.after_withdrawal.lock().unwrap().take();
+        if let Some(observe) = observe {
+            observe();
+        }
+    }
     pub(crate) fn read(&self) -> SelectionView<'_> {
         SelectionView(self.tx.borrow(), &self.closed)
     }
@@ -351,11 +360,12 @@ impl InstalledLinuxSelection {
         self.lock_writer()?.replace_locked(None, e).map(drop)
     }
     /// Publish the terminal state before contending for `writer`, then serialize it again.
-    /// ADR 0100 lines 539–549 allow one checkpoint already holding the final guard to
-    /// commit after shutdown hides the release. See
-    /// `shutdown_at_the_final_guard_delivers_revoke_after_checkpoint_commit`.
+    /// The installed runtime seals its registry and waits out the final guard before calling
+    /// this. With no runtime, there are no release grants to drain.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        #[cfg(test)]
+        self.notify_withdrawal();
         let stop = |s: &mut Selection| {
             let changed = !s.stopped || s.public_release.is_some();
             (s.stopped, s.public_release) = (true, None);
@@ -380,7 +390,6 @@ impl InstalledLinuxSelection {
     pub(crate) fn snapshot(&self) -> SelectionSnapshot {
         self.tx.borrow().snapshot(self.is_closed())
     }
-    #[cfg(test)]
     pub(crate) fn try_lock_writer(&self) -> Option<SelectionWriteGuard<'_>> {
         let g = self.writer.try_lock().ok()?;
         Some(SelectionWriteGuard { _g: g, sel: self })

@@ -90,11 +90,12 @@ impl InstalledControlEntry {
         self.selection.replace(None)
     }
 
-    /// Synchronous lock-free shutdown fence: never waits on VM/store mutexes.
+    /// Stop the registered runtime before closing the selection. When there is no
+    /// runtime, the slot's stop flag prevents an in-flight open from admitting work.
     pub(crate) fn stop_accepting(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        self.selection.close();
         self.slot.stop();
+        self.selection.close();
     }
 
     /// Drain whichever runtime was registered (eagerly at startup or lazily via `ARXQ`),

@@ -54,6 +54,7 @@ mod receipt_edges;
 mod recovery;
 mod reopen_edges;
 mod staging;
+mod withdrawal_order;
 mod writer_snapshot;
 
 /// Exit status of a child process that reached its configured crash cut.
@@ -324,6 +325,7 @@ struct ControlledEffects {
     _media_tmp: Arc<tempfile::TempDir>,
     next_scope_gid: Arc<AtomicU32>,
     seed_template: bool,
+    paired_clock: Option<Arc<crate::service::linux_test_installed::clock::PairedClock>>,
 }
 
 impl ControlledEffects {
@@ -379,6 +381,7 @@ impl ControlledEffects {
             _media_tmp: Arc::new(media_tmp),
             next_scope_gid: Arc::new(AtomicU32::new(100)),
             seed_template: true,
+            paired_clock: None,
         }
     }
 
@@ -483,6 +486,10 @@ impl ControlledEffects {
 }
 
 impl InstalledTestEffects for ControlledEffects {
+    fn paired_clock(&self) -> Option<&crate::service::linux_test_installed::clock::PairedClock> {
+        self.paired_clock.as_deref()
+    }
+
     fn now(&self) -> (ReleaseClockReading, std::time::Instant) {
         let st = self.state.lock().unwrap();
         (

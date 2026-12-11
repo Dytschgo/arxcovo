@@ -200,11 +200,14 @@ const TAKEN: u8 = 2;
     )
 ))]
 mod checkpoint;
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_pointer_width = "64",
-    any(target_env = "gnu", target_env = "musl")
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
 ))]
 pub(crate) use checkpoint::CheckpointGuard;
 
@@ -233,6 +236,11 @@ impl GrantRegistry {
     /// never enters the VM store, calls a clock callback or performs IPC.
     pub(crate) fn close(&self) {
         self.request_close();
+        self.wait_for_checkpoints();
+    }
+
+    /// After sealing, wait for a final guard to finish its commit.
+    pub(super) fn wait_for_checkpoints(&self) {
         drop(self.inner());
     }
 

@@ -230,8 +230,8 @@ impl InstalledTestRuntime {
                 session.and(jobs)
             })
             .await;
-            // A checkpoint admitted before stop_accepting can still be committing.
-            // Leave drain retryable until its revoke can actually be delivered.
+            // The shutdown fence waited out the final guard. Either this call or a
+            // concurrent drain can now take the one revoke.
             let _revoke = self.release.grants.take_revoke();
             anyhow::ensure!(self.release.grants.revoke_taken(), UNCONFIRMED);
             joined.unwrap_or_else(|_| Err(anyhow!(UNCONFIRMED)))
