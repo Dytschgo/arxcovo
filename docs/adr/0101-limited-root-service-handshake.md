@@ -398,8 +398,9 @@ The legacy and D2-1 standard units both use `0xc1`. The D2-1 binary rejects the
 legacy unit's bare command. Conversely, the pre-D2-1 binary at `f57df46b` routes
 the tagged command to the owner parser, which exits 2 synchronously before Tokio
 (under `crates/arxd/src/` see `main.rs:59–83,165–174` and
-`service/owner_cli.rs:176–183,393–412`). Prove that refusal with a test or fixture
-against the old argv parser where feasible. Both mixed pairs must refuse before
+`service/owner_cli.rs:176–183,393–412`). An additional fixture against the old argv
+parser is added where feasible; the production-entry matrix in the acceptance rows is
+unconditional. Both mixed pairs must refuse before
 workers on every start, including restart after an interrupted upgrade or rollback.
 The manager also owns [ordinary endpoint cleanup](#ordinary-endpoint-lifetime).
 

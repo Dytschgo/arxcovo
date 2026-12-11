@@ -235,6 +235,12 @@ the private TEST subtree. The [fixed path](#layout-fixed-never-read-from-argv-en
 and [refusal to reclaim occupied endpoints](#lifecycle-contract) still apply to `arxd`.
 See [ADR 0101](0101-limited-root-service-handshake.md#owner-decision-2026-12-11-unit-abi-option-a).
 
+The block below changes only `ExecStart` from the pre-D2-1 unit and is **incomplete for D2-1**.
+It omits the runtime-directory preservation that protects the private TEST subtree and the
+manager-owned ordinary endpoint cleanup. Both are defined in
+[ADR 0101](0101-limited-root-service-handshake.md#ordinary-endpoint-lifetime), and the packaged
+D2-1 unit must include them. Do not install this block as written.
+
 ```ini
 [Unit]
 Description=Arxcovo host service
