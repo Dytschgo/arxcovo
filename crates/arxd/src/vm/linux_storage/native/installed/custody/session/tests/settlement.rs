@@ -197,7 +197,7 @@ fn interrupted_sweep(remove_before_disconnect: bool, confirm_drain: bool) -> Res
     let charge = || {
         store.read_only(|db| {
             Ok(db.query_row(
-                "SELECT COALESCE(SUM(persistent+staging+snapshot),0)
+                "SELECT COALESCE(SUM(persistent + staging),0)
                  FROM vm_disk_claims WHERE activity_id=?1",
                 [allocation.activity],
                 |row| row.get::<_, u64>(0),
@@ -224,7 +224,7 @@ fn interrupted_sweep(remove_before_disconnect: bool, confirm_drain: bool) -> Res
     grant.allocation = Some(allocation);
     grant.scope = store.read_only(|db| Ok(load_claim(db, allocation, journal)?.scope))?;
     grant.limits.objects = grant.scope.baseline_objects + 4;
-    GuestLedger::open_private(store)?;
+    GuestLedger::open_private(store).map_err(|refusal| anyhow::anyhow!("{refusal:?}"))?;
     let clock = &PairedClock::open(Box::new(KernelClock))?;
     let published = &PublishedWriter::default();
     let events = Arc::new(Mutex::new(Vec::new()));
