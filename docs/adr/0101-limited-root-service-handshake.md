@@ -716,10 +716,21 @@ systemd environment, the shipped umask, real ACLs, distinct credentials and prod
 observer paths. Capture assertions and refusal results. Cross-compilation, test discovery,
 skipped privileged cases and same-UID mocks cannot pass this gate.
 
-**Hosted boundary before Step 3e.** Use a GitHub-hosted Ubuntu 24.04 x64 **larger
-runner, 16 vCPU / 64 GB**, with QEMU system emulation. Provisioning that runner class
-and permitting this repository to use its configured label is an infrastructure dependency.
-Stock `ubuntu-24.04` is too small. Pin the Arch guest to **8 vCPU and 32 GiB RAM**
+**Owner decision 2026-12-11 (option C).** The larger runner below is not provisioned or
+approved. No workflow may use or require a paid or larger runner, and no required check may
+depend on one. Every acceptance row that needs the hosted Arch guest described below is
+**unverified — deferred to Linux hardware qualification (owner 2026-12-11, option C)**.
+Those rows run later in the same pinned guest configuration and two-build matrix on the
+Sentinel Linux host, alongside the real-KVM rows. They are not acceptance evidence before then. A paid runner (option A) and
+a manual run on the owner's Windows PC (option B) were not approved. The ordinary Linux
+tests still execute in the stock GitHub-hosted `rust (ubuntu-latest)` CI job (runner `ubuntu-24.04`) before review.
+
+**Hosted boundary before Step 3e.** *Superseded for the execution host by the owner's
+option C above.* The rows below no longer run on a GitHub-hosted larger runner, and its
+provisioning is no longer a dependency. The guest, build and capacity requirements below
+stay binding for the deferred Linux hardware qualification on Sentinel. The originally
+specified host was a GitHub-hosted Ubuntu 24.04 x64 larger runner (16 vCPU / 64 GB) with
+QEMU system emulation; stock `ubuntu-24.04` is too small for this guest. Pin the Arch guest to **8 vCPU and 32 GiB RAM**
 (`-smp 8 -m 32G`), Linux 6.18 and systemd v258 as PID 1. Set the staged fixture demand
 to 2 vCPU, 2 GiB guest RAM and 1 GiB overhead. In the Arch guest record actual
 `available_parallelism` and `MemAvailable`; assert the real deployment check sees
