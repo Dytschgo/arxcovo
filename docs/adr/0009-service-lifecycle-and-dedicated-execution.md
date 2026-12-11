@@ -227,6 +227,14 @@ text: no paths, values or OS error strings beyond numeric codes.
 
 ### Linux systemd unit (constant `packaging/linux/arxd.service`)
 
+**Owner decision 2026-12-11 (unit ABI, option A).** Starting with D2-1, the
+installed Linux unit replaces bare `service run` with the exact versioned
+`ExecStart` below. [ADR 0018](0018-owner-cli-wiring.md#decisions) governs routing.
+The manager cleans up only the ordinary endpoint after a crash and preserves
+the private TEST subtree. The [fixed path](#layout-fixed-never-read-from-argv-environment-or-config)
+and [refusal to reclaim occupied endpoints](#lifecycle-contract) still apply to `arxd`.
+See [ADR 0101](0101-limited-root-service-handshake.md#owner-decision-2026-12-11-unit-abi-option-a).
+
 ```ini
 [Unit]
 Description=Arxcovo host service
@@ -236,7 +244,7 @@ StartLimitBurst=5
 [Service]
 Type=notify
 NotifyAccess=main
-ExecStart=/usr/local/libexec/arxcovo/arxd service run
+ExecStart=/usr/local/libexec/arxcovo/arxd service run --unit-abi=d2-1
 Restart=on-failure
 RestartSec=5s
 RestartPreventExitStatus=2 3 4 5 7 10
