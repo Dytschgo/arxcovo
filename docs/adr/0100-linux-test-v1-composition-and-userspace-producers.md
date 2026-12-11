@@ -691,22 +691,65 @@ Keep the responder's fd close-on-exec. The fixed noninteractive start must
 retain its duplicate across exec until exit and submit synchronously. Release
 by close only. A surviving submitter thus holds the same exclusive lock even
 if the responder dies before PID 1 sees the request. A replacement must acquire
-the lock on the same protected manifest inode before observing any unit. If
-an interrupted command may already have sent a request, require evidence
-that PID 1 accepted or rejected that specific submission before using an
-empty job observation. An unknown outcome retains the charge and closes TEST.
+the lock on the same protected manifest inode before observing any unit.
 [Linux flock lifetime across fork, dup and exec](https://man7.org/linux/man-pages/man2/flock.2.html)
 
-With that lock held, sweep **all enrolled writer units**. Add `Job` to the
-fixed property list in `service/owner_unix.rs:106`. Require exactly one
-explicit empty `Job=` in the same read-only `systemctl show` observation that
-establishes inactivity with both PID and cgroup absent. A queued or running
-job, a missing, duplicate or ambiguous field, or a failed read refuses
-drainage. Retry after the job resolves. If a writer ran, apply the existing
-stop, pidfd and cgroup drain to any survivor
-and recheck unit and job state. Reconcile prior leases, observers and writable
-references before returning proof. See `service/owner_unix.rs:101-124` and
-`helper/responder/systemd.rs:75-84,121-150,174-181`. [systemd unit job state](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.systemd1.html#The%20Unit%20Interface)
+**Start evidence after responder loss.** From private reservation admission
+through retirement, custody serializes every writer launch for the reservation,
+including cleanup. Before sending the one allowed `Activate`, commit a V24
+`pending` start keyed by reservation, actual host boot, enrolled scope/unit,
+service invocation and fresh launch challenge. Release the store lock for IPC.
+Only the issuing live call may send it once. Reopen never resends it. Before
+any bind, storage effect or successor launch, conditionally finish that exact
+pending record using one of the following authenticated outcomes.
+
+- `started(helper invocation)` requires the matching successful `Launch` and
+  attested link. The responder waited for the exact synchronous start command
+  to exit successfully and authenticated the resulting helper before replying
+  (`service/owner_unix.rs:913-940`, `helper/responder.rs:376-391,428-434`,
+  `helper/manager.rs:337-370`, `helper.rs:118-137`, at `14f37634a`).
+- `not submitted` requires a definitive, challenge-bound refusal from the
+  authenticated responder **before spawn**, ending that request. Failure after
+  spawn, timeout or disconnect leaves `pending` unless a matching outcome
+  actually committed. Resolve a lost commit acknowledgment by reading V24.
+
+Only the next serialized launch may replace a finished record. Keep the
+normal grant pin separately. On reopen, read both under admission exclusion.
+The initial V24 state means no start was issued for this reservation because
+the pending commit precedes every send. A malformed or missing required record
+refuses. An unresolved start on the **current** boot bars another launch,
+including recovery, even if a later observation shows a new invocation or no
+job. If the issuing call has ended without a durable outcome, retain the
+charge and report that the owner can reboot the host and reopen with
+compatible custody. Verify a new kernel boot ID against the pending start
+before retiring that submission. For a held claim apply the prior-boot proof
+in bootstrap step 2. Before first plan or after settlement apply the
+corresponding durable disposition below.
+A service restart or manual change to the unit state cannot clear the record.
+
+**Same-boot writer start and unit sweep.** Apply these gates in order. A
+refusal yields no proof, activation or storage effect. Keep TEST closed and
+the charge held. With a resolved submission, retry transient observations
+within the existing deadlines. Persistent uncertainty takes the owner route
+above. Sweep every enrolled unit under the same manifest lock.
+
+| State at sweep | Required evidence and action | Outcome |
+|---|---|---|
+| Submitter alive, before send or awaiting PID 1 | Its inherited lock bars the replacement, regardless of unit or job state. | Refuse and retry after the submitter exits. |
+| Submitter gone, V24 still pending after success, nonzero exit, kill, timeout or unknown status | Read the pending challenge. Even an empty job and an inactive or failed unit cannot attribute an outcome to it. | Refuse on this boot, including after a queued job finishes or is cancelled. Use owner recovery once the issuing call has ended. |
+| No submission, recorded pre-spawn refusal, or exited successfully with recorded `started` | Verify the V24 state for this exact attempt and acquire the lock. | Continue to job and unit checks. |
+| Job queued or running, any unit state | Add `Job` to the existing fixed `show` fields. Require exactly one explicitly empty `Job=` before admitting drainage. | Refuse while pending. Re-read after completion or cancellation. A missing, duplicate or ambiguous field refuses. |
+| No job, unit active, failed or inactive with a cgroup | Pin the validated enrolled cgroup and any reported MainPID by pidfd. Use the allowlisted `stop`, wait for any pinned process to exit, prove the held cgroup empty or removed, and re-read. | Continue only on the final inactive observation below. A lookup race requires a fresh observation. |
+| No job, unit failed, no PID, cgroup already removed | Verify explicit `failed`, zero MainPID and empty ControlGroup for the enrolled unit. Issue its bounded `stop` without opening an absent cgroup, then re-read. | Continue only if the final inactive observation succeeds. A failed stop or persistent failed state refuses. |
+| No job, unit inactive, no PID or cgroup | Verify `inactive`, zero MainPID, empty ControlGroup and empty Job together. | Once every unit passes, require fresh authenticated resource reconciliation of leases, observers and writable references before issuing proof. |
+| Active without a cgroup, a PID without a validated cgroup, transitional, unknown or inconsistent state | No drain proof. Re-observe within the deadline. | Refuse unless a complete supported observation and drain follow. |
+
+The allowlist is `show`, `start` and `stop` (`service/owner_unix.rs:101-124`).
+The installed sweep, stop readback and bootstrap failure path are at
+`helper/responder.rs:178-196`, `helper/responder/systemd.rs:75-84,121-150,174-181`
+and `helper/worker.rs:62-88`. See `helper.rs:353-369` for the held cgroup
+proof. A failed unit can already have lost its cgroup.
+[systemd unit job state](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.systemd1.html#The%20Unit%20Interface) · [systemd cgroup pruning](https://github.com/systemd/systemd/blob/v257/src/core/unit.c#L2418-L2424)
 
 On the existing authenticated activation reply, return the fenced tuple for the requested
 enrolled scope, bound to this launch challenge and current service and cleanup
@@ -768,7 +811,7 @@ keeps TEST closed. All usage below is above the staged baseline.
 | `identified` after identity commit, before publication intent (`writer.rs:359-376`, `qualification.rs:307-313`) | Recorded identity, leaf absent. Anonymous usage falls to zero after drainage. | `InspectFlat` → `SyncFlatAbsence` on proven absence and zero usage. The recorded identity survives this cut. | Settle, then reopen. |
 | `linking` after publication intent, before the `active` commit (`writer.rs:378-410`) | Absent before link, or one matching named object if link succeeded before acknowledgment or DB commit. | `InspectFlat` → `SyncFlatAbsence` if absent and zero. If present and matched, commit removal intent, then `RemoveFlat(object)`. | Settle, then reopen. |
 | `active` before, during or after write (`writer.rs:394-423`, `qualification.rs:204-228,313-321`) | One matching named object, empty, partially written or fully charged. An absent leaf without removal intent is unexplained. | `InspectFlat` → `RemoveFlat(object)` only on matching identity and accounting with committed intent. Absent without intent refuses even at zero usage. | Settle the verified removal, then reopen. Otherwise retain charge and keep TEST closed. |
-| `active` at A/E. Responder dies after spawning B's start command, before PID 1 accepts it. | B can have no job, PID or cgroup while its submitter still holds the lock. The held leaf is unchanged. | None while the old submission can still reach PID 1. After it resolves, acquire the same lock, sweep jobs and units, and reconcile resources before applying the A/E turnover row. | Retain the charge and keep TEST closed until that row settles. |
+| `active` at A/E. Crash at B's pending commit, spawn, submission, job completion or launch-outcome commit. | The held leaf is unchanged. The submitter, job and unit can be in any state in the start and unit sweep table above. | Apply every gate in that table. A pending B with its issuer gone requires owner recovery even if B exited. With a finished outcome and confirmed drainage, apply the A/E turnover row. | Retain the charge on refusal. Across a verified boot change use prior-boot recovery. |
 | `active` during deliberate turnover from helper A at E to B at E+1 | Same leaf and usage as the `active` row. B may survive or have exited. | Before E+1 commits, require the sweep proof for A/E, including drainage of any uncommitted B. From commit onward require B/E+1, even before bind delivery or after a lost acknowledgment. Then apply the `active` row. | Same settlement and refusal rules as `active`. |
 | Any held flat state during owner designation, after `recovering=1`, or after inspection but before effect authorization (`writer.rs:597-630`, `settlement.rs:163-226`) | The underlying allocation state and leaf still determine eligibility. Inspection alone changes neither. | Complete or recheck the owner pin and repeat `InspectFlat`. Apply only the branch for the observed state above. | Keep the charge and TEST closed until that branch settles. |
 | `linking` or `active`, removal intent committed, before unlink or between unlink, parent fsync, confirmation and receipt commit (`writer.rs:631-671`) | Matching leaf still present with one accounted object, or absent after unlink with zero usage. | Reinspect with `InspectFlat`. Present and matched → `RemoveFlat(object)` under the existing exact intent. Absent and zero → `SyncFlatAbsence`, including for `active`. | Settle once, then reopen. An absent leaf never authorizes another unlink. |
@@ -1495,7 +1538,9 @@ planned artifacts with fresh, distinct, nonzero disk and VARS keys. The
 mapping joins the preparation ID to the operation ID. Each claim-pinned
 normal acquire atomically sets the predecessor pin defined in Decision 2,
 including the V23 normal grant's `lease` and `generation`. Keep these
-values when a later cleanup grant is issued. From the first commit,
+values when a later cleanup grant is issued. Initialize the separate start
+record to no submission. Its conditional pending and outcome commits follow
+Decision 2 for every launch while the reservation is outstanding. From the first commit,
 exclude these rows from public create, start, list and replay, generic worker
 dispatch, Enroll, outbox, clone publication, expiry, ordinary sweep and
 generic recovery. Public installed create still requires an active release.
@@ -2064,8 +2109,9 @@ Step 3c-3 also requires these checks for the 2026-12-11 amendment:
   and assert the exact sequence of verbs. Pre-plan cancellation and terminal
   replay dispatch zero storage effects. Include the cuts after anonymous stage,
   after durable identification but before publication intent, on both sides of
-  the link and during partial write. At turnover reopen after B starts but
-  before E+1 commits (require A/E), after commit before bind (require B/E+1
+  the link and during partial write. At turnover reopen after B's attested
+  launch outcome commits but before E+1 commits (require A/E), after the
+  epoch commit before bind (require B/E+1
   with B alive and separately with B gone), and after bind with its reply
   lost (require B/E+1). Interrupt cleanup itself and require a fresh sweep
   covering the interrupted cleanup helper with the same normal-writer tuple.
@@ -2074,19 +2120,32 @@ Step 3c-3 also requires these checks for the 2026-12-11 amendment:
   exercise the still-present and already-unlinked branches. Confirm the
   latter only syncs the parent. Require fresh absence and independent zero
   usage before settlement and exactly one discharge across repeated reopen.
-- **Writer start before acceptance.** Pause the start child after exec and
-  before submission, then kill its responder. With the unit inactive and
-  `Job=` empty, the replacement must still fail to acquire the manifest lock.
-  Assert zero sweep proofs, cleanup activations and effects. Resume the child
-  and let its start complete. Require fresh lock acquisition, drainage of B
-  and resource reconciliation before cleanup of A/E. Also omit or duplicate
-  the `Job` field in an otherwise valid observation and require refusal.
-- **Queued writer start.** After PID 1 accepts B's start but before B has a
-  PID or cgroup, interrupt both responder and submitter. Confirm the new
-  responder acquires the lock. While the job is pending, require refusal of the sweep
-  proof and zero cleanup activations. After it resolves, cover both cancellation
-  and a started B. Require fresh no-job, unit-drain and resource evidence in
-  both cases before cleanup of A/E.
+- **Start submission across reopen.** Exercise every row of the start and unit
+  sweep table for normal and interrupted cleanup launches. Interrupt before
+  the pending commit (zero sends), after it but before send, and on each side
+  of the outcome commit. A matching durable pre-spawn refusal permits a new
+  attempt. A wrong challenge or helper, a stale reply or a replay does not.
+  Pause the child after exec before submission and kill its responder. Assert
+  lock refusal even with no job, PID or cgroup. Resume it with B's bootstrap
+  listener gone and exercise the real worker failure. With no recorded
+  `Launch`, require the pending row and owner recovery even if the submitter
+  exited zero and B is now failed with no cgroup.
+- **Sent but unanswered.** Lose both issuer and submitter after send. On a
+  real store close/open supply an initially empty job readback, then a queued
+  or running job that completes or is cancelled. Repeat with nonzero exit,
+  timeout and lost success. Require zero proofs, activations, resubmissions
+  and effects throughout this boot. A service restart retains the charge.
+  Exercise a changed host boot through bootstrap step 2 and require its flat
+  proof, reconciliation and exactly one discharge.
+- **Resolved start, unit drainage.** With a recorded successful launch, cover
+  queued, running and completed jobs, and reject missing or duplicate `Job`.
+  Exercise active, failed and inactive units with and without a cgroup, a
+  stray PID, a disappearing cgroup and a transitional readback. For failed
+  with no PID or cgroup, verify only the enrolled `stop` and fresh `show`
+  readbacks are used to establish inactivity. Test both verified inactivity
+  and a persistently failed unit. Only verified drainage of every unit and
+  fresh resource reconciliation permit cleanup. On persistent refusal verify
+  the owner route, intact charge and zero same-boot storage effects.
 - **P1 refusals and reopening.** Test every refusal in the table, including
   absent `active` without intent. A missing V24 writer pin, a bare fence
   flag or an incomplete resource reconciliation must refuse activation before
