@@ -20,6 +20,14 @@ pub(in crate::vm::linux_storage) struct Writer {
 }
 
 pub(in super::super) fn pair(scope: ClaimScope, active: Activation) -> (WriterLink, Writer) {
+    pair_for(scope, active, [2; 16])
+}
+
+pub(in super::super) fn pair_for(
+    scope: ClaimScope,
+    active: Activation,
+    invocation: crate::vm::Id,
+) -> (WriterLink, Writer) {
     let (socket, helper) = socketpair(
         AddressFamily::UNIX,
         SocketType::SEQPACKET,
@@ -33,7 +41,7 @@ pub(in super::super) fn pair(scope: ClaimScope, active: Activation) -> (WriterLi
     };
     let request = || wire::Qualification {
         supervisor: [1; 16],
-        helper: [2; 16],
+        helper: invocation,
         scope,
         anchor: DirectoryIdentity {
             mount: 1,
@@ -191,6 +199,7 @@ mod tests {
             lease: [5; 16],
             generation: 1,
             previous_boot: None,
+            cleanup: None,
         };
         let work = || Work {
             effect: Effect::WriteFlat {
@@ -319,6 +328,7 @@ mod tests {
             lease: [5; 16],
             generation: 1,
             previous_boot: None,
+            cleanup: None,
         };
         for fault in ["stale-epoch", "stale-sequence", "too-large", "extra-fds"] {
             let (link, writer) = pair(scope, active);
@@ -374,6 +384,161 @@ mod tests {
                 wire::send_rights(&link.socket, &data, &fds, by).unwrap();
                 assert!(server.join().unwrap().is_err());
             });
+        }
+    }
+
+    #[test]
+    fn cleanup_lease_refuses_ordinary_verbs_and_stale_authority_in_worker_loop() {
+        use crate::{
+            store::vm::linux_test::{ReleaseOwner, ReleaseRoute, qualification::WriterPin},
+            vm::linux_preparation::PreparationLeaf,
+        };
+        use effect_wire::{CleanupAuthority, PreparedStep};
+
+        let scope = ClaimScope {
+            id: [3; 16],
+            gid: 1002,
+            anchor: [4; 16],
+            baseline_objects: 1,
+            baseline_bytes: 4096,
+        };
+        let by = Instant::now() + Duration::from_secs(4);
+        let cleanup = CleanupAuthority {
+            preparation: [8; 16],
+            journal: [9; 32],
+            allocation: ALLOCATION,
+            scope: scope.id,
+            anchor: scope.anchor,
+            challenge: [10; 16],
+            supervisor: [1; 16],
+            deadline: effect_wire::deadline(by).unwrap(),
+            owner: ReleaseOwner {
+                activity: 11,
+                route: ReleaseRoute::Staging,
+                boot: None,
+            },
+            predecessor: WriterPin {
+                helper: [12; 16],
+                boot: [13; 16],
+                binding: [14; 32],
+                epoch: 2,
+                lease: [15; 16],
+                generation: 1,
+            },
+        };
+        let active = Activation {
+            epoch: 2,
+            lease: [16; 16],
+            generation: 2,
+            previous_boot: None,
+            cleanup: Some(cleanup),
+        };
+        let work = |effect| Work {
+            effect,
+            allocation: ALLOCATION,
+            owner: Some(cleanup.owner),
+            prepared: None,
+            grant: GrantFacts {
+                unlinked_bytes: 0,
+                reserved_bytes: 0,
+                live_inodes: 1,
+                peak: ClaimAllocation {
+                    live_objects: 4,
+                    charged_bytes: 8192,
+                },
+                legacy_mounts: [1, 2],
+                backing: [6; 16],
+            },
+        };
+        let send = |request: Activation, work: Work| {
+            let (link, writer) = pair(scope, active);
+            std::thread::scope(|threads| {
+                let child = threads.spawn(move || {
+                    writer.serve(by, |_, _, _| {
+                        panic!("refused cleanup work crossed the native dispatch boundary");
+                    })
+                });
+                connect(&link, active, by).unwrap();
+                let context = Context {
+                    qualification: &link.request,
+                    activation: request,
+                };
+                let needs_input = work.effect.takes_input();
+                let record = Record {
+                    operation: work.effect.opcode(),
+                    sequence: 2,
+                    deadline: effect_wire::deadline(by).unwrap(),
+                    body: work,
+                };
+                let packet = context.encode(&record, false).unwrap();
+                let input = File::open("/dev/null").unwrap();
+                use std::os::fd::AsFd;
+                let fds = [input.as_fd()];
+                wire::send_rights(
+                    &link.socket,
+                    &packet,
+                    if needs_input { &fds } else { &[] },
+                    by,
+                )
+                .unwrap();
+                assert!(child.join().unwrap().is_err());
+            });
+        };
+        for effect in [
+            Effect::StageFlat,
+            Effect::PublishFlat { object: [21; 16] },
+            Effect::WriteFlat {
+                object: [21; 16],
+                length: 1,
+                sha256: [22; 32],
+            },
+            Effect::InspectPreparationRoot,
+            Effect::CreatePreparedSlot,
+            Effect::CreatePreparedLeaf {
+                role: PreparationLeaf::Disk,
+                length: 1,
+                sha256: [23; 32],
+            },
+            Effect::FinishPrepared,
+            Effect::RemovePrepared {
+                step: PreparedStep::Disk,
+            },
+            Effect::SyncPreparedAbsence,
+        ] {
+            send(active, work(effect));
+        }
+        for stale in [
+            Activation {
+                lease: [24; 16],
+                ..active
+            },
+            Activation {
+                generation: active.generation + 1,
+                ..active
+            },
+            Activation {
+                cleanup: Some(CleanupAuthority {
+                    predecessor: WriterPin {
+                        helper: [25; 16],
+                        ..cleanup.predecessor
+                    },
+                    ..cleanup
+                }),
+                ..active
+            },
+            Activation {
+                cleanup: Some(CleanupAuthority {
+                    challenge: [26; 16],
+                    ..cleanup
+                }),
+                ..active
+            },
+            Activation {
+                cleanup: None,
+                ..active
+            },
+        ] {
+            send(stale, work(Effect::SyncFlatAbsence));
         }
     }
 }

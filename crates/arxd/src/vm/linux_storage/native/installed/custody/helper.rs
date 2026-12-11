@@ -210,6 +210,10 @@ impl WriterHealth {
 }
 
 impl WriterLink {
+    pub(super) fn invocation(&self) -> Id {
+        self.request.helper
+    }
+
     pub(super) fn health(&self) -> WriterHealth {
         WriterHealth {
             peer: Arc::clone(&self.peer),

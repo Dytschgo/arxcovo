@@ -4,6 +4,7 @@
 
 use super::{
     helper::effect_wire::{Activation, Effect, PreparedStep, Reply, Work},
+    helper::manager::FenceProof,
     journal::{GrantCandidate, GrantRecord, StorageTx, SupervisorJournal},
     recovery::{Layout, Recovery, RecoveryEffect, RecoveryJournal},
 };
@@ -13,7 +14,8 @@ use crate::{
         installed_linux::{InstalledScope, complete_expiry_outbox},
         linux_test::{
             ReleaseOwner, ReleaseRoute, designate_disposal, pin_flat_disposal,
-            require_disposal_release, settle_released_scoped,
+            qualification::{self, Reservation, StartOutcome},
+            require_disposal_release, settle_released, settle_released_scoped,
         },
     },
     vm::{
@@ -38,6 +40,7 @@ pub(super) struct StoreRecovery<'a> {
     candidate: Option<(Activation, GrantCandidate)>,
     expected_owner: Option<ReleaseOwner>,
     acknowledged: Cell<Option<PreparedStep>>,
+    private: Option<(Reservation, Option<FenceProof>)>,
 }
 
 impl<'a> StoreRecovery<'a> {
@@ -55,11 +58,21 @@ impl<'a> StoreRecovery<'a> {
             candidate,
             expected_owner,
             acknowledged: Cell::new(None),
+            private: None,
         }
+    }
+
+    pub(super) fn private(mut self, reservation: Reservation, proof: Option<FenceProof>) -> Self {
+        self.private = Some((reservation, proof));
+        self
     }
 
     fn settle(&self, db: &Connection, prior: &Recovery, owner: ReleaseOwner) -> Result<()> {
         let operation = prior.allocation.operation;
+        if let Some((reservation, _)) = self.private {
+            qualification::pin_cleanup(db, reservation, owner.activity, true)?;
+            return settle_released(db, operation, owner, self.now);
+        }
         settle_released_scoped(db, operation, owner, self.scope, self.now)?;
         if owner.route == ReleaseRoute::Expiry {
             let vm = db.query_row(
@@ -74,6 +87,18 @@ impl<'a> StoreRecovery<'a> {
 
     fn installed(&self, db: &Connection, prior: &Recovery) -> Result<()> {
         let claim = prior.allocation;
+        if let Some((reservation, _)) = self.private {
+            ensure!(
+                qualification::reservation(db, reservation.id)? == Some(reservation)
+                    && reservation.journal == prior.journal
+                    && super::session::qualification::assigned(reservation).allocation
+                        == Some(claim)
+                    && super::session::qualification::assigned(reservation).scope == prior.scope
+                    && !matches!(prior.layout, Layout::Preparing | Layout::Prepared),
+                UNCONFIRMED
+            );
+            return Ok(());
+        }
         let matches = db.query_row(
             "SELECT EXISTS (
                 SELECT 1 FROM installed_linux_vms v
@@ -123,10 +148,45 @@ impl<'a> StoreRecovery<'a> {
                 active == activation && pin == candidate.pin && record.facts == candidate.facts,
                 UNCONFIRMED
             );
-            let readback = self
-                .leases
-                .prior_boot(tx, active.lease, candidate.volume.ext4_uuid)?;
-            readback.require(&pin, prior.boot)?;
+            if let Some(cleanup) = active.cleanup {
+                let (reservation, Some(proof)) = self.private.ok_or(UNCONFIRMED)? else {
+                    return Err(UNCONFIRMED.into());
+                };
+                let (attempt, outcome) =
+                    qualification::start_attempt(db, reservation.id)?.ok_or(UNCONFIRMED)?;
+                let saved = qualification::writer_pin(db, reservation)?;
+                ensure!(
+                    cleanup.preparation == reservation.id
+                        && cleanup.predecessor == saved
+                        && cleanup.owner == self.expected_owner.ok_or(UNCONFIRMED)?
+                        && proof.predecessor == saved
+                        && proof.challenge == cleanup.challenge
+                        && proof.supervisor == cleanup.supervisor
+                        && attempt.challenge == proof.challenge
+                        && attempt.supervisor == proof.supervisor
+                        && attempt.boot == saved.boot
+                        && attempt.scope == prior.scope.id
+                        && outcome == StartOutcome::Started(proof.helper)
+                        && pin.assignment.enrollment.boot == saved.boot
+                        && cleanup.allocation == prior.allocation
+                        && cleanup.scope == prior.scope.id
+                        && cleanup.anchor == prior.scope.anchor
+                        && cleanup.journal == prior.journal,
+                    UNCONFIRMED
+                );
+                active.validate()?;
+                require_disposal_release(
+                    db,
+                    prior.allocation.operation,
+                    prior.scope.id,
+                    cleanup.owner,
+                )?;
+            } else {
+                let readback =
+                    self.leases
+                        .prior_boot(tx, active.lease, candidate.volume.ext4_uuid)?;
+                readback.require(&pin, prior.boot)?;
+            }
         } else {
             ensure!(
                 active.previous_boot.is_none()
@@ -214,7 +274,10 @@ impl RecoveryJournal for StoreRecovery<'_> {
                 (claim.owner, effect, prepared)
             }
             _ => {
-                ensure!(active.previous_boot.is_some(), UNCONFIRMED);
+                ensure!(
+                    active.previous_boot.is_some() || active.cleanup.is_some(),
+                    UNCONFIRMED
+                );
                 let owner = designate_disposal(db, allocation.operation, scope.id, self.now)?
                     .ok_or(UNCONFIRMED)?;
                 self.leases

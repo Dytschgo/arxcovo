@@ -24,10 +24,15 @@ pub(crate) fn recover(db: &Connection, now: i64) -> Result<()> {
     static_vm::recover(db, now)?;
     publish::recover(db, now)?;
     linux_test::recover_unregistered_starts(db, now)?;
-    db.execute("UPDATE vm_instances SET state=4 WHERE state=0", [])?;
+    db.execute(
+        "UPDATE vm_instances SET state=4 WHERE state=0
+         AND id NOT IN (SELECT vm FROM linux_test_qualification_v1)",
+        [],
+    )?;
     let mut stmt = db.prepare(
         "SELECT id FROM vm_instances WHERE state IN (1,2)
         AND (state=2 OR id IN (SELECT vm FROM activity WHERE status=0 AND action<=6))
+        AND id NOT IN (SELECT vm FROM linux_test_qualification_v1)
         AND id NOT IN (
             SELECT vm_id FROM installed_linux_outbox
             WHERE kind IN ('start','stop') AND state IN ('pending','dispatched')
@@ -41,6 +46,7 @@ pub(crate) fn recover(db: &Connection, now: i64) -> Result<()> {
     }
     let mut stmt = db.prepare(
         "SELECT id FROM activity WHERE status=0 AND (action<=6 OR action IN (11,12,18))
+         AND (vm IS NULL OR vm NOT IN (SELECT vm FROM linux_test_qualification_v1))
          AND NOT (
              action IN (3, 4)
              AND id IN (
@@ -190,6 +196,7 @@ pub(crate) fn expiry_claims_excluding(
     claim_staging(db, now, retained_vm)?;
     let mut stmt = db.prepare(
         "SELECT id,cleanup_id FROM vm_instances v WHERE state<>4 AND expires_ms<=?1 AND id IS NOT ?2
+         AND id NOT IN (SELECT vm FROM linux_test_qualification_v1)
         ORDER BY expires_ms,id LIMIT 8",
     )?;
     let due = stmt
@@ -435,7 +442,8 @@ pub(crate) fn has_failed_clone_cleanup(db: &Connection) -> Result<bool> {
     Ok(count(
         db,
         "SELECT EXISTS(SELECT 1 FROM vm_instances v
-        JOIN vm_generations g ON g.vm_id=v.id WHERE v.cleanup_route='staging')",
+        JOIN vm_generations g ON g.vm_id=v.id WHERE v.cleanup_route='staging'
+        AND v.id NOT IN (SELECT vm FROM linux_test_qualification_v1))",
         [],
     )? != 0)
 }
@@ -446,6 +454,7 @@ fn claim_staging(db: &Connection, now: i64, retained_vm: Option<Id>) -> Result<(
     db.execute(
         "UPDATE vm_instances AS v SET state=4,cleanup_route='staging'
          WHERE state=0 AND expires_ms<=?1 AND v.id IS NOT ?2
+           AND v.id NOT IN (SELECT vm FROM linux_test_qualification_v1)
            AND EXISTS(SELECT 1 FROM vm_generations WHERE vm_id=v.id)",
         params![now, retained_vm],
     )?;
@@ -453,6 +462,7 @@ fn claim_staging(db: &Connection, now: i64, retained_vm: Option<Id>) -> Result<(
         "SELECT v.id,v.cleanup_id,coalesce(a.status=0,0)
          FROM vm_instances v LEFT JOIN activity a ON a.id=v.cleanup_id
          WHERE v.cleanup_route='staging' AND v.id IS NOT ?1 AND (v.cleanup_id IS NULL OR a.action=7)
+           AND v.id NOT IN (SELECT vm FROM linux_test_qualification_v1)
          ORDER BY v.id LIMIT 8",
     )?;
     let staging = stmt
@@ -495,6 +505,7 @@ pub(crate) fn cleanup_kinds(db: &Connection) -> Result<Vec<CleanupKind>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut staging = db.prepare(
         "SELECT id,cleanup_id FROM vm_instances WHERE cleanup_route='staging' AND cleanup_id IS NOT NULL
+         AND id NOT IN (SELECT vm FROM linux_test_qualification_v1)
          ORDER BY id LIMIT 8",
     )?;
     items.extend(

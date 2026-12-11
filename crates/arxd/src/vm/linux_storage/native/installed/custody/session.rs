@@ -9,6 +9,7 @@ use super::{
     store_recovery::StoreRecovery,
     turnover::SessionSlot,
 };
+use crate::store::vm::linux_test::qualification::{StartAttempt, WriterPin};
 use crate::{
     service::linux_test_installed::{
         clock::PairedClock,
@@ -25,7 +26,7 @@ use crate::{
             native::{
                 effects::owner_authority::{
                     InstalledWriterIssuer, InstalledWriterLease,
-                    contract::{Assignment, LeasePin},
+                    contract::{Assignment, LeasePin, QuotaLimits},
                 },
                 guest::epoch_digest,
                 installed::{StorageProfile, UNCONFIRMED},
@@ -37,6 +38,7 @@ use crate::{
     },
 };
 use anyhow::{Result, ensure};
+use helper::manager::{FenceProof, LaunchOutcome, Sweep};
 use helper::{
     WriterHealth, WriterLink, WriterManager, effect_wire::Activation, manager::ManagerPort,
 };
@@ -50,6 +52,7 @@ use std::{
     time::Instant,
 };
 
+pub(super) mod qualification;
 mod requests;
 #[cfg(test)]
 use super::recovery::EffectJournal;
@@ -223,6 +226,22 @@ trait SessionManager {
     }
     fn bind(&self, link: &WriterLink, active: Activation, by: Instant) -> Result<()>;
     fn drain(&self, link: WriterLink, by: Instant) -> Result<()>;
+    fn probe_pins(&self) -> Option<(&super::ProbePins, QuotaLimits)> {
+        None
+    }
+    fn invocation(&self) -> Option<Id> {
+        None
+    }
+    fn start_qualification(
+        &self,
+        _: Target,
+        _: Option<Activation>,
+        _: StartAttempt,
+        _: Sweep,
+        _: Instant,
+    ) -> Result<Option<(WriterLink, Option<FenceProof>)>> {
+        Err(UNCONFIRMED.into())
+    }
 }
 
 struct ManagerSession<'a> {
@@ -231,6 +250,16 @@ struct ManagerSession<'a> {
 }
 
 impl SessionManager for ManagerSession<'_> {
+    fn invocation(&self) -> Option<Id> {
+        Some(self.held.descriptors.roles.profile().enrollment.invocation)
+    }
+    fn probe_pins(&self) -> Option<(&super::ProbePins, QuotaLimits)> {
+        Some((
+            &self.held.pins.designated_probe,
+            self.held.descriptors.roles.profile().limits,
+        ))
+    }
+
     fn start(&self, target: Target, active: Option<Activation>, by: Instant) -> Result<WriterLink> {
         let pins = self.held.descriptors.roles.profile().enrollment;
         helper::qualify(
@@ -288,6 +317,41 @@ impl SessionManager for ManagerSession<'_> {
     fn drain(&self, link: WriterLink, by: Instant) -> Result<()> {
         link.drain(self.port, by)
     }
+
+    fn start_qualification(
+        &self,
+        target: Target,
+        activation: Option<Activation>,
+        start: StartAttempt,
+        sweep: Sweep,
+        by: Instant,
+    ) -> Result<Option<(WriterLink, Option<FenceProof>)>> {
+        let pins = self.held.descriptors.roles.profile().enrollment;
+        ensure!(
+            start.boot == pins.boot && start.supervisor == pins.invocation,
+            UNCONFIRMED
+        );
+        match self
+            .port
+            .rendezvous_checked(target, activation, start.challenge, Some(sweep), by)?
+        {
+            LaunchOutcome::Started(launched) => {
+                let (offer, proof) = *launched;
+                Ok(Some((
+                    helper::qualify(
+                        offer,
+                        target,
+                        pins.workspace,
+                        (pins.owner, pins.primary_gid),
+                        pins.invocation,
+                        by,
+                    )?,
+                    proof,
+                )))
+            }
+            LaunchOutcome::NotSubmitted => Ok(None),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -335,6 +399,7 @@ pub(super) struct Session {
 impl Custody<'_> {
     fn bootstrap(&mut self, port: Option<&dyn RecoveryJournal>, by: Instant) -> Result<Session> {
         let _admission = self.store.storage_admission()?;
+        self.reconcile_qualification(by)?;
         let probe = self.probe;
         let journal = self.enrollment.journal_binding();
         let (first, prior) = self.store.read_only(|db| {
@@ -398,6 +463,18 @@ impl Custody<'_> {
         by: Instant,
         grant: Option<&CloneGrantEdge<'_>>,
     ) -> Result<Session> {
+        self.activate_with_probe(target, port, selection, by, grant, None)
+    }
+
+    fn activate_with_probe(
+        &mut self,
+        target: Target,
+        port: Option<&dyn RecoveryJournal>,
+        selection: Selection,
+        by: Instant,
+        grant: Option<&CloneGrantEdge<'_>>,
+        private: Option<&qualification::LiveProbe<'_>>,
+    ) -> Result<Session> {
         ensure!(Instant::now() < by, UNCONFIRMED);
         let journal = self.enrollment.journal_binding();
         let probe = self.probe;
@@ -407,7 +484,19 @@ impl Custody<'_> {
             target,
             WriterLink::check,
             |link| manager.drain(link, by),
-            || manager.start(target, None, by),
+            || match private {
+                Some(probe) => qualification::start_tracked(
+                    self.store,
+                    manager,
+                    target,
+                    probe.start(target.scope.id)?,
+                    (None, None),
+                    Some(probe),
+                    by,
+                )
+                .map(|(link, _)| link),
+                None => manager.start(target, None, by),
+            },
         )?;
         let leases = SupervisorJournal(self.store);
         let planned = planned_activation(self.store, &leases, journal, None)?;
@@ -431,8 +520,24 @@ impl Custody<'_> {
                         UNCONFIRMED
                     );
                     leases.grant(StorageTx::within(db), &candidate.pin.assignment, candidate)?;
+                    if let Some(probe) = private {
+                        probe.check(db, target)?;
+                        crate::store::vm::linux_test::qualification::commit_writer_pin(
+                            db,
+                            probe.record,
+                            WriterPin {
+                                helper: link.invocation(),
+                                boot: self.enrollment.boot,
+                                binding: epoch.binding,
+                                epoch: epoch.number,
+                                lease: planned.lease,
+                                generation: planned.generation,
+                            },
+                        )?;
+                    }
                     planned
                 } else {
+                    ensure!(private.is_none(), UNCONFIRMED);
                     port.ok_or(UNCONFIRMED)?.open_writer(
                         db,
                         epoch,
@@ -447,7 +552,12 @@ impl Custody<'_> {
                 );
                 Ok((epoch, active))
             },
-            |_| hold_authority(grant, by),
+            |_| {
+                Ok((
+                    hold_authority(grant, by)?,
+                    private.map(qualification::LiveProbe::hold).transpose()?,
+                ))
+            },
         )?;
         manager.bind(link, activation, by)?;
         let binding = WriterBinding {
@@ -498,6 +608,7 @@ fn planned_activation(
     Ok(Activation {
         epoch,
         previous_boot,
+        cleanup: None,
         lease: new_id()?,
         generation: leases.next_generation(StorageTx::open(), journal)?,
     })

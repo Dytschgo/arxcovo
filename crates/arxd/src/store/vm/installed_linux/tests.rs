@@ -138,7 +138,10 @@ fn v22_schema_strict_without_rowid_indexes_and_check_constraints() -> Result<()>
     let dir = private_temp();
     let store = VmStore::open(dir.path(), NOW)?;
     store.transact(|db| {
-        assert_eq!(count(db, "PRAGMA user_version", [])?, 23);
+        assert_eq!(
+            count(db, "PRAGMA user_version", [])?,
+            i64::from(crate::store::vm::VM_SCHEMA_VERSION)
+        );
         for table in [
             "installed_linux_enrollments",
             "installed_linux_vms",
@@ -266,7 +269,10 @@ fn assert_bad_v22_rejected_without_recovery(
     }
     assert!(VmStore::open(dir.path(), NOW).is_err());
     let db = open_raw(&dir.path().join("activity.sqlite3"))?;
-    assert_eq!(count(&db, "PRAGMA user_version", [])?, 23);
+    assert_eq!(
+        count(&db, "PRAGMA user_version", [])?,
+        i64::from(crate::store::vm::VM_SCHEMA_VERSION)
+    );
     let status: i64 = db.query_row(
         "SELECT status FROM activity WHERE id=?1",
         [pending_act],

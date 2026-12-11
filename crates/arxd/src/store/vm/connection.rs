@@ -103,6 +103,9 @@ fn apply_migrations(tx: &rusqlite::Transaction<'_>, version: u32) -> Result<()> 
     if version < 23 {
         tx.execute_batch(linux_test::MIGRATE_V23)?;
     }
+    if version < 24 {
+        tx.execute_batch(linux_test::MIGRATE_V24)?;
+    }
     Ok(())
 }
 
@@ -174,6 +177,7 @@ impl VmStore {
         );
         apply_migrations(&tx, version)?;
         installed_linux::verify_v22_schema(&tx)?;
+        linux_test::qualification::check_reopen(&tx)?;
         pre_recover(&tx, now)?;
         recover(&tx, now)?;
         check_size(&tx)?;
@@ -509,7 +513,9 @@ impl DashboardCatalog {
                      WHERE d.vm=v.id AND d.snapshot IS NULL),
                     EXISTS(SELECT 1 FROM activity a WHERE a.vm=v.id AND a.status=0 AND a.action=5)
              FROM vm_instances v JOIN vm_templates t ON t.id=v.template
-             WHERE (?1 IS NULL OR v.id=?1) ORDER BY v.id LIMIT 1024",
+             WHERE (?1 IS NULL OR v.id=?1)
+               AND v.id NOT IN (SELECT vm FROM linux_test_qualification_v1)
+             ORDER BY v.id LIMIT 1024",
         )?;
         let rows = stmt.query_map([id], |row| {
             let expires = row.get::<_, i64>(4)?;

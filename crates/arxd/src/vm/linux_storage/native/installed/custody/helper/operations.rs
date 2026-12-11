@@ -112,17 +112,62 @@ impl<'a> NativeSession<'a> {
             active.epoch == self.epoch.number
                 && (active.lease, active.generation) == (self.pin.lease, self.pin.generation)
                 && self.pin.assignment.scope == scope
-                && self.pin.assignment.allocation == Some(work.allocation)
+                && self.pin.assignment.allocation == work.assignment()?
                 && self.facts == work.grant
                 && descriptors.len() == usize::from(work.effect.takes_input()),
             UNCONFIRMED
         );
         self.writer.check(self.epoch.binding)?;
+        if let Effect::InspectProbe {
+            check: super::effect_wire::ProbeCheck::Admission { bytes, objects },
+        } = work.effect
+        {
+            ensure!(work.owner.is_none() && work.prepared.is_none(), UNCONFIRMED);
+            self.writer.check_admission()?;
+            self.writer.check_headroom(bytes, objects)?;
+            return Ok(Reply::Complete);
+        }
         self.writer.check_scope(work.allocation, scope)?;
+        if let Some(cleanup) = active.cleanup {
+            let enrollment = self.pin.assignment.enrollment;
+            ensure!(
+                cleanup.allocation == work.allocation
+                    && cleanup.scope == scope.id
+                    && cleanup.anchor == scope.anchor
+                    && cleanup.journal == enrollment.journal
+                    && cleanup.predecessor.boot == enrollment.boot
+                    && work.owner == Some(cleanup.owner),
+                UNCONFIRMED
+            );
+        }
         if let Some(previous_boot) = active.previous_boot {
             self.writer.verify_previous_boot_recovery(previous_boot)?;
         }
         match work.effect {
+            Effect::InspectProbe { check } => {
+                use super::effect_wire::ProbeCheck;
+                ensure!(work.owner.is_none() && work.prepared.is_none(), UNCONFIRMED);
+                let observation = self.inspect_flat(work.allocation, scope)?;
+                if let ProbeCheck::Baseline { bytes, oversized } = check {
+                    ensure!(
+                        observation
+                            == Reply::Flat {
+                                object: None,
+                                live_objects: 0,
+                                charged_bytes: 0,
+                                named_bytes: 0
+                            },
+                        UNCONFIRMED
+                    );
+                    self.writer.check_empty_plan(scope)?;
+                    self.writer.check_headroom(bytes, 1)?;
+                    ensure!(
+                        self.writer.check_headroom(oversized, 1).is_err(),
+                        UNCONFIRMED
+                    );
+                }
+                Ok(observation)
+            }
             Effect::StageFlat => {
                 ensure!(
                     self.staged.is_none() && work.owner.is_none() && work.prepared.is_none(),
@@ -233,20 +278,7 @@ impl<'a> NativeSession<'a> {
         self.writer
             .verify_disposal_owner(allocation, scope, owner)?;
         match work.effect {
-            Effect::InspectFlat => {
-                let fresh = self.writer.observe_allocation(allocation, scope)?;
-                let (object, named_bytes) = match self.writer.presence(allocation, scope)? {
-                    Presence::Absent => (None, 0),
-                    Presence::Owned(identity, bytes) => (Some(identity.0), bytes),
-                    Presence::Foreign => return Err(UNCONFIRMED.into()),
-                };
-                Ok(Reply::Flat {
-                    object,
-                    live_objects: fresh.live_objects,
-                    charged_bytes: fresh.charged_bytes,
-                    named_bytes,
-                })
-            }
+            Effect::InspectFlat => self.inspect_flat(allocation, scope),
             Effect::RemoveFlat { object } => {
                 self.writer
                     .remove(allocation, scope, ObjectIdentity(object), owner)?;
@@ -297,6 +329,25 @@ impl<'a> NativeSession<'a> {
             }
             _ => Err(UNCONFIRMED.into()),
         }
+    }
+
+    fn inspect_flat(
+        &self,
+        allocation: crate::vm::linux_storage::clone::writer::Allocation,
+        scope: ClaimScope,
+    ) -> Result<Reply> {
+        let fresh = self.writer.observe_allocation(allocation, scope)?;
+        let (object, named_bytes) = match self.writer.presence(allocation, scope)? {
+            Presence::Absent => (None, 0),
+            Presence::Owned(identity, bytes) => (Some(identity.0), bytes),
+            Presence::Foreign => return Err(UNCONFIRMED.into()),
+        };
+        Ok(Reply::Flat {
+            object,
+            live_objects: fresh.live_objects,
+            charged_bytes: fresh.charged_bytes,
+            named_bytes,
+        })
     }
 
     fn flat_absence(&self, work: &Work, scope: ClaimScope) -> Result<()> {

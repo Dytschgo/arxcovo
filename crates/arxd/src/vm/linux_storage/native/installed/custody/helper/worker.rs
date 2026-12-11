@@ -49,6 +49,7 @@ pub(super) struct Bootstrap {
     pub(super) anchor: String,
     pub(super) runtime: Option<RuntimePin>,
     pub(super) activation: Option<Activation>,
+    pub(super) predecessor: Option<crate::store::vm::linux_test::qualification::WriterPin>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -152,9 +153,19 @@ fn run() -> Result<()> {
         boot.activation
             .map_or(ticket.activation.previous_boot.is_none(), |expected| ticket
                 .activation
-                == expected),
+                == expected)
+            && boot.predecessor == ticket.activation.cleanup.map(|cleanup| cleanup.predecessor),
         UNCONFIRMED
     );
+    if let Some(cleanup) = ticket.activation.cleanup {
+        ensure!(
+            cleanup.challenge == boot.challenge
+                && cleanup.supervisor == supervisor.invocation
+                && cleanup.scope == roles.scope.id
+                && cleanup.anchor == roles.scope.anchor,
+            UNCONFIRMED
+        );
+    }
     resource::serve(
         ticket,
         fds,

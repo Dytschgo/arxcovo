@@ -3,6 +3,9 @@
 use crate::vm::Id;
 use rusqlite::Connection;
 
+pub(crate) mod qualification;
+pub(super) use qualification::MIGRATE_V24;
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 #[allow(dead_code, reason = "the installed Linux TEST dispatcher is dormant")]
 mod boots;
@@ -197,7 +200,11 @@ pub(super) const MIGRATE_V23: &str = "
 ";
 
 #[cfg(test)]
-pub(crate) const DROP_V23: &str = "DROP TABLE linux_test_grant_v1;";
+pub(crate) const DROP_V23: &str = "
+    DROP TABLE IF EXISTS linux_test_qualification_start_v1;
+    DROP TABLE IF EXISTS linux_test_qualification_v1;
+    DROP TABLE linux_test_grant_v1;
+";
 
 #[cfg(test)]
 pub(crate) const DROP_V19: &str = "

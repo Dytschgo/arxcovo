@@ -8,6 +8,8 @@ use super::{
     },
     session::Target,
 };
+#[cfg(test)]
+use crate::vm::linux_storage::native::qualification::ProbePlan;
 use crate::{
     store::vm::{VmStore, installed_linux::PreparedCloneCustody},
     vm::{
@@ -15,7 +17,6 @@ use crate::{
         linux_storage::{
             clone::writer::{Allocation, ClaimScope, WriterEpoch, load_claim, receipt},
             native::installed::UNCONFIRMED,
-            native::qualification::ProbePlan,
             preparation::PreparationPhase,
         },
     },
@@ -42,6 +43,7 @@ pub(in crate::vm::linux_storage) type Dispatch<'a> =
 /// The protected `SQLite` adapter is supplied by Step 3c-3. All callbacks run
 /// on the borrowed connection. They return owned readbacks for dispatch.
 pub(in crate::vm::linux_storage) trait RecoveryJournal: Send {
+    #[cfg(test)]
     fn plan_probe(
         &self,
         _db: &Connection,
@@ -52,6 +54,7 @@ pub(in crate::vm::linux_storage) trait RecoveryJournal: Send {
         Err(UNCONFIRMED.into())
     }
 
+    #[cfg(test)]
     fn probe(&self, _plan: &ProbePlan, _effect: &mut Dispatch<'_>) -> Result<()> {
         Err(UNCONFIRMED.into())
     }
@@ -257,15 +260,22 @@ impl Recovery {
                 live_objects: 0,
                 charged_bytes: 0,
                 named_bytes: 0,
-            } if !self.layout.prepared()
-                && (self.layout != Layout::Active || self.intent)
-                && (self.layout != Layout::Pending
-                    || (self.identity.is_none() && !self.intent)) =>
+            } if match self.layout {
+                Layout::Pending => self.identity.is_none() && !self.intent,
+                Layout::Identified => self.known_identity() && !self.intent,
+                Layout::Linking => self.known_identity(),
+                Layout::Active => self.known_identity() && self.intent,
+                Layout::Preparing | Layout::Prepared => false,
+            } =>
             {
                 Ok(RecoveryEffect::SyncFlat)
             }
             _ => Err(UNCONFIRMED.into()),
         }
+    }
+
+    fn known_identity(self) -> bool {
+        self.identity.is_some_and(|identity| identity != [0; 16])
     }
 }
 

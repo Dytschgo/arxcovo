@@ -295,52 +295,28 @@ impl<G: StorageEffects> StorageWriter<'_, G> {
         layout: CloneLayout,
     ) -> Result<()> {
         let scope = self.guard.select_scope(allocation)?;
-        let state = match layout {
-            CloneLayout::Flat => "pending",
-            CloneLayout::Prepared => "preparing",
-        };
         self.store.transact(|db| {
             self.check_in(db, epoch)?;
             self.guard.check_scope(allocation, scope)?;
             self.guard.check_empty_plan(scope)?;
             self.guard.check_headroom(bytes, layout.objects())?;
-            record_scope(db, self.enrollment.journal_binding(), scope)?;
             ensure!(
-                db.execute(
-                    "INSERT INTO linux_test_allocation_v1 (
-                         singleton,operation,vm,activity_id,generation,object_key,vars_key,
-                         scope_id,principal,writer_epoch,identity,state,held_generation)
-                     SELECT 1,o.operation_id,o.vm,o.activity_id,?2,?3,?6,?7,o.principal,
-                            ?4,NULL,?9,?2
-                     FROM vm_operations o
-                     JOIN vm_disk_claims c ON c.vm=o.vm AND c.activity_id=o.activity_id
-                     JOIN vm_generations g ON g.vm_id=o.vm AND g.id=?2
-                     JOIN vm_artifacts a ON a.generation_id=g.id AND a.object_key=?3
-                     JOIN vm_artifacts v ON v.generation_id=g.id AND v.object_key=?6
-                     WHERE o.operation_id=?1 AND o.activity_id=?8 AND o.binding_kind='template'
-                       AND o.action=1 AND o.status=0 AND c.snapshot IS NULL
-                       AND c.persistent+c.staging=?5 AND g.static_id IS NULL
-                       AND g.active=0 AND a.role='disk' AND a.state='planned'
-                       AND v.role='vars' AND v.state='planned'
-                     ON CONFLICT(singleton) DO UPDATE SET operation=excluded.operation,
-                         vm=excluded.vm,activity_id=excluded.activity_id,principal=excluded.principal,
-                         generation=excluded.generation,object_key=excluded.object_key,
-                         vars_key=excluded.vars_key,scope_id=excluded.scope_id,
-                         writer_epoch=excluded.writer_epoch,identity=NULL,state=excluded.state,
-                         recovering=0,dispose_intent=0,flat_cleanup_owner=NULL,
-                         held_generation=excluded.held_generation
-                     WHERE state='settled' AND operation<>excluded.operation",
-                    params![
-                        allocation.operation, allocation.generation, allocation.key,
-                        epoch.number, bytes, allocation.vars, scope.id, allocation.activity, state
-                    ],
-                )? == 1,
+                !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM linux_test_qualification_v1 WHERE operation=?1)",
+                    [allocation.operation],
+                    |row| row.get::<_, bool>(0),
+                )?,
                 REFUSED
             );
-            if layout == CloneLayout::Prepared {
-                db.execute("INSERT INTO linux_test_preparation_v1(scope_id) VALUES (?1)", [scope.id])?;
-            }
-            Ok(())
+            record_plan(
+                db,
+                self.enrollment.journal_binding(),
+                epoch,
+                allocation,
+                scope,
+                bytes,
+                layout,
+            )
         })
     }
 
@@ -493,6 +469,69 @@ fn check_live(
     if enrollment.check_binding(held).is_err() {
         invalidated.set(true);
         return Err(Denied(Refusal::DiskCeilingUnverified).into());
+    }
+    Ok(())
+}
+
+/// Shared durable plan, after the caller has proved native scope and headroom.
+pub(in crate::vm::linux_storage) fn record_plan(
+    db: &Connection,
+    journal: Binding,
+    epoch: WriterEpoch,
+    allocation: Allocation,
+    scope: ClaimScope,
+    bytes: u64,
+    layout: CloneLayout,
+) -> Result<()> {
+    let state = match layout {
+        CloneLayout::Flat => "pending",
+        CloneLayout::Prepared => "preparing",
+    };
+    record_scope(db, journal, scope)?;
+    ensure!(
+        db.execute(
+            "INSERT INTO linux_test_allocation_v1 (
+                 singleton,operation,vm,activity_id,generation,object_key,vars_key,
+                 scope_id,principal,writer_epoch,identity,state,held_generation)
+             SELECT 1,o.operation_id,o.vm,o.activity_id,?2,?3,?6,?7,o.principal,
+                    ?4,NULL,?9,?2
+             FROM vm_operations o
+             JOIN vm_disk_claims c ON c.vm=o.vm AND c.activity_id=o.activity_id
+             JOIN vm_generations g ON g.vm_id=o.vm AND g.id=?2
+             JOIN vm_artifacts a ON a.generation_id=g.id AND a.object_key=?3
+             JOIN vm_artifacts v ON v.generation_id=g.id AND v.object_key=?6
+             WHERE o.operation_id=?1 AND o.activity_id=?8 AND o.binding_kind='template'
+               AND o.action=1 AND o.status=0 AND c.snapshot IS NULL
+               AND c.persistent+c.staging=?5 AND g.static_id IS NULL
+               AND g.active=0 AND a.role='disk' AND a.state='planned'
+               AND v.role='vars' AND v.state='planned'
+             ON CONFLICT(singleton) DO UPDATE SET operation=excluded.operation,
+                 vm=excluded.vm,activity_id=excluded.activity_id,principal=excluded.principal,
+                 generation=excluded.generation,object_key=excluded.object_key,
+                 vars_key=excluded.vars_key,scope_id=excluded.scope_id,
+                 writer_epoch=excluded.writer_epoch,identity=NULL,state=excluded.state,
+                 recovering=0,dispose_intent=0,flat_cleanup_owner=NULL,
+                 held_generation=excluded.held_generation
+             WHERE state='settled' AND operation<>excluded.operation",
+            params![
+                allocation.operation,
+                allocation.generation,
+                allocation.key,
+                epoch.number,
+                bytes,
+                allocation.vars,
+                scope.id,
+                allocation.activity,
+                state
+            ],
+        )? == 1,
+        REFUSED
+    );
+    if layout == CloneLayout::Prepared {
+        db.execute(
+            "INSERT INTO linux_test_preparation_v1(scope_id) VALUES (?1)",
+            [scope.id],
+        )?;
     }
     Ok(())
 }
