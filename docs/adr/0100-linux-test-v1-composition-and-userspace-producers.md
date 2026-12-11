@@ -625,7 +625,7 @@ run. Fence the job and lease and drain outstanding work before cleanup.
   never-materialized cancellation. This authorizes no unlink or receipt.
 - **From the first plan commit until settlement**, verify the matching held allocation and
   use the designated Staging owner for flat writer recovery of that claim,
-  scope and journal. Use ordinary flat recovery on the same boot and the P1
+  scope and journal. Use the same-boot flat recovery table below and the P1
   prior-boot branch below across boots. Fence surviving descriptors, verify
   identity and pin removal intent where required, or use the permitted absence branch. Require
   parent sync, fresh absence, independent zero bytes and zero live objects
@@ -644,6 +644,65 @@ rechecks the old journal and anchor. Until required custody and evidence are
 available, retain the charge and keep TEST closed. A restart only reconciles
 old work. It never reruns either producer or fabricates an LH receipt.
 
+**P1 same-boot crash table (Step 3c-3).** Source references in this table
+and its dispatch rules are at `1f1289745`. `writer.rs` is under
+`vm/linux_storage/`, `qualification.rs` under `vm/linux_storage/native/`,
+and `settlement.rs` under `store/vm/linux_test/`. The flat plan selects
+`pending`. The `preparing` and `prepared` layouts belong to checkpointed
+clone preparation and cannot result from LH-03 (`writer.rs:272-313,600-613`).
+
+For each held row, P1 confirms predecessor fencing and descriptor drainage,
+then verifies release and designates or recovers the exact Staging owner. It
+pins that activity with `recovering=1` before inspecting the leaf. Owner
+designation and pinning can commit separately. On interruption, complete the
+missing step or verify the existing pin, without replacing the owner
+(`qualification.rs:333-350`, `settlement.rs:129-226,255-277`).
+
+The authenticated same-boot cleanup lease authorizes only the verbs below.
+Bind each dispatch and confirmation to the preparation's private reservation,
+full held allocation, scope, anchor, journal, fenced predecessor invocation,
+boot, writer binding and epoch, current cleanup lease and epoch, and pinned
+release owner. Recheck the tuple and durable state under admission exclusion
+before dispatch, release the store lock for helper work, and recheck before
+committing the result. The installed helper matches each frame to that lease.
+Its ordinary same-boot refusal of `SyncFlatAbsence` and the existing prior-boot
+proof remain in force (`vm/linux_storage/native/installed/custody/helper/effect_wire.rs:129-145,523-531`).
+
+- `InspectFlat` reads the held leaf's presence, identity and named allocation
+  and the independent usage above baseline. It authorizes no mutation.
+- `SyncFlatAbsence` requires a permitted absent row below, zero named bytes,
+  zero charged bytes and zero live objects. Under its fence the helper checks
+  exact absence and zero usage, fsyncs only the parent, and checks both again.
+- `RemoveFlat(object)` requires `linking` or `active`, the matching recorded
+  nonzero identity, one live object, and independent charged bytes equal to
+  the named object's allocated bytes. Commit or revalidate this owner's
+  `dispose_intent=1` before dispatch. The helper rechecks owner, identity and
+  usage, unlinks only that object, fsyncs the parent and verifies absence and
+  zero usage. The predicates and effects are at `writer.rs:620-670`,
+  `vm/linux_storage/native/installed/custody/recovery.rs:237-265,312-330`
+  and its sibling `helper/operations.rs:225-262,302-312`.
+
+In the table, **settle** requires matching helper confirmation, fresh absence
+and independent zero usage, then the canonical receipt, successful cleanup
+activity and durable private terminal record. For every successful row, TEST
+may reopen only after that row's terminal disposition is durable, any cleanup
+lease is drained and retired, and the remaining TEST gates pass. A refusal
+keeps TEST closed. All usage below is above the staged baseline.
+
+| Durable state and crash cut | Possible leaf and usage | Authorized helper verbs and evidence | Settlement and TEST |
+|---|---|---|---|
+| V24 reservation only, including lost acknowledgment, probe acquire or over-budget refusal before the first plan (Decision 4 and `qualification.rs:253-283`) | No authorized storage effect. Only planned metadata and the VM charge exist. | None. Fence and drain, then prove the pre-plan cancellation predicates above. | Commit never-materialized cancellation once. Reopen under the terminal rule. |
+| `pending` after plan, before or after anonymous staging (`writer.rs:290-344,347-357`, `qualification.rs:294-309`) | Leaf absent. An anonymous inode can account for one object until its last descriptor closes. | `InspectFlat` → `SyncFlatAbsence` only after drainage and zero usage, with NULL identity and no intent. | Settle, then reopen. |
+| `identified` after identity commit, before publication intent (`writer.rs:359-376`, `qualification.rs:307-313`) | Recorded identity, leaf absent. Anonymous usage falls to zero after drainage. | `InspectFlat` → `SyncFlatAbsence` on proven absence and zero usage. The recorded identity survives this cut. | Settle, then reopen. |
+| `linking` after publication intent, before the `active` commit (`writer.rs:378-410`) | Absent before link, or one matching named object if link succeeded before acknowledgment or DB commit. | `InspectFlat` → `SyncFlatAbsence` if absent and zero. If present and matched, commit removal intent, then `RemoveFlat(object)`. | Settle, then reopen. |
+| `active` before, during or after write, including deliberate writer turnover (`writer.rs:394-423`, `qualification.rs:204-228,313-321`) | One matching named object, empty, partially written or fully charged. An absent leaf without removal intent is unexplained. | `InspectFlat` → `RemoveFlat(object)` only on matching identity and accounting with committed intent. Absent without intent refuses even at zero usage. | Settle the verified removal, then reopen. Otherwise retain charge and keep TEST closed. |
+| Any held flat state during owner designation, after `recovering=1`, or after inspection but before effect authorization (`writer.rs:597-630`, `settlement.rs:163-226`) | The underlying allocation state and leaf still determine eligibility. Inspection alone changes neither. | Complete or recheck the owner pin and repeat `InspectFlat`. Apply only the branch for the observed state above. | Keep the charge and TEST closed until that branch settles. |
+| `linking` or `active`, removal intent committed, before unlink or between unlink, parent fsync, confirmation and receipt commit (`writer.rs:631-671`) | Matching leaf still present with one accounted object, or absent after unlink with zero usage. | Reinspect with `InspectFlat`. Present and matched → `RemoveFlat(object)` under the existing exact intent. Absent and zero → `SyncFlatAbsence`, including for `active`. | Settle once, then reopen. An absent leaf never authorizes another unlink. |
+| Eligible absence branch interrupted before or after parent fsync, without a committed receipt (`writer.rs:644-671`) | Leaf absent and usage zero. The hold and underlying state persist. | `InspectFlat` → `SyncFlatAbsence` under that state's predicates, even if only the previous sync acknowledgment was lost. | Settle once, then reopen. |
+| `settled`, hold cleared, terminal write pending (`settlement.rs:315-399`, `qualification.rs:351-367`) | Absence and zero usage have been confirmed. Receipt and successful activity are pinned. | None. Read the pinned receipt, joins and successful activity. | Complete the private record without another discharge, then reopen. |
+| Private terminal record durable, including a lost final reply (Decision 4) | No outstanding private storage work. Cancellation has no disposal receipt. | None. Read the existing disposition and release publication state. | Reopen under the terminal rule. Never synthesize an LH receipt. |
+| Any held state with a mismatched identity or owner, foreign leaf, ineligible presence, unexplained usage or uncertain drainage | Attribution or completion is unproven. | Refuse before dispatch if drainage, lease or owner pin is unproven. Otherwise `InspectFlat` may establish the mismatch. No removal or sync on that evidence. | Retain the charge and keep TEST closed. |
+
 **P1 bootstrap session.** After the store binds, the custody thread:
 
 1. Open the guest ledger table and bind the service-side custody journal.
@@ -653,32 +712,11 @@ old work. It never reruns either producer or fabricates an LH receipt.
    applicable. For a held claim, match its full tuple to the reservation
    under admission exclusion and recheck the authenticated stage, journal
    and anchor. On the same boot, fence and drain the predecessor, then use a
-   cleanup-only session pinned to that claim for ordinary flat recovery with
-   the Staging owner. Across boots use the flat branch in step 2. In either
+   cleanup-only session pinned to that claim and the same-boot crash table
+   above. Across boots use the flat branch in step 2. In either
    case drain the cleanup session, retire its lease and verify the durable
    terminal record before step 3. At that point this reservation ceases to
    block TEST. Normal bootstrap and the remaining TEST gates still apply.
-
-   **Same-boot sync after the first LH-03 plan.** For a held Qualification
-   claim still `pending` with NULL object identity and `dispose_intent = 0`,
-   custody may authorize `SyncFlatAbsence` on the authenticated cleanup-only
-   lease. Bind the authorization to the fenced predecessor's invocation,
-   boot, writer binding and epoch, the current cleanup lease and epoch, and
-   the exact reservation, held allocation, scope, anchor and journal. Confirm
-   descriptor drainage, release, the designated Staging owner, an absent
-   leaf and independent zero bytes and zero live objects above baseline.
-   Recheck the held tuple under admission exclusion before dispatch.
-
-   The installed helper's wire gate must match this distinct same-boot
-   authorization to the request and active lease for this verb alone.
-   Ordinary same-boot writers still refuse it. Cross-boot requests still
-   require the existing prior-boot proof. The gate and its refusal test are
-   in `vm/linux_storage/native/installed/custody/helper/effect_wire.rs:129-145,523-531`
-   at `1f1289745`. Under its native fence the helper verifies the owner and
-   exact leaf absence, fsyncs only the parent, then verifies absence again
-   (`operations.rs:225-262` beside `effect_wire.rs` at the same revision).
-   Require the matching confirmation and fresh independent zero usage before
-   settlement. Missing or mismatched evidence keeps TEST closed.
 
 2. If the stored boot differs and an allocation is held, keep normal dispatch
    closed. Pin its journal, predecessor writer binding/epoch and boot ID,
@@ -1697,8 +1735,10 @@ For removal of a present **flat** object, `disposal_intent(lease)` is built from
   absence and zero residual charge allow settlement. A lost reply retains
   the charge until reconciliation verifies the durable outcome.
 
-Any required NULL or mismatch refuses flat removal. The P1 sync-only case
-has no removal intent. Clone cleanup uses preparation checkpoints.
+Any required NULL or mismatch refuses flat removal. P1 sync-only recovery
+creates no removal intent. For an absent `active` leaf it verifies the
+existing intent, as specified in Decision 2. Clone cleanup uses preparation
+checkpoints.
 
 `prior_boot(lease)` reads `SELECT boot_id, journal FROM linux_test_writer_v1
 WHERE singleton = 1 AND journal = ?journal AND boot_id <> ?pin_boot`:
@@ -1941,18 +1981,27 @@ Step 3c-3 also requires these checks for the 2026-12-11 amendment:
   operation pruning past the retry window, then reopen. Verify the receipt
   still joins to its operation and scope, the successful activity survives,
   and the exact terminal record commits without another effect or discharge.
-- **P1 cleanup on reopen.** Close immediately after the first plan commits,
-  before helper dispatch. Reopen on the same boot and across boots. Initially
-  withhold a compatible authenticated stage, then supply it. Assert no
-  normal grant or TEST admission during refusal,
-  flat cleanup or a pending terminal write. Exercise the real installed helper
-  wire gate. On the same boot, an ordinary activation, a substituted claim
-  or a missing held claim must refuse the sync with zero effects. For the
-  exact authorized claim assert parent fsync only, fresh absence and fresh
-  independent zero usage before settlement. Verify the durable terminal
-  record and retirement of the drained cleanup lease precede normal grant
-  publication. With all other gates satisfied, TEST admission then proceeds. Count
-  zero producer calls and zero newly supplied LH receipts during recovery.
+- **P1 cleanup on reopen.** Reopen at every cut in the same-boot crash table.
+  For each physical alternative exercise the real installed helper wire gate
+  and assert the exact sequence of verbs. Pre-plan cancellation and terminal
+  replay dispatch zero storage effects. Include the cuts after anonymous stage,
+  after durable identification but before publication intent, on both sides of
+  the link, during partial write and after writer turnover. Interrupt owner
+  designation, owner pinning, inspection, intent commit, unlink, parent fsync
+  and terminal confirmation. For both `linking` and `active` with intent,
+  exercise the still-present and already-unlinked branches. Confirm the
+  latter only syncs the parent. Require fresh absence and independent zero
+  usage before settlement and exactly one discharge across repeated reopen.
+- **P1 refusals and reopening.** Test every refusal in the table, including
+  absent `active` without intent. At the wire gate an ordinary same-boot
+  activation, substituted claim or missing held claim refuses the sync with
+  zero effects. Also reopen after first plan on a different boot and require
+  the prior-boot proof. Withhold a compatible authenticated stage, then supply
+  it. Assert TEST stays closed during refusal, cleanup and any incomplete
+  terminal write. With all other gates satisfied, normal grant publication
+  and TEST admission proceed only after durable terminal disposition and
+  retirement of any drained cleanup lease. Count zero producer calls and
+  zero newly supplied LH receipts throughout restart.
 - **Admission authority.** Try to reserve with only a transaction ID, stage
   contents or a spent-nonce readback. With a genuine capability, vary the
   stage pins, preparation pins, invocation, boot and selection incarnation
