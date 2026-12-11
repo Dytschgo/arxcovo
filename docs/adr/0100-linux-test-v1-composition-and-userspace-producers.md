@@ -682,13 +682,28 @@ requires its journal, generation and assignment to match. V23 makes both
 NULL `bound_writer_epoch` (`store/vm/linux_test.rs:140-148,169-177,195`).
 Custody sends the checked tuple in the bounded cleanup activation request.
 
-Before cleanup activation the manager sweeps **all enrolled writer units**
-under its exclusive manifest lock. Add the unit's `Job` property to the
-existing fixed, read-only `systemctl show` observation. Require an explicit
-no-job readback in the same unit observation that establishes inactivity,
-with both PID and cgroup absent. A queued or running job, a missing field or
-an ambiguous readback refuses drainage. Retry after the job resolves. If a
-writer ran, apply the existing stop, pidfd and cgroup drain to any survivor
+Fence the submitter before inspecting PID 1's jobs. Today the responder opens
+the manifest with `CLOEXEC` and spawns the verified `systemctl start`
+(`helper/responder.rs:376-378,528-550`, `service/owner_unix.rs:844-881,930-940`
+at `14f37634a`). For every enrolled writer start, give that child a duplicate
+of the **already locked open file description** as its standard input at spawn.
+Keep the responder's fd close-on-exec. The fixed noninteractive start must
+retain its duplicate across exec until exit and submit synchronously. Release
+by close only. A surviving submitter thus holds the same exclusive lock even
+if the responder dies before PID 1 sees the request. A replacement must acquire
+the lock on the same protected manifest inode before observing any unit. If
+an interrupted command may already have sent a request, require evidence
+that PID 1 accepted or rejected that specific submission before using an
+empty job observation. An unknown outcome retains the charge and closes TEST.
+[Linux flock lifetime across fork, dup and exec](https://man7.org/linux/man-pages/man2/flock.2.html)
+
+With that lock held, sweep **all enrolled writer units**. Add `Job` to the
+fixed property list in `service/owner_unix.rs:106`. Require exactly one
+explicit empty `Job=` in the same read-only `systemctl show` observation that
+establishes inactivity with both PID and cgroup absent. A queued or running
+job, a missing, duplicate or ambiguous field, or a failed read refuses
+drainage. Retry after the job resolves. If a writer ran, apply the existing
+stop, pidfd and cgroup drain to any survivor
 and recheck unit and job state. Reconcile prior leases, observers and writable
 references before returning proof. See `service/owner_unix.rs:101-124` and
 `helper/responder/systemd.rs:75-84,121-150,174-181`. [systemd unit job state](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.systemd1.html#The%20Unit%20Interface)
@@ -753,6 +768,7 @@ keeps TEST closed. All usage below is above the staged baseline.
 | `identified` after identity commit, before publication intent (`writer.rs:359-376`, `qualification.rs:307-313`) | Recorded identity, leaf absent. Anonymous usage falls to zero after drainage. | `InspectFlat` → `SyncFlatAbsence` on proven absence and zero usage. The recorded identity survives this cut. | Settle, then reopen. |
 | `linking` after publication intent, before the `active` commit (`writer.rs:378-410`) | Absent before link, or one matching named object if link succeeded before acknowledgment or DB commit. | `InspectFlat` → `SyncFlatAbsence` if absent and zero. If present and matched, commit removal intent, then `RemoveFlat(object)`. | Settle, then reopen. |
 | `active` before, during or after write (`writer.rs:394-423`, `qualification.rs:204-228,313-321`) | One matching named object, empty, partially written or fully charged. An absent leaf without removal intent is unexplained. | `InspectFlat` → `RemoveFlat(object)` only on matching identity and accounting with committed intent. Absent without intent refuses even at zero usage. | Settle the verified removal, then reopen. Otherwise retain charge and keep TEST closed. |
+| `active` at A/E. Responder dies after spawning B's start command, before PID 1 accepts it. | B can have no job, PID or cgroup while its submitter still holds the lock. The held leaf is unchanged. | None while the old submission can still reach PID 1. After it resolves, acquire the same lock, sweep jobs and units, and reconcile resources before applying the A/E turnover row. | Retain the charge and keep TEST closed until that row settles. |
 | `active` during deliberate turnover from helper A at E to B at E+1 | Same leaf and usage as the `active` row. B may survive or have exited. | Before E+1 commits, require the sweep proof for A/E, including drainage of any uncommitted B. From commit onward require B/E+1, even before bind delivery or after a lost acknowledgment. Then apply the `active` row. | Same settlement and refusal rules as `active`. |
 | Any held flat state during owner designation, after `recovering=1`, or after inspection but before effect authorization (`writer.rs:597-630`, `settlement.rs:163-226`) | The underlying allocation state and leaf still determine eligibility. Inspection alone changes neither. | Complete or recheck the owner pin and repeat `InspectFlat`. Apply only the branch for the observed state above. | Keep the charge and TEST closed until that branch settles. |
 | `linking` or `active`, removal intent committed, before unlink or between unlink, parent fsync, confirmation and receipt commit (`writer.rs:631-671`) | Matching leaf still present with one accounted object, or absent after unlink with zero usage. | Reinspect with `InspectFlat`. Present and matched → `RemoveFlat(object)` under the existing exact intent. Absent and zero → `SyncFlatAbsence`, including for `active`. | Settle once, then reopen. An absent leaf never authorizes another unlink. |
@@ -2058,8 +2074,16 @@ Step 3c-3 also requires these checks for the 2026-12-11 amendment:
   exercise the still-present and already-unlinked branches. Confirm the
   latter only syncs the parent. Require fresh absence and independent zero
   usage before settlement and exactly one discharge across repeated reopen.
-- **Queued writer start.** Crash after systemd accepts B's start and before B
-  has a PID or cgroup. While the job is pending, require refusal of the sweep
+- **Writer start before acceptance.** Pause the start child after exec and
+  before submission, then kill its responder. With the unit inactive and
+  `Job=` empty, the replacement must still fail to acquire the manifest lock.
+  Assert zero sweep proofs, cleanup activations and effects. Resume the child
+  and let its start complete. Require fresh lock acquisition, drainage of B
+  and resource reconciliation before cleanup of A/E. Also omit or duplicate
+  the `Job` field in an otherwise valid observation and require refusal.
+- **Queued writer start.** After PID 1 accepts B's start but before B has a
+  PID or cgroup, interrupt both responder and submitter. Confirm the new
+  responder acquires the lock. While the job is pending, require refusal of the sweep
   proof and zero cleanup activations. After it resolves, cover both cancellation
   and a started B. Require fresh no-job, unit-drain and resource evidence in
   both cases before cleanup of A/E.
@@ -2083,8 +2107,10 @@ Step 3c-3 also requires these checks for the 2026-12-11 amendment:
 - **Stale cleanup authority.** Keep the held allocation and eligible crash
   row and committed writer fixed. At activation, substitute the lease ID of
   a second V23 grant for the same claim in the stored pin, leaving its pinned
-  generation fixed. Separately return a correctly framed manager reply naming
-  the wrong predecessor. Each must refuse before cleanup activation or dispatch.
+  generation fixed. Separately, on the authenticated manager channel, return
+  a valid reply for the current launch challenge, service and cleanup helper
+  invocations. Change only the fenced predecessor invocation. The durable pin
+  comparison must reject it. Both cases refuse before cleanup activation or dispatch.
   At dispatch, try a superseded lease, an expired lease, a wrong
   writer or cleanup epoch, and a request from the fenced predecessor. Holding
   both epochs fixed, substitute only the predecessor invocation (A for B in
