@@ -1061,9 +1061,13 @@ async fn assert_composition_cell(linux_owner: bool, selected_initial: bool) {
     let mut hooks = injected(dir.path(), None);
     hooks.linux_owner = linux_owner;
     hooks.linux_test_peer = Some((UID, GID));
-    hooks.linux_test_effects = Some(effects.clone());
     if selected_initial {
         hooks.linux_test_enrollment = Some((UID, GID));
+        hooks.linux_test_effects = Some(effects.clone());
+    } else {
+        // Without an enabled selection, the staged control peer opens TEST lazily.
+        hooks.linux_test_staged_peer = Some((UID, GID, PRINCIPAL));
+        hooks.linux_test_lazy_effects = Some(effects.clone());
     }
     let endpoint = hooks.endpoint.clone();
     let mut app = ServiceApplication::new(hooks);

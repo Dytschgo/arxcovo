@@ -397,7 +397,7 @@ pub(crate) struct ServiceApplication<H = Native> {
     #[cfg(target_os = "linux")]
     linux_test_eager: Option<tokio::task::JoinHandle<()>>,
     /// Exact diagnostic lines this service wrote for a TEST-closed degrade (alignment §4.4).
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(test)]
     linux_test_diagnostics: Vec<String>,
     #[cfg(test)]
     discovery: Option<tokio::task::JoinHandle<Result<(), ExitCode>>>,
@@ -467,6 +467,25 @@ impl<H: Hooks> ServiceApplication<H> {
             endpoint_failure: Shutdown::default(),
         }
     }
+    #[cfg(any(target_os = "linux", test))]
+    async fn drain_linux_test(
+        control: Option<Arc<InstalledControlEntry>>,
+        #[cfg(target_os = "linux")] eager: Option<tokio::task::JoinHandle<()>>,
+        by: tokio::time::Instant,
+    ) -> anyhow::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(task) = eager {
+            // Abort the waiter, then let the construction slot drain any blocking open.
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(control) = control {
+            control.drain_within(by).await
+        } else {
+            Ok(())
+        }
+    }
+
     async fn audit(&self, event: Lifecycle, outcome: &'static str) -> Result<(), ExitCode> {
         let Some(activity) = self.activity.clone() else {
             return Err(ExitCode::Store);
@@ -954,23 +973,12 @@ impl<H: Hooks> Application for ServiceApplication<H> {
     }
     async fn drain_within(&mut self, by: tokio::time::Instant) -> Result<(), ExitCode> {
         #[cfg(any(target_os = "linux", test))]
-        let linux_control = self.linux_test_control.clone();
-        #[cfg(target_os = "linux")]
-        let linux_test_eager = self.linux_test_eager.take();
-        #[cfg(any(target_os = "linux", test))]
-        let linux_drain = Box::pin(async move {
+        let linux_drain = Self::drain_linux_test(
+            self.linux_test_control.clone(),
             #[cfg(target_os = "linux")]
-            if let Some(task) = linux_test_eager {
-                // Abort the waiter, then let the construction slot drain any blocking open.
-                task.abort();
-                let _ = task.await;
-            }
-            if let Some(ctrl) = linux_control {
-                ctrl.drain_within(by).await
-            } else {
-                Ok(())
-            }
-        });
+            self.linux_test_eager.take(),
+            by,
+        );
 
         let drain_service = Box::pin(async {
             let mut result = Ok(());

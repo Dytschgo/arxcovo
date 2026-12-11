@@ -928,8 +928,10 @@ async fn production_refuses_normal_user_before_fixed_config_access() {
     if native::require_service_identity().is_err() {
         assert!(matches!(
             Native {
+                #[cfg(target_os = "linux")]
+                entry_rights: super::super::config::Rights::Standard,
                 #[cfg(windows)]
-                session_changes: Arc::default()
+                session_changes: Arc::default(),
             }
             .load(),
             Err(ExitCode::Permissions)

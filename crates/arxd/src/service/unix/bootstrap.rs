@@ -63,7 +63,7 @@ fn handoff(ordinary: impl FnOnce() -> ExitCode + Send + 'static) -> Result<ExitC
         })?;
     let first = checked.recv_timeout(by.saturating_duration_since(Instant::now()))??;
     let mut expected = [main, first];
-    expected.sort_unstable();
+    expected.sort_unstable_by_key(|tid| tid.as_raw_pid());
     let before = roster(2)?;
     ensure!(
         first != main && before == expected,
@@ -125,7 +125,7 @@ fn roster(limit: usize) -> Result<Vec<Pid>> {
         !tids.is_empty() && tids.len() <= limit,
         "service thread roster bound"
     );
-    tids.sort_unstable();
+    tids.sort_unstable_by_key(|tid| tid.as_raw_pid());
     Ok(tids)
 }
 
@@ -135,9 +135,26 @@ fn roster(limit: usize) -> Result<Vec<Pid>> {
     target_pointer_width = "64",
     any(target_env = "gnu", target_env = "musl")
 ))]
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("the stock service activation has no actor launch slot")]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct LaunchClosed;
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+impl std::fmt::Display for LaunchClosed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the stock service activation has no actor launch slot")
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+impl std::error::Error for LaunchClosed {}
 
 #[cfg(all(
     target_arch = "x86_64",
