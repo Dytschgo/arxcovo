@@ -18,8 +18,7 @@ Native read-only `arxd service preflight` is post-v1. It reuses `arxd`'s native 
 
 ## Known issues / later release
 
-- **Step 3c-1 fix 7 review follow-up (category b):** `crates/arxd/src/service/linux_test_installed.rs:354` attributes the admitted-checkpoint shutdown exception to ADR 0100, while the explicit exception is established by the owner’s instruction and composed test; align the comment’s source attribution. Evidence: Step 3c-1 fix 7 Sol and Astra reviews (`D:/Temp/arx-coordinator-evidence/arx-3c1-fix7-sol-review-review.md`, `arx-3c1-fix7-astra-review-review.md`).
-- **Step 3c-1 fix 7 review follow-up (category b):** `crates/arxd/src/service/linux_test_installed/runtime.rs:398–399` attaches the grant-description field comment to `effects` after the registry move. Evidence: Step 3c-1 fix 7 Sol and Astra reviews (same reports above).
+- **Step 3c-1 fix 7 code-comment follow-ups (category b):** `crates/arxd/src/service/linux_test_installed.rs:354` attributes the admitted-checkpoint shutdown exception to ADR 0100 lines 539–549, while the explicit exception comes from the owner's instruction and the composed test; align the citation. `crates/arxd/src/service/linux_test_installed/runtime.rs:398–399` leaves the grant-description field comment attached to `effects` after the registry move. Source: the independent Sol review of fix 7 (2026-12-11).
 
 Non-blocking issues triaged under the owner's 2026-11-23 rule (ADR 0056). Each keeps its evidence.
 
