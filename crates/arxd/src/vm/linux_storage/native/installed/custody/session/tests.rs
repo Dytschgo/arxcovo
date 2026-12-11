@@ -9,6 +9,7 @@ use crate::vm::linux_storage::{
 
 mod composed;
 pub(super) mod p1;
+mod qualification;
 mod settlement;
 
 #[test]

@@ -16,7 +16,7 @@ use super::{
     clock::PairedClock,
     grants::GrantRegistry,
     qualification,
-    release::{LiveWitnesses, ReceiptKey},
+    release::{LiveWitnesses, QualificationRun, ReceiptKey},
     release_store::{Preparation, PublicPreimage},
     runtime::{
         BoxFuture, CloneEffectFailure, CloneGrants, InstalledClock, InstalledTestEffects,
@@ -338,6 +338,10 @@ impl InstalledTestEffects for NativeInstalledEffects {
         self.deployment.preparation().map(Some)
     }
 
+    fn qualification_stage(&self) -> Option<[u8; 32]> {
+        Some(self.route.as_ref()?.deployment.stage().digest())
+    }
+
     fn public_preimage(&self) -> Result<Option<PublicPreimage>> {
         self.deployment.public_preimage().map(Some)
     }
@@ -350,6 +354,15 @@ impl InstalledTestEffects for NativeInstalledEffects {
         _: &LiveWitnesses,
         _: ReleaseClockReading,
     ) -> BoxFuture<'_, Result<QualificationResult>> {
+        Box::pin(async { Err(anyhow::anyhow!("qualification requires a live preparation")) })
+    }
+
+    fn qualify_with_run(
+        &self,
+        _: &LiveWitnesses,
+        _: ReleaseClockReading,
+        run: Option<QualificationRun>,
+    ) -> BoxFuture<'_, Result<QualificationResult>> {
         let (rpc, dir) = (Arc::clone(&self.rpc), self.qualifier_dir.clone());
         let checked = self.acquire_bound(Phase::Qualification, None);
         let inputs = self
@@ -361,6 +374,14 @@ impl InstalledTestEffects for NativeInstalledEffects {
         Box::pin(async move {
             let before = checked?;
             let preparation = self.deployment.preparation()?;
+            let run =
+                run.ok_or_else(|| anyhow::anyhow!("qualification preparation unavailable"))?;
+            let route = self
+                .route
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("qualification route unavailable"))?;
+            let digest = route.deployment.stage().digest();
+            run.check(preparation, digest, self.clock.sample()?.release())?;
             let expires = (
                 u64::try_from(preparation.deadline_utc_ms)?,
                 u64::try_from(preparation.deadline_monotonic_ms)?,
@@ -378,7 +399,26 @@ impl InstalledTestEffects for NativeInstalledEffects {
                 .await?
             };
             let ((), lh02_at) = qualification::at_event(&self.clock, lh02_event).await?;
-            let lh03_event = async { self.deployment.probe() };
+            let storage = route.deployment.custody().clone();
+            let (resources, _) = route.deployment.workload();
+            let host = route.deployment.host_observation();
+            let golden = self
+                .catalog
+                .get()
+                .ok_or_else(|| anyhow::anyhow!("qualification catalog unavailable"))?
+                .clone();
+            let (recipe, _, _, _) = route.deployment.stage().golden();
+            run.check(
+                self.deployment.preparation()?,
+                digest,
+                self.clock.sample()?.release(),
+            )?;
+            let lh03_event = async move {
+                tokio::task::spawn_blocking(move || {
+                    storage.qualify_probe(run, host, resources, golden, recipe)
+                })
+                .await?
+            };
             let ((), lh03_at) = qualification::at_event(&self.clock, lh03_event).await?;
             let after = self.acquire_bound(Phase::Qualification, None)?;
             ensure!(

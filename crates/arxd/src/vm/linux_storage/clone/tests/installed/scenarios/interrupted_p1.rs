@@ -295,6 +295,7 @@ fn activation(epoch: i64, previous_boot: Option<Id>) -> Activation {
         previous_boot,
         lease: [41; 16],
         generation: 42,
+        cleanup: None,
     }
 }
 

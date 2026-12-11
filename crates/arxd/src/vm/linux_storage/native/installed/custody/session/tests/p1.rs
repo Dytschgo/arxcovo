@@ -193,6 +193,7 @@ fn lease(epoch: i64, previous_boot: Option<Id>) -> Activation {
         lease: [7; 16],
         generation: 1,
         previous_boot,
+        cleanup: None,
     }
 }
 

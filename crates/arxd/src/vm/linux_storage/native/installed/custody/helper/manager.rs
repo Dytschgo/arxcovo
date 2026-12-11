@@ -3,11 +3,14 @@
 #![forbid(unsafe_code)]
 
 use super::{PeerEnrollment, WriterManager, WriterOffer, effect_wire::Activation, peer, wire};
-use crate::vm::{
-    Id,
-    linux_storage::{
-        clone::writer::{Allocation, ClaimScope},
-        native::installed::UNCONFIRMED,
+use crate::{
+    store::vm::linux_test::qualification::WriterPin,
+    vm::{
+        Id,
+        linux_storage::{
+            clone::writer::{Allocation, ClaimScope},
+            native::installed::UNCONFIRMED,
+        },
     },
 };
 use anyhow::{Result, ensure};
@@ -107,6 +110,7 @@ pub(super) enum Request {
         supervisor: Id,
         scope: ScopeRecord,
         recovery: Option<Activation>,
+        sweep: Option<Sweep>,
     },
     Deactivate {
         challenge: Id,
@@ -129,6 +133,23 @@ pub(super) enum Request {
     },
 }
 
+/// Durable, service-authenticated context for one exclusive manager sweep.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::vm::linux_storage) struct Sweep {
+    pub(in crate::vm::linux_storage) predecessor: Option<WriterPin>,
+    pub(in crate::vm::linux_storage) last_started: Option<Id>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::vm::linux_storage) struct FenceProof {
+    pub(in crate::vm::linux_storage) predecessor: WriterPin,
+    pub(in crate::vm::linux_storage) challenge: Id,
+    pub(in crate::vm::linux_storage) supervisor: Id,
+    pub(in crate::vm::linux_storage) helper: Id,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Launch {
@@ -137,6 +158,25 @@ pub(super) struct Launch {
     pub(super) scope: ScopeRecord,
     pub(super) helper: PeerRecord,
     pub(super) predecessor_fenced: bool,
+    pub(super) fence: Option<FenceProof>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum LaunchReply {
+    Started {
+        launch: Box<Launch>,
+    },
+    NotSubmitted {
+        challenge: Id,
+        supervisor: Id,
+        scope: Id,
+    },
+}
+
+pub(in super::super) enum LaunchOutcome {
+    Started(Box<(WriterOffer, Option<FenceProof>)>),
+    NotSubmitted,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -248,6 +288,20 @@ impl ManagerPort {
         request: &Request,
         by: Instant,
     ) -> Result<(T, [OwnedFd; N])> {
+        let (reply, descriptors) = self.call_bounded(request, N, by)?;
+        let descriptors = descriptors.try_into().map_err(|_| {
+            self.failed.set(true);
+            UNCONFIRMED
+        })?;
+        Ok((reply, descriptors))
+    }
+
+    fn call_bounded<T: DeserializeOwned>(
+        &self,
+        request: &Request,
+        max_rights: usize,
+        by: Instant,
+    ) -> Result<(T, Vec<OwnedFd>)> {
         ensure!(!self.failed.get(), UNCONFIRMED);
         let result = (|| {
             let sequence = self.sequence.get().checked_add(1).ok_or(UNCONFIRMED)?;
@@ -264,7 +318,8 @@ impl ManagerPort {
                 &[],
                 by,
             )?;
-            let (reply, fds): (Control<T>, _) = receive(&self.socket, &self.peer, by)?;
+            let (reply, fds): (Control<T>, _) =
+                receive_record(&self.socket, &self.peer, max_rights, by)?;
             ensure!(
                 reply.sequence == sequence && reply.deadline == deadline,
                 UNCONFIRMED
@@ -325,16 +380,15 @@ impl ManagerPort {
         );
         Ok(())
     }
-}
 
-impl WriterManager for ManagerPort {
-    fn rendezvous(
+    pub(in super::super) fn rendezvous_checked(
         &self,
         target: Target,
         recovery: Option<Activation>,
+        challenge: Id,
+        sweep: Option<Sweep>,
         by: Instant,
-    ) -> Result<WriterOffer> {
-        let challenge = challenge()?;
+    ) -> Result<LaunchOutcome> {
         // The supervisor creates this listener so reverse SO_PEERCRED identifies
         // the supervisor rather than the manager that arranged the launch.
         let listener = socket_with(
@@ -351,25 +405,75 @@ impl WriterManager for ManagerPort {
             supervisor: self.invocation,
             scope: target.scope.into(),
             recovery,
+            sweep,
         };
-        let (reply, [anchor, cgroup, exe, live_exe]): (Launch, _) = self.call(&request, by)?;
+        let (reply, descriptors): (LaunchReply, _) = self.call_bounded(&request, 4, by)?;
+        let reply = match reply {
+            LaunchReply::Started { launch } => *launch,
+            LaunchReply::NotSubmitted {
+                challenge: echoed,
+                supervisor,
+                scope,
+            } if descriptors.is_empty()
+                && echoed == challenge
+                && supervisor == self.invocation
+                && scope == target.scope.id =>
+            {
+                return Ok(LaunchOutcome::NotSubmitted);
+            }
+            _ => {
+                self.failed.set(true);
+                return Err(UNCONFIRMED.into());
+            }
+        };
+        let [anchor, cgroup, exe, live_exe] = descriptors.try_into().map_err(|_| UNCONFIRMED)?;
         let scope = reply.scope.into();
+        let fence = sweep
+            .and_then(|sweep| sweep.predecessor)
+            .map(|predecessor| FenceProof {
+                predecessor,
+                challenge,
+                supervisor: self.invocation,
+                helper: reply.helper.invocation,
+            });
         if reply.challenge != challenge
             || reply.supervisor != self.invocation
             || scope != target.scope
             || !reply.predecessor_fenced
+            || reply.fence != fence
         {
             self.failed.set(true);
             return Err(UNCONFIRMED.into());
         }
-        Ok(WriterOffer {
-            scope,
-            anchor,
-            listener,
-            cgroup,
-            peer: reply.helper.bind([exe, live_exe])?,
-            manager: Arc::clone(&self.peer),
-        })
+        Ok(LaunchOutcome::Started(Box::new((
+            WriterOffer {
+                scope,
+                anchor,
+                listener,
+                cgroup,
+                peer: reply.helper.bind([exe, live_exe])?,
+                manager: Arc::clone(&self.peer),
+            },
+            fence,
+        ))))
+    }
+}
+
+impl WriterManager for ManagerPort {
+    fn rendezvous(
+        &self,
+        target: Target,
+        recovery: Option<Activation>,
+        by: Instant,
+    ) -> Result<WriterOffer> {
+        match self.rendezvous_checked(target, recovery, challenge()?, None, by)? {
+            LaunchOutcome::Started(launched) => {
+                let (offer, proof) = *launched;
+                ensure!(proof.is_none(), UNCONFIRMED);
+                Ok(offer)
+            }
+            LaunchOutcome::NotSubmitted => Err(UNCONFIRMED.into()),
+        }
     }
 
     fn deactivate(&self, scope: Id, helper: Id, by: Instant) -> Result<()> {
@@ -394,7 +498,7 @@ impl WriterManager for ManagerPort {
     }
 }
 
-pub(super) fn challenge() -> Result<Id> {
+pub(in crate::vm::linux_storage) fn challenge() -> Result<Id> {
     let mut challenge = [0; 16];
     getrandom::fill(&mut challenge).map_err(|_| UNCONFIRMED)?;
     ensure!(challenge != [0; 16], UNCONFIRMED);

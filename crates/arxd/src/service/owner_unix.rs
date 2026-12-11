@@ -84,10 +84,9 @@ pub fn provision_state() -> Result<(), Error> {
     target_pointer_width = "64",
     any(target_env = "gnu", target_env = "musl")
 ))]
-#[derive(Clone, Copy)]
-pub(crate) enum WriterManagerJob {
+pub(crate) enum WriterManagerJob<'a> {
     Observe,
-    Start,
+    Start(&'a std::fs::File),
     Stop,
 }
 
@@ -99,11 +98,11 @@ pub(crate) enum WriterManagerJob {
     any(target_env = "gnu", target_env = "musl")
 ))]
 pub(crate) fn writer_manager_systemctl(
-    job: WriterManagerJob,
+    job: WriterManagerJob<'_>,
     unit: &str,
     by: std::time::Instant,
 ) -> Result<Vec<u8>, Error> {
-    const FIELDS: &str = "--property=Id,LoadState,ActiveState,MainPID,ControlGroup,InvocationID,KillMode,Restart,DelegateSubgroup";
+    const FIELDS: &str = "--property=Id,LoadState,ActiveState,MainPID,ControlGroup,InvocationID,KillMode,Restart,DelegateSubgroup,Job";
     let writer = unit
         .strip_prefix("arxcovo-linux-test-writer-")
         .and_then(|name| name.strip_suffix(".service"))
@@ -116,12 +115,15 @@ pub(crate) fn writer_manager_systemctl(
     if !(writer || (matches!(job, WriterManagerJob::Observe) && unit == "arxd.service")) {
         return Err(Error::Manager);
     }
-    let args: &[&str] = match job {
-        WriterManagerJob::Observe => &["--system", "show", FIELDS, "--", unit],
-        WriterManagerJob::Start => &["--system", "start", "--", unit],
-        WriterManagerJob::Stop => &["--system", "stop", "--", unit],
+    let (args, lock): (&[&str], _) = match job {
+        WriterManagerJob::Observe => (&["--system", "show", "--all", FIELDS, "--", unit], None),
+        WriterManagerJob::Start(lock) => (
+            &["--system", "--no-ask-password", "start", "--", unit],
+            Some(lock),
+        ),
+        WriterManagerJob::Stop => (&["--system", "stop", "--", unit], None),
     };
-    imp::writer_manager_systemctl(args, by)
+    imp::writer_manager_systemctl(args, lock, by)
 }
 
 #[cfg(any(unix, test))]
@@ -841,7 +843,11 @@ mod imp {
         target_pointer_width = "64",
         any(target_env = "gnu", target_env = "musl")
     ))]
-    pub(super) fn writer_manager_systemctl(args: &[&str], by: Instant) -> Result<Vec<u8>, Error> {
+    pub(super) fn writer_manager_systemctl(
+        args: &[&str],
+        lock: Option<&std::fs::File>,
+        by: Instant,
+    ) -> Result<Vec<u8>, Error> {
         let binary = "/usr/bin/systemctl";
         Manager::new()?
             .fs
@@ -850,7 +856,13 @@ mod imp {
         if remaining.is_zero() {
             return Err(Error::Manager);
         }
-        bounded(binary, args, Some(4096), remaining)
+        // Duplicate the locked open file description. The child holds it on
+        // stdin across exec until it has exited, even if the responder dies.
+        let stdin = match lock {
+            Some(file) => Stdio::from(file.try_clone().map_err(|_| Error::Manager)?),
+            None => Stdio::null(),
+        };
+        bounded_with_stdin(binary, args, Some(4096), remaining, stdin)
     }
 
     // Nonblocking pipe reads keep timeout/reaping independent of inherited pipe
@@ -861,6 +873,16 @@ mod imp {
         cap: Option<usize>,
         timeout: Duration,
     ) -> Result<Vec<u8>, Error> {
+        bounded_with_stdin(program, args, cap, timeout, Stdio::null())
+    }
+
+    fn bounded_with_stdin(
+        program: &str,
+        args: &[&str],
+        cap: Option<usize>,
+        timeout: Duration,
+        stdin: Stdio,
+    ) -> Result<Vec<u8>, Error> {
         let mut child = Command::new(program)
             .args(args)
             .env_clear()
@@ -870,7 +892,7 @@ mod imp {
             .env("SYSTEMD_PAGER", "cat")
             .env("SYSTEMD_COLORS", "0")
             .current_dir("/")
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(if cap.is_some() {
                 Stdio::piped()
             } else {
@@ -1338,6 +1360,47 @@ mod imp {
                 bounded("/bin/false", &[], None, Duration::from_secs(1)),
                 Err(Error::Manager)
             );
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn start_submitter_keeps_the_manifest_lock_across_exec() {
+            use rustix::fs::{FlockOperation::NonBlockingLockExclusive, flock};
+            let dir = tempfile::tempdir().unwrap();
+            let manifest = dir.path().join("manifest");
+            let ready = dir.path().join("ready");
+            let finish = dir.path().join("finish");
+            let holder = std::fs::File::create_new(&manifest).unwrap();
+            flock(&holder, NonBlockingLockExclusive).unwrap();
+            let stdin = Stdio::from(holder.try_clone().unwrap());
+            let second = std::fs::File::open(&manifest).unwrap();
+            std::thread::scope(|threads| {
+                let child = threads.spawn(|| {
+                    bounded_with_stdin(
+                        "/bin/sh",
+                        &[
+                            "-c",
+                            "touch \"$1\"; while ! test -e \"$2\"; do sleep 0.01; done",
+                            "submitter",
+                            ready.to_str().unwrap(),
+                            finish.to_str().unwrap(),
+                        ],
+                        None,
+                        Duration::from_secs(5),
+                        stdin,
+                    )
+                });
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !ready.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(ready.exists());
+                drop(holder);
+                assert!(flock(&second, NonBlockingLockExclusive).is_err());
+                std::fs::File::create_new(&finish).unwrap();
+                child.join().unwrap().unwrap();
+                flock(&second, NonBlockingLockExclusive).unwrap();
+            });
         }
         #[test]
         fn cas_refuses_stale_missing_and_unsafe_existing_objects() {

@@ -10,7 +10,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub(super) const MAX_RECEIPTS: i64 = 128;
-const MAX_LEDGER: i64 = 512;
+pub(super) const MAX_LEDGER: i64 = 512;
 
 pub(crate) fn activity(
     db: &Connection,
@@ -158,6 +158,8 @@ pub(crate) fn prune_retaining(db: &Connection, retained: Option<i64>) -> Result<
     db.execute(
         "DELETE FROM activity WHERE id IN
          (SELECT id FROM activity WHERE status<>0 AND id IS NOT ?2
+          AND NOT EXISTS (SELECT 1 FROM linux_test_qualification_v1 q
+                           WHERE q.phase='materialized' AND activity.id IN (q.activity,q.cleanup_activity))
           ORDER BY (EXISTS(SELECT 1 FROM vm_tombstones WHERE activity_id=activity.id)
                  OR EXISTS(SELECT 1 FROM vm_instances WHERE cleanup_id=activity.id)) DESC,
                    terminal_order DESC LIMIT -1 OFFSET ?1)",
@@ -210,7 +212,8 @@ impl Binding<'_> {
             .query_row(
                 "SELECT action,vm,activity_id,status,lease_end_ms,operation_id,binding_kind,
                     subject_id,request_digest,recipe_id,recipe_digest FROM vm_operations
-             WHERE principal=?1 AND request_key=?2",
+             WHERE principal=?1 AND request_key=?2
+               AND operation_id NOT IN (SELECT operation FROM linux_test_qualification_v1)",
                 params![self.principal, self.key.key],
                 |row| {
                     let matches = row.get::<_, i64>(0)? == self.action
@@ -303,7 +306,9 @@ impl Binding<'_> {
         db.execute(
             "DELETE FROM vm_operations WHERE status<>0 AND valid_through_ms<?1
              AND NOT EXISTS (SELECT 1 FROM linux_test_allocation_v1
-                             WHERE operation=operation_id AND held_generation IS NOT NULL)",
+                             WHERE operation=operation_id AND held_generation IS NOT NULL)
+             AND operation_id NOT IN (SELECT operation FROM linux_test_qualification_v1
+                                      WHERE phase IN ('reserved','materialized'))",
             [retry_now],
         )?;
         if count(db, "SELECT count(*) FROM vm_operations", [])? >= MAX_LEDGER {
@@ -423,7 +428,8 @@ pub(crate) fn operation_status(
                             AND b.recipe_digest=o.recipe_digest) END,
                 o.lease_end_ms,o.script_result,o.script_exit_code,o.cleanup_confirmed,o.failure_reason,o.snapshot_result
          FROM vm_operations o
-         WHERE o.principal=?1 AND o.operation_id=?2 AND (o.status=0 OR o.valid_through_ms>=?3)",
+         WHERE o.principal=?1 AND o.operation_id=?2 AND (o.status=0 OR o.valid_through_ms>=?3)
+             AND o.operation_id NOT IN (SELECT operation FROM linux_test_qualification_v1)",
             params![principal, operation, now],
             |row| {
                 let action: i64 = row.get(0)?;
@@ -491,6 +497,7 @@ pub(crate) fn operation_expiry_needs_clock_advance(
             SELECT 1 FROM vm_operations o CROSS JOIN vm_retry_clock c
             WHERE o.principal=?1 AND o.operation_id=?2 AND o.status<>0
               AND o.valid_through_ms>=c.high_water_ms AND o.valid_through_ms<?3
+              AND o.operation_id NOT IN (SELECT operation FROM linux_test_qualification_v1)
         )",
         params![principal, operation, now],
         |row| row.get(0),
@@ -513,6 +520,7 @@ pub(crate) fn vm_status_rows(
          LEFT JOIN activity a ON a.id=v.cleanup_id
          WHERE v.principal=?1 AND (?2 IS NULL OR v.id=?2) AND (?3 IS NULL OR v.id>?3)
              AND (?5 IS NULL OR v.template=?5)
+             AND v.id NOT IN (SELECT vm FROM linux_test_qualification_v1)
          ORDER BY v.id LIMIT ?4",
     )?;
     let items = stmt.query_map(params![principal, exact, after, limit, template], |row| {

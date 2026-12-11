@@ -94,10 +94,6 @@ pub(crate) trait DeploymentFacts: Send + Sync {
     fn qualify_budget(&self) -> Option<std::time::Duration> {
         None
     }
-    /// The F-3e `lh03` storage probe through the installed storage custody.
-    fn probe(&self) -> Result<()> {
-        bail!("no installed storage custody to probe")
-    }
     /// Staged golden `(template id, generation, recipe id, enrollment binding digest)`; the
     /// sealed catalog row is read back against it once the private VM ledger opens.
     fn golden(&self) -> Result<(Id, Id, String, [u8; 32])> {

@@ -28,6 +28,7 @@ impl RecoveryJournal for FlatJournal {
             lease: [7; 16],
             generation: 1,
             previous_boot: Some(prior.boot),
+            cleanup: None,
         })
     }
 
@@ -116,6 +117,60 @@ fn predecessor(fixture: &Fixture, allocation: Allocation) -> Recovery {
         })
         .unwrap()
         .unwrap()
+}
+
+#[test]
+fn flat_recovery_requires_each_crash_rows_identity_intent_and_usage() {
+    let fixture = Fixture::new();
+    let writer = fixture.writer();
+    let allocation = fixture.reserve(&writer, CloneLayout::Flat).allocation();
+    writer
+        .plan(writer.epoch(), allocation, DISK.total().unwrap())
+        .unwrap();
+    let planned = predecessor(&fixture, allocation);
+    let identity = [31; 16];
+    let absent = Reply::Flat {
+        object: None,
+        live_objects: 0,
+        charged_bytes: 0,
+        named_bytes: 0,
+    };
+    let observed = |object, live_objects, charged_bytes, named_bytes| Reply::Flat {
+        object: Some(object),
+        live_objects,
+        charged_bytes,
+        named_bytes,
+    };
+    for (layout, recorded, intent, should_sync, should_remove) in [
+        (Layout::Pending, None, false, true, false),
+        (Layout::Identified, Some(identity), false, true, false),
+        (Layout::Identified, Some([0; 16]), false, false, false),
+        (Layout::Identified, Some(identity), true, false, false),
+        (Layout::Linking, Some(identity), false, true, true),
+        (Layout::Linking, Some(identity), true, true, true),
+        (Layout::Active, Some(identity), false, false, true),
+        (Layout::Active, Some(identity), true, true, true),
+        (Layout::Preparing, Some(identity), false, false, false),
+        (Layout::Prepared, Some(identity), false, false, false),
+    ] {
+        let row = Recovery {
+            layout,
+            identity: recorded,
+            intent,
+            ..planned
+        };
+        assert_eq!(
+            row.flat_effect(absent).ok(),
+            should_sync.then_some(RecoveryEffect::SyncFlat)
+        );
+        assert_eq!(
+            row.flat_effect(observed(identity, 1, 4096, 4096)).ok(),
+            should_remove.then_some(RecoveryEffect::RemoveFlat(identity))
+        );
+        assert!(row.flat_effect(observed([32; 16], 1, 4096, 4096)).is_err());
+        assert!(row.flat_effect(observed(identity, 2, 4096, 4096)).is_err());
+        assert!(row.flat_effect(observed(identity, 1, 8192, 4096)).is_err());
+    }
 }
 
 #[test]

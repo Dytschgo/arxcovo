@@ -1650,7 +1650,8 @@ fn owned_vm(db: &Connection, principal: &str, vm: Id) -> Result<Option<VmLease>>
     Ok(db
         .query_row(
             "SELECT state,expires_ms,coalesce(cleanup_route<>'lease',0)
-             FROM vm_instances WHERE id=?1 AND principal=?2",
+             FROM vm_instances WHERE id=?1 AND principal=?2
+               AND id NOT IN (SELECT vm FROM linux_test_qualification_v1)",
             params![vm, principal],
             |row| {
                 Ok(VmLease {
@@ -1730,6 +1731,7 @@ fn target(db: &Connection, request: &Request<'_>, now: i64) -> Result<Result<Tar
         if store::count(
             db,
             "SELECT EXISTS(SELECT 1 FROM vm_instances WHERE id=?1)
+            OR EXISTS(SELECT 1 FROM linux_test_qualification_v1 WHERE vm=?1)
             OR EXISTS(SELECT 1 FROM vm_tombstones WHERE id=?1)
             OR EXISTS(SELECT 1 FROM vm_static_instances WHERE id=?1)",
             [request.vm],

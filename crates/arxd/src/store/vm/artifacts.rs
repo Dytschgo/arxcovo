@@ -734,7 +734,8 @@ pub(crate) fn abandon_inactive(db: &Connection, generation: Option<Id>) -> Resul
         "UPDATE vm_artifacts SET state=CASE WHEN state='identified' THEN 'pending_disposal' ELSE 'quarantined' END
          WHERE state IN ('planned','created','identified') AND generation_id IN
             (SELECT id FROM vm_generations WHERE active=0 AND static_id IS NULL AND (?1 IS NULL OR id=?1)
-             AND id NOT IN (SELECT candidate FROM vm_snapshot_work WHERE candidate IS NOT NULL))",
+             AND id NOT IN (SELECT candidate FROM vm_snapshot_work WHERE candidate IS NOT NULL)
+             AND (?1 IS NOT NULL OR id NOT IN (SELECT generation FROM linux_test_qualification_v1)))",
         [generation],
     )?;
     Ok(())

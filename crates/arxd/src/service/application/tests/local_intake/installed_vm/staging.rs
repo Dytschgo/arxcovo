@@ -195,7 +195,9 @@ pub(super) fn absent_public() -> PublicPreimage {
 impl ControlledEffects {
     /// Qualify through the staged preparation with v2 provenance (see [`tracked_preparation`]).
     pub(super) fn track(&self) {
-        self.state.lock().unwrap().tracked = true;
+        let mut state = self.state.lock().unwrap();
+        state.tracked = true;
+        state.qualification_stage = Some([0x5e; 32]);
     }
 }
 
@@ -209,6 +211,33 @@ pub(super) fn preparation_rows(dir: &Path) -> (i64, i64) {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn tracked_qualification_without_a_stage_refuses_before_spend() {
+    let dir = private_temp();
+    let fx = Arc::new(ControlledEffects::new(0xa4));
+    fx.track();
+    let stage = fx.state.lock().unwrap().qualification_stage.take();
+    let (_selection, runtime) = super::drain_edges::open_direct(dir.path(), &fx);
+    let peer = runtime
+        .authenticate_control_peer(UID, GID, PRINCIPAL)
+        .unwrap();
+
+    let refused = runtime
+        .execute_control(&peer, ControlRequest::Qualify)
+        .await;
+    assert_eq!(refused, Outcome::Refused);
+    assert_eq!(preparation_rows(dir.path()), (0, 0));
+    assert_eq!(fx.counters.qualifies.load(Ordering::SeqCst), 0);
+
+    fx.state.lock().unwrap().qualification_stage = stage;
+    let qualified = runtime
+        .execute_control(&peer, ControlRequest::Qualify)
+        .await;
+    assert_eq!(qualified, Outcome::Qualified);
+    assert_eq!(preparation_rows(dir.path()), (1, 2));
+    assert_eq!(fx.counters.qualifies.load(Ordering::SeqCst), 1);
 }
 
 /// P2: the preparation is spent durably before the producers run. A qualify that dies after

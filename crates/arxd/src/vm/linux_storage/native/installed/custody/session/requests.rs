@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::super::{
+    QualificationRequest,
     helper::{WriterLink, effect_wire::Reply},
     recovery::{EffectJournal, RecoveryJournal},
     settlement,
@@ -34,7 +35,9 @@ pub(in super::super) struct Call {
 }
 
 pub(in super::super) enum Request {
+    #[cfg(test)]
     Probe(u64, u64, SyncSender<Result<()>>),
+    Qualify(Box<QualificationRequest>, SyncSender<Result<()>>),
     Prepare(
         Box<InstalledCreatePlan>,
         CloneGrantSource,
@@ -46,6 +49,7 @@ pub(in super::super) enum Request {
 
 #[derive(Clone, Copy)]
 enum Purpose<'a> {
+    #[cfg(test)]
     Probe,
     Prepare {
         grants: &'a CloneGrantSource,
@@ -68,11 +72,15 @@ impl Custody<'_> {
         loop {
             match queue.recv_timeout(Duration::from_millis(100)) {
                 Ok(call) => match call.request {
+                    #[cfg(test)]
                     Request::Probe(bytes, objects, done) => {
-                        // The production LH-03 reservation is deferred.
                         let result = journal.ok_or_else(|| UNCONFIRMED.into()).and_then(|port| {
                             self.probe(port, &mut session, bytes, objects, call.by)
                         });
+                        let _ = done.try_send(result);
+                    }
+                    Request::Qualify(request, done) => {
+                        let result = self.qualify_probe(&mut session, *request, call.by);
                         let _ = done.try_send(result);
                     }
                     Request::Prepare(plan, grants, done) => {
@@ -191,6 +199,7 @@ impl Custody<'_> {
         })
     }
 
+    #[cfg(test)]
     fn probe(
         &mut self,
         port: &dyn RecoveryJournal,
@@ -232,6 +241,7 @@ impl Custody<'_> {
         run: impl FnOnce(&mut super::super::recovery::Dispatch<'_>) -> Result<T>,
     ) -> Result<T> {
         let selection = match purpose {
+            #[cfg(test)]
             Purpose::Probe => Selection::PlannedProbe,
             Purpose::Prepare { .. } => Selection::Held,
         };
@@ -250,6 +260,7 @@ impl Custody<'_> {
             if needs_activation {
                 let grant;
                 let edge = match purpose {
+                    #[cfg(test)]
                     Purpose::Probe => None,
                     Purpose::Prepare {
                         grants,
@@ -277,6 +288,7 @@ impl Custody<'_> {
             }
             let link = self.slot.current_mut()?;
             run(&mut |effects| match purpose {
+                #[cfg(test)]
                 Purpose::Probe => dispatch(self.store, session, link, effects, by, None),
                 Purpose::Prepare {
                     grants,

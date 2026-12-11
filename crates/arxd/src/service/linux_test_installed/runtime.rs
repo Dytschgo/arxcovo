@@ -37,7 +37,8 @@ use super::{
     grants::GrantRegistry,
     release::{
         InverseConfirmation, LiveReleaseProof, LiveWitnesses, PendingInverse, QualificationCommit,
-        ReceiptRecord, ReleaseCommitGuard, ReleaseDenial, ReleaseGate, WitnessSample,
+        QualificationRun, ReceiptRecord, ReleaseCommitGuard, ReleaseDenial, ReleaseGate,
+        WitnessSample,
     },
 };
 #[cfg(test)]
@@ -288,6 +289,21 @@ pub(crate) trait InstalledTestEffects: Send + Sync + 'static {
         witnesses: &LiveWitnesses,
         now: ReleaseClockReading,
     ) -> BoxFuture<'_, Result<QualificationResult>>;
+    fn qualification_stage(&self) -> Option<[u8; 32]> {
+        None
+    }
+    fn qualify_with_run(
+        &self,
+        witnesses: &LiveWitnesses,
+        now: ReleaseClockReading,
+        run: Option<QualificationRun>,
+    ) -> BoxFuture<'_, Result<QualificationResult>> {
+        if run.is_none() {
+            self.qualify(witnesses, now)
+        } else {
+            Box::pin(async { Err(anyhow::anyhow!("qualification custody unavailable")) })
+        }
+    }
     fn restore_preimage(&self) -> Result<()>;
     /// Reopen the clone's writable disk and VARS through the verified clone paths held by F-2a
     /// storage custody, for `RestartMediaProof::hold` before the next epoch commits.
@@ -845,6 +861,13 @@ impl InstalledTestRuntime {
                     return ControlOutcome::Refused;
                 };
                 self.with_witness_connection(None, |db| {
+                    if let Some(db) = db {
+                        match crate::store::vm::linux_test::qualification::has_outstanding(db) {
+                            Ok(false) => {}
+                            Ok(true) => return ControlOutcome::Refused,
+                            Err(_) => return ControlOutcome::Unconfirmed,
+                        }
+                    }
                     self.release.activate(
                         &self.selection,
                         (&record, public),
@@ -909,19 +932,48 @@ impl InstalledTestRuntime {
         let (witnesses, now, _) = self.live_witnesses_with_custody(None);
         // The one-use preparation is spent durably before any qualifier birth or probe, so a
         // crash, timeout or lost reply afterwards can never qualify through it again.
-        match self.effects.preparation() {
-            Ok(Some(p)) if self.release.reserve_preparation(&p, now).is_ok() => {}
-            Ok(None) => {}
+        let run = match self.effects.preparation() {
+            Ok(Some(p)) => {
+                let Some(stage) = self.effects.qualification_stage() else {
+                    return ControlOutcome::Refused;
+                };
+                if p.transaction_id != *witnesses.transaction_id.as_bytes()
+                    || p.deployment_id != *witnesses.deployment_id.as_bytes()
+                    || p.candidate_digest != *witnesses.candidate_digest.as_bytes()
+                    || p.invocation_id != *witnesses.service_invocation_id.as_bytes()
+                    || p.boot_id != *witnesses.host_boot_id.as_bytes()
+                {
+                    return ControlOutcome::Refused;
+                }
+                let Ok(run) = self.release.reserve_preparation(
+                    &self.selection,
+                    p,
+                    stage,
+                    peer.incarnation,
+                    now,
+                ) else {
+                    return ControlOutcome::Refused;
+                };
+                Some(run)
+            }
+            Ok(None) => None,
             _ => return ControlOutcome::Refused,
-        }
+        };
         let (tx, rx) = tokio::sync::oneshot::channel();
         let runtime = self.clone();
         let peer = peer.clone();
         let spawned = self.spawn_tracked(async move {
             let _serial = serial;
-            let outcome =
-                tokio::time::timeout(QUALIFY_CUTOFF, runtime.effects.qualify(&witnesses, now))
-                    .await;
+            let _lifetime = run.as_ref().map(QualificationRun::lifetime);
+            if run.as_ref().is_some_and(|run| run.hold(now).is_err()) {
+                let _ = tx.send(ControlOutcome::Refused);
+                return;
+            }
+            let outcome = tokio::time::timeout(
+                QUALIFY_CUTOFF,
+                runtime.effects.qualify_with_run(&witnesses, now, run),
+            )
+            .await;
             let result = match outcome {
                 Ok(Ok(qual)) => {
                     let _lifecycle = runtime.inverse_lock.lock().await;

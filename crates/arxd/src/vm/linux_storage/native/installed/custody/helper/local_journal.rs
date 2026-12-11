@@ -100,7 +100,7 @@ impl LocalJournal {
             || Instant::now() >= by
             || active.epoch != self.epoch.number
             || (active.lease, active.generation) != (self.pin.lease, self.pin.generation)
-            || self.pin.assignment.allocation != Some(work.allocation)
+            || work.assignment().ok() != Some(self.pin.assignment.allocation)
             || self.facts != work.grant
         {
             return Err(UNCONFIRMED);
@@ -232,6 +232,7 @@ mod tests {
             lease: pin.lease,
             generation: pin.generation,
             previous_boot: Some([12; 16]),
+            cleanup: None,
         };
         let mut request = Work {
             effect: Effect::RemoveFlat { object: [13; 16] },

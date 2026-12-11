@@ -17,6 +17,7 @@ fn v14_upgrades_without_inventing_a_namespace_for_legacy_partials() -> Result<()
         )?
         .unwrap();
         compose::settle_backup_failed(db, &intent, "interrupted", true, false, NOW)?;
+        db.execute_batch(linux_test::DROP_V24)?;
         db.execute_batch(crate::store::vm::linux_test::DROP_V23)?;
         db.execute_batch(crate::store::vm::installed_linux::DROP_V22)?;
         db.execute_batch(crate::store::vm::linux_committed::DROP_V20)?;
@@ -370,6 +371,36 @@ fn v12_keeps_v9_through_v11_activity_replay_and_static_generation() {
     }
 }
 
+/// Record a finished v9–v11 fixture operation using the original audit window.
+fn finish_historical_fixture(db: &Connection, activity: i64, status: Status) -> Result<()> {
+    assert_eq!(
+        db.execute(
+            "UPDATE activity SET status=?2,finished_ms=?3,cleanup_confirmed=1,
+               terminal_order=(SELECT coalesce(max(terminal_order),0)+1 FROM activity)
+             WHERE id=?1 AND status=0",
+            params![activity, status.code(), NOW],
+        )?,
+        1
+    );
+    assert_eq!(
+        db.execute(
+            "UPDATE vm_operations SET status=?2,cleanup_confirmed=1,
+               script_exit_code=NULL,failure_reason=NULL WHERE activity_id=?1",
+            params![activity, status.code()],
+        )?,
+        1
+    );
+    db.execute(
+        "DELETE FROM activity WHERE id IN
+         (SELECT id FROM activity WHERE status<>0
+          ORDER BY (EXISTS(SELECT 1 FROM vm_tombstones WHERE activity_id=activity.id)
+                 OR EXISTS(SELECT 1 FROM vm_instances WHERE cleanup_id=activity.id)) DESC,
+                   terminal_order DESC LIMIT -1 OFFSET ?1)",
+        [MAX_RECEIPTS],
+    )?;
+    Ok(())
+}
+
 fn seed_v10_rollback_fixture(dir: &Path, vm: Id) -> Id {
     let db = v6_fixture(dir);
     db.execute_batch(MIGRATE_V7).unwrap();
@@ -394,14 +425,7 @@ fn seed_v10_rollback_fixture(dir: &Path, vm: Id) -> Id {
         action: Action::Start as i64,
     };
     let recorded = binding.record(&db, NOW, Some(vm), None).unwrap();
-    finish(
-        &db,
-        recorded.receipt.activity_id,
-        Status::Failed,
-        NOW,
-        Some(true),
-    )
-    .unwrap();
+    finish_historical_fixture(&db, recorded.receipt.activity_id, Status::Failed).unwrap();
     db.execute_batch(
         "UPDATE sqlite_sequence SET seq=900 WHERE name='activity'; PRAGMA user_version=9;",
     )
@@ -581,14 +605,7 @@ fn seed_v10_and_v11_upgrade_fixture(db: &Connection, version: u32, vm: Id, gener
             params![point, snapshot.receipt.activity_id],
         )
         .unwrap();
-        finish(
-            db,
-            snapshot.receipt.activity_id,
-            Status::Succeeded,
-            NOW,
-            Some(true),
-        )
-        .unwrap();
+        finish_historical_fixture(db, snapshot.receipt.activity_id, Status::Succeeded).unwrap();
         // Force a failure halfway through v12 DDL; retry from the populated v11 store.
         db.execute_batch("CREATE TABLE vm_compose_operations(injected INTEGER)")
             .unwrap();
@@ -685,14 +702,7 @@ fn verify_compose_upgrade(version: u32) {
     };
     let recorded = binding.record(&db, NOW, Some(vm), None).unwrap();
     // A settled receipt: a pending start would make the reopen recover.
-    finish(
-        &db,
-        recorded.receipt.activity_id,
-        Status::Failed,
-        NOW,
-        Some(true),
-    )
-    .unwrap();
+    finish_historical_fixture(&db, recorded.receipt.activity_id, Status::Failed).unwrap();
     let active = |db: &Connection| -> Result<Vec<Id>> {
         let mut stmt =
             db.prepare("SELECT id FROM vm_generations WHERE static_id=?1 AND active=1")?;
@@ -1622,6 +1632,7 @@ fn v21_upgrade_is_idempotent_without_inventing_scope_and_keeps_v6_isolated() -> 
 
     // Downgrade to populated v21.
     let db = open_sqlite(&dir.path().join("activity.sqlite3"))?;
+    db.execute_batch(linux_test::DROP_V24)?;
     db.execute_batch(crate::store::vm::linux_test::DROP_V23)?;
     db.execute_batch(crate::store::vm::installed_linux::DROP_V22)?;
     db.pragma_update(None, "user_version", 21)?;
@@ -1669,6 +1680,7 @@ fn v21_upgrade_is_idempotent_without_inventing_scope_and_keeps_v6_isolated() -> 
     let store = VmStore::open(corrupt_dir.path(), NOW)?;
     drop(store);
     let db = open_sqlite(&corrupt_dir.path().join("activity.sqlite3"))?;
+    db.execute_batch(linux_test::DROP_V24)?;
     db.execute_batch(crate::store::vm::linux_test::DROP_V23)?;
     db.execute_batch(crate::store::vm::installed_linux::DROP_V22)?;
     db.execute_batch("CREATE TABLE installed_linux_vms(bad INTEGER);")?;
@@ -1701,6 +1713,7 @@ fn v23_upgrades_v22_and_reopens_with_existing_writer_history() -> Result<()> {
     let writer = ([1_u8; 32], [2_u8; 16], [3_u8; 32], 17_i64);
     let store = VmStore::open(dir.path(), NOW)?;
     store.transact(|db| {
+        db.execute_batch(linux_test::DROP_V24)?;
         db.execute_batch(linux_test::DROP_V23)?;
         db.pragma_update(None, "user_version", 22)?;
         db.execute(
@@ -1752,6 +1765,7 @@ fn v23_failure_rolls_back_the_earlier_migration_in_the_same_upgrade() -> Result<
     let dir = private_temp();
     let store = VmStore::open(dir.path(), NOW)?;
     store.transact(|db| {
+        db.execute_batch(linux_test::DROP_V24)?;
         db.execute_batch(linux_test::DROP_V23)?;
         db.execute_batch(installed_linux::DROP_V22)?;
         db.execute_batch("CREATE TABLE linux_test_grant_v1 (unexpected INTEGER);")?;

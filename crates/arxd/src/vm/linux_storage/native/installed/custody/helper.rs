@@ -210,6 +210,10 @@ impl WriterHealth {
 }
 
 impl WriterLink {
+    pub(super) fn invocation(&self) -> Id {
+        self.request.helper
+    }
+
     pub(super) fn health(&self) -> WriterHealth {
         WriterHealth {
             peer: Arc::clone(&self.peer),
@@ -294,6 +298,10 @@ impl WriterLink {
             };
             let sequence = self.sequence.next()?;
             let deadline = effect_wire::deadline(by)?;
+            // Re-encoding the same Instant can round to a later wire cutoff.
+            let deadline = active
+                .cleanup
+                .map_or(deadline, |cleanup| deadline.min(cleanup.deadline));
             let operation = work.effect.opcode();
             let record = Record {
                 operation,
