@@ -83,6 +83,13 @@ details are unspecified.
    `mcp-stdio --client-config` and `--config` routes stay as they are. No owner
    command reads environment variables, accepts a path, layout, policy or
    config-file override, or is reachable from MCP or HTTP.
+
+   **Owner decision 2026-12-11 (unit ABI, option A).** For the
+   [installed Linux unit](0009-service-lifecycle-and-dedicated-execution.md#linux-systemd-unit-constant-packaginglinuxarxdservice),
+   D2-1 routes exactly `service run --unit-abi=d2-1` to `service::run()`.
+   Reject bare `service run` and every other unit ABI as usage before Tokio
+   or any worker thread. Keep all [live credential checks](0101-limited-root-service-handshake.md#owner-decision-2026-12-11-unit-abi-option-a).
+   Windows and macOS retain the two-argument form.
 2. **One Windows owner guard for every service verb.** All six verbs start with
    `OwnerGuard::acquire()`: elevated, Administrators enabled, fixed binary chain
    and running-image identity. This is stricter than ADR 0012 step 3 for start,

@@ -4,7 +4,7 @@
 
 Status: Accepted. Owner decision 2026-12-03: Linux hosts, starting with `sentinel`, configure standalone `arxd` with the owner's existing non-root main login. No extra local service user is created. `arxcovo` is not created.
 
-The unit `packaging/linux/arxd.service` still starts `arxd service run` as root. It sets no `User=`, so the supervisor is UID 0. `require_service_identity()` accepts that process only when the effective user and group are both 0. The required profile for `packaging/linux/50-arxcovo-standard-rights.conf` includes `NoNewPrivileges=yes` (`PR_SET_NO_NEW_PRIVS`), `CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_SETPCAP`, `ProtectSystem=full`, `ProtectHome=yes`, and `PrivateTmp=yes`. The owner approved SETPCAP solely for the fixed B1 actor credential drop on 2026-12-11. [Amended by ADR 0101](0101-limited-root-service-handshake.md#s1-capability-custody-for-the-b1-launch).
+The unit `packaging/linux/arxd.service` starts `arxd` as root with the [Linux unit command](0101-limited-root-service-handshake.md#owner-decision-2026-12-11-unit-abi-option-a). It sets no `User=`, so the supervisor is UID 0. `require_service_identity()` accepts that process only when the effective user and group are both 0. The standard drop-in `packaging/linux/50-arxcovo-standard-rights.conf` retains `NoNewPrivileges=yes` (`PR_SET_NO_NEW_PRIVS`), `ProtectSystem=full`, `ProtectHome=yes` and `PrivateTmp=yes`. D2-1 requires exactly `0xc1` (`CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN`). Only the [D2-2 end state](0101-limited-root-service-handshake.md#owner-decision-2026-12-11-d2-sequencing-option-a) adds `CAP_SETPCAP` for exactly `0x1c1`. The owner approved SETPCAP solely for the fixed B1 actor credential drop on 2026-12-11. [Amended by ADR 0101](0101-limited-root-service-handshake.md#s1-capability-custody-for-the-b1-launch).
 
 Refines [ADR 0009](0009-service-lifecycle-and-dedicated-execution.md) for one Linux profile. The Windows owner profile stays [ADR 0086](0086-windows-service-dashboard-and-owner-worker.md).
 
@@ -26,7 +26,7 @@ The owner does not want a separate build user on these hosts. The main login is 
 - macOS still refuses the owner profile.
 - Dedicated-account Linux configs (`build_account` present) and Windows ADR 0086 configs are unchanged, including the refusal of `wheel` or `sudo` under `standard` rights for a dedicated build account.
 - Switching between the dedicated profile and the owner profile, or changing the owner UID, requires uninstall.
-- Execution stays fail-closed. With no build account, `execution_preflight` returns `OwnerSessionAbsent`, as it does for ADR 0086, until a Linux owner-execution backend is built and reviewed on its own. Install, start, stop, status, uninstall, and `arxd service run` still accept the profile. They do not run owner commands.
+- Execution stays fail-closed. With no build account, `execution_preflight` returns `OwnerSessionAbsent`, as it does for ADR 0086, until a Linux owner-execution backend is built and reviewed on its own. Install, start, stop, status, uninstall, and the installed service entry still accept the profile. They do not run owner commands.
 
 ## Consequences
 

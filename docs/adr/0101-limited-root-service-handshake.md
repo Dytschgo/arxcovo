@@ -135,6 +135,21 @@ the listener's parent would put it in the service directory. Update the correspo
 bind and restart setup (`authority.rs:188–200`, `actor.rs:548–574`). Authenticate every
 accepted connection under (c), including the dedicated authority and control connections.
 
+### Ordinary endpoint lifetime
+
+Under [unit ABI option A](#owner-decision-2026-12-11-unit-abi-option-a), the manager
+confines crash cleanup to the ordinary endpoint `/run/arxcovo/arxd.sock`. After a
+crash or SIGKILL the successor must reach ordinary READY even with TEST closed.
+[ADR 0009](0009-service-lifecycle-and-dedicated-execution.md#lifecycle-contract)
+still fixes the public path and forbids `arxd` from reclaiming an occupied name.
+
+Listing two runtime directories in one unit gives both the same preservation
+policy. Removing their common parent `/run/arxcovo` risks deleting the private
+subtree. Preserve `/run/arxcovo/installed` across restarts. A disputed TEST leaf
+must retain its identity. Only the [installation-lock procedure](#ownership-of-both-listener-names)
+may remove a verified private leaf after comparison, with parent sync before
+pin retirement.
+
 ### Ordering service readiness and TEST admission
 
 1. The supervisor is `Type=notify`. Capture trusted service-entry evidence before input.
@@ -289,8 +304,8 @@ activation only. Reject that value as the actor ID. Keep enrollment and ARXAUTH1
 ### B1. Witness the final actor exec
 
 The small root B1 attestor replaces itself with the owner-role actor. PID 1 directly
-starts only the enrolled `arxd service run`. The writer manager neither produces nor
-consumes launch evidence.
+starts only the enrolled `arxd` with the [versioned Linux service command](#owner-decision-2026-12-11-unit-abi-option-a).
+The writer manager neither produces nor consumes launch evidence.
 
 1. Before application input the verified supervisor pins its own executable, boot,
    start time and namespace handles, installs the namespace policy below and arms its
@@ -369,6 +384,25 @@ loader configuration and environment allowlist), validation of the initial
 securebits, and the inherited NNP seccomp filter specified under
 [Privileged interval and independent evidence](#privileged-interval-and-independent-evidence).
 TEST stays closed until B1 and all D2-3 checks pass.
+
+##### Owner decision 2026-12-11 (unit ABI, option A)
+
+Version the actual [Linux `ExecStart`](0009-service-lifecycle-and-dedicated-execution.md#linux-systemd-unit-constant-packaginglinuxarxdservice).
+The [reserved service router](0018-owner-cli-wiring.md#decisions) in D2-1 accepts
+only `service run --unit-abi=d2-1` for service entry. It refuses bare `service run`
+and any other unit ABI before creating any worker thread. A match still requires
+all live credential checks. Bump the tag with each later unit ABI, including the
+D2-2 switch to `0x1c1`, and require the same exact match.
+
+The legacy and D2-1 standard units both use `0xc1`. The D2-1 binary rejects the
+legacy unit's bare command. Conversely, the pre-D2-1 binary at `f57df46b` routes
+the tagged command to the owner parser, which exits 2 synchronously before Tokio
+(under `crates/arxd/src/` see `main.rs:59–83,165–174` and
+`service/owner_cli.rs:176–183,393–412`). An additional fixture against the old argv
+parser is added where feasible; the production-entry matrix in the acceptance rows is
+unconditional. Both mixed pairs must refuse before
+workers on every start, including restart after an interrupted upgrade or rollback.
+The manager also owns [ordinary endpoint cleanup](#ordinary-endpoint-lifetime).
 
 ##### First ordinary thread and READY
 
@@ -852,9 +886,9 @@ case. Record it pending until both dependencies exist. Installed behavior remain
 | M1 stage and role ID | Drive the strict five-file reader through P0/P1, P2 registration and P3 with version 3 and the exact leaf. Refuse a retired actor-unit field, wrong or nested leaf, mixed versions, sibling task, or the inherited manager invocation offered as the actor role ID. |
 | Cold start and successor preparation | Start the generated unit from an empty runtime. READY precedes the selection check. Exercise the eager enabled check and its inactive-preimage refusal. With a valid inactive stage, use authenticated lazy open and require P1, B1, three lanes, issuer-ready and P3. Crash and restart with predecessor stage only. Ordinary READY succeeds, old grants refuse and TEST stays closed. Restage for the successor and repeat the positive journey with a distinct child. Repeat with a current-invocation spent nonce and a mismatched digest at ACK. Both refuse. |
 | Actor readiness | Pause the actor after control `Enrolled` and independently make its anchored named read or grant comparison refuse. Even if service B2 has passed, no TEST publication, dispatch or guest effect. Test stale, duplicate and wrong-sender issuer-ready acknowledgments and the bounded timeout. |
-| Listener ownership on stop and restart | Complete a clean stop/start with both names removed, parent syncs complete and no retained slots needed. Crash with both names live and recover from both verified pin sets. For each name in turn substitute a foreign same-shape inode, lose its pins or crash before registration. Keep the disputed leaf and TEST closed while ordinary READY succeeds. Test an old B1 manifest against the successor. |
+| Listener ownership on stop and restart | Complete a clean stop/start with both names removed, parent syncs complete and no retained slots needed. Crash with both names live and recover from both verified pin sets. For each private name in turn, send SIGKILL with the ordinary socket bound and the private leaf disputed (foreign same-shape inode, lost pins or bind before registration). On the same restart require ordinary READY, TEST closed and the disputed leaf unchanged (same device and inode). Test an old B1 manifest against the successor. |
 | B1 launcher and final entry | At the real M1 boundary verify the service bound `0x1c1`, the child's transition to `0x1c0` and then five zero sets before and after fd-exec. Refuse missing SETPCAP, an extra bit or failed drop. Reject wrong/replaced/writable ELF, wrong loader, bad groups/IDs, failed fd-exec and missing or wrong-task post-exec registration. |
-| S1 capability predicates | Check stable rosters at startup, staged open, trim, enrollment and restart. Require exactly `0xc1` for the installed service in D2-1 and exactly `0x1c1` in D2-2. In both directions test upgrade and interrupted upgrade/restart. Refuse mixed installations and the other release’s bound before any worker starts. Refuse any superset of the release mask, bit 8 effective on a serving thread, or permitted on a request worker. Exercise a request worker's inability to enable the bit. Refuse even an otherwise empty actor, guest or storage-role profile with only bit 8 in CapBnd. Verify the separate build broker still accepts its exact old mask and rejects the D2-2 service mask. |
+| S1 capability predicates | Check stable rosters at startup, staged open, trim, enrollment and restart. Require exactly `0xc1` for the installed service in D2-1 and exactly `0x1c1` in D2-2. Exercise production entry with matched and crossed binary/unit pairs for legacy ↔ D2-1 (same mask, different unit ABI) and D2-1 ↔ D2-2. Test upgrade and rollback, including restart after interruption in each direction. Require runtime entry for valid matches and refusal before any worker starts for a mixed pair or wrong bound. Refuse any superset of the release mask, bit 8 effective on a serving thread, or permitted on a request worker. Exercise a request worker's inability to enable the bit. Refuse even an otherwise empty actor, guest or storage-role profile with only bit 8 in CapBnd. Verify the separate build broker still accepts its exact old mask and rejects the D2-2 service mask. |
 | Four-namespace comparison | Compare the supervisor and B1 child before drop and assert **four actual equal pairs**, distinct pinned cgroups, one manager unit/invocation and distinct registered role IDs. Test different mount objects with identical paths, substitute each namespace handle and try a sibling in the right leaf. Each refuses. |
 | Queued authority reply | For each of grant and child, hold the actual receiver after the sender queues a challenge-correct reply (use the protocol fixture above for verb 2 until its installed producer exists). Revoke the generation with both peers live, then resume. Repeat with only the absolute cutoff expired, including a reply delivered in fragments. Require refusal at receive and no scope, child proof, paused state or committed effect from that reply. Also revoke after receipt but before grant return and require refusal. Include mutex wait in the cutoff and reject a wrong sender on a later fragment in both directions. |
 | Production child acceptance — revocation | Run two cuts through `InstalledIssuer::child` on the real-KVM production path above once its journal-backed child producer exists. First, revoke during `OwnerChildProof::observe` after its last successful binding exchange. Let observation finish successfully and require the issuer’s original guard to reject the completed provisional proof before return. In a separate run let the issuer return the real proof, then revoke before the consuming decision. Require the consumer to reject the original operation binding before publishing paused state. Neither run may authorize a guest effect. A transport-only refusal or a pre-observed child cannot establish that the guard survives observation. |
