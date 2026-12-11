@@ -2,17 +2,17 @@ import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { startupFailureDiagnostics } from './tests/startup-diagnostics.ts';
 
-test('startup diagnostics retain only allowlisted state and error counts', async () => {
+test('startup diagnostics retain only allowlisted state, timings and error counts', async () => {
   const secret = 'private-token';
   const page = {
-    evaluate: async () => ({ readyState: secret, url: secret, title: secret, navigation: { type: secret, domContentLoaded: secret, load: true } }),
+    evaluate: async () => ({ readyState: secret, url: secret, title: secret, navigation: { type: secret, domContentLoadedMs: secret, loadMs: 414.6 } }),
     consoleMessages: async () => [secret],
     pageErrors: async () => [secret, secret],
   };
   const result = await startupFailureDiagnostics(page, 123.4);
   assert.deepEqual(result, {
     elapsedMs: 123, pollCount: null,
-    snapshot: { state: { readyState: 'other', url: 'other', title: 'other', navigation: { type: 'other', domContentLoaded: false, load: true } }, consoleCount: 1, pageErrorCount: 2 },
+    snapshot: { state: { readyState: 'other', url: 'other', title: 'other', navigation: { type: 'other', domContentLoadedMs: null, loadMs: 415 } }, consoleCount: 1, pageErrorCount: 2 },
   });
   assert.equal(JSON.stringify(result).includes(secret), false);
 });
