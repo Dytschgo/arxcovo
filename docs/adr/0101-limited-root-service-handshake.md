@@ -4,8 +4,9 @@ Status: Accepted by the owner on 2026-12-11. D2 Option 1 keeps the limited-root 
 The owner approved A (use-time validity), B1 (the fixed root actor launch attestor) and
 M1 (launch inside the service unit). The owner rejected relaxed namespace equality,
 M2 (privileged namespace join), M3 (removing the service sandbox) and M4. The P3 B2
-witness remains required. No further frozen lines or root powers are approved.
-The capability conflict under **Owner decision required** blocks installed actor launch.
+witness remains required. On the same date the owner approved S1, adding SETPCAP to
+the service bound solely for the B1 credential drop. S2 and S3 were rejected. The
+freeze exception is unchanged.
 
 ## Decision
 
@@ -14,7 +15,8 @@ For standalone Linux TEST,
 The confined supervisor owns the release database, ledger and enrollment. The actor, QEMU,
 writer and quota observer run with the installing owner's verified credentials. The
 fixed launch transition, including the B1 actor attestor, ends before a role qualifies.
-Keep the supervisor's UID/GID 0, NNP and capability ceiling `0xc1` (CHOWN, SETGID, SETUID).
+Keep the supervisor's UID/GID 0 and NNP. S1 sets its exact capability ceiling to
+`0x1c1` (CHOWN, SETGID, SETUID, SETPCAP).
 Keep NNP, all five capability sets empty and the existing exact group rules on every
 workload thread.
 
@@ -257,16 +259,64 @@ consumes launch evidence.
    before P2. A positive response on the inherited endpoint alone proves no transition.
    [Linux descriptor-based exec](https://man7.org/linux/man-pages/man2/execveat.2.html)
 
-#### Owner decision required
+#### S1. Capability custody for the B1 launch
 
-The former standalone B1 ceiling in ADR 0100 at review head `6823c43a`, lines 834–841,
-contains SETUID, SETGID and SETPCAP. The supervisor's actual bounding set is `0xc1`
-(CHOWN, SETGID, SETUID).
-Its M1 child inherits that set. It cannot obtain SETPCAP to empty the bounding set, and
-changing to the owner UID does not empty it. Refuse before actor exec. M1 settles namespace
-placement but cannot produce a qualified actor from this parent under both ceilings.
-Return that conflict to the owner before implementing the launch. No additional capability,
-privileged helper, namespace join, sandbox change or frozen edit is authorized.
+On 2026-12-11 the owner approved S1 and rejected S2 and S3. Specify this exact setting
+in `packaging/linux/50-arxcovo-standard-rights.conf`:
+
+```ini
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_SETPCAP
+```
+
+SETPCAP is bit 8. The installed service bounding mask becomes `0x1c1` (449). Retain
+NNP, the filesystem sandbox and the existing purposes of bits 0, 6 and 7. The **sole
+permitted use** of bit 8 is the fixed B1 launcher's irreversible reduction of the
+actor's capabilities before handover. The actor enters and runs with all five sets empty.
+
+- **Supervisor lifetime.** At trusted single-threaded service entry clear bit 8 from
+  effective before servicing any input. Its presence in the bounding set lasts for the
+  service activation. Only the authenticated main thread that spawns B1 may retain it
+  in permitted, and only while that activation can still launch B1 (including a staged
+  open after READY). Discard it from permitted when launch is permanently closed. Start
+  ordinary workers from a context that has already cleared it from permitted and
+  effective. Keep inheritable and ambient empty everywhere. The supervisor never
+  exercises SETPCAP. Requests, storage, enrollment, trim and unrelated child launches
+  cannot raise it, borrow the launch thread or select an executable, capability or fd.
+- **B1 lifetime.** Only this fixed, single-threaded child inherits the launch thread's
+  permitted bit. At entry verify the inherited service bound `0x1c1` and activate
+  SETPCAP from that child's permitted set for bounding-set drops only. As the first
+  step toward zero, drop CHOWN from the child's bound and clear it from permitted and
+  effective before registration traffic. The transition ceiling is now exactly
+  `0x1c0` (SETGID, SETUID, SETPCAP). Clear ambient and inheritable and verify both zero.
+  Finish the ordered credential drop above, including the SETPCAP bounding bit itself.
+  Dropping a bounding bit does not clear effective or permitted. Clear those too,
+  verify the five zero sets before fd-exec and verify again at final entry. An error
+  terminates the child. No privileged launcher survives handover.
+- **Kernel limit.** `PR_CAPBSET_DROP` can only remove bits from the calling thread's
+  bound. `capset` cannot add to permitted, and effective must be a subset of permitted.
+  Linux SETPCAP can also manipulate securebits and add a bounded bit to inheritable.
+  S1 authorizes neither operation. The fixed launcher only clears inheritable and ambient,
+  uses a non-set-ID ELF without file capabilities, and keeps `NoNewPrivileges=yes`.
+  File capabilities on exec cannot add to permitted under NNP. These constraints keep
+  authority inside the four named bits throughout the transition. [Linux capabilities](https://man7.org/linux/man-pages/man7/capabilities.7.html)
+  and [kernel no-new-privileges rules](https://docs.kernel.org/userspace-api/no_new_privs.html)
+
+#### Strict mask predicates
+
+Source lines below refer to the pre-S1 head `577f25b6`. Rust paths are relative to
+`crates/arxd/src/`. Apply the mask changes together when implementing S1. Keep exact
+equality for bounding sets and keep subset checks where the predicate permits fewer
+effective or permitted bits. Never accept either mask indiscriminately at a shared entry.
+
+| Predicate or observation | Required disposition |
+| --- | --- |
+| Packaged standard service | `packaging/linux/50-arxcovo-standard-rights.conf:3`, `scripts/test-service-artifacts.py:236` and `exec/hierarchy/parse.rs:466–475` must agree on the four names and exact ABI value `0x1c1`. The installed check documented at `docs/host-onboarding.md:690,766–767` must verify the new line. |
+| Standard-service hardening (R4) | `exec/hierarchy/parse.rs:175–202` requires one exact NNP line and one exact CapBnd line. For the installed service change the latter from `00000000000000c1` to `00000000000001c1`. Setup (`exec/hierarchy/setup.rs:230`), cleanup (`exec/hierarchy/a5.rs:40`) and installed owner readiness (`service/owner_linux/backend.rs:122`) must use this role's expected mask. Preserve the existing strict parser refusals and rights classification. Update service fixtures at `exec/hierarchy/parse.rs:421–475,673–676`, `exec/hierarchy/fake.rs:136,1274`, `service/unix_bridge/tests/a6.rs:42` and hosted checks at `exec/disposable.rs:517–552`. |
+| Storage helper authenticating the supervisor | `vm/linux_storage/native/installed/custody/helper/peer.rs:59,102,159–178,261–273` checks each live thread. Exact CapBnd becomes `0x1c1`, Inh/Amb remain zero and NNP remains one. Eff stays within `0xc1` on all supervisor threads. Prm may be within `0x1c1` only on the pinned manager main TID, and stays within `0xc1` everywhere else. Match that TID against the original service identity. Reject any other bit or role. |
+| Trim, P0 and installed launch attestation | ADR 0100 Decision 1's full thread census, P2 launch registration, issuer and P3 B2 use the **same** role-specific profiles. P0's supervisor bound becomes `0x1c1`; DAC bypass and SYS_ADMIN remain absent. A live transitional B1 is unqualified for trim or workload admission. Step 3e's `StockTrimPolicy` must apply the updated supervisor rule and the all-zero workload rule. `vm/linux_storage/native/provisioning/trim.rs:9–11,28–42` currently accepts revision/workspace-bound exclusion evidence; it has no literal capability mask to replace. |
+| Actor, bootstrap, guest and QEMU | Actor `service/linux_test_installed/actor.rs:54–92,376` and bootstrap `vm/linux_bootstrap.rs:90,246–268` keep **CapBnd exactly zero**, as well as Inh/Prm/Eff/Amb zero. For child evidence `vm/linux_test_admission/owner_custody/native/child.rs:376,466–490` and the paused KVM observer `vm/linux_kvm_paused/native/process.rs:264–275,290–319` feed `vm/linux_test_admission/owner_custody.rs:123–130,189`, which still requires five zero masks. The former actor template's empty bound (`packaging/linux/test-private/actors.md:49`) is the final-role expectation under M1. |
+| Writer and quota observer | Each final storage role retains NNP and five zero sets, including exact CapBnd zero. The separate storage-role transition ceiling in ADR 0100 remains `0x1c0`. Writer checks at `vm/linux_storage/native/installed/custody/helper/peer.rs:241–258,298–306` retain five zero masks. Frozen `vm/linux_storage/native/owner_authority.rs:537–565` requires Inh/Bnd zero and one claim group; `vm/linux_storage/native/provisioning.rs:354–366` checks the complementary Eff/Prm/Amb zeros. |
+| Separate cluster-build broker and its CI roles | Keep broker CapBnd exactly `0xc1` (193) and its existing child bounds. Where hierarchy code is shared, choose the expected profile from the trusted entry for the installed service or the separately launched broker. The broker has no B1 launch. Under `tools/ci/m3-containers/` retain `executor-probe.py:64,227,331`, `delegated-build-probe.py:383,1028`, `bootstrap.c:49,195–203,559,690,899`, `isolation.py:821,856–864,993,1007,1385–1391` and the exact broker fixtures in `fixture.py:30`, `pins.json:55`, `test_executor_probe.py:64` and `test_isolation.py:160–168`. They attest that broker or its isolated roles. |
 
 #### Continuity through use
 
@@ -435,14 +485,15 @@ Ranges use the same base as the unfreeze list.
 
 | ADR and base lines | Effect of this amendment |
 | --- | --- |
-| [0091](0091-linux-owner-account-service-profile.md) 7, 21–24 | Clarifies the limited-root supervisor's private TEST listener and enrolled-UID read grant. The owner account and supervisor ceiling remain authoritative. |
+| [0091](0091-linux-owner-account-service-profile.md) 7, 21–24 | Retains the owner account, specifies the private TEST listener and enrolled-UID read grant, and changes the standard service bound to `0x1c1` for S1. |
 | [0094](0094-installing-owner-execution-accounts.md) 45–52, 57–63 | Makes the separate Linux service identity explicit and specifies the single readable enrollment record. The service retains protected operational state and authenticated client access. |
 | [0099](0099-installing-owner-linux-test-custody.md) 8–19, 50–59 | Extends the two witnesses' peer evidence and replaces the blanket observer freeze only as listed. M1 refines the manager launch to the service and its attested actor child. Preserve child proof and all role credential checks. Its Proposed status continues. |
-| [0100](0100-linux-test-v1-composition-and-userspace-producers.md) 689–739 | B1 and M1 supersede the actor's separate unit and path-based launch. The fixed child inherits the service namespaces. The inherited capability conflict blocks final exec. |
+| [0100](0100-linux-test-v1-composition-and-userspace-producers.md) 286–300, 689–739 | S1 changes the supervisor trim profile and authorizes the bounded credential drop. B1 and M1 replace the separate actor unit and path-based launch. The fixed child inherits the service namespaces. |
 | [0100](0100-linux-test-v1-composition-and-userspace-producers.md) 916–922, 958–963, 969–999 | Replaces the P2 listener/observation and publication rules, the blanket freeze, and B2's record-plus-socket-only construction and `0400` check. Add the published inode pin and protected evidence to the accepted session. Keep `ActorSession` as B2's only input. |
 | [0100](0100-linux-test-v1-composition-and-userspace-producers.md) 1020–1057, 1804–1807 | Replaces cross-UID observation and specifies repeated independent live evidence. Extends hosted execution to the real handshake and its refusals. Hardware qualification remains separate. |
 
-ADR 0100 lines 286–300 and 450–457 still govern rights and root database custody.
+ADR 0100 lines 286–300 govern final-role rights as amended by S1. Lines 450–457
+still govern root database custody.
 Within 689–748 retain the supervisor, storage-role launches, owner-only Sentinel setup
 and every role's final credential and placement checks. Lines 1059–1065 and 1126–1156 still govern probes,
 census and independent B2 reviews.
@@ -469,10 +520,9 @@ Run the generated M1 service profile, cgroup v2, real UIDs and shared-GID negati
 fixture in that guest. Qualify ACLs, fd-store handback, socket pidfds, manager lookups,
 sender credentials, immutable image custody, original perf events, namespace filter,
 child clone/exec and guarded effects under the shipped rights. Record release, kernel,
-systemd, effective unit, capabilities and observed results. Report the required
-capability refusal separately. Positive installed acceptance remains blocked until
-the owner resolves the M1 transition and these tests pass without changing privileges
-in the fixture. [QEMU system emulation](https://www.qemu.org/docs/master/system/introduction.html)
+systemd, effective unit and actual per-thread capability fields. Run the positive S1
+launch with the generated drop-in and the negative cases with missing or extra bits.
+The fixture cannot supply launch privileges. [QEMU system emulation](https://www.qemu.org/docs/master/system/introduction.html)
 
 Use two builds in separate boots of that image:
 
@@ -494,7 +544,7 @@ Use two builds in separate boots of that image:
 - Launch through PID 1. Require the real listener, publisher, all three P2 sockets, the B1
   launch attestor and its private registration channel, actor issuer, `attest_accepted` and `ServiceLedger::attested` to run. A stub
   for `InstalledTestEffects::bind_route`, the entire runtime or the attestor invalidates
-  this test. Assert M1 namespace equality independently of the launcher capability refusal.
+  this test. Assert M1 namespace equality and the S1 credential transition independently.
   A launcher with test-only privilege cannot qualify the installed journey. For queued
   child-reply negatives, use the real actor receiver and validity source. A protocol
   fixture may delay a challenge-correct child reply on a real socket.
@@ -507,7 +557,8 @@ Use two builds in separate boots of that image:
 | Enabled startup, staged open, service crash | Start the real private service with empty runtime. Verify ordinary READY, P1, B1 launch in the same unit, three authenticated P2 lanes, issuer-ready and P3 before TEST publication. Start disabled, verify no listener, then race authenticated staged and eager opens. Crash the service and verify the old actor drains, the new invocation launches a distinct child and old grants refuse. |
 | Actor readiness | Pause the actor after control `Enrolled` and independently make its anchored named read or grant comparison refuse. Even if service B2 has passed, no TEST publication, dispatch or guest effect. Test stale, duplicate and wrong-sender issuer-ready acknowledgments and the bounded timeout. |
 | Listener ownership on stop and restart | Complete a clean stop/start with both names removed, parent syncs complete and no retained slots needed. Crash with both names live and recover from both verified pin sets. For each name in turn substitute a foreign same-shape inode, lose its pins or crash before registration. Keep the disputed leaf and TEST closed while ordinary READY succeeds. Test an old B1 manifest against the successor. |
-| B1 launcher refusal and final entry | At the real M1 boundary record the inherited capabilities and refuse a missing SETPCAP before final exec. Require evidence of single-threaded drop order and pre/post-exec checks for any qualified launch. Reject wrong/replaced/writable ELF, wrong loader, bad groups/IDs, failed fd-exec and missing or wrong-task post-exec registration. |
+| B1 launcher and final entry | At the real M1 boundary verify the service bound `0x1c1`, the child's transition to `0x1c0` and then five zero sets before and after fd-exec. Refuse missing SETPCAP, an extra bit or failed drop. Reject wrong/replaced/writable ELF, wrong loader, bad groups/IDs, failed fd-exec and missing or wrong-task post-exec registration. |
+| S1 capability predicates | Check stable rosters at startup, staged open, trim, enrollment and restart. Refuse the old `0xc1` service bound, any superset, bit 8 effective on a serving thread, or permitted on a request worker. Exercise a request worker's inability to enable the bit. Refuse even an otherwise empty actor, guest or storage-role profile with only bit 8 in CapBnd. Verify the separate build broker still accepts its exact old mask and rejects the service mask. |
 | Four-namespace comparison | Compare the supervisor and B1 child before drop and assert **four actual equal pairs**, distinct pinned cgroups, one manager unit/invocation and distinct registered role IDs. Test different mount objects with identical paths, substitute each namespace handle and try a sibling in the right leaf. Each refuses. |
 
 | Queued authority reply | For each of grant and child, hold the actual receiver after the sender queues a challenge-correct reply (use the child fixture above until its installed producer exists). Revoke the generation with both peers live, then resume. Repeat with only the absolute cutoff expired, including a reply delivered in fragments. Require refusal at receive and no scope, child proof, paused state or committed effect from that reply. Also revoke after receipt but before grant return, during the provisional child witness, and between proof return and the consuming decision. Each must refuse. Include mutex wait in the cutoff and reject a wrong sender on a later fragment in both directions. |

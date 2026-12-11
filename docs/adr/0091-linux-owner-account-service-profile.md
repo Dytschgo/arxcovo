@@ -4,7 +4,7 @@
 
 Status: Accepted. Owner decision 2026-12-03: Linux hosts, starting with `sentinel`, configure standalone `arxd` with the owner's existing non-root main login. No extra local service user is created. `arxcovo` is not created.
 
-The unit `packaging/linux/arxd.service` still starts `arxd service run` as root. It sets no `User=`, so the supervisor is UID 0. `require_service_identity()` accepts that process only when the effective user and group are both 0. The drop-in `packaging/linux/50-arxcovo-standard-rights.conf` confines it: `NoNewPrivileges=yes` (`PR_SET_NO_NEW_PRIVS`), `CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN`, `ProtectSystem=full`, `ProtectHome=yes`, and `PrivateTmp=yes`.
+The unit `packaging/linux/arxd.service` still starts `arxd service run` as root. It sets no `User=`, so the supervisor is UID 0. `require_service_identity()` accepts that process only when the effective user and group are both 0. The required profile for `packaging/linux/50-arxcovo-standard-rights.conf` includes `NoNewPrivileges=yes` (`PR_SET_NO_NEW_PRIVS`), `CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_SETPCAP`, `ProtectSystem=full`, `ProtectHome=yes`, and `PrivateTmp=yes`. The owner approved SETPCAP solely for the fixed B1 actor credential drop on 2026-12-11. [Amended by ADR 0101](0101-limited-root-service-handshake.md#s1-capability-custody-for-the-b1-launch).
 
 Refines [ADR 0009](0009-service-lifecycle-and-dedicated-execution.md) for one Linux profile. The Windows owner profile stays [ADR 0086](0086-windows-service-dashboard-and-owner-worker.md).
 

@@ -302,7 +302,7 @@ pass the existing `require_exclusion`
 
   | Verified role | Required live status on every thread |
   |---|---|
-  | Root `arxd` supervisor | `NoNewPrivs = 1`, `CapBnd == 0xc1` (`CAP_CHOWN + CAP_SETGID + CAP_SETUID`), `CapEff` and `CapPrm` each a subset of `0xc1`, `CapInh == CapAmb == 0` |
+  | Root `arxd` supervisor | `NoNewPrivs = 1`, `CapBnd == 0x1c1` (CHOWN, SETGID, SETUID, SETPCAP), `CapInh == CapAmb == 0`. At observation, `CapEff` is a subset of `0xc1` on every thread. Only the pinned main thread that launches B1 may retain bit 8 in `CapPrm` (subset of `0x1c1`). All other threads require `CapPrm` within `0xc1`. [Amended by ADR 0101](0101-limited-root-service-handshake.md#strict-mask-predicates). |
   | Actor, guest, writer helper, quota observer | `NoNewPrivs = 1` and `CapEff == CapPrm == CapInh == CapAmb == CapBnd == 0`, plus each role's identity and group checks |
 
 `StockTrimPolicy` never performs `FITRIM`. Ext4 requires `CAP_SYS_ADMIN`
@@ -838,14 +838,14 @@ and subgroup under the common manager invocation. Use its distinct registered la
 ID for the actor role. Retire the separate actor unit from the private template.
 [Amended by ADR 0101](0101-limited-root-service-handshake.md#m1-placement-and-role-identities).
 
-**Launcher ceiling.** The standalone B1 launch specified SETUID, SETGID and SETPCAP.
-The M1 parent has `0xc1`, which excludes SETPCAP. An ordinary child inherits that
-bounding set. Refuse launch before fd-exec and return the conflict to the owner.
-The required transition clears supplementary groups, sets owner GIDs, empties the
-bounding set with SETPCAP effective, sets owner UIDs, and clears the remaining sets.
-Require NNP, all five sets empty and exact owner credentials before executing the
-held verified arxd fd and again at final entry. Keep the supervisor ceiling and sandbox.
-[Amended by ADR 0101](0101-limited-root-service-handshake.md#b1-witness-the-final-actor-exec).
+**Launcher ceiling (S1, owner 2026-12-11).** The standard service drop-in adds SETPCAP
+to give the M1 child the exact inherited bound `0x1c1`. Only B1 exercises the new bit,
+solely for the actor credential drop. B1 removes CHOWN first, leaving the transition
+ceiling `0x1c0`. It clears supplementary groups, sets owner GIDs, empties the bounding
+set while SETPCAP is effective, sets owner UIDs and clears all remaining sets.
+Require NNP, exact owner credentials and all five sets empty before executing the
+held arxd fd and again at final entry. Keep the supervisor sandbox. S2 and S3 were
+rejected. [Amended by ADR 0101](0101-limited-root-service-handshake.md#s1-capability-custody-for-the-b1-launch).
 
 Use this credential stanza in the private writer and quota-observer units. The placeholders
 stand for protected generator substitutions. No shell or request supplies
@@ -947,7 +947,7 @@ hardware**.
   FD manifest. Match exact count, roles, types, access modes and held mount,
   device and inode identities to the stage, including the workspace, outer
   Btrfs directory and separate read-only quota view. Reject missing,
-  substituted or unexpected descriptors. The root supervisor's `0xc1`
+  substituted or unexpected descriptors. The root supervisor's S1 `0x1c1`
   profile lacks `CAP_DAC_READ_SEARCH` and `CAP_DAC_OVERRIDE`. Even a held
   workspace fd cannot authorize a name lookup in the owner's mode-0700
   directory.
