@@ -5,6 +5,11 @@ The Linux standard-rights unit starts a root supervisor with
 daemon-owned `0600` installation file and the `0700` cluster layout. The
 worker can open those objects under its own identity.
 
+The installed parent's S1 bounding set is `0x1c1`. Its ordinary cluster worker
+inherits that bound after the creating context has dropped effective and permitted
+SETPCAP. The separate build broker remains at `0xc1`.
+[Amended by ADR 0101](0101-limited-root-service-handshake.md#strict-mask-predicates).
+
 ## Decision
 
 The root supervisor resolves the fixed local `arxd-cluster` account and

@@ -266,6 +266,9 @@ ProtectHome=yes
 PrivateTmp=yes
 ```
 
+The installed standard mask is amended to `0x1c1` for B1. The separate build broker keeps `0xc1`.
+[Amended by ADR 0101](0101-limited-root-service-handshake.md#strict-mask-predicates).
+
 These settings also apply to build children, which is intended. For example,
 `ProtectHome` hides the owner's home directories from builds. Admin rights need
 `sudo` (set-ID), which is impossible under these settings, so admin mode

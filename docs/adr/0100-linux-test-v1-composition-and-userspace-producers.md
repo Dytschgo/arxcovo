@@ -302,7 +302,7 @@ pass the existing `require_exclusion`
 
   | Verified role | Required live status on every thread |
   |---|---|
-  | Root `arxd` supervisor | `NoNewPrivs = 1`, `CapBnd == 0xc1` (`CAP_CHOWN + CAP_SETGID + CAP_SETUID`), `CapEff` and `CapPrm` each a subset of `0xc1`, `CapInh == CapAmb == 0` |
+  | Root `arxd` supervisor | `NoNewPrivs = 1`, `CapBnd == 0x1c1` (CHOWN, SETGID, SETUID, SETPCAP), `CapInh == CapAmb == 0`. At observation, `CapEff` is a subset of `0xc1` on every thread. Only the original main TID in a verified stable **eligible** activation may retain bit 8 in `CapPrm` (subset of `0x1c1`). After permanent closure **all** threads require `CapPrm` within `0xc1`, including main. Bracket the census with the same authenticated slot revision. Closing, changing or missing evidence refuses. [Amended by ADR 0101](0101-limited-root-service-handshake.md#strict-mask-predicates). |
   | Actor, guest, writer helper, quota observer | `NoNewPrivs = 1` and `CapEff == CapPrm == CapInh == CapAmb == CapBnd == 0`, plus each role's identity and group checks |
 
 `StockTrimPolicy` never performs `FITRIM`. Ext4 requires `CAP_SYS_ADMIN`
@@ -935,7 +935,7 @@ installs the private generated units, applies any group or unit changes, and
 performs Sentinel setup and acceptance through Path A. The supervisor keeps
 its standard-rights ceiling.
 
-For each writer, quota observer and actor unit, the protected generator
+For each storage unit and the in-service actor launch, the protected generator
 renders the numeric enrolled UID/GID, one fixed role entry and, for the two
 storage roles, the selected numeric scope GID. Plain `SupplementaryGroups=`
 extends NSS memberships. systemd's group lookup can include the primary GID
@@ -944,7 +944,24 @@ Resetting the directive alone cannot enforce a singleton.
 [systemd group setup](https://github.com/systemd/systemd/blob/v258/src/core/exec-invoke.c#L849-L901)
 and [getgrouplist(3)](https://man7.org/linux/man-pages/man3/getgrouplist.3.html).
 
-Use this credential stanza in the private system units. The placeholders
+**Actor launch and placement (M1, owner 2026-12-11).** The private profile runs the
+fixed B1 attestor as a child of the supervisor inside `arxd.service`. It inherits the
+service sandbox and all four namespaces, with a pinned actor sub-cgroup separate from
+the supervisor. Authenticate the actor by the child pidfd, protected launch registration
+and subgroup under the common manager invocation. Use its distinct registered launch
+ID for the actor role. Retire the separate actor unit from the private template.
+[Amended by ADR 0101](0101-limited-root-service-handshake.md#m1-placement-and-role-identities).
+
+**Launcher ceiling (S1, owner 2026-12-11).** The standard service drop-in adds SETPCAP
+to give the M1 child the exact inherited bound `0x1c1`. Only B1 exercises the new bit,
+solely for the actor credential drop. B1 removes CHOWN first, leaving the transition
+ceiling `0x1c0`. It clears supplementary groups, sets owner GIDs, empties the bounding
+set while SETPCAP is effective, sets owner UIDs and clears all remaining sets.
+Require NNP, exact owner credentials and all five sets empty before executing the
+held arxd fd and again at final entry. Keep the supervisor sandbox. S2 and S3 were
+rejected. [Amended by ADR 0101](0101-limited-root-service-handshake.md#s1-capability-custody-for-the-b1-launch).
+
+Use this credential stanza in the private writer and quota-observer units. The placeholders
 stand for protected generator substitutions. No shell or request supplies
 arguments. Generate a fresh unit with this exact capability ceiling.
 
@@ -960,8 +977,7 @@ ExecStart=!/usr/bin/setpriv --reuid=@OWNER_UID@ --regid=@OWNER_GID@ @GROUP_OPTIO
 
 For writer and observer, render `@GROUP_OPTION@` as one
 `--groups=<active_scope_gid>` argument. Their new private entries are
-`linux-test-writer-helper` and `linux-test-quota-observer`, respectively. For `linux-test-actor` render `--clear-groups`. Keep the
-actor's existing cgroup delegation and subgroup. The observer gets only the
+`linux-test-writer-helper` and `linux-test-quota-observer`, respectively. The observer gets only the
 enrolled read-only view, fenced from other writable views. Only the writer
 gets the writable anchor.
 
@@ -1045,7 +1061,7 @@ hardware**.
   FD manifest. Match exact count, roles, types, access modes and held mount,
   device and inode identities to the stage, including the workspace, outer
   Btrfs directory and separate read-only quota view. Reject missing,
-  substituted or unexpected descriptors. The root supervisor's `0xc1`
+  substituted or unexpected descriptors. The root supervisor's S1 `0x1c1`
   profile lacks `CAP_DAC_READ_SEARCH` and `CAP_DAC_OVERRIDE`. Even a held
   workspace fd cannot authorize a name lookup in the owner's mode-0700
   directory.
@@ -1169,12 +1185,15 @@ runs right after `bind_store`, before the runtime is constructed or
 registered. It builds `RouteConfig` with `writer_epoch =
 custody.writer_epoch_id()`. It then calls `ActorRoute::bind` and
 `route.accept()`, which verify `SO_PEERCRED`, the pidfd, the start ticks, the
-cgroup and `INVOCATION_ID`, then publish `owner-enrollment.v1` and send
-`Enrolled`. Next it sets the actor slot, then creates
+exact pinned M1 cgroup leaf and authenticated post-exec actor launch ID, then
+publish `owner-enrollment.v1` and send provisional `Enrolled`. TEST publication
+also requires the actor's issuer-ready acknowledgment and service P3.
+[Amended by ADR 0101](0101-limited-root-service-handshake.md#ordering-service-readiness-and-test-admission).
+The service sets the actor slot, then creates
 `GrantRegistry::new(session.epoch())` and the heartbeat. The runtime takes its
 grant registry and the clock-failure hook
 (`service/linux_test_installed/runtime.rs:454-461`) only after `bind_route`
-returns.
+returns. [Amended by ADR 0101](0101-limited-root-service-handshake.md).
 
 **P3, ledger (before any service).** Still inside `bind_route`, immediately
 after `accept()`:
@@ -1211,7 +1230,7 @@ Its body is `Self::attest(&service::ServiceScopeProbe::new(session)?)`.
 `vm/linux_test_admission/owner_custody/service.rs`. It is the only new
 `ScopeWitness` implementation, and it contains no `attest(` call and no
 `impl InstalledOwnerScope`. `vm/linux_test_admission/owner_custody/native/*`
-stays unchanged. The only caller of `attest_accepted` is `ServiceLedger::attested`.
+stays unchanged. The only caller of `attest_accepted` is `ServiceLedger::attested`. [Amended by ADR 0101](0101-limited-root-service-handshake.md).
 
 `ActorSession` (`service/linux_test_installed/session.rs:52`) is the only
 input. Only `ActorRoute::accept` builds one (`assemble` is `pub(super)`). The
@@ -1224,7 +1243,7 @@ session gains these *new* `pub(crate)` read-only borrow accessors:
 - `installed_root()`: an installed-root directory descriptor that
   `ActorRoute::bind` opens (*new*; today the route keeps only `root: PathBuf`).
 - `enrollment_record()`: the exact `[u8; ENROLLMENT_LEN]` bytes that
-  `publish_enrollment` wrote.
+  `publish_enrollment` wrote. [Amended by ADR 0101](0101-limited-root-service-handshake.md).
 - `enrolled()`: the installation and principal sent in `Enrolled`.
 
 No `ScopeIdentity`, field value or path crosses the call.
@@ -1232,14 +1251,14 @@ No `ScopeIdentity`, field value or path crosses the call.
 **Construction rule.** `InstalledOwnerScope` is built only from:
 
 - (a) the service's own immutable `owner-enrollment.v1`;
-- (b) a live kernel `SO_PEERCRED` check on the accepted actor socket.
+- (b) a live kernel `SO_PEERCRED` check on the accepted actor socket. [Amended by ADR 0101](0101-limited-root-service-handshake.md).
 
 The caller supplies no trust. `ServiceScopeProbe`'s `ScopeWitness` methods work
 as follows.
 
 `enrollment()` re-reads `owner-enrollment.v1` through `installed_root()`. The
 file must be a regular, single-link, mode-0400 file of exactly 364 bytes,
-owned by the service UID, and opened with `O_NOFOLLOW`. Its bytes must equal
+owned by the service UID, and opened with `O_NOFOLLOW`. [Amended by ADR 0101 (record mode and ACL)](0101-limited-root-service-handshake.md#a-enrollment-publication-and-b2). Its bytes must equal
 `enrollment_record()`. It decodes with the same field mapping the actor issuer
 uses in `observe_live_scope`
 (`vm/linux_test_admission/owner_custody/native/scope.rs:175`):
@@ -1279,13 +1298,12 @@ The service-side witness proves less than the actor side:
 
 `observe_invocations()` samples the live processes:
 
-- **Actor.** `rustix::net::sockopt::socket_peercred(peer_fd())` must give pid, uid and gid equal to
-  the record's actor pid and owner. The original accept-time `pidfd()` must
-  be live, and the actor's start ticks are read from `/proc/<pid>/stat` before
-  and after that liveness check. `/proc/<pid>/status` must show all four UIDs
-  equal and all four GIDs equal, through `check_actor_status`
-  (`service/linux_test_installed/actor.rs:54`). The `INVOCATION_ID` must equal
-  the record, and so must the executable identity.
+- **Actor.** Require socket credentials matching the recorded actor pid and owner.
+  Match the original accept-time pidfd to the live B1 spawn pidfd. Use authenticated
+  post-exec registration and live role observations for start ticks, the four UID/GID
+  slots, actor launch ID, exact leaf and held image. Recheck the original handles and
+  compare the role ID and image to the record. The manager invocation names the service.
+  [Amended by ADR 0101](0101-limited-root-service-handshake.md#private-stage-and-verified-actor-role).
 - **Service.** The live service must match the record: its own pid, start
   ticks, `/proc/self/exe` identity and `witness::service_invocation()`, plus
   `getuid`/`getgid` equal to the record's `service_ids`.
@@ -1300,7 +1318,7 @@ another installation or principal.
 After building the identity, the probe re-runs `socket_peercred(peer_fd())`
 and the liveness check on the same original accept-time `pidfd()`. It never
 opens a fresh pidfd, because a fresh one could name a recycled pid. Any change
-between the two samples is `Refusal::Binding`.
+between the two samples is `Refusal::Binding`. [Amended by ADR 0101](0101-limited-root-service-handshake.md).
 
 `attest` already requires `expected == observed && expected.valid()`. That
 rejects zero IDs, equal service and actor invocations or processes, a zero
@@ -1412,7 +1430,10 @@ work independently in separate threads from each other and the builder.
 
 The stage `VERSION` (`service/native/linux_test_selection/stage.rs:53`) rises
 from 1 to 2 for the host, release and preparation records together. A
-version-1 set refuses, and the installer stages again. All new objects use
+version-1 set refuses, and the installer stages again. M1 subsequently requires all
+three records at version 3, with the shared unit, exact actor leaf and launch assets.
+The installer must restage a v2 set. [Amended by ADR 0101](0101-limited-root-service-handshake.md#private-stage-and-verified-actor-role).
+All new objects use
 `deny_unknown_fields` and have no defaults. Each file stays within the
 existing 16,384-byte leaf bound. Identifiers are nonzero `Hex<N>`. Paths are
 `canonical_absolute` or single `component`
@@ -2222,7 +2243,7 @@ checks. Exercise probe → VM turnover and held-VM restart. Verify each created
 file's owning GID and independent per-GID quota deltas on the observer view.
 
 Hosted CI can verify parsing, ordering, refusal mapping, the schema, framing
-and fences only. Every Linux ioctl, quota, mount, trim-timer, socket and KVM
+and fences only. [Amended by ADR 0101 (hosted handshake coverage)](0101-limited-root-service-handshake.md#acceptance). Every Linux ioctl, quota, mount, trim-timer, socket and KVM
 path, and the first VM boot, stay **unverified on real hardware** until
 Sentinel runs them under the owner's authorization. Risk R1 is resolved by
 owner decision R1-B. Sentinel must still confirm the `exclusive_operation`
