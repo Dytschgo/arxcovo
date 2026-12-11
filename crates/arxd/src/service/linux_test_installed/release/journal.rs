@@ -138,7 +138,7 @@ impl ReleaseGate {
         now: ClockReading,
     ) -> Result<QualificationRun> {
         ensure!(!self.closed.load(Ordering::SeqCst), "release gate closed");
-        let mut state = self
+        let mut guard = self
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("release gate unavailable"))?;
@@ -149,11 +149,11 @@ impl ReleaseGate {
                 && !self.is_fenced(selection)
                 && !current.stopped
                 && current.incarnation == incarnation
-                && state.active.is_none()
-                && state.pending_inverse.is_none(),
+                && guard.active.is_none()
+                && guard.pending_inverse.is_none(),
             "preparation refused while a release is active or an inverse is owed"
         );
-        let tx = state
+        let tx = guard
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (utc, mono) = (now.utc_ms.try_into()?, now.monotonic_ms.try_into()?);

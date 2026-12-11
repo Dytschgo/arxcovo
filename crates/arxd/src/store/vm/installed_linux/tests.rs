@@ -133,6 +133,27 @@ fn boot_intent_codec_round_trips_and_rejects_malformed_inputs() -> Result<()> {
     Ok(())
 }
 
+fn assert_v22_tables_strict_without_rowid(db: &Connection) -> Result<()> {
+    for table in [
+        "installed_linux_enrollments",
+        "installed_linux_vms",
+        "installed_linux_tombstones",
+        "installed_linux_operations",
+        "installed_linux_outbox",
+    ] {
+        let ddl: String = db.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1",
+            [table],
+            |r| r.get(0),
+        )?;
+        assert!(
+            ddl.contains("STRICT, WITHOUT ROWID"),
+            "{table} must be STRICT WITHOUT ROWID"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn v22_schema_strict_without_rowid_indexes_and_check_constraints() -> Result<()> {
     let dir = private_temp();
@@ -142,23 +163,7 @@ fn v22_schema_strict_without_rowid_indexes_and_check_constraints() -> Result<()>
             count(db, "PRAGMA user_version", [])?,
             i64::from(crate::store::vm::VM_SCHEMA_VERSION)
         );
-        for table in [
-            "installed_linux_enrollments",
-            "installed_linux_vms",
-            "installed_linux_tombstones",
-            "installed_linux_operations",
-            "installed_linux_outbox",
-        ] {
-            let ddl: String = db.query_row(
-                "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1",
-                [table],
-                |r| r.get(0),
-            )?;
-            assert!(
-                ddl.contains("STRICT, WITHOUT ROWID"),
-                "{table} must be STRICT WITHOUT ROWID"
-            );
-        }
+        assert_v22_tables_strict_without_rowid(db)?;
         let scope = ensure_enrollment(
             db,
             &EnrollmentInput {
