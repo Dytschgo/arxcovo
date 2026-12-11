@@ -541,6 +541,13 @@ mod tests {
         assert_eq!(encode(0).unwrap(), 1100);
         assert_eq!(encode(60).unwrap(), 1040);
         assert!(encode(100).is_err());
+
+        let by = start + Duration::from_micros(1_500_600);
+        let encode = |wire_now, sample| {
+            encode_deadline(by, wire_now, start + Duration::from_micros(sample)).unwrap()
+        };
+        assert_eq!(encode(1000, 1_000_800), 1499);
+        assert_eq!(encode(1001, 1_001_200), 1500);
     }
 
     #[test]

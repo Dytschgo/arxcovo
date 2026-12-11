@@ -27,7 +27,7 @@ struct Media {
     staged: bool,
     named: bool,
     bytes: u64,
-    effects: Vec<u8>,
+    effects: Vec<Effect>,
 }
 
 struct ProbeManager {
@@ -37,6 +37,7 @@ struct ProbeManager {
     worker: RefCell<Option<thread::JoinHandle<Result<()>>>>,
     media: Arc<Mutex<Media>>,
     before_confirmation: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+    before_unassigned_start: Option<Box<dyn Fn() -> Result<()>>>,
     starts: Cell<u8>,
 }
 
@@ -56,6 +57,11 @@ impl SessionManager for ProbeManager {
         _: Instant,
     ) -> Result<WriterLink> {
         ensure!(self.worker.borrow().is_none(), UNCONFIRMED);
+        if target.allocation.is_none()
+            && let Some(check) = &self.before_unassigned_start
+        {
+            check()?;
+        }
         self.starts.set(self.starts.get() + 1);
         let (link, writer) = fixture::pair_for(
             target.scope,
@@ -66,6 +72,7 @@ impl SessionManager for ProbeManager {
                 previous_boot: None,
                 cleanup: None,
             }),
+            self.assignment.enrollment.invocation,
             [self.starts.get() + 80; 16],
         );
         assert!(self.pending.replace(Some(writer)).is_none());
@@ -113,9 +120,8 @@ impl SessionManager for ProbeManager {
         self.worker.replace(Some(thread::spawn(move || {
             writer.serve(by, |work, _, _| {
                 let mut media = media.lock().unwrap();
-                media.effects.push(work.effect.opcode());
                 let object = [55; 16];
-                Ok(match work.effect {
+                let reply = match work.effect {
                     Effect::InspectProbe {
                         check: ProbeCheck::Admission { .. },
                     } => Reply::Complete,
@@ -160,7 +166,9 @@ impl SessionManager for ProbeManager {
                         Reply::Complete
                     }
                     _ => panic!("unexpected qualification effect"),
-                })
+                };
+                media.effects.push(work.effect);
+                Ok(reply)
             })
         })));
         fixture::connect(link, active, by)
@@ -211,6 +219,7 @@ fn live_qualification_creates_one_private_claim_then_reacquires_and_settles_it()
         worker: RefCell::default(),
         media: Arc::default(),
         before_confirmation: None,
+        before_unassigned_start: None,
         starts: Cell::default(),
     };
     let published = PublishedWriter::default();
@@ -272,7 +281,13 @@ fn live_qualification_creates_one_private_claim_then_reacquires_and_settles_it()
     custody.slot.retire(|link| manager.drain(link, by))?;
     let media = manager.media.lock().unwrap();
     assert!(!media.staged && !media.named && media.bytes == 0);
-    assert_eq!(media.effects, [4, 4, 1, 4, 2, 3, 4, 4, 5]);
+    assert!(
+        media
+            .effects
+            .iter()
+            .map(Effect::opcode)
+            .eq([4, 4, 1, 4, 2, 3, 4, 4, 5])
+    );
     assert_eq!(session.binding.epoch.number, 3);
     store.read_only(|db| {
         let record = ledger::reservation(db, p.transaction_id)?.unwrap();
@@ -306,19 +321,22 @@ fn reopened_private_flat_claims_use_only_the_recovery_verb_before_normal_bootstr
         vm::linux_storage::clone::writer::{CloneLayout, record_plan},
     };
 
-    for (state, named, intent, stale, terminal_verb) in [
-        ("pending", false, false, false, 6),
-        ("identified", false, false, false, 6),
-        ("linking", false, false, false, 6),
-        ("linking", false, true, false, 6),
-        ("linking", true, true, false, 5),
-        ("active", true, false, false, 5),
-        ("active", true, true, false, 5),
-        ("active", false, true, false, 6),
-        ("active", false, false, false, 0),
-        ("active", false, true, true, 6),
+    let object = [55_u8; 16];
+    let sync = || Some(Effect::SyncFlatAbsence);
+    let remove = || Some(Effect::RemoveFlat { object });
+    for (state, named, intent, stale, terminal) in [
+        ("pending", false, false, false, sync()),
+        ("identified", false, false, false, sync()),
+        ("linking", false, false, false, sync()),
+        ("linking", false, true, false, sync()),
+        ("linking", true, true, false, remove()),
+        ("active", true, false, false, remove()),
+        ("active", true, true, false, remove()),
+        ("active", false, true, false, sync()),
+        ("active", false, false, false, None),
+        ("active", false, true, true, sync()),
     ] {
-        let allowed = terminal_verb != 0 && !stale;
+        let allowed = terminal.is_some() && !stale;
         let dir = private_temp();
         let fixture = Fixture::new();
         let stock = Setup::open()?;
@@ -330,7 +348,6 @@ fn reopened_private_flat_claims_use_only_the_recovery_verb_before_normal_bootstr
         a.enrollment.boot = fixture.enrollment.boot;
         a.allocation = None;
         let scope = a.scope;
-        let object = [55_u8; 16];
         let preparation = PreparationPin {
             id: [71; 16],
             nonce: [72; 32],
@@ -440,6 +457,22 @@ fn reopened_private_flat_claims_use_only_the_recovery_verb_before_normal_bootstr
                 }));
                 change
             }),
+            before_unassigned_start: Some(Box::new({
+                let store = store.clone();
+                move || {
+                    assert!(allowed, "normal startup before eligible cleanup");
+                    store.read_only(|db| {
+                        assert_eq!(ledger::reservation(db, record.id)?.unwrap().phase, Phase::Disposed);
+                        assert_eq!(crate::store::vm::disk_bytes(db)?, Some(4096));
+                        assert_eq!(crate::store::vm::count(
+                            db,
+                            "SELECT count(*) FROM linux_test_disposal_v1 WHERE operation=?1",
+                            [record.operation],
+                        )?, 1);
+                        Ok(())
+                    })
+                }
+            })),
             starts: Cell::default(),
         };
         let published = PublishedWriter::default();
@@ -461,18 +494,16 @@ fn reopened_private_flat_claims_use_only_the_recovery_verb_before_normal_bootstr
             "{state}, named={named}, intent={intent}: {:?}",
             opened.err()
         );
-        let effects = manager.media.lock().unwrap().effects.clone();
+        let effects = std::mem::take(&mut manager.media.lock().unwrap().effects);
+        let expected: Vec<_> = std::iter::once(Effect::InspectFlat)
+            .chain(terminal)
+            .collect();
+        assert_eq!(effects, expected);
         if allowed {
             assert!(published.get().is_ok());
-            assert_eq!(effects, [4, terminal_verb]);
             service.slot.retire(|link| manager.drain(link, by))?;
         } else {
             assert!(published.get().is_err());
-            if stale {
-                assert_eq!(effects, [4, terminal_verb]);
-            } else {
-                assert_eq!(effects, [4]);
-            }
         }
         store.read_only(|db| {
             assert_eq!(
