@@ -22,12 +22,17 @@ TESTS = tuple(PREFIX + name for name in NAMES)
 S6 = "s6_probe_bounded_order_root_cwd_and_deadline"
 L8 = "exec::hierarchy::linux::tests::l8_unprivileged_hardening_zero_changes"
 LIMIT = 2 * 1024 * 1024
-# Leave one minute of the 14-minute workflow timeout for setup and teardown.
-HARNESS_SECONDS = 13 * 60
+# Allow 250s for cold builds, 12s for initial baselines, 470s for mutations,
+# and 110s for the restored baseline, plus 58s of variance.
+# Leave one minute of the 16-minute workflow timeout for setup and teardown.
+HARNESS_SECONDS = 15 * 60
+# Hosted cold library builds hit 180s, and the first S6 run took 46.889s.
+FIRST_LIBRARY_BUILD_SECONDS = 300
+FIRST_S6_BUILD_SECONDS = 90
 INCREMENTAL_TEST_SECONDS = 75
 L8_SECONDS = 15
-FINAL_S6_SECONDS = 20
-FINAL_BASELINE_RESERVE = INCREMENTAL_TEST_SECONDS + L8_SECONDS + FINAL_S6_SECONDS
+S6_SECONDS = 20
+FINAL_BASELINE_RESERVE = INCREMENTAL_TEST_SECONDS + L8_SECONDS + S6_SECONDS
 BINARIES = {"arxd": ("arxd", ("--lib",)),
             "unix_shim": ("arxd::unix_shim", ("--test", "unix_shim"))}
 
@@ -204,14 +209,16 @@ def mutated(root, originals, row):
             raise GuardError("restore_failed")
 
 
-def command(name=None, binary="arxd"):
-    selection = "test(=" + name + ")" if name else " | ".join(
-        "test(=" + n + ")" for n in TESTS)
+def command(name=None, binary="arxd", *, build_only=False):
     if binary not in BINARIES:
         raise GuardError("binary_guard")
     target = BINARIES[binary][1]
-    return ["cargo", "nextest", "run", "--locked", "-p", "arxd", *target, "-E", selection,
-            "--success-output", "immediate", "--no-fail-fast", "--color", "never",
+    args = ["cargo", "nextest", "run", "--locked", "-p", "arxd", *target]
+    if build_only:
+        return [*args, "--no-run", "--color", "never"]
+    selection = "test(=" + name + ")" if name else " | ".join(
+        "test(=" + n + ")" for n in TESTS)
+    return [*args, "-E", selection, "--success-output", "immediate", "--no-fail-fast", "--color", "never",
             "--failure-output", "immediate", "--status-level", "pass",
             "--final-status-level", "none", "--retries", "0", "--no-tests", "fail"]
 
@@ -271,24 +278,32 @@ def execute(root, runner=run_bounded):
     def budget(seconds, reserve=0):
         return min(seconds, deadline - time.monotonic() - reserve)
 
-    def baseline(label, first=False):
+    def baseline(label):
         if fingerprint(root) != before:
             raise GuardError("source_changed")
-        code, output, elapsed = runner(command(), root, budget(180 if first else INCREMENTAL_TEST_SECONDS))
+        code, output, elapsed = runner(command(), root, budget(INCREMENTAL_TEST_SECONDS))
         observed = baseline_result(code, output)
         emit(label + "_library", "passed", seconds=elapsed,
              inherited_nnp=observed["inherited_nnp"], source_sha256=before)
         code, output, elapsed = runner(command(L8), root, budget(L8_SECONDS))
         observed = baseline_result(code, output, (L8,))
         emit(label + "_L8", observed["L8"], seconds=elapsed)
-        code, output, elapsed = runner(command(S6, "unix_shim"), root, budget(60 if first else FINAL_S6_SECONDS))
+        code, output, elapsed = runner(command(S6, "unix_shim"), root, budget(S6_SECONDS))
         baseline_result(code, output, (S6,), "unix_shim")
         if fingerprint(root) != before:
             raise GuardError("source_changed")
         emit(label + "_S6_NNP_fenced", "passed", seconds=elapsed, source_sha256=before)
 
+    built = False
     try:
-        baseline("baseline_before", True)
+        # Compile both pinned targets before starting the baseline test clocks.
+        for binary, cap in (("arxd", FIRST_LIBRARY_BUILD_SECONDS), ("unix_shim", FIRST_S6_BUILD_SECONDS)):
+            code, _, elapsed = runner(command(binary=binary, build_only=True), root, budget(cap))
+            if code != 0:
+                raise GuardError("build_failed")
+            emit("build_before_" + binary, "built", seconds=elapsed)
+        built = True
+        baseline("baseline_before")
         for row in rows:
             if row["blocker"]:
                 emit(row["mutation"], "blocked", reason="fixture_gap_nnp_self_skip")
@@ -317,7 +332,8 @@ def execute(root, runner=run_bounded):
         if after != before:
             raise GuardError("restore_failed")
         emit("restored_sources", "restored", sha256=after)
-        baseline("baseline_after")
+        if built:
+            baseline("baseline_after")
     return 0 if outcome == "complete" else 1
 
 
