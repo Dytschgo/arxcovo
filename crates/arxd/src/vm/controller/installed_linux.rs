@@ -983,8 +983,20 @@ impl<C: Clock> VmController<C> {
         now_ms: i64,
     ) -> Result<()> {
         self.store.transact(|db| {
-            let vm = installed_linux::load_scoped_vm(db, scope, claim.vm)?
-                .ok_or_else(|| anyhow::anyhow!("expiry VM has no installed origin in scope"))?;
+            let Some(vm) = installed_linux::load_scoped_vm(db, scope, claim.vm)? else {
+                // Storage custody may have committed the exact disposal,
+                // cleanup activity and scoped tombstone before the reply.
+                ensure!(
+                    installed_linux::storage_expiry_receipt(
+                        db,
+                        scope,
+                        claim.vm,
+                        claim.activity_id
+                    )?,
+                    "expiry VM has no installed origin in scope"
+                );
+                return installed_linux::complete_expiry_outbox(db, scope, claim.vm);
+            };
             let (create_op, claim_scope) = (vm.create_operation, vm.claim_scope);
             let owns: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM vm_instances WHERE id=?1 AND principal=?2
@@ -1025,14 +1037,7 @@ impl<C: Clock> VmController<C> {
                 ensure!(!ambiguous, "expiry retains ambiguous allocation work");
                 store::record_expired_scoped(db, claim, scope, now_ms)?;
             }
-            db.execute(
-                "UPDATE installed_linux_outbox SET state='settled', boot_intent=NULL
-                 WHERE vm_id=?1 AND enrollment_id=?2 AND owner_id=?3
-                   AND state IN ('pending','dispatched')",
-                params![claim.vm, scope.enrollment_id, scope.owner_id],
-            )?;
-            installed_linux::prune_outbox(db, scope.enrollment_id, scope.owner_id)?;
-            Ok(())
+            installed_linux::complete_expiry_outbox(db, scope, claim.vm)
         })
     }
 

@@ -214,6 +214,26 @@ pub(super) fn drive(
     r
 }
 
+pub(in crate::vm) fn close_unlaunched(
+    ledger: &GuestLedger<'_>,
+    auth: &LedgerAuthority,
+    attempt: AttemptRecord,
+    terminal: Option<Disposition>,
+) {
+    let route = Route::Graceful;
+    let stopping = tr(ledger, auth, &attempt, T::StopIntent(route)).unwrap();
+    let closed = tr(
+        ledger,
+        auth,
+        &stopping,
+        mc(route, ClosureEvidence::NEVER_PLACED, &stopping, auth),
+    )
+    .unwrap();
+    if let Some(terminal) = terminal {
+        tr(ledger, auth, &closed, T::SettleRuntime(terminal)).unwrap();
+    }
+}
+
 pub(in crate::vm) fn to_running(birth: Id) -> Vec<T> {
     vec![
         T::LeafConfigured,

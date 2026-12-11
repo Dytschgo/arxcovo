@@ -23,7 +23,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::Read};
+use std::{fs::File, io::Read, sync::Arc};
 
 /// Owner RAM reserve kept outside every TEST admission.
 const OWNER_RESERVE_RAM: u64 = 16 << 30;
@@ -93,7 +93,7 @@ fn sealed_golden(
 /// Deployment facts of one authenticated stage generation and its held storage.
 pub(crate) struct StagedDeployment {
     stage: PrivateStage,
-    storage: InstalledStorageCustody,
+    storage: Arc<InstalledStorageCustody>,
     layout: Layout,
 }
 
@@ -106,12 +106,12 @@ impl StagedDeployment {
         layout.config().parent().context("config parent")?;
         Ok(Self {
             stage,
-            storage,
+            storage: Arc::new(storage),
             layout: layout.clone(),
         })
     }
 
-    pub(super) fn custody(&self) -> &InstalledStorageCustody {
+    pub(super) fn custody(&self) -> &Arc<InstalledStorageCustody> {
         &self.storage
     }
 

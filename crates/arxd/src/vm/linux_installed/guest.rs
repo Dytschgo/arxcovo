@@ -172,7 +172,7 @@ pub(crate) struct ActorBackendProxy {
     rpc: Arc<dyn ActorRpc>,
     issuer: Arc<dyn GrantIssuer>,
     journal: std::sync::OnceLock<(Arc<dyn JournalServer>, Arc<dyn LedgerView>)>,
-    storage: Option<Arc<dyn StorageSettlement>>,
+    storage: std::sync::OnceLock<Arc<dyn StorageSettlement>>,
     clock: Arc<PairedClock>,
     live: Arc<Mutex<HashMap<BootIdentity, watch::Sender<()>>>>,
 }
@@ -190,7 +190,7 @@ impl ActorBackendProxy {
     ) -> Self {
         Self {
             journal: journal.into(),
-            storage: Some(storage),
+            storage: storage.into(),
             ..Self::pre_route(rpc, issuer, clock)
         }
     }
@@ -205,7 +205,7 @@ impl ActorBackendProxy {
             rpc,
             issuer,
             journal: std::sync::OnceLock::new(),
-            storage: None,
+            storage: std::sync::OnceLock::new(),
             clock,
             live: Arc::default(),
         }
@@ -220,8 +220,14 @@ impl ActorBackendProxy {
             .map_err(|_| anyhow::anyhow!("route journal already bound"))
     }
 
+    pub(crate) fn bind_storage(&self, storage: Arc<dyn StorageSettlement>) -> anyhow::Result<()> {
+        self.storage
+            .set(storage)
+            .map_err(|_| anyhow::anyhow!("storage settlement already bound"))
+    }
+
     pub(crate) fn custody_bound(&self) -> bool {
-        self.journal.get().is_some() && self.storage.is_some()
+        self.journal.get().is_some() && self.storage.get().is_some()
     }
 
     /// Release evidence for `boot`, minted only from the service ledger's closed record.
@@ -233,7 +239,7 @@ impl ActorBackendProxy {
     }
 
     async fn call(&self, call: GuestCall, scope: Scope, timeout: Duration) -> Option<GuestReply> {
-        self.storage.as_ref()?;
+        self.storage.get()?;
         let rpc = Arc::clone(&self.rpc);
         let journal = Arc::clone(&self.journal.get()?.0);
         let body = serde_json::to_vec(&call).ok()?;
@@ -261,7 +267,7 @@ impl ActorBackendProxy {
         by: TokioInstant,
         kind: u8,
     ) -> Option<Vec<u8>> {
-        self.storage.as_ref()?;
+        self.storage.get()?;
         self.journal.get()?;
         let now = self.clock.sample().ok()?.release().monotonic_ms;
         let deadline_ms = now.checked_add(budget(by))?;
@@ -477,7 +483,7 @@ impl LiveBackendPort for ActorBackendProxy {
             };
             let (gone, settled) = self
                 .storage
-                .as_ref()
+                .get()
                 .map_or((false, false), |s| s.settled(&offline));
             StorageRelease::verified(vm, gone, settled)
         })

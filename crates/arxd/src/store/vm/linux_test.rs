@@ -26,6 +26,14 @@ pub(crate) use settlement::{
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) use settlement::{disposal_owner, settle_released_scoped};
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) use settlement::live_release_owner;
+
 pub(super) const MIGRATE_V19: &str = "
     CREATE TABLE linux_test_writer_v1 (
         singleton INTEGER PRIMARY KEY CHECK (singleton=1),
@@ -127,6 +135,69 @@ pub(super) const MIGRATE_V19: &str = "
 pub(super) const MIGRATE_V21: &str = "
     ALTER TABLE linux_test_allocation_v1 ADD COLUMN flat_cleanup_owner INTEGER
         CHECK (flat_cleanup_owner>0);";
+
+pub(super) const MIGRATE_V23: &str = "
+    CREATE TABLE linux_test_grant_v1 (
+        lease BLOB PRIMARY KEY CHECK (length(lease)=16 AND lease<>zeroblob(16)),
+        generation INTEGER NOT NULL CHECK (generation>0),
+        -- Assignment.enrollment: EnrollmentPin, one column per field.
+        pin_binding BLOB NOT NULL CHECK (length(pin_binding)=32 AND pin_binding<>zeroblob(32)),
+        journal BLOB NOT NULL CHECK (length(journal)=32 AND journal<>zeroblob(32)),
+        pin_issuer BLOB NOT NULL CHECK (length(pin_issuer)=16 AND pin_issuer<>zeroblob(16)),
+        pin_invocation BLOB NOT NULL CHECK (length(pin_invocation)=16 AND pin_invocation<>zeroblob(16)),
+        pin_boot BLOB NOT NULL CHECK (length(pin_boot)=16 AND pin_boot<>zeroblob(16)),
+        ws_mount INTEGER NOT NULL CHECK (ws_mount>0),
+        ws_major INTEGER NOT NULL CHECK (ws_major>=0),
+        ws_minor INTEGER NOT NULL CHECK (ws_minor>=0),
+        ws_inode INTEGER NOT NULL CHECK (ws_inode>0),
+        outer_mount INTEGER NOT NULL CHECK (outer_mount>0),
+        outer_major INTEGER NOT NULL CHECK (outer_major>=0),
+        outer_minor INTEGER NOT NULL CHECK (outer_minor>=0),
+        outer_inode INTEGER NOT NULL CHECK (outer_inode>0),
+        outer_fsid BLOB NOT NULL CHECK (length(outer_fsid)=16 AND outer_fsid<>zeroblob(16)),
+        metadata_profile INTEGER NOT NULL CHECK (metadata_profile<>0),
+        ext4_uuid BLOB NOT NULL CHECK (length(ext4_uuid)=16 AND ext4_uuid<>zeroblob(16)),
+        ws_incarnation BLOB NOT NULL CHECK (length(ws_incarnation)=16 AND ws_incarnation<>zeroblob(16)),
+        pin_owner INTEGER NOT NULL CHECK (pin_owner BETWEEN 1000 AND 4294967294),
+        pin_primary_gid INTEGER NOT NULL CHECK (pin_primary_gid BETWEEN 1 AND 4294967294),
+        -- Assignment.scope is an immutable snapshot, including before the first claim.
+        scope_id BLOB NOT NULL CHECK (length(scope_id)=16 AND scope_id<>zeroblob(16)),
+        scope_gid INTEGER NOT NULL CHECK (scope_gid BETWEEN 1 AND 4294967294 AND scope_gid<>pin_primary_gid),
+        scope_anchor BLOB NOT NULL CHECK (length(scope_anchor)=16 AND scope_anchor<>zeroblob(16)),
+        scope_baseline_objects INTEGER NOT NULL CHECK (scope_baseline_objects>0),
+        scope_baseline_bytes INTEGER NOT NULL CHECK (scope_baseline_bytes>=0),
+        -- Assignment.allocation: Option<Allocation>, all NULL or all set.
+        alloc_operation BLOB CHECK (alloc_operation IS NULL OR (length(alloc_operation)=16 AND alloc_operation<>zeroblob(16))),
+        alloc_generation BLOB CHECK (alloc_generation IS NULL OR (length(alloc_generation)=16 AND alloc_generation<>zeroblob(16))),
+        alloc_activity INTEGER CHECK (alloc_activity IS NULL OR alloc_activity>0),
+        alloc_vars BLOB CHECK (alloc_vars IS NULL OR (length(alloc_vars)=16 AND alloc_vars<>zeroblob(16))),
+        alloc_key BLOB CHECK (alloc_key IS NULL OR (length(alloc_key)=16 AND alloc_key<>zeroblob(16) AND alloc_key<>alloc_vars)),
+        -- The WriterEpoch.number that bind() checked; NULL for a lease granted
+        -- with its allocation already set (it is never bound).
+        bound_writer_epoch INTEGER CHECK (bound_writer_epoch IS NULL OR bound_writer_epoch>0),
+        -- Assignment.limits: QuotaLimits.
+        limit_objects INTEGER NOT NULL CHECK (limit_objects>0),
+        limit_bytes INTEGER NOT NULL CHECK (limit_bytes>0),
+        -- GrantFacts, matching GrantFacts::require (lease.rs:56-75).
+        unlinked_bytes INTEGER NOT NULL CHECK (unlinked_bytes>=0),
+        reserved_bytes INTEGER NOT NULL CHECK (reserved_bytes>=0),
+        live_inodes INTEGER NOT NULL CHECK (live_inodes>0),
+        peak_live_objects INTEGER NOT NULL CHECK (peak_live_objects>0),
+        peak_charged_bytes INTEGER NOT NULL CHECK (peak_charged_bytes>0),
+        legacy_mount_workspace INTEGER NOT NULL CHECK (legacy_mount_workspace>0),
+        legacy_mount_outer INTEGER NOT NULL CHECK (legacy_mount_outer>0 AND legacy_mount_outer<>legacy_mount_workspace),
+        backing BLOB NOT NULL CHECK (length(backing)=16 AND backing<>zeroblob(16)),
+        CHECK ((alloc_operation IS NULL) = (alloc_generation IS NULL)
+           AND (alloc_operation IS NULL) = (alloc_activity IS NULL)
+           AND (alloc_operation IS NULL) = (alloc_vars IS NULL)
+           AND (alloc_operation IS NULL) = (alloc_key IS NULL)),
+        CHECK (bound_writer_epoch IS NULL OR alloc_operation IS NOT NULL),
+        UNIQUE (journal, generation)
+    ) STRICT, WITHOUT ROWID;
+";
+
+#[cfg(test)]
+pub(crate) const DROP_V23: &str = "DROP TABLE linux_test_grant_v1;";
 
 #[cfg(test)]
 pub(crate) const DROP_V19: &str = "

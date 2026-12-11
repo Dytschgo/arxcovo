@@ -5,7 +5,10 @@
 use super::{PeerEnrollment, WriterManager, WriterOffer, effect_wire::Activation, peer, wire};
 use crate::vm::{
     Id,
-    linux_storage::{clone::writer::ClaimScope, native::installed::UNCONFIRMED},
+    linux_storage::{
+        clone::writer::{Allocation, ClaimScope},
+        native::installed::UNCONFIRMED,
+    },
 };
 use anyhow::{Result, ensure};
 use rustix::{
@@ -110,6 +113,13 @@ pub(super) enum Request {
         supervisor: Id,
         helper: Id,
         scope: Id,
+    },
+    Prepare {
+        supervisor: Id,
+        helper: Id,
+        scope: Id,
+        activation: Activation,
+        allocation: Option<Allocation>,
     },
     Bind {
         supervisor: Id,
@@ -267,6 +277,33 @@ impl ManagerPort {
         result
     }
 
+    pub(super) fn prepare(
+        &self,
+        scope: Id,
+        helper: Id,
+        activation: Activation,
+        allocation: Option<Allocation>,
+        by: Instant,
+    ) -> Result<super::resource::Prepared> {
+        activation.validate()?;
+        let request = Request::Prepare {
+            supervisor: self.invocation,
+            helper,
+            scope,
+            activation,
+            allocation,
+        };
+        let (reply, []): (super::resource::Prepared, _) = self.call(&request, by)?;
+        ensure!(
+            reply
+                .ticket
+                .matches(self.invocation, helper, scope, activation)
+                && reply.allocation == allocation,
+            UNCONFIRMED
+        );
+        Ok(reply)
+    }
+
     pub(super) fn bind(
         &self,
         scope: Id,
@@ -275,7 +312,6 @@ impl ManagerPort {
         by: Instant,
     ) -> Result<()> {
         activation.validate()?;
-        ensure!(activation.previous_boot.is_none(), UNCONFIRMED);
         let request = Request::Bind {
             supervisor: self.invocation,
             helper,
