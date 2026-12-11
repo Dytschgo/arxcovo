@@ -148,6 +148,7 @@ async fn clock_failure_waits_for_admitted_checkpoint_before_closing_release() {
             );
             std::thread::yield_now();
         }
+        assert!(runtime.controller.installed_admission_fenced());
         assert!(!runtime.release.is_closed());
         drop(guard);
         failure.join().unwrap();

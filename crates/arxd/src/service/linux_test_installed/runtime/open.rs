@@ -64,12 +64,12 @@ impl InstalledTestRuntime {
             let grants = Arc::downgrade(&release.grants);
             let release = Arc::downgrade(&release);
             clock.on_failure(Box::new(move || {
+                fence();
                 // Sampling can already hold release state and the selection writer.
                 // Only the registry leaf may block here. Its guard uses no paired clock.
                 if let Some(grants) = grants.upgrade() {
                     grants.close();
                 }
-                fence();
                 if let Some(release) = release.upgrade() {
                     release.close_immediately();
                 }
