@@ -607,7 +607,7 @@ datagram pair have separate endpoints and protocols.
   Persist the new grant's `alloc_*` fields at acquisition. Neither acquire
   nor the over-budget refusal inserts a scope or allocation row. The first
   successful in-budget `writer.plan` records the scope and allocation
-  (`vm/linux_storage/writer.rs:391-406`) and marks the reservation as having
+  (`vm/linux_storage/writer.rs:290-344`) and marks the reservation as having
   entered storage in that transaction. Only the original live probe may
   reacquire after its deliberate interruption, on the same held claim and scope.
 
@@ -630,8 +630,14 @@ run. Fence the job and lease and drain outstanding work before cleanup.
   identity and pin removal intent where required, or use the permitted absence branch. Require
   parent sync, fresh absence, independent zero bytes and zero live objects
   above baseline, the canonical disposal receipt and a successful cleanup activity.
-- **After settlement**, if terminal acknowledgment was lost, verify the existing receipt and
-  activity and complete the terminal record with zero additional storage effects.
+- **After settlement**, verify the canonical receipt through its original
+  operation and scope joins, and verify the designated cleanup activity
+  succeeded. The private reservation pins that evidence against audit and
+  operation pruning before settlement clears the hold or finishes the activity.
+  The pin applies even to pruning inside `finish` and after the operation retry
+  window expires. Keep it until the private terminal record commits the
+  verified receipt tuple and cleanup outcome. If that write was interrupted,
+  verify the pinned rows on reopen and finish it with zero further storage effects.
 
 P1 may use a fresh authenticated compatible stage for cleanup after it
 rechecks the old journal and anchor. Until required custody and evidence are
@@ -641,6 +647,17 @@ old work. It never reruns either producer or fabricates an LH receipt.
 **P1 bootstrap session.** After the store binds, the custody thread:
 
 1. Open the guest ledger table and bind the service-side custody journal.
+   On reopen, read the private reservation before selecting a normal writer.
+   An incomplete Qualification reservation blocks normal grant publication
+   and TEST admission. Apply the pre-plan or already-settled rule above when
+   applicable. For a held claim, match its full tuple to the reservation
+   under admission exclusion and recheck the authenticated stage, journal
+   and anchor. On the same boot, fence and drain the predecessor, then use a
+   cleanup-only session pinned to that claim for ordinary flat recovery with
+   the Staging owner. Across boots use the flat branch in step 2. In either
+   case drain the cleanup session, retire its lease and verify the durable
+   terminal record before step 3. At that point this reservation ceases to
+   block TEST. Normal bootstrap and the remaining TEST gates still apply.
 2. If the stored boot differs and an allocation is held, keep normal dispatch
    closed. Pin its journal, predecessor writer binding/epoch and boot ID,
    exact allocation (including generation), scope and held anchor. Authenticate
@@ -1896,13 +1913,37 @@ Step 3c-3 also requires these checks for the 2026-12-11 amendment:
   never-materialized, flat cleanup and terminal replay outcomes above,
   including missing compatible custody. Each charge is discharged at most
   once. Reopen neither repeats qualification nor supplies missing receipts.
+- **Terminal write interrupted.** Fill the audit window with cleanup-linked
+  activities before settling. Interrupt after the receipt and cleanup success
+  commit but before the private terminal write. Run audit pruning and trigger
+  operation pruning past the retry window, then reopen. Verify the receipt
+  still joins to its operation and scope, the successful activity survives,
+  and the exact terminal record commits without another effect or discharge.
+- **P1 cleanup on reopen.** Close and open after the first plan on the same
+  boot and across boots. Initially withhold a compatible authenticated stage,
+  then supply it. Assert no normal grant or TEST admission during refusal,
+  flat cleanup or a pending terminal write. Verify cleanup of the exact
+  claim, a durable terminal record and lease drainage. With all other gates
+  satisfied, assert normal bootstrap and TEST admission then proceed. Count
+  zero producer calls and zero newly supplied LH receipts during recovery.
+- **Admission authority.** Try to reserve with only a transaction ID, stage
+  contents or a spent-nonce readback. With a genuine capability, vary the
+  stage pins, preparation pins, invocation, boot and selection incarnation
+  one at a time, then expire each deadline independently. Each case refuses
+  with zero VM reservations and zero charge. Fail LH-02 after a confirmed
+  spend and assert the preparation stays spent with zero VM reservations or charge.
+- **Admission lock order.** While the new reservation path waits for VmStore,
+  acquire the release DB lock independently. Verify every helper and observer
+  call on that path runs outside a store transaction.
 - **Isolation.** Exercise duplicates and collisions, wrong scope or keys,
   concurrent revocation or activation, and timeout with a delayed worker.
   Check every excluded consumer in the V24 clause, including generic
   recovery on reopen, against the private rows. Ambiguity retains the charge.
-- **Scope reuse.** After successful cleanup, a fresh preparation on the same
-  historical scope refuses before VM admission. Assert no new reservation
-  or charge and verify the original scope, disposition and receipt still match.
+- **Scope reuse.** After successful cleanup, try a fresh preparation on the
+  historical scope. Also try two fresh scope IDs in the same journal, one
+  reusing only the historical GID and one reusing only the historical anchor.
+  Each refuses before VM admission. Assert no new reservation or charge and
+  verify the original scope, disposition and receipt still match.
 
 Step 3c-1 requires prior-boot fixtures through P1 before normal bootstrap:
 
