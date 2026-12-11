@@ -177,19 +177,22 @@ impl Recovery {
         boot: Id,
         target: Target,
     ) -> Result<Option<Self>> {
-        let Some(allocation) = target.allocation else {
-            return Ok(None);
-        };
-        let (predecessor, binding, epoch): (Id, [u8; 32], i64) = writer(db, journal)?;
-        if predecessor == boot {
+        if target.allocation.is_none() {
             return Ok(None);
         }
+        let current = Self::held(db, journal, target)?;
+        Ok((current.boot != boot).then_some(current))
+    }
+
+    pub(super) fn held(db: &Connection, journal: [u8; 32], target: Target) -> Result<Self> {
+        let allocation = target.allocation.ok_or(UNCONFIRMED)?;
+        let (predecessor, binding, epoch): (Id, [u8; 32], i64) = writer(db, journal)?;
         let held = load_claim(db, allocation, journal)?;
         ensure!(
             held.scope == target.scope && predecessor != [0; 16] && epoch > 0,
             UNCONFIRMED
         );
-        Ok(Some(Self {
+        Ok(Self {
             boot: predecessor,
             binding,
             epoch,
@@ -199,7 +202,7 @@ impl Recovery {
             layout: Layout::read(&held.state)?,
             identity: held.identity.map(|object| object.0),
             intent: held.intent,
-        }))
+        })
     }
 
     pub(in crate::vm::linux_storage) fn check(&self, db: &Connection) -> Result<()> {

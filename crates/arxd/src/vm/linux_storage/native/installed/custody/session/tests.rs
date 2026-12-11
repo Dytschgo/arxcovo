@@ -9,6 +9,7 @@ use crate::vm::linux_storage::{
 
 mod composed;
 pub(super) mod p1;
+mod settlement;
 
 #[test]
 fn gated_acquire_preserves_epoch_for_every_open_phase_including_quarantine() {

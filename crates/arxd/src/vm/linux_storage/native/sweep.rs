@@ -153,16 +153,27 @@ pub(in crate::vm::linux_storage) fn select(
 /// prepared claim only through its `PreparationSession` release fence and
 /// the checkpointed preparation recovery. The tombstone follows the
 /// canonical disposal receipt.
-pub(in crate::vm::linux_storage) fn sweep<G: PreparedStorage>(
+pub(in crate::vm::linux_storage) trait SweepStorage {
+    fn journal(&self) -> [u8; 32];
+    fn admit(&self, target: &Candidate, owner: ReleaseOwner) -> anyhow::Result<bool>;
+    fn release(
+        &mut self,
+        target: &Candidate,
+        preparation_root: &Path,
+        now: i64,
+    ) -> Result<(), Halt>;
+    fn has_receipt(&self, allocation: Allocation) -> anyhow::Result<bool>;
+}
+
+pub(in crate::vm::linux_storage) fn sweep(
     request: &CleanupRequest,
     ledger: &dyn CleanupLedger,
-    writer: &mut StorageWriter<'_, G>,
+    writer: &mut impl SweepStorage,
     preparation_root: &Path,
     now: i64,
 ) -> Result<Outcome, Halt> {
     request.check().map_err(|_| Halt::Refused)?;
-    let journal = writer.enrollment.journal_binding();
-    if request.journal != journal {
+    if request.journal != writer.journal() {
         return Err(Halt::Refused);
     }
     let rows = ledger
@@ -175,13 +186,13 @@ pub(in crate::vm::linux_storage) fn sweep<G: PreparedStorage>(
         return Ok(Outcome::AlreadySettled);
     }
     let allocation = target.allocation;
-    if !admit(writer, &target, request.owner).map_err(|_| Halt::Refused)? {
-        release(writer, target.layout, allocation, preparation_root, now)?;
+    if !writer
+        .admit(&target, request.owner)
+        .map_err(|_| Halt::Refused)?
+    {
+        writer.release(&target, preparation_root, now)?;
     }
-    let settled = writer
-        .store
-        .read_only(|db| receipt(db, allocation, journal))
-        .map_err(|_| Halt::Retained)?;
+    let settled = writer.has_receipt(allocation).map_err(|_| Halt::Retained)?;
     if !settled {
         return Err(Halt::Retained);
     }
@@ -192,6 +203,36 @@ pub(in crate::vm::linux_storage) fn sweep<G: PreparedStorage>(
         return Err(Halt::Retained);
     }
     Ok(Outcome::Settled(activity))
+}
+
+impl<G: PreparedStorage> SweepStorage for StorageWriter<'_, G> {
+    fn journal(&self) -> [u8; 32] {
+        self.enrollment.journal_binding()
+    }
+
+    fn admit(&self, target: &Candidate, owner: ReleaseOwner) -> anyhow::Result<bool> {
+        admit(self, target, owner)
+    }
+
+    fn release(
+        &mut self,
+        target: &Candidate,
+        preparation_root: &Path,
+        now: i64,
+    ) -> Result<(), Halt> {
+        release(
+            self,
+            target.layout,
+            target.allocation,
+            preparation_root,
+            now,
+        )
+    }
+
+    fn has_receipt(&self, allocation: Allocation) -> anyhow::Result<bool> {
+        self.store
+            .read_only(|db| receipt(db, allocation, self.journal()))
+    }
 }
 
 /// Check the selected row against the writer's own journal before any

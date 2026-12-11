@@ -58,6 +58,66 @@ pub(crate) fn finish_prepared(
     require_headroom(db)
 }
 
+const STOP_OWNER: &str = "SELECT o.activity_id FROM vm_instances v
+    JOIN vm_operations o ON o.vm=v.id
+    JOIN activity r ON r.id=o.activity_id AND r.vm=v.id
+    WHERE v.id=?1 AND v.state=2 AND v.cleanup_id IS NULL
+      AND o.principal=v.principal AND o.action=4 AND o.status=0
+      AND r.action=4 AND r.status=0";
+const RECOVERY_OWNER: &str = "SELECT v.cleanup_id FROM vm_instances v
+    JOIN activity r ON r.id=v.cleanup_id AND r.vm=v.id
+    WHERE v.id=?1 AND v.state=3 AND v.cleanup_route IS NULL
+      AND r.action=10 AND r.status=0";
+
+/// Return only the unique pending Stop or Recovery recipient accepted by release_boot.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(crate) fn live_release_owner(
+    db: &Connection,
+    operation: Id,
+    scope: Id,
+    boot: super::BootEpoch,
+) -> Result<Option<ReleaseOwner>> {
+    use rusqlite::OptionalExtension;
+
+    let Some(vm): Option<Id> = db
+        .query_row(
+            "SELECT a.vm FROM linux_test_allocation_v1 a
+         JOIN vm_generations g ON g.id=a.held_generation AND g.vm_id=a.vm
+         WHERE a.operation=?1 AND a.scope_id=?2 AND a.state='prepared'
+           AND a.recovering=0 AND g.active=1",
+            params![operation, scope],
+            |r| r.get(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let mut stops = db.prepare(&format!("{STOP_OWNER} LIMIT 2"))?;
+    let mut rows = stops.query([vm])?;
+    if let Some(row) = rows.next()? {
+        let activity = row.get(0)?;
+        ensure!(rows.next()?.is_none(), "Linux TEST stop owner is ambiguous");
+        return Ok(Some(ReleaseOwner {
+            activity,
+            route: ReleaseRoute::Stop,
+            boot: Some(boot),
+        }));
+    }
+    let recovery = db
+        .query_row(RECOVERY_OWNER, [vm], |r| r.get(0))
+        .optional()?;
+    Ok(recovery.map(|activity| ReleaseOwner {
+        activity,
+        route: ReleaseRoute::Recovery,
+        boot: Some(boot),
+    }))
+}
+
 /// Release one independently verified boot while retaining its prepared media.
 pub(crate) fn release_boot(
     db: &Connection,
@@ -86,11 +146,7 @@ pub(crate) fn release_boot(
             ensure!(
                 count(
                     db,
-                    "SELECT count(*) FROM vm_instances v JOIN vm_operations o ON o.vm=v.id
-                 JOIN activity r ON r.id=o.activity_id AND r.vm=v.id
-                 WHERE v.id=?1 AND v.state=2 AND v.cleanup_id IS NULL AND o.activity_id=?2
-                   AND o.principal=v.principal AND o.action=4 AND o.status=0
-                   AND r.action=4 AND r.status=0",
+                    &format!("SELECT count(*) FROM ({STOP_OWNER}) WHERE activity_id=?2"),
                     params![vm, owner.activity],
                 )? == 1,
                 "Linux TEST stop owner changed"
@@ -103,12 +159,14 @@ pub(crate) fn release_boot(
             );
         }
         ReleaseRoute::Recovery => {
-            ensure!(count(db,
-                "SELECT count(*) FROM vm_instances v JOIN activity r ON r.id=v.cleanup_id AND r.vm=v.id
-                 WHERE v.id=?1 AND v.state=3 AND v.cleanup_id=?2 AND v.cleanup_route IS NULL
-                   AND r.action=10 AND r.status=0",
-                params![vm, owner.activity],
-            )? == 1, "Linux TEST recovery owner changed");
+            ensure!(
+                count(
+                    db,
+                    &format!("SELECT count(*) FROM ({RECOVERY_OWNER}) WHERE cleanup_id=?2"),
+                    params![vm, owner.activity],
+                )? == 1,
+                "Linux TEST recovery owner changed"
+            );
             record_release(db, scope, boot, owner.activity)?;
             interrupt_pending(db, vm, now, true)?;
             ensure!(

@@ -79,7 +79,7 @@ pub(crate) use recovery::{
 };
 
 // The acceptance ledgers read this declaration from the built source.
-const VM_SCHEMA_VERSION: u32 = 22;
+const VM_SCHEMA_VERSION: u32 = 23;
 
 pub(crate) const MAX_CALLER_PENDING: i64 = 8;
 // One cleanup slot per live instance, shared by expiry and recovery. Cleanup

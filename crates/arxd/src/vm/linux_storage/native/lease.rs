@@ -54,7 +54,10 @@ pub(in crate::vm::linux_storage) struct GrantFacts {
 }
 
 impl GrantFacts {
-    fn require(&self, assignment: &Assignment) -> Result<(), Denied> {
+    pub(in crate::vm::linux_storage) fn require(
+        &self,
+        assignment: &Assignment,
+    ) -> Result<(), Denied> {
         let scope = assignment.scope;
         let ceiling = scope.baseline_objects.checked_add(self.peak.live_objects);
         if self.backing == [0; 16]

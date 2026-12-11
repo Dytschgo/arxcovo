@@ -158,6 +158,7 @@ pub(in crate::vm::linux_storage) fn run_interrupted_recovery(
         manager: &manager,
         slot: SessionSlot::default(),
         published: &published,
+        installed: None,
     };
     let (ready, started) = mpsc::sync_channel(1);
     let (sender, queue) = mpsc::sync_channel(1);
@@ -477,6 +478,7 @@ fn custody<'a>(
         manager,
         slot: SessionSlot::default(),
         published,
+        installed: None,
     }
 }
 
@@ -485,3 +487,118 @@ fn deadline() -> Instant {
 }
 
 mod transitions;
+
+#[test]
+fn real_grant_acquisition_holds_admission_and_leaves_store_available_to_both_peer_steps()
+-> Result<()> {
+    use super::super::super::journal::tests::candidate;
+    use crate::vm::linux_storage::native::lease::tests::assignment;
+
+    struct ObservedManager<'a> {
+        manager: Manager,
+        store: &'a VmStore,
+        probe_sql: &'a dyn Fn() -> Result<Option<i64>>,
+        assignment: Assignment,
+        prepared: std::cell::Cell<Option<Activation>>,
+    }
+
+    impl SessionManager for ObservedManager<'_> {
+        fn start(
+            &self,
+            selected: Target,
+            recovery: Option<Activation>,
+            by: Instant,
+        ) -> Result<WriterLink> {
+            self.manager.start(selected, recovery, by)
+        }
+
+        fn prepare(
+            &self,
+            _: &WriterLink,
+            selected: Target,
+            active: Activation,
+            _: Instant,
+        ) -> Result<Option<GrantCandidate>> {
+            assert_eq!((self.probe_sql)()?, None);
+            assert_eq!(selected.scope, self.assignment.scope);
+            assert_eq!(selected.allocation, None);
+            self.prepared.set(Some(active));
+            let mut prepared = candidate(self.assignment, 51, active.generation);
+            prepared.pin.lease = active.lease;
+            Ok(Some(prepared))
+        }
+
+        fn bind(&self, link: &WriterLink, active: Activation, by: Instant) -> Result<()> {
+            assert_eq!(self.prepared.get(), Some(active));
+            assert_eq!((self.probe_sql)()?, Some(active.epoch));
+            let records = SupervisorJournal(self.store);
+            assert_eq!(
+                records
+                    .current(StorageTx::open(), active.lease)?
+                    .pin
+                    .generation,
+                active.generation
+            );
+            self.manager.bind(link, active, by)
+        }
+
+        fn drain(&self, link: WriterLink, by: Instant) -> Result<()> {
+            self.manager.drain(link, by)
+        }
+    }
+
+    let f = Fixture::new();
+    let store = f.store();
+    GuestLedger::open_private(store).unwrap();
+    let published = PublishedWriter::default();
+    let mut a = assignment();
+    a.enrollment.binding = f.enrollment.binding();
+    a.enrollment.journal = f.enrollment.journal_binding();
+    a.enrollment.boot = f.enrollment.boot;
+    a.scope = PROBE;
+    std::thread::scope(|threads| {
+        let probe_sql = || -> Result<Option<i64>> {
+            assert!(store.storage_admission().is_err());
+            let (send, receive) = mpsc::sync_channel(1);
+            threads.spawn(move || {
+                let result = store.read_only(|db| {
+                    Ok(db
+                        .query_row("SELECT epoch FROM linux_test_writer_v1", [], |r| r.get(0))
+                        .optional()?)
+                });
+                let _ = send.send(result);
+            });
+            receive.recv_timeout(Duration::from_secs(2))?
+        };
+        let manager = ObservedManager {
+            manager: Manager::default(),
+            store,
+            probe_sql: &probe_sql,
+            assignment: a,
+            prepared: std::cell::Cell::new(None),
+        };
+        let mut service = Custody {
+            probe: PROBE,
+            owner: a.enrollment.owner,
+            store,
+            enrollment: &f.enrollment,
+            manager: &manager,
+            slot: SessionSlot::default(),
+            published: &published,
+            installed: None,
+        };
+        let session = service.bootstrap(None, deadline())?;
+        let active = ActiveProbe {
+            store,
+            session: &session,
+            health: service.slot.current_mut()?.health(),
+        };
+        assert_eq!(active.stamp()?.lease, session.activation.lease);
+        store.transact(|db| {
+            db.execute("UPDATE linux_test_writer_v1 SET epoch=epoch+1", [])?;
+            Ok(())
+        })?;
+        assert!(active.stamp().is_err());
+        service.slot.retire(|link| manager.drain(link, deadline()))
+    })
+}

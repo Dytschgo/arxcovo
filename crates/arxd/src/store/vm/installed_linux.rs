@@ -602,6 +602,46 @@ mod scoped {
 
     /// Prune settled/failed outbox entries STRICTLY within `(enrollment_id, owner_id)`
     /// while preserving all pending/dispatched work and any unreconciled `boot_intent`.
+    pub(crate) fn storage_expiry_receipt(
+        db: &Connection,
+        scope: &InstalledScope,
+        vm: Id,
+        activity: i64,
+    ) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM installed_linux_tombstones t
+                JOIN vm_tombstones x ON x.id=t.vm_id AND x.principal=t.principal
+                  AND x.activity_id=t.cleanup_activity_id
+                JOIN activity a ON a.id=x.activity_id AND a.vm=x.id
+                  AND a.action=7 AND a.status=1 AND a.cleanup_confirmed=1
+                JOIN linux_test_disposal_v1 d ON d.vm=t.vm_id AND d.generation=t.generation
+                  AND d.principal=t.principal
+                JOIN vm_operations o ON o.operation_id=d.operation AND o.vm=d.vm
+                  AND o.activity_id=d.activity_id AND o.principal=d.principal
+                WHERE t.vm_id=?1 AND t.cleanup_activity_id=?2 AND t.enrollment_id=?3
+                  AND t.owner_id=?4 AND t.principal=?5 AND t.template_id=?6 AND t.golden_generation=?7
+            )",
+            params![vm, activity, scope.enrollment_id, scope.owner_id, scope.principal,
+                    scope.template_id, scope.golden_generation],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn complete_expiry_outbox(
+        db: &Connection,
+        scope: &InstalledScope,
+        vm: Id,
+    ) -> Result<()> {
+        db.execute(
+            "UPDATE installed_linux_outbox SET state='settled', boot_intent=NULL
+             WHERE vm_id=?1 AND enrollment_id=?2 AND owner_id=?3
+               AND state IN ('pending','dispatched')",
+            params![vm, scope.enrollment_id, scope.owner_id],
+        )?;
+        prune_outbox(db, scope.enrollment_id, scope.owner_id)
+    }
+
     pub(crate) fn prune_outbox(db: &Connection, enrollment_id: Id, owner_id: Id) -> Result<()> {
         db.execute(
             "DELETE FROM installed_linux_outbox
@@ -1507,13 +1547,13 @@ pub(crate) use scoped::{
     EnrollmentInput, HeldWriterEpoch, InstalledScope, InstalledStorageAdmission, OutboxKind,
     OutboxRecord, OutboxState, PreparedCloneCustody, PublishCloneInput, RestartMediaProof,
     ScopedVmRecord, StorageAllocation, StorageScopeCustody, advance_boot_delivery_state,
-    bind_operation, bind_storage_allocation, bind_vm, derive_boot_request, ensure_enrollment,
-    has_prepared_allocation, insert_outbox, list_live_scoped_vms, load_outbox_row, load_scoped_vm,
-    load_vm_storage_meta, pending_outbox, pending_run_outbox_for_pre_recovery,
-    preserve_unconfirmed_preparation, prune_outbox, publish_storage_clone, scoped_expiry_claims,
-    scoped_fresh_admission, scoped_get, scoped_list, scoped_operation,
-    scoped_operation_expiry_needs_clock_advance, scoped_replay, settle_failed_storage_allocation,
-    transition_outbox, update_exact_row,
+    bind_operation, bind_storage_allocation, bind_vm, complete_expiry_outbox, derive_boot_request,
+    ensure_enrollment, has_prepared_allocation, insert_outbox, list_live_scoped_vms,
+    load_outbox_row, load_scoped_vm, load_vm_storage_meta, pending_outbox,
+    pending_run_outbox_for_pre_recovery, preserve_unconfirmed_preparation, prune_outbox,
+    publish_storage_clone, scoped_expiry_claims, scoped_fresh_admission, scoped_get, scoped_list,
+    scoped_operation, scoped_operation_expiry_needs_clock_advance, scoped_replay,
+    settle_failed_storage_allocation, storage_expiry_receipt, transition_outbox, update_exact_row,
 };
 
 #[cfg(test)]
