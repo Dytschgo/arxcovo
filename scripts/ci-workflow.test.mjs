@@ -691,7 +691,8 @@ test('Rust retains every native, Python and package validation with exact comman
           shared-key: windows-deps-v1-\${{ hashFiles('Cargo.lock', 'vendor/libsqlite3-sys-0.35.0/**') }}-rust
           env-vars: ImageOS ImageVersion
           cache-bin: 'false'
-          cache-workspace-crates: 'false'`,
+          cache-workspace-crates: 'false'
+          save-if: \${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}`,
     `uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39
         with:
           tool: cargo-nextest@0.9.151`,
