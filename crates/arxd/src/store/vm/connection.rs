@@ -110,6 +110,9 @@ fn apply_migrations(tx: &rusqlite::Transaction<'_>, version: u32) -> Result<()> 
 }
 
 impl VmStore {
+    #[cfg(test)]
+    pub(crate) const SCHEMA_VERSION: u32 = VM_SCHEMA_VERSION;
+
     #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn initialize_g3(dir: &Path) -> Result<()> {
         // The staging script exclusively creates both empty, ACL-sealed files.

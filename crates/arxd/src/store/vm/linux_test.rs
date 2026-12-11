@@ -4,6 +4,8 @@ use crate::vm::Id;
 use rusqlite::Connection;
 
 pub(crate) mod qualification;
+#[cfg(test)]
+pub(crate) use qualification::DROP_V24;
 pub(super) use qualification::MIGRATE_V24;
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
@@ -201,8 +203,6 @@ pub(super) const MIGRATE_V23: &str = "
 
 #[cfg(test)]
 pub(crate) const DROP_V23: &str = "
-    DROP TABLE IF EXISTS linux_test_qualification_start_v1;
-    DROP TABLE IF EXISTS linux_test_qualification_v1;
     DROP TABLE linux_test_grant_v1;
 ";
 

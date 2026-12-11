@@ -82,6 +82,12 @@ pub(in crate::store::vm) const MIGRATE_V24: &str = "
     ) STRICT, WITHOUT ROWID;
 ";
 
+#[cfg(test)]
+pub(crate) const DROP_V24: &str = "
+    DROP TABLE linux_test_qualification_start_v1;
+    DROP TABLE linux_test_qualification_v1;
+";
+
 /// Read the private marker before any generic reconciliation gets the database.
 /// A missing half of an uncompleted reservation must never be treated as
 /// evidence that the ordinary recovery paths can take over.

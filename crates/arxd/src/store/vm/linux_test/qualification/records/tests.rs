@@ -211,9 +211,8 @@ fn v24_migrates_existing_v23_grants_and_retains_start_outcomes_across_reopen() -
     let store = VmStore::open(dir.path(), NOW)?;
     seed(&store)?;
     store.transact(|db| {
-        db.execute_batch("DROP TABLE linux_test_qualification_start_v1;
-            DROP TABLE linux_test_qualification_v1;
-            PRAGMA user_version=23;")?;
+        db.execute_batch(vm::linux_test::DROP_V24)?;
+        db.pragma_update(None, "user_version", 23)?;
         db.execute_batch("INSERT INTO linux_test_grant_v1 (
             lease,generation,pin_binding,journal,pin_issuer,pin_invocation,pin_boot,
             ws_mount,ws_major,ws_minor,ws_inode,outer_mount,outer_major,outer_minor,outer_inode,
@@ -229,7 +228,10 @@ fn v24_migrates_existing_v23_grants_and_retains_start_outcomes_across_reopen() -
     drop(store);
     let store = VmStore::open(dir.path(), NOW)?;
     let grant: Id = store.read_only(|db| {
-        assert_eq!(vm::count(db, "PRAGMA user_version", [])?, 24);
+        assert_eq!(
+            vm::count(db, "PRAGMA user_version", [])?,
+            i64::from(vm::VM_SCHEMA_VERSION)
+        );
         assert_eq!(
             vm::count(db, "SELECT count(*) FROM linux_test_grant_v1", [])?,
             1

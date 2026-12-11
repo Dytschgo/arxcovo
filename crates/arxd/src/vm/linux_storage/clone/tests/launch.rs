@@ -641,6 +641,7 @@ fn v19_upgrade_preserves_a_prepared_hold_without_inventing_launch_origin() {
         );
         case.store()
             .transact(|db| {
+                db.execute_batch(crate::store::vm::linux_test::DROP_V24)?;
                 db.execute_batch(crate::store::vm::linux_test::DROP_V23)?;
                 db.execute_batch(crate::store::vm::installed_linux::DROP_V22)?;
                 db.execute_batch(crate::store::vm::linux_committed::DROP_V20)?;
@@ -667,7 +668,10 @@ fn v19_upgrade_preserves_a_prepared_hold_without_inventing_launch_origin() {
                 (persistent, staging),
                 (LAUNCH_DISK.persistent().unwrap(), LAUNCH_DISK.staging)
             );
-            assert_eq!(crate::store::vm::count(db, "PRAGMA user_version", [])?, 23);
+            assert_eq!(
+                crate::store::vm::count(db, "PRAGMA user_version", [])?,
+                i64::from(VmStore::SCHEMA_VERSION)
+            );
             assert_eq!(
                 db.query_row(
                     "SELECT flat_cleanup_owner FROM linux_test_allocation_v1",

@@ -17,6 +17,7 @@ fn v14_upgrades_without_inventing_a_namespace_for_legacy_partials() -> Result<()
         )?
         .unwrap();
         compose::settle_backup_failed(db, &intent, "interrupted", true, false, NOW)?;
+        db.execute_batch(linux_test::DROP_V24)?;
         db.execute_batch(crate::store::vm::linux_test::DROP_V23)?;
         db.execute_batch(crate::store::vm::installed_linux::DROP_V22)?;
         db.execute_batch(crate::store::vm::linux_committed::DROP_V20)?;
@@ -1631,6 +1632,7 @@ fn v21_upgrade_is_idempotent_without_inventing_scope_and_keeps_v6_isolated() -> 
 
     // Downgrade to populated v21.
     let db = open_sqlite(&dir.path().join("activity.sqlite3"))?;
+    db.execute_batch(linux_test::DROP_V24)?;
     db.execute_batch(crate::store::vm::linux_test::DROP_V23)?;
     db.execute_batch(crate::store::vm::installed_linux::DROP_V22)?;
     db.pragma_update(None, "user_version", 21)?;
@@ -1678,6 +1680,7 @@ fn v21_upgrade_is_idempotent_without_inventing_scope_and_keeps_v6_isolated() -> 
     let store = VmStore::open(corrupt_dir.path(), NOW)?;
     drop(store);
     let db = open_sqlite(&corrupt_dir.path().join("activity.sqlite3"))?;
+    db.execute_batch(linux_test::DROP_V24)?;
     db.execute_batch(crate::store::vm::linux_test::DROP_V23)?;
     db.execute_batch(crate::store::vm::installed_linux::DROP_V22)?;
     db.execute_batch("CREATE TABLE installed_linux_vms(bad INTEGER);")?;
@@ -1710,6 +1713,7 @@ fn v23_upgrades_v22_and_reopens_with_existing_writer_history() -> Result<()> {
     let writer = ([1_u8; 32], [2_u8; 16], [3_u8; 32], 17_i64);
     let store = VmStore::open(dir.path(), NOW)?;
     store.transact(|db| {
+        db.execute_batch(linux_test::DROP_V24)?;
         db.execute_batch(linux_test::DROP_V23)?;
         db.pragma_update(None, "user_version", 22)?;
         db.execute(
@@ -1761,6 +1765,7 @@ fn v23_failure_rolls_back_the_earlier_migration_in_the_same_upgrade() -> Result<
     let dir = private_temp();
     let store = VmStore::open(dir.path(), NOW)?;
     store.transact(|db| {
+        db.execute_batch(linux_test::DROP_V24)?;
         db.execute_batch(linux_test::DROP_V23)?;
         db.execute_batch(installed_linux::DROP_V22)?;
         db.execute_batch("CREATE TABLE linux_test_grant_v1 (unexpected INTEGER);")?;
