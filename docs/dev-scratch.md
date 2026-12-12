@@ -66,3 +66,11 @@ features and observed counts, removes the temporary build on exit, and stops
 on the first failure. The release daemon is inspected without launching it.
 Privileged entry, exclusion of mutable SQLite extensions, and installed-service
 qualification remain separate checks under [ADR 0101](adr/0101-limited-root-service-handshake.md).
+
+On the public `Dytschgo/arxcovo` repository, the **Linux static SQLite** workflow
+runs when its workflow or staging helper changes on main, or in a same-repository
+PR from `test/linux-static-sqlite-hosted` targeting main. It can also be dispatched
+from main. The job checks out the triggering SHA, stages pinned musl and Linux
+headers and Rust in private runner scratch, and runs the same command above.
+GitHub Actions logs record the phase and elapsed time against a shared 780-second
+budget.
