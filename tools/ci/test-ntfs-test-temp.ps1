@@ -20,6 +20,9 @@ $lists = [Collections.Generic.List[string]]::new()
 
 # Model nextest's unfiltered inventory and each slice, then record both runs.
 function cargo {
+    if ($args -contains '--run-ignored' -or $args -contains '--ignored' -or $args -contains '--include-ignored') {
+        throw 'Expected the ordinary nextest selection'
+    }
     $filter = $args.IndexOf('-E')
     $partition = if ($filter -lt 0) { 'all' }
         elseif ($args[$filter + 1].StartsWith('not (')) { 'scratch' }
@@ -51,7 +54,7 @@ function cargo {
             'hash:2/2|scratch' { 'portable_b' }
             'hash:2/2|ntfs' {
                 if ($inventory -ne 'empty') { 'pin_b' }
-                if ($inventory -eq 'valid') { 'pin_c' }
+                if ($inventory -in 'valid', 'no-ignores', 'invalid-ignores', 'matched-ignore') { 'pin_c' }
                 if ($inventory -eq 'wrong') { 'foreign' }
                 if ($inventory -eq 'overlap') { 'pin_a', 'pin_c' }
                 if ($inventory -eq 'cross-volume') { 'portable_a', 'pin_c' }
@@ -59,8 +62,19 @@ function cargo {
             default { throw "Unexpected slice $slice|$partition" }
         }
         $cases = @{}
-        foreach ($name in $names) { $cases[$name] = @{ 'filter-match' = @{status = 'matches'} } }
-        @{ 'rust-suites' = @{ arxd = @{status = 'listed'; testcases = $cases} } } | ConvertTo-Json -Depth 8
+        foreach ($name in $names) {
+            $cases[$name] = @{ ignored = $false; 'filter-match' = @{status = 'matches'} }
+        }
+        $suites = @{ arxd = @{status = 'listed'; testcases = $cases} }
+        if ($inventory -ne 'no-ignores') {
+            $ignoredCase = @{ ignored = $true; 'filter-match' = @{status = 'mismatch'; reason = 'ignored'} }
+            $cases['cluster::consensus::tls_engine_tests::authenticated_sender_mismatch_and_assumed_founder_control'] = $ignoredCase
+            $cases['fixture_child'] = $ignoredCase
+            $suites['arxd::integration'] = @{status = 'listed'; testcases = @{fixture_child = $ignoredCase}}
+        }
+        if ($inventory -eq 'invalid-ignores') { $cases['pin_a'].Remove('ignored') }
+        if ($inventory -eq 'matched-ignore') { $cases['pin_a'].ignored = $true }
+        @{ 'rust-suites' = $suites } | ConvertTo-Json -Depth 8
     }
     Set-Variable -Name LASTEXITCODE -Value $exitCode -Scope 1
 }
@@ -70,11 +84,11 @@ function Test-Run([string]$ntfsTemp, [int]$scratchCode, [int]$ntfsCode, [string]
     $runs.Clear()
     $lists.Clear()
     try {
-        & $runner -Shard $shard -GetNtfsTestTemp {
-            if ($inventory -ne 'valid') { throw 'Setup ran before the coverage guard' }
+        $output = @(& $runner -Shard $shard -GetNtfsTestTemp {
+            if ($inventory -notin 'valid', 'no-ignores') { throw 'Setup ran before the coverage guard' }
             if (-not $ntfsTemp) { throw 'Windows NTFS test VHDX setup failed' }
             $ntfsTemp
-        } 6>&1
+        } 6>&1)
     } catch {
         if ($expectedError -and $_.Exception.Message -like $expectedError -and $runs.Count -eq 0) { return }
         throw
@@ -89,6 +103,15 @@ function Test-Run([string]$ntfsTemp, [int]$scratchCode, [int]$ntfsCode, [string]
     if ($runs -join ',' -ne $expectedRuns -or $code -ne $expectedExit -or
         $env:TMP -ne $scratchTemp -or $env:TEMP -ne $scratchAlt) {
         throw "Incorrect partition runs, temp paths or exit (runs=$runs, exit=$code)"
+    }
+    $ignoreReport = @($output | Where-Object { $_ -like 'Windows nextest Rust ignores:*' })
+    $expectedIgnores = if ($inventory -eq 'no-ignores') {
+        '0 (sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855)'
+    } else {
+        '3 (sha256 ac554b480f62c8639e8b262392aa37aa46e738150bd717656cd4fd86d7b69b92)'
+    }
+    if ($ignoreReport.Count -ne 1 -or [string]$ignoreReport[0] -cne "Windows nextest Rust ignores: $expectedIgnores") {
+        throw "Incorrect Rust ignore inventory: $ignoreReport"
     }
     if ($expectedExit -eq 0) {
         foreach ($volume in 'scratch', 'ntfs') {
@@ -123,6 +146,9 @@ try {
     Push-Location $root
     Test-Run $scratchTemp 0 0
     Test-Run $imageTemp 0 0 -shard 2
+    Test-Run $imageTemp 0 0 no-ignores
+    Test-Run $imageTemp 0 0 invalid-ignores -expectedError 'Missing or invalid Windows nextest ignore metadata'
+    Test-Run $imageTemp 0 0 matched-ignore -expectedError 'Windows nextest listed an ignored test as runnable by default'
     Test-Run $imageTemp 0 101
     Test-Run $imageTemp 100 0
     Test-Run $imageTemp 100 101

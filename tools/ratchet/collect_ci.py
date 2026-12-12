@@ -40,6 +40,9 @@ COUNT = r"([1-9][0-9]{0,8})"
 WINDOWS_COVERAGE = re.compile(
     rf"Windows nextest coverage: {COUNT} scratch \+ {COUNT} NTFS = {COUNT} runnable tests, no overlaps"
 )
+WINDOWS_RUST_IGNORES = re.compile(
+    r"Windows nextest Rust ignores: (0|[1-9][0-9]{0,8}) \(sha256 ([a-f0-9]{64})\)"
+)
 VOLUME_GUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 WINDOWS_FILESYSTEM = re.compile(
     rf"Windows runner scratch filesystem: (ReFS|NTFS)(?: \(volume {VOLUME_GUID}\))?"
@@ -253,10 +256,12 @@ def gh_job_log(job_id):
 
 
 def windows_skip_report(log):
-    """Read the production skip count and filesystem, or None for pre-report logs."""
+    """Read production skips, filesystem and the advisory Rust ignore inventory."""
     real = False
     after_workspace = job_ended = False
     coverage = filesystem = skipped = None
+    ignored_inventory = None
+    saw_ignored_inventory = False
     partition = None
     completed = []
     for raw in log.splitlines(keepends=True):
@@ -278,6 +283,13 @@ def windows_skip_report(log):
             coverage = tuple(map(int, match.groups()))
             if sum(coverage[:2]) != coverage[2]:
                 raise ValueError("Invalid Windows nextest coverage total")
+        elif line.startswith("Windows nextest Rust ignores:"):
+            match = WINDOWS_RUST_IGNORES.fullmatch(line)
+            if match and coverage is not None and filesystem is None and not saw_ignored_inventory:
+                ignored_inventory = int(match[1]), match[2]
+            else:
+                ignored_inventory = None
+            saw_ignored_inventory = True
         elif line.startswith("Windows runner scratch filesystem:"):
             # The VHDX helper self-test can print probe output after the
             # partition self-test and before the real coverage line.
@@ -311,10 +323,10 @@ def windows_skip_report(log):
     if skipped is not None:
         if skipped != ntfs or completed != [scratch] or partition is not None:
             raise ValueError("Windows nextest skip warning disagrees with the inventory or runs")
-        return skipped, filesystem
+        return skipped, filesystem, ignored_inventory
     if completed != [scratch, ntfs] or partition is not None:
         raise ValueError("Missing completion summaries for both Windows nextest partitions")
-    return 0, filesystem
+    return 0, filesystem, ignored_inventory
 
 
 def timestamp(value):
@@ -440,6 +452,7 @@ def windows_skip_observation(run_id, attempt):
     # A failed-jobs-only rerun can reuse either Windows shard independently.
     eligible = [job for job in jobs["windows"] if 0 < job["run_attempt"] <= attempt]
     reports = []
+    ignored_inventories = set()
     for name in windows_job_names(eligible):
         if name in (WINDOWS_RUST_BUILD, WINDOWS_RUST_CHECKS):
             continue
@@ -450,14 +463,20 @@ def windows_skip_observation(run_id, attempt):
             raise ValueError("No unique completed Windows Rust job for this attempt")
         job = matches[0]
         report = windows_skip_report(gh_job_log(job["id"])) if windows_job_started(job) else None
-        skipped, filesystem = report or (None, None)
+        skipped, filesystem, ignored_inventory = report or (None, None, None)
         reports.append({"job_id": job["id"], "job_attempt": latest, "skipped": skipped, "filesystem": filesystem})
+        ignored_inventories.add(ignored_inventory)
+    # Unlike partition skips, each ignore inventory covers the full build.
+    rust_ignored = None
+    if len(ignored_inventories) == 1 and None not in ignored_inventories:
+        (rust_ignored, _), = ignored_inventories
     if len(reports) == 1:
-        return reports[0]
+        return {**reports[0], "rust_ignored": rust_ignored}
+    observation = {"shards": reports, "rust_ignored": rust_ignored}
     if any(report["skipped"] is None for report in reports):
-        return {"shards": reports, "skipped": None, "filesystem": None}
+        return {**observation, "skipped": None, "filesystem": None}
     filesystem = "ReFS" if any(report["filesystem"] == "ReFS" for report in reports) else "NTFS"
-    return {"shards": reports, "skipped": sum(report["skipped"] for report in reports), "filesystem": filesystem}
+    return {**observation, "skipped": sum(report["skipped"] for report in reports), "filesystem": filesystem}
 
 
 def collect_windows_skips(rows):

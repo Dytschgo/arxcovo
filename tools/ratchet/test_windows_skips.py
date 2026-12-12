@@ -53,6 +53,7 @@ VHDX_REFS = "Windows runner scratch filesystem: ReFS (volume 205c101e-5d1e-43bb-
 VHDX_SETUP = """Windows NTFS VHDX probe: E:\\ filesystem NTFS (volume cbc66956-fa46-447f-a509-0cbb535fc19d)
 Windows NTFS VHDX setup elapsed: 1942 ms
 """
+RUST_IGNORES = f"Windows nextest Rust ignores: 3 (sha256 {'a' * 64})\n"
 VHDX_REFS_LOG = VHDX_SELF_TEST + COVERAGE + VHDX_REFS + VHDX_SETUP + BOTH_PARTITIONS + JOB_END
 VHDX_NTFS_LOG = VHDX_SELF_TEST + COVERAGE + VHDX_REFS.replace("ReFS", "NTFS") + BOTH_PARTITIONS + JOB_END
 JOB_LOG_URL = "https://api.github.com/repos/Dytschgo/arxcovo/actions/jobs/81/logs"
@@ -120,12 +121,24 @@ class WindowsSkipTests(unittest.TestCase):
         for prefix in ("##[warning]", "::warning::"):
             log = mocked + REFS_LOG.replace("##[warning]", prefix)
             log = log.removesuffix(JOB_END) + NEXT_STEP + WARNING + JOB_END
-            self.assertEqual(windows_skip_report(log), (232, "ReFS"))
+            self.assertEqual(windows_skip_report(log), (232, "ReFS", None))
 
     def test_both_partitions_prove_zero_even_on_refs(self):
-        self.assertEqual(windows_skip_report(NTFS_LOG), (0, "NTFS"))
-        self.assertEqual(windows_skip_report(VHDX_NTFS_LOG), (0, "NTFS"))
-        self.assertEqual(windows_skip_report(VHDX_REFS_LOG), (0, "ReFS"))
+        self.assertEqual(windows_skip_report(NTFS_LOG), (0, "NTFS", None))
+        self.assertEqual(windows_skip_report(VHDX_NTFS_LOG), (0, "NTFS", None))
+        self.assertEqual(windows_skip_report(VHDX_REFS_LOG), (0, "ReFS", None))
+
+    def test_parser_reads_only_one_production_ignore_inventory(self):
+        current = VHDX_REFS_LOG.replace(COVERAGE, COVERAGE + RUST_IGNORES)
+        self.assertEqual(windows_skip_report(current), (0, "ReFS", (3, "a" * 64)))
+        for fake in (
+            RUST_IGNORES + VHDX_REFS_LOG,
+            current.replace(RUST_IGNORES, RUST_IGNORES * 2),
+            current.replace(RUST_IGNORES, RUST_IGNORES.replace("3 (", "03 (")),
+            current.replace(RUST_IGNORES, "").replace(JOB_END, NEXT_STEP + RUST_IGNORES + JOB_END),
+        ):
+            with self.subTest(log=fake):
+                self.assertEqual(windows_skip_report(fake), (0, "ReFS", None))
 
     def test_self_test_only_is_not_an_observation(self):
         self.assertIsNone(windows_skip_report(SELF_TEST))
@@ -159,7 +172,7 @@ class WindowsSkipTests(unittest.TestCase):
 
         def observe(run_id, attempt):
             self.assertEqual(attempt, 2 if run_id == 7 else 1)
-            skipped, fs = windows_skip_report(logs.get(run_id, VHDX_NTFS_LOG))
+            skipped, fs, _ = windows_skip_report(logs.get(run_id, VHDX_NTFS_LOG))
             return {"skipped": skipped, "filesystem": fs}
 
         with patch("collect_ci.windows_skip_observation", side_effect=observe):
@@ -196,7 +209,7 @@ class WindowsSkipTests(unittest.TestCase):
         with patch("collect_ci.gh_json", return_value=payload) as api, \
              patch("collect_ci.gh_job_log", return_value=REFS_LOG) as log:
             self.assertEqual(windows_skip_observation(42, 2), {
-                "job_id": 81, "job_attempt": 1, "skipped": 232, "filesystem": "ReFS",
+                "job_id": 81, "job_attempt": 1, "skipped": 232, "filesystem": "ReFS", "rust_ignored": None,
             })
             self.assertEqual(api.call_args.args[0], "runs/42/jobs?filter=all&per_page=100")
             log.assert_called_once_with(81)
@@ -242,7 +255,7 @@ class WindowsSkipTests(unittest.TestCase):
             patch("collect_ci.subprocess.Popen", side_effect=AssertionError("hosted fetch must use Python HTTP")),
             patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(), response]) as open_url,
         ):
-            self.assertEqual(windows_skip_report(fetch_job_log(81).decode()), (0, "ReFS"))
+            self.assertEqual(windows_skip_report(fetch_job_log(81).decode()), (0, "ReFS", None))
         api_request, blob_request = [call.args[0] for call in open_url.call_args_list]
         self.assertEqual(api_request.full_url, JOB_LOG_URL)
         self.assertEqual(api_request.get_header("Authorization"), "Bearer fixture-token")
@@ -375,7 +388,7 @@ class WindowsSkipTests(unittest.TestCase):
     def test_truncated_log_with_coverage_cannot_pass_the_fetch(self):
         body = VHDX_REFS_LOG.encode()
         # The full job text can still be part of an incomplete HTTP response.
-        self.assertEqual(windows_skip_report(body.decode()), (0, "ReFS"))
+        self.assertEqual(windows_skip_report(body.decode()), (0, "ReFS", None))
         response = wire_response(f"Content-Length: {len(body) + 100}\r\n".encode(), body)
         with (
             patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
@@ -487,6 +500,27 @@ with patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(),
                 gh_job_log(81)
             self.assertTrue(started.exists(), "deadline fired before the worker received several bytes")
 
+    def test_full_ignore_inventories_agree_once_without_hiding_a_missing_partition(self):
+        base = {"status": "completed", "run_attempt": 1, "runner_id": 7,
+                "started_at": "2026-12-02T02:00:00Z", "steps": []}
+        jobs = [base | {"id": index, "name": name} for index, name in enumerate(WINDOWS_RUST_SHARDS, 1)]
+        payload = {"listed": 2, "total_count": 2, "attempts": [1], "windows": jobs}
+        left = VHDX_REFS_LOG.replace(COVERAGE, COVERAGE + RUST_IGNORES)
+        right = VHDX_NTFS_LOG.replace(COVERAGE, COVERAGE + RUST_IGNORES)
+        with patch("collect_ci.gh_json", return_value=payload):
+            for other, expected in (
+                (right, 3),
+                (right.replace("a" * 64, "b" * 64), None),
+                (right.replace(RUST_IGNORES, ""), None),
+            ):
+                with self.subTest(expected=expected), patch("collect_ci.gh_job_log", side_effect=[left, other]):
+                    result = windows_skip_observation(42, 1)
+                    self.assertEqual((result["skipped"], result["rust_ignored"]), (0, expected))
+            incomplete = right.replace(NTFS_START + NTFS_SUMMARY, "")
+            with (patch("collect_ci.gh_job_log", side_effect=[left, incomplete]),
+                  self.assertRaisesRegex(ValueError, "Missing completion summaries")):
+                windows_skip_observation(42, 1)
+
     def test_guard_rejects_one_extra_skip_and_accepts_zero(self):
         row = load_snapshot(ROOT / "metrics/baseline.json")[WINDOWS_SKIP_METRIC]
         self.assertEqual((row["status"], row["noise_band"]), ("measured", 0))
@@ -495,13 +529,23 @@ with patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(),
             with (
                 self.subTest(cap=cap, count=count),
                 patch("ratchet.load_snapshot", return_value={WINDOWS_SKIP_METRIC: row | {"value": cap}}),
-                patch("ratchet.windows_skip_observation", return_value={"job_id": 81, "skipped": count}),
+                patch("ratchet.windows_skip_observation",
+                      return_value={"job_id": 81, "skipped": count, "rust_ignored": 3}),
                 redirect_stdout(out),
                 redirect_stderr(errors),
             ):
                 self.assertEqual(check_windows_skips(ROOT, 42, 2), status)
             self.assertIn(f"{WINDOWS_SKIP_METRIC}: {cap} -> {count}", out.getvalue())
+            self.assertIn("runnable NTFS tests omitted", out.getvalue())
+            self.assertIn("Windows Rust ignores: 3", out.getvalue())
             self.assertEqual(WINDOWS_SKIP_METRIC in errors.getvalue(), bool(status))
+
+    def test_guard_reports_historical_ignores_as_unmeasured(self):
+        out = io.StringIO()
+        with (patch("ratchet.windows_skip_observation", return_value={"job_id": 81, "skipped": 0}),
+              redirect_stdout(out)):
+            self.assertEqual(check_windows_skips(ROOT, 42, 1), 0)
+        self.assertIn("Windows Rust ignores: unmeasured", out.getvalue())
 
     def test_guard_requires_production_evidence(self):
         with patch("ratchet.windows_skip_observation", return_value={"job_id": 81, "skipped": None}), \

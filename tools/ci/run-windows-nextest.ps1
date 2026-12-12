@@ -9,20 +9,34 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
 function Get-MatchingTests {
-    param([string[]]$FilterArgs)
+    param([string[]]$FilterArgs, [Collections.Generic.HashSet[string]]$IgnoredTests)
 
     $json = cargo nextest list @reuseArgs @FilterArgs --message-format json
     if ($LASTEXITCODE -ne 0) { throw "nextest list failed with exit code $LASTEXITCODE" }
     $listing = $json | ConvertFrom-Json -AsHashtable
     $tests = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $collectIgnores = $null -ne $IgnoredTests
     foreach ($suite in $listing['rust-suites'].GetEnumerator()) {
         if ($suite.Value.status -ne 'listed') { continue }
         foreach ($test in $suite.Value.testcases.GetEnumerator()) {
-            if ($test.Value['filter-match'].status -eq 'matches') {
+            $case = $test.Value
+            $matchesFilter = $case['filter-match'].status -eq 'matches'
+            if ($collectIgnores -and $case['ignored'] -isnot [bool]) {
+                throw 'Missing or invalid Windows nextest ignore metadata'
+            }
+            if ($collectIgnores -and $case['ignored'] -and $matchesFilter) {
+                throw 'Windows nextest listed an ignored test as runnable by default'
+            }
+            if ($matchesFilter -or ($collectIgnores -and $case['ignored'])) {
                 if ($suite.Key -match '[\x00-\x1f]' -or $test.Key -match '[\x00-\x1f]') {
                     throw 'Invalid Windows nextest test identity'
                 }
-                [void]$tests.Add("$($suite.Key)`t$($test.Key)")
+                $identity = "$($suite.Key)`t$($test.Key)"
+                if ($matchesFilter) {
+                    [void]$tests.Add($identity)
+                } else {
+                    [void]$IgnoredTests.Add($identity)
+                }
             }
         }
     }
@@ -44,7 +58,8 @@ if ($env:WINDOWS_BUILD_DIGEST -cnotmatch '^[a-f0-9]{64}$') { throw 'Missing Wind
 
 # List all four slices from the shared SQLite-verified build. Run with the
 # exact selectors that were checked, so the guard also covers the active shard.
-$all = Get-MatchingTests
+$ignored = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$all = Get-MatchingTests -IgnoredTests $ignored
 $union = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $selectors = @{}
 $counts = @{}
@@ -75,6 +90,14 @@ Write-Host "Windows nextest shard coverage: 1/2 ($($counts[1].scratch) scratch, 
 $scratchCount = $counts[$Shard].scratch
 $ntfsCount = $counts[$Shard].ntfs
 Write-Host "Windows nextest coverage: $scratchCount scratch + $ntfsCount NTFS = $($scratchCount + $ntfsCount) runnable tests, no overlaps"
+
+# Both workers list the full build. A digest of sorted identities allows their
+# advisory reports to agree on the inventory as well as its size.
+$ignoredRows = [Collections.Generic.List[string]]::new($ignored)
+$ignoredRows.Sort([StringComparer]::Ordinal)
+$ignoredBytes = [Text.Encoding]::UTF8.GetBytes($ignoredRows -join "`n")
+$ignoredDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($ignoredBytes)).ToLowerInvariant()
+Write-Host "Windows nextest Rust ignores: $($ignored.Count) (sha256 $ignoredDigest)"
 
 $evidence = Join-Path $proofRoot 'windows-nextest-evidence'
 New-Item -ItemType Directory -Path $evidence -Force | Out-Null
