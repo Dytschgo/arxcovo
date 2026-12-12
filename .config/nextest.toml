@@ -15,6 +15,12 @@ platform = 'cfg(target_os = "linux")'
 filter = 'test(=cluster::consensus::bound_start::enrollment_ingress::hosted::clock_reuse_campaign::retained_issuer_replays_exact_request_and_refuses_controlled_expiry)'
 success-output = "final"
 
+# Record whether all five exchanges ran or the kernel or login prevented them.
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "linux")'
+filter = 'test(=service::owner_agreement::account_exchange::native_transport::tests::native_process_records_reach_exchange_checks)'
+success-output = "final"
+
 # Inherit the default test configuration and capture identities from each CI run.
 [profile.windows-ci.junit]
 path = "junit.xml"
