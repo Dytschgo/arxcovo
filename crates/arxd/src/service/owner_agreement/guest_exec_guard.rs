@@ -238,6 +238,57 @@ mod tests {
         }
     }
 
+    // A nonroot host can retain an inheritable mask across exec. The
+    // original leader is the baseline for every task on both passes.
+    fn check_host_inheritable(leader: &str, task: &str) -> Result<(), &'static str> {
+        fn mask(text: &str) -> Result<&str, &'static str> {
+            let value = field(text, "CapInh").map_err(|_| "CapInh invalid")?;
+            if value.len() != 16
+                || !value
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err("CapInh invalid");
+            }
+            Ok(value)
+        }
+
+        require(mask(leader)? == mask(task)?).map_err(|_| "CapInh mismatch")
+    }
+
+    #[test]
+    fn host_inheritable_must_stay_fixed_but_guest_requires_zero() {
+        let zero = pinned_entry();
+        let nonzero = zero.replace("CapInh:\t0000000000000000", "CapInh:\t00000000000000af");
+        let worker = nonzero.replace("\nPid:\t43", "\nPid:\t44");
+        check_host_inheritable(&zero, &zero).unwrap();
+        check_host_inheritable(&nonzero, &worker).unwrap();
+        check_host_inheritable(&nonzero, &worker.replace("filters:\t3", "filters:\t4")).unwrap();
+        for (leader, task) in [(&zero, &nonzero), (&nonzero, &zero)] {
+            assert_eq!(check_host_inheritable(leader, task), Err("CapInh mismatch"));
+        }
+        PROFILE.check(&zero, 43, 2, 3).unwrap();
+        assert!(PROFILE.check(&nonzero, 43, 2, 3).is_err());
+    }
+
+    #[test]
+    fn host_inheritable_rejects_invalid_leader_or_task() {
+        let valid = "CapInh:\t0000000000000000\n";
+        for invalid in [
+            "",
+            "CapInh:\t0000000000000000\nCapInh:\t0000000000000000\n",
+            "CapInh: 0000000000000000\n",
+            "CapInh:\t000000000000000\n",
+            "CapInh:\t00000000000000000\n",
+            "CapInh:\t000000000000000A\n",
+            "CapInh:\t000000000000000g\n",
+        ] {
+            for (leader, task) in [(invalid, valid), (valid, invalid), (invalid, invalid)] {
+                assert_eq!(check_host_inheritable(leader, task), Err("CapInh invalid"));
+            }
+        }
+    }
+
     // Keep ordinary host observations separate from the sealed fixture.
     // No host status is rewritten or passed off as PID 1 launch evidence.
     fn check_host_tasks(
@@ -274,7 +325,8 @@ mod tests {
             for key in ["Groups", "CapBnd"] {
                 check(key, field(leader, key).map_err(|_| key)?)?;
             }
-            for key in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+            check_host_inheritable(leader, &text)?;
+            for key in ["CapPrm", "CapEff", "CapAmb"] {
                 check(key, "0000000000000000")?;
             }
             // The libtest supervisor may predate the installer's NNP.
