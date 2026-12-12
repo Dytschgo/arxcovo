@@ -3,6 +3,50 @@ use super::*;
 use roles::channel::exchange;
 use std::io::{self, Read, Write};
 
+// Exercise the actual USTAR overlay from the image builder. No guest or host
+// accounts are read. The same files must pass the role checks in both boots.
+#[cfg(target_env = "gnu")]
+#[test]
+fn both_roles_accept_the_exact_base_overlay_but_refuse_local_membership_drift() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/ci/paired_nss");
+    let output = std::process::Command::new("python3")
+        .current_dir(root)
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            r"
+import io, os, sys, tarfile
+sys.path.insert(0, os.getcwd())
+import account_images
+with tarfile.open(fileobj=io.BytesIO(account_images.base_overlay()), mode='r:') as archive:
+    for name in ('etc/passwd', 'etc/group'):
+        sys.stdout.buffer.write(archive.extractfile(name).read() + bytes(1))
+",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let mut files = output.stdout.split(|&byte| byte == 0);
+    let passwd = files.next().unwrap();
+    let group = files.next().unwrap();
+    assert!(files.next().unwrap().is_empty() && files.next().is_none());
+    let changed = [group, b"unexpected:x:2000:fixture\n"].concat();
+    for role in ROLES {
+        for boot in [Boot::Control, Boot::Changed] {
+            for (group, accepted) in [(group, true), (changed.as_slice(), false)] {
+                let mut view = VIEW;
+                view.files.passwd = passwd;
+                view.files.group = group;
+                let live = Live::begin(role, boot, view, [18; 32], CALL, |scope| {
+                    Ok(Observer::new(scope, boot == Boot::Changed))
+                });
+                assert_eq!(live.is_ok(), accepted);
+            }
+        }
+    }
+}
+
 // The native workspace must exist. Normalize only its single encoded JSON
 // string in this fixture, before it enters the protocol. The real guest uses
 // /work/arxcovo directly and never rewrites an issued binding.

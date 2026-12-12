@@ -674,14 +674,16 @@ C15_FILTER = ('test(=cluster::consensus::bound_start::enrollment_ingress::hosted
               'clock_reuse_campaign::retained_issuer_replays_exact_request_and_refuses_controlled_expiry)')
 TRANSPORT_FILTER = ('test(=service::owner_agreement::account_exchange::'
                     'native_transport::tests::native_process_records_reach_exchange_checks)')
+MANAGER_FILTER = ('test(=service::owner_agreement::account_exchange::'
+                  'guest_manager::tests::original_handle_and_live_state_are_both_required)')
 
 
 def assert_heavy_service_group(source):
     import tomllib
-    # Pin every setting. Linux may only retain output for these two tests.
+    # Pin every setting. Only the exact Linux evidence tests retain output.
     linux = [
         {'platform': 'cfg(target_os = "linux")', 'filter': name, 'success-output': 'final'}
-        for name in (C15_FILTER, TRANSPORT_FILTER)
+        for name in (C15_FILTER, TRANSPORT_FILTER, MANAGER_FILTER)
     ]
     assert tomllib.loads(source) == {
         'test-groups': {'windows-heavy-service': {'max-threads': 2}},
@@ -727,6 +729,9 @@ class HeavyServiceGroupTests(unittest.TestCase):
             replace(TRANSPORT_FILTER, 'test(native_transport)'),
             replace(TRANSPORT_FILTER, C15_FILTER),
             replace(TRANSPORT_FILTER + "'", TRANSPORT_FILTER + "'\nretries = 1"),
+            replace(MANAGER_FILTER, 'test(guest_manager)'),
+            replace(MANAGER_FILTER, TRANSPORT_FILTER),
+            replace(MANAGER_FILTER + "'", MANAGER_FILTER + "'\nretries = 1"),
         ]
         filters = HEAVY_FILTER.split(' | ')
         for item in filters:

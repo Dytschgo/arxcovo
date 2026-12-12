@@ -74,7 +74,7 @@ fn retry<T>(until: Ns, mut operation: impl FnMut() -> rustix::io::Result<T>) -> 
 
 /// Poll with an absolute cutoff. Original peer exit also wakes a wait, even
 /// if a different process retains a duplicate of the connected socket.
-fn ready(
+pub(super) fn ready(
     fd: &OwnedFd,
     events: PollFlags,
     original: Option<&Pidfd>,
@@ -117,6 +117,27 @@ impl AsFd for Pidfd {
 }
 
 impl Pidfd {
+    pub(super) fn from_peer(fd: &OwnedFd, until: Ns) -> Observation<Self> {
+        Ok(Self(Arc::new(retry(until, || uapi::peer_pidfd(fd))?)))
+    }
+
+    pub(super) fn live(&self, until: Ns) -> Observation<Task> {
+        self.check(until)?;
+        let pidfs = self.id(until)?;
+        // PIDFD_GET_INFO reads the task attached to this fd. It reports IDs in
+        // the caller's namespaces. Qualification must establish shared namespaces.
+        let info = retry(until, || uapi::task_info(self.as_fd()))?;
+        self.check(until)?;
+        Ok(Task {
+            pidfs,
+            pid: info.pid,
+            tgid: info.tgid,
+            uids: [info.ruid, info.euid, info.suid, info.fsuid],
+            gids: [info.rgid, info.egid, info.sgid, info.fsgid],
+            exited: false,
+        })
+    }
+
     fn check(&self, until: Ns) -> Observation<()> {
         let mut fds = [PollFd::new(self, PollFlags::IN)];
         if retry(until, || poll(&mut fds, Some(&Timespec::default())))? != 0 {
@@ -235,7 +256,7 @@ impl Kernel for NativeKernel {
             },
             _ => return Err(Missing),
         };
-        let original = Pidfd(Arc::new(retry(until, || uapi::peer_pidfd(&fd))?));
+        let original = Pidfd::from_peer(&fd, until)?;
         let socket = Connection {
             fd,
             original: Pidfd(Arc::clone(&original.0)),
@@ -255,7 +276,7 @@ impl Kernel for NativeKernel {
 
     fn socket(&mut self, s: &Connection, until: Ns) -> Observation<Socket> {
         s.flags(until)?;
-        let current = Pidfd(Arc::new(retry(until, || uapi::peer_pidfd(&s.fd))?));
+        let current = Pidfd::from_peer(&s.fd, until)?;
         let peer_pidfs = s.original.id(until)?;
         if current.id(until)? != peer_pidfs {
             return Err(Missing);
@@ -273,20 +294,7 @@ impl Kernel for NativeKernel {
     }
 
     fn live(&mut self, h: &Pidfd, until: Ns) -> Observation<Task> {
-        h.check(until)?;
-        let pidfs = h.id(until)?;
-        // PIDFD_GET_INFO reads the task attached to this fd. It reports IDs in
-        // the caller's namespaces. Qualification must establish shared namespaces.
-        let info = retry(until, || uapi::task_info(h.as_fd()))?;
-        h.check(until)?;
-        Ok(Task {
-            pidfs,
-            pid: info.pid,
-            tgid: info.tgid,
-            uids: [info.ruid, info.euid, info.suid, info.fsuid],
-            gids: [info.rgid, info.egid, info.sgid, info.fsgid],
-            exited: false,
-        })
+        h.live(until)
     }
 
     fn send_record(&mut self, s: &Connection, bytes: &[u8], until: Ns) -> Observation<usize> {
