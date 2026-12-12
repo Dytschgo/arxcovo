@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -338,10 +339,10 @@ class RunStaticSqlite(unittest.TestCase):
             with self.subTest(data=data), self.assertRaises(static.RunError):
                 static.test_counts(data, *args)
 
-    def test_migration_runs_exactly_once_on_same_test_executable(self):
+    def test_isolated_cases_run_exactly_once_on_same_test_executable(self):
         def fake_run(stage, command, cwd, env):
             self.assertEqual((command[0], command[1]), ("test-harness", stage))
-            if stage == static.MIGRATION:
+            if stage in static.EXACT_CASES:
                 self.assertIn("--exact", command)
                 return libtest_output([(stage, "ok")]).encode()
             self.assertNotIn("--exact", command)
@@ -355,11 +356,50 @@ class RunStaticSqlite(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as output:
             static.run_tests("test-harness", ".", {})
         self.assertEqual([call.args[0] for call in invoke.call_args_list],
-                         [*(suite[0] for suite in static.SUITES), static.MIGRATION])
+                         [*(suite[0] for suite in static.SUITES), *static.EXACT_CASES])
         self.assertIn("PASS cluster SQLite suites 63 passed, 2 ignored", output.getvalue())
-        with self.assertRaises(static.RunError):
-            static.test_counts(libtest_output([(static.MIGRATION + "_other", "ok")]),
-                               static.MIGRATION, 1, set(), {""}, exact=True)
+        for case in static.EXACT_CASES:
+            with self.subTest(case=case), self.assertRaises(static.RunError):
+                static.test_counts(libtest_output([(case + "_other", "ok")]),
+                                   case, 1, set(), {""}, exact=True)
+
+
+    def test_reads_file_backed_bytes_and_only_uses_relative_vfs_relocations(self):
+        elf = ("  LOAD 0x000004 0x1000 0x1000 0x000008 0x000010 R 0x1000\n"
+               "  1000 0000000000000008 R_X86_64_RELATIVE 1004\n"
+               "  1004 0000000000000001 R_X86_64_64 other + 0\n")
+        image = static.LinkedImage(io.BytesIO(b"skipcontents"), elf, "loader W 1004 4")
+        self.assertEqual(image.read(0x1000, 8), b"contents")
+        self.assertEqual(image.symbol("loader", "W"), (0x1004, 4))
+        self.assertEqual(image.pointer(0x1000), 0x1004)
+        with self.assertRaisesRegex(static.RunError, "no relative relocation"):
+            image.pointer(0x1004)
+        with self.assertRaisesRegex(static.RunError, "file-backed"):
+            image.read(0x1008, 1)
+
+    def test_musl_code_must_match_body_and_relocated_operand(self):
+        body = b"\xe8" + bytes(4) + b"\xc3"
+        target = 0x1050
+        code = body[:1] + struct.pack("<i", target - 0x1005) + body[5:]
+        elf = "LOAD 0x0 0x1000 0x1000 0x6 0x6 RX 0x1000"
+        symbols = "loader t 1000 6"
+        image = static.LinkedImage(io.BytesIO(code), elf, symbols)
+        digest = static.hashlib.sha256(body).hexdigest()
+        static.match_musl_code(image, "loader", 6, digest, {1: target})
+        with self.assertRaisesRegex(static.RunError, "linked musl operand"):
+            static.match_musl_code(image, "loader", 6, digest, {1: target + 1})
+        altered = static.LinkedImage(io.BytesIO(code[:-1] + b"\x90"), elf, symbols)
+        with self.assertRaisesRegex(static.RunError, "differs from pinned"):
+            static.match_musl_code(altered, "loader", 6, digest, {1: target})
+
+    def test_packaged_routes_require_exact_argv(self):
+        unit = (Path(__file__).resolve().parents[1] / "packaging/linux/arxd.service").read_text()
+        static.check_unit_routes(unit)
+        for altered in (unit.replace("service run ", "service run-extra "),
+                        unit.replace("service stop-cleanup ", "service stop "),
+                        unit.replace("--unit-abi=d2-1", "--unit-abi=d2-2")):
+            with self.assertRaisesRegex(static.RunError, "unexpected packaged"):
+                static.check_unit_routes(altered)
 
 
 if __name__ == '__main__':

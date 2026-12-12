@@ -57,20 +57,44 @@ python3 -I -B scripts/run-static-sqlite.py --scratch "$ARX_SCRATCH_ROOT"
 Pass `--musl-cc x86_64-linux-musl-gcc` if that is the installed compiler name.
 Set `CARGO_BUILD_JOBS` to respect host CPU and memory reserves. The command
 builds the locked release daemon and release-profile library tests in a private
-temporary target. It checks the SQLite and rusqlite features, the linked
-definitions and the static PIE format of each executable. Both builds must
-produce identical SQLite archive bytes. The command checks the executable
-and archive hashes before and after running the three cluster suites and
-the exact v3 migration test. It reports hashes,
-features and observed counts, removes the temporary build on exit, and stops
-on the first failure. The release daemon is inspected without launching it.
-Privileged entry, exclusion of mutable SQLite extensions, and installed-service
-qualification remain separate checks under [ADR 0101](adr/0101-limited-root-service-handshake.md).
+temporary target. It checks the exact SQLite and rusqlite features and the static
+PIE format of each executable. The two SQLite archives must match. The command
+checks executable and archive hashes before and after the tests, reports test
+counts and removes the temporary build on exit. It inspects the daemon without
+launching it.
+
+The verifier reads the linked Unix and memdb VFS slots and checks the loader
+calls in both images. It checks the Rust target `libc.a` hash and the final musl
+`dlopen` body, including its fixed diagnostic and error path. The stub discards
+the pathname and returns a null handle. SQLite therefore has no handle for
+symbol resolution, initializer invocation or extension cleanup. The isolated
+libtest case checks the separate SQL and C loading gates on a disposable file
+database and exercises memdb forwarding. Both the original name and the `.so`
+retry name have plain text fixtures and calibrated inotify watches. Inotify
+detects opens of those files. The linked instructions establish the absence of
+a pathname lookup before the stub returns.
+
+The packaged `service run --unit-abi=d2-1` path reaches ordinary Activity SQLite
+initialization after the installed bootstrap and can subsequently open bound
+stores. The exact argv test, Activity migration and three cluster suites exercise
+these contracts in the matching static library image. The fixed
+`service stop-cleanup --unit-abi=d2-1` path dispatches to ordinary endpoint
+cleanup and exits before application or store setup. The existing packaged
+cleanup fixture checks success and profile refusal. The verifier checks both
+unit commands and the linked daemon dispatcher. The static provider evidence
+applies across both verbs and their common startup and exit. Source review must
+account for SQLite initialization and mutable VFS, automatic extension and
+configuration callers. The fixed Activity pathname uses the native default VFS,
+and memdb captures that VFS at initialization. SQLite's internal API table still
+contains registration and loader entry points. Entry ordering, actual privileged
+execution and installed-service qualification remain separate under
+[ADR 0101](adr/0101-limited-root-service-handshake.md).
 
 On the public `Dytschgo/arxcovo` repository, the **Linux static SQLite** workflow
-runs when its workflow or staging helper changes on main, or in a same-repository
-PR from `test/linux-static-sqlite-hosted` targeting main. It can also be dispatched
-from main. The job checks out the triggering SHA, stages pinned musl and Linux
-headers and Rust in private runner scratch, and runs the same command above.
-GitHub Actions logs record the phase and elapsed time against a shared 780-second
-budget.
+runs on main and in same-repository PRs targeting main when its workflow, staging
+helper, verifier or static loader regression changes. The exact allowed PR
+branches are `test/linux-static-sqlite-hosted` and
+`test/linux-static-sqlite-exclusion`. It can also be dispatched from main. The
+job checks out the triggering SHA, stages pinned musl and Linux headers and Rust
+in private runner scratch, and runs the same verifier command. GitHub Actions
+logs record the phase and elapsed time against a shared 780-second budget.

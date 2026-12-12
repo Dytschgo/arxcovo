@@ -25,7 +25,8 @@ class WorkflowContract(unittest.TestCase):
         self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE),
                          ["pull_request", "push", "workflow_dispatch"])
         for prefix in ("branches: [main]", ".github/workflows/linux-static-sqlite.yml",
-                       "tools/ci/linux-static-sqlite.py"):
+                       "tools/ci/linux-static-sqlite.py", "scripts/run-static-sqlite.py",
+                       "crates/arxd/src/static_sqlite_tests.rs"):
             self.assertEqual(triggers.count(prefix), 2)
         self.assertIn("\npermissions:\n  contents: read\n", WORKFLOW)
         job = WORKFLOW.split("\njobs:\n", 1)[1].split("\n    steps:", 1)[0]
@@ -34,6 +35,7 @@ class WorkflowContract(unittest.TestCase):
             "github.event.pull_request.base.repo.full_name == github.repository",
             "github.event.pull_request.head.repo.full_name == github.repository",
             "github.base_ref == 'main'", "github.head_ref == 'test/linux-static-sqlite-hosted'",
+            "github.head_ref == 'test/linux-static-sqlite-exclusion'",
             "github.event_name == 'push' || github.event_name == 'workflow_dispatch'",
             "github.ref == 'refs/heads/main'", "runs-on: ubuntu-latest", "timeout-minutes: 15",
         ):
@@ -51,7 +53,13 @@ class WorkflowContract(unittest.TestCase):
         pr = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/9/merge",
               "GITHUB_BASE_REF": "main", "GITHUB_HEAD_REF": "test/linux-static-sqlite-hosted"}
         main = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main"}
-        cases = ((pr, None), (main, None), (dict(main, GITHUB_EVENT_NAME="push"), None),
+        exclusion = dict(pr, GITHUB_HEAD_REF="test/linux-static-sqlite-exclusion")
+        cases = ((pr, None), (exclusion, None), (main, None),
+                 (dict(main, GITHUB_EVENT_NAME="push"), None),
+                 (dict(exclusion, GITHUB_HEAD_REF="test/linux-static-sqlite-exclusion-more"),
+                  "pull request ref refused"),
+                 (dict(exclusion, GITHUB_HEAD_REF=exclusion["GITHUB_HEAD_REF"].upper()),
+                  "pull request ref refused"),
                  (dict(pr, GITHUB_REF="refs/pull/9/head"), "pull request ref refused"),
                  (dict(pr, GITHUB_HEAD_REF=pr["GITHUB_HEAD_REF"].upper()), "pull request ref refused"),
                  (dict(main, GITHUB_REF="refs/heads/Main"), "main ref required"),

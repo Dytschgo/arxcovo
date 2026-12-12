@@ -8,6 +8,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,11 @@ BUILD = ["--package", "arxd", "--release", "--target", TARGET, "--message-format
 SYMBOLS = {"sqlite3_arxcovo_bound_abi_v1", "sqlite3_arxcovo_qualify_main_v1"}
 RUSQLITE_FEATURES = ["backup", "bundled", "modern_sqlite"]
 MIGRATION = "store::account_choice_tests::v3_rebuild_preserves_every_populated_column_and_canonical_index"
+EXTENSION_REFUSAL = "static_sqlite_tests::c_extension_loader_refuses_without_opening_either_filename"
+SERVICE_RUN = "service::owner_cli::tests::installed_argv_is_platform_exact_before_runtime"
+STOP_CLEANUP = ("service::application::tests::local_intake::ordinary_restart::"
+                "post_stop_checks_live_bound_and_inventory_before_cleanup_including_admin")
+EXACT_CASES = (MIGRATION, EXTENSION_REFUSAL, SERVICE_RUN, STOP_CLEANUP)
 SUITES = (
     ("cluster::bound_open::", 29, set(), set()),
     ("cluster::log_store::", 18, {"tests::crash_child"},
@@ -182,6 +188,201 @@ def check_pair(daemon, harness):
                 "build artifacts changed during verification")
 
 
+
+# x86-64 sqlite3_vfs from the pinned amalgamation. The pointer fields used
+# below are checked via the relocations applied at static PIE startup.
+VFS_BYTES = 168
+VFS_NAMES = ("unix", "unix-none", "unix-dotfile", "unix-excl")
+VFS_LOADER_SLOTS = dict(zip(("Open", "Error", "Sym", "Close"), (72, 80, 88, 96)))
+MUSL_LIBC_SHA256 = "e699c64b0c6b427d89ad5bf767bf78beb30c19930c5dedff635951636e8f9f70"
+SYMBOL_ROW = re.compile(r"(.+) ([A-Za-z?]) ([0-9a-f]+)(?: ([0-9a-f]+))?")
+RELOCATION_ROW = re.compile(r"\s*([0-9a-f]+)\s+[0-9a-f]+\s+(R_X86_64_\S+)\s*(.*?)\s*")
+
+
+class LinkedImage:
+    def __init__(self, file, elf, symbols):
+        self.file = file
+        self.segments = []
+        self.symbols = {}
+        self.relocations = {}
+        for line in elf.splitlines():
+            fields = line.split()
+            if fields and fields[0] == "LOAD":
+                offset, address, _, length = (int(field, 16) for field in fields[1:5])
+                self.segments.append((address, offset, length))
+            elif relocation := RELOCATION_ROW.fullmatch(line):
+                slot, kind, operand = relocation.groups()
+                address = int(slot, 16)
+                require(address not in self.relocations, "duplicate ELF relocation")
+                self.relocations[address] = int(operand, 16) if kind == "R_X86_64_RELATIVE" else None
+        for line in symbols.splitlines():
+            if row := SYMBOL_ROW.fullmatch(line):
+                name, kind, address, size = row.groups()
+                self.symbols.setdefault(name, []).append((kind, int(address, 16), int(size or "0", 16)))
+
+    def symbol(self, name, accepted):
+        kind, address, size = only(self.symbols.get(name, ()), "missing or ambiguous linked symbol")
+        require(kind in accepted, f"unexpected linked symbol type for {name}")
+        return address, size
+
+    def read(self, address, size):
+        offset = only([start + address - base for base, start, length in self.segments
+                       if base <= address and address + size <= base + length],
+                      "linked evidence is outside a file-backed ELF segment")
+        self.file.seek(offset)
+        data = self.file.read(size)
+        require(len(data) == size, "truncated linked evidence")
+        return data
+
+    def pointer(self, address):
+        pointer = self.relocations.get(address)
+        require(pointer is not None, "linked VFS pointer has no relative relocation")
+        return pointer
+
+    def code(self, name, size, accepted="TtWw"):
+        address, extent = self.symbol(name, accepted)
+        require(extent == size, f"unexpected linked code size for {name}")
+        return address, self.read(address, size)
+
+
+def rel32(code, address, offset):
+    return address + offset + 4 + struct.unpack_from("<i", code, offset)[0]
+
+
+def match_musl_code(image, name, size, digest, edges):
+    address, code = image.code(name, size)
+    unrelocated = bytearray(code)
+    for offset, target in edges.items():
+        require(rel32(code, address, offset) == target,
+                f"unexpected linked musl operand in {name}")
+        unrelocated[offset:offset + 4] = b"\0" * 4
+    require(hashlib.sha256(unrelocated).hexdigest() == digest,
+            f"linked musl code differs from pinned {name}")
+
+
+def check_musl_loader(image):
+    # Match the selected definition to dlopen.lo from the pinned Rust libc.a.
+    # Its only relocated operands address the fixed diagnostic and __dl_seterr.
+    addr, code = image.code("dlopen", 25, "W")
+    require(image.symbol("stub_dlopen", "t") == (addr, len(code)),
+            "dlopen does not select the static musl stub")
+    require(code[:9] == bytes.fromhex("48 83 ec 08 31 c0 48 8d 3d")
+            and code[13] == 0xe8 and code[18:] == bytes.fromhex("31 c0 48 83 c4 08 c3"),
+            "linked dlopen is not the filename-discarding null-return stub")
+    message = b"Dynamic loading not supported\0"
+    require(image.read(rel32(code, addr, 9), len(message)) == message,
+            "static dlopen does not select the fixed diagnostic")
+    require(rel32(code, addr, 14) == image.symbol("__dl_seterr", "Tt")[0],
+            "static dlopen does not call the linked musl error handler")
+
+    # dlerror.lo text hashes with the original zeroed relocation fields. Check
+    # each relocated operand too, including the two references to the free queue.
+    vseterr = image.symbol("__dl_vseterr", "Tt")[0]
+    match_musl_code(image, "__dl_seterr", 148,
+                    "837ef2a21b5f6e401e5af6e69770d94041ed3b697475e2f01380fbd5f4968c3b",
+                    {136: vseterr})
+    queue = image.symbol("freebuf_queue", "BbDd")[0]
+    free = image.symbol("__libc_free", "TtWw")[0]
+    format_message = image.symbol("vsnprintf", "TtWw")[0]
+    allocate = image.symbol("__libc_malloc", "TtWw")[0]
+    match_musl_code(image, "__dl_vseterr", 219,
+                    "e7bbf196bd670ed1de64254db056bef70b022fb21345f81649aec3046007c9e8",
+                    {23: queue, 40: queue, 59: free, 112: free, 129: format_message,
+                     156: allocate, 181: format_message})
+    oom = b"Dynamic linker failed to allocate memory for error message\0"
+    error_addr, error_code = image.code("dlerror", 49)
+    oom_address = rel32(error_code, error_addr, 33)
+    require(image.read(oom_address, len(oom)) == oom, "unexpected musl OOM diagnostic")
+    match_musl_code(image, "dlerror", 49,
+                    "6fd7c8a056016286fee5e1f0d300f5513e0f0635d02013d4fe1506de8f635033",
+                    {33: oom_address})
+
+
+def check_vfs_slots(image):
+    unix_table = only([name for name in image.symbols if re.fullmatch(r"aVfs(?:\.\d+)?", name)],
+                      "missing or ambiguous bundled Unix VFS table")
+    base, size = image.symbol(unix_table, "Dd")
+    memdb, memdb_size = image.symbol("memdb_vfs", "Dd")
+    require(size == len(VFS_NAMES) * VFS_BYTES and memdb_size == VFS_BYTES,
+            "unexpected linked SQLite VFS table sizes")
+    for index, name in enumerate((*VFS_NAMES, "memdb")):
+        is_memdb = name == "memdb"
+        vfs = memdb if is_memdb else base + index * VFS_BYTES
+        expected_name = name.encode("ascii") + b"\0"
+        require(image.read(image.pointer(vfs + 24), len(expected_name)) == expected_name,
+                "unexpected linked SQLite VFS name")
+        if is_memdb:
+            require(vfs + 32 not in image.relocations and image.read(vfs + 32, 8) == bytes(8),
+                    "memdb lower VFS is prepopulated")
+        for method, offset in VFS_LOADER_SLOTS.items():
+            symbol = ("memdbDl" if is_memdb else "unixDl") + method
+            require(image.pointer(vfs + offset) == image.symbol(symbol, "Tt")[0],
+                    f"unexpected SQLite VFS slot for {symbol}")
+
+
+def instructions(output):
+    return re.findall(r"^\s*[0-9a-f]+:\s+(\S[^\r\n]*)$", output, re.MULTILINE)
+
+
+def check_unix_loader_calls(image, disassemble):
+    # Bind filename and diagnostic paths to the definitions inspected above.
+    # Symbol lookup and close slots are checked too, but both require a handle.
+    for suffix, target in (("Open", "dlopen"), ("Error", "dlerror"),
+                           ("Sym", "dlsym"), ("Close", "dlclose")):
+        destination = image.symbol(target, "TtWw")[0]
+        body = [" ".join(op.split()) for op in instructions(disassemble("unixDl" + suffix))]
+        direct_branch = re.compile(r"(?:callq?|jmpq?) ([0-9a-f]+) <[^>]+>")
+        if suffix == "Open":
+            # No filename access precedes the tail call, even on the daemon.
+            branch = direct_branch.fullmatch(body[-1]) if len(body) == 3 else None
+            require(body[:2] == ["mov %rsi,%rdi", "mov $0x102,%esi"]
+                    and branch is not None and branch[0].startswith("jmp")
+                    and int(branch[1], 16) == destination,
+                    "unexpected linked Unix VFS filename path")
+        else:
+            branches = [int(match[1], 16) for op in body
+                        if (match := direct_branch.fullmatch(op))]
+            require(destination in branches, f"unexpected linked Unix VFS call to {target}")
+
+
+def check_extension_link(label, candidate, work, env, *, daemon):
+    elf = run(f"{label} VFS relocations", ["readelf", "-W", "-l", "-r", candidate.executable],
+              work, env).decode("ascii")
+    symbols = run(f"{label} loader symbols", ["nm", "-C", "--defined-only", "-P", candidate.executable],
+                  work, env).decode("utf-8", errors="replace")
+    with candidate.executable.open("rb") as file:
+        image = LinkedImage(file, elf, symbols)
+        check_vfs_slots(image)
+        check_musl_loader(image)
+        # Both service verbs enter this linked dispatcher. The pinned unit and
+        # exact libtest cases below supply separate route evidence.
+        if daemon:
+            entry = only([name for name in image.symbols if re.fullmatch(
+                r"arxd::service::owner_cli::service_entry(?:::h[0-9a-f]{16})?", name)],
+                "missing or ambiguous linked service dispatcher")
+            image.symbol(entry, "Tt")
+
+        def disassemble(symbol):
+            return run(f"{label} {symbol} link", ["objdump", "-d", "--no-show-raw-insn",
+                        f"--disassemble={symbol}", candidate.executable], work, env).decode("ascii")
+
+        check_unix_loader_calls(image, disassemble)
+        for method, offset in VFS_LOADER_SLOTS.items():
+            body = [" ".join(op.split()) for op in instructions(disassemble("memdbDl" + method))]
+            require(body == ["mov 0x20(%rdi),%rdi", f"jmp *0x{offset:x}(%rdi)"],
+                    f"unexpected linked memdb forwarding for {method}")
+    print(f"PASS {label} linked SQLite VFS slots and pinned no-lookup musl provider", flush=True)
+
+
+def check_unit_routes(unit):
+    unit_arg = "--unit-abi=d2-1"
+    binary = "/usr/local/libexec/arxcovo/arxd"
+    lines = unit.splitlines()
+    for key, verb in (("ExecStart", "run"), ("ExecStopPost", "stop-cleanup")):
+        require([line for line in lines if line.startswith(key + "=")]
+                == [f"{key}={binary} service {verb} {unit_arg}"],
+                f"unexpected packaged SQLite proof route for {key}")
+
 def test_counts(output, selector, expected, ignored_suffixes, required_suffixes, *, exact=False):
     passed, ignored = set(), set()
     summaries = []
@@ -209,8 +410,9 @@ def test_counts(output, selector, expected, ignored_suffixes, required_suffixes,
 
 def run_tests(executable, work, env):
     passed_total = ignored_total = 0
-    for selector, expected, ignored, required in (*SUITES, (MIGRATION, 1, set(), {""})):
-        exact = selector == MIGRATION
+    exact_suites = tuple((case, 1, set(), {""}) for case in EXACT_CASES)
+    for selector, expected, ignored, required in (*SUITES, *exact_suites):
+        exact = selector in EXACT_CASES
         flags = ["--exact"] if exact else []
         data = run(selector, [executable, selector, *flags, "--format", "pretty",
                              "--color", "never", "--test-threads", "1"], work, env)
@@ -257,6 +459,17 @@ def main():
                 and rustc_version[:2] == [b"rustc", pinned.encode("ascii")],
                 "installed Cargo and Rust must match rust-toolchain.toml")
         print(f"PASS pinned Rust and Cargo {pinned} for {TARGET}. C compiler {args.musl_cc}", flush=True)
+        target_libdir = run("Rust target library path", ["rustc", "--target", TARGET, "--print", "target-libdir"],
+                            ROOT, env).decode().strip()
+        libc_archive = Path(target_libdir) / "self-contained/libc.a"
+        require(libc_archive.is_absolute() and libc_archive.resolve(strict=True) == libc_archive
+                and libc_archive.is_file() and sha256(libc_archive) == MUSL_LIBC_SHA256,
+                "Rust target musl libc.a differs from the pinned archive")
+        print(f"PASS pinned Rust target musl libc.a SHA-256 {MUSL_LIBC_SHA256}", flush=True)
+        unit = ROOT / "packaging/linux/arxd.service"
+        require(unit.resolve(strict=True) == unit and unit.is_file() and unit.stat().st_size <= 16384,
+                "packaged service unit is not a bounded ordinary file")
+        check_unit_routes(unit.read_text(encoding="ascii"))
 
         print(f"PASS Cargo.lock SHA-256 {sha256(ROOT / 'Cargo.lock')}", flush=True)
         metadata = work / "metadata.json"
@@ -270,8 +483,12 @@ def main():
                                   ["test", "--locked", "--offline", "--no-run", "--lib", *BUILD],
                                   metadata, work, env, compiler, test=True)
         check_pair(daemon, harness)
+        check_extension_link("release arxd", daemon, work, env, daemon=True)
+        check_extension_link("arxd library tests", harness, work, env, daemon=False)
         run_tests(harness.executable, work, env)
         check_pair(daemon, harness)
+        print("PASS service run evidence: packaged dispatch, Activity migration, linked static SQLite provider")
+        print("PASS service stop-cleanup evidence: packaged cleanup success and refusal fixture, shared static image")
     print("PASS ADR 0101 static SQLite build and runtime checks. Privileged entry remains unverified.")
 
 

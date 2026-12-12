@@ -6,11 +6,15 @@ on:
     paths:
       - .github/workflows/linux-static-sqlite.yml
       - tools/ci/linux-static-sqlite.py
+      - scripts/run-static-sqlite.py
+      - crates/arxd/src/static_sqlite_tests.rs
   push:
     branches: [main]
     paths:
       - .github/workflows/linux-static-sqlite.yml
       - tools/ci/linux-static-sqlite.py
+      - scripts/run-static-sqlite.py
+      - crates/arxd/src/static_sqlite_tests.rs
   workflow_dispatch:
 
 permissions:
@@ -25,7 +29,8 @@ jobs:
             github.event.pull_request.base.repo.full_name == github.repository &&
             github.event.pull_request.head.repo.full_name == github.repository &&
             github.base_ref == 'main' &&
-            github.head_ref == 'test/linux-static-sqlite-hosted') ||
+            (github.head_ref == 'test/linux-static-sqlite-hosted' ||
+             github.head_ref == 'test/linux-static-sqlite-exclusion')) ||
            ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
             github.ref == 'refs/heads/main')) }}
     runs-on: ubuntu-latest
@@ -47,7 +52,9 @@ jobs:
           # GitHub expression string comparisons ignore case; branch names do not.
           if env["GITHUB_EVENT_NAME"] == "pull_request":
               if (env["GITHUB_BASE_REF"] != "main"
-                      or env["GITHUB_HEAD_REF"] != "test/linux-static-sqlite-hosted"
+                      or env["GITHUB_HEAD_REF"] not in (
+                          "test/linux-static-sqlite-hosted", "test/linux-static-sqlite-exclusion"
+                      )
                       or not re.fullmatch(r"refs/pull/[1-9][0-9]*/merge", env["GITHUB_REF"])):
                   raise SystemExit("pull request ref refused")
           elif env["GITHUB_REF"] != "refs/heads/main":
