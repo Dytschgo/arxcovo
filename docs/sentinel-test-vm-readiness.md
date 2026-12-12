@@ -128,6 +128,53 @@ leaves LH-02 closed. See [ADR 0095](adr/0095-held-qemu-assets-for-linux-qualific
 [Arch pacman](https://man.archlinux.org/man/pacman.8.en) ·
 [GNU sha256sum](https://man.archlinux.org/man/sha256sum.1.en)
 
+### Installed paths before LH-07
+
+Use two separate records. The first captures what the installing owner can
+observe without elevation. The second belongs to the reviewed installed
+candidate and must refer to the same deployment and boot. Recheck after a
+restart, a mount change or a new installation. Neither record authorizes a
+service change, a permission repair or a VM launch.
+
+**Owner preflight.** Compare the approved layout with the most specific mount
+covering each path in the current namespace. Check accessible ancestors in
+order, without following links. Stop at the first untrusted, inaccessible or
+missing component. Do not list protected directories, open records or connect
+to sockets. Record the first failure separately from the unobserved descendants.
+
+| Location | What to compare |
+| --- | --- |
+| `/run`, `/etc` and `/var/lib` | Filesystem type, mount boundary, read/write state, root ownership and protection against writes by other users. Check for a more specific mount before attributing the parent's filesystem to a child. |
+| `/run/arxcovo` | Distinguish the local client socket `arxd.sock` from the private `installed` directory and the separate writer manifest `writer-manager.v1.json`. Record each observation independently. |
+| `/etc/arxcovo` and `/var/lib/arxcovo` | Compare ownership and directory protections to the approved layout. Where the owner lacks search permission, leave the configuration, staging, lock and storage checks unknown. |
+| Installed daemon, service fragment and standard-rights drop-in | Check regular-file type, protected ancestry, owner and mode before the artifact comparison above. Loaded policy needs a separate receipt. |
+
+A verified missing prerequisite blocks that stage. For example, if `installed`
+is absent, record its presence check as `refuse` and leave the listener and
+enrollment checks `unknown`. A visible client socket cannot establish either
+listener. A fixture on tmpfs cannot qualify a Btrfs path. Directory link
+counts and ancestor search permissions must be checked where the role runs.
+
+**Installed candidate receipt.** The following targets come from
+[ADR 0101](adr/0101-limited-root-service-handshake.md). They describe the
+required private profile, which is still unqualified. Obtain protected
+observations from the reviewed installation and service checks. Keep them
+unknown until then. All names below are relative to `/run/arxcovo/installed`.
+
+| Name | Required type, owner and mode | Additional evidence |
+| --- | --- | --- |
+| `owner-enrollment.v1` | Regular file, root:root, `0440` | Enrolled owner has read access to the authenticated current record. |
+| `service` | Directory, root:root, `0710` | Enrolled owner has search only. No default ACL. |
+| `service/actor.sock` | Socket, root:root, `0620` | Enrolled owner has write only on the pathname inode. |
+| `runtime` | Directory, enrolled owner and primary group, `0700` | Revalidate the same protected directory on restart. |
+| `registration` and `registration/launch.sock` | Directory `0700` and socket `0600`, both root:root | No extended or default ACL. Verify the separate launch listener. |
+
+For the first three rows, compare the entire raw access ACL on the held object
+with ADR 0101 section (a). The group bits show the mask. The owning group and
+other users have no access. An extra entry fails even if the mask hides it.
+Match the service's pinned objects and mount identities in its own namespace.
+Matching modes alone leave the ACL and authenticated handshake unknown.
+
 ### KVM visibility and access
 
 ```sh
@@ -291,6 +338,17 @@ unit_manager_state=unknown
 installed_artifacts_and_hardening_match=unknown
 standalone_owner_identity_and_socket_match=unknown
 local_client_route=unknown
+runtime_mount_and_ancestry=unknown
+configuration_mount_and_ancestry=unknown
+state_mount_and_ancestry=unknown
+installed_directory_present=unknown
+writer_manifest_present=unknown
+protected_stage_and_storage_checks=unknown
+enrollment_record_and_acl=unknown
+service_directory_and_listener_acls=unknown
+owner_runtime_match=unknown
+registration_directory_and_listener_match=unknown
+authenticated_installed_handshake=unknown
 kvm_login_visibility=unknown
 kvm_loaned_access=unknown
 kvm_confined_child_access=unknown
