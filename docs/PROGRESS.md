@@ -1,3 +1,29 @@
+## Docs Batch 54 — main `7de97cea` (2026-12-12)
+
+[PR #907](https://github.com/Dytschgo/arxcovo/pull/907) merged at `7de97ceaa77268637fb63d8157b39a849f6643b8`. Ubuntu completed all five native account exchanges. The static SQLite command also passed on main. The installed Linux path and first Sentinel VM boot (LH-07/08) remain **unverified on real hardware**.
+
+### Merged work and hosted execution
+
+All five PRs passed the three platform verifications and `agent-review`. The GNU Ubuntu counts below include each passing test once across 30 listed binaries, with 43 tests skipped per run. The separately quarantined C14 probe reported an invalid broker checkpoint. Cleanup remains unconfirmed.
+
+| PR and merge | Codex builder / independent PASS | GNU Ubuntu passes | Evidence |
+| --- | --- | ---: | --- |
+| [#904](https://github.com/Dytschgo/arxcovo/pull/904) · `3c740ef7` | Astra / Sol | [3,664](https://github.com/Dytschgo/arxcovo/actions/runs/48950300615/job/150555652437) | 69 account agreement tests passed. Matching answers now fail on late evidence loss during revalidation and preflight, closing the #902 coverage gap. |
+| [#905](https://github.com/Dytschgo/arxcovo/pull/905) · `4dbf79a2` | Sol / Sol | [3,664](https://github.com/Dytschgo/arxcovo/actions/runs/48954531926/job/150569287340) | All 21 Python loader tests passed after fixes for empty `CARGO_HOME`, Cargo `paths` overrides and FIFO handling. |
+| [#906](https://github.com/Dytschgo/arxcovo/pull/906) · `9d347d0f` | Sol / Astra | [3,673](https://github.com/Dytschgo/arxcovo/actions/runs/48956838744/job/150576707738) | 74 agreement tests and four native file-handle tests passed. The service tightens the external deadline before reading EOF in the proof harness. |
+| [#908](https://github.com/Dytschgo/arxcovo/pull/908) · `a68e804a` | Sol / Sol | [3,673](https://github.com/Dytschgo/arxcovo/actions/runs/48959684489/job/150585758061) | All 21 loader tests passed. A separate stock Ubuntu job now runs the merged static SQLite command. |
+| [#907](https://github.com/Dytschgo/arxcovo/pull/907) · `7de97cea` | Sol / Astra | [3,680](https://github.com/Dytschgo/arxcovo/actions/runs/48962129648/job/150593519070) | 81 agreement tests included seven native transport cases. The log confirmed five subprocess exchanges in the same-UID fixture. [Windows shard 2](https://github.com/Dytschgo/arxcovo/actions/runs/48962129648/job/150595219523) passed both groups and 73 diagnostic tests after the guard source was reduced to fit the unchanged 64 KiB limit. |
+
+Astra denotes `gpt-6.3-astra` high and Sol denotes `gpt-6.2-sol` high, both at default speed. Astra coordinated integration and corrected #905. Fresh reviews passed after the #905 and #906 fixes. The reviewed #907 diff remained byte-identical after synchronization. The owner directed one independent review per PR, Astra for security boundaries and Sol otherwise, with no separate diagnostic dispatch reviews.
+
+### Static SQLite and Sentinel
+
+On main `a68e804a`, the [Ubuntu 26.04 musl job](https://github.com/Dytschgo/arxcovo/actions/runs/48962034430/job/150593229879) finished in 689.690 seconds of the 780-second budget. The daemon and test harness were static PIEs with matching SQLite archive hashes. Bound open, log store and state store passed 29, 17 and 17 tests respectively. The Activity v3 migration passed separately. Only the two crash-child fixtures were ignored at top level.
+
+Astra ran non-root builds in private Sentinel scratch. The GNU run on `f0a3d07c` passed 230 tests. The musl run on `3c740ef7` passed 136 tests, comprising 63 storage, four account-choice and 69 synthetic agreement cases. Later attempts to run the merged #905 command and the #907 transport on Sentinel stopped at the memory reserve before their target suites ran. The hosted results above cover those checks. Sentinel root work still requires the owner's one-use Path A authorization.
+
+[ADR 0101](adr/0101-limited-root-service-handshake.md) still requires evidence excluding mutable SQLite extensions at privileged entry, paired live NSS agreement and refusal, and first-instruction environment validation. The installed service, separate account identities and VM boot remain unqualified.
+
 ## Docs Batch 53 — main `2297c021` (2026-12-12)
 
 [PR #902](https://github.com/Dytschgo/arxcovo/pull/902) merged at `2297c021c39d09e6bd7d60fc46d5a3a5f87b7658`. The Linux account tests now check that a lost peer or changed account file invalidates a pending comparison. The musl daemon compiles under the locked release check. The installed Linux path and first Sentinel VM boot (LH-07/08) remain **unverified on real hardware**.
