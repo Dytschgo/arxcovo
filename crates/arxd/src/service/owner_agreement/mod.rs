@@ -5,6 +5,7 @@
 //! custody, the authenticated exchange and final revalidation are separate
 //! prerequisites. These tests cannot establish either guest boot outcome.
 
+mod account_codec;
 mod owner_compare;
 mod owner_local;
 mod owner_lookup;

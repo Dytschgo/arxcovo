@@ -133,3 +133,6 @@ fn order_and_repeated_primary_do_not_change_valid_agreement() {
         (1061, 1072, false)
     );
 }
+
+#[path = "account_exchange.rs"]
+mod account_exchange;
