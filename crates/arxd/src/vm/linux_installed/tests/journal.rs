@@ -98,14 +98,38 @@ fn closure_reports_never_cross_as_proofs() {
 
 #[test]
 fn a_service_without_ledger_authority_refuses_every_call_and_confirms_nothing() {
-    let leaves = Arc::new(LeafRegistry::new(std::process::id()));
-    let (server, ledger) = open_server([1; 16], [2; 16], None, leaves);
-    let body = serde_json::to_vec(&JournalCall::Charge([1; 16])).unwrap();
-    let reply: JournalReply =
-        serde_json::from_slice(&server.serve(&Scope::default(), &body, Vec::new())).unwrap();
-    assert!(matches!(reply, JournalReply::Refused));
-    let boot = wire().3;
-    assert!(!ledger.closed(&boot) && !ledger.running(&boot));
+    let fx = Fx::new(0x63);
+    let id = fx.auth.scope.identity();
+    let (server, ledger) = open_server(id.actor.id, id.boot, None, fx.server.leaves.clone());
+    let refused = |call: JournalCall, fds| {
+        let body = serde_json::to_vec(&call).unwrap();
+        let reply: JournalReply =
+            serde_json::from_slice(&server.serve(&Scope::default(), &body, fds)).unwrap();
+        assert!(matches!(reply, JournalReply::Refused), "{call:?}");
+    };
+
+    let reserve = JournalCall::Reserve(Box::new(wire_reserve(&fx.req).unwrap()));
+    refused(reserve, vec![fx.leaf()]);
+    fx.assert_persisted(None);
+    let rec = record(fx.reserve(vec![fx.leaf()]));
+    let q = wire_query(&fx.req.query).unwrap();
+    for call in [
+        JournalCall::Replay(q.clone()),
+        JournalCall::Read(q),
+        JournalCall::Charge(INSTALLATION),
+        JournalCall::Transition {
+            target: (INSTALLATION, rec.operation_id(), rec.revision),
+            reconcile: false,
+            tr: WireTransition::LeafConfigured,
+        },
+    ] {
+        refused(call, Vec::new());
+        fx.assert_persisted(Some(&rec));
+    }
+    assert!(!ledger.closed(&rec.boot) && !ledger.running(&rec.boot));
+    let next = record(fx.step(&rec, WireTransition::LeafConfigured, Vec::new()));
+    assert_eq!(next.revision, rec.revision + 1);
+    fx.assert_persisted(Some(&next));
     for code in 0..4 {
         assert_eq!(disposition_code(disposition(code).unwrap()), code);
     }
@@ -148,6 +172,7 @@ struct Fx {
     _state: tempfile::TempDir,
     leaf_dir: tempfile::TempDir,
     store: Arc<VmStore>,
+    journal: Arc<LocalGuestJournal>,
     auth: LedgerAuthority,
     server: Arc<GuestJournalServer>,
     req: ReserveAttempt,
@@ -169,12 +194,13 @@ impl Fx {
         ));
         let journal = Arc::new(LocalGuestJournal::new(store.clone()).unwrap());
         let id = auth.scope.identity();
-        let ledger = ServiceLedger::new(journal, Box::new(auth));
+        let ledger = ServiceLedger::new(journal.clone(), Box::new(auth));
         let server = GuestJournalServer::new(ledger, leaves, id.actor.id, id.boot);
         Self {
             _state: state,
             leaf_dir,
             store,
+            journal,
             auth,
             server: Arc::new(server),
             req,
@@ -212,6 +238,28 @@ impl Fx {
             tr,
         };
         self.serve(&call, fds)
+    }
+
+    /// Read the original attempt and its active slot directly from the shared store,
+    /// independent of the service's remembered queries and wire replies.
+    fn assert_persisted(&self, expected: Option<&AttemptRecord>) {
+        let row = self
+            .journal
+            .read_attempt(&self.req.query, &self.auth)
+            .unwrap();
+        assert_eq!(row.as_ref(), expected);
+        let charge = self
+            .journal
+            .active_charge(INSTALLATION, &self.auth)
+            .unwrap();
+        assert_eq!(
+            charge,
+            expected.map(|rec| ActiveCapacityCharge {
+                charge: self.req.charge,
+                phase: rec.phase,
+                sticky_charge: rec.sticky_charge,
+            })
+        );
     }
 
     fn charged(&self) -> bool {
@@ -253,26 +301,29 @@ fn pidfd(child: &Child) -> OwnedFd {
 fn descriptor_roles_and_the_service_ledger_decide_birth_running_and_closure() {
     let fx = Fx::new(0x61);
     let boot = fx.req.query.boot;
-    // Reserve carries exactly the reserved leaf: none, two, or another directory refuses.
-    assert!(matches!(fx.reserve(Vec::new()), JournalReply::Refused));
-    assert!(matches!(
-        fx.reserve(vec![fx.leaf(), fx.leaf()]),
-        JournalReply::Refused
-    ));
+    let child = Sleeper(Command::new("sleep").arg("30").spawn().unwrap());
+    // Reserve requires exactly the reserved leaf, even with a genuine child pidfd.
     let other = private_temp();
     let foreign = OwnedFd::from(fs::File::open(other.path()).unwrap());
-    assert!(matches!(fx.reserve(vec![foreign]), JournalReply::Refused));
-    let mut rec = record(fx.reserve(vec![fx.leaf()]));
+    for (case, fds) in [
+        ("missing", Vec::new()),
+        ("duplicate", vec![fx.leaf(), fx.leaf()]),
+        ("foreign directory", vec![foreign]),
+        ("pidfd", vec![pidfd(&child.0)]),
+    ] {
+        assert!(matches!(fx.reserve(fds), JournalReply::Refused), "{case}");
+        fx.assert_persisted(None);
+    }
+    let reserved = record(fx.reserve(vec![fx.leaf()]));
     assert!(!fx.server.running(&boot) && !fx.server.closed(&boot));
 
     // A descriptor on any other call refuses; BirthRecorded needs the child's own pidfd.
-    let refused = fx.step(&rec, WireTransition::LeafConfigured, vec![fx.leaf()]);
+    let refused = fx.step(&reserved, WireTransition::LeafConfigured, vec![fx.leaf()]);
     assert!(matches!(refused, JournalReply::Refused));
-    let child = Sleeper(Command::new("sleep").arg("30").spawn().unwrap());
+    fx.assert_persisted(Some(&reserved));
     let pid = child.0.id();
-    let proc_dir = fs::File::open(format!("/proc/{pid}")).unwrap();
-    let (_, start) = stat_fields(&read_at(&proc_dir, "stat").unwrap()).unwrap();
-    let birth = birth_id(pid, start);
+    let birth = birth_of(pid);
+    let mut rec = reserved.clone();
     let mut steps = to_running(birth).into_iter();
     for tr in steps.by_ref().take(2) {
         rec = record(fx.step(&rec, wire_tr(tr), Vec::new()));
@@ -282,10 +333,16 @@ fn descriptor_roles_and_the_service_ledger_decide_birth_running_and_closure() {
         fx.step(&rec, recorded(birth), Vec::new()),
         JournalReply::Refused
     ));
+    fx.assert_persisted(Some(&rec));
     // The child is not yet a member of the registered leaf.
     let early = fx.step(&rec, recorded(birth), vec![pidfd(&child.0)]);
     assert!(matches!(early, JournalReply::Refused));
+    fx.assert_persisted(Some(&rec));
     fs::write(fx.leaf_dir.path().join("cgroup.procs"), format!("{pid}\n")).unwrap();
+    // With a live member and the correct birth, the leaf cannot stand in for its pidfd.
+    let swapped = fx.step(&rec, recorded(birth), vec![fx.leaf()]);
+    assert!(matches!(swapped, JournalReply::Refused));
+    fx.assert_persisted(Some(&rec));
     let mut wrong = birth;
     wrong[4] ^= 1;
     let mismatched = fx.step(&rec, recorded(wrong), vec![pidfd(&child.0)]);
@@ -293,8 +350,20 @@ fn descriptor_roles_and_the_service_ledger_decide_birth_running_and_closure() {
         matches!(mismatched, JournalReply::Refused),
         "another birth id"
     );
-    let _ = steps.next();
+    fx.assert_persisted(Some(&rec));
+    assert!(matches!(fx.server.leaves.witness(&rec), Some((_, None))));
+    // A correct pidfd passes the role check but must not be registered on a stale write.
+    let stale = fx.step(&reserved, recorded(birth), vec![pidfd(&child.0)]);
+    assert!(matches!(stale, JournalReply::Refused));
+    fx.assert_persisted(Some(&rec));
+    assert!(matches!(fx.server.leaves.witness(&rec), Some((_, None))));
+    let Some(AttemptTransition::BirthRecorded(expected)) = steps.next() else {
+        panic!("expected birth after spawn intent");
+    };
+    assert_eq!(expected, birth);
     rec = record(fx.step(&rec, recorded(birth), vec![pidfd(&child.0)]));
+    assert!(matches!(fx.server.leaves.witness(&rec), Some((_, Some(_)))));
+    fx.assert_persisted(Some(&rec));
     for tr in steps {
         rec = record(fx.step(&rec, wire_tr(tr), Vec::new()));
     }
@@ -317,6 +386,7 @@ fn descriptor_roles_and_the_service_ledger_decide_birth_running_and_closure() {
             fx.step(&rec, forged, Vec::new()),
             JournalReply::Refused
         ));
+        fx.assert_persisted(Some(&rec));
     }
     assert!(
         !fx.server.closed(&boot),
@@ -324,6 +394,42 @@ fn descriptor_roles_and_the_service_ledger_decide_birth_running_and_closure() {
     );
     assert!(fx.charged(), "the charge is still held");
     drop(child);
+}
+
+#[test]
+fn stale_and_invalid_transitions_preserve_the_uncertain_birth_charge() {
+    let fx = Fx::new(0x64);
+    let reserved = record(fx.reserve(vec![fx.leaf()]));
+    let configured = record(fx.step(&reserved, WireTransition::LeafConfigured, Vec::new()));
+    let spawn = record(fx.step(&configured, WireTransition::SpawnIntent, Vec::new()));
+    let uncertain = record(fx.step(&spawn, WireTransition::BirthUncertain(None), Vec::new()));
+    assert_eq!(uncertain.revision, spawn.revision + 1);
+    assert_eq!(uncertain.phase, AttemptPhase::BirthUncertain);
+    assert!(uncertain.sticky_charge);
+    fx.assert_persisted(Some(&uncertain));
+
+    // Retry the stale force stop below at the current revision.
+    let stop = WireTransition::StopIntent;
+    for (target, tr) in [
+        (&spawn, stop(ReleaseRouteKind::Force)),
+        (&uncertain, stop(ReleaseRouteKind::Graceful)),
+        (
+            &uncertain,
+            WireTransition::SettleRuntime(disposition_code(Disposition::Dirty)),
+        ),
+    ] {
+        let reply = fx.step(target, tr, Vec::new());
+        assert!(
+            matches!(reply, JournalReply::Refused),
+            "unexpected {reply:?}"
+        );
+        fx.assert_persisted(Some(&uncertain));
+    }
+    let stopped = record(fx.step(&uncertain, stop(ReleaseRouteKind::Force), Vec::new()));
+    assert_eq!(stopped.revision, uncertain.revision + 1);
+    assert_eq!(stopped.phase, AttemptPhase::StopIntent);
+    assert!(stopped.sticky_charge);
+    fx.assert_persisted(Some(&stopped));
 }
 
 /// The actor's `Released` disposition for every guest call: never evidence on its own.
@@ -482,6 +588,7 @@ fn a_valid_closure_report_is_sealed_by_the_service_and_mints_release_evidence() 
             fx.step(target, tr, Vec::new()),
             JournalReply::Refused
         ));
+        fx.assert_persisted(Some(&rec));
     }
     let ev = force_reap(&rt, &p, boot).expect("release evidence from the sealed record");
     assert_eq!(ev.boot(), boot);
