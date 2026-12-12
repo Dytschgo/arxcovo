@@ -148,6 +148,19 @@ class Pair(unittest.TestCase):
         self.blobs = [boots.Blob(i, 4096, bytes([i]) * 32) for i in range(10, 15)]
         self.runtime = Mock(return_value=None)
         self.inputs = boots.Inputs(*self.blobs, Path("/private/job"), self.runtime)
+        self.admit()
+
+    def admit(self):
+        token = boots._active.set((self.inputs, self.start, self.end))
+        self.addCleanup(boots._active.reset, token)
+
+    def test_substitute_or_reset_clock_never_reaches_launch(self):
+        with patch.object(self, "inputs", replace(self.inputs)):
+            self.assertRaisesRegex(boots.BootError, "unstaged", self.run_job)
+        self.start += 1
+        self.assertRaisesRegex(boots.BootError, "unstaged", self.run_job)
+        self.launch.assert_not_called()
+        self.runtime.assert_not_called()
 
     def run_job(self):
         return boots.run_pair(self.inputs, started_ns=self.start, deadline_ns=self.end)
@@ -256,6 +269,7 @@ class Pair(unittest.TestCase):
 
     def test_same_source_is_not_a_pair(self):
         self.inputs = replace(self.inputs, changed=replace(self.inputs.control, fd=15))
+        self.admit()
         with self.assertRaisesRegex(boots.BootError, "duplicate input"):
             self.run_job()
         self.launch.assert_not_called()

@@ -12,8 +12,9 @@ the direct-boot ROM). verify_runtime(root, deadline_ns) must recheck that
 pinned, alias-free closure before each launch, returning None or raising on drift.
 
 For python3 -I -B boots.py set ARX_HOSTED_START_NS to that original timestamp.
-A trusted sibling stage.py must expose verified_inputs(started_ns, deadline_ns),
-a context manager yielding Inputs and releasing them on exit. No fallback stage.
+Use stage.verified_inputs(started_ns, deadline_ns, roles=reviewed_bundle)
+in the trusted job. The standalone adapter has no bundle and must refuse.
+A staged input is usable only inside its original context and budget.
 The guest initrd mounts vda as root and vdb at /etc/userdb (both ext4 ro,noload)
 before starting PID 1. Keep writable runtime state in volatile guest storage.
 
@@ -33,6 +34,7 @@ the truth of measurements inside the pinned guest by itself.
 """
 
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 import json
@@ -82,6 +84,11 @@ class Inputs:
     changed: Blob
     runtime: Path
     verify_runtime: Callable[[Path, int], None]
+
+
+# A raw Inputs value (including a caller-supplied verification callback)
+# cannot authorize a launch. Only the live staging context sets this binding.
+_active = ContextVar("paired_nss_inputs", default=None)
 
 
 class BootError(Exception):
@@ -251,6 +258,9 @@ def run_pair(inputs: Inputs, *, started_ns: int, deadline_ns: int) -> dict:
         stop = deadline_ns - REAP_NS
         _left(stop)
         _host()
+        active = _active.get()
+        _require(active is not None and active[0] is inputs
+                 and active[1:] == (started_ns, deadline_ns), "unstaged inputs")
         root = inputs.runtime
         blobs = (inputs.kernel, inputs.initrd, inputs.base, inputs.control, inputs.changed)
         _require(len({b.fd for b in blobs}) == len(blobs)
@@ -323,4 +333,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.modules["boots"] = sys.modules[__name__]
     sys.exit(main())
