@@ -19,19 +19,33 @@ if sys.platform == "linux":
     import fcntl
 
 if __package__:
-    from . import account_images, base_stage, boots, kernel_stage, qemu_runtime, readback
+    from . import account_images, base_stage, boots, kernel_stage, live_dispatch, qemu_runtime, readback
 else:
     import account_images
     import base_stage
     import boots
     import kernel_stage
+    import live_dispatch
     import qemu_runtime
     import readback
 
 
-# Populate in the reviewed role integration only. Include every test-linked
-# executable AND every service/socket unit, keyed by its root-relative path.
-_ROLE_PINS: dict[str, tuple[int, str]] = {}
+# Hosted measurement 49009475678, job 150744867342. These pins authorize
+# only the test-linked live bundle. Never derive them from the current build.
+_ROLE_PINS = {
+    "etc/systemd/system/arx-candidate.service":
+        (632, "359a815247d05190cd611c6d7480660c1b0e5fb5f23e5cfc248fea3a4743bc12"),
+    "etc/systemd/system/arx-candidate.socket":
+        (80, "bfaad3599fe72e4c6774e9ba083ee29453c17446e46632ae86c9c1f4ed178f7c"),
+    "etc/systemd/system/arx-lookup.service":
+        (608, "4219eee8b01bbbe75b4285700df2ba9df89609265a07a12cdb61f963b31d39de"),
+    "etc/systemd/system/arx-observer.service":
+        (566, "70e7bd2d26761742c91024df48ab9edf73bd2517208e75661148cafb8c9e3822"),
+    "usr/libexec/arxcovo/candidate":
+        (254868120, "7d58a4671a12ad5fb999ac5ae80e5c41b18d78d619efab5a671cd0c6a1135297"),
+    "usr/libexec/arxcovo/gnu":
+        (258627160, "9afa3089113fad96da64a0f54bef3f8d5864dd203e84972aa1b83f745acc4e12"),
+}
 
 
 def _require(condition):
@@ -93,7 +107,7 @@ def _stock(work, deadline, path, *, copy=False):
     return dest if copy else source
 
 
-def _admit(start, deadline):
+def _admit_host(start, deadline):
     _require(type(start) is int and type(deadline) is int and 0 < start <= time.monotonic_ns()
              and start < deadline <= start + boots.BUDGET_NS
              and start == int(os.environ["ARX_HOSTED_START_NS"]))
@@ -101,6 +115,16 @@ def _admit(start, deadline):
     boots._host()
     _require(not any(k.upper().startswith(("LD_", "DYLD_")) for k in os.environ))
     _require(os.environ["GITHUB_REPOSITORY"] == "Dytschgo/arxcovo")
+
+
+def _admit_live(start, deadline):
+    _admit_host(start, deadline)
+    live_dispatch.context()
+    qemu_runtime._host(Path(os.environ["RUNNER_TEMP"]))
+
+
+def _admit(start, deadline):
+    _admit_host(start, deadline)
     event = os.environ["GITHUB_EVENT_NAME"]
     _require((event == "push" and os.environ["GITHUB_REF"] == "refs/heads/main") or
              (event == "pull_request" and os.environ["GITHUB_BASE_REF"] == "main" and
@@ -143,7 +167,10 @@ def _read_images(work, reader, deadline, blobs, entries):
 
 @contextmanager
 def _staged(start, deadline, roles):
-    _admit(start, deadline)
+    if roles is None:
+        _admit(start, deadline)
+    else:
+        _admit_live(start, deadline)
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as scratch, ExitStack() as stack:
         work = Path(scratch)
         qemu_runtime._host(work)
@@ -204,6 +231,9 @@ def verified_inputs(started_ns: int, deadline_ns: int, *, roles: dict[str, bytes
     """Yield boots.Inputs only for a complete bundle matching fixed checkout pins."""
     bundle = _trusted(roles)
     with _staged(started_ns, deadline_ns, bundle) as (blobs, runtime):
+        # Recheck current main and dispatch history after the lengthy build
+        # and staging, before issuing any launchable input.
+        live_dispatch.confirm(deadline_ns)
         inputs = boots.Inputs(*blobs, runtime, qemu_runtime.verify_runtime)
         token = boots._active.set((inputs, started_ns, deadline_ns))
         try:
