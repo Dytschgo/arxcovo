@@ -341,10 +341,9 @@ impl Prepared<'_> {
             primary_gid: stored_gid,
             ..
         } = self.request
+            && (identity != uid.to_string() || stored_gid != primary_gid)
         {
-            if identity != uid.to_string() || stored_gid != primary_gid {
-                return Err(Refusal::StoredIdsChanged);
-            }
+            return Err(Refusal::StoredIdsChanged);
         }
         let member = |gid| self.local.groups.contains(&gid);
         Ok(Agreement {
