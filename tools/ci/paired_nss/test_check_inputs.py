@@ -204,7 +204,20 @@ class Assembly(unittest.TestCase):
                 self.fail()
         self.stock.assert_not_called()
 
+    def test_reviewed_bytes_cannot_turn_inert_admission_into_launch_authority(self):
+        with patch.object(stage, "_ROLE_PINS", {k: pin(v) for k, v in ROLES.items()}):
+            for event in ("pull_request", "push"):
+                with (patch.dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF="refs/heads/main"),
+                      self.assertRaises(ValueError), stage.verified_inputs(self.start, self.end, roles=ROLES)):
+                    self.fail()
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"):
+            self.assertRaises(ValueError, stage.check_assembly, self.start, self.end)
+        self.stock.assert_not_called()
+
     def pins(self):
+        # Exercise live assembly offline. Dispatch admission has its own tests.
+        self.enterContext(patch.object(stage.live_dispatch, "context"))
+        self.enterContext(patch.object(stage.live_dispatch, "confirm"))
         self.enterContext(patch.object(stage, "_ROLE_PINS", {k: pin(v) for k, v in ROLES.items()}))
 
     def test_wrong_or_incomplete_role_and_unit_pins(self):

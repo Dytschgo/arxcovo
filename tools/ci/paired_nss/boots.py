@@ -40,6 +40,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import stat
@@ -93,6 +94,22 @@ _active = ContextVar("paired_nss_inputs", default=None)
 
 class BootError(Exception):
     """Only fixed phase and failure labels may escape the harness."""
+
+    def __init__(self, label, *, step=None, events=()):
+        super().__init__(label)
+        self.step = step
+        self.events = events
+
+    def diagnostics(self):
+        # Render constants in a fixed order, never fragments or counts from
+        # the guest. The live adapter independently checks the base label.
+        if type(self.step) is not str or self.step not in _STEPS:
+            return ""
+        labels = ",".join(label for label in _EVENTS if label in self.events)
+        return f" step={self.step} console={labels or 'none'}"
+
+    def __str__(self):
+        return super().__str__() + self.diagnostics()
 
 
 def _require(ok, label):
@@ -157,15 +174,19 @@ def _command(inputs, source, channel):
         root / "ld-linux-x86-64.so.2", "--inhibit-cache", "--library-path", root / "lib",
         root / "qemu-system-x86_64", "-L", root / "share", "-bios", root / "share/bios-256k.bin",
         "-no-user-config", "-nodefaults", "-no-reboot", "-display", "none", "-nic", "none",
-        "-serial", "none", "-parallel", "none", "-monitor", "none",
+        "-serial", "stdio", "-parallel", "none", "-monitor", "none",
         "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
         "-machine", "pc", "-accel", "tcg,thread=single", "-cpu", "max", "-smp", "1", "-m", "1024M",
         "-kernel", f"/proc/self/fd/{inputs.kernel.fd}",
         "-initrd", f"/proc/self/fd/{inputs.initrd.fd}",
-        "-append", "ro root=/dev/vda rootfstype=ext4 rootflags=noload panic=1",
+        "-append", "ro root=/dev/vda rootfstype=ext4 rootflags=noload panic=1 "
+                   "console=ttyS0,115200n8 loglevel=7 systemd.log_target=console "
+                   "systemd.log_level=info systemd.log_color=no systemd.show_status=yes",
         "-chardev", f"socket,id=proof,fd={channel},server=off",
-        "-device", "virtio-serial-pci,addr=0x7",
-        "-device", "virtserialport,chardev=proof,name=org.arxcovo.nss",
+        # Linux names /dev/vport0p1 by global virtio index and port number.
+        # Keep the controller below both disks in PCI slot order.
+        "-device", "virtio-serial-pci,addr=0x4",
+        "-device", "virtserialport,chardev=proof,name=org.arxcovo.nss,nr=1",
     ]
     for index, disk in enumerate((inputs.base, source), 1):
         argv.extend([
@@ -176,14 +197,163 @@ def _command(inputs, source, channel):
     return argv, (inputs.kernel.fd, inputs.initrd.fd, inputs.base.fd, source.fd, channel)
 
 
-def _read(stream, count, deadline):
-    data = bytearray()
-    while len(data) < count:
-        stream.settimeout(_left(deadline))
-        chunk = stream.recv(count - len(data))
-        _require(chunk, "truncated")
-        data.extend(chunk)
-    return bytes(data)
+_STEPS = ("launch", "READY", "challenge-send", "challenge-echo", "decision",
+          "binding-size", "binding", "receipt", "ACK", "EOF", "clean-exit")
+_MARKERS = {
+    "kernel": (b"Linux version ",),
+    "initrd": (b"Run /init as init process",),
+    "base-mounted": (b"EXT4-fs (vda): mounted",),
+    "source-mounted": (b"EXT4-fs (vdb): mounted",),
+    "mount-failed": (b"EXT4-fs error", b"Unable to mount root", b"Failed to mount"),
+    "panic": (b"Kernel panic", b"Attempted to kill init", b"No working init found"),
+    "out-of-memory": (b"Out of memory:", b"oom-kill:", b"Killed process "),
+    "systemd": (b"systemd[1]:", b"running in system mode"),
+    "manager-failed": (b"Failed to allocate manager", b"Failed to initialize manager",
+                       b"Failed to start manager", b"Freezing execution", b"Failed to load default target",
+                       b"Failed to queue default target", b"Failed to start default target",
+                       b"Failed to enqueue"),
+    "unit-missing": (b".service not found", b".socket not found", b".target not found",
+                     b"not found, ignoring", b"Failed to load unit", b".service not loaded"),
+    "dependency-failed": (b"Dependency failed", b"failed with result 'dependency'"),
+    "target": (b"Reached target default.target", b"Reached target Paired account proof"),
+    "poweroff": (b"Powering off", b"Power down"),
+}
+_UNITS = {
+    "bus": b"dbus.service", "userdb": b"systemd-userdbd.service",
+    "port": b"arx-candidate.socket", "observer": b"arx-observer.service",
+    "lookup": b"arx-lookup.service", "candidate": b"arx-candidate.service",
+}
+_STATES = {
+    "starting": (b"Starting ",),
+    "started": (b"Started ", b"Listening on "),
+    "missing": (b"not found", b"not loaded", b"Failed to load"),
+    "credentials": (b"/USER", b"/GROUP", b"step USER", b"step GROUP", b"Failed to determine user"),
+    "exec": (b"/EXEC", b"step EXEC", b"Failed to execute"),
+    "failed": (b"Failed", b"failed", b"Main process exited", b"timed out", b"[FAILED]", b"/FAILURE"),
+    "stopped": (b"Stopped ", b"Closed ", b"Deactivated successfully", b"Stopping "),
+}
+_EVENTS = ("serial", *_MARKERS, *(f"{unit}-{state}" for unit in _UNITS for state in _STATES),
+           "long-line", "overflow")
+
+
+class _Console:
+    """Advisory serial hints only. Never decode, persist or forward a line."""
+
+    LIMIT = 512 * 1024
+    LINE = 1024
+
+    def __init__(self):
+        self.events = set()
+        self.remaining = self.LIMIT
+        self.partial = b""
+        self.dropping = False
+
+    def feed(self, chunk):
+        self.events.add("serial")
+        if len(chunk) > self.remaining:
+            self.events.add("overflow")
+        if not self.remaining:
+            return
+        chunk = chunk[:self.remaining]
+        self.remaining -= len(chunk)
+        parts = chunk.split(b"\n")
+        for i, part in enumerate(parts):
+            if len(self.partial) + len(part) > self.LINE:
+                self.events.add("long-line")
+                self.dropping = True
+            if not self.dropping:
+                self.partial += part
+            if i < len(parts) - 1:
+                if not self.dropping and self.partial:
+                    self._line(self.partial)
+                self.partial = b""
+                self.dropping = False
+        if not self.remaining:
+            self.partial = b""
+
+    def _line(self, line):
+        for label, markers in _MARKERS.items():
+            if any(marker in line for marker in markers):
+                self.events.add(label)
+        for unit, name in _UNITS.items():
+            if name in line:
+                for state, markers in _STATES.items():
+                    if any(marker in line for marker in markers):
+                        self.events.add(f"{unit}-{state}")
+
+
+class _Transport:
+    """Multiplex a private stdout pipe with proof I/O under one cutoff."""
+
+    def __init__(self, stop):
+        self.stop = stop
+        self.step = "launch"
+        self.console = _Console()
+        self.pipe = None
+
+    def _drain(self):
+        # One bounded read per turn, even under a continuous flood. After
+        # the inspection cap discard further bytes so QEMU cannot block.
+        chunk = self.pipe.read(4096)
+        if chunk == b"":
+            self.pipe = None
+        elif chunk:
+            self.console.feed(chunk)
+
+    def _ready(self, stream, *, writing=False):
+        while True:
+            readers = [] if writing else [stream]
+            if self.pipe is not None:
+                readers.append(self.pipe)
+            read, write, _ = select.select(readers, [stream] if writing else [], [], _left(self.stop))
+            if not read and not write:
+                raise TimeoutError
+            _left(self.stop)
+            if self.pipe in read:
+                self._drain()
+            if stream in read or stream in write:
+                _left(self.stop)
+                return
+
+    def recv(self, stream, count, step):
+        self.step = step
+        while True:
+            self._ready(stream)
+            try:
+                chunk = stream.recv(count)
+            except BlockingIOError:
+                continue
+            _left(self.stop)
+            return chunk
+
+    def read(self, stream, count, step):
+        data = bytearray()
+        while len(data) < count:
+            chunk = self.recv(stream, count - len(data), step)
+            _require(chunk, "truncated")
+            data.extend(chunk)
+        return bytes(data)
+
+    def send(self, stream, data, step):
+        self.step = step
+        pending = memoryview(data)
+        while pending:
+            self._ready(stream, writing=True)
+            try:
+                sent = stream.send(pending)
+            except BlockingIOError:
+                continue
+            _left(self.stop)
+            _require(sent, "truncated")
+            pending = pending[sent:]
+
+    def wait(self, proc):
+        self.step = "clean-exit"
+        while self.pipe is not None and proc.poll() is None:
+            if select.select([self.pipe], [], [], min(0.05, _left(self.stop)))[0]:
+                self._drain()
+        _require(proc.wait(timeout=_left(self.stop)) == 0, "exit")
+        _left(self.stop)
 
 
 @dataclass(frozen=True, repr=False)
@@ -193,64 +363,72 @@ class _Binding:
 
 
 def _exchange(stream, prior, deadline):
-    _require(_read(stream, len(READY), deadline) == READY, "ready")
+    """Socket-only entry used by the Rust guest-channel integration test."""
+    stream.setblocking(False)
+    return _exchange_with_transport(stream, prior, _Transport(deadline))
+
+
+def _exchange_with_transport(stream, prior, transport):
+    _require(transport.read(stream, len(READY), "READY") == READY, "ready")
+    transport.step = "challenge-send"
     nonce = os.urandom(32)
     request = b"A" + nonce
     if prior is not None:
         _require(hashlib.sha256(prior.raw).digest() == prior.pin == FIXTURE, "prior")
         request = b"B" + nonce + prior.pin + len(prior.raw).to_bytes(4, "big") + prior.raw
-    stream.settimeout(_left(deadline))
-    stream.sendall(request)
-    _require(_read(stream, 32, deadline) == nonce, "challenge")
+    transport.send(stream, request, "challenge-send")
+    _require(transport.read(stream, 32, "challenge-echo") == nonce, "challenge")
     record = CONTROL if prior is None else CHANGED
-    _require(_read(stream, len(record), deadline) == record, "decision")
+    _require(transport.read(stream, len(record), "decision") == record, "decision")
     if prior is None:
-        size = int.from_bytes(_read(stream, 4, deadline), "big")
+        size = int.from_bytes(transport.read(stream, 4, "binding-size"), "big")
         _require(0 < size <= MAX_BINDING, "binding size")
-        raw = _read(stream, size, deadline)
+        raw = transport.read(stream, size, "binding")
         pin = hashlib.sha256(raw).digest()
         _require(pin == FIXTURE, "binding")
         prior = _Binding(raw, pin)
     else:
         proof = hashlib.sha256(nonce + prior.raw).digest()
-        _require(_read(stream, 32, deadline) == proof, "receipt")
-    stream.settimeout(_left(deadline))
-    stream.sendall(ACK)
-    stream.settimeout(_left(deadline))
-    _require(stream.recv(1) == b"", "trailing data")
+        _require(transport.read(stream, 32, "receipt") == proof, "receipt")
+    transport.send(stream, ACK, "ACK")
+    _require(transport.recv(stream, 1, "EOF") == b"", "trailing data")
     return prior
 
 
-def _boot(inputs, source, prior, deadline):
-    stop = deadline - REAP_NS
+def _boot(inputs, source, prior, deadline, transport):
     root = inputs.runtime
     host, guest = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     with host, guest:
         argv, fds = _command(inputs, source, guest.fileno())
-        _left(stop)
+        host.setblocking(False)
+        _left(transport.stop)
         proc = subprocess.Popen(
             argv, pass_fds=fds, close_fds=True, start_new_session=True, cwd=root,
             env={"LC_ALL": "C", "HOME": str(root), "QEMU_MODULE_DIR": str(root / "modules")},
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
         )
-        try:
-            guest.close()
-            result = _exchange(host, prior, stop)
-            _require(proc.wait(timeout=_left(stop)) == 0, "exit")
-            _left(stop)
-            return result
-        finally:
-            if proc.returncode is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                proc.wait(timeout=max(0, deadline - time.monotonic_ns()) / 1_000_000_000)
+        with proc.stdout:
+            try:
+                guest.close()
+                transport.pipe = proc.stdout
+                os.set_blocking(proc.stdout.fileno(), False)
+                result = _exchange_with_transport(host, prior, transport)
+                transport.wait(proc)
+                return result
+            finally:
+                transport.console.partial = b""
+                if proc.returncode is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait(timeout=max(0, deadline - time.monotonic_ns()) / 1_000_000_000)
 
 
 def run_pair(inputs: Inputs, *, started_ns: int, deadline_ns: int) -> dict:
     """Return only sanitized evidence after both clean exits. Raise BootError on failure."""
     phase = "admission"
+    transport = None
     try:
         _require(type(started_ns) is int and type(deadline_ns) is int
                  and 0 < started_ns <= time.monotonic_ns()
@@ -269,6 +447,7 @@ def run_pair(inputs: Inputs, *, started_ns: int, deadline_ns: int) -> dict:
         prior = None
         for name, source in (("A", inputs.control), ("B", inputs.changed)):
             phase = name + " inputs"
+            transport = None
             _left(stop)
             _runtime(root)
             try:
@@ -281,7 +460,8 @@ def run_pair(inputs: Inputs, *, started_ns: int, deadline_ns: int) -> dict:
             for i, blob in enumerate(blobs):
                 _verify(blob, stop, disk=i >= 2)
             phase = name + " transport"
-            prior = _boot(inputs, source, prior, deadline_ns)
+            transport = _Transport(stop)
+            prior = _boot(inputs, source, prior, deadline_ns, transport)
             _left(stop)
             result[name] = {
                 "elapsed_ms": (time.monotonic_ns() - started_ns) // 1_000_000,
@@ -295,6 +475,8 @@ def run_pair(inputs: Inputs, *, started_ns: int, deadline_ns: int) -> dict:
         reason = str(exc)
     except Exception:
         reason = "unavailable"
+    if transport is not None:
+        raise BootError(f"{phase} {reason}", step=transport.step, events=transport.console.events)
     raise BootError(f"{phase} {reason}")
 
 

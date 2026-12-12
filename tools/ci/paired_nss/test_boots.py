@@ -15,6 +15,7 @@ from unittest.mock import Mock, call, mock_open, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boots
+import guest_units
 sys.path.pop(0)
 
 
@@ -46,28 +47,70 @@ SECOND = READY + B + CHANGED + hashlib.sha256(B + BINDING).digest()
 class Stream(io.BytesIO):
     """Partial reads, no real sockets on any platform."""
 
-    def __init__(self, data=b""):
+    def __init__(self, data=b"", fd=20):
         super().__init__(data)
+        self.fd = fd
         self.sent = []
-        self.timeouts = []
+        self.blocking = True
 
     def fileno(self):
-        return 20
+        return self.fd
 
-    def sendall(self, data):
-        self.sent.append(data)
+    def send(self, data):
+        self.sent.append(bytes(data))
+        return len(data)
 
     def recv(self, n):
         return self.read(min(n, 7))
 
-    def settimeout(self, seconds):
-        self.timeouts.append(seconds)
+    def setblocking(self, blocking):
+        self.blocking = blocking
+
+
+def ready(read, write, errors, timeout):
+    return read, write, []
+
+
+class DeadlineExchange(unittest.TestCase):
+    def test_rust_caller_transfers_the_binding_under_one_deadline(self):
+        end = time.monotonic_ns() + 5_000_000_000
+        prior = None
+        for wire, nonce, request in (
+            (FIRST, A, b"A" + A),
+            (SECOND, B, b"B" + B + PIN + SIZE + BINDING),
+        ):
+            host, peer = boots.socket.socketpair()
+            with host, peer:
+                peer.settimeout(2)
+                peer.sendall(wire)
+                peer.shutdown(boots.socket.SHUT_WR)
+                with patch.object(boots.os, "urandom", return_value=nonce):
+                    prior = boots._exchange(host, prior, end)
+                self.assertFalse(host.getblocking())
+                self.assertEqual(prior.pin, PIN)
+                host.close()
+                with peer.makefile("rb") as response:
+                    self.assertEqual(response.read(), request + boots.ACK)
+
+    def test_expired_rust_deadline_stops_before_challenge(self):
+        host, peer = boots.socket.socketpair()
+        with host, peer:
+            peer.sendall(READY)
+            with self.assertRaises(TimeoutError):
+                boots._exchange(host, None, time.monotonic_ns())
+            peer.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                peer.recv(1)
 
 
 class Protocol(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(boots.select, "select", side_effect=ready))
+        self.transport = boots._Transport(time.monotonic_ns() + 10**9)
+
     def exchange(self, wire, prior=None):
         with patch.object(boots.os, "urandom", return_value=A if prior is None else B):
-            return boots._exchange(Stream(wire), prior, time.monotonic_ns() + 10**9)
+            return boots._exchange_with_transport(Stream(wire), prior, self.transport)
 
     def test_corrupt_control_or_unbounded_length_never_yields_prior(self):
         for wire in (
@@ -95,8 +138,33 @@ class Protocol(unittest.TestCase):
         for prior in (boots._Binding(BINDING, bytes(32)), boots._Binding(BINDING + b" ", PIN)):
             stream = Stream(SECOND)
             with self.assertRaises(boots.BootError):
-                boots._exchange(stream, prior, time.monotonic_ns() + 10**9)
+                boots._exchange_with_transport(stream, prior, self.transport)
             self.assertFalse(stream.sent)
+
+    def test_short_nonblocking_writes_preserve_the_exact_request_and_ack(self):
+        stream = Stream(FIRST)
+        written = bytearray()
+
+        def send(data):
+            written.extend(data[:3])
+            return min(3, len(data))
+
+        stream.send = send
+        with patch.object(boots.os, "urandom", return_value=A):
+            self.assertEqual(boots._exchange_with_transport(stream, None, self.transport).pin, PIN)
+        self.assertEqual(written, b"A" + A + boots.ACK)
+
+    def test_refusal_identifies_exact_wire_step(self):
+        prior = boots._Binding(BINDING, PIN)
+        for wire, binding, step in (
+            (b"x" + FIRST[1:], None, "READY"), (READY + B, None, "challenge-echo"),
+            (READY + A + b"x", None, "decision"), (READY + A + CONTROL, None, "binding-size"),
+            (FIRST[:-1], None, "binding"), (SECOND[:-1], prior, "receipt"),
+            (SECOND + b"x", prior, "EOF"),
+        ):
+            with self.subTest(step=step), self.assertRaises(boots.BootError):
+                self.exchange(wire, binding)
+            self.assertEqual(self.transport.step, step)
 
 
 class Admission(unittest.TestCase):
@@ -120,6 +188,65 @@ class Admission(unittest.TestCase):
                         boots._host()
 
 
+class Console(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "select on Linux pipes and Unix sockets")
+    def test_real_pipe_is_drained_but_cannot_supply_missing_proof_bytes(self):
+        transport = boots._Transport(time.monotonic_ns() + 10**9)
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb", buffering=0) as pipe, os.fdopen(writer, "wb", buffering=0) as sink:
+            os.set_blocking(reader, False)
+            transport.pipe = pipe
+            host, peer = boots.socket.socketpair(boots.socket.AF_UNIX, boots.socket.SOCK_STREAM)
+            with host, peer:
+                host.setblocking(False)
+                sink.write(FIRST + b"\nKernel panic\n")
+                peer.sendall(READY[:1])
+                peer.close()
+                with self.assertRaisesRegex(boots.BootError, "truncated"):
+                    boots._exchange_with_transport(host, None, transport)
+                self.assertEqual(transport.step, "READY")
+                self.assertEqual(transport.console.events, {"serial", "panic"})
+
+    def test_complete_lines_only_across_chunks_and_no_suffix_of_overlong_line(self):
+        console = boots._Console()
+        console.feed(b"\xffLinux ver")
+        console.feed(b"sion private\r\nsystemd[1]: Failed to start arx-can")
+        self.assertEqual(console.events, {"serial", "kernel"})
+        console.feed(b"didate.service\r\n" + b"x" * console.LINE)
+        console.feed(b"Kernel panic\nStopped arx-lookup.service\nKernel panic")
+        self.assertEqual(console.events, {"serial", "kernel", "systemd", "candidate-failed",
+                                          "long-line", "lookup-stopped"})
+        self.assertLessEqual(len(console.partial), console.LINE)
+
+    def test_manager_mounts_port_dependencies_and_unprivileged_role_failures(self):
+        console = boots._Console()
+        console.feed(
+            b"Run /init as init process\nEXT4-fs (vda): mounted filesystem private\n"
+            b"EXT4-fs (vdb): mounted filesystem private\nsystemd[1]: running in system mode\n"
+            b"Failed to enqueue default.target: Unit dbus.service not found.\n"
+            b"Dependency failed for systemd-userdbd.service\nListening on arx-candidate.socket.\n"
+            b"Started arx-observer.service.\narx-observer.service: Main process exited, status=217/USER\n"
+            b"arx-lookup.service: Failed at step EXEC spawning private\n"
+            b"Starting arx-candidate.service\narx-candidate.service: Failed with result 'exit-code'.\n"
+            b"arx-candidate.service: Deactivated successfully.\nKernel panic - private\n"
+            b"Out of memory: Killed process private\n"
+        )
+        self.assertTrue({"initrd", "base-mounted", "source-mounted", "systemd", "manager-failed",
+                         "unit-missing", "bus-missing", "dependency-failed", "userdb-failed",
+                         "port-started", "observer-started", "observer-credentials", "observer-failed",
+                         "lookup-exec", "lookup-failed", "candidate-starting", "candidate-failed",
+                         "candidate-stopped", "panic", "out-of-memory"} <= console.events)
+
+    def test_overflow_discards_even_a_split_match_and_all_future_bytes(self):
+        console = boots._Console()
+        for _ in range(console.LIMIT // 4096 - 1):
+            console.feed(b"x" * 4096)
+        console.feed(b"x" * (4096 - len(b"\nKernel")) + b"\nKernel panic\n")
+        console.feed(b"Started arx-observer.service\n")
+        self.assertEqual(console.events, {"serial", "overflow", "long-line"})
+        self.assertEqual((console.remaining, console.partial), (0, b""))
+
+
 class Pair(unittest.TestCase):
     def setUp(self):
         def stub(module, name, **kw):
@@ -136,10 +263,14 @@ class Pair(unittest.TestCase):
         self.kill = stub(boots.os, "killpg")
         stub(boots.signal, "SIGKILL", new=9)
         self.launch = stub(boots.subprocess, "Popen")
+        self.select = stub(boots.select, "select", side_effect=ready)
+        self.nonblocking = stub(boots.os, "set_blocking")
         self.sockets = [(Stream(FIRST), Stream()), (Stream(SECOND), Stream())]
         stub(boots, "socket").socketpair.side_effect = self.sockets
         self.procs = [Mock(pid=500 + i, returncode=None) for i in range(2)]
         for proc in self.procs:
+            proc.stdout = Stream(fd=30)
+            proc.poll.return_value = None
             def wait(timeout, child=proc):
                 child.returncode = 0
                 return child.returncode
@@ -165,6 +296,23 @@ class Pair(unittest.TestCase):
     def run_job(self):
         return boots.run_pair(self.inputs, started_ns=self.start, deadline_ns=self.end)
 
+    def test_both_boots_place_the_proof_port_at_the_candidate_socket_device(self):
+        self.run_job()
+        socket = guest_units.units()["etc/systemd/system/arx-candidate.socket"]
+        self.assertIn(b"ListenSpecial=/dev/vport0p1", socket.splitlines())
+        self.assertEqual(self.launch.call_count, 2)
+        for launch in self.launch.call_args_list:
+            args = launch.args[0]
+            devices = [args[i + 1] for i, arg in enumerate(args) if arg == "-device"]
+            # PCI slot order, not the order of -device arguments, determines
+            # the controller's virtio index. Port 1 must be on controller 0.
+            self.assertCountEqual(devices, [
+                "virtio-serial-pci,addr=0x4",
+                "virtserialport,chardev=proof,name=org.arxcovo.nss,nr=1",
+                "virtio-blk-pci,drive=d1,addr=0x5",
+                "virtio-blk-pci,drive=d2,addr=0x6",
+            ])
+
     def test_only_selected_disks_and_exact_prior_cross_the_boundary(self):
         report = self.run_job()
         for text in ("fixture", "1061", PIN.hex(), "1072"):
@@ -184,15 +332,28 @@ class Pair(unittest.TestCase):
             self.assertEqual(opts["pass_fds"], (10, 11, 12, 13 + i, 20))
             self.assertTrue(opts["start_new_session"] and opts["close_fds"])
             self.assertEqual(set(opts["env"]), {"LC_ALL", "HOME", "QEMU_MODULE_DIR"})
-            for fd in ("stdin", "stdout", "stderr"):
+            for fd in ("stdin", "stderr"):
                 self.assertEqual(opts[fd], subprocess.DEVNULL)
+            self.assertEqual(opts["stdout"], subprocess.PIPE)
+            self.assertEqual(opts["bufsize"], 0)
+            self.assertTrue(self.procs[i].stdout.closed)
+            self.assertFalse(self.sockets[i][0].blocking)
             for flag, value in (("-accel", "tcg,thread=single"), ("-nic", "none"),
+                                ("-serial", "stdio"), ("-monitor", "none"), ("-parallel", "none"),
+                                ("-chardev", "socket,id=proof,fd=20,server=off"),
                                 ("-kernel", "/proc/self/fd/10"), ("-initrd", "/proc/self/fd/11")):
+                self.assertEqual(args.count(flag), 1)
                 self.assertEqual(args[args.index(flag) + 1], value)
+            self.assertEqual(args[args.index("-append") + 1],
+                             "ro root=/dev/vda rootfstype=ext4 rootflags=noload panic=1 "
+                             "console=ttyS0,115200n8 loglevel=7 systemd.log_target=console "
+                             "systemd.log_level=info systemd.log_color=no systemd.show_status=yes")
+            self.assertTrue(set(args).isdisjoint({"-net", "-netdev", "-virtfs", "-fsdev", "-enable-kvm"}))
             self.assertIn(f"fd={13 + i},set=2", args)
             self.assertIn("fd=12,set=1", args)
             self.assertEqual(sum("format=raw,readonly=on" in str(arg) for arg in args), 2)
             self.assertTrue(all(s.closed for s in self.sockets[i]))
+        self.assertEqual(self.nonblocking.call_args_list, [call(30, False)] * 2)
         self.kill.assert_not_called()
 
     def test_adapter_uses_original_clock_and_releases_inputs_before_success(self):
@@ -220,14 +381,16 @@ class Pair(unittest.TestCase):
     def test_bad_exit_after_valid_a_never_starts_b(self):
         self.procs[0].returncode = 1
         self.procs[0].wait.side_effect = [1]
-        with self.assertRaisesRegex(boots.BootError, "A transport exit"):
+        with self.assertRaisesRegex(boots.BootError, "A transport exit step=clean-exit"):
             self.run_job()
         self.assertEqual(self.launch.call_count, 1)
         self.assertTrue(all(s.closed for s in self.sockets[0]))
 
     def test_transport_loss_reaps_child_and_suppresses_private_diagnostics(self):
-        self.sockets[1][0].sendall = Mock(side_effect=BrokenPipeError("fixture"))
-        with self.assertRaisesRegex(boots.BootError, "^B transport unavailable$") as caught:
+        self.procs[0].stdout = Stream(b"Linux version private\n")
+        self.sockets[1][0].send = Mock(side_effect=BrokenPipeError("fixture"))
+        with self.assertRaisesRegex(boots.BootError,
+                                    "^B transport unavailable step=challenge-send console=none$") as caught:
             self.run_job()
         self.assertIsNone(caught.exception.__context__)
         self.kill.assert_called_once_with(501, 9)
@@ -236,7 +399,7 @@ class Pair(unittest.TestCase):
 
     def test_timeout_after_transfer_uses_remaining_job_budget_and_reaps(self):
         self.procs[0].wait.side_effect = [subprocess.TimeoutExpired("private", 79), -9]
-        with self.assertRaisesRegex(boots.BootError, "A transport deadline"):
+        with self.assertRaisesRegex(boots.BootError, "A transport deadline step=clean-exit"):
             self.run_job()
         self.assertEqual(self.procs[0].wait.call_args_list, [call(timeout=79), call(timeout=81)])
         self.kill.assert_called_once_with(500, 9)
@@ -249,11 +412,99 @@ class Pair(unittest.TestCase):
             self.clock.return_value += 40 * 10**9
             return stream.read(min(n, 7))
         stream.recv = receive
-        with self.assertRaisesRegex(boots.BootError, "A transport deadline"):
+        with self.assertRaisesRegex(boots.BootError, "A transport deadline step=READY"):
             self.run_job()
-        self.assertEqual(stream.timeouts, [79, 39])
+        self.assertEqual([args.args[-1] for args in self.select.call_args_list], [79, 39])
         self.kill.assert_called_once_with(500, 9)
         self.procs[0].wait.assert_called_once_with(timeout=1)
+
+    def test_silent_proof_despite_console_wire_and_diagnostics_reaps_with_reserve(self):
+        pipe = self.procs[0].stdout = Stream(
+            FIRST + b"\n\xff::error::private\nsystemd[1]: arx-lookup.service: Main process exited, "
+            b"status=216/GROUP private\nUnit private.service not found.\n")
+
+        def stall(read, write, errors, timeout):
+            if pipe in read:
+                return [pipe], [], []
+            self.clock.return_value = self.end - boots.REAP_NS
+            return [], [], []
+
+        self.select.side_effect = stall
+        with self.assertRaises(boots.BootError) as failure:
+            self.run_job()
+        self.assertEqual(str(failure.exception), "A transport deadline step=READY "
+                         "console=serial,systemd,unit-missing,lookup-credentials,lookup-failed")
+        self.assertFalse(self.sockets[0][0].sent)
+        self.kill.assert_called_once_with(500, 9)
+        self.procs[0].wait.assert_called_once_with(timeout=2)
+        self.assertTrue(pipe.closed)
+        self.assertEqual(self.launch.call_count, 1)
+
+    def test_late_stall_receiving_b_receipt_and_no_ack(self):
+        stream = self.sockets[1][0]
+
+        def stall(read, write, errors, timeout):
+            if stream in read and stream.tell() > len(SECOND) - 32:
+                self.clock.return_value = self.end - boots.REAP_NS
+                return [], [], []
+            return ready(read, write, errors, timeout)
+
+        self.select.side_effect = stall
+        with self.assertRaisesRegex(boots.BootError, "^B transport deadline step=receipt console=none$"):
+            self.run_job()
+        self.assertEqual(stream.sent, [b"B" + B + PIN + SIZE + BINDING])
+        self.kill.assert_called_once_with(501, 9)
+        self.procs[1].wait.assert_called_once_with(timeout=2)
+        self.assertTrue(all(proc.stdout.closed for proc in self.procs))
+
+    def test_ack_blocked_by_writer_distinct_from_waiting_for_eof(self):
+        stream = self.sockets[0][0]
+        stream.send = Mock(side_effect=[33, TimeoutError("private")])
+        with self.assertRaisesRegex(boots.BootError, "^A transport deadline step=ACK console=none$"):
+            self.run_job()
+        self.kill.assert_called_once_with(500, 9)
+
+    def test_drain_flood_past_cap_during_exit_without_changing_proof_or_awaiting_pipe_eof(self):
+        proc = self.procs[0]
+        pipe = proc.stdout = Stream(b"x" * boots._Console.LIMIT + b"Kernel panic\n")
+        stream = self.sockets[0][0]
+        reads = []
+
+        def flood(read, write, errors, timeout):
+            if read == [pipe] and not write:
+                reads.append(timeout)
+                if pipe.tell() > boots._Console.LIMIT:
+                    proc.poll.return_value = 0
+                    return [], [], []
+                return [pipe], [], []
+            if stream in read or stream in write:
+                return [s for s in read if s is stream], write, []
+            return ready(read, write, errors, timeout)
+
+        self.select.side_effect = flood
+        result = self.run_job()
+        self.assertEqual(set(result), {"A", "B"})
+        self.assertNotIn("console", str(result))
+        self.assertGreater(len(reads), boots._Console.LIMIT // 4096)
+        self.assertTrue(pipe.closed)
+        self.kill.assert_not_called()
+
+    def test_continuous_output_cannot_extend_deadline_or_hide_reap_failure(self):
+        proc = self.procs[0]
+        proc.stdout = Stream(b"x" * 16384)
+        proc.wait.side_effect = subprocess.TimeoutExpired("private", 1)
+
+        def flood(read, write, errors, timeout):
+            self.clock.return_value += 40 * 10**9
+            return [proc.stdout], [], []
+
+        self.select.side_effect = flood
+        with self.assertRaisesRegex(boots.BootError, "^A transport deadline step=READY console=serial,long-line$"):
+            self.run_job()
+        self.kill.assert_called_once_with(500, 9)
+        proc.wait.assert_called_once_with(timeout=1)
+        self.assertTrue(proc.stdout.closed)
+        self.assertTrue(all(s.closed for s in self.sockets[0]))
 
     def test_staging_time_and_budget_are_mandatory(self):
         for self.end in (self.end + 1, self.now + boots.REAP_NS, self.now - 1):

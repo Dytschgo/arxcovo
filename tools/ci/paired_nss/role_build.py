@@ -194,12 +194,15 @@ def _build(work, cargo, env, name, target, limit, deadline):
     return data
 
 
-def build_roles(job: Path, deadline_ns: int) -> dict[str, bytes]:
+def build_roles(job: Path, deadline_ns: int, *, live: bool = False) -> dict[str, bytes]:
     """Use the original hosted cutoff. Caller reclaims the private job tree."""
     phase = "admission"
     try:
         start = int(os.environ["ARX_HOSTED_START_NS"])
-        stage._admit(start, deadline_ns)
+        if live:
+            stage._admit_live(start, deadline_ns)
+        else:
+            stage._admit(start, deadline_ns)
         stage.qemu_runtime._host(job)
         stage.qemu_runtime._private(job)
         stock.require(not job.is_relative_to(ROOT))
