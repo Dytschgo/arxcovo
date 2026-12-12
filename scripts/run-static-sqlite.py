@@ -12,12 +12,14 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKER = [sys.executable, "-I", "-B", ROOT / "scripts/check-bound-sqlite.py"]
 TARGET = "x86_64-unknown-linux-musl"
 BUILD = ["--package", "arxd", "--release", "--target", TARGET, "--message-format=json"]
 SYMBOLS = {"sqlite3_arxcovo_bound_abi_v1", "sqlite3_arxcovo_qualify_main_v1"}
+RUSQLITE_FEATURES = ["backup", "bundled", "modern_sqlite"]
 MIGRATION = "store::account_choice_tests::v3_rebuild_preserves_every_populated_column_and_canonical_index"
 SUITES = (
     ("cluster::bound_open::", 29, set(), set()),
@@ -98,6 +100,12 @@ def artifacts(metadata, messages, release_dir, *, test):
                 "SQLite feature resolution is missing")
     require(sorted(compiled["features"]) == sorted(node["features"]),
             "compiled SQLite features differ from verified metadata")
+    wrapper = only([p for p in metadata["packages"] if p["name"] == "rusqlite"],
+                   "expected exactly one rusqlite package")
+    library = only([m for m in messages if m["reason"] == "compiler-artifact"
+                    and m["package_id"] == wrapper["id"] and m["target"]["kind"] == ["lib"]],
+                   "expected one compiled rusqlite library")
+    require(sorted(library["features"]) == RUSQLITE_FEATURES, "unexpected rusqlite features")
     build = only([
         m for m in messages if m["reason"] == "build-script-executed"
         and m["package_id"] == sqlite["id"]
@@ -119,6 +127,13 @@ def check_elf(report):
 def sha256(path):
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+class Candidate(NamedTuple):
+    executable: Path
+    image_hash: str
+    archive: Path
+    archive_hash: str
 
 
 def build_candidate(label, args, metadata_path, work, env, compiler, *, test):
@@ -149,11 +164,22 @@ def build_candidate(label, args, metadata_path, work, env, compiler, *, test):
         if len(fields) >= 2 and fields[1] in {b"T", b"t"}:
             defined.add(fields[0].decode("ascii", errors="replace"))
     require(SYMBOLS <= defined, f"{label} is missing linked bound SQLite definitions")
-    print(f"PASS {label} ELF64 x86-64 static PIE SHA-256 {sha256(executable)}")
-    print(f"PASS {label} static=sqlite3 libsqlite3.a SHA-256 {sha256(archive)}")
+    image_hash, archive_hash = sha256(executable), sha256(archive)
+    print(f"PASS {label} ELF64 x86-64 static PIE SHA-256 {image_hash}")
+    print(f"PASS {label} static=sqlite3 libsqlite3.a SHA-256 {archive_hash}")
     print(f"PASS {label} SQLite features {', '.join(features)}")
+    print(f"PASS {label} rusqlite features {', '.join(RUSQLITE_FEATURES)}")
     print(f"PASS {label} defined SQLite symbols {', '.join(sorted(SYMBOLS))}", flush=True)
-    return executable
+    return Candidate(executable, image_hash, archive, archive_hash)
+
+
+def check_pair(daemon, harness):
+    require(not harness.executable.samefile(daemon.executable) and harness.image_hash != daemon.image_hash,
+            "daemon and library harness must be distinct artifacts")
+    require(daemon.archive_hash == harness.archive_hash, "SQLite archives differ across builds")
+    for image, image_hash, archive, archive_hash in (daemon, harness):
+        require(sha256(image) == image_hash and sha256(archive) == archive_hash,
+                "build artifacts changed during verification")
 
 
 def test_counts(output, selector, expected, ignored_suffixes, required_suffixes, *, exact=False):
@@ -240,11 +266,12 @@ def main():
         daemon = build_candidate("release arxd",
                                  ["build", "--locked", "--offline", "--bin", "arxd", *BUILD],
                                  metadata, work, env, compiler, test=False)
-        executable = build_candidate("arxd library tests",
-                                     ["test", "--locked", "--offline", "--no-run", "--lib", *BUILD],
-                                     metadata, work, env, compiler, test=True)
-        require(not executable.samefile(daemon), "daemon and library harness must be distinct artifacts")
-        run_tests(executable, work, env)
+        harness = build_candidate("arxd library tests",
+                                  ["test", "--locked", "--offline", "--no-run", "--lib", *BUILD],
+                                  metadata, work, env, compiler, test=True)
+        check_pair(daemon, harness)
+        run_tests(harness.executable, work, env)
+        check_pair(daemon, harness)
     print("PASS ADR 0101 static SQLite build and runtime checks. Privileged entry remains unverified.")
 
 

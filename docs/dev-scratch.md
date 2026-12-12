@@ -57,8 +57,11 @@ python3 -I -B scripts/run-static-sqlite.py --scratch "$ARX_SCRATCH_ROOT"
 Pass `--musl-cc x86_64-linux-musl-gcc` if that is the installed compiler name.
 Set `CARGO_BUILD_JOBS` to respect host CPU and memory reserves. The command
 builds the locked release daemon and release-profile library tests in a private
-temporary target, verifies the SQLite inputs and linked artifacts, and runs
-the three cluster suites and the exact v3 migration test. It reports hashes,
+temporary target. It checks the SQLite and rusqlite features, the linked
+definitions and the static PIE format of each executable. Both builds must
+produce identical SQLite archive bytes. The command checks the executable
+and archive hashes before and after running the three cluster suites and
+the exact v3 migration test. It reports hashes,
 features and observed counts, removes the temporary build on exit, and stops
 on the first failure. The release daemon is inspected without launching it.
 Privileged entry, exclusion of mutable SQLite extensions, and installed-service
