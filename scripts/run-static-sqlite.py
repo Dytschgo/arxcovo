@@ -332,25 +332,48 @@ def instructions(output):
     return re.findall(r"^\s*[0-9a-f]+:\s+(\S[^\r\n]*)$", output, re.MULTILINE)
 
 
+def loader_body(image, name):
+    # GNU disassemblers can render the same branch differently. Inspect the
+    # complete bounded function, allowing one CET landing instruction at entry.
+    address, size = image.symbol(name, "Tt")
+    require(0 < size <= 32, f"unexpected linked size for {name}")
+    raw = image.read(address, size)
+    return address + size, raw.removeprefix(b"\xf3\x0f\x1e\xfa")  # endbr64
+
+
+def check_filename_path(image):
+    end, body = loader_body(image, "unixDlOpen")
+    # mov %rsi,%rdi ; mov $RTLD_NOW|RTLD_GLOBAL,%esi ; jmp rel32
+    require(len(body) == 13 and body[:9] == bytes.fromhex("48 89 f7 be 02 01 00 00 e9"),
+            "unexpected linked Unix VFS filename path")
+    require(end + struct.unpack_from("<i", body, 9)[0] == image.symbol("dlopen", "TtWw")[0],
+            "unexpected linked Unix VFS loader destination")
+
+
+def check_memdb_forwarding(image):
+    for method, offset in VFS_LOADER_SLOTS.items():
+        _, body = loader_body(image, "memdbDl" + method)
+        # Load pAppData at +32, forward it as argument one and tail-call
+        # precisely the corresponding VFS method. No other operations.
+        slot = bytes([offset])
+        require(body in (
+            bytes.fromhex("48 8b 7f 20 ff 67") + slot,
+            bytes.fromhex("48 8b 47 20 48 89 c7 ff 60") + slot,
+            bytes.fromhex("48 8b 7f 20 48 8b 47") + slot + b"\xff\xe0",
+        ), f"unexpected linked memdb forwarding for {method}")
+
+
 def check_unix_loader_calls(image, disassemble):
     # Bind filename and diagnostic paths to the definitions inspected above.
     # Symbol lookup and close slots are checked too, but both require a handle.
-    for suffix, target in (("Open", "dlopen"), ("Error", "dlerror"),
-                           ("Sym", "dlsym"), ("Close", "dlclose")):
+    check_filename_path(image)
+    for suffix, target in (("Error", "dlerror"), ("Sym", "dlsym"), ("Close", "dlclose")):
         destination = image.symbol(target, "TtWw")[0]
         body = [" ".join(op.split()) for op in instructions(disassemble("unixDl" + suffix))]
         direct_branch = re.compile(r"(?:callq?|jmpq?) ([0-9a-f]+) <[^>]+>")
-        if suffix == "Open":
-            # No filename access precedes the tail call, even on the daemon.
-            branch = direct_branch.fullmatch(body[-1]) if len(body) == 3 else None
-            require(body[:2] == ["mov %rsi,%rdi", "mov $0x102,%esi"]
-                    and branch is not None and branch[0].startswith("jmp")
-                    and int(branch[1], 16) == destination,
-                    "unexpected linked Unix VFS filename path")
-        else:
-            branches = [int(match[1], 16) for op in body
-                        if (match := direct_branch.fullmatch(op))]
-            require(destination in branches, f"unexpected linked Unix VFS call to {target}")
+        branches = [int(match[1], 16) for op in body
+                    if (match := direct_branch.fullmatch(op))]
+        require(destination in branches, f"unexpected linked Unix VFS call to {target}")
 
 
 def check_extension_link(label, candidate, work, env, *, daemon):
@@ -375,10 +398,7 @@ def check_extension_link(label, candidate, work, env, *, daemon):
                         f"--disassemble={symbol}", candidate.executable], work, env).decode("ascii")
 
         check_unix_loader_calls(image, disassemble)
-        for method, offset in VFS_LOADER_SLOTS.items():
-            body = [" ".join(op.split()) for op in instructions(disassemble("memdbDl" + method))]
-            require(body == ["mov 0x20(%rdi),%rdi", f"jmp *0x{offset:x}(%rdi)"],
-                    f"unexpected linked memdb forwarding for {method}")
+        check_memdb_forwarding(image)
     print(f"PASS {label} linked SQLite VFS slots and pinned no-lookup musl provider", flush=True)
 
 
@@ -503,7 +523,10 @@ if __name__ == "__main__":
     try:
         main()
     except RunError as error:
-        sys.exit(f"FAIL: {error}")
+        # The hosted job suppresses stderr. RunError contains only our own
+        # stage labels and checks, never raw tool output or caller paths.
+        print(f"FAIL: {error}", flush=True)
+        sys.exit(1)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         # Inputs and tool diagnostics can contain private paths.
         sys.exit("FAIL: could not read or validate local inputs")

@@ -391,6 +391,43 @@ class RunStaticSqlite(unittest.TestCase):
         with self.assertRaisesRegex(static.RunError, "file-backed"):
             image.read(0x1008, 1)
 
+    def test_unix_loader_requires_whole_filename_path_and_exact_signed_target(self):
+        def check(code):
+            elf = f"LOAD 0 1000 1000 {len(code):x} {len(code):x} RX 1"
+            symbols = f"unixDlOpen t 1000 {len(code):x}\ndlopen W 800 19"
+            static.check_filename_path(static.LinkedImage(io.BytesIO(code), elf, symbols))
+
+        landing = bytes.fromhex("f3 0f 1e fa")
+        for prefix in (b"", landing):
+            head = prefix + bytes.fromhex("48 89 f7 be 02 01 00 00 e9")
+            body = head + struct.pack("<i", 0x800 - (0x1000 + len(head) + 4))
+            check(body)
+            for index in range(len(body)):
+                with self.subTest(prefix=prefix, index=index), self.assertRaises(static.RunError):
+                    check(body[:index] + bytes([body[index] ^ 1]) + body[index + 1:])
+            for invalid in (landing + landing + body, body + b"\x90", body[:-1]):
+                with self.assertRaises(static.RunError):
+                    check(invalid)
+
+    def test_memdb_forwards_only_to_matching_lower_vfs_slots(self):
+        def check(bodies):
+            code = bytearray()
+            symbols = []
+            for name, body in zip(("Open", "Error", "Sym", "Close"), bodies, strict=True):
+                symbols.append(f"memdbDl{name} t {0x1000 + len(code):x} {len(body):x}")
+                code.extend(body)
+            elf = f"LOAD 0 1000 1000 {len(code):x} {len(code):x} RX 1"
+            static.check_memdb_forwarding(static.LinkedImage(io.BytesIO(code), elf, "\n".join(symbols)))
+
+        for template in ("488b7f20 ff67{}", "488b4720 4889c7 ff60{}", "488b7f20 488b47{} ffe0"):
+            for entry in ("", "f30f1efa"):
+                bodies = [bytes.fromhex(entry + template.format(slot)) for slot in ("48", "50", "58", "60")]
+                check(bodies)
+                for i, body in enumerate(bodies):
+                    for invalid in (bodies[i - 1], body.replace(b"\x20", b"\x28"), body + b"\x90"):
+                        with self.subTest(template=template, i=i), self.assertRaises(static.RunError):
+                            check([*bodies[:i], invalid, *bodies[i + 1:]])
+
     def test_musl_code_must_match_body_and_relocated_operand(self):
         body = b"\xe8" + bytes(4) + b"\xc3"
         target = 0x1050
