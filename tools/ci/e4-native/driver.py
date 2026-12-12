@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 
-PINS = {'crates/arxd/src/unix_shim_rights_linux.rs': 'd6e3f4fdc93f51df483736b0b461906fc0f87e17125f1f3c592a49f639e9b5af', 'crates/arxd/src/unix_shim.rs': 'ca5332e6f28533023cdf0a721af9d5a2cbc63694ef9fb6c457a2fe45099bbf59', 'crates/arxd/src/unix_shim_rights.rs': '17310f10a8035d2a732c7b2e87a3be4dae1d4caabdee8dade8c6cea8a7017928', 'crates/arxd/src/unix_shim_rights_linux_tests.rs': 'fa587caf56feb179f94bad5eda1df8df2a257e92fce485a12f9f60384dab30ef', 'crates/arxd/tests/unix_shim.rs': '20d0f61736d7d57c973ad19a9b027fa7d38bd05e45857c3dcee199570d905b7a'}
+PINS = {'crates/arxd/src/unix_shim_rights_linux.rs': '6de9f8021a87dcea6742fa4b77072cf021b394d8ee37167d62e197621921d658', 'crates/arxd/src/unix_shim.rs': 'ca5332e6f28533023cdf0a721af9d5a2cbc63694ef9fb6c457a2fe45099bbf59', 'crates/arxd/src/unix_shim_rights.rs': '7ba51dbf67fbd03c16e4f9c0e2835b59f1c153fdd185743c2af6c843ca623bec', 'crates/arxd/src/unix_shim_rights_linux_tests.rs': 'fa587caf56feb179f94bad5eda1df8df2a257e92fce485a12f9f60384dab30ef', 'crates/arxd/tests/unix_shim.rs': '20d0f61736d7d57c973ad19a9b027fa7d38bd05e45857c3dcee199570d905b7a'}
 TARGETS = tuple(PINS)
 MANIFEST = "tools/ci/e4-native/mutations.jsonl"
 MANIFEST_SHA = '979aeb2c04d666683f0fd1e4b0c2123877621cbcf1daaacf7c6de6ec222acdd5'
