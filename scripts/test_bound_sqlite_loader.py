@@ -391,6 +391,56 @@ class RunStaticSqlite(unittest.TestCase):
         with self.assertRaisesRegex(static.RunError, "file-backed"):
             image.read(0x1008, 1)
 
+    def test_linked_nm_accepts_blank_omitted_and_explicit_zero_sizes(self):
+        for size in (" ", "", " 0"):
+            with self.subTest(size=size):
+                symbols = f"dlsym T 5bd80{size}\n"
+                image = static.LinkedImage(io.BytesIO(), "", symbols)
+                self.assertEqual(image.symbol("dlsym", "TtWw"), (0x5bd80, 0))
+
+    def test_linked_nm_still_requires_unique_symbol_identity_and_type(self):
+        for symbols, error in (
+            ("dlsym T 5bd80 \ndlsym T 5bd81 0", "missing or ambiguous linked symbol"),
+            ("__dlsym T 5bd80 0", "missing or ambiguous linked symbol"),
+            ("dlsym T 5bd80\t", "missing or ambiguous linked symbol"),
+            ("dlsym D 5bd80 ", "unexpected linked symbol type for dlsym"),
+        ):
+            with self.subTest(symbols=symbols), self.assertRaisesRegex(static.RunError, error):
+                image = static.LinkedImage(io.BytesIO(), "", symbols)
+                image.symbol("dlsym", "TtWw")
+
+    def test_unix_loader_calls_bind_nm_symbols_to_exact_destinations(self):
+        open_address, dlopen_address = 0x1000, 0x800
+        head = bytes.fromhex("48 89 f7 be 02 01 00 00 e9")
+        code = head + struct.pack("<i", dlopen_address - (open_address + len(head) + 4))
+        size = len(code)
+        elf = f"LOAD 0 {open_address:x} {open_address:x} {size:x} {size:x} RX 1"
+        symbols = (
+            f"unixDlOpen t {open_address:x} {size:x}\n"
+            f"dlopen W {dlopen_address:x} 19\n"
+            "dlerror T 900 31\n"
+            "dlsym T 5bd80 \n"
+            "dlclose W b00 23\n"
+        )
+        disassembly = {
+            "unixDlError": "1010: call 900 <dlerror>",
+            "unixDlSym": "1020: jmp 5bd80 <dlsym>",
+            "unixDlClose": "1030: jmp b00 <dlclose>",
+        }
+        image = static.LinkedImage(io.BytesIO(code), elf, symbols)
+        static.check_unix_loader_calls(image, disassembly.__getitem__)
+
+        for wrapper, destination, target in (
+            ("unixDlError", "900", "dlerror"),
+            ("unixDlSym", "5bd80", "dlsym"),
+            ("unixDlClose", "b00", "dlclose"),
+        ):
+            with self.subTest(wrapper=wrapper), self.assertRaisesRegex(
+                static.RunError, f"unexpected linked Unix VFS call to {target}$"
+            ):
+                altered = {**disassembly, wrapper: disassembly[wrapper].replace(destination, "dead")}
+                static.check_unix_loader_calls(image, altered.__getitem__)
+
     def test_unix_loader_requires_whole_filename_path_and_exact_signed_target(self):
         def check(code):
             elf = f"LOAD 0 1000 1000 {len(code):x} {len(code):x} RX 1"

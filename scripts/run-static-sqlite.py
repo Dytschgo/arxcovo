@@ -224,7 +224,7 @@ class LinkedImage:
                 require(address not in self.relocations, "duplicate ELF relocation")
                 self.relocations[address] = int(operand, 16) if kind == "R_X86_64_RELATIVE" else None
         for line in symbols.splitlines():
-            if row := SYMBOL_ROW.fullmatch(line):
+            if row := SYMBOL_ROW.fullmatch(line.rstrip(" ")):
                 name, kind, address, size = row.groups()
                 self.symbols.setdefault(name, []).append((kind, int(address, 16), int(size or "0", 16)))
 
