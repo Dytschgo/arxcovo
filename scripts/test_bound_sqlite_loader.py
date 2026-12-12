@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -220,6 +221,12 @@ class RunStaticSqlite(unittest.TestCase):
         self.assertEqual(output.getvalue(), "Running build\n")
         self.assertEqual(invoke.call_args.kwargs["stderr"], subprocess.DEVNULL)
 
+    def test_only_arxd_libtest_gets_the_compile_time_override(self):
+        self.assertEqual(static.BUILD, ["--package", "arxd", "--release", "--target",
+                                        "x86_64-unknown-linux-musl", "--message-format=json"])
+        self.assertEqual(static.HARNESS, ["test", "--locked", "--offline", "--no-run", "--lib",
+                                          *static.BUILD, "--config", "profile.release.package.arxd.opt-level=0"])
+
     def test_artifact_identity_comes_from_cargo_messages(self):
         with tempfile.TemporaryDirectory(dir=os.environ["TMP"]) as temporary:
             root = Path(temporary).resolve()
@@ -235,7 +242,8 @@ class RunStaticSqlite(unittest.TestCase):
 
             def artifact(package, kind, *, test=False, executable=None, features=()):
                 return {"reason": "compiler-artifact", "package_id": package,
-                        "target": {"name": "arxd", "kind": [kind]}, "profile": {"test": test},
+                        "target": {"name": "arxd", "kind": [kind]},
+                        "profile": {"test": test, "opt_level": "0" if test else "3"},
                         "executable": str(executable) if executable is not None else None,
                         "features": list(features)}
 
@@ -250,6 +258,13 @@ class RunStaticSqlite(unittest.TestCase):
             for test, expected in ((False, daemon), (True, harness)):
                 self.assertEqual(static.artifacts(metadata, baseline, release, test=test),
                                  (expected, library, ["bundled"]))
+                for changed in (test_art if test else daemon_art, sqlite_art, wrapper):
+                    for level in (None, "3" if changed is test_art else "0"):
+                        profile = {**changed["profile"], "opt_level": level}
+                        altered = [{**m, "profile": profile} if m is changed else m for m in baseline]
+                        with self.subTest(test=test, package=changed["package_id"], level=level), \
+                                self.assertRaisesRegex(static.RunError, "optimization level"):
+                            static.artifacts(metadata, altered, release, test=test)
 
             outside = root / "outside"
             outside.touch()
@@ -338,10 +353,10 @@ class RunStaticSqlite(unittest.TestCase):
             with self.subTest(data=data), self.assertRaises(static.RunError):
                 static.test_counts(data, *args)
 
-    def test_migration_runs_exactly_once_on_same_test_executable(self):
+    def test_isolated_cases_run_exactly_once_on_same_test_executable(self):
         def fake_run(stage, command, cwd, env):
             self.assertEqual((command[0], command[1]), ("test-harness", stage))
-            if stage == static.MIGRATION:
+            if stage in static.EXACT_CASES:
                 self.assertIn("--exact", command)
                 return libtest_output([(stage, "ok")]).encode()
             self.assertNotIn("--exact", command)
@@ -355,11 +370,137 @@ class RunStaticSqlite(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as output:
             static.run_tests("test-harness", ".", {})
         self.assertEqual([call.args[0] for call in invoke.call_args_list],
-                         [*(suite[0] for suite in static.SUITES), static.MIGRATION])
+                         [*(suite[0] for suite in static.SUITES), *static.EXACT_CASES])
         self.assertIn("PASS cluster SQLite suites 63 passed, 2 ignored", output.getvalue())
-        with self.assertRaises(static.RunError):
-            static.test_counts(libtest_output([(static.MIGRATION + "_other", "ok")]),
-                               static.MIGRATION, 1, set(), {""}, exact=True)
+        for case in static.EXACT_CASES:
+            with self.subTest(case=case), self.assertRaises(static.RunError):
+                static.test_counts(libtest_output([(case + "_other", "ok")]),
+                                   case, 1, set(), {""}, exact=True)
+
+
+    def test_reads_file_backed_bytes_and_only_uses_relative_vfs_relocations(self):
+        elf = ("  LOAD 0x000004 0x1000 0x1000 0x000008 0x000010 R 0x1000\n"
+               "  1000 0000000000000008 R_X86_64_RELATIVE 1004\n"
+               "  1004 0000000000000001 R_X86_64_64 other + 0\n")
+        image = static.LinkedImage(io.BytesIO(b"skipcontents"), elf, "loader W 1004 4")
+        self.assertEqual(image.read(0x1000, 8), b"contents")
+        self.assertEqual(image.symbol("loader", "W"), (0x1004, 4))
+        self.assertEqual(image.pointer(0x1000), 0x1004)
+        with self.assertRaisesRegex(static.RunError, "no relative relocation"):
+            image.pointer(0x1004)
+        with self.assertRaisesRegex(static.RunError, "file-backed"):
+            image.read(0x1008, 1)
+
+    def test_linked_nm_accepts_blank_omitted_and_explicit_zero_sizes(self):
+        for size in (" ", "", " 0"):
+            with self.subTest(size=size):
+                symbols = f"dlsym T 5bd80{size}\n"
+                image = static.LinkedImage(io.BytesIO(), "", symbols)
+                self.assertEqual(image.symbol("dlsym", "TtWw"), (0x5bd80, 0))
+
+    def test_linked_nm_still_requires_unique_symbol_identity_and_type(self):
+        for symbols, error in (
+            ("dlsym T 5bd80 \ndlsym T 5bd81 0", "missing or ambiguous linked symbol"),
+            ("__dlsym T 5bd80 0", "missing or ambiguous linked symbol"),
+            ("dlsym T 5bd80\t", "missing or ambiguous linked symbol"),
+            ("dlsym D 5bd80 ", "unexpected linked symbol type for dlsym"),
+        ):
+            with self.subTest(symbols=symbols), self.assertRaisesRegex(static.RunError, error):
+                image = static.LinkedImage(io.BytesIO(), "", symbols)
+                image.symbol("dlsym", "TtWw")
+
+    def test_unix_loader_calls_bind_nm_symbols_to_exact_destinations(self):
+        open_address, dlopen_address = 0x1000, 0x800
+        head = bytes.fromhex("48 89 f7 be 02 01 00 00 e9")
+        code = head + struct.pack("<i", dlopen_address - (open_address + len(head) + 4))
+        size = len(code)
+        elf = f"LOAD 0 {open_address:x} {open_address:x} {size:x} {size:x} RX 1"
+        symbols = (
+            f"unixDlOpen t {open_address:x} {size:x}\n"
+            f"dlopen W {dlopen_address:x} 19\n"
+            "dlerror T 900 31\n"
+            "dlsym T 5bd80 \n"
+            "dlclose W b00 23\n"
+        )
+        disassembly = {
+            "unixDlError": "1010: call 900 <dlerror>",
+            "unixDlSym": "1020: jmp 5bd80 <dlsym>",
+            "unixDlClose": "1030: jmp b00 <dlclose>",
+        }
+        image = static.LinkedImage(io.BytesIO(code), elf, symbols)
+        static.check_unix_loader_calls(image, disassembly.__getitem__)
+
+        for wrapper, destination, target in (
+            ("unixDlError", "900", "dlerror"),
+            ("unixDlSym", "5bd80", "dlsym"),
+            ("unixDlClose", "b00", "dlclose"),
+        ):
+            with self.subTest(wrapper=wrapper), self.assertRaisesRegex(
+                static.RunError, f"unexpected linked Unix VFS call to {target}$"
+            ):
+                altered = {**disassembly, wrapper: disassembly[wrapper].replace(destination, "dead")}
+                static.check_unix_loader_calls(image, altered.__getitem__)
+
+    def test_unix_loader_requires_whole_filename_path_and_exact_signed_target(self):
+        def check(code):
+            elf = f"LOAD 0 1000 1000 {len(code):x} {len(code):x} RX 1"
+            symbols = f"unixDlOpen t 1000 {len(code):x}\ndlopen W 800 19"
+            static.check_filename_path(static.LinkedImage(io.BytesIO(code), elf, symbols))
+
+        landing = bytes.fromhex("f3 0f 1e fa")
+        for prefix in (b"", landing):
+            head = prefix + bytes.fromhex("48 89 f7 be 02 01 00 00 e9")
+            body = head + struct.pack("<i", 0x800 - (0x1000 + len(head) + 4))
+            check(body)
+            for index in range(len(body)):
+                with self.subTest(prefix=prefix, index=index), self.assertRaises(static.RunError):
+                    check(body[:index] + bytes([body[index] ^ 1]) + body[index + 1:])
+            for invalid in (landing + landing + body, body + b"\x90", body[:-1]):
+                with self.assertRaises(static.RunError):
+                    check(invalid)
+
+    def test_memdb_forwards_only_to_matching_lower_vfs_slots(self):
+        def check(bodies):
+            code = bytearray()
+            symbols = []
+            for name, body in zip(("Open", "Error", "Sym", "Close"), bodies, strict=True):
+                symbols.append(f"memdbDl{name} t {0x1000 + len(code):x} {len(body):x}")
+                code.extend(body)
+            elf = f"LOAD 0 1000 1000 {len(code):x} {len(code):x} RX 1"
+            static.check_memdb_forwarding(static.LinkedImage(io.BytesIO(code), elf, "\n".join(symbols)))
+
+        for template in ("488b7f20 ff67{}", "488b4720 4889c7 ff60{}", "488b7f20 488b47{} ffe0"):
+            for entry in ("", "f30f1efa"):
+                bodies = [bytes.fromhex(entry + template.format(slot)) for slot in ("48", "50", "58", "60")]
+                check(bodies)
+                for i, body in enumerate(bodies):
+                    for invalid in (bodies[i - 1], body.replace(b"\x20", b"\x28"), body + b"\x90"):
+                        with self.subTest(template=template, i=i), self.assertRaises(static.RunError):
+                            check([*bodies[:i], invalid, *bodies[i + 1:]])
+
+    def test_musl_code_must_match_body_and_relocated_operand(self):
+        body = b"\xe8" + bytes(4) + b"\xc3"
+        target = 0x1050
+        code = body[:1] + struct.pack("<i", target - 0x1005) + body[5:]
+        elf = "LOAD 0x0 0x1000 0x1000 0x6 0x6 RX 0x1000"
+        symbols = "loader t 1000 6"
+        image = static.LinkedImage(io.BytesIO(code), elf, symbols)
+        digest = static.hashlib.sha256(body).hexdigest()
+        static.match_musl_code(image, "loader", 6, digest, {1: target})
+        with self.assertRaisesRegex(static.RunError, "linked musl operand"):
+            static.match_musl_code(image, "loader", 6, digest, {1: target + 1})
+        altered = static.LinkedImage(io.BytesIO(code[:-1] + b"\x90"), elf, symbols)
+        with self.assertRaisesRegex(static.RunError, "differs from pinned"):
+            static.match_musl_code(altered, "loader", 6, digest, {1: target})
+
+    def test_packaged_routes_require_exact_argv(self):
+        unit = (Path(__file__).resolve().parents[1] / "packaging/linux/arxd.service").read_text()
+        static.check_unit_routes(unit)
+        for altered in (unit.replace("service run ", "service run-extra "),
+                        unit.replace("service stop-cleanup ", "service stop "),
+                        unit.replace("--unit-abi=d2-1", "--unit-abi=d2-2")):
+            with self.assertRaisesRegex(static.RunError, "unexpected packaged"):
+                static.check_unit_routes(altered)
 
 
 if __name__ == '__main__':
