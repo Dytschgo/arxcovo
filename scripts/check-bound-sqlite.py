@@ -27,8 +27,23 @@ def safe(path):
 
 def read(path, limit=12_000_000):
     safe(path)
-    require(path.stat().st_size <= limit, f'oversize: {path}')
-    return path.read_bytes()
+    before = path.lstat()
+    require(stat.S_ISREG(before.st_mode), 'expected regular file')
+    require(before.st_size <= limit, f'oversize: {path}')
+
+    def open_input(name, flags):
+        # A FIFO substituted after lstat must not wait for a writer on open.
+        return os.open(name, flags | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0))
+
+    with open(path, 'rb', opener=open_input) as stream:
+        opened = os.fstat(stream.fileno())
+        require(stat.S_ISREG(opened.st_mode), 'expected regular file')
+        if os.name == 'posix':
+            require(os.path.samestat(before, opened), 'input changed during open')
+        data = stream.read(limit + 1)
+        require(len(data) <= limit, f'oversize: {path}')
+        require(len(data) == opened.st_size == before.st_size, 'input size changed')
+        return data
 
 def digest(data):
     return {'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
@@ -77,7 +92,7 @@ def static_environment(environment):
 
 def configs(root, *, loader=False, static_run=False):
     paths = [a / '.cargo' / name for a in [root,*root.parents] for name in ['config','config.toml']]
-    require('CARGO_HOME' in os.environ, 'explicit CARGO_HOME required')
+    require(os.environ.get('CARGO_HOME'), 'explicit nonempty CARGO_HOME required')
     paths += [Path(os.environ['CARGO_HOME'])/name for name in ['config','config.toml']]
     for p in paths:
         if p.exists():
@@ -89,6 +104,7 @@ def configs(root, *, loader=False, static_run=False):
                 loader_environment(entries)
             require(not any(k in obj for k in ['source','patch','replace']), f'Cargo substitution: {p}')
             if static_run:
+                require('paths' not in obj, 'static build Cargo path overrides')
                 build = obj.get('build', {})
                 require(isinstance(build, dict) and not build.keys() - {'jobs'}
                         and not any(obj.get(key) for key in ('env', 'profile', 'target')),

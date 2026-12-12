@@ -34,7 +34,7 @@ class LoaderBoundary(unittest.TestCase):
     def setUp(self):
         # Explicit scratch, including hosted runner tests; never default owner Temp.
         self.folder = tempfile.TemporaryDirectory(dir=os.environ['TMP'])
-        self.base = Path(self.folder.name)
+        self.base = Path(self.folder.name).resolve(strict=True)
         self.root = self.base / 'workspace'
         self.home = self.base / 'cargo-home'
         self.root.mkdir(); self.home.mkdir()
@@ -89,6 +89,39 @@ class LoaderBoundary(unittest.TestCase):
                          '[profile.release]\nstrip="symbols"\n', 'include=[]\n'):
                 with self.subTest(location=location, text=text), self.assertRaises(ValueError):
                     self.check_config(location, text, static_run=True)
+
+    def test_empty_cargo_home_cannot_redirect_preflight_to_checkout(self):
+        # Cargo falls back to HOME/.cargo for an empty CARGO_HOME.
+        config = self.home / '.cargo'
+        config.mkdir()
+        (config / 'config.toml').write_text('[build]\nrustflags=["-Cdebuginfo=2"]\n')
+        with patch.dict(os.environ, {'HOME': str(self.home), 'CARGO_HOME': ''}, clear=True):
+            with self.assertRaisesRegex(ValueError, 'CARGO_HOME'):
+                bound.configs(self.root, loader=True, static_run=True)
+
+    def test_static_build_refuses_cargo_path_overrides(self):
+        for location in ('home', 'workspace', 'ancestor'):
+            for text in ('paths=["../local"]\n', 'paths=[]\n'):
+                with self.subTest(location=location, text=text), self.assertRaises(ValueError):
+                    self.check_config(location, text, static_run=True)
+
+    def test_config_must_be_regular_before_open(self):
+        (self.home / 'config').mkdir()
+        with patch.dict(os.environ, {'CARGO_HOME': str(self.home)}, clear=True):
+            with self.assertRaisesRegex(ValueError, 'regular file'):
+                bound.configs(self.root, loader=True, static_run=True)
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'POSIX FIFO required')
+    def test_static_preflight_refuses_fifo_without_waiting_for_writer(self):
+        script = Path(__file__).with_name('check-bound-sqlite.py')
+        env = {'CARGO_HOME': str(self.home)}
+        command = [sys.executable, '-I', '-B', str(script), '--check-loader-env', '--static-run']
+        subprocess.run(command, env=env, capture_output=True, timeout=10, check=True)
+        os.mkfifo(self.home / 'config.toml')
+        result = subprocess.run(command, env=env, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b'')
+        self.assertEqual(result.stderr.strip(), b'Static build preflight refused inherited or configured overrides')
 
     def test_malformed_target_cli_is_generic(self):
         script = Path(__file__).with_name('check-bound-sqlite.py')
