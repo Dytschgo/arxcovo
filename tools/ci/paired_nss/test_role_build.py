@@ -214,6 +214,13 @@ class Job(unittest.TestCase):
         self.assertNotIn(str(self.job), self.log.getvalue())
         self.assertRaises(ValueError, role.build_roles, self.job, self.deadline)
 
+    def test_live_and_nonlive_admissions_are_distinct(self):
+        self.assertRaises(ValueError, role.build_roles, self.job, self.deadline, live=True)
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"):
+            self.assertRaises(ValueError, role.build_roles, self.job, self.deadline)
+        self.assertFalse(self.calls)
+        self.host.assert_not_called()
+
     def test_deadline_loader_and_host_refuse_before_tools(self):
         with patch.object(time, "monotonic_ns", return_value=self.deadline):
             self.assertRaises(TimeoutError, role.build_roles, self.job, self.deadline)
