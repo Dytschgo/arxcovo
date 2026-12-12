@@ -50,12 +50,16 @@ class Dispatch(unittest.TestCase):
                 with patch.dict(os.environ, ARX_EXPECTED_SHA=sha, GITHUB_SHA=sha, GITHUB_WORKFLOW_SHA=sha):
                     self.assertRaises(ValueError, dispatch.context)
 
-    def test_bounded_public_reads(self):
+    def test_bounded_read_header_is_private(self):
         deadline = time.monotonic_ns() + 10**9
         with patch.object(subprocess, "run") as run:
             run.return_value.stdout = b'{"ok":true}200'
-            self.assertEqual(dispatch._get("git/ref/heads/main", deadline), {"ok": True})
+            run.return_value.returncode = 0
+            self.assertEqual(dispatch._get("git/ref/heads/main", deadline, token="fixture-only"), {"ok": True})
             argv, = run.call_args.args
+            self.assertNotIn("fixture-only", str(argv))
+            self.assertIn("@-", argv)
+            self.assertEqual(run.call_args.kwargs["input"], b"Authorization: Bearer fixture-only\n")
             self.assertEqual(argv[-1], "https://api.github.com/repos/Dytschgo/arxcovo/git/ref/heads/main")
             self.assertIn("--max-filesize", argv)
             self.assertIn("--disable", argv)
@@ -64,7 +68,38 @@ class Dispatch(unittest.TestCase):
             self.assertEqual(set(run.call_args.kwargs["env"]), {"LC_ALL", "PATH"})
             for invalid in (b"{}302", b"{}403", b"error200", b" " * 262145 + b"200"):
                 run.return_value.stdout = invalid
-                self.assertRaises(ValueError, dispatch._get, "git/ref/heads/main", deadline)
+                self.assertRaises(ValueError, dispatch._get, "git/ref/heads/main", deadline, token="fixture-only")
+
+    def test_bounded_failure_code_without_response_data(self):
+        with patch.object(subprocess, "run") as run:
+            for code, response, label in ((22, b"private403", "curl=22 http=403"),
+                                          (6, b"000", "curl=6 http=000"),
+                                          (28, b"private", "curl=28 http=unknown"),
+                                          (0, b"private302", "curl=0 http=302")):
+                run.return_value = subprocess.CompletedProcess([], code, response)
+                with self.assertRaises(dispatch.ReadError) as failure:
+                    dispatch._get("git/ref/heads/main", time.monotonic_ns() + 10**9, token="fixture-only")
+                self.assertEqual(live._failure(failure.exception), "main " + label)
+
+    def test_pr_read_check_cannot_authorize_boot(self):
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request", ARX_BASE_SHA=SHA,
+                        GH_TOKEN="fixture-only"), patch.object(dispatch, "_get") as get:
+            get.side_effect = [HISTORY, HEAD]
+            dispatch.check_reads()
+            self.assertEqual(get.call_count, 2)
+            self.assertNotIn("GH_TOKEN", os.environ)
+            self.assertIsNone(boots._active.get())
+            get.side_effect = [HISTORY, HEAD | {"object": {"type": "commit", "sha": "0" * 40}}]
+            os.environ["GH_TOKEN"] = "fixture-only"
+            self.assertRaises(ValueError, dispatch.check_reads)
+
+    def test_missing_or_invalid_header_stops_before_curl(self):
+        with patch.object(subprocess, "run") as run:
+            for invalid in ("", "embedded space", "first\nsecond", "x" * 4097):
+                with patch.dict(os.environ, GH_TOKEN=invalid):
+                    self.assertRaises(ValueError, dispatch.take_token)
+                    self.assertNotIn("GH_TOKEN", os.environ)
+            run.assert_not_called()
 
     def test_only_reviewed_measurement_matches_units_and_executables(self):
         expected = {name: pin(data) for name, data in live.guest_units.units().items()}
@@ -100,14 +135,22 @@ class Live(unittest.TestCase):
         self.enterContext(patch.object(subprocess, "Popen", side_effect=AssertionError))
         self.closed = False
 
+    def invoke(self):
+        os.environ["GH_TOKEN"] = "fixture-only"
+        status = live.main()
+        self.assertNotIn("GH_TOKEN", os.environ)
+        return status
+
     def tearDown(self):
         self.assertIsNone(boots._active.get())
         self.assertEqual(list(self.parent.iterdir()), [])
         log = self.stdout.getvalue() + self.stderr.getvalue()
         self.assertNotIn("private", log)
+        self.assertNotIn("fixture-only", log)
         self.assertNotIn(str(self.parent), log)
 
     def build_job(self, job, deadline, *, live):
+        self.assertNotIn("GH_TOKEN", os.environ)
         self.assertEqual((job, deadline, live), (self.job, self.end, True))
         self.assertTrue(job.is_dir())
         return ROLES.copy()
@@ -123,6 +166,7 @@ class Live(unittest.TestCase):
             self.closed = True
 
     def run_pair(self, inputs, *, started_ns, deadline_ns):
+        self.assertNotIn("GH_TOKEN", os.environ)
         self.assertIs(boots._active.get()[0], inputs)
         self.assertEqual((started_ns, deadline_ns), (self.start, self.end))
         self.assertFalse(self.closed)
@@ -131,9 +175,10 @@ class Live(unittest.TestCase):
                 for name, index, record in (("A", 3, boots.CONTROL), ("B", 4, boots.CHANGED))}
 
     def test_single_cutoff_exact_bundle_and_sanitized_results(self):
-        self.assertEqual(live.main(), 0)
+        self.assertEqual(self.invoke(), 0)
         self.assertTrue(self.closed)
         self.pair.assert_called_once()
+        self.assertEqual([call.kwargs for call in self.get.call_args_list], [{"token": "fixture-only"}] * 4)
         self.assertEqual([call.args for call in self.get.call_args_list], [
             ("actions/workflows/linux-paired-nss-live.yml/runs?event=workflow_dispatch&head_sha="
              + SHA + "&per_page=2", self.end), ("git/ref/heads/main", self.end)] * 2)
@@ -153,9 +198,9 @@ class Live(unittest.TestCase):
                            ("LD_PRELOAD", ""), ("DyLd_other", "private"), ("GLIBC_TUNABLES", ""),
                            ("ARX_HOSTED_START_NS", str(self.start - boots.BUDGET_NS))):
             with self.subTest(key=key), patch.dict(os.environ, {key: value}):
-                self.assertEqual(live.main(), 1)
+                self.assertEqual(self.invoke(), 1)
         self.runner.side_effect = ValueError("private")
-        self.assertEqual(live.main(), 1)
+        self.assertEqual(self.invoke(), 1)
         self.get.assert_not_called()
         self.build.assert_not_called()
 
@@ -177,9 +222,9 @@ class Live(unittest.TestCase):
                         {"head_sha": "0" * 40}, {"actor": {"login": "other"}},
                         {"repository": RUN["repository"] | {"private": True}}))):
             self.get.side_effect = [bad, HEAD]
-            self.assertEqual(live.main(), 1)
+            self.assertEqual(self.invoke(), 1)
         self.get.side_effect = [HISTORY, HEAD | {"object": {"type": "commit", "sha": "0" * 40}}]
-        self.assertEqual(live.main(), 1)
+        self.assertEqual(self.invoke(), 1)
         self.build.assert_not_called()
         self.pair.assert_not_called()
 
@@ -187,7 +232,7 @@ class Live(unittest.TestCase):
         for late in ([HISTORY | {"total_count": 2}], [HISTORY, HEAD | {"ref": "other"}]):
             self.closed = False
             self.get.side_effect = [HISTORY, HEAD, *late]
-            self.assertEqual(live.main(), 1)
+            self.assertEqual(self.invoke(), 1)
             self.assertTrue(self.closed)
         self.pair.assert_not_called()
 
@@ -196,7 +241,7 @@ class Live(unittest.TestCase):
                     ROLES | {BIN + "gnu": b"private Gnu"}, ROLES | {"extra": b"private"}):
             self.get.side_effect = [HISTORY, HEAD]
             self.build.side_effect = [bad]
-            self.assertEqual(live.main(), 1)
+            self.assertEqual(self.invoke(), 1)
             self.assertFalse(self.job.exists())
         self.staged.assert_not_called()
         self.pair.assert_not_called()
@@ -206,7 +251,7 @@ class Live(unittest.TestCase):
                         {"A": {"elapsed_ms": 1, "record": "private"}, "B": {}}):
             self.get.side_effect = [HISTORY, HEAD] * 2
             self.pair.side_effect = [failure]
-            self.assertEqual(live.main(), 1)
+            self.assertEqual(self.invoke(), 1)
             self.assertTrue(self.closed)
         self.assertNotIn("PASS", self.stdout.getvalue())
         self.assertIn("B transport receipt", self.stderr.getvalue())
@@ -219,6 +264,6 @@ class Live(unittest.TestCase):
                 return result
 
             self.pair.side_effect = expire
-            self.assertEqual(live.main(), 1)
+            self.assertEqual(self.invoke(), 1)
         self.assertIn("phase=cleanup at=deadline", self.stderr.getvalue())
         self.assertNotIn("PASS", self.stdout.getvalue())

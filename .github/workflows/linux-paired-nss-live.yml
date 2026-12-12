@@ -15,6 +15,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   contract:
@@ -36,6 +37,11 @@ jobs:
           persist-credentials: false
       - name: Check the workflow and offline protocol without launching guests
         run: /usr/bin/python3 -I -B -m unittest discover -s tools/ci/paired_nss -p 'test_*.py' -v
+      - name: Check dispatch history and main reads without building or booting
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARX_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: /usr/bin/python3 -I -B -S tools/ci/paired_nss/live_dispatch.py
 
   live:
     if: >-
@@ -81,5 +87,7 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
       - name: Verify one dispatch and run the pinned test-linked pair
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: /usr/bin/python3 -I -B -S tools/ci/paired_nss/live.py

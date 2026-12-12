@@ -25,6 +25,8 @@ else:
 
 def _failure(error):
     # Do not relay exception messages, subprocess output, paths or guest data.
+    if isinstance(error, live_dispatch.ReadError):
+        return error.label
     if isinstance(error, boots.BootError):
         for phase in ("admission", "A inputs", "A transport", "B inputs", "B transport"):
             for reason in ("deadline", "unavailable", "runtime", "ready", "truncated", "challenge",
@@ -72,10 +74,11 @@ def main():
         return (time.monotonic_ns() - start) // 1_000_000 if start is not None else 0
 
     try:
+        token = live_dispatch.take_token()
         start = int(os.environ["ARX_HOSTED_START_NS"])
         deadline = start + boots.BUDGET_NS
         stage._admit_live(start, deadline)
-        live_dispatch.confirm(deadline)
+        live_dispatch.confirm(deadline, token=token)
         boots._left(deadline)
         print(f"test-linked pair sha={os.environ['GITHUB_SHA']} image={os.environ['ImageVersion']} "
               f"elapsed_ms={elapsed()}", flush=True)
@@ -88,7 +91,7 @@ def main():
         boots._left(deadline)
 
         phase = "verify and stage"
-        with stage.verified_inputs(start, deadline, roles=roles) as inputs:
+        with stage.verified_inputs(start, deadline, roles=roles, api_token=token) as inputs:
             for name, (size, digest) in sorted(stage._ROLE_PINS.items()):
                 print(f"verified test-linked {name} bytes={size} sha256={digest}", flush=True)
             for name in ("kernel", "initrd", "base", "control", "changed"):
