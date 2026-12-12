@@ -390,7 +390,7 @@ mod tests {
             .spawn()
             .unwrap_or_else(|_| panic!("child spawn"));
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(10) {
+        loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     // A successful libtest run selecting zero tests is not completion.
@@ -400,8 +400,10 @@ mod tests {
                     );
                     return;
                 }
-                Ok(None) => thread::sleep(Duration::from_millis(10)),
-                Err(_) => break,
+                Ok(None) if start.elapsed() < Duration::from_secs(10) => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) | Err(_) => break,
             }
         }
         let _ = child.kill();
