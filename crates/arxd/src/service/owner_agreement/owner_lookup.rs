@@ -38,7 +38,35 @@ pub(super) trait Qualification {
 
     /// Establish complete, current, unambiguous results for all six calls,
     /// including getgrouplist (even when the reported counts agree).
-    fn verify_complete(&mut self, answers: Lookups<'_>) -> Result<(), Error>;
+    fn verify_complete(&mut self, answers: Lookups<'_>, packing: [Packing; 2])
+    -> Result<(), Error>;
+
+    /// Candidate only. A different valid disagreement must not stand in for
+    /// the independently witnessed host result for this operation.
+    fn verify_reply(&mut self, host: Lookups<'_>) -> Result<(), Error>;
+}
+
+// A discriminator for the pinned guest implementations only. This says
+// nothing about origin without the separately verified dispatch closure.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Packing {
+    Adjacent,
+    Separated,
+}
+
+fn packing(buffer: &[u8], record: &libc::passwd) -> Result<Packing, Error> {
+    let password = field(buffer, record.pw_passwd.cast())?;
+    // GECOS can be empty. Bound it just like the other fields. Keep no
+    // password, home or GECOS bytes and never dereference a libc pointer.
+    let gecos = terminated(buffer, record.pw_gecos.cast())?;
+    field(buffer, record.pw_dir.cast())?;
+    Ok(
+        if password.as_ptr().wrapping_add(password.len() + 1) == gecos.as_ptr() {
+            Packing::Adjacent
+        } else {
+            Packing::Separated
+        },
+    )
 }
 
 struct User {
@@ -95,17 +123,21 @@ impl Records {
 // Inspect only our initialized buffer. Never follow a returned pointer or
 // scan beyond the end, even if libc returns a pointer outside the buffer.
 fn field(buffer: &[u8], pointer: *const u8) -> Result<&[u8], Error> {
-    let offset = pointer
-        .addr()
-        .checked_sub(buffer.as_ptr().addr())
-        .ok_or(Error::Malformed)?;
-    let bytes = CStr::from_bytes_until_nul(buffer.get(offset..).ok_or(Error::Malformed)?)
-        .map_err(|_| Error::Malformed)?
-        .to_bytes();
+    let bytes = terminated(buffer, pointer)?;
     if bytes.is_empty() || bytes.iter().any(|b| matches!(b, b':' | b'\r' | b'\n')) {
         return Err(Error::Malformed);
     }
     Ok(bytes)
+}
+
+fn terminated(buffer: &[u8], pointer: *const u8) -> Result<&[u8], Error> {
+    let offset = pointer
+        .addr()
+        .checked_sub(buffer.as_ptr().addr())
+        .ok_or(Error::Malformed)?;
+    CStr::from_bytes_until_nul(buffer.get(offset..).ok_or(Error::Malformed)?)
+        .map(CStr::to_bytes)
+        .map_err(|_| Error::Malformed)
 }
 
 impl User {
@@ -165,7 +197,7 @@ impl Mapping {
 
 // The only non-native implementation is an inert test fixture.
 trait Calls {
-    fn passwd(&mut self, key: PasswdKey<'_>) -> Result<User, Error>;
+    fn passwd(&mut self, key: PasswdKey<'_>) -> Result<(User, Packing), Error>;
     fn group(&mut self, key: GroupKey) -> Result<Option<Mapping>, Error>;
     fn groups(
         &mut self,
@@ -222,13 +254,13 @@ fn collect(
         .map_err(|_| Error::InvalidLogin)?;
     let key = CString::new(login).map_err(|_| Error::InvalidLogin)?;
     evidence.check_live(login)?;
-    let forward = calls.passwd(PasswdKey::Name(&key))?;
+    let (forward, by_name) = calls.passwd(PasswdKey::Name(&key))?;
     if forward.login != login {
         return Err(Error::Inconsistent);
     }
     let reverse_uid = forward.uid;
     evidence.check_live(login)?;
-    let reverse = calls.passwd(PasswdKey::Uid(reverse_uid))?;
+    let (reverse, by_uid) = calls.passwd(PasswdKey::Uid(reverse_uid))?;
     if reverse.view() != forward.view() {
         return Err(Error::Inconsistent);
     }
@@ -281,11 +313,11 @@ fn collect(
         sudo,
         wheel,
     };
-    evidence.verify_complete(records.lookups())?;
+    evidence.verify_complete(records.lookups(), [by_name, by_uid])?;
     Ok(records)
 }
 
-/// Fixed entry for both proof roles. There is no qualified live caller yet.
+/// Fixed entry for both proof roles. The caller supplies live evidence.
 /// Build once per role with its own qualified libc. This function cannot
 /// identify the linked libc, its NSS modules or the origin of an answer.
 #[cfg(target_os = "linux")]
@@ -304,20 +336,22 @@ mod linux {
     pub(super) struct Linked;
 
     impl Calls for Linked {
-        fn passwd(&mut self, key: PasswdKey<'_>) -> Result<User, Error> {
+        fn passwd(&mut self, key: PasswdKey<'_>) -> Result<(User, Packing), Error> {
             let mut record = linux_nss::empty_passwd();
             let mut buffer = vec![0xff_u8; RECORD_BYTES];
             let (status, result) = linux_nss::passwd(key, &mut record, &mut buffer);
             if !returned(status, &raw mut record, result)? {
                 return Err(Error::Unavailable);
             }
-            User::copy(
+            let layout = packing(&buffer, &record)?;
+            let user = User::copy(
                 &buffer,
                 record.pw_name.cast(),
                 record.pw_uid,
                 record.pw_gid,
                 record.pw_shell.cast(),
-            )
+            )?;
+            Ok((user, layout))
         }
 
         fn group(&mut self, key: GroupKey) -> Result<Option<Mapping>, Error> {

@@ -33,6 +33,7 @@ pub(in super::super) enum Call {
 }
 
 pub(in super::super) struct Fixture {
+    pub(in super::super) packing: [Packing; 2],
     forward: Passwd<'static>,
     reverse: Passwd<'static>,
     primary: Option<Group<'static>>,
@@ -47,6 +48,7 @@ pub(in super::super) struct Fixture {
 impl Default for Fixture {
     fn default() -> Self {
         Self {
+            packing: [Packing::Adjacent; 2],
             forward: USER,
             reverse: USER,
             primary: Some(BASE),
@@ -82,26 +84,27 @@ impl Fixture {
 }
 
 impl Calls for Fixture {
-    fn passwd(&mut self, key: PasswdKey<'_>) -> Result<User, Error> {
-        let record = match key {
+    fn passwd(&mut self, key: PasswdKey<'_>) -> Result<(User, Packing), Error> {
+        let (record, layout) = match key {
             PasswdKey::Name(key) => {
                 self.step(Call::Forward(key.to_bytes().to_vec()))?;
-                self.forward
+                (self.forward, self.packing[0])
             }
             PasswdKey::Uid(uid) => {
                 self.step(Call::Reverse(uid))?;
-                self.reverse
+                (self.reverse, self.packing[1])
             }
         };
         let buffer = [record.login.as_bytes(), b"\0", record.shell, b"\0"].concat();
         let shell = buffer[record.login.len() + 1..].as_ptr();
-        User::copy(
+        let user = User::copy(
             &buffer,
             buffer.as_ptr(),
             record.uid,
             record.primary_gid,
             shell,
-        )
+        )?;
+        Ok((user, layout))
     }
 
     fn group(&mut self, key: GroupKey) -> Result<Option<Mapping>, Error> {
@@ -197,7 +200,11 @@ impl Qualification for Evidence {
         }
         Ok(())
     }
-    fn verify_complete(&mut self, answers: Lookups<'_>) -> Result<(), Error> {
+    fn verify_reply(&mut self, _: Lookups<'_>) -> Result<(), Error> {
+        assert_eq!(self.final_checks, 1);
+        Ok(())
+    }
+    fn verify_complete(&mut self, answers: Lookups<'_>, _: [Packing; 2]) -> Result<(), Error> {
         assert_eq!(answers.membership.login, LOGIN);
         self.final_checks += 1;
         if !self.complete {
@@ -686,6 +693,30 @@ fn linked_entry_refuses_expired_context_before_lookup() {
     );
     assert_eq!((evidence.live_checks, evidence.final_checks), (1, 0));
     assert!(evidence.negatives.is_empty());
+}
+
+#[test]
+fn packing_requires_bounded_native_strings_and_checks_the_nul_boundary() {
+    let mut buffer = *b"x\0\x001061\x001072\0\0/nonexistent\0";
+    let mut record = crate::service::linux_nss::empty_passwd();
+    let start = buffer.as_mut_ptr();
+    record.pw_passwd = start.cast();
+    record.pw_dir = start.wrapping_add(14).cast();
+    record.pw_gecos = start.wrapping_add(2).cast();
+    assert!(packing(&buffer, &record) == Ok(Packing::Adjacent));
+    record.pw_gecos = start.wrapping_add(13).cast();
+    assert!(packing(&buffer, &record) == Ok(Packing::Separated));
+    for invalid in [
+        null_mut(),
+        start.wrapping_sub(1),
+        start.wrapping_add(buffer.len()),
+    ] {
+        record.pw_gecos = invalid.cast();
+        assert!(packing(&buffer, &record) == Err(Error::Malformed));
+    }
+    record.pw_gecos = start.wrapping_add(2).cast();
+    *buffer.last_mut().unwrap() = 1;
+    assert!(packing(&buffer, &record) == Err(Error::Malformed));
 }
 
 #[path = "paired.rs"]

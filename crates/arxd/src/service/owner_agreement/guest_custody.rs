@@ -19,6 +19,27 @@ pub struct Backing {
     pub objects: [Object; 4],
 }
 
+impl Backing {
+    // Check enrollment before creating a listening socket, as well as at
+    // the direct resolver constructor used by the custody tests.
+    fn validate(&self, pins: &Pins<'_>) -> Checked<()> {
+        let v = pins.view;
+        if !pins.valid()
+            || self.epoch != v.epoch
+            || self.policy != v.policy
+            || self.image == [0; 32]
+            || leaf_ids(self.objects) != v.files.held
+            || self
+                .objects
+                .iter()
+                .any(|o| o.dev == 0 || o.ino == 0 || o.mount == 0)
+        {
+            return Err(Stop::Enrollment);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Launches {
     pub epoch: Epoch,
@@ -391,18 +412,8 @@ impl<'a, K: Kernel, M: Manager<K::Pidfd>, E: Evidence<K::Pidfd>, T: Clock, O: Or
         (kernel, manager, evidence, clock): (K, M, E, T),
         origin: O,
     ) -> Checked<Self> {
+        backing.validate(&pins)?;
         let v = pins.view;
-        if backing.epoch != v.epoch
-            || backing.policy != v.policy
-            || backing.image == [0; 32]
-            || leaf_ids(backing.objects) != v.files.held
-            || backing
-                .objects
-                .iter()
-                .any(|o| o.dev == 0 || o.ino == 0 || o.mount == 0)
-        {
-            return Err(Stop::Enrollment);
-        }
         let custody = Guest {
             origin,
             role,
@@ -444,7 +455,7 @@ impl<K: Kernel, M: Manager<K::Pidfd>, E: Evidence<K::Pidfd>, T: Clock> Resolver<
         &mut self,
         site: Site<'_>,
         until: Ns,
-        qualify: impl FnOnce(Ns) -> Observation<Q>,
+        qualify: impl FnOnce(Call<'_>) -> Observation<Q>,
     ) -> Checked<Agreement> {
         self.run(until, |rt| rt.client(site, until, qualify))
     }
@@ -452,13 +463,15 @@ impl<K: Kernel, M: Manager<K::Pidfd>, E: Evidence<K::Pidfd>, T: Clock> Resolver<
     pub fn serve<Q: Qualification>(
         &mut self,
         horizon: Ns,
-        qualify: impl FnOnce(Ns) -> Observation<Q>,
+        qualify: impl FnOnce(Call<'_>) -> Observation<Q>,
     ) -> Checked<()> {
         self.run(horizon, |rt| rt.serve(horizon, qualify))
     }
 }
 #[path = "owner_paths.rs"]
 pub mod owner_paths;
+#[path = "guest_roles.rs"]
+pub mod roles;
 
 #[cfg(test)]
 #[path = "guest_custody_tests.rs"]

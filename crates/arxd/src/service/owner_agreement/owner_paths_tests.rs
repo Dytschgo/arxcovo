@@ -15,6 +15,8 @@ use native_transport::{Monotonic, Pidfd};
 use owner_paths::OwnerResolver;
 use sha2::{Digest as _, Sha256};
 use std::cell::RefCell;
+#[path = "guest_roles_tests.rs"]
+mod guest;
 
 fn bind(
     layout: &Layout,
@@ -62,7 +64,11 @@ fn paired(change_from: usize) -> (OwnerResolver<'static>, Rc<Trace>, Rc<Trace>) 
                         s.kernel.reset();
                         s.kernel.incoming = bytes.to_vec();
                         let mut host = provider(changed);
-                        s.serve_inner(120, qualified, Some(&mut host))?;
+                        s.serve_inner(
+                            120,
+                            |call| guest::live(Role::Service, changed, call),
+                            Some(&mut host),
+                        )?;
                         let gid = if changed { 1073 } else { 1072 };
                         assert_eq!(host.calls[2], LookupCall::Primary(gid));
                         assert_eq!(
@@ -73,7 +79,12 @@ fn paired(change_from: usize) -> (OwnerResolver<'static>, Rc<Trace>, Rc<Trace>) 
                     })
                     .unwrap()
             }));
-            rt.client_inner(site, 100, qualified, Some(&mut provider(false)))
+            rt.client_inner(
+                site,
+                100,
+                |call| guest::live(Role::Candidate, changed, call),
+                Some(&mut provider(false)),
+            )
         })
     });
     (resolver, local, host)
@@ -278,8 +289,8 @@ fn native_candidate_never_falls_back_when_external_proof_is_unavailable() {
         source.backing,
         Unavailable,
         Unavailable,
-        || Ok(Monotonic.now()? + 1_000_000_000),
-        |_, _, _| -> Observation<lookup::tests::Evidence> { unreachable!() },
+        |_| Ok(Monotonic.now()? + 1_000_000_000),
+        |_| -> Observation<lookup::tests::Evidence> { unreachable!() },
     )
     .unwrap();
     assert_eq!(resolver.account(LOGIN).err(), Some(Error::Identity));

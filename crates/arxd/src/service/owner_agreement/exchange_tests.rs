@@ -63,8 +63,8 @@ pub(super) fn pins() -> Pins<'static> {
     }
 }
 
-pub(super) fn qualified(until: Ns) -> Observation<Evidence> {
-    assert_eq!(until, 100);
+pub(super) fn qualified(call: Call<'_>) -> Observation<Evidence> {
+    assert_eq!(call.deadline_ns, 100);
     Ok(Evidence::qualified())
 }
 pub(super) fn reply(call: Call<'_>, drift: bool) -> Vec<u8> {
@@ -317,7 +317,7 @@ impl Lab {
         &mut self,
         site: Site<'_>,
         until: Ns,
-        qualify: impl FnOnce(Ns) -> Observation<Q>,
+        qualify: impl FnOnce(Call<'_>) -> Observation<Q>,
     ) -> Checked<Agreement> {
         self.client_inner(site, until, qualify, Some(&mut provider(false)))
     }
@@ -326,7 +326,7 @@ impl Lab {
         &mut self,
         horizon: Ns,
         host: &mut Script,
-        qualify: impl FnOnce(Ns) -> Observation<Q>,
+        qualify: impl FnOnce(Call<'_>) -> Observation<Q>,
     ) -> Checked<()> {
         self.serve_inner(horizon, qualify, Some(host))
     }
@@ -878,6 +878,7 @@ fn replay_state_survives_failure_and_does_not_evict() {
         run(&mut l).unwrap();
         l.kernel.reset();
         l.kernel.socket.cookie -= 1;
+        l.kernel.challenge = [19; 32];
         assert_eq!(run(&mut l), Err(Stop::Peer));
         let mut l = lab(role);
         l.cookies.extend(1..=CAP as u64);
@@ -966,7 +967,7 @@ fn custody_qualification_and_final_evidence_gate_comparison_credit() {
             assert_eq!(run(&mut l), Err(Stop::Custody));
         }
         let mut l = lab(role);
-        let deny = |_: Ns| Ok(Evidence::expired());
+        let deny = |_: Call<'_>| Ok(Evidence::expired());
         let result = match role {
             Role::Candidate => l.scripted_client(BIND, 100, deny).map(|_| ()),
             Role::Service => l.scripted_serve(120, &mut provider(false), deny),
@@ -1045,8 +1046,8 @@ fn invalid_pins_wrong_role_and_missing_qualification_never_authorize() {
 #[cfg(target_os = "linux")]
 #[test]
 fn fixed_roles_refuse_expired_qualification_before_dispatch() {
-    let deny = |until: Ns| {
-        assert_eq!(until, CALL.deadline_ns);
+    let deny = |call: Call<'_>| {
+        assert!(call == CALL);
         Ok(Evidence::expired())
     };
     let mut client = lab(Role::Candidate);
@@ -1054,7 +1055,7 @@ fn fixed_roles_refuse_expired_qualification_before_dispatch() {
         client.client(BIND, 100, deny).err(),
         Some(Stop::Lookup(lookup::Error::Unverified))
     );
-    assert!(client.kernel.sent.is_empty() && client.challenges.is_empty());
+    assert!(client.kernel.sent.is_empty() && client.challenges.contains(&CALL.challenge));
     assert_eq!(client.custody.steps, [Step::Acquire, Step::InitialNames]);
 
     let mut service = lab(Role::Service);

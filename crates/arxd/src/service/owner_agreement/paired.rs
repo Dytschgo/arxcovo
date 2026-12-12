@@ -5,7 +5,7 @@ use super::*;
 
 pub(in super::super::super) const PASSWD: &[u8] = b"fixture:x:1061:1072::/nonexistent:/bin/sh\n";
 pub(in super::super::super) const GROUPS: &[u8] =
-    b"base:x:1072:\nalternate:x:1073:\nextra:x:1074:fixture\nsudo:x:27:\n";
+    b"base:x:1072:\nalternate:x:1073:\nsudo:x:27:\nextra:x:1074:fixture\n";
 const BIND: Request<'static> = Request::Bind { login: LOGIN };
 
 pub(in super::super::super) fn provider(changed: bool) -> Fixture {
