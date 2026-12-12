@@ -1,0 +1,67 @@
+{
+  "name": "D2 cold SQLite evidence (diagnostic only)",
+  "on": {
+    "pull_request": {
+      "types": [
+        "opened"
+      ],
+      "branches": [
+        "main"
+      ],
+      "paths": [
+        ".github/workflows/d2-evidence.yml",
+        "scripts/d2-evidence.test.mjs",
+        "tools/ci/d2-evidence/**"
+      ]
+    }
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "jobs": {
+    "cold": {
+      "if": "${{ github.event_name == 'pull_request' && github.event.action == 'opened' && github.event.pull_request.draft == true && github.repository == 'Dytschgo/arxcovo' && github.event.repository.private == false && github.event.pull_request.base.repo.full_name == github.repository && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.ref == 'main' && github.event.pull_request.base.sha == '6cfe0e469c9a507863ad7f86f1b2606300aec79c' && github.event.pull_request.head.ref == 'evidence/d2-cold-1212-02' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == '1' && github.event.pull_request.title == format('D2 cold evidence {0}', github.event.pull_request.head.sha) }}",
+      "runs-on": "ubuntu-latest",
+      "timeout-minutes": 15,
+      "steps": [
+        {
+          "name": "Check the stock image and start the cold clock",
+          "shell": "bash",
+          "run": "set -euo pipefail\numask 077\n/usr/bin/python3 -I -B -S - <<'PY'\nimport os, platform, time\nstart = time.monotonic_ns()\nprint(\"phase admission elapsed_ms 0\", flush=True)\nwith open(os.environ[\"GITHUB_ENV\"], \"a\", encoding=\"ascii\") as out:\n    print(\"D2_DEADLINE_NS=\" + str(start + 780_000_000_000), file=out)\naccepted = False\ntry:\n    accepted = (os.environ.get(\"RUNNER_OS\") == \"Linux\" and os.environ.get(\"RUNNER_ARCH\") == \"X64\"\n                and os.geteuid() != 0 and os.environ.get(\"ImageVersion\") == \"20261129.15.1\"\n                and platform.freedesktop_os_release().get(\"PRETTY_NAME\") == \"Ubuntu 26.04.1 LTS\")\nexcept OSError:\n    pass\nprint(\"phase\", \"checkout\" if accepted else \"admission-refused\", \"elapsed_ms\",\n      (time.monotonic_ns() - start) // 1_000_000, flush=True)\nif not accepted:\n    raise SystemExit(1)\nPY",
+          "id": "admission"
+        },
+        {
+          "name": "Check out the independently reviewed ref",
+          "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+          "timeout-minutes": 2,
+          "with": {
+            "ref": "refs/heads/evidence/d2-approved-1212-02",
+            "fetch-depth": 2,
+            "persist-credentials": false
+          },
+          "id": "checkout"
+        },
+        {
+          "name": "Bind the event head, run guards and measure the real build",
+          "shell": "bash",
+          "env": {
+            "EVENT_HEAD": "${{ github.event.pull_request.head.sha }}"
+          },
+          "run": "set -euo pipefail\numask 077\nprintf \"phase source-verification\\n\"\n/usr/bin/python3 -I -B -S - <<'SOURCE'\nimport os, re, subprocess\nexpected = b\"6cfe0e469c9a507863ad7f86f1b2606300aec79c\"\nfiles = [b\".github/workflows/d2-evidence.yml\", b\"scripts/d2-evidence.test.mjs\",\n         b\"tools/ci/d2-evidence/cold_build.py\", b\"tools/ci/d2-evidence/cold_stage.py\",\n         b\"tools/ci/d2-evidence/test_cold_build.py\", b\"tools/ci/d2-evidence/test_cold_stage.py\"]\n\ndef require(ok):\n    if not ok:\n        raise SystemExit(\"source or environment refused\")\n\ndef git(*args):\n    try:\n        proc = subprocess.run([\"/usr/bin/git\", *args], stdin=subprocess.DEVNULL,\n                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)\n    except (OSError, subprocess.TimeoutExpired):\n        raise SystemExit(\"source inspection failed\") from None\n    require(proc.returncode == 0)\n    return proc.stdout\n\n# Preserve the original caller until inherited loader names have been checked.\nupper = str.maketrans(\"abcdefghijklmnopqrstuvwxyz\", \"ABCDEFGHIJKLMNOPQRSTUVWXYZ\")\nfor key in os.environ:\n    name = key.translate(upper)\n    require(name != \"LD_PRELOAD\" and not name.startswith(\"DYLD_\"))\nhead = os.environ.get(\"EVENT_HEAD\", \"\")\nrequire(re.fullmatch(r\"[a-f0-9]{40}\", head))\nrequire(git(\"rev-parse\", \"--verify\", \"HEAD\") == head.encode(\"ascii\") + b\"\\n\")\nrequire(git(\"show\", \"-s\", \"--format=%P\", \"HEAD\") == expected + b\"\\n\")\ndelta = git(\"diff-tree\", \"--no-commit-id\", \"--no-renames\", \"-r\", \"--name-status\", \"-z\", \"HEAD^\", \"HEAD\")\nrequire(delta == b\"\".join(b\"A\\0\" + name + b\"\\0\" for name in files))\nentries = git(\"ls-tree\", \"-r\", \"-z\", \"HEAD\", \"--\", files[0], files[1], \"tools/ci/d2-evidence\")\nrows = entries.split(b\"\\0\")\nrequire(len(rows) == len(files) + 1 and rows[-1] == b\"\")\nfor path, row in zip(files, rows[:-1]):\n    header, sep, name = row.partition(b\"\\t\")\n    require(sep and name == path and re.fullmatch(rb\"100644 blob [0-9a-f]{40}\", header))\nrequire(git(\"status\", \"--porcelain\", \"--untracked-files=all\") == b\"\")\nSOURCE\n/usr/bin/python3 -I -B -S - <<'PY'\nimport os, pathlib, subprocess, tempfile, time\nstop = int(os.environ[\"D2_DEADLINE_NS\"])\nproduct_head = \"6cfe0e469c9a507863ad7f86f1b2606300aec79c\"\nscripts = pathlib.Path.cwd() / \"tools/ci/d2-evidence\"\n\nclean = {\"PATH\": \"/usr/bin:/bin\", \"D2_DEADLINE_NS\": str(stop)}\n\ndef report(phase, status):\n    elapsed = (time.monotonic_ns() - stop + 780_000_000_000) // 1_000_000\n    expired = not 0 <= elapsed < 780_000\n    if expired and status in (0, \"start\"):\n        status = \"deadline\"\n    print(\"phase\", phase, \"elapsed_ms\", elapsed, \"status\", status, flush=True)\n    if expired:\n        raise SystemExit(\"cold phase failed\")\n\ndef run(phase, *args, cwd=None, env=None):\n    report(phase, \"start\")\n    left = (stop - time.monotonic_ns()) // 1_000_000_000\n    if left <= 1:\n        report(phase, \"deadline\")\n        raise SystemExit(\"cold budget exhausted\")\n    # Only the reviewed staging/driver pair emits public diagnostic facts.\n    output = None if phase == \"staging-and-build\" else subprocess.DEVNULL\n    try:\n        rc = subprocess.run([\"/usr/bin/timeout\", \"--signal=KILL\", str(left), *args],\n                            cwd=cwd, env=env, stdin=subprocess.DEVNULL,\n                            stdout=output, stderr=subprocess.DEVNULL).returncode\n    except OSError:\n        report(phase, \"launch-failed\")\n        raise SystemExit(\"cold phase failed\") from None\n    report(phase, rc)\n    if rc != 0:\n        raise SystemExit(\"cold phase failed\")\n\n# The disposable hosted runner owns disposal of this private RUNNER_TEMP tree.\n# Avoid an unbounded recursive delete on both success and failure.\nreport(\"workspace\", \"start\")\ntry:\n    tmp = pathlib.Path(tempfile.mkdtemp(prefix=\"d2-cold-\", dir=os.environ[\"RUNNER_TEMP\"]))\n    product = tmp / \"product\"\n    work = tmp / \"work\"\n    work.mkdir(mode=0o700)\n    discovery = tmp / \"discovery\"\n    discovery.mkdir(mode=0o700)\n    scratch = str(discovery)\nexcept (OSError, KeyError):\n    report(\"workspace\", \"setup-failed\")\n    raise SystemExit(\"cold phase failed\") from None\nrun(\"discovery\", \"/usr/bin/python3\", \"-I\", \"-B\", \"-m\", \"unittest\", \"discover\", \"-s\", str(scripts),\n    \"-p\", \"test_cold_*.py\", env=dict(clean, TMP=scratch, TEMP=scratch, TMPDIR=scratch))\nrun(\"product-checkout\", \"/usr/bin/git\", \"worktree\", \"add\", \"--quiet\", \"--detach\", str(product), product_head)\nrun(\"staging-and-build\", \"/usr/bin/python3\", \"-I\", \"-B\", str(scripts / \"cold_stage.py\"), str(work),\n    cwd=product, env=clean)\nrun(\"product-cleanup\", \"/usr/bin/git\", \"worktree\", \"remove\", str(product))\nreport(\"measurement-finished\", 0)\nprint(\"Diagnostic only. Independent release qualification remains pending.\")\nPY",
+          "id": "measure"
+        },
+        {
+          "name": "Report the cold job outcome",
+          "if": "${{ always() }}",
+          "shell": "bash",
+          "env": {
+            "ADMISSION": "${{ steps.admission.outcome }}",
+            "CHECKOUT": "${{ steps.checkout.outcome }}",
+            "MEASURE": "${{ steps.measure.outcome }}"
+          },
+          "run": "set -euo pipefail\numask 077\n/usr/bin/python3 -I -B -S - <<'PY'\nimport os, time\nraw = os.environ.get(\"D2_DEADLINE_NS\", \"\")\nif not raw.isdecimal() or len(raw) > 20:\n    raise SystemExit(\"phase admission clock missing\")\nphase = next((key.lower() for key in (\"ADMISSION\", \"CHECKOUT\", \"MEASURE\")\n              if os.environ.get(key) != \"success\"), \"complete\")\nelapsed = (time.monotonic_ns() - int(raw) + 780_000_000_000) // 1_000_000\nif not 0 <= elapsed < 780_000:\n    phase = \"deadline\"\nprint(\"cold outcome\", phase, \"elapsed_ms\", elapsed, flush=True)\nif phase != \"complete\":\n    raise SystemExit(1)\nPY"
+        }
+      ]
+    }
+  }
+}
