@@ -149,6 +149,8 @@ class Assembly(unittest.TestCase):
         flag, command, disk = args
         self.assertEqual((flag, disk), ("-R", f"/proc/self/fd/{fd}"))
         data = self.files[fd][command]
+        if command == "ls -p /work" and self.defect == "missing workspace":
+            return b"".join(line for line in data.splitlines(keepends=True) if b"/arxcovo/" not in line)
         if command == "ls -p /etc" and self.defect == "wrong mode":
             return data.replace(b"/100444/0/0/passwd/", b"/100666/0/0/passwd/")
         if command == "ls -p /" and self.defect == "wrong owner":
@@ -227,9 +229,18 @@ class Assembly(unittest.TestCase):
         with self.assertRaisesRegex(boots.BootError, "unstaged"):
             boots.run_pair(inputs, started_ns=self.start, deadline_ns=self.end)
 
+    def test_readback_rejects_workspace_missing_from_builder_inventory(self):
+        # Simulate an omission shared by the tar builder and its directory list.
+        with patch.object(base, "_DIRECTORIES", base._DIRECTORIES - {"work/arxcovo"}):
+            self.assertEqual(check.main(), 1)
+        self.assertEqual(self.opened, list(range(10, 15)))
+        self.assertIn("readback:", self.err.getvalue())
+        self.runtime.assert_not_called()
+
     def test_readback_drift_or_partial_sealing_discards_the_whole_set(self):
         self.pins()
-        for defect in ("partial", "wrong mode", "wrong owner", "cat /fixture.user", "cat /1061.user", "cat /etc/passwd",
+        for defect in ("partial", "wrong mode", "wrong owner", "missing workspace",
+                       "cat /fixture.user", "cat /1061.user", "cat /etc/passwd",
                        "cat /etc/nsswitch.conf", "cat /" + PID1, "cat /" + DBUS, "cat /" + BIN,
                        "cat /" + UNIT, "cat /" + UNIT + ".d/10-paired.conf",
                        "cat /etc/systemd/system/default.target", "ls -p /etc/systemd/system",

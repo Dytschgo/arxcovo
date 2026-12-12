@@ -57,6 +57,9 @@ def _base(entries):
                 _require(expected.setdefault(str(parent), _DIRECTORY) == _DIRECTORY)
         if name in base_stage._DIRECTORIES:
             _require(expected.setdefault(name, _DIRECTORY) == _DIRECTORY)
+    # guest_roles::drive opens this exact directory on the read-only root.
+    # Require it even if the builder's own inventory drops the leaf.
+    _require(expected.get("work/arxcovo") == _DIRECTORY)
     return expected
 
 

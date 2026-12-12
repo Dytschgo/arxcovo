@@ -153,7 +153,7 @@ def _mode(name):
     return 0o444
 
 
-_DIRECTORIES = {"dev", "proc", "sys", "run", "tmp", "var/tmp", "root", "home", "work",
+_DIRECTORIES = {"dev", "proc", "sys", "run", "tmp", "var/tmp", "root", "home", "work", "work/arxcovo",
                 "etc/dbus-1/system.d", "usr/share/dbus-1/system-services", "var/lib/dbus"}
 _CONFIG = {
     "etc/machine-id": b"197c7f54102147c1af4ba4e4f53c9d76\n",

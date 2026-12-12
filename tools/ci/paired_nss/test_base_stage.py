@@ -85,6 +85,19 @@ class Contract(unittest.TestCase):
                 self.assertRaises(ValueError, base._root_tar, io.BytesIO(), {path: b"x"},
                                   base._roles(ROLES), time.monotonic_ns() + 10**9)
 
+    def test_read_only_root_contains_control_binding_workspace(self):
+        for entries in (base._INPUT_ONLY, base._roles(ROLES)):
+            with self.subTest(target=entries["etc/systemd/system/default.target"]):
+                stream = io.BytesIO()
+                base._root_tar(stream, {}, entries, time.monotonic_ns() + 10**9)
+                stream.seek(0)
+                with tarfile.open(fileobj=stream) as root:
+                    for name in ("work", "work/arxcovo"):
+                        self.assertIn(name, root.getnames())
+                        member = root.getmember(name)
+                        self.assertTrue(member.isdir())
+                        self.assertEqual((member.uid, member.gid, member.mode), (0, 0, 0o755))
+
     def test_clean_root_exact_overlay_and_dependencies(self):
         packages = {n: n.encode() for _, _, files in base.PACKAGES.values() for n in files}
         roles = ROLES | {"etc/systemd/system/arxcovo-events.socket": b"socket",
