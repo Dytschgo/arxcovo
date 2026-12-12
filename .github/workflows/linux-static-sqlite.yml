@@ -1,0 +1,92 @@
+name: Linux static SQLite
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/linux-static-sqlite.yml
+      - tools/ci/linux-static-sqlite.py
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/linux-static-sqlite.yml
+      - tools/ci/linux-static-sqlite.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static-sqlite:
+    if: >-
+      ${{ github.repository == 'Dytschgo/arxcovo' &&
+          github.event.repository.private == false &&
+          ((github.event_name == 'pull_request' &&
+            github.event.pull_request.base.repo.full_name == github.repository &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            github.base_ref == 'main' &&
+            github.head_ref == 'test/linux-static-sqlite-hosted') ||
+           ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+            github.ref == 'refs/heads/main')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Start the diagnostic clock and check the caller
+        id: admission
+        shell: bash
+        run: |
+          /usr/bin/python3 -I -B -S - <<'PY'
+          import os, re, time
+          start = time.monotonic_ns()
+          env = os.environ
+          with open(env["GITHUB_ENV"], "a", encoding="ascii") as out:
+              print(f"ARX_HOSTED_START_NS={start}", file=out)
+          print("phase admission elapsed_ms 0", flush=True)
+          if any(key.upper().startswith(("LD_", "DYLD_")) for key in env):
+              raise SystemExit("inherited loader override refused")
+          # GitHub expression string comparisons ignore case; branch names do not.
+          if env["GITHUB_EVENT_NAME"] == "pull_request":
+              if (env["GITHUB_BASE_REF"] != "main"
+                      or env["GITHUB_HEAD_REF"] != "test/linux-static-sqlite-hosted"
+                      or not re.fullmatch(r"refs/pull/[1-9][0-9]*/merge", env["GITHUB_REF"])):
+                  raise SystemExit("pull request ref refused")
+          elif env["GITHUB_REF"] != "refs/heads/main":
+              raise SystemExit("main ref required")
+          PY
+
+      - name: Check out the triggering commit
+        id: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        timeout-minutes: 2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Stage stock tools and run the merged SQLite verifier
+        id: verify
+        shell: bash
+        run: /usr/bin/python3 -I -B -S tools/ci/linux-static-sqlite.py
+
+      - name: Report the job outcome
+        if: ${{ always() }}
+        shell: bash
+        env:
+          ADMISSION: ${{ steps.admission.outcome }}
+          CHECKOUT: ${{ steps.checkout.outcome }}
+          VERIFY: ${{ steps.verify.outcome }}
+        run: |
+          /usr/bin/python3 -I -B -S - <<'PY'
+          import os, time
+          phase = next((key.lower() for key in ("ADMISSION", "CHECKOUT", "VERIFY")
+                        if os.environ.get(key) != "success"), "complete")
+          start = os.environ.get("ARX_HOSTED_START_NS", "")
+          if not start.isascii() or not start.isdecimal() or len(start) > 20:
+              raise SystemExit(f"outcome {phase} elapsed_ms unavailable")
+          elapsed = (time.monotonic_ns() - int(start)) // 1_000_000
+          if phase == "complete" and not 0 <= elapsed < 780_000:
+              phase = "deadline"
+          print(f"outcome {phase} elapsed_ms {elapsed}", flush=True)
+          if phase != "complete":
+              raise SystemExit(1)
+          PY
