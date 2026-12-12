@@ -19,6 +19,14 @@ mod custody;
 ))]
 #[path = "guest_custody.rs"]
 pub(super) mod guest_custody;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[path = "native_transport.rs"]
+pub(super) mod native_transport;
 use custody::Snapshot;
 pub(super) use custody::{Sample, Step};
 use std::collections::BTreeSet;
@@ -27,6 +35,7 @@ use std::ffi::CStr;
 pub(super) type Digest = [u8; 32];
 pub(super) type Id = [u8; 16];
 pub(super) type Ns = u64;
+#[derive(Debug)]
 pub(super) struct Missing;
 pub(super) type Observation<T> = Result<T, Missing>;
 

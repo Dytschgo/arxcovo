@@ -1,0 +1,374 @@
+//! ADR 0101 proof transport. Endpoint ancestry and the manager, namespace,
+//! image and account-view evidence belong to the separately enrolled proof.
+#![forbid(unsafe_code)]
+
+use super::super::transport_uapi as uapi;
+
+use super::{
+    Clock, Connected, Credentials, Digest, FileId, Kernel, Message, Missing, Ns, Observation,
+    ReadKind, Role, Socket, Task,
+};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    fs::{fstat, fstatfs},
+    io::{Errno, FdFlags, fcntl_getfd},
+    net::{
+        self, AddressFamily, SendFlags, Shutdown, SocketAddrUnix, SocketFlags, SocketType, sockopt,
+    },
+    process::{getegid, geteuid, getpid},
+    rand::{GetRandomFlags, getrandom},
+    time::{ClockId, clock_gettime},
+};
+use std::{
+    cell::Cell,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    sync::Arc,
+    time::Duration,
+};
+
+const ENDPOINT: &std::ffi::CStr = c"/run/arxcovo-account-proof/exchange.sock";
+const FLAGS: SocketFlags = SocketFlags::NONBLOCK.union(SocketFlags::CLOEXEC);
+
+pub(in super::super) struct Monotonic;
+
+impl Clock for Monotonic {
+    fn now(&mut self) -> Observation<Ns> {
+        let now = clock_gettime(ClockId::Monotonic);
+        let seconds = u64::try_from(now.tv_sec).map_err(|_| Missing)?;
+        let nanos = u64::try_from(now.tv_nsec).map_err(|_| Missing)?;
+        seconds
+            .checked_mul(1_000_000_000)
+            .and_then(|base| base.checked_add(nanos))
+            .ok_or(Missing)
+    }
+}
+
+impl From<Errno> for Missing {
+    fn from(_: Errno) -> Self {
+        Self
+    }
+}
+
+fn remaining(until: Ns) -> Observation<Timespec> {
+    let nanos = until.checked_sub(Monotonic.now()?).filter(|n| *n > 0);
+    Timespec::try_from(Duration::from_nanos(nanos.ok_or(Missing)?)).map_err(|_| Missing)
+}
+
+fn before(until: Ns) -> Observation<()> {
+    remaining(until).map(|_| ())
+}
+
+fn retry<T>(until: Ns, mut operation: impl FnMut() -> rustix::io::Result<T>) -> Observation<T> {
+    loop {
+        before(until)?;
+        match operation() {
+            Err(Errno::INTR) => {}
+            result => {
+                let result = result?;
+                before(until)?;
+                return Ok(result);
+            }
+        }
+    }
+}
+
+/// Poll with an absolute cutoff. Original peer exit also wakes a wait, even
+/// if a different process retains a duplicate of the connected socket.
+fn ready(
+    fd: &OwnedFd,
+    events: PollFlags,
+    original: Option<&Pidfd>,
+    allow_hup: bool,
+    until: Ns,
+) -> Observation<()> {
+    let mut pollfds = [PollFd::new(fd, events), PollFd::new(fd, PollFlags::empty())];
+    let count = if let Some(original) = original {
+        pollfds[1] = PollFd::new(original, PollFlags::IN);
+        2
+    } else {
+        1
+    };
+    loop {
+        match poll(&mut pollfds[..count], Some(&remaining(until)?)) {
+            Err(Errno::INTR) => continue,
+            Ok(0) => return Err(Missing),
+            result => result?,
+        };
+        before(until)?;
+        let seen = pollfds[0].revents();
+        let closed = seen.contains(PollFlags::HUP) && !allow_hup;
+        if closed
+            || seen.intersects(PollFlags::ERR | PollFlags::NVAL)
+            || !pollfds[1].revents().is_empty()
+            || !seen.intersects(events)
+        {
+            return Err(Missing);
+        }
+        return Ok(());
+    }
+}
+
+pub(in super::super) struct Pidfd(Arc<OwnedFd>);
+
+impl AsFd for Pidfd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl Pidfd {
+    fn check(&self, until: Ns) -> Observation<()> {
+        let mut fds = [PollFd::new(self, PollFlags::IN)];
+        if retry(until, || poll(&mut fds, Some(&Timespec::default())))? != 0 {
+            return Err(Missing);
+        }
+        Ok(())
+    }
+
+    fn id(&self, until: Ns) -> Observation<FileId> {
+        let stat = retry(until, || fstat(self))?;
+        if !uapi::is_pidfs(retry(until, || fstatfs(self))?.f_type)
+            || !retry(until, || fcntl_getfd(self))?.contains(FdFlags::CLOEXEC)
+        {
+            return Err(Missing);
+        }
+        let id = FileId {
+            dev: stat.st_dev,
+            ino: stat.st_ino,
+        };
+        id.valid().then_some(id).ok_or(Missing)
+    }
+}
+
+pub(in super::super) struct Connection {
+    fd: OwnedFd,
+    original: Pidfd,
+    // Once both writes are shut down, Linux reports POLLHUP whether or
+    // not the peer still holds its socket. Continue checking its pidfd.
+    write_shutdown: Cell<bool>,
+}
+
+impl Connection {
+    fn flags(&self, until: Ns) -> Observation<PollFlags> {
+        let mut fds = [PollFd::new(&self.fd, PollFlags::RDHUP)];
+        retry(until, || poll(&mut fds, Some(&Timespec::default())))?;
+        let seen = fds[0].revents();
+        if seen.intersects(PollFlags::ERR | PollFlags::NVAL)
+            || (seen.contains(PollFlags::HUP) && !self.write_shutdown.get())
+        {
+            return Err(Missing);
+        }
+        self.original.check(until)?;
+        Ok(seen)
+    }
+}
+
+enum Endpoint {
+    Candidate(SocketAddrUnix),
+    Service(OwnedFd),
+}
+
+pub(in super::super) struct NativeKernel(Endpoint);
+
+impl NativeKernel {
+    pub(in super::super) fn candidate() -> Observation<Self> {
+        Ok(Self::candidate_at(SocketAddrUnix::new(ENDPOINT)?))
+    }
+
+    /// The proof harness owns the fixed endpoint's protected parent, access
+    /// and lifetime. Bind fails if the leaf already exists.
+    #[cfg(not(test))]
+    pub(in super::super) fn service() -> Observation<Self> {
+        Self::listen_at(&SocketAddrUnix::new(ENDPOINT)?).map_err(Into::into)
+    }
+
+    fn candidate_at(address: SocketAddrUnix) -> Self {
+        Self(Endpoint::Candidate(address))
+    }
+
+    fn listen_at(address: &SocketAddrUnix) -> rustix::io::Result<Self> {
+        let listener = net::socket_with(AddressFamily::UNIX, SocketType::SEQPACKET, FLAGS, None)?;
+        credential_delivery(&listener)?;
+        net::bind(&listener, address)?;
+        net::listen(&listener, 8)?;
+        Ok(Self(Endpoint::Service(listener)))
+    }
+}
+
+fn credential_delivery(fd: &OwnedFd) -> rustix::io::Result<()> {
+    sockopt::set_socket_passcred(fd, true)?;
+    uapi::enable_passpidfd(fd)
+}
+
+fn local_credentials() -> Credentials {
+    Credentials {
+        pid: getpid().as_raw_nonzero().get().cast_unsigned(),
+        uid: geteuid().as_raw(),
+        gid: getegid().as_raw(),
+    }
+}
+
+impl Kernel for NativeKernel {
+    type Socket = Connection;
+    type Pidfd = Pidfd;
+
+    fn open(&mut self, role: Role, until: Ns) -> Observation<Connected<Connection, Pidfd>> {
+        let fd = match (&self.0, role) {
+            (Endpoint::Candidate(address), Role::Candidate) => {
+                let fd = retry(until, || {
+                    net::socket_with(AddressFamily::UNIX, SocketType::SEQPACKET, FLAGS, None)
+                })?;
+                retry(until, || credential_delivery(&fd))?;
+                // AF_UNIX nonblocking connect reports EAGAIN for a saturated
+                // listener. Refuse that connection rather than retrying later.
+                retry(until, || net::connect(&fd, address))?;
+                fd
+            }
+            (Endpoint::Service(listener), Role::Service) => loop {
+                ready(listener, PollFlags::IN, None, false, until)?;
+                if let Some(fd) = retry(until, || match net::accept_with(listener, FLAGS) {
+                    Err(Errno::AGAIN) => Ok(None),
+                    result => result.map(Some),
+                })? {
+                    retry(until, || credential_delivery(&fd))?;
+                    break fd;
+                }
+            },
+            _ => return Err(Missing),
+        };
+        let original = Pidfd(Arc::new(retry(until, || uapi::peer_pidfd(&fd))?));
+        let socket = Connection {
+            fd,
+            original: Pidfd(Arc::clone(&original.0)),
+            write_shutdown: Cell::new(false),
+        };
+        let observed = self.socket(&socket, until)?;
+        if !observed.passcred
+            || !observed.passpidfd
+            || !self
+                .live(&original, until)?
+                .matches(observed.peer, observed.peer_pidfs)
+        {
+            return Err(Missing);
+        }
+        Ok(Connected { socket, original })
+    }
+
+    fn socket(&mut self, s: &Connection, until: Ns) -> Observation<Socket> {
+        s.flags(until)?;
+        let current = Pidfd(Arc::new(retry(until, || uapi::peer_pidfd(&s.fd))?));
+        let peer_pidfs = s.original.id(until)?;
+        if current.id(until)? != peer_pidfs {
+            return Err(Missing);
+        }
+        let observed = Socket {
+            cookie: retry(until, || sockopt::socket_cookie(&s.fd))?,
+            local: local_credentials(),
+            peer: retry(until, || uapi::peer_credentials(&s.fd))?,
+            peer_pidfs,
+            passcred: retry(until, || sockopt::socket_passcred(&s.fd))?,
+            passpidfd: retry(until, || uapi::passpidfd(&s.fd))?,
+        };
+        s.flags(until)?;
+        Ok(observed)
+    }
+
+    fn live(&mut self, h: &Pidfd, until: Ns) -> Observation<Task> {
+        h.check(until)?;
+        let pidfs = h.id(until)?;
+        // PIDFD_GET_INFO reads the task attached to this fd. It reports IDs in
+        // the caller's namespaces. Qualification must establish shared namespaces.
+        let info = retry(until, || uapi::task_info(h.as_fd()))?;
+        h.check(until)?;
+        Ok(Task {
+            pidfs,
+            pid: info.pid,
+            tgid: info.tgid,
+            uids: [info.ruid, info.euid, info.suid, info.fsuid],
+            gids: [info.rgid, info.egid, info.sgid, info.fsgid],
+            exited: false,
+        })
+    }
+
+    fn send_record(&mut self, s: &Connection, bytes: &[u8], until: Ns) -> Observation<usize> {
+        loop {
+            ready(&s.fd, PollFlags::OUT, Some(&s.original), false, until)?;
+            if let Some(sent) = retry(until, || {
+                match net::send(&s.fd, bytes, SendFlags::NOSIGNAL) {
+                    Err(Errno::AGAIN) => Ok(None),
+                    result => result.map(Some),
+                }
+            })? {
+                return Ok(sent);
+            }
+        }
+    }
+
+    fn shutdown_write(&mut self, s: &Connection, until: Ns) -> Observation<()> {
+        retry(until, || net::shutdown(&s.fd, Shutdown::Write))?;
+        s.write_shutdown.set(true);
+        s.flags(until)?;
+        Ok(())
+    }
+
+    fn recv(&mut self, s: &Connection, out: &mut [u8], until: Ns) -> Observation<Message<Pidfd>> {
+        let snapshot = self.socket(s, until)?;
+        if out.is_empty() || !snapshot.passcred || !snapshot.passpidfd {
+            return Err(Missing);
+        }
+        let message = loop {
+            ready(
+                &s.fd,
+                PollFlags::IN,
+                Some(&s.original),
+                s.write_shutdown.get(),
+                until,
+            )?;
+            if let Some(received) = retry(until, || match uapi::receive(&s.fd, out) {
+                Err(Errno::AGAIN) => Ok(None),
+                result => result.map(Some),
+            })? {
+                break received;
+            }
+        };
+        let seen = s.flags(until)?;
+        // A zero-length skb carries credentials (or reports control
+        // truncation). A drained receive queue after peer shutdown does not.
+        let kind = if message.bytes > 0 || message.controls > 0 {
+            ReadKind::Packet
+        } else if !message.truncated
+            && !message.control_truncated
+            && !message.unexpected
+            && seen.contains(PollFlags::RDHUP)
+        {
+            ReadKind::VerifiedEnd
+        } else {
+            ReadKind::Ambiguous
+        };
+        Ok(Message {
+            kind,
+            bytes: message.bytes,
+            truncated: message.truncated,
+            control_truncated: message.control_truncated,
+            controls: message.controls,
+            unexpected: message.unexpected,
+            credentials: message.credentials,
+            sender: message.sender.map(|fd| Pidfd(Arc::new(fd))),
+        })
+    }
+
+    fn challenge(&mut self, until: Ns) -> Observation<Digest> {
+        let mut bytes = [0u8; 32];
+        if retry(until, || {
+            getrandom(&mut bytes[..], GetRandomFlags::NONBLOCK)
+        })? != bytes.len()
+        {
+            return Err(Missing);
+        }
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+#[path = "native_transport_tests.rs"]
+mod tests;

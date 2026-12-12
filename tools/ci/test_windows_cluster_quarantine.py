@@ -662,8 +662,6 @@ class IdentityInventoryTests(unittest.TestCase):
                     assert_identity_inventory(source, tls, pki)
 
 
-
-
 # Kept in this module because the existing static CI step selects this file.
 HEAVY_FILTER = (
     'test(/^service::unix_bridge::tests::e6::/) | '
@@ -674,25 +672,24 @@ HEAVY_FILTER = (
 
 C15_FILTER = ('test(=cluster::consensus::bound_start::enrollment_ingress::hosted::'
               'clock_reuse_campaign::retained_issuer_replays_exact_request_and_refuses_controlled_expiry)')
+TRANSPORT_FILTER = ('test(=service::owner_agreement::account_exchange::'
+                    'native_transport::tests::native_process_records_reach_exchange_checks)')
 
 
 def assert_heavy_service_group(source):
     import tomllib
-    # Exact semantic shape forbids retries, timeout/fail-fast/default-slot changes,
-    # widened platform scope, extra overrides and accidental extra membership.
-    # Amendment A14 admits the Linux C15 success-output override. The Windows
-    # CI profile adds a JUnit receipt and inherits all execution settings.
+    # Pin every setting. Linux may only retain output for these two tests.
+    linux = [
+        {'platform': 'cfg(target_os = "linux")', 'filter': name, 'success-output': 'final'}
+        for name in (C15_FILTER, TRANSPORT_FILTER)
+    ]
     assert tomllib.loads(source) == {
         'test-groups': {'windows-heavy-service': {'max-threads': 2}},
         'profile': {'default': {'overrides': [{
             'platform': 'cfg(windows)',
             'filter': HEAVY_FILTER,
             'test-group': 'windows-heavy-service',
-        }, {
-            'platform': 'cfg(target_os = "linux")',
-            'filter': C15_FILTER,
-            'success-output': 'final',
-        }]}, 'windows-ci': {'junit': {
+        }, *linux]}, 'windows-ci': {'junit': {
             'path': 'junit.xml',
             'store-success-output': False,
             'store-failure-output': False,
@@ -705,34 +702,36 @@ class HeavyServiceGroupTests(unittest.TestCase):
     def test_windows_only_group_contract_and_mutants(self):
         source = (ROOT / '.config/nextest.toml').read_text(encoding='utf-8')
         assert_heavy_service_group(source)
+        replace = source.replace
+        output = 'success-output = "final"'
         mutants = [
             '',
-            source.replace('windows-heavy-service', 'other-group'),
-            source.replace('max-threads = 2', 'max-threads = 1'),
-            source.replace('max-threads = 2', 'max-threads = 4'),
-            source.replace("platform = 'cfg(windows)'", ''),
-            source.replace('cfg(windows)', 'cfg(any(windows, unix))'),
-            source.replace('cfg(windows)', 'cfg(unix)'),
+            replace('windows-heavy-service', 'other-group'),
+            replace('max-threads = 2', 'max-threads = 1'),
+            replace('max-threads = 2', 'max-threads = 4'),
+            replace("platform = 'cfg(windows)'", ''),
+            replace('cfg(windows)', 'cfg(any(windows, unix))'),
+            replace('cfg(windows)', 'cfg(unix)'),
             source + '\nretries = 1\n',
             source + '\n[profile.ci]\nretries = 1\n',
-            source.replace('[profile.windows-ci.junit]', '[profile.windows-ci]\nretries = 1\n\n[profile.windows-ci.junit]'),
-            source.replace('store-success-output = false', 'store-success-output = true'),
-            source.replace("[[profile.default.overrides]]",
-                           "[profile.default]\nretries = 1\n\n[[profile.default.overrides]]", 1),
-            source.replace('success-output = "final"', 'success-output = "immediate"'),
-            source.replace('success-output = "final"\n', ''),
-            source.replace('success-output = "final"', 'success-output = "final"\nretries = 2'),
-            source.replace('success-output = "final"',
-                           'success-output = "final"\nslow-timeout = "5m"'),
-            source.replace('success-output = "final"',
-                           'success-output = "final"\nthreads-required = 2'),
-            source.replace('cfg(target_os = "linux")', 'cfg(unix)'),
-            source.replace(C15_FILTER, 'test(clock_reuse_campaign)'),
+            replace('[profile.windows-ci.junit]', '[profile.windows-ci]\nretries = 1\n\n[profile.windows-ci.junit]'),
+            replace('store-success-output = false', 'store-success-output = true'),
+            replace("[[profile.default.overrides]]",
+                    "[profile.default]\nretries = 1\n\n[[profile.default.overrides]]", 1),
+            replace(output, 'success-output = "immediate"'),
+            replace(output + '\n', ''),
+            *(replace(output, output + '\n' + option)
+              for option in ('retries = 2', 'slow-timeout = "5m"', 'threads-required = 2')),
+            replace('cfg(target_os = "linux")', 'cfg(unix)'),
+            replace(C15_FILTER, 'test(clock_reuse_campaign)'),
+            replace(TRANSPORT_FILTER, 'test(native_transport)'),
+            replace(TRANSPORT_FILTER, C15_FILTER),
+            replace(TRANSPORT_FILTER + "'", TRANSPORT_FILTER + "'\nretries = 1"),
         ]
         filters = HEAVY_FILTER.split(' | ')
         for item in filters:
-            mutants.append(source.replace(HEAVY_FILTER,
-                                           ' | '.join(f for f in filters if f != item)))
+            mutants.append(replace(HEAVY_FILTER,
+                                    ' | '.join(f for f in filters if f != item)))
         for mutant in mutants:
             with self.subTest(mutant=mutant):
                 with self.assertRaises(AssertionError):

@@ -53,7 +53,7 @@ fn unit(id: &str, value: u8) -> Unit {
         definition: [value; 32],
     }
 }
-fn pins() -> Pins<'static> {
+pub(super) fn pins() -> Pins<'static> {
     Pins {
         view: VIEW,
         candidate: unit("candidate", 1),

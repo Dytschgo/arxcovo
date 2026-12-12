@@ -649,6 +649,10 @@ class InventoryTests(unittest.TestCase):
         self.check(b"[]", "list_parse")
         self.check(b"x" * (w.READ_CAP + 1), "list_parse")
 
+    def test_quarantine_source_fits_verified_reader(self):
+        self.assertLessEqual(len(GUARD_SRC), w.GUARD_SOURCE_CAP,
+                             "quarantine source exceeds the diagnostic inventory limit")
+
     def test_expected_comes_from_the_fixed_guard_file(self):
         self.assertEqual(sorted(w.load_expected(w.RealFs(), str(REPO))), sorted(NAMES))
         fs = FakeFs()
