@@ -8,6 +8,8 @@ pub mod layout;
 pub(crate) mod linux_test_installed;
 pub(crate) mod linux_test_vm_enrollment;
 pub mod native;
+#[cfg(all(test, target_os = "linux"))]
+mod owner_agreement;
 pub mod owner_cli;
 pub mod owner_plan;
 pub mod owner_query;
