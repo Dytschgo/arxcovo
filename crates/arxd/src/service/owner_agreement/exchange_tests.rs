@@ -1,0 +1,985 @@
+//! Inert synthetic observations only. No sockets, manager, clock or accounts.
+use super::super::{Call as LookupCall, Evidence, GROUPS, LOGIN, PASSWD, checked};
+use super::*;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+const CLIENT: Credentials = Credentials {
+    pid: 11,
+    uid: 21,
+    gid: 31,
+};
+const SERVICE: Credentials = Credentials {
+    pid: 12,
+    uid: 22,
+    gid: 32,
+};
+const EPOCH: Epoch = Epoch {
+    boot: [3; 16],
+    release: [4; 32],
+};
+const CALL: Call<'static> = Call {
+    operation: Operation::Bind,
+    challenge: [7; 32],
+    epoch: EPOCH,
+    deadline_ns: 100,
+    local_uid: 1061,
+    local_gid: 1072,
+    login: "fixture",
+};
+const BIND: Site<'static> = Site::Bind("fixture");
+const FILES: [FileId; 2] = [FileId { dev: 1, ino: 1 }, FileId { dev: 1, ino: 2 }];
+const VIEW: View<'static> = View {
+    epoch: EPOCH,
+    policy: [8; 32],
+    candidate_launch: [9; 32],
+    service_launch: [10; 32],
+    files: Files {
+        held: FILES,
+        named: FILES,
+        passwd: PASSWD,
+        group: GROUPS,
+    },
+};
+fn unit(id: &str, value: u8) -> Unit {
+    Unit {
+        object: format!("/org/freedesktop/systemd1/unit/{id}_2eservice"),
+        id: format!("{id}.service"),
+        definition: [value; 32],
+    }
+}
+fn pins() -> Pins<'static> {
+    Pins {
+        view: VIEW,
+        candidate: unit("candidate", 1),
+        service: unit("lookup", 2),
+        bus_id: [8; 16],
+        owner: ":1.0".into(),
+    }
+}
+
+fn qualified(until: Ns) -> Observation<Evidence> {
+    assert_eq!(until, 100);
+    Ok(Evidence::qualified())
+}
+fn reply(call: Call<'_>, drift: bool) -> Vec<u8> {
+    let mut host = provider(false);
+    if drift {
+        host.raw = &[1072];
+    }
+    codec::encode_reply(call, checked(&mut host).lookups(), 5).unwrap()
+}
+
+struct Time {
+    n: usize,
+    fault: Option<(usize, Ns)>,
+}
+impl Clock for Time {
+    fn now(&mut self) -> Observation<Ns> {
+        self.n += 1;
+        Ok(self
+            .fault
+            .filter(|(at, _)| *at == self.n)
+            .map_or(5, |(_, value)| value))
+    }
+}
+struct Handle {
+    task: Task,
+    original: bool,
+    closed: Rc<Cell<usize>>,
+}
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.closed.set(self.closed.get() + 1)
+    }
+}
+struct Bus {
+    value: Managed,
+    n: usize,
+    restart_at: usize,
+    missing_at: usize,
+}
+impl Manager<Handle> for Bus {
+    fn observe(&mut self, h: &Handle, _: Ns) -> Observation<Managed> {
+        assert!(h.original);
+        self.n += 1;
+        if self.n == self.missing_at {
+            return Err(Missing);
+        }
+        let mut v = self.value.clone();
+        if self.n >= self.restart_at {
+            v.invocation = [19; 16]
+        }
+        Ok(v)
+    }
+}
+#[derive(Clone, Copy)]
+enum Fault {
+    Protection,
+    Incomplete,
+    Name(usize),
+    Identity(usize),
+    Passwd,
+    Group,
+    Unavailable,
+}
+
+struct Held {
+    steps: Vec<Step>,
+    fault: Option<(Step, Fault)>,
+    value: View<'static>,
+    n: usize,
+    change_at: usize,
+}
+impl Custody<Handle> for Held {
+    fn sample(&mut self, step: Step, until: Ns) -> Observation<Sample<'_>> {
+        assert_eq!(until, 100);
+        self.steps.push(step);
+        let mut sample = Sample {
+            files: self.value.files,
+            protected: true,
+            complete: true,
+        };
+        if let Some((_, fault)) = self.fault.filter(|(at, _)| *at == step) {
+            match fault {
+                Fault::Protection => sample.protected = false,
+                Fault::Incomplete => sample.complete = false,
+                Fault::Name(i) => sample.files.named[i].ino += 1,
+                Fault::Identity(i) => sample.files.held[i].ino += 1,
+                Fault::Passwd => sample.files.passwd = b"changed",
+                Fault::Group => sample.files.group = b"changed",
+                Fault::Unavailable => return Err(Missing),
+            }
+        }
+        Ok(sample)
+    }
+
+    fn observe(&mut self, original: Option<&Handle>, _: Ns) -> Observation<View<'_>> {
+        if let Some(h) = original {
+            assert!(h.original)
+        }
+        self.n += 1;
+        if self.n == self.change_at {
+            self.value.files.group = b"lost\n";
+        }
+        Ok(self.value)
+    }
+}
+type Responder = Box<dyn FnOnce(&[u8]) -> Vec<u8>>;
+struct Wire {
+    // Fixture role is fixed even when the observed local credentials are corrupted.
+    role: Role,
+    socket: Socket,
+    task: Task,
+    packet: Option<Message<Handle>>,
+    tail: Option<Message<Handle>>,
+    incoming: Vec<u8>,
+    sent: Vec<u8>,
+    challenge: Digest,
+    responder: Option<Responder>,
+    closes: Rc<Cell<usize>>,
+    short: bool,
+    fail_shutdown: bool,
+    shut: bool,
+    socket_reads: usize,
+    swap_at: usize,
+    live_reads: usize,
+    exit_at: usize,
+    limits: Vec<Ns>,
+}
+fn eof() -> Message<Handle> {
+    Message {
+        kind: ReadKind::VerifiedEnd,
+        bytes: 0,
+        truncated: false,
+        control_truncated: false,
+        controls: 0,
+        unexpected: false,
+        credentials: None,
+        sender: None,
+    }
+}
+impl Wire {
+    fn handle(&self, original: bool) -> Handle {
+        Handle {
+            task: self.task,
+            original,
+            closed: self.closes.clone(),
+        }
+    }
+    fn reset(&mut self) {
+        self.socket.cookie += 1;
+        self.sent.clear();
+        self.shut = false;
+        self.packet = Some(Message {
+            kind: ReadKind::Packet,
+            controls: 2,
+            credentials: Some(self.socket.peer),
+            sender: Some(self.handle(false)),
+            ..eof()
+        });
+        self.tail = Some(eof());
+    }
+}
+impl Kernel for Wire {
+    type Socket = u64;
+    type Pidfd = Handle;
+    fn open(&mut self, role: Role, until: Ns) -> Observation<Connected<u64, Handle>> {
+        assert!(role == self.role);
+        self.limits.push(until);
+        Ok(Connected {
+            socket: self.socket.cookie,
+            original: self.handle(true),
+        })
+    }
+    fn socket(&mut self, s: &u64, _: Ns) -> Observation<Socket> {
+        assert_eq!(*s, self.socket.cookie);
+        self.socket_reads += 1;
+        let mut a = self.socket;
+        if self.socket_reads == self.swap_at {
+            a.cookie += 1
+        }
+        Ok(a)
+    }
+    fn live(&mut self, h: &Handle, _: Ns) -> Observation<Task> {
+        self.live_reads += 1;
+        let mut t = h.task;
+        if self.live_reads == self.exit_at {
+            t.exited = true
+        }
+        Ok(t)
+    }
+    fn challenge(&mut self, _: Ns) -> Observation<Digest> {
+        Ok(self.challenge)
+    }
+    fn send_record(&mut self, s: &u64, bytes: &[u8], until: Ns) -> Observation<usize> {
+        assert_eq!(*s, self.socket.cookie);
+        assert!(!self.shut && self.sent.is_empty());
+        if self.role == Role::Service {
+            assert!(self.tail.is_none())
+        }
+        self.limits.push(until);
+        self.sent.extend_from_slice(bytes);
+        Ok(bytes.len() - usize::from(self.short))
+    }
+    fn shutdown_write(&mut self, s: &u64, until: Ns) -> Observation<()> {
+        assert_eq!(*s, self.socket.cookie);
+        assert!(!self.shut && !self.sent.is_empty());
+        self.limits.push(until);
+        if self.fail_shutdown {
+            return Err(Missing);
+        }
+        self.shut = true;
+        if let Some(serve) = self.responder.take() {
+            self.incoming = serve(&self.sent)
+        }
+        Ok(())
+    }
+    fn recv(&mut self, s: &u64, out: &mut [u8], until: Ns) -> Observation<Message<Handle>> {
+        assert_eq!(*s, self.socket.cookie);
+        if self.role == Role::Candidate {
+            assert!(self.shut)
+        }
+        self.limits.push(until);
+        if let Some(mut packet) = self.packet.take() {
+            assert_eq!(
+                out.len(),
+                if self.role == Role::Candidate {
+                    codec::MAX_REPLY
+                } else {
+                    codec::MAX_REQUEST
+                }
+            );
+            packet.bytes = self.incoming.len();
+            let n = out.len().min(packet.bytes);
+            out[..n].copy_from_slice(&self.incoming[..n]);
+            Ok(packet)
+        } else {
+            assert_eq!(out.len(), 1);
+            self.tail.take().ok_or(Missing)
+        }
+    }
+}
+type Lab = Runtime<'static, Wire, Bus, Held, Time>;
+fn lab(role: Role) -> Lab {
+    let p = pins();
+    let (local, peer, unit, incoming) = match role {
+        Role::Candidate => (CLIENT, SERVICE, p.service.clone(), reply(CALL, false)),
+        Role::Service => (
+            SERVICE,
+            CLIENT,
+            p.candidate.clone(),
+            codec::encode_request(CALL, 5).unwrap(),
+        ),
+    };
+    let pidfs = FileId {
+        dev: 9,
+        ino: 1 << 40,
+    };
+    let mut kernel = Wire {
+        role,
+        socket: Socket {
+            cookie: 0,
+            local,
+            peer,
+            peer_pidfs: pidfs,
+            passcred: true,
+            passpidfd: true,
+        },
+        task: Task {
+            pidfs,
+            pid: peer.pid,
+            tgid: peer.pid,
+            uids: [peer.uid; 4],
+            gids: [peer.gid; 4],
+            exited: false,
+        },
+        packet: None,
+        tail: None,
+        incoming,
+        sent: vec![],
+        challenge: CALL.challenge,
+        responder: None,
+        closes: Rc::new(Cell::new(0)),
+        short: false,
+        fail_shutdown: false,
+        shut: false,
+        socket_reads: 0,
+        swap_at: 0,
+        live_reads: 0,
+        exit_at: 0,
+        limits: vec![],
+    };
+    kernel.reset();
+    let manager = Bus {
+        value: Managed {
+            epoch: EPOCH,
+            bus_id: p.bus_id,
+            owner: p.owner.clone(),
+            unit,
+            invocation: [5; 16],
+            active: true,
+            running: true,
+            main: peer,
+        },
+        n: 0,
+        restart_at: usize::MAX,
+        missing_at: 0,
+    };
+    Runtime::fresh_boot(
+        role,
+        p,
+        kernel,
+        manager,
+        Held {
+            steps: Vec::new(),
+            fault: None,
+            value: VIEW,
+            n: 0,
+            change_at: 0,
+        },
+        Time { n: 0, fault: None },
+    )
+    .unwrap()
+}
+fn run(l: &mut Lab) -> Checked<()> {
+    match l.role {
+        Role::Candidate => l.client(BIND, 100, qualified).map(|_| ()),
+        Role::Service => l.serve(120, &mut provider(false), qualified),
+    }
+}
+const ROLES: [Role; 2] = [Role::Candidate, Role::Service];
+
+const STEPS: [Step; 8] = [
+    Step::Acquire,
+    Step::InitialNames,
+    Step::Reopen,
+    Step::HeldBytes,
+    Step::FreshBytes,
+    Step::LastNames,
+    Step::LastHeld,
+    Step::LastFresh,
+];
+
+// Feed the actual request to the reciprocal runtime. Keep both runtimes,
+// including their replay ledgers and draining connections, across calls.
+struct Pair {
+    client: Lab,
+    server: Rc<RefCell<Lab>>,
+}
+
+impl Pair {
+    fn new() -> Self {
+        Self {
+            client: lab(Role::Candidate),
+            server: Rc::new(RefCell::new(lab(Role::Service))),
+        }
+    }
+
+    fn exchange(&mut self, site: Site<'_>, changed: bool) -> Checked<Agreement> {
+        let client = &mut self.client;
+        client.kernel.reset();
+        client.kernel.incoming.clear();
+        client.kernel.challenge = [u8::try_from(client.challenges.len() + 1).unwrap(); 32];
+        client.custody.steps.clear();
+        let server = self.server.clone();
+        client.kernel.responder = Some(Box::new(move |bytes| {
+            let mut s = server.borrow_mut();
+            s.kernel.reset();
+            s.kernel.incoming = bytes.to_vec();
+            let mut host = provider(changed);
+            s.serve(120, &mut host, qualified).unwrap();
+            let gid = if changed { 1073 } else { 1072 };
+            assert_eq!(host.calls[2], LookupCall::Primary(gid));
+            assert_eq!(
+                host.calls[3],
+                LookupCall::Membership(LOGIN.as_bytes().to_vec(), gid)
+            );
+            assert!(s.kernel.shut);
+            assert!(s.kernel.limits.ends_with(&[120, 120, 100, 100, 100]));
+            assert_eq!(s.draining.len(), s.challenges.len());
+            s.kernel.sent.clone()
+        }));
+        client.client(site, 100, qualified)
+    }
+}
+
+#[test]
+fn reciprocal_exchange_real_codec_and_collectors_all_sites() {
+    let mut pair = Pair::new();
+    let bound = pair.exchange(BIND, false).unwrap();
+    assert_eq!(
+        (bound.uid, bound.primary_gid, bound.administrative),
+        (1061, 1072, false)
+    );
+    let id = bound.uid.to_string();
+    let revalidate = Site::Revalidate(LOGIN, &id, bound.primary_gid);
+    let preflight = Site::Preflight(LOGIN, &id, bound.primary_gid);
+    for (site, operation) in [
+        (BIND, Operation::Bind),
+        (revalidate, Operation::Revalidate),
+        (preflight, Operation::Preflight),
+    ] {
+        for changed in [false, true] {
+            let result = pair.exchange(site, changed);
+            if changed {
+                assert_eq!(result.err(), Some(Stop::Compare(Refusal::Disagreement)));
+            } else {
+                let a = result.unwrap();
+                assert_eq!(
+                    (a.uid, a.primary_gid, a.administrative),
+                    (bound.uid, bound.primary_gid, false)
+                );
+            }
+            let client = &pair.client;
+            assert_eq!(client.custody.steps, STEPS);
+            assert!(client.kernel.shut && client.kernel.tail.is_none());
+            let sent = codec::decode_request(&client.kernel.sent, EPOCH, 5).unwrap();
+            assert!(sent.operation == operation && sent.challenge == client.kernel.challenge);
+            assert_eq!(
+                (sent.local_uid, sent.local_gid),
+                (bound.uid, bound.primary_gid)
+            );
+        }
+    }
+    assert_eq!(pair.server.borrow().challenges.len(), 7);
+    assert_eq!(
+        pair.exchange(Site::Preflight(LOGIN, &id, 1073), false)
+            .err(),
+        Some(Stop::Compare(Refusal::StoredIdsChanged))
+    );
+}
+
+#[test]
+fn last_evidence_fault_overrides_alternate_primary_at_every_site() {
+    let bound = Pair::new().exchange(BIND, false).unwrap();
+    let id = bound.uid.to_string();
+    for site in [
+        BIND,
+        Site::Revalidate(LOGIN, &id, bound.primary_gid),
+        Site::Preflight(LOGIN, &id, bound.primary_gid),
+    ] {
+        let mut control = Pair::new();
+        assert_eq!(
+            control.exchange(site, true).err(),
+            Some(Stop::Compare(Refusal::Disagreement))
+        );
+        let base = &control.client;
+        for fault in 0..6 {
+            let mut pair = Pair::new();
+            let c = &mut pair.client;
+            let expected = match fault {
+                0 => {
+                    c.kernel.exit_at = base.kernel.live_reads;
+                    Stop::Peer
+                }
+                1 => {
+                    c.kernel.swap_at = base.kernel.socket_reads;
+                    Stop::Peer
+                }
+                2 => {
+                    c.manager.restart_at = base.manager.n;
+                    Stop::Manager
+                }
+                3 => {
+                    c.manager.missing_at = base.manager.n;
+                    Stop::Missing
+                }
+                4 => {
+                    c.custody.change_at = base.custody.n;
+                    Stop::Custody
+                }
+                _ => {
+                    c.clock.fault = Some((base.clock.n, 100));
+                    Stop::Clock
+                }
+            };
+            assert_eq!(pair.exchange(site, true).err(), Some(expected));
+            assert_eq!(pair.client.custody.steps, STEPS);
+            assert_eq!(pair.server.borrow().draining.len(), 1);
+        }
+        for step in STEPS {
+            for fault in [
+                Fault::Protection,
+                Fault::Incomplete,
+                Fault::Identity(0),
+                Fault::Identity(1),
+                Fault::Name(0),
+                Fault::Name(1),
+                Fault::Passwd,
+                Fault::Group,
+                Fault::Unavailable,
+            ] {
+                let mut pair = Pair::new();
+                pair.client.custody.fault = Some((step, fault));
+                let expected = if matches!(fault, Fault::Unavailable) {
+                    Stop::Missing
+                } else {
+                    Stop::Custody
+                };
+                assert_eq!(pair.exchange(site, true).err(), Some(expected));
+                assert_eq!(pair.client.custody.steps.last(), Some(&step));
+                let early = matches!(step, Step::Acquire | Step::InitialNames);
+                assert_eq!(pair.client.kernel.sent.is_empty(), early);
+                assert_eq!(pair.server.borrow().draining.is_empty(), early);
+            }
+        }
+    }
+}
+
+#[test]
+fn outage_and_stale_request_fail_before_a_reply() {
+    let mut server = lab(Role::Service);
+    let mut host = provider(false);
+    host.fail = Some(1);
+    assert_eq!(
+        server.serve(120, &mut host, qualified),
+        Err(Stop::Lookup(lookup::Error::Unavailable))
+    );
+    assert!(server.kernel.sent.is_empty());
+    server.kernel.reset();
+    let mut fresh = provider(false);
+    assert_eq!(server.serve(120, &mut fresh, qualified), Err(Stop::Replay));
+    assert!(fresh.calls.is_empty() && server.kernel.sent.is_empty());
+}
+
+#[test]
+fn independent_kernel_manager_and_enrollment_must_agree() {
+    for role in ROLES {
+        for i in 0..15 {
+            let mut l = lab(role);
+            let m = &mut l.manager.value;
+            match i {
+                0 => m.owner = ":1.5".into(),
+                1 => m.bus_id = [1; 16],
+                2 => m.invocation = [0; 16],
+                3 => m.epoch.boot = [1; 16],
+                4 => m.epoch.release = [1; 32],
+                5 => m.unit.id = "wrong.service".into(),
+                6 => m.unit.object.push('x'),
+                7 => m.unit.definition = [2 + i; 32],
+                8 => m.active = false,
+                9 => m.running = false,
+                10 => m.main.pid += 1,
+                11 => m.main.uid += 1,
+                12 => m.main.gid += 1,
+                13 => m.main.pid = 0,
+                _ => m.main.uid = 0,
+            }
+            assert_eq!(run(&mut l), Err(Stop::Manager));
+            assert!(l.kernel.sent.is_empty() && l.kernel.packet.is_some());
+        }
+        for i in 0..18 {
+            let mut l = lab(role);
+            let k = &mut l.kernel;
+            match i {
+                0..=3 => k.task.uids[i] += 1,
+                4..=7 => k.task.gids[i - 4] += 1,
+                8 => k.task.tgid += 1,
+                9 => k.task.pid += 1,
+                10 => k.task.pidfs.dev += 1,
+                11 => k.task.pidfs.ino += 1 << 32,
+                12 => k.socket.passpidfd = false,
+                13 => k.socket.passcred = false,
+                14 => k.socket.local.uid = k.socket.peer.uid,
+                15 => k.socket.peer.gid = 0,
+                16 => k.socket.cookie = 0,
+                _ => k.socket.local.pid = k.socket.peer.pid,
+            }
+            assert_eq!(run(&mut l), Err(Stop::Peer));
+            assert!(l.kernel.sent.is_empty() && l.kernel.packet.is_some());
+        }
+    }
+}
+
+#[test]
+fn every_bracket_including_lookup_and_final_rejects_restart_exit_or_disconnect() {
+    for role in ROLES {
+        let mut base = lab(role);
+        run(&mut base).unwrap();
+        assert!(base.manager.n >= 12 && base.manager.n.is_multiple_of(2));
+        for i in 1..=base.manager.n {
+            let mut l = lab(role);
+            if i > 1 {
+                l.manager.restart_at = i;
+                assert_eq!(run(&mut l), Err(Stop::Manager));
+            }
+            let mut l = lab(role);
+            l.manager.missing_at = i;
+            assert_eq!(run(&mut l), Err(Stop::Missing));
+        }
+        for i in 1..=base.kernel.live_reads {
+            let mut l = lab(role);
+            l.kernel.exit_at = i;
+            assert_eq!(run(&mut l), Err(Stop::Peer));
+        }
+        for i in 2..=base.kernel.socket_reads {
+            let mut l = lab(role);
+            l.kernel.swap_at = i;
+            assert_eq!(run(&mut l), Err(Stop::Peer));
+        }
+    }
+}
+
+#[test]
+fn sender_controls_and_even_empty_records_are_checked_in_both_directions() {
+    for role in ROLES {
+        for i in 0..15 {
+            let mut l = lab(role);
+            let k = &mut l.kernel;
+            let msg = k.packet.as_mut().unwrap();
+            match i {
+                0 => msg.controls = 1,
+                1 => msg.controls = 3,
+                2 => msg.credentials = None,
+                3 => msg.sender = None,
+                4 => msg.control_truncated = true,
+                5 => msg.truncated = true,
+                6 => msg.unexpected = true,
+                7 => msg.kind = ReadKind::Ambiguous,
+                8 => msg.kind = ReadKind::VerifiedEnd,
+                9 => k.incoming.clear(),
+                10 => k.incoming = vec![1; codec::MAX_REPLY + 1],
+                11 => msg.credentials.as_mut().unwrap().pid += 1,
+                12 => msg.sender.as_mut().unwrap().task.pidfs.ino += 1 << 32,
+                13 => msg.sender.as_mut().unwrap().task.gids[3] += 1,
+                _ => msg.sender.as_mut().unwrap().task.exited = true,
+            }
+            assert_eq!(
+                run(&mut l),
+                Err(if i < 11 { Stop::Frame } else { Stop::Peer })
+            );
+            assert_eq!(l.kernel.closes.get(), 2);
+        }
+        for i in 0..10 {
+            let mut l = lab(role);
+            let h = l.kernel.handle(false);
+            let tail = l.kernel.tail.as_mut().unwrap();
+            match i {
+                0 => tail.kind = ReadKind::Packet,
+                1 => tail.kind = ReadKind::Ambiguous,
+                2 => tail.bytes = 1,
+                3 => tail.controls = 1,
+                4 => tail.credentials = Some(CLIENT),
+                5 => tail.sender = Some(h),
+                6 => tail.unexpected = true,
+                7 => tail.truncated = true,
+                8 => tail.control_truncated = true,
+                _ => {
+                    tail.kind = ReadKind::Packet;
+                    tail.controls = 2;
+                    tail.sender = Some(h);
+                    tail.credentials = Some(SERVICE)
+                }
+            }
+            assert_eq!(run(&mut l), Err(Stop::Frame));
+            if role == Role::Service {
+                assert!(l.kernel.sent.is_empty())
+            }
+        }
+        let mut l = lab(role);
+        l.kernel.tail = None;
+        assert_eq!(run(&mut l), Err(Stop::Missing));
+        let mut l = lab(role);
+        l.kernel.short = true;
+        assert_eq!(run(&mut l), Err(Stop::Frame));
+        assert!(!l.kernel.shut);
+        let mut l = lab(role);
+        l.kernel.fail_shutdown = true;
+        assert_eq!(run(&mut l), Err(Stop::Missing));
+        let mut l = lab(role);
+        l.kernel.incoming.push(0);
+        assert_eq!(run(&mut l), Err(Stop::Codec(codec::Error::Malformed)));
+    }
+}
+
+#[test]
+fn client_correlates_full_original_and_service_only_uses_authenticated_request() {
+    for call in [
+        Call {
+            operation: Operation::Preflight,
+            ..CALL
+        },
+        Call {
+            login: "other",
+            ..CALL
+        },
+        Call {
+            challenge: [5; 32],
+            ..CALL
+        },
+        Call {
+            deadline_ns: 101,
+            ..CALL
+        },
+        Call {
+            epoch: Epoch {
+                release: [5; 32],
+                ..EPOCH
+            },
+            ..CALL
+        },
+        Call {
+            epoch: Epoch {
+                boot: [6; 16],
+                ..EPOCH
+            },
+            ..CALL
+        },
+        Call {
+            local_uid: 1090,
+            ..CALL
+        },
+        Call {
+            local_gid: 1090,
+            ..CALL
+        },
+    ] {
+        let mut c = lab(Role::Candidate);
+        c.kernel.incoming = reply(call, false);
+        assert_eq!(run(&mut c), Err(Stop::Codec(codec::Error::Context)));
+    }
+    let mut s = lab(Role::Service);
+    let received = Call {
+        operation: Operation::Preflight,
+        challenge: [23; 32],
+        local_gid: 1074,
+        ..CALL
+    };
+    s.kernel.incoming = codec::encode_request(received, 5).unwrap();
+    run(&mut s).unwrap();
+    assert!(s.kernel.sent == reply(received, false));
+    let mut s = lab(Role::Service);
+    s.kernel.incoming = codec::encode_request(
+        Call {
+            epoch: Epoch {
+                boot: [2; 16],
+                ..EPOCH
+            },
+            ..CALL
+        },
+        5,
+    )
+    .unwrap();
+    assert_eq!(run(&mut s), Err(Stop::Codec(codec::Error::Context)));
+    assert!(s.kernel.sent.is_empty());
+}
+
+#[test]
+fn replay_state_survives_failure_and_does_not_evict() {
+    for role in ROLES {
+        for aborted in [false, true] {
+            let mut l = lab(role);
+            if aborted {
+                l.kernel.tail = None
+            }
+            assert_eq!(run(&mut l).is_err(), aborted);
+            l.kernel.reset();
+            assert_eq!(run(&mut l), Err(Stop::Replay));
+            assert!(l.kernel.sent.is_empty());
+        }
+        let mut l = lab(role);
+        run(&mut l).unwrap();
+        l.kernel.reset();
+        l.kernel.socket.cookie -= 1;
+        assert_eq!(run(&mut l), Err(Stop::Peer));
+        let mut l = lab(role);
+        l.cookies.extend(1..=CAP as u64);
+        assert_eq!(run(&mut l), Err(Stop::Capacity));
+    }
+    let mut c = lab(Role::Candidate);
+    c.kernel.challenge = [0; 32];
+    assert_eq!(run(&mut c), Err(Stop::Replay));
+    let mut s = lab(Role::Service);
+    run(&mut s).unwrap();
+    s.kernel.reset();
+    s.kernel.incoming = codec::encode_request(
+        Call {
+            local_uid: 1090,
+            ..CALL
+        },
+        5,
+    )
+    .unwrap();
+    assert_eq!(run(&mut s), Err(Stop::Replay));
+    let mut c = lab(Role::Candidate);
+    run(&mut c).unwrap();
+    c.kernel.reset();
+    c.kernel.challenge = [31; 32];
+    assert_eq!(run(&mut c), Err(Stop::Codec(codec::Error::Context)));
+}
+
+#[test]
+fn expiration_and_rollback_at_each_sample_and_no_deferred_extension() {
+    for role in ROLES {
+        let mut base = lab(role);
+        run(&mut base).unwrap();
+        for i in 1..=base.clock.n {
+            for value in [4, 120] {
+                if i == 1 && value == 4 {
+                    continue;
+                }
+                let mut l = lab(role);
+                l.clock.fault = Some((i, value));
+                assert_eq!(run(&mut l), Err(Stop::Clock));
+            }
+        }
+        let mut l = lab(role);
+        l.clock.fault = Some((base.clock.n, 100));
+        assert_eq!(run(&mut l), Err(Stop::Clock));
+    }
+    let mut s = lab(Role::Service);
+    s.kernel.incoming = codec::encode_request(
+        Call {
+            deadline_ns: 121,
+            ..CALL
+        },
+        5,
+    )
+    .unwrap();
+    assert_eq!(run(&mut s), Err(Stop::Clock));
+    assert!(s.kernel.sent.is_empty());
+    let mut s = lab(Role::Service);
+    s.kernel.incoming = codec::encode_request(
+        Call {
+            deadline_ns: 5,
+            ..CALL
+        },
+        1,
+    )
+    .unwrap();
+    assert_eq!(run(&mut s), Err(Stop::Codec(codec::Error::Expired)));
+}
+
+#[test]
+fn custody_qualification_and_final_evidence_gate_comparison_credit() {
+    for role in ROLES {
+        for i in 0..8 {
+            let mut l = lab(role);
+            let v = &mut l.custody.value;
+            match i {
+                0 => v.files.held[0].ino += 1,
+                1 => v.files.named[1].dev += 1,
+                2 => v.files.passwd = b"changed",
+                3 => v.files.group = b"changed",
+                4 => v.policy = [1; 32],
+                5 => v.candidate_launch = [1; 32],
+                6 => v.service_launch = [1; 32],
+                _ => v.epoch.release = [1; 32],
+            }
+            assert_eq!(run(&mut l), Err(Stop::Custody));
+        }
+        let mut l = lab(role);
+        let deny = |_: Ns| {
+            Ok(Evidence {
+                expires_at: Some(1),
+                ..Evidence::qualified()
+            })
+        };
+        let result = match role {
+            Role::Candidate => l.client(BIND, 100, deny).map(|_| ()),
+            Role::Service => l.serve(120, &mut provider(false), deny),
+        };
+        assert_eq!(result, Err(Stop::Lookup(lookup::Error::Unverified)));
+        assert!(l.kernel.sent.is_empty());
+    }
+    for site in [BIND, Site::Preflight("fixture", "1061", 1072)] {
+        let call = Call {
+            operation: site.parts().0,
+            ..CALL
+        };
+        let mut l = lab(Role::Candidate);
+        l.kernel.incoming = reply(call, true);
+        assert_eq!(
+            l.client(site, 100, qualified).err(),
+            Some(Stop::Compare(Refusal::Disagreement))
+        );
+        let mut lost = lab(Role::Candidate);
+        lost.kernel.incoming = reply(call, true);
+        lost.custody.change_at = l.custody.n;
+        assert_eq!(lost.client(site, 100, qualified).err(), Some(Stop::Custody));
+        let mut restart = lab(Role::Candidate);
+        restart.kernel.incoming = reply(call, true);
+        restart.manager.restart_at = l.manager.n;
+        assert_eq!(
+            restart.client(site, 100, qualified).err(),
+            Some(Stop::Manager)
+        );
+    }
+    let mut c = lab(Role::Candidate);
+    let site = Site::Revalidate("fixture", "01061", 1072);
+    c.kernel.incoming = reply(
+        Call {
+            operation: Operation::Revalidate,
+            ..CALL
+        },
+        false,
+    );
+    assert_eq!(
+        c.client(site, 100, qualified).err(),
+        Some(Stop::Compare(Refusal::StoredIdsChanged))
+    );
+}
+
+#[test]
+fn invalid_pins_wrong_role_and_missing_qualification_never_authorize() {
+    let mut p = pins();
+    p.view.policy = [0; 32];
+    assert!(!p.valid());
+    let mut p = pins();
+    p.candidate = p.service.clone();
+    assert!(!p.valid());
+    let mut c = lab(Role::Candidate);
+    assert_eq!(
+        c.serve(120, &mut provider(false), qualified),
+        Err(Stop::Enrollment)
+    );
+    let mut s = lab(Role::Service);
+    assert_eq!(s.client(BIND, 100, qualified).err(), Some(Stop::Enrollment));
+    assert_eq!(
+        s.serve(120, &mut provider(false), |_| Err::<Evidence, _>(Missing)),
+        Err(Stop::Missing)
+    );
+    assert!(s.kernel.sent.is_empty());
+}

@@ -1,439 +1,665 @@
-//! In-memory, single-use proof harness. The decoder, collectors, codec and
-//! comparison run on synthetic bytes. All trust observations (including
-//! qualification, time and same-view custody) are scripted, never established.
-//! No live identity, transport, clock enforcement or execution authority.
+//! Synthetic proof 2 exchange. All identity, lifetime, time and custody
+//! observations are scripted. No live dispatch, transport or authority.
 #![forbid(unsafe_code)]
 
-use super::super::super::super::account_codec::{self as codec, Epoch, Operation};
-use super::super::super::super::owner_compare::Prepared;
-use super::*;
+use super::super::super::super::account_codec::{self as codec, Call, Epoch, Operation};
+use super::super::super::super::owner_compare::{Agreement, Answers, Lookups, Refusal, Request};
+use super::super::super::super::owner_local::{self, with_local_rows};
+use super::super::super::super::owner_lookup::{self as lookup, Qualification};
+use super::super::super::collect;
+use super::{Fixture, provider};
+#[path = "exchange_custody.rs"]
+mod custody;
+use custody::{Sample, Snapshot, Step};
+use std::collections::BTreeSet;
+use std::ffi::CStr;
 
-const EPOCH: Epoch = Epoch {
-    boot: [1; 16],
-    release: [2; 32],
-};
-const CUTOFF: u64 = 100;
-
-// Each peer token stands for the entire independently verified sender
-// identity in that direction, including task, invocation and image pins.
-// Name targets and held bytes are separate observations for both files.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Observed {
-    requester: u8,
-    responder: u8,
-    epoch: Epoch,
-    policy_view: u8,
-    name_targets: [u8; 2],
-    held_passwd: &'static [u8],
-    held_groups: &'static [u8],
-}
-
-// Trusted fixture pins, never learned from a first observation or a frame.
-const PINNED: Observed = Observed {
-    requester: 1,
-    responder: 2,
-    epoch: EPOCH,
-    policy_view: 3,
-    name_targets: [4, 5],
-    held_passwd: PASSWD,
-    held_groups: GROUPS,
-};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stage {
-    Send,
-    Serve,
-    Reply,
-    Receive,
-    Final,
-}
+type Digest = [u8; 32];
+type Id = [u8; 16];
+type Ns = u64;
+struct Missing;
+type Observation<T> = Result<T, Missing>;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Stop {
+    Missing,
+    Clock,
+    Enrollment,
+    Peer,
+    Manager,
+    Custody,
+    Replay,
+    Capacity,
+    Frame,
     Local(Refusal),
-    Observation(Stage),
-    Clock(Stage),
-    Lookup(Error),
-    Frame(codec::Error),
+    Codec(codec::Error),
+    Lookup(lookup::Error),
     Compare(Refusal),
 }
+type Checked<T> = Result<T, Stop>;
+impl From<Missing> for Stop {
+    fn from(_: Missing) -> Self {
+        Self::Missing
+    }
+}
+impl From<codec::Error> for Stop {
+    fn from(e: codec::Error) -> Self {
+        Self::Codec(e)
+    }
+}
 
-// Explicit trusted call sites. Bound checks retain the original decimal
-// spelling and GID locally. Neither a reply nor a stored ID selects a mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Candidate,
+    Service,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Credentials {
+    pid: u32,
+    uid: u32,
+    gid: u32,
+}
+impl Credentials {
+    fn valid(self) -> bool {
+        (2..=i32::MAX as u32).contains(&self.pid)
+            && !matches!(self.uid, 0 | u32::MAX)
+            && !matches!(self.gid, 0 | u32::MAX)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    dev: u64,
+    ino: u64,
+}
+impl FileId {
+    fn valid(self) -> bool {
+        self.dev != 0 && self.ino != 0
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Task {
+    pidfs: FileId,
+    pid: u32,
+    tgid: u32,
+    // Real, effective, saved, filesystem. Require all four, shared namespaces.
+    uids: [u32; 4],
+    gids: [u32; 4],
+    exited: bool,
+}
+impl Task {
+    fn matches(self, peer: Credentials, pidfs: FileId) -> bool {
+        !self.exited
+            && self.pidfs == pidfs
+            && self.pid == peer.pid
+            && self.tgid == peer.pid
+            && self.uids == [peer.uid; 4]
+            && self.gids == [peer.gid; 4]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Socket {
+    cookie: u64,
+    local: Credentials,
+    peer: Credentials,
+    peer_pidfs: FileId,
+    passcred: bool,
+    passpidfd: bool,
+}
+
+/// Distinguish original handles from per-message handles, including on refusal.
+struct Connected<S, H> {
+    socket: S,
+    original: H,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadKind {
+    Packet,
+    VerifiedEnd,
+    Ambiguous,
+}
+
+/// Keep multiplicity, truncation and unexpected controls separate.
+struct Message<H> {
+    kind: ReadKind,
+    bytes: usize,
+    truncated: bool,
+    control_truncated: bool,
+    controls: usize,
+    unexpected: bool,
+    credentials: Option<Credentials>,
+    sender: Option<H>,
+}
+impl<H> Message<H> {
+    fn clean(&self) -> bool {
+        !self.truncated && !self.control_truncated && !self.unexpected
+    }
+    fn end(&self) -> bool {
+        self.clean()
+            && self.kind == ReadKind::VerifiedEnd
+            && self.bytes == 0
+            && self.controls == 0
+            && self.credentials.is_none()
+            && self.sender.is_none()
+    }
+}
+
+trait Kernel {
+    type Socket;
+    type Pidfd;
+    /// Script a new endpoint with its original peer handle.
+    fn open(&mut self, role: Role, until: Ns) -> Observation<Connected<Self::Socket, Self::Pidfd>>;
+    /// Re-observe own credentials, socket cookie, both options and original
+    /// socket peer binding. Reject disconnection or inconsistent metadata.
+    fn socket(&mut self, s: &Self::Socket, until: Ns) -> Observation<Socket>;
+    /// Check liveness and identity without replacing the original handle.
+    fn live(&mut self, h: &Self::Pidfd, until: Ns) -> Observation<Task>;
+    fn send_record(&mut self, s: &Self::Socket, bytes: &[u8], until: Ns) -> Observation<usize>;
+    fn shutdown_write(&mut self, s: &Self::Socket, until: Ns) -> Observation<()>;
+    /// A zero length alone cannot establish the end of the exchange.
+    fn recv(
+        &mut self,
+        s: &Self::Socket,
+        out: &mut [u8],
+        until: Ns,
+    ) -> Observation<Message<Self::Pidfd>>;
+    /// Script a per-call challenge. Only reuse detection is exercised here.
+    fn challenge(&mut self, until: Ns) -> Observation<Digest>;
+}
+
+trait Clock {
+    fn now(&mut self) -> Observation<Ns>;
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Unit {
+    object: String,
+    id: String,
+    definition: Digest,
+}
+impl Unit {
+    fn valid(&self) -> bool {
+        self.object.starts_with("/org/freedesktop/systemd1/unit/")
+            && !self.object.ends_with('/')
+            && self.id.ends_with(".service")
+            && self.id.len() > 8
+            && self.definition != [0; 32]
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Managed {
+    epoch: Epoch,
+    bus_id: Id,
+    owner: String,
+    unit: Unit,
+    invocation: Id,
+    active: bool,
+    running: bool,
+    main: Credentials,
+}
+trait Manager<H> {
+    /// Independent manager state for the original task.
+    fn observe(&mut self, original: &H, until: Ns) -> Observation<Managed>;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Files<'a> {
+    held: [FileId; 2],
+    named: [FileId; 2],
+    passwd: &'a [u8],
+    group: &'a [u8],
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct View<'a> {
+    epoch: Epoch,
+    files: Files<'a>,
+    policy: Digest,
+    candidate_launch: Digest,
+    service_launch: Digest,
+}
+trait Custody<H> {
+    fn sample(&mut self, step: Step, until: Ns) -> Observation<Sample<'_>>;
+    /// Check the enrolled view before connection and against the original peer.
+    fn observe(&mut self, original: Option<&H>, until: Ns) -> Observation<View<'_>>;
+}
+
+/// Trusted synthetic enrollment, independent of the frames.
+struct Pins<'a> {
+    view: View<'a>,
+    candidate: Unit,
+    service: Unit,
+    bus_id: Id,
+    owner: String,
+}
+impl Pins<'_> {
+    fn valid(&self) -> bool {
+        let v = self.view;
+        let f = v.files;
+        v.epoch.boot != [0; 16]
+            && v.epoch.release != [0; 32]
+            && v.policy != [0; 32]
+            && v.candidate_launch != [0; 32]
+            && v.service_launch != [0; 32]
+            && v.candidate_launch != v.service_launch
+            && f.held == f.named
+            && f.held[0] != f.held[1]
+            && f.held.iter().all(|id| id.valid())
+            && (1..=owner_local::MAX_PASSWD_BYTES).contains(&f.passwd.len())
+            && (1..=owner_local::MAX_GROUP_BYTES).contains(&f.group.len())
+            && self.bus_id != [0; 16]
+            && self.owner.starts_with(':')
+            && self.owner.len() > 1
+            && self.candidate.valid()
+            && self.service.valid()
+            && self.candidate.id != self.service.id
+            && self.candidate.object != self.service.object
+            && self.candidate.definition != self.service.definition
+    }
+}
+
+// Finite proof budget, never evict, including aborted attempts. A clean
+// ledger is ONLY valid at fresh boot. Restart must stop the proof unless
+// exclusive state continuity is independently preserved.
+const CAP: usize = 256;
+type Draining<K> = (Ns, Connected<<K as Kernel>::Socket, <K as Kernel>::Pidfd>);
+struct Runtime<'a, K: Kernel, M, C, T> {
+    role: Role,
+    pins: Pins<'a>,
+    kernel: K,
+    manager: M,
+    custody: C,
+    clock: T,
+    last: Ns,
+    challenges: BTreeSet<Digest>,
+    cookies: BTreeSet<u64>,
+    // Preserve the service end through the client's remaining window. No
+    // acknowledgement or second packet is permitted. Keep the main alive.
+    draining: Vec<Draining<K>>,
+}
+impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'a, K, M, C, T> {
+    fn fresh_boot(
+        role: Role,
+        pins: Pins<'a>,
+        kernel: K,
+        manager: M,
+        custody: C,
+        clock: T,
+    ) -> Checked<Self> {
+        if !pins.valid() {
+            return Err(Stop::Enrollment);
+        }
+        Ok(Self {
+            role,
+            pins,
+            kernel,
+            manager,
+            custody,
+            clock,
+            last: 0,
+            challenges: BTreeSet::new(),
+            cookies: BTreeSet::new(),
+            draining: Vec::new(),
+        })
+    }
+    fn tick(&mut self, until: Ns) -> Checked<Ns> {
+        let n = self.clock.now()?;
+        if n < self.last {
+            return Err(Stop::Clock);
+        }
+        self.last = n;
+        if n >= until {
+            return Err(Stop::Clock);
+        }
+        Ok(n)
+    }
+    fn burn(&mut self, challenge: Digest) -> Checked<()> {
+        if challenge == [0; 32] || !self.challenges.insert(challenge) {
+            return Err(Stop::Replay);
+        }
+        Ok(())
+    }
+    fn begin(&mut self, role: Role, until: Ns) -> Checked<Session<'_, 'a, K, M, C, T>> {
+        if self.role != role {
+            return Err(Stop::Enrollment);
+        }
+        if self.cookies.len() >= CAP || self.challenges.len() >= CAP {
+            return Err(Stop::Capacity);
+        }
+        self.tick(until)?;
+        if self.custody.observe(None, until)? != self.pins.view {
+            return Err(Stop::Custody);
+        }
+        self.tick(until)?;
+        self.draining.retain(|(deadline, _)| *deadline > self.last);
+        let conn = self.kernel.open(role, until)?;
+        self.tick(until)?;
+        let socket = self.kernel.socket(&conn.socket, until)?;
+        if !socket.local.valid()
+            || !socket.peer.valid()
+            || socket.local.pid == socket.peer.pid
+            || socket.local.uid == socket.peer.uid
+            || !socket.peer_pidfs.valid()
+            || !socket.passcred
+            || !socket.passpidfd
+            || socket.cookie == 0
+            || !self.cookies.insert(socket.cookie)
+        {
+            return Err(Stop::Peer);
+        }
+        let mut session = Session {
+            rt: self,
+            conn,
+            socket,
+            until,
+            managed: None,
+        };
+        session.check()?;
+        Ok(session)
+    }
+}
+
+struct Session<'r, 'a, K: Kernel, M, C, T> {
+    rt: &'r mut Runtime<'a, K, M, C, T>,
+    conn: Connected<K::Socket, K::Pidfd>,
+    socket: Socket,
+    until: Ns,
+    managed: Option<Managed>,
+}
+impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Session<'_, '_, K, M, C, T> {
+    fn tick(&mut self) -> Checked<Ns> {
+        self.rt.tick(self.until)
+    }
+    fn live(&mut self) -> Checked<()> {
+        let k = &mut self.rt.kernel;
+        if k.socket(&self.conn.socket, self.until)? != self.socket
+            || !k
+                .live(&self.conn.original, self.until)?
+                .matches(self.socket.peer, self.socket.peer_pidfs)
+        {
+            return Err(Stop::Peer);
+        }
+        self.tick()?;
+        Ok(())
+    }
+    fn check(&mut self) -> Checked<Ns> {
+        self.tick()?;
+        self.live()?;
+        let first = self.rt.manager.observe(&self.conn.original, self.until)?;
+        self.tick()?;
+        let pins = &self.rt.pins;
+        let expected = match self.rt.role {
+            Role::Candidate => &pins.service,
+            Role::Service => &pins.candidate,
+        };
+        if first.epoch != pins.view.epoch
+            || first.bus_id != pins.bus_id
+            || first.owner != pins.owner
+            || first.unit != *expected
+            || first.invocation == [0; 16]
+            || !first.active
+            || !first.running
+            || first.main != self.socket.peer
+            || self.managed.as_ref().is_some_and(|old| old != &first)
+        {
+            return Err(Stop::Manager);
+        }
+        if self
+            .rt
+            .custody
+            .observe(Some(&self.conn.original), self.until)?
+            != pins.view
+        {
+            return Err(Stop::Custody);
+        }
+        self.tick()?;
+        if self.rt.manager.observe(&self.conn.original, self.until)? != first {
+            return Err(Stop::Manager);
+        }
+        self.tick()?;
+        self.live()?;
+        self.managed = Some(first);
+        self.tick()
+    }
+
+    fn send(&mut self, bytes: &[u8], cap: usize) -> Checked<()> {
+        if bytes.is_empty() || bytes.len() > cap {
+            return Err(Stop::Frame);
+        }
+        self.check()?;
+        if self
+            .rt
+            .kernel
+            .send_record(&self.conn.socket, bytes, self.until)?
+            != bytes.len()
+        {
+            return Err(Stop::Frame);
+        }
+        self.tick()?;
+        self.rt
+            .kernel
+            .shutdown_write(&self.conn.socket, self.until)?;
+        self.check()?;
+        Ok(())
+    }
+
+    fn packet(&mut self, buf: &mut [u8]) -> Checked<usize> {
+        self.check()?;
+        let message = self.rt.kernel.recv(&self.conn.socket, buf, self.until)?;
+        self.tick()?;
+        if !message.clean()
+            || message.kind != ReadKind::Packet
+            || !(1..=buf.len()).contains(&message.bytes)
+            || message.controls != 2
+        {
+            return Err(Stop::Frame);
+        }
+        let sender = message.sender.as_ref().ok_or(Stop::Frame)?;
+        if message.credentials.ok_or(Stop::Frame)? != self.socket.peer
+            || !self
+                .rt
+                .kernel
+                .live(sender, self.until)?
+                .matches(self.socket.peer, self.socket.peer_pidfs)
+        {
+            return Err(Stop::Peer);
+        }
+        self.check()?;
+        Ok(message.bytes)
+    }
+    fn end(&mut self) -> Checked<Ns> {
+        self.tick()?;
+        // Nonempty scratch catches an extra data record, even if truncated.
+        let tail = self
+            .rt
+            .kernel
+            .recv(&self.conn.socket, &mut [0u8; 1], self.until)?;
+        if !tail.end() {
+            return Err(Stop::Frame);
+        }
+        self.check()
+    }
+}
+
+/// Trusted call sites only. Stored values never enter the wire context.
 #[derive(Clone, Copy)]
 enum Site<'a> {
-    Bind,
-    Revalidate(&'a str, u32),
-    Preflight(&'a str, u32),
+    Bind(&'a str),
+    Revalidate(&'a str, &'a str, u32),
+    Preflight(&'a str, &'a str, u32),
 }
-
 impl<'a> Site<'a> {
-    fn request(self) -> (Operation, Request<'a>) {
-        let bound = |identity, primary_gid| Request::Bound {
-            login: LOGIN,
-            identity,
-            primary_gid,
-        };
+    fn parts(self) -> (Operation, Request<'a>) {
         match self {
-            Self::Bind => (Operation::Bind, BIND),
-            Self::Revalidate(id, gid) => (Operation::Revalidate, bound(id, gid)),
-            Self::Preflight(id, gid) => (Operation::Preflight, bound(id, gid)),
-        }
-    }
-}
-
-// One deterministic sequence per synthetic scenario. Issuance burns the
-// challenge even on failure. This is not a source of production freshness.
-#[derive(Default)]
-struct Scenario(u8);
-
-impl Scenario {
-    fn issue(&mut self) -> Exchange {
-        self.0 = self.0.checked_add(1).expect("fixture exhausted");
-        Exchange {
-            challenge: [self.0; 32],
-            service_epoch: EPOCH,
-            observations: [Some(PINNED); 5],
-            times: [10, 20, 30, 40, 50],
-        }
-    }
-}
-
-// No Clone, retry or second completion. The test may damage either payload
-// in flight. Only the codec sees the resulting untrusted bytes.
-struct Exchange {
-    challenge: [u8; 32],
-    service_epoch: Epoch,
-    observations: [Option<Observed>; 5],
-    times: [u64; 5],
-}
-
-impl Exchange {
-    fn intact(self, site: Site<'_>, host: &mut Fixture) -> Result<Agreement, Stop> {
-        self.run(site, host, |_, _| {})
-    }
-
-    fn run(
-        self,
-        site: Site<'_>,
-        host: &mut Fixture,
-        mut in_flight: impl FnMut(Stage, &mut Vec<u8>),
-    ) -> Result<Agreement, Stop> {
-        let (operation, request) = site.request();
-        let login = request.login().map_err(Stop::Local)?;
-        let exchange = |prepared: Prepared<'_>| {
-            let (local_uid, local_gid) = prepared.local_ids();
-            let original = codec::Call {
-                operation,
-                challenge: self.challenge,
-                epoch: PINNED.epoch,
-                deadline_ns: CUTOFF,
-                local_uid,
-                local_gid,
-                login,
-            };
-            let mut last = 0;
-            let mut check = |stage: Stage| {
-                let now = self.times[stage as usize];
-                if now < last || now >= original.deadline_ns {
-                    return Err(Stop::Clock(stage));
-                }
-                last = now;
-                if self.observations[stage as usize] != Some(PINNED) {
-                    return Err(Stop::Observation(stage));
-                }
-                Ok(now)
-            };
-
-            let candidate = collect(login, &mut provider(false), &mut Evidence::qualified())
-                .map_err(Stop::Lookup)?;
-            let mut query =
-                codec::encode_request(original, check(Stage::Send)?).map_err(Stop::Frame)?;
-            in_flight(Stage::Send, &mut query);
-            let received = codec::decode_request(&query, self.service_epoch, check(Stage::Serve)?)
-                .map_err(Stop::Frame)?;
-            // Model the one outstanding authenticated request. The service
-            // would not independently know the original challenge in reality.
-            if received != original {
-                return Err(Stop::Frame(codec::Error::Context));
-            }
-            let records =
-                collect(received.login, host, &mut Evidence::qualified()).map_err(Stop::Lookup)?;
-            let mut reply = codec::encode_reply(received, records.lookups(), check(Stage::Reply)?)
-                .map_err(Stop::Frame)?;
-            in_flight(Stage::Reply, &mut reply);
-            let mut raw = [0; codec::GROUPS];
-            let facts = codec::decode_reply(&reply, original, check(Stage::Receive)?, &mut raw)
-                .map_err(Stop::Frame)?;
-            let provisional = prepared
-                .compare(Answers {
-                    candidate: candidate.lookups(),
-                    host: facts,
-                })
-                .map_err(Stop::Compare)?;
-            check(Stage::Final)?;
-            Ok(provisional)
-        };
-        with_local_rows(PINNED.held_passwd, PINNED.held_groups, |rows| {
-            request.prepare(rows).map(exchange)
-        })
-        .map_err(Stop::Local)?
-    }
-}
-
-#[test]
-fn matching_then_independent_alternate_primary_refuses_at_comparison() {
-    let mut scenario = Scenario::default();
-    let bound = scenario
-        .issue()
-        .intact(Site::Bind, &mut provider(false))
-        .unwrap();
-    assert_eq!(
-        (bound.uid, bound.primary_gid, bound.administrative),
-        (USER.uid, BASE.gid, false)
-    );
-    let id = bound.uid.to_string();
-    let revalidate = Site::Revalidate(&id, bound.primary_gid);
-    let preflight = Site::Preflight(&id, bound.primary_gid);
-    for (site, op) in [
-        (revalidate, Operation::Revalidate),
-        (preflight, Operation::Preflight),
-    ] {
-        let agreed = scenario
-            .issue()
-            .run(site, &mut provider(false), |stage, bytes| {
-                if stage == Stage::Send {
-                    let sent = codec::decode_request(bytes, EPOCH, 10).unwrap();
-                    assert!(sent.operation == op);
-                    assert_eq!(
-                        (sent.local_uid, sent.local_gid),
-                        (bound.uid, bound.primary_gid)
-                    );
-                }
-            })
-            .unwrap();
-        assert_eq!(
-            (agreed.uid, agreed.primary_gid),
-            (bound.uid, bound.primary_gid)
-        );
-    }
-    for site in [Site::Bind, revalidate, preflight] {
-        let mut changed = provider(true);
-        assert_eq!(
-            scenario.issue().intact(site, &mut changed).err(),
-            Some(Stop::Compare(Refusal::Disagreement))
-        );
-        assert_eq!(changed.calls[2], Call::Primary(1073));
-        assert_eq!(
-            changed.calls[3],
-            Call::Membership(LOGIN.as_bytes().to_vec(), 1073)
-        );
-    }
-    for site in [
-        Site::Revalidate("01061", bound.primary_gid),
-        Site::Preflight(&id, 1073),
-    ] {
-        assert_eq!(
-            scenario.issue().intact(site, &mut provider(false)).err(),
-            Some(Stop::Compare(Refusal::StoredIdsChanged))
-        );
-    }
-}
-
-#[test]
-fn membership_only_drift_and_unavailable_host_are_distinct() {
-    let mut scenario = Scenario::default();
-    let mut host = provider(false);
-    host.raw = &[BASE.gid];
-    assert_eq!(
-        scenario.issue().intact(Site::Bind, &mut host).err(),
-        Some(Stop::Compare(Refusal::Disagreement))
-    );
-    let mut missing = provider(false);
-    missing.fail = Some(1);
-    assert_eq!(
-        scenario.issue().intact(Site::Bind, &mut missing).err(),
-        Some(Stop::Lookup(Error::Unavailable))
-    );
-}
-
-#[test]
-fn replay_of_either_frame_fails_even_after_an_unsuccessful_call() {
-    let mut scenario = Scenario::default();
-    let mut old_request = Vec::new();
-    let mut old_reply = Vec::new();
-    let mut first = scenario.issue();
-    first.observations[Stage::Final as usize] = None;
-    let result = first.run(
-        Site::Bind,
-        &mut provider(false),
-        |stage, bytes| match stage {
-            Stage::Send => old_request.clone_from(bytes),
-            Stage::Reply => old_reply.clone_from(bytes),
-            _ => unreachable!(),
-        },
-    );
-    assert_eq!(result.err(), Some(Stop::Observation(Stage::Final)));
-    for (direction, old) in [(Stage::Send, old_request), (Stage::Reply, old_reply)] {
-        let mut host = provider(false);
-        let replay = scenario.issue().run(Site::Bind, &mut host, |stage, bytes| {
-            if stage == direction {
-                bytes.clone_from(&old);
-            }
-        });
-        assert_eq!(replay.err(), Some(Stop::Frame(codec::Error::Context)));
-        assert_eq!(host.calls.is_empty(), direction == Stage::Send);
-    }
-}
-
-#[test]
-fn no_extra_data_or_extension_of_the_original_cutoff() {
-    let mut scenario = Scenario::default();
-    for direction in [Stage::Send, Stage::Reply] {
-        let extra = scenario
-            .issue()
-            .run(Site::Bind, &mut provider(false), |stage, bytes| {
-                if stage == direction {
-                    bytes.extend_from_within(..);
-                }
-            });
-        assert_eq!(extra.err(), Some(Stop::Frame(codec::Error::Malformed)));
-        let mut longer_reply = None;
-        let extended = scenario
-            .issue()
-            .run(Site::Bind, &mut provider(false), |stage, bytes| {
-                if stage == Stage::Send {
-                    let call = codec::decode_request(bytes, EPOCH, 10).unwrap();
-                    let longer = codec::Call {
-                        deadline_ns: CUTOFF + 1,
-                        ..call
-                    };
-                    if direction == Stage::Send {
-                        *bytes = codec::encode_request(longer, 10).unwrap();
-                    } else {
-                        longer_reply = Some(
-                            codec::encode_reply(
-                                longer,
-                                checked(&mut provider(false)).lookups(),
-                                30,
-                            )
-                            .unwrap(),
-                        );
-                    }
-                } else if let Some(forged) = longer_reply.take() {
-                    *bytes = forged;
-                }
-            });
-        assert_eq!(extended.err(), Some(Stop::Frame(codec::Error::Context)));
-    }
-}
-
-#[test]
-fn wrong_or_changed_sender_loss_and_expiry_at_every_boundary() {
-    let mut scenario = Scenario::default();
-    for stage in [
-        Stage::Send,
-        Stage::Serve,
-        Stage::Reply,
-        Stage::Receive,
-        Stage::Final,
-    ] {
-        for observation in [
-            None,
-            Some(Observed {
-                requester: 9,
-                ..PINNED
-            }),
-            Some(Observed {
-                responder: 9,
-                ..PINNED
-            }),
-        ] {
-            let mut trial = scenario.issue();
-            trial.observations[stage as usize] = observation;
-            assert_eq!(
-                trial.intact(Site::Bind, &mut provider(false)).err(),
-                Some(Stop::Observation(stage))
-            );
-        }
-        let mut late = scenario.issue();
-        late.times[stage as usize] = CUTOFF;
-        assert_eq!(
-            late.intact(Site::Bind, &mut provider(false)).err(),
-            Some(Stop::Clock(stage))
-        );
-    }
-    let mut backwards = scenario.issue();
-    backwards.times[Stage::Final as usize] = 39;
-    assert_eq!(
-        backwards.intact(Site::Bind, &mut provider(false)).err(),
-        Some(Stop::Clock(Stage::Final))
-    );
-}
-
-#[test]
-fn stale_service_generation_view_names_and_held_contents_refuse() {
-    let mut scenario = Scenario::default();
-    let stale = Epoch {
-        release: [7; 32],
-        ..EPOCH
-    };
-    let mut service = scenario.issue();
-    service.service_epoch = stale;
-    let mut host = provider(false);
-    assert_eq!(
-        service.intact(Site::Bind, &mut host).err(),
-        Some(Stop::Frame(codec::Error::Context))
-    );
-    assert!(host.calls.is_empty());
-
-    for stage in [Stage::Receive, Stage::Final] {
-        for changed in [
-            Observed {
-                epoch: stale,
-                ..PINNED
-            },
-            Observed {
-                epoch: Epoch {
-                    boot: [7; 16],
-                    ..EPOCH
+            Site::Bind(login) => (Operation::Bind, Request::Bind { login }),
+            Site::Revalidate(login, identity, primary_gid) => (
+                Operation::Revalidate,
+                Request::Bound {
+                    login,
+                    identity,
+                    primary_gid,
                 },
-                ..PINNED
-            },
-            Observed {
-                policy_view: 9,
-                ..PINNED
-            },
-            Observed {
-                name_targets: [8, 5],
-                ..PINNED
-            },
-            Observed {
-                name_targets: [4, 8],
-                ..PINNED
-            },
-            Observed {
-                held_passwd: b"changed",
-                ..PINNED
-            },
-            Observed {
-                held_groups: b"changed",
-                ..PINNED
-            },
-        ] {
-            let mut trial = scenario.issue();
-            trial.observations[stage as usize] = Some(changed);
-            assert_eq!(
-                trial.intact(Site::Bind, &mut provider(false)).err(),
-                Some(Stop::Observation(stage))
-            );
+            ),
+            Site::Preflight(login, identity, primary_gid) => (
+                Operation::Preflight,
+                Request::Bound {
+                    login,
+                    identity,
+                    primary_gid,
+                },
+            ),
         }
     }
-    // A failing comparison must win over a final observation failure.
-    let mut both = scenario.issue();
-    both.observations[Stage::Final as usize] = None;
-    assert_eq!(
-        both.intact(Site::Bind, &mut provider(true)).err(),
-        Some(Stop::Compare(Refusal::Disagreement))
-    );
 }
+
+// Wrap the real collector's six checkpoints. The independent Qualification
+// must be scoped to this login and invocation, default dispatch and the same
+// enforced cutoff. A fresh instance is consumed for every resolution.
+struct Guard<'a, F, Q> {
+    boundary: F,
+    evidence: Q,
+    login: &'a str,
+    failed: Option<Stop>,
+}
+impl<F: FnMut() -> Checked<()>, Q> Guard<'_, F, Q> {
+    fn check(&mut self) -> Result<(), lookup::Error> {
+        if let Err(stop) = (self.boundary)() {
+            self.failed = Some(stop);
+            return Err(lookup::Error::Unverified);
+        }
+        Ok(())
+    }
+}
+impl<F: FnMut() -> Checked<()>, Q: Qualification> Qualification for Guard<'_, F, Q> {
+    fn check_live(&mut self, login: &str) -> Result<(), lookup::Error> {
+        if login != self.login {
+            return Err(lookup::Error::Unverified);
+        }
+        self.check()?;
+        self.evidence.check_live(login)?;
+        self.check()
+    }
+    fn confirm_absence(&mut self, login: &str, key: &CStr) -> Result<(), lookup::Error> {
+        if login != self.login {
+            return Err(lookup::Error::Unverified);
+        }
+        self.check()?;
+        self.evidence.confirm_absence(login, key)?;
+        self.check()
+    }
+    fn verify_complete(&mut self, answers: Lookups<'_>) -> Result<(), lookup::Error> {
+        self.check()?;
+        self.evidence.verify_complete(answers)?;
+        self.check()
+    }
+}
+fn resolve(
+    login: &str,
+    source: &mut Fixture,
+    evidence: impl Qualification,
+    boundary: impl FnMut() -> Checked<()>,
+) -> Checked<lookup::Records> {
+    let mut guard = Guard {
+        boundary,
+        evidence,
+        login,
+        failed: None,
+    };
+    collect(login, source, &mut guard).map_err(|e| guard.failed.unwrap_or(Stop::Lookup(e)))
+}
+
+impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_, K, M, C, T> {
+    /// Only the candidate decides. Use the original trusted call deadline
+    /// (including earlier local work). This result never grants authority.
+    fn client<Q: Qualification>(
+        &mut self,
+        site: Site<'_>,
+        until: Ns,
+        qualify: impl FnOnce(Ns) -> Observation<Q>,
+    ) -> Checked<Agreement> {
+        if self.role != Role::Candidate {
+            return Err(Stop::Enrollment);
+        }
+        self.tick(until)?;
+        let (operation, request) = site.parts();
+        let login = request.login().map_err(Stop::Local)?;
+        let view = self.pins.view;
+        if self.custody.observe(None, until)? != view {
+            return Err(Stop::Custody);
+        }
+        let snapshot = Snapshot::acquire(request, self, until)?;
+        self.tick(until)?;
+        let candidate = resolve(login, &mut provider(false), qualify(until)?, || {
+            self.tick(until)?;
+            if self.custody.observe(None, until)? != view {
+                return Err(Stop::Custody);
+            }
+            self.tick(until).map(|_| ())
+        })?;
+        let (local_uid, local_gid) = snapshot.local_ids();
+        let mut session = self.begin(Role::Candidate, until)?;
+        let challenge = session.rt.kernel.challenge(until)?;
+        session.rt.burn(challenge)?;
+        let original = Call {
+            operation,
+            challenge,
+            epoch: view.epoch,
+            deadline_ns: until,
+            local_uid,
+            local_gid,
+            login,
+        };
+        let bytes = codec::encode_request(original, session.check()?)?;
+        session.send(&bytes, codec::MAX_REQUEST)?;
+        let mut packet = [0; codec::MAX_REPLY];
+        let n = session.packet(&mut packet)?;
+        let received = session.end()?;
+        let mut groups = [0; codec::GROUPS];
+        let host = codec::decode_reply(&packet[..n], original, received, &mut groups)?;
+        snapshot.finish(
+            Answers {
+                candidate: candidate.lookups(),
+                host,
+            },
+            &mut session,
+        )
+    }
+
+    /// Accept once under an independent finite horizon. Reject any larger
+    /// wire deadline. Tighten before EOF, qualification or reply. The
+    /// service knows only its enrollment and the authenticated request.
+    /// A successful send is never evidence of the client's decision.
+    fn serve<Q: Qualification>(
+        &mut self,
+        horizon: Ns,
+        host: &mut Fixture,
+        qualify: impl FnOnce(Ns) -> Observation<Q>,
+    ) -> Checked<()> {
+        let mut session = self.begin(Role::Service, horizon)?;
+        let mut packet = [0; codec::MAX_REQUEST];
+        let n = session.packet(&mut packet)?;
+        let epoch = session.rt.pins.view.epoch;
+        let request = codec::decode_request(&packet[..n], epoch, session.tick()?)?;
+        if request.deadline_ns > horizon {
+            return Err(Stop::Clock);
+        }
+        session.until = request.deadline_ns;
+        session.rt.burn(request.challenge)?;
+        session.end()?;
+        let evidence = qualify(session.until)?;
+        let facts = resolve(request.login, host, evidence, || {
+            session.check().map(|_| ())
+        })?;
+        let reply = codec::encode_reply(request, facts.lookups(), session.check()?)?;
+        session.send(&reply, codec::MAX_REPLY)?;
+        session.rt.draining.push((session.until, session.conn));
+        Ok(())
+    }
+}
+
+#[path = "exchange_tests.rs"]
+mod tests;
