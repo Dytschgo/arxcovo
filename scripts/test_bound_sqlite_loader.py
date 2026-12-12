@@ -459,24 +459,48 @@ class RunStaticSqlite(unittest.TestCase):
                 with self.assertRaises(static.RunError):
                     check(invalid)
 
-    def test_memdb_forwards_only_to_matching_lower_vfs_slots(self):
-        def check(bodies):
-            code = bytearray()
-            symbols = []
-            for name, body in zip(("Open", "Error", "Sym", "Close"), bodies, strict=True):
-                symbols.append(f"memdbDl{name} t {0x1000 + len(code):x} {len(body):x}")
-                code.extend(body)
-            elf = f"LOAD 0 1000 1000 {len(code):x} {len(code):x} RX 1"
-            static.check_memdb_forwarding(static.LinkedImage(io.BytesIO(code), elf, "\n".join(symbols)))
+    @staticmethod
+    def check_memdb(bodies):
+        code = bytearray()
+        symbols = []
+        for name, body in zip(("Open", "Error", "Sym", "Close"), bodies, strict=True):
+            symbols.append(f"memdbDl{name} t {0x1000 + len(code):x} {len(body):x}")
+            code.extend(body)
+        elf = f"LOAD 0 1000 1000 {len(code):x} {len(code):x} RX 1"
+        static.check_memdb_forwarding(static.LinkedImage(io.BytesIO(code), elf, "\n".join(symbols)))
 
+    def test_memdb_forwards_only_to_matching_lower_vfs_slots(self):
         for template in ("488b7f20 ff67{}", "488b4720 4889c7 ff60{}", "488b7f20 488b47{} ffe0"):
             for entry in ("", "f30f1efa"):
                 bodies = [bytes.fromhex(entry + template.format(slot)) for slot in ("48", "50", "58", "60")]
-                check(bodies)
+                self.check_memdb(bodies)
                 for i, body in enumerate(bodies):
                     for invalid in (bodies[i - 1], body.replace(b"\x20", b"\x28"), body + b"\x90"):
                         with self.subTest(template=template, i=i), self.assertRaises(static.RunError):
-                            check([*bodies[:i], invalid, *bodies[i + 1:]])
+                            self.check_memdb([*bodies[:i], invalid, *bodies[i + 1:]])
+
+    def test_gcc16_memdb_self_forwarding_is_exact(self):
+        # Reconstruct the 126-byte functions from the Sentinel disassembly.
+        # The eight early exits all land at +0x7c. The last je targets +7.
+        bodies = []
+        for load, compare, jump in (
+            ("488b5748", "4839c2", "ffe2"), ("488b4f50", "4839c1", "ffe1"),
+            ("488b4f58", "4839c1", "ffe1"), ("488b5760", "4839c2", "ffe2"),
+        ):
+            step = "488b7f20" + load + compare
+            exits = "".join(step + "75" + disp for disp in ("68", "5b", "4e", "41", "34", "27", "1a", "0d"))
+            bodies.append(bytes.fromhex("488d05f9ffffff" + exits + step + "748b" + jump))
+        self.check_memdb(bodies)
+        for i, body in enumerate(bodies):
+            self.assertEqual(len(body), 126)
+            for pos in range(len(body)):
+                mutated = bytearray(body)
+                mutated[pos] ^= 1
+                with self.subTest(method=i, pos=pos), self.assertRaises(static.RunError):
+                    self.check_memdb([*bodies[:i], mutated, *bodies[i + 1:]])
+            for invalid in (bodies[i - 1], body[:-1], body + b"\x90", b"\xf3\x0f\x1e\xfa" + body):
+                with self.subTest(method=i), self.assertRaises(static.RunError):
+                    self.check_memdb([*bodies[:i], invalid, *bodies[i + 1:]])
 
     def test_musl_code_must_match_body_and_relocated_operand(self):
         body = b"\xe8" + bytes(4) + b"\xc3"

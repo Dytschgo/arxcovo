@@ -332,10 +332,14 @@ def instructions(output):
     return re.findall(r"^\s*[0-9a-f]+:\s+(\S[^\r\n]*)$", output, re.MULTILINE)
 
 
-def loader_body(image, name):
+def loader_body(image, name, *, unrolled_size=None):
     # GNU disassemblers can render the same branch differently. Inspect the
     # complete bounded function, allowing one CET landing instruction at entry.
     address, size = image.symbol(name, "Tt")
+    if size == unrolled_size:
+        # The unrolled form compares against its own entry address. Do not
+        # strip an entry instruction and change the basis of that comparison.
+        return address + size, image.read(address, size)
     require(0 < size <= 32, f"unexpected linked size for {name}")
     raw = image.read(address, size)
     return address + size, raw.removeprefix(b"\xf3\x0f\x1e\xfa")  # endbr64
@@ -350,13 +354,34 @@ def check_filename_path(image):
             "unexpected linked Unix VFS loader destination")
 
 
+def unrolled_memdb_body(method, slot):
+    # GCC 16 on x86-64 folds recursive forwarding into nine identical slot
+    # loads. Open/Close use rdx. Error/Sym must preserve that third argument.
+    if method in ("Open", "Close"):
+        load, compare, jump = b"\x48\x8b\x57", b"\x48\x39\xc2", b"\xff\xe2"
+    else:
+        load, compare, jump = b"\x48\x8b\x4f", b"\x48\x39\xc1", b"\xff\xe1"
+    step = bytes.fromhex("48 8b 7f 20") + load + slot + compare
+    code = bytearray.fromhex("48 8d 05 f9 ff ff ff")  # lea self(%rip),%rax
+    loop = len(code)
+    tail = loop + 9 * (len(step) + 2)
+    for _ in range(8):
+        code.extend(step)
+        code.extend((0x75, tail - (len(code) + 2)))  # jne indirect tail jump
+    code.extend(step)
+    code.extend(struct.pack("<Bb", 0x74, loop - tail))  # je first load
+    return bytes(code) + jump
+
+
 def check_memdb_forwarding(image):
     for method, offset in VFS_LOADER_SLOTS.items():
-        _, body = loader_body(image, "memdbDl" + method)
         # Load pAppData at +32, forward it as argument one and tail-call
-        # precisely the corresponding VFS method. No other operations.
+        # precisely the corresponding VFS method, possibly skipping self calls.
         slot = bytes([offset])
+        unrolled = unrolled_memdb_body(method, slot)
+        _, body = loader_body(image, "memdbDl" + method, unrolled_size=len(unrolled))
         require(body in (
+            unrolled,
             bytes.fromhex("48 8b 7f 20 ff 67") + slot,
             bytes.fromhex("48 8b 47 20 48 89 c7 ff 60") + slot,
             bytes.fromhex("48 8b 7f 20 48 8b 47") + slot + b"\xff\xe0",
