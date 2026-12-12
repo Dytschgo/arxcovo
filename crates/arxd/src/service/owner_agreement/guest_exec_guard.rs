@@ -179,11 +179,15 @@ mod tests {
         assert!(PROFILE.check(ENTRY, 43, 3, 0).is_err());
     }
 
+    fn pinned_entry() -> String {
+        ENTRY
+            .replace("Seccomp:\t0", "Seccomp:\t2")
+            .replace("Seccomp_filters:\t0", "Seccomp_filters:\t3")
+    }
+
     #[test]
     fn pid_one_filters_cannot_substitute_for_the_new_guard() {
-        let before = ENTRY
-            .replace("Seccomp:\t0", "Seccomp:\t2")
-            .replace("Seccomp_filters:\t0", "Seccomp_filters:\t3");
+        let before = pinned_entry();
         let baseline = inherited(&before).unwrap();
         assert_eq!(baseline, 3);
         assert!(inherited(ENTRY).is_err());
@@ -232,5 +236,182 @@ mod tests {
                 .replace("981", &profile.gid.to_string());
             assert!(profile.check(&root, 43, 2, 0).is_err());
         }
+    }
+
+    // Keep ordinary host observations separate from the sealed fixture.
+    // No host status is rewritten or passed off as PID 1 launch evidence.
+    fn check_host_tasks(
+        tasks: &OwnedFd,
+        tids: &[i32],
+        worker: i32,
+        leader: &str,
+        baseline: u32,
+        installed: bool,
+    ) -> Result<(), &'static str> {
+        let parent = getppid().ok_or("parent")?;
+        if parent == Pid::INIT {
+            return Err("ordinary parent required");
+        }
+        let filters = baseline + u32::from(installed);
+        for &tid in tids {
+            let text = status(tasks, tid).map_err(|_| "status")?;
+            if text.len() > MAX_STATUS || !text.ends_with('\n') {
+                return Err("status framing");
+            }
+            let check = |key: &'static str, expected: &str| {
+                require(field(&text, key).ok() == Some(expected)).map_err(|_| key)
+            };
+            check("Tgid", &getpid().as_raw_pid().to_string())?;
+            check("Pid", &tid.to_string())?;
+            check("PPid", &parent.as_raw_pid().to_string())?;
+            check("Threads", &tids.len().to_string())?;
+            check("TracerPid", "0")?;
+            for (key, id) in [("Uid", getuid().as_raw()), ("Gid", getgid().as_raw())] {
+                check(key, &format!("{id}\t{id}\t{id}\t{id}"))?;
+            }
+            // These are host-specific. Require agreement with the original
+            // leader rather than the sealed unit's group and bounding set.
+            for key in ["Groups", "CapBnd"] {
+                check(key, field(leader, key).map_err(|_| key)?)?;
+            }
+            for key in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+                check(key, "0000000000000000")?;
+            }
+            // The libtest supervisor may predate the installer's NNP.
+            if installed || tid == worker || tid == gettid().as_raw_pid() {
+                check("NoNewPrivs", "1")?;
+            }
+            check("Seccomp", if filters == 0 { "0" } else { "2" })?;
+            check("Seccomp_filters", &filters.to_string())?;
+        }
+        require(roster(tasks).is_ok_and(|ids| ids == tids)).map_err(|_| "roster")
+    }
+
+    fn exercise_proc_guard() -> Result<(), String> {
+        use std::{sync::mpsc, thread};
+
+        require(
+            !getuid().is_root()
+                && !getgid().is_root()
+                && getuid() == geteuid()
+                && getgid() == getegid(),
+        )
+        .map_err(|_| "ordinary login required")?;
+        rustix::thread::set_no_new_privs(true).map_err(|_| "child NNP")?;
+        let (ready, started) = mpsc::channel();
+        let (release, hold) = mpsc::channel::<()>();
+        let existing = thread::Builder::new()
+            .spawn(move || {
+                let _ = ready.send(gettid().as_raw_pid());
+                let _ = hold.recv();
+            })
+            .map_err(|_| "worker spawn")?;
+        let worker = started.recv().map_err(|_| "worker ready")?;
+
+        let directory = OFlags::RDONLY | OFlags::DIRECTORY;
+        let procfs = fs::open(
+            "/proc",
+            directory | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|_| "proc open")?;
+        require(fs::fstatfs(&procfs).is_ok_and(|stat| stat.f_type == fs::PROC_SUPER_MAGIC))
+            .map_err(|_| "proc mount")?;
+        let pid = getpid().as_raw_pid();
+        let tasks = beneath(&procfs, format!("{pid}/task"), directory).map_err(|_| "task open")?;
+        let tids = roster(&tasks).map_err(|_| "initial roster")?;
+        require(tids.contains(&worker) && worker != gettid().as_raw_pid())
+            .map_err(|_| "existing worker")?;
+        let leader = status(&tasks, pid).map_err(|_| "leader status")?;
+        let baseline = match field(&leader, "Seccomp_filters").map_err(|_| "host baseline")? {
+            "0" => {
+                require(inherited(&leader).is_err()).map_err(|_| "unfiltered host accepted")?;
+                0
+            }
+            _ => inherited(&leader).map_err(|_| "host inherited filters")?,
+        };
+
+        let pinned = pinned_entry();
+        let sealed = inherited(&pinned).map_err(|_| "pinned inherited filters")?;
+        PROFILE
+            .check(&pinned, 43, 2, sealed)
+            .map_err(|_| "pinned before")?;
+        require(
+            PROFILE
+                .check(&pinned.replace("PPid:\t1", "PPid:\t2"), 43, 2, sealed)
+                .is_err(),
+        )
+        .map_err(|_| "pinned parent")?;
+        check_host_tasks(&tasks, &tids, worker, &leader, baseline, false)
+            .map_err(|key| format!("before {key}"))?;
+        guest_exec_uapi::install().map_err(|_| "guard install")?;
+        check_host_tasks(&tasks, &tids, worker, &leader, baseline, true)
+            .map_err(|key| format!("after {key}"))?;
+        let updated = pinned.replace("filters:\t3", "filters:\t4");
+        PROFILE
+            .check(&updated, 43, 2, sealed + 1)
+            .map_err(|_| "pinned after")?;
+        require(PROFILE.check(&pinned, 43, 2, sealed + 1).is_err())
+            .map_err(|_| "unchanged pinned count")?;
+        drop(release);
+        existing.join().map_err(|_| "worker join")?;
+        Ok(())
+    }
+
+    #[test]
+    fn real_proc_tracks_guard_on_every_existing_task() {
+        use std::{
+            process::{self, Command, Stdio},
+            thread,
+            time::{Duration, Instant},
+        };
+
+        const CHILD: &str = "ARX_GUARD_PROC_CHILD";
+        const COMPLETE: i32 = 86;
+        let (_, module) = module_path!().split_once("::").expect("test module");
+        let name = format!("{module}::real_proc_tracks_guard_on_every_existing_task");
+        let args = ["--exact", name.as_str(), "--nocapture"];
+        if std::env::var_os(CHILD).is_some() {
+            assert!(std::env::args().skip(1).eq(args), "child invocation");
+            if let Err(label) = exercise_proc_guard() {
+                eprintln!("guard proc {label}");
+                process::exit(1);
+            }
+            process::exit(COMPLETE);
+        }
+
+        let exe = std::env::current_exe().unwrap_or_else(|_| panic!("test executable"));
+        let mut child = Command::new(exe)
+            .args(args)
+            .env_clear()
+            .env(CHILD, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|_| panic!("child spawn"));
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    // A successful libtest run selecting zero tests is not completion.
+                    assert!(
+                        status.code() == Some(COMPLETE),
+                        "guard proc child incomplete"
+                    );
+                    return;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+        let _ = child.kill();
+        let cleanup = Instant::now();
+        while cleanup.elapsed() < Duration::from_secs(2) {
+            if let Ok(Some(_)) = child.try_wait() {
+                panic!("guard proc child timeout or wait failure");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("guard proc child cleanup failure");
     }
 }
