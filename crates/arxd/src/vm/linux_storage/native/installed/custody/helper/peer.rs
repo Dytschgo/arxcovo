@@ -259,18 +259,7 @@ pub(super) fn current_writer() -> Result<((u32, u32), u32)> {
 }
 
 fn supervisor_credentials(status: &str) -> bool {
-    exact_ids(status, "Uid:", 0)
-        && exact_ids(status, "Gid:", 0)
-        && exactly(status, "NoNewPrivs:") == Some("1")
-        && exactly(status, "CapBnd:") == Some("00000000000000c1")
-        && ["CapInh:", "CapAmb:"]
-            .into_iter()
-            .all(|cap| exactly(status, cap) == Some("0000000000000000"))
-        && ["CapEff:", "CapPrm:"].into_iter().all(|cap| {
-            exactly(status, cap)
-                .and_then(|bits| u64::from_str_radix(bits, 16).ok())
-                .is_some_and(|bits| bits & !0xc1 == 0)
-        })
+    crate::service::unix::bootstrap::supervisor_status(status)
 }
 
 fn thread_ids(base: &str) -> Result<Vec<u32>> {
@@ -443,6 +432,10 @@ mod tests {
                 &format!("{cap}:\t0000000000000001"),
             )));
         }
+        assert!(!matches(&valid.replace(
+            "CapBnd:\t0000000000000000",
+            "CapBnd:\t0000000000000100"
+        )));
         assert!(!matches(&format!("{valid}Groups: 1600\n")));
     }
 }

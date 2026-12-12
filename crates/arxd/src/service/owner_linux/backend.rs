@@ -119,7 +119,10 @@ fn location(host: &impl Host) -> Result<Location, Unavailable> {
         return Err(MECHANISM);
     }
     let status = fs.proc_status().map_err(|_| MECHANISM)?;
-    if status.magic != PROC_MAGIC || parse::hardening(&status.bytes) != Hardening::Standard {
+    if status.magic != PROC_MAGIC
+        || parse::hardening(&status.bytes, parse::R4Profile::InstalledService)
+            != Hardening::Standard
+    {
         return Err(MECHANISM);
     }
     let membership = fs.proc_cgroup().map_err(|_| MECHANISM)?;

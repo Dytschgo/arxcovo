@@ -14,6 +14,8 @@ mod os;
 #[cfg(target_os = "linux")]
 #[path = "native/linux_test_selection.rs"]
 mod linux_test_selection;
+#[cfg(target_os = "linux")]
+pub(crate) mod ordinary;
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use linux_test_selection::tests::ConfigFixture as LinuxTestConfigFixture;
 #[cfg(target_os = "linux")]
@@ -336,25 +338,37 @@ pub(super) fn read_fixture_tree(
 /// be opened, and [`Error::Config`], [`Error::Rights`], [`Error::Identity`], or
 /// [`Error::Workspace`] when [`ServiceConfig::parse_inventory`] refuses the bytes.
 pub fn read_config(layout: &Layout) -> Result<ServiceConfig, Error> {
-    read_config_with(layout, &NativeResolver, || {
-        if layout.platform() != os::PLATFORM {
-            return Err(Error::Layout);
-        }
-        let mut parents = Vec::new();
-        for path in layout.private_dirs() {
-            parents.push(checked(path, true, Policy::PrivateDirectory, false)?);
-        }
-        let mut opened = checked(layout.config(), false, Policy::PrivateFile, true)?;
-        let bytes = bounded_read(&mut opened.file, Error::Config)?;
-        // Reobserve the handle after reading, never reopen the symbolic path.
-        check_protection(
-            os::PLATFORM,
-            Policy::PrivateFile,
-            true,
-            &os::protection(&opened.file)?,
-        )?;
-        Ok((bytes, (parents, opened)))
-    })
+    read_config_with(layout, &NativeResolver, || pinned_inventory(layout))
+}
+
+// Entry reads the protected installed selector without resolving users or invoking the app.
+#[cfg(target_os = "linux")]
+pub(in crate::service) fn read_service_rights(
+    layout: &Layout,
+) -> Result<super::config::Rights, Error> {
+    let (bytes, _pins) = pinned_inventory(layout)?;
+    ServiceConfig::read_service_rights(&bytes)
+}
+
+fn pinned_inventory(layout: &Layout) -> Result<(Vec<u8>, Vec<Observed>), Error> {
+    if layout.platform() != os::PLATFORM {
+        return Err(Error::Layout);
+    }
+    let mut parents = Vec::new();
+    for path in layout.private_dirs() {
+        parents.push(checked(path, true, Policy::PrivateDirectory, false)?);
+    }
+    let mut opened = checked(layout.config(), false, Policy::PrivateFile, true)?;
+    let bytes = bounded_read(&mut opened.file, Error::Config)?;
+    // Reobserve the handle after reading, never reopen the symbolic path.
+    check_protection(
+        os::PLATFORM,
+        Policy::PrivateFile,
+        true,
+        &os::protection(&opened.file)?,
+    )?;
+    parents.push(opened);
+    Ok((bytes, parents))
 }
 // The actual native read's parser selection shares this acquisition seam.
 fn read_config_with<P>(

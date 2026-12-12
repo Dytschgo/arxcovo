@@ -937,7 +937,13 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`):
 | Standard-rights drop-in | `/etc/systemd/system/arxd.service.d/50-arxcovo-standard-rights.conf` |
 | Config | `/etc/arxcovo/arxd.json` (private, root) |
 | State | `/var/lib/arxcovo` |
-| Local endpoint | `/run/arxcovo/arxd.sock` (systemd creates `/run/arxcovo` at each start) |
+| Local endpoint | `/run/arxcovo/arxd.sock` (systemd creates `/run/arxcovo` if absent and preserves it across stops and restarts) |
+
+The D2-1 unit runs `/usr/local/libexec/arxcovo/arxd service run --unit-abi=d2-1`.
+After the service exits, systemd runs the matching `stop-cleanup` action. It
+removes the public socket only if it still matches this activation’s protected
+pin. A disputed endpoint blocks startup. Restarting does not clear private
+TEST files under `/run/arxcovo/installed`.
 
 1. Confirm systemd is new enough: `systemctl --version` must show 254 or later.
 2. Configure the existing owner's non-root profile. The profile name must resolve through the protected local account checks described in ADR 0091. The root supervisor remains separate from the workload account; execution reports `owner_session_absent` until the installed owner backend is implemented and reviewed. Do not create a separate standalone build account:
@@ -1293,10 +1299,15 @@ modes to make the client connect.
   requires removing the retained config after uninstall; see [Profile and identity
   changes](service-install.md#profile-and-identity-changes). A fresh Mac install
   does not create a build account.
-- Before replacing the binary with one whose unit or plist differs, run
+- Before replacing the binary with one whose unit, drop-in, or plist differs, run
   `service uninstall` with the **old** binary, then `service install` and
   `service start` with the new one; otherwise install refuses with
   `service-foreign-registration`.
+  On Linux, follow this order in both directions across D2-1. A pre-D2-1
+  binary rejects the tagged unit and a D2-1 binary rejects the old bare
+  command, even with identical standard rights. After interruption, restore
+  a matching binary and unit before restarting. The old unit does not
+  preserve the private runtime tree.
 
 ## Evidence to record per machine
 

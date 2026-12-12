@@ -72,8 +72,13 @@ pub(crate) fn private_temp() -> tempfile::TempDir {
     }
     dir
 }
+#[cfg(target_os = "linux")]
+type DeferredTestSelection = dyn Fn() -> Option<ValidatedLinuxTestVmEnrollment> + Send + Sync;
+
 struct Injected {
     dir: PathBuf,
+    #[cfg(target_os = "linux")]
+    invocation: Option<&'static str>,
     endpoint: crate::local::Endpoint,
     events: Arc<Mutex<Vec<&'static str>>>,
     failure: Option<&'static str>,
@@ -88,6 +93,8 @@ struct Injected {
     owner_vm: bool,
     local_frames: FramePolicy,
     linux_test_enrollment: Option<(u32, u32)>,
+    #[cfg(target_os = "linux")]
+    deferred_test_read: Option<Arc<DeferredTestSelection>>,
     linux_test_peer: Option<(u32, u32)>,
     linux_test_effects: Option<Arc<dyn InstalledTestEffects>>,
     linux_test_lazy_effects: Option<Arc<dyn InstalledTestEffects>>,
@@ -130,6 +137,14 @@ impl Hooks for Injected {
             crate::service::linux_test_vm_enrollment::tests::active_for_peer(uid, gid)
         });
         Ok((layout, config, enrollment))
+    }
+    #[cfg(target_os = "linux")]
+    fn deferred_linux_test_selection(
+        &self,
+        _: &Layout,
+        _: &ServiceConfig,
+    ) -> Option<Result<Option<ValidatedLinuxTestVmEnrollment>, ExitCode>> {
+        Some(Ok(self.deferred_test_read.as_ref()?()))
     }
     fn bind_linux_test(
         &self,
@@ -235,6 +250,11 @@ impl Hooks for Injected {
         if self.linux_owner && self.linux_owner_hardware.is_none() && client != "1000" {
             return Err(ExitCode::Endpoint);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(invocation) = self.invocation {
+            return Listener::activation_fixture(&self.endpoint, invocation)
+                .map_err(|_| ExitCode::Endpoint);
+        }
         Listener::bind(&self.endpoint).map_err(|_| ExitCode::Endpoint)
     }
     fn linux_owner_backend(
@@ -311,6 +331,8 @@ fn injected(dir: &std::path::Path, failure: Option<&'static str>) -> Injected {
     };
     Injected {
         dir: dir.into(),
+        #[cfg(target_os = "linux")]
+        invocation: None,
         endpoint,
         events: std::sync::Arc::default(),
         failure,
@@ -322,6 +344,8 @@ fn injected(dir: &std::path::Path, failure: Option<&'static str>) -> Injected {
         owner_vm: false,
         local_frames: FramePolicy::Opaque,
         linux_test_enrollment: None,
+        #[cfg(target_os = "linux")]
+        deferred_test_read: None,
         linux_test_peer: None,
         linux_test_effects: None,
         linux_test_lazy_effects: None,
@@ -554,7 +578,7 @@ async fn dashboard_profile_is_ready_only_with_both_endpoints_and_drains_on_stop(
 
 #[tokio::test]
 async fn owner_profile_preserves_read_views_and_audits_specific_execution_refusals() {
-    owner_profile_case(false).await;
+    Box::pin(owner_profile_case(false)).await;
 }
 
 /// ADR 0086 PR 5: with an owner VM config the service lists the forwarded VM
@@ -563,7 +587,7 @@ async fn owner_profile_preserves_read_views_and_audits_specific_execution_refusa
 /// activity stay served. No VM refusal adds a service activity row.
 #[tokio::test]
 async fn owner_profile_forwards_vm_tools_and_views_with_specific_refusals() {
-    owner_profile_case(true).await;
+    Box::pin(owner_profile_case(true)).await;
 }
 
 async fn owner_profile_case(vm: bool) {
@@ -915,8 +939,10 @@ async fn production_refuses_normal_user_before_fixed_config_access() {
     if native::require_service_identity().is_err() {
         assert!(matches!(
             Native {
+                #[cfg(target_os = "linux")]
+                entry_rights: super::super::config::Rights::Standard,
                 #[cfg(windows)]
-                session_changes: Arc::default()
+                session_changes: Arc::default(),
             }
             .load(),
             Err(ExitCode::Permissions)

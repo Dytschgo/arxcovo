@@ -57,15 +57,7 @@ fn main() {
         std::process::exit(arxd::unix_shim::entry(&args));
     }
     if args.first().is_some_and(|arg| arg == "service") {
-        let code = if args.len() == 2 && args[1] == "run" {
-            arxd::service::run()
-        } else {
-            std::process::exit(arxd::service::owner_cli::main(&args));
-        };
-        if code != arxd::service::ExitCode::Clean {
-            eprintln!("arxd: {}", code.category());
-        }
-        std::process::exit(code as i32);
+        std::process::exit(arxd::service::owner_cli::service_entry(&args));
     }
     if args.first().is_some_and(|arg| arg == "client-config") {
         std::process::exit(arxd::service::owner_cli::main(&args));

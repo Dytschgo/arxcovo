@@ -17,6 +17,12 @@ async fn binary(args: &[&str]) -> std::process::Output {
 async fn service_run_requires_exact_arguments() {
     for args in [
         vec!["service"],
+        #[cfg(target_os = "linux")]
+        vec!["service", "run"],
+        #[cfg(not(target_os = "linux"))]
+        vec!["service", "run", "--unit-abi=d2-1"],
+        vec!["service", "run", "--unit-abi=d2-2"],
+        vec!["service", "run", "--unit-abi=d2-1", "extra"],
         vec!["client-config"],
         vec!["client-config", "new"],
         vec![
@@ -29,6 +35,11 @@ async fn service_run_requires_exact_arguments() {
             "extra",
         ],
         vec!["service", "run", "--config", "private-marker"],
+        vec!["service", "stop-cleanup"],
+        vec!["service", "stop-cleanup", "--unit-abi=d2-2"],
+        vec!["service", "stop-cleanup", "--unit-abi=d2-1", "extra"],
+        #[cfg(not(target_os = "linux"))]
+        vec!["service", "stop-cleanup", "--unit-abi=d2-1"],
         vec!["service", "install", "extra"],
         vec!["service", "run", "extra"],
     ] {
@@ -46,6 +57,14 @@ async fn service_entry_refuses_unmanaged_or_unprivileged_startup() {
         0,
         "this fixture must run unprivileged"
     );
+    #[cfg(target_os = "linux")]
+    let output = {
+        let cleanup = binary(&["service", "stop-cleanup", "--unit-abi=d2-1"]).await;
+        assert_eq!(cleanup.status.code(), Some(4));
+        assert!(cleanup.stdout.is_empty());
+        binary(&["service", "run", "--unit-abi=d2-1"]).await
+    };
+    #[cfg(not(target_os = "linux"))]
     let output = binary(&["service", "run"]).await;
     assert!(output.stdout.is_empty());
     #[cfg(windows)]

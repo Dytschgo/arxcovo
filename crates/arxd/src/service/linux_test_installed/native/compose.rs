@@ -21,6 +21,7 @@ use crate::{
         layout::Layout,
         linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
         native::{PrivateStage, read_private_stage},
+        unix::bootstrap::require_actor_launch,
     },
     vm::linux_installed::{
         ActorBackendProxy, ActorRpc, GrantIssuer, LeafRegistry, guest_journal_server,
@@ -104,6 +105,7 @@ pub(crate) fn open_native_effects(
 
 fn compose(layout: &Layout, stage: PrivateStage) -> Result<Arc<dyn InstalledTestEffects>> {
     let enrollment = Arc::clone(stage.candidate());
+    crate::service::unix::bootstrap::verify_closed_roster()?;
     let pins = profile_pins(&stage)?;
     let (_, anchor, runtime) = stage.storage_roles();
     let storage = qualify_storage((&pins, stage.custody_pins()), (anchor, runtime))
@@ -172,7 +174,44 @@ impl NativeInstalledEffects {
 }
 
 impl StagedRoute {
-    pub(super) fn accept(&self, effects: &NativeInstalledEffects) -> Result<SessionParts> {
+    pub(super) fn accept(
+        &self,
+        effects: &NativeInstalledEffects,
+        opening_stop: &AtomicBool,
+    ) -> Result<(SessionParts, ActorRoute)> {
+        let state = effects
+            .qualifier_dir
+            .parent()
+            .context("installation state directory")?;
+        let (mut route, boot) =
+            bind_actor_route(Path::new(RUN_BASE), state, &effects.clock, || {
+                self.route_config(effects)
+            })?;
+        let session = match route.accept(opening_stop) {
+            Ok(session) => Arc::new(session),
+            Err(error) => {
+                route
+                    .retire()
+                    .context("listener cleanup incomplete after actor refusal")?;
+                return Err(error);
+            }
+        };
+        self.slot.bind(session.clone())?;
+        let grants = Arc::new(GrantRegistry::new(session.epoch()).context("grant epoch")?);
+        let stop = Arc::new(AtomicBool::new(false));
+        // Step 3c-2 supplies the attested ledger. This server refuses every nested request.
+        let leaves = Arc::new(LeafRegistry::new(session.actor_pid()));
+        effects.live.bind_route_journal(guest_journal_server(
+            session.invocation(),
+            boot,
+            None,
+            leaves,
+        ))?;
+        session.spawn_heartbeat(Arc::clone(&grants), Arc::clone(&stop))?;
+        Ok(((session, grants, stop), route))
+    }
+
+    fn route_config(&self, effects: &NativeInstalledEffects) -> Result<RouteConfig> {
         let d = self.deployment.current(None)?;
         ensure!(
             d.writer_epoch != [0; 16],
@@ -182,7 +221,7 @@ impl StagedRoute {
         let enrollment = &effects.enrollment;
         let (installation, _) = self.deployment.stage().host();
         let boot = witness::host_boot_id()?;
-        let cfg = RouteConfig {
+        Ok(RouteConfig {
             owner: (enrollment.uid(), enrollment.primary_gid()),
             unit_cgroup: d.actor_unit,
             installation,
@@ -202,26 +241,59 @@ impl StagedRoute {
                 rustix::process::getuid().as_raw(),
                 rustix::process::getgid().as_raw(),
             ),
-        };
-        let route = ActorRoute::bind(
-            Path::new(RUN_BASE),
-            cfg,
-            Arc::new(KernelProbe),
-            Arc::clone(&effects.clock),
-        )?;
-        let session = Arc::new(route.accept()?);
-        self.slot.bind(session.clone())?;
-        let grants = Arc::new(GrantRegistry::new(session.epoch()).context("grant epoch")?);
-        let stop = Arc::new(AtomicBool::new(false));
-        // Step 3c-2 supplies the attested ledger. This server refuses every nested request.
-        let leaves = Arc::new(LeafRegistry::new(session.actor_pid()));
-        effects.live.bind_route_journal(guest_journal_server(
-            session.invocation(),
-            boot,
-            None,
-            leaves,
-        ))?;
-        session.spawn_heartbeat(Arc::clone(&grants), Arc::clone(&stop))?;
-        Ok((session, grants, stop))
+        })
+    }
+}
+
+/// The native route refuses a closed stock activation before looking up either
+/// the staged route configuration or listener and installation lock names.
+fn bind_actor_route(
+    base: &Path,
+    state: &Path,
+    clock: &Arc<PairedClock>,
+    config: impl FnOnce() -> Result<RouteConfig>,
+) -> Result<(ActorRoute, [u8; 16])> {
+    require_actor_launch()?;
+    let config = config()?;
+    let boot = config.boot;
+    let route = ActorRoute::bind(
+        base,
+        state,
+        config,
+        Arc::new(KernelProbe),
+        Arc::clone(clock),
+    )?;
+    Ok((route, boot))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::unix::bootstrap::LaunchClosed;
+    use std::os::unix::{fs::MetadataExt, net::UnixListener};
+
+    #[test]
+    fn stock_native_route_leaves_foreign_listener_intact_across_reopen() {
+        let fixture = tempfile::tempdir().unwrap();
+        let parent = fixture.path().join("installed/service");
+        fs::create_dir_all(&parent).unwrap();
+        let socket = parent.join("actor.sock");
+        let foreign = UnixListener::bind(&socket).unwrap();
+        let before = socket.symlink_metadata().unwrap();
+        let clock = Arc::new(PairedClock::open(Box::new(KernelClock)).unwrap());
+
+        for _ in 0..2 {
+            let result = bind_actor_route(fixture.path(), fixture.path(), &clock, || {
+                panic!("closed stock route read staged inputs or tried to bind")
+            });
+            let Err(error) = result else {
+                panic!("stock route must refuse");
+            };
+            assert_eq!(error.downcast_ref::<LaunchClosed>(), Some(&LaunchClosed));
+            let current = socket.symlink_metadata().unwrap();
+            assert_eq!((current.dev(), current.ino()), (before.dev(), before.ino()));
+            assert!(!fixture.path().join("actor-listeners.lock").exists());
+        }
+        drop(foreign);
     }
 }

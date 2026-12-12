@@ -39,6 +39,8 @@ fn service_address(value: &str) -> Result<bool> {
 }
 pub struct Listener {
     socket: UnixListener,
+    #[cfg(target_os = "linux")]
+    activation: Option<std::fs::File>,
     path: PathBuf,
     dev: u64,
     ino: u64,
@@ -66,16 +68,46 @@ impl Listener {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+        #[cfg(target_os = "linux")]
+        let (socket, activation) = if service {
+            let (socket, pin) =
+                crate::service::native::ordinary::publish(endpoint.client_identity.parse()?)?;
+            (socket, Some(pin))
+        } else {
+            (UnixListener::bind(&endpoint.address)?, None)
+        };
+        #[cfg(not(target_os = "linux"))]
         let socket = UnixListener::bind(&endpoint.address)?;
+        Self::finish_bind(
+            endpoint,
+            service,
+            socket,
+            #[cfg(target_os = "linux")]
+            activation,
+        )
+    }
+
+    fn finish_bind(
+        endpoint: &Endpoint,
+        service: bool,
+        socket: UnixListener,
+        #[cfg(target_os = "linux")] activation: Option<std::fs::File>,
+    ) -> Result<Self> {
         let m = std::fs::symlink_metadata(&endpoint.address)?;
         let mut listener = Self {
             socket,
+            #[cfg(target_os = "linux")]
+            activation,
             path: endpoint.address.clone().into(),
             dev: m.dev(),
             ino: m.ino(),
             owner: m.uid(),
             uid: endpoint.client_identity.parse()?,
         };
+        #[cfg(target_os = "linux")]
+        if listener.activation.is_some() {
+            return Ok(listener);
+        }
         std::fs::set_permissions(&endpoint.address, std::fs::Permissions::from_mode(0o600))?;
         if service {
             let name = std::ffi::CString::new(endpoint.address.as_str())?;
@@ -90,6 +122,28 @@ impl Listener {
         Ok(listener)
     }
 }
+#[cfg(all(test, target_os = "linux"))]
+impl super::Listener {
+    pub(crate) fn activation_fixture(endpoint: &Endpoint, invocation: &str) -> Result<Self> {
+        let path = Path::new(&endpoint.address);
+        assert_eq!(path.file_name().unwrap(), "arxd.sock");
+        let parent = std::fs::File::open(path.parent().unwrap())?;
+        let (socket, pin) = crate::service::native::ordinary::publish_in(
+            &parent,
+            invocation,
+            rustix::process::geteuid(),
+            rustix::process::getegid(),
+        )?;
+        Ok(Self {
+            inner: Listener::finish_bind(endpoint, false, socket, Some(pin))?,
+            pins: Vec::new(),
+            endpoint_failure: None,
+            linux_test_vm: None,
+            fixture_peer: None,
+        })
+    }
+}
+
 impl super::Acceptor for Listener {
     type Stream = UnixStream;
     async fn accept(&mut self) -> Result<Option<UnixStream>> {

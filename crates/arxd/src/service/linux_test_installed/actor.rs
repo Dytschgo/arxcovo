@@ -9,14 +9,14 @@
 //! `SupplementaryGroups=`, `CapabilityBoundingSet=` and `AmbientCapabilities=` produce. An
 //! ordinary shell has `NoNewPrivs: 0`, so a CLI invocation exits before any socket, file or
 //! descriptor is touched. Passing the profile mints nothing either: the actor only connects to
-//! the service's private runtime socket, refuses unless that socket's `SO_PEERCRED` uid is root
+//! the service's private listener, refuses unless that socket's `SO_PEERCRED` uid is root
 //! (the installed service), and sends `Hello`; the service decides, from kernel
 //! peer facts (`SO_PEERCRED` pid/uid/gid, the process start time and the actor unit cgroup),
 //! whether to write `owner-enrollment.v1` and answer `Enrolled`. Until the service composes the
 //! actor route the socket does not exist and the actor exits unavailable.
 //!
 //! The record writer publishes the exact 364-byte layout the custody issuer decodes, root
-//! owned, mode 0400 (the issuer accepts 0400/0440), single link, atomically by rename with the
+//! owned, mode 0440 with an exact enrolled-UID ACL, single link, atomically by rename with the
 //! file and parent synced. `/run/arxcovo/installed` is root 0755 and `runtime/` owner 0700.
 #![forbid(unsafe_code)]
 
@@ -329,6 +329,7 @@ pub(crate) mod native {
         ACTOR_ARG, EXIT_REFUSED, EXIT_UNAVAILABLE, EXIT_USAGE, PREAMBLE, STATUS_BOUND,
         binding_from_preamble, check_actor_status, parse_invocation,
     };
+    use crate::service::linux_test_installed::filesystem::OwnerRuntime;
     use crate::{
         service::linux_test_installed::{
             authority::decode_enrolled,
@@ -347,13 +348,13 @@ pub(crate) mod native {
         ffi::{CString, OsString},
         fs::File,
         io::Read,
-        os::unix::{fs::MetadataExt, net::UnixStream},
+        os::unix::net::UnixStream,
         path::{Path, PathBuf},
         sync::Arc,
         time::Duration,
     };
 
-    pub(crate) const ACTOR_SOCKET: &str = "/run/arxcovo/installed/runtime/actor.sock";
+    const INSTALLED: &str = "/run/arxcovo/installed";
     const IO_DEADLINE: Duration = Duration::from_secs(5);
 
     fn own_status() -> Result<String> {
@@ -391,12 +392,21 @@ pub(crate) mod native {
     /// The installed service runs as root; its end of the actor socket must say so.
     const SERVICE_UID: u32 = 0;
 
+    fn actor_paths(installed: &Path) -> (PathBuf, PathBuf) {
+        (
+            installed.join("service/actor.sock"),
+            installed.join("runtime"),
+        )
+    }
+
     fn serve(invocation: [u8; 16]) -> Result<()> {
+        let (socket, owner_runtime) = actor_paths(Path::new(INSTALLED));
         serve_on(
-            UnixStream::connect(ACTOR_SOCKET)?,
+            UnixStream::connect(&socket)?,
             invocation,
             SERVICE_UID,
-            || Ok(UnixStream::connect(ACTOR_SOCKET)?),
+            &owner_runtime,
+            || Ok(UnixStream::connect(&socket)?),
         )
     }
 
@@ -447,6 +457,7 @@ pub(crate) mod native {
         mut stream: UnixStream,
         invocation: [u8; 16],
         service_uid: u32,
+        owner_runtime: &Path,
         mut connect: impl FnMut() -> Result<UnixStream>,
     ) -> Result<()> {
         let clock = Arc::new(PairedClock::open(Box::new(KernelClock))?);
@@ -475,11 +486,7 @@ pub(crate) mod native {
             principal,
             clock: Arc::clone(&clock),
             stager: Arc::new(HandoffStager {
-                runtime: Path::new(ACTOR_SOCKET)
-                    .parent()
-                    .context("actor runtime")?
-                    .to_path_buf(),
-                owner,
+                runtime: OwnerRuntime::open(owner_runtime, owner)?,
             }),
         };
         let request = stream.try_clone()?;
@@ -497,9 +504,8 @@ pub(crate) mod native {
     /// Stages the one-use bootstrap record as `runtime/bootstrap-<cookie>.v1`: exclusive,
     /// no-follow, mode 0400, synced with its directory. The argv must be exactly
     /// `qemu-system-x86_64` followed by the reviewed role plan.
-    pub(crate) struct HandoffStager {
-        pub(crate) runtime: PathBuf,
-        pub(crate) owner: (u32, u32),
+    struct HandoffStager {
+        runtime: OwnerRuntime,
     }
 
     impl BootstrapStager for HandoffStager {
@@ -510,7 +516,6 @@ pub(crate) mod native {
             argv: &[CString],
             role_argv: &[&str],
         ) -> Result<()> {
-            use std::{io::Write, os::unix::fs::OpenOptionsExt};
             let plan = std::iter::once("qemu-system-x86_64").chain(role_argv.iter().copied());
             ensure!(
                 cookie != 0
@@ -523,79 +528,38 @@ pub(crate) mod native {
                         .all(|(a, b)| a.as_bytes() == b.as_bytes()),
                 "staged handoff is not the reviewed role plan"
             );
-            let dir = std::fs::symlink_metadata(&self.runtime)?;
-            ensure!(
-                dir.file_type().is_dir()
-                    && dir.mode() & 0o7777 == 0o700
-                    && (dir.uid(), dir.gid()) == self.owner,
-                "handoff runtime directory identity"
-            );
-            let path = self.runtime.join(bootstrap_handoff_name(cookie));
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o400)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&path)?;
-            file.write_all(record)?;
-            file.sync_all()?;
-            File::open(&self.runtime)?.sync_all()?;
-            Ok(())
+            self.runtime
+                .publish_handoff(&bootstrap_handoff_name(cookie), record)
         }
-    }
-    /// Lays out `<base>/installed` (0755) and `installed/runtime` (0700), owned by root and
-    /// the owner respectively when run as root; refuses a pre-existing link or wrong type.
-    pub(crate) fn prepare_installed_root(
-        base: &std::path::Path,
-        owner: (u32, u32),
-    ) -> Result<std::path::PathBuf> {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-        let root = base.join("installed");
-        let runtime = root.join("runtime");
-        let as_root = rustix::process::geteuid().is_root();
-        for (dir, mode, ids) in [(&root, 0o755, (0, 0)), (&runtime, 0o700, owner)] {
-            match std::fs::DirBuilder::new().mode(mode).create(dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.into()),
-            }
-            let meta = std::fs::symlink_metadata(dir)?;
-            ensure!(meta.file_type().is_dir(), "installed root component type");
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))?;
-            if as_root {
-                std::os::unix::fs::chown(dir, Some(ids.0), Some(ids.1))?;
-            }
-            let meta = std::fs::symlink_metadata(dir)?;
-            ensure!(
-                meta.mode() & 0o7777 == mode && (!as_root || (meta.uid(), meta.gid()) == ids),
-                "installed root component mode"
-            );
-        }
-        Ok(root)
     }
 
-    /// Publishes `owner-enrollment.v1` atomically: exclusive temporary, mode 0400, synced,
-    /// renamed over the record, parent synced. The issuer requires root ownership when the
-    /// service runs as root.
-    pub(crate) fn publish_enrollment(
-        root: &std::path::Path,
-        record: &[u8; super::ENROLLMENT_LEN],
-    ) -> Result<()> {
-        use std::{io::Write, os::unix::fs::OpenOptionsExt};
-        let tmp = root.join(".owner-enrollment.v1.tmp");
-        let _ = std::fs::remove_file(&tmp);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o400)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&tmp)?;
-        file.write_all(record)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, root.join(super::ENROLLMENT_FILE))?;
-        File::open(root)?.sync_all()?;
-        Ok(())
+    #[cfg(test)]
+    #[test]
+    fn bootstrap_handoff_routes_to_owner_runtime_separate_from_service_socket() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::tempdir().unwrap();
+        let installed = base.path().join("installed");
+        let service = installed.join("service");
+        let runtime = installed.join("runtime");
+        std::fs::create_dir_all(&service).unwrap();
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (socket_path, handoff_path) = actor_paths(&installed);
+        assert_eq!(socket_path, service.join("actor.sock"));
+        let _listener = std::os::unix::net::UnixListener::bind(socket_path).unwrap();
+        let owner = (
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        );
+        let stager = HandoffStager {
+            runtime: OwnerRuntime::fixture(&handoff_path, owner).unwrap(),
+        };
+        let argv = [c"qemu-system-x86_64".to_owned(), c"-S".to_owned()];
+        stager.stage(7, b"handoff", &argv, &["-S"]).unwrap();
+        let leaf = bootstrap_handoff_name(7);
+        assert_eq!(std::fs::read(runtime.join(&leaf)).unwrap(), b"handoff");
+        assert!(!service.join(leaf).exists());
     }
 }
 

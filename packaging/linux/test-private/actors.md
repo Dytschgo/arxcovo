@@ -6,11 +6,13 @@ host-specific unit from this template. It pins the measured `arxd` ELF hash in
 place of the placeholder and installs the unit through the private U installer
 (`stage-manifest.md`). The public package never ships this unit.
 
-## Process topology
+## Historical process topology
+
+This table describes the former separate actor unit.
 
 | Process | Started by | Identity | Entry |
 | --- | --- | --- | --- |
-| `arxd service run` | systemd `arxd.service` | root service | ordinary service |
+| `arxd service run --unit-abi=d2-1` | systemd `arxd.service` | root service | ordinary service |
 | `arxd linux-test-actor` | systemd `arxcovo-linux-test-actor.service` | installing owner (non-root) | `service::linux_test_private_entry` |
 | `arxd --linux-test-bootstrap` | the actor's qualifier/guest provider, by `execveat` of the held bootstrap asset | installing owner | `service::linux_test_private_entry` |
 
@@ -85,7 +87,7 @@ Each directive is required for the following reason:
 
 ## Service-actor protocol (`service/linux_test_installed/protocol.rs`)
 
-The protocol is a stream on `/run/arxcovo/installed/runtime/actor.sock`. It is
+The protocol is a stream on `/run/arxcovo/installed/service/actor.sock`. It is
 separate from ARXQ and MCP.
 
 1. The service writes a 48-byte preamble: challenge[16], installation[16] and
@@ -132,21 +134,27 @@ The service authenticates an actor connection only from kernel facts:
 On success the service writes `/run/arxcovo/installed/owner-enrollment.v1`:
 
 - 364 bytes, magic `ARXENRL1`;
-- root-owned, mode `0400`, single link;
-- written atomically: an exclusive temporary, `fsync`, `rename`, then a parent
-  `fsync`.
+- owned by root:root, mode `0440`, one link, and an exact access ACL granting
+  read to the enrolled UID;
+- written atomically: an exclusive temporary, complete ACL and identity readback, file sync,
+  rename, then a parent sync and named-inode readback.
 
 The issuer (`owner_custody::native::scope`) accepts only mode `0400` or `0440`.
 The record field order is in `stage-manifest.md`.
 
-Directory layout:
+The manager provisions `/run/arxcovo/installed` as root:root `0755` and
+its `runtime` child as the owner and primary group with mode `0700`.
+Bootstrap handoffs and guest endpoints use that owner runtime. The service
+keeps `service` root:root `0710` with no default ACL and creates
+`service/actor.sock` root:root `0620`. The access ACL grants the enrolled
+UID traversal on the directory and write permission on the socket. The
+owning group has no access.
 
-- `/run/arxcovo/installed` is root `0755`;
-- `/run/arxcovo/installed/runtime` is owner `0700`.
-
-The encoder, peer check, layout and writer are implemented and unit-tested.
-They are **not yet invoked by the running service**: the actor socket listener
-is not composed.
+Ordinary readiness precedes any TEST open. The stock activation closes its
+actor launch slot during credential bootstrap. The private M1 launch, B1
+registration and manager descriptor-store integration are pending in the
+ADR 0101 handshake implementation. Both listener roles must qualify for the
+installed journey.
 
 ## Unverified on real hardware
 

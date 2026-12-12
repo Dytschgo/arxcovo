@@ -61,6 +61,7 @@ async fn unmanaged_start(cwd: &Path) -> std::process::Output {
         Duration::from_secs(10),
         tokio::process::Command::new(env!("CARGO_BIN_EXE_arxd"))
             .args(["service", "run"])
+            .args(cfg!(target_os = "linux").then_some("--unit-abi=d2-1"))
             .current_dir(cwd)
             .env_remove("INVOCATION_ID")
             .env_remove("NOTIFY_SOCKET")

@@ -10,9 +10,8 @@ mod deployment;
 
 pub(crate) use compose::{open_native_effects, open_staged_effects, stage_peer};
 
-#[cfg(test)]
-use super::{clock::KernelClock, witness::Unwired};
 use super::{
+    authority::ActorRoute,
     clock::PairedClock,
     grants::GrantRegistry,
     qualification,
@@ -25,6 +24,8 @@ use super::{
     session::ActorSession,
     witness::{self, DeploymentFacts, Phase, WitnessSources},
 };
+#[cfg(test)]
+use super::{clock::KernelClock, witness::Unwired};
 #[cfg(test)]
 use crate::vm::linux_installed::{UnissuedGrants, UnsettledStorage};
 use crate::{
@@ -69,6 +70,7 @@ pub(crate) struct NativeInstalledEffects {
     clock: Arc<PairedClock>,
     rpc: Arc<dyn ActorRpc>,
     session: OnceLock<SessionParts>,
+    listener: Mutex<Option<ActorRoute>>,
     route: Option<StagedRoute>,
     golden: GoldenPins,
     catalog: OnceLock<CatalogBinding>,
@@ -113,6 +115,7 @@ impl NativeInstalledEffects {
             clock,
             rpc,
             session: OnceLock::new(),
+            listener: Mutex::new(None),
             route: None,
             golden,
             catalog: bound,
@@ -158,10 +161,7 @@ impl Drop for NativeInstalledEffects {
     /// Retirement: stop the heartbeat, close the registry, revoke the actor epoch and account
     /// its ACK.
     fn drop(&mut self) {
-        if let Some((session, grants, stop)) = self.session.get() {
-            stop.store(true, Ordering::SeqCst);
-            let _ = session.revoke(grants);
-        }
+        let _ = self.retire_route();
     }
 }
 
@@ -286,14 +286,40 @@ impl InstalledTestEffects for NativeInstalledEffects {
         self.live.custody_bound()
     }
 
-    fn bind_route(&self, _: &VmController<InstalledClock>, _: &InstalledScope) -> Result<()> {
+    fn bind_route(
+        &self,
+        _: &VmController<InstalledClock>,
+        _: &InstalledScope,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
         if let Some(route) = &self.route {
-            let parts = route.accept(self)?;
+            let (parts, listener) = route.accept(self, stop)?;
             // Refuse guest work until P3 supplies the ledger and qualifier inputs.
             self.session
                 .set(parts)
                 .map_err(|_| anyhow::anyhow!("actor route already bound"))?;
+            *self
+                .listener
+                .lock()
+                .map_err(|_| anyhow::anyhow!("actor listener lock"))? = Some(listener);
         }
+        Ok(())
+    }
+
+    fn retire_route(&self) -> Result<()> {
+        let mut listener = self
+            .listener
+            .lock()
+            .map_err(|_| anyhow::anyhow!("actor listener lock"))?;
+        if let Some(listener) = listener.as_mut() {
+            if let Some((session, grants, stop)) = self.session.get() {
+                stop.store(true, Ordering::SeqCst);
+                let _ = session.revoke(grants);
+                session.close();
+            }
+            listener.retire()?;
+        }
+        listener.take();
         Ok(())
     }
 

@@ -13,7 +13,7 @@ import threading
 import time
 
 TARGET = "crates/arxd/src/exec/hierarchy/linux.rs"
-SOURCE_SHA = "9e75f597f5c0b769e9957874c4b4c6943b3d40da835e70581856a4f7a7693b63"
+SOURCE_SHA = "a930398ea089db36f7e7b6565c801e3b5ef76dcaef7935eb59b4e1331068bcba"
 MANIFEST_SHA = "0c6df0630fbbf183881d5090b43d7dc51390722731204500aeeeeb42932233af"
 PREFIX = "exec::hierarchy::linux::tests::"
 NAMES = (
