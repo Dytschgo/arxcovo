@@ -853,7 +853,8 @@ if ($env:WINDOWS_BUILD_DIGEST -cnotmatch '^[a-f0-9]{64}$') { throw 'Missing Wind
 
 # List all four slices from the shared SQLite-verified build. Run with the
 # exact selectors that were checked, so the guard also covers the active shard.
-$all = Get-MatchingTests
+$ignored = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$all = Get-MatchingTests -IgnoredTests $ignored
 $union = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $selectors = @{}
 $counts = @{}
@@ -884,6 +885,14 @@ Write-Host "Windows nextest shard coverage: 1/2 ($($counts[1].scratch) scratch, 
 $scratchCount = $counts[$Shard].scratch
 $ntfsCount = $counts[$Shard].ntfs
 Write-Host "Windows nextest coverage: $scratchCount scratch + $ntfsCount NTFS = $($scratchCount + $ntfsCount) runnable tests, no overlaps"
+
+# Both workers list the full build. A digest of sorted identities allows their
+# advisory reports to agree on the inventory as well as its size.
+$ignoredRows = [Collections.Generic.List[string]]::new($ignored)
+$ignoredRows.Sort([StringComparer]::Ordinal)
+$ignoredBytes = [Text.Encoding]::UTF8.GetBytes($ignoredRows -join "\`n")
+$ignoredDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($ignoredBytes)).ToLowerInvariant()
+Write-Host "Windows nextest Rust ignores: $($ignored.Count) (sha256 $ignoredDigest)"
 
 $evidence = Join-Path $proofRoot 'windows-nextest-evidence'
 New-Item -ItemType Directory -Path $evidence -Force | Out-Null
@@ -933,7 +942,7 @@ if ($ntfsExit -eq 0) {
         sha256 = $hashes
     } | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $evidence 'evidence.json') -Encoding utf8 -NoNewline
 }
-exit $ntfsExit`));
+exit $ntfsExit`), 'Windows nextest runner differs from the verified partition and ignore-report contract');
 });
 
 test('the nightly Windows sweep uses NTFS only for its two PathPin journeys', () => {
