@@ -31,7 +31,7 @@ GNU = "x86_64-unknown-linux-gnu"
 ROLES = (("candidate", stock.TARGET), ("gnu", GNU))
 CHECK = [stock.PYTHON, "-I", "-B", "scripts/check-bound-sqlite.py"]
 MUSL_LIBC = "e699c64b0c6b427d89ad5bf767bf78beb30c19930c5dedff635951636e8f9f70"
-MAX_PAIR = 80 * 1024**2
+MAX_PAIR = stage.base_stage.MAX_PAIR
 LOADER = "/lib64/ld-linux-x86-64.so.2"
 
 
@@ -225,7 +225,7 @@ def build_roles(job: Path, deadline_ns: int) -> dict[str, bytes]:
         limit = MAX_PAIR
         for name, target in ROLES:
             announce(name)
-            data = _build(work, cargo, env, name, target, limit, deadline_ns)
+            data = _build(work, cargo, env, name, target, min(limit, stage.base_stage.MAX_ROLE), deadline_ns)
             roles["usr/libexec/arxcovo/" + name] = data
             limit -= len(data)
         stock.require(len(set(roles.values())) == 2)

@@ -233,6 +233,10 @@ class Job(unittest.TestCase):
             role.build_roles(self.job, self.deadline)
         self.assertNotIn("private", self.log.getvalue())
 
+    def test_individual_executable_must_fit_even_with_pair_space_left(self):
+        with patch.object(role.stage.base_stage, "MAX_ROLE", len(IMAGES["candidate"]) - 1):
+            self.assertRaisesRegex(ValueError, "phase=candidate", role.build_roles, self.job, self.deadline)
+
     def test_pair_must_fit_base(self):
         with patch.object(role, "MAX_PAIR", sum(map(len, IMAGES.values())) - 1):
             self.assertRaisesRegex(ValueError, "phase=gnu", role.build_roles, self.job, self.deadline)

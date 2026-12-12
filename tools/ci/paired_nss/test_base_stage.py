@@ -67,6 +67,20 @@ class Contract(unittest.TestCase):
         with patch.object(base, "LOCK_SHA256", "0" * 64):
             self.assertRaises(ValueError, base._pins)
 
+    def test_linked_candidate_and_second_executable_fit_with_bounded_space(self):
+        # Actual stripped musl libtest from #921. Model lengths only.
+        measured = 110_300_640
+        maximum = 128 * 1024**2
+        self.assertEqual(base._role_size(base._role_size(0, measured), measured), 2 * measured)
+        self.assertEqual(base._role_size(maximum, maximum), 2 * maximum)
+        self.assertRaises(ValueError, base._role_size, 0, maximum + 1)
+        self.assertRaises(ValueError, base._role_size, maximum, maximum + 1)
+        self.assertRaises(ValueError, base._role_size, 2 * maximum, 1)
+        self.assertEqual(base._INERT_SIZE, 128 * 1024**2)
+        package_bytes = sum(length for _, _, files in base.PACKAGES.values()
+                            for _, length, _ in files.values())
+        self.assertGreater(base._IMAGE_SIZE - 2 * maximum - package_bytes, 8 * 1024**2)
+
     def test_roles_cannot_add_views_shadow_units_or_escape(self):
         for path in ("etc/passwd", "etc/userdb/fixture.user", "run/userdb/a", "usr/lib/userdb/a",
                      "/"+BIN, BIN + "/../../x", BIN + "/a", BIN + "\0", BIN + "\\a",
