@@ -1,10 +1,10 @@
-## Docs Batch 57 — main `2db1a7cc` (2026-12-12)
+## Docs Batch 57 — main `8c7f7ce3` (updated 2026-12-13)
 
 **Paired NSS proof 2 remains open.** On #926 the candidate refused startup in `exec-guard` before sending `READY`. Boot B never started. [ADR 0101](adr/0101-limited-root-service-handshake.md#paired-nss-proof) still blocks D2-2 on proof 2 and first-instruction environment validation (proof 3). The installed Linux path and first Sentinel VM boot (LH-07/08) remain **unverified on real hardware**.
 
 ### Merged work in order
 
-All seven merged trees matched the reviewed heads and passed the four required checks. Codex GPT-6.3-Astra high coordinated the batch. Separate sessions of the same model at high effort independently reviewed #921–926. GPT-6.3-Astra high built #921–926, GPT-6-Luna medium drafted #920 and GPT-6.2-Sol high reviewed #920.
+All nine merged trees matched the reviewed heads and passed the four required checks. Codex GPT-6.3-Astra high coordinated the batch and built #921–928. Independent GPT-6.3-Astra high sessions reviewed #921–928. GPT-6-Luna medium drafted #920 and GPT-6.2-Sol high reviewed #920.
 
 | PR | Merge | Result |
 |---|---|---|
@@ -15,6 +15,8 @@ All seven merged trees matched the reviewed heads and passed the four required c
 | [#924](https://github.com/Dytschgo/arxcovo/pull/924) | `a50a01df` | Added exchange stages and serial markers. The Rust/Python binding transfer passed after correcting deadline handling. |
 | [#925](https://github.com/Dytschgo/arxcovo/pull/925) | `14608ab9` | Moved the serial controller from PCI slot 7 to 4 ahead of disks 5 and 6 and set port number 1 on both boots. |
 | [#926](https://github.com/Dytschgo/arxcovo/pull/926) | `2db1a7cc` | Added fixed candidate failure stages and guest clock ranges before `READY`. A regression reproduced the lost hint on a split CR CR LF console line and passed after the parser correction. |
+| [#927](https://github.com/Dytschgo/arxcovo/pull/927) | `7db4461a` | Recorded Batch 57 through #926, including the guest startup refusal and the separate macOS audit timeout. |
+| [#928](https://github.com/Dytschgo/arxcovo/pull/928) | `8c7f7ce3` | Exercised live Linux thread status before and after guard installation in a disposable nonroot child. Corrected the host test after independent review. The sealed guest checks are unchanged. |
 
 On #926's reviewed head, [Ubuntu](https://github.com/Dytschgo/arxcovo/actions/runs/49030252022/job/150812440569) recorded 3,749 distinct passes, 46 skips and 150 agreement passes. All eight manager cases and five transport exchanges completed. C14 confirmed process closure. [macOS](https://github.com/Dytschgo/arxcovo/actions/runs/49030252022/job/150812440105) recorded 2,871 passes and ten skips. The unchanged [audit test that previously timed out](ROADMAP.md#known-issues--later-release) passed.
 
@@ -37,11 +39,15 @@ Owner pre-approval on 2026-12-12 via the babysitter covered one diagnostic cycle
 
 The guest sampled its boot clock after the candidate refused startup, at least 5 s and less than 30 s after boot. The candidate stopped before its 90 s deadline, bus authentication and image hashing. The specific check inside the guard and the causes of the other roles' failures remain unknown. Neither live comparison ran. The diagnostic earns no proof credit.
 
-The approved next step is a permanent Ubuntu test of the guard's real procfs reads and thread checks in a disposable unprivileged process, alongside the fixed guest fixtures. Reproduce the exact failure and obtain independent review of that reproduction before changing the guard. One further paired run is conditional on a reviewed fix. All checks, privileges and deadlines stay unchanged.
+The [#928 Ubuntu run](https://github.com/Dytschgo/arxcovo/actions/runs/49037085827/job/150834405115) on `73ce7c5a` recorded 3,752 distinct passes and 46 skips. All eight guard tests passed, including the live procfs case and both new inheritable-mask regressions. The paired-role build was skipped. No guest boot ran. The host test correction does not explain the guest refusal. A further paired run still requires an exact reproduction, independent review and a reviewed guest fix with fresh role measurements.
 
 ### Sentinel, nonroot
 
 On #915 (`b94469e3`), 119 native agreement tests and 31 loader tests passed. The two completion markers confirmed eight manager cases and five transport exchanges. The root-owned `0755` directories were `/run` on tmpfs and `/var/lib` and `/etc` on Btrfs. Both `/run/arxcovo/installed` and `/run/arxcovo/writer-manager.v1.json` were absent. Traversal of `/var/lib/arxcovo` and `/etc/arxcovo` was denied. Installed details and ACLs remain unknown.
+
+On `7b43ef52`, the host test stopped at `before CapInh`. A separate nonroot Sentinel process reported `CapInh=nonzero` for its own inheritable capability set. That sample describes only that process. The corrected test checks that every thread retains the original leader's well-formed mask. All eight guard tests passed on `73ce7c5a` in one nonroot GNU run on Linux 7.2.15.
+
+**Which process needs an empty inheritable set?** The [Linux TEST client](../crates/arxd/src/service/owner_cli/linux_test.rs) rejects root and does not require an empty inheritable set on the calling login. The separate [Unix owner management gate](../crates/arxd/src/service/owner_unix.rs) checks real and effective user and group IDs. The [standard service](../crates/arxd/src/service/unix/bootstrap.rs) requires its own inheritable set to be empty at startup and stop cleanup. The [manager-started actor](../crates/arxd/src/service/linux_test_installed/actor.rs), [bootstrap](../crates/arxd/src/vm/linux_bootstrap.rs), [child admission check](../crates/arxd/src/vm/linux_test_admission/owner_custody.rs) and [sealed guest guard](../crates/arxd/src/service/owner_agreement/guest_exec_guard.rs) each require all five sets to be empty. Verify the installed processes separately before LH-07.
 
 ## Docs Batch 56 — main `b94469e3` (2026-12-12)
 
