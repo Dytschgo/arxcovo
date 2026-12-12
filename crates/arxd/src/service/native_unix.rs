@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 use super::super::config::AccountKind;
+#[cfg(target_os = "linux")]
+use super::super::linux_nss::{self, GroupKey, PasswdKey as PasswdLookup};
 use super::*;
 #[cfg(target_os = "macos")]
 use std::os::fd::AsRawFd;
@@ -314,12 +316,6 @@ fn nss_login_matches(
 }
 
 #[cfg(target_os = "linux")]
-enum PasswdLookup<'a> {
-    Name(&'a std::ffi::CStr),
-    Uid(u32),
-}
-
-#[cfg(target_os = "linux")]
 trait AccountNss {
     fn passwd(
         &self,
@@ -342,89 +338,41 @@ impl AccountNss for NativeNss {
         buffer: &mut [u8],
         strict: bool,
     ) -> Result<libc::passwd, Error> {
-        let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
-        let mut result = std::ptr::null_mut();
-        // SAFETY: the name, if present, is NUL-terminated. The record, buffer,
-        // and result pointer are writable and live through the call.
-        let status = unsafe {
-            match lookup {
-                PasswdLookup::Name(name) => libc::getpwnam_r(
-                    name.as_ptr(),
-                    record.as_mut_ptr(),
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                    &mut result,
-                ),
-                PasswdLookup::Uid(uid) => libc::getpwuid_r(
-                    uid,
-                    record.as_mut_ptr(),
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                    &mut result,
-                ),
-            }
-        };
-        if status != 0 || result.is_null() || (strict && result != record.as_mut_ptr()) {
+        let mut record = linux_nss::empty_passwd();
+        let (status, result) = linux_nss::passwd(lookup, &mut record, buffer);
+        if status != 0 || result.is_null() || (strict && result != &raw mut record) {
             return Err(Error::Identity);
         }
-        // SAFETY: a successful passwd lookup with a non-null result initializes record.
-        Ok(unsafe { record.assume_init() })
+        Ok(record)
     }
 
     fn primary_group_exists(&self, gid: u32, buffer: &mut [u8]) -> Result<bool, Error> {
-        let mut record = std::mem::MaybeUninit::<libc::group>::uninit();
-        let mut result = std::ptr::null_mut();
-        // SAFETY: the record, buffer, and result pointer are writable and live
-        // through the call.
-        if unsafe {
-            libc::getgrgid_r(
-                gid,
-                record.as_mut_ptr(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                &mut result,
-            )
-        } != 0
-        {
+        let mut record = linux_nss::empty_group();
+        let (status, result) = linux_nss::group(GroupKey::Gid(gid), &mut record, buffer);
+        if status != 0 {
             return Err(Error::Identity);
         }
-        // SAFETY: the group record is read only if the successful call returned
-        // the address of that record as its result.
-        Ok(result == record.as_mut_ptr() && unsafe { record.assume_init() }.gr_gid == gid)
+        Ok(result == &raw mut record && record.gr_gid == gid)
     }
 
     fn administrative(&self, name: &std::ffi::CStr, gid: u32) -> Result<bool, Error> {
         let mut groups = [0; 1024];
-        let mut count = groups.len() as i32;
-        // SAFETY: name is NUL-terminated and count is the writable array's capacity.
-        if unsafe { libc::getgrouplist(name.as_ptr(), gid, groups.as_mut_ptr(), &mut count) } < 0
-            || !(1..=1024).contains(&count)
+        let mut count = 0;
+        if linux_nss::groups(name, gid, &mut groups, &mut count) < 0 || !(1..=1024).contains(&count)
         {
             return Err(Error::Identity);
         }
         let groups = &groups[..count as usize];
         let mut admin = groups.contains(&0);
         for group in [c"sudo", c"wheel"] {
-            let mut record = std::mem::MaybeUninit::<libc::group>::uninit();
-            let mut result = std::ptr::null_mut();
+            let mut record = linux_nss::empty_group();
             let mut buf = vec![0; 65536];
-            // SAFETY: group is NUL-terminated, and the record, buffer and result
-            // pointer are writable and live through the call.
-            if unsafe {
-                libc::getgrnam_r(
-                    group.as_ptr(),
-                    record.as_mut_ptr(),
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                    &mut result,
-                )
-            } != 0
-            {
+            let (status, result) = linux_nss::group(GroupKey::Name(group), &mut record, &mut buf);
+            if status != 0 {
                 return Err(Error::Identity);
             }
             if !result.is_null() {
-                // SAFETY: the successful lookup returned a non-null result and initialized record.
-                admin |= groups.contains(&unsafe { record.assume_init() }.gr_gid);
+                admin |= groups.contains(&record.gr_gid);
             }
         }
         Ok(admin)
