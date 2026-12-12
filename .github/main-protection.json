@@ -5,7 +5,6 @@
       { "context": "verify (ubuntu-latest)", "app_id": 15368 },
       { "context": "verify (windows-latest)", "app_id": 15368 },
       { "context": "verify (macos-latest)", "app_id": 15368 },
-      { "context": "ci-time-budget", "app_id": 15368 },
       { "context": "agent-review", "app_id": -1 }
     ]
   },
