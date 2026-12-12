@@ -31,11 +31,12 @@ red time.
   the current fixed baseline has no rows for them, so they are not guarded yet.
   Add a guard after a baseline exists, either in the next ratchet base
   measurement or in a follow-up after enough main runs are collected.
-- **Windows CI tests skipped.** `windows_ci_tests_skipped` is the highest
-  intentional skip count observed on ReFS in the five latest completed main
-  pushes at the cutoff. Use each push's latest completed attempt and the
-  Windows Rust shards it ran or reused, summing their counts. A window with only NTFS jobs is
-  unmeasured because it cannot confirm that ReFS runs the NTFS partition.
+- **Windows runnable NTFS tests omitted.** `windows_ci_tests_skipped` is the
+  highest count of otherwise-runnable NTFS tests omitted on ReFS in the five
+  latest completed main pushes at the cutoff. Use each push's latest completed
+  attempt and the Windows Rust shards it ran or reused, summing their counts.
+  A window with only NTFS jobs is unmeasured because it cannot confirm that
+  ReFS runs the NTFS partition.
   Zero requires a readable ReFS job that completes both partitions and no
   positive ReFS counts left in the window.
   The collector requests a short-lived job log URL from GitHub and downloads
@@ -53,6 +54,24 @@ red time.
   summary matching its inventory. The GitHub runner's teardown line must
   follow them. Old logs without a production report supply no observation.
   Missing ReFS evidence or a failed log read or parse leaves the row unmeasured.
+- **Windows Rust ignores.** Each worker counts distinct binary ID and test
+  name pairs marked `ignored` in the full nextest JSON listing of the verified
+  Windows build. The two workers report the same full inventory, so the
+  collector records one per-run `rust_ignored` count in the skip sample details
+  when both reports agree on the count and identity digest. The skip command
+  prints the same count separately. Missing or inconsistent ignore evidence
+  leaves the count unmeasured.
+  Source annotations outside the Windows build and tests removed by platform
+  `cfg` do not enter that inventory. A Windows `cfg_attr(..., ignore)` on a
+  discovered test does. The TLS case
+  `authenticated_sender_mismatch_and_assumed_founder_control` has complementary
+  Windows and non-Windows ignore attributes, yielding one identity in the
+  Windows ignore inventory. The ordinary Windows shards omit it.
+  An ignored child such as `cluster::log_store::tests::crash_child` can be
+  launched by a parent, and the separate Windows three-node diagnostic can
+  select ignored cases explicitly. Use evidence from those invocations for
+  execution credit. The ordinary Windows execution receipts cover the four
+  runnable slices.
 - **Main red time.** Sum minutes in the seven days ending at the cutoff.
   Use the highest-numbered completed main push workflow run observed at each
   point, including reruns of that run. A product failure starts or continues
@@ -513,11 +532,11 @@ match the event base SHA. Windows dependency caching helps the Clippy runs
 while leaving workspace crates to be measured on each side.
 
 The Windows skip guard runs after a successful main CI push, once its Windows
-job log is available. It compares that job's skip count with the fixed
-scoreboard baseline from the measured commit. The initial cap is 232 tests
-with a zero noise band. An increase or a missing production report fails
-the check. To check a completed PR job before merge, run the following from
-the base checkout with that CI run's ID and attempt:
+job logs are available. It compares the omitted runnable NTFS count with the
+fixed scoreboard baseline from the measured commit. The cap is 232 tests with
+a zero noise band. An increase or a missing production skip report fails the
+check. Rust ignores are advisory. To check a completed PR job before merge,
+run the following from the base checkout with that CI run's ID and attempt:
 
 ```powershell
 python -B tools/ratchet/ratchet.py check-windows-skips --run-id RUN_ID --attempt ATTEMPT

@@ -210,7 +210,12 @@ def check_windows_skips(root, run_id, attempt):
     reports = observation.get("shards", [observation])
     job_ids = ", ".join(str(report["job_id"]) for report in reports)
     print(f"{WINDOWS_SKIP_METRIC}: {reference[WINDOWS_SKIP_METRIC]['value']} -> {skipped} "
-          f"(Windows job IDs {job_ids}, band 0)")
+          f"(Windows job IDs {job_ids}, band 0, runnable NTFS tests omitted)")
+    ignored = observation.get("rust_ignored")
+    if ignored is None:
+        print("Windows Rust ignores: unmeasured (missing, invalid or inconsistent nextest inventories)")
+    else:
+        print(f"Windows Rust ignores: {ignored} (discovered and excluded from ordinary nextest execution)")
     if regressions:
         print(f"Ratchet regressions: {', '.join(regressions)}", file=sys.stderr)
         return 1
