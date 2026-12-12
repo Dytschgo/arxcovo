@@ -41,21 +41,104 @@ fn seed(store: &VmStore) -> Result<()> {
 }
 
 fn reserve_at(store: &VmStore, id: u8, scope: QualificationScope) -> Result<Reservation> {
-    store.transact(|db| {
-        reserve(
-            db,
-            &Reserve {
-                pin: &input(id),
-                journal: JOURNAL,
-                scope,
-                charge: 8192,
-                template: TEMPLATE,
-                recipe: [9; 32],
-                principal: "alice",
-                now: NOW,
-            },
-        )
-    })
+    store.transact(|db| reserve_in(db, id, scope))
+}
+
+fn reserve_in(db: &Connection, id: u8, scope: QualificationScope) -> Result<Reservation> {
+    reserve(
+        db,
+        &Reserve {
+            pin: &input(id),
+            journal: JOURNAL,
+            scope,
+            charge: 8192,
+            template: TEMPLATE,
+            recipe: [9; 32],
+            principal: "alice",
+            now: NOW,
+        },
+    )
+}
+
+#[test]
+fn v24_reservation_and_cancellation_survive_commit_cuts_and_lost_replies() -> Result<()> {
+    for migrate in [false, true] {
+        let dir = private_temp();
+        let open = || VmStore::open(dir.path(), NOW);
+        let store = open()?;
+        seed(&store)?;
+        if migrate {
+            store.transact(|db| {
+                db.execute_batch(vm::linux_test::DROP_V24)?;
+                db.pragma_update(None, "user_version", 23)?;
+                Ok(())
+            })?;
+        }
+        drop(store);
+        let store = open()?;
+        let stop = |_: &Connection| -> Result<()> { anyhow::bail!("before commit") };
+        let aborted = store.transact_guarded(|db| reserve_in(db, 48, SCOPE), stop);
+        assert_eq!(aborted.unwrap_err().to_string(), "before commit");
+        drop(store);
+
+        let store = open()?;
+        store.read_only(|db| {
+            assert_eq!(outstanding(db)?, None);
+            assert_eq!(disk_bytes(db)?, Some(4096));
+            assert_eq!(
+                vm::count(
+                    db,
+                    "SELECT
+                (SELECT count(*) FROM linux_test_qualification_v1) +
+                (SELECT count(*) FROM vm_operations) + (SELECT count(*) FROM activity) +
+                (SELECT count(*) FROM vm_instances) + (SELECT count(*) FROM vm_disk_claims) +
+                (SELECT count(*) FROM vm_generations) + (SELECT count(*) FROM vm_artifacts)",
+                    []
+                )?,
+                0
+            );
+            Ok(())
+        })?;
+        // Lose the result of the successful commit. Discover the only charged
+        // tuple through the reopen path, without submitting another reservation.
+        reserve_at(&store, 48, SCOPE)?;
+        drop(store);
+        let store = open()?;
+        let record = store.read_only(|db| Ok(outstanding(db)?.unwrap()))?;
+        let aborted = store.transact_guarded(|db| cancel(db, record, NOW + 1), stop);
+        assert_eq!(aborted.unwrap_err().to_string(), "before commit");
+        drop(store);
+
+        let store = open()?;
+        store.transact(|db| {
+            verify_admitted(db, record, &input(48))?;
+            assert_eq!(disk_bytes(db)?, Some(12288));
+            cancel(db, record, NOW + 2)
+        })?;
+        drop(store);
+        for _ in 0..2 {
+            let store = open()?;
+            store.read_only(|db| {
+                assert_eq!(outstanding(db)?, None);
+                assert_eq!(
+                    reservation(db, record.id)?,
+                    Some(Reservation {
+                        phase: Phase::Cancelled,
+                        ..record
+                    })
+                );
+                assert_eq!(disk_bytes(db)?, Some(4096));
+                assert_eq!(vm::count(db, "SELECT count(*) FROM vm_disk_claims", [])?, 0);
+                assert_eq!(
+                    vm::count(db, "SELECT count(*) FROM linux_test_disposal_v1", [])?,
+                    0
+                );
+                assert_eq!(start_attempt(db, record.id)?, None);
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
 }
 
 #[test]
