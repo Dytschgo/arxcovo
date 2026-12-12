@@ -9,12 +9,16 @@ the service bound solely for the B1 credential drop. S2 and S3 were rejected. S1
 not change the freeze. On 2026-12-12 the owner approved [packaging option A](#owner-decision-2026-12-12-d2-2-packaging-option-a)
 and then [environment option C](#owner-decision-2026-12-12-d2-2-environment-option-c).
 The owner separately approved [three Step 3e changes](#step-3e-quota-view-exception-2026-12-12)
-to recognize the enrolled read-only quota view.
+to recognize the enrolled read-only quota view. The owner also approved
+[account lookup option A](#owner-decision-2026-12-12-d2-2-account-lookup-option-a)
+on 2026-12-12.
 
 ## Decision
 
 For standalone Linux TEST,
-**the installing owner's own user runs all workloads; only the arxd service runs as limited root; no extra accounts.**
+**the installing owner's own user runs all workloads. Only the arxd service runs as limited root.**
+No extra login or build account. The sole D2-2 exception for a transient service
+identity is the [account lookup service](#owner-decision-2026-12-12-d2-2-account-lookup-option-a).
 The confined supervisor owns the release database, ledger and enrollment. The actor, QEMU,
 writer and quota observer run with the installing owner's verified credentials. The
 fixed launch transition, including the B1 actor attestor, ends before a role qualifies.
@@ -307,8 +311,8 @@ activation only. Reject that value as the actor ID. Keep enrollment and ARXAUTH1
 
 ### B1. Witness the final actor exec
 
-The small root B1 attestor replaces itself with the owner-role actor. PID 1 directly
-starts only the enrolled `arxd` with the [versioned Linux service command](#owner-decision-2026-12-11-unit-abi-option-a).
+The small root B1 attestor replaces itself with the owner-role actor. For this launch
+pair, PID 1 starts only the enrolled `arxd` with the [versioned Linux service command](#owner-decision-2026-12-11-unit-abi-option-a).
 The writer manager neither produces nor consumes launch evidence.
 
 1. Before application input the verified supervisor pins its own executable, boot,
@@ -381,22 +385,24 @@ by restart in each direction.
 (security) and Sol (product/code) on the environment amendment below and merge it.
 
 The owner approved fully static position-independent executables (PIEs) for the installed
-Linux standard service and B1 attestor. Qualify two self-contained x86-64 images. PID 1
-executes the enrolled `arxd` directly. The service executes the held B1 image, and B1
-executes that same release `arxd` by held descriptor as the installing owner. No entry uses a host
-dynamic loader. Embedded library fixes require rebuilding and requalifying the affected
+Linux standard service and B1 attestor. Qualify exactly two self-contained x86-64
+images for the privileged launch chain. PID 1 executes the enrolled `arxd` directly.
+The service executes the held B1 image. B1 executes that same
+release `arxd` by held descriptor as the installing owner. Neither
+image may use a host loader or load external plugins, including NSS modules.
+Embedded library fixes require rebuilding and requalifying the affected
 release. The libc and toolchain remain unproven.
 
 **After merge**, complete and record the SQLite and Name Service Switch (NSS) proofs
-first, then the entry proof. All three must pass before further implementation.
+first, then the entry proof. All three must pass before further implementation,
+with only the [proof 2 resolver exception](#owner-decision-2026-12-12-d2-2-account-lookup-option-a) below.
 
 1. Build the actual static daemon under the pinned bundled SQLite build contract. Preserve
    its exact features, flag restrictions, bound-object identity, store behavior and failures
    under [ADR 0035](0035-bound-sqlite-object-identity.md). Prove privileged entry cannot
    load mutable SQLite extension code.
-2. Verify that the candidate agrees with the host name service on the installing account
-   by name and UID, primary group and memberships. Exercise a valid local login and a host
-   whose name service disagrees with its protected account files. Require refusal on divergence.
+2. Prove live [account agreement and refusal](#paired-nss-proof) in the actual
+   static candidate using the production lookup service and both owner paths.
 3. Prove [first-instruction validation](#owner-decision-2026-12-12-d2-2-environment-option-c)
    in both final static PIEs. Independently inspect the machine code from each ELF entry
    through every success and refusal path. Exercise the actual entries with controlled
@@ -476,6 +482,126 @@ or later confirmation cannot establish it. If a required fact cannot be establis
 refuse the invocation. Failure to ground any required case fails proof 3.
 Availability at entry remains unproven. A refused post-stop leaves cleanup incomplete
 and blocks the generation transition.
+
+##### Owner decision 2026-12-12 (D2-2 account lookup, option A)
+
+**Decision and risk.** A static libc can agree with protected files while missing
+a different answer from the host. For proof 2 and production, PID 1 separately
+manages **one unprivileged account lookup service** using the host's system glibc
+and default NSS dispatch. It reports live facts only. Static `arxd` decides.
+**Dylan accepts that a compromised service could conceal disagreement even on
+an authenticated connection.** This adds trust in a third executable and its
+dependencies beyond [option C](#owner-decision-2026-12-12-d2-2-environment-option-c).
+C's manager-environment decision and first-instruction rules stand.
+
+The service has its own fixed unit, dedicated transient non-login identity, NNP,
+five empty capability sets, no administrative or workload rights, no access to secrets
+and no command execution. It never launches or joins the privileged pair. Keep
+`assets.launch_closure` unchanged. No extra privileged fork, launcher, stage role
+or entry hook. Keep direct PID 1 → static `arxd` and held B1 → same static `arxd`.
+No account lookup during entry validation, privileged initialization, the
+credential handoff or B1.
+Run the check only in normal account resolution after applicable entry and
+bootstrap checks. A successful lookup grants no workload authority. Preserve
+ordinary readiness without a prepared TEST stage. A required owner check
+must still refuse if the lookup service is unavailable.
+
+**Live comparison.** Apply this to every native `linux_owner_account` call in
+D2-2, including `from_linux_owner_request`, bound configuration revalidation
+and each `linux_owner_preflight`. Repeat even within one request. Keep unrelated
+client and dedicated lookups unchanged. A legacy UID-only configuration still
+cannot pass bound preflight. Keep [ADR 0091](0091-linux-owner-account-service-profile.md)
+and [ADR 0094](0094-installing-owner-execution-accounts.md) eligibility and execution fences.
+
+1. Validate the login and hold protected local passwd and group records. Require
+   unique, eligible local identity, unambiguous group mappings and the production
+   custody checks below. Resolve independently with the candidate's linked libc.
+2. Use a fresh connection to a fixed, protected, service-owned local listener.
+   Authenticate the actual sender throughout against kernel credentials, original
+   socket peer pidfd, live manager main task, unit and invocation, and enrolled
+   image and dependency pins. A UID, path or peer claim alone never suffices.
+   Bind one bounded exchange to a fresh challenge, operation, login, local IDs,
+   boot, release generation and absolute monotonic deadline. Accept no
+   caller-selected endpoint or provider.
+   Reject substituted tasks, re-exec and ambiguous or extra data.
+   Verify the same protected account and policy view and caller-independent NSS
+   semantics. Obtain a fresh system glibc answer for this request. Each libc must
+   resolve groups using its own returned primary GID. No dispatch override,
+   replay, cached answer or fallback.
+3. Compare all three views before reducing to an account or administrative flag.
+   Require matching forward login and reverse UID records, exact usable shell,
+   UID, primary GID, primary group by GID, complete membership including the
+   primary group (1–1024 entries before set normalization), `sudo` and `wheel`
+   name-to-GID mappings including confirmed absence, and GID 0 classification.
+   Preserve permitted membership. Refuse disagreement, ambiguity, unqualified
+   providers, drift or missing, stale, malformed, incomplete, oversized or
+   unverifiable evidence before binding or returning credentials. Then enforce
+   the stored UID and primary GID on every bound check. Before return, recheck
+   peer identity, generation, view, deadline and the held files against their
+   protected names and original contents. Refuse any change or loss of evidence.
+
+**Release and rollback.** Enroll and qualify the service separately under the
+same protected release generation, including its unit, identity policy, endpoint,
+protocol, environment, executable, system loader, glibc, NSS modules, dependencies
+and dispatch policy. Require immutable code and protected names without writable
+aliases. Verify the separate pins before service start and at use. Requalify
+changes. Preserve the two-image pre-start pin and old-generation
+post-stop and drainage rules. Test interrupted upgrades and rollbacks both ways.
+Reject mixed generations and stale responders. Roll back as a complete matched
+release, never by disabling agreement in D2-2. D2-1 stays at `0xc1` with TEST closed.
+
+**Sequencing.** Only after independent Astra security and Sol product/code PASS
+reviews and merge of this amendment may the resolver work strictly needed for
+proof 2 proceed, including its service, static comparison and proof harness.
+No other early product wiring, packaging activation or deployment. Keep the
+SQLite and NSS proofs ahead of entry proof and all three ahead of remaining
+D2-2 implementation. Preserve S1, M1, B1, B2, all freezes, wire formats,
+review gates and stop rules. Stop and return any wider dependency to the owner.
+
+###### Paired NSS proof
+
+Use two boots of one disposable software-emulated Linux host in **one free
+standard x64 `ubuntu-latest` job limited to 15 minutes**. Keep the normal Rust
+job on Ubuntu 24.04. Before execution reconcile that pin with the standalone
+stock Ubuntu 26.04.1 image, verify actual runner identity and qualify the exact
+inputs for each role. Stop on unresolved drift. Require independent review of
+the candidate and tested standalone workflow, one-use authorization at a fixed
+head, trusted pinned inputs, confirmed free capacity and a demonstrated time
+budget with an internal stop before timeout. No existing job changes, paid or
+larger runner, host elevation, privileged daemon, host installation, KVM,
+passthrough, host shares, guest networking, untrusted code or Sentinel access.
+
+- Keep the base, kernel, manager, default policy, synthetic eligible local login,
+  passwd and group bytes, static candidate and service identical. Verify immutable
+  backing and digests before both boots. In each boot require real production
+  no-follow traversal on accepted local filesystems, 0:0 ancestry and files,
+  safe modes, absent access ACLs, single-link regular files and bounded reads
+  (passwd at most 1 MiB). Run the candidate, service and independent observer
+  unprivileged. Independently observe successful default glibc answers and actual
+  production calls in each case, including forward, reverse and group lookups.
+  No mocks or interception.
+- With agreement, require in-memory binding and its preflight to succeed. Carry
+  that exact synthetic binding privately across boots and verify its bytes.
+  Change only the independent host account source to yield a different valid
+  answer. Confirm unchanged local and candidate-libc answers and the same changed
+  answer from the independent observer and service. Require both fresh binding
+  (`Identity`) and preflight of the prior binding (`PreflightFailed`) to refuse
+  **at the comparison** before effects. Prove the cause independently for each.
+  Public errors, earlier parse refusal, outage or permission failure earn no credit.
+- Test wrong peer, replay, timeout and membership-only drift separately. Record
+  sanitized input, image, ELF and dependency digests, equality and custody results,
+  decision points, timing and first failure. Omit account values. Distinguish
+  test-linked from shipping bytes. No installed configure or hardware credit.
+
+**Still to qualify.** Candidate mechanisms include a dedicated `DynamicUser`,
+job-local QEMU TCG using held descriptors for write/grow/shrink-sealed
+memory-backed read-only ext4 images, and systemd v258 userdb before files
+for passwd with groups from files. A separate read-only input could vary the
+primary GID to another valid local group while preserving name, UID and shell
+in both lookup directions. Prove peer and view continuity, default provider
+behavior, immutable custody, exact binding transfer, runner pins and fit
+before relying on these choices. No run is scheduled by this
+decision. The [deferred qualification](#acceptance) remains **unverified on real hardware**.
 
 ##### Owner decision 2026-12-11 (unit ABI, option A)
 
@@ -589,7 +715,8 @@ environment for B1 and the actor. Exclude loader injection/search variables, inh
 environment, paths, preloads or executable fds. Pin the ordinary service entry closure
 in the protected installed unit/release before PID 1 starts it. Later compare the
 stage's launch-closure pin to that installed pin. Ordinary startup does not depend
-on a preparation. An external loader or unapproved environment invalidates the profile.
+on a preparation. An external loader or unapproved environment in either launch
+image invalidates the profile.
 
 The release must have an independently reviewed, bounded credential-changing path
 through those exact images. For each call bind the role and original task, exact
