@@ -6,7 +6,8 @@ M1 (launch inside the service unit). The owner rejected relaxed namespace equali
 M2 (privileged namespace join), M3 (removing the service sandbox) and M4. The P3 B2
 witness remains required. On the same date the owner approved S1, adding SETPCAP to
 the service bound solely for the B1 credential drop. S2 and S3 were rejected. The
-freeze exception is unchanged. On 2026-12-12 the owner approved only [option A for D2-2 packaging](#owner-decision-2026-12-12-d2-2-packaging-option-a).
+freeze exception is unchanged. On 2026-12-12 the owner approved [packaging option A](#owner-decision-2026-12-12-d2-2-packaging-option-a)
+and then [environment option C](#owner-decision-2026-12-12-d2-2-environment-option-c).
 
 ## Decision
 
@@ -374,7 +375,9 @@ by restart in each direction.
 
 ##### Owner decision 2026-12-12 (D2-2 packaging, option A)
 
-**The reviewed amendment must land before any D2-2 build, including a proof build.**
+**Before any D2-2 proof or build**, obtain independent PASS verdicts from Astra
+(security) and Sol (product/code) on the environment amendment below and merge it.
+
 The owner approved fully static position-independent executables (PIEs) for the installed
 Linux standard service and B1 attestor. Qualify two self-contained x86-64 images. PID 1
 executes the enrolled `arxd` directly. The service executes the held B1 image, and B1
@@ -382,7 +385,8 @@ executes that same release `arxd` by held descriptor as the installing owner. No
 dynamic loader. Embedded library fixes require rebuilding and requalifying the affected
 release. The libc and toolchain remain unproven.
 
-**First D2-2 work after merge.** Complete and record all three proofs before further implementation.
+**After merge**, complete and record the SQLite and Name Service Switch (NSS) proofs
+first, then the entry proof. All three must pass before further implementation.
 
 1. Build the actual static daemon under the pinned bundled SQLite build contract. Preserve
    its exact features, flag restrictions, bound-object identity, store behavior and failures
@@ -391,11 +395,13 @@ release. The libc and toolchain remain unproven.
 2. Verify that the candidate agrees with the host name service on the installing account
    by name and UID, primary group and memberships. Exercise a valid local login and a host
    whose name service disagrees with its protected account files. Require refusal on divergence.
-3. Prove that protected manager inputs enforce the approved environment **before the first
-   instruction** of both `ExecStart` and `ExecStopPost`, including cold start, automatic
-   restart and manager reload. Check each allowed key, source, value syntax and bounds,
-   including applicable activation, descriptor-store and stop-result values. An unexpected
-   input must prevent that invocation. Clearing the environment after entry is too late.
+3. Prove [first-instruction validation](#owner-decision-2026-12-12-d2-2-environment-option-c)
+   in both final static PIEs. Independently inspect the machine code from each ELF entry
+   through every success and refusal path. Exercise the actual entries with controlled
+   vectors for cold start without a stage, failed start, stop, crash, automatic restart
+   and spawns after manager reload. Independently verify ordering and effects. A parser
+   test, source audit or self-report alone cannot pass. The [deferred guest runs](#acceptance)
+   remain separate and **unverified on real hardware**.
 
 If any proof fails, stop D2-2 and send the evidence to the owner through oversight.
 Option B (an immutable glibc release tree) has no approval. Any fallback requires a new
@@ -404,10 +410,11 @@ This approval excludes paid or larger runners, changes to live privileges, admin
 Sentinel operations, edits to frozen code and any wider scope.
 
 **D2-2.** Switch the installed standard service to exactly `0x1c1` only in the
-release that delivers all three controls together. These are the pre-start pin of the
-ordinary entry closure (the measured static image, its linked initialization code and
-approved entry inputs), validation of zero initial securebits, and the inherited NNP
-seccomp filter specified under [Privileged interval and independent evidence](#privileged-interval-and-independent-evidence).
+release that delivers all three controls together. Require the pre-start pin of the
+ordinary entry closure (measured static image, linked initialization code and input
+policy) with final environment validation at entry, validation of zero initial securebits,
+and the inherited NNP seccomp filter specified under
+[Privileged interval and independent evidence](#privileged-interval-and-independent-evidence).
 TEST stays closed until B1 and all D2-3 checks pass.
 
 Enroll the exact images independently of the files they authenticate. Before PID 1 can
@@ -417,6 +424,56 @@ rights, ABI, argv and environment policy to that release. Complete the old post-
 the old generation and retain it until its activations drain. Test interrupted upgrade and
 rollback in both directions. Resume only with a matched generation or refuse before exec.
 A private stage cannot supply ordinary startup protection.
+
+##### Owner decision 2026-12-12 (D2-2 environment, option C)
+
+Only the earlier pre-exec environment guarantee changes. Stock systemd v258 [merges](https://github.com/systemd/systemd/blob/781d9d0789379d1ea1f2ecefb804d41e9c8b6c38/man/systemd.exec.xml#L4002-L4040)
+global defaults separately for each command. The [final bytes](https://github.com/systemd/systemd/blob/781d9d0789379d1ea1f2ecefb804d41e9c8b6c38/src/core/exec-invoke.c#L6304-L6388)
+cannot identify an
+overwritten or identical contribution. Trust the root-controlled host service manager
+environment as root-equivalent. **Accepted residual risk.** A root-level actor can
+supply a value that passes the allowlist. Treat that as equivalent to root compromise.
+Keep direct exec and packaging option A. This decision adds no patched systemd,
+additional launcher or new host gate.
+
+The 2026-12-12 assessment at `D:\Temp\arx-v3-d22-env\assessment.md`
+documents the stock counterexample. `D:\Temp\arx-v3-d22-boundary\memo.md` explains
+why provenance is lost. This decision supersedes the memo's account of C as declined.
+The proposed manager change has no approval.
+
+**First instruction.** On every direct `ExecStart` and `ExecStopPost`, the first
+instruction of `arxd` must begin exact validation of the final raw `envp`. B1 must
+do the same at its own ELF entry. Until success permit only bounded validation and
+immediate failure exit. No earlier or interleaved relocation, resolver, constructor,
+libc or Rust startup, logging, credential change or application work. A check in
+`main` is too late. Bind the role to the pinned command and exact argv. The same
+`arxd` re-entered as actor must enforce its own minimal environment. Construct
+both child vectors afresh. Environment data cannot select the role.
+
+**Exact match.** Pin a closed allowlist per role and generation. Specify every key's
+producer, canonical bytes or derivation, bounds and exact presence condition. Reject
+unknown, duplicate, malformed, oversized, missing or inapplicable entries and every
+unexpected value, including well-formed stale values. Never strip and continue.
+Derive expectations independently of the submitted vector from the pinned release
+or authoritative facts for this invocation available during validation.
+
+- Match `INVOCATION_ID` to the actual manager activation and main-only `NOTIFY_SOCKET`
+  to the protected endpoint. Match `LISTEN_PID` to the kernel PID and `LISTEN_FDS`
+  and `LISTEN_FDNAMES` to the actual descriptor inventory, including
+  activation and returned store entries, origins, roles and order. Check `FDSTORE`
+  against configured capacity independently of the returned count.
+  Require each field exactly when applicable.
+- For post-stop reject start-only data. Match `SERVICE_RESULT` to the actual outcome
+  and check conditional main PID and pidfd identity against manager records. Require
+  `EXIT_CODE` and `EXIT_STATUS` together exactly when a main exit was recorded.
+  Match its class and decimal status or signal name.
+
+Proof 3 must demonstrate how entry obtains each independent fact, including whether
+a record exists. Syntax, enum membership, another environment field, a stale snapshot
+or later confirmation cannot establish it. If a required fact cannot be established,
+refuse the invocation. Failure to ground any required case fails proof 3.
+Availability at entry remains unproven. A refused post-stop leaves cleanup incomplete
+and blocks the generation transition.
 
 ##### Owner decision 2026-12-11 (unit ABI, option A)
 
@@ -517,14 +574,15 @@ of TEST staging; only the initial ordinary credential barrier gates ordinary sta
 
 ##### Privileged interval and independent evidence
 
-The trusted interval begins at PID 1’s direct exec of the pinned supervisor, before
-static initialization and Rust entry. It covers both bootstrap TIDs, the fixed child
+The trusted interval begins at PID 1’s direct exec of either pinned service command,
+including [entry validation](#owner-decision-2026-12-12-d2-2-environment-option-c)
+before static initialization and Rust entry. It covers both bootstrap TIDs, the fixed child
 before exec, B1’s **first root exec** including initialization, and the final held-fd
 exec into the verified zero-set actor. Inspect both final ELF files for the approved
 machine and PIE type, absent `PT_INTERP` and `DT_NEEDED`, and no external code lookup during privileged initialization.
 Account for linked startup objects, self-relocations, resolvers, constructors and runtime
 paths in the enrolled bytes. Use fixed argv and an explicit environment allowlist at
-each exec. PID 1 supplies the validated service activation variables. Construct a minimal
+each exec. Validate PID 1's final vector at each service entry. Construct a minimal
 environment for B1 and the actor. Exclude loader injection/search variables, inherited tunables and caller-supplied
 environment, paths, preloads or executable fds. Pin the ordinary service entry closure
 in the protected installed unit/release before PID 1 starts it. Later compare the
@@ -912,6 +970,8 @@ case. Record it pending until both dependencies exist. Installed behavior remain
 
 | Case | Required result |
 | --- | --- |
+| D2-2 entry proof | Exercise valid and invalid vectors, including both sides of each presence condition, at both direct commands and B1, and verify the reused actor image enforces its minimal policy. Inject an unknown key, duplicate, forbidden tunable, over-limit value, stale valid ID, wrong endpoint, swapped fd roles, capacity/count confusion, wrong exit class/status, incorrect result, missing or spurious fields and unavailable evidence. Require immediate failure before any other work, including cleanup or registration. Reject fixtures with initialization before validation. |
+| D2-2 lifecycle qualification | In the deferred pinned guest verify actual vectors against independent manager and kernel records on cold start without a stage, failed start and post-stop, normal stop, crash and automatic restart. Reload between start and cleanup and before the next start. Inject an unlisted global default between spawns and require fresh refusal on each affected entry. Interrupt upgrade and rollback with old cleanup pending. Require old-generation cleanup or a blocked transition. |
 | Ordinary bootstrap | For eager startup and lazy open, pause the first ordinary TID before its drop/readback. Require no Tokio runtime, worker clone, callback, input or READY. Resume and verify the first serving and later worker profiles and the eligible main TID. Timeout or a bootstrap retaining P8 fails startup. |
 | Launch eligibility | Test never-eligible startup, eligible staged wait, claim racing close, terminal spawn failure and successful birth. After closure, a correct main TID with B=0x1c1, E within 0xc1 and only P8 in excess must refuse at the role observers. With P8 removed on every TID and the same B, require success. Refuse changed revisions and a second launch. |
 | Credential history | Trace the legitimate sequence from service exec, both bootstrap TIDs and the first root B1 exec and static initialization through the final actor. Reject forbidden calls or arguments even when the final masks match. Qualify the exact measured image/environment. An incomplete independent trace fails. |
