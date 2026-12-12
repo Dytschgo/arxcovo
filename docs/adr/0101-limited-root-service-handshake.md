@@ -5,9 +5,11 @@ The owner approved A (use-time validity), B1 (the fixed root actor launch attest
 M1 (launch inside the service unit). The owner rejected relaxed namespace equality,
 M2 (privileged namespace join), M3 (removing the service sandbox) and M4. The P3 B2
 witness remains required. On the same date the owner approved S1, adding SETPCAP to
-the service bound solely for the B1 credential drop. S2 and S3 were rejected. The
-freeze exception is unchanged. On 2026-12-12 the owner approved [packaging option A](#owner-decision-2026-12-12-d2-2-packaging-option-a)
+the service bound solely for the B1 credential drop. S2 and S3 were rejected. S1 did
+not change the freeze. On 2026-12-12 the owner approved [packaging option A](#owner-decision-2026-12-12-d2-2-packaging-option-a)
 and then [environment option C](#owner-decision-2026-12-12-d2-2-environment-option-c).
+The owner separately approved [three Step 3e changes](#step-3e-quota-view-exception-2026-12-12)
+to recognize the enrolled read-only quota view.
 
 ## Decision
 
@@ -815,7 +817,7 @@ and the supervisor ceiling. No `CAP_SYS_PTRACE`, DAC bypass or actor/workload pt
 
 ## Exact exception to the freeze
 
-The following table is the **complete** owner-approved exception, pinned before any code
+The following table is the complete D2 exception, pinned before any code
 edit to base `1f1289745be9060d2bfbfe4ccf9d79963344b4ab`. Paths are relative to
 `crates/arxd/src/vm/linux_test_admission/owner_custody/`. The original rows cover only
 actor-side peer observation. On 2026-12-11 the owner added the four A rows solely for
@@ -834,10 +836,38 @@ use-time validity of authority replies.
 | `native/installed.rs` | `ServiceAuthority::exchange` | 87–110 | A. Enforce sender, original cutoff and use-time validity on both replies. |
 | `native.rs` | `InstalledIssuer::child` | 149–160 | A. Bracket the full child witness and check the same guard at return. |
 
-**Stop rule.** No further widening. Every other frozen line stays byte-identical, including
+### Step 3e quota view exception (2026-12-12)
+
+The owner approved exactly three changes in
+`crates/arxd/src/vm/linux_storage/native/provisioning.rs` for
+[ADR 0100](0100-linux-test-v1-composition-and-userspace-producers.md) Decision 1.
+The writer and its enrolled read-only quota view may appear together. Both still
+require their own pinned mount identities. Refuse additional or unqualified views.
+
+Use the same frozen base as D2. The approved bytes are the difference between
+base blob `206961108b46af81e1d81c41bc8b7d8d6016c62b` and
+blob `d4b1fbe3163a373fb388fed5764d7b8dd55dcec7` in prepared commit
+`0bc7fd9cdef70bdddd441accc790bdab60fa9037`. All line numbers refer to the base.
+
+| Base lines | Exact change |
+| --- | --- |
+| 34 | Make the `mounts` module visible to its parent with `pub(super)`. |
+| 82–91 | Read mount information once. Pass the trim policy’s pinned quota view to the workspace check when present. Pass `None` to the golden image check. |
+| Before 383 | Extract the bounded `/proc/thread-self/mountinfo` read into `pub(super) fn mountinfo()`. Keep the procfs check and 1 MiB limit. |
+
+The independently reviewed amendment must merge and the existing Step 3e gates
+must permit integration before applying these changes. Verify the resulting file
+against the approved blob. Keep the credential checks at base lines 354–366 and
+every other byte outside these changes identical. The separate
+`systemd/inspection.rs:392` grant retains its own scope, timing and attempt limit.
+
+### Stop rule for both exceptions
+
+No further widening. Every other frozen line stays byte-identical, including
 `native/installed.rs:239–269`, the enrollment reader, runtime walk, child/endpoint/transfer
 code, tests, the rest of `native.rs` and `**/owner_custody/native/**`, and
-`crates/arxd/src/vm/linux_storage/native/{owner_authority,provisioning}.rs`. Keep the
+all of `crates/arxd/src/vm/linux_storage/native/owner_authority.rs`. Only the three
+Step 3e changes above are allowed in its sibling `provisioning.rs`. Keep the
 authority-fence probes, masked caller census and allowed constructors strict. Keep the
 test-only constructor unreachable in production. Put supporting implementation outside the
 freeze. If a listed check needs another frozen line, a wire change, wider privilege or
