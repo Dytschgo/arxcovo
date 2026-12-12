@@ -104,9 +104,9 @@ class Dispatch(unittest.TestCase):
     def test_only_reviewed_measurement_matches_units_and_executables(self):
         expected = {name: pin(data) for name, data in live.guest_units.units().items()}
         expected[BIN + "candidate"] = (
-            254868120, "7d58a4671a12ad5fb999ac5ae80e5c41b18d78d619efab5a671cd0c6a1135297")
+            254871368, "e3d9a8ca85cb7fae129fe2736c3e8a1de9ef13095b9215e371871eb1ac5603e0")
         expected[BIN + "gnu"] = (
-            258627160, "9afa3089113fad96da64a0f54bef3f8d5864dd203e84972aa1b83f745acc4e12")
+            258640376, "cb5d1c00b821d5f459c4474b66958253e9937a6cd7e7ae6c8b3de08166469473")
         self.assertEqual(stage._ROLE_PINS, expected)
         self.assertRaises(ValueError, stage._trusted, ROLES | live.guest_units.units())
 
@@ -175,7 +175,9 @@ class Live(unittest.TestCase):
                 for name, index, record in (("A", 3, boots.CONTROL), ("B", 4, boots.CHANGED))}
 
     def test_single_cutoff_exact_bundle_and_sanitized_results(self):
-        self.assertEqual(self.invoke(), 0)
+        with patch.object(os, "access", return_value=False) as access:
+            self.assertEqual(self.invoke(), 0)
+        access.assert_called_with("/dev/kvm", os.R_OK | os.W_OK)
         self.assertTrue(self.closed)
         self.pair.assert_called_once()
         self.assertEqual([call.kwargs for call in self.get.call_args_list], [{"token": "fixture-only"}] * 4)
@@ -183,6 +185,7 @@ class Live(unittest.TestCase):
             ("actions/workflows/linux-paired-nss-live.yml/runs?event=workflow_dispatch&head_sha="
              + SHA + "&per_page=2", self.end), ("git/ref/heads/main", self.end)] * 2)
         log = self.stdout.getvalue()
+        self.assertIn("accel=tcg,thread=single kvm_rw_access=no", log)
         self.assertIn("PASS test-linked", log)
         self.assertIn(boots.CONTROL.decode().strip(), log)
         self.assertIn(boots.CHANGED.decode().strip(), log)
@@ -190,6 +193,17 @@ class Live(unittest.TestCase):
         self.assertIn(stage.qemu_runtime.LOCK_SHA256, log)
         self.assertEqual(log.count("sealed "), 5)
         self.assertEqual(log.count("verified test-linked "), 6)
+
+    def test_candidate_hint_and_device_access_never_change_accelerator_or_failure(self):
+        console = boots._Console()
+        console.feed(b"systemd[1]: arx-candidate.service: Main process exited, code=exited, status=68/NOHOST\n")
+        self.pair.side_effect = boots.BootError("A transport deadline", step="READY", events=console.events)
+        with patch.object(os, "access", return_value=True):
+            self.assertEqual(self.invoke(), 1)
+        self.assertIn("accel=tcg,thread=single kvm_rw_access=yes", self.stdout.getvalue())
+        self.assertIn("candidate_gate=candidate-hash guest_clock=expired-90s-plus", self.stderr.getvalue())
+        self.assertNotIn("PASS", self.stdout.getvalue())
+        self.assertTrue(self.closed)
 
     def test_context_drift_never_builds_or_queries_history(self):
         for key, value in (("GITHUB_EVENT_NAME", "push"), ("GITHUB_EVENT_NAME", "pull_request"),

@@ -137,5 +137,7 @@ fn require_exact_boot_uuid_and_refuse_expired_enrollment_before_io() {
     ] {
         assert!(boot_id(bad).is_err());
     }
-    assert!(Enrollment::read(0).is_err());
+    let gate = Cell::new(Gate::Entry);
+    assert!(Enrollment::read(0, &gate).is_err());
+    assert_eq!(gate.get(), Gate::BootId);
 }

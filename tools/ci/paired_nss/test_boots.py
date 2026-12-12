@@ -237,6 +237,55 @@ class Console(unittest.TestCase):
                          "lookup-exec", "lookup-failed", "candidate-starting", "candidate-failed",
                          "candidate-stopped", "panic", "out-of-memory"} <= console.events)
 
+    def test_candidate_status_is_only_a_fixed_hint_during_ready(self):
+        prefix = b"systemd[1]: arx-candidate.service: Main process exited, code=exited, status="
+        for status, gate, clock in (
+            (b"4/NOPERMISSION", "entry", "refused-0-5s"),
+            (b"29/n/a", "mounts", "refused-5-30s"),
+            (b"54/n/a", "packages", "refused-30-60s"),
+            (b"67/NOUSER", "candidate-hash", "refused-60-90s"),
+            (b"74/IOERR", "gnu-hash", "expired-90s-plus"),
+            (b"99/n/a", "port", "unknown"),
+        ):
+            console = boots._Console()
+            console.feed(b"private " + prefix + status[:1])
+            console.feed(status[1:] + b"\r\n")
+            error = boots.BootError("A transport deadline", step="READY", events=console.events)
+            self.assertEqual(str(error), "A transport deadline step=READY console=serial,systemd,"
+                             f"candidate-failed candidate_gate={gate} guest_clock={clock}")
+            error.step = "challenge-echo"
+            self.assertNotIn("candidate_gate", str(error))
+            error.step = "READY"
+            console.feed(prefix + b"10/n/a\n")
+            self.assertNotIn("candidate_gate", str(error))
+
+    def test_candidate_exit_survives_split_console_line_endings(self):
+        line = b"arx-candidate.service: Main process exited, code=exited, status=68/NOHOST"
+        for ending in (b"\n", b"\r\n", b"\r\r\n"):
+            with self.subTest(ending=ending):
+                console = boots._Console()
+                console.feed(line)
+                for byte in ending[:-1]:
+                    console.feed(bytes([byte]))
+                self.assertFalse(console.events.intersection(boots._FAILURES))
+                console.feed(b"\n")
+                error = boots.BootError("A transport deadline", step="READY", events=console.events)
+                self.assertEqual(str(error), "A transport deadline step=READY console=serial,candidate-failed "
+                                 "candidate_gate=candidate-hash guest_clock=expired-90s-plus")
+
+    def test_unrelated_exits_and_malformed_status_cannot_supply_candidate_gate(self):
+        prefix = b"arx-candidate.service: Main process exited, code=exited, status="
+        for line in (prefix.replace(b"candidate", b"observer") + b"64/USAGE",
+                     prefix.replace(b"candidate", b"lookup") + b"64/USAGE",
+                     prefix.replace(b"code=exited", b"code=killed") + b"9/KILL",
+                     b"other-" + prefix + b"64/USAGE",
+                     *(prefix + value for value in (b"0/SUCCESS", b"1/FAILURE", b"3/n/a", b"101/n/a",
+                                                    b"217/USER", b"012/n/a", b"50", b"50/n/a private",
+                                                    b"68/NOHOST\r\r\r", b"68/NOHOST\r\rprivate"))):
+            console = boots._Console()
+            console.feed(line + b"\n")
+            self.assertFalse(console.events.intersection(boots._FAILURES))
+
     def test_overflow_discards_even_a_split_match_and_all_future_bytes(self):
         console = boots._Console()
         for _ in range(console.LIMIT // 4096 - 1):

@@ -40,6 +40,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import socket
@@ -54,6 +55,7 @@ if sys.platform == "linux":
 
 BUDGET_NS = 780_000_000_000
 REAP_NS = 2_000_000_000
+ACCEL = "tcg,thread=single"
 MAX_BINDING = 16 * 1024
 # ServiceConfig::serialized(false) for guest_roles::drive at /work/arxcovo.
 FIXTURE = bytes.fromhex("7fe1cfb74f627be1fad345923bed8c120933fe6c10154fe42e0e5327a00690df")
@@ -106,7 +108,12 @@ class BootError(Exception):
         if type(self.step) is not str or self.step not in _STEPS:
             return ""
         labels = ",".join(label for label in _EVENTS if label in self.events)
-        return f" step={self.step} console={labels or 'none'}"
+        result = f" step={self.step} console={labels or 'none'}"
+        if self.step == "READY":
+            matches = [hint for hint in _FAILURES if hint in self.events]
+            if len(matches) == 1:
+                result += " " + matches[0]
+        return result
 
     def __str__(self):
         return super().__str__() + self.diagnostics()
@@ -176,7 +183,7 @@ def _command(inputs, source, channel):
         "-no-user-config", "-nodefaults", "-no-reboot", "-display", "none", "-nic", "none",
         "-serial", "stdio", "-parallel", "none", "-monitor", "none",
         "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
-        "-machine", "pc", "-accel", "tcg,thread=single", "-cpu", "max", "-smp", "1", "-m", "1024M",
+        "-machine", "pc", "-accel", ACCEL, "-cpu", "max", "-smp", "1", "-m", "1024M",
         "-kernel", f"/proc/self/fd/{inputs.kernel.fd}",
         "-initrd", f"/proc/self/fd/{inputs.initrd.fd}",
         "-append", "ro root=/dev/vda rootfstype=ext4 rootflags=noload panic=1 "
@@ -235,6 +242,18 @@ _STATES = {
 _EVENTS = ("serial", *_MARKERS, *(f"{unit}-{state}" for unit in _UNITS for state in _STATES),
            "long-line", "overflow")
 
+# guest_live.rs Gate::failure_status. Only PID 1's candidate exit line is
+# interesting. Neither the status text nor the numeric code leaves this parser.
+_GATES = ("entry", "exec-guard", "bus-socket", "boot-id", "mounts", "handles", "accounts",
+          "userdb", "packages", "units", "candidate-hash", "gnu-hash", "recheck",
+          "bus-discovery", "manager", "port")
+_CLOCK = ("refused-0-5s", "refused-5-30s", "refused-30-60s", "refused-60-90s",
+          "expired-90s-plus", "unknown")
+_FAILURES = tuple(f"candidate_gate={gate} guest_clock={clock}" for gate in _GATES for clock in _CLOCK)
+# feed() consumes LF. A tty with ONLCR can turn systemd's CRLF into CR CR LF.
+_EXIT = re.compile(rb"(?:^|[ \t])arx-candidate\.service: Main process exited, code=exited, "
+                   rb"status=([1-9][0-9]?)/(?:n/a|[A-Z0-9_-]+)\r{0,2}$")
+
 
 class _Console:
     """Advisory serial hints only. Never decode, persist or forward a line."""
@@ -272,6 +291,11 @@ class _Console:
             self.partial = b""
 
     def _line(self, line):
+        match = _EXIT.search(line)
+        if match:
+            index = int(match[1]) - 4
+            if 0 <= index < len(_FAILURES):
+                self.events.add(_FAILURES[index])
         for label, markers in _MARKERS.items():
             if any(marker in line for marker in markers):
                 self.events.add(label)

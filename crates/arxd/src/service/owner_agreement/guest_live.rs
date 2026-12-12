@@ -8,6 +8,7 @@ use guest_manager::{GuestManager, Launch, Measurement};
 use native_transport::{Monotonic, Pidfd};
 use roles::{Boot, GuestBoot, Supervisor, provider::Scope};
 use std::{
+    cell::Cell,
     fs::{self, File},
     io::ErrorKind,
     os::{
@@ -20,7 +21,50 @@ use std::{
 use view::Enrollment;
 
 const SECOND: Ns = 1_000_000_000;
+const HORIZON: Ns = 90 * SECOND;
 const EXCHANGE: &str = "/run/arxcovo-account-proof/exchange.sock";
+
+// Only the ignored candidate reports a failure through its process status.
+// PID 1 already logs that status. Nothing is written to the proof port.
+// Keep the order in sync with boots.py. Codes 4..=99 exclude libtest panic
+// (101), success, generic failure and systemd's own setup failures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Gate {
+    Entry,
+    ExecGuard,
+    BusSocket,
+    BootId,
+    Mounts,
+    Handles,
+    Accounts,
+    Userdb,
+    Packages,
+    Units,
+    CandidateHash,
+    GnuHash,
+    Recheck,
+    BusDiscovery,
+    Manager,
+    Port,
+    Exchange,
+}
+
+impl Gate {
+    fn failure_status(self, now: Observation<Ns>) -> i32 {
+        // Sample only after refusal. The bucket describes the guest boot
+        // clock at observation, not the cause of the error or host time.
+        let bucket = match now {
+            Ok(ns) if ns < 5 * SECOND => 0,
+            Ok(ns) if ns < 30 * SECOND => 1,
+            Ok(ns) if ns < 60 * SECOND => 2,
+            Ok(ns) if ns < HORIZON => 3,
+            Ok(_) => 4,
+            Err(_) => 5,
+        };
+        4 + 6 * i32::from(self as u8) + bucket
+    }
+}
 
 fn require(accepted: bool) -> Observation<()> {
     accepted.then_some(()).ok_or(Missing)
@@ -45,7 +89,7 @@ fn await_socket(path: &str, limit: Ns) -> Observation<()> {
     }
 }
 
-fn startup(program: &str, user: Option<u32>) -> Observation<Ns> {
+fn startup(program: &str, user: Option<u32>, gate: &Cell<Gate>) -> Observation<Ns> {
     // Refuse normal test hosts before any guest I/O or process restrictions.
     let uid = rustix::process::getuid().as_raw();
     require(
@@ -57,10 +101,12 @@ fn startup(program: &str, user: Option<u32>) -> Observation<Ns> {
             )
             && rustix::process::getgid().as_raw() == uid,
     )?;
+    gate.set(Gate::ExecGuard);
     exec_guard::lock()?;
     // Use the shared boot clock. An earlier start must never give
     // the observer a shorter horizon than either of its subjects.
-    let limit = 90 * SECOND;
+    gate.set(Gate::BusSocket);
+    let limit = HORIZON;
     await_socket("/run/dbus/system_bus_socket", limit)?;
     Ok(limit)
 }
@@ -196,8 +242,9 @@ impl Supervisor for Schedule<'_> {
     }
 }
 
-fn run(role: Role, horizon: Ns) -> Checked<()> {
-    let view = Enrollment::read(horizon)?;
+fn run(role: Role, horizon: Ns, gate: &Cell<Gate>) -> Checked<()> {
+    let view = Enrollment::read(horizon, gate)?;
+    gate.set(Gate::BusDiscovery);
     let (bus, owner) = guest_manager::discover(horizon)?;
     let subject = Subject {
         view: &view,
@@ -207,6 +254,7 @@ fn run(role: Role, horizon: Ns) -> Checked<()> {
     };
     let pins = subject.pins();
     let backing = view.backing();
+    gate.set(Gate::Manager);
     let manager = GuestManager::connect(role, &pins, backing, subject, horizon)?;
     let mut schedule = Schedule { subject, horizon };
     let guest = GuestBoot {
@@ -218,6 +266,7 @@ fn run(role: Role, horizon: Ns) -> Checked<()> {
     };
     match role {
         Role::Candidate => {
+            gate.set(Gate::Port);
             let fd = std::io::stdin()
                 .as_fd()
                 .try_clone_to_owned()
@@ -231,6 +280,7 @@ fn run(role: Role, horizon: Ns) -> Checked<()> {
                     && metadata.ino() == device.ino()
                     && device.rdev() == metadata.rdev(),
             )?;
+            gate.set(Gate::Exchange);
             guest.candidate_on(&mut port, view.boot(), &mut schedule)
         }
         Role::Service => guest.service(view.boot(), &mut schedule),
@@ -240,22 +290,32 @@ fn run(role: Role, horizon: Ns) -> Checked<()> {
 #[test]
 #[ignore = "requires sealed paired NSS guest, PID 1 and private virtio port"]
 fn candidate() -> Checked<()> {
-    let until = startup("/usr/libexec/arxcovo/candidate", Some(980))?;
-    run(Role::Candidate, until)
+    fn attempt(gate: &Cell<Gate>) -> Checked<()> {
+        let until = startup("/usr/libexec/arxcovo/candidate", Some(980), gate)?;
+        run(Role::Candidate, until, gate)
+    }
+    let gate = Cell::new(Gate::Entry);
+    let result = attempt(&gate);
+    if result.is_err() && gate.get() != Gate::Exchange {
+        std::process::exit(gate.get().failure_status(Monotonic.now()));
+    }
+    result
 }
 
 #[test]
 #[ignore = "requires sealed paired NSS guest and PID 1 dynamic identity"]
 fn lookup() -> Checked<()> {
-    let until = startup("/usr/libexec/arxcovo/gnu", None)?;
-    run(Role::Service, until)
+    let gate = Cell::new(Gate::Entry);
+    let until = startup("/usr/libexec/arxcovo/gnu", None, &gate)?;
+    run(Role::Service, until, &gate)
 }
 
 #[test]
 #[ignore = "requires sealed paired NSS guest and both authenticated subjects"]
 fn observer() -> Checked<()> {
-    let until = startup("/usr/libexec/arxcovo/gnu", Some(981))?;
-    let view = Enrollment::read(until)?;
+    let gate = Cell::new(Gate::Entry);
+    let until = startup("/usr/libexec/arxcovo/gnu", Some(981), &gate)?;
+    let view = Enrollment::read(until, &gate)?;
     let (bus, owner) = guest_manager::discover(until)?;
     let pins = view.pins(bus, owner);
     let monitors = sync::Monitors::start(view.boot(), until)?;
@@ -267,7 +327,49 @@ fn observer() -> Checked<()> {
 
 #[test]
 fn ordinary_test_binary_refuses_before_guest_setup() {
-    assert!(startup("/usr/libexec/arxcovo/candidate", Some(980)).is_err());
-    assert!(startup("/usr/libexec/arxcovo/gnu", None).is_err());
-    assert!(startup("/usr/libexec/arxcovo/gnu", Some(981)).is_err());
+    let gate = Cell::new(Gate::Entry);
+    assert!(startup("/usr/libexec/arxcovo/candidate", Some(980), &gate).is_err());
+    assert!(startup("/usr/libexec/arxcovo/gnu", None, &gate).is_err());
+    assert!(startup("/usr/libexec/arxcovo/gnu", Some(981), &gate).is_err());
+    assert_eq!(gate.get(), Gate::Entry);
+}
+
+#[test]
+fn failure_status_separates_elapsed_buckets_and_unavailable_clock() {
+    let gates = [
+        Gate::Entry,
+        Gate::ExecGuard,
+        Gate::BusSocket,
+        Gate::BootId,
+        Gate::Mounts,
+        Gate::Handles,
+        Gate::Accounts,
+        Gate::Userdb,
+        Gate::Packages,
+        Gate::Units,
+        Gate::CandidateHash,
+        Gate::GnuHash,
+        Gate::Recheck,
+        Gate::BusDiscovery,
+        Gate::Manager,
+        Gate::Port,
+    ];
+    let mut expected = 4;
+    for gate in gates {
+        for now in [
+            Ok(0),
+            Ok(5 * SECOND),
+            Ok(30 * SECOND),
+            Ok(60 * SECOND),
+            Ok(90 * SECOND),
+            Err(Missing),
+        ] {
+            assert_eq!(gate.failure_status(now), expected);
+            expected += 1;
+        }
+    }
+    assert_eq!(expected, 100);
+    assert_eq!(Gate::CandidateHash.failure_status(Ok(HORIZON - 1)), 67);
+    assert_eq!(Gate::CandidateHash.failure_status(Ok(HORIZON)), 68);
+    assert_eq!(Gate::GnuHash.failure_status(Ok(Ns::MAX)), 74);
 }
