@@ -23,6 +23,15 @@ pub(super) use linux_test_selection::{
     PrivateStage, read_installed_config, read_private_stage, read_public_selection,
 };
 
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(super) mod owner_handles;
+
 #[cfg(target_os = "macos")]
 #[path = "native_macos.rs"]
 mod macos;
