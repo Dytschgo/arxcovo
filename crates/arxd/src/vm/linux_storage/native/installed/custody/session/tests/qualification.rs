@@ -22,12 +22,25 @@ use std::{
     thread,
 };
 
+mod reopen;
+
+enum Disconnect {
+    Before(Effect),
+    After(Effect),
+    PartialWrite,
+    AfterUnlink,
+}
+
 #[derive(Default)]
 struct Media {
     staged: bool,
     named: bool,
     bytes: u64,
     effects: Vec<Effect>,
+    disconnect: Option<Disconnect>,
+    residual_bytes: u64,
+    unlinks: usize,
+    syncs: usize,
 }
 
 struct ProbeManager {
@@ -39,6 +52,7 @@ struct ProbeManager {
     before_confirmation: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     before_unassigned_start: Option<Box<dyn Fn() -> Result<()>>>,
     starts: Cell<u8>,
+    sweeps: RefCell<Vec<Sweep>>,
 }
 
 impl SessionManager for ProbeManager {
@@ -87,6 +101,7 @@ impl SessionManager for ProbeManager {
         sweep: Sweep,
         by: Instant,
     ) -> Result<Option<(WriterLink, Option<FenceProof>)>> {
+        self.sweeps.borrow_mut().push(sweep);
         let link = self.start(target, activation, by)?;
         let proof = sweep.predecessor.map(|predecessor| FenceProof {
             predecessor,
@@ -118,9 +133,17 @@ impl SessionManager for ProbeManager {
         let media = self.media.clone();
         let before_confirmation = self.before_confirmation.clone();
         self.worker.replace(Some(thread::spawn(move || {
-            writer.serve(by, |work, _, _| {
+            let mut disconnected = false;
+            let result = writer.serve_interruptible(by, |work, _, _| {
                 let mut media = media.lock().unwrap();
                 let object = [55; 16];
+                if matches!(&media.disconnect, Some(Disconnect::Before(effect)) if *effect == work.effect) {
+                    media.effects.push(work.effect);
+                    media.disconnect = None;
+                    disconnected = true;
+                    return Ok(None);
+                }
+                let mut lose_reply = matches!(&media.disconnect, Some(Disconnect::After(effect)) if *effect == work.effect);
                 let reply = match work.effect {
                     Effect::InspectProbe {
                         check: ProbeCheck::Admission { .. },
@@ -128,7 +151,7 @@ impl SessionManager for ProbeManager {
                     Effect::InspectProbe { .. } | Effect::InspectFlat => Reply::Flat {
                         object: media.named.then_some(object),
                         live_objects: u64::from(media.staged || media.named),
-                        charged_bytes: media.bytes,
+                        charged_bytes: media.bytes + media.residual_bytes,
                         named_bytes: if media.named { media.bytes } else { 0 },
                     },
                     Effect::StageFlat => {
@@ -144,13 +167,25 @@ impl SessionManager for ProbeManager {
                     }
                     Effect::WriteFlat { length, .. } => {
                         assert!(media.named);
-                        media.bytes = length;
+                        if matches!(media.disconnect, Some(Disconnect::PartialWrite)) {
+                            media.bytes = length / 2;
+                            lose_reply = true;
+                        } else {
+                            media.bytes = length;
+                        }
                         Reply::Complete
                     }
                     Effect::RemoveFlat { object: requested } => {
                         assert!(media.named && requested == object && work.owner.is_some());
                         media.named = false;
                         media.bytes = 0;
+                        media.unlinks += 1;
+                        if matches!(media.disconnect, Some(Disconnect::AfterUnlink)) {
+                            lose_reply = true;
+                        } else {
+                            assert_eq!(media.residual_bytes, 0);
+                            media.syncs += 1;
+                        }
                         Reply::Complete
                     }
                     Effect::SyncFlatAbsence => {
@@ -160,6 +195,8 @@ impl SessionManager for ProbeManager {
                                 && media.bytes == 0
                                 && work.owner.is_some()
                         );
+                        assert_eq!(media.residual_bytes, 0);
+                        media.syncs += 1;
                         if let Some(advance) = &before_confirmation {
                             advance()?;
                         }
@@ -168,8 +205,19 @@ impl SessionManager for ProbeManager {
                     _ => panic!("unexpected qualification effect"),
                 };
                 media.effects.push(work.effect);
-                Ok(reply)
-            })
+                if lose_reply {
+                    media.disconnect = None;
+                    disconnected = true;
+                    return Ok(None);
+                }
+                Ok(Some(reply))
+            });
+            if disconnected {
+                assert!(result.is_err());
+                Ok(())
+            } else {
+                result
+            }
         })));
         fixture::connect(link, active, by)
     }
@@ -184,13 +232,7 @@ impl SessionManager for ProbeManager {
     }
 }
 
-#[test]
-fn live_qualification_creates_one_private_claim_then_reacquires_and_settles_it() -> Result<()> {
-    let setup = Setup::open()?;
-    let fixture = Fixture::new();
-    let store = setup.ctrl.share_native_store();
-    let clock = PairedClock::open(Box::new(KernelClock))?;
-    GuestLedger::open_private(&store).map_err(|refusal| anyhow::anyhow!("{refusal:?}"))?;
+fn probe_manager(fixture: &Fixture) -> ProbeManager {
     let mut assignment = assignment();
     let scope = assignment.scope;
     assignment.enrollment.binding = fixture.enrollment.binding();
@@ -201,7 +243,7 @@ fn live_qualification_creates_one_private_claim_then_reacquires_and_settles_it()
         bytes: 65_536,
         objects: 16,
     };
-    let manager = ProbeManager {
+    ProbeManager {
         assignment,
         pins: ProbePins {
             scope: (
@@ -221,17 +263,32 @@ fn live_qualification_creates_one_private_claim_then_reacquires_and_settles_it()
         before_confirmation: None,
         before_unassigned_start: None,
         starts: Cell::default(),
-    };
+        sweeps: RefCell::default(),
+    }
+}
+
+const PREPARATION: Id = [62; 16];
+
+fn live_probe(
+    fixture: &Fixture,
+    manager: &ProbeManager,
+    store: &VmStore,
+    installed: &InstalledScope,
+    golden: CatalogBinding,
+) -> Result<Session> {
+    let assignment = manager.assignment;
+    let clock = PairedClock::open(Box::new(KernelClock))?;
+    GuestLedger::open_private(store).map_err(|refusal| anyhow::anyhow!("{refusal:?}"))?;
     let published = PublishedWriter::default();
     let mut custody = Custody {
-        probe: scope,
+        probe: assignment.scope,
         owner: assignment.enrollment.owner,
-        store: &store,
+        store,
         enrollment: &fixture.enrollment,
-        manager: &manager,
+        manager,
         slot: SessionSlot::default(),
         published: &published,
-        installed: Some((&setup.scope, &clock)),
+        installed: Some((installed, &clock)),
     };
     let by = Instant::now() + std::time::Duration::from_secs(5);
     let mut session = custody.bootstrap(None, by)?;
@@ -241,7 +298,7 @@ fn live_qualification_creates_one_private_claim_then_reacquires_and_settles_it()
     let now = clock.sample()?.release();
     let p = Preparation {
         nonce: [61; 32],
-        transaction_id: [62; 16],
+        transaction_id: PREPARATION,
         deployment_id: [63; 16],
         release_digest: [64; 32],
         candidate_digest: [65; 32],
@@ -253,9 +310,7 @@ fn live_qualification_creates_one_private_claim_then_reacquires_and_settles_it()
     let intake = selection.read().authenticate(None, "")?;
     let run = gate.reserve_preparation(&selection, p, [66; 32], intake.incarnation(), now)?;
     let _lifetime = run.lifetime();
-    let charge = store.read_only(|db| crate::store::vm::disk_bytes(db))?;
-    let golden = CatalogBinding::read_back(&setup.ctrl, &setup.scope, "ubuntu-test")?;
-    custody.qualify_probe(
+    let result = custody.qualify_probe(
         &mut session,
         QualificationRequest {
             run,
@@ -277,8 +332,21 @@ fn live_qualification_creates_one_private_claim_then_reacquires_and_settles_it()
             },
         },
         by,
-    )?;
+    );
     custody.slot.retire(|link| manager.drain(link, by))?;
+    result?;
+    Ok(session)
+}
+
+#[test]
+fn live_qualification_creates_one_private_claim_then_reacquires_and_settles_it() -> Result<()> {
+    let setup = Setup::open()?;
+    let fixture = Fixture::new();
+    let store = setup.ctrl.share_native_store();
+    let manager = probe_manager(&fixture);
+    let charge = store.read_only(|db| crate::store::vm::disk_bytes(db))?;
+    let golden = CatalogBinding::read_back(&setup.ctrl, &setup.scope, "ubuntu-test")?;
+    let session = live_probe(&fixture, &manager, &store, &setup.scope, golden)?;
     let media = manager.media.lock().unwrap();
     assert!(!media.staged && !media.named && media.bytes == 0);
     assert!(
@@ -290,7 +358,7 @@ fn live_qualification_creates_one_private_claim_then_reacquires_and_settles_it()
     );
     assert_eq!(session.binding.epoch.number, 3);
     store.read_only(|db| {
-        let record = ledger::reservation(db, p.transaction_id)?.unwrap();
+        let record = ledger::reservation(db, PREPARATION)?.unwrap();
         assert_eq!(record.phase, Phase::Disposed);
         assert_eq!(record.charge, 8192);
         assert_eq!(crate::store::vm::disk_bytes(db)?, charge);
@@ -474,6 +542,7 @@ fn reopened_private_flat_claims_use_only_the_recovery_verb_before_normal_bootstr
                 }
             })),
             starts: Cell::default(),
+            sweeps: RefCell::default(),
         };
         let published = PublishedWriter::default();
         let mut service = Custody {
