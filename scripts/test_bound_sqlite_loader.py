@@ -39,7 +39,7 @@ class LoaderBoundary(unittest.TestCase):
     def tearDown(self):
         self.folder.cleanup()
 
-    def check_config(self, location, text):
+    def check_config(self, location, text, *, static_run=False):
         folder = {'workspace': self.root / '.cargo',
                   'ancestor': self.base / '.cargo', 'home': self.home}[location]
         folder.mkdir(exist_ok=True)
@@ -47,7 +47,7 @@ class LoaderBoundary(unittest.TestCase):
         path.write_text(text, encoding='utf-8')
         try:
             with patch.dict(os.environ, {'CARGO_HOME': str(self.home)}, clear=True):
-                bound.configs(self.root, loader=True)
+                bound.configs(self.root, loader=True, static_run=static_run)
         finally:
             path.unlink()
 
@@ -68,6 +68,24 @@ class LoaderBoundary(unittest.TestCase):
         for location in ['workspace', 'ancestor', 'home']:
             self.check_config(location, '[env]\nBENIGN={ value="ordinary", force=true }\n')
             self.check_config(location, '[target.x86_64-pc-windows-msvc]\nlinker="ordinary"\n')
+
+    def test_static_build_overrides_refuse_even_with_empty_values(self):
+        bound.static_environment({'PATH': '', 'CARGO_TARGET_DIR': '', 'CARGO_BUILD_JOBS': '2'})
+        for key in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'RUSTC_WORKSPACE_WRAPPER',
+                    'CARGO_BUILD_RUSTC', 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER',
+                    'CARGO_PROFILE_RELEASE_STRIP', 'LIBSQLITE3_FLAGS', 'CC_x86_64_unknown_linux_musl',
+                    'TARGET_AR', 'HOST_CPPFLAGS', 'LD_LIBRARY_PATH'):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                bound.static_environment({key: ''})
+
+    def test_static_build_checks_config_at_each_location(self):
+        for location in ['workspace', 'ancestor', 'home']:
+            self.check_config(location, '[build]\njobs=2\n', static_run=True)
+            for text in ('[build]\nrustflags=[]\n', '[env]\nCC="custom"\n',
+                         '[target.x86_64-unknown-linux-musl]\nlinker="custom"\n',
+                         '[profile.release]\nstrip="symbols"\n', 'include=[]\n'):
+                with self.subTest(location=location, text=text), self.assertRaises(ValueError):
+                    self.check_config(location, text, static_run=True)
 
     def test_malformed_target_cli_is_generic(self):
         script = Path(__file__).with_name('check-bound-sqlite.py')

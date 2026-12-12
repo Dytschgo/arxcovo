@@ -40,3 +40,26 @@ logs/evidence on D: with hash verification before deleting their C: copies. Keep
 caches, user data, Lab Manager state, VM disks and backups intact. Record measured
 volume space separately from logical bytes deleted; concurrent disk activity can
 change free space independently.
+
+## ADR 0101 static SQLite checks on Linux
+
+Use a prepared Linux x86-64 host as the ordinary nonroot login. Have the pinned
+Rust and Cargo from `rust-toolchain.toml`, its `x86_64-unknown-linux-musl` target,
+the host C linker, a musl C compiler, GNU binutils and Python 3.11+ available.
+Have the locked Cargo dependencies already cached. Use stock build settings and
+an existing absolute, caller-owned task scratch directory without symlinks or
+write access for group or other users. Run this command from the checkout root.
+
+```sh
+python3 -I -B scripts/run-static-sqlite.py --scratch "$ARX_SCRATCH_ROOT"
+```
+
+Pass `--musl-cc x86_64-linux-musl-gcc` if that is the installed compiler name.
+Set `CARGO_BUILD_JOBS` to respect host CPU and memory reserves. The command
+builds the locked release daemon and release-profile library tests in a private
+temporary target, verifies the SQLite inputs and linked artifacts, and runs
+the three cluster suites and the exact v3 migration test. It reports hashes,
+features and observed counts, removes the temporary build on exit, and stops
+on the first failure. The release daemon is inspected without launching it.
+Privileged entry, exclusion of mutable SQLite extensions, and installed-service
+qualification remain separate checks under [ADR 0101](adr/0101-limited-root-service-handshake.md).

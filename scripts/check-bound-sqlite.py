@@ -56,7 +56,26 @@ def loader_key(key):
 def loader_environment(environment):
     require(not any(loader_key(key) for key in environment), 'loader environment')
 
-def configs(root, *, loader=False):
+def static_environment(environment):
+    # The standalone run uses stock Rust linker settings and chooses its musl CC.
+    for raw_key in environment:
+        key = raw_key.upper()
+        if key in {'CARGO_TARGET_DIR', 'CARGO_BUILD_JOBS'}:
+            continue
+        require(not (
+            key in {'AR', 'CC', 'CXX', 'RANLIB', 'LD', 'LDFLAGS', 'CROSS_COMPILE',
+                    'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_INCREMENTAL', 'LD_LIBRARY_PATH',
+                    'GCC_EXEC_PREFIX', 'COMPILER_PATH', 'LIBRARY_PATH', 'CPATH',
+                    'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH'}
+            or key.startswith(('RUSTC', 'CARGO_BUILD_', 'CARGO_TARGET_', 'CARGO_PROFILE_',
+                               'CC_', 'CXX_', 'AR_', 'RANLIB_', 'LD_', 'LDFLAGS_',
+                               'HOST_CC', 'TARGET_CC', 'HOST_AR', 'TARGET_AR',
+                               'HOST_CXX', 'TARGET_CXX', 'HOST_RANLIB', 'TARGET_RANLIB'))
+            or any(part in key for part in ('SQLITE', 'SQLCIPHER', 'CFLAGS', 'CPPFLAGS', 'CXXFLAGS'))
+        ), 'static build environment overrides')
+
+
+def configs(root, *, loader=False, static_run=False):
     paths = [a / '.cargo' / name for a in [root,*root.parents] for name in ['config','config.toml']]
     require('CARGO_HOME' in os.environ, 'explicit CARGO_HOME required')
     paths += [Path(os.environ['CARGO_HOME'])/name for name in ['config','config.toml']]
@@ -69,6 +88,11 @@ def configs(root, *, loader=False):
                 require(isinstance(entries, dict), 'invalid config environment')
                 loader_environment(entries)
             require(not any(k in obj for k in ['source','patch','replace']), f'Cargo substitution: {p}')
+            if static_run:
+                build = obj.get('build', {})
+                require(isinstance(build, dict) and not build.keys() - {'jobs'}
+                        and not any(obj.get(key) for key in ('env', 'profile', 'target')),
+                        'static build Cargo overrides')
             targets = obj.get('target', {})
             require(isinstance(targets, dict), 'invalid target table')
             for target in targets.values():
@@ -81,20 +105,26 @@ def configs(root, *, loader=False):
 def main():
     parser=argparse.ArgumentParser(__doc__)
     parser.add_argument('--check-loader-env', action='store_true', help='reject caller/config loader overrides before Cargo')
+    parser.add_argument('--static-run', action='store_true', help='also check stock static build settings')
     parser.add_argument('--metadata', type=Path, help='fresh cargo metadata --locked --offline JSON')
     parser.add_argument('--build-messages', type=Path, help='fresh Cargo JSON build messages')
     parser.add_argument('--self-test', action='store_true')
     args=parser.parse_args()
     root=Path(__file__).resolve().parent.parent
+    if args.static_run and not args.check_loader_env:
+        parser.error('static run requires loader preflight')
     if args.check_loader_env:
         if args.metadata or args.build_messages or args.self_test:
             parser.error('loader preflight cannot be combined with full verification')
         try:
             loader_environment(os.environ)
-            configs(root, loader=True)
+            if args.static_run:
+                static_environment(os.environ)
+            configs(root, loader=True, static_run=args.static_run)
         except (OSError, ValueError, TypeError, UnicodeError):
             # Never expose inherited values, config contents or private paths.
-            raise SystemExit('Loader preflight refused inherited or configured overrides') from None
+            scope = 'Static build' if args.static_run else 'Loader'
+            raise SystemExit(f'{scope} preflight refused inherited or configured overrides') from None
         print('PASS: caller/config loader preflight; trusted Cargo may add host runtime paths')
         return
     if args.metadata is None or args.build_messages is None:
