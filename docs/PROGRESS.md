@@ -1,3 +1,31 @@
+## Docs Batch 51 — exact main `67f4f9a6` (2026-12-12)
+
+The last merge was [#885](https://github.com/Dytschgo/arxcovo/pull/885) at `67f4f9a69578feea85da1e3e03722a17a3a0654d`. At the owner's request, the new coordinator (Codex `gpt-6.3-astra` high) took over the existing D2-1 reviews. Installed Linux qualification, first boot, restart and cleanup on Sentinel (LH-07/08) take priority over Ratchet B/C.
+
+### D2-1 [#880](https://github.com/Dytschgo/arxcovo/pull/880) remains parked in draft
+
+The PR closed without merging on 2026-12-11 at 22:45:54 UTC for an unknown reason. The previous coordinator reopened it after the owner chose option A and granted one fresh attempt on the four Batch 50 findings. After merging upstream docs in `35e9953b`, the builder changed six Rust files in `6119a771a8ab71e8549a447b3719c1a6e735f7e9`.
+
+| Task | Codex model, high effort, default tier | Outcome at `6119a771` |
+| --- | --- | --- |
+| Four-defect attempt | `gpt-6.3-astra` | Changed both dispatch tests, staged the ordinary socket with final ownership and mode before publication, and checked the live stop profile against inventory. Local Windows integration passed 8/8. Comparisons with `a91a40fa` used source inspection. |
+| Independent security R5 | `gpt-6.2-astra` | PASS on all seven invariants, including both security fixes. See ROADMAP for the comment follow-up. |
+| Independent product and code R4 | `gpt-6.2-sol` | FAIL on two coverage gaps. Both tests reach the CLI, then take test-only early returns. The installed calls work by inspection, but changing just those calls could leave both tests green. |
+
+The gaps are in `crates/arxd/src/service/unix.rs:100–104` (startup) and `crates/arxd/src/service/native/ordinary.rs:139–145` (post-stop). Neither review identified a new production failure. The coordinator withheld `agent-review` and escalated the choice between a single scoped correction and continued parking. The attempt is exhausted. No follow-up is authorized by this result.
+
+All three platform verify jobs passed in [run 48906152708](https://github.com/Dytschgo/arxcovo/actions/runs/48906152708). The [hosted Ubuntu job](https://github.com/Dytschgo/arxcovo/actions/runs/48906152708/job/150409493983) executed 3,589 tests across 30 binaries, all passing, with 43 skipped. These five regression tests ran and passed before review.
+
+- `interrupted_upgrade_and_rollback_use_production_service_entry`
+- `matching_tag_still_checks_live_bound_inventory_and_final_census`
+- `sigkill_packaged_post_stop_preserves_disputed_names_and_successor_reaches_ready`
+- `first_public_socket_visibility_has_client_ownership_and_private_mode`
+- `post_stop_checks_live_bound_and_inventory_before_cleanup_including_admin`
+
+### D2-2 awaits the owner's choice
+
+Codex `gpt-6.2-astra` high, default tier, prepared a design memo comparing fully static PIE with an immutable versioned glibc release tree. ADR 0101 requires an owner decision before any D2-2 build. D2-1 stays at `0xc1` with stock TEST closed. The privileged Arch guest rows remain **unverified — deferred to Linux hardware qualification (owner 2026-12-11, option C)**. Installed systemd dispatch, privileged socket ownership transfer and KVM remain **unverified on real hardware**.
+
 ## Docs Batch 50 — exact main `444dafdc` (2026-12-11)
 
 This docs-only batch records the merges since Batch 49 in main order: [#882](https://github.com/Dytschgo/arxcovo/pull/882), [#883](https://github.com/Dytschgo/arxcovo/pull/883), [#881](https://github.com/Dytschgo/arxcovo/pull/881), and [#884](https://github.com/Dytschgo/arxcovo/pull/884). Batch 49 itself is [#879](https://github.com/Dytschgo/arxcovo/pull/879). Latest merged PR is [#884](https://github.com/Dytschgo/arxcovo/pull/884) (`444dafdc22cc4b23781baf4bd621e58a0c808e53`).
