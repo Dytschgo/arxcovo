@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::unix_ffi::storage;
+use live::Gate;
 use native_transport::Monotonic;
 use roles::Boot;
 use rustix::{
@@ -13,7 +14,7 @@ use rustix::{
     io::Errno,
 };
 use sha2::{Digest as _, Sha256};
-use std::{fs::File, io::Read, os::fd::AsFd};
+use std::{cell::Cell, fs::File, io::Read, os::fd::AsFd};
 
 fn require(ok: bool) -> Observation<()> {
     ok.then_some(()).ok_or(Missing)
@@ -416,10 +417,13 @@ pub struct Enrollment {
 }
 
 impl Enrollment {
-    pub fn read(until: Ns) -> Observation<Self> {
+    pub(super) fn read(until: Ns, gate: &Cell<Gate>) -> Observation<Self> {
+        gate.set(Gate::BootId);
         before(until)?;
         let id = current_boot()?;
+        gate.set(Gate::Mounts);
         let (base, db) = trees()?;
+        gate.set(Gate::Handles);
         let mut check = || before(until).map_err(|_| Error::Identity);
         let held = Handles::open(FixedAccounts, &mut check).map_err(|_| Missing)?;
         let objects = held.objects();
@@ -429,20 +433,26 @@ impl Enrollment {
                     .iter()
                     .all(|o| o.mount == base.mount.root.mount && o.dev == base.mount.root.dev),
         )?;
+        gate.set(Gate::Accounts);
         let bytes = read_pair(&held, &mut check).map_err(|_| Missing)?;
         require(bytes == fixed_accounts())?;
         let nss = base.small("etc/nsswitch.conf", 1024)?;
         require(nss == NSS)?;
+        gate.set(Gate::Userdb);
         let (boot, source) = userdb(&db, until)?;
         let policy = hash(&[b"paired-policy", &nss, &bytes.passwd, &bytes.group, &source]);
 
+        gate.set(Gate::Packages);
         let closure = packages(&base, until)?;
+        gate.set(Gate::Units);
         let candidate = unit(&base, "candidate")?;
         let service = unit(&base, "lookup")?;
         let observer = unit(&base, "observer")?;
         // Match the per-executable ceiling in paired_nss/base_stage.py.
         const ROLE_BYTES: u64 = 256 << 20;
+        gate.set(Gate::CandidateHash);
         let musl = base.digest("usr/libexec/arxcovo/candidate", ROLE_BYTES, true, until)?;
+        gate.set(Gate::GnuHash);
         let gnu = base.digest("usr/libexec/arxcovo/gnu", ROLE_BYTES, true, until)?;
         require(musl != gnu)?;
         let release = hash(&[
@@ -486,6 +496,7 @@ impl Enrollment {
             candidate,
             service,
         };
+        gate.set(Gate::Recheck);
         view.recheck(until)?;
         Ok(view)
     }

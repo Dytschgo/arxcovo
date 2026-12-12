@@ -175,7 +175,9 @@ class Live(unittest.TestCase):
                 for name, index, record in (("A", 3, boots.CONTROL), ("B", 4, boots.CHANGED))}
 
     def test_single_cutoff_exact_bundle_and_sanitized_results(self):
-        self.assertEqual(self.invoke(), 0)
+        with patch.object(os, "access", return_value=False) as access:
+            self.assertEqual(self.invoke(), 0)
+        access.assert_called_with("/dev/kvm", os.R_OK | os.W_OK)
         self.assertTrue(self.closed)
         self.pair.assert_called_once()
         self.assertEqual([call.kwargs for call in self.get.call_args_list], [{"token": "fixture-only"}] * 4)
@@ -183,6 +185,7 @@ class Live(unittest.TestCase):
             ("actions/workflows/linux-paired-nss-live.yml/runs?event=workflow_dispatch&head_sha="
              + SHA + "&per_page=2", self.end), ("git/ref/heads/main", self.end)] * 2)
         log = self.stdout.getvalue()
+        self.assertIn("accel=tcg,thread=single kvm_rw_access=no", log)
         self.assertIn("PASS test-linked", log)
         self.assertIn(boots.CONTROL.decode().strip(), log)
         self.assertIn(boots.CHANGED.decode().strip(), log)
@@ -190,6 +193,17 @@ class Live(unittest.TestCase):
         self.assertIn(stage.qemu_runtime.LOCK_SHA256, log)
         self.assertEqual(log.count("sealed "), 5)
         self.assertEqual(log.count("verified test-linked "), 6)
+
+    def test_candidate_hint_and_device_access_never_change_accelerator_or_failure(self):
+        console = boots._Console()
+        console.feed(b"systemd[1]: arx-candidate.service: Main process exited, code=exited, status=68/NOHOST\n")
+        self.pair.side_effect = boots.BootError("A transport deadline", step="READY", events=console.events)
+        with patch.object(os, "access", return_value=True):
+            self.assertEqual(self.invoke(), 1)
+        self.assertIn("accel=tcg,thread=single kvm_rw_access=yes", self.stdout.getvalue())
+        self.assertIn("candidate_gate=candidate-hash guest_clock=expired-90s-plus", self.stderr.getvalue())
+        self.assertNotIn("PASS", self.stdout.getvalue())
+        self.assertTrue(self.closed)
 
     def test_context_drift_never_builds_or_queries_history(self):
         for key, value in (("GITHUB_EVENT_NAME", "push"), ("GITHUB_EVENT_NAME", "pull_request"),

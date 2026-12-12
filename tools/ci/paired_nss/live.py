@@ -101,6 +101,10 @@ def main():
             print(f"base lock={stage.base_stage.LOCK_SHA256} QEMU lock={stage.qemu_runtime.LOCK_SHA256} "
                   f"elapsed_ms={elapsed()}", flush=True)
             phase = "boots"
+            # Metadata only. The sole explicit accelerator is TCG regardless
+            # of the access check. Never open the device or change its mode.
+            access = "yes" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "no"
+            print(f"paired NSS accel={boots.ACCEL} kvm_rw_access={access}", flush=True)
             result = boots.run_pair(inputs, started_ns=start, deadline_ns=deadline)
             evidence = _evidence(inputs, result, elapsed())
             phase = "cleanup"
