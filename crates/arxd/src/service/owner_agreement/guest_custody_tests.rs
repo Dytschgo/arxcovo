@@ -8,6 +8,9 @@ use crate::service::native::owner_handles::AccountFixture;
 use lookup::tests::paired::provider;
 use std::{cell::Cell, rc::Rc};
 
+#[path = "owner_paths_tests.rs"]
+mod paths;
+
 #[derive(Default)]
 struct Trace {
     backing_calls: Cell<usize>,

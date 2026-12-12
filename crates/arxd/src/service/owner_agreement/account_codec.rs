@@ -33,7 +33,7 @@ pub(super) enum Error {
 use Error::{Context, Expired, Incomplete, Malformed};
 type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub(super) enum Operation {
     Bind = 1,

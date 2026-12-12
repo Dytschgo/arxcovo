@@ -506,13 +506,8 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Session<'_
     }
 }
 
-/// Trusted call sites only. Stored values never enter the wire context.
-#[derive(Clone, Copy)]
-pub(super) enum Site<'a> {
-    Bind(&'a str),
-    Revalidate(&'a str, &'a str, u32),
-    Preflight(&'a str, &'a str, u32),
-}
+// Use the actual owner call site. Stored values never enter the wire context.
+pub(super) use crate::service::config::LinuxOwnerLookup as Site;
 impl<'a> Site<'a> {
     fn parts(self) -> (Operation, Request<'a>) {
         match self {

@@ -186,7 +186,7 @@ pub(super) struct Wire {
     pub(super) incoming: Vec<u8>,
     pub(super) sent: Vec<u8>,
     pub(super) challenge: Digest,
-    responder: Option<Responder>,
+    pub(super) responder: Option<Responder>,
     closes: Rc<Cell<usize>>,
     short: bool,
     fail_shutdown: bool,

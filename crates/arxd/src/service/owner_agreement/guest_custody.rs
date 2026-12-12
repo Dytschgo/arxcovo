@@ -457,6 +457,9 @@ impl<K: Kernel, M: Manager<K::Pidfd>, E: Evidence<K::Pidfd>, T: Clock> Resolver<
         self.run(horizon, |rt| rt.serve(horizon, qualify))
     }
 }
+#[path = "owner_paths.rs"]
+pub mod owner_paths;
+
 #[cfg(test)]
 #[path = "guest_custody_tests.rs"]
 mod tests;
