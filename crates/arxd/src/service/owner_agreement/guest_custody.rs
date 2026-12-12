@@ -468,6 +468,8 @@ impl<K: Kernel, M: Manager<K::Pidfd>, E: Evidence<K::Pidfd>, T: Clock> Resolver<
         self.run(horizon, |rt| rt.serve(horizon, qualify))
     }
 }
+#[path = "guest_deadline.rs"]
+pub mod deadline;
 #[path = "owner_paths.rs"]
 pub mod owner_paths;
 #[path = "guest_roles.rs"]

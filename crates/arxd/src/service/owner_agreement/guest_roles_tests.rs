@@ -269,7 +269,7 @@ fn native_roles_require_guest_launch_evidence_before_any_socket_or_lookup() {
 #[test]
 fn qualified_calls_exclude_files_fallback_stale_witness_and_incomplete_memberships() {
     let refused = Some(lookup::Error::Unverified);
-    for fault in 0..11 {
+    for fault in 0..12 {
         let mut evidence = Live::begin(
             Role::Service,
             Boot::Control,
@@ -284,6 +284,7 @@ fn qualified_calls_exclude_files_fallback_stale_witness_and_incomplete_membershi
                     5 => observer.lost = Some(Point::Membership),
                     6 => observer.packing[1] = Packing::Separated,
                     10 => observer.repeat = true,
+                    11 => observer.lost = Some(Point::Complete),
                     _ => {}
                 }
                 Ok(observer)
@@ -310,6 +311,36 @@ fn qualified_calls_exclude_files_fallback_stale_witness_and_incomplete_membershi
         evidence.verify_reply(checked(&mut wrong).lookups()).err(),
         refused
     );
+}
+
+#[test]
+fn candidate_requires_live_evidence_at_complete_and_reply_even_for_exact_answers() {
+    for point in [Point::Complete, Point::Reply] {
+        let mut evidence = Live::begin(
+            Role::Candidate,
+            Boot::Changed,
+            VIEW,
+            [18; 32],
+            CALL,
+            |scope| {
+                let mut observer = Observer::new(scope, true);
+                observer.lost = Some(point);
+                Ok(observer)
+            },
+        )
+        .unwrap();
+        let collected = provider(false).scripted(LOGIN, &mut evidence);
+        if point == Point::Complete {
+            assert_eq!(collected.err(), Some(lookup::Error::Unverified));
+        } else {
+            collected.unwrap();
+        }
+        let host = checked(&mut provider(true));
+        assert_eq!(
+            evidence.verify_reply(host.lookups()),
+            Err(lookup::Error::Unverified)
+        );
+    }
 }
 
 #[test]

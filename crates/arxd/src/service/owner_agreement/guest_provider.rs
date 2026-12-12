@@ -6,6 +6,9 @@ use super::super::super::super::owner_compare::{Group, Lookup, Passwd};
 use super::*;
 use lookup::{Error as Failure, Packing};
 
+#[path = "guest_observer.rs"]
+pub mod observer;
+
 pub(super) const LOGIN: &str = "fixture";
 const UID: u32 = 1061;
 const BASE: Group<'static> = Group {
