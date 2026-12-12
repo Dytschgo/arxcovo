@@ -64,7 +64,27 @@ pub fn protection(file: &File) -> Result<Protection, Error> {
 }
 pub fn open(path: &Path, directory: bool, _read: bool, trusted: bool) -> Result<Observed, Error> {
     let parts = components(path, false)?;
-    let mut file = open_root().map_err(|_| Error::Layout)?;
+    let root = open_root().map_err(|_| Error::Layout)?;
+    open_beneath(root, &parts, directory, trusted)
+}
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(super) fn open_account_fixture(root: File, path: &Path) -> Result<Observed, Error> {
+    open_beneath(root, &components(path, false)?, false, false)
+}
+
+fn open_beneath(
+    mut file: File,
+    parts: &[String],
+    directory: bool,
+    trusted: bool,
+) -> Result<Observed, Error> {
     let mut ancestors = Vec::new();
     for (i, part) in parts.iter().enumerate() {
         local(&file)?;

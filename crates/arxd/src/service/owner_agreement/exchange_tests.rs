@@ -19,11 +19,11 @@ const SERVICE: Credentials = Credentials {
     uid: 22,
     gid: 32,
 };
-const EPOCH: Epoch = Epoch {
+pub(super) const EPOCH: Epoch = Epoch {
     boot: [3; 16],
     release: [4; 32],
 };
-const CALL: Call<'static> = Call {
+pub(super) const CALL: Call<'static> = Call {
     operation: Operation::Bind,
     challenge: [7; 32],
     epoch: EPOCH,
@@ -32,9 +32,9 @@ const CALL: Call<'static> = Call {
     local_gid: 1072,
     login: "fixture",
 };
-const BIND: Site<'static> = Site::Bind("fixture");
+pub(super) const BIND: Site<'static> = Site::Bind("fixture");
 const FILES: [FileId; 2] = [FileId { dev: 1, ino: 1 }, FileId { dev: 1, ino: 2 }];
-const VIEW: View<'static> = View {
+pub(super) const VIEW: View<'static> = View {
     epoch: EPOCH,
     policy: [8; 32],
     candidate_launch: [9; 32],
@@ -63,11 +63,11 @@ fn pins() -> Pins<'static> {
     }
 }
 
-fn qualified(until: Ns) -> Observation<Evidence> {
+pub(super) fn qualified(until: Ns) -> Observation<Evidence> {
     assert_eq!(until, 100);
     Ok(Evidence::qualified())
 }
-fn reply(call: Call<'_>, drift: bool) -> Vec<u8> {
+pub(super) fn reply(call: Call<'_>, drift: bool) -> Vec<u8> {
     let mut host = provider(false);
     if drift {
         host.raw = &[1072];
@@ -75,7 +75,7 @@ fn reply(call: Call<'_>, drift: bool) -> Vec<u8> {
     codec::encode_reply(call, checked(&mut host).lookups(), 5).unwrap()
 }
 
-struct Time {
+pub(super) struct Time {
     n: usize,
     fault: Option<(usize, Ns)>,
 }
@@ -88,8 +88,8 @@ impl Clock for Time {
             .map_or(5, |(_, value)| value))
     }
 }
-struct Handle {
-    task: Task,
+pub(super) struct Handle {
+    pub(super) task: Task,
     original: bool,
     closed: Rc<Cell<usize>>,
 }
@@ -98,7 +98,7 @@ impl Drop for Handle {
         self.closed.set(self.closed.get() + 1)
     }
 }
-struct Bus {
+pub(super) struct Bus {
     value: Managed,
     n: usize,
     restart_at: usize,
@@ -129,7 +129,7 @@ enum Fault {
     Unavailable,
 }
 
-struct Held {
+pub(super) struct Held {
     steps: Vec<Step>,
     fault: Option<(Step, Fault)>,
     value: View<'static>,
@@ -171,16 +171,16 @@ impl Custody<Handle> for Held {
     }
 }
 type Responder = Box<dyn FnOnce(&[u8]) -> Vec<u8>>;
-struct Wire {
+pub(super) struct Wire {
     // Fixture role is fixed even when the observed local credentials are corrupted.
     role: Role,
     socket: Socket,
     task: Task,
     packet: Option<Message<Handle>>,
     tail: Option<Message<Handle>>,
-    incoming: Vec<u8>,
-    sent: Vec<u8>,
-    challenge: Digest,
+    pub(super) incoming: Vec<u8>,
+    pub(super) sent: Vec<u8>,
+    pub(super) challenge: Digest,
     responder: Option<Responder>,
     closes: Rc<Cell<usize>>,
     short: bool,
@@ -190,7 +190,7 @@ struct Wire {
     swap_at: usize,
     live_reads: usize,
     exit_at: usize,
-    limits: Vec<Ns>,
+    pub(super) limits: Vec<Ns>,
 }
 fn eof() -> Message<Handle> {
     Message {
@@ -212,7 +212,7 @@ impl Wire {
             closed: self.closes.clone(),
         }
     }
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         self.socket.cookie += 1;
         self.sent.clear();
         self.shut = false;
@@ -305,7 +305,7 @@ impl Kernel for Wire {
         }
     }
 }
-type Lab = Runtime<'static, Wire, Bus, Held, Time>;
+pub(super) type Lab = Runtime<'static, Wire, Bus, Held, Time>;
 
 impl Lab {
     fn scripted_client<Q: Qualification>(
@@ -327,7 +327,7 @@ impl Lab {
     }
 }
 
-fn lab(role: Role) -> Lab {
+pub(super) fn lab(role: Role) -> Lab {
     let p = pins();
     let (local, peer, unit, incoming) = match role {
         Role::Candidate => (CLIENT, SERVICE, p.service.clone(), reply(CALL, false)),
@@ -414,7 +414,7 @@ fn run(l: &mut Lab) -> Checked<()> {
         Role::Service => l.scripted_serve(120, &mut provider(false), qualified),
     }
 }
-const ROLES: [Role; 2] = [Role::Candidate, Role::Service];
+pub(super) const ROLES: [Role; 2] = [Role::Candidate, Role::Service];
 
 const STEPS: [Step; 8] = [
     Step::Acquire,

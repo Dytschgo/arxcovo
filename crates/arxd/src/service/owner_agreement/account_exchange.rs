@@ -10,6 +10,15 @@ use super::owner_lookup::{self as lookup, Qualification};
 
 #[path = "exchange_custody.rs"]
 mod custody;
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[path = "guest_custody.rs"]
+pub(super) mod guest_custody;
 use custody::Snapshot;
 pub(super) use custody::{Sample, Step};
 use std::collections::BTreeSet;
