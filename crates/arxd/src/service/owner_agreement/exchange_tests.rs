@@ -1,5 +1,9 @@
 //! Inert synthetic observations only. No sockets, manager, clock or accounts.
-use super::super::{Call as LookupCall, Evidence, GROUPS, LOGIN, PASSWD, checked};
+pub(super) use super::lookup::tests::Fixture as Script;
+use super::lookup::tests::{
+    Call as LookupCall, Evidence, LOGIN,
+    paired::{GROUPS, PASSWD, checked, provider},
+};
 use super::*;
 use std::{
     cell::{Cell, RefCell},
@@ -302,6 +306,27 @@ impl Kernel for Wire {
     }
 }
 type Lab = Runtime<'static, Wire, Bus, Held, Time>;
+
+impl Lab {
+    fn scripted_client<Q: Qualification>(
+        &mut self,
+        site: Site<'_>,
+        until: Ns,
+        qualify: impl FnOnce(Ns) -> Observation<Q>,
+    ) -> Checked<Agreement> {
+        self.client_inner(site, until, qualify, Some(&mut provider(false)))
+    }
+
+    fn scripted_serve<Q: Qualification>(
+        &mut self,
+        horizon: Ns,
+        host: &mut Script,
+        qualify: impl FnOnce(Ns) -> Observation<Q>,
+    ) -> Checked<()> {
+        self.serve_inner(horizon, qualify, Some(host))
+    }
+}
+
 fn lab(role: Role) -> Lab {
     let p = pins();
     let (local, peer, unit, incoming) = match role {
@@ -385,8 +410,8 @@ fn lab(role: Role) -> Lab {
 }
 fn run(l: &mut Lab) -> Checked<()> {
     match l.role {
-        Role::Candidate => l.client(BIND, 100, qualified).map(|_| ()),
-        Role::Service => l.serve(120, &mut provider(false), qualified),
+        Role::Candidate => l.scripted_client(BIND, 100, qualified).map(|_| ()),
+        Role::Service => l.scripted_serve(120, &mut provider(false), qualified),
     }
 }
 const ROLES: [Role; 2] = [Role::Candidate, Role::Service];
@@ -429,7 +454,7 @@ impl Pair {
             s.kernel.reset();
             s.kernel.incoming = bytes.to_vec();
             let mut host = provider(changed);
-            s.serve(120, &mut host, qualified).unwrap();
+            s.scripted_serve(120, &mut host, qualified).unwrap();
             let gid = if changed { 1073 } else { 1072 };
             assert_eq!(host.calls[2], LookupCall::Primary(gid));
             assert_eq!(
@@ -441,7 +466,7 @@ impl Pair {
             assert_eq!(s.draining.len(), s.challenges.len());
             s.kernel.sent.clone()
         }));
-        client.client(site, 100, qualified)
+        client.scripted_client(site, 100, qualified)
     }
 }
 
@@ -500,70 +525,92 @@ fn last_evidence_fault_overrides_alternate_primary_at_every_site() {
         Site::Revalidate(LOGIN, &id, bound.primary_gid),
         Site::Preflight(LOGIN, &id, bound.primary_gid),
     ] {
-        let mut control = Pair::new();
+        check_evidence_faults(site, true);
+    }
+}
+
+#[test]
+fn last_evidence_fault_overrides_matching_bound_answers() {
+    let bound = Pair::new().exchange(BIND, false).unwrap();
+    let id = bound.uid.to_string();
+    for site in [
+        Site::Revalidate(LOGIN, &id, bound.primary_gid),
+        Site::Preflight(LOGIN, &id, bound.primary_gid),
+    ] {
+        check_evidence_faults(site, false);
+    }
+}
+
+fn check_evidence_faults(site: Site<'_>, changed: bool) {
+    let mut control = Pair::new();
+    let decision = control.exchange(site, changed);
+    if changed {
+        assert_eq!(decision.err(), Some(Stop::Compare(Refusal::Disagreement)));
+    } else {
+        let matched = decision.unwrap();
         assert_eq!(
-            control.exchange(site, true).err(),
-            Some(Stop::Compare(Refusal::Disagreement))
+            (matched.uid, matched.primary_gid, matched.administrative),
+            (1061, 1072, false)
         );
-        let base = &control.client;
-        for fault in 0..6 {
-            let mut pair = Pair::new();
-            let c = &mut pair.client;
-            let expected = match fault {
-                0 => {
-                    c.kernel.exit_at = base.kernel.live_reads;
-                    Stop::Peer
-                }
-                1 => {
-                    c.kernel.swap_at = base.kernel.socket_reads;
-                    Stop::Peer
-                }
-                2 => {
-                    c.manager.restart_at = base.manager.n;
-                    Stop::Manager
-                }
-                3 => {
-                    c.manager.missing_at = base.manager.n;
-                    Stop::Missing
-                }
-                4 => {
-                    c.custody.change_at = base.custody.n;
-                    Stop::Custody
-                }
-                _ => {
-                    c.clock.fault = Some((base.clock.n, 100));
-                    Stop::Clock
-                }
-            };
-            assert_eq!(pair.exchange(site, true).err(), Some(expected));
-            assert_eq!(pair.client.custody.steps, STEPS);
-            assert_eq!(pair.server.borrow().draining.len(), 1);
-        }
-        for step in STEPS {
-            for fault in [
-                Fault::Protection,
-                Fault::Incomplete,
-                Fault::Identity(0),
-                Fault::Identity(1),
-                Fault::Name(0),
-                Fault::Name(1),
-                Fault::Passwd,
-                Fault::Group,
-                Fault::Unavailable,
-            ] {
-                let mut pair = Pair::new();
-                pair.client.custody.fault = Some((step, fault));
-                let expected = if matches!(fault, Fault::Unavailable) {
-                    Stop::Missing
-                } else {
-                    Stop::Custody
-                };
-                assert_eq!(pair.exchange(site, true).err(), Some(expected));
-                assert_eq!(pair.client.custody.steps.last(), Some(&step));
-                let early = matches!(step, Step::Acquire | Step::InitialNames);
-                assert_eq!(pair.client.kernel.sent.is_empty(), early);
-                assert_eq!(pair.server.borrow().draining.is_empty(), early);
+    }
+    let base = &control.client;
+    for fault in 0..6 {
+        let mut pair = Pair::new();
+        let c = &mut pair.client;
+        let expected = match fault {
+            0 => {
+                c.kernel.exit_at = base.kernel.live_reads;
+                Stop::Peer
             }
+            1 => {
+                c.kernel.swap_at = base.kernel.socket_reads;
+                Stop::Peer
+            }
+            2 => {
+                c.manager.restart_at = base.manager.n;
+                Stop::Manager
+            }
+            3 => {
+                c.manager.missing_at = base.manager.n;
+                Stop::Missing
+            }
+            4 => {
+                c.custody.change_at = base.custody.n;
+                Stop::Custody
+            }
+            _ => {
+                c.clock.fault = Some((base.clock.n, 100));
+                Stop::Clock
+            }
+        };
+        assert_eq!(pair.exchange(site, changed).err(), Some(expected));
+        assert_eq!(pair.client.custody.steps, STEPS);
+        assert_eq!(pair.server.borrow().draining.len(), 1);
+    }
+    for step in STEPS {
+        for fault in [
+            Fault::Protection,
+            Fault::Incomplete,
+            Fault::Identity(0),
+            Fault::Identity(1),
+            Fault::Name(0),
+            Fault::Name(1),
+            Fault::Passwd,
+            Fault::Group,
+            Fault::Unavailable,
+        ] {
+            let mut pair = Pair::new();
+            pair.client.custody.fault = Some((step, fault));
+            let expected = if matches!(fault, Fault::Unavailable) {
+                Stop::Missing
+            } else {
+                Stop::Custody
+            };
+            assert_eq!(pair.exchange(site, changed).err(), Some(expected));
+            assert_eq!(pair.client.custody.steps.last(), Some(&step));
+            let early = matches!(step, Step::Acquire | Step::InitialNames);
+            assert_eq!(pair.client.kernel.sent.is_empty(), early);
+            assert_eq!(pair.server.borrow().draining.is_empty(), early);
         }
     }
 }
@@ -574,13 +621,16 @@ fn outage_and_stale_request_fail_before_a_reply() {
     let mut host = provider(false);
     host.fail = Some(1);
     assert_eq!(
-        server.serve(120, &mut host, qualified),
+        server.scripted_serve(120, &mut host, qualified),
         Err(Stop::Lookup(lookup::Error::Unavailable))
     );
     assert!(server.kernel.sent.is_empty());
     server.kernel.reset();
     let mut fresh = provider(false);
-    assert_eq!(server.serve(120, &mut fresh, qualified), Err(Stop::Replay));
+    assert_eq!(
+        server.scripted_serve(120, &mut fresh, qualified),
+        Err(Stop::Replay)
+    );
     assert!(fresh.calls.is_empty() && server.kernel.sent.is_empty());
 }
 
@@ -911,15 +961,10 @@ fn custody_qualification_and_final_evidence_gate_comparison_credit() {
             assert_eq!(run(&mut l), Err(Stop::Custody));
         }
         let mut l = lab(role);
-        let deny = |_: Ns| {
-            Ok(Evidence {
-                expires_at: Some(1),
-                ..Evidence::qualified()
-            })
-        };
+        let deny = |_: Ns| Ok(Evidence::expired());
         let result = match role {
-            Role::Candidate => l.client(BIND, 100, deny).map(|_| ()),
-            Role::Service => l.serve(120, &mut provider(false), deny),
+            Role::Candidate => l.scripted_client(BIND, 100, deny).map(|_| ()),
+            Role::Service => l.scripted_serve(120, &mut provider(false), deny),
         };
         assert_eq!(result, Err(Stop::Lookup(lookup::Error::Unverified)));
         assert!(l.kernel.sent.is_empty());
@@ -932,18 +977,21 @@ fn custody_qualification_and_final_evidence_gate_comparison_credit() {
         let mut l = lab(Role::Candidate);
         l.kernel.incoming = reply(call, true);
         assert_eq!(
-            l.client(site, 100, qualified).err(),
+            l.scripted_client(site, 100, qualified).err(),
             Some(Stop::Compare(Refusal::Disagreement))
         );
         let mut lost = lab(Role::Candidate);
         lost.kernel.incoming = reply(call, true);
         lost.custody.change_at = l.custody.n;
-        assert_eq!(lost.client(site, 100, qualified).err(), Some(Stop::Custody));
+        assert_eq!(
+            lost.scripted_client(site, 100, qualified).err(),
+            Some(Stop::Custody)
+        );
         let mut restart = lab(Role::Candidate);
         restart.kernel.incoming = reply(call, true);
         restart.manager.restart_at = l.manager.n;
         assert_eq!(
-            restart.client(site, 100, qualified).err(),
+            restart.scripted_client(site, 100, qualified).err(),
             Some(Stop::Manager)
         );
     }
@@ -957,7 +1005,7 @@ fn custody_qualification_and_final_evidence_gate_comparison_credit() {
         false,
     );
     assert_eq!(
-        c.client(site, 100, qualified).err(),
+        c.scripted_client(site, 100, qualified).err(),
         Some(Stop::Compare(Refusal::StoredIdsChanged))
     );
 }
@@ -972,14 +1020,45 @@ fn invalid_pins_wrong_role_and_missing_qualification_never_authorize() {
     assert!(!p.valid());
     let mut c = lab(Role::Candidate);
     assert_eq!(
-        c.serve(120, &mut provider(false), qualified),
+        c.scripted_serve(120, &mut provider(false), qualified),
         Err(Stop::Enrollment)
     );
     let mut s = lab(Role::Service);
-    assert_eq!(s.client(BIND, 100, qualified).err(), Some(Stop::Enrollment));
     assert_eq!(
-        s.serve(120, &mut provider(false), |_| Err::<Evidence, _>(Missing)),
+        s.scripted_client(BIND, 100, qualified).err(),
+        Some(Stop::Enrollment)
+    );
+    assert_eq!(
+        s.scripted_serve(120, &mut provider(false), |_| Err::<Evidence, _>(Missing)),
         Err(Stop::Missing)
     );
     assert!(s.kernel.sent.is_empty());
+}
+
+// Exercise the fixed entry points with a first-check refusal only. Neither
+// role may reach libc, send a packet or obtain comparison credit.
+#[cfg(target_os = "linux")]
+#[test]
+fn fixed_roles_refuse_expired_qualification_before_dispatch() {
+    let deny = |until: Ns| {
+        assert_eq!(until, CALL.deadline_ns);
+        Ok(Evidence::expired())
+    };
+    let mut client = lab(Role::Candidate);
+    assert_eq!(
+        client.client(BIND, 100, deny).err(),
+        Some(Stop::Lookup(lookup::Error::Unverified))
+    );
+    assert!(client.kernel.sent.is_empty() && client.challenges.is_empty());
+    assert_eq!(client.custody.steps, [Step::Acquire, Step::InitialNames]);
+
+    let mut service = lab(Role::Service);
+    assert_eq!(
+        service.serve(120, deny),
+        Err(Stop::Lookup(lookup::Error::Unverified))
+    );
+    assert!(service.kernel.sent.is_empty() && service.draining.is_empty());
+    assert!(service.challenges.contains(&CALL.challenge));
+    service.kernel.reset();
+    assert_eq!(service.serve(120, deny), Err(Stop::Replay));
 }

@@ -3,11 +3,12 @@ use super::super::super::owner_compare::Agreement;
 use super::super::super::owner_local::with_local_rows;
 use super::*;
 
-const PASSWD: &[u8] = b"fixture:x:1061:1072::/nonexistent:/bin/sh\n";
-const GROUPS: &[u8] = b"base:x:1072:\nalternate:x:1073:\nextra:x:1074:fixture\nsudo:x:27:\n";
+pub(in super::super::super) const PASSWD: &[u8] = b"fixture:x:1061:1072::/nonexistent:/bin/sh\n";
+pub(in super::super::super) const GROUPS: &[u8] =
+    b"base:x:1072:\nalternate:x:1073:\nextra:x:1074:fixture\nsudo:x:27:\n";
 const BIND: Request<'static> = Request::Bind { login: LOGIN };
 
-fn provider(changed: bool) -> Fixture {
+pub(in super::super::super) fn provider(changed: bool) -> Fixture {
     let primary = if changed {
         Group {
             name: b"alternate",
@@ -34,7 +35,7 @@ fn provider(changed: bool) -> Fixture {
     }
 }
 
-fn checked(f: &mut Fixture) -> Records {
+pub(in super::super::super) fn checked(f: &mut Fixture) -> Records {
     let mut evidence = Evidence::qualified();
     let gid = f.forward.primary_gid;
     let records = collect(LOGIN, f, &mut evidence).expect("complete synthetic input");
@@ -133,6 +134,3 @@ fn order_and_repeated_primary_do_not_change_valid_agreement() {
         (1061, 1072, false)
     );
 }
-
-#[path = "account_exchange.rs"]
-mod account_exchange;

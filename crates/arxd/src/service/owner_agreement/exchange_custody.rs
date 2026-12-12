@@ -1,9 +1,9 @@
-//! Scripted counterpart of the protected snapshot lifetime. The fixture
+//! Protected snapshot lifetime. The trusted custody adapter
 //! supplies protection and EOF observations. Nothing here observes the OS.
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Step {
+pub(in super::super) enum Step {
     Acquire,
     InitialNames,
     Reopen,
@@ -14,7 +14,7 @@ pub(super) enum Step {
     LastFresh,
 }
 
-pub(super) struct Sample<'a> {
+pub(in super::super) struct Sample<'a> {
     pub files: Files<'a>,
     pub protected: bool,
     pub complete: bool,
