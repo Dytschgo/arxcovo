@@ -35,7 +35,8 @@ def _failure(error):
                            "short input", "duplicate input", "unstaged inputs", "budget", "platform",
                            "identity", "capabilities"):
                 if error.args == (f"{phase} {reason}",):
-                    return f"{phase} {reason}"
+                    details = error.diagnostics() if phase.endswith(" transport") else ""
+                    return f"{phase} {reason}" + details
     modules = (boots, live_dispatch, measure_roles, role_build, stage, stage.base_stage,
                stage.kernel_stage, stage.account_images, stage.qemu_runtime, stage.readback)
     labels = {module.__file__: module.__name__ for module in modules}

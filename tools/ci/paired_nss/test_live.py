@@ -256,6 +256,28 @@ class Live(unittest.TestCase):
         self.assertNotIn("PASS", self.stdout.getvalue())
         self.assertIn("B transport receipt", self.stderr.getvalue())
 
+    def test_only_constant_transport_details_reach_live_failure(self):
+        console = boots._Console()
+        console.feed(b"\xff::warning::private 987654\nsystemd[1]: Stopped arx-observer.service.\n"
+                     b"systemd[1]: arx-candidate.service: Failed with result 'private'.\n")
+        self.pair.side_effect = boots.BootError("A transport deadline", step="READY",
+                                               events=console.events | {"private", "987654"})
+        self.assertEqual(self.invoke(), 1)
+        self.assertTrue(self.closed)
+        self.assertNotIn("PASS", self.stdout.getvalue())
+        self.assertRegex(self.stderr.getvalue(), r"^FAIL paired NSS phase=boots at=A transport deadline "
+                         r"step=READY console=serial,systemd,observer-stopped,candidate-failed elapsed_ms=\d+\n$")
+        for step in boots._STEPS:
+            error = boots.BootError("B transport truncated", step=step, events={"panic", "private"})
+            self.assertEqual(live._failure(error), f"B transport truncated step={step} console=panic")
+        for label, step, expected in (
+            ("A transport deadline", "READY\n::error::private", "A transport deadline"),
+            ("B inputs digest", "READY", "B inputs digest"),
+            ("B transport exit step=READY console=private", "EOF", "entry"),
+        ):
+            error = boots.BootError(label, step=step, events={"private", "kernel"})
+            self.assertEqual(live._failure(error), expected)
+
     def test_cleanup_counts_against_original_budget(self):
         with patch.object(time, "monotonic_ns", return_value=self.start + 10**9) as clock:
             def expire(*args, **kwargs):
