@@ -95,25 +95,34 @@ impl Reporter for Notify {
     }
 }
 pub fn run() -> ExitCode {
-    // Service-only process: ensure no temporary socket/journal is exposed.
-    crate::unix_ffi::umask(0o077);
     #[cfg(target_os = "linux")]
     {
-        use super::{layout::Layout, native};
-        if native::require_service_identity().is_err() {
-            return ExitCode::Permissions;
+        #[cfg(test)]
+        if let Some(probe) = bootstrap::take_start_probe() {
+            return run_installed(probe);
         }
-        let Ok(layout) = Layout::system() else {
-            return ExitCode::Layout;
-        };
-        let rights = match native::read_service_rights(&layout) {
-            Ok(rights) => rights,
-            Err(error) => return super::application::category(error),
-        };
-        bootstrap::run(rights, bootstrap::Kernel)
+        run_installed(bootstrap::Kernel)
     }
     #[cfg(not(target_os = "linux"))]
-    run_ordinary()
+    {
+        crate::unix_ffi::umask(0o077);
+        run_ordinary()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_installed(entry: impl bootstrap::Entry) -> ExitCode {
+    if let Err(code) = entry.prepare_service() {
+        return code;
+    }
+    let Ok(layout) = super::layout::Layout::system() else {
+        return ExitCode::Layout;
+    };
+    let rights = match entry.inventory(&layout) {
+        Ok(rights) => rights,
+        Err(error) => return super::application::category(error),
+    };
+    bootstrap::run(rights, entry)
 }
 
 fn run_ordinary(#[cfg(target_os = "linux")] rights: super::config::Rights) -> ExitCode {

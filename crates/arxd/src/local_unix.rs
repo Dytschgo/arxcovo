@@ -40,7 +40,7 @@ fn service_address(value: &str) -> Result<bool> {
 pub struct Listener {
     socket: UnixListener,
     #[cfg(target_os = "linux")]
-    _activation: Option<std::fs::File>,
+    activation: Option<std::fs::File>,
     path: PathBuf,
     dev: u64,
     ino: u64,
@@ -70,7 +70,8 @@ impl Listener {
         }
         #[cfg(target_os = "linux")]
         let (socket, activation) = if service {
-            let (socket, pin) = crate::service::native::ordinary::publish()?;
+            let (socket, pin) =
+                crate::service::native::ordinary::publish(endpoint.client_identity.parse()?)?;
             (socket, Some(pin))
         } else {
             (UnixListener::bind(&endpoint.address)?, None)
@@ -96,13 +97,17 @@ impl Listener {
         let mut listener = Self {
             socket,
             #[cfg(target_os = "linux")]
-            _activation: activation,
+            activation,
             path: endpoint.address.clone().into(),
             dev: m.dev(),
             ino: m.ino(),
             owner: m.uid(),
             uid: endpoint.client_identity.parse()?,
         };
+        #[cfg(target_os = "linux")]
+        if listener.activation.is_some() {
+            return Ok(listener);
+        }
         std::fs::set_permissions(&endpoint.address, std::fs::Permissions::from_mode(0o600))?;
         if service {
             let name = std::ffi::CString::new(endpoint.address.as_str())?;
@@ -123,9 +128,13 @@ impl super::Listener {
         let path = Path::new(&endpoint.address);
         assert_eq!(path.file_name().unwrap(), "arxd.sock");
         let parent = std::fs::File::open(path.parent().unwrap())?;
-        let (socket, pin) = crate::service::native::ordinary::publish_in(&parent, invocation)?;
+        let (socket, pin) = crate::service::native::ordinary::publish_in(
+            &parent,
+            invocation,
+            rustix::process::geteuid(),
+            rustix::process::getegid(),
+        )?;
         Ok(Self {
-            // Fixture owner already owns the socket. No privileged chown.
             inner: Listener::finish_bind(endpoint, false, socket, Some(pin))?,
             pins: Vec::new(),
             endpoint_failure: None,

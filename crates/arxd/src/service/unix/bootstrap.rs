@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::{ExitCode, run_ordinary};
-use crate::service::config::Rights;
+use crate::service::{config::Rights, layout, native};
 use anyhow::{Context, Result, ensure};
 use rustix::{
     fs::{PROC_SUPER_MAGIC, fstatfs},
@@ -27,7 +27,7 @@ const LAUNCH_BOUND: u64 = SERVICE_MASK | CapabilitySet::SETPCAP.bits();
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
-pub(super) struct LiveProfile {
+pub(in crate::service) struct LiveProfile {
     sets: CapabilitySets,
     bounding: u64,
     ambient: u64,
@@ -40,6 +40,14 @@ pub(super) struct LiveProfile {
 pub(super) trait Entry: Clone + Send + 'static {
     type MainPin;
     const BOUND: u64;
+    fn prepare_service(&self) -> Result<(), ExitCode> {
+        // Service-only process: ensure no temporary socket/journal is exposed.
+        crate::unix_ffi::umask(0o077);
+        native::require_service_identity().map_err(|_| ExitCode::Permissions)
+    }
+    fn inventory(&self, layout: &layout::Layout) -> Result<Rights, layout::Error> {
+        native::read_service_rights(layout)
+    }
     fn pin_main(&self) -> Result<(Pid, Self::MainPin)>;
     fn profile(&self) -> Result<LiveProfile>;
     fn set(&self, expected: CapabilitySets) -> Result<()>;
@@ -97,6 +105,10 @@ pub(super) fn run<E: Entry>(inventory: Rights, entry: E) -> ExitCode {
         Rights::Standard => handoff(live.bounding, entry).unwrap_or(ExitCode::Layout),
         Rights::Admin => entry.enter(Rights::Admin),
     })
+}
+
+pub(in crate::service) fn check_stop(inventory: Rights, live: LiveProfile) -> ExitCode {
+    dispatch_checked(inventory, live, Kernel::BOUND, |_| ExitCode::Clean)
 }
 
 fn dispatch_checked(
@@ -317,7 +329,7 @@ fn status(tid: Pid) -> Result<String> {
     Ok(text)
 }
 
-fn read_profile() -> Result<LiveProfile> {
+pub(in crate::service) fn read_profile() -> Result<LiveProfile> {
     let sets = capabilities(None)?;
     let mut bounding = 0;
     let mut ambient = 0;
@@ -438,6 +450,17 @@ fn exactly<'a>(status: &'a str, field: &str) -> Option<&'a str> {
 }
 
 #[cfg(test)]
+pub(super) use tests::restart::take_start_probe;
+
+#[cfg(test)]
+pub(in crate::service) fn stop_profile(bound: u64, nnp: bool) -> LiveProfile {
+    LiveProfile {
+        no_new_privileges: nnp,
+        ..tests::live_standard(bound)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -489,7 +512,7 @@ mod tests {
         assert_eq!(status, ExitCode::Layout);
     }
 
-    fn live_standard(bound: u64) -> LiveProfile {
+    pub(super) fn live_standard(bound: u64) -> LiveProfile {
         let installed = CapabilitySet::from_bits_retain(bound);
         LiveProfile {
             sets: CapabilitySets {
@@ -522,7 +545,7 @@ mod tests {
         );
     }
 
-    mod restart;
+    pub(super) mod restart;
 
     #[test]
     fn nonzero_securebits_refuse_both_entries_and_standard_readback() {

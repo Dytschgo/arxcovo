@@ -52,6 +52,7 @@ impl Release {
 
 #[derive(Default)]
 struct Observations {
+    inventory_reads: usize,
     worker: Option<Pid>,
     stripped: [bool; 2],
     censuses: usize,
@@ -62,14 +63,33 @@ struct Observations {
 #[derive(Clone)]
 struct Probe<const BOUND: u64> {
     main: Pid,
+    inventory: Vec<u8>,
     live: u64,
     substitute: bool,
     seen: Arc<Mutex<Observations>>,
 }
 
+thread_local! {
+    static START: std::cell::Cell<Option<Probe<{ Kernel::BOUND }>>> = const { std::cell::Cell::new(None) };
+}
+
+pub(in crate::service::unix) fn take_start_probe() -> Option<impl Entry> {
+    START.take()
+}
+
 impl<const BOUND: u64> Entry for Probe<BOUND> {
     type MainPin = ();
     const BOUND: u64 = BOUND;
+
+    fn prepare_service(&self) -> Result<(), ExitCode> {
+        // Never mutate the test process's umask or require root.
+        Ok(())
+    }
+
+    fn inventory(&self, _: &layout::Layout) -> Result<Rights, layout::Error> {
+        self.seen.lock().unwrap().inventory_reads += 1;
+        crate::service::config::ServiceConfig::read_service_rights(&self.inventory)
+    }
 
     fn pin_main(&self) -> Result<(Pid, ())> {
         Ok((self.main, ()))
@@ -163,8 +183,11 @@ impl Installation {
     fn start(self, live: u64, inventory: Rights, substitute: bool, expected: ExitCode) {
         let args = self.loaded.argv();
         let seen = Arc::new(Mutex::new(Observations::default()));
+        let mut config = crate::service::config::tests::fixture();
+        config["rights"] = serde_json::to_value(inventory).unwrap();
         let probe = Probe::<{ Kernel::BOUND }> {
             main: gettid(),
+            inventory: serde_json::to_vec(&config).unwrap(),
             live,
             substitute,
             seen: seen.clone(),
@@ -172,18 +195,19 @@ impl Installation {
         let result = match self.binary {
             Release::Legacy => legacy(&args, &seen),
             Release::D21 => {
-                owner_cli::route_service(&args, owner_cli::UNIT_ABI, || run(inventory, probe))
+                assert!(START.replace(Some(probe)).is_none());
+                let code = owner_cli::service_entry(&args);
+                assert_eq!(START.take().is_some(), self.loaded != Release::D21);
+                code
             }
             Release::D22 => owner_cli::route_service(&args, Some("--unit-abi=d2-2"), || {
-                run(
-                    inventory,
-                    Probe::<LAUNCH_BOUND> {
-                        main: gettid(),
-                        live,
-                        substitute,
-                        seen: seen.clone(),
-                    },
-                )
+                crate::service::unix::run_installed(Probe::<LAUNCH_BOUND> {
+                    main: gettid(),
+                    inventory: probe.inventory,
+                    live,
+                    substitute,
+                    seen: seen.clone(),
+                })
             }),
         };
         assert_eq!(
@@ -192,6 +216,10 @@ impl Installation {
             self.binary, self.loaded
         );
         let observed = seen.lock().unwrap();
+        assert_eq!(
+            observed.inventory_reads,
+            usize::from(self.binary != Release::Legacy && self.binary == self.loaded)
+        );
         assert_eq!(observed.entries, usize::from(expected == ExitCode::Clean));
         let cloned = self.binary != Release::Legacy && (expected == ExitCode::Clean || substitute);
         assert_eq!(observed.releases, usize::from(cloned && !substitute));
@@ -211,7 +239,7 @@ impl Installation {
 }
 
 #[test]
-fn interrupted_upgrade_and_rollback_reenter_the_installed_pair() {
+fn interrupted_upgrade_and_rollback_use_production_service_entry() {
     use Release::{D21, D22, Legacy};
     for (from, to) in [(Legacy, D21), (D21, Legacy), (D21, D22), (D22, D21)] {
         for binary_first in [true, false] {
