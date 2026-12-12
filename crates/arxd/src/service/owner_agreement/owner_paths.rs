@@ -29,8 +29,8 @@ impl<'a> OwnerResolver<'a> {
         backing: Backing,
         manager: impl Manager<Pidfd> + 'a,
         evidence: impl Evidence<Pidfd> + 'a,
-        mut deadline: impl FnMut() -> Observation<Ns> + 'a,
-        mut qualify: impl FnMut(Operation, &str, Ns) -> Observation<Q> + 'a,
+        mut deadline: impl FnMut(Operation) -> Observation<Ns> + 'a,
+        mut qualify: impl FnMut(Call<'_>) -> Observation<Q> + 'a,
     ) -> Checked<Self> {
         Request::Bind {
             login: enrolled_login,
@@ -50,10 +50,8 @@ impl<'a> OwnerResolver<'a> {
             if site.login() != enrolled_login {
                 return Err(Stop::Enrollment);
             }
-            let until = deadline()?;
-            boot.client(site, until, |limit| {
-                qualify(site.parts().0, site.login(), limit)
-            })
+            let until = deadline(site.parts().0)?;
+            boot.client(site, until, &mut qualify)
         }))
     }
 

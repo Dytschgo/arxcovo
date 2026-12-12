@@ -177,7 +177,6 @@ impl NativeKernel {
 
     /// The proof harness owns the fixed endpoint's protected parent, access
     /// and lifetime. Bind fails if the leaf already exists.
-    #[cfg(not(test))]
     pub(in super::super) fn service() -> Observation<Self> {
         Self::listen_at(&SocketAddrUnix::new(ENDPOINT)?).map_err(Into::into)
     }

@@ -44,6 +44,7 @@ pub(super) enum Stop {
     Missing,
     Clock,
     Enrollment,
+    Decision,
     Peer,
     Manager,
     Custody,
@@ -339,6 +340,9 @@ impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtim
         Ok(n)
     }
     fn burn(&mut self, challenge: Digest) -> Checked<()> {
+        if self.challenges.len() >= CAP {
+            return Err(Stop::Capacity);
+        }
         if challenge == [0; 32] || !self.challenges.insert(challenge) {
             return Err(Stop::Replay);
         }
@@ -348,7 +352,7 @@ impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtim
         if self.role != role {
             return Err(Stop::Enrollment);
         }
-        if self.cookies.len() >= CAP || self.challenges.len() >= CAP {
+        if self.cookies.len() >= CAP {
             return Err(Stop::Capacity);
         }
         self.tick(until)?;
@@ -567,9 +571,18 @@ impl<F: FnMut() -> Checked<()>, Q: Qualification> Qualification for Guard<'_, F,
         self.evidence.confirm_absence(login, key)?;
         self.check()
     }
-    fn verify_complete(&mut self, answers: Lookups<'_>) -> Result<(), lookup::Error> {
+    fn verify_complete(
+        &mut self,
+        answers: Lookups<'_>,
+        packing: [lookup::Packing; 2],
+    ) -> Result<(), lookup::Error> {
         self.check()?;
-        self.evidence.verify_complete(answers)?;
+        self.evidence.verify_complete(answers, packing)?;
+        self.check()
+    }
+    fn verify_reply(&mut self, host: Lookups<'_>) -> Result<(), lookup::Error> {
+        self.check()?;
+        self.evidence.verify_reply(host)?;
         self.check()
     }
 }
@@ -593,25 +606,26 @@ fn dispatch(
     }
 }
 
-fn resolve(
+fn resolve<Q: Qualification>(
     login: &str,
     #[cfg(test)] script: Option<&mut tests::Script>,
-    evidence: impl Qualification,
+    evidence: Q,
     boundary: impl FnMut() -> Checked<()>,
-) -> Checked<lookup::Records> {
+) -> Checked<(lookup::Records, Q)> {
     let mut guard = Guard {
         boundary,
         evidence,
         login,
         failed: None,
     };
-    dispatch(
+    let records = dispatch(
         login,
         &mut guard,
         #[cfg(test)]
         script,
     )
-    .map_err(|e| guard.failed.unwrap_or(Stop::Lookup(e)))
+    .map_err(|e| guard.failed.unwrap_or(Stop::Lookup(e)))?;
+    Ok((records, guard.evidence))
 }
 
 impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_, K, M, C, T> {
@@ -622,7 +636,7 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
         &mut self,
         site: Site<'_>,
         until: Ns,
-        qualify: impl FnOnce(Ns) -> Observation<Q>,
+        qualify: impl FnOnce(Call<'_>) -> Observation<Q>,
     ) -> Checked<Agreement> {
         self.client_inner(
             site,
@@ -637,7 +651,7 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
         &mut self,
         site: Site<'_>,
         until: Ns,
-        qualify: impl FnOnce(Ns) -> Observation<Q>,
+        qualify: impl FnOnce(Call<'_>) -> Observation<Q>,
         #[cfg(test)] script: Option<&mut tests::Script>,
     ) -> Checked<Agreement> {
         if self.role != Role::Candidate {
@@ -652,23 +666,11 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
         }
         let snapshot = Snapshot::acquire(request, self, until)?;
         self.tick(until)?;
-        let candidate = resolve(
-            login,
-            #[cfg(test)]
-            script,
-            qualify(until)?,
-            || {
-                self.tick(until)?;
-                if self.custody.observe(None, until)? != view {
-                    return Err(Stop::Custody);
-                }
-                self.tick(until).map(|_| ())
-            },
-        )?;
+        // Scope both libc observations to one challenge. Even a failed
+        // candidate lookup consumes it before it can leave this process.
         let (local_uid, local_gid) = snapshot.local_ids();
-        let mut session = self.begin(Role::Candidate, until)?;
-        let challenge = session.rt.kernel.challenge(until)?;
-        session.rt.burn(challenge)?;
+        let challenge = self.kernel.challenge(until)?;
+        self.burn(challenge)?;
         let original = Call {
             operation,
             challenge,
@@ -678,6 +680,20 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
             local_gid,
             login,
         };
+        let (candidate, mut qualified) = resolve(
+            login,
+            #[cfg(test)]
+            script,
+            qualify(original)?,
+            || {
+                self.tick(until)?;
+                if self.custody.observe(None, until)? != view {
+                    return Err(Stop::Custody);
+                }
+                self.tick(until).map(|_| ())
+            },
+        )?;
+        let mut session = self.begin(Role::Candidate, until)?;
         let bytes = codec::encode_request(original, session.check()?)?;
         session.send(&bytes, codec::MAX_REQUEST)?;
         let mut packet = [0; codec::MAX_REPLY];
@@ -685,6 +701,7 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
         let received = session.end()?;
         let mut groups = [0; codec::GROUPS];
         let host = codec::decode_reply(&packet[..n], original, received, &mut groups)?;
+        qualified.verify_reply(host).map_err(Stop::Lookup)?;
         snapshot.finish(
             Answers {
                 candidate: candidate.lookups(),
@@ -702,7 +719,7 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
     pub(super) fn serve<Q: Qualification>(
         &mut self,
         horizon: Ns,
-        qualify: impl FnOnce(Ns) -> Observation<Q>,
+        qualify: impl FnOnce(Call<'_>) -> Observation<Q>,
     ) -> Checked<()> {
         self.serve_inner(
             horizon,
@@ -715,7 +732,7 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
     fn serve_inner<Q: Qualification>(
         &mut self,
         horizon: Ns,
-        qualify: impl FnOnce(Ns) -> Observation<Q>,
+        qualify: impl FnOnce(Call<'_>) -> Observation<Q>,
         #[cfg(test)] script: Option<&mut tests::Script>,
     ) -> Checked<()> {
         let mut session = self.begin(Role::Service, horizon)?;
@@ -732,8 +749,8 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
         // already be covered by the shorter cutoff, even if it never returns.
         session.rt.custody.limit(session.until)?;
         session.end()?;
-        let evidence = qualify(session.until)?;
-        let facts = resolve(
+        let evidence = qualify(request)?;
+        let (facts, _qualified) = resolve(
             request.login,
             #[cfg(test)]
             script,

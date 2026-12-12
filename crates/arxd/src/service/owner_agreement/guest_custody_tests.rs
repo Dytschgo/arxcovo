@@ -200,7 +200,7 @@ fn fixed_resolver_checks_enrollment_and_requests_before_accessing_live_accounts(
     )
     .unwrap();
     assert_eq!(
-        r.client(Site::Bind("123"), 100, |_| qualified(100)).err(),
+        r.client(Site::Bind("123"), 100, qualified).err(),
         Some(Stop::Local(Refusal::InvalidLogin))
     );
     assert_eq!(r.serve(120, qualified), Err(Stop::Enrollment));
