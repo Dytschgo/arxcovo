@@ -4,9 +4,9 @@ Protection is installed. The installation and bootstrap plans below are historic
 
 ## Review and protection
 
-Apply `.github/main-protection.json` only after infrastructure installation, a real main CI baseline and review. Read the resulting API configuration back and compare it with this payload. It requires all three platform checks, ci-time-budget and agent-review, up-to-date branches, resolved conversations and linear history. Administrators are included; force pushes and deletion are blocked. GitHub Actions checks are pinned to App 15368, confirmed through the repository's check-runs API. Verify that the Actions token's budget status satisfies that source pin during activation.
+During the advisory period, [the main protection profile](../.github/main-protection.json) requires `verify (ubuntu-latest)`, `verify (windows-latest)`, and `verify (macos-latest)` from GitHub Actions App 15368, plus `agent-review` with no app pin. The profile also requires up-to-date branches, resolved conversations and linear history. Administrators are included, and force pushes and deletion are blocked. The `ci-time-budget` status remains visible on each evaluated PR head and is advisory until the first working v1 under the owner's 2026-11-25 decision. See [the post-v1 restoration item](ROADMAP.md#post-v1-roadmap).
 
-After those prerequisites, the coordinator applies and reads back the configuration with:
+Initial installation uses the following commands after a real main CI baseline and independent review. The coordinator reads back the result and compares it with the profile.
 
 ```text
 gh api -X PUT repos/Dytschgo/arxcovo/branches/main/protection --input .github/main-protection.json
@@ -17,7 +17,7 @@ gh api repos/Dytschgo/arxcovo --jq .allow_auto_merge
 
 These commands are instructions for activation; their presence is not evidence they ran.
 
-A PR is required with zero additional GitHub approving users: the same owner login cannot approve its own PR. The independent reviewer (separate Sol6.1 for non-UI under current routing) must actually read the exact base/head diff, recheck the current SHA, publish its findings and post agent-review success or failure on that SHA. New commits require a new review. Existing owner credentials can publish this status; no new App is required. Do not include private T3 links in public review comments. See the ADR for the trust limitation of shared owner credentials.
+A PR is required with zero additional GitHub approving users: the same owner login cannot approve its own PR. An independent reviewer in a separate session must read the exact base/head diff, recheck the current SHA, publish the findings and post agent-review success or failure on that SHA. Follow the current reviewer routing in [AGENTS.md](../AGENTS.md). New commits require a new review. Existing owner credentials can publish this status; no new App is required. Do not include private T3 links in public review comments. See the ADR for the trust limitation of shared owner credentials.
 
 ## Guarded auto-merge
 
@@ -29,7 +29,7 @@ After activating protection and enabling the repository setting, run from indepe
 node scripts/enable-auto-merge.mjs Dytschgo/arxcovo PR_NUMBER EXACT_HEAD_SHA
 ```
 
-The command checks the allowlist, same-repository source, OWNER/MEMBER/COLLABORATOR association, open/non-draft state, main target, exact SHA and all required protection settings before requesting `gh pr merge --auto --squash --match-head-commit`. It never bypasses checks. Do not run candidate PR code with privileged credentials. Leave default Actions token permission read-only, Actions PR creation/approval disabled, and external workflow runs subject to owner approval.
+The helper checks the allowlist, same-repository source, OWNER/MEMBER/COLLABORATOR association, open/non-draft state, main target and exact SHA. It verifies strict, administrator-enforced branch protection, PR review protection, force-push and deletion fences, and the required contexts and platform app pins from the profile. It then requests `gh pr merge --auto --squash --match-head-commit`. GitHub enforces the full live protection policy, including any additional checks or review requirements. The helper reads PR and protection metadata and never creates or updates check results or commit statuses. Do not run candidate PR code with privileged credentials. Leave default Actions token permission read-only, Actions PR creation/approval disabled, and external workflow runs subject to owner approval.
 
 ## Measurement and records
 
@@ -46,9 +46,9 @@ with strict reductions in charged time and longest job execution. Candidates
 use attempt 1 of the latest completed same-head, same-repository PR run.
 
 With the runner recovery amendment, the latest main push CI run is
-authoritative. An unfinished run keeps the status pending, and a missing
-baseline fails. A completed non-green baseline blocks even below 900 s unless
-it satisfies the recovery rule below. Status descriptions identify the
+authoritative. An unfinished run keeps the status pending. A missing baseline
+or a completed non-green baseline makes the budget status fail even below
+900 s, subject to the recovery rule below. Status descriptions identify the
 measurement as `Main run {id}: attempt {n}:`. A change in run or attempt
 invalidates old success before evaluating the current head. Unchanged
 statuses are deduplicated, and a failed update on one head does not stop
@@ -166,5 +166,5 @@ if running, or its last update if queued. For `stale-main-run` or
 `invalid-main-run-timestamp`, inspect the attempt in Actions. If the run
 is stuck, cancel it, wait for it to complete, and choose **Re-run all jobs**.
 If GitHub cannot cancel or rerun it, investigate the Actions outage or
-escalate to the coordinator. The budget check stays blocked until it can
-evaluate the authoritative run.
+escalate to the coordinator. The budget status stays pending or failing until
+the policy can evaluate the authoritative run.
