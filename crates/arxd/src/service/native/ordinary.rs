@@ -137,11 +137,19 @@ impl StopManager for System {
 }
 
 pub(in crate::service) fn stop_cleanup() -> ExitCode {
-    #[cfg(test)]
-    if let Some(fixture) = STOP.take() {
-        return checked_stop(&fixture);
+    fn with_manager(manager: impl StopManager) -> impl FnOnce() -> ExitCode {
+        move || checked_stop(&manager)
     }
-    checked_stop(&System)
+
+    #[cfg(test)]
+    let stop: Box<dyn FnOnce() -> ExitCode> = match STOP.take() {
+        Some(fixture) => Box::new(with_manager(fixture)),
+        None => Box::new(with_manager(System)),
+    };
+    #[cfg(not(test))]
+    let stop = with_manager(System);
+
+    stop()
 }
 
 fn checked_stop(manager: &impl StopManager) -> ExitCode {

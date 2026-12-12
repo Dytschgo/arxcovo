@@ -97,11 +97,19 @@ impl Reporter for Notify {
 pub fn run() -> ExitCode {
     #[cfg(target_os = "linux")]
     {
-        #[cfg(test)]
-        if let Some(probe) = bootstrap::take_start_probe() {
-            return run_installed(probe);
+        fn with_entry(entry: impl bootstrap::Entry) -> impl FnOnce() -> ExitCode {
+            move || run_installed(entry)
         }
-        run_installed(bootstrap::Kernel)
+
+        #[cfg(test)]
+        let start: Box<dyn FnOnce() -> ExitCode> = match bootstrap::take_start_probe() {
+            Some(probe) => Box::new(with_entry(probe)),
+            None => Box::new(with_entry(bootstrap::Kernel)),
+        };
+        #[cfg(not(test))]
+        let start = with_entry(bootstrap::Kernel);
+
+        start()
     }
     #[cfg(not(target_os = "linux"))]
     {
