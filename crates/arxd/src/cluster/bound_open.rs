@@ -1792,15 +1792,21 @@ pub(super) mod tests {
         assert!(decode(0, &valid, 0).is_err());
         assert_eq!(words(u32::MAX, 0x8000_0000), 0x8000_0000_ffff_ffff);
     }
+    fn connection_address(db: &Connection) -> usize {
+        // SAFETY: Only compare the address while the connection is alive.
+        // No pointer escapes and no SQLite state is accessed through it.
+        unsafe { db.handle() }.addr()
+    }
+
     #[test]
     fn stable_actual_connection_identity() {
         let (_d, p, f) = fixture();
         let mut db = open(&p);
-        let pointer = unsafe { db.handle() };
+        let address = connection_address(&db);
         let id = verify(&mut db, &f, &p).unwrap();
         assert_eq!(id, guard_id(&f).unwrap());
         assert_eq!(verify(&mut db, &f, &p).unwrap(), id);
-        assert_eq!(unsafe { db.handle() }, pointer);
+        assert_eq!(connection_address(&db), address);
     }
     #[test]
     fn original_guard_vs_other_actual_sqlite_file_refuses() {
@@ -1840,9 +1846,9 @@ pub(super) mod tests {
         let (_d, p, f) = fixture();
         let mut db =
             Connection::open_with_flags(&p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let pointer = unsafe { db.handle() };
+        let address = connection_address(&db);
         assert_eq!(verify(&mut db, &f, &p).unwrap(), guard_id(&f).unwrap());
-        assert_eq!(unsafe { db.handle() }, pointer);
+        assert_eq!(connection_address(&db), address);
         assert_eq!(fs::read(&p).unwrap(), b"");
     }
     #[test]

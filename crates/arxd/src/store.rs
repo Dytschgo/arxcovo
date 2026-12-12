@@ -19,6 +19,14 @@ mod delegated_build_tests;
     )
 )]
 pub(crate) mod linux_owner;
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_env = "musl",
+    target_feature = "crt-static"
+))]
+mod static_sqlite_tests;
 
 const RETAIN_READ_ACTIVITY: &str = "DELETE FROM activity
     WHERE class='read' AND identity_mode IS NOT 'installed_linux_owner'
