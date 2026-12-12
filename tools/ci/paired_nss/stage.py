@@ -227,13 +227,14 @@ def check_assembly(started_ns, deadline_ns):
 
 
 @contextmanager
-def verified_inputs(started_ns: int, deadline_ns: int, *, roles: dict[str, bytes] | None = None):
+def verified_inputs(started_ns: int, deadline_ns: int, *, roles: dict[str, bytes] | None = None,
+                    api_token: str = ""):
     """Yield boots.Inputs only for a complete bundle matching fixed checkout pins."""
     bundle = _trusted(roles)
     with _staged(started_ns, deadline_ns, bundle) as (blobs, runtime):
         # Recheck current main and dispatch history after the lengthy build
         # and staging, before issuing any launchable input.
-        live_dispatch.confirm(deadline_ns)
+        live_dispatch.confirm(deadline_ns, token=api_token)
         inputs = boots.Inputs(*blobs, runtime, qemu_runtime.verify_runtime)
         token = boots._active.set((inputs, started_ns, deadline_ns))
         try:

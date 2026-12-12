@@ -19,12 +19,12 @@ PR, LIVE = JOBS.split("\n  live:\n")
 class Workflow(unittest.TestCase):
     def test_only_pr_contract_and_manual_pair(self):
         self.assertEqual(re.findall(r"^  (\w+):", HEADER, re.M),
-                         ["workflow_dispatch", "pull_request", "contents"])
+                         ["workflow_dispatch", "pull_request", "contents", "actions"])
         self.assertIn("  workflow_dispatch:\n    inputs:\n      expected_sha:\n", HEADER)
         self.assertIn("        required: true\n        type: string\n", HEADER)
         self.assertIn("  pull_request:\n    branches: [main]\n", HEADER)
         self.assertIn("      - .github/workflows/linux-paired-nss-live.yml\n", HEADER)
-        self.assertTrue(HEADER.endswith("permissions:\n  contents: read\n"))
+        self.assertTrue(HEADER.endswith("permissions:\n  contents: read\n  actions: read\n"))
         self.assertEqual(re.findall(r"^  ([\w-]+):$", JOBS, re.M), ["contract", "live"])
         for job in (PR, LIVE):
             for guard in ("github.repository == 'Dytschgo/arxcovo'",
@@ -38,15 +38,20 @@ class Workflow(unittest.TestCase):
         for forbidden in ("sudo", "self-hosted", "secrets.", "continue-on-error", "||", "pull_request_target"):
             self.assertNotIn(forbidden, WORKFLOW)
 
-    def test_pr_is_same_repo_and_executes_only_offline_suite(self):
+    def test_pr_is_same_repo_and_executes_only_tests_and_read_check(self):
         for guard in ("github.event_name == 'pull_request'", "github.base_ref == 'main'",
                       "github.head_ref == 'test/linux-paired-nss-live'",
                       "github.event.pull_request.base.repo.full_name == github.repository",
                       "github.event.pull_request.head.repo.full_name == github.repository"):
             self.assertIn(guard, PR)
         self.assertEqual(re.findall(r" +run: (.+)", PR), [
-            "/usr/bin/python3 -I -B -m unittest discover -s tools/ci/paired_nss -p 'test_*.py' -v"])
+            "/usr/bin/python3 -I -B -m unittest discover -s tools/ci/paired_nss -p 'test_*.py' -v",
+            "/usr/bin/python3 -I -B -S tools/ci/paired_nss/live_dispatch.py"])
         self.assertNotIn("live.py", PR)
+        self.assertIn("ARX_BASE_SHA: ${{ github.event.pull_request.base.sha }}", PR)
+        for job in (PR, LIVE):
+            self.assertEqual(job.count("github.token"), 1)
+            self.assertIn("\n        env:\n          GH_TOKEN: ${{ github.token }}", job.rsplit("      - name:", 1)[1])
 
     def test_owner_only_first_attempt_and_single_clock(self):
         for guard in ("github.event_name == 'workflow_dispatch'", "github.actor == 'Dytschgo'",
