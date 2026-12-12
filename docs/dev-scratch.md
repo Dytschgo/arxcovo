@@ -56,8 +56,11 @@ python3 -I -B scripts/run-static-sqlite.py --scratch "$ARX_SCRATCH_ROOT"
 
 Pass `--musl-cc x86_64-linux-musl-gcc` if that is the installed compiler name.
 Set `CARGO_BUILD_JOBS` to respect host CPU and memory reserves. The command
-builds the locked release daemon and release-profile library tests in a private
-temporary target. It checks the exact SQLite and rusqlite features and the static
+builds the locked release daemon in a private temporary target. To fit the cold
+build budget, only the library test command sets
+`profile.release.package.arxd.opt-level=0`. The verifier checks Cargo's reported
+optimization levels for the test crate (0), daemon (3), and both SQLite crates
+(3 in both builds). It checks the exact SQLite and rusqlite features and the static
 PIE format of each executable. The two SQLite archives must match. The command
 checks executable and archive hashes before and after the tests, reports test
 counts and removes the temporary build on exit. It inspects the daemon without

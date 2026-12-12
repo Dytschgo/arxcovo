@@ -221,6 +221,12 @@ class RunStaticSqlite(unittest.TestCase):
         self.assertEqual(output.getvalue(), "Running build\n")
         self.assertEqual(invoke.call_args.kwargs["stderr"], subprocess.DEVNULL)
 
+    def test_only_arxd_libtest_gets_the_compile_time_override(self):
+        self.assertEqual(static.BUILD, ["--package", "arxd", "--release", "--target",
+                                        "x86_64-unknown-linux-musl", "--message-format=json"])
+        self.assertEqual(static.HARNESS, ["test", "--locked", "--offline", "--no-run", "--lib",
+                                          *static.BUILD, "--config", "profile.release.package.arxd.opt-level=0"])
+
     def test_artifact_identity_comes_from_cargo_messages(self):
         with tempfile.TemporaryDirectory(dir=os.environ["TMP"]) as temporary:
             root = Path(temporary).resolve()
@@ -236,7 +242,8 @@ class RunStaticSqlite(unittest.TestCase):
 
             def artifact(package, kind, *, test=False, executable=None, features=()):
                 return {"reason": "compiler-artifact", "package_id": package,
-                        "target": {"name": "arxd", "kind": [kind]}, "profile": {"test": test},
+                        "target": {"name": "arxd", "kind": [kind]},
+                        "profile": {"test": test, "opt_level": "0" if test else "3"},
                         "executable": str(executable) if executable is not None else None,
                         "features": list(features)}
 
@@ -251,6 +258,13 @@ class RunStaticSqlite(unittest.TestCase):
             for test, expected in ((False, daemon), (True, harness)):
                 self.assertEqual(static.artifacts(metadata, baseline, release, test=test),
                                  (expected, library, ["bundled"]))
+                for changed in (test_art if test else daemon_art, sqlite_art, wrapper):
+                    for level in (None, "3" if changed is test_art else "0"):
+                        profile = {**changed["profile"], "opt_level": level}
+                        altered = [{**m, "profile": profile} if m is changed else m for m in baseline]
+                        with self.subTest(test=test, package=changed["package_id"], level=level), \
+                                self.assertRaisesRegex(static.RunError, "optimization level"):
+                            static.artifacts(metadata, altered, release, test=test)
 
             outside = root / "outside"
             outside.touch()

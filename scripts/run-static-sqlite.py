@@ -19,6 +19,10 @@ ROOT = Path(__file__).resolve().parents[1]
 CHECKER = [sys.executable, "-I", "-B", ROOT / "scripts/check-bound-sqlite.py"]
 TARGET = "x86_64-unknown-linux-musl"
 BUILD = ["--package", "arxd", "--release", "--target", TARGET, "--message-format=json"]
+# The full libtest crate dominates the cold build. Keep the actual daemon and
+# every dependency at stock release optimization, including the C amalgamation.
+HARNESS = ["test", "--locked", "--offline", "--no-run", "--lib", *BUILD,
+           "--config", "profile.release.package.arxd.opt-level=0"]
 SYMBOLS = {"sqlite3_arxcovo_bound_abi_v1", "sqlite3_arxcovo_qualify_main_v1"}
 RUSQLITE_FEATURES = ["backup", "bundled", "modern_sqlite"]
 MIGRATION = "store::account_choice_tests::v3_rebuild_preserves_every_populated_column_and_canonical_index"
@@ -112,6 +116,10 @@ def artifacts(metadata, messages, release_dir, *, test):
                     and m["package_id"] == wrapper["id"] and m["target"]["kind"] == ["lib"]],
                    "expected one compiled rusqlite library")
     require(sorted(library["features"]) == RUSQLITE_FEATURES, "unexpected rusqlite features")
+    require(artifact["profile"].get("opt_level") == ("0" if test else "3")
+            and compiled["profile"].get("opt_level") == "3"
+            and library["profile"].get("opt_level") == "3",
+            "unexpected optimization level for arxd or SQLite")
     build = only([
         m for m in messages if m["reason"] == "build-script-executed"
         and m["package_id"] == sqlite["id"]
@@ -479,8 +487,7 @@ def main():
         daemon = build_candidate("release arxd",
                                  ["build", "--locked", "--offline", "--bin", "arxd", *BUILD],
                                  metadata, work, env, compiler, test=False)
-        harness = build_candidate("arxd library tests",
-                                  ["test", "--locked", "--offline", "--no-run", "--lib", *BUILD],
+        harness = build_candidate("arxd library tests", HARNESS,
                                   metadata, work, env, compiler, test=True)
         check_pair(daemon, harness)
         check_extension_link("release arxd", daemon, work, env, daemon=True)
