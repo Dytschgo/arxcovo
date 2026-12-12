@@ -4,6 +4,8 @@ pub(crate) mod application;
 pub mod cluster_install;
 pub mod config;
 pub mod layout;
+#[cfg(target_os = "linux")]
+mod linux_nss;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod linux_test_installed;
 pub(crate) mod linux_test_vm_enrollment;

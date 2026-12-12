@@ -8,6 +8,7 @@
 //! successful libc return cannot prove freshness, uniqueness or completeness.
 //! Peer authentication, local custody and final revalidation remain external.
 
+use super::super::linux_nss::{GroupKey, PasswdKey};
 use super::owner_compare::{Group, Lookup, Lookups, Membership, Passwd, Request};
 use std::ffi::{CStr, CString};
 
@@ -162,16 +163,6 @@ impl Mapping {
     }
 }
 
-enum PasswdKey<'a> {
-    Name(&'a CStr),
-    Uid(u32),
-}
-
-enum GroupKey {
-    Gid(u32),
-    Name(&'static CStr),
-}
-
 // The only non-native implementation is an inert test fixture.
 trait Calls {
     fn passwd(&mut self, key: PasswdKey<'_>) -> Result<User, Error>;
@@ -307,38 +298,16 @@ pub(super) fn resolve_default(
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::super::super::linux_nss;
     use super::*;
-    use std::ptr::null_mut;
 
     pub(super) struct Linked;
 
     impl Calls for Linked {
         fn passwd(&mut self, key: PasswdKey<'_>) -> Result<User, Error> {
-            let mut record = libc::passwd {
-                pw_name: null_mut(),
-                pw_passwd: null_mut(),
-                pw_uid: u32::MAX,
-                pw_gid: u32::MAX,
-                pw_gecos: null_mut(),
-                pw_dir: null_mut(),
-                pw_shell: null_mut(),
-            };
-            let mut result = null_mut();
+            let mut record = linux_nss::empty_passwd();
             let mut buffer = vec![0xff_u8; RECORD_BYTES];
-            let buf = buffer.as_mut_ptr().cast();
-            let len = buffer.len();
-            // SAFETY: the name is a live C string. The caller-owned record,
-            // buffer and result slot are distinct and writable for the call.
-            let status = unsafe {
-                match key {
-                    PasswdKey::Name(name) => {
-                        libc::getpwnam_r(name.as_ptr(), &mut record, buf, len, &mut result)
-                    }
-                    PasswdKey::Uid(uid) => {
-                        libc::getpwuid_r(uid, &mut record, buf, len, &mut result)
-                    }
-                }
-            };
+            let (status, result) = linux_nss::passwd(key, &mut record, &mut buffer);
             if !returned(status, &raw mut record, result)? {
                 return Err(Error::Unavailable);
             }
@@ -352,26 +321,9 @@ mod linux {
         }
 
         fn group(&mut self, key: GroupKey) -> Result<Option<Mapping>, Error> {
-            let mut record = libc::group {
-                gr_name: null_mut(),
-                gr_passwd: null_mut(),
-                gr_gid: u32::MAX,
-                gr_mem: null_mut(),
-            };
-            let mut result = null_mut();
+            let mut record = linux_nss::empty_group();
             let mut buffer = vec![0xff_u8; RECORD_BYTES];
-            let buf = buffer.as_mut_ptr().cast();
-            let len = buffer.len();
-            // SAFETY: same independent writable storage as passwd. The only
-            // name keys are static C strings. No gr_mem pointers are followed.
-            let status = unsafe {
-                match key {
-                    GroupKey::Gid(gid) => libc::getgrgid_r(gid, &mut record, buf, len, &mut result),
-                    GroupKey::Name(name) => {
-                        libc::getgrnam_r(name.as_ptr(), &mut record, buf, len, &mut result)
-                    }
-                }
-            };
+            let (status, result) = linux_nss::group(key, &mut record, &mut buffer);
             if !returned(status, &raw mut record, result)? {
                 return Ok(None);
             }
@@ -385,10 +337,7 @@ mod linux {
             output: &mut [u32; MAX_GROUPS],
             count: &mut i32,
         ) -> i32 {
-            *count = output.len() as i32;
-            // SAFETY: login is NUL terminated. The writable element count is
-            // the exact array capacity. Only a validated prefix is consumed.
-            unsafe { libc::getgrouplist(login.as_ptr(), primary, output.as_mut_ptr(), count) }
+            linux_nss::groups(login, primary, output, count)
         }
     }
 }

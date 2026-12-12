@@ -640,6 +640,28 @@ fn valid_alternate_service_facts_reach_comparison_including_membership_only() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn partially_filled_native_records_do_not_supply_missing_ids() {
+    use crate::service::linux_nss;
+
+    // Even valid in-buffer strings cannot turn untouched numeric fields into
+    // answers. In particular a missing group ID must not imply group zero.
+    let fields = b"fixture\0/bin/sh\0";
+    let record = linux_nss::empty_passwd();
+    for (uid, gid) in [(record.pw_uid, USER.primary_gid), (USER.uid, record.pw_gid)] {
+        assert_eq!(
+            User::copy(fields, fields.as_ptr(), uid, gid, fields[8..].as_ptr()).err(),
+            Some(Error::Malformed)
+        );
+    }
+    let group = linux_nss::empty_group();
+    assert_eq!(
+        Mapping::copy(fields, fields.as_ptr(), group.gr_gid).err(),
+        Some(Error::Malformed)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn linked_entry_refuses_expired_context_before_lookup() {
     let mut evidence = Evidence::qualified();
     evidence.expires_at = Some(1);
