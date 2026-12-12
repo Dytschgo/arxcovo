@@ -335,6 +335,10 @@ impl<H, E: Evidence<H>, O: Origin> Guest<'_, H, E, O> {
 }
 
 impl<H, E: Evidence<H>, O: Origin> Custody<H> for Guest<'_, H, E, O> {
+    fn limit(&mut self, until: Ns) -> Observation<()> {
+        self.active.as_mut().ok_or(Missing)?.budget.limit(until)
+    }
+
     fn sample(&mut self, step: Step, until: Ns) -> Observation<Sample<'_>> {
         let files = self.measure(Some(step), None, until)?.files;
         Ok(Sample {

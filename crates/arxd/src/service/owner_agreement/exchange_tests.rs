@@ -137,6 +137,11 @@ pub(super) struct Held {
     change_at: usize,
 }
 impl Custody<Handle> for Held {
+    fn limit(&mut self, until: Ns) -> Observation<()> {
+        assert_eq!(until, CALL.deadline_ns);
+        Ok(())
+    }
+
     fn sample(&mut self, step: Step, until: Ns) -> Observation<Sample<'_>> {
         assert_eq!(until, 100);
         self.steps.push(step);

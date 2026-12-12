@@ -307,4 +307,11 @@ fn stale_enrolled_mount_refuses_both_roles_and_expiry_at_tightening_stops_servic
     assert_eq!(trace.cutoff.get(), 100);
     assert_eq!(trace.watches_dropped.get(), 1);
     assert!(r.runtime.kernel.sent.is_empty());
+    // Only open and the request read ran. Even entering the EOF read would
+    // append a third limit (100) before the expired guard could stop it.
+    assert_eq!(r.runtime.kernel.limits, [120, 120]);
+    // A fresh time window must not make the consumed challenge usable again.
+    trace.expire.set(false);
+    trace.expires_after_tighten.set(false);
+    assert_eq!(service(&mut r), Err(Stop::Replay));
 }

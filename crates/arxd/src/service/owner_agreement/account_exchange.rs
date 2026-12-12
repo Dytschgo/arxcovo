@@ -233,6 +233,8 @@ pub(super) struct View<'a> {
     pub(super) service_launch: Digest,
 }
 pub(super) trait Custody<H> {
+    /// Enforce the decoded request cutoff externally before any further I/O.
+    fn limit(&mut self, until: Ns) -> Observation<()>;
     fn sample(&mut self, step: Step, until: Ns) -> Observation<Sample<'_>>;
     /// Check the enrolled view before connection and against the original peer.
     fn observe(&mut self, original: Option<&H>, until: Ns) -> Observation<View<'_>>;
@@ -722,6 +724,9 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
         }
         session.until = request.deadline_ns;
         session.rt.burn(request.challenge)?;
+        // The peer may leave its write side open. The receive in end() must
+        // already be covered by the shorter cutoff, even if it never returns.
+        session.rt.custody.limit(session.until)?;
         session.end()?;
         let evidence = qualify(session.until)?;
         let facts = resolve(
