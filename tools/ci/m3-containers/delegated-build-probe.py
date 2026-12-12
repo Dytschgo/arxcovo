@@ -580,7 +580,7 @@ def campaign(root, address, tags, a10, cleanup_deadline, evidence):
     owned = []
     clients = []
     phase = "founder"
-    broker_started = False
+    broker_journal = None
     wrapper = subprocess.Popen(
         [root / "campaign", "--ignored", "--exact", SELECTOR, "--nocapture"],
         env={**ENV, "ARX_C14_HOSTED":"1", "ARX_C14_ROOT":str(root)},
@@ -591,7 +591,7 @@ def campaign(root, address, tags, a10, cleanup_deadline, evidence):
         return Mcp(root, root / "a/clients" / (principal + ".json"), deadline, clients)
 
     def setup(deadline):
-        nonlocal phase, broker_started
+        nonlocal phase, broker_journal
         wrapper_ready(wrapper, deadline)
         ports = []
         for _ in range(6):
@@ -614,8 +614,8 @@ def campaign(root, address, tags, a10, cleanup_deadline, evidence):
         expect(len(key) == 32, "source-key")
         configure(root, "b", routes, routes["a"][0], key)
         phase = "broker"
-        broker_started = True
-        a10["start"](root, phase_end(deadline, 7))
+        broker_journal = f"arx-c14-{secrets.token_hex(16)}"
+        a10["start"](root, phase_end(deadline, 7), journal_identifier=broker_journal)
         # The A10 setup validates ancestry and delegation. Its report includes
         # paths and PID, so C14 emits only the fixed qualification facts.
         with open(os.devnull, "w") as sink, redirect_stdout(sink):
@@ -679,10 +679,11 @@ def campaign(root, address, tags, a10, cleanup_deadline, evidence):
                     process.wait(timeout=left(end, 1))
             except PROBE_ERRORS:
                 print("C14 cleanup daemon=unconfirmed", flush=True)
-        broker_closed = not broker_started
-        if broker_started:
+        broker_closed = broker_journal is None
+        if broker_journal is not None:
             try:
-                a10["stop"](root, end, 1, [])
+                a10["stop"](root, end, [])
+                a10["verify_drain"](broker_journal, end)
                 broker_closed = True
             except PROBE_ERRORS:
                 print("C14 cleanup broker=unconfirmed", flush=True)
