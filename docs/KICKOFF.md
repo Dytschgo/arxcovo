@@ -60,9 +60,9 @@ Arxcovo is your base to manage home-lab hosts, VMs and agent deployments, all ex
    - AGENTS.md encoding these rules.
    - Cargo workspace plus `ui/` and `desktop/` packages.
    - CI on GitHub-hosted windows/macos/ubuntu: fmt, clippy -D warnings, nextest, UI lint/test, Playwright smoke.
-   - **CI time budget**: a required check `ci-time-budget` fails every PR while the latest completed main-branch CI took longer than 15 minutes wall-clock. The only exception is PRs labelled `ci-speed`, which must show a measured reduction. Record durations in a committed history file.
-   - **Merge flow**: branch protection; required checks = CI + `ci-time-budget` + `agent-review`. `agent-review` is posted by an independent reviewer agent from the OTHER provider than the PR's builder, after reading the diff. Auto-merge is enabled ONLY for PRs authored by the owner's agent/bot accounts; outsider PRs never auto-merge and wait for the owner.
-   - Acceptance: a trivial PR goes through the whole flow and merges itself; a simulated slow CI blocks merges.
+   - **CI time budget**. Keep main CI under 15 minutes and record durations in a committed history file. The `ci-time-budget` status is visible and advisory until the first working v1 under the owner's 2026-11-25 decision. See [CI administration](ci-administration.md) for measurement and the `ci-speed` policy.
+   - **Merge flow**. Branch protection requires `verify (ubuntu-latest)`, `verify (windows-latest)`, `verify (macos-latest)`, and `agent-review`. An independent reviewer in a separate session posts `agent-review` on the exact head after reading the diff. Only eligible same-repository PRs from the owner's allowlisted accounts may use auto-merge. Outsider PRs wait for the owner.
+   - **Acceptance**. An eligible trivial PR auto-merges after satisfying the required gates. A simulated slow CI run produces a failing budget status.
 2. **Single host**
    - `arxd` runs as a per-OS service on Windows, macOS and Linux.
    - MCP server exposes host inventory and capabilities (OS, arch, CPU/RAM/disk, tools found).
@@ -131,7 +131,7 @@ Each check-in (scheduled every 3 hours; keep each one short and cheap):
 2. Check against the kickoff prompt:
    - Scope: is it working on v1 milestones 1–6 in order? Flag any post-v1 feature work, redesign of settled decisions, or reinvented council/score-gate/evidence ceremonies.
    - Progress: has something merged since the last check? If the same task or failure has persisted across 2 check-ins, or the 3-attempt stuck rule was ignored, call it out.
-   - Rules: every merged PR has CI green, ci-time-budget green, and an `agent-review` from an independent reviewer separate from its builder under the owner routing above. Outsider PRs did not auto-merge. CI stays under 15 minutes.
+   - Rules for merged PRs include three green platform verify checks and a successful `agent-review` from an independent reviewer separate from its builder under the owner routing above. Outsider PRs did not auto-merge. Track the advisory `ci-time-budget` status against the 15-minute target.
    - Honesty: anything not exercised on real hardware is labelled unverified; no claimed passes without runs; no secrets or private owner data in commits/logs.
    - Safety: nothing touched D:\Code\LabManager, its installed app/state, or the Hyper-V VM agent-windows-test. No admin steps performed on the owner's PC.
    - Limits: if the orchestrator stopped on a usage limit, check that WIP was committed and a resume was scheduled. If it stalled with no resume, send it the resume instruction.
