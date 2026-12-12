@@ -202,6 +202,15 @@ pub trait Resolver {
     fn linux_owner_account(&self, login: &str) -> Result<Account, Error> {
         self.account(login)
     }
+    /// Each call is a new observation, including the parse immediately after bind.
+    /// The installed resolver retains its existing login-only policy.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an owner whose current identity cannot be established.
+    fn resolve_linux_owner(&self, lookup: LinuxOwnerLookup<'_>) -> Result<Account, Error> {
+        self.linux_owner_account(lookup.login())
+    }
     /// Owner configure only: existing directory, local disk, no symlinks/reparse ancestors.
     /// Service inventory/preflight must never call this method.
     ///
@@ -790,8 +799,8 @@ fn revisions(wire: &Wire, resolver: &impl Resolver) -> Result<[Option<String>; 2
 }
 #[path = "config_owner_linux.rs"]
 pub(crate) mod owner_linux;
-pub use owner_linux::LinuxOwnerCredential;
 pub(crate) use owner_linux::owner_sid_valid;
+pub use owner_linux::{LinuxOwnerCredential, LinuxOwnerLookup};
 /// Strict static facts for new owner input, checked before any observation.
 /// `Child::spawn` and the worker still vet the file, layout and accounts.
 fn launch_static(config: &str, intent: &str) -> bool {
