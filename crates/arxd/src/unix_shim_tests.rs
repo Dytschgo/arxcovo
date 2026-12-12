@@ -1,16 +1,10 @@
 // Included only inside the Unix unit-test module. Hooks change only in a child.
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd};
 
 fn has_cloexec(fd: BorrowedFd<'_>) -> bool {
-    // SAFETY: `fd` remains live through `F_GETFD`, which only reads its descriptor flags.
-    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
-    assert_ne!(
-        flags,
-        -1,
-        "F_GETFD failed ({})",
-        std::io::Error::last_os_error()
-    );
-    flags & libc::FD_CLOEXEC != 0
+    rustix::io::fcntl_getfd(fd)
+        .expect("F_GETFD failed")
+        .contains(rustix::io::FdFlags::CLOEXEC)
 }
 
 #[test]
@@ -24,8 +18,7 @@ fn s7_panic_fixture() {
 
 #[test]
 fn s7_silent_hook_subprocess() {
-    // SAFETY: `geteuid` reads the calling process identity without pointer arguments.
-    if unsafe { libc::geteuid() } == 0 {
+    if rustix::process::geteuid().as_raw() == 0 {
         return;
     }
     for backtrace in [None, Some("1"), Some("full")] {

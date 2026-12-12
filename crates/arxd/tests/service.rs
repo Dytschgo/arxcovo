@@ -53,7 +53,7 @@ async fn service_run_requires_exact_arguments() {
 async fn service_entry_refuses_unmanaged_or_unprivileged_startup() {
     #[cfg(unix)]
     assert_ne!(
-        unsafe { libc::geteuid() },
+        rustix::process::geteuid().as_raw(),
         0,
         "this fixture must run unprivileged"
     );

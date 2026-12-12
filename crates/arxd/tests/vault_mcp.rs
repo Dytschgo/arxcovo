@@ -300,8 +300,7 @@ async fn journey(sentinel: &str) {
     #[cfg(unix)]
     let endpoint = Endpoint {
         address: dir.path().join("v.sock").to_str().unwrap().into(),
-        // SAFETY: geteuid takes no arguments and cannot invalidate Rust state.
-        client_identity: unsafe { libc::geteuid() }.to_string(),
+        client_identity: rustix::process::geteuid().as_raw().to_string(),
     };
     let credentials = [
         (hex::encode(rand::random::<[u8; 32]>()), "first"),

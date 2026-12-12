@@ -6,8 +6,7 @@ fn c14_target_authorized_build_and_lost_reply() {
     assert_eq!(std::env::var("ARX_C14_HOSTED").as_deref(), Ok("1"));
     let root = std::path::PathBuf::from(std::env::var_os("ARX_C14_ROOT").expect("hosted root"));
     assert_eq!(root.parent(), Some(std::path::Path::new("/var/lib")));
-    // SAFETY: checking the staged harness identity has no side effects.
-    assert_eq!(unsafe { libc::geteuid() }, 0);
+    assert_eq!(rustix::process::geteuid().as_raw(), 0);
     use std::io::{Read, Write};
 
     // The launcher owns every campaign process and reports success only after
