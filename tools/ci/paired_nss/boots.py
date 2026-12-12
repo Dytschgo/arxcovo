@@ -360,7 +360,13 @@ class _Binding:
     pin: bytes
 
 
-def _exchange(stream, prior, transport):
+def _exchange(stream, prior, deadline):
+    """Socket-only entry used by the Rust guest-channel integration test."""
+    stream.setblocking(False)
+    return _exchange_with_transport(stream, prior, _Transport(deadline))
+
+
+def _exchange_with_transport(stream, prior, transport):
     _require(transport.read(stream, len(READY), "READY") == READY, "ready")
     transport.step = "challenge-send"
     nonce = os.urandom(32)
@@ -404,7 +410,7 @@ def _boot(inputs, source, prior, deadline, transport):
                 guest.close()
                 transport.pipe = proc.stdout
                 os.set_blocking(proc.stdout.fileno(), False)
-                result = _exchange(host, prior, transport)
+                result = _exchange_with_transport(host, prior, transport)
                 transport.wait(proc)
                 return result
             finally:

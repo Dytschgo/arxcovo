@@ -70,6 +70,38 @@ def ready(read, write, errors, timeout):
     return read, write, []
 
 
+class DeadlineExchange(unittest.TestCase):
+    def test_rust_caller_transfers_the_binding_under_one_deadline(self):
+        end = time.monotonic_ns() + 5_000_000_000
+        prior = None
+        for wire, nonce, request in (
+            (FIRST, A, b"A" + A),
+            (SECOND, B, b"B" + B + PIN + SIZE + BINDING),
+        ):
+            host, peer = boots.socket.socketpair()
+            with host, peer:
+                peer.settimeout(2)
+                peer.sendall(wire)
+                peer.shutdown(boots.socket.SHUT_WR)
+                with patch.object(boots.os, "urandom", return_value=nonce):
+                    prior = boots._exchange(host, prior, end)
+                self.assertFalse(host.getblocking())
+                self.assertEqual(prior.pin, PIN)
+                host.close()
+                with peer.makefile("rb") as response:
+                    self.assertEqual(response.read(), request + boots.ACK)
+
+    def test_expired_rust_deadline_stops_before_challenge(self):
+        host, peer = boots.socket.socketpair()
+        with host, peer:
+            peer.sendall(READY)
+            with self.assertRaises(TimeoutError):
+                boots._exchange(host, None, time.monotonic_ns())
+            peer.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                peer.recv(1)
+
+
 class Protocol(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(boots.select, "select", side_effect=ready))
@@ -77,7 +109,7 @@ class Protocol(unittest.TestCase):
 
     def exchange(self, wire, prior=None):
         with patch.object(boots.os, "urandom", return_value=A if prior is None else B):
-            return boots._exchange(Stream(wire), prior, self.transport)
+            return boots._exchange_with_transport(Stream(wire), prior, self.transport)
 
     def test_corrupt_control_or_unbounded_length_never_yields_prior(self):
         for wire in (
@@ -105,7 +137,7 @@ class Protocol(unittest.TestCase):
         for prior in (boots._Binding(BINDING, bytes(32)), boots._Binding(BINDING + b" ", PIN)):
             stream = Stream(SECOND)
             with self.assertRaises(boots.BootError):
-                boots._exchange(stream, prior, self.transport)
+                boots._exchange_with_transport(stream, prior, self.transport)
             self.assertFalse(stream.sent)
 
     def test_short_nonblocking_writes_preserve_the_exact_request_and_ack(self):
@@ -118,7 +150,7 @@ class Protocol(unittest.TestCase):
 
         stream.send = send
         with patch.object(boots.os, "urandom", return_value=A):
-            self.assertEqual(boots._exchange(stream, None, self.transport).pin, PIN)
+            self.assertEqual(boots._exchange_with_transport(stream, None, self.transport).pin, PIN)
         self.assertEqual(written, b"A" + A + boots.ACK)
 
     def test_refusal_identifies_exact_wire_step(self):
@@ -170,7 +202,7 @@ class Console(unittest.TestCase):
                 peer.sendall(READY[:1])
                 peer.close()
                 with self.assertRaisesRegex(boots.BootError, "truncated"):
-                    boots._exchange(host, None, transport)
+                    boots._exchange_with_transport(host, None, transport)
                 self.assertEqual(transport.step, "READY")
                 self.assertEqual(transport.console.events, {"serial", "panic"})
 
