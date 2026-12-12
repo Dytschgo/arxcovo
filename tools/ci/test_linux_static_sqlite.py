@@ -26,7 +26,7 @@ class WorkflowContract(unittest.TestCase):
                          ["pull_request", "push", "workflow_dispatch"])
         for prefix in ("branches: [main]", ".github/workflows/linux-static-sqlite.yml",
                        "tools/ci/linux-static-sqlite.py", "scripts/run-static-sqlite.py",
-                       "crates/arxd/src/static_sqlite_tests.rs"):
+                       "crates/arxd/src/store/static_sqlite_tests.rs"):
             self.assertEqual(triggers.count(prefix), 2)
         self.assertIn("\npermissions:\n  contents: read\n", WORKFLOW)
         job = WORKFLOW.split("\njobs:\n", 1)[1].split("\n    steps:", 1)[0]

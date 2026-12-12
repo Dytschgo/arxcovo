@@ -7,14 +7,14 @@ on:
       - .github/workflows/linux-static-sqlite.yml
       - tools/ci/linux-static-sqlite.py
       - scripts/run-static-sqlite.py
-      - crates/arxd/src/static_sqlite_tests.rs
+      - crates/arxd/src/store/static_sqlite_tests.rs
   push:
     branches: [main]
     paths:
       - .github/workflows/linux-static-sqlite.yml
       - tools/ci/linux-static-sqlite.py
       - scripts/run-static-sqlite.py
-      - crates/arxd/src/static_sqlite_tests.rs
+      - crates/arxd/src/store/static_sqlite_tests.rs
   workflow_dispatch:
 
 permissions:

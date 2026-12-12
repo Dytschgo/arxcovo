@@ -22,7 +22,7 @@ BUILD = ["--package", "arxd", "--release", "--target", TARGET, "--message-format
 SYMBOLS = {"sqlite3_arxcovo_bound_abi_v1", "sqlite3_arxcovo_qualify_main_v1"}
 RUSQLITE_FEATURES = ["backup", "bundled", "modern_sqlite"]
 MIGRATION = "store::account_choice_tests::v3_rebuild_preserves_every_populated_column_and_canonical_index"
-EXTENSION_REFUSAL = "static_sqlite_tests::c_extension_loader_refuses_without_opening_either_filename"
+EXTENSION_REFUSAL = "store::static_sqlite_tests::c_extension_loader_refuses_without_opening_either_filename"
 SERVICE_RUN = "service::owner_cli::tests::installed_argv_is_platform_exact_before_runtime"
 STOP_CLEANUP = ("service::application::tests::local_intake::ordinary_restart::"
                 "post_stop_checks_live_bound_and_inventory_before_cleanup_including_admin")
