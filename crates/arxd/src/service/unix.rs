@@ -109,7 +109,8 @@ pub fn run() -> ExitCode {
         #[cfg(not(test))]
         let start = with_entry(bootstrap::Kernel);
 
-        start()
+        let _refused = start;
+        ExitCode::Permissions
     }
     #[cfg(not(target_os = "linux"))]
     {
