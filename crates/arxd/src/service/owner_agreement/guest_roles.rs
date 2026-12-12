@@ -15,6 +15,8 @@ use native_transport::{Monotonic, NativeKernel, Pidfd};
 use owner_paths::OwnerResolver;
 use provider::{LOGIN, Live, Scope, Witness};
 
+#[path = "guest_channel.rs"]
+pub mod channel;
 #[path = "guest_provider.rs"]
 pub mod provider;
 
