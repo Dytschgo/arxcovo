@@ -46,7 +46,7 @@ def artifact(path):
         "manifest_path": PACKAGE["manifest_path"], "fresh": False,
         "target": {"name": "arxd", "kind": ["lib"],
                    "src_path": str(role.ROOT / "crates/arxd/src/lib.rs")},
-        "profile": {"test": True}, "filenames": [str(path)], "executable": str(path),
+        "profile": {"test": True, "opt_level": "0"}, "filenames": [str(path)], "executable": str(path),
     }
 
 
@@ -60,7 +60,9 @@ class Identity(unittest.TestCase):
             good = artifact(image)
             self.assertEqual(role._artifact(METADATA, [good, DONE], directory), image)
             for change in ({"fresh": True}, {"package_id": "other"}, {"manifest_path": "other"},
-                           {"profile": {"test": False}}, {"filenames": ["other"]},
+                           {"profile": {"test": False, "opt_level": "0"}},
+                           {"profile": {"test": True, "opt_level": "z"}},
+                           {"profile": {"test": True}}, {"filenames": ["other"]},
                            {"target": dict(good["target"], kind=["bin"])},
                            {"target": dict(good["target"], src_path="other")},
                            artifact(image.parent / "arxd"), artifact(image.parent / "../other")):
@@ -200,6 +202,10 @@ class Job(unittest.TestCase):
             self.assertIn("--offline", args)
             if args[1] == "test":
                 builds.append((args[args.index("--target") + 1], env))
+                self.assertEqual([a for a in args[1:] if a.startswith("profile.test.package.")], [
+                    "profile.test.package.arxd.opt-level=0",
+                    'profile.test.package."sha2@0.10.9".opt-level=3',
+                ])
                 self.assertTrue({"--no-run", "--lib", "--package", "arxd", "--message-format=json",
                                  "profile.test.debug=0", 'profile.test.strip="symbols"'} <= set(args))
         self.assertEqual([t for t, _ in builds], [MUSL, GNU])

@@ -441,7 +441,7 @@ impl Enrollment {
         let service = unit(&base, "lookup")?;
         let observer = unit(&base, "observer")?;
         // Match the per-executable ceiling in paired_nss/base_stage.py.
-        const ROLE_BYTES: u64 = 128 << 20;
+        const ROLE_BYTES: u64 = 256 << 20;
         let musl = base.digest("usr/libexec/arxcovo/candidate", ROLE_BYTES, true, until)?;
         let gnu = base.digest("usr/libexec/arxcovo/gnu", ROLE_BYTES, true, until)?;
         require(musl != gnu)?;

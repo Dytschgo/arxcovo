@@ -109,7 +109,8 @@ def _artifact(metadata, messages, target_dir):
     stock.require(artifact["package_id"] == package["id"] and artifact["manifest_path"] == str(manifest)
                   and target["name"] == "arxd" and target["kind"] == ["lib"]
                   and target["src_path"] == str(manifest.parent / "src/lib.rs")
-                  and artifact["profile"]["test"] is True and artifact["fresh"] is False
+                  and artifact["profile"]["test"] is True and artifact["profile"].get("opt_level") == "0"
+                  and artifact["fresh"] is False
                   and artifact["filenames"] == [executable])
     path = Path(executable)
     stock.require(path.parent == target_dir / "debug/deps"
@@ -165,13 +166,15 @@ def _build(work, cargo, env, name, target, limit, deadline):
     build_env = env.copy()
     if target == stock.TARGET:
         build_env["CC_" + target.replace("-", "_")] = str(work / "bin/musl-gcc")
-    # Share host proc macros across targets. Keep dependencies at test speed,
-    # optimize only the large libtest for size and omit symbols in both ELFs.
+    # Reuse host proc macros. Size-optimizing the entire arxd test suite
+    # twice exhausted the shared budget. Keep fast test codegen for arxd
+    # and optimize the hash implementation used for guest image enrollment.
     output = _cargo_json([
         cargo, "test", "--locked", "--offline", "--no-run", "--lib", "--package", "arxd",
         "--target", target, "--message-format=json", "--config", "profile.test.debug=0",
         "--config", "profile.test.incremental=false", "--config", 'profile.test.strip="symbols"',
-        "--config", 'profile.test.package.arxd.opt-level="z"',
+        "--config", "profile.test.package.arxd.opt-level=0",
+        "--config", 'profile.test.package."sha2@0.10.9".opt-level=3',
     ], messages, build_env, deadline)
     stock.run([*CHECK, "--metadata", metadata, "--build-messages", messages], env, ROOT, deadline)
     path = _artifact(json.loads(packages), [json.loads(row) for row in output.splitlines()],
