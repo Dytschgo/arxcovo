@@ -557,12 +557,15 @@ fn execute(executable: &OwnedFd, settings: &Settings) -> &'static str {
                 }
             }
             if good {
-                libc::execveat(
-                    executable.as_raw_fd(),
-                    c"".as_ptr(),
-                    argv.as_ptr().cast(),
-                    env.as_ptr().cast(),
-                    libc::AT_EMPTY_PATH,
+                // Musl's syscall wrapper reads six words even though execveat uses five.
+                libc::syscall(
+                    libc::SYS_execveat,
+                    executable.as_raw_fd() as libc::c_long,
+                    c"".as_ptr() as libc::c_long,
+                    argv.as_ptr() as libc::c_long,
+                    env.as_ptr() as libc::c_long,
+                    libc::AT_EMPTY_PATH as libc::c_long,
+                    0 as libc::c_long,
                 );
             }
             libc::write(write.as_raw_fd(), b"E".as_ptr().cast(), 1);

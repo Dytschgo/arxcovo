@@ -72,6 +72,7 @@ mod tests {
         let production = source.split("#[cfg(test)]\nmod tests").next().unwrap();
         for forbidden in [
             "Command::",
+            "libc::execveat(",
             "execvp(",
             "execv(",
             "posix_spawn",
@@ -81,7 +82,8 @@ mod tests {
         ] {
             assert!(!production.contains(forbidden), "fixed execution boundary");
         }
-        assert!(production.contains("libc::execveat("));
+        assert_eq!(production.matches("libc::syscall(").count(), 1);
+        assert!(production.contains("libc::SYS_execveat"));
         assert!(production.contains("libc::AT_EMPTY_PATH"));
     }
 }

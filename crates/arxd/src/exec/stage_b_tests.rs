@@ -679,12 +679,37 @@ fn e4_source_allowed(source: &str) -> bool {
     if let Some(i) = t.windows(boundary.len()).position(|w| w == boundary) {
         t.truncate(i);
     }
+    // Permit exactly one descriptor-bound syscall after successful child setup.
+    let bound_exec = tokens(
+        r#"if good {
+            libc::syscall(
+                libc::SYS_execveat,
+                executable.as_raw_fd() as libc::c_long,
+                c"".as_ptr() as libc::c_long,
+                argv.as_ptr() as libc::c_long,
+                env.as_ptr() as libc::c_long,
+                libc::AT_EMPTY_PATH as libc::c_long,
+                0 as libc::c_long,
+            );
+        }"#,
+    );
+    let hits: Vec<_> = t
+        .windows(bound_exec.len())
+        .enumerate()
+        .filter_map(|(i, w)| (w == bound_exec).then_some(i))
+        .collect();
+    let [site] = hits[..] else {
+        return false;
+    };
+    t.drain(site..site + bound_exec.len());
+
     !t.iter().any(|v| {
         [
             "Command",
             "execv",
             "execvp",
             "execve",
+            "execveat",
             "fexecve",
             "posix_spawn",
             "posix_spawnp",
@@ -704,15 +729,17 @@ fn e4_source_allowed(source: &str) -> bool {
 }
 #[test]
 fn s13_e4_tokenized_source_and_bypass_controls() {
-    assert!(
-        e4_source_allowed(include_str!("../unix_shim_rights_linux.rs")),
-        "E4 fixed execution boundary"
-    );
+    let source = include_str!("../unix_shim_rights_linux.rs");
+    assert!(e4_source_allowed(source), "E4 fixed execution boundary");
     for mutant in [
         "Command::new(p)",
         "std::process::Command::<T>::new(p)",
         "execve(p,a,e)",
         "libc::syscall(libc::SYS_execve,p)",
+        "libc::syscall(libc::SYS_getpid)",
+        "libc::syscall(libc::SYS_execveat,fd,p,a,e,0)",
+        r#"libc::execveat(fd,c"".as_ptr(),a,e,libc::AT_EMPTY_PATH)"#,
+        "use libc::syscall as invoke;",
         "use std::env::var_os as lookup;",
         "env!(\"PATH\")",
         "panic!(\"{p}\")",
@@ -720,7 +747,27 @@ fn s13_e4_tokenized_source_and_bypass_controls() {
         "r.r#unwrap()",
         "use std::eprintln as say;",
     ] {
-        assert!(!e4_source_allowed(mutant), "E4 bypass rejected");
+        assert!(
+            !e4_source_allowed(&format!("{mutant}\n{source}")),
+            "E4 bypass rejected: {mutant}"
+        );
+    }
+    assert!(!e4_source_allowed(&format!("{source}\n{source}")));
+
+    for (old, new) in [
+        ("if good {", "if true {"),
+        ("libc::syscall(", "libc::execveat("),
+        ("libc::SYS_execveat", "libc::SYS_execve"),
+        ("executable.as_raw_fd() as", "null.as_raw_fd() as"),
+        (r#"c"".as_ptr() as"#, r#"c"sudo".as_ptr() as"#),
+        ("argv.as_ptr() as", "env.as_ptr() as"),
+        ("env.as_ptr() as", "argv.as_ptr() as"),
+        ("libc::AT_EMPTY_PATH as", "0 as"),
+        ("0 as libc::c_long,", "1 as libc::c_long,"),
+    ] {
+        let mutant = source.replacen(old, new, 1);
+        assert_ne!(mutant, source, "E4 mutation must apply: {old}");
+        assert!(!e4_source_allowed(&mutant), "E4 mutation rejected: {old}");
     }
 }
 
