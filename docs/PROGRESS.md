@@ -1,3 +1,27 @@
+## Docs Batch 55 — main `010da6fa` (2026-12-12)
+
+[PR #913](https://github.com/Dytschgo/arxcovo/pull/913) merged at `010da6fa9c885acb88a24ba6eb5043f5de5c1b29`. The static SQLite checks passed on main. The account tests now cover blocked lookups and loss of independent observations. Paired live NSS qualification and first-instruction environment validation remain open. The installed Linux path and first Sentinel VM boot (LH-07/08) remain **unverified on real hardware**.
+
+### Merged work and hosted execution
+
+Each PR passed three platform verifications and `agent-review`. The Ubuntu GNU counts include each passing test once across 30 listed binaries, with 43 skips per run. The separate C14 probe remains quarantined after an invalid broker checkpoint with cleanup unconfirmed.
+
+| PR and merge | Codex builder / independent PASS | GNU Ubuntu passes | Evidence |
+| --- | --- | ---: | --- |
+| [#909](https://github.com/Dytschgo/arxcovo/pull/909) · `300c8b8a` | Luna + Astra / Sol | [3,680](https://github.com/Dytschgo/arxcovo/actions/runs/48964109591/job/150599844296) | Batch 54 recorded the static build and account transport results. |
+| [#911](https://github.com/Dytschgo/arxcovo/pull/911) · `7359e0dc` | Astra / Astra | [3,685](https://github.com/Dytschgo/arxcovo/actions/runs/48966938512/job/150608755915) | All 86 agreement cases passed, including five covering binding, revalidation and preflight. |
+| [#912](https://github.com/Dytschgo/arxcovo/pull/912) · `3858c717` | Astra / Astra | [3,691](https://github.com/Dytschgo/arxcovo/actions/runs/48970062409/job/150618594602) | Six new guest role and provider tests brought agreement coverage to 92 cases. |
+| [#910](https://github.com/Dytschgo/arxcovo/pull/910) · `f8d237a0` | Sol + Astra / Astra | [3,691](https://github.com/Dytschgo/arxcovo/actions/runs/48972543879/job/150626439531) | A fresh Sol builder used the standing exception to handle blank GNU `nm` size fields for zero-sized symbols. Three regressions cover parsing and exact branch targets. |
+| [#913](https://github.com/Dytschgo/arxcovo/pull/913) · `010da6fa` | Astra / Astra | [3,706](https://github.com/Dytschgo/arxcovo/actions/runs/48974220183/job/150631875515) | All 107 agreement tests passed, including 15 new monitor and observer cases. Five native subprocess exchanges completed. Oversized and truncated requests both stopped before dispatch. |
+
+All agents used the default tier. Astra was GPT-6.3-Astra high, including coordination and integration. Sol was GPT-6.2-Sol high and Luna was GPT-6-Luna medium. Each independent review ran separately from the builder.
+
+### ADR 0101 qualification
+
+On main `f8d237a0`, the [static musl job](https://github.com/Dytschgo/arxcovo/actions/runs/48973912794/job/150630804070) finished in 532.813 seconds of the 780-second budget. The daemon and test harness passed the static PIE and linked loader checks with matching SQLite archive hashes. The three cluster suites passed 29, 17 and 17 tests, including both recovery parents. Only their two crash-child fixtures were ignored at top level. Four more cases passed for the Activity v3 migration, SQL and C extension refusal before opening either filename, packaged service arguments and post-stop cleanup.
+
+The [paired NSS proof](adr/0101-limited-root-service-handshake.md#paired-nss-proof) still needs live PID 1 authentication, immutable guest inputs and the exact binding carried between two boots. The observer fixtures used synthetic records. Neither privileged entry nor installed service behavior has been qualified.
+
 ## Docs Batch 54 — main `7de97cea` (2026-12-12)
 
 [PR #907](https://github.com/Dytschgo/arxcovo/pull/907) merged at `7de97ceaa77268637fb63d8157b39a849f6643b8`. Ubuntu completed all five native account exchanges. The static SQLite command also passed on main. The installed Linux path and first Sentinel VM boot (LH-07/08) remain **unverified on real hardware**.
