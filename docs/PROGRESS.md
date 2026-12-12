@@ -1,3 +1,29 @@
+## Docs Batch 53 — main `2297c021` (2026-12-12)
+
+[PR #902](https://github.com/Dytschgo/arxcovo/pull/902) merged at `2297c021c39d09e6bd7d60fc46d5a3a5f87b7658`. The Linux account tests now check that a lost peer or changed account file invalidates a pending comparison. The musl daemon compiles under the locked release check. The installed Linux path and first Sentinel VM boot (LH-07/08) remain **unverified on real hardware**.
+
+### Merged work and hosted execution
+
+All five merges passed the three platform verifications and `agent-review`. Each Ubuntu run below covered 30 binaries and skipped 43 tests. Counts include each passing test once, even when the log repeats ordinal 456. The separately quarantined C14 probe still reported an invalid broker checkpoint and unconfirmed cleanup.
+
+| PR and merge | Codex work | Ubuntu passes | Evidence |
+| --- | --- | ---: | --- |
+| [#895](https://github.com/Dytschgo/arxcovo/pull/895) · `1490714e` | `gpt-6-luna` medium draft, `gpt-6.3-astra` high integration | [3,595](https://github.com/Dytschgo/arxcovo/actions/runs/48926082096/job/150476788921) | Batch 52 synchronized with the account lookup decision in ADR 0101. |
+| [#897](https://github.com/Dytschgo/arxcovo/pull/897) · `df2765d0` | `gpt-6.3-astra` high | [3,641](https://github.com/Dytschgo/arxcovo/actions/runs/48930405808/job/150491009183) | 46 agreement tests and nine native service tests passed. Sharing the existing Linux libc calls brought the [unsafe block count](https://github.com/Dytschgo/arxcovo/actions/runs/48930405775/job/150491089213) from 743 to 739. |
+| [#898](https://github.com/Dytschgo/arxcovo/pull/898) · `6cfe0e46` | `gpt-6.3-astra` high | [3,657](https://github.com/Dytschgo/arxcovo/actions/runs/48933061942/job/150499768467) | 62 agreement tests passed, including ten codec and six exchange cases. |
+| [#901](https://github.com/Dytschgo/arxcovo/pull/901) · `e5f4ba8b` | `gpt-6.2-sol` high | [3,657](https://github.com/Dytschgo/arxcovo/actions/runs/48942882901/job/150531807015) | The Linux rights probe keeps execution bound to the held descriptor. [E4](https://github.com/Dytschgo/arxcovo/actions/runs/48942882928/job/150531806377) passed six baselines and caught all 11 mutations. |
+| [#902](https://github.com/Dytschgo/arxcovo/pull/902) · `2297c021` | `gpt-6.3-astra` high | [3,662](https://github.com/Dytschgo/arxcovo/actions/runs/48946086558/job/150542129671) | 67 agreement tests passed, including all 11 exchange cases. A valid alternate primary GID reached comparison at binding, revalidation and preflight. |
+
+Independent Codex `gpt-6.2-sol` high reviews returned PASS for all five PRs. Independent Codex `gpt-6.3-astra` high security reviews also returned PASS for the four code PRs. The merged trees matched the reviewed heads. The account fixtures use synthetic inputs. They give no live NSS or installed-service credit.
+
+### Static Linux qualification
+
+Both cold diagnostics closed unmerged with zero SQLite runtime tests. [#899](https://github.com/Dytschgo/arxcovo/pull/899) stopped during the [daemon build](https://github.com/Dytschgo/arxcovo/actions/runs/48938579983/job/150517778056). [#900](https://github.com/Dytschgo/arxcovo/pull/900) retained the [compiler error](https://github.com/Dytschgo/arxcovo/actions/runs/48940735845/job/150524800880) `E0425` with the same 33 input digests. A local locked musl check identified the missing `libc::execveat` declaration. After #901 switched the shared Linux call to `SYS_execveat`, the local release-mode daemon check passed. That check stopped before linking. The hosted results above exercised GNU Linux.
+
+Codex `gpt-6.3-astra` high coordinated both diagnostics and the offline SQLite work. The disabled driver and staging suite passed 90 synthetic tests, including nine musl helper checks. A source audit traced the ordinary store open before `READY`. The threading check can trigger SQLite registration before `sqlite3_open_v2`. The audit found no direct product SQLite call in the separate `service stop-cleanup` command. Both command paths still require verification in the linked daemon.
+
+[ADR 0101](adr/0101-limited-root-service-handshake.md) keeps D2-1 at `0xc1` with stock TEST closed. First prove the actual static SQLite build, storage behavior and exclusion of mutable extension code, and complete both software-emulated boots with genuine host account agreement and disagreement. Then verify first-instruction environment checks for both static executables. All three proofs gate the remaining D2-2 implementation.
+
 ## Docs Batch 52 — main `26cb9278` (2026-12-12)
 
 The latest merge is [#896](https://github.com/Dytschgo/arxcovo/pull/896) at `26cb927826d7776d6e0e6660c1f13c2ccde8c490`. The [ADR 0101 amendment](adr/0101-limited-root-service-handshake.md) permits only the resolver work needed to prove host account agreement. All three proofs still gate the rest of D2-2. Installed Linux qualification and the first Sentinel VM boot (LH-07/08) remain open.
