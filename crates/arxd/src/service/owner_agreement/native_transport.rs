@@ -108,6 +108,7 @@ pub(super) fn ready(
     }
 }
 
+#[derive(Clone)]
 pub(in super::super) struct Pidfd(Arc<OwnedFd>);
 
 impl AsFd for Pidfd {

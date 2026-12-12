@@ -1,6 +1,6 @@
 //! Narrow D-Bus v1 profile for the pinned little-endian guest. Exactly one
 //! outstanding method. No extensible type decoder, dispatch or signal loop.
-use super::{Missing, Observation};
+use super::{Id, Missing, Observation};
 
 pub(super) const DRIVER: &str = "org.freedesktop.DBus";
 pub(super) const DRIVER_PATH: &str = "/org/freedesktop/DBus";
@@ -129,6 +129,70 @@ pub(super) fn single_string(mut bytes: &[u8]) -> Observation<&str> {
     let name = text(&mut bytes, false)?;
     require(bytes.is_empty())?;
     Ok(name)
+}
+
+pub(super) fn bus_id(body: &[u8]) -> Observation<Id> {
+    let value = single_string(body)?;
+    let mut id = [0; 16];
+    hex::decode_to_slice(value, &mut id).map_err(|_| Missing)?;
+    require(id != [0; 16] && hex::encode(id) == value)?;
+    Ok(id)
+}
+
+// GetUnitByPIDFD returns osay. Only the invocation is discovered. The
+// canonical object and ID are fixed before the request leaves the process.
+pub(super) fn invocation(body: &[u8], object: &str, id: &str) -> Observation<Id> {
+    let mut prefix = Vec::new();
+    string(&mut prefix, object);
+    string(&mut prefix, id);
+    pad(&mut prefix, 4);
+    prefix.extend(16u32.to_le_bytes());
+    let value: Id = body
+        .strip_prefix(prefix.as_slice())
+        .ok_or(Missing)?
+        .try_into()
+        .map_err(|_| Missing)?;
+    require(value != [0; 16])?;
+    Ok(value)
+}
+
+// Properties.Get returns a single variant. Compare the complete body,
+// including the contained type, alignment and exact array extent.
+pub(super) fn variant_string(value: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    signature(&mut out, "s");
+    string(&mut out, value);
+    out
+}
+
+pub(super) fn variant_u32(value: u32) -> Vec<u8> {
+    let mut out = vec![1, b'u', 0, 0];
+    out.extend(value.to_le_bytes());
+    out
+}
+
+pub(super) fn variant_bool(value: bool) -> Vec<u8> {
+    let mut out = vec![1, b'b', 0, 0];
+    out.extend(u32::from(value).to_le_bytes());
+    out
+}
+
+fn array(kind: &str, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    signature(&mut out, kind);
+    out.extend((payload.len() as u32).to_le_bytes());
+    out.extend(payload);
+    out
+}
+
+pub(super) fn variant_id(id: Id) -> Vec<u8> {
+    array("ay", &id)
+}
+
+pub(super) fn variant_path(path: &str) -> Vec<u8> {
+    let mut payload = Vec::new();
+    string(&mut payload, path);
+    array("as", &payload)
 }
 
 pub(super) enum Expected<'a> {

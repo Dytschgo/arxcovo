@@ -44,7 +44,12 @@ else:
 # systemd's private RUNPATH. Include late loads for NSS, unwinding, mount,
 # ACL, seccomp and BPF. No package trees, account files, presets or hooks.
 LOCK_SHA256 = "4be302ebf7a783f4f92f2b51a99f78ff30daf9c3a8de83921079da776e3c8cea"
-_IMAGE_SIZE = 128 * 1024**2
+# The debug=0 GNU libtest measured 257,857,280 bytes on Sentinel.
+# Bound both test images independently and reserve space for the pinned OS.
+MAX_ROLE = 256 * 1024**2
+MAX_PAIR = 2 * MAX_ROLE
+_IMAGE_SIZE = MAX_PAIR + 64 * 1024**2
+_INERT_SIZE = 128 * 1024**2
 _UUID = "2078511e-344c-4b38-98fb-10adf46bd8b4"
 _UNITS = "etc/systemd/system/"
 _BIN = "usr/libexec/arxcovo/"
@@ -121,6 +126,11 @@ def _packages(work, deadline):
     return result
 
 
+def _role_size(total, length):
+    _require(0 < length <= MAX_ROLE and total + length <= MAX_PAIR)
+    return total + length
+
+
 def _roles(roles):
     _require(type(roles) is dict and 0 < len(roles) <= 64)
     entries = {}
@@ -129,8 +139,7 @@ def _roles(roles):
     for name, data in roles.items():
         _require(type(name) is str and type(data) is bytes and data)
         if re.fullmatch(_BIN + r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", name):
-            total += len(data)
-            _require(total <= 80 * 1024**2)
+            total = _role_size(total, len(data))
         else:
             _require(re.fullmatch(_UNITS + r"arx(?:covo)?-[a-zA-Z0-9_-]{1,48}\.(service|socket)", name)
                      and len(data) <= 65536 and b"\0" not in data)
@@ -201,7 +210,7 @@ def _root_tar(stream, packages, roles, deadline):
                 archive.addfile(member, io.BytesIO(entries[name]))
 
 
-def _format(work, tool, source, deadline):
+def _format(work, tool, source, deadline, image_size):
     config = work / "mke2fs.conf"
     with account_images._private(config) as f:
         f.write(b"[defaults]\n\tbase_features = sparse_super,large_file,filetype\n"
@@ -212,7 +221,7 @@ def _format(work, tool, source, deadline):
     }
     image = work / "base.ext4"
     with account_images._private(image) as f:
-        f.truncate(_IMAGE_SIZE)
+        f.truncate(image_size)
         subprocess.run(
             [str(tool), "-q", "-F", "-t", "ext4", "-b", "4096", "-I", "256",
              "-m", "0", "-N", "1024", "-U", _UUID, "-O", "extent,filetype,^has_journal",
@@ -224,13 +233,13 @@ def _format(work, tool, source, deadline):
         runtime._left(deadline)
         info = os.fstat(f.fileno())
         _require(os.path.samestat(info, image.lstat()) and info.st_nlink == 1
-                 and info.st_size == _IMAGE_SIZE and not info.st_mode & 0o077)
+                 and info.st_size == image_size and not info.st_mode & 0o077)
         f.seek(0)
-        data = f.read(_IMAGE_SIZE + 1)
+        data = f.read(image_size + 1)
     sb = data[1024:2048]
-    _require(len(data) == _IMAGE_SIZE and sb[56:60] == b"\x53\xef\x01\x00"
+    _require(len(data) == image_size and sb[56:60] == b"\x53\xef\x01\x00"
              and sb[104:120] == uuid.UUID(_UUID).bytes
-             and struct.unpack_from("<I", sb, 4)[0] == _IMAGE_SIZE // 4096
+             and struct.unpack_from("<I", sb, 4)[0] == image_size // 4096
              and struct.unpack_from("<I", sb, 24)[0] == 2
              and not sb[92] & 4 and sb[96] & 0x40 and not sb[96] & 4)
     return data
@@ -257,6 +266,7 @@ def _build(job, mke2fs, entries, deadline_ns):
         source = work / "root.tar"
         with account_images._private(source) as stream:
             _root_tar(stream, packages, entries, deadline_ns)
-        result = _format(work, mke2fs, source, deadline_ns)
+        size = _INERT_SIZE if entries is _INPUT_ONLY else _IMAGE_SIZE
+        result = _format(work, mke2fs, source, deadline_ns, size)
     runtime._left(deadline_ns)
     return result

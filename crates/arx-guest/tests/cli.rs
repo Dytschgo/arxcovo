@@ -404,8 +404,8 @@ fn backup_sqlite_helper_subcommand_refuses_bare_invocation_and_runs_isolated_cop
         .unwrap();
     let vol_dir_file = File::open(&vol_data).unwrap();
 
-    let uid = unsafe { libc::geteuid() };
-    let gid = unsafe { libc::getegid() };
+    let uid = rustix::process::geteuid().as_raw();
+    let gid = rustix::process::getegid().as_raw();
     let cfg = LinuxBackupHelperConfig {
         database: "app.sqlite3".to_owned(),
         dst_path: dst_path.to_str().unwrap().to_owned(),
