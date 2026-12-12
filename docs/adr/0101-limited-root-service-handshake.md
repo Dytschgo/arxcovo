@@ -6,7 +6,7 @@ M1 (launch inside the service unit). The owner rejected relaxed namespace equali
 M2 (privileged namespace join), M3 (removing the service sandbox) and M4. The P3 B2
 witness remains required. On the same date the owner approved S1, adding SETPCAP to
 the service bound solely for the B1 credential drop. S2 and S3 were rejected. The
-freeze exception is unchanged.
+freeze exception is unchanged. On 2026-12-12 the owner approved only [option A for D2-2 packaging](#owner-decision-2026-12-12-d2-2-packaging-option-a).
 
 ## Decision
 
@@ -273,8 +273,9 @@ In the host identity object keep `owner_uid`, `owner_gid`, the five exact roles 
 `service_unit: "arxd.service"`. Remove `actor_unit`. Require `actor_leaf: "actor/process"`,
 two fixed components beneath the manager's unit cgroup. Its sibling supervisor leaf is
 `supervisor`. Require `assets.b1_attestor` (the existing AssetPin shape) and
-`assets.launch_closure` (Hex<32> over the measured service/B1/actor images,
-interpreters, ordered dependencies, fixed argv and environment policy). Release still pins the actual arxd ELF. Never persist a
+`assets.launch_closure` (Hex<32> over the two static PIE images, including their linked
+initialization code, fixed role argv and environment policy). Match it to the ordinary
+pre-start pin. Release still pins the actual arxd ELF. Never persist a
 future pidfd, TID, inode guessed from another boot, or actor launch ID as stage authority.
 
 Change the generator, `stage.rs:57,127–139,200–229,447–498` and
@@ -316,12 +317,12 @@ The writer manager neither produces nor consumes launch evidence.
    peer credentials, socket-derived pidfds, boot, current service definition and invocation.
    The child requires the protected supervisor main process. The supervisor requires its
    original M1 child in the exact pinned leaf. Bind fresh challenges, the actor launch ID,
-   expected argv, trusted loader and independently enrolled release identities to those
+   expected argv, approved environment policy and independently enrolled release identities to those
    tasks. Compare both roles' actual self-image and four namespace handles. Refuse a
    duplicate registration, unexpected sender, wrong manifest, stale listener or extra fd.
 3. The attestor opens the fixed arxd ELF relative to protected directory handles without
-   symlink traversal. Require a regular root-controlled file, immutable contents and loader
-   dependencies, no set-ID bits or file capabilities, and exact release digest and inode.
+   symlink traversal. Require the enrolled static PIE, a regular root-controlled file with
+   immutable contents, no set-ID bits or file capabilities, and exact release digest and inode.
    Authenticate that held image to the supervisor. Recheck the named release against it.
 4. **Single-threaded credential transition.** First verify the exact B1 ceiling and the
    effective capabilities needed for each step. Set NNP, clear supplementary groups, then
@@ -351,7 +352,7 @@ in `packaging/linux/50-arxcovo-standard-rights.conf`:
 CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_SETPCAP
 ```
 
-SETPCAP is bit 8. The installed service bounding mask becomes `0x1c1` (449). Retain
+SETPCAP is bit 8. In D2-2 the installed service bounding mask becomes `0x1c1` (449). Retain
 NNP, the filesystem sandbox and the existing purposes of bits 0, 6 and 7. The **sole
 permitted use** of bit 8 is the fixed B1 launcher's irreversible reduction of the
 actor's capabilities before handover. The actor enters and runs with all five sets empty.
@@ -371,19 +372,51 @@ or a standard-service bound that differs from the installed release's exact mask
 Test upgrade and rollback between D2-1 and D2-2, including interruption followed
 by restart in each direction.
 
-**Before any D2-2 build.** This amendment moves the open problem to D2-2. No
-mechanism defined today can pin the loader and libraries of a dynamic glibc
-`arxd` before exec. Return a short options memo to the owner covering a static
-PIE, an immutable release tree, or another way to provide that pin. D2-2
-implementation must wait for the owner to choose the mechanism.
+##### Owner decision 2026-12-12 (D2-2 packaging, option A)
+
+**The reviewed amendment must land before any D2-2 build, including a proof build.**
+The owner approved fully static position-independent executables (PIEs) for the installed
+Linux standard service and B1 attestor. Qualify two self-contained x86-64 images. PID 1
+executes the enrolled `arxd` directly. The service executes the held B1 image, and B1
+executes that same release `arxd` by held descriptor as the installing owner. No entry uses a host
+dynamic loader. Embedded library fixes require rebuilding and requalifying the affected
+release. The libc and toolchain remain unproven.
+
+**First D2-2 work after merge.** Complete and record all three proofs before further implementation.
+
+1. Build the actual static daemon under the pinned bundled SQLite build contract. Preserve
+   its exact features, flag restrictions, bound-object identity, store behavior and failures
+   under [ADR 0035](0035-bound-sqlite-object-identity.md). Prove privileged entry cannot
+   load mutable SQLite extension code.
+2. Verify that the candidate agrees with the host name service on the installing account
+   by name and UID, primary group and memberships. Exercise a valid local login and a host
+   whose name service disagrees with its protected account files. Require refusal on divergence.
+3. Prove that protected manager inputs enforce the approved environment **before the first
+   instruction** of both `ExecStart` and `ExecStopPost`, including cold start, automatic
+   restart and manager reload. Check each allowed key, source, value syntax and bounds,
+   including applicable activation, descriptor-store and stop-result values. An unexpected
+   input must prevent that invocation. Clearing the environment after entry is too late.
+
+If any proof fails, stop D2-2 and send the evidence to the owner through oversight.
+Option B (an immutable glibc release tree) has no approval. Any fallback requires a new
+owner decision. Report a cold static build near or over 15 minutes on stock CI to oversight.
+This approval excludes paid or larger runners, changes to live privileges, admin and
+Sentinel operations, edits to frozen code and any wider scope.
 
 **D2-2.** Switch the installed standard service to exactly `0x1c1` only in the
-release that delivers all three controls together: the pre-start pin of the
-ordinary entry closure (loader, interpreter, libraries and initialization code,
-loader configuration and environment allowlist), validation of the initial
-securebits, and the inherited NNP seccomp filter specified under
-[Privileged interval and independent evidence](#privileged-interval-and-independent-evidence).
+release that delivers all three controls together. These are the pre-start pin of the
+ordinary entry closure (the measured static image, its linked initialization code and
+approved entry inputs), validation of zero initial securebits, and the inherited NNP
+seccomp filter specified under [Privileged interval and independent evidence](#privileged-interval-and-independent-evidence).
 TEST stays closed until B1 and all D2-3 checks pass.
+
+Enroll the exact images independently of the files they authenticate. Before PID 1 can
+execute a D2-2 start or post-stop command, protect the bytes and their names against
+replacement through any ancestor or writable alias. Bind both commands, unit/drop-ins,
+rights, ABI, argv and environment policy to that release. Complete the old post-stop with
+the old generation and retain it until its activations drain. Test interrupted upgrade and
+rollback in both directions. Resume only with a matched generation or refuse before exec.
+A private stage cannot supply ordinary startup protection.
 
 ##### Owner decision 2026-12-11 (unit ABI, option A)
 
@@ -463,7 +496,7 @@ of TEST staging; only the initial ordinary credential barrier gates ordinary sta
 ##### B1 lifetime and kernel limit
 
 - After the ordinary bootstrap handoff, B1 is the only child allowed to inherit P8.
-  At first root exec the kernel may already make P8 effective in the ELF interpreter,
+  At first root exec the kernel may already make P8 effective before B1 static initialization,
   even though E8 was cleared on the parent. Verify the inherited bound `0x1c1` and
   use effective SETPCAP solely for the approved drops. As the first
   step toward zero, drop CHOWN from the child's bound and clear it from permitted and
@@ -484,19 +517,19 @@ of TEST staging; only the initial ordinary credential barrier gates ordinary sta
 
 ##### Privileged interval and independent evidence
 
-The trusted interval begins at PID 1's exec of the supervisor, including its loader
-before Rust entry, and covers both bootstrap TIDs, the fixed child before exec, the
-**first root exec** of B1 (interpreter, dependency loading, constructors and entry),
-and the final held-fd exec into the verified zero-set actor. Pin both ELF identities
-(arxd and B1), contents, interpreters, complete library/initialization closures,
-protected ancestry and loader configuration against the enrolled release. Use fixed
-argv and an explicit environment allowlist at each exec. PID 1 supplies the validated
-service activation variables. B1 and the actor receive a constructed minimal environment;
-exclude loader injection/search variables, inherited tunables and caller-supplied
+The trusted interval begins at PID 1’s direct exec of the pinned supervisor, before
+static initialization and Rust entry. It covers both bootstrap TIDs, the fixed child
+before exec, B1’s **first root exec** including initialization, and the final held-fd
+exec into the verified zero-set actor. Inspect both final ELF files for the approved
+machine and PIE type, absent `PT_INTERP` and `DT_NEEDED`, and no external code lookup during privileged initialization.
+Account for linked startup objects, self-relocations, resolvers, constructors and runtime
+paths in the enrolled bytes. Use fixed argv and an explicit environment allowlist at
+each exec. PID 1 supplies the validated service activation variables. Construct a minimal
+environment for B1 and the actor. Exclude loader injection/search variables, inherited tunables and caller-supplied
 environment, paths, preloads or executable fds. Pin the ordinary service entry closure
 in the protected installed unit/release before PID 1 starts it. Later compare the
 stage's launch-closure pin to that installed pin. Ordinary startup does not depend
-on a preparation. A different loader or unapproved environment invalidates the profile.
+on a preparation. An external loader or unapproved environment invalidates the profile.
 
 The release must have an independently reviewed, bounded credential-changing path
 through those exact images. For each call bind the role and original task, exact
@@ -520,15 +553,15 @@ of each capability mask. Permit only the following transitions:
 
 In the verified supervisor bootstrap install an inherited NNP seccomp rule denying
 `PR_SET_SECUREBITS`, enabling `PR_SET_KEEPCAPS` and `PR_CAP_AMBIENT_RAISE`, across
-all supported syscall ABIs. Cover the first B1 interpreter as well as the final image.
+all supported syscall ABIs. Cover B1 from its first instruction and through the final exec.
 Keep the ordinary runner's existing KEEP_CAPS clear after its stripped handoff.
 Classic seccomp cannot inspect the capset user buffer. Validate that call by audited
 immutable code and the independent kernel-argument check below.
 
 Qualify the pinned release independently of its self-report. Audit all reachable
-credential-changing call sites, syscall arguments and loader paths for these fixed
-entries, including errors and conditional branches; reject an unaccounted call path.
-In hosted CI use an observer **outside the guest** in the QEMU system emulator with
+credential-changing call sites, syscall arguments and initialization paths for these fixed
+entries, including errors and conditional branches. Reject an unaccounted call path.
+In the [deferred Linux qualification](#acceptance) use an observer **outside the guest** in the QEMU system emulator with
 the pinned kernel's symbols. Start before PID 1 launches the service. Follow task births
 and both child execs, recording the credential arguments actually copied by the kernel
 (including both capset words), syscall results, credential commits and exec fixups.
@@ -543,7 +576,7 @@ final owner profile. A CI build's trace qualifies only its measured artifacts.
 In separate negative runs insert a securebits mutation, legacy KEEP_CAPS operation,
 transient inheritable addition and ambient raise in the privileged path. The independent
 checker must reject the prohibited sequence even if the fixture clears all five sets
-before the final exec. Also change the interpreter or inject an environment key and
+before the final exec. Also introduce a `PT_INTERP` or inject an environment key and
 require rejection. A final capget snapshot or a launcher-written event log alone cannot
 pass this test. [Linux root exec and NNP handling](https://github.com/torvalds/linux/blob/v6.18/security/commoncap.c)
 and [Linux securebits semantics](https://man7.org/linux/man-pages/man7/capabilities.7.html)
@@ -881,13 +914,13 @@ case. Record it pending until both dependencies exist. Installed behavior remain
 | --- | --- |
 | Ordinary bootstrap | For eager startup and lazy open, pause the first ordinary TID before its drop/readback. Require no Tokio runtime, worker clone, callback, input or READY. Resume and verify the first serving and later worker profiles and the eligible main TID. Timeout or a bootstrap retaining P8 fails startup. |
 | Launch eligibility | Test never-eligible startup, eligible staged wait, claim racing close, terminal spawn failure and successful birth. After closure, a correct main TID with B=0x1c1, E within 0xc1 and only P8 in excess must refuse at the role observers. With P8 removed on every TID and the same B, require success. Refuse changed revisions and a second launch. |
-| Credential history | Trace the legitimate sequence from service exec, both bootstrap TIDs and the first root ELF loader through the final actor. Reject forbidden calls or arguments even when the final masks match. Qualify the exact measured image/environment. An incomplete independent trace fails. |
+| Credential history | Trace the legitimate sequence from service exec, both bootstrap TIDs and the first root B1 exec and static initialization through the final actor. Reject forbidden calls or arguments even when the final masks match. Qualify the exact measured image/environment. An incomplete independent trace fails. |
 | Shipping credential history before deployment | Once real shipping P0/P1 producers exist, boot the exact shipping service and launch artifacts through PID 1 with those producers. Apply the same closure audit and independent outside-guest kernel trace above, from before service exec through both child execs, final actor registration and P3. Require the ordered kernel-copied arguments, results, credential commits and exec fixups to match the approved transitions. Bind the passing record to the exact image, closure, environment and policy digests. Deployment must refuse without that matching shipping record. Present the CI-only storage fixture artifact’s passing record for the shipping bytes and require refusal. This qualification may stop at P3 before KVM. Installed guest acceptance is a separate run. |
 | M1 stage and role ID | Drive the strict five-file reader through P0/P1, P2 registration and P3 with version 3 and the exact leaf. Refuse a retired actor-unit field, wrong or nested leaf, mixed versions, sibling task, or the inherited manager invocation offered as the actor role ID. |
 | Cold start and successor preparation | Start the generated unit from an empty runtime. READY precedes the selection check. Exercise the eager enabled check and its inactive-preimage refusal. With a valid inactive stage, use authenticated lazy open and require P1, B1, three lanes, issuer-ready and P3. Crash and restart with predecessor stage only. Ordinary READY succeeds, old grants refuse and TEST stays closed. Restage for the successor and repeat the positive journey with a distinct child. Repeat with a current-invocation spent nonce and a mismatched digest at ACK. Both refuse. |
 | Actor readiness | Pause the actor after control `Enrolled` and independently make its anchored named read or grant comparison refuse. Even if service B2 has passed, no TEST publication, dispatch or guest effect. Test stale, duplicate and wrong-sender issuer-ready acknowledgments and the bounded timeout. |
 | Listener ownership on stop and restart | Complete a clean stop/start with both names removed, parent syncs complete and no retained slots needed. Crash with both names live and recover from both verified pin sets. For each private name in turn, send SIGKILL with the ordinary socket bound and the private leaf disputed (foreign same-shape inode, lost pins or bind before registration). On the same restart require ordinary READY, TEST closed and the disputed leaf unchanged (same device and inode). Test an old B1 manifest against the successor. |
-| B1 launcher and final entry | At the real M1 boundary verify the service bound `0x1c1`, the child's transition to `0x1c0` and then five zero sets before and after fd-exec. Refuse missing SETPCAP, an extra bit or failed drop. Reject wrong/replaced/writable ELF, wrong loader, bad groups/IDs, failed fd-exec and missing or wrong-task post-exec registration. |
+| B1 launcher and final entry | At the real M1 boundary verify the service bound `0x1c1`, the child's transition to `0x1c0` and then five zero sets before and after fd-exec. Refuse missing SETPCAP, an extra bit or failed drop. Reject wrong/replaced/writable ELF, an external loader dependency, bad groups/IDs, failed fd-exec and missing or wrong-task post-exec registration. |
 | S1 capability predicates | Check stable rosters at startup, staged open, trim, enrollment and restart. Require exactly `0xc1` for the installed service in D2-1 and exactly `0x1c1` in D2-2. Exercise production entry with matched and crossed binary/unit pairs for legacy ↔ D2-1 (same mask, different unit ABI) and D2-1 ↔ D2-2. Test upgrade and rollback, including restart after interruption in each direction. Require runtime entry for valid matches and refusal before any worker starts for a mixed pair or wrong bound. Refuse any superset of the release mask, bit 8 effective on a serving thread, or permitted on a request worker. Exercise a request worker's inability to enable the bit. Refuse even an otherwise empty actor, guest or storage-role profile with only bit 8 in CapBnd. Verify the separate build broker still accepts its exact old mask and rejects the D2-2 service mask. |
 | Four-namespace comparison | Compare the supervisor and B1 child before drop and assert **four actual equal pairs**, distinct pinned cgroups, one manager unit/invocation and distinct registered role IDs. Test different mount objects with identical paths, substitute each namespace handle and try a sibling in the right leaf. Each refuses. |
 | Queued authority reply | For each of grant and child, hold the actual receiver after the sender queues a challenge-correct reply (use the protocol fixture above for verb 2 until its installed producer exists). Revoke the generation with both peers live, then resume. Repeat with only the absolute cutoff expired, including a reply delivered in fragments. Require refusal at receive and no scope, child proof, paused state or committed effect from that reply. Also revoke after receipt but before grant return and require refusal. Include mutex wait in the cutoff and reject a wrong sender on a later fragment in both directions. |
