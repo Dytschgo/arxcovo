@@ -138,7 +138,18 @@ impl StopManager for System {
 
 pub(in crate::service) fn stop_cleanup() -> ExitCode {
     fn with_manager(manager: impl StopManager) -> impl FnOnce() -> ExitCode {
-        move || checked_stop(&manager)
+        move || {
+            let code = checked_stop(&manager);
+            if code == ExitCode::Clean
+                && manager.profile().is_ok_and(|profile| {
+                    bootstrap::check_stop(Rights::Standard, profile) == ExitCode::Clean
+                })
+            {
+                ExitCode::Permissions
+            } else {
+                code
+            }
+        }
     }
 
     #[cfg(test)]
