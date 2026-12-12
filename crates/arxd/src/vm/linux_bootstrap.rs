@@ -333,6 +333,8 @@ pub(super) mod native {
                         .is_err()
                 );
             }
+            let b8 = profile.replace("CapBnd:\t0000000000000000", "CapBnd:\t0000000000000100");
+            assert!(Status(b8).check_installation(owner).is_err());
             for cap in caps {
                 let altered = profile.replace(
                     &format!("{cap}:\t0000000000000000"),

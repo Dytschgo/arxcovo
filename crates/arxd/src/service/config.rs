@@ -238,6 +238,13 @@ fn validate_platform_rights(platform: Platform, rights: Rights) -> Result<(), Er
     Ok(())
 }
 impl ServiceConfig {
+    #[cfg(target_os = "linux")]
+    pub(super) fn read_service_rights(bytes: &[u8]) -> Result<Rights, Error> {
+        serde_json::from_slice::<Wire>(bytes)
+            .map(|wire| wire.rights)
+            .map_err(|_| Error::Config)
+    }
+
     /// # Errors
     ///
     /// Returns [`Error::Config`], [`Error::Rights`], [`Error::Identity`], [`Error::AccountMissing`], or [`Error::Workspace`] when the request or [`Self::parse`] is refused.
@@ -1230,36 +1237,8 @@ pub(crate) mod tests {
 }
 
 #[cfg(test)]
-mod revision_tests {
-    use super::*;
-    use std::cell::Cell;
-    struct Observations {
-        revision: Cell<u8>,
-    }
-    impl Resolver for Observations {
-        fn account(&self, value: &str) -> Result<Account, Error> {
-            tests::FakeResolver::default().account(value)
-        }
-        fn workspace_safe(&self, _: &str) -> Result<bool, Error> {
-            Ok(true)
-        }
-        fn revision(&self, _: &str) -> Result<Option<String>, Error> {
-            Ok(Some(self.revision.get().to_string()))
-        }
-    }
-    #[test]
-    fn revalidation_refuses_changed_incarnation_even_with_same_numeric_pins() {
-        let r = Observations {
-            revision: Cell::new(0),
-        };
-        let layout = Layout::for_test(Platform::Macos);
-        let c = ServiceConfig::parse(&serde_json::to_vec(&tests::fixture()).unwrap(), &layout, &r)
-            .unwrap();
-        assert!(c.revalidate(&layout, &r).is_ok());
-        r.revision.set(1);
-        assert!(c.revalidate(&layout, &r) == Err(Error::Identity));
-    }
-}
+#[path = "config_revision_tests.rs"]
+mod revision_tests;
 
 #[cfg(test)]
 #[path = "config_inventory_tests.rs"]

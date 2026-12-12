@@ -80,7 +80,7 @@ pub(super) fn broker(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         _ => return Err(BrokerRefusal::PreExistingRuns),
     }
-    match setup::setup(
+    match setup::setup_broker(
         &fs,
         &location,
         &Monotonic(std::time::Instant::now()),

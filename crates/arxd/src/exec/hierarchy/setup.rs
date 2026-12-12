@@ -188,9 +188,35 @@ pub(crate) fn setup<F: CgroupFs + ?Sized>(
     clock: &dyn Clock,
     token: &Cancellation,
 ) -> SetupOutcome {
+    setup_profile(
+        fs,
+        location,
+        clock,
+        token,
+        parse::R4Profile::InstalledService,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn setup_broker<F: CgroupFs + ?Sized>(
+    fs: &F,
+    location: &Location,
+    clock: &dyn Clock,
+    token: &Cancellation,
+) -> SetupOutcome {
+    setup_profile(fs, location, clock, token, parse::R4Profile::BuildBroker)
+}
+
+fn setup_profile<F: CgroupFs + ?Sized>(
+    fs: &F,
+    location: &Location,
+    clock: &dyn Clock,
+    token: &Cancellation,
+    profile: parse::R4Profile,
+) -> SetupOutcome {
     // Never inspect or format a panic payload.
     match catch_unwind(AssertUnwindSafe(|| {
-        let unit = open_verified_unit(fs, location, token)?;
+        let unit = open_verified_unit(fs, location, token, profile)?;
         prepare_runs(fs, &unit, clock, token, false).map(|(_, evidence)| evidence)
     })) {
         Ok(Ok(e)) => SetupOutcome::Ready(e),
@@ -210,7 +236,7 @@ pub(crate) fn setup_fresh<F: CgroupFs + ?Sized>(
     token: &Cancellation,
 ) -> Result<F::Dir, SetupFailure> {
     catch_unwind(AssertUnwindSafe(|| {
-        verify_membership(fs, location, token)?;
+        verify_membership(fs, location, token, parse::R4Profile::InstalledService)?;
         check(trusted(fs, unit), SetupFailure::Unit)?;
         verify_unit(fs, unit, Some(supervisor), token)?;
         prepare_runs(fs, unit, clock, token, true).map(|(runs, _)| runs)
@@ -222,12 +248,14 @@ fn verify_membership<F: CgroupFs + ?Sized>(
     fs: &F,
     location: &Location,
     token: &Cancellation,
+    profile: parse::R4Profile,
 ) -> Result<(), SetupFailure> {
     use SetupFailure::{Hardening, Identity, Locate};
     stopped(token)?;
     let status = fs.proc_status().map_err(|_| Hardening)?;
     check(
-        status.magic == PROC_MAGIC && parse::hardening(&status.bytes) == parse::Hardening::Standard,
+        status.magic == PROC_MAGIC
+            && parse::hardening(&status.bytes, profile) == parse::Hardening::Standard,
         Hardening,
     )?;
     stopped(token)?;
@@ -246,9 +274,10 @@ fn open_verified_unit<F: CgroupFs + ?Sized>(
     fs: &F,
     location: &Location,
     token: &Cancellation,
+    profile: parse::R4Profile,
 ) -> Result<F::Dir, SetupFailure> {
     use SetupFailure::{Root, Unit};
-    verify_membership(fs, location, token)?;
+    verify_membership(fs, location, token, profile)?;
     let root = fs.open_root().map_err(|_| Root)?;
     check(trusted(fs, &root), Root)?;
     stopped(token)?;

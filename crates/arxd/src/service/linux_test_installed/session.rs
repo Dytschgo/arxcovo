@@ -9,8 +9,9 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    authority::IO_DEADLINE,
+    authority::{AuthorityLane, IO_DEADLINE},
     clock::PairedClock,
+    filesystem::PublishedEnrollment,
     grants::{GrantRegistry, LEASE_MS, RevokeAck, RevokeOutcome},
     protocol::{Frame, Scope, Session, Verb, read_frame, write_frame},
 };
@@ -58,6 +59,8 @@ pub(crate) struct ActorSession {
     epoch: u64,
     invocation: [u8; 16],
     actor_pid: u32,
+    pub(super) authority: Option<AuthorityLane>,
+    pub(super) enrollment: Option<PublishedEnrollment>,
 }
 
 impl ActorSession {
@@ -79,6 +82,8 @@ impl ActorSession {
             epoch,
             invocation,
             actor_pid,
+            authority: None,
+            enrollment: None,
         }
     }
 
@@ -208,6 +213,16 @@ impl ActorSession {
                 }
             })?;
         Ok(())
+    }
+
+    pub(super) fn close(&self) {
+        self.failed.store(true, Ordering::SeqCst);
+        if let Some(authority) = &self.authority {
+            authority.shutdown();
+        }
+        for lane in [&self.request_lane, &self.control_lane] {
+            let _ = lock(lane).stream.shutdown(std::net::Shutdown::Both);
+        }
     }
 
     /// `Revoke(epoch)` over the control lane and accounting of the actor's ACK; no ACK leaves

@@ -12,12 +12,33 @@ impl InstalledTestRuntime {
     /// Open the installed Linux TEST runtime under `<state_root>/linux-test/`. Reconciles any
     /// durable Start boot intent against the held live journal BEFORE generic VM recovery.
     /// Starts no runtime jobs until `start_background` runs after ownership is registered.
+    #[cfg(test)]
     pub(crate) fn open(
         state_root: &Path,
         selection: Arc<InstalledLinuxSelection>,
         effects: Arc<dyn InstalledTestEffects>,
         runtime_handle: tokio::runtime::Handle,
     ) -> Result<Arc<Self>> {
+        Self::open_cancellable(
+            state_root,
+            selection,
+            effects,
+            runtime_handle,
+            &AtomicBool::new(false),
+        )
+    }
+
+    pub(crate) fn open_cancellable(
+        state_root: &Path,
+        selection: Arc<InstalledLinuxSelection>,
+        effects: Arc<dyn InstalledTestEffects>,
+        runtime_handle: tokio::runtime::Handle,
+        stop: &AtomicBool,
+    ) -> Result<Arc<Self>> {
+        anyhow::ensure!(
+            !stop.load(std::sync::atomic::Ordering::SeqCst),
+            "TEST open cancelled"
+        );
         // A failed or latched paired clock refuses before any TEST directory or store exists.
         if let Some(clock) = effects.paired_clock() {
             clock.sample()?;
@@ -54,7 +75,11 @@ impl InstalledTestRuntime {
         #[cfg(test)]
         effects.on_store_open(&controller, &scope);
         effects.bind_store(&controller, &scope)?;
-        effects.bind_route(&controller, &scope)?;
+        anyhow::ensure!(
+            !stop.load(std::sync::atomic::Ordering::SeqCst),
+            "TEST open cancelled"
+        );
+        effects.bind_route(&controller, &scope, stop)?;
         if let Some(grants) = effects.grant_registry() {
             release.grants = grants;
         }

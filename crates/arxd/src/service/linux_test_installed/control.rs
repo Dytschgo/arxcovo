@@ -34,7 +34,7 @@ pub(crate) type StagedEffects =
 pub(crate) struct InstalledControlEntry {
     selection: Arc<InstalledLinuxSelection>,
     state_root: PathBuf,
-    stopped: AtomicBool,
+    stopped: Arc<AtomicBool>,
     slot: Arc<LazySlot<InstalledTestRuntime>>,
     staged_peer: StagePin,
     lazy_effects: StagedEffects,
@@ -50,7 +50,7 @@ impl InstalledControlEntry {
         Arc::new(Self {
             selection,
             state_root,
-            stopped: AtomicBool::new(false),
+            stopped: Arc::default(),
             slot: Arc::default(),
             staged_peer,
             lazy_effects,
@@ -67,14 +67,28 @@ impl InstalledControlEntry {
         self: &Arc<Self>,
         compose: impl FnOnce() -> Option<Arc<dyn InstalledTestEffects>> + Send + 'static,
     ) -> Result<Option<Arc<InstalledTestRuntime>>> {
+        self.open_checked_runtime(move || Ok(compose())).await
+    }
+
+    pub(crate) async fn open_checked_runtime(
+        self: &Arc<Self>,
+        compose: impl FnOnce() -> Result<Option<Arc<dyn InstalledTestEffects>>> + Send + 'static,
+    ) -> Result<Option<Arc<InstalledTestRuntime>>> {
         let state_root = self.state_root.clone();
         let selection = self.selection.clone();
         let handle = tokio::runtime::Handle::current();
+        let stop = self.stopped.clone();
         self.slot
             .get_or_open(move || {
-                compose()
+                compose()?
                     .map(|effects| {
-                        InstalledTestRuntime::open(&state_root, selection, effects, handle)
+                        InstalledTestRuntime::open_cancellable(
+                            &state_root,
+                            selection,
+                            effects,
+                            handle,
+                            &stop,
+                        )
                     })
                     .transpose()
             })

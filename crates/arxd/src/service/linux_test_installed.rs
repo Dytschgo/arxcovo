@@ -23,6 +23,13 @@ mod authority;
 #[cfg(test)]
 #[path = "linux_test_installed/tests/dormant.rs"]
 mod dormant;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+mod filesystem;
 #[cfg(any(test, target_os = "linux"))]
 mod inverse;
 #[cfg(all(
@@ -378,8 +385,8 @@ impl InstalledLinuxSelection {
     pub(crate) async fn invalidated(&self, b: &IntakeBinding) {
         let _ = self.tx.subscribe().wait_for(|s| !s.matches(b)).await;
     }
-    /// The currently selected enrollment, for installed runtime composition.
-    #[cfg(any(test, target_os = "linux"))]
+    /// The currently selected enrollment, for installed runtime fixtures.
+    #[cfg(test)]
     pub(crate) fn enrollment(&self) -> Option<SharedEnr> {
         self.tx.borrow().enrollment.clone()
     }

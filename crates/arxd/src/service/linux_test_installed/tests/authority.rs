@@ -87,7 +87,13 @@ fn clock() -> Arc<PairedClock> {
 
 fn route(base: &Path, probe: FixtureProbe) -> ActorRoute {
     let owner = (getuid().as_raw(), getgid().as_raw());
-    ActorRoute::bind(base, config(owner), Arc::new(probe), clock()).unwrap()
+    ActorRoute::bind_in(
+        ListenerCustody::fixture(base, owner).unwrap(),
+        config(owner),
+        Arc::new(probe),
+        clock(),
+    )
+    .unwrap()
 }
 
 /// One actor-side connection: reads the preamble and answers `hello`, or its own `Hello`.
@@ -122,7 +128,7 @@ fn attempt(
 ) -> (Result<ActorSession>, tempfile::TempDir, usize) {
     let tmp = crate::service::application::tests::private_temp();
     let route = route(tmp.path(), probe);
-    let socket = tmp.path().join("installed/runtime/actor.sock");
+    let socket = tmp.path().join("installed/service/actor.sock");
     let (tx, rx) = mpsc::channel();
     let client = thread::spawn(move || {
         let mut stream = UnixStream::connect(&socket).unwrap();
@@ -144,7 +150,7 @@ fn attempt(
         let _ = stream.read_to_end(&mut rest);
         tx.send(PREAMBLE + rest.len()).unwrap();
     });
-    let accepted = route.accept();
+    let accepted = route.accept(&AtomicBool::new(false));
     drop(route);
     client.join().unwrap();
     (accepted, tmp, rx.recv().unwrap())
@@ -194,13 +200,13 @@ fn full_actor(socket: &Path) -> Enrolled {
     request[1..17].fill(0x3c);
     authority.write_all(&request).unwrap();
     let mut auth = vec![0; 8 + 1 + 16 + 152];
-    authority.read_exact(&mut auth).unwrap();
     let (mut control, mut lane, _) = hello(socket, None).unwrap();
     let again = enrolled(&mut control, &mut lane).expect("control Enrolled");
     assert_eq!(
         again, body,
         "the control lane is enrolled into the same session"
     );
+    authority.read_exact(&mut auth).unwrap();
     let grant = read_frame(&mut control).unwrap();
     lane.accept(&grant, clock().sample().unwrap().release().monotonic_ms)
         .unwrap();
@@ -222,9 +228,9 @@ fn full_actor(socket: &Path) -> Enrolled {
 
 fn enroll(base: &Path) -> (Enrolled, Vec<u8>) {
     let route = route(base, probe(getuid().as_raw(), UNIT));
-    let socket = base.join("installed/runtime/actor.sock");
+    let socket = base.join("installed/service/actor.sock");
     let actor = thread::spawn(move || full_actor(&socket));
-    let session = route.accept().unwrap();
+    let session = route.accept(&AtomicBool::new(false)).unwrap();
     assert_eq!(session.actor_pid(), 4_242);
     assert_eq!(session.invocation(), REAL);
     session.push_grant(&[0x47; 101]).unwrap();
@@ -274,7 +280,7 @@ fn an_authority_channel_from_another_process_mints_no_session() {
     let mut other = probe(getuid().as_raw(), UNIT);
     other.later_pid = Some(4_243);
     let route = route(tmp.path(), other);
-    let socket = tmp.path().join("installed/runtime/actor.sock");
+    let socket = tmp.path().join("installed/service/actor.sock");
     let actor = thread::spawn(move || {
         let (mut stream, mut session, _) = hello(&socket, None).unwrap();
         let body = enrolled(&mut stream, &mut session);
@@ -286,7 +292,7 @@ fn an_authority_channel_from_another_process_mints_no_session() {
         let refused = (&authority).read(&mut byte).map_or(true, |n| n == 0);
         (body.is_some(), refused)
     });
-    let accepted = route.accept();
+    let accepted = route.accept(&AtomicBool::new(false));
     drop(route);
     let (enrolled_first, refused) = actor.join().unwrap();
     assert!(enrolled_first && refused);
@@ -303,13 +309,13 @@ fn a_restarted_service_rewrites_the_record_and_refuses_the_old_actor() {
     // Restart: a new route on the same root. The old actor's `Hello`, bound to the previous
     // preamble challenge, is refused before any record is written or any byte is sent back.
     let route = route(tmp.path(), probe(getuid().as_raw(), UNIT));
-    let socket = tmp.path().join("installed/runtime/actor.sock");
+    let socket = tmp.path().join("installed/service/actor.sock");
     let replay = old.hello.clone();
     let actor = thread::spawn(move || {
         let (mut stream, mut session, _) = hello(&socket, Some(&replay)).unwrap();
         enrolled(&mut stream, &mut session)
     });
-    assert!(route.accept().is_err());
+    assert!(route.accept(&AtomicBool::new(false)).is_err());
     drop(route);
     assert_eq!(
         actor.join().unwrap(),
@@ -334,12 +340,37 @@ fn accept_is_bounded_when_no_actor_connects() {
     let tmp = crate::service::application::tests::private_temp();
     let route = route(tmp.path(), probe(getuid().as_raw(), UNIT));
     let t = Instant::now();
-    assert!(route.accept_verified(Duration::from_millis(200)).is_err());
+    assert!(
+        route
+            .accept_verified(Duration::from_millis(200), &AtomicBool::new(false))
+            .is_err()
+    );
     assert!(
         t.elapsed() < Duration::from_secs(5),
         "accept waited past its deadline"
     );
     assert!(ACCEPT_DEADLINE <= Duration::from_secs(30));
+}
+
+#[test]
+fn cancelled_open_retires_its_listener_without_enrolling() {
+    let tmp = crate::service::application::tests::private_temp();
+    let ids = (getuid().as_raw(), getgid().as_raw());
+    let mut custody = ListenerCustody::fixture(tmp.path(), ids).unwrap();
+    let listener = custody.bind().unwrap();
+    let mut route = ActorRoute {
+        listener: Some(listener),
+        custody,
+        cfg: config(ids),
+        probe: Arc::new(probe(ids.0, UNIT)),
+        clock: clock(),
+    };
+    let stop = AtomicBool::new(true);
+    let result = route.accept(&stop);
+    assert!(result.is_err_and(|error| error.to_string() == "TEST open cancelled"));
+    assert!(!tmp.path().join("installed/owner-enrollment.v1").exists());
+    route.retire().unwrap();
+    assert!(!tmp.path().join("installed/service/actor.sock").exists());
 }
 
 #[test]

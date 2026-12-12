@@ -8,6 +8,25 @@ use std::cell::RefCell;
 fn argv(a: &[&str]) -> Vec<OsString> {
     a.iter().map(OsString::from).collect()
 }
+#[test]
+fn installed_argv_is_platform_exact_before_runtime() {
+    use crate::service::ExitCode;
+    let tagged = argv(&["service", "run", "--unit-abi=d2-1"]);
+    let bare = argv(&["service", "run"]);
+    let (valid, mixed) = if cfg!(target_os = "linux") {
+        (tagged, bare)
+    } else {
+        (bare, tagged)
+    };
+    assert_eq!(route_service(&valid, UNIT_ABI, || ExitCode::Clean), 0);
+    for args in [mixed, argv(&["service", "run", "--unit-abi=d2-2"])] {
+        assert_eq!(
+            route_service(&args, UNIT_ABI, || panic!("runtime entered")),
+            2
+        );
+    }
+}
+
 fn configure() -> Vec<OsString> {
     argv(&[
         "service",

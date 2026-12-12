@@ -334,7 +334,7 @@ mod tests {
         );
         assert!(parse_credentials(&status.replace("CapBnd: 0\n", ""), true).is_err());
         assert!(
-            parse_credentials(&status.replace("CapBnd: 0", "CapBnd: f"), true)
+            parse_credentials(&status.replace("CapBnd: 0", "CapBnd: 100"), true)
                 .unwrap()
                 .check(1000, 1001)
                 .is_err()

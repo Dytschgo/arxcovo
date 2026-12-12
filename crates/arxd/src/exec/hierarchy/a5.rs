@@ -37,7 +37,9 @@ pub(crate) fn empty<F: CgroupFs>(fs: &F, dir: &F::Dir) -> FsResult<()> {
 pub(crate) fn preflight<F: CgroupFs>(fs: &F, location: &parse::Location) -> FsResult<F::Dir> {
     let status = fs.proc_status()?;
     require(
-        status.magic == PROC_MAGIC && parse::hardening(&status.bytes) == parse::Hardening::Standard,
+        status.magic == PROC_MAGIC
+            && parse::hardening(&status.bytes, parse::R4Profile::InstalledService)
+                == parse::Hardening::Standard,
     )?;
     require(fs.identity()? == (0, 0))?;
     let proc = fs.proc_cgroup()?;

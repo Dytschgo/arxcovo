@@ -157,7 +157,7 @@ def check_contract(owner_query, layout, plist, unit):
     arms = unix_layout_binaries(layout)
     exec_start = unit["Service"]["ExecStart"].split(" ")
     require(arms["Platform::Linux"] == (exec_start[0], "UNIT_PATH"))
-    require(exec_start[1:] == ["service", "run"])
+    require(exec_start[1:] == ["service", "run", "--unit-abi=d2-1"])
     require(arms["_"] == (plist["ProgramArguments"][0], "PLIST_PATH"))
 
 
@@ -227,7 +227,7 @@ class Artifacts(unittest.TestCase):
         parser = configparser.ConfigParser(interpolation=None, strict=True)
         parser.optionxform = str
         parser.read_string(LINUX.read_text(encoding="utf-8"))
-        self.assertEqual(parser["Service"]["ExecStart"], "/usr/local/libexec/arxcovo/arxd service run")
+        self.assertEqual(parser["Service"]["ExecStart"], "/usr/local/libexec/arxcovo/arxd service run --unit-abi=d2-1")
         self.assertEqual(parser["Service"]["RestartPreventExitStatus"], "2 3 4 5 7 10")
         dropin = configparser.ConfigParser(interpolation=None, strict=True)
         dropin.optionxform = str
@@ -235,6 +235,16 @@ class Artifacts(unittest.TestCase):
         self.assertEqual(dict(dropin["Service"]), {
             "NoNewPrivileges": "yes", "CapabilityBoundingSet": "CAP_SETUID CAP_SETGID CAP_CHOWN",
             "ProtectSystem": "full", "ProtectHome": "yes", "PrivateTmp": "yes"})
+
+    def test_systemd_preserves_listener_ancestry_on_stop(self):
+        service = read_unit()["Service"]
+        self.assertEqual(service["RuntimeDirectory"], "arxcovo")
+        self.assertEqual(service["RuntimeDirectoryPreserve"], "yes")
+        self.assertEqual(service["RuntimeDirectoryMode"], "0755")
+        self.assertEqual(service["ExecStopPost"],
+                         "/usr/local/libexec/arxcovo/arxd service stop-cleanup --unit-abi=d2-1")
+        self.assertEqual({k for k in service if k.startswith("Exec")}, {"ExecStart", "ExecStopPost"})
+        self.assertEqual(service["UMask"], "0077")
 
     def test_plist(self):
         value = plistlib.loads(PLIST.read_bytes())
