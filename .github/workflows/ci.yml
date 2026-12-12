@@ -24,6 +24,17 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Check passive D2 account prerequisites
+        if: runner.os == 'Linux' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'evidence/d22-nss-passive'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tools/ci/d22-account
+          printf '%s  %s\n' \
+            a3b12975540c469472cbb6984e402f6d28facf11efd64608a39b50545fa9a668 nss_passive.py \
+            9749b8befaab6d79064ec5dd8ae01f96481dbaf631dda7716afc01011cca0f9d test_nss_passive.py | sha256sum --check --strict
+          python3 -I -B -S test_nss_passive.py -v
+          python3 -I -B -S nss_passive.py
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.95.0
