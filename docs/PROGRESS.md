@@ -1,3 +1,28 @@
+## Docs Batch 56 — main `b94469e3` (2026-12-12)
+
+The static SQLite verifier now recognizes Sentinel's GCC 16 output. The paired NSS workflow verified five sealed inputs. Neither guest has booted yet. D2-2 remains blocked on live NSS agreement and refusal (proof 2) and first-instruction environment validation (proof 3). The installed Linux path and first Sentinel VM boot (LH-07/08) remain **unverified on real hardware**.
+
+### Merged work in order
+
+All six PRs passed the required checks and independent review. The table gives Codex models at high effort and default speed unless noted. The coordinator integrated the changes.
+
+| PR | Merge | Builder | Independent review | Result |
+|---|---|---|---|---|
+| [#914](https://github.com/Dytschgo/arxcovo/pull/914) | `f911ae1f` | GPT-6-Luna medium | GPT-6.2-Sol | Batch 55 through #913 |
+| [#916](https://github.com/Dytschgo/arxcovo/pull/916) | `8be8104e` | GPT-6.2-Sol | GPT-6.3-Astra | [C14](https://github.com/Dytschgo/arxcovo/actions/runs/48979017099/job/150647107766) confirmed two starts, two closes, process closure and staging removal. Quarantine remains pending full authorized build and replay acceptance. |
+| [#918](https://github.com/Dytschgo/arxcovo/pull/918) | `890026fb` | GPT-6.2-Sol | GPT-6.2-Sol | Helper and template require the three platform verifies and agent review. No status created by the helper. |
+| [#919](https://github.com/Dytschgo/arxcovo/pull/919) | `1b81d9e7` | GPT-6.2-Sol | GPT-6.3-Astra | [Static Ubuntu job](https://github.com/Dytschgo/arxcovo/actions/runs/48982516553/job/150658444141) verified both linked images and ran 63 cluster tests and four targeted cases, with two expected crash-child ignores. |
+| [#917](https://github.com/Dytschgo/arxcovo/pull/917) | `dbf5aba6` | GPT-6.2-Sol | GPT-6.3-Astra after Sol capacity limits | Windows recorded 1,889 and 1,885 distinct runnable passes. Both shards reported the same 52 explicit ignores, counted once. |
+| [#915](https://github.com/Dytschgo/arxcovo/pull/915) | `b94469e3` | GPT-6.3-Astra | GPT-6.3-Astra | [Input job](https://github.com/Dytschgo/arxcovo/actions/runs/48986876948/job/150672274341) passed 64 tests and verified all five sealed inputs in 14.888 seconds. The base was inert. |
+
+#915 passed all 17 checks after a single failed-job rerun at the same head. [Ubuntu](https://github.com/Dytschgo/arxcovo/actions/runs/48986877027/job/150676904968) recorded 3,718 distinct passes, 43 skips and 119 agreement cases. The intermittent R6 shutdown assertion remains under Known issues in [ROADMAP](ROADMAP.md).
+
+### Sentinel, nonroot
+
+The #919 branch at `3dec2b96` passed the static musl verifier in 172.12 seconds with GCC 16.2.1. Both images passed provider checks, 63 cluster tests and four targeted cases passed, and two crash children were ignored at top level. On merged #915, all 31 loader tests and 119 native GNU agreement tests passed, including all eight manager cases and five transport exchanges.
+
+On #913, 21 cluster installation tests passed on Btrfs with a group-searchable `0710` ancestor. With `0700` parents, admission and custody passed 7/11 and 10/13 on Btrfs (directory link count 1) and 11/11 and 13/13 on tmpfs (link count 2). Keep the custody requirement. Nonroot metadata checks confirmed tmpfs at `/run` and Btrfs at `/etc` and `/var/lib`. The installed runtime directory and writer-manager record were absent. Protected configuration and data directories denied traversal. Installed enrollment, permissions and ACLs remain unverified.
+
 ## Docs Batch 55 — main `010da6fa` (2026-12-12)
 
 [PR #913](https://github.com/Dytschgo/arxcovo/pull/913) merged at `010da6fa9c885acb88a24ba6eb5043f5de5c1b29`. The static SQLite checks passed on main. The account tests now cover blocked lookups and loss of independent observations. Paired live NSS qualification and first-instruction environment validation remain open. The installed Linux path and first Sentinel VM boot (LH-07/08) remain **unverified on real hardware**.
