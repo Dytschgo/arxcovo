@@ -11,6 +11,24 @@ use crate::service::layout::{Error, Layout, Platform};
 use crate::service::preflight::ExecutionUnavailable;
 use std::collections::BTreeMap;
 
+/// The call site supplies the operation and, for bound checks, the exact
+/// stored login, decimal UID and primary GID. Never infer these from call order.
+#[derive(Clone, Copy)]
+pub enum LinuxOwnerLookup<'a> {
+    Bind(&'a str),
+    Revalidate(&'a str, &'a str, u32),
+    Preflight(&'a str, &'a str, u32),
+}
+
+impl<'a> LinuxOwnerLookup<'a> {
+    #[must_use]
+    pub fn login(self) -> &'a str {
+        match self {
+            Self::Bind(login) | Self::Revalidate(login, ..) | Self::Preflight(login, ..) => login,
+        }
+    }
+}
+
 /// The persisted Linux owner binding, inside the protected service config.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -172,7 +190,7 @@ fn primary_gid(account: &super::Account) -> Result<u32, Error> {
 pub(super) fn validate_linux_owner(resolver: &impl Resolver, owner: &Owner) -> Result<(), Error> {
     if let Some(binding) = &owner.linux_account {
         return binding
-            .verify(resolver, &owner.identity)
+            .verify(resolver, &owner.identity, LinuxOwnerLookup::Revalidate)
             .map(|_| ())
             .map_err(|_| Error::Identity);
     }
@@ -188,12 +206,14 @@ pub(super) fn validate_linux_owner(resolver: &impl Resolver, owner: &Owner) -> R
 }
 
 impl LinuxOwnerBinding {
-    fn verify(
-        &self,
+    fn verify<'a>(
+        &'a self,
         resolver: &impl Resolver,
-        identity: &str,
+        identity: &'a str,
+        operation: fn(&'a str, &'a str, u32) -> LinuxOwnerLookup<'a>,
     ) -> Result<LinuxOwnerCredential, ExecutionUnavailable> {
-        let account = resolver.linux_owner_account(&self.login).map_err(|error| {
+        let lookup = operation(&self.login, identity, self.primary_gid);
+        let account = resolver.resolve_linux_owner(lookup).map_err(|error| {
             if error == Error::AccountMissing {
                 ExecutionUnavailable::AccountMissing
             } else {
@@ -246,13 +266,13 @@ impl ServiceConfig {
             .linux_account
             .as_ref()
             .ok_or(ExecutionUnavailable::ServiceReconfigurationRequired)?;
-        binding.verify(resolver, &owner.identity)
+        binding.verify(resolver, &owner.identity, LinuxOwnerLookup::Preflight)
     }
 
     /// ADR 0091 Linux owner-account profile.
     ///
     /// The privileged configure path binds the login from `--owner-account`
-    /// through [`Resolver::linux_owner_account`]. The native resolver refuses
+    /// through [`Resolver::resolve_linux_owner`]. The native resolver refuses
     /// a disabled login or NSS records that disagree with local passwd.
     /// Wheel or sudo membership is allowed.
     ///
@@ -279,7 +299,7 @@ impl ServiceConfig {
         if !linux_login_valid(request.owner_account) {
             return Err(Error::Identity);
         }
-        let owner = resolver.linux_owner_account(request.owner_account)?;
+        let owner = resolver.resolve_linux_owner(LinuxOwnerLookup::Bind(request.owner_account))?;
         let primary_gid = primary_gid(&owner)?;
         let client = if request.client_account == request.owner_account {
             owner.identity.clone()
@@ -328,6 +348,45 @@ impl ServiceConfig {
             resolver,
         )
     }
+}
+
+// In the second proof boot, parse_inventory would perform Revalidate and
+// refuse *before* Preflight. Admit only the exact, canonical control bytes
+// pinned independently after successful first-boot binding and preflight.
+// Never return a deserialized config or credential to the harness.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(in crate::service) fn preflight_paired_binding(
+    bytes: &[u8],
+    control_digest: &[u8; 32],
+    layout: &Layout,
+    resolver: &impl Resolver,
+) -> Result<(), ExecutionUnavailable> {
+    use sha2::{Digest, Sha256};
+    let refused = ExecutionUnavailable::PreflightFailed;
+    if layout.platform() != Platform::Linux
+        || bytes.len() > super::MAX_CONFIG_BYTES
+        || Sha256::digest(bytes)[..] != control_digest[..]
+    {
+        return Err(refused);
+    }
+    let config = ServiceConfig {
+        wire: serde_json::from_slice(bytes).map_err(|_| refused)?,
+        platform: Platform::Linux,
+        revisions: [None, None],
+    };
+    if config.wire.schema != "arxd-service/1"
+        || config.owner_identity() != Some(config.client_identity())
+        || config.serialized(false).map_err(|_| refused)? != bytes
+    {
+        return Err(refused);
+    }
+    config.linux_owner_preflight(layout, resolver).map(|_| ())
 }
 
 #[cfg(test)]
