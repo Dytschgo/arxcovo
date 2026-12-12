@@ -259,6 +259,20 @@ class Console(unittest.TestCase):
             console.feed(prefix + b"10/n/a\n")
             self.assertNotIn("candidate_gate", str(error))
 
+    def test_candidate_exit_survives_split_console_line_endings(self):
+        line = b"arx-candidate.service: Main process exited, code=exited, status=68/NOHOST"
+        for ending in (b"\n", b"\r\n", b"\r\r\n"):
+            with self.subTest(ending=ending):
+                console = boots._Console()
+                console.feed(line)
+                for byte in ending[:-1]:
+                    console.feed(bytes([byte]))
+                self.assertFalse(console.events.intersection(boots._FAILURES))
+                console.feed(b"\n")
+                error = boots.BootError("A transport deadline", step="READY", events=console.events)
+                self.assertEqual(str(error), "A transport deadline step=READY console=serial,candidate-failed "
+                                 "candidate_gate=candidate-hash guest_clock=expired-90s-plus")
+
     def test_unrelated_exits_and_malformed_status_cannot_supply_candidate_gate(self):
         prefix = b"arx-candidate.service: Main process exited, code=exited, status="
         for line in (prefix.replace(b"candidate", b"observer") + b"64/USAGE",
@@ -266,7 +280,8 @@ class Console(unittest.TestCase):
                      prefix.replace(b"code=exited", b"code=killed") + b"9/KILL",
                      b"other-" + prefix + b"64/USAGE",
                      *(prefix + value for value in (b"0/SUCCESS", b"1/FAILURE", b"3/n/a", b"101/n/a",
-                                                    b"217/USER", b"012/n/a", b"50", b"50/n/a private"))):
+                                                    b"217/USER", b"012/n/a", b"50", b"50/n/a private",
+                                                    b"68/NOHOST\r\r\r", b"68/NOHOST\r\rprivate"))):
             console = boots._Console()
             console.feed(line + b"\n")
             self.assertFalse(console.events.intersection(boots._FAILURES))

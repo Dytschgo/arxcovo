@@ -250,8 +250,9 @@ _GATES = ("entry", "exec-guard", "bus-socket", "boot-id", "mounts", "handles", "
 _CLOCK = ("refused-0-5s", "refused-5-30s", "refused-30-60s", "refused-60-90s",
           "expired-90s-plus", "unknown")
 _FAILURES = tuple(f"candidate_gate={gate} guest_clock={clock}" for gate in _GATES for clock in _CLOCK)
+# feed() consumes LF. A tty with ONLCR can turn systemd's CRLF into CR CR LF.
 _EXIT = re.compile(rb"(?:^|[ \t])arx-candidate\.service: Main process exited, code=exited, "
-                   rb"status=([1-9][0-9]?)/(?:n/a|[A-Z0-9_-]+)\r?$")
+                   rb"status=([1-9][0-9]?)/(?:n/a|[A-Z0-9_-]+)\r{0,2}$")
 
 
 class _Console:
