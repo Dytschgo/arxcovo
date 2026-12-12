@@ -1,0 +1,84 @@
+systemd=259.5-0ubuntu3 3128052 433cf4c5e2d51fc02fb3e7b0a606ca6fda0ea699de193963ff36bc1aa6e80f17
+  usr/lib/systemd/system/basic.target usr/lib/systemd/system/basic.target 927 7d97dda25769ba30dff93d7aa2818151d968c843281767b720b3eabf09563f0b
+  usr/lib/systemd/system/final.target usr/lib/systemd/system/final.target 500 ab0400ac256f098d637ad7220231da0bd805e49440781e77ba03c32bb75c5b38
+  usr/lib/systemd/system/local-fs-pre.target usr/lib/systemd/system/local-fs-pre.target 453 4190c957c05d5b97b3f2f662504b65cbdc7398668850eb82a715af073a57d6e3
+  usr/lib/systemd/system/local-fs.target usr/lib/systemd/system/local-fs.target 556 e5d89211320e68ef825ead92050da8a9ca6c60f04594308878f5b57f3634a175
+  usr/lib/systemd/system/paths.target usr/lib/systemd/system/paths.target 407 8e9ecbb6edeefaeba7134cbf3cc4a17e8e904be7ce6d06840588d7dc3d53ec2b
+  usr/lib/systemd/system/poweroff.target usr/lib/systemd/system/poweroff.target 607 79ee7eac473582df352270dfba069904b9e202f8bb887304e672113aadf35843
+  usr/lib/systemd/system/shutdown.target usr/lib/systemd/system/shutdown.target 457 66be4f001c56d7a7b8d2dc636b951acd8627d92281ff5688a746586b34a48e72
+  usr/lib/systemd/system/slices.target usr/lib/systemd/system/slices.target 462 0b263a5374d07e7871a1f30f41b73ed9d07e8442819c7a609419ea38139513ed
+  usr/lib/systemd/system/sockets.target usr/lib/systemd/system/sockets.target 409 de07df26397e3890db1d52274aa5abeae3ac849aa923fe0d7b4f8652eadb6877
+  usr/lib/systemd/system/swap.target usr/lib/systemd/system/swap.target 402 10e164b86720b9d3397ed934471dd2f1830909731bc4a3dc69f62635e1c0cdfa
+  usr/lib/systemd/system/sysinit.target usr/lib/systemd/system/sysinit.target 574 4d7fdd6b1a2f15647d69d886519c7809ed3adc493e8bd5bb3f88d360dda965eb
+  usr/lib/systemd/system/systemd-poweroff.service usr/lib/systemd/system/systemd-poweroff.service 575 d9c09b6716cb56dc5a54c18babb66a0882d352525a4e242d69c3584bda7153a4
+  usr/lib/systemd/system/timers.target usr/lib/systemd/system/timers.target 458 c0ef1e24adda9b81ca8439a6a4060aeb730fbc3abf55e07e59852911cf523aa6
+  usr/lib/systemd/system/umount.target usr/lib/systemd/system/umount.target 465 13b6f2aa3150e1950ffc646a64ade207757b6544009ab776a7d2ab5ea134952e
+  usr/lib/systemd/systemd usr/lib/systemd/systemd 141776 e547e7b09809e63fdaaef2a6a703f4db97d4a1f8c790d67c4d2438e6c7227228
+  usr/lib/systemd/systemd-executor usr/lib/systemd/systemd-executor 154176 d254a2e199cec12e63188f78bd073bafe89dc29fbe3c860c2d626fce2563bbf5
+  usr/lib/systemd/systemd-shutdown usr/lib/systemd/systemd-shutdown 55760 8c02ee0ac53416b5e42f5cee603db1efd648961fb9449d759cbe448eaf5d52ac
+  usr/share/dbus-1/system.d/org.freedesktop.systemd1.conf usr/share/dbus-1/system.d/org.freedesktop.systemd1.conf 23010 42529cc9b571a23e0e28ec96c7855bb8c2ccb277e626c3dd305bc5b5bd485af5
+systemd-userdbd=259.5-0ubuntu3 52144 741b39ca5b79732acc07ba92a290c00195bc92078d464f93c661ac74a033853f
+  usr/lib/systemd/system/systemd-userdbd.service usr/lib/systemd/system/systemd-userdbd.service 1221 246a9d88122ec37f77e4fadb9a8a61c682219d7a23d84c2e0e65ed46f5705923
+  usr/lib/systemd/system/systemd-userdbd.socket usr/lib/systemd/system/systemd-userdbd.socket 708 851b6e4833c2de70b608a67558e819306ef6282953cb8ee70f0a027365aaec51
+  usr/lib/systemd/systemd-userdbd usr/lib/systemd/systemd-userdbd 27088 ee763089ee369cc2776fdd52ebbca7515d16a79ee8be5fb25d15203ff6543913
+  usr/lib/systemd/systemd-userwork usr/lib/systemd/systemd-userwork 31184 75c3895d2d933da97e9fcce39ab4c4a2aaa2575da1469672f08af745849cd4ee
+dbus=1.16.2-2ubuntu4 24152 3e19a3e85d696b164a1a0e0419b919ceb19cd9d89b6fdbb0d1c4caa0f6e5e526
+  usr/lib/systemd/system/dbus.service usr/lib/systemd/system/dbus.service 597 b93a3f6c035b77c4bff7c5041a6c858d167ce6f1db48a19ef6419c84070d91e8
+dbus-system-bus-common=1.16.2-2ubuntu4 55898 96a330e99f4d130d3aa1842881488f507d11ec46d897f410fe7afad14ed8c3a4
+  usr/lib/systemd/system/dbus.socket usr/lib/systemd/system/dbus.socket 215 e86bc96a7b0a8f67d52b62e4095933adda15c2ca7fa5740d774cf9803f673e81
+  usr/share/dbus-1/system.conf usr/share/dbus-1/system.conf 5807 c0a02340950ce376ccee26d58df2c77466c534dcd368b3486b4b6a60d3741f6b
+dbus-daemon=1.16.2-2ubuntu4 118996 5e8b9f5527234cfb15f95f8449595e4118aa6a378f71b9472ba718c4e253508b
+  usr/bin/dbus-daemon usr/bin/dbus-daemon 236256 bd0a019f1c4ed911eeb974f6e396d1eae9777ebac19a773361c1291a90addc5c
+dbus-bin=1.16.2-2ubuntu4 40052 9c191045a54eae56c583e4c29993ed75c521fbc18f312820387e0e8a514ab76a
+  usr/bin/dbus-send usr/bin/dbus-send 35192 796e299ebd29be19795cc01d9f44a627c44e5bf17388efba868d569e263b5fc8
+base-files=14ubuntu6 75050 b766d8381fadc5e22249ba34632798dab333f9d896108092ce0f2d220b1b0537
+  usr/lib/os-release usr/lib/os-release 402 fb8b42d368e509d8b012d009dd626d0a1f860cccc105e8806da5c2ab9e59a237
+dash=0.5.12-12ubuntu3 96008 563091a9b615a5a59951c2cc4478163d099df366a051113e8ce5bb2baab7f0c8
+  usr/bin/dash bin/sh 129856 c626229526bb58ec2d0f585f3c3ae1412e6f973b4353385042d11c38d8426917
+libacl1=2.3.2-2 16752 77f8d49c031182bbd6c4fe4ec9ad49edb5d4607f2dac795fc6932dce0e8f541e
+  usr/lib/x86_64-linux-gnu/libacl.so.1.1.2302 usr/lib/x86_64-linux-gnu/libacl.so.1 38984 534d062c6b873081a5f5623627bdeb7d8339087c434be758493ad87c87e257ab
+libapparmor1=5.0.0~beta1-0ubuntu7 50522 78e66b3c6096e05898796ccb454c7089af6d360e042cf8cc5a5e535a924b8cad
+  usr/lib/x86_64-linux-gnu/libapparmor.so.1.29.4 usr/lib/x86_64-linux-gnu/libapparmor.so.1 84960 396c3a4957777ec186dec57fb44a9b140379f213eeeeb39386b87cdc5cf15c73
+libaudit1=1:4.1.2-1build1 54958 d3b8aa4efc9851ad9641ef2b1cc13d125c7c45d167e53527c694255d0c47b68f
+  usr/lib/x86_64-linux-gnu/libaudit.so.1.0.0 usr/lib/x86_64-linux-gnu/libaudit.so.1 178336 413e8181ff53e8f28a6f33b0e4dcd5ba6471655c22f821fb0550d1ba522205e7
+libblkid1=2.41.3-3ubuntu2 125042 f2caf1f807c0b203e5f4545c3010ac34b2dd5f546704e5b1b9c62a41d483771e
+  usr/lib/x86_64-linux-gnu/libblkid.so.1.1.0 usr/lib/x86_64-linux-gnu/libblkid.so.1 240696 833b9e2be89934aec5d23cce05d7bc5470ff3a46d43a3564f00fd9fe677d4691
+libbpf1=1:1.6.3-1ubuntu1 184746 ec7e4acb71b824e218da4d78496b44827d2a33100e7230732002d3459872e993
+  usr/lib/x86_64-linux-gnu/libbpf.so.1.6.3 usr/lib/x86_64-linux-gnu/libbpf.so.1 432456 fe891e11e8c485fc01592e4894d35bd37b046f2fadb47141787ae842ea8656ef
+libc6=2.43-2ubuntu2 2103270 c13775dc0c984403f3fcad229d14507a9f387763bd07ace1e5f93897ee6b8434
+  usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 lib64/ld-linux-x86-64.so.2 254864 223b94a42758f2434da331cc0aa62db1af5b456481762c5caceefa1a2d1eb8fb
+  usr/lib/x86_64-linux-gnu/libc.so.6 usr/lib/x86_64-linux-gnu/libc.so.6 2186512 d763925433ff9b757390549e1b20c085f5e6de27ae700fe89194178d96a8a2b0
+  usr/lib/x86_64-linux-gnu/libm.so.6 usr/lib/x86_64-linux-gnu/libm.so.6 1198376 670fb59bd462ee2f833e2ed7c0a1814e0dcdbec0b8bfa048bec46e2e6fd66334
+libcap-ng0=0.8.5-4build5 14366 ef20434fbf03076d238155e937870cf389884ae81bd8c3569ff6043aef6da398
+  usr/lib/x86_64-linux-gnu/libcap-ng.so.0.0.0 usr/lib/x86_64-linux-gnu/libcap-ng.so.0 26928 60c767df6642a42ee28bf9a5b8975fe7ed59d4d87372b2737ccdf1a0ef1b268f
+libcrypt1=1:4.5.1-1 90730 57ab343c3dd28ce7101dc4e23de4e9d5bd3e58c6cb0ecd5ba0c42a877fc8868a
+  usr/lib/x86_64-linux-gnu/libcrypt.so.1.1.0 usr/lib/x86_64-linux-gnu/libcrypt.so.1 215128 212437df8afcd4004965550cb6df2d0eeb8cad736f7a13a89dcec455182429a6
+libdbus-1-3=1.16.2-2ubuntu4 186306 af7be2be588d15a16c696ab43ba3e92bd5f9a6850e8780234059b02a67716e58
+  usr/lib/x86_64-linux-gnu/libdbus-1.so.3.38.3 usr/lib/x86_64-linux-gnu/libdbus-1.so.3 321920 bb0b37afa67c7b6d664ca189f63fb92e75a690a340c4c13a149cc4dfbd8249ff
+libelf1t64=0.194-4 57140 c2feae172b14d2a8317348023c5e0b6572314c097a9f7b8225c62b0988cc8d92
+  usr/lib/x86_64-linux-gnu/libelf-0.194.so usr/lib/x86_64-linux-gnu/libelf.so.1 133928 f77db7b4cfa02c98aa5918caf1f02b6cf37a5998e2e5cc8e43e664dbb72c87fa
+libexpat1=2.7.4-1 93950 ef78089497946219cac03209d951bbfff93480104e791b770a7bf6429452e475
+  usr/lib/x86_64-linux-gnu/libexpat.so.1.11.2 usr/lib/x86_64-linux-gnu/libexpat.so.1 182608 093e973baf0b0c786d32fd89d1f6904b794af28e489d20198b9fe0729fd39765
+libgcc-s1=16-20260322-1ubuntu1 80312 2fb4d81c14fdf34251639ae82f5181f9f98480ea16125d535571ac1be9db3065
+  usr/lib/x86_64-linux-gnu/libgcc_s.so.1 usr/lib/x86_64-linux-gnu/libgcc_s.so.1 187120 9d339ecb409578d6a5d587e6c537a8f9589b8a13fefba30d167433a4b5758bee
+libmount1=2.41.3-3ubuntu2 158044 c0bd8dbe186941f2aaf2b1536d1b48084a7ceda68369afb7f66391b9bcacba36
+  usr/lib/x86_64-linux-gnu/libmount.so.1.1.0 usr/lib/x86_64-linux-gnu/libmount.so.1 338728 62c7444572d9ae0de91ddcf7f334a952ba94f5f582f38ee2032914813af3892f
+libnss-systemd=259.5-0ubuntu3 225644 6164d2f0df197ba208afc081a26e2b68355327371133c4b7aea45c99e2e86c00
+  usr/lib/x86_64-linux-gnu/libnss_systemd.so.2 usr/lib/x86_64-linux-gnu/libnss_systemd.so.2 440856 d2923cb44b487c7e1aedf8555d6b08cc411414908dd832c677b4f695e5e69f18
+libpcre2-8-0=10.46-1build1 256534 3e116766f1a7b149994d4745556023d993d26401223d1595520a991d4ba737fb
+  usr/lib/x86_64-linux-gnu/libpcre2-8.so.0.14.0 usr/lib/x86_64-linux-gnu/libpcre2-8.so.0 699056 4a6b6b2078685b074869d75cb068664d7da6b3036df7bca0442b1bbbd4ac7e65
+libseccomp2=2.6.0-2ubuntu5 53010 c5e4b198f251da0ede226fd179830bd8767482821a1773f835358f726795cb16
+  usr/lib/x86_64-linux-gnu/libseccomp.so.2.6.0 usr/lib/x86_64-linux-gnu/libseccomp.so.2 186888 df995d80c824876afc38528b5e71d258e1844eb524cd9d34f9a7898562fd99e7
+libselinux1=3.9-4build1 90316 3ce3aea44b2ec00780c48b1b8e1f7e672166ec3ccac14b0eae8890e55983061e
+  usr/lib/x86_64-linux-gnu/libselinux.so.1 usr/lib/x86_64-linux-gnu/libselinux.so.1 199120 7538ee77765a27966563c0d22437a3080dcdb346ff76cc16d71a3ce3379a716a
+libssl3t64=3.5.5-1ubuntu3 2359122 fe78b8124fb6c8c0d7efc8f2bd8d5e0d3f217351f520a3b4652ee0afe24143c2
+  usr/lib/x86_64-linux-gnu/libcrypto.so.3 usr/lib/x86_64-linux-gnu/libcrypto.so.3 6382432 8946a686a9dbdc005a2d3af600493f5289d7a8989893ce6d4b98a9547d392402
+libsystemd-shared=259.5-0ubuntu3 2461656 a97ce6eef1b3335758024c62ab6175ffcc69b5d3c7e2016ade239c39865a5130
+  usr/lib/x86_64-linux-gnu/systemd/libsystemd-core-259.so usr/lib/x86_64-linux-gnu/systemd/libsystemd-core-259.so 2488904 adc50e796ad76ef2c2643c797a25d48d4132387ef64a0e629e53d2111c4b0f1d
+  usr/lib/x86_64-linux-gnu/systemd/libsystemd-shared-259.so usr/lib/x86_64-linux-gnu/systemd/libsystemd-shared-259.so 5001176 78685f66bfa9b6bc4e28d1364d024fc3c3aa7252d9e7ee46e78a7ff1863ccf8e
+libsystemd0=259.5-0ubuntu3 479750 a93b416fd58067a14061763bfc9a23d18b0d4e0914b9a678ff7795e02f71d532
+  usr/lib/x86_64-linux-gnu/libsystemd.so.0.42.0 usr/lib/x86_64-linux-gnu/libsystemd.so.0 1127960 5250db9dbf86eff4003a287efe752f7c38de8f42db3081d2fec825697fb3c79c
+libzstd1=1.5.7+dfsg-3 308174 34365d611ccf1f717f90a92fbe52ed96ae1829ab9be363c68a83563322797f8f
+  usr/lib/x86_64-linux-gnu/libzstd.so.1.5.7 usr/lib/x86_64-linux-gnu/libzstd.so.1 796824 060eeb79531d435306665fd78329d8a9dd579f95876c5960bb67937825362a80
+zlib1g=1:1.3.dfsg+really1.3.1-1ubuntu3 63922 c45bbbf9c87457d90b8ba38720c5f01b9388c380d40f303c26f5c4953932da26
+  usr/lib/x86_64-linux-gnu/libz.so.1.3.1 usr/lib/x86_64-linux-gnu/libz.so.1 121272 fbf56b0e59287033b6579bbbeae2f9de2fe86ad5bf2bd44d44aad67a15109318

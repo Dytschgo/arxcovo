@@ -21,6 +21,12 @@ platform = 'cfg(target_os = "linux")'
 filter = 'test(=service::owner_agreement::account_exchange::native_transport::tests::native_process_records_reach_exchange_checks)'
 success-output = "final"
 
+# Distinguish a completed manager exchange from a refused kernel prerequisite.
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "linux")'
+filter = 'test(=service::owner_agreement::account_exchange::guest_manager::tests::original_handle_and_live_state_are_both_required)'
+success-output = "final"
+
 # Inherit the default test configuration and capture identities from each CI run.
 [profile.windows-ci.junit]
 path = "junit.xml"

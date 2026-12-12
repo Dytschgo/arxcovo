@@ -466,7 +466,7 @@ test('Rust retains every native, Python and package validation with exact comman
         shell: pwsh
         run: ./tools/acceptance/test-paused-trial-acl.ps1`,
     `name: Pin Windows cluster quarantine scope
-        run: python -I -m unittest discover -s tools/ci -p 'test_windows_cluster_quarantine.py'`,
+        run: python -I -m unittest discover -s tools/ci -p 'test_windows_cluster_quarantine*.py'`,
     `name: Pin hosted guest PowerShell quarantine scope
         run: python -I -B -m unittest discover -s tools/ci -p 'test_guest_ps_quarantine.py'`,
     `if: runner.os == 'Linux'

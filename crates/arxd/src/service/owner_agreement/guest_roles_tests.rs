@@ -1,4 +1,7 @@
 //! Synthetic Linux libtests. Never open the production endpoint or invoke NSS.
+#[path = "guest_channel_tests.rs"]
+mod channel;
+
 use super::*;
 use lookup::{Packing, tests::paired::checked};
 use roles::{
