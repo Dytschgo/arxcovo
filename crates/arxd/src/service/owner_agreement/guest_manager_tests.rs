@@ -121,6 +121,9 @@ fn request(
     assert!(has(method));
     if matches!(method, "GetUnitByPIDFD" | "Get") {
         assert!(has(OWNER));
+        if method == "Get" {
+            assert!(has("/org/freedesktop/systemd1/unit/arx_2dlookup_2eservice"));
+        }
     } else {
         assert!(has(DRIVER));
     }
@@ -155,7 +158,12 @@ fn hello(server: &mut UnixStream) {
     server.write_all(b"AGREE_UNIX_FD\r\n").unwrap();
     expect(server, b"BEGIN\r\n");
     assert!(request(server, 1, "Hello", None).is_empty());
-    name(server, 1, CLIENT);
+    let mut welcome = vec![0; 16];
+    welcome[..4].copy_from_slice(&[b'l', 2, 1, 1]);
+    number_field(&mut welcome, 5, 1);
+    text_field(&mut welcome, 6, CLIENT);
+    text_field(&mut welcome, 7, DRIVER);
+    text_field(&mut welcome, 8, "s");
     let mut acquired = vec![0; 16];
     acquired[..4].copy_from_slice(&[b'l', 4, 1, 1]);
     text_field(&mut acquired, 1, DRIVER_PATH);
@@ -166,7 +174,9 @@ fn hello(server: &mut UnixStream) {
     text_field(&mut acquired, 8, "s");
     let mut body = Vec::new();
     string(&mut body, CLIENT);
-    server.write_all(&finish(acquired, 3, &body)).unwrap();
+    let mut queued = finish(welcome, 2, &body);
+    queued.extend(finish(acquired, 3, &body));
+    server.write_all(&queued).unwrap();
 }
 
 fn owner(server: &mut UnixStream, serial: u32, value: &str) {
@@ -176,6 +186,10 @@ fn owner(server: &mut UnixStream, serial: u32, value: &str) {
 }
 
 fn identify(server: &mut UnixStream, pid: u32) {
+    driver_identity(server, pid, 0, OWNER);
+}
+
+fn driver_identity(server: &mut UnixStream, pid: u32, uid: u32, final_owner: &str) {
     hello(server);
     assert!(request(server, 2, "GetId", None).is_empty());
     name(server, 2, &hex::encode(pins().bus_id));
@@ -188,8 +202,10 @@ fn identify(server: &mut UnixStream, pid: u32) {
     }
     let body = request(server, 5, "GetConnectionUnixUser", None);
     assert_eq!(wire::single_string(&body).unwrap(), OWNER);
-    reply(server, 5, DRIVER, "u", &[0; 4]);
-    owner(server, 6, OWNER);
+    reply(server, 5, DRIVER, "u", &uid.to_le_bytes());
+    if uid == 0 {
+        owner(server, 6, final_owner);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -204,79 +220,132 @@ enum Case {
     MissingEvidence,
 }
 
-fn observe(server: &mut UnixStream, case: Case, task: super::super::Task) {
-    let unit = pins().service;
-    owner(server, 7, OWNER);
-    for serial in 8..=17 {
-        if serial == 8 || serial == 16 {
-            assert_eq!(
-                request(server, serial, "GetUnitByPIDFD", Some(task.pidfs)),
-                [0; 4]
-            );
-            let mut body = Vec::new();
-            string(&mut body, &unit.object);
-            string(&mut body, &unit.id);
-            body.resize(body.len().next_multiple_of(4), 0);
-            body.extend(16u32.to_le_bytes());
-            let changed = serial == 16 && case == Case::Restart;
-            body.extend([if changed { 6 } else { 5 }; 16]);
-            reply(server, serial, OWNER, "osay", &body);
-            if changed {
-                return;
-            }
-        } else if serial == 17 {
-            owner(
-                server,
-                serial,
-                if case == Case::NewOwner {
-                    ":1.8"
-                } else {
-                    OWNER
-                },
-            );
-        } else {
-            let mut body = Vec::new();
-            let (interface, key, value) = match serial {
-                9 => (
-                    UNIT,
-                    "LoadState",
-                    if case == Case::Unloaded {
-                        "error"
-                    } else {
-                        "loaded"
-                    },
-                ),
-                10 => (UNIT, "ActiveState", "active"),
-                11 => (UNIT, "SubState", "running"),
-                12 => (SERVICE, "Type", "exec"),
-                13 => (SERVICE, "MainPID", ""),
-                14 => (SERVICE, "UID", ""),
-                _ => (SERVICE, "GID", ""),
-            };
-            string(&mut body, interface);
-            string(&mut body, key);
-            assert_eq!(request(server, serial, "Get", None), body);
-            let mut variant = Vec::new();
-            if !value.is_empty() {
-                variant.extend([1, b's', 0]);
-                string(&mut variant, value);
-            } else {
-                variant.extend([1, b'u', 0, 0]);
-                let n = match serial {
-                    13 => task.pid + u32::from(case == Case::Sibling),
-                    14 => task.uids[0] ^ u32::from(case == Case::RecycledUid),
-                    _ => task.gids[0],
-                };
-                variant.extend(n.to_le_bytes());
-            }
-            reply(server, serial, OWNER, "v", &variant);
-            if matches!(
-                (serial, case),
-                (9, Case::Unloaded) | (13, Case::Sibling) | (14, Case::RecycledUid)
-            ) {
-                return;
+fn pidfd_reply(server: &mut UnixStream, serial: u32, pidfs: FileId, invocation: Id) {
+    assert_eq!(
+        request(server, serial, "GetUnitByPIDFD", Some(pidfs)),
+        [0; 4]
+    );
+    let mut body = Vec::new();
+    string(
+        &mut body,
+        "/org/freedesktop/systemd1/unit/arx_2dlookup_2eservice",
+    );
+    string(&mut body, "arx-lookup.service");
+    body.resize(body.len().next_multiple_of(4), 0);
+    body.extend(16u32.to_le_bytes());
+    body.extend(invocation);
+    reply(server, serial, OWNER, "osay", &body);
+}
+
+fn properties(
+    server: &mut UnixStream,
+    mut serial: u32,
+    main: Credentials,
+    dynamic: bool,
+    wrong: Option<&str>,
+) -> u32 {
+    let text = |value: &str| {
+        let mut out = vec![1, b's', 0];
+        string(&mut out, value);
+        out
+    };
+    let number = |n: u32| [b"\x01u\0\0".as_slice(), &n.to_le_bytes()].concat();
+    let boolean = |b: bool| vec![1, b'b', 0, 0, u8::from(b), 0, 0, 0];
+    let mut dropin = Vec::new();
+    string(
+        &mut dropin,
+        "/etc/systemd/system/arx-lookup.service.d/10-paired.conf",
+    );
+    let mut paths = b"\x02as\0".to_vec();
+    paths.extend((dropin.len() as u32).to_le_bytes());
+    paths.extend(dropin);
+    let mut invocation = b"\x02ay\0\x10\0\0\0".to_vec();
+    invocation.extend([5; 16]);
+    let mut expected = vec![
+        (UNIT, "LoadState", text("loaded")),
+        (UNIT, "ActiveState", text("active")),
+        (UNIT, "SubState", text("running")),
+        (SERVICE, "Type", text("exec")),
+        (SERVICE, "MainPID", number(main.pid)),
+        (SERVICE, "UID", number(main.uid)),
+        (SERVICE, "GID", number(main.gid)),
+        (UNIT, "Id", text("arx-lookup.service")),
+        (UNIT, "InvocationID", invocation),
+        (
+            UNIT,
+            "FragmentPath",
+            text("/etc/systemd/system/arx-lookup.service"),
+        ),
+        (UNIT, "DropInPaths", paths),
+        (SERVICE, "NoNewPrivileges", boolean(true)),
+        (SERVICE, "Restart", text("no")),
+        (SERVICE, "NRestarts", number(0)),
+        (SERVICE, "DynamicUser", boolean(dynamic)),
+    ];
+    if dynamic {
+        expected.push((SERVICE, "User", text("arx-lookup")));
+    }
+    for (interface, key, mut value) in expected {
+        let mut body = Vec::new();
+        string(&mut body, interface);
+        string(&mut body, key);
+        assert_eq!(request(server, serial, "Get", None), body);
+        if wrong == Some(key) {
+            match key {
+                "DropInPaths" => {
+                    string(&mut value, "/etc/extra.conf");
+                    let len = (value.len() - 8) as u32;
+                    value[4..8].copy_from_slice(&len.to_le_bytes());
+                }
+                "InvocationID" => value[8] ^= 1,
+                _ if value[1] == b's' => value = text("other"),
+                _ => value[4] ^= 1,
             }
         }
+        reply(server, serial, OWNER, "v", &value);
+        serial += 1;
+        if wrong == Some(key) {
+            break;
+        }
+    }
+    serial
+}
+
+fn observe(server: &mut UnixStream, case: Case, task: super::super::Task) {
+    owner(server, 7, OWNER);
+    pidfd_reply(server, 8, task.pidfs, [5; 16]);
+    let wrong = match case {
+        Case::Unloaded => Some("LoadState"),
+        Case::Sibling => Some("MainPID"),
+        Case::RecycledUid => Some("UID"),
+        _ => None,
+    };
+    let main = Credentials {
+        pid: task.pid,
+        uid: task.uids[0],
+        gid: task.gids[0],
+    };
+    let serial = properties(server, 9, main, false, wrong);
+    if wrong.is_some() {
+        return;
+    }
+    let changed = case == Case::Restart;
+    pidfd_reply(
+        server,
+        serial,
+        task.pidfs,
+        [if changed { 6 } else { 5 }; 16],
+    );
+    if !changed {
+        owner(
+            server,
+            serial + 1,
+            if case == Case::NewOwner {
+                ":1.8"
+            } else {
+                OWNER
+            },
+        );
     }
 }
 
@@ -305,8 +374,105 @@ impl Measurement for Witness {
     }
 }
 
+fn guest_pins() -> Pins<'static> {
+    let mut guest = pins();
+    guest.candidate.id = "arx-candidate.service".into();
+    guest.candidate.object = "/org/freedesktop/systemd1/unit/arx_2dcandidate_2eservice".into();
+    guest.service.id = "arx-lookup.service".into();
+    guest.service.object = "/org/freedesktop/systemd1/unit/arx_2dlookup_2eservice".into();
+    guest
+}
+
 fn enrolled() -> Enrollment {
-    Enrollment::peer(Role::Candidate, &pins(), backing()).unwrap()
+    let mut e = Enrollment::peer(Role::Candidate, &guest_pins(), backing()).unwrap();
+    // The private socket pair belongs to the ordinary test login. Exercise
+    // the actual pidfd without needing a DynamicUser allocation on the host.
+    e.profile.fixed = Some((geteuid().as_raw(), getegid().as_raw()));
+    e
+}
+
+#[test]
+fn only_canonical_services_and_matching_live_ids_can_enroll() {
+    use super::super::Task;
+    let task = |uid| Task {
+        pidfs: FileId { dev: 1, ino: 2 },
+        pid: 42,
+        tgid: 42,
+        uids: [uid; 4],
+        gids: [uid; 4],
+        exited: false,
+    };
+    for (unit, uid) in [
+        ("arx-candidate.service", 980),
+        ("arx-observer.service", 981),
+        ("arx-lookup.service", 61184),
+    ] {
+        let profile = enroll::Profile::named(unit).unwrap();
+        assert!(profile.credentials(task(uid)).is_ok());
+        assert!(profile.credentials(task(uid - 1)).is_err());
+        let mut mixed = task(uid);
+        mixed.uids[3] += 1;
+        assert!(profile.credentials(mixed).is_err());
+        mixed = task(uid);
+        mixed.gids = [uid + 1; 4];
+        assert!(profile.credentials(mixed).is_err());
+        mixed = task(uid);
+        mixed.tgid += 1;
+        assert!(profile.credentials(mixed).is_err());
+    }
+    assert!(enroll::LOOKUP.credentials(task(65519)).is_ok());
+    assert!(enroll::LOOKUP.credentials(task(65520)).is_err());
+    assert!(enroll::Profile::named("arx-lookup@1.service").is_err());
+    let mut p = guest_pins();
+    assert!(Enrollment::peer(Role::Service, &p, backing()).is_ok());
+    p.candidate.object.push_str("_alias");
+    assert!(Enrollment::peer(Role::Candidate, &p, backing()).is_err());
+    assert!(Enrollment::peer(Role::Service, &p, backing()).is_err());
+}
+
+#[test]
+fn each_dynamic_unit_property_is_required_even_with_a_valid_invocation() {
+    let main = Credentials {
+        pid: 42,
+        uid: 62000,
+        gid: 62000,
+    };
+    let keys = [
+        "LoadState",
+        "ActiveState",
+        "SubState",
+        "Type",
+        "MainPID",
+        "UID",
+        "GID",
+        "Id",
+        "InvocationID",
+        "FragmentPath",
+        "DropInPaths",
+        "NoNewPrivileges",
+        "Restart",
+        "NRestarts",
+        "DynamicUser",
+        "User",
+    ];
+    for wrong in std::iter::once(None).chain(keys.into_iter().map(Some)) {
+        let (client, mut server) = pair();
+        let worker = thread::spawn(move || {
+            identify(&mut server, 1);
+            properties(&mut server, 7, main, true, wrong);
+            assert_eq!(server.read(&mut [0]).unwrap(), 0);
+        });
+        let until = deadline();
+        let mut bus = Bus::authenticate(client, until).unwrap();
+        assert_eq!(
+            bus.identity(until).unwrap(),
+            (pins().bus_id, OWNER.to_owned())
+        );
+        let result = enroll::LOOKUP.state(&mut bus, OWNER, main, [5; 16], until);
+        assert_eq!(result.is_ok(), wrong.is_none(), "{wrong:?}");
+        drop(bus);
+        worker.join().unwrap();
+    }
 }
 
 #[test]
@@ -337,6 +503,36 @@ fn original_handle_and_live_state_are_both_required() {
         return;
     }
     let task = original.live(deadline()).unwrap();
+    assert!(super::identify(&original, "lookup.service", deadline()).is_err());
+    for drift in [false, true] {
+        let (client, mut server) = pair();
+        let worker = thread::spawn(move || {
+            identify(&mut server, 1);
+            let main = Credentials {
+                pid: task.pid,
+                uid: task.uids[0],
+                gid: task.gids[0],
+            };
+            let mut serial = 7;
+            pidfd_reply(&mut server, serial, task.pidfs, [5; 16]);
+            for pass in 0..2 {
+                let wrong = (drift && pass == 1).then_some("InvocationID");
+                serial = properties(&mut server, serial + 1, main, false, wrong);
+                if wrong.is_some() {
+                    break;
+                }
+                pidfd_reply(&mut server, serial, task.pidfs, [5; 16]);
+                serial += 1;
+                owner(&mut server, serial, OWNER);
+            }
+            assert_eq!(server.read(&mut [0]).unwrap(), 0);
+        });
+        let until = deadline();
+        let bus = Bus::authenticate(client, until).unwrap();
+        let result = enroll::identify_on(&original, enrolled().profile, bus, until);
+        assert_eq!(result.ok(), (!drift).then_some([5; 16]));
+        worker.join().unwrap();
+    }
     for case in [
         Case::Valid,
         Case::Sibling,
@@ -364,7 +560,7 @@ fn original_handle_and_live_state_are_both_required() {
             let seen = result.unwrap();
             assert!(
                 seen.main.pid == task.pid
-                    && seen.unit == pins().service
+                    && seen.unit == guest_pins().service
                     && seen.invocation == [5; 16]
                     && seen.running
                     && seen.active
@@ -386,10 +582,11 @@ fn original_handle_and_live_state_are_both_required() {
 
 #[test]
 fn no_connection_after_deadline_and_no_fallback_on_missing_fd_negotiation() {
+    assert!(discover(0).is_err());
     assert!(
         GuestManager::connect(
             Role::Service,
-            &pins(),
+            &guest_pins(),
             backing(),
             Witness(Case::Valid, 0),
             0
@@ -412,16 +609,27 @@ fn no_connection_after_deadline_and_no_fallback_on_missing_fd_negotiation() {
 
 #[test]
 fn pinned_owner_must_be_pid_one() {
-    for pid in [1, 2] {
+    for (pid, uid, last, different_bus) in [
+        (1, 0, OWNER, false),
+        (2, 0, OWNER, false),
+        (1, 980, OWNER, false),
+        (1, 0, ":1.4", false),
+        (1, 0, OWNER, true),
+    ] {
         let (client, mut server) = pair();
         let worker = thread::spawn(move || {
-            identify(&mut server, pid);
+            driver_identity(&mut server, pid, uid, last);
             assert_eq!(server.read(&mut [0]).unwrap(), 0);
         });
         let until = deadline();
         let bus = Bus::authenticate(client, until).unwrap();
-        let result = GuestManager::start(enrolled(), bus, Witness(Case::Valid, 0), until);
-        assert_eq!(result.is_ok(), pid == 1);
+        let mut expected = enrolled();
+        expected.bus_id[0] ^= u8::from(different_bus);
+        let result = GuestManager::start(expected, bus, Witness(Case::Valid, 0), until);
+        assert_eq!(
+            result.is_ok(),
+            pid == 1 && uid == 0 && last == OWNER && !different_bus
+        );
         drop(result);
         worker.join().unwrap();
     }

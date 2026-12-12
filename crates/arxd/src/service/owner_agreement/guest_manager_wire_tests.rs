@@ -1,5 +1,36 @@
 use super::*;
 
+#[test]
+fn canonical_nonzero_bus_and_pidfd_ids_only() {
+    for (name, valid) in [
+        ("00112233445566778899aabbccddeeff", true),
+        ("00112233445566778899AABBCCDDEEFF", false),
+        ("00000000000000000000000000000000", false),
+        ("00112233445566778899aabbccddee", false),
+        ("00112233445566778899aabbccddeexx", false),
+    ] {
+        let mut body = Vec::new();
+        string(&mut body, name);
+        assert_eq!(bus_id(&body).is_ok(), valid);
+    }
+    let mut reply = b"\x02\0\0\0/u\0\0\x01\0\0\0a\0\0\0\x10\0\0\0".to_vec();
+    reply.extend([9; 16]);
+    assert_eq!(invocation(&reply, "/u", "a").unwrap(), [9; 16]);
+    assert!(invocation(&reply, "/v", "a").is_err());
+    assert!(invocation(&reply, "/u", "b").is_err());
+    for offset in [7, 14, 16] {
+        let mut malformed = reply.clone();
+        malformed[offset] ^= 1;
+        assert!(invocation(&malformed, "/u", "a").is_err());
+    }
+    assert!(invocation(&reply[..35], "/u", "a").is_err());
+    reply[20..].fill(0);
+    assert!(invocation(&reply, "/u", "a").is_err());
+    reply[20] = 1;
+    reply.push(0);
+    assert!(invocation(&reply, "/u", "a").is_err());
+}
+
 // Hand-written Properties.Get reply, independent of the sender's encoder.
 const REPLY: &[u8] = b"l\x02\x01\x01\x08\0\0\0\x01\0\0\0\x2f\0\0\0\
     \x05\x01u\0\x03\0\0\0\

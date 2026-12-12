@@ -5,6 +5,14 @@
 
 mod account_codec;
 mod account_exchange;
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+mod guest_exec_uapi;
 mod owner_compare;
 mod owner_local;
 mod owner_lookup;

@@ -61,6 +61,7 @@ class Contract(unittest.TestCase):
             VENDOR + "dbus.socket", VENDOR + "dbus.service", "usr/bin/dbus-daemon",
             "usr/share/dbus-1/system.conf", "usr/share/dbus-1/system.d/org.freedesktop.systemd1.conf",
             "lib64/ld-linux-x86-64.so.2", LIB + "libc.so.6", LIB + "libdbus-1.so.3",
+            LIB + "libgcc_s.so.1", LIB + "libm.so.6", LIB + "libsystemd.so.0", LIB + "libseccomp.so.2",
             LIB + "systemd/libsystemd-shared-259.so", LIB + "systemd/libsystemd-core-259.so",
         } <= names)
         with patch.object(base, "LOCK_SHA256", "0" * 64):

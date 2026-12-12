@@ -2,7 +2,7 @@
 //! address parser, autolaunch, library loading or reconnect.
 use super::{
     super::{super::transport_uapi as uapi, native_transport::ready},
-    Clock, FileId, Missing, Monotonic, Ns, Observation, Pidfd,
+    Clock, FileId, Id, Missing, Monotonic, Ns, Observation, Pidfd, SYSTEMD,
     wire::{self, DRIVER, DRIVER_PATH, Expected, Method, require},
 };
 use rustix::{
@@ -63,8 +63,30 @@ pub(super) struct Bus {
 }
 
 impl Bus {
-    pub(super) fn client_name(&self) -> &str {
-        &self.client
+    pub(super) fn open(until: Ns) -> Observation<Self> {
+        Self::authenticate(connect(until)?, until)
+    }
+
+    pub(super) fn owner(&mut self, until: Ns) -> Observation<String> {
+        let reply = self.driver("GetNameOwner", Some(SYSTEMD), "s", until)?;
+        let owner = wire::single_string(&reply)?;
+        require(wire::unique(owner) && owner != self.client)?;
+        Ok(owner.to_owned())
+    }
+
+    pub(super) fn identity(&mut self, until: Ns) -> Observation<(Id, String)> {
+        let id = wire::bus_id(&self.driver("GetId", None, "s", until)?)?;
+        let owner = self.owner(until)?;
+        // A unique name cannot transfer between connections on this bus.
+        for (method, wanted) in [
+            ("GetConnectionUnixProcessID", 1u32),
+            ("GetConnectionUnixUser", 0),
+        ] {
+            require(self.driver(method, Some(&owner), "u", until)? == wanted.to_le_bytes())?;
+        }
+        require(self.owner(until)? == owner)?;
+        self.quiet(until)?;
+        Ok((id, owner))
     }
 
     fn send(&self, bytes: &[u8], pass: Option<&Pidfd>, until: Ns) -> Observation<()> {
@@ -143,6 +165,8 @@ impl Bus {
         bus.send(b"BEGIN\r\n", None, until)?;
         let hello = bus.driver("Hello", None, "s", until)?;
         bus.client = wire::single_string(&hello)?.to_owned();
+        // dbus-daemon queues this directed signal with the Hello reply.
+        // Consume it once, even when both frames arrived in one write.
         bus.frame(Expected::Acquired, until)?;
         Ok(bus)
     }

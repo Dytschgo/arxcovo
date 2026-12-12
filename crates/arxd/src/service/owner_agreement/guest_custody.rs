@@ -470,10 +470,20 @@ impl<K: Kernel, M: Manager<K::Pidfd>, E: Evidence<K::Pidfd>, T: Clock> Resolver<
 }
 #[path = "guest_deadline.rs"]
 pub mod deadline;
+#[path = "guest_exec_guard.rs"]
+pub mod exec_guard;
+#[path = "guest_live.rs"]
+pub mod live;
 #[path = "owner_paths.rs"]
 pub mod owner_paths;
 #[path = "guest_roles.rs"]
 pub mod roles;
+#[path = "guest_sync.rs"]
+pub mod sync;
+#[path = "guest_view.rs"]
+pub mod view;
+#[path = "guest_witness.rs"]
+pub mod witness;
 
 #[cfg(test)]
 #[path = "guest_custody_tests.rs"]
