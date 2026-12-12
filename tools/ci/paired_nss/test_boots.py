@@ -15,6 +15,7 @@ from unittest.mock import Mock, call, mock_open, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boots
+import guest_units
 sys.path.pop(0)
 
 
@@ -295,6 +296,23 @@ class Pair(unittest.TestCase):
     def run_job(self):
         return boots.run_pair(self.inputs, started_ns=self.start, deadline_ns=self.end)
 
+    def test_both_boots_place_the_proof_port_at_the_candidate_socket_device(self):
+        self.run_job()
+        socket = guest_units.units()["etc/systemd/system/arx-candidate.socket"]
+        self.assertIn(b"ListenSpecial=/dev/vport0p1", socket.splitlines())
+        self.assertEqual(self.launch.call_count, 2)
+        for launch in self.launch.call_args_list:
+            args = launch.args[0]
+            devices = [args[i + 1] for i, arg in enumerate(args) if arg == "-device"]
+            # PCI slot order, not the order of -device arguments, determines
+            # the controller's virtio index. Port 1 must be on controller 0.
+            self.assertCountEqual(devices, [
+                "virtio-serial-pci,addr=0x4",
+                "virtserialport,chardev=proof,name=org.arxcovo.nss,nr=1",
+                "virtio-blk-pci,drive=d1,addr=0x5",
+                "virtio-blk-pci,drive=d2,addr=0x6",
+            ])
+
     def test_only_selected_disks_and_exact_prior_cross_the_boundary(self):
         report = self.run_job()
         for text in ("fixture", "1061", PIN.hex(), "1072"):
@@ -330,7 +348,6 @@ class Pair(unittest.TestCase):
                              "ro root=/dev/vda rootfstype=ext4 rootflags=noload panic=1 "
                              "console=ttyS0,115200n8 loglevel=7 systemd.log_target=console "
                              "systemd.log_level=info systemd.log_color=no systemd.show_status=yes")
-            self.assertIn("virtserialport,chardev=proof,name=org.arxcovo.nss", args)
             self.assertTrue(set(args).isdisjoint({"-net", "-netdev", "-virtfs", "-fsdev", "-enable-kvm"}))
             self.assertIn(f"fd={13 + i},set=2", args)
             self.assertIn("fd=12,set=1", args)

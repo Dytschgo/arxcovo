@@ -183,8 +183,10 @@ def _command(inputs, source, channel):
                    "console=ttyS0,115200n8 loglevel=7 systemd.log_target=console "
                    "systemd.log_level=info systemd.log_color=no systemd.show_status=yes",
         "-chardev", f"socket,id=proof,fd={channel},server=off",
-        "-device", "virtio-serial-pci,addr=0x7",
-        "-device", "virtserialport,chardev=proof,name=org.arxcovo.nss",
+        # Linux names /dev/vport0p1 by global virtio index and port number.
+        # Keep the controller below both disks in PCI slot order.
+        "-device", "virtio-serial-pci,addr=0x4",
+        "-device", "virtserialport,chardev=proof,name=org.arxcovo.nss,nr=1",
     ]
     for index, disk in enumerate((inputs.base, source), 1):
         argv.extend([
