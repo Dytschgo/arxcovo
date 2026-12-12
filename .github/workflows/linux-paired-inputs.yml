@@ -1,0 +1,52 @@
+name: Linux paired account inputs
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/linux-paired-inputs.yml
+      - tools/ci/paired_nss/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/linux-paired-inputs.yml
+      - tools/ci/paired_nss/**
+
+permissions:
+  contents: read
+
+jobs:
+  paired-inputs:
+    if: >-
+      ${{ github.repository == 'Dytschgo/arxcovo' &&
+          github.event.repository.private == false &&
+          ((github.event_name == 'pull_request' &&
+            github.event.pull_request.base.repo.full_name == github.repository &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            github.base_ref == 'main' && github.head_ref == 'test/linux-paired-account-boots') ||
+           (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Start the shared input check budget
+        shell: bash
+        run: |
+          /usr/bin/python3 -I -B -S - <<'PY'
+          import os, time
+          if any(key.upper().startswith(("LD_", "DYLD_")) for key in os.environ):
+              raise SystemExit("inherited loader override refused")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="ascii") as out:
+              print(f"ARX_HOSTED_START_NS={time.monotonic_ns()}", file=out)
+          PY
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        timeout-minutes: 2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Test the host protocol, sealed files and image builder
+        shell: bash
+        run: /usr/bin/python3 -I -B -m unittest discover -s tools/ci/paired_nss -p 'test_*.py' -v
+      - name: Read both ext4 images and verify the emulator without booting
+        shell: bash
+        run: /usr/bin/python3 -I -B -S tools/ci/paired_nss/check_inputs.py
