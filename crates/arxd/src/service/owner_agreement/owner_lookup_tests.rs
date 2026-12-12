@@ -3,7 +3,7 @@ use super::super::owner_compare::{Answers, GroupRow, LocalRows, Refusal};
 use super::*;
 use std::ptr::{null, null_mut};
 
-const LOGIN: &str = "fixture";
+pub(in super::super) const LOGIN: &str = "fixture";
 const USER: Passwd<'static> = Passwd {
     login: LOGIN,
     uid: 1061,
@@ -24,7 +24,7 @@ const WHEEL: Group<'static> = Group {
 };
 
 #[derive(Debug, PartialEq, Eq)]
-enum Call {
+pub(in super::super) enum Call {
     Forward(Vec<u8>),
     Reverse(u32),
     Primary(u32),
@@ -32,16 +32,16 @@ enum Call {
     Named(Vec<u8>),
 }
 
-struct Fixture {
+pub(in super::super) struct Fixture {
     forward: Passwd<'static>,
     reverse: Passwd<'static>,
     primary: Option<Group<'static>>,
     sudo: Option<Group<'static>>,
     wheel: Option<Group<'static>>,
-    raw: &'static [u32],
+    pub(in super::super) raw: &'static [u32],
     counts: Option<(i32, i32)>,
-    fail: Option<usize>,
-    calls: Vec<Call>,
+    pub(in super::super) fail: Option<usize>,
+    pub(in super::super) calls: Vec<Call>,
 }
 
 impl Default for Fixture {
@@ -61,6 +61,14 @@ impl Default for Fixture {
 }
 
 impl Fixture {
+    pub(in super::super) fn scripted(
+        &mut self,
+        login: &str,
+        evidence: &mut impl Qualification,
+    ) -> Result<Records, Error> {
+        collect(login, self, evidence)
+    }
+
     fn step(&mut self, call: Call) -> Result<(), Error> {
         self.calls.push(call);
         if self.fail == Some(self.calls.len()) {
@@ -143,7 +151,7 @@ impl Calls for Fixture {
     }
 }
 
-struct Evidence {
+pub(in super::super) struct Evidence {
     live_checks: usize,
     expires_at: Option<usize>,
     negatives: Vec<Vec<u8>>,
@@ -153,7 +161,14 @@ struct Evidence {
 }
 
 impl Evidence {
-    fn qualified() -> Self {
+    pub(in super::super) fn expired() -> Self {
+        Self {
+            expires_at: Some(1),
+            ..Self::qualified()
+        }
+    }
+
+    pub(in super::super) fn qualified() -> Self {
         Self {
             live_checks: 0,
             expires_at: None,
@@ -674,4 +689,4 @@ fn linked_entry_refuses_expired_context_before_lookup() {
 }
 
 #[path = "paired.rs"]
-mod paired;
+pub(in super::super) mod paired;

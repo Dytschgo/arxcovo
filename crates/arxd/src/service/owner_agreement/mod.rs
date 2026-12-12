@@ -1,11 +1,9 @@
-//! ADR 0101 proof 2. Exercise the local decoder, linked-libc adapter and
-//! three-view comparison together before any installed service wiring.
-//!
-//! All test data is synthetic. Live provider qualification, protected file
-//! custody, the authenticated exchange and final revalidation are separate
-//! prerequisites. These tests cannot establish either guest boot outcome.
+//! ADR 0101 proof 2. The installed crate includes this tree only in Linux
+//! tests. A standalone proof must build it separately with each role's libc
+//! and trusted local adapters. No live qualification or transport is supplied.
 
 mod account_codec;
+mod account_exchange;
 mod owner_compare;
 mod owner_local;
 mod owner_lookup;

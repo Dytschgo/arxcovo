@@ -1,27 +1,28 @@
-//! Synthetic proof 2 exchange. All identity, lifetime, time and custody
-//! observations are scripted. No live dispatch, transport or authority.
+//! Proof 2 exchange shared by the static candidate and system-glibc service.
+//! Trusted adapters inside owner_agreement must establish the fixed endpoint,
+//! enrollment and live evidence. The wire supplies none of those authorities.
 #![forbid(unsafe_code)]
 
-use super::super::super::super::account_codec::{self as codec, Call, Epoch, Operation};
-use super::super::super::super::owner_compare::{Agreement, Answers, Lookups, Refusal, Request};
-use super::super::super::super::owner_local::{self, with_local_rows};
-use super::super::super::super::owner_lookup::{self as lookup, Qualification};
-use super::super::super::collect;
-use super::{Fixture, provider};
+use super::account_codec::{self as codec, Call, Epoch, Operation};
+use super::owner_compare::{Agreement, Answers, Lookups, Refusal, Request};
+use super::owner_local::{self, with_local_rows};
+use super::owner_lookup::{self as lookup, Qualification};
+
 #[path = "exchange_custody.rs"]
 mod custody;
-use custody::{Sample, Snapshot, Step};
+use custody::Snapshot;
+pub(super) use custody::{Sample, Step};
 use std::collections::BTreeSet;
 use std::ffi::CStr;
 
-type Digest = [u8; 32];
-type Id = [u8; 16];
-type Ns = u64;
-struct Missing;
-type Observation<T> = Result<T, Missing>;
+pub(super) type Digest = [u8; 32];
+pub(super) type Id = [u8; 16];
+pub(super) type Ns = u64;
+pub(super) struct Missing;
+pub(super) type Observation<T> = Result<T, Missing>;
 
 #[derive(Debug, PartialEq, Eq)]
-enum Stop {
+pub(super) enum Stop {
     Missing,
     Clock,
     Enrollment,
@@ -36,7 +37,7 @@ enum Stop {
     Lookup(lookup::Error),
     Compare(Refusal),
 }
-type Checked<T> = Result<T, Stop>;
+pub(super) type Checked<T> = Result<T, Stop>;
 impl From<Missing> for Stop {
     fn from(_: Missing) -> Self {
         Self::Missing
@@ -49,16 +50,16 @@ impl From<codec::Error> for Stop {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Role {
+pub(super) enum Role {
     Candidate,
     Service,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Credentials {
-    pid: u32,
-    uid: u32,
-    gid: u32,
+pub(super) struct Credentials {
+    pub(super) pid: u32,
+    pub(super) uid: u32,
+    pub(super) gid: u32,
 }
 impl Credentials {
     fn valid(self) -> bool {
@@ -69,9 +70,9 @@ impl Credentials {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct FileId {
-    dev: u64,
-    ino: u64,
+pub(super) struct FileId {
+    pub(super) dev: u64,
+    pub(super) ino: u64,
 }
 impl FileId {
     fn valid(self) -> bool {
@@ -80,14 +81,14 @@ impl FileId {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Task {
-    pidfs: FileId,
-    pid: u32,
-    tgid: u32,
+pub(super) struct Task {
+    pub(super) pidfs: FileId,
+    pub(super) pid: u32,
+    pub(super) tgid: u32,
     // Real, effective, saved, filesystem. Require all four, shared namespaces.
-    uids: [u32; 4],
-    gids: [u32; 4],
-    exited: bool,
+    pub(super) uids: [u32; 4],
+    pub(super) gids: [u32; 4],
+    pub(super) exited: bool,
 }
 impl Task {
     fn matches(self, peer: Credentials, pidfs: FileId) -> bool {
@@ -101,38 +102,38 @@ impl Task {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Socket {
-    cookie: u64,
-    local: Credentials,
-    peer: Credentials,
-    peer_pidfs: FileId,
-    passcred: bool,
-    passpidfd: bool,
+pub(super) struct Socket {
+    pub(super) cookie: u64,
+    pub(super) local: Credentials,
+    pub(super) peer: Credentials,
+    pub(super) peer_pidfs: FileId,
+    pub(super) passcred: bool,
+    pub(super) passpidfd: bool,
 }
 
 /// Distinguish original handles from per-message handles, including on refusal.
-struct Connected<S, H> {
-    socket: S,
-    original: H,
+pub(super) struct Connected<S, H> {
+    pub(super) socket: S,
+    pub(super) original: H,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ReadKind {
+pub(super) enum ReadKind {
     Packet,
     VerifiedEnd,
     Ambiguous,
 }
 
 /// Keep multiplicity, truncation and unexpected controls separate.
-struct Message<H> {
-    kind: ReadKind,
-    bytes: usize,
-    truncated: bool,
-    control_truncated: bool,
-    controls: usize,
-    unexpected: bool,
-    credentials: Option<Credentials>,
-    sender: Option<H>,
+pub(super) struct Message<H> {
+    pub(super) kind: ReadKind,
+    pub(super) bytes: usize,
+    pub(super) truncated: bool,
+    pub(super) control_truncated: bool,
+    pub(super) controls: usize,
+    pub(super) unexpected: bool,
+    pub(super) credentials: Option<Credentials>,
+    pub(super) sender: Option<H>,
 }
 impl<H> Message<H> {
     fn clean(&self) -> bool {
@@ -148,10 +149,10 @@ impl<H> Message<H> {
     }
 }
 
-trait Kernel {
+pub(super) trait Kernel {
     type Socket;
     type Pidfd;
-    /// Script a new endpoint with its original peer handle.
+    /// Open the fixed, enrolled endpoint with its original peer handle.
     fn open(&mut self, role: Role, until: Ns) -> Observation<Connected<Self::Socket, Self::Pidfd>>;
     /// Re-observe own credentials, socket cookie, both options and original
     /// socket peer binding. Reject disconnection or inconsistent metadata.
@@ -167,19 +168,19 @@ trait Kernel {
         out: &mut [u8],
         until: Ns,
     ) -> Observation<Message<Self::Pidfd>>;
-    /// Script a per-call challenge. Only reuse detection is exercised here.
+    /// Generate a fresh unpredictable per-call challenge.
     fn challenge(&mut self, until: Ns) -> Observation<Digest>;
 }
 
-trait Clock {
+pub(super) trait Clock {
     fn now(&mut self) -> Observation<Ns>;
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct Unit {
-    object: String,
-    id: String,
-    definition: Digest,
+pub(super) struct Unit {
+    pub(super) object: String,
+    pub(super) id: String,
+    pub(super) definition: Digest,
 }
 impl Unit {
     fn valid(&self) -> bool {
@@ -192,49 +193,49 @@ impl Unit {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct Managed {
-    epoch: Epoch,
-    bus_id: Id,
-    owner: String,
-    unit: Unit,
-    invocation: Id,
-    active: bool,
-    running: bool,
-    main: Credentials,
+pub(super) struct Managed {
+    pub(super) epoch: Epoch,
+    pub(super) bus_id: Id,
+    pub(super) owner: String,
+    pub(super) unit: Unit,
+    pub(super) invocation: Id,
+    pub(super) active: bool,
+    pub(super) running: bool,
+    pub(super) main: Credentials,
 }
-trait Manager<H> {
+pub(super) trait Manager<H> {
     /// Independent manager state for the original task.
     fn observe(&mut self, original: &H, until: Ns) -> Observation<Managed>;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Files<'a> {
-    held: [FileId; 2],
-    named: [FileId; 2],
-    passwd: &'a [u8],
-    group: &'a [u8],
+pub(super) struct Files<'a> {
+    pub(super) held: [FileId; 2],
+    pub(super) named: [FileId; 2],
+    pub(super) passwd: &'a [u8],
+    pub(super) group: &'a [u8],
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct View<'a> {
-    epoch: Epoch,
-    files: Files<'a>,
-    policy: Digest,
-    candidate_launch: Digest,
-    service_launch: Digest,
+pub(super) struct View<'a> {
+    pub(super) epoch: Epoch,
+    pub(super) files: Files<'a>,
+    pub(super) policy: Digest,
+    pub(super) candidate_launch: Digest,
+    pub(super) service_launch: Digest,
 }
-trait Custody<H> {
+pub(super) trait Custody<H> {
     fn sample(&mut self, step: Step, until: Ns) -> Observation<Sample<'_>>;
     /// Check the enrolled view before connection and against the original peer.
     fn observe(&mut self, original: Option<&H>, until: Ns) -> Observation<View<'_>>;
 }
 
-/// Trusted synthetic enrollment, independent of the frames.
-struct Pins<'a> {
-    view: View<'a>,
-    candidate: Unit,
-    service: Unit,
-    bus_id: Id,
-    owner: String,
+/// Trusted enrollment, independent of the frames.
+pub(super) struct Pins<'a> {
+    pub(super) view: View<'a>,
+    pub(super) candidate: Unit,
+    pub(super) service: Unit,
+    pub(super) bus_id: Id,
+    pub(super) owner: String,
 }
 impl Pins<'_> {
     fn valid(&self) -> bool {
@@ -267,7 +268,7 @@ impl Pins<'_> {
 // exclusive state continuity is independently preserved.
 const CAP: usize = 256;
 type Draining<K> = (Ns, Connected<<K as Kernel>::Socket, <K as Kernel>::Pidfd>);
-struct Runtime<'a, K: Kernel, M, C, T> {
+pub(super) struct Runtime<'a, K: Kernel, M, C, T> {
     role: Role,
     pins: Pins<'a>,
     kernel: K,
@@ -282,7 +283,7 @@ struct Runtime<'a, K: Kernel, M, C, T> {
     draining: Vec<Draining<K>>,
 }
 impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'a, K, M, C, T> {
-    fn fresh_boot(
+    pub(super) fn fresh_boot(
         role: Role,
         pins: Pins<'a>,
         kernel: K,
@@ -487,7 +488,7 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Session<'_
 
 /// Trusted call sites only. Stored values never enter the wire context.
 #[derive(Clone, Copy)]
-enum Site<'a> {
+pub(super) enum Site<'a> {
     Bind(&'a str),
     Revalidate(&'a str, &'a str, u32),
     Preflight(&'a str, &'a str, u32),
@@ -557,9 +558,29 @@ impl<F: FnMut() -> Checked<()>, Q: Qualification> Qualification for Guard<'_, F,
         self.check()
     }
 }
+// Non-test proof builds have exactly one dispatch and no script parameter.
+fn dispatch(
+    login: &str,
+    evidence: &mut impl Qualification,
+    #[cfg(test)] script: Option<&mut tests::Script>,
+) -> Result<lookup::Records, lookup::Error> {
+    #[cfg(test)]
+    if let Some(script) = script {
+        return script.scripted(login, evidence);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        lookup::resolve_default(login, evidence)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(lookup::Error::Unverified)
+    }
+}
+
 fn resolve(
     login: &str,
-    source: &mut Fixture,
+    #[cfg(test)] script: Option<&mut tests::Script>,
     evidence: impl Qualification,
     boundary: impl FnMut() -> Checked<()>,
 ) -> Checked<lookup::Records> {
@@ -569,17 +590,40 @@ fn resolve(
         login,
         failed: None,
     };
-    collect(login, source, &mut guard).map_err(|e| guard.failed.unwrap_or(Stop::Lookup(e)))
+    dispatch(
+        login,
+        &mut guard,
+        #[cfg(test)]
+        script,
+    )
+    .map_err(|e| guard.failed.unwrap_or(Stop::Lookup(e)))
 }
 
 impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_, K, M, C, T> {
     /// Only the candidate decides. Use the original trusted call deadline
     /// (including earlier local work). This result never grants authority.
-    fn client<Q: Qualification>(
+    #[cfg(target_os = "linux")]
+    pub(super) fn client<Q: Qualification>(
         &mut self,
         site: Site<'_>,
         until: Ns,
         qualify: impl FnOnce(Ns) -> Observation<Q>,
+    ) -> Checked<Agreement> {
+        self.client_inner(
+            site,
+            until,
+            qualify,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn client_inner<Q: Qualification>(
+        &mut self,
+        site: Site<'_>,
+        until: Ns,
+        qualify: impl FnOnce(Ns) -> Observation<Q>,
+        #[cfg(test)] script: Option<&mut tests::Script>,
     ) -> Checked<Agreement> {
         if self.role != Role::Candidate {
             return Err(Stop::Enrollment);
@@ -593,13 +637,19 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
         }
         let snapshot = Snapshot::acquire(request, self, until)?;
         self.tick(until)?;
-        let candidate = resolve(login, &mut provider(false), qualify(until)?, || {
-            self.tick(until)?;
-            if self.custody.observe(None, until)? != view {
-                return Err(Stop::Custody);
-            }
-            self.tick(until).map(|_| ())
-        })?;
+        let candidate = resolve(
+            login,
+            #[cfg(test)]
+            script,
+            qualify(until)?,
+            || {
+                self.tick(until)?;
+                if self.custody.observe(None, until)? != view {
+                    return Err(Stop::Custody);
+                }
+                self.tick(until).map(|_| ())
+            },
+        )?;
         let (local_uid, local_gid) = snapshot.local_ids();
         let mut session = self.begin(Role::Candidate, until)?;
         let challenge = session.rt.kernel.challenge(until)?;
@@ -633,11 +683,25 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
     /// wire deadline. Tighten before EOF, qualification or reply. The
     /// service knows only its enrollment and the authenticated request.
     /// A successful send is never evidence of the client's decision.
-    fn serve<Q: Qualification>(
+    #[cfg(target_os = "linux")]
+    pub(super) fn serve<Q: Qualification>(
         &mut self,
         horizon: Ns,
-        host: &mut Fixture,
         qualify: impl FnOnce(Ns) -> Observation<Q>,
+    ) -> Checked<()> {
+        self.serve_inner(
+            horizon,
+            qualify,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn serve_inner<Q: Qualification>(
+        &mut self,
+        horizon: Ns,
+        qualify: impl FnOnce(Ns) -> Observation<Q>,
+        #[cfg(test)] script: Option<&mut tests::Script>,
     ) -> Checked<()> {
         let mut session = self.begin(Role::Service, horizon)?;
         let mut packet = [0; codec::MAX_REQUEST];
@@ -651,9 +715,13 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
         session.rt.burn(request.challenge)?;
         session.end()?;
         let evidence = qualify(session.until)?;
-        let facts = resolve(request.login, host, evidence, || {
-            session.check().map(|_| ())
-        })?;
+        let facts = resolve(
+            request.login,
+            #[cfg(test)]
+            script,
+            evidence,
+            || session.check().map(|_| ()),
+        )?;
         let reply = codec::encode_reply(request, facts.lookups(), session.check()?)?;
         session.send(&reply, codec::MAX_REPLY)?;
         session.rt.draining.push((session.until, session.conn));
@@ -661,5 +729,6 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
     }
 }
 
+#[cfg(test)]
 #[path = "exchange_tests.rs"]
 mod tests;

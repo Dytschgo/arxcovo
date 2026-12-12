@@ -285,7 +285,7 @@ fn collect(
     Ok(records)
 }
 
-/// This entry is compiled in the Linux test harness. Its only test refuses\n/// before any libc call. There is no qualified live caller yet.
+/// Fixed entry for both proof roles. There is no qualified live caller yet.
 /// Build once per role with its own qualified libc. This function cannot
 /// identify the linked libc, its NSS modules or the origin of an answer.
 #[cfg(target_os = "linux")]
@@ -344,4 +344,4 @@ mod linux {
 
 #[cfg(test)]
 #[path = "owner_lookup_tests.rs"]
-mod tests;
+pub(super) mod tests;
