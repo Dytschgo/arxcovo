@@ -183,7 +183,8 @@ fn observer_refuses_unbound_input_before_dispatch_and_burns_the_first_challenge(
                 first.call.challenge = [99; 32];
                 (Stop::Frame, 0)
             }
-            2 => (Stop::Frame, 0),
+            // Oversize fails in Link::receive before frame comparison.
+            2 => (Stop::Missing, 0),
             3 => {
                 scopes[1].call.challenge = [99; 32];
                 (Stop::Replay, 1)
@@ -232,9 +233,25 @@ fn observer_refuses_unbound_input_before_dispatch_and_burns_the_first_challenge(
                 provider(false).scripted(LOGIN, measurement)
             },
         );
-        assert_eq!(result, Err(stop));
-        assert_eq!(count, dispatched);
+        assert_eq!(result, Err(stop), "observer fault {fault}");
+        assert_eq!(count, dispatched, "observer fault {fault}");
     }
+}
+
+#[test]
+fn truncated_observer_request_reaches_frame_check_but_never_dispatches() {
+    let scope = plan(Boot::Control)[0];
+    let bytes = request(scope, Monotonic.now().unwrap()).unwrap();
+    let (_peer, stream) = queued(&bytes[..bytes.len() - 1]);
+    let mut channel = Some((stream, Proof::new(scope, End::Observer)));
+    let result = run(
+        Boot::Control,
+        &pins(),
+        backing(),
+        || channel.take().ok_or(Missing),
+        |_| panic!("truncated observer request reached lookup"),
+    );
+    assert_eq!(result, Err(Stop::Frame));
 }
 
 #[test]
