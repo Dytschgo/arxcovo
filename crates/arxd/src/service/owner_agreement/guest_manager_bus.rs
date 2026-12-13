@@ -3,6 +3,7 @@
 use super::{
     super::{super::transport_uapi as uapi, native_transport::ready},
     Clock, FileId, Id, Missing, Monotonic, Ns, Observation, Pidfd, SYSTEMD,
+    trace::{self, Step},
     wire::{self, DRIVER, DRIVER_PATH, Expected, Method, require},
 };
 use rustix::{
@@ -24,14 +25,21 @@ use std::{
 
 const PATH: &str = "/run/dbus/system_bus_socket";
 
+fn metadata_error(error: std::io::Error) -> Missing {
+    if let Some(code) = error.raw_os_error() {
+        trace::errno(code);
+    }
+    Missing
+}
+
 // Check each component without following the leaf. The proof also requires
 // a stable mount namespace and a qualified bus image, policy and listener.
 fn protected() -> Observation<FileId> {
     for path in ["/", "/run", "/run/dbus"] {
-        let m = std::fs::symlink_metadata(path).map_err(|_| Missing)?;
+        let m = std::fs::symlink_metadata(path).map_err(metadata_error)?;
         require(m.is_dir() && m.uid() == 0 && m.gid() == 0 && m.mode() & 0o022 == 0)?;
     }
-    let m = std::fs::symlink_metadata(PATH).map_err(|_| Missing)?;
+    let m = std::fs::symlink_metadata(PATH).map_err(metadata_error)?;
     require(m.file_type().is_socket() && m.uid() == 0 && m.gid() == 0 && m.nlink() == 1)?;
     Ok(FileId {
         dev: m.dev(),
@@ -42,6 +50,7 @@ fn protected() -> Observation<FileId> {
 pub(super) fn connect(until: Ns) -> Observation<OwnedFd> {
     require(Monotonic.now()? < until && !geteuid().is_root() && geteuid() == getuid())?;
     let socket = protected()?;
+    Step::SocketOpen.enter();
     let fd = net::socket_with(
         AddressFamily::UNIX,
         SocketType::STREAM,
@@ -49,8 +58,11 @@ pub(super) fn connect(until: Ns) -> Observation<OwnedFd> {
         None,
     )?;
     require(Monotonic.now()? < until)?;
+    Step::SocketConnect.enter();
     net::connect(&fd, &SocketAddrUnix::new(PATH)?)?;
+    Step::PeerCredentials.enter();
     let peer = uapi::peer_credentials(&fd)?;
+    Step::PeerCheck.enter();
     require(peer.pid > 0 && peer.uid == 0 && peer.gid == 0 && protected()? == socket)?;
     require(Monotonic.now()? < until)?;
     Ok(fd)
@@ -75,15 +87,20 @@ impl Bus {
     }
 
     pub(super) fn identity(&mut self, until: Ns) -> Observation<(Id, String)> {
+        Step::GetId.enter();
         let id = wire::bus_id(&self.driver("GetId", None, "s", until)?)?;
+        Step::GetNameOwner.enter();
         let owner = self.owner(until)?;
         // A unique name cannot transfer between connections on this bus.
-        for (method, wanted) in [
-            ("GetConnectionUnixProcessID", 1u32),
-            ("GetConnectionUnixUser", 0),
-        ] {
-            require(self.driver(method, Some(&owner), "u", until)? == wanted.to_le_bytes())?;
-        }
+        Step::GetConnectionUnixProcessId.enter();
+        let pid = self.driver("GetConnectionUnixProcessID", Some(&owner), "u", until)?;
+        Step::VerifyPidOne.enter();
+        require(pid == 1u32.to_le_bytes())?;
+        Step::GetConnectionUnixUser.enter();
+        let uid = self.driver("GetConnectionUnixUser", Some(&owner), "u", until)?;
+        Step::VerifyRoot.enter();
+        require(uid == 0u32.to_le_bytes())?;
+        Step::GetNameOwnerRecheck.enter();
         require(self.owner(until)? == owner)?;
         self.quiet(until)?;
         Ok((id, owner))
@@ -149,24 +166,29 @@ impl Bus {
             serial: 0,
         };
         let uid = hex::encode(geteuid().as_raw().to_string());
+        Step::AuthExternalSend.enter();
         bus.send(format!("\0AUTH EXTERNAL {uid}\r\n").as_bytes(), None, until)?;
         // The SASL server GUID and the ID of the message bus need not match.
         let mut ok = [0; 37];
+        Step::AuthExternalReply.enter();
         bus.read(&mut ok, until)?;
         require(
             ok.starts_with(b"OK ")
                 && ok.ends_with(b"\r\n")
                 && ok[3..35].iter().all(u8::is_ascii_hexdigit),
         )?;
+        Step::NegotiateFd.enter();
         bus.send(b"NEGOTIATE_UNIX_FD\r\n", None, until)?;
         let mut agree = *b"AGREE_UNIX_FD\r\n";
         bus.read(&mut agree, until)?;
         require(&agree == b"AGREE_UNIX_FD\r\n")?;
         bus.send(b"BEGIN\r\n", None, until)?;
+        Step::HelloSend.enter();
         let hello = bus.driver("Hello", None, "s", until)?;
         bus.client = wire::single_string(&hello)?.to_owned();
         // dbus-daemon queues this directed signal with the Hello reply.
         // Consume it once, even when both frames arrived in one write.
+        Step::NameAcquired.enter();
         bus.frame(Expected::Acquired, until)?;
         Ok(bus)
     }
@@ -209,6 +231,9 @@ impl Bus {
         let bytes = method.encode(self.serial, body);
         require(bytes.len() <= wire::MAX)?;
         self.send(&bytes, pass, until)?;
+        if method.member == "Hello" {
+            Step::HelloReply.enter();
+        }
         self.frame(
             Expected::Reply {
                 serial: self.serial,

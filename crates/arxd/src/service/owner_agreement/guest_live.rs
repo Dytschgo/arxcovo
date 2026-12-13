@@ -88,14 +88,24 @@ fn await_socket(path: &str, limit: Ns) -> Observation<()> {
     }
 }
 
-fn startup(user: Option<u32>, gate: &Cell<Gate>) -> Observation<Ns> {
-    let uid = rustix::process::getuid().as_raw();
+// Only lookup uses a dynamic identity. A matched, non-root pair below
+// systemd's dynamic range is labelled static. All other rejected pairs
+// (including mismatched IDs) keep the ordinary entry refusal.
+fn entry(user: Option<u32>, uid: u32, gid: u32, detail: &Cell<Option<i32>>) -> Observation<()> {
+    if user.is_none() && uid == gid && (1..61184).contains(&uid) {
+        detail.set(Some(100));
+    }
     require(
         user.map_or_else(
             || (61184..=65519).contains(&uid),
             |expected| uid == expected,
-        ) && rustix::process::getgid().as_raw() == uid,
-    )?;
+        ) && gid == uid,
+    )
+}
+
+fn startup(user: Option<u32>, gate: &Cell<Gate>, detail: &Cell<Option<i32>>) -> Observation<Ns> {
+    let uid = rustix::process::getuid().as_raw();
+    entry(user, uid, rustix::process::getgid().as_raw(), detail)?;
     gate.set(Gate::ExecGuard);
     exec_guard::lock()?;
     // Use the shared boot clock. An earlier start must never give
@@ -240,10 +250,18 @@ impl Supervisor for Schedule<'_> {
     }
 }
 
-fn run(role: Role, horizon: Ns, gate: &Cell<Gate>) -> Checked<()> {
+fn run(role: Role, horizon: Ns, gate: &Cell<Gate>, detail: &Cell<Option<i32>>) -> Checked<()> {
     let view = Enrollment::read(horizon, gate)?;
     gate.set(Gate::BusDiscovery);
-    let (bus, owner) = guest_manager::discover(horizon)?;
+    let (bus, owner) = match role {
+        Role::Candidate => guest_manager::discover(horizon)?,
+        Role::Service => {
+            let (result, status) =
+                guest_manager::trace::capture(|| guest_manager::discover(horizon));
+            detail.set(status);
+            result?
+        }
+    };
     let subject = Subject {
         view: &view,
         local: role,
@@ -287,7 +305,7 @@ fn run(role: Role, horizon: Ns, gate: &Cell<Gate>) -> Checked<()> {
 fn sealed(
     program: &str,
     user: Option<u32>,
-    run: impl FnOnce(Ns, &Cell<Gate>) -> Checked<()>,
+    run: impl FnOnce(Ns, &Cell<Gate>, &Cell<Option<i32>>) -> Checked<()>,
 ) -> Checked<()> {
     // Ordinary libtest invocations must return before any guest setup or
     // process-wide exit. Only the fixed PID 1 launch can report a status.
@@ -296,11 +314,17 @@ fn sealed(
             && rustix::process::getppid() == Some(rustix::process::Pid::INIT),
     )?;
     let gate = Cell::new(Gate::Entry);
-    let (result, refusal) = diagnostic::track(|| run(startup(user, &gate)?, &gate));
+    let detail = Cell::new(None);
+    let (result, refusal) =
+        diagnostic::track(|| run(startup(user, &gate, &detail)?, &gate, &detail));
     if result.is_err() {
-        // Preserve the startup-only clock sample. Stages never read a clock.
+        // Lookup detail replaces the clock bucket only on the two refined
+        // startup refusals. Successful discovery cannot mask a later error.
         std::process::exit(
-            refusal.map_or_else(|| gate.get().failure_status(Monotonic.now()), Stage::status),
+            refusal
+                .map(Stage::status)
+                .or(detail.get())
+                .unwrap_or_else(|| gate.get().failure_status(Monotonic.now())),
         );
     }
     result
@@ -312,22 +336,22 @@ fn candidate() -> Checked<()> {
     sealed(
         "/usr/libexec/arxcovo/candidate",
         Some(980),
-        |until, gate| run(Role::Candidate, until, gate),
+        |until, gate, detail| run(Role::Candidate, until, gate, detail),
     )
 }
 
 #[test]
 #[ignore = "requires sealed paired NSS guest and PID 1 dynamic identity"]
 fn lookup() -> Checked<()> {
-    sealed("/usr/libexec/arxcovo/gnu", None, |until, gate| {
-        run(Role::Service, until, gate)
+    sealed("/usr/libexec/arxcovo/gnu", None, |until, gate, detail| {
+        run(Role::Service, until, gate, detail)
     })
 }
 
 #[test]
 #[ignore = "requires sealed paired NSS guest and both authenticated subjects"]
 fn observer() -> Checked<()> {
-    sealed("/usr/libexec/arxcovo/gnu", Some(981), |until, gate| {
+    sealed("/usr/libexec/arxcovo/gnu", Some(981), |until, gate, _| {
         let view = Enrollment::read(until, gate)?;
         gate.set(Gate::BusDiscovery);
         let (bus, owner) = guest_manager::discover(until)?;
@@ -339,6 +363,27 @@ fn observer() -> Checked<()> {
         monitors.complete(last)?;
         Ok(())
     })
+}
+
+#[test]
+fn lookup_identity_labels_cannot_admit_a_static_or_mismatched_pair() {
+    for (uid, gid, allowed, status) in [
+        (0, 0, false, None),
+        (980, 980, false, Some(100)),
+        (61183, 61183, false, Some(100)),
+        (61184, 61184, true, None),
+        (65519, 65519, true, None),
+        (65520, 65520, false, None),
+        (61184, 61185, false, None),
+    ] {
+        let detail = Cell::new(None);
+        assert_eq!(entry(None, uid, gid, &detail).is_ok(), allowed);
+        assert_eq!(detail.get(), status);
+    }
+    let fixed = Cell::new(None);
+    assert!(entry(Some(980), 980, 980, &fixed).is_ok());
+    assert!(entry(Some(981), 980, 980, &fixed).is_err());
+    assert_eq!(fixed.get(), None);
 }
 
 #[test]

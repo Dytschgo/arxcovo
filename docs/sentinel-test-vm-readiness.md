@@ -158,6 +158,26 @@ order, without following links. Stop at the first untrusted, inaccessible or
 missing component. Do not list protected directories, open records or connect
 to sockets. Record the first failure separately from the unobserved descendants.
 
+From the reviewed checkout on the approved host, run as the installing owner
+with Python 3.11 or later.
+
+```sh
+python3 -I -B scripts/sentinel-installed-paths.py
+```
+
+Keep the JSON local. Compare each symbolic mount boundary, filesystem and
+`ro`/`rw` state with the approved layout. The collector skips unsupported
+filesystems and stops at the private directories. A metadata `pass` covers
+only type, ownership, mode and link checks. Check search access separately.
+Exit 0 means all listed metadata checks matched, 1 means a mismatch or
+incomplete sample, and 2 means the collector refused to run. Mount approval,
+ACLs, protected contents and TEST admission remain unknown.
+
+The [D2-1 publisher](../crates/arxd/src/service/native/ordinary.rs) keeps
+one private link to the public client socket. The collector expects two
+links in total. A matching count cannot establish the private link's identity
+or the loaded service generation.
+
 | Location | What to compare |
 | --- | --- |
 | `/run`, `/etc` and `/var/lib` | Filesystem type, mount boundary, read/write state, root ownership and protection against writes by other users. Check for a more specific mount before attributing the parent's filesystem to a child. |

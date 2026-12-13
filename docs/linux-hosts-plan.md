@@ -37,6 +37,7 @@ LH-02 and LH-03 supply the native prerequisites for LH-04 and LH-05 and the fina
 Use the [redacted preflight form](sentinel-test-vm-readiness.md#redacted-preflight-evidence-template)
 for steps 1 and 2. Keep the [first boot, restart and cleanup receipts](sentinel-test-vm-readiness.md#installed-acceptance-receipts)
 separate for steps 3 and 4.
+See the [operator evidence guide](linux-test-operator-evidence.md) for qualification and recovery.
 
 1. Pin a tested build and assets. Record the service identity, workload class, expected disk cap and reserve, and a safe rollback target. The Windows v1 test pin stays in place.
 2. Confirm the approved data mount and the actual service child's KVM access without starting guest workloads. If configuration or packages need root, stop for the Path A procedure in ADR 0092. There is no Sentinel access or root card in the kickoff.
