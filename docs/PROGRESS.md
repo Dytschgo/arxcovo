@@ -1,3 +1,19 @@
+## Docs Batch 60 — main `48803a70` (2026-12-13)
+
+[Batch 59](https://github.com/Dytschgo/arxcovo/pull/937) merged as `48803a7041e1400025898fc0af65846541db81c5`. The reviewed tree matched the merge. All 16 checks passed, including all four required checks. Codex GPT-6.3-Astra high coordinated the update and a separate Astra high session reviewed it. The installed checklist now asks the operator to verify the service generation before boot. Installed LH-07/08 remain **unverified on real hardware**.
+
+### Paired account lookup
+
+The owner authorized **one diagnostic run** to locate the lookup service's [boot A refusal](https://github.com/Dytschgo/arxcovo/actions/runs/49066438722/job/150929759332) inside system bus discovery. [#938](https://github.com/Dytschgo/arxcovo/pull/938) prepares fixed labels for the socket, peer, authentication, driver replies and PID 1 checks. The run requires an independently reviewed merge, the existing TCG and deadline settings, and verification of every pin. Only the two rebuilt test executables may receive new pins. Report bounded classes only. Stop after the run, with no proof credit.
+
+[ADR 0101](adr/0101-limited-root-service-handshake.md#paired-nss-proof) still requires the live pair. A separate proof attempt requires a reproducible mismatch and a reviewed correction. Without an exact defect, return the evidence to the owner. Proof 2 still blocks entry proof 3 and D2-2.
+
+### Delegation and parallel work
+
+On 2026-12-13 the owner changed [routing for new delegations](../AGENTS.md). Claude Opus 5.5 high takes implementation, fixes and authoritative product/code review. Claude Sonnet 5.5 or Gemini 4 Neon takes documentation, triage, side work and preliminary reviews. Neon may cover busy Opus slots. Codex GPT-6.3-Astra high retains security, ADR and design reviews. B2 keeps a separate security reviewer from a different model family than the builder. Codex Sol and Astra remain fallback options. Attempt limits and merge gates are unchanged.
+
+The three Codex GPT-6.3-Astra high tasks already underway continue under the previous assignment. Their scopes are the nonroot Sentinel layout preflight, Step 4 operator evidence and Windows Rust ignore reporting tests. None counts as installed acceptance.
+
 ## Docs Batch 59 — main `f5295c99` (updated 2026-12-13)
 
 **The owner retained [ADR 0101’s paired live requirement](adr/0101-limited-root-service-handshake.md#paired-nss-proof).** The [boot A refusal](https://github.com/Dytschgo/arxcovo/actions/runs/49066438722/job/150929759332) remains unexplained. The 2026-12-13 decision allows one new paired run only after a specific mismatch is reproduced and its correction passes independent review. Stop after that run. Neither condition has been met. Proof 2 remains open, blocking proof 3 and D2-2. Installed LH-07/08 remain **unverified on real hardware**.
