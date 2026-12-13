@@ -11,14 +11,18 @@ and then [environment option C](#owner-decision-2026-12-12-d2-2-environment-opti
 The owner separately approved [three Step 3e changes](#step-3e-quota-view-exception-2026-12-12)
 to recognize the enrolled read-only quota view. The owner also approved
 [account lookup option A](#owner-decision-2026-12-12-d2-2-account-lookup-option-a)
-on 2026-12-12.
+on 2026-12-12. On 2026-12-13 the owner approved
+[lookup identity option 1](#owner-decision-2026-12-13-d2-2-lookup-identity-option-1).
+The lookup service uses a dedicated static locked non-login system identity
+instead of a transient one. The owner rejected options 2 and 3.
 
 ## Decision
 
 For standalone Linux TEST,
 **the installing owner's own user runs all workloads. Only the arxd service runs as limited root.**
-No extra login or build account. The sole D2-2 exception for a transient service
-identity is the [account lookup service](#owner-decision-2026-12-12-d2-2-account-lookup-option-a).
+No extra login or build account. The sole D2-2 exception for a dedicated locked
+non-login system identity is the [account lookup service](#owner-decision-2026-12-12-d2-2-account-lookup-option-a)
+([option 1](#owner-decision-2026-12-13-d2-2-lookup-identity-option-1)).
 The confined supervisor owns the release database, ledger and enrollment. The actor, QEMU,
 writer and quota observer run with the installing owner's verified credentials. The
 fixed launch transition, including the B1 actor attestor, ends before a role qualifies.
@@ -494,7 +498,8 @@ an authenticated connection.** This adds trust in a third executable and its
 dependencies beyond [option C](#owner-decision-2026-12-12-d2-2-environment-option-c).
 C's manager-environment decision and first-instruction rules stand.
 
-The service has its own fixed unit, dedicated transient non-login identity, NNP,
+The service has its own fixed unit, dedicated static locked non-login system
+identity ([option 1](#owner-decision-2026-12-13-d2-2-lookup-identity-option-1)), NNP,
 five empty capability sets, no administrative or workload rights, no access to secrets
 and no command execution. It never launches or joins the privileged pair. Keep
 `assets.launch_closure` unchanged. No extra privileged fork, launcher, stage role
@@ -593,7 +598,11 @@ passthrough, host shares, guest networking, untrusted code or Sentinel access.
   decision points, timing and first failure. Omit account values. Distinguish
   test-linked from shipping bytes. No installed configure or hardware credit.
 
-**Still to qualify.** Candidate mechanisms include a dedicated `DynamicUser`,
+**Resolved 2026-12-13.** The `DynamicUser` candidate is disqualified by
+[offline divergence evidence](#owner-decision-2026-12-13-d2-2-lookup-identity-option-1).
+The lookup service uses the dedicated static locked non-login system identity.
+
+**Still to qualify.** Remaining candidate mechanisms include
 job-local QEMU TCG using held descriptors for write/grow/shrink-sealed
 memory-backed read-only ext4 images, and systemd v258 userdb before files
 for passwd with groups from files. A separate read-only input could vary the
@@ -602,6 +611,58 @@ in both lookup directions. Prove peer and view continuity, default provider
 behavior, immutable custody, exact binding transfer, runner pins and fit
 before relying on these choices. No run is scheduled by this
 decision. The [deferred qualification](#acceptance) remains **unverified on real hardware**.
+
+##### Owner decision 2026-12-13 (D2-2 lookup identity, option 1)
+
+**Decision.** Dylan approved option 1 on 2026-12-13. The account lookup service
+runs under a **dedicated static locked non-login system identity**. Its UID and
+primary GID have a statically allocated account record. The password is locked
+and the shell is `/usr/sbin/nologin`. The owner rejected option 2 (switching the
+guest bus to `dbus-broker`). The owner also rejected option 3 (dropping the
+service's `dbus-daemon` client role in a Varlink redesign).
+
+**Evidence.** A `DynamicUser=yes` lookup service cannot complete its system bus
+connection when it is a `dbus-daemon` client.
+
+- Pinned `systemd 259.5` PID 1 (`src/core/service.c:1942`,
+  `src/core/exec-invoke.c:2104`) exports `SYSTEMD_NSS_DYNAMIC_BYPASS=1` only for
+  `dbus.service` to prevent a deadlock.
+- Pinned `libnss_systemd.so.2` (`d2923cb4…`) honors that variable. It excludes PID 1's
+  `io.systemd.DynamicUser` endpoint and has no `direct:` symlink fallback.
+- The proof guest uses `passwd: systemd` (`tools/ci/paired_nss/account_images.py:65`)
+  and `DynamicUser=yes` (`tools/ci/paired_nss/guest_units.py:63`). The allocated
+  UID (`61184..=65519`) has no static record. Pinned `dbus-daemon 1.16.2` (`bd0a019f…`)
+  accepts `AUTH EXTERNAL` and `NEGOTIATE_UNIX_FD`. On `BEGIN` it calls
+  `getpwuid_r(<dynamic uid>)` from `bus/policy.c:455` and gets not-found. It then
+  disconnects without sending any bytes after `AGREE_UNIX_FD`.
+- `arx-lookup` has already sent `Hello`. It sees `POLLHUP`/`POLLERR` and exits 164
+  (`hello-reply`, errno class `none`). That matches diagnostic run `49126802408`.
+- An offline user-namespace replay used the exact SHA-256-verified `base_stage.lock`
+  binaries (58/58 matched). It used no QEMU, TCG or root. With the bypass set,
+  static UIDs 980 and 981 each passed 10/10. Dynamic UID 61184 exited 164 in 30/30
+  runs, and in 20/20 runs with `direct:` symlinks. With the bypass removed, UID 61184
+  passed 10/10.
+
+Therefore `DynamicUser=yes` is disqualified whenever the lookup service is a
+`dbus-daemon` client.
+
+**Unchanged.** Only the identity's allocation changes from transient to static.
+Keep NNP (`NoNewPrivileges=yes`), all five capability sets empty,
+`RestrictNamespaces=yes`, `RestrictSUIDSGID=yes` and the locked
+`/usr/sbin/nologin` shell. The identity gets no administrative, workload or secret
+rights and no command execution. It is not a login or build account. No other
+extra account is added. Enroll the identity policy under the
+[account lookup release rules](#owner-decision-2026-12-12-d2-2-account-lookup-option-a).
+Keep the rest of the pinned stack, S1, M1, B1, B2, all freezes, wire formats,
+`assets.launch_closure`, review gates and stop rules unchanged. Re-measure only the
+proof pins this change alters.
+
+**Sequencing.** This amendment needs an independent security/ADR PASS review from a
+model family other than its author's, and it must merge first. The code PR then
+needs its own independent review and offline replay/regression tests. Those tests
+must include the inverted 30/30 offline pass for the static identity. Then run
+exactly **one** pre-approved Proof 2 run on the merged SHA. Any retry or wider
+change returns to the owner.
 
 ##### Owner decision 2026-12-11 (unit ABI, option A)
 
