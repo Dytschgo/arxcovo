@@ -28,8 +28,8 @@ ENV = {"LC_ALL": "C", "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
 
 STATIC_PIE = ["-nostdlib", "-static-pie", "-Wl,-z,relro", "-Wl,-z,now", "-Wl,-z,noexecstack",
               "-Wl,-e,_arx_entry", "-Wl,--unique=.text.arx_entry", "-Wl,--build-id=none"]
-GATED = ["--gated-symbol", "service_run", "--role-gate-caller", "service_run=role_gate",
-         "--allow-gate-write-symbol", "arx_gate"]
+GATED = ["--gated-symbol", "service_run", "--role-gate", "service_run=role_gate_dispatch:1",
+         "--allow-gate-write-symbol", "arx_entry_gate"]
 
 
 def _unavailable() -> str:
@@ -134,8 +134,16 @@ class CompiledFixtures(unittest.TestCase):
 
     # -- fixture 4: refusal branch falls through --------------------------
     def test_4a_refusal_without_ud2_or_exit_fails(self):
-        self.assertFails(self.build("no-ud2", "NO_UD2"), "exit-without-ud2")
+        self.assertFails(self.build("no-ud2", "NO_UD2"), "exit-without-ud2", "refusal-fallthrough-to-app")
         self.assertFails(self.build("no-exit", "NO_EXIT"), "falls-off-entry-section")
+
+    def test_4c_refusal_falling_through_to_application_code_fails(self):
+        self.assertFails(self.build("refusal-start", "REFUSAL_TO_START"),
+                         "refusal-fallthrough-to-app", "exit-without-ud2")
+        self.assertFails(self.build("refusal-app", "REFUSAL_TO_APP"),
+                         "refusal-fallthrough-to-app", "branch-outside-entry")
+        self.assertFails(self.build("check-app", "CHECK_TO_APP"),
+                         "check-branch-to-app", "branch-outside-entry")
 
     def test_4b_refusal_status_other_than_three_fails(self):
         self.assertFails(self.build("status-1", "EXIT_STATUS_1"), "exit-status")
@@ -150,10 +158,18 @@ class CompiledFixtures(unittest.TestCase):
         self.assertFails(self.build("icall", "INDIRECT_CALL"), "indirect-branch")
         self.assertFails(self.build("ijmp", "INDIRECT_JMP"), "indirect-branch")
 
-    def test_7_gated_symbol_edges(self):
+    def test_7_gated_symbol_needs_the_role_token(self):
         report = self.assertPasses(self.build("gated-ok", "GATED_OK"), *GATED)
-        self.assertEqual([e["callers"] for e in report["facts"]["gated_edges"]], [["role_gate"]])
-        self.assertFails(self.build("gated-rogue", "GATED_ROGUE"), "gated-edge", args=GATED)
+        self.assertEqual([e["callers"] for e in report["facts"]["gated_edges"]], [["role_gate_dispatch"]])
+        self.assertEqual(report["facts"]["gate_tokens_written"], [1])
+        for name, variant, code in (
+                ("gated-unchecked", "GATED_UNCHECKED", "role-gate-unchecked"),
+                ("gated-wrong-token", "GATED_WRONG_TOKEN", "role-gate-wrong-token"),
+                ("gated-ne-branch", "GATED_NE_BRANCH", "role-gate-inequal-branch"),
+                ("gated-rogue-write", "GATED_ROGUE_WRITE", "gate-reference"),
+                ("gated-rogue-call", "GATED_ROGUE_CALL", "gated-edge")):
+            with self.subTest(variant=variant):
+                self.assertFails(self.build(name, variant), code, args=GATED)
 
 
 if __name__ == "__main__":

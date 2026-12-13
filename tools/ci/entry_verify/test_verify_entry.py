@@ -40,6 +40,11 @@ class Base(unittest.TestCase):
         missing = set(codes) - report.codes()
         self.assertFalse(missing, f"missing {missing}; got {[v.human() for v in report.violations]}")
 
+    def assertBadArguments(self, s: Spec, **opts) -> None:
+        with self.assertRaises(ve.AuditError) as cm:
+            run(s, **opts)
+        self.assertEqual(cm.exception.code, "bad-arguments")
+
 
 class PositiveFixture(Base):
     def test_canonical_entry_passes_with_facts(self):
@@ -111,6 +116,35 @@ class ElfHeader(Base):
     def test_requires_df_1_pie(self):
         self.assertCodes(run(spec(pie_flag=False)), "not-pie")
 
+    def test_missing_dynamic_fails_closed_on_pie_relro_and_bind_now(self):
+        # Before the fix this exact spec audited clean: every check sat behind PT_DYNAMIC.
+        report = run(spec(dynamic=False, relro=False, pie_flag=False, bind_now=None))
+        self.assertCodes(report, "missing-dynamic", "missing-relro", "not-pie", "missing-bind-now")
+        self.assertCodes(run(spec(dynamic=False)), "missing-dynamic", "not-pie", "missing-bind-now")
+        self.assertCodes(run(spec(relro=False)), "missing-relro")
+
+
+class LoadMapping(Base):
+    """The audited bytes and the handoff must be what the kernel maps executable."""
+
+    def test_entry_section_offset_must_match_its_segment(self):
+        # The section header points at a benign copy outside every PT_LOAD; the
+        # kernel maps hlt bytes at sh_addr. The listing matches the copy.
+        self.assertCodes(run(spec(decoy_entry=True)), "entry-section-mapping")
+
+    def test_handoff_must_be_in_an_executable_read_only_segment(self):
+        for flags in (ve.PF_R, ve.PF_R | ve.PF_W):
+            with self.subTest(flags=flags):
+                self.assertCodes(run(spec(text_seg_flags=flags)), "handoff-segment")
+        self.assertPass(run(spec(text_seg_flags=ve.PF_R | ve.PF_X)))
+
+    def test_writable_entry_segment_fails(self):
+        self.assertCodes(run(spec(wx_segment=True)), "wx-segment", "entry-section-segment",
+                         "handoff-segment")
+
+    def test_whole_binary_audit_checks_every_code_section_mapping(self):
+        self.assertCodes(run(spec(text_seg_flags=ve.PF_R), gated_symbols=("app_main",)), "section-mapping")
+
 
 class Fixture3LoaderAndHardening(Base):
     """ADR 0101 negative fixture 3: PT_INTERP / DT_NEEDED, plus RELRO and stack."""
@@ -139,6 +173,45 @@ class Fixture3LoaderAndHardening(Base):
         self.assertCodes(run(spec(gnu_stack="x")), "exec-stack")
         self.assertCodes(run(spec(gnu_stack=None)), "missing-gnu-stack")
         self.assertCodes(run(spec(wx_segment=True)), "wx-segment")
+
+
+class RelocationTables(Base):
+    """Complete table metadata, both views agree, and RELR/REL are resolved."""
+
+    def test_partial_or_inconsistent_metadata_fails(self):
+        cases = {
+            "no DT_RELAENT": dict(dyn_patch={ve.DT_RELAENT: None}),
+            "DT_RELAENT 16": dict(dyn_patch={ve.DT_RELAENT: 16}),
+            "DT_RELASZ not whole": dict(dyn_patch={ve.DT_RELASZ: 23}),
+            "no DT_RELASZ": dict(dyn_patch={ve.DT_RELASZ: None}),
+            "DT_RELR alone": dict(extra_dyn=[(ve.DT_RELR, se.RELR_ADDR)]),
+            "DT_RELRSZ alone": dict(extra_dyn=[(ve.DT_RELRSZ, 8)]),
+            "DT_RELRENT 16": dict(relr_target="_start", dyn_patch={ve.DT_RELRENT: 16}),
+            "DT_RELENT missing": dict(rel_target="_start", dyn_patch={ve.DT_RELENT: None}),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name=name):
+                self.assertCodes(run(spec(**kw)), "reloc-metadata")
+
+    def test_relr_and_rel_are_parsed_and_pass_when_benign(self):
+        report = run(spec(relr_target="_start", rel_target="app_main"))
+        self.assertPass(report)
+        self.assertEqual(report.facts["relocations"], 3)
+
+    def test_duplicate_slot_in_one_view_fails(self):
+        self.assertCodes(run(spec(extra_relocs=[("slot", ve.R_X86_64_RELATIVE, "_start")])),
+                         "reloc-duplicate")
+
+    def test_views_that_disagree_fail(self):
+        self.assertCodes(run(spec(stale_rela=("slot", "app_main"))), "reloc-conflict")
+        # The same entry seen through the dynamic table and its section header is fine.
+        self.assertPass(run(spec()))
+
+    def test_relr_decoding(self):
+        blob = struct.pack("<QQ", 0x2000, (1 << 1) | (1 << 3) | 1)
+        elf = ve.Elf(blob, ve.ET_DYN, 0, [], [], None, None)
+        self.assertEqual([r.offset for r in ve._read_relr(elf, 0, len(blob), "t")],
+                         [0x2000, 0x2008, 0x2018])
 
 
 class Fixture1RelocationAndConstructor(Base):
@@ -172,8 +245,9 @@ class Fixture1RelocationAndConstructor(Base):
 
     def test_entry_at_start_or_constructor_fails(self):
         self.assertCodes(run(spec(e_entry="_start")), "entry-mismatch", "entry-is-handoff")
-        self.assertCodes(run(spec(ctor="app_main", e_entry="app_main")),
-                         "entry-mismatch", "entry-is-constructor")
+        report = run(spec(ctor="app_main", e_entry="app_main"))
+        self.assertCodes(report, "entry-mismatch", "entry-is-constructor")
+        self.assertEqual(sum(v.code == "entry-is-constructor" for v in report.violations), 1)
 
     def test_branch_to_constructor_inside_entry_section_fails(self):
         entry = (Asm().func("_arx_entry").call("ctor_fn").jmp("_start")
@@ -183,6 +257,35 @@ class Fixture1RelocationAndConstructor(Base):
     def test_absolute_memory_operand_fails(self):
         entry = Asm().func("_arx_entry").abs_load(se.RODATA_ADDR).jmp("_start")
         self.assertCodes(run(spec(entry)), "absolute-memory")
+
+
+class OperandExtent(Base):
+    """RIP-relative accesses are checked over their full byte width."""
+
+    def test_eight_byte_read_straddling_a_relocated_slot_fails(self):
+        entry = Asm().func("_arx_entry").load_rip("slot", -4).jmp("_start")
+        self.assertCodes(run(spec(entry)), "relocated-access", "writable-access")
+
+    def test_sixteen_byte_read_is_checked_past_eight_bytes(self):
+        # [slot-8, slot+8): the first 8 bytes are read-only code, the rest is the slot.
+        entry = Asm().func("_arx_entry").movdqu_rip("slot", -8).jmp("_start")
+        self.assertCodes(run(spec(entry)), "relocated-access", "writable-access")
+
+    def test_four_byte_read_ending_at_the_segment_boundary_passes(self):
+        entry = Asm().func("_arx_entry").load_rip_eax("slot", -4).jmp("_start")
+        self.assertPass(run(spec(entry)))
+
+    def test_access_width_derivation(self):
+        cases = {
+            "mov    0x10(%rip),%rax": 8, "mov    0x10(%rip),%eax": 4, "movb   $0x1,0x10(%rip)": 1,
+            "movw   $0x1,0x10(%rip)": 2, "cmpl   $0x1,0x10(%rip)": 4, "movzbl 0x10(%rip),%eax": 1,
+            "movswq 0x10(%rip),%rax": 2, "movdqu 0x10(%rip),%xmm0": 16, "push   0x10(%rip)": 8,
+            "sete   0x10(%rip)": 1, "cmovne 0x10(%rip),%ecx": 4, "btl    $0x3,0x10(%rip)": 4,
+            "bt     %eax,0x10(%rip)": None, "shl    0x10(%rip)": None,
+        }
+        for text, width in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(ve.access_width(ve.parse_insn_text(0, b"\x90", text)), width)
 
 
 class Fixture2LibcAllocatorTls(Base):
@@ -207,7 +310,7 @@ class Fixture4RefusalTermination(Base):
     def test_exit_group_without_ud2_fails(self):
         entry = (Asm().func("_arx_entry").mov_eax(102).syscall().test_eax().jne(".Lrefuse")
                  .jmp("_start").label(".Lrefuse").mov_edi(3).mov_eax(231).syscall())
-        self.assertCodes(run(spec(entry)), "exit-without-ud2")
+        self.assertCodes(run(spec(entry)), "exit-without-ud2", "refusal-fallthrough-to-app")
 
     def test_refusal_without_exit_group_falls_off_section(self):
         entry = (Asm().func("_arx_entry").mov_eax(102).syscall().test_eax().jne(".Lrefuse")
@@ -250,6 +353,48 @@ class Fixture4RefusalTermination(Base):
         self.assertCodes(run(spec(Asm().func("_arx_entry").call("_start"))), "handoff-not-jmp")
 
 
+class RefusalToApplication(Base):
+    """A refusal or failed check must never continue into application code."""
+
+    @staticmethod
+    def entry(after_exit: str = None, check_target: str = ".Lrefuse") -> Asm:
+        asm = (Asm().func("_arx_entry").mov_eax(102).syscall().test_eax().jne(check_target)
+               .jmp("_start").label(".Lrefuse").mov_edi(3).mov_eax(231).syscall())
+        if after_exit == "start":
+            asm.jmp("_start")
+        elif after_exit == "app":
+            asm.jmp("app_entry")
+        elif after_exit == "ud2":
+            asm.ud2()
+        return asm
+
+    def test_refusal_that_jumps_to_start_fails(self):
+        report = run(spec(self.entry("start")))
+        self.assertCodes(report, "refusal-fallthrough-to-app", "exit-without-ud2")
+        self.assertEqual(report.facts["handoff_edges"], [hex(se.ENTRY_BASE + 15)])  # only the success jmp
+
+    def test_refusal_that_jumps_to_application_code_fails(self):
+        report = run(spec(self.entry("app")))
+        self.assertCodes(report, "refusal-fallthrough-to-app", "branch-outside-entry")
+        self.assertTrue(any("app_entry" in v.detail for v in report.violations
+                            if v.code == "refusal-fallthrough-to-app"))
+
+    def test_refusal_that_runs_off_the_section_fails(self):
+        self.assertCodes(run(spec(self.entry())), "refusal-fallthrough-to-app", "falls-off-entry-section")
+
+    def test_failed_check_branching_to_application_code_fails(self):
+        entry = self.entry("ud2", check_target="app_entry")
+        self.assertCodes(run(spec(entry)), "check-branch-to-app", "branch-outside-entry")
+
+    def test_failed_check_branching_to_start_fails(self):
+        entry = (Asm().func("_arx_entry").mov_eax(102).syscall().test_eax().jne("_start")
+                 .jmp("_start"))
+        self.assertCodes(run(spec(entry)), "check-branch-to-app", "handoff-not-jmp")
+
+    def test_terminated_refusal_passes(self):
+        self.assertPass(run(spec(self.entry("ud2"))))
+
+
 class SyscallAudit(Base):
     def test_non_immediate_syscall_number_fails(self):
         entry = Asm().func("_arx_entry").mov_rax_from_rdi().syscall().jmp("_start")
@@ -284,6 +429,12 @@ class ControlFlow(Base):
 
     def test_forbidden_instruction_fails(self):
         self.assertCodes(run(spec(Asm().func("_arx_entry").hlt())), "forbidden-instruction")
+        self.assertCodes(run(spec(Asm().func("_arx_entry").rdmsr().jmp("_start"))), "forbidden-instruction")
+
+    def test_unknown_instruction_fails_closed(self):
+        for asm in (Asm().func("_arx_entry").cpuid().jmp("_start"),
+                    Asm().func("_arx_entry").rdtsc().jmp("_start")):
+            self.assertCodes(run(spec(asm)), "unknown-instruction")
 
     def test_recursive_helper_fails(self):
         entry = (Asm().func("_arx_entry").call("helper").jmp("_start")
@@ -312,39 +463,117 @@ class EntrySymbolsAndSection(Base):
         self.assertCodes(run(spec(), handoff_symbol="arx_check"), "handoff-in-entry-section")
 
 
+GATE = "arx_entry_gate"
+
+
+def gated_entry(*tokens: int, store: str = "movq", label: str = GATE, delta: int = 0) -> Asm:
+    """An entry with one success edge per token, each storing it right before ``jmp _start``."""
+    asm = Asm().func("_arx_entry")
+    for i, token in enumerate(tokens or (1,)):
+        asm.mov_eax(102).syscall().test_eax().jne(f".Lnext{i}")
+        if store == "movq":
+            asm.movq_rip_imm(label, token, delta)
+        elif store == "movl":
+            asm.movl_rip_imm(label, token, delta)
+        elif store == "movb":
+            asm.store_rip_byte(label, token)
+        elif store == "reg":
+            asm.store_rip_rax(label)
+        asm.jmp("_start").label(f".Lnext{i}")
+    return refuse(asm.jmp(".Lrefuse"))
+
+
 class GateWrite(Base):
-    def entry(self, *, store_first: bool = True, gap: bool = False) -> Asm:
+    def entry(self, *, gap: bool = False) -> Asm:
         asm = Asm().func("_arx_entry").mov_eax(102).syscall().test_eax().jne(".Lrefuse")
-        if store_first:
-            asm.store_rip_byte("arx_gate")
+        asm.movq_rip_imm(GATE, 1)
         if gap:
             asm.nop()
         return refuse(asm.jmp("_start"))
 
     def test_gate_store_immediately_before_handoff_passes(self):
-        self.assertPass(run(spec(self.entry()), allow_gate_write_symbol="arx_gate"))
+        report = run(spec(self.entry()), allow_gate_write_symbol=GATE)
+        self.assertPass(report)
+        self.assertEqual(report.facts["gate_tokens_written"], [1])
 
     def test_gate_store_without_flag_fails(self):
         self.assertCodes(run(spec(self.entry())), "writable-access")
 
     def test_gate_store_not_immediately_before_handoff_fails(self):
-        self.assertCodes(run(spec(self.entry(gap=True)), allow_gate_write_symbol="arx_gate"),
+        self.assertCodes(run(spec(self.entry(gap=True)), allow_gate_write_symbol=GATE),
                          "gate-write-misplaced")
 
     def test_gate_read_fails(self):
-        entry = Asm().func("_arx_entry").load_rip("arx_gate").jmp("_start")
-        self.assertCodes(run(spec(entry), allow_gate_write_symbol="arx_gate"), "gate-write-misplaced")
+        entry = Asm().func("_arx_entry").load_rip(GATE).jmp("_start")
+        self.assertCodes(run(spec(entry), allow_gate_write_symbol=GATE), "gate-write-misplaced")
 
-    def test_gate_symbol_must_be_plain_writable_data(self):
-        for sym in ("arx_const", "slot"):
+    def test_gate_store_must_be_an_immediate(self):
+        self.assertCodes(run(spec(gated_entry(store="reg")), allow_gate_write_symbol=GATE),
+                         "gate-write-misplaced")
+
+    def test_gate_store_must_cover_exactly_the_gate(self):
+        cases = {
+            "movb into an 8-byte gate": dict(store="movb"),
+            "movq at gate+4 spills past the end": dict(store="movq", delta=4),
+            "movq onto a 4-byte gate": dict(store="movq", label="small_gate"),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name=name):
+                gate = kw.get("label", GATE)
+                self.assertCodes(run(spec(gated_entry(**kw)), allow_gate_write_symbol=gate),
+                                 "gate-write-extent")
+        self.assertPass(run(spec(gated_entry(store="movl", label="small_gate")),
+                            allow_gate_write_symbol="small_gate"))
+
+    def test_gate_store_must_write_a_declared_token(self):
+        self.assertCodes(run(spec(gated_entry(0)), allow_gate_write_symbol=GATE), "gate-token-unknown")
+        report = run(spec(gated_entry(3), gated_text()), **ReservedPathReachability.OPTS)
+        self.assertCodes(report, "gate-token-unknown", "gate-token-unwritten")
+
+    def test_unreached_gate_store_must_still_precede_the_handoff(self):
+        entry = (Asm().func("_arx_entry").jmp("_start").movq_rip_imm(GATE, 1).nop().jmp("_start"))
+        self.assertCodes(run(spec(entry), allow_gate_write_symbol=GATE), "gate-write-misplaced")
+
+    def test_gate_symbol_must_be_plain_zeroed_writable_data(self):
+        for sym in ("arx_const", "slot", "dirty_gate"):
             with self.subTest(sym=sym):
                 self.assertCodes(run(spec(), allow_gate_write_symbol=sym), "gate-symbol-invalid")
 
 
-def gated_text(*, rogue: str = None) -> Asm:
-    asm = (Asm().func("_start").call("role_gate").mov_edi(0).mov_eax(231).syscall().hlt()
-           .func("role_gate").call("service_run").ret()
-           .func("service_run").xor_eax().label(".Lsvc_mid").ret())
+def gated_text(dispatch: str = "ok", rogue: str = None) -> Asm:
+    asm = Asm().func("_start").call("role_gate").mov_edi(0).mov_eax(231).syscall().hlt()
+    asm.func("role_gate")
+    if dispatch == "ok":
+        asm.load_rip(GATE).cmp_rax(1).jne(".Lout").label(".Lgate_call").call("service_run")
+    elif dispatch == "mem":
+        asm.cmpq_rip(GATE, 1).jne(".Lout").call("service_run")
+    elif dispatch == "unchecked":
+        asm.call("service_run")
+    elif dispatch == "wrong":
+        asm.load_rip(GATE).cmp_rax(2).jne(".Lout").call("service_run")
+    elif dispatch == "ne":
+        asm.load_rip(GATE).cmp_rax(1).je(".Lout").call("service_run")
+    elif dispatch == "clobber":
+        asm.load_rip(GATE).cmp_rax(1).add_eax(1).jne(".Lout").call("service_run")
+    elif dispatch == "narrow":
+        asm.load_rip(GATE).cmp_al(1).jne(".Lout").call("service_run")
+    elif dispatch == "merge":
+        asm.load_rip(GATE).cmp_rax(1).je(".Lcall").nop().label(".Lcall").call("service_run")
+    elif dispatch == "indirect":
+        asm.load_rip(GATE).cmp_rax(1).jne(".Lout").lea_rip("service_run").call_rax()
+    elif dispatch == "fallthrough":
+        asm.load_rip(GATE).cmp_rax(1).jne(".Lout")  # .Lout then pads into service_run
+    elif dispatch == "two":
+        (asm.load_rip(GATE).cmp_rax(1).jne(".Lnext").call("service_run").ret()
+         .label(".Lnext").cmp_rax(2).jne(".Lout").call("stop_cleanup"))
+    asm.label(".Lout")
+    if dispatch != "fallthrough":
+        asm.ret()
+    else:
+        asm.nop()
+    asm.func("service_run").xor_eax().label(".Lsvc_mid").ret()
+    if dispatch == "two":
+        asm.func("stop_cleanup").xor_eax().ret()
     if rogue == "call":
         asm.func("rogue").call("service_run").ret()
     elif rogue == "jmp":
@@ -353,33 +582,123 @@ def gated_text(*, rogue: str = None) -> Asm:
         asm.func("rogue").lea_rip("service_run").ret()
     elif rogue == "mid":
         asm.func("rogue").jmp(".Lsvc_mid")
+    elif rogue == "write":
+        asm.func("rogue").movq_rip_imm(GATE, 1).ret()
+    elif rogue == "lea_gate":
+        asm.func("rogue").lea_rip(GATE).ret()
+    elif rogue == "read_gate":
+        asm.func("rogue").load_rip(GATE).ret()
+    elif rogue == "caller_mid":
+        asm.func("rogue").jmp(".Lgate_call")
+    elif rogue == "reenter":
+        asm.func("rogue").jmp("_arx_entry")
     return asm
 
 
 class ReservedPathReachability(Base):
-    OPTS = dict(gated_symbols=("service_run",), role_gate_callers={"service_run": {"role_gate"}})
+    OPTS = dict(gated_symbols=("service_run",), allow_gate_write_symbol=GATE,
+                role_gates={"service_run": ve.RoleGate("service_run", "role_gate", 1)})
 
-    def test_only_approved_edge_passes(self):
-        report = run(spec(text=gated_text()), **self.OPTS)
+    def audit(self, dispatch: str = "ok", rogue: str = None, entry: Asm = None, **kw) -> ve.Report:
+        return run(spec(entry if entry is not None else gated_entry(1), gated_text(dispatch, rogue), **kw),
+                   **self.OPTS)
+
+    def test_gate_checked_edge_passes(self):
+        report = self.audit()
         self.assertPass(report)
         self.assertEqual([e["callers"] for e in report.facts["gated_edges"]], [["role_gate"]])
+        self.assertEqual(report.facts["gate_tokens_written"], [1])
+
+    def test_memory_compare_form_passes(self):
+        self.assertPass(self.audit("mem"))
+
+    def test_two_roles_with_distinct_tokens_pass(self):
+        opts = dict(gated_symbols=("service_run", "stop_cleanup"), allow_gate_write_symbol=GATE,
+                    role_gates={"service_run": ve.RoleGate("service_run", "role_gate", 1),
+                                "stop_cleanup": ve.RoleGate("stop_cleanup", "role_gate", 2)})
+        self.assertPass(run(spec(gated_entry(1, 2), gated_text("two")), **opts))
+        self.assertCodes(run(spec(gated_entry(1), gated_text("two")), **opts), "gate-token-unwritten")
+
+    def test_role_gate_must_check_the_right_token_on_the_equal_branch(self):
+        cases = {
+            "unchecked": "role-gate-unchecked",
+            "wrong": "role-gate-wrong-token",
+            "ne": "role-gate-inequal-branch",
+            "clobber": "role-gate-unchecked",
+            "narrow": "role-gate-unchecked",
+            "merge": "role-gate-unchecked",
+        }
+        for dispatch, code in cases.items():
+            with self.subTest(dispatch=dispatch):
+                self.assertCodes(self.audit(dispatch), code)
+
+    def test_compare_on_a_register_slice_must_cover_the_gate(self):
+        opts = dict(gated_symbols=("service_run",), allow_gate_write_symbol="small_gate",
+                    role_gates={"service_run": ve.RoleGate("service_run", "role_gate", 1)})
+        entry = gated_entry(1, store="movl", label="small_gate")
+
+        def text(compare: str) -> Asm:
+            asm = Asm().func("_start").call("role_gate").mov_edi(0).mov_eax(231).syscall().hlt()
+            asm.func("role_gate").load_rip_eax("small_gate")
+            getattr(asm, compare)(1)
+            return asm.jne(".Lout").call("service_run").label(".Lout").ret() \
+                .func("service_run").xor_eax().ret()
+
+        self.assertPass(run(spec(entry, text("cmp_eax")), **opts))
+        self.assertCodes(run(spec(entry, text("cmp_ax")), **opts), "role-gate-unchecked")
+        self.assertCodes(run(spec(entry, text("cmp_al")), **opts), "role-gate-unchecked")
+        self.assertCodes(run(spec(entry, text("cmp_rax")), **opts), "role-gate-unchecked")
+
+    def test_indirect_reach_from_caller_fails(self):
+        self.assertCodes(self.audit("indirect"), "role-gate-indirect", "role-gate-address-taken")
+
+    def test_fallthrough_into_gated_function_fails(self):
+        self.assertCodes(self.audit("fallthrough"), "gated-fallthrough")
 
     def test_unapproved_edges_fail(self):
         for rogue in ("call", "jmp", "lea", "mid"):
             with self.subTest(rogue=rogue):
-                self.assertCodes(run(spec(text=gated_text(rogue=rogue)), **self.OPTS), "gated-edge")
+                self.assertCodes(self.audit(rogue=rogue), "gated-edge")
 
-    def test_without_approved_caller_the_gate_edge_fails(self):
+    def test_gate_written_or_addressed_outside_entry_fails(self):
+        for rogue in ("write", "lea_gate", "read_gate"):
+            with self.subTest(rogue=rogue):
+                self.assertCodes(self.audit(rogue=rogue), "gate-reference")
+        self.assertCodes(self.audit(extra_relocs=[("mutable", ve.R_X86_64_RELATIVE, GATE)]),
+                         "gate-address-in-data")
+
+    def test_entering_caller_past_its_check_fails(self):
+        self.assertCodes(self.audit(rogue="caller_mid"), "role-gate-caller-entered-mid")
+
+    def test_reentering_the_entry_section_fails(self):
+        self.assertCodes(self.audit(rogue="reenter"), "entry-section-reentered")
+
+    def test_without_role_gate_the_edge_fails(self):
         self.assertCodes(run(spec(text=gated_text()), gated_symbols=("service_run",)), "gated-edge")
 
     def test_gated_address_in_data_fails(self):
-        self.assertCodes(run(spec(text=gated_text(), slot_target="service_run"), **self.OPTS),
-                         "gated-address-in-data")
+        for kw in (dict(slot_target="service_run"), dict(relr_target="service_run"),
+                   dict(rel_target="service_run")):
+            with self.subTest(**kw):
+                self.assertCodes(self.audit(**kw), "gated-address-in-data")
 
     def test_missing_gated_symbol_or_caller_fails(self):
         self.assertCodes(run(spec(text=gated_text()), gated_symbols=("nope",)), "gated-symbol-missing")
-        self.assertCodes(run(spec(text=gated_text()), gated_symbols=("service_run",),
-                             role_gate_callers={"service_run": {"nope"}}), "gate-caller-missing")
+        self.assertCodes(run(spec(gated_entry(1), gated_text()), gated_symbols=("service_run",),
+                             allow_gate_write_symbol=GATE,
+                             role_gates={"service_run": ve.RoleGate("service_run", "nope", 1)}),
+                         "gate-caller-missing")
+
+    def test_inconsistent_role_gate_options_are_bad_arguments(self):
+        s = spec(gated_entry(1), gated_text())
+        rg = ve.RoleGate("service_run", "role_gate", 1)
+        self.assertBadArguments(s, gated_symbols=("service_run",), role_gates={"service_run": rg})
+        self.assertBadArguments(s, allow_gate_write_symbol=GATE, role_gates={"service_run": rg})
+        self.assertBadArguments(s, gated_symbols=("service_run",), allow_gate_write_symbol=GATE,
+                                role_gates={"service_run": ve.RoleGate("service_run", "role_gate", 0)})
+        self.assertBadArguments(s, gated_symbols=("service_run", "app_main"), allow_gate_write_symbol=GATE,
+                                role_gates={"service_run": rg,
+                                            "app_main": ve.RoleGate("app_main", "role_gate", 1)})
 
 
 class ListingIntegrity(Base):
@@ -441,17 +760,17 @@ class ListingIntegrity(Base):
             "lret": ("lret", "forbidden"),
             "xbegin 1000 <x>": ("xbegin", "forbidden"),
             "int3": ("int3", "forbidden"),
+            "cpuid": ("cpuid", "unknown"),
+            "wrfsbase %rax": ("wrfsbase", "forbidden"),
+            "iretq": ("iretq", "forbidden"),
+            "movzbl 0x1(%rip),%eax": ("movzbl", "plain"),
+            "cmovne %ecx,%eax": ("cmovne", "plain"),
+            "xorl   %eax,%eax": ("xorl", "plain"),
         }
         for text, (mnemonic, kind) in cases.items():
             with self.subTest(text=text):
                 insn = ve.parse_insn_text(0x10, b"\x90", text)
                 self.assertEqual((insn.mnemonic, ve.classify(insn)), (mnemonic, kind))
-
-    def test_relr_decoding(self):
-        blob = struct.pack("<QQ", 0x2000, (1 << 1) | (1 << 3) | 1)
-        elf = ve.Elf(blob, ve.ET_DYN, 0, [], [], None, None)
-        self.assertEqual([r.offset for r in ve._read_relr(elf, 0, len(blob), "t")],
-                         [0x2000, 0x2008, 0x2018])
 
 
 class CommandLine(Base):
@@ -496,19 +815,25 @@ class CommandLine(Base):
         missing = str(self.dir / "no-such-objdump")
         status, out, _ = self.main(binary, "--objdump", missing, "--json")
         self.assertEqual((status, json.loads(out)["error"]["code"]), (ve.EXIT_ERROR, "disassembler-failed"))
-        status, out, _ = self.main(binary, "--disassembly", dis, "--role-gate-caller", "x", "--json")
-        self.assertEqual((status, json.loads(out)["error"]["code"]), (ve.EXIT_ERROR, "bad-arguments"))
+        for bad in ("x", "a=b", "a=b:zz", "a=:1"):
+            with self.subTest(bad=bad):
+                status, out, _ = self.main(binary, "--disassembly", dis, "--role-gate", bad, "--json")
+                self.assertEqual((status, json.loads(out)["error"]["code"]), (ve.EXIT_ERROR, "bad-arguments"))
         (self.dir / "junk").write_bytes(b"junk")
         status, out, _ = self.main(str(self.dir / "junk"), "--disassembly", dis, "--json")
         self.assertEqual((status, json.loads(out)["error"]["code"]), (ve.EXIT_ERROR, "not-elf"))
 
     def test_gated_options_on_command_line(self):
-        binary, dis = self.write(spec(text=gated_text(rogue="call")))
+        binary, dis = self.write(spec(gated_entry(1), gated_text(rogue="call")))
         base = [binary, "--disassembly", dis, "--json", "--gated-symbol", "service_run",
-                "--role-gate-caller", "service_run=role_gate"]
+                "--role-gate", "service_run=role_gate:1", "--allow-gate-write-symbol", GATE]
         status, out, _ = self.main(*base)
         self.assertEqual(status, ve.EXIT_VIOLATION)
         self.assertEqual({v["code"] for v in json.loads(out)["violations"]}, {"gated-edge"})
+        binary, dis = self.write(spec(gated_entry(1), gated_text()))
+        status, out, _ = self.main(binary, "--disassembly", dis, "--json", "--gated-symbol", "service_run",
+                                   "--role-gate", "service_run=role_gate:1", "--allow-gate-write-symbol", GATE)
+        self.assertEqual(status, ve.EXIT_PASS, out)
 
 
 if __name__ == "__main__":

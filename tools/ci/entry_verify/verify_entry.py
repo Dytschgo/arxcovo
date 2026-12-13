@@ -10,6 +10,9 @@ grounding). It is stdlib-only Python 3 and has two layers:
    The walk starts at ``e_entry`` and covers all code reachable before the
    success handoff to ``_start``. The listing is cross-checked byte for byte
    against the ELF file, so a stale or partial listing is refused.
+3. With role gates, a whole-binary audit that each reserved function runs only
+   from its role-gate caller after that caller compared the entry gate object
+   with the role's own token, and that only the entry writes that object.
 
 The verifier fails closed. Any construct it does not positively understand is
 a violation. Exit status 0 means every check passed, 1 means at least one
@@ -31,7 +34,7 @@ import shutil
 import struct
 import subprocess
 import sys
-from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Dict, FrozenSet, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 EXIT_PASS = 0
 EXIT_VIOLATION = 1
@@ -92,6 +95,7 @@ DT_RELSZ = 18
 DT_RELENT = 19
 DT_TEXTREL = 22
 DT_JMPREL = 23
+DT_PLTREL = 20
 DT_BIND_NOW = 24
 DT_INIT_ARRAY = 25
 DT_FINI_ARRAY = 26
@@ -282,8 +286,9 @@ class Reloc:
     offset: int
     type: int
     sym: int
-    addend: Optional[int]
+    addend: Optional[int]      # None for REL/RELR: the addend is the slot's in-place value
     source: str
+    view: str = "dynamic"      # "dynamic" (what the loader applies) or "section" (section headers)
 
 
 @dataclasses.dataclass
@@ -441,6 +446,14 @@ def parse_elf(data: bytes) -> Elf:
 # --------------------------------------------------------------------------
 # Static ELF checks
 # --------------------------------------------------------------------------
+@dataclasses.dataclass(frozen=True)
+class RoleGate:
+    """``TARGET`` runs only when ``CALLER`` saw the gate symbol equal ``TOKEN``."""
+    target: str
+    caller: str
+    token: int
+
+
 @dataclasses.dataclass
 class Options:
     entry_symbol: str = "_arx_entry"
@@ -448,7 +461,33 @@ class Options:
     entry_section: str = ".text.arx_entry"
     allow_gate_write_symbol: Optional[str] = None
     gated_symbols: Sequence[str] = ()
-    role_gate_callers: Dict[str, Set[str]] = dataclasses.field(default_factory=dict)
+    role_gates: Dict[str, RoleGate] = dataclasses.field(default_factory=dict)
+
+
+MAX_TOKEN = 0x7FFFFFFF
+
+
+def validate_options(opts: Options) -> None:
+    """Reject inconsistent role-gate arguments before anything is audited."""
+    tokens: Dict[int, str] = {}
+    for target, gate in opts.role_gates.items():
+        if gate.target != target:
+            raise AuditError("bad-arguments", f"role gate key {target!r} names {gate.target!r}")
+        if target not in opts.gated_symbols:
+            raise AuditError("bad-arguments", f"--role-gate target {target!r} is not a --gated-symbol")
+        if not 0 < gate.token <= MAX_TOKEN:
+            raise AuditError("bad-arguments", f"--role-gate token for {target!r} must be in 1..{MAX_TOKEN:#x}")
+        if gate.token in tokens:
+            raise AuditError("bad-arguments",
+                             f"--role-gate token {gate.token} is shared by {tokens[gate.token]!r} and {target!r}")
+        tokens[gate.token] = target
+    if opts.role_gates and not opts.allow_gate_write_symbol:
+        raise AuditError("bad-arguments", "--role-gate needs --allow-gate-write-symbol naming the gate object")
+
+
+def whole_binary(opts: Options) -> bool:
+    """Gated paths and the gate object need every executable section disassembled."""
+    return bool(opts.gated_symbols or opts.allow_gate_write_symbol)
 
 
 @dataclasses.dataclass
@@ -457,6 +496,7 @@ class Context:
     elf: Elf
     relocated: List[int]                       # sorted relocated slot addresses
     relocs: List[Reloc]
+    reloc_values: Dict[int, List[Optional[int]]]  # slot -> resolved link-time value(s)
     protected: List[Tuple[int, int, str]]      # [start, end) ranges the entry must not touch
     constructors: Set[int]                     # constructor / startup code addresses
     entry_addr: Optional[int] = None
@@ -465,7 +505,8 @@ class Context:
     gate_range: Optional[Tuple[int, int]] = None
 
 
-def _read_relocs(elf: Elf, offset: int, size: int, entsize: int, rela: bool, source: str) -> List[Reloc]:
+def _read_relocs(elf: Elf, offset: int, size: int, entsize: int, rela: bool, source: str,
+                 view: str = "dynamic") -> List[Reloc]:
     want = 24 if rela else 16
     if entsize != want or size % want:
         raise AuditError("malformed-elf", f"{source}: entry size {entsize} != {want}")
@@ -476,11 +517,12 @@ def _read_relocs(elf: Elf, offset: int, size: int, entsize: int, rela: bool, sou
             r_offset, r_info, r_addend = struct.unpack_from("<QQq", blob, i)
         else:
             (r_offset, r_info), r_addend = struct.unpack_from("<QQ", blob, i), None
-        out.append(Reloc(r_offset, r_info & 0xFFFFFFFF, r_info >> 32, r_addend, source))
+        out.append(Reloc(r_offset, r_info & 0xFFFFFFFF, r_info >> 32, r_addend, source, view))
     return out
 
 
-def _read_relr(elf: Elf, offset: int, size: int, source: str) -> List[Reloc]:
+def _read_relr(elf: Elf, offset: int, size: int, source: str, view: str = "dynamic") -> List[Reloc]:
+    """Decode SHT_RELR / DT_RELR. Every entry is an R_X86_64_RELATIVE with an in-place addend."""
     if size % 8:
         raise AuditError("malformed-elf", f"{source}: size is not a multiple of 8")
     out: List[Reloc] = []
@@ -489,62 +531,128 @@ def _read_relr(elf: Elf, offset: int, size: int, source: str) -> List[Reloc]:
     for i in range(0, size, 8):
         (entry,) = struct.unpack_from("<Q", blob, i)
         if entry & 1 == 0:
-            out.append(Reloc(entry, R_X86_64_RELATIVE, 0, None, source))
+            out.append(Reloc(entry, R_X86_64_RELATIVE, 0, None, source, view))
             base = entry + 8
         else:
             if base is None:
                 raise AuditError("malformed-elf", f"{source}: bitmap before first address entry")
             for bit in range(1, 64):
                 if entry >> bit & 1:
-                    out.append(Reloc(base + (bit - 1) * 8, R_X86_64_RELATIVE, 0, None, source))
+                    out.append(Reloc(base + (bit - 1) * 8, R_X86_64_RELATIVE, 0, None, source, view))
             base += 63 * 8
     return out
 
 
+# (name, address tag, size tag, entry-size tag, kind, ELF64 entry size)
+DYNAMIC_RELOC_TABLES = (
+    ("DT_RELA", DT_RELA, DT_RELASZ, DT_RELAENT, "rela", 24),
+    ("DT_REL", DT_REL, DT_RELSZ, DT_RELENT, "rel", 16),
+    ("DT_RELR", DT_RELR, DT_RELRSZ, DT_RELRENT, "relr", 8),
+)
+SECTION_RELOC_KINDS = {SHT_RELA: ("rela", 24), SHT_REL: ("rel", 16), SHT_RELR: ("relr", 8)}
+
+
+def _read_table(elf: Elf, offset: int, size: int, kind: str, source: str, view: str) -> List[Reloc]:
+    if kind == "relr":
+        return _read_relr(elf, offset, size, source, view)
+    return _read_relocs(elf, offset, size, 24 if kind == "rela" else 16, kind == "rela", source, view)
+
+
 def collect_relocations(elf: Elf, report: Report) -> List[Reloc]:
+    """Read every relocation through both the dynamic table and the section headers.
+
+    Each present table needs a complete, consistent (address, size, entry size)
+    description. A partial or inconsistent one is a violation and its table is
+    not read; the audit has already failed at that point.
+    """
     relocs: List[Reloc] = []
-    dyn_tables: Set[int] = set()
     if elf.dynamic is not None:
-        for tag in (DT_RELA, DT_REL, DT_RELR, DT_JMPREL):
-            dyn_tables.update(elf.dyn_values(tag))
-        for addr_tag, size_tag, ent_tag, rela, name in (
-                (DT_RELA, DT_RELASZ, DT_RELAENT, True, "DT_RELA"),
-                (DT_REL, DT_RELSZ, DT_RELENT, False, "DT_REL")):
-            addr = elf.dyn_value(addr_tag)
-            if addr is None:
+        for name, addr_tag, size_tag, ent_tag, kind, want in DYNAMIC_RELOC_TABLES:
+            addr, size, ent = (elf.dyn_value(addr_tag), elf.dyn_value(size_tag), elf.dyn_value(ent_tag))
+            if addr is None and size is None and ent is None:
                 continue
-            size = elf.dyn_value(size_tag) or 0
-            ent = elf.dyn_value(ent_tag)
-            relocs += _read_relocs(elf, elf.vaddr_to_offset(addr, size), size,
-                                   ent if ent is not None else (24 if rela else 16), rela, name)
-        relr = elf.dyn_value(DT_RELR)
-        if relr is not None:
-            size = elf.dyn_value(DT_RELRSZ) or 0
-            if (elf.dyn_value(DT_RELRENT) or 8) != 8:
-                raise AuditError("malformed-elf", "DT_RELRENT != 8")
-            relocs += _read_relr(elf, elf.vaddr_to_offset(relr, size), size, "DT_RELR")
-        jmprel = elf.dyn_value(DT_JMPREL)
-        if jmprel is not None or elf.dyn_value(DT_PLTRELSZ):
+            if addr is None or size is None or ent is None:
+                report.add("reloc-metadata", f"{name}: address, size and entry size tags must all be "
+                                             f"present (address={addr}, size={size}, entsize={ent})")
+                continue
+            if ent != want or size % want:
+                report.add("reloc-metadata", f"{name}: entry size {ent} (want {want}) or size {size} "
+                                             f"is inconsistent", addr)
+                continue
+            try:
+                offset = elf.vaddr_to_offset(addr, size)
+            except AuditError:
+                report.add("reloc-metadata", f"{name}: table at {addr:#x}+{size} is not file-backed", addr)
+                continue
+            relocs += _read_table(elf, offset, size, kind, name, "dynamic")
+        jmprel, pltrelsz, pltrel = (elf.dyn_value(DT_JMPREL), elf.dyn_value(DT_PLTRELSZ),
+                                    elf.dyn_value(DT_PLTREL))
+        if jmprel is not None or pltrelsz is not None:
             report.add("dt-jmprel", "DT_JMPREL/PLT relocations are present; lazy or PLT binding is forbidden")
-            if jmprel is not None:
-                size = elf.dyn_value(DT_PLTRELSZ) or 0
-                relocs += _read_relocs(elf, elf.vaddr_to_offset(jmprel, size), size, 24, True,
-                                       "DT_JMPREL")
+            if jmprel is None or pltrelsz is None or pltrel not in (DT_RELA, DT_REL):
+                report.add("reloc-metadata", "DT_JMPREL needs DT_PLTRELSZ and DT_PLTREL (DT_RELA or DT_REL)")
+            else:
+                kind = "rela" if pltrel == DT_RELA else "rel"
+                if pltrelsz % (24 if kind == "rela" else 16):
+                    report.add("reloc-metadata", f"DT_PLTRELSZ {pltrelsz} is not a whole number of entries")
+                else:
+                    try:
+                        relocs += _read_table(elf, elf.vaddr_to_offset(jmprel, pltrelsz), pltrelsz, kind,
+                                              "DT_JMPREL", "dynamic")
+                    except AuditError:
+                        report.add("reloc-metadata", "DT_JMPREL table is not file-backed", jmprel)
     for sec in elf.sections:
-        if sec.type not in (SHT_RELA, SHT_REL, SHT_RELR):
+        if sec.type not in SECTION_RELOC_KINDS:
             continue
         if not sec.flags & SHF_ALLOC:
             report.add("static-reloc-section",
                        f"non-allocated relocation section {sec.name!r} in a final executable")
             continue
-        if sec.addr in dyn_tables:
-            continue  # already read through the dynamic table
-        if sec.type == SHT_RELR:
-            relocs += _read_relr(elf, sec.offset, sec.size, sec.name)
-        else:
-            rela = sec.type == SHT_RELA
-            relocs += _read_relocs(elf, sec.offset, sec.size, sec.entsize, rela, sec.name)
+        kind, want = SECTION_RELOC_KINDS[sec.type]
+        if sec.entsize != want or sec.size % want:
+            report.add("reloc-metadata", f"{sec.name}: sh_entsize {sec.entsize} (want {want}) or size "
+                                         f"{sec.size} is inconsistent", sec.addr)
+            continue
+        relocs += _read_table(elf, sec.offset, sec.size, kind, sec.name, "section")
     return relocs
+
+
+def _file_qword(elf: Elf, addr: int) -> Optional[int]:
+    try:
+        (value,) = struct.unpack("<Q", elf.read(elf.vaddr_to_offset(addr, 8), 8))
+    except AuditError:
+        return None
+    return value
+
+
+def resolve_relocations(elf: Elf, relocs: List[Reloc], report: Report) -> Dict[int, List[Optional[int]]]:
+    """Resolve each slot's link-time value and cross-check the two views of every slot.
+
+    RELA carries its addend. REL and RELR use the slot's in-place file bytes;
+    an unreadable slot is a violation. One view (dynamic or section) may name a
+    slot only once, and both views must agree on type, symbol and value.
+    """
+    by_slot: Dict[int, List[Tuple[Reloc, Optional[int]]]] = {}
+    for r in relocs:
+        value = r.addend if r.addend is not None else _file_qword(elf, r.offset)
+        if value is None:
+            report.add("reloc-slot-unreadable",
+                       f"{r.source} slot is not file-backed, so its in-place addend cannot be read", r.offset)
+        by_slot.setdefault(r.offset, []).append((r, value))
+    values: Dict[int, List[Optional[int]]] = {}
+    for off, items in by_slot.items():
+        for view in ("dynamic", "section"):
+            sources = sorted(r.source for r, _v in items if r.view == view)
+            if len(sources) > 1:
+                report.add("reloc-duplicate",
+                           f"{len(sources)} {view} relocations target one slot ({', '.join(sources)})", off)
+        if len({(r.type, r.sym, v) for r, v in items}) > 1:
+            shown = ", ".join(f"{r.source}: type {r.type} value "
+                              f"{'unreadable' if v is None else hex(v & 0xFFFFFFFFFFFFFFFF)}"
+                              for r, v in items)
+            report.add("reloc-conflict", f"relocations for one slot disagree ({shown})", off)
+        values[off] = [None if v is None else v & 0xFFFFFFFFFFFFFFFF for _r, v in items]
+    return values
 
 
 def _symbols_named(elf: Elf, name: str) -> List[Symbol]:
@@ -562,15 +670,34 @@ def _unique_symbol(elf: Elf, name: str, role: str, report: Report) -> Optional[S
     return found[0]
 
 
-def _slot_value(elf: Elf, addr: int, by_offset: Dict[int, Reloc]) -> Optional[int]:
-    reloc = by_offset.get(addr)
-    if reloc is not None and reloc.addend is not None:
-        return reloc.addend
-    try:
-        (value,) = struct.unpack("<Q", elf.read(elf.vaddr_to_offset(addr, 8), 8))
-    except AuditError:
-        return None
-    return value
+def _slot_value(elf: Elf, addr: int, values: Dict[int, List[Optional[int]]]) -> Optional[int]:
+    if addr in values:
+        distinct = set(values[addr])
+        return distinct.pop() if len(distinct) == 1 else None
+    return _file_qword(elf, addr)
+
+
+def _exec_mapping(elf: Elf, addr: int, size: int, offset: Optional[int] = None) -> Tuple[List[str], bool]:
+    """Problems placing ``[addr, addr+size)`` in one R+X, non-writable PT_LOAD.
+
+    Returns ``(problems, offset_ok)``. ``offset_ok`` is False when ``offset`` is
+    given and is not the file offset the kernel maps at ``addr``.
+    """
+    segs = [s for s in elf.loads() if s.vaddr <= addr < s.vaddr + s.memsz]
+    if len(segs) != 1:
+        return [f"it lies in {len(segs)} PT_LOAD segments, not exactly one"], offset is None
+    seg = segs[0]
+    problems = []
+    if not seg.flags & PF_X:
+        problems.append("its PT_LOAD lacks PF_X")
+    if not seg.flags & PF_R:
+        problems.append("its PT_LOAD lacks PF_R")
+    if seg.flags & PF_W:
+        problems.append("its PT_LOAD is writable")
+    if addr + size > seg.vaddr + seg.filesz:
+        problems.append("it extends past the PT_LOAD p_filesz")
+    offset_ok = offset is None or seg.offset + (addr - seg.vaddr) == offset
+    return problems, offset_ok
 
 
 def check_elf(elf: Elf, opts: Options, report: Report) -> Context:
@@ -594,29 +721,30 @@ def check_elf(elf: Elf, opts: Options, report: Report) -> Context:
         report.add("missing-gnu-stack", "PT_GNU_STACK is absent; x86_64 defaults to an executable stack")
     elif any(s.flags & PF_X for s in stacks):
         report.add("exec-stack", "PT_GNU_STACK requests an executable stack")
+    if not any(s.type == PT_GNU_RELRO for s in elf.segments):
+        report.add("missing-relro", "PT_GNU_RELRO is absent (full RELRO required)")
 
-    # Dynamic section.
-    if elf.dynamic is not None:
-        for tag, _val in elf.dynamic:
-            code = FORBIDDEN_DT.get(tag)
-            if code:
-                report.add(code, f"forbidden dynamic tag {tag:#x} ({code})")
-        flags = 0
-        for value in elf.dyn_values(DT_FLAGS):
-            flags |= value
-        flags_1 = 0
-        for value in elf.dyn_values(DT_FLAGS_1):
-            flags_1 |= value
-        if flags & DF_TEXTREL:
-            report.add("dt-textrel", "DF_TEXTREL is set")
-        if not flags_1 & DF_1_PIE:
-            report.add("not-pie", "DT_FLAGS_1 lacks DF_1_PIE; ET_DYN without it is a shared object")
-        if not any(s.type == PT_GNU_RELRO for s in elf.segments):
-            report.add("missing-relro", "PT_GNU_RELRO is absent (full RELRO required)")
-        bind_now = (bool(elf.dyn_values(DT_BIND_NOW)) or bool(flags & DF_BIND_NOW)
-                    or bool(flags_1 & DF_1_NOW))
-        if not bind_now:
-            report.add("missing-bind-now", "no DT_BIND_NOW, DF_BIND_NOW or DF_1_NOW (full RELRO required)")
+    # Dynamic section. A static PIE still needs one: DF_1_PIE and BIND_NOW live there.
+    if elf.dynamic is None:
+        report.add("missing-dynamic", "PT_DYNAMIC is absent; DF_1_PIE and BIND_NOW cannot be shown")
+    for tag, _val in elf.dynamic or []:
+        code = FORBIDDEN_DT.get(tag)
+        if code:
+            report.add(code, f"forbidden dynamic tag {tag:#x} ({code})")
+    flags = 0
+    for value in elf.dyn_values(DT_FLAGS):
+        flags |= value
+    flags_1 = 0
+    for value in elf.dyn_values(DT_FLAGS_1):
+        flags_1 |= value
+    if flags & DF_TEXTREL:
+        report.add("dt-textrel", "DF_TEXTREL is set")
+    if not flags_1 & DF_1_PIE:
+        report.add("not-pie", "DT_FLAGS_1 lacks DF_1_PIE; ET_DYN without it is a shared object")
+    bind_now = (bool(elf.dyn_values(DT_BIND_NOW)) or bool(flags & DF_BIND_NOW)
+                or bool(flags_1 & DF_1_NOW))
+    if not bind_now:
+        report.add("missing-bind-now", "no DT_BIND_NOW, DF_BIND_NOW or DF_1_NOW (full RELRO required)")
 
     # Relocations: only R_X86_64_RELATIVE into writable PT_LOAD data.
     relocs = collect_relocations(elf, report)
@@ -633,8 +761,8 @@ def check_elf(elf: Elf, opts: Options, report: Report) -> Context:
         if seg is None or not seg.flags & PF_W or seg.flags & PF_X:
             report.add("reloc-in-readonly", f"{r.source} relocation target is not writable data",
                        r.offset)
-    relocated = sorted({r.offset for r in relocs})
-    by_offset = {r.offset: r for r in relocs}
+    reloc_values = resolve_relocations(elf, relocs, report)
+    relocated = sorted(reloc_values)
 
     protected: List[Tuple[int, int, str]] = []
     for sec in elf.sections:
@@ -648,21 +776,20 @@ def check_elf(elf: Elf, opts: Options, report: Report) -> Context:
 
     # Constructors: DT_INIT, init arrays and well-known startup symbols.
     constructors: Set[int] = set()
-    if elf.dynamic is not None:
-        for tag in (DT_INIT, DT_FINI):
-            constructors.update(v for v in elf.dyn_values(tag) if v)
-        for arr_tag, size_tag, label in ((DT_INIT_ARRAY, DT_INIT_ARRAYSZ, "DT_INIT_ARRAY"),
-                                         (DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ, "DT_PREINIT_ARRAY"),
-                                         (DT_FINI_ARRAY, DT_FINI_ARRAYSZ, "DT_FINI_ARRAY")):
-            start = elf.dyn_value(arr_tag)
-            if start is None:
-                continue
-            size = elf.dyn_value(size_tag) or 0
-            protected.append((start, start + size, label))
+    for tag in (DT_INIT, DT_FINI):
+        constructors.update(v for v in elf.dyn_values(tag) if v)
+    for arr_tag, size_tag, label in ((DT_INIT_ARRAY, DT_INIT_ARRAYSZ, "DT_INIT_ARRAY"),
+                                     (DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ, "DT_PREINIT_ARRAY"),
+                                     (DT_FINI_ARRAY, DT_FINI_ARRAYSZ, "DT_FINI_ARRAY")):
+        start = elf.dyn_value(arr_tag)
+        if start is None:
+            continue
+        size = elf.dyn_value(size_tag) or 0
+        protected.append((start, start + size, label))
     for sec in elf.sections:
         if sec.name in (".init_array", ".preinit_array", ".fini_array", ".ctors", ".dtors") and sec.size:
             for slot in range(sec.addr, sec.end - 7, 8):
-                value = _slot_value(elf, slot, by_offset)
+                value = _slot_value(elf, slot, reloc_values)
                 if value not in (None, 0, 0xFFFFFFFFFFFFFFFF):
                     constructors.add(value)
         if sec.name in (".init", ".fini") and sec.size:
@@ -672,8 +799,8 @@ def check_elf(elf: Elf, opts: Options, report: Report) -> Context:
     constructors.update(s.value for s in elf.symbols or [] if s.type == STT_GNU_IFUNC and s.value)
     protected.sort()
 
-    ctx = Context(elf, relocated, relocs, protected, constructors)
-    report.facts["relocations"] = len(relocs)
+    ctx = Context(elf, relocated, relocs, reloc_values, protected, constructors)
+    report.facts["relocations"] = len(relocated)
 
     # Symbols and the entry section.
     if elf.symbols is None:
@@ -696,11 +823,21 @@ def check_elf(elf: Elf, opts: Options, report: Report) -> Context:
                        elf.e_entry)
         if not 0 < handoff.shndx < len(elf.sections) or not elf.sections[handoff.shndx].flags & SHF_EXECINSTR:
             report.add("handoff-not-code", f"{opts.handoff_symbol} is not in an executable section")
+        problems, _ok = _exec_mapping(elf, handoff.value, max(handoff.size, 1))
+        if problems:
+            report.add("handoff-segment", f"{opts.handoff_symbol}: {'; '.join(problems)}", handoff.value)
     if elf.e_entry in constructors:
         report.add("entry-is-constructor", "e_entry is a constructor or startup routine", elf.e_entry)
-    for name in STARTUP_SYMBOLS:
-        if any(s.value == elf.e_entry for s in _symbols_named(elf, name)):
-            report.add("entry-is-constructor", f"e_entry is the startup symbol {name}", elf.e_entry)
+
+    if whole_binary(opts):
+        for sec in elf.sections:
+            if sec.flags & SHF_ALLOC and sec.flags & SHF_EXECINSTR and sec.size and sec.type != SHT_NOBITS \
+                    and sec.name != opts.entry_section:
+                problems, offset_ok = _exec_mapping(elf, sec.addr, sec.size, sec.offset)
+                if not offset_ok:
+                    problems.append("its sh_offset is not the file offset the PT_LOAD maps at sh_addr")
+                if problems:
+                    report.add("section-mapping", f"{sec.name}: {'; '.join(problems)}", sec.addr)
 
     secs = elf.sections_named(opts.entry_section)
     if len(secs) != 1:
@@ -713,11 +850,14 @@ def check_elf(elf: Elf, opts: Options, report: Report) -> Context:
             or sec.flags & SHF_WRITE or sec.size == 0:
         report.add("entry-section-flags", f"{sec.name} is not a non-empty read-only executable section",
                    sec.addr)
-    seg = elf.load_at(sec.addr)
-    if seg is None or seg.flags & PF_W or not seg.flags & PF_X \
-            or sec.end > seg.vaddr + seg.filesz:
-        report.add("entry-section-segment", f"{sec.name} is not inside one R+X, non-writable PT_LOAD",
-                   sec.addr)
+    problems, offset_ok = _exec_mapping(elf, sec.addr, sec.size, sec.offset)
+    if problems:
+        report.add("entry-section-segment",
+                   f"{sec.name} is not inside one R+X, non-writable PT_LOAD: {'; '.join(problems)}", sec.addr)
+    if not offset_ok:
+        report.add("entry-section-mapping",
+                   f"{sec.name} sh_offset {sec.offset:#x} is not the file offset its PT_LOAD maps at "
+                   f"{sec.addr:#x}; the audited bytes are not the bytes the kernel runs", sec.addr)
     if entry is not None and (entry.shndx != sec.index or not sec.contains(entry.value)):
         report.add("entry-symbol-section", f"{opts.entry_symbol} is not inside {sec.name}", entry.value)
     if handoff is not None and sec.contains(handoff.value):
@@ -735,17 +875,28 @@ def check_elf(elf: Elf, opts: Options, report: Report) -> Context:
     if opts.allow_gate_write_symbol:
         gate = _unique_symbol(elf, opts.allow_gate_write_symbol, "gate write", report)
         if gate is not None:
-            gseg = elf.load_at(gate.value)
-            size = max(gate.size, 1)
+            size = gate.size
             bad = []
             if gate.type != STT_OBJECT:
                 bad.append("not STT_OBJECT")
-            if gseg is None or not gseg.flags & PF_W:
-                bad.append("not in a writable PT_LOAD")
-            if _overlaps_reloc(relocated, gate.value, size):
+            if size not in (1, 2, 4, 8):
+                bad.append(f"size {size} is not 1, 2, 4 or 8")
+            gseg = elf.load_at(gate.value)
+            if gseg is None or not gseg.flags & PF_W or gseg.flags & PF_X \
+                    or gate.value + max(size, 1) > gseg.vaddr + gseg.memsz:
+                bad.append("not inside one writable, non-executable PT_LOAD")
+            else:
+                initial = bytes(elf.data[gseg.offset + a - gseg.vaddr] if a < gseg.vaddr + gseg.filesz else 0
+                                for a in range(gate.value, gate.value + size))
+                if any(initial):
+                    bad.append("its initial value is not zero")
+            if _overlaps_reloc(relocated, gate.value, max(size, 1)):
                 bad.append("overlaps a relocation")
-            if _protected_hit(protected, gate.value, size):
+            if _protected_hit(protected, gate.value, max(size, 1)):
                 bad.append("inside a protected section")
+            for rg in opts.role_gates.values():
+                if size in (1, 2, 4, 8) and rg.token >= 1 << (8 * size - 1):
+                    bad.append(f"token {rg.token} for {rg.target!r} does not fit a {size}-byte gate")
             if bad:
                 report.add("gate-symbol-invalid",
                            f"gate write symbol {gate.name!r}: {', '.join(bad)}", gate.value)
@@ -918,6 +1069,42 @@ FORBIDDEN = {
     "callf", "jmpf", "uiret", "senduipi", "eretu", "erets",
 }
 LEGACY_SYSCALL = {"sysenter"}
+TRAPS = {"hlt", "int3", "ud0", "ud1", "ud1l", "ud1q", "ud1w", "ud2"}
+NOPS = {"nop", "nopw", "nopl"}
+LEA = {"lea", "leaw", "leal", "leaq"}
+
+# Condition-code spellings GNU objdump uses for jcc, setcc and cmovcc.
+CC = ("o", "no", "b", "nae", "c", "ae", "nb", "nc", "e", "z", "ne", "nz", "be", "na", "a", "nbe",
+      "s", "ns", "p", "pe", "np", "po", "l", "nge", "ge", "nl", "le", "ng", "g", "nle")
+SUFFIX_WIDTH = {"b": 1, "w": 2, "l": 4, "q": 8}
+# Integer instructions objdump may print with a b/w/l/q operand-size suffix.
+SIZED_BASES = {
+    "mov", "movabs", "add", "sub", "adc", "sbb", "and", "or", "xor", "cmp", "test", "inc", "dec",
+    "neg", "not", "imul", "shl", "shr", "sar", "sal", "rol", "ror", "rcl", "rcr", "shld", "shrd",
+    "bt", "bts", "btr", "btc", "bsf", "bsr", "lea", "push", "pop", "xchg",
+}
+# Zero/sign extension: mnemonic -> source (memory) operand width.
+EXT_SRC = {
+    "movzbl": 1, "movzbw": 1, "movzbq": 1, "movzwl": 2, "movzwq": 2,
+    "movsbl": 1, "movsbw": 1, "movsbq": 1, "movswl": 2, "movswq": 2, "movslq": 4, "movsxd": 4,
+}
+# x86_64 baseline (SSE2) vector moves and integer compares: mnemonic -> memory operand width.
+VECTOR_WIDTH = {
+    "movdqu": 16, "movdqa": 16, "movaps": 16, "movups": 16, "movapd": 16, "movupd": 16, "movd": 4,
+    "pxor": 16, "por": 16, "pand": 16, "pandn": 16, "pcmpeqb": 16, "pcmpeqw": 16, "pcmpeqd": 16,
+    "pmovmskb": 16,
+}
+STRING_OPS = {base + sfx for base in ("stos", "lods", "movs", "cmps", "scas") for sfx in ("", "b", "w", "l", "q")}
+CONVERT = {"cltq", "cltd", "cqto", "cwtl", "cbtw", "cwtd", "cdq", "cqo", "cdqe", "cwde"}
+# The fail-closed allowlist of non-control-flow instructions the entry walk accepts.
+# Anything else that is not a recognised branch, syscall or trap is ``unknown``.
+PLAIN_MNEMONICS: FrozenSet[str] = frozenset(
+    SIZED_BASES | {b + s for b in SIZED_BASES for s in SUFFIX_WIDTH} | set(EXT_SRC) | set(VECTOR_WIDTH)
+    | STRING_OPS | CONVERT | NOPS | {"endbr64", "bswap", "cld"}
+    | {"cmov" + cc for cc in CC} | {"set" + cc for cc in CC})
+BIT_TEST = {"bt", "bts", "btr", "btc"}
+SHIFTS = {"shl", "shr", "sar", "sal", "rol", "ror", "rcl", "rcr", "shld", "shrd"}
+
 # Instructions with only explicit register effects. Only these may sit between
 # a syscall-number or exit-status load and the syscall that consumes it.
 SAFE_WINDOW = {
@@ -935,9 +1122,32 @@ MEM_RE = re.compile(
     r"^(?:%(?P<seg>[a-z]s):)?(?P<disp>-?0x[0-9a-f]+|-?[0-9]+)?"
     r"(?:\((?P<base>%[a-z0-9]+)?(?:,(?P<index>%[a-z0-9]+)?(?:,(?P<scale>[1248]))?)?\))?$")
 
+# General-purpose register families and widths, and vector register widths.
+REG_FAMILY: Dict[str, str] = {}
+REG_WIDTH: Dict[str, int] = {}
+for _fam, _names in (("rax", ("rax", "eax", "ax", "al", "ah")), ("rbx", ("rbx", "ebx", "bx", "bl", "bh")),
+                     ("rcx", ("rcx", "ecx", "cx", "cl", "ch")), ("rdx", ("rdx", "edx", "dx", "dl", "dh")),
+                     ("rsi", ("rsi", "esi", "si", "sil")), ("rdi", ("rdi", "edi", "di", "dil")),
+                     ("rbp", ("rbp", "ebp", "bp", "bpl")), ("rsp", ("rsp", "esp", "sp", "spl"))):
+    for _name, _width in zip(_names, (8, 4, 2, 1, 1)):
+        REG_FAMILY["%" + _name], REG_WIDTH["%" + _name] = _fam, _width
+for _n in range(8, 16):
+    for _sfx, _width in (("", 8), ("d", 4), ("w", 2), ("b", 1)):
+        REG_FAMILY[f"%r{_n}{_sfx}"], REG_WIDTH[f"%r{_n}{_sfx}"] = f"r{_n}", _width
+for _n in range(16):
+    REG_WIDTH[f"%xmm{_n}"], REG_WIDTH[f"%ymm{_n}"] = 16, 32
+HIGH_BYTE_REGS = {"%ah", "%bh", "%ch", "%dh"}
+
 
 def _is_branch_mnemonic(m: str) -> bool:
     return m in JMP or m in CALL or m in JCC or m in ("xbegin",)
+
+
+def split_suffix(mnemonic: str) -> Tuple[str, Optional[int]]:
+    """``("mov", 8)`` for ``movq``; ``(mnemonic, None)`` when there is no size suffix."""
+    if len(mnemonic) > 1 and mnemonic[-1] in SUFFIX_WIDTH and mnemonic[:-1] in SIZED_BASES:
+        return mnemonic[:-1], SUFFIX_WIDTH[mnemonic[-1]]
+    return mnemonic, None
 
 
 def classify(insn: Insn) -> str:
@@ -960,7 +1170,31 @@ def classify(insn: Insn) -> str:
         return "ret" if m in RET else "forbidden"
     if m.startswith(("j", "call", "loop", "sys")):
         return "forbidden"
-    return "plain"
+    if m in PLAIN_MNEMONICS:
+        return "plain"
+    return "unknown"
+
+
+def access_width(insn: Insn) -> Optional[int]:
+    """Byte width of ``insn``'s memory operand, or None when it cannot be pinned exactly."""
+    m = insn.mnemonic
+    if m in EXT_SRC:
+        return EXT_SRC[m]
+    if m in VECTOR_WIDTH:
+        return VECTOR_WIDTH[m]
+    if m.startswith("set") and m[3:] in CC:
+        return 1
+    base, width = split_suffix(m)
+    if base in BIT_TEST and insn.operands and insn.operands[0] in REG_WIDTH:
+        return None  # a register bit offset addresses memory beyond the operand
+    if width is not None:
+        return width
+    if base in ("push", "pop"):
+        return 8
+    if base in SHIFTS:
+        return None
+    widths = {REG_WIDTH[op] for op in insn.operands if op in REG_WIDTH}
+    return widths.pop() if len(widths) == 1 else None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -982,6 +1216,16 @@ def mem_operand(op: str) -> Optional[MemOperand]:
     return MemOperand(m.group("seg"), disp, m.group("base"), m.group("index"))
 
 
+def _rip_target(insn: Insn, op: str) -> Optional[int]:
+    try:
+        mem = mem_operand(op)
+    except AuditError:
+        return None
+    if mem is None or mem.base != "%rip":
+        return None
+    return (insn.end + mem.disp) & 0xFFFFFFFFFFFFFFFF
+
+
 def _imm(op: str) -> Optional[int]:
     if not op.startswith("$"):
         return None
@@ -999,7 +1243,7 @@ def _defines(insn: Insn, aliases: Set[str]) -> Tuple[bool, Optional[int]]:
     full = {a for a in aliases if a.startswith(("%r", "%e"))}
     if insn.mnemonic in ("mov", "movl", "movq", "movabs") and len(ops) == 2 and ops[1] in full:
         return True, _imm(ops[0])
-    if insn.mnemonic in ("xor", "xorl", "xorq") and len(ops) == 2 and ops[0] == ops[1] and ops[1] in full:
+    if insn.mnemonic == "xor" and len(ops) == 2 and ops[0] == ops[1] and ops[1] in full:
         return True, 0
     return True, None
 
@@ -1022,6 +1266,61 @@ def block_constant(insns: List[Insn], i: int, aliases: Set[str], leaders: Set[in
     return None
 
 
+def _is_terminator(insn: Insn) -> bool:
+    """Control never falls through ``insn`` to the next address."""
+    return insn.mnemonic in JMP or insn.mnemonic in RET or insn.mnemonic in TRAPS
+
+
+def _is_padding(insn: Insn) -> bool:
+    return insn.mnemonic in NOPS or (insn.mnemonic == "xchg" and insn.operands == ("%ax", "%ax"))
+
+
+def _flags_preserved(insn: Insn) -> bool:
+    """``insn`` leaves RFLAGS unchanged."""
+    m = insn.mnemonic
+    base, _width = split_suffix(m)
+    return (base in ("mov", "movabs", "lea", "push", "pop", "xchg", "not") or m in EXT_SRC
+            or m in VECTOR_WIDTH or m in NOPS or m in CONVERT or m in ("endbr64", "bswap")
+            or (m in STRING_OPS and not m.startswith(("cmps", "scas")))
+            or (m.startswith("cmov") and m[4:] in CC) or (m.startswith("set") and m[3:] in CC))
+
+
+def _kill_family(regs: FrozenSet[str], family: str) -> FrozenSet[str]:
+    return frozenset(r for r in regs if REG_FAMILY.get(r) != family)
+
+
+EXPLICIT_DEST_BASES = {
+    "mov", "movabs", "lea", "add", "sub", "adc", "sbb", "and", "or", "xor", "inc", "dec", "neg", "not",
+    "shl", "shr", "sar", "sal", "rol", "ror", "rcl", "rcr", "shld", "shrd", "bts", "btr", "btc", "bsf",
+    "bsr", "imul", "pop",
+}
+
+
+def _kill_written(insn: Insn, regs: FrozenSet[str]) -> FrozenSet[str]:
+    """Drop register facts that ``insn`` may overwrite. Unknown effects drop all of them."""
+    if not regs:
+        return regs
+    m = insn.mnemonic
+    base, _width = split_suffix(m)
+    ops = insn.operands
+    if base in ("cmp", "test", "bt") or m in NOPS or m in ("endbr64", "cld"):
+        return regs
+    if base == "push":
+        return _kill_family(regs, "rsp")
+    explicit = (base in EXPLICIT_DEST_BASES or m in EXT_SRC or m in VECTOR_WIDTH or m == "bswap"
+                or (m.startswith("cmov") and m[4:] in CC) or (m.startswith("set") and m[3:] in CC))
+    if base == "imul" and len(ops) < 2:
+        explicit = False  # one-operand imul writes rdx:rax implicitly
+    if base == "pop":
+        regs = _kill_family(regs, "rsp")
+    if not explicit or not ops:
+        return frozenset()
+    dest = ops[-1]
+    if dest in REG_FAMILY:
+        return _kill_family(regs, REG_FAMILY[dest])
+    return regs  # vector register or memory destination
+
+
 # --------------------------------------------------------------------------
 # Entry control-flow walk
 # --------------------------------------------------------------------------
@@ -1033,6 +1332,14 @@ class FunctionState:
 
 
 class EntryWalk:
+    """Walk every path from ``e_entry``.
+
+    A work item is ``(function, address, refusing)``. ``refusing`` is set once a
+    path has executed ``exit_group`` without the ``ud2`` that must follow it; any
+    such path that then reaches the handoff or leaves the entry section is a
+    refusal falling through to application code.
+    """
+
     def __init__(self, ctx: Context, opts: Options, insns: List[Insn], report: Report):
         self.ctx = ctx
         self.opts = opts
@@ -1047,11 +1354,21 @@ class EntryWalk:
             if insn.target is not None:
                 self.leaders.add(insn.target)
         self.functions: Dict[int, FunctionState] = {}
-        self.visited: Set[Tuple[int, int]] = set()
-        self.pending_returns: List[Tuple[int, int, int]] = []  # (func, return addr, callee)
+        self.visited: Set[Tuple[int, int, bool]] = set()
+        self.pending_returns: List[Tuple[int, int, int, bool]] = []  # (func, return addr, callee, refusing)
         self.handoff_edges: List[int] = []
         self.syscalls: List[Tuple[int, str]] = []
         self.reachable: Set[int] = set()
+        self.allowed_tokens = {rg.token for rg in opts.role_gates.values()}
+        self.gate_tokens: Set[int] = set()
+        self.names: Dict[int, str] = {}
+        for s in ctx.elf.symbols or []:
+            if s.name and s.shndx != SHN_UNDEF and s.type in (STT_FUNC, STT_NOTYPE, STT_GNU_IFUNC):
+                self.names.setdefault(s.value, s.name)
+
+    def describe(self, addr: int) -> str:
+        name = self.names.get(addr)
+        return f"{name} ({addr:#x})" if name else f"{addr:#x}"
 
     def run(self) -> None:
         root = self.ctx.elf.e_entry
@@ -1062,22 +1379,23 @@ class EntryWalk:
                 self.report.add("entry-outside-section", f"e_entry is outside {self.sec.name}", root)
             return
         self.functions[root] = FunctionState(root)
-        work: List[Tuple[int, int]] = [(root, root)]
+        work: List[Tuple[int, int, bool]] = [(root, root, False)]
         while True:
             while work:
-                func, addr = work.pop()
-                if (func, addr) in self.visited:
+                item = work.pop()
+                if item in self.visited:
                     continue
-                self.visited.add((func, addr))
-                work.extend(self.step(func, addr))
+                self.visited.add(item)
+                work.extend(self.step(*item))
             progressed = False
-            for func, ret_addr, callee in self.pending_returns:
-                if self.functions[callee].returns and (func, ret_addr) not in self.visited:
-                    work.append((func, ret_addr))
+            for func, ret_addr, callee, refusing in self.pending_returns:
+                if self.functions[callee].returns and (func, ret_addr, refusing) not in self.visited:
+                    work.append((func, ret_addr, refusing))
                     progressed = True
             if not progressed:
                 break
         self.check_recursion()
+        self.scan_unreached_gate_refs()
         if not self.handoff_edges:
             self.report.add("no-handoff", f"no reachable direct jmp to {self.opts.handoff_symbol}")
         self.report.facts.update({
@@ -1085,10 +1403,16 @@ class EntryWalk:
             "functions": sorted(hex(f) for f in self.functions),
             "handoff_edges": sorted(hex(a) for a in self.handoff_edges),
             "syscalls": [{"addr": hex(a), "name": n} for a, n in sorted(self.syscalls)],
+            "gate_tokens_written": sorted(self.gate_tokens),
         })
 
+    def refusal_escape(self, addr: int, dest: int) -> None:
+        self.report.add("refusal-fallthrough-to-app",
+                        f"a refusal path continues after exit_group into {self.describe(dest)}; "
+                        f"refusal must end in exit_group(3) + ud2 inside {self.sec.name}", addr)
+
     # -- one instruction ---------------------------------------------------
-    def step(self, func: int, addr: int) -> List[Tuple[int, int]]:
+    def step(self, func: int, addr: int, refusing: bool) -> List[Tuple[int, int, bool]]:
         i = self.index.get(addr)
         if i is None:
             if self.sec.contains(addr):
@@ -1096,13 +1420,15 @@ class EntryWalk:
             else:
                 self.report.add("falls-off-entry-section",
                                 f"control falls through out of {self.sec.name}", addr)
+                if refusing:
+                    self.refusal_escape(addr, addr)
             return []
         insn = self.insns[i]
         self.reachable.add(addr)
         root = func == self.ctx.elf.e_entry
         self.check_operands(insn, root)
         kind = classify(insn)
-        fall = [(func, insn.end)]
+        fall = [(func, insn.end, refusing)]
 
         if kind == "legacy-syscall":
             self.report.add("legacy-syscall", f"legacy 32-bit syscall ABI: {insn.text}", addr)
@@ -1111,11 +1437,16 @@ class EntryWalk:
             self.report.add("forbidden-instruction", f"instruction not allowed before validation: {insn.text}",
                             addr)
             return []
+        if kind == "unknown":
+            self.report.add("unknown-instruction",
+                            f"instruction outside the verifier's allowlist: {insn.text}", addr)
+            return []
         if kind == "indirect":
             self.report.add("indirect-branch", f"indirect control transfer: {insn.text}", addr)
             return []
         if kind == "ud2":
-            self.report.add("bare-ud2", "ud2 reached without the immediately preceding exit_group(3)", addr)
+            if not refusing:
+                self.report.add("bare-ud2", "ud2 reached without the immediately preceding exit_group(3)", addr)
             return []
         if kind == "ret":
             if root:
@@ -1124,10 +1455,17 @@ class EntryWalk:
                 self.functions[func].returns = True
             return []
         if kind == "syscall":
-            return self.check_syscall(i, func)
+            return self.check_syscall(i, func, refusing)
         if kind in ("jmp", "jcc", "call"):
             target = insn.target
             assert target is not None
+            leaves = target == self.handoff or not self.sec.contains(target)
+            if leaves and refusing:
+                self.refusal_escape(addr, target)
+            if leaves and kind == "jcc":
+                self.report.add("check-branch-to-app",
+                                f"a conditional branch in the entry validator goes straight to "
+                                f"{self.describe(target)}", addr)
             if target == self.handoff:
                 if kind != "jmp":
                     self.report.add("handoff-not-jmp",
@@ -1136,27 +1474,27 @@ class EntryWalk:
                 elif not root:
                     self.report.add("handoff-from-helper",
                                     f"{self.opts.handoff_symbol} handoff from a called helper", addr)
-                else:
+                elif not refusing:
                     self.handoff_edges.append(addr)
                 return fall if kind == "jcc" else []
             if not self.target_ok(insn, target):
                 return fall if kind == "jcc" else []
             if kind == "jmp":
-                return [(func, target)]
+                return [(func, target, refusing)]
             if kind == "jcc":
-                return [(func, target)] + fall
+                return [(func, target, refusing)] + fall
             # call
             if target not in self.functions:
                 self.functions[target] = FunctionState(target)
             self.functions[func].callees.add(target)
-            self.pending_returns.append((func, insn.end, target))
-            return [(target, target)]
+            self.pending_returns.append((func, insn.end, target, refusing))
+            return [(target, target, refusing)]
         return fall
 
     def target_ok(self, insn: Insn, target: int) -> bool:
         if not self.sec.contains(target):
             self.report.add("branch-outside-entry",
-                            f"{insn.mnemonic} leaves {self.sec.name} for {target:#x} before validation",
+                            f"{insn.mnemonic} leaves {self.sec.name} for {self.describe(target)} before validation",
                             insn.addr)
             return False
         if target in self.ctx.constructors:
@@ -1172,7 +1510,7 @@ class EntryWalk:
     def check_operands(self, insn: Insn, root: bool) -> None:
         if any(p in ("fs", "gs") for p in insn.prefixes) or any(SEG_TLS_RE.search(op) for op in insn.operands):
             self.report.add("tls-access", f"%fs/%gs (TLS) access before validation: {insn.text}", insn.addr)
-        if insn.target is not None or insn.mnemonic in ("nop", "nopw", "nopl"):
+        if insn.target is not None or insn.mnemonic in NOPS:
             return
         for pos, op in enumerate(insn.operands):
             try:
@@ -1196,42 +1534,91 @@ class EntryWalk:
             if insn.comment_target is not None and insn.comment_target != target:
                 raise AuditError("listing-parse",
                                  f"RIP-relative target mismatch at {insn.addr:#x}: {insn.text}")
-            is_store = pos == len(insn.operands) - 1 and len(insn.operands) == 2 and \
-                insn.mnemonic in ("mov", "movb", "movw", "movl", "movq")
-            self.check_rip_target(insn, target, 1 if insn.mnemonic == "lea" else 8, is_store, root)
+            width = 1 if insn.mnemonic in LEA else access_width(insn)
+            if width is None:
+                self.report.add("operand-width-unknown",
+                                f"the byte width of this RIP-relative access cannot be pinned: {insn.text}",
+                                insn.addr)
+                continue
+            self.check_rip_target(insn, pos, target, width, root)
 
-    def check_rip_target(self, insn: Insn, target: int, width: int, is_store: bool, root: bool) -> None:
+    def check_rip_target(self, insn: Insn, pos: int, target: int, width: int, root: bool) -> None:
         ctx = self.ctx
         gate = ctx.gate_range
-        if gate and gate[0] <= target < gate[1]:
-            nxt = self.index.get(insn.end)
-            ok = (is_store and root and nxt is not None
-                  and classify(self.insns[nxt]) == "jmp" and self.insns[nxt].target == self.handoff)
-            if not ok:
-                self.report.add("gate-write-misplaced",
-                                "the gate symbol may only be stored immediately before the "
-                                f"{self.opts.handoff_symbol} jmp in {self.opts.entry_symbol}", insn.addr)
+        if gate and target < gate[1] and gate[0] < target + width:
+            self.check_gate_ref(insn, pos, target, width, root, record=True)
             return
         seg_lo = ctx.elf.load_at(target)
         seg_hi = ctx.elf.load_at(target + width - 1)
         if seg_lo is None or seg_hi is None:
-            self.report.add("rip-unmapped", f"RIP-relative target {target:#x} is outside every PT_LOAD", insn.addr)
+            self.report.add("rip-unmapped", f"RIP-relative target {target:#x}+{width} is outside every PT_LOAD",
+                            insn.addr)
             return
         if (seg_lo.flags | seg_hi.flags) & PF_W:
             self.report.add("writable-access",
-                            f"RIP-relative access to writable data {target:#x} before validation", insn.addr)
-        if not seg_lo.flags & PF_R:
-            self.report.add("rip-unreadable", f"RIP-relative target {target:#x} is not PF_R", insn.addr)
+                            f"RIP-relative access to writable data {target:#x}+{width} before validation",
+                            insn.addr)
+        if not seg_lo.flags & PF_R or not seg_hi.flags & PF_R:
+            self.report.add("rip-unreadable", f"RIP-relative target {target:#x}+{width} is not PF_R", insn.addr)
         if _overlaps_reloc(ctx.relocated, target, width):
             self.report.add("relocated-access",
-                            f"RIP-relative access to relocated slot near {target:#x} before relocation",
+                            f"RIP-relative access {target:#x}+{width} overlaps a relocated slot before relocation",
                             insn.addr)
         hit = _protected_hit(ctx.protected, target, width)
         if hit:
             self.report.add("protected-access", f"RIP-relative access into {hit} before validation", insn.addr)
 
+    def check_gate_ref(self, insn: Insn, pos: int, target: int, width: int, root: bool, record: bool) -> None:
+        """The gate object may only take one full-width immediate token right before the handoff."""
+        gate = self.ctx.gate_range
+        assert gate is not None
+        ops = insn.operands
+        base, _width = split_suffix(insn.mnemonic)
+        imm = _imm(ops[0]) if len(ops) == 2 else None
+        if base != "mov" or len(ops) != 2 or pos != 1 or imm is None:
+            self.report.add("gate-write-misplaced",
+                            "the gate symbol may only be written by an immediate mov store: " + insn.text,
+                            insn.addr)
+            return
+        ok = True
+        if target != gate[0] or width != gate[1] - gate[0]:
+            self.report.add("gate-write-extent",
+                            f"gate store covers {target:#x}+{width}; it must write exactly "
+                            f"{gate[0]:#x}+{gate[1] - gate[0]}", insn.addr)
+            ok = False
+        if (self.allowed_tokens and imm not in self.allowed_tokens) or imm == 0:
+            known = ", ".join(str(t) for t in sorted(self.allowed_tokens)) or "any non-zero value"
+            self.report.add("gate-token-unknown", f"gate store writes {imm:#x}; allowed tokens: {known}",
+                            insn.addr)
+            ok = False
+        nxt = self.index.get(insn.end)
+        if not (root and nxt is not None and classify(self.insns[nxt]) == "jmp"
+                and self.insns[nxt].target == self.handoff):
+            self.report.add("gate-write-misplaced",
+                            "the gate symbol may only be stored immediately before the "
+                            f"{self.opts.handoff_symbol} jmp in {self.opts.entry_symbol}", insn.addr)
+            ok = False
+        if ok and record:
+            self.gate_tokens.add(imm)
+
+    def scan_unreached_gate_refs(self) -> None:
+        """Gate references the walk did not reach must still have the success-edge form."""
+        gate = self.ctx.gate_range
+        if gate is None:
+            return
+        for insn in self.insns:
+            if insn.addr in self.reachable or insn.target is not None:
+                continue
+            for pos, op in enumerate(insn.operands):
+                target = _rip_target(insn, op)
+                if target is None:
+                    continue
+                width = 1 if insn.mnemonic in LEA else (access_width(insn) or 64)
+                if target < gate[1] and gate[0] < target + width:
+                    self.check_gate_ref(insn, pos, target, width, root=True, record=False)
+
     # -- syscalls ----------------------------------------------------------
-    def check_syscall(self, i: int, func: int) -> List[Tuple[int, int]]:
+    def check_syscall(self, i: int, func: int, refusing: bool) -> List[Tuple[int, int, bool]]:
         insn = self.insns[i]
         nr = block_constant(self.insns, i, RAX, self.leaders)
         if nr is None:
@@ -1246,7 +1633,7 @@ class EntryWalk:
             return []
         self.syscalls.append((insn.addr, name))
         if nr != SYS_EXIT_GROUP:
-            return [(func, insn.end)]
+            return [(func, insn.end, refusing)]
         status = block_constant(self.insns, i, RDI, self.leaders)
         if status != REFUSAL_STATUS:
             shown = "non-immediate" if status is None else str(status)
@@ -1255,8 +1642,8 @@ class EntryWalk:
         nxt = self.index.get(insn.end)
         if nxt is None or self.insns[nxt].mnemonic != "ud2" or self.insns[nxt].prefixes:
             self.report.add("exit-without-ud2", "exit_group is not immediately followed by ud2", insn.addr)
-        else:
-            self.reachable.add(insn.end)
+            return [(func, insn.end, True)]  # follow where the refusal would go if exit_group returned
+        self.reachable.add(insn.end)
         return []
 
     def check_recursion(self) -> None:
@@ -1277,15 +1664,47 @@ class EntryWalk:
 
 
 # --------------------------------------------------------------------------
-# Reserved-path (gated symbol) audit
+# Reserved-path (gated symbol) and gate-object audit
 # --------------------------------------------------------------------------
+@dataclasses.dataclass(frozen=True)
+class FlowState:
+    """Must-facts at one point of a role-gate caller.
+
+    ``regs``: registers that hold the full gate value. ``flags``: the token the
+    last comparison tested the gate against (ZF set iff gate == token).
+    ``eq``/``neq``: tokens the path has proven the gate equal / unequal to. The
+    gate is written only at entry, so ``eq`` and ``neq`` survive calls.
+    """
+    regs: FrozenSet[str] = frozenset()
+    flags: Optional[int] = None
+    eq: FrozenSet[int] = frozenset()
+    neq: FrozenSet[int] = frozenset()
+
+    def meet(self, other: "FlowState") -> "FlowState":
+        return FlowState(self.regs & other.regs, self.flags if self.flags == other.flags else None,
+                         self.eq & other.eq, self.neq & other.neq)
+
+
 class GatedAudit:
-    """No direct edge to a gated function except from its approved role gate."""
+    """Whole-binary audit of reserved paths and of the entry gate object.
+
+    * No direct edge or RIP-relative reference reaches a gated function except
+      a direct call/jmp from its role-gate caller, and no relocated slot holds
+      its address. No code may fall through into it.
+    * Inside the caller, every path to the gated function must load the gate,
+      compare it with that role's token and branch on equality.
+    * Outside the entry section, the gate object is only read, by an approved
+      caller, with a full-width load or compare. No relocated slot holds its
+      address. Nothing outside the entry section references the entry section,
+      and nothing enters a caller other than at its start.
+    """
 
     def __init__(self, ctx: Context, opts: Options, report: Report):
         self.ctx = ctx
         self.opts = opts
         self.report = report
+        self.entry_sec = ctx.entry_section
+        self.gate = ctx.gate_range
         elf = ctx.elf
         funcs = sorted({(s.value, s.value + s.size) for s in elf.symbols or []
                         if s.type in (STT_FUNC, STT_GNU_IFUNC) and s.size and s.shndx != SHN_UNDEF})
@@ -1303,12 +1722,23 @@ class GatedAudit:
                 report.add("gated-symbol-missing", f"gated symbol {name!r} is not one sized STT_FUNC")
                 continue
             self.gated[name] = (found[0].value, found[0].value + found[0].size)
-        for target, callers in opts.role_gate_callers.items():
-            if target not in opts.gated_symbols:
-                report.add("gate-caller-unknown-target", f"--role-gate-caller names ungated {target!r}")
-            for caller in callers:
-                if not [s for s in _symbols_named(elf, caller) if s.type == STT_FUNC and s.size]:
-                    report.add("gate-caller-missing", f"role gate caller {caller!r} is not a sized STT_FUNC")
+        self.gated_starts = {lo: name for name, (lo, _hi) in self.gated.items()}
+        self.caller_gates: Dict[str, List[RoleGate]] = {}
+        for rg in opts.role_gates.values():
+            self.caller_gates.setdefault(rg.caller, []).append(rg)
+        self.callers: Dict[str, Tuple[int, int]] = {}
+        for caller in self.caller_gates:
+            found = [s for s in _symbols_named(elf, caller) if s.type == STT_FUNC and s.size]
+            if len({(s.value, s.size) for s in found}) != 1:
+                report.add("gate-caller-missing", f"role gate caller {caller!r} is not one sized STT_FUNC")
+                continue
+            lo, hi = found[0].value, found[0].value + found[0].size
+            if self.entry_sec is not None and lo < self.entry_sec.end and self.entry_sec.addr < hi:
+                report.add("gate-caller-in-entry", f"role gate caller {caller!r} lies in {self.entry_sec.name}", lo)
+                continue
+            self.callers[caller] = (lo, hi)
+        self.caller_insns: Dict[str, Dict[int, Insn]] = {c: {} for c in self.callers}
+        self.last_real: Dict[str, Insn] = {}
         self.edges: List[dict] = []
 
     def containing(self, addr: int) -> List[Tuple[int, int]]:
@@ -1327,47 +1757,239 @@ class GatedAudit:
                 return name
         return None
 
-    def feed(self, insn: Insn) -> None:
-        targets: List[int] = []
-        if insn.target is not None:
-            targets.append(insn.target)
-        elif insn.comment_target is not None or any("(%rip)" in op for op in insn.operands):
-            for op in insn.operands:
-                try:
-                    mem = mem_operand(op)
-                except AuditError:
-                    continue
-                if mem is not None and mem.base == "%rip":
-                    targets.append((insn.end + mem.disp) & 0xFFFFFFFFFFFFFFFF)
-        for target in targets:
-            name = self.gated_hit(target)
-            if name is None:
-                continue
-            lo, hi = self.gated[name]
+    def in_entry(self, addr: int) -> bool:
+        return self.entry_sec is not None and self.entry_sec.contains(addr)
+
+    # -- gate read forms -----------------------------------------------------
+    def gate_load(self, insn: Insn) -> Optional[str]:
+        """Register that receives the whole gate from ``mov``/``movz`` ``gate(%rip), %reg``."""
+        gate = self.gate
+        ops = insn.operands
+        if gate is None or len(ops) != 2 or ops[1] not in REG_FAMILY or ops[1] in HIGH_BYTE_REGS \
+                or _rip_target(insn, ops[0]) != gate[0]:
+            return None
+        size = gate[1] - gate[0]
+        m = insn.mnemonic
+        if m.startswith("movz") and EXT_SRC.get(m) == size:
+            return ops[1]
+        base, width = split_suffix(m)
+        if base == "mov" and REG_WIDTH[ops[1]] == size and width in (None, size):
+            return ops[1]
+        return None
+
+    def gate_compare(self, insn: Insn, regs: FrozenSet[str]) -> Optional[int]:
+        """Token from ``cmp $TOKEN, %reg`` (reg holds the gate) or ``cmp $TOKEN, gate(%rip)``."""
+        base, width = split_suffix(insn.mnemonic)
+        ops = insn.operands
+        if base != "cmp" or len(ops) != 2:
+            return None
+        imm = _imm(ops[0])
+        gate = self.gate
+        if imm is None or gate is None:
+            return None
+        size = gate[1] - gate[0]
+        reg = ops[1]
+        if reg in REG_FAMILY and reg not in HIGH_BYTE_REGS:
+            # The loaded register holds the gate zero-extended; any low slice of it
+            # at least as wide as the gate holds the same value.
+            for held in regs:
+                if REG_FAMILY[held] == REG_FAMILY[reg] and size <= REG_WIDTH[reg] <= REG_WIDTH[held]:
+                    return imm
+            return None
+        if _rip_target(insn, ops[1]) == gate[0] and width == size:
+            return imm
+        return None
+
+    # -- listing feed ----------------------------------------------------------
+    def feed(self, section: str, insn: Insn) -> None:
+        for caller, (lo, hi) in self.callers.items():
             if lo <= insn.addr < hi:
-                continue  # internal edge
-            owners = self.containing(insn.addr)
-            approved = self.opts.role_gate_callers.get(name, set())
-            labels = sorted(n for o in owners for n in self.names.get(o, ()))
-            edge = {"from": hex(insn.addr), "callers": labels, "to": name, "insn": insn.mnemonic}
-            self.edges.append(edge)
-            if not owners:
-                self.report.add("gated-edge-unattributed",
-                                f"edge to gated {name!r} from code outside every sized function", insn.addr)
-            elif not all(self.names.get(o, set()) & approved for o in owners):
-                self.report.add("gated-edge",
-                                f"unapproved {insn.mnemonic} edge from {'/'.join(labels)} to gated {name!r}",
+                self.caller_insns[caller][insn.addr] = insn
+        if insn.addr in self.gated_starts:
+            prev = self.last_real.get(section)
+            if prev is not None and not _is_terminator(prev):
+                self.report.add("gated-fallthrough",
+                                f"{prev.text!r} at {prev.addr:#x} can fall through into gated "
+                                f"{self.gated_starts[insn.addr]!r}", insn.addr)
+        if not _is_padding(insn):
+            self.last_real[section] = insn
+        for pos, target, width in self.references(insn):
+            self.check_reference(insn, pos, target, width)
+
+    @staticmethod
+    def references(insn: Insn) -> List[Tuple[Optional[int], int, int]]:
+        """``(operand position, address, byte width)`` for every address ``insn`` names."""
+        if insn.target is not None:
+            return [(None, insn.target, 1)]
+        out: List[Tuple[Optional[int], int, int]] = []
+        for pos, op in enumerate(insn.operands):
+            target = _rip_target(insn, op)
+            if target is not None:
+                width = 1 if insn.mnemonic in LEA else (access_width(insn) or 64)
+                out.append((pos, target, width))
+        if insn.comment_target is not None and all(t != insn.comment_target for _p, t, _w in out):
+            out.append((None, insn.comment_target, 64))
+        return out
+
+    def check_reference(self, insn: Insn, pos: Optional[int], target: int, width: int) -> None:
+        in_entry = self.in_entry(insn.addr)
+        gate = self.gate
+        if gate and not in_entry and target < gate[1] and gate[0] < target + width:
+            approved = any(lo <= insn.addr < hi for lo, hi in self.callers.values())
+            read = target == gate[0] and ((pos == 0 and self.gate_load(insn) is not None)
+                                          or (pos == 1 and self.gate_compare(insn, frozenset()) is not None))
+            if not (approved and read):
+                self.report.add("gate-reference",
+                                "outside the entry section the gate may only be read, with a full-width "
+                                f"load or compare, by a role-gate caller: {insn.text}", insn.addr)
+        if self.entry_sec is not None and not in_entry and self.entry_sec.contains(target):
+            self.report.add("entry-section-reentered",
+                            f"code outside {self.entry_sec.name} references it: {insn.text}", insn.addr)
+        for caller, (lo, hi) in self.callers.items():
+            if lo < target < hi and not lo <= insn.addr < hi:
+                self.report.add("role-gate-caller-entered-mid",
+                                f"{insn.text!r} enters role-gate caller {caller!r} past its gate check",
                                 insn.addr)
+        name = self.gated_hit(target)
+        if name is None:
+            return
+        lo, hi = self.gated[name]
+        if lo <= insn.addr < hi:
+            return  # internal edge
+        owners = self.containing(insn.addr)
+        rg = self.opts.role_gates.get(name)
+        approved_names = {rg.caller} if rg else set()
+        labels = sorted(n for o in owners for n in self.names.get(o, ()))
+        self.edges.append({"from": hex(insn.addr), "callers": labels, "to": name, "insn": insn.mnemonic})
+        if not owners:
+            self.report.add("gated-edge-unattributed",
+                            f"edge to gated {name!r} from code outside every sized function", insn.addr)
+        elif not all(self.names.get(o, set()) & approved_names for o in owners):
+            self.report.add("gated-edge",
+                            f"unapproved {insn.mnemonic} edge from {'/'.join(labels)} to gated {name!r}",
+                            insn.addr)
+        elif insn.target is None:
+            self.report.add("role-gate-address-taken",
+                            f"role-gate caller takes the address of gated {name!r}: {insn.text}", insn.addr)
+        elif insn.target != lo:
+            self.report.add("gated-edge", f"edge into the middle of gated {name!r}: {insn.text}", insn.addr)
+
+    # -- role-gate caller dataflow ---------------------------------------------
+    def update(self, insn: Insn, st: FlowState) -> FlowState:
+        token = self.gate_compare(insn, st.regs)
+        if token is not None:
+            flags: Optional[int] = token
+        else:
+            flags = st.flags if _flags_preserved(insn) else None
+        regs = _kill_written(insn, st.regs)
+        loaded = self.gate_load(insn)
+        if loaded is not None:
+            regs = regs | {loaded}
+        return FlowState(frozenset(regs), flags, st.eq, st.neq)
+
+    def flow_edges(self, insn: Insn, st: FlowState, caller: str, lo: int, hi: int) -> List[Tuple[int, FlowState]]:
+        kind = classify(insn)
+        if kind == "indirect":
+            self.report.add("role-gate-indirect",
+                            f"indirect control transfer in role-gate caller {caller!r}: {insn.text}", insn.addr)
+            return []
+        if kind in ("ret", "ud2") or insn.mnemonic in TRAPS:
+            return []
+        if kind in ("forbidden", "legacy-syscall"):
+            self.report.add("role-gate-unsupported",
+                            f"role-gate caller {caller!r} uses an unsupported instruction: {insn.text}", insn.addr)
+            return []
+        target = insn.target
+        if kind == "jmp":
+            assert target is not None
+            return [(target, st)]
+        if kind == "call":
+            assert target is not None
+            after = FlowState(eq=st.eq, neq=st.neq)  # the callee may clobber registers and flags
+            return [(target, FlowState() if lo <= target < hi else st), (insn.end, after)]
+        if kind == "jcc":
+            assert target is not None
+            if insn.mnemonic.startswith("loop") or insn.mnemonic in ("jrcxz", "jecxz", "jcxz"):
+                st = FlowState(frozenset(r for r in st.regs if REG_FAMILY.get(r) != "rcx"), st.flags,
+                               st.eq, st.neq)
+            taken = fall = st
+            if st.flags is not None and insn.mnemonic in ("je", "jz", "jne", "jnz"):
+                eq_side = dataclasses.replace(st, eq=st.eq | {st.flags})
+                ne_side = dataclasses.replace(st, neq=st.neq | {st.flags})
+                taken, fall = (eq_side, ne_side) if insn.mnemonic in ("je", "jz") else (ne_side, eq_side)
+            return [(target, taken), (insn.end, fall)]
+        if kind == "syscall":
+            return [(insn.end, FlowState(eq=st.eq, neq=st.neq))]
+        return [(insn.end, self.update(insn, st))]
+
+    def check_caller(self, caller: str, lo: int, hi: int) -> None:
+        insns = self.caller_insns[caller]
+        states: Dict[int, FlowState] = {lo: FlowState()}
+        work = [lo]
+        while work:
+            addr = work.pop()
+            insn = insns.get(addr)
+            if insn is None:
+                self.report.add("role-gate-cfg",
+                                f"control in role-gate caller {caller!r} reaches a non-instruction boundary", addr)
+                continue
+            for dest, st in self.flow_edges(insn, states[addr], caller, lo, hi):
+                if lo <= dest < hi:
+                    old = states.get(dest)
+                    new = st if old is None else old.meet(st)
+                    if new != old:
+                        states[dest] = new
+                        work.append(dest)
+        for addr, insn in sorted(insns.items()):
+            if insn.target is None:
+                continue
+            name = self.gated_hit(insn.target)
+            rg = self.opts.role_gates.get(name) if name else None
+            if rg is None or rg.caller != caller:
+                continue  # unapproved edges are reported as gated-edge
+            if addr not in states:
+                self.report.add("role-gate-unreached",
+                                f"edge to {name!r} in {caller!r} is not reachable from the caller's entry "
+                                "and so is not shown to follow the gate check", addr)
+                continue
+            for dest, st in self.flow_edges(insn, states[addr], caller, lo, hi):
+                if dest != insn.target:
+                    continue
+                if rg.token in st.eq:
+                    continue
+                if rg.token in st.neq:
+                    code, why = "role-gate-inequal-branch", f"on the branch where the gate is not {rg.token}"
+                elif st.eq:
+                    code, why = ("role-gate-wrong-token",
+                                 f"after checking token(s) {sorted(st.eq)} instead of {rg.token}")
+                else:
+                    code, why = "role-gate-unchecked", f"without proving the gate equals {rg.token}"
+                self.report.add(code, f"{caller!r} reaches gated {name!r} {why}", addr)
 
     def finish(self) -> None:
-        for r in self.ctx.relocs:
-            value = r.addend
-            if value is None:
-                continue
-            name = self.gated_hit(value)
-            if name:
-                self.report.add("gated-address-in-data",
-                                f"relocated data slot holds the address of gated {name!r}", r.offset)
+        gate = self.gate
+        for off, values in sorted(self.ctx.reloc_values.items()):
+            for value in values:
+                if value is None:
+                    self.report.add("gated-slot-unresolved",
+                                    "a relocated slot's value cannot be resolved, so it may hold a gated address",
+                                    off)
+                    continue
+                name = self.gated_hit(value)
+                if name:
+                    self.report.add("gated-address-in-data",
+                                    f"relocated data slot holds the address of gated {name!r}", off)
+                if gate and gate[0] <= value < gate[1]:
+                    self.report.add("gate-address-in-data", "relocated data slot holds the gate's address", off)
+                if self.in_entry(value):
+                    self.report.add("entry-section-reentered",
+                                    f"relocated data slot points into {self.entry_sec.name}", off)
+                for caller, (lo, hi) in self.callers.items():
+                    if lo < value < hi:
+                        self.report.add("role-gate-caller-entered-mid",
+                                        f"relocated data slot points inside role-gate caller {caller!r}", off)
+        for caller, (lo, hi) in self.callers.items():
+            self.check_caller(caller, lo, hi)
         self.report.facts["gated_edges"] = self.edges
 
 
@@ -1375,7 +1997,7 @@ class GatedAudit:
 # Driver
 # --------------------------------------------------------------------------
 def required_sections(ctx: Context, opts: Options) -> List[Section]:
-    if opts.gated_symbols:
+    if whole_binary(opts):
         return [s for s in ctx.elf.sections
                 if s.flags & SHF_ALLOC and s.flags & SHF_EXECINSTR and s.size and s.type != SHT_NOBITS]
     return [ctx.entry_section] if ctx.entry_section else []
@@ -1383,13 +2005,15 @@ def required_sections(ctx: Context, opts: Options) -> List[Section]:
 
 def audit(data: bytes, listing: Optional[Iterable[str]], opts: Options) -> Report:
     """Audit ``data`` (ELF bytes) with its objdump ``listing``. Raises AuditError."""
+    validate_options(opts)
     report = Report()
     elf = parse_elf(data)
     ctx = check_elf(elf, opts, report)
     report.facts["e_entry"] = hex(elf.e_entry)
     walkable = (ctx.entry_section is not None and ctx.handoff_addr is not None
                 and ctx.entry_addr is not None and elf.symbols is not None)
-    if not walkable and not opts.gated_symbols:
+    whole = whole_binary(opts)
+    if not walkable and not whole:
         return report
     if listing is None:
         raise AuditError("disassembler-unavailable", "a disassembly listing is required for the code walk")
@@ -1397,7 +2021,7 @@ def audit(data: bytes, listing: Optional[Iterable[str]], opts: Options) -> Repor
     coverage: Dict[str, SectionCoverage] = {}
     seen: Set[str] = set()
     entry_insns: List[Insn] = []
-    gated = GatedAudit(ctx, opts, report) if opts.gated_symbols else None
+    gated = GatedAudit(ctx, opts, report) if whole else None
     current: Optional[str] = None
     for section, insn in parse_listing(listing):
         if section != current:
@@ -1414,13 +2038,20 @@ def audit(data: bytes, listing: Optional[Iterable[str]], opts: Options) -> Repor
         if ctx.entry_section is not None and section == ctx.entry_section.name:
             entry_insns.append(insn)
         if gated is not None:
-            gated.feed(insn)
+            gated.feed(section, insn)
     for name in needed:
         if name not in coverage:
             raise AuditError("listing-section-missing", f"listing does not contain section {name}")
         coverage[name].finish()
     if walkable:
-        EntryWalk(ctx, opts, entry_insns, report).run()
+        walk = EntryWalk(ctx, opts, entry_insns, report)
+        walk.run()
+        if ctx.gate_range is not None:
+            for rg in opts.role_gates.values():
+                if rg.token not in walk.gate_tokens:
+                    report.add("gate-token-unwritten",
+                               f"no reachable success edge of {opts.entry_symbol} writes token {rg.token} "
+                               f"for {rg.target!r}")
     if gated is not None:
         gated.finish()
     return report
@@ -1446,13 +2077,20 @@ def run_objdump(objdump: str, path: str, sections: Sequence[str], timeout: float
     return proc.stdout.decode("utf-8", "replace").splitlines()
 
 
-def parse_gate_callers(values: Sequence[str]) -> Dict[str, Set[str]]:
-    out: Dict[str, Set[str]] = {}
+def parse_role_gates(values: Sequence[str]) -> Dict[str, RoleGate]:
+    out: Dict[str, RoleGate] = {}
     for value in values:
-        target, sep, caller = value.partition("=")
-        if not sep or not target or not caller:
-            raise AuditError("bad-arguments", f"--role-gate-caller expects TARGET=CALLER, got {value!r}")
-        out.setdefault(target, set()).add(caller)
+        target, sep, rest = value.partition("=")
+        caller, sep2, token_text = rest.rpartition(":")
+        if not sep or not sep2 or not target or not caller or not token_text:
+            raise AuditError("bad-arguments", f"--role-gate expects TARGET=CALLER:TOKEN, got {value!r}")
+        try:
+            token = int(token_text, 0)
+        except ValueError:
+            raise AuditError("bad-arguments", f"--role-gate token {token_text!r} is not an integer") from None
+        if target in out:
+            raise AuditError("bad-arguments", f"--role-gate names {target!r} twice")
+        out[target] = RoleGate(target, caller, token)
     return out
 
 
@@ -1465,11 +2103,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--handoff-symbol", default="_start")
     p.add_argument("--entry-section", default=".text.arx_entry")
     p.add_argument("--allow-gate-write-symbol", default=None, metavar="SYM",
-                   help="one writable object the entry may store immediately before the handoff jmp")
+                   help="the zero-initialised gate object the entry may set to a role token "
+                        "immediately before the handoff jmp")
     p.add_argument("--gated-symbol", action="append", default=[], metavar="SYM",
                    help="reserved function reachable only through its role gate (repeatable)")
-    p.add_argument("--role-gate-caller", action="append", default=[], metavar="TARGET=CALLER",
-                   help="approve CALLER's direct edges to gated TARGET (repeatable)")
+    p.add_argument("--role-gate", action="append", default=[], metavar="TARGET=CALLER:TOKEN",
+                   help="gated TARGET runs only from CALLER after the gate equals TOKEN (repeatable)")
     src = p.add_mutually_exclusive_group()
     src.add_argument("--objdump", default=None, help="GNU objdump to run (default: objdump on PATH)")
     src.add_argument("--disassembly", default=None, metavar="FILE",
@@ -1484,9 +2123,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         opts = Options(args.entry_symbol, args.handoff_symbol, args.entry_section,
                        args.allow_gate_write_symbol, tuple(args.gated_symbol),
-                       parse_gate_callers(args.role_gate_caller))
+                       parse_role_gates(args.role_gate))
         if not opts.entry_section:
             raise AuditError("bad-arguments", "--entry-section must name a section")
+        validate_options(opts)
         with open(args.binary, "rb") as fh:
             data = fh.read()
         if args.disassembly is not None:
@@ -1496,7 +2136,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             objdump = args.objdump or shutil.which("objdump")
             if not objdump:
                 raise AuditError("disassembler-unavailable", "GNU objdump not found; pass --objdump or --disassembly")
-            sections = [] if opts.gated_symbols else [opts.entry_section]
+            sections = [] if whole_binary(opts) else [opts.entry_section]
             listing = run_objdump(objdump, args.binary, sections)
         report = audit(data, listing, opts)
         result = {"binary": os.path.basename(args.binary), **report.as_json()}

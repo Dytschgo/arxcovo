@@ -402,6 +402,7 @@ test('the Linux Rust job runs the tracked Rust formatting check once and propaga
 const entryVerifierSteps = [
   {
     name: 'Check the Proof 3 entry verifier offline',
+    env: { TMP: '${{ runner.temp }}', TEMP: '${{ runner.temp }}' },
     run: "python -I -B -m unittest discover -s tools/ci/entry_verify -p 'test_verify_entry.py'",
   },
   {
@@ -425,13 +426,15 @@ function assertEntryVerifierSteps(workflowText) {
 test('the Rust job runs the Proof 3 entry verifier offline on every OS and on compiled ELF fixtures on Linux', () => {
   assertEntryVerifierSteps(workflow);
   const offline = "        run: python -I -B -m unittest discover -s tools/ci/entry_verify -p 'test_verify_entry.py'\n";
+  const offlineTemp = "      - name: Check the Proof 3 entry verifier offline\n        env:\n          TMP: ${{ runner.temp }}\n          TEMP: ${{ runner.temp }}\n";
   const elfIf = "      - name: Check the Proof 3 entry verifier on compiled x86_64 ELF fixtures\n        if: runner.os == 'Linux'\n";
   const require = "          ARX_ENTRY_VERIFY_REQUIRE_ELF: '1'\n";
   const elfRun = "-p 'test_verify_entry_elf.py'";
-  for (const needle of [offline, elfIf, require, elfRun]) assert.ok(workflow.includes(needle), needle);
+  for (const needle of [offline, offlineTemp, elfIf, require, elfRun]) assert.ok(workflow.includes(needle), needle);
   for (const mutated of [
     workflow.replace(offline, `        if: runner.os == 'Linux'\n${offline}`),
     workflow.replace(offline, offline.replace("'test_verify_entry.py'", "'test_*.py'")),
+    workflow.replace(offlineTemp, offlineTemp.replace("          TEMP: ${{ runner.temp }}\n", '')),
     workflow.replace(elfIf, elfIf.replace("runner.os == 'Linux'", "runner.os == 'macOS'")),
     workflow.replace(require, ''),
     workflow.replace(elfRun, "-p 'test_verify_entry.py'"),
@@ -519,6 +522,9 @@ test('Rust retains every native, Python and package validation with exact comman
           TMP: \${{ runner.temp }}
         run: python -I -B -m unittest discover -s tools/ci -p 'test_linux_static_sqlite.py'`,
     `name: Check the Proof 3 entry verifier offline
+        env:
+          TMP: \${{ runner.temp }}
+          TEMP: \${{ runner.temp }}
         run: python -I -B -m unittest discover -s tools/ci/entry_verify -p 'test_verify_entry.py'`,
     `name: Check the Proof 3 entry verifier on compiled x86_64 ELF fixtures
         if: runner.os == 'Linux'

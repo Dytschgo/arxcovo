@@ -101,6 +101,27 @@ class Asm:
     def abs_load(self, addr: int) -> "Asm":
         return self._fixed(b"\x8b\x04\x25" + struct.pack("<I", addr), f"mov    {addr:#x},%eax")
 
+    def cmp_rax(self, imm8: int) -> "Asm":
+        return self._fixed(b"\x48\x83\xf8" + bytes([imm8]), f"cmp    ${imm8:#x},%rax")
+
+    def cmp_al(self, imm8: int) -> "Asm":
+        return self._fixed(b"\x3c" + bytes([imm8]), f"cmp    ${imm8:#x},%al")
+
+    def cmp_eax(self, imm8: int) -> "Asm":
+        return self._fixed(b"\x83\xf8" + bytes([imm8]), f"cmp    ${imm8:#x},%eax")
+
+    def cmp_ax(self, imm8: int) -> "Asm":
+        return self._fixed(b"\x66\x83\xf8" + bytes([imm8]), f"cmp    ${imm8:#x},%ax")
+
+    def cpuid(self) -> "Asm":
+        return self._fixed(b"\x0f\xa2", "cpuid")
+
+    def rdtsc(self) -> "Asm":
+        return self._fixed(b"\x0f\x31", "rdtsc")
+
+    def rdmsr(self) -> "Asm":
+        return self._fixed(b"\x0f\x32", "rdmsr")
+
     def _branch(self, opcode: bytes, mnemonic: str, label: str, delta: int = 0) -> "Asm":
         size = len(opcode) + 4
 
@@ -122,25 +143,44 @@ class Asm:
     def jne(self, label: str) -> "Asm":
         return self._branch(b"\x0f\x85", "jne", label)
 
-    def _rip(self, opcode: bytes, label: str, fmt: str, tail: bytes = b"") -> "Asm":
+    def _rip(self, opcode: bytes, label: str, fmt: str, tail: bytes = b"", delta: int = 0) -> "Asm":
         size = len(opcode) + 4 + len(tail)
 
         def enc(addr: int, syms: Dict[str, int]) -> Tuple[bytes, str]:
-            target = syms[label]
+            target = syms[label] + delta
             d = target - (addr + size)
-            text = fmt.format(rip=f"{_disp(d)}(%rip)") + f"        # {target:x} <{label}>"
+            shown = label if delta == 0 else f"{label}{delta:+#x}"
+            text = fmt.format(rip=f"{_disp(d)}(%rip)") + f"        # {target:x} <{shown}>"
             return opcode + struct.pack("<i", d) + tail, text
 
         return self._insn(size, enc)
 
-    def load_rip(self, label: str) -> "Asm":
-        return self._rip(b"\x48\x8b\x05", label, "mov    {rip},%rax")
+    def load_rip(self, label: str, delta: int = 0) -> "Asm":
+        return self._rip(b"\x48\x8b\x05", label, "mov    {rip},%rax", delta=delta)
+
+    def load_rip_eax(self, label: str, delta: int = 0) -> "Asm":
+        return self._rip(b"\x8b\x05", label, "mov    {rip},%eax", delta=delta)
+
+    def movdqu_rip(self, label: str, delta: int = 0) -> "Asm":
+        return self._rip(b"\xf3\x0f\x6f\x05", label, "movdqu {rip},%xmm0", delta=delta)
 
     def lea_rip(self, label: str) -> "Asm":
         return self._rip(b"\x48\x8d\x05", label, "lea    {rip},%rax")
 
     def store_rip_byte(self, label: str, imm: int = 1) -> "Asm":
         return self._rip(b"\xc6\x05", label, f"movb   ${imm:#x},{{rip}}", bytes([imm]))
+
+    def store_rip_rax(self, label: str) -> "Asm":
+        return self._rip(b"\x48\x89\x05", label, "mov    %rax,{rip}")
+
+    def movq_rip_imm(self, label: str, imm: int, delta: int = 0) -> "Asm":
+        return self._rip(b"\x48\xc7\x05", label, f"movq   ${imm:#x},{{rip}}", struct.pack("<I", imm), delta)
+
+    def movl_rip_imm(self, label: str, imm: int, delta: int = 0) -> "Asm":
+        return self._rip(b"\xc7\x05", label, f"movl   ${imm:#x},{{rip}}", struct.pack("<I", imm), delta)
+
+    def cmpq_rip(self, label: str, imm8: int) -> "Asm":
+        return self._rip(b"\x48\x83\x3d", label, f"cmpq   ${imm8:#x},{{rip}}", bytes([imm8]))
 
     # assembly -------------------------------------------------------------
     def layout(self, base: int) -> Tuple[Dict[str, int], Dict[str, Tuple[int, int]], int]:
@@ -201,21 +241,40 @@ class Spec:
     extra_dyn: List[Tuple[int, int]] = dataclasses.field(default_factory=list)
     symtab: bool = True
     dynamic: bool = True
+    relr_target: Optional[str] = None         # DT_RELR slot (relr_slot) holding this address in place
+    rel_target: Optional[str] = None          # DT_REL slot (rel_slot) holding this address in place
+    stale_rela: Optional[Tuple[str, str]] = None  # section-only SHT_RELA entry (slot, value)
+    dyn_patch: Dict[int, Optional[int]] = dataclasses.field(default_factory=dict)  # None drops the tag
+    text_seg_flags: Optional[int] = None      # put .text in its own PT_LOAD with these flags
+    decoy_entry: bool = False                 # entry sh_offset points at an unmapped copy
 
 
 R_BASE, ENTRY_BASE, TEXT_BASE, RW_BASE = 0x0, 0x1000, 0x1800, 0x2000
 INTERP_ADDR, DYNSTR_ADDR, RELA_ADDR, RELAPLT_ADDR, RODATA_ADDR = 0x300, 0x380, 0x400, 0x700, 0x800
+STALE_ADDR, RELR_ADDR, REL_ADDR = 0x680, 0x6c0, 0x6e0
 SLOT_ADDR, INIT_ARRAY_ADDR, DYNAMIC_ADDR, GOT_ADDR, DATA_ADDR = 0x2000, 0x2100, 0x2200, 0x2400, 0x2800
 NONALLOC_BASE = 0x3000
 
 DATA_SYMBOLS = {
     "arx_const": (RODATA_ADDR, 8),
     "slot": (SLOT_ADDR, 8),
+    "relr_slot": (SLOT_ADDR + 8, 8),
+    "rel_slot": (SLOT_ADDR + 16, 8),
     "got_entry": (GOT_ADDR, 8),
-    "arx_gate": (DATA_ADDR, 8),
+    "arx_entry_gate": (DATA_ADDR, 8),
     "mutable": (DATA_ADDR + 8, 8),
+    "small_gate": (DATA_ADDR + 16, 4),
+    "dirty_gate": (DATA_ADDR + 24, 8),        # initial value 1
     "init_slot": (INIT_ARRAY_ADDR, 8),
 }
+
+
+def _data_section(addr: int) -> str:
+    for name, lo, size in ((".rodata", RODATA_ADDR, 8), (".data.rel.ro", SLOT_ADDR, 24),
+                           (".got", GOT_ADDR, 8), (".init_array", INIT_ARRAY_ADDR, 8)):
+        if lo <= addr < lo + size:
+            return name
+    return ".data"
 
 
 def build(spec: Spec) -> Tuple[bytes, List[str]]:
@@ -231,7 +290,9 @@ def build(spec: Spec) -> Tuple[bytes, List[str]]:
 
     image = bytearray(NONALLOC_BASE)
     image[RODATA_ADDR:RODATA_ADDR + 8] = struct.pack("<Q", 0x41)
-    image[ENTRY_BASE:ENTRY_BASE + len(entry_code)] = entry_code
+    image[DATA_ADDR + 24] = 1  # dirty_gate
+    image[ENTRY_BASE:ENTRY_BASE + len(entry_code)] = (b"\xf4" * len(entry_code) if spec.decoy_entry
+                                                      else entry_code)
     image[TEXT_BASE:TEXT_BASE + len(text_code)] = text_code
     if spec.interp:
         image[INTERP_ADDR:INTERP_ADDR + 28] = b"/lib64/ld-linux-x86-64.so.2\0"
@@ -246,8 +307,23 @@ def build(spec: Spec) -> Tuple[bytes, List[str]]:
     for where, rtype, addend in spec.extra_relocs:
         relocs.append((syms[where], rtype, syms[addend] if addend else 0))
     rela = b"".join(struct.pack("<QQq", off, rtype, add) for off, rtype, add in relocs)
-    assert len(rela) <= RELAPLT_ADDR - RELA_ADDR
+    assert len(rela) <= STALE_ADDR - RELA_ADDR
     image[RELA_ADDR:RELA_ADDR + len(rela)] = rela
+    stale = b""
+    if spec.stale_rela:
+        where, value = spec.stale_rela
+        stale = struct.pack("<QQq", syms[where], ve.R_X86_64_RELATIVE, syms[value])
+        image[STALE_ADDR:STALE_ADDR + len(stale)] = stale
+    relr = b""
+    if spec.relr_target:
+        relr = struct.pack("<Q", syms["relr_slot"])
+        image[RELR_ADDR:RELR_ADDR + 8] = relr
+        struct.pack_into("<Q", image, syms["relr_slot"], syms[spec.relr_target])
+    rel = b""
+    if spec.rel_target:
+        rel = struct.pack("<QQ", syms["rel_slot"], ve.R_X86_64_RELATIVE)
+        image[REL_ADDR:REL_ADDR + 16] = rel
+        struct.pack_into("<Q", image, syms["rel_slot"], syms[spec.rel_target])
     relaplt = struct.pack("<QQq", GOT_ADDR, 7, 0) if spec.jmprel else b""  # R_X86_64_JUMP_SLOT
     image[RELAPLT_ADDR:RELAPLT_ADDR + len(relaplt)] = relaplt
 
@@ -257,6 +333,10 @@ def build(spec: Spec) -> Tuple[bytes, List[str]]:
     dyn += [(ve.DT_STRTAB, DYNSTR_ADDR), (10, len(dynstr))]
     if rela:
         dyn += [(ve.DT_RELA, RELA_ADDR), (ve.DT_RELASZ, len(rela)), (ve.DT_RELAENT, 24)]
+    if relr:
+        dyn += [(ve.DT_RELR, RELR_ADDR), (ve.DT_RELRSZ, len(relr)), (ve.DT_RELRENT, 8)]
+    if rel:
+        dyn += [(ve.DT_REL, REL_ADDR), (ve.DT_RELSZ, len(rel)), (ve.DT_RELENT, 16)]
     if spec.jmprel:
         dyn += [(ve.DT_JMPREL, RELAPLT_ADDR), (ve.DT_PLTRELSZ, len(relaplt)), (20, ve.DT_RELA)]
     if spec.ctor:
@@ -271,6 +351,10 @@ def build(spec: Spec) -> Tuple[bytes, List[str]]:
     if flags_1:
         dyn.append((ve.DT_FLAGS_1, flags_1))
     dyn += spec.extra_dyn
+    for tag, value in spec.dyn_patch.items():
+        dyn = [(t, v) for t, v in dyn if t != tag]
+        if value is not None:
+            dyn.append((tag, value))
     dyn.append((ve.DT_NULL, 0))
     dynamic = b"".join(struct.pack("<QQ", t & 0xFFFFFFFFFFFFFFFF, v) for t, v in dyn)
     assert len(dynamic) <= GOT_ADDR - DYNAMIC_ADDR
@@ -283,7 +367,11 @@ def build(spec: Spec) -> Tuple[bytes, List[str]]:
         phdrs.append((ve.PT_INTERP, ve.PF_R, INTERP_ADDR, INTERP_ADDR, 28, 28))
     phdrs.append((ve.PT_LOAD, ve.PF_R, R_BASE, R_BASE, 0x1000, 0x1000))
     rx = ve.PF_R | ve.PF_X | (ve.PF_W if spec.wx_segment else 0)
-    phdrs.append((ve.PT_LOAD, rx, ENTRY_BASE, ENTRY_BASE, 0x1000, 0x1000))
+    if spec.text_seg_flags is None:
+        phdrs.append((ve.PT_LOAD, rx, ENTRY_BASE, ENTRY_BASE, 0x1000, 0x1000))
+    else:
+        phdrs.append((ve.PT_LOAD, rx, ENTRY_BASE, ENTRY_BASE, 0x800, 0x800))
+        phdrs.append((ve.PT_LOAD, spec.text_seg_flags, TEXT_BASE, TEXT_BASE, 0x800, 0x800))
     phdrs.append((ve.PT_LOAD, ve.PF_R | ve.PF_W, RW_BASE, RW_BASE, 0x1000, 0x1000))
     if spec.dynamic:
         phdrs.append((ve.PT_DYNAMIC, ve.PF_R | ve.PF_W, DYNAMIC_ADDR, DYNAMIC_ADDR, len(dynamic),
@@ -324,19 +412,31 @@ def build(spec: Spec) -> Tuple[bytes, List[str]]:
         add(".rela.dyn", ve.SHT_RELA, ve.SHF_ALLOC, RELA_ADDR, RELA_ADDR, len(rela), 0, 24)
     if relaplt:
         add(".rela.plt", ve.SHT_RELA, ve.SHF_ALLOC, RELAPLT_ADDR, RELAPLT_ADDR, len(relaplt), 0, 24)
+    if stale:
+        add(".rela.stale", ve.SHT_RELA, ve.SHF_ALLOC, STALE_ADDR, STALE_ADDR, len(stale), 0, 24)
+    if relr:
+        add(".relr.dyn", ve.SHT_RELR, ve.SHF_ALLOC, RELR_ADDR, RELR_ADDR, len(relr), 0, 8)
+    if rel:
+        add(".rel.dyn", ve.SHT_REL, ve.SHF_ALLOC, REL_ADDR, REL_ADDR, len(rel), 0, 16)
     add(".rodata", ve.SHT_PROGBITS, ve.SHF_ALLOC, RODATA_ADDR, RODATA_ADDR, 8)
-    add(spec.entry_section, ve.SHT_PROGBITS, entry_flags, ENTRY_BASE, ENTRY_BASE, len(entry_code))
+    tail = bytearray()
+    entry_off = ENTRY_BASE
+    if spec.decoy_entry:
+        entry_off = NONALLOC_BASE
+        tail += entry_code
+        while len(tail) % 8:
+            tail.append(0)
+    add(spec.entry_section, ve.SHT_PROGBITS, entry_flags, ENTRY_BASE, entry_off, len(entry_code))
     if text_code:
         add(".text", ve.SHT_PROGBITS, AX, TEXT_BASE, TEXT_BASE, len(text_code))
-    add(".data.rel.ro", ve.SHT_PROGBITS, WA, SLOT_ADDR, SLOT_ADDR, 8)
+    add(".data.rel.ro", ve.SHT_PROGBITS, WA, SLOT_ADDR, SLOT_ADDR, 24)
     if spec.ctor:
         add(".init_array", 14, WA, INIT_ARRAY_ADDR, INIT_ARRAY_ADDR, 8)
     if spec.dynamic:
         add(".dynamic", 6, WA, DYNAMIC_ADDR, DYNAMIC_ADDR, len(dynamic), index[".dynstr"], 16)
     add(".got", ve.SHT_PROGBITS, WA, GOT_ADDR, GOT_ADDR, 8)
-    add(".data", ve.SHT_PROGBITS, WA, DATA_ADDR, DATA_ADDR, 16)
+    add(".data", ve.SHT_PROGBITS, WA, DATA_ADDR, DATA_ADDR, 32)
 
-    tail = bytearray()
     if spec.symtab:
         strtab = bytearray(b"\0")
         symtab = bytearray(24)  # null symbol
@@ -351,11 +451,10 @@ def build(spec: Spec) -> Tuple[bytes, List[str]]:
         for name, (addr, size) in t_funcs.items():
             sym(name, addr, size, ve.STT_FUNC, index[".text"])
         for name, (addr, size) in DATA_SYMBOLS.items():
-            sec = {RODATA_ADDR: ".rodata", SLOT_ADDR: ".data.rel.ro", GOT_ADDR: ".got",
-                   INIT_ARRAY_ADDR: ".init_array"}.get(addr, ".data")
+            sec = _data_section(addr)
             if sec in index:
                 sym(name, addr, size, ve.STT_OBJECT, index[sec])
-        symtab_off = NONALLOC_BASE
+        symtab_off = NONALLOC_BASE + len(tail)
         tail += symtab
         strtab_off = NONALLOC_BASE + len(tail)
         tail += strtab
@@ -386,9 +485,10 @@ def build(spec: Spec) -> Tuple[bytes, List[str]]:
 
 
 def start_text() -> Asm:
-    """A ``.text`` holding ``_start`` (exit 0) and an ordinary application function."""
+    """A ``.text`` holding ``_start`` (exit 0) and ordinary application functions."""
     return (Asm().func("_start").mov_edi(0).mov_eax(231).syscall().hlt()
-            .func("app_main").xor_eax().ret())
+            .func("app_main").xor_eax().ret()
+            .func("app_entry").xor_eax().ret())
 
 
 def good_entry() -> Asm:
