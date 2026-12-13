@@ -185,7 +185,7 @@ fn reply_then(bytes: Vec<u8>) -> Option<i32> {
     replay(5_000, answer(vec![bytes], false))
 }
 
-fn rights(server: &UnixStream, byte: u8) {
+fn rights(server: &UnixStream, bytes: &[u8]) {
     let (_keep, sent) = UnixStream::pair().unwrap();
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut controls = SendAncillaryBuffer::new(&mut space);
@@ -193,12 +193,12 @@ fn rights(server: &UnixStream, byte: u8) {
     assert!(controls.push(SendAncillaryMessage::ScmRights(&fds)));
     let sent = net::sendmsg(
         server,
-        &[IoSlice::new(&[byte])],
+        &[IoSlice::new(bytes)],
         &mut controls,
         SendFlags::NOSIGNAL,
     )
     .unwrap();
-    assert_eq!(sent, 1);
+    assert_eq!(sent, bytes.len());
 }
 
 #[test]
@@ -231,7 +231,6 @@ fn peer_loss_before_a_complete_reply_is_a_hello_reply_refusal() {
             }
         })
     };
-    let (first, rest) = (reply[0], reply[1..].to_vec());
     let cases: Vec<(&str, Peer)> = vec![
         // dbus-daemon's getpwuid_r refusal: disconnect without a byte (POLLHUP).
         ("close after Hello", peer(|mut s| read_hello(&mut s))),
@@ -252,8 +251,7 @@ fn peer_loss_before_a_complete_reply_is_a_hello_reply_refusal() {
             "unexpected descriptor",
             peer(move |mut s| {
                 read_hello(&mut s);
-                rights(&s, first);
-                s.write_all(&rest).unwrap();
+                rights(&s, &reply);
                 hold(s);
             }),
         ),
@@ -498,8 +496,7 @@ fn valid_reply_then_missing_or_wrong_name_acquired_is_its_own_step() {
         read_hello(&mut s);
         s.write_all(&welcome()).unwrap();
         let signal = acquired();
-        rights(&s, signal[0]);
-        s.write_all(&signal[1..]).unwrap();
+        rights(&s, &signal);
         hold(s);
     };
     assert_eq!(replay(5_000, descriptor), NAME_ACQUIRED);
