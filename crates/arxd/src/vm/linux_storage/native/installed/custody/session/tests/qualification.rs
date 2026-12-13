@@ -7,7 +7,10 @@ use crate::{
             InstalledLinuxSelection, Preparation, clock::KernelClock, release::ReleaseGate,
         },
     },
-    store::vm::linux_test::qualification::{self as ledger, Phase},
+    store::vm::linux_test::{
+        BootEpoch, BootRequest, ReleaseOwner, ReleaseRoute,
+        qualification::{self as ledger, Phase},
+    },
     vm::{
         Capacity, HostObservation, Resources, installed_linux_tests::Setup,
         linux_installed::CatalogBinding, linux_storage::native::lease::tests::assignment,
@@ -42,6 +45,50 @@ struct Media {
     residual_bytes: u64,
     unlinks: usize,
     syncs: usize,
+    /// The staging cleanup activity that owns removal. The medium outlives
+    /// each helper bind, so one owner is held across reconnects and reopens.
+    owner: Option<ReleaseOwner>,
+}
+
+impl Media {
+    /// Record the staging owner on first sight and refuse any later change to
+    /// any of its fields.
+    fn record_owner(&mut self, owner: ReleaseOwner) -> Result<(), &'static str> {
+        if owner.activity <= 0 || owner.route != ReleaseRoute::Staging || owner.boot.is_some() {
+            return Err("cleanup owner is not a staging activity");
+        }
+        if *self.owner.get_or_insert(owner) != owner {
+            return Err("cleanup owner differs from the recorded staging activity");
+        }
+        Ok(())
+    }
+
+    /// Check the complete owner on one request, as production builds it. Live
+    /// staging and probe effects carry none. Every recovery or cleanup effect
+    /// carries the helper's cleanup authority owner, when it has one, and the
+    /// recorded staging owner.
+    fn check_owner(
+        &mut self,
+        effect: &Effect,
+        owner: Option<ReleaseOwner>,
+        authority: Option<ReleaseOwner>,
+    ) -> Result<(), &'static str> {
+        let cleanup = matches!(
+            effect,
+            Effect::InspectFlat | Effect::RemoveFlat { .. } | Effect::SyncFlatAbsence
+        );
+        match (cleanup, owner) {
+            (false, None) => Ok(()),
+            (false, Some(_)) => Err("staging request carried a cleanup owner"),
+            (true, None) => Err("cleanup request without an owner"),
+            (true, Some(owner)) => {
+                if authority.is_some_and(|authority| authority != owner) {
+                    return Err("cleanup owner differs from the helper authority");
+                }
+                self.record_owner(owner)
+            }
+        }
+    }
 }
 
 struct ProbeManager {
@@ -131,12 +178,23 @@ impl SessionManager for ProbeManager {
 
     fn bind(&self, link: &WriterLink, active: Activation, by: Instant) -> Result<()> {
         let writer = self.pending.take().unwrap().with_activation(active);
+        let authority = active.cleanup.map(|cleanup| cleanup.owner);
+        if let Some(owner) = authority {
+            assert_eq!(self.media.lock().unwrap().record_owner(owner), Ok(()));
+        }
         let media = self.media.clone();
         let before_confirmation = self.before_confirmation.clone();
         self.worker.replace(Some(thread::spawn(move || {
             let mut disconnected = false;
             let result = writer.serve_interruptible(by, |work, _, _| {
                 let mut media = media.lock().unwrap();
+                assert_eq!(
+                    media.check_owner(&work.effect, work.owner, authority),
+                    Ok(()),
+                    "{:?} owned by {:?}",
+                    work.effect,
+                    work.owner
+                );
                 let object = [55; 16];
                 if matches!(&media.disconnect, Some(Disconnect::Before(effect)) if *effect == work.effect) {
                     media.effects.push(work.effect);
@@ -177,7 +235,7 @@ impl SessionManager for ProbeManager {
                         Reply::Complete
                     }
                     Effect::RemoveFlat { object: requested } => {
-                        assert!(media.named && requested == object && work.owner.is_some());
+                        assert!(media.named && requested == object);
                         media.named = false;
                         media.bytes = 0;
                         media.unlinks += 1;
@@ -190,12 +248,7 @@ impl SessionManager for ProbeManager {
                         Reply::Complete
                     }
                     Effect::SyncFlatAbsence => {
-                        assert!(
-                            !media.named
-                                && !media.staged
-                                && media.bytes == 0
-                                && work.owner.is_some()
-                        );
+                        assert!(!media.named && !media.staged && media.bytes == 0);
                         assert_eq!(media.residual_bytes, 0);
                         media.syncs += 1;
                         if let Some(advance) = &before_confirmation {
@@ -269,6 +322,30 @@ fn probe_manager(fixture: &Fixture) -> ProbeManager {
 }
 
 const PREPARATION: Id = [62; 16];
+
+/// The complete owner every cleanup request must carry: the pinned staging
+/// cleanup activity recorded on this qualification's VM.
+fn staging_owner(db: &rusqlite::Connection, record: ledger::Reservation) -> Result<ReleaseOwner> {
+    let activity: Option<i64> = db.query_row(
+        "SELECT cleanup_activity FROM linux_test_qualification_v1 WHERE preparation=?1",
+        [record.id],
+        |row| row.get(0),
+    )?;
+    let activity = activity.ok_or_else(|| anyhow::anyhow!("no staging cleanup activity"))?;
+    assert_eq!(
+        crate::store::vm::count(
+            db,
+            "SELECT count(*) FROM activity WHERE id=?1 AND vm=?2 AND action=10",
+            params![activity, record.vm]
+        )?,
+        1
+    );
+    Ok(ReleaseOwner {
+        activity,
+        route: ReleaseRoute::Staging,
+        boot: None,
+    })
+}
 
 fn live_probe(
     fixture: &Fixture,
@@ -360,6 +437,7 @@ fn live_qualification_creates_one_private_claim_then_reacquires_and_settles_it()
     assert_eq!(session.binding.epoch.number, 3);
     store.read_only(|db| {
         let record = ledger::reservation(db, PREPARATION)?.unwrap();
+        assert_eq!(media.owner, Some(staging_owner(db, record)?));
         assert_eq!(record.phase, Phase::Disposed);
         assert_eq!(record.charge, 8192);
         assert_eq!(crate::store::vm::disk_bytes(db)?, charge);
@@ -430,7 +508,7 @@ fn reopened_private_flat_claims_use_only_the_recovery_verb_before_normal_bootstr
             deadline_utc_ms: 5_000,
             deadline_monotonic_ms: 5_000,
         };
-        let record = pristine.transact(|db| {
+        let (record, staged) = pristine.transact(|db| {
             let tpl = stock.scope.template_id;
             db.execute(
                 "INSERT INTO vm_templates(id,guest,recipe_digest,disk_digest,vars_digest,bytes)
@@ -495,6 +573,7 @@ fn reopened_private_flat_claims_use_only_the_recovery_verb_before_normal_bootstr
                 CloneLayout::Flat,
             )?;
             record.phase = Phase::Materialized;
+            let mut staged = None;
             if state != "pending" {
                 db.execute(
                     "UPDATE linux_test_allocation_v1 SET state=?1,identity=?2",
@@ -505,8 +584,9 @@ fn reopened_private_flat_claims_use_only_the_recovery_verb_before_normal_bootstr
                 let owner = designate(db, record, now, false)?;
                 pin_flat_disposal(db, claim.operation, scope.id, owner)?;
                 commit_intent(db, record, object, owner)?;
+                staged = Some(owner);
             }
-            Ok(record)
+            Ok((record, staged))
         })?;
         drop(pristine);
         let store = Arc::new(VmStore::open(dir.path(), now + 1)?);
@@ -516,7 +596,7 @@ fn reopened_private_flat_claims_use_only_the_recovery_verb_before_normal_bootstr
             assignment: a, pins: ProbePins { scope: (scope.id, scope.gid, scope.anchor, scope.baseline_objects, scope.baseline_bytes),
                 claim_bytes: 8192, charge_bytes: 4096, over_budget_bytes: 65_536 },
             pending: RefCell::default(), worker: RefCell::default(),
-            media: Arc::new(Mutex::new(Media { named, bytes: if named {4096} else {0}, ..Media::default() })),
+            media: Arc::new(Mutex::new(Media { named, bytes: if named {4096} else {0}, owner: staged, ..Media::default() })),
             before_confirmation: stale.then(|| {
                 let store = store.clone();
                 let change: Arc<dyn Fn() -> Result<()> + Send + Sync> = Arc::new(move || store.transact(|db| {
@@ -569,6 +649,14 @@ fn reopened_private_flat_claims_use_only_the_recovery_verb_before_normal_bootstr
             .chain(terminal)
             .collect();
         assert_eq!(effects, expected);
+        // Recovery reused the owner designated before reopen, if any, and every
+        // request carried the staging activity now recorded in the ledger.
+        let seen = manager.media.lock().unwrap().owner;
+        assert_eq!(
+            seen,
+            Some(store.read_only(|db| staging_owner(db, record))?),
+            "{state}, named={named}, intent={intent}"
+        );
         if allowed {
             assert!(published.get().is_ok());
             service.slot.retire(|link| manager.drain(link, by))?;
@@ -592,4 +680,126 @@ fn reopened_private_flat_claims_use_only_the_recovery_verb_before_normal_bootstr
         })?;
     }
     Ok(())
+}
+
+#[test]
+fn cleanup_owner_check_refuses_every_missing_or_changed_owner_field() {
+    let object = [55; 16];
+    let remove = || Effect::RemoveFlat { object };
+    let staged = ReleaseOwner {
+        activity: 7,
+        route: ReleaseRoute::Staging,
+        boot: None,
+    };
+    let boot = BootEpoch {
+        epoch: 1,
+        request: BootRequest {
+            operation: [1; 16],
+            activity: 7,
+            boot: [2; 16],
+            worker: [3; 16],
+            transport: [4; 16],
+        },
+    };
+    // Live staging and probe effects never carry a cleanup owner.
+    for effect in [
+        Effect::StageFlat,
+        Effect::PublishFlat { object },
+        Effect::WriteFlat {
+            object,
+            length: 4096,
+            sha256: [1; 32],
+        },
+        Effect::InspectProbe {
+            check: ProbeCheck::Observation,
+        },
+    ] {
+        let mut media = Media::default();
+        assert_eq!(media.check_owner(&effect, None, None), Ok(()));
+        assert!(media.check_owner(&effect, Some(staged), None).is_err());
+        assert_eq!(media.owner, None);
+    }
+    // Each cleanup effect needs an owner, and the first one is recorded.
+    for effect in [Effect::InspectFlat, remove(), Effect::SyncFlatAbsence] {
+        let mut media = Media::default();
+        assert!(media.check_owner(&effect, None, None).is_err());
+        assert!(media.check_owner(&effect, None, Some(staged)).is_err());
+        assert_eq!(media.check_owner(&effect, Some(staged), None), Ok(()));
+        assert_eq!(media.owner, Some(staged));
+    }
+    for invalid in [
+        ReleaseOwner {
+            activity: 0,
+            ..staged
+        },
+        ReleaseOwner {
+            boot: Some(boot),
+            ..staged
+        },
+        ReleaseOwner {
+            route: ReleaseRoute::Recovery,
+            ..staged
+        },
+    ] {
+        assert!(Media::default().record_owner(invalid).is_err());
+    }
+    for changed in [
+        ReleaseOwner {
+            activity: 8,
+            ..staged
+        },
+        ReleaseOwner {
+            route: ReleaseRoute::Stop,
+            ..staged
+        },
+        ReleaseOwner {
+            route: ReleaseRoute::Recovery,
+            ..staged
+        },
+        ReleaseOwner {
+            route: ReleaseRoute::Expiry,
+            ..staged
+        },
+        ReleaseOwner {
+            boot: Some(boot),
+            ..staged
+        },
+    ] {
+        // A later request, or a later helper's authority, against the
+        // recorded staging activity.
+        let mut media = Media::default();
+        assert_eq!(media.check_owner(&remove(), Some(staged), None), Ok(()));
+        assert!(
+            media
+                .check_owner(&Effect::SyncFlatAbsence, Some(changed), None)
+                .is_err()
+        );
+        assert!(
+            media
+                .check_owner(&Effect::InspectFlat, Some(changed), Some(changed))
+                .is_err()
+        );
+        assert!(media.record_owner(changed).is_err());
+        assert_eq!(media.owner, Some(staged));
+        // A request against its own helper's cleanup authority, before any
+        // owner is recorded.
+        for (owner, authority) in [(changed, staged), (staged, changed)] {
+            let mut fresh = Media::default();
+            assert!(
+                fresh
+                    .check_owner(&Effect::SyncFlatAbsence, Some(owner), Some(authority))
+                    .is_err()
+            );
+            assert_eq!(fresh.owner, None);
+        }
+    }
+    // The unchanged owner passes across a reconnect seeded by the authority.
+    let mut media = Media::default();
+    assert_eq!(media.record_owner(staged), Ok(()));
+    for effect in [Effect::InspectFlat, remove(), Effect::SyncFlatAbsence] {
+        assert_eq!(
+            media.check_owner(&effect, Some(staged), Some(staged)),
+            Ok(())
+        );
+    }
 }
