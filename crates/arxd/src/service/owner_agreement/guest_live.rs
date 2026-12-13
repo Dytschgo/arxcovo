@@ -24,7 +24,7 @@ const SECOND: Ns = 1_000_000_000;
 const HORIZON: Ns = 90 * SECOND;
 const EXCHANGE: &str = "/run/arxcovo-account-proof/exchange.sock";
 
-// Only the ignored candidate reports a failure through its process status.
+// Each sealed unit reports its own startup refusal through process status.
 // PID 1 already logs that status. Nothing is written to the proof port.
 // Keep the order in sync with boots.py. Codes 4..=99 exclude libtest panic
 // (101), success, generic failure and systemd's own setup failures.
@@ -47,7 +47,6 @@ pub(super) enum Gate {
     BusDiscovery,
     Manager,
     Port,
-    Exchange,
 }
 
 impl Gate {
@@ -89,17 +88,13 @@ fn await_socket(path: &str, limit: Ns) -> Observation<()> {
     }
 }
 
-fn startup(program: &str, user: Option<u32>, gate: &Cell<Gate>) -> Observation<Ns> {
-    // Refuse normal test hosts before any guest I/O or process restrictions.
+fn startup(user: Option<u32>, gate: &Cell<Gate>) -> Observation<Ns> {
     let uid = rustix::process::getuid().as_raw();
     require(
-        fs::read_link("/proc/self/exe").map_err(|_| Missing)? == Path::new(program)
-            && rustix::process::getppid() == Some(rustix::process::Pid::INIT)
-            && user.map_or_else(
-                || (61184..=65519).contains(&uid),
-                |expected| uid == expected,
-            )
-            && rustix::process::getgid().as_raw() == uid,
+        user.map_or_else(
+            || (61184..=65519).contains(&uid),
+            |expected| uid == expected,
+        ) && rustix::process::getgid().as_raw() == uid,
     )?;
     gate.set(Gate::ExecGuard);
     exec_guard::lock()?;
@@ -213,10 +208,13 @@ impl Supervisor for Schedule<'_> {
                 && backing == local.view.backing(),
         )?;
         local.view.recheck(self.horizon)?;
-        await_socket(sync::READY_PATH, self.horizon)?;
+        Stage::WaitMonitor.check(await_socket(sync::READY_PATH, self.horizon))?;
         if role == Role::Candidate {
-            await_socket("/run/arxcovo-observer/scope.sock", self.horizon)?;
-            await_socket(EXCHANGE, self.horizon)?;
+            Stage::WaitWitness.check(await_socket(
+                "/run/arxcovo-observer/scope.sock",
+                self.horizon,
+            ))?;
+            Stage::WaitLookup.check(await_socket(EXCHANGE, self.horizon))?;
         }
         Ok(())
     }
@@ -280,58 +278,74 @@ fn run(role: Role, horizon: Ns, gate: &Cell<Gate>) -> Checked<()> {
                     && metadata.ino() == device.ino()
                     && device.rdev() == metadata.rdev(),
             )?;
-            gate.set(Gate::Exchange);
             guest.candidate_on(&mut port, view.boot(), &mut schedule)
         }
         Role::Service => guest.service(view.boot(), &mut schedule),
     }
 }
 
-#[test]
-#[ignore = "requires sealed paired NSS guest, PID 1 and private virtio port"]
-fn candidate() -> Checked<()> {
-    fn attempt(gate: &Cell<Gate>) -> Checked<()> {
-        let until = startup("/usr/libexec/arxcovo/candidate", Some(980), gate)?;
-        run(Role::Candidate, until, gate)
-    }
+fn sealed(
+    program: &str,
+    user: Option<u32>,
+    run: impl FnOnce(Ns, &Cell<Gate>) -> Checked<()>,
+) -> Checked<()> {
+    // Ordinary libtest invocations must return before any guest setup or
+    // process-wide exit. Only the fixed PID 1 launch can report a status.
+    require(
+        fs::read_link("/proc/self/exe").map_err(|_| Missing)? == Path::new(program)
+            && rustix::process::getppid() == Some(rustix::process::Pid::INIT),
+    )?;
     let gate = Cell::new(Gate::Entry);
-    let result = attempt(&gate);
-    if result.is_err() && gate.get() != Gate::Exchange {
-        std::process::exit(gate.get().failure_status(Monotonic.now()));
+    let (result, refusal) = diagnostic::track(|| run(startup(user, &gate)?, &gate));
+    if result.is_err() {
+        // Preserve the startup-only clock sample. Stages never read a clock.
+        std::process::exit(
+            refusal.map_or_else(|| gate.get().failure_status(Monotonic.now()), Stage::status),
+        );
     }
     result
 }
 
 #[test]
+#[ignore = "requires sealed paired NSS guest, PID 1 and private virtio port"]
+fn candidate() -> Checked<()> {
+    sealed(
+        "/usr/libexec/arxcovo/candidate",
+        Some(980),
+        |until, gate| run(Role::Candidate, until, gate),
+    )
+}
+
+#[test]
 #[ignore = "requires sealed paired NSS guest and PID 1 dynamic identity"]
 fn lookup() -> Checked<()> {
-    let gate = Cell::new(Gate::Entry);
-    let until = startup("/usr/libexec/arxcovo/gnu", None, &gate)?;
-    run(Role::Service, until, &gate)
+    sealed("/usr/libexec/arxcovo/gnu", None, |until, gate| {
+        run(Role::Service, until, gate)
+    })
 }
 
 #[test]
 #[ignore = "requires sealed paired NSS guest and both authenticated subjects"]
 fn observer() -> Checked<()> {
-    let gate = Cell::new(Gate::Entry);
-    let until = startup("/usr/libexec/arxcovo/gnu", Some(981), &gate)?;
-    let view = Enrollment::read(until, &gate)?;
-    let (bus, owner) = guest_manager::discover(until)?;
-    let pins = view.pins(bus, owner);
-    let monitors = sync::Monitors::start(view.boot(), until)?;
-    let last = witness::serve(&view, &pins, until)?;
-    view.recheck(last.call.deadline_ns)?;
-    monitors.complete(last)?;
-    Ok(())
+    sealed("/usr/libexec/arxcovo/gnu", Some(981), |until, gate| {
+        let view = Enrollment::read(until, gate)?;
+        gate.set(Gate::BusDiscovery);
+        let (bus, owner) = guest_manager::discover(until)?;
+        let pins = view.pins(bus, owner);
+        Stage::ObserverListen.enter();
+        let monitors = sync::Monitors::start(view.boot(), until)?;
+        let last = witness::serve(&view, &pins, until)?;
+        view.recheck(last.call.deadline_ns)?;
+        monitors.complete(last)?;
+        Ok(())
+    })
 }
 
 #[test]
 fn ordinary_test_binary_refuses_before_guest_setup() {
-    let gate = Cell::new(Gate::Entry);
-    assert!(startup("/usr/libexec/arxcovo/candidate", Some(980), &gate).is_err());
-    assert!(startup("/usr/libexec/arxcovo/gnu", None, &gate).is_err());
-    assert!(startup("/usr/libexec/arxcovo/gnu", Some(981), &gate).is_err());
-    assert_eq!(gate.get(), Gate::Entry);
+    for role in [candidate, lookup, observer] {
+        assert_eq!(role(), Err(Stop::Missing));
+    }
 }
 
 #[test]

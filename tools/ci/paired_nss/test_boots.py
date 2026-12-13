@@ -286,6 +286,63 @@ class Console(unittest.TestCase):
             console.feed(line + b"\n")
             self.assertFalse(console.events.intersection(boots._FAILURES))
 
+    def test_each_guest_ordinal_has_the_matching_fixed_host_label(self):
+        # The Rust regression pins the order and starting offset separately.
+        source = Path(__file__).resolve().parents[3] / "crates/arxd/src/service/owner_agreement/guest_diagnostic.rs"
+        variants = source.read_text(encoding="utf-8").split("enum Stage {", 1)[1].split("}", 1)[0]
+        names = [name.strip() for name in variants.split(",") if name.strip()]
+        expected = [name.title().replace("-", "") for name in boots._STAGES]
+        self.assertEqual(names, expected)
+        self.assertEqual(set.union(*boots._ROLE_STAGES.values()), set(range(102, 126)))
+
+    def test_post_ready_exit_states_are_role_specific_and_do_not_infer_receipt(self):
+        prefix = b"arx-candidate.service: Main process exited, code=exited, status="
+        for code, stage, receipt in (
+            (102, "challenge-read", False), (103, "challenge-received", True),
+            (104, "wait-monitor", True), (105, "wait-witness", True),
+            (106, "wait-lookup", True), (108, "monitor", True), (109, "peer", True),
+            (110, "bind", True), (111, "revalidate", True), (112, "preflight", True),
+            (113, "witness", True), (114, "finish", True), (115, "binding-check", True),
+            (116, "response", True), (117, "ack", True), (125, "exchange", False),
+        ):
+            with self.subTest(code=code):
+                console = boots._Console()
+                for byte in prefix + str(code).encode() + b"/n/a\r\r\n":
+                    console.feed(bytes([byte]))
+                message = boots.BootError("A transport deadline", step="challenge-echo", events=console.events)
+                self.assertIn(f"candidate_stage={stage}", str(message))
+                self.assertEqual("candidate_challenge=received" in str(message), receipt)
+
+    def test_peer_stage_conflicts_are_suppressed_independently(self):
+        console = boots._Console()
+        def feed(role, status):
+            console.feed(f"arx-{role}.service: Main process exited, code=exited, status={status}/n/a\n".encode())
+        feed("observer", 120)
+        feed("lookup", 124)
+        feed("lookup", 124)
+        feed("candidate", 110)
+        message = boots.BootError("A transport deadline", step="challenge-echo", events=console.events)
+        self.assertIn("candidate_stage=bind candidate_challenge=received lookup_stage=service-accept "
+                      "observer_stage=observer-peer", str(message))
+        feed("lookup", 123)
+        self.assertNotIn("lookup_stage", str(message))
+        self.assertIn("observer_stage=observer-peer", str(message))
+        feed("candidate", 102)
+        self.assertNotIn("candidate_challenge", str(message))
+        self.assertNotIn("candidate_stage", str(message))
+
+    def test_setup_exits_foreign_units_and_invalid_ordinals_have_no_receipt(self):
+        console = boots._Console()
+        for role, status in (("candidate", 101), ("candidate", 107), ("candidate", 120),
+                             ("candidate", 126), ("candidate", 217), ("lookup", 102),
+                             ("observer", 111), ("candidate", "0103"), ("other", 103)):
+            console.feed(f"arx-{role}.service: Main process exited, code=exited, status={status}/n/a\n".encode())
+        console.feed(b"arx-candidate.service: Main process exited, code=exited, status=103/n/a private\n")
+        console.feed(b"arx-candidate.service: Main process exited, code=killed, status=9/KILL\n")
+        message = str(boots.BootError("A transport deadline", step="challenge-echo", events=console.events))
+        for field in ("_stage=", "_gate=", "candidate_challenge", "private"):
+            self.assertNotIn(field, message)
+
     def test_overflow_discards_even_a_split_match_and_all_future_bytes(self):
         console = boots._Console()
         for _ in range(console.LIMIT // 4096 - 1):

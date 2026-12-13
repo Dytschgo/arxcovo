@@ -109,10 +109,16 @@ class BootError(Exception):
             return ""
         labels = ",".join(label for label in _EVENTS if label in self.events)
         result = f" step={self.step} console={labels or 'none'}"
-        if self.step == "READY":
-            matches = [hint for hint in _FAILURES if hint in self.events]
-            if len(matches) == 1:
-                result += " " + matches[0]
+        # One terminal observation per role. Never infer order across units or
+        # reuse a candidate startup hint after the host has verified READY.
+        for role, hints in _ROLE_HINTS.items():
+            matches = [hint for hint in hints.values() if hint in self.events]
+            if len(matches) != 1:
+                continue
+            hint = matches[0]
+            if role == "candidate" and hint in _FAILURES and self.step != "READY":
+                continue
+            result += " " + hint
         return result
 
     def __str__(self):
@@ -242,17 +248,48 @@ _STATES = {
 _EVENTS = ("serial", *_MARKERS, *(f"{unit}-{state}" for unit in _UNITS for state in _STATES),
            "long-line", "overflow")
 
-# guest_live.rs Gate::failure_status. Only PID 1's candidate exit line is
-# interesting. Neither the status text nor the numeric code leaves this parser.
+# PID 1 exit status is advisory. Neither status text nor a parsed number
+# leaves this parser. The clock describes startup refusals only.
 _GATES = ("entry", "exec-guard", "bus-socket", "boot-id", "mounts", "handles", "accounts",
           "userdb", "packages", "units", "candidate-hash", "gnu-hash", "recheck",
           "bus-discovery", "manager", "port")
 _CLOCK = ("refused-0-5s", "refused-5-30s", "refused-30-60s", "refused-60-90s",
           "expired-90s-plus", "unknown")
-_FAILURES = tuple(f"candidate_gate={gate} guest_clock={clock}" for gate in _GATES for clock in _CLOCK)
+_STAGES = (
+    "challenge-read", "challenge-received", "wait-monitor", "wait-witness", "wait-lookup",
+    "listen", "monitor", "peer", "bind", "revalidate", "preflight", "witness", "finish",
+    "binding-check", "response", "ack", "observer-listen", "observer-control",
+    "observer-peer", "observer-witness", "observer-finish", "service-start",
+    "service-accept", "exchange",
+)
+_ROLE_STAGES = {
+    "candidate": {*range(102, 107), *range(108, 118), 125},
+    "lookup": {104, *range(107, 115), 123, 124},
+    "observer": {108, *range(118, 123)},
+}
+
+
+def _role_hints(role):
+    clock_key = "guest_clock" if role == "candidate" else f"{role}_clock"
+    hints = {4 + 6 * i + j: f"{role}_gate={gate} {clock_key}={clock}"
+             for i, gate in enumerate(_GATES) for j, clock in enumerate(_CLOCK)}
+    for status, stage in enumerate(_STAGES, 102):
+        if status not in _ROLE_STAGES[role]:
+            continue
+        hint = f"{role}_stage={stage}"
+        # The guest latches receipt before starting control. The generic
+        # exchange status may also occur while writing READY.
+        if role == "candidate" and stage not in ("challenge-read", "exchange"):
+            hint += " candidate_challenge=received"
+        hints[status] = hint
+    return hints
+
+
+_ROLE_HINTS = {role: _role_hints(role) for role in ("candidate", "lookup", "observer")}
+_FAILURES = frozenset(_ROLE_HINTS["candidate"][code] for code in range(4, 100))
 # feed() consumes LF. A tty with ONLCR can turn systemd's CRLF into CR CR LF.
-_EXIT = re.compile(rb"(?:^|[ \t])arx-candidate\.service: Main process exited, code=exited, "
-                   rb"status=([1-9][0-9]?)/(?:n/a|[A-Z0-9_-]+)\r{0,2}$")
+_EXIT = re.compile(rb"(?:^|[ \t])arx-(candidate|lookup|observer)\.service: Main process exited, "
+                   rb"code=exited, status=([1-9][0-9]{0,2})/(?:n/a|[A-Z0-9_-]+)\r{0,2}$")
 
 
 class _Console:
@@ -293,9 +330,10 @@ class _Console:
     def _line(self, line):
         match = _EXIT.search(line)
         if match:
-            index = int(match[1]) - 4
-            if 0 <= index < len(_FAILURES):
-                self.events.add(_FAILURES[index])
+            role = match[1].decode("ascii")
+            hint = _ROLE_HINTS[role].get(int(match[2]))
+            if hint is not None:
+                self.events.add(hint)
         for label, markers in _MARKERS.items():
             if any(marker in line for marker in markers):
                 self.events.add(label)

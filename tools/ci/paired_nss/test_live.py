@@ -194,6 +194,21 @@ class Live(unittest.TestCase):
         self.assertEqual(log.count("sealed "), 5)
         self.assertEqual(log.count("verified test-linked "), 6)
 
+    def test_control_hints_remain_advisory_and_bounded_on_transport_failure(self):
+        console = boots._Console()
+        for role, code in (("lookup", 29), ("candidate", 105), ("observer", 119)):
+            console.feed(f"private arx-{role}.service: Main process exited, code=exited, status={code}/n/a\n".encode())
+        self.pair.side_effect = boots.BootError("A transport deadline", step="challenge-echo", events=console.events)
+        self.assertEqual(self.invoke(), 1)
+        message = self.stderr.getvalue()
+        self.assertIn("FAIL paired NSS phase=boots at=A transport deadline step=challenge-echo", message)
+        self.assertIn("candidate_stage=wait-witness candidate_challenge=received", message)
+        self.assertIn("lookup_gate=mounts lookup_clock=refused-5-30s", message)
+        self.assertIn("observer_stage=observer-control", message)
+        self.assertNotIn("private", message)
+        self.assertNotIn("PASS", self.stdout.getvalue())
+        self.assertTrue(self.closed)
+
     def test_candidate_hint_and_device_access_never_change_accelerator_or_failure(self):
         console = boots._Console()
         console.feed(b"systemd[1]: arx-candidate.service: Main process exited, code=exited, status=68/NOHOST\n")

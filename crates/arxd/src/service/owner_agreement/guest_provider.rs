@@ -175,7 +175,7 @@ impl<W: Witness> Live<W> {
         if self.witness.current(point).ok() == Some((self.scope, point)) {
             Ok(())
         } else {
-            Err(Failure::Unverified)
+            Stage::Witness.check(Err(Failure::Unverified))
         }
     }
 }
@@ -221,15 +221,16 @@ impl<W: Witness> Qualification for Live<W> {
             Role::Service if packing == [Packing::Adjacent; 2] => self.host,
             Role::Service => return Err(Failure::Unverified),
         };
-        let independent = self
-            .witness
-            .independent()
+        let independent = Stage::Witness
+            .check(self.witness.independent())
             .map_err(|_| Failure::Unverified)?;
         if independent.scope != self.scope
             || independent.packing != [Packing::Adjacent; 2]
             || !exact(independent.answers, self.host)
-            || !exact(answers, expected)
         {
+            return Stage::Witness.check(Err(Failure::Unverified));
+        }
+        if !exact(answers, expected) {
             return Err(Failure::Unverified);
         }
         self.check(Point::Complete)?;

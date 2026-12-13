@@ -44,23 +44,31 @@ pub(in super::super) fn exchange(
     enrolled: Boot,
     run: impl FnOnce(Trial<'_>) -> Checked<Outcome>,
 ) -> Checked<()> {
+    Stage::Exchange.enter();
     send(port, b"ARXNSS1 READY\n")?;
     port.flush().map_err(|_| Stop::Frame)?;
+    Stage::ChallengeRead.enter();
     let [tag] = read(port)?;
     let nonce: Digest = read(port)?;
+    // Receipt says only that both fields were read, even for a wrong tag.
+    Stage::ChallengeReceived.enter();
     match (enrolled, tag) {
         (Boot::Control, b'A') => {
-            let Outcome::Bound(bytes) = run(Trial::Control)? else {
+            let outcome = run(Trial::Control)?;
+            Stage::BindingCheck.enter();
+            let Outcome::Bound(bytes) = outcome else {
                 return Err(Stop::Decision);
             };
             binding(&bytes)?;
             let size = u32::try_from(bytes.len()).map_err(|_| Stop::Capacity)?;
+            Stage::Response.enter();
             send(port, &nonce)?;
             send(port, CONTROL)?;
             send(port, &size.to_be_bytes())?;
             send(port, &bytes)?;
         }
         (Boot::Changed, b'B') => {
+            Stage::BindingCheck.enter();
             let pin: Digest = read(port)?;
             let size = u32::from_be_bytes(read(port)?) as usize;
             if !(1..=MAX_BINDING).contains(&size) {
@@ -71,13 +79,16 @@ pub(in super::super) fn exchange(
             if binding(&prior)? != pin {
                 return Err(Stop::Decision);
             }
-            let Outcome::RefusedBoth = run(Trial::Changed {
+            Stage::ChallengeReceived.enter();
+            let outcome = run(Trial::Changed {
                 prior: &prior,
                 pin: &pin,
-            })?
-            else {
+            })?;
+            Stage::BindingCheck.enter();
+            let Outcome::RefusedBoth = outcome else {
                 return Err(Stop::Decision);
             };
+            Stage::Response.enter();
             let receipt = Sha256::new()
                 .chain_update(nonce)
                 .chain_update(&prior)
@@ -89,6 +100,7 @@ pub(in super::super) fn exchange(
         _ => return Err(Stop::Enrollment),
     }
     port.flush().map_err(|_| Stop::Frame)?;
+    Stage::Ack.enter();
     if read::<{ ACK.len() }>(port)? != ACK {
         return Err(Stop::Frame);
     }

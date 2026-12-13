@@ -96,6 +96,7 @@ impl ConfigResolver for OwnerResolver<'_> {
             return Err(Error::Identity);
         }
         let operation = site.parts().0;
+        Stage::operation(operation);
         match exchange(site) {
             Ok(agreed) => {
                 decisions.push((operation, Ok(())));

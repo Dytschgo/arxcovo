@@ -102,7 +102,15 @@ fn driver_requires_three_control_calls_then_two_independent_comparison_refusals(
         Some(Stop::Decision)
     );
     let (late, _, _) = paired(2);
-    assert!(drive(&late, trial(), workspace).is_err());
+    let (result, stage) = diagnostic::track(|| drive(&late, trial(), workspace));
+    assert!(result.is_err());
+    // The unexpectedly successful bind caused an implicit revalidation.
+    assert_eq!(stage, Some(Stage::Revalidate));
+
+    let (third, _, _) = paired(3);
+    let (result, stage) = diagnostic::track(|| drive(&third, Trial::Control, workspace));
+    assert!(result.is_err());
+    assert_eq!(stage, Some(Stage::Preflight));
     let mut count = 0;
     let early = OwnerResolver::for_fixture(move |_| {
         count += 1;
@@ -231,10 +239,53 @@ fn service_retains_ledger_and_requires_exact_schedule_and_completion() {
         fail_finish: true,
         ..Monitor::default()
     };
-    assert_eq!(
-        server(Boot::Changed, &mut lost, &[CALL, prior]),
-        Err(Stop::Missing)
-    );
+    let (result, stage) = diagnostic::track(|| server(Boot::Changed, &mut lost, &[CALL, prior]));
+    assert_eq!(result, Err(Stop::Missing));
+    assert_eq!(stage, Some(Stage::Finish));
+}
+
+#[test]
+fn tail_monitor_check_preserves_an_earlier_operation_refusal() {
+    for (failure, expected) in [(Err(Stop::Frame), Stage::Bind), (Ok(()), Stage::Monitor)] {
+        let (mut resolver, trace) = rig(Role::Candidate);
+        let (result, stage) = diagnostic::track(|| {
+            Stage::Bind.enter();
+            resolver.run(100, |_| {
+                trace.expire.set(true);
+                failure
+            })
+        });
+        // The final budget check still refuses and still drops the watch.
+        assert_eq!(result, Err(Stop::Missing));
+        assert_eq!(trace.watches_dropped.get(), 1);
+        assert_eq!(stage, Some(expected));
+    }
+}
+
+#[test]
+fn lookup_distinguishes_accept_from_witness_refusal() {
+    for (accepted, expected) in [(false, Stage::ServiceAccept), (true, Stage::Witness)] {
+        let (result, stage) = diagnostic::track(|| {
+            serve_boot(
+                Boot::Control,
+                &mut Monitor::default(),
+                VIEW,
+                [18; 32],
+                |_| Err::<Observer, _>(Missing),
+                |_, qualify| {
+                    if accepted {
+                        qualify(CALL)?;
+                    }
+                    Err(Stop::Frame)
+                },
+            )
+        });
+        assert_eq!(
+            result,
+            Err(if accepted { Stop::Missing } else { Stop::Frame })
+        );
+        assert_eq!(stage, Some(expected));
+    }
 }
 
 #[test]

@@ -5,7 +5,7 @@
 use super::{
     Clock, Credentials, Digest, FileId, Id, Managed, Manager, Missing, Ns, Observation, Pins, Role,
     Unit,
-    guest_custody::{Backing, Peer},
+    guest_custody::{Backing, Peer, Stage},
     native_transport::{Monotonic, Pidfd},
 };
 use bus::Bus;
@@ -122,6 +122,12 @@ impl<M: Measurement> GuestManager<M> {
 
 impl<M: Measurement> Manager<Pidfd> for GuestManager<M> {
     fn observe(&mut self, original: &Pidfd, until: Ns) -> Observation<Managed> {
+        Stage::Peer.check(self.observe_peer(original, until))
+    }
+}
+
+impl<M: Measurement> GuestManager<M> {
+    fn observe_peer(&mut self, original: &Pidfd, until: Ns) -> Observation<Managed> {
         // Any loss of evidence terminates this instance. Never reauthenticate,
         // drain an ambiguous stream or accept a restarted main in this boot.
         let mut bus = self.bus.take().ok_or(Missing)?;

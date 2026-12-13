@@ -247,9 +247,16 @@ type Worker = mpsc::Receiver<Observation<Receipts>>;
 
 fn spawn(listener: OwnedFd, role: Role, calls: usize, until: Ns) -> Observation<Worker> {
     let (tx, rx) = mpsc::sync_channel(1);
+    let refusal = diagnostic::monitor_slot();
     thread::Builder::new()
         .spawn(move || {
-            let _ = tx.send(watch(listener, role, calls, until));
+            let result = watch(listener, role, calls, until);
+            if result.is_err()
+                && let Some(slot) = refusal
+            {
+                let _ = slot.set(Stage::Monitor);
+            }
+            let _ = tx.send(result);
         })
         .map_err(|_| Missing)?;
     Ok(rx)
@@ -425,9 +432,14 @@ impl Monitors {
     pub fn complete(self, last: Scope) -> Observation<()> {
         let until = last.call.deadline_ns;
         require(until <= self.until && last.role == Role::Service)?;
-        let candidate = collect(self.candidate, until)?;
-        let service = collect(self.service, until)?;
-        matched(self.calls, &candidate.deadlines, &service.deadlines, last)?;
+        let candidate = Stage::Monitor.check(collect(self.candidate, until))?;
+        let service = Stage::Monitor.check(collect(self.service, until))?;
+        Stage::Monitor.check(matched(
+            self.calls,
+            &candidate.deadlines,
+            &service.deadlines,
+            last,
+        ))?;
         let service = Final::accept(&self.service_finish, service.identity, last)?;
         let candidate = Final::accept(
             &self.candidate_finish,
