@@ -209,6 +209,19 @@ class Live(unittest.TestCase):
         self.assertNotIn("PASS", self.stdout.getvalue())
         self.assertTrue(self.closed)
 
+    def test_lookup_auth_refusal_is_sanitized_and_never_counts_as_a_proof(self):
+        console = boots._Console()
+        console.feed(b"private arx-lookup.service: Main process exited, code=exited, status=153/n/a\r\r\n")
+        self.pair.side_effect = boots.BootError("A transport deadline", step="challenge-echo", events=console.events)
+        self.assertEqual(self.invoke(), 1)
+        message = self.stderr.getvalue()
+        self.assertIn("lookup_step=auth-external-reply lookup_errno=access lookup_auth=sent-unconfirmed "
+                      "lookup_uid_gid=dynamic-range lookup_path=/run/dbus/system_bus_socket", message)
+        for raw in ("private", "status=153", "arx-lookup.service"):
+            self.assertNotIn(raw, message)
+        self.assertNotIn("PASS", self.stdout.getvalue())
+        self.assertTrue(self.closed)
+
     def test_candidate_hint_and_device_access_never_change_accelerator_or_failure(self):
         console = boots._Console()
         console.feed(b"systemd[1]: arx-candidate.service: Main process exited, code=exited, status=68/NOHOST\n")

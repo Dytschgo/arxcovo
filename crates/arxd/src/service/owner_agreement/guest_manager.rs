@@ -16,6 +16,8 @@ use wire::{Method, require};
 mod bus;
 #[path = "guest_manager_enroll.rs"]
 mod enroll;
+#[path = "guest_manager_trace.rs"]
+pub(super) mod trace;
 #[path = "guest_manager_wire.rs"]
 mod wire;
 

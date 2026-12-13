@@ -582,7 +582,9 @@ fn original_handle_and_live_state_are_both_required() {
 
 #[test]
 fn no_connection_after_deadline_and_no_fallback_on_missing_fd_negotiation() {
-    assert!(discover(0).is_err());
+    let (result, status) = trace::capture(|| discover(0));
+    assert!(result.is_err());
+    assert_eq!(status, Some(128));
     assert!(
         GuestManager::connect(
             Role::Service,
@@ -599,12 +601,52 @@ fn no_connection_after_deadline_and_no_fallback_on_missing_fd_negotiation() {
         server.write_all(b"ERROR refused\r\n").unwrap();
         assert_eq!(server.read(&mut [0]).unwrap(), 0);
     });
-    assert!(Bus::authenticate(client, deadline()).is_err());
+    let (result, status) = trace::capture(|| Bus::authenticate(client, deadline()));
+    assert!(result.is_err());
+    assert_eq!(status, Some(156)); // EXTERNAL accepted, FD negotiation failed
     worker.join().unwrap();
     let (client, _silent) = pair();
     let until = Monotonic.now().unwrap() + 20_000_000;
     assert!(Bus::authenticate(client, until).is_err());
     assert!(Monotonic.now().unwrap() >= until);
+}
+
+#[test]
+fn malformed_hello_after_successful_auth_is_a_reply_refusal() {
+    let (client, mut server) = pair();
+    let worker = thread::spawn(move || {
+        external(&mut server);
+        server.write_all(b"AGREE_UNIX_FD\r\n").unwrap();
+        expect(&mut server, b"BEGIN\r\n");
+        assert!(request(&mut server, 1, "Hello", None).is_empty());
+        server.write_all(&[0; 16]).unwrap();
+        assert_eq!(server.read(&mut [0]).unwrap(), 0);
+    });
+    let (result, status) = trace::capture(|| Bus::authenticate(client, deadline()));
+    assert!(result.is_err());
+    assert_eq!(status, Some(164));
+    worker.join().unwrap();
+}
+
+#[test]
+fn discovery_reports_verification_separately_from_the_driver_request() {
+    for (pid, uid, last, expected) in [
+        (2, 0, OWNER, Some(184)),
+        (1, 980, OWNER, Some(192)),
+        (1, 0, ":1.4", Some(196)),
+        (1, 0, OWNER, None),
+    ] {
+        let (client, mut server) = pair();
+        let worker = thread::spawn(move || {
+            driver_identity(&mut server, pid, uid, last);
+            assert_eq!(server.read(&mut [0]).unwrap(), 0);
+        });
+        let until = deadline();
+        let (result, status) = trace::capture(|| Bus::authenticate(client, until)?.identity(until));
+        assert_eq!(result.is_ok(), expected.is_none());
+        assert_eq!(status, expected);
+        worker.join().unwrap();
+    }
 }
 
 #[test]
@@ -655,7 +697,9 @@ fn unsolicited_rights_fail_and_close_even_during_auth() {
         1
     );
     drop(writer);
-    assert!(Bus::authenticate(client, deadline()).is_err());
+    let (result, status) = trace::capture(|| Bus::authenticate(client, deadline()));
+    assert!(result.is_err());
+    assert_eq!(status, Some(152)); // EXTERNAL sent but no accepted reply
     // EOF, not EAGAIN, proves the received writer wasn't left installed.
     assert_eq!(rustix::io::read(&reader, &mut [0]).unwrap(), 0);
 }
