@@ -267,6 +267,41 @@ _ROLE_STAGES = {
     "lookup": {104, *range(107, 115), 123, 124},
     "observer": {108, *range(118, 123)},
 }
+_BUS_STEPS = (
+    "socket-path", "socket-open", "socket-connect", "peer-credentials", "peer-check",
+    "auth-external-send", "auth-external-reply", "negotiate-fd", "hello-send", "hello-reply",
+    "name-acquired", "get-id", "get-name-owner", "get-connection-unix-process-id",
+    "verify-pid-one", "get-connection-unix-user", "verify-root", "get-name-owner-recheck",
+)
+_BUS_ERRNOS = ("none", "access", "unavailable", "other")
+
+
+def _lookup_hints(hints):
+    # Only an equal UID/GID pair in the dynamic range passes entry. Static
+    # means equal non-root IDs below that range. No numeric ID is transported.
+    for code, hint in list(hints.items()):
+        if 82 <= code <= 87 or 94 <= code <= 99:
+            # Discovery now has its own codes. Only candidate uses the port.
+            del hints[code]
+            continue
+        identity = "other" if code < 10 else "dynamic-range"
+        hints[code] = f"{hint} lookup_uid_gid={identity}"
+    hints[100] = "lookup_gate=entry lookup_uid_gid=static"
+    # The sole socket address and AUTH mechanism are fixed by the guest.
+    # A failed send cannot establish receipt, even on a connected stream.
+    auth = "not-started"
+    for index, step in enumerate(_BUS_STEPS):
+        if step == "auth-external-send":
+            auth = "send-unconfirmed"
+        elif step == "auth-external-reply":
+            auth = "sent-unconfirmed"
+        elif step == "negotiate-fd":
+            auth = "accepted"
+        for offset, error in enumerate(_BUS_ERRNOS):
+            hints[128 + index * 4 + offset] = (
+                f"lookup_gate=bus-discovery lookup_step={step} lookup_errno={error} "
+                f"lookup_auth={auth} lookup_uid_gid=dynamic-range lookup_path=/run/dbus/system_bus_socket"
+            )
 
 
 def _role_hints(role):
@@ -282,6 +317,8 @@ def _role_hints(role):
         if role == "candidate" and stage not in ("challenge-read", "exchange"):
             hint += " candidate_challenge=received"
         hints[status] = hint
+    if role == "lookup":
+        _lookup_hints(hints)
     return hints
 
 

@@ -44,7 +44,11 @@ impl Clock for Monotonic {
 }
 
 impl From<Errno> for Missing {
-    fn from(_: Errno) -> Self {
+    fn from(error: Errno) -> Self {
+        #[cfg(test)]
+        super::guest_manager::trace::errno(error.raw_os_error());
+        #[cfg(not(test))]
+        let _ = error;
         Self
     }
 }
