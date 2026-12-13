@@ -1,3 +1,46 @@
+## Docs Batch 62 — main `d25ada404` (2026-12-13)
+
+**Paired NSS proof 2 ([ADR 0101](adr/0101-limited-root-service-handshake.md#paired-nss-proof)) passed live.** Proof 3 (ELF entry) is unblocked, followed by D2-2. Last merged PR: [#953](https://github.com/Dytschgo/arxcovo/pull/953). Installed Linux paths and LH-07/08 remain **unverified on real hardware**.
+
+[Batch 61](https://github.com/Dytschgo/arxcovo/pull/943) merged as `b2186657c`. Coordinator v4 (Gemini 4 Neon high) coordinated #944–#953. Every merge matched its reviewed tree and passed the required `verify` checks on all three platforms and the independent `agent-review`.
+
+### Proof 2 diagnosis, fix and live pass
+
+**Offline `Hello` replay.** Claude Opus 5.5 high replayed the pinned `base_stage.lock` stack on Sentinel (58/58 SHA-256 verified) as non-root, in an unprivileged user-namespace chroot without QEMU or TCG. PID 1 (`systemd 259.5`) sets `SYSTEMD_NSS_DYNAMIC_BYPASS=1` for `dbus.service` only. This makes `libnss_systemd.so.2` skip `io.systemd.DynamicUser`, so `dbus-daemon 1.16.2` fails `getpwuid_r` at `BEGIN` and disconnects with 0 bytes. Dynamic UID 61184 exited 164 (`hello-reply`) 30/30 times, and 20/20 with `direct:` symlinks. Static 980/981 passed 10/10, as did 61184 without the bypass.
+
+**Owner Option 1.** The owner approved a dedicated static, locked, non-login system identity, `arx-lookup` 982:982, and rejected Options 2 and 3. [#948](https://github.com/Dytschgo/arxcovo/pull/948) (`db819daa2`) amended ADR 0101. Opus 5.5 high built it; an independent Neon high security and ADR review passed.
+
+**Static lookup identity.** [#950](https://github.com/Dytschgo/arxcovo/pull/950) merged as `cdfa8b029`. Opus 5.5 high built it, with a coordinator Neon fix for the single-`sendmsg` `rights()` race and the measured pins. An independent Opus 5.5 high review passed. It had 21 checks: 19 green, with `contract` and `live` skipped. The repeat [`paired-roles`](https://github.com/Dytschgo/arxcovo/actions/runs/49144440633/job/151176672975) matched all 6 pins byte-for-byte in 359 s. Opus 5.5 high's offline inverted verification on Sentinel passed 30/30 for static 982 under the bypass, 10/10 each for 980 and 981, the 10/10 exit-164 negative control for dynamic 61184, 137/137 Python tests and 177/177 serial `owner_agreement` Rust tests.
+
+**First live run on #950.** [Run 49146184850](https://github.com/Dytschgo/arxcovo/actions/runs/49146184850/job/151182284601) on `cdfa8b029` cleared `hello-reply` and `wait-lookup`, then timed out in boot A at 778.129 s (`step=challenge-echo`, `observer_stage=monitor`, no exit hint for `lookup` or `candidate`). A read-only Opus 5.5 high diagnostic on Sentinel verified all 43 `identify_on` round trips (`GetUnitByPIDFD` and 2× 16 `Properties.Get`) byte-for-byte against real `systemd`, `dbus-daemon 1.16.2`, `SO_PEERPIDFD` and `UMask=0000`, with no functional bug. It found the per-operation TCG budget exhausted: at least 147 fresh-connection `identify` calls, about 6,900 D-Bus RPCs, per `Bind` on one single-threaded TCG vCPU inside the 15 s cutoff in `guest_live.rs`. `stop_worker()` used `SIGKILL`, which the `code=exited`-only regex in `boots.py` did not report.
+
+**Session reuse and cutoffs.** With the owner's Option 1 approval for budget and reuse, [#953](https://github.com/Dytschgo/arxcovo/pull/953) merged as `d25ada404`. Opus 5.5 high built it, with a coordinator Neon one-line `ECONNRESET` test fix and the measured pins. It passed an independent Neon high code review (`agent-review`) and an independent Codex `gpt-6.3-astra` high security and ADR 0101 review (`PASS`, `WITHIN_ADR_0101`). It had 21 checks: 19 green, with `contract` and `live` skipped. The repeat [`paired-roles`](https://github.com/Dytschgo/arxcovo/actions/runs/49156007457/job/151213584789) matched all 6 pins byte-for-byte in 374 s. `Subject` and `Original` now reuse a persistent, fail-closed `Session` bus. All `GetUnitByPIDFD`, `Properties.Get` and `quiet()` checks remain, with no cross-identity caching and no reconnect. Guest TCG cutoffs rose from 15 s to 45 s per operation, `HORIZON` from 90 s to 150 s and `RuntimeMaxSec` from 100 s to 160 s; `BUDGET_NS` stays 780 s. `boots.py` adds advisory constant labels for `code=killed` (`kill`, `term`, `abrt`, `other`) and exit 101 (`panic`).
+
+**Live pass.** [Run 49157954839](https://github.com/Dytschgo/arxcovo/actions/runs/49157954839/job/151219815143) on `d25ada404` passed in **616.228 s**, 163.8 s under `BUDGET_NS`, with `accel=tcg,thread=single kvm_rw_access=no`. Build and stage took 419.526 s (base lock `4be302eb…`, QEMU lock `f732ec38…`).
+
+| Boot | Finished at | Duration | Record |
+|---|---|---|---|
+| A | 529.263 s | 109.7 s | `A Bind=OK Revalidate=OK Preflight=OK local=base candidate=base service=base observer=base custody=OK finish=OK` |
+| B | 616.110 s | 86.8 s | `B Bind=Identity@Compare.Disagreement Preflight=PreflightFailed@Compare.Disagreement local=base candidate=base service=alternate observer=alternate custody=OK finish=OK` |
+
+### Standing owner decisions (2026-12-13)
+
+Proof 2 and proof 3 runs may continue automatically when offline reproduction proves the exact cause and the fix stays within approved ADRs with independent cross-family review. The cap is 3 additional live runs counted from 2026-12-13 21:19; 0 of 3 have been used.
+
+The owner requested a merge queue on `main`. It was checked and **not** enabled: `Dytschgo/arxcovo` is a public repository owned by a personal (`User`) account, and GitHub's native merge queue requires an organization repository. `strict: true` is unchanged. This was reported to the owner.
+
+### Other merged changes
+
+All had an independent cross-provider review pass and green required checks.
+
+- [#944](https://github.com/Dytschgo/arxcovo/pull/944) (`20b1caf71`): the Windows bridge test observes the busy refusal before starting SDK cancellation. Reviewed by Opus 5.5 high.
+- [#945](https://github.com/Dytschgo/arxcovo/pull/945) (`b84468613`): wired the Sentinel preflight tests (`scripts/test_sentinel_installed_paths.py`, 15) and static SQLite staging tests (`tools/ci/test_linux_static_sqlite.py`, 12, including 6 new `ReporterContract` tests) into CI. Opus 5.5 high built; Neon high reviewed. `rust (ubuntu-latest)` hit the [known C11 flake](ROADMAP.md#known-issues--later-release) ([job](https://github.com/Dytschgo/arxcovo/actions/runs/49134016406/job/151143666095)) and passed a targeted [rerun](https://github.com/Dytschgo/arxcovo/actions/runs/49134016406/job/151148777770).
+- [#946](https://github.com/Dytschgo/arxcovo/pull/946) (`f485f137c`): V24 writer pin refusal controls in `writer_pin.rs` for wrong boot, wrong scope and `VmStore::transact_guarded` commit-guard refusals. Opus 5.5 high built; Neon high reviewed.
+- [#947](https://github.com/Dytschgo/arxcovo/pull/947) (`2d9fbe8f5`): tests in `tools/ratchet/test_windows_skips.py` for a current VHDX ReFS skip-warning log and the emitter's empty-input ignore hash (185 tests; 5 of 6 mutations newly caught). Opus 5.5 high built; Neon high reviewed.
+- [#949](https://github.com/Dytschgo/arxcovo/pull/949) (`2727f9795`): aborted-lookup replay and challenge-ledger capacity tests in `exchange_tests.rs`. Opus 5.5 high built; Neon high reviewed.
+- [#951](https://github.com/Dytschgo/arxcovo/pull/951) (`946147746`): `tools/ci/host_bus/compare.py` must find independently known kernel supplementary groups (`os.getgroups()` and `grp.getgrgid()` `gr_mem`), with 5 new synthetic tests. Opus 5.5 high built; Neon high reviewed. The live [`host-bus`](https://github.com/Dytschgo/arxcovo/actions/runs/49148771682/job/151190566086) check passed on `ubuntu-latest`.
+- [#952](https://github.com/Dytschgo/arxcovo/pull/952) (`b4a010669`): the V24 cleanup fixture in `qualification.rs` verifies the complete `ReleaseOwner` (`activity`, `route`, `boot`) and ledger activity row on every cleanup request. Opus 5.5 high built; Neon high reviewed.
+
 ## Docs Batch 61 — main `ebb0db0fa` (2026-12-13)
 
 **Paired NSS proof 2 remains open.** The lookup service sent D-Bus `Hello` during boot A. The diagnostic could not establish whether a reply arrived. The coordinator sent the findings and options to the owner’s designated agent. A separate proof run still requires a reproducible defect and an independently reviewed correction.
