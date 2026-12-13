@@ -124,6 +124,123 @@ class LoaderBoundary(unittest.TestCase):
         self.assertEqual(result.stdout, b'')
         self.assertEqual(result.stderr.strip(), b'Static build preflight refused inherited or configured overrides')
 
+    @contextlib.contextmanager
+    def open_probe(self, target, *, before_open=None, fstat_mode=None, nonblock=None):
+        """Record lstat, open and fstat of target; optionally act just before the real open.
+
+        The hook never delegates an open without O_NONBLOCK, so a regression
+        fails the test instead of blocking on a writerless FIFO.
+        """
+        events = []
+        real_lstat, real_open, real_fstat = Path.lstat, os.open, os.fstat
+        # On a platform without O_NONBLOCK the caller supplies a synthetic bit.
+        flag = nonblock if nonblock is not None else os.O_NONBLOCK
+
+        def lstat(path):
+            result = real_lstat(path)
+            if path == target:
+                events.append(('lstat', stat.S_IFMT(result.st_mode)))
+            return result
+
+        def opener(name, flags, *rest):
+            if os.fspath(name) != os.fspath(target):
+                return real_open(name, flags, *rest)
+            events.append(('open', bool(flags & flag)))
+            if not flags & flag:
+                raise AssertionError('input open without O_NONBLOCK')
+            if before_open is not None:
+                before_open()
+                events.append(('swap',))
+            return real_open(name, flags & ~flag if nonblock is not None else flags, *rest)
+
+        def fstat(fd):
+            result = real_fstat(fd)
+            if fstat_mode is not None:
+                fields = list(result[:10])
+                fields[0] = fstat_mode | stat.S_IMODE(result.st_mode)
+                result = os.stat_result(fields)
+            events.append(('fstat', stat.S_IFMT(result.st_mode)))
+            return result
+
+        with patch.object(Path, 'lstat', lstat), patch.object(bound.os, 'open', opener), \
+                patch.object(bound.os, 'fstat', fstat):
+            yield events
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'POSIX FIFO required')
+    def test_fifo_substituted_after_lstat_refuses_without_waiting_for_writer(self):
+        # The regular file passes every pre-open lstat. The writerless FIFO
+        # replaces it after them and before the real open.
+        target = self.home / 'config.toml'
+        target.write_text('[build]\njobs=2\n', encoding='utf-8')
+
+        def substitute():
+            target.unlink()
+            os.mkfifo(target)
+
+        with patch.dict(os.environ, {'CARGO_HOME': str(self.home)}, clear=True), \
+                self.open_probe(target, before_open=substitute) as events, \
+                self.assertRaisesRegex(ValueError, 'regular file'):
+            bound.configs(self.root, loader=True, static_run=True)
+        self.assertTrue(stat.S_ISFIFO(os.lstat(target).st_mode))
+        *checks, opened, swapped, after = events
+        self.assertTrue(checks)
+        self.assertEqual(checks, [('lstat', stat.S_IFREG)] * len(checks))
+        self.assertEqual((opened, swapped, after),
+                         (('open', True), ('swap',), ('fstat', stat.S_IFIFO)))
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'POSIX FIFO required')
+    def test_static_preflight_cli_refuses_fifo_substituted_after_lstat(self):
+        # run-static-sqlite.py reaches read() only through this checker
+        # preflight (see test_cargo_always_preflights_before_starting).
+        target = self.home / 'config.toml'
+        target.write_text('[build]\njobs=2\n', encoding='utf-8')
+        driver = (
+            'import importlib.util, os, sys\n'
+            'script, target = sys.argv[1:]\n'
+            "spec = importlib.util.spec_from_file_location('bound_sqlite', script)\n"
+            'bound = importlib.util.module_from_spec(spec)\n'
+            'spec.loader.exec_module(bound)\n'
+            'real_open = os.open\n'
+            'def substituting_open(name, flags, *rest):\n'
+            '    if os.fspath(name) == target:\n'
+            '        if not flags & os.O_NONBLOCK:\n'
+            "            print('blocking open', flush=True)\n"
+            '            os._exit(3)\n'
+            '        os.unlink(target)\n'
+            '        os.mkfifo(target)\n'
+            "        print('substituted', flush=True)\n"
+            '    return real_open(name, flags, *rest)\n'
+            'os.open = substituting_open\n'
+            "sys.argv = [script, '--check-loader-env', '--static-run']\n"
+            'bound.main()\n')
+        script = Path(__file__).with_name('check-bound-sqlite.py')
+        result = subprocess.run([sys.executable, '-I', '-B', '-c', driver, str(script), str(target)],
+                                env={'CARGO_HOME': str(self.home)}, capture_output=True, timeout=10)
+        self.assertEqual((result.returncode, result.stdout), (1, b'substituted\n'))
+        self.assertEqual(result.stderr.strip(), b'Static build preflight refused inherited or configured overrides')
+        self.assertTrue(stat.S_ISFIFO(os.lstat(target).st_mode))
+
+    def test_open_hook_is_nonblocking_and_post_open_fifo_refuses(self):
+        # Runs everywhere: pre-open lstat sees a regular file, post-open fstat
+        # reports a FIFO. Windows has no O_NONBLOCK, so a synthetic bit stands in.
+        target = self.home / 'config.toml'
+        target.write_bytes(b'[build]\njobs=2\n')
+        synthetic = None if hasattr(os, 'O_NONBLOCK') else 1 << 30
+        with patch.object(bound.os, 'O_NONBLOCK', synthetic, create=True) if synthetic \
+                else contextlib.nullcontext():
+            with self.open_probe(target, nonblock=synthetic) as events:
+                self.assertEqual(bound.read(target), b'[build]\njobs=2\n')
+            self.assertEqual(events[-2:], [('open', True), ('fstat', stat.S_IFREG)])
+            for mode in (stat.S_IFIFO, stat.S_IFCHR, stat.S_IFDIR):
+                with self.subTest(mode=mode), \
+                        self.open_probe(target, fstat_mode=mode, nonblock=synthetic) as events, \
+                        self.assertRaisesRegex(ValueError, 'regular file'):
+                    bound.read(target)
+                *checks, opened, after = events
+                self.assertTrue(checks)
+                self.assertEqual(checks, [('lstat', stat.S_IFREG)] * len(checks))
+                self.assertEqual((opened, after), (('open', True), ('fstat', mode)))
+
     def test_malformed_target_cli_is_generic(self):
         script = Path(__file__).with_name('check-bound-sqlite.py')
         config = self.home / 'config.toml'
