@@ -1,6 +1,7 @@
-//! Pin the V24 writer in the same store transaction as its epoch and grant, as
-//! live custody does. A refused pin must leave none of them behind. The
-//! attested start, the reservation and its charge must survive a reopen.
+//! Pin the V24 writer in the same guarded store transaction as its epoch and
+//! grant, as live custody does. A refused pin, or a commit guard that refuses
+//! after a matching pin, must leave none of them behind. The attested start,
+//! the reservation and its charge must survive a reopen.
 use super::super::super::qualification::assigned;
 use super::*;
 use crate::{
@@ -150,30 +151,63 @@ fn v24_refused_writer_pin_rolls_back_its_epoch_and_grant_across_reopen() -> Resu
     };
     let epoch = unchanged()?;
     let mut tried = Vec::new();
+    // Live custody pins inside `transact_guarded`, whose commit guard runs only
+    // once the whole pin transaction has succeeded.
+    let guarded = Cell::new(0);
+    let guard = |_: &Connection| -> Result<()> {
+        guarded.set(guarded.get() + 1);
+        Ok(())
+    };
 
-    // A helper other than the attested one is refused before the UPDATE.
-    let store = open()?;
-    let refused = store
-        .transact(|db| {
-            let (_, pin) = grant_in(db, &store, &fixture, a, record)?;
-            tried.push(pin.epoch);
-            let before = total_changes(db)?;
-            let wrong = WriterPin {
-                helper: [90; 16],
-                ..pin
-            };
-            let error = ledger::commit_writer_pin(db, record, wrong).unwrap_err();
-            assert_eq!(total_changes(db)?, before);
-            assert_eq!(stored(db, record)?, None);
-            Err::<(), _>(error)
-        })
-        .unwrap_err();
-    assert_eq!(
-        refused.to_string(),
-        "qualification writer differs from the attested start"
-    );
-    drop(store);
-    assert_eq!(unchanged()?, epoch);
+    // A helper, boot or scope other than the attested start's is refused
+    // before the UPDATE, so the commit guard never runs.
+    for field in ["helper", "boot", "scope"] {
+        let store = open()?;
+        let refused = store
+            .transact_guarded(
+                |db| {
+                    let (_, pin) = grant_in(db, &store, &fixture, a, record)?;
+                    tried.push(pin.epoch);
+                    let before = total_changes(db)?;
+                    let (target, wrong) = match field {
+                        "helper" => (
+                            record,
+                            WriterPin {
+                                helper: [90; 16],
+                                ..pin
+                            },
+                        ),
+                        "boot" => (
+                            record,
+                            WriterPin {
+                                boot: [91; 16],
+                                ..pin
+                            },
+                        ),
+                        _ => {
+                            let mut other = record;
+                            other.scope.id = [92; 16];
+                            (other, pin)
+                        }
+                    };
+                    assert_ne!((target, wrong), (record, pin), "{field}");
+                    let error = ledger::commit_writer_pin(db, target, wrong).unwrap_err();
+                    assert_eq!(total_changes(db)?, before, "{field}");
+                    assert_eq!(stored(db, record)?, None, "{field}");
+                    Err::<(), _>(error)
+                },
+                guard,
+            )
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "qualification writer differs from the attested start",
+            "{field}"
+        );
+        drop(store);
+        assert_eq!(unchanged()?, epoch, "{field}");
+    }
+    assert_eq!(guarded.get(), 0);
 
     // A generation or binding absent from the grant and writer rows passes the
     // start check and is written. Only the joined readback refuses it, after
@@ -181,57 +215,94 @@ fn v24_refused_writer_pin_rolls_back_its_epoch_and_grant_across_reopen() -> Resu
     for field in ["generation", "binding"] {
         let store = open()?;
         let refused = store
-            .transact(|db| {
-                let (_, pin) = grant_in(db, &store, &fixture, a, record)?;
-                tried.push(pin.epoch);
-                let wrong = if field == "generation" {
-                    WriterPin {
-                        generation: pin.generation + 1,
-                        ..pin
-                    }
-                } else {
-                    WriterPin {
-                        binding: [0xee; 32],
-                        ..pin
-                    }
-                };
-                assert_ne!(wrong, pin);
-                let error = ledger::commit_writer_pin(db, record, wrong).unwrap_err();
-                assert_eq!(stored(db, record)?, Some(wrong), "{field}");
-                Err::<(), _>(error)
-            })
+            .transact_guarded(
+                |db| {
+                    let (_, pin) = grant_in(db, &store, &fixture, a, record)?;
+                    tried.push(pin.epoch);
+                    let wrong = if field == "generation" {
+                        WriterPin {
+                            generation: pin.generation + 1,
+                            ..pin
+                        }
+                    } else {
+                        WriterPin {
+                            binding: [0xee; 32],
+                            ..pin
+                        }
+                    };
+                    assert_ne!(wrong, pin);
+                    let error = ledger::commit_writer_pin(db, record, wrong).unwrap_err();
+                    assert_eq!(stored(db, record)?, Some(wrong), "{field}");
+                    // The refusal is the joined readback's own, however
+                    // specific that diagnostic becomes.
+                    let readback = ledger::writer_pin(db, record).unwrap_err();
+                    assert_eq!(error.to_string(), readback.to_string(), "{field}");
+                    Err::<(), _>(error)
+                },
+                guard,
+            )
             .unwrap_err();
-        assert!(
-            matches!(
-                refused.downcast_ref::<rusqlite::Error>(),
-                Some(rusqlite::Error::QueryReturnedNoRows)
-            ),
-            "{field}: {refused:?}"
+        assert_ne!(
+            refused.to_string(),
+            "qualification writer differs from the attested start",
+            "{field}"
         );
         drop(store);
         assert_eq!(unchanged()?, epoch, "{field}");
     }
+    assert_eq!(guarded.get(), 0);
+
+    // The commit guard sees a matching pin that passed its readback. If the
+    // guard then refuses, the pin, epoch and grant all roll back.
+    let store = open()?;
+    let refused = store
+        .transact_guarded(
+            |db| {
+                let (_, pin) = grant_in(db, &store, &fixture, a, record)?;
+                tried.push(pin.epoch);
+                ledger::commit_writer_pin(db, record, pin)?;
+                Ok(pin)
+            },
+            |db| -> Result<()> {
+                guarded.set(guarded.get() + 1);
+                let pin = ledger::writer_pin(db, record)?;
+                assert_eq!(stored(db, record)?, Some(pin));
+                anyhow::bail!("writer authority expired before commit")
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "writer authority expired before commit"
+    );
+    assert_eq!(guarded.get(), 1);
+    drop(store);
+    assert_eq!(unchanged()?, epoch);
 
     // The matching pin commits with the same epoch and grant generation that
     // each refused attempt saw, then holds the planned allocation.
     let store = open()?;
-    let pin = store.transact(|db| {
-        let (writer, pin) = grant_in(db, &store, &fixture, a, record)?;
-        assert_eq!(pin.epoch, epoch.map_or(1, |number| number + 1));
-        assert_eq!(tried, [pin.epoch; 3]);
-        ledger::commit_writer_pin(db, record, pin)?;
-        ledger::materialize(db, record)?;
-        record_plan(
-            db,
-            record.journal,
-            writer,
-            assigned(record).allocation.unwrap(),
-            scope,
-            record.charge,
-            CloneLayout::Flat,
-        )?;
-        Ok(pin)
-    })?;
+    let pin = store.transact_guarded(
+        |db| {
+            let (writer, pin) = grant_in(db, &store, &fixture, a, record)?;
+            assert_eq!(pin.epoch, epoch.map_or(1, |number| number + 1));
+            assert_eq!(tried, [pin.epoch; 6]);
+            ledger::commit_writer_pin(db, record, pin)?;
+            ledger::materialize(db, record)?;
+            record_plan(
+                db,
+                record.journal,
+                writer,
+                assigned(record).allocation.unwrap(),
+                scope,
+                record.charge,
+                CloneLayout::Flat,
+            )?;
+            Ok(pin)
+        },
+        guard,
+    )?;
+    assert_eq!(guarded.get(), 2);
     drop(store);
     open()?.read_only(|db| {
         let materialized = Reservation {
