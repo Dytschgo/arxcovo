@@ -116,6 +116,7 @@ pub(super) fn drive(
 ) -> Checked<Outcome> {
     use Operation::{Bind, Preflight, Revalidate};
     let layout = Layout::system().map_err(|_| Stop::Enrollment)?;
+    Stage::Bind.enter();
     let fresh = ServiceConfig::from_linux_owner_request(
         &LinuxOwnerRequest {
             owner_account: LOGIN,
@@ -132,6 +133,7 @@ pub(super) fn drive(
             // from_linux_owner_request reparses and revalidates the binding.
             decisions(resolver, &[Bind, Revalidate], Boot::Control)?;
             let config = fresh.map_err(|_| Stop::Decision)?;
+            Stage::Preflight.enter();
             let result = config.linux_owner_preflight(&layout, resolver);
             decisions(resolver, &[Preflight], Boot::Control)?;
             result.map_err(|_| Stop::Decision)?;
@@ -144,6 +146,7 @@ pub(super) fn drive(
             if fresh.err() != Some(Error::Identity) {
                 return Err(Stop::Decision);
             }
+            Stage::Preflight.enter();
             let result = preflight_paired_binding(prior, pin, &layout, resolver);
             decisions(resolver, &[Preflight], Boot::Changed)?;
             if result != Err(ExecutionUnavailable::PreflightFailed) {
@@ -189,17 +192,19 @@ impl<M: Manager<Pidfd>, E: Evidence<Pidfd>, W: Witness, F: FnMut(Scope) -> Obser
             |call| {
                 Live::begin(Role::Candidate, boot, view, backing.image, call, |scope| {
                     last = Some(scope);
-                    observe(scope)
+                    Stage::Witness.check(observe(scope))
                 })
             },
         )?;
         let outcome = drive(&resolver, trial, "/work/arxcovo")?;
         drop(resolver);
+        Stage::Finish.enter();
         supervisor.finish(last.ok_or(Missing)?)?;
         Ok(outcome)
     }
 
     pub fn service(self, boot: Boot, supervisor: &mut impl Supervisor) -> Checked<()> {
+        Stage::ServiceStart.enter();
         if !cfg!(all(target_env = "gnu", not(target_feature = "crt-static"))) {
             return Err(Stop::Enrollment);
         }
@@ -217,7 +222,7 @@ impl<M: Manager<Pidfd>, E: Evidence<Pidfd>, W: Witness, F: FnMut(Scope) -> Obser
             Role::Service,
             pins,
             backing,
-            NativeKernel::service()?,
+            Stage::Listen.check(NativeKernel::service())?,
             manager,
             evidence,
             Monotonic,
@@ -247,19 +252,22 @@ pub(super) fn serve_boot<W: Witness>(
 ) -> Checked<()> {
     let mut last = None;
     for &op in boot.operations() {
+        Stage::ServiceAccept.enter();
         let horizon = supervisor.cutoff(op)?;
         let mut served = None;
         serve(horizon, &mut |call| {
+            Stage::operation(op);
             if served.is_some() || call.operation != op || call.deadline_ns > horizon {
                 return Err(Missing);
             }
             Live::begin(Role::Service, boot, view, image, call, |scope| {
                 served = Some(scope);
-                observe(scope)
+                Stage::Witness.check(observe(scope))
             })
         })?;
         last = Some(served.ok_or(Missing)?);
     }
+    Stage::Finish.enter();
     supervisor.finish(last.ok_or(Missing)?)?;
     Ok(())
 }

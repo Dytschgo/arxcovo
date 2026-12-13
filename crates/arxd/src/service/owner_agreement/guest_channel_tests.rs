@@ -101,6 +101,45 @@ impl Write for Port {
 }
 
 #[test]
+fn partial_challenge_and_refusal_after_receipt_are_distinct() {
+    for len in [0, 1, 32, 33] {
+        let mut port = Port::new(b'A');
+        port.input.get_mut().truncate(len);
+        let mut entered = false;
+        let (result, stage) = diagnostic::track(|| {
+            exchange(&mut port, Boot::Control, |_| {
+                entered = true;
+                Err(Stop::Enrollment)
+            })
+        });
+        assert_eq!(entered, len == 33);
+        if entered {
+            assert_eq!(result, Err(Stop::Enrollment));
+            assert_eq!(stage, Some(Stage::ChallengeReceived));
+        } else {
+            assert_eq!(result, Err(Stop::Frame));
+            assert_eq!(stage, Some(Stage::ChallengeRead));
+        }
+        assert_eq!(port.output, b"ARXNSS1 READY\n");
+    }
+}
+
+#[test]
+fn successful_operation_cannot_mask_binding_or_ack_failure() {
+    for (bytes, expected) in [(vec![1], Stage::BindingCheck), (fixture(), Stage::Ack)] {
+        let mut port = Port::new(b'A');
+        let (result, refusal) = diagnostic::track(|| {
+            exchange(&mut port, Boot::Control, |_| {
+                Stage::Finish.enter();
+                Ok(Outcome::Bound(bytes))
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(refusal, Some(expected));
+    }
+}
+
+#[test]
 fn wrong_boot_truncated_oversized_or_substituted_binding_stops_before_lookup() {
     let valid = fixture();
     for fault in 0..6 {
@@ -135,9 +174,16 @@ fn wrong_boot_truncated_oversized_or_substituted_binding_stops_before_lookup() {
                 Stop::Decision
             }
         };
+        let (result, stage) =
+            diagnostic::track(|| exchange(&mut port, Boot::Changed, |_| panic!()));
+        assert_eq!(result, Err(expected));
         assert_eq!(
-            exchange(&mut port, Boot::Changed, |_| panic!()),
-            Err(expected)
+            stage,
+            Some(if fault == 0 {
+                Stage::ChallengeReceived
+            } else {
+                Stage::BindingCheck
+            })
         );
         assert!(port.output == b"ARXNSS1 READY\n");
     }

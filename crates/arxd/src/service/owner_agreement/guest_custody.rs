@@ -3,10 +3,13 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+#[path = "guest_diagnostic.rs"]
+mod diagnostic;
 use crate::service::{
     layout::Error,
     native::owner_handles::{Database, FixedAccounts, Handles, Object, Origin},
 };
+pub(super) use diagnostic::Stage;
 use owner_local::{MAX_GROUP_BYTES, MAX_PASSWD_BYTES};
 
 /// Independent pins, per boot and local mount namespace. The backing digest
@@ -89,9 +92,9 @@ struct Budget<W> {
 
 impl<W: Watch> Budget<W> {
     fn tick(&mut self) -> Observation<()> {
-        let now = self.watch.now()?;
+        let now = Stage::Monitor.check(self.watch.now())?;
         if now < self.last || now >= self.until {
-            return Err(Missing);
+            return Stage::Monitor.check(Err(Missing));
         }
         self.last = now;
         Ok(())
@@ -103,7 +106,7 @@ impl<W: Watch> Budget<W> {
         }
         if until < self.until {
             self.until = until;
-            self.watch.tighten(until)?;
+            Stage::Monitor.check(self.watch.tighten(until))?;
         }
         self.tick()
     }
@@ -232,7 +235,7 @@ impl<H, E: Evidence<H>, O: Origin> Guest<'_, H, E, O> {
         if self.active.is_some() {
             return Err(Missing);
         }
-        let watch = self.evidence.enforce(self.role, until)?;
+        let watch = Stage::Monitor.check(self.evidence.enforce(self.role, until))?;
         let mut budget = Budget {
             watch,
             until,
@@ -272,14 +275,14 @@ impl<H, E: Evidence<H>, O: Origin> Guest<'_, H, E, O> {
         if let Some(h) = original
             && active.peer.is_none()
         {
-            let pin = self.evidence.pin(h, b.until)?;
+            let pin = Stage::Peer.check(self.evidence.pin(h, b.until))?;
             b.tick()?;
-            let first = self.evidence.peer(&pin, Some(h), b.until)?;
+            let first = Stage::Peer.check(self.evidence.peer(&pin, Some(h), b.until))?;
             active.peer = Some((pin, first));
             b.tick()?;
         }
         if let Some((pin, first)) = &active.peer {
-            let peer = self.evidence.peer(pin, original, b.until)?;
+            let peer = Stage::Peer.check(self.evidence.peer(pin, original, b.until))?;
             let (role, launch) = match self.role {
                 Role::Candidate => (Role::Service, v.service_launch),
                 Role::Service => (Role::Candidate, v.candidate_launch),
@@ -292,7 +295,7 @@ impl<H, E: Evidence<H>, O: Origin> Guest<'_, H, E, O> {
                 || !peer.pidfs.valid()
                 || peer.invocation == [0; 16]
             {
-                return Err(Missing);
+                return Stage::Peer.check(Err(Missing));
             }
         }
         b.tick()?;
@@ -434,7 +437,16 @@ impl<'a, K: Kernel, M: Manager<K::Pidfd>, E: Evidence<K::Pidfd>, T: Clock, O: Or
         call: impl FnOnce(&mut Engine<'a, K, M, E, T, O>) -> Checked<R>,
     ) -> Checked<R> {
         self.runtime.custody.start(until)?;
-        let result = call(&mut self.runtime);
+        // Explicit socket identity and manager mismatches may also come
+        // from the exchange itself, outside the evidence adapter.
+        let result = match call(&mut self.runtime) {
+            refusal @ Err(Stop::Peer | Stop::Manager) => Stage::Peer.check(refusal),
+            other @ (Ok(_) | Err(Stop::Compare(Refusal::Disagreement))) => other,
+            failure => {
+                let _ = diagnostic::refusal();
+                failure
+            }
+        };
         let Some(mut active) = self.runtime.custody.active.take() else {
             return Err(Stop::Missing);
         };

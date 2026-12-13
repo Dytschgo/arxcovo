@@ -515,25 +515,27 @@ pub fn serve(view: &view::Enrollment, pins: &Pins<'_>, until: Ns) -> Checked<Sco
     let mut schedule = Schedule::new(view.boot());
     let mut pending = None;
     let mut last = None;
+    Stage::ObserverWitness.enter();
     observe_boot(view.boot(), pins, backing, || {
         let (slot, scope) = if let Some(scope) = pending.take() {
             last = Some(scope);
             (&service, scope)
         } else {
+            Stage::ObserverControl.enter();
             let fd = control.accept(until)?;
-            let owner = authenticate(
+            let owner = Stage::ObserverPeer.check(authenticate(
                 &candidate,
                 &fd,
                 Main::Subject(Role::Candidate),
                 backing,
                 until,
-            )?;
+            ))?;
             let mut bytes = [0; 48];
             receive(&fd, &mut bytes, true, until)?;
             let scope = schedule.authorize(bytes, backing, Monotonic.now()?, until)?;
             let deadline = scope.call.deadline_ns;
             view.recheck(deadline)?;
-            owner.live(deadline)?;
+            Stage::ObserverPeer.check(owner.live(deadline))?;
             // The candidate cannot open its witness stream until the ACK.
             // The service cannot start before that candidate has finished.
             witness.quiet()?;
@@ -546,10 +548,21 @@ pub fn serve(view: &view::Enrollment, pins: &Pins<'_>, until: Ns) -> Checked<Sco
             (&candidate, scope)
         };
         let deadline = scope.call.deadline_ns;
+        Stage::ObserverWitness.enter();
         let fd = witness.accept(deadline)?;
-        let original = authenticate(slot, &fd, Main::Subject(scope.role), backing, deadline)?;
+        let original = Stage::ObserverPeer.check(authenticate(
+            slot,
+            &fd,
+            Main::Subject(scope.role),
+            backing,
+            deadline,
+        ))?;
         Guard::open(view, original, fd, scope, End::Observer)
+    })
+    .inspect_err(|_| {
+        let _ = diagnostic::refusal();
     })?;
+    Stage::ObserverFinish.enter();
     require(schedule.remaining.is_empty() && pending.is_none())?;
     let last = last.ok_or(Missing)?;
     let deadline = last.call.deadline_ns;

@@ -25,6 +25,21 @@ fn last() -> Scope {
 }
 
 #[test]
+fn observer_monitor_refusal_survives_later_witness_failure() {
+    let (listener, _peer) = pair();
+    let (result, stage) = diagnostic::track(|| {
+        Stage::ObserverListen.enter();
+        // Expired horizon on a private pair. No real listener or guest.
+        let worker = spawn(listener, Role::Candidate, 1, 0)?;
+        assert!(collect(worker, until()).is_err());
+        Stage::ObserverWitness.enter();
+        Err::<(), _>(Missing)
+    });
+    assert!(result.is_err());
+    assert_eq!(stage, Some(Stage::Monitor));
+}
+
+#[test]
 fn handoff_moves_one_endpoint_and_preserves_loss_detection() {
     let (subject, observer) = pair();
     let (worker, monitor) = pair();
