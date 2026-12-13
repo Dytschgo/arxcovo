@@ -97,6 +97,18 @@ jobs:
         env:
           TMP: ${{ runner.temp }}
         run: python -I -B -m unittest discover -s tools/ci -p 'test_linux_static_sqlite.py'
+      - name: Check the Proof 3 entry verifier offline
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: python -I -B -m unittest discover -s tools/ci/entry_verify -p 'test_verify_entry.py'
+      - name: Check the Proof 3 entry verifier on compiled x86_64 ELF fixtures
+        if: runner.os == 'Linux'
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+          ARX_ENTRY_VERIFY_REQUIRE_ELF: '1'
+        run: python3 -I -B -m unittest discover -s tools/ci/entry_verify -p 'test_verify_entry_elf.py'
       - if: runner.os == 'Linux'
         run: cargo fmt --all --check
       - name: Check tracked Rust formatting
