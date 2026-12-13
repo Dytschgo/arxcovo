@@ -40,13 +40,22 @@ The ELF layer is a pure-Python ELF64 parser, so it runs on every OS. It checks:
   `DF_TEXTREL`;
 - full RELRO is present: `PT_GNU_RELRO` and one of `DT_BIND_NOW`, `DF_BIND_NOW`
   or `DF_1_NOW`. Each is checked whether or not `PT_DYNAMIC` exists;
-- `PT_GNU_STACK` is present without `PF_X`, and no `PT_LOAD` is both W and X;
+- `PT_GNU_STACK` is present without `PF_X`, and no `PT_LOAD` is both W and X.
+  No two `PT_LOAD` segments map the same virtual byte (`load-overlap`);
+- every audited range is checked at every byte, not at its endpoints: it must
+  be non-empty, covered by `PT_LOAD` memory with no unmapped gap, mapped by
+  exactly one segment at each byte, and every covering segment must carry the
+  required flags. Code ranges must also sit in one segment, within `p_filesz`;
 - each relocation table (`DT_RELA`, `DT_REL`, `DT_RELR`) has a complete address,
   size and entry-size triple with the ELF64 entry size (24, 16, 8) and a whole
   number of entries. A partial or inconsistent triple is `reloc-metadata`.
   Allocated `SHT_RELA`/`SHT_REL`/`SHT_RELR` sections are read too. One view may
   name a slot only once (`reloc-duplicate`), and the dynamic and section views
-  of a slot must agree on type, symbol and value (`reloc-conflict`);
+  of a slot must agree on type, symbol and value (`reloc-conflict`). The two
+  views must also describe the same table bytes per kind (RELA and REL extents
+  merge when adjacent; RELR tables compare one by one) and hold exactly the
+  same `(slot, type, symbol, value)` records (`reloc-view-mismatch`). For
+  example, `DT_RELASZ = 0` beside a non-empty `.rela.dyn` refuses;
 - every relocation is `R_X86_64_RELATIVE` with no symbol and targets writable
   data. `DT_JMPREL`/PLT relocations, `R_X86_64_IRELATIVE`, text relocations and
   non-allocated relocation sections refuse;
@@ -59,7 +68,8 @@ The ELF layer is a pure-Python ELF64 parser, so it runs on every OS. It checks:
   it. Its `sh_offset` must be the file offset that `PT_LOAD` maps at its
   `sh_addr` (`entry-section-mapping`), so the audited bytes are the bytes the
   kernel runs. With a whole-binary audit, every other executable section must
-  meet the same rule (`section-mapping`);
+  meet the same rule (`section-mapping`), and no two executable sections may
+  overlap (`section-overlap`);
 - `_start` lies inside one R+X, non-writable `PT_LOAD`, within `p_filesz`
   (`handoff-segment`).
 
@@ -96,10 +106,12 @@ return. On those paths:
 - every RIP-relative operand, `lea` included, is checked over its exact byte
   width, taken from the size suffix, the register operand or the instruction
   (for example 16 for `movdqu`). An access whose width cannot be pinned is
-  `operand-width-unknown`. The whole range `[target, target + width)` must lie
-  in readable, non-writable `PT_LOAD` memory and must not overlap a relocated
-  slot, `.got`, `.got.plt`, `.init_array`, `.preinit_array`, `.fini_array`,
-  `.dynamic`, `.data.rel.ro` or TLS;
+  `operand-width-unknown`. Every byte of `[target, target + width)` must lie in
+  readable, non-writable, file-backed `PT_LOAD` memory, mapped once and with no
+  unmapped gap (`rip-unmapped`, `writable-access`, `rip-unreadable`,
+  `load-overlap`, `rip-not-file-backed`). The range must not overlap a
+  relocated slot, `.got`, `.got.plt`, `.init_array`, `.preinit_array`,
+  `.fini_array`, `.dynamic`, `.data.rel.ro` or TLS;
 - every `syscall` number is an immediate loaded into `%eax`/`%rax` in the same
   basic block. Only instructions with explicit register effects may sit in
   between. The number must be in the
@@ -136,8 +148,18 @@ whole-binary audit:
   other direct edge or RIP-relative reference is `gated-edge`. A caller that
   takes `TARGET`'s address is `role-gate-address-taken`. No relocated slot
   (`DT_RELA`, `DT_REL`, `DT_RELR` or a relocation section) may hold `TARGET`'s
-  address (`gated-address-in-data`), and the instruction before `TARGET`,
-  ignoring `nop` padding, must be a `jmp`, `ret` or trap (`gated-fallthrough`);
+  address (`gated-address-in-data`);
+- nothing falls into `TARGET`. The check runs by virtual address across every
+  executable section, so splitting code over two section names changes
+  nothing. The last non-padding instruction before `TARGET` must be a `jmp`,
+  `ret` or trap, or a trap (`int3`, `hlt`, `ud2`) must stop the bytes between
+  it and `TARGET`. Listed `nop` padding and single-byte `0x90` bytes between
+  sections slide on; any other byte between sections counts as a slide too.
+  An unmapped or non-executable byte faults. A slide is `gated-fallthrough`.
+  `TARGET` must also start at a listed instruction. Alignment padding after a
+  `ret` or `jmp` is unreachable by fallthrough, but any branch, reference or
+  relocated slot that points into that padding counts as reaching `TARGET`
+  (`gated-edge`, `gated-address-in-data`);
 - inside `CALLER`, a must-dataflow over its control-flow graph proves that every
   path to `TARGET` loaded the whole gate (`mov` or `movz` from its exact
   RIP-relative address) or compared it in memory, compared it with `TARGET`'s
@@ -145,14 +167,18 @@ whole-binary audit:
   taken). A path without that proof is `role-gate-unchecked`. A path after a
   different token's check is `role-gate-wrong-token`. A path on the inequality
   branch is `role-gate-inequal-branch`. Indirect transfers in `CALLER` are
-  `role-gate-indirect`. Code reaching `TARGET` that the dataflow cannot reach
+  `role-gate-indirect`. An instruction outside the entry walk's allowlist is
+  `role-gate-caller-unknown-instruction`, so the dataflow never guesses an
+  instruction's effect. Code reaching `TARGET` that the dataflow cannot reach
   from `CALLER`'s entry is `role-gate-unreached`;
 - outside the entry section, the gate is only read, by a role-gate caller, with
   a full-width load or compare. Any write, `lea` or other reference is
   `gate-reference`, and a relocated slot holding its address is
   `gate-address-in-data`. Nothing outside the entry section may reference the
-  entry section (`entry-section-reentered`), and nothing may enter a caller
-  except at its start (`role-gate-caller-entered-mid`).
+  entry section or the padding just before it, and no code may fall or slide
+  into its first byte under the same address-order rule as `TARGET`
+  (`entry-section-reentered`). Nothing may enter a caller except at its start
+  (`role-gate-caller-entered-mid`).
 
 Without a `--role-gate`, any edge to a gated symbol refuses. This is the
 [ADR 0101](../../../docs/adr/0101-limited-root-service-handshake.md) check that

@@ -25,6 +25,7 @@ this file.
 from __future__ import annotations
 
 import argparse
+import array
 import bisect
 import dataclasses
 import json
@@ -309,12 +310,6 @@ class Elf:
     def loads(self) -> List[Segment]:
         return [s for s in self.segments if s.type == PT_LOAD]
 
-    def load_at(self, addr: int) -> Optional[Segment]:
-        for seg in self.loads():
-            if seg.contains(addr):
-                return seg
-        return None
-
     def vaddr_to_offset(self, addr: int, size: int) -> int:
         for seg in self.loads():
             if seg.vaddr <= addr and addr + size <= seg.vaddr + seg.filesz:
@@ -490,6 +485,10 @@ def whole_binary(opts: Options) -> bool:
     return bool(opts.gated_symbols or opts.allow_gate_write_symbol)
 
 
+def _is_code_section(sec: "Section") -> bool:
+    return bool(sec.flags & SHF_ALLOC and sec.flags & SHF_EXECINSTR and sec.size and sec.type != SHT_NOBITS)
+
+
 @dataclasses.dataclass
 class Context:
     """Facts the ELF layer hands to the machine-code walk."""
@@ -558,14 +557,52 @@ def _read_table(elf: Elf, offset: int, size: int, kind: str, source: str, view: 
     return _read_relocs(elf, offset, size, 24 if kind == "rela" else 16, kind == "rela", source, view)
 
 
+def _reloc_extents(tables: List[Tuple[str, int, int]]) -> Dict[str, List[Tuple[int, int]]]:
+    """Non-empty ``[start, end)`` byte extents per table kind.
+
+    RELA and REL records are self-contained, so adjacent or overlapping tables
+    merge into one extent. RELR decoding depends on where a table starts, so
+    RELR tables are compared one by one.
+    """
+    out: Dict[str, List[List[int]]] = {}
+    for kind, addr, size in sorted(tables):
+        if not size:
+            continue
+        spans = out.setdefault(kind, [])
+        if kind != "relr" and spans and addr <= spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], addr + size)
+        else:
+            spans.append([addr, addr + size])
+    return {kind: [(lo, hi) for lo, hi in spans] for kind, spans in out.items()}
+
+
+def compare_reloc_extents(dynamic: List[Tuple[str, int, int]], sections: List[Tuple[str, int, int]],
+                          report: Report) -> None:
+    """The loader's tables and the allocated relocation sections must describe the same bytes."""
+    def shown(spans: List[Tuple[int, int]]) -> str:
+        return ", ".join(f"{lo:#x}+{hi - lo}" for lo, hi in spans) or "none"
+
+    dyn, sec = _reloc_extents(dynamic), _reloc_extents(sections)
+    for kind in sorted(set(dyn) | set(sec)):
+        d, s = dyn.get(kind, []), sec.get(kind, [])
+        if d != s:
+            report.add("reloc-view-mismatch",
+                       f"{kind.upper()} tables differ: dynamic view {shown(d)}, SHF_ALLOC section view "
+                       f"{shown(s)}", (d or s)[0][0])
+
+
 def collect_relocations(elf: Elf, report: Report) -> List[Reloc]:
     """Read every relocation through both the dynamic table and the section headers.
 
     Each present table needs a complete, consistent (address, size, entry size)
     description. A partial or inconsistent one is a violation and its table is
-    not read; the audit has already failed at that point.
+    not read; the audit has already failed at that point. With ``PT_DYNAMIC``
+    present, the dynamic tables and the allocated relocation sections must
+    cover exactly the same bytes per table kind (``reloc-view-mismatch``).
     """
     relocs: List[Reloc] = []
+    dyn_tables: List[Tuple[str, int, int]] = []
+    sec_tables: List[Tuple[str, int, int]] = []
     if elf.dynamic is not None:
         for name, addr_tag, size_tag, ent_tag, kind, want in DYNAMIC_RELOC_TABLES:
             addr, size, ent = (elf.dyn_value(addr_tag), elf.dyn_value(size_tag), elf.dyn_value(ent_tag))
@@ -585,6 +622,7 @@ def collect_relocations(elf: Elf, report: Report) -> List[Reloc]:
                 report.add("reloc-metadata", f"{name}: table at {addr:#x}+{size} is not file-backed", addr)
                 continue
             relocs += _read_table(elf, offset, size, kind, name, "dynamic")
+            dyn_tables.append((kind, addr, size))
         jmprel, pltrelsz, pltrel = (elf.dyn_value(DT_JMPREL), elf.dyn_value(DT_PLTRELSZ),
                                     elf.dyn_value(DT_PLTREL))
         if jmprel is not None or pltrelsz is not None:
@@ -599,6 +637,7 @@ def collect_relocations(elf: Elf, report: Report) -> List[Reloc]:
                     try:
                         relocs += _read_table(elf, elf.vaddr_to_offset(jmprel, pltrelsz), pltrelsz, kind,
                                               "DT_JMPREL", "dynamic")
+                        dyn_tables.append((kind, jmprel, pltrelsz))
                     except AuditError:
                         report.add("reloc-metadata", "DT_JMPREL table is not file-backed", jmprel)
     for sec in elf.sections:
@@ -614,6 +653,9 @@ def collect_relocations(elf: Elf, report: Report) -> List[Reloc]:
                                          f"{sec.size} is inconsistent", sec.addr)
             continue
         relocs += _read_table(elf, sec.offset, sec.size, kind, sec.name, "section")
+        sec_tables.append((kind, sec.addr, sec.size))
+    if elf.dynamic is not None:
+        compare_reloc_extents(dyn_tables, sec_tables, report)
     return relocs
 
 
@@ -630,15 +672,29 @@ def resolve_relocations(elf: Elf, relocs: List[Reloc], report: Report) -> Dict[i
 
     RELA carries its addend. REL and RELR use the slot's in-place file bytes;
     an unreadable slot is a violation. One view (dynamic or section) may name a
-    slot only once, and both views must agree on type, symbol and value.
+    slot only once, and both views must agree on type, symbol and value. With
+    ``PT_DYNAMIC`` present, both views must hold exactly the same set of
+    ``(slot, type, symbol, value)`` records (``reloc-view-mismatch``).
     """
     by_slot: Dict[int, List[Tuple[Reloc, Optional[int]]]] = {}
+    members: Dict[str, Dict[Tuple[int, int, int, int], int]] = {"dynamic": {}, "section": {}}
     for r in relocs:
         value = r.addend if r.addend is not None else _file_qword(elf, r.offset)
         if value is None:
             report.add("reloc-slot-unreadable",
                        f"{r.source} slot is not file-backed, so its in-place addend cannot be read", r.offset)
         by_slot.setdefault(r.offset, []).append((r, value))
+        key = (r.offset, r.type, r.sym, -1 if value is None else value & 0xFFFFFFFFFFFFFFFF)
+        view = members.setdefault(r.view, {})
+        view[key] = view.get(key, 0) + 1
+    if elf.dynamic is not None:
+        dyn, sec = members["dynamic"], members["section"]
+        for key in sorted(set(dyn) | set(sec)):
+            if dyn.get(key, 0) != sec.get(key, 0):
+                where = "dynamic" if dyn.get(key, 0) > sec.get(key, 0) else "SHF_ALLOC section"
+                report.add("reloc-view-mismatch",
+                           f"relocation type {key[1]} value {key[3]:#x} appears more often in the {where} "
+                           f"view ({dyn.get(key, 0)} dynamic, {sec.get(key, 0)} section)", key[0])
     values: Dict[int, List[Optional[int]]] = {}
     for off, items in by_slot.items():
         for view in ("dynamic", "section"):
@@ -677,27 +733,95 @@ def _slot_value(elf: Elf, addr: int, values: Dict[int, List[Optional[int]]]) -> 
     return _file_qword(elf, addr)
 
 
+@dataclasses.dataclass
+class RangeMap:
+    """How the ``PT_LOAD`` segments cover one virtual range ``[start, end)``.
+
+    ``segments`` are every non-empty ``PT_LOAD`` that intersects the range,
+    sorted by address. ``invalid`` marks an empty or overflowing range, ``gap``
+    a byte no segment maps, ``overlap`` a byte two segments map, and
+    ``not_file_backed`` a byte past its segment's ``p_filesz``.
+    """
+    start: int
+    end: int
+    segments: List[Segment]
+    invalid: bool = False
+    gap: bool = False
+    overlap: bool = False
+    not_file_backed: bool = False
+
+
+ADDR_LIMIT = 1 << 64
+FLAG_NAMES = ((PF_R, "PF_R"), (PF_W, "PF_W"), (PF_X, "PF_X"))
+
+
+def map_range(elf: Elf, start: int, end: int) -> RangeMap:
+    """Exact interval coverage of ``[start, end)`` by the ``PT_LOAD`` segments, at every byte."""
+    if not 0 <= start < end <= ADDR_LIMIT:
+        return RangeMap(start, end, [], invalid=True)
+    segs = sorted((s for s in elf.loads() if s.memsz and s.vaddr < end and start < s.vaddr + s.memsz),
+                  key=lambda s: (s.vaddr, s.memsz))
+    rm = RangeMap(start, end, segs)
+    for i, a in enumerate(segs):
+        for b in segs[i + 1:]:
+            if max(a.vaddr, b.vaddr, start) < min(a.vaddr + a.memsz, b.vaddr + b.memsz, end):
+                rm.overlap = True
+    cursor = start
+    for s in segs:
+        if s.vaddr > cursor:
+            rm.gap = True
+        cursor = max(cursor, s.vaddr + s.memsz)
+    if cursor < end:
+        rm.gap = True
+    rm.not_file_backed = any(min(end, s.vaddr + s.memsz) > s.vaddr + s.filesz for s in segs)
+    return rm
+
+
+def range_problems(rm: RangeMap, need: int, forbid: int, file_backed: bool, single: bool) -> List[str]:
+    """Why ``rm`` is not continuously, uniquely mapped with ``need`` and without ``forbid`` flags."""
+    if rm.invalid:
+        return ["the range is empty or overflows the address space"]
+    problems = []
+    if rm.gap:
+        problems.append("part of it lies outside every PT_LOAD")
+    if rm.overlap:
+        problems.append("two PT_LOAD segments map the same byte inside it")
+    if single and len(rm.segments) != 1:
+        problems.append(f"it lies in {len(rm.segments)} PT_LOAD segments, not exactly one")
+    for seg in rm.segments:
+        for flag, name in FLAG_NAMES:
+            if need & flag and not seg.flags & flag:
+                problems.append(f"the PT_LOAD at {seg.vaddr:#x} lacks {name}")
+            if forbid & flag and seg.flags & flag:
+                problems.append(f"the PT_LOAD at {seg.vaddr:#x} has {name}")
+    if file_backed and rm.not_file_backed:
+        problems.append("it extends past a PT_LOAD p_filesz")
+    return problems
+
+
 def _exec_mapping(elf: Elf, addr: int, size: int, offset: Optional[int] = None) -> Tuple[List[str], bool]:
-    """Problems placing ``[addr, addr+size)`` in one R+X, non-writable PT_LOAD.
+    """Problems placing every byte of ``[addr, addr+size)`` in one R+X, non-writable PT_LOAD.
 
     Returns ``(problems, offset_ok)``. ``offset_ok`` is False when ``offset`` is
     given and is not the file offset the kernel maps at ``addr``.
     """
-    segs = [s for s in elf.loads() if s.vaddr <= addr < s.vaddr + s.memsz]
-    if len(segs) != 1:
-        return [f"it lies in {len(segs)} PT_LOAD segments, not exactly one"], offset is None
-    seg = segs[0]
-    problems = []
-    if not seg.flags & PF_X:
-        problems.append("its PT_LOAD lacks PF_X")
-    if not seg.flags & PF_R:
-        problems.append("its PT_LOAD lacks PF_R")
-    if seg.flags & PF_W:
-        problems.append("its PT_LOAD is writable")
-    if addr + size > seg.vaddr + seg.filesz:
-        problems.append("it extends past the PT_LOAD p_filesz")
-    offset_ok = offset is None or seg.offset + (addr - seg.vaddr) == offset
-    return problems, offset_ok
+    rm = map_range(elf, addr, addr + size)
+    problems = range_problems(rm, PF_R | PF_X, PF_W, file_backed=True, single=True)
+    if len(rm.segments) != 1 or rm.invalid:
+        return problems, offset is None
+    seg = rm.segments[0]
+    return problems, offset is None or seg.offset + (addr - seg.vaddr) == offset
+
+
+def check_load_overlap(elf: Elf, report: Report) -> None:
+    """No two ``PT_LOAD`` segments may map the same virtual byte."""
+    loads = [s for s in elf.loads() if s.memsz]
+    for i, a in enumerate(loads):
+        for b in loads[i + 1:]:
+            if a.vaddr < b.vaddr + b.memsz and b.vaddr < a.vaddr + a.memsz:
+                report.add("load-overlap", f"PT_LOAD segments at {a.vaddr:#x}+{a.memsz:#x} and "
+                                           f"{b.vaddr:#x}+{b.memsz:#x} map the same virtual bytes",
+                           max(a.vaddr, b.vaddr))
 
 
 def check_elf(elf: Elf, opts: Options, report: Report) -> Context:
@@ -716,6 +840,7 @@ def check_elf(elf: Elf, opts: Options, report: Report) -> Context:
         if seg.flags & PF_W and seg.flags & PF_X:
             report.add("wx-segment", f"PT_LOAD {i} at {seg.vaddr:#x} is both writable and executable",
                        seg.vaddr)
+    check_load_overlap(elf, report)
     stacks = [s for s in elf.segments if s.type == PT_GNU_STACK]
     if not stacks:
         report.add("missing-gnu-stack", "PT_GNU_STACK is absent; x86_64 defaults to an executable stack")
@@ -757,8 +882,8 @@ def check_elf(elf: Elf, opts: Options, report: Report) -> Context:
                        r.offset)
         if r.sym != 0:
             report.add("reloc-symbol", f"{r.source} relocation references symbol index {r.sym}", r.offset)
-        seg = elf.load_at(r.offset)
-        if seg is None or not seg.flags & PF_W or seg.flags & PF_X:
+        if range_problems(map_range(elf, r.offset, r.offset + 8), PF_W, PF_X, file_backed=False,
+                          single=False):
             report.add("reloc-in-readonly", f"{r.source} relocation target is not writable data",
                        r.offset)
     reloc_values = resolve_relocations(elf, relocs, report)
@@ -830,14 +955,17 @@ def check_elf(elf: Elf, opts: Options, report: Report) -> Context:
         report.add("entry-is-constructor", "e_entry is a constructor or startup routine", elf.e_entry)
 
     if whole_binary(opts):
-        for sec in elf.sections:
-            if sec.flags & SHF_ALLOC and sec.flags & SHF_EXECINSTR and sec.size and sec.type != SHT_NOBITS \
-                    and sec.name != opts.entry_section:
+        code = sorted((s for s in elf.sections if _is_code_section(s)), key=lambda s: (s.addr, s.end))
+        for sec in code:
+            if sec.name != opts.entry_section:
                 problems, offset_ok = _exec_mapping(elf, sec.addr, sec.size, sec.offset)
                 if not offset_ok:
                     problems.append("its sh_offset is not the file offset the PT_LOAD maps at sh_addr")
                 if problems:
                     report.add("section-mapping", f"{sec.name}: {'; '.join(problems)}", sec.addr)
+        for a, b in zip(code, code[1:]):
+            if b.addr < a.end:
+                report.add("section-overlap", f"executable sections {a.name} and {b.name} overlap", b.addr)
 
     secs = elf.sections_named(opts.entry_section)
     if len(secs) != 1:
@@ -881,11 +1009,11 @@ def check_elf(elf: Elf, opts: Options, report: Report) -> Context:
                 bad.append("not STT_OBJECT")
             if size not in (1, 2, 4, 8):
                 bad.append(f"size {size} is not 1, 2, 4 or 8")
-            gseg = elf.load_at(gate.value)
-            if gseg is None or not gseg.flags & PF_W or gseg.flags & PF_X \
-                    or gate.value + max(size, 1) > gseg.vaddr + gseg.memsz:
+            grm = map_range(elf, gate.value, gate.value + max(size, 1))
+            if range_problems(grm, PF_R | PF_W, PF_X, file_backed=False, single=True):
                 bad.append("not inside one writable, non-executable PT_LOAD")
             else:
+                gseg = grm.segments[0]
                 initial = bytes(elf.data[gseg.offset + a - gseg.vaddr] if a < gseg.vaddr + gseg.filesz else 0
                                 for a in range(gate.value, gate.value + size))
                 if any(initial):
@@ -1548,18 +1676,27 @@ class EntryWalk:
         if gate and target < gate[1] and gate[0] < target + width:
             self.check_gate_ref(insn, pos, target, width, root, record=True)
             return
-        seg_lo = ctx.elf.load_at(target)
-        seg_hi = ctx.elf.load_at(target + width - 1)
-        if seg_lo is None or seg_hi is None:
-            self.report.add("rip-unmapped", f"RIP-relative target {target:#x}+{width} is outside every PT_LOAD",
+        # Every byte of the operand, not just its endpoints, must be uniquely,
+        # continuously mapped read-only and file-backed.
+        rm = map_range(ctx.elf, target, target + width)
+        if rm.invalid or rm.gap:
+            self.report.add("rip-unmapped",
+                            f"RIP-relative target {target:#x}+{width} is not continuously mapped by PT_LOAD",
                             insn.addr)
-            return
-        if (seg_lo.flags | seg_hi.flags) & PF_W:
+            if rm.invalid:
+                return
+        if rm.overlap:
+            self.report.add("load-overlap",
+                            f"two PT_LOAD segments map bytes of RIP-relative target {target:#x}+{width}", insn.addr)
+        if any(s.flags & PF_W for s in rm.segments):
             self.report.add("writable-access",
                             f"RIP-relative access to writable data {target:#x}+{width} before validation",
                             insn.addr)
-        if not seg_lo.flags & PF_R or not seg_hi.flags & PF_R:
+        if any(not s.flags & PF_R for s in rm.segments):
             self.report.add("rip-unreadable", f"RIP-relative target {target:#x}+{width} is not PF_R", insn.addr)
+        if rm.not_file_backed:
+            self.report.add("rip-not-file-backed",
+                            f"RIP-relative target {target:#x}+{width} extends past its PT_LOAD p_filesz", insn.addr)
         if _overlaps_reloc(ctx.relocated, target, width):
             self.report.add("relocated-access",
                             f"RIP-relative access {target:#x}+{width} overlaps a relocated slot before relocation",
@@ -1685,12 +1822,34 @@ class FlowState:
                          self.eq & other.eq, self.neq & other.neq)
 
 
+@dataclasses.dataclass
+class Guard:
+    """An address control may enter only by an audited edge: a gated start or the entry section."""
+    addr: int
+    what: str
+    fall_code: str                  # violation for a fallthrough or slide into ``addr``
+    edge_code: str                  # violation for a reference into the padding before ``addr``
+    body: Tuple[int, int]           # code that may reference its own padding
+    zone_lo: int = 0                # lowest possible start of the padding window (ELF only)
+    window_lo: int = 0              # start of the padding window [window_lo, addr)
+    prev: Optional[Insn] = None     # last non-padding instruction ending at or before ``addr``
+    straddle: Optional[Insn] = None
+    starts: bool = False
+
+    def owns(self, addr: int) -> bool:
+        return self.body[0] <= addr < self.body[1]
+
+
 class GatedAudit:
     """Whole-binary audit of reserved paths and of the entry gate object.
 
     * No direct edge or RIP-relative reference reaches a gated function except
       a direct call/jmp from its role-gate caller, and no relocated slot holds
-      its address. No code may fall through into it.
+      its address. No code may fall through into it: the last non-padding
+      instruction before it, in address order across every executable section,
+      must be a ``jmp``, ``ret`` or trap, or a trap must stop the padding in
+      between. Nothing may reference that padding. The same holds for the start
+      of the entry section.
     * Inside the caller, every path to the gated function must load the gate,
       compare it with that role's token and branch on equality.
     * Outside the entry section, the gate object is only read, by an approved
@@ -1722,7 +1881,6 @@ class GatedAudit:
                 report.add("gated-symbol-missing", f"gated symbol {name!r} is not one sized STT_FUNC")
                 continue
             self.gated[name] = (found[0].value, found[0].value + found[0].size)
-        self.gated_starts = {lo: name for name, (lo, _hi) in self.gated.items()}
         self.caller_gates: Dict[str, List[RoleGate]] = {}
         for rg in opts.role_gates.values():
             self.caller_gates.setdefault(rg.caller, []).append(rg)
@@ -1738,8 +1896,26 @@ class GatedAudit:
                 continue
             self.callers[caller] = (lo, hi)
         self.caller_insns: Dict[str, Dict[int, Insn]] = {c: {} for c in self.callers}
-        self.last_real: Dict[str, Insn] = {}
         self.edges: List[dict] = []
+        # Every executable section, in address order. The listing covers each
+        # one byte for byte, so together they are the whole decoded code.
+        self.code = sorted((s for s in elf.sections if _is_code_section(s)), key=lambda s: (s.addr, s.end))
+        self.code_names = {s.name for s in self.code}
+        self.code_starts = [s.addr for s in self.code]
+        # Addresses control may not fall or slide into: each gated start and
+        # the entry section start.
+        self.guards: List[Guard] = [Guard(lo, f"gated {name!r}", "gated-fallthrough", "gated-edge", (lo, hi))
+                                    for name, (lo, hi) in sorted(self.gated.items())]
+        if self.entry_sec is not None:
+            sec = self.entry_sec
+            self.guards.append(Guard(sec.addr, sec.name, "entry-section-reentered", "entry-section-reentered",
+                                     (sec.addr, sec.end)))
+        for g in self.guards:
+            g.zone_lo = self.exec_run_start(g.addr)
+        # References into a guard's zone, (source address, target), resolved
+        # against the exact padding window once the whole listing is read.
+        self.zone_src = array.array("Q")
+        self.zone_dst = array.array("Q")
 
     def containing(self, addr: int) -> List[Tuple[int, int]]:
         i = bisect.bisect_right(self.starts, addr)
@@ -1759,6 +1935,95 @@ class GatedAudit:
 
     def in_entry(self, addr: int) -> bool:
         return self.entry_sec is not None and self.entry_sec.contains(addr)
+
+    # -- fallthrough and padding slides ------------------------------------------
+    def exec_run_start(self, addr: int) -> int:
+        """Lowest address of the executable mapping that runs up to ``addr`` without a break.
+
+        The run follows contiguous executable ``PT_LOAD`` segments down and
+        stops at the end of any allocated non-code section below ``addr``. It
+        bounds where padding that slides into ``addr`` can begin.
+        """
+        loads = [s for s in self.ctx.elf.loads() if s.memsz and s.flags & PF_X]
+        lo = addr
+        for _ in range(len(loads) + 1):
+            below = [s.vaddr for s in loads if s.vaddr < lo <= s.vaddr + s.memsz]
+            if not below:
+                break
+            lo = min(below)
+        for sec in self.ctx.elf.sections:
+            if sec.flags & SHF_ALLOC and not sec.flags & SHF_EXECINSTR and sec.size and lo < sec.end <= addr:
+                lo = sec.end
+        return lo
+
+    def _byte(self, addr: int) -> Optional[int]:
+        """The byte an executable mapping holds at ``addr``; None if unmapped, non-X or ambiguous."""
+        segs = [s for s in self.ctx.elf.loads() if s.contains(addr)]
+        if len(segs) != 1 or not segs[0].flags & PF_X:
+            return None
+        seg = segs[0]
+        return self.ctx.elf.data[seg.offset + addr - seg.vaddr] if addr < seg.vaddr + seg.filesz else 0
+
+    def slides(self, pos: int, end: int) -> bool:
+        """Can execution that reaches ``pos`` run on to ``end`` without a trap or fault?
+
+        ``pos`` is the end of the last non-padding instruction before ``end``,
+        so what remains of listed code up to ``end`` is padding. Bytes between
+        sections are read from the mapping: ``int3``, ``hlt`` and ``ud2`` stop
+        execution, and so does an unmapped or non-executable byte. A single-byte
+        ``nop`` slides; any other byte fails closed as a slide.
+        """
+        while pos < end:
+            i = bisect.bisect_right(self.code_starts, pos) - 1
+            if i >= 0 and pos < self.code[i].end:
+                pos = min(self.code[i].end, end)
+                continue
+            segs = [s for s in self.ctx.elf.loads() if s.contains(pos)]
+            if len(segs) > 1:
+                return True  # an ambiguous mapping fails closed (also load-overlap)
+            b = self._byte(pos)
+            if b is None:
+                return False  # unmapped or non-executable: execution faults here
+            if b in (0xCC, 0xF4) or (b == 0x0F and pos + 1 < end and self._byte(pos + 1) == 0x0B):
+                return False
+            if b != 0x90:
+                return True
+            pos += 1
+        return True
+
+    def note_guards(self, insn: Insn) -> None:
+        """Track, for every guard, the last non-padding instruction ending at or before it."""
+        pad = _is_padding(insn)
+        for g in self.guards:
+            if insn.addr < g.addr < insn.end:
+                g.straddle = insn
+            elif insn.addr == g.addr:
+                g.starts = True
+            elif insn.end <= g.addr and not pad and (g.prev is None or insn.end > g.prev.end):
+                g.prev = insn
+
+    def check_slides(self) -> None:
+        for g in self.guards:
+            if g.straddle is not None:
+                self.report.add(g.fall_code, f"{g.what} starts inside {g.straddle.text!r} at "
+                                             f"{g.straddle.addr:#x}", g.addr)
+            elif not g.starts:
+                self.report.add(g.fall_code, f"{g.what} does not start at a listed instruction", g.addr)
+            prev = g.prev
+            g.window_lo = max(prev.end, g.zone_lo) if prev is not None else g.zone_lo
+            if prev is not None and not _is_terminator(prev) and self.slides(prev.end, g.addr):
+                self.report.add(g.fall_code, f"{prev.text!r} at {prev.addr:#x} can fall through "
+                                             f"{'padding ' if prev.end < g.addr else ''}into {g.what}", g.addr)
+        for src, dst in zip(self.zone_src, self.zone_dst):
+            for g in self.guards:
+                if g.window_lo <= dst < g.addr and not g.owns(src):
+                    self.report.add(g.edge_code, f"code at {src:#x} reaches {dst:#x}, padding that slides "
+                                                 f"into {g.what}", src)
+
+    def note_zone_ref(self, insn: Insn, target: int) -> None:
+        if any(g.zone_lo <= target < g.addr for g in self.guards):
+            self.zone_src.append(insn.addr)
+            self.zone_dst.append(target)
 
     # -- gate read forms -----------------------------------------------------
     def gate_load(self, insn: Insn) -> Optional[str]:
@@ -1805,16 +2070,11 @@ class GatedAudit:
         for caller, (lo, hi) in self.callers.items():
             if lo <= insn.addr < hi:
                 self.caller_insns[caller][insn.addr] = insn
-        if insn.addr in self.gated_starts:
-            prev = self.last_real.get(section)
-            if prev is not None and not _is_terminator(prev):
-                self.report.add("gated-fallthrough",
-                                f"{prev.text!r} at {prev.addr:#x} can fall through into gated "
-                                f"{self.gated_starts[insn.addr]!r}", insn.addr)
-        if not _is_padding(insn):
-            self.last_real[section] = insn
+        if section in self.code_names:
+            self.note_guards(insn)
         for pos, target, width in self.references(insn):
             self.check_reference(insn, pos, target, width)
+            self.note_zone_ref(insn, target)
 
     @staticmethod
     def references(insn: Insn) -> List[Tuple[Optional[int], int, int]]:
@@ -1899,6 +2159,12 @@ class GatedAudit:
             self.report.add("role-gate-unsupported",
                             f"role-gate caller {caller!r} uses an unsupported instruction: {insn.text}", insn.addr)
             return []
+        if kind == "unknown":
+            # The dataflow only models the allowlisted instructions; anything else fails closed.
+            self.report.add("role-gate-caller-unknown-instruction",
+                            f"role-gate caller {caller!r} uses an instruction outside the verifier's "
+                            f"allowlist: {insn.text}", insn.addr)
+            return []
         target = insn.target
         if kind == "jmp":
             assert target is not None
@@ -1968,6 +2234,7 @@ class GatedAudit:
 
     def finish(self) -> None:
         gate = self.gate
+        self.check_slides()
         for off, values in sorted(self.ctx.reloc_values.items()):
             for value in values:
                 if value is None:
@@ -1984,6 +2251,11 @@ class GatedAudit:
                 if self.in_entry(value):
                     self.report.add("entry-section-reentered",
                                     f"relocated data slot points into {self.entry_sec.name}", off)
+                for g in self.guards:
+                    if g.window_lo <= value < g.addr:
+                        code = "gated-address-in-data" if g.edge_code == "gated-edge" else g.edge_code
+                        self.report.add(code, f"relocated data slot points into the padding before {g.what}",
+                                        off)
                 for caller, (lo, hi) in self.callers.items():
                     if lo < value < hi:
                         self.report.add("role-gate-caller-entered-mid",
@@ -1998,8 +2270,7 @@ class GatedAudit:
 # --------------------------------------------------------------------------
 def required_sections(ctx: Context, opts: Options) -> List[Section]:
     if whole_binary(opts):
-        return [s for s in ctx.elf.sections
-                if s.flags & SHF_ALLOC and s.flags & SHF_EXECINSTR and s.size and s.type != SHT_NOBITS]
+        return [s for s in ctx.elf.sections if _is_code_section(s)]
     return [ctx.entry_section] if ctx.entry_section else []
 
 

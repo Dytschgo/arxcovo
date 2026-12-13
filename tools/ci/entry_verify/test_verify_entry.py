@@ -566,6 +566,8 @@ def gated_text(dispatch: str = "ok", rogue: str = None) -> Asm:
     elif dispatch == "two":
         (asm.load_rip(GATE).cmp_rax(1).jne(".Lnext").call("service_run").ret()
          .label(".Lnext").cmp_rax(2).jne(".Lout").call("stop_cleanup"))
+    elif dispatch == "unknown":
+        asm.load_rip(GATE).cmp_rax(1).jne(".Lout").cpuid().call("service_run")
     asm.label(".Lout")
     if dispatch != "fallthrough":
         asm.ret()
@@ -592,6 +594,8 @@ def gated_text(dispatch: str = "ok", rogue: str = None) -> Asm:
         asm.func("rogue").jmp(".Lgate_call")
     elif rogue == "reenter":
         asm.func("rogue").jmp("_arx_entry")
+    elif rogue == "reenter_pad":
+        asm.func("rogue").jmp("_arx_entry", -1)  # the padding just before the entry section
     return asm
 
 
@@ -655,6 +659,10 @@ class ReservedPathReachability(Base):
     def test_fallthrough_into_gated_function_fails(self):
         self.assertCodes(self.audit("fallthrough"), "gated-fallthrough")
 
+    def test_unknown_instruction_in_caller_fails_closed(self):
+        # cpuid is outside the allowlist; the caller dataflow must not treat it as benign.
+        self.assertCodes(self.audit("unknown"), "role-gate-caller-unknown-instruction")
+
     def test_unapproved_edges_fail(self):
         for rogue in ("call", "jmp", "lea", "mid"):
             with self.subTest(rogue=rogue):
@@ -699,6 +707,197 @@ class ReservedPathReachability(Base):
         self.assertBadArguments(s, gated_symbols=("service_run", "app_main"), allow_gate_write_symbol=GATE,
                                 role_gates={"service_run": rg,
                                             "app_main": ve.RoleGate("app_main", "role_gate", 1)})
+
+
+def split_gated_text(tail: str = "xor", nops: int = 0, gap: int = 0, fill: int = 0x90,
+                     rogue: bool = False) -> Asm:
+    """``role_gate`` in ``.text`` and ``service_run`` in ``.text.svc`` right after it.
+
+    ``tail`` is the last instruction of ``role_gate``: ``xor`` falls off its end,
+    ``ret`` does not. ``nops`` listed ``nop`` instructions follow it in ``.text``;
+    ``gap`` raw ``fill`` bytes sit between the two sections, outside both.
+    """
+    asm = Asm().func("_start").call("role_gate").mov_edi(0).mov_eax(231).syscall().hlt()
+    asm.func("role_gate").load_rip(GATE).cmp_rax(1).jne(".Lout").call("service_run").label(".Lout")
+    asm.xor_eax() if tail == "xor" else asm.ret()
+    for _ in range(nops):
+        asm.nop()
+    asm.section(".text.svc", gap, fill).func("service_run").xor_eax().ret()
+    if rogue:
+        asm.func("rogue").jmp("service_run", -1).ret()  # into the padding that slides into service_run
+    return asm
+
+
+def prelude_entry(tail: str = "xor", nops: int = 0, gap: int = 0, fill: int = 0x90) -> Asm:
+    """``.text.pre`` code directly below ``.text.arx_entry``, then the gated entry."""
+    asm = Asm(".text.pre").func("pre_fn").xor_eax()
+    if tail == "ret":
+        asm.ret()
+    for _ in range(nops):
+        asm.nop()
+    return asm.section(".text.arx_entry", gap, fill).extend(gated_entry(1))
+
+
+class CrossSectionFallthrough(Base):
+    """Fallthrough is checked by virtual address across every executable section."""
+
+    OPTS = ReservedPathReachability.OPTS
+
+    def gated(self, **kw) -> ve.Report:
+        return run(spec(gated_entry(1), split_gated_text(**kw)), **self.OPTS)
+
+    def entry(self, rogue: str = None, **kw) -> ve.Report:
+        return run(spec(prelude_entry(**kw), gated_text(rogue=rogue)), **self.OPTS)
+
+    def test_fallthrough_split_across_two_contiguous_sections_fails(self):
+        # Astra R2: the per-section tracker saw no predecessor in .text.svc.
+        report = self.gated()
+        self.assertCodes(report, "gated-fallthrough")
+        self.assertTrue(any("xor" in v.detail for v in report.violations if v.code == "gated-fallthrough"))
+
+    def test_fallthrough_through_nop_padding_across_sections_fails(self):
+        for name, kw in {"listed nops": dict(nops=3), "raw nop gap": dict(gap=5),
+                         "nops and raw gap": dict(nops=2, gap=3),
+                         "raw zero gap": dict(gap=4, fill=0)}.items():
+            with self.subTest(name=name):
+                self.assertCodes(self.gated(**kw), "gated-fallthrough")
+
+    def test_trap_padding_stops_the_fallthrough(self):
+        for fill, gap in ((0xCC, 4), (0xF4, 1)):
+            with self.subTest(fill=fill):
+                self.assertPass(self.gated(gap=gap, fill=fill))
+
+    def test_ret_then_alignment_padding_across_sections_passes(self):
+        for name, kw in {"contiguous": dict(), "listed nops": dict(nops=3), "raw nop gap": dict(gap=5),
+                         "raw zero gap": dict(gap=4, fill=0), "both": dict(nops=2, gap=3)}.items():
+            with self.subTest(name=name):
+                self.assertPass(self.gated(tail="ret", **kw))
+
+    def test_branch_into_padding_before_gated_function_fails(self):
+        for name, kw in {"raw gap": dict(gap=4), "listed nops": dict(nops=4)}.items():
+            with self.subTest(name=name):
+                self.assertCodes(self.gated(tail="ret", rogue=True, **kw), "gated-edge")
+
+    def test_fallthrough_from_a_preceding_section_into_the_entry_fails(self):
+        for name, kw in {"contiguous": dict(), "listed nops": dict(nops=2), "raw nop gap": dict(gap=3)}.items():
+            with self.subTest(name=name):
+                self.assertCodes(self.entry(**kw), "entry-section-reentered")
+        self.assertPass(self.entry(tail="ret", gap=3))
+        self.assertPass(self.entry(tail="ret", nops=2))
+
+    def test_branch_into_padding_before_the_entry_fails(self):
+        self.assertCodes(self.entry(tail="ret", gap=3, rogue="reenter_pad"), "entry-section-reentered")
+
+
+class LoadCoverage(Base):
+    """Every byte of each audited range is uniquely, continuously mapped with the right flags."""
+
+    ENTRY_END = se.ENTRY_BASE + se.good_entry().layout(se.ENTRY_BASE, ".text.arx_entry")[2]
+    TEXT_END = se.TEXT_BASE + se.start_text().layout(se.TEXT_BASE, ".text")[2]
+    RX = ve.PF_R | ve.PF_X
+    ARX = se.RODATA_ADDR  # arx_check reads 8 bytes at arx_const
+
+    def test_second_load_overlapping_the_last_entry_byte_fails(self):
+        last = self.ENTRY_END - 1
+        report = run(spec(extra_loads=[(self.RX, last, last, 1, 1)]))
+        self.assertCodes(report, "entry-section-segment", "load-overlap")
+
+    def test_second_load_overlapping_the_last_code_section_byte_fails(self):
+        last = self.TEXT_END - 1
+        report = run(spec(extra_loads=[(self.RX, last, last, 1, 1)]), gated_symbols=("app_main",))
+        self.assertCodes(report, "section-mapping", "load-overlap")
+
+    def test_eight_byte_read_across_an_unmapped_two_byte_gap_fails(self):
+        # [0x800, 0x803) and [0x805, 0x808) are read-only; 0x803 and 0x804 are unmapped.
+        loads = [(ve.PF_R, 0, self.ARX + 3), (ve.PF_R, self.ARX + 5, 0x1000 - (self.ARX + 5))]
+        self.assertCodes(run(spec(r_loads=loads)), "rip-unmapped")
+
+    def test_read_spanning_a_writable_middle_segment_fails(self):
+        loads = [(ve.PF_R, 0, self.ARX + 3), (ve.PF_R | ve.PF_W, self.ARX + 3, 2),
+                 (ve.PF_R, self.ARX + 5, 0x1000 - (self.ARX + 5))]
+        self.assertCodes(run(spec(r_loads=loads)), "writable-access")
+
+    def test_read_spanning_contiguous_read_only_segments_passes(self):
+        loads = [(ve.PF_R, 0, self.ARX + 4), (ve.PF_R, self.ARX + 4, 0x1000 - (self.ARX + 4))]
+        self.assertPass(run(spec(r_loads=loads)))
+
+    def test_map_range_checks_every_byte(self):
+        segs = [ve.Segment(ve.PT_LOAD, ve.PF_R, 0, 0x100, 0x3, 0x3),
+                ve.Segment(ve.PT_LOAD, ve.PF_R, 0, 0x105, 0x3, 0x3),
+                ve.Segment(ve.PT_LOAD, ve.PF_R | ve.PF_X, 0, 0x200, 0x10, 0x20),
+                ve.Segment(ve.PT_LOAD, ve.PF_R | ve.PF_X, 0, 0x20F, 0x1, 0x1)]
+        elf = ve.Elf(b"", ve.ET_DYN, 0, segs, [], None, None)
+        gap = ve.map_range(elf, 0x100, 0x108)
+        self.assertTrue(gap.gap and not gap.overlap)
+        self.assertFalse(ve.map_range(elf, 0x100, 0x103).gap)
+        over = ve.map_range(elf, 0x208, 0x210)
+        self.assertTrue(over.overlap)
+        self.assertTrue(ve.map_range(elf, 0x210, 0x214).not_file_backed)
+        self.assertTrue(ve.map_range(elf, 0x200, 0x200).invalid)
+        self.assertTrue(ve.map_range(elf, (1 << 64) - 4, (1 << 64) + 4).invalid)
+        self.assertIn("two PT_LOAD segments map the same byte inside it",
+                      ve.range_problems(over, ve.PF_X, ve.PF_W, file_backed=True, single=False))
+        self.assertEqual(ve.range_problems(ve.map_range(elf, 0x200, 0x208), ve.PF_R | ve.PF_X, ve.PF_W,
+                                           file_backed=True, single=True), [])
+
+
+def patch_section(data: bytes, name: str, offset: int) -> bytes:
+    """Return ``data`` with section ``name``'s ``sh_offset`` set to ``offset``."""
+    elf = ve.parse_elf(data)
+    (index,) = [s.index for s in elf.sections if s.name == name]
+    (e_shoff,) = struct.unpack_from("<Q", data, 40)
+    out = bytearray(data)
+    struct.pack_into("<Q", out, e_shoff + index * 64 + 24, offset)
+    return bytes(out)
+
+
+class RelocationViews(Base):
+    """The dynamic tables and the SHF_ALLOC relocation sections hold the same extents and slots."""
+
+    TWO = dict(extra_relocs=[("mutable", ve.R_X86_64_RELATIVE, "_start")])
+
+    def test_zero_dt_relasz_against_a_full_rela_dyn_fails(self):
+        # Astra R2: this audited ok=True and counted one relocation.
+        report = run(spec(dyn_patch={ve.DT_RELASZ: 0}))
+        self.assertCodes(report, "reloc-view-mismatch")
+
+    def test_dynamic_table_missing_or_adding_a_slot_fails(self):
+        cases = {
+            "DT_RELASZ drops the second entry": dict(dyn_patch={ve.DT_RELASZ: 24}, **self.TWO),
+            "DT_RELA starts at the second entry": dict(dyn_patch={ve.DT_RELA: se.RELA_ADDR + 24,
+                                                                  ve.DT_RELASZ: 24}, **self.TWO),
+            "DT_RELASZ covers an extra entry": dict(dyn_patch={ve.DT_RELASZ: 48}),
+            "no .rela.dyn section header": dict(omit_sections=(".rela.dyn",)),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name=name):
+                self.assertCodes(run(spec(**kw)), "reloc-view-mismatch")
+
+    def test_rel_and_relr_extents_must_match_their_sections(self):
+        cases = {
+            "DT_RELSZ 0": dict(rel_target="app_main", dyn_patch={ve.DT_RELSZ: 0}),
+            "DT_RELRSZ 0": dict(relr_target="_start", dyn_patch={ve.DT_RELRSZ: 0}),
+            "no .rel.dyn": dict(rel_target="app_main", omit_sections=(".rel.dyn",)),
+            "no .relr.dyn": dict(relr_target="_start", omit_sections=(".relr.dyn",)),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name=name):
+                self.assertCodes(run(spec(**kw)), "reloc-view-mismatch")
+
+    def test_same_extent_with_different_slots_fails(self):
+        # .rela.dyn keeps the dynamic table's address and size, but its sh_offset
+        # points at another record, so the section view names a different slot.
+        data, listing = se.build(spec())
+        decoy = bytearray(data)
+        struct.pack_into("<QQq", decoy, se.STALE_ADDR, se.DATA_SYMBOLS["mutable"][0], ve.R_X86_64_RELATIVE,
+                         se.ENTRY_BASE)
+        report = ve.audit(patch_section(bytes(decoy), ".rela.dyn", se.STALE_ADDR), listing, ve.Options())
+        self.assertCodes(report, "reloc-view-mismatch")
+
+    def test_matching_views_pass(self):
+        self.assertPass(run(spec()))
+        self.assertPass(run(spec(**self.TWO)))
+        self.assertPass(run(spec(relr_target="_start", rel_target="app_main")))
 
 
 class ListingIntegrity(Base):

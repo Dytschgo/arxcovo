@@ -27,12 +27,23 @@ def _disp(d: int) -> str:
 class Asm:
     """Fixed-size instruction encoder with labels (rel32 branches only)."""
 
-    def __init__(self) -> None:
+    def __init__(self, first_section: Optional[str] = None) -> None:
         self.items: List[tuple] = []
+        self.first_section = first_section
 
     # structure ------------------------------------------------------------
     def func(self, name: str) -> "Asm":
         self.items.append(("func", name))
+        return self
+
+    def section(self, name: str, gap: int = 0, fill: int = 0x90) -> "Asm":
+        """End the current section here, emit ``gap`` raw ``fill`` bytes outside every
+        section (and outside the listing), then start section ``name``."""
+        self.items.append(("section", name, gap, fill))
+        return self
+
+    def extend(self, other: "Asm") -> "Asm":
+        self.items += other.items
         return self
 
     def label(self, name: str) -> "Asm":
@@ -183,37 +194,53 @@ class Asm:
         return self._rip(b"\x48\x83\x3d", label, f"cmpq   ${imm8:#x},{{rip}}", bytes([imm8]))
 
     # assembly -------------------------------------------------------------
-    def layout(self, base: int) -> Tuple[Dict[str, int], Dict[str, Tuple[int, int]], int]:
+    def layout(self, base: int, first: str) -> Tuple[Dict[str, int], Dict[str, Tuple[int, int]], int,
+                                                     List[Tuple[str, int, int]]]:
+        """``(labels, sized functions, total size, [(section, start, end)])``."""
         labels: Dict[str, int] = {}
         funcs: List[Tuple[str, int]] = []
+        sections: List[Tuple[str, int, int]] = []
+        cur, cur_start = first, base
         addr = base
         for item in self.items:
             if item[0] in ("func", "label"):
                 labels[item[1]] = addr
                 if item[0] == "func":
                     funcs.append((item[1], addr))
+            elif item[0] == "section":
+                sections.append((cur, cur_start, addr))
+                addr += item[2]
+                cur, cur_start = item[1], addr
             else:
                 addr += item[1]
+        sections.append((cur, cur_start, addr))
         sized = {}
         for i, (name, start) in enumerate(funcs):
             end = funcs[i + 1][1] if i + 1 < len(funcs) else addr
+            end = min([end] + [e for _n, s, e in sections if s <= start < e])  # stop at the section end
             sized[name] = (start, end - start)
-        return labels, sized, addr - base
+        return labels, sized, addr - base, sections
 
-    def emit(self, base: int, syms: Dict[str, int]) -> Tuple[bytes, List[str]]:
+    def emit(self, base: int, syms: Dict[str, int]) -> Tuple[bytes, List[List[str]]]:
+        """``(image bytes including raw gaps, listing lines per section)``."""
         out = bytearray()
-        lines: List[str] = []
+        lines: List[List[str]] = [[]]
         addr = base
         for item in self.items:
             if item[0] == "func":
-                lines.append(f"{addr:016x} <{item[1]}>:")
+                lines[-1].append(f"{addr:016x} <{item[1]}>:")
                 continue
             if item[0] == "label":
+                continue
+            if item[0] == "section":
+                out += bytes([item[3]]) * item[2]
+                addr += item[2]
+                lines.append([])
                 continue
             raw, text = item[2](addr, syms)
             assert len(raw) == item[1], (text, len(raw), item[1])
             hexbytes = " ".join(f"{b:02x}" for b in raw)
-            lines.append(f"{addr:8x}:\t{hexbytes:<47} \t{text}")
+            lines[-1].append(f"{addr:8x}:\t{hexbytes:<47} \t{text}")
             out += raw
             addr += len(raw)
         return bytes(out), lines
@@ -247,6 +274,11 @@ class Spec:
     dyn_patch: Dict[int, Optional[int]] = dataclasses.field(default_factory=dict)  # None drops the tag
     text_seg_flags: Optional[int] = None      # put .text in its own PT_LOAD with these flags
     decoy_entry: bool = False                 # entry sh_offset points at an unmapped copy
+    # (flags, vaddr, size) PT_LOADs that replace the read-only [0, 0x1000) one; offset == vaddr.
+    r_loads: Optional[List[Tuple[int, int, int]]] = None
+    # (flags, offset, vaddr, filesz, memsz) PT_LOADs appended after the default ones.
+    extra_loads: List[Tuple[int, int, int, int, int]] = dataclasses.field(default_factory=list)
+    omit_sections: Tuple[str, ...] = ()       # section headers left out of the image
 
 
 R_BASE, ENTRY_BASE, TEXT_BASE, RW_BASE = 0x0, 0x1000, 0x1800, 0x2000
@@ -279,9 +311,11 @@ def _data_section(addr: int) -> str:
 
 def build(spec: Spec) -> Tuple[bytes, List[str]]:
     """Return ``(elf_bytes, listing_lines)`` for ``spec``."""
-    e_labels, e_funcs, e_size = spec.entry.layout(ENTRY_BASE)
-    t_labels, t_funcs, t_size = spec.text.layout(TEXT_BASE)
+    e_labels, e_funcs, e_size, e_secs = spec.entry.layout(ENTRY_BASE, spec.entry.first_section
+                                                          or spec.entry_section)
+    t_labels, t_funcs, t_size, t_secs = spec.text.layout(TEXT_BASE, spec.text.first_section or ".text")
     assert e_size <= TEXT_BASE - ENTRY_BASE and t_size <= RW_BASE - TEXT_BASE
+    assert not spec.decoy_entry or len(e_secs) == 1
     syms: Dict[str, int] = {name: addr for name, (addr, _s) in DATA_SYMBOLS.items()}
     syms.update(e_labels)
     syms.update(t_labels)
@@ -365,7 +399,8 @@ def build(spec: Spec) -> Tuple[bytes, List[str]]:
     phdrs: List[Tuple[int, int, int, int, int, int]] = []  # type, flags, off, vaddr, filesz, memsz
     if spec.interp:
         phdrs.append((ve.PT_INTERP, ve.PF_R, INTERP_ADDR, INTERP_ADDR, 28, 28))
-    phdrs.append((ve.PT_LOAD, ve.PF_R, R_BASE, R_BASE, 0x1000, 0x1000))
+    for flags, vaddr, size in spec.r_loads or [(ve.PF_R, R_BASE, 0x1000)]:
+        phdrs.append((ve.PT_LOAD, flags, vaddr, vaddr, size, size))
     rx = ve.PF_R | ve.PF_X | (ve.PF_W if spec.wx_segment else 0)
     if spec.text_seg_flags is None:
         phdrs.append((ve.PT_LOAD, rx, ENTRY_BASE, ENTRY_BASE, 0x1000, 0x1000))
@@ -373,6 +408,8 @@ def build(spec: Spec) -> Tuple[bytes, List[str]]:
         phdrs.append((ve.PT_LOAD, rx, ENTRY_BASE, ENTRY_BASE, 0x800, 0x800))
         phdrs.append((ve.PT_LOAD, spec.text_seg_flags, TEXT_BASE, TEXT_BASE, 0x800, 0x800))
     phdrs.append((ve.PT_LOAD, ve.PF_R | ve.PF_W, RW_BASE, RW_BASE, 0x1000, 0x1000))
+    for flags, off, vaddr, filesz, memsz in spec.extra_loads:
+        phdrs.append((ve.PT_LOAD, flags, off, vaddr, filesz, memsz))
     if spec.dynamic:
         phdrs.append((ve.PT_DYNAMIC, ve.PF_R | ve.PF_W, DYNAMIC_ADDR, DYNAMIC_ADDR, len(dynamic),
                       len(dynamic)))
@@ -402,6 +439,8 @@ def build(spec: Spec) -> Tuple[bytes, List[str]]:
 
     def add(name: str, stype: int, flags: int, addr: int, off: int, size: int, link: int = 0,
             entsize: int = 0) -> None:
+        if name in spec.omit_sections:
+            return
         index[name] = len(sections)
         sections.append((name_off(name), stype, flags, addr, off, size, link, entsize))
 
@@ -426,9 +465,16 @@ def build(spec: Spec) -> Tuple[bytes, List[str]]:
         tail += entry_code
         while len(tail) % 8:
             tail.append(0)
-    add(spec.entry_section, ve.SHT_PROGBITS, entry_flags, ENTRY_BASE, entry_off, len(entry_code))
-    if text_code:
-        add(".text", ve.SHT_PROGBITS, AX, TEXT_BASE, TEXT_BASE, len(text_code))
+    code_secs: List[Tuple[int, int, str]] = []  # (start, end, name) of every emitted code section
+    for name, start, end in e_secs + t_secs:
+        if end > start:
+            is_entry = name == spec.entry_section
+            add(name, ve.SHT_PROGBITS, entry_flags if is_entry else AX, start,
+                entry_off if is_entry and spec.decoy_entry else start, end - start)
+            code_secs.append((start, end, name))
+
+    def code_shndx(addr: int) -> int:
+        return next(index[n] for s, e, n in code_secs if s <= addr < e)
     add(".data.rel.ro", ve.SHT_PROGBITS, WA, SLOT_ADDR, SLOT_ADDR, 24)
     if spec.ctor:
         add(".init_array", 14, WA, INIT_ARRAY_ADDR, INIT_ARRAY_ADDR, 8)
@@ -446,10 +492,8 @@ def build(spec: Spec) -> Tuple[bytes, List[str]]:
             strtab.extend(name.encode() + b"\0")
             symtab.extend(struct.pack("<IBBHQQ", off, (1 << 4) | stype, 0, shndx, value, size))
 
-        for name, (addr, size) in e_funcs.items():
-            sym(name, addr, size, ve.STT_FUNC, index[spec.entry_section])
-        for name, (addr, size) in t_funcs.items():
-            sym(name, addr, size, ve.STT_FUNC, index[".text"])
+        for name, (addr, size) in {**e_funcs, **t_funcs}.items():
+            sym(name, addr, size, ve.STT_FUNC, code_shndx(addr))
         for name, (addr, size) in DATA_SYMBOLS.items():
             sec = _data_section(addr)
             if sec in index:
@@ -477,10 +521,10 @@ def build(spec: Spec) -> Tuple[bytes, List[str]]:
     struct.pack_into("<HHIQQQIHHHHHH", image, 16, spec.e_type, ve.EM_X86_64, 1, e_entry, phoff,
                      shoff, 0, 64, 56, len(phdrs), 64, len(sections), shstrndx)
 
-    listing = ["", "fixture:     file format elf64-x86-64", "", "",
-               f"Disassembly of section {spec.entry_section}:", ""] + entry_lines
-    if text_lines:
-        listing += ["", "Disassembly of section .text:", ""] + text_lines
+    listing = ["", "fixture:     file format elf64-x86-64", ""]
+    for (name, start, end), lines in zip(e_secs + t_secs, entry_lines + text_lines):
+        if end > start:
+            listing += ["", f"Disassembly of section {name}:", ""] + lines
     return bytes(image), listing
 
 
