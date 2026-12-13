@@ -5,12 +5,17 @@
 
 use super::super::super::guest_exec_uapi;
 use super::{Missing, Observation};
+use crate::unix_ffi::storage;
 use rustix::{
-    fs::{self, Dir, Mode, OFlags, ResolveFlags},
+    fs::{self, Dir, Mode, OFlags},
     process::{Pid, getegid, geteuid, getgid, getpid, getppid, getuid},
     thread::{gettid, no_new_privs},
 };
-use std::{fs::File, io::Read, os::fd::OwnedFd};
+use std::{
+    fs::File,
+    io::Read,
+    os::fd::{AsFd, OwnedFd},
+};
 
 const MAX_THREADS: usize = 64;
 const MAX_STATUS: usize = 32 * 1024;
@@ -61,7 +66,7 @@ impl Profile {
         )
     }
 
-    fn verify(self, tasks: &OwnedFd, tids: &[i32], filters: u32) -> Observation<()> {
+    fn verify(self, tasks: &ProcDir, tids: &[i32], filters: u32) -> Observation<()> {
         require(getppid() == Some(Pid::INIT) && no_new_privs()?)?;
         for &tid in tids {
             let text = status(tasks, tid)?;
@@ -71,8 +76,76 @@ impl Profile {
     }
 }
 
-fn status(tasks: &OwnedFd, tid: i32) -> Observation<String> {
-    let fd = beneath(tasks, format!("{tid}/status"), OFlags::RDONLY)?;
+// RestrictSUIDSGID denies openat2. Walk one component per held directory,
+// with no link following and no descent or read across a mount (including
+// a bind of the same procfs). The harness establishes trust in /proc itself.
+const READ: OFlags = OFlags::RDONLY
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::NOCTTY);
+const DIRECTORY: OFlags = READ.union(OFlags::DIRECTORY);
+const REQUIRED: u32 = libc::STATX_TYPE | libc::STATX_MNT_ID_UNIQUE;
+
+fn mount_id(stat: &fs::Statx, kind: u32) -> Observation<u64> {
+    require(
+        stat.stx_mask & REQUIRED == REQUIRED
+            && stat.stx_mask & libc::STATX_MNT_ID == 0
+            && stat.stx_mnt_id != 0
+            && u32::from(stat.stx_mode) & libc::S_IFMT == kind,
+    )?;
+    Ok(stat.stx_mnt_id)
+}
+
+fn inspect(fd: &OwnedFd, kind: u32) -> Observation<u64> {
+    let stat = storage::statx(fd.as_fd(), REQUIRED).map_err(|_| Missing)?;
+    mount_id(&stat, kind)
+}
+
+fn task_id(name: &str) -> Observation<i32> {
+    let id = name.parse::<i32>().map_err(|_| Missing)?;
+    require(id > 1 && name == id.to_string())?;
+    Ok(id)
+}
+
+struct ProcDir {
+    fd: OwnedFd,
+    mount: u64,
+}
+
+impl ProcDir {
+    fn root() -> Observation<Self> {
+        let fd = fs::open("/proc", DIRECTORY, Mode::empty())?;
+        require(fs::fstatfs(&fd)?.f_type == fs::PROC_SUPER_MAGIC)?;
+        let mount = inspect(&fd, libc::S_IFDIR)?;
+        Ok(Self { fd, mount })
+    }
+
+    fn directory(&self, name: &str) -> Observation<Self> {
+        if name != "task" {
+            task_id(name)?;
+        }
+        let fd = fs::openat(&self.fd, name, DIRECTORY, Mode::empty())?;
+        require(inspect(&fd, libc::S_IFDIR)? == self.mount)?;
+        Ok(Self {
+            fd,
+            mount: self.mount,
+        })
+    }
+
+    fn tasks(&self, pid: i32) -> Observation<Self> {
+        self.directory(&pid.to_string())?.directory("task")
+    }
+
+    fn status_file(&self) -> Observation<OwnedFd> {
+        let fd = fs::openat(&self.fd, "status", READ, Mode::empty())?;
+        require(inspect(&fd, libc::S_IFREG)? == self.mount)?;
+        Ok(fd)
+    }
+}
+
+fn status(tasks: &ProcDir, tid: i32) -> Observation<String> {
+    let fd = tasks.directory(&tid.to_string())?.status_file()?;
     let mut text = String::new();
     File::from(fd)
         .take(u64::try_from(MAX_STATUS + 1).map_err(|_| Missing)?)
@@ -92,27 +165,16 @@ fn inherited(text: &str) -> Observation<u32> {
     Ok(count)
 }
 
-fn beneath(dir: &OwnedFd, path: String, flags: OFlags) -> Observation<OwnedFd> {
-    Ok(fs::openat2(
-        dir,
-        path,
-        flags | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-    )?)
-}
-
-fn roster(tasks: &OwnedFd) -> Observation<Vec<i32>> {
+fn roster(tasks: &ProcDir) -> Observation<Vec<i32>> {
     let mut ids = Vec::new();
-    for entry in Dir::read_from(tasks)? {
+    for entry in Dir::read_from(&tasks.fd)? {
         let entry = entry?;
         let name = entry.file_name().to_str().map_err(|_| Missing)?;
         if matches!(name, "." | "..") {
             continue;
         }
-        let tid = name.parse::<i32>().map_err(|_| Missing)?;
-        require(tid > 1 && ids.len() < MAX_THREADS)?;
-        ids.push(tid);
+        require(ids.len() < MAX_THREADS)?;
+        ids.push(task_id(name)?);
     }
     ids.sort_unstable();
     require(ids.windows(2).all(|pair| pair[0] != pair[1]))?;
@@ -130,14 +192,8 @@ pub fn lock() -> Observation<()> {
         uid: getuid().as_raw(),
         gid: getgid().as_raw(),
     };
-    let directory = OFlags::RDONLY | OFlags::DIRECTORY;
-    let procfs = fs::open(
-        "/proc",
-        directory | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-        Mode::empty(),
-    )?;
-    require(fs::fstatfs(&procfs)?.f_type == fs::PROC_SUPER_MAGIC)?;
-    let tasks = beneath(&procfs, format!("{}/task", profile.pid), directory)?;
+    let procfs = ProcDir::root()?;
+    let tasks = procfs.tasks(profile.pid)?;
     let tids = roster(&tasks)?;
     let filters = inherited(&status(&tasks, profile.pid)?)?;
     profile.verify(&tasks, &tids, filters)?;
@@ -148,6 +204,87 @@ pub fn lock() -> Observation<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_canonical_task_ids_are_components() {
+        assert_eq!(task_id("42").unwrap(), 42);
+        for name in [
+            "",
+            ".",
+            "..",
+            "0",
+            "1",
+            "-2",
+            "+2",
+            "02",
+            "2 ",
+            "2\0",
+            "2147483648",
+            "/2",
+            "2/3",
+            "2/status",
+            "../2",
+            "self",
+            "thread-self",
+            "task",
+            "status",
+        ] {
+            assert!(task_id(name).is_err());
+        }
+    }
+
+    #[test]
+    fn require_unambiguous_unique_mount_and_held_type() {
+        let root = ProcDir::root().unwrap();
+        let mut stat = storage::statx(root.fd.as_fd(), REQUIRED).unwrap();
+        assert_eq!(mount_id(&stat, libc::S_IFDIR).unwrap(), root.mount);
+        assert!(mount_id(&stat, libc::S_IFREG).is_err());
+        for mask in [
+            libc::STATX_TYPE,
+            libc::STATX_MNT_ID_UNIQUE,
+            libc::STATX_TYPE | libc::STATX_MNT_ID,
+            REQUIRED | libc::STATX_MNT_ID,
+        ] {
+            stat.stx_mask = mask;
+            assert!(mount_id(&stat, libc::S_IFDIR).is_err());
+        }
+        stat.stx_mask = REQUIRED;
+        stat.stx_mnt_id = 0;
+        assert!(mount_id(&stat, libc::S_IFDIR).is_err());
+    }
+
+    #[test]
+    fn refuse_links_wrong_types_and_other_mounts_before_use() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path();
+        std::fs::create_dir(path.join("42")).unwrap();
+        std::fs::write(path.join("status"), b"fixture").unwrap();
+        symlink("42", path.join("43")).unwrap();
+        symlink("../status", path.join("42/status")).unwrap();
+        std::fs::create_dir(path.join("44")).unwrap();
+        std::fs::create_dir(path.join("44/status")).unwrap();
+
+        // Only exercise descriptor checks here. Never treat this as procfs
+        // or read fixture contents through the guard.
+        let fd = fs::open(path, DIRECTORY, Mode::empty()).unwrap();
+        let mount = inspect(&fd, libc::S_IFDIR).unwrap();
+        let mut dir = ProcDir { fd, mount };
+        let thread = dir.directory("42").unwrap();
+        drop(dir.status_file().unwrap());
+        assert!(dir.directory("43").is_err());
+        assert!(thread.status_file().is_err());
+        assert!(dir.directory("44").unwrap().status_file().is_err());
+        for name in [".", "..", "42/.", "42/../42", "042", "status"] {
+            assert!(dir.directory(name).is_err());
+        }
+        // Same device, inode and file type as the successful opens above.
+        // A different mount ID alone must reject a same-fs bind.
+        dir.mount = if mount == 1 { 2 } else { 1 };
+        assert!(dir.directory("42").is_err());
+        assert!(dir.status_file().is_err());
+    }
 
     const PROFILE: Profile = Profile {
         pid: 42,
@@ -292,7 +429,7 @@ mod tests {
     // Keep ordinary host observations separate from the sealed fixture.
     // No host status is rewritten or passed off as PID 1 launch evidence.
     fn check_host_tasks(
-        tasks: &OwnedFd,
+        tasks: &ProcDir,
         tids: &[i32],
         worker: i32,
         leader: &str,
@@ -339,28 +476,35 @@ mod tests {
         require(roster(tasks).is_ok_and(|ids| ids == tids)).map_err(|_| "roster")
     }
 
+    fn original_task_open(procfs: &ProcDir, pid: i32) -> rustix::io::Result<OwnedFd> {
+        use rustix::fs::ResolveFlags;
+
+        fs::openat2(
+            &procfs.fd,
+            format!("{pid}/task"),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )
+    }
+
     // Calibrate the exact lookup before adding the denial. A host that
     // already blocks openat2 cannot establish this regression.
-    fn impose_openat2_denial(procfs: &OwnedFd, pid: i32, directory: OFlags) -> Result<(), String> {
-        let probe = || {
-            fs::openat2(
-                procfs,
-                format!("{pid}/task"),
-                directory | OFlags::CLOEXEC,
-                Mode::empty(),
-                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-            )
-        };
-        drop(probe().map_err(|_| "openat2 calibration")?);
+    fn impose_openat2_denial(procfs: &ProcDir, pid: i32) -> Result<(), String> {
+        drop(original_task_open(procfs, pid).map_err(|_| "openat2 calibration")?);
         guest_exec_uapi::deny_openat2_for_test().map_err(|_| "openat2 filter")?;
-        require(matches!(probe(), Err(rustix::io::Errno::NOSYS)))
-            .map_err(|_| "openat2 errno".into())
+        require(matches!(
+            original_task_open(procfs, pid),
+            Err(rustix::io::Errno::NOSYS)
+        ))
+        .map_err(|_| "openat2 errno".into())
     }
 
     #[derive(Clone, Copy)]
     enum ProcCase {
         TrackGuard,
         Openat2Denied,
+        TrackGuardDenied,
     }
 
     fn exercise_proc_guard(case: ProcCase) -> Result<(), String> {
@@ -384,29 +528,28 @@ mod tests {
             .map_err(|_| "worker spawn")?;
         let worker = started.recv().map_err(|_| "worker ready")?;
 
-        let directory = OFlags::RDONLY | OFlags::DIRECTORY;
-        let procfs = fs::open(
-            "/proc",
-            directory | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-        )
-        .map_err(|_| "proc open")?;
-        require(fs::fstatfs(&procfs).is_ok_and(|stat| stat.f_type == fs::PROC_SUPER_MAGIC))
-            .map_err(|_| "proc mount")?;
+        let procfs = ProcDir::root().map_err(|_| "proc mount")?;
         let pid = getpid().as_raw_pid();
-        if matches!(case, ProcCase::Openat2Denied) {
-            impose_openat2_denial(&procfs, pid, directory)?;
+        if matches!(case, ProcCase::Openat2Denied | ProcCase::TrackGuardDenied) {
+            impose_openat2_denial(&procfs, pid)?;
         }
-        let tasks = beneath(&procfs, format!("{pid}/task"), directory).map_err(|_| "task open")?;
         if matches!(case, ProcCase::Openat2Denied) {
-            return Err("unexpected task open success".into());
+            return Err(match original_task_open(&procfs, pid) {
+                Err(rustix::io::Errno::NOSYS) => "task open",
+                Err(_) => "unexpected task open errno",
+                Ok(_) => "unexpected task open success",
+            }
+            .into());
         }
+        let tasks = procfs.tasks(pid).map_err(|_| "task open")?;
         let tids = roster(&tasks).map_err(|_| "initial roster")?;
         require(tids.contains(&worker) && worker != gettid().as_raw_pid())
             .map_err(|_| "existing worker")?;
         let leader = status(&tasks, pid).map_err(|_| "leader status")?;
         let baseline = match field(&leader, "Seccomp_filters").map_err(|_| "host baseline")? {
             "0" => {
+                require(matches!(case, ProcCase::TrackGuard))
+                    .map_err(|_| "missing denial filter")?;
                 require(inherited(&leader).is_err()).map_err(|_| "unfiltered host accepted")?;
                 0
             }
@@ -429,6 +572,13 @@ mod tests {
         guest_exec_uapi::install().map_err(|_| "guard install")?;
         check_host_tasks(&tasks, &tids, worker, &leader, baseline, true)
             .map_err(|key| format!("after {key}"))?;
+        if matches!(case, ProcCase::TrackGuardDenied) {
+            require(matches!(
+                original_task_open(&procfs, pid),
+                Err(rustix::io::Errno::NOSYS)
+            ))
+            .map_err(|_| "after openat2 errno")?;
+        }
         let updated = pinned.replace("filters:\t3", "filters:\t4");
         PROFILE
             .check(&updated, 43, 2, sealed + 1)
@@ -450,6 +600,11 @@ mod tests {
         run_proc_child(ProcCase::TrackGuard);
     }
 
+    #[test]
+    fn real_proc_tracks_guard_under_openat2_enosys() {
+        run_proc_child(ProcCase::TrackGuardDenied);
+    }
+
     fn run_proc_child(case: ProcCase) {
         use std::{
             process::{self, Command, Stdio},
@@ -461,6 +616,7 @@ mod tests {
         let (test, complete) = match case {
             ProcCase::TrackGuard => ("real_proc_tracks_guard_on_every_existing_task", 86),
             ProcCase::Openat2Denied => ("restrict_suid_sgid_openat2_enosys_refuses_task_open", 87),
+            ProcCase::TrackGuardDenied => ("real_proc_tracks_guard_under_openat2_enosys", 88),
         };
         let (_, module) = module_path!().split_once("::").expect("test module");
         let name = format!("{module}::{test}");
@@ -470,7 +626,9 @@ mod tests {
             // Keep the original lookup as a negative control even if unit
             // policy changes. A later status failure is not this refusal.
             match (case, exercise_proc_guard(case)) {
-                (ProcCase::TrackGuard, Ok(())) => process::exit(complete),
+                (ProcCase::TrackGuard | ProcCase::TrackGuardDenied, Ok(())) => {
+                    process::exit(complete)
+                }
                 (ProcCase::Openat2Denied, Err(label)) if label == "task open" => {
                     process::exit(complete);
                 }
