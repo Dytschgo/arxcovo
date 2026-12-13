@@ -4,9 +4,12 @@ from email.errors import MessageDefect
 from email.message import Message
 from hashlib import sha256
 from http.client import HTTPResponse
+import json
 import os
 from pathlib import Path
+import shutil
 import socket
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -57,6 +60,89 @@ Windows NTFS VHDX setup elapsed: 1942 ms
 RUST_IGNORES = f"Windows nextest Rust ignores: 3 (sha256 {'a' * 64})\n"
 VHDX_REFS_LOG = VHDX_SELF_TEST + COVERAGE + VHDX_REFS + VHDX_SETUP + BOTH_PARTITIONS + JOB_END
 VHDX_NTFS_LOG = VHDX_SELF_TEST + COVERAGE + VHDX_REFS.replace("ReFS", "NTFS") + BOTH_PARTITIONS + JOB_END
+# run-windows-nextest.ps1 prints both shards' split, then this shard's coverage and the
+# ignore inventory, before the VHDX helper reports the volume-qualified scratch filesystem.
+SHARD_COVERAGE = (
+    "2026-12-02T03:04:14.8901234Z Windows nextest shard coverage: 1/2 (2231 scratch, 232 NTFS) + "
+    "2/2 (2232 scratch, 231 NTFS) = 4926 runnable tests, no overlaps\n"
+)
+VHDX_REFS_SKIP_LOG = (
+    VHDX_SELF_TEST + SHARD_COVERAGE + COVERAGE + RUST_IGNORES + VHDX_REFS + WARNING + SCRATCH_PARTITION + JOB_END
+)
+EMPTY_SHA256 = sha256(b"").hexdigest()
+RUN_WINDOWS_NEXTEST = ROOT / "tools/ci/run-windows-nextest.ps1"
+# Stub cargo for run-windows-nextest.ps1: four disjoint one-test slices, an unfiltered
+# listing carrying the requested ignored identities, and a failing scratch run that
+# stops the emitter before any evidence binding.
+EMITTER_DRIVER = r"""
+param([string]$Runner, [string]$Root)
+$ErrorActionPreference = 'Stop'
+# PowerShell names are case-insensitive and dynamically scoped: keep this distinct from
+# the runner's -IgnoredTests parameter, which cargo would otherwise see instead.
+$stubRustIgnores = @($env:ARX_TEST_RUST_IGNORES | ConvertFrom-Json)
+function cargo {
+    if ($args[1] -eq 'run') {
+        Set-Variable -Name LASTEXITCODE -Value 7 -Scope 1
+        return
+    }
+    $filter = $args.IndexOf('-E')
+    $partition = $args.IndexOf('--partition')
+    $slice = if ($filter -lt 0) { 'all' } else {
+        $volume = if ($args[$filter + 1].StartsWith('not (')) { 'scratch' } else { 'ntfs' }
+        "$($args[$partition + 1])|$volume"
+    }
+    $names = switch ($slice) {
+        'all' { 'a', 'b', 'c', 'd' }
+        'hash:1/2|scratch' { 'a' }
+        'hash:1/2|ntfs' { 'b' }
+        'hash:2/2|scratch' { 'c' }
+        'hash:2/2|ntfs' { 'd' }
+        default { throw "Unexpected slice $slice" }
+    }
+    $suites = @{}
+    foreach ($name in $names) {
+        $suites['arxd'] = $suites['arxd'] ?? @{ status = 'listed'; testcases = @{} }
+        $suites['arxd'].testcases[$name] = @{ ignored = $false; 'filter-match' = @{ status = 'matches' } }
+    }
+    if ($slice -eq 'all') {
+        foreach ($pair in $stubRustIgnores) {
+            $suites[$pair[0]] = $suites[$pair[0]] ?? @{ status = 'listed'; testcases = @{} }
+            $suites[$pair[0]].testcases[$pair[1]] = @{
+                ignored = $true; 'filter-match' = @{ status = 'mismatch'; reason = 'ignored' }
+            }
+        }
+    }
+    @{ 'rust-suites' = $suites } | ConvertTo-Json -Depth 8
+    Set-Variable -Name LASTEXITCODE -Value 0 -Scope 1
+}
+Push-Location -LiteralPath $Root
+try {
+    & $Runner -Shard 1 -GetNtfsTestTemp { $Root }
+} finally {
+    Pop-Location
+}
+exit $LASTEXITCODE
+"""
+
+
+def run_windows_nextest_emitter(ignored):
+    """Run the real emitter with stub cargo and return its Rust ignore inventory lines."""
+    with tempfile.TemporaryDirectory() as scratch:
+        driver = Path(scratch) / "drive-emitter.ps1"
+        driver.write_text(EMITTER_DRIVER, encoding="utf-8")
+        environment = os.environ | {
+            "RUNNER_TEMP": scratch, "WINDOWS_BUILD_DIGEST": "b" * 64,
+            "ARX_TEST_RUST_IGNORES": json.dumps([list(pair) for pair in ignored]),
+        }
+        result = subprocess.run(
+            [shutil.which("pwsh"), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-File", str(driver), str(RUN_WINDOWS_NEXTEST), scratch],
+            capture_output=True, text=True, encoding="utf-8", env=environment, timeout=120, check=False,
+        )
+    # Exit 7 is the stubbed scratch run, so the emitter passed its coverage guard first.
+    if result.returncode != 7:
+        raise AssertionError(f"emitter exited {result.returncode}: {result.stdout}{result.stderr}")
+    return [line for line in result.stdout.splitlines() if line.startswith("Windows nextest Rust ignores:")]
 JOB_LOG_URL = "https://api.github.com/repos/Dytschgo/arxcovo/actions/jobs/81/logs"
 STORAGE_URL = "https://productionresultssa4.blob.core.windows.net/log?sig=fixture-signature"
 REDIRECT_HEAD = b"HTTP/1.1 302 Found\r\nLocation: " + STORAGE_URL.encode() + b"\r\n"
@@ -128,6 +214,24 @@ class WindowsSkipTests(unittest.TestCase):
         self.assertEqual(windows_skip_report(NTFS_LOG), (0, "NTFS", None))
         self.assertEqual(windows_skip_report(VHDX_NTFS_LOG), (0, "NTFS", None))
         self.assertEqual(windows_skip_report(VHDX_REFS_LOG), (0, "ReFS", None))
+
+    def test_current_vhdx_refs_log_keeps_skip_warning_and_ignore_inventory(self):
+        self.assertEqual(windows_skip_report(VHDX_REFS_SKIP_LOG), (232, "ReFS", (3, "a" * 64)))
+        self.assertEqual(windows_skip_report(VHDX_REFS_SKIP_LOG.replace(RUST_IGNORES, "")), (232, "ReFS", None))
+        empty = VHDX_REFS_SKIP_LOG.replace(RUST_IGNORES, f"Windows nextest Rust ignores: 0 (sha256 {EMPTY_SHA256})\n")
+        self.assertEqual(windows_skip_report(empty), (232, "ReFS", (0, EMPTY_SHA256)))
+        for case, log in (
+            ("count disagrees with coverage", VHDX_REFS_SKIP_LOG.replace("skipping 232", "skipping 231")),
+            ("duplicate warning", VHDX_REFS_SKIP_LOG.replace(WARNING, WARNING * 2)),
+            ("warning before filesystem", VHDX_REFS_SKIP_LOG.replace(VHDX_REFS + WARNING, WARNING + VHDX_REFS)),
+            ("warning on NTFS volume", VHDX_REFS_SKIP_LOG.replace(VHDX_REFS, VHDX_REFS.replace("ReFS", "NTFS"))),
+            ("both partitions ran despite warning",
+             VHDX_REFS_SKIP_LOG.replace(SCRATCH_PARTITION, BOTH_PARTITIONS)),
+            ("scratch partition missing", VHDX_REFS_SKIP_LOG.replace(SCRATCH_SUMMARY, "")),
+            ("malformed volume", VHDX_REFS_SKIP_LOG.replace("205c101e-5d1e-43bb-9056-8b2667e5ffc1", "bad-guid")),
+        ):
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                windows_skip_report(log)
 
     def test_parser_reads_only_one_production_ignore_inventory(self):
         current = VHDX_REFS_LOG.replace(COVERAGE, COVERAGE + RUST_IGNORES)
@@ -522,6 +626,12 @@ with patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(),
                 ("same digest, different count", omitted, right.replace("ignores: 3", "ignores: 4"), (232, None)),
                 ("missing with omissions", omitted, VHDX_NTFS_LOG, (232, None)),
                 ("empty inventory", omitted.replace(RUST_IGNORES, empty), right.replace(RUST_IGNORES, empty), (232, 0)),
+                ("vhdx agree with omissions", VHDX_REFS_SKIP_LOG, right, (232, 3)),
+                ("vhdx different digest with omissions", VHDX_REFS_SKIP_LOG,
+                 right.replace("a" * 64, "b" * 64), (232, None)),
+                ("vhdx missing with omissions", VHDX_REFS_SKIP_LOG, VHDX_NTFS_LOG, (232, None)),
+                ("vhdx empty inventory", VHDX_REFS_SKIP_LOG.replace(RUST_IGNORES, empty),
+                 right.replace(RUST_IGNORES, empty), (232, 0)),
             ):
                 with self.subTest(case=case), patch("collect_ci.gh_job_log", side_effect=[first, second]):
                     result = windows_skip_observation(42, 1)
@@ -530,6 +640,19 @@ with patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(),
             with (patch("collect_ci.gh_job_log", side_effect=[left, incomplete]),
                   self.assertRaisesRegex(ValueError, "Missing completion summaries")):
                 windows_skip_observation(42, 1)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "run-windows-nextest.ps1 needs PowerShell 7")
+    def test_emitter_hashes_empty_input_for_zero_ignores_and_collector_reads_its_line(self):
+        empty = run_windows_nextest_emitter([])
+        self.assertEqual(empty, [f"Windows nextest Rust ignores: 0 (sha256 {EMPTY_SHA256})"])
+        self.assertEqual(windows_skip_report(VHDX_REFS_SKIP_LOG.replace(RUST_IGNORES, empty[0] + "\n")),
+                         (232, "ReFS", (0, EMPTY_SHA256)))
+        # Control: the same framing over two identities, sorted ordinally and joined without
+        # a trailing newline, so the zero case is the empty join rather than a special case.
+        ignored = [("arxd::integration", "fixture_child"), ("arxd", "z_ignored")]
+        rows = "\n".join(sorted(f"{suite}\t{test}" for suite, test in ignored)).encode()
+        self.assertEqual(run_windows_nextest_emitter(ignored),
+                         [f"Windows nextest Rust ignores: 2 (sha256 {sha256(rows).hexdigest()})"])
 
     def test_guard_rejects_one_extra_skip_and_accepts_zero(self):
         row = load_snapshot(ROOT / "metrics/baseline.json")[WINDOWS_SKIP_METRIC]
