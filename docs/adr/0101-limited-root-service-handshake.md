@@ -14,7 +14,13 @@ to recognize the enrolled read-only quota view. The owner also approved
 on 2026-12-12. On 2026-12-13 the owner approved
 [lookup identity option 1](#owner-decision-2026-12-13-d2-2-lookup-identity-option-1).
 The lookup service uses a dedicated static locked non-login system identity
-instead of a transient one. The owner rejected options 2 and 3.
+instead of a transient one. The owner rejected options 2 and 3. Also on 2026-12-13
+the owner approved the [Proof 3 entry grounding](#owner-decision-2026-12-13-d2-2-proof-3-entry-grounding-a1-and-b1):
+A1 (refuse post-stop when `MAINPID` or `MAINPIDFDID` is present), B1 (a bounded
+pre-relocation client of PID 1's `/run/systemd/private` D-Bus endpoint), the closed
+per-role environment allowlist pinned to `systemd v259.5`, and the minimal Proof 3
+scope for the static B1 attestor and actor re-entry `argv`. The owner rejected
+options A2, A3 and B2 of that decision.
 
 ## Decision
 
@@ -476,7 +482,9 @@ or authoritative facts for this invocation available during validation.
   against configured capacity independently of the returned count.
   Require each field exactly when applicable.
 - For post-stop reject start-only data. Match `SERVICE_RESULT` to the actual outcome
-  and check conditional main PID and pidfd identity against manager records. Require
+  and check conditional main PID and pidfd identity against manager records
+  ([decision A1](#owner-decision-2026-12-13-d2-2-proof-3-entry-grounding-a1-and-b1):
+  refuse whenever either is present on `systemd v259.5`). Require
   `EXIT_CODE` and `EXIT_STATUS` together exactly when a main exit was recorded.
   Match its class and decimal status or signal name.
 
@@ -486,6 +494,12 @@ or later confirmation cannot establish it. If a required fact cannot be establis
 refuse the invocation. Failure to ground any required case fails proof 3.
 Availability at entry remains unproven. A refused post-stop leaves cleanup incomplete
 and blocks the generation transition.
+
+**Resolved 2026-12-13.** The [Proof 3 entry grounding](#owner-decision-2026-12-13-d2-2-proof-3-entry-grounding-a1-and-b1)
+grounds all six required lifecycle cases on `systemd v259.5` from kernel facts and
+PID 1's `/run/systemd/private` D-Bus endpoint under decision B1. Under decision A1,
+`MAINPID` and `MAINPIDFDID` have no independent ground at entry, so their presence
+refuses. Whether entry obtains every fact in the pinned guest remains for Proof 3 to show.
 
 ##### Owner decision 2026-12-12 (D2-2 account lookup, option A)
 
@@ -663,6 +677,185 @@ needs its own independent review and offline replay/regression tests. Those test
 must include the inverted 30/30 offline pass for the static identity. Then run
 exactly **one** pre-approved Proof 2 run on the merged SHA. Any retry or wider
 change returns to the owner.
+
+##### Owner decision 2026-12-13 (D2-2 proof 3 entry grounding, A1 and B1)
+
+**Decision.** Dylan approved A1 and B1 on 2026-12-13. The owner also approved the closed
+per-role environment allowlist below, pinned to `systemd v259.5`, and the minimal
+Proof 3 scope for the static B1 attestor and actor re-entry `argv`. The owner rejected
+options A2, A3 and B2. A1, A2, A3, B1 and B2 label the options of this decision only.
+Elsewhere in this ADR, B1 still names the root actor launch attestor and B2 the service
+witness. Source lines below refer to stock `systemd v259.5` under `src/`. The guest
+keeps the pinned `systemd=259.5-0ubuntu3` package (`tools/ci/paired_nss/base_stage.lock:1`).
+
+**Decision A1 (post-stop `MAINPID` and `MAINPIDFDID`).** Fail closed. Role 2 (the
+direct `ExecStopPost` entry) refuses whenever `MAINPID` or `MAINPIDFDID` is present.
+PID 1 adds both while it still holds a main process (`core/service.c:1806–1813`).
+
+- `systemd v259.5` exposes PID 1's stored main pidfd ID over neither D-Bus nor
+  Varlink. Only the Varlink interface of `systemd >= 262` exposes it. Entry therefore
+  cannot ground `MAINPIDFDID` independently.
+- In all six required lifecycle cases, PID 1 clears the main process at its exit
+  (`core/service.c:4144–4145`) before it spawns the post-stop. Both keys are absent.
+  They appear only when the main process survives the `SIGKILL` timeout and PID 1
+  continues to `ExecStopPost` (`core/service.c:4599–4600`).
+- Option A2 (a kernel-only pidfd check) and option A3 (upgrading the guest to
+  `systemd >= 262`) are rejected.
+
+That rare unkillable-main timeout therefore refuses `ExecStopPost`. Cleanup stays
+incomplete and the generation transition stays blocked, as [option C](#owner-decision-2026-12-12-d2-2-environment-option-c)
+already requires for a refused post-stop.
+
+**Decision B1 (PID 1 IPC before relocation).** On `systemd v259.5`, a bounded client
+of PID 1's private D-Bus endpoint counts as bounded validation inside
+[first-instruction entry](#owner-decision-2026-12-12-d2-2-environment-option-c). The client:
+
+- connects to `/run/systemd/private` by raw syscalls and requires the peer to be
+  PID 1 with UID 0 by `SO_PEERCRED` and `SO_PEERPIDFD`;
+- uses SASL `EXTERNAL` with descriptor passing, and sends only fixed method calls
+  with fixed arguments;
+- applies strict wire and reply parsing with fixed size limits, and bounded monotonic
+  timeouts well within `TimeoutStartSec=30s` and `TimeoutStopSec=30s`;
+- executes no relocation, libc, allocator, TLS, constructor or Rust startup before
+  validation succeeds;
+- calls `exit_group` immediately on refusal or timeout, followed by `ud2`.
+
+**B1 evidence.**
+
+- On `v259.5`, only D-Bus exposes the service runtime data. That data is `Result`, the
+  `ExecMain*` record, `MainPID`, `NotifyAccess` and `FileDescriptorStoreMax`
+  (`core/dbus-service.c:331–376`). D-Bus also carries `InvocationID`
+  (`core/dbus-unit.c:992`). `v259.5` Varlink carries the invocation ID but no service
+  runtime data (`core/varlink-unit.c:307`).
+- PID 1 serves `/run/systemd/private` itself (`core/dbus.c:895–954`). The endpoint
+  does not depend on `dbus.service`, including at shutdown.
+- `bus_check_peercred` admits a peer with UID 0 and performs no capability check
+  (`shared/bus-util.c:236`, called at `core/dbus.c:658`).
+- PID 1 handles one event at a time. It commits the main PID and `start` state
+  (`core/service.c:2544–2578`), `Result` (`core/service.c:2224–2250`) and the main
+  exit record (`core/service.c:4144–4145`) before it can serve a query from the child.
+  The exit record survives a manager reload (`core/service.c:3364–3377`).
+- Option B2 (Varlink on `systemd >= 262`) is rejected.
+
+**Refusal status.** Every entry refusal calls `exit_group(3)` and has no other effect.
+Status 3 is already in `RestartPreventExitStatus=2 3 4 5 7 10`
+(`packaging/linux/arxd.service:13`). PID 1 therefore does not restart a refused
+Role 1 invocation, and the unit needs no change. PID 1 tests restart prevention against
+the main exit status only (`core/service.c:2043`). A refused Role 2 does not affect
+it. The supervisor observes a refused Role 3 or Role 4 through the original birth
+pidfd and fails the launch.
+
+**Roles.** Only the exact `argv` selects a role. Environment data never selects
+one. In the table below, `<tag>` is the release's compiled unit ABI tag. For D2-1 it
+is `d2-1` (`crates/arxd/src/service/owner_cli.rs:388`). The D2-2 release bumps it under
+[unit ABI option A](#owner-decision-2026-12-11-unit-abi-option-a). Proof 3 exercises
+the candidate's compiled tag and does not change the installed unit.
+
+| Role | Image and caller | Exact `argv` | Environment |
+| --- | --- | --- | --- |
+| 1 | `arxd`, direct `ExecStart` from PID 1 | `/usr/local/libexec/arxcovo/arxd`, `service`, `run`, `--unit-abi=<tag>` | Per-key table below |
+| 2 | `arxd`, direct `ExecStopPost` from PID 1 | `/usr/local/libexec/arxcovo/arxd`, `service`, `stop-cleanup`, `--unit-abi=<tag>` | Per-key table below |
+| 3 | Static B1 attestor PIE, held-fd exec by the fixed service child | `arxcovo-b1`, `--unit-abi=<tag>` | Empty (`envp[0] == NULL`). Any entry refuses. |
+| 4 | Same release `arxd` re-entered as the owner-role actor, held-fd exec by Role 3 | `arxd`, `b1-actor`, `--unit-abi=<tag>` | Empty (`envp[0] == NULL`). Any entry refuses. |
+
+The parent constructs the Role 3 and Role 4 vectors afresh. For the D2-2 held-fd exec,
+the Role 4 `argv` replaces the fixed `linux-test-actor` `argv` in
+[B1 step 4](#b1-witness-the-final-actor-exec). `linux-test-actor` and
+`--linux-test-bootstrap` stay reserved for `service::linux_test_private_entry`
+(`crates/arxd/src/service/mod.rs:347`) and select no Proof 3 role. An `argv` that
+selects no role continues to ordinary unprivileged dispatch. That dispatch cannot
+reach the service, cleanup or actor paths. Near misses keep their existing refusals
+in the reserved service router (`crates/arxd/src/service/owner_cli.rs:398–419`).
+
+**Unit facts for Roles 1 and 2.** These facts come from `packaging/linux/arxd.service`.
+The unit sets `Type=notify`, `NotifyAccess=main`, `Delegate=memory pids`,
+`DelegateSubgroup=supervisor` and `RuntimeDirectory=arxcovo`. It has no `User=`,
+`Sockets=`, `FileDescriptorStoreMax=`, `PIDFile=`, `Environment=`, `EnvironmentFile=`,
+`PassEnvironment=`, `ExecSearchPath=`, `LogNamespace=`, `PAMName=`, `RootDirectory=`,
+TTY or watchdog setting. The standard-rights drop-in
+(`packaging/linux/50-arxcovo-standard-rights.conf`) adds `PrivateTmp=yes` for both `/tmp`
+and `/var/tmp`, so PID 1 sets no `TMPDIR` (`core/exec-invoke.c:2262–2272`).
+
+Roles 1 and 2 accept only the keys below, each at most once. Role 1 accepts at most
+nine entries and Role 2 at most eleven. Validation stops at the first unknown,
+duplicate, empty, malformed or excess entry. The main process runs in the
+`supervisor` subgroup and the post-stop in `.control` (`core/execute.c:428–433`).
+In the table, `<unit cgroup>` is the unit's cgroup path without that last component.
+
+| Key | Role(s) | Producer | Canonical bytes and bounds | Exact presence condition | Independent grounding at ELF entry |
+| --- | --- | --- | --- | --- | --- |
+| `INVOCATION_ID` | 1, 2 | `core/exec-invoke.c:2166–2171` | 32 lowercase hex characters | Always required | D-Bus `GetUnitByPIDFD` on `pidfd_open(getpid())` returns the pinned unit object and ID and a 16-byte invocation ID equal to the decoded value |
+| `NOTIFY_SOCKET` | 1 only | `core/exec-invoke.c:2253–2258` | Exactly `/run/systemd/notify` (`core/manager.c:1068`; no root directory, so no private path under `core/execute.c:349–363`) | Required in Role 1 because `NotifyAccess=main` admits the main process. Forbidden in Role 2, a control process (`core/service.c:1633–1645`). | Unit pin, D-Bus `NotifyAccess == "main"`, and an `lstat` of `/run/systemd/notify` showing a socket owned by 0:0 |
+| `USER` | 1, 2 | `core/exec-invoke.c:2111–2131` | Exactly `root` | Required: system unit with no `User=` and no `DynamicUser=` | `getuid() == 0`, `geteuid() == 0`, and D-Bus `User == ""` |
+| `RUNTIME_DIRECTORY` | 1, 2 | `core/exec-invoke.c:2186–2213` | Exactly `/run/arxcovo` | Required, because `RuntimeDirectory=arxcovo` is configured | Unit pin, D-Bus `RuntimeDirectory == ["arxcovo"]`, and an `lstat` of `/run/arxcovo` showing a non-symlink directory owned by 0:0 with mode `0755` |
+| `SYSTEMD_EXEC_PID` | 1, 2 | `core/exec-invoke.c:2225` | Canonical unsigned decimal, no sign or leading zero | Always required. There is no PID namespace, so the value is the real PID. | `getpid()` |
+| `JOURNAL_STREAM` | 1, 2 | `core/exec-invoke.c:2174–2177`, stored at `core/exec-invoke.c:610–615` | `<dev>:<ino>`, both canonical unsigned decimals | Present exactly when fd 2 or fd 1 is a journal stream. The value is fd 2's if fd 2 is connected, else fd 1's. | `fstat` of fd 2 and fd 1, plus `getpeername` showing an `AF_UNIX` stream peer at `/run/systemd/journal/stdout`. A missing key with a connected fd refuses. A present key with neither fd connected also refuses. |
+| `MEMORY_PRESSURE_WATCH` | 1, 2 | `core/exec-invoke.c:2229–2232`, path from `core/exec-invoke.c:5613–5646` | Exactly `/sys/fs/cgroup<unit cgroup>/memory.pressure` | Present exactly when the kernel supports PSI, PID 1 wants memory pressure (`core/cgroup.h:355–360`) and PID 1 adjusted the file's ownership. Required in the pinned guest. `/dev/null` refuses. | `/proc/self/cgroup` (removing the trailing `supervisor` or `.control`), D-Bus `ControlGroup`, `MemoryAccounting`, `MemoryPressureWatch` and `MemoryPressureThresholdUSec`, `/proc/pressure/memory`, and the existing `memory.pressure` file |
+| `MEMORY_PRESSURE_WRITE` | 1, 2 | `core/exec-invoke.c:2234–2251` | With the default threshold: exactly `c29tZSAyMDAwMDAgMjAwMDAwMAA=`, the base64 encoding of `some 200000 2000000` plus a NUL (`basic/psi-util.h:31–33`) | Present together with `MEMORY_PRESSURE_WATCH` only when that value is not `/dev/null` | The same facts as `MEMORY_PRESSURE_WATCH`, with D-Bus `MemoryPressureThresholdUSec` showing the default |
+| `PATH` | 1, 2 | Manager default environment (`core/manager.c:669`) | `default_PATH()` (`basic/path-util.c:1535–1558`) has three variants that depend on the `/usr/sbin` layout. Pin the one variant Proof 3 measures in the qualified guest. A split `/usr/sbin` gives `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin`. No empty, relative or duplicate segment. | Always required | D-Bus Manager `Environment` (`core/dbus-manager.c:2902`) is exactly `["PATH=<pinned>"]`. The unit `Environment`, `EnvironmentFiles` and `PassEnvironment` are empty. The value equals the release pin. |
+| `SERVICE_RESULT` | 2 only | `core/service.c:1878–1890` | One systemd service result token | Always required in Role 2. Forbidden in Role 1. | D-Bus `Result` equals the value |
+| `EXIT_CODE`, `EXIT_STATUS` | 2 only | `core/service.c:1892–1902` | `EXIT_CODE` is `exited`, `killed` or `dumped`. `EXIT_STATUS` is a canonical decimal after `exited`, otherwise a signal name without `SIG`. | Required together exactly when PID 1 recorded a main exit (main PID set and exit timestamp set). Both are absent otherwise. Forbidden in Role 1. | D-Bus `ExecMainPID > 0` and `ExecMainExitTimestampMonotonic > 0`, with `ExecMainCode` and `ExecMainStatus` matching the class and value. The record must belong to this activation and precede this post-stop. A record from an earlier activation refuses. |
+
+**Forbidden keys.** These keys must be absent, and entry verifies their absence:
+
+- socket activation and the descriptor store: `LISTEN_PID`, `LISTEN_FDS`, `LISTEN_FDNAMES`,
+  `LISTEN_PIDFDID` and `FDSTORE`. Entry checks the kernel fd inventory is exactly
+  `{0, 1, 2}` and D-Bus `FileDescriptorStoreMax == 0`. `LISTEN_PIDFDID` joins the
+  socket-activation allowlist only if a future ADR-approved unit revision adds `Sockets=`
+  or `FileDescriptorStoreMax > 0`;
+- `MAINPID` and `MAINPIDFDID` (decision A1);
+- `MANAGERPID`, `MANAGERPIDFDID`, `PIDFILE`, `WATCHDOG_*`, `TMPDIR`,
+  `CREDENTIALS_DIRECTORY` and `LOG_NAMESPACE`;
+- `REMOTE_ADDR`, `REMOTE_PORT`, `SO_COOKIE`, `MONITOR_*`, `TRIGGER_*` and
+  `DEBUG_INVOCATION`;
+- `LOGNAME`, `HOME` and `SHELL`. PID 1 omits all three for root without `User=`, `DynamicUser=` or
+  `PAMName=` (`core/execute.c:1895–1902`). Proof 3 confirms their absence in the guest;
+- `TERM`, `COLORTERM`, `NO_COLOR`, `LANG`, `LANGUAGE` and `LC_*`. PID 1 can import
+  locale settings into its environment (`core/manager.c:677`). The pinned guest has
+  none;
+- `CPU_PRESSURE_*` and `IO_PRESSURE_*`, added after `v259.5`;
+- `LD_*`, `NSS_*`, `GLIBC_TUNABLES`, and `SYSTEMD_*` other than `SYSTEMD_EXEC_PID`;
+- any unknown, duplicate, empty, malformed or over-limit entry.
+
+[Option C](#owner-decision-2026-12-12-d2-2-environment-option-c) still treats the
+manager environment as root-equivalent. The `PATH` and locale checks therefore establish
+consistency, not provenance. A root-level change to the manager environment refuses entry
+and blocks the transition.
+
+**Version pin.** The allowlist applies only to `systemd v259.5`. Later releases add
+keys, including CPU and IO pressure keys. Any systemd version change requires a fresh
+audit of every producer above and a new allowlist pin before entry accepts that version.
+
+**Proof 3 scope (bounded exception).** This decision authorizes only:
+
+- the pre-relocation entry validator in `arxd` for Roles 1, 2 and 4;
+- the minimal static B1 attestor PIE for Role 3;
+- the `verify_entry` ELF and machine-code verifier with four negative fixtures. The
+  fixtures place a relocation or constructor before validation, call libc, the allocator
+  or TLS before validation, add `PT_INTERP` or `DT_NEEDED`, and let a refusal branch
+  fall through to application code;
+- the Proof 3 lifecycle harness on the pinned `systemd 259.5` QEMU guest.
+
+**Unchanged.** This decision activates no live privilege. D2-1 stays at exactly `0xc1`
+and TEST stays closed. Keep S1, M1, the B2 service witness, all freezes, wire formats,
+`assets.launch_closure`, `tools/ci/paired_nss/base_stage.lock` and `BUDGET_NS = 780s`
+(`tools/ci/paired_nss/boots.py:56`) unchanged. Installed Linux host paths and LH-07
+and LH-08 remain **unverified on real hardware**.
+
+**Sequencing.** This amendment needs an independent security/ADR review from a model
+family other than its author's (Astra if available, otherwise Neon or Opus). It also
+needs an independent code/spec review. It must merge before any Proof 3 code PR. Then
+land three independently reviewed PRs in order:
+
+1. the `verify_entry` verifier and its negative fixtures in CI;
+2. the pre-relocation entry validator for `arxd`, the minimal static B1 attestor PIE
+   and the static build wiring;
+3. the Proof 3 lifecycle harness, which reuses the pinned `systemd 259.5` QEMU guest.
+
+The owner's standing auto-continue rule applies to Proof 3 live runs after this
+amendment merges. It allows at most three live runs. Each retry needs an exact cause
+proven offline, a fix inside this ADR, and an independent cross-family review. Anything
+beyond this ADR returns to the owner.
 
 ##### Owner decision 2026-12-11 (unit ABI, option A)
 
