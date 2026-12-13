@@ -30,10 +30,8 @@ else:
     import readback
 
 
-# Hosted measurement 49120159557, job 151099402430. These pins authorize
+# Hosted measurement 49142751889, job 151171235845. These pins authorize
 # only the test-linked live bundle. Never derive them from the current build.
-# ADR 0101 option 1 removed DynamicUser= from the reviewed lookup unit text;
-# only that unit pin changed. The executables still need hosted re-measurement.
 _ROLE_PINS = {
     "etc/systemd/system/arx-candidate.service":
         (632, "359a815247d05190cd611c6d7480660c1b0e5fb5f23e5cfc248fea3a4743bc12"),
@@ -44,9 +42,9 @@ _ROLE_PINS = {
     "etc/systemd/system/arx-observer.service":
         (566, "70e7bd2d26761742c91024df48ab9edf73bd2517208e75661148cafb8c9e3822"),
     "usr/libexec/arxcovo/candidate":
-        (255271840, "1248fabb4a5d0aa44a5f6de37fb7f22ddccdc97835f56e4550cb1db718557deb"),
+        (255487952, "9672b435ed9125441b877a4e15880ba88666126b3d2b941913d3629d626971dc"),
     "usr/libexec/arxcovo/gnu":
-        (259147936, "1882dede0338068651c7ee551124ed7e8413d62362022bac60db86477147a794"),
+        (259271760, "824450e241a347d19b9b76fb9518d7e2881c537e072c97ab34ec9c654e059944"),
 }
 
 
