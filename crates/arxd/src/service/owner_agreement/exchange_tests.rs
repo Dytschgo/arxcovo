@@ -906,6 +906,125 @@ fn replay_state_survives_failure_and_does_not_evict() {
     assert_eq!(run(&mut c), Err(Stop::Codec(codec::Error::Context)));
 }
 
+// Refusals that each land after burn() has recorded the challenge.
+const ABORTS: usize = 6;
+
+fn digest(i: usize) -> Digest {
+    let mut d = [0xa5; 32];
+    d[..8].copy_from_slice(&u64::try_from(i).unwrap().to_le_bytes());
+    d
+}
+
+fn abort_stop(role: Role, kind: usize) -> Stop {
+    match (role, kind) {
+        (Role::Candidate, 0) | (Role::Service, 1) => Stop::Lookup(lookup::Error::Unverified),
+        (Role::Candidate, 1) | (Role::Service, 2) => Stop::Lookup(lookup::Error::Unavailable),
+        (Role::Candidate, 2) | (Role::Service, 3) => Stop::Peer,
+        (Role::Candidate, 3) | (Role::Service, 4) => Stop::Manager,
+        (Role::Candidate, 4) | (Role::Service, 0 | 5) => Stop::Missing,
+        _ => Stop::Custody,
+    }
+}
+
+// One lookup carrying `challenge`, optionally with abort `kind` armed.
+// Returns the host script so callers can check whether dispatch was reached.
+fn attempt(l: &mut Lab, challenge: Digest, abort: Option<usize>) -> (Checked<()>, Script) {
+    let call = Call { challenge, ..CALL };
+    l.kernel.reset();
+    l.kernel.challenge = challenge;
+    l.kernel.incoming = match l.role {
+        Role::Candidate => reply(call, false),
+        Role::Service => codec::encode_request(call, 5).unwrap(),
+    };
+    let mut host = provider(false);
+    let mut evidence = Ok(Evidence::qualified());
+    match (l.role, abort) {
+        (_, None) => {}
+        (Role::Candidate, Some(0)) | (Role::Service, Some(1)) => evidence = Ok(Evidence::expired()),
+        (Role::Candidate, Some(1)) | (Role::Service, Some(2)) => host.fail = Some(1),
+        // The candidate's first live read and manager pair follow burn().
+        (Role::Candidate, Some(2)) => l.kernel.exit_at = l.kernel.live_reads + 1,
+        (Role::Candidate, Some(3)) => l.manager.restart_at = l.manager.n + 2,
+        (Role::Candidate, Some(4)) | (Role::Service, Some(5)) => l.kernel.tail = None,
+        (Role::Candidate, Some(_)) => l.custody.fault = Some((Step::Reopen, Fault::Protection)),
+        (Role::Service, Some(0)) => evidence = Err(Missing),
+        // The service's begin and packet use seven live reads and six manager
+        // observations before burn(). The next ones belong to end().
+        (Role::Service, Some(3)) => l.kernel.exit_at = l.kernel.live_reads + 8,
+        (Role::Service, Some(_)) => l.manager.restart_at = l.manager.n + 8,
+    }
+    let qualify = move |c: Call<'_>| {
+        assert!(c.challenge == challenge && c.deadline_ns == CALL.deadline_ns);
+        evidence
+    };
+    let result = match l.role {
+        Role::Candidate => l
+            .client_inner(BIND, 100, qualify, Some(&mut host))
+            .map(|_| ()),
+        Role::Service => l.scripted_serve(120, &mut host, qualify),
+    };
+    l.kernel.exit_at = 0;
+    l.manager.restart_at = usize::MAX;
+    l.custody.fault = None;
+    (result, host)
+}
+
+fn record_aborted(l: &mut Lab, index: usize) {
+    let challenge = digest(index);
+    let kind = index % ABORTS;
+    let before = l.challenges.len();
+    let (result, _) = attempt(l, challenge, Some(kind));
+    assert_eq!(result, Err(abort_stop(l.role, kind)), "abort {kind}");
+    assert!(
+        l.challenges.contains(&challenge),
+        "abort {kind} left no record"
+    );
+    assert_eq!(l.challenges.len(), before + 1);
+}
+
+#[test]
+fn aborted_lookups_keep_challenges_and_capacity_refuses_without_eviction() {
+    for role in ROLES {
+        let mut l = lab(role);
+        for index in 0..ABORTS {
+            record_aborted(&mut l, index);
+        }
+        let recorded = l.challenges.clone();
+        for index in 0..ABORTS {
+            let (result, host) = attempt(&mut l, digest(index), None);
+            assert_eq!(result, Err(Stop::Replay));
+            assert!(host.calls.is_empty() && l.kernel.sent.is_empty());
+            assert_eq!(l.challenges, recorded);
+        }
+
+        for index in ABORTS..CAP {
+            // Each service burn() follows a fresh cookie under the same CAP,
+            // so lookups alone would reach the cookie limit first. Record
+            // earlier challenges directly and fill the last slots by abort.
+            if role == Role::Service && index < CAP - ABORTS {
+                assert!(l.challenges.insert(digest(index)));
+            } else {
+                record_aborted(&mut l, index);
+            }
+        }
+        assert_eq!(l.challenges.len(), CAP);
+        assert!(recorded.is_subset(&l.challenges));
+        // Attribute the refusal below to the challenge ledger alone.
+        assert!(l.cookies.len() < CAP);
+        assert!(l.draining.is_empty());
+
+        let kept = l.challenges.clone();
+        for challenge in std::iter::once(digest(CAP)).chain(recorded.iter().copied()) {
+            let (result, host) = attempt(&mut l, challenge, None);
+            assert_eq!(result, Err(Stop::Capacity));
+            assert!(host.calls.is_empty() && l.kernel.sent.is_empty());
+            assert!(l.draining.is_empty());
+            assert_eq!(l.challenges, kept);
+        }
+        assert!(!l.challenges.contains(&digest(CAP)));
+    }
+}
+
 #[test]
 fn expiration_and_rollback_at_each_sample_and_no_deferred_extension() {
     for role in ROLES {
