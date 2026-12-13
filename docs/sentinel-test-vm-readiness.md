@@ -93,6 +93,22 @@ only when the approved Claude Code configuration and standalone stdio route
 are independently known. A running unit can still have owner command execution
 unavailable and TEST dispatch closed.
 
+**Service generation.** Match the daemon, unit and hardening drop-in to the
+same reviewed release manifest. Compare the complete start and post-stop
+commands separately. In the current [D2-1 unit](../packaging/linux/arxd.service),
+both use `/usr/local/libexec/arxcovo/arxd`. Their arguments are
+`service run --unit-abi=d2-1` and `service stop-cleanup --unit-abi=d2-1`.
+The legacy and D2-1 units share the same capability bound. A bare start,
+a stale cleanup command or a daemon from a different generation fails the
+comparison even when that bound matches.
+
+Record the on-disk match separately from the loaded commands. Use the
+reviewed service receipt for the latter. If an upgrade or rollback left
+cleanup pending, require evidence that cleanup stayed with its original
+generation or the transition was blocked. Leave an unobserved outcome
+unknown. [ADR 0101](adr/0101-limited-root-service-handshake.md) keeps TEST
+closed on D2-1 even when the ordinary service reports ready.
+
 Compare SHA-256 only for reviewed non-secret artifacts bounded by the candidate
 manifest, such as the installed binary, unit, drop-in, and pinned media. First
 verify the exact intended regular file and its parents locally. Skip symlinks,
@@ -336,6 +352,8 @@ package_inventory_match=unknown
 candidate_manifest_qualified=unknown
 unit_manager_state=unknown
 installed_artifacts_and_hardening_match=unknown
+on_disk_daemon_and_unit_generation_match=unknown
+loaded_start_and_post_stop_match=unknown
 standalone_owner_identity_and_socket_match=unknown
 local_client_route=unknown
 runtime_mount_and_ancestry=unknown

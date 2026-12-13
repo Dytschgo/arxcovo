@@ -1,3 +1,25 @@
+## Docs Batch 59 — main `f5295c99` (updated 2026-12-13)
+
+**The owner retained [ADR 0101’s paired live requirement](adr/0101-limited-root-service-handshake.md#paired-nss-proof).** The [boot A refusal](https://github.com/Dytschgo/arxcovo/actions/runs/49066438722/job/150929759332) remains unexplained. The 2026-12-13 decision allows one new paired run only after a specific mismatch is reproduced and its correction passes independent review. Stop after that run. Neither condition has been met. Proof 2 remains open, blocking proof 3 and D2-2. Installed LH-07/08 remain **unverified on real hardware**.
+
+### Ordinary Linux logins
+
+The fixed observer and dynamic lookup service use the same GNU executable and [bus client](../crates/arxd/src/service/owner_agreement/guest_manager_bus.rs). Both call the driver without requesting a service name. All four generated units matched their pins. All three services have the same bus dependencies. The pinned bus policies contain no rule distinguishing these two callers for the five discovery methods. Seven offline unit and account-image tests passed.
+
+| Host | Evidence | Scope |
+|---|---|---|
+| Sentinel | One native GNU test passed on a disposable copy of `4f0ef895`. Forward and reverse NSS lookups, primary group resolution, group enumeration and the login’s userdb lookup passed. Private scratch removal was verified. | The ordinary login connected to the existing system bus, authenticated and verified the bus and PID 1 identities. |
+| [Hosted Ubuntu](https://github.com/Dytschgo/arxcovo/actions/runs/49103117537/job/151045543766) | The SQLite build check passed. The job reported `BUS_DISCOVERY_PASS` and `HOST_NSS_PASS`. | The runner login exercised the same client and its own NSS records. The group check supplies the primary group and cannot independently verify supplementary membership. |
+
+Neither host used the guest’s dynamic identity. The guest daemon’s response and dynamic account resolution remain unknown. The conditional run remains unused.
+
+### Merged work
+
+Codex GPT-6.3-Astra high handled the documentation, comparison, implementation and coordination. Separate GPT-6.3-Astra high sessions reviewed each PR. Both merged trees matched the reviewed heads.
+
+- [#935](https://github.com/Dytschgo/arxcovo/pull/935) merged as `4f0ef895` with 16 checks passing. Batch 58 separates the [installed receipts](sentinel-test-vm-readiness.md#installed-acceptance-receipts) for first boot, restart and cleanup.
+- [#936](https://github.com/Dytschgo/arxcovo/pull/936) merged as `f5295c99` with 17 checks passing. The host comparison adds one test to a disposable source copy, leaving the guest inputs unchanged. Three local result-handling tests and ten role-build tests passed. The [first Ubuntu UI job](https://github.com/Dytschgo/arxcovo/actions/runs/49103117299/job/151045543711) passed 152 Node tests before the Microsoft package feed returned HTTP 403 during Playwright setup. The [targeted rerun](https://github.com/Dytschgo/arxcovo/actions/runs/49103117299/job/151050252813) on the same `bb677487` head and all three platform verifications passed.
+
 ## Docs Batch 58 — main `dd3def5f` (updated 2026-12-13)
 
 **Boot A received the complete challenge on #934.** The lookup service refused during system bus discovery. The candidate stopped waiting for the lookup socket before it could bind. There was no control result, binding transfer or boot B. [ADR 0101 proof 2](adr/0101-limited-root-service-handshake.md#paired-nss-proof) is on hold pending an owner decision on acceptance. Proof 3 and D2-2 remain blocked. Installed LH-07/08 remain **unverified on real hardware**.
