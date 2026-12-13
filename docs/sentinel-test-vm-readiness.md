@@ -369,17 +369,28 @@ check_exit_codes=unknown
 preflight_disposition=unknown
 ```
 
-LH-07 uses Claude Code to verify the admitted TEST tool set, then creates a
-fresh Ubuntu TEST VM through the installed local MCP route. The LH-07 receipt
-records the admitted TEST tool check outcome against the expected tool set,
-the create operation, exact build and input pins, the pinned QEMU process's
-KVM evidence, and fresh guest readiness for that VM's first boot. Tie the
-redacted receipt to the VM, operations and boot, and record the timing.
+## Installed acceptance receipts
 
-For LH-08, Claude Code observes that VM stopped and restarts the same VM
-through the installed local MCP route. Record the restart operation and a
-fresh readiness witness tied to the distinct boot of that VM. The separate
-cleanup receipt accounts for child release,
-TEST-owned allocations, durable claims closed or retained for recovery, and
-collision status. Retain anything with uncertain custody. Hosted fixtures and
-this initial preflight provide no LH-07 or LH-08 acceptance evidence.
+Use these records only during the separately authorized
+[installed journey](linux-hosts-plan.md#acceptance-record). Hosted paired NSS
+boots, an LH-06 preflight and a pause-only KVM check cannot establish LH-07
+or LH-08. Both remain **unverified on real hardware**.
+
+Keep the original VM, operation, process and boot identifiers in the private
+record. Compare them there and share only the outcomes below, UTC times,
+elapsed times, exit codes and non-sensitive build and input pins. Use
+`unknown` for missing evidence and `refuse` for a mismatch. Neither counts
+as a pass. Record the reviewed source commit and the installed build and
+input manifest digests with each receipt.
+
+| Receipt | What to check on Sentinel | What to record separately |
+| --- | --- | --- |
+| LH-07 first boot | Through the installed local MCP route in Claude Code, compare the admitted TEST tools with the expected set. Create a fresh Ubuntu TEST VM. Match the running QEMU process to the pinned executable and the create operation. | Tool-set match, create outcome, KVM use by that process, and fresh guest readiness tied to this VM and first boot. |
+| LH-08 restart | Through the same route, observe the LH-07 VM stopped before restarting it. Compare the restarted VM and boot with the first receipt. | Stopped observation, restart outcome, same VM, distinct boot, and fresh guest readiness for the restart operation. |
+| LH-08 cleanup | Account only for children, allocations and durable claims attributable to this TEST run. Preserve anything with uncertain custody. | Child release, disposition of TEST allocations, claims closed or retained for recovery, and collision status. |
+
+A QMP connection can establish transport while the guest is still unavailable.
+Leave guest readiness unknown without a response tied to the current boot.
+If the restart returns the first boot's response, record a freshness refusal
+even when the VM matches. Keep the cleanup receipt separate so a successful
+restart cannot hide an outstanding claim.
