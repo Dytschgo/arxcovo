@@ -29,7 +29,7 @@ def _service(role, binary, unit, service):
         "RestrictSUIDSGID=yes\n"
         "LimitCORE=0\n"
         "Restart=no\n"
-        "RuntimeMaxSec=100s\n"
+        "RuntimeMaxSec=160s\n"
         "TimeoutStopSec=1s\n"
         "StandardOutput=null\n"
         "StandardError=null\n"

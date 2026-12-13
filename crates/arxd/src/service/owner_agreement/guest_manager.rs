@@ -9,7 +9,7 @@ use super::{
     native_transport::{Monotonic, Pidfd},
 };
 use bus::Bus;
-pub use enroll::{discover, identify};
+pub use enroll::{Session, discover, identify};
 use wire::{Method, require};
 
 #[path = "guest_manager_bus.rs"]

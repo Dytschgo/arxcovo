@@ -32,15 +32,16 @@ else:
 
 # Hosted measurement 49142751889, job 151171235845. These pins authorize
 # only the test-linked live bundle. Never derive them from the current build.
+# The three .service pins are the reviewed RuntimeMaxSec=160s unit text.
 _ROLE_PINS = {
     "etc/systemd/system/arx-candidate.service":
-        (632, "359a815247d05190cd611c6d7480660c1b0e5fb5f23e5cfc248fea3a4743bc12"),
+        (632, "ded504e0c80dac656fdc4dc4499fb665d9ba613c47f40d7bb155b971d663c38b"),
     "etc/systemd/system/arx-candidate.socket":
         (80, "bfaad3599fe72e4c6774e9ba083ee29453c17446e46632ae86c9c1f4ed178f7c"),
     "etc/systemd/system/arx-lookup.service":
-        (592, "3a631cab47886139a9e52914dcf9ec4575bc3e86a5b55d5fddaa29633da0c8cf"),
+        (592, "73718400f19a88493764358e7851b006589708acacfcff3f1aa5397e496b17f3"),
     "etc/systemd/system/arx-observer.service":
-        (566, "70e7bd2d26761742c91024df48ab9edf73bd2517208e75661148cafb8c9e3822"),
+        (566, "376cf3ab690311811441dfe5afaed38eb9b850551ce0a947e2f4e2f073e83c6b"),
     "usr/libexec/arxcovo/candidate":
         (255487952, "9672b435ed9125441b877a4e15880ba88666126b3d2b941913d3629d626971dc"),
     "usr/libexec/arxcovo/gnu":

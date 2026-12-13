@@ -243,8 +243,8 @@ class Console(unittest.TestCase):
             (b"4/NOPERMISSION", "entry", "refused-0-5s"),
             (b"29/n/a", "mounts", "refused-5-30s"),
             (b"54/n/a", "packages", "refused-30-60s"),
-            (b"67/NOUSER", "candidate-hash", "refused-60-90s"),
-            (b"74/IOERR", "gnu-hash", "expired-90s-plus"),
+            (b"67/NOUSER", "candidate-hash", "refused-60-150s"),
+            (b"74/IOERR", "gnu-hash", "expired-150s-plus"),
             (b"99/n/a", "port", "unknown"),
         ):
             console = boots._Console()
@@ -271,7 +271,7 @@ class Console(unittest.TestCase):
                 console.feed(b"\n")
                 error = boots.BootError("A transport deadline", step="READY", events=console.events)
                 self.assertEqual(str(error), "A transport deadline step=READY console=serial,candidate-failed "
-                                 "candidate_gate=candidate-hash guest_clock=expired-90s-plus")
+                                 "candidate_gate=candidate-hash guest_clock=expired-150s-plus")
 
     def test_unrelated_exits_and_malformed_status_cannot_supply_candidate_gate(self):
         prefix = b"arx-candidate.service: Main process exited, code=exited, status="
@@ -376,15 +376,76 @@ class Console(unittest.TestCase):
 
     def test_setup_exits_foreign_units_and_invalid_ordinals_have_no_receipt(self):
         console = boots._Console()
-        for role, status in (("candidate", 101), ("candidate", 107), ("candidate", 120),
+        for role, status in (("candidate", 107), ("candidate", 120),
                              ("candidate", 126), ("candidate", 217), ("lookup", 102),
                              ("observer", 111), ("candidate", "0103"), ("other", 103)):
             console.feed(f"arx-{role}.service: Main process exited, code=exited, status={status}/n/a\n".encode())
         console.feed(b"arx-candidate.service: Main process exited, code=exited, status=103/n/a private\n")
-        console.feed(b"arx-candidate.service: Main process exited, code=killed, status=9/KILL\n")
+        console.feed(b"arx-candidate.service: Main process exited, code=killed, status=9/KILL private\n")
         message = str(boots.BootError("A transport deadline", step="challenge-echo", events=console.events))
-        for field in ("_stage=", "_gate=", "candidate_challenge", "private"):
+        for field in ("_stage=", "_gate=", "_signal=", "candidate_challenge", "private"):
             self.assertNotIn(field, message)
+
+    def test_killed_and_panicked_mains_map_to_fixed_labels_for_every_role(self):
+        cases = ((b"code=killed, status=9/KILL", "signal=kill"),
+                 (b"code=killed, status=15/TERM", "signal=term"),
+                 (b"code=killed, status=6/ABRT", "signal=abrt"),
+                 (b"code=killed, status=11/SEGV", "signal=other"),
+                 (b"code=killed, status=1/HUP", "signal=other"),
+                 (b"code=killed, status=64/n/a", "signal=other"),
+                 (b"code=exited, status=101/n/a", "stage=panic"))
+        for role in ("candidate", "lookup", "observer"):
+            for status, label in cases:
+                for step in ("READY", "challenge-echo", "EOF"):
+                    with self.subTest(role=role, status=status, step=step):
+                        console = boots._Console()
+                        line = (b"[  42.1] systemd[1]: arx-" + role.encode() + b".service: Main process exited, "
+                                + status + b"\r\r\n")
+                        console.feed(line[:-9])
+                        console.feed(line[-9:])
+                        self.assertFalse(console.events.intersection(boots._FAILURES))
+                        message = str(boots.BootError("A transport deadline", step=step,
+                                                      events=console.events))
+                        self.assertTrue(message.endswith(f" {role}_{label}"), message)
+                        # No claim about receipt, identity, gate or another role.
+                        for field in ("_challenge", "_uid_gid", "_gate=", "_clock", "_step"):
+                            self.assertNotIn(field, message)
+                        for other in {"candidate", "lookup", "observer"} - {role}:
+                            self.assertNotIn(other + "_", message)
+                        # No raw guest text or numbers escape the parser.
+                        for raw in ("42", "101", "KILL", "TERM", "ABRT", "SEGV", "HUP", "systemd["):
+                            self.assertNotIn(raw, message)
+                        for digit in "0123456789":
+                            self.assertNotIn(digit, message.split(" step=", 1)[1])
+
+    def test_invalid_killed_lines_and_conflicting_terminal_states_give_no_signal(self):
+        prefix = b"arx-observer.service: Main process exited, "
+        for line in (prefix + b"code=killed, status=65/n/a",
+                     prefix + b"code=killed, status=0/n/a",
+                     prefix + b"code=killed, status=09/KILL",
+                     prefix + b"code=killed, status=9",
+                     prefix + b"code=killed, status=9/kill",
+                     prefix + b"code=killed, status=9/KILL private",
+                     prefix + b"code=dumped, status=6/ABRT",
+                     b"other-" + prefix + b"code=killed, status=9/KILL",
+                     prefix.replace(b"observer", b"other") + b"code=killed, status=9/KILL"):
+            with self.subTest(line=line):
+                console = boots._Console()
+                console.feed(line + b"\n")
+                message = str(boots.BootError("A transport deadline", step="EOF", events=console.events))
+                for field in ("_signal=", "_stage=", "private"):
+                    self.assertNotIn(field, message)
+        # One terminal observation per role: a signal plus an exit, two
+        # signals, or a panic plus a stage leave that role without a hint.
+        for first, second in ((b"code=killed, status=9/KILL", b"code=exited, status=120/n/a"),
+                              (b"code=killed, status=9/KILL", b"code=killed, status=15/TERM"),
+                              (b"code=exited, status=101/n/a", b"code=exited, status=121/n/a")):
+            console = boots._Console()
+            console.feed(prefix + first + b"\n" + prefix + second + b"\n")
+            console.feed(b"arx-lookup.service: Main process exited, code=killed, status=15/TERM\n")
+            message = str(boots.BootError("A transport deadline", step="EOF", events=console.events))
+            self.assertNotIn("observer_", message)
+            self.assertIn(" lookup_signal=term", message)
 
     def test_overflow_discards_even_a_split_match_and_all_future_bytes(self):
         console = boots._Console()

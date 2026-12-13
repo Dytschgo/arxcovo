@@ -229,7 +229,7 @@ class Live(unittest.TestCase):
         with patch.object(os, "access", return_value=True):
             self.assertEqual(self.invoke(), 1)
         self.assertIn("accel=tcg,thread=single kvm_rw_access=yes", self.stdout.getvalue())
-        self.assertIn("candidate_gate=candidate-hash guest_clock=expired-90s-plus", self.stderr.getvalue())
+        self.assertIn("candidate_gate=candidate-hash guest_clock=expired-150s-plus", self.stderr.getvalue())
         self.assertNotIn("PASS", self.stdout.getvalue())
         self.assertTrue(self.closed)
 

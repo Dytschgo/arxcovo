@@ -23,15 +23,112 @@ pub(super) fn identify_on(
     let task = original.live(until)?;
     let main = profile.credentials(task)?;
     let (_, owner) = bus.identity(until)?;
-    let invocation = profile.invocation(&mut bus, &owner, original, until)?;
-    // Repeat on this authenticated stream. Never reconnect to complete an
-    // observation, including when a property or the second handle lookup fails.
+    sample(original, profile, &mut bus, &owner, task, main, until)
+}
+
+// Repeat on this authenticated stream. Never reconnect to complete an
+// observation, including when a property or the second handle lookup fails.
+fn sample(
+    original: &Pidfd,
+    profile: Profile,
+    bus: &mut Bus,
+    owner: &str,
+    task: Task,
+    main: Credentials,
+    until: Ns,
+) -> Observation<Id> {
+    let invocation = profile.invocation(bus, owner, original, until)?;
     for _ in 0..2 {
-        profile.confirm(&mut bus, &owner, original, main, invocation, until)?;
+        profile.confirm(bus, owner, original, main, invocation, until)?;
         require(original.live(until)? == task)?;
     }
     bus.quiet(until)?;
     Ok(invocation)
+}
+
+/// One authenticated system bus connection reused across identities by a
+/// single long-lived guest role. Only the SASL handshake, `Hello` and the
+/// driver identity checks are shared. Every identity repeats the owner check,
+/// the original pidfd lookup and both full property samples, and caches
+/// nothing between calls. Any refusal discards the bus for good: later calls
+/// fail without sending a byte, and nothing ever reconnects.
+pub struct Session {
+    bus: Option<Bus>,
+    bus_id: Id,
+    owner: String,
+}
+
+impl Session {
+    pub fn open(until: Ns) -> Observation<Self> {
+        Self::from_bus(Bus::open(until)?, None, until)
+    }
+
+    /// Require the bus and systemd owner already pinned for this boot.
+    pub fn connect(expected_bus_id: Id, expected_owner: &str, until: Ns) -> Observation<Self> {
+        Self::from_bus(
+            Bus::open(until)?,
+            Some((expected_bus_id, expected_owner)),
+            until,
+        )
+    }
+
+    pub(super) fn from_bus(
+        mut bus: Bus,
+        expected: Option<(Id, &str)>,
+        until: Ns,
+    ) -> Observation<Self> {
+        let (bus_id, owner) = bus.identity(until)?;
+        if let Some((id, name)) = expected {
+            require(bus_id == id && owner == name)?;
+        }
+        Ok(Self {
+            bus: Some(bus),
+            bus_id,
+            owner,
+        })
+    }
+
+    pub fn identity(&self) -> (Id, &str) {
+        (self.bus_id, &self.owner)
+    }
+
+    pub(super) fn closed(&self) -> bool {
+        self.bus.is_none()
+    }
+
+    pub fn identify(&mut self, original: &Pidfd, unit: &str, until: Ns) -> Observation<Id> {
+        // Take the bus first so that even a refused unit name ends the session.
+        let bus = self.bus.take().ok_or(Missing)?;
+        let profile = Profile::named(unit)?;
+        self.identify_on(bus, original, profile, until)
+    }
+
+    pub(super) fn identify_profile(
+        &mut self,
+        original: &Pidfd,
+        profile: Profile,
+        until: Ns,
+    ) -> Observation<Id> {
+        let bus = self.bus.take().ok_or(Missing)?;
+        self.identify_on(bus, original, profile, until)
+    }
+
+    // The bus is restored only after every check of this identity passed.
+    fn identify_on(
+        &mut self,
+        mut bus: Bus,
+        original: &Pidfd,
+        profile: Profile,
+        until: Ns,
+    ) -> Observation<Id> {
+        let task = original.live(until)?;
+        let main = profile.credentials(task)?;
+        bus.quiet(until)?;
+        require(bus.owner(until)? == self.owner)?;
+        let invocation = sample(original, profile, &mut bus, &self.owner, task, main, until)?;
+        self.bus = Some(bus);
+        Ok(invocation)
+    }
 }
 
 #[derive(Clone, Copy)]

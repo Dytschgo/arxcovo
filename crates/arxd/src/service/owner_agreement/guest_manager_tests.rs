@@ -486,19 +486,20 @@ fn each_static_lookup_unit_property_is_required_even_with_a_valid_invocation() {
     }
 }
 
-#[test]
-fn original_handle_and_live_state_are_both_required() {
+// This test process's own pidfs handle, or None where the kernel or the
+// credentials cannot provide one. Each unsupported path is refused first.
+fn live_original() -> Option<(Pidfd, super::super::Task, (OwnedFd, UnixStream))> {
     if geteuid().is_root() || getegid().is_root() {
         eprintln!("Manager peer contract needs ordinary credentials");
-        return;
+        return None;
     }
-    let (socket, _remote) = pair();
+    let (socket, remote) = pair();
     let fd = match uapi::peer_pidfd(&socket) {
         Ok(fd) => fd,
         Err(Errno::NOPROTOOPT | Errno::OPNOTSUPP | Errno::NOSYS) => {
             assert!(Pidfd::from_peer(&socket, deadline()).is_err());
             eprintln!("Manager peer contract refused without SO_PEERPIDFD");
-            return;
+            return None;
         }
         Err(e) => panic!("unexpected peer pidfd error {e}"),
     };
@@ -511,9 +512,17 @@ fn original_handle_and_live_state_are_both_required() {
     {
         assert!(original.live(deadline()).is_err());
         eprintln!("Manager peer contract refused without live pidfs identity");
-        return;
+        return None;
     }
     let task = original.live(deadline()).unwrap();
+    Some((original, task, (socket, remote)))
+}
+
+#[test]
+fn original_handle_and_live_state_are_both_required() {
+    let Some((original, task, _sockets)) = live_original() else {
+        return;
+    };
     assert!(super::identify(&original, "lookup.service", deadline()).is_err());
     for drift in [false, true] {
         let (client, mut server) = pair();
@@ -713,4 +722,236 @@ fn unsolicited_rights_fail_and_close_even_during_auth() {
     assert_eq!(status, Some(152)); // EXTERNAL sent but no accepted reply
     // EOF, not EAGAIN, proves the received writer wasn't left installed.
     assert_eq!(rustix::io::read(&reader, &mut [0]).unwrap(), 0);
+}
+
+// Where one persistent identity round departs from the valid exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    None,
+    LeadingOwner,
+    Property(usize, &'static str),
+    Handle(usize),
+    TrailingOwner(usize),
+}
+
+// One full identity on an already authenticated stream: owner, original
+// pidfd lookup, then two complete property samples each closed by the same
+// lookup and owner. Returns the next serial. Never a Hello or GetId.
+fn session_round(
+    server: &mut UnixStream,
+    mut serial: u32,
+    task: super::super::Task,
+    fault: Fault,
+) -> u32 {
+    let main = Credentials {
+        pid: task.pid,
+        uid: task.uids[0],
+        gid: task.gids[0],
+    };
+    let leading = fault == Fault::LeadingOwner;
+    owner(server, serial, if leading { ":1.8" } else { OWNER });
+    serial += 1;
+    if leading {
+        return serial;
+    }
+    pidfd_reply(server, serial, task.pidfs, [5; 16]);
+    serial += 1;
+    for pass in 0..2 {
+        let wrong = match fault {
+            Fault::Property(p, key) if p == pass => Some(key),
+            _ => None,
+        };
+        serial = properties(server, serial, main, wrong);
+        if wrong.is_some() {
+            return serial;
+        }
+        let restarted = fault == Fault::Handle(pass);
+        pidfd_reply(
+            server,
+            serial,
+            task.pidfs,
+            [if restarted { 6 } else { 5 }; 16],
+        );
+        serial += 1;
+        if restarted {
+            return serial;
+        }
+        let moved = fault == Fault::TrailingOwner(pass);
+        owner(server, serial, if moved { ":1.8" } else { OWNER });
+        serial += 1;
+        if moved {
+            return serial;
+        }
+    }
+    serial
+}
+
+fn open_session(client: OwnedFd, until: Ns) -> Session {
+    let bus = Bus::authenticate(client, until).unwrap();
+    let session = Session::from_bus(bus, Some((pins().bus_id, OWNER)), until).unwrap();
+    assert_eq!(session.identity(), (pins().bus_id, OWNER));
+    session
+}
+
+#[test]
+fn session_reuses_one_bus_and_repeats_every_identity_check() {
+    let Some((original, task, _sockets)) = live_original() else {
+        return;
+    };
+    let profile = enrolled().profile;
+    let (client, mut server) = pair();
+    let worker = thread::spawn(move || {
+        // A single SASL exchange, Hello and driver identity for the stream.
+        identify(&mut server, 1);
+        let mut serial = 7;
+        for _ in 0..3 {
+            let next = session_round(&mut server, serial, task, Fault::None);
+            // GetNameOwner, GetUnitByPIDFD, 2 x (16 Get, lookup, owner).
+            assert_eq!(next - serial, 2 + 2 * (16 + 2));
+            serial = next;
+        }
+        assert_eq!(server.read(&mut [0]).unwrap(), 0);
+    });
+    let until = deadline();
+    let mut session = open_session(client, until);
+    for _ in 0..3 {
+        assert_eq!(
+            session.identify_profile(&original, profile, until).unwrap(),
+            [5; 16]
+        );
+        assert!(!session.closed());
+    }
+    drop(session);
+    worker.join().unwrap();
+}
+
+#[test]
+fn session_caches_nothing_across_identities_and_closes_on_any_refusal() {
+    let Some((original, task, _sockets)) = live_original() else {
+        return;
+    };
+    let profile = enrolled().profile;
+    let mut faults = vec![
+        Fault::LeadingOwner,
+        Fault::Handle(0),
+        Fault::Handle(1),
+        Fault::TrailingOwner(0),
+        Fault::TrailingOwner(1),
+    ];
+    for pass in 0..2 {
+        for key in ["LoadState", "MainPID", "InvocationID", "User", "NRestarts"] {
+            faults.push(Fault::Property(pass, key));
+        }
+    }
+    for fault in faults {
+        let (client, mut server) = pair();
+        let worker = thread::spawn(move || {
+            identify(&mut server, 1);
+            let serial = session_round(&mut server, 7, task, Fault::None);
+            session_round(&mut server, serial, task, fault);
+            // The refusal closes the stream. Nothing follows the fault,
+            // including on the later call that must fail closed.
+            assert_eq!(server.read(&mut [0]).unwrap(), 0, "{fault:?}");
+        });
+        let until = deadline();
+        let mut session = open_session(client, until);
+        assert_eq!(
+            session.identify_profile(&original, profile, until).unwrap(),
+            [5; 16],
+            "{fault:?}"
+        );
+        assert!(
+            session.identify_profile(&original, profile, until).is_err(),
+            "{fault:?}"
+        );
+        assert!(session.closed(), "{fault:?}");
+        for _ in 0..2 {
+            assert!(session.identify_profile(&original, profile, until).is_err());
+            assert!(
+                session
+                    .identify(&original, "arx-lookup.service", until)
+                    .is_err()
+            );
+        }
+        worker.join().unwrap();
+        assert!(session.closed());
+    }
+}
+
+#[test]
+fn session_refuses_unsolicited_traffic_and_unknown_units_without_sending() {
+    let Some((original, task, _sockets)) = live_original() else {
+        return;
+    };
+    let profile = enrolled().profile;
+    let (client, mut server) = pair();
+    let (done, finished) = std::sync::mpsc::channel();
+    let (sent, stray) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        identify(&mut server, 1);
+        session_round(&mut server, 7, task, Fault::None);
+        // A stray frame between identities. The next call must refuse at
+        // its quiet check before writing its own GetNameOwner request.
+        finished.recv().unwrap();
+        server.write_all(b"l").unwrap();
+        sent.send(()).unwrap();
+        assert_eq!(server.read(&mut [0]).unwrap(), 0);
+    });
+    let until = deadline();
+    let mut session = open_session(client, until);
+    assert_eq!(
+        session.identify_profile(&original, profile, until).unwrap(),
+        [5; 16]
+    );
+    done.send(()).unwrap();
+    stray.recv().unwrap();
+    assert!(session.identify_profile(&original, profile, until).is_err());
+    assert!(session.closed());
+    worker.join().unwrap();
+
+    // A refused unit name also discards the session before any bus traffic.
+    let (client, mut server) = pair();
+    let worker = thread::spawn(move || {
+        identify(&mut server, 1);
+        assert_eq!(server.read(&mut [0]).unwrap(), 0);
+    });
+    let mut session = open_session(client, until);
+    assert!(
+        session
+            .identify(&original, "lookup.service", until)
+            .is_err()
+    );
+    assert!(session.closed());
+    assert!(session.identify_profile(&original, profile, until).is_err());
+    worker.join().unwrap();
+}
+
+#[test]
+fn session_requires_the_pinned_bus_and_systemd_owner() {
+    assert!(Session::open(0).is_err());
+    assert!(Session::connect(pins().bus_id, OWNER, 0).is_err());
+    let mut other = pins().bus_id;
+    other[0] ^= 1;
+    for (expected, pid, accepted) in [
+        (Some((pins().bus_id, OWNER)), 1, true),
+        (None, 1, true),
+        (Some((other, OWNER)), 1, false),
+        (Some((pins().bus_id, ":1.9")), 1, false),
+        (None, 2, false),
+    ] {
+        let (client, mut server) = pair();
+        let worker = thread::spawn(move || {
+            identify(&mut server, pid);
+            assert_eq!(server.read(&mut [0]).unwrap(), 0);
+        });
+        let until = deadline();
+        let bus = Bus::authenticate(client, until).unwrap();
+        let result = Session::from_bus(bus, expected, until);
+        assert_eq!(result.is_ok(), accepted, "{expected:?} {pid}");
+        if let Ok(session) = result {
+            assert_eq!(session.identity(), (pins().bus_id, OWNER));
+            assert!(!session.closed());
+        }
+        worker.join().unwrap();
+    }
 }

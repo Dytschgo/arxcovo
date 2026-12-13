@@ -253,8 +253,8 @@ _EVENTS = ("serial", *_MARKERS, *(f"{unit}-{state}" for unit in _UNITS for state
 _GATES = ("entry", "exec-guard", "bus-socket", "boot-id", "mounts", "handles", "accounts",
           "userdb", "packages", "units", "candidate-hash", "gnu-hash", "recheck",
           "bus-discovery", "manager", "port")
-_CLOCK = ("refused-0-5s", "refused-5-30s", "refused-30-60s", "refused-60-90s",
-          "expired-90s-plus", "unknown")
+_CLOCK = ("refused-0-5s", "refused-5-30s", "refused-30-60s", "refused-60-150s",
+          "expired-150s-plus", "unknown")
 _STAGES = (
     "challenge-read", "challenge-received", "wait-monitor", "wait-witness", "wait-lookup",
     "listen", "monitor", "peer", "bind", "revalidate", "preflight", "witness", "finish",
@@ -274,6 +274,10 @@ _BUS_STEPS = (
     "verify-pid-one", "get-connection-unix-user", "verify-root", "get-name-owner-recheck",
 )
 _BUS_ERRNOS = ("none", "access", "unavailable", "other")
+# Fixed labels for a main process that systemd reports as killed. No signal
+# number or name leaves the parser. Numbers outside 1..=64 give no hint.
+_SIGNALS = {9: "kill", 15: "term", 6: "abrt"}
+_SIGNAL_MAX = 64
 
 
 def _lookup_hints(hints):
@@ -320,6 +324,12 @@ def _role_hints(role):
         hints[status] = hint
     if role == "lookup":
         _lookup_hints(hints)
+    # Terminal states with no claim about receipt, identity or gate. libtest
+    # exits 101 on a panic. A signal can arrive at any point, including
+    # before entry or after READY, so neither is a startup refusal.
+    hints[101] = f"{role}_stage=panic"
+    for name in (*_SIGNALS.values(), "other"):
+        hints[f"signal-{name}"] = f"{role}_signal={name}"
     return hints
 
 
@@ -327,7 +337,15 @@ _ROLE_HINTS = {role: _role_hints(role) for role in ("candidate", "lookup", "obse
 _FAILURES = frozenset(_ROLE_HINTS["candidate"][code] for code in range(4, 100))
 # feed() consumes LF. A tty with ONLCR can turn systemd's CRLF into CR CR LF.
 _EXIT = re.compile(rb"(?:^|[ \t])arx-(candidate|lookup|observer)\.service: Main process exited, "
-                   rb"code=exited, status=([1-9][0-9]{0,2})/(?:n/a|[A-Z0-9_-]+)\r{0,2}$")
+                   rb"code=(exited|killed), status=([1-9][0-9]{0,2})/(?:n/a|[A-Z0-9_-]+)\r{0,2}$")
+
+
+def _exit_key(code, number):
+    if code == b"exited":
+        return number
+    if number <= _SIGNAL_MAX:
+        return "signal-" + _SIGNALS.get(number, "other")
+    return None
 
 
 class _Console:
@@ -369,7 +387,7 @@ class _Console:
         match = _EXIT.search(line)
         if match:
             role = match[1].decode("ascii")
-            hint = _ROLE_HINTS[role].get(int(match[2]))
+            hint = _ROLE_HINTS[role].get(_exit_key(match[2], int(match[3])))
             if hint is not None:
                 self.events.add(hint)
         for label, markers in _MARKERS.items():
