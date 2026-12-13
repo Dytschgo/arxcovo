@@ -1,0 +1,58 @@
+name: Linux host bus comparison
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/linux-host-bus.yml
+      - tools/ci/host_bus/**
+      - crates/arxd/src/service/owner_agreement/guest_manager*.rs
+
+permissions:
+  contents: read
+
+jobs:
+  host-bus:
+    if: >-
+      ${{ github.repository == 'Dytschgo/arxcovo' &&
+          github.event.repository.private == false &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository &&
+          github.run_attempt == 1 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.95.0
+      - name: Check output handling and compare the ordinary runner login
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$EUID" -ne 0
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -I -B -m unittest discover -s tools/ci/host_bus
+
+          # Add the host-only test in a private copy. The reviewed guest
+          # binaries, their inputs and the regular workspace stay untouched.
+          job=$(mktemp -d "$RUNNER_TEMP/host-bus.XXXXXXXX")
+          mkdir "$job/source" "$job/cargo" "$job/target"
+          git archive "$GITHUB_SHA" | tar -x -C "$job/source"
+          cd "$job/source"
+          { echo; cat tools/ci/host_bus/host.rs; } >> crates/arxd/src/service/owner_agreement/guest_manager_tests.rs
+          export CARGO_HOME="$job/cargo" CARGO_TARGET_DIR="$job/target" CARGO_PROFILE_DEV_DEBUG=0
+          target=x86_64-unknown-linux-gnu
+          check=(python3 -I -B scripts/check-bound-sqlite.py)
+          "${check[@]}" --check-loader-env
+          cargo fetch --locked --target "$target" --quiet
+          "${check[@]}" --check-loader-env
+          cargo metadata --offline --locked --format-version 1 --filter-platform "$target" > "$job/meta"
+          "${check[@]}" --check-loader-env
+          cargo test --locked --offline -p arxd --lib --no-run --target "$target" --message-format=json > "$job/messages"
+          "${check[@]}" --metadata "$job/meta" --build-messages "$job/messages"
+          timeout 45s python3 -I -B -S tools/ci/host_bus/compare.py "$job"

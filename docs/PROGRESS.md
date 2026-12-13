@@ -1,3 +1,66 @@
+## Docs Batch 59 — main `f5295c99` (updated 2026-12-13)
+
+**The owner retained [ADR 0101’s paired live requirement](adr/0101-limited-root-service-handshake.md#paired-nss-proof).** The [boot A refusal](https://github.com/Dytschgo/arxcovo/actions/runs/49066438722/job/150929759332) remains unexplained. The 2026-12-13 decision allows one new paired run only after a specific mismatch is reproduced and its correction passes independent review. Stop after that run. Neither condition has been met. Proof 2 remains open, blocking proof 3 and D2-2. Installed LH-07/08 remain **unverified on real hardware**.
+
+### Ordinary Linux logins
+
+The fixed observer and dynamic lookup service use the same GNU executable and [bus client](../crates/arxd/src/service/owner_agreement/guest_manager_bus.rs). Both call the driver without requesting a service name. All four generated units matched their pins. All three services have the same bus dependencies. The pinned bus policies contain no rule distinguishing these two callers for the five discovery methods. Seven offline unit and account-image tests passed.
+
+| Host | Evidence | Scope |
+|---|---|---|
+| Sentinel | One native GNU test passed on a disposable copy of `4f0ef895`. Forward and reverse NSS lookups, primary group resolution, group enumeration and the login’s userdb lookup passed. Private scratch removal was verified. | The ordinary login connected to the existing system bus, authenticated and verified the bus and PID 1 identities. |
+| [Hosted Ubuntu](https://github.com/Dytschgo/arxcovo/actions/runs/49103117537/job/151045543766) | The SQLite build check passed. The job reported `BUS_DISCOVERY_PASS` and `HOST_NSS_PASS`. | The runner login exercised the same client and its own NSS records. The group check supplies the primary group and cannot independently verify supplementary membership. |
+
+Neither host used the guest’s dynamic identity. The guest daemon’s response and dynamic account resolution remain unknown. The conditional run remains unused.
+
+### Merged work
+
+Codex GPT-6.3-Astra high handled the documentation, comparison, implementation and coordination. Separate GPT-6.3-Astra high sessions reviewed each PR. Both merged trees matched the reviewed heads.
+
+- [#935](https://github.com/Dytschgo/arxcovo/pull/935) merged as `4f0ef895` with 16 checks passing. Batch 58 separates the [installed receipts](sentinel-test-vm-readiness.md#installed-acceptance-receipts) for first boot, restart and cleanup.
+- [#936](https://github.com/Dytschgo/arxcovo/pull/936) merged as `f5295c99` with 17 checks passing. The host comparison adds one test to a disposable source copy, leaving the guest inputs unchanged. Three local result-handling tests and ten role-build tests passed. The [first Ubuntu UI job](https://github.com/Dytschgo/arxcovo/actions/runs/49103117299/job/151045543711) passed 152 Node tests before the Microsoft package feed returned HTTP 403 during Playwright setup. The [targeted rerun](https://github.com/Dytschgo/arxcovo/actions/runs/49103117299/job/151050252813) on the same `bb677487` head and all three platform verifications passed.
+
+## Docs Batch 58 — main `dd3def5f` (updated 2026-12-13)
+
+**Boot A received the complete challenge on #934.** The lookup service refused during system bus discovery. The candidate stopped waiting for the lookup socket before it could bind. There was no control result, binding transfer or boot B. [ADR 0101 proof 2](adr/0101-limited-root-service-handshake.md#paired-nss-proof) is on hold pending an owner decision on acceptance. Proof 3 and D2-2 remain blocked. Installed LH-07/08 remain **unverified on real hardware**.
+
+### Merged work in order
+
+Codex GPT-6.3-Astra high handled coordination, implementation and diagnosis. Separate GPT-6.3-Astra high sessions independently reviewed each change. All six PRs passed the three platform verifications and `agent-review`. The merged trees matched the reviewed heads.
+
+| PR | Merge | Result |
+|---|---|---|
+| [#929](https://github.com/Dytschgo/arxcovo/pull/929) | `c845ac31` | Recorded the host capability observation and the separate managed process requirements in Batch 57. |
+| [#930](https://github.com/Dytschgo/arxcovo/pull/930) | `8dc361ac` | Reproduced the old guard's task-directory refusal under the sealed profile's `openat2` denial. The original traversal succeeded before the denial. |
+| [#932](https://github.com/Dytschgo/arxcovo/pull/932) | `7f0f3c01` | Separated [nonroot path observations](sentinel-test-vm-readiness.md#installed-paths-before-lh-07) from the installed ACL and handshake evidence. |
+| [#931](https://github.com/Dytschgo/arxcovo/pull/931) | `e7be1948` | Verified that repeated pre-spawn refusals across reopens retain the V24 charge and last authenticated helper for the next sweep. [Ubuntu](https://github.com/Dytschgo/arxcovo/actions/runs/49044949099/job/150859961987) recorded 3,754 distinct passes and 46 skips. |
+| [#933](https://github.com/Dytschgo/arxcovo/pull/933) | `7ff9dc23` | Changed the test-only guard to open one component at a time from a held descriptor and check file type and unique mount identity. Preserved the original refusal as a negative control. |
+| [#934](https://github.com/Dytschgo/arxcovo/pull/934) | `dd3def5f` | Added per-role failure stages after startup and distinguished partial reads from receipt of a complete challenge. The protocol, units, TCG configuration and deadlines are unchanged. |
+
+### Guard and paired guest evidence
+
+The pinned [systemd restriction](https://github.com/systemd/systemd/blob/v259.5/src/shared/seccomp-util.c#L2276-L2292) makes `openat2` return `ENOSYS`. #930 reproduced the task-open failure before the fix. Sentinel passed all seven selected guard tests. [Ubuntu](https://github.com/Dytschgo/arxcovo/actions/runs/49042106490/job/150850727346) also passed the two sibling UAPI tests among 3,753 distinct passes and 46 skips. #926 reported only the enclosing guard, so its exact failing syscall remains unknown.
+
+On the initial #933 branch (`20762922`), Sentinel passed all 13 guard and UAPI tests in one nonroot invocation. The [final Ubuntu run](https://github.com/Dytschgo/arxcovo/actions/runs/49047934656/job/150869765283) passed all 13 and the V24 regression among 3,758 distinct passes, with 46 skips. Three repeated rows were identical apart from timestamps. The [first synchronized build](https://github.com/Dytschgo/arxcovo/actions/runs/49046459530/job/150864932076) and [repeat build](https://github.com/Dytschgo/arxcovo/actions/runs/49047934629/job/150869764470) matched on sizes and digests for both test executables and all four units.
+
+The [single paired run on merged #933](https://github.com/Dytschgo/arxcovo/actions/runs/49049308091/job/150874248570) finished building at 331.300 s and completed staging at 353.767 s. All six pins matched and all five inputs were sealed. Single-thread TCG ran under the existing 780 s host budget. The host accepted `READY` and sent the challenge. At 778.187 s it stopped at `challenge-echo`. The [guest](../crates/arxd/src/service/owner_agreement/guest_channel.rs) sends the echo only after successful control operations, final rendezvous and verification of the binding. The three service failure markers give no order. Guest receipt, the first refusal and any timing cause remain unknown for that run. No retry or proof credit.
+
+### Installed Linux dependencies
+
+The Sentinel sample on #915 showed a tmpfs runtime parent and Btrfs configuration and state parents. The installed directory and writer manifest were absent. Protected descendants and ACLs remain unknown. The nonroot evidence cannot authorize installation or TEST dispatch. The [installed acceptance receipts](sentinel-test-vm-readiness.md#installed-acceptance-receipts) separate first boot, restart and cleanup. Step 3c-2 still needs the attested service ledger and qualifier. Step 3c-3 still needs production storage admission and same-lease binding. [Step 3d](adr/0100-linux-test-v1-composition-and-userspace-producers.md#step-3d-actor-wire-contract-guestmediasource-and-guestproducers) needs both.
+
+### Diagnostic on merged #934
+
+Owner pre-approval via babysitter covered one diagnostic run on a fresh reviewed merge. The candidate records receipt after reading both the tag and nonce, before starting control. Each role can report its first refusal through a fixed exit status. A hard hang or forced termination can leave no status. No marker counts toward acceptance.
+
+The [initial measurement](https://github.com/Dytschgo/arxcovo/actions/runs/49064010984/job/150921977156) took 412.062 s. Four unit pins stayed identical. Only the two test executable pins changed. [Ubuntu](https://github.com/Dytschgo/arxcovo/actions/runs/49064011069/job/150921977808) passed all seven new cases among 3,765 distinct passes with 46 skips. The [inert input check](https://github.com/Dytschgo/arxcovo/actions/runs/49065201506/job/150925783515) passed 127 Python tests and staged the inputs in 17.719 s without launching a guest.
+
+The [repeat build](https://github.com/Dytschgo/arxcovo/actions/runs/49065201792/job/150925784396) on `47dca01a` reproduced all six sizes and SHA-256 digests in 409.979 s. [Final Ubuntu CI](https://github.com/Dytschgo/arxcovo/actions/runs/49065201533/job/150925784172) again recorded 3,765 distinct passes and 46 skips. All seven new tests passed. Rows 456, 2044 and 2055 repeated verbatim apart from timestamps.
+
+The [single diagnostic on merged #934](https://github.com/Dytschgo/arxcovo/actions/runs/49066438722/job/150929759332) finished building at 410.399 s. By 431.095 s it had verified all six pins and sealed five inputs. The host used single-thread TCG and reported no read/write access to KVM. At 778.220 s it timed out waiting for `challenge-echo`.
+
+The candidate reported `candidate_challenge=received` and `candidate_stage=wait-lookup`. The lookup service reported `lookup_gate=bus-discovery` and `lookup_clock=refused-30-60s` in guest uptime, before the 90 s guest deadline. [Discovery](../crates/arxd/src/service/owner_agreement/guest_manager_enroll.rs) covers opening and authenticating the bus connection and verifying the bus and PID 1 identities. The label does not distinguish those checks. The observer reported `observer_stage=monitor`. These labels establish neither the order of the three refusals nor a reproducible cause. The one authorized run is complete. No retry or proof credit.
+
 ## Docs Batch 57 — main `8c7f7ce3` (updated 2026-12-13)
 
 **Paired NSS proof 2 remains open.** On #926 the candidate refused startup in `exec-guard` before sending `READY`. Boot B never started. [ADR 0101](adr/0101-limited-root-service-handshake.md#paired-nss-proof) still blocks D2-2 on proof 2 and first-instruction environment validation (proof 3). The installed Linux path and first Sentinel VM boot (LH-07/08) remain **unverified on real hardware**.
