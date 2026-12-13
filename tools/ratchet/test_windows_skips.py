@@ -2,6 +2,7 @@ import io
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from email.errors import MessageDefect
 from email.message import Message
+from hashlib import sha256
 from http.client import HTTPResponse
 import os
 from pathlib import Path
@@ -133,6 +134,9 @@ class WindowsSkipTests(unittest.TestCase):
         self.assertEqual(windows_skip_report(current), (0, "ReFS", (3, "a" * 64)))
         for fake in (
             RUST_IGNORES + VHDX_REFS_LOG,
+            VHDX_REFS_LOG.replace(COVERAGE, RUST_IGNORES + COVERAGE),
+            VHDX_REFS_LOG.replace(VHDX_REFS, VHDX_REFS + RUST_IGNORES),
+            current.replace("a" * 64, "a" * 63),
             current.replace(RUST_IGNORES, RUST_IGNORES * 2),
             current.replace(RUST_IGNORES, RUST_IGNORES.replace("3 (", "03 (")),
             current.replace(RUST_IGNORES, "").replace(JOB_END, NEXT_STEP + RUST_IGNORES + JOB_END),
@@ -507,15 +511,21 @@ with patch("urllib.request.OpenerDirector.open", side_effect=[signed_redirect(),
         payload = {"listed": 2, "total_count": 2, "attempts": [1], "windows": jobs}
         left = VHDX_REFS_LOG.replace(COVERAGE, COVERAGE + RUST_IGNORES)
         right = VHDX_NTFS_LOG.replace(COVERAGE, COVERAGE + RUST_IGNORES)
+        omitted = REFS_LOG.replace(COVERAGE, COVERAGE + RUST_IGNORES)
+        empty = f"Windows nextest Rust ignores: 0 (sha256 {sha256(b'').hexdigest()})\n"
         with patch("collect_ci.gh_json", return_value=payload):
-            for other, expected in (
-                (right, 3),
-                (right.replace("a" * 64, "b" * 64), None),
-                (right.replace(RUST_IGNORES, ""), None),
+            for case, first, second, expected in (
+                ("agree", left, right, (0, 3)),
+                ("different digest", left, right.replace("a" * 64, "b" * 64), (0, None)),
+                ("missing", left, VHDX_NTFS_LOG, (0, None)),
+                ("agree with omissions", omitted, right, (232, 3)),
+                ("same digest, different count", omitted, right.replace("ignores: 3", "ignores: 4"), (232, None)),
+                ("missing with omissions", omitted, VHDX_NTFS_LOG, (232, None)),
+                ("empty inventory", omitted.replace(RUST_IGNORES, empty), right.replace(RUST_IGNORES, empty), (232, 0)),
             ):
-                with self.subTest(expected=expected), patch("collect_ci.gh_job_log", side_effect=[left, other]):
+                with self.subTest(case=case), patch("collect_ci.gh_job_log", side_effect=[first, second]):
                     result = windows_skip_observation(42, 1)
-                    self.assertEqual((result["skipped"], result["rust_ignored"]), (0, expected))
+                    self.assertEqual((result["skipped"], result["rust_ignored"]), expected)
             incomplete = right.replace(NTFS_START + NTFS_SUMMARY, "")
             with (patch("collect_ci.gh_job_log", side_effect=[left, incomplete]),
                   self.assertRaisesRegex(ValueError, "Missing completion summaries")):
