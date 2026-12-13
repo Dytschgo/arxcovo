@@ -399,6 +399,49 @@ test('the Linux Rust job runs the tracked Rust formatting check once and propaga
   }
 });
 
+const entryVerifierSteps = [
+  {
+    name: 'Check the Proof 3 entry verifier offline',
+    run: "python -I -B -m unittest discover -s tools/ci/entry_verify -p 'test_verify_entry.py'",
+  },
+  {
+    name: 'Check the Proof 3 entry verifier on compiled x86_64 ELF fixtures',
+    if: "runner.os == 'Linux'",
+    env: { TMP: '${{ runner.temp }}', TEMP: '${{ runner.temp }}', ARX_ENTRY_VERIFY_REQUIRE_ELF: '1' },
+    run: "python3 -I -B -m unittest discover -s tools/ci/entry_verify -p 'test_verify_entry_elf.py'",
+  },
+];
+
+function assertEntryVerifierSteps(workflowText) {
+  const rust = yaml.load(workflowText, { schema: yaml.CORE_SCHEMA }).jobs.rust;
+  const names = entryVerifierSteps.map(step => step.name);
+  const found = rust.steps.filter(step => names.includes(step.name));
+  assert.deepEqual(found, entryVerifierSteps);
+  const first = rust.steps.indexOf(found[0]);
+  assert.equal(rust.steps[first + 1], found[1]);
+  assert.equal(rust.steps[first - 1].name, 'Check static SQLite staging and reporter offline');
+}
+
+test('the Rust job runs the Proof 3 entry verifier offline on every OS and on compiled ELF fixtures on Linux', () => {
+  assertEntryVerifierSteps(workflow);
+  const offline = "        run: python -I -B -m unittest discover -s tools/ci/entry_verify -p 'test_verify_entry.py'\n";
+  const elfIf = "      - name: Check the Proof 3 entry verifier on compiled x86_64 ELF fixtures\n        if: runner.os == 'Linux'\n";
+  const require = "          ARX_ENTRY_VERIFY_REQUIRE_ELF: '1'\n";
+  const elfRun = "-p 'test_verify_entry_elf.py'";
+  for (const needle of [offline, elfIf, require, elfRun]) assert.ok(workflow.includes(needle), needle);
+  for (const mutated of [
+    workflow.replace(offline, `        if: runner.os == 'Linux'\n${offline}`),
+    workflow.replace(offline, offline.replace("'test_verify_entry.py'", "'test_*.py'")),
+    workflow.replace(elfIf, elfIf.replace("runner.os == 'Linux'", "runner.os == 'macOS'")),
+    workflow.replace(require, ''),
+    workflow.replace(elfRun, "-p 'test_verify_entry.py'"),
+    workflow.replace(elfIf, elfIf.replace("        if:", '        continue-on-error: true\n        if:')),
+  ]) {
+    assert.notEqual(mutated, workflow);
+    assert.throws(() => assertEntryVerifierSteps(mutated), { code: 'ERR_ASSERTION' });
+  }
+});
+
 test('Rust retains every native, Python and package validation with exact commands, predicates, actions and phase order', () => {
   assert.deepEqual(steps('rust'), [
     checkout,
@@ -475,6 +518,15 @@ test('Rust retains every native, Python and package validation with exact comman
         env:
           TMP: \${{ runner.temp }}
         run: python -I -B -m unittest discover -s tools/ci -p 'test_linux_static_sqlite.py'`,
+    `name: Check the Proof 3 entry verifier offline
+        run: python -I -B -m unittest discover -s tools/ci/entry_verify -p 'test_verify_entry.py'`,
+    `name: Check the Proof 3 entry verifier on compiled x86_64 ELF fixtures
+        if: runner.os == 'Linux'
+        env:
+          TMP: \${{ runner.temp }}
+          TEMP: \${{ runner.temp }}
+          ARX_ENTRY_VERIFY_REQUIRE_ELF: '1'
+        run: python3 -I -B -m unittest discover -s tools/ci/entry_verify -p 'test_verify_entry_elf.py'`,
     `if: runner.os == 'Linux'
         run: cargo fmt --all --check`,
     `name: Check tracked Rust formatting
