@@ -91,6 +91,12 @@ jobs:
         run: python -I -m unittest discover -s tools/ci -p 'test_windows_cluster_quarantine*.py'
       - name: Pin hosted guest PowerShell quarantine scope
         run: python -I -B -m unittest discover -s tools/ci -p 'test_guest_ps_quarantine.py'
+      - name: Check Sentinel installed-path preflight with offline fixtures
+        run: python -I -B -m unittest discover -s scripts -p 'test_sentinel_installed_paths.py'
+      - name: Check static SQLite staging and reporter offline
+        env:
+          TMP: ${{ runner.temp }}
+        run: python -I -B -m unittest discover -s tools/ci -p 'test_linux_static_sqlite.py'
       - if: runner.os == 'Linux'
         run: cargo fmt --all --check
       - name: Check tracked Rust formatting

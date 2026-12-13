@@ -167,3 +167,121 @@ class StagingContract(unittest.TestCase):
             self.assertEqual(verifier.args[0][1:5],
                              ["-I", "-B", "scripts/run-static-sqlite.py", "--scratch"])
             self.assertTrue(verifier.kwargs["publish"])
+
+
+class ReporterContract(unittest.TestCase):
+    """The final status line names the phase that stopped the job and why."""
+    SHA = "a" * 40
+    START = 10 ** 12
+    STEP_NS = 1_500_000_000
+    # Phase of each staged command when the host and header helpers are faked.
+    CALL_PHASES = ("source", "rust", "preflight", "locked-fetch", "static-verifier")
+    STARTS = (("runner", 0), ("source", 0), ("headers", 1), ("rust", 1), ("preflight", 2),
+              ("locked-fetch", 3), ("static-verifier", 4))
+
+    def job(self, outcome=lambda index: None, *, start=None, check_host=None, drop=()):
+        """Run the job with every command faked; outcome(index) may fail or expire a command."""
+        clock = SimpleNamespace(now=self.START)
+        calls = []
+
+        def launch(argv, **kwargs):
+            calls.append((argv, kwargs))
+            clock.now += self.STEP_NS
+            effect = outcome(len(calls) - 1)
+            if effect == "deadline":
+                clock.now = self.START + STAGE["BUDGET_NS"]
+            stdout = self.SHA.encode("ascii") if kwargs["stdout"] == subprocess.PIPE else None
+            return subprocess.CompletedProcess(argv, 1 if effect == "failed" else 0, stdout)
+
+        with (tempfile.TemporaryDirectory(dir=os.environ["TMP"]) as temp,
+              patch.object(os, "umask"),
+              patch.object(os, "getuid", return_value=1000, create=True),
+              patch.object(Path, "stat", autospec=True) as stat_result,
+              patch.object(GLOBALS["time"], "monotonic_ns", side_effect=lambda: clock.now),
+              patch.object(subprocess, "run", side_effect=launch),
+              patch.dict(GLOBALS, check_host=check_host or Mock(), gcc_include=Mock(),
+                         stage_headers=Mock(return_value=Path(temp) / "bin")),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            real_stat = os.stat
+            stat_result.side_effect = lambda path, **kwargs: (
+                SimpleNamespace(st_mode=0o40700, st_uid=1000) if path == Path(temp)
+                else real_stat(path, **kwargs))
+            caller = {"RUNNER_TEMP": temp, "GITHUB_SHA": self.SHA}
+            for key in drop:
+                del caller[key]
+            code = STAGE["run_job"](self.START if start is None else start, caller)
+        return code, output.getvalue().splitlines(), calls
+
+    def started(self, through):
+        """Start lines up to and including the phase that issues command `through`."""
+        lines = []
+        for phase, done in self.STARTS:
+            if done > through:
+                break
+            lines.append(f"phase {phase} elapsed_ms {done * self.STEP_NS // 1_000_000} status start")
+        return lines
+
+    def test_success_reports_ok_after_the_verifier_only(self):
+        code, lines, calls = self.job()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(calls), len(self.CALL_PHASES))
+        self.assertEqual(lines, self.started(4) + ["phase static-verifier elapsed_ms 7500 status ok"])
+
+    def test_failed_command_reports_its_phase_and_stops_the_job(self):
+        for index, phase in enumerate(self.CALL_PHASES):
+            with self.subTest(phase=phase):
+                code, lines, calls = self.job(lambda call: "failed" if call == index else None)
+                self.assertEqual(code, 1)
+                self.assertEqual(len(calls), index + 1)
+                elapsed = (index + 1) * self.STEP_NS // 1_000_000
+                self.assertEqual(lines, self.started(index) +
+                                 [f"phase {phase} elapsed_ms {elapsed} status failed"])
+
+    def test_deadline_during_a_command_reports_deadline_not_failure(self):
+        budget_ms = STAGE["BUDGET_NS"] // 1_000_000
+        for index, phase in enumerate(self.CALL_PHASES):
+            with self.subTest(phase=phase):
+                code, lines, calls = self.job(lambda call: "deadline" if call == index else None)
+                self.assertEqual(code, 1)
+                self.assertEqual(len(calls), index + 1)
+                self.assertEqual(lines, self.started(index) +
+                                 [f"phase {phase} elapsed_ms {budget_ms} status deadline"])
+
+    def test_clock_outside_the_budget_reports_deadline_before_any_host_check(self):
+        budget = STAGE["BUDGET_NS"]
+        for start, elapsed in ((self.START - budget, budget // 1_000_000),
+                               (self.START + 1, -1)):
+            with self.subTest(start=start):
+                host = Mock()
+                code, lines, calls = self.job(start=start, check_host=host)
+                self.assertEqual(code, 1)
+                self.assertEqual(calls, [])
+                host.assert_not_called()
+                self.assertEqual(lines, [f"phase runner elapsed_ms {elapsed} status start",
+                                         f"phase runner elapsed_ms {elapsed} status deadline"])
+
+    def test_host_refusal_and_missing_caller_values_report_failed(self):
+        cases = (("runner", Mock(side_effect=ValueError), ()),
+                 ("runner", None, ("RUNNER_TEMP",)),
+                 ("source", None, ("GITHUB_SHA",)))
+        for phase, host, drop in cases:
+            with self.subTest(phase=phase, drop=drop):
+                code, lines, calls = self.job(check_host=host, drop=drop)
+                self.assertEqual(code, 1)
+                self.assertEqual(calls, [])
+                self.assertEqual(lines[-1], f"phase {phase} elapsed_ms 0 status failed")
+                self.assertNotIn("status ok", "\n".join(lines))
+
+    def test_unusable_start_clock_is_refused_without_running_the_job(self):
+        script = str(HERE / "linux-static-sqlite.py")
+        for raw in (None, "", "0", "012", "-5", " 5", "5\n", "1" * 21, "1e9", "abc"):
+            with (self.subTest(raw=raw), patch.dict(os.environ),
+                  patch.object(os, "umask") as umask):
+                os.environ.pop("ARX_HOSTED_START_NS", None)
+                if raw is not None:
+                    os.environ["ARX_HOSTED_START_NS"] = raw
+                with self.assertRaises(SystemExit) as stop:
+                    runpy.run_path(script, run_name="__main__")
+                self.assertEqual(stop.exception.code,
+                                 "phase runner elapsed_ms unavailable status clock-refused")
+                umask.assert_not_called()
