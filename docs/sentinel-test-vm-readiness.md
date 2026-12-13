@@ -169,6 +169,25 @@ Keep the JSON local. Compare each symbolic mount boundary, filesystem and
 `ro`/`rw` state with the approved layout. The collector skips unsupported
 filesystems and stops at the private directories. A metadata `pass` covers
 only type, ownership, mode and link checks. Check search access separately.
+
+Each observed row also records two mount identity fields. Neither field
+includes raw device numbers or mount root names.
+
+- `mount_root_is_slash` is `false` when the covering mount is a bind mount or
+  a subvolume such as Btrfs `@`. This value is informational, not a refusal.
+  Compare it with the approved layout.
+- `device_match` compares the object's `st_dev` with the covering mount's
+  `major:minor` on ext4, xfs and tmpfs. A `mismatch` value means the mount
+  table does not describe the object. The row reads `device_mismatch` with
+  metadata `unknown`, and the collector does not descend. Btrfs reports
+  per-subvolume device numbers. Its rows read `btrfs_subvolume_uncompared`,
+  so device identity on Btrfs stays unverified.
+
+A malformed or out-of-range `major:minor` anywhere in the mount table
+discards the sample. Offline fixtures exercise these fields. On Sentinel they
+remain **unverified on real hardware**. Matching metadata alone never qualifies
+the installation or TEST.
+
 Exit 0 means all listed metadata checks matched, 1 means a mismatch or
 incomplete sample, and 2 means the collector refused to run. Mount approval,
 ACLs, protected contents and TEST admission remain unknown.

@@ -31,6 +31,12 @@ def metadata(kind=stat.S_IFDIR, mode=0o755, uid=0, gid=0, links=1):
     return SimpleNamespace(st_mode=kind | mode, st_uid=uid, st_gid=gid, st_nlink=links)
 
 
+def makedev(major, minor):
+    """glibc's 64-bit dev_t encoding, so tests run without os.makedev."""
+    return (((major & 0xFFFFF000) << 32) | ((major & 0xFFF) << 8)
+            | ((minor & 0xFFFFFF00) << 12) | (minor & 0xFF))
+
+
 class Fixture:
     """Only the narrow metadata interface is available to the collector."""
     O_PATH, O_NOFOLLOW, O_CLOEXEC, X_OK = 1, 2, 4, 8
@@ -57,6 +63,21 @@ class Fixture:
         self.requests = []
         self.held = {}
         self.stat_errors = set()
+        # Btrfs stat reports an anonymous subvolume device, not mountinfo's 0:23.
+        self.devices = {"/": (0, 41), "/run": (0, 34)}
+
+    @staticmethod
+    def major(dev):
+        return ((dev >> 32) & 0xFFFFF000) | ((dev >> 8) & 0xFFF)
+
+    @staticmethod
+    def minor(dev):
+        return ((dev >> 12) & 0xFFFFFF00) | (dev & 0xFF)
+
+    def device(self, path):
+        while path not in self.devices:
+            path = path.rpartition("/")[0] or "/"
+        return makedev(*self.devices[path])
 
     def getresuid(self):
         return self.ids
@@ -72,7 +93,7 @@ class Fixture:
         node = self.nodes[path]
         if isinstance(node, Exception):
             raise node
-        return path, node
+        return path, SimpleNamespace(**vars(node), st_dev=self.device(path))
 
     def open(self, name, flags, *, dir_fd):
         assert flags == self.O_PATH | self.O_NOFOLLOW | self.O_CLOEXEC
@@ -89,7 +110,7 @@ class Fixture:
         path = self.held[fd]
         if path in self.stat_errors:
             raise FileNotFoundError("private-error")
-        return self.nodes[path]
+        return SimpleNamespace(**vars(self.nodes[path]), st_dev=self.device(path))
 
     def stat(self, name, *, dir_fd, follow_symlinks):
         assert follow_symlinks is False
@@ -242,6 +263,7 @@ class OwnerObservations(unittest.TestCase):
     def test_nested_directory_and_file_mounts_override_in_any_order(self):
         sample = (b"4 3 8:2 /file /run/arxcovo/writer-manager.v1.json rw - xfs dev ro\n"
                   b"3 2 8:1 / /run/arxcovo ro,nodev - ext4 dev rw\n" + SAMPLE)
+        self.fs.devices.update({"/run/arxcovo": (8, 1), MANIFEST: (8, 2)})
         rows = self.rows(sample, code=0)
         for label, boundary, fs in (("installed_directory", "runtime", "ext4"),
                                     ("writer_manifest", "writer_manifest", "xfs")):
@@ -300,6 +322,112 @@ class OwnerObservations(unittest.TestCase):
         self.assertEqual(self.invoke(platform="win32"), (2, "collector=refuse"))
         self.assertEqual(self.invoke(args=("--root", "/private-path")), (2, "collector=refuse"))
         self.assertFalse(self.fs.requests)
+
+    def assertNoDeviceNumbers(self, text):
+        # Only enum and boolean values leave the collector; ext4 is a type name.
+        self.assertFalse(any(char.isdigit() for char in text.replace("ext4", "")))
+
+    def test_mount_root_and_device_identity_are_enums_without_private_values(self):
+        status, text = self.invoke()
+        self.assertEqual(status, 0)
+        for private in ("@", "subvol=", "private-", "41"):
+            self.assertNotIn(private, text)
+        self.assertNoDeviceNumbers(text)
+        rows = json.loads(text)["paths"]
+        for label in ("root", "etc", "unit", "configuration_directory", "daemon"):
+            self.assertIs(rows[label]["mount_root_is_slash"], False)
+            self.assertEqual(rows[label]["device_match"], "btrfs_subvolume_uncompared")
+            self.assertEqual(rows[label]["metadata"], "pass")
+        for label in ("run", "runtime", "client_socket", "installed_directory",
+                      "writer_manifest"):
+            self.assertIs(rows[label]["mount_root_is_slash"], True)
+            self.assertEqual(rows[label]["device_match"], "matched")
+
+    def test_matching_devices_on_compared_filesystems_pass_and_bind_roots_report(self):
+        for fs in (b"ext4", b"xfs", b"tmpfs"):
+            with self.subTest(fs=fs):
+                self.fs = Fixture()
+                self.fs.devices.update({"/run/arxcovo": (259, 1048575), MANIFEST: (4095, 7)})
+                rows = self.rows(SAMPLE + (
+                    b"3 2 259:1048575 / /run/arxcovo rw - " + fs + b" dev rw\n"
+                    b"4 3 4095:7 /private-subtree/file /run/arxcovo/writer-manager.v1.json"
+                    b" ro - " + fs + b" dev ro\n"), code=0)
+                for label, slash in (("runtime", True), ("installed_directory", True),
+                                     ("client_socket", True), ("writer_manifest", False)):
+                    self.assertEqual(rows[label]["filesystem"], fs.decode())
+                    self.assertEqual(rows[label]["device_match"], "matched")
+                    self.assertIs(rows[label]["mount_root_is_slash"], slash)
+                    self.assertEqual(rows[label]["metadata"], "pass")
+                self.assertEqual(rows["writer_manifest"]["mount"], "writer_manifest")
+
+    def test_device_mismatch_on_compared_filesystems_fails_closed_without_descent(self):
+        for fs in (b"ext4", b"xfs", b"tmpfs"):
+            for observed in ((8, 9), (9, 1), (0, 1), (1, 1 << 8)):
+                with self.subTest(fs=fs, observed=observed):
+                    self.fs = Fixture()
+                    self.fs.devices["/run/arxcovo"] = observed
+                    status, text = self.invoke(SAMPLE + b"3 2 8:1 / /run/arxcovo rw - "
+                                               + fs + b" dev rw\n")
+                    self.assertEqual(status, 1)
+                    self.assertNoDeviceNumbers(text)
+                    rows = json.loads(text)["paths"]
+                    self.assertEqual(rows["runtime"]["observation"], "device_mismatch")
+                    self.assertEqual(rows["runtime"]["device_match"], "mismatch")
+                    self.assertEqual(rows["runtime"]["metadata"], "unknown")
+                    self.assertNotIn("search", rows["runtime"])
+                    for label in ("installed_directory", "client_socket", "writer_manifest"):
+                        self.assertEqual(rows[label],
+                                         {"observation": "unobserved", "metadata": "unknown"})
+                    self.assertNotIn(SOCKET, self.fs.requests)
+                    self.assertEqual(rows["run"]["device_match"], "matched")
+                    self.assertEqual(rows["unit"]["metadata"], "pass")
+
+    def test_leaf_and_inherited_device_mismatches_are_independent(self):
+        self.fs.devices[MANIFEST] = (0, 35)
+        rows = self.rows()
+        self.assertEqual(rows["writer_manifest"]["observation"], "device_mismatch")
+        self.assertEqual(rows["writer_manifest"]["metadata"], "unknown")
+        self.assertEqual(rows["client_socket"]["metadata"], "pass")
+        self.fs = Fixture()
+        self.fs.devices["/run"] = (0, 35)
+        rows = self.rows()
+        self.assertEqual(rows["run"]["observation"], "device_mismatch")
+        self.assertNotIn("/run/arxcovo", self.fs.requests)
+        # A wrong device is reported before type or mode checks run.
+        self.fs = Fixture()
+        self.fs.devices[SOCKET] = (0, 35)
+        self.fs.nodes[SOCKET] = metadata(stat.S_IFSOCK, 0o666, UID, links=2)
+        rows = self.rows()
+        self.assertEqual(rows["client_socket"]["observation"], "device_mismatch")
+
+    def test_btrfs_subvolume_devices_are_never_failed_or_claimed_verified(self):
+        for observed in ((0, 77), (0, 50), (8, 3)):
+            with self.subTest(observed=observed):
+                self.fs = Fixture()
+                self.fs.devices["/var"] = observed
+                rows = self.rows(SAMPLE + b"3 1 0:50 /@var /var rw - btrfs dev rw,subvol=/@var\n",
+                                 code=0)
+                for label in ("var", "var_lib", "state_directory"):
+                    self.assertEqual(rows[label]["mount"], "var")
+                    self.assertEqual(rows[label]["device_match"],
+                                     "btrfs_subvolume_uncompared")
+                    self.assertIs(rows[label]["mount_root_is_slash"], False)
+                    self.assertEqual(rows[label]["metadata"], "pass")
+
+    def test_malformed_or_out_of_range_mount_devices_reject_the_table(self):
+        for device in (b"x:23", b"0:", b":23", b"0:2x", b"023:1", b"0:023", b"0x1:2",
+                       b"4096:0", b"0:1048576", b"99999999999999999999:1", b"0:23:1",
+                       b"0\0402"):
+            with self.subTest(device=device):
+                self.fs = Fixture()
+                self.assertEqual(self.invoke(SAMPLE.replace(b"0:23", device)),
+                                 (1, "collector=unknown"))
+                self.assertFalse(self.fs.requests)
+        # Bounds apply to every row, not only to approved targets.
+        self.assertEqual(self.invoke(SAMPLE + b"3 1 4096:1 / /srv rw - ext4 dev rw\n"),
+                         (1, "collector=unknown"))
+        self.assertEqual(self.rows(SAMPLE + b"3 1 4095:1048575 / /srv rw - ext4 dev rw\n",
+                                   code=0)["root"]["metadata"], "pass")
 
 
 if __name__ == "__main__":
