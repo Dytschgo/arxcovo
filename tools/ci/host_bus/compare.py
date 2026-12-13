@@ -42,9 +42,25 @@ def account():
     login = pwd.getpwuid(os.getuid())
     by_name = pwd.getpwnam(login.pw_name)
     primary = login.pw_gid
-    return (by_name.pw_uid == login.pw_uid == os.getuid() and by_name.pw_gid == primary
-            and grp.getgrgid(primary).gr_gid == primary
-            and primary in os.getgrouplist(login.pw_name, primary))
+    if not (by_name.pw_uid == login.pw_uid == os.getuid() and by_name.pw_gid == primary
+            and grp.getgrgid(primary).gr_gid == primary):
+        return False
+    # getgrouplist always returns its second argument, so finding the primary
+    # group proves enumeration only. The kernel's supplementary set for this
+    # process is independent of the lookup made now; every extra group that the
+    # group database also names this login in must come back from enumeration.
+    known = set()
+    for gid in set(os.getgroups()) - {primary}:
+        try:
+            group = grp.getgrgid(gid)
+        except KeyError:
+            continue  # A kernel-only group with no entry proves nothing.
+        if group.gr_gid != gid:
+            return False
+        if login.pw_name in group.gr_mem:
+            known.add(gid)
+    listed = os.getgrouplist(login.pw_name, primary)
+    return bool(known) and primary in listed and known <= set(listed)
 
 
 def main():
