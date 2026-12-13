@@ -48,7 +48,7 @@ class GuestUnits(unittest.TestCase):
                     "--ignored", "--test-threads=1", "--nocapture",
                 ])
                 for key, value in {
-                    "Type": "exec", "Restart": "no", "RuntimeMaxSec": "100s",
+                    "Type": "exec", "Restart": "no", "RuntimeMaxSec": "160s",
                     "TimeoutStopSec": "1s", "NoNewPrivileges": "yes",
                     "CapabilityBoundingSet": "", "AmbientCapabilities": "",
                     "User": "arx-" + role, "Group": "arx-" + role,

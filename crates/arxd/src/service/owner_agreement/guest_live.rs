@@ -4,11 +4,11 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use guest_manager::{GuestManager, Launch, Measurement};
+use guest_manager::{GuestManager, Launch, Measurement, Session};
 use native_transport::{Monotonic, Pidfd};
 use roles::{Boot, GuestBoot, Supervisor, provider::Scope};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     fs::{self, File},
     io::ErrorKind,
     os::{
@@ -21,7 +21,7 @@ use std::{
 use view::Enrollment;
 
 const SECOND: Ns = 1_000_000_000;
-const HORIZON: Ns = 90 * SECOND;
+const HORIZON: Ns = 150 * SECOND;
 const EXCHANGE: &str = "/run/arxcovo-account-proof/exchange.sock";
 
 // Each sealed unit reports its own startup refusal through process status.
@@ -118,12 +118,15 @@ fn startup(user: u32, gate: &Cell<Gate>, detail: &Cell<Option<i32>>) -> Observat
 // PID 1 identifies the main process and invocation. The independently
 // measured read-only image fixes the entire unit and its only entry point.
 // Both subjects lock out any further exec before creating their sockets.
+// Every copy shares the role's one persistent identity session. A refused
+// or overlapping identification leaves it closed for the rest of the boot.
 #[derive(Clone, Copy)]
 struct Subject<'a> {
     view: &'a Enrollment,
     local: Role,
     bus: Id,
     owner: &'a str,
+    session: &'a RefCell<Session>,
 }
 
 impl Subject<'_> {
@@ -141,7 +144,11 @@ impl Measurement for Subject<'_> {
             Role::Candidate => (Role::Service, &pins.service, pins.view.service_launch),
             Role::Service => (Role::Candidate, &pins.candidate, pins.view.candidate_launch),
         };
-        let invocation = guest_manager::identify(original, &unit.id, until)?;
+        let invocation = self
+            .session
+            .try_borrow_mut()
+            .map_err(|_| Missing)?
+            .identify(original, &unit.id, until)?;
         require(task == original.live(until)?)?;
         Ok(Launch {
             backing: self.view.backing(),
@@ -234,7 +241,7 @@ impl Supervisor for Schedule<'_> {
         let now = before(self.horizon)?;
         match self.subject.local {
             Role::Candidate => {
-                let until = now.checked_add(15 * SECOND).ok_or(Missing)?;
+                let until = now.checked_add(45 * SECOND).ok_or(Missing)?;
                 require(until < self.horizon)?;
                 Ok(until)
             }
@@ -261,15 +268,17 @@ fn run(role: Role, horizon: Ns, gate: &Cell<Gate>, detail: &Cell<Option<i32>>) -
             result?
         }
     };
+    gate.set(Gate::Manager);
+    let session = RefCell::new(Session::connect(bus, &owner, horizon)?);
     let subject = Subject {
         view: &view,
         local: role,
         bus,
         owner: &owner,
+        session: &session,
     };
     let pins = subject.pins();
     let backing = view.backing();
-    gate.set(Gate::Manager);
     let manager = GuestManager::connect(role, &pins, backing, subject, horizon)?;
     let mut schedule = Schedule { subject, horizon };
     let guest = GuestBoot {
@@ -438,7 +447,7 @@ fn failure_status_separates_elapsed_buckets_and_unavailable_clock() {
             Ok(5 * SECOND),
             Ok(30 * SECOND),
             Ok(60 * SECOND),
-            Ok(90 * SECOND),
+            Ok(150 * SECOND),
             Err(Missing),
         ] {
             assert_eq!(gate.failure_status(now), expected);

@@ -104,9 +104,9 @@ class Dispatch(unittest.TestCase):
     def test_only_reviewed_measurement_matches_units_and_executables(self):
         expected = {name: pin(data) for name, data in live.guest_units.units().items()}
         expected[BIN + "candidate"] = (
-            255487952, "9672b435ed9125441b877a4e15880ba88666126b3d2b941913d3629d626971dc")
+            255756800, "73283b6247d4c0c3383cc0c940811a7dc9f446573c6f15d2577685cfeaebfa52")
         expected[BIN + "gnu"] = (
-            259271760, "824450e241a347d19b9b76fb9518d7e2881c537e072c97ab34ec9c654e059944")
+            259533648, "be14d5a2f91be4bb4cc7100014b0371c448a53d0f4fbb138f92a97dafb1a2b3e")
         self.assertEqual(stage._ROLE_PINS, expected)
         self.assertRaises(ValueError, stage._trusted, ROLES | live.guest_units.units())
 
@@ -229,7 +229,7 @@ class Live(unittest.TestCase):
         with patch.object(os, "access", return_value=True):
             self.assertEqual(self.invoke(), 1)
         self.assertIn("accel=tcg,thread=single kvm_rw_access=yes", self.stdout.getvalue())
-        self.assertIn("candidate_gate=candidate-hash guest_clock=expired-90s-plus", self.stderr.getvalue())
+        self.assertIn("candidate_gate=candidate-hash guest_clock=expired-150s-plus", self.stderr.getvalue())
         self.assertNotIn("PASS", self.stdout.getvalue())
         self.assertTrue(self.closed)
 

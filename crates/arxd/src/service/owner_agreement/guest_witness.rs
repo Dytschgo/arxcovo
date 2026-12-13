@@ -29,7 +29,7 @@ use std::{
             net::{UnixListener, UnixStream},
         },
     },
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
 };
 
 const DIRECTORY: &str = "/run/arxcovo-observer";
@@ -144,12 +144,16 @@ impl Main {
     }
 }
 
+// The first authentication opens the one identity session this original
+// keeps for its lifetime. A poisoned lock or any refused identification
+// closes it for good. Never reopen a bus for this original.
 struct Original {
     pidfd: Pidfd,
     task: Task,
     main: Main,
     invocation: Id,
     backing: Backing,
+    session: Mutex<guest_manager::Session>,
 }
 
 impl Original {
@@ -157,9 +161,14 @@ impl Original {
         require(self.pidfd.live(until)? == self.task)
     }
 
+    fn observe(&self, pidfd: &Pidfd, until: Ns) -> Observation<Id> {
+        let mut session = self.session.lock().map_err(|_| Missing)?;
+        session.identify(pidfd, self.main.unit(), until)
+    }
+
     fn identify(&self, until: Ns) -> Observation<()> {
         self.live(until)?;
-        require(guest_manager::identify(&self.pidfd, self.main.unit(), until)? == self.invocation)?;
+        require(self.observe(&self.pidfd, until)? == self.invocation)?;
         self.live(until)
     }
 }
@@ -178,15 +187,30 @@ fn authenticate<'a>(
     let pidfd = Pidfd::from_peer(fd, until)?;
     let task = pidfd.live(until)?;
     require(main.accepts(uapi::peer_credentials(fd)?, task))?;
-    let invocation = guest_manager::identify(&pidfd, main.unit(), until)?;
-    require(invocation != [0; 16] && pidfd.live(until)? == task)?;
-    let first = slot.get_or_init(|| Original {
-        pidfd,
-        task,
-        main,
-        invocation,
-        backing,
-    });
+    // Reuse the retained original's session for every later connection.
+    // Open a new one only before this slot first holds an original.
+    let (first, invocation) = match slot.get() {
+        Some(first) => {
+            require(first.main == main)?;
+            let invocation = first.observe(&pidfd, until)?;
+            require(invocation != [0; 16] && pidfd.live(until)? == task)?;
+            (first, invocation)
+        }
+        None => {
+            let mut session = guest_manager::Session::open(until)?;
+            let invocation = session.identify(&pidfd, main.unit(), until)?;
+            require(invocation != [0; 16] && pidfd.live(until)? == task)?;
+            let first = slot.get_or_init(|| Original {
+                pidfd,
+                task,
+                main,
+                invocation,
+                backing,
+                session: Mutex::new(session),
+            });
+            (first, invocation)
+        }
+    };
     require(
         first.task == task
             && first.main == main
