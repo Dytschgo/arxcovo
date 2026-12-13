@@ -1,3 +1,29 @@
+## Docs Batch 61 — main `ebb0db0fa` (2026-12-13)
+
+**Paired NSS proof 2 remains open.** The lookup service sent D-Bus `Hello` during boot A. The diagnostic could not establish whether a reply arrived. The coordinator sent the findings and options to the owner’s designated agent. A separate proof run still requires a reproducible defect and an independently reviewed correction.
+
+### Linux host evidence and diagnostic preparation
+
+[Batch 60](https://github.com/Dytschgo/arxcovo/pull/939) merged as `89cc84bee`. It records the new delegation routes. [#941](https://github.com/Dytschgo/arxcovo/pull/941) followed as `ab4bb1d08`, then [#938](https://github.com/Dytschgo/arxcovo/pull/938) as `ec6dc6386`. Each merge matched its reviewed tree and passed the four required checks. Codex GPT-6.3-Astra high coordinated the work and built the diagnostics. Two Astra high builders prepared the preflight and operator guide. Independent Claude Opus 5.5 high reviewers passed each change.
+
+**Sentinel.** The [nonroot preflight](../scripts/sentinel-installed-paths.py) and [operator evidence guide](linux-test-operator-evidence.md) separate visible metadata from installed qualification. Claude Sonnet 5.5 high checked the pinned scripts on Sentinel. All 15 offline cases passed there and on Windows. One metadata run exited 1. The client socket failed the two-link check, and the installed directory and writer manifest were absent. The configuration and state directories, daemon, unit and drop-in passed the visible metadata checks. The runtime mount was tmpfs, while configuration and state used Btrfs. The observation establishes neither the loaded service generation nor the identity of a private link. Installed LH-07/08 remain **unverified on real hardware**.
+
+**Lookup diagnostics.** Only the dynamic lookup role gained detailed bus discovery labels. [Input staging](https://github.com/Dytschgo/arxcovo/actions/runs/49125058792/job/151114813356) passed all 130 offline tests. [Hosted Ubuntu](https://github.com/Dytschgo/arxcovo/actions/runs/49125058870/job/151114988891) reported 3,769 passes and 46 skips. [The measurement job](https://github.com/Dytschgo/arxcovo/actions/runs/49125058800/job/151114813088) matched all six sizes and SHA-256 digests in 383.195 seconds. Only the two test executable pins changed. The four unit pins, TCG, admission checks and deadlines stayed fixed.
+
+**The [single diagnostic](https://github.com/Dytschgo/arxcovo/actions/runs/49126802408/job/151120350798) stopped during boot A.** All six pins matched and five inputs were sealed by 345.604 seconds. The run used single-thread TCG. The candidate signalled READY, received the challenge and waited for lookup. The lookup service ran in the dynamic ID range. It authenticated, negotiated descriptor passing and sent D-Bus `Hello`. Its final label was `hello-reply` with errno class `none`. The observer reported `observer-control`. The host timed out at `challenge-echo` after 778.175 seconds. Boot B did not start.
+
+The [receive path](../crates/arxd/src/service/owner_agreement/guest_manager_bus.rs) uses the same label for waiting, reading and checking the reply. The label does not distinguish a deadline, peer closure or rejected frame. The evidence does not identify an exact defect. The run earned no proof credit. There was no retry. [ADR 0101](adr/0101-limited-root-service-handshake.md#paired-nss-proof) remains unchanged. Proof 2 blocks proof 3 and D2-2.
+
+### Windows test reporting
+
+[#940](https://github.com/Dytschgo/arxcovo/pull/940) merged as `17a2aed41` with all 16 checks green. The Windows Rust inventory tests now distinguish a measured zero from missing or inconsistent ignore counts and keep runnable omissions visible in each case. On `48803a70`, the original suite detected 3 of 10 targeted collector mutations and the revised suite detected all 10. The identical test patch passed all 183 Ratchet tests [in CI](https://github.com/Dytschgo/arxcovo/actions/runs/49126899927/job/151122191990) and locally on the synchronized head. The collector and omission cap stayed unchanged. Codex GPT-6.3-Astra high built the tests and Claude Opus 5.5 high independently reviewed them.
+
+### Linux storage rollback
+
+[#942](https://github.com/Dytschgo/arxcovo/pull/942) merged as `ebb0db0fa` with all 16 checks green. The new V24 test checks three refusals. A wrong helper fails before the pin write. A wrong generation or binding fails during readback after the write. After each refusal, reopening the store confirms that the epoch advance and grant rolled back, no pin survived, and the attested start and 12,288-byte reservation charge remained. The matching control committed and survived reopen. The test leaves production admission unchanged.
+
+[Ubuntu](https://github.com/Dytschgo/arxcovo/actions/runs/49128685221/job/151126393346) recorded 3,770 distinct passes including the new case, with 46 skips. [Windows shard 2](https://github.com/Dytschgo/arxcovo/actions/runs/49128685221/job/151128430878) recorded 1,885 distinct passes across both runs, including the three [earlier timeouts](ROADMAP.md#known-issues--later-release). Claude Opus 5.5 high built the test. A separate Opus 5.5 high session independently reviewed it.
+
 ## Docs Batch 60 — main `48803a70` (2026-12-13)
 
 [Batch 59](https://github.com/Dytschgo/arxcovo/pull/937) merged as `48803a7041e1400025898fc0af65846541db81c5`. The reviewed tree matched the merge. All 16 checks passed, including all four required checks. Codex GPT-6.3-Astra high coordinated the update and a separate Astra high session reviewed it. The installed checklist now asks the operator to verify the service generation before boot. Installed LH-07/08 remain **unverified on real hardware**.
