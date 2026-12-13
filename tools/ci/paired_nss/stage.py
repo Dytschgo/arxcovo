@@ -43,9 +43,9 @@ _ROLE_PINS = {
     "etc/systemd/system/arx-observer.service":
         (566, "376cf3ab690311811441dfe5afaed38eb9b850551ce0a947e2f4e2f073e83c6b"),
     "usr/libexec/arxcovo/candidate":
-        (255487952, "9672b435ed9125441b877a4e15880ba88666126b3d2b941913d3629d626971dc"),
+        (255756800, "73283b6247d4c0c3383cc0c940811a7dc9f446573c6f15d2577685cfeaebfa52"),
     "usr/libexec/arxcovo/gnu":
-        (259271760, "824450e241a347d19b9b76fb9518d7e2881c537e072c97ab34ec9c654e059944"),
+        (259533648, "be14d5a2f91be4bb4cc7100014b0371c448a53d0f4fbb138f92a97dafb1a2b3e"),
 }
 
 
