@@ -339,7 +339,31 @@ mod tests {
         require(roster(tasks).is_ok_and(|ids| ids == tids)).map_err(|_| "roster")
     }
 
-    fn exercise_proc_guard() -> Result<(), String> {
+    // Calibrate the exact lookup before adding the denial. A host that
+    // already blocks openat2 cannot establish this regression.
+    fn impose_openat2_denial(procfs: &OwnedFd, pid: i32, directory: OFlags) -> Result<(), String> {
+        let probe = || {
+            fs::openat2(
+                procfs,
+                format!("{pid}/task"),
+                directory | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+            )
+        };
+        drop(probe().map_err(|_| "openat2 calibration")?);
+        guest_exec_uapi::deny_openat2_for_test().map_err(|_| "openat2 filter")?;
+        require(matches!(probe(), Err(rustix::io::Errno::NOSYS)))
+            .map_err(|_| "openat2 errno".into())
+    }
+
+    #[derive(Clone, Copy)]
+    enum ProcCase {
+        TrackGuard,
+        Openat2Denied,
+    }
+
+    fn exercise_proc_guard(case: ProcCase) -> Result<(), String> {
         use std::{sync::mpsc, thread};
 
         require(
@@ -370,7 +394,13 @@ mod tests {
         require(fs::fstatfs(&procfs).is_ok_and(|stat| stat.f_type == fs::PROC_SUPER_MAGIC))
             .map_err(|_| "proc mount")?;
         let pid = getpid().as_raw_pid();
+        if matches!(case, ProcCase::Openat2Denied) {
+            impose_openat2_denial(&procfs, pid, directory)?;
+        }
         let tasks = beneath(&procfs, format!("{pid}/task"), directory).map_err(|_| "task open")?;
+        if matches!(case, ProcCase::Openat2Denied) {
+            return Err("unexpected task open success".into());
+        }
         let tids = roster(&tasks).map_err(|_| "initial roster")?;
         require(tids.contains(&worker) && worker != gettid().as_raw_pid())
             .map_err(|_| "existing worker")?;
@@ -411,7 +441,16 @@ mod tests {
     }
 
     #[test]
+    fn restrict_suid_sgid_openat2_enosys_refuses_task_open() {
+        run_proc_child(ProcCase::Openat2Denied);
+    }
+
+    #[test]
     fn real_proc_tracks_guard_on_every_existing_task() {
+        run_proc_child(ProcCase::TrackGuard);
+    }
+
+    fn run_proc_child(case: ProcCase) {
         use std::{
             process::{self, Command, Stdio},
             thread,
@@ -419,17 +458,28 @@ mod tests {
         };
 
         const CHILD: &str = "ARX_GUARD_PROC_CHILD";
-        const COMPLETE: i32 = 86;
+        let (test, complete) = match case {
+            ProcCase::TrackGuard => ("real_proc_tracks_guard_on_every_existing_task", 86),
+            ProcCase::Openat2Denied => ("restrict_suid_sgid_openat2_enosys_refuses_task_open", 87),
+        };
         let (_, module) = module_path!().split_once("::").expect("test module");
-        let name = format!("{module}::real_proc_tracks_guard_on_every_existing_task");
+        let name = format!("{module}::{test}");
         let args = ["--exact", name.as_str(), "--nocapture"];
         if std::env::var_os(CHILD).is_some() {
             assert!(std::env::args().skip(1).eq(args), "child invocation");
-            if let Err(label) = exercise_proc_guard() {
-                eprintln!("guard proc {label}");
-                process::exit(1);
+            // Keep the original lookup as a negative control even if unit
+            // policy changes. A later status failure is not this refusal.
+            match (case, exercise_proc_guard(case)) {
+                (ProcCase::TrackGuard, Ok(())) => process::exit(complete),
+                (ProcCase::Openat2Denied, Err(label)) if label == "task open" => {
+                    process::exit(complete);
+                }
+                (_, Err(label)) => eprintln!("guard proc {label}"),
+                (ProcCase::Openat2Denied, Ok(())) => {
+                    eprintln!("guard proc expected task open refusal")
+                }
             }
-            process::exit(COMPLETE);
+            process::exit(1);
         }
 
         let exe = std::env::current_exe().unwrap_or_else(|_| panic!("test executable"));
@@ -447,7 +497,7 @@ mod tests {
                 Ok(Some(status)) => {
                     // A successful libtest run selecting zero tests is not completion.
                     assert!(
-                        status.code() == Some(COMPLETE),
+                        status.code() == Some(complete),
                         "guard proc child incomplete"
                     );
                     return;
