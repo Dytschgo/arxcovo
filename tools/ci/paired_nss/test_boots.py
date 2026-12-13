@@ -295,6 +295,49 @@ class Console(unittest.TestCase):
         self.assertEqual(names, expected)
         self.assertEqual(set.union(*boots._ROLE_STAGES.values()), set(range(102, 126)))
 
+    def test_lookup_discovery_status_order_identity_and_auth_progress(self):
+        root = Path(__file__).resolve().parents[3] / "crates/arxd/src/service/owner_agreement"
+        source = (root / "guest_manager_trace.rs").read_text(encoding="utf-8")
+        variants = source.split("enum Step {", 1)[1].split("}", 1)[0]
+        self.assertEqual([item.strip() for item in variants.split(",") if item.strip()],
+                         [step.title().replace("-", "") for step in boots._BUS_STEPS])
+        self.assertIn('const PATH: &str = "/run/dbus/system_bus_socket";',
+                      (root / "guest_manager_bus.rs").read_text(encoding="utf-8"))
+        for code in range(128, 200):
+            console = boots._Console()
+            line = f"private arx-lookup.service: Main process exited, code=exited, status={code}/n/a\r\r\n"
+            console.feed(line[:-5].encode())
+            console.feed(line[-5:].encode())
+            message = str(boots.BootError("A transport deadline", step="challenge-echo", events=console.events))
+            index, offset = divmod(code - 128, 4)
+            auth = ("not-started" if code < 148 else "send-unconfirmed" if code < 152 else
+                    "sent-unconfirmed" if code < 156 else "accepted")
+            error = ("none", "access", "unavailable", "other")[offset]
+            self.assertIn(f"lookup_gate=bus-discovery lookup_step={boots._BUS_STEPS[index]} "
+                          f"lookup_errno={error} lookup_auth={auth} lookup_uid_gid=dynamic-range "
+                          "lookup_path=/run/dbus/system_bus_socket", message)
+            self.assertNotIn("private", message)
+            self.assertNotIn(str(code), message)
+
+    def test_discovery_is_lookup_only_and_conflicting_or_abnormal_exits_give_no_detail(self):
+        console = boots._Console()
+        for role, code in (("observer", 128), ("candidate", 199), ("lookup", 127), ("lookup", 200),
+                           ("lookup", 101), ("lookup", 82), ("lookup", 94), ("candidate", 100)):
+            console.feed(f"arx-{role}.service: Main process exited, code=exited, status={code}/n/a\n".encode())
+        console.feed(b"arx-lookup.service: Main process exited, code=killed, status=152/KILL\n")
+        console.feed(b"arx-lookup.service: Main process exited, code=exited, status=152/n/a private\n")
+        error = boots.BootError("A transport deadline", step="READY", events=console.events)
+        self.assertNotIn("_gate=", str(error))
+        for code in (152, 184):
+            console.feed(f"arx-lookup.service: Main process exited, code=exited, status={code}/n/a\n".encode())
+        self.assertNotIn("lookup_step", str(error))
+        for code, identity in ((4, "other"), (100, "static"), (10, "dynamic-range"), (124, "dynamic-range")):
+            console = boots._Console()
+            console.feed(f"arx-lookup.service: Main process exited, code=exited, status={code}/n/a\n".encode())
+            message = str(boots.BootError("A transport deadline", step="READY", events=console.events))
+            self.assertIn(f"lookup_uid_gid={identity}", message)
+            self.assertNotIn("lookup_step", message)
+
     def test_post_ready_exit_states_are_role_specific_and_do_not_infer_receipt(self):
         prefix = b"arx-candidate.service: Main process exited, code=exited, status="
         for code, stage, receipt in (
@@ -323,7 +366,7 @@ class Console(unittest.TestCase):
         feed("candidate", 110)
         message = boots.BootError("A transport deadline", step="challenge-echo", events=console.events)
         self.assertIn("candidate_stage=bind candidate_challenge=received lookup_stage=service-accept "
-                      "observer_stage=observer-peer", str(message))
+                      "lookup_uid_gid=dynamic-range observer_stage=observer-peer", str(message))
         feed("lookup", 123)
         self.assertNotIn("lookup_stage", str(message))
         self.assertIn("observer_stage=observer-peer", str(message))

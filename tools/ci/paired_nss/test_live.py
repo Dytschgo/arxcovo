@@ -104,9 +104,9 @@ class Dispatch(unittest.TestCase):
     def test_only_reviewed_measurement_matches_units_and_executables(self):
         expected = {name: pin(data) for name, data in live.guest_units.units().items()}
         expected[BIN + "candidate"] = (
-            255185712, "1b5e6b1bc16a8b286dd12581474439fa7da08b7a1c36fd4f31436ed4aa30dc1d")
+            255271840, "1248fabb4a5d0aa44a5f6de37fb7f22ddccdc97835f56e4550cb1db718557deb")
         expected[BIN + "gnu"] = (
-            259088632, "56eeca487694066d8279c1dcb1683363001baf6d2a0c72b4863ae9d1616c246f")
+            259147936, "1882dede0338068651c7ee551124ed7e8413d62362022bac60db86477147a794")
         self.assertEqual(stage._ROLE_PINS, expected)
         self.assertRaises(ValueError, stage._trusted, ROLES | live.guest_units.units())
 
@@ -206,6 +206,19 @@ class Live(unittest.TestCase):
         self.assertIn("lookup_gate=mounts lookup_clock=refused-5-30s", message)
         self.assertIn("observer_stage=observer-control", message)
         self.assertNotIn("private", message)
+        self.assertNotIn("PASS", self.stdout.getvalue())
+        self.assertTrue(self.closed)
+
+    def test_lookup_auth_refusal_is_sanitized_and_never_counts_as_a_proof(self):
+        console = boots._Console()
+        console.feed(b"private arx-lookup.service: Main process exited, code=exited, status=153/n/a\r\r\n")
+        self.pair.side_effect = boots.BootError("A transport deadline", step="challenge-echo", events=console.events)
+        self.assertEqual(self.invoke(), 1)
+        message = self.stderr.getvalue()
+        self.assertIn("lookup_step=auth-external-reply lookup_errno=access lookup_auth=sent-unconfirmed "
+                      "lookup_uid_gid=dynamic-range lookup_path=/run/dbus/system_bus_socket", message)
+        for raw in ("private", "status=153", "arx-lookup.service"):
+            self.assertNotIn(raw, message)
         self.assertNotIn("PASS", self.stdout.getvalue())
         self.assertTrue(self.closed)
 
