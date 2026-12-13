@@ -86,16 +86,14 @@ class GuestUnits(unittest.TestCase):
                 self.assertNotIn(b"Action=", bundle[name])
                 self.assertEqual(service["StandardInput"], "null")
 
-    def test_fixed_and_dynamic_identities_and_cross_uid_listeners(self):
+    def test_static_identities_and_cross_uid_listeners(self):
         bundle = units()
         passwd, group = base.account_images.PASSWD, base.account_images.GROUP
-        for role, uid in (("candidate", 980), ("observer", 981)):
-            self.assertIn(f"arx-{role}:x:{uid}:{uid}:".encode(), passwd)
+        for role, uid in (("candidate", 980), ("observer", 981), ("lookup", 982)):
+            self.assertIn(f"arx-{role}:x:{uid}:{uid}::/nonexistent:/usr/sbin/nologin\n".encode(), passwd)
             self.assertIn(f"arx-{role}:x:{uid}:\n".encode(), group)
-            self.assertNotIn(b"DynamicUser=", bundle[SERVICES[role]])
-        self.assertNotIn(b"arx-lookup", passwd + group)
+            self.assertNotIn(b"DynamicUser", bundle[SERVICES[role]])
         lookup = parse(bundle[SERVICES["lookup"]])
-        self.assertEqual(lookup["Service"]["DynamicUser"], "yes")
         self.assertEqual(lookup["Unit"]["After"], "arx-observer.service")
         self.assertNotIn(b"RuntimeDirectory", bundle[SERVICES["candidate"]])
         for role, directory in (("lookup", "arxcovo-account-proof"), ("observer", "arxcovo-observer")):

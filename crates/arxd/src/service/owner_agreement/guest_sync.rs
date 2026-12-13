@@ -124,7 +124,7 @@ impl Link {
         let fd = net::accept_with(listener, FLAGS)?;
         match role {
             Role::Candidate => Self::authenticate(fd, "arx-candidate.service", Some(980), until),
-            Role::Service => Self::authenticate(fd, "arx-lookup.service", None, until),
+            Role::Service => Self::authenticate(fd, "arx-lookup.service", Some(982), until),
         }
     }
 

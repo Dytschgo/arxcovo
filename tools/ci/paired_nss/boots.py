@@ -277,16 +277,17 @@ _BUS_ERRNOS = ("none", "access", "unavailable", "other")
 
 
 def _lookup_hints(hints):
-    # Only an equal UID/GID pair in the dynamic range passes entry. Static
-    # means equal non-root IDs below that range. No numeric ID is transported.
+    # ADR 0101 option 1: only the fixed static lookup pair passes entry. A
+    # matched pair in systemd's dynamic range (a DynamicUser= allocation) has
+    # its own entry refusal. No numeric ID is transported.
     for code, hint in list(hints.items()):
         if 82 <= code <= 87 or 94 <= code <= 99:
             # Discovery now has its own codes. Only candidate uses the port.
             del hints[code]
             continue
-        identity = "other" if code < 10 else "dynamic-range"
+        identity = "other" if code < 10 else "fixed"
         hints[code] = f"{hint} lookup_uid_gid={identity}"
-    hints[100] = "lookup_gate=entry lookup_uid_gid=static"
+    hints[100] = "lookup_gate=entry lookup_uid_gid=dynamic-range"
     # The sole socket address and AUTH mechanism are fixed by the guest.
     # A failed send cannot establish receipt, even on a connected stream.
     auth = "not-started"
@@ -300,7 +301,7 @@ def _lookup_hints(hints):
         for offset, error in enumerate(_BUS_ERRNOS):
             hints[128 + index * 4 + offset] = (
                 f"lookup_gate=bus-discovery lookup_step={step} lookup_errno={error} "
-                f"lookup_auth={auth} lookup_uid_gid=dynamic-range lookup_path=/run/dbus/system_bus_socket"
+                f"lookup_auth={auth} lookup_uid_gid=fixed lookup_path=/run/dbus/system_bus_socket"
             )
 
 

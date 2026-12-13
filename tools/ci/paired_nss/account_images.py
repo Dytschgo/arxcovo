@@ -32,8 +32,9 @@ class _User(NamedTuple):
 # guest_provider.rs checks the whole local file, including the final member.
 _FIXTURE = _User("fixture", 1061, 1072, shell="/bin/sh")
 _ALTERNATE = 1073
-# PID 1 allocates the lookup service dynamically. Do not reserve its name or
-# numeric credentials, or install per-unit versions of any of these databases.
+# ADR 0101 option 1: the lookup service runs as a dedicated static, locked
+# non-login identity. dbus-daemon resolves it from these fixed records. Never
+# install per-unit versions of any of these databases.
 _SYSTEM = (
     _User("daemon", 1, 1),
     _User("messagebus", 100, 100),
@@ -42,6 +43,7 @@ _SYSTEM = (
     _User("systemd-timesync", 103, 103),
     _User("arx-candidate", 980, 980),
     _User("arx-observer", 981, 981),
+    _User("arx-lookup", 982, 982),
 )
 # nss-systemd synthesizes root and nobody. Mirror every other fixed login
 # in public drop-ins, so a failed passwd lookup can never fall through to files.

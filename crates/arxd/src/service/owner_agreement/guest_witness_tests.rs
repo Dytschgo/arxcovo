@@ -143,7 +143,7 @@ fn main_credentials_include_every_id_and_the_thread_group() {
     for (main, uid) in [
         (Main::Observer, 981),
         (Main::Subject(Role::Candidate), 980),
-        (Main::Subject(Role::Service), 61184),
+        (Main::Subject(Role::Service), 982),
     ] {
         let peer = Credentials {
             pid: 101,
@@ -183,6 +183,23 @@ fn main_credentials_include_every_id_and_the_thread_group() {
         ] {
             assert_eq!(other.accepts(peer, task), main == other);
         }
+    }
+    // ADR 0101 option 1: never a DynamicUser allocation for the lookup subject.
+    for uid in [0, 980, 981, 983, 61184, 65519] {
+        let peer = Credentials {
+            pid: 101,
+            uid,
+            gid: uid,
+        };
+        let task = Task {
+            pidfs: FileId { dev: 1, ino: 2 },
+            pid: 101,
+            tgid: 101,
+            uids: [uid; 4],
+            gids: [uid; 4],
+            exited: false,
+        };
+        assert!(!Main::Subject(Role::Service).accepts(peer, task), "{uid}");
     }
 }
 

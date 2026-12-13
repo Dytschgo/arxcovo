@@ -241,7 +241,6 @@ fn properties(
     server: &mut UnixStream,
     mut serial: u32,
     main: Credentials,
-    dynamic: bool,
     wrong: Option<&str>,
 ) -> u32 {
     let text = |value: &str| {
@@ -261,7 +260,7 @@ fn properties(
     paths.extend(dropin);
     let mut invocation = b"\x02ay\0\x10\0\0\0".to_vec();
     invocation.extend([5; 16]);
-    let mut expected = vec![
+    let expected = vec![
         (UNIT, "LoadState", text("loaded")),
         (UNIT, "ActiveState", text("active")),
         (UNIT, "SubState", text("running")),
@@ -280,11 +279,10 @@ fn properties(
         (SERVICE, "NoNewPrivileges", boolean(true)),
         (SERVICE, "Restart", text("no")),
         (SERVICE, "NRestarts", number(0)),
-        (SERVICE, "DynamicUser", boolean(dynamic)),
+        // ADR 0101 option 1: the static identity is pinned by name too.
+        (SERVICE, "DynamicUser", boolean(false)),
+        (SERVICE, "User", text("arx-lookup")),
     ];
-    if dynamic {
-        expected.push((SERVICE, "User", text("arx-lookup")));
-    }
     for (interface, key, mut value) in expected {
         let mut body = Vec::new();
         string(&mut body, interface);
@@ -325,7 +323,7 @@ fn observe(server: &mut UnixStream, case: Case, task: super::super::Task) {
         uid: task.uids[0],
         gid: task.gids[0],
     };
-    let serial = properties(server, 9, main, false, wrong);
+    let serial = properties(server, 9, main, wrong);
     if wrong.is_some() {
         return;
     }
@@ -386,8 +384,8 @@ fn guest_pins() -> Pins<'static> {
 fn enrolled() -> Enrollment {
     let mut e = Enrollment::peer(Role::Candidate, &guest_pins(), backing()).unwrap();
     // The private socket pair belongs to the ordinary test login. Exercise
-    // the actual pidfd without needing a DynamicUser allocation on the host.
-    e.profile.fixed = Some((geteuid().as_raw(), getegid().as_raw()));
+    // the actual pidfd without needing the guest's static lookup account.
+    e.profile.fixed = (geteuid().as_raw(), getegid().as_raw());
     e
 }
 
@@ -405,7 +403,7 @@ fn only_canonical_services_and_matching_live_ids_can_enroll() {
     for (unit, uid) in [
         ("arx-candidate.service", 980),
         ("arx-observer.service", 981),
-        ("arx-lookup.service", 61184),
+        ("arx-lookup.service", 982),
     ] {
         let profile = enroll::Profile::named(unit).unwrap();
         assert!(profile.credentials(task(uid)).is_ok());
@@ -420,8 +418,21 @@ fn only_canonical_services_and_matching_live_ids_can_enroll() {
         mixed.tgid += 1;
         assert!(profile.credentials(mixed).is_err());
     }
-    assert!(enroll::LOOKUP.credentials(task(65519)).is_ok());
-    assert!(enroll::LOOKUP.credentials(task(65520)).is_err());
+    // ADR 0101 option 1: only the exact static lookup pair. Never a dynamic
+    // allocation, another proof identity, root or a mismatched pair.
+    assert_eq!(enroll::LOOKUP.fixed, (982, 982));
+    assert!(enroll::LOOKUP.credentials(task(982)).is_ok());
+    for uid in [0, 1, 980, 981, 983, 1061, 61184, 62000, 65519, 65534] {
+        assert!(enroll::LOOKUP.credentials(task(uid)).is_err(), "{uid}");
+    }
+    for (uid, gid) in [(982, 0), (982, 980), (982, 61184), (61184, 982), (0, 982)] {
+        let mut mismatched = task(uid);
+        mismatched.gids = [gid; 4];
+        assert!(
+            enroll::LOOKUP.credentials(mismatched).is_err(),
+            "{uid}:{gid}"
+        );
+    }
     assert!(enroll::Profile::named("arx-lookup@1.service").is_err());
     let mut p = guest_pins();
     assert!(Enrollment::peer(Role::Service, &p, backing()).is_ok());
@@ -431,11 +442,11 @@ fn only_canonical_services_and_matching_live_ids_can_enroll() {
 }
 
 #[test]
-fn each_dynamic_unit_property_is_required_even_with_a_valid_invocation() {
+fn each_static_lookup_unit_property_is_required_even_with_a_valid_invocation() {
     let main = Credentials {
         pid: 42,
-        uid: 62000,
-        gid: 62000,
+        uid: 982,
+        gid: 982,
     };
     let keys = [
         "LoadState",
@@ -459,7 +470,7 @@ fn each_dynamic_unit_property_is_required_even_with_a_valid_invocation() {
         let (client, mut server) = pair();
         let worker = thread::spawn(move || {
             identify(&mut server, 1);
-            properties(&mut server, 7, main, true, wrong);
+            properties(&mut server, 7, main, wrong);
             assert_eq!(server.read(&mut [0]).unwrap(), 0);
         });
         let until = deadline();
@@ -517,7 +528,7 @@ fn original_handle_and_live_state_are_both_required() {
             pidfd_reply(&mut server, serial, task.pidfs, [5; 16]);
             for pass in 0..2 {
                 let wrong = (drift && pass == 1).then_some("InvocationID");
-                serial = properties(&mut server, serial + 1, main, false, wrong);
+                serial = properties(&mut server, serial + 1, main, wrong);
                 if wrong.is_some() {
                     break;
                 }

@@ -178,5 +178,8 @@ impl<M: Measurement> GuestManager<M> {
 }
 
 #[cfg(test)]
+#[path = "guest_manager_hello_replay_tests.rs"]
+mod hello_replay_tests;
+#[cfg(test)]
 #[path = "guest_manager_tests.rs"]
 mod tests;

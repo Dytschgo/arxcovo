@@ -216,7 +216,7 @@ class Live(unittest.TestCase):
         self.assertEqual(self.invoke(), 1)
         message = self.stderr.getvalue()
         self.assertIn("lookup_step=auth-external-reply lookup_errno=access lookup_auth=sent-unconfirmed "
-                      "lookup_uid_gid=dynamic-range lookup_path=/run/dbus/system_bus_socket", message)
+                      "lookup_uid_gid=fixed lookup_path=/run/dbus/system_bus_socket", message)
         for raw in ("private", "status=153", "arx-lookup.service"):
             self.assertNotIn(raw, message)
         self.assertNotIn("PASS", self.stdout.getvalue())

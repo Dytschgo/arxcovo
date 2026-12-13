@@ -99,5 +99,5 @@ def verify(read, base, control, changed, entries):
     _tree(lambda command: read(base, command), _base(entries))
     for altered, blob in enumerate((control, changed)):
         expected = _overlay(account_images._userdb_tar(changed=bool(altered)))
-        _require(len(expected) == 16)
+        _require(len(expected) == 18)  # Name and UID records for 9 fixed users.
         _tree(lambda command: read(blob, command), expected)
