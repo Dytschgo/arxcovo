@@ -288,6 +288,71 @@ fn pending_start_refuses_resubmission_and_cancellation_on_the_same_boot() -> Res
     })
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[test]
+fn v24_pre_spawn_refusals_preserve_the_last_helper_for_the_next_sweep() -> Result<()> {
+    let dir = private_temp();
+    let open = || VmStore::open(dir.path(), NOW);
+    let store = open()?;
+    seed(&store)?;
+    let record = reserve_at(&store, 47, SCOPE)?;
+    let first = StartAttempt {
+        preparation: record.id,
+        boot: input(47).boot,
+        scope: SCOPE.id,
+        supervisor: input(47).invocation,
+        challenge: [31; 16],
+    };
+    let helper = [32; 16];
+    store.transact(|db| begin_start(db, first))?;
+    store.transact(|db| resolve_start(db, first, StartOutcome::Started(helper)))?;
+    drop(store);
+
+    // The first refusal moves the helper into last_started. A second one
+    // must carry it forward even though the preceding attempt had no helper.
+    let mut previous = first;
+    for challenge in [33, 34] {
+        let retry = StartAttempt {
+            challenge: [challenge; 16],
+            ..first
+        };
+        let store = open()?;
+        store.transact(|db| {
+            assert_eq!(last_started(db, retry)?, Some(helper));
+            begin_start(db, retry)
+        })?;
+        drop(store);
+
+        let store = open()?;
+        store.transact(|db| {
+            assert!(resolve_start(db, previous, StartOutcome::NotSubmitted).is_err());
+            assert_eq!(
+                start_attempt(db, record.id)?,
+                Some((retry, StartOutcome::Pending))
+            );
+            assert_eq!(disk_bytes(db)?, Some(12288));
+            resolve_start(db, retry, StartOutcome::NotSubmitted)
+        })?;
+        previous = retry;
+    }
+
+    let store = open()?;
+    store.read_only(|db| {
+        assert_eq!(
+            start_attempt(db, record.id)?,
+            Some((previous, StartOutcome::NotSubmitted))
+        );
+        assert_eq!(last_started(db, previous)?, Some(helper));
+        assert_eq!(disk_bytes(db)?, Some(12288));
+        Ok(())
+    })
+}
+
 #[test]
 fn v24_migrates_existing_v23_grants_and_retains_start_outcomes_across_reopen() -> Result<()> {
     let dir = private_temp();
