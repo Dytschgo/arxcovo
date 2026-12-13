@@ -269,18 +269,18 @@ async fn assert_dev_exec_busy_cancel_and_isolation(
         )
         .await
         .unwrap();
-    let pending = tokio::spawn(handle.await_response());
-    let probe = execution.clone();
-    until(move || probe.is_busy()).await;
+    // rmcp starts the response timer on first poll. Keep the request in flight
+    // until beta has observed the occupied slot, even on a slow Windows runner.
+    until(|| execution.is_busy()).await;
+    let competing = cancellation_stage("busy refusal", call(b, "run_command", run("echo"))).await;
     assert!(
-        call(b, "run_command", run("echo"))
-            .await
-            .unwrap_err()
-            .contains("busy")
+        matches!(competing, Err(reason) if reason.contains("busy")),
+        "expected a busy refusal while the first command was running"
     );
+    let response = cancellation_stage("SDK automatic timeout", handle.await_response()).await;
     assert!(
-        pending.await.unwrap().is_err(),
-        "client-side timeout sends cancellation"
+        matches!(response, Err(rmcp::ServiceError::Timeout { .. })),
+        "expected the SDK timeout to send cancellation"
     );
     let cancelled = || {
         conn.query_row(
