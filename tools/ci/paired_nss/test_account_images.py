@@ -92,9 +92,12 @@ class Accounts(unittest.TestCase):
         users = self.rows(images.PASSWD, 7)
         self.assertEqual(set(users), {
             "root", "nobody", "daemon", "messagebus", "systemd-network",
-            "systemd-resolve", "systemd-timesync", "arx-candidate", "arx-observer", "fixture",
+            "systemd-resolve", "systemd-timesync", "arx-candidate", "arx-observer",
+            "arx-lookup", "fixture",
         })
-        self.assertNotIn("arx-lookup", self.rows(images.GROUP, 4))
+        # ADR 0101 option 1: a dedicated static, locked non-login lookup identity.
+        self.assertEqual(users["arx-lookup"], ["x", "982", "982", "", "/nonexistent", "/usr/sbin/nologin"])
+        self.assertEqual(self.rows(images.GROUP, 4)["arx-lookup"], ["x", "982", ""])
         views = []
         for changed in (False, True):
             raw = images._userdb_tar(changed=changed)

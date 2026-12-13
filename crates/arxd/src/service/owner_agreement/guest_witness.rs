@@ -137,7 +137,8 @@ impl Main {
             && task.matches(credentials, task.pidfs)
             && match self {
                 Self::Subject(Role::Candidate) => uid == 980,
-                Self::Subject(Role::Service) => (61184..=65519).contains(&uid),
+                // ADR 0101 option 1: the static lookup identity.
+                Self::Subject(Role::Service) => uid == 982,
                 Self::Observer => uid == 981,
             }
     }

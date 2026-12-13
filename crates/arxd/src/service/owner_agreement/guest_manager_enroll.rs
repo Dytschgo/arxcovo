@@ -38,24 +38,25 @@ pub(super) fn identify_on(
 pub(super) struct Profile {
     pub(super) id: &'static str,
     pub(super) object: &'static str,
-    // The lookup service has its own DynamicUser allocation on each boot.
-    pub(super) fixed: Option<(u32, u32)>,
+    // ADR 0101 option 1: every proof service, including lookup, runs as its
+    // own static, locked non-login identity. No DynamicUser allocation.
+    pub(super) fixed: (u32, u32),
 }
 
 pub(super) const CANDIDATE: Profile = Profile {
     id: "arx-candidate.service",
     object: "/org/freedesktop/systemd1/unit/arx_2dcandidate_2eservice",
-    fixed: Some((980, 980)),
+    fixed: (980, 980),
 };
 pub(super) const LOOKUP: Profile = Profile {
     id: "arx-lookup.service",
     object: "/org/freedesktop/systemd1/unit/arx_2dlookup_2eservice",
-    fixed: None,
+    fixed: (982, 982),
 };
 const OBSERVER: Profile = Profile {
     id: "arx-observer.service",
     object: "/org/freedesktop/systemd1/unit/arx_2dobserver_2eservice",
-    fixed: Some((981, 981)),
+    fixed: (981, 981),
 };
 
 impl Profile {
@@ -73,10 +74,7 @@ impl Profile {
             gid: task.gids[0],
         };
         require(main.valid() && task.matches(main, task.pidfs))?;
-        require(match self.fixed {
-            Some(ids) => (main.uid, main.gid) == ids,
-            None => main.uid == main.gid && (61184..=65519).contains(&main.uid),
-        })?;
+        require((main.uid, main.gid) == self.fixed)?;
         Ok(main)
     }
 
@@ -170,12 +168,8 @@ impl Profile {
         get(SERVICE, "NoNewPrivileges", wire::variant_bool(true))?;
         get(SERVICE, "Restart", wire::variant_string("no"))?;
         get(SERVICE, "NRestarts", wire::variant_u32(0))?;
-        get(
-            SERVICE,
-            "DynamicUser",
-            wire::variant_bool(self.fixed.is_none()),
-        )?;
-        if self.fixed.is_none() {
+        get(SERVICE, "DynamicUser", wire::variant_bool(false))?;
+        if self.id == LOOKUP.id {
             get(SERVICE, "User", wire::variant_string("arx-lookup"))?;
         }
         Ok(())

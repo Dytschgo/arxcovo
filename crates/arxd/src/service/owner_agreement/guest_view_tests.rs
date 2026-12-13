@@ -76,6 +76,44 @@ fn control_files_keep_local_primary_and_final_supplementary_member() {
 }
 
 #[test]
+fn fixed_accounts_match_account_images_byte_for_byte() {
+    // tools/ci/paired_nss/account_images.py PASSWD and GROUP, verbatim.
+    let system = [
+        ("daemon", 1),
+        ("messagebus", 100),
+        ("systemd-network", 101),
+        ("systemd-resolve", 102),
+        ("systemd-timesync", 103),
+        ("arx-candidate", 980),
+        ("arx-observer", 981),
+        ("arx-lookup", 982),
+    ];
+    let mut passwd = String::from(
+        "root:x:0:0::/root:/bin/sh\nnobody:x:65534:65534::/nonexistent:/usr/sbin/nologin\n",
+    );
+    for (name, id) in system {
+        passwd.push_str(&format!(
+            "{name}:x:{id}:{id}::/nonexistent:/usr/sbin/nologin\n"
+        ));
+    }
+    passwd.push_str("fixture:x:1061:1072::/nonexistent:/bin/sh\n");
+    let bytes = fixed_accounts();
+    assert_eq!(String::from_utf8(bytes.passwd.clone()).unwrap(), passwd);
+    let group = String::from_utf8(bytes.group).unwrap();
+    assert!(group.contains("\narx-observer:x:981:\narx-lookup:x:982:\nbase:x:1072:\n"));
+    assert!(passwd.contains("\narx-lookup:x:982:982::/nonexistent:/usr/sbin/nologin\nfixture:"));
+    // The lookup identity has no supplementary group and collides with no ID.
+    assert_eq!(group.matches("arx-lookup").count(), 1);
+    assert_eq!(group.matches(":982:").count(), 1);
+    assert_eq!(passwd.matches(":982:").count(), 1);
+    assert_eq!(
+        record("arx-lookup", 982, 982, "/usr/sbin/nologin"),
+        "{\"gid\":982,\"homeDirectory\":\"/nonexistent\",\"locked\":true,\"shell\":\"/usr/sbin/nologin\",\"uid\":982,\"userName\":\"arx-lookup\"}\n"
+    );
+    assert!(SYSTEM.contains(&("arx-lookup", 982)));
+}
+
+#[test]
 fn directory_must_have_every_index_and_no_overrides() {
     let dir = tempfile::tempdir().unwrap();
     let held = File::open(dir.path()).unwrap();

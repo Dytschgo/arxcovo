@@ -60,7 +60,6 @@ def units() -> dict[str, bytes]:
         # allow cross-UID connects, with identity checked by the protocol.
         _SYSTEM + "arx-lookup.service": _service(
             "lookup", "gnu", "After=arx-observer.service\n",
-            "DynamicUser=yes\n"
             "RuntimeDirectory=arxcovo-account-proof\n"
             "RuntimeDirectoryMode=0755\n"
             "UMask=0000\n"

@@ -275,8 +275,9 @@ fn trees() -> Observation<(Tree, Tree)> {
 }
 
 // Exact account_images.py profile. No JSON normalization, alternate index,
-// extra record or fall-through to the local passwd file.
-const SYSTEM: [(&str, u32); 7] = [
+// extra record or fall-through to the local passwd file. ADR 0101 option 1
+// gives the lookup service its own static, locked non-login identity.
+const SYSTEM: [(&str, u32); 8] = [
     ("daemon", 1),
     ("messagebus", 100),
     ("systemd-network", 101),
@@ -284,6 +285,7 @@ const SYSTEM: [(&str, u32); 7] = [
     ("systemd-timesync", 103),
     ("arx-candidate", 980),
     ("arx-observer", 981),
+    ("arx-lookup", 982),
 ];
 const NSS: &[u8] = b"passwd: systemd\ngroup: files\ninitgroups: files\nshadow: files\ngshadow: files\nhosts: files\n";
 

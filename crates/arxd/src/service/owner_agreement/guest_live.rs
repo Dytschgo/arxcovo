@@ -88,22 +88,21 @@ fn await_socket(path: &str, limit: Ns) -> Observation<()> {
     }
 }
 
-// Only lookup uses a dynamic identity. A matched, non-root pair below
-// systemd's dynamic range is labelled static. All other rejected pairs
-// (including mismatched IDs) keep the ordinary entry refusal.
-fn entry(user: Option<u32>, uid: u32, gid: u32, detail: &Cell<Option<i32>>) -> Observation<()> {
-    if user.is_none() && uid == gid && (1..61184).contains(&uid) {
+// ADR 0101 option 1: the lookup service's dedicated static, locked
+// non-login identity. dbus-daemon must resolve it from the fixed records.
+const LOOKUP: u32 = 982;
+
+// Each unit admits only its exact static UID=GID pair. A matched lookup pair
+// in systemd's dynamic range (a DynamicUser= allocation) has its own label.
+// All other rejected pairs (including mismatched IDs) keep the entry refusal.
+fn entry(user: u32, uid: u32, gid: u32, detail: &Cell<Option<i32>>) -> Observation<()> {
+    if user == LOOKUP && uid == gid && (61184..=65519).contains(&uid) {
         detail.set(Some(100));
     }
-    require(
-        user.map_or_else(
-            || (61184..=65519).contains(&uid),
-            |expected| uid == expected,
-        ) && gid == uid,
-    )
+    require(user != 0 && uid == user && gid == user)
 }
 
-fn startup(user: Option<u32>, gate: &Cell<Gate>, detail: &Cell<Option<i32>>) -> Observation<Ns> {
+fn startup(user: u32, gate: &Cell<Gate>, detail: &Cell<Option<i32>>) -> Observation<Ns> {
     let uid = rustix::process::getuid().as_raw();
     entry(user, uid, rustix::process::getgid().as_raw(), detail)?;
     gate.set(Gate::ExecGuard);
@@ -304,7 +303,7 @@ fn run(role: Role, horizon: Ns, gate: &Cell<Gate>, detail: &Cell<Option<i32>>) -
 
 fn sealed(
     program: &str,
-    user: Option<u32>,
+    user: u32,
     run: impl FnOnce(Ns, &Cell<Gate>, &Cell<Option<i32>>) -> Checked<()>,
 ) -> Checked<()> {
     // Ordinary libtest invocations must return before any guest setup or
@@ -335,15 +334,15 @@ fn sealed(
 fn candidate() -> Checked<()> {
     sealed(
         "/usr/libexec/arxcovo/candidate",
-        Some(980),
+        980,
         |until, gate, detail| run(Role::Candidate, until, gate, detail),
     )
 }
 
 #[test]
-#[ignore = "requires sealed paired NSS guest and PID 1 dynamic identity"]
+#[ignore = "requires sealed paired NSS guest and the static lookup identity"]
 fn lookup() -> Checked<()> {
-    sealed("/usr/libexec/arxcovo/gnu", None, |until, gate, detail| {
+    sealed("/usr/libexec/arxcovo/gnu", LOOKUP, |until, gate, detail| {
         run(Role::Service, until, gate, detail)
     })
 }
@@ -351,7 +350,7 @@ fn lookup() -> Checked<()> {
 #[test]
 #[ignore = "requires sealed paired NSS guest and both authenticated subjects"]
 fn observer() -> Checked<()> {
-    sealed("/usr/libexec/arxcovo/gnu", Some(981), |until, gate, _| {
+    sealed("/usr/libexec/arxcovo/gnu", 981, |until, gate, _| {
         let view = Enrollment::read(until, gate)?;
         gate.set(Gate::BusDiscovery);
         let (bus, owner) = guest_manager::discover(until)?;
@@ -366,23 +365,42 @@ fn observer() -> Checked<()> {
 }
 
 #[test]
-fn lookup_identity_labels_cannot_admit_a_static_or_mismatched_pair() {
+fn lookup_identity_labels_admit_only_the_exact_static_pair() {
+    assert_eq!(LOOKUP, 982);
     for (uid, gid, allowed, status) in [
+        (982, 982, true, None),
         (0, 0, false, None),
-        (980, 980, false, Some(100)),
-        (61183, 61183, false, Some(100)),
-        (61184, 61184, true, None),
-        (65519, 65519, true, None),
+        (1, 1, false, None),
+        (980, 980, false, None),
+        (981, 981, false, None),
+        (983, 983, false, None),
+        (1061, 1061, false, None),
+        (61183, 61183, false, None),
+        (61184, 61184, false, Some(100)),
+        (62000, 62000, false, Some(100)),
+        (65519, 65519, false, Some(100)),
         (65520, 65520, false, None),
+        (65534, 65534, false, None),
+        (982, 983, false, None),
+        (982, 0, false, None),
+        (0, 982, false, None),
+        (982, 61184, false, None),
         (61184, 61185, false, None),
     ] {
         let detail = Cell::new(None);
-        assert_eq!(entry(None, uid, gid, &detail).is_ok(), allowed);
-        assert_eq!(detail.get(), status);
+        assert_eq!(
+            entry(LOOKUP, uid, gid, &detail).is_ok(),
+            allowed,
+            "{uid}:{gid}"
+        );
+        assert_eq!(detail.get(), status, "{uid}:{gid}");
     }
     let fixed = Cell::new(None);
-    assert!(entry(Some(980), 980, 980, &fixed).is_ok());
-    assert!(entry(Some(981), 980, 980, &fixed).is_err());
+    assert!(entry(980, 980, 980, &fixed).is_ok());
+    assert!(entry(981, 981, 981, &fixed).is_ok());
+    assert!(entry(981, 980, 980, &fixed).is_err());
+    assert!(entry(980, 61184, 61184, &fixed).is_err());
+    assert!(entry(0, 0, 0, &fixed).is_err());
     assert_eq!(fixed.get(), None);
 }
 
