@@ -895,7 +895,11 @@ fn session_refuses_unsolicited_traffic_and_unknown_units_without_sending() {
         finished.recv().unwrap();
         server.write_all(b"l").unwrap();
         sent.send(()).unwrap();
-        assert_eq!(server.read(&mut [0]).unwrap(), 0);
+        match server.read(&mut [0]) {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("unexpected peer traffic after stray byte: {other:?}"),
+        }
     });
     let until = deadline();
     let mut session = open_session(client, until);
