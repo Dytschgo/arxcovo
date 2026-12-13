@@ -1,4 +1,4 @@
-//! Test guest only. The only installable program is fixed here. No caller
+//! Test guest only. All installable programs are fixed here. No caller
 //! supplies instructions, flags, syscall numbers or pointers.
 use super::account_exchange::{Missing, Observation};
 use libc::{sock_filter, sock_fprog};
@@ -44,8 +44,45 @@ fn synchronized(result: libc::c_long) -> Observation<()> {
     (result == 0).then_some(()).ok_or(Missing)
 }
 
+#[cfg(test)]
+const OPENAT2_NOSYS: [sock_filter; 6] = {
+    assert!(libc::SYS_openat2 == 437 && libc::ENOSYS == 38);
+    [
+        insn(LOAD, 4, 0, 0),
+        insn(EQ, ARCH, 0, 3),
+        insn(LOAD, 0, 0, 0),
+        insn(EQ, 437, 0, 1),
+        insn(RET, libc::SECCOMP_RET_ERRNO | 38, 0, 0),
+        insn(RET, ALLOW, 0, 0),
+    ]
+};
+
+enum FixedFilter {
+    Exec,
+    #[cfg(test)]
+    Openat2Nosys,
+}
+
 pub(super) fn install() -> Observation<()> {
-    let mut program = PROGRAM;
+    install_fixed(FixedFilter::Exec)
+}
+
+// Model only the native openat2 errno from systemd v259.5 RestrictSUIDSGID.
+// This is an additional filter for the disposable host test child only.
+#[cfg(test)]
+pub(super) fn deny_openat2_for_test() -> Observation<()> {
+    install_fixed(FixedFilter::Openat2Nosys)
+}
+
+fn install_fixed(which: FixedFilter) -> Observation<()> {
+    let mut exec = PROGRAM;
+    #[cfg(test)]
+    let mut denial = OPENAT2_NOSYS;
+    let program: &mut [sock_filter] = match which {
+        FixedFilter::Exec => &mut exec,
+        #[cfg(test)]
+        FixedFilter::Openat2Nosys => &mut denial,
+    };
     let filter = sock_fprog {
         len: u16::try_from(program.len()).map_err(|_| Missing)?,
         filter: program.as_mut_ptr(),
