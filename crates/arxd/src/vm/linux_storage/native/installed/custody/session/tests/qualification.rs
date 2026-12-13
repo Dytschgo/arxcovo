@@ -23,6 +23,7 @@ use std::{
 };
 
 mod reopen;
+mod writer_pin;
 
 enum Disconnect {
     Before(Effect),
