@@ -1,3 +1,74 @@
+## Docs Batch 68 — main `848fa77b2` (2026-12-14)
+
+**All D2-2 pre-switch preparation is merged: slices P1–P3, B0, B1, 1b and 1c, and the ADR 0101 amendments [#979](https://github.com/Dytschgo/arxcovo/pull/979), [#982](https://github.com/Dytschgo/arxcovo/pull/982), [#986](https://github.com/Dytschgo/arxcovo/pull/986) and [#987](https://github.com/Dytschgo/arxcovo/pull/987). The code is still at `d2-1` / `0xc1`. The atomic D2-2 release switch (PR B2) is in flight on Claude Opus 5.5 high and had no PR number when this batch was written.** Last merged PR: [#987](https://github.com/Dytschgo/arxcovo/pull/987) (`848fa77b2c14597ef96a1a6999b87a01ec7d0d6d`, tree `715324fef`). The shared auto-continue retry cap stays at **1 of 3 used**, with 2 retries left, and D2-3 frozen-commit qualification keeps its separate 2-run allowance. Installed Linux host paths, KVM, Sentinel installed-service paths, live Proof 2 and Proof 3 on these new heads, and LH-07/08 remain **unverified on real hardware**.
+
+This batch records #982–#987. Each merge tree matched its final PR head tree. Each merged head had `agent-review` success, `ratchet`, `authority fence (ubuntu-latest)` and the `verify` checks on all three platforms green.
+
+- [#982](https://github.com/Dytschgo/arxcovo/pull/982) (`0de3cc89f`, tree `2b143577f`, fix 1 of 3): Docs Batch 67 and the ADR 0101 `arx-lookup` activation addendum. Claude Sonnet 5.5 high built it. Astra high failed [R1](https://github.com/Dytschgo/arxcovo/pull/982#issuecomment-7694961700) and passed [R2](https://github.com/Dytschgo/arxcovo/pull/982#issuecomment-7695219575). Neon high failed [R1](https://github.com/Dytschgo/arxcovo/pull/982#issuecomment-7695051637) and passed [R2](https://github.com/Dytschgo/arxcovo/pull/982#issuecomment-7695283470). `ci-time-budget` was also green.
+
+### D2-2 PR P3: compiled digests, release manifest verifier and build script
+
+[#983](https://github.com/Dytschgo/arxcovo/pull/983) merged as `c3dbb772e` (tree `e6354f5cc`, fix 1 of 3). Claude Opus 5.5 high built and fixed it.
+
+- [`build.rs`](../crates/arxd/build.rs) now compiles `COMPILED_B1_SHA256` and `COMPILED_LOOKUP_SHA256`. A build marked as a release fails without both.
+- Adds the dormant, `#![forbid(unsafe_code)]` [`release_manifest`](../crates/arxd/src/service/release_manifest.rs) verifier. It has a compiled-pin policy for the second build stage (`arxd`) and a lookup policy for the first (`arx-lookup`).
+- Adds [`build-linux-release.py`](../scripts/build-linux-release.py) and its 17 offline tests.
+
+Astra high failed [R1](https://github.com/Dytschgo/arxcovo/pull/983#issuecomment-7695297720) (the first-stage lookup could never pass its own verifier, and the workflow contract test failed) and passed [R2](https://github.com/Dytschgo/arxcovo/pull/983#issuecomment-7696096781). Neon high failed [R1](https://github.com/Dytschgo/arxcovo/pull/983#issuecomment-7695364267), passed [R2](https://github.com/Dytschgo/arxcovo/pull/983#issuecomment-7696139935) and passed a [post-sync review](https://github.com/Dytschgo/arxcovo/pull/983#issuecomment-7696669173). The [hosted Ubuntu job](https://github.com/Dytschgo/arxcovo/actions/runs/49272023964/job/151602116641) ran 35 distinct `service::release_manifest` tests and the 17 offline tests. `ratchet` read `unsafe_blocks: 795 -> 795`, `clippy_pedantic_warnings: 7 -> 7` and `rust_files_over_2000_lines: 0 -> 0`. The real two-stage release build and the installed and Sentinel paths are **unverified on real hardware**.
+
+### D2-2 PR P2: activation-bound post-stop receipts
+
+[#984](https://github.com/Dytschgo/arxcovo/pull/984) merged as `460889a06` (tree `c4aa86a2c`, fix 3 of 3, so its fix budget is used up). Claude Opus 5.5 high built and fixed it.
+
+- `owner_query` requires six fields, including `Result` and `InvocationID`. Linux Stop and Uninstall plans remember failures and the invocation across all their queries.
+- Adds `#![forbid(unsafe_code)]` [`post_stop_receipt.rs`](../crates/arxd/src/service/post_stop_receipt.rs): one `activation.receipt` file, with `activation.committing` as the two-phase commit guard, and `PROC_SUPER_MAGIC` checks on `/proc` and `/proc/self`.
+- Adds `Operation::PostStopSettled` before artifact removal and `Operation::RetirePostStop` at the end of Uninstall. Retirement keeps the verified state-directory handle and its `(dev, ino)`.
+
+Astra high failed [R1](https://github.com/Dytschgo/arxcovo/pull/984#issuecomment-7695569526), [R2](https://github.com/Dytschgo/arxcovo/pull/984#issuecomment-7697028478) and [R3](https://github.com/Dytschgo/arxcovo/pull/984#issuecomment-7697992818), and passed [R4](https://github.com/Dytschgo/arxcovo/pull/984#issuecomment-7698621541). Neon high failed [R1](https://github.com/Dytschgo/arxcovo/pull/984#issuecomment-7695637600) (`ratchet` was red on a file over 2,000 lines) and passed [R2](https://github.com/Dytschgo/arxcovo/pull/984#issuecomment-7697055987), [R3](https://github.com/Dytschgo/arxcovo/pull/984#issuecomment-7698014554) and [R4](https://github.com/Dytschgo/arxcovo/pull/984#issuecomment-7698653639). Real systemd unit GC and `reset-failed`, the `ExecStopPost` `INVOCATION_ID`, packaged procfs and the Sentinel paths are **unverified on real hardware**.
+
+### Owner decisions 1A, 2A, 3A and S1
+
+Astra's [R1 on #985](https://github.com/Dytschgo/arxcovo/pull/985#issuecomment-7696333233) failed the P1/B2 per-item gate, stopped the lookup-image item and escalated to Dylan. Dylan answered directly on 2026-12-14.
+
+[#986](https://github.com/Dytschgo/arxcovo/pull/986) (`6d8f30ee1`, tree `316ece6d6`, fix 1 of 3) is the docs-only [ADR 0101 record](adr/0101-limited-root-service-handshake.md#owner-decision-2026-12-14-pr-985-p1b2-security-gate-resolution). Claude Sonnet 5.5 high built it.
+
+- **1A:** a kernel filter that blocks re-exec of `arx-lookup`, plus root-owned filesystem custody for `arx-lookup`, glibc and NSS. 1B was rejected.
+- **2A:** `arx-lookup` checks completeness on every call through the userdb `io.systemd.Multiplexer` Varlink socket whenever `nsswitch.conf` names `systemd`, under `#![forbid(unsafe_code)]`, with no ADR relaxation. 2B was rejected.
+- **3A:** only the binding write in standalone owner CLI `install` and `configure` is exempt from live lookup agreement. `Operation::StartPreflight` was not exempt. 3B was rejected.
+
+Astra high failed [R1](https://github.com/Dytschgo/arxcovo/pull/986#issuecomment-7699196227) (3A was too wide) and passed [R2](https://github.com/Dytschgo/arxcovo/pull/986#issuecomment-7699301343). Neon high passed [R1](https://github.com/Dytschgo/arxcovo/pull/986#issuecomment-7699214398) and [R2](https://github.com/Dytschgo/arxcovo/pull/986#issuecomment-7699321938). All 17 checks on the merged head were green, `ci-time-budget` included.
+
+[#987](https://github.com/Dytschgo/arxcovo/pull/987) (`848fa77b2`, tree `715324fef`) is the docs-only [S1 amendment](adr/0101-limited-root-service-handshake.md#owner-decision-2026-12-14-startpreflight-option-s1-and-start-before-enable), also from Dylan's direct 2026-12-14 decision. Claude Sonnet 5.5 high built it.
+
+- **S1:** 3A now also covers standalone CLI `Operation::StartPreflight`. S2 and 3B stay rejected. `arxd.service` still requires live agreement.
+- Linux `Action::Start` runs `start` before `enable`. This supersedes ADR 0014's order on Linux only.
+
+Astra high passed [R1](https://github.com/Dytschgo/arxcovo/pull/987#issuecomment-7700700672). Neon high passed [R1](https://github.com/Dytschgo/arxcovo/pull/987#issuecomment-7700739386) and a [post-sync review](https://github.com/Dytschgo/arxcovo/pull/987#issuecomment-7701829802).
+
+### D2-2 PR P1: dormant production lookup adapters
+
+[#985](https://github.com/Dytschgo/arxcovo/pull/985) merged as `7d60cc014` (tree `0364f1cff`, fix 2 of 3). Claude Opus 5.5 high built and fixed it.
+
+- Adds the dormant production [`owner_agreement`](../crates/arxd/src/service/owner_agreement) adapters and `AgreedResolver`. New production modules forbid unsafe code.
+- **1A:** a 12-instruction cBPF no-exec filter installed through the existing `unsafe` installer, a `/proc/<pid>/status` check of `NoNewPrivs: 1` and `Seccomp: 2` on every sample, and a Unix-socket child test that proves a later exec dies with `SIGSYS`.
+- **2A:** the Varlink client compares the exact shell and caps each frame at 64 KiB, terminator included.
+- **3b:** checks live `Restart=no` / `NRestarts=0` and the locked `/etc/shadow` entry.
+- **3A:** stays dormant.
+
+Astra high failed [R1](https://github.com/Dytschgo/arxcovo/pull/985#issuecomment-7696333233) and [R2](https://github.com/Dytschgo/arxcovo/pull/985#issuecomment-7700357398) and passed [R3](https://github.com/Dytschgo/arxcovo/pull/985#issuecomment-7701278057) on all four owner items. Neon high failed [R1](https://github.com/Dytschgo/arxcovo/pull/985#issuecomment-7696490046) and [R2](https://github.com/Dytschgo/arxcovo/pull/985#issuecomment-7700468762) and passed [R3](https://github.com/Dytschgo/arxcovo/pull/985#issuecomment-7701282231). The [hosted Ubuntu job](https://github.com/Dytschgo/arxcovo/actions/runs/49301708805/job/151695440071) ran 4,170 tests, all passed, with 46 skipped. `ratchet` read `unsafe_blocks: 795 -> 795`, `clippy_pedantic_warnings: 7 -> 7` and `rust_files_over_2000_lines: 0 -> 0`. Real systemd, D-Bus, userdb, `/etc/shadow`, pidfd, watchdog and Sentinel paths are **unverified on real hardware**.
+
+### CI time and main runs
+
+`ci-time-budget` is advisory. On the final PR heads it was green for #982 and #986. It was red for #983 (main run wall 1,368 s) and #984 (1,428 s), both over the 900 s budget, and for #985 and #987, whose cited main runs had not succeeded.
+
+The main CI runs after the [#986 merge](https://github.com/Dytschgo/arxcovo/actions/runs/49295429538) and the [#985 merge](https://github.com/Dytschgo/arxcovo/actions/runs/49305750987) did not go green: hosted macOS jobs were cancelled because no runner acquired them, so the `verify` jobs failed. The #986 run ended in failure and the #985 run in cancellation, each on attempt 2. The [main run after the #987 merge](https://github.com/Dytschgo/arxcovo/actions/runs/49314157889) had not finished when this batch was written.
+
+### In flight and remaining
+
+**In flight:** PR B2, the atomic `0x1c1` / `d2-2` switch. It wires in the dormant adapters, compiled pins and release verifier, and under S1 must test the plan order and that `enable` does not run when `start` fails. It needs a security review from a different model family than its builder.
+
+**Remaining path:** B2 → C, B1 and M1 launch → D, Step 3c-2 (B2 witness) → D2-3 → Steps 3d and 3e → Steps 4 and 5 → Sentinel LH-07/08. TEST stays closed.
+
 ## Docs Batch 67 — main `56a57561f` (2026-12-14)
 
 **The pre-D2-2 [ADR 0101 amendment](adr/0101-limited-root-service-handshake.md#owner-decision-2026-12-14-pre-d2-2-amendment) is merged, and three more dormant D2-2 slices ([#978](https://github.com/Dytschgo/arxcovo/pull/978), [#980](https://github.com/Dytschgo/arxcovo/pull/980) and [#981](https://github.com/Dytschgo/arxcovo/pull/981)) landed at `d2-1` / `0xc1`.** Last merged PR: [#981](https://github.com/Dytschgo/arxcovo/pull/981) (`56a57561f53f264813d089312c0e8529b8eda446`, tree `cc926e5bb`). Standing auto-continue retry counter: **1 of 3 used**. Installed Linux host paths, KVM, Sentinel installed-service paths, live Proof 2 and Proof 3 on these new heads, and LH-07/08 remain **unverified on real hardware**.
