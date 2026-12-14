@@ -115,6 +115,39 @@ test('the archive layout includes the build and both shards on the Windows execu
   assertSplitInvalid(data, 'missing independent Windows checks job');
 });
 
+test('the fenced layout adds the Linux authority fence as a worker every gate waits for', () => {
+  const data = splitSample(Array(6).fill([0, 200, 530]), Array(3).fill([850, 860, 870]));
+  const first = data.jobs.jobs.find(job => job.name === 'rust (windows-latest)');
+  const build = { ...first, id: 11, name: 'rust (windows-latest, build)', completed_at: iso(450) };
+  const checks = { ...first, id: 12, name: 'rust (windows-latest, checks)' };
+  const fence = { ...first, id: 13, name: 'authority fence (ubuntu-latest)', labels: [RUST_UBUNTU_RUNNER], completed_at: iso(840) };
+  Object.assign(first, { name: 'rust (windows-latest, shard 1/2)', created_at: iso(450), started_at: iso(500), completed_at: iso(800) });
+  const second = { ...first, id: 10, name: 'rust (windows-latest, shard 2/2)', completed_at: iso(850) };
+  data.jobs.jobs.push(second, build, checks, fence);
+  data.jobs.total_count = 13;
+  for (const gate of data.jobs.jobs.filter(job => job.name.startsWith('verify ('))) {
+    gate.steps = [{ name: 'Verify Windows nextest execution coverage', status: 'completed', conclusion: 'success' }];
+  }
+  const result = measure(data);
+  assert.deepEqual([result.credit, result.longestJobSeconds], ['applied', 640]);
+  assert.ok(result.jobs.some(job => job.name === fence.name));
+  fence.conclusion = 'failure';
+  assert.equal(measure(data).credit, 'withheld:not-green');
+  fence.conclusion = 'success';
+  fence.labels = ['ubuntu-latest'];
+  assertSplitInvalid(data, 'authority fence on the unpinned runner label');
+  fence.labels = [RUST_UBUNTU_RUNNER];
+  fence.completed_at = iso(851);
+  assertSplitInvalid(data, 'gates created before the authority fence completed');
+  fence.completed_at = iso(840);
+  fence.name = 'rust (windows-latest, unexpected)';
+  assertSplitInvalid(data, 'missing authority fence job');
+  fence.name = 'authority fence (ubuntu-latest)';
+  data.jobs.jobs.pop();
+  data.jobs.total_count = 12;
+  assert.equal(measure(data).credit, 'applied', 'the twelve-job main baseline before the fence stays measurable');
+});
+
 test('early-created nine-job gates are invalid and retain the original 900-second wall rule', () => {
   for (const seconds of [900, 901, 1000]) {
     const data = splitSample(undefined, Array(3).fill([0, 400, 500]), seconds);
