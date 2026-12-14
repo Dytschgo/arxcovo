@@ -33,6 +33,12 @@ platform = 'cfg(target_os = "linux")'
 filter = 'binary_id(arxd::supervisor_seccomp_hosted) & test(=supervisor_seccomp_hosted)'
 success-output = "final"
 
+# Show whether the real-kernel exec monitor cases passed or which perf denial skipped them.
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "linux")'
+filter = 'binary_id(arxd::exec_monitor_hosted) & test(=exec_monitor_hosted)'
+success-output = "final"
+
 # Inherit the default test configuration and capture identities from each CI run.
 [profile.windows-ci.junit]
 path = "junit.xml"

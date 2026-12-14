@@ -72,6 +72,35 @@ mod supervisor_seccomp;
 pub fn install_supervisor_filter_for_hosted_test() -> std::io::Result<[u8; 32]> {
     supervisor_seccomp::install_supervisor_filter()
 }
+
+/// ADR 0101 per-task `remove_on_exec` exec monitor. Dormant at `d2-1`:
+/// nothing in the service arms or checks one yet.
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    )
+))]
+mod exec_monitor;
+
+/// The production exec monitor, exposed only for the single-threaded
+/// `exec_monitor_hosted` kernel test binary.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[doc(hidden)]
+pub mod exec_monitor_for_hosted_test {
+    pub use super::exec_monitor::{
+        ExecMonitor, ExecMonitorError, GenerationMonitor, InvalidationReason, MonitorBackend,
+        MonitorState,
+    };
+}
 #[cfg(unix)]
 pub mod unix;
 #[cfg(windows)]

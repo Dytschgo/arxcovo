@@ -53,12 +53,18 @@ tempfile = "=3.23.0"
 rustix = { version = "=1.1.6", features = ["termios", "thread"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64", target_pointer_width = "64", any(target_env = "gnu", target_env = "musl")))'.dependencies]
-# The ADR 0101 account exchange transport, including its fresh challenges.
-rustix = { version = "=1.1.6", features = ["event", "net", "rand", "time"] }
+# The ADR 0101 account exchange transport, including its fresh challenges,
+# and the exec monitor's one-page perf control mapping.
+rustix = { version = "=1.1.6", features = ["event", "mm", "net", "param", "rand", "time"] }
 
 # Single-threaded real-kernel seccomp proofs; a no-op off Linux x86-64.
 [[test]]
 name = "supervisor_seccomp_hosted"
+harness = false
+
+# Single-threaded real-kernel exec monitor proofs; a no-op off Linux x86-64.
+[[test]]
+name = "exec_monitor_hosted"
 harness = false
 
 [dev-dependencies]
