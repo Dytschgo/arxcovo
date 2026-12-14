@@ -67,6 +67,34 @@ class Stream(io.BytesIO):
         self.blocking = blocking
 
 
+class Pipe(Stream):
+    """A nonblocking serial pipe: None (EAGAIN) while open and empty, b"" once closed."""
+
+    def __init__(self, data=b"", fd=30, *, open=True):
+        super().__init__(data, fd)
+        self.open = open
+        self.reads = []
+        self.taken = 0
+
+    def read(self, n=-1):
+        self.reads.append(n)
+        chunk = super().read(n)
+        self.taken += len(chunk)
+        return chunk if chunk or not self.open else None
+
+    def exit(self, data):
+        """The child writes its last burst, then its end of the pipe closes."""
+        position = self.tell()
+        self.seek(0, io.SEEK_END)
+        self.write(data)
+        self.seek(position)
+        self.open = False
+
+
+# Over 4 KiB of benign lines below the per-line cap, then a private-text marker.
+BURST = (b"y" * 1000 + b"\n") * 20 + b"Kernel panic - not syncing: private\n"
+
+
 def ready(read, write, errors, timeout):
     return read, write, []
 
@@ -477,6 +505,75 @@ class Console(unittest.TestCase):
         self.assertEqual((console.remaining, console.partial), (0, b""))
 
 
+class FinalDrain(unittest.TestCase):
+    def setUp(self):
+        self.now = 100 * 10**9
+        self.clock = self.enterContext(patch.object(boots.time, "monotonic_ns", return_value=self.now))
+        self.select = self.enterContext(patch.object(boots.select, "select", side_effect=ready))
+        self.transport = boots._Transport(self.now + boots.REAP_NS)
+
+    def drain(self, pipe):
+        self.transport.pipe = pipe
+        self.transport._final_drain()
+        for c in self.select.call_args_list:
+            self.assertEqual(c.args, ([pipe], [], [], 0))
+
+    def test_byte_cap_stops_a_flood_without_waiting_for_eof(self):
+        cap = boots._Transport.FINAL
+        pipe = Pipe(b"x" * (cap - 1) + b"\nKernel panic\n" + b"x" * cap)
+        self.drain(pipe)
+        self.assertEqual(pipe.tell(), cap)
+        self.assertEqual(pipe.reads, [boots._Transport.CHUNK] * (cap // boots._Transport.CHUNK))
+        self.assertIs(self.transport.pipe, pipe)
+        self.assertNotIn("panic", self.transport.console.events)
+
+    def test_read_count_cap_bounds_trickling_short_reads(self):
+        pipe = Pipe(b"x" * boots._Transport.FINAL)
+        pipe.read = Mock(side_effect=lambda n: b"x")
+        self.drain(pipe)
+        self.assertEqual(pipe.read.call_count, boots._Transport.FINAL // boots._Transport.CHUNK)
+
+    def test_eagain_not_ready_and_eof_stop_immediately_and_quietly(self):
+        for error in (BlockingIOError(11, "private"), InterruptedError(), ValueError("closed")):
+            with self.subTest(error=type(error).__name__):
+                self.select.reset_mock()
+                pipe = Pipe(b"Kernel panic\n")
+                pipe.read = Mock(side_effect=error)
+                self.drain(pipe)
+                pipe.read.assert_called_once()
+                self.assertIs(self.transport.pipe, pipe)
+        self.select.reset_mock()
+        pipe = Pipe()
+        self.drain(pipe)
+        self.assertEqual(pipe.reads, [boots._Transport.CHUNK])
+        self.assertIs(self.transport.pipe, pipe)
+        self.select.reset_mock(side_effect=True)
+        self.select.return_value = ([], [], [])
+        pipe = Pipe(b"Kernel panic\n")
+        self.drain(pipe)
+        self.assertEqual(pipe.reads, [])
+        self.select.side_effect = ready
+        self.select.reset_mock()
+        pipe = Pipe(b"Kernel panic\n", open=False)
+        self.drain(pipe)
+        self.assertIsNone(self.transport.pipe)
+        self.assertEqual(len(pipe.reads), 2)
+        self.assertIn("panic", self.transport.console.events)
+        self.transport._final_drain()
+
+    def test_cleanup_reserve_is_never_spent(self):
+        pipe = Pipe(b"Kernel panic\n" * 1000)
+        self.clock.return_value = self.transport.stop
+        self.drain(pipe)
+        self.assertEqual((pipe.reads, self.select.call_count), ([], 0))
+        # The cutoff passes mid-drain: no further poll or read, and no raise.
+        self.clock.side_effect = [self.now, self.transport.stop + 1]
+        self.drain(pipe)
+        self.assertEqual(pipe.reads, [boots._Transport.CHUNK])
+        self.assertEqual(self.select.call_count, 1)
+        self.assertIn("panic", self.transport.console.events)
+
+
 class Pair(unittest.TestCase):
     def setUp(self):
         def stub(module, name, **kw):
@@ -744,6 +841,44 @@ class Pair(unittest.TestCase):
         self.assertGreater(len(reads), boots._Console.LIMIT // 4096)
         self.assertTrue(pipe.closed)
         self.kill.assert_not_called()
+
+    def test_proof_eof_during_serial_burst_keeps_the_final_marker(self):
+        # Each _ready turn drains one 4 KiB chunk, so proof EOF arrives with
+        # most of the burst and the trailing marker still in the pipe.
+        pipe = self.procs[0].stdout = Pipe(BURST)
+        self.sockets[0] = (Stream(READY[:5]), Stream())
+        boots.socket.socketpair.side_effect = self.sockets
+        with self.assertRaises(boots.BootError) as failure:
+            self.run_job()
+        self.assertEqual(str(failure.exception), "A transport truncated step=READY console=serial,panic")
+        self.assertNotIn("private", str(failure.exception))
+        self.assertGreater(len(BURST), 2 * boots._Transport.CHUNK)
+        self.assertEqual((pipe.taken, pipe.closed), (len(BURST), True))
+        self.assertTrue(all(n <= boots._Transport.CHUNK for n in pipe.reads))
+        self.kill.assert_called_once_with(500, 9)
+        self.assertEqual(self.launch.call_count, 1)
+
+    def test_child_exit_leaves_a_final_marker_that_is_still_reported(self):
+        proc = self.procs[0]
+        pipe = proc.stdout = Pipe()
+
+        def exited():
+            pipe.exit(BURST)
+            return 1
+
+        proc.poll.side_effect = exited
+        proc.returncode = 1
+        proc.wait.side_effect = [1]
+        with self.assertRaises(boots.BootError) as failure:
+            self.run_job()
+        self.assertEqual(str(failure.exception), "A transport exit step=clean-exit console=serial,panic")
+        self.assertEqual((pipe.taken, pipe.closed), (len(BURST), True))
+        # After exit only zero-timeout polls ran: the drain never waited.
+        exit_polls = self.select.call_args_list[-6:]
+        self.assertEqual([c.args for c in exit_polls], [([pipe], [], [], 0)] * 6)
+        self.assertEqual(proc.wait.call_args_list, [call(timeout=79)])
+        self.kill.assert_not_called()
+        self.assertEqual(self.launch.call_count, 1)
 
     def test_continuous_output_cannot_extend_deadline_or_hide_reap_failure(self):
         proc = self.procs[0]
