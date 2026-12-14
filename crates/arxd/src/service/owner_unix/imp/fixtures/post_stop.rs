@@ -3,7 +3,7 @@
 use super::*;
 use crate::service::{
     owner_plan::{Action, OwnerContext, owner_plan},
-    post_stop_receipt::{Activation, RECEIPT, RECEIPT_MAX},
+    post_stop_receipt::{Activation, COMMITTING, RECEIPT, RECEIPT_MAX},
 };
 
 /// The other generation of an upgrade or rollback.
@@ -93,7 +93,15 @@ fn script(m: &mut Manager, generation: [u8; 32], queries: Vec<Unit>, commands: u
         results: (0..commands).map(|_| Ok(())).collect(),
         calls: vec![],
         generation,
+        flush_fails: false,
     };
+}
+/// Make every later state-root flush of the scripted owner fail or pass.
+fn fail_flush(m: &mut Manager, fails: bool) {
+    let Runner::Script { flush_fails, .. } = &mut m.runner else {
+        panic!("scripted owner only");
+    };
+    *flush_fails = fails;
 }
 fn plan(m: &Manager, action: Action) -> Vec<Operation> {
     owner_plan(
@@ -434,6 +442,37 @@ fn scripted_failed_result_anywhere_in_the_plan_refuses_at_once() {
     m.execute(&[Operation::Expect(owner_query::Expect::Installed)])
         .unwrap();
 }
+/// Two distinct non-empty `InvocationID`s within one stop or uninstall plan
+/// are ambiguous: the plan refuses at the second one, before any removal,
+/// whichever activation the receipt names.
+#[test]
+fn scripted_two_manager_invocations_in_one_plan_refuse() {
+    for action in [Action::Stop, Action::Uninstall] {
+        let observations = if action == Action::Uninstall { 5 } else { 3 };
+        for named in [INVOCATION, OLDER] {
+            for at in 1..observations {
+                let label = format!("{action:?} second id at {at} receipt {:02x}", named[0]);
+                let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
+                installed(&m);
+                layout(&m);
+                let done = record(named, OUTGOING).done();
+                put(&m, RECEIPT, &done);
+                let mut queries = vec![stopped(true, Some(INVOCATION)); observations];
+                queries[at] = stopped(true, Some(OLDER));
+                let ops = plan(&m, action);
+                script(&mut m, OUTGOING, queries, 3);
+                assert_eq!(m.execute(&ops), Err(Error::Manager), "{label}");
+                refused_before_removal(&m, &label);
+                assert_eq!(
+                    calls(&m).iter().filter(|v| v[0] == "query").count(),
+                    at + 1,
+                    "{label}"
+                );
+                assert_eq!(receipt(&m), Some(done), "{label}");
+            }
+        }
+    }
+}
 trait WithResult {
     fn with(self, succeeded: bool) -> Self;
 }
@@ -451,6 +490,8 @@ enum Cut {
     BeforeRetirement,
     /// After the unlink, before the directory flush returned.
     AfterUnlink,
+    /// The directory flush after the unlink failed.
+    FailedFlush,
 }
 /// ADR 0101 upgrade and rollback with ADR 0014 install → uninstall in both
 /// directions: the outgoing generation stops and uninstalls, the incoming
@@ -460,7 +501,12 @@ enum Cut {
 #[test]
 fn scripted_rollback_before_the_first_start_of_the_next_generation() {
     for (outgoing, incoming) in [(OUTGOING, INCOMING), (INCOMING, OUTGOING)] {
-        for cut in [Cut::Never, Cut::BeforeRetirement, Cut::AfterUnlink] {
+        for cut in [
+            Cut::Never,
+            Cut::BeforeRetirement,
+            Cut::AfterUnlink,
+            Cut::FailedFlush,
+        ] {
             let label = format!("{:02x} -> {:02x} {cut:?}", outgoing[0], incoming[0]);
             let (dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
             installed(&m);
@@ -485,10 +531,25 @@ fn scripted_rollback_before_the_first_start_of_the_next_generation() {
             script(&mut m, outgoing, vec![seen; 5], 3);
             match cut {
                 Cut::Never => m.execute(&uninstall).unwrap(),
-                Cut::BeforeRetirement | Cut::AfterUnlink => {
-                    m.execute(&uninstall[..uninstall.len() - 1]).unwrap();
+                Cut::BeforeRetirement | Cut::AfterUnlink | Cut::FailedFlush => {
+                    if matches!(cut, Cut::FailedFlush) {
+                        fail_flush(&mut m, true);
+                        assert_eq!(m.execute(&uninstall), Err(Error::Permissions), "{label}");
+                        assert_eq!(receipt(&m), None, "{label}");
+                    } else {
+                        m.execute(&uninstall[..uninstall.len() - 1]).unwrap();
+                    }
                     if matches!(cut, Cut::AfterUnlink) {
                         std::fs::remove_file(state_path(&dir, &m).join(RECEIPT)).unwrap();
+                    }
+                    if matches!(cut, Cut::AfterUnlink | Cut::FailedFlush) {
+                        // Visible absence is not durable retirement: the
+                        // retry flushes the held state root and refuses
+                        // while that flush fails.
+                        script(&mut m, outgoing, vec![settled_unit(Query::Absent); 5], 1);
+                        fail_flush(&mut m, true);
+                        assert_eq!(m.execute(&uninstall), Err(Error::Permissions), "{label}");
+                        assert_eq!(receipt(&m), None, "{label}");
                     } else {
                         // The incoming binary never vouches for it.
                         script(&mut m, incoming, vec![settled_unit(Query::Absent)], 0);
@@ -558,68 +619,164 @@ fn scripted_retirement_requires_the_proven_receipt() {
     m.execute(&[Operation::PostStopSettled]).unwrap();
     std::fs::remove_file(state_path(&dir, &m).join(RECEIPT)).unwrap();
     put(&m, RECEIPT, &other);
-    assert_eq!(
-        m.fs.retire_receipt(m.layout.state(), Some(done.as_slice())),
-        Err(Error::Manager)
-    );
+    let retire = |m: &Manager, proven: Option<&[u8]>| {
+        m.fs.retire_receipt(m.layout.state(), proven, |dir| m.runner.flush(dir))
+    };
+    assert_eq!(retire(&m, Some(done.as_slice())), Err(Error::Manager));
     assert_eq!(receipt(&m), Some(other.clone()));
     // A receipt that appeared after a never-activated proof is kept too.
-    assert_eq!(
-        m.fs.retire_receipt(m.layout.state(), None),
-        Err(Error::Manager)
-    );
+    assert_eq!(retire(&m, None), Err(Error::Manager));
     assert_eq!(receipt(&m), Some(other.clone()));
-    // The proven receipt is unlinked; an absent one is already retired.
-    m.fs.retire_receipt(m.layout.state(), Some(other.as_slice()))
-        .unwrap();
+    // The proven receipt is unlinked and the root flushed.
+    retire(&m, Some(other.as_slice())).unwrap();
     assert_eq!(receipt(&m), None);
-    m.fs.retire_receipt(m.layout.state(), Some(other.as_slice()))
-        .unwrap();
-    m.fs.retire_receipt(m.layout.state(), None).unwrap();
+    // A proven receipt that vanished is not a retirement.
+    assert_eq!(retire(&m, Some(other.as_slice())), Err(Error::Manager));
+    // Proven absence flushes the held root and fails with its flush.
+    retire(&m, None).unwrap();
+    fail_flush(&mut m, true);
+    assert_eq!(retire(&m, None), Err(Error::Permissions));
+    // A root that never existed holds nothing to flush, but a proven
+    // receipt there vanished with it.
+    std::fs::remove_dir_all(state_path(&dir, &m)).unwrap();
+    retire(&m, None).unwrap();
+    assert_eq!(retire(&m, Some(other.as_slice())), Err(Error::Manager));
 }
-/// ADR 0101: a failed completion publication never passes the outgoing
-/// owner's proof of a reset unit, and a clean retry of the same post-stop
-/// does.
+/// ADR 0101 step 2 in both generation orders: a receipt this plan proved
+/// that vanishes, alone or with its state root, between the proof and the
+/// retirement refuses; a fresh plan that proves the absence then finishes.
+#[test]
+fn scripted_proven_receipt_vanishing_mid_plan_refuses_retirement() {
+    for generation in [OUTGOING, INCOMING] {
+        for vanished in ["receipt", "state root"] {
+            let label = format!("{:02x} {vanished}", generation[0]);
+            let (dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
+            installed(&m);
+            layout(&m);
+            put(&m, RECEIPT, &record(INVOCATION, generation).done());
+            let uninstall = plan(&m, Action::Uninstall);
+            let (retire, before) = uninstall.split_last().unwrap();
+            assert!(retire == &Operation::RetirePostStop, "{label}");
+            script(
+                &mut m,
+                generation,
+                vec![stopped(true, Some(INVOCATION)); 5],
+                3,
+            );
+            // One plan, applied step by step so the receipt can vanish
+            // between its proof and its retirement.
+            m.evidence = Evidence {
+                tracking: true,
+                ..Evidence::default()
+            };
+            for op in before {
+                m.apply(op).unwrap();
+            }
+            let state = state_path(&dir, &m);
+            if vanished == "receipt" {
+                std::fs::remove_file(state.join(RECEIPT)).unwrap();
+            } else {
+                std::fs::remove_dir_all(&state).unwrap();
+            }
+            assert_eq!(m.apply(retire), Err(Error::Manager), "{label}");
+            script(&mut m, generation, vec![settled_unit(Query::Absent); 5], 1);
+            m.execute(&uninstall).unwrap();
+            assert_eq!(receipt(&m), None, "{label}");
+        }
+    }
+}
+/// ADR 0101: a failed or interrupted completion publication never passes
+/// the outgoing owner's stop or uninstall proof of a reset unit, even when
+/// the open receipt's restoration fails too or never runs and the visible
+/// receipt stays `done`. The plan refuses before any removal, and a clean
+/// retry of the same post-stop, or a clean start and stop, passes it.
 #[cfg(target_os = "linux")]
 #[test]
 fn scripted_failed_completion_publication_never_passes_the_reset_proof() {
     use crate::service::post_stop_receipt::{
-        Step,
+        faults::ALL,
         linux::{complete_in, complete_with, open_in},
     };
-    fn at_readback(step: Step) -> std::io::Result<()> {
-        if step == Step::Readback {
-            Err(std::io::Error::other("injected readback"))
-        } else {
-            Ok(())
-        }
-    }
-    fn at_flush(step: Step) -> std::io::Result<()> {
-        if step == Step::Flush {
-            Err(std::io::Error::other("injected flush"))
-        } else {
-            Ok(())
-        }
-    }
     let reset = stopped(true, None);
-    for fault in [
-        Some(at_readback as fn(Step) -> std::io::Result<()>),
-        Some(at_flush),
-    ] {
-        let (dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
-        layout(&m);
-        let state = File::open(state_path(&dir, &m)).unwrap();
-        let own = record(INVOCATION, OUTGOING);
-        open_in(&state, &own).unwrap();
-        assert!(complete_with(&state, &own, fault).is_err());
-        assert_eq!(receipt(&m), Some(own.open()));
-        script(&mut m, OUTGOING, vec![reset], 0);
-        assert_eq!(
-            m.execute(&[Operation::PostStopSettled]),
-            Err(Error::Manager)
-        );
-        complete_in(&state, &own).unwrap();
-        script(&mut m, OUTGOING, vec![reset], 0);
-        m.execute(&[Operation::PostStopSettled]).unwrap();
+    for (label, fault, visible_done, guarded) in ALL {
+        for action in [Action::Stop, Action::Uninstall] {
+            for restart in [false, true] {
+                let label = format!("{label} {action:?} restart {restart}");
+                let (dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
+                installed(&m);
+                layout(&m);
+                let state = File::open(state_path(&dir, &m)).unwrap();
+                let own = record(INVOCATION, OUTGOING);
+                open_in(&state, &own).unwrap();
+                assert!(complete_with(&state, &own, Some(fault)).is_err(), "{label}");
+                let visible = if visible_done { own.done() } else { own.open() };
+                assert_eq!(receipt(&m), Some(visible.clone()), "{label}");
+                assert_eq!(
+                    state_path(&dir, &m).join(COMMITTING).exists(),
+                    guarded,
+                    "{label}"
+                );
+                let ops = plan(&m, action);
+                if guarded || !visible_done {
+                    script(&mut m, OUTGOING, vec![reset; 5], 3);
+                    assert_eq!(m.execute(&ops), Err(Error::Manager), "{label}");
+                    refused_before_removal(&m, &label);
+                    assert_eq!(receipt(&m), Some(visible), "{label}");
+                }
+                let next = if restart {
+                    record(OLDER, OUTGOING)
+                } else {
+                    own
+                };
+                if restart {
+                    open_in(&state, &next).unwrap();
+                }
+                complete_in(&state, &next).unwrap();
+                script(&mut m, OUTGOING, vec![reset; 5], 3);
+                m.execute(&ops).unwrap();
+                let uninstall = action == Action::Uninstall;
+                assert_eq!(receipt(&m), (!uninstall).then(|| next.done()), "{label}");
+            }
+        }
+    }
+}
+/// Any object at the commit guard name refuses the proof before any removal,
+/// even beside the matching `done` receipt.
+#[test]
+fn scripted_post_stop_proof_refuses_any_commit_guard() {
+    let done = record(INVOCATION, OUTGOING).done();
+    for label in ["regular", "symlink", "dangling", "directory", "empty"] {
+        for action in [Action::Stop, Action::Uninstall] {
+            let label = format!("{label} {action:?}");
+            let (dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
+            installed(&m);
+            layout(&m);
+            put(&m, RECEIPT, &done);
+            let path = state_path(&dir, &m).join(COMMITTING);
+            if label.starts_with("regular") {
+                put(&m, COMMITTING, &done);
+            } else if label.starts_with("symlink") {
+                symlink(RECEIPT, &path).unwrap();
+            } else if label.starts_with("dangling") {
+                symlink("missing", &path).unwrap();
+            } else if label.starts_with("directory") {
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                put(&m, COMMITTING, b"");
+            }
+            let ops = plan(&m, action);
+            script(&mut m, OUTGOING, vec![stopped(true, None); 5], 3);
+            assert_eq!(m.execute(&ops), Err(Error::Manager), "{label}");
+            refused_before_removal(&m, &label);
+            assert_eq!(receipt(&m), Some(done.clone()), "{label}");
+            // Without the guard the same plan passes.
+            if path.is_dir() {
+                std::fs::remove_dir(&path).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            script(&mut m, OUTGOING, vec![stopped(true, None); 5], 3);
+            m.execute(&ops).unwrap();
+        }
     }
 }

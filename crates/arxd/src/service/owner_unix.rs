@@ -648,7 +648,13 @@ mod imp {
                 return Err(Error::Layout);
             }
             let (unit, _) = self.observe_unit()?;
-            let current = self.fs.receipt(self.layout.state())?;
+            let (current, committing) = match self.fs.receipt_root(self.layout.state())? {
+                Some(dir) => (
+                    self.fs.receipt_in(&dir)?.map(|(_, bytes)| bytes),
+                    self.fs.committing(&dir)?,
+                ),
+                None => (None, false),
+            };
             let runtime_clean = self
                 .fs
                 .runtime_clean(self.layout.endpoint().parent().ok_or(Error::Layout)?)?;
@@ -659,6 +665,7 @@ mod imp {
                 receipt: current.as_deref(),
                 generation,
                 runtime_clean,
+                committing,
             })
             .map_err(|_| Error::Manager)?;
             self.evidence.proved = true;
@@ -666,7 +673,7 @@ mod imp {
             Ok(())
         }
         /// The last step of a Linux uninstall: retire exactly the receipt the
-        /// proof of this plan accepted.
+        /// proof of this plan accepted, or flush the absence it proved.
         #[cfg(any(target_os = "linux", test))]
         fn retire_post_stop(&mut self) -> Result<(), Error> {
             if self.layout.platform() != Platform::Linux {
@@ -677,7 +684,9 @@ mod imp {
             }
             let proven = self.evidence.proven.take();
             self.fs
-                .retire_receipt(self.layout.state(), proven.as_deref())
+                .retire_receipt(self.layout.state(), proven.as_deref(), |dir| {
+                    self.runner.flush(dir)
+                })
         }
         pub(super) fn status(&mut self) -> Result<Status, Error> {
             let (q, a) = self.observe()?;
@@ -726,24 +735,51 @@ mod imp {
             Ok(Some((file, bytes)))
         }
         /// The post-stop receipt bytes. An absent state root holds none.
+        #[cfg(test)]
         fn receipt(&self, state: &Path) -> Result<Option<Vec<u8>>, Error> {
             let Some(dir) = self.receipt_root(state)? else {
                 return Ok(None);
             };
             Ok(self.receipt_in(&dir)?.map(|(_, bytes)| bytes))
         }
+        /// Whether any object, of any type, exists at the commit guard name
+        /// in `dir`. Only `ENOENT` is absence; any other error refuses.
+        fn committing(&self, dir: &File) -> Result<bool, Error> {
+            use crate::service::post_stop_receipt::COMMITTING;
+            match rustix::fs::statat(dir, COMMITTING, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => Ok(true),
+                Err(rustix::io::Errno::NOENT) => Ok(false),
+                Err(_) => Err(Error::Permissions),
+            }
+        }
         /// Unlink the receipt only when it still holds exactly the `proven`
-        /// bytes, then flush the root. This is one atomic transition: a crash
-        /// leaves either the proven receipt, which the same outgoing
-        /// generation proves again on retry, or none. An already absent
-        /// receipt is retired.
-        fn retire_receipt(&self, state: &Path, proven: Option<&[u8]>) -> Result<(), Error> {
+        /// bytes, then `flush` the root. This is one atomic transition: a
+        /// crash leaves either the proven receipt, which the same outgoing
+        /// generation proves again on retry, or none. A plan that proved
+        /// absence flushes the held root again, so an earlier retirement
+        /// whose flush failed or never ran becomes durable before success; a
+        /// root that never existed holds nothing to flush. A proven receipt
+        /// or root that vanished before retirement refuses.
+        fn retire_receipt(
+            &self,
+            state: &Path,
+            proven: Option<&[u8]>,
+            flush: impl FnOnce(&File) -> Result<(), Error>,
+        ) -> Result<(), Error> {
             use crate::service::post_stop_receipt::RECEIPT;
             let Some(dir) = self.receipt_root(state)? else {
-                return Ok(());
+                return if proven.is_none() {
+                    Ok(())
+                } else {
+                    Err(Error::Manager)
+                };
             };
             let Some((file, bytes)) = self.receipt_in(&dir)? else {
-                return Ok(());
+                return if proven.is_none() {
+                    flush(&dir)
+                } else {
+                    Err(Error::Manager)
+                };
             };
             if proven != Some(bytes.as_slice()) {
                 return Err(Error::Manager);
@@ -753,7 +789,7 @@ mod imp {
             if crate::unix_ffi::unlinkat(dir.as_fd(), &leaf, 0).is_err() {
                 return Err(Error::Permissions);
             }
-            dir.sync_all().map_err(|_| Error::Permissions)
+            flush(&dir)
         }
         /// No `.arxd-*` activation residue and no `arxd.sock` in the runtime
         /// directory. An absent directory is clean; a huge one refuses.
@@ -980,6 +1016,8 @@ mod imp {
             results: std::collections::VecDeque<Result<(), Error>>,
             calls: Vec<Vec<String>>,
             generation: [u8; 32],
+            /// Every directory flush through [`Runner::flush`] fails.
+            flush_fails: bool,
         },
     }
     /// A manager observation that only knows the unit state: a settled
@@ -1040,6 +1078,18 @@ mod imp {
                 #[cfg(not(target_os = "linux"))]
                 Self::Native => Err(Error::Layout),
             }
+        }
+        /// Flush a held directory; a script can make it fail.
+        #[cfg(any(target_os = "linux", test))]
+        fn flush(&self, dir: &File) -> Result<(), Error> {
+            #[cfg(test)]
+            if let Self::Script {
+                flush_fails: true, ..
+            } = self
+            {
+                return Err(Error::Permissions);
+            }
+            dir.sync_all().map_err(|_| Error::Permissions)
         }
         fn command(&mut self, fs: &Fs, program: &str, args: &[&str]) -> Result<(), Error> {
             #[cfg(test)]

@@ -20,6 +20,7 @@ fn observed(receipt: Option<&[u8]>) -> Observation<'_> {
         receipt,
         generation: OUTGOING,
         runtime_clean: true,
+        committing: false,
     }
 }
 
@@ -134,6 +135,24 @@ fn post_stop_completed_receipt_of_the_outgoing_generation_passes() {
     assert_eq!(verify(&o), Ok(Settled::Completed(activation(INVOCATION))));
     // A repeated post-stop of the same activation keeps the done bytes.
     assert_eq!(completion(&done, &activation(INVOCATION)).unwrap(), done);
+}
+
+/// A commit guard refuses every proof, even beside the matching `done`
+/// receipt or with no receipt at all.
+#[test]
+fn post_stop_commit_guard_refuses_every_proof() {
+    let done = activation(INVOCATION).done();
+    for receipt in [Some(done.as_slice()), None] {
+        for manager_invocation in [None, Some(INVOCATION)] {
+            let o = Observation {
+                committing: true,
+                manager_invocation,
+                ..observed(receipt)
+            };
+            assert_eq!(verify(&o), Err(Refusal::Committing));
+        }
+    }
+    assert_eq!(Refusal::Committing.to_string(), "post-stop commit pending");
 }
 
 #[test]
@@ -303,7 +322,7 @@ fn post_stop_runtime_residue_names() {
 #[cfg(target_os = "linux")]
 mod linux_files {
     use super::super::linux::{
-        complete_in, complete_with, current_boot, open_in, read, running_generation, write,
+        complete_in, complete_with, current_boot, open_in, pending, read, running_generation, write,
     };
     use super::*;
     use std::{
@@ -319,15 +338,21 @@ mod linux_files {
     }
 
     fn names(dir: &tempfile::TempDir) -> Vec<std::ffi::OsString> {
-        std::fs::read_dir(dir.path())
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
-            .collect()
+            .collect();
+        names.sort();
+        names
     }
 
     /// The outgoing owner's proof after a reset unit: settled, no invocation.
     fn reset_proof(handle: &File) -> Result<Settled, Refusal> {
-        verify(&observed(read(handle, RECEIPT).unwrap().as_deref()))
+        let receipt = read(handle, RECEIPT).unwrap();
+        verify(&Observation {
+            committing: pending(handle).unwrap(),
+            ..observed(receipt.as_deref())
+        })
     }
 
     #[test]
@@ -387,40 +412,106 @@ mod linux_files {
     }
 
     /// ADR 0101: a failed or interrupted completion never leaves acceptable
-    /// proof. A readback fault stops before the commit rename; a flush fault
-    /// after it restores the open receipt. The reset owner proof refuses in
-    /// both cases and passes only after a clean retry.
+    /// proof, even when the restoration of the open receipt fails too or
+    /// never runs and the visible receipt stays `done`. A readback fault
+    /// stops before the guard; every later fault before the durable commit
+    /// leaves the guard, and the reset owner proof refuses. A clean retry of
+    /// the same post-stop, or a clean start and stop, then passes.
     #[test]
     fn post_stop_completion_faults_leave_no_acceptable_proof() {
-        fn at_readback(step: Step) -> std::io::Result<()> {
-            if step == Step::Readback {
-                Err(std::io::Error::other("injected readback"))
-            } else {
-                Ok(())
+        use super::super::faults::ALL;
+        for (label, fault, visible_done, guarded) in ALL {
+            for restart in [false, true] {
+                let (dir, handle) = state();
+                let own = activation(INVOCATION);
+                open_in(&handle, &own).unwrap();
+                assert_eq!(reset_proof(&handle), Err(Refusal::Incomplete), "{label}");
+                assert!(
+                    complete_with(&handle, &own, Some(fault)).is_err(),
+                    "{label}"
+                );
+                let visible = if visible_done { own.done() } else { own.open() };
+                assert_eq!(read(&handle, RECEIPT).unwrap(), Some(visible), "{label}");
+                assert_eq!(pending(&handle).unwrap(), guarded, "{label}");
+                let expected = match (guarded, visible_done) {
+                    (true, _) => Err(Refusal::Committing),
+                    (false, true) => Ok(Settled::Completed(own)),
+                    (false, false) => Err(Refusal::Incomplete),
+                };
+                assert_eq!(reset_proof(&handle), expected, "{label}");
+                let next = if restart {
+                    // A clean start clears the guard only with its own open.
+                    let next = activation([0x77; 16]);
+                    open_in(&handle, &next).unwrap();
+                    assert!(!pending(&handle).unwrap(), "{label}");
+                    assert_eq!(reset_proof(&handle), Err(Refusal::Incomplete), "{label}");
+                    next
+                } else {
+                    own
+                };
+                complete_in(&handle, &next).unwrap();
+                assert_eq!(
+                    reset_proof(&handle),
+                    Ok(Settled::Completed(next)),
+                    "{label}"
+                );
+                // Only an interruption leaves its temps behind.
+                let mut expected = names(&dir);
+                expected.retain(|name| !name.to_string_lossy().ends_with(".tmp"));
+                assert_eq!(expected, [RECEIPT], "{label}");
+                if label != "interrupted after commit" {
+                    assert_eq!(names(&dir), [RECEIPT], "{label}");
+                }
             }
         }
-        fn at_flush(step: Step) -> std::io::Result<()> {
-            if step == Step::Flush {
-                Err(std::io::Error::other("injected flush"))
-            } else {
-                Ok(())
-            }
-        }
-        for fault in [
-            Some(at_readback as fn(Step) -> std::io::Result<()>),
-            Some(at_flush),
+    }
+
+    /// Any object at the guard name refuses the proof; the writer refuses an
+    /// unsafe guard and leaves the open receipt alone.
+    #[test]
+    fn post_stop_unsafe_commit_guard_refuses() {
+        let own = activation(INVOCATION);
+        for label in [
+            "regular",
+            "symlink",
+            "dangling",
+            "directory",
+            "mode",
+            "fifo",
         ] {
             let (dir, handle) = state();
-            let own = activation(INVOCATION);
             open_in(&handle, &own).unwrap();
-            assert_eq!(reset_proof(&handle), Err(Refusal::Incomplete));
-            assert!(complete_with(&handle, &own, fault).is_err());
-            assert_eq!(read(&handle, RECEIPT).unwrap(), Some(own.open()));
-            assert_eq!(reset_proof(&handle), Err(Refusal::Incomplete));
-            assert_eq!(names(&dir), [RECEIPT]);
             complete_in(&handle, &own).unwrap();
-            assert_eq!(reset_proof(&handle), Ok(Settled::Completed(own)));
-            assert_eq!(names(&dir), [RECEIPT]);
+            assert_eq!(reset_proof(&handle), Ok(Settled::Completed(own)), "{label}");
+            let path = dir.path().join(COMMITTING);
+            match label {
+                "regular" | "mode" => {
+                    std::fs::write(&path, own.done()).unwrap();
+                    let mode = if label == "mode" { 0o644 } else { 0o600 };
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+                }
+                "symlink" => symlink(RECEIPT, &path).unwrap(),
+                "dangling" => symlink("missing", &path).unwrap(),
+                "directory" => std::fs::create_dir(&path).unwrap(),
+                _ => rustix::fs::mknodat(
+                    rustix::fs::CWD,
+                    &path,
+                    rustix::fs::FileType::Fifo,
+                    rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                    0,
+                )
+                .unwrap(),
+            }
+            assert_eq!(reset_proof(&handle), Err(Refusal::Committing), "{label}");
+            if label != "regular" {
+                // Only a conforming guard of an earlier attempt is replaced.
+                assert!(complete_in(&handle, &own).is_err(), "{label}");
+                assert_eq!(read(&handle, RECEIPT).unwrap(), Some(own.done()), "{label}");
+                assert_eq!(reset_proof(&handle), Err(Refusal::Committing), "{label}");
+            } else {
+                complete_in(&handle, &own).unwrap();
+                assert_eq!(reset_proof(&handle), Ok(Settled::Completed(own)), "{label}");
+            }
         }
     }
 

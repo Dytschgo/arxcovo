@@ -16,16 +16,23 @@
 //!   `done` receipt of the same activation only as its last step, after
 //!   cleanup and every profile check succeeded, and only when the receipt
 //!   names its own boot, manager invocation and generation. That rename is
-//!   the commit point: every check precedes it, and a failed directory flush
-//!   after it restores the `open` receipt before the error returns.
+//!   the commit point: every check precedes it. Before it, a private commit
+//!   guard (`activation.committing`) is made durable; only after the renamed
+//!   `done` receipt is durable is the guard removed again. A failed flush,
+//!   a failed restoration of the `open` receipt or an interruption anywhere
+//!   in between leaves the guard, and while any object exists at its name
+//!   no proof passes. A clean retry of the post-stop, or a clean start (its
+//!   durable `open` receipt clears the guard) and stop, recovers.
 //! - The outgoing owner's `service stop` and `service uninstall` accept a
 //!   settled unit only with a `done` receipt bound to their own generation
 //!   and to every manager invocation the operation observed, or with no
 //!   receipt and no observed invocation at all (never activated).
 //! - The outgoing owner's `service uninstall`, after its proof, removals and
-//!   reload, retires the proven receipt with one unlink, so the incoming
-//!   generation starts from no receipt and can be uninstalled before its
-//!   first start (ADR 0014 install → uninstall).
+//!   reload, retires the proven receipt with one unlink and a flush of the
+//!   state root, so the incoming generation starts from no receipt and can
+//!   be uninstalled before its first start (ADR 0014 install → uninstall). A
+//!   retry that proves absence flushes the held state root again; a receipt
+//!   that this plan proved and that vanished before retirement refuses.
 //!
 //! The `generation` is the SHA-256 of the running executable, so an incoming
 //! binary can never vouch for the outgoing generation's post-stop.
@@ -34,6 +41,10 @@
 /// The single activation receipt in the state root.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const RECEIPT: &str = "activation.receipt";
+/// The commit guard of a `done` publication in the state root. Any object at
+/// this name, of any type, means the publication may be incomplete.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) const COMMITTING: &str = "activation.committing";
 /// Upper bound of the receipt; the canonical encoding is 175 bytes.
 pub(crate) const RECEIPT_MAX: usize = 256;
 /// Upper bound of the hashed executable image.
@@ -170,6 +181,8 @@ pub(crate) enum Refusal {
     Unsettled,
     /// The runtime directory still holds an activation directory or the socket.
     RuntimeResidue,
+    /// The commit guard exists: a `done` publication may be incomplete.
+    Committing,
     /// The operation observed an invocation, but no receipt exists.
     MissingEvidence,
     /// The receipt is `open`: the post-stop did not complete.
@@ -189,6 +202,7 @@ impl std::fmt::Display for Refusal {
         f.write_str(match self {
             Self::Unsettled => "post-stop unsettled",
             Self::RuntimeResidue => "post-stop runtime residue",
+            Self::Committing => "post-stop commit pending",
             Self::MissingEvidence => "post-stop evidence missing",
             Self::Incomplete => "post-stop incomplete",
             Self::Malformed => "post-stop receipt malformed",
@@ -214,6 +228,8 @@ pub(crate) struct Observation<'a> {
     pub(crate) generation: [u8; 32],
     /// No `.arxd-*` entry and no `arxd.sock` in the runtime directory.
     pub(crate) runtime_clean: bool,
+    /// Some object exists at [`COMMITTING`] in the state root.
+    pub(crate) committing: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -231,6 +247,9 @@ pub(crate) fn verify(o: &Observation<'_>) -> Result<Settled, Refusal> {
     }
     if !o.runtime_clean {
         return Err(Refusal::RuntimeResidue);
+    }
+    if o.committing {
+        return Err(Refusal::Committing);
     }
     let Some(bytes) = o.receipt else {
         return match o.manager_invocation {
@@ -278,14 +297,26 @@ pub(crate) fn completion(current: &[u8], own: &Activation) -> Result<Vec<u8>, Re
 pub(crate) enum Step {
     /// Verifying the flushed temp before the commit rename.
     Readback,
+    /// Flushing the state root after the commit guard rename.
+    Guard,
+    /// Right after the commit rename. A fault here returns at once, as an
+    /// interruption would: no restoration, no guard removal, no cleanup.
+    Committed,
     /// Flushing the state root after the commit rename.
     Flush,
+    /// Restoring the previous receipt after a failed flush.
+    Restore,
+    /// Flushing the state root after the guard removal.
+    Clear,
 }
 
 /// A test fault injector; production passes none and never fails a step on
 /// its own.
 #[cfg(target_os = "linux")]
-pub(crate) type Fault = Option<fn(Step) -> std::io::Result<()>>;
+pub(crate) type Fault = Option<FaultAt>;
+/// One injected step fault.
+#[cfg(target_os = "linux")]
+pub(crate) type FaultAt = fn(Step) -> std::io::Result<()>;
 
 #[cfg(target_os = "linux")]
 fn inject(fault: Fault, step: Step) -> std::io::Result<()> {
@@ -295,7 +326,9 @@ fn inject(fault: Fault, step: Step) -> std::io::Result<()> {
 /// Service-side receipt storage under a held, already verified state root.
 #[cfg(target_os = "linux")]
 pub(crate) mod linux {
-    use super::{Activation, Fault, IMAGE_MAX, RECEIPT, RECEIPT_MAX, Step, boot_id, completion};
+    use super::{
+        Activation, COMMITTING, Fault, IMAGE_MAX, RECEIPT, RECEIPT_MAX, Step, boot_id, completion,
+    };
     use super::{id, inject};
     use anyhow::{Context, Result, ensure};
     use rustix::{
@@ -391,54 +424,109 @@ pub(crate) mod linux {
         Ok(temp)
     }
 
-    /// Atomically replace the receipt with `bytes`. Every check precedes the
-    /// rename, which is the commit point. When the directory flush after it
-    /// fails, the `restore` bytes, staged before the commit, take the name
-    /// back in one rename, so an error return never leaves the new receipt.
-    fn publish(dir: &File, bytes: &[u8], restore: Option<&[u8]>, fault: Fault) -> Result<()> {
+    /// Atomically replace the receipt with `bytes` and flush the root. Every
+    /// check precedes the rename; nothing is restored on failure.
+    fn publish(dir: &File, bytes: &[u8]) -> Result<()> {
+        let staged = stage(dir, bytes, None)?;
+        if let Err(error) = fs::renameat(dir, staged.as_str(), dir, RECEIPT) {
+            discard(dir, &staged);
+            return Err(error.into());
+        }
+        dir.sync_all().context("post-stop receipt flush")
+    }
+
+    /// Durably record that a `done` publication is in progress: the guard,
+    /// holding the bytes being committed, is renamed into place and the root
+    /// flushed before the commit rename. A guard of an earlier attempt must
+    /// still meet the receipt policy; anything else at its name refuses.
+    fn guard(dir: &File, bytes: &[u8], fault: Fault) -> Result<()> {
+        open_checked(dir, COMMITTING).context("post-stop commit guard")?;
+        let staged = stage(dir, bytes, None)?;
+        if let Err(error) = fs::renameat(dir, staged.as_str(), dir, COMMITTING) {
+            discard(dir, &staged);
+            return Err(error.into());
+        }
+        inject(fault, Step::Guard)
+            .and_then(|()| dir.sync_all())
+            .context("post-stop commit guard flush")
+    }
+
+    /// Remove the guard and flush the root, once the receipt it covers is
+    /// durable. A directory at the guard name refuses.
+    fn clear(dir: &File, fault: Fault) -> Result<()> {
+        match fs::unlinkat(dir, COMMITTING, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(error) => {
+                return Err(std::io::Error::from(error)).context("post-stop commit guard clear");
+            }
+        }
+        inject(fault, Step::Clear)
+            .and_then(|()| dir.sync_all())
+            .context("post-stop commit guard clear")
+    }
+
+    /// The guarded `done` commit (ADR 0101 step 2). Both temps are staged
+    /// and read back and the guard is durable before the commit rename; the
+    /// guard is removed only after the committed receipt is durable. A
+    /// failed flush, a failed restoration or an interruption anywhere in
+    /// between leaves the guard, which alone refuses every proof. The
+    /// pre-staged `restore` bytes take the name back after a failed flush,
+    /// best effort only.
+    fn commit(dir: &File, bytes: &[u8], restore: &[u8], fault: Fault) -> Result<()> {
         let staged = stage(dir, bytes, fault)?;
-        let rollback = match restore.map(|previous| stage(dir, previous, None)) {
-            None => None,
-            Some(Ok(temp)) => Some(temp),
-            Some(Err(error)) => {
+        let rollback = match stage(dir, restore, None) {
+            Ok(temp) => temp,
+            Err(error) => {
                 discard(dir, &staged);
                 return Err(error);
             }
         };
-        if let Err(error) = fs::renameat(dir, staged.as_str(), dir, RECEIPT) {
+        let committed = guard(dir, bytes, fault).and_then(|()| {
+            fs::renameat(dir, staged.as_str(), dir, RECEIPT)?;
+            Ok(())
+        });
+        if let Err(error) = committed {
             discard(dir, &staged);
-            if let Some(temp) = &rollback {
-                discard(dir, temp);
-            }
-            return Err(error.into());
+            discard(dir, &rollback);
+            return Err(error);
         }
-        let flushed = inject(fault, Step::Flush).and_then(|()| dir.sync_all());
-        match (flushed, rollback) {
-            (Ok(()), None) => Ok(()),
-            (Ok(()), Some(temp)) => {
-                discard(dir, &temp);
-                Ok(())
+        inject(fault, Step::Committed).context("post-stop receipt interrupted")?;
+        if let Err(error) = inject(fault, Step::Flush).and_then(|()| dir.sync_all()) {
+            let restored = inject(fault, Step::Restore)
+                .and_then(|()| Ok(fs::renameat(dir, rollback.as_str(), dir, RECEIPT)?))
+                .and_then(|()| dir.sync_all());
+            if restored.is_err() {
+                discard(dir, &rollback);
             }
-            (Err(error), rollback) => {
-                if let Some(temp) = rollback {
-                    let _ = fs::renameat(dir, temp.as_str(), dir, RECEIPT);
-                    let _ = dir.sync_all();
-                }
-                Err(error).context("post-stop receipt flush")
-            }
+            return Err(error).context("post-stop receipt flush");
         }
+        discard(dir, &rollback);
+        clear(dir, fault)
     }
 
     /// Replace the receipt with `bytes`; nothing is restored on failure.
     #[cfg(test)]
     pub(crate) fn write(dir: &File, bytes: &[u8]) -> Result<()> {
-        publish(dir, bytes, None, None)
+        publish(dir, bytes)
+    }
+
+    /// Whether any object exists at the guard name; only `ENOENT` is none.
+    #[cfg(test)]
+    pub(crate) fn pending(dir: &File) -> Result<bool> {
+        match fs::statat(dir, COMMITTING, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(Errno::NOENT) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// `service run`: record this activation before its first cleanable
     /// effect. A failure refuses startup; an `open` receipt never proves.
+    /// A guard left by an interrupted completion is removed only after the
+    /// new `open` receipt is durable, so a clean start and stop recovers.
     pub(crate) fn open_in(dir: &File, activation: &Activation) -> Result<()> {
-        publish(dir, &activation.open(), None, None)
+        publish(dir, &activation.open())?;
+        clear(dir, None)
     }
 
     /// `service stop-cleanup`, last step: complete the receipt only when it
@@ -450,7 +538,7 @@ pub(crate) mod linux {
     /// [`complete_in`] with an injected fault.
     pub(crate) fn complete_with(dir: &File, own: &Activation, fault: Fault) -> Result<()> {
         let current = read(dir, RECEIPT)?.context("post-stop without an open receipt")?;
-        publish(dir, &completion(&current, own)?, Some(&current), fault)
+        commit(dir, &completion(&current, own)?, &current, fault)
     }
 
     /// The mounted procfs root, opened without following a link.
@@ -522,6 +610,49 @@ pub(crate) mod linux {
             generation: running_generation()?,
         })
     }
+}
+
+/// Named publication faults shared by the receipt and owner tests.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod faults {
+    use super::Step;
+    use std::io::{Error, Result};
+    fn at(step: Step, steps: &[Step]) -> Result<()> {
+        if steps.contains(&step) {
+            Err(Error::other(format!("injected {step:?}")))
+        } else {
+            Ok(())
+        }
+    }
+    pub(crate) fn readback(step: Step) -> Result<()> {
+        at(step, &[Step::Readback])
+    }
+    pub(crate) fn guard(step: Step) -> Result<()> {
+        at(step, &[Step::Guard])
+    }
+    pub(crate) fn interrupted(step: Step) -> Result<()> {
+        at(step, &[Step::Committed])
+    }
+    pub(crate) fn flush(step: Step) -> Result<()> {
+        at(step, &[Step::Flush])
+    }
+    pub(crate) fn flush_and_restore(step: Step) -> Result<()> {
+        at(step, &[Step::Flush, Step::Restore])
+    }
+    pub(crate) fn clear(step: Step) -> Result<()> {
+        at(step, &[Step::Clear])
+    }
+    /// Each fault, whether the visible receipt is then `done`, and whether
+    /// the guard remains. A failed flush after the guard removal leaves a
+    /// durable `done` whose removed guard may only reappear after a crash.
+    pub(crate) const ALL: [(&str, super::FaultAt, bool, bool); 6] = [
+        ("readback", readback, false, false),
+        ("guard flush", guard, false, true),
+        ("interrupted after commit", interrupted, true, true),
+        ("flush", flush, false, true),
+        ("flush and restore", flush_and_restore, true, true),
+        ("guard clear", clear, true, false),
+    ];
 }
 
 #[cfg(test)]

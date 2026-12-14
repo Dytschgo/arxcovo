@@ -190,6 +190,7 @@ fn manager_units(
                 results: results.into(),
                 calls: vec![],
                 generation: OUTGOING,
+                flush_fails: false,
             },
             evidence: Evidence::default(),
         },
