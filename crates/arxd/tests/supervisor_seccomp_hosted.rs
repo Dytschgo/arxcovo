@@ -45,9 +45,18 @@ mod hosted {
     const USERNS_SKIP_EXIT: i32 = 77;
     const USERNS_PASS: &str = "supervisor_seccomp_userns=pass";
     const USERNS_SKIP_PREFIX: &str = "supervisor_seccomp_userns=skipped ";
-    const USERNS_STAGES: [&str; 4] = ["unshare", "setgroups", "uid_map", "gid_map"];
+    const USERNS_STAGES: [&str; 5] = [
+        "unshare",
+        "setgroups",
+        "uid_map",
+        "gid_map",
+        "unfiltered_securebits",
+    ];
     /// Errnos a host uses to restrict unprivileged user namespaces.
     const USERNS_RESTRICTED: [i32; 4] = [libc::EPERM, libc::EACCES, libc::ENOSPC, libc::EUSERS];
+    /// Errnos an LSM (Ubuntu's AppArmor `unprivileged_userns` profile) uses
+    /// to deny `CAP_SETPCAP` inside a namespace that was otherwise created.
+    const SECUREBITS_RESTRICTED: [i32; 2] = [libc::EPERM, libc::EACCES];
 
     const PR_SET_KEEPCAPS: u64 = 8;
     const PR_GET_SECCOMP: u64 = 21;
@@ -263,7 +272,7 @@ mod hosted {
         assert_single_threaded();
         let skip = |stage: &str, errno: i32| -> i32 {
             assert!(
-                USERNS_RESTRICTED.contains(&errno),
+                restricted(stage, errno),
                 "userns setup failed at {stage} with unexpected errno {errno}"
             );
             println!("{USERNS_SKIP_PREFIX}stage={stage} errno={errno}");
@@ -287,9 +296,18 @@ mod hosted {
             }
         }
 
-        // (a) Unfiltered, CAP_SETPCAP in the namespace sets a securebit.
-        let set = prctl(PR_SET_SECUREBITS, SECBIT_NOROOT, 0);
-        assert_eq!(set, Ok(0), "unfiltered SECUREBITS(NOROOT) in the userns");
+        // (a) Unfiltered, CAP_SETPCAP in the namespace sets a securebit. No
+        // filter is active yet, so a refusal here is the kernel's or an
+        // LSM's: Ubuntu 24.04's AppArmor `unprivileged_userns` profile lets
+        // the namespace and its maps be created but denies CAP_SETPCAP.
+        assert_eq!(prctl(PR_GET_SECCOMP, 0, 0), Ok(0), "no filter before (a)");
+        match prctl(PR_SET_SECUREBITS, SECBIT_NOROOT, 0) {
+            Ok(0) => {}
+            Err(errno) if SECUREBITS_RESTRICTED.contains(&errno) => {
+                return skip("unfiltered_securebits", errno);
+            }
+            set => panic!("unfiltered SECUREBITS(NOROOT) in the userns: {set:?}"),
+        }
         // (b) NNP alone is not enough while a securebit is set.
         assert_eq!(prctl(PR_SET_NO_NEW_PRIVS, 1, 0), Ok(0));
         let error = install().expect_err("installer accepted nonzero securebits");
@@ -309,6 +327,15 @@ mod hosted {
         check_filtered();
         println!("{USERNS_PASS}");
         0
+    }
+
+    /// Whether `errno` is an accepted restriction at this userns stage.
+    fn restricted(stage: &str, errno: i32) -> bool {
+        if stage == "unfiltered_securebits" {
+            SECUREBITS_RESTRICTED.contains(&errno)
+        } else {
+            USERNS_RESTRICTED.contains(&errno)
+        }
     }
 
     fn run(mode: &str) -> process::Output {
@@ -356,7 +383,7 @@ mod hosted {
         match parsed {
             Some((stage, errno))
                 if USERNS_STAGES.contains(&stage)
-                    && USERNS_RESTRICTED.contains(&errno)
+                    && restricted(stage, errno)
                     && rest == format!("stage={stage} errno={errno}") =>
             {
                 if code == Some(USERNS_SKIP_EXIT) {
@@ -385,26 +412,30 @@ mod hosted {
     /// Whether the libtest-style arguments select the single test.
     fn selected(args: &[String]) -> bool {
         let exact = args.iter().any(|arg| arg == "--exact");
+        let matches = |pattern: &str| {
+            if exact {
+                pattern == TEST_NAME
+            } else {
+                TEST_NAME.contains(pattern)
+            }
+        };
         let mut filters = Vec::new();
+        let mut skips = Vec::new();
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
-            if matches!(
+            if arg == "--skip" {
+                skips.extend(iter.next().map(String::as_str));
+            } else if matches!(
                 arg.as_str(),
-                "--skip" | "--test-threads" | "--format" | "--color" | "-Z" | "--logfile"
+                "--test-threads" | "--format" | "--color" | "-Z" | "--logfile"
             ) {
                 iter.next();
             } else if !arg.starts_with('-') {
                 filters.push(arg.as_str());
             }
         }
-        filters.is_empty()
-            || filters.iter().any(|filter| {
-                if exact {
-                    *filter == TEST_NAME
-                } else {
-                    TEST_NAME.contains(filter)
-                }
-            })
+        !skips.iter().any(|skip| matches(skip))
+            && (filters.is_empty() || filters.iter().any(|filter| matches(filter)))
     }
 
     pub(super) fn main() {
