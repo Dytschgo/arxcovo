@@ -6,7 +6,7 @@ use std::vec;
 use std::vec::Vec;
 
 use super::dbus::{self, Head, Val};
-use super::mock::{Action, Server};
+use super::mock::{Action, Server, Wire};
 use super::{Fixture, INVOCATION, PID, accepts, invocation_bytes, refuses};
 use crate::Token;
 use crate::host::PeerCred;
@@ -62,6 +62,39 @@ fn the_client_speaks_only_the_fixed_protocol() {
                 assert_eq!(call.unix_fds, 0);
             }
         }
+    }
+}
+
+/// `BEGIN` goes out with `NEGOTIATE_UNIX_FD` in one write, before entry reads
+/// `AGREE_UNIX_FD`, so the first call (carrying the pidfd) can never share a
+/// PID 1 read with `BEGIN` while PID 1 is still authenticating.
+#[test]
+fn begin_is_pipelined_with_negotiate_unix_fd() {
+    for f in both_roles() {
+        let (result, h) = f.run();
+        assert!(result.is_ok(), "{result:?}");
+        let w = h.w.borrow();
+        assert_eq!(
+            w.bus.wire[..4],
+            [
+                Wire::Sent(b"\0AUTH EXTERNAL 30\r\n".to_vec()),
+                Wire::Received(w.bus.ok_line.clone()),
+                Wire::Sent(b"NEGOTIATE_UNIX_FD\r\nBEGIN\r\n".to_vec()),
+                Wire::Received(b"AGREE_UNIX_FD\r\n".to_vec()),
+            ]
+        );
+        // The next write is the first D-Bus call, not a separate `BEGIN`.
+        match &w.bus.wire[4] {
+            Wire::Sent(call) => assert_eq!(call.first(), Some(&b'l'), "{call:?}"),
+            other @ Wire::Received(_) => panic!("expected the first call, got {other:?}"),
+        }
+        let begins = w
+            .bus
+            .wire
+            .iter()
+            .filter(|t| matches!(t, Wire::Sent(d) if d.windows(5).any(|x| x == b"BEGIN")))
+            .count();
+        assert_eq!(begins, 1);
     }
 }
 
@@ -150,14 +183,138 @@ fn sasl_replies_must_be_exact() {
         f.w.bus.agree_line = line.to_vec();
         refuses(f, Refuse::BusAuth);
     }
-    // The server may not speak before BEGIN.
-    let mut f = Fixture::role2();
-    f.w.bus.after_agree = dbus::signal(1, 8);
-    refuses(f, Refuse::BusAuth);
     // An endless line is cut off.
     let mut f = Fixture::role1();
     f.w.bus.ok_line = vec![b'O'; 300];
     refuses(f, Refuse::BusAuth);
+}
+
+/// PID 1 is still authenticating after `OK`, so nothing may share its read;
+/// entry refuses before it sends `NEGOTIATE_UNIX_FD` and `BEGIN`.
+#[test]
+fn nothing_may_follow_ok() {
+    for extra in [
+        dbus::signal(1, 8),
+        b"AGREE_UNIX_FD\r\n".to_vec(),
+        b"DATA\r\n".to_vec(),
+        b"\0".to_vec(),
+    ] {
+        for mut f in both_roles() {
+            f.w.bus.after_ok = extra.clone();
+            let h = refuses(f, Refuse::BusAuth);
+            let w = h.w.borrow();
+            assert_eq!(w.bus.sasl, vec![b"AUTH EXTERNAL 30\r\n".to_vec()]);
+            assert!(w.bus.calls.is_empty());
+        }
+    }
+}
+
+/// `recv` limits that end the `AGREE_UNIX_FD` read `split` bytes into what
+/// follows it (`None`: one read takes it all).
+fn agree_reads(f: &mut Fixture, split: Option<usize>) {
+    if let Some(k) = split {
+        let ok = f.w.bus.ok_line.len();
+        let agree = f.w.bus.agree_line.len();
+        f.w.bus.recv_script = [ok, agree + k].into();
+    }
+}
+
+/// PID 1 is RUNNING once it writes `AGREE_UNIX_FD` and subscribes a private
+/// connection to its signals, so a signal may share that read or start in it
+/// and end in the next one. Either way the reader skips it.
+#[test]
+fn a_signal_after_agree_unix_fd_is_skipped() {
+    for signal in [dbus::signal(9, 8), dbus::signal(9, 5000)] {
+        let splits = [
+            None,
+            Some(0),
+            Some(5),
+            Some(16),
+            Some(20),
+            Some(signal.len() - 1),
+        ];
+        for split in splits {
+            for mut f in both_roles() {
+                let want = token(&f);
+                f.w.bus.after_agree = signal.clone();
+                agree_reads(&mut f, split);
+                let ok = f.w.bus.ok_line.len();
+                let h = accepts(f, want);
+                let w = h.w.borrow();
+                let Wire::Received(read) = &w.bus.wire[3] else {
+                    panic!("expected the AGREE_UNIX_FD read, got {:?}", w.bus.wire[3]);
+                };
+                let agree = b"AGREE_UNIX_FD\r\n";
+                assert!(read.starts_with(agree), "{read:?}");
+                // The read ends where the script or the receive buffer ends it.
+                let room = crate::client::IN_CAP - ok - agree.len();
+                let k = split.unwrap_or(signal.len()).min(room);
+                assert_eq!(&read[agree.len()..], &signal[..k], "{split:?}");
+                // The first call goes out before the rest of the signal is read.
+                assert!(matches!(&w.bus.wire[4], Wire::Sent(c) if c.first() == Some(&b'l')));
+                if k < signal.len() {
+                    let Wire::Received(next) = &w.bus.wire[5] else {
+                        panic!("expected a read, got {:?}", w.bus.wire[5]);
+                    };
+                    let rest = &signal[k..];
+                    let n = next.len().min(rest.len());
+                    assert_eq!(&next[..n], &rest[..n], "{split:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Bytes after `AGREE_UNIX_FD` that are not a well-formed signal refuse,
+/// whether they share its read or not.
+#[test]
+fn anything_else_after_agree_unix_fd_refuses() {
+    let string_body = |s: &[u8]| {
+        let mut e = dbus::Enc::default();
+        e.string(s);
+        e.buf
+    };
+    let unsolicited = |mangle: fn(&mut Head)| {
+        let mut h = Head::reply(5, 1, b"v");
+        mangle(&mut h);
+        dbus::message(&h, &dbus::variant_body(&Val::As(vec![])))
+    };
+    let error = {
+        let mut h = Head::reply(5, 1, b"s");
+        h.kind = 3;
+        h.error_name = Some(b"org.freedesktop.DBus.Error.Failed".to_vec());
+        dbus::message(&h, &string_body(b"no"))
+    };
+    let cases: Vec<(Vec<u8>, Refuse)> = vec![
+        (
+            unsolicited(|h| h.reply_serial = Some(999)),
+            Refuse::BusReplySerial,
+        ),
+        (
+            unsolicited(|h| h.reply_serial = Some(0)),
+            Refuse::BusReplySerial,
+        ),
+        (unsolicited(|h| h.serial = 0), Refuse::BusMessage),
+        (unsolicited(|h| h.kind = 1), Refuse::BusMessage),
+        (error, Refuse::BusErrorReply),
+        (dbus::signal(0, 8), Refuse::BusMessage),
+        (b"DATA\r\n".to_vec(), Refuse::BusMessage),
+        (b"AGREE_UNIX_FD\r\n".to_vec(), Refuse::BusMessage),
+        (
+            b"OK 0123456789abcdef0123456789abcdef\r\n".to_vec(),
+            Refuse::BusMessage,
+        ),
+    ];
+    for (extra, why) in cases {
+        for split in [None, Some(3)] {
+            for mut f in both_roles() {
+                f.w.bus.after_agree = extra.clone();
+                agree_reads(&mut f, split);
+                let h = refuses(f, why);
+                assert!(h.w.borrow().bus.calls.len() <= 1, "{extra:?}");
+            }
+        }
+    }
 }
 
 #[test]
