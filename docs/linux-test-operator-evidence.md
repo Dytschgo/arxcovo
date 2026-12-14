@@ -9,7 +9,7 @@ as `unknown`. Only a pass satisfies a required check.
 
 ## What still blocks the run
 
-Gate status in this section is as of `main` at `8d0cfd5bb`.
+Gate status in this section is as of `main` at `c108ea0c2`.
 
 - The packaged D2-1 service can report ordinary readiness with TEST closed.
   D2-2 and D2-3 remain pending.
@@ -25,12 +25,17 @@ Gate status in this section is as of `main` at `8d0cfd5bb`.
   Ordinary Ubuntu and Sentinel logins cannot qualify the guest identity.
 - [Proof 3 (ELF entry)](adr/0101-limited-root-service-handshake.md#owner-decision-2026-12-13-d2-2-proof-3-entry-grounding-a1-and-b1)
   is in progress. The ADR amendment
-  ([#956](https://github.com/Dytschgo/arxcovo/pull/956)) and PR 1, the
+  ([#956](https://github.com/Dytschgo/arxcovo/pull/956)), PR 1, the
   [`verify_entry` verifier](../tools/ci/entry_verify/README.md)
-  ([#957](https://github.com/Dytschgo/arxcovo/pull/957)), are merged. PR 2
-  (entry validator, minimal static B1 attestor PIE and static build wiring) and
-  PR 3 (lifecycle harness) are pending. The merged verifier alone does not pass
-  proof 3.
+  ([#957](https://github.com/Dytschgo/arxcovo/pull/957)), and PR 2
+  ([#964](https://github.com/Dytschgo/arxcovo/pull/964), `139a2336a`: entry
+  validator, minimal static B1 attestor PIE and static build wiring) are merged.
+  The release `arxd` entry audit passed in
+  [run 49196146168](https://github.com/Dytschgo/arxcovo/actions/runs/49196146168)
+  on `139a2336a`. It is a static image check and leaves installed Linux host
+  paths **unverified on real hardware**. PR 3 (lifecycle harness,
+  [#970](https://github.com/Dytschgo/arxcovo/pull/970)) is in flight, and the
+  live Proof 3 run is pending. PRs 1 and 2 alone do not pass proof 3.
 - Keep the [implementation order](adr/0100-linux-test-v1-composition-and-userspace-producers.md#steps-and-acceptance)
   of 3c-1 → 3c-2 and 3c-3 in parallel → 3d → 3e → Step 4 → Step 5 whole-path
   review → Step 6 packaging. Steps 3c-1 and 3c-3 are merged, the latter with a
