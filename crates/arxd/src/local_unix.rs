@@ -59,7 +59,9 @@ impl Listener {
         Self::bind_inner(endpoint, true)
     }
     fn bind_inner(endpoint: &Endpoint, service: bool) -> Result<Self> {
-        // The protected parent makes the brief bind/chmod window inaccessible to others.
+        // On the installed Linux service path, `ordinary::publish` sets mode and ownership in
+        // private staging before publication. On other paths, the protected parent makes the
+        // brief bind/chmod window inaccessible to others.
         // bind refuses every existing object; never unlink a stale endpoint automatically.
         // Darwin may bind through a dangling symlink, unlike Linux. Inspect the
         // link itself before asking the OS to bind, without following its target.
