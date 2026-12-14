@@ -77,6 +77,14 @@ pub(super) fn registration(l: &Layout) -> Registration {
 #[derive(Clone, PartialEq, Eq)]
 pub enum Operation {
     Expect(Expect),
+    /// Linux only, right after the stop's [`Expect::Unloaded`] and before any
+    /// removal: prove that this generation's pinned post-stop completed for
+    /// the activation being stopped (ADR 0101 upgrade step 2). The manager
+    /// must report `ActiveState=inactive` and `Result=success`, the
+    /// activation receipt pair must match the running binary's generation and
+    /// any remaining manager invocation, and the runtime directory must hold
+    /// no activation residue. Missing, lost or ambiguous evidence refuses.
+    PostStopSettled,
     StartPreflight,
     ProvisionState,
     Verify {
@@ -344,6 +352,9 @@ fn unix_plan(l: &Layout, action: Action) -> Result<Plan, Error> {
                 },
             ));
             operations.push(Operation::Expect(Expect::Unloaded));
+            if linux {
+                operations.push(Operation::PostStopSettled);
+            }
             if uninstall {
                 operations.push(Operation::RemoveConstant {
                     path: l.artifact().into(),
@@ -736,6 +747,9 @@ mod tests {
                     ),
                     Operation::Expect(Expect::Unloaded),
                 ]);
+                if linux {
+                    expected.push(Operation::PostStopSettled);
+                }
                 if uninstall {
                     expected.push(Operation::RemoveConstant {
                         path: l.artifact().into(),
@@ -793,6 +807,56 @@ mod tests {
                 owner_plan(&l, &c, Action::Status),
                 Err(Error::Manager)
             ));
+        }
+    }
+    #[test]
+    fn post_stop_proof_precedes_every_removal_only_on_linux_stop_paths() {
+        for os in [Platform::Windows, Platform::Linux, Platform::Macos] {
+            let l = Layout::for_test(os);
+            let c = OwnerContext {
+                admin: true,
+                running_binary: l.binary(),
+            };
+            for action in [
+                Action::Install,
+                Action::Start,
+                Action::Stop,
+                Action::Status,
+                Action::Uninstall,
+            ] {
+                let Ok(plan) = owner_plan(&l, &c, action) else {
+                    assert!(os != Platform::Windows && action == Action::Status);
+                    continue;
+                };
+                let ops = plan.operations();
+                let proofs: Vec<_> = ops
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, op)| **op == Operation::PostStopSettled)
+                    .map(|(i, _)| i)
+                    .collect();
+                let stop = matches!(action, Action::Stop | Action::Uninstall);
+                if os != Platform::Linux || !stop {
+                    assert!(proofs.is_empty());
+                    continue;
+                }
+                assert_eq!(proofs.len(), 1);
+                let proof = proofs[0];
+                assert!(ops[proof - 1] == Operation::Expect(Expect::Unloaded));
+                assert!(ops[..proof].iter().all(|op| !matches!(
+                    op,
+                    Operation::RemoveConstant { .. } | Operation::AtomicConfig { .. }
+                ) && *op != reload()));
+                if action == Action::Uninstall {
+                    assert!(
+                        ops[proof + 1..]
+                            .iter()
+                            .any(|op| matches!(op, Operation::RemoveConstant { .. }))
+                    );
+                } else {
+                    assert_eq!(proof, ops.len() - 1);
+                }
+            }
         }
     }
     #[test]

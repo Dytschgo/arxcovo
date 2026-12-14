@@ -134,6 +134,13 @@ fn run_installed(entry: impl bootstrap::Entry) -> ExitCode {
 }
 
 fn run_ordinary(#[cfg(target_os = "linux")] rights: super::config::Rights) -> ExitCode {
+    // ADR 0101: the entry and bootstrap checks passed, and no cleanable effect
+    // exists yet. Without a durable `activation.open` the post-stop cannot
+    // vouch for this activation, so refuse to start.
+    #[cfg(target_os = "linux")]
+    if super::native::ordinary::open_activation().is_err() {
+        return ExitCode::Layout;
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

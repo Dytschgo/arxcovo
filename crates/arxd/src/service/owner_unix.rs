@@ -181,6 +181,7 @@ fn allowed(l: &Layout, op: &Operation) -> Result<(), Error> {
                     || (l.platform() == Platform::Linux && path == Path::new(DROPIN_PATH)))
         }
         Operation::Expect(_) | Operation::StartPreflight | Operation::ProvisionState => true,
+        Operation::PostStopSettled => l.platform() == Platform::Linux,
         Operation::RemoveConstant { path, expected } => artifact(l, path, expected),
         Operation::AtomicConfig {
             path,
@@ -219,7 +220,7 @@ mod imp {
         time::{Duration, Instant},
     };
 
-    use super::super::owner_query::{self, Artifact, Query, Status};
+    use super::super::owner_query::{self, Artifact, Query, Status, Unit};
 
     // Only tests can choose a different root or expected identity. Production
     // always starts at / and requires native root:root, including real IDs.
@@ -569,6 +570,10 @@ mod imp {
             Ok(())
         }
         fn observe(&mut self) -> Result<(Query, Artifact), Error> {
+            self.observe_unit()
+                .map(|(unit, primary)| (unit.query, primary))
+        }
+        fn observe_unit(&mut self) -> Result<(Unit, Artifact), Error> {
             let primary = self.fs.artifact(
                 self.layout.artifact(),
                 if self.layout.platform() == Platform::Linux {
@@ -585,9 +590,35 @@ mod imp {
             if primary == Artifact::Foreign {
                 return Err(Error::Foreign);
             }
-            let query = self.runner.query(&self.fs, self.layout.platform());
-            query.gate(Gate::Always, primary)?;
-            Ok((query, primary))
+            let unit = self.runner.unit(&self.fs, self.layout.platform());
+            unit.query.gate(Gate::Always, primary)?;
+            Ok((unit, primary))
+        }
+        /// ADR 0101 upgrade step 2, by the outgoing binary after its stop.
+        /// Every input is read fresh: the manager, both receipts, the running
+        /// generation and the runtime directory.
+        #[cfg(any(target_os = "linux", test))]
+        fn post_stop_settled(&mut self) -> Result<(), Error> {
+            use crate::service::post_stop_receipt::{self as receipt, Observation};
+            if self.layout.platform() != Platform::Linux {
+                return Err(Error::Layout);
+            }
+            let (unit, _) = self.observe_unit()?;
+            let (open, done) = self.fs.receipts(self.layout.state())?;
+            let runtime_clean = self
+                .fs
+                .runtime_clean(self.layout.endpoint().parent().ok_or(Error::Layout)?)?;
+            let generation = self.runner.generation()?;
+            receipt::verify(&Observation {
+                settled: unit.settled(),
+                manager_invocation: unit.invocation,
+                open: open.as_deref(),
+                done: done.as_deref(),
+                generation,
+                runtime_clean,
+            })
+            .map(|_| ())
+            .map_err(|_| Error::Manager)
         }
         pub(super) fn status(&mut self) -> Result<Status, Error> {
             let (q, a) = self.observe()?;
@@ -600,6 +631,59 @@ mod imp {
         pub(super) fn provision(&self) -> Result<(), Error> {
             identity()?;
             self.fs.provision(self.layout.state())
+        }
+    }
+    /// The `activation.open` and `activation.done` bytes, each when present.
+    #[cfg(any(target_os = "linux", test))]
+    type Receipts = (Option<Vec<u8>>, Option<Vec<u8>>);
+    #[cfg(any(target_os = "linux", test))]
+    impl Fs {
+        /// Both post-stop receipts in the private state root, each no-follow,
+        /// a single-link regular `0600` file owned like the root, without
+        /// ACLs, at most `RECEIPT_MAX` bytes and unchanged after its read.
+        /// An absent state root holds no receipt.
+        fn receipts(&self, state: &Path) -> Result<Receipts, Error> {
+            use crate::service::post_stop_receipt::{DONE, OPEN, RECEIPT_MAX};
+            let Some((p, n)) = self.parent(state)? else {
+                return Ok((None, None));
+            };
+            let Some(dir) = self.open_at(&p, &n, true)? else {
+                return Ok((None, None));
+            };
+            self.check(&dir, true, Some(0o700))?;
+            let read = |leaf: &str| -> Result<Option<Vec<u8>>, Error> {
+                let leaf = name(leaf)?;
+                let Some(mut file) = self.open_at(&dir, &leaf, false)? else {
+                    return Ok(None);
+                };
+                let bytes = self.bytes(&mut file, 0o600, RECEIPT_MAX)?;
+                self.same(&dir, &leaf, &file)?;
+                Ok(Some(bytes))
+            };
+            Ok((read(OPEN)?, read(DONE)?))
+        }
+        /// No `.arxd-*` activation residue and no `arxd.sock` in the runtime
+        /// directory. An absent directory is clean; a huge one refuses.
+        fn runtime_clean(&self, runtime: &Path) -> Result<bool, Error> {
+            use crate::service::post_stop_receipt::residue;
+            let Some((p, n)) = self.parent(runtime)? else {
+                return Ok(true);
+            };
+            let Some(dir) = self.open_at(&p, &n, true)? else {
+                return Ok(true);
+            };
+            self.check(&dir, true, Some(0o755))?;
+            let entries = rustix::fs::Dir::read_from(&dir).map_err(|_| Error::Permissions)?;
+            for (seen, entry) in entries.enumerate() {
+                let entry = entry.map_err(|_| Error::Permissions)?;
+                if seen >= 4096 {
+                    return Err(Error::Permissions);
+                }
+                if residue(entry.file_name().to_bytes()) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
     }
     impl Fs {
@@ -731,6 +815,8 @@ mod imp {
                     let (q, a) = self.observe()?;
                     q.expect(*expect, a, self.layout.platform())
                 }
+                #[cfg(any(target_os = "linux", test))]
+                Operation::PostStopSettled => self.post_stop_settled(),
                 Operation::Verify {
                     path,
                     policy,
@@ -795,36 +881,69 @@ mod imp {
         Native,
         #[cfg(test)]
         Script {
-            queries: std::collections::VecDeque<Query>,
+            queries: std::collections::VecDeque<Unit>,
             results: std::collections::VecDeque<Result<(), Error>>,
             calls: Vec<Vec<String>>,
+            generation: [u8; 32],
         },
     }
+    /// A manager observation that only knows the unit state: a settled
+    /// `Result=success` and no invocation. macOS has neither field.
+    #[cfg(test)]
+    fn settled_unit(query: Query) -> Unit {
+        Unit {
+            query,
+            succeeded: true,
+            invocation: None,
+        }
+    }
     impl Runner {
-        fn query(&mut self, fs: &Fs, platform: Platform) -> Query {
+        fn unit(&mut self, fs: &Fs, platform: Platform) -> Unit {
             #[cfg(test)]
             if let Self::Script { queries, calls, .. } = self {
                 calls.push(vec!["query".into()]);
                 return queries.pop_front().expect("unexpected query");
             }
+            let unknown = Unit {
+                query: Query::Unknown,
+                succeeded: false,
+                invocation: None,
+            };
             let (program, args, cap) = match platform {
                 Platform::Linux => ("/usr/bin/systemctl", owner_query::SYSTEMD_QUERY, 4096),
                 Platform::Macos => ("/bin/launchctl", owner_query::LAUNCHD_QUERY, 65536),
-                _ => return Query::Unknown,
+                Platform::Windows => return unknown,
             };
             if fs
                 .verify(Path::new(program), Policy::BinaryIntegrity, true)
                 .is_err()
             {
-                return Query::Unknown;
+                return unknown;
             }
             if platform == Platform::Macos {
-                return super::launchd_capture::native_query();
+                // launchd reports neither a result nor an invocation.
+                return Unit {
+                    query: super::launchd_capture::native_query(),
+                    ..unknown
+                };
             }
             match bounded(program, args, Some(cap), Duration::from_secs(10)) {
-                Ok(bytes) if platform == Platform::Linux => owner_query::systemd(true, &bytes),
-                Ok(_) => Query::Unknown,
-                Err(_) => Query::Unknown,
+                Ok(bytes) => owner_query::systemd_unit(true, &bytes),
+                Err(_) => unknown,
+            }
+        }
+        /// SHA-256 of the running owner binary, already pinned by
+        /// [`Manager::new`] to the installed image.
+        #[cfg(any(target_os = "linux", test))]
+        fn generation(&self) -> Result<[u8; 32], Error> {
+            match self {
+                #[cfg(test)]
+                Self::Script { generation, .. } => Ok(*generation),
+                #[cfg(target_os = "linux")]
+                Self::Native => crate::service::post_stop_receipt::linux::running_generation()
+                    .map_err(|_| Error::Layout),
+                #[cfg(not(target_os = "linux"))]
+                Self::Native => Err(Error::Layout),
             }
         }
         fn command(&mut self, fs: &Fs, program: &str, args: &[&str]) -> Result<(), Error> {
@@ -1125,6 +1244,19 @@ mod imp {
             queries: Vec<Query>,
             results: Vec<Result<(), Error>>,
         ) -> (tempfile::TempDir, Manager) {
+            manager_units(
+                platform,
+                queries.into_iter().map(settled_unit).collect(),
+                results,
+            )
+        }
+        /// The outgoing generation every scripted owner runs as.
+        const OUTGOING: [u8; 32] = [0x3d; 32];
+        fn manager_units(
+            platform: Platform,
+            queries: Vec<Unit>,
+            results: Vec<Result<(), Error>>,
+        ) -> (tempfile::TempDir, Manager) {
             let (dir, fs) = fixture();
             let layout = Layout::for_test(platform);
             let mut paths = vec![layout.artifact().parent().unwrap().to_path_buf()];
@@ -1148,6 +1280,7 @@ mod imp {
                         queries: queries.into(),
                         results: results.into(),
                         calls: vec![],
+                        generation: OUTGOING,
                     },
                 },
             )
@@ -1184,8 +1317,9 @@ mod imp {
                 } else {
                     owner_query::State::Loaded
                 });
+                // Linux reads the manager once more for the post-stop proof.
                 let queries = if platform == Platform::Linux {
-                    vec![q, q, q, Query::Absent]
+                    vec![q, q, q, Query::Absent, Query::Absent]
                 } else {
                     vec![q, q, Query::Absent]
                 };
@@ -1237,10 +1371,295 @@ mod imp {
                             "query",
                             "stop",
                             "query",
+                            "query",
                             "daemon-reload",
                         ]
                     } else {
                         vec!["query", "disable", "query", "bootout", "query"]
+                    }
+                );
+            }
+        }
+        fn post_stop_layout(m: &Manager) {
+            for path in [m.layout.state(), m.layout.endpoint().parent().unwrap()] {
+                let mut current = std::path::PathBuf::from("/");
+                for part in parts(path).unwrap() {
+                    current.push(part);
+                    let mode = if current == m.layout.state() {
+                        0o700
+                    } else {
+                        0o755
+                    };
+                    m.fs.directory(&current, mode).unwrap();
+                }
+            }
+        }
+        fn post_stop_receipt(m: &Manager, leaf: &str, bytes: &[u8]) {
+            let (p, n) = m.fs.parent(&m.layout.state().join(leaf)).unwrap().unwrap();
+            m.fs.create(&p, &n, bytes, 0o600).unwrap();
+        }
+        fn post_stop_residue(m: &Manager, leaf: &str) {
+            let runtime = m.layout.endpoint().parent().unwrap().join(leaf);
+            if leaf.starts_with(".arxd-") {
+                m.fs.directory(&runtime, 0o700).unwrap();
+            } else {
+                let (p, n) = m.fs.parent(&runtime).unwrap().unwrap();
+                m.fs.create(&p, &n, b"", 0o600).unwrap();
+            }
+        }
+        fn post_stop_record(invocation: [u8; 16], generation: [u8; 32]) -> Vec<u8> {
+            crate::service::post_stop_receipt::Activation {
+                boot: [0x1b; 16],
+                invocation,
+                generation,
+            }
+            .encode()
+        }
+        const POST_STOP_INVOCATION: [u8; 16] = [0x2c; 16];
+        fn stopped(succeeded: bool, invocation: Option<[u8; 16]>) -> Unit {
+            Unit {
+                query: Query::Ours(owner_query::State::Stopped),
+                succeeded,
+                invocation,
+            }
+        }
+        /// One scripted `PostStopSettled` check over the given evidence; the
+        /// proof always asks the manager exactly once.
+        fn post_stop_case(
+            label: &str,
+            unit: Unit,
+            open: Option<&[u8]>,
+            done: Option<&[u8]>,
+            leftover: Option<&str>,
+        ) -> Result<(), Error> {
+            use crate::service::post_stop_receipt::{DONE, OPEN};
+            let (_dir, mut m) = manager_units(Platform::Linux, vec![unit], vec![]);
+            post_stop_layout(&m);
+            if let Some(bytes) = open {
+                post_stop_receipt(&m, OPEN, bytes);
+            }
+            if let Some(bytes) = done {
+                post_stop_receipt(&m, DONE, bytes);
+            }
+            if let Some(leaf) = leftover {
+                post_stop_residue(&m, leaf);
+            }
+            let result = m.execute(&[Operation::PostStopSettled]);
+            assert_eq!(calls(&m), vec![vec!["query"]], "{label}");
+            result
+        }
+        #[test]
+        fn scripted_post_stop_proof_accepts_completed_or_never_activated_units() {
+            let current = post_stop_record(POST_STOP_INVOCATION, OUTGOING);
+            let c = Some(current.as_slice());
+            let clean = stopped(true, None);
+            let loaded = stopped(true, Some(POST_STOP_INVOCATION));
+            let absent = super::settled_unit(Query::Absent);
+            for (label, unit, open, done) in [
+                ("completed", clean, c, c),
+                ("same invocation still loaded", loaded, c, c),
+                ("never activated", clean, None, None),
+                ("never loaded", absent, None, None),
+            ] {
+                assert_eq!(
+                    post_stop_case(label, unit, open, done, None),
+                    Ok(()),
+                    "{label}"
+                );
+            }
+            // An absent state root and runtime directory hold no evidence.
+            let (_dir, mut m) = manager_units(Platform::Linux, vec![clean], vec![]);
+            m.execute(&[Operation::PostStopSettled]).unwrap();
+            // macOS never runs the Linux proof.
+            let (_dir, mut m) = manager_units(Platform::Macos, vec![], vec![]);
+            assert_eq!(m.execute(&[Operation::PostStopSettled]), Err(Error::Layout));
+            assert!(calls(&m).is_empty());
+        }
+        #[test]
+        fn scripted_post_stop_proof_requires_the_outgoing_activation_pair() {
+            type Case<'a> = (
+                &'a str,
+                Unit,
+                Option<&'a [u8]>,
+                Option<&'a [u8]>,
+                Option<&'a str>,
+            );
+            let current = post_stop_record(POST_STOP_INVOCATION, OUTGOING);
+            let stale = post_stop_record([0x11; 16], OUTGOING);
+            let incoming = post_stop_record(POST_STOP_INVOCATION, [0x4e; 32]);
+            let failed = |succeeded, invocation| Unit {
+                query: Query::Ours(owner_query::State::Failed),
+                succeeded,
+                invocation,
+            };
+            let crashed = failed(false, Some(POST_STOP_INVOCATION));
+            let reset_failed = failed(true, None);
+            let unsuccessful = stopped(false, None);
+            let newer = stopped(true, Some([0x5f; 16]));
+            let activated = stopped(true, Some(POST_STOP_INVOCATION));
+            let unknown = super::settled_unit(Query::Unknown);
+            let foreign = super::settled_unit(Query::Foreign);
+            let clean = stopped(true, None);
+            let c = Some(current.as_slice());
+            let old = Some(stale.as_slice());
+            let new = Some(incoming.as_slice());
+            let bad: Option<&[u8]> = Some(b"v1\n");
+            let residue = format!(".arxd-{}", hex::encode(POST_STOP_INVOCATION));
+            let dir = Some(residue.as_str());
+            let sock = Some("arxd.sock");
+            let cases: [Case<'_>; 15] = [
+                ("failed", crashed, c, c, None),
+                ("failed after reset result", reset_failed, c, c, None),
+                ("unsuccessful result", unsuccessful, c, c, None),
+                ("newer manager invocation", newer, c, c, None),
+                ("activated without receipts", activated, None, None, None),
+                ("interrupted before done", clean, c, None, None),
+                ("done without open", clean, None, c, None),
+                ("stale done after reset-failed", clean, c, old, None),
+                ("incoming generation", clean, new, new, None),
+                ("malformed", clean, bad, bad, None),
+                ("activation residue", clean, c, c, dir),
+                ("public socket residue", clean, c, c, sock),
+                ("never activated with residue", clean, None, None, sock),
+                ("unknown manager", unknown, c, c, None),
+                ("foreign manager", foreign, c, c, None),
+            ];
+            for (label, unit, open, done, leftover) in cases {
+                assert!(
+                    post_stop_case(label, unit, open, done, leftover).is_err(),
+                    "{label}"
+                );
+            }
+        }
+        #[test]
+        fn scripted_post_stop_proof_refuses_unsafe_receipt_objects() {
+            use crate::service::post_stop_receipt::{DONE, OPEN, RECEIPT_MAX};
+            let current = post_stop_record(POST_STOP_INVOCATION, OUTGOING);
+            for label in [
+                "symlink",
+                "hardlink",
+                "mode",
+                "oversize",
+                "directory",
+                "owner",
+            ] {
+                let (dir, mut m) =
+                    manager_units(Platform::Linux, vec![stopped(true, None)], vec![]);
+                post_stop_layout(&m);
+                post_stop_receipt(&m, DONE, &current);
+                let state = dir.path().join(m.layout.state().strip_prefix("/").unwrap());
+                let open = state.join(OPEN);
+                match label {
+                    "symlink" => {
+                        post_stop_receipt(&m, "target", &current);
+                        symlink("target", &open).unwrap();
+                    }
+                    "hardlink" => {
+                        post_stop_receipt(&m, OPEN, &current);
+                        std::fs::hard_link(&open, state.join("alias")).unwrap();
+                    }
+                    "mode" => {
+                        post_stop_receipt(&m, OPEN, &current);
+                        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o640))
+                            .unwrap();
+                    }
+                    "oversize" => {
+                        post_stop_receipt(&m, OPEN, &vec![b'x'; RECEIPT_MAX + 1]);
+                    }
+                    "directory" => std::fs::create_dir(&open).unwrap(),
+                    _ => {
+                        post_stop_receipt(&m, OPEN, &current);
+                        let file = File::open(&open).unwrap();
+                        let group = another_member_group();
+                        assert!(crate::unix_ffi::fchown(file.as_fd(), m.fs.uid, group).is_ok());
+                    }
+                }
+                assert!(m.execute(&[Operation::PostStopSettled]).is_err(), "{label}");
+            }
+            // A state root that is not private refuses.
+            let (dir, mut m) = manager_units(Platform::Linux, vec![stopped(true, None)], vec![]);
+            post_stop_layout(&m);
+            post_stop_receipt(&m, OPEN, &current);
+            post_stop_receipt(&m, DONE, &current);
+            let state = dir.path().join(m.layout.state().strip_prefix("/").unwrap());
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o750)).unwrap();
+            assert_eq!(
+                m.execute(&[Operation::PostStopSettled]),
+                Err(Error::Permissions)
+            );
+        }
+        /// ADR 0101 required negative case on the whole outgoing-binary plans:
+        /// a reset or reloaded unit reports `inactive`/`success` with no
+        /// invocation, but the post-stop evidence is missing or stale. Stop
+        /// and uninstall must refuse before any removal; a clean re-run of
+        /// the same generation then completes the uninstall.
+        #[test]
+        fn scripted_reset_unit_without_completion_refuses_before_uninstall_removal() {
+            use super::super::super::owner_plan::{Action, OwnerContext, owner_plan};
+            use crate::service::post_stop_receipt::{DONE, OPEN};
+            let current = post_stop_record(POST_STOP_INVOCATION, OUTGOING);
+            let stale = post_stop_record([0x11; 16], OUTGOING);
+            let reset = stopped(true, None);
+            for (action, done) in [
+                (Action::Stop, None),
+                (Action::Stop, Some(&stale)),
+                (Action::Uninstall, None),
+                (Action::Uninstall, Some(&stale)),
+            ] {
+                let script = || -> (Vec<Unit>, Vec<Result<(), Error>>) {
+                    (vec![reset; 5], vec![Ok(()), Ok(()), Ok(())])
+                };
+                let (queries, results) = script();
+                let (dir, mut m) = manager_units(Platform::Linux, queries, results);
+                let mut current_dir = std::path::PathBuf::from("/");
+                for part in parts(m.layout.binary().parent().unwrap()).unwrap() {
+                    current_dir.push(part);
+                    m.fs.directory(&current_dir, 0o755).unwrap();
+                }
+                m.fs.constant(m.layout.binary(), b"fixture binary", false)
+                    .unwrap();
+                m.fs.constant(m.layout.artifact(), UNIT, false).unwrap();
+                post_stop_layout(&m);
+                post_stop_receipt(&m, OPEN, &current);
+                if let Some(done) = done {
+                    post_stop_receipt(&m, DONE, done);
+                }
+                let plan = owner_plan(
+                    &m.layout,
+                    &OwnerContext {
+                        admin: true,
+                        running_binary: m.layout.binary(),
+                    },
+                    action,
+                )
+                .unwrap();
+                assert_eq!(m.execute(plan.operations()), Err(Error::Manager));
+                assert_eq!(
+                    m.fs.artifact(m.layout.artifact(), UNIT).unwrap(),
+                    Artifact::Identical
+                );
+                let observed = calls(&m);
+                assert_eq!(observed.last().unwrap(), &vec!["query".to_owned()]);
+                assert!(!observed.iter().any(|v| v[0] == "daemon-reload"));
+                // Recovery: the same generation's clean start and stop wrote
+                // a matching done. Only now does the plan complete.
+                let root = dir.path().join(m.layout.state().strip_prefix("/").unwrap());
+                let _ = std::fs::remove_file(root.join(DONE));
+                post_stop_receipt(&m, DONE, &current);
+                let (queries, results) = script();
+                m.runner = Runner::Script {
+                    queries: queries.into(),
+                    results: results.into(),
+                    calls: vec![],
+                    generation: OUTGOING,
+                };
+                m.execute(plan.operations()).unwrap();
+                assert_eq!(
+                    m.fs.artifact(m.layout.artifact(), UNIT).unwrap(),
+                    if action == Action::Uninstall {
+                        Artifact::Absent
+                    } else {
+                        Artifact::Identical
                     }
                 );
             }

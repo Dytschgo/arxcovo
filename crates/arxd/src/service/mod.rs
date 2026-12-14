@@ -31,6 +31,9 @@ pub mod owner_cli;
 pub mod owner_plan;
 pub mod owner_query;
 pub mod owner_unix;
+/// ADR 0101 activation-bound post-stop completion receipts (live at `d2-1`).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod post_stop_receipt;
 
 pub mod executor;
 pub mod owner_transactions;
