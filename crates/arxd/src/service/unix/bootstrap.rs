@@ -51,6 +51,9 @@ pub(super) trait Entry: Clone + Send + 'static {
     fn pin_main(&self) -> Result<(Pid, Self::MainPin)>;
     fn profile(&self) -> Result<LiveProfile>;
     fn set(&self, expected: CapabilitySets) -> Result<()>;
+    /// Installs the inherited supervisor filter on the single-threaded main
+    /// TID. The handoff refuses startup unless this succeeds.
+    fn install_seccomp(&self) -> Result<()>;
     fn roster(&self) -> Result<Vec<Pid>>;
     fn status(&self, tid: Pid) -> Result<String>;
     fn release(&self, channel: &SyncSender<()>) -> Result<()> {
@@ -81,6 +84,19 @@ impl Entry for Kernel {
 
     fn set(&self, expected: CapabilitySets) -> Result<()> {
         Ok(set_capabilities(None, expected)?)
+    }
+
+    fn install_seccomp(&self) -> Result<()> {
+        #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
+        {
+            crate::service::supervisor_seccomp::install_supervisor_filter()
+                .context("supervisor seccomp filter")?;
+            Ok(())
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_pointer_width = "64")))]
+        {
+            anyhow::bail!("the supervisor seccomp filter supports only x86-64")
+        }
     }
 
     fn roster(&self) -> Result<Vec<Pid>> {
@@ -123,7 +139,10 @@ fn dispatch_checked(
         }
         Rights::Standard
     } else if live.securebits == 0
-        && live.bounding != SERVICE_MASK
+        // Never treat any standard bound as Admin, including the ordinary
+        // one after the installed bound rises beyond it.
+        && live.bounding != ORDINARY_MASK
+        && live.bounding != installed_bound
         && live.bounding != LAUNCH_BOUND
         && live.sets.permitted.bits() & !live.bounding == 0
         && live.sets.permitted.contains(live.sets.effective)
@@ -149,6 +168,9 @@ fn handoff(bound: u64, entry: impl Entry) -> Result<ExitCode> {
         || entry.profile(),
         |expected| entry.set(expected),
     )?;
+    // Still the verified single main TID: every later thread, worker and
+    // child inherits the filter. No thread exists unless this succeeds.
+    entry.install_seccomp()?;
     let initial = entry.status(main)?;
     ensure!(
         serving_status(&initial, bound),
@@ -546,6 +568,7 @@ mod tests {
     }
 
     pub(super) mod restart;
+    mod seccomp;
 
     #[test]
     fn nonzero_securebits_refuse_both_entries_and_standard_readback() {

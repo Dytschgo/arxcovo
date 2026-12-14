@@ -55,6 +55,7 @@ struct Observations {
     inventory_reads: usize,
     worker: Option<Pid>,
     stripped: [bool; 2],
+    filters: usize,
     censuses: usize,
     releases: usize,
     entries: usize,
@@ -111,6 +112,15 @@ impl<const BOUND: u64> Entry for Probe<BOUND> {
     fn set(&self, expected: CapabilitySets) -> Result<()> {
         assert_eq!(expected, live_standard(ORDINARY_MASK).sets);
         self.seen.lock().unwrap().stripped[usize::from(gettid() != self.main)] = true;
+        Ok(())
+    }
+
+    fn install_seccomp(&self) -> Result<()> {
+        let mut seen = self.seen.lock().unwrap();
+        // The main TID installs once, after its own drop and before any clone.
+        assert_eq!(gettid(), self.main);
+        assert!(seen.stripped[0] && seen.worker.is_none());
+        seen.filters += 1;
         Ok(())
     }
 
@@ -225,6 +235,7 @@ impl Installation {
         assert_eq!(observed.releases, usize::from(cloned && !substitute));
         assert_eq!(observed.worker.is_some(), cloned);
         assert_eq!(observed.stripped, [cloned; 2]);
+        assert_eq!(observed.filters, usize::from(cloned));
         assert_eq!(observed.censuses, if cloned { 3 } else { 0 });
     }
 

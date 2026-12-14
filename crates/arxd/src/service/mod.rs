@@ -39,6 +39,15 @@ use std::{
 };
 use tokio::{sync::watch, time::Instant};
 
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    )
+))]
+mod supervisor_seccomp;
 #[cfg(unix)]
 pub mod unix;
 #[cfg(windows)]
