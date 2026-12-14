@@ -108,7 +108,9 @@ pub(crate) struct Server {
     pub peer_fdinfo: Option<Vec<u8>>,
     pub ok_line: Vec<u8>,
     pub agree_line: Vec<u8>,
-    /// Bytes the server sends right after `AGREE_UNIX_FD`.
+    /// Bytes the server sends right after `OK`, before `BEGIN`.
+    pub after_ok: Vec<u8>,
+    /// Bytes the server sends right after `AGREE_UNIX_FD`, once RUNNING.
     pub after_agree: Vec<u8>,
     /// Properties by `(path, interface, name)`.
     pub props: HashMap<PropKey, Val>,
@@ -121,6 +123,8 @@ pub(crate) struct Server {
     pub signals: Vec<usize>,
     /// Maximum bytes one `recv` returns (0: no limit).
     pub fragment: usize,
+    /// Maximum bytes of each of the next `recv`s, in order, before `fragment`.
+    pub recv_script: VecDeque<usize>,
     /// Maximum bytes one `send` accepts (0: no limit).
     pub send_limit: usize,
     /// Every other `send` and `recv` first fails with `EAGAIN`.
@@ -168,6 +172,7 @@ impl Server {
             peer_fdinfo: None,
             ok_line: b"OK 0123456789abcdef0123456789abcdef\r\n".to_vec(),
             agree_line: b"AGREE_UNIX_FD\r\n".to_vec(),
+            after_ok: Vec::new(),
             after_agree: Vec::new(),
             props: HashMap::new(),
             unit_object: b"/org/freedesktop/systemd1/unit/arxd_2eservice".to_vec(),
@@ -175,6 +180,7 @@ impl Server {
             unit_invocation: Vec::new(),
             signals: Vec::new(),
             fragment: 0,
+            recv_script: VecDeque::new(),
             send_limit: 0,
             flaky: false,
             flip_send: false,
@@ -265,7 +271,9 @@ impl Server {
                         Phase::Auth => {
                             assert_eq!(line, b"AUTH EXTERNAL 30\r\n");
                             let ok = self.ok_line.clone();
+                            let extra = self.after_ok.clone();
                             self.push(&ok);
+                            self.push(&extra);
                             self.phase = Phase::Negotiate;
                         }
                         Phase::Negotiate => {
@@ -864,7 +872,9 @@ impl Host {
             }
         }
         let mut n = buf.len().min(w.bus.outbox.len());
-        if w.bus.fragment != 0 {
+        if let Some(limit) = w.bus.recv_script.pop_front() {
+            n = n.min(limit);
+        } else if w.bus.fragment != 0 {
             n = n.min(w.bus.fragment);
         }
         let chunk: Vec<u8> = w.bus.outbox.drain(..n).collect();

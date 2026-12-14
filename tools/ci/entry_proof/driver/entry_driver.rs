@@ -509,11 +509,13 @@ impl Bus {
         s.set_read_timeout(Some(Duration::from_secs(180)))?;
         s.set_write_timeout(Some(Duration::from_secs(30)))?;
         // `BEGIN` travels with `AUTH`, as sd-bus's own client sends it
-        // (systemd v259.5 `bus-socket.c:745-769`): PID 1 is then RUNNING
-        // before it answers `OK`, so the first call lands in a fresh read. A
-        // separate `BEGIN` can share one read with that call; `bus-socket.c:
-        // 432-447` keeps the trailing bytes in `rbuffer`, and RUNNING waits
-        // only on parsed messages (`sd-bus.c:2586-2631`), stranding the call.
+        // (systemd v259.5 `bus-socket.c:745-769`). PID 1's sd-bus defers the
+        // buffered `BEGIN`, writes `OK`, then rechecks the buffered `BEGIN`
+        // and enters RUNNING before it reads again (`bus-socket.c:432-447,
+        // 540-555`), so the first call lands in a fresh read. A separate
+        // `BEGIN` can share one read with that call; `bus-socket.c:432-447`
+        // keeps the trailing bytes in `rbuffer`, and RUNNING waits only on
+        // parsed messages (`sd-bus.c:2586-2631`), stranding the call.
         s.write_all(b"\0AUTH EXTERNAL 30\r\nBEGIN\r\n")?;
         if !read_line(&mut s)?.starts_with(b"OK ") {
             return fail("auth");

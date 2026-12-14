@@ -426,9 +426,15 @@ impl<'h> Bus<'h> {
             return Err(Refuse::BusAuth);
         }
         self.start += len;
+        if self.start != self.end {
+            // PID 1 is still authenticating: nothing may follow `OK`.
+            return Err(Refuse::BusAuth);
+        }
         // `BEGIN` travels with `NEGOTIATE_UNIX_FD`, as sd-bus's own client
-        // sends it (systemd v259.5 `bus-socket.c:745-769`): PID 1 is RUNNING
-        // before it answers `AGREE_UNIX_FD`. A separate `BEGIN` can share one
+        // sends it (systemd v259.5 `bus-socket.c:745-769`). PID 1's sd-bus
+        // defers the buffered `BEGIN`, writes `AGREE_UNIX_FD`, then rechecks
+        // the buffered `BEGIN` and enters RUNNING before it reads again
+        // (`bus-socket.c:432-447,540-555`). A separate `BEGIN` can share one
         // read with the first call, whose pidfd then arrives while PID 1 is
         // still authenticating; `bus-socket.c:671,584-588` fails that read
         // with `-EIO` and drops the connection.
@@ -442,9 +448,11 @@ impl<'h> Bus<'h> {
             return Err(Refuse::BusAuth);
         }
         self.start += len;
-        if self.start != self.end {
-            return Err(Refuse::BusAuth); // the server spoke out of turn
-        }
+        // PID 1 is RUNNING once it has written `AGREE_UNIX_FD`, and it
+        // subscribes a direct private connection to its signals
+        // (`dbus-manager.c:1394-1409`, `dbus.c:1092-1121`), so one may share
+        // this read. Any bytes left here stay for `reply`, whose framing skips
+        // signals within the budget and refuses everything else.
         Ok(())
     }
 
