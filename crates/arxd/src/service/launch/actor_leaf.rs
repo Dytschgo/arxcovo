@@ -207,10 +207,10 @@ pub(crate) trait CgroupTree {
 /// Which custody step refused. Every refusal leaves launch unavailable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Refusal {
-    /// Not a searchable cgroup2 mount root, or a root owner.
+    /// Not a searchable root-owned cgroup2 mount root, or a root owner.
     Root,
     /// The unit path does not resolve as searchable root-owned directories on the root's
-    /// mount and device.
+    /// mount and device, at preparation or at any later verification.
     Unit,
     /// The supervisor subgroup is missing or not root-owned.
     Supervisor,
@@ -403,6 +403,12 @@ fn is_root_dir(m: &Meta, root: Node) -> bool {
     m.kind == Kind::Directory && on_root(m, root) && m.uid == 0 && m.mode & GROUP_OTHER_WRITE == 0
 }
 
+/// [`is_root_dir`] with group and other search: the owner must traverse every level of
+/// the pinned walk, from the mount root to the unit, to reach its grants.
+fn searchable_root_dir(m: &Meta, root: Node) -> bool {
+    is_root_dir(m, root) && m.mode & SEARCH == SEARCH
+}
+
 /// A root-owned control file on the pinned mount, not writable by group or other.
 fn is_root_file(m: &Meta, root: Node) -> bool {
     m.kind == Kind::Regular && on_root(m, root) && m.uid == 0 && m.mode & GROUP_OTHER_WRITE == 0
@@ -511,7 +517,7 @@ fn effective<T: CgroupTree>(t: &T, upper: &T::Dir, lower: &T::Dir) -> Result<(),
 /// The exact ownership and access contract of one phase. Root keeps the unit (searchable),
 /// `actor` ([`ACTOR_MODE`]), `actor/process` ([`PRIVATE_MODE`]) and every control file
 /// except the grants. Closed: `actor/workloads` is root's at [`PRIVATE_MODE`] and no file is
-/// the owner's. Open: the owner holds `actor/workloads` (no group or other write) and
+/// the owner's. Open: the owner holds `actor/workloads` at exactly [`WORKLOADS_MODE`] and
 /// exactly its three delegated files and `actor/cgroup.procs`.
 fn delegation<T: CgroupTree>(t: &T, h: &ActorTree<T::Dir>, grants: Grants) -> Result<(), Refusal> {
     let root = h.root;
@@ -546,7 +552,7 @@ fn delegation<T: CgroupTree>(t: &T, h: &ActorTree<T::Dir>, grants: Grants) -> Re
                 w.kind == Kind::Directory
                     && on_root(&w, root)
                     && (w.uid, w.gid) == h.owner
-                    && w.mode & GROUP_OTHER_WRITE == 0
+                    && w.mode == WORKLOADS_MODE
             }
         };
     check(dir_ok, Refusal::Delegation)?;
@@ -572,21 +578,14 @@ pub(crate) fn prepare<T: CgroupTree>(
     let root = t.root().map_err(|_| Refusal::Root)?;
     check(t.is_cgroup2(&root).unwrap_or(false), Refusal::Root)?;
     let root_meta = t.meta(&root).map_err(|_| Refusal::Root)?;
-    check(
-        root_meta.kind == Kind::Directory && root_meta.mode & SEARCH == SEARCH,
-        Refusal::Root,
-    )?;
     let pin = root_meta.node;
+    check(searchable_root_dir(&root_meta, pin), Refusal::Root)?;
     let mut walk = Vec::with_capacity(unit_path.0.len());
     let mut dir = root;
     for name in &unit_path.0 {
         dir = child(t, &dir, name, Refusal::Unit)?;
         let m = t.meta(&dir).map_err(|_| Refusal::Unit)?;
-        // The owner must traverse every level to reach its grants.
-        check(
-            is_root_dir(&m, pin) && m.mode & SEARCH == SEARCH,
-            Refusal::Unit,
-        )?;
+        check(searchable_root_dir(&m, pin), Refusal::Unit)?;
         walk.push(m.node);
     }
     let unit_node = *walk.last().ok_or(Refusal::Unit)?;
@@ -667,28 +666,31 @@ fn hand_over<T: CgroupTree>(t: &T, h: &ActorTree<T::Dir>) -> Result<(), Refusal>
     verify(t, h, Grants::Open)
 }
 
-/// Every name from a fresh root still resolves to its held object.
+/// Every name from a fresh root still resolves to its held object, and the manager's nodes
+/// still meet the preparation checks: the mount root and every walked level are searchable
+/// root-owned directories and `supervisor` is root-owned. A manager node is only read here,
+/// never changed or repaired.
 fn rewalk<T: CgroupTree>(t: &T, h: &ActorTree<T::Dir>) -> Result<(), Refusal> {
     let root = t.root().map_err(|_| Refusal::Drift)?;
     check(t.is_cgroup2(&root).unwrap_or(false), Refusal::Drift)?;
-    check(
-        t.meta(&root).map_err(|_| Refusal::Drift)?.node == h.root,
-        Refusal::Drift,
-    )?;
+    let m = t.meta(&root).map_err(|_| Refusal::Drift)?;
+    check(m.node == h.root, Refusal::Drift)?;
+    check(searchable_root_dir(&m, h.root), Refusal::Root)?;
     let mut dir = root;
     for (name, node) in h.unit_path.0.iter().zip(&h.walk) {
         dir = child(t, &dir, name, Refusal::Drift)?;
-        check(
-            t.meta(&dir).map_err(|_| Refusal::Drift)?.node == *node,
-            Refusal::Drift,
-        )?;
+        let m = t.meta(&dir).map_err(|_| Refusal::Drift)?;
+        check(m.node == *node, Refusal::Drift)?;
+        check(searchable_root_dir(&m, h.root), Refusal::Unit)?;
     }
     // Leaves are named through path-only handles: the delegated workloads directory gives
     // the supervisor search but not read.
     let named = |parent: &T::Dir, name: &str| -> Result<Node, Refusal> {
         Ok(t.meta_at(parent, name).map_err(|_| Refusal::Drift)?.node)
     };
-    check(named(&dir, SUPERVISOR)? == h.supervisor, Refusal::Drift)?;
+    let supervisor = t.meta_at(&dir, SUPERVISOR).map_err(|_| Refusal::Drift)?;
+    check(supervisor.node == h.supervisor, Refusal::Drift)?;
+    check(is_root_dir(&supervisor, h.root), Refusal::Supervisor)?;
     let actor = child(t, &dir, ACTOR, Refusal::Drift)?;
     check(
         t.meta(&actor).map_err(|_| Refusal::Drift)?.node == h.actor.1,

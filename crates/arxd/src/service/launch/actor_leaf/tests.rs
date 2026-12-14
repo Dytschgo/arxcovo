@@ -1,5 +1,5 @@
 //! M1 custody over an in-memory cgroup2 model with the packaged `UMask=0077` and a limited
-//! supervisor (uid 0, gid 0, `CAP_CHOWN`/`CAP_FOWNER`, no DAC override or read-search):
+//! supervisor (uid 0, gid 0, `CAP_CHOWN`, no DAC override or read-search):
 //! controller availability and readback, the root-only first phase, the narrow handover
 //! and its ordering, mount fences on control files, an empty childless domain leaf, stale
 //! and drifted names, and held-pin teardown. The kernel adapter itself is **unverified on
@@ -852,10 +852,23 @@ fn prepare_refuses_root_owner_and_a_non_cgroup2_or_unsearchable_root() {
     assert_eq!(prepare(&fake, &unit(), OWNER).err(), Some(Refusal::Root));
     fake.assert_closed();
 
-    let fake = Fake::new();
-    fake.edit_dir("/", |d| d.mode = 0o750);
-    assert_eq!(prepare(&fake, &unit(), OWNER).err(), Some(Refusal::Root));
-    fake.assert_closed();
+    for (what, edit) in [
+        (
+            "unsearchable",
+            (|d: &mut Dir| d.mode = 0o750) as fn(&mut Dir),
+        ),
+        ("owner-owned", |d| d.uid = OWNER.0),
+        ("group-writable", |d| d.mode = 0o775),
+    ] {
+        let fake = Fake::new();
+        fake.edit_dir("/", edit);
+        assert_eq!(
+            prepare(&fake, &unit(), OWNER).err(),
+            Some(Refusal::Root),
+            "{what}"
+        );
+        assert_eq!(fake.log(), [], "{what}");
+    }
 }
 
 #[test]
@@ -1018,7 +1031,7 @@ fn prepare_sets_and_reads_back_every_directory_mode() {
 
 #[test]
 fn every_failed_pre_birth_check_leaves_all_grants_closed() {
-    let cases: [Case; 4] = [
+    let cases: [Case; 6] = [
         (
             "nested",
             |f| {
@@ -1050,11 +1063,23 @@ fn every_failed_pre_birth_check_leaves_all_grants_closed() {
             },
             Refusal::Drift,
         ),
+        (
+            "slice lost search",
+            |f| f.edit_dir("/system.slice", |d| d.mode = 0o700),
+            Refusal::Unit,
+        ),
+        (
+            "owner supervisor",
+            |f| f.edit_dir("/system.slice/arxd.service/supervisor", |d| d.uid = OWNER.0),
+            Refusal::Supervisor,
+        ),
     ];
     for (what, mutate, refusal) in cases {
         let (fake, held) = ready();
         mutate(&fake);
+        let before = fake.log();
         assert_eq!(held.verify_unborn(&fake).err(), Some(refusal), "{what}");
+        assert_eq!(fake.log(), before, "{what}: no mode or ownership change");
         fake.assert_closed();
     }
 }
@@ -1270,15 +1295,21 @@ fn verify_refuses_lost_search_or_write_access() {
     let actor_private = |f: &Fake| f.edit_dir(ACTOR, |d| d.mode = 0o700);
     assert_eq!(on_both(actor_private), [Some(Refusal::Delegation); 2]);
     let unit_private = |f: &Fake| f.edit_dir(UNIT, |d| d.mode = 0o750);
-    assert_eq!(on_both(unit_private), [Some(Refusal::Delegation); 2]);
+    assert_eq!(on_both(unit_private), [Some(Refusal::Unit); 2]);
 
     let (fake, held) = ready();
     fake.edit_dir(WORKLOADS, |d| d.mode = 0o711);
     assert_eq!(held.verify(&fake).err(), Some(Refusal::Delegation), "early");
 
-    let cases: [Mutation; 8] = [
+    let cases: [Mutation; 10] = [
         ("owner-private workloads", |f| {
             f.edit_dir(WORKLOADS, |d| d.mode = 0o700);
+        }),
+        ("owner lost write on workloads", |f| {
+            f.edit_dir(WORKLOADS, |d| d.mode = 0o511);
+        }),
+        ("third-party listing of workloads", |f| {
+            f.edit_dir(WORKLOADS, |d| d.mode = 0o755);
         }),
         ("group-writable workloads", |f| {
             f.edit_dir(WORKLOADS, |d| d.mode = 0o731);
@@ -1308,6 +1339,62 @@ fn verify_refuses_lost_search_or_write_access() {
             Some(Refusal::Delegation),
             "{what}"
         );
+    }
+}
+
+#[test]
+fn a_changed_manager_ancestor_refuses_before_handover_and_at_use() {
+    // Same objects, changed in place: only the preparation checks repeated over the whole
+    // pinned walk catch them. The supervisor never repairs a manager node.
+    let cases: [Case; 7] = [
+        (
+            "private mount root",
+            |f| f.edit_dir("/", |d| d.mode = 0o700),
+            Refusal::Root,
+        ),
+        (
+            "owner mount root",
+            |f| f.edit_dir("/", |d| d.uid = OWNER.0),
+            Refusal::Root,
+        ),
+        (
+            "private slice",
+            |f| f.edit_dir("/system.slice", |d| d.mode = 0o700),
+            Refusal::Unit,
+        ),
+        (
+            "owner slice",
+            |f| f.edit_dir("/system.slice", |d| d.uid = OWNER.0),
+            Refusal::Unit,
+        ),
+        (
+            "group-writable slice",
+            |f| f.edit_dir("/system.slice", |d| d.mode = 0o775),
+            Refusal::Unit,
+        ),
+        (
+            "owner supervisor",
+            |f| f.edit_dir("/system.slice/arxd.service/supervisor", |d| d.uid = OWNER.0),
+            Refusal::Supervisor,
+        ),
+        (
+            "group-writable supervisor",
+            |f| f.edit_dir("/system.slice/arxd.service/supervisor", |d| d.mode = 0o775),
+            Refusal::Supervisor,
+        ),
+    ];
+    for (what, mutate, refusal) in cases {
+        // Before handover: refused with no mode or ownership change at all.
+        let (fake, held) = ready();
+        mutate(&fake);
+        let before = fake.log();
+        let (got, tree) = refused(&fake, held);
+        assert_eq!(got, refusal, "{what}");
+        assert_eq!(fake.log(), before, "{what}: no mode or ownership change");
+        fake.assert_closed();
+        kill(&fake, &tree).unwrap();
+        // At use, on both phases.
+        assert_eq!(on_both(mutate), [Some(refusal); 2], "{what}");
     }
 }
 
@@ -1396,7 +1483,10 @@ fn verify_refuses_a_control_file_that_is_not_regular() {
     assert_eq!(on_both(odd), [Some(Refusal::Delegation); 2]);
 }
 
-/// The real adapter against this host's unified hierarchy, read-only and unprivileged.
+/// The real adapter against this host's unified hierarchy, strictly read-only: it never
+/// attempts a write, `mkdir`, ownership or mode change on the host's visible hierarchy,
+/// since an unprivileged EUID does not prove refusal inside a delegated hierarchy or a
+/// cgroup namespace. Mutation refusals are covered by the in-memory model above.
 #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
 mod kernel {
     use super::super::{CgroupTree, Kind, kernel::KernelTree};
@@ -1462,24 +1552,5 @@ mod kernel {
             assert!(t.meta_at(&dir, bad).is_err(), "{bad:?}");
             assert!(t.open_file(&dir, bad).is_err(), "{bad:?}");
         }
-    }
-
-    #[test]
-    fn kernel_tree_cannot_change_the_root_hierarchy_unprivileged() {
-        if rustix::process::geteuid().is_root() {
-            return; // Only meaningful for an unprivileged test process.
-        }
-        let t = KernelTree;
-        let root = t.root().unwrap();
-        let before = t.read(&root, "cgroup.subtree_control").unwrap();
-        let mode = t.meta(&root).unwrap().mode;
-        assert!(t.write(&root, "cgroup.subtree_control", b"+pids").is_err());
-        assert!(t.make_dir(&root, "arxcovo-c1-probe").is_err());
-        let procs = t.open_file(&root, "cgroup.procs").unwrap();
-        assert!(t.chown_file(&procs, (1, 1)).is_err());
-        assert!(t.chown_dir(&root, (1, 1)).is_err());
-        assert!(t.chmod_dir(&root, 0o700).is_err());
-        assert_eq!(t.read(&root, "cgroup.subtree_control").unwrap(), before);
-        assert_eq!(t.meta(&root).unwrap().mode, mode);
     }
 }

@@ -57,9 +57,12 @@ C2 controller hand over the workload branch. The owner then receives exactly the
 requires for an actor-to-workload move) and, last, the `actor/workloads`
 directory itself. Every granted file is opened through the same constrained
 resolution as other operations and checked for the pinned mount and device
-before its owner changes on that handle; a refused check changes nothing. The
-unit root, `actor`, `actor/process` and all their other control files stay
-root's, so the owner never holds a mutable parent of the actor's leaf.
+before its owner changes on that handle; a refused preflight check, before the
+first ownership change, changes nothing. A failure after the first `fchown` can
+leave partial grants: the handover then returns the held tree with its refusal
+for teardown only. The unit root, `actor`, `actor/process` and all their other
+control files stay root's, so the owner never holds a mutable parent of the
+actor's leaf.
 
 The packaged `UMask=0077` makes every new cgroup directory `0700`, and the
 supervisor has no DAC override or read-search capability. Each created

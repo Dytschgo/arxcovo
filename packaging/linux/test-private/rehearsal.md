@@ -49,7 +49,7 @@ Run `arxd service status`.
 2. Read back:
    - the file bytes and their SHA-256;
    - owner and mode;
-   - `systemctl show arxd.service -p Delegate -p DelegateSubgroup`: the four
+   - `systemctl show arxd.service -p DelegateControllers -p DelegateSubgroup`: the four
      controllers `cpu cpuset memory pids` and `supervisor`.
 
 ## 3. Actor launch and profile
