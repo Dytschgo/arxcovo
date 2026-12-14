@@ -56,6 +56,11 @@ rustix = { version = "=1.1.6", features = ["termios", "thread"] }
 # The ADR 0101 account exchange transport, including its fresh challenges.
 rustix = { version = "=1.1.6", features = ["event", "net", "rand", "time"] }
 
+# Single-threaded real-kernel seccomp proofs; a no-op off Linux x86-64.
+[[test]]
+name = "supervisor_seccomp_hosted"
+harness = false
+
 [dev-dependencies]
 tower = { version = "=0.5.3", features = ["util"] }
 tokio = { version = "=1.48.0", features = ["process", "test-util"] }

@@ -45,6 +45,33 @@ use std::{
 };
 use tokio::{sync::watch, time::Instant};
 
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    )
+))]
+mod supervisor_seccomp;
+
+/// The production supervisor filter installer, exposed only for the
+/// single-threaded `supervisor_seccomp_hosted` kernel test binary. The
+/// service itself calls the crate-private installer from its bootstrap.
+///
+/// # Errors
+///
+/// Exactly those of the production installer: NNP clear, a securebit set,
+/// a pin mismatch, or a kernel refusal or unsynchronized installation.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+#[doc(hidden)]
+pub fn install_supervisor_filter_for_hosted_test() -> std::io::Result<[u8; 32]> {
+    supervisor_seccomp::install_supervisor_filter()
+}
 #[cfg(unix)]
 pub mod unix;
 #[cfg(windows)]
