@@ -386,6 +386,71 @@ class Console(unittest.TestCase):
             self.assertIn(f"lookup_uid_gid={identity}", message)
             self.assertNotIn("lookup_step", message)
 
+    def test_observer_entry_point_never_sets_the_manager_or_port_gate(self):
+        source = (Path(__file__).resolve().parents[3]
+                  / "crates/arxd/src/service/owner_agreement/guest_live.rs").read_text(encoding="utf-8")
+        body = source.split("fn observer() -> Checked<()> {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("gate.set(Gate::BusDiscovery);", body)
+        self.assertIn("Enrollment::read(until, gate)", body)
+        # run() is the only caller that sets Manager or Port.
+        for absent in ("Gate::Manager", "Gate::Port", "run("):
+            self.assertNotIn(absent, body)
+
+    def test_observer_hints_drop_unreachable_manager_and_port_gates_only(self):
+        hints = boots._ROLE_HINTS["observer"]
+        unreachable = range(88, 100)
+        for code in unreachable:
+            self.assertNotIn(code, hints)
+        self.assertFalse(any("_gate=manager" in hint or "_gate=port" in hint for hint in hints.values()))
+        clocks = ("refused-0-5s", "refused-5-30s", "refused-30-60s", "refused-60-150s",
+                  "expired-150s-plus", "unknown")
+        reachable = [gate for gate in boots._GATES if gate not in ("manager", "port")]
+        self.assertEqual(reachable[-1], "bus-discovery")
+        for i, gate in enumerate(reachable):
+            for j, clock in enumerate(clocks):
+                self.assertEqual(hints[4 + 6 * i + j], f"observer_gate={gate} observer_clock={clock}")
+        stages = {108: "monitor", 118: "observer-listen", 119: "observer-control",
+                  120: "observer-peer", 121: "observer-witness", 122: "observer-finish", 101: "panic"}
+        for code, stage in stages.items():
+            self.assertEqual(hints[code], f"observer_stage={stage}")
+        signals = {f"signal-{name}" for name in ("kill", "term", "abrt", "other")}
+        for key in signals:
+            self.assertEqual(hints[key], f"observer_{key.replace('-', '=', 1)}")
+        self.assertEqual(set(hints), set(range(4, 88)) | set(stages) | signals)
+
+    def test_observer_manager_or_port_exit_gives_no_hint_but_still_counts_as_failed(self):
+        for code in range(88, 100):
+            with self.subTest(code=code):
+                console = boots._Console()
+                console.feed(f"arx-observer.service: Main process exited, code=exited, "
+                             f"status={code}/n/a\r\r\n".encode())
+                self.assertEqual(console.events, {"serial", "observer-failed"})
+                message = str(boots.BootError("A transport deadline", step="challenge-echo",
+                                              events=console.events))
+                self.assertEqual(message, "A transport deadline step=challenge-echo "
+                                 "console=serial,observer-failed")
+        # A reachable observer gate still gets its fixed label beside an
+        # unreachable exit, and the candidate and lookup still name both gates.
+        console = boots._Console()
+        for role, code in (("observer", 93), ("observer", 87), ("candidate", 88), ("lookup", 93)):
+            console.feed(f"arx-{role}.service: Main process exited, code=exited, status={code}/n/a\n".encode())
+        message = str(boots.BootError("A transport deadline", step="READY", events=console.events))
+        self.assertIn(" candidate_gate=manager guest_clock=refused-0-5s lookup_gate=manager "
+                      "lookup_clock=unknown lookup_uid_gid=fixed", message)
+        self.assertTrue(message.endswith(" observer_gate=bus-discovery observer_clock=unknown"), message)
+
+    def test_candidate_and_lookup_gate_hints_are_unchanged(self):
+        candidate, lookup = boots._ROLE_HINTS["candidate"], boots._ROLE_HINTS["lookup"]
+        for code, gate in ((82, "bus-discovery"), (88, "manager"), (94, "port")):
+            self.assertEqual(candidate[code], f"candidate_gate={gate} guest_clock=refused-0-5s")
+        self.assertLessEqual(set(range(4, 100)), set(candidate))
+        self.assertEqual(lookup[88], "lookup_gate=manager lookup_clock=refused-0-5s lookup_uid_gid=fixed")
+        self.assertEqual(lookup[93], "lookup_gate=manager lookup_clock=unknown lookup_uid_gid=fixed")
+        for code in (*range(82, 88), *range(94, 100)):
+            self.assertNotIn(code, lookup)
+        self.assertEqual(lookup[100], "lookup_gate=entry lookup_uid_gid=dynamic-range")
+        self.assertLessEqual(set(range(128, 200)), set(lookup))
+
     def test_post_ready_exit_states_are_role_specific_and_do_not_infer_receipt(self):
         prefix = b"arx-candidate.service: Main process exited, code=exited, status="
         for code, stage, receipt in (
