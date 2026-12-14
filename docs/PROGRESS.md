@@ -1,3 +1,47 @@
+## Docs Batch 66 — main `b3c30e1c7` (2026-12-14)
+
+**Both unblocked dormant D2-2 foundation slices ([#975](https://github.com/Dytschgo/arxcovo/pull/975) and [#976](https://github.com/Dytschgo/arxcovo/pull/976)) merged at `d2-1` / `0xc1`; the D2-2 release switch awaits Dylan's 4-point pre-D2-2 [ADR 0101](adr/0101-limited-root-service-handshake.md) decision via the babysitter.** Last merged PR: [#976](https://github.com/Dytschgo/arxcovo/pull/976) (`b3c30e1c7e50568c4560b69583f4382781c56026`, tree `af3c399c3`). Standing auto-continue retry counter remains **1 of 3 used**. Installed Linux host paths, KVM, Sentinel and LH-07/08 remain **unverified on real hardware**.
+
+Batch 65 ([#974](https://github.com/Dytschgo/arxcovo/pull/974), `06167253a`, tree `7359b0d17`; Claude Sonnet 5.5 high, Neon high [review](https://github.com/Dytschgo/arxcovo/pull/974#issuecomment-7688401602)) covered #970–#973. This batch records #974–#976.
+
+### D2-2 Slice 1: production `arx-lookup` binary, hardened unit and dormant client
+
+[#975](https://github.com/Dytschgo/arxcovo/pull/975) merged as `0be3c0baf` (tree `5b53c9cf7`, fix 1 of 3). Claude Opus 5.5 high built and fixed it.
+
+- Promotes `owner_agreement` to production Linux builds, keeping Proof 2's `guest_custody::live::` path untouched.
+- Adds the dormant `exchange_production.rs` (`/run/arxcovo-lookup/exchange.sock`; `run()` refuses `NotEnrolled`).
+- Adds the dynamic glibc [`crates/arx-lookup`](../crates/arx-lookup) (`#![forbid(unsafe_code)]`, with `/proc/self/status` and kernel credential verification).
+- Adds the hardened [`arx-lookup.service`](../packaging/linux/arx-lookup.service) (`ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp=yes`, `RemoveIPC=yes`, static `User=arx-lookup` / `Group=arx-lookup`, no `DynamicUser`) and [`arx-lookup.sysusers.conf`](../packaging/linux/arx-lookup.sysusers.conf) (`u! arx-lookup`), with 30 drift mutations pinned in [`test-service-artifacts.py`](../scripts/test-service-artifacts.py).
+- Stays dormant at `d2-1` / `0xc1`, with TEST closed and no frozen paths touched.
+
+Reviews and CI: R1 passed the Astra high [ADR review](https://github.com/Dytschgo/arxcovo/pull/975#issuecomment-7688876350) (with portability and `u!` notes) and failed the Neon high [code and spec review](https://github.com/Dytschgo/arxcovo/pull/975#issuecomment-7688934624) on the Linux 6.x empty-group `Groups:\t \n` format. Fix 1 resolved the parser bug, added a Linux test on the real `/proc/self/status` and aligned the `mod tests;` cfg guards. R2 passed both the independent [Astra high review](https://github.com/Dytschgo/arxcovo/pull/975#issuecomment-7689096507) and the Neon high [`agent-review`](https://github.com/Dytschgo/arxcovo/pull/975#issuecomment-7689118585), with all three `verify` checks green on `4b371f4cd`.
+
+### D2-2 Slice 1b: inherited NNP supervisor seccomp filter and `bootstrap.rs` hardening
+
+[#976](https://github.com/Dytschgo/arxcovo/pull/976) merged as `b3c30e1c7` (tree `af3c399c3`, fix 2 of 3). Claude Opus 5.5 high built and fixed it.
+
+- Adds a 26-instruction cBPF filter in [`supervisor_seccomp.rs`](../crates/arxd/src/service/supervisor_seccomp.rs), pinned at SHA-256 `ffd637ed5acc84ff3b3e3214b7a58cffeb11711092fe929b1d470b2de32ab756`. It kills non-x86-64, x32 and legacy `512..548` calls. It returns `EPERM` for `PR_SET_SECUREBITS`, nonzero 64-bit `PR_SET_KEEPCAPS`, `PR_CAP_AMBIENT_RAISE`, `unshare`, `setns` and legacy `clone` with `CLONE_NEW*`. Ordinary `clone`, `fork`, `vfork`, `execve` / `execveat` and, per ADR 0101, `clone3` stay allowed.
+- Installs with `SECCOMP_SET_MODE_FILTER | SECCOMP_FILTER_FLAG_TSYNC` only when `NNP == 1` and `securebits == 0`, and never sets NNP itself.
+- Wires `Entry::install_seccomp` on the single main thread in `bootstrap.rs` (`#![forbid(unsafe_code)]`, failing closed on non-x86-64 Linux).
+- Excludes `ORDINARY_MASK` and the installed bound from `Rights::Admin` (`0x3c1` regression). Stays dormant at `d2-1` / `0xc1`.
+
+Reviews and CI:
+
+- R1 passed the Neon high [code and spec review](https://github.com/Dytschgo/arxcovo/pull/976#issuecomment-7689374023) and failed the Astra high [ADR and kernel review](https://github.com/Dytschgo/arxcovo/pull/976#issuecomment-7689419567) (allocation after `fork()` inside multithreaded `libtest` in `hosted.rs`, and a hidden userns skip). Fix 1 moved the hosted kernel test to a single-threaded `harness = false` integration binary ([`supervisor_seccomp_hosted.rs`](../crates/arxd/tests/supervisor_seccomp_hosted.rs)), consolidated the test syscalls into one `unsafe` helper and added a [`.config/nextest.toml`](../.config/nextest.toml) `success-output = "final"` override.
+- R2 failed both the [Astra](https://github.com/Dytschgo/arxcovo/pull/976#issuecomment-7690091055) and [Neon](https://github.com/Dytschgo/arxcovo/pull/976#issuecomment-7690116055) reviews on the contract test `tools/ci/test_windows_cluster_quarantine_nextest.py`, which had not been updated. Fix 2 pinned the override with 4 mutants and handled the `unfiltered_securebits` AppArmor skip.
+- R3 passed the independent Neon high [`agent-review`](https://github.com/Dytschgo/arxcovo/pull/976#issuecomment-7690665165) and the [Astra high review](https://github.com/Dytschgo/arxcovo/pull/976#issuecomment-7690696685), with all three `verify` checks and `authority fence (ubuntu-latest)` green on `244d6d9d4`.
+
+Hosted Ubuntu 24.04 ([`rust (ubuntu-latest)` job `151453662132`](https://github.com/Dytschgo/arxcovo/actions/runs/49230684356/job/151453662132)) ran `arxd::supervisor_seccomp_hosted` and logged `mode=control ok`, `mode=nnp-precondition ok`, `mode=filter-and-inheritance ok` and `supervisor_seccomp_userns=skipped stage=setgroups errno=13` (`EACCES`, the AppArmor unprivileged userns restriction). Real-kernel qualification of `PR_SET_SECUREBITS` remains deferred to Sentinel or guest D2-3. The advisory `ratchet` check is red at `unsafe_blocks: 789 -> 791` (one production `SYS_seccomp` block and one consolidated test helper).
+
+### Pre-D2-2 read-only prep and open blockers
+
+The coordinator reports the following; this batch did not rerun it.
+
+- A read-only `systemd 262.1-1-arch` source and packaging producer audit (Claude Sonnet 5.5 high) and non-root read-only Sentinel checks (no `sudo`, no files created) were completed. Arch `systemd 262.1-1` matches upstream `v262.1` on all audited C producers: no new environment keys, no `CPU_PRESSURE_*` or `IO_PRESSURE_*` under M1 `Delegate=cpu cpuset memory pids`, fds `{0,1,2}` and unchanged server-side `sd-bus` SASL. Sentinel's observed `PATH=/usr/local/sbin:/usr/local/bin:/usr/bin` comes from `filesystem 2025.10.12-1` (`/usr/lib/systemd/system-environment-generators/10-arch`, sha256 `ed0cb4f1...`). Sentinel sysctls read `perf_event_paranoid = 2` and `unprivileged_userns_clone = 1`.
+- A read-only code map of the D2-2 switch and B1/M1 launch notes `arx-lookup` production activation risks to address before the `0x1c1` / `d2-2` switch: the 256-entry ledger cap, `Restart=no` and missing production adapters.
+
+**Still open.** Dylan's decision on the 4-point pre-D2-2 ADR 0101 options memo is awaited via the babysitter before opening the docs-only ADR amendment PR or any `d2-2` / `0x1c1` switch. The D2-2 switch, B1/M1 launch, Step 3c-2 (B2), D2-3, Steps 3d and 3e, and Step 5 remain pending.
+
 ## Docs Batch 65 — main `94f1b94a9` (2026-12-14)
 
 **Proof 3 (ELF entry, [ADR 0101](adr/0101-limited-root-service-handshake.md#owner-decision-2026-12-13-d2-2-proof-3-entry-grounding-a1-and-b1)) passed live, so all three prerequisite proofs now have a passing run.** D2-2 stays pending. Last merged PR: [#973](https://github.com/Dytschgo/arxcovo/pull/973) (`94f1b94a9ba1b6ef988500474e5d760580710289`, tree `73232b46e`). Standing auto-continue retry counter: **1 of 3 used** (proof 2: 0 retries; proof 3: 1 retry). Installed Linux host paths, KVM, Sentinel and LH-07/08 remain **unverified on real hardware**.
