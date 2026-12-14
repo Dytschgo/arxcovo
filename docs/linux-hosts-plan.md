@@ -44,4 +44,6 @@ See the [operator evidence guide](linux-test-operator-evidence.md) for qualifica
 3. From Claude Code using the installed local MCP route, verify the admitted TEST tools and create a fresh Ubuntu TEST VM. Record an observed KVM capability and a guest-readiness response as separate evidence. An agent process start or QMP handshake alone does not satisfy guest readiness.
 4. From the same Claude Code route, observe the VM stopped, then restart the same VM and require a fresh guest-readiness response tied to that boot. Record cleanup of resources created by the acceptance run separately. Record timings, exact commit, sanitized status and receipt fields, exit codes, and resource checks. Keep publishing off and retain any resource with unconfirmed custody for diagnosis.
 
+The [ADR 0100 Step 5 whole-path review checklist](linux-test-step5-checklist.md) tracks what must pass before the Step 6 package carries LH-07 and LH-08 to Sentinel.
+
 The installed service's KVM path, full lifecycle, and disk enforcement are **unverified on real hardware**. Hosted Linux fixtures exercise portable behavior and do not count as Sentinel acceptance. Keep the Ratchet active, with at most three concurrent Cargo builds, the established owner reserve, and D: scratch on the PC. Linux takes the next available build slot ahead of mutation experiments when capacity is tight.
