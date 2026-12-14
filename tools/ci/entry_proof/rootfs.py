@@ -36,7 +36,7 @@ UNIT_SOURCE = ROOT / "packaging/linux/arxd.service"
 DROPIN_SOURCE = ROOT / "packaging/linux/50-arxcovo-standard-rights.conf"
 # The reviewed unit bytes this proof exercises. A unit revision needs a new
 # audit (ADR 0101, "Activation floor"), so a changed unit refuses staging.
-UNIT_PIN = (630, "d73d1b8615bffe1f7124d529f58d3e4c73993489aea103d982a9cad8f1975f88")
+UNIT_PIN = (641, "cf0e303d37310226d09ea7ca466f14777edba2c45775c5245af615766ef74419")
 DROPIN_PIN = (146, "b431fc7b17fb6bd221c5745596dd2e5ccf550e39fdb14fcf83afbfc4824c642b")
 
 _SYSTEM = "etc/systemd/system/"

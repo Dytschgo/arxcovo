@@ -683,7 +683,9 @@ the opened directory.
 
 The unit embedded by `service install` is `packaging/linux/arxd.service`. It
 sets `DelegateSubgroup=supervisor`, which needs systemd 254 or newer
-(`packaging/README.md`, ADR 0009). The standard-rights drop-in is
+(`packaging/README.md`, ADR 0009), and `Delegate=cpu cpuset memory pids` for the
+M1 actor subtree ([ADR 0101](adr/0101-limited-root-service-handshake.md)), so the
+host's unified cgroup hierarchy must offer all four controllers to the unit. The standard-rights drop-in is
 `packaging/linux/50-arxcovo-standard-rights.conf`, installed at
 `/etc/systemd/system/arxd.service.d/50-arxcovo-standard-rights.conf`. ADR 0080
 keeps that capability set for the installed cluster worker, and the D2-2 unit

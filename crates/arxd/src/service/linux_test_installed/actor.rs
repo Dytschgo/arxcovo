@@ -1,19 +1,18 @@
-//! Manager-started owner actor entry and the service-side owner enrollment record (F-3 §2,
-//! alignment §4.8).
+//! The retired manager-started actor route and the service-side owner enrollment record
+//! (F-3 §2, alignment §4.8).
 //!
-//! Any argv whose first argument is `linux-test-actor` is claimed before Tokio: exactly that
-//! argv runs the actor, and extra or altered arguments exit `EXIT_USAGE` (2). It refuses unless
-//! its own `/proc/thread-self/status` shows a non-root installing owner with four identical
-//! real/effective/saved/filesystem ids, no supplementary groups, `NoNewPrivs: 1` and every
-//! capability set empty, as the actor unit's `NoNewPrivileges=yes`, empty
-//! `SupplementaryGroups=`, `CapabilityBoundingSet=` and `AmbientCapabilities=` produce. An
-//! ordinary shell has `NoNewPrivs: 0`, so a CLI invocation exits before any socket, file or
-//! descriptor is touched. Passing the profile mints nothing either: the actor only connects to
-//! the service's private listener, refuses unless that socket's `SO_PEERCRED` uid is root
-//! (the installed service), and sends `Hello`; the service decides, from kernel
-//! peer facts (`SO_PEERCRED` pid/uid/gid, the process start time and the actor unit cgroup),
-//! whether to write `owner-enrollment.v1` and answer `Enrolled`. Until the service composes the
-//! actor route the socket does not exist and the actor exits unavailable.
+//! Any argv whose first argument is `linux-test-actor` is still claimed before Tokio, but the
+//! route no longer executes an actor: the separate actor unit was withdrawn for the M1 fixed
+//! child launch (ADR 0101, D2-2 PR C1). Exactly `["linux-test-actor"]` exits `EXIT_REFUSED`
+//! (6) and extra or altered arguments exit `EXIT_USAGE` (2), both before any status,
+//! environment, socket, file or descriptor is read. The retained actor body
+//! (`serve_registered`) and its status profile check (a non-root installing owner with four
+//! identical real/effective/saved/filesystem ids, no supplementary groups, `NoNewPrivs: 1` and
+//! every capability set empty) stay dormant until D2-2 PR C2's Role 4 enters them after B1
+//! registration confirms a fresh launch ID; no route reaches them until then. That body only
+//! connects to the service's private listener, refuses unless the socket's `SO_PEERCRED` uid
+//! is root, and sends `Hello`; the service decides from kernel peer facts whether to write
+//! `owner-enrollment.v1` and answer `Enrolled`.
 //!
 //! The record writer publishes the exact 364-byte layout the custody issuer decodes, root
 //! owned, mode 0440 with an exact enrolled-UID ACL, single link, atomically by rename with the
@@ -327,7 +326,7 @@ pub(crate) mod native {
     //! The pre-Tokio actor entry and the installed root layout.
     use super::{
         ACTOR_ARG, EXIT_REFUSED, EXIT_UNAVAILABLE, EXIT_USAGE, PREAMBLE, STATUS_BOUND,
-        binding_from_preamble, check_actor_status, parse_invocation,
+        binding_from_preamble, check_actor_status,
     };
     use crate::service::linux_test_installed::filesystem::OwnerRuntime;
     use crate::{
@@ -369,21 +368,25 @@ pub(crate) mod native {
         Ok(text)
     }
 
-    /// Exact argv `["linux-test-actor"]`, selected before any runtime starts.
+    /// Exact argv `["linux-test-actor"]` stays reserved for this route (ADR 0101), but its
+    /// execution retired with the separate actor unit (M1, D2-2 PR C1). It refuses before
+    /// reading any status, environment or socket; no manager `INVOCATION_ID` selects an
+    /// actor identity any more.
     pub(crate) fn entry(args: &[OsString]) -> i32 {
         if args.len() != 1 || args[0] != ACTOR_ARG {
             return EXIT_USAGE;
         }
+        EXIT_REFUSED
+    }
+
+    /// The retained actor body. Proof 3 Role 4 enters it only after B1 registration
+    /// confirmed the fresh launch ID (D2-2 PR C2); until then no route reaches it.
+    #[allow(dead_code)]
+    pub(crate) fn serve_registered(launch_id: [u8; 16]) -> i32 {
         let Ok(_owner) = own_status().and_then(|s| check_actor_status(&s)) else {
             return EXIT_REFUSED;
         };
-        let Ok(invocation) = std::env::var("INVOCATION_ID")
-            .map_err(anyhow::Error::from)
-            .and_then(|v| parse_invocation(&v))
-        else {
-            return EXIT_REFUSED;
-        };
-        match serve(invocation) {
+        match serve(launch_id) {
             Ok(()) => 0,
             Err(_) => EXIT_UNAVAILABLE,
         }

@@ -29,8 +29,9 @@ Hashes are lowercase, nonzero hex. A `Pin` is `{length, sha256}`.
 
 Each file binds the next by length and digest. A partial set refuses, and an
 absent set is "no stage". Startup with an inactive selection reads no private
-stage. The host, release and preparation records all require version 2. A
-version-1 set must be staged again by the installer.
+stage. The host, release and preparation records all require version 3
+together (ADR 0101 M1). A mixed set, or any version-1 or version-2 record,
+refuses; the installer must stage the whole set again.
 
 The private U installer publishes the set under the same parent's exclusive
 writer lock, using this order:
@@ -47,10 +48,10 @@ writer lock, using this order:
 
 | Field | Rule |
 | --- | --- |
-| `version` | `2` |
+| `version` | `3` |
 | `transaction`, `deployment` | 16-byte ids |
 | `candidate`, `host` | `Pin` of those files |
-| `expected_elf` | SHA-256 of the measured non-test `arxd` ELF |
+| `expected_elf` | SHA-256 of the measured non-test `arxd` ELF; also the Role 4 image of `assets.launch_closure` |
 | `source_revision`, `policy_fingerprint`, `recovery_key` | 32-byte hex; `recovery_key` is the Ed25519 public key |
 | `clock_domain` | `"clock_monotonic"` only |
 | `cutoffs.qualify_ms` | `1..=60000` |
@@ -62,7 +63,7 @@ writer lock, using this order:
 
 | Field | Rule |
 | --- | --- |
-| `version`, `purpose` | `2`, `"prepare"` |
+| `version`, `purpose` | `3`, `"prepare"` |
 | `transaction`, `deployment` | equal the release's |
 | `release` | `Pin` of the release file |
 | `candidate_sha256` | the candidate file digest |
@@ -76,14 +77,15 @@ writer lock, using this order:
 
 | Field | Rule |
 | --- | --- |
-| `version`, `deployment`, `host`, `enrollment_generation` | `2`, ids, nonzero generation |
+| `version`, `deployment`, `host`, `enrollment_generation` | `3`, ids, nonzero generation |
 | `distribution` | `Pin` of the distribution file |
 | `identities.owner_uid`, `identities.owner_gid` | nonzero; equal the candidate's |
-| `identities.actor_unit` | `"arxcovo-linux-test-actor.service"` |
 | `identities.service_unit` | `"arxd.service"` |
+| `identities.actor_leaf` | exactly `"actor/process"`: two fixed components beneath the manager's unit cgroup. Absolute paths, empty, `.` or `..` components, other leaves and the retired `actor_unit` field refuse |
 | `identities.roles` | exactly `qualifier, guest, storage, observer, watchdog`, each once |
-| `assets.{qemu,seabios,ovmf_code,bootstrap}` | `{length > 0, sha256, verity_sha256}` |
+| `assets.{qemu,seabios,ovmf_code,bootstrap,b1_attestor}` | `{length > 0, sha256, verity_sha256}`; `b1_attestor` is the static `arxcovo-b1` image |
 | `assets.{qualifier_closure,guest_closure}` | 32-byte hex |
+| `assets.launch_closure` | the canonical launch closure below over `assets.b1_attestor.sha256` and the release's `expected_elf` |
 | `golden.recipe` | 32-byte hex |
 | `golden.template`, `golden.generation` | 16-byte ids |
 | `golden.media_generation` | nonzero |
@@ -102,6 +104,35 @@ reopen the pinned directory for reading. The outer directory must have no extend
 access ACL or default POSIX ACL. The Linux host setup package must verify both are absent.
 
 The candidate and distribution files keep their existing enrollment schemas.
+
+## Launch closure (`assets.launch_closure`)
+
+The private U generator and the reader (`crates/arxd/src/service/launch/closure.rs`)
+use this exact encoding. Digests are the raw full-image SHA-256 bytes, arguments
+are ASCII without NUL, the order is fixed, and each role ends with one zero byte
+for its empty-only environment. There is no padding or newline.
+
+```text
+flag = ASCII("--unit-abi=d2-2")
+arg(x) = u16be(byte_length(x)) || x
+role(r,h,v) = u8(r) || h[32] || u8(count(v)) || concat(arg(x) for x in v) || 0x00
+preimage = ASCII("arxcovo/launch-closure/v3") || 0x00
+        || role(3, manifest.b1,   ["arxcovo-b1", flag])
+        || role(4, manifest.arxd, ["arxd", "b1-actor", flag])
+launch_closure = lowercase_hex(SHA256(preimage))
+```
+
+Golden vector: with B1 bytes `00…1f` and `arxd` bytes `20…3f`, the preimage is
+158 bytes and the closure is
+`5f40233a51788cda09da5cf8acc47d5bf50644dfa32825a7eb915340533373e5`.
+
+The reader refuses a closure that is not the closure of the staged B1 and the
+release's `arxd`. PR C1 provides the helpers that derive the closure
+independently from the verified `release.sha256` and compare it with the staged
+value; the C2 launch controller wires that comparison into pre-start and
+staged-use enforcement, and until then nothing enforces it at those points. The
+daemon never generates the stage. Roles 1 and 2, the unit, its drop-ins, environment profiles
+and lookup are bound separately.
 
 ## Owner enrollment record (`owner-enrollment.v1`, 364 bytes, little endian)
 
@@ -147,6 +178,7 @@ The issuer refuses the record if any of the following holds:
 | Placeholder | Source |
 | --- | --- |
 | `@ARXD_ELF_SHA256@` | the measured non-test Linux x86-64 `arxd` ELF |
+| B1 asset pin and launch closure | the measured static `arxcovo-b1` image and the closure above |
 | `@OWNER_UID@` / `@OWNER_GID@` | the installing owner (ADR 0094) |
 | asset/golden/policy hashes | the reviewed private release inputs |
 

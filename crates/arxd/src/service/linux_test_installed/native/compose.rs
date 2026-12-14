@@ -18,6 +18,7 @@ use super::{
 use crate::{
     mcp::vm::linux_test_run::BootIdentity,
     service::{
+        launch::LaunchPins,
         layout::Layout,
         linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
         native::{PrivateStage, read_private_stage},
@@ -226,7 +227,7 @@ impl StagedRoute {
         let boot = witness::host_boot_id()?;
         Ok(RouteConfig {
             owner: (enrollment.uid(), enrollment.primary_gid()),
-            unit_cgroup: d.actor_unit,
+            unit_cgroup: actor_placement(&d.launch)?,
             installation,
             boot,
             principal: enrollment.principal().to_owned(),
@@ -246,6 +247,18 @@ impl StagedRoute {
             ),
         })
     }
+}
+
+/// The actor placement a peer must match. Stage v3 carries only the typed relative leaf,
+/// which is never a cgroup path or prefix. Placement is the held M1 leaf, spawn pidfd, birth
+/// and launch ID that the C2 launch registers; until a registration exists none qualifies,
+/// so the route refuses before binding. Production launch is already closed ahead of this.
+fn actor_placement(launch: &LaunchPins) -> Result<String> {
+    ensure!(launch.coherent(), "stage launch tuple is incoherent");
+    Err(anyhow!(
+        "no registered M1 actor leaf for {}",
+        launch.actor_leaf.as_str()
+    ))
 }
 
 /// The native route refuses a closed stock activation before looking up either
@@ -298,5 +311,15 @@ mod tests {
             assert!(!fixture.path().join("actor-listeners.lock").exists());
         }
         drop(foreign);
+    }
+
+    #[test]
+    fn stage_launch_tuple_is_never_an_actor_placement() {
+        let launch = crate::service::linux_test_installed::witness::tests::launch_pins();
+        let error = actor_placement(&launch).unwrap_err().to_string();
+        assert_eq!(error, "no registered M1 actor leaf for actor/process");
+        let mut wrong = launch;
+        wrong.launch_closure[0] ^= 1;
+        assert!(actor_placement(&wrong).is_err());
     }
 }

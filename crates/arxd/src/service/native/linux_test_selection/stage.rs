@@ -5,11 +5,14 @@
 //! `linux-test-{candidate,distribution,host,release,preparation}.json`. Each leaf is a regular
 //! single-link 0600 file bounded to 16,384 bytes plus one overflow probe and verified again
 //! after parsing. Schemas are strict: unknown fields, duplicate keys and trailing data refuse.
+//! Host, release and preparation are version 3 together (ADR 0101 M1): the host record names
+//! the fixed relative `actor_leaf`, the full `arxcovo-b1` asset pin and the canonical launch
+//! closure over that image and the release's `arxd` ELF; the retired `actor_unit` refuses.
 //! Every file binds the next by length and digest, the release and preparation pin the exact
 //! inactive public preimage (absent, or disabled bytes), the preparation names the current
 //! manager invocation and boot, and a consumed nonce never stages again. The host record pins
-//! owner/actor/service/role identities, assets (length, full and verity digests), exec
-//! closures, the sealed golden, storage limits and probe charges and policy digests; the
+//! owner/service/role identities and the actor leaf, assets (length, full and verity
+//! digests), exec and launch closures, the sealed golden, storage limits and probe charges and policy digests; the
 //! release pins the expected ELF, the monotonic clock domain and phase cutoffs; the
 //! preparation names its enrolled peer; the workload block pins the recipe's guest resources
 //! and checked image/metadata/staging maxima. A partial set refuses; an absent set is `None`.
@@ -39,6 +42,7 @@ use super::{
 use crate::{
     service::{
         config::Resolver,
+        launch::{ActorLeaf, ImagePin, LaunchPins},
         layout::Platform,
         linux_test_vm_enrollment::{LinuxTestVmEnrollment, ValidatedLinuxTestVmEnrollment},
     },
@@ -54,7 +58,7 @@ const NAMES: [&CStr; 5] = [
     c"linux-test-release.json",
     c"linux-test-preparation.json",
 ];
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
 /// A lowercase, exact-length, nonzero hex identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,21 +128,22 @@ const ROLES: [Role; 5] = [
     Role::Observer,
     Role::Watchdog,
 ];
-const ACTOR_UNIT: &str = "arxcovo-linux-test-actor.service";
 const SERVICE_UNIT: &str = "arxd.service";
 
-/// Host owner, actor and service identities with the exact role set.
+/// Host owner and service identities, the fixed actor leaf and the exact role set. The actor
+/// is a child of `arxd.service` (M1), so there is no actor unit.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Identities {
     pub(super) owner_uid: u32,
     pub(super) owner_gid: u32,
-    pub(super) actor_unit: String,
     pub(super) service_unit: String,
+    /// Exactly `actor/process` beneath the manager's unit cgroup; never a path or prefix.
+    pub(super) actor_leaf: ActorLeaf,
     pub(super) roles: Vec<Role>,
 }
 
-/// Pinned qualifier, guest and bootstrap assets plus both exec closures.
+/// Pinned qualifier, guest, bootstrap and B1 assets plus the exec and launch closures.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Assets {
@@ -146,8 +151,11 @@ pub(super) struct Assets {
     pub(super) seabios: AssetPin,
     pub(super) ovmf_code: AssetPin,
     pub(super) bootstrap: AssetPin,
+    pub(super) b1_attestor: AssetPin,
     pub(super) qualifier_closure: Hex<32>,
     pub(super) guest_closure: Hex<32>,
+    /// The canonical M1 launch closure (`service::launch::closure`).
+    pub(super) launch_closure: Hex<32>,
 }
 
 /// The sealed LH-04 golden: recipe, template, golden and media generations, media digests.
@@ -208,11 +216,11 @@ impl HostPins {
         ids.owner_uid != 0
             && ids.owner_gid != 0
             && (ids.owner_uid, ids.owner_gid) == (candidate.uid(), candidate.primary_gid())
-            && ids.actor_unit == ACTOR_UNIT
             && ids.service_unit == SERVICE_UNIT
+            && ids.actor_leaf == ActorLeaf::FIXED
             && roles.len() == ids.roles.len()
             && roles == ROLES
-            && [a.qemu, a.seabios, a.ovmf_code, a.bootstrap]
+            && [a.qemu, a.seabios, a.ovmf_code, a.bootstrap, a.b1_attestor]
                 .iter()
                 .all(|pin| pin.length > 0)
             && self.golden.media_generation != 0
@@ -328,8 +336,10 @@ pub(super) struct Stage {
     pub(super) distribution: EnrolledLinuxDistribution,
     /// Stable host identity and enrollment generation.
     pub(super) host: ([u8; 16], u64),
-    /// Owner/actor/service/role identities, assets, golden, storage and policy pins.
+    /// Owner/service/role identities, actor leaf, assets, golden, storage and policy pins.
     pub(super) host_pins: HostPins,
+    /// The typed M1 launch tuple: actor leaf, B1 pin, release `arxd` and launch closure.
+    pub(super) launch: LaunchPins,
     /// Expected source revision, policy fingerprint and recovery Ed25519 public key.
     pub(super) release: ([u8; 32], [u8; 32], [u8; 32]),
     /// Expected running ELF digest and the approved monotonic phase cutoffs.
@@ -425,6 +435,21 @@ fn strict<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     serde_json::from_slice(bytes).map_err(|_| Error::Config)
 }
 
+/// The typed M1 tuple: the host's leaf, B1 pin and closure with the release's `arxd` ELF.
+fn launch_pins(host: &HostRecord, release: &Release) -> LaunchPins {
+    let b1 = host.assets.b1_attestor;
+    LaunchPins {
+        actor_leaf: host.identities.actor_leaf,
+        b1_attestor: ImagePin {
+            length: b1.length,
+            sha256: b1.sha256.0,
+            verity_sha256: b1.verity_sha256.0,
+        },
+        arxd: release.expected_elf.0,
+        launch_closure: host.assets.launch_closure.0,
+    }
+}
+
 fn parse_stage<R: Resolver>(
     expected: &Expected<'_, R>,
     inventory: &[u8],
@@ -453,6 +478,7 @@ fn parse_stage<R: Resolver>(
     };
     let enrolled = EnrolledLinuxDistribution::from_receipt(Some(approved), distribution)
         .ok_or(Error::Config)?;
+    let launch = launch_pins(&host_record, &release_record);
     let host_pins = HostPins {
         identities: host_record.identities,
         assets: host_record.assets,
@@ -468,6 +494,7 @@ fn parse_stage<R: Resolver>(
         && matches!(prep.purpose, Purpose::Prepare)
         && host_record.enrollment_generation != 0
         && host_pins.coherent(&candidate_enrollment)
+        && launch.coherent()
         && release_record.coherent()
         && candidate_enrollment.matches_peer(
             prep.enrolled_peer.uid,
@@ -501,6 +528,7 @@ fn parse_stage<R: Resolver>(
         distribution: enrolled,
         host: (host_record.host.0, host_record.enrollment_generation),
         host_pins,
+        launch,
         expected_elf: release_record.expected_elf.0,
         cutoffs: release_record.cutoffs,
         release: (

@@ -14,7 +14,8 @@ use super::{
 };
 use crate::{
     service::{
-        linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment, owner_cli::linux_test::NonzeroHex,
+        launch::LaunchPins, linux_test_vm_enrollment::ValidatedLinuxTestVmEnrollment,
+        owner_cli::linux_test::NonzeroHex,
     },
     vm::{
         DiskClaim, HostObservation, Id, Resources,
@@ -50,8 +51,9 @@ pub(crate) struct DeploymentRecord {
     pub(crate) endpoint_identity: [u8; 32],
     pub(crate) public_preimage_digest: [u8; 32],
     pub(crate) recovery_public_key: [u8; 32],
-    /// The manager-started actor unit's cgroup v2 path.
-    pub(crate) actor_unit: String,
+    /// The typed stage v3 launch tuple. Its actor leaf is relative and fixed; the actor's
+    /// placement is proven only by the held M1 leaf and registration (C2/C3).
+    pub(crate) launch: LaunchPins,
     pub(crate) writer_epoch: [u8; 16],
     pub(crate) policy_generation: u64,
     pub(crate) workload_policy: [u8; 32],
