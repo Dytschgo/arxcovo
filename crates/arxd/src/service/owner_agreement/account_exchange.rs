@@ -38,6 +38,66 @@ pub(super) mod guest_manager;
 pub(super) mod native_transport;
 #[path = "exchange_production.rs"]
 pub(super) mod production;
+// Dormant D2-2 production adapters over the native transport (ADR 0101).
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[path = "agreed_resolver.rs"]
+pub(super) mod agreed_resolver;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[path = "bus_production.rs"]
+pub(super) mod bus_production;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[path = "custody_production.rs"]
+pub(super) mod custody_production;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[path = "enrollment_production.rs"]
+pub(super) mod enrollment_production;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[path = "manager_production.rs"]
+pub(super) mod manager_production;
+// The proof guest's pure D-Bus codec, re-included unchanged for production.
+// Test builds also load it, privately, inside the proof guest.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[path = "guest_manager_wire.rs"]
+#[allow(clippy::duplicate_mod)]
+mod production_wire;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[path = "qualification_production.rs"]
+pub(super) mod qualification_production;
 use custody::Snapshot;
 pub(super) use custody::{Sample, Step};
 use std::collections::{BTreeSet, VecDeque};
