@@ -494,6 +494,114 @@ test('the Rust job runs the Proof 3 entry verifier offline on every OS and on co
   }
 });
 
+const entryProofStep = {
+  name: 'Check the Proof 3 entry lifecycle harness offline',
+  env: { TMP: '${{ runner.temp }}', TEMP: '${{ runner.temp }}' },
+  run: "python -I -B -m unittest discover -s tools/ci/entry_proof -p 'test_*.py' -v",
+};
+
+function assertEntryProofStep(workflowText) {
+  const rust = yaml.load(workflowText, { schema: yaml.CORE_SCHEMA }).jobs.rust;
+  const found = rust.steps.filter(step => step.name === entryProofStep.name);
+  assert.deepEqual(found, [entryProofStep]);
+  const index = rust.steps.indexOf(found[0]);
+  assert.equal(rust.steps[index - 1].name, 'Build, audit and smoke-test the static B1 attestor entry');
+  assert.equal(rust.steps.filter(step => String(step.run ?? '').includes('tools/ci/entry_proof')).length, 1);
+}
+
+test('the Rust job runs the Proof 3 entry lifecycle harness offline on every OS, after the B1 attestor', () => {
+  assertEntryProofStep(workflow);
+  const head = '      - name: Check the Proof 3 entry lifecycle harness offline\n';
+  const run = "        run: python -I -B -m unittest discover -s tools/ci/entry_proof -p 'test_*.py' -v\n";
+  const temp = '          TEMP: ${{ runner.temp }}\n';
+  const block = `${head}        env:\n          TMP: \${{ runner.temp }}\n${temp}${run}`;
+  assert.ok(workflow.includes(block));
+  for (const mutated of [
+    workflow.replace(block, ''),
+    workflow.replace(block, block.replace(head, `${head}        if: runner.os == 'Linux'\n`)),
+    workflow.replace(block, block.replace(head, `${head}        continue-on-error: true\n`)),
+    workflow.replace(block, block.replace(temp, '')),
+    workflow.replace(block, block.replace("-p 'test_*.py'", "-p 'test_workflow.py'")),
+    workflow.replace(block, block.replace(' -I -B', '')),
+    workflow.replace(block, block.replace('tools/ci/entry_proof', 'tools/ci/paired_nss')),
+  ]) {
+    assert.notEqual(mutated, workflow);
+    assert.throws(() => assertEntryProofStep(mutated), { code: 'ERR_ASSERTION' });
+  }
+});
+
+const entryProofWorkflow = readFileSync(new URL('../.github/workflows/linux-entry-proof-live.yml', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+
+function assertEntryProofWorkflow(text) {
+  const parsed = yaml.load(text, { schema: yaml.CORE_SCHEMA });
+  assert.deepEqual(Object.keys(parsed.on), ['workflow_dispatch', 'pull_request']);
+  assert.deepEqual(parsed.on.workflow_dispatch.inputs.expected_sha.required, true);
+  assert.deepEqual(parsed.on.workflow_dispatch.inputs.expected_sha.type, 'string');
+  assert.deepEqual(parsed.on.pull_request, {
+    branches: ['main'],
+    paths: ['.github/workflows/linux-entry-proof-live.yml', 'tools/ci/entry_proof/**'],
+  });
+  assert.deepEqual(parsed.permissions, { contents: 'read', actions: 'read' });
+  assert.deepEqual(Object.keys(parsed.jobs), ['contract', 'live']);
+  const { contract, live } = parsed.jobs;
+  for (const job of [contract, live]) {
+    assert.equal(job['runs-on'], 'ubuntu-latest');
+    assert.equal(job.permissions, undefined);
+    assert.equal(job['continue-on-error'], undefined);
+    const uses = job.steps.filter(step => step.uses).map(step => step.uses);
+    assert.deepEqual(uses, ['actions/checkout@11d5960a326750d5838078e36cf38b85af677262']);
+    const checkoutStep = job.steps.find(step => step.uses);
+    assert.deepEqual({ ...checkoutStep.with }, { ref: '${{ github.sha }}', 'fetch-depth': 1, 'persist-credentials': false });
+    for (const guard of ["github.repository == 'Dytschgo/arxcovo'", "github.event.repository.visibility == 'public'",
+      'github.event.repository.private == false', 'github.event.repository.fork == false']) {
+      assert.ok(job.if.includes(guard), guard);
+    }
+    assert.equal(job.steps.filter(step => JSON.stringify(step).includes('github.token')).length, 1);
+    assert.deepEqual(job.steps.at(-1).env?.GH_TOKEN, '${{ github.token }}');
+  }
+  assert.ok(contract.if.startsWith("github.event_name == 'pull_request'"));
+  assert.ok(contract.if.includes('github.event.pull_request.head.repo.full_name == github.repository'));
+  assert.deepEqual(contract.steps.filter(step => step.run).map(step => step.run), [
+    "/usr/bin/python3 -I -B -m unittest discover -s tools/ci/entry_proof -p 'test_*.py' -v",
+    '/usr/bin/python3 -I -B -S tools/ci/entry_proof/dispatch.py',
+  ]);
+  for (const guard of ["github.event_name == 'workflow_dispatch'", "github.actor == 'Dytschgo'",
+    "github.triggering_actor == 'Dytschgo'", "github.ref == 'refs/heads/main'", 'github.run_attempt == 1',
+    'github.sha == inputs.expected_sha', 'github.workflow_sha == inputs.expected_sha']) {
+    assert.ok(live.if.includes(guard), guard);
+  }
+  assert.equal(live['timeout-minutes'], 15);
+  assert.deepEqual(live.concurrency, { group: 'entry-proof-live-${{ github.sha }}', 'cancel-in-progress': false });
+  assert.equal(live.env.ARX_EXPECTED_SHA, '${{ inputs.expected_sha }}');
+  assert.equal(live.steps.length, 3);
+  assert.ok(live.steps[0].run.includes('time.monotonic_ns()') && live.steps[0].run.includes('ARX_HOSTED_START_NS'));
+  assert.ok(live.steps[1].uses);
+  assert.equal(live.steps[2].run, '/usr/bin/python3 -I -B -S tools/ci/entry_proof/live.py');
+  for (const forbidden of ['sudo', 'self-hosted', 'secrets.', 'pull_request_target', '||', 'kvm']) {
+    assert.ok(!text.includes(forbidden), forbidden);
+  }
+}
+
+test('the entry lifecycle live workflow admits one owner dispatch of main and only offline checks on PRs', () => {
+  assertEntryProofWorkflow(entryProofWorkflow);
+  for (const [from, to] of [
+    ['github.run_attempt == 1 &&', 'github.run_attempt >= 1 &&'],
+    ["github.actor == 'Dytschgo' && ", ''],
+    ['    timeout-minutes: 15\n', '    timeout-minutes: 30\n'],
+    ['  actions: read\n', '  actions: write\n'],
+    ['actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        timeout-minutes: 2', 'actions/checkout@v4\n        timeout-minutes: 2'],
+    ['          persist-credentials: false\n      - name: Verify', '          persist-credentials: true\n      - name: Verify'],
+    ['        run: /usr/bin/python3 -I -B -S tools/ci/entry_proof/dispatch.py\n', '        run: /usr/bin/python3 -I -B -S tools/ci/entry_proof/live.py\n'],
+    ['      - tools/ci/entry_proof/**\n', ''],
+    ['github.workflow_sha == inputs.expected_sha', 'true'],
+    ['      cancel-in-progress: false\n', '      cancel-in-progress: true\n'],
+  ]) {
+    const mutated = entryProofWorkflow.replace(from, to);
+    assert.notEqual(mutated, entryProofWorkflow, from);
+    assert.throws(() => assertEntryProofWorkflow(mutated), { code: 'ERR_ASSERTION' }, from);
+  }
+});
+
 test('Rust retains every native, Python and package validation with exact commands, predicates, actions and phase order', () => {
   assert.deepEqual(steps('rust'), [
     checkout,
@@ -607,6 +715,11 @@ test('Rust retains every native, Python and package validation with exact comman
                   sys.exit(f"FAIL arxcovo-b1 argv={argv[1:]} env={sorted(env)} exited {got}, want {want}")
           print(f"PASS arxcovo-b1 Role 3 smoke: {len(cases)} vectors")
           PY`,
+    `name: Check the Proof 3 entry lifecycle harness offline
+        env:
+          TMP: \${{ runner.temp }}
+          TEMP: \${{ runner.temp }}
+        run: python -I -B -m unittest discover -s tools/ci/entry_proof -p 'test_*.py' -v`,
     `if: runner.os == 'Linux'
         run: cargo fmt --all --check`,
     `name: Check tracked Rust formatting

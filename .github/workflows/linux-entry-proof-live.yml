@@ -1,0 +1,93 @@
+name: Linux entry lifecycle proof
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Independently reviewed merged main SHA (40 lowercase hex digits, one dispatch only)
+        required: true
+        type: string
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/linux-entry-proof-live.yml
+      - tools/ci/entry_proof/**
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  contract:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.repository == 'Dytschgo/arxcovo' &&
+      github.event.repository.visibility == 'public' &&
+      github.event.repository.private == false && github.event.repository.fork == false &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Check the workflow, protocol and evidence offline without building or booting
+        run: /usr/bin/python3 -I -B -m unittest discover -s tools/ci/entry_proof -p 'test_*.py' -v
+      - name: Check dispatch history and main reads without building or booting
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARX_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: /usr/bin/python3 -I -B -S tools/ci/entry_proof/dispatch.py
+
+  live:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'Dytschgo/arxcovo' && github.repository_owner == 'Dytschgo' &&
+      github.event.repository.visibility == 'public' &&
+      github.event.repository.private == false && github.event.repository.fork == false &&
+      github.actor == 'Dytschgo' && github.triggering_actor == 'Dytschgo' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
+      inputs.expected_sha != '' && github.sha == inputs.expected_sha &&
+      github.workflow_sha == inputs.expected_sha
+    concurrency:
+      group: entry-proof-live-${{ github.sha }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ARX_EXPECTED_SHA: ${{ inputs.expected_sha }}
+      ARX_VISIBILITY: ${{ github.event.repository.visibility }}
+      ARX_PRIVATE: ${{ toJSON(github.event.repository.private) }}
+      ARX_FORK: ${{ toJSON(github.event.repository.fork) }}
+    steps:
+      - name: Start the shared budget before checkout and require the literal SHA
+        shell: bash
+        run: |
+          /usr/bin/python3 -I -B -S - <<'PY'
+          import os, re, time
+          start = time.monotonic_ns()
+          env = os.environ
+          sha = env["ARX_EXPECTED_SHA"]
+          if (not re.fullmatch("[0-9a-f]{40}", sha)
+                  or not sha == env["GITHUB_SHA"] == env["GITHUB_WORKFLOW_SHA"]
+                  or "GLIBC_TUNABLES" in env
+                  or any(k.upper().startswith(("LD_", "DYLD_")) for k in env)):
+              raise SystemExit("entry proof admission refused")
+          with open(env["GITHUB_ENV"], "a", encoding="ascii") as out:
+              print(f"ARX_HOSTED_START_NS={start}", file=out)
+          PY
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        timeout-minutes: 2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify one dispatch, build, audit and run the pinned entry lifecycle guest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: /usr/bin/python3 -I -B -S tools/ci/entry_proof/live.py
