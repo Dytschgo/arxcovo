@@ -1,7 +1,18 @@
 use anyhow::Context;
 use std::{path::PathBuf, sync::Arc};
+
+// The static image's ELF entry (ADR 0101, Proof 3): `_arx_entry` validates the
+// vector before relocation, refuses reserved near misses with exit status 3,
+// stores the role token for Roles 1, 2 and 4, and hands off to `_start`.
+// build.rs makes it the entry of the `arxd` binary only.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
+arx_entry::arx_entry_arxd!();
+
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "b1-actor") {
+        std::process::exit(arxd::service::b1_actor_entry(&args));
+    }
     if args.first().is_some_and(|arg| arg == "backup-retire") {
         std::process::exit(arxd::vm::backup_retire_cli(&args[1..]));
     }

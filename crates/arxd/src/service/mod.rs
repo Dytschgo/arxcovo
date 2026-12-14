@@ -3,6 +3,15 @@
 pub(crate) mod application;
 pub mod cluster_install;
 pub mod config;
+/// Role-gated paths of the static image (ADR 0101, Proof 3). Only the static
+/// musl `arxd` has the `_arx_entry` entry that writes the gate.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_env = "musl",
+    not(test)
+))]
+mod entry_gate;
 pub mod layout;
 #[cfg(target_os = "linux")]
 mod linux_nss;
@@ -295,6 +304,35 @@ pub fn run() -> ExitCode {
     #[cfg(unix)]
     {
         unix::run()
+    }
+}
+
+/// `arxd b1-actor --unit-abi=<tag>`: Proof 3 Role 4 (ADR 0101), re-entered by
+/// the static B1 attestor with an empty environment.
+///
+/// In the static musl image the ELF entry has already validated the exact
+/// vector, and the role gate admits only that entry's token 4. Every other
+/// build has no Role 4 and returns 3, the entry refusal status.
+#[must_use]
+pub fn b1_actor_entry(args: &[std::ffi::OsString]) -> i32 {
+    let _ = args;
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "musl",
+        not(test)
+    ))]
+    {
+        entry_gate::b1_actor()
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "musl",
+        not(test)
+    )))]
+    {
+        3
     }
 }
 
