@@ -403,6 +403,11 @@ class _Console:
 class _Transport:
     """Multiplex a private stdout pipe with proof I/O under one cutoff."""
 
+    # One default Linux pipe buffer. After proof EOF or child exit, a serial
+    # burst can leave the last marker behind the single per-turn read.
+    CHUNK = 4096
+    FINAL = 64 * 1024
+
     def __init__(self, stop):
         self.stop = stop
         self.step = "launch"
@@ -412,10 +417,33 @@ class _Transport:
     def _drain(self):
         # One bounded read per turn, even under a continuous flood. After
         # the inspection cap discard further bytes so QEMU cannot block.
-        chunk = self.pipe.read(4096)
+        chunk = self.pipe.read(self.CHUNK)
         if chunk == b"":
             self.pipe = None
         elif chunk:
+            self.console.feed(chunk)
+
+    def _final_drain(self):
+        # Diagnostics only: at most FINAL bytes in at most FINAL // CHUNK
+        # zero-timeout polls and nonblocking reads. Stop at EAGAIN, EOF or
+        # the transport cutoff, which keeps the cleanup reserve. Never wait
+        # and never raise, so the proof failure reason stays unchanged.
+        budget = self.FINAL
+        for _ in range(self.FINAL // self.CHUNK):
+            if self.pipe is None or budget <= 0 or time.monotonic_ns() >= self.stop:
+                return
+            try:
+                if not select.select([self.pipe], [], [], 0)[0]:
+                    return
+                chunk = self.pipe.read(min(self.CHUNK, budget))
+            except (OSError, ValueError):
+                return
+            if chunk is None:
+                return
+            if chunk == b"":
+                self.pipe = None
+                return
+            budget -= len(chunk)
             self.console.feed(chunk)
 
     def _ready(self, stream, *, writing=False):
@@ -442,6 +470,8 @@ class _Transport:
             except BlockingIOError:
                 continue
             _left(self.stop)
+            if not chunk:
+                self._final_drain()
             return chunk
 
     def read(self, stream, count, step):
@@ -470,6 +500,8 @@ class _Transport:
         while self.pipe is not None and proc.poll() is None:
             if select.select([self.pipe], [], [], min(0.05, _left(self.stop)))[0]:
                 self._drain()
+        # The child has exited: collect the serial output it left behind.
+        self._final_drain()
         _require(proc.wait(timeout=_left(self.stop)) == 0, "exit")
         _left(self.stop)
 
