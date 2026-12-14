@@ -71,6 +71,26 @@ def ready(read, write, errors, timeout):
     return read, write, []
 
 
+def assert_serial_controller_order(case, argv):
+    """The sole virtio-serial controller precedes every port on argv and in PCI slots."""
+    devices = [str(argv[i + 1]) for i, arg in enumerate(argv) if arg == "-device"]
+    controllers = [i for i, d in enumerate(devices) if d.startswith("virtio-serial-pci,")]
+    ports = [i for i, d in enumerate(devices) if d.startswith("virtserialport,")]
+    case.assertEqual(len(controllers), 1, "exactly one virtio-serial-pci controller")
+    case.assertTrue(ports, "at least one virtserialport")
+    case.assertLess(controllers[0], min(ports), "virtserialport precedes its controller")
+
+    def slot(device):
+        addrs = [opt[5:] for opt in device.split(",") if opt.startswith("addr=")]
+        case.assertEqual(len(addrs), 1, f"one PCI addr in {device}")
+        return int(addrs[0], 16)
+
+    disks = [slot(d) for d in devices if d.startswith("virtio-blk-pci,")]
+    case.assertTrue(disks, "at least one virtio-blk-pci disk")
+    case.assertLess(slot(devices[controllers[0]]), min(disks),
+                    "controller PCI slot must be below every disk")
+
+
 class DeadlineExchange(unittest.TestCase):
     def test_rust_caller_transfers_the_binding_under_one_deadline(self):
         end = time.monotonic_ns() + 5_000_000_000
@@ -522,6 +542,32 @@ class Pair(unittest.TestCase):
                 "virtio-blk-pci,drive=d1,addr=0x5",
                 "virtio-blk-pci,drive=d2,addr=0x6",
             ])
+            assert_serial_controller_order(self, args)
+
+    def test_controller_order_check_rejects_port_before_controller_with_slots_in_order(self):
+        def argv(*devices):
+            return ["-chardev", "socket,id=proof,fd=20,server=off",
+                    *(x for device in devices for x in ("-device", device))]
+
+        controller, port, d1, d2 = (
+            "virtio-serial-pci,addr=0x4",
+            "virtserialport,chardev=proof,name=org.arxcovo.nss,nr=1",
+            "virtio-blk-pci,drive=d1,addr=0x5",
+            "virtio-blk-pci,drive=d2,addr=0x6",
+        )
+        assert_serial_controller_order(self, argv(controller, port, d1, d2))
+        # Same devices and PCI slots; only the -device argument order changes.
+        for reordered in (argv(port, controller, d1, d2), argv(d1, port, d2, controller)):
+            with self.assertRaisesRegex(AssertionError, "virtserialport precedes"):
+                assert_serial_controller_order(self, reordered)
+        # A controller slot above a disk still fails even when argv order is right.
+        with self.assertRaisesRegex(AssertionError, "PCI slot"):
+            assert_serial_controller_order(
+                self, argv("virtio-serial-pci,addr=0x7", port, d1, d2))
+        for devices in ((port, d1, d2), (controller, d1, d2),
+                        (controller, controller, port, d1, d2)):
+            with self.assertRaises(AssertionError):
+                assert_serial_controller_order(self, argv(*devices))
 
     def test_only_selected_disks_and_exact_prior_cross_the_boundary(self):
         report = self.run_job()
