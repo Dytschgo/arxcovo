@@ -27,6 +27,36 @@ fn installed_argv_is_platform_exact_before_runtime() {
     }
 }
 
+/// The pre-relocation entry validator compiles the same unit ABI tag and
+/// image path that this dispatcher and the packaged unit use (ADR 0101).
+#[cfg(target_os = "linux")]
+#[test]
+fn entry_validator_pins_match_the_service_dispatcher() {
+    assert_eq!(
+        UNIT_ABI.map(str::as_bytes),
+        Some(arx_entry::pins::UNIT_ABI_FLAG)
+    );
+    let unit = include_str!("../../../../../packaging/linux/arxd.service");
+    let path = std::str::from_utf8(arx_entry::pins::ARXD_PATH).unwrap();
+    for verb in ["run", "stop-cleanup"] {
+        let line = format!("{path} service {verb} --unit-abi=d2-1");
+        assert_eq!(
+            unit.lines().filter(|l| l.ends_with(&line)).count(),
+            1,
+            "{verb}"
+        );
+    }
+}
+
+/// Outside the static musl image there is no Role 4: `b1-actor` refuses with
+/// the entry refusal status before any runtime starts.
+#[test]
+fn b1_actor_has_no_route_without_the_static_entry() {
+    for args in [argv(&["b1-actor", "--unit-abi=d2-1"]), argv(&["b1-actor"])] {
+        assert_eq!(crate::service::b1_actor_entry(&args), 3);
+    }
+}
+
 fn configure() -> Vec<OsString> {
     argv(&[
         "service",

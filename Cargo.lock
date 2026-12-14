@@ -55,6 +55,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "arx-entry"
+version = "0.1.0"
+
+[[package]]
 name = "arx-guest"
 version = "0.1.0"
 dependencies = [
@@ -68,11 +72,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "arxcovo-b1"
+version = "0.1.0"
+dependencies = [
+ "arx-entry",
+]
+
+[[package]]
 name = "arxd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "argon2",
+ "arx-entry",
  "arx-guest",
  "axum",
  "cc",

@@ -1,0 +1,12 @@
+[package]
+name = "arx-entry"
+description = "Pre-relocation ELF entry validation for arxd and arxcovo-b1 (ADR 0101, Proof 3)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+# No dependencies. The entry code runs before relocation, libc, the allocator
+# or Rust startup, so it may only call code that it places in .text.arx_entry.
+[dependencies]
