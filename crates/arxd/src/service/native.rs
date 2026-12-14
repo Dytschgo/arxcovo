@@ -23,8 +23,9 @@ pub(super) use linux_test_selection::{
     PrivateStage, read_installed_config, read_private_stage, read_public_selection,
 };
 
+// Also the protected account custody of the dormant D2-2 production
+// account agreement (ADR 0101), which owns the only non-test caller.
 #[cfg(all(
-    test,
     target_os = "linux",
     target_arch = "x86_64",
     target_pointer_width = "64",
