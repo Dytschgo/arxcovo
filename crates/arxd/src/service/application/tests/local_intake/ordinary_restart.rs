@@ -3,6 +3,10 @@ use crate::service::{
     config::{self, Rights},
     native::ordinary::{StopFixture, cleanup_in, publish_in},
     owner_plan::UNIT,
+    post_stop_receipt::{
+        Activation, RECEIPT, id,
+        linux::{open_in, read},
+    },
     unix::bootstrap::stop_profile,
 };
 use rustix::{
@@ -21,7 +25,42 @@ const PREVIOUS: &str = "11111111111111111111111111111111";
 const SUCCESSOR: &str = "22222222222222222222222222222222";
 const CHILD: &str = "ARX_ORDINARY_CRASH_FIXTURE";
 
+const BOOT: [u8; 16] = [0x1b; 16];
+const GENERATION: [u8; 32] = [0x3d; 32];
+
+fn activation(invocation: &str) -> Activation {
+    Activation {
+        boot: BOOT,
+        invocation: id(invocation).unwrap(),
+        generation: GENERATION,
+    }
+}
+
+/// The packaged post-stop of an activation whose `service run` published
+/// its `open` receipt. A clean exit completes it `done`; any refusal
+/// leaves it `open`.
 fn post_stop(parent: &File, invocation: &str, rights: Rights, bound: u64, nnp: bool) -> i32 {
+    let state = private_temp();
+    let held = File::open(state.path()).unwrap();
+    open_in(&held, &activation(invocation)).unwrap();
+    let code = post_stop_in(parent, &held, invocation, rights, bound, nnp);
+    let receipt = read(&held, RECEIPT).unwrap();
+    if code == ExitCode::Clean as i32 {
+        assert_eq!(receipt, Some(activation(invocation).done()));
+    } else {
+        assert_eq!(receipt, Some(activation(invocation).open()));
+    }
+    code
+}
+
+fn post_stop_in(
+    parent: &File,
+    state: &File,
+    invocation: &str,
+    rights: Rights,
+    bound: u64,
+    nnp: bool,
+) -> i32 {
     let mut command = std::str::from_utf8(UNIT)
         .unwrap()
         .lines()
@@ -38,6 +77,9 @@ fn post_stop(parent: &File, invocation: &str, rights: Rights, bound: u64, nnp: b
         invocation: invocation.into(),
         inventory: serde_json::to_vec(&wire).unwrap(),
         profile: stop_profile(bound, nnp),
+        state: state.try_clone().unwrap(),
+        boot: BOOT,
+        generation: GENERATION,
     }
     .dispatch(&args)
 }
@@ -328,4 +370,124 @@ async fn failed_start_wrong_activation_and_replacement_never_unlink_foreign_name
     cleanup_in(&parent, SUCCESSOR).unwrap();
     assert_eq!(identity(&public), replacement);
     assert!(cleanup_in(&parent, "../installed").is_err());
+}
+
+/// ADR 0101: the post-stop completes the receipt `done` only as its last
+/// step, after cleanup and every profile check, and only for its own boot,
+/// invocation and generation. Every refusal leaves the previous receipt.
+#[tokio::test]
+async fn post_stop_completion_receipt_binds_its_own_activation() {
+    let temp = private_temp();
+    let parent = File::open(temp.path()).unwrap();
+    let public = temp.path().join("arxd.sock");
+    let stop =
+        |state: &File, bound| post_stop_in(&parent, state, PREVIOUS, Rights::Standard, bound, true);
+    let foreign = [
+        // A start refused before its `open` receipt: no receipt at all.
+        None,
+        // The previous activation's open: a start refused before its write.
+        Some(activation(SUCCESSOR)),
+        // An open of the other generation (interrupted upgrade or rollback).
+        Some(Activation {
+            generation: [0x4e; 32],
+            ..activation(PREVIOUS)
+        }),
+        // An open of an earlier boot with a reused invocation.
+        Some(Activation {
+            boot: [0x6a; 16],
+            ..activation(PREVIOUS)
+        }),
+    ];
+    for open in foreign {
+        let state = private_temp();
+        let held = File::open(state.path()).unwrap();
+        if let Some(open) = open {
+            open_in(&held, &open).unwrap();
+        }
+        let before = read(&held, RECEIPT).unwrap();
+        drop(publish_in(&parent, PREVIOUS, geteuid(), getegid()).unwrap());
+        assert_eq!(stop(&held, 0xc1), ExitCode::Layout as i32);
+        // Cleanup itself completed; only the evidence is withheld.
+        assert!(!public.try_exists().unwrap());
+        assert_eq!(read(&held, RECEIPT).unwrap(), before);
+    }
+
+    let state = private_temp();
+    let held = File::open(state.path()).unwrap();
+    open_in(&held, &activation(PREVIOUS)).unwrap();
+    drop(publish_in(&parent, PREVIOUS, geteuid(), getegid()).unwrap());
+    // A refused profile check runs no cleanup and leaves the receipt open.
+    assert_eq!(stop(&held, 0x1c1), ExitCode::Layout as i32);
+    assert!(public.try_exists().unwrap());
+    assert_eq!(
+        read(&held, RECEIPT).unwrap(),
+        Some(activation(PREVIOUS).open())
+    );
+    // The same activation's clean post-stop completes the receipt.
+    assert_eq!(stop(&held, 0xc1), ExitCode::Clean as i32);
+    assert!(!public.try_exists().unwrap());
+    assert_eq!(
+        read(&held, RECEIPT).unwrap(),
+        Some(activation(PREVIOUS).done())
+    );
+    // A repeated post-stop of that activation keeps the same bytes.
+    assert_eq!(stop(&held, 0xc1), ExitCode::Clean as i32);
+    assert_eq!(
+        read(&held, RECEIPT).unwrap(),
+        Some(activation(PREVIOUS).done())
+    );
+}
+
+#[tokio::test]
+async fn post_stop_refuses_an_unsafe_open_receipt() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let temp = private_temp();
+    let parent = File::open(temp.path()).unwrap();
+    let bytes = activation(PREVIOUS).open();
+    for label in ["symlink", "hardlink", "mode", "oversize", "malformed"] {
+        let state = private_temp();
+        let held = File::open(state.path()).unwrap();
+        let open = state.path().join(RECEIPT);
+        let write = |path: &Path, bytes: &[u8]| {
+            fs::write(path, bytes).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        match label {
+            "symlink" => {
+                write(&state.path().join("target"), &bytes);
+                symlink("target", &open).unwrap();
+            }
+            "hardlink" => {
+                write(&open, &bytes);
+                fs::hard_link(&open, state.path().join("alias")).unwrap();
+            }
+            "mode" => {
+                write(&open, &bytes);
+                fs::set_permissions(&open, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            "oversize" => write(&open, &[b'x'; 257]),
+            _ => write(&open, &bytes[..bytes.len() - 1]),
+        }
+        let before = identity(&open);
+        assert_eq!(
+            post_stop_in(&parent, &held, PREVIOUS, Rights::Standard, 0xc1, true),
+            ExitCode::Layout as i32,
+            "{label}"
+        );
+        // The refused object is neither completed nor replaced.
+        assert_eq!(identity(&open), before, "{label}");
+        let mut names: Vec<_> = fs::read_dir(state.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        let mut expected = vec![OsString::from(RECEIPT)];
+        match label {
+            "symlink" => expected.push("target".into()),
+            "hardlink" => expected.push("alias".into()),
+            _ => {}
+        }
+        expected.sort();
+        assert_eq!(names, expected, "{label}");
+    }
 }

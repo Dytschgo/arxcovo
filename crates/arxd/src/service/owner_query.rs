@@ -5,7 +5,7 @@ use super::layout::{Error, Platform};
 pub const DROPIN_PATH: &str = "/etc/systemd/system/arxd.service.d/50-arxcovo-standard-rights.conf";
 pub const SYSTEMD_QUERY: &[&str] = &[
     "show",
-    "--property=LoadState,ActiveState,FragmentPath,DropInPaths",
+    "--property=LoadState,ActiveState,Result,InvocationID,FragmentPath,DropInPaths",
     "arxd.service",
 ];
 pub const UNIT_PATH: &str = "/etc/systemd/system/arxd.service";
@@ -96,9 +96,15 @@ impl Query {
             )
         )
     }
+    /// A Linux unit whose last activation did not settle cleanly: systemd
+    /// reports `ActiveState=failed`, or `inactive` with `Result` other than
+    /// `success` (folded into [`State::Failed`] by [`systemd`]).
+    fn unsettled(self, platform: Platform) -> bool {
+        platform == Platform::Linux && self == Self::Ours(State::Failed)
+    }
     /// # Errors
     ///
-    /// Returns [`Error::Foreign`] when a foreign unit or artifact is present, [`Error::Layout`] on Windows, [`Error::Active`] or [`Error::NotInstalled`] when the expectation fails, or [`Error::Manager`] when the state is unknown or unload is refused.
+    /// Returns [`Error::Foreign`] when a foreign unit or artifact is present, [`Error::Layout`] on Windows, [`Error::Active`] or [`Error::NotInstalled`] when the expectation fails, or [`Error::Manager`] when the state is unknown, a Linux unit failed or did not settle with `Result=success`, or unload is refused.
     pub fn expect(
         self,
         expectation: Expect,
@@ -111,6 +117,9 @@ impl Query {
         }
         match expectation {
             Expect::Installable if self.active(platform) => Err(Error::Active),
+            Expect::Installable | Expect::Unloaded if self.unsettled(platform) => {
+                Err(Error::Manager)
+            }
             Expect::Installed
                 if primary != Artifact::Identical
                     || (platform == Platform::Linux && self == Self::Absent) =>
@@ -166,60 +175,139 @@ impl Query {
         }
     }
 }
+/// One bounded `systemctl show` observation of `arxd.service`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unit {
+    /// The unit state. `ActiveState=inactive` with any `Result` other than
+    /// `success` is [`State::Failed`]: the stop did not settle cleanly.
+    pub query: Query,
+    /// `Result=success`.
+    pub succeeded: bool,
+    /// A non-empty `InvocationID`. systemd discards it, and resets `Result`,
+    /// when it unloads the unit or on `reset-failed`, so neither field is
+    /// evidence of a completed post-stop on its own (ADR 0101).
+    pub invocation: Option<[u8; 16]>,
+}
+impl Unit {
+    const UNKNOWN: Self = Self {
+        query: Query::Unknown,
+        succeeded: false,
+        invocation: None,
+    };
+    /// `ActiveState=inactive` and `Result=success`, for our unit or for a
+    /// unit that is not found.
+    #[must_use]
+    pub fn settled(self) -> bool {
+        self.succeeded && matches!(self.query, Query::Absent | Query::Ours(State::Stopped))
+    }
+}
+/// A `Result` token as systemd prints it: lowercase words joined by `-`.
+fn result_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 32
+        && value
+            .split('-')
+            .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase()))
+}
+/// A non-empty `InvocationID`: 32 lowercase hex digits, not all zero.
+fn invocation_id(value: &str) -> Option<[u8; 16]> {
+    if value.len() != 32
+        || !value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let mut id = [0; 16];
+    hex::decode_to_slice(value, &mut id).ok()?;
+    (id != [0; 16]).then_some(id)
+}
 /// Every property occurs exactly once. Raw bytes never escape this parser.
 #[must_use]
 pub fn systemd(success: bool, stdout: &[u8]) -> Query {
+    systemd_unit(success, stdout).query
+}
+/// [`systemd`] with the post-stop fields. Anything outside the reviewed
+/// vocabulary is [`Query::Unknown`].
+#[must_use]
+pub fn systemd_unit(success: bool, stdout: &[u8]) -> Unit {
     if !success || stdout.len() > 4096 {
-        return Query::Unknown;
+        return Unit::UNKNOWN;
     }
     let Ok(text) = std::str::from_utf8(stdout) else {
-        return Query::Unknown;
+        return Unit::UNKNOWN;
     };
-    let mut fields = [None; 4];
+    let mut fields = [None; 6];
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
-            return Query::Unknown;
+            return Unit::UNKNOWN;
         };
         let index = match key {
             "LoadState" => 0,
             "ActiveState" => 1,
-            "FragmentPath" => 2,
-            "DropInPaths" => 3,
-            _ => return Query::Unknown,
+            "Result" => 2,
+            "InvocationID" => 3,
+            "FragmentPath" => 4,
+            "DropInPaths" => 5,
+            _ => return Unit::UNKNOWN,
         };
         if fields[index].replace(value).is_some() {
-            return Query::Unknown;
+            return Unit::UNKNOWN;
         }
     }
-    let [Some(load), Some(active), Some(fragment), Some(dropin)] = fields else {
-        return Query::Unknown;
+    let [
+        Some(load),
+        Some(active),
+        Some(result),
+        Some(invocation),
+        Some(fragment),
+        Some(dropin),
+    ] = fields
+    else {
+        return Unit::UNKNOWN;
+    };
+    if !result_token(result) {
+        return Unit::UNKNOWN;
+    }
+    let succeeded = result == "success";
+    let invocation = if invocation.is_empty() {
+        None
+    } else {
+        match invocation_id(invocation) {
+            Some(id) => Some(id),
+            None => return Unit::UNKNOWN,
+        }
     };
     let state = match active {
         "active" => State::Running,
         "reloading" => State::Reloading,
         "activating" => State::Starting,
         "deactivating" => State::Stopping,
-        "inactive" => State::Stopped,
-        "failed" => State::Failed,
-        _ => return Query::Unknown,
+        "inactive" if succeeded => State::Stopped,
+        "inactive" | "failed" => State::Failed,
+        _ => return Unit::UNKNOWN,
     };
-    if load == "masked" {
-        return Query::Foreign;
-    }
-    if !matches!(load, "loaded" | "not-found") {
-        return Query::Unknown;
-    }
-    if (!fragment.is_empty() && fragment != UNIT_PATH)
+    let query = if load == "masked" {
+        Query::Foreign
+    } else if !matches!(load, "loaded" | "not-found") {
+        Query::Unknown
+    } else if (!fragment.is_empty() && fragment != UNIT_PATH)
         || (!dropin.is_empty() && dropin != DROPIN_PATH)
     {
-        return Query::Foreign;
-    }
-    match load {
-        "not-found" if fragment.is_empty() && dropin.is_empty() && state == State::Stopped => {
-            Query::Absent
+        Query::Foreign
+    } else {
+        match load {
+            "not-found" if fragment.is_empty() && dropin.is_empty() && state == State::Stopped => {
+                Query::Absent
+            }
+            "loaded" if fragment == UNIT_PATH => Query::Ours(state),
+            _ => Query::Unknown,
         }
-        "loaded" if fragment == UNIT_PATH => Query::Ours(state),
-        _ => Query::Unknown,
+    };
+    Unit {
+        query,
+        succeeded,
+        invocation,
     }
 }
 /// Fixed launchd label of the arxd system daemon.
@@ -445,11 +533,22 @@ fn top_level_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn output(load: &str, state: &str, path: &str, dropin: &str) -> Vec<u8> {
+    const INVOCATION: &str = "0123456789abcdef0123456789abcdef";
+    fn show(
+        load: &str,
+        state: &str,
+        result: &str,
+        invocation: &str,
+        path: &str,
+        dropin: &str,
+    ) -> Vec<u8> {
         format!(
-            "LoadState={load}\nActiveState={state}\nFragmentPath={path}\nDropInPaths={dropin}\n"
+            "LoadState={load}\nActiveState={state}\nResult={result}\nInvocationID={invocation}\nFragmentPath={path}\nDropInPaths={dropin}\n"
         )
         .into_bytes()
+    }
+    fn output(load: &str, state: &str, path: &str, dropin: &str) -> Vec<u8> {
+        show(load, state, "success", "", path, dropin)
     }
     #[test]
     fn bounded_queries_reject_ambiguous_or_foreign_output() {
@@ -457,9 +556,12 @@ mod tests {
         let good = output("loaded", "inactive", unit, DROPIN_PATH);
         assert_eq!(systemd(true, &good), Query::Ours(State::Stopped));
         assert_eq!(systemd(false, &good), Query::Unknown);
+        assert_eq!(systemd_unit(false, &good), Unit::UNKNOWN);
         for field in [
             "LoadState=loaded\n",
             "ActiveState=inactive\n",
+            "Result=success\n",
+            "InvocationID=\n",
             "FragmentPath=\n",
             "DropInPaths=\n",
         ] {
@@ -469,6 +571,25 @@ mod tests {
         }
         for bytes in [vec![b'x'; 4097], vec![255], b"LoadState=loaded\n".to_vec()] {
             assert_eq!(systemd(true, &bytes), Query::Unknown);
+        }
+        // The previous four-field shape now lacks Result and InvocationID.
+        assert_eq!(
+            systemd(
+                true,
+                format!(
+                    "LoadState=loaded\nActiveState=inactive\nFragmentPath={unit}\nDropInPaths=\n"
+                )
+                .as_bytes()
+            ),
+            Query::Unknown
+        );
+        for missing in ["Result=success\n", "InvocationID=\n"] {
+            let text = String::from_utf8(good.clone()).unwrap();
+            assert_eq!(
+                systemd(true, text.replacen(missing, "", 1).as_bytes()),
+                Query::Unknown,
+                "{missing:?}"
+            );
         }
         for (load, state, path, dropin, want) in [
             ("not-found", "inactive", "", "", Query::Absent),
@@ -503,6 +624,125 @@ mod tests {
         ] {
             assert_eq!(systemd(true, &output(load, state, path, dropin)), want);
         }
+    }
+
+    #[test]
+    fn failed_or_unsuccessful_result_never_proves_a_clean_stop() {
+        let unit = UNIT_PATH;
+        for (state, result) in [
+            ("failed", "exit-code"),
+            ("failed", "signal"),
+            ("failed", "timeout"),
+            ("failed", "core-dump"),
+            ("failed", "success"),
+            ("inactive", "exit-code"),
+            ("inactive", "signal"),
+            ("inactive", "timeout"),
+            ("inactive", "start-limit-hit"),
+            ("inactive", "oom-kill"),
+        ] {
+            let observed = systemd_unit(true, &show("loaded", state, result, "", unit, ""));
+            assert_eq!(
+                observed.query,
+                Query::Ours(State::Failed),
+                "{state} {result}"
+            );
+            assert!(!observed.settled(), "{state} {result}");
+            assert_eq!(observed.succeeded, result == "success");
+            for expectation in [Expect::Unloaded, Expect::Installable] {
+                assert_eq!(
+                    observed
+                        .query
+                        .expect(expectation, Artifact::Identical, Platform::Linux),
+                    Err(Error::Manager),
+                    "{state} {result}"
+                );
+            }
+            assert_eq!(
+                observed.query.linux_status(Artifact::Identical),
+                Ok(Status::Failed)
+            );
+            // A not-found unit that did not settle is never absence.
+            assert_eq!(
+                systemd(true, &show("not-found", state, result, "", "", "")),
+                Query::Unknown
+            );
+        }
+        let clean = systemd_unit(true, &show("loaded", "inactive", "success", "", unit, ""));
+        assert_eq!(clean.query, Query::Ours(State::Stopped));
+        assert!(clean.settled() && clean.invocation.is_none());
+        assert_eq!(
+            clean
+                .query
+                .expect(Expect::Unloaded, Artifact::Identical, Platform::Linux),
+            Ok(())
+        );
+        let absent = systemd_unit(true, &show("not-found", "inactive", "success", "", "", ""));
+        assert_eq!(absent.query, Query::Absent);
+        assert!(absent.settled());
+        // Running units keep their state regardless of the previous Result.
+        assert_eq!(
+            systemd(
+                true,
+                &show("loaded", "active", "exit-code", INVOCATION, unit, "")
+            ),
+            Query::Ours(State::Running)
+        );
+        assert!(
+            !systemd_unit(
+                true,
+                &show("loaded", "active", "success", INVOCATION, unit, "")
+            )
+            .settled()
+        );
+    }
+
+    #[test]
+    fn result_and_invocation_fields_are_strict() {
+        let unit = UNIT_PATH;
+        let with = |result: &str, invocation: &str| {
+            systemd_unit(
+                true,
+                &show("loaded", "inactive", result, invocation, unit, ""),
+            )
+        };
+        let current = with("success", INVOCATION);
+        assert_eq!(current.query, Query::Ours(State::Stopped));
+        assert_eq!(
+            current.invocation.map(hex::encode).as_deref(),
+            Some(INVOCATION)
+        );
+        for result in [
+            "",
+            "Success",
+            "success ",
+            " success",
+            "exit_code",
+            "-",
+            "a--b",
+            "x1",
+        ] {
+            assert_eq!(with(result, ""), Unit::UNKNOWN, "{result:?}");
+        }
+        assert_eq!(with(&"a".repeat(33), ""), Unit::UNKNOWN);
+        for invocation in [
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+            "00000000000000000000000000000000",
+            "01234567-89ab-cdef-0123-456789abcdef",
+            " 0123456789abcdef0123456789abcdef",
+        ] {
+            assert_eq!(with("success", invocation), Unit::UNKNOWN, "{invocation:?}");
+        }
+        assert_eq!(
+            SYSTEMD_QUERY,
+            [
+                "show",
+                "--property=LoadState,ActiveState,Result,InvocationID,FragmentPath,DropInPaths",
+                "arxd.service"
+            ]
+        );
     }
 
     #[test]
@@ -544,14 +784,22 @@ mod tests {
                 Err(Error::Manager)
             );
         }
-        for query in [
-            Query::Absent,
-            Query::Ours(State::Stopped),
-            Query::Ours(State::Failed),
-        ] {
+        for query in [Query::Absent, Query::Ours(State::Stopped)] {
             assert_eq!(
                 query.expect(Expect::Installable, Artifact::Identical, Platform::Linux),
                 Ok(())
+            );
+        }
+        // A failed or unsuccessfully settled Linux unit is neither installable
+        // over nor proof of a clean stop.
+        for expectation in [Expect::Installable, Expect::Unloaded] {
+            assert_eq!(
+                Query::Ours(State::Failed).expect(
+                    expectation,
+                    Artifact::Identical,
+                    Platform::Linux
+                ),
+                Err(Error::Manager)
             );
         }
         for expectation in [
@@ -1126,18 +1374,18 @@ mod launchd_profile_tests {
                 );
                 assert_eq!(q.gate(Gate::Loaded, a), Ok(true));
                 assert_eq!(q.gate(Gate::NotLoaded, a), Ok(false));
-                let inactive = matches!(state, State::Stopped | State::Failed);
+                let stopped = state == State::Stopped;
                 assert_eq!(
                     q.expect(Expect::Installable, a, Platform::Linux),
-                    if inactive { Ok(()) } else { Err(Error::Active) }
+                    match state {
+                        State::Stopped => Ok(()),
+                        State::Failed => Err(Error::Manager),
+                        _ => Err(Error::Active),
+                    }
                 );
                 assert_eq!(
                     q.expect(Expect::Unloaded, a, Platform::Linux),
-                    if inactive {
-                        Ok(())
-                    } else {
-                        Err(Error::Manager)
-                    }
+                    if stopped { Ok(()) } else { Err(Error::Manager) }
                 );
             }
         }

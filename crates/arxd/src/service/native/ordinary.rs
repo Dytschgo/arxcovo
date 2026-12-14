@@ -1,11 +1,21 @@
 //! The only public name is arxd.sock. Bind inside an activation-private directory
 //! first, so a kill cannot strand a public name without an inode witness.
 //! Only the manager's post-stop process retires this witness.
+//!
+//! Both ends also keep the activation-bound post-stop receipt (ADR 0101):
+//! `service run` publishes it `open` before its first cleanable effect, and
+//! the post-stop completes it `done` as its last step.
 #![forbid(unsafe_code)]
 
 use super::{Layout, Observed, Policy, checked, endpoint_guard};
-use crate::service::{ExitCode, config::Rights, owner_unix, unix::bootstrap};
-use anyhow::{Result, ensure};
+use crate::service::{
+    ExitCode,
+    config::Rights,
+    owner_unix,
+    post_stop_receipt::{self as receipt, Activation},
+    unix::bootstrap,
+};
+use anyhow::{Context, Result, ensure};
 use rustix::{
     fs::{self, AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags},
     io::Errno,
@@ -56,6 +66,25 @@ fn activation(parent: &File, name: &str) -> Result<Option<File>> {
     Ok(Some(dir))
 }
 
+/// The held private state root that keeps the post-stop receipt.
+fn state_root(layout: &Layout) -> Result<Observed> {
+    Ok(checked(
+        layout.state(),
+        true,
+        Policy::PrivateDirectory,
+        false,
+    )?)
+}
+
+/// `service run`: after the entry and bootstrap checks and before the first
+/// cleanable effect, durably record this activation. A failure refuses
+/// startup; a start refused earlier had no cleanable effect.
+pub(in crate::service) fn open_activation() -> Result<()> {
+    let layout = Layout::system()?;
+    let state = state_root(&layout)?;
+    receipt::linux::open_in(&state.file, &receipt::linux::current()?)
+}
+
 pub(crate) fn publish(uid: u32) -> Result<(UnixListener, File)> {
     ensure!(uid != u32::MAX, "invalid socket owner");
     let layout = Layout::system()?;
@@ -101,6 +130,8 @@ trait StopManager {
     fn inventory(&self, layout: &Layout) -> Result<Rights>;
     fn profile(&self) -> Result<bootstrap::LiveProfile>;
     fn endpoint(&self, layout: &Layout) -> Result<(Observed, String)>;
+    /// The held state root, this host boot and this binary's generation.
+    fn receipts(&self, layout: &Layout) -> Result<(Observed, [u8; 16], [u8; 32])>;
 }
 
 struct System;
@@ -133,6 +164,14 @@ impl StopManager for System {
 
     fn endpoint(&self, layout: &Layout) -> Result<(Observed, String)> {
         Ok((endpoint_guard(layout)?, std::env::var("INVOCATION_ID")?))
+    }
+
+    fn receipts(&self, layout: &Layout) -> Result<(Observed, [u8; 16], [u8; 32])> {
+        Ok((
+            state_root(layout)?,
+            receipt::linux::current_boot()?,
+            receipt::linux::running_generation()?,
+        ))
     }
 }
 
@@ -178,6 +217,15 @@ fn manager_cleanup(manager: &impl StopManager) -> Result<ExitCode> {
     }
     let (parent, invocation) = manager.endpoint(&layout)?;
     cleanup_in(&parent.file, &invocation)?;
+    // Last step: only a completed cleanup of this very activation, in this
+    // boot and by this generation, may vouch for itself.
+    let (state, boot, generation) = manager.receipts(&layout)?;
+    let own = Activation {
+        boot,
+        invocation: receipt::id(&invocation).context("manager activation")?,
+        generation,
+    };
+    receipt::linux::complete_in(&state.file, &own)?;
     Ok(ExitCode::Clean)
 }
 
@@ -192,6 +240,10 @@ pub(in crate::service) struct StopFixture {
     pub(in crate::service) invocation: String,
     pub(in crate::service) inventory: Vec<u8>,
     pub(in crate::service) profile: bootstrap::LiveProfile,
+    /// The private state root holding the post-stop receipt.
+    pub(in crate::service) state: File,
+    pub(in crate::service) boot: [u8; 16],
+    pub(in crate::service) generation: [u8; 32],
 }
 
 #[cfg(test)]
@@ -236,6 +288,14 @@ impl StopManager for StopFixture {
         Ok((
             Self::observed(self.parent.try_clone()?)?,
             self.invocation.clone(),
+        ))
+    }
+
+    fn receipts(&self, _: &Layout) -> Result<(Observed, [u8; 16], [u8; 32])> {
+        Ok((
+            Self::observed(self.state.try_clone()?)?,
+            self.boot,
+            self.generation,
         ))
     }
 }
