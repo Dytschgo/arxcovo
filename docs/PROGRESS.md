@@ -1,3 +1,39 @@
+## Docs Batch 69 — main `943f792b0` (2026-12-14)
+
+**The atomic D2-2 release switch (PR B2, [#989](https://github.com/Dytschgo/arxcovo/pull/989)) is merged. `main` is now at `d2-2` / `0x1c1`. This is a code and hosted-CI result only: nothing was installed on a real Linux host, and the production `TEST` launch gate stays closed.** Last merged PR: [#989](https://github.com/Dytschgo/arxcovo/pull/989) (`943f792b0c69744280364bf874119e778c5eb17b`, tree `2749d7b4c265f5377ccb5dc47eb851d38d5d6d9d`), the same tree as its final head `0c07939d406ffa4e14d066c56429939bb95623a1`. The shared auto-continue retry cap stays at **1 of 3 used**, with 2 retries left, and D2-3 frozen-commit qualification keeps its separate 2-run allowance. Installed Linux service paths, `systemd-sysusers`, live PID 1, lookup and agreement, live Proof 3 at `d2-2`, Sentinel installed-service paths, KVM and LH-07/08 remain **unverified on real hardware**.
+
+### D2-2 PR B2: atomic release switch
+
+[#989](https://github.com/Dytschgo/arxcovo/pull/989) merged at fix 2 of 3. Claude `claude-opus-5-5` high (`claudeAgent`, normal speed) built it and made both fixes.
+
+- Activates `d2-2` / `0x1c1` together across `arx-entry`, `arxd`, `arx-lookup`, the [packaged units and drop-in](../packaging/linux) and the [`tools/ci/entry_proof`](../tools/ci/entry_proof) pins. The build broker keeps `0xc1`.
+- [`run_installed`](../crates/arxd/src/service/unix.rs) runs `verify_running_arxd` while still single-threaded, before it reads config, clones the worker, writes a receipt or enters Tokio.
+- Inside `arxd.service`, the live [`arx-lookup`](../crates/arx-lookup/src/main.rs) owner agreement is enforced, and a legacy UID-only owner is refused. CLI owner binding (3A and S1) stays native. Linux Start still runs `start` before `enable`.
+- [`owner_cli`](../crates/arxd/src/service/owner_cli.rs), [`owner_plan`](../crates/arxd/src/service/owner_plan.rs) and [`owner_unix`](../crates/arxd/src/service/owner_unix.rs) check through PID 1 that `arx-lookup.service` has the expected loaded fragment and no drop-ins across Install, Start, Stop and Uninstall (`ExpectLookup` / `ExpectLookupInstalled`). `lookup_settled` fails closed on `State::Failed`.
+- Integrates the lookup with the post-stop receipt: Uninstall stops and removes the lookup only after the post-stop proof, then reloads and retires the receipt. Updates [`host-onboarding.md`](host-onboarding.md).
+
+Astra high (`gpt-6.3-astra`) failed [R1](https://github.com/Dytschgo/arxcovo/pull/989#issuecomment-7704648554) (release verification ran after worker threads, a UID-only owner could reach READY, and PID 1's lookup unit was not checked) and [R2](https://github.com/Dytschgo/arxcovo/pull/989#issuecomment-7705988173) (Start could activate a foreign lookup, and Uninstall accepted a failed one as stopped), then passed [R3](https://github.com/Dytschgo/arxcovo/pull/989#issuecomment-7707183061). Neon high (`gemini-4-neon`) passed [R1](https://github.com/Dytschgo/arxcovo/pull/989#issuecomment-7704667422), failed [R2](https://github.com/Dytschgo/arxcovo/pull/989#issuecomment-7706078166) and passed [R3](https://github.com/Dytschgo/arxcovo/pull/989#issuecomment-7707235194), with `agent-review` status `61544387058`.
+
+On `0c07939d4`, the four required checks (`verify` on all three platforms and `agent-review`) were green, as were `ratchet`, `authority fence (ubuntu-latest)`, `contract`, the `rust` jobs on Ubuntu, Windows and macOS, and `ui` on all three platforms. `ratchet` read `unsafe_blocks: 795 -> 795`, `clippy_pedantic_warnings: 7 -> 7`, `rust_files_over_2000_lines: 0 -> 0` and `known_issue_weight: 72 -> 72`. The [hosted Ubuntu job](https://github.com/Dytschgo/arxcovo/actions/runs/49342180544/job/151840200749) ran 4,188 tests, all passed, with 46 skipped. The non-required [`native-evidence`](https://github.com/Dytschgo/arxcovo/actions/runs/49342180532/job/151840199654) job failed at its 180 s cold-build deadline.
+
+Known follow-up: the dispatch-only [Proof 3 live harness](../tools/ci/entry_proof/live.py) boots the packaged unit without `arx-lookup`, its account or `release.sha256`, so at `d2-2` that unit cannot reach READY. Running it live needs a D2-3 harness that stages the matched release set.
+
+### CI time and main runs
+
+`ci-time-budget` is advisory, not required. It was red on #989's final head, citing attempt 1 of the [main run after the #988 merge](https://github.com/Dytschgo/arxcovo/actions/runs/49320717225) (1,090 s wall, not green). Attempt 2 of that run succeeded. The [main run after the #987 merge](https://github.com/Dytschgo/arxcovo/actions/runs/49314157889), unfinished at Batch 68, ended in failure on attempt 2: the hosted macOS `ui` job got no runner, so the `verify` jobs failed. The [main run after the #989 merge](https://github.com/Dytschgo/arxcovo/actions/runs/49345379450) had not finished when this batch was written.
+
+### Remaining path
+
+This follows Astra's read-only design review of the PR C blueprint, which found no owner decision to take.
+
+1. **C1:** dormant M1 packaging under the unreleased `d2-2`: Stage v3, the canonical `launch_closure`, a typed deployment tuple, and revised M1 cgroup leaf custody that keeps `actor` and `actor/process` root-controlled and delegates only to the workload. Adds `Delegate=cpu cpuset memory pids` with its unit pins. The target is no new `unsafe`.
+2. **C2:** main-thread controller, `launch.sock`, B1 and Role 4 bodies, `exec_monitor`, and the standalone exit-7 Proof 3.
+3. **C3:** full `(c)` peer authentication, the A transport and provisional P2 publication.
+4. **C4:** A through use (`InstalledIssuer::child`).
+5. **C5:** `issuer-ready`.
+
+Then **D** (the standalone Step 3c-2 B2 service witness, with independent authoritative review and cross-family security review) → qualification harness staging → **D2-3** (one frozen commit, its separate 2-run allowance, 7 checks) → Step 3d → Step 3e → Steps 4 and 5 → Step 6, the v5 package and Sentinel Path A hold (`systemd`, `systemd-libs`, `filesystem`), with the LH-07/LH-08 first boot on Sentinel.
+
 ## Docs Batch 68 — main `848fa77b2` (2026-12-14)
 
 **All D2-2 pre-switch preparation is merged: slices P1–P3, B0, B1, 1b and 1c, and the ADR 0101 amendments [#979](https://github.com/Dytschgo/arxcovo/pull/979), [#982](https://github.com/Dytschgo/arxcovo/pull/982), [#986](https://github.com/Dytschgo/arxcovo/pull/986) and [#987](https://github.com/Dytschgo/arxcovo/pull/987). The code is still at `d2-1` / `0xc1`. The atomic D2-2 release switch (PR B2) is in flight on Claude Opus 5.5 high and had no PR number when this batch was written.** Last merged PR: [#987](https://github.com/Dytschgo/arxcovo/pull/987) (`848fa77b2c14597ef96a1a6999b87a01ec7d0d6d`, tree `715324fef`). The shared auto-continue retry cap stays at **1 of 3 used**, with 2 retries left, and D2-3 frozen-commit qualification keeps its separate 2-run allowance. Installed Linux host paths, KVM, Sentinel installed-service paths, live Proof 2 and Proof 3 on these new heads, and LH-07/08 remain **unverified on real hardware**.
