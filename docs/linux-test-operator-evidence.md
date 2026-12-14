@@ -9,7 +9,7 @@ as `unknown`. Only a pass satisfies a required check.
 
 ## What still blocks the run
 
-Gate status in this section is as of `main` at `c108ea0c2`.
+Gate status in this section is as of `main` at `94f1b94a9`.
 
 - The packaged D2-1 service can report ordinary readiness with TEST closed.
   D2-2 and D2-3 remain pending.
@@ -24,23 +24,24 @@ Gate status in this section is as of `main` at `c108ea0c2`.
   accounts under software emulation and gives no installed or hardware credit.
   Ordinary Ubuntu and Sentinel logins cannot qualify the guest identity.
 - [Proof 3 (ELF entry)](adr/0101-limited-root-service-handshake.md#owner-decision-2026-12-13-d2-2-proof-3-entry-grounding-a1-and-b1)
-  is in progress. The ADR amendment
-  ([#956](https://github.com/Dytschgo/arxcovo/pull/956)), PR 1, the
+  **passed** live in
+  [run 49216041544](https://github.com/Dytschgo/arxcovo/actions/runs/49216041544/job/151406622887)
+  on `94f1b94a9` (`elapsed_ms=437880`). It rests on the ADR amendment
+  ([#956](https://github.com/Dytschgo/arxcovo/pull/956)), the
   [`verify_entry` verifier](../tools/ci/entry_verify/README.md)
-  ([#957](https://github.com/Dytschgo/arxcovo/pull/957)), and PR 2
-  ([#964](https://github.com/Dytschgo/arxcovo/pull/964), `139a2336a`: entry
-  validator, minimal static B1 attestor PIE and static build wiring) are merged.
-  The release `arxd` entry audit passed in
-  [run 49196146168](https://github.com/Dytschgo/arxcovo/actions/runs/49196146168)
-  on `139a2336a`. It is a static image check and leaves installed Linux host
-  paths **unverified on real hardware**. PR 3 (lifecycle harness,
-  [#970](https://github.com/Dytschgo/arxcovo/pull/970)) is in flight, and the
-  live Proof 3 run is pending. PRs 1 and 2 alone do not pass proof 3.
+  ([#957](https://github.com/Dytschgo/arxcovo/pull/957)), the entry validator
+  and static B1 attestor PIE
+  ([#964](https://github.com/Dytschgo/arxcovo/pull/964)), the
+  [lifecycle harness](../tools/ci/entry_proof/README.md)
+  ([#970](https://github.com/Dytschgo/arxcovo/pull/970)) and the sd-bus `BEGIN`
+  fix ([#973](https://github.com/Dytschgo/arxcovo/pull/973)). It ran the pinned
+  `systemd 259.5` guest under software emulation, so installed Linux host paths
+  stay **unverified on real hardware**.
 - Keep the [implementation order](adr/0100-linux-test-v1-composition-and-userspace-producers.md#steps-and-acceptance)
   of 3c-1 → 3c-2 and 3c-3 in parallel → 3d → 3e → Step 4 → Step 5 whole-path
   review → Step 6 packaging. Steps 3c-1 and 3c-3 are merged, the latter with a
   [recorded deferral](linux-test-step5-checklist.md#2-pre-entry-gate-matrix-status-at-3473f9958).
-  Proof 3 and D2-2 gate Step 3c-2 (B2), which gates 3d, which gates 3e. B2
+  D2-2 gates Step 3c-2 (B2), which gates 3d, which gates 3e. B2
   requires separate product and security reviews.
 - The [Step 5 whole-path review checklist](linux-test-step5-checklist.md) is the
   gate before Step 6, whose package carries LH-07 and LH-08. Step 5 is not ready

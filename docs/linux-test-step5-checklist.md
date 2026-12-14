@@ -40,9 +40,9 @@ Open Step 5 only when every row is `Done` at one frozen commit.
 | --- | --- | --- | --- |
 | Proof 1: static SQLite | Done for build, loader and library tests | [Workflow](../.github/workflows/linux-static-sqlite.yml), latest main pass [run 48984174571](https://github.com/Dytschgo/arxcovo/actions/runs/48984174571) on `1b81d9e79` | The workflow is path-filtered. Dispatch it at the review commit. Privileged entry is not covered. |
 | Proof 2: paired NSS | Done | Live pass [run 49157954839](https://github.com/Dytschgo/arxcovo/actions/runs/49157954839) on `d25ada404` | Nothing for the gate. It used synthetic accounts under software emulation and gives no installed or hardware credit. |
-| Proof 3: ELF entry | Partial | ADR amendment [#956](https://github.com/Dytschgo/arxcovo/pull/956). PR 1, `verify_entry`, [#957](https://github.com/Dytschgo/arxcovo/pull/957). PR 2, entry validator, static B1 attestor PIE and static build wiring, [#964](https://github.com/Dytschgo/arxcovo/pull/964) (`139a2336a`, merged after `3473f9958`), with the three-gate `arxd` audit passing in [run 49196146168](https://github.com/Dytschgo/arxcovo/actions/runs/49196146168) | PR 3 (lifecycle harness on the pinned guest, [#970](https://github.com/Dytschgo/arxcovo/pull/970) in flight) and the live Proof 3 run. Installed paths are **unverified on real hardware** |
+| Proof 3: ELF entry | Done | ADR amendment [#956](https://github.com/Dytschgo/arxcovo/pull/956). PR 1, `verify_entry`, [#957](https://github.com/Dytschgo/arxcovo/pull/957). PR 2, entry validator, static B1 attestor PIE and static build wiring, [#964](https://github.com/Dytschgo/arxcovo/pull/964) (`139a2336a`, merged after `3473f9958`). PR 3, lifecycle harness, [#970](https://github.com/Dytschgo/arxcovo/pull/970), and the `BEGIN` fix [#973](https://github.com/Dytschgo/arxcovo/pull/973). Live pass [run 49216041544](https://github.com/Dytschgo/arxcovo/actions/runs/49216041544/job/151406622887) on `94f1b94a9`, `elapsed_ms=437880` | Nothing for the gate. It ran on the pinned guest under software emulation and gives no installed or hardware credit. Installed paths are **unverified on real hardware** |
 | D2-1 (`0xc1`) | Done | [#880](https://github.com/Dytschgo/arxcovo/pull/880). TEST closed | Nothing |
-| D2-2 (`0x1c1`) | Pending | `ORDINARY_MASK` is still [`0xc1`](../crates/arxd/src/service/unix/bootstrap.rs#L24). No `arxcovo-b1` image and no static lookup unit in `packaging/linux`. The `arxcovo-b1` crate from [#964](https://github.com/Dytschgo/arxcovo/pull/964) is not packaged | All three proofs, then `0x1c1`, both static PIEs, B1, B2, the static lookup unit, securebits validation and the seccomp filter |
+| D2-2 (`0x1c1`) | Pending | `ORDINARY_MASK` is still [`0xc1`](../crates/arxd/src/service/unix/bootstrap.rs#L24). No `arxcovo-b1` image and no static lookup unit in `packaging/linux`. The `arxcovo-b1` crate from [#964](https://github.com/Dytschgo/arxcovo/pull/964) is not packaged | The three proofs have passing runs. Still needed: `0x1c1`, both static PIEs, B1, B2, the static lookup unit, securebits validation and the seccomp filter |
 | D2-3 | Pending | [ADR 0101](adr/0101-limited-root-service-handshake.md#owner-decision-2026-12-12-d2-2-packaging-option-a) keeps TEST closed until B1 and all D2-3 checks pass, but does not list those checks | Record the D2-3 check list and its evidence before Step 5 opens |
 | Step 3c-1 | Done, with three open P3 items | [#873](https://github.com/Dytschgo/arxcovo/pull/873) | Section 3 |
 | Step 3c-3 | Merged with a deferral | [#875](https://github.com/Dytschgo/arxcovo/pull/875) (V23, journal, offline settlement), recovery tests [#892](https://github.com/Dytschgo/arxcovo/pull/892) | #875 deferred production reservation and installed-create transactions 1 and 2. Show where each landed. |
@@ -94,8 +94,11 @@ commit or a missed reconciliation blocks Step 5.
 
 - [ ] Run the [authority-fence suite](../tools/ci/authority-fence) on Linux x86-64:
   `python3 -I -B -m unittest discover -s tools/ci/authority-fence -p 'test_*.py'`.
-  CI runs this suite in the Windows job only, so its Linux-only compiler probes do not
-  execute in hosted CI. Record their executed result separately.
+  The hosted-CI gap for its Linux-only compiler probes is **closed**:
+  [#972](https://github.com/Dytschgo/arxcovo/pull/972) (`0b9801dfe`) added the
+  `authority fence (ubuntu-latest)` job, which passed in 4m 15s
+  ([job 151380913480](https://github.com/Dytschgo/arxcovo/actions/runs/49208024858/job/151380913480)).
+  Record that job's result at the review commit.
 - [ ] Pass the Windows [compile-fail gate](../tools/ci/authority-fence/check.py)
   (`check.py`) in CI at the review commit.
 - [ ] Confirm the 3c-2 probes and the masked caller census from
