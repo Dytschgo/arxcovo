@@ -1471,6 +1471,21 @@ mod tests {
         assert!(set_job_limits(file.as_handle(), JobLimits::Extended(&limits)).is_err());
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn unnamed_jobs_accept_a_hard_cpu_cap_and_other_handles_refuse_it() {
+        use windows_sys::Win32::System::JobObjects as jobs;
+
+        let info = jobs::JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+            ControlFlags: jobs::JOB_OBJECT_CPU_RATE_CONTROL_ENABLE
+                | jobs::JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            Anonymous: jobs::JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 { CpuRate: 2_500 },
+        };
+        set_job_limits(unnamed_job().unwrap().as_handle(), JobLimits::Cpu(&info)).unwrap();
+        let file = tempfile::tempfile().unwrap();
+        assert!(set_job_limits(file.as_handle(), JobLimits::Cpu(&info)).is_err());
+    }
+
     #[test]
     fn system_sid_round_trips_and_compares() {
         let sid = OwnedSid::parse("S-1-5-18").unwrap();

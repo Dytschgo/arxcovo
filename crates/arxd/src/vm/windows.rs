@@ -348,8 +348,16 @@ fn host_dns_servers() -> io::Result<Vec<std::net::IpAddr>> {
 fn dns_resolvers(buf: &[u64], valid_len: usize) -> io::Result<Vec<std::net::IpAddr>> {
     use std::mem::offset_of;
 
+    let out_of_bounds = || io::Error::other("DNS resolver node out of bounds");
+    // Fail closed here too: `byte` indexes `buf`, so the claimed length must
+    // cover the header and stay inside the physical slice.
+    if valid_len < size_of::<FixedInfoHeader>() || valid_len > size_of_val(buf) {
+        return Err(out_of_bounds());
+    }
     let base = buf.as_ptr() as usize;
-    let mut current = base + offset_of!(FixedInfoHeader, dns_server_list);
+    let mut current = base
+        .checked_add(offset_of!(FixedInfoHeader, dns_server_list))
+        .ok_or_else(out_of_bounds)?;
     let byte = |offset: usize| {
         let width = size_of::<u64>();
         buf[offset / width].to_ne_bytes()[offset % width]
@@ -366,7 +374,7 @@ fn dns_resolvers(buf: &[u64], valid_len: usize) -> io::Result<Vec<std::net::IpAd
             size_of::<IpAddrString>(),
             align_of::<IpAddrString>(),
         ) {
-            return Err(io::Error::other("DNS resolver node out of bounds"));
+            return Err(out_of_bounds());
         }
         let offset = current - base;
         let address: [u8; 16] =
@@ -1926,4 +1934,28 @@ fn dns_resolver_chain_reads_only_complete_aligned_records() {
     );
     let error = dns_resolvers(&buffer, length - 1).unwrap_err();
     assert_eq!(error.to_string(), "DNS resolver node out of bounds");
+}
+
+#[test]
+fn dns_resolver_lengths_outside_the_slice_or_header_fail_closed() {
+    use std::mem::offset_of;
+
+    let header = size_of::<FixedInfoHeader>();
+    let buffer = vec![0u64; header.div_ceil(size_of::<u64>())];
+    let physical = size_of_val(buffer.as_slice());
+    // A zeroed header is a valid, empty chain at its exact physical length.
+    assert!(dns_resolvers(&buffer, physical).unwrap().is_empty());
+    let short = &buffer[..offset_of!(FixedInfoHeader, dns_server_list) / size_of::<u64>()];
+    for (slice, length) in [
+        (buffer.as_slice(), physical + 1),
+        (buffer.as_slice(), usize::MAX),
+        (buffer.as_slice(), header - 1),
+        (short, size_of_val(short)),
+        (short, header),
+        (&[][..], 0),
+        (&[][..], header),
+    ] {
+        let error = dns_resolvers(slice, length).unwrap_err();
+        assert_eq!(error.to_string(), "DNS resolver node out of bounds");
+    }
 }
