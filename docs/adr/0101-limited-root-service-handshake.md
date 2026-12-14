@@ -28,7 +28,11 @@ rejected per-build single profiles, `FileDescriptorStoreMax >= 8`, keeping the s
 credential history row in D2-3, and versioned generation directories. Later on
 2026-12-14 the owner settled the
 [PR #985 P1/B2 security gate](#owner-decision-2026-12-14-pr-985-p1b2-security-gate-resolution):
-options 1A, 2A and 3A, rejecting 1B, 2B and 3B.
+options 1A, 2A and 3A, rejecting 1B, 2B and 3B. Then, also on 2026-12-14, the owner
+extended 3A to the CLI start preflight and ordered Linux `start` before `enable`
+([start preflight option S1](#owner-decision-2026-12-14-startpreflight-option-s1-and-start-before-enable)),
+rejecting start preflight option S2. These two labels are unrelated to the 2026-12-11
+capability options S1 and S2 above.
 
 ## Decision
 
@@ -559,9 +563,11 @@ and [ADR 0094](0094-installing-owner-execution-accounts.md) eligibility and exec
 
 *Amended 2026-12-14 for v1
 ([PR #985 gate](#owner-decision-2026-12-14-pr-985-p1b2-security-gate-resolution)):*
-only the owner binding write in standalone owner CLI `install` and `configure`, with
-its associated CLI validation, is exempt from this comparison (3A); `arxd.service` and
-CLI `Operation::StartPreflight` are not. Where `/etc/nsswitch.conf` names `systemd`,
+two standalone owner CLI flows are exempt from this comparison: the owner binding write
+in `install` and `configure`, with its associated CLI validation (3A), and
+`Operation::StartPreflight` under `service start`
+([start preflight option S1](#owner-decision-2026-12-14-startpreflight-option-s1-and-start-before-enable)).
+`arxd.service` is not exempt. Where `/etc/nsswitch.conf` names `systemd`,
 `arx-lookup` also queries the userdb multiplexer (2A). The steps and release rules
 below are read with 1A's custody boundary.
 
@@ -1382,7 +1388,8 @@ They are not evidence of an implementation.
 
 **3a. CLI lookups.** Settled by decision 3A. R1 passed the dormant P1 behavior, which
 keeps the every-call comparison, and failed a B2 advisory exception without an ADR
-change. Decision 3A is that change.
+change. Decision 3A is that change, later extended to the CLI start preflight by
+[start preflight option S1](#owner-decision-2026-12-14-startpreflight-option-s1-and-start-before-enable).
 
 **3b. Restart policy.** `arx-lookup.service` keeps `Restart=no` for v1: a fatal custody
 or credential change stops it and it stays stopped (fail closed). This is within this
@@ -1449,20 +1456,22 @@ implemented or qualified, and host behavior remains **unverified on real hardwar
 
 - This amends the
   [Live comparison](#owner-decision-2026-12-12-d2-2-account-lookup-option-a) every-call
-  rule for one flow only: the owner binding write in standalone owner CLI `install`
-  and `configure`, with its associated CLI validation (`from_linux_owner_request` and
+  rule for the owner binding write in standalone owner CLI `install` and `configure`,
+  with its associated CLI validation (`from_linux_owner_request` and
   `ServiceConfig::parse` in that flow). That flow runs in the interactive owner session
   before `arx-lookup.service` is installed or running. It reads and binds the owner
   account from `/etc/passwd` and `/etc/group` through static musl. No loading of host
   glibc NSS plugins is claimed, and no agreement is claimed for these calls.
-- CLI `Operation::StartPreflight`, which runs under `arxd service start`
-  (`Action::Start`), is **not** part of this exception. That independent start preflight
-  remains under the existing every-call live-comparison rule unless Dylan explicitly
-  extends 3A. If that path needs a separate exception during B2, it must return to the
-  owner.
+- *Extended later on 2026-12-14
+  ([start preflight option S1](#owner-decision-2026-12-14-startpreflight-option-s1-and-start-before-enable)):*
+  CLI `Operation::StartPreflight`, which runs under `arxd service start`
+  (`Action::Start`), is part of this exception too. The
+  [PR #986 R1 review](https://github.com/Dytschgo/arxcovo/pull/986#issuecomment-7699196227)
+  held that 3A alone did not cover it, so Dylan was asked and extended it explicitly.
 - `arxd.service` **always** enforces live `arx-lookup` agreement, at every start and
-  revalidation, before it opens any runtime surface or accepts requests. That is the
-  authoritative security boundary. A binding written by the CLI does not satisfy it.
+  revalidation, before it sends `READY=1`, opens any runtime surface or accepts requests.
+  That is the authoritative security boundary. A binding written by the CLI, or a passed
+  CLI start preflight, does not satisfy it.
 - `ExecStopPost` (`arxd service stop-cleanup`) stays lookup-free.
 - [Proof 2's](#paired-nss-proof) requirement that both decisions refuse at the comparison
   before effects is unchanged and unweakened. It already grants no installed `configure`
@@ -1474,6 +1483,61 @@ implemented or qualified, and host behavior remains **unverified on real hardwar
 security review and a Neon spec review. PR #985 Fix 1/3 requires an Astra R2 review
 confirming, item by item, that the implementation matches these exact decisions. These
 decisions are not a PASS for any code.
+
+##### Owner decision 2026-12-14 (StartPreflight, option S1 and start before enable)
+
+**Decision.** Dylan answered the pre-B2 `Operation::StartPreflight` question directly on
+2026-12-14, relayed by the babysitter. Dylan chose start preflight **option S1** with
+**`start` before `enable`**, and rejected start preflight option S2. These labels are
+unrelated to the [2026-12-11 capability options](#s1-capability-custody-for-the-b1-launch).
+This records the design only. Nothing here is implemented or qualified, and host behavior
+remains **unverified on real hardware**.
+
+**S1. CLI start preflight (extension of 3A, scoped v1 amendment).**
+
+- Standalone owner CLI `Operation::StartPreflight` (`arxd service start`,
+  `Action::Start`, reading the configuration through `ServiceConfig::parse_inventory`)
+  **also** reads the owner account from `/etc/passwd` and `/etc/group` through static
+  musl. No loading of host glibc NSS plugins and no agreement is claimed for this call.
+- The CLI gets no `arx-lookup` peer enrollment. 3B stays rejected.
+- The exception follows the CLI flow, not the function. `ServiceConfig::parse_inventory`
+  in `arxd.service`, and every other caller outside the two exempt CLI flows, keeps the
+  [live comparison](#owner-decision-2026-12-12-d2-2-account-lookup-option-a).
+- `arxd.service` (`Type=notify`) **still** enforces live `arx-lookup` agreement on every
+  start and revalidation, including the 2A `io.systemd.Multiplexer` Varlink cross-check
+  when `systemd` is in `/etc/nsswitch.conf`. It does so before it sends `READY=1`, opens
+  any runtime surface or accepts requests, and fails closed otherwise.
+
+**Linux start order: `start`, then `enable`.**
+
+- Linux `Action::Start` (`crates/arxd/src/service/owner_plan.rs`) runs
+  `systemctl start arxd.service` **before** `systemctl enable arxd.service`.
+- `arxd.service` is `Type=notify`, so a `start` that activates the unit blocks until
+  `READY=1`, which requires live agreement. If agreement fails, `start` fails, the plan
+  stops and `enable` does not run. This addresses the
+  [PR #986 R1](https://github.com/Dytschgo/arxcovo/pull/986#issuecomment-7699196227)
+  concern that daemon enforcement did not precede `enable`.
+- `start` on an already active unit does not restart it, so that call runs no new
+  agreement check; the `enable` after it rests on the unit's earlier `READY=1`.
+- A failed `start` does not disable the unit: an earlier enablement stays as it was. A
+  failed `enable` after a successful `start` reports the error and leaves the service
+  running. The plan adds no rollback.
+- This supersedes the Linux `Action::Start` order (`enable`, then `start`) in
+  [ADR 0014](0014-unix-owner-lifecycle-corrections.md), including its Linux start
+  transition and failure rows and its `enable`-before-`start` test assertion. The macOS
+  and Windows `Action::Start` behavior is unchanged.
+
+**B2 test requirement.** PR B2 must add tests for **both** the Linux plan order, `start`
+before `enable`, **and** the fail-closed path: when `start` fails, `enable` does not run.
+
+**Unchanged.** `ExecStopPost` (`arxd service stop-cleanup`) stays lookup-free.
+[Proof 2's](#paired-nss-proof) requirement that both decisions refuse at the comparison
+before effects is completely unchanged. Decisions 1A and 2A, restart note 3b, the
+[D2-3 check list](#d2-3-check-list-2026-12-14), the `0x1c1` capability mask and Sentinel
+Path A are untouched.
+
+**Gate.** This docs-only amendment requires an independent Astra security review and a
+Neon review. It is not a PASS for any code.
 
 ##### Owner decision 2026-12-11 (unit ABI, option A)
 
