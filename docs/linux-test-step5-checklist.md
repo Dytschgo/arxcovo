@@ -40,9 +40,9 @@ Open Step 5 only when every row is `Done` at one frozen commit.
 | --- | --- | --- | --- |
 | Proof 1: static SQLite | Done for build, loader and library tests | [Workflow](../.github/workflows/linux-static-sqlite.yml), latest main pass [run 48984174571](https://github.com/Dytschgo/arxcovo/actions/runs/48984174571) on `1b81d9e79` | The workflow is path-filtered. Dispatch it at the review commit. Privileged entry is not covered. |
 | Proof 2: paired NSS | Done | Live pass [run 49157954839](https://github.com/Dytschgo/arxcovo/actions/runs/49157954839) on `d25ada404` | Nothing for the gate. It used synthetic accounts under software emulation and gives no installed or hardware credit. |
-| Proof 3: ELF entry | Partial | ADR amendment [#956](https://github.com/Dytschgo/arxcovo/pull/956). PR 1, `verify_entry`, [#957](https://github.com/Dytschgo/arxcovo/pull/957) | PR 2 (entry validator, static B1 attestor PIE, static build wiring) and PR 3 (lifecycle harness on the pinned guest) |
+| Proof 3: ELF entry | Partial | ADR amendment [#956](https://github.com/Dytschgo/arxcovo/pull/956). PR 1, `verify_entry`, [#957](https://github.com/Dytschgo/arxcovo/pull/957). PR 2, entry validator, static B1 attestor PIE and static build wiring, [#964](https://github.com/Dytschgo/arxcovo/pull/964) (`139a2336a`, merged after `3473f9958`), with the three-gate `arxd` audit passing in [run 49196146168](https://github.com/Dytschgo/arxcovo/actions/runs/49196146168) | PR 3 (lifecycle harness on the pinned guest, [#970](https://github.com/Dytschgo/arxcovo/pull/970) in flight) and the live Proof 3 run. Installed paths are **unverified on real hardware** |
 | D2-1 (`0xc1`) | Done | [#880](https://github.com/Dytschgo/arxcovo/pull/880). TEST closed | Nothing |
-| D2-2 (`0x1c1`) | Pending | `ORDINARY_MASK` is still [`0xc1`](../crates/arxd/src/service/unix/bootstrap.rs#L24). No `arxcovo-b1` image and no static lookup unit in `packaging/linux` | All three proofs, then `0x1c1`, both static PIEs, B1, B2, the static lookup unit, securebits validation and the seccomp filter |
+| D2-2 (`0x1c1`) | Pending | `ORDINARY_MASK` is still [`0xc1`](../crates/arxd/src/service/unix/bootstrap.rs#L24). No `arxcovo-b1` image and no static lookup unit in `packaging/linux`. The `arxcovo-b1` crate from [#964](https://github.com/Dytschgo/arxcovo/pull/964) is not packaged | All three proofs, then `0x1c1`, both static PIEs, B1, B2, the static lookup unit, securebits validation and the seccomp filter |
 | D2-3 | Pending | [ADR 0101](adr/0101-limited-root-service-handshake.md#owner-decision-2026-12-12-d2-2-packaging-option-a) keeps TEST closed until B1 and all D2-3 checks pass, but does not list those checks | Record the D2-3 check list and its evidence before Step 5 opens |
 | Step 3c-1 | Done, with three open P3 items | [#873](https://github.com/Dytschgo/arxcovo/pull/873) | Section 3 |
 | Step 3c-3 | Merged with a deferral | [#875](https://github.com/Dytschgo/arxcovo/pull/875) (V23, journal, offline settlement), recovery tests [#892](https://github.com/Dytschgo/arxcovo/pull/892) | #875 deferred production reservation and installed-create transactions 1 and 2. Show where each landed. |
@@ -57,7 +57,8 @@ Also record a disposition for these [ROADMAP](ROADMAP.md#known-issues--later-rel
 - Line 44: ADR 0101 Arch-guest rows are deferred to Linux hardware (P2).
 - Line 27: paired NSS unit hardening applies to the production lookup unit when D2-2
   wires it.
-- Line 46: Step 3c-1 fix 7 code-comment follow-ups.
+- Line 46: Step 3c-1 fix 7 code-comment follow-ups (fixed in
+  [#967](https://github.com/Dytschgo/arxcovo/pull/967), `322de8752`).
 
 ## 3. Mandatory re-assessment: Step 3c-1 fix 8 A1, A2 and B1
 

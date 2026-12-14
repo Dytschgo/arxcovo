@@ -1,3 +1,41 @@
+## Docs Batch 64 — main `c108ea0c2` (2026-12-14)
+
+**Proof 3 (ELF entry, [ADR 0101](adr/0101-limited-root-service-handshake.md#owner-decision-2026-12-13-d2-2-proof-3-entry-grounding-a1-and-b1)) is in progress: PRs 1 and 2 of 3 merged.** D2-2 stays pending. Last merged PR: [#969](https://github.com/Dytschgo/arxcovo/pull/969) (`c108ea0c27317b8215b43121c0e05afd3015c6e7`, tree `e429b1140`). Installed Linux host paths, KVM, Sentinel and LH-07/08 remain **unverified on real hardware**.
+
+Coordinator v4 (Gemini 4 Neon high) coordinated #963–#969. Every merge tree matched its final PR head tree. Each merged head had `agent-review` success and passed the `verify` checks on all three platforms.
+
+### Proof 3 PR 2: entry validator and static B1 attestor
+
+[#964](https://github.com/Dytschgo/arxcovo/pull/964) merged as `139a2336a` (tree `41b8c09d1`, fix 1 of 3). Claude Opus 5.5 high built and fixed it. It adds:
+
+- `crates/arx-entry`, a `#![no_std]` pre-relocation validator with 98 offline tests;
+- `crates/arxcovo-b1`, a minimal static PIE for Role 3;
+- the `_arx_entry` entry point and three role-gate trampolines in `arxd`;
+- a three-gate `verify_entry.py` audit of release `arxd` in `scripts/run-static-sqlite.py`; and
+- an `arxcovo-b1` build, audit and Role 3 smoke step in `.github/workflows/ci.yml`, pinned by `scripts/ci-workflow.test.mjs`.
+
+The first round failed both the Codex `gpt-6.3-astra` high [ADR and security review](https://github.com/Dytschgo/arxcovo/pull/964#issuecomment-7684163349) and the Neon high [code and spec review](https://github.com/Dytschgo/arxcovo/pull/964#issuecomment-7684321250). Both R2 reviews passed: [Astra](https://github.com/Dytschgo/arxcovo/pull/964#issuecomment-7684794216) and [Neon](https://github.com/Dytschgo/arxcovo/pull/964#issuecomment-7684806816), then a Neon [post-sync review](https://github.com/Dytschgo/arxcovo/pull/964#issuecomment-7684937494). Advisory `ratchet` failed on `unsafe_blocks`, which the reviews expected for a raw-syscall crate.
+
+Evidence outside the PR's own checks:
+
+- A non-root Sentinel run on the fix head `59b3cb454`, before the sync with `main`, built the real `x86_64-unknown-linux-musl` release `arxd` and `arxcovo-b1`. `verify_entry.py` passed both with zero violations.
+- On merged `main`, hosted [`linux-static-sqlite.yml` run 49196146168](https://github.com/Dytschgo/arxcovo/actions/runs/49196146168) (`139a2336a`) succeeded in 9m 49s, including the release `arxd` three-gate audit.
+
+These are build and static-image checks. They do not exercise the entry under a real PID 1. No live privilege is activated: D2-1 stays at `0xc1` and TEST stays closed.
+
+### Other merged changes
+
+Claude Opus 5.5 high built #963, #966, #968 and #969. Claude Sonnet 5.5 high built #965 and #967. Independent Neon high sessions reviewed all six, including post-sync re-reviews on #965, #966, #968 and #969.
+
+- [#963](https://github.com/Dytschgo/arxcovo/pull/963) (`1033b98d7`, tree `4b9b4271e`): a behavioral test in [`cluster_control/tests.rs`](../crates/arxd/src/service/owner_cli/cluster_control/tests.rs) shows that a failed `getpgrp` controls the refusal when the session and `tcgetpgrp` lookups succeed ([review](https://github.com/Dytschgo/arxcovo/pull/963#issuecomment-7684103965)). An Ubuntu `ui` Chromium install failure cleared on the rerun of [run 49188448187](https://github.com/Dytschgo/arxcovo/actions/runs/49188448187). Advisory `ci-time-budget` failed.
+- [#965](https://github.com/Dytschgo/arxcovo/pull/965) (`e49349c20`, tree `9672f022f`): Docs Batch 63 ([review](https://github.com/Dytschgo/arxcovo/pull/965#issuecomment-7684393114), [post-sync](https://github.com/Dytschgo/arxcovo/pull/965#issuecomment-7684422228)). Advisory `ci-time-budget` failed.
+- [#967](https://github.com/Dytschgo/arxcovo/pull/967) (`322de8752`, tree `95ded7ec2`): comments only, in [`local_unix.rs`](../crates/arxd/src/local_unix.rs) and [`linux_test_installed/runtime.rs`](../crates/arxd/src/service/linux_test_installed/runtime.rs) ([review](https://github.com/Dytschgo/arxcovo/pull/967#issuecomment-7684722145)). `linux_test_installed.rs` was already aligned by fix 8 (`432abaa55`). No Cargo build or test was run locally.
+- [#966](https://github.com/Dytschgo/arxcovo/pull/966) (`8c5c6608f`, tree `4d6ea04c4`): a bounded nonblocking final serial drain in [`boots.py`](../tools/ci/paired_nss/boots.py) (146 tests; 5 Linux-only skips on Windows). No pin, lock, budget or runtime admission changed ([review](https://github.com/Dytschgo/arxcovo/pull/966#issuecomment-7684515219), [last post-sync](https://github.com/Dytschgo/arxcovo/pull/966#issuecomment-7685234307)).
+- [#968](https://github.com/Dytschgo/arxcovo/pull/968) (`70d1eec33`, tree `6da6f472f`): `dns_resolvers` in [`vm/windows.rs`](../crates/arxd/src/vm/windows.rs) now checks the length against the physical slice and `FixedInfoHeader`, with a `checked_add` guard. [`win32.rs`](../crates/arxd/src/win32.rs) gains a `JobLimits::Cpu` hard-cap test. No `unsafe` block was added ([review](https://github.com/Dytschgo/arxcovo/pull/968#issuecomment-7685129207), [post-sync](https://github.com/Dytschgo/arxcovo/pull/968#issuecomment-7685540504)).
+- [#969](https://github.com/Dytschgo/arxcovo/pull/969) (`c108ea0c2`, tree `e429b1140`): the paired NSS observer no longer maps the unreachable `manager` (88–93) and `port` (94–99) gate hints (4 new tests; 150 in the suite, 5 Linux-only skips on Windows). No pin, lock, budget or runtime admission changed ([review](https://github.com/Dytschgo/arxcovo/pull/969#issuecomment-7685616948), [post-sync](https://github.com/Dytschgo/arxcovo/pull/969#issuecomment-7685773207)). Advisory `ci-time-budget` failed.
+
+**Still open.** Proof 3 PR 3, the pinned `systemd 259.5` QEMU lifecycle harness ([#970](https://github.com/Dytschgo/arxcovo/pull/970)), is in flight on fix 1 of 3 after failing both R1 reviews. The live Proof 3 run has not happened, and the auto-continue live-run cap remains at 0 of 3 used. D2-2, D2-3 and Steps 3c-2, 3d and 3e are still pending.
+
 ## Docs Batch 63 — main `9c3fbaf34` (2026-12-14)
 
 **Proof 3 (ELF entry, [ADR 0101](adr/0101-limited-root-service-handshake.md#owner-decision-2026-12-13-d2-2-proof-3-entry-grounding-a1-and-b1)) is in progress: PR 1 of 3 merged.** D2-2 stays pending. Last merged PR: [#962](https://github.com/Dytschgo/arxcovo/pull/962) (`9c3fbaf34386c01dde8d6374716aa5740ac031c4`). Installed Linux host paths, KVM, Sentinel and LH-07/08 remain **unverified on real hardware**.
