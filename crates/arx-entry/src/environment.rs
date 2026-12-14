@@ -1,5 +1,6 @@
-//! The closed `systemd v259.5` environment allowlist for Roles 1 and 2
-//! (ADR 0101, the per-key table and "Forbidden keys").
+//! The closed environment allowlist for Roles 1 and 2 (ADR 0101, the per-key
+//! table and "Forbidden keys"). Both rows of the two-profile `systemd` table
+//! share it; only the `PATH` and `LANG` values differ (`crate::profile`).
 //!
 //! Every key outside the role's allowlist refuses, so the forbidden keys
 //! (`LISTEN_*`, `FDSTORE`, `MAINPID`, `MAINPIDFDID`, `MANAGERPID*`,

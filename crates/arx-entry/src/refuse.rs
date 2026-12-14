@@ -36,7 +36,9 @@ pub enum Refuse {
     UserValue,
     RuntimeDirectoryValue,
     ExecPidValue,
+    /// `PATH` is not the selected profile's value.
     PathValue,
+    /// `LANG` is not the selected profile's value.
     LangValue,
     JournalStreamValue,
     MemoryPressureWatchValue,
@@ -80,6 +82,9 @@ pub enum Refuse {
     // D-Bus grounding
     UnitByPidfd,
     InvocationMismatch,
+    /// Manager `Version` names no row of the two-profile `systemd` table.
+    ManagerVersion,
+    /// Manager `Environment` is not exactly the selected profile's.
     ManagerEnvironment,
     UnitEnvironment,
     DbusUser,
