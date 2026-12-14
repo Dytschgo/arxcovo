@@ -25,7 +25,10 @@ options A2, A3 and B2 of that decision. On 2026-12-14 the owner approved the
 two-profile systemd table, no listener descriptor store in v1, an explicit D2-3 check
 list, and fixed paths with matched-generation upgrade and release pins. The owner
 rejected per-build single profiles, `FileDescriptorStoreMax >= 8`, keeping the shipping
-credential history row in D2-3, and versioned generation directories.
+credential history row in D2-3, and versioned generation directories. Later on
+2026-12-14 the owner settled the
+[PR #985 P1/B2 security gate](#owner-decision-2026-12-14-pr-985-p1b2-security-gate-resolution):
+options 1A, 2A and 3A, rejecting 1B, 2B and 3B.
 
 ## Decision
 
@@ -554,6 +557,13 @@ client and dedicated lookups unchanged. A legacy UID-only configuration still
 cannot pass bound preflight. Keep [ADR 0091](0091-linux-owner-account-service-profile.md)
 and [ADR 0094](0094-installing-owner-execution-accounts.md) eligibility and execution fences.
 
+*Amended 2026-12-14 for v1
+([PR #985 gate](#owner-decision-2026-12-14-pr-985-p1b2-security-gate-resolution)):*
+standalone owner CLI calls are exempt from this comparison (3A); `arxd.service` is
+not. Where `/etc/nsswitch.conf` names `systemd`, `arx-lookup` also queries the userdb
+multiplexer (2A). The steps and release rules below are read with 1A's custody
+boundary.
+
 1. Validate the login and hold protected local passwd and group records. Require
    unique, eligible local identity, unambiguous group mappings and the production
    custody checks below. Resolve independently with the candidate's linked libc.
@@ -590,6 +600,13 @@ changes. Preserve the two-image pre-start pin and old-generation
 post-stop and drainage rules. Test interrupted upgrades and rollbacks both ways.
 Reject mixed generations and stale responders. Roll back as a complete matched
 release, never by disabling agreement in D2-2. D2-1 stays at `0xc1` with TEST closed.
+
+*Amended 2026-12-14 for v1
+([decision 1A](#owner-decision-2026-12-14-pr-985-p1b2-security-gate-resolution)):* for
+the sender's image, dependency and re-exec requirements in step 2, and for the pin,
+immutability and verification-time rules above, `arxd` enforces the 1A evidence on
+`arx-lookup`. Root-owned filesystem custody covers its executable and the system
+glibc and NSS libraries. Proof 2's checks are unchanged.
 
 **Sequencing.** Only after independent Astra security and Sol product/code PASS
 reviews and merge of this amendment may the resolver work strictly needed for
@@ -1297,7 +1314,9 @@ rule of [packaging option A](#owner-decision-2026-12-12-d2-2-packaging-option-a)
 eviction, its `Restart=` policy or its UID-0 peer policy. Dylan later decided the ledger
 cap, eviction and UID-0 peer policy directly ([activation
 addendum](#arx-lookup-activation-and-d2-3-run-budget-addendum-2026-12-14), item 1).
-`Restart=no` is not part of that decision; it is a P1/B2 review-gated note (item 3).
+`Restart=no` is not part of that decision; it is a P1/B2 review-gated note (item 3),
+since reviewed under the
+[PR #985 gate](#owner-decision-2026-12-14-pr-985-p1b2-security-gate-resolution).
 
 **Sequencing.** This amendment needs an independent cross-family security/ADR review and
 must merge before any D2-2 switch code. The auto-continue live-run cap continues
@@ -1312,9 +1331,10 @@ installed Linux service paths and LH-07 and LH-08 remain **unverified on real ha
 ###### `arx-lookup` activation and D2-3 run budget addendum (2026-12-14)
 
 Items 1 and 2 are Dylan's direct follow-up decisions of 2026-12-14, relayed by the
-babysitter. Item 3 is different: its notes are pre-approved through the babysitter
-under Dylan's 2026-12-12 standing rule on recommendations, except note 3a, which is an
-unapproved proposal.
+babysitter. Item 3 is different: its notes were pre-approved through the babysitter
+under Dylan's 2026-12-12 standing rule on recommendations, except note 3a, which was
+then an unapproved proposal. Dylan has since settled 3a, 3c and 3d directly in the
+[PR #985 gate decision](#owner-decision-2026-12-14-pr-985-p1b2-security-gate-resolution).
 
 **1. `arx-lookup` production activation, approved inside D2-2.** Proof 2's guarantees
 stay unweakened.
@@ -1352,60 +1372,102 @@ cap. That cap stays at **1 of 3 used**, leaving 2 retries for failures those run
 under the existing conditions: a cause proven offline, a fix inside this ADR and an
 independent cross-family review.
 
-**3. P1/B2 production adapter implementation notes.** Each note is gated on an
-independent Codex `gpt-6.3-astra` security review of P1/B2 that covers it item by item.
-None is in effect without an explicit PASS for that note. They are not evidence of an
-implementation.
+**3. P1/B2 production adapter implementation notes.** Each note was gated on an
+independent Codex `gpt-6.3-astra` security review of P1/B2 covering it item by item.
+Astra's [R1 review of #985](https://github.com/Dytschgo/arxcovo/pull/985#issuecomment-7696333233)
+ran that gate and returned FAIL. The notes below record where each one stands after the
+[2026-12-14 security gate resolution](#owner-decision-2026-12-14-pr-985-p1b2-security-gate-resolution).
+They are not evidence of an implementation.
 
-**3a. CLI lookups (unapproved proposal).** This changes nothing today. The every-call
-[Live comparison](#owner-decision-2026-12-12-d2-2-account-lookup-option-a) rule stays in
-effect for every native `linux_owner_account` call, including those in CLI processes, and
-so do both Proof 2 refusals before effects ([Paired NSS proof](#paired-nss-proof)).
-Pending a per-item Astra PASS on P1/B2, the proposal separates two cases:
-
-- **Preflight probe.** A side-effect-free check, whose answer cannot authorize anything
-  or supply a persisted binding, would be advisory: `NativeResolver` alone, with no
-  `arx-lookup` comparison. `NativeResolver` calls the libc linked into `arxd`, which in
-  the static musl PIE loads no host NSS modules.
-- **Owner binding.** This is not such a probe. CLI `service configure --owner-account`
-  binds through `from_linux_owner_request`, revalidates through `ServiceConfig::parse`
-  and persists the result through the `owner_plan` `AtomicConfig` operation. CLI
-  `Operation::StartPreflight` also resolves the owner. Later enforcement in
-  `arxd.service` cannot establish agreement before that binding. Letting configure
-  persist an advisory result without live agreement would be a separate, unresolved
-  change to the settled every-call rule. This proposal does not decide it. If Astra
-  requires an ADR change, it escalates to Dylan through the babysitter.
-
-The proposal also has `arxd.service` always enforce live `arx-lookup` agreement, and
-`ExecStopPost` perform no lookup.
+**3a. CLI lookups.** Settled by decision 3A. R1 passed the dormant P1 behavior, which
+keeps the every-call comparison, and failed a B2 advisory exception without an ADR
+change. Decision 3A is that change.
 
 **3b. Restart policy.** `arx-lookup.service` keeps `Restart=no` for v1: a fatal custody
-or credential change stops it and it stays stopped (fail closed).
+or credential change stops it and it stays stopped (fail closed). This is within this
+ADR. R1 found the policy fits but P1 did not verify it on the live unit. PR #985 Fix 1/3
+still owes the live `Restart=no` and `NRestarts=0` checks and the lock check
+(independent enrollment evidence that the installed account's password is locked).
 
 **3c. Local NSS allowlist.** Production `Qualification` validates `/etc/nsswitch.conf`.
 It permits only the local `files` and `systemd` providers, with `[SUCCESS=merge]`
-permitted on `group`. It refuses `nscd`, `sssd`, remote and unknown providers.
+permitted on `group`. It refuses `nscd`, `sssd`, remote and unknown providers. The
+allowlist alone does not prove that a provider answered; decision 2A adds that check.
 
-**3d. Lookup service pin.** `arxd` at `0x1c1` lacks `CAP_SYS_PTRACE`, so it cannot read
-another UID's `/proc/<pid>/exe`. The proposed pin is the `arx-lookup` systemd unit
-definition (`ExecStart`, `User=arx-lookup`, zero drop-ins, empty capability sets) plus
-the SHA-256 of the root-owned file on disk, verified against the compiled digest and
-`/usr/local/libexec/arxcovo/release.sha256`.
+**3d. Lookup service pin.** Settled by decision 1A, which replaces the earlier proposed
+pin and its open verification-to-use requirement.
 
-These two checks are supporting evidence only. A file check does not by itself prove what
-a running process loaded. Acceptance keeps every obligation of the [account lookup
-decision](#owner-decision-2026-12-12-d2-2-account-lookup-option-a) (**Live comparison**
-step 2 and **Release and rollback**):
+##### Owner decision 2026-12-14 (PR #985 P1/B2 security gate resolution)
 
-- continuity of the actual sender against kernel credentials, the original socket peer
-  pidfd, the live manager main task, the unit and invocation, and the enrolled image and
-  dependency pins;
-- verification before service start and at use;
-- refusal of stale or unverifiable evidence.
+**Decision.** Dylan answered the escalation from that R1 review directly on 2026-12-14,
+relayed by the babysitter. Dylan chose **1A** (note 3d), **2A** (note 3c) and **3A**
+(note 3a) and rejected 1B, 2B and 3B. This records the design only. Nothing here is
+implemented or qualified, and host behavior remains **unverified on real hardware**.
 
-P1/B2 must demonstrate how those obligations survive the interval between verification
-and use, including a swap after verification (TOCTOU). Otherwise this adapter remains
-blocked and escalates to Dylan through the babysitter.
+**1A. Lookup image and re-exec continuity (note 3d, scoped v1 amendment).**
+
+- Before it sends `READY=1`, `arx-lookup` installs a small cBPF seccomp filter that
+  blocks `execve` and `execveat`. Its unit also sets `NoNewPrivileges=yes` and
+  `MemoryDenyWriteExecute=yes`.
+- On every sample, `arxd` verifies `NoNewPrivs: 1` and `Seccomp: 2` in
+  `/proc/<pid>/status` of `arx-lookup`'s `MainPID`. This needs no `CAP_SYS_PTRACE`.
+- `arxd` enforces all of the following together:
+  - `COMPILED_LOOKUP_SHA256` and the root-owned `release.sha256`;
+  - the `arx-lookup.service` unit pin, including `Type=notify`, `Restart=no`,
+    `NoNewPrivileges=yes`, `MemoryDenyWriteExecute=yes` and `ProtectSystem=strict`, and
+    keeping `ExecStart`, `User=arx-lookup`, zero drop-ins and empty capability sets;
+  - live `Restart=no`, `NRestarts=0`, `MainPID`, `InvocationID` and pidfd bracketing;
+  - kernel `NoNewPrivs=1` and `Seccomp=2`, the continuity check against re-exec.
+- `Seccomp: 2` reports filter mode, not which filter is attached, and systemd's own unit
+  hardening can attach one. It corroborates the `execve`/`execveat` block, which rests on
+  the pinned image installing it before `READY=1`.
+- For v1, the
+  [account lookup rules](#owner-decision-2026-12-12-d2-2-account-lookup-option-a) accept
+  root-owned filesystem custody for `/usr/local/libexec/arxcovo/arx-lookup` and the
+  system glibc and NSS libraries. A root compromise able to replace root-owned
+  `/usr/local/libexec/arxcovo` or system `/usr/lib` glibc or NSS libraries is **outside
+  v1's threat model**. This is the trust boundary already relied on for PID 1
+  (`/usr/lib/systemd/systemd`) and `/usr/local/libexec/arxcovo/arxd`.
+- Proof 2's stronger guest and test-harness checks are unchanged.
+- **Rejected for v1 (1B):** a pre-start launcher, `fs-verity`, a read-only mount, or
+  `CAP_SYS_PTRACE` with `/proc/<pid>/maps` glibc pinning.
+
+**2A. NSS completeness (note 3c, no relaxation).**
+
+- This ADR's completeness and definitive-negative guarantees are unchanged.
+- The decision rests on Sentinel's verified `/etc/nsswitch.conf` (`passwd: files
+  systemd`, `group: files [SUCCESS=merge] systemd`) and its active `systemd-userdbd`
+  with `/run/systemd/userdb/io.systemd.Multiplexer`.
+- Whenever `systemd` appears in `/etc/nsswitch.conf`, `arx-lookup` **also** queries that
+  multiplexer directly over Varlink on every call, under `#![forbid(unsafe_code)]`.
+- It **refuses** on `UNAVAIL`, transport error or disagreement. This removes silent
+  userdb fallthrough and keeps negative answers definitive.
+- **Rejected (2B):** accepting a silent `userdbd` `UNAVAIL` fallthrough.
+
+**3A. Standalone owner CLI (note 3a, scoped v1 amendment).**
+
+- This amends the
+  [Live comparison](#owner-decision-2026-12-12-d2-2-account-lookup-option-a) every-call
+  rule. Standalone owner CLI `install` and `configure`, including
+  `from_linux_owner_request`, CLI `ServiceConfig::parse` and CLI
+  `Operation::StartPreflight`, run in the interactive owner session before
+  `arx-lookup.service` is installed or running. They read and bind the owner account
+  from `/etc/passwd` and `/etc/group` through static musl. No loading of host glibc NSS
+  plugins is claimed, and no agreement is claimed for these calls.
+- `arxd.service` **always** enforces live `arx-lookup` agreement, at every start and
+  revalidation, before it opens any runtime surface or accepts requests. That is the
+  authoritative security boundary. A binding written by the CLI does not satisfy it.
+- `ExecStopPost` (`arxd service stop-cleanup`) stays lookup-free.
+- [Proof 2's](#paired-nss-proof) requirement that both decisions refuse at the comparison
+  before effects is unchanged and unweakened. It already grants no installed `configure`
+  credit.
+- **Rejected for v1 (3B):** having `install` deploy and start `arx-lookup` first, then
+  enrolling the CLI or a helper before it writes `AtomicConfig`.
+
+**Gate.** The ADR change that records this decision requires an independent Astra
+security review and a Neon spec review. PR #985 Fix 1/3 requires an Astra R2 review
+confirming, item by item, that the implementation matches these exact decisions. These
+decisions are not a PASS for any code.
 
 ##### Owner decision 2026-12-11 (unit ABI, option A)
 
