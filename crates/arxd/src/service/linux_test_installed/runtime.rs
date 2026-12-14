@@ -420,8 +420,8 @@ pub(crate) struct InstalledTestRuntime {
     pub(crate) scope: InstalledScope,
     pub(crate) controller: Arc<VmController<InstalledClock>>,
     pub(crate) sessions: Arc<SessionController<DynLiveBackend>>,
+    /// Holds the service-side effect grant registry (`grants`), closed with the release.
     pub(crate) release: Arc<ReleaseGate>,
-    /// Service-side effect grants; closed with the release (F-3b issues and pushes them).
     pub(crate) effects: Arc<dyn InstalledTestEffects>,
     pub(crate) host_id: Id,
     pub(crate) cursor_key: hmac::Key,
