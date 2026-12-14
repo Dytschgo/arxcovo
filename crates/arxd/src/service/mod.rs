@@ -31,6 +31,9 @@ pub mod owner_cli;
 pub mod owner_plan;
 pub mod owner_query;
 pub mod owner_unix;
+/// ADR 0101 Decision 4 compiled release digests and `release.sha256`
+/// verifier. Dormant at `d2-1`: no install, startup or lookup path calls it.
+pub mod release_manifest;
 
 pub mod executor;
 pub mod owner_transactions;

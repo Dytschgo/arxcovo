@@ -742,6 +742,11 @@ test('Rust retains every native, Python and package validation with exact comman
         run: python -I -B -m unittest discover -s tools/ci -p 'test_guest_ps_quarantine.py'`,
     `name: Check Sentinel installed-path preflight with offline fixtures
         run: python -I -B -m unittest discover -s scripts -p 'test_sentinel_installed_paths.py'`,
+    `name: Check the Linux release build script with offline fixtures
+        env:
+          TMP: \${{ runner.temp }}
+          TEMP: \${{ runner.temp }}
+        run: python -I -B -m unittest discover -s scripts -p 'test_build_linux_release.py'`,
     `name: Check static SQLite staging and reporter offline
         env:
           TMP: \${{ runner.temp }}
