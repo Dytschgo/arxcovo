@@ -1,3 +1,40 @@
+## Docs Batch 65 — main `94f1b94a9` (2026-12-14)
+
+**Proof 3 (ELF entry, [ADR 0101](adr/0101-limited-root-service-handshake.md#owner-decision-2026-12-13-d2-2-proof-3-entry-grounding-a1-and-b1)) passed live, so all three prerequisite proofs now have a passing run.** D2-2 stays pending. Last merged PR: [#973](https://github.com/Dytschgo/arxcovo/pull/973) (`94f1b94a9ba1b6ef988500474e5d760580710289`, tree `73232b46e`). Standing auto-continue retry counter: **1 of 3 used** (proof 2: 0 retries; proof 3: 1 retry). Installed Linux host paths, KVM, Sentinel and LH-07/08 remain **unverified on real hardware**.
+
+[Batch 64](https://github.com/Dytschgo/arxcovo/pull/971) covered #963–#969. This batch records #970–#973. Each merge tree matched its final PR head tree, and each merged head had `agent-review` success and passed the `verify` checks on all three platforms.
+
+### Proof 3 PR 3: lifecycle harness
+
+[#970](https://github.com/Dytschgo/arxcovo/pull/970) merged as `5eff590f2` (tree `0c662d9a4`, fix 2 of 3). Claude Opus 5.5 high built and fixed it. It adds the pinned `systemd 259.5` QEMU lifecycle harness in [`tools/ci/entry_proof/`](../tools/ci/entry_proof/README.md) with 108 offline tests, the [live workflow](../.github/workflows/linux-entry-proof-live.yml), and wiring in `.github/workflows/ci.yml` and `scripts/ci-workflow.test.mjs`. It passed an independent Codex `gpt-6.3-astra` high ADR and architecture [R3 review](https://github.com/Dytschgo/arxcovo/pull/970#issuecomment-7686507465) and an independent Neon high code and spec [R3 review](https://github.com/Dytschgo/arxcovo/pull/970#issuecomment-7686526260) with 0 findings. The hosted `contract` job (`151369806372`) and all three `verify` checks passed.
+
+### Live run 1 and the `BEGIN` fix
+
+[Run 49206475232](https://github.com/Dytschgo/arxcovo/actions/runs/49206475232/job/151375928563) on `5eff590f2` failed at `step=challenge-echo` after 589,890 ms.
+
+[#973](https://github.com/Dytschgo/arxcovo/pull/973) merged as `94f1b94a9` (tree `73232b46e`, fix 1 of 3). Claude Opus 5.5 high built and fixed it. The driver and the entry each sent the sd-bus SASL `BEGIN` as its own write, so PID 1 could read it together with the first D-Bus call. Both now send `BEGIN` in the same write as the preceding command, in [`client.rs`](../crates/arx-entry/src/client.rs) and [`entry_driver.rs`](../tools/ci/entry_proof/driver/entry_driver.rs). The entry also skips signals that arrive after `BEGIN`, whether coalesced with the reply or split. The coordinator reports that Sentinel reproduced the failure offline in 2 of 2 attempts and passed 3 of 3 full guest runs with the fix. `crates/arx-entry` has 102 tests and `tools/ci/entry_proof` has 109.
+
+The first round failed both the Astra high [ADR and sd-bus review](https://github.com/Dytschgo/arxcovo/pull/973#issuecomment-7687692365) and the Neon high [code and spec review](https://github.com/Dytschgo/arxcovo/pull/973#issuecomment-7687774462). Both R2 reviews passed: [Astra](https://github.com/Dytschgo/arxcovo/pull/973#issuecomment-7687901400) and [Neon](https://github.com/Dytschgo/arxcovo/pull/973#issuecomment-7687924609). The hosted `contract` job (`151401040288`) and all three `verify` checks passed.
+
+### Live Proof 3 pass
+
+[Run 49216041544](https://github.com/Dytschgo/arxcovo/actions/runs/49216041544/job/151406622887) on `94f1b94a9` (retry 1 of 3) reported `PASS Proof 3 entry lifecycle elapsed_ms=437880`, about 7m 17s.
+
+- Build, the `verify_entry` audits (three role gates in `arxd`, the Role 3 gate in `arxcovo-b1`), root filesystem and QEMU staging took about 412 s. The guest run under TCG, without KVM, took about 25.8 s.
+- All 6 lifecycle cases read `pass`.
+- Of the environment vectors, 9 read `refused` and `mainpid` reads `filtered`.
+- All 20 `ptrace`-traced direct vectors matched their expected verdicts.
+- `locale_baseline` reads `accepted`.
+
+Proofs [1](linux-test-step5-checklist.md#2-pre-entry-gate-matrix-status-at-3473f9958) (static SQLite), 2 (paired NSS) and 3 (ELF entry) now each have a passing run. The Step 5 checklist still records that the proof 1 run does not cover privileged entry. A guest pass under software emulation gives no installed or hardware credit.
+
+### Other merged changes
+
+- [#971](https://github.com/Dytschgo/arxcovo/pull/971) (`c72544f46`, tree `617972723`): Docs Batch 64. Claude Sonnet 5.5 high built it and Neon high [reviewed](https://github.com/Dytschgo/arxcovo/pull/971#issuecomment-7686143669) it.
+- [#972](https://github.com/Dytschgo/arxcovo/pull/972) (`0b9801dfe`, tree `32daa024a`): a parallel `authority fence (ubuntu-latest)` CI job runs the fence unit tests and Linux-only compiler probes on `ubuntu-24.04`, wired into `verify`, `scripts/policy.mjs` and `scripts/ci-capacity-retry.mjs`. It passed in 4m 15s ([job 151380913480](https://github.com/Dytschgo/arxcovo/actions/runs/49208024858/job/151380913480)), which closes the Linux probe gap in the Step 5 checklist. Claude Opus 5.5 high built it and Neon high [reviewed](https://github.com/Dytschgo/arxcovo/pull/972#issuecomment-7687008148) it.
+
+**Still open.** D2-2 Slice 1 (`arx-lookup`, dormant at `d2-1`) is in flight. A four-point pre-D2-2 ADR 0101 options memo (the Sentinel `systemd 262.1-1-arch` profile, `FDSTORE`, the D2-3 check list and release pinning) is pending an owner decision through the babysitter. D2-2, D2-3, Steps 3c-2, 3d and 3e, and Step 5 are still pending.
+
 ## Docs Batch 64 — main `c108ea0c2` (2026-12-14)
 
 **Proof 3 (ELF entry, [ADR 0101](adr/0101-limited-root-service-handshake.md#owner-decision-2026-12-13-d2-2-proof-3-entry-grounding-a1-and-b1)) is in progress: PRs 1 and 2 of 3 merged.** D2-2 stays pending. Last merged PR: [#969](https://github.com/Dytschgo/arxcovo/pull/969) (`c108ea0c27317b8215b43121c0e05afd3015c6e7`, tree `e429b1140`). Installed Linux host paths, KVM, Sentinel and LH-07/08 remain **unverified on real hardware**.
@@ -90,7 +127,7 @@ Claude Opus 5.5 high built #955, #958, #960 and #962. Claude Sonnet 5.5 high bui
 
 ### Standing owner decisions (2026-12-13)
 
-Proof 2 and proof 3 runs may continue automatically when offline reproduction proves the exact cause and the fix stays within approved ADRs with independent cross-family review. The cap is 3 additional live runs counted from 2026-12-13 21:19; 0 of 3 have been used.
+Proof 2 and proof 3 runs may continue automatically when offline reproduction proves the exact cause and the fix stays within approved ADRs with independent cross-family review. The cap is 3 additional live runs counted from 2026-12-13 21:19; 1 of 3 has been used, by proof 3 (see Docs Batch 65).
 
 The owner requested a merge queue on `main`. It was checked and **not** enabled: `Dytschgo/arxcovo` is a public repository owned by a personal (`User`) account, and GitHub's native merge queue requires an organization repository. `strict: true` is unchanged. This was reported to the owner.
 
