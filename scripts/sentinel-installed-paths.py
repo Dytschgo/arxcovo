@@ -45,6 +45,9 @@ TARGETS = {
 MAX_BYTES = 1024 * 1024
 MAX_ROWS = 8192
 LOCAL_TYPES = {b"btrfs", b"tmpfs", b"ext4", b"xfs"}
+# Linux prints MAJOR and MINOR of a 32-bit kernel dev_t with %u.
+DEVICE = re.compile(rb"(0|[1-9][0-9]{0,6}):(0|[1-9][0-9]{0,6})")
+MAX_MAJOR, MAX_MINOR = (1 << 12) - 1, (1 << 20) - 1
 
 
 class Mount(NamedTuple):
@@ -52,6 +55,10 @@ class Mount(NamedTuple):
     parent: bytes
     filesystem: bytes
     access: str
+    # A bind mount or subvolume such as Btrfs /@ is reported, not refused.
+    # Only the boolean leaves the collector, never the private root name.
+    root_is_slash: bool
+    device: tuple[int, int]
 
 
 def read_mountinfo():
@@ -70,6 +77,16 @@ def access_mode(options):
     return "ro" if b"ro" in flags else "rw"
 
 
+def parse_device(field):
+    matched = DEVICE.fullmatch(field)
+    if not matched:
+        raise ValueError
+    major, minor = int(matched[1]), int(matched[2])
+    if major > MAX_MAJOR or minor > MAX_MINOR:
+        raise ValueError
+    return major, minor
+
+
 def parse_mounts(data):
     """Keep only exact component boundaries in the fixed tree, in any row order."""
     mounts = {}
@@ -82,11 +99,11 @@ def parse_mounts(data):
         number, parent, device, root, point, options = fields[:6]
         if (not re.fullmatch(rb"[1-9][0-9]*", number) or number in seen
                 or not re.fullmatch(rb"[1-9][0-9]*", parent)
-                or not re.fullmatch(rb"[0-9]+:[0-9]+", device)
                 or not root.startswith(b"/") or not point.startswith(b"/")
                 or (point != b"/" and re.search(rb"/(?:\.{0,2})(?:/|$)", point))
                 or re.search(rb"\\(?!040|011|012|134)", point)):
             raise ValueError
+        device = parse_device(device)
         seen.add(number)
         # Kernel escapes for whitespace and backslash cannot occur in our names.
         if not point.isascii():
@@ -97,8 +114,18 @@ def parse_mounts(data):
         flags = access_mode(options), access_mode(fields[-1])
         mode = "ro" if "ro" in flags else "rw"
         # A stacked mount cannot be resolved from pathname length or row order.
-        mounts[path] = None if path in mounts else Mount(number, parent, fields[-3], mode)
+        mounts[path] = None if path in mounts else Mount(
+            number, parent, fields[-3], mode, root == b"/", device)
     return mounts
+
+
+def device_match(mount, info):
+    # Btrfs stat reports a per-subvolume anonymous device that can differ from
+    # the superblock device in mountinfo, so it is never claimed as verified.
+    if mount.filesystem == b"btrfs":
+        return "btrfs_subvolume_uncompared"
+    observed = os.major(info.st_dev), os.minor(info.st_dev)
+    return "matched" if observed == mount.device else "mismatch"
 
 
 def mismatch(target, info, uid):
@@ -176,7 +203,13 @@ def observe(mounts, uid):
                     result["observation"] = "stat_error"
                     continue
             result.update(mount=TARGETS[covering].label,
-                          filesystem=mount.filesystem.decode("ascii"), access=mount.access)
+                          filesystem=mount.filesystem.decode("ascii"), access=mount.access,
+                          mount_root_is_slash=mount.root_is_slash,
+                          device_match=device_match(mount, info))
+            if result["device_match"] == "mismatch":
+                # The table does not describe this object. Do not descend.
+                result["observation"] = "device_mismatch"
+                continue
             reason = mismatch(target, info, uid)
             if reason:
                 result.update(observation=reason, metadata="refuse")
