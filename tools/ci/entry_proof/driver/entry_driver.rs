@@ -39,7 +39,11 @@ const PRIVATE_BUS: &str = "/run/systemd/private";
 const RUNTIME: &str = "/run/arxcovo";
 const STATE: &str = "/var/lib/arxcovo";
 const HELD: &str = "/var/lib/arxcovo-held";
-const STATE_FILES: [&str; 3] = ["activity.lock", "activity.sqlite3", "activity.sqlite3-journal"];
+const STATE_FILES: [&str; 3] = [
+    "activity.lock",
+    "activity.sqlite3",
+    "activity.sqlite3-journal",
+];
 
 const READY: &[u8] = b"ARXENTRY1 READY\n";
 const DONE: &[u8] = b"ARXENTRY1 DONE\n";
@@ -47,6 +51,10 @@ const ACK: &[u8] = b"ARXENTRY1 ACK\n";
 const SCHEMA: &str = "arx-entry-proof/1";
 
 const POLL: Duration = Duration::from_millis(100);
+/// Pause after a terminal state before the final read. PID 1 sweeps its GC
+/// queue on the next loop iteration, so a collected unit would already read
+/// back blank (fresh object, empty invocation) and fail `same-activation`.
+const SETTLE: Duration = Duration::from_millis(300);
 const WAIT: Duration = Duration::from_secs(90);
 
 fn fail<T>(what: &'static str) -> io::Result<T> {
@@ -126,7 +134,10 @@ enum Envp {
 fn traced(path: &str, argv0: &str, args: &[&str], envp: Envp) -> io::Result<Trace> {
     let mut command = Command::new(path);
     command.arg0(argv0).args(args).env_clear();
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     let mut pairs: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
     if let Envp::Inherit | Envp::InheritPlus(_) = envp {
         pairs.extend(std::env::vars_os());
@@ -161,7 +172,15 @@ fn traced(path: &str, argv0: &str, args: &[&str], envp: Envp) -> io::Result<Trac
     if status & 0x7f != 0x7f || (status >> 8) & 0xff != SIGTRAP {
         return fail("exec stop");
     }
-    ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL);
+    if ptrace(
+        PTRACE_SETOPTIONS,
+        pid,
+        0,
+        PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL,
+    ) < 0
+    {
+        return fail("setoptions");
+    }
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut entering = true;
     let mut resume_signal = 0usize;
@@ -354,8 +373,8 @@ fn span(sig: &[u8], i: usize) -> io::Result<usize> {
             }
             Ok(j)
         }
-        b'y' | b'b' | b'n' | b'q' | b'i' | b'u' | b'x' | b't' | b'd' | b'h' | b's' | b'o' | b'g'
-        | b'v' => Ok(i),
+        b'y' | b'b' | b'n' | b'q' | b'i' | b'u' | b'x' | b't' | b'd' | b'h' | b's' | b'o'
+        | b'g' | b'v' => Ok(i),
         _ => fail("signature"),
     }
 }
@@ -444,7 +463,11 @@ fn parse(r: &mut R<'_>, sig: &[u8], i: usize) -> io::Result<V> {
 
 fn parse_body(sig: &str, body: &[u8]) -> io::Result<Vec<V>> {
     let sig = sig.as_bytes();
-    let mut r = R { b: body, p: 0, depth: 0 };
+    let mut r = R {
+        b: body,
+        p: 0,
+        depth: 0,
+    };
     let mut out = Vec::new();
     let mut i = 0;
     while i < sig.len() {
@@ -493,7 +516,14 @@ impl Bus {
         Ok(Bus { s, serial: 0 })
     }
 
-    fn call(&mut self, path: &str, iface: &str, member: &str, sig: &str, body: &[u8]) -> io::Result<Reply> {
+    fn call(
+        &mut self,
+        path: &str,
+        iface: &str,
+        member: &str,
+        sig: &str,
+        body: &[u8],
+    ) -> io::Result<Reply> {
         self.serial += 1;
         let mut w = W::new();
         for v in [b'l', 1, 0, 1] {
@@ -539,7 +569,11 @@ impl Bus {
             let mut message = head.to_vec();
             message.resize(body_start + body_len, 0);
             self.s.read_exact(&mut message[16..])?;
-            let mut r = R { b: &message[..fields_end], p: 16, depth: 0 };
+            let mut r = R {
+                b: &message[..fields_end],
+                p: 16,
+                depth: 0,
+            };
             let (mut reply_serial, mut signature) = (None, String::new());
             while r.p < fields_end {
                 r.align(8)?;
@@ -560,7 +594,10 @@ impl Bus {
                 continue; // A signal or an unrelated message.
             }
             return match head[1] {
-                2 => Ok(Reply { signature, body: message[body_start..].to_vec() }),
+                2 => Ok(Reply {
+                    signature,
+                    body: message[body_start..].to_vec(),
+                }),
                 3 => fail("error reply"),
                 _ => fail("message type"),
             };
@@ -572,7 +609,12 @@ impl Bus {
         self.call(MANAGER, MANAGER_IFACE, member, sig, body)
     }
 
-    fn unit_call(&mut self, member: &str, extra: impl FnOnce(&mut W), sig: &str) -> io::Result<Reply> {
+    fn unit_call(
+        &mut self,
+        member: &str,
+        extra: impl FnOnce(&mut W),
+        sig: &str,
+    ) -> io::Result<Reply> {
         let mut w = W::new();
         w.string(UNIT);
         extra(&mut w);
@@ -633,11 +675,21 @@ fn js(s: &str) -> String {
 }
 
 fn jlist(items: &[String]) -> String {
-    format!("[{}]", items.iter().map(|s| js(s)).collect::<Vec<_>>().join(","))
+    format!(
+        "[{}]",
+        items.iter().map(|s| js(s)).collect::<Vec<_>>().join(",")
+    )
 }
 
 fn jobj(fields: &[(&str, String)]) -> String {
-    format!("{{{}}}", fields.iter().map(|(k, v)| format!("{}:{v}", js(k))).collect::<Vec<_>>().join(","))
+    format!(
+        "{{{}}}",
+        fields
+            .iter()
+            .map(|(k, v)| format!("{}:{v}", js(k)))
+            .collect::<Vec<_>>()
+            .join(",")
+    )
 }
 
 fn jopt(v: Option<String>) -> String {
@@ -653,7 +705,9 @@ fn snapshot(bus: &mut Bus) -> io::Result<String> {
     match bus.service("ExecStopPost")? {
         V::A(items) => {
             for item in items {
-                let V::St(f) = item else { return fail("ExecStopPost") };
+                let V::St(f) = item else {
+                    return fail("ExecStopPost");
+                };
                 if f.len() != 10 {
                     return fail("ExecStopPost");
                 }
@@ -676,12 +730,38 @@ fn snapshot(bus: &mut Bus) -> io::Result<String> {
         ("result", js(&bus.service("Result")?.s()?)),
         ("main_pid", bus.service("MainPID")?.u()?.to_string()),
         ("control_pid", bus.service("ControlPID")?.u()?.to_string()),
-        ("exec_main_pid", bus.service("ExecMainPID")?.u()?.to_string()),
-        ("exec_main_code", bus.service("ExecMainCode")?.i()?.to_string()),
-        ("exec_main_status", bus.service("ExecMainStatus")?.i()?.to_string()),
-        ("exec_main_start", bus.service("ExecMainStartTimestampMonotonic")?.u()?.to_string()),
-        ("exec_main_exit", bus.service("ExecMainExitTimestampMonotonic")?.u()?.to_string()),
-        ("inactive_exit", bus.unit("InactiveExitTimestampMonotonic")?.u()?.to_string()),
+        (
+            "exec_main_pid",
+            bus.service("ExecMainPID")?.u()?.to_string(),
+        ),
+        (
+            "exec_main_code",
+            bus.service("ExecMainCode")?.i()?.to_string(),
+        ),
+        (
+            "exec_main_status",
+            bus.service("ExecMainStatus")?.i()?.to_string(),
+        ),
+        (
+            "exec_main_start",
+            bus.service("ExecMainStartTimestampMonotonic")?
+                .u()?
+                .to_string(),
+        ),
+        (
+            "exec_main_exit",
+            bus.service("ExecMainExitTimestampMonotonic")?
+                .u()?
+                .to_string(),
+        ),
+        (
+            "inactive_exit",
+            bus.unit("InactiveExitTimestampMonotonic")?.u()?.to_string(),
+        ),
+        (
+            "active_enter",
+            bus.unit("ActiveEnterTimestampMonotonic")?.u()?.to_string(),
+        ),
         ("invocation", js(&bus.invocation()?)),
         ("restart_mode", js(&bus.service("RestartMode")?.s()?)),
         ("n_restarts", bus.service("NRestarts")?.u()?.to_string()),
@@ -693,36 +773,62 @@ fn terminal(active: &str, sub: &str) -> bool {
     matches!(active, "inactive" | "failed") && matches!(sub, "dead" | "failed")
 }
 
-fn endpoint_present() -> bool {
-    fs::symlink_metadata(format!("{RUNTIME}/arxd.sock")).is_ok_and(|m| m.file_type().is_socket())
+/// PID 1 entered `active/running`: it accepted `READY=1` from the main process.
+fn ready(active: &str, sub: &str) -> bool {
+    active == "active" && sub == "running"
 }
 
-fn activation_dirs() -> u64 {
-    fs::read_dir(RUNTIME).map_or(0, |dir| {
-        dir.filter_map(Result::ok)
-            .filter(|e| e.file_name().as_encoded_bytes().starts_with(b".arxd-"))
-            .count() as u64
-    })
+/// Absence is an observation; any other error is a failed observation.
+fn absent<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn endpoint_present() -> io::Result<bool> {
+    match absent(fs::symlink_metadata(format!("{RUNTIME}/arxd.sock")))? {
+        None => Ok(false),
+        Some(m) if m.file_type().is_socket() => Ok(true),
+        Some(_) => fail("endpoint type"),
+    }
+}
+
+fn activation_dirs() -> io::Result<u64> {
+    let Some(dir) = absent(fs::read_dir(RUNTIME))? else {
+        return Ok(0);
+    };
+    let mut count = 0;
+    for entry in dir {
+        if entry?.file_name().as_encoded_bytes().starts_with(b".arxd-") {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 /// Device, inode, size and nanosecond mtime of every provisioned state file.
-fn state_fingerprint() -> Vec<(String, u64, u64, i64, i64)> {
+fn state_fingerprint() -> io::Result<Vec<(String, u64, u64, u64, i64, i64)>> {
     let mut rows = Vec::new();
-    if let Ok(dir) = fs::read_dir(STATE) {
-        for entry in dir.filter_map(Result::ok) {
-            if let Ok(m) = entry.metadata() {
-                rows.push((
-                    entry.file_name().to_string_lossy().into_owned(),
-                    m.ino(),
-                    m.size(),
-                    m.mtime(),
-                    m.mtime_nsec(),
-                ));
-            }
-        }
+    // The failed-start case moves the whole directory away.
+    let Some(dir) = absent(fs::read_dir(STATE))? else {
+        return Ok(rows);
+    };
+    for entry in dir {
+        let entry = entry?;
+        let m = entry.metadata()?;
+        rows.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            m.dev(),
+            m.ino(),
+            m.size(),
+            m.mtime(),
+            m.mtime_nsec(),
+        ));
     }
     rows.sort();
-    rows
+    Ok(rows)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -739,49 +845,76 @@ struct Watch {
     seen_running: bool,
 }
 
-/// Poll until `done(active, sub)`; record whether `running` was ever seen.
-fn wait(bus: &mut Bus, watch: &mut Watch, done: impl Fn(&str, &str) -> bool) -> io::Result<bool> {
+/// Poll until `done(active, sub)` and return the exact state that satisfied
+/// it, or `None` at the deadline. `seen_running` records only a polled
+/// `active/running`; the snapshots' `ActiveEnterTimestampMonotonic` is the
+/// independent record of a READY that fell between two polls.
+fn wait(
+    bus: &mut Bus,
+    watch: &mut Watch,
+    done: impl Fn(&str, &str) -> bool,
+) -> io::Result<Option<(String, String)>> {
     let deadline = Instant::now() + WAIT;
-    while Instant::now() < deadline {
+    loop {
         let (active, sub) = bus.state()?;
-        if sub == "running" {
+        if ready(&active, &sub) {
             watch.seen_running = true;
         }
         if done(&active, &sub) {
-            return Ok(true);
+            return Ok(Some((active, sub)));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
         }
         std::thread::sleep(POLL);
     }
-    Ok(false)
+}
+
+fn is_ready(observed: &Option<(String, String)>) -> bool {
+    observed.as_ref().is_some_and(|(a, s)| ready(a, s))
 }
 
 fn activation(bus: &mut Bus, after: After, reload: bool) -> io::Result<String> {
     let pre = snapshot(bus)?;
-    let before_invocation = bus.invocation()?;
-    let state_before = state_fingerprint();
+    let state_before = state_fingerprint()?;
     bus.unit_call("ResetFailedUnit", |_| {}, "s")?;
     let reload_before = !reload || reload_manager(bus).is_ok();
-    let start_job = bus.unit_call("StartUnit", |w| w.string("replace"), "ss").is_ok();
-    let mut watch = Watch { seen_running: false };
-    // The activation begins when PID 1 acquires a new invocation ID.
+    // The baseline is read after any reload, so the reload cannot move it.
+    let before_invocation = bus.invocation()?;
+    let start_job = bus
+        .unit_call("StartUnit", |w| w.string("replace"), "ss")
+        .is_ok();
+    let mut watch = Watch {
+        seen_running: false,
+    };
+    // The activation begins when PID 1 acquires a new, non-empty invocation ID.
     let deadline = Instant::now() + WAIT;
     let mut began = false;
     while start_job && Instant::now() < deadline {
-        if bus.invocation()? != before_invocation {
+        let invocation = bus.invocation()?;
+        if !invocation.is_empty() && invocation != before_invocation {
             began = true;
             break;
         }
         std::thread::sleep(POLL);
     }
-    let settled = began && wait(bus, &mut watch, |a, s| s == "running" || terminal(a, s))?;
+    let settled = if began {
+        wait(bus, &mut watch, |a, s| ready(a, s) || terminal(a, s))?
+    } else {
+        None
+    };
     let (mut running, mut crash, mut restart) = (None, None, None);
     let (mut endpoint_live, mut endpoint_at_crash, mut reload_mid) = (false, None, None);
-    let mut complete = settled;
-    if settled && bus.state()?.1 == "running" {
+    let mut complete = settled.is_some();
+    if is_ready(&settled) {
         running = Some(snapshot(bus)?);
-        endpoint_live = endpoint_present();
+        endpoint_live = endpoint_present()?;
         match after {
-            After::SelfExit => {}
+            After::SelfExit => {
+                // A refusal case reached READY: the host fails it. Stop now
+                // instead of waiting out the timeout.
+                bus.unit_call("StopUnit", |w| w.string("replace"), "ss")?;
+            }
             After::Stop => {
                 if reload {
                     reload_mid = Some(reload_manager(bus).is_ok());
@@ -789,14 +922,22 @@ fn activation(bus: &mut Bus, after: After, reload: bool) -> io::Result<String> {
                 bus.unit_call("StopUnit", |w| w.string("replace"), "ss")?;
             }
             After::Kill => {
-                bus.unit_call("KillUnit", |w| { w.string("main"); w.i32(9) }, "ssi")?;
-                complete = wait(bus, &mut watch, |_, s| s == "auto-restart")?;
+                bus.unit_call(
+                    "KillUnit",
+                    |w| {
+                        w.string("main");
+                        w.i32(9)
+                    },
+                    "ssi",
+                )?;
+                complete = wait(bus, &mut watch, |_, s| s == "auto-restart")?.is_some();
                 if complete {
                     crash = Some(snapshot(bus)?);
-                    endpoint_at_crash = Some(endpoint_present());
+                    endpoint_at_crash = Some(endpoint_present()?);
                     watch.seen_running = false;
-                    complete = wait(bus, &mut watch, |a, s| s == "running" || terminal(a, s))?;
-                    if complete && bus.state()?.1 == "running" {
+                    let restarted = wait(bus, &mut watch, |a, s| ready(a, s) || terminal(a, s))?;
+                    complete = restarted.is_some();
+                    if is_ready(&restarted) {
                         restart = Some(snapshot(bus)?);
                     }
                 }
@@ -804,13 +945,16 @@ fn activation(bus: &mut Bus, after: After, reload: bool) -> io::Result<String> {
             }
         }
     }
-    let mut stopped = wait(bus, &mut watch, terminal)?;
+    let mut stopped = wait(bus, &mut watch, terminal)?.is_some();
     if !stopped {
         // Never leave a restart loop running into the next case.
         let _ = bus.unit_call("StopUnit", |w| w.string("replace"), "ss");
-        stopped = wait(bus, &mut watch, terminal)?;
+        stopped = wait(bus, &mut watch, terminal)?.is_some();
         complete = false;
     }
+    // The final record must still be this activation's after PID 1's GC
+    // sweep (the driver unit's `Before=arxd.service` reference keeps it).
+    std::thread::sleep(SETTLE);
     let last = snapshot(bus)?;
     Ok(jobj(&[
         ("start_job", start_job.to_string()),
@@ -819,15 +963,21 @@ fn activation(bus: &mut Bus, after: After, reload: bool) -> io::Result<String> {
         ("reload_mid", jopt(reload_mid.map(|v: bool| v.to_string()))),
         ("seen_running", watch.seen_running.to_string()),
         ("endpoint_live", endpoint_live.to_string()),
-        ("endpoint_at_crash", jopt(endpoint_at_crash.map(|v: bool| v.to_string()))),
+        (
+            "endpoint_at_crash",
+            jopt(endpoint_at_crash.map(|v: bool| v.to_string())),
+        ),
         ("pre", pre),
         ("running", jopt(running)),
         ("crash", jopt(crash)),
         ("restart", jopt(restart)),
         ("final", last),
-        ("endpoint_after", endpoint_present().to_string()),
-        ("activation_dirs_after", activation_dirs().to_string()),
-        ("state_changed", (state_fingerprint() != state_before).to_string()),
+        ("endpoint_after", endpoint_present()?.to_string()),
+        ("activation_dirs_after", activation_dirs()?.to_string()),
+        (
+            "state_changed",
+            (state_fingerprint()? != state_before).to_string(),
+        ),
     ]))
 }
 
@@ -855,13 +1005,22 @@ fn provision() -> io::Result<()> {
     fs::set_permissions("/var/tmp", fs::Permissions::from_mode(0o1777))?;
     fs::DirBuilder::new().mode(0o700).create(STATE)?;
     for name in STATE_FILES {
-        OpenOptions::new().write(true).create_new(true).mode(0o600).open(format!("{STATE}/{name}"))?;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(format!("{STATE}/{name}"))?;
     }
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
 
+/// (label, manager entry, key). PID 1's `SetEnvironment` itself strips some
+/// keys (`sanitize_environment` in `src/core/manager.c`, systemd 259.5). Of
+/// these ten it strips only `MAINPID`; the host requires that filtering, and
+/// the entry refusal of `MAINPID` stays covered by
+/// `crates/arx-entry/src/tests/environment.rs`.
 const ENVIRONMENT: [(&str, &str, &str); 10] = [
     ("lang_altered", "LANG=C", "LANG"),
     ("language", "LANGUAGE=en_US:en", "LANGUAGE"),
@@ -877,24 +1036,114 @@ const ENVIRONMENT: [(&str, &str, &str); 10] = [
 
 /// (label, image, argv[0], remaining argv, envp)
 const DIRECT: [(&str, &str, &str, &[&str], Envp); 20] = [
-    ("role1_outside_unit", ARXD, ARXD, &["service", "run", TAG], Envp::Inherit),
-    ("role2_outside_post_stop", ARXD, ARXD, &["service", "stop-cleanup", TAG], Envp::InheritPlus("SERVICE_RESULT=success")),
-    ("run_argv0_mismatch", ARXD, "arxd", &["service", "run", TAG], Envp::Inherit),
-    ("stop_cleanup_argv0_mismatch", ARXD, "arxd", &["service", "stop-cleanup", TAG], Envp::InheritPlus("SERVICE_RESULT=success")),
-    ("run_wrong_tag", ARXD, ARXD, &["service", "run", "--unit-abi=d2-0"], Envp::Inherit),
-    ("run_extra_argument", ARXD, ARXD, &["service", "run", TAG, "extra"], Envp::Inherit),
-    ("b1_actor_missing_tag", ARXD, "arxd", &["b1-actor"], Envp::Empty),
-    ("b1_actor_wrong_argv0", ARXD, ARXD, &["b1-actor", TAG], Envp::Empty),
-    ("b1_actor_environment", ARXD, "arxd", &["b1-actor", TAG], Envp::One("A=1")),
-    ("b1_actor_extra_argument", ARXD, "arxd", &["b1-actor", TAG, "extra"], Envp::Empty),
+    (
+        "role1_outside_unit",
+        ARXD,
+        ARXD,
+        &["service", "run", TAG],
+        Envp::Inherit,
+    ),
+    (
+        "role2_outside_post_stop",
+        ARXD,
+        ARXD,
+        &["service", "stop-cleanup", TAG],
+        Envp::InheritPlus("SERVICE_RESULT=success"),
+    ),
+    (
+        "run_argv0_mismatch",
+        ARXD,
+        "arxd",
+        &["service", "run", TAG],
+        Envp::Inherit,
+    ),
+    (
+        "stop_cleanup_argv0_mismatch",
+        ARXD,
+        "arxd",
+        &["service", "stop-cleanup", TAG],
+        Envp::InheritPlus("SERVICE_RESULT=success"),
+    ),
+    (
+        "run_wrong_tag",
+        ARXD,
+        ARXD,
+        &["service", "run", "--unit-abi=d2-0"],
+        Envp::Inherit,
+    ),
+    (
+        "run_extra_argument",
+        ARXD,
+        ARXD,
+        &["service", "run", TAG, "extra"],
+        Envp::Inherit,
+    ),
+    (
+        "b1_actor_missing_tag",
+        ARXD,
+        "arxd",
+        &["b1-actor"],
+        Envp::Empty,
+    ),
+    (
+        "b1_actor_wrong_argv0",
+        ARXD,
+        ARXD,
+        &["b1-actor", TAG],
+        Envp::Empty,
+    ),
+    (
+        "b1_actor_environment",
+        ARXD,
+        "arxd",
+        &["b1-actor", TAG],
+        Envp::One("A=1"),
+    ),
+    (
+        "b1_actor_extra_argument",
+        ARXD,
+        "arxd",
+        &["b1-actor", TAG, "extra"],
+        Envp::Empty,
+    ),
     ("role4_exact", ARXD, "arxd", &["b1-actor", TAG], Envp::Empty),
-    ("test_actor_mixed", ARXD, "arxd", &["linux-test-actor", "service", "run"], Envp::Empty),
-    ("test_bootstrap_mixed", ARXD, "arxd", &["--linux-test-bootstrap", TAG], Envp::Empty),
-    ("ordinary_dispatch", ARXD, "arxd", &["service", "bogus"], Envp::Empty),
+    (
+        "test_actor_mixed",
+        ARXD,
+        "arxd",
+        &["linux-test-actor", "service", "run"],
+        Envp::Empty,
+    ),
+    (
+        "test_bootstrap_mixed",
+        ARXD,
+        "arxd",
+        &["--linux-test-bootstrap", TAG],
+        Envp::Empty,
+    ),
+    (
+        "ordinary_dispatch",
+        ARXD,
+        "arxd",
+        &["service", "bogus"],
+        Envp::Empty,
+    ),
     ("role3_exact", B1, "arxcovo-b1", &[TAG], Envp::Empty),
     ("b1_missing_tag", B1, "arxcovo-b1", &[], Envp::Empty),
-    ("b1_wrong_tag", B1, "arxcovo-b1", &["--unit-abi=d2-0"], Envp::Empty),
-    ("b1_extra_argument", B1, "arxcovo-b1", &[TAG, "x"], Envp::Empty),
+    (
+        "b1_wrong_tag",
+        B1,
+        "arxcovo-b1",
+        &["--unit-abi=d2-0"],
+        Envp::Empty,
+    ),
+    (
+        "b1_extra_argument",
+        B1,
+        "arxcovo-b1",
+        &[TAG, "x"],
+        Envp::Empty,
+    ),
     ("b1_wrong_argv0", B1, B1, &[TAG], Envp::Empty),
     ("b1_environment", B1, "arxcovo-b1", &[TAG], Envp::One("A=1")),
 ];
@@ -904,9 +1153,23 @@ fn trace_json(trace: &Trace) -> String {
         ("exit", jopt(trace.exit.map(|v| v.to_string()))),
         ("signal", jopt(trace.signal.map(|v| v.to_string()))),
         ("count", trace.count.to_string()),
-        ("syscalls", format!("[{}]", trace.distinct.iter().map(u64::to_string).collect::<Vec<_>>().join(","))),
+        (
+            "syscalls",
+            format!(
+                "[{}]",
+                trace
+                    .distinct
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        ),
         ("last", jopt(trace.last.map(|v| v.to_string()))),
-        ("exit_group_arg", jopt(trace.exit_group_arg.map(|v| v.to_string()))),
+        (
+            "exit_group_arg",
+            jopt(trace.exit_group_arg.map(|v| v.to_string())),
+        ),
     ])
 }
 
@@ -936,14 +1199,23 @@ fn summary(nonce: &[u8]) -> io::Result<String> {
     for (label, set, key) in ENVIRONMENT {
         bus.set_environment("SetEnvironment", &[set])?;
         let injected = bus.environment()?;
-        let run = activation(&mut bus, After::SelfExit, false)?;
+        // Start only when PID 1 kept the entry. A filtered entry would start
+        // an ordinary service that reaches READY, so report no activation.
+        let run = if injected.iter().any(|entry| entry == set) {
+            Some(activation(&mut bus, After::SelfExit, false)?)
+        } else {
+            None
+        };
         bus.set_environment("UnsetEnvironment", &[key])?;
         let restored = bus.environment()?;
-        environment.push((label, jobj(&[
-            ("manager_environment", jlist(&injected)),
-            ("activation", run),
-            ("restored_environment", jlist(&restored)),
-        ])));
+        environment.push((
+            label,
+            jobj(&[
+                ("manager_environment", jlist(&injected)),
+                ("activation", jopt(run)),
+                ("restored_environment", jlist(&restored)),
+            ]),
+        ));
     }
 
     let mut direct = Vec::new();
@@ -955,10 +1227,13 @@ fn summary(nonce: &[u8]) -> io::Result<String> {
     Ok(jobj(&[
         ("schema", js(SCHEMA)),
         ("nonce", js(&nonce_hex)),
-        ("manager", jobj(&[
-            ("baseline_environment", jlist(&baseline)),
-            ("unit_object", js(&unit_object)),
-        ])),
+        (
+            "manager",
+            jobj(&[
+                ("baseline_environment", jlist(&baseline)),
+                ("unit_object", js(&unit_object)),
+            ]),
+        ),
         ("lifecycle", jobj(&lifecycle)),
         ("environment", jobj(&environment)),
         ("direct", jobj(&direct)),

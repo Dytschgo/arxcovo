@@ -21,7 +21,11 @@ therefore covered only by the offline vector tests in `crates/arx-entry`
 - a Role 1 vector in a post-stop and a Role 2 vector in a main process, and
   `MainPID`, `ControlPID`, `SubState` or subgroup mismatches under the unit;
 - PID 1 itself adding `MAINPID`/`MAINPIDFDID` to a post-stop (decision A1);
-  the live guest injects both keys through `Manager.SetEnvironment` instead;
+  the live guest injects `MAINPIDFDID` through `Manager.SetEnvironment`
+  instead. That call strips `MAINPID` itself (`sanitize_environment`,
+  `src/core/manager.c`), so the guest proves the filter and starts nothing,
+  and the entry's `MAINPID` refusal stays covered offline
+  (`crates/arx-entry/src/tests/environment.rs`);
 - a failed start with no main record (a failed `ExecStart` spawn, result
   `resources`), which needs a different binary or unit.
 """
@@ -42,6 +46,7 @@ UNIT_OBJECT = "/org/freedesktop/systemd1/unit/arxd_2eservice"
 BASELINE = ["LANG=C.UTF-8", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"]
 CLD_EXITED, CLD_KILLED = 1, 2
 LAYOUT = 7  # ExitCode::Layout: a provisioned-state failure after entry.
+USAGE = 2  # `arxd: usage` from the ordinary dispatcher (`service/owner_cli.rs`).
 SIGKILL = 9
 EXIT_GROUP = 231
 # Every syscall `crates/arx-entry/src/linux_raw.rs` can issue before handoff.
@@ -61,6 +66,9 @@ ENVIRONMENT = {
     "no_color": "NO_COLOR=1", "extra_entry": "ARX_PROOF_EXTRA=1", "mainpid": "MAINPID=1",
     "mainpidfdid": "MAINPIDFDID=1",
 }
+# Entries systemd 259.5 `Manager.SetEnvironment` removes before they reach the
+# manager environment. The guest must observe the removal and start nothing.
+FILTERED = frozenset({"mainpid"})
 ACCEPT, REFUSE, ORDINARY = "accept", "refuse", "ordinary"
 DIRECT = {
     "role1_outside_unit": REFUSE, "role2_outside_post_stop": REFUSE,
@@ -112,7 +120,7 @@ def _flag(value, label):
 POST_KEYS = ("path", "argv", "pid", "start", "exit", "code", "status")
 SNAPSHOT_KEYS = ("active", "sub", "result", "main_pid", "control_pid", "exec_main_pid",
                  "exec_main_code", "exec_main_status", "exec_main_start", "exec_main_exit",
-                 "inactive_exit", "invocation", "restart_mode", "n_restarts", "stop_post")
+                 "inactive_exit", "active_enter", "invocation", "restart_mode", "n_restarts", "stop_post")
 ACTIVATION_KEYS = ("start_job", "complete", "reload_before", "reload_mid", "seen_running",
                    "endpoint_live", "endpoint_at_crash", "pre", "running", "crash", "restart",
                    "final", "endpoint_after", "activation_dirs_after", "state_changed")
@@ -124,7 +132,7 @@ def _snapshot(s, label):
     for key in ("active", "sub", "result", "restart_mode"):
         _text(s[key], label, 32)
     for key in ("main_pid", "control_pid", "exec_main_pid", "exec_main_start", "exec_main_exit",
-                "inactive_exit", "n_restarts"):
+                "inactive_exit", "active_enter", "n_restarts"):
         _u64(s[key], label)
     for key in ("exec_main_code", "exec_main_status"):
         _i32(s[key], label)
@@ -204,7 +212,8 @@ def parse(raw, nonce):
         _keys(row, ("manager_environment", "activation", "restored_environment"), label)
         _texts(row["manager_environment"], label)
         _texts(row["restored_environment"], label)
-        _activation(row["activation"], label)
+        if row["activation"] is not None:
+            _activation(row["activation"], label)
     _keys(summary["direct"], DIRECT, "summary direct")
     for name in DIRECT:
         _trace(summary["direct"][name], f"summary direct {name}")
@@ -224,12 +233,15 @@ class _Case:
             raise ProofError(f"{self.label} {check}")
 
 
+SNAPSHOTS = ("pre", "running", "crash", "restart", "final")
+
+
 def _post(case, s, status):
     """Role 2 ran once with the exact unit vector and exited `status`."""
     case.need(len(s["stop_post"]) == 1, "role2-record")
     p = s["stop_post"][0]
     case.need(p["path"] == ARXD and p["argv"] == POST_ARGV, "role2-vector")
-    case.need(p["pid"] > 0 and 0 < p["start"] < p["exit"], "role2-record")
+    case.need(p["pid"] > 0 and p["pid"] != s["exec_main_pid"] and 0 < p["start"] < p["exit"], "role2-record")
     case.need(p["code"] == CLD_EXITED and p["status"] == status, "role2-exit")
     return p
 
@@ -252,23 +264,48 @@ def _reset_post(case, s):
 def _running(case, r, pre):
     """Role 1 passed entry: PID 1 saw READY=1 from the exact main process."""
     case.need(r is not None, "role1-ready")
-    case.need(r["active"] == "active" and r["sub"] == "running", "role1-ready")
+    case.need(r["active"] == "active" and r["sub"] == "running" and r["result"] == "success", "role1-ready")
     case.need(r["main_pid"] > 0 and r["exec_main_pid"] == r["main_pid"] and r["control_pid"] == 0,
               "role1-main")
-    case.need(r["exec_main_start"] > 0 and r["exec_main_exit"] == 0, "role1-main")
-    case.need(r["restart_mode"] == "normal", "restart-mode")
+    # exec_status_start() zeroes the record at spawn: a live main has no exit.
+    case.need(r["exec_main_start"] > 0 and r["exec_main_exit"] == 0 and r["exec_main_code"] == 0
+              and r["exec_main_status"] == 0, "role1-main")
     case.need(len(r["invocation"]) == 32 and r["invocation"] != pre["invocation"], "invocation")
     case.need(r["inactive_exit"] > pre["exec_main_exit"] and r["inactive_exit"] > 0, "activation-floor")
+    case.need(r["exec_main_start"] > pre["exec_main_exit"] and r["exec_main_pid"] != pre["exec_main_pid"],
+              "fresh-main")
+    # PID 1's own record of READY: it entered active after this main spawned
+    # and after this activation left inactive, whatever the polls saw.
+    case.need(r["active_enter"] > r["exec_main_start"] and r["active_enter"] > r["inactive_exit"], "role1-ready")
     _reset_post(case, r)
 
 
+def _fresh_start(case, r, pre):
+    """A driver StartUnit (not an automatic restart) flushes NRestarts."""
+    _running(case, r, pre)
+    case.need(r["n_restarts"] == 0, "restart-count")
+
+
+def _no_ready(case, a, pre, f):
+    """No READY in this activation: none polled and none recorded by PID 1."""
+    return (not a["seen_running"] and a["running"] is None and a["crash"] is None and a["restart"] is None
+            and not a["endpoint_live"] and f["active_enter"] == pre["active_enter"]
+            and f["active_enter"] < f["inactive_exit"])
+
+
 def _clean_final(case, a, r):
+    """The final record is the same main record `r` showed, cleanly stopped."""
     f = a["final"]
     case.need(f["active"] == "inactive" and f["sub"] == "dead" and f["result"] == "success", "final-state")
     case.need(f["main_pid"] == 0 and f["control_pid"] == 0, "final-state")
-    case.need(f["invocation"] == r["invocation"] and f["exec_main_pid"] == r["main_pid"]
-              and f["inactive_exit"] == r["inactive_exit"], "same-activation")
-    case.need(f["exec_main_code"] == CLD_EXITED and f["exec_main_status"] == 0, "role1-exit")
+    # A unit PID 1 collected and reloaded reads back blank: no invocation, no
+    # main record. Every field of the main record must be the running one.
+    case.need(f["invocation"] == r["invocation"] and f["exec_main_pid"] == r["exec_main_pid"] == r["main_pid"] > 0
+              and f["exec_main_start"] == r["exec_main_start"] > 0 and f["inactive_exit"] == r["inactive_exit"]
+              and f["active_enter"] == r["active_enter"] and f["n_restarts"] == r["n_restarts"],
+              "same-activation")
+    case.need(f["exec_main_code"] == CLD_EXITED and f["exec_main_status"] == 0
+              and f["exec_main_exit"] > f["active_enter"], "role1-exit")
     _fresh(case, f, _post(case, f, 0))
     # Post-entry effects of both roles: the ordinary endpoint was published
     # while running, the store was written, and Role 2's cleanup retired the
@@ -279,6 +316,8 @@ def _clean_final(case, a, r):
 
 def _settled(case, a):
     case.need(a["start_job"] and a["complete"], "settled")
+    # The unit sets no RestartMode=: every record PID 1 reports is `normal`.
+    case.need(all(a[key] is None or a[key]["restart_mode"] == "normal" for key in SNAPSHOTS), "restart-mode")
 
 
 def _cold_start(a):
@@ -286,10 +325,12 @@ def _cold_start(a):
     _settled(case, a)
     pre = a["pre"]
     # First activation since boot: PID 1 has never left inactive for the unit.
-    case.need(pre["invocation"] == "" and pre["inactive_exit"] == 0 and pre["n_restarts"] == 0
-              and pre["exec_main_pid"] == 0, "first-activation")
+    case.need(pre["invocation"] == "" and pre["inactive_exit"] == 0 and pre["active_enter"] == 0
+              and pre["n_restarts"] == 0 and pre["exec_main_pid"] == 0 and pre["exec_main_start"] == 0,
+              "first-activation")
     case.need(a["seen_running"], "role1-ready")
-    _running(case, a["running"], pre)
+    case.need(a["crash"] is None and a["restart"] is None, "same-activation")
+    _fresh_start(case, a["running"], pre)
     _clean_final(case, a, a["running"])
 
 
@@ -297,15 +338,17 @@ def _failed_start(a):
     case = _Case("lifecycle failed_start")
     _settled(case, a)
     pre, f = a["pre"], a["final"]
-    case.need(not a["seen_running"] and a["running"] is None and not a["endpoint_live"], "pre-ready")
+    case.need(_no_ready(case, a, pre, f), "pre-ready")
     case.need(f["active"] == "failed" and f["sub"] == "failed" and f["result"] == "exit-code", "final-state")
     case.need(f["invocation"] != pre["invocation"] and len(f["invocation"]) == 32, "invocation")
     case.need(f["inactive_exit"] > pre["exec_main_exit"], "activation-floor")
+    case.need(f["exec_main_start"] > pre["exec_main_exit"] and f["exec_main_pid"] != pre["exec_main_pid"],
+              "fresh-main")
     # Exit 7 is ExitCode::Layout from `run_installed`: the entry exits only 3.
     case.need(f["exec_main_code"] == CLD_EXITED and f["exec_main_status"] == LAYOUT, "role1-exit")
     case.need(f["main_pid"] == 0 and f["control_pid"] == 0, "final-state")
     _fresh(case, f, _post(case, f, LAYOUT))
-    case.need(f["n_restarts"] == pre["n_restarts"], "restart-prevented")
+    case.need(f["n_restarts"] == pre["n_restarts"] == 0, "restart-prevented")
     case.need(not a["endpoint_after"] and a["activation_dirs_after"] == 0, "no-endpoint")
 
 
@@ -313,7 +356,8 @@ def _clean_stop(a):
     case = _Case("lifecycle clean_stop")
     _settled(case, a)
     case.need(a["seen_running"], "role1-ready")
-    _running(case, a["running"], a["pre"])
+    case.need(a["crash"] is None and a["restart"] is None, "same-activation")
+    _fresh_start(case, a["running"], a["pre"])
     _clean_final(case, a, a["running"])
 
 
@@ -321,12 +365,15 @@ def _crash_restart(a):
     crash = _Case("lifecycle crash")
     _settled(crash, a)
     r, c = a["running"], a["crash"]
-    _running(crash, r, a["pre"])
-    crash.need(c is not None and c["sub"] == "auto-restart", "auto-restart-state")
+    _fresh_start(crash, r, a["pre"])
+    crash.need(c is not None and c["active"] == "activating" and c["sub"] == "auto-restart",
+               "auto-restart-state")
     crash.need(c["result"] == "signal" and c["exec_main_code"] == CLD_KILLED
-               and c["exec_main_status"] == SIGKILL, "role1-killed")
-    crash.need(c["exec_main_pid"] == r["main_pid"] and c["invocation"] == r["invocation"]
-               and c["main_pid"] == 0, "same-activation")
+               and c["exec_main_status"] == SIGKILL and c["exec_main_exit"] > r["active_enter"], "role1-killed")
+    crash.need(c["exec_main_pid"] == r["exec_main_pid"] == r["main_pid"]
+               and c["exec_main_start"] == r["exec_main_start"] and c["invocation"] == r["invocation"]
+               and c["active_enter"] == r["active_enter"] and c["n_restarts"] == r["n_restarts"]
+               and c["main_pid"] == 0 and c["control_pid"] == 0, "same-activation")
     p = _post(crash, c, 0)
     # Role 2 ran in stop-post, before PID 1 left `*-before-auto-restart`, so
     # the `I` it read is the running one (ADR 0101, "Activation floor").
@@ -339,11 +386,12 @@ def _crash_restart(a):
 
     restart = _Case("lifecycle auto_restart")
     n = a["restart"]
+    restart.need(a["seen_running"], "role1-ready")
     _running(restart, n, c)
-    restart.need(n["n_restarts"] == c["n_restarts"] + 1, "restart-count")
+    restart.need(n["n_restarts"] == c["n_restarts"] + 1 == 1, "restart-count")
     # auto-restart -> start stays activating: the refreshed `I` is kept.
     restart.need(n["inactive_exit"] == c["inactive_exit"], "refreshed-floor")
-    restart.need(n["main_pid"] != c["exec_main_pid"], "new-main")
+    restart.need(n["main_pid"] != c["exec_main_pid"] and n["exec_main_start"] > p["exit"], "new-main")
     _clean_final(restart, a, n)
 
 
@@ -352,8 +400,10 @@ def _daemon_reload(a):
     _settled(case, a)
     case.need(a["reload_before"] is True and a["reload_mid"] is True, "reload")
     case.need(a["seen_running"], "role1-ready")
-    _running(case, a["running"], a["pre"])
-    # The reload between READY and cleanup keeps I and the invocation ID.
+    case.need(a["crash"] is None and a["restart"] is None, "same-activation")
+    _fresh_start(case, a["running"], a["pre"])
+    # The reload between READY and cleanup keeps I, the invocation ID and the
+    # whole main record (PID 1 serializes the unit; nothing collects it).
     _clean_final(case, a, a["running"])
 
 
@@ -369,25 +419,41 @@ def _environment(name, row, injected):
               and injected in row["manager_environment"], "injected")
     case.need(row["restored_environment"] == BASELINE, "restored")
     a = row["activation"]
+    case.need(a is not None, "activation")
     _settled(case, a)
     pre, f = a["pre"], a["final"]
     case.need(f["invocation"] != pre["invocation"] and len(f["invocation"]) == 32, "invocation")
-    case.need(f["active"] == "failed" and f["sub"] == "failed" and f["result"] == "exit-code", "final-state")
+    case.need(f["active"] == "failed" and f["sub"] == "failed" and f["result"] == "exit-code"
+              and f["main_pid"] == 0 and f["control_pid"] == 0, "final-state")
     case.need(f["exec_main_code"] == CLD_EXITED and f["exec_main_status"] == 3, "role1-exit")
+    case.need(f["inactive_exit"] > pre["exec_main_exit"], "activation-floor")
+    case.need(f["exec_main_start"] > pre["exec_main_exit"] and f["exec_main_pid"] != pre["exec_main_pid"],
+              "fresh-main")
     # The same record shape passes in the lifecycle cases; only the injected
     # entry differs, and both roles refused it.
     _fresh(case, f, _post(case, f, 3))
     # Zero post-entry effect: no READY, endpoint, activation directory or
     # store write, and no restart (status 3 is in RestartPreventExitStatus).
-    case.need(not a["seen_running"] and a["running"] is None and not a["endpoint_live"], "role1-effects")
+    case.need(_no_ready(case, a, pre, f), "role1-effects")
     case.need(not a["endpoint_after"] and a["activation_dirs_after"] == 0 and not a["state_changed"],
               "post-entry-effects")
-    case.need(f["n_restarts"] == pre["n_restarts"], "restart-prevented")
+    case.need(f["n_restarts"] == pre["n_restarts"] == 0, "restart-prevented")
+
+
+def _filtered(name, row, injected):
+    """PID 1 removed the entry in SetEnvironment, so the guest started nothing."""
+    case = _Case(f"environment {name}")
+    key = injected.split("=", 1)[0] + "="
+    case.need(row["manager_environment"] == BASELINE
+              and not any(entry.startswith(key) for entry in row["manager_environment"]), "filtered")
+    case.need(row["activation"] is None, "not-started")
+    case.need(row["restored_environment"] == BASELINE, "restored")
 
 
 def _direct(name, t, expected):
     case = _Case(f"direct {name}")
-    case.need(t["signal"] is None and t["exit"] is not None and 0 < t["count"] <= 1 << 20, "exit")
+    case.need(t["signal"] is None and t["exit"] is not None and 0 < t["count"] <= 1 << 20
+              and len(t["syscalls"]) <= t["count"], "exit")
     calls = set(t["syscalls"])
     case.need(t["last"] == EXIT_GROUP and EXIT_GROUP in calls and t["exit_group_arg"] == t["exit"], "exit-group")
     if expected == REFUSE:
@@ -400,7 +466,9 @@ def _direct(name, t, expected):
     if expected == ACCEPT:
         case.need(t["exit"] == 0, "accept-status")
     else:
-        case.need(t["exit"] != 3, "ordinary-status")
+        # Past the entry, the ordinary dispatcher rejects `service bogus`
+        # with its usage status, never 3 or a panic.
+        case.need(t["exit"] == USAGE, "ordinary-status")
 
 
 def evaluate(summary):
@@ -415,12 +483,12 @@ def evaluate(summary):
     _crash_restart(life["crash_restart"])
     _daemon_reload(life["daemon_reload"])
     for name, injected in ENVIRONMENT.items():
-        _environment(name, summary["environment"][name], injected)
+        (_filtered if name in FILTERED else _environment)(name, summary["environment"][name], injected)
     for name, expected in DIRECT.items():
         _direct(name, summary["direct"][name], expected)
     return {
         "lifecycle": {case: "pass" for case in CASES},
-        "environment": {name: "refused" for name in ENVIRONMENT},
+        "environment": {name: "filtered" if name in FILTERED else "refused" for name in ENVIRONMENT},
         "direct": {name: DIRECT[name] for name in DIRECT},
         "locale_baseline": "accepted",
     }

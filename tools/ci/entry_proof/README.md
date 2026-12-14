@@ -29,6 +29,7 @@ read-only dispatch check, never QEMU.
    - `dispatch.confirm()` requires this run to be the only dispatch of `linux-entry-proof-live.yml` for that SHA, and main to still point at it.
 2. **Build and audit** (`binaries.py`).
    - One locked, offline release `x86_64-unknown-linux-musl` build produces `arxd` and `arxcovo-b1`. It uses the pinned static SQLite/musl recipe, and the bound-SQLite inventory check runs on its messages.
+   - Each executable is read once into a private copy. Cargo normally hard-links `release/<bin>` from `release/deps/<crate>-<hash>`, so two links pass only when the other is that one private regular file in the same target's `deps/`; a third link, a symlink, a writable or foreign file, or any alias outside `deps/` refuses.
    - `readelf` confirms a static PIE.
    - Before sealing, `tools/ci/entry_verify/verify_entry.py` runs with GNU objdump on those exact bytes:
      - `arxd` with `arx_gated_service_run=arx_role_gate_service_run:1`, `arx_gated_stop_cleanup=arx_role_gate_stop_cleanup:2` and `arx_gated_b1_actor=arx_role_gate_b1_actor:4`;
@@ -41,7 +42,7 @@ read-only dispatch check, never QEMU.
    - an ordinary standard-rights `/etc/arxcovo/arxd.json` (0600 in a 0700 directory);
    - the split `/usr/sbin`, so that `default_PATH()` gives the pinned `PATH`.
 
-   Nothing enables `arxd.service`. `default.target` requires only the driver's socket and service.
+   Nothing enables `arxd.service`. `default.target` requires only the driver's socket and service. The driver unit orders itself `Before=arxd.service`: that file dependency is PID 1's reference to the unit, so `systemd 259.5` never garbage-collects the inactive `arxd.service` (and its last record) between activations or across `Reload`. Ordering pulls nothing in and starts nothing.
 4. **Boot** (`protocol.py`). The argv is the frozen proof 2 one: `-accel tcg,thread=single`, `-nic none`, no `-net` and no `-enable-kvm`, with `virtio-serial-pci` placed before `virtserialport` named `org.arxcovo.entry_proof`. The guest sees `/dev/vport0p1`. `arx-entry-proof.socket` (`ListenSpecial=`) hands that port to the driver service as fd 0. Both success and failure power the guest off.
 5. **Exchange.** The guest sends `ARXENTRY1 READY`. The host sends 32 random bytes. The guest echoes them, then sends a u32be length, the summary JSON and `ARXENTRY1 DONE`. The host replies `ACK`. The host then requires a clean EOF and QEMU exit status 0.
 6. **Evidence** (`evidence.py`). The summary must be ASCII JSON with no duplicate keys and the exact schema, and must echo the nonce. Every failure label is a fixed host string; no guest byte reaches it.
@@ -51,10 +52,12 @@ read-only dispatch check, never QEMU.
 The driver talks to PID 1's private bus (`/run/systemd/private`). Before each activation it calls `ResetFailedUnit`. For every snapshot it reads:
 
 - `ActiveState`, `SubState`, `Result`, `MainPID`, `ControlPID`, `ExecMain*`;
-- `InactiveExitTimestampMonotonic`, `InvocationID`, `RestartMode`, `NRestarts`;
+- `InactiveExitTimestampMonotonic`, `ActiveEnterTimestampMonotonic` (PID 1's own record of READY, independent of polling), `InvocationID`, `RestartMode`, `NRestarts`;
 - the `ExecStopPost` record (path, argv, pid, monotonic start and exit, code, status).
 
-It also records the `/run/arxcovo/arxd.sock` endpoint, the activation directories and a fingerprint of the state files.
+It also records the `/run/arxcovo/arxd.sock` endpoint, the activation directories and a fingerprint of the state files. Only absence (`NotFound`) reads as "absent"; any other observation error fails the driver. An activation begins only on a new, non-empty `InvocationID` read after any reload. The final snapshot is read 300 ms after the terminal state, past PID 1's GC sweep.
+
+Every snapshot must report `RestartMode=normal`. The `running`, `crash` and `final` snapshots of one activation must carry the same main record (invocation, `ExecMainPID`, `ExecMainStartTimestamp`, `I`, READY time and `NRestarts`), so a collected-and-reloaded blank unit or a stale record fails.
 
 | Case | Driven by | Accepted when (beyond exit status) |
 | --- | --- | --- |
@@ -65,7 +68,9 @@ It also records the `/run/arxcovo/arxd.sock` endpoint, the activation directorie
 | (v) automatic restart | `Restart=on-failure`, default `RestartMode=normal` | `I` refreshed past the crash and the post-stop; new invocation and main PID; `NRestarts` + 1; READY again |
 | (vi) after `daemon-reload` | `Reload` before start and between READY and stop | READY and Role 2 accepted; `I` and the invocation are kept |
 
-Environment vectors: `Manager.SetEnvironment` injects one of `LANG=C`, `LANGUAGE`, `LC_ALL`, `LC_CTYPE`, `TERM`, `COLORTERM`, `NO_COLOR`, an extra entry, `MAINPID` or `MAINPIDFDID`. One activation follows, then `UnsetEnvironment` restores the exact baseline. Both roles must refuse with status 3, and the outside record must show **no** post-entry effect: no READY, no endpoint, no activation directory, no store write and no restart. The same record shape passes in the lifecycle cases.
+Environment vectors: `Manager.SetEnvironment` injects one of `LANG=C`, `LANGUAGE`, `LC_ALL`, `LC_CTYPE`, `TERM`, `COLORTERM`, `NO_COLOR`, an extra entry or `MAINPIDFDID`. The driver starts the unit only when the entry is in `Manager.Environment`. One activation follows, then `UnsetEnvironment` restores the exact baseline. Both roles must refuse with status 3, and the outside record must show **no** post-entry effect: no READY (polled or recorded by PID 1), no endpoint, no activation directory, no store write and no restart. The same record shape passes in the lifecycle cases.
+
+`MAINPID` is different: `systemd 259.5` strips it inside `SetEnvironment` (`sanitize_environment`, `src/core/manager.c`), so the manager environment must stay exactly the baseline and the driver starts nothing. Its verdict is `filtered`. The entry's own `MAINPID` refusal stays covered by `crates/arx-entry/src/tests/environment.rs`. Of the ten entries, only `MAINPID` is in that filter list.
 
 Direct vectors run under a `ptrace` syscall trace, which is the outside observer:
 
@@ -75,7 +80,7 @@ Direct vectors run under a `ptrace` syscall trace, which is the outside observer
 - reserved test words mixed in;
 - an ordinary dispatch.
 
-A refusal must issue only the entry's raw syscalls (`crates/arx-entry/src/linux_raw.rs`), ending in `exit_group(3)`. An accept or an ordinary dispatch must show musl startup (`arch_prctl`, `set_tid_address`) after the entry. Exit status 3 alone never passes: `ExitCode::Config` is also 3.
+A refusal must issue only the entry's raw syscalls (`crates/arx-entry/src/linux_raw.rs`), ending in `exit_group(3)`. An accept or an ordinary dispatch must show musl startup (`arch_prctl`, `set_tid_address`) after the entry. An accept exits 0. The ordinary dispatch (`arxd service bogus`) must exit with the usage status 2 through `exit_group(2)`. Exit status 3 alone never passes: `ExitCode::Config` is also 3.
 
 Cases an unmodified `systemd 259.5` cannot produce are covered only by the `crates/arx-entry` offline vectors. The list is in the `evidence.py` docstring.
 
@@ -91,7 +96,7 @@ Everything shares the 780 s `BUDGET_NS`, and the job timeout is 15 minutes. Thes
 | QEMU staging | under 30 s |
 | One TCG boot | about 2–3 min |
 
-The boot runs five lifecycle activations, ten environment activations (each refused before READY) and twenty traced exec vectors. Any step that crosses the shared cutoff fails closed with `deadline`.
+The boot runs five lifecycle activations, nine environment activations (each refused before READY; `MAINPID` is filtered by PID 1 and starts nothing) and twenty traced exec vectors. Staging builds only the control account image the frozen initramfs mounts. Any step that crosses the shared cutoff fails closed with `deadline`.
 
 ## Offline tests
 
@@ -103,5 +108,6 @@ Run `python -I -B -m unittest discover -s tools/ci/entry_proof -p 'test_*.py' -v
 - protocol framing and its negatives (tampered nonce, truncated data, oversized summary, missing DONE, trailing data);
 - the evidence schema and every verdict, including missing observer evidence and an unexpected exit code;
 - the `verify_entry` gate wiring for both binaries;
+- the Cargo hard-link admission of the release executables, and the single control account image;
 - the verbatim unit, root modes and debugfs readback;
 - the agreement between the driver source and the host constants.

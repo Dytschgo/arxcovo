@@ -1,8 +1,12 @@
 """The static build and `verify_entry` gate wiring for both guest binaries."""
 
 import importlib.util
+import os
 from pathlib import Path
+import stat
 import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -119,6 +123,112 @@ class Build(unittest.TestCase):
         self.assertIn(f"/{rootfs.ARXD} service run --unit-abi=d2-1", unit)
         self.assertEqual(rootfs.ARXD, "usr/local/libexec/arxcovo/arxd")
         self.assertEqual(rootfs.B1, "usr/local/libexec/arxcovo/arxcovo-b1")
+
+
+UID = 1001
+
+
+def info(ino=7, nlink=1, mode=stat.S_IFREG | 0o755, uid=UID, dev=3, size=4096):
+    return SimpleNamespace(st_mode=mode, st_uid=uid, st_nlink=nlink, st_dev=dev, st_ino=ino, st_size=size)
+
+
+DEPS = info(ino=2, mode=stat.S_IFDIR | 0o755)
+
+
+class CargoLinks(unittest.TestCase):
+    """Cargo 1.95 hard-links release/<bin> from release/deps/<crate>-<hash>."""
+
+    def check(self, exe, entries, name="arxd", deps=DEPS):
+        binaries.link_check(exe, deps, entries, name, UID)
+
+    def refuse(self, exe, entries, name="arxd", deps=DEPS):
+        with self.assertRaises(ValueError):
+            self.check(exe, entries, name, deps)
+
+    def test_single_link_is_accepted(self):
+        self.check(info(), [])
+        self.check(info(), [], deps=None)
+
+    def test_ordinary_cargo_pair_in_deps_is_accepted(self):
+        exe = info(nlink=2)
+        self.check(exe, [("arxd-0123abcd", info(nlink=2)), ("arxd-0123abcd.d", info(ino=9)),
+                         ("libother-1.rlib", info(ino=10))])
+        self.check(exe, [("arxcovo_b1-feedface", info(nlink=2))], name="arxcovo-b1")
+
+    def test_external_alias_outside_deps_is_refused(self):
+        # Two links, but the second is not in deps/: an alias somewhere else.
+        exe = info(nlink=2)
+        self.refuse(exe, [("arxd-0123abcd", info(ino=8, nlink=1))])
+        self.refuse(exe, [])
+        self.refuse(exe, [("arxd-0123abcd", info(nlink=2, dev=4))])
+        self.refuse(exe, [("arxd-0123abcd", info(nlink=2))], deps=None)
+
+    def test_unexpected_names_or_kinds_in_deps_are_refused(self):
+        exe = info(nlink=2)
+        for entries in ([("evil", info(nlink=2))],
+                        [("arxcovo_b1-1", info(nlink=2))],
+                        [("arxd-1", info(nlink=2)), ("arxd-2", info(nlink=2))],
+                        [("arxd-1", info(nlink=2, mode=stat.S_IFREG | 0o777))],
+                        [("arxd-1", info(nlink=2, uid=0))]):
+            with self.subTest(entries=entries):
+                self.refuse(exe, entries)
+        for deps in (info(ino=2, mode=stat.S_IFDIR | 0o777), info(ino=2, mode=stat.S_IFDIR | 0o755, uid=0),
+                     info(ino=2, mode=stat.S_IFLNK | 0o777), info(ino=2, mode=stat.S_IFDIR | 0o755, dev=9)):
+            with self.subTest(deps=deps):
+                self.refuse(exe, [("arxd-1", info(nlink=2))], deps=deps)
+
+    def test_three_links_are_refused(self):
+        self.refuse(info(nlink=3), [("arxd-1", info(nlink=3))])
+        self.refuse(info(nlink=0), [])
+
+    def test_symlinks_writable_and_foreign_files_are_refused(self):
+        for exe in (info(mode=stat.S_IFLNK | 0o777), info(mode=stat.S_IFREG | 0o775),
+                    info(mode=stat.S_IFREG | 0o757), info(mode=stat.S_IFREG | 0o4755),
+                    info(mode=stat.S_IFREG | 0o644), info(uid=0)):
+            with self.subTest(exe=exe):
+                self.refuse(exe, [])
+
+
+@unittest.skipUnless(os.name == "posix" and hasattr(os, "getuid"), "POSIX links and modes")
+class CargoLinksOnDisk(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.release = Path(self.directory.name) / "release"
+        (self.release / "deps").mkdir(parents=True, mode=0o755)
+        os.chmod(self.release / "deps", 0o755)
+        self.deps = self.release / "deps" / "arxd-0123abcd"
+        self.deps.write_bytes(b"\x7fELF\x02\x01" + b"\0" * 58)
+        os.chmod(self.deps, 0o755)
+        self.exe = self.release / "arxd"
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def test_single_and_cargo_linked_executables_read(self):
+        os.link(self.deps, self.exe)
+        self.assertEqual(binaries.read_release(self.exe, 1024), self.deps.read_bytes())
+        self.exe.unlink()
+        self.exe.write_bytes(self.deps.read_bytes())
+        os.chmod(self.exe, 0o755)
+        self.assertEqual(binaries.read_release(self.exe, 1024), self.deps.read_bytes())
+
+    def test_external_alias_and_third_link_refuse(self):
+        outside = Path(self.directory.name) / "alias"
+        os.link(self.deps, outside)
+        self.deps.unlink()
+        os.link(outside, self.exe)
+        self.assertEqual(self.exe.lstat().st_nlink, 2)
+        with self.assertRaises(ValueError):
+            binaries.read_release(self.exe, 1024)  # Two links, the other outside deps/.
+        os.link(outside, self.deps)
+        self.assertEqual(self.exe.lstat().st_nlink, 3)
+        with self.assertRaises(ValueError):
+            binaries.read_release(self.exe, 1024)  # The Cargo pair plus an alias.
+
+    def test_symlink_refuses(self):
+        os.symlink(self.deps, self.exe)
+        with self.assertRaises(ValueError):
+            binaries.read_release(self.exe, 1024)
 
 
 if __name__ == "__main__":

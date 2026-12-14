@@ -39,7 +39,7 @@ def post(pid=0, start=0, exit=0, code=0, status=0):
 def snap(**fields):
     base = {"active": "inactive", "sub": "dead", "result": "success", "main_pid": 0, "control_pid": 0,
             "exec_main_pid": 0, "exec_main_code": 0, "exec_main_status": 0, "exec_main_start": 0,
-            "exec_main_exit": 0, "inactive_exit": 0, "invocation": "", "restart_mode": "normal",
+            "exec_main_exit": 0, "inactive_exit": 0, "active_enter": 0, "invocation": "", "restart_mode": "normal",
             "n_restarts": 0, "stop_post": [post()]}
     assert fields.keys() <= base.keys()
     return base | fields
@@ -54,11 +54,13 @@ def activation(pre, final, **fields):
 
 
 def running(clock, n_restarts=0, inactive_exit=None):
+    # I (left inactive) < L (main spawned) < A (READY: entered active).
     i = inactive_exit if inactive_exit is not None else clock.tick()
     main = clock.pid()
+    start = clock.tick()
     return snap(active="active", sub="running", main_pid=main, exec_main_pid=main,
-                exec_main_start=clock.tick(), inactive_exit=i, invocation=clock.invocation(),
-                n_restarts=n_restarts)
+                exec_main_start=start, inactive_exit=i, active_enter=clock.tick(),
+                invocation=clock.invocation(), n_restarts=n_restarts)
 
 
 def stopped(clock, r, status=0, post_status=0, **fields):
@@ -66,7 +68,7 @@ def stopped(clock, r, status=0, post_status=0, **fields):
     u = clock.tick()
     return snap(exec_main_pid=r["exec_main_pid"], exec_main_code=1, exec_main_status=status,
                 exec_main_start=r["exec_main_start"], exec_main_exit=x, inactive_exit=r["inactive_exit"],
-                invocation=r["invocation"], n_restarts=r["n_restarts"],
+                active_enter=r["active_enter"], invocation=r["invocation"], n_restarts=r["n_restarts"],
                 stop_post=[post(clock.pid(), u, clock.tick(), 1, post_status)]) | fields
 
 
@@ -82,7 +84,8 @@ def refused_case(clock, pre, status, **fields):
     u = clock.tick()
     final = snap(active="failed", sub="failed", result="exit-code", exec_main_pid=clock.pid(),
                  exec_main_code=1, exec_main_status=status, exec_main_start=l, exec_main_exit=x,
-                 inactive_exit=i, invocation=clock.invocation(), n_restarts=pre["n_restarts"],
+                 inactive_exit=i, active_enter=pre["active_enter"], invocation=clock.invocation(),
+                 n_restarts=pre["n_restarts"],
                  stop_post=[post(clock.pid(), u, clock.tick(), 1, status)])
     return activation(pre, final, seen_running=False, endpoint_live=False, state_changed=False, **fields)
 
@@ -94,7 +97,8 @@ def crash_case(clock, pre):
     p = post(clock.pid(), u, clock.tick(), 1, 0)
     c = snap(active="activating", sub="auto-restart", result="signal", exec_main_pid=r["main_pid"],
              exec_main_code=2, exec_main_status=9, exec_main_start=r["exec_main_start"], exec_main_exit=x,
-             inactive_exit=clock.tick(), invocation=r["invocation"], stop_post=[p])
+             inactive_exit=clock.tick(), active_enter=r["active_enter"], invocation=r["invocation"],
+             n_restarts=r["n_restarts"], stop_post=[p])
     n = running(clock, n_restarts=1, inactive_exit=c["inactive_exit"])
     return activation(pre, stopped(clock, n), running=r, crash=c, restart=n, endpoint_at_crash=False)
 
@@ -119,6 +123,11 @@ def passing():
     environment = {}
     pre = life["daemon_reload"]["final"]
     for name, entry in evidence.ENVIRONMENT.items():
+        if name in evidence.FILTERED:
+            # PID 1 strips the entry in SetEnvironment; nothing is started.
+            environment[name] = {"manager_environment": list(evidence.BASELINE), "activation": None,
+                                 "restored_environment": list(evidence.BASELINE)}
+            continue
         a = refused_case(clock, pre, 3)
         environment[name] = {"manager_environment": evidence._merge(evidence.BASELINE, entry),
                              "activation": a, "restored_environment": list(evidence.BASELINE)}
@@ -129,6 +138,10 @@ def passing():
         "lifecycle": life, "environment": environment,
         "direct": {name: trace(kind) for name, kind in evidence.DIRECT.items()},
     }
+
+
+def evidence_snap():
+    return snap()
 
 
 def raw(summary):
@@ -214,8 +227,8 @@ class Verdicts(unittest.TestCase):
         self.check(killed, "lifecycle crash role1-killed")
 
         def env_status(s):
-            s["environment"]["mainpid"]["activation"]["final"]["exec_main_status"] = 7
-        self.check(env_status, "environment mainpid role1-exit")
+            s["environment"]["mainpidfdid"]["activation"]["final"]["exec_main_status"] = 7
+        self.check(env_status, "environment mainpidfdid role1-exit")
 
     def test_freshness_and_activation_floor(self):
         def stale(s):
@@ -295,6 +308,138 @@ class Verdicts(unittest.TestCase):
         def baseline(s):
             s["manager"]["baseline_environment"] = list(reversed(evidence.BASELINE))
         self.check(baseline, "manager baseline-environment")
+
+    def test_every_snapshot_requires_normal_restart_mode(self):
+        for path in (("lifecycle", "crash_restart", "crash"), ("lifecycle", "crash_restart", "restart"),
+                     ("lifecycle", "clean_stop", "final"), ("lifecycle", "cold_start", "pre")):
+            def mutate(s, path=path):
+                s[path[0]][path[1]][path[2]]["restart_mode"] = "direct"
+            label = {"crash_restart": "crash", "clean_stop": "clean_stop", "cold_start": "cold_start"}[path[1]]
+            with self.subTest(path=path):
+                self.check(mutate, f"lifecycle {label} restart-mode")
+
+        def environment(s):
+            s["environment"]["term"]["activation"]["final"]["restart_mode"] = "debug"
+        self.check(environment, "environment term restart-mode")
+
+    def test_final_is_bound_to_the_running_main_record(self):
+        for key, value in (("exec_main_start", 1), ("exec_main_pid", 4242), ("invocation", "f" * 32),
+                           ("active_enter", 1), ("inactive_exit", 2), ("n_restarts", 1)):
+            def mutate(s, key=key, value=value):
+                s["lifecycle"]["clean_stop"]["final"][key] = value
+            with self.subTest(key=key):
+                self.check(mutate, "lifecycle clean_stop same-activation")
+
+        def restart_final(s):
+            a = s["lifecycle"]["crash_restart"]
+            a["final"]["exec_main_pid"] = a["running"]["exec_main_pid"]
+        self.check(restart_final, "lifecycle auto_restart same-activation")
+
+        def exit_before_ready(s):
+            f = s["lifecycle"]["daemon_reload"]["final"]
+            f["exec_main_exit"] = f["active_enter"]
+        self.check(exit_before_ready, "lifecycle daemon_reload role1-exit")
+
+    def test_collected_unit_reloaded_blank_fails(self):
+        # PID 1 collected an unreferenced inactive unit and a property read
+        # loaded a fresh object: inactive/dead/success with no record at all.
+        for name in ("cold_start", "clean_stop", "daemon_reload"):
+            def mutate(s, name=name):
+                s["lifecycle"][name]["final"] = evidence_snap()
+            with self.subTest(name=name):
+                self.check(mutate, f"lifecycle {name} same-activation")
+
+        def crash(s):
+            s["lifecycle"]["crash_restart"]["final"] = evidence_snap()
+        self.check(crash, "lifecycle auto_restart same-activation")
+
+    def test_crash_is_bound_to_the_running_main_record(self):
+        for key, value in (("exec_main_start", 1), ("exec_main_pid", 4242), ("invocation", "e" * 32),
+                           ("active_enter", 3), ("control_pid", 5)):
+            def mutate(s, key=key, value=value):
+                s["lifecycle"]["crash_restart"]["crash"][key] = value
+            with self.subTest(key=key):
+                self.check(mutate, "lifecycle crash same-activation")
+
+        def state(s):
+            s["lifecycle"]["crash_restart"]["crash"]["active"] = "failed"
+        self.check(state, "lifecycle crash auto-restart-state")
+
+        def early(s):
+            a = s["lifecycle"]["crash_restart"]
+            # Spawned no later than Role 2's exit: not the restart's own main.
+            a["restart"]["exec_main_start"] = a["crash"]["stop_post"][0]["exit"]
+        self.check(early, "lifecycle auto_restart new-main")
+
+    def test_running_needs_pid1_ready_record_and_flushed_restarts(self):
+        def ready(s):
+            r = s["lifecycle"]["clean_stop"]["running"]
+            r["active_enter"] = r["exec_main_start"]
+        self.check(ready, "lifecycle clean_stop role1-ready")
+
+        def exited(s):
+            s["lifecycle"]["cold_start"]["running"]["exec_main_code"] = 1
+        self.check(exited, "lifecycle cold_start role1-main")
+
+        def count(s):
+            a = s["lifecycle"]["daemon_reload"]
+            a["running"]["n_restarts"] = a["final"]["n_restarts"] = 2
+        self.check(count, "lifecycle daemon_reload restart-count")
+
+    def test_ready_between_polls_still_fails_a_refusal(self):
+        # The polls missed active/running, but PID 1 recorded READY.
+        def environment(s):
+            a = s["environment"]["extra_entry"]["activation"]
+            a["final"]["active_enter"] = a["final"]["exec_main_exit"] - 1
+        self.check(environment, "environment extra_entry role1-effects")
+
+        def failed(s):
+            a = s["lifecycle"]["failed_start"]
+            a["final"]["active_enter"] = a["final"]["exec_main_exit"] - 1
+        self.check(failed, "lifecycle failed_start pre-ready")
+
+    def test_ordinary_dispatch_requires_usage_status_two(self):
+        summary = passing()
+        self.assertEqual(summary["direct"]["ordinary_dispatch"]["exit"], evidence.USAGE)
+        self.assertEqual(summary["direct"]["ordinary_dispatch"]["exit_group_arg"], 2)
+        evidence.evaluate(evidence.parse(raw(summary), NONCE))
+        for status in (101, 1, 0, 3):
+            def mutate(s, status=status):
+                t = s["direct"]["ordinary_dispatch"]
+                t["exit"] = t["exit_group_arg"] = status
+            with self.subTest(status=status):
+                self.check(mutate, "direct ordinary_dispatch ordinary-status")
+
+        def group(s):
+            s["direct"]["ordinary_dispatch"]["exit_group_arg"] = 101
+        self.check(group, "direct ordinary_dispatch exit-group")
+
+    def test_mainpid_is_filtered_and_mainpidfdid_injected(self):
+        verdict = evidence.evaluate(evidence.parse(raw(passing()), NONCE))
+        self.assertEqual(verdict["environment"]["mainpid"], "filtered")
+        self.assertEqual(verdict["environment"]["mainpidfdid"], "refused")
+        self.assertEqual(evidence.FILTERED, frozenset({"mainpid"}))
+
+        def kept(s):
+            s["environment"]["mainpid"]["manager_environment"] = evidence._merge(evidence.BASELINE, "MAINPID=1")
+        self.check(kept, "environment mainpid filtered")
+
+        def started(s):
+            s["environment"]["mainpid"]["activation"] = copy.deepcopy(
+                s["environment"]["mainpidfdid"]["activation"])
+        self.check(started, "environment mainpid not-started")
+
+        def unrestored(s):
+            s["environment"]["mainpid"]["restored_environment"] = []
+        self.check(unrestored, "environment mainpid restored")
+
+        def dropped(s):
+            s["environment"]["mainpidfdid"]["manager_environment"] = list(evidence.BASELINE)
+        self.check(dropped, "environment mainpidfdid injected")
+
+        def skipped(s):
+            s["environment"]["mainpidfdid"]["activation"] = None
+        self.check(skipped, "environment mainpidfdid activation")
 
     def test_altered_lang_replaces_the_baseline_entry(self):
         merged = evidence._merge(evidence.BASELINE, "LANG=C")

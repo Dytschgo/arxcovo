@@ -93,6 +93,28 @@ class Units(unittest.TestCase):
         self.assertIn("ExecStopPost=/usr/local/libexec/arxcovo/arxd service stop-cleanup --unit-abi=d2-1", unit)
         self.assertNotIn("RestartMode", unit)
 
+    def test_driver_pins_the_service_in_pid1_without_pulling_it_in(self):
+        # PID 1 collects an unreferenced inactive unit; the driver's ordering
+        # edge is the only reference, and it neither enables nor starts it.
+        service = rootfs.DRIVER_SERVICE.decode("ascii")
+        head, _, body = service.partition("[Service]\n")
+        self.assertTrue(head.startswith("[Unit]\n"))
+        self.assertIn("Before=arxd.service\n", head.splitlines(keepends=True))
+        self.assertEqual([line for line in service.splitlines() if "arxd" in line], ["Before=arxd.service"])
+        for directive in ("Wants", "Requires", "Requisite", "BindsTo", "PartOf", "Upholds", "OnSuccess",
+                          "OnFailure", "PropagatesReloadTo", "PropagatesStopTo", "StopPropagatedFrom"):
+            self.assertFalse(any(line.startswith(directive + "=") and "arxd" in line
+                                 for line in service.splitlines()), directive)
+        self.assertIn("Type=exec\n", body)  # No pending start job for arxd.service to order behind.
+        units = rootfs.units()
+        for name in ("etc/systemd/system/arx-entry-proof.socket", "etc/systemd/system/default.target"):
+            self.assertNotIn(b"arxd", units[name], name)
+        # The packaged unit itself stays byte for byte, with no reverse edge.
+        packaged = (ROOT / "packaging/linux/arxd.service").read_bytes()
+        self.assertEqual(units[rootfs.UNIT], packaged)
+        self.assertEqual((len(packaged), hashlib.sha256(packaged).hexdigest()), rootfs.UNIT_PIN)
+        self.assertNotIn(b"arx-entry-proof", packaged)
+
     def test_config_is_ordinary_standard_rights_without_secrets(self):
         self.assertNotIn(b"arx-entry-proof\"", rootfs.SERVICE_CONFIG.replace(b'"principal":"arx-entry-proof"', b""))
         self.assertIn(b'"rights":"standard"', rootfs.SERVICE_CONFIG)

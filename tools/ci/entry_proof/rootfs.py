@@ -5,6 +5,17 @@ initramfs are the frozen proof 2 pins (`tools/ci/paired_nss`). This module adds
 only the Proof 3 entries below. `packaging/linux/arxd.service` and its
 standard-rights drop-in are copied byte for byte. Nothing enables or starts
 `arxd.service`: only the driver starts it, through PID 1's private bus.
+
+The driver unit orders itself `Before=arxd.service`. In `systemd 259.5` a
+file dependency adds a `References=`/`ReferencedBy=` edge
+(`load-fragment.c` `config_parse_unit_deps`, `unit_add_dependency` with
+`add_reference`), and `unit_gc_sweep` keeps every unit referenced by a unit
+that cannot be collected. While the driver runs, PID 1 therefore never
+unloads the inactive `arxd.service` between activations, across
+`ResetFailedUnit`, `StopUnit` or `Reload`, so the clean-stop record the
+driver reads back is the one that activation left, not a freshly loaded
+blank unit. Ordering pulls nothing in and starts nothing, and the driver is
+`Type=exec`, so it has no pending job that `arxd.service` could wait on.
 """
 
 import hashlib
@@ -66,6 +77,7 @@ DRIVER_SERVICE = (
     b"Description=Arxcovo Proof 3 entry driver\n"
     b"Requires=arx-entry-proof.socket\n"
     b"After=arx-entry-proof.socket\n"
+    b"Before=arxd.service\n"
     b"StartLimitIntervalSec=infinity\n"
     b"StartLimitBurst=1\n"
     b"SuccessAction=poweroff-force\n"

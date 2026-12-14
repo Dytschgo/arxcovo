@@ -67,6 +67,21 @@ def _accounts_expected():
     return expected
 
 
+def control_account_image(job, mke2fs, deadline):
+    """Only the fixed control account view the frozen initramfs mounts.
+
+    The same frozen builder steps as `account_images.build_userdb_images`,
+    without its second (changed) image, which Proof 3 never boots.
+    """
+    images = pinned.account_images
+    images._remaining(deadline)
+    images._check_job(job, mke2fs, images._caller_uid())
+    with tempfile.TemporaryDirectory(prefix="account-", dir=job) as work:
+        image = images._build_one(Path(work), mke2fs, images._userdb_tar(changed=False), deadline)
+    images._remaining(deadline)
+    return image
+
+
 @contextmanager
 def staged(start, deadline, binaries, *, api_token):
     """Yield launchable protocol.Inputs bound to this budget, then clean up."""
@@ -92,7 +107,7 @@ def staged(start, deadline, binaries, *, api_token):
         root, extra = rootfs.build_root(work, mke2fs, binaries, deadline)
         # The frozen initramfs requires vdb at /etc/userdb; reuse the fixed
         # control account view. Proof 3 reads no account from it.
-        accounts = pinned.account_images.build_userdb_images(work, mke2fs, deadline).control
+        accounts = control_account_image(work, mke2fs, deadline)
         blobs = tuple(stack.enter_context(stage._seal(data, deadline, disk=i >= 2))
                       for i, data in enumerate((kernel, initrd, root, accounts)))
         del kernel, initrd, root, accounts
