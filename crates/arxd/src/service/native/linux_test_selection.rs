@@ -351,8 +351,10 @@ impl PrivateStage {
     pub(in crate::service) fn host(&self) -> ([u8; 16], u64) {
         self.0.host
     }
-    pub(in crate::service) fn actor_unit(&self) -> &str {
-        &self.0.host_pins.identities.actor_unit
+    /// The typed M1 launch tuple (stage v3): fixed actor leaf, full B1 pin, release `arxd`
+    /// digest and the launch closure already checked against both images.
+    pub(in crate::service) fn launch(&self) -> crate::service::launch::LaunchPins {
+        self.0.launch
     }
     /// Domain-separated digest over every pinned asset (length, full and verity digests), both
     /// exec closures and the enrolled QEMU distribution: the asset generation receipts bind.

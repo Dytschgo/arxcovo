@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::{
+    service::launch::{ActorLeaf, ImagePin, LaunchPins, closure},
     service::linux_test_installed::{
         clock::KernelClock,
         protocol::{Scope, Verb},
@@ -35,6 +36,21 @@ impl ActorRpc for Actor {
 
 pub(crate) struct Facts(pub(crate) [u8; 32]);
 
+/// A coherent stage v3 launch tuple.
+pub(crate) fn launch_pins() -> LaunchPins {
+    let (b1, arxd) = ([0xb1; 32], [0xa7; 32]);
+    LaunchPins {
+        actor_leaf: ActorLeaf::FIXED,
+        b1_attestor: ImagePin {
+            length: 4096,
+            sha256: b1,
+            verity_sha256: [0xb2; 32],
+        },
+        arxd,
+        launch_closure: closure::launch_closure(&b1, &arxd),
+    }
+}
+
 impl DeploymentFacts for Facts {
     fn current(&self, _: Option<&rusqlite::Connection>) -> Result<DeploymentRecord> {
         Ok(DeploymentRecord {
@@ -50,7 +66,7 @@ impl DeploymentFacts for Facts {
             endpoint_identity: [8; 32],
             public_preimage_digest: [9; 32],
             recovery_public_key: [10; 32],
-            actor_unit: "/user.slice/arx-linux-test-actor.service".to_owned(),
+            launch: launch_pins(),
             writer_epoch: [11; 16],
             policy_generation: 1,
             workload_policy: [12; 32],

@@ -1,4 +1,4 @@
-//! Required v2 pins, with a coherent fixture and refusal cases.
+//! Required v2 pins (carried into v3), with a coherent fixture and refusal cases.
 #![forbid(unsafe_code)]
 
 use super::{
@@ -6,8 +6,9 @@ use super::{
         AssetPin, Assets, Cutoffs, Golden, HostPins, HostPolicy, Identities, Role, Stage, Storage,
         Workload,
     },
-    fresh, hx, read, set, stage,
+    ARXD, B1, closure_hex, fresh, hx, read, set, stage,
 };
+use crate::service::launch::ActorLeaf;
 use crate::service::{
     linux_test_vm_enrollment::tests::{GID, UID},
     native::linux_test_selection::{Error, tests::ConfigFixture},
@@ -228,8 +229,8 @@ pub(super) fn assert_pins(got: &Stage) {
             Identities {
                 owner_uid,
                 owner_gid,
-                actor_unit,
                 service_unit,
+                actor_leaf,
                 roles,
             },
         assets:
@@ -238,8 +239,10 @@ pub(super) fn assert_pins(got: &Stage) {
                 seabios,
                 ovmf_code,
                 bootstrap,
+                b1_attestor,
                 qualifier_closure,
                 guest_closure,
+                launch_closure,
             },
         golden,
         storage:
@@ -272,7 +275,7 @@ pub(super) fn assert_pins(got: &Stage) {
         (1 << 28, 1 << 20, 0)
     );
     assert_eq!((*owner_uid, *owner_gid), (UID, GID));
-    assert_eq!(actor_unit, "arxcovo-linux-test-actor.service");
+    assert_eq!(*actor_leaf, ActorLeaf::FIXED);
     assert_eq!(service_unit, "arxd.service");
     assert_eq!(roles.len(), 5);
     assert!(roles.contains(&Role::Watchdog));
@@ -281,6 +284,7 @@ pub(super) fn assert_pins(got: &Stage) {
         (seabios, 0xa3),
         (ovmf_code, 0xa5),
         (bootstrap, 0xa7),
+        (b1_attestor, B1),
     ] {
         let AssetPin {
             length,
@@ -296,6 +300,7 @@ pub(super) fn assert_pins(got: &Stage) {
         (qualifier_closure.0, guest_closure.0),
         ([0xa9; 32], [0xaa; 32])
     );
+    assert_eq!(hex::encode(launch_closure.0), closure_hex(B1, ARXD));
     assert_golden(golden);
     assert_eq!(
         (*quota_bytes, *quota_objects, *probe_bytes, *probe_objects),
@@ -311,5 +316,5 @@ pub(super) fn assert_pins(got: &Stage) {
         revoke,
     } = got.cutoffs;
     assert_eq!((qualify, activate, revoke), (60_000, 15_000, 15_000));
-    assert_eq!(got.expected_elf, [0xe4; 32]);
+    assert_eq!(got.expected_elf, [ARXD; 32]);
 }

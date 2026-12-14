@@ -19,12 +19,13 @@ Record for every run:
    equal `linux-test-host.json` `identities`.
 4. Check `/run/arxcovo/installed` is absent before step 2 (pristine).
 
-## 1. Negative controls: no unit, ordinary shell
+## 1. Negative controls: ordinary shell
 
 Run `/usr/local/libexec/arxcovo/arxd linux-test-actor` as the owner from a
 login shell.
 
-- Expected: exit `6`, because the shell has `NoNewPrivs: 0`.
+- Expected: exit `6`. M1 retired this route; the word stays reserved and
+  refuses in every environment.
 - No socket is opened and no file is created.
 - `/run/arxcovo/installed` stays absent.
 
@@ -42,32 +43,24 @@ Run `arxd service status`.
 
 ## 2. Stage (root, Path A card)
 
-1. Install the generated actor unit from `actors.md`, with its pinned hash, and
-   the stage set through the private U installer.
-2. Run `systemctl daemon-reload`.
-3. Read back:
+1. Install the v3 stage set through the private U installer. There is no actor
+   unit (M1); a host that still has `arxcovo-linux-test-actor.service` removes it
+   first through the installer's attributable restore.
+2. Read back:
    - the file bytes and their SHA-256;
    - owner and mode;
-   - `systemd-analyze verify arxcovo-linux-test-actor.service`.
+   - `systemctl show arxd.service -p Delegate -p DelegateSubgroup`: the four
+     controllers `cpu cpuset memory pids` and `supervisor`.
 
-## 3. Actor start and profile
+## 3. Actor launch and profile
 
-Start the unit with `systemctl start arxcovo-linux-test-actor.service` (root,
-Path A card).
-
-Read back:
+The M1 launch controller is pending (D2-2 PR C2), and production launch stays
+closed. Record **M1 launch not composed**, not a pass. Once composed, read back:
 
 - `/proc/<pid>/status`: `NoNewPrivs: 1`, empty `Groups`, all five capability
   sets `0000000000000000`, and uid/gid equal to the owner.
-- `/proc/<pid>/cgroup`: `0::/system.slice/arxcovo-linux-test-actor.service/actor`.
-
-Expected while the actor socket is not composed:
-
-- the actor exits `8`;
-- the service keeps serving its four tools;
-- the unit is inactive.
-
-Record this result as **actor route not composed**, not as a pass.
+- `/proc/<pid>/cgroup`: `0::<arxd.service cgroup>/actor/process`.
+- the M1 tree and ownership in `actors.md`.
 
 ## 4. Enrollment record (after composition only)
 
@@ -94,12 +87,10 @@ Record this result as **actor route not composed**, not as a pass.
 
 ## 6. Teardown (root, Path A card)
 
-1. Stop and disable the actor unit.
-2. Remove it through the private U installer's attributable restore.
-3. Run `systemctl daemon-reload`.
-4. Verify the following after restart.
+1. Remove the stage set through the private U installer's attributable restore.
+2. Verify the following after restart.
 
-   - The actor unit is absent.
+   - No actor unit is installed.
    - The D2-2 unit uses `service run --unit-abi=d2-2`, and READY returns only
      after the live `arx-lookup` agreement, with TEST closed.
    - The manager preserves `/run/arxcovo/installed` if present, and any
@@ -108,7 +99,7 @@ Record this result as **actor route not composed**, not as a pass.
 
 ## Unverified on real hardware (all steps)
 
-- systemd unit semantics: `BindsTo` and delegation.
+- systemd delegation of `cpu cpuset memory pids` and the M1 tree.
 - `SO_PEERCRED`, pidfd and cgroup v2 placement.
 - KVM, QMP, Btrfs/ext4 quotas and fs-verity.
 - The SQLite POSIX lock behaviour.

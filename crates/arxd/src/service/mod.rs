@@ -12,6 +12,10 @@ pub mod config;
     not(test)
 ))]
 mod entry_gate;
+/// ADR 0101 M1 launch packaging: closure, typed stage tuple and actor cgroup custody.
+/// Dormant through D2-2 PR C1; the C2 launch controller is its first production caller.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod launch;
 pub mod layout;
 #[cfg(target_os = "linux")]
 mod linux_nss;
@@ -458,9 +462,11 @@ mod cluster_build_executor;
 pub(crate) mod cluster_build;
 
 /// Private installed Linux TEST entries selected before any runtime starts. Any argv whose
-/// first argument is `linux-test-actor` is claimed: exactly `["linux-test-actor"]` runs the
-/// actor and any other such argv (for example `["linux-test-actor", "--x"]`) returns
-/// `Some(2)`, the usage exit. The manager-confined writer helper claims
+/// first argument is `linux-test-actor` is claimed and stays reserved: exactly
+/// `["linux-test-actor"]` refuses with `Some(6)` since M1 retired the separate actor unit
+/// (ADR 0101; the actor is now Role 4's fixed child), and any other such argv (for example
+/// `["linux-test-actor", "--x"]`) returns `Some(2)`, the usage exit. The manager-confined
+/// writer helper claims
 /// `["linux-test-writer-helper"]` and requires protected activation.
 /// The exact `["--linux-test-bootstrap"]` argv selects the
 /// bootstrap child. Every other argv returns `None`, leaving ordinary dispatch (including

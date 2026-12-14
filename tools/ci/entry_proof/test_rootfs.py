@@ -72,7 +72,7 @@ class Units(unittest.TestCase):
             self.assertEqual((len(units[name]), hashlib.sha256(units[name]).hexdigest()), pin)
 
     def test_a_changed_unit_refuses_staging(self):
-        with patch.object(rootfs, "UNIT_PIN", (630, "0" * 64)), self.assertRaises(ValueError):
+        with patch.object(rootfs, "UNIT_PIN", (641, "0" * 64)), self.assertRaises(ValueError):
             rootfs.units()
 
     def test_unit_is_never_enabled_and_the_driver_owns_the_port(self):
@@ -92,6 +92,11 @@ class Units(unittest.TestCase):
         self.assertIn("ExecStart=/usr/local/libexec/arxcovo/arxd service run --unit-abi=d2-2", unit)
         self.assertIn("ExecStopPost=/usr/local/libexec/arxcovo/arxd service stop-cleanup --unit-abi=d2-2", unit)
         self.assertNotIn("RestartMode", unit)
+        # M1 packaging (ADR 0101): four delegated controllers, one supervisor
+        # subgroup and no listener descriptor store, within the d2-2 unit ABI.
+        self.assertEqual([line for line in unit.splitlines() if line.startswith("Delegate")],
+                         ["Delegate=cpu cpuset memory pids", "DelegateSubgroup=supervisor"])
+        self.assertNotIn("FileDescriptorStore", unit)
 
     def test_driver_pins_the_service_in_pid1_without_pulling_it_in(self):
         # PID 1 collects an unreferenced inactive unit; the driver's ordering

@@ -4,6 +4,8 @@
 
 #[path = "tests/v2.rs"]
 mod v2;
+#[path = "tests/v3.rs"]
+mod v3;
 
 use std::{
     fs::{self, File},
@@ -45,6 +47,18 @@ fn asset(byte: u8) -> Value {
     json!({"length": 4096, "sha256": hx(byte, 32), "verity_sha256": hx(byte + 1, 32)})
 }
 
+/// The B1 asset digest and release `arxd` ELF of the coherent fixture.
+pub(super) const B1: u8 = 0xab;
+pub(super) const ARXD: u8 = 0xe4;
+
+/// Lowercase hex of the canonical launch closure over two fixture digests.
+pub(super) fn closure_hex(b1: u8, arxd: u8) -> String {
+    hex::encode(crate::service::launch::closure::launch_closure(
+        &[b1; 32],
+        &[arxd; 32],
+    ))
+}
+
 fn pin(bytes: &[u8]) -> Value {
     json!({"length": bytes.len(), "sha256": hex::encode(Sha256::digest(bytes))})
 }
@@ -71,11 +85,12 @@ pub(super) fn set(public: Option<&[u8]>, edit: impl Fn(&str, &mut Value)) -> [Ve
         json!({"version": VERSION, "deployment": hx(0xd0, 16), "host": hx(0xd1, 16),
             "enrollment_generation": 7, "distribution": pin(&distribution),
             "identities": {"owner_uid": UID, "owner_gid": GID,
-                "actor_unit": "arxcovo-linux-test-actor.service", "service_unit": "arxd.service",
+                "service_unit": "arxd.service", "actor_leaf": "actor/process",
                 "roles": ["qualifier", "guest", "storage", "observer", "watchdog"]},
             "assets": {"qemu": asset(0xa1), "seabios": asset(0xa3), "ovmf_code": asset(0xa5),
-                "bootstrap": asset(0xa7), "qualifier_closure": hx(0xa9, 32),
-                "guest_closure": hx(0xaa, 32)},
+                "bootstrap": asset(0xa7), "b1_attestor": asset(B1),
+                "qualifier_closure": hx(0xa9, 32), "guest_closure": hx(0xaa, 32),
+                "launch_closure": closure_hex(B1, ARXD)},
             "golden": {"recipe": hx(0xb1, 32), "template": hx(0xb2, 16),
                 "generation": hx(0xb3, 16), "media_generation": 3,
                 "disk_length": 8192, "vars_length": 4096,
@@ -92,7 +107,7 @@ pub(super) fn set(public: Option<&[u8]>, edit: impl Fn(&str, &mut Value)) -> [Ve
     let release = finish(
         "release",
         json!({"version": VERSION, "transaction": hx(0xe0, 16), "deployment": hx(0xd0, 16),
-            "candidate": pin(&candidate), "host": pin(&host), "expected_elf": hx(0xe4, 32),
+            "candidate": pin(&candidate), "host": pin(&host), "expected_elf": hx(ARXD, 32),
             "source_revision": hx(0xe1, 32), "policy_fingerprint": hx(0xe2, 32),
             "recovery_key": hx(0xe3, 32), "clock_domain": "clock_monotonic",
             "cutoffs": {"qualify_ms": 60_000, "activate_ms": 15_000, "revoke_ms": 15_000},
@@ -242,9 +257,9 @@ fn stage_rejects_mixed_host_pins() {
                 v["identities"]["roles"][0] = "shell".into();
             }
         }),
-        ("foreign actor unit", None, |n, v| {
+        ("foreign service unit", None, |n, v| {
             if n == "host" {
-                v["identities"]["actor_unit"] = "owner-shell.service".into();
+                v["identities"]["service_unit"] = "owner-shell.service".into();
             }
         }),
         ("zero asset length", None, |n, v| {

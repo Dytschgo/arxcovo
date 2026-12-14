@@ -197,9 +197,10 @@ def check_arxd_order(unit):
     require(dict(unit["Unit"]) == ARXD_UNIT)
     service = unit["Service"]
     require(service["Type"] == "notify" and service["NotifyAccess"] == "main")
-    # M1's cpu/cpuset delegation belongs to PR C, not the D2-2 switch.
-    require(service["Delegate"] == "memory pids")
-    require(service["DelegateSubgroup"] == "supervisor")
+    # M1 (ADR 0101, D2-2 PR C1): the four actor controllers are delegated to
+    # the single unit; the launch module enables them below it, never broader.
+    require(service.get("Delegate") == "cpu cpuset memory pids")
+    require(service.get("DelegateSubgroup") == "supervisor")
     require("FileDescriptorStoreMax" not in service)
 
 
@@ -324,7 +325,11 @@ class Artifacts(unittest.TestCase):
             ("Unit", "Wants", None), ("Unit", "After", None), ("Unit", "Requires", "arx-lookup.service"),
             ("Unit", "BindsTo", "arx-lookup.service"), ("Unit", "After", "dbus.service"),
             ("Unit", "Wants", "arx-lookup.service dbus.service"),
-            ("Service", "Delegate", "cpu cpuset memory pids"), ("Service", "FileDescriptorStoreMax", "8"),
+            ("Service", "Delegate", "memory pids"), ("Service", "Delegate", None),
+            ("Service", "Delegate", "yes"), ("Service", "Delegate", "cpu cpuset io memory pids"),
+            ("Service", "Delegate", "cpuset cpu memory pids"),
+            ("Service", "DelegateSubgroup", None), ("Service", "DelegateSubgroup", "actor"),
+            ("Service", "FileDescriptorStoreMax", "8"), ("Service", "FileDescriptorStoreMax", "0"),
             ("Service", "NotifyAccess", "all"),
         ]:
             edited = read_unit()

@@ -327,7 +327,7 @@ pub(crate) mod native {
     //! The pre-Tokio actor entry and the installed root layout.
     use super::{
         ACTOR_ARG, EXIT_REFUSED, EXIT_UNAVAILABLE, EXIT_USAGE, PREAMBLE, STATUS_BOUND,
-        binding_from_preamble, check_actor_status, parse_invocation,
+        binding_from_preamble, check_actor_status,
     };
     use crate::service::linux_test_installed::filesystem::OwnerRuntime;
     use crate::{
@@ -369,21 +369,25 @@ pub(crate) mod native {
         Ok(text)
     }
 
-    /// Exact argv `["linux-test-actor"]`, selected before any runtime starts.
+    /// Exact argv `["linux-test-actor"]` stays reserved for this route (ADR 0101), but its
+    /// execution retired with the separate actor unit (M1, D2-2 PR C1). It refuses before
+    /// reading any status, environment or socket; no manager `INVOCATION_ID` selects an
+    /// actor identity any more.
     pub(crate) fn entry(args: &[OsString]) -> i32 {
         if args.len() != 1 || args[0] != ACTOR_ARG {
             return EXIT_USAGE;
         }
+        EXIT_REFUSED
+    }
+
+    /// The retained actor body. Proof 3 Role 4 enters it only after B1 registration
+    /// confirmed the fresh launch ID (D2-2 PR C2); until then no route reaches it.
+    #[allow(dead_code)]
+    pub(crate) fn serve_registered(launch_id: [u8; 16]) -> i32 {
         let Ok(_owner) = own_status().and_then(|s| check_actor_status(&s)) else {
             return EXIT_REFUSED;
         };
-        let Ok(invocation) = std::env::var("INVOCATION_ID")
-            .map_err(anyhow::Error::from)
-            .and_then(|v| parse_invocation(&v))
-        else {
-            return EXIT_REFUSED;
-        };
-        match serve(invocation) {
+        match serve(launch_id) {
             Ok(()) => 0,
             Err(_) => EXIT_UNAVAILABLE,
         }

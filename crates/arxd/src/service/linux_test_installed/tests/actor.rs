@@ -252,7 +252,7 @@ mod native_tests {
         assert_eq!(entry(&os(&[])), EXIT_USAGE);
         assert_eq!(entry(&os(&["linux-test-actor", "--x"])), EXIT_USAGE);
         assert_eq!(entry(&os(&["linux-test-actor "])), EXIT_USAGE);
-        // The test process lacks NoNewPrivs (or runs as root), so the exact argv refuses too.
+        // M1 retired this route: the exact argv stays reserved and always refuses.
         assert_eq!(entry(&os(&["linux-test-actor"])), EXIT_REFUSED);
     }
 

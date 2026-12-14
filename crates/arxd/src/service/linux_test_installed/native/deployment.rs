@@ -257,7 +257,7 @@ impl DeploymentFacts for StagedDeployment {
             endpoint_identity,
             public_preimage_digest: selection_preimage_digest(None),
             recovery_public_key: recovery,
-            actor_unit: self.stage.actor_unit().to_owned(),
+            launch: self.stage.launch(),
             writer_epoch,
             policy_generation: generation,
             workload_policy: self.stage.policy().0,

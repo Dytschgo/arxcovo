@@ -862,8 +862,9 @@ edge reaches it. The existing router refusals remain defense in depth, never the
 refusal that Proof 3 relies on.
 
 **Unit facts for Roles 1 and 2.** These facts come from `packaging/linux/arxd.service`.
-The unit sets `Type=notify`, `NotifyAccess=main`, `Delegate=memory pids`,
-`DelegateSubgroup=supervisor` and `RuntimeDirectory=arxcovo`. It has no `User=`,
+The unit sets `Type=notify`, `NotifyAccess=main`, `Delegate=cpu cpuset memory pids`
+(M1 packaging, D2-2 PR C1, within the unreleased `d2-2` unit ABI; formerly
+`memory pids`), `DelegateSubgroup=supervisor` and `RuntimeDirectory=arxcovo`. It has no `User=`,
 `Sockets=`, `FileDescriptorStoreMax=`, `PIDFile=`, `Environment=`, `EnvironmentFile=`,
 `PassEnvironment=`, `ExecSearchPath=`, `LogNamespace=`, `PAMName=`, `RootDirectory=`,
 TTY or watchdog setting. The standard-rights drop-in
