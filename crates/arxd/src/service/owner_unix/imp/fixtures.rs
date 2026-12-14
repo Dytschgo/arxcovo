@@ -317,6 +317,7 @@ fn linux_start(m: &Manager) -> Vec<Operation> {
 }
 #[test]
 fn scripted_linux_start_verifies_the_release_and_enables_only_after_a_start() {
+    use owner_query::State::{Failed, Running, Stopped};
     let stopped = settled_unit(Query::Ours(owner_query::State::Stopped));
     // A refused release stops the plan before any manager vector.
     let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
@@ -331,28 +332,198 @@ fn scripted_linux_start_verifies_the_release_and_enables_only_after_a_start() {
     // `enable`; it never disables an earlier enablement either.
     let (_dir, mut m) = manager_units(Platform::Linux, vec![stopped], vec![Err(Error::Manager)]);
     m.fs.constant(m.layout.artifact(), UNIT, false).unwrap();
+    pinned_lookup(&mut m, stopped);
     assert_eq!(m.execute(&linux_start(&m)), Err(Error::Manager));
     assert_eq!(
         calls(&m),
         vec![
             vec!["verify-release"],
             vec!["query"],
+            vec!["lookup-query"],
             vec!["start", "arxd.service"]
         ]
     );
-    // Only a started service is enabled.
+    // Only a started service is enabled, and only after PID 1 reported
+    // our pinned lookup: stopped, still running after an earlier `stop`,
+    // or failed, which `Wants=` starts again from the same definition.
+    for state in [Stopped, Running, Failed] {
+        let (_dir, mut m) = manager_units(Platform::Linux, vec![stopped], vec![Ok(()), Ok(())]);
+        m.fs.constant(m.layout.artifact(), UNIT, false).unwrap();
+        pinned_lookup(&mut m, lookup_state(state));
+        m.execute(&linux_start(&m)).unwrap();
+        assert_eq!(
+            calls(&m),
+            vec![
+                vec!["verify-release"],
+                vec!["query"],
+                vec!["lookup-query"],
+                vec!["start", "arxd.service"],
+                vec!["enable", "arxd.service"]
+            ],
+            "{state:?}"
+        );
+    }
+}
+/// The pinned lookup unit file on disk, and what PID 1 reports for it.
+fn pinned_lookup(m: &mut Manager, unit: Unit) {
+    m.fs.constant(Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT, false)
+        .unwrap();
+    lookups(m, vec![unit]);
+}
+/// One parsed [`owner_query::LOOKUP_QUERY`] observation.
+fn lookup_show(load: &str, active: &str, result: &str, fragment: &str, dropin: &str) -> Unit {
+    owner_query::systemd_lookup_unit(
+        true,
+        format!(
+            "LoadState={load}\nActiveState={active}\nResult={result}\nInvocationID=\nFragmentPath={fragment}\nDropInPaths={dropin}\n"
+        )
+        .as_bytes(),
+    )
+}
+/// `start arxd.service` pulls `arx-lookup.service` in through `Wants=`, so
+/// Start checks the lookup PID 1 loaded before it: a foreign fragment, any
+/// loaded drop-in, a mask, an unknown state, a lookup still loaded without
+/// its pinned file, or one not installed at all refuses with no `start`
+/// and no `enable` (ADR 0014, ADR 0101 D2-2).
+#[test]
+fn scripted_linux_start_refuses_a_foreign_unknown_or_missing_lookup_before_any_start() {
+    use owner_query::State::{Failed, Running, Starting, Stopped, Stopping};
+    let stopped = settled_unit(Query::Ours(Stopped));
+    let loaded = |fragment: &str, dropin: &str| {
+        lookup_show("loaded", "inactive", "success", fragment, dropin)
+    };
+    // (label, pinned file on disk, PID 1's lookup, refusal)
+    let cases = [
+        (
+            "foreign fragment",
+            true,
+            loaded("/usr/lib/systemd/system/arx-lookup.service", ""),
+            Error::Foreign,
+        ),
+        (
+            "extra loaded drop-in",
+            true,
+            loaded(
+                LOOKUP_UNIT_PATH,
+                "/etc/systemd/system/arx-lookup.service.d/override.conf",
+            ),
+            Error::Foreign,
+        ),
+        (
+            "runtime drop-in",
+            true,
+            loaded(
+                LOOKUP_UNIT_PATH,
+                "/run/systemd/system/arx-lookup.service.d/50-x.conf",
+            ),
+            Error::Foreign,
+        ),
+        (
+            "arxd's own drop-in path",
+            true,
+            loaded(LOOKUP_UNIT_PATH, DROPIN_PATH),
+            Error::Foreign,
+        ),
+        (
+            "masked",
+            true,
+            lookup_show("masked", "inactive", "success", "", ""),
+            Error::Foreign,
+        ),
+        (
+            "unknown load state",
+            true,
+            lookup_show("error", "inactive", "success", LOOKUP_UNIT_PATH, ""),
+            Error::Manager,
+        ),
+        (
+            "unknown active state",
+            true,
+            lookup_show("loaded", "maintenance", "success", LOOKUP_UNIT_PATH, ""),
+            Error::Manager,
+        ),
+        (
+            "failed manager query",
+            true,
+            Unit {
+                query: Query::Unknown,
+                succeeded: false,
+                invocation: None,
+            },
+            Error::Manager,
+        ),
+        (
+            "pinned file but not loaded",
+            true,
+            lookup_show("not-found", "inactive", "success", "", ""),
+            Error::NotInstalled,
+        ),
+        (
+            "file deleted, still running",
+            false,
+            lookup_state(Running),
+            Error::Manager,
+        ),
+        (
+            "file deleted, still starting",
+            false,
+            lookup_state(Starting),
+            Error::Manager,
+        ),
+        (
+            "file deleted, still stopping",
+            false,
+            lookup_state(Stopping),
+            Error::Manager,
+        ),
+        (
+            "file deleted, failed",
+            false,
+            lookup_state(Failed),
+            Error::Manager,
+        ),
+        (
+            "file deleted, still loaded",
+            false,
+            lookup_state(Stopped),
+            Error::NotInstalled,
+        ),
+        (
+            "never installed",
+            false,
+            settled_unit(Query::Absent),
+            Error::NotInstalled,
+        ),
+    ];
+    for (label, pinned, unit, error) in cases {
+        let (_dir, mut m) = manager_units(Platform::Linux, vec![stopped], vec![Ok(()), Ok(())]);
+        m.fs.constant(m.layout.artifact(), UNIT, false).unwrap();
+        if pinned {
+            pinned_lookup(&mut m, unit);
+        } else {
+            lookups(&mut m, vec![unit]);
+        }
+        assert_eq!(m.execute(&linux_start(&m)), Err(error), "{label}");
+        assert_eq!(
+            calls(&m),
+            vec![vec!["verify-release"], vec!["query"], vec!["lookup-query"]],
+            "{label}"
+        );
+        assert!(
+            !calls(&m)
+                .iter()
+                .any(|v| v[0] == "start" || v[0] == "enable"),
+            "{label}"
+        );
+    }
+    // Foreign lookup bytes on disk refuse at the first manager expectation,
+    // before PID 1 is asked anything.
     let (_dir, mut m) = manager_units(Platform::Linux, vec![stopped], vec![Ok(()), Ok(())]);
     m.fs.constant(m.layout.artifact(), UNIT, false).unwrap();
-    m.execute(&linux_start(&m)).unwrap();
-    assert_eq!(
-        calls(&m),
-        vec![
-            vec!["verify-release"],
-            vec!["query"],
-            vec!["start", "arxd.service"],
-            vec!["enable", "arxd.service"]
-        ]
-    );
+    m.fs.constant(Path::new(LOOKUP_UNIT_PATH), b"foreign\n", false)
+        .unwrap();
+    assert_eq!(m.execute(&linux_start(&m)), Err(Error::Foreign));
+    assert_eq!(calls(&m), vec![vec!["verify-release"]]);
 }
 /// Script what PID 1 reports for `arx-lookup.service`, in turn.
 fn lookups(m: &mut Manager, units: Vec<Unit>) {
@@ -373,15 +544,35 @@ fn scripted_lookup_stop_follows_pid1_and_foreign_lookup_files_refuse() {
     m.execute(&[Operation::StopLookup]).unwrap();
     assert_eq!(m.skipped, 1);
     assert_eq!(calls(&m), vec![vec!["lookup-query"]]);
-    // Loaded but inactive or failed: nothing left to stop.
-    for settled in [Stopped, Failed] {
-        let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
-        m.fs.constant(Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT, false)
-            .unwrap();
-        lookups(&mut m, vec![lookup_state(settled)]);
-        m.execute(&[Operation::StopLookup]).unwrap();
-        assert_eq!(calls(&m), vec![vec!["lookup-query"]], "{settled:?}");
-    }
+    // Loaded and inactive with `Result=success`: nothing left to stop.
+    let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
+    m.fs.constant(Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT, false)
+        .unwrap();
+    lookups(&mut m, vec![lookup_state(Stopped)]);
+    m.execute(&[Operation::StopLookup]).unwrap();
+    assert_eq!(m.skipped, 1);
+    assert_eq!(calls(&m), vec![vec!["lookup-query"]]);
+    // Failed is no proof of shutdown: refused without a stop, before and
+    // after a stop that ends in it.
+    let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
+    m.fs.constant(Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT, false)
+        .unwrap();
+    lookups(&mut m, vec![lookup_state(Failed)]);
+    assert_eq!(m.execute(&[Operation::StopLookup]), Err(Error::Manager));
+    assert_eq!(calls(&m), vec![vec!["lookup-query"]]);
+    let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![Ok(())]);
+    m.fs.constant(Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT, false)
+        .unwrap();
+    lookups(&mut m, vec![lookup_state(Running), lookup_state(Failed)]);
+    assert_eq!(m.execute(&[Operation::StopLookup]), Err(Error::Manager));
+    assert_eq!(
+        calls(&m),
+        vec![
+            vec!["lookup-query"],
+            vec!["stop", "arx-lookup.service"],
+            vec!["lookup-query"]
+        ]
+    );
     // Running from the pinned unit: one fixed stop, then PID 1 must report
     // it settled.
     let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![Ok(())]);

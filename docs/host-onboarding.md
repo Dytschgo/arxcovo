@@ -990,9 +990,11 @@ TEST files under `/run/arxcovo/installed`.
    sudo /usr/local/libexec/arxcovo/arxd service status
    ```
 
-   On Linux, `start` verifies the release again, starts `arxd.service` (and
-   with it `arx-lookup.service`), and enables it at boot only after the start
-   succeeded. A failed start skips `enable` and does not disable the service:
+   On Linux, `start` verifies the release again, checks that PID 1 loads
+   `arx-lookup.service` from its pinned file with no drop-in (a missing,
+   masked, foreign or modified lookup refuses before anything starts), starts
+   `arxd.service` (and with it `arx-lookup.service`), and enables it at boot
+   only after the start succeeded. A failed start skips `enable` and does not disable the service:
    an earlier enablement stays as it was. A failed `enable` after a successful
    start reports the error and leaves the service running. `arxd.service`
    refuses an owner config written before the owner login was bound (a
@@ -1339,7 +1341,10 @@ modes to make the client connect.
   `0xc1` bound, even with identical standard rights. A D2-2 uninstall also
   stops `arx-lookup.service` and removes `arx-lookup.service` and
   `/etc/sysusers.d/arx-lookup.conf`; the static `arx-lookup` account stays.
-  Before installing D2-2 over a D2-1 host, remove any `arx-lookup.service`
+  A failed `arx-lookup.service` (failed, or inactive with an unsuccessful
+  result) is no proof that it shut down, so uninstall refuses before any
+  removal: confirm no `arx-lookup` process remains, run
+  `sudo systemctl reset-failed arx-lookup.service`, then retry. Before installing D2-2 over a D2-1 host, remove any `arx-lookup.service`
   copied by hand, or install refuses it as foreign. After interruption,
   restore a matching binary, release set and unit before restarting. The old
   unit does not preserve the private runtime tree. On Sentinel, the root

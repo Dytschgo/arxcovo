@@ -475,6 +475,94 @@ fn scripted_two_manager_invocations_in_one_plan_refuse() {
         }
     }
 }
+/// A failed `arx-lookup.service` proves no shutdown: systemd enters
+/// `failed` with `Result=timeout` while processes remain after the final
+/// SIGKILL, and a failed unit removed and reloaded stays pinned in PID 1.
+/// Uninstall refuses whether PID 1 reports it failed before the lookup stop
+/// or only after it, with no removal, no reload and no receipt retirement.
+#[test]
+fn scripted_failed_lookup_refuses_uninstall_before_removal_reload_or_retirement() {
+    let parse = |active: &str, result: &str| {
+        owner_query::systemd_lookup_unit(
+            true,
+            format!(
+                "LoadState=loaded\nActiveState={active}\nResult={result}\nInvocationID=\nFragmentPath={LOOKUP_UNIT_PATH}\nDropInPaths=\n"
+            )
+            .as_bytes(),
+        )
+    };
+    let failures = [
+        ("failed, timeout", parse("failed", "timeout")),
+        ("inactive, exit-code", parse("inactive", "exit-code")),
+    ];
+    let active = settled_unit(Query::Ours(owner_query::State::Running));
+    for (name, lookup) in failures {
+        assert_eq!(
+            lookup.query,
+            Query::Ours(owner_query::State::Failed),
+            "{name}"
+        );
+        // (when, PID 1's lookup in turn, commands, lookup stopped)
+        for (when, units, commands, stopped_lookup) in [
+            ("initially", vec![lookup, lookup], 2, false),
+            ("after stop", vec![active, active, lookup], 3, true),
+        ] {
+            let label = format!("{name} {when}");
+            let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
+            installed(&m);
+            layout(&m);
+            m.fs.directory(Path::new(LOOKUP_SYSUSERS_PATH).parent().unwrap(), 0o755)
+                .unwrap();
+            for (path, bytes) in [
+                (DROPIN_PATH, DROPIN),
+                (LOOKUP_UNIT_PATH, LOOKUP_UNIT),
+                (LOOKUP_SYSUSERS_PATH, LOOKUP_SYSUSERS),
+            ] {
+                m.fs.constant(Path::new(path), bytes, false).unwrap();
+            }
+            let done = record(INVOCATION, OUTGOING).done();
+            put(&m, RECEIPT, &done);
+            let ops = plan(&m, Action::Uninstall);
+            script(
+                &mut m,
+                OUTGOING,
+                vec![stopped(true, Some(INVOCATION)); 5],
+                commands,
+            );
+            lookups(&mut m, units);
+            assert_eq!(m.execute(&ops), Err(Error::Manager), "{label}");
+            // The post-stop proof passed; the lookup check was the last vector.
+            let observed = calls(&m);
+            assert_eq!(
+                observed.last().unwrap(),
+                &vec!["lookup-query".to_owned()],
+                "{label}"
+            );
+            assert_eq!(
+                observed
+                    .iter()
+                    .any(|v| v == &["stop", "arx-lookup.service"]),
+                stopped_lookup,
+                "{label}"
+            );
+            assert!(!observed.iter().any(|v| v[0] == "daemon-reload"), "{label}");
+            for (path, bytes) in [
+                (m.layout.artifact(), UNIT),
+                (Path::new(DROPIN_PATH), DROPIN),
+                (Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT),
+                (Path::new(LOOKUP_SYSUSERS_PATH), LOOKUP_SYSUSERS),
+            ] {
+                assert_eq!(
+                    m.fs.artifact(path, bytes).unwrap(),
+                    Artifact::Identical,
+                    "{label} {}",
+                    path.display()
+                );
+            }
+            assert_eq!(receipt(&m), Some(done), "{label}");
+        }
+    }
+}
 trait WithResult {
     fn with(self, succeeded: bool) -> Self;
 }

@@ -40,6 +40,9 @@ impl OsManager for Model {
             Operation::Constant { path, .. } if path == Path::new(LOOKUP_UNIT_PATH) => {
                 self.lookup.get_or_insert(false);
             }
+            Operation::ExpectLookupInstalled if self.lookup.is_none() => {
+                return Err(Error::NotInstalled);
+            }
             Operation::StopLookup => {
                 if let Some(active) = &mut self.lookup {
                     *active = false;
@@ -266,6 +269,7 @@ fn expected_unix_ops(l: &Layout, linux: bool, action: Action) -> Vec<Operation> 
                 Operation::VerifyRelease,
                 Operation::StartPreflight,
                 Operation::Expect(Expect::Installed),
+                Operation::ExpectLookupInstalled,
                 unix_command(l, "start", Gate::Always),
                 unix_command(l, "enable", Gate::Always),
             ]);

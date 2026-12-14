@@ -114,13 +114,23 @@ pub enum Operation {
     /// and any foreign, masked or unknown manager state refuses (ADR 0014,
     /// ADR 0101 D2-2).
     ExpectLookup,
+    /// Linux start, right after the manager expectation and before
+    /// `start arxd.service`, whose `Wants=` asks PID 1 to activate
+    /// `arx-lookup.service`: everything [`Operation::ExpectLookup`] checks,
+    /// and the lookup must be installed, not merely absent. Its pinned unit
+    /// file must be present and PID 1 must have it loaded as ours; a lookup
+    /// missing on disk or not loaded refuses as not installed (ADR 0014,
+    /// ADR 0101 D2-2).
+    ExpectLookupInstalled,
     /// Linux uninstall, after the post-stop proof and before any removal:
     /// settle `arx-lookup.service` as PID 1 reports it, not only as the
     /// disk does. A lookup PID 1 still runs is stopped by its fixed name
     /// when its pinned unit file is present and refused when it is not;
-    /// the manager must then report it inactive or not found before any
-    /// removal, reload or receipt retirement. A foreign or unknown lookup
-    /// refuses.
+    /// the manager must then report it inactive with `Result=success` or
+    /// not found before any removal, reload or receipt retirement. A
+    /// failed lookup (`ActiveState=failed`, or inactive with any other
+    /// `Result`) proves no shutdown and refuses, before and after the stop,
+    /// and so does a foreign or unknown lookup.
     StopLookup,
     StartPreflight,
     ProvisionState,
@@ -445,10 +455,12 @@ fn unix_plan(l: &Layout, action: Action) -> Result<Plan, Error> {
             // agreement held. A failed start skips `enable` and preserves
             // any prior enablement (it never disables an already-enabled
             // unit); a failed `enable` leaves the started unit running
-            // (ADR 0101 L1520–1524).
+            // (ADR 0101 L1520–1524). The lookup `start` pulls in is checked
+            // in PID 1 first: a foreign definition is never activated.
             operations.push(Operation::VerifyRelease);
             operations.push(Operation::StartPreflight);
             operations.push(Operation::Expect(Expect::Installed));
+            operations.push(Operation::ExpectLookupInstalled);
             operations.push(unix_command(l, "start", Gate::Always));
             operations.push(unix_command(l, "enable", Gate::Always));
         }
