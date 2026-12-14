@@ -559,10 +559,11 @@ and [ADR 0094](0094-installing-owner-execution-accounts.md) eligibility and exec
 
 *Amended 2026-12-14 for v1
 ([PR #985 gate](#owner-decision-2026-12-14-pr-985-p1b2-security-gate-resolution)):*
-standalone owner CLI calls are exempt from this comparison (3A); `arxd.service` is
-not. Where `/etc/nsswitch.conf` names `systemd`, `arx-lookup` also queries the userdb
-multiplexer (2A). The steps and release rules below are read with 1A's custody
-boundary.
+only the owner binding write in standalone owner CLI `install` and `configure`, with
+its associated CLI validation, is exempt from this comparison (3A); `arxd.service` and
+CLI `Operation::StartPreflight` are not. Where `/etc/nsswitch.conf` names `systemd`,
+`arx-lookup` also queries the userdb multiplexer (2A). The steps and release rules
+below are read with 1A's custody boundary.
 
 1. Validate the login and hold protected local passwd and group records. Require
    unique, eligible local identity, unambiguous group mappings and the production
@@ -1448,12 +1449,17 @@ implemented or qualified, and host behavior remains **unverified on real hardwar
 
 - This amends the
   [Live comparison](#owner-decision-2026-12-12-d2-2-account-lookup-option-a) every-call
-  rule. Standalone owner CLI `install` and `configure`, including
-  `from_linux_owner_request`, CLI `ServiceConfig::parse` and CLI
-  `Operation::StartPreflight`, run in the interactive owner session before
-  `arx-lookup.service` is installed or running. They read and bind the owner account
-  from `/etc/passwd` and `/etc/group` through static musl. No loading of host glibc NSS
-  plugins is claimed, and no agreement is claimed for these calls.
+  rule for one flow only: the owner binding write in standalone owner CLI `install`
+  and `configure`, with its associated CLI validation (`from_linux_owner_request` and
+  `ServiceConfig::parse` in that flow). That flow runs in the interactive owner session
+  before `arx-lookup.service` is installed or running. It reads and binds the owner
+  account from `/etc/passwd` and `/etc/group` through static musl. No loading of host
+  glibc NSS plugins is claimed, and no agreement is claimed for these calls.
+- CLI `Operation::StartPreflight`, which runs under `arxd service start`
+  (`Action::Start`), is **not** part of this exception. That independent start preflight
+  remains under the existing every-call live-comparison rule unless Dylan explicitly
+  extends 3A. If that path needs a separate exception during B2, it must return to the
+  owner.
 - `arxd.service` **always** enforces live `arx-lookup` agreement, at every start and
   revalidation, before it opens any runtime surface or accepts requests. That is the
   authoritative security boundary. A binding written by the CLI does not satisfy it.
