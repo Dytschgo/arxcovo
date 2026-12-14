@@ -9,21 +9,63 @@ as `unknown`. Only a pass satisfies a required check.
 
 ## What still blocks the run
 
+Gate status in this section is as of `main` at `8d0cfd5bb`.
+
 - The packaged D2-1 service can report ordinary readiness with TEST closed.
-  [Paired NSS proof 2](adr/0101-limited-root-service-handshake.md#paired-nss-proof)
-  remains open. In boot A the lookup service refused during bus discovery,
-  before binding. Boot B never ran. Ordinary Ubuntu and Sentinel logins
-  cannot qualify the guest identity. First-instruction environment proof 3
-  and D2-2 remain blocked.
+  D2-2 and D2-3 remain pending.
+- Proof 1 (static SQLite) passed in
+  [run 48984174571](https://github.com/Dytschgo/arxcovo/actions/runs/48984174571)
+  on `1b81d9e79`. It does not cover privileged entry.
+- [Paired NSS proof 2](adr/0101-limited-root-service-handshake.md#paired-nss-proof)
+  passed live in
+  [run 49157954839](https://github.com/Dytschgo/arxcovo/actions/runs/49157954839)
+  on `d25ada404`, with the static, locked `arx-lookup` identity (982:982)
+  ([#953](https://github.com/Dytschgo/arxcovo/pull/953)). It used synthetic
+  accounts under software emulation and gives no installed or hardware credit.
+  Ordinary Ubuntu and Sentinel logins cannot qualify the guest identity.
+- [Proof 3 (ELF entry)](adr/0101-limited-root-service-handshake.md#owner-decision-2026-12-13-d2-2-proof-3-entry-grounding-a1-and-b1)
+  is in progress. The ADR amendment
+  ([#956](https://github.com/Dytschgo/arxcovo/pull/956)) and PR 1, the
+  [`verify_entry` verifier](../tools/ci/entry_verify/README.md)
+  ([#957](https://github.com/Dytschgo/arxcovo/pull/957)), are merged. PR 2
+  (entry validator, minimal static B1 attestor PIE and static build wiring) and
+  PR 3 (lifecycle harness) are pending. The merged verifier alone does not pass
+  proof 3.
 - Keep the [implementation order](adr/0100-linux-test-v1-composition-and-userspace-producers.md#steps-and-acceptance)
   of 3c-1 → 3c-2 and 3c-3 in parallel → 3d → 3e → Step 4 → Step 5 whole-path
-  review → Step 6 packaging. B2 requires separate product and security reviews.
-  Step 5 revisits the 3c-1 findings A1, A2 and B1.
+  review → Step 6 packaging. Steps 3c-1 and 3c-3 are merged, the latter with a
+  [recorded deferral](linux-test-step5-checklist.md#2-pre-entry-gate-matrix-status-at-3473f9958).
+  Proof 3 and D2-2 gate Step 3c-2 (B2), which gates 3d, which gates 3e. B2
+  requires separate product and security reviews.
+- The [Step 5 whole-path review checklist](linux-test-step5-checklist.md) is the
+  gate before Step 6, whose package carries LH-07 and LH-08. Step 5 is not ready
+  to open. Its [pre-entry matrix](linux-test-step5-checklist.md#2-pre-entry-gate-matrix-status-at-3473f9958)
+  records status at `3473f9958`, so re-check it at the commit under review. Step 5
+  [re-assesses the 3c-1 findings](linux-test-step5-checklist.md#3-mandatory-re-assessment-step-3c-1-fix-8-a1-a2-and-b1)
+  A1, A2 and B1. That B1 is the fix 8 item, not the actor attestor. A Step 5 pass
+  leaves every installed Linux host, KVM, Sentinel, LH-07 and LH-08 path
+  **unverified on real hardware**.
 - Stock storage producers are still absent. In the deferred two-build Arch
   matrix, expect shipping P0 to refuse with `AllocatorUnavailable` before either
   listener. Keep hosted results and fixture-backed P1–P3 separate from the
   required predeployment trace through P3 with real shipping producers under
   [ADR 0101](adr/0101-limited-root-service-handshake.md#acceptance).
+
+## Preflight metadata is not qualification
+
+The nonroot [path collector](../scripts/sentinel-installed-paths.py) reports two
+[mount identity fields](sentinel-test-vm-readiness.md#installed-paths-before-lh-07)
+on observed rows
+([#958](https://github.com/Dytschgo/arxcovo/pull/958)):
+
+- `mount_root_is_slash` is `false` for a bind mount or a subvolume such as Btrfs
+  `@`. It is informational. Compare it with the approved layout.
+- `device_match` reads `matched` or `mismatch` on ext4, xfs and tmpfs. A mismatch
+  leaves that row's metadata `unknown` and stops descent. Btrfs rows read
+  `btrfs_subvolume_uncompared`, so device identity there stays unverified.
+
+Visible metadata alone never qualifies the installation or TEST. On Sentinel
+both fields remain **unverified on real hardware**.
 
 ## What each result proves
 
