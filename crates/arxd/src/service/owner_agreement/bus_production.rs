@@ -1,4 +1,4 @@
-//! ADR 0101 D2-2 production system bus client. Dormant at `d2-1`.
+//! ADR 0101 D2-2 production system bus client. Live at `d2-2`.
 //!
 //! One private connection to the fixed system bus socket, served by either
 //! `dbus-daemon` or `dbus-broker`. No environment, address parser,

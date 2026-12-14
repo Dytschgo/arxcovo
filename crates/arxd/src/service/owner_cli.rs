@@ -385,7 +385,7 @@ fn dispatch(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) const UNIT_ABI: Option<&str> = Some("--unit-abi=d2-1");
+pub(super) const UNIT_ABI: Option<&str> = Some("--unit-abi=d2-2");
 #[cfg(not(target_os = "linux"))]
 const UNIT_ABI: Option<&str> = None;
 

@@ -2,7 +2,11 @@
 #![forbid(unsafe_code)]
 
 use super::{ExitCode, run_ordinary};
-use crate::service::{config::Rights, layout, native};
+use crate::service::{
+    config::Rights,
+    layout, native,
+    release_manifest::{ReleaseError, Verified},
+};
 use anyhow::{Context, Result, ensure};
 use rustix::{
     fs::{PROC_SUPER_MAGIC, fstatfs},
@@ -21,8 +25,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The ordinary credential set: `CAP_SETUID`, `CAP_SETGID` and `CAP_CHOWN`.
+/// Every serving thread holds at most these, and D2-1 installed exactly this
+/// bound, so `dispatch_checked` never reads it as Admin either.
 pub(crate) const ORDINARY_MASK: u64 = 0xc1;
-const SERVICE_MASK: u64 = ORDINARY_MASK;
+/// The D2-2 installed standard bound (ADR 0101 S1): the ordinary set plus
+/// `CAP_SETPCAP`, which only the original main TID may hold, and only until
+/// it closes the launch slot before the first ordinary clone.
+const SERVICE_MASK: u64 = ORDINARY_MASK | CapabilitySet::SETPCAP.bits();
 const LAUNCH_BOUND: u64 = SERVICE_MASK | CapabilitySet::SETPCAP.bits();
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -48,6 +58,13 @@ pub(super) trait Entry: Clone + Send + 'static {
     fn inventory(&self, layout: &layout::Layout) -> Result<Rights, layout::Error> {
         native::read_service_rights(layout)
     }
+    /// ADR 0101 L1311–1316: the running `arxd` against both compiled pins
+    /// and the root-owned `release.sha256`, on the initial main thread
+    /// before any clone, activation receipt or runtime. Tests replace only
+    /// this observation, so they need no release binary or bypass.
+    fn verify_release(&self) -> Result<Verified, ReleaseError> {
+        crate::service::release_manifest::verify_running_arxd()
+    }
     fn pin_main(&self) -> Result<(Pid, Self::MainPin)>;
     fn profile(&self) -> Result<LiveProfile>;
     fn set(&self, expected: CapabilitySets) -> Result<()>;
@@ -59,7 +76,9 @@ pub(super) trait Entry: Clone + Send + 'static {
     fn release(&self, channel: &SyncSender<()>) -> Result<()> {
         Ok(channel.send(())?)
     }
-    fn enter(&self, rights: Rights) -> ExitCode;
+    /// The runtime boundary: the activation receipt, Tokio and the
+    /// application, carrying the release this process verified.
+    fn enter(&self, rights: Rights, release: Verified) -> ExitCode;
 }
 
 #[derive(Clone)]
@@ -107,24 +126,47 @@ impl Entry for Kernel {
         status(tid)
     }
 
-    fn enter(&self, rights: Rights) -> ExitCode {
-        run_ordinary(rights)
+    fn enter(&self, rights: Rights, release: Verified) -> ExitCode {
+        run_ordinary(rights, release)
     }
 }
 
-/// Select from the kernel profile and require the protected inventory to agree.
-pub(super) fn run<E: Entry>(inventory: Rights, entry: E) -> ExitCode {
+/// Select from the kernel profile and require the protected inventory to
+/// agree. `release` is this process's own verified release; both dispatch
+/// paths hand it to the runtime unchanged.
+pub(super) fn run<E: Entry>(inventory: Rights, release: Verified, entry: E) -> ExitCode {
     let Ok(live) = entry.profile() else {
         return ExitCode::Layout;
     };
     dispatch_checked(inventory, live, E::BOUND, |rights| match rights {
-        Rights::Standard => handoff(live.bounding, entry).unwrap_or(ExitCode::Layout),
-        Rights::Admin => entry.enter(Rights::Admin),
+        Rights::Standard => handoff(live.bounding, release, entry).unwrap_or(ExitCode::Layout),
+        Rights::Admin => entry.enter(Rights::Admin, release),
     })
 }
 
-pub(in crate::service) fn check_stop(inventory: Rights, live: LiveProfile) -> ExitCode {
-    dispatch_checked(inventory, live, Kernel::BOUND, |_| ExitCode::Clean)
+/// The post-stop's profile gate. A standard post-stop drops `CAP_SETPCAP`
+/// from its own effective and permitted sets and reads the drop back before
+/// any cleanup, so `stop-cleanup` never retains P8 (ADR 0101 D2-2).
+pub(in crate::service) fn check_stop(
+    inventory: Rights,
+    mut observe: impl FnMut() -> Result<LiveProfile>,
+    set: impl FnOnce(CapabilitySets) -> Result<()>,
+) -> ExitCode {
+    let Ok(live) = observe() else {
+        return ExitCode::Layout;
+    };
+    dispatch_checked(inventory, live, Kernel::BOUND, |rights| match rights {
+        Rights::Standard => match strip_setpcap(Kernel::BOUND, observe, set) {
+            Ok(()) => ExitCode::Clean,
+            Err(_) => ExitCode::Layout,
+        },
+        Rights::Admin => ExitCode::Clean,
+    })
+}
+
+/// The kernel credential write `stop-cleanup` uses for its P8 drop.
+pub(in crate::service) fn set_own_capabilities(expected: CapabilitySets) -> Result<()> {
+    Ok(set_capabilities(None, expected)?)
 }
 
 fn dispatch_checked(
@@ -158,7 +200,7 @@ fn dispatch_checked(
     }
 }
 
-fn handoff(bound: u64, entry: impl Entry) -> Result<ExitCode> {
+fn handoff(bound: u64, verified: Verified, entry: impl Entry) -> Result<ExitCode> {
     let by = Instant::now() + TIMEOUT;
     let (main, _main) = entry.pin_main()?;
     prepare_main(
@@ -191,7 +233,7 @@ fn handoff(bound: u64, entry: impl Entry) -> Result<ExitCode> {
                     strip_setpcap(bound, || worker.profile(), |expected| worker.set(expected))?;
                     Ok(gettid())
                 },
-                || worker.enter(Rights::Standard),
+                || worker.enter(Rights::Standard, verified),
             )
         })?;
     let first = checked.recv_timeout(by.saturating_duration_since(Instant::now()))??;
@@ -475,6 +517,14 @@ fn exactly<'a>(status: &'a str, field: &str) -> Option<&'a str> {
 pub(super) use tests::restart::take_start_probe;
 
 #[cfg(test)]
+impl LiveProfile {
+    /// `profile` after a capability write of `sets`.
+    pub(in crate::service) fn with_sets(profile: Self, sets: CapabilitySets) -> Self {
+        Self { sets, ..profile }
+    }
+}
+
+#[cfg(test)]
 pub(in crate::service) fn stop_profile(bound: u64, nnp: bool) -> LiveProfile {
     LiveProfile {
         no_new_privileges: nnp,
@@ -486,7 +536,7 @@ pub(in crate::service) fn stop_profile(bound: u64, nnp: bool) -> LiveProfile {
 mod tests {
     use super::*;
 
-    const CLOSED_STATUS: &str = "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t\nNoNewPrivs:\t1\nCapInh:\t0000000000000000\nCapAmb:\t0000000000000000\nCapBnd:\t00000000000000c1\nCapPrm:\t00000000000000c1\nCapEff:\t0000000000000041\n";
+    const CLOSED_STATUS: &str = "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t\nNoNewPrivs:\t1\nCapInh:\t0000000000000000\nCapAmb:\t0000000000000000\nCapBnd:\t00000000000001c1\nCapPrm:\t00000000000000c1\nCapEff:\t0000000000000041\n";
 
     #[test]
     fn ordinary_work_waits_for_drop_and_explicit_main_thread_release() {
@@ -532,6 +582,18 @@ mod tests {
         );
         assert!(checked.recv_timeout(TIMEOUT).unwrap().is_err());
         assert_eq!(status, ExitCode::Layout);
+    }
+
+    /// A synthetic verified release; only its identity travels.
+    pub(super) fn verified() -> Verified {
+        Verified {
+            manifest: crate::service::release_manifest::Manifest {
+                b1: [0xb1; 32],
+                lookup: [0x1c; 32],
+                arxd: [0xad; 32],
+            },
+            release: [0x5e; 32],
+        }
     }
 
     pub(super) fn live_standard(bound: u64) -> LiveProfile {
@@ -669,15 +731,98 @@ mod tests {
     }
 
     #[test]
+    fn the_installed_standard_bound_is_the_ordinary_set_plus_setpcap() {
+        assert_eq!(ORDINARY_MASK, 0xc1);
+        assert_eq!(SERVICE_MASK, 0x1c1);
+        assert_eq!(Kernel::BOUND, 0x1c1);
+        assert_eq!(LAUNCH_BOUND, SERVICE_MASK);
+    }
+
+    #[test]
+    fn stop_cleanup_drops_setpcap_and_reads_it_back_before_any_cleanup() {
+        use std::cell::Cell;
+        let observed = Cell::new(live_standard(SERVICE_MASK));
+        let written = Cell::new(None);
+        let read = || Ok(observed.get());
+        let set = |sets: CapabilitySets| {
+            written.set(Some(sets));
+            observed.set(LiveProfile {
+                sets,
+                ..observed.get()
+            });
+            Ok(())
+        };
+        assert_eq!(check_stop(Rights::Standard, read, set), ExitCode::Clean);
+        let ordinary = CapabilitySet::from_bits_retain(ORDINARY_MASK);
+        let sets = written.get().expect("the post-stop wrote no drop");
+        assert_eq!((sets.effective, sets.permitted), (ordinary, ordinary));
+        assert!(
+            !observed
+                .get()
+                .sets
+                .permitted
+                .contains(CapabilitySet::SETPCAP)
+        );
+        assert!(
+            !observed
+                .get()
+                .sets
+                .effective
+                .contains(CapabilitySet::SETPCAP)
+        );
+
+        // A lost or refused write keeps P8, so the post-stop refuses.
+        observed.set(live_standard(SERVICE_MASK));
+        assert_eq!(
+            check_stop(Rights::Standard, read, |_| Ok(())),
+            ExitCode::Layout
+        );
+        assert_eq!(
+            check_stop(Rights::Standard, read, |_| anyhow::bail!("refused")),
+            ExitCode::Layout
+        );
+        // An unreadable profile refuses before any write.
+        assert_eq!(
+            check_stop(
+                Rights::Standard,
+                || anyhow::bail!("unreadable"),
+                |_| panic!("wrote credentials without a profile")
+            ),
+            ExitCode::Layout
+        );
+        // The D2-1 bound and an Admin inventory against a standard task
+        // refuse without any write.
+        observed.set(live_standard(ORDINARY_MASK));
+        assert_eq!(
+            check_stop(Rights::Standard, read, |_| panic!("wrote credentials")),
+            ExitCode::Layout
+        );
+        observed.set(live_standard(SERVICE_MASK));
+        assert_eq!(
+            check_stop(Rights::Admin, read, |_| panic!("wrote credentials")),
+            ExitCode::Config
+        );
+        // An Admin post-stop holds no standard bound and writes nothing.
+        let mut admin = live_standard((1 << 41) - 1);
+        admin.no_new_privileges = false;
+        assert_eq!(
+            check_stop(Rights::Admin, || Ok(admin), |_| panic!("wrote credentials")),
+            ExitCode::Clean
+        );
+    }
+
+    #[test]
     fn closed_service_refuses_permitted_setpcap_and_other_bounds() {
         let status = CLOSED_STATUS;
         assert!(supervisor_status(status));
         for wrong in [
             status.replace("CapPrm:\t00000000000000c1", "CapPrm:\t00000000000001c1"),
             status.replace("CapEff:\t0000000000000041", "CapEff:\t0000000000000141"),
-            status.replace("CapBnd:\t00000000000000c1", "CapBnd:\t00000000000001c1"),
-            status.replace("CapBnd:\t00000000000000c1", "CapBnd:\t00000000000000c0"),
-            status.replace("CapBnd:\t00000000000000c1", "CapBnd:\t00000001000000c1"),
+            // The D2-1 bound, a lowered one and widened ones are all wrong.
+            status.replace("CapBnd:\t00000000000001c1", "CapBnd:\t00000000000000c1"),
+            status.replace("CapBnd:\t00000000000001c1", "CapBnd:\t00000000000001c0"),
+            status.replace("CapBnd:\t00000000000001c1", "CapBnd:\t00000000000003c1"),
+            status.replace("CapBnd:\t00000000000001c1", "CapBnd:\t00000001000001c1"),
             format!("{status}CapAmb:\t0000000000000000\n"),
         ] {
             assert!(!supervisor_status(&wrong));

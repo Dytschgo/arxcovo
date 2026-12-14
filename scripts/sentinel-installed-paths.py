@@ -32,6 +32,10 @@ TARGETS = {
     "/etc/systemd/system/arxd.service.d": Target("dropin_directory"),
     "/etc/systemd/system/arxd.service.d/50-arxcovo-standard-rights.conf":
         Target("dropin", stat.S_IFREG, 0o644),
+    # ADR 0101 D2-2: the account lookup unit and its static account policy.
+    "/etc/systemd/system/arx-lookup.service": Target("lookup_unit", stat.S_IFREG, 0o644),
+    "/etc/sysusers.d": Target("sysusers_directory"),
+    "/etc/sysusers.d/arx-lookup.conf": Target("lookup_sysusers", stat.S_IFREG, 0o644),
     "/var": Target("var"),
     "/var/lib": Target("var_lib"),
     "/var/lib/arxcovo": Target("state_directory", mode=0o700),
@@ -40,6 +44,10 @@ TARGETS = {
     "/usr/local/libexec": Target("libexec"),
     "/usr/local/libexec/arxcovo": Target("binary_directory"),
     "/usr/local/libexec/arxcovo/arxd": Target("daemon", stat.S_IFREG, 0o755),
+    # The matched D2-2 release set (scripts/build-linux-release.py).
+    "/usr/local/libexec/arxcovo/arxcovo-b1": Target("launcher", stat.S_IFREG, 0o755),
+    "/usr/local/libexec/arxcovo/arx-lookup": Target("lookup", stat.S_IFREG, 0o755),
+    "/usr/local/libexec/arxcovo/release.sha256": Target("release_manifest", stat.S_IFREG, 0o644),
 }
 
 MAX_BYTES = 1024 * 1024

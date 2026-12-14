@@ -795,10 +795,17 @@ impl Host for Spy {
     }
 }
 
+// The runner is never sealed against exec and has no installed release, so
+// the production body refuses at its seal check (`Unavailable`), or at the
+// release verifier (`NotEnrolled`) on a runner already under a filter or off
+// x86_64, before any bind, readiness or health probe.
 #[test]
-fn d2_1_service_refuses_unenrolled_before_binding_or_readiness() {
+fn an_unsealed_or_unverified_service_refuses_before_binding_or_readiness() {
     let mut spy = Spy::default();
-    assert_eq!(run(&mut spy), Stopped::Refused(LookupRefusal::NotEnrolled));
+    assert!(matches!(
+        run(&mut spy),
+        Stopped::Refused(LookupRefusal::Unavailable | LookupRefusal::NotEnrolled)
+    ));
     assert_eq!((spy.ready, spy.healthy), (0, 0));
     assert!(std::fs::symlink_metadata(ENDPOINT).is_err());
 }

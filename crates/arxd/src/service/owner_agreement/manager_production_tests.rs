@@ -684,24 +684,31 @@ fn the_compiled_units_carry_the_pinned_exec_start_lines() {
     assert!(String::from_utf8_lossy(LOOKUP_SYSUSERS).contains("u! arx-lookup"));
 }
 
-/// The unit's directives without comments, blank lines or the two B2 changes.
-fn directives(unit: &[u8]) -> Vec<String> {
-    String::from_utf8(unit.to_vec())
-        .unwrap()
-        .lines()
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter(|l| *l != "MemoryDenyWriteExecute=yes")
-        .map(|l| if l == "Type=exec" { "Type=notify" } else { l }.to_owned())
-        .collect()
-}
-
 #[test]
-fn a_packaged_lookup_unit_differs_only_by_the_b2_switch() {
-    // Until B2 installs the pinned bytes, the packaged d2-1 unit differs only
-    // by `Type=exec` and the missing `MemoryDenyWriteExecute=yes`.
-    assert_eq!(directives(PACKAGED_LOOKUP_UNIT), directives(LOOKUP_UNIT));
-    let packaged = String::from_utf8(PACKAGED_LOOKUP_UNIT.to_vec()).unwrap();
-    assert!(packaged.contains("\nType=exec\n") || PACKAGED_LOOKUP_UNIT == LOOKUP_UNIT);
+fn the_packaged_lookup_unit_is_the_pinned_unit_byte_for_byte() {
+    // The installer ships the packaged file; the enrollment pins the literal.
+    assert_eq!(owner_plan::LOOKUP_UNIT, LOOKUP_UNIT);
+    assert_eq!(SERVICE.unit, owner_plan::LOOKUP_UNIT);
+    assert_eq!(SERVICE.fragment, owner_plan::LOOKUP_UNIT_PATH);
+    let unit = std::str::from_utf8(LOOKUP_UNIT).unwrap();
+    for line in [
+        "Type=notify",
+        "NotifyAccess=main",
+        "Restart=no",
+        "User=arx-lookup",
+        "Group=arx-lookup",
+        "NoNewPrivileges=yes",
+        "MemoryDenyWriteExecute=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=read-only",
+        "PrivateTmp=yes",
+        "RemoveIPC=yes",
+        "CapabilityBoundingSet=",
+        "AmbientCapabilities=",
+    ] {
+        assert_eq!(unit.lines().filter(|l| *l == line).count(), 1, "{line}");
+    }
+    assert!(!unit.contains("[Install]"));
 }
 
 #[test]

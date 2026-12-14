@@ -93,7 +93,7 @@ pub enum Token {
 /// Compiled pins of the Proof 3 entry (ADR 0101).
 pub mod pins {
     /// The release's compiled unit ABI tag (`crates/arxd/src/service/owner_cli.rs`).
-    pub const UNIT_ABI_FLAG: &[u8] = b"--unit-abi=d2-1";
+    pub const UNIT_ABI_FLAG: &[u8] = b"--unit-abi=d2-2";
     /// `argv[0]` of Roles 1 and 2, as `packaging/linux/arxd.service` runs it.
     pub const ARXD_PATH: &[u8] = b"/usr/local/libexec/arxcovo/arxd";
     pub const PINNED_UNIT_ID: &[u8] = b"arxd.service";

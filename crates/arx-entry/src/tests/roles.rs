@@ -6,7 +6,7 @@ use crate::Token;
 use crate::refuse::Refuse;
 
 const ARXD: &str = "/usr/local/libexec/arxcovo/arxd";
-const ABI: &str = "--unit-abi=d2-1";
+const ABI: &str = "--unit-abi=d2-2";
 
 fn arxd(argv: &[&str], env: &[&str]) -> Result<Token, Refuse> {
     Fixture::plain(argv, env).outcome()
@@ -71,7 +71,7 @@ fn service_stop_cleanup_near_misses_refuse_before_ordinary_dispatch() {
         &["arxd", "service", "stop-cleanup", ABI][..],
         &["/usr/local/bin/arxd", "service", "stop-cleanup", ABI][..],
         &[ARXD, "service", "stop-cleanup"][..],
-        &[ARXD, "service", "stop-cleanup", "--unit-abi=d2-1 "][..],
+        &[ARXD, "service", "stop-cleanup", "--unit-abi=d2-2 "][..],
         &[ARXD, "service", "stop-cleanup", ABI, ABI][..],
     ] {
         assert_eq!(arxd(argv, &[]), Err(Refuse::ReservedNearMiss), "{argv:?}");
@@ -102,7 +102,7 @@ fn malformed_b1_actor_vectors_refuse() {
         &[ARXD, "b1-actor", ABI][..],
         &["arxcovo-b1", "b1-actor", ABI][..],
         &["arxd", "b1-actor", ABI, "x"][..],
-        &["arxd", "b1-actor", "--unit-abi=d2-2"][..],
+        &["arxd", "b1-actor", "--unit-abi=d2-1"][..],
         &["arxd", "b1-actor", "linux-test-actor"][..],
     ] {
         assert_eq!(arxd(argv, &[]), Err(Refuse::ReservedNearMiss), "{argv:?}");

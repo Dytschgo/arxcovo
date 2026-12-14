@@ -1,12 +1,13 @@
-# ADR 0101 account lookup service. Dormant at d2-1: the installer does not
-# ship this unit, and the binary refuses before binding until a release
-# generation enrolls it. Static identity only (lookup identity option 1).
+# ADR 0101 account lookup service (D2-2). The binary seals itself against
+# exec, verifies the release and enrolls before it binds or signals
+# readiness. Static identity only (lookup identity option 1).
 [Unit]
 Description=Arxcovo account lookup service
 After=dbus.service
 
 [Service]
-Type=exec
+Type=notify
+NotifyAccess=main
 User=arx-lookup
 Group=arx-lookup
 ExecStart=/usr/local/libexec/arxcovo/arx-lookup
@@ -19,6 +20,7 @@ RuntimeDirectoryMode=0755
 UMask=0000
 StandardInput=null
 NoNewPrivileges=yes
+MemoryDenyWriteExecute=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 RestrictNamespaces=yes

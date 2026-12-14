@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 const ARXD: &str = "/usr/local/libexec/arxcovo/arxd";
 const B1: &str = "/usr/local/libexec/arxcovo/arxcovo-b1";
-const TAG: &str = "--unit-abi=d2-1";
+const TAG: &str = "--unit-abi=d2-2";
 const UNIT: &str = "arxd.service";
 const UNIT_OBJECT: &str = "/org/freedesktop/systemd1/unit/arxd_2eservice";
 const MANAGER: &str = "/org/freedesktop/systemd1";

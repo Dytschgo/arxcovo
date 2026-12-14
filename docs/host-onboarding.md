@@ -686,8 +686,10 @@ sets `DelegateSubgroup=supervisor`, which needs systemd 254 or newer
 (`packaging/README.md`, ADR 0009). The standard-rights drop-in is
 `packaging/linux/50-arxcovo-standard-rights.conf`, installed at
 `/etc/systemd/system/arxd.service.d/50-arxcovo-standard-rights.conf`. ADR 0080
-keeps that capability set for the installed cluster worker:
-`CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN`.
+keeps that capability set for the installed cluster worker, and the D2-2 unit
+adds `CAP_SETPCAP` for the limited-root supervisor
+([ADR 0101](adr/0101-limited-root-service-handshake.md); bound `0x1c1`):
+`CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_SETPCAP`.
 
 `arxd` does not parse `systemctl --version`. Its manager query is
 `systemctl show --property=LoadState,ActiveState,FragmentPath,DropInPaths arxd.service`
@@ -764,7 +766,7 @@ path prints `arxd: service-layout` (exit 7) before the manager query.
 **Capability line, after install.**
 
 - Command: `grep -F 'CapabilityBoundingSet=' /etc/systemd/system/arxd.service.d/50-arxcovo-standard-rights.conf`
-- Expected: `CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN`
+- Expected: `CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_SETPCAP`
 - If wrong: the opened drop-in bytes differ from `owner_plan::DROPIN`, so
   the owner command prints `arxd: service-foreign-registration` (exit 1).
   A missing drop-in file is the absent-file case above, not this byte check.
@@ -935,12 +937,19 @@ Fixed paths (`service/layout.rs`, `owner_query.rs`):
 | Binary | `/usr/local/libexec/arxcovo/arxd`, `root:root 0755` |
 | Unit | `/etc/systemd/system/arxd.service` |
 | Standard-rights drop-in | `/etc/systemd/system/arxd.service.d/50-arxcovo-standard-rights.conf` |
+| Release set | `/usr/local/libexec/arxcovo/arxcovo-b1` and `/usr/local/libexec/arxcovo/arx-lookup`, `root:root 0755`; `/usr/local/libexec/arxcovo/release.sha256`, `root:root 0644` |
+| Account lookup unit | `/etc/systemd/system/arx-lookup.service` (pulled in and ordered by `arxd.service` through `Wants=`/`After=`) |
+| Lookup account policy | `/etc/sysusers.d/arx-lookup.conf` (static `arx-lookup` system account) |
 | Config | `/etc/arxcovo/arxd.json` (private, root) |
 | State | `/var/lib/arxcovo` |
 | Local endpoint | `/run/arxcovo/arxd.sock` (systemd creates `/run/arxcovo` if absent and preserves it across stops and restarts) |
 
-The D2-1 unit runs `/usr/local/libexec/arxcovo/arxd service run --unit-abi=d2-1`.
-After the service exits, systemd runs the matching `stop-cleanup` action. It
+The D2-2 unit runs `/usr/local/libexec/arxcovo/arxd service run --unit-abi=d2-2`.
+Before READY it verifies the installed release against the `arxcovo-b1` and
+`arx-lookup` digests compiled into `arxd` and the root-owned `release.sha256`,
+then loads its configuration through the live `arx-lookup` owner agreement
+([ADR 0101](adr/0101-limited-root-service-handshake.md)). A refused release or
+agreement fails the start. After the service exits, systemd runs the matching `stop-cleanup` action. It
 removes the public socket only if it still matches this activation’s protected
 pin. A disputed endpoint blocks startup. Restarting does not clear private
 TEST files under `/run/arxcovo/installed`.
@@ -950,11 +959,19 @@ TEST files under `/run/arxcovo/installed`.
 
    The owner profile requires a local non-root login with a valid shell; membership in `wheel` or `sudo` is allowed for the owner. The root supervisor remains separate from the workload account. Before Linux owner execution can be reported available, qualify effective child `NoNewPrivileges` and prove workload-side `sudo` and set-ID programs cannot elevate.
 
-3. **(admin)** Install the binary and register the service. Install never
-   starts the daemon and leaves it off at boot.
+3. **(admin)** Install the matched release set and register the service.
+   `scripts/build-linux-release.py` writes the three binaries and their
+   `release.sha256` to one directory; install all four together, never one
+   binary from another build. `service install` first verifies that release,
+   then installs `/etc/sysusers.d/arx-lookup.conf`, runs `systemd-sysusers`
+   for the static `arx-lookup` account, and installs `arx-lookup.service`
+   beside `arxd.service`. Install never starts the daemon and leaves it off at
+   boot.
 
    ```sh
    sudo install -o root -g root -m 0755 -D arxd /usr/local/libexec/arxcovo/arxd
+   sudo install -o root -g root -m 0755 arxcovo-b1 arx-lookup /usr/local/libexec/arxcovo/
+   sudo install -o root -g root -m 0644 release.sha256 /usr/local/libexec/arxcovo/release.sha256
    sudo /usr/local/libexec/arxcovo/arxd service install
    ```
 
@@ -972,6 +989,18 @@ TEST files under `/run/arxcovo/installed`.
    sudo /usr/local/libexec/arxcovo/arxd service start
    sudo /usr/local/libexec/arxcovo/arxd service status
    ```
+
+   On Linux, `start` verifies the release again, checks that PID 1 loads
+   `arx-lookup.service` from its pinned file with no drop-in (a missing,
+   masked, foreign or modified lookup refuses before anything starts), starts
+   `arxd.service` (and with it `arx-lookup.service`), and enables it at boot
+   only after the start succeeded. A failed start skips `enable` and does not disable the service:
+   an earlier enablement stays as it was. A failed `enable` after a successful
+   start reports the error and leaves the service running. `arxd.service`
+   refuses an owner config written before the owner login was bound (a
+   UID-only `owner` without `linux_account`) before it opens its store or
+   socket: run the `service configure --owner-account` command above to bind
+   it, then `start` again.
 
    The owner profile is configurable, but `execution.available` remains false with
    `owner_session_absent` until the authenticated owner executor is wired and
@@ -1303,11 +1332,24 @@ modes to make the client connect.
   `service uninstall` with the **old** binary, then `service install` and
   `service start` with the new one; otherwise install refuses with
   `service-foreign-registration`.
-  On Linux, follow this order in both directions across D2-1. A pre-D2-1
-  binary rejects the tagged unit and a D2-1 binary rejects the old bare
-  command, even with identical standard rights. After interruption, restore
-  a matching binary and unit before restarting. The old unit does not
-  preserve the private runtime tree.
+  On Linux, follow this order in both directions across D2-1 and D2-2: stop
+  with the outgoing binary, let `uninstall` prove its post-stop and remove its
+  files, replace the whole release set (`arxd`, `arxcovo-b1`, `arx-lookup` and
+  `release.sha256`), then `install` and `start` with the incoming binary. A
+  pre-D2-1 binary rejects the tagged unit, a D2-1 binary rejects the old bare
+  command and the `d2-2` tag, and a D2-2 binary rejects the `d2-1` tag and its
+  `0xc1` bound, even with identical standard rights. A D2-2 uninstall also
+  stops `arx-lookup.service` and removes `arx-lookup.service` and
+  `/etc/sysusers.d/arx-lookup.conf`; the static `arx-lookup` account stays.
+  A failed `arx-lookup.service` (failed, or inactive with an unsuccessful
+  result) is no proof that it shut down, so uninstall refuses before any
+  removal: confirm no `arx-lookup` process remains, run
+  `sudo systemctl reset-failed arx-lookup.service`, then retry. Before installing D2-2 over a D2-1 host, remove any `arx-lookup.service`
+  copied by hand, or install refuses it as foreign. After interruption,
+  restore a matching binary, release set and unit before restarting. The old
+  unit does not preserve the private runtime tree. On Sentinel, the root
+  steps stay one-use Path A operations. These paths are **unverified on real
+  hardware**.
 
 ## Evidence to record per machine
 

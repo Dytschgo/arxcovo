@@ -19,9 +19,11 @@ mod linux_nss;
 pub(crate) mod linux_test_installed;
 pub(crate) mod linux_test_vm_enrollment;
 pub mod native;
-/// ADR 0101 account agreement. Production Linux builds compile the protocol,
-/// comparison and lookup service so D2-2 can wire them. At `d2-1` nothing in
-/// `arxd` calls them, and `account_lookup` refuses before it binds a socket.
+/// ADR 0101 account agreement. Live at `d2-2`: `arxd.service` agrees every
+/// Linux owner lookup with `arx-lookup` before READY, and `account_lookup`
+/// seals, verifies its release and enrolls before it binds a socket. The CLI
+/// install/configure binding and the start preflight keep the native lookup
+/// (decisions 3A and S1).
 #[cfg(target_os = "linux")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod owner_agreement;
@@ -31,11 +33,12 @@ pub mod owner_cli;
 pub mod owner_plan;
 pub mod owner_query;
 pub mod owner_unix;
-/// ADR 0101 activation-bound post-stop completion receipts (live at `d2-1`).
+/// ADR 0101 activation-bound post-stop completion receipts (live since `d2-1`).
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod post_stop_receipt;
 /// ADR 0101 Decision 4 compiled release digests and `release.sha256`
-/// verifier. Dormant at `d2-1`: no install, startup or lookup path calls it.
+/// verifier. Live at `d2-2`: Linux install and start, `arxd.service` startup
+/// and `arx-lookup` all verify the installed release.
 pub mod release_manifest;
 
 pub mod executor;
@@ -99,7 +102,7 @@ pub fn install_lookup_no_exec_seccomp() -> std::io::Result<[u8; 32]> {
     supervisor_seccomp::install_lookup_no_exec_filter()
 }
 
-/// ADR 0101 per-task `remove_on_exec` exec monitor. Dormant at `d2-1`:
+/// ADR 0101 per-task `remove_on_exec` exec monitor. Dormant through D2-2:
 /// nothing in the service arms or checks one yet.
 #[cfg(any(
     test,

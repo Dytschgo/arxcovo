@@ -1,5 +1,5 @@
-//! ADR 0101 D2-2 production custody and deadline enforcement. Dormant at
-//! `d2-1`: nothing constructs these outside tests.
+//! ADR 0101 D2-2 production custody and deadline enforcement. Live at
+//! `d2-2`, through the agreed resolver and the `arx-lookup` service.
 //!
 //! Custody holds the protected `/etc/passwd` and `/etc/group` pair through
 //! the fixed no-follow walk of `service::native::owner_handles`, rereads

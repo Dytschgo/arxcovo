@@ -491,7 +491,7 @@ b1="\${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/arxcovo-b1"
 python3 -I -B tools/ci/entry_verify/verify_entry.py "$b1" --allow-gate-write-symbol ARX_ENTRY_ROLE_GATE --gated-symbol arx_b1_role3_entry --role-gate arx_b1_role3_entry=arx_role_gate_b1_main:3
 python3 -I -B - "$b1" <<'PY'
 import subprocess, sys
-image, abi = sys.argv[1], "--unit-abi=d2-1"
+image, abi = sys.argv[1], "--unit-abi=d2-2"
 # Role 3 is exactly argv ["arxcovo-b1", abi] with an empty envp; anything else exits 3.
 cases = ((["arxcovo-b1", abi], {}, 0), (["arxcovo-b1"], {}, 3),
          (["arxcovo-b1", "--unit-abi=d2-0"], {}, 3), (["arxcovo-b1", abi, "x"], {}, 3),
@@ -777,7 +777,7 @@ test('Rust retains every native, Python and package validation with exact comman
           python3 -I -B tools/ci/entry_verify/verify_entry.py "$b1" --allow-gate-write-symbol ARX_ENTRY_ROLE_GATE --gated-symbol arx_b1_role3_entry --role-gate arx_b1_role3_entry=arx_role_gate_b1_main:3
           python3 -I -B - "$b1" <<'PY'
           import subprocess, sys
-          image, abi = sys.argv[1], "--unit-abi=d2-1"
+          image, abi = sys.argv[1], "--unit-abi=d2-2"
           # Role 3 is exactly argv ["arxcovo-b1", abi] with an empty envp; anything else exits 3.
           cases = ((["arxcovo-b1", abi], {}, 0), (["arxcovo-b1"], {}, 3),
                    (["arxcovo-b1", "--unit-abi=d2-0"], {}, 3), (["arxcovo-b1", abi, "x"], {}, 3),

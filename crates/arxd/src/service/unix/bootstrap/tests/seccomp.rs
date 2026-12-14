@@ -2,12 +2,15 @@ use super::*;
 use std::sync::{Arc, Mutex};
 
 /// Records every replaceable kernel step with the thread that made it.
+/// A credential write is read back by that thread's later profile reads,
+/// as the kernel would, so the P8 drop's readback holds.
 #[derive(Clone)]
 struct Recorder {
     main: Pid,
     live: LiveProfile,
     refuse_filter: bool,
     events: Arc<Mutex<(Vec<String>, Option<Pid>)>>,
+    written: Arc<Mutex<Vec<(Pid, CapabilitySets)>>>,
 }
 
 impl Recorder {
@@ -17,6 +20,7 @@ impl Recorder {
             live,
             refuse_filter: false,
             events: Arc::default(),
+            written: Arc::default(),
         }
     }
 
@@ -51,11 +55,17 @@ impl Entry for Recorder {
 
     fn profile(&self) -> Result<LiveProfile> {
         self.record("profile");
-        Ok(self.live)
+        let tid = gettid();
+        let written = self.written.lock().unwrap();
+        Ok(match written.iter().rev().find(|(by, _)| *by == tid) {
+            Some((_, sets)) => LiveProfile::with_sets(self.live, *sets),
+            None => self.live,
+        })
     }
 
-    fn set(&self, _: CapabilitySets) -> Result<()> {
+    fn set(&self, expected: CapabilitySets) -> Result<()> {
         self.record("set");
+        self.written.lock().unwrap().push((gettid(), expected));
         Ok(())
     }
 
@@ -83,8 +93,9 @@ impl Entry for Recorder {
         Ok(channel.send(())?)
     }
 
-    fn enter(&self, rights: Rights) -> ExitCode {
+    fn enter(&self, rights: Rights, release: Verified) -> ExitCode {
         self.record("enter");
+        assert_eq!(release, verified());
         assert_eq!(rights, Rights::Standard);
         ExitCode::Clean
     }
@@ -94,7 +105,7 @@ impl Entry for Recorder {
 fn seccomp_is_installed_on_the_single_main_tid_before_the_first_clone() {
     let entry = Recorder::new(live_standard(SERVICE_MASK));
     assert_eq!(
-        handoff(SERVICE_MASK, entry.clone()).unwrap(),
+        handoff(SERVICE_MASK, verified(), entry.clone()).unwrap(),
         ExitCode::Clean
     );
     assert_eq!(
@@ -125,7 +136,7 @@ fn seccomp_is_installed_on_the_single_main_tid_before_the_first_clone() {
 fn failed_seccomp_installation_refuses_startup_before_any_thread() {
     let mut entry = Recorder::new(live_standard(SERVICE_MASK));
     entry.refuse_filter = true;
-    assert!(handoff(SERVICE_MASK, entry.clone()).is_err());
+    assert!(handoff(SERVICE_MASK, verified(), entry.clone()).is_err());
     // Nothing follows the refusal: no status read, clone, release or entry.
     assert_eq!(
         entry.events(),
@@ -142,9 +153,13 @@ fn failed_seccomp_installation_refuses_startup_before_any_thread() {
     // The production dispatch maps the refusal to a failed start.
     let entry = Recorder {
         events: Arc::default(),
+        written: Arc::default(),
         ..entry
     };
-    assert_eq!(run(Rights::Standard, entry.clone()), ExitCode::Layout);
+    assert_eq!(
+        run(Rights::Standard, verified(), entry.clone()),
+        ExitCode::Layout
+    );
     assert_eq!(
         entry.events().last().map(String::as_str),
         Some("main:seccomp")
@@ -159,11 +174,14 @@ fn nonzero_securebits_or_missing_nnp_refuse_before_seccomp_installation() {
     no_nnp.no_new_privileges = false;
     for live in [securebits, no_nnp] {
         let entry = Recorder::new(live);
-        assert!(handoff(SERVICE_MASK, entry.clone()).is_err());
+        assert!(handoff(SERVICE_MASK, verified(), entry.clone()).is_err());
         assert_eq!(entry.events(), ["main:roster", "main:profile"]);
 
         let entry = Recorder::new(live);
-        assert_eq!(run(Rights::Standard, entry.clone()), ExitCode::Layout);
+        assert_eq!(
+            run(Rights::Standard, verified(), entry.clone()),
+            ExitCode::Layout
+        );
         assert!(!entry.events().iter().any(|event| event == "main:seccomp"));
     }
 }

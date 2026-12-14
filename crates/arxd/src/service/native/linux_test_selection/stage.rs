@@ -33,8 +33,8 @@ use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Error, INVENTORY, Layout, Leaf, NativeResolver, Policy, SELECTION, ServiceConfig, checked,
-    named, protect, verify_parent,
+    Error, INVENTORY, Layout, Leaf, Policy, SELECTION, ServiceConfig, checked, named, protect,
+    verify_parent,
 };
 use crate::{
     service::{
@@ -351,7 +351,7 @@ pub(super) struct Expected<'a, R> {
 }
 
 /// Reads the installed stage set; `None` when no private file exists.
-pub(super) fn read_stage(expected: &Expected<'_, NativeResolver>) -> Result<Option<Stage>, Error> {
+pub(super) fn read_stage<R: Resolver>(expected: &Expected<'_, R>) -> Result<Option<Stage>, Error> {
     let layout = expected.layout;
     if layout.platform() != Platform::Linux
         || layout.config().file_name() != Some("arxd.json".as_ref())

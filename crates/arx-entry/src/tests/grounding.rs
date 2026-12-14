@@ -204,15 +204,15 @@ fn role2_exec_stop_post_must_be_this_one_pinned_command() {
             "/usr/local/libexec/arxcovo/arxd",
             "service",
             "stop-cleanup",
-            "--unit-abi=d2-1",
+            "--unit-abi=d2-2",
             "x",
         ][..],
-        &["arxd", "service", "stop-cleanup", "--unit-abi=d2-1"][..],
+        &["arxd", "service", "stop-cleanup", "--unit-abi=d2-2"][..],
         &[
             "/usr/local/libexec/arxcovo/arxd",
             "service",
             "run",
-            "--unit-abi=d2-1",
+            "--unit-abi=d2-2",
         ][..],
     ] {
         let mut wrong = stop_post(6000);

@@ -351,6 +351,20 @@ pub fn read_config(layout: &Layout) -> Result<ServiceConfig, Error> {
     read_config_with(layout, &NativeResolver, || pinned_inventory(layout))
 }
 
+/// `arxd.service` on Linux: [`read_config`] with the service's own owner
+/// resolver, which agrees every Linux owner lookup live (ADR 0101 D2-2).
+///
+/// # Errors
+///
+/// As [`read_config`].
+#[cfg(target_os = "linux")]
+pub(in crate::service) fn read_service_config(
+    layout: &Layout,
+    resolver: &impl Resolver,
+) -> Result<ServiceConfig, Error> {
+    read_config_with(layout, resolver, || pinned_inventory(layout))
+}
+
 // Entry reads the protected installed selector without resolving users or invoking the app.
 #[cfg(target_os = "linux")]
 pub(in crate::service) fn read_service_rights(

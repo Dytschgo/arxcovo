@@ -261,6 +261,99 @@ fn the_lookup_seals_itself_before_anything_else() {
     assert!(source.contains("serve_sealed(expected, host, startup, seal)"));
 }
 
+fn verified() -> crate::service::release_manifest::Verified {
+    use crate::service::release_manifest::{Manifest, Verified};
+    Verified {
+        manifest: Manifest {
+            b1: [1; 32],
+            lookup: [2; 32],
+            arxd: [3; 32],
+        },
+        release: [4; 32],
+    }
+}
+
+#[test]
+fn the_installed_lookup_confirms_its_seal_then_verifies_its_release_before_serving() {
+    use crate::service::release_manifest::ReleaseError;
+    let mut spy = Spy::default();
+    // Unsealed: neither the verifier nor the service body runs.
+    let stopped = serve_release(
+        &mut spy,
+        || Err(Missing),
+        || panic!("verified while unsealed"),
+        |_, _, _| panic!("served while unsealed"),
+    );
+    assert_eq!(stopped, Stopped::Refused(LookupRefusal::Unavailable));
+    // A refused release never enrolls or serves.
+    let stopped = serve_release(
+        &mut spy,
+        || Ok(()),
+        || Err(ReleaseError::UnpinnedReleaseBuild),
+        |_, _, _| panic!("served an unverified release"),
+    );
+    assert_eq!(stopped, Stopped::Refused(LookupRefusal::NotEnrolled));
+    assert_eq!((spy.ready, spy.healthy), (0, 0));
+    // A verified release serves with exactly its canonical manifest and
+    // the manifest's own `arx-lookup` pin, under a future startup cutoff.
+    let release = verified();
+    let rendered = release.manifest.render();
+    let stopped = serve_release(
+        &mut spy,
+        || Ok(()),
+        || Ok(verified()),
+        |expected, _, startup| {
+            assert_eq!(expected.manifest, rendered.as_bytes());
+            assert_eq!(expected.lookup_digest, release.manifest.lookup);
+            assert_eq!(expected.candidate.unit, CANDIDATE.unit);
+            assert_eq!(expected.candidate.fragment, CANDIDATE.fragment);
+            assert_eq!(expected.service.unit, SERVICE.unit);
+            assert_eq!(expected.service.fragment, SERVICE.fragment);
+            assert_eq!(expected.sysusers, LOOKUP_SYSUSERS);
+            assert!(startup > super::super::enrollment_production::now().unwrap());
+            Stopped::Listener
+        },
+    );
+    assert_eq!(stopped, Stopped::Listener);
+    // The installed entry point confirms the seal, verifies with the
+    // lookup's own verifier and never installs a second filter.
+    let source = include_str!("agreed_resolver.rs");
+    let installed = source
+        .split("fn serve_installed")
+        .nth(1)
+        .and_then(|body| body.split("\n}\n").next())
+        .unwrap();
+    assert!(installed.contains("confirm_sealed,"));
+    assert!(installed.contains("release_manifest::verify_for_lookup"));
+    assert!(installed.contains("serve_sealed(expected, host, startup, confirm_sealed)"));
+    assert!(!installed.contains("seal()"));
+}
+
+#[test]
+fn the_service_resolver_fails_closed_on_a_refused_release() {
+    use crate::service::release_manifest::ReleaseError;
+    for refusal in [
+        ReleaseError::UnpinnedReleaseBuild,
+        ReleaseError::MalformedManifest,
+    ] {
+        assert_eq!(service_resolver(|| Err(refusal)).err(), Some(refusal));
+        assert!(installed_service_resolver().is_none());
+    }
+    // `arxd.service` verifies with the running-`arxd` verifier on its
+    // initial main thread, and the runtime builds the resolver from that
+    // one proof instead of verifying again.
+    let bootstrap = include_str!("../unix/bootstrap.rs");
+    let verify = bootstrap
+        .split("fn verify_release(&self)")
+        .nth(1)
+        .and_then(|body| body.split("\n    }\n").next())
+        .unwrap();
+    assert!(verify.contains("release_manifest::verify_running_arxd()"));
+    let application = include_str!("../application.rs");
+    assert!(application.contains("service_resolver(|| Ok(release))"));
+    assert!(!application.contains("verify_running_arxd"));
+}
+
 #[test]
 fn the_host_disarms_before_readiness_and_after_every_connection() {
     let fired = Arc::new(AtomicUsize::new(0));

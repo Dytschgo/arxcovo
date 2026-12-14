@@ -25,6 +25,12 @@ MANIFEST = "/run/arxcovo/writer-manager.v1.json"
 DAEMON = "/usr/local/libexec/arxcovo/arxd"
 UNIT = "/etc/systemd/system/arxd.service"
 DROPIN = UNIT + ".d/50-arxcovo-standard-rights.conf"
+LOOKUP_UNIT = "/etc/systemd/system/arx-lookup.service"
+SYSUSERS = "/etc/sysusers.d/arx-lookup.conf"
+B1 = "/usr/local/libexec/arxcovo/arxcovo-b1"
+LOOKUP = "/usr/local/libexec/arxcovo/arx-lookup"
+RELEASE = "/usr/local/libexec/arxcovo/release.sha256"
+FILES = (SOCKET, MANIFEST, DAEMON, UNIT, DROPIN, LOOKUP_UNIT, SYSUSERS, B1, LOOKUP, RELEASE)
 
 
 def metadata(kind=stat.S_IFDIR, mode=0o755, uid=0, gid=0, links=1):
@@ -46,7 +52,7 @@ class Fixture:
         self.nodes = {
             path: metadata() for path in (
                 "/", "/run", "/run/arxcovo", INSTALLED, "/etc", "/etc/systemd",
-                "/etc/systemd/system", UNIT + ".d", "/var", "/var/lib", "/usr",
+                "/etc/systemd/system", UNIT + ".d", "/etc/sysusers.d", "/var", "/var/lib", "/usr",
                 "/usr/local", "/usr/local/libexec", "/usr/local/libexec/arxcovo")
         }
         self.nodes.update({
@@ -57,6 +63,11 @@ class Fixture:
             DAEMON: metadata(stat.S_IFREG),
             UNIT: metadata(stat.S_IFREG, 0o644),
             DROPIN: metadata(stat.S_IFREG, 0o644),
+            LOOKUP_UNIT: metadata(stat.S_IFREG, 0o644),
+            SYSUSERS: metadata(stat.S_IFREG, 0o644),
+            B1: metadata(stat.S_IFREG),
+            LOOKUP: metadata(stat.S_IFREG),
+            RELEASE: metadata(stat.S_IFREG, 0o644),
         })
         self.nodes[INSTALLED].st_nlink = 2
         self.denied = {"/etc/arxcovo", "/var/lib/arxcovo"}
@@ -98,7 +109,7 @@ class Fixture:
     def open(self, name, flags, *, dir_fd):
         assert flags == self.O_PATH | self.O_NOFOLLOW | self.O_CLOEXEC
         path, _ = self.lookup(name, dir_fd)
-        assert path not in (SOCKET, MANIFEST, DAEMON, UNIT, DROPIN)
+        assert path not in FILES
         fd = len(self.requests)
         self.held[fd] = path
         return fd
@@ -237,7 +248,13 @@ class OwnerObservations(unittest.TestCase):
                 ("/var/lib/arxcovo", "state_directory", metadata(mode=0o710)),
                 (DAEMON, "daemon", metadata(stat.S_IFREG, 0o4755)),
                 (UNIT, "unit", metadata(stat.S_IFLNK, 0o644)),
-                (DROPIN, "dropin", metadata(stat.S_IFREG, 0o644, gid=42))):
+                (DROPIN, "dropin", metadata(stat.S_IFREG, 0o644, gid=42)),
+                (LOOKUP_UNIT, "lookup_unit", metadata(stat.S_IFREG, 0o664)),
+                ("/etc/sysusers.d", "sysusers_directory", metadata(mode=0o777)),
+                (SYSUSERS, "lookup_sysusers", metadata(stat.S_IFREG, 0o644, uid=UID)),
+                (B1, "launcher", metadata(stat.S_IFREG, 0o4755)),
+                (LOOKUP, "lookup", metadata(stat.S_IFREG, 0o755, links=2)),
+                (RELEASE, "release_manifest", metadata(stat.S_IFREG, 0o600))):
             with self.subTest(path=path, bad=bad):
                 self.fs = Fixture()
                 self.fs.nodes[path] = bad

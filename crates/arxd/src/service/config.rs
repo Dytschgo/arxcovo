@@ -211,6 +211,14 @@ pub trait Resolver {
     fn resolve_linux_owner(&self, lookup: LinuxOwnerLookup<'_>) -> Result<Account, Error> {
         self.linux_owner_account(lookup.login())
     }
+    /// `arxd.service`'s own resolver only (ADR 0101 D2-2): every Linux owner
+    /// must carry its `linux_account` binding, so its startup reaches the
+    /// live account agreement. A legacy ADR 0091 UID-only owner then refuses
+    /// at the configuration load, before any store, bind or `READY=1`.
+    /// Standalone CLI resolvers keep the UID-only load for reconfiguration.
+    fn requires_bound_linux_owner(&self) -> bool {
+        false
+    }
     /// Owner configure only: existing directory, local disk, no symlinks/reparse ancestors.
     /// Service inventory/preflight must never call this method.
     ///

@@ -19,7 +19,10 @@ pub fn read_config() -> Result<Option<Vec<u8>>, Error> {
 #[cfg(any(unix, test))]
 use super::{
     layout::{Layout, Platform, Policy},
-    owner_plan::{ConstantGate, DROPIN, DROPIN_PATH, Gate, Operation, PLIST, UNIT},
+    owner_plan::{
+        ConstantGate, DROPIN, DROPIN_PATH, Gate, LOOKUP_SYSUSERS, LOOKUP_SYSUSERS_PATH,
+        LOOKUP_UNIT, LOOKUP_UNIT_PATH, Operation, PLIST, UNIT,
+    },
 };
 #[cfg(any(unix, test))]
 use std::path::Path;
@@ -132,6 +135,8 @@ fn artifact(l: &Layout, path: &Path, bytes: &[u8]) -> bool {
         Platform::Linux => {
             (path == l.artifact() && bytes == UNIT)
                 || (path == Path::new(DROPIN_PATH) && bytes == DROPIN)
+                || (path == Path::new(LOOKUP_UNIT_PATH) && bytes == LOOKUP_UNIT)
+                || (path == Path::new(LOOKUP_SYSUSERS_PATH) && bytes == LOOKUP_SYSUSERS)
         }
         Platform::Macos => path == l.artifact() && bytes == PLIST,
         Platform::Windows => false,
@@ -140,6 +145,9 @@ fn artifact(l: &Layout, path: &Path, bytes: &[u8]) -> bool {
 #[cfg(any(unix, test))]
 fn command(platform: Platform, program: &str, args: &[&str], when: Gate) -> bool {
     match platform {
+        Platform::Linux if program == "/usr/bin/systemd-sysusers" => {
+            args == [LOOKUP_SYSUSERS_PATH] && when == Gate::Always
+        }
         Platform::Linux => {
             program == "/usr/bin/systemctl"
                 && (((args == ["daemon-reload"]
@@ -181,7 +189,12 @@ fn allowed(l: &Layout, op: &Operation) -> Result<(), Error> {
                     || (l.platform() == Platform::Linux && path == Path::new(DROPIN_PATH)))
         }
         Operation::Expect(_) | Operation::StartPreflight | Operation::ProvisionState => true,
-        Operation::PostStopSettled | Operation::RetirePostStop => l.platform() == Platform::Linux,
+        Operation::PostStopSettled
+        | Operation::RetirePostStop
+        | Operation::VerifyRelease
+        | Operation::ExpectLookup
+        | Operation::ExpectLookupInstalled
+        | Operation::StopLookup => l.platform() == Platform::Linux,
         Operation::RemoveConstant { path, expected } => artifact(l, path, expected),
         Operation::AtomicConfig {
             path,
@@ -648,10 +661,16 @@ mod imp {
                     PLIST
                 },
             )?;
-            if self.layout.platform() == Platform::Linux
-                && self.fs.artifact(Path::new(DROPIN_PATH), DROPIN)? == Artifact::Foreign
-            {
-                return Err(Error::Foreign);
+            if self.layout.platform() == Platform::Linux {
+                for (path, bytes) in [
+                    (DROPIN_PATH, DROPIN),
+                    (LOOKUP_UNIT_PATH, LOOKUP_UNIT),
+                    (LOOKUP_SYSUSERS_PATH, LOOKUP_SYSUSERS),
+                ] {
+                    if self.fs.artifact(Path::new(path), bytes)? == Artifact::Foreign {
+                        return Err(Error::Foreign);
+                    }
+                }
             }
             if primary == Artifact::Foreign {
                 return Err(Error::Foreign);
@@ -660,6 +679,67 @@ mod imp {
             unit.query.gate(Gate::Always, primary)?;
             self.evidence.record(&unit)?;
             Ok((unit, primary))
+        }
+        /// The `arx-lookup.service` PID 1 loaded, beside its unit file: ours
+        /// (exact fragment, no drop-in) or absent. A foreign file or loaded
+        /// definition refuses as [`Error::Foreign`], an unknown manager state
+        /// as [`Error::Manager`], and so does a lookup PID 1 still runs
+        /// after its pinned unit file is gone: nothing may then act on it by
+        /// name (ADR 0014, ADR 0101 D2-2).
+        fn observe_lookup(&mut self) -> Result<(Query, Artifact), Error> {
+            let file = self.fs.artifact(Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT)?;
+            if file == Artifact::Foreign {
+                return Err(Error::Foreign);
+            }
+            let query = self.runner.lookup_unit(&self.fs).query;
+            match query {
+                Query::Foreign => return Err(Error::Foreign),
+                Query::Unknown => return Err(Error::Manager),
+                Query::Absent | Query::Ours(_) => {}
+            }
+            if file == Artifact::Absent && !lookup_settled(query) {
+                return Err(Error::Manager);
+            }
+            Ok((query, file))
+        }
+        /// [`Operation::ExpectLookupInstalled`]: what `start arxd.service`
+        /// would pull in through `Wants=` is ours and installed, its pinned
+        /// unit file present and loaded by PID 1 from exactly that file with
+        /// no drop-in. Any running, failed or stopped state of ours may then
+        /// be started.
+        fn expect_lookup_installed(&mut self) -> Result<(), Error> {
+            match self.observe_lookup()? {
+                (Query::Ours(_), Artifact::Identical) => Ok(()),
+                _ => Err(Error::NotInstalled),
+            }
+        }
+        /// [`Operation::StopLookup`]: a lookup PID 1 still runs from its
+        /// pinned unit is stopped by its fixed name, and the manager must
+        /// then report it settled before any removal. A failed lookup is no
+        /// proof of shutdown (systemd enters `failed` with `Result=timeout`
+        /// even while processes remain after the final SIGKILL) and refuses
+        /// without a stop; a stop it ends in refuses too.
+        fn stop_lookup(&mut self) -> Result<(), Error> {
+            let (query, file) = self.observe_lookup()?;
+            if lookup_settled(query) {
+                self.skipped += 1;
+                return Ok(());
+            }
+            // `observe_lookup` refused an unsettled lookup without its file.
+            if file != Artifact::Identical || query == Query::Ours(owner_query::State::Failed) {
+                return Err(Error::Manager);
+            }
+            self.runner.command(
+                &self.fs,
+                "/usr/bin/systemctl",
+                &["stop", "arx-lookup.service"],
+            )?;
+            let (after, _) = self.observe_lookup()?;
+            if lookup_settled(after) {
+                Ok(())
+            } else {
+                Err(Error::Manager)
+            }
         }
         /// ADR 0101 upgrade step 2, by the outgoing binary after its stop.
         /// The manager, the receipt, the running generation and the runtime
@@ -1002,6 +1082,10 @@ mod imp {
                 Operation::PostStopSettled => self.post_stop_settled(),
                 #[cfg(any(target_os = "linux", test))]
                 Operation::RetirePostStop => self.retire_post_stop(),
+                Operation::VerifyRelease => self.runner.verify_release(),
+                Operation::ExpectLookup => self.observe_lookup().map(|_| ()),
+                Operation::ExpectLookupInstalled => self.expect_lookup_installed(),
+                Operation::StopLookup => self.stop_lookup(),
                 Operation::Verify {
                     path,
                     policy,
@@ -1024,7 +1108,7 @@ mod imp {
                             return Ok(());
                         }
                     }
-                    if path == Path::new(DROPIN_PATH) {
+                    if path == Path::new(DROPIN_PATH) || path == Path::new(LOOKUP_SYSUSERS_PATH) {
                         self.fs
                             .directory(path.parent().ok_or(Error::Layout)?, 0o755)?;
                     }
@@ -1072,7 +1156,23 @@ mod imp {
             generation: [u8; 32],
             /// Every directory flush through [`Runner::flush`] fails.
             flush_fails: bool,
+            /// What [`Runner::verify_release`] reports.
+            release: Result<(), Error>,
+            /// What each [`Runner::lookup_unit`] reports in turn; once
+            /// empty, the lookup is not found (a host before its install).
+            lookups: std::collections::VecDeque<Unit>,
         },
+    }
+    /// A lookup that shut down cleanly: not found, or loaded and inactive
+    /// with `Result=success` ([`owner_query::State::Stopped`]). A failed
+    /// unit is never settled: systemd can enter `failed` with processes
+    /// left after the final SIGKILL timeout, and a failed unit removed and
+    /// reloaded stays pinned in PID 1 as not found yet failed.
+    fn lookup_settled(query: Query) -> bool {
+        matches!(
+            query,
+            Query::Absent | Query::Ours(owner_query::State::Stopped)
+        )
     }
     /// A manager observation that only knows the unit state: a settled
     /// `Result=success` and no invocation. macOS has neither field.
@@ -1119,6 +1219,40 @@ mod imp {
                 Err(_) => unknown,
             }
         }
+        /// One bounded [`owner_query::LOOKUP_QUERY`] observation of
+        /// `arx-lookup.service`; any failure is [`Query::Unknown`].
+        fn lookup_unit(&mut self, fs: &Fs) -> Unit {
+            #[cfg(test)]
+            if let Self::Script { lookups, calls, .. } = self {
+                calls.push(vec!["lookup-query".into()]);
+                return lookups.pop_front().unwrap_or(Unit {
+                    query: Query::Absent,
+                    succeeded: true,
+                    invocation: None,
+                });
+            }
+            let unknown = Unit {
+                query: Query::Unknown,
+                succeeded: false,
+                invocation: None,
+            };
+            let program = "/usr/bin/systemctl";
+            if fs
+                .verify(Path::new(program), Policy::BinaryIntegrity, true)
+                .is_err()
+            {
+                return unknown;
+            }
+            match bounded(
+                program,
+                owner_query::LOOKUP_QUERY,
+                Some(4096),
+                Duration::from_secs(10),
+            ) {
+                Ok(bytes) => owner_query::systemd_lookup_unit(true, &bytes),
+                Err(_) => unknown,
+            }
+        }
         /// SHA-256 of the running owner binary, already pinned by
         /// [`Manager::new`] to the installed image.
         #[cfg(any(target_os = "linux", test))]
@@ -1144,6 +1278,23 @@ mod imp {
                 return Err(Error::Permissions);
             }
             dir.sync_all().map_err(|_| Error::Permissions)
+        }
+        /// The installed release against this binary's compiled pins
+        /// ([`Operation::VerifyRelease`]); off Linux it always refuses.
+        fn verify_release(&mut self) -> Result<(), Error> {
+            match self {
+                #[cfg(test)]
+                Self::Script { release, calls, .. } => {
+                    calls.push(vec!["verify-release".into()]);
+                    *release
+                }
+                #[cfg(target_os = "linux")]
+                Self::Native => crate::service::release_manifest::verify_running_arxd()
+                    .map(|_| ())
+                    .map_err(|_| Error::Layout),
+                #[cfg(not(target_os = "linux"))]
+                Self::Native => Err(Error::Layout),
+            }
         }
         fn command(&mut self, fs: &Fs, program: &str, args: &[&str]) -> Result<(), Error> {
             #[cfg(test)]

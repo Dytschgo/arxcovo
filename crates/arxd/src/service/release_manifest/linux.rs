@@ -565,3 +565,5 @@ fn hash_file(file: &File, size: u64, object: Object) -> Result<Digest, ReleaseEr
 #[cfg(test)]
 #[path = "linux_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::{verify_crossed_lookup_arxd, verify_unpinned_arxd};

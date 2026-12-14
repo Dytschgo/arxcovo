@@ -9,6 +9,14 @@ pub const SYSTEMD_QUERY: &[&str] = &[
     "arxd.service",
 ];
 pub const UNIT_PATH: &str = "/etc/systemd/system/arxd.service";
+/// ADR 0101 D2-2: the `arx-lookup.service` PID 1 loaded, which owner
+/// operations check like `arxd.service`: exact fragment and no drop-in.
+pub const LOOKUP_QUERY: &[&str] = &[
+    "show",
+    "--property=LoadState,ActiveState,Result,InvocationID,FragmentPath,DropInPaths",
+    "arx-lookup.service",
+];
+pub const LOOKUP_UNIT_PATH: &str = "/etc/systemd/system/arx-lookup.service";
 pub const PLIST_PATH: &str = "/Library/LaunchDaemons/com.arxcovo.arxd.plist";
 pub const LAUNCHD_TARGET: &str = "system/com.arxcovo.arxd";
 pub const LAUNCHD_QUERY: &[&str] = &["print", LAUNCHD_TARGET];
@@ -231,6 +239,19 @@ pub fn systemd(success: bool, stdout: &[u8]) -> Query {
 /// vocabulary is [`Query::Unknown`].
 #[must_use]
 pub fn systemd_unit(success: bool, stdout: &[u8]) -> Unit {
+    systemd_unit_at(success, stdout, UNIT_PATH, Some(DROPIN_PATH))
+}
+/// One [`LOOKUP_QUERY`] observation of `arx-lookup.service`. Ours only at
+/// [`LOOKUP_UNIT_PATH`] with no drop-in at all: any loaded drop-in, other
+/// fragment or mask is [`Query::Foreign`], anything unreviewed
+/// [`Query::Unknown`].
+#[must_use]
+pub fn systemd_lookup_unit(success: bool, stdout: &[u8]) -> Unit {
+    systemd_unit_at(success, stdout, LOOKUP_UNIT_PATH, None)
+}
+/// The shared parser: our unit loads exactly from `unit`, and the only
+/// drop-in it may carry is `dropin`.
+fn systemd_unit_at(success: bool, stdout: &[u8], unit: &str, dropin_path: Option<&str>) -> Unit {
     if !success || stdout.len() > 4096 {
         return Unit::UNKNOWN;
     }
@@ -291,8 +312,8 @@ pub fn systemd_unit(success: bool, stdout: &[u8]) -> Unit {
         Query::Foreign
     } else if !matches!(load, "loaded" | "not-found") {
         Query::Unknown
-    } else if (!fragment.is_empty() && fragment != UNIT_PATH)
-        || (!dropin.is_empty() && dropin != DROPIN_PATH)
+    } else if (!fragment.is_empty() && fragment != unit)
+        || (!dropin.is_empty() && Some(dropin) != dropin_path)
     {
         Query::Foreign
     } else {
@@ -300,7 +321,7 @@ pub fn systemd_unit(success: bool, stdout: &[u8]) -> Unit {
             "not-found" if fragment.is_empty() && dropin.is_empty() && state == State::Stopped => {
                 Query::Absent
             }
-            "loaded" if fragment == UNIT_PATH => Query::Ours(state),
+            "loaded" if fragment == unit => Query::Ours(state),
             _ => Query::Unknown,
         }
     };
@@ -549,6 +570,56 @@ mod tests {
     }
     fn output(load: &str, state: &str, path: &str, dropin: &str) -> Vec<u8> {
         show(load, state, "success", "", path, dropin)
+    }
+    #[test]
+    fn lookup_queries_accept_only_the_pinned_fragment_without_any_drop_in() {
+        assert_eq!(LOOKUP_QUERY[2], "arx-lookup.service");
+        assert_eq!(LOOKUP_QUERY[..2], SYSTEMD_QUERY[..2]);
+        let lookup = |load, state, path, dropin| {
+            systemd_lookup_unit(true, &output(load, state, path, dropin)).query
+        };
+        let unit = LOOKUP_UNIT_PATH;
+        assert_eq!(
+            lookup("loaded", "inactive", unit, ""),
+            Query::Ours(State::Stopped)
+        );
+        assert_eq!(
+            lookup("loaded", "active", unit, ""),
+            Query::Ours(State::Running)
+        );
+        assert_eq!(lookup("not-found", "inactive", "", ""), Query::Absent);
+        for foreign in [
+            lookup("loaded", "inactive", unit, DROPIN_PATH),
+            lookup(
+                "loaded",
+                "inactive",
+                unit,
+                "/run/systemd/system/arx-lookup.service.d/x.conf",
+            ),
+            lookup("loaded", "inactive", UNIT_PATH, ""),
+            lookup(
+                "loaded",
+                "inactive",
+                "/usr/lib/systemd/system/arx-lookup.service",
+                "",
+            ),
+            lookup("masked", "inactive", "", ""),
+        ] {
+            assert_eq!(foreign, Query::Foreign);
+        }
+        // Deleted on disk but still active after a reload: not found yet
+        // running is no known state.
+        assert_eq!(lookup("not-found", "active", "", ""), Query::Unknown);
+        assert_eq!(lookup("error", "inactive", unit, ""), Query::Unknown);
+        assert_eq!(
+            systemd_lookup_unit(false, &output("loaded", "inactive", unit, "")),
+            Unit::UNKNOWN
+        );
+        // `arxd.service` keeps its single pinned drop-in.
+        assert_eq!(
+            systemd(true, &output("loaded", "inactive", UNIT_PATH, DROPIN_PATH)),
+            Query::Ours(State::Stopped)
+        );
     }
     #[test]
     fn bounded_queries_reject_ambiguous_or_foreign_output() {

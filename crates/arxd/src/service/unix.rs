@@ -123,6 +123,14 @@ fn run_installed(entry: impl bootstrap::Entry) -> ExitCode {
     if let Err(code) = entry.prepare_service() {
         return code;
     }
+    // ADR 0101 L1311–1316: a release with a missing compiled pin or crossed
+    // helper/manifest bytes refuses here, on the initial main thread, before
+    // the inventory read, any clone, the activation receipt or Tokio, on
+    // both dispatch paths. The proof travels to the runtime, which builds
+    // its owner resolver from it without verifying again.
+    let Ok(release) = entry.verify_release() else {
+        return ExitCode::Layout;
+    };
     let Ok(layout) = super::layout::Layout::system() else {
         return ExitCode::Layout;
     };
@@ -130,10 +138,13 @@ fn run_installed(entry: impl bootstrap::Entry) -> ExitCode {
         Ok(rights) => rights,
         Err(error) => return super::application::category(error),
     };
-    bootstrap::run(rights, entry)
+    bootstrap::run(rights, release, entry)
 }
 
-fn run_ordinary(#[cfg(target_os = "linux")] rights: super::config::Rights) -> ExitCode {
+fn run_ordinary(
+    #[cfg(target_os = "linux")] rights: super::config::Rights,
+    #[cfg(target_os = "linux")] release: super::release_manifest::Verified,
+) -> ExitCode {
     // ADR 0101: the entry and bootstrap checks passed, and no cleanable effect
     // exists yet. Without a durable `open` receipt the post-stop cannot
     // vouch for this activation, so refuse to start.
@@ -151,6 +162,8 @@ fn run_ordinary(#[cfg(target_os = "linux")] rights: super::config::Rights) -> Ex
     let mut app = super::application::ServiceApplication::native(
         #[cfg(target_os = "linux")]
         rights,
+        #[cfg(target_os = "linux")]
+        release,
     );
     let code = runtime.block_on(run_application(&mut app));
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));

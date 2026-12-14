@@ -65,6 +65,13 @@ mod linux_owner;
 mod linux_test_selection;
 #[cfg(target_os = "linux")]
 mod ordinary_restart;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+mod unbound_owner;
 
 fn call(name: &str, arguments: &Value) -> Value {
     json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}})

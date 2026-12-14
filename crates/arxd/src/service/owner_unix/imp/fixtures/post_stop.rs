@@ -94,6 +94,8 @@ fn script(m: &mut Manager, generation: [u8; 32], queries: Vec<Unit>, commands: u
         calls: vec![],
         generation,
         flush_fails: false,
+        release: Ok(()),
+        lookups: std::collections::VecDeque::new(),
     };
 }
 /// Make every later state-root flush of the scripted owner fail or pass.
@@ -473,6 +475,94 @@ fn scripted_two_manager_invocations_in_one_plan_refuse() {
         }
     }
 }
+/// A failed `arx-lookup.service` proves no shutdown: systemd enters
+/// `failed` with `Result=timeout` while processes remain after the final
+/// SIGKILL, and a failed unit removed and reloaded stays pinned in PID 1.
+/// Uninstall refuses whether PID 1 reports it failed before the lookup stop
+/// or only after it, with no removal, no reload and no receipt retirement.
+#[test]
+fn scripted_failed_lookup_refuses_uninstall_before_removal_reload_or_retirement() {
+    let parse = |active: &str, result: &str| {
+        owner_query::systemd_lookup_unit(
+            true,
+            format!(
+                "LoadState=loaded\nActiveState={active}\nResult={result}\nInvocationID=\nFragmentPath={LOOKUP_UNIT_PATH}\nDropInPaths=\n"
+            )
+            .as_bytes(),
+        )
+    };
+    let failures = [
+        ("failed, timeout", parse("failed", "timeout")),
+        ("inactive, exit-code", parse("inactive", "exit-code")),
+    ];
+    let active = settled_unit(Query::Ours(owner_query::State::Running));
+    for (name, lookup) in failures {
+        assert_eq!(
+            lookup.query,
+            Query::Ours(owner_query::State::Failed),
+            "{name}"
+        );
+        // (when, PID 1's lookup in turn, commands, lookup stopped)
+        for (when, units, commands, stopped_lookup) in [
+            ("initially", vec![lookup, lookup], 2, false),
+            ("after stop", vec![active, active, lookup], 3, true),
+        ] {
+            let label = format!("{name} {when}");
+            let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
+            installed(&m);
+            layout(&m);
+            m.fs.directory(Path::new(LOOKUP_SYSUSERS_PATH).parent().unwrap(), 0o755)
+                .unwrap();
+            for (path, bytes) in [
+                (DROPIN_PATH, DROPIN),
+                (LOOKUP_UNIT_PATH, LOOKUP_UNIT),
+                (LOOKUP_SYSUSERS_PATH, LOOKUP_SYSUSERS),
+            ] {
+                m.fs.constant(Path::new(path), bytes, false).unwrap();
+            }
+            let done = record(INVOCATION, OUTGOING).done();
+            put(&m, RECEIPT, &done);
+            let ops = plan(&m, Action::Uninstall);
+            script(
+                &mut m,
+                OUTGOING,
+                vec![stopped(true, Some(INVOCATION)); 5],
+                commands,
+            );
+            lookups(&mut m, units);
+            assert_eq!(m.execute(&ops), Err(Error::Manager), "{label}");
+            // The post-stop proof passed; the lookup check was the last vector.
+            let observed = calls(&m);
+            assert_eq!(
+                observed.last().unwrap(),
+                &vec!["lookup-query".to_owned()],
+                "{label}"
+            );
+            assert_eq!(
+                observed
+                    .iter()
+                    .any(|v| v == &["stop", "arx-lookup.service"]),
+                stopped_lookup,
+                "{label}"
+            );
+            assert!(!observed.iter().any(|v| v[0] == "daemon-reload"), "{label}");
+            for (path, bytes) in [
+                (m.layout.artifact(), UNIT),
+                (Path::new(DROPIN_PATH), DROPIN),
+                (Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT),
+                (Path::new(LOOKUP_SYSUSERS_PATH), LOOKUP_SYSUSERS),
+            ] {
+                assert_eq!(
+                    m.fs.artifact(path, bytes).unwrap(),
+                    Artifact::Identical,
+                    "{label} {}",
+                    path.display()
+                );
+            }
+            assert_eq!(receipt(&m), Some(done), "{label}");
+        }
+    }
+}
 trait WithResult {
     fn with(self, succeeded: bool) -> Self;
 }
@@ -571,31 +661,81 @@ fn scripted_rollback_before_the_first_start_of_the_next_generation() {
                 "{label}"
             );
             assert_eq!(receipt(&m), None, "{label}");
-            // 4–5. The incoming generation installs; install never starts.
+            // 4–5. The incoming generation verifies its release first, then
+            // installs the lookup account and unit with its own; install
+            // never starts.
             let absent = settled_unit(Query::Absent);
             let ops = plan(&m, Action::Install);
             script(
                 &mut m,
                 incoming,
                 vec![absent, absent, stopped(true, None)],
-                2,
+                3,
             );
             m.execute(&ops).unwrap();
+            let verbs: Vec<_> = calls(&m).into_iter().map(|v| v[0].clone()).collect();
             assert_eq!(
-                m.fs.artifact(m.layout.artifact(), UNIT).unwrap(),
-                Artifact::Identical,
+                verbs,
+                [
+                    "query",
+                    "lookup-query",
+                    "verify-release",
+                    LOOKUP_SYSUSERS_PATH,
+                    "query",
+                    "daemon-reload",
+                    "disable",
+                    "query"
+                ],
                 "{label}"
             );
+            for (path, bytes) in [
+                (m.layout.artifact(), UNIT),
+                (Path::new(DROPIN_PATH), DROPIN),
+                (Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT),
+                (Path::new(LOOKUP_SYSUSERS_PATH), LOOKUP_SYSUSERS),
+            ] {
+                assert_eq!(
+                    m.fs.artifact(path, bytes).unwrap(),
+                    Artifact::Identical,
+                    "{label}"
+                );
+            }
             // Rollback before the incoming generation's first start: it is
-            // now the outgoing binary and uninstalls a never-activated unit.
+            // now the outgoing binary, stops its lookup and uninstalls a
+            // never-activated unit with every file it installed.
             let ops = plan(&m, Action::Uninstall);
-            script(&mut m, incoming, vec![stopped(true, None); 5], 3);
+            script(&mut m, incoming, vec![stopped(true, None); 5], 4);
+            // PID 1 still runs the lookup its `Wants=` started; it settles
+            // only after the fixed stop.
+            let Runner::Script { lookups, .. } = &mut m.runner else {
+                panic!("scripted owner only");
+            };
+            let ours = |state| settled_unit(Query::Ours(state));
+            *lookups = [
+                ours(owner_query::State::Running),
+                ours(owner_query::State::Running),
+                ours(owner_query::State::Stopped),
+            ]
+            .into();
             m.execute(&ops).unwrap();
-            assert_eq!(
-                m.fs.artifact(m.layout.artifact(), UNIT).unwrap(),
-                Artifact::Absent,
+            assert!(
+                calls(&m)
+                    .iter()
+                    .any(|v| v == &["stop", "arx-lookup.service"]),
                 "{label}"
             );
+            for (path, bytes) in [
+                (m.layout.artifact(), UNIT),
+                (Path::new(DROPIN_PATH), DROPIN),
+                (Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT),
+                (Path::new(LOOKUP_SYSUSERS_PATH), LOOKUP_SYSUSERS),
+            ] {
+                assert_eq!(
+                    m.fs.artifact(path, bytes).unwrap(),
+                    Artifact::Absent,
+                    "{label}"
+                );
+            }
             assert_eq!(receipt(&m), None, "{label}");
             assert!(calls(&m).iter().any(|v| v[0] == "daemon-reload"), "{label}");
         }

@@ -665,7 +665,7 @@ class RunStaticSqlite(unittest.TestCase):
         static.check_unit_routes(unit)
         for altered in (unit.replace("service run ", "service run-extra "),
                         unit.replace("service stop-cleanup ", "service stop "),
-                        unit.replace("--unit-abi=d2-1", "--unit-abi=d2-2")):
+                        unit.replace("--unit-abi=d2-2", "--unit-abi=d2-1")):
             with self.assertRaisesRegex(static.RunError, "unexpected packaged"):
                 static.check_unit_routes(altered)
 

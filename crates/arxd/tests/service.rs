@@ -20,9 +20,9 @@ async fn service_run_requires_exact_arguments() {
         #[cfg(target_os = "linux")]
         vec!["service", "run"],
         #[cfg(not(target_os = "linux"))]
-        vec!["service", "run", "--unit-abi=d2-1"],
         vec!["service", "run", "--unit-abi=d2-2"],
-        vec!["service", "run", "--unit-abi=d2-1", "extra"],
+        vec!["service", "run", "--unit-abi=d2-1"],
+        vec!["service", "run", "--unit-abi=d2-2", "extra"],
         vec!["client-config"],
         vec!["client-config", "new"],
         vec![
@@ -36,10 +36,10 @@ async fn service_run_requires_exact_arguments() {
         ],
         vec!["service", "run", "--config", "private-marker"],
         vec!["service", "stop-cleanup"],
-        vec!["service", "stop-cleanup", "--unit-abi=d2-2"],
-        vec!["service", "stop-cleanup", "--unit-abi=d2-1", "extra"],
-        #[cfg(not(target_os = "linux"))]
         vec!["service", "stop-cleanup", "--unit-abi=d2-1"],
+        vec!["service", "stop-cleanup", "--unit-abi=d2-2", "extra"],
+        #[cfg(not(target_os = "linux"))]
+        vec!["service", "stop-cleanup", "--unit-abi=d2-2"],
         vec!["service", "install", "extra"],
         vec!["service", "run", "extra"],
     ] {
@@ -59,10 +59,10 @@ async fn service_entry_refuses_unmanaged_or_unprivileged_startup() {
     );
     #[cfg(target_os = "linux")]
     let output = {
-        let cleanup = binary(&["service", "stop-cleanup", "--unit-abi=d2-1"]).await;
+        let cleanup = binary(&["service", "stop-cleanup", "--unit-abi=d2-2"]).await;
         assert_eq!(cleanup.status.code(), Some(4));
         assert!(cleanup.stdout.is_empty());
-        binary(&["service", "run", "--unit-abi=d2-1"]).await
+        binary(&["service", "run", "--unit-abi=d2-2"]).await
     };
     #[cfg(not(target_os = "linux"))]
     let output = binary(&["service", "run"]).await;
