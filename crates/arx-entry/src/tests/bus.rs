@@ -434,18 +434,19 @@ fn malformed_replies_refuse() {
         vec![dbus::message(&h, &dbus::variant_body(&Val::As(vec![])))]
     });
     refuses(f, Refuse::BusMessage);
-    // Nonzero padding inside the body (after the `a(sb)` signature).
+    // Nonzero padding inside the body (after the `a(sb)` signature of
+    // `EnvironmentFiles`, call 5).
     let mut f = Fixture::role1();
-    on_call(&mut f, 4, |_, call| {
+    on_call(&mut f, 5, |_, call| {
         let mut body = dbus::variant_body(&Val::Asb(vec![]));
         assert_eq!(body[7], 0);
         body[7] = 1;
         vec![dbus::message(&Head::reply(1, call.serial, b"v"), &body)]
     });
     refuses(f, Refuse::BusMessage);
-    // A string with an interior NUL.
+    // A string with an interior NUL (Manager `Environment`, call 3).
     let mut f = Fixture::role1();
-    on_call(&mut f, 2, |_, call| {
+    on_call(&mut f, 3, |_, call| {
         let body = dbus::variant_body(&Val::As(vec!["LANG=C\0UTF-8".into()]));
         vec![dbus::message(&Head::reply(1, call.serial, b"v"), &body)]
     });

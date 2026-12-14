@@ -4,11 +4,12 @@
 //! The crate has two layers.
 //!
 //! * Layer A is the shared validator: role selection by exact `argv`, the
-//!   closed `systemd v259.5` environment allowlist for Roles 1 and 2, kernel
-//!   grounding, and the bounded Decision B1 client of PID 1's private D-Bus
-//!   endpoint. It is written against one host type, `host::Sys`, chosen at
-//!   compile time: the raw-syscall Linux host in the entry, or the offline
-//!   mock under `cfg(test)`. Dispatch is static. It uses no heap, no trait
+//!   closed environment allowlist for Roles 1 and 2 with its two-profile
+//!   `systemd` table keyed by Manager `Version`, kernel grounding, and the
+//!   bounded Decision B1 client of PID 1's private D-Bus endpoint. It is
+//!   written against one host type, `host::Sys`, chosen at compile time: the
+//!   raw-syscall Linux host in the entry, or the offline mock under
+//!   `cfg(test)`. Dispatch is static. It uses no heap, no trait
 //!   object, no function pointer, no panic path and no `memcmp`, `bcmp`,
 //!   `memcpy` or `memset`.
 //! * Layer B (`linux_raw`, Linux `x86_64` musl only) is the raw-syscall host,
@@ -55,6 +56,8 @@ mod environment;
 mod ground;
 #[cfg(any(test, arx_entry_text))]
 mod host;
+#[cfg(any(test, arx_entry_text))]
+mod profile;
 mod refuse;
 #[cfg(any(test, arx_entry_text))]
 mod roles;
@@ -93,10 +96,6 @@ pub mod pins {
     pub const UNIT_ABI_FLAG: &[u8] = b"--unit-abi=d2-1";
     /// `argv[0]` of Roles 1 and 2, as `packaging/linux/arxd.service` runs it.
     pub const ARXD_PATH: &[u8] = b"/usr/local/libexec/arxcovo/arxd";
-    /// `default_PATH()` of the qualified guest's split `/usr/sbin` layout.
-    pub const PINNED_MANAGER_PATH: &[u8] = b"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin";
-    /// The compile-time `LANG=` default of `systemd=259.5-0ubuntu3`.
-    pub const PINNED_LANG: &[u8] = b"C.UTF-8";
     pub const PINNED_UNIT_ID: &[u8] = b"arxd.service";
     pub const PINNED_UNIT_OBJECT: &[u8] = b"/org/freedesktop/systemd1/unit/arxd_2eservice";
     /// Base64 of `some 200000 2000000` and a NUL: the default threshold.
