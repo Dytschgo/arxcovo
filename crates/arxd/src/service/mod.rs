@@ -34,6 +34,9 @@ pub mod owner_unix;
 /// ADR 0101 activation-bound post-stop completion receipts (live at `d2-1`).
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod post_stop_receipt;
+/// ADR 0101 Decision 4 compiled release digests and `release.sha256`
+/// verifier. Dormant at `d2-1`: no install, startup or lookup path calls it.
+pub mod release_manifest;
 
 pub mod executor;
 pub mod owner_transactions;

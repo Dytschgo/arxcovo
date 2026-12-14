@@ -1293,16 +1293,119 @@ generation before exec or worker threads. This refines the old-generation post-s
 rule of [packaging option A](#owner-decision-2026-12-12-d2-2-packaging-option-a) and the
 [account lookup release rules](#owner-decision-2026-12-12-d2-2-account-lookup-option-a).
 
-**Not decided here.** The `arx-lookup` ledger cap and eviction, its `Restart=` policy
-and its UID-0 peer policy remain tracked D2-2 activation items. This amendment does not
-decide them.
+**Left open here.** This amendment did not decide the `arx-lookup` ledger cap and
+eviction, its `Restart=` policy or its UID-0 peer policy. Dylan later decided the ledger
+cap, eviction and UID-0 peer policy directly ([activation
+addendum](#arx-lookup-activation-and-d2-3-run-budget-addendum-2026-12-14), item 1).
+`Restart=no` is not part of that decision; it is a P1/B2 review-gated note (item 3).
 
-**Sequencing.** This amendment needs an independent cross-family security/ADR review
-and must merge before any D2-2 switch code. The auto-continue live-run cap continues
+**Sequencing.** This amendment needs an independent cross-family security/ADR review and
+must merge before any D2-2 switch code. The auto-continue live-run cap continues
 unchanged: **1 of 3** used, by Proof 3 (see [`docs/PROGRESS.md`](../PROGRESS.md),
-standing owner decisions). Merging this ADR starts no new allowance. Anything beyond
-this amended ADR escalates to Dylan through the babysitter. Sentinel, KVM, installed
-Linux service paths and LH-07 and LH-08 remain **unverified on real hardware**.
+standing owner decisions). Merging this amendment started no new allowance and did not
+raise that cap. The separate two-run D2-3 qualification allowance comes from Dylan's
+later decision in [item 2 of the activation
+addendum](#arx-lookup-activation-and-d2-3-run-budget-addendum-2026-12-14). Anything
+beyond this amended ADR escalates to Dylan through the babysitter. Sentinel, KVM,
+installed Linux service paths and LH-07 and LH-08 remain **unverified on real hardware**.
+
+###### `arx-lookup` activation and D2-3 run budget addendum (2026-12-14)
+
+Items 1 and 2 are Dylan's direct follow-up decisions of 2026-12-14, relayed by the
+babysitter. Item 3 is different: its notes are pre-approved through the babysitter
+under Dylan's 2026-12-12 standing rule on recommendations, except note 3a, which is an
+unapproved proposal.
+
+**1. `arx-lookup` production activation, approved inside D2-2.** Proof 2's guarantees
+stay unweakened.
+
+- Role-aware enrollment accepts UID 0 only for an explicitly enrolled
+  `Role::Candidate` end, including when the `Service` side checks it as its peer. That
+  end must be exactly 0:0. `Role::Service` is never root. Proof 2 keeps non-root
+  enrollment and its original non-evicting ledger (`Rotation::Never`).
+- An unauthorized peer is refused before it consumes a challenge-ledger slot, and
+  `arx-lookup` keeps running. A fatal self-custody, enrollment, listener or
+  self-credential failure stops it cleanly.
+- Production `arx-lookup` rotates only completed records, oldest eligible first (FIFO),
+  and only after a record's own deadline has passed. Active and aborted records never
+  rotate. Ordinary use therefore recovers at 256 once a completed record is eligible.
+  While all 256 slots hold unexpired completions, connections still get transient
+  capacity refusals (see `service_loop_recovers_after_completed_deadlines_pass` in
+  [`exchange_production_tests.rs`](../../crates/arxd/src/service/owner_agreement/exchange_production_tests.rs)).
+  Slots held by aborted lookups are never freed.
+- `arx-lookup` signals readiness with `READY=1`, on the root-owned
+  `/run/systemd/notify` only. `arx-lookup.service` is `Type=notify`, and its readiness
+  precedes the start of the dependent `arxd.service`.
+
+[#981](https://github.com/Dytschgo/arxcovo/pull/981) implements the role, peer, rotation
+and readiness-datagram behavior, dormant at `d2-1` / `0xc1` (its B0 slice). Its [Astra
+security review](https://github.com/Dytschgo/arxcovo/pull/981#issuecomment-7694659526)
+answered yes to both owner gates for that dormant B0 scope only: Proof 2 is unweakened,
+and B0 fits the amended ADR 0101 without a further amendment. It approves no activation,
+production adapter or pin. The `Type=notify` unit and ordering changes belong to the D2-2
+switch. A ledger filled by aborted records is still exhausted.
+
+**2. D2-3 frozen-commit run budget.** The two planned qualification runs on the frozen
+D2-3 commit (Proof 2 with the production `arx-lookup`, and Proof 3 at `d2-2` / `0x1c1`)
+have a **separate allowance**. They do not count against the shared auto-continue retry
+cap. That cap stays at **1 of 3 used**, leaving 2 retries for failures those runs find,
+under the existing conditions: a cause proven offline, a fix inside this ADR and an
+independent cross-family review.
+
+**3. P1/B2 production adapter implementation notes.** Each note is gated on an
+independent Codex `gpt-6.3-astra` security review of P1/B2 that covers it item by item.
+None is in effect without an explicit PASS for that note. They are not evidence of an
+implementation.
+
+**3a. CLI lookups (unapproved proposal).** This changes nothing today. The every-call
+[Live comparison](#owner-decision-2026-12-12-d2-2-account-lookup-option-a) rule stays in
+effect for every native `linux_owner_account` call, including those in CLI processes, and
+so do both Proof 2 refusals before effects ([Paired NSS proof](#paired-nss-proof)).
+Pending a per-item Astra PASS on P1/B2, the proposal separates two cases:
+
+- **Preflight probe.** A side-effect-free check, whose answer cannot authorize anything
+  or supply a persisted binding, would be advisory: `NativeResolver` alone, with no
+  `arx-lookup` comparison. `NativeResolver` calls the libc linked into `arxd`, which in
+  the static musl PIE loads no host NSS modules.
+- **Owner binding.** This is not such a probe. CLI `service configure --owner-account`
+  binds through `from_linux_owner_request`, revalidates through `ServiceConfig::parse`
+  and persists the result through the `owner_plan` `AtomicConfig` operation. CLI
+  `Operation::StartPreflight` also resolves the owner. Later enforcement in
+  `arxd.service` cannot establish agreement before that binding. Letting configure
+  persist an advisory result without live agreement would be a separate, unresolved
+  change to the settled every-call rule. This proposal does not decide it. If Astra
+  requires an ADR change, it escalates to Dylan through the babysitter.
+
+The proposal also has `arxd.service` always enforce live `arx-lookup` agreement, and
+`ExecStopPost` perform no lookup.
+
+**3b. Restart policy.** `arx-lookup.service` keeps `Restart=no` for v1: a fatal custody
+or credential change stops it and it stays stopped (fail closed).
+
+**3c. Local NSS allowlist.** Production `Qualification` validates `/etc/nsswitch.conf`.
+It permits only the local `files` and `systemd` providers, with `[SUCCESS=merge]`
+permitted on `group`. It refuses `nscd`, `sssd`, remote and unknown providers.
+
+**3d. Lookup service pin.** `arxd` at `0x1c1` lacks `CAP_SYS_PTRACE`, so it cannot read
+another UID's `/proc/<pid>/exe`. The proposed pin is the `arx-lookup` systemd unit
+definition (`ExecStart`, `User=arx-lookup`, zero drop-ins, empty capability sets) plus
+the SHA-256 of the root-owned file on disk, verified against the compiled digest and
+`/usr/local/libexec/arxcovo/release.sha256`.
+
+These two checks are supporting evidence only. A file check does not by itself prove what
+a running process loaded. Acceptance keeps every obligation of the [account lookup
+decision](#owner-decision-2026-12-12-d2-2-account-lookup-option-a) (**Live comparison**
+step 2 and **Release and rollback**):
+
+- continuity of the actual sender against kernel credentials, the original socket peer
+  pidfd, the live manager main task, the unit and invocation, and the enrolled image and
+  dependency pins;
+- verification before service start and at use;
+- refusal of stale or unverifiable evidence.
+
+P1/B2 must demonstrate how those obligations survive the interval between verification
+and use, including a swap after verification (TOCTOU). Otherwise this adapter remains
+blocked and escalates to Dylan through the babysitter.
 
 ##### Owner decision 2026-12-11 (unit ABI, option A)
 

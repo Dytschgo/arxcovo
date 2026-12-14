@@ -224,6 +224,70 @@ impl NativeKernel {
         Self(Endpoint::Candidate(address))
     }
 
+    /// A service listener at a test-chosen (abstract) address.
+    #[cfg(test)]
+    pub(in super::super) fn service_at(address: &SocketAddrUnix) -> Observation<Self> {
+        Self::listen_at(address).map_err(Into::into)
+    }
+
+    /// Service only, without waiting: a connection is queued to accept.
+    #[cfg(test)]
+    pub(in super::super) fn pending(&self) -> bool {
+        let Endpoint::Service(listener) = &self.0 else {
+            return false;
+        };
+        let mut fds = [PollFd::new(listener, PollFlags::IN)];
+        matches!(poll(&mut fds, Some(&Timespec::default())), Ok(1))
+            && fds[0].revents().contains(PollFlags::IN)
+    }
+
+    /// Service only. Wait, without a deadline, until a connection is pending,
+    /// so each accepted connection starts a full service window.
+    pub(in super::super) fn await_connection(&self) -> Observation<()> {
+        let Endpoint::Service(listener) = &self.0 else {
+            return Err(Missing);
+        };
+        let mut fds = [PollFd::new(listener, PollFlags::IN)];
+        loop {
+            match poll(&mut fds, None) {
+                Err(Errno::INTR) | Ok(0) => {}
+                result => {
+                    result?;
+                    let seen = fds[0].revents();
+                    if seen.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
+                        || !seen.contains(PollFlags::IN)
+                    {
+                        return Err(Missing);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    /// Service only. The listener still accepts, with no pending error and
+    /// credential delivery still enabled. A failure here ends the service.
+    pub(in super::super) fn listening(&self) -> bool {
+        let Endpoint::Service(listener) = &self.0 else {
+            return false;
+        };
+        let mut fds = [PollFd::new(listener, PollFlags::empty())];
+        let polled = loop {
+            match poll(&mut fds, Some(&Timespec::default())) {
+                Err(Errno::INTR) => {}
+                result => break result,
+            }
+        };
+        polled.is_ok()
+            && !fds[0]
+                .revents()
+                .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
+            && matches!(sockopt::socket_acceptconn(listener), Ok(true))
+            && matches!(sockopt::socket_error(listener), Ok(Ok(())))
+            && matches!(sockopt::socket_passcred(listener), Ok(true))
+            && matches!(uapi::passpidfd(listener), Ok(true))
+    }
+
     fn listen_at(address: &SocketAddrUnix) -> rustix::io::Result<Self> {
         let listener = net::socket_with(AddressFamily::UNIX, SocketType::SEQPACKET, FLAGS, None)?;
         credential_delivery(&listener)?;

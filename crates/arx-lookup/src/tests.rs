@@ -280,3 +280,27 @@ fn installed_path_matches_the_packaged_unit() {
         [format!("ExecStart={BINARY}")]
     );
 }
+
+#[test]
+fn readiness_accepts_only_unset_or_the_fixed_system_notify_socket() {
+    assert_eq!(readiness(None), Some(Readiness::Unmanaged));
+    assert_eq!(
+        readiness(Some(b"/run/systemd/notify")),
+        Some(Readiness::Notify)
+    );
+    for bad in [
+        &b""[..],
+        b"@/run/systemd/notify",
+        b"@arx",
+        b"run/systemd/notify",
+        b"/run/systemd/notify/",
+        b"/run/systemd/notify\0",
+        b"/run/systemd//notify",
+        b"/run/user/1000/systemd/notify",
+        b"/tmp/notify",
+        b"vsock:2:9999",
+    ] {
+        assert_eq!(readiness(Some(bad)), None, "{}", bad.escape_ascii());
+    }
+    assert_eq!(READY, b"READY=1");
+}

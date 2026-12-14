@@ -40,7 +40,7 @@ pub(super) mod native_transport;
 pub(super) mod production;
 use custody::Snapshot;
 pub(super) use custody::{Sample, Step};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::CStr;
 
 pub(super) type Digest = [u8; 32];
@@ -96,6 +96,25 @@ impl Credentials {
         (2..=i32::MAX as u32).contains(&self.pid)
             && !matches!(self.uid, 0 | u32::MAX)
             && !matches!(self.gid, 0 | u32::MAX)
+    }
+}
+
+/// The enrolled identity class of the candidate end. Independent of the
+/// frames. The service end is never root under either enrollment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Candidate {
+    /// Proof 2: a non-root candidate. Both ends refuse UID 0 and GID 0.
+    Unprivileged,
+    /// Production: static `arxd` runs as root. Only the candidate end may be,
+    /// and must be, exactly 0:0. The non-root service rule is unchanged.
+    Root,
+}
+impl Candidate {
+    fn admits(self, c: Credentials) -> bool {
+        match self {
+            Self::Unprivileged => c.valid(),
+            Self::Root => (2..=i32::MAX as u32).contains(&c.pid) && c.uid == 0 && c.gid == 0,
+        }
     }
 }
 
@@ -295,14 +314,39 @@ impl Pins<'_> {
     }
 }
 
-// Finite proof budget, never evict, including aborted attempts. A clean
-// ledger is ONLY valid at fresh boot. Restart must stop the proof unless
+// Finite budget. Never evict an aborted, refused or in-flight attempt. A
+// clean ledger is ONLY valid at fresh boot. Restart must stop the proof unless
 // exclusive state continuity is independently preserved.
+//
+// Rotation (ADR 0101 D2-2 activation, owner 2026-12-14) belongs to the
+// production enrollment alone. Proof 2 never evicts any record. Under
+// rotation only a completed exchange may leave, oldest first, once its own
+// ledger set is full and only after its own absolute deadline has passed.
+// Both codec directions bind the whole call, deadline included, and refuse
+// it once now >= deadline, so an evicted call can never be accepted again.
+// `floor` keeps the newest evicted deadline and refuses any later call at or
+// below it.
 const CAP: usize = 256;
+/// Which ledger records may ever leave. Fixed by the constructor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Rotation {
+    /// Proof 2: every record stays for the boot. A full ledger is exhausted.
+    Never,
+    /// Production: a completed exchange may leave after its own deadline.
+    CompletedAfterDeadline,
+}
 type Draining<K> = (Ns, Connected<<K as Kernel>::Socket, <K as Kernel>::Pidfd>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Completed {
+    challenge: Digest,
+    cookie: u64,
+    deadline: Ns,
+}
 pub(super) struct Runtime<'a, K: Kernel, M, C, T> {
     role: Role,
     pins: Pins<'a>,
+    candidate: Candidate,
+    rotation: Rotation,
     kernel: K,
     manager: M,
     custody: C,
@@ -310,11 +354,15 @@ pub(super) struct Runtime<'a, K: Kernel, M, C, T> {
     last: Ns,
     challenges: BTreeSet<Digest>,
     cookies: BTreeSet<u64>,
+    completed: VecDeque<Completed>,
+    floor: Ns,
     // Preserve the service end through the client's remaining window. No
     // acknowledgement or second packet is permitted. Keep the main alive.
     draining: Vec<Draining<K>>,
 }
 impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'a, K, M, C, T> {
+    /// The Proof 2 enrollment: a non-root candidate and a ledger that never
+    /// evicts any record.
     pub(super) fn fresh_boot(
         role: Role,
         pins: Pins<'a>,
@@ -323,12 +371,39 @@ impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtim
         custody: C,
         clock: T,
     ) -> Checked<Self> {
+        Self::enrolled(
+            role,
+            pins,
+            (Candidate::Unprivileged, Rotation::Never),
+            (kernel, manager, custody, clock),
+        )
+    }
+
+    /// The production enrollment: static `arxd` is the root candidate, and
+    /// completed exchanges rotate out after their own deadlines.
+    pub(super) fn production(role: Role, pins: Pins<'a>, parts: (K, M, C, T)) -> Checked<Self> {
+        Self::enrolled(
+            role,
+            pins,
+            (Candidate::Root, Rotation::CompletedAfterDeadline),
+            parts,
+        )
+    }
+
+    fn enrolled(
+        role: Role,
+        pins: Pins<'a>,
+        (candidate, rotation): (Candidate, Rotation),
+        (kernel, manager, custody, clock): (K, M, C, T),
+    ) -> Checked<Self> {
         if !pins.valid() {
             return Err(Stop::Enrollment);
         }
         Ok(Self {
             role,
             pins,
+            candidate,
+            rotation,
             kernel,
             manager,
             custody,
@@ -336,6 +411,8 @@ impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtim
             last: 0,
             challenges: BTreeSet::new(),
             cookies: BTreeSet::new(),
+            completed: VecDeque::new(),
+            floor: 0,
             draining: Vec::new(),
         })
     }
@@ -350,11 +427,56 @@ impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtim
         }
         Ok(n)
     }
-    fn burn(&mut self, challenge: Digest) -> Checked<()> {
+    fn full(&self) -> bool {
+        self.challenges.len() >= CAP || self.cookies.len() >= CAP
+    }
+    fn rotates(&self) -> bool {
+        self.rotation == Rotation::CompletedAfterDeadline
+    }
+    // Production only: while `full` holds for the one ledger set about to
+    // gain a record, evict the oldest completed exchange whose deadline is
+    // at or before the last sampled clock. Each eviction frees one slot in
+    // both sets, so an exchange never evicts twice for one insertion. Never
+    // touches an aborted or in-flight record. Proof 2 never evicts.
+    fn rotate(&mut self, full: fn(&Self) -> bool) {
+        if !self.rotates() {
+            return;
+        }
+        while full(self) {
+            let last = self.last;
+            let Some(index) = self.completed.iter().position(|c| c.deadline <= last) else {
+                return;
+            };
+            let Some(old) = self.completed.remove(index) else {
+                return;
+            };
+            self.challenges.remove(&old.challenge);
+            self.cookies.remove(&old.cookie);
+            self.floor = self.floor.max(old.deadline);
+        }
+    }
+    // Record a cleanly finished exchange as eligible for later rotation.
+    // Proof 2 keeps no rotation queue: none of its records may ever leave.
+    fn complete(&mut self, challenge: Digest, cookie: u64, deadline: Ns) {
+        if self.rotates() {
+            self.completed.push_back(Completed {
+                challenge,
+                cookie,
+                deadline,
+            });
+        }
+    }
+    /// Every slot is held by a record that can never rotate out, so no later
+    /// connection can be served.
+    pub(super) fn exhausted(&self) -> bool {
+        self.full() && self.completed.is_empty()
+    }
+    fn burn(&mut self, challenge: Digest, deadline: Ns) -> Checked<()> {
+        self.rotate(|rt| rt.challenges.len() >= CAP);
         if self.challenges.len() >= CAP {
             return Err(Stop::Capacity);
         }
-        if challenge == [0; 32] || !self.challenges.insert(challenge) {
+        if challenge == [0; 32] || deadline <= self.floor || !self.challenges.insert(challenge) {
             return Err(Stop::Replay);
         }
         Ok(())
@@ -363,11 +485,30 @@ impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtim
         if self.role != role {
             return Err(Stop::Enrollment);
         }
+        // Rotate against a fresh clock sample. A stale `last` would keep an
+        // already expired completed record and refuse every later call.
+        self.tick(until)?;
+        self.rotate(|rt| rt.cookies.len() >= CAP);
         if self.cookies.len() >= CAP {
+            // Transient under rotation: drain the pending connection the
+            // listener woke for, so the peer sees an immediate close and the
+            // next wait blocks instead of waking again for the same peer.
+            if role == Role::Service && self.rotates() {
+                let _refused = self.kernel.open(role, until);
+            }
             return Err(Stop::Capacity);
         }
-        self.tick(until)?;
-        if self.custody.observe(None, until)? != self.pins.view {
+        // Production: an unavailable own view is lost custody, which no later
+        // connection can clear. Proof 2 keeps the audited per-call Missing.
+        let rotates = self.rotates();
+        let own = self.custody.observe(None, until).map_err(|Missing| {
+            if rotates {
+                Stop::Custody
+            } else {
+                Stop::Missing
+            }
+        })?;
+        if own != self.pins.view {
             return Err(Stop::Custody);
         }
         self.tick(until)?;
@@ -375,15 +516,19 @@ impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtim
         let conn = self.kernel.open(role, until)?;
         self.tick(until)?;
         let socket = self.kernel.socket(&conn.socket, until)?;
-        if !socket.local.valid()
-            || !socket.peer.valid()
+        let (candidate, service) = match role {
+            Role::Candidate => (socket.local, socket.peer),
+            Role::Service => (socket.peer, socket.local),
+        };
+        if !self.candidate.admits(candidate)
+            || !service.valid()
             || socket.local.pid == socket.peer.pid
             || socket.local.uid == socket.peer.uid
             || !socket.peer_pidfs.valid()
             || !socket.passcred
             || !socket.passpidfd
             || socket.cookie == 0
-            || !self.cookies.insert(socket.cookie)
+            || self.cookies.contains(&socket.cookie)
         {
             return Err(Stop::Peer);
         }
@@ -394,7 +539,12 @@ impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtim
             until,
             managed: None,
         };
+        // Authenticate the peer against the manager and the enrolled view
+        // before it may hold a ledger slot. A refused peer leaves no record.
         session.check()?;
+        if !session.rt.cookies.insert(session.socket.cookie) {
+            return Err(Stop::Peer);
+        }
         Ok(session)
     }
 }
@@ -681,7 +831,7 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
         // candidate lookup consumes it before it can leave this process.
         let (local_uid, local_gid) = snapshot.local_ids();
         let challenge = self.kernel.challenge(until)?;
-        self.burn(challenge)?;
+        self.burn(challenge, until)?;
         let original = Call {
             operation,
             challenge,
@@ -705,21 +855,15 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
             },
         )?;
         let mut session = self.begin(Role::Candidate, until)?;
-        let bytes = codec::encode_request(original, session.check()?)?;
-        session.send(&bytes, codec::MAX_REQUEST)?;
-        let mut packet = [0; codec::MAX_REPLY];
-        let n = session.packet(&mut packet)?;
-        let received = session.end()?;
-        let mut groups = [0; codec::GROUPS];
-        let host = codec::decode_reply(&packet[..n], original, received, &mut groups)?;
-        qualified.verify_reply(host).map_err(Stop::Lookup)?;
-        snapshot.finish(
-            Answers {
-                candidate: candidate.lookups(),
-                host,
-            },
-            &mut session,
-        )
+        let cookie = session.socket.cookie;
+        let decided = round_trip(&mut session, original, &candidate, &mut qualified, snapshot);
+        drop(session);
+        // Only a finished exchange, its connection now closed, may rotate.
+        // Every other refusal keeps its challenge and cookie for the boot.
+        if matches!(decided, Ok(_) | Err(Stop::Compare(_))) {
+            self.complete(challenge, cookie, until);
+        }
+        decided
     }
 
     /// Accept once under an independent finite horizon. Reject any larger
@@ -755,7 +899,7 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
             return Err(Stop::Clock);
         }
         session.until = request.deadline_ns;
-        session.rt.burn(request.challenge)?;
+        session.rt.burn(request.challenge, request.deadline_ns)?;
         // The peer may leave its write side open. The receive in end() must
         // already be covered by the shorter cutoff, even if it never returns.
         session.rt.custody.limit(session.until)?;
@@ -770,9 +914,37 @@ impl<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'_
         )?;
         let reply = codec::encode_reply(request, facts.lookups(), session.check()?)?;
         session.send(&reply, codec::MAX_REPLY)?;
-        session.rt.draining.push((session.until, session.conn));
+        let (cookie, until) = (session.socket.cookie, session.until);
+        session.rt.complete(request.challenge, cookie, until);
+        session.rt.draining.push((until, session.conn));
         Ok(())
     }
+}
+
+// The candidate's request, reply and final custody, on one authenticated
+// session. Any error leaves the burned challenge and cookie in the ledger.
+fn round_trip<K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock, Q: Qualification>(
+    session: &mut Session<'_, '_, K, M, C, T>,
+    original: Call<'_>,
+    candidate: &lookup::Records,
+    qualified: &mut Q,
+    snapshot: Snapshot<'_>,
+) -> Checked<Agreement> {
+    let bytes = codec::encode_request(original, session.check()?)?;
+    session.send(&bytes, codec::MAX_REQUEST)?;
+    let mut packet = [0; codec::MAX_REPLY];
+    let n = session.packet(&mut packet)?;
+    let received = session.end()?;
+    let mut groups = [0; codec::GROUPS];
+    let host = codec::decode_reply(&packet[..n], original, received, &mut groups)?;
+    qualified.verify_reply(host).map_err(Stop::Lookup)?;
+    snapshot.finish(
+        Answers {
+            candidate: candidate.lookups(),
+            host,
+        },
+        session,
+    )
 }
 
 #[cfg(test)]
