@@ -192,6 +192,7 @@ fn allowed(l: &Layout, op: &Operation) -> Result<(), Error> {
         Operation::PostStopSettled
         | Operation::RetirePostStop
         | Operation::VerifyRelease
+        | Operation::ExpectLookup
         | Operation::StopLookup => l.platform() == Platform::Linux,
         Operation::RemoveConstant { path, expected } => artifact(l, path, expected),
         Operation::AtomicConfig {
@@ -678,6 +679,53 @@ mod imp {
             self.evidence.record(&unit)?;
             Ok((unit, primary))
         }
+        /// The `arx-lookup.service` PID 1 loaded, beside its unit file: ours
+        /// (exact fragment, no drop-in) or absent. A foreign file or loaded
+        /// definition refuses as [`Error::Foreign`], an unknown manager state
+        /// as [`Error::Manager`], and so does a lookup PID 1 still runs
+        /// after its pinned unit file is gone: nothing may then act on it by
+        /// name (ADR 0014, ADR 0101 D2-2).
+        fn observe_lookup(&mut self) -> Result<(Query, Artifact), Error> {
+            let file = self.fs.artifact(Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT)?;
+            if file == Artifact::Foreign {
+                return Err(Error::Foreign);
+            }
+            let query = self.runner.lookup_unit(&self.fs).query;
+            match query {
+                Query::Foreign => return Err(Error::Foreign),
+                Query::Unknown => return Err(Error::Manager),
+                Query::Absent | Query::Ours(_) => {}
+            }
+            if file == Artifact::Absent && !lookup_settled(query) {
+                return Err(Error::Manager);
+            }
+            Ok((query, file))
+        }
+        /// [`Operation::StopLookup`]: a lookup PID 1 still runs from its
+        /// pinned unit is stopped by its fixed name, and the manager must
+        /// then report it settled before any removal.
+        fn stop_lookup(&mut self) -> Result<(), Error> {
+            let (query, file) = self.observe_lookup()?;
+            if lookup_settled(query) {
+                self.skipped += 1;
+                return Ok(());
+            }
+            // `observe_lookup` refused an unsettled lookup without its file.
+            if file != Artifact::Identical {
+                return Err(Error::Manager);
+            }
+            self.runner.command(
+                &self.fs,
+                "/usr/bin/systemctl",
+                &["stop", "arx-lookup.service"],
+            )?;
+            let (after, _) = self.observe_lookup()?;
+            if lookup_settled(after) {
+                Ok(())
+            } else {
+                Err(Error::Manager)
+            }
+        }
         /// ADR 0101 upgrade step 2, by the outgoing binary after its stop.
         /// The manager, the receipt, the running generation and the runtime
         /// directory are read fresh; the invocation is every one the plan
@@ -1020,20 +1068,8 @@ mod imp {
                 #[cfg(any(target_os = "linux", test))]
                 Operation::RetirePostStop => self.retire_post_stop(),
                 Operation::VerifyRelease => self.runner.verify_release(),
-                Operation::StopLookup => {
-                    match self.fs.artifact(Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT)? {
-                        Artifact::Absent => {
-                            self.skipped += 1;
-                            Ok(())
-                        }
-                        Artifact::Identical => self.runner.command(
-                            &self.fs,
-                            "/usr/bin/systemctl",
-                            &["stop", "arx-lookup.service"],
-                        ),
-                        Artifact::Foreign => Err(Error::Foreign),
-                    }
-                }
+                Operation::ExpectLookup => self.observe_lookup().map(|_| ()),
+                Operation::StopLookup => self.stop_lookup(),
                 Operation::Verify {
                     path,
                     policy,
@@ -1106,7 +1142,18 @@ mod imp {
             flush_fails: bool,
             /// What [`Runner::verify_release`] reports.
             release: Result<(), Error>,
+            /// What each [`Runner::lookup_unit`] reports in turn; once
+            /// empty, the lookup is not found (a host before its install).
+            lookups: std::collections::VecDeque<Unit>,
         },
+    }
+    /// A lookup with no process left: not found, or loaded and inactive
+    /// (`Result` aside, an inactive or failed unit holds no process).
+    fn lookup_settled(query: Query) -> bool {
+        matches!(
+            query,
+            Query::Absent | Query::Ours(owner_query::State::Stopped | owner_query::State::Failed)
+        )
     }
     /// A manager observation that only knows the unit state: a settled
     /// `Result=success` and no invocation. macOS has neither field.
@@ -1150,6 +1197,40 @@ mod imp {
             }
             match bounded(program, args, Some(cap), Duration::from_secs(10)) {
                 Ok(bytes) => owner_query::systemd_unit(true, &bytes),
+                Err(_) => unknown,
+            }
+        }
+        /// One bounded [`owner_query::LOOKUP_QUERY`] observation of
+        /// `arx-lookup.service`; any failure is [`Query::Unknown`].
+        fn lookup_unit(&mut self, fs: &Fs) -> Unit {
+            #[cfg(test)]
+            if let Self::Script { lookups, calls, .. } = self {
+                calls.push(vec!["lookup-query".into()]);
+                return lookups.pop_front().unwrap_or(Unit {
+                    query: Query::Absent,
+                    succeeded: true,
+                    invocation: None,
+                });
+            }
+            let unknown = Unit {
+                query: Query::Unknown,
+                succeeded: false,
+                invocation: None,
+            };
+            let program = "/usr/bin/systemctl";
+            if fs
+                .verify(Path::new(program), Policy::BinaryIntegrity, true)
+                .is_err()
+            {
+                return unknown;
+            }
+            match bounded(
+                program,
+                owner_query::LOOKUP_QUERY,
+                Some(4096),
+                Duration::from_secs(10),
+            ) {
+                Ok(bytes) => owner_query::systemd_lookup_unit(true, &bytes),
                 Err(_) => unknown,
             }
         }

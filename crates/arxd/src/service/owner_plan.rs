@@ -11,12 +11,11 @@ pub const DROPIN: &[u8] =
 pub const PLIST: &[u8] = include_bytes!("../../../../packaging/macos/com.arxcovo.arxd.plist");
 /// ADR 0101 D2-2 account lookup unit, installed beside `arxd.service`.
 pub const LOOKUP_UNIT: &[u8] = include_bytes!("../../../../packaging/linux/arx-lookup.service");
-pub const LOOKUP_UNIT_PATH: &str = "/etc/systemd/system/arx-lookup.service";
 /// The static `arx-lookup` account policy (lookup identity option 1).
 pub const LOOKUP_SYSUSERS: &[u8] =
     include_bytes!("../../../../packaging/linux/arx-lookup.sysusers.conf");
 pub const LOOKUP_SYSUSERS_PATH: &str = "/etc/sysusers.d/arx-lookup.conf";
-pub use super::owner_query::{DROPIN_PATH, Expect, Gate};
+pub use super::owner_query::{DROPIN_PATH, Expect, Gate, LOOKUP_UNIT_PATH};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConstantGate {
     Always,
@@ -107,9 +106,21 @@ pub enum Operation {
     /// compiled digests, a missing or malformed manifest, or any mismatched
     /// binary refuses.
     VerifyRelease,
+    /// Linux install, stop and uninstall, right after the first manager
+    /// expectation and before any mutation: the `arx-lookup.service` PID 1
+    /// loaded is ours or absent. Its loaded fragment must be exactly
+    /// `/etc/systemd/system/arx-lookup.service` with no drop-in at all, a
+    /// lookup still loaded and active without its pinned unit file refuses,
+    /// and any foreign, masked or unknown manager state refuses (ADR 0014,
+    /// ADR 0101 D2-2).
+    ExpectLookup,
     /// Linux uninstall, after the post-stop proof and before any removal:
-    /// stop `arx-lookup.service` when its unit file holds the pinned bytes.
-    /// An absent unit is skipped; a foreign one refuses.
+    /// settle `arx-lookup.service` as PID 1 reports it, not only as the
+    /// disk does. A lookup PID 1 still runs is stopped by its fixed name
+    /// when its pinned unit file is present and refused when it is not;
+    /// the manager must then report it inactive or not found before any
+    /// removal, reload or receipt retirement. A foreign or unknown lookup
+    /// refuses.
     StopLookup,
     StartPreflight,
     ProvisionState,
@@ -316,6 +327,7 @@ fn unix_install(l: &Layout, operations: &mut Vec<Operation>) {
     let linux = l.platform() == Platform::Linux;
     operations.push(Operation::Expect(Expect::Installable));
     if linux {
+        operations.push(Operation::ExpectLookup);
         operations.push(Operation::VerifyRelease);
     }
     for path in l.private_dirs() {
@@ -368,6 +380,9 @@ fn unix_stop(l: &Layout, uninstall: bool, operations: &mut Vec<Operation>) {
     } else {
         Expect::Installed
     }));
+    if linux {
+        operations.push(Operation::ExpectLookup);
+    }
     operations.push(unix_command(
         l,
         "disable",
@@ -427,8 +442,10 @@ fn unix_plan(l: &Layout, action: Action) -> Result<Plan, Error> {
         Action::Start if linux => {
             // `arxd.service` is `Type=notify` and runs the live owner
             // agreement before READY=1, so `start` returns only once that
-            // agreement held. A failed start leaves the unit disabled: a
-            // refused generation never becomes a boot-time service.
+            // agreement held. A failed start skips `enable` and preserves
+            // any prior enablement (it never disables an already-enabled
+            // unit); a failed `enable` leaves the started unit running
+            // (ADR 0101 L1520–1524).
             operations.push(Operation::VerifyRelease);
             operations.push(Operation::StartPreflight);
             operations.push(Operation::Expect(Expect::Installed));

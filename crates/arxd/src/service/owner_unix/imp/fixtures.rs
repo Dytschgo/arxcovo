@@ -192,6 +192,7 @@ fn manager_units(
                 generation: OUTGOING,
                 flush_fails: false,
                 release: Ok(()),
+                lookups: std::collections::VecDeque::new(),
             },
             evidence: Evidence::default(),
         },
@@ -277,12 +278,16 @@ fn scripted_whole_uninstall_orders_commands_and_removes_only_after_proof() {
             if platform == Platform::Linux {
                 vec![
                     "query",
+                    // PID 1's lookup is checked before any mutation and
+                    // settled before any removal.
+                    "lookup-query",
                     "query",
                     "disable",
                     "query",
                     "stop",
                     "query",
                     "query",
+                    "lookup-query",
                     "daemon-reload",
                 ]
             } else {
@@ -322,8 +327,8 @@ fn scripted_linux_start_verifies_the_release_and_enables_only_after_a_start() {
     *release = Err(Error::Layout);
     assert_eq!(m.execute(&linux_start(&m)), Err(Error::Layout));
     assert_eq!(calls(&m), vec![vec!["verify-release"]]);
-    // A failed start (the live agreement never reached READY=1) leaves the
-    // unit disabled.
+    // A failed start (the live agreement never reached READY=1) skips
+    // `enable`; it never disables an earlier enablement either.
     let (_dir, mut m) = manager_units(Platform::Linux, vec![stopped], vec![Err(Error::Manager)]);
     m.fs.constant(m.layout.artifact(), UNIT, false).unwrap();
     assert_eq!(m.execute(&linux_start(&m)), Err(Error::Manager));
@@ -349,22 +354,57 @@ fn scripted_linux_start_verifies_the_release_and_enables_only_after_a_start() {
         ]
     );
 }
+/// Script what PID 1 reports for `arx-lookup.service`, in turn.
+fn lookups(m: &mut Manager, units: Vec<Unit>) {
+    let Runner::Script { lookups, .. } = &mut m.runner else {
+        panic!("script only")
+    };
+    *lookups = units.into();
+}
+fn lookup_state(state: owner_query::State) -> Unit {
+    settled_unit(Query::Ours(state))
+}
 #[test]
-fn scripted_lookup_stop_follows_its_pinned_unit_and_foreign_lookup_files_refuse() {
-    let stopped = settled_unit(Query::Ours(owner_query::State::Stopped));
-    // Absent: skipped without a manager vector.
+fn scripted_lookup_stop_follows_pid1_and_foreign_lookup_files_refuse() {
+    use owner_query::State::{Failed, Running, Stopped};
+    let stopped = settled_unit(Query::Ours(Stopped));
+    // Not found in PID 1 and absent on disk: skipped without a stop.
     let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
     m.execute(&[Operation::StopLookup]).unwrap();
     assert_eq!(m.skipped, 1);
-    assert!(calls(&m).is_empty());
-    // The pinned unit: one fixed stop.
+    assert_eq!(calls(&m), vec![vec!["lookup-query"]]);
+    // Loaded but inactive or failed: nothing left to stop.
+    for settled in [Stopped, Failed] {
+        let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![]);
+        m.fs.constant(Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT, false)
+            .unwrap();
+        lookups(&mut m, vec![lookup_state(settled)]);
+        m.execute(&[Operation::StopLookup]).unwrap();
+        assert_eq!(calls(&m), vec![vec!["lookup-query"]], "{settled:?}");
+    }
+    // Running from the pinned unit: one fixed stop, then PID 1 must report
+    // it settled.
     let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![Ok(())]);
     m.fs.constant(Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT, false)
         .unwrap();
+    lookups(&mut m, vec![lookup_state(Running), lookup_state(Stopped)]);
     m.execute(&[Operation::StopLookup]).unwrap();
-    assert_eq!(calls(&m), vec![vec!["stop", "arx-lookup.service"]]);
-    // A foreign unit or account policy refuses, and so does every manager
-    // observation while one is present.
+    assert_eq!(
+        calls(&m),
+        vec![
+            vec!["lookup-query"],
+            vec!["stop", "arx-lookup.service"],
+            vec!["lookup-query"]
+        ]
+    );
+    // A stop PID 1 does not settle refuses.
+    let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![Ok(())]);
+    m.fs.constant(Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT, false)
+        .unwrap();
+    lookups(&mut m, vec![lookup_state(Running), lookup_state(Running)]);
+    assert_eq!(m.execute(&[Operation::StopLookup]), Err(Error::Manager));
+    // A foreign unit or account policy on disk refuses, and so does every
+    // manager observation while one is present.
     for path in [LOOKUP_UNIT_PATH, LOOKUP_SYSUSERS_PATH] {
         let (_dir, mut m) = manager_units(Platform::Linux, vec![stopped], vec![]);
         m.fs.directory(Path::new(path).parent().unwrap(), 0o755)
@@ -372,7 +412,9 @@ fn scripted_lookup_stop_follows_its_pinned_unit_and_foreign_lookup_files_refuse(
         m.fs.constant(Path::new(path), b"foreign\n", false).unwrap();
         m.fs.constant(m.layout.artifact(), UNIT, false).unwrap();
         if path == LOOKUP_UNIT_PATH {
-            assert_eq!(m.execute(&[Operation::StopLookup]), Err(Error::Foreign));
+            for op in [Operation::StopLookup, Operation::ExpectLookup] {
+                assert_eq!(m.execute(&[op]), Err(Error::Foreign));
+            }
         }
         assert_eq!(
             m.execute(&[Operation::Expect(owner_query::Expect::Installed)]),
@@ -383,8 +425,158 @@ fn scripted_lookup_stop_follows_its_pinned_unit_and_foreign_lookup_files_refuse(
     }
     // Neither operation exists off Linux.
     let macos = Layout::for_test(Platform::Macos);
-    for op in [Operation::StopLookup, Operation::VerifyRelease] {
+    for op in [
+        Operation::StopLookup,
+        Operation::ExpectLookup,
+        Operation::VerifyRelease,
+    ] {
         assert_eq!(allowed(&macos, &op), Err(Error::Layout));
+    }
+}
+/// The lookup PID 1 loaded, not only its file on disk: a foreign fragment,
+/// any loaded drop-in, a mask or an unknown manager state refuses install
+/// and uninstall before any mutation or removal (ADR 0014, ADR 0101 D2-2).
+#[test]
+fn scripted_foreign_or_unknown_loaded_lookup_refuses_install_and_uninstall_before_mutation() {
+    use super::super::super::owner_plan::{Action, OwnerContext, owner_plan};
+    let show = |fragment: &str, dropin: &str, load: &str| {
+        owner_query::systemd_lookup_unit(
+            true,
+            format!(
+                "LoadState={load}\nActiveState=inactive\nResult=success\nInvocationID=\nFragmentPath={fragment}\nDropInPaths={dropin}\n"
+            )
+            .as_bytes(),
+        )
+    };
+    let foreign = [
+        // Another fragment PID 1 loaded under the fixed name.
+        show("/usr/lib/systemd/system/arx-lookup.service", "", "loaded"),
+        // The pinned fragment with an extra loaded drop-in.
+        show(
+            LOOKUP_UNIT_PATH,
+            "/etc/systemd/system/arx-lookup.service.d/override.conf",
+            "loaded",
+        ),
+        // Even `arxd.service`'s own drop-in path is foreign here.
+        show(LOOKUP_UNIT_PATH, DROPIN_PATH, "loaded"),
+        show("", "", "masked"),
+    ];
+    for unit in foreign {
+        assert_eq!(unit.query, Query::Foreign);
+    }
+    let unknown = [
+        show(LOOKUP_UNIT_PATH, "", "error"),
+        Unit {
+            query: Query::Unknown,
+            succeeded: false,
+            invocation: None,
+        },
+    ];
+    let absent = settled_unit(Query::Absent);
+    let stopped = settled_unit(Query::Ours(owner_query::State::Stopped));
+    let layout = Layout::for_test(Platform::Linux);
+    let context = OwnerContext {
+        admin: true,
+        running_binary: layout.binary(),
+    };
+    for (unit, error) in foreign
+        .into_iter()
+        .map(|unit| (unit, Error::Foreign))
+        .chain(unknown.into_iter().map(|unit| (unit, Error::Manager)))
+    {
+        // Install: refused right after the first manager expectation.
+        let (_dir, mut m) = manager_units(Platform::Linux, vec![absent], vec![]);
+        lookups(&mut m, vec![unit]);
+        let install = owner_plan(&layout, &context, Action::Install).unwrap();
+        let ops: Vec<_> = install
+            .operations()
+            .iter()
+            .filter(|op| !matches!(op, Operation::Verify { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(m.execute(&ops), Err(error), "{unit:?}");
+        assert_eq!(calls(&m), vec![vec!["query"], vec!["lookup-query"]]);
+        for path in [LOOKUP_UNIT_PATH, LOOKUP_SYSUSERS_PATH, DROPIN_PATH] {
+            assert_eq!(
+                m.fs.artifact(Path::new(path), b"").unwrap(),
+                Artifact::Absent,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            m.fs.artifact(m.layout.artifact(), UNIT).unwrap(),
+            Artifact::Absent
+        );
+        // Uninstall: refused before disable, stop, removal or reload.
+        let (_dir, mut m) = manager_units(Platform::Linux, vec![stopped], vec![]);
+        m.fs.constant(m.layout.artifact(), UNIT, false).unwrap();
+        m.fs.constant(Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT, false)
+            .unwrap();
+        lookups(&mut m, vec![unit]);
+        let uninstall = owner_plan(&layout, &context, Action::Uninstall).unwrap();
+        let ops: Vec<_> = uninstall
+            .operations()
+            .iter()
+            .filter(|op| !matches!(op, Operation::Verify { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(m.execute(&ops), Err(error), "{unit:?}");
+        assert_eq!(calls(&m), vec![vec!["query"], vec!["lookup-query"]]);
+        for (path, bytes) in [
+            (m.layout.artifact(), UNIT),
+            (Path::new(LOOKUP_UNIT_PATH), LOOKUP_UNIT),
+        ] {
+            assert_eq!(m.fs.artifact(path, bytes).unwrap(), Artifact::Identical);
+        }
+    }
+}
+/// A lookup PID 1 still runs after its pinned unit file was deleted: no
+/// owner operation may act on it by name. Uninstall refuses before any
+/// removal, reload or receipt retirement, both at its first check and
+/// when the file vanishes after it.
+#[test]
+fn scripted_absent_on_disk_but_active_lookup_refuses_before_removal_or_retirement() {
+    use owner_query::State::{Running, Stopping};
+    let stopped = settled_unit(Query::Ours(owner_query::State::Stopped));
+    for active in [Running, Stopping] {
+        // ExpectLookup: refused right after the first expectation.
+        let (_dir, mut m) = manager_units(Platform::Linux, vec![stopped], vec![]);
+        m.fs.constant(m.layout.artifact(), UNIT, false).unwrap();
+        lookups(&mut m, vec![lookup_state(active)]);
+        assert_eq!(
+            m.execute(&[
+                Operation::Expect(owner_query::Expect::NotForeign),
+                Operation::ExpectLookup,
+                cmd(Platform::Linux, "disable", Gate::Always),
+            ]),
+            Err(Error::Manager),
+            "{active:?}"
+        );
+        assert_eq!(calls(&m), vec![vec!["query"], vec!["lookup-query"]]);
+        // StopLookup, with the file gone after the first check: no stop by
+        // name, no removal, no reload and no retirement.
+        let (_dir, mut m) = manager_units(Platform::Linux, vec![], vec![Ok(()); 4]);
+        m.fs.constant(m.layout.artifact(), UNIT, false).unwrap();
+        lookups(&mut m, vec![lookup_state(active)]);
+        let ops = [
+            Operation::StopLookup,
+            Operation::RemoveConstant {
+                path: m.layout.artifact().into(),
+                expected: UNIT,
+            },
+            Operation::Command {
+                program: "/usr/bin/systemctl",
+                args: vec!["daemon-reload"],
+                when: Gate::Always,
+            },
+            Operation::RetirePostStop,
+        ];
+        assert_eq!(m.execute(&ops), Err(Error::Manager), "{active:?}");
+        assert_eq!(calls(&m), vec![vec!["lookup-query"]]);
+        assert_eq!(
+            m.fs.artifact(m.layout.artifact(), UNIT).unwrap(),
+            Artifact::Identical
+        );
     }
 }
 #[test]

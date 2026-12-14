@@ -194,7 +194,14 @@ pub(super) fn validate_linux_owner(resolver: &impl Resolver, owner: &Owner) -> R
             .map(|_| ())
             .map_err(|_| Error::Identity);
     }
-    // Older configs still load under ADR 0091's UID-only owner check.
+    // `arxd.service` admits only a bound owner (ADR 0101 D2-2): a UID-only
+    // owner has no login for the live agreement, so it refuses here, before
+    // any account observation, store, bind or readiness.
+    if resolver.requires_bound_linux_owner() {
+        return Err(Error::Identity);
+    }
+    // Standalone CLI reads of older configs still load under ADR 0091's
+    // UID-only owner check, so `configure` can bind them.
     let account = resolver
         .account(&owner.identity)
         .map_err(|_| Error::Identity)?;
@@ -480,6 +487,93 @@ mod tests {
             environment,
             agents,
         }
+    }
+
+    /// `arxd.service`'s resolver in miniature: native accounts, the live
+    /// agreement stood in by `login` when `arx-lookup` is available, and the
+    /// bound-owner requirement.
+    struct Service {
+        native: Script,
+        available: bool,
+        agreements: Cell<usize>,
+    }
+    impl Service {
+        fn new(available: bool) -> Self {
+            Self {
+                native: Script::new(login),
+                available,
+                agreements: Cell::new(0),
+            }
+        }
+    }
+    impl Resolver for Service {
+        fn account(&self, name: &str) -> Result<Account, Error> {
+            self.native.account(name)
+        }
+        fn linux_owner_account(&self, _: &str) -> Result<Account, Error> {
+            Err(Error::Identity)
+        }
+        fn resolve_linux_owner(&self, lookup: LinuxOwnerLookup<'_>) -> Result<Account, Error> {
+            self.agreements.set(self.agreements.get() + 1);
+            if self.available {
+                login(lookup.login())
+            } else {
+                Err(Error::Identity)
+            }
+        }
+        fn requires_bound_linux_owner(&self) -> bool {
+            true
+        }
+        fn workspace_safe(&self, _: &str) -> Result<bool, Error> {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn the_service_refuses_an_unbound_owner_while_the_cli_still_binds_it() {
+        let layout = Layout::for_test(Platform::Linux);
+        let legacy = owner_value("1000");
+        // `arxd.service` with `arx-lookup` unavailable: both parsers refuse
+        // the UID-only owner before any account observation or agreement.
+        let service = Service::new(false);
+        assert_eq!(
+            both(Platform::Linux, &legacy, &service),
+            [Err(Error::Identity), Err(Error::Identity)]
+        );
+        // Even a live agreement cannot admit an owner with no login.
+        let agreeing = Service::new(true);
+        assert_eq!(
+            both(Platform::Linux, &legacy, &agreeing),
+            [Err(Error::Identity), Err(Error::Identity)]
+        );
+        for resolver in [&service, &agreeing] {
+            assert_eq!(resolver.native.calls.get(), 0);
+            assert_eq!(resolver.agreements.get(), 0);
+        }
+        // The standalone CLI still reads the same config natively and can
+        // bind its owner (3A).
+        let cli = Script::new(login);
+        assert_eq!(both(Platform::Linux, &legacy, &cli), [Ok(()), Ok(())]);
+        let agents = [("test".into(), "a".repeat(64))];
+        let bound = ServiceConfig::from_linux_owner_request(
+            &request("owner", "owner", &[], &agents),
+            &layout,
+            &cli,
+        )
+        .unwrap()
+        .serialized(false)
+        .unwrap();
+        // A bound owner reaches the live agreement: refused while
+        // `arx-lookup` is unavailable, loaded once it agrees.
+        assert_eq!(
+            ServiceConfig::parse_inventory(&bound, &layout, &service).err(),
+            Some(Error::Identity)
+        );
+        assert!(service.agreements.get() >= 1);
+        let agreeing = Service::new(true);
+        let loaded = ServiceConfig::parse_inventory(&bound, &layout, &agreeing).unwrap();
+        assert_eq!(loaded.owner_identity(), Some("1000"));
+        assert!(agreeing.agreements.get() >= 1);
     }
 
     #[test]

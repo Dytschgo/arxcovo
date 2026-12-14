@@ -339,9 +339,19 @@ fn the_service_resolver_fails_closed_on_a_refused_release() {
         assert_eq!(service_resolver(|| Err(refusal)).err(), Some(refusal));
         assert!(installed_service_resolver().is_none());
     }
-    // `arxd.service` verifies with the running-`arxd` verifier.
-    let source = include_str!("../application.rs");
-    assert!(source.contains("service_resolver(super::release_manifest::verify_running_arxd)"));
+    // `arxd.service` verifies with the running-`arxd` verifier on its
+    // initial main thread, and the runtime builds the resolver from that
+    // one proof instead of verifying again.
+    let bootstrap = include_str!("../unix/bootstrap.rs");
+    let verify = bootstrap
+        .split("fn verify_release(&self)")
+        .nth(1)
+        .and_then(|body| body.split("\n    }\n").next())
+        .unwrap();
+    assert!(verify.contains("release_manifest::verify_running_arxd()"));
+    let application = include_str!("../application.rs");
+    assert!(application.contains("service_resolver(|| Ok(release))"));
+    assert!(!application.contains("verify_running_arxd"));
 }
 
 #[test]

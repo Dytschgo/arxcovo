@@ -31,6 +31,8 @@ pub use compiled::{COMPILED_B1_SHA256, COMPILED_LOOKUP_SHA256};
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{Verified, verify_for_lookup, verify_release, verify_running_arxd};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use linux::{verify_crossed_lookup_arxd, verify_unpinned_arxd};
 
 use std::fmt;
 

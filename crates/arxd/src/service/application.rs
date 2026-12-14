@@ -170,6 +170,10 @@ pub(crate) fn default_linux_test_staged_peer(_: &Layout, _: &ServiceConfig) -> S
 pub(crate) struct Native {
     #[cfg(target_os = "linux")]
     entry_rights: super::config::Rights,
+    /// The release `run_installed` verified on the initial main thread
+    /// before any clone (ADR 0101 L1311–1316).
+    #[cfg(target_os = "linux")]
+    release: super::release_manifest::Verified,
     #[cfg(windows)]
     session_changes: Arc<tokio::sync::Notify>,
 }
@@ -218,13 +222,13 @@ impl Hooks for Native {
     fn load(&self) -> Result<(Layout, ServiceConfig), ExitCode> {
         native::require_service_identity().map_err(category)?;
         let layout = Layout::system().map_err(category)?;
-        // ADR 0101 D2-2: `arxd.service` verifies its own release (both
-        // compiled digests and the root-owned `release.sha256`) and then
-        // loads the configuration through the live `arx-lookup` agreement,
-        // before READY=1 and before any runtime surface opens.
+        // ADR 0101 D2-2: `arxd.service` verified its own release (both
+        // compiled digests and the root-owned `release.sha256`) before any
+        // thread, and loads the configuration through the live `arx-lookup`
+        // agreement, before READY=1 and before any runtime surface opens.
         #[cfg(target_os = "linux")]
-        let config =
-            native::read_service_config(&layout, linux_service_resolver()?).map_err(category)?;
+        let config = native::read_service_config(&layout, self.linux_service_resolver()?)
+            .map_err(category)?;
         #[cfg(not(target_os = "linux"))]
         let config = native::read_config(&layout).map_err(category)?;
         #[cfg(target_os = "linux")]
@@ -241,7 +245,7 @@ impl Hooks for Native {
     ) -> Option<Result<Option<ValidatedLinuxTestVmEnrollment>, ExitCode>> {
         Some((|| {
             let (config, enrollment) =
-                native::read_installed_config(layout, linux_service_resolver()?)
+                native::read_installed_config(layout, self.linux_service_resolver()?)
                     .map_err(category)?;
             let serialize =
                 |c: &ServiceConfig| c.serialized(c.granted_batch_right()).map_err(category);
@@ -333,14 +337,17 @@ impl Hooks for Native {
         }
     }
 }
-/// The one `arxd.service` owner resolver of this process. The first call
-/// verifies the running `arxd` against its compiled pins and the installed
-/// release; a refused or unpinned release refuses startup (`Layout`, which
-/// the unit does not restart).
 #[cfg(target_os = "linux")]
-fn linux_service_resolver() -> Result<&'static super::owner_agreement::ServiceResolver, ExitCode> {
-    super::owner_agreement::service_resolver(super::release_manifest::verify_running_arxd)
-        .map_err(|_| ExitCode::Layout)
+impl Native {
+    /// The one `arxd.service` owner resolver of this process, built from the
+    /// release `run_installed` verified before any thread; nothing verifies
+    /// a second time, so the two can never drift.
+    fn linux_service_resolver(
+        &self,
+    ) -> Result<&'static super::owner_agreement::ServiceResolver, ExitCode> {
+        let release = self.release;
+        super::owner_agreement::service_resolver(|| Ok(release)).map_err(|_| ExitCode::Layout)
+    }
 }
 fn store_category(error: &anyhow::Error) -> ExitCode {
     match error.downcast_ref::<Error>() {
@@ -434,10 +441,15 @@ pub(crate) struct ServiceApplication<H = Native> {
 }
 impl ServiceApplication<Native> {
     #[cfg(unix)]
-    pub(crate) fn native(#[cfg(target_os = "linux")] entry_rights: super::config::Rights) -> Self {
+    pub(crate) fn native(
+        #[cfg(target_os = "linux")] entry_rights: super::config::Rights,
+        #[cfg(target_os = "linux")] release: super::release_manifest::Verified,
+    ) -> Self {
         Self::new(Native {
             #[cfg(target_os = "linux")]
             entry_rights,
+            #[cfg(target_os = "linux")]
+            release,
         })
     }
 

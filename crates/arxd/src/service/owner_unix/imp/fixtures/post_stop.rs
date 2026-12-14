@@ -95,6 +95,7 @@ fn script(m: &mut Manager, generation: [u8; 32], queries: Vec<Unit>, commands: u
         generation,
         flush_fails: false,
         release: Ok(()),
+        lookups: std::collections::VecDeque::new(),
     };
 }
 /// Make every later state-root flush of the scripted owner fail or pass.
@@ -589,6 +590,7 @@ fn scripted_rollback_before_the_first_start_of_the_next_generation() {
                 verbs,
                 [
                     "query",
+                    "lookup-query",
                     "verify-release",
                     LOOKUP_SYSUSERS_PATH,
                     "query",
@@ -615,6 +617,18 @@ fn scripted_rollback_before_the_first_start_of_the_next_generation() {
             // never-activated unit with every file it installed.
             let ops = plan(&m, Action::Uninstall);
             script(&mut m, incoming, vec![stopped(true, None); 5], 4);
+            // PID 1 still runs the lookup its `Wants=` started; it settles
+            // only after the fixed stop.
+            let Runner::Script { lookups, .. } = &mut m.runner else {
+                panic!("scripted owner only");
+            };
+            let ours = |state| settled_unit(Query::Ours(state));
+            *lookups = [
+                ours(owner_query::State::Running),
+                ours(owner_query::State::Running),
+                ours(owner_query::State::Stopped),
+            ]
+            .into();
             m.execute(&ops).unwrap();
             assert!(
                 calls(&m)

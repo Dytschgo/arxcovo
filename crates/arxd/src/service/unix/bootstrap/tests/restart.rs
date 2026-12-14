@@ -2,6 +2,7 @@ use super::*;
 use crate::service::{
     owner_cli,
     owner_plan::{DROPIN, UNIT},
+    release_manifest::{self, ReleaseError, Verified},
 };
 use std::{
     ffi::OsString,
@@ -51,6 +52,7 @@ impl Release {
 
 #[derive(Default)]
 struct Observations {
+    verifications: usize,
     inventory_reads: usize,
     worker: Option<Pid>,
     stripped: [bool; 2],
@@ -66,6 +68,8 @@ struct Probe<const BOUND: u64> {
     inventory: Vec<u8>,
     live: u64,
     substitute: bool,
+    /// The release verifier this activation runs on its main thread.
+    verify: fn() -> Result<Verified, ReleaseError>,
     seen: Arc<Mutex<Observations>>,
 }
 
@@ -84,6 +88,16 @@ impl<const BOUND: u64> Entry for Probe<BOUND> {
     fn prepare_service(&self) -> Result<(), ExitCode> {
         // Never mutate the test process's umask or require root.
         Ok(())
+    }
+
+    fn verify_release(&self) -> Result<Verified, ReleaseError> {
+        let mut seen = self.seen.lock().unwrap();
+        // The initial main thread verifies, before any clone.
+        assert_eq!(gettid(), self.main);
+        assert!(seen.worker.is_none() && seen.inventory_reads == 0);
+        seen.verifications += 1;
+        drop(seen);
+        (self.verify)()
     }
 
     fn inventory(&self, _: &layout::Layout) -> Result<Rights, layout::Error> {
@@ -148,9 +162,10 @@ impl<const BOUND: u64> Entry for Probe<BOUND> {
         Ok(channel.send(())?)
     }
 
-    fn enter(&self, rights: Rights) -> ExitCode {
+    fn enter(&self, rights: Rights, release: Verified) -> ExitCode {
         self.seen.lock().unwrap().entries += 1;
         assert_eq!(rights, Rights::Standard);
+        assert_eq!(release, verified());
         ExitCode::Clean
     }
 }
@@ -199,6 +214,8 @@ impl Installation {
             inventory: serde_json::to_vec(&config).unwrap(),
             live,
             substitute,
+            // A matching release: these cases model the unit and bound.
+            verify: || Ok(verified()),
             seen: seen.clone(),
         };
         let result = match self.binary {
@@ -210,6 +227,7 @@ impl Installation {
                     inventory: probe.inventory,
                     live,
                     substitute,
+                    verify: || Ok(verified()),
                     seen: seen.clone(),
                 })
             }),
@@ -227,10 +245,9 @@ impl Installation {
             self.binary, self.loaded
         );
         let observed = seen.lock().unwrap();
-        assert_eq!(
-            observed.inventory_reads,
-            usize::from(self.binary != Release::Legacy && self.binary == self.loaded)
-        );
+        let routed = self.binary != Release::Legacy && self.binary == self.loaded;
+        assert_eq!(observed.verifications, usize::from(routed));
+        assert_eq!(observed.inventory_reads, usize::from(routed));
         assert_eq!(observed.entries, usize::from(expected == ExitCode::Clean));
         let cloned = self.binary != Release::Legacy && (expected == ExitCode::Clean || substitute);
         assert_eq!(observed.releases, usize::from(cloned && !substitute));
@@ -303,5 +320,60 @@ fn matching_tag_still_checks_live_bound_inventory_and_final_census() {
         }
         install.start(release.bound(), Rights::Admin, false, ExitCode::Config);
         install.start(release.bound(), Rights::Standard, true, ExitCode::Layout);
+    }
+}
+
+/// ADR 0101 L1311–1316: a mismatched release refuses on the initial main
+/// thread, through the production service entry and on both dispatch paths,
+/// before the inventory read, any clone, the credential drop, the filter,
+/// the activation receipt or Tokio (only `enter` reaches either).
+#[test]
+fn a_mismatched_release_refuses_before_any_thread_receipt_or_runtime() {
+    // Missing compiled pins: the production verifier refuses before any
+    // filesystem access.
+    fn missing_pins() -> Result<Verified, ReleaseError> {
+        release_manifest::verify_unpinned_arxd()
+    }
+    // Crossed helper/manifest bytes: a staged release whose `arx-lookup`
+    // holds the `arxcovo-b1` image under the pinned manifest.
+    fn crossed_bytes() -> Result<Verified, ReleaseError> {
+        release_manifest::verify_crossed_lookup_arxd()
+    }
+    use release_manifest::Binary;
+    assert_eq!(missing_pins(), Err(ReleaseError::UnpinnedReleaseBuild));
+    assert_eq!(
+        crossed_bytes(),
+        Err(ReleaseError::CompiledMismatch(Binary::Lookup))
+    );
+    for verify in [missing_pins as fn() -> _, crossed_bytes] {
+        for inventory in [Rights::Standard, Rights::Admin] {
+            let seen = Arc::new(Mutex::new(Observations::default()));
+            let mut config = crate::service::config::tests::fixture();
+            config["rights"] = serde_json::to_value(inventory).unwrap();
+            let probe = Probe::<{ Kernel::BOUND }> {
+                main: gettid(),
+                inventory: serde_json::to_vec(&config).unwrap(),
+                live: Kernel::BOUND,
+                substitute: false,
+                verify,
+                seen: seen.clone(),
+            };
+            assert!(START.replace(Some(probe)).is_none());
+            let code = owner_cli::service_entry(&Release::D22.argv());
+            assert!(START.take().is_none(), "the production entry ran");
+            assert_eq!(code, ExitCode::Layout as i32, "{inventory:?}");
+            let observed = seen.lock().unwrap();
+            assert_eq!(observed.verifications, 1);
+            assert_eq!(observed.inventory_reads, 0);
+            // No worker thread, credential write, filter or census.
+            assert!(observed.worker.is_none());
+            assert_eq!(observed.stripped, [false; 2]);
+            assert_eq!(observed.filters, 0);
+            assert_eq!(observed.censuses, 0);
+            assert_eq!(observed.releases, 0);
+            // `enter` is the only path to the activation receipt, the
+            // runtime directory and Tokio; neither dispatch reached it.
+            assert_eq!(observed.entries, 0);
+        }
     }
 }

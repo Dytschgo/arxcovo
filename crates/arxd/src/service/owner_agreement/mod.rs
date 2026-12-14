@@ -32,6 +32,14 @@ pub mod account_lookup {
     };
 }
 
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+pub(in crate::service) use account_exchange::agreed_resolver::unavailable_for_test as unavailable_service_resolver;
 /// `arxd.service`'s owner resolver (ADR 0101 D2-2): the live account
 /// agreement on targets with the native transport.
 #[cfg(all(
@@ -69,6 +77,9 @@ mod unsupported {
         }
         fn linux_owner_account(&self, _: &str) -> Result<Account, Error> {
             Err(Error::Identity)
+        }
+        fn requires_bound_linux_owner(&self) -> bool {
+            true
         }
         fn workspace_safe(&self, path: &str) -> Result<bool, Error> {
             NativeResolver.workspace_safe(path)

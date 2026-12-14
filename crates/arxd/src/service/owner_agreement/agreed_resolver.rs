@@ -130,6 +130,12 @@ impl Resolver for AgreedResolver {
         Err(Error::Identity)
     }
 
+    // An unbound (UID-only) owner never reaches the agreement, so the
+    // service refuses it before store, bind or READY=1.
+    fn requires_bound_linux_owner(&self) -> bool {
+        true
+    }
+
     fn resolve_linux_owner(&self, site: Site<'_>) -> Result<Account, Error> {
         let owned = OwnedSite::of(site);
         let check = Arc::clone(&self.check);
@@ -466,6 +472,21 @@ pub(in crate::service) fn service_resolver(
     let manifest: &'static [u8] = Box::leak(verified.manifest.render().into_bytes().into());
     let expected: &'static Expected<'static> = Box::leak(Box::new(expected(manifest, &verified)));
     Ok(SERVICE_RESOLVER.get_or_init(|| AgreedResolver::production(expected, CHECK_BUDGET)))
+}
+
+/// A service resolver whose `arx-lookup` is unavailable: every agreement
+/// attempt refuses and is counted in `checks`.
+#[cfg(test)]
+pub(in crate::service) fn unavailable_for_test(
+    checks: Arc<std::sync::atomic::AtomicUsize>,
+) -> AgreedResolver {
+    AgreedResolver::new(
+        move |_, _| {
+            checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(LookupRefusal::Unavailable)
+        },
+        Duration::from_secs(5),
+    )
 }
 
 /// The resolver [`service_resolver`] built in this process, if any.

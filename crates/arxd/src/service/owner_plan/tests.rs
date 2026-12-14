@@ -150,6 +150,7 @@ fn lifecycle_reinstall_boot_model() {
 fn expected_install(l: &Layout, linux: bool, expected: &mut Vec<Operation>) {
     expected.push(Operation::Expect(Expect::Installable));
     if linux {
+        expected.push(Operation::ExpectLookup);
         expected.push(Operation::VerifyRelease);
     }
     for path in l.private_dirs() {
@@ -198,12 +199,15 @@ fn expected_install(l: &Layout, linux: bool, expected: &mut Vec<Operation>) {
     expected.push(Operation::Expect(Expect::Unloaded));
 }
 fn expected_stop(l: &Layout, linux: bool, uninstall: bool, expected: &mut Vec<Operation>) {
+    expected.push(Operation::Expect(if uninstall {
+        Expect::NotForeign
+    } else {
+        Expect::Installed
+    }));
+    if linux {
+        expected.push(Operation::ExpectLookup);
+    }
     expected.extend([
-        Operation::Expect(if uninstall {
-            Expect::NotForeign
-        } else {
-            Expect::Installed
-        }),
         unix_command(
             l,
             "disable",
@@ -814,10 +818,12 @@ fn the_release_is_verified_before_any_linux_install_or_start_effect() {
                 continue;
             }
             assert_eq!(verified.len(), 1);
-            // Only read-only guards and the manager query come first.
+            // Only read-only guards and the manager queries come first.
             assert!(ops[..verified[0]].iter().all(|op| matches!(
                 op,
-                Operation::Verify { .. } | Operation::Expect(Expect::Installable)
+                Operation::Verify { .. }
+                    | Operation::Expect(Expect::Installable)
+                    | Operation::ExpectLookup
             )));
             let mut m = RecordingOsManager {
                 fail_at: Some(verified[0]),

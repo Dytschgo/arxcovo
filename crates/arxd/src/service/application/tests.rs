@@ -941,6 +941,15 @@ async fn production_refuses_normal_user_before_fixed_config_access() {
             Native {
                 #[cfg(target_os = "linux")]
                 entry_rights: super::super::config::Rights::Standard,
+                #[cfg(target_os = "linux")]
+                release: crate::service::release_manifest::Verified {
+                    manifest: crate::service::release_manifest::Manifest {
+                        b1: [1; 32],
+                        lookup: [2; 32],
+                        arxd: [3; 32],
+                    },
+                    release: [4; 32],
+                },
                 #[cfg(windows)]
                 session_changes: Arc::default(),
             }

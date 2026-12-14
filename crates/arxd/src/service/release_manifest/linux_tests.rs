@@ -126,6 +126,39 @@ impl Stage {
     }
 }
 
+/// The production running-`arxd` policy with an `arx-lookup` pin missing:
+/// refused before any filesystem access.
+pub(crate) fn verify_unpinned_arxd() -> Result<Verified, ReleaseError> {
+    verify_arxd_in(
+        Pins {
+            lookup: None,
+            ..Stage::pins()
+        },
+        &ReleaseLayout::INSTALLED,
+        RUNNING_IMAGE,
+    )
+}
+
+/// The running-`arxd` policy over a staged release whose `arx-lookup`
+/// holds the `arxcovo-b1` image: helper and manifest bytes are crossed.
+pub(crate) fn verify_crossed_lookup_arxd() -> Result<Verified, ReleaseError> {
+    let stage = Stage::new();
+    stage.write_binary(Binary::Lookup, &content(Binary::B1));
+    stage.verify_arxd(&stage.path("arxd"))
+}
+
+#[test]
+fn release_manifest_crossed_helper_bytes_and_a_missing_pin_refuse_the_running_arxd() {
+    assert_eq!(
+        verify_unpinned_arxd(),
+        Err(ReleaseError::UnpinnedReleaseBuild)
+    );
+    assert_eq!(
+        verify_crossed_lookup_arxd(),
+        Err(ReleaseError::CompiledMismatch(Binary::Lookup))
+    );
+}
+
 const B1: Object = Object::Binary(Binary::B1);
 const LOOKUP: Object = Object::Binary(Binary::Lookup);
 const ARXD: Object = Object::Binary(Binary::Arxd);

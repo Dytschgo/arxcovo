@@ -992,7 +992,13 @@ TEST files under `/run/arxcovo/installed`.
 
    On Linux, `start` verifies the release again, starts `arxd.service` (and
    with it `arx-lookup.service`), and enables it at boot only after the start
-   succeeded. A failed start leaves the service disabled.
+   succeeded. A failed start skips `enable` and does not disable the service:
+   an earlier enablement stays as it was. A failed `enable` after a successful
+   start reports the error and leaves the service running. `arxd.service`
+   refuses an owner config written before the owner login was bound (a
+   UID-only `owner` without `linux_account`) before it opens its store or
+   socket: run the `service configure --owner-account` command above to bind
+   it, then `start` again.
 
    The owner profile is configurable, but `execution.available` remains false with
    `owner_session_absent` until the authenticated owner executor is wired and
