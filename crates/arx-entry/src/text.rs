@@ -37,6 +37,23 @@ pub(crate) fn sub(s: &[u8], start: usize, len: usize) -> Option<&[u8]> {
     Some(unsafe { core::slice::from_raw_parts(s.as_ptr().add(start), len) })
 }
 
+/// `buf[start..]` as a writable slice, or `None` when `start` is past its end.
+/// An explicit pointer split, so the entry never depends on
+/// `SliceIndex::get_mut` being inlined.
+#[cfg_attr(
+    all(arx_entry_text, not(test)),
+    unsafe(link_section = ".text.arx_entry")
+)]
+#[inline(always)]
+pub(crate) fn sub_mut(buf: &mut [MaybeUninit<u8>], start: usize) -> Option<&mut [MaybeUninit<u8>]> {
+    if start > buf.len() {
+        return None;
+    }
+    // SAFETY: `start <= buf.len()`, so the tail lies inside `buf`, and the
+    // returned slice reborrows `buf` mutably for its lifetime.
+    Some(unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr().add(start), buf.len() - start) })
+}
+
 /// The first `n` bytes of `buf`, which the caller has initialised.
 #[cfg_attr(
     all(arx_entry_text, not(test)),
@@ -119,10 +136,10 @@ pub(crate) fn find(s: &[u8], b: u8) -> Option<usize> {
 )]
 #[inline(never)]
 pub(crate) fn parse_decimal(s: &[u8]) -> Option<u64> {
+    const LIMIT: u64 = u64::MAX / 10;
     if s.is_empty() || s.len() > 20 || (s.len() > 1 && byte(s, 0) == b'0') {
         return None;
     }
-    const LIMIT: u64 = u64::MAX / 10;
     let mut value: u64 = 0;
     let mut i = 0;
     while i < s.len() {
@@ -342,7 +359,9 @@ pub(crate) fn put_decimal<const N: usize>(out: &mut Stack<N>, n: u32) -> bool {
     true
 }
 
-/// 10000 -> 1000 -> 100 -> 10 -> 1 -> 0, without division.
+/// 10000 -> 1000 -> 100 -> 10 -> 1 -> 0, without division. One explicit
+/// comparison chain: a `match` could become a jump table.
+#[allow(clippy::bool_to_int_with_if)]
 #[cfg_attr(
     all(arx_entry_text, not(test)),
     unsafe(link_section = ".text.arx_entry")

@@ -11,8 +11,10 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-// Only the `arxd` binary: the package's other binaries and test harnesses keep
-// the ordinary `_start` entry and never read the gate.
+// Only the `arxd` binary: the package's other binaries, the library tests and
+// the integration tests keep the ordinary `_start` entry and never read the
+// gate. Cargo also applies `rustc-link-arg-bin` to the `arxd` binary's own
+// unit-test harness, which therefore keeps `arx_entry_arxd!()` (`main.rs`).
 const BIN: &str = "arxd";
 
 const SCRIPT: &str = "\

@@ -429,3 +429,113 @@ fn the_opening_round_precedes_every_property_read() {
         assert_eq!(reads.iter().filter(|r| *r == "GetUnitByPIDFD").count(), 2);
     }
 }
+
+/// Answer call 3 with PID 1's reply re-encoded under `mangle`d headers.
+fn mangled_reply(f: &mut Fixture, mangle: fn(&mut Head, u32)) {
+    on_call(f, 3, move |server, call| {
+        let good = server.reply(call);
+        let (fields_end, _) = header_bounds(&good);
+        let mut h = Head::reply(1, call.serial, b"v");
+        mangle(&mut h, call.serial);
+        vec![dbus::message(&h, &good[fields_end..])]
+    });
+}
+
+#[test]
+fn every_incoming_message_needs_a_nonzero_serial() {
+    for mut f in both_roles() {
+        mangled_reply(&mut f, |h, _| h.serial = 0);
+        refuses(f, Refuse::BusMessage);
+    }
+    // A signal the reader would otherwise skip.
+    for mut f in both_roles() {
+        on_call(&mut f, 3, |server, call| {
+            vec![dbus::signal(0, 8), server.reply(call)]
+        });
+        refuses(f, Refuse::BusMessage);
+    }
+    // The same signal with a serial is skipped.
+    for mut f in both_roles() {
+        let want = token(&f);
+        on_call(&mut f, 3, |server, call| {
+            vec![dbus::signal(77, 8), server.reply(call)]
+        });
+        accepts(f, want);
+    }
+}
+
+#[test]
+fn header_field_codes_appear_at_most_once() {
+    let cases: [fn(&mut Head, u32); 6] = [
+        |h, serial| h.extra.push((5, b"u".to_vec(), Val::U(serial))),
+        |h, _| {
+            h.extra
+                .push((8, b"g".to_vec(), Val::Raw(b"g".to_vec(), vec![1, b'v', 0])));
+        },
+        // `UNIX_FDS=1` then `UNIX_FDS=0`: the later value may not hide the first.
+        |h, _| {
+            h.unix_fds = Some(1);
+            h.extra.push((9, b"u".to_vec(), Val::U(0)));
+        },
+        |h, _| {
+            h.sender = Some(b":1.1".to_vec());
+            h.extra.push((7, b"s".to_vec(), Val::S(":1.2".into())));
+        },
+        |h, _| {
+            h.path = Some(b"/a".to_vec());
+            h.extra.push((1, b"o".to_vec(), Val::S("/b".into())));
+        },
+        // Code 0 is not a header field.
+        |h, _| h.extra.push((0, b"s".to_vec(), Val::S("x".into()))),
+    ];
+    for mangle in cases {
+        for mut f in both_roles() {
+            mangled_reply(&mut f, mangle);
+            refuses(f, Refuse::BusMessage);
+        }
+    }
+    // One of each, as a reply may carry them, is accepted.
+    for mut f in both_roles() {
+        let want = token(&f);
+        mangled_reply(&mut f, |h, _| {
+            h.sender = Some(b":1.1".to_vec());
+            h.unix_fds = Some(0);
+        });
+        accepts(f, want);
+    }
+}
+
+#[test]
+fn connect_retries_eagain_and_eintr_within_the_deadline() {
+    use std::collections::VecDeque;
+    for mut f in both_roles() {
+        let want = token(&f);
+        f.w.bus.connect_script = VecDeque::from([-11, -4, -11, -4]);
+        let h = accepts(f, want);
+        let w = h.w.borrow();
+        assert_eq!(w.bus.connects, 5);
+        // Each EAGAIN pauses once, briefly; EINTR retries at once.
+        assert_eq!(w.bus.pauses.len(), 2);
+        assert!(w.bus.pauses.iter().all(|&ns| ns > 0 && ns <= 1 << 22));
+    }
+    // A backlog that never drains: the shared deadline ends the retries.
+    for mut f in both_roles() {
+        f.w.bus.connect_result = -11;
+        let h = refuses(f, Refuse::Timeout);
+        let w = h.w.borrow();
+        assert!(w.bus.connects > 1 && w.bus.connects < 4096);
+        assert!(w.bus.calls.is_empty());
+    }
+    // Endless EINTR without a clock that runs out: the attempt cap ends it.
+    for mut f in both_roles() {
+        f.w.bus.connect_result = -4;
+        let h = refuses(f, Refuse::BusConnect);
+        assert_eq!(h.w.borrow().bus.connects, 4096);
+    }
+    // Any other error refuses at once.
+    for mut f in both_roles() {
+        f.w.bus.connect_result = -111;
+        let h = refuses(f, Refuse::BusConnect);
+        assert_eq!(h.w.borrow().bus.connects, 1);
+    }
+}

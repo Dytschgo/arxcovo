@@ -4,7 +4,11 @@ use std::{path::PathBuf, sync::Arc};
 // The static image's ELF entry (ADR 0101, Proof 3): `_arx_entry` validates the
 // vector before relocation, refuses reserved near misses with exit status 3,
 // stores the role token for Roles 1, 2 and 4, and hands off to `_start`.
-// build.rs makes it the entry of the `arxd` binary only.
+// build.rs makes it the entry of the `arxd` binary only. Unlike the library's
+// role-gate callers, it is not gated on `not(test)`: Cargo applies
+// `rustc-link-arg-bin` to this binary's unit-test harness as well, so that
+// harness is also linked with `-e _arx_entry` and needs the symbol. Its
+// ordinary test vector classifies as `Ordinary` and hands off to `_start`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
 arx_entry::arx_entry_arxd!();
 

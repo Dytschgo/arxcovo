@@ -12,7 +12,9 @@ use core::mem::MaybeUninit;
 
 use crate::client::{self, Bus, MANAGER_INTERFACE, SERVICE_INTERFACE, UNIT_INTERFACE};
 use crate::environment::{self as env, Env};
-use crate::host::{AF_UNIX, S_IFDIR, S_IFMT, S_IFREG, S_IFSOCK, SOCK_STREAM, SockOpt, Stat, Sys};
+use crate::host::{
+    AF_UNIX, EINTR, S_IFDIR, S_IFMT, S_IFREG, S_IFSOCK, SOCK_STREAM, SockOpt, Stat, Sys,
+};
 use crate::pins;
 use crate::refuse::Refuse;
 use crate::text::{
@@ -182,8 +184,13 @@ fn scan_fds(h: &Sys, dir: i32) -> Result<(), Refuse> {
         if rounds == 16 {
             return Err(Refuse::FdInventory);
         }
+        // Every round counts, interrupted ones included, so a signal storm
+        // cannot loop forever.
         rounds += 1;
         let n = h.getdents64(dir, &mut buf);
+        if n == -EINTR {
+            continue;
+        }
         if n < 0 {
             return Err(Refuse::FdInventory);
         }
@@ -470,17 +477,20 @@ fn journal_fd(h: &Sys, fd: i32) -> Result<Option<(u64, u64)>, Refuse> {
 }
 
 /// `JOURNAL_STREAM` is present exactly when fd 2 or fd 1 is a journal
-/// stream, and names fd 2's when fd 2 is one.
+/// stream, and names fd 2's when fd 2 is one. Both descriptors are always
+/// examined (ADR 0101), so a probe failure on either refuses.
 #[cfg_attr(
     all(arx_entry_text, not(test)),
     unsafe(link_section = ".text.arx_entry")
 )]
 #[inline(never)]
 fn journal_stream(h: &Sys, e: &Env) -> Result<(), Refuse> {
-    let mut expect = journal_fd(h, 2)?;
-    if expect.is_none() {
-        expect = journal_fd(h, 1)?;
-    }
+    let fd2 = journal_fd(h, 2)?;
+    let fd1 = journal_fd(h, 1)?;
+    let expect = match fd2 {
+        Some(found) => Some(found),
+        None => fd1,
+    };
     let value = e.get(h, env::JOURNAL_STREAM);
     match (expect, value) {
         (None, None) => Ok(()),
@@ -488,10 +498,12 @@ fn journal_stream(h: &Sys, e: &Env) -> Result<(), Refuse> {
             let Some(colon) = find(v, b':') else {
                 return Err(Refuse::JournalStreamValue);
             };
-            let d = decimal_of(sub(v, 0, colon));
-            let i = decimal_of(sub(v, colon + 1, v.len() - colon - 1));
-            match (d, i) {
-                (Some(d), Some(i)) if d == dev && i == ino => Ok(()),
+            let found_dev = decimal_of(sub(v, 0, colon));
+            let found_ino = decimal_of(sub(v, colon + 1, v.len() - colon - 1));
+            match (found_dev, found_ino) {
+                (Some(found_dev), Some(found_ino)) if found_dev == dev && found_ino == ino => {
+                    Ok(())
+                }
                 (Some(_), Some(_)) => Err(Refuse::JournalStream),
                 _ => Err(Refuse::JournalStreamValue),
             }
@@ -555,7 +567,7 @@ struct ExecMain {
 #[inline(never)]
 fn bus_phase(h: &Sys, e: &Env, s: &Session<'_>, deadline: u64) -> Result<(), Refuse> {
     client::remaining(h, deadline)?;
-    let fd = client::connect(h)?;
+    let fd = client::connect(h, deadline)?;
     let mut bus = Bus::new(h, fd, deadline);
     let result = session(&mut bus, h, e, s);
     h.close(fd);
@@ -678,6 +690,7 @@ fn strings_are(
     unsafe(link_section = ".text.arx_entry")
 )]
 #[inline(never)]
+#[allow(clippy::too_many_lines)] // one fixed read order, kept in one place
 fn session(bus: &mut Bus<'_>, h: &Sys, e: &Env, s: &Session<'_>) -> Result<(), Refuse> {
     bus.authenticate()?;
     // Opening round, before any other property read.
@@ -780,9 +793,9 @@ fn session(bus: &mut Bus<'_>, h: &Sys, e: &Env, s: &Session<'_>) -> Result<(), R
             b"MemoryAccounting",
             b"b",
         )?;
-        let v = rd.boolean()?;
+        let accounting = rd.boolean()?;
         shape(&rd)?;
-        v
+        accounting
     };
     let watch = {
         let mut rd = bus.get(
@@ -791,10 +804,9 @@ fn session(bus: &mut Bus<'_>, h: &Sys, e: &Env, s: &Session<'_>) -> Result<(), R
             b"MemoryPressureWatch",
             b"s",
         )?;
-        let v = rd.string()?;
-        let w = watch_mode(v);
+        let mode = watch_mode(rd.string()?);
         shape(&rd)?;
-        w
+        mode
     };
     let threshold = property_u64(bus, SERVICE_INTERFACE, b"MemoryPressureThresholdUSec")?;
     memory_pressure_presence(e, s.psi, watch, memory_accounting, threshold)?;
@@ -1000,6 +1012,7 @@ fn memory_pressure_presence(
     unsafe(link_section = ".text.arx_entry")
 )]
 #[inline(never)]
+#[allow(clippy::many_single_char_names)] // ADR 0101's I, L, X and U
 fn exit_record(h: &Sys, e: &Env, m: &ExecMain, i: u64, u: u64) -> Result<(), Refuse> {
     let has_code = e.has(env::EXIT_CODE);
     if m.pid > 0 && m.start > 0 && m.exit > 0 {

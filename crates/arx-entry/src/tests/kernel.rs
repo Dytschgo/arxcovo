@@ -465,3 +465,54 @@ fn the_whole_validation_shares_one_budget() {
         assert!(!h.w.borrow().bus.calls.is_empty());
     }
 }
+
+#[test]
+fn journal_fd1_is_probed_even_when_fd2_is_a_journal_stream() {
+    // fd 2 is a valid journal stream and `JOURNAL_STREAM` names it; a probe
+    // failure on fd 1 still refuses in both roles.
+    let fstat_fails = StdFd {
+        stat: Err(-9),
+        ..journal(JOURNAL_INO_1)
+    };
+    let sock_opt_fails = StdFd {
+        sock: None,
+        ..journal(JOURNAL_INO_1)
+    };
+    let getpeername_fails = StdFd {
+        peer: None,
+        ..journal(JOURNAL_INO_1)
+    };
+    for fd1 in [fstat_fails, sock_opt_fails, getpeername_fails] {
+        for mut f in both_roles() {
+            f.w.std[1] = fd1.clone();
+            refuses(f, Refuse::JournalStream);
+        }
+    }
+    // fd 1 that is simply not a journal stream does not matter.
+    for mut f in both_roles() {
+        let want = if f.argv[2] == b"run" {
+            Token::ServiceRun
+        } else {
+            Token::StopCleanup
+        };
+        f.w.std[1] = not_a_socket();
+        accepts(f, want);
+    }
+}
+
+#[test]
+fn interrupted_descriptor_scans_retry_a_bounded_number_of_times() {
+    for mut f in both_roles() {
+        let want = if f.argv[2] == b"run" {
+            Token::ServiceRun
+        } else {
+            Token::StopCleanup
+        };
+        f.w.getdents_eintr = 3;
+        accepts(f, want);
+    }
+    for mut f in both_roles() {
+        f.w.getdents_eintr = 1000;
+        refuses(f, Refuse::FdInventory);
+    }
+}

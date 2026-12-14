@@ -11,7 +11,7 @@
 //!   mock under `cfg(test)`. Dispatch is static. It uses no heap, no trait
 //!   object, no function pointer, no panic path and no `memcmp`, `bcmp`,
 //!   `memcpy` or `memset`.
-//! * Layer B (`linux_raw`, Linux x86_64 musl only) is the raw-syscall host,
+//! * Layer B (`linux_raw`, Linux `x86_64` musl only) is the raw-syscall host,
 //!   the `exit_group(3)` + `ud2` refusal, the role gate object and the
 //!   `_arx_entry` trampolines that the binaries instantiate with
 //!   `arx_entry_arxd!` and `arx_entry_b1!`, and the role-gate callers that
@@ -32,6 +32,17 @@
 // Range `contains` and iterator adapters are generic library calls that the
 // pre-relocation entry must not depend on being inlined.
 #![allow(clippy::manual_range_contains, clippy::needless_range_loop)]
+// The entry converts between the kernel's fixed-width ABI values (`-errno`
+// results, descriptors, `socklen_t`, wire integers) with `as` casts after
+// explicit range checks: `TryFrom` would add generic library calls and error
+// paths to the audited code. Small accessors are `#[inline(always)]` so that
+// none of them becomes an out-of-section call from `.text.arx_entry`.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::inline_always
+)]
 
 #[cfg(test)]
 extern crate std;

@@ -15,7 +15,7 @@ use std::vec::Vec;
 
 use super::dbus::{self, Call, Head, Val};
 use crate::host::{
-    E_ANCILLARY, EAGAIN, ENV_SCAN_CAP, MAX_STRING, POLLIN, POLLOUT, PeerCred, SockOpt, Stat,
+    E_ANCILLARY, EAGAIN, EINTR, ENV_SCAN_CAP, MAX_STRING, POLLIN, POLLOUT, PeerCred, SockOpt, Stat,
 };
 
 const EBADF: i64 = 9;
@@ -84,9 +84,16 @@ enum Phase {
 }
 
 /// The fake PID 1 private bus endpoint.
+#[allow(clippy::struct_excessive_bools)] // independent fault switches
 pub(crate) struct Server {
     pub socket_error: Option<i64>,
+    /// Results of the first `connect` attempts, in order; then `connect_result`.
+    pub connect_script: VecDeque<i64>,
     pub connect_result: i64,
+    /// Every `connect` attempt entry made.
+    pub connects: usize,
+    /// Every descriptor-less `poll` pause entry took, by its timeout.
+    pub pauses: Vec<u64>,
     pub cred: Result<PeerCred, i64>,
     /// The PID `SO_PEERPIDFD` names, or an error.
     pub peer_pidfd: Result<i64, i64>,
@@ -139,7 +146,10 @@ impl Server {
     fn new() -> Self {
         Server {
             socket_error: None,
+            connect_script: VecDeque::new(),
             connect_result: 0,
+            connects: 0,
+            pauses: Vec::new(),
             cred: Ok(PeerCred {
                 pid: 1,
                 uid: 0,
@@ -268,13 +278,13 @@ impl Server {
                     };
                     let message: Vec<u8> = self.inbuf.drain(..len).collect();
                     let call = dbus::decode_call(&message);
-                    self.answer(call);
+                    self.answer(&call);
                 }
             }
         }
     }
 
-    fn answer(&mut self, call: Call) {
+    fn answer(&mut self, call: &Call) {
         assert_eq!(call.destination, b"org.freedesktop.systemd1");
         assert_eq!(
             call.serial as usize,
@@ -294,7 +304,7 @@ impl Server {
         }
         let action = match self.hook.take() {
             Some(mut hook) => {
-                let action = hook(self, &call, index);
+                let action = hook(self, call, index);
                 self.hook = Some(hook);
                 action
             }
@@ -302,7 +312,7 @@ impl Server {
         };
         match action {
             Action::Answer => {
-                let reply = self.reply(&call);
+                let reply = self.reply(call);
                 self.push(&reply);
             }
             Action::Send(messages) => {
@@ -409,6 +419,8 @@ pub(crate) struct World {
     /// Descriptors 0..=2 that are closed.
     pub closed_std: Vec<i32>,
     pub pidfd_open_error: Option<i64>,
+    /// The next this many `getdents64` calls fail with `EINTR`.
+    pub getdents_eintr: usize,
     pub bus: Server,
     fds: BTreeMap<i32, Open>,
 }
@@ -462,6 +474,7 @@ impl World {
             inherited: Vec::new(),
             closed_std: Vec::new(),
             pidfd_open_error: None,
+            getdents_eintr: 0,
             bus,
             fds: BTreeMap::new(),
         }
@@ -569,7 +582,7 @@ impl Host {
         self.w.borrow().fds.keys().copied().collect()
     }
 
-    fn bounded<'a>(&self, v: Option<&'a Vec<u8>>) -> Option<&'a [u8]> {
+    fn bounded(v: Option<&Vec<u8>>) -> Option<&[u8]> {
         let v = v?;
         (v.len() <= MAX_STRING).then_some(v.as_slice())
     }
@@ -579,7 +592,7 @@ impl Host {
     }
 
     pub(crate) fn arg(&self, i: usize) -> Option<&[u8]> {
-        self.bounded(self.argv.get(i))
+        Self::bounded(self.argv.get(i))
     }
 
     pub(crate) fn envc(&self) -> usize {
@@ -590,7 +603,7 @@ impl Host {
         if i >= self.envc() {
             return None;
         }
-        self.bounded(self.envp.get(i))
+        Self::bounded(self.envp.get(i))
     }
 
     pub(crate) fn getpid(&self) -> i64 {
@@ -668,6 +681,10 @@ impl Host {
 
     pub(crate) fn getdents64(&self, fd: i32, buf: &mut [MaybeUninit<u8>]) -> i64 {
         let mut w = self.w.borrow_mut();
+        if w.getdents_eintr > 0 {
+            w.getdents_eintr -= 1;
+            return -EINTR;
+        }
         let Some(Open::Dir { data, pos }) = w.fds.get_mut(&fd) else {
             return -EBADF;
         };
@@ -726,9 +743,14 @@ impl Host {
     pub(crate) fn connect_unix(&self, fd: i32, path: &[u8]) -> i64 {
         let mut w = self.w.borrow_mut();
         assert_eq!(path, b"/run/systemd/private");
-        let result = w.bus.connect_result;
+        w.bus.connects += 1;
+        let result = match w.bus.connect_script.pop_front() {
+            Some(r) => r,
+            None => w.bus.connect_result,
+        };
         match w.fds.get_mut(&fd) {
             Some(Open::Socket { connected }) => {
+                assert!(!*connected, "connect on a connected socket");
                 if result == 0 {
                     *connected = true;
                 }
@@ -839,8 +861,17 @@ impl Host {
     }
 
     pub(crate) fn poll(&self, fd: i32, events: i16, timeout_ns: u64) -> i64 {
-        assert!(self.is_bus(fd));
         assert!(timeout_ns > 0);
+        if fd == -1 {
+            // No descriptor: the kernel waits out the timeout.
+            let mut w = self.w.borrow_mut();
+            w.bus.pauses.push(timeout_ns);
+            if let Some(now) = w.clock {
+                w.clock = Some(now.saturating_add(timeout_ns));
+            }
+            return 0;
+        }
+        assert!(self.is_bus(fd));
         let mut w = self.w.borrow_mut();
         if events == POLLOUT {
             return 1;

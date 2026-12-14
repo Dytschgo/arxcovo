@@ -13,6 +13,7 @@ use crate::Token;
 use crate::refuse::Refuse;
 
 /// A Role 2 fixture with `I`, `L`, `X` and `U`.
+#[allow(clippy::many_single_char_names)] // ADR 0101's names
 fn timeline(i: u64, l: u64, x: u64, u: u64) -> Fixture {
     let mut f = Fixture::role2();
     f.w.bus.unit("InactiveExitTimestampMonotonic", Val::T(i));

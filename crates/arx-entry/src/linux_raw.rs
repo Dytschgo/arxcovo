@@ -1,5 +1,5 @@
 //! Layer B: the raw-syscall [`Host`], the refusal, the role gate object and
-//! the `_arx_entry` trampolines (Linux x86_64 musl only).
+//! the `_arx_entry` trampolines (Linux `x86_64` musl only).
 //!
 //! Every function here sits in `.text.arx_entry` and runs before relocation.
 //! Each syscall wrapper loads its own immediate number into `%eax` in the
@@ -200,6 +200,9 @@ pub(crate) struct LinuxHost {
     envc: usize,
 }
 
+// Every method takes `&self`, as the host interface (`crate::host`) and the
+// offline mock do, even where the raw syscall needs no process state.
+#[allow(clippy::unused_self)]
 impl LinuxHost {
     /// # Safety
     ///
@@ -393,7 +396,11 @@ impl LinuxHost {
     #[unsafe(link_section = ".text.arx_entry")]
     #[inline(never)]
     pub(crate) fn peer_cred(&self, fd: i32) -> Result<PeerCred, i64> {
+        // struct ucred is 12 bytes; the kernel writes only those. Zero both
+        // words first, so reading word 1 never reads uninitialised bytes.
         let mut cred = [const { MaybeUninit::<u64>::uninit() }; 2];
+        put_word(&mut cred, 0, 0);
+        put_word(&mut cred, 1, 0);
         let mut len = [const { MaybeUninit::<u64>::uninit() }; 1];
         put_word(&mut len, 0, 12);
         // SAFETY: `cred` holds a struct ucred and `len` its socklen_t.

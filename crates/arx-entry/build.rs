@@ -1,4 +1,4 @@
-//! Marks the Linux x86_64 musl build. Only there does the entry code run before
+//! Marks the Linux `x86_64` musl build. Only there does the entry code run before
 //! relocation, so only there must every entry function sit in `.text.arx_entry`.
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(arx_entry_text)");

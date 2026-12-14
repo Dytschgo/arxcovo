@@ -1271,24 +1271,55 @@ function assertNoCargoProfileOverride(files, readFile) {
       const code = error?.code ? ` (${error.code})` : '';
       throw new Error(`${path} must be readable to check Cargo profiles${code}`, { cause: error });
     }
-    // ADR 0101 Proof 3 pins the codegen of the pre-relocation entry crate only,
-    // as one whole table followed by a blank line; the daemon and every
-    // runtime dependency keep the stock profiles.
-    const rest = path === '../Cargo.toml' ? text.replaceAll('\r\n', '\n').replace(`${entryProfile}\n`, '\n') : text;
+    // ADR 0101 Proof 3 pins the codegen of the pre-relocation entry crate only;
+    // the daemon and every runtime dependency keep the stock profiles.
+    const rest = path === '../Cargo.toml' ? withoutPinnedEntryProfile(text) : text;
     assert.doesNotMatch(rest, /^\s*\[\s*profile\b/m, `${path} must not override Cargo profiles`);
   }
 }
 
-const entryProfile = '[profile.release.package.arx-entry]\nopt-level = 1\ncodegen-units = 1\n';
+const entryProfileHeader = '[profile.release.package.arx-entry]';
+const entryProfileKeys = ['opt-level = 1', 'codegen-units = 1'];
+const entryProfile = `${entryProfileHeader}\n${entryProfileKeys.join('\n')}\n`;
+
+// Removes the one pinned arx-entry table after checking all of it: every line
+// from its header to the next table header or EOF. Only blank lines and `#`
+// comment lines may sit between the two pinned keys and the next table.
+function withoutPinnedEntryProfile(text) {
+  const lines = text.replaceAll('\r\n', '\n').split('\n');
+  const headers = lines.flatMap((line, index) => (line.trim() === entryProfileHeader ? [index] : []));
+  if (headers.length === 0) return lines.join('\n');
+  assert.equal(headers.length, 1, `${entryProfileHeader} must appear once`);
+  const [start] = headers;
+  let end = start + 1;
+  while (end < lines.length && !lines[end].trimStart().startsWith('[')) end += 1;
+  const body = lines.slice(start + 1, end).filter(line => line.trim() !== '' && !line.trimStart().startsWith('#'));
+  assert.deepEqual(body, entryProfileKeys, `${entryProfileHeader} must hold exactly ${entryProfileKeys.join(', ')}`);
+  return [...lines.slice(0, start), ...lines.slice(end)].join('\n');
+}
 
 test('Cargo profile policy admits only the exact pinned arx-entry release profile', () => {
   const files = [{ path: '../Cargo.toml', required: true }];
   const manifest = `[workspace]\nresolver = "3"\n\n${entryProfile}\n[patch.crates-io]\n`;
-  assertNoCargoProfileOverride(files, () => manifest);
+  for (const accepted of [
+    manifest,
+    manifest.replaceAll('\n', '\r\n'),
+    manifest.replace('codegen-units = 1\n', 'codegen-units = 1\n\n# pinned by ADR 0101\n\n'),
+    `[workspace]\nresolver = "3"\n\n${entryProfile}`,
+  ]) {
+    assertNoCargoProfileOverride(files, () => accepted);
+  }
   assert.ok(readFileSync(new URL('../Cargo.toml', import.meta.url), 'utf8').replaceAll('\r\n', '\n').includes(entryProfile));
   for (const mutated of [
     manifest.replace('opt-level = 1', 'opt-level = 2'),
     manifest.replace('codegen-units = 1\n', 'codegen-units = 1\ndebug = true\n'),
+    // A key after a blank line still belongs to the arx-entry table.
+    manifest.replace('codegen-units = 1\n', 'codegen-units = 1\n\n\ndebug = true\n'),
+    manifest.replace('codegen-units = 1\n', 'codegen-units = 1\n# pinned\n\nstrip = false\n'),
+    manifest.replace('[patch.crates-io]\n', '') + 'debug = true\n',
+    manifest.replace('codegen-units = 1\n', 'codegen-units = 1\nopt-level = 1\n'),
+    manifest.replace('opt-level = 1\ncodegen-units = 1\n', 'codegen-units = 1\n'),
+    manifest.replace('opt-level = 1', 'opt-level = 1 # x'),
     manifest.replace('package.arx-entry', 'package.arxd'),
     manifest + entryProfile,
     manifest + '[profile.release]\nlto = true\n',
