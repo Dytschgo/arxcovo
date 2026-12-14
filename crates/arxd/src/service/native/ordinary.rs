@@ -2,9 +2,9 @@
 //! first, so a kill cannot strand a public name without an inode witness.
 //! Only the manager's post-stop process retires this witness.
 //!
-//! Both ends also keep the activation-bound post-stop receipts (ADR 0101):
-//! `service run` records `activation.open` before its first cleanable effect,
-//! and the post-stop records `activation.done` as its last step.
+//! Both ends also keep the activation-bound post-stop receipt (ADR 0101):
+//! `service run` publishes it `open` before its first cleanable effect, and
+//! the post-stop completes it `done` as its last step.
 #![forbid(unsafe_code)]
 
 use super::{Layout, Observed, Policy, checked, endpoint_guard};
@@ -66,7 +66,7 @@ fn activation(parent: &File, name: &str) -> Result<Option<File>> {
     Ok(Some(dir))
 }
 
-/// The held private state root that keeps the post-stop receipts.
+/// The held private state root that keeps the post-stop receipt.
 fn state_root(layout: &Layout) -> Result<Observed> {
     Ok(checked(
         layout.state(),
@@ -240,7 +240,7 @@ pub(in crate::service) struct StopFixture {
     pub(in crate::service) invocation: String,
     pub(in crate::service) inventory: Vec<u8>,
     pub(in crate::service) profile: bootstrap::LiveProfile,
-    /// The private state root holding the post-stop receipts.
+    /// The private state root holding the post-stop receipt.
     pub(in crate::service) state: File,
     pub(in crate::service) boot: [u8; 16],
     pub(in crate::service) generation: [u8; 32],

@@ -80,11 +80,19 @@ pub enum Operation {
     /// Linux only, right after the stop's [`Expect::Unloaded`] and before any
     /// removal: prove that this generation's pinned post-stop completed for
     /// the activation being stopped (ADR 0101 upgrade step 2). The manager
-    /// must report `ActiveState=inactive` and `Result=success`, the
-    /// activation receipt pair must match the running binary's generation and
-    /// any remaining manager invocation, and the runtime directory must hold
-    /// no activation residue. Missing, lost or ambiguous evidence refuses.
+    /// must report `ActiveState=inactive` and `Result=success`, every
+    /// manager observation of the plan must have reported `Result=success`,
+    /// the `done` receipt must match the running binary's generation and
+    /// every invocation the plan observed, and the runtime directory must
+    /// hold no activation residue. Missing, lost or ambiguous evidence
+    /// refuses.
     PostStopSettled,
+    /// Linux uninstall only, last: after the proof, both removals and the
+    /// reload, retire the receipt the proof accepted with one unlink and a
+    /// directory flush. The incoming generation then starts from no receipt
+    /// and can be uninstalled before its first start (ADR 0014
+    /// install → uninstall). A receipt changed since the proof refuses.
+    RetirePostStop,
     StartPreflight,
     ProvisionState,
     Verify {
@@ -366,6 +374,7 @@ fn unix_plan(l: &Layout, action: Action) -> Result<Plan, Error> {
                         expected: DROPIN,
                     });
                     operations.push(reload());
+                    operations.push(Operation::RetirePostStop);
                 }
             }
         }
@@ -761,6 +770,7 @@ mod tests {
                             expected: DROPIN,
                         });
                         expected.push(reload());
+                        expected.push(Operation::RetirePostStop);
                     }
                 }
             }
@@ -835,9 +845,14 @@ mod tests {
                     .filter(|(_, op)| **op == Operation::PostStopSettled)
                     .map(|(i, _)| i)
                     .collect();
+                let retirements = ops
+                    .iter()
+                    .filter(|op| **op == Operation::RetirePostStop)
+                    .count();
                 let stop = matches!(action, Action::Stop | Action::Uninstall);
                 if os != Platform::Linux || !stop {
                     assert!(proofs.is_empty());
+                    assert_eq!(retirements, 0);
                     continue;
                 }
                 assert_eq!(proofs.len(), 1);
@@ -853,8 +868,14 @@ mod tests {
                             .iter()
                             .any(|op| matches!(op, Operation::RemoveConstant { .. }))
                     );
+                    // Retirement is the last step, after every removal and
+                    // the reload that unloads the removed unit.
+                    assert_eq!(retirements, 1);
+                    assert!(ops[ops.len() - 1] == Operation::RetirePostStop);
+                    assert!(ops[ops.len() - 2] == reload());
                 } else {
                     assert_eq!(proof, ops.len() - 1);
+                    assert_eq!(retirements, 0);
                 }
             }
         }

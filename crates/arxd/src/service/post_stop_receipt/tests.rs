@@ -13,12 +13,11 @@ fn activation(invocation: [u8; 16]) -> Activation {
     }
 }
 
-fn observed<'a>(open: Option<&'a [u8]>, done: Option<&'a [u8]>) -> Observation<'a> {
+fn observed(receipt: Option<&[u8]>) -> Observation<'_> {
     Observation {
         settled: true,
         manager_invocation: None,
-        open,
-        done,
+        receipt,
         generation: OUTGOING,
         runtime_clean: true,
     }
@@ -27,15 +26,25 @@ fn observed<'a>(open: Option<&'a [u8]>, done: Option<&'a [u8]>) -> Observation<'
 #[test]
 fn post_stop_receipt_encoding_is_canonical_and_bounded() {
     let a = activation(INVOCATION);
-    let bytes = a.encode();
-    assert_eq!(bytes.len(), 164);
+    let bytes = a.done();
+    assert_eq!(bytes.len(), 175);
     assert!(bytes.len() <= RECEIPT_MAX);
-    assert_eq!(Activation::parse(&bytes), Some(a));
+    assert_eq!(
+        Receipt::parse(&bytes),
+        Some(Receipt {
+            phase: Phase::Done,
+            activation: a
+        })
+    );
+    assert_eq!(
+        Receipt::parse(&a.open()).map(|r| r.phase),
+        Some(Phase::Open)
+    );
     let text = String::from_utf8(bytes.clone()).unwrap();
     assert_eq!(
         text,
         format!(
-            "v1\nboot_id={}\ninvocation={}\ngeneration={}\n",
+            "v1\nphase=done\nboot_id={}\ninvocation={}\ngeneration={}\n",
             "1b".repeat(16),
             "2c".repeat(16),
             "3d".repeat(32)
@@ -57,9 +66,15 @@ fn post_stop_receipt_encoding_is_canonical_and_bounded() {
         text.replacen("2c", "", 1),
         text.replacen("3d", "3d3d", 1),
         zero_invocation,
+        // Unknown, missing or misplaced phases.
+        text.replace("phase=done", "phase=closed"),
+        text.replace("phase=done", "phase=Done"),
+        text.replace("phase=done\n", ""),
+        text.replace("phase=done\n", "")
+            .replacen("generation=", "phase=done\ngeneration=", 1),
         // Fields out of order.
         format!(
-            "v1\ninvocation={}\nboot_id={}\ngeneration={}\n",
+            "v1\nphase=done\ninvocation={}\nboot_id={}\ngeneration={}\n",
             "2c".repeat(16),
             "1b".repeat(16),
             "3d".repeat(32)
@@ -75,12 +90,12 @@ fn post_stop_receipt_encoding_is_canonical_and_bounded() {
     ];
     variants.push(String::new());
     for variant in variants {
-        assert_eq!(Activation::parse(variant.as_bytes()), None, "{variant:?}");
+        assert_eq!(Receipt::parse(variant.as_bytes()), None, "{variant:?}");
     }
-    assert_eq!(Activation::parse(&[0xff; 164]), None);
+    assert_eq!(Receipt::parse(&[0xff; 175]), None);
     let mut oversized = bytes.clone();
     oversized.resize(RECEIPT_MAX + 1, b'\n');
-    assert_eq!(Activation::parse(&oversized), None);
+    assert_eq!(Receipt::parse(&oversized), None);
 }
 
 #[test]
@@ -108,20 +123,22 @@ fn post_stop_ids_and_kernel_boot_id_are_strict() {
 }
 
 #[test]
-fn post_stop_completed_pair_of_the_outgoing_generation_passes() {
-    let open = activation(INVOCATION).encode();
+fn post_stop_completed_receipt_of_the_outgoing_generation_passes() {
+    let open = activation(INVOCATION).open();
     let done = completion(&open, &activation(INVOCATION)).unwrap();
-    assert_eq!(done, open);
-    let mut o = observed(Some(&open), Some(&done));
+    assert_eq!(done, activation(INVOCATION).done());
+    let mut o = observed(Some(&done));
     assert_eq!(verify(&o), Ok(Settled::Completed(activation(INVOCATION))));
-    // The manager may still hold the unit with the same invocation.
+    // The operation may have observed the same invocation.
     o.manager_invocation = Some(INVOCATION);
     assert_eq!(verify(&o), Ok(Settled::Completed(activation(INVOCATION))));
+    // A repeated post-stop of the same activation keeps the done bytes.
+    assert_eq!(completion(&done, &activation(INVOCATION)).unwrap(), done);
 }
 
 #[test]
 fn post_stop_never_activated_requires_no_invocation_and_a_clean_runtime() {
-    let clean = observed(None, None);
+    let clean = observed(None);
     assert_eq!(verify(&clean), Ok(Settled::NeverActivated));
     let mut o = clean;
     o.manager_invocation = Some(INVOCATION);
@@ -139,70 +156,101 @@ fn post_stop_never_activated_requires_no_invocation_and_a_clean_runtime() {
 /// while the activation-bound completion evidence is missing or stale.
 #[test]
 fn post_stop_reset_or_reloaded_unit_without_matching_done_refuses() {
-    let previous = activation([0x11; 16]).encode();
-    let current = activation([0x22; 16]).encode();
-    // Interrupted between open and done: done missing.
+    let current = activation([0x22; 16]);
+    // Interrupted between open and done: the receipt is still open.
     assert_eq!(
-        verify(&observed(Some(&current), None)),
-        Err(Refusal::IncompletePair)
+        verify(&observed(Some(&current.open()))),
+        Err(Refusal::Incomplete)
     );
-    // Stale done of the previous invocation beside a newer open.
+    // An older activation's done while the operation observed the newer one.
+    let older = activation([0x11; 16]).done();
+    let mut o = observed(Some(&older));
+    o.manager_invocation = Some([0x22; 16]);
+    assert_eq!(verify(&o), Err(Refusal::Invocation));
+    // ... and with no receipt at all.
+    let mut o = observed(None);
+    o.manager_invocation = Some([0x22; 16]);
+    assert_eq!(verify(&o), Err(Refusal::MissingEvidence));
+    // A clean re-run of the same generation completes the receipt.
+    let done = completion(&current.open(), &current).unwrap();
+    assert!(verify(&observed(Some(&done))).is_ok());
+}
+
+/// A receipt of an earlier host boot. An `open` one never proves, even when
+/// the manager lost every invocation; a `done` one proves its own completed
+/// activation; and a post-stop never completes another boot's activation.
+#[test]
+fn post_stop_prior_boot_receipts() {
+    let prior = Activation {
+        boot: [0x6a; 16],
+        ..activation(INVOCATION)
+    };
+    let stale = prior.open();
+    let o = observed(Some(&stale));
+    assert_eq!(o.manager_invocation, None);
+    assert_eq!(verify(&o), Err(Refusal::Incomplete));
+    let mut o = observed(Some(&stale));
+    o.manager_invocation = Some([0x5f; 16]);
+    assert_eq!(verify(&o), Err(Refusal::Incomplete));
+    let done = prior.done();
     assert_eq!(
-        verify(&observed(Some(&current), Some(&previous))),
-        Err(Refusal::Mismatch)
+        verify(&observed(Some(&done))),
+        Ok(Settled::Completed(prior))
     );
-    // A done without its open (open lost).
     assert_eq!(
-        verify(&observed(None, Some(&previous))),
-        Err(Refusal::IncompletePair)
+        completion(&stale, &activation(INVOCATION)),
+        Err(Refusal::Boot)
     );
-    // A clean re-run of the same generation repairs the pair.
-    let done = completion(&current, &activation([0x22; 16])).unwrap();
-    assert!(verify(&observed(Some(&current), Some(&done))).is_ok());
+    assert_eq!(
+        completion(&done, &activation(INVOCATION)),
+        Err(Refusal::Boot)
+    );
 }
 
 #[test]
-fn post_stop_failed_or_unsuccessful_unit_refuses_even_with_receipts() {
-    let open = activation(INVOCATION).encode();
-    let mut o = observed(Some(&open), Some(&open));
+fn post_stop_failed_or_unsuccessful_unit_refuses_even_with_a_done_receipt() {
+    let done = activation(INVOCATION).done();
+    let mut o = observed(Some(&done));
     o.settled = false;
     assert_eq!(verify(&o), Err(Refusal::Unsettled));
 }
 
 #[test]
 fn post_stop_incoming_generation_and_newer_invocation_refuse() {
-    let open = activation(INVOCATION).encode();
-    let mut o = observed(Some(&open), Some(&open));
+    let done = activation(INVOCATION).done();
+    let mut o = observed(Some(&done));
     o.generation = INCOMING;
     assert_eq!(verify(&o), Err(Refusal::Generation));
-    let mut o = observed(Some(&open), Some(&open));
+    let mut o = observed(Some(&done));
     o.manager_invocation = Some([0x5f; 16]);
     assert_eq!(verify(&o), Err(Refusal::Invocation));
-    let mut o = observed(Some(&open), Some(&open));
+    let mut o = observed(Some(&done));
     o.runtime_clean = false;
     assert_eq!(verify(&o), Err(Refusal::RuntimeResidue));
 }
 
 #[test]
 fn post_stop_malformed_receipts_refuse() {
-    let open = activation(INVOCATION).encode();
-    let mut bad = open.clone();
+    let mut bad = activation(INVOCATION).done();
     bad.push(b'\n');
-    for (a, b) in [
-        (bad.as_slice(), open.as_slice()),
-        (open.as_slice(), bad.as_slice()),
-        (b"".as_slice(), open.as_slice()),
-        (open.as_slice(), b"v1\n".as_slice()),
-    ] {
-        assert_eq!(verify(&observed(Some(a), Some(b))), Err(Refusal::Malformed));
+    for receipt in [bad.as_slice(), b"", b"v1\n"] {
+        assert_eq!(
+            verify(&observed(Some(receipt))),
+            Err(Refusal::Malformed),
+            "{receipt:?}"
+        );
+        assert_eq!(
+            completion(receipt, &activation(INVOCATION)),
+            Err(Refusal::Malformed)
+        );
     }
 }
 
 #[test]
 fn post_stop_completion_binds_its_own_activation() {
-    let open = activation(INVOCATION).encode();
+    let open = activation(INVOCATION).open();
     let own = activation(INVOCATION);
-    assert_eq!(completion(&open, &own).unwrap(), open);
+    assert_eq!(completion(&open, &own).unwrap(), own.done());
     for (own, refusal) in [
         (
             Activation {
@@ -228,7 +276,6 @@ fn post_stop_completion_binds_its_own_activation() {
     ] {
         assert_eq!(completion(&open, &own), Err(refusal));
     }
-    assert_eq!(completion(b"v1\n", &own), Err(Refusal::Malformed));
 }
 
 #[test]
@@ -255,11 +302,13 @@ fn post_stop_runtime_residue_names() {
 
 #[cfg(target_os = "linux")]
 mod linux_files {
-    use super::super::linux::{complete_in, open_in, read, write};
+    use super::super::linux::{
+        complete_in, complete_with, current_boot, open_in, read, running_generation, write,
+    };
     use super::*;
     use std::{
         fs::File,
-        os::unix::fs::{PermissionsExt, symlink},
+        os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     };
 
     fn state() -> (tempfile::TempDir, File) {
@@ -269,37 +318,54 @@ mod linux_files {
         (dir, handle)
     }
 
+    fn names(dir: &tempfile::TempDir) -> Vec<std::ffi::OsString> {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect()
+    }
+
+    /// The outgoing owner's proof after a reset unit: settled, no invocation.
+    fn reset_proof(handle: &File) -> Result<Settled, Refusal> {
+        verify(&observed(read(handle, RECEIPT).unwrap().as_deref()))
+    }
+
     #[test]
-    fn post_stop_receipts_are_atomic_private_and_read_back() {
+    fn post_stop_receipt_is_atomic_private_and_read_back() {
         let (dir, handle) = state();
-        assert_eq!(read(&handle, OPEN).unwrap(), None);
+        assert_eq!(read(&handle, RECEIPT).unwrap(), None);
         open_in(&handle, &activation(INVOCATION)).unwrap();
-        let path = dir.path().join(OPEN);
+        let path = dir.path().join(RECEIPT);
         let meta = std::fs::symlink_metadata(&path).unwrap();
         assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
         assert_eq!(
-            read(&handle, OPEN).unwrap(),
-            Some(activation(INVOCATION).encode())
+            read(&handle, RECEIPT).unwrap(),
+            Some(activation(INVOCATION).open())
         );
         // No temp names remain beside the receipt.
-        let names: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names, [OPEN]);
+        assert_eq!(names(&dir), [RECEIPT]);
         complete_in(&handle, &activation(INVOCATION)).unwrap();
-        assert_eq!(read(&handle, DONE).unwrap(), read(&handle, OPEN).unwrap());
-        // A clean re-run of the same generation rewrites both atomically.
+        assert_eq!(
+            read(&handle, RECEIPT).unwrap(),
+            Some(activation(INVOCATION).done())
+        );
+        assert_eq!(names(&dir), [RECEIPT]);
+        // A clean re-run of the same generation reopens and completes.
         open_in(&handle, &activation([0x77; 16])).unwrap();
-        assert_ne!(read(&handle, DONE).unwrap(), read(&handle, OPEN).unwrap());
+        assert_eq!(reset_proof(&handle), Err(Refusal::Incomplete));
         complete_in(&handle, &activation([0x77; 16])).unwrap();
-        assert_eq!(read(&handle, DONE).unwrap(), read(&handle, OPEN).unwrap());
+        assert_eq!(
+            reset_proof(&handle),
+            Ok(Settled::Completed(activation([0x77; 16])))
+        );
+        assert_eq!(names(&dir), [RECEIPT]);
     }
 
     #[test]
     fn post_stop_completion_refuses_foreign_or_missing_open_and_writes_nothing() {
-        let (dir, handle) = state();
+        let (_dir, handle) = state();
         assert!(complete_in(&handle, &activation(INVOCATION)).is_err());
+        assert_eq!(read(&handle, RECEIPT).unwrap(), None);
         open_in(&handle, &activation(INVOCATION)).unwrap();
         for own in [
             activation([0x5f; 16]),
@@ -313,14 +379,55 @@ mod linux_files {
             },
         ] {
             assert!(complete_in(&handle, &own).is_err());
-            assert!(!dir.path().join(DONE).exists());
+            assert_eq!(
+                read(&handle, RECEIPT).unwrap(),
+                Some(activation(INVOCATION).open())
+            );
+        }
+    }
+
+    /// ADR 0101: a failed or interrupted completion never leaves acceptable
+    /// proof. A readback fault stops before the commit rename; a flush fault
+    /// after it restores the open receipt. The reset owner proof refuses in
+    /// both cases and passes only after a clean retry.
+    #[test]
+    fn post_stop_completion_faults_leave_no_acceptable_proof() {
+        fn at_readback(step: Step) -> std::io::Result<()> {
+            if step == Step::Readback {
+                Err(std::io::Error::other("injected readback"))
+            } else {
+                Ok(())
+            }
+        }
+        fn at_flush(step: Step) -> std::io::Result<()> {
+            if step == Step::Flush {
+                Err(std::io::Error::other("injected flush"))
+            } else {
+                Ok(())
+            }
+        }
+        for fault in [
+            Some(at_readback as fn(Step) -> std::io::Result<()>),
+            Some(at_flush),
+        ] {
+            let (dir, handle) = state();
+            let own = activation(INVOCATION);
+            open_in(&handle, &own).unwrap();
+            assert_eq!(reset_proof(&handle), Err(Refusal::Incomplete));
+            assert!(complete_with(&handle, &own, fault).is_err());
+            assert_eq!(read(&handle, RECEIPT).unwrap(), Some(own.open()));
+            assert_eq!(reset_proof(&handle), Err(Refusal::Incomplete));
+            assert_eq!(names(&dir), [RECEIPT]);
+            complete_in(&handle, &own).unwrap();
+            assert_eq!(reset_proof(&handle), Ok(Settled::Completed(own)));
+            assert_eq!(names(&dir), [RECEIPT]);
         }
     }
 
     #[test]
     fn post_stop_receipt_reader_refuses_unsafe_objects() {
         type Setup = fn(&std::path::Path, &[u8]);
-        let bytes = activation(INVOCATION).encode();
+        let bytes = activation(INVOCATION).open();
         let cases: [(&str, Setup); 7] = [
             ("symlink", |dir, bytes| {
                 std::fs::write(dir.join("target"), bytes).unwrap();
@@ -329,34 +436,34 @@ mod linux_files {
                     std::fs::Permissions::from_mode(0o600),
                 )
                 .unwrap();
-                symlink("target", dir.join(OPEN)).unwrap();
+                symlink("target", dir.join(RECEIPT)).unwrap();
             }),
             ("dangling", |dir, _| {
-                symlink("missing", dir.join(OPEN)).unwrap();
+                symlink("missing", dir.join(RECEIPT)).unwrap();
             }),
             ("hardlink", |dir, bytes| {
-                let path = dir.join(OPEN);
+                let path = dir.join(RECEIPT);
                 std::fs::write(&path, bytes).unwrap();
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
                 std::fs::hard_link(&path, dir.join("alias")).unwrap();
             }),
             ("oversize", |dir, _| {
-                let path = dir.join(OPEN);
+                let path = dir.join(RECEIPT);
                 std::fs::write(&path, vec![b'x'; RECEIPT_MAX + 1]).unwrap();
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
             }),
             ("mode", |dir, bytes| {
-                let path = dir.join(OPEN);
+                let path = dir.join(RECEIPT);
                 std::fs::write(&path, bytes).unwrap();
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             }),
             ("directory", |dir, _| {
-                std::fs::create_dir(dir.join(OPEN)).unwrap();
+                std::fs::create_dir(dir.join(RECEIPT)).unwrap();
             }),
             ("fifo", |dir, _| {
                 rustix::fs::mknodat(
                     rustix::fs::CWD,
-                    dir.join(OPEN),
+                    dir.join(RECEIPT),
                     rustix::fs::FileType::Fifo,
                     rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
                     0,
@@ -367,23 +474,44 @@ mod linux_files {
         for (label, setup) in cases {
             let (dir, handle) = state();
             setup(dir.path(), &bytes);
-            assert!(read(&handle, OPEN).is_err(), "{label}");
+            let before = std::fs::symlink_metadata(dir.path().join(RECEIPT)).unwrap();
+            assert!(read(&handle, RECEIPT).is_err(), "{label}");
             assert!(
                 complete_in(&handle, &activation(INVOCATION)).is_err(),
                 "{label}"
             );
-            assert!(!dir.path().join(DONE).exists(), "{label}");
+            let after = std::fs::symlink_metadata(dir.path().join(RECEIPT)).unwrap();
+            assert_eq!(
+                (before.ino(), before.len()),
+                (after.ino(), after.len()),
+                "{label}"
+            );
         }
     }
 
     #[test]
     fn post_stop_writer_refuses_oversize_and_keeps_the_previous_receipt() {
-        let (_dir, handle) = state();
+        let (dir, handle) = state();
         open_in(&handle, &activation(INVOCATION)).unwrap();
-        assert!(write(&handle, OPEN, &[b'x'; RECEIPT_MAX + 1]).is_err());
+        assert!(write(&handle, &[b'x'; RECEIPT_MAX + 1]).is_err());
         assert_eq!(
-            read(&handle, OPEN).unwrap(),
-            Some(activation(INVOCATION).encode())
+            read(&handle, RECEIPT).unwrap(),
+            Some(activation(INVOCATION).open())
         );
+        assert_eq!(names(&dir), [RECEIPT]);
+    }
+
+    #[test]
+    fn post_stop_procfs_boot_and_generation_match_independent_reads() {
+        let text = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        assert_eq!(current_boot().unwrap(), boot_id(&text).unwrap());
+        let image = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        if image.len() as u64 <= super::super::IMAGE_MAX {
+            use sha2::{Digest, Sha256};
+            let expected: [u8; 32] = Sha256::digest(&image).into();
+            assert_eq!(running_generation().unwrap(), expected);
+        } else {
+            assert!(running_generation().is_err());
+        }
     }
 }

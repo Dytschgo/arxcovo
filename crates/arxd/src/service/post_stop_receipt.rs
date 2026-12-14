@@ -5,31 +5,36 @@
 //! memory. Unit garbage collection, `reset-failed` or a reload can turn an
 //! unfinished post-stop into a superficially good `inactive`/`success` pair.
 //! Those manager properties are necessary, never sufficient, so the service
-//! keeps its own evidence in the persistent state root:
+//! keeps its own evidence: one receipt in the persistent state root, whose
+//! every transition is a single atomic rename or unlink.
 //!
-//! - `service run` writes `activation.open` after its entry and bootstrap
+//! - `service run` publishes an `open` receipt after its entry and bootstrap
 //!   checks and before its first cleanable effect. A failed write refuses
 //!   startup, and a start refused earlier had no cleanable effect, so the
-//!   previous pair stays intact.
-//! - The pinned `ExecStopPost` (`service stop-cleanup`) writes the
-//!   byte-identical `activation.done` only as its last step, after cleanup and
-//!   every profile check succeeded, and only when `activation.open` names its
-//!   own boot, manager invocation and generation.
+//!   previous receipt stays intact.
+//! - The pinned `ExecStopPost` (`service stop-cleanup`) replaces it with the
+//!   `done` receipt of the same activation only as its last step, after
+//!   cleanup and every profile check succeeded, and only when the receipt
+//!   names its own boot, manager invocation and generation. That rename is
+//!   the commit point: every check precedes it, and a failed directory flush
+//!   after it restores the `open` receipt before the error returns.
 //! - The outgoing owner's `service stop` and `service uninstall` accept a
-//!   settled unit only with a matching pair bound to their own generation, or
-//!   with no pair and no manager invocation at all (never activated).
+//!   settled unit only with a `done` receipt bound to their own generation
+//!   and to every manager invocation the operation observed, or with no
+//!   receipt and no observed invocation at all (never activated).
+//! - The outgoing owner's `service uninstall`, after its proof, removals and
+//!   reload, retires the proven receipt with one unlink, so the incoming
+//!   generation starts from no receipt and can be uninstalled before its
+//!   first start (ADR 0014 install → uninstall).
 //!
 //! The `generation` is the SHA-256 of the running executable, so an incoming
 //! binary can never vouch for the outgoing generation's post-stop.
 #![forbid(unsafe_code)]
 
-/// Written by `service run` before its first cleanable effect.
+/// The single activation receipt in the state root.
 #[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) const OPEN: &str = "activation.open";
-/// Written by `service stop-cleanup` as its last step.
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) const DONE: &str = "activation.done";
-/// Upper bound of either receipt; the canonical encoding is 164 bytes.
+pub(crate) const RECEIPT: &str = "activation.receipt";
+/// Upper bound of the receipt; the canonical encoding is 175 bytes.
 pub(crate) const RECEIPT_MAX: usize = 256;
 /// Upper bound of the hashed executable image.
 #[cfg(target_os = "linux")]
@@ -43,14 +48,54 @@ pub(crate) struct Activation {
     pub(crate) generation: [u8; 32],
 }
 
+/// How far an activation got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// `service run` passed its entry checks; cleanup is owed.
+    Open,
+    /// The pinned post-stop of this activation completed.
+    Done,
+}
+
+/// The canonical receipt: a phase and the activation it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Receipt {
+    pub(crate) phase: Phase,
+    pub(crate) activation: Activation,
+}
+
 impl Activation {
+    /// The receipt `service run` publishes.
+    pub(crate) fn open(self) -> Vec<u8> {
+        Receipt {
+            phase: Phase::Open,
+            activation: self,
+        }
+        .encode()
+    }
+
+    /// The receipt a completed post-stop publishes.
+    pub(crate) fn done(self) -> Vec<u8> {
+        Receipt {
+            phase: Phase::Done,
+            activation: self,
+        }
+        .encode()
+    }
+}
+
+impl Receipt {
     /// The only accepted receipt encoding.
     pub(crate) fn encode(&self) -> Vec<u8> {
         format!(
-            "v1\nboot_id={}\ninvocation={}\ngeneration={}\n",
-            hex::encode(self.boot),
-            hex::encode(self.invocation),
-            hex::encode(self.generation),
+            "v1\nphase={}\nboot_id={}\ninvocation={}\ngeneration={}\n",
+            match self.phase {
+                Phase::Open => "open",
+                Phase::Done => "done",
+            },
+            hex::encode(self.activation.boot),
+            hex::encode(self.activation.invocation),
+            hex::encode(self.activation.generation),
         )
         .into_bytes()
     }
@@ -62,6 +107,7 @@ impl Activation {
             return None;
         }
         let rest = std::str::from_utf8(bytes).ok()?.strip_prefix("v1\n")?;
+        let (phase, rest) = field(rest, "phase=")?;
         let (boot, rest) = field(rest, "boot_id=")?;
         let (invocation, rest) = field(rest, "invocation=")?;
         let (generation, rest) = field(rest, "generation=")?;
@@ -69,9 +115,16 @@ impl Activation {
             return None;
         }
         let parsed = Self {
-            boot: id(boot)?,
-            invocation: id(invocation)?,
-            generation: id(generation)?,
+            phase: match phase {
+                "open" => Phase::Open,
+                "done" => Phase::Done,
+                _ => return None,
+            },
+            activation: Activation {
+                boot: id(boot)?,
+                invocation: id(invocation)?,
+                generation: id(generation)?,
+            },
         };
         (parsed.encode() == bytes).then_some(parsed)
     }
@@ -117,14 +170,12 @@ pub(crate) enum Refusal {
     Unsettled,
     /// The runtime directory still holds an activation directory or the socket.
     RuntimeResidue,
-    /// The manager reports an invocation, but neither receipt exists.
+    /// The operation observed an invocation, but no receipt exists.
     MissingEvidence,
-    /// Exactly one receipt exists.
-    IncompletePair,
-    /// A receipt is not canonical.
+    /// The receipt is `open`: the post-stop did not complete.
+    Incomplete,
+    /// The receipt is not canonical.
     Malformed,
-    /// `activation.done` does not repeat `activation.open` byte for byte.
-    Mismatch,
     /// The receipt belongs to another generation.
     Generation,
     /// The receipt belongs to another manager invocation.
@@ -139,9 +190,8 @@ impl std::fmt::Display for Refusal {
             Self::Unsettled => "post-stop unsettled",
             Self::RuntimeResidue => "post-stop runtime residue",
             Self::MissingEvidence => "post-stop evidence missing",
-            Self::IncompletePair => "post-stop receipt pair incomplete",
+            Self::Incomplete => "post-stop incomplete",
             Self::Malformed => "post-stop receipt malformed",
-            Self::Mismatch => "post-stop receipt mismatch",
             Self::Generation => "post-stop receipt generation",
             Self::Invocation => "post-stop receipt invocation",
             Self::Boot => "post-stop receipt boot",
@@ -156,10 +206,10 @@ impl std::error::Error for Refusal {}
 pub(crate) struct Observation<'a> {
     /// `ActiveState=inactive` together with `Result=success`.
     pub(crate) settled: bool,
-    /// The manager's non-empty `InvocationID`, if any.
+    /// The one non-empty `InvocationID` the operation observed, if any. It
+    /// survives a later reset that empties the manager's own field.
     pub(crate) manager_invocation: Option<[u8; 16]>,
-    pub(crate) open: Option<&'a [u8]>,
-    pub(crate) done: Option<&'a [u8]>,
+    pub(crate) receipt: Option<&'a [u8]>,
     /// The running (outgoing) binary's generation.
     pub(crate) generation: [u8; 32],
     /// No `.arxd-*` entry and no `arxd.sock` in the runtime directory.
@@ -168,13 +218,13 @@ pub(crate) struct Observation<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Settled {
-    /// No receipt and no manager invocation since load or boot.
+    /// No receipt and no manager invocation observed.
     NeverActivated,
     /// The pinned post-stop of this activation completed.
     Completed(Activation),
 }
 
-/// All five post-stop invariants, failing closed on any ambiguity.
+/// All post-stop invariants, failing closed on any ambiguity.
 pub(crate) fn verify(o: &Observation<'_>) -> Result<Settled, Refusal> {
     if !o.settled {
         return Err(Refusal::Unsettled);
@@ -182,32 +232,34 @@ pub(crate) fn verify(o: &Observation<'_>) -> Result<Settled, Refusal> {
     if !o.runtime_clean {
         return Err(Refusal::RuntimeResidue);
     }
-    match (o.open, o.done) {
-        (None, None) if o.manager_invocation.is_none() => Ok(Settled::NeverActivated),
-        (None, None) => Err(Refusal::MissingEvidence),
-        (Some(open), Some(done)) => {
-            let opened = Activation::parse(open).ok_or(Refusal::Malformed)?;
-            Activation::parse(done).ok_or(Refusal::Malformed)?;
-            if open != done {
-                return Err(Refusal::Mismatch);
-            }
-            if opened.generation != o.generation {
-                return Err(Refusal::Generation);
-            }
-            if o.manager_invocation
-                .is_some_and(|current| current != opened.invocation)
-            {
-                return Err(Refusal::Invocation);
-            }
-            Ok(Settled::Completed(opened))
-        }
-        _ => Err(Refusal::IncompletePair),
+    let Some(bytes) = o.receipt else {
+        return match o.manager_invocation {
+            None => Ok(Settled::NeverActivated),
+            Some(_) => Err(Refusal::MissingEvidence),
+        };
+    };
+    let receipt = Receipt::parse(bytes).ok_or(Refusal::Malformed)?;
+    if receipt.phase != Phase::Done {
+        return Err(Refusal::Incomplete);
     }
+    let done = receipt.activation;
+    if done.generation != o.generation {
+        return Err(Refusal::Generation);
+    }
+    if o.manager_invocation
+        .is_some_and(|current| current != done.invocation)
+    {
+        return Err(Refusal::Invocation);
+    }
+    Ok(Settled::Completed(done))
 }
 
-/// The `activation.done` bytes for `own`, or why `open` cannot vouch for it.
-pub(crate) fn completion(open: &[u8], own: &Activation) -> Result<Vec<u8>, Refusal> {
-    let opened = Activation::parse(open).ok_or(Refusal::Malformed)?;
+/// The `done` receipt for `own`, or why the current receipt cannot vouch for
+/// it. A repeated post-stop of the same activation keeps the same bytes.
+pub(crate) fn completion(current: &[u8], own: &Activation) -> Result<Vec<u8>, Refusal> {
+    let opened = Receipt::parse(current)
+        .ok_or(Refusal::Malformed)?
+        .activation;
     if opened.generation != own.generation {
         return Err(Refusal::Generation);
     }
@@ -217,13 +269,34 @@ pub(crate) fn completion(open: &[u8], own: &Activation) -> Result<Vec<u8>, Refus
     if opened.boot != own.boot {
         return Err(Refusal::Boot);
     }
-    Ok(opened.encode())
+    Ok(opened.done())
+}
+
+/// Where a receipt publication can fail. Tests inject faults here.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Verifying the flushed temp before the commit rename.
+    Readback,
+    /// Flushing the state root after the commit rename.
+    Flush,
+}
+
+/// A test fault injector; production passes none and never fails a step on
+/// its own.
+#[cfg(target_os = "linux")]
+pub(crate) type Fault = Option<fn(Step) -> std::io::Result<()>>;
+
+#[cfg(target_os = "linux")]
+fn inject(fault: Fault, step: Step) -> std::io::Result<()> {
+    fault.map_or(Ok(()), |fail| fail(step))
 }
 
 /// Service-side receipt storage under a held, already verified state root.
 #[cfg(target_os = "linux")]
 pub(crate) mod linux {
-    use super::{Activation, DONE, IMAGE_MAX, OPEN, RECEIPT_MAX, boot_id, completion, id};
+    use super::{Activation, Fault, IMAGE_MAX, RECEIPT, RECEIPT_MAX, Step, boot_id, completion};
+    use super::{id, inject};
     use anyhow::{Context, Result, ensure};
     use rustix::{
         fs::{self, AtFlags, FileType, Mode, OFlags, PROC_SUPER_MAGIC, fstatfs},
@@ -235,10 +308,10 @@ pub(crate) mod linux {
         io::{Read, Write},
     };
 
-    /// One receipt in `dir`: no-follow, a single-link regular file of mode
-    /// `0600` without ACLs, owned like `dir` on the same device, at most
-    /// [`RECEIPT_MAX`] bytes. Absence is `None`; anything else refuses.
-    pub(crate) fn read(dir: &File, name: &str) -> Result<Option<Vec<u8>>> {
+    /// A no-follow, single-link regular file of mode `0600` without ACLs,
+    /// owned like `dir` on the same device, at most [`RECEIPT_MAX`] bytes,
+    /// with its bytes. Absence is `None`; anything else refuses.
+    fn open_checked(dir: &File, name: &str) -> Result<Option<(File, Vec<u8>)>> {
         let file: File = match fs::openat(
             dir,
             name,
@@ -271,16 +344,26 @@ pub(crate) mod linux {
             .read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= RECEIPT_MAX, "post-stop receipt bound");
         check(&file)?;
-        Ok(Some(bytes))
+        Ok(Some((file, bytes)))
     }
 
-    /// Atomic replacement: exclusive no-follow `0600` temp, write, flush,
-    /// rename, flush `dir`, then a policy readback of the published name.
-    pub(crate) fn write(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
+    /// One receipt in `dir`, under the policy of [`open_checked`].
+    pub(crate) fn read(dir: &File, name: &str) -> Result<Option<Vec<u8>>> {
+        Ok(open_checked(dir, name)?.map(|(_, bytes)| bytes))
+    }
+
+    /// Our exclusively created temp name only.
+    fn discard(dir: &File, temp: &str) {
+        let _ = fs::unlinkat(dir, temp, AtFlags::empty());
+    }
+
+    /// An exclusive no-follow `0600` temp holding `bytes`, flushed and read
+    /// back by name under the receipt policy as the very inode written.
+    fn stage(dir: &File, bytes: &[u8], fault: Fault) -> Result<String> {
         ensure!(bytes.len() <= RECEIPT_MAX, "post-stop receipt bound");
         let mut random = [0; 16];
         getrandom::fill(&mut random).context("post-stop receipt temp name")?;
-        let temp = format!(".{name}-{}.tmp", hex::encode(random));
+        let temp = format!(".{RECEIPT}-{}.tmp", hex::encode(random));
         let file: File = fs::openat(
             dir,
             temp.as_str(),
@@ -288,60 +371,145 @@ pub(crate) mod linux {
             Mode::RUSR | Mode::WUSR,
         )?
         .into();
-        let published = (|| -> Result<()> {
+        let staged = (|| -> Result<()> {
             fs::fchmod(&file, Mode::RUSR | Mode::WUSR)?;
             (&file).write_all(bytes)?;
             file.sync_all()?;
-            fs::renameat(dir, temp.as_str(), dir, name)?;
-            dir.sync_all()?;
+            inject(fault, Step::Readback)?;
+            let (copy, read) = open_checked(dir, &temp)?.context("post-stop receipt temp")?;
+            let (written, reread) = (fs::fstat(&file)?, fs::fstat(&copy)?);
+            ensure!(
+                read == bytes && (written.st_dev, written.st_ino) == (reread.st_dev, reread.st_ino),
+                "post-stop receipt readback"
+            );
             Ok(())
         })();
-        if published.is_err() {
-            // Only our unpredictable, exclusively created temp name.
-            let _ = fs::unlinkat(dir, temp.as_str(), AtFlags::empty());
+        if let Err(error) = staged {
+            discard(dir, &temp);
+            return Err(error);
         }
-        published?;
-        ensure!(
-            read(dir, name)?.as_deref() == Some(bytes),
-            "post-stop receipt readback"
-        );
-        Ok(())
+        Ok(temp)
     }
 
-    /// `service run`: record this activation before its first cleanable effect.
+    /// Atomically replace the receipt with `bytes`. Every check precedes the
+    /// rename, which is the commit point. When the directory flush after it
+    /// fails, the `restore` bytes, staged before the commit, take the name
+    /// back in one rename, so an error return never leaves the new receipt.
+    fn publish(dir: &File, bytes: &[u8], restore: Option<&[u8]>, fault: Fault) -> Result<()> {
+        let staged = stage(dir, bytes, fault)?;
+        let rollback = match restore.map(|previous| stage(dir, previous, None)) {
+            None => None,
+            Some(Ok(temp)) => Some(temp),
+            Some(Err(error)) => {
+                discard(dir, &staged);
+                return Err(error);
+            }
+        };
+        if let Err(error) = fs::renameat(dir, staged.as_str(), dir, RECEIPT) {
+            discard(dir, &staged);
+            if let Some(temp) = &rollback {
+                discard(dir, temp);
+            }
+            return Err(error.into());
+        }
+        let flushed = inject(fault, Step::Flush).and_then(|()| dir.sync_all());
+        match (flushed, rollback) {
+            (Ok(()), None) => Ok(()),
+            (Ok(()), Some(temp)) => {
+                discard(dir, &temp);
+                Ok(())
+            }
+            (Err(error), rollback) => {
+                if let Some(temp) = rollback {
+                    let _ = fs::renameat(dir, temp.as_str(), dir, RECEIPT);
+                    let _ = dir.sync_all();
+                }
+                Err(error).context("post-stop receipt flush")
+            }
+        }
+    }
+
+    /// Replace the receipt with `bytes`; nothing is restored on failure.
+    #[cfg(test)]
+    pub(crate) fn write(dir: &File, bytes: &[u8]) -> Result<()> {
+        publish(dir, bytes, None, None)
+    }
+
+    /// `service run`: record this activation before its first cleanable
+    /// effect. A failure refuses startup; an `open` receipt never proves.
     pub(crate) fn open_in(dir: &File, activation: &Activation) -> Result<()> {
-        write(dir, OPEN, &activation.encode())
+        publish(dir, &activation.open(), None, None)
     }
 
-    /// `service stop-cleanup`, last step: repeat `activation.open` only when it
+    /// `service stop-cleanup`, last step: complete the receipt only when it
     /// names this post-stop's own activation. Any refusal writes nothing.
     pub(crate) fn complete_in(dir: &File, own: &Activation) -> Result<()> {
-        let open = read(dir, OPEN)?.context("post-stop without activation.open")?;
-        write(dir, DONE, &completion(&open, own)?)
+        complete_with(dir, own, None)
     }
 
-    fn procfs(path: &str, bound: u64) -> Result<String> {
-        let file = File::open(path)?;
+    /// [`complete_in`] with an injected fault.
+    pub(crate) fn complete_with(dir: &File, own: &Activation, fault: Fault) -> Result<()> {
+        let current = read(dir, RECEIPT)?.context("post-stop without an open receipt")?;
+        publish(dir, &completion(&current, own)?, Some(&current), fault)
+    }
+
+    /// The mounted procfs root, opened without following a link.
+    fn procfs() -> Result<File> {
+        let proc: File = fs::openat(
+            fs::CWD,
+            "/proc",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?
+        .into();
+        ensure!(
+            fstatfs(&proc)?.f_type == PROC_SUPER_MAGIC,
+            "post-stop procfs"
+        );
+        Ok(proc)
+    }
+
+    /// The current kernel boot.
+    pub(crate) fn current_boot() -> Result<[u8; 16]> {
+        let file: File = fs::openat(
+            &procfs()?,
+            "sys/kernel/random/boot_id",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?
+        .into();
         ensure!(
             fstatfs(&file)?.f_type == PROC_SUPER_MAGIC,
             "post-stop procfs"
         );
         let mut text = String::new();
-        file.take(bound + 1).read_to_string(&mut text)?;
-        ensure!(text.len() as u64 <= bound, "post-stop procfs bound");
-        Ok(text)
+        (&file).take(65).read_to_string(&mut text)?;
+        ensure!(text.len() <= 64, "post-stop procfs bound");
+        boot_id(&text).context("kernel boot_id")
     }
 
-    /// The current kernel boot.
-    pub(crate) fn current_boot() -> Result<[u8; 16]> {
-        boot_id(&procfs("/proc/sys/kernel/random/boot_id", 64)?).context("kernel boot_id")
-    }
-
-    /// SHA-256 of the running executable through `/proc/self/exe`.
+    /// SHA-256 of the running executable through procfs: `self` resolves to
+    /// this process's own procfs directory, and its `exe` to the image.
     pub(crate) fn running_generation() -> Result<[u8; 32]> {
-        let file = File::open("/proc/self/exe")?;
+        let own: File = fs::openat(
+            &procfs()?,
+            "self",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?
+        .into();
+        ensure!(
+            fstatfs(&own)?.f_type == PROC_SUPER_MAGIC,
+            "post-stop procfs"
+        );
+        let image: File =
+            fs::openat(&own, "exe", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?.into();
+        ensure!(
+            FileType::from_raw_mode(fs::fstat(&image)?.st_mode) == FileType::RegularFile,
+            "running image type"
+        );
         let mut hasher = Sha256::new();
-        let copied = std::io::copy(&mut file.take(IMAGE_MAX + 1), &mut hasher)?;
+        let copied = std::io::copy(&mut (&image).take(IMAGE_MAX + 1), &mut hasher)?;
         ensure!(copied > 0 && copied <= IMAGE_MAX, "running image size");
         Ok(hasher.finalize().into())
     }
