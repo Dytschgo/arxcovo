@@ -410,9 +410,9 @@ fn owner_terminal_mode_keeps_libc_ioctl_compatibility() {
 }
 
 #[test]
-fn owner_terminal_refuses_when_process_group_lookup_fails() {
-    // A policy can let both PTY ioctls succeed but deny getpgrp with EPERM.
-    // Keep libc's signed result through the comparison so -1 means refusal.
+fn owner_terminal_uses_libc_process_group_lookup() {
+    // Rustix's getpgrp assumes success, which would hide a denied lookup.
+    // Production must hand libc's signed result to the foreground decision.
     let controller = include_str!("../cluster_control.rs");
     let (_, foreground) = controller.split_once("fn foreground(&self)").unwrap();
     let (foreground, _) = foreground.split_once("\n    }").unwrap();
@@ -421,11 +421,71 @@ fn owner_terminal_refuses_when_process_group_lookup_fails() {
         .map(|line| line.split("//").next().unwrap().trim())
         .collect::<Vec<_>>()
         .join(" ");
-    assert!(code.contains(
-        "let current_group = unsafe { libc::getpgrp() }; group.as_raw_pid() == current_group"
-    ));
-    assert!(code.contains("Err(io::ErrorKind::PermissionDenied.into())"));
+    assert!(code.contains("foreground_owned("));
+    assert!(code.contains("|| unsafe { libc::getpgrp() },"));
     assert!(!code.contains("process::getpgrp("));
+}
+
+#[test]
+fn owner_terminal_refuses_when_process_group_lookup_fails() {
+    // A policy can let both PTY ioctls succeed but deny getpgrp with EPERM.
+    // The same passing session and terminal-group lookups admit the matching
+    // group and refuse libc's -1, so the getpgrp result decides the outcome.
+    use std::cell::Cell;
+    let session = Pid::from_raw(4242).unwrap();
+    let group = Pid::from_raw(4243).unwrap();
+    let decide = |current_group: libc::pid_t| {
+        let calls = Cell::new(0);
+        let result = foreground_owned(
+            || Ok(session),
+            || Ok(session),
+            || Ok(group),
+            || {
+                calls.set(calls.get() + 1);
+                current_group
+            },
+        );
+        assert_eq!(calls.get(), 1, "the process-group lookup was not reached");
+        result
+    };
+
+    decide(group.as_raw_pid()).expect("the matching foreground group is admitted");
+    for failed in [-1, -group.as_raw_pid()] {
+        assert_eq!(
+            decide(failed).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+    assert_eq!(
+        decide(group.as_raw_pid() + 1).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    // Earlier lookup failures refuse without asking for the process group.
+    let refused_early = |terminal_session: rustix::io::Result<Pid>,
+                         own_session: rustix::io::Result<Pid>,
+                         terminal_group: rustix::io::Result<Pid>| {
+        foreground_owned(
+            || terminal_session,
+            || own_session,
+            || terminal_group,
+            || panic!("the process-group lookup ran after an earlier refusal"),
+        )
+        .unwrap_err()
+        .kind()
+    };
+    let denied = rustix::io::Errno::PERM;
+    for (terminal_session, own_session, terminal_group) in [
+        (Err(denied), Ok(session), Ok(group)),
+        (Ok(session), Err(denied), Ok(group)),
+        (Ok(session), Ok(group), Ok(group)),
+        (Ok(session), Ok(session), Err(denied)),
+    ] {
+        assert_eq!(
+            refused_early(terminal_session, own_session, terminal_group),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 }
 
 #[test]
