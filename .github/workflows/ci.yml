@@ -134,6 +134,11 @@ jobs:
                   sys.exit(f"FAIL arxcovo-b1 argv={argv[1:]} env={sorted(env)} exited {got}, want {want}")
           print(f"PASS arxcovo-b1 Role 3 smoke: {len(cases)} vectors")
           PY
+      - name: Check the Proof 3 entry lifecycle harness offline
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: python -I -B -m unittest discover -s tools/ci/entry_proof -p 'test_*.py' -v
       - if: runner.os == 'Linux'
         run: cargo fmt --all --check
       - name: Check tracked Rust formatting

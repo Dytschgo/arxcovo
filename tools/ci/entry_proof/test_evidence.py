@@ -1,0 +1,369 @@
+"""Offline Proof 3 verdicts: one synthetic passing transcript and its mutations."""
+
+import copy
+import itertools
+import json
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import evidence  # noqa: E402
+from protocol import ProofError  # noqa: E402
+
+NONCE = bytes(range(32))
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1_000_000
+        self.pids = itertools.count(200)
+        self.ids = itertools.count(1)
+
+    def tick(self):
+        self.now += 1_000
+        return self.now
+
+    def pid(self):
+        return next(self.pids)
+
+    def invocation(self):
+        return f"{next(self.ids):032x}"
+
+
+def post(pid=0, start=0, exit=0, code=0, status=0):
+    return {"path": evidence.ARXD, "argv": list(evidence.POST_ARGV), "pid": pid, "start": start,
+            "exit": exit, "code": code, "status": status}
+
+
+def snap(**fields):
+    base = {"active": "inactive", "sub": "dead", "result": "success", "main_pid": 0, "control_pid": 0,
+            "exec_main_pid": 0, "exec_main_code": 0, "exec_main_status": 0, "exec_main_start": 0,
+            "exec_main_exit": 0, "inactive_exit": 0, "invocation": "", "restart_mode": "normal",
+            "n_restarts": 0, "stop_post": [post()]}
+    assert fields.keys() <= base.keys()
+    return base | fields
+
+
+def activation(pre, final, **fields):
+    base = {"start_job": True, "complete": True, "reload_before": True, "reload_mid": None,
+            "seen_running": True, "endpoint_live": True, "endpoint_at_crash": None, "pre": pre,
+            "running": None, "crash": None, "restart": None, "final": final,
+            "endpoint_after": False, "activation_dirs_after": 0, "state_changed": True}
+    return base | fields
+
+
+def running(clock, n_restarts=0, inactive_exit=None):
+    i = inactive_exit if inactive_exit is not None else clock.tick()
+    main = clock.pid()
+    return snap(active="active", sub="running", main_pid=main, exec_main_pid=main,
+                exec_main_start=clock.tick(), inactive_exit=i, invocation=clock.invocation(),
+                n_restarts=n_restarts)
+
+
+def stopped(clock, r, status=0, post_status=0, **fields):
+    x = clock.tick()
+    u = clock.tick()
+    return snap(exec_main_pid=r["exec_main_pid"], exec_main_code=1, exec_main_status=status,
+                exec_main_start=r["exec_main_start"], exec_main_exit=x, inactive_exit=r["inactive_exit"],
+                invocation=r["invocation"], n_restarts=r["n_restarts"],
+                stop_post=[post(clock.pid(), u, clock.tick(), 1, post_status)]) | fields
+
+
+def stop_case(clock, pre, **fields):
+    r = running(clock)
+    return activation(pre, stopped(clock, r), running=r, **fields)
+
+
+def refused_case(clock, pre, status, **fields):
+    i = clock.tick()
+    l = clock.tick()
+    x = clock.tick()
+    u = clock.tick()
+    final = snap(active="failed", sub="failed", result="exit-code", exec_main_pid=clock.pid(),
+                 exec_main_code=1, exec_main_status=status, exec_main_start=l, exec_main_exit=x,
+                 inactive_exit=i, invocation=clock.invocation(), n_restarts=pre["n_restarts"],
+                 stop_post=[post(clock.pid(), u, clock.tick(), 1, status)])
+    return activation(pre, final, seen_running=False, endpoint_live=False, state_changed=False, **fields)
+
+
+def crash_case(clock, pre):
+    r = running(clock)
+    x = clock.tick()
+    u = clock.tick()
+    p = post(clock.pid(), u, clock.tick(), 1, 0)
+    c = snap(active="activating", sub="auto-restart", result="signal", exec_main_pid=r["main_pid"],
+             exec_main_code=2, exec_main_status=9, exec_main_start=r["exec_main_start"], exec_main_exit=x,
+             inactive_exit=clock.tick(), invocation=r["invocation"], stop_post=[p])
+    n = running(clock, n_restarts=1, inactive_exit=c["inactive_exit"])
+    return activation(pre, stopped(clock, n), running=r, crash=c, restart=n, endpoint_at_crash=False)
+
+
+def trace(kind):
+    if kind == evidence.REFUSE:
+        return {"exit": 3, "signal": None, "count": 9, "syscalls": [0, 39, 41, 42, 231], "last": 231,
+                "exit_group_arg": 3}
+    status = 0 if kind == evidence.ACCEPT else 2
+    return {"exit": status, "signal": None, "count": 120, "syscalls": [0, 1, 9, 13, 39, 158, 218, 231],
+            "last": 231, "exit_group_arg": status}
+
+
+def passing():
+    clock = Clock()
+    life = {}
+    life["cold_start"] = stop_case(clock, snap(stop_post=[post()]))
+    life["failed_start"] = refused_case(clock, life["cold_start"]["final"], evidence.LAYOUT)
+    life["clean_stop"] = stop_case(clock, life["failed_start"]["final"])
+    life["crash_restart"] = crash_case(clock, life["clean_stop"]["final"])
+    life["daemon_reload"] = stop_case(clock, life["crash_restart"]["final"], reload_mid=True)
+    environment = {}
+    pre = life["daemon_reload"]["final"]
+    for name, entry in evidence.ENVIRONMENT.items():
+        a = refused_case(clock, pre, 3)
+        environment[name] = {"manager_environment": evidence._merge(evidence.BASELINE, entry),
+                             "activation": a, "restored_environment": list(evidence.BASELINE)}
+        pre = a["final"]
+    return {
+        "schema": evidence.SCHEMA, "nonce": NONCE.hex(),
+        "manager": {"baseline_environment": list(evidence.BASELINE), "unit_object": evidence.UNIT_OBJECT},
+        "lifecycle": life, "environment": environment,
+        "direct": {name: trace(kind) for name, kind in evidence.DIRECT.items()},
+    }
+
+
+def raw(summary):
+    return json.dumps(summary).encode("ascii")
+
+
+class Verdicts(unittest.TestCase):
+    def check(self, mutate, label):
+        summary = passing()
+        mutate(summary)
+        with self.assertRaises(ProofError) as caught:
+            evidence.evaluate(evidence.parse(raw(summary), NONCE))
+        self.assertEqual(caught.exception.label, label)
+        self.assertRegex(caught.exception.label, r"^[a-z0-9_ -]+$")
+
+    def test_synthetic_transcript_passes_every_case(self):
+        verdict = evidence.evaluate(evidence.parse(raw(passing()), NONCE))
+        self.assertEqual(set(verdict["lifecycle"]), {"cold_start", "failed_start", "clean_stop", "crash",
+                                                     "auto_restart", "daemon_reload"})
+        self.assertEqual(len(verdict["environment"]), 10)
+        self.assertEqual(len(verdict["direct"]), 20)
+        self.assertEqual(json.loads(json.dumps(verdict)), verdict)
+
+    def test_six_cases_map_to_five_activations(self):
+        self.assertEqual(set(evidence.CASES.values()), set(evidence.LIFECYCLE))
+        self.assertEqual(len(evidence.CASES), 6)
+
+    def test_exit_three_alone_never_passes_a_refusal(self):
+        # ExitCode::Config is also 3: a refusal with post-entry runtime fails.
+        def mutate(s):
+            s["direct"]["b1_wrong_tag"]["syscalls"] = [0, 39, 158, 218, 231]
+        self.check(mutate, "direct b1_wrong_tag post-entry-effects")
+
+        def environment(s):
+            s["environment"]["lc_all"]["activation"]["state_changed"] = True
+        self.check(environment, "environment lc_all post-entry-effects")
+
+        def ready(s):
+            s["environment"]["term"]["activation"]["seen_running"] = True
+        self.check(ready, "environment term role1-effects")
+
+    def test_refusal_requires_exit_group_three_last(self):
+        def mutate(s):
+            s["direct"]["run_wrong_tag"]["last"] = 60
+        self.check(mutate, "direct run_wrong_tag exit-group")
+
+        def status(s):
+            t = s["direct"]["run_extra_argument"]
+            t["exit"] = t["exit_group_arg"] = 1
+        self.check(status, "direct run_extra_argument refusal-status")
+
+        def signal(s):
+            t = s["direct"]["b1_environment"]
+            t["signal"], t["exit"] = 4, None
+        self.check(signal, "direct b1_environment exit")
+
+    def test_accepts_need_startup_evidence_and_status(self):
+        def mutate(s):
+            s["direct"]["role3_exact"]["syscalls"] = [0, 39, 231]
+        self.check(mutate, "direct role3_exact post-entry-startup")
+
+        def status(s):
+            t = s["direct"]["role4_exact"]
+            t["exit"] = t["exit_group_arg"] = 3
+        self.check(status, "direct role4_exact accept-status")
+
+        def ordinary(s):
+            t = s["direct"]["ordinary_dispatch"]
+            t["exit"] = t["exit_group_arg"] = 3
+        self.check(ordinary, "direct ordinary_dispatch ordinary-status")
+
+    def test_unexpected_lifecycle_exit_codes(self):
+        def failed(s):
+            s["lifecycle"]["failed_start"]["final"]["exec_main_status"] = 3
+        self.check(failed, "lifecycle failed_start role1-exit")
+
+        def post_status(s):
+            s["lifecycle"]["clean_stop"]["final"]["stop_post"][0]["status"] = 3
+        self.check(post_status, "lifecycle clean_stop role2-exit")
+
+        def killed(s):
+            s["lifecycle"]["crash_restart"]["crash"]["exec_main_status"] = 15
+        self.check(killed, "lifecycle crash role1-killed")
+
+        def env_status(s):
+            s["environment"]["mainpid"]["activation"]["final"]["exec_main_status"] = 7
+        self.check(env_status, "environment mainpid role1-exit")
+
+    def test_freshness_and_activation_floor(self):
+        def stale(s):
+            f = s["lifecycle"]["cold_start"]["final"]
+            f["stop_post"][0]["start"] = f["exec_main_exit"]
+        self.check(stale, "lifecycle cold_start role2-freshness")
+
+        def floor(s):
+            s["lifecycle"]["clean_stop"]["running"]["inactive_exit"] = 1
+        self.check(floor, "lifecycle clean_stop activation-floor")
+
+        def unrefreshed(s):
+            a = s["lifecycle"]["crash_restart"]
+            a["crash"]["inactive_exit"] = a["running"]["inactive_exit"]
+            a["restart"]["inactive_exit"] = a["final"]["inactive_exit"] = a["running"]["inactive_exit"]
+        self.check(unrefreshed, "lifecycle crash refreshed-floor")
+
+        def mode(s):
+            s["lifecycle"]["daemon_reload"]["running"]["restart_mode"] = "direct"
+        self.check(mode, "lifecycle daemon_reload restart-mode")
+
+    def test_lifecycle_effects_and_reload(self):
+        def cleanup(s):
+            s["lifecycle"]["clean_stop"]["endpoint_after"] = True
+        self.check(cleanup, "lifecycle clean_stop role2-cleanup")
+
+        def reload(s):
+            s["lifecycle"]["daemon_reload"]["reload_mid"] = None
+        self.check(reload, "lifecycle daemon_reload reload")
+
+        def restart(s):
+            s["lifecycle"]["crash_restart"]["restart"]["n_restarts"] = 0
+        self.check(restart, "lifecycle auto_restart restart-count")
+
+        def first(s):
+            s["lifecycle"]["cold_start"]["pre"]["inactive_exit"] = 5
+        self.check(first, "lifecycle cold_start first-activation")
+
+        def unsettled(s):
+            s["lifecycle"]["failed_start"]["complete"] = False
+        self.check(unsettled, "lifecycle failed_start settled")
+
+        def prevented(s):
+            s["lifecycle"]["failed_start"]["final"]["n_restarts"] = 1
+        self.check(prevented, "lifecycle failed_start restart-prevented")
+
+    def test_missing_observer_evidence(self):
+        def no_post(s):
+            s["lifecycle"]["cold_start"]["final"]["stop_post"] = []
+        self.check(no_post, "lifecycle cold_start role2-record")
+
+        def no_running(s):
+            s["lifecycle"]["clean_stop"]["running"] = None
+        self.check(no_running, "lifecycle clean_stop role1-ready")
+
+        def no_endpoint(s):
+            s["lifecycle"]["daemon_reload"]["endpoint_live"] = False
+        self.check(no_endpoint, "lifecycle daemon_reload post-entry-effects")
+
+        def no_crash(s):
+            s["lifecycle"]["crash_restart"]["crash"] = None
+        self.check(no_crash, "lifecycle crash auto-restart-state")
+
+        def vector(s):
+            s["lifecycle"]["cold_start"]["final"]["stop_post"][0]["argv"][0] = "arxd"
+        self.check(vector, "lifecycle cold_start role2-vector")
+
+    def test_environment_injection_and_restore(self):
+        def injected(s):
+            s["environment"]["language"]["manager_environment"] = list(evidence.BASELINE)
+        self.check(injected, "environment language injected")
+
+        def restored(s):
+            s["environment"]["no_color"]["restored_environment"].append("NO_COLOR=1")
+        self.check(restored, "environment no_color restored")
+
+        def baseline(s):
+            s["manager"]["baseline_environment"] = list(reversed(evidence.BASELINE))
+        self.check(baseline, "manager baseline-environment")
+
+    def test_altered_lang_replaces_the_baseline_entry(self):
+        merged = evidence._merge(evidence.BASELINE, "LANG=C")
+        self.assertEqual(merged, ["LANG=C", evidence.BASELINE[1]])
+
+
+class Schema(unittest.TestCase):
+    def refuse(self, data, label, nonce=NONCE):
+        with self.assertRaises(ProofError) as caught:
+            evidence.parse(data, nonce)
+        self.assertEqual(caught.exception.label, label)
+
+    def test_tampered_nonce(self):
+        self.refuse(raw(passing()), "summary nonce", bytes(32))
+
+    def test_missing_case_and_extra_key(self):
+        s = passing()
+        del s["lifecycle"]["daemon_reload"]
+        self.refuse(raw(s), "summary lifecycle")
+        s = passing()
+        s["direct"]["extra"] = trace(evidence.REFUSE)
+        self.refuse(raw(s), "summary direct")
+        s = passing()
+        del s["environment"]["mainpidfdid"]
+        self.refuse(raw(s), "summary environment")
+        s = passing()
+        s["unexpected"] = 1
+        self.refuse(raw(s), "summary keys")
+
+    def test_truncated_trailing_and_encoding(self):
+        data = raw(passing())
+        self.refuse(data[:-1], "summary json")
+        self.refuse(data + b"x", "summary json")
+        self.refuse(data.replace(b'"schema"', b'"sch\xc3\xa9ma"'), "summary encoding")
+        self.refuse(data[:-1] + b',"schema":"x"}', "summary duplicate key")
+        self.refuse(data.replace(b'"count": 9', b'"count": NaN', 1), "summary constant")
+
+    def test_types_are_exact(self):
+        s = passing()
+        s["direct"]["role3_exact"]["exit"] = True
+        self.refuse(raw(s), "summary direct role3_exact")
+        s = passing()
+        s["lifecycle"]["cold_start"]["final"]["invocation"] = "X" * 32
+        self.refuse(raw(s), "summary lifecycle cold_start")
+        s = passing()
+        s["direct"]["b1_wrong_tag"]["syscalls"] = [231, 0]
+        self.refuse(raw(s), "summary direct b1_wrong_tag")
+        s = passing()
+        s["lifecycle"]["clean_stop"]["final"]["result"] = "\x1b[31m"
+        self.refuse(raw(s), "summary lifecycle clean_stop")
+
+    def test_labels_never_carry_guest_strings(self):
+        hostile = "evil\nFAIL injected"
+        s = passing()
+        s["lifecycle"]["cold_start"]["final"]["result"] = "PASS injected"
+        s["lifecycle"]["cold_start"]["running"]["sub"] = hostile[:4]
+        try:
+            evidence.evaluate(evidence.parse(raw(s), NONCE))
+        except ProofError as error:
+            self.assertNotIn("injected", error.label)
+            self.assertNotIn("evil", error.label)
+        else:
+            self.fail("hostile summary passed")
+        mutated = copy.deepcopy(passing())
+        mutated["schema"] = hostile
+        with self.assertRaises(ProofError) as caught:
+            evidence.parse(json.dumps(mutated).encode("ascii"), NONCE)
+        self.assertEqual(caught.exception.label, "summary schema")
+
+
+if __name__ == "__main__":
+    unittest.main()
