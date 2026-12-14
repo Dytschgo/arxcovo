@@ -1,3 +1,30 @@
+## Docs Batch 63 — main `9c3fbaf34` (2026-12-14)
+
+**Proof 3 (ELF entry, [ADR 0101](adr/0101-limited-root-service-handshake.md#owner-decision-2026-12-13-d2-2-proof-3-entry-grounding-a1-and-b1)) is in progress: PR 1 of 3 merged.** D2-2 stays pending. Last merged PR: [#962](https://github.com/Dytschgo/arxcovo/pull/962) (`9c3fbaf34386c01dde8d6374716aa5740ac031c4`). Installed Linux host paths, KVM, Sentinel and LH-07/08 remain **unverified on real hardware**.
+
+[Batch 62](https://github.com/Dytschgo/arxcovo/pull/954) merged as `cf01fd6ed`. Coordinator v4 (Gemini 4 Neon high) coordinated #955–#962. Every merge matched its reviewed tree and passed the required `verify` checks on all three platforms and the independent `agent-review`.
+
+### Proof 3 entry grounding and verifier
+
+**Owner decisions (2026-12-13).** The owner approved **A1** (unconditional post-stop `MAINPID`/`MAINPIDFDID` refusal on pinned `systemd 259.5`) and **B1** (a bounded, zero-relocation raw-syscall D-Bus client of `/run/systemd/private` at ELF first-instruction entry). The approval also covers the closed per-role `v259.5` environment allowlist (`Manager.Environment` is `["LANG=C.UTF-8", "PATH=<pinned>"]`, in sorted order), a minimal static B1/actor scope and a 3-PR sequence. There is no live privilege activation: D2-1 stays at `0xc1` and TEST stays closed. Options A2, A3 and B2 were rejected. The standing auto-continue live-run cap remains at 0 of 3 used.
+
+**ADR amendment.** [#956](https://github.com/Dytschgo/arxcovo/pull/956) merged as `49772e143` (tree `02332fd08`, fix 2 of 3) and changed ADR 0101 only. Claude Opus 5.5 high built it. It passed an independent Codex `gpt-6.3-astra` high security and ADR [R3 review](https://github.com/Dytschgo/arxcovo/pull/956#issuecomment-7681077408) and an independent Neon high spec and code [R3 review](https://github.com/Dytschgo/arxcovo/pull/956#issuecomment-7681077115) (`agent-review`). Advisory `ci-time-budget` failed; all required checks passed.
+
+**Proof 3 PR 1.** [#957](https://github.com/Dytschgo/arxcovo/pull/957) merged as `3473f9958` (tree `8d76aa339`, fix 2 of 3). It adds [`tools/ci/entry_verify/`](../tools/ci/entry_verify/README.md): `verify_entry.py`, an ELF64 and GNU `objdump` verifier for CFG, syscall, refusal and role-gate checks, with 121 offline unit tests, compiled `x86_64` ELF positive and negative fixtures, and CI wiring covered by the workflow tests (14 pass). Opus 5.5 high built it. It passed an independent Codex `gpt-6.3-astra` high ADR and correctness [R3 review](https://github.com/Dytschgo/arxcovo/pull/957#issuecomment-7682451046) and an independent Neon high code and spec [R3 review](https://github.com/Dytschgo/arxcovo/pull/957#issuecomment-7682463735) (`agent-review`). All 16 checks passed, including the compiled ELF fixtures on hosted `ubuntu-latest` and `ci-time-budget`.
+
+**Still open.** Proof 3 PR 2 is in flight: the pre-relocation `_arx_entry` validator for `arxd`, the minimal static `arxcovo-b1` PIE, and static build and `verify_entry` wiring. PR 3, the pinned `systemd 259.5` QEMU lifecycle harness, follows.
+
+### Other merged changes
+
+Claude Opus 5.5 high built #955, #958, #960 and #962. Claude Sonnet 5.5 high built #959 and #961. Independent Neon high sessions reviewed all six, including post-sync re-reviews on #959–#962. All had green required checks.
+
+- [#955](https://github.com/Dytschgo/arxcovo/pull/955) (`2f0c22c1a`): deterministic tests in `scripts/test_bound_sqlite_loader.py` substitute a FIFO between `lstat` and `open`. All 16 checks passed, and the POSIX FIFO tests ran on hosted Ubuntu and macOS.
+- [#958](https://github.com/Dytschgo/arxcovo/pull/958) (`a378284cf`): the [Sentinel nonroot preflight](../scripts/sentinel-installed-paths.py) records `mount_root_is_slash` and `device_match` (21 offline tests), with the [readiness runbook](sentinel-test-vm-readiness.md) updated. All 16 checks passed. No Sentinel run was made, so the new fields are **unverified on real hardware**.
+- [#959](https://github.com/Dytschgo/arxcovo/pull/959) (`8d0cfd5bb`): adds the [ADR 0100 Step 5 whole-path review checklist](linux-test-step5-checklist.md), linked from the [Linux hosts plan](linux-hosts-plan.md). All 16 checks passed.
+- [#960](https://github.com/Dytschgo/arxcovo/pull/960) (`aff4b64e0`): tests for the static SQLite reporter's deadline kill (exit 137) and `headers`-phase failure (15 tests; all 5 targeted mutations caught). Required checks passed. Advisory `ci-time-budget` stayed pending on the synchronized head and never reported success.
+- [#961](https://github.com/Dytschgo/arxcovo/pull/961) (`81c6e70f9`): refreshes the [Step 4 operator evidence guide](linux-test-operator-evidence.md) for the proof 2 live pass, proof 3 progress, the #958 preflight fields and the #959 checklist. All 16 checks passed.
+- [#962](https://github.com/Dytschgo/arxcovo/pull/962) (`9c3fbaf34`): both paired NSS boots assert that `virtio-serial-pci` precedes `virtserialport` on the QEMU command line (140 tests: 135 passed, 5 existing Linux-only skips on Windows). Required checks and `ci-time-budget` passed.
+
 ## Docs Batch 62 — main `d25ada404` (2026-12-13)
 
 **Paired NSS proof 2 ([ADR 0101](adr/0101-limited-root-service-handshake.md#paired-nss-proof)) passed live.** Proof 3 (ELF entry) is unblocked, followed by D2-2. Last merged PR: [#953](https://github.com/Dytschgo/arxcovo/pull/953). Installed Linux paths and LH-07/08 remain **unverified on real hardware**.
