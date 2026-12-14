@@ -178,9 +178,23 @@ class ReporterContract(unittest.TestCase):
     CALL_PHASES = ("source", "rust", "preflight", "locked-fetch", "static-verifier")
     STARTS = (("runner", 0), ("source", 0), ("headers", 1), ("rust", 1), ("preflight", 2),
               ("locked-fetch", 3), ("static-verifier", 4))
+    # GNU timeout --signal=KILL exits 128 + SIGKILL when it kills the command at the deadline.
+    KILLED = 137
+    # Stand-in archive for both pinned header packages when the real header staging runs.
+    PAYLOAD = b"fixture header archive"
+    # Commands the real header staging issues after the source check (call 0).
+    HEADER_CALLS = ("musl download", "musl extract", "uapi download", "uapi extract",
+                    "syntax check")
+    WORK_DIRS = {"tmp", "home", "cargo", "target", "rustup", "cache"}
 
-    def job(self, outcome=lambda index: None, *, start=None, check_host=None, drop=()):
-        """Run the job with every command faked; outcome(index) may fail or expire a command."""
+    def job(self, outcome=lambda index: None, *, start=None, check_host=None, drop=(),
+            headers=False):
+        """Run the job with every command faked; outcome(index) may fail or expire a command.
+
+        With headers=True the real header staging runs against fixture archives pinned to
+        PAYLOAD. self.tree then holds the job tree's relative paths, or None if the job left
+        anything else in RUNNER_TEMP.
+        """
         clock = SimpleNamespace(now=self.START)
         calls = []
 
@@ -188,19 +202,30 @@ class ReporterContract(unittest.TestCase):
             calls.append((argv, kwargs))
             clock.now += self.STEP_NS
             effect = outcome(len(calls) - 1)
-            if effect == "deadline":
+            code = {"failed": 1, "killed": self.KILLED}.get(effect, 0)
+            if effect in ("deadline", "killed"):
                 clock.now = self.START + STAGE["BUDGET_NS"]
+            else:
+                command = argv[3:]
+                if "--output" in command:
+                    # curl --fail can leave a partial file behind on a refused transfer.
+                    data = self.PAYLOAD + (b"!" if effect == "corrupt" else b"")
+                    command[command.index("--output") + 1].write_bytes(data)
+                elif command[:2] == ["/usr/bin/dpkg-deb", "--extract"] and code == 0:
+                    for triple in ("x86_64-linux-musl", "x86_64-linux-gnu"):
+                        (command[3] / "usr/include" / triple).mkdir(parents=True)
             stdout = self.SHA.encode("ascii") if kwargs["stdout"] == subprocess.PIPE else None
-            return subprocess.CompletedProcess(argv, 1 if effect == "failed" else 0, stdout)
+            return subprocess.CompletedProcess(argv, code, stdout)
 
         with (tempfile.TemporaryDirectory(dir=os.environ["TMP"]) as temp,
+              tempfile.TemporaryDirectory(dir=os.environ["TMP"]) as include,
               patch.object(os, "umask"),
               patch.object(os, "getuid", return_value=1000, create=True),
               patch.object(Path, "stat", autospec=True) as stat_result,
               patch.object(GLOBALS["time"], "monotonic_ns", side_effect=lambda: clock.now),
               patch.object(subprocess, "run", side_effect=launch),
-              patch.dict(GLOBALS, check_host=check_host or Mock(), gcc_include=Mock(),
-                         stage_headers=Mock(return_value=Path(temp) / "bin")),
+              patch.dict(GLOBALS, check_host=check_host or Mock(),
+                         **self.header_helpers(temp, include, headers)),
               contextlib.redirect_stdout(io.StringIO()) as output):
             real_stat = os.stat
             stat_result.side_effect = lambda path, **kwargs: (
@@ -210,7 +235,33 @@ class ReporterContract(unittest.TestCase):
             for key in drop:
                 del caller[key]
             code = STAGE["run_job"](self.START if start is None else start, caller)
+            self.tree = self.job_tree(Path(temp))
         return code, output.getvalue().splitlines(), calls
+
+    def header_helpers(self, temp, include, headers):
+        if not headers:
+            return {"gcc_include": Mock(), "stage_headers": Mock(return_value=Path(temp) / "bin")}
+        pin = hashlib.sha256(self.PAYLOAD).hexdigest()
+        return {"gcc_include": Mock(return_value=Path(include).resolve(strict=True)),
+                "stage_headers": STAGE["stage_headers"],
+                "HEADERS": tuple((name, relative, len(self.PAYLOAD), pin)
+                                 for name, relative, _, _ in STAGE["HEADERS"])}
+
+    @staticmethod
+    def job_tree(temp):
+        entries = os.listdir(temp)
+        if len(entries) != 1 or not entries[0].startswith("arx-static-sqlite-"):
+            return None
+        work = temp / entries[0]
+        return {(Path(root) / name).relative_to(work).as_posix()
+                for root, dirs, files in os.walk(work) for name in dirs + files}
+
+    def assert_no_raw_output(self, calls):
+        """Only the verifier may publish stdout; no staged command reaches the log otherwise."""
+        for argv, kwargs in calls:
+            self.assertEqual(kwargs["stderr"], subprocess.DEVNULL, argv)
+            if "scripts/run-static-sqlite.py" not in argv:
+                self.assertIn(kwargs["stdout"], (subprocess.DEVNULL, subprocess.PIPE), argv)
 
     def started(self, through):
         """Start lines up to and including the phase that issues command `through`."""
@@ -246,6 +297,80 @@ class ReporterContract(unittest.TestCase):
                 self.assertEqual(len(calls), index + 1)
                 self.assertEqual(lines, self.started(index) +
                                  [f"phase {phase} elapsed_ms {budget_ms} status deadline"])
+
+    def test_command_killed_at_the_deadline_reports_deadline_not_its_exit_code(self):
+        budget_ms = STAGE["BUDGET_NS"] // 1_000_000
+        for index, phase in enumerate(self.CALL_PHASES):
+            with self.subTest(phase=phase):
+                code, lines, calls = self.job(lambda call: "killed" if call == index else None)
+                self.assertEqual(code, 1)
+                self.assertEqual(len(calls), index + 1)
+                self.assertEqual(lines, self.started(index) +
+                                 [f"phase {phase} elapsed_ms {budget_ms} status deadline"])
+                self.assert_no_raw_output(calls)
+                # Nothing escapes the job tree; only the verifier phase creates its scratch.
+                self.assertEqual(self.tree, self.WORK_DIRS | (
+                    {"verify"} if phase == "static-verifier" else set()))
+
+    def headers_lines(self, elapsed_ms, result):
+        return ["phase runner elapsed_ms 0 status start", "phase source elapsed_ms 0 status start",
+                f"phase headers elapsed_ms {self.STEP_NS // 1_000_000} status start",
+                f"phase headers elapsed_ms {elapsed_ms} status {result}"]
+
+    def test_headers_failure_reports_headers_and_stages_nothing_past_the_refusal(self):
+        musl_url = STAGE["HEADERS"][0][1]
+        musl, uapi = (Path(relative).name for _, relative, _, _ in STAGE["HEADERS"])
+
+        def extracted(name):
+            return {name, f"{name}/usr", f"{name}/usr/include",
+                    f"{name}/usr/include/x86_64-linux-musl", f"{name}/usr/include/x86_64-linux-gnu"}
+
+        staged = (self.WORK_DIRS | {musl, uapi, "bin", "bin/musl-gcc", "headers.c"}
+                  | extracted("musl") | extracted("uapi"))
+        # The fixture stages real headers when no command fails, so each refusal below is live.
+        code, lines, calls = self.job(headers=True)
+        self.assertEqual((code, len(calls), lines[-1]),
+                         (0, 1 + len(self.HEADER_CALLS) + 4,
+                          "phase static-verifier elapsed_ms 15000 status ok"))
+        self.assertEqual(self.tree, staged | {"verify"})
+
+        cases = (
+            ("both origins refuse", {1: "failed", 2: "failed"}, 3, self.WORK_DIRS),
+            # A pinned size or digest mismatch never falls back to the second origin, and the
+            # refused archive is not extracted.
+            ("pinned size mismatch", {1: "corrupt"}, 2, self.WORK_DIRS | {musl}),
+            ("extract", {2: "failed"}, 3, self.WORK_DIRS | {musl, "musl"}),
+            ("syntax check", {5: "failed"}, 6, staged),
+        )
+        for name, effects, count, tree in cases:
+            with self.subTest(case=name):
+                code, lines, calls = self.job(effects.get, headers=True)
+                self.assertEqual(code, 1)
+                self.assertEqual(len(calls), count)
+                self.assertEqual(lines, self.headers_lines(count * self.STEP_NS // 1_000_000,
+                                                           "failed"))
+                self.assert_no_raw_output(calls)
+                self.assertEqual(self.tree, tree)
+                if name == "both origins refuse":
+                    self.assertEqual([argv[-1] for argv, _ in calls[1:]], [
+                        f"https://archive.ubuntu.com/ubuntu/{musl_url}",
+                        f"https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/{musl_url}"])
+
+    def test_deadline_during_header_staging_reports_headers_deadline(self):
+        budget_ms = STAGE["BUDGET_NS"] // 1_000_000
+        for index, step in enumerate(self.HEADER_CALLS, start=1):
+            with self.subTest(step=step):
+                code, lines, calls = self.job(lambda call: "killed" if call == index else None,
+                                              headers=True)
+                self.assertEqual(code, 1)
+                # A killed download is not retried at the fallback origin.
+                self.assertEqual(len(calls), index + 1)
+                self.assertEqual(lines, self.headers_lines(budget_ms, "deadline"))
+                self.assert_no_raw_output(calls)
+                # The wrapper exists only once the syntax check starts; no phase after headers ran.
+                self.assertIsNotNone(self.tree)
+                self.assertEqual("bin/musl-gcc" in self.tree, index == 5)
+                self.assertNotIn("verify", self.tree)
 
     def test_clock_outside_the_budget_reports_deadline_before_any_host_check(self):
         budget = STAGE["BUDGET_NS"]
