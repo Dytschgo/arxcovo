@@ -76,8 +76,8 @@ pub(super) fn reply(call: Call<'_>, drift: bool) -> Vec<u8> {
 }
 
 pub(super) struct Time {
-    n: usize,
-    fault: Option<(usize, Ns)>,
+    pub(super) n: usize,
+    pub(super) fault: Option<(usize, Ns)>,
 }
 impl Clock for Time {
     fn now(&mut self) -> Observation<Ns> {
@@ -130,9 +130,9 @@ enum Fault {
 }
 
 pub(super) struct Held {
-    steps: Vec<Step>,
+    pub(super) steps: Vec<Step>,
     fault: Option<(Step, Fault)>,
-    value: View<'static>,
+    pub(super) value: View<'static>,
     n: usize,
     change_at: usize,
 }
@@ -179,8 +179,8 @@ type Responder = Box<dyn FnOnce(&[u8]) -> Vec<u8>>;
 pub(super) struct Wire {
     // Fixture role is fixed even when the observed local credentials are corrupted.
     role: Role,
-    socket: Socket,
-    task: Task,
+    pub(super) socket: Socket,
+    pub(super) task: Task,
     packet: Option<Message<Handle>>,
     tail: Option<Message<Handle>>,
     pub(super) incoming: Vec<u8>,

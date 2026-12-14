@@ -1,7 +1,7 @@
-//! ADR 0101 proof 2. The installed crate includes this tree only in Linux
-//! tests. A standalone proof must build it separately with each role's libc
-//! and trusted local adapters. Native kernel transport is separate from live
-//! qualification.
+//! ADR 0101 account agreement. Proof 2 builds the test-linked roles from this
+//! tree with each role's libc and trusted local adapters. Production Linux
+//! builds compile it too, for the dormant D2-2 lookup service and client.
+//! Native kernel transport is separate from live qualification.
 
 mod account_codec;
 mod account_exchange;
@@ -24,3 +24,8 @@ mod owner_lookup;
     any(target_env = "gnu", target_env = "musl")
 ))]
 mod transport_uapi;
+
+/// The `arx-lookup` binary's entry into the audited exchange (ADR 0101).
+pub mod account_lookup {
+    pub use super::account_exchange::production::{ENDPOINT, LookupRefusal, run};
+}
