@@ -98,6 +98,14 @@ mod production_wire;
 ))]
 #[path = "qualification_production.rs"]
 pub(super) mod qualification_production;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[path = "userdb_varlink.rs"]
+pub(super) mod userdb_varlink;
 use custody::Snapshot;
 pub(super) use custody::{Sample, Step};
 use std::collections::{BTreeSet, VecDeque};

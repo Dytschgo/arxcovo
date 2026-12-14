@@ -149,9 +149,35 @@ fn read_line(stream: &mut UnixStream) -> Vec<u8> {
     line
 }
 
+/// A D-Bus error reply to `to` from `sender`, as systemd sends for a peer
+/// that already exited or is in no unit.
+fn error(to: &Call, sender: &str, client: &str) -> Vec<u8> {
+    let mut out = vec![b'l', 3, 1, 1];
+    out.extend([0; 12]);
+    text_field(&mut out, 4, "org.freedesktop.systemd1.NoUnitForPID");
+    number_field(&mut out, 5, to.serial);
+    text_field(&mut out, 6, client);
+    text_field(&mut out, 7, sender);
+    text_field(&mut out, 8, "s");
+    let mut body = Vec::new();
+    string(&mut body, "PID 4242 does not belong to any loaded unit.");
+    finish(out, 9, &body)
+}
+
 /// One scripted bus peer. `pid` and `uid` are the systemd owner's
 /// reported credentials. `extra` is sent after the last reply.
-fn serve(style: Style, mut stream: UnixStream, pid: u32, uid: u32, extra: Option<Vec<u8>>) {
+fn serve(style: Style, stream: UnixStream, pid: u32, uid: u32, extra: Option<Vec<u8>>) {
+    serve_with(style, stream, (pid, uid), extra, 0);
+}
+
+/// [`serve`], answering the first `rejected` `Get` calls with an error.
+fn serve_with(
+    style: Style,
+    mut stream: UnixStream,
+    (pid, uid): (u32, u32),
+    extra: Option<Vec<u8>>,
+    mut rejected: usize,
+) {
     let auth = read_line(&mut stream);
     let uid_text = hex::encode(geteuid().as_raw().to_string());
     assert_eq!(auth, format!("\0AUTH EXTERNAL {uid_text}\r\n").into_bytes());
@@ -188,6 +214,10 @@ fn serve(style: Style, mut stream: UnixStream, pid: u32, uid: u32, extra: Option
             }
             "GetConnectionUnixUser" => {
                 vec![reply(style, &call, driver, CLIENT, "u", &uid.to_le_bytes())]
+            }
+            "Get" if rejected > 0 => {
+                rejected -= 1;
+                vec![error(&call, SYSTEMD_OWNER, CLIENT)]
             }
             "Get" => {
                 assert_eq!(call.destination, SYSTEMD_OWNER);
@@ -303,13 +333,86 @@ fn an_unsolicited_frame_after_a_reply_is_never_quiet() {
 fn an_expired_deadline_refuses_before_any_byte() {
     let (client, mut server) = UnixStream::pair().unwrap();
     assert!(Bus::authenticate(OwnedFd::from(client), 0).is_err());
+    // The refused client end is closed: the server sees either an empty
+    // queue or end of stream, and never a byte.
     let mut byte = [0];
     server.set_nonblocking(true).unwrap();
+    let read = server.read(&mut byte);
     assert!(
-        server
-            .read(&mut byte)
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+        matches!(read, Ok(0)) || read.is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock),
+        "a byte was sent before the deadline refused"
     );
+}
+
+#[test]
+fn a_method_error_refuses_only_that_call_and_keeps_the_stream() {
+    fn get_or_reject(bus: &mut Bus) -> Observation<Option<Vec<u8>>> {
+        let mut body = Vec::new();
+        string(&mut body, "org.freedesktop.systemd1.Unit");
+        string(&mut body, "ActiveState");
+        bus.call_or_reject(
+            &Method {
+                destination: SYSTEMD_OWNER,
+                path: UNIT_OBJECT,
+                interface: "org.freedesktop.DBus.Properties",
+                member: "Get",
+                input: "ss",
+                output: "v",
+            },
+            &body,
+            None,
+            until(),
+        )
+    }
+    for style in [Style::Daemon, Style::Broker] {
+        let (client, server) = UnixStream::pair().unwrap();
+        let peer = thread::spawn(move || serve_with(style, server, (1, 0), None, 2));
+        let mut bus = Bus::authenticate(OwnedFd::from(client), until()).unwrap();
+        bus.identity(until()).unwrap();
+        // A well-formed error reply is a complete answer to that call alone.
+        assert_eq!(get_or_reject(&mut bus).unwrap(), None);
+        assert!(bus.quiet(until()).is_ok());
+        // The plain call reports it as a refusal, still in step.
+        assert!(get(&mut bus).is_err());
+        assert!(bus.quiet(until()).is_ok());
+        // The next request on the same stream proceeds.
+        assert_eq!(
+            get_or_reject(&mut bus).unwrap(),
+            Some(variant_string("activating"))
+        );
+        assert_eq!(get(&mut bus).unwrap(), variant_string("activating"));
+        drop(bus);
+        peer.join().unwrap();
+    }
+}
+
+#[test]
+fn error_frames_must_answer_exactly_this_call() {
+    let call = Call {
+        serial: 5,
+        member: String::new(),
+        destination: String::new(),
+        body: Vec::new(),
+    };
+    let good = error(&call, SYSTEMD_OWNER, CLIENT);
+    assert!(error_reply(&good, CLIENT, 5, SYSTEMD_OWNER).is_ok());
+    // Another serial, sender or destination, or a truncated frame, refuses.
+    assert!(error_reply(&good, CLIENT, 6, SYSTEMD_OWNER).is_err());
+    assert!(error_reply(&good, CLIENT, 5, ":1.2").is_err());
+    assert!(error_reply(&good, ":1.43", 5, SYSTEMD_OWNER).is_err());
+    assert!(error_reply(&good[..good.len() - 1], CLIENT, 5, SYSTEMD_OWNER).is_err());
+    // A method return or signal header is not an error frame.
+    let mut not_error = good.clone();
+    not_error[1] = 2;
+    assert!(error_reply(&not_error, CLIENT, 5, SYSTEMD_OWNER).is_err());
+    // An error without a name refuses.
+    let mut out = vec![b'l', 3, 1, 1];
+    out.extend([0; 12]);
+    number_field(&mut out, 5, 5);
+    text_field(&mut out, 6, CLIENT);
+    text_field(&mut out, 7, SYSTEMD_OWNER);
+    let nameless = finish(out, 9, &[]);
+    assert!(error_reply(&nameless, CLIENT, 5, SYSTEMD_OWNER).is_err());
 }
 
 #[test]

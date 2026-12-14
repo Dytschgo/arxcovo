@@ -42,15 +42,17 @@ impl Measure for Probe {
     }
 }
 
+/// Logs `("tighten" | "begin", until)` in call order.
 #[derive(Clone, Default)]
-struct Recorder(Rc<std::cell::RefCell<Vec<Option<Ns>>>>);
+struct Recorder(Rc<std::cell::RefCell<Vec<(&'static str, Ns)>>>);
 impl Cutoff for Recorder {
     fn tighten(&mut self, until: Ns) -> Observation<()> {
-        self.0.borrow_mut().push(Some(until));
+        self.0.borrow_mut().push(("tighten", until));
         Ok(())
     }
-    fn clear(&mut self) {
-        self.0.borrow_mut().push(None);
+    fn begin(&mut self, until: Ns) -> Observation<()> {
+        self.0.borrow_mut().push(("begin", until));
+        Ok(())
     }
 }
 
@@ -140,6 +142,26 @@ fn the_candidate_walks_all_eight_steps_in_order() {
 }
 
 #[test]
+fn a_failed_last_step_never_reads_as_a_finished_walk() {
+    let fixture = AccountFixture::new(PASSWD, GROUP);
+    let held = hold(fixture.clone(), far()).unwrap();
+    let probe = Probe::default();
+    let mut rig = rig(&fixture, Role::Candidate, &held, &probe);
+    for step in &STEPS[..7] {
+        sample(&mut rig, *step).unwrap();
+    }
+    probe.fail.set(true);
+    assert!(Custody::<()>::sample(&mut rig, Step::LastFresh, FAR).is_err());
+    assert!(!rig.finished());
+    // An expired cutoff on the last step refuses without advancing too.
+    probe.fail.set(false);
+    assert!(Custody::<()>::sample(&mut rig, Step::LastFresh, 1).is_err());
+    assert!(!rig.finished());
+    sample(&mut rig, Step::LastFresh).unwrap();
+    assert!(rig.finished());
+}
+
+#[test]
 fn an_out_of_order_step_refuses_without_advancing() {
     let fixture = AccountFixture::new(PASSWD, GROUP);
     let held = hold(fixture.clone(), far()).unwrap();
@@ -218,8 +240,21 @@ fn limits_only_tighten_and_a_new_service_connection_clears_them() {
     Custody::<()>::limit(&mut rig, first).unwrap();
     assert_eq!(
         *cutoff.0.borrow(),
-        [Some(first), Some(first - 1), Some(1), None, Some(first)]
+        [
+            ("tighten", first),
+            ("tighten", first - 1),
+            ("tighten", 1),
+            ("begin", FAR),
+            ("tighten", first),
+        ]
     );
+    // Only the service's own pre-connection view begins a connection.
+    Custody::<()>::observe(&mut rig, Some(&()), FAR).unwrap();
+    assert_eq!(cutoff.0.borrow().len(), 5);
+    let mut candidate = self::rig(&fixture, Role::Candidate, &held, &Probe::default());
+    let log = candidate.cutoff.clone();
+    Custody::<()>::observe(&mut candidate, None, FAR).unwrap();
+    assert!(log.0.borrow().is_empty());
     // An expired cutoff refuses the walk itself.
     assert!(Custody::<()>::observe(&mut rig, Some(&()), 1).is_err());
 }
@@ -252,22 +287,32 @@ fn the_watchdog_expires_a_blocked_call_past_its_cutoff() {
     let (fired, expire) = flagged();
     let dog = Watchdog::spawn(expire).unwrap();
     let watch = dog.watch();
-    let armed = watch.arm(after_ms(30)).unwrap();
+    watch.begin(after_ms(30)).unwrap();
     assert_eq!(settle(&fired, 2_000), 1);
-    drop(armed);
     drop(dog);
 }
 
 #[test]
-fn disarm_on_return_ends_the_bracket() {
+fn a_bracket_disarms_on_every_return_path() {
     let (fired, expire) = flagged();
     let dog = Watchdog::spawn(expire).unwrap();
     let watch = dog.watch();
     {
-        let _armed = watch.arm(after_ms(80)).unwrap();
+        watch.begin(after_ms(80)).unwrap();
+        let _bracket = Bracket(&watch);
         assert!(watch.armed().is_some());
     }
     assert!(watch.armed().is_none());
+    // A refusal returning through `?` disarms as well.
+    let refused = || -> Observation<()> {
+        watch.begin(after_ms(80))?;
+        let _bracket = Bracket(&watch);
+        watch.arm(after_ms(70))?;
+        Err(Missing)
+    };
+    assert!(refused().is_err());
+    assert!(watch.armed().is_none());
+    // Nothing stays armed for the idle wait.
     assert_eq!(settle(&fired, 250), 0);
     drop(dog);
 }
@@ -283,17 +328,65 @@ fn a_custody_limit_tightens_but_never_arms() {
     assert!(watch.armed().is_none());
     assert!(Cutoff::tighten(&mut watch, soon + 1).is_err());
     // A request armed later is held to the earlier limit.
-    let armed = watch.arm(after_ms(60_000)).unwrap();
+    watch.arm(after_ms(60_000)).unwrap();
     assert_eq!(watch.armed(), Some(soon));
     assert_eq!(settle(&fired, 2_000), 1);
-    drop(armed);
-    // A new connection clears both.
-    Cutoff::clear(&mut watch);
-    assert!(watch.armed().is_none());
-    let armed = watch.arm(after_ms(60_000)).unwrap();
+    // A new connection drops both the armed cutoff and the ceiling.
+    Cutoff::begin(&mut watch, after_ms(60_000)).unwrap();
     assert!(watch.armed().is_some_and(|until| until > soon));
     assert!(watch.arm(FAR).is_err());
-    drop(armed);
+    let tighter = after_ms(30_000);
+    watch.arm(tighter).unwrap();
+    assert_eq!(watch.armed(), Some(tighter));
+    watch.disarm();
+    assert!(watch.armed().is_none());
+    drop(dog);
+}
+
+/// A measurement that blocks until the watchdog fires (bounded at 5 s).
+struct Stall(Arc<AtomicUsize>);
+impl Measure for Stall {
+    fn measure(&mut self, _: &[u8], _: &[u8], _: Ns) -> Observation<Measured> {
+        let end = Instant::now() + Duration::from_secs(5);
+        while self.0.load(Ordering::SeqCst) == 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(Missing)
+    }
+    fn recheck(&mut self, _: Ns) -> Observation<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_read_blocked_before_qualification_is_expired() {
+    let fixture = AccountFixture::new(PASSWD, GROUP);
+    let held = hold(fixture.clone(), far()).unwrap();
+    let (fired, expire) = flagged();
+    let dog = Watchdog::spawn(expire).unwrap();
+    let view = View {
+        epoch: MEASURED.epoch,
+        files: held.files(),
+        policy: MEASURED.policy,
+        candidate_launch: MEASURED.candidate_launch,
+        service_launch: MEASURED.service_launch,
+    };
+    let mut custody = ProductionCustody::new(
+        fixture,
+        Role::Service,
+        view,
+        (Stall(Arc::clone(&fired)), dog.watch()),
+        far(),
+    )
+    .unwrap();
+    // Nothing is armed while idle.
+    assert!(dog.watch().armed().is_none());
+    // The pre-connection view arms before its first blocking read, so a
+    // read that stalls before any request is qualified is still expired.
+    let started = Instant::now();
+    assert!(Custody::<()>::observe(&mut custody, None, after_ms(50)).is_err());
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() < Duration::from_secs(4));
     drop(dog);
 }
 
@@ -306,6 +399,18 @@ fn the_bounded_worker_returns_in_time_results() {
     });
     assert_eq!(result, Ok(7));
     assert!(!bounded.busy());
+}
+
+#[test]
+fn back_to_back_checks_never_see_a_stale_busy_slot() {
+    let bounded = Bounded::default();
+    for round in 0..200 {
+        assert_eq!(
+            bounded.run(Duration::from_secs(5), move |_| round),
+            Ok(round)
+        );
+        assert!(!bounded.busy(), "{round}");
+    }
 }
 
 #[test]

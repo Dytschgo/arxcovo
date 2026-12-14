@@ -6,7 +6,7 @@ use super::*;
 use crate::service::native::owner_handles::AccountFixture;
 use std::{
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -233,12 +233,128 @@ impl Host for Spy {
 }
 
 #[test]
+fn the_lookup_seals_itself_before_anything_else() {
+    // A failed seal refuses before any read, bind or readiness.
+    let mut spy = Spy::default();
+    let mut calls = 0;
+    let stopped = serve_sealed(&EXPECTED, &mut spy, future(), || {
+        calls += 1;
+        Err(Missing)
+    });
+    assert_eq!(stopped, Stopped::Refused(LookupRefusal::Unavailable));
+    assert_eq!(calls, 1);
+    assert_eq!((spy.ready, spy.healthy), (0, 0));
+    // A sealed lookup goes on to enrollment, which this host refuses. The
+    // stub stands in for the real seal so the test runner stays unsealed.
+    let mut calls = 0;
+    let stopped = serve_sealed(&EXPECTED, &mut spy, future(), || {
+        calls += 1;
+        Ok(())
+    });
+    assert!(matches!(stopped, Stopped::Refused(_)));
+    assert_ne!(stopped, Stopped::Refused(LookupRefusal::Unavailable));
+    assert_eq!(calls, 1);
+    assert_eq!((spy.ready, spy.healthy), (0, 0));
+    // The production entry point passes the real seal.
+    let _production: fn(&Expected<'_>, &mut Spy, Ns) -> Stopped = serve_host;
+    let source = include_str!("agreed_resolver.rs");
+    assert!(source.contains("serve_sealed(expected, host, startup, seal)"));
+}
+
+#[test]
+fn the_host_disarms_before_readiness_and_after_every_connection() {
+    let fired = Arc::new(AtomicUsize::new(0));
+    let flag = Arc::clone(&fired);
+    let dog = Watchdog::spawn(Box::new(move || {
+        flag.fetch_add(1, Ordering::SeqCst);
+    }))
+    .unwrap();
+    let watch = dog.watch();
+    let mut spy = Spy::default();
+    let mut watched = Watched {
+        host: &mut spy,
+        manager: ManagerWatch::default(),
+        watch: watch.clone(),
+    };
+    watch.begin(future()).unwrap();
+    assert!(watched.ready());
+    assert!(watch.armed().is_none());
+    for _ in 0..3 {
+        watch.begin(future()).unwrap();
+        assert!(watched.healthy());
+        assert!(watch.armed().is_none());
+    }
+    // Disarmed even when the manager stops the service.
+    let stopped = ManagerWatch::default();
+    stopped.set(super::super::manager_production::LOST);
+    watched.manager = stopped;
+    watch.begin(future()).unwrap();
+    assert!(!watched.healthy());
+    assert!(watch.armed().is_none());
+    drop(watched);
+    assert_eq!((spy.ready, spy.healthy), (1, 3));
+    assert_eq!(fired.load(Ordering::SeqCst), 0);
+}
+
+const SEAL_CHILD: &str = "ARX_LOOKUP_SEAL_CHILD";
+
+/// Real kernel evidence for Option 1A, in a re-executed copy of this test
+/// binary so the runner itself is never sealed: the production seal reports
+/// `NoNewPrivs: 1` and `Seccomp: 2`, and a later exec is killed (`SIGSYS`).
+#[test]
+fn the_production_seal_kills_any_later_exec() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::{Command, Stdio};
+
+    if std::env::var_os(SEAL_CHILD).is_some() {
+        seal().expect("seal");
+        println!("arx-lookup-sealed");
+        std::io::stdout().flush().unwrap();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        let error = Command::new("/bin/true").exec();
+        // Unreachable under the seal: the exec is killed, not refused.
+        eprintln!("exec returned: {error}");
+        std::process::exit(3);
+    }
+    let path = module_path!();
+    let name = format!(
+        "{}::the_production_seal_kills_any_later_exec",
+        path.split_once("::").map_or(path, |(_, rest)| rest)
+    );
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+        .env(SEAL_CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut sealed_line = false;
+    let mut line = String::new();
+    while stdout.read_line(&mut line).unwrap() > 0 {
+        if line.trim_end() == "arx-lookup-sealed" {
+            sealed_line = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(sealed_line, "the child never reported its seal");
+    // `arxd`'s own every-sample evidence, read from outside the child.
+    let status = HostDisk.status(child.id()).unwrap();
+    let facts = status_facts(&status).unwrap();
+    assert_eq!(facts.pid, child.id());
+    assert!(facts.nnp && facts.seccomp == Some(2) && sealed(&facts));
+    child.stdin.take().unwrap().write_all(b"exec\n").unwrap();
+    let exit = child.wait().unwrap();
+    assert_eq!(exit.signal(), Some(libc::SIGSYS), "{exit:?}");
+}
+
+#[test]
 fn the_lookup_service_refuses_before_binding_or_readiness_unless_enrolled() {
     let mut spy = Spy::default();
-    assert!(matches!(
-        serve_host(&EXPECTED, &mut spy, future()),
-        Stopped::Refused(_)
-    ));
     // Only the enrolled static identity may serve, whatever the files say.
     let fixture = AccountFixture::new(PASSWD, GROUP);
     let bytes = manifest(image_digest());
@@ -259,9 +375,11 @@ fn the_lookup_service_refuses_before_binding_or_readiness_unless_enrolled() {
 fn a_manager_owner_change_stops_the_service_at_its_next_health_check() {
     let mut spy = Spy::default();
     let manager = ManagerWatch::default();
+    let dog = Watchdog::spawn(Box::new(|| {})).unwrap();
     let mut watched = Watched {
         host: &mut spy,
         manager: manager.clone(),
+        watch: dog.watch(),
     };
     assert!(watched.ready() && watched.healthy());
     // daemon-reexec: the pinned owner can never match again.
@@ -275,6 +393,7 @@ fn a_manager_owner_change_stops_the_service_at_its_next_health_check() {
     let mut watched = Watched {
         host: &mut spy,
         manager: lost,
+        watch: dog.watch(),
     };
     assert!(!watched.healthy());
 }

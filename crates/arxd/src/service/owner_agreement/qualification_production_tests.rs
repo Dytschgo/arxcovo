@@ -1,7 +1,9 @@
 use super::super::super::owner_compare::{Group, Lookup, Membership, Passwd};
 use super::super::{Epoch, Operation};
+use super::userdb::{Group as UserdbGroup, User};
 use super::*;
 use crate::service::native::owner_handles::AccountFixture;
+use std::collections::BTreeMap;
 
 const UBUNTU: &str = "# /etc/nsswitch.conf\n#\n# Example configuration of GNU Name Service Switch functionality.\n\n\
 passwd:         files systemd\ngroup:          files systemd\nshadow:         files systemd\n\
@@ -114,6 +116,10 @@ struct Fake {
     nsswitch: Vec<u8>,
     nscd: bool,
     reads: usize,
+    /// Scripted userdb answers by `{query:?}`; `None` is unavailable.
+    /// Unscripted: `NoRecordFound` (no memberships for `Memberships`).
+    userdb: BTreeMap<String, Option<Answer>>,
+    asked: Vec<String>,
 }
 
 impl Default for Fake {
@@ -125,8 +131,38 @@ impl Default for Fake {
             nsswitch: NSS.to_vec(),
             nscd: false,
             reads: 0,
+            userdb: BTreeMap::new(),
+            asked: Vec::new(),
         }
     }
+}
+
+impl Fake {
+    fn script(mut self, query: Query<'_>, answer: Option<Answer>) -> Self {
+        self.userdb.insert(format!("{query:?}"), answer);
+        self
+    }
+}
+
+fn user(name: &str, uid: u32, gid: u32) -> Option<Answer> {
+    Some(Answer::User(User {
+        name: name.into(),
+        uid,
+        gid,
+    }))
+}
+
+fn group(name: &str, gid: u32) -> Option<Answer> {
+    Some(Answer::Group(UserdbGroup {
+        name: name.into(),
+        gid,
+    }))
+}
+
+fn members(names: &[&str]) -> Option<Answer> {
+    Some(Answer::Memberships(
+        names.iter().map(|n| (*n).to_owned()).collect(),
+    ))
 }
 
 impl Source for &mut Fake {
@@ -142,6 +178,15 @@ impl Source for &mut Fake {
     }
     fn no_nscd(&mut self) -> Observation<bool> {
         Ok(!self.nscd)
+    }
+    fn userdb(&mut self, query: Query<'_>) -> Observation<Answer> {
+        let key = format!("{query:?}");
+        self.asked.push(key.clone());
+        match self.userdb.get(&key) {
+            Some(answer) => answer.clone().ok_or(Missing),
+            None if matches!(query, Query::Memberships(_)) => Ok(Answer::Memberships(Vec::new())),
+            None => Ok(Answer::Absent),
+        }
     }
 }
 
@@ -394,4 +439,253 @@ fn the_host_source_rereads_the_enrolled_account_origin() {
     let mut q = Live::new(Role::Candidate, call("owner"), HELD, source, ());
     q.until = until;
     assert_eq!(q.check_live("owner"), Err(Error::Unverified));
+}
+
+#[test]
+fn the_userdb_dispatch_follows_each_account_database() {
+    let all = Userdb {
+        passwd: true,
+        group: true,
+        initgroups: true,
+    };
+    assert_eq!(dispatch(UBUNTU.as_bytes()), Ok(all));
+    assert_eq!(dispatch(ARCH.as_bytes()), Ok(all));
+    assert_eq!(
+        dispatch(b"passwd: files\ngroup: files\n"),
+        Ok(Userdb::default())
+    );
+    assert_eq!(
+        dispatch(b"passwd: files systemd\ngroup: files systemd\ninitgroups: files\n"),
+        Ok(Userdb {
+            initgroups: false,
+            ..all
+        })
+    );
+    // Without an `initgroups` line glibc uses `group`'s providers.
+    assert_eq!(
+        dispatch(b"passwd: files\ngroup: files [SUCCESS=merge] systemd\n"),
+        Ok(Userdb {
+            passwd: false,
+            ..all
+        })
+    );
+    assert_eq!(
+        dispatch(b"passwd: files # systemd\ngroup: files\n"),
+        Ok(Userdb::default())
+    );
+    assert!(dispatch(b"passwd: files ldap\ngroup: files\n").is_err());
+}
+
+const RAW: &[u32] = &[1000, 100];
+
+fn complete(fake: &mut Fake) -> Result<(), Error> {
+    live(Role::Service, fake).verify_complete(answers(RAW), PACKING)
+}
+
+#[test]
+fn a_matching_userdb_record_passes() {
+    let mut fake = Fake::default()
+        .script(Query::UserName("owner"), user("owner", 1000, 1000))
+        .script(Query::Uid(1000), user("owner", 1000, 1000))
+        .script(Query::Gid(1000), group("owner", 1000))
+        .script(Query::Memberships("owner"), members(&["users"]))
+        .script(Query::GroupName("users"), group("users", 100));
+    assert_eq!(complete(&mut fake), Ok(()));
+    assert_eq!(
+        fake.asked,
+        [
+            "UserName(\"owner\")",
+            "Uid(1000)",
+            "Gid(1000)",
+            "GroupName(\"sudo\")",
+            "GroupName(\"wheel\")",
+            "Memberships(\"owner\")",
+            "GroupName(\"users\")",
+        ]
+    );
+    // Every call asks again: nothing is cached between requests.
+    assert_eq!(complete(&mut fake), Ok(()));
+    assert_eq!(fake.asked.len(), 14);
+}
+
+#[test]
+fn a_definitive_negative_explained_by_the_held_files_passes() {
+    // userdb knows nobody; `/etc/passwd` and `/etc/group` hold everything.
+    let mut fake = Fake::default();
+    assert_eq!(complete(&mut fake), Ok(()));
+    assert_eq!(fake.asked.len(), 6);
+    // A negative the held files cannot explain refuses.
+    let mut fake = Fake::default();
+    let mut other = answers(RAW);
+    let stranger = Passwd {
+        login: "owner",
+        uid: 1001,
+        primary_gid: 1000,
+        shell: b"/bin/bash",
+    };
+    other.reverse_uid = 1001;
+    other.reverse = Lookup::One(stranger);
+    assert_eq!(
+        live(Role::Service, &mut fake).verify_complete(other, PACKING),
+        Err(Error::Unverified)
+    );
+}
+
+#[test]
+fn a_hidden_userdb_failure_refuses_even_with_matching_local_files() {
+    // Each query in turn is unavailable (ServiceNotAvailable, a closed or
+    // missing socket, a timeout or a malformed reply all arrive as this).
+    for query in [
+        Query::UserName("owner"),
+        Query::Uid(1000),
+        Query::Gid(1000),
+        Query::GroupName("sudo"),
+        Query::GroupName("wheel"),
+        Query::Memberships("owner"),
+    ] {
+        let mut fake = Fake::default().script(query, None);
+        assert_eq!(complete(&mut fake), Err(Error::Unavailable), "{query:?}");
+    }
+    let mut fake = Fake::default()
+        .script(Query::Memberships("owner"), members(&["users"]))
+        .script(Query::GroupName("users"), None);
+    assert_eq!(complete(&mut fake), Err(Error::Unavailable));
+    // The service's absence check needs userdb's negative too.
+    let mut fake = Fake::default().script(Query::GroupName("sudo"), None);
+    assert_eq!(
+        live(Role::Service, &mut fake).confirm_absence("owner", c"sudo"),
+        Err(Error::Unavailable)
+    );
+}
+
+#[test]
+fn a_divergent_userdb_record_refuses() {
+    for fake in [
+        Fake::default().script(Query::UserName("owner"), user("owner", 1001, 1000)),
+        Fake::default().script(Query::UserName("owner"), user("owner", 1000, 1001)),
+        Fake::default().script(Query::Uid(1000), user("other", 1000, 1000)),
+        Fake::default().script(Query::Gid(1000), group("staff", 1000)),
+        // A group the host reported absent exists in userdb.
+        Fake::default().script(Query::GroupName("sudo"), group("sudo", 27)),
+        Fake::default().script(Query::GroupName("wheel"), group("wheel", 10)),
+        // A userdb membership missing from the host list.
+        Fake::default()
+            .script(Query::Memberships("owner"), members(&["users", "docker"]))
+            .script(Query::GroupName("docker"), group("docker", 998)),
+        // A membership whose group userdb cannot name.
+        Fake::default().script(Query::Memberships("owner"), members(&["ghost"])),
+        // A wrong kind of answer.
+        Fake::default().script(Query::Memberships("owner"), Some(Answer::Absent)),
+        Fake::default().script(Query::Gid(1000), user("owner", 1000, 1000)),
+    ] {
+        let mut fake = fake;
+        assert_eq!(
+            complete(&mut fake),
+            Err(Error::Unverified),
+            "{:?}",
+            fake.userdb
+        );
+    }
+    // A host GID that no source explains refuses.
+    let mut fake = Fake::default();
+    assert_eq!(
+        live(Role::Service, &mut fake).verify_complete(answers(&[1000, 100, 7]), PACKING),
+        Err(Error::Unverified)
+    );
+    let mut fake = Fake::default().script(Query::GroupName("sudo"), group("sudo", 27));
+    assert_eq!(
+        live(Role::Service, &mut fake).confirm_absence("owner", c"sudo"),
+        Err(Error::Unverified)
+    );
+    // An expired cutoff refuses before asking.
+    let mut fake = Fake {
+        now: 100,
+        ..Fake::default()
+    };
+    assert_eq!(complete(&mut fake), Err(Error::Unverified));
+    assert!(fake.asked.is_empty());
+}
+
+#[test]
+fn merged_group_dispatch_checks_groups_and_memberships_only() {
+    const MERGE: &[u8] = b"passwd: files\ngroup: files [SUCCESS=merge] systemd\n";
+    let held = Held {
+        nsswitch: MERGE,
+        ..HELD
+    };
+    let merged = || Fake {
+        nsswitch: MERGE.to_vec(),
+        ..Fake::default()
+    };
+    let check = |fake: &mut Fake| {
+        Live::new(Role::Service, call("owner"), held, fake, ())
+            .verify_complete(answers(RAW), PACKING)
+    };
+    // The definitive negative: the held files explain every group.
+    let mut fake = merged();
+    assert_eq!(check(&mut fake), Ok(()));
+    assert_eq!(
+        fake.asked,
+        [
+            "Gid(1000)",
+            "GroupName(\"sudo\")",
+            "GroupName(\"wheel\")",
+            "Memberships(\"owner\")",
+        ]
+    );
+    // Merged records and memberships that agree.
+    let mut fake = merged()
+        .script(Query::Gid(1000), group("owner", 1000))
+        .script(Query::Memberships("owner"), members(&["users"]))
+        .script(Query::GroupName("users"), group("users", 100));
+    assert_eq!(check(&mut fake), Ok(()));
+    // UNAVAIL refuses: glibc would silently merge files alone.
+    for query in [
+        Query::Gid(1000),
+        Query::GroupName("wheel"),
+        Query::Memberships("owner"),
+    ] {
+        let mut fake = merged().script(query, None);
+        assert_eq!(check(&mut fake), Err(Error::Unavailable), "{query:?}");
+    }
+    let mut fake = merged().script(Query::Memberships("owner"), members(&["docker"]));
+    assert_eq!(check(&mut fake), Err(Error::Unverified));
+    // The absence check asks for the group's definitive negative.
+    let mut fake = merged();
+    let mut q = Live::new(Role::Service, call("owner"), held, &mut fake, ());
+    assert_eq!(q.confirm_absence("owner", c"wheel"), Ok(()));
+    drop(q);
+    assert_eq!(fake.asked, ["GroupName(\"wheel\")"]);
+    let mut fake = merged().script(Query::GroupName("wheel"), None);
+    let mut q = Live::new(Role::Service, call("owner"), held, &mut fake, ());
+    assert_eq!(
+        q.confirm_absence("owner", c"wheel"),
+        Err(Error::Unavailable)
+    );
+}
+
+#[test]
+fn files_only_dispatch_and_the_candidate_never_ask_userdb() {
+    const FILES: &[u8] = b"passwd: files\ngroup: files\n";
+    let held = Held {
+        nsswitch: FILES,
+        ..HELD
+    };
+    let mut fake = Fake {
+        nsswitch: FILES.to_vec(),
+        ..Fake::default()
+    }
+    .script(Query::UserName("owner"), None);
+    let mut q = Live::new(Role::Service, call("owner"), held, &mut fake, ());
+    assert_eq!(q.verify_complete(answers(RAW), PACKING), Ok(()));
+    assert_eq!(q.confirm_absence("owner", c"sudo"), Ok(()));
+    drop(q);
+    assert!(fake.asked.is_empty());
+    // The static candidate reads files only, whatever the dispatch.
+    let mut fake = Fake::default().script(Query::UserName("owner"), None);
+    let mut q = live(Role::Candidate, &mut fake);
+    assert_eq!(q.verify_complete(answers(RAW), PACKING), Ok(()));
+    assert_eq!(q.confirm_absence("owner", c"sudo"), Ok(()));
+    drop(q);
+    assert!(fake.asked.is_empty());
 }

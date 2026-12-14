@@ -36,6 +36,8 @@ use super::production_wire::{self as wire, DRIVER, DRIVER_PATH, Expected, Method
 
 const PATH: &str = "/run/dbus/system_bus_socket";
 const SYSTEMD: &str = "org.freedesktop.systemd1";
+/// D-Bus message type `ERROR`.
+const ERROR: u8 = 3;
 
 /// The one admitted local caller class per role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,13 +169,31 @@ impl Bus {
     }
 
     fn frame(&self, expected: Expected<'_>, until: Ns) -> Observation<Vec<u8>> {
+        self.frame_or_error(expected, until)?.ok_or(Missing)
+    }
+
+    // One whole frame. `None` is a well-formed error reply to exactly the
+    // expected call from its destination, so the stream stays in step.
+    fn frame_or_error(&self, expected: Expected<'_>, until: Ns) -> Observation<Option<Vec<u8>>> {
         let mut packet = [0; wire::MAX];
         let mut head = [0; 16];
         self.read(&mut head, until)?;
+        if head[1] == ERROR {
+            let Expected::Reply { serial, sender, .. } = expected else {
+                return Err(Missing);
+            };
+            let len = error_length(&head)?;
+            packet[..16].copy_from_slice(&head);
+            self.read(&mut packet[16..len], until)?;
+            error_reply(&packet[..len], &self.client, serial, sender)?;
+            return Ok(None);
+        }
         let len = wire::length(&head)?;
         packet[..16].copy_from_slice(&head);
         self.read(&mut packet[16..len], until)?;
-        Ok(wire::decode(&packet[..len], &self.client, expected)?.to_vec())
+        Ok(Some(
+            wire::decode(&packet[..len], &self.client, expected)?.to_vec(),
+        ))
     }
 
     /// Nothing unread and no hangup: no signal, error or second reply.
@@ -245,12 +265,25 @@ impl Bus {
         pass: Option<&Pidfd>,
         until: Ns,
     ) -> Observation<Vec<u8>> {
+        self.call_or_reject(method, body, pass, until)?
+            .ok_or(Missing)
+    }
+
+    /// Like [`Bus::call`], but a well-formed D-Bus error reply to this call
+    /// is `Ok(None)`: a complete answer that refuses only this request.
+    pub(super) fn call_or_reject(
+        &mut self,
+        method: &Method<'_>,
+        body: &[u8],
+        pass: Option<&Pidfd>,
+        until: Ns,
+    ) -> Observation<Option<Vec<u8>>> {
         require((method.input == "h") == pass.is_some())?;
         self.serial = self.serial.checked_add(1).ok_or(Missing)?;
         let bytes = method.encode(self.serial, body);
         require(bytes.len() <= wire::MAX)?;
         self.send(&bytes, pass, until)?;
-        self.frame(
+        self.frame_or_error(
             Expected::Reply {
                 serial: self.serial,
                 sender: method.destination,
@@ -258,6 +291,104 @@ impl Bus {
             },
             until,
         )
+    }
+}
+
+fn u32_le(bytes: &[u8]) -> Observation<u32> {
+    Ok(u32::from_le_bytes(bytes.try_into().map_err(|_| Missing)?))
+}
+
+/// The length of a little-endian version-1 `ERROR` frame within the codec
+/// bound. Its body may be empty.
+fn error_length(head: &[u8; 16]) -> Observation<usize> {
+    require(head[0] == b'l' && head[1] == ERROR && head[2] & !7 == 0 && head[3] == 1)?;
+    require(u32_le(&head[8..12])? != 0)?;
+    let body = usize::try_from(u32_le(&head[4..8])?).map_err(|_| Missing)?;
+    let fields = usize::try_from(u32_le(&head[12..])?).map_err(|_| Missing)?;
+    require((1..=wire::MAX).contains(&fields) && body <= wire::MAX)?;
+    let len = 16 + fields.next_multiple_of(8) + body;
+    require(len <= wire::MAX)?;
+    Ok(len)
+}
+
+fn take<'a>(bytes: &mut &'a [u8], len: usize) -> Observation<&'a [u8]> {
+    let (value, rest) = bytes.split_at_checked(len).ok_or(Missing)?;
+    *bytes = rest;
+    Ok(value)
+}
+
+fn field_text<'a>(bytes: &mut &'a [u8], short: bool) -> Observation<&'a str> {
+    let len = if short {
+        usize::from(take(bytes, 1)?[0])
+    } else {
+        usize::try_from(u32_le(take(bytes, 4)?)?).map_err(|_| Missing)?
+    };
+    let value = take(bytes, len)?;
+    require(!value.contains(&0) && take(bytes, 1)? == [0])?;
+    std::str::from_utf8(value).map_err(|_| Missing)
+}
+
+/// A complete error reply to `serial` from `sender`, addressed to `client`:
+/// an error name, no path, interface or member, no fds, and either no body
+/// or exactly one string.
+fn error_reply(bytes: &[u8], client: &str, serial: u32, sender: &str) -> Observation<()> {
+    let head = bytes.first_chunk::<16>().ok_or(Missing)?;
+    require(error_length(head)? == bytes.len())?;
+    let end = 16 + usize::try_from(u32_le(&head[12..])?).map_err(|_| Missing)?;
+    let padded = end.next_multiple_of(8);
+    require(bytes[end..padded].iter().all(|b| *b == 0))?;
+    let mut fields = &bytes[16..end];
+    let body = &bytes[padded..];
+    let mut seen = [false; 10];
+    let mut texts = [""; 10];
+    let mut reply = 0;
+    while !fields.is_empty() {
+        let code = usize::from(take(&mut fields, 1)?[0]);
+        require(code < seen.len() && !seen[code])?;
+        seen[code] = true;
+        let kind = take(&mut fields, 3)?;
+        match code {
+            4 | 6 | 7 => {
+                require(kind == b"\x01s\0")?;
+                texts[code] = field_text(&mut fields, false)?;
+            }
+            8 => {
+                require(kind == b"\x01g\0")?;
+                texts[code] = field_text(&mut fields, true)?;
+            }
+            5 | 9 => {
+                require(kind == b"\x01u\0")?;
+                let n = u32_le(take(&mut fields, 4)?)?;
+                if code == 5 {
+                    reply = n;
+                } else {
+                    require(n == 0)?;
+                }
+            }
+            _ => return Err(Missing),
+        }
+        if !fields.is_empty() {
+            let used = end - fields.len();
+            let padding = used.next_multiple_of(8) - used;
+            require(take(&mut fields, padding)?.iter().all(|b| *b == 0) && !fields.is_empty())?;
+        }
+    }
+    let name = texts[4];
+    require(
+        serial != 0
+            && reply == serial
+            && name.len() <= 255
+            && name.contains('.')
+            && !name.starts_with('.')
+            && !name.ends_with('.')
+            && texts[6] == client
+            && wire::unique(client)
+            && texts[7] == sender,
+    )?;
+    match (seen[8], texts[8]) {
+        (false, _) => require(body.is_empty()),
+        (true, "s") => wire::single_string(body).map(|_| ()),
+        _ => Err(Missing),
     }
 }
 

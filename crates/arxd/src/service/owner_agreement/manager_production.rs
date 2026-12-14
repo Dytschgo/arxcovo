@@ -6,6 +6,14 @@
 //! facts, the pinned on-disk unit bytes and live kernel task credentials are
 //! authority. The bus identifies a live unit; it cannot establish which
 //! executable was used at launch (see `enrollment_production`).
+//!
+//! Exec continuity of the lookup (owner 2026-12-14, Option 1A): the lookup
+//! seals itself with a no-exec seccomp filter before it binds or signals
+//! readiness, so it can never become another image. Every sample requires
+//! its main task's own `/proc/<pid>/status` to show `NoNewPrivs: 1` and
+//! filter-mode `Seccomp: 2`, the live unit to report `Restart=no`,
+//! `NRestarts=0` and `MemoryDenyWriteExecute=yes`, and the release manifest
+//! and on-disk image to match the enrolled pins.
 #![forbid(unsafe_code)]
 
 use super::bus_production::{Bus, Caller};
@@ -24,9 +32,48 @@ const UNIT_IFACE: &str = "org.freedesktop.systemd1.Unit";
 const SERVICE_IFACE: &str = "org.freedesktop.systemd1.Service";
 const TEXT_BYTES: usize = 64 << 10;
 
-/// The pinned `arx-lookup.service` and its identity policy. The D2-2 switch
-/// installs both and moves the unit to `Type=notify`.
-pub(super) const LOOKUP_UNIT: &[u8] =
+/// The pinned D2-2 `arx-lookup.service`. B2 installs exactly these bytes as
+/// `packaging/linux/arx-lookup.service` in the same switch that enrolls the
+/// lookup. Against the dormant d2-1 file, `Type=notify` and
+/// `MemoryDenyWriteExecute=yes` are the only directive changes; a test keeps
+/// the two files aligned until then.
+pub(super) const LOOKUP_UNIT: &[u8] = concat!(
+    "# ADR 0101 account lookup service (D2-2). The binary refuses before\n",
+    "# binding until a release generation enrolls it, and seals itself against\n",
+    "# exec first. Static identity only (lookup identity option 1).\n",
+    "[Unit]\n",
+    "Description=Arxcovo account lookup service\n",
+    "After=dbus.service\n",
+    "\n",
+    "[Service]\n",
+    "Type=notify\n",
+    "User=arx-lookup\n",
+    "Group=arx-lookup\n",
+    "ExecStart=/usr/local/libexec/arxcovo/arx-lookup\n",
+    "Restart=no\n",
+    "TimeoutStopSec=5s\n",
+    "# Limited-root arxd holds no DAC override, so the socket node must admit its\n",
+    "# connect. The exchange authenticates every peer from kernel credentials.\n",
+    "RuntimeDirectory=arxcovo-lookup\n",
+    "RuntimeDirectoryMode=0755\n",
+    "UMask=0000\n",
+    "StandardInput=null\n",
+    "NoNewPrivileges=yes\n",
+    "MemoryDenyWriteExecute=yes\n",
+    "CapabilityBoundingSet=\n",
+    "AmbientCapabilities=\n",
+    "RestrictNamespaces=yes\n",
+    "RestrictSUIDSGID=yes\n",
+    "ProtectSystem=strict\n",
+    "ProtectHome=read-only\n",
+    "PrivateTmp=yes\n",
+    "RemoveIPC=yes\n",
+    "LimitCORE=0\n",
+)
+.as_bytes();
+/// The dormant d2-1 packaged unit, for the alignment test only.
+#[cfg(test)]
+pub(super) const PACKAGED_LOOKUP_UNIT: &[u8] =
     include_bytes!("../../../../../packaging/linux/arx-lookup.service");
 pub(super) const LOOKUP_SYSUSERS: &[u8] =
     include_bytes!("../../../../../packaging/linux/arx-lookup.sysusers.conf");
@@ -62,6 +109,12 @@ pub(super) struct UnitFacts<'a> {
     pub(super) user: &'a str,
     /// All five capability sets of the main task and both unit sets empty.
     pub(super) no_capabilities: bool,
+    /// The disposable lookup: live `Restart=no` and `NRestarts=0`, so a
+    /// stopped lookup is never silently replaced by a new invocation.
+    pub(super) never_restarts: bool,
+    /// The sealed lookup: `MemoryDenyWriteExecute=yes` on the unit and a
+    /// filter-mode seccomp (`Seccomp: 2`) on the live main task.
+    pub(super) sealed: bool,
 }
 
 impl UnitFacts<'_> {
@@ -82,6 +135,8 @@ pub(super) const CANDIDATE: UnitFacts<'static> = UnitFacts {
     service_type: "notify",
     user: "",
     no_capabilities: false,
+    never_restarts: false,
+    sealed: false,
 };
 
 /// `arx-lookup.service` as `arxd` observes it.
@@ -96,6 +151,8 @@ pub(super) const SERVICE: UnitFacts<'static> = UnitFacts {
     service_type: "notify",
     user: LOOKUP_USER,
     no_capabilities: true,
+    never_restarts: true,
+    sealed: true,
 };
 
 /// The kernel identity class of the observed main task.
@@ -139,7 +196,10 @@ fn number(text: &str) -> Observation<u32> {
 
 /// The static `arx-lookup` identity from the held account bytes: exactly one
 /// locked system record (`1..=999`, `uid == gid`, `nologin`), no alias of
-/// its UID or GID, and its same-named group without members.
+/// its UID or GID, its same-named group without members, and no other
+/// account whose primary group it is. The passwd password field must be the
+/// shadow marker `x` or a lock (`*`, or any `!` prefix), never empty; the
+/// installed lock itself is [`lookup_locked`] evidence.
 pub(super) fn lookup_identity(passwd: &[u8], group: &[u8]) -> Observation<Identity> {
     let passwd = std::str::from_utf8(passwd).map_err(|_| Missing)?;
     let group = std::str::from_utf8(group).map_err(|_| Missing)?;
@@ -160,10 +220,16 @@ pub(super) fn lookup_identity(passwd: &[u8], group: &[u8]) -> Observation<Identi
     require(
         (1..=999).contains(&uid)
             && uid == gid
+            && (user[1] == "x" || locked(&user[1]))
             && user[6] == "/usr/sbin/nologin"
             && users
                 .iter()
                 .filter(|r| number(&r[2]).ok() == Some(uid))
+                .count()
+                == 1
+            && users
+                .iter()
+                .filter(|r| number(&r[3]).ok() == Some(gid))
                 .count()
                 == 1,
     )?;
@@ -182,36 +248,119 @@ pub(super) fn lookup_identity(passwd: &[u8], group: &[u8]) -> Observation<Identi
     Ok(Identity::Static { uid, gid })
 }
 
-/// Live main-task facts from `/proc/<pid>/status`: `NoNewPrivs` and the
-/// five capability sets (inheritable, permitted, effective, bounding,
-/// ambient), each exactly once.
-pub(super) fn status_facts(bytes: &[u8]) -> Observation<(bool, [u64; 5])> {
+/// A password field that admits no password: `*`, or any `!` prefix
+/// (`!`, `!*`, `!!`, or a locked hash). Never empty.
+fn locked(field: &str) -> bool {
+    field == "*" || field.starts_with('!')
+}
+
+/// The installed lock of the static lookup account, from `/etc/shadow` as
+/// root `arxd` reads it: exactly one well-formed `arx-lookup` record whose
+/// password field is locked. A sysusers template alone cannot prove it.
+pub(super) fn lookup_locked(shadow: &[u8]) -> Observation<()> {
+    let shadow = std::str::from_utf8(shadow).map_err(|_| Missing)?;
+    let mut matching = Vec::new();
+    for line in shadow.lines().filter(|l| !l.is_empty()) {
+        let row = record(line, 9).ok_or(Missing)?;
+        if row[0] == LOOKUP_USER {
+            matching.push(row);
+        }
+    }
+    require(matches!(matching.as_slice(), [one] if locked(one[1])))
+}
+
+/// Live main-task facts from one bounded `/proc/<pid>/status` read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Status {
+    pub(super) pid: u32,
+    /// Real, effective, saved and filesystem IDs.
+    pub(super) uids: [u32; 4],
+    pub(super) gids: [u32; 4],
+    pub(super) nnp: bool,
+    /// `Seccomp:` mode (0 off, 1 strict, 2 filter), if the kernel reports it.
+    pub(super) seccomp: Option<u8>,
+    /// Inheritable, permitted, effective, bounding and ambient.
+    pub(super) caps: [u64; 5],
+}
+
+fn ids(value: &str) -> Observation<[u32; 4]> {
+    let fields: Vec<&str> = value.split('\t').collect();
+    require(fields.len() == 4)?;
+    let mut out = [0; 4];
+    for (slot, field) in out.iter_mut().zip(fields) {
+        *slot = number(field)?;
+    }
+    Ok(out)
+}
+
+/// Each needed key exactly once: `Pid`, `Uid`, `Gid`, `NoNewPrivs`, the five
+/// capability sets, and `Seccomp` at most once.
+pub(super) fn status_facts(bytes: &[u8]) -> Observation<Status> {
     const KEYS: [&str; 5] = ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"];
     let text = std::str::from_utf8(bytes).map_err(|_| Missing)?;
-    let mut nnp = None;
+    let (mut pid, mut uids, mut gids, mut nnp, mut seccomp) = (None, None, None, None, None);
     let mut caps = [None; 5];
     for line in text.lines() {
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
         let value = value.trim_start_matches('\t');
-        if key == "NoNewPrivs" {
-            require(nnp.is_none())?;
-            nnp = Some(match value {
-                "0" => false,
-                "1" => true,
-                _ => return Err(Missing),
-            });
-        } else if let Some(index) = KEYS.iter().position(|k| *k == key) {
-            require(caps[index].is_none() && value.len() == 16)?;
-            caps[index] = Some(u64::from_str_radix(value, 16).map_err(|_| Missing)?);
+        match key {
+            "Pid" => {
+                require(pid.is_none())?;
+                pid = Some(number(value)?);
+            }
+            "Uid" => {
+                require(uids.is_none())?;
+                uids = Some(ids(value)?);
+            }
+            "Gid" => {
+                require(gids.is_none())?;
+                gids = Some(ids(value)?);
+            }
+            "NoNewPrivs" => {
+                require(nnp.is_none())?;
+                nnp = Some(match value {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(Missing),
+                });
+            }
+            "Seccomp" => {
+                require(seccomp.is_none())?;
+                seccomp = Some(match value {
+                    "0" => 0,
+                    "1" => 1,
+                    "2" => 2,
+                    _ => return Err(Missing),
+                });
+            }
+            _ => {
+                if let Some(index) = KEYS.iter().position(|k| *k == key) {
+                    require(caps[index].is_none() && value.len() == 16)?;
+                    caps[index] = Some(u64::from_str_radix(value, 16).map_err(|_| Missing)?);
+                }
+            }
         }
     }
     let mut sets = [0; 5];
     for (set, cap) in sets.iter_mut().zip(caps) {
         *set = cap.ok_or(Missing)?;
     }
-    Ok((nnp.ok_or(Missing)?, sets))
+    Ok(Status {
+        pid: pid.ok_or(Missing)?,
+        uids: uids.ok_or(Missing)?,
+        gids: gids.ok_or(Missing)?,
+        nnp: nnp.ok_or(Missing)?,
+        seccomp,
+        caps: sets,
+    })
+}
+
+/// The sealed lookup's own live facts: NNP and filter-mode seccomp. Shared by
+/// `arxd`'s every-sample check and the lookup's own post-seal self-check.
+pub(super) fn sealed(status: &Status) -> bool {
+    status.nnp && status.seccomp == Some(2)
 }
 
 /// One parsed `ExecStart` record: path, argv and the ignore-failure flag.
@@ -339,6 +488,11 @@ pub(super) trait Systemd {
 
 /// `GetUnitByPIDFD` for the original handle: the unit's invocation, only if
 /// its object and ID are the expected ones.
+///
+/// `Ok(None)` is a valid, complete answer about this one peer: a D-Bus
+/// error reply (it already exited, is in no unit) or a well-formed reply
+/// naming another unit. The stream stays usable and the next peer may
+/// proceed. `Err` is lost manager evidence.
 pub(super) trait Invocation<H>: Systemd {
     fn invocation(
         &mut self,
@@ -346,7 +500,7 @@ pub(super) trait Invocation<H>: Systemd {
         facts: &UnitFacts<'_>,
         original: &H,
         until: Ns,
-    ) -> Observation<Id>;
+    ) -> Observation<Option<Id>>;
 }
 
 impl Invocation<Pidfd> for Bus {
@@ -356,8 +510,8 @@ impl Invocation<Pidfd> for Bus {
         facts: &UnitFacts<'_>,
         original: &Pidfd,
         until: Ns,
-    ) -> Observation<Id> {
-        let reply = self.call(
+    ) -> Observation<Option<Id>> {
+        let reply = self.call_or_reject(
             &Method {
                 destination: owner,
                 path: "/org/freedesktop/systemd1",
@@ -370,7 +524,7 @@ impl Invocation<Pidfd> for Bus {
             Some(original),
             until,
         )?;
-        wire::invocation(&reply, facts.object, facts.id)
+        Ok(reply.and_then(|body| wire::invocation(&body, facts.object, facts.id).ok()))
     }
 }
 
@@ -621,6 +775,18 @@ impl<S: Systemd, P, D: Disk> ProductionManager<'_, S, P, D> {
             &wire::variant_bool(false),
             until,
         )?;
+        if f.never_restarts {
+            self.expect(SERVICE_IFACE, "Restart", &wire::variant_string("no"), until)?;
+            self.expect(SERVICE_IFACE, "NRestarts", &wire::variant_u32(0), until)?;
+        }
+        if f.sealed {
+            self.expect(
+                SERVICE_IFACE,
+                "MemoryDenyWriteExecute",
+                &wire::variant_bool(true),
+                until,
+            )?;
+        }
         self.expect(SERVICE_IFACE, "User", &wire::variant_string(f.user), until)?;
         self.expect(SERVICE_IFACE, "Group", &wire::variant_string(f.user), until)?;
         if let Identity::Static { uid, gid } = self.identity {
@@ -653,9 +819,19 @@ impl<S: Systemd, P, D: Disk> ProductionManager<'_, S, P, D> {
         Ok(f.definition())
     }
 
+    // The main task's own bounded procfs status, read between two pidfd
+    // liveness checks of the same task: its PID and all four IDs, NNP, empty
+    // capabilities for the lookup, and the lookup's seccomp seal.
     fn task(&mut self, main: Credentials) -> Observation<()> {
-        let (nnp, caps) = status_facts(&self.disk.status(main.pid)?)?;
-        require(nnp && (!self.facts.no_capabilities || caps == [0; 5]))
+        let status = status_facts(&self.disk.status(main.pid)?)?;
+        require(
+            status.pid == main.pid
+                && status.uids == [main.uid; 4]
+                && status.gids == [main.gid; 4]
+                && status.nnp
+                && (!self.facts.no_capabilities || status.caps == [0; 5])
+                && (!self.facts.sealed || sealed(&status)),
+        )
     }
 
     fn sample<H>(&mut self, original: &H, until: Ns) -> Observation<Managed>
@@ -668,12 +844,15 @@ impl<S: Systemd, P, D: Disk> ProductionManager<'_, S, P, D> {
         self.bus(|s| s.quiet(until))?;
         self.owner_unchanged(until)?;
         let (owner, facts) = (self.owner.clone(), self.facts);
-        let invocation = self.bus(|s| s.invocation(&owner, &facts, original, until))?;
+        // A per-peer refusal keeps the stream; only lost evidence drops it.
+        let invocation = self
+            .bus(|s| s.invocation(&owner, &facts, original, until))?
+            .ok_or(Missing)?;
         require(invocation != [0; 16])?;
         self.state(main, invocation, until)?;
         let definition = self.definition()?;
         self.task(main)?;
-        require(self.bus(|s| s.invocation(&owner, &facts, original, until))? == invocation)?;
+        require(self.bus(|s| s.invocation(&owner, &facts, original, until))? == Some(invocation))?;
         self.owner_unchanged(until)?;
         require(self.probe.live(original, until)? == task)?;
         self.bus(|s| s.quiet(until))?;

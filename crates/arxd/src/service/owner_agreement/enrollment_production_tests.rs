@@ -8,6 +8,9 @@ owner:x:1000:1000::/home/owner:/bin/bash\n";
 pub(in super::super) const GROUP: &[u8] = b"root:x:0:\narx-lookup:x:982:\nowner:x:1000:\n";
 pub(in super::super) const NSS: &[u8] =
     b"passwd: files systemd\ngroup: files [SUCCESS=merge] systemd\n";
+/// The installed lookup lock, as `systemd-sysusers` writes it.
+pub(in super::super) const SHADOW_LOCKED: &[u8] =
+    b"root:*:20000:0:99999:7:::\narx-lookup:!*:20000::::::\nowner:$6$salt$hash:20000:0:99999:7:::\n";
 pub(in super::super) const IMAGE: &[u8] = b"\x7fELF arx-lookup test image";
 pub(in super::super) const BOOT: Id = [0x5a; 16];
 
@@ -36,6 +39,7 @@ pub(in super::super) fn meta(ino: u64) -> Meta {
         size: 1,
         modified: (1, 0),
         changed: (1, 0),
+        mount: 7,
     }
 }
 
@@ -46,6 +50,7 @@ pub(in super::super) struct State {
     pub(in super::super) image: Option<FileId>,
     pub(in super::super) present: Vec<String>,
     pub(in super::super) status: BTreeMap<u32, Vec<u8>>,
+    pub(in super::super) shadow: Option<Vec<u8>>,
     pub(in super::super) reads: usize,
 }
 
@@ -86,6 +91,7 @@ impl FakeDisk {
         let mut state = disk.0.borrow_mut();
         state.boot = Some(BOOT);
         state.image = Some(meta(11).id());
+        state.shadow = Some(SHADOW_LOCKED.to_vec());
         drop(state);
         disk
     }
@@ -99,9 +105,15 @@ impl Disk for FakeDisk {
         require(bytes.len() <= limit)?;
         Ok((bytes, meta))
     }
-    fn digest(&mut self, path: &str) -> Observation<(Digest, Meta)> {
+    fn digest(&mut self, path: &str, until: Ns) -> Observation<(Digest, Meta)> {
+        require(now()? < until)?;
         let (bytes, meta) = self.read(path, usize::MAX)?;
         Ok((Sha256::digest(&bytes).into(), meta))
+    }
+    fn shadow(&mut self) -> Observation<Vec<u8>> {
+        let mut state = self.0.borrow_mut();
+        state.reads += 1;
+        state.shadow.clone().ok_or(Missing)
     }
     fn meta(&mut self, path: &str) -> Observation<Meta> {
         self.0.borrow().files.get(path).map(|f| f.1).ok_or(Missing)
@@ -131,7 +143,16 @@ pub(in super::super) fn expected(manifest: &[u8]) -> Expected<'_> {
 }
 
 fn enroll(disk: &FakeDisk, role: Role, manifest: &[u8]) -> Observation<Enrolled<FakeDisk>> {
-    Enrolled::enroll(disk.clone(), role, &expected(manifest), PASSWD, GROUP)
+    enroll_by(disk, role, &expected(manifest), u64::MAX)
+}
+
+fn enroll_by(
+    disk: &FakeDisk,
+    role: Role,
+    expected: &Expected<'_>,
+    until: Ns,
+) -> Observation<Enrolled<FakeDisk>> {
+    Enrolled::enroll(disk.clone(), role, expected, (PASSWD, GROUP), until)
 }
 
 #[test]
@@ -218,12 +239,139 @@ fn tampered_unit_manifest_sysusers_or_binary_digest_refuses() {
     assert!(enroll(&disk, Role::Candidate, &manifest([9; 32])).is_err());
     let mut wrong = expected(&bytes);
     wrong.lookup_digest = [9; 32];
-    assert!(Enrolled::enroll(disk.clone(), Role::Candidate, &wrong, PASSWD, GROUP).is_err());
+    assert!(enroll_by(&disk, Role::Candidate, &wrong, u64::MAX).is_err());
     let swapped = manifest([9; 32]);
     disk.put(MANIFEST, &swapped, 10);
     let mut listed = expected(&swapped);
     listed.lookup_digest = image_digest();
-    assert!(Enrolled::enroll(disk, Role::Candidate, &listed, PASSWD, GROUP).is_err());
+    assert!(enroll_by(&disk, Role::Candidate, &listed, u64::MAX).is_err());
+}
+
+#[test]
+fn a_dispatch_policy_outside_the_allowlist_refuses_enrollment() {
+    let bytes = manifest(image_digest());
+    for bad in [
+        &b"passwd: files ldap\ngroup: files\n"[..],
+        b"passwd: files [NOTFOUND=return] systemd\ngroup: files\n",
+        b"",
+    ] {
+        for role in [Role::Candidate, Role::Service] {
+            let disk = FakeDisk::release();
+            disk.put(NSSWITCH, bad, 22);
+            assert!(enroll(&disk, role, &bytes).is_err(), "{bad:?}");
+        }
+    }
+}
+
+#[test]
+fn enrollment_refuses_once_its_deadline_passes() {
+    let bytes = manifest(image_digest());
+    for role in [Role::Candidate, Role::Service] {
+        let disk = FakeDisk::release();
+        assert!(enroll_by(&disk, role, &expected(&bytes), 0).is_err());
+        // An expired cutoff refuses before any read.
+        assert_eq!(disk.0.borrow().reads, 0);
+        // A cutoff that is reached during the run refuses too.
+        let soon = now().unwrap() + 1;
+        assert!(enroll_by(&disk, role, &expected(&bytes), soon).is_err());
+    }
+}
+
+#[test]
+fn root_arxd_requires_the_installed_lookup_lock() {
+    let bytes = manifest(image_digest());
+    let unlocked = [
+        &b"arx-lookup::20000::::::\n"[..],
+        b"arx-lookup:$6$salt$hash:20000::::::\n",
+        b"root:*:20000:0:99999:7:::\n",
+        b"arx-lookup:!*:20000::::::\narx-lookup:!*:20000::::::\n",
+    ];
+    for shadow in unlocked {
+        let disk = FakeDisk::release();
+        disk.0.borrow_mut().shadow = Some(shadow.to_vec());
+        assert!(
+            enroll(&disk, Role::Candidate, &bytes).is_err(),
+            "{shadow:?}"
+        );
+        // The unprivileged lookup never reads `/etc/shadow`.
+        assert!(enroll(&disk, Role::Service, &bytes).is_ok());
+    }
+    let disk = FakeDisk::release();
+    disk.0.borrow_mut().shadow = None;
+    assert!(enroll(&disk, Role::Candidate, &bytes).is_err());
+    assert!(enroll(&disk, Role::Service, &bytes).is_ok());
+}
+
+#[test]
+fn protected_inputs_refuse_special_bits_and_unknown_mounts() {
+    assert!(meta(1).protected());
+    for (mode, ok) in [
+        (0o100_644, true),
+        (0o100_755, true),
+        (0o100_600, true),
+        (0o104_755, false),
+        (0o102_755, false),
+        (0o101_755, false),
+        (0o100_664, false),
+        (0o100_646, false),
+    ] {
+        let m = Meta { mode, ..meta(1) };
+        assert_eq!(m.protected(), ok, "{mode:o}");
+    }
+    assert!(
+        !Meta {
+            mount: 0,
+            ..meta(1)
+        }
+        .protected()
+    );
+    assert!(!Meta { gid: 42, ..meta(1) }.protected());
+    assert!(
+        !Meta {
+            uid: 1000,
+            ..meta(1)
+        }
+        .protected()
+    );
+    assert!(
+        !Meta {
+            nlink: 2,
+            ..meta(1)
+        }
+        .protected()
+    );
+    // `/etc/shadow` may be group readable by a non-root group, never more.
+    for (gid, mode, ok) in [
+        (42, 0o100_640, true),
+        (0, 0o100_600, true),
+        (0, 0o100_000, true),
+        (42, 0o100_644, false),
+        (42, 0o100_660, false),
+        (0, 0o104_600, false),
+    ] {
+        let m = Meta {
+            gid,
+            mode,
+            ..meta(1)
+        };
+        assert_eq!(m.secret(), ok, "{gid} {mode:o}");
+    }
+    assert!(
+        !Meta {
+            uid: 1,
+            mode: 0o100_600,
+            ..meta(1)
+        }
+        .secret()
+    );
+    assert!(
+        !Meta {
+            mount: 0,
+            mode: 0o100_600,
+            ..meta(1)
+        }
+        .secret()
+    );
 }
 
 #[test]
@@ -251,6 +399,18 @@ fn post_exchange_metadata_swap_is_detected() {
     let disk = FakeDisk::release();
     let mut enrolled = enroll(&disk, Role::Service, &bytes).unwrap();
     disk.put(LOOKUP_BINARY, IMAGE, 77);
+    assert!(enrolled.recheck(u64::MAX).is_err());
+    // The lookup's own running image must stay the enrolled binary.
+    let disk = FakeDisk::release();
+    let mut enrolled = enroll(&disk, Role::Service, &bytes).unwrap();
+    disk.0.borrow_mut().image = Some(meta(99).id());
+    assert!(enrolled.recheck(u64::MAX).is_err());
+    let mut candidate = enroll(&disk, Role::Candidate, &bytes).unwrap();
+    assert!(candidate.recheck(u64::MAX).is_ok());
+    // A bind mount over a name changes its mount ID.
+    let disk = FakeDisk::release();
+    let mut enrolled = enroll(&disk, Role::Candidate, &bytes).unwrap();
+    disk.0.borrow_mut().files.get_mut(NSSWITCH).unwrap().1.mount = 8;
     assert!(enrolled.recheck(u64::MAX).is_err());
 
     let disk = FakeDisk::release();
@@ -337,7 +497,10 @@ fn host_disk_never_follows_links_or_relative_names() {
     assert!(disk.read("/etc/../etc/passwd", 1 << 20).is_err());
     assert!(disk.read("etc/passwd", 1 << 20).is_err());
     assert!(disk.read("/etc//passwd", 1 << 20).is_err());
-    assert!(disk.digest("/proc/self/exe").is_err());
+    assert!(disk.digest("/proc/self/exe", u64::MAX).is_err());
+    // `/proc` is not an accepted local filesystem, even for a 0:0 file.
+    assert!(disk.read("/proc/sys/kernel/random/boot_id", 64).is_err());
+    assert!(disk.digest(LOOKUP_BINARY, 0).is_err());
     assert!(disk.absent("/run/arxcovo-test-absent/socket").unwrap());
     assert!(!disk.absent("/proc").unwrap());
     assert!(disk.boot().is_ok_and(|id| id != [0; 16]));

@@ -76,6 +76,26 @@ pub fn install_supervisor_filter_for_hosted_test() -> std::io::Result<[u8; 32]> 
     supervisor_seccomp::install_supervisor_filter()
 }
 
+/// ADR 0101 `arx-lookup` no-exec seal (owner 2026-12-14, Option 1A): sets
+/// NNP and installs the pinned filter under which any `execve` or `execveat`
+/// kills the whole process. Permanent; only the disposable lookup process
+/// calls it, before it binds its endpoint or signals readiness. The D2-2
+/// lookup startup (`serve_host`) already calls it; this entry exists for the
+/// lookup binary and its real-kernel proofs.
+///
+/// # Errors
+///
+/// NNP cannot be set, the pin differs, or the kernel refuses the filter,
+/// cannot confirm process-wide kill or does not synchronize every thread.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+pub fn install_lookup_no_exec_seccomp() -> std::io::Result<[u8; 32]> {
+    supervisor_seccomp::install_lookup_no_exec_filter()
+}
+
 /// ADR 0101 per-task `remove_on_exec` exec monitor. Dormant at `d2-1`:
 /// nothing in the service arms or checks one yet.
 #[cfg(any(

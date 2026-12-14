@@ -5,15 +5,26 @@
 //! it into the service's configuration load and Linux backend, and flips the
 //! lookup service's enrollment. A bare `linux_owner_account` refuses, so no
 //! un-agreed lookup can slip through once it is wired.
+//!
+//! Scope (owner 2026-12-14, Option 3A). [`AgreedResolver`] belongs to
+//! `arxd.service` alone: the service process's own peer checks require the
+//! `arxd.service` main task, so no standalone CLI could qualify through it.
+//! The standalone `install`, `configure` and `StartPreflight` CLI paths keep
+//! the static-musl `/etc/passwd` and `/etc/group` resolution, while
+//! `arxd.service` always enforces a fresh live agreement at every start and
+//! revalidation before it opens any runtime surface. Stop cleanup stays
+//! lookup-free.
 #![forbid(unsafe_code)]
 
-use super::custody_production::{Bounded, Held, ProductionCustody, Watch, Watchdog, hold};
-use super::enrollment_production::{Disk, Enrolled, Expected, HostDisk};
-use super::manager_production::{Identity, ManagerWatch, ProductionManager, lookup_identity};
+use super::custody_production::{Bounded, Bracket, Held, ProductionCustody, Watch, Watchdog, hold};
+use super::enrollment_production::{Disk, Enrolled, Expected, HostDisk, require};
+use super::manager_production::{
+    Identity, ManagerWatch, ProductionManager, lookup_identity, sealed, status_facts,
+};
 use super::native_transport::{Monotonic, NativeKernel};
 use super::production::{Host, LookupRefusal, Stopped, service};
 use super::qualification_production::{self as qualification, HostSource, Live};
-use super::{Agreement, Ns, Pins, Role, Runtime, Site, View};
+use super::{Agreement, Missing, Ns, Observation, Pins, Role, Runtime, Site, View};
 use crate::service::{
     config::{Account, AccountKind, Resolver},
     layout::Error,
@@ -152,8 +163,8 @@ pub(super) fn candidate_check<O: Origin, D: Disk + Clone>(
         disk.clone(),
         Role::Candidate,
         expected,
-        &held.passwd,
-        &held.group,
+        (&held.passwd, &held.group),
+        until,
     )
     .map_err(|_| LookupRefusal::NotEnrolled)?;
     let measured = enrolled.measured();
@@ -214,18 +225,24 @@ pub(super) fn candidate_check<O: Origin, D: Disk + Clone>(
 }
 
 /// The process host, stopped as soon as the manager can no longer observe
-/// the pinned systemd owner (for example after `daemon-reexec`).
+/// the pinned systemd owner (for example after `daemon-reexec`). It closes
+/// the watchdog bracket at the two points the service goes idle: before the
+/// readiness signal and after every connection, served or refused.
 struct Watched<'h, H> {
     host: &'h mut H,
     manager: ManagerWatch,
+    watch: Watch,
 }
 
 impl<H: Host> Host for Watched<'_, H> {
     fn ready(&mut self) -> bool {
+        self.watch.disarm();
         self.host.ready()
     }
     fn healthy(&mut self) -> bool {
-        !self.manager.changed() && self.host.healthy()
+        let healthy = !self.manager.changed() && self.host.healthy();
+        self.watch.disarm();
+        healthy
     }
 }
 
@@ -237,7 +254,8 @@ fn own_identity(identity: Identity) -> bool {
 }
 
 /// The `arx-lookup` service from its enrollment to its stop. `startup`
-/// bounds the enrollment and the manager connection.
+/// bounds the enrollment, the manager connection and the bind; the watchdog
+/// is armed at `startup` for all of it.
 pub(super) fn serve_enrolled<O: Origin, D: Disk + Clone>(
     expected: &Expected<'_>,
     (origin, disk): (O, D),
@@ -246,6 +264,11 @@ pub(super) fn serve_enrolled<O: Origin, D: Disk + Clone>(
     startup: Ns,
 ) -> Stopped {
     let refused = Stopped::Refused;
+    if watch.begin(startup).is_err() {
+        return refused(LookupRefusal::Unavailable);
+    }
+    // Disarmed on every return path; the host disarms before readiness.
+    let _startup = Bracket(watch);
     let Ok(held) = hold(origin.clone(), startup) else {
         return refused(LookupRefusal::Custody);
     };
@@ -257,8 +280,8 @@ pub(super) fn serve_enrolled<O: Origin, D: Disk + Clone>(
         disk.clone(),
         Role::Service,
         expected,
-        &held.passwd,
-        &held.group,
+        (&held.passwd, &held.group),
+        startup,
     ) else {
         return refused(LookupRefusal::NotEnrolled);
     };
@@ -304,9 +327,9 @@ pub(super) fn serve_enrolled<O: Origin, D: Disk + Clone>(
             manager,
             custody,
             qualify: |call: super::Call<'_>| {
-                // Armed for this request's lookup; disarmed on every path
-                // once `serve` returns and drops the qualification.
-                let disarm = watch.arm(call.deadline_ns)?;
+                // The connection bracket is already armed and tightened to
+                // this deadline; the host disarms it once `serve` returns.
+                watch.arm(call.deadline_ns)?;
                 Ok(Live::new(
                     Role::Service,
                     call,
@@ -315,21 +338,49 @@ pub(super) fn serve_enrolled<O: Origin, D: Disk + Clone>(
                         origin: origin.clone(),
                         until: call.deadline_ns,
                     },
-                    disarm,
+                    (),
                 ))
             },
         },
         &mut Watched {
             host,
             manager: watched,
+            watch: watch.clone(),
         },
     )
 }
 
-/// The production `arx-lookup` service for a verified release: the fixed
-/// account names, the host disk and a watchdog that kills this process if a
-/// blocking lookup outlives its cutoff.
+/// Seal this process against exec (owner 2026-12-14, Option 1A) and confirm
+/// the seal from its own procfs status: NNP and filter-mode seccomp.
+pub(super) fn seal() -> Observation<()> {
+    crate::service::supervisor_seccomp::install_lookup_no_exec_filter().map_err(|_| Missing)?;
+    let pid = rustix::process::getpid()
+        .as_raw_nonzero()
+        .get()
+        .cast_unsigned();
+    require(sealed(&status_facts(&HostDisk.status(pid)?)?))
+}
+
+/// The production `arx-lookup` service for a verified release: sealed
+/// against exec before anything else, the fixed account names, the host
+/// disk and a watchdog that kills this process if a blocking call outlives
+/// its cutoff.
 pub(super) fn serve_host(expected: &Expected<'_>, host: &mut impl Host, startup: Ns) -> Stopped {
+    serve_sealed(expected, host, startup, seal)
+}
+
+/// [`serve_host`] with its seal injected, so in-process tests never seal
+/// the test runner itself.
+pub(super) fn serve_sealed(
+    expected: &Expected<'_>,
+    host: &mut impl Host,
+    startup: Ns,
+    seal: impl FnOnce() -> Observation<()>,
+) -> Stopped {
+    // Before any read, bind or readiness: no later code here can exec.
+    if seal().is_err() {
+        return Stopped::Refused(LookupRefusal::Unavailable);
+    }
     let Ok(watchdog) = Watchdog::spawn(Watchdog::kill_self()) else {
         return Stopped::Refused(LookupRefusal::Unavailable);
     };

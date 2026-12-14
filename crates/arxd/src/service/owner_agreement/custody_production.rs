@@ -7,11 +7,16 @@
 //! re-measures the enrolled pins at every observation.
 //!
 //! Deadlines. Native transport bounds every socket wait. Only libc NSS and
-//! file reads can block. `arx-lookup` is disposable: a [`Watchdog`] armed
-//! with the request cutoff kills the process if a blocking call outlives
-//! it. `arxd` is never killed: one check runs on a [`Bounded`] worker and
-//! the caller stops waiting at the cutoff, refusing further checks until
-//! that worker ends.
+//! file reads can block. `arx-lookup` is disposable: its [`Watchdog`] kills
+//! the process if any blocking call outlives the armed cutoff. It is armed
+//! for the whole startup (enrollment, manager connection, bind) and, from
+//! each connection's first own-custody read, for that whole connection:
+//! custody, manager, peer, qualification and reply work alike, tightened to
+//! the request's own deadline once decoded. It is disarmed before the
+//! readiness signal and after every connection, served or refused, so the
+//! idle accept wait never expires. `arxd` is never killed: one check runs
+//! on a [`Bounded`] worker and the caller stops waiting at the cutoff,
+//! refusing further checks until that worker ends.
 #![forbid(unsafe_code)]
 
 use super::super::owner_local::{MAX_GROUP_BYTES, MAX_PASSWD_BYTES};
@@ -50,8 +55,11 @@ impl<D: Disk> Measure for Enrolled<D> {
 /// whose caller already stops waiting at the cutoff ([`Bounded`]).
 pub(super) trait Cutoff {
     fn tighten(&mut self, until: Ns) -> Observation<()>;
-    /// A new connection begins: nothing from the last one stays armed.
-    fn clear(&mut self) {}
+    /// A new connection begins: nothing from the last one stays armed, and
+    /// every blocking call of this one is bounded by `until`.
+    fn begin(&mut self, _until: Ns) -> Observation<()> {
+        Ok(())
+    }
 }
 
 impl Cutoff for () {
@@ -299,20 +307,23 @@ impl<H, O: Origin, M: Measure, W: Cutoff> super::Custody<H> for ProductionCustod
         if self.role != Role::Candidate || self.next != Some(step) {
             return Err(Missing);
         }
+        // Advance only once this step's whole walk succeeded, so a failed
+        // last step never reads as a finished walk.
+        self.view(Some(step), until)?;
         self.next = after(step);
-        let files = self.view(Some(step), until)?.files;
         Ok(Sample {
-            files,
+            files: self.local.files(),
             protected: true,
             complete: true,
         })
     }
 
     fn observe(&mut self, original: Option<&H>, until: Ns) -> Observation<View<'_>> {
-        // The service's own pre-connection view starts a new connection.
+        // The service's own pre-connection view starts a new connection,
+        // armed before its first blocking read.
         if self.role == Role::Service && original.is_none() {
             self.limit = None;
-            self.cutoff.clear();
+            self.cutoff.begin(until)?;
         }
         self.view(None, until)
     }
@@ -343,14 +354,15 @@ impl Armed {
 
 /// `arx-lookup` side. One thread waits for the armed absolute cutoff. If a
 /// blocking call is still running at the cutoff it runs `expire` (in
-/// production: `SIGKILL` of this process). Disarm ends the bracket.
+/// production: `SIGKILL` of this process). [`Watch::begin`] opens a
+/// bracket, [`Watch::disarm`] ends it.
 pub(super) struct Watchdog {
     shared: Arc<(Mutex<Armed>, Condvar)>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-/// A cloneable handle onto the one watchdog, held by custody and by each
-/// request's qualification.
+/// A cloneable handle onto the one watchdog, held by the startup, custody,
+/// each request's qualification and the process host.
 #[derive(Clone)]
 pub(super) struct Watch(Arc<(Mutex<Armed>, Condvar)>);
 
@@ -437,14 +449,23 @@ impl Watch {
         Ok(())
     }
 
-    /// Arm with an absolute cutoff, already tightened by any custody limit
-    /// of this connection. Never loosens an armed cutoff.
-    pub(super) fn arm(&self, until: Ns) -> Observation<Disarm> {
+    /// Open a bracket armed at `until`, dropping whatever an earlier bracket
+    /// left behind.
+    pub(super) fn begin(&self, until: Ns) -> Observation<()> {
+        self.update(|armed| {
+            armed.until = Some(until);
+            armed.ceiling = None;
+            Ok(())
+        })
+    }
+
+    /// Arm (or tighten) with an absolute cutoff, already tightened by any
+    /// custody limit of this bracket. Never loosens an armed cutoff.
+    pub(super) fn arm(&self, until: Ns) -> Observation<()> {
         self.update(|armed| {
             let until = armed.ceiling.map_or(until, |ceiling| ceiling.min(until));
             Armed::tighten(&mut armed.until, until)
-        })?;
-        Ok(Disarm(Some(self.clone())))
+        })
     }
 
     /// End the bracket: nothing stays armed for the idle accept wait.
@@ -461,9 +482,9 @@ impl Watch {
     }
 }
 
-// A limit only tightens. It arms nothing by itself: the transport already
-// bounds every wait before the lookup, and an armed cutoff left behind by a
-// refused connection would kill the idle service.
+// A limit only tightens. It arms nothing by itself; inside a connection
+// bracket it also tightens the armed cutoff. The host disarms after every
+// connection, so nothing armed is left for the idle wait.
 impl Cutoff for Watch {
     fn tighten(&mut self, until: Ns) -> Observation<()> {
         self.update(|armed| {
@@ -474,20 +495,17 @@ impl Cutoff for Watch {
             Ok(())
         })
     }
-    fn clear(&mut self) {
-        self.disarm();
+    fn begin(&mut self, until: Ns) -> Observation<()> {
+        Watch::begin(self, until)
     }
 }
 
-/// Disarms the watchdog when dropped. Each request's qualification holds
-/// one, so it disarms as soon as `serve` returns, on every path.
-pub(super) struct Disarm(Option<Watch>);
+/// Disarms the watchdog when dropped, on every return path of a bracket.
+pub(super) struct Bracket<'w>(pub(super) &'w Watch);
 
-impl Drop for Disarm {
+impl Drop for Bracket<'_> {
     fn drop(&mut self) {
-        if let Some(watch) = self.0.take() {
-            watch.disarm();
-        }
+        self.0.disarm();
     }
 }
 
@@ -545,8 +563,13 @@ impl Bounded {
         std::thread::Builder::new()
             .name("arxd-owner-check".into())
             .spawn(move || {
-                let _release = release;
-                let _ = send.send(work(until));
+                // Free the slot once the work ends and before its result can
+                // wake the caller, so an immediate next check never sees a
+                // stale busy slot. A worker that outlives its cutoff keeps
+                // the slot until it ends; one that panics frees it on unwind.
+                let result = work(until);
+                drop(release);
+                let _ = send.send(result);
             })
             .map_err(|_| Unbounded::Failed)?;
         let remaining = now()

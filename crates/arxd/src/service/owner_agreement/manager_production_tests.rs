@@ -61,7 +61,8 @@ pub(in super::super) fn encode_exec(records: &[(&str, &[&str], bool)]) -> Vec<u8
 #[derive(Clone)]
 struct Fake {
     owners: Vec<String>,
-    invocations: Vec<Id>,
+    /// Scripted `GetUnitByPIDFD` answers; `None` is a per-peer refusal.
+    invocations: Vec<Option<Id>>,
     properties: BTreeMap<&'static str, Vec<u8>>,
     fail: Option<&'static str>,
     calls: usize,
@@ -83,6 +84,13 @@ impl Fake {
         p.insert("NeedDaemonReload", wire::variant_bool(false));
         p.insert("NoNewPrivileges", wire::variant_bool(true));
         p.insert("DynamicUser", wire::variant_bool(false));
+        if facts.never_restarts {
+            p.insert("Restart", wire::variant_string("no"));
+            p.insert("NRestarts", wire::variant_u32(0));
+        }
+        if facts.sealed {
+            p.insert("MemoryDenyWriteExecute", wire::variant_bool(true));
+        }
         p.insert("User", wire::variant_string(facts.user));
         p.insert("Group", wire::variant_string(facts.user));
         if let Identity::Static { uid, gid } = identity {
@@ -133,11 +141,17 @@ impl Systemd for Fake {
 }
 
 impl Invocation<Task> for Fake {
-    fn invocation(&mut self, owner: &str, _: &UnitFacts<'_>, _: &Task, _: Ns) -> Observation<Id> {
+    fn invocation(
+        &mut self,
+        owner: &str,
+        _: &UnitFacts<'_>,
+        _: &Task,
+        _: Ns,
+    ) -> Observation<Option<Id>> {
         self.calls += 1;
         require(owner == OWNER && self.fail != Some("GetUnitByPIDFD"))?;
         Ok(if self.invocations.is_empty() {
-            INVOCATION
+            Some(INVOCATION)
         } else {
             self.invocations.remove(0)
         })
@@ -151,19 +165,45 @@ impl Probe<Task> for Echo {
     }
 }
 
-fn status(nnp: bool, caps: u64) -> Vec<u8> {
+/// A kernel-shaped `/proc/<pid>/status` for task `PID` with `ids`.
+fn status_of(ids: (u32, u32), nnp: bool, seccomp: u8, caps: u64) -> Vec<u8> {
+    let (u, g) = ids;
     format!(
-        "Name:\tx\nCapInh:\t{caps:016x}\nCapPrm:\t{caps:016x}\nCapEff:\t{caps:016x}\n\
-         CapBnd:\t{caps:016x}\nCapAmb:\t{caps:016x}\nNoNewPrivs:\t{}\n",
-        u8::from(nnp)
+        "Name:\tx\nUmask:\t0000\nState:\tS (sleeping)\nTgid:\t{PID}\nNgid:\t0\nPid:\t{PID}\n\
+         PPid:\t1\nUid:\t{u}\t{u}\t{u}\t{u}\nGid:\t{g}\t{g}\t{g}\t{g}\n\
+         CapInh:\t{caps:016x}\nCapPrm:\t{caps:016x}\nCapEff:\t{caps:016x}\n\
+         CapBnd:\t{caps:016x}\nCapAmb:\t{caps:016x}\nNoNewPrivs:\t{}\n\
+         Seccomp:\t{seccomp}\nSeccomp_filters:\t{}\n",
+        u8::from(nnp),
+        u8::from(seccomp == 2),
     )
     .into_bytes()
 }
 
-fn disk(nnp: bool, caps: u64) -> FakeDisk {
+fn status(nnp: bool, caps: u64) -> Vec<u8> {
+    status_of((0, 0), nnp, 2, caps)
+}
+
+/// A host whose observed main task is the right identity for `local`.
+fn disk_for(local: Role, nnp: bool, seccomp: u8, caps: u64) -> FakeDisk {
     let disk = FakeDisk::release();
-    disk.0.borrow_mut().status.insert(PID, status(nnp, caps));
+    let ids = match local {
+        Role::Service => (0, 0),
+        Role::Candidate => LOOKUP,
+    };
+    disk.0
+        .borrow_mut()
+        .status
+        .insert(PID, status_of(ids, nnp, seccomp, caps));
     disk
+}
+
+fn disk(nnp: bool, caps: u64) -> FakeDisk {
+    disk_for(Role::Service, nnp, 2, caps)
+}
+
+fn lookup_disk(nnp: bool, caps: u64) -> FakeDisk {
+    disk_for(Role::Candidate, nnp, 2, caps)
 }
 
 type Rig = ProductionManager<'static, Fake, Echo, FakeDisk>;
@@ -257,7 +297,7 @@ fn other_states_and_wrong_unit_facts_refuse() {
         .insert("SubState", wire::variant_string("start"));
     assert!(
         observe(
-            &mut rig(Role::Candidate, fake, disk(true, 0)),
+            &mut rig(Role::Candidate, fake, lookup_disk(true, 0)),
             Role::Candidate
         )
         .is_err()
@@ -315,7 +355,7 @@ fn other_states_and_wrong_unit_facts_refuse() {
 
 #[test]
 fn the_lookup_service_needs_its_static_identity_and_no_capabilities() {
-    let mut m = rig(Role::Candidate, good(Role::Candidate), disk(true, 0));
+    let mut m = rig(Role::Candidate, good(Role::Candidate), lookup_disk(true, 0));
     let managed = observe(&mut m, Role::Candidate).unwrap();
     assert!(
         managed.main
@@ -346,14 +386,14 @@ fn the_lookup_service_needs_its_static_identity_and_no_capabilities() {
         fake.properties.insert(name, value);
         assert!(
             observe(
-                &mut rig(Role::Candidate, fake, disk(true, 0)),
+                &mut rig(Role::Candidate, fake, lookup_disk(true, 0)),
                 Role::Candidate
             )
             .is_err()
         );
     }
     // Live task facts: NNP and all five capability sets empty.
-    for disk in [disk(false, 0), disk(true, 1)] {
+    for disk in [lookup_disk(false, 0), lookup_disk(true, 1)] {
         let mut m = rig(Role::Candidate, good(Role::Candidate), disk);
         assert!(observe(&mut m, Role::Candidate).is_err());
     }
@@ -370,7 +410,7 @@ fn a_changed_on_disk_unit_or_drop_in_refuses() {
         let mut m = rig(Role::Service, good(Role::Service), disk);
         assert!(observe(&mut m, Role::Service).is_err());
     }
-    let disk = disk(true, 0);
+    let disk = lookup_disk(true, 0);
     disk.remove(SERVICE.fragment);
     let mut m = rig(Role::Candidate, good(Role::Candidate), disk);
     assert!(observe(&mut m, Role::Candidate).is_err());
@@ -414,7 +454,7 @@ fn identity_classes_are_closed() {
 fn invocation_main_pid_or_owner_change_between_samples_refuses() {
     // InvocationID differs between the lookup and the end-of-sample recheck.
     let mut fake = good(Role::Service);
-    fake.invocations = vec![INVOCATION, [0x43; 16]];
+    fake.invocations = vec![Some(INVOCATION), Some([0x43; 16])];
     assert!(observe(&mut rig(Role::Service, fake, disk(true, 0)), Role::Service).is_err());
 
     // A second sample of the same peer with a new invocation.
@@ -422,12 +462,12 @@ fn invocation_main_pid_or_owner_change_between_samples_refuses() {
     assert!(observe(&mut rig1, Role::Service).is_ok());
     let next = [0x44; 16];
     let fake = rig1.systemd.as_mut().unwrap();
-    fake.invocations = vec![next, next];
+    fake.invocations = vec![Some(next), Some(next)];
     fake.properties
         .insert("InvocationID", wire::variant_id(next));
     assert!(observe(&mut rig1, Role::Service).is_err());
     // A different original peer may carry another invocation.
-    rig1.systemd.as_mut().unwrap().invocations = vec![next, next];
+    rig1.systemd.as_mut().unwrap().invocations = vec![Some(next), Some(next)];
     let mut other = task((0, 0));
     other.pidfs = FileId { dev: 9, ino: 78 };
     assert!(rig1.observe(&other, u64::MAX).is_ok());
@@ -451,6 +491,116 @@ fn invocation_main_pid_or_owner_change_between_samples_refuses() {
     let mut rig4 = rig(Role::Service, fake, disk(true, 0));
     assert!(observe(&mut rig4, Role::Service).is_err());
     assert!(rig4.watch().reexec());
+}
+
+#[test]
+fn a_per_peer_invocation_refusal_keeps_the_stream_for_the_next_peer() {
+    for script in [vec![None], vec![Some(INVOCATION), None]] {
+        let mut fake = good(Role::Service);
+        fake.invocations = script;
+        let mut m = rig(Role::Service, fake, disk(true, 0));
+        let watch = m.watch();
+        // The departed or foreign peer refuses this observation only.
+        assert!(observe(&mut m, Role::Service).is_err());
+        assert!(!watch.changed() && m.systemd.is_some());
+        // A later valid peer on the same manager proceeds.
+        assert!(observe(&mut m, Role::Service).is_ok());
+        assert!(!watch.changed());
+    }
+}
+
+#[test]
+fn the_lookup_must_never_restart_and_deny_write_execute() {
+    assert!(
+        observe(
+            &mut rig(Role::Candidate, good(Role::Candidate), lookup_disk(true, 0)),
+            Role::Candidate
+        )
+        .is_ok()
+    );
+    // Matching unit bytes, but a live policy or history that differs.
+    for (name, value) in [
+        ("Restart", wire::variant_string("on-failure")),
+        ("Restart", wire::variant_string("always")),
+        ("NRestarts", wire::variant_u32(1)),
+        ("MemoryDenyWriteExecute", wire::variant_bool(false)),
+    ] {
+        let mut fake = good(Role::Candidate);
+        fake.properties.insert(name, value);
+        let mut m = rig(Role::Candidate, fake, lookup_disk(true, 0));
+        assert!(observe(&mut m, Role::Candidate).is_err(), "{name}");
+        assert!(!m.watch().changed(), "{name}");
+    }
+    for name in ["Restart", "NRestarts", "MemoryDenyWriteExecute"] {
+        let mut fake = good(Role::Candidate);
+        fake.properties.remove(name);
+        assert!(
+            observe(
+                &mut rig(Role::Candidate, fake, lookup_disk(true, 0)),
+                Role::Candidate
+            )
+            .is_err(),
+            "{name}"
+        );
+    }
+    // The root candidate is not held to the lookup's restart policy.
+    let mut fake = good(Role::Service);
+    fake.properties
+        .insert("Restart", wire::variant_string("on-failure"));
+    assert!(observe(&mut rig(Role::Service, fake, disk(true, 0)), Role::Service).is_ok());
+}
+
+#[test]
+fn every_sample_needs_the_lookups_live_seccomp_seal() {
+    // NoNewPrivs and filter-mode seccomp are both required, on every sample.
+    for (nnp, seccomp) in [(true, 0), (true, 1), (false, 2), (false, 0)] {
+        let disk = disk_for(Role::Candidate, nnp, seccomp, 0);
+        let mut m = rig(Role::Candidate, good(Role::Candidate), disk);
+        assert!(observe(&mut m, Role::Candidate).is_err(), "{nnp} {seccomp}");
+    }
+    let disk = lookup_disk(true, 0);
+    let mut m = rig(Role::Candidate, good(Role::Candidate), disk.clone());
+    assert!(observe(&mut m, Role::Candidate).is_ok());
+    // The seal is gone at the next sample: refused.
+    disk.0
+        .borrow_mut()
+        .status
+        .insert(PID, status_of(LOOKUP, true, 0, 0));
+    assert!(observe(&mut m, Role::Candidate).is_err());
+    // A status without any Seccomp line, or unreadable, refuses.
+    let text = String::from_utf8(status_of(LOOKUP, true, 2, 0)).unwrap();
+    disk.0
+        .borrow_mut()
+        .status
+        .insert(PID, text.replace("Seccomp:\t2\n", "").into_bytes());
+    assert!(observe(&mut m, Role::Candidate).is_err());
+    disk.0.borrow_mut().status.remove(&PID);
+    assert!(observe(&mut m, Role::Candidate).is_err());
+    // The root candidate needs NNP but no lookup seal.
+    let disk = disk_for(Role::Service, true, 0, 0x1c1);
+    assert!(
+        observe(
+            &mut rig(Role::Service, good(Role::Service), disk),
+            Role::Service
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn the_status_must_describe_the_observed_task() {
+    // Another PID's or another identity's status refuses.
+    let text = String::from_utf8(status_of(LOOKUP, true, 2, 0)).unwrap();
+    for bad in [
+        text.replace(&format!("Pid:\t{PID}\n"), &format!("Pid:\t{}\n", PID + 1)),
+        text.replace("Uid:\t982\t982\t982\t982", "Uid:\t982\t982\t0\t982"),
+        text.replace("Gid:\t982\t982\t982\t982", "Gid:\t983\t983\t983\t983"),
+    ] {
+        let disk = lookup_disk(true, 0);
+        disk.0.borrow_mut().status.insert(PID, bad.into_bytes());
+        let mut m = rig(Role::Candidate, good(Role::Candidate), disk);
+        assert!(observe(&mut m, Role::Candidate).is_err());
+    }
 }
 
 #[test]
@@ -515,13 +665,43 @@ fn the_compiled_units_carry_the_pinned_exec_start_lines() {
     let lookup = String::from_utf8(SERVICE.unit.to_vec()).unwrap();
     assert!(lookup.contains(&line(LOOKUP_EXEC)));
     assert!(lookup.contains("\nUser=arx-lookup\n") && lookup.contains("\nGroup=arx-lookup\n"));
-    assert!(lookup.contains("\nNoNewPrivileges=yes\n"));
+    for directive in [
+        "Type=notify",
+        "Restart=no",
+        "NoNewPrivileges=yes",
+        "MemoryDenyWriteExecute=yes",
+        "ProtectSystem=strict",
+        "CapabilityBoundingSet=",
+        "AmbientCapabilities=",
+    ] {
+        assert!(lookup.contains(&format!("\n{directive}\n")), "{directive}");
+    }
     let rights = String::from_utf8(owner_plan::DROPIN.to_vec()).unwrap();
     assert!(rights.contains("NoNewPrivileges=yes"));
     assert_eq!(CANDIDATE.drop_ins.len(), 1);
     assert!(SERVICE.drop_ins.is_empty());
     assert_ne!(CANDIDATE.definition(), SERVICE.definition());
     assert!(String::from_utf8_lossy(LOOKUP_SYSUSERS).contains("u! arx-lookup"));
+}
+
+/// The unit's directives without comments, blank lines or the two B2 changes.
+fn directives(unit: &[u8]) -> Vec<String> {
+    String::from_utf8(unit.to_vec())
+        .unwrap()
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter(|l| *l != "MemoryDenyWriteExecute=yes")
+        .map(|l| if l == "Type=exec" { "Type=notify" } else { l }.to_owned())
+        .collect()
+}
+
+#[test]
+fn a_packaged_lookup_unit_differs_only_by_the_b2_switch() {
+    // Until B2 installs the pinned bytes, the packaged d2-1 unit differs only
+    // by `Type=exec` and the missing `MemoryDenyWriteExecute=yes`.
+    assert_eq!(directives(PACKAGED_LOOKUP_UNIT), directives(LOOKUP_UNIT));
+    let packaged = String::from_utf8(PACKAGED_LOOKUP_UNIT.to_vec()).unwrap();
+    assert!(packaged.contains("\nType=exec\n") || PACKAGED_LOOKUP_UNIT == LOOKUP_UNIT);
 }
 
 #[test]
@@ -573,6 +753,20 @@ fn the_lookup_identity_is_one_locked_static_system_record() {
             format!("{lookup}broken:x:1\n"),
             "arx-lookup:x:982:\n".to_owned(),
         ),
+        // An empty or a hash password field.
+        (
+            lookup.replace("arx-lookup:x:", "arx-lookup::"),
+            "arx-lookup:x:982:\n".to_owned(),
+        ),
+        (
+            lookup.replace("arx-lookup:x:", "arx-lookup:$6$salt$hash:"),
+            "arx-lookup:x:982:\n".to_owned(),
+        ),
+        // Another account whose primary group is the lookup's.
+        (
+            format!("{lookup}other:x:1001:982::/home/other:/bin/sh\n"),
+            "arx-lookup:x:982:\n".to_owned(),
+        ),
     ] {
         assert!(
             lookup_identity(passwd.as_bytes(), group.as_bytes()).is_err(),
@@ -582,20 +776,79 @@ fn the_lookup_identity_is_one_locked_static_system_record() {
 }
 
 #[test]
+fn locked_password_fields_pass_and_others_refuse() {
+    // Accepted shadowed or locked passwd markers.
+    let lookup = "arx-lookup:x:982:982:Arxcovo account lookup:/:/usr/sbin/nologin\n";
+    for field in ["x", "*", "!", "!*", "!!"] {
+        let passwd = lookup.replace(":x:", &format!(":{field}:"));
+        assert!(
+            lookup_identity(passwd.as_bytes(), b"arx-lookup:x:982:\n").is_ok(),
+            "{field}"
+        );
+    }
+    // The installed shadow lock, as systemd-sysusers writes `u!` (`!*`).
+    let shadow =
+        |field: &str| format!("root:*:20000:0:99999:7:::\narx-lookup:{field}:20000::::::\n");
+    for field in ["!*", "!", "*", "!$6$salt$hash"] {
+        assert!(lookup_locked(shadow(field).as_bytes()).is_ok(), "{field}");
+    }
+    for field in ["", "$6$salt$hash", "x"] {
+        assert!(
+            lookup_locked(shadow(field).as_bytes()).is_err(),
+            "{field:?}"
+        );
+    }
+    // No record, two records or a malformed line refuse.
+    assert!(lookup_locked(b"root:*:20000:0:99999:7:::\n").is_err());
+    let twice = format!("{}{}", shadow("!*"), "arx-lookup:!*:20000::::::\n");
+    assert!(lookup_locked(twice.as_bytes()).is_err());
+    assert!(lookup_locked(format!("{}broken:x\n", shadow("!*")).as_bytes()).is_err());
+    assert!(lookup_locked(b"\xff").is_err());
+}
+
+#[test]
 fn proc_status_facts_need_each_key_once() {
-    assert_eq!(status_facts(&status(true, 0)).unwrap(), (true, [0; 5]));
+    let facts = status_facts(&status(true, 0)).unwrap();
     assert_eq!(
-        status_facts(&status(false, 0x1c1)).unwrap(),
-        (false, [0x1c1; 5])
+        facts,
+        Status {
+            pid: PID,
+            uids: [0; 4],
+            gids: [0; 4],
+            nnp: true,
+            seccomp: Some(2),
+            caps: [0; 5],
+        }
     );
+    assert!(sealed(&facts));
+    let facts = status_facts(&status_of(LOOKUP, false, 0, 0x1c1)).unwrap();
+    assert_eq!(
+        (facts.nnp, facts.seccomp, facts.caps),
+        (false, Some(0), [0x1c1; 5])
+    );
+    assert_eq!(facts.uids, [982; 4]);
+    assert!(!sealed(&facts));
+    for (nnp, seccomp, expected) in [(true, 1, false), (false, 2, false), (true, 2, true)] {
+        let facts = status_facts(&status_of(LOOKUP, nnp, seccomp, 0)).unwrap();
+        assert_eq!(sealed(&facts), expected, "{nnp} {seccomp}");
+    }
     let good = String::from_utf8(status(true, 0)).unwrap();
+    // A kernel without the Seccomp line parses, but is never sealed.
+    let unsealed = status_facts(good.replace("Seccomp:\t2\n", "").as_bytes()).unwrap();
+    assert!(unsealed.seccomp.is_none() && !sealed(&unsealed));
     for bad in [
         good.replace("CapAmb:\t0000000000000000\n", ""),
         good.replace("NoNewPrivs:\t1\n", ""),
         good.replace("NoNewPrivs:\t1", "NoNewPrivs:\t2"),
+        good.replace("Seccomp:\t2", "Seccomp:\t3"),
         good.replace("CapEff:\t0000000000000000", "CapEff:\t000000000000000"),
+        good.replace(&format!("Pid:\t{PID}\n"), ""),
+        good.replace("Uid:\t0\t0\t0\t0\n", "Uid:\t0\t0\t0\n"),
+        good.replace("Gid:\t0\t0\t0\t0\n", ""),
         format!("{good}CapPrm:\t0000000000000000\n"),
         format!("{good}NoNewPrivs:\t1\n"),
+        format!("{good}Seccomp:\t2\n"),
+        format!("{good}Pid:\t{PID}\n"),
     ] {
         assert!(status_facts(bad.as_bytes()).is_err(), "{bad:?}");
     }
