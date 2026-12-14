@@ -150,6 +150,14 @@ fn enrolled() -> Result<std::convert::Infallible, LookupRefusal> {
     Err(LookupRefusal::NotEnrolled)
 }
 
-#[cfg(test)]
+// The tests use the native kernel transport, which exists only on these
+// targets (see account_exchange.rs).
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
 #[path = "exchange_production_tests.rs"]
 mod tests;

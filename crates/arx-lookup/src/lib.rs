@@ -124,19 +124,22 @@ fn mask(value: &str) -> Result<u64, Refusal> {
 }
 
 /// Parse the kernel's status text. Each required key must appear exactly
-/// once in its kernel format. Other keys are ignored.
+/// once in its kernel format, and the text must end with a newline. Other
+/// keys are ignored.
 ///
 /// # Errors
 ///
-/// [`Refusal::Status`] for oversized, non-ASCII, duplicate, missing or
-/// malformed input.
+/// [`Refusal::Status`] for oversized, non-ASCII, unterminated, duplicate,
+/// missing or malformed input.
 pub fn parse(status: &[u8]) -> Result<Facts, Refusal> {
     if status.len() > STATUS_LIMIT || !status.is_ascii() {
         return Err(Refusal::Status);
     }
     let text = std::str::from_utf8(status).map_err(|_| Refusal::Status)?;
+    // The kernel ends every line, the last included, with one newline.
+    let text = text.strip_suffix('\n').ok_or(Refusal::Status)?;
     let mut values: [Option<&str>; 9] = [None; 9];
-    for line in text.lines() {
+    for line in text.split('\n') {
         let Some((key, value)) = line.split_once(':') else {
             return Err(Refusal::Status);
         };
@@ -162,9 +165,11 @@ pub fn parse(status: &[u8]) -> Result<Facts, Refusal> {
     else {
         return Err(Refusal::Status);
     };
-    // The kernel ends the group list with one space when it is nonempty.
+    // Current kernels (fs/proc/array.c, Linux 6.x) separate groups with one
+    // space and always end the list with one space, so no groups print as
+    // " ". Older kernels print "g " per group and nothing for no groups.
     let groups = match groups {
-        "" => Vec::new(),
+        "" | " " => Vec::new(),
         listed => listed
             .strip_suffix(' ')
             .ok_or(Refusal::Status)?

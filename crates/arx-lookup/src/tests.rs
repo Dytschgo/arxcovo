@@ -13,8 +13,9 @@ fn status(uid: &str, gid: &str, groups: &str, nnp: &str, caps: [&str; 5]) -> Str
 const ZERO: &str = "0000000000000000";
 const NONE: [&str; 5] = [ZERO; 5];
 
+// Linux 6.x prints an empty group list as one space.
 fn admitted() -> String {
-    status("982\t982\t982\t982", "982\t982\t982\t982", "", "1", NONE)
+    status("982\t982\t982\t982", "982\t982\t982\t982", " ", "1", NONE)
 }
 
 fn facts(text: &str) -> Facts {
@@ -160,9 +161,16 @@ fn parse_requires_each_field_once_in_kernel_format() {
         ),
         ("Uid:\t982\t982\t982\t982", "Uid:\t982 982 982 982"),
         ("Gid:\t982\t982\t982\t982", "Gid:\t982\t982\t982\t"),
-        ("Groups:\t", "Groups:\t982"),
-        ("Groups:\t", "Groups:\t982  "),
-        ("Groups:\t", "Groups:\tx "),
+        ("Groups:\t \n", "Groups:\t982\n"),
+        ("Groups:\t \n", "Groups:\t982  \n"),
+        ("Groups:\t \n", "Groups:\t 982 \n"),
+        ("Groups:\t \n", "Groups:\t982 983\n"),
+        ("Groups:\t \n", "Groups:\t982  983 \n"),
+        ("Groups:\t \n", "Groups:\t982\t983 \n"),
+        ("Groups:\t \n", "Groups:\tx \n"),
+        ("Groups:\t \n", "Groups:\t  \n"),
+        ("Groups:\t \n", "Groups:\t\t\n"),
+        ("Groups:\t \n", "Groups:\t \r\n"),
         ("NoNewPrivs:\t1", "NoNewPrivs:\t2"),
         ("NoNewPrivs:\t1", "NoNewPrivs:\t"),
         ("CapEff:\t0000000000000000", "CapEff:\t000000000000000"),
@@ -178,10 +186,58 @@ fn parse_requires_each_field_once_in_kernel_format() {
 }
 
 #[test]
+fn parse_accepts_each_kernel_group_list_form() {
+    for (groups, expected) in [
+        (" ", Vec::<u32>::new()),
+        ("", vec![]),
+        ("982 ", vec![982]),
+        ("4 24 982 ", vec![4, 24, 982]),
+    ] {
+        let text = status(
+            "982\t982\t982\t982",
+            "982\t982\t982\t982",
+            groups,
+            "1",
+            NONE,
+        );
+        assert_eq!(facts(&text).groups, expected, "{groups:?}");
+    }
+    // Linux 6.x `ngroups == 0`, through the whole entry check.
+    assert_eq!(check(&facts(&admitted())), Ok(982));
+}
+
+#[test]
+fn parse_requires_the_final_newline() {
+    let good = admitted();
+    assert!(good.ends_with("CapAmb:\t0000000000000000\n"));
+    let cut = good.strip_suffix('\n').unwrap();
+    assert_eq!(parse(cut.as_bytes()), Err(Refusal::Status));
+    let crlf = format!("{cut}\r\n");
+    assert_eq!(parse(crlf.as_bytes()), Err(Refusal::Status));
+    let blank = format!("{good}\n");
+    assert_eq!(parse(blank.as_bytes()), Err(Refusal::Status));
+    assert_eq!(parse(b"\n"), Err(Refusal::Status));
+}
+
+/// The running kernel's own `/proc/self/status` parses, and its IDs agree
+/// with the owner of `/proc/self`.
+#[cfg(target_os = "linux")]
+#[test]
+fn parse_accepts_this_kernels_own_status() {
+    use std::os::unix::fs::MetadataExt;
+    let bytes = std::fs::read("/proc/self/status").unwrap();
+    assert!(bytes.len() <= STATUS_LIMIT);
+    let f = parse(&bytes).unwrap();
+    let proc_self = std::fs::metadata("/proc/self").unwrap();
+    assert_eq!(f.uids[1], proc_self.uid());
+    assert_eq!(f.gids[1], proc_self.gid());
+}
+
+#[test]
 fn parse_bounds_input_size() {
     let good = admitted();
     let pad = STATUS_LIMIT - good.len();
-    let at_limit = format!("{good}{}", "x:".repeat(pad / 2));
+    let at_limit = format!("{good}{}", "x:\n".repeat(pad / 3));
     assert!(at_limit.len() <= STATUS_LIMIT);
     assert!(parse(at_limit.as_bytes()).is_ok());
     let over = format!("{good}x:{}\n", "y".repeat(STATUS_LIMIT));
