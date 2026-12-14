@@ -27,6 +27,12 @@ platform = 'cfg(target_os = "linux")'
 filter = 'test(=service::owner_agreement::account_exchange::guest_manager::tests::original_handle_and_live_state_are_both_required)'
 success-output = "final"
 
+# Show whether the userns securebits probe passed or which restriction skipped it.
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "linux")'
+filter = 'binary_id(arxd::supervisor_seccomp_hosted) & test(=supervisor_seccomp_hosted)'
+success-output = "final"
+
 # Inherit the default test configuration and capture identities from each CI run.
 [profile.windows-ci.junit]
 path = "junit.xml"

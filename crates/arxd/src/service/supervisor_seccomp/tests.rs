@@ -277,10 +277,3 @@ fn thread_and_process_creation_and_exec_stay_allowed() {
         assert_eq!(interpret(&data), ALLOW, "syscall {nr}");
     }
 }
-
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_pointer_width = "64"
-))]
-mod hosted;
