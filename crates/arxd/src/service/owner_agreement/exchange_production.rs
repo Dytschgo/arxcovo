@@ -162,9 +162,11 @@ pub trait Host {
 /// The candidate's absolute request deadline must fall inside it.
 pub(super) const WINDOW: Ns = 60 * 1_000_000_000;
 
-// A refusal that no later connection can clear ends the service. Every other
-// refusal belongs to one connection, which has already been closed, and an
-// unauthenticated peer never reaches a ledger slot (`Runtime::begin`).
+// A refusal that no later connection can clear ends the service, including
+// an own view of the enrolled custody that changed or could not be read
+// (`Runtime::begin`). Every other refusal belongs to one connection, which
+// has already been closed, and an unauthenticated peer never reaches a ledger
+// slot.
 fn fatal(stop: &Stop) -> bool {
     matches!(stop, Stop::Enrollment | Stop::Custody)
 }
@@ -225,10 +227,10 @@ fn enrolled() -> Result<std::convert::Infallible, LookupRefusal> {
 ))]
 pub(in super::super) mod service {
     use super::super::native_transport::{Monotonic, NativeKernel, Pidfd};
-    use super::super::{Candidate, Missing, Pins, Role};
+    use super::super::{Missing, Pins, Role};
     use super::{
-        Call, Checked, Clock, Custody, Host, Manager, Ns, Observation, Qualification, Runtime,
-        Stopped, WINDOW,
+        Call, Checked, Clock, Custody, Host, LookupRefusal, Manager, Ns, Observation,
+        Qualification, Runtime, Stopped, WINDOW,
     };
 
     /// What the release generation enrolls for the production service. The
@@ -259,16 +261,15 @@ pub(in super::super) mod service {
             custody,
             mut qualify,
         } = enrollment;
+        // Invalid pins never bind or leave a socket node behind.
+        if !pins.valid() {
+            return Stopped::Refused(LookupRefusal::NotEnrolled);
+        }
         let Ok(kernel) = NativeKernel::production_service() else {
             return Stopped::Listener;
         };
         start(
-            Runtime::enrolled(
-                Role::Service,
-                pins,
-                Candidate::Root,
-                (kernel, manager, custody, Monotonic),
-            ),
+            Runtime::production(Role::Service, pins, (kernel, manager, custody, Monotonic)),
             host,
             |rt, until| rt.serve(until, &mut qualify),
         )

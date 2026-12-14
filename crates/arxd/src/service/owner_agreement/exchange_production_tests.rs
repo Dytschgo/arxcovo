@@ -1,8 +1,8 @@
 //! The production surface over the inert synthetic exchange fixtures, plus
 //! real-kernel refusals at the absent production endpoint.
 use super::super::native_transport::{Monotonic, NativeKernel};
-use super::super::tests::{BIND, CALL, Lab, ROOT, lab, pins, qualified, reply, root_lab};
-use super::super::{Candidate, Credentials, Missing, Role, Step};
+use super::super::tests::{BIND, CALL, Lab, ROOT, digest, lab, pins, qualified, reply, root_lab};
+use super::super::{CAP, Candidate, Completed, Credentials, Missing, Role, Step};
 use super::*;
 use crate::service::owner_agreement::owner_lookup::tests::{Evidence, paired::provider};
 
@@ -545,8 +545,9 @@ fn only_fatal_refusals_exhaustion_or_failed_health_stop_the_loop() {
         (Stopped::Refused(LookupRefusal::Unavailable), 1)
     );
 
-    // A full ledger with a completed record is only a transient refusal.
-    let mut s = lab(Role::Service);
+    // Under rotation a full ledger with a completed record is only a
+    // transient refusal.
+    let mut s = root_lab(Role::Service);
     service(&mut s, 120).unwrap();
     s.cookies.extend(1000..1256);
     let (stopped, served) = serve_loop(
@@ -556,6 +557,154 @@ fn only_fatal_refusals_exhaustion_or_failed_health_stop_the_loop() {
         |_, _| None,
     );
     assert_eq!((stopped, served), (Stopped::Listener, 3));
+}
+
+// An own view of the enrolled custody that cannot be read stops the
+// production service exactly like a changed one. A per-peer observation that
+// is unavailable refuses only that connection.
+#[test]
+fn unavailable_own_view_stops_the_production_service() {
+    for unavailable in [true, false] {
+        let mut s = root_lab(Role::Service);
+        if unavailable {
+            s.custody.unavailable = true;
+        } else {
+            s.custody.value.files.group = b"changed";
+        }
+        let (stopped, served) = serve_loop(
+            &mut s,
+            10,
+            |rt, _| rt.kernel.incoming = request(1),
+            |_, _| None,
+        );
+        assert_eq!(
+            (stopped, served),
+            (Stopped::Refused(LookupRefusal::Custody), 1),
+            "unavailable {unavailable}"
+        );
+        assert!(s.kernel.sent.is_empty() && s.kernel.limits.is_empty());
+        assert!(s.cookies.is_empty() && s.challenges.is_empty());
+    }
+
+    // Unavailable per-peer evidence: each connection refuses, the loop goes on.
+    let mut s = root_lab(Role::Service);
+    let mut horizons = 0;
+    let mut refused = 0;
+    let stopped = s.serve_loop(
+        |_| {
+            horizons += 1;
+            if horizons > 3 { Err(Missing) } else { Ok(120) }
+        },
+        |rt, horizon| {
+            rt.kernel.reset();
+            rt.kernel.incoming = request(u8::try_from(fresh(rt)).unwrap());
+            let result = rt.serve_inner(
+                horizon,
+                |_| Err::<Evidence, _>(Missing),
+                Some(&mut provider(false)),
+            );
+            if result == Err(Stop::Missing) {
+                refused += 1;
+            }
+            result
+        },
+        |_| None,
+    );
+    assert_eq!((stopped, refused), (Stopped::Listener, 3));
+
+    // Proof 2 keeps its audited per-call Missing for its own view.
+    let mut l = lab(Role::Service);
+    l.custody.unavailable = true;
+    assert_eq!(
+        l.serve_inner(120, qualified, Some(&mut provider(false))),
+        Err(Stop::Missing)
+    );
+}
+
+// A fresh challenge per connection: one more than the records held.
+fn fresh(l: &Lab) -> usize {
+    l.challenges.len() + 1
+}
+
+// Serve `count` connections at clock `base`, challenges numbered from
+// `first`, each with `deadline`. Returns how each connection ended.
+fn serve_at(
+    l: &mut Lab,
+    first: usize,
+    count: usize,
+    (base, deadline): (Ns, Ns),
+) -> (Stopped, Vec<&'static str>) {
+    let mut ends = Vec::new();
+    let mut horizons = 0;
+    let mut next = first;
+    let stopped = l.serve_loop(
+        |_| {
+            horizons += 1;
+            if horizons > count {
+                Err(Missing)
+            } else {
+                Ok(deadline + 20)
+            }
+        },
+        |rt, horizon| {
+            let call = Call {
+                challenge: digest(next),
+                deadline_ns: deadline,
+                ..CALL
+            };
+            next += 1;
+            rt.kernel.reset();
+            rt.clock.base = base;
+            rt.custody.deadline = deadline;
+            rt.kernel.incoming = codec::encode_request(call, base).unwrap();
+            let qualify = move |c: Call<'_>| {
+                assert_eq!(c.deadline_ns, deadline);
+                Ok(Evidence::qualified())
+            };
+            let result = rt.serve_inner(horizon, qualify, Some(&mut provider(false)));
+            ends.push(match &result {
+                Ok(()) => "served",
+                Err(Stop::Capacity) => "capacity",
+                Err(_) => "other",
+            });
+            result
+        },
+        |_| None,
+    );
+    (stopped, ends)
+}
+
+// Astra blocker 2: the service samples a fresh clock before it rotates, so a
+// ledger full of completed records recovers once their deadlines pass.
+#[test]
+fn service_loop_recovers_after_completed_deadlines_pass() {
+    let mut s = root_lab(Role::Service);
+    let (stopped, ends) = serve_at(&mut s, 0, CAP, (5, 100));
+    assert_eq!(stopped, Stopped::Listener);
+    assert!(ends.len() == CAP && ends.iter().all(|e| *e == "served"));
+    assert_eq!(
+        (s.challenges.len(), s.cookies.len(), s.completed.len()),
+        (CAP, CAP, CAP)
+    );
+
+    // Full of unexpired completed records: a transient refusal per
+    // connection, each one accepted and closed, and nothing evicted.
+    let frozen = (s.challenges.clone(), s.cookies.clone());
+    let opened = s.kernel.limits.len();
+    let (stopped, ends) = serve_at(&mut s, CAP, 3, (50, 100));
+    assert_eq!((stopped, ends), (Stopped::Listener, vec!["capacity"; 3]));
+    assert_eq!((s.challenges.clone(), s.cookies.clone()), frozen);
+    assert_eq!(s.kernel.limits.len(), opened + 3);
+    assert!(!s.exhausted() && s.floor == 0);
+
+    // Past the earliest completion deadline the next legitimate lookup
+    // rotates exactly one record out and is served.
+    let (stopped, ends) = serve_at(&mut s, CAP + 3, 1, (101, 300));
+    assert_eq!((stopped, ends), (Stopped::Listener, vec!["served"]));
+    assert_eq!((s.challenges.len(), s.cookies.len()), (CAP, CAP));
+    assert!(!s.challenges.contains(&digest(0)) && s.challenges.contains(&digest(CAP + 3)));
+    assert!((CAP..CAP + 3).all(|i| !s.challenges.contains(&digest(i))));
+    assert_eq!(s.floor, 100);
 }
 
 #[test]
@@ -694,10 +843,9 @@ fn readiness_follows_the_listening_bind_and_refusals_reach_the_health_check() {
     );
     let address = SocketAddrUnix::new_abstract_name(name.as_bytes()).unwrap();
     let runtime = |pins| {
-        Runtime::enrolled(
+        Runtime::production(
             Role::Service,
             pins,
-            Candidate::Root,
             (
                 NativeKernel::service_at(&address).unwrap(),
                 NoManager,
@@ -761,6 +909,143 @@ fn activation_stops_before_readiness_without_the_endpoint_directory() {
     };
     assert_eq!(service::activate(enrollment, &mut spy), Stopped::Listener);
     assert_eq!((spy.ready, spy.healthy), (0, 0));
+}
+
+// Invalid pins refuse as not enrolled before any bind, with or without the
+// endpoint directory, and leave no socket node.
+#[test]
+fn activation_refuses_invalid_pins_before_binding() {
+    let parent = std::path::Path::new("/run/arxcovo-lookup");
+    let before = (parent.exists(), std::fs::symlink_metadata(ENDPOINT).is_ok());
+    let mut invalid = pins();
+    invalid.bus_id = [0; 16];
+    let mut spy = Spy {
+        accept: true,
+        ..Spy::default()
+    };
+    let enrollment = service::Enrollment {
+        pins: invalid,
+        manager: NoManager,
+        custody: FixedView,
+        qualify: |_: Call<'_>| Err::<Evidence, _>(Missing),
+    };
+    assert_eq!(
+        service::activate(enrollment, &mut spy),
+        Stopped::Refused(LookupRefusal::NotEnrolled)
+    );
+    assert_eq!((spy.ready, spy.healthy), (0, 0));
+    let after = (parent.exists(), std::fs::symlink_metadata(ENDPOINT).is_ok());
+    assert_eq!(after, before);
+}
+
+// Real kernel: a production ledger transiently full of unexpired completed
+// records accepts and closes the pending connection, so the peer sees an
+// immediate close and the listener blocks again instead of waking for the
+// same peer. Once a deadline passes, rotation lets the next one through.
+#[test]
+fn transient_capacity_drains_the_pending_connection_and_rotation_recovers() {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    use std::os::fd::OwnedFd;
+    let name = format!(
+        "arx-lookup-drain-{}-{:x}",
+        std::process::id(),
+        Monotonic.now().unwrap()
+    );
+    let address = SocketAddrUnix::new_abstract_name(name.as_bytes()).unwrap();
+    let kernel = NativeKernel::service_at(&address).unwrap();
+    let mut rt = Runtime::production(
+        Role::Service,
+        pins(),
+        (kernel, NoManager, FixedView, Monotonic),
+    )
+    .unwrap();
+    let later = Monotonic.now().unwrap() + 3_600_000_000_000;
+    for index in 0..CAP {
+        let cookie = 1 + u64::try_from(index).unwrap();
+        rt.challenges.insert(digest(index));
+        rt.cookies.insert(cookie);
+        rt.completed.push_back(Completed {
+            challenge: digest(index),
+            cookie,
+            deadline: later,
+        });
+    }
+    let connect = || {
+        let peer = net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        net::connect(&peer, &address).unwrap();
+        peer
+    };
+    let closed = |peer: &OwnedFd| {
+        let mut fds = [PollFd::new(peer, PollFlags::IN)];
+        poll(&mut fds, Some(&Timespec::default())).unwrap();
+        fds[0].revents().contains(PollFlags::HUP)
+    };
+    let serve = |rt: &mut Runtime<'_, NativeKernel, NoManager, FixedView, Monotonic>, until| {
+        rt.serve(until, |_| Err::<Evidence, _>(Missing))
+    };
+
+    let peer = connect();
+    assert!(rt.kernel.pending() && !closed(&peer));
+    let mut horizons = 0;
+    let mut capacity = Vec::new();
+    let stopped = rt.serve_loop(
+        |rt| {
+            horizons += 1;
+            if horizons > 1 {
+                // Nothing is left to wake the next wait.
+                assert!(!rt.kernel.pending(), "the refused connection stayed queued");
+                return Err(Missing);
+            }
+            Monotonic.now()?.checked_add(WINDOW).ok_or(Missing)
+        },
+        |rt, until| {
+            let result = serve(rt, until);
+            capacity.push(result == Err(Stop::Capacity));
+            result
+        },
+        |_| None,
+    );
+    assert_eq!((stopped, horizons), (Stopped::Listener, 2));
+    assert_eq!(capacity, [true]);
+    assert!(closed(&peer), "the refused peer was left open");
+    assert_eq!(
+        (rt.challenges.len(), rt.cookies.len(), rt.completed.len()),
+        (CAP, CAP, CAP)
+    );
+    assert_eq!(rt.floor, 0);
+
+    // The earliest completion deadline has now passed.
+    rt.completed[0].deadline = Monotonic.now().unwrap();
+    let peer = connect();
+    let mut horizons = 0;
+    let mut capacity = Vec::new();
+    let stopped = rt.serve_loop(
+        |_| {
+            horizons += 1;
+            if horizons > 1 {
+                return Err(Missing);
+            }
+            Monotonic.now()?.checked_add(WINDOW).ok_or(Missing)
+        },
+        |rt, until| {
+            let result = serve(rt, until);
+            capacity.push(result == Err(Stop::Capacity));
+            result
+        },
+        |_| None,
+    );
+    // Past capacity: this peer then fails authentication as usual.
+    assert_eq!((stopped, capacity), (Stopped::Listener, vec![false]));
+    assert_eq!((rt.cookies.len(), rt.completed.len()), (CAP - 1, CAP - 1));
+    assert!(!rt.challenges.contains(&digest(0)));
+    drop(peer);
 }
 
 // Real kernel: nothing listens at the production endpoint on a test host, and

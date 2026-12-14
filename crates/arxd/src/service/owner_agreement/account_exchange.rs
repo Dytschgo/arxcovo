@@ -318,13 +318,23 @@ impl Pins<'_> {
 // clean ledger is ONLY valid at fresh boot. Restart must stop the proof unless
 // exclusive state continuity is independently preserved.
 //
-// Rotation (ADR 0101 D2-2 activation, owner 2026-12-14): only a completed
-// exchange may leave, oldest first, once the ledger is full and only after
-// its own absolute deadline has passed. Both codec directions bind the whole
-// call, deadline included, and refuse it once now >= deadline, so an evicted
-// call can never be accepted again. `floor` keeps the newest evicted deadline
-// and refuses any later call at or below it.
+// Rotation (ADR 0101 D2-2 activation, owner 2026-12-14) belongs to the
+// production enrollment alone. Proof 2 never evicts any record. Under
+// rotation only a completed exchange may leave, oldest first, once its own
+// ledger set is full and only after its own absolute deadline has passed.
+// Both codec directions bind the whole call, deadline included, and refuse
+// it once now >= deadline, so an evicted call can never be accepted again.
+// `floor` keeps the newest evicted deadline and refuses any later call at or
+// below it.
 const CAP: usize = 256;
+/// Which ledger records may ever leave. Fixed by the constructor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Rotation {
+    /// Proof 2: every record stays for the boot. A full ledger is exhausted.
+    Never,
+    /// Production: a completed exchange may leave after its own deadline.
+    CompletedAfterDeadline,
+}
 type Draining<K> = (Ns, Connected<<K as Kernel>::Socket, <K as Kernel>::Pidfd>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Completed {
@@ -336,6 +346,7 @@ pub(super) struct Runtime<'a, K: Kernel, M, C, T> {
     role: Role,
     pins: Pins<'a>,
     candidate: Candidate,
+    rotation: Rotation,
     kernel: K,
     manager: M,
     custody: C,
@@ -350,7 +361,8 @@ pub(super) struct Runtime<'a, K: Kernel, M, C, T> {
     draining: Vec<Draining<K>>,
 }
 impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtime<'a, K, M, C, T> {
-    /// The Proof 2 enrollment: a non-root candidate.
+    /// The Proof 2 enrollment: a non-root candidate and a ledger that never
+    /// evicts any record.
     pub(super) fn fresh_boot(
         role: Role,
         pins: Pins<'a>,
@@ -362,16 +374,26 @@ impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtim
         Self::enrolled(
             role,
             pins,
-            Candidate::Unprivileged,
+            (Candidate::Unprivileged, Rotation::Never),
             (kernel, manager, custody, clock),
         )
     }
 
-    /// Enroll the candidate identity class explicitly alongside the pins.
-    pub(super) fn enrolled(
+    /// The production enrollment: static `arxd` is the root candidate, and
+    /// completed exchanges rotate out after their own deadlines.
+    pub(super) fn production(role: Role, pins: Pins<'a>, parts: (K, M, C, T)) -> Checked<Self> {
+        Self::enrolled(
+            role,
+            pins,
+            (Candidate::Root, Rotation::CompletedAfterDeadline),
+            parts,
+        )
+    }
+
+    fn enrolled(
         role: Role,
         pins: Pins<'a>,
-        candidate: Candidate,
+        (candidate, rotation): (Candidate, Rotation),
         (kernel, manager, custody, clock): (K, M, C, T),
     ) -> Checked<Self> {
         if !pins.valid() {
@@ -381,6 +403,7 @@ impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtim
             role,
             pins,
             candidate,
+            rotation,
             kernel,
             manager,
             custody,
@@ -407,11 +430,19 @@ impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtim
     fn full(&self) -> bool {
         self.challenges.len() >= CAP || self.cookies.len() >= CAP
     }
-    // Evict the oldest completed exchanges whose deadline has passed, only
-    // while a ledger is full. Never touches an aborted or in-flight record.
-    fn rotate(&mut self) {
-        self.draining.retain(|(deadline, _)| *deadline > self.last);
-        while self.full() {
+    fn rotates(&self) -> bool {
+        self.rotation == Rotation::CompletedAfterDeadline
+    }
+    // Production only: while `full` holds for the one ledger set about to
+    // gain a record, evict the oldest completed exchange whose deadline is
+    // at or before the last sampled clock. Each eviction frees one slot in
+    // both sets, so an exchange never evicts twice for one insertion. Never
+    // touches an aborted or in-flight record. Proof 2 never evicts.
+    fn rotate(&mut self, full: fn(&Self) -> bool) {
+        if !self.rotates() {
+            return;
+        }
+        while full(self) {
             let last = self.last;
             let Some(index) = self.completed.iter().position(|c| c.deadline <= last) else {
                 return;
@@ -425,12 +456,15 @@ impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtim
         }
     }
     // Record a cleanly finished exchange as eligible for later rotation.
+    // Proof 2 keeps no rotation queue: none of its records may ever leave.
     fn complete(&mut self, challenge: Digest, cookie: u64, deadline: Ns) {
-        self.completed.push_back(Completed {
-            challenge,
-            cookie,
-            deadline,
-        });
+        if self.rotates() {
+            self.completed.push_back(Completed {
+                challenge,
+                cookie,
+                deadline,
+            });
+        }
     }
     /// Every slot is held by a record that can never rotate out, so no later
     /// connection can be served.
@@ -438,7 +472,7 @@ impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtim
         self.full() && self.completed.is_empty()
     }
     fn burn(&mut self, challenge: Digest, deadline: Ns) -> Checked<()> {
-        self.rotate();
+        self.rotate(|rt| rt.challenges.len() >= CAP);
         if self.challenges.len() >= CAP {
             return Err(Stop::Capacity);
         }
@@ -451,12 +485,30 @@ impl<'a, K: Kernel, M: Manager<K::Pidfd>, C: Custody<K::Pidfd>, T: Clock> Runtim
         if self.role != role {
             return Err(Stop::Enrollment);
         }
-        self.rotate();
+        // Rotate against a fresh clock sample. A stale `last` would keep an
+        // already expired completed record and refuse every later call.
+        self.tick(until)?;
+        self.rotate(|rt| rt.cookies.len() >= CAP);
         if self.cookies.len() >= CAP {
+            // Transient under rotation: drain the pending connection the
+            // listener woke for, so the peer sees an immediate close and the
+            // next wait blocks instead of waking again for the same peer.
+            if role == Role::Service && self.rotates() {
+                let _refused = self.kernel.open(role, until);
+            }
             return Err(Stop::Capacity);
         }
-        self.tick(until)?;
-        if self.custody.observe(None, until)? != self.pins.view {
+        // Production: an unavailable own view is lost custody, which no later
+        // connection can clear. Proof 2 keeps the audited per-call Missing.
+        let rotates = self.rotates();
+        let own = self.custody.observe(None, until).map_err(|Missing| {
+            if rotates {
+                Stop::Custody
+            } else {
+                Stop::Missing
+            }
+        })?;
+        if own != self.pins.view {
             return Err(Stop::Custody);
         }
         self.tick(until)?;

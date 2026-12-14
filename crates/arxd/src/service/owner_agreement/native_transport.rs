@@ -230,6 +230,17 @@ impl NativeKernel {
         Self::listen_at(address).map_err(Into::into)
     }
 
+    /// Service only, without waiting: a connection is queued to accept.
+    #[cfg(test)]
+    pub(in super::super) fn pending(&self) -> bool {
+        let Endpoint::Service(listener) = &self.0 else {
+            return false;
+        };
+        let mut fds = [PollFd::new(listener, PollFlags::IN)];
+        matches!(poll(&mut fds, Some(&Timespec::default())), Ok(1))
+            && fds[0].revents().contains(PollFlags::IN)
+    }
+
     /// Service only. Wait, without a deadline, until a connection is pending,
     /// so each accepted connection starts a full service window.
     pub(in super::super) fn await_connection(&self) -> Observation<()> {
@@ -261,7 +272,13 @@ impl NativeKernel {
             return false;
         };
         let mut fds = [PollFd::new(listener, PollFlags::empty())];
-        poll(&mut fds, Some(&Timespec::default())).is_ok()
+        let polled = loop {
+            match poll(&mut fds, Some(&Timespec::default())) {
+                Err(Errno::INTR) => {}
+                result => break result,
+            }
+        };
+        polled.is_ok()
             && !fds[0]
                 .revents()
                 .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)

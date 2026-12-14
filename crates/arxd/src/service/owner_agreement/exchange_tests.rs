@@ -139,6 +139,8 @@ pub(super) struct Held {
     change_at: usize,
     // The call deadline every limit and sample must carry.
     pub(super) deadline: Ns,
+    // The own view (no original peer) cannot be read.
+    pub(super) unavailable: bool,
 }
 impl Custody<Handle> for Held {
     fn limit(&mut self, until: Ns) -> Observation<()> {
@@ -171,6 +173,9 @@ impl Custody<Handle> for Held {
     fn observe(&mut self, original: Option<&Handle>, _: Ns) -> Observation<View<'_>> {
         if let Some(h) = original {
             assert!(h.original)
+        }
+        if original.is_none() && self.unavailable {
+            return Err(Missing);
         }
         self.n += 1;
         if self.n == self.change_at {
@@ -413,6 +418,7 @@ pub(super) fn lab(role: Role) -> Lab {
             n: 0,
             change_at: 0,
             deadline: CALL.deadline_ns,
+            unavailable: false,
         },
         Time {
             n: 0,
@@ -429,10 +435,12 @@ pub(super) const ROOT: Credentials = Credentials {
     gid: 0,
 };
 
-/// A lab enrolled with a root candidate, the service end unchanged.
+/// The production enrollment over the lab: a root candidate, the service end
+/// unchanged, and completed-record rotation (`Runtime::production`).
 pub(super) fn root_lab(role: Role) -> Lab {
     let mut l = lab(role);
     l.candidate = Candidate::Root;
+    l.rotation = Rotation::CompletedAfterDeadline;
     match role {
         Role::Candidate => l.kernel.socket.local = ROOT,
         Role::Service => {
@@ -943,7 +951,7 @@ fn replay_state_survives_failure_and_does_not_evict() {
 // Refusals that each land after burn() has recorded the challenge.
 const ABORTS: usize = 6;
 
-fn digest(i: usize) -> Digest {
+pub(super) fn digest(i: usize) -> Digest {
     let mut d = [0xa5; 32];
     d[..8].copy_from_slice(&u64::try_from(i).unwrap().to_le_bytes());
     d
@@ -1274,30 +1282,66 @@ const STEP: Ns = 1_000;
 
 #[test]
 fn three_hundred_sequential_lookups_rotate_completed_records_in_bounded_memory() {
-    for lab in [lab as fn(Role) -> Lab, root_lab] {
-        for role in ROLES {
-            let mut l = lab(role);
-            for index in 0..300 {
-                let base = 5 + STEP * index as Ns;
-                assert_eq!(timed(&mut l, index, base, base + 95), Ok(()), "{index}");
-                assert!(l.challenges.len() <= CAP && l.cookies.len() <= CAP);
-                assert!(l.completed.len() <= CAP && l.draining.len() <= 1);
-                assert!(l.challenges.contains(&digest(index)));
-            }
-            // The oldest completed records left first, the newest stayed.
-            assert_eq!(l.challenges.len(), CAP);
-            assert_eq!(l.cookies.len(), CAP);
-            assert!((0..300 - CAP).all(|i| !l.challenges.contains(&digest(i))));
-            assert!((300 - CAP..300).all(|i| l.challenges.contains(&digest(i))));
-            assert_eq!(l.floor, 5 + STEP * (300 - CAP - 1) as Ns + 95);
+    for role in ROLES {
+        let mut l = root_lab(role);
+        for index in 0..300 {
+            let base = 5 + STEP * index as Ns;
+            assert_eq!(timed(&mut l, index, base, base + 95), Ok(()), "{index}");
+            assert!(l.challenges.len() <= CAP && l.cookies.len() <= CAP);
+            assert!(l.completed.len() <= CAP && l.draining.len() <= 1);
+            assert!(l.challenges.contains(&digest(index)));
+            // Exactly one paired record leaves per lookup once full.
+            let held = (index + 1).min(CAP);
+            assert_eq!(
+                (l.challenges.len(), l.cookies.len()),
+                (held, held),
+                "{index}"
+            );
+            assert_eq!(l.completed.len(), held, "{index}");
         }
+        // The oldest completed records left first, the newest stayed.
+        assert_eq!(l.challenges.len(), CAP);
+        assert_eq!(l.cookies.len(), CAP);
+        assert!((0..300 - CAP).all(|i| !l.challenges.contains(&digest(i))));
+        assert!((300 - CAP..300).all(|i| l.challenges.contains(&digest(i))));
+        assert_eq!(l.floor, 5 + STEP * (300 - CAP - 1) as Ns + 95);
+    }
+}
+
+// Owner gate 1: the Proof 2 constructor never evicts any record, even a
+// completed one whose deadline passed long ago.
+#[test]
+fn proof_two_never_evicts_even_expired_completed_records() {
+    for role in ROLES {
+        let mut l = lab(role);
+        assert_eq!(l.rotation, Rotation::Never);
+        for index in 0..CAP {
+            let base = 5 + STEP * index as Ns;
+            assert_eq!(timed(&mut l, index, base, base + 95), Ok(()), "{index}");
+        }
+        assert_eq!((l.challenges.len(), l.cookies.len()), (CAP, CAP));
+        assert!(l.completed.is_empty() && l.exhausted());
+        let frozen = (l.challenges.clone(), l.cookies.clone());
+        let opened = l.kernel.limits.len();
+        // Every held deadline has passed by a wide margin.
+        let far = 5 + STEP * 10 * CAP as Ns;
+        for index in CAP..CAP + 3 {
+            assert_eq!(timed(&mut l, index, far, far + 95), Err(Stop::Capacity));
+            assert_eq!((l.challenges.clone(), l.cookies.clone()), frozen);
+            assert!(l.kernel.sent.is_empty());
+        }
+        // Nothing was evicted, rotated, accepted or raised.
+        assert!(l.completed.is_empty() && l.exhausted());
+        assert_eq!(l.floor, 0);
+        assert_eq!(l.kernel.limits.len(), opened);
+        assert!((0..CAP).all(|i| l.challenges.contains(&digest(i))));
     }
 }
 
 #[test]
 fn replay_is_refused_for_active_recent_and_evicted_calls() {
     for role in ROLES {
-        let mut l = lab(role);
+        let mut l = root_lab(role);
         for index in 0..300 {
             let base = 5 + STEP * index as Ns;
             timed(&mut l, index, base, base + 95).unwrap();
@@ -1333,7 +1377,7 @@ fn replay_is_refused_for_active_recent_and_evicted_calls() {
 fn rotation_never_evicts_aborted_or_unexpired_records() {
     const FAR: Ns = 1_000_000_000;
     for role in ROLES {
-        let mut l = lab(role);
+        let mut l = root_lab(role);
         // Aborted attempts first, then unexpired completed ones to the cap.
         for index in 0..ABORTS {
             record_aborted(&mut l, index);
@@ -1379,13 +1423,19 @@ fn a_ledger_held_only_by_aborted_attempts_is_exhausted() {
         let mut l = lab(role);
         l.cookies.extend(1..=CAP as u64);
         assert!(l.exhausted());
-        // One completed record, even unexpired, keeps capacity transient.
-        let mut l = lab(role);
+        // Under rotation one completed record, even unexpired, keeps
+        // capacity transient.
+        let mut l = root_lab(role);
         run(&mut l).unwrap();
         l.cookies.extend(1000..1000 + CAP as u64);
         assert!(l.full() && !l.exhausted());
         l.kernel.reset();
         l.kernel.challenge = [19; 32];
         assert_eq!(run(&mut l), Err(Stop::Capacity));
+        // Proof 2 never rotates, so the same ledger is exhausted.
+        let mut l = lab(role);
+        run(&mut l).unwrap();
+        l.cookies.extend(1000..1000 + CAP as u64);
+        assert!(l.full() && l.exhausted());
     }
 }

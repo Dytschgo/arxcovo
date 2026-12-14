@@ -92,20 +92,25 @@ mod linux {
             .and_then(kernel_agrees)
     }
 
-    /// Send one `READY=1` datagram. Any short or failed send refuses.
+    /// Send one `READY=1` datagram without blocking, so a stalled
+    /// notification socket cannot hang startup. Any short, refused or
+    /// would-block send refuses; only an interrupted send is retried.
     pub(super) fn send_ready(address: &SocketAddrUnix) -> bool {
         let Ok(fd) = net::socket_with(
             AddressFamily::UNIX,
             SocketType::DGRAM,
-            SocketFlags::CLOEXEC,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
             None,
         ) else {
             return false;
         };
-        matches!(
-            net::sendto(&fd, READY, SendFlags::NOSIGNAL, address),
-            Ok(sent) if sent == READY.len()
-        )
+        loop {
+            match net::sendto(&fd, READY, SendFlags::NOSIGNAL, address) {
+                Err(rustix::io::Errno::INTR) => {}
+                Ok(sent) => return sent == READY.len(),
+                Err(_) => return false,
+            }
+        }
     }
 
     /// Unset `NOTIFY_SOCKET` sends nothing. Otherwise it must name the fixed
@@ -210,6 +215,60 @@ mod linux {
             drop(listener);
             // Nothing listens any more: the send must refuse.
             assert!(!send_ready(&address));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // A notify socket whose receive queue is full must refuse at once
+        // instead of blocking startup until the reader drains it.
+        #[test]
+        fn ready_refuses_a_stalled_notify_socket_without_blocking() {
+            let dir = scratch();
+            let path = dir.join("stalled");
+            let listener = net::socket_with(
+                AddressFamily::UNIX,
+                SocketType::DGRAM,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap();
+            let address = SocketAddrUnix::new(path.as_os_str().as_bytes()).unwrap();
+            net::bind(&listener, &address).unwrap();
+            // A sender's own buffer can fill before the receive queue does,
+            // so keep adding fresh senders until a fresh one would block.
+            let mut fillers = Vec::new();
+            let mut queued = 0;
+            loop {
+                let filler = net::socket_with(
+                    AddressFamily::UNIX,
+                    SocketType::DGRAM,
+                    SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+                    None,
+                )
+                .unwrap();
+                let mut sent = 0;
+                loop {
+                    match net::sendto(&filler, READY, SendFlags::NOSIGNAL, &address) {
+                        Ok(_) => sent += 1,
+                        Err(rustix::io::Errno::AGAIN) => break,
+                        Err(other) => panic!("fill: {other}"),
+                    }
+                }
+                fillers.push(filler);
+                queued += sent;
+                if sent == 0 {
+                    break;
+                }
+                assert!(fillers.len() < 10_000, "the queue never filled");
+            }
+            assert!(queued > 0);
+            let (done, result) = std::sync::mpsc::channel();
+            let target = address.clone();
+            std::thread::spawn(move || done.send(send_ready(&target)).unwrap());
+            let sent = result
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("send_ready blocked on a stalled notify socket");
+            assert!(!sent);
+            drop(listener);
             std::fs::remove_dir_all(dir).unwrap();
         }
 
