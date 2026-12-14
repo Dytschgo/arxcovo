@@ -2,6 +2,7 @@ export const RUST_UBUNTU_RUNNER = 'ubuntu-24.04';
 const WINDOWS_BUILD = 'rust (windows-latest, build)';
 const WINDOWS_CHECKS = 'rust (windows-latest, checks)';
 const WINDOWS_SHARDS = [1, 2].map(shard => `rust (windows-latest, shard ${shard}/2)`);
+const AUTHORITY_FENCE = 'authority fence (ubuntu-latest)';
 const WINDOWS_COVERAGE_STEP = 'Verify Windows nextest execution coverage';
 const MAIN_STALE_SECONDS = 60 * 60;
 
@@ -45,7 +46,7 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
       !/^[a-f0-9]{40}$/.test(run.head_sha ?? '') || run.head_sha !== listed.head_sha ||
       (kind !== 'main' && (!Number.isSafeInteger(repositoryId) || repositoryId < 1 || run.head_repository?.id !== repositoryId)) ||
       !Number.isFinite(S) || !Number.isFinite(U) || U - S !== wall.seconds || U - S < 0 || U - S > 604800) return unavailable('run-invalid');
-  if (!payload || ![3, 9, 10, 12].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
+  if (!payload || ![3, 9, 10, 12, 13].includes(payload.total_count) || !Array.isArray(payload.jobs) || payload.jobs.length !== payload.total_count) return unavailable('jobs-invalid');
   if (expectedJobCount && payload.total_count !== expectedJobCount) return unavailable('jobs-invalid');
   const split = payload.total_count !== 3;
   const names = new Map((split ? ['rust', 'ui', 'verify'] : ['verify']).flatMap(phase => {
@@ -57,13 +58,16 @@ export function queueMeasurement(wall, run, payload, listed, kind, repositoryId,
     });
   }));
   const sharded = payload.total_count >= 10;
-  const archived = payload.total_count === 12;
+  const archived = payload.total_count >= 12;
+  const fenced = payload.total_count === 13;
   if (sharded) {
     names.delete('rust (windows-latest)');
     for (const name of archived ? [...WINDOWS_SHARDS, WINDOWS_BUILD, WINDOWS_CHECKS] : WINDOWS_SHARDS) {
       names.set(name, { label: 'windows-latest', gate: false });
     }
   }
+  // The Linux authority fence is one more worker that every gate waits for.
+  if (fenced) names.set(AUTHORITY_FENCE, { label: RUST_UBUNTU_RUNNER, gate: false });
   const ids = new Set(), intervals = [];
   for (const job of payload.jobs) {
     const expected = names.get(job?.name);

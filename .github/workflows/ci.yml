@@ -342,6 +342,28 @@ jobs:
         run: python3 -I -B tools/ci/m3-containers/run.py --mode live
       - name: Read-only service artifact checks
         run: python -I scripts/test-service-artifacts.py
+  authority_fence:
+    name: authority fence (ubuntu-latest)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.95.0
+      - name: Test authority fence tooling and Linux compiler controls
+        shell: pwsh
+        run: |
+          $env:TMP = Join-Path $env:RUNNER_TEMP 'arx-authority-fence'
+          $env:TEMP = $env:TMP
+          $env:TMPDIR = $env:TMP
+          New-Item -ItemType Directory -Force -Path $env:TMP | Out-Null
+          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $HOME '.cargo' }
+          if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target' }
+          python -I -B scripts/check-bound-sqlite.py --check-loader-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B -m unittest discover -s tools/ci/authority-fence -p 'test_*.py' -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   windows_build:
     name: rust (windows-latest, build)
     runs-on: windows-latest
@@ -614,7 +636,7 @@ jobs:
         run: npm run test:desktop
   verify:
     name: verify (${{ matrix.os }})
-    needs: [rust, ui, windows_build, windows_test]
+    needs: [rust, authority_fence, ui, windows_build, windows_test]
     if: ${{ always() }}
     permissions:
       actions: read
@@ -633,8 +655,9 @@ jobs:
           $ui = '${{ needs.ui.result }}'
           $windowsBuild = '${{ needs.windows_build.result }}'
           $windowsTest = '${{ needs.windows_test.result }}'
-          if ($rust -ne 'success' -or $ui -ne 'success' -or $windowsBuild -ne 'success' -or $windowsTest -ne 'success') {
-            Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui windows_build=$windowsBuild windows_test=$windowsTest"
+          $authorityFence = '${{ needs.authority_fence.result }}'
+          if ($rust -ne 'success' -or $ui -ne 'success' -or $windowsBuild -ne 'success' -or $windowsTest -ne 'success' -or $authorityFence -ne 'success') {
+            Write-Output "::error title=verify-needs::dependency results: rust=$rust ui=$ui windows_build=$windowsBuild windows_test=$windowsTest authority_fence=$authorityFence"
             exit 1
           }
       - name: Check out Windows nextest verifier

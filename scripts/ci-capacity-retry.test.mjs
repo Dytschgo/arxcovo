@@ -139,35 +139,60 @@ test('a single macOS capacity cancellation is sufficient', () => {
   assert.deepEqual(s.retries, [8]);
 });
 
-test('the sharded workflow can retry capacity failures only when Windows coverage was skipped by the dependency gate', () => {
-  for (const [archived, conclusion] of [[false, 'skipped'], [false, 'failure'], [true, 'skipped'], [true, 'failure']]) {
-    const s = setup();
-    const first = s.jobs.find(job => job.name === 'rust (windows-latest)');
-    first.name = 'rust (windows-latest, shard 1/2)';
-    s.jobs.push({ ...first, name: 'rust (windows-latest, shard 2/2)', id: 10 });
-    if (archived) {
-      s.jobs.push({ ...first, name: 'rust (windows-latest, build)', id: 11 },
-        { ...first, name: 'rust (windows-latest, checks)', id: 12 });
-    }
-    const steps = ['Check out Windows nextest verifier', 'Select Windows nextest artifacts',
-      'Download Windows nextest evidence', 'Verify Windows nextest execution coverage'];
-    for (const gate of s.jobs.filter(job => job.name.startsWith('verify ('))) {
-      gate.steps = globalThis.structuredClone(gate.steps);
-      gate.steps.at(-1).number += steps.length;
-      gate.steps.splice(2, 0, ...steps.map((name, index) => ({
-        name, number: index + 3, status: 'completed',
-        conclusion: gate.name === 'verify (macos-latest)' && index === 3 ? conclusion : 'skipped',
-      })));
-    }
-    if (archived) {
-      for (const annotations of s.annotations.values()) {
-        for (const annotation of annotations) {
-          if (annotation.title === 'verify-needs') annotation.message += ' windows_build=success windows_test=success';
+function shardedSetup(archived, conclusion) {
+  const s = setup();
+  const first = s.jobs.find(job => job.name === 'rust (windows-latest)');
+  first.name = 'rust (windows-latest, shard 1/2)';
+  s.jobs.push({ ...first, name: 'rust (windows-latest, shard 2/2)', id: 10 });
+  if (archived) {
+    s.jobs.push({ ...first, name: 'rust (windows-latest, build)', id: 11 },
+      { ...first, name: 'rust (windows-latest, checks)', id: 12 },
+      { ...first, name: 'authority fence (ubuntu-latest)', id: 13, labels: ['ubuntu-24.04'] });
+  }
+  const steps = ['Check out Windows nextest verifier', 'Select Windows nextest artifacts',
+    'Download Windows nextest evidence', 'Verify Windows nextest execution coverage'];
+  for (const gate of s.jobs.filter(job => job.name.startsWith('verify ('))) {
+    gate.steps = globalThis.structuredClone(gate.steps);
+    gate.steps.at(-1).number += steps.length;
+    gate.steps.splice(2, 0, ...steps.map((name, index) => ({
+      name, number: index + 3, status: 'completed',
+      conclusion: gate.name === 'verify (macos-latest)' && index === 3 ? conclusion : 'skipped',
+    })));
+  }
+  if (archived) {
+    for (const annotations of s.annotations.values()) {
+      for (const annotation of annotations) {
+        if (annotation.title === 'verify-needs') {
+          annotation.message += ' windows_build=success windows_test=success authority_fence=success';
         }
       }
     }
-    assert.equal(s.retry(), conclusion === 'skipped');
   }
+  return s;
+}
+
+test('the sharded workflow can retry capacity failures only when Windows coverage was skipped by the dependency gate', () => {
+  for (const [archived, conclusion] of [[false, 'skipped'], [false, 'failure'], [true, 'skipped'], [true, 'failure']]) {
+    assert.equal(shardedSetup(archived, conclusion).retry(), conclusion === 'skipped');
+  }
+});
+
+test('the archived workflow requires the Linux authority fence job and never retries its failure', () => {
+  const fence = s => s.jobs.find(job => job.name === 'authority fence (ubuntu-latest)');
+  let s = shardedSetup(true, 'skipped');
+  s.jobs.splice(s.jobs.indexOf(fence(s)), 1);
+  assert.equal(s.retry(), false, 'the twelve-job layout without the fence is not the current workflow');
+  s = shardedSetup(true, 'skipped');
+  fence(s).conclusion = 'failure';
+  assert.equal(s.retry(), false, 'a failed authority fence is a real failure, not hosted capacity');
+  s = shardedSetup(true, 'skipped');
+  for (const annotations of s.annotations.values()) {
+    for (const annotation of annotations) {
+      if (annotation.title === 'verify-needs') annotation.message = annotation.message.replace(' authority_fence=success', '');
+    }
+  }
+  assert.equal(s.retry(), false, 'the gate message must report a successful authority fence');
+  assert.deepEqual(s.retries, []);
 });
 
 test('retries the recorded main run whose verify jobs report an abandoned UI matrix', () => {
